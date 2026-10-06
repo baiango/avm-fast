@@ -2200,6 +2200,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         const int col = fbc * MI_SIZE_64X64 << mi_wide_l2[pli];
         fill_cdef_halo(inbuf, CDEF_VBORDER - yoff, CDEF_HBORDER - xoff, ysize,
                        xsize);
+        // The input window does not depend on the strength, and
+        // av2_cdef_filter_fb() does not modify 'in', so copy it only once.
         copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
                 xd->plane[pli].dst.buf, row - yoff, col - xoff,
                 xd->plane[pli].dst.stride, ysize, xsize);

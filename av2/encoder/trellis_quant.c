@@ -87,15 +87,6 @@ static AVM_INLINE void init_tcq_ctx(struct tcq_ctx_t *tcq_ctx,
   }
 }
 
-static AVM_FORCE_INLINE int get_dqv(const int32_t *dequant, int coeff_idx,
-                                    const qm_val_t *iqmatrix) {
-  int dqv = dequant[!!coeff_idx];
-  if (iqmatrix != NULL)
-    dqv =
-        ((iqmatrix[coeff_idx] * dqv) + (1 << (AVM_QM_BITS - 1))) >> AVM_QM_BITS;
-  return dqv;
-}
-
 static AVM_FORCE_INLINE int64_t get_coeff_dist(tran_low_t tcoeff,
                                                tran_low_t dqcoeff, int shift) {
   const int64_t diff = (tcoeff - dqcoeff) * (1 << shift);

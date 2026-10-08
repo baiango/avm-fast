@@ -27,18 +27,6 @@
 #include "config/av2_rtcd.h"
 
 
-static AVM_FORCE_INLINE int get_diag_ctx(int lf, int blk_pos, int scan_pos,
-                                         int bwl) {
-  int diag_ctx;
-  if (lf) {
-    diag_ctx = get_nz_map_ctx_from_stats_lf(0, blk_pos, bwl, TX_CLASS_2D);
-    if (scan_pos > 0) diag_ctx += 7 << 8;
-  } else {
-    diag_ctx = get_nz_map_ctx_from_stats(0, blk_pos, bwl, TX_CLASS_2D, 0);
-  }
-  return diag_ctx;
-}
-
 // Lookup that returns 0xFF for indices >= 8 (negative dead states).
 static AVM_FORCE_INLINE uint8x8_t tbl8_fill_ff(uint8x8_t tab, uint8x8_t idx) {
 #if AVM_ARCH_AARCH64

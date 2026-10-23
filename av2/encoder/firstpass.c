@@ -953,6 +953,7 @@ static int firstpass_inter_prediction(
     xd->plane[0].pre[0].buf = last_frame->y_buffer + recon_yoffset;
     xd->plane[1].pre[0].buf = last_frame->u_buffer + recon_uvoffset;
     xd->plane[2].pre[0].buf = last_frame->v_buffer + recon_uvoffset;
+    xd->plane[0].pre[0].stride = last_frame->y_stride;
   } else {
     stats->sr_coded_error += motion_error;
     stats->tr_coded_error += motion_error;

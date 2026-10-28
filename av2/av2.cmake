@@ -512,6 +512,7 @@ list(
   "${AVM_ROOT}/av2/common/arm/intra_matrix_neon.c"
   "${AVM_ROOT}/av2/common/arm/reconintra_neon.c"
   "${AVM_ROOT}/av2/common/arm/restoration_neon.c"
+  "${AVM_ROOT}/av2/common/arm/highbd_wiener_convolve_neon.c"
   "${AVM_ROOT}/av2/common/cdef_block_neon.c")
 
 list(APPEND AVM_AV2_ENCODER_INTRIN_SSE4_2

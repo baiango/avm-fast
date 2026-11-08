@@ -486,6 +486,7 @@ list(
   "${AVM_ROOT}/av2/encoder/arm/neon/intra_mode_mlp_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/rdopt_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/encodetxb_neon.c"
+  "${AVM_ROOT}/av2/encoder/arm/neon/fwd_stxfm_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/hybrid_fwd_txfm_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/trellis_quant_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/av2_highbd_quantize_neon.c"
@@ -512,6 +513,7 @@ list(
   "${AVM_ROOT}/av2/common/arm/intra_matrix_neon.c"
   "${AVM_ROOT}/av2/common/arm/reconintra_neon.c"
   "${AVM_ROOT}/av2/common/arm/restoration_neon.c"
+  "${AVM_ROOT}/av2/common/arm/stxfm_neon.c"
   "${AVM_ROOT}/av2/common/cdef_block_neon.c")
 
 list(APPEND AVM_AV2_ENCODER_INTRIN_SSE4_2

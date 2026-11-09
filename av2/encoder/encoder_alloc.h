@@ -221,6 +221,8 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   avm_free_frame_buffer(&cpi->last_frame_uf);
   av2_free_restoration_buffers(cm);
   free_gdf_buffers(&cm->gdf_info);
+  gdf_free_guided_frame(cm);
+  av2_gdf_rdo_buffers_free(&cpi->gdf_rdo_bufs);
   const int use_cdef = cpi->oxcf.tool_cfg.enable_cdef;
   if (!is_stat_generation_stage(cpi) && use_cdef) {
     AV2CdefWorkerData *cdef_worker = NULL;

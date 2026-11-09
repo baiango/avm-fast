@@ -5643,8 +5643,9 @@ static void materialize_chroma_guides(AV2_COMMON *cm, RestSearchCtxt *rsc) {
         assert(0 && "AV2_LFMT worker failed");
       }
     }
-    av2_extend_frame(luma, width_uv, height_uv, ns_luma_stride,
-                     WIENERNS_UV_BRD, WIENERNS_UV_BRD);
+    avm_extend_plane_high(luma, ns_luma_stride, width_uv, height_uv,
+                          WIENERNS_UV_BRD, WIENERNS_UV_BRD, WIENERNS_UV_BRD,
+                          WIENERNS_UV_BRD);
     rsc->luma_stat_buf = ext_luma;
     rsc->luma_stat = luma;
   } else {
@@ -5686,9 +5687,10 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
 
   if (plane != AVM_PLANE_Y) materialize_chroma_guides(&cpi->common, rsc);
 
-  av2_extend_frame(rsc->dgd_buffer, rsc->plane_width, rsc->plane_height,
-                   rsc->dgd_stride, RESTORATION_BORDER_HORZ,
-                   RESTORATION_BORDER_VERT);
+  avm_extend_plane_high(rsc->dgd_buffer, rsc->dgd_stride, rsc->plane_width,
+                        rsc->plane_height, RESTORATION_BORDER_VERT,
+                        RESTORATION_BORDER_HORZ, RESTORATION_BORDER_VERT,
+                        RESTORATION_BORDER_HORZ);
 
   int min_ru_size = rsi->min_restoration_unit_size;
   int max_ru_size = rsi->max_restoration_unit_size;

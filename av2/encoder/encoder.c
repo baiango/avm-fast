@@ -1602,7 +1602,6 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
         cm, x->omvs_scratch,
         avm_memalign(32, 6 * MAX_SB_SQUARE * sizeof(*x->omvs_scratch)));
   }
-
   av2_reset_segment_features(cm);
 
   av2_set_high_precision_mv(cpi, MV_PRECISION_ONE_EIGHTH_PEL);
@@ -4915,6 +4914,48 @@ static int gdf_mode2_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+static void gdf_alloc_rdo_buffers(AV2_COMMON *cm, GdfRdoBuffers *bufs,
+                                  int block_num) {
+  const size_t flg_pic_error_count =
+      (size_t)GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM * block_num;
+  if (block_num > bufs->alloc_block_num) {
+    av2_gdf_rdo_buffers_free(bufs);
+    CHECK_MEM_ERROR(cm, bufs->rec_pic_error,
+                    avm_malloc(block_num * sizeof(*bufs->rec_pic_error)));
+    CHECK_MEM_ERROR(
+        cm, bufs->flg_pic_error_buf,
+        avm_malloc(flg_pic_error_count * sizeof(*bufs->flg_pic_error_buf)));
+    CHECK_MEM_ERROR(cm, bufs->bru_skip_blk,
+                    avm_malloc(block_num * sizeof(*bufs->bru_skip_blk)));
+    CHECK_MEM_ERROR(cm, bufs->block_ids,
+                    avm_malloc(block_num * sizeof(*bufs->block_ids)));
+    CHECK_MEM_ERROR(cm, bufs->block_flags,
+                    avm_malloc(block_num * sizeof(*bufs->block_flags)));
+    bufs->alloc_block_num = block_num;
+  }
+  av2_zero_array(bufs->rec_pic_error, block_num);
+  av2_zero_array(bufs->flg_pic_error_buf, flg_pic_error_count);
+  int64_t *flg_pic_error = bufs->flg_pic_error_buf;
+  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
+    for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM;
+         qp_idx++, flg_pic_error += block_num) {
+      bufs->flg_pic_error[scale_idx][qp_idx] = flg_pic_error;
+    }
+  }
+  av2_zero_array(bufs->bru_skip_blk, block_num);
+  av2_zero_array(bufs->block_ids, block_num);
+  av2_zero_array(bufs->block_flags, block_num);
+}
+
+void av2_gdf_rdo_buffers_free(GdfRdoBuffers *bufs) {
+  avm_free(bufs->rec_pic_error);
+  avm_free(bufs->flg_pic_error_buf);
+  avm_free(bufs->bru_skip_blk);
+  avm_free(bufs->block_ids);
+  avm_free(bufs->block_flags);
+  memset(bufs, 0, sizeof(*bufs));
+}
+
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   uint16_t *org_pnt = cpi->source->y_buffer;
   const int org_stride = cpi->source->y_stride;
@@ -4932,27 +4973,17 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       GDF_RDO_SCALE_NUM_LOG2 + GDF_TEST_INP_PREC - cm->cur_frame->buf.bit_depth;
   const int err_shift_half_pow2 = err_shift > 0 ? 1 << (err_shift - 1) : 0;
 
-  int ref_dst_idx = gdf_get_ref_dst_idx(cm);
-  int qp_idx_base = gdf_get_qp_idx_base(cm);
+  const int ref_dst_idx = gdf_get_ref_dst_idx(cm);
+  const int qp_idx_base = gdf_get_qp_idx_base(cm);
 
-  // init to zero
-  int *bru_skip_blk =
-      (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
-
-  int64_t *rec_pic_error;
-  int64_t *flg_pic_error[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
-  rec_pic_error =
-      (int64_t *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int64_t));
-  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
-    for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
-      flg_pic_error[scale_idx][qp_idx] =
-          (int64_t *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int64_t));
-    }
-  }
+  GdfRdoBuffers *const rdo_bufs = &cpi->gdf_rdo_bufs;
+  gdf_alloc_rdo_buffers(cm, rdo_bufs, cm->gdf_info.gdf_block_num);
+  int *const bru_skip_blk = rdo_bufs->bru_skip_blk;
+  int64_t *const rec_pic_error = rdo_bufs->rec_pic_error;
+  int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM] = rdo_bufs->flg_pic_error;
   const int64_t rdmult = av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
 
-  int *block_ids;
-  block_ids = (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
+  int *const block_ids = rdo_bufs->block_ids;
   int lfmt_threads = av2_lfmt_num_workers(cpi);
   int ctx_idx = 0, sb_size = cm->mib_size << MI_SIZE_LOG2;
   if (lfmt_threads > 1 &&
@@ -5360,8 +5391,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       rdmult, (double)slice_rate / 16, slice_error, bit_depth);
   cm->gdf_info.gdf_mode = 0;
 
-  int *block_flags;
-  block_flags = (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
+  int *const block_flags = rdo_bufs->block_flags;
   int gdf_enable_max_plus_1 = (cm->gdf_info.gdf_block_num <= 1) ? 2 : 3;
   int gdf_block_enable_bit = 1;
   avm_cdf_prob gdf_cdf[CDF_SIZE(2)];
@@ -5522,15 +5552,6 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       }
     }
   }
-  avm_free(rec_pic_error);
-  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
-    for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
-      avm_free(flg_pic_error[scale_idx][qp_idx]);
-    }
-  }
-  avm_free(block_flags);
-  avm_free(bru_skip_blk);
-  avm_free(block_ids);
   avm_free(blk_id_mult);
 }
 
@@ -5871,10 +5892,18 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int input_stride =
       (((rec_width + GDF_TEST_STRIPE_SIZE) >> 4) << 4) + 16;
   cm->gdf_info.inp_stride = input_stride;
-  uint16_t *const pad_ptr = (uint16_t *)avm_memalign(
-      32, (size_t)(top_buf + rec_height + bot_buf + 4) * input_stride *
-              sizeof(uint16_t));
-  cm->gdf_info.inp_pad_ptr = pad_ptr;
+  const size_t inp_size =
+      (size_t)(top_buf + rec_height + bot_buf + 4) * input_stride;
+  if (cm->gdf_info.inp_pad_ptr == NULL ||
+      inp_size > cm->gdf_info.alloc_inp_size) {
+    avm_free(cm->gdf_info.inp_pad_ptr);
+    cm->gdf_info.inp_pad_ptr = NULL;
+    cm->gdf_info.alloc_inp_size = 0;
+    CHECK_MEM_ERROR(cm, cm->gdf_info.inp_pad_ptr,
+                    (uint16_t *)avm_memalign(32, inp_size * sizeof(uint16_t)));
+    cm->gdf_info.alloc_inp_size = inp_size;
+  }
+  uint16_t *const pad_ptr = cm->gdf_info.inp_pad_ptr;
   cm->gdf_info.inp_ptr =
       pad_ptr + top_buf * input_stride + GDF_TEST_EXTRA_HOR_BORDER;
   const int bit_depth = cm->cur_frame->buf.bit_depth;
@@ -5908,9 +5937,10 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
       assert(0 && "AV2_LFMT GDF guide worker failed");
     }
   }
-  gdf_extend_frame_highbd(cm->gdf_info.inp_ptr, rec_width, rec_height,
-                          input_stride, GDF_TEST_EXTRA_HOR_BORDER,
-                          GDF_TEST_EXTRA_VER_BORDER);
+  avm_extend_plane_high(cm->gdf_info.inp_ptr, input_stride, rec_width,
+                        rec_height, GDF_TEST_EXTRA_VER_BORDER,
+                        GDF_TEST_EXTRA_HOR_BORDER, GDF_TEST_EXTRA_VER_BORDER,
+                        GDF_TEST_EXTRA_HOR_BORDER);
 }
 
 /*!\brief Function to perform rate-distortion optimization for GDF
@@ -6133,7 +6163,6 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
 #if CONFIG_MISMATCH_DEBUG
     mismatch_record_frame(&cm->cur_frame->buf, num_planes, 4);
 #endif
-    gdf_free_guided_frame(cm);
   }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING

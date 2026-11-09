@@ -1216,32 +1216,6 @@ static INLINE int64_t dist_block_px_domain(const AV2_COMP *cpi, MACROBLOCK *x,
                          blk_row, blk_col, tx_size);
 }
 
-// Reusable per-thread scratch for CCTX search. The outer search and the nested
-// joint U/V distortion evaluation use separate buffers so they never alias.
-typedef struct {
-  void *ptr;
-  int cap;
-} CctxScratchBuf;
-
-typedef struct {
-  CctxScratchBuf this_dqcoeff[2];
-  CctxScratchBuf orig_coeff[2];
-  CctxScratchBuf tmp_dqcoeff[2];
-  CctxScratchBuf recon[2];
-} CctxScratch;
-
-static _Thread_local CctxScratch cctx_scratch;
-
-static AVM_INLINE void *cctx_reserve(CctxScratchBuf *buf, int need,
-                                     size_t elem_size, int align) {
-  if (need > buf->cap) {
-    avm_free(buf->ptr);
-    buf->ptr = avm_memalign(align, (size_t)need * elem_size);
-    buf->cap = need;
-  }
-  return buf->ptr;
-}
-
 #if defined(__ARM_NEON)
 static inline int64x2_t cctx_round_pow2_signed_64(int64x2_t v) {
   const int64x2_t sign = vshrq_n_s64(v, 63);
@@ -1335,21 +1309,17 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   const uint16_t *dst_c2 = &pd_c2->dst.buf[dst_idx_c2];
   // p_c1->dqcoeff and p_c2->dqcoeff must remain unchanged here because the best
   // dqcoeff in the CCTX domain may be used in the search later.
+  // Past the four search_cctx_type buffers, which are live here.
   tran_low_t *tmp_dqcoeff_c1 =
-      cctx_reserve(&cctx_scratch.tmp_dqcoeff[0], MAX_TX_SQUARE,
-                   sizeof(tran_low_t), 32);
-  tran_low_t *tmp_dqcoeff_c2 =
-      cctx_reserve(&cctx_scratch.tmp_dqcoeff[1], MAX_TX_SQUARE,
-                   sizeof(tran_low_t), 32);
+      x->cctx_scratch + 2 * MAX_SB_SQUARE + 2 * MAX_TX_SQUARE;
+  tran_low_t *tmp_dqcoeff_c2 = tmp_dqcoeff_c1 + MAX_TX_SQUARE;
 
   assert(p_c1->eobs[block] > 0);
   assert(cpi != NULL);
   assert(tx_size_wide_log2[0] == tx_size_high_log2[0]);
 
-  uint16_t *recon_c1 = cctx_reserve(&cctx_scratch.recon[0], MAX_TX_SQUARE,
-                                    sizeof(uint16_t), 16);
-  uint16_t *recon_c2 = cctx_reserve(&cctx_scratch.recon[1], MAX_TX_SQUARE,
-                                    sizeof(uint16_t), 16);
+  uint16_t *recon_c1 = x->cctx_recon;
+  uint16_t *recon_c2 = x->cctx_recon + MAX_TX_SQUARE;
 
   avm_highbd_convolve_copy(dst_c1, pd_c1->dst.stride, recon_c1, MAX_TX_SIZE,
                            bsw, bsh);
@@ -3544,12 +3514,10 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
   const int max_sb_square_uv =
       max_sb_square_y >>
       (cm->seq_params.subsampling_x + cm->seq_params.subsampling_y);
-  tran_low_t *this_dqcoeff_c1 =
-      cctx_reserve(&cctx_scratch.this_dqcoeff[0], max_sb_square_uv,
-                   sizeof(tran_low_t), 32);
-  tran_low_t *this_dqcoeff_c2 =
-      cctx_reserve(&cctx_scratch.this_dqcoeff[1], max_sb_square_uv,
-                   sizeof(tran_low_t), 32);
+  assert(max_sb_square_uv <= MAX_SB_SQUARE);
+  (void)max_sb_square_uv;
+  tran_low_t *this_dqcoeff_c1 = x->cctx_scratch;
+  tran_low_t *this_dqcoeff_c2 = x->cctx_scratch + MAX_SB_SQUARE;
   memcpy(this_dqcoeff_c1 + BLOCK_OFFSET(block),
          p_c1->dqcoeff + BLOCK_OFFSET(block), sizeof(tran_low_t) * max_eob);
   memcpy(this_dqcoeff_c2 + BLOCK_OFFSET(block),
@@ -3566,12 +3534,8 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
 
   // CCTX is performed in-place, so these buffers are needed to store original
   // transform coefficients.
-  tran_low_t *orig_coeff_c1 =
-      cctx_reserve(&cctx_scratch.orig_coeff[0], MAX_TX_SQUARE,
-                   sizeof(tran_low_t), 32);
-  tran_low_t *orig_coeff_c2 =
-      cctx_reserve(&cctx_scratch.orig_coeff[1], MAX_TX_SQUARE,
-                   sizeof(tran_low_t), 32);
+  tran_low_t *orig_coeff_c1 = x->cctx_scratch + 2 * MAX_SB_SQUARE;
+  tran_low_t *orig_coeff_c2 = orig_coeff_c1 + MAX_TX_SQUARE;
   memcpy(orig_coeff_c1, p_c1->coeff + BLOCK_OFFSET(block),
          sizeof(tran_low_t) * max_eob);
   memcpy(orig_coeff_c2, p_c2->coeff + BLOCK_OFFSET(block),
@@ -4510,13 +4474,23 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
                                      int blk_col, BLOCK_SIZE plane_bsize,
                                      TX_SIZE tx_size, void *arg) {
   struct rdcost_block_args *args = arg;
+  MACROBLOCK *const x = args->x;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  // The luma prediction intra_model_yrd() left in dst is valid only for the
+  // first block of a TX_PARTITION_NONE search at the size it predicted.
+  int reuse_intra_y_pred = 0;
+  if (plane == AVM_PLANE_Y && x->intra_y_pred_ready) {
+    const MB_MODE_INFO *const mbmi = xd->mi[0];
+    reuse_intra_y_pred =
+        blk_row == 0 && blk_col == 0 && tx_size == x->intra_y_pred_tx &&
+        mbmi->tx_partition_type[0] == TX_PARTITION_NONE && mbmi->txb_idx == 0;
+    x->intra_y_pred_ready = 0;
+  }
   if (args->exit_early) {
     args->incomplete_exit = 1;
     return;
   }
 
-  MACROBLOCK *const x = args->x;
-  MACROBLOCKD *const xd = &x->e_mbd;
   const int is_inter = is_inter_block(xd->mi[0], xd->tree_type);
   const AV2_COMP *cpi = args->cpi;
   ENTROPY_CONTEXT *a = args->t_above + blk_col;
@@ -4525,7 +4499,7 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
   RD_STATS this_rd_stats;
   av2_init_rd_stats(&this_rd_stats);
 
-  if (!is_inter) {
+  if (!is_inter && !reuse_intra_y_pred) {
     av2_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
   }
   TxResidualStats pre_stats;

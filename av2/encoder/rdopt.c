@@ -4479,6 +4479,18 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   return result;
 }
 
+// Returns the refinemv_flag handle_compound_inter_prediction() sets for the
+// current precision (the default flag with SIMPLE_TRANSLATION). It does not
+// test idx_mask when this is 1.
+static INLINE int comp_refinemv_by_default(const AV2_COMMON *cm,
+                                           MB_MODE_INFO *mbmi) {
+  const MOTION_MODE motion_mode = mbmi->motion_mode;
+  mbmi->motion_mode = SIMPLE_TRANSLATION;
+  const int refinemv = get_default_refinemv_flag(cm, mbmi);
+  mbmi->motion_mode = motion_mode;
+  return refinemv;
+}
+
 /*!\brief Motion mode information for inter mode search speedup.
  *
  * Used in a speed feature to search motion modes other than
@@ -6538,9 +6550,16 @@ static int64_t handle_inter_mode(
       mbmi->bawp_flag[0] = 0;
       mbmi->bawp_flag[1] = 0;
 
-      idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
-          cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
-          bsize, ref_set, flex_mv_cost[pb_mv_precision], &pred_cache);
+      // Compound NEAR modes that default to refinemv never read idx_mask[0]:
+      // the pre-search leaves nothing the evaluation loop reads, and
+      // is_cwp_allowed()/av2_is_interp_needed() are 0 under refinemv.
+      const int comp_nearmv =
+          has_second_ref(mbmi) && have_nearmv_in_inter_mode(mbmi->mode);
+      if (!comp_nearmv || !comp_refinemv_by_default(cm, mbmi)) {
+        idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
+            cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
+            bsize, ref_set, flex_mv_cost[pb_mv_precision], &pred_cache);
+      }
 
       if (cm->features.enable_bawp &&
           av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
@@ -6567,9 +6586,14 @@ static int64_t handle_inter_mode(
     mbmi->bawp_flag[0] = 0;
     mbmi->bawp_flag[1] = 0;
 
-    idx_mask[0][mbmi->max_mv_precision] = ref_mv_idx_to_search(
-        cpi, x, rd_stats, args, ref_best_rd,
-        mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0, &pred_cache);
+    const int comp_nearmv =
+        has_second_ref(mbmi) && have_nearmv_in_inter_mode(mbmi->mode);
+    if (!comp_nearmv || !comp_refinemv_by_default(cm, mbmi)) {
+      idx_mask[0][mbmi->max_mv_precision] = ref_mv_idx_to_search(
+          cpi, x, rd_stats, args, ref_best_rd,
+          mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0,
+          &pred_cache);
+    }
 
     if (cm->features.enable_bawp &&
         av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
@@ -10064,6 +10088,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   const ModeCosts *const mode_costs = &x->mode_costs;
   const int *const comp_inter_cost =
       mode_costs->comp_inter_cost[av2_get_reference_mode_context(cm, xd)];
+  // Frame buffers are recycled, so cached joint-search predictions must not
+  // outlive this search.
+  x->joint_mvd_pred.num_filled = 0;
   mbmi->use_intrabc[xd->tree_type == CHROMA_PART] = 0;
   mbmi->local_rest_type = 1;
   mbmi->local_ccso_blk_flag = 1;

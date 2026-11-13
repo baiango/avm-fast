@@ -662,7 +662,7 @@ void av2_xform(MACROBLOCK *x, int plane, int block, int blk_row, int blk_col,
     // IST_SET_SIZE+IST_REDUCED_SET_SIZE-1 for ADST_ADST
     if (txfm_param->sec_tx_type == 0 && txfm_param->sec_tx_set_idx == 0) {
       av2_fwd_txfm(src_diff, coeff, diff_stride, txfm_param);
-      if (plane == 0) {
+      if (plane == 0 && reuse == 1) {
         memcpy(p->temp_coeff, coeff, tr_width * tr_height * sizeof(tran_low_t));
       }
     } else {

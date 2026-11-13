@@ -5869,6 +5869,9 @@ static void handle_single_inter_prediction(
     int_mv bawp_off_mv = cur_mv[0];
     int64_t bawp_off_newmv_ret_val = 0;
     int bawp_off_rate_mv = 0;
+    // The BAWP options below may reuse the filter search of their chroma twin;
+    // the twin's search records its entry from here on.
+    args->last_saved_interp_stats_idx = -1;
 
     for (int b_idx = 0; b_idx < total_bawp_iters; b_idx++) {
       int bawp_flag = (b_idx + 1) / 2;
@@ -10135,6 +10138,8 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     0,
     apply_dry_pass_shortcuts ? &dry_pass_cfg : NULL,
     { { 0 } },
+    { 0 },
+    -1,
     { 0 },
   };
 

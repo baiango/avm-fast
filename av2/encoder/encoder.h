@@ -1751,6 +1751,8 @@ typedef struct ThreadData {
   uint16_t *cctx_recon;
   // Scratch for the one-sided OPFL MV refinement.
   int16_t *omvs_scratch;
+  // Results of this thread's motion searches in the current superblock.
+  MotionSearchMemo ms_memo;
   int intrabc_used;
   int deltaq_used;
   FRAME_CONTEXT *tctx;

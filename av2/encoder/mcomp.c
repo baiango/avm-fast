@@ -2009,9 +2009,9 @@ static AVM_FORCE_INLINE void calc_int_sad_list(
         ms_params->cm->features.allow_local_intrabc) {
       MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv.row),
                     (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv.col) };
-      int flag = av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
-                                 ms_params->mi_row, ms_params->mi_col,
-                                 ms_params->bsize, ms_params->mib_size_log2);
+      int flag = av2_enc_is_dv_valid(
+          sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
+          ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
       if (flag) {
         cost_list[0] = get_mvpred_sad(
             ms_params, src, get_buf_from_fullmv(ref, &best_mv), ref_stride);
@@ -2031,7 +2031,7 @@ static AVM_FORCE_INLINE void calc_int_sad_list(
             ms_params->cm->features.allow_local_intrabc) {
           MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
                         (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col) };
-          int flag = av2_is_dv_valid(
+          int flag = av2_enc_is_dv_valid(
               sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
               ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
           if (flag) {
@@ -2058,7 +2058,7 @@ static AVM_FORCE_INLINE void calc_int_sad_list(
               ms_params->cm->features.allow_local_intrabc) {
             MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
                           (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col) };
-            int flag = av2_is_dv_valid(
+            int flag = av2_enc_is_dv_valid(
                 sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
                 ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
             if (flag) {
@@ -2573,7 +2573,7 @@ static INLINE void init_diamond_search_start(
   if (ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc) {
     const MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start->mv.row),
                         (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start->mv.col) };
-    if (av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
+    if (av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
                         ms_params->mi_col, ms_params->bsize,
                         ms_params->mib_size_log2)) {
       start->sad =
@@ -2799,7 +2799,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv->col + site[1 + j].mv.col)
         };
         const int valid =
-            av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+            av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
                             ms_params->mi_row, ms_params->mi_col,
                             ms_params->bsize, ms_params->mib_size_log2);
         dv_tested_bits |= 1 << j;
@@ -2920,7 +2920,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                                   best_mv->row + site[idx + j].mv.row),
                               (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
                                   best_mv->col + site[idx + j].mv.col) };
-                if (!av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                if (!av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
                                      ms_params->mi_row, ms_params->mi_col,
                                      ms_params->bsize,
                                      ms_params->mib_size_log2)) {
@@ -2991,7 +2991,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                                   best_mv->row + site[idx + j].mv.row),
                               (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
                                   best_mv->col + site[idx + j].mv.col) };
-                if (!av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                if (!av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
                                      ms_params->mi_row, ms_params->mi_col,
                                      ms_params->bsize,
                                      ms_params->mib_size_log2)) {
@@ -3072,7 +3072,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           } else {
             MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
                           (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col) };
-            valid = av2_is_dv_valid(
+            valid = av2_enc_is_dv_valid(
                 sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
                 ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
           }
@@ -3481,9 +3481,9 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   if (ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc) {
     const MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.row),
                         (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.col) };
-    if (av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
-                        ms_params->mi_col, ms_params->bsize,
-                        ms_params->mib_size_log2)) {
+    if (av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                            ms_params->mi_row, ms_params->mi_col,
+                            ms_params->bsize, ms_params->mib_size_log2)) {
       best_sad = get_mvpred_sad(
           ms_params, src, get_buf_from_fullmv(ref, &start_mv), ref_stride);
       best_sad += mvsad_err_cost(start_mv, mv_cost_params);
@@ -3640,9 +3640,9 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
             best_valid_mv.col != best_mv->col) {
           const MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv->row),
                               (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv->col) };
-          if (av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
-                              ms_params->mi_row, ms_params->mi_col,
-                              ms_params->bsize, ms_params->mib_size_log2)) {
+          if (av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                                  ms_params->mi_row, ms_params->mi_col,
+                                  ms_params->bsize, ms_params->mib_size_log2)) {
             best_valid_mv = *best_mv;
             best_valid_sad = best_sad;
           }
@@ -4416,7 +4416,7 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
       // Make sure the prediction is from valid area.
       const MV dv = { GET_MV_SUBPEL(ref_block_hash.y - y_pos),
                       GET_MV_SUBPEL(ref_block_hash.x - x_pos) };
-      if (!av2_is_dv_valid(dv, &cpi->common, xd, mi_row, mi_col, bsize,
+      if (!av2_enc_is_dv_valid(dv, &cpi->common, xd, mi_row, mi_col, bsize,
                            cpi->common.mib_size_log2))
         continue;
       int refCost;

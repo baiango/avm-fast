@@ -34,7 +34,7 @@
 #define PLANE_H 512
 #define BW 16
 #define BH 16
-#define MAX_N 256
+#define MAX_N 1024
 #define STEPS 5
 #define RAND_MAX_VAL 4095
 
@@ -166,7 +166,9 @@ int main(void) {
   printf("%6s %10s %10s %12s %10s %10s %s\n", "queue", "dispatches",
          "us/disp", "ns/search", "cpu us", "cpu ns/s", "parity");
 
-  static const int kSizes[] = { 1, 8, 32, 128, 256 };
+  /* 272 warps saturate an RTX 3080 (8704 cores / 32 lanes); a 5090 holds 640,
+   * so the sweep goes past saturation to show where it flattens. */
+  static const int kSizes[] = { 1, 8, 32, 128, 256, 512, 1024 };
   unsigned int cpu_sad[MAX_N];
   int cpu_r[MAX_N], cpu_c[MAX_N];
   avm_gpu_cuda_buf_reserve(ctx, &src_d, sizeof(uint16_t) * BW * BH * MAX_N,

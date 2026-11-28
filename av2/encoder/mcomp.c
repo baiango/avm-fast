@@ -1782,6 +1782,31 @@ static void gpu_sb_add(const uint16_t *src) {
   }
 }
 
+/* M2 sizing: what a "pre-price every position of a box around the start mv"
+ * queue would have to cover. Counts the candidates the diamond actually prices
+ * per search and how far each search strays from its start mv, so the box size
+ * (and therefore the over-pricing) is a measured number. AV2_GPU_MV_STATS=1. */
+#define GPU_MV_RAD_MAX 128
+static unsigned long g_mv_sites, g_mv_searches, g_mv_rad[GPU_MV_RAD_MAX + 1];
+static int g_mv_registered, g_mv_on = -1;
+
+static void gpu_mv_report(void) {
+  if (!getenv("AV2_GPU_MV_STATS") || !g_mv_searches) return;
+  unsigned long cum = 0;
+  unsigned long p50 = 0, p90 = 0, p99 = 0;
+  for (int r = 0; r <= GPU_MV_RAD_MAX; r++) {
+    cum += g_mv_rad[r];
+    if (!p50 && cum * 2 >= g_mv_searches) p50 = (unsigned long)r;
+    if (!p90 && cum * 10 >= g_mv_searches * 9) p90 = (unsigned long)r;
+    if (!p99 && cum * 100 >= g_mv_searches * 99) p99 = (unsigned long)r;
+  }
+  fprintf(stderr,
+          "avm_gpu: mv stats: %lu searches, %.1f sites/search, radius p50 %lu "
+          "p90 %lu p99 %lu max %d\n",
+          g_mv_searches, (double)g_mv_sites / (double)g_mv_searches, p50, p90,
+          p99, GPU_MV_RAD_MAX);
+}
+
 #define GPU_SAD_CACHE_SIZE 256
 
 static int gpu_sad_lookup(const intptr_t *keys, const unsigned int *sads,
@@ -1916,6 +1941,10 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   *best_mv = start_mv;
 
 #if defined(AVM_GPU_HOOKS)
+  if (g_mv_on < 0) g_mv_on = getenv("AV2_GPU_MV_STATS") != NULL;
+  int mv_max_r = 0;
+  unsigned long mv_sites = 0;
+  FULLPEL_MV mv_centre = start_mv;
   /* Would the seam price a block this size? When the break-even gate declines
    * it, the CPU prices every candidate anyway, so the scope, the lookahead
    * cache and the batch queue below are all dead work for this search. */
@@ -2040,6 +2069,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         }
         cand_ok[j] = valid;
         cand_sad[j] = UINT_MAX;
+        if (g_mv_on) {
+          const int dr = labs((long)this_mv.row - (long)mv_centre.row);
+          const int dc = labs((long)this_mv.col - (long)mv_centre.col);
+          const int m = dr > dc ? dr : dc;
+          if (m > mv_max_r) mv_max_r = m;
+          mv_sites++;
+        }
         if (valid) {
           const int row = site[idx].mv.row * prec_multiplier;
           const int col = site[idx].mv.col * prec_multiplier;
@@ -2189,6 +2225,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
 
         if (av2_is_fullmv_in_range(&ms_params->mv_limits, this_mv,
                                    ms_params->mv_cost_params.pb_mv_precision)) {
+          if (g_mv_on) {
+            const int dr = labs((long)this_mv.row - (long)mv_centre.row);
+            const int dc = labs((long)this_mv.col - (long)mv_centre.col);
+            const int m = dr > dc ? dr : dc;
+            if (m > mv_max_r) mv_max_r = m;
+            mv_sites++;
+          }
           if (ms_params->is_intra_mode &&
               ms_params->cm->features.allow_local_intrabc) {
             MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
@@ -2248,6 +2291,16 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
 
 #if defined(AVM_GPU_HOOKS)
   if (gpu_sad_on) avm_gpu_hook_sad_scope_end();
+  if (g_mv_on) {
+    if (!g_mv_registered) {
+      g_mv_registered = 1;
+      atexit(gpu_mv_report);
+    }
+    g_mv_sites += mv_sites;
+    if (mv_max_r > GPU_MV_RAD_MAX) mv_max_r = GPU_MV_RAD_MAX;
+    g_mv_rad[mv_max_r]++;
+    g_mv_searches++;
+  }
 #endif
 
   return bestsad;

@@ -39,7 +39,7 @@ struct avm_gpu_cdef {
 typedef struct push_constants {
   uint32_t stride, i0, j0, w, h, dir, pri_strength, sec_strength, pri_damping,
       sec_damping, coeff_shift, enable_pri, enable_sec, very_large, dstride,
-      pad;
+      probe;
 } push_constants;
 
 int avm_gpu_cdef_create(avm_gpu_ctx *ctx, avm_gpu_cdef **out,
@@ -138,6 +138,10 @@ int avm_gpu_cdef_filter16(avm_gpu_ctx *ctx, avm_gpu_cdef *cd,
     return -1;
   }
 
+  /* AVM_GPU_CDEF_SUM=N selects a diagnostic output in the shader (see
+   * kernels/cdef.comp); unset means the normal filtered pixel. */
+  const char *const probe_env = getenv("AVM_GPU_CDEF_SUM");
+  const uint32_t probe = probe_env ? (uint32_t)atoi(probe_env) : 0u;
   const avm_gpu_buf bufs[2] = { cd->in, cd->out };
   push_constants pc = { (uint32_t)stride,
                         (uint32_t)i0,
@@ -153,10 +157,7 @@ int avm_gpu_cdef_filter16(avm_gpu_ctx *ctx, avm_gpu_cdef *cd,
                         (uint32_t)(enable_pri ? 1 : 0),
                         (uint32_t)(enable_sec ? 1 : 0),
                         (uint32_t)CDEF_VERY_LARGE_VALUE,
-                        (uint32_t)dstride,
-                        getenv("AVM_GPU_CDEF_SUM")
-                            ? (uint32_t)atoi(getenv("AVM_GPU_CDEF_SUM"))
-                            : 0u };
+                        (uint32_t)dstride, probe };
   const uint32_t gx = (uint32_t)((w + 7) / 8);
   const uint32_t gy = (uint32_t)((h + 7) / 8);
   const int rc = avm_gpu_pipeline_dispatch_2d(ctx, cd->pipe, bufs, 2, &pc,

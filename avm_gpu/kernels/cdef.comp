@@ -28,20 +28,28 @@ layout(push_constant) uniform PC {
   uint enable_sec;
   uint very_large;
   uint dstride;
-  uint pad;
+  uint probe;
 } pc;
 
-const ivec2 DIR[8][2] = ivec2[8][2](
-    ivec2[2](ivec2(-1, 1), ivec2(-2, 2)),
-    ivec2[2](ivec2(0, 1),  ivec2(-1, 2)),
-    ivec2[2](ivec2(0, 1),  ivec2(0, 2)),
-    ivec2[2](ivec2(0, 1),  ivec2(1, 2)),
-    ivec2[2](ivec2(1, 1),  ivec2(2, 2)),
-    ivec2[2](ivec2(1, 0),  ivec2(2, 1)),
-    ivec2[2](ivec2(1, 0),  ivec2(2, 0)),
-    ivec2[2](ivec2(1, 0),  ivec2(2, -1)));
+/* Direction offsets as (row, column), matching av2_cdef_directions[dir][k] in
+ * av2/common/cdef_block.c. They are returned from a switch of literals rather
+ * than indexed out of a constant array: on NVIDIA's compiler a dynamically
+ * indexed read of a const array came back as (0, 0), which made every tap read
+ * the centre sample and collapsed the filter's sum to zero. */
+ivec2 dir_offset(int d, int k) {
+  switch (d) {
+    case 0: return k == 0 ? ivec2(-1, 1) : ivec2(-2, 2);
+    case 1: return k == 0 ? ivec2(0, 1) : ivec2(-1, 2);
+    case 2: return k == 0 ? ivec2(0, 1) : ivec2(0, 2);
+    case 3: return k == 0 ? ivec2(0, 1) : ivec2(1, 2);
+    case 4: return k == 0 ? ivec2(1, 1) : ivec2(2, 2);
+    case 5: return k == 0 ? ivec2(1, 0) : ivec2(2, 1);
+    case 6: return k == 0 ? ivec2(1, 0) : ivec2(2, 0);
+    default: return k == 0 ? ivec2(1, 0) : ivec2(2, -1);
+  }
+}
 
-const int PRI_TAPS[2][2] = int[2][2](int[2](4, 2), int[2](3, 3));
+int pri_tap(int sel, int k) { return sel == 0 ? (k == 0 ? 4 : 2) : 3; }
 const int SEC_TAPS[2] = int[2](2, 1);
 
 int msb(int v) {
@@ -82,10 +90,7 @@ void main() {
   const bool enable_sec = pc.enable_sec != 0u;
   const bool clipping_required = enable_pri && enable_sec;
 
-  int pri_taps[2];
   const int tapsel = (pri_strength >> int(pc.coeff_shift)) & 1;
-  pri_taps[0] = PRI_TAPS[tapsel][0];
-  pri_taps[1] = PRI_TAPS[tapsel][1];
 
   const int x = at(i, j);
   int vsum = 0;
@@ -94,11 +99,11 @@ void main() {
 
   for (int k = 0; k < 2; ++k) {
     if (enable_pri) {
-      const ivec2 d = DIR[dir][k];
+      const ivec2 d = dir_offset(dir, k);
       const int p0 = at(i + d.x, j + d.y);
       const int p1 = at(i - d.x, j - d.y);
-      vsum += pri_taps[k] * constrain(p0 - x, pri_strength, pri_damping);
-      vsum += pri_taps[k] * constrain(p1 - x, pri_strength, pri_damping);
+      vsum += pri_tap(tapsel, k) * constrain(p0 - x, pri_strength, pri_damping);
+      vsum += pri_tap(tapsel, k) * constrain(p1 - x, pri_strength, pri_damping);
       if (clipping_required) {
         if (p0 != very_large) mx = max(p0, mx);
         if (p1 != very_large) mx = max(p1, mx);
@@ -107,8 +112,8 @@ void main() {
       }
     }
     if (enable_sec) {
-      const ivec2 d0 = DIR[(dir + 2) & 7][k];
-      const ivec2 d1 = DIR[(dir + 6) & 7][k];
+      const ivec2 d0 = dir_offset((dir + 2) & 7, k);
+      const ivec2 d1 = dir_offset((dir + 6) & 7, k);
       const int s0 = at(i + d0.x, j + d0.y);
       const int s1 = at(i - d0.x, j - d0.y);
       const int s2 = at(i + d1.x, j + d1.y);
@@ -130,35 +135,30 @@ void main() {
     }
   }
 
-  /* Debug: pc.pad is unused; when set the shader emits its tap sum (biased) so
-   * a failing case can be compared contribution by contribution. */
-  if (pc.pad == 1u) {
-    out_px[i * int(pc.dstride) + j] = uint(vsum + 4096);
-    return;
-  }
-  if (pc.pad == 2u) {  /* centre sample */
-    out_px[i * int(pc.dstride) + j] = uint(x);
-    return;
-  }
-  if (pc.pad == 3u) {  /* first secondary tap, k = 0 */
-    const ivec2 d0 = DIR[(dir + 2) & 7][0];
-    out_px[i * int(pc.dstride) + j] = uint(at(i + d0.x, j + d0.y));
-    return;
-  }
-  if (pc.pad == 5u) {  /* explicit right neighbour */
-    out_px[i * int(pc.dstride) + j] = uint(at(i, j + 1));
-    return;
-  }
-  if (pc.pad == 6u) {  /* explicit lower neighbour */
-    out_px[i * int(pc.dstride) + j] = uint(at(i + 1, j));
-    return;
-  }
-  if (pc.pad == 7u) {  /* DIR[2][0] components */
-    out_px[i * int(pc.dstride) + j] = uint(DIR[2][0].x + 10 * DIR[2][0].y);
-    return;
-  }
-  if (pc.pad == 4u) {  /* pri damping as the shader sees it */
-    out_px[i * int(pc.dstride) + j] = uint(pri_damping * 100u + sec_damping);
+  /* Diagnostic: when pc.probe is non-zero the shader emits one of the inputs of
+   * the failing pixel instead of the filtered value (AVM_GPU_CDEF_SUM=N on the
+   * host; zero, i.e. the normal filter, unless that variable is set). This is
+   * what showed that a dynamically indexed read of the DIR table returned
+   * (0, 0): probe 3, the first secondary tap, came back as the centre sample. */
+  if (pc.probe != 0u) {
+    int v = 0;
+    if (pc.probe == 1u) {
+      v = vsum + 4096;  /* tap sum, biased to stay non-negative */
+    } else if (pc.probe == 2u) {
+      v = x;  /* centre sample */
+    } else if (pc.probe == 3u) {
+      const ivec2 d0 = dir_offset((dir + 2) & 7, 0);
+      v = at(i + d0.x, j + d0.y);  /* first secondary tap, k = 0 */
+    } else if (pc.probe == 4u) {
+      v = pri_damping * 100 + sec_damping;
+    } else if (pc.probe == 5u) {
+      v = at(i, j + 1);  /* explicit right neighbour */
+    } else if (pc.probe == 6u) {
+      v = at(i + 1, j);  /* explicit lower neighbour */
+    } else if (pc.probe == 7u) {
+      v = dir_offset(2, 0).x + 10 * dir_offset(2, 0).y;
+    }
+    out_px[i * int(pc.dstride) + j] = uint(v);
     return;
   }
   int y = x + ((8 + vsum - (vsum < 0 ? 1 : 0)) >> 4);

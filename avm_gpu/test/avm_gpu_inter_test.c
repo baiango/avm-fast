@@ -135,6 +135,14 @@ int main(void) {
   uint16_t *plane = malloc(sizeof(uint16_t) * SRC_W * SRC_H);
   if (!plane) return 1;
   for (int i = 0; i < SRC_W * SRC_H; i++) plane[i] = (uint16_t)(rnd() & 0x3ff);
+  if (getenv("INTER_PLANE_DUMP")) {
+    /* Lets the reference be recomputed outside the gate (e.g. in a script). */
+    printf("plane[0..7]:");
+    for (int i = 0; i < 8; i++) printf(" %d", plane[i]);
+    printf("\nplane row3 col3..10:");
+    for (int i = 0; i < 8; i++) printf(" %d", plane[3 * SRC_W + 3 + i]);
+    printf("\n");
+  }
 
   int failures = 0;
   uint16_t cpu[64 * DST_STRIDE], gpu[64 * DST_STRIDE];
@@ -297,8 +305,6 @@ int main(void) {
     }
   }
   free(pred2);
-
-  free(plane);
   /* Single-reference subpel prediction as av2_make_inter_predictor() does it
    * for an unscaled reference: av2_highbd_convolve_2d_sr_c() with the
    * encoder's ConvolveParams (round_0 = ROUND0_BITS, round_1 =
@@ -581,6 +587,13 @@ int main(void) {
     }
   }
 
+  /* Freed here, not before the sr sections: those read the plane, and freeing
+   * it earlier let the GPU call's own upload buffers be allocated over it, so
+   * the reference and the kernel read different data. GLIBC reuses a freed
+   * block straight away (the mismatch showed up on the NVIDIA box, where the
+   * freed bytes held 5264/38129/0 rather than the plane's values); the macOS
+   * allocator happened to leave them untouched, which is why this passed here. */
+  free(plane);
   avm_gpu_inter_destroy(ctx, inter);
   avm_gpu_ctx_destroy(ctx);
   printf("\n%s\n", failures ? "FAILED" : "ALL PARITY CASES PASSED");

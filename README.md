@@ -1,10 +1,12 @@
-# AVM-Vulkan
+# AVM-GPU
 
-> **Fork notice.** This is [`baiango/avm-vulkan`](https://github.com/baiango/avm-vulkan),
-> a fork of [AOMediaCodec/avm](https://github.com/AOMediaCodec/avm). Upstream
-> AVM is unchanged except for an optional Vulkan compute backend in `avm_gpu/`
-> (off by default, branch `vulkan`). See
-> [Vulkan compute backend](#vulkan-compute-backend-fork) below.
+> **Fork notice.** This is **AVM-GPU** (repository
+> [`baiango/avm-gpu`](https://github.com/baiango/avm-gpu)), a fork of
+> [AOMediaCodec/avm](https://github.com/AOMediaCodec/avm). Upstream AVM is
+> unchanged except for an optional GPU compute backend in `avm_gpu/` (off by
+> default, branch `vulkan`). The backend is Vulkan today, with native CUDA and
+> Metal planned; the project is named for the goal, not for one API. See
+> [GPU compute backend](#gpu-compute-backend-fork) below.
 
 ## Building
 
@@ -186,19 +188,84 @@ will be used unless you set the following flag when running the encoder:
     # --vmaf-model-path=path/to/model
 ~~~
 
-## Vulkan compute backend (fork)
+## GPU compute backend (fork)
 
 An optional, self-contained compute backend for the encoder, written in **C11
 against the Vulkan API directly** — no CUDA, no wgpu, no C++ in the module. It
-is **off by default** and **not wired into the encoder** yet; what exists is a
-small set of pixel kernels that are already proven bit-identical to AVM's C
-reference code.
+is **off by default**: every seam that uses it is switched on by an `AV2_GPU_*`
+environment variable, and with those unset the encode path is unchanged. The
+kernels cover SAD, variance/SSE, forward and inverse transforms, intra
+prediction, inter prediction (single, scaled, compound, CWP, warped), deblock,
+CDEF, CCSO and PC-Wiener restoration, each proven bit-identical to AVM's C
+reference by its own gate (see the table below).
 
-**Roadmap.** Vulkan runs through MoltenVK on Apple hardware and through the
-vendor driver elsewhere. **Native CUDA (NVIDIA) and Metal (Apple) backends are
-planned to replace Vulkan on those platforms**, keeping the same kernel contracts
-and parity gates so the bitstream does not depend on the backend. Neither exists
-today; everything in `avm_gpu/` is Vulkan-only.
+**Roadmap: per-vendor kernels, one contract.** Vulkan runs through MoltenVK on
+Apple hardware and through the vendor driver elsewhere. It is a correctness
+reference, not the destination: each vendor gets **its own kernels in its own
+toolchain**, and the only thing shared between them is the contract — the C
+reference each kernel is checked against and the gates in this repository, so
+the bitstream cannot depend on the backend.
+
+| platform | kernel language | host side | loaded as |
+|---|---|---|---|
+| NVIDIA | CUDA C++ (`.cu`, C++17) | C11, CUDA Driver API | cubin / PTX |
+| Apple | MSL 4.x (C++17-based) | C11 + one small Objective-C shim | `.metallib` |
+
+Those are the two platforms the project targets, because they are the two whose
+hardware it is developed and tested on. AMD (HIP/ROCm) and Intel (Level Zero)
+are **not** targets: a backend nobody can run is a claim nobody can verify, and
+the whole point of leaving Vulkan is to stop shipping code whose failures only
+show up on someone else's driver.
+
+No SYCL, no shims, no translation layers: a per-vendor kernel is written against
+the vendor's own toolchain and costs one build lane, which is cheaper than one
+more layer that hides every driver's semantics behind a "portable" API. None of
+the non-Vulkan backends exists yet; everything in `avm_gpu/` is Vulkan-only.
+
+**Why native backends, and not Vulkan everywhere.** Vulkan is the easiest thing
+to *write once* and the hardest to *maintain*: three costs showed up in this
+fork's own gates.
+
+- **Memory bugs are silent on some drivers and fatal on others.** A CCSO window
+  staging buffer that overran its allocation by one row (two in the chroma case)
+  ran for weeks under MoltenVK's allocator and died on the first glibc allocation
+  with `free(): corrupted unsorted chunks`. Nothing in the API or the validation
+  layer pointed at it; only a second allocator did.
+- **The same shader is not the same program.** `cdef.comp` read its direction
+  table with a dynamically indexed `const ivec2` array — legal GLSL — and
+  NVIDIA's compiler returned `(0, 0)` for every entry, so every tap read the
+  centre sample and the filter's sum collapsed to zero, while MoltenVK was
+  correct. The fix was to stop indexing the array dynamically at all.
+- **The gates double.** Correctness here is only claimed per driver, because the
+  failures above were driver-specific, so every OS × driver × buffer placement
+  needs its own run of the whole bit-exact suite: a second and third CI lane for
+  code that must produce one bitstream.
+- **The bug-fixing cost, which is the one that decides the question.** The
+  expectation for this port is at least **ten times** the bug-fixing effort of a
+  native compute API (CUDA, Metal) on the same hardware — all of it for defects
+  that exist only because the code goes through Vulkan: SPIR-V compilers that
+  disagree on legal shaders, a translation layer whose allocator hides memory
+  errors, portability-subset and alignment requirements, and validation layers
+  that stay quiet while a kernel reads the wrong samples. That number is a
+  projection from this port's own defect log, not a measurement — there is no
+  CUDA or Metal implementation in this repository to run against yet — but it is
+  the reason the Vulkan work stops at M0 instead of being optimised.
+
+That is not portability in any useful sense; it is **write once, debug
+everywhere** — one API to compile against, and a per-vendor debugging task for
+every kernel. Native CUDA and Metal keep the same kernel contracts and parity
+gates but remove MoltenVK's translation layer, the SPIR-V compiler differences
+and the extra CI lanes on the two platforms that matter.
+
+**Scope: M0 is the end of the Vulkan work.** M0 — kernels bit-exact against
+AVM's C reference, the encoder seams wired and gated on two drivers — is the
+last milestone this backend gets. **There will be no Vulkan performance work**:
+the throughput items (one submit per frame instead of one per call, per-frame
+batching, placement tuning, closing the remaining dispatch overhead) are
+dropped for Vulkan and will be done in the native CUDA and Metal backends,
+which inherit the kernel contracts and every gate in this repository. Vulkan
+stays in the tree as the reference implementation of those contracts — off by
+default, and it is not expected to make an encode faster.
 
 Everything lives in [`avm_gpu/`](avm_gpu/README.md); that file is the module
 documentation. This section is the short version.

@@ -256,8 +256,11 @@ add_dependencies(avm_gpu avm_gpu_shaders)
 # Encoder integration seam. avm_dsp/sad.c calls avm_gpu_hook_sad() when it is
 # built with AVM_GPU_SAD_HOOK; the hook is inert unless AV2_GPU_SAD=1, so the
 # default encode path is byte-identical.
+# avm_rtcd is the RTCD table itself: the variance seam needs to lower the
+# variance entries the hook is allowed to price to their C implementations,
+# because on x86 the SIMD ones never reach highbd_variance64().
 foreach (avm_gpu_hook_target avm_dsp_common avm_dsp_encoder avm_av2_common
-                             avm_av2_encoder avm_av2_decoder)
+                             avm_av2_encoder avm_av2_decoder avm_rtcd)
   if(TARGET ${avm_gpu_hook_target})
     target_compile_definitions(${avm_gpu_hook_target} PRIVATE AVM_GPU_HOOKS=1)
   endif()

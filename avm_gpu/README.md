@@ -1,4 +1,4 @@
-# avm_gpu — Vulkan compute backend for AVM
+# avm_gpu — the compute backend of AVM-GPU
 
 Status: **M0 complete, kernels growing.** Nine kernel families (`highbd SAD`,
 `highbd variance/SSE`, forward DCT (folded butterflies, every size up to 64), inverse DCT (DCT, ADST, IDTX, FLIPADST and the DDT substitutions,
@@ -248,7 +248,34 @@ AV2_GPU_SAD=1 AV2_GPU_SAD_STATS=1 ./avmenc --limit=3 --good --cpu-used=8 \
 ### Variance seam
 
 The variance seam sits in `highbd_variance64()`, so it sees every variance and
-SSE request of the encoder (4x4..256x256). Two things make it pay:
+SSE request of the encoder (4x4..256x256).
+
+That sentence is only true where the C implementation runs. On x86 the RTCD
+tables point the plain-variance entries at SSE2/AVX2 code that computes the
+values inline and never calls it, so with `AV2_GPU_VAR=1` the seam priced
+nothing at all: the encoder-parity gate's own guard ("the GPU variance path
+priced no blocks") failed on the NVIDIA box while macOS, whose variance is C
+everywhere, priced 5,261 blocks on the same clip. `avm_dsp_rtcd.c` therefore
+lowers the sizes the seam is allowed to price (`area >= AV2_GPU_VAR_MIN_AREA`,
+the seam's own threshold, 1024 by default) to their `_c` implementations right
+after the tables are filled, and leaves anything smaller on SIMD — those stay on
+the CPU by design and must not get slower. Variance is exact integer
+arithmetic, so the bitstream cannot depend on which implementation ran.
+`AV2_GPU_VAR_RTCD_DEBUG=1` prints what happened (`8x8 SIMD, 32x32 C`), and with
+the override in place the box prices 4,411 blocks on the gate clip and encodes
+to the CPU md5 (`cd833e6f...`).
+
+Two details cost a debugging round each:
+
+- The override must not use `avm_once()`: that helper holds **one** once-flag per
+  translation unit, so a second `avm_once()` call in the same file never runs.
+  It is called directly instead, which is idempotent because it only lowers
+  entries `setup_rtcd_internal()` has just filled.
+- The header `#define`s some sizes straight to their `_c` function (no SIMD
+  version exists for them), and a macro is not an lvalue; the override list is
+  the intersection of the sizes that are real pointers in all three bit depths.
+
+Two things make the seam pay:
 
 - **Content-keyed memo.** `(sse, sum)` is a pure function of the two blocks and
   their shape, so the key can be the content itself: a 64-bit FNV-1a over both
@@ -520,76 +547,121 @@ encoder speedup; the NVIDIA boxes are where the throughput case has to be made.
       rotate clip, i.e. a loss on unified memory)
 - [x] docs, CMake option, ctest wiring (`ctest -R avm_gpu_`)
 
-## Open cross-driver issues (NVIDIA, Vulkan 1.4.312)
+## Running on a second driver (NVIDIA, Vulkan 1.4.312)
 
-Gates on the box: 24 of 29 pass. Two fixes have landed since the list was first
-written (RTCD initialisation, below, and the CCSO staging bug, which was heap
-corruption). What is left looks like one class of bug:
+The gates were first run on a second driver on a remote machine: NVIDIA GeForce
+RTX 5070 Ti, driver 580, Vulkan 1.4.312, with the Khronos 1.4 headers and a
+loader built from source (Ubuntu's 1.3.275 packages are rejected by
+`avm_gpu`'s `#error`). Fifteen of twenty-five gates passed on the first run,
+which is how the defects below were found — five of them, all Vulkan-layer or
+driver-layer, none of them a kernel that was wrong on paper. That ratio is the
+argument that Vulkan maintenance costs at least an order of magnitude more time
+than a native compute API would (see "Why native backends" in the repository
+README).
 
-- **Reads of memory the host did not upload for that call.** `inter_test` and
-  `inter_test_arena` fail their `sr` cases at bd10, and the number of failing
-  cases is **not stable**: three runs of the same binary reported 23, 23 and 26
-  mismatches. The CDEF failure below is the same shape at smaller scale - one
-  sample per block whose tap sum comes out ~0 on the GPU where the reference's
-  is ~-9. A kernel reading a few samples outside what that call uploaded sees
-  whatever the buffer held from an earlier call: stale bytes on NVIDIA, zeros on
-  MoltenVK (whose staging copies start zeroed), which is why only the NVIDIA box
-  shows it and why the count drifts. The Khronos validation layer reports
-  nothing because those reads stay inside the declared binding.
-- **CDEF is deterministic, and not the same class**: unlike inter, three runs
-  report the same five failing cases with the same sample counts (1, 14, 16, 2,
-  12), so it is an arithmetic difference rather than stale memory. The case is
-  `dir 0`, primary 4, secondary 2, primary damping 4/6. `CDEF_DUMP=1` prints the
-  bordered window the taps can reach (rows -2..+9, columns -4..+11), the input
-  block, the reference block and the GPU block; the first case comes down to row
-  6 of column 7 (input 937, reference 936, GPU 937, i.e. a tap sum of about -9
-  against the GPU's ~0). Excluded by inspection so far, all matching the
-  reference exactly: the eight direction entries and their `dir +/- 2` secondary
-  offsets, the `pri_strength >> coeff_shift & 1` tap selection, `constrain()`
-  including its `damping - msb(threshold)` shift, the sentinel handling in the
-  min/max clamp, the `(8 + sum - (sum < 0)) >> 4` rounding and the final clamp.
-  The kernel's own numbers were then measured with `AVM_GPU_CDEF_SUM=N`, which
-  reuses `cdef.comp`'s unused final push constant to make the shader emit a
-  probe instead of the filtered pixel (`CDEF_DUMP_CASE=1` pins the dump to this
-  configuration):
+### 1. The gates never initialised RTCD
 
-      probe 1 (tap sum)              0        reference -8 (hand-computed from the
-                                               dumped window: -6 primary -2 secondary)
-      probe 2 (centre sample)        937      correct
-      probe 3 (first secondary tap)  937      = the centre, should be 502
-      probe 4 (dampings)             4,5      correct
-      probe 5 (explicit right nbr)   502      correct
-      probe 6 (explicit lower nbr)   385      correct
-      probe 7 (DIR[2][0], constant)  (0,1)    correct
+`pcwiener_test` segfaulted calling address 0 from `apply_pc_wiener_highbd()`,
+and `inter_test` failed every `sr` case at bd10. Both are RTCD function
+pointers: arm64 resolves them to the C functions at link time, x86 leaves them
+NULL until `av2_rtcd()` / `avm_dsp_rtcd()` fill the tables - which the encoder
+and decoder do at init and no gate did. All gates now call both, like the
+encoder.
 
-  So `idx()`, `at()` and the table itself are right, and so are the push
-  constants, but a **dynamically indexed lookup into the `DIR` constant array
-  yields (0,0)** inside the loop: every tap then reads the centre, every diff is
-  0 and the sum collapses to 0. Rewriting the secondary index as an explicit
-  wrap (`dir + 2 >= 8 ? dir - 6 : dir + 2`) did not change it, so the next
-  change is to stop indexing the array dynamically at all and return the eight
-  offsets from a `switch` with literal values.
-- `inter_seam_test` reports "Not Run" on the box because its target is not part
-  of the target list used there.
+### 2. The CCSO window staged its destination one row too small
 
-The next probe for both is to dump the *uploaded window* against the samples each
-kernel actually reads (the CDEF case is small enough to do by hand), rather than
-to keep looking at the arithmetic, which matches the reference.
+`avm_gpu_ccso_block_window()` allocated `(dv + y_end)` rows but told
+`avm_gpu_ccso_block()` it had `win_h = y_end + 2`, and that function copies
+`pic_h` rows in and back out: one row past the allocation (two in the chroma
+case, where it is `2 * y_end + 4`). glibc reported `free(): corrupted unsorted
+chunks`; MoltenVK's allocator absorbed it. The staged buffer is now exactly as
+tall as the row count passed down, its stride is `max(plane stride, window
+width)` so the window cannot overrun a row at the right edge, and columns past
+the plane's stride repeat the row's last sample instead of reading past it.
 
-### Fixed here: the gates never initialised RTCD
+### 3. CDEF indexed a constant array dynamically, and NVIDIA returned (0, 0)
 
-`inter_test` failed only at `bd10` and `pcwiener_test` segfaulted at address 0
-called from `apply_pc_wiener_highbd()`. Both are RTCD function pointers that are
-NULL on x86 until the tables are set up and statically resolved on arm64, and the
-gates call AVM's own reference functions without the `av2_rtcd(); avm_dsp_rtcd();`
-that the encoder and decoder do at init. All fifteen gates now call them, which
-took the box from 15/25 to 23/29 passing and left the MoltenVK suite at 29/29.
+`cdef_test` failed five cases, deterministically, 1 to 16 samples each, always
+`dir 0`, primary 4, secondary 2, damping 4/6. `CDEF_DUMP=1` prints the bordered
+window the taps can reach and the three blocks; `CDEF_DUMP_CASE=1` pins the dump
+to that configuration; `AVM_GPU_CDEF_SUM=N` makes the shader emit a probe
+instead of the filtered pixel. For the first differing sample (row 6, column 7,
+input 937, reference 936) the probes read:
+
+    probe 1 (tap sum)              0        reference -8, hand-computed from the
+                                             dumped window (-6 primary, -2 secondary)
+    probe 2 (centre sample)        937      correct
+    probe 3 (first secondary tap)  937      = the centre, should be 502
+    probe 4 (dampings)             4,5      correct
+    probe 5 (explicit right nbr)   502      correct
+    probe 6 (explicit lower nbr)   385      correct
+    probe 7 (constant table entry) (0,1)    correct
+
+So `idx()`, `at()`, the push constants and the table contents were all right,
+while `DIR[(dir + 2) & 7][k]` - a dynamically indexed read of a `const ivec2`
+array - came back as `(0, 0)`. Every tap then read the centre sample, every
+difference was 0 and the sum collapsed to 0. Folding the index with an explicit
+wrap (`dir + 2 >= 8 ? dir - 6 : dir + 2`) did not help. The offsets are now
+returned from `dir_offset()`, a `switch` over literals, and `PRI_TAPS` became a
+`switch` too. A controlled A/B on the box, same tree and same gate: dynamic
+`DIR` reproduces exactly the five failing cases, the `switch` passes all 5760.
+
+`SEC_TAPS[k]` is still a dynamically indexed `const int` array and passes there,
+so the hazard is specific to arrays of vectors, not to dynamic indexing as such.
+
+### 4. `inter_test` used its source plane after freeing it
+
+The `sr`, scaled-`sr` and CWP-with-conv sections read `plane`, but `free(plane)`
+ran before them. glibc hands the block straight back to the next allocation, so
+the GPU call's own upload buffers were placed over the plane: the C reference
+and the kernel then filtered different data. That is why the mismatch count
+drifted between identical runs (23, 23, 26) and why it never appeared on macOS,
+whose allocator left the freed bytes alone. The gate now frees the plane at the
+end; `INTER_PLANE_DUMP=1` prints a few samples of it so the reference can be
+recomputed outside the gate.
+
+### 5. The variance seam was invisible on x86
+
+`avm_gpu_encoder_parity` failed on the box with its own guard: "the GPU variance
+path priced no blocks". The same clip on macOS priced 5,261 blocks. The seam
+lives in `highbd_variance64()`, the C implementation, and on x86 the RTCD tables
+point the plain-variance entries at SSE2/AVX2 code that never calls it; arm64
+has no SIMD variance, which is why this never showed here. `avm_dsp_rtcd.c` now
+lowers the entries the seam is allowed to price (area at least
+`AV2_GPU_VAR_MIN_AREA`) to their `_c` versions after the tables are filled and
+leaves the rest on SIMD. See the "Variance seam" section for the two traps
+(`avm_once()`'s single per-TU once-flag, and sizes the header `#define`s). With
+the fix the box prices 4,411 blocks on the gate clip and keeps the CPU md5.
 
 ## Not done (M1/M2)
 
-- Native CUDA (NVIDIA) and Metal (Apple) backends to replace Vulkan on those
-  platforms; today every kernel, gate and seam in this directory is Vulkan via
-  MoltenVK or the vendor driver. See the note at the top.
+**Vulkan stops at M0.** M0 — every kernel bit-exact, every seam wired and gated
+on two drivers — is the last milestone this Vulkan backend gets, so the M1 and
+M2 items below are **not planned for Vulkan**. They move to the native CUDA
+(NVIDIA) and Metal (Apple) backends, which keep the kernel contracts and the
+gates in this directory.
+
+- Throughput (M1), all of which is dispatch-bound today, not kernel-bound: one
+  submit per frame instead of one dispatch per call, folding the seams into
+  AVM's own per-frame batching, and the remaining per-call fence round trips
+  (~0.2 ms through MoltenVK, which is why small blocks are thresholded to the
+  CPU today). The measured state is recorded under "Measured" - the Vulkan path
+  is slower than the CPU on both drivers and is not expected to become faster
+  here.
+- Buffer placement (the `AV2_GPU_ARENA` path): kept as a correctness experiment
+  (both placements are gated), not to be tuned for Vulkan.
+- Per-vendor native kernels to replace Vulkan, decided: **NVIDIA → CUDA C++**
+  (`.cu`, C++17, loaded as cubin/PTX through the Driver API) and **Apple →
+  MSL 4.x** (C++17-based, `.metallib` through a small Objective-C shim); host
+  code stays C11 on both. AMD and Intel are not targets - there is no hardware
+  to develop or verify them on, and an unverifiable backend is the kind of claim
+  this project is leaving Vulkan to avoid. No SYCL or other translation layer:
+  what is shared is
+  the kernel contract and the gates in this directory, not the source; a
+  per-vendor kernel costs one build lane, which is cheaper than a layer that
+  hides every driver's semantics behind a "portable" API. Today every kernel,
+  gate and seam here is Vulkan via MoltenVK or the vendor driver. See the
+  roadmap table in the repository README.
 - Entropy coding, CDF state, headers, rate control: CPU by design.
 - Compound warped prediction (a warp on a two-reference block) is on the GPU and
   is proven at stream level. The kernels write the 16-bit conv buffer for the

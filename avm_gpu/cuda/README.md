@@ -155,6 +155,30 @@ The measurement is clamped to [1, 30] us because a loaded machine (another encod
 sharing the GPU) inflated it to 158 us and pushed every threshold out of reach;
 clamping high is the safe direction, since the seams then decline rather than pay.
 
+## Measured: the device-resident search
+
+`AV2_GPU_SEARCH=1` (off by default, and it changes the search trajectory, so it
+never backs the bit-exact default) replaces `diamond_search_sad()`'s candidate
+loop with one launch: `avm_gpu_cuda_sad_box` prices every position of the box
+around the start mv (radius `AV2_GPU_SEARCH_RADIUS`, default 16) and folds
+(cost, index) into one word with `atomicMin`, so a search costs one upload, one
+launch and one download.
+
+It works, and it is much slower: 640x360, cpu-used 8, one frame measured
+**129.8 s against ~2.3 s of CPU** for that frame. The reason is in the counter -
+**454,479 searches per frame** (`454479 SAD blocks`), i.e. ~500 per 16x16 block,
+because AV2's mesh search calls the full-pel search once per mesh point. At a
+8-30 us round trip per call that is 130 s of pure latency, whatever the kernel
+does inside.
+
+That is the answer to "why is the seam never faster": the seam granularity, not
+the kernel, is the wall. Making GPUs pay requires the searches to be *batched* -
+one round trip per frame (or per row of blocks) - which means AV2's search loop
+has to hand the GPU a queue of blocks instead of one block at a time. That is the
+M2 change, and this fast path is its measured starting point: the kernel exists
+and is correct enough to run a whole encode, the plumbing around it is what has
+to change.
+
 What the gates do *not* fix: a per-call seam can never beat an AVX2 CPU on a
 single 16x16 SAD, so with the default thresholds the GPU declines the small
 blocks and an encode runs at CPU speed. Making the GPU win means moving the work

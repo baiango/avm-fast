@@ -41,6 +41,12 @@ int avm_gpu_cuda_sad_create(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad **sad,
     free(sd);
     return -1;
   }
+  if (avm_gpu_cuda_kernel_load(ctx, AVM_GPU_CUDA_SAD_PTX_PATH, "avm_gpu_cuda_sad_box",
+                               &sd->kernel_box, err) != 0) {
+    avm_gpu_cuda_kernel_free(&sd->kernel);
+    free(sd);
+    return -1;
+  }
   *sad = sd;
   return 0;
 }
@@ -49,6 +55,7 @@ void avm_gpu_cuda_sad_destroy(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad) {
   (void)ctx;
   if (!sad) return;
   avm_gpu_cuda_kernel_free(&sad->kernel);
+  avm_gpu_cuda_kernel_free(&sad->kernel_box);
   avm_gpu_cuda_buf_free(&sad->arena);
   free(sad->src_host);
   free(sad->ref_host);
@@ -163,5 +170,93 @@ int avm_gpu_cuda_sad_run(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
   avm_gpu_cuda_buf costs = { costd, cost_bytes };
   if (avm_gpu_cuda_download(ctx, &costs, cost, cost_bytes, err) != 0)
     return -1;
+  return 0;
+}
+
+typedef struct avm_gpu_cuda_sad_box_params {
+  int bw;
+  int bh;
+  int src_stride;
+  int ref_stride;
+  int nx;
+  int ny;
+} avm_gpu_cuda_sad_box_params;
+
+int avm_gpu_cuda_sad_search(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
+                            const uint16_t *src, int src_stride,
+                            const uint16_t *ref, int ref_stride, int bw,
+                            int bh, int left, int right, int top, int bottom,
+                            int *best_x, int *best_y, uint32_t *best_sad,
+                            char err[AVM_GPU_CUDA_ERR_LEN]) {
+  if (!src || !ref || !best_x || !best_y || !best_sad) {
+    snprintf(err, AVM_GPU_CUDA_ERR_LEN, "bad search request");
+    return -1;
+  }
+  if (bw <= 0 || bh <= 0 || left > right || top > bottom) {
+    snprintf(err, AVM_GPU_CUDA_ERR_LEN, "bad search box");
+    return -1;
+  }
+  const int nx = right - left + 1;
+  const int ny = bottom - top + 1;
+  if ((int64_t)nx * ny > (int64_t)1 << 22) {
+    snprintf(err, AVM_GPU_CUDA_ERR_LEN, "search box too large");
+    return -1;
+  }
+
+  /* One packed request: [window | dense src block | best word]. The window is
+   * the reference region the box covers, so the kernel indexes it directly. */
+  const size_t box_w = (size_t)nx + (size_t)bw - 1;
+  const size_t box_h = (size_t)ny + (size_t)bh - 1;
+  const size_t box_n = box_w * box_h;
+  const size_t src_n = (size_t)bw * (size_t)bh;
+  size_t req = (box_n + src_n) * sizeof(uint16_t);
+  req = (req + 15) & ~(size_t)15; /* the best word must be 16-byte aligned */
+  const size_t req_bytes = req + sizeof(unsigned int);
+  unsigned char *stage =
+      avm_gpu_cuda_stage(ctx, req_bytes, err);
+  if (!stage) return -1;
+  uint16_t *win = (uint16_t *)stage;
+  for (size_t r = 0; r < box_h; r++) {
+    memcpy(win + r * box_w,
+           ref + (size_t)top * ref_stride + left + r * (size_t)ref_stride,
+           box_w * sizeof(uint16_t));
+  }
+  uint16_t *src_dense = win + box_n;
+  for (int r = 0; r < bh; r++) {
+    memcpy(src_dense + (size_t)r * bw, src + (size_t)r * src_stride,
+           (size_t)bw * sizeof(uint16_t));
+  }
+  unsigned int *packed = (unsigned int *)(stage + req);
+  *packed = 0xffffffffu;
+
+  avm_gpu_cuda_buf *arena = &sad->arena;
+  if (req_bytes > sad->arena_cap) {
+    if (avm_gpu_cuda_buf_reserve(ctx, arena, req_bytes, err) != 0) return -1;
+    sad->arena_cap = req_bytes;
+  }
+  if (avm_gpu_cuda_upload(ctx, stage, req_bytes, arena, err) != 0) return -1;
+
+  const avm_gpu_cuda_sad_box_params bp = { bw, bh, bw, (int)box_w, nx, ny };
+  CUdeviceptr src_d = arena->ptr + box_n * sizeof(uint16_t);
+  CUdeviceptr win_d = arena->ptr;
+  CUdeviceptr best_d = arena->ptr + req;
+  void *args[] = { &src_d, &win_d, &best_d, (void *)&bp };
+  const unsigned bx = 8, by = 8;
+  const unsigned gx = (unsigned)((nx + (int)bx - 1) / (int)bx);
+  const unsigned gy = (unsigned)((ny + (int)by - 1) / (int)by);
+  if (avm_gpu_cuda_launch_2d(ctx, &sad->kernel_box, gx, gy, bx, by, args, 0,
+                             err) != 0)
+    return -1;
+  avm_gpu_cuda_buf one = { best_d, sizeof(unsigned int) };
+  unsigned int res = 0;
+  if (avm_gpu_cuda_download(ctx, &one, &res, sizeof(res), err) != 0) return -1;
+  if (res == 0xffffffffu) {
+    snprintf(err, AVM_GPU_CUDA_ERR_LEN, "empty search box");
+    return -1;
+  }
+  const int idx = (int)(res & 0xffffu);
+  *best_sad = res >> 16;
+  *best_x = left + (idx % nx);
+  *best_y = top + (idx / nx);
   return 0;
 }

@@ -112,6 +112,7 @@ static hook_state g_hook;
  * couple of loads, not a mutex round trip (1.1 M declines cost 2.5 s of an
  * otherwise 22.7 s encode). */
 static int g_active;
+static int g_search; /* AV2_GPU_SEARCH=1: device-resident search */
 static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -207,6 +208,10 @@ static int hook_init_locked(void) {
                               : 1e9;
       g_hook.min_area = (int)area;
     }
+  }
+  {
+    const char *se = getenv("AV2_GPU_SEARCH");
+    g_search = se && !strcmp(se, "1");
   }
   g_min_area = g_hook.min_area;
   g_active = 1;
@@ -445,4 +450,42 @@ void avm_gpu_hook_sad_scope_end(void) {
   g_hook.scope = 0;
   g_hook.resident_src = NULL;
   pthread_mutex_unlock(&g_lock);
+}
+
+int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
+                        int ref_stride, int bw, int bh, int col_min,
+                        int col_max, int row_min, int row_max, int *best_col,
+                        int *best_row, unsigned int *best_sad) {
+  if (!src || !ref || !best_col || !best_row || !best_sad) return 0;
+  /* Opt-in: the answer comes from a different trajectory than the CPU diamond,
+   * so this never runs under the bit-exact default. */
+  if (!g_search) return 0;
+  if (bw <= 0 || bh <= 0 || bw > HOOK_MAX_BLOCK || bh > HOOK_MAX_BLOCK) return 0;
+  if (getenv("AV2_GPU_SEARCH_DEBUG"))
+    fprintf(stderr, "search: %dx%d box [%d..%d]x[%d..%d]\n", bw, bh, col_min,
+            col_max, row_min, row_max);
+
+  pthread_mutex_lock(&g_lock);
+  int handled = 0;
+  char err[AVM_GPU_CUDA_ERR_LEN];
+  if (hook_init_locked()) {
+    int bx = 0, by = 0;
+    uint32_t sad = 0;
+    if (avm_gpu_cuda_sad_search(g_hook.ctx, g_hook.sad, src, src_stride, ref,
+                                ref_stride, bw, bh, col_min, col_max, row_min,
+                                row_max, &bx, &by, &sad, err) == 0) {
+      *best_col = bx;
+      *best_row = by;
+      *best_sad = sad;
+      g_hook.blocks++;
+      handled = 1;
+      if (getenv("AV2_GPU_SEARCH_DEBUG"))
+        fprintf(stderr, "search ok %dx%d mv %d,%d sad %u\n", bw, bh, bx, by,
+                sad);
+    } else if (getenv("AV2_GPU_SEARCH_DEBUG")) {
+      fprintf(stderr, "search fallback %dx%d: %s\n", bw, bh, err);
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  return handled;
 }

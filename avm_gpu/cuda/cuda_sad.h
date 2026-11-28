@@ -35,6 +35,7 @@ typedef struct avm_gpu_cuda_sad_pos {
  */
 typedef struct avm_gpu_cuda_sad {
   avm_gpu_cuda_kernel kernel;
+  avm_gpu_cuda_kernel kernel_box; /* the fast search box */
   avm_gpu_cuda_buf arena;
   uint16_t *src_host, *ref_host; /* cached plane contents */
   size_t src_cap, ref_cap;       /* samples */
@@ -65,6 +66,13 @@ int avm_gpu_cuda_sad_run(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
                          const avm_gpu_cuda_sad_pos *blocks, int n, int bw,
                          int bh, uint32_t *cost,
                          char err[AVM_GPU_CUDA_ERR_LEN]);
+
+int avm_gpu_cuda_sad_search(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
+                            const uint16_t *src, int src_stride,
+                            const uint16_t *ref, int ref_stride, int bw,
+                            int bh, int left, int right, int top, int bottom,
+                            int *best_x, int *best_y, uint32_t *best_sad,
+                            char err[AVM_GPU_CUDA_ERR_LEN]);
 
 #ifdef __cplusplus
 } /* extern "C" */

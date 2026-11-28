@@ -63,6 +63,11 @@ int avm_gpu_hook_sad_multi(const uint16_t *src, int src_stride,
                            const uint16_t *const *ref_ptrs, int ref_stride,
                            int width, int height, int n, unsigned int *sad);
 
+int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
+                        int ref_stride, int bw, int bh, int col_min,
+                        int col_max, int row_min, int row_max, int *best_col,
+                        int *best_row, unsigned int *best_sad);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

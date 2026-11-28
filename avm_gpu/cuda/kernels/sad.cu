@@ -40,3 +40,36 @@ extern "C" __global__ void avm_gpu_cuda_sad(const unsigned short *src,
   }
   cost[c] = acc;
 }
+
+/* Device-resident search (opt-in fast path, AV2_GPU_SEARCH=1): one thread per
+ * candidate position of the block's search box. Each thread prices the block at
+ * its position and folds (cost, index) into one packed word with atomicMin, so a
+ * whole search costs one launch and four bytes back. */
+typedef struct avm_gpu_cuda_sad_box_params {
+  int bw;
+  int bh;
+  int src_stride;
+  int ref_stride;
+  int nx;
+  int ny;
+} avm_gpu_cuda_sad_box_params;
+
+extern "C" __global__ void avm_gpu_cuda_sad_box(const unsigned short *src,
+                                               const unsigned short *ref,
+                                               unsigned int *best,
+                                               avm_gpu_cuda_sad_box_params p) {
+  const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+  if (x >= p.nx || y >= p.ny) return;
+  unsigned int acc = 0;
+  for (int r = 0; r < p.bh; ++r) {
+    const unsigned short *a = src + r * p.src_stride;
+    const unsigned short *b = ref + y * p.ref_stride + x + r * p.ref_stride;
+    for (int c = 0; c < p.bw; ++c) {
+      const int d = (int)a[c] - (int)b[c];
+      acc += (unsigned)(d < 0 ? -d : d);
+    }
+  }
+  const unsigned int packed = (acc << 16) | (unsigned)(y * p.nx + x);
+  atomicMin(best, packed);
+}

@@ -1791,6 +1791,40 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   int best_site = 0;
   int is_off_center = 0;
 
+#if defined(AVM_GPU_HOOKS)
+  /* Device-resident search (opt-in, AV2_GPU_SEARCH=1): the whole search box is
+   * priced in one launch and comes back as one best mv. It replaces the diamond
+   * trajectory, so by construction the stream differs from the CPU's. */
+  {
+    int gpu_col = 0, gpu_row = 0;
+    unsigned int gpu_sad = 0;
+    const char *rad_env = getenv("AV2_GPU_SEARCH_RADIUS");
+    const int rad = rad_env && *rad_env ? atoi(rad_env) : 16;
+    int c = start_mv.col, r = start_mv.row;
+    if (c < ms_params->mv_limits.col_min) c = ms_params->mv_limits.col_min;
+    if (c > ms_params->mv_limits.col_max) c = ms_params->mv_limits.col_max;
+    if (r < ms_params->mv_limits.row_min) r = ms_params->mv_limits.row_min;
+    if (r > ms_params->mv_limits.row_max) r = ms_params->mv_limits.row_max;
+    int cmin = c - rad, cmax = c + rad, rmin = r - rad, rmax = r + rad;
+    if (cmin < ms_params->mv_limits.col_min) cmin = ms_params->mv_limits.col_min;
+    if (cmax > ms_params->mv_limits.col_max) cmax = ms_params->mv_limits.col_max;
+    if (rmin < ms_params->mv_limits.row_min) rmin = ms_params->mv_limits.row_min;
+    if (rmax > ms_params->mv_limits.row_max) rmax = ms_params->mv_limits.row_max;
+    if (avm_gpu_hook_search(
+            src->buf, src->stride, ref->buf, ref->stride,
+            block_size_wide[ms_params->bsize], block_size_high[ms_params->bsize],
+            cmin, cmax, rmin, rmax, &gpu_col, &gpu_row, &gpu_sad)) {
+      best_mv->row = gpu_row;
+      best_mv->col = gpu_col;
+      /* second_best_mv is optional, as in the CPU search's own writes. */
+      if (second_best_mv) *second_best_mv = *best_mv;
+      if (num00) *num00 = 0;
+      avm_gpu_hook_sad_scope_end();
+      return (int)gpu_sad;
+    }
+  }
+#endif
+
   clamp_fullmv(&start_mv, &ms_params->mv_limits);
 
   // search_step determines the length of the initial step and hence the number

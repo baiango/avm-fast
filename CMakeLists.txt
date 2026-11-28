@@ -1208,6 +1208,16 @@ setup_avm_install_targets()
 
 # Vulkan compute backend. Off by default; see avm_gpu/README.md.
 option(AV2_ENABLE_VULKAN "Build the Vulkan compute backend in avm_gpu/" OFF)
+# CUDA compute backend (per-vendor kernels; see the roadmap in README.md). The
+# two backends both implement the avm_gpu/hook_*.h seams, so only one can be
+# built in a given configuration.
+option(AV2_ENABLE_CUDA "Build the CUDA compute backend in avm_gpu/cuda/" OFF)
+if(AV2_ENABLE_VULKAN AND AV2_ENABLE_CUDA)
+  message(
+    FATAL_ERROR
+      "AV2_ENABLE_VULKAN and AV2_ENABLE_CUDA both implement the avm_gpu seams; "
+      "enable one.")
+endif()
 if(AV2_ENABLE_VULKAN)
   # AVM drives its own tests, so ctest is not enabled globally; the avm_gpu
   # parity gate needs it to be visible from the build root.
@@ -1215,4 +1225,10 @@ if(AV2_ENABLE_VULKAN)
     enable_testing()
   endif()
   add_subdirectory(avm_gpu)
+endif()
+if(AV2_ENABLE_CUDA)
+  if(ENABLE_TESTS)
+    enable_testing()
+  endif()
+  add_subdirectory(avm_gpu/cuda)
 endif()

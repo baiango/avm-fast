@@ -1,0 +1,82 @@
+#
+# Copyright (c) 2021, Alliance for Open Media. All rights reserved
+#
+# This source code is subject to the terms of the BSD 3-Clause Clear License and
+# the Alliance for Open Media Patent License 1.0. If the BSD 3-Clause Clear
+# License was not distributed with this source code in the LICENSE file, you
+# can obtain it at aomedia.org/license/software-license/bsd-3-c-c/.  If the
+# Alliance for Open Media Patent License 1.0 was not distributed with this
+# source code in the PATENTS file, you can obtain it at
+# aomedia.org/license/patent-license/.
+#
+if(NOT AV2_ENABLE_CUDA)
+  return()
+endif()
+
+# The host side is C11 and talks to the CUDA *Driver* API, so the kernels are
+# compiled ahead of time to PTX by nvcc and loaded by path, exactly like the
+# Vulkan backend loads SPIR-V. PTX (not cubin) so the driver picks the right
+# translation for whichever card runs it.
+find_program(
+  AVM_GPU_NVCC
+  NAMES nvcc
+  HINTS "${CUDA_HOME}/bin" /usr/local/cuda/bin
+  REQUIRED)
+find_path(AVM_GPU_CUDA_INCLUDE_DIR cuda.h HINTS "${CUDA_HOME}/include"
+          /usr/local/cuda/include REQUIRED)
+find_library(AVM_GPU_CUDA_LIBRARY NAMES cuda REQUIRED)
+# CUDA 13 supports compute_75 and newer; PTX for a virtual architecture is
+# JIT-compiled by the driver, so one build covers Ampere and later.
+set(AVM_GPU_CUDA_ARCH
+    "compute_75"
+    CACHE STRING "Virtual architecture the kernels are compiled for (PTX)")
+
+set(AVM_GPU_CUDA_PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+set(AVM_GPU_KERNEL_NAMES sad variance)
+set(AVM_GPU_CUDA_PTX_ALL "")
+foreach(name ${AVM_GPU_KERNEL_NAMES})
+  set(ptx "${AVM_GPU_CUDA_PTX_DIR}/${name}.ptx")
+  add_custom_command(
+    OUTPUT "${ptx}"
+    COMMAND
+      "${AVM_GPU_NVCC}" -ptx -std=c++17 -arch=${AVM_GPU_CUDA_ARCH}
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/${name}.cu" -o "${ptx}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/${name}.cu"
+    COMMENT "avm_gpu cuda: ${name}.cu -> ${name}.ptx"
+    VERBATIM)
+  list(APPEND AVM_GPU_CUDA_PTX_ALL "${ptx}")
+  set(AVM_GPU_CUDA_${name}_PTX "${ptx}")
+endforeach()
+add_custom_target(avm_gpu_cuda_kernels DEPENDS ${AVM_GPU_CUDA_PTX_ALL})
+
+add_library(
+  avm_gpu_cuda STATIC "${CMAKE_CURRENT_SOURCE_DIR}/cuda_ctx.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_sad.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_var.c")
+target_include_directories(
+  avm_gpu_cuda PUBLIC "${AVM_ROOT}" "${AVM_GPU_CUDA_INCLUDE_DIR}"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+target_compile_definitions(
+  avm_gpu_cuda
+  PRIVATE AVM_GPU_CUDA_SAD_PTX_PATH="${AVM_GPU_CUDA_sad_PTX}"
+          AVM_GPU_CUDA_VARIANCE_PTX_PATH="${AVM_GPU_CUDA_variance_PTX}")
+target_link_libraries(avm_gpu_cuda PUBLIC "${AVM_GPU_CUDA_LIBRARY}")
+add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
+
+if(TARGET avm)
+  target_link_libraries(avm PUBLIC avm_gpu_cuda)
+endif()
+
+if(ENABLE_TESTS)
+  add_executable(avm_gpu_cuda_sad_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_sad_test.c")
+  target_link_libraries(avm_gpu_cuda_sad_test PRIVATE avm_gpu_cuda avm)
+  add_test(NAME avm_gpu_cuda_sad_test COMMAND avm_gpu_cuda_sad_test)
+  set_tests_properties(avm_gpu_cuda_sad_test PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(avm_gpu_cuda_var_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_var_test.c")
+  target_link_libraries(avm_gpu_cuda_var_test PRIVATE avm_gpu_cuda avm)
+  add_test(NAME avm_gpu_cuda_var_test COMMAND avm_gpu_cuda_var_test)
+  set_tests_properties(avm_gpu_cuda_var_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()

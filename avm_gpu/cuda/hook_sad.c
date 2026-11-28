@@ -437,6 +437,15 @@ int avm_gpu_hook_sad_multi(const uint16_t *src, int src_stride,
   return handled;
 }
 
+/* Two plain loads, no lock: the search calls this once per search (454k times
+ * on a 10-frame 640x360 encode) and skips its whole GPU bookkeeping when the
+ * answer is no. */
+int avm_gpu_hook_sad_wants(int width, int height) {
+  return g_active && width * height >= g_min_area;
+}
+
+int avm_gpu_hook_search_enabled(void) { return g_search; }
+
 /* The CUDA kernel holds its planes on the device per call, so the residency
  * scope only has to report that a resident source is in effect. */
 void avm_gpu_hook_sad_scope_begin(void) {

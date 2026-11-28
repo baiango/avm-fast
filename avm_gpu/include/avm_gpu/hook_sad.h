@@ -63,6 +63,17 @@ int avm_gpu_hook_sad_multi(const uint16_t *src, int src_stride,
                            const uint16_t *const *ref_ptrs, int ref_stride,
                            int width, int height, int n, unsigned int *sad);
 
+/*
+ * Lock-free test: would the SAD seam price a width x height block? False for a
+ * block the break-even gate declines (and whenever the seam is inert). The
+ * search uses it to skip the batch queue and the lookahead cache for a block it
+ * would only fall back on, instead of building them and then pricing on the CPU.
+ */
+int avm_gpu_hook_sad_wants(int width, int height);
+
+/* 1 when the opt-in device search is enabled (AV2_GPU_SEARCH=1). */
+int avm_gpu_hook_search_enabled(void);
+
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
                         int ref_stride, int bw, int bh, int col_min,
                         int col_max, int row_min, int row_max, int *best_col,

@@ -1794,8 +1794,10 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
 #if defined(AVM_GPU_HOOKS)
   /* Device-resident search (opt-in, AV2_GPU_SEARCH=1): the whole search box is
    * priced in one launch and comes back as one best mv. It replaces the diamond
-   * trajectory, so by construction the stream differs from the CPU's. */
-  {
+   * trajectory, so by construction the stream differs from the CPU's. The
+   * enable test comes first: the default path must not pay the radius lookup or
+   * the clamping for a search it will run on the CPU. */
+  if (avm_gpu_hook_search_enabled()) {
     int gpu_col = 0, gpu_row = 0;
     unsigned int gpu_sad = 0;
     const char *rad_env = getenv("AV2_GPU_SEARCH_RADIUS");
@@ -1835,10 +1837,16 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   *best_mv = start_mv;
 
 #if defined(AVM_GPU_HOOKS)
+  /* Would the seam price a block this size? When the break-even gate declines
+   * it, the CPU prices every candidate anyway, so the scope, the lookahead
+   * cache and the batch queue below are all dead work for this search. */
+  const int gpu_sad_on =
+      avm_gpu_hook_sad_wants((int)block_size_wide[ms_params->bsize],
+                             (int)block_size_high[ms_params->bsize]);
   // One scope per search: the source block is the same for every candidate
   // priced below, so the Vulkan hook keeps it resident instead of re-uploading
   // it on each step (see avm_gpu/vulkan_hook.h).
-  avm_gpu_hook_sad_scope_begin();
+  if (gpu_sad_on) avm_gpu_hook_sad_scope_begin();
 #endif
 
   // Check the starting position
@@ -1865,19 +1873,26 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
 
 #if defined(AVM_GPU_HOOKS)
   /* Lookahead state, see gpu_sad_lookup() above. AV2_GPU_SAD_LOOKAHEAD=0
-   * turns the speculative pricing off (the gate uses it to A/B the search). */
-  const char *la_env = getenv("AV2_GPU_SAD_LOOKAHEAD");
-  const int lookahead_on = !(la_env && !strcmp(la_env, "0"));
-  const int la_area = (int)block_size_wide[ms_params->bsize] *
-                      (int)block_size_high[ms_params->bsize];
-  /* Only every other step spends slots on lookahead, otherwise a step whose
-   * own candidates were all cached would immediately dispatch again for the
-   * step after it. */
-  const int la_parity = (tot_steps - 1) & 1;
+   * turns the speculative pricing off (the gate uses it to A/B the search).
+   * Both the lookup and the array clears are skipped for a block the seam
+   * declines, which is most blocks under the break-even gate. */
+  int lookahead_on = 0;
+  int la_parity = 0;
+  int la_area = 0;
   intptr_t la_keys[GPU_SAD_CACHE_SIZE];
   unsigned int la_sads[GPU_SAD_CACHE_SIZE];
   int gpu_seen = 0; /* the hook priced at least one batch in this search */
-  memset(la_keys, 0, sizeof(la_keys));
+  if (gpu_sad_on) {
+    const char *la_env = getenv("AV2_GPU_SAD_LOOKAHEAD");
+    lookahead_on = !(la_env && !strcmp(la_env, "0"));
+    la_area = (int)block_size_wide[ms_params->bsize] *
+              (int)block_size_high[ms_params->bsize];
+    /* Only every other step spends slots on lookahead, otherwise a step whose
+     * own candidates were all cached would immediately dispatch again for the
+     * step after it. */
+    la_parity = (tot_steps - 1) & 1;
+    memset(la_keys, 0, sizeof(la_keys));
+  }
 #endif
 
   int next_step_size = tot_steps > 2 ? cfg->radius[tot_steps - 2] : 1;
@@ -1911,7 +1926,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
       }
     }
     // TODO(anyone): Implement 4 points search for msdf&sdaf
-    if (all_in && !mask && !second_pred) {
+    if (all_in && gpu_sad_on && !mask && !second_pred) {
       const uint16_t *src_buf = src->buf;
       const int src_stride = src->stride;
       const int bw = block_size_wide[ms_params->bsize];
@@ -2157,7 +2172,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   }
 
 #if defined(AVM_GPU_HOOKS)
-  avm_gpu_hook_sad_scope_end();
+  if (gpu_sad_on) avm_gpu_hook_sad_scope_end();
 #endif
 
   return bestsad;

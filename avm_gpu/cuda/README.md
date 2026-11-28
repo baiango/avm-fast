@@ -88,6 +88,41 @@ var 1020 bytes                md5 cd833e6f… (60 variance blocks)
 - **Seam stats prefix**: the gate parses `avm_gpu: N … blocks`, so the seams keep
   that exact prefix.
 
+## M1: throughput
+
+Correctness does not make the seam pay, and on this backend the numbers say the
+seam is round-trip bound, not kernel bound. Measured on the RTX 3080,
+640x360 / 10 frames / cpu-used 8 (`AV2_GPU_CUDA_TIMING=1` prints the split):
+
+| | h2d | launch (+sync) | d2h | encode |
+|---|---|---|---|---|
+| CPU only | - | - | - | **23.1 s** |
+| SAD, first measurement | 25.2 s / 3.34 M copies | 33.5 s / 1.11 M | 7.8 s | 107.4 s |
+| SAD, after the changes below | 14.8 s / 1.11 M | 3.7 s | 36.6 s | 103.1 s |
+
+What changed:
+
+- **One copy per batch.** The SAD module keeps one device buffer for
+  src | refs | pos | cost and uploads the whole request in a single
+  host-to-device copy from a **pinned** staging buffer (it was three pageable
+  copies per batch, 7.5 us each, 3.3 M of them for ten frames).
+- **No sync per launch.** Kernels, copies and allocations all run on the legacy
+  default stream, so a blocking `cuMemcpyDtoH` already orders after the kernel;
+  `avm_gpu_cuda_sync()` remains for callers that produce no download.
+- **Variance memo.** The content-keyed table the Vulkan seam has (FNV-1a over
+  both blocks plus an independent checksum, 2^18 direct-mapped slots) answers
+  exact repeats without a round trip: 130,843 hits / 194,989 misses on four
+  640x360 frames.
+
+Why the total barely moved: 1.11 M encoder-to-GPU round trips per ten frames is
+~34 s of pure latency at ~30 us each, against a CPU 16x16 SAD that costs well
+under a microsecond. The wait simply moved from the launch into the download.
+**Cutting it further means fewer round trips, not faster kernels** — batching
+across search steps so the encoder asks for many positions at once, which is a
+change in `av2/encoder/mcomp.c` (M2), not in `avm_gpu/cuda/`. Until then this
+backend is a correctness reference that runs on the GPU, exactly as the Vulkan
+one was, and the per-seam switches let an encode choose what it pays for.
+
 ## Switches
 
 `AV2_GPU_SAD`, `AV2_GPU_VAR` (+ `AV2_GPU_VAR_MIN_AREA`, `AV2_GPU_VAR_RTCD_DEBUG`),

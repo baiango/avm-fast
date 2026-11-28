@@ -32,7 +32,7 @@ set(AVM_GPU_CUDA_ARCH
     CACHE STRING "Virtual architecture the kernels are compiled for (PTX)")
 
 set(AVM_GPU_CUDA_PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso)
+set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra)
 set(AVM_GPU_CUDA_PTX_ALL "")
 foreach(name ${AVM_GPU_KERNEL_NAMES})
   set(ptx "${AVM_GPU_CUDA_PTX_DIR}/${name}.ptx")
@@ -55,7 +55,9 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_var.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_cdef.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_deblock.c"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_ccso.c")
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_ccso.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_intra.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/../intra_edges.c")
 target_include_directories(
   avm_gpu_cuda PUBLIC "${AVM_ROOT}" "${AVM_GPU_CUDA_INCLUDE_DIR}"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../include")
@@ -65,7 +67,8 @@ target_compile_definitions(
           AVM_GPU_CUDA_VARIANCE_PTX_PATH="${AVM_GPU_CUDA_variance_PTX}"
           AVM_GPU_CUDA_CDEF_PTX_PATH="${AVM_GPU_CUDA_cdef_PTX}"
           AVM_GPU_CUDA_DEBLOCK_PTX_PATH="${AVM_GPU_CUDA_deblock_PTX}"
-          AVM_GPU_CUDA_CCSO_PTX_PATH="${AVM_GPU_CUDA_ccso_PTX}")
+          AVM_GPU_CUDA_CCSO_PTX_PATH="${AVM_GPU_CUDA_ccso_PTX}"
+          AVM_GPU_CUDA_INTRA_PTX_PATH="${AVM_GPU_CUDA_intra_PTX}")
 target_link_libraries(avm_gpu_cuda PUBLIC "${AVM_GPU_CUDA_LIBRARY}")
 add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
 
@@ -104,4 +107,10 @@ if(ENABLE_TESTS)
   target_link_libraries(avm_gpu_cuda_ccso_test PRIVATE avm_gpu_cuda avm)
   add_test(NAME avm_gpu_cuda_ccso_test COMMAND avm_gpu_cuda_ccso_test)
   set_tests_properties(avm_gpu_cuda_ccso_test PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(avm_gpu_cuda_intra_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_intra_test.c")
+  target_link_libraries(avm_gpu_cuda_intra_test PRIVATE avm_gpu_cuda avm)
+  add_test(NAME avm_gpu_cuda_intra_test COMMAND avm_gpu_cuda_intra_test)
+  set_tests_properties(avm_gpu_cuda_intra_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

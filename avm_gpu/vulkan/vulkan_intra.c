@@ -12,6 +12,8 @@
 
 #include "avm_gpu/vulkan/vulkan_intra.h"
 
+#include "avm_gpu/intra_edges.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,38 +115,6 @@ void avm_gpu_intra_destroy(avm_gpu_ctx *ctx, avm_gpu_intra *in) {
   avm_gpu_arena_destroy(ctx, in->arena);
   free(in->expand);
   free(in);
-}
-
-int avm_gpu_intra_auto_mode(int has_above, int has_left) {
-  if (!has_above && !has_left) return AVM_GPU_INTRA_DC_128;
-  if (!has_above) return AVM_GPU_INTRA_DC_LEFT;
-  if (!has_left) return AVM_GPU_INTRA_DC_TOP;
-  return AVM_GPU_INTRA_DC;
-}
-
-void avm_gpu_intra_edges(const uint16_t *plane, int stride, int x, int y,
-                         int bw, int bh, int frame_w, int frame_h, int bd,
-                         int has_above, int has_left, uint16_t *above,
-                         uint16_t *left) {
-  const uint16_t base = (uint16_t)(1 << (bd - 1));
-  for (int i = 0; i < bw; i++) {
-    if (!has_above) {
-      above[i] = base;
-    } else {
-      int px = x + i;
-      if (px > frame_w - 1) px = frame_w - 1;
-      above[i] = plane[(y - 1) * stride + px];
-    }
-  }
-  for (int j = 0; j < bh; j++) {
-    if (!has_left) {
-      left[j] = base;
-    } else {
-      int py = y + j;
-      if (py > frame_h - 1) py = frame_h - 1;
-      left[j] = plane[py * stride + (x - 1)];
-    }
-  }
 }
 
 int avm_gpu_intra_predict_tl(avm_gpu_ctx *ctx, avm_gpu_intra *in,

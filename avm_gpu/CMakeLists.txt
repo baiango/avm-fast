@@ -216,6 +216,7 @@ add_library(
   "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_cdef.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_ccso.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/pcwiener.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/intra_edges.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_sad.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_var.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_lr.c"

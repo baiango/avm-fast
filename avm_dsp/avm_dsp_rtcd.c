@@ -33,6 +33,13 @@
  * Variance is exact integer arithmetic, so the bitstream cannot depend on which
  * implementation runs. */
 static void gpu_variance_rtcd_internal(void) {
+  /* avm_dsp_rtcd() runs on every DSP call, so this must not scan the
+   * environment per call: it cost ~0.5 us per call (0.6-0.8 s per encode).
+   * The environment does not change while an encode runs, and the lowering is
+   * idempotent, so doing it once is equivalent. */
+  static int done = 0;
+  if (done) return;
+  done = 1;
   const char *env = getenv("AV2_GPU_VAR");
   if (!env || !*env || !strcmp(env, "0")) return;
   /* Which sizes to lower. On the CUDA backend the seam is gated by a measured

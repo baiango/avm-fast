@@ -30,6 +30,8 @@ typedef struct ccso_hook_state {
 } ccso_hook_state;
 
 static ccso_hook_state g_hook;
+static int g_active; /* written once at init, read without the lock */
+static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
@@ -62,6 +64,8 @@ static int hook_ready_locked(void) {
    * below this area a call costs more in round trips than the work. */
   g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
 
+  g_min_area = g_hook.min_area;
+  g_active = 1;
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: CCSO hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -78,6 +82,7 @@ int avm_gpu_hook_ccso(const uint16_t *src_y, uint16_t *dst_yuv, int x, int y,
                       int bo_only) {
   /* Break-even: below this area the CPU is cheaper than a round trip. */
   if (blk_w * blk_h < g_hook.min_area) return 0;
+  if (g_active && blk_w * blk_h < g_min_area) return 0;
   if (!src_y || !dst_yuv || !offset_buf) return 0;
 
   pthread_mutex_lock(&g_lock);

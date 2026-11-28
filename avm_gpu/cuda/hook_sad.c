@@ -108,6 +108,11 @@ typedef struct hook_state {
 } hook_state;
 
 static hook_state g_hook;
+/* Written once at init, read without the lock: a declined call must cost a
+ * couple of loads, not a mutex round trip (1.1 M declines cost 2.5 s of an
+ * otherwise 22.7 s encode). */
+static int g_active;
+static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
@@ -203,6 +208,8 @@ static int hook_init_locked(void) {
       g_hook.min_area = (int)area;
     }
   }
+  g_min_area = g_hook.min_area;
+  g_active = 1;
   atexit(print_stats);
   fprintf(stderr,
           "avm_gpu: SAD hook enabled on %s (CUDA, round trip %.1f us, CPU %.2f "
@@ -392,6 +399,8 @@ int avm_gpu_hook_sad(const uint16_t *src, int src_stride, const uint16_t *ref,
       height > HOOK_MAX_BLOCK) {
     return 0;
   }
+  /* Lock-free decline; hook_init_locked() runs only on a call that passes. */
+  if (g_active && width * height < g_min_area) return 0;
   pthread_mutex_lock(&g_lock);
   int handled = 0;
   if (hook_init_locked() && width * height >= g_hook.min_area &&
@@ -411,6 +420,7 @@ int avm_gpu_hook_sad_multi(const uint16_t *src, int src_stride,
       height > HOOK_MAX_BLOCK || n <= 0 || n > HOOK_MAX_BATCH) {
     return 0;
   }
+  if (g_active && width * height < g_min_area) return 0;
   pthread_mutex_lock(&g_lock);
   int handled = 0;
   if (hook_init_locked() && width * height >= g_hook.min_area &&

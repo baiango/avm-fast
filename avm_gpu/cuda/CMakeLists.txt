@@ -107,6 +107,12 @@ foreach (avm_gpu_hook_target avm_dsp_common avm_dsp_encoder
                              avm_rtcd)
   if(TARGET ${avm_gpu_hook_target})
     target_compile_definitions(${avm_gpu_hook_target} PRIVATE AVM_GPU_HOOKS=1)
+    if(avm_gpu_hook_target STREQUAL "avm_rtcd")
+      # Only lower variance entries to C when the seam may actually take them
+      # (see gpu_variance_rtcd_internal).
+      target_compile_definitions(${avm_gpu_hook_target}
+                                 PRIVATE AVM_GPU_CUDA_BACKEND=1)
+    endif()
     target_include_directories(${avm_gpu_hook_target} PRIVATE
                                "${CMAKE_CURRENT_SOURCE_DIR}/../include")
   endif()

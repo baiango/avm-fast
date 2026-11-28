@@ -54,6 +54,8 @@ typedef struct deblock_hook_state {
 } deblock_hook_state;
 
 static deblock_hook_state g_hook;
+static int g_active; /* written once at init, read without the lock */
+static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
@@ -84,6 +86,8 @@ static int hook_ready_locked(void) {
    * below this area a call costs more in round trips than the work. */
   g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
 
+  g_min_area = g_hook.min_area;
+  g_active = 1;
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: deblock hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -131,6 +135,7 @@ int avm_gpu_hook_deblock(uint16_t *p, int across_pitch, int step, int filt_neg,
                          int ll_neg, int ll_pos, int vertical) {
   /* Break-even: below this area the CPU is cheaper than a round trip. */
   if (4 * (filt_neg + filt_pos + 2) < g_hook.min_area) return 0;
+  if (g_active && 4 * (filt_neg + filt_pos + 2) < g_min_area) return 0;
   if (!p || across_pitch <= 0 || step <= 0) return 0;
   /* The filter never reaches wider than its own length on the positive side. */
   if (filt_pos > 8 || filt_neg > 8) return 0;

@@ -57,6 +57,8 @@ typedef struct hook_state {
 } hook_state;
 
 static hook_state g_hook;
+static int g_active;   /* written once at init, read without the lock */
+static int g_min_area;
 static memo_entry g_memo[MEMO_SIZE];
 
 /* FNV-1a over a strided block, with a second independent checksum. */
@@ -154,6 +156,8 @@ static int hook_init_locked(void) {
             "ns/sample, min area %d\n",
             rt_us, ns_per_sample, g_hook.min_area);
   }
+  g_min_area = g_hook.min_area;
+  g_active = 1;
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: variance hook enabled on %s (CUDA, min area %d)\n",
           avm_gpu_cuda_device_name(g_hook.ctx), g_hook.min_area);
@@ -167,6 +171,9 @@ int avm_gpu_hook_variance64(const uint16_t *a, int a_stride, const uint16_t *b,
   if (!a || !b || !sse || !sum) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM || h > HOOK_MAX_DIM) return 0;
   if (w * h < 16) return 0;
+  /* Lock-free decline: this is the hot path for every block the gate sends to
+   * the CPU. */
+  if (g_active && w * h < g_min_area) return 0;
 
   pthread_mutex_lock(&g_lock);
   int handled = 0;

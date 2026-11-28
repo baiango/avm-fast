@@ -45,6 +45,8 @@ typedef struct lr_hook_state {
 } lr_hook_state;
 
 static lr_hook_state g_hook;
+static int g_active; /* written once at init, read without the lock */
+static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
@@ -76,6 +78,8 @@ static int hook_ready_locked(void) {
    * below this area a call costs more in round trips than the work. */
   g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
 
+  g_min_area = g_hook.min_area;
+  g_active = 1;
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: loop-restoration hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -97,6 +101,7 @@ int avm_gpu_hook_pcwiener(const uint16_t *dgd, int width, int height,
                           int prec_bits) {
   /* Break-even: below this area the CPU is cheaper than a round trip. */
   if (width * height < g_hook.min_area) return 0;
+  if (g_active && width * height < g_min_area) return 0;
   if (!dgd || !dst || !class_id || !skip_block || width <= 0 || height <= 0 ||
       width > LR_MAX_W || height > LR_MAX_H || stride < width + 3 ||
       dst_stride < width + 3) {

@@ -35,9 +35,21 @@
 static void gpu_variance_rtcd_internal(void) {
   const char *env = getenv("AV2_GPU_VAR");
   if (!env || !*env || !strcmp(env, "0")) return;
+  /* Which sizes to lower. On the CUDA backend the seam is gated by a measured
+   * break-even (AV2_GPU_MIN_AREA), and lowering a size the seam then declines
+   * would cost the encoder its SIMD path for nothing: only lower when the
+   * caller has said which sizes the seam may take. The Vulkan backend keeps
+   * its historical default of 1024. */
+  const char *glob = getenv("AV2_GPU_MIN_AREA");
   const char *area_env = getenv("AV2_GPU_VAR_MIN_AREA");
+#if defined(AVM_GPU_CUDA_BACKEND)
+  if (!(glob && *glob)) return;
+  const long min_area = area_env && *area_env ? strtol(area_env, NULL, 10)
+                                              : strtol(glob, NULL, 10);
+#else
   const long min_area = area_env && *area_env ? strtol(area_env, NULL, 10)
                                               : 1024; /* HOOK_DEFAULT_MIN_AREA */
+#endif
 #define GPU_VARIANCE_C(bd, w, h)                                     \
   do {                                                               \
     if ((long)(w) * (h) >= min_area)                                 \

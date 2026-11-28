@@ -319,5 +319,12 @@ int avm_gpu_cuda_break_even_area(avm_gpu_cuda_ctx *ctx, double ns_per_sample,
   if (env && *env) return atoi(env);
   const double rt = avm_gpu_cuda_roundtrip_us(ctx, err);
   if (ns_per_sample <= 0) return 0;
-  return (int)((rt * 1000.0) / ns_per_sample);
+  /* Break-even is where the two cost the same, which is not where the GPU
+   * starts to pay: at the line the encode measured 1.10x the CPU. Require the
+   * GPU to be SAFETY times cheaper before a call is taken (AV2_GPU_BREAK_EVEN_
+   * SAFETY, default 2; values below 1 take calls the CPU wins). */
+  const char *safety_env = getenv("AV2_GPU_BREAK_EVEN_SAFETY");
+  double safety = safety_env && *safety_env ? atof(safety_env) : 2.0;
+  if (safety < 0.05) safety = 0.05;
+  return (int)((safety * rt * 1000.0) / ns_per_sample);
 }

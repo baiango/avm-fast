@@ -113,12 +113,13 @@ the CPU md5 `92d2683b932ad78686e1123458c28961`:
 
 | configuration | encode time |
 |---|---|
-| CPU only | 22.9 s |
+| CPU only | 22.7-23.0 s (four runs) |
 | SAD seam, before M1 | 106.0 s |
 | SAD + variance + inter, before M1 | 565.8 s |
 | SAD seam, gated | 23.5 s |
 | SAD + variance, gated | 25.9 s |
-| **all nine seams, gated** | **25.2 s (1.10x CPU)** |
+| all nine seams, gated, first version | 25.2 s (1.10x CPU) |
+| **all nine seams, gated, current** | **23.2-23.5 s (1.02x CPU)** |
 
 Alongside the gates, and kept:
 
@@ -133,6 +134,17 @@ Alongside the gates, and kept:
   per dispatch a candidate costs ~0.24 us amortised and hashing a 256-sample
   block to skip it costs about the same (107.8 s with, 103.1 s without, before
   the gates). `AV2_GPU_VAR_MEMO=1` / `AV2_GPU_SAD_MEMO=1` turn it on.
+
+The last 8 % of that gap was not GPU work at all: enabling the hooks on
+`avm_rtcd` lowered every variance entry to its **C** implementation whenever
+`AV2_GPU_VAR` was set - even for the sizes the seam then declined - so the
+encoder silently lost its SSE2 variance. The lowering is now backend-aware: on
+CUDA it happens only when `AV2_GPU_MIN_AREA` says which sizes the seam may take.
+The declined path is also lock-free (`g_active` / `g_min_area` are written once
+at init), because 1.1 M declined calls at a mutex each cost seconds.
+`AV2_GPU_BREAK_EVEN_SAFETY` (default 2) sets how much cheaper than the CPU the
+GPU must be before a call is taken; 1.0 and 0.5 change nothing measurable on
+this clip, which is the point - at the margin the two are equal.
 
 What the gates do *not* fix: a per-call seam can never beat an AVX2 CPU on a
 single 16x16 SAD, so with the default thresholds the GPU declines the small

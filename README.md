@@ -248,6 +248,16 @@ fork's own gates.
   failures above were driver-specific, so every OS × driver × buffer placement
   needs its own run of the whole bit-exact suite: a second and third CI lane for
   code that must produce one bitstream.
+- **One line of Vulkan code, every vendor retested.** A native backend has one
+  driver stack to verify: CUDA means NVIDIA GPUs, Metal means Apple GPUs, and a
+  change to either is validated on that stack alone. A change to a Vulkan shader
+  or command sequence has to be re-verified on *every* vendor's driver —
+  NVIDIA, AMD, Intel and MoltenVK — because each ships its own SPIR-V compiler
+  and its own memory model, and the defects above show they do disagree. That is
+  the structural reason the portable API ends up costing more than the
+  per-vendor kernels it was meant to replace, and **Vulkan should be removed
+  soon**: it is kept only until the native backends cover the same kernels, and
+  there is no plan to grow it further.
 - **The cost, which is what decides the question.** On this port's own record a Vulkan
   defect is about **10x harder to find** and takes about **50x the time to fix**
   than the same defect in a native compute API (CUDA, Metal) on the same
@@ -277,8 +287,10 @@ the throughput items (one submit per frame instead of one per call, per-frame
 batching, placement tuning, closing the remaining dispatch overhead) are
 dropped for Vulkan and will be done in the native CUDA and Metal backends,
 which inherit the kernel contracts and every gate in this repository. Vulkan
-stays in the tree as the reference implementation of those contracts — off by
-default, and it is not expected to make an encode faster.
+stays in the tree only as the reference implementation of those contracts until
+the native backends are at parity — off by default, not expected to make an
+encode faster, and **to be removed once CUDA and Metal cover the same
+kernels**.
 
 Everything lives in [`avm_gpu/`](avm_gpu/README.md); that file is the module
 documentation. This section is the short version.

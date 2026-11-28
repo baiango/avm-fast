@@ -49,6 +49,14 @@ int avm_gpu_cuda_ccso_block(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_ccso *ccso,
                             int shift_bits, int edge_clf, int bo_only,
                             uint16_t *out, char err[AVM_GPU_CUDA_ERR_LEN]);
 
+int avm_gpu_cuda_ccso_block_window(
+    avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_ccso *ccso, const uint16_t *src_y,
+    int src_stride, uint16_t *dst, int dst_stride, int pic_w, int pic_h, int x,
+    int y, const int8_t *offset_buf, int src_loc_0, int src_loc_1,
+    int y_uv_hscale, int y_uv_vscale, int thr, int neg_thr, int max_val,
+    int blk_w, int blk_h, int single_band, int shift_bits, int edge_clf,
+    int bo_only, char err[AVM_GPU_CUDA_ERR_LEN]);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

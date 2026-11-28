@@ -66,7 +66,13 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_warp.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_sad.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_var.c"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_fwd_txfm.c")
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_intra.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_ccso.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_cdef.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_deblock.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_itxfm.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_lr.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_inter.c")
 target_include_directories(
   avm_gpu_cuda PUBLIC "${AVM_ROOT}" "${AVM_GPU_CUDA_INCLUDE_DIR}"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../include")
@@ -96,7 +102,9 @@ endif()
 # Only the targets whose call sites have a CUDA seam are listed: everything else
 # stays on the CPU until its seam is ported (avm_dsp carries SAD and variance
 # today; the av2 targets are added back as the remaining seams land).
-foreach (avm_gpu_hook_target avm_dsp_common avm_av2_encoder avm_rtcd)
+foreach (avm_gpu_hook_target avm_dsp_common avm_dsp_encoder
+                             avm_av2_common avm_av2_encoder avm_av2_decoder
+                             avm_rtcd)
   if(TARGET ${avm_gpu_hook_target})
     target_compile_definitions(${avm_gpu_hook_target} PRIVATE AVM_GPU_HOOKS=1)
     target_include_directories(${avm_gpu_hook_target} PRIVATE

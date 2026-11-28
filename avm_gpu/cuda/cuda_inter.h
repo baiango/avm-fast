@@ -74,6 +74,14 @@ int avm_gpu_cuda_inter_cwp_convolve(
     int x_step_qn, int y_step_qn, uint16_t *dst, int dst_stride,
     char err[AVM_GPU_CUDA_ERR_LEN]);
 
+int avm_gpu_cuda_inter_convolve_scaled_compound(
+    avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_inter *in, const uint16_t *src,
+    int src_stride, int src_rows, int sx, int sy, const int16_t *filter_x,
+    const int16_t *filter_y, int subpel_x_qn, int x_step_qn, int subpel_y_qn,
+    int y_step_qn, int w, int h, int bd, int round0, int round1,
+    uint16_t *conv, int conv_stride, int do_average, int uneven, int fwd,
+    int bck, uint16_t *dst, int dst_stride, char err[AVM_GPU_CUDA_ERR_LEN]);
+
 int avm_gpu_cuda_inter_blend_a64(avm_gpu_cuda_ctx *ctx,
                                  avm_gpu_cuda_inter *in, const uint16_t *src0,
                                  int s0_stride, const uint16_t *src1,

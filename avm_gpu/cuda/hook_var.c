@@ -119,7 +119,8 @@ static int hook_init_locked(void) {
    * costs ns_per_sample per sample, so below rt_us * 1000 / ns_per_sample
    * samples the GPU is the slower of the two and the seam declines. Measured
    * with the same loop style the kernel runs. */
-  const char *area_env = getenv("AV2_GPU_VAR_MIN_AREA");
+  const char *glob = getenv("AV2_GPU_MIN_AREA");
+  const char *area_env = glob && *glob ? glob : getenv("AV2_GPU_VAR_MIN_AREA");
   if (area_env && *area_env) {
     g_hook.min_area = atoi(area_env);
   } else {

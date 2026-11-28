@@ -101,38 +101,46 @@ bit-exact baseline instead of replacing it.
 
 ## M1: throughput
 
-Correctness does not make the seam pay, and on this backend the numbers say the
-seam is round-trip bound, not kernel bound. Measured on the RTX 3080,
-640x360 / 10 frames / cpu-used 8 (`AV2_GPU_CUDA_TIMING=1` prints the split):
+The seam was round-trip bound, and M1's answer is to stop paying for round trips
+that the CPU wins. Every seam measures, once at init, what a host<->device round
+trip costs (`avm_gpu_cuda_roundtrip_us()`: 8-9 us warm on the box) and what the
+CPU costs per sample, and declines calls below the break-even area
+(`avm_gpu_cuda_break_even_area()`). `AV2_GPU_MIN_AREA` overrides every seam
+together; `0` takes every block, which is how the bit-exact gate is run.
 
-| | h2d | launch (+sync) | d2h | encode |
-|---|---|---|---|---|
-| CPU only | - | - | - | **23.1 s** |
-| SAD, first measurement | 25.2 s / 3.34 M copies | 33.5 s / 1.11 M | 7.8 s | 107.4 s |
-| SAD, after the changes below | 14.8 s / 1.11 M | 3.7 s | 36.6 s | 103.1 s |
+Measured on the RTX 3080, 640x360 / 10 frames / cpu-used 8, every stream equal to
+the CPU md5 `92d2683b932ad78686e1123458c28961`:
 
-What changed:
+| configuration | encode time |
+|---|---|
+| CPU only | 22.9 s |
+| SAD seam, before M1 | 106.0 s |
+| SAD + variance + inter, before M1 | 565.8 s |
+| SAD seam, gated | 23.5 s |
+| SAD + variance, gated | 25.9 s |
+| **all nine seams, gated** | **25.2 s (1.10x CPU)** |
 
-- **One copy per batch.** The SAD module keeps one device buffer for
-  src | refs | pos | cost and uploads the whole request in a single
-  host-to-device copy from a **pinned** staging buffer (it was three pageable
-  copies per batch, 7.5 us each, 3.3 M of them for ten frames).
-- **No sync per launch.** Kernels, copies and allocations all run on the legacy
+Alongside the gates, and kept:
+
+- **One copy per batch, pinned.** The SAD module keeps one device buffer for
+  src | refs | pos | cost and uploads a batch in a single host-to-device copy
+  from page-locked staging memory (it was three pageable copies per batch,
+  7.5 us each, 3.3 M of them for ten frames).
+- **No sync per launch.** Kernels, copies and allocations run on the legacy
   default stream, so a blocking `cuMemcpyDtoH` already orders after the kernel;
-  `avm_gpu_cuda_sync()` remains for callers that produce no download.
-- **Variance memo.** The content-keyed table the Vulkan seam has (FNV-1a over
-  both blocks plus an independent checksum, 2^18 direct-mapped slots) answers
-  exact repeats without a round trip: 130,843 hits / 194,989 misses on four
-  640x360 frames.
+  `avm_gpu_cuda_sync()` is there for callers that produce no download.
+- **Variance memo**, off by default: with the lookahead batching ~170 candidates
+  per dispatch a candidate costs ~0.24 us amortised and hashing a 256-sample
+  block to skip it costs about the same (107.8 s with, 103.1 s without, before
+  the gates). `AV2_GPU_VAR_MEMO=1` / `AV2_GPU_SAD_MEMO=1` turn it on.
 
-Why the total barely moved: 1.11 M encoder-to-GPU round trips per ten frames is
-~34 s of pure latency at ~30 us each, against a CPU 16x16 SAD that costs well
-under a microsecond. The wait simply moved from the launch into the download.
-**Cutting it further means fewer round trips, not faster kernels** — batching
-across search steps so the encoder asks for many positions at once, which is a
-change in `av2/encoder/mcomp.c` (M2), not in `avm_gpu/cuda/`. Until then this
-backend is a correctness reference that runs on the GPU, exactly as the Vulkan
-one was, and the per-seam switches let an encode choose what it pays for.
+What the gates do *not* fix: a per-call seam can never beat an AVX2 CPU on a
+single 16x16 SAD, so with the default thresholds the GPU declines the small
+blocks and an encode runs at CPU speed. Making the GPU win means moving the work
+across the seam — a device-resident search that takes one round trip per block
+instead of per candidate — and that is the next milestone, not a tuning knob.
+`AV2_GPU_MIN_AREA=0` shows what that path costs today (106 s for SAD alone on
+this clip), which is the size of the task.
 
 ## Switches
 

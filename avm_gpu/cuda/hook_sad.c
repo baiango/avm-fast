@@ -159,7 +159,8 @@ static int hook_init_locked(void) {
   /* Measure both sides once: a real round trip with a 16x16 block, and the CPU
    * cost of the same SAD per sample. */
   {
-    const char *area_env = getenv("AV2_GPU_SAD_MIN_AREA");
+    const char *glob = getenv("AV2_GPU_MIN_AREA");
+    const char *area_env = glob && *glob ? glob : getenv("AV2_GPU_SAD_MIN_AREA");
     if (area_env && *area_env) {
       g_hook.min_area = atoi(area_env);
       g_hook.rt_us = 0;

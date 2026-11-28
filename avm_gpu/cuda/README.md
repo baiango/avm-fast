@@ -1,0 +1,98 @@
+# avm_gpu/cuda — the CUDA backend
+
+Status: **M0 complete on an NVIDIA RTX 3080** (driver 580.126.09, CUDA 13.0.88,
+Ubuntu 24.04): every kernel family the Vulkan backend has is ported and gated
+against AVM's C reference, all nine encoder seams are wired, and the encoder
+parity gate passes — the CUDA-hooked encoder produces bitstreams identical to
+the CPU ones.
+
+## Shape
+
+Host code is **C11** and talks to the CUDA **Driver API** (`cuda.h`); kernels are
+**CUDA C++** compiled ahead of time by `nvcc -ptx` and loaded by path with
+`cuModuleLoad`, the same structure as the Vulkan backend loading SPIR-V. There is
+no `cuda_runtime.h` and no `<<< >>>` in the host, so the module stays C11 and the
+driver JITs the PTX for whichever card runs it (`AVM_GPU_CUDA_ARCH`, default
+`compute_75`; CUDA 13 dropped `compute_70`).
+
+```
+avm_gpu/cuda/
+  cuda_ctx.{h,c}          cuInit / primary context / module load / buffers / launches
+  cuda_<stage>.{h,c}      one host wrapper per kernel family
+  kernels/<stage>.cu      the kernels
+  hook_<seam>.c           the avm_gpu_hook_*() seams from avm_gpu/include/avm_gpu/
+  test/cuda_<gate>.c      the gates (same cases as the Vulkan gates)
+```
+
+`AV2_ENABLE_CUDA=1` builds it; it is mutually exclusive with
+`AV2_ENABLE_VULKAN` because both implement the same seams.
+
+## Build flags that matter
+
+`AVM_GPU_HOOKS` must reach the exact files that contain a seam call site. A
+target-level definition does **not** apply to them (they are compiled by more
+than one archive, and ninja's command line showed no `-DAVM_GPU_HOOKS`), and
+source properties are directory-scoped, so the list lives in the top-level
+`CMakeLists.txt` and names every file:
+`avm_dsp/{sad,variance}.c`, `av2/common/{reconinter,reconintra,av2_loopfilter,cdef_block,ccso,idct,restoration}.c`,
+`av2/encoder/{mcomp,hybrid_fwd_txfm}.c`, plus `avm_gpu/include` on the include
+path. Without this the seams silently never fire.
+
+## Kernels (each gated)
+
+| kernel | gate | reference |
+|---|---|---|
+| `sad` | `avm_gpu_cuda_sad_test` | `avm_highbd_sadWxH_c`, 9 sizes x 128 candidates |
+| `variance` | `avm_gpu_cuda_var_test` | `avm_highbd_{8,10,12}_varianceWxH_c`, 3 bitdepths x 9 sizes |
+| `cdef` | `avm_gpu_cuda_cdef_test` | `av2_cdef_filter_16_{0..3}_c`, 5760 cases |
+| `deblock` | `avm_gpu_cuda_deblock_test` | `avm_highbd_lpf_{h,v}_generic_c`, 122,880 cases |
+| `ccso` | `avm_gpu_cuda_ccso_test` | `ccso_filter_block_hbd_wo_buf_c`, 1008 cases |
+| `intra` (+ directional) | `avm_gpu_cuda_intra_test` | `avm_highbd_*_predictor_*_c`, zones 1-3 |
+| `inter` / `blend` / `cwp` | `avm_gpu_cuda_inter_test` | `avm_highbd_convolve8_c`, `2d_sr`, `2d_scale` compound, A64 blend, CWP |
+| `itxfm` | `avm_gpu_cuda_itxfm_test` | `inv_txfm_c()`, all types/sizes incl. the 64-wide/tall replicate |
+| `txfm` | `avm_gpu_cuda_txfm_test` | `fwd_txfm_c()`, folded butterflies, identity and matrix kinds |
+| `pcwiener` / `pcwcls` | `avm_gpu_cuda_pcwiener{,_filter}_test` | `av2_convolve_symmetric_highbd_c`, `apply_pc_wiener_highbd()` |
+| `warp` / `warp_ext` / `warp_scaled` | `avm_gpu_cuda_warp_test` | `av2_highbd_warp_affine_c`, ext and scaled variants |
+
+`ctest -R avm_gpu_cuda_` runs all twelve.
+
+## Encoder parity
+
+`avm_gpu/test/run_encoder_parity.sh ./avmenc` passes on the box (`rc=0`), with
+every section's md5 equal to the CPU stream:
+
+```
+deblock noise8: 53344 edges   md5 f6ab7b6b…   (cpu f6ab7b6b…)
+cdef cu4/cu2: 29760 blocks    md5 b61818a9… / 87cfefc1…
+ccso bitstream 1558 bytes     md5 f6ab7b6b… (41 blocks); tiled 2202 bytes f42c94f8…
+compound warp 1417 bytes      md5 3e43aca6… (1144 compound warped)
+inter 935 bytes               md5 1d348c67… (116180 inter blocks, 5349 warped, 109308
+                              forward transforms, 97726 inverse, 4452 masked compound)
+mask 860 bytes                md5 87cfefc1… (21359 masked blends)
+lr 1558 bytes                 md5 f6ab7b6b… (150 procunits, 491431 intra blocks)
+resized 9 / 12                md5 3c5bdfc6… / f94bf3e6… (both ratios equal to CPU)
+scaled compound 1210 bytes    md5 c4ee981d… (12166 compound blocks)
+var 1020 bytes                md5 cd833e6f… (60 variance blocks)
+```
+
+## Defects the port found (and fixed)
+
+- **First compound pass wrote back an uninitialised prediction.** The kernel
+  fills only the high-precision buffer and leaves the prediction alone (the C
+  keeps predictor 1 there); the host copied the prediction back without ever
+  uploading it, so every CWP compound block diverged. Found by bisecting the
+  seam with `AV2_GPU_WARP=0` / `AV2_GPU_INTER_MASKED=0` / `AV2_GPU_INTER_SUBPEL=0`.
+- **Intra copied `stride*bh` samples back** where the caller only promises `w`
+  per row: `*** stack smashing detected ***` inside
+  `av2_ml_part_split_features_none`. The copy is row by row now.
+- **Seam stats prefix**: the gate parses `avm_gpu: N … blocks`, so the seams keep
+  that exact prefix.
+
+## Switches
+
+`AV2_GPU_SAD`, `AV2_GPU_VAR` (+ `AV2_GPU_VAR_MIN_AREA`, `AV2_GPU_VAR_RTCD_DEBUG`),
+`AV2_GPU_INTER` (+ `AV2_GPU_FWD_TXFM`, `AV2_GPU_INTER_SUBPEL`, `AV2_GPU_WARP`,
+`AV2_GPU_INTER_BLEND`, `AV2_GPU_INTER_MASKED`, `AV2_GPU_INTER_DEBUG`),
+`AV2_GPU_INTRA` (+ `AV2_GPU_INTRA_TRACE`), `AV2_GPU_CDEF`, `AV2_GPU_CCSO`,
+`AV2_GPU_DEBLOCK`, `AV2_GPU_ITXFM`, `AV2_GPU_LR`, and `*_STATS` for each. Unset
+means the CPU runs, exactly as on the Vulkan side.

@@ -146,6 +146,15 @@ at init), because 1.1 M declined calls at a mutex each cost seconds.
 GPU must be before a call is taken; 1.0 and 0.5 change nothing measurable on
 this clip, which is the point - at the margin the two are equal.
 
+Measured at 1080p as well (1920x1080 / 3 frames, all nine seams): CPU 59.2 s,
+seams 59.7 s, md5 identical (`79e3c08d…`). The threshold is a property of one
+call, not of the frame: the break-even is ~110,000 samples with a warm 8.6 us
+round trip, and the largest block AV2 has is 256x256 = 65,536, so **no
+resolution makes a single block cross it** — bigger frames only mean more calls.
+The measurement is clamped to [1, 30] us because a loaded machine (another encode
+sharing the GPU) inflated it to 158 us and pushed every threshold out of reach;
+clamping high is the safe direction, since the seams then decline rather than pay.
+
 What the gates do *not* fix: a per-call seam can never beat an AVX2 CPU on a
 single 16x16 SAD, so with the default thresholds the GPU declines the small
 blocks and an encode runs at CPU speed. Making the GPU win means moving the work
@@ -153,6 +162,14 @@ across the seam — a device-resident search that takes one round trip per block
 instead of per candidate — and that is the next milestone, not a tuning knob.
 `AV2_GPU_MIN_AREA=0` shows what that path costs today (106 s for SAD alone on
 this clip), which is the size of the task.
+
+Acceleration therefore needs the work moved across the seam, and the honest size
+of that change is `av2/encoder/mcomp.c:diamond_search_sad()` — ~370 lines with
+the RD cost terms (`mv_cost_params`), masks, second-prediction support and
+best/second-best tracking. A device kernel that reproduces *that* trajectory
+bit-exactly returns one MV per block instead of per candidate; until it exists
+(and passes the parity gate), the fast path can only be a separate flag, as the
+contract above says.
 
 ## Switches
 

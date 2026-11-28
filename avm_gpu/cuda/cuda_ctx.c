@@ -310,6 +310,12 @@ double avm_gpu_cuda_roundtrip_us(avm_gpu_cuda_ctx *ctx,
     if (us < best) best = us; /* warm: the first pass pays page faults */
   }
   cuMemFree(buf);
+  /* A loaded machine (another encode sharing the box, a GPU clocked down) can
+   * inflate this 10-20x; the largest real block is 256x256 = 65,536 samples, so
+   * anything above ~30 us says "the measurement is not representative", and
+   * clamping high is the safe direction: the seams decline rather than pay. */
+  if (best < 1.0) best = 1.0;
+  if (best > 30.0) best = 30.0;
   return best;
 }
 

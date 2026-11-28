@@ -72,7 +72,7 @@ void avm_dsp_rtcd(void);
  * which is the one the seam uses. */
 static void batch_sweep(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
                         const uint16_t *src, const uint16_t *ref,
-                        char err[AVM_GPU_CUDA_ERR_LEN]) {
+                        int shared_ref, char err[AVM_GPU_CUDA_ERR_LEN]) {
   enum { BW = 16, BH = 16, MAX_N = 4096 };
   avm_gpu_cuda_sad_pos *pos = malloc(sizeof(*pos) * MAX_N);
   if (!pos) return;
@@ -82,8 +82,9 @@ static void batch_sweep(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
     pos[i].src_off = 0;
     pos[i].ref_off = (uint32_t)(y * PLANE_W + x);
   }
-  printf("\nbatch sweep, %dx%d blocks, %d plane, mapped results\n", BW, BH,
-         PLANE_W);
+  printf("\nbatch sweep, %dx%d blocks, %s, mapped results\n", BW, BH,
+         shared_ref ? "reference resident (positions only)"
+                    : "reference per block");
   printf("%8s %10s %10s %10s %s\n", "blocks", "dispatches", "us/disp",
          "ns/block", "cpu ns/block");
   /* Dense planes, exactly what the seam hands over: one 16x16 source block and
@@ -103,7 +104,9 @@ static void batch_sweep(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
              sizeof(uint16_t) * BW);
     }
     pos[i].src_off = 0;
-    pos[i].ref_off = (uint32_t)(i * BW * BH);
+    /* shared_ref: every candidate reads the same reference block, so the upload
+     * is positions only - the best case a resident reference plane could give. */
+    pos[i].ref_off = shared_ref ? 0u : (uint32_t)(i * BW * BH);
   }
   /* CPU cost per block, from the reference function the encoder calls. */
   const int cpu_reps = 2000;
@@ -122,7 +125,8 @@ static void batch_sweep(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
   for (size_t k = 0; k < sizeof(kSizes) / sizeof(kSizes[0]); k++) {
     const int n = kSizes[k];
     if (avm_gpu_cuda_sad_set_planes_ref(ctx, sad, src_dense, BW, BH, ref_dense,
-                                        BW, BH * n, err) != 0) {
+                                        BW, shared_ref ? BH : BH * n,
+                                        err) != 0) {
       fprintf(stderr, "sweep planes n=%d: %s\n", n, err);
       break;
     }
@@ -239,7 +243,8 @@ int main(void) {
   }
 
 
-  batch_sweep(ctx, sad, src, ref, err);
+  batch_sweep(ctx, sad, src, ref, 0, err);
+  batch_sweep(ctx, sad, src, ref, 1, err);
 
   free(src);
   free(ref);

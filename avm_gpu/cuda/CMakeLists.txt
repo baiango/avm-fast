@@ -32,7 +32,7 @@ set(AVM_GPU_CUDA_ARCH
     CACHE STRING "Virtual architecture the kernels are compiled for (PTX)")
 
 set(AVM_GPU_CUDA_PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls)
+set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp)
 set(AVM_GPU_CUDA_PTX_ALL "")
 foreach(name ${AVM_GPU_KERNEL_NAMES})
   set(ptx "${AVM_GPU_CUDA_PTX_DIR}/${name}.ptx")
@@ -62,7 +62,8 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_itxfm.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../txfm_common.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_txfm.c"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_pcwiener.c")
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_pcwiener.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_warp.c")
 target_include_directories(
   avm_gpu_cuda PUBLIC "${AVM_ROOT}" "${AVM_GPU_CUDA_INCLUDE_DIR}"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../include")
@@ -79,7 +80,8 @@ target_compile_definitions(
           AVM_GPU_CUDA_ITXFM_PTX_PATH="${AVM_GPU_CUDA_itxfm_PTX}"
           AVM_GPU_CUDA_TXFM_PTX_PATH="${AVM_GPU_CUDA_txfm_PTX}"
           AVM_GPU_CUDA_PCWIENER_PTX_PATH="${AVM_GPU_CUDA_pcwiener_PTX}"
-          AVM_GPU_CUDA_PCWCLS_PTX_PATH="${AVM_GPU_CUDA_pcwcls_PTX}")
+          AVM_GPU_CUDA_PCWCLS_PTX_PATH="${AVM_GPU_CUDA_pcwcls_PTX}"
+          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}")
 target_link_libraries(avm_gpu_cuda PUBLIC "${AVM_GPU_CUDA_LIBRARY}")
 add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
 
@@ -142,6 +144,12 @@ if(ENABLE_TESTS)
   target_link_libraries(avm_gpu_cuda_txfm_test PRIVATE avm_gpu_cuda avm)
   add_test(NAME avm_gpu_cuda_txfm_test COMMAND avm_gpu_cuda_txfm_test)
   set_tests_properties(avm_gpu_cuda_txfm_test PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(avm_gpu_cuda_warp_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_warp_test.c")
+  target_link_libraries(avm_gpu_cuda_warp_test PRIVATE avm_gpu_cuda avm)
+  add_test(NAME avm_gpu_cuda_warp_test COMMAND avm_gpu_cuda_warp_test)
+  set_tests_properties(avm_gpu_cuda_warp_test PROPERTIES SKIP_RETURN_CODE 77)
 
   foreach(name pcwiener_test pcwiener_filter_test)
     add_executable(avm_gpu_cuda_${name}

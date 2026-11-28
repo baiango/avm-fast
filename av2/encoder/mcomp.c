@@ -1727,6 +1727,61 @@ static int fast_bigdia_search(const FULLPEL_MV start_mv,
  * every position the next step can ask for, and that step then needs no
  * dispatch at all.
  */
+/* M2 measurement: how many searches a block gets, i.e. the largest batch a
+ * bit-exact encoder could ever assemble without asking a different block - one
+ * block's RD variants are independent computations, and "all searches of one
+ * block" is the upper bound a within-block speculation could fill. The encoder
+ * itself batches only the candidates of one search step (57.2 measured).
+ * Keyed by the source block address, which is the block's identity; AV2_GPU_SB_STATS=1
+ * prints it. (Keying by mi_row/mi_col was tried first and collapsed: some calls
+ * arrive with those fields zeroed, so the max cell absorbed half the frame.)
+ */
+#define GPU_SB_CELLS (1 << 16)
+static intptr_t g_sb_keys[GPU_SB_CELLS];
+static unsigned long g_sb_counts[GPU_SB_CELLS];
+static unsigned long g_sb_total;
+static int g_sb_registered;
+static int g_sb_on = -1;
+
+static void gpu_sb_report(void) {
+  if (!getenv("AV2_GPU_SB_STATS") || !g_sb_total) return;
+  unsigned long distinct = 0, mx = 0;
+  for (int i = 0; i < GPU_SB_CELLS; i++) {
+    if (!g_sb_keys[i]) continue;
+    distinct++;
+    if (g_sb_counts[i] > mx) mx = g_sb_counts[i];
+  }
+  fprintf(stderr,
+          "avm_gpu: searches per block: %lu searches over %lu blocks, mean "
+          "%.1f, max %lu\n",
+          g_sb_total, distinct,
+          distinct ? (double)g_sb_total / (double)distinct : 0.0, mx);
+}
+
+static void gpu_sb_add(const uint16_t *src) {
+  if (g_sb_on < 0) g_sb_on = getenv("AV2_GPU_SB_STATS") != NULL;
+  if (!g_sb_on || !src) return;
+  if (!g_sb_registered) {
+    g_sb_registered = 1;
+    atexit(gpu_sb_report);
+  }
+  const size_t h = ((size_t)((uintptr_t)src >> 1)) & (GPU_SB_CELLS - 1);
+  for (size_t i = 0; i < GPU_SB_CELLS; i++) {
+    const size_t idx = (h + i) & (GPU_SB_CELLS - 1);
+    if (g_sb_keys[idx] == (intptr_t)src) {
+      g_sb_counts[idx]++;
+      g_sb_total++;
+      return;
+    }
+    if (!g_sb_keys[idx]) {
+      g_sb_keys[idx] = (intptr_t)src;
+      g_sb_counts[idx] = 1;
+      g_sb_total++;
+      return;
+    }
+  }
+}
+
 #define GPU_SAD_CACHE_SIZE 256
 
 static int gpu_sad_lookup(const intptr_t *keys, const unsigned int *sads,
@@ -1806,6 +1861,10 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   assert(is_this_mv_precision_compliant(
       get_mv_from_fullmv(&start_mv),
       ms_params->mv_cost_params.pb_mv_precision));
+
+#if defined(AVM_GPU_HOOKS)
+  gpu_sb_add(src->buf);
+#endif
 
   unsigned int bestsad = INT_MAX;
   int best_site = 0;

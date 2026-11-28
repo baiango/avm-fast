@@ -331,11 +331,37 @@ Two gaps, both structural:
    decisions and rolling back. Lookahead, the one way the tree enlarges a batch
    today, costs more than it saves: forced SAD 15.8 s with, 12.9 s without.
 
-**Status: closed as not achievable bit-exactly in this form.** What would reopen
-it: a reference-plane residency contract with the encoder (the 1024-block figure
-above says that alone would make the GPU ~2x faster than SIMD), and a search
-loop that can hand over independent blocks. Both are encoder-side contracts, not
-GPU work, and neither exists in this tree.
+### Residency alone cannot close it, and the batch cannot grow
+
+The sweep's best case (reference resident) is 18.5 us of fixed cost per dispatch.
+The forced encode issues **178,436 dispatches per frame**, so even with residency
+and a perfectly free kernel that is **3.30 s per frame against 1.8 s for the
+whole CPU frame** - the dispatch *count*, not the upload, is the floor.
+
+And the count cannot be cut by batching more, which is measurable: a block only
+gets so many searches in total, and those are the only independent candidates a
+bit-exact encoder ever has for it. Counted by source block address
+(`AV2_GPU_SB_STATS=1`, added in `diamond_search_sad()`):
+
+```
+640x360 x10   386,718 searches over 10,066 blocks   mean 38.4   max 858
+1080p x3      739,843 searches over 23,738 blocks   mean 31.2   max 703
+```
+
+A block's mean of **31-38 searches** is *smaller* than the 57.2 blocks the step
+batching already hands over in one dispatch. To reach even the 490-block
+break-even for the residency case, an encoder would have to hold the searches of
+~27 blocks in flight at once - i.e. batch across blocks, which is the step whose
+results decide the next block's RD choices.
+
+**Status: closed as not achievable bit-exactly in this form.** Three measured
+walls, in order of size: the dispatch count (178,436/frame x 18.5 us of fixed
+cost = 3.3 s > 1.8 s), the per-block batch available (38, against the ~490-1000
+needed), and the per-block upload (512 B at ~4 GB/s) that residency would
+remove. What would reopen it: an encoder contract for a resident reference plane
+(lifetime/version, not a raw pointer - AVM reuses frame buffers), plus a search
+loop that can defer and roll back RD decisions so different blocks' searches can
+share a launch. Both are encoder-side, and neither exists in this tree.
 
 The device-resident search (`AV2_GPU_SEARCH=1`) remains the measured alternative
 to a queue: one launch per *search* instead of per step, bit-different by

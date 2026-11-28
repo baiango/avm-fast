@@ -33,7 +33,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
   if (getenv("AV2_GPU_INTRA_STATS")) {
-    fprintf(stderr, "avm_gpu cuda: %lu intra blocks on the GPU\n", g_hook.blocks);
+    fprintf(stderr, "avm_gpu: %lu intra blocks on the GPU\n", g_hook.blocks);
   }
 }
 
@@ -49,14 +49,14 @@ static int hook_ready_locked(void) {
   char err[AVM_GPU_CUDA_ERR_LEN];
   if (avm_gpu_cuda_ctx_create(&g_hook.ctx, err) != 0 ||
       avm_gpu_cuda_intra_create(g_hook.ctx, &g_hook.intra, err) != 0) {
-    fprintf(stderr, "avm_gpu cuda: intra hook disabled (%s)\n", err);
+    fprintf(stderr, "avm_gpu: intra hook disabled (%s)\n", err);
     avm_gpu_cuda_ctx_destroy(g_hook.ctx);
     g_hook.ctx = NULL;
     g_hook.state = 1;
     return 0;
   }
   atexit(print_stats);
-  fprintf(stderr, "avm_gpu cuda: intra hook enabled on %s\n",
+  fprintf(stderr, "avm_gpu: intra hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
   g_hook.state = 2;
   return 1;
@@ -105,7 +105,7 @@ int avm_gpu_hook_intra(int mode, uint16_t *dst, int dst_stride,
       g_hook.blocks++;
       handled = 1;
     } else if (getenv("AV2_GPU_INTRA_DEBUG")) {
-      fprintf(stderr, "avm_gpu cuda: intra fallback %dx%d mode %d: %s\n", w, h, kmode,
+      fprintf(stderr, "avm_gpu: intra fallback %dx%d mode %d: %s\n", w, h, kmode,
               err);
     }
   }

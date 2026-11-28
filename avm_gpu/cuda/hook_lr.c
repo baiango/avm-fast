@@ -48,7 +48,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
   if (getenv("AV2_GPU_LR_STATS")) {
-    fprintf(stderr, "avm_gpu cuda: %lu loop-restoration procunits on the GPU\n",
+    fprintf(stderr, "avm_gpu: %lu loop-restoration procunits on the GPU\n",
             g_hook.units);
   }
 }
@@ -65,14 +65,14 @@ static int hook_ready_locked(void) {
   char err[AVM_GPU_CUDA_ERR_LEN];
   if (avm_gpu_cuda_ctx_create(&g_hook.ctx, err) != 0 ||
       avm_gpu_cuda_pcwiener_create(g_hook.ctx, &g_hook.pc, err) != 0) {
-    fprintf(stderr, "avm_gpu cuda: LR hook disabled (%s)\n", err);
+    fprintf(stderr, "avm_gpu: LR hook disabled (%s)\n", err);
     avm_gpu_cuda_ctx_destroy(g_hook.ctx);
     g_hook.ctx = NULL;
     g_hook.state = 1;
     return 0;
   }
   atexit(print_stats);
-  fprintf(stderr, "avm_gpu cuda: loop-restoration hook enabled on %s\n",
+  fprintf(stderr, "avm_gpu: loop-restoration hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
   g_hook.state = 2;
   return 1;
@@ -186,7 +186,7 @@ int avm_gpu_hook_pcwiener(const uint16_t *dgd, int width, int height,
         }
       }
     } else {
-      fprintf(stderr, "avm_gpu cuda: LR hook fell back (%s)\n", err);
+      fprintf(stderr, "avm_gpu: LR hook fell back (%s)\n", err);
     }
   }
   pthread_mutex_unlock(&g_lock);

@@ -55,7 +55,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static void print_stats(void) {
   if (getenv("AV2_GPU_INTER_STATS")) {
     fprintf(stderr,
-            "avm_gpu cuda: %lu inter prediction blocks on the GPU (%lu compound, "
+            "avm_gpu: %lu inter prediction blocks on the GPU (%lu compound, "
             "%lu masked blends, %lu warped, %lu forward transforms, %lu "
             "masked compound, %lu scaled warped, %lu compound warped, %lu "
             "scaled compound, %lu warped C)\n",
@@ -90,14 +90,14 @@ static int hook_ready_locked(void) {
       avm_gpu_cuda_inter_create(g_hook.ctx, &g_hook.inter, err) != 0 ||
       avm_gpu_cuda_warp_create(g_hook.ctx, &g_hook.warp, err) != 0 ||
       avm_gpu_cuda_txfm_create(g_hook.ctx, &g_hook.txfm, err) != 0) {
-    fprintf(stderr, "avm_gpu cuda: inter hook disabled (%s)\n", err);
+    fprintf(stderr, "avm_gpu: inter hook disabled (%s)\n", err);
     avm_gpu_cuda_ctx_destroy(g_hook.ctx);
     g_hook.ctx = NULL;
     g_hook.state = 1;
     return 0;
   }
   atexit(print_stats);
-  fprintf(stderr, "avm_gpu cuda: inter hook enabled on %s\n",
+  fprintf(stderr, "avm_gpu: inter hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
   g_hook.state = 2;
   return 1;
@@ -213,7 +213,7 @@ int avm_gpu_hook_inter(const uint16_t *src, int src_stride, uint16_t *dst,
                                            err);
     }
     if (rc != 0 && getenv("AV2_GPU_INTER_DEBUG")) {
-      fprintf(stderr, "avm_gpu cuda: inter fallback %dx%d sub(%d,%d) rows=%d: %s\n", w,
+      fprintf(stderr, "avm_gpu: inter fallback %dx%d sub(%d,%d) rows=%d: %s\n", w,
               h, subpel_x_qn, subpel_y_qn, rows, err);
     }
     if (rc == 0) {
@@ -247,7 +247,7 @@ int avm_gpu_hook_blend_a64(uint16_t *dst, int dst_stride,
                                 s1_stride, mask, mask_stride, w, h, subw, subh,
                                 bd, dst, dst_stride, err);
     if (brc != 0 && getenv("AV2_GPU_INTER_DEBUG")) {
-      fprintf(stderr, "avm_gpu cuda: blend fallback %dx%d subw=%d subh=%d: %s\n", w,
+      fprintf(stderr, "avm_gpu: blend fallback %dx%d subw=%d subh=%d: %s\n", w,
               h, subw, subh, err);
     }
     if (brc == 0) {
@@ -278,7 +278,7 @@ int avm_gpu_hook_blend_a64_d16(uint16_t *dst, int dst_stride,
         mask_stride, w, h, subw, subh, bd, round_offset, round_bits, dst,
         dst_stride, err);
     if (brc != 0 && getenv("AV2_GPU_INTER_DEBUG")) {
-      fprintf(stderr, "avm_gpu cuda: d16 blend fallback %dx%d subw=%d subh=%d: %s\n",
+      fprintf(stderr, "avm_gpu: d16 blend fallback %dx%d subw=%d subh=%d: %s\n",
               w, h, subw, subh, err);
     }
     if (brc == 0) {
@@ -357,7 +357,7 @@ static int warp_try(const int32_t wmmat[8], int wmtype, int alpha, int beta,
       if (is_compound) g_hook.warped_compound++;
       handled = 1;
     } else if (getenv("AV2_GPU_INTER_DEBUG")) {
-      fprintf(stderr, "avm_gpu cuda: warp fallback %dx%d: %s\n", p_width, p_height,
+      fprintf(stderr, "avm_gpu: warp fallback %dx%d: %s\n", p_width, p_height,
               err);
     }
   }

@@ -613,20 +613,37 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int bw, int bh,
                               int *best_row, int *best_col,
                               unsigned int *best_sad) {
   char err[AVM_GPU_CUDA_ERR_LEN];
+  /* AV2_GPU_QUEUE_CPU=1 makes the queue decline, so an encode runs the CPU
+   * replica of the same ladder: the md5 of the two builds must be equal. */
+  static int cpu_only = -1;
+  if (cpu_only < 0) cpu_only = getenv("AV2_GPU_QUEUE_CPU") != NULL;
+  if (cpu_only) return -1;
   if (!src_blocks || !ref_span || !pos || !sites || !best_row || !best_col ||
       !best_sad || n <= 0 || n > (1 << 20))
     return -1;
   if (!queue_ready(err)) return -1;
-  const int rows_needed = limit_rows > 0 ? limit_rows : ref_stride;
+  /* The span must hold every row a priced site can touch: a centre below
+   * limit_rows still reads bh rows from it. */
+  const int rows_needed = limit_rows + bh;
   const size_t src_bytes = (size_t)bw * (size_t)bh * (size_t)n * 2;
   const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
-  if (avm_gpu_cuda_upload(g_q.ctx, src_blocks, src_bytes, &g_q.src, err) != 0 ||
+  /* The reference is resident: within a search frame the same plane and limits
+   * come back thousands of times, and re-uploading it (about half a frame per
+   * call) cost 332 s per encode. A new pointer, stride or extent re-uploads. */
+  static const uint16_t *span_seen;
+  static int stride_seen, rows_seen;
+  if (span_seen != ref_span || stride_seen != ref_stride ||
+      rows_seen != rows_needed ||
+      avm_gpu_cuda_upload(g_q.ctx, src_blocks, src_bytes, &g_q.src, err) != 0 ||
       avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes, &g_q.ref, err) != 0 ||
       avm_gpu_cuda_upload(g_q.ctx, pos, sizeof(int) * 2 * (size_t)n, &g_q.pos,
                           err) != 0 ||
       avm_gpu_cuda_upload(g_q.ctx, sites, sizeof(int) * 8 * (size_t)steps,
                           &g_q.sites, err) != 0)
     return -1;
+  span_seen = ref_span;
+  stride_seen = ref_stride;
+  rows_seen = rows_needed;
   if (avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.row, sizeof(int) * (size_t)n,
                                err) != 0 ||
       avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.col, sizeof(int) * (size_t)n,

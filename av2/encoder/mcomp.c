@@ -1826,6 +1826,70 @@ static void gpu_mvp_report(void) {
           100.0 * (double)g_mvp_repeat / (double)g_mvp_n);
 }
 
+/* AV2_GPU_QUEUE=1: the full-pel trajectory is a batched SAD-only ladder on both
+ * sides - the device queue (avm_gpu_hook_search_queue) or the CPU replica
+ * below when the queue declines. Selection ignores the RD term, so the stream
+ * differs from a default encode; CPU and GPU must agree exactly.
+ *
+ * Span convention, from get_buf_from_fullmv(): a full-pel mv is an offset in
+ * samples from ref->buf, so the queue's span is ref->buf shifted by
+ * mv_limits->row_min, rows bounded by the limits and cols by the stride -
+ * every address the kernel forms is inside a row it can prove. */
+static int gpu_queue_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_QUEUE");
+    on = e && !strcmp(e, "1");
+  }
+  return on;
+}
+
+/* The ladder both sides run: SAD only, centre to the best site of each step,
+ * stop when a step finds nothing better - identical in intent to the kernel
+ * avm_gpu_cuda_diamond_multi(). */
+static unsigned int gpu_sad_ladder(const uint16_t *src_dense,
+                                   const uint16_t *ref, int ref_stride, int bw,
+                                   int bh, int row0, int col0,
+                                   const int *sites, int steps, int limit_rows,
+                                   int limit_cols, int *out_r, int *out_c) {
+  unsigned int best = 0;
+  for (int y = 0; y < bh; y++)
+    for (int x = 0; x < bw; x++) {
+      const int d = (int)src_dense[y * bw + x] -
+                    (int)ref[(size_t)(row0 + y) * ref_stride + col0 + x];
+      best += (unsigned int)(d < 0 ? -d : d);
+    }
+  int br = row0, bc = col0;
+  for (int k = 0; k < steps; k++) {
+    int sr = br, sc = bc;
+    unsigned int sb = best;
+    for (int i = 0; i < 4; i++) {
+      const int r = br + sites[k * 8 + i * 2];
+      const int c = bc + sites[k * 8 + i * 2 + 1];
+      if (r < 0 || c < 0 || r >= limit_rows || c >= limit_cols) continue;
+      unsigned int acc = 0;
+      for (int y = 0; y < bh; y++)
+        for (int x = 0; x < bw; x++) {
+          const int d = (int)src_dense[y * bw + x] -
+                        (int)ref[(size_t)(r + y) * ref_stride + c + x];
+          acc += (unsigned int)(d < 0 ? -d : d);
+        }
+      if (acc < sb) {
+        sb = acc;
+        sr = r;
+        sc = c;
+      }
+    }
+    if (sb >= best) break;
+    best = sb;
+    br = sr;
+    bc = sc;
+  }
+  *out_r = br;
+  *out_c = bc;
+  return best;
+}
+
 #define GPU_SAD_CACHE_SIZE 256
 
 static int gpu_sad_lookup(const intptr_t *keys, const unsigned int *sads,
@@ -1958,6 +2022,63 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
 
   *num00 = 0;
   *best_mv = start_mv;
+
+#if defined(AVM_GPU_HOOKS)
+  if (gpu_queue_on()) {
+    const int bw = block_size_wide[ms_params->bsize];
+    const int bh = block_size_high[ms_params->bsize];
+    const int row_min = ms_params->mv_limits.row_min;
+    const int limit_rows = ms_params->mv_limits.row_max - row_min + bh;
+    const int limit_cols = ref_stride - bw;
+    const int steps = tot_steps;
+    static uint16_t *dense;
+    static size_t dense_cap;
+    const size_t need = (size_t)bw * (size_t)bh;
+    int ran = 0;
+    if (steps > 0 && steps <= 32 && limit_rows > 0 && limit_cols > 0) {
+      int sites[32 * 8];
+      for (int k = 0; k < steps; k++) {
+        const search_site *st = cfg->site[tot_steps - 1 - k];
+        for (int i = 0; i < 4; i++) {
+          sites[k * 8 + i * 2] = st[1 + i].mv.row * prec_multiplier;
+          sites[k * 8 + i * 2 + 1] = st[1 + i].mv.col * prec_multiplier;
+        }
+      }
+      if (need > dense_cap) {
+        uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
+        if (p2) {
+          dense = p2;
+          dense_cap = need;
+        }
+      }
+      if (dense) {
+        for (int y = 0; y < bh; y++)
+          memcpy(dense + (size_t)y * bw, src->buf + (size_t)y * src->stride,
+                 (size_t)bw * sizeof(uint16_t));
+        const uint16_t *span = ref->buf + (size_t)row_min * ref_stride;
+        int pos[2] = { (int)best_mv->row - row_min, (int)best_mv->col };
+        int rr = 0, cc = 0;
+        unsigned int sad = 0;
+        int handled = avm_gpu_hook_search_queue(
+            dense, bw, bh, span, ref_stride, limit_rows, limit_cols, pos, 1,
+            sites, steps, &rr, &cc, &sad);
+        if (!handled) {
+          /* The queue declined: the CPU replica of the same ladder, so both
+           * paths select identically. */
+          sad = gpu_sad_ladder(dense, span, ref_stride, bw, bh, pos[0], pos[1],
+                               sites, steps, limit_rows, limit_cols, &rr, &cc);
+        }
+        best_mv->row = rr + row_min;
+        best_mv->col = cc;
+        if (second_best_mv) *second_best_mv = *best_mv;
+        *num00 = 0;
+        ran = 1;
+        return (int)(sad + mvsad_err_cost(*best_mv, &ms_params->mv_cost_params));
+      }
+    }
+    (void)ran;
+  }
+#endif
 
 #if defined(AVM_GPU_HOOKS)
   if (g_mvp_on < 0) g_mvp_on = getenv("AV2_GPU_MVP_STATS") != NULL;

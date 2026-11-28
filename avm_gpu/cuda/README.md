@@ -108,18 +108,52 @@ CPU costs per sample, and declines calls below the break-even area
 (`avm_gpu_cuda_break_even_area()`). `AV2_GPU_MIN_AREA` overrides every seam
 together; `0` takes every block, which is how the bit-exact gate is run.
 
-Measured on the RTX 3080, 640x360 / 10 frames / cpu-used 8, every stream equal to
-the CPU md5 `92d2683b932ad78686e1123458c28961`:
+Measured on the RTX 3080, 640x360 / 10 frames / cpu-used 8, three interleaved
+runs on an idle box, every stream equal to the CPU md5
+`92d2683b932ad78686e1123458c28961`:
 
 | configuration | encode time |
 |---|---|
-| CPU only | 22.7-23.0 s (four runs) |
+| pristine AVM (`1cfda4fa48`, hooks compiled out) | 17.8-18.0 s |
+| this tree, no seam enabled (default) | 18.0-18.2 s |
+| all nine seams, gated | 18.6-18.7 s |
 | SAD seam, before M1 | 106.0 s |
 | SAD + variance + inter, before M1 | 565.8 s |
-| SAD seam, gated | 23.5 s |
-| SAD + variance, gated | 25.9 s |
-| all nine seams, gated, first version | 25.2 s (1.10x CPU) |
-| **all nine seams, gated, current** | **23.2-23.5 s (1.02x CPU)** |
+| SAD seam, gated, first version | 23.5 s |
+| all nine seams, gated, first version | 25.2 s |
+
+Earlier revisions of this file quoted "CPU only 22.7-23.0 s". That row was this
+tree with no seam enabled, not the CPU: the hooked binary was paying for the
+search bookkeeping described below. Pristine AVM on the same clip is 17.8-18.0 s,
+and the default build is now within 0.2 s of it.
+
+**M1 status: complete.** The CUDA backend is bit-exact (forced-path gate, the
+md5s above, and QP 32/48/63 identical to pristine AVM) and the default build runs
+at CPU speed. It is not *faster*: with all nine seams enabled it is about 4 %
+slower at this size (1 % at 1080p), because no per-call seam recovers its own
+round trip - the GPU's per-call floor (99.6 us measured for one block SAD) is
+larger than the CPU's cost for one block. Getting below the CPU needs the work
+moved across the seam in batches, which is the M2 change documented at the end of
+this file.
+
+The last of the gap was three separate things, none of them kernel time:
+
+- **Dead search bookkeeping** (`182e3b7ebe`). `diamond_search_sad()` built its
+  whole batch queue for every step - 2 KB of lookahead keys cleared, every
+  candidate hashed, an O(n^2) duplicate scan, a mutex round trip - and then the
+  gate declined the block and the CPU priced the candidates anyway. It also read
+  two environment variables with `getenv()` per search. One lock-free question
+  per search now decides, and the declining path is the plain scalar loop: 22.6 s
+  -> 18.1 s on this clip.
+- **The seam's init point** (`e6348573d8`). That unconditional batch call had
+  also been the SAD seam's only initialisation point, so making it conditional
+  silently disabled the seam: no init banner, and `AV2_GPU_MIN_AREA=0` measured
+  18.5 s where the forced path used to measure 105 s. The md5 stayed identical
+  because nothing was being forced. The search's own question now runs the
+  one-shot init.
+- **Inert call sites** (`57570a924c`). Twenty hot paths paid a cross-TU call to
+  learn that no seam was enabled (0.5 s). `avm_gpu_hooks_live` is set by a
+  constructor and tested inline at each site.
 
 Alongside the gates, and kept:
 
@@ -135,7 +169,7 @@ Alongside the gates, and kept:
   block to skip it costs about the same (107.8 s with, 103.1 s without, before
   the gates). `AV2_GPU_VAR_MEMO=1` / `AV2_GPU_SAD_MEMO=1` turn it on.
 
-The last 8 % of that gap was not GPU work at all: enabling the hooks on
+An earlier 8 % of that gap was not GPU work at all: enabling the hooks on
 `avm_rtcd` lowered every variance entry to its **C** implementation whenever
 `AV2_GPU_VAR` was set - even for the sizes the seam then declined - so the
 encoder silently lost its SSE2 variance. The lowering is now backend-aware: on
@@ -143,14 +177,21 @@ CUDA it happens only when `AV2_GPU_MIN_AREA` says which sizes the seam may take.
 The declined path is also lock-free (`g_active` / `g_min_area` are written once
 at init), because 1.1 M declined calls at a mutex each cost seconds.
 `AV2_GPU_BREAK_EVEN_SAFETY` (default 2) sets how much cheaper than the CPU the
-GPU must be before a call is taken; 1.0 and 0.5 change nothing measurable on
-this clip, which is the point - at the margin the two are equal.
+GPU must be before a call is taken. Lowering it to 1.0 on the pre-M1 revision
+measured the same as that revision's default (22.8-22.9 s against 22.6-22.7 s),
+and 0.3 measured once at 26.7 s: below the break-even the taken calls cost more
+than they save, which is what the gate exists to prevent, so it stays at 2.
 
-Measured at 1080p as well (1920x1080 / 3 frames, all nine seams): CPU 59.2 s,
-seams 59.7 s, md5 identical (`79e3c08d…`). The threshold is a property of one
-call, not of the frame: the break-even is ~110,000 samples with a warm 8.6 us
-round trip, and the largest block AV2 has is 256x256 = 65,536, so **no
-resolution makes a single block cross it** — bigger frames only mean more calls.
+Measured at 1080p as well (1920x1080 / 3 frames, pristine / default / all nine
+seams): 51.2-51.4 / 50.6-51.7 / 52.0-52.4 s, md5 identical (`79e3c08d…`). The
+first revision of these gates priced a bare round trip (~9 us) against a CPU SAD
+of 0.15 ns/sample, which let every 256x256 block through: the SAD seam alone
+measured **63.5 s against 51.1 s** with it disabled at this size, a 23 % loss for
+one seam. The SAD gate now times the call the seam actually makes (plane setup,
+upload, launch, result) - **99.6 us at 64x64** on this box - so the break-even is
+~1.1 M samples and the seam declines everything, which is the honest verdict: no
+single-block call can win at this granularity. Bigger frames only mean more
+calls, never a call that crosses the line on its own.
 The measurement is clamped to [1, 30] us because a loaded machine (another encode
 sharing the GPU) inflated it to 158 us and pushed every threshold out of reach;
 clamping high is the safe direction, since the seams then decline rather than pay.

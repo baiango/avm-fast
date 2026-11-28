@@ -24,7 +24,7 @@
 #include "av2/common/restoration.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_lr.h"
+#include "avm_gpu/hook_lr.h"
 #endif
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"

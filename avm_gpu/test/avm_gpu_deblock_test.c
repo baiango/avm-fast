@@ -21,8 +21,8 @@
 
 #include "config/avm_dsp_rtcd.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_deblock.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_deblock.h"
 
 #define SIDE 48
 #define STRIDE SIDE

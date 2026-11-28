@@ -38,8 +38,8 @@
 #include "av2/common/av2_common_int.h"
 #include "av2/common/restoration.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/pcwiener.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/pcwiener.h"
 
 /* av2/common/restoration.c; no public prototype. */
 void apply_pc_wiener_highbd(

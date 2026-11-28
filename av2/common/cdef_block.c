@@ -19,7 +19,7 @@
 #include "av2/common/cdef.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_cdef.h"
+#include "avm_gpu/hook_cdef.h"
 #endif
 
 /* Generated from gen_filter_tables.c with 2 padding entries at the

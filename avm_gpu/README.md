@@ -111,40 +111,46 @@ gates in this directory are Vulkan-only.
 
 ## Layout
 
+The tree is split so a second backend can sit beside this one: `vulkan/` holds
+everything that is Vulkan — the runtime, the kernels and the seam
+implementations — while `include/avm_gpu/` holds the seam headers (just the
+`avm_gpu_hook_*()` declarations) that core AVM includes and any backend must
+implement, and `test/` holds the gates.
+
 | Path | Contents |
 |---|---|
-| `vulkan_gpu.{h,c}` | instance/device/queue/command pool/fence, host-visible buffers, sync submit |
-| `pipeline.{h,c}` | shared SPIR-V/descriptor/push-constant/pipeline setup and dispatch for every kernel |
-| `arena.{h,c}` | device-local arena: one large `DEVICE_LOCAL` buffer with a 64-byte-aligned first-fit suballocator, a staging buffer and copy commands; plus the `avm_gpu_slot_*` helpers the modules use |
-| `vulkan_sad.{h,c}` | resident planes + batched SAD dispatch, pipeline and descriptor caching |
-| `vulkan_var.{h,c}` | resident planes + batched variance/SSE, bitdepth scaling and the AVM variance formula on the host |
-| `vulkan_txfm.{h,c}` | resident residual plane + batched forward DCT (4x4/8x8) |
-| `vulkan_intra.{h,c}` | intra DC/V/H/DC_LEFT/DC_TOP/DC_128, availability rule, clamped edge builder |
-| `vulkan_itxfm.{h,c}` | batched inverse DCT 4..64 with reconstruction add (`avm_gpu_itxfm_add_tx()` for the 64-wide/tall sizes) |
-| `vulkan_inter.{h,c}` | 8-tap subpel inter prediction incl. scaled reference and its compound pass (conv buffer + average), and compound A64 blending |
-| `vulkan_warp.{h,c}` | affine (warped) prediction, one invocation per 8x8 block; extended-range and scaled variants per 4x4 chunk; all three with the compound conv buffer + average |
-| `vulkan_deblock.{h,c}` | generic asymmetric deblock, horizontal and vertical; whole-plane (`avm_gpu_deblock_generic()`) and the window the seam uploads (`avm_gpu_deblock_window()`) |
-| `vulkan_cdef.{h,c}` | CDEF block filter (the four 16-bit wrapper variants), whole-buffer and windowed by the seam |
-| `vulkan_ccso.{h,c}` | CCSO block pass with the 64-band LUT; whole-plane, and the staged window the seam uploads |
-| `pcwiener.{h,c}` | PC-Wiener restoration, both stages: `avm_gpu_pcwiener_classify()` and `avm_gpu_pcwiener_filter()`, host-derived tap geometry |
-| `kernels/intra.comp` | intra predictors, one invocation per row |
-| `kernels/intra_dir.comp` | directional zones 1-3, one invocation per pixel, with the edge guard window |
-| `kernels/itxfm.comp` | inverse DCT for 4/8/16/32 driven by AVM's inverse kernel matrix, plus the 2x replicate of the 64-wide/tall sizes |
-| `kernels/inter.comp` | 8-tap separable subpel filter, one invocation per pixel |
-| `kernels/compound.comp` | A64 mask blend of two predictors and the d16 masked compound (`avm_highbd_blend_a64_d16_mask_c`), mask subsampling included |
-| `kernels/cwp.comp` | weighted (CWP) compound average, `avm_highbd_cwp_c` |
-| `kernels/warp.comp` | affine projection (64-bit products via `imulExtended`) + 8-tap warp filter |
-| `kernels/warp_ext.comp` | extended-range warp: 4x4 chunks + 6-tap `av2_ext_warped_filter`, clamped to the warp boundary box |
-| `kernels/warp_scaled.comp` | scaled-reference warp: 64-bit corner projection, scale-factor rescale, 16-bit sub-pel x/y steps and the per-8x8 boundary box |
-| `kernels/deblock.comp` | `filt_choice` + `filt_generic_asym`, one invocation per 4-sample call |
-| `kernels/cdef.comp` | CDEF `constrain` + pri/sec taps, one invocation per pixel |
-| `kernels/ccso.comp` | `cal_filter_support` + band/class LUT lookup, one invocation per sample |
-| `kernels/fwd_txfm.comp` | forward transform, every primary type and size up to 64: DCT2 folded butterflies, the identity scaling and the DST7/DCT8/DDTX/FDDT matrices (64-length axes box-downsampled first) |
-| `kernels/cwpconv.comp` | compound prediction, the CWP family: all four shapes (`2d`, `x`, `y`, `copy`) of `av2_highbd_cwp_convolve_*_c()` over the high-precision buffer |
-| `kernels/pcwiener.comp` | PC-Wiener loop restoration: the symmetric 25-tap non-separable filter per 4x4 class block, one invocation per pixel |
-| `kernels/pcwcls.comp` | PC-Wiener classification: 6x6 directional-feature and tx-skip box sums, qval/tskip LUT, thresholds and class LUT, one invocation per 4x4 block |
-| `kernels/sad.comp` | GLSL compute shader, one workgroup per candidate |
-| `kernels/variance.comp` | same shape; carries 64-bit SSE as an (hi, lo) u32 pair |
+| `vulkan/vulkan_gpu.{h,c}` | instance/device/queue/command pool/fence, host-visible buffers, sync submit |
+| `vulkan/pipeline.{h,c}` | shared SPIR-V/descriptor/push-constant/pipeline setup and dispatch for every kernel |
+| `vulkan/arena.{h,c}` | device-local arena: one large `DEVICE_LOCAL` buffer with a 64-byte-aligned first-fit suballocator, a staging buffer and copy commands; plus the `avm_gpu_slot_*` helpers the modules use |
+| `vulkan/vulkan_sad.{h,c}` | resident planes + batched SAD dispatch, pipeline and descriptor caching |
+| `vulkan/vulkan_var.{h,c}` | resident planes + batched variance/SSE, bitdepth scaling and the AVM variance formula on the host |
+| `vulkan/vulkan_txfm.{h,c}` | resident residual plane + batched forward DCT (4x4/8x8) |
+| `vulkan/vulkan_intra.{h,c}` | intra DC/V/H/DC_LEFT/DC_TOP/DC_128, availability rule, clamped edge builder |
+| `vulkan/vulkan_itxfm.{h,c}` | batched inverse DCT 4..64 with reconstruction add (`avm_gpu_itxfm_add_tx()` for the 64-wide/tall sizes) |
+| `vulkan/vulkan_inter.{h,c}` | 8-tap subpel inter prediction incl. scaled reference and its compound pass (conv buffer + average), and compound A64 blending |
+| `vulkan/vulkan_warp.{h,c}` | affine (warped) prediction, one invocation per 8x8 block; extended-range and scaled variants per 4x4 chunk; all three with the compound conv buffer + average |
+| `vulkan/vulkan_deblock.{h,c}` | generic asymmetric deblock, horizontal and vertical; whole-plane (`avm_gpu_deblock_generic()`) and the window the seam uploads (`avm_gpu_deblock_window()`) |
+| `vulkan/vulkan_cdef.{h,c}` | CDEF block filter (the four 16-bit wrapper variants), whole-buffer and windowed by the seam |
+| `vulkan/vulkan_ccso.{h,c}` | CCSO block pass with the 64-band LUT; whole-plane, and the staged window the seam uploads |
+| `vulkan/pcwiener.{h,c}` | PC-Wiener restoration, both stages: `avm_gpu_pcwiener_classify()` and `avm_gpu_pcwiener_filter()`, host-derived tap geometry |
+| `vulkan/kernels/intra.comp` | intra predictors, one invocation per row |
+| `vulkan/kernels/intra_dir.comp` | directional zones 1-3, one invocation per pixel, with the edge guard window |
+| `vulkan/kernels/itxfm.comp` | inverse DCT for 4/8/16/32 driven by AVM's inverse kernel matrix, plus the 2x replicate of the 64-wide/tall sizes |
+| `vulkan/kernels/inter.comp` | 8-tap separable subpel filter, one invocation per pixel |
+| `vulkan/kernels/compound.comp` | A64 mask blend of two predictors and the d16 masked compound (`avm_highbd_blend_a64_d16_mask_c`), mask subsampling included |
+| `vulkan/kernels/cwp.comp` | weighted (CWP) compound average, `avm_highbd_cwp_c` |
+| `vulkan/kernels/warp.comp` | affine projection (64-bit products via `imulExtended`) + 8-tap warp filter |
+| `vulkan/kernels/warp_ext.comp` | extended-range warp: 4x4 chunks + 6-tap `av2_ext_warped_filter`, clamped to the warp boundary box |
+| `vulkan/kernels/warp_scaled.comp` | scaled-reference warp: 64-bit corner projection, scale-factor rescale, 16-bit sub-pel x/y steps and the per-8x8 boundary box |
+| `vulkan/kernels/deblock.comp` | `filt_choice` + `filt_generic_asym`, one invocation per 4-sample call |
+| `vulkan/kernels/cdef.comp` | CDEF `constrain` + pri/sec taps, one invocation per pixel |
+| `vulkan/kernels/ccso.comp` | `cal_filter_support` + band/class LUT lookup, one invocation per sample |
+| `vulkan/kernels/fwd_txfm.comp` | forward transform, every primary type and size up to 64: DCT2 folded butterflies, the identity scaling and the DST7/DCT8/DDTX/FDDT matrices (64-length axes box-downsampled first) |
+| `vulkan/kernels/cwpconv.comp` | compound prediction, the CWP family: all four shapes (`2d`, `x`, `y`, `copy`) of `av2_highbd_cwp_convolve_*_c()` over the high-precision buffer |
+| `vulkan/kernels/pcwiener.comp` | PC-Wiener loop restoration: the symmetric 25-tap non-separable filter per 4x4 class block, one invocation per pixel |
+| `vulkan/kernels/pcwcls.comp` | PC-Wiener classification: 6x6 directional-feature and tx-skip box sums, qval/tskip LUT, thresholds and class LUT, one invocation per 4x4 block |
+| `vulkan/kernels/sad.comp` | GLSL compute shader, one workgroup per candidate |
+| `vulkan/kernels/variance.comp` | same shape; carries 64-bit SSE as an (hi, lo) u32 pair |
 | `test/avm_gpu_sad_test.c` | parity gate against `avm_highbd_sad*_c` (exit 77 = no device) |
 | `test/avm_gpu_var_test.c` | parity gate against `avm_highbd_{8,10,12}_variance*_c` |
 | `test/avm_gpu_txfm_test.c` | parity gate against `fwd_txfm_c()` (every type, size and DDT setting) |
@@ -160,11 +166,11 @@ gates in this directory are Vulkan-only.
 | `test/avm_gpu_pcwiener_filter_test.c` | filter stage alone against `av2_convolve_symmetric_highbd_c()`, AVM's own filter banks and tap config |
 | `test/avm_gpu_lr_hook_test.c` | seam gate: procunit-sized stripes (64/32/partial) against `apply_pc_wiener_highbd()` |
 | `test/avm_gpu_seam_repro.c` | inter seam at block level: 400 hook-vs-C comparisons over freshly filled planes (unscaled and scaled, 4..64), and a replay of the first failing case to say whether it is deterministic or stale data |
-| `vulkan_hook.{h,c}` | encoder seam: `avm_gpu_hook_sad()`, `avm_gpu_hook_sad_multi()`, the residency scope, lazy device init, env-gated |
-| `vulkan_hook_var.{h,c}` | encoder seam for variance/SSE: content-keyed memo, block-area threshold, lazy device init |
-| `vulkan_hook_inter.{h,c}` | inter prediction seam: subpel prediction (scaled and unscaled, compound included), the masked blend, the d16 masked compound and affine prediction, `avm_gpu_hook_inter()` / `avm_gpu_hook_blend_a64()` / `avm_gpu_hook_blend_a64_d16()` / `avm_gpu_hook_warp()` |
-| `vulkan_hook_itxfm.{h,c}` | inverse transform seam: `avm_gpu_hook_itxfm()`, the type -> kernel mapping (IDTX as a scaled identity, FDDT as the reversed DDTX matrix) and the stats line |
-| `vulkan_hook_lr.{h,c}` | loop-restoration seam: `avm_gpu_hook_pcwiener()` runs one procunit through the classifier + filter kernels, with the lossless per-block copy mask |
+| `vulkan/hook_sad.c` (`include/avm_gpu/hook_sad.h`) | encoder seam: `avm_gpu_hook_sad()`, `avm_gpu_hook_sad_multi()`, the residency scope, lazy device init, env-gated |
+| `vulkan/hook_var.c` (`include/avm_gpu/hook_var.h`) | encoder seam for variance/SSE: content-keyed memo, block-area threshold, lazy device init |
+| `vulkan/hook_inter.c` (`include/avm_gpu/hook_inter.h`) | inter prediction seam: subpel prediction (scaled and unscaled, compound included), the masked blend, the d16 masked compound and affine prediction, `avm_gpu_hook_inter()` / `avm_gpu_hook_blend_a64()` / `avm_gpu_hook_blend_a64_d16()` / `avm_gpu_hook_warp()` |
+| `vulkan/hook_itxfm.c` (`include/avm_gpu/hook_itxfm.h`) | inverse transform seam: `avm_gpu_hook_itxfm()`, the type -> kernel mapping (IDTX as a scaled identity, FDDT as the reversed DDTX matrix) and the stats line |
+| `vulkan/hook_lr.c` (`include/avm_gpu/hook_lr.h`) | loop-restoration seam: `avm_gpu_hook_pcwiener()` runs one procunit through the classifier + filter kernels, with the lossless per-block copy mask |
 | `test/avm_gpu_var_hook_test.c` | gate for the variance seam: memo hit path + every block size against the reference loop |
 | `test/run_encoder_parity.sh` | end-to-end gate: CPU vs Vulkan encode, md5 must match |
 | `test/make_test_clip.py` | deterministic 3-frame 64x64 4:2:0 clip for that gate |
@@ -223,18 +229,18 @@ Two seams, selected by `AV2_GPU_SAD`:
 | `AV2_GPU_SAD=single` | `avm_dsp/sad.c::highbd_sad()` | one block per call (debugging) |
 | `AV2_GPU_SAD=all` | both | per-call fallback plus batched groups |
 | `AV2_GPU_VAR=1` | `avm_dsp/variance.c::highbd_variance64()` | variance/SSE blocks of at least `AV2_GPU_VAR_MIN_AREA` samples (default 1024), memoised by block content |
-| `AV2_GPU_VAR_MIN_AREA=N` | `avm_gpu/vulkan_hook_var.c` | block area below which the call stays on the CPU (`0` = every block) |
-| `AV2_GPU_VAR_MEMO=0` | `avm_gpu/vulkan_hook_var.c` | disable the content-keyed memo (A/B switch) |
-| `AV2_GPU_SAD_RESIDENT=0` | `avm_gpu/vulkan_hook.c` | drop source-block residency inside a search (A/B switch) |
+| `AV2_GPU_VAR_MIN_AREA=N` | `avm_gpu/vulkan/hook_var.c` | block area below which the call stays on the CPU (`0` = every block) |
+| `AV2_GPU_VAR_MEMO=0` | `avm_gpu/vulkan/hook_var.c` | disable the content-keyed memo (A/B switch) |
+| `AV2_GPU_SAD_RESIDENT=0` | `avm_gpu/vulkan/hook_sad.c` | drop source-block residency inside a search (A/B switch) |
 | `AV2_GPU_SAD_LOOKAHEAD=0` | `av2/encoder/mcomp.c` | one dispatch per search step instead of one per two steps (A/B switch, also a ctest case) |
 | `AV2_GPU_DEBLOCK=1` | `av2/common/av2_loopfilter.c` | every generic deblock edge (`av2_filter_block_plane_{vert,horz}` and the TIP pass) runs one windowed dispatch |
-| `AV2_GPU_DEBLOCK_STATS=1` | `avm_gpu/vulkan_hook_deblock.c` | print the number of edges filtered on the GPU at exit |
-| `AV2_GPU_DEBLOCK_VERIFY=1` | `avm_gpu/vulkan_hook_deblock.c` | run the C filter on the same window and report every differing sample, keeping the C result |
+| `AV2_GPU_DEBLOCK_STATS=1` | `avm_gpu/vulkan/hook_deblock.c` | print the number of edges filtered on the GPU at exit |
+| `AV2_GPU_DEBLOCK_VERIFY=1` | `avm_gpu/vulkan/hook_deblock.c` | run the C filter on the same window and report every differing sample, keeping the C result |
 | `AV2_GPU_CDEF=1` | `av2/common/cdef_block.c` | every CDEF filter block (`av2_cdef_filter_fb()`) runs one dispatch, uploading only its 2/8-sample border |
-| `AV2_GPU_CDEF_STATS=1` | `avm_gpu/vulkan_hook_cdef.c` | print the number of blocks filtered on the GPU at exit |
-| `AV2_GPU_CDEF_VERIFY=1` | `avm_gpu/vulkan_hook_cdef.c` | run the matching C wrapper on the same input and report every differing sample |
+| `AV2_GPU_CDEF_STATS=1` | `avm_gpu/vulkan/hook_cdef.c` | print the number of blocks filtered on the GPU at exit |
+| `AV2_GPU_CDEF_VERIFY=1` | `avm_gpu/vulkan/hook_cdef.c` | run the matching C wrapper on the same input and report every differing sample |
 | `AV2_GPU_CCSO=1` | `av2/common/ccso.c` | every CCSO processing unit runs one dispatch with a staged window (the reference is subsampled for chroma) |
-| `AV2_GPU_CCSO_STATS=1` | `avm_gpu/vulkan_hook_ccso.c` | print the number of blocks filtered on the GPU and declined at the first row/column |
+| `AV2_GPU_CCSO_STATS=1` | `avm_gpu/vulkan/hook_ccso.c` | print the number of blocks filtered on the GPU and declined at the first row/column |
 
 Both entries fall through to the exact CPU SAD when no device initialises, so a
 machine without Vulkan still encodes. `AV2_GPU_SAD_STATS=1` prints blocks and

@@ -222,6 +222,14 @@ the vendor's own toolchain and costs one build lane, which is cheaper than one
 more layer that hides every driver's semantics behind a "portable" API. None of
 the non-Vulkan backends exists yet; everything in `avm_gpu/` is Vulkan-only.
 
+**Multi-GPU (CUDA).** The CUDA backend will drive several GPUs, but how far a
+single frame can be split is set by the **AV2 profile**, not by the number of
+cards: only as many independent units as the stream's tile/thread configuration
+allows (bounded by the level's tile and thread limits) can run at once, and the
+rest of the scaling has to come from several frames in flight rather than from
+splitting one frame finer. That keeps the bitstream valid on any conforming
+decoder — the profile is the contract, the GPU count is just hardware.
+
 **Why native backends, and not Vulkan everywhere.** Vulkan is the easiest thing
 to *write once* and the hardest to *maintain*: three costs showed up in this
 fork's own gates.
@@ -296,7 +304,7 @@ documentation. This section is the short version.
 | PC-Wiener restoration, classification + filtering (`pcwcls.comp`, `pcwiener.comp`) | end to end against `apply_pc_wiener_highbd()`: class ids and the restored plane, 2 bitdepths × tx-skip on/off | `avm_gpu_pcwiener_test` |
 | PC-Wiener restoration filter (`pcwiener.comp`) | matches `av2_convolve_symmetric_highbd_c()` with AVM's own filter banks, class→filter selector and `wienerns_simd_config_y` tap geometry; 2 geometries (incl. partial 4×4 edge blocks) × 4 filter sets × 2 bitdepths, plane borders untouched | `avm_gpu_pcwiener_test` |
 | forward transform call site (`av2_fwd_txfm()`, `AV2_GPU_FWD_TXFM=1`) | every primary transform type at every size up to 64x64 (DCT2 folded butterflies, identity scaling, DST7/DCT8/DDTX/FDDT matrices, DDT substitution, 64-axis box downsample); 16 types × 15 sizes × DDT on/off match `fwd_txfm_c()`, and the gate encodes to the CPU run's md5 with 109,325 transforms on the GPU | `avm_gpu_txfm_test`, `avm_gpu_encoder_parity` |
-| masked inter-inter compound call site (`build_masked_compound_no_round()`, `AV2_GPU_INTER=1`) | d16 mode of `kernels/compound.comp` mirrors `avm_highbd_blend_a64_d16_mask_c`; 4,433 / 9,828 / 29,740 blocks on the GPU at cpu-used 8 / 4 / 2 with the CPU md5s | `avm_gpu_inter_seam_test`, `avm_gpu_encoder_parity` |
+| masked inter-inter compound call site (`build_masked_compound_no_round()`, `AV2_GPU_INTER=1`) | d16 mode of `avm_gpu/vulkan/kernels/compound.comp` mirrors `avm_highbd_blend_a64_d16_mask_c`; 4,433 / 9,828 / 29,740 blocks on the GPU at cpu-used 8 / 4 / 2 with the CPU md5s | `avm_gpu_inter_seam_test`, `avm_gpu_encoder_parity` |
 | warped (affine) prediction call site (`vulkan_hook_inter.c`, `AV2_GPU_INTER=1`) | `av2_make_inter_predictor()`'s WARP_PRED branch runs the affine / extended-range (with its boundary box) / scaled kernel, single or compound; no warp is left to the CPU ("warped C" 0 in every gate stream); the half-pel clip encodes to the CPU run's md5 with 4,701 warped blocks (77,403 at cpu-used 2), and the resized-reference streams with 15,575 / 12,479 scaled warped blocks | `avm_gpu_encoder_parity` |
 | masked (inter-intra/wedge) blend call site (`vulkan_hook_inter.c`, `AV2_GPU_INTER=1`) | `combine_interintra_highbd()` runs `compound.comp`; the cpu-used 2 gate encodes to the CPU run's md5 with 21,359 masked blends on the GPU | `avm_gpu_encoder_parity` |
 | inter prediction call site (`vulkan_hook_inter.c`, `AV2_GPU_INTER=1`) | `av2_make_inter_predictor()` runs the sr kernel for single-reference 8-tap subpel, scaled and unscaled; the 5-frame half-pel clip encodes to the CPU run's md5 with 66,020 blocks on the GPU, and `--resize-mode=1` streams at 16:9 and 4:3 reproduce the CPU md5 (187k / 102k blocks) | `avm_gpu_encoder_parity`, `avm_gpu_inter_seam_test` |

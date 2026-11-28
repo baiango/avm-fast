@@ -27,7 +27,7 @@
 #include "av2/common/reconintra.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_intra.h"
+#include "avm_gpu/hook_intra.h"
 #endif
 #include <av2/encoder/block.h>
 

@@ -45,140 +45,140 @@ set(AVM_GPU_PCWCLS_SPV "${AVM_GPU_SPV_DIR}/pcwcls.spv")
 add_custom_command(
   OUTPUT "${AVM_GPU_SAD_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sad.comp" -o "${AVM_GPU_SAD_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sad.comp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/sad.comp" -o "${AVM_GPU_SAD_SPV}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/sad.comp"
   COMMENT "avm_gpu: sad.comp -> sad.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_VAR_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/variance.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/variance.comp" -o
           "${AVM_GPU_VAR_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/variance.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/variance.comp"
   COMMENT "avm_gpu: variance.comp -> variance.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_INTRA_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/intra.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/intra.comp" -o
           "${AVM_GPU_INTRA_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/intra.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/intra.comp"
   COMMENT "avm_gpu: intra.comp -> intra.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_INTRA_DIR_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/intra_dir.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/intra_dir.comp" -o
           "${AVM_GPU_INTRA_DIR_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/intra_dir.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/intra_dir.comp"
   COMMENT "avm_gpu: intra_dir.comp -> intra_dir.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_ITXFM_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/itxfm.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/itxfm.comp" -o
           "${AVM_GPU_ITXFM_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/itxfm.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/itxfm.comp"
   COMMENT "avm_gpu: itxfm.comp -> itxfm.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_FWD_TXFM_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwd_txfm.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/fwd_txfm.comp" -o
           "${AVM_GPU_FWD_TXFM_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwd_txfm.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/fwd_txfm.comp"
   COMMENT "avm_gpu: fwd_txfm.comp -> fwd_txfm.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_CWPCONV_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cwpconv.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/cwpconv.comp" -o
           "${AVM_GPU_CWPCONV_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cwpconv.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/cwpconv.comp"
   COMMENT "avm_gpu: cwpconv.comp -> cwpconv.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_PCWIENER_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pcwiener.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/pcwiener.comp" -o
           "${AVM_GPU_PCWIENER_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pcwiener.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/pcwiener.comp"
   COMMENT "avm_gpu: pcwiener.comp -> pcwiener.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_PCWCLS_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pcwcls.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/pcwcls.comp" -o
           "${AVM_GPU_PCWCLS_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/pcwcls.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/pcwcls.comp"
   COMMENT "avm_gpu: pcwcls.comp -> pcwcls.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_INTER_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/inter.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/inter.comp" -o
           "${AVM_GPU_INTER_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/inter.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/inter.comp"
   COMMENT "avm_gpu: inter.comp -> inter.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_DEBLOCK_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deblock.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/deblock.comp" -o
           "${AVM_GPU_DEBLOCK_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deblock.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/deblock.comp"
   COMMENT "avm_gpu: deblock.comp -> deblock.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_CDEF_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cdef.comp" -o "${AVM_GPU_CDEF_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cdef.comp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/cdef.comp" -o "${AVM_GPU_CDEF_SPV}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/cdef.comp"
   COMMENT "avm_gpu: cdef.comp -> cdef.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_CCSO_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ccso.comp" -o "${AVM_GPU_CCSO_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/ccso.comp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/ccso.comp" -o "${AVM_GPU_CCSO_SPV}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/ccso.comp"
   COMMENT "avm_gpu: ccso.comp -> ccso.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_COMPOUND_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/compound.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/compound.comp" -o
           "${AVM_GPU_COMPOUND_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/compound.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/compound.comp"
   COMMENT "avm_gpu: compound.comp -> compound.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_WARP_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/warp.comp" -o "${AVM_GPU_WARP_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/warp.comp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/warp.comp" -o "${AVM_GPU_WARP_SPV}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/warp.comp"
   COMMENT "avm_gpu: warp.comp -> warp.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_WARP_EXT_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/warp_ext.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/warp_ext.comp" -o
           "${AVM_GPU_WARP_EXT_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/warp_ext.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/warp_ext.comp"
   COMMENT "avm_gpu: warp_ext.comp -> warp_ext.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_WARP_SCALED_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/warp_scaled.comp" -o
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/warp_scaled.comp" -o
           "${AVM_GPU_WARP_SCALED_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/warp_scaled.comp"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/warp_scaled.comp"
   COMMENT "avm_gpu: warp_scaled.comp -> warp_scaled.spv"
   VERBATIM)
 add_custom_command(
   OUTPUT "${AVM_GPU_CWP_SPV}"
   COMMAND "${AVM_GPU_GLSLANG}" -V
-          "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cwp.comp" -o "${AVM_GPU_CWP_SPV}"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cwp.comp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/cwp.comp" -o "${AVM_GPU_CWP_SPV}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/kernels/cwp.comp"
   COMMENT "avm_gpu: cwp.comp -> cwp.spv"
   VERBATIM)
 add_custom_target(avm_gpu_shaders DEPENDS "${AVM_GPU_SAD_SPV}"
@@ -202,30 +202,31 @@ add_custom_target(avm_gpu_shaders DEPENDS "${AVM_GPU_SAD_SPV}"
 
 add_library(
   avm_gpu STATIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_gpu.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/pipeline.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/arena.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_sad.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_var.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_txfm.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_intra.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_itxfm.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_inter.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_warp.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_deblock.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_cdef.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ccso.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/pcwiener.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_var.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_lr.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_inter.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_itxfm.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_intra.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_deblock.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_cdef.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hook_ccso.c")
-target_include_directories(avm_gpu PUBLIC "${AVM_ROOT}")
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_gpu.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/pipeline.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/arena.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_sad.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_var.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_txfm.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_intra.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_itxfm.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_inter.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_warp.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_deblock.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_cdef.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/vulkan_ccso.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/pcwiener.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_sad.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_var.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_lr.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_inter.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_itxfm.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_intra.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_deblock.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_cdef.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/hook_ccso.c")
+target_include_directories(avm_gpu PUBLIC "${AVM_ROOT}"
+                           "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(avm_gpu
                            PRIVATE AVM_GPU_SAD_SPV_PATH="${AVM_GPU_SAD_SPV}"
                                    AVM_GPU_VAR_SPV_PATH="${AVM_GPU_VAR_SPV}"
@@ -263,6 +264,8 @@ foreach (avm_gpu_hook_target avm_dsp_common avm_dsp_encoder avm_av2_common
                              avm_av2_encoder avm_av2_decoder avm_rtcd)
   if(TARGET ${avm_gpu_hook_target})
     target_compile_definitions(${avm_gpu_hook_target} PRIVATE AVM_GPU_HOOKS=1)
+    target_include_directories(${avm_gpu_hook_target} PRIVATE
+                               "${CMAKE_CURRENT_SOURCE_DIR}/include")
   endif()
 endforeach()
 if(TARGET avm)

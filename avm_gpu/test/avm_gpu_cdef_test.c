@@ -21,8 +21,8 @@
 
 #include "av2/common/cdef_block.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_cdef.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_cdef.h"
 
 #define BUF_ROWS 24
 #define DSTRIDE 16

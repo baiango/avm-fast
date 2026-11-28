@@ -17,7 +17,7 @@
 #include "config/avm_dsp_rtcd.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_var.h"
+#include "avm_gpu/hook_var.h"
 #endif
 #include "config/av2_rtcd.h"
 

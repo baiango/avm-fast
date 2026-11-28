@@ -31,7 +31,7 @@
 #include "av2/common/reconinter.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_inter.h"
+#include "avm_gpu/hook_inter.h"
 #endif
 #include "av2/common/reconintra.h"
 #include "av2/common/tip.h"

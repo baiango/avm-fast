@@ -26,8 +26,8 @@
 #include "av2/common/common_data.h"
 #include "av2/common/txb_common.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_txfm.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_txfm.h"
 
 #define PLANE_W 256
 

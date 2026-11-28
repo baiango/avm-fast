@@ -32,8 +32,8 @@
 #include "av2/common/convolve.h"
 #include "av2/common/restoration.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/pcwiener.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/pcwiener.h"
 
 /* Defined in av2/common/convolve.c; av2/common/restoration.c is the only
  * caller, so it has no public prototype. */

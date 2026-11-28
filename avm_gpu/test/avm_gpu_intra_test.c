@@ -23,8 +23,8 @@
 
 #include "config/avm_dsp_rtcd.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_intra.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_intra.h"
 
 /* av2/common/reconintra.c defines these without a public header prototype. */
 void av2_highbd_dr_prediction_z1_c(uint16_t *dst, ptrdiff_t stride, int bw,

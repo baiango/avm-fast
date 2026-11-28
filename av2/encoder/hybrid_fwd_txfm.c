@@ -23,7 +23,7 @@
 #include "av2/encoder/hybrid_fwd_txfm.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_inter.h"
+#include "avm_gpu/hook_inter.h"
 #endif
 
 void av2_lossless_fwd_idtx_c(const int16_t *src_diff, tran_low_t *coeff,

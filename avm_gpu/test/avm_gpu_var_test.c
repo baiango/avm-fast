@@ -22,8 +22,8 @@
 
 #include "config/avm_dsp_rtcd.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_var.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_var.h"
 
 #define PLANE_W 512
 #define PLANE_H 512

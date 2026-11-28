@@ -49,8 +49,8 @@ void av2_ext_highbd_warp_affine_scaled_c(
     ConvolveParams *conv_params, const struct scale_factors *sf,
     int use_warp_bd_box, PadBlock *warp_bd_box);
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_warp.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_warp.h"
 
 #define REF_W 96
 #define REF_H 96

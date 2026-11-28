@@ -19,8 +19,8 @@
 
 #include "av2/common/ccso.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_ccso.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_ccso.h"
 
 #define PIC_W 64
 #define PIC_H 64

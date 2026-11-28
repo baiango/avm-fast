@@ -24,8 +24,8 @@
 #include "av2/common/enums.h"
 #include "av2/common/idct.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_itxfm.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_itxfm.h"
 
 extern const int tx_kernel_dct2_size4[4][4][4];
 extern const int tx_kernel_dct2_size8[4][8][8];

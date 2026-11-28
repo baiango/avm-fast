@@ -34,11 +34,11 @@
 #include "av2/common/convolve.h"
 #include "av2/common/filter.h"
 
-#include "avm_gpu/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
 #include "avm_dsp/blend.h"
-#include "avm_gpu/vulkan_hook_inter.h"
+#include "avm_gpu/hook_inter.h"
 
-#include "avm_gpu/vulkan_inter.h"
+#include "avm_gpu/vulkan/vulkan_inter.h"
 
 void av2_highbd_convolve_2d_sr_c(const uint16_t *src, int src_stride,
                                  uint16_t *dst, int dst_stride, int w, int h,

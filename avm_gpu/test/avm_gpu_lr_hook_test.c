@@ -31,8 +31,8 @@
 #include "av2/common/av2_common_int.h"
 #include "av2/common/restoration.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_hook_lr.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/hook_lr.h"
 
 void apply_pc_wiener_highbd(
     const uint16_t *dgd, int width, int height, int stride, uint16_t *dst,

@@ -39,7 +39,7 @@
 #include "avm_dsp/binary_codes_writer.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook.h"
+#include "avm_gpu/hook_sad.h"
 #else
 /* The batched step pricing below is plain C when no GPU hook is built; it only
  * needs the batch bound, which lives with the hook API. */

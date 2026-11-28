@@ -22,7 +22,7 @@
 #include "av2/common/idct.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_itxfm.h"
+#include "avm_gpu/hook_itxfm.h"
 #endif
 #include "av2/common/scan.h"
 #include "av2/common/txb_common.h"

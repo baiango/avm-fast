@@ -28,7 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "avm_gpu/vulkan_hook_var.h"
+#include "avm_gpu/hook_var.h"
 
 #define PLANE_W 192
 #define PLANE_H 192

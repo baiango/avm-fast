@@ -27,9 +27,9 @@
 
 #include "av2/common/ccso.h"
 
-#include "avm_gpu/vulkan_ccso.h"
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_hook_ccso.h"
+#include "avm_gpu/vulkan/vulkan_ccso.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/hook_ccso.h"
 
 /* The frame size the encoder actually used in the failing stream (192 wide,
  * luma stride 768), with a shorter height to keep the gate quick. */

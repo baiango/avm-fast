@@ -20,7 +20,7 @@
 #include "av2/common/ccso.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook_ccso.h"
+#include "avm_gpu/hook_ccso.h"
 #endif
 #include "av2/common/reconinter.h"
 #include "av2/common/av2_common_int.h"

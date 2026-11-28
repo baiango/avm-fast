@@ -25,8 +25,8 @@
 #include "av2/common/blockd.h"
 #include "av2/common/filter.h"
 
-#include "avm_gpu/vulkan_gpu.h"
-#include "avm_gpu/vulkan_inter.h"
+#include "avm_gpu/vulkan/vulkan_gpu.h"
+#include "avm_gpu/vulkan/vulkan_inter.h"
 
 /* av2/common/convolve.c; the single-reference prediction paths the encoder
  * uses (unscaled and scaled reference). */

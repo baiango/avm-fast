@@ -20,7 +20,7 @@
 #include "avm_dsp/blend.h"
 
 #if defined(AVM_GPU_HOOKS)
-#include "avm_gpu/vulkan_hook.h"
+#include "avm_gpu/hook_sad.h"
 #endif
 
 static INLINE unsigned int highbd_sad(const uint16_t *a, int a_stride,

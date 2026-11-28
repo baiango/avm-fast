@@ -13,6 +13,13 @@
 #include "avm_gpu/hook_inter.h"
 
 #include <pthread.h>
+#include <sys/time.h>
+
+static double now_ms(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (double)tv.tv_sec * 1e3 + (double)tv.tv_usec / 1e3;
+}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +44,7 @@ typedef struct inter_hook_state {
   avm_gpu_cuda_warp *warp;
   avm_gpu_cuda_txfm *txfm;
   unsigned long blocks;
+  int min_area; /* samples: below this the CPU is cheaper */
   int want_txfm; /* AV2_GPU_FWD_TXFM=0 keeps the transform on the CPU */
   unsigned long compound;
   unsigned long blends;
@@ -76,13 +84,43 @@ static int seam_wanted(const char *name) {
 /* Caller holds g_lock. */
 static int hook_ready_locked(void) {
   if (g_hook.state) return g_hook.state == 2;
+  char err[AVM_GPU_CUDA_ERR_LEN];
 
+  /* Break-even for prediction: a round trip against AVM's (SIMD) convolve.
+   * AV2_GPU_INTER_MIN_AREA overrides it; 0 takes every block. */
+  {
+    const char *area_env = getenv("AV2_GPU_INTER_MIN_AREA");
+    if (area_env && *area_env) {
+      g_hook.min_area = atoi(area_env);
+    } else {
+      uint16_t a[256], b[256];
+      for (int i = 0; i < 256; i++) a[i] = (uint16_t)(i * 7);
+      for (int r = 0; r < 256; r++) b[r] = (uint16_t)(r * 3);
+      volatile unsigned int sink = 0;
+      const int reps = 2000;
+      const double t1 = now_ms();
+      for (int r = 0; r < reps; r++) {
+        unsigned int acc = 0;
+        for (int k = 0; k < 256; k++) acc += a[k] * b[k];
+        sink += acc;
+      }
+      (void)sink;
+      const double ns_per_sample = (now_ms() - t1) * 1e6 / ((double)reps * 256.0);
+      const double rt_us = avm_gpu_cuda_roundtrip_us(g_hook.ctx, err);
+      g_hook.min_area = ns_per_sample > 0
+                            ? (int)((rt_us * 1000.0) / ns_per_sample)
+                            : 0;
+      fprintf(stderr,
+              "avm_gpu: inter break-even: round trip %.1f us, CPU %.2f "
+              "ns/sample, min area %d\n",
+              rt_us, ns_per_sample, g_hook.min_area);
+    }
+  }
   const char *env = getenv("AV2_GPU_INTER");
   if (!env || !*env || !strcmp(env, "0")) {
     g_hook.state = 1;
     return 0;
   }
-  char err[AVM_GPU_CUDA_ERR_LEN];
   const char *txf = getenv("AV2_GPU_FWD_TXFM");
   /* AV2_GPU_FWD_TXFM=0 keeps the forward transform on the CPU (A/B switch). */
   g_hook.want_txfm = !(txf && !strcmp(txf, "0"));
@@ -114,6 +152,7 @@ int avm_gpu_hook_inter(const uint16_t *src, int src_stride, uint16_t *dst,
   if (!seam_wanted("AV2_GPU_INTER_SUBPEL")) return 0;
   if (!src || !dst || !filter_x || !filter_y) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM || h > HOOK_MAX_DIM) return 0;
+  if (w * h < g_hook.min_area) return 0;
   if (taps_x != HOOK_SUBPEL_TAPS || taps_y != HOOK_SUBPEL_TAPS) return 0;
   const int subpel_max = scaled ? SCALE_SUBPEL_MASK : 15;
   if (subpel_x_qn < 0 || subpel_x_qn > subpel_max || subpel_y_qn < 0 ||
@@ -234,6 +273,8 @@ int avm_gpu_hook_blend_a64(uint16_t *dst, int dst_stride,
                            const uint16_t *src1, int s1_stride,
                            const uint8_t *mask, int mask_stride, int w, int h,
                            int subw, int subh, int bd) {
+  /* Same break-even as single-reference prediction. */
+  if (w * h < g_hook.min_area) return 0;
   if (!seam_wanted("AV2_GPU_INTER_BLEND")) return 0;
   if (!dst || !src0 || !src1 || !mask) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM * 2 || h > HOOK_MAX_DIM * 2) return 0;
@@ -265,6 +306,8 @@ int avm_gpu_hook_blend_a64_d16(uint16_t *dst, int dst_stride,
                                const uint8_t *mask, int mask_stride, int w,
                                int h, int subw, int subh, int bd,
                                int round_offset, int round_bits) {
+  /* Same break-even as single-reference prediction. */
+  if (w * h < g_hook.min_area) return 0;
   if (!seam_wanted("AV2_GPU_INTER_MASKED")) return 0;
   if (!dst || !src0 || !src1 || !mask) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM * 2 || h > HOOK_MAX_DIM * 2) return 0;
@@ -374,6 +417,8 @@ int avm_gpu_hook_warp(const int32_t wmmat[8], int wmtype, int alpha, int beta,
                       int use_warp_bd_box, const PadBlock *warp_bd_box,
                       int is_compound, int do_average, uint16_t *conv_dst,
                       int conv_stride, int fwd_offset, int bck_offset) {
+  /* Same break-even as single-reference prediction. */
+  if (p_width * p_height < g_hook.min_area) return 0;
   if (!seam_wanted("AV2_GPU_WARP")) return 0;
   const int handled = warp_try(wmmat, wmtype, alpha, beta, gamma, delta,
                                use_affine_filter, bd, ref, width, height,
@@ -396,6 +441,8 @@ int avm_gpu_hook_fwd_txfm(const int16_t *resi, int32_t *coeff, int diff_stride,
                           int flip_h, const int *mat_w, const int *mat_h) {
   if (!resi || !coeff) return 0;
   if (!g_hook.want_txfm) return 0;
+  /* Same break-even: a transform round trip against AVM's 1D butterflies. */
+  if (tx_w * tx_h < g_hook.min_area) return 0;
   if (tx_w < 4 || tx_h < 4 || tx_w > 64 || tx_h > 64 || (tx_w & 3) ||
       (tx_h & 3)) {
     return 0;

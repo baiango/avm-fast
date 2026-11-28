@@ -83,6 +83,23 @@ int avm_gpu_cuda_launch(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
                         unsigned grid_x, unsigned block_x, void **args,
                         size_t shared_bytes, char err[AVM_GPU_CUDA_ERR_LEN]);
 
+/*
+ * Measured cost of one host<->device round trip (upload a word, launch-free
+ * sync, read it back), warm. The seams multiply it by the CPU cost per sample
+ * to find the block area at which the GPU is the cheaper of the two.
+ */
+double avm_gpu_cuda_roundtrip_us(avm_gpu_cuda_ctx *ctx,
+                                 char err[AVM_GPU_CUDA_ERR_LEN]);
+
+/*
+ * Block area (samples) at which a GPU call stops costing more than the CPU:
+ * measured round trip * 1000 / ns_per_sample. The seams call it once at init
+ * and decline calls below it, which is what keeps an encode from being slower
+ * than the CPU. AV2_GPU_MIN_AREA overrides every seam's threshold.
+ */
+int avm_gpu_cuda_break_even_area(avm_gpu_cuda_ctx *ctx, double ns_per_sample,
+                                 char err[AVM_GPU_CUDA_ERR_LEN]);
+
 /* Wait for everything enqueued so far (launches do not wait by themselves). */
 int avm_gpu_cuda_sync(avm_gpu_cuda_ctx *ctx, char err[AVM_GPU_CUDA_ERR_LEN]);
 

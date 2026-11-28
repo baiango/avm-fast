@@ -289,3 +289,35 @@ int avm_gpu_cuda_sync(avm_gpu_cuda_ctx *ctx, char err[AVM_GPU_CUDA_ERR_LEN]) {
   }
   return 0;
 }
+
+double avm_gpu_cuda_roundtrip_us(avm_gpu_cuda_ctx *ctx,
+                                 char err[AVM_GPU_CUDA_ERR_LEN]) {
+  (void)err;
+  CUdeviceptr buf = 0;
+  if (cuMemAlloc(&buf, 16) != CUDA_SUCCESS) return 0;
+  double best = 1e9;
+  /* Warm: the first passes pay page faults and driver setup. */
+  for (int rep = 0; rep < 16; rep++) {
+    const int n = 16;
+    const double t0 = now_us();
+    for (int i = 0; i < n; i++) {
+      (void)cuMemcpyHtoD(buf, &i, sizeof(i));
+      int out = 0;
+      (void)cuMemcpyDtoH(&out, buf, sizeof(out));
+    }
+    (void)cuCtxSynchronize();
+    const double us = (now_us() - t0) / (double)n;
+    if (us < best) best = us; /* warm: the first pass pays page faults */
+  }
+  cuMemFree(buf);
+  return best;
+}
+
+int avm_gpu_cuda_break_even_area(avm_gpu_cuda_ctx *ctx, double ns_per_sample,
+                                 char err[AVM_GPU_CUDA_ERR_LEN]) {
+  const char *env = getenv("AV2_GPU_MIN_AREA");
+  if (env && *env) return atoi(env);
+  const double rt = avm_gpu_cuda_roundtrip_us(ctx, err);
+  if (ns_per_sample <= 0) return 0;
+  return (int)((rt * 1000.0) / ns_per_sample);
+}

@@ -50,6 +50,7 @@ typedef struct deblock_hook_state {
   uint16_t in[HOOK_MAX_WINDOW];   /* the window before filtering */
   uint16_t c[HOOK_MAX_WINDOW];    /* the C result, same layout as in */
   uint16_t tr[HOOK_MAX_WINDOW];   /* transpose scratch for the horizontal C */
+  int min_area; /* samples, break-even */
 } deblock_hook_state;
 
 static deblock_hook_state g_hook;
@@ -79,6 +80,10 @@ static int hook_ready_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  /* Break-even against the CPU (see avm_gpu_cuda_break_even_area):
+   * below this area a call costs more in round trips than the work. */
+  g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
+
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: deblock hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -124,6 +129,8 @@ static void run_c_window(int filt_neg, int filt_pos, int q_thresh,
 int avm_gpu_hook_deblock(uint16_t *p, int across_pitch, int step, int filt_neg,
                          int filt_pos, int q_thresh, int side_thresh, int bd,
                          int ll_neg, int ll_pos, int vertical) {
+  /* Break-even: below this area the CPU is cheaper than a round trip. */
+  if (4 * (filt_neg + filt_pos + 2) < g_hook.min_area) return 0;
   if (!p || across_pitch <= 0 || step <= 0) return 0;
   /* The filter never reaches wider than its own length on the positive side. */
   if (filt_pos > 8 || filt_neg > 8) return 0;

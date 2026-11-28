@@ -29,6 +29,7 @@ typedef struct itxfm_hook_state {
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_itxfm *it;
   unsigned long blocks;
+  int min_area; /* samples: below this the CPU is cheaper */
   unsigned long cpu_blocks;
   /* inv_txfm_idtx_sizeN_c() is a scaled identity, so the identity pass is a
    * matrix with the scale on the diagonal: 128 / 181 / 256 / 362. */
@@ -67,6 +68,10 @@ static int hook_ready_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  /* Break-even against the CPU (see avm_gpu_cuda_break_even_area):
+   * below this area a call costs more in round trips than the work. */
+  g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
+
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: inverse transform hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -128,6 +133,8 @@ static const int *itx_kernel_locked(int type, int n) {
 
 int avm_gpu_hook_itxfm(const int32_t *coeff, uint16_t *dest, int stride,
                        int tx_w, int tx_h, int bd, int row_type, int col_type) {
+  /* Break-even: below this area the CPU is cheaper than a round trip. */
+  if (tx_w * tx_h < g_hook.min_area) return 0;
   if (!coeff || !dest || stride < tx_w || tx_w < 4 || tx_h < 4 ||
       tx_w > 64 || tx_h > 64) {
     return 0;

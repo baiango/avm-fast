@@ -52,6 +52,7 @@ typedef struct cdef_hook_state {
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_cdef *cdef;
   unsigned long blocks;
+  int min_area; /* samples: below this the CPU is cheaper */
   uint16_t ref[HOOK_MAX_BLOCK * HOOK_MAX_STRIDE];
 } cdef_hook_state;
 
@@ -82,6 +83,10 @@ static int hook_ready_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  /* Break-even against the CPU (see avm_gpu_cuda_break_even_area):
+   * below this area a call costs more in round trips than the work. */
+  g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
+
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: CDEF hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -117,6 +122,8 @@ int avm_gpu_hook_cdef(const uint16_t *in, int in_rows, int stride, int i0,
                       int sec_strength, int pri_damping, int sec_damping,
                       int coeff_shift, int enable_pri, int enable_sec,
                       uint16_t *dst, int dstride) {
+  /* Break-even: below this area the CPU is cheaper than a round trip. */
+  if (w * h < g_hook.min_area) return 0;
   (void)in_rows;
   if (!in || !dst || stride <= 0 || w <= 0 || h <= 0 || w > HOOK_MAX_BLOCK ||
       h > HOOK_MAX_BLOCK || dstride > HOOK_MAX_STRIDE) {

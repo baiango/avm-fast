@@ -41,6 +41,7 @@ typedef struct lr_hook_state {
    * class-id buffer is indexed by MI column (4 samples), so the two strides
    * differ and the classes are copied across. */
   uint8_t classes[((LR_MAX_W + 3) / 4) * ((LR_MAX_H + 3) / 4)];
+  int min_area; /* samples, break-even */
 } lr_hook_state;
 
 static lr_hook_state g_hook;
@@ -71,6 +72,10 @@ static int hook_ready_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  /* Break-even against the CPU (see avm_gpu_cuda_break_even_area):
+   * below this area a call costs more in round trips than the work. */
+  g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
+
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: loop-restoration hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -90,6 +95,8 @@ int avm_gpu_hook_pcwiener(const uint16_t *dgd, int width, int height,
                           const uint8_t *skip_block, int skip_stride,
                           int num_taps, const int (*config)[3], int num_pixels,
                           int prec_bits) {
+  /* Break-even: below this area the CPU is cheaper than a round trip. */
+  if (width * height < g_hook.min_area) return 0;
   if (!dgd || !dst || !class_id || !skip_block || width <= 0 || height <= 0 ||
       width > LR_MAX_W || height > LR_MAX_H || stride < width + 3 ||
       dst_stride < width + 3) {

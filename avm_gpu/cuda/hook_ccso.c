@@ -25,6 +25,7 @@ typedef struct ccso_hook_state {
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_ccso *ccso;
   unsigned long blocks;
+  int min_area; /* samples: below this the CPU is cheaper */
   unsigned long edge;
 } ccso_hook_state;
 
@@ -57,6 +58,10 @@ static int hook_ready_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  /* Break-even against the CPU (see avm_gpu_cuda_break_even_area):
+   * below this area a call costs more in round trips than the work. */
+  g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
+
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: CCSO hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -71,6 +76,8 @@ int avm_gpu_hook_ccso(const uint16_t *src_y, uint16_t *dst_yuv, int x, int y,
                       int src_loc_1, int max_val, int blk_w, int blk_h,
                       int single_band, int shift_bits, int edge_clf,
                       int bo_only) {
+  /* Break-even: below this area the CPU is cheaper than a round trip. */
+  if (blk_w * blk_h < g_hook.min_area) return 0;
   if (!src_y || !dst_yuv || !offset_buf) return 0;
 
   pthread_mutex_lock(&g_lock);

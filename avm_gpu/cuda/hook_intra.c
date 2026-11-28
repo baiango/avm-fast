@@ -26,6 +26,7 @@ typedef struct intra_hook_state {
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_intra *intra;
   unsigned long blocks;
+  int min_area; /* samples: below this the CPU is cheaper */
 } intra_hook_state;
 
 static intra_hook_state g_hook;
@@ -55,6 +56,10 @@ static int hook_ready_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  /* Break-even against the CPU (see avm_gpu_cuda_break_even_area):
+   * below this area a call costs more in round trips than the work. */
+  g_hook.min_area = avm_gpu_cuda_break_even_area(g_hook.ctx, 0.3, err);
+
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: intra hook enabled on %s\n",
           avm_gpu_cuda_device_name(g_hook.ctx));
@@ -85,6 +90,8 @@ static int kernel_mode(int mode, int n_top_px, int n_left_px, int w, int h) {
 int avm_gpu_hook_intra(int mode, uint16_t *dst, int dst_stride,
                        const uint16_t *above, const uint16_t *left, int w,
                        int h, int bd, int n_top_px, int n_left_px) {
+  /* Break-even: below this area the CPU is cheaper than a round trip. */
+  if (w * h < g_hook.min_area) return 0;
   if (!dst || !above || !left || w <= 0 || h <= 0 || dst_stride < w) return 0;
   const int kmode = kernel_mode(mode, n_top_px, n_left_px, w, h);
   if (kmode < 0) return 0;

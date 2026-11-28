@@ -13,6 +13,7 @@
 #include "avm_gpu/hook_var.h"
 
 #include <pthread.h>
+#include <sys/time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,12 @@
 #include "avm_gpu/cuda/cuda_var.h"
 
 #define HOOK_MAX_DIM 256
+
+static double now_us(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (double)tv.tv_sec * 1e6 + (double)tv.tv_usec;
+}
 /* Below this block area a dispatch costs far more than the CPU loop, so those
  * calls stay on the CPU. AV2_GPU_VAR_MIN_AREA overrides it; 0 sends every
  * block to the GPU. */
@@ -108,8 +115,44 @@ static int hook_init_locked(void) {
   }
   const char *memo_env = getenv("AV2_GPU_VAR_MEMO");
   g_hook.memo_on = !(memo_env && !strcmp(memo_env, "0"));
+  /* Break-even instead of a guessed constant: a round trip costs rt_us, the CPU
+   * costs ns_per_sample per sample, so below rt_us * 1000 / ns_per_sample
+   * samples the GPU is the slower of the two and the seam declines. Measured
+   * with the same loop style the kernel runs. */
   const char *area_env = getenv("AV2_GPU_VAR_MIN_AREA");
-  g_hook.min_area = area_env && *area_env ? atoi(area_env) : HOOK_DEFAULT_MIN_AREA;
+  if (area_env && *area_env) {
+    g_hook.min_area = atoi(area_env);
+  } else {
+    uint16_t a[256], b[256];
+    for (int i = 0; i < 256; i++) {
+      a[i] = (uint16_t)(i * 7);
+      b[i] = (uint16_t)(i * 5);
+    }
+    const int reps = 2000;
+    volatile unsigned int sink = 0;
+    const double t1 = now_us();
+    for (int r = 0; r < reps; r++) {
+      unsigned int sse = 0;
+      int sum = 0;
+      for (int k = 0; k < 256; k++) {
+        const int d = (int)a[k] - (int)b[k];
+        sum += d;
+        sse += (unsigned)(d * d);
+      }
+      sink += sse + (unsigned)sum;
+    }
+    (void)sink;
+    const double ns_per_sample =
+        (now_us() - t1) * 1000.0 / ((double)reps * 256.0) * 0.5;
+    const double rt_us = avm_gpu_cuda_roundtrip_us(g_hook.ctx, err);
+    g_hook.min_area = ns_per_sample > 0
+                          ? (int)((rt_us * 1000.0) / ns_per_sample)
+                          : HOOK_DEFAULT_MIN_AREA;
+    fprintf(stderr,
+            "avm_gpu: variance break-even: round trip %.1f us, CPU %.2f "
+            "ns/sample, min area %d\n",
+            rt_us, ns_per_sample, g_hook.min_area);
+  }
   atexit(print_stats);
   fprintf(stderr, "avm_gpu: variance hook enabled on %s (CUDA, min area %d)\n",
           avm_gpu_cuda_device_name(g_hook.ctx), g_hook.min_area);

@@ -13,6 +13,7 @@
 #include "avm_gpu/cuda/cuda_ctx.h"
 
 #include <stdio.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,7 +21,30 @@ struct avm_gpu_cuda_ctx {
   CUdevice device;
   CUcontext context;
   char name[128];
+  /* M1 accounting: where the host time goes, printed by
+   * AV2_GPU_CUDA_TIMING=1 (microseconds). */
+  double t_h2d, t_launch, t_d2h;
+  unsigned long n_h2d, n_launch, n_d2h;
 };
+
+static double t_h2d_global, t_launch_global, t_d2h_global;
+static unsigned long n_h2d_global, n_launch_global, n_d2h_global;
+
+static double now_us(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (double)tv.tv_sec * 1e6 + (double)tv.tv_usec;
+}
+
+static void print_timing(void) {
+  if (!getenv("AV2_GPU_CUDA_TIMING")) return;
+  fprintf(stderr,
+          "avm_gpu: cuda timing: h2d %.0f ms in %lu, launch+sync %.0f ms in %lu,"
+          " d2h %.0f ms in %lu\n",
+          (double)t_h2d_global / 1000.0, n_h2d_global,
+          (double)t_launch_global / 1000.0, n_launch_global,
+          (double)t_d2h_global / 1000.0, n_d2h_global);
+}
 
 #define CUDA_ERR(ctx, err, what, code)                                        \
   do {                                                                       \
@@ -69,6 +93,7 @@ int avm_gpu_cuda_ctx_create(avm_gpu_cuda_ctx **out,
     free(ctx);
     return -1;
   }
+  atexit(print_timing);
   *out = ctx;
   return 0;
 }
@@ -117,6 +142,39 @@ void avm_gpu_cuda_kernel_free(avm_gpu_cuda_kernel *k) {
   memset(k, 0, sizeof(*k));
 }
 
+struct avm_gpu_cuda_stage {
+  struct avm_gpu_cuda_stage *next;
+  void *ptr;
+  size_t bytes;
+};
+static struct avm_gpu_cuda_stage *g_stage;
+
+/* One pinned buffer, shared by the modules: reallocated only when a call needs
+ * more than the last one did. */
+void *avm_gpu_cuda_stage(avm_gpu_cuda_ctx *ctx, size_t bytes,
+                         char err[AVM_GPU_CUDA_ERR_LEN]) {
+  (void)ctx;
+  if (g_stage && g_stage->bytes >= bytes) return g_stage->ptr;
+  if (g_stage) {
+    cuMemFreeHost(g_stage->ptr);
+    g_stage->ptr = NULL;
+    g_stage->bytes = 0;
+  } else {
+    g_stage = calloc(1, sizeof(*g_stage));
+    if (!g_stage) {
+      snprintf(err, AVM_GPU_CUDA_ERR_LEN, "out of memory");
+      return NULL;
+    }
+  }
+  CUresult r = cuMemAllocHost(&g_stage->ptr, bytes);
+  if (r != CUDA_SUCCESS) {
+    CUDA_ERR(ctx, err, "cuMemAllocHost", r);
+    return NULL;
+  }
+  g_stage->bytes = bytes;
+  return g_stage->ptr;
+}
+
 int avm_gpu_cuda_buf_reserve(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_buf *buf,
                              size_t bytes, char err[AVM_GPU_CUDA_ERR_LEN]) {
   (void)ctx;
@@ -144,7 +202,10 @@ int avm_gpu_cuda_upload(avm_gpu_cuda_ctx *ctx, const void *src, size_t bytes,
                         avm_gpu_cuda_buf *buf,
                         char err[AVM_GPU_CUDA_ERR_LEN]) {
   if (avm_gpu_cuda_buf_reserve(ctx, buf, bytes, err) != 0) return -1;
+  const double t0 = now_us();
   CUresult r = cuMemcpyHtoD(buf->ptr, src, bytes);
+  t_h2d_global += now_us() - t0;
+  n_h2d_global++;
   if (r != CUDA_SUCCESS) {
     CUDA_ERR(ctx, err, "cuMemcpyHtoD", r);
     return -1;
@@ -156,7 +217,10 @@ int avm_gpu_cuda_download(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_buf *buf,
                           void *dst, size_t bytes,
                           char err[AVM_GPU_CUDA_ERR_LEN]) {
   (void)ctx;
+  const double t0 = now_us();
   CUresult r = cuMemcpyDtoH(dst, buf->ptr, bytes);
+  t_d2h_global += now_us() - t0;
+  n_d2h_global++;
   if (r != CUDA_SUCCESS) {
     CUDA_ERR(ctx, err, "cuMemcpyDtoH", r);
     return -1;
@@ -172,15 +236,17 @@ int avm_gpu_cuda_launch(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
     snprintf(err, AVM_GPU_CUDA_ERR_LEN, "no CUDA context current");
     return -1;
   }
+  const double t0 = now_us();
   CUresult r = cuLaunchKernel(k->fn, grid_x, 1, 1, block_x, 1, 1,
                               (unsigned)shared_bytes, NULL, args, NULL);
   if (r != CUDA_SUCCESS) {
     CUDA_ERR(ctx, err, "cuLaunchKernel", r);
     return -1;
   }
-  r = cuCtxSynchronize();
+  t_launch_global += now_us() - t0;
+  n_launch_global++;
   if (r != CUDA_SUCCESS) {
-    CUDA_ERR(ctx, err, "cuCtxSynchronize", r);
+    CUDA_ERR(ctx, err, "cuLaunchKernel", r);
     return -1;
   }
   return 0;
@@ -194,13 +260,29 @@ int avm_gpu_cuda_launch_2d(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
     snprintf(err, AVM_GPU_CUDA_ERR_LEN, "no CUDA context current");
     return -1;
   }
+  const double t0 = now_us();
   CUresult r = cuLaunchKernel(k->fn, grid_x, grid_y, 1, block_x, block_y, 1,
                               (unsigned)shared_bytes, NULL, args, NULL);
   if (r != CUDA_SUCCESS) {
     CUDA_ERR(ctx, err, "cuLaunchKernel", r);
     return -1;
   }
-  r = cuCtxSynchronize();
+  t_launch_global += now_us() - t0;
+  n_launch_global++;
+  if (r != CUDA_SUCCESS) {
+    CUDA_ERR(ctx, err, "cuLaunchKernel", r);
+    return -1;
+  }
+  return 0;
+}
+
+/* Kernels run on the legacy default stream, so every copy, allocation and
+ * launch is ordered against the ones before it; the host only has to wait where
+ * it reads a result, and a blocking cuMemcpyDtoH does exactly that. This is the
+ * explicit wait for callers that produce no download. */
+int avm_gpu_cuda_sync(avm_gpu_cuda_ctx *ctx, char err[AVM_GPU_CUDA_ERR_LEN]) {
+  (void)ctx;
+  CUresult r = cuCtxSynchronize();
   if (r != CUDA_SUCCESS) {
     CUDA_ERR(ctx, err, "cuCtxSynchronize", r);
     return -1;

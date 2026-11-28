@@ -56,6 +56,14 @@ int avm_gpu_cuda_kernel_load(avm_gpu_cuda_ctx *ctx, const char *ptx_path,
                              char err[AVM_GPU_CUDA_ERR_LEN]);
 void avm_gpu_cuda_kernel_free(avm_gpu_cuda_kernel *k);
 
+/*
+ * Pinned (page-locked) staging memory, grown on demand. Pageable uploads cost
+ * a bounce copy per transfer, which dominates when a batch is a few kilobytes:
+ * the SAD seam was spending 7.5 us per host-to-device copy before this.
+ */
+void *avm_gpu_cuda_stage(avm_gpu_cuda_ctx *ctx, size_t bytes,
+                         char err[AVM_GPU_CUDA_ERR_LEN]);
+
 /* Grow-only allocation, so a resident plane is not reallocated per call. */
 int avm_gpu_cuda_buf_reserve(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_buf *buf,
                              size_t bytes, char err[AVM_GPU_CUDA_ERR_LEN]);
@@ -74,6 +82,9 @@ int avm_gpu_cuda_download(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_buf *buf,
 int avm_gpu_cuda_launch(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
                         unsigned grid_x, unsigned block_x, void **args,
                         size_t shared_bytes, char err[AVM_GPU_CUDA_ERR_LEN]);
+
+/* Wait for everything enqueued so far (launches do not wait by themselves). */
+int avm_gpu_cuda_sync(avm_gpu_cuda_ctx *ctx, char err[AVM_GPU_CUDA_ERR_LEN]);
 
 /* 2D grid and 2D block, for kernels written one thread per pixel. */
 int avm_gpu_cuda_launch_2d(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,

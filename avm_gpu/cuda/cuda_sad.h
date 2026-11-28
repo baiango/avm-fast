@@ -27,15 +27,19 @@ typedef struct avm_gpu_cuda_sad_pos {
   uint32_t ref_off;
 } avm_gpu_cuda_sad_pos;
 
+/*
+ * One device buffer holds the whole request - src, the reference blocks, the
+ * candidate offsets and the costs - so a batch is a single host-to-device copy
+ * and a single launch. The planes are cached on the host in the layout the
+ * kernel reads (dense, stride == width).
+ */
 typedef struct avm_gpu_cuda_sad {
   avm_gpu_cuda_kernel kernel;
-  avm_gpu_cuda_buf src;
-  avm_gpu_cuda_buf ref;
-  avm_gpu_cuda_buf pos;
-  avm_gpu_cuda_buf cost;
-  int src_stride, ref_stride; /* samples, from set_planes() */
-  size_t pos_cap;  /* bytes, so a batch does not reallocate */
-  size_t cost_cap;
+  avm_gpu_cuda_buf arena;
+  uint16_t *src_host, *ref_host; /* cached plane contents */
+  size_t src_cap, ref_cap;       /* samples */
+  int src_w, src_h, ref_w, ref_h, src_stride, ref_stride;
+  size_t arena_cap;
 } avm_gpu_cuda_sad;
 
 int avm_gpu_cuda_sad_create(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad **sad,

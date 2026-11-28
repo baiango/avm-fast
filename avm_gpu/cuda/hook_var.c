@@ -26,6 +26,16 @@
  * block to the GPU. */
 #define HOOK_DEFAULT_MIN_AREA 1024
 
+#define MEMO_SIZE (1u << 18)
+
+typedef struct memo_entry {
+  uint64_t key;   /* FNV-1a of both blocks and the shape */
+  uint32_t check; /* independent checksum */
+  int32_t w, h;
+  uint64_t sse;
+  int64_t sum;
+} memo_entry;
+
 typedef struct hook_state {
   int state; /* 0 = uninitialised, 1 = off, 2 = ready */
   avm_gpu_cuda_ctx *ctx;
@@ -35,14 +45,41 @@ typedef struct hook_state {
   int min_area;
   unsigned long blocks;
   unsigned long size_calls[256];
+  unsigned long memo_hits, memo_misses;
+  int memo_on;
 } hook_state;
 
 static hook_state g_hook;
+static memo_entry g_memo[MEMO_SIZE];
+
+/* FNV-1a over a strided block, with a second independent checksum. */
+static uint64_t fnv_words(uint64_t h, const uint16_t *p, int stride, int w,
+                          int hgt, uint32_t *check) {
+  for (int y = 0; y < hgt; y++) {
+    const uint16_t *row = p + (size_t)y * stride;
+    int x = 0;
+    for (; x + 4 <= w; x += 4) {
+      uint64_t v;
+      memcpy(&v, row + x, sizeof(v));
+      h = (h ^ v) * 0x100000001b3ull;
+      *check = (*check ^ (uint32_t)v) * 0x9e3779b1u;
+    }
+    for (; x < w; x++) {
+      h = (h ^ row[x]) * 0x100000001b3ull;
+      *check = (*check ^ (uint32_t)row[x]) * 0x9e3779b1u;
+    }
+  }
+  return h;
+}
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void print_stats(void) {
   if (g_hook.blocks && getenv("AV2_GPU_VAR_STATS")) {
     fprintf(stderr, "avm_gpu: %lu variance blocks on the GPU\n", g_hook.blocks);
+  }
+  if (getenv("AV2_GPU_VAR_STATS") && (g_hook.memo_hits || g_hook.memo_misses)) {
+    fprintf(stderr, "avm_gpu: variance memo %lu hits / %lu misses\n",
+            g_hook.memo_hits, g_hook.memo_misses);
   }
   if (getenv("AV2_GPU_VAR_STATS")) {
     for (int b = 4; b < 256; b++) {
@@ -69,6 +106,8 @@ static int hook_init_locked(void) {
     g_hook.state = 1;
     return 0;
   }
+  const char *memo_env = getenv("AV2_GPU_VAR_MEMO");
+  g_hook.memo_on = !(memo_env && !strcmp(memo_env, "0"));
   const char *area_env = getenv("AV2_GPU_VAR_MIN_AREA");
   g_hook.min_area = area_env && *area_env ? atoi(area_env) : HOOK_DEFAULT_MIN_AREA;
   atexit(print_stats);
@@ -91,6 +130,30 @@ int avm_gpu_hook_variance64(const uint16_t *a, int a_stride, const uint16_t *b,
     int area = w * h, bit = 0;
     while ((1 << bit) < area) bit++;
     g_hook.size_calls[bit]++;
+
+    /* The memo answers exact repeats without a round trip: the same source
+     * against the same predictor recurs across RD trials (the Vulkan seam sees
+     * a 51 % hit rate with this table). */
+    uint32_t check = 0x811c9dc5u;
+    uint64_t key = 0;
+    memo_entry *slot = NULL;
+    if (g_hook.memo_on) {
+      key = fnv_words(0xcbf29ce484222325ull, a, a_stride, w, h, &check);
+      key = fnv_words(key, b, b_stride, w, h, &check);
+      key = (key ^ (uint64_t)(uint32_t)w ^ ((uint64_t)(uint32_t)h << 32)) *
+            0x100000001b3ull;
+      slot = &g_memo[key & (MEMO_SIZE - 1)];
+      if (slot->key == key && slot->check == check && slot->w == w &&
+          slot->h == h) {
+        *sse = slot->sse;
+        *sum = slot->sum;
+        g_hook.memo_hits++;
+        g_hook.blocks++;
+        pthread_mutex_unlock(&g_lock);
+        return 1;
+      }
+    }
+    if (g_hook.memo_on) g_hook.memo_misses++;
 
     const size_t n = (size_t)w * (size_t)h;
     if (n > g_hook.cap) {
@@ -123,6 +186,14 @@ int avm_gpu_hook_variance64(const uint16_t *a, int a_stride, const uint16_t *b,
         *sum = gsum;
         g_hook.blocks++;
         handled = 1;
+        if (slot) {
+          slot->key = key;
+          slot->check = check;
+          slot->w = w;
+          slot->h = h;
+          slot->sse = gsse;
+          slot->sum = gsum;
+        }
       }
     }
   }

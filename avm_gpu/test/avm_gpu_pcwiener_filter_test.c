@@ -125,9 +125,14 @@ int main(void) {
               (uint16_t)((rnd() % (unsigned)(maxv + 1)));
         }
       }
-      const uint16_t *dgd = dgd_buf + PAD * STRIDE + PAD;
-      uint16_t *ref = ref_buf + PAD * STRIDE + PAD;
-      uint16_t *gpu = gpu_buf + PAD * STRIDE + PAD;
+      /* The visible origin sits lead_rows below the top of the padded plane:
+       * the filter is handed lead_rows of border, so the host (and the seam)
+       * index from there. Pointing only PAD rows in made the host read and
+       * write outside the buffer (macOS tolerated it, glibc corrupted). */
+      const int lead = PAD + (MAXH - h) / 2;
+      const uint16_t *dgd = dgd_buf + lead * STRIDE + PAD;
+      uint16_t *ref = ref_buf + lead * STRIDE + PAD;
+      uint16_t *gpu = gpu_buf + lead * STRIDE + PAD;
       memcpy(ref_buf, dgd_buf, sizeof(uint16_t) * STRIDE * ROWS);
       memcpy(gpu_buf, dgd_buf, sizeof(uint16_t) * STRIDE * ROWS);
 
@@ -196,7 +201,7 @@ int main(void) {
       for (int y = -PAD; y < h + PAD; y++) {
         for (int x = -PAD; x < w + PAD; x++) {
           if (y >= 0 && y < h && x >= 0 && x < w) continue;
-          if (gpu[y * STRIDE + x] != dgd_buf[(y + PAD) * STRIDE + (x + PAD)]) {
+          if (gpu[y * STRIDE + x] != dgd_buf[(y + lead) * STRIDE + (x + PAD)]) {
             diff++;
           }
         }

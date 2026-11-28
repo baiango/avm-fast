@@ -576,3 +576,84 @@ int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref
   pthread_mutex_unlock(&g_lock);
   return handled;
 }
+
+/* ---- M2 search queue ----------------------------------------------------
+ * One dispatch for N independent full-pel diamond searches (the kernel is
+ * avm_gpu_cuda_diamond_multi). The caller hands over dense source blocks, one
+ * resident reference span and the site table; the device walks each search's
+ * ladder exactly as the CPU does. Returns 0 when the queue priced every search,
+ * -1 otherwise (the caller then falls back to its own path per search).
+ */
+static struct {
+  int state;
+  avm_gpu_cuda_ctx *ctx;
+  avm_gpu_cuda_kernel k;
+  avm_gpu_cuda_buf src, ref, pos, sites, row, col, sad;
+} g_q;
+
+static int queue_ready(char err[AVM_GPU_CUDA_ERR_LEN]) {
+  if (g_q.state) return g_q.state == 2;
+  if (avm_gpu_cuda_ctx_create(&g_q.ctx, err) != 0 ||
+      avm_gpu_cuda_kernel_load(g_q.ctx, AVM_GPU_CUDA_SAD_PTX_PATH,
+                               "avm_gpu_cuda_diamond_multi", &g_q.k,
+                               err) != 0) {
+    avm_gpu_cuda_ctx_destroy(g_q.ctx);
+    g_q.ctx = NULL;
+    g_q.state = 1;
+    return 0;
+  }
+  g_q.state = 2;
+  return 1;
+}
+
+int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int bw, int bh,
+                              const uint16_t *ref_span, int ref_stride,
+                              int limit_rows, int limit_cols, const int *pos,
+                              int n, const int *sites, int steps,
+                              int *best_row, int *best_col,
+                              unsigned int *best_sad) {
+  char err[AVM_GPU_CUDA_ERR_LEN];
+  if (!src_blocks || !ref_span || !pos || !sites || !best_row || !best_col ||
+      !best_sad || n <= 0 || n > (1 << 20))
+    return -1;
+  if (!queue_ready(err)) return -1;
+  const int rows_needed = limit_rows > 0 ? limit_rows : ref_stride;
+  const size_t src_bytes = (size_t)bw * (size_t)bh * (size_t)n * 2;
+  const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
+  if (avm_gpu_cuda_upload(g_q.ctx, src_blocks, src_bytes, &g_q.src, err) != 0 ||
+      avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes, &g_q.ref, err) != 0 ||
+      avm_gpu_cuda_upload(g_q.ctx, pos, sizeof(int) * 2 * (size_t)n, &g_q.pos,
+                          err) != 0 ||
+      avm_gpu_cuda_upload(g_q.ctx, sites, sizeof(int) * 8 * (size_t)steps,
+                          &g_q.sites, err) != 0)
+    return -1;
+  if (avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.row, sizeof(int) * (size_t)n,
+                               err) != 0 ||
+      avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.col, sizeof(int) * (size_t)n,
+                               err) != 0 ||
+      avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.sad,
+                               sizeof(unsigned int) * (size_t)n, err) != 0)
+    return -1;
+
+  typedef struct {
+    int bw, bh, ref_stride, steps, count, limit_rows, limit_cols;
+  } qp_t;
+  const qp_t p = { bw, bh, ref_stride, steps, n, limit_rows, limit_cols };
+  CUdeviceptr s = g_q.src.ptr, r = g_q.ref.ptr, po = g_q.pos.ptr,
+              si = g_q.sites.ptr, ro = g_q.row.ptr, co = g_q.col.ptr,
+              sa = g_q.sad.ptr;
+  void *args[] = { &s, &r, &po, &si, &ro, &co, &sa, (void *)&p };
+  const unsigned threads = 128; /* 4 warps: one warp per search */
+  const unsigned grid = ((unsigned)n + 3u) / 4u;
+  if (avm_gpu_cuda_launch_2d(g_q.ctx, &g_q.k, grid, 1, threads, 1, args, 0,
+                             err) != 0)
+    return -1;
+  if (avm_gpu_cuda_download(g_q.ctx, &g_q.row, best_row, sizeof(int) * (size_t)n,
+                            err) != 0 ||
+      avm_gpu_cuda_download(g_q.ctx, &g_q.col, best_col, sizeof(int) * (size_t)n,
+                            err) != 0 ||
+      avm_gpu_cuda_download(g_q.ctx, &g_q.sad, best_sad,
+                            sizeof(unsigned int) * (size_t)n, err) != 0)
+    return -1;
+  return 0;
+}

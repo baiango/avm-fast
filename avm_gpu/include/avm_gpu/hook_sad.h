@@ -74,6 +74,22 @@ int avm_gpu_hook_sad_wants(int width, int height);
 /* 1 when the opt-in device search is enabled (AV2_GPU_SEARCH=1). */
 int avm_gpu_hook_search_enabled(void);
 
+/*
+ * M2 queue: prices n independent full-pel diamond searches in one dispatch,
+ * each walking the same site ladder the CPU walks. src_blocks is n dense
+ * bw x bh blocks, ref_span the reference region they address (ref_stride
+ * samples per row, limit_rows/limit_cols the addressable extent), pos the n
+ * (row, col) starts, sites the ladder (steps x 4 offsets, row, col pairs in
+ * full-pel samples). Returns 0 when every search was priced, -1 when the
+ * caller must price them itself.
+ */
+int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int bw, int bh,
+                              const uint16_t *ref_span, int ref_stride,
+                              int limit_rows, int limit_cols, const int *pos,
+                              int n, const int *sites, int steps,
+                              int *best_row, int *best_col,
+                              unsigned int *best_sad);
+
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
                         int ref_stride, int bw, int bh, int col_min,
                         int col_max, int row_min, int row_max, int *best_col,

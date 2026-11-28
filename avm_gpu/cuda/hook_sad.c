@@ -12,6 +12,7 @@
 
 #include "avm_gpu/hook_sad.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <sys/time.h>
 #include <stdio.h>
@@ -96,7 +97,7 @@ typedef struct hook_state {
   unsigned long memo_hits, memo_misses;
   int memo_on;
   int min_area;       /* samples: below this the CPU is cheaper */
-  double rt_us;       /* measured round trip, for the stats line */
+  double rt_us;       /* measured cost of one full call, for the stats line */
   double ns_per_sample;
   uint16_t *miss_ref; /* packed refs of the candidates that missed the memo */
   size_t miss_cap;
@@ -188,7 +189,29 @@ static int hook_init_locked(void) {
         (void)avm_gpu_cuda_sad_run(g_hook.ctx, g_hook.sad, &pos, 1, 16, 16,
                                    &cost, err);
       }
-      g_hook.rt_us = avm_gpu_cuda_roundtrip_us(g_hook.ctx, err);
+      /* Price the call the seam actually makes - plane setup, upload, launch,
+       * spin for the result - not a bare round trip. The round trip is ~9 us
+       * but the call is several times that, and pricing only the round trip let
+       * every 256x256 SAD through the gate at 1080p: the SAD seam alone cost
+       * 63.5 s against 51.1 s for the same build with it disabled. */
+      {
+        enum { CALL_W = 64, CALL_H = 64, CALL_REPS = 200 };
+        static uint16_t sa[CALL_W * CALL_H], sb[CALL_W * CALL_H];
+        for (int i = 0; i < CALL_W * CALL_H; i++) {
+          sa[i] = (uint16_t)(i * 7);
+          sb[i] = (uint16_t)(i * 5);
+        }
+        avm_gpu_cuda_sad_pos cpos = { 0, 0 };
+        uint32_t ccost = 0;
+        const double t2 = now_us();
+        for (int i = 0; i < CALL_REPS; i++) {
+          (void)avm_gpu_cuda_sad_set_planes(g_hook.ctx, g_hook.sad, sa, CALL_W,
+                                            CALL_H, sb, CALL_W, CALL_H, err);
+          (void)avm_gpu_cuda_sad_run(g_hook.ctx, g_hook.sad, &cpos, 1, CALL_W,
+                                     CALL_H, &ccost, err);
+        }
+        g_hook.rt_us = (now_us() - t2) / (double)CALL_REPS;
+      }
       const int reps = 2000;
       volatile unsigned int sink = 0;
       const double t1 = now_us();
@@ -204,10 +227,16 @@ static int hook_init_locked(void) {
       (void)sink;
       /* AVM runs these in SSE2/AVX2 in the encoder: half the scalar loop below. */
       g_hook.ns_per_sample = cpu_us * 1000.0 / 256.0 * 0.5;
+      /* Same safety factor as every other seam: the GPU must be this much
+       * cheaper per call before a call is taken (AV2_GPU_BREAK_EVEN_SAFETY). */
+      const char *safety_env = getenv("AV2_GPU_BREAK_EVEN_SAFETY");
+      double safety = safety_env && *safety_env ? atof(safety_env) : 2.0;
+      if (safety < 0.05) safety = 0.05;
       const double area = g_hook.ns_per_sample > 0
-                              ? (g_hook.rt_us * 1000.0) / g_hook.ns_per_sample
+                              ? (safety * g_hook.rt_us * 1000.0) /
+                                    g_hook.ns_per_sample
                               : 1e9;
-      g_hook.min_area = (int)area;
+      g_hook.min_area = area > (double)INT_MAX ? INT_MAX : (int)area;
     }
   }
   {
@@ -218,7 +247,7 @@ static int hook_init_locked(void) {
   g_active = 1;
   atexit(print_stats);
   fprintf(stderr,
-          "avm_gpu: SAD hook enabled on %s (CUDA, round trip %.1f us, CPU %.2f "
+          "avm_gpu: SAD hook enabled on %s (CUDA, call %.1f us, CPU %.2f "
           "ns/sample, min area %d)\n",
           avm_gpu_cuda_device_name(g_hook.ctx), g_hook.rt_us,
           g_hook.ns_per_sample, g_hook.min_area);

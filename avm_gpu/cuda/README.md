@@ -371,7 +371,38 @@ candidate with a resident reference) that is 12 us to 300 us per search, against
 ~1.7-4 us of CPU per search - so the only bit-exact queue loses by 3x to 175x,
 before any dispatch latency.
 
-**Status: closed as not achievable bit-exactly in this form.** Three measured
+### Prototype: a queue of independent searches does pay
+
+`avm_gpu_cuda_diamond_multi` runs N independent full-pel diamond searches in one
+dispatch against a resident reference plane: one **warp** per search, the 32
+lanes split the block and a shuffle reduction folds them, and the walk follows
+the same site ladder the CPU runs (no pre-priced box, so no over-pricing). The
+gate `avm_gpu_cuda_diamond_test` checks every search against a CPU
+implementation of that trajectory and times both:
+
+```
+queue  us/dispatch   ns/search   cpu ns/search   parity
+    1      32.0       32041          806          ok
+    8      40.6        5075          806          ok
+   32      40.7        1271          806          ok
+  128      40.5         316          806          ok
+  256      41.1         161          806          ok
+```
+
+Fixed cost ~32 us, marginal ~30 ns per search, and at 256 searches a dispatch is
+**5x faster than the CPU** for the same trajectory (both bit-identical here).
+The first version - one thread per search - measured 1.1 us/search and was
+*slower* than the CPU; the warp split is what flips it, which is worth knowing:
+the wall was per-search parallelism, not the dispatch.
+
+What remains is the encoder side: the queue needs N searches in flight, the
+search loop issues them one at a time in RD order, and the two halves have to
+agree bit-for-bit. The contract for that work is the CPU loop may change, as long
+as the GPU reproduces it exactly - so the plan is to make the CPU issue its
+searches in batches against the same warp kernel and keep the existing
+CPU-vs-GPU gate as the check.
+
+**Status: prototype measured, encoder integration not done.** Three measured
 walls, in order of size: the dispatch count (178,436/frame x 18.5 us of fixed
 cost = 3.3 s > 1.8 s), the per-block batch available (38, against the ~490-1000
 needed), and the per-block upload (512 B at ~4 GB/s) that residency would

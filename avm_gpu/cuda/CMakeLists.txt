@@ -133,6 +133,17 @@ if(ENABLE_TESTS)
   add_test(NAME avm_gpu_cuda_sad_test COMMAND avm_gpu_cuda_sad_test)
   set_tests_properties(avm_gpu_cuda_sad_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  # M2 prototype: N independent diamond searches in one dispatch.
+  add_executable(avm_gpu_cuda_diamond_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_diamond_test.c")
+  target_link_libraries(avm_gpu_cuda_diamond_test PRIVATE avm_gpu_cuda avm)
+  target_compile_definitions(
+    avm_gpu_cuda_diamond_test
+    PRIVATE AVM_GPU_CUDA_SAD_PTX_PATH="${AVM_GPU_CUDA_sad_PTX}")
+  add_test(NAME avm_gpu_cuda_diamond_test COMMAND avm_gpu_cuda_diamond_test)
+  set_tests_properties(avm_gpu_cuda_diamond_test PROPERTIES
+                       SKIP_RETURN_CODE 77)
+
   add_executable(avm_gpu_cuda_var_test
                  "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_var_test.c")
   target_link_libraries(avm_gpu_cuda_var_test PRIVATE avm_gpu_cuda avm)

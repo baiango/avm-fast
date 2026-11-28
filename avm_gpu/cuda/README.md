@@ -88,6 +88,17 @@ var 1020 bytes                md5 cd833e6f… (60 variance blocks)
 - **Seam stats prefix**: the gate parses `avm_gpu: N … blocks`, so the seams keep
   that exact prefix.
 
+## Bit-exactness is the default; a fast path comes later, behind a flag
+
+Every seam produces exactly what the CPU produces, and that is the default: the
+parity gate compares whole bitstreams (`cd833e6f…`, `1d348c67…`, `f6ab7b6b…`,
+`b62…`, `3e43aca6…`, `c4ee981d…`), and no switch below changes a single byte.
+When a faster path exists that cannot guarantee the same bytes (a different
+rounding order, a search that prunes differently, a batched RD decision), it will
+arrive as **its own opt-in flag** and leave this default untouched — the gates
+keep comparing against the CPU, so the fast path can be measured against a
+bit-exact baseline instead of replacing it.
+
 ## M1: throughput
 
 Correctness does not make the seam pay, and on this backend the numbers say the

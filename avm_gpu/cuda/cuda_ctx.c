@@ -185,3 +185,25 @@ int avm_gpu_cuda_launch(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
   }
   return 0;
 }
+
+int avm_gpu_cuda_launch_2d(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
+                           unsigned grid_x, unsigned grid_y, unsigned block_x,
+                           unsigned block_y, void **args, size_t shared_bytes,
+                           char err[AVM_GPU_CUDA_ERR_LEN]) {
+  if (cuCtxSetCurrent(ctx->context) != CUDA_SUCCESS) {
+    snprintf(err, AVM_GPU_CUDA_ERR_LEN, "no CUDA context current");
+    return -1;
+  }
+  CUresult r = cuLaunchKernel(k->fn, grid_x, grid_y, 1, block_x, block_y, 1,
+                              (unsigned)shared_bytes, NULL, args, NULL);
+  if (r != CUDA_SUCCESS) {
+    CUDA_ERR(ctx, err, "cuLaunchKernel", r);
+    return -1;
+  }
+  r = cuCtxSynchronize();
+  if (r != CUDA_SUCCESS) {
+    CUDA_ERR(ctx, err, "cuCtxSynchronize", r);
+    return -1;
+  }
+  return 0;
+}

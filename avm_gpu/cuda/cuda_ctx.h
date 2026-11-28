@@ -75,6 +75,12 @@ int avm_gpu_cuda_launch(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
                         unsigned grid_x, unsigned block_x, void **args,
                         size_t shared_bytes, char err[AVM_GPU_CUDA_ERR_LEN]);
 
+/* 2D grid and 2D block, for kernels written one thread per pixel. */
+int avm_gpu_cuda_launch_2d(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
+                           unsigned grid_x, unsigned grid_y, unsigned block_x,
+                           unsigned block_y, void **args, size_t shared_bytes,
+                           char err[AVM_GPU_CUDA_ERR_LEN]);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -260,21 +260,85 @@ M2 change, and this fast path is its measured starting point: the kernel exists
 and is correct enough to run a whole encode, the plumbing around it is what has
 to change.
 
-What the gates do *not* fix: a per-call seam can never beat an AVX2 CPU on a
-single 16x16 SAD, so with the default thresholds the GPU declines the small
-blocks and an encode runs at CPU speed. Making the GPU win means moving the work
-across the seam — a device-resident search that takes one round trip per block
-instead of per candidate — and that is the next milestone, not a tuning knob.
-`AV2_GPU_MIN_AREA=0` shows what that path costs today (106 s for SAD alone on
-this clip), which is the size of the task.
+## M2: batched dispatch
 
-Acceleration therefore needs the work moved across the seam, and the honest size
-of that change is `av2/encoder/mcomp.c:diamond_search_sad()` — ~370 lines with
-the RD cost terms (`mv_cost_params`), masks, second-prediction support and
-best/second-best tracking. A device kernel that reproduces *that* trajectory
-bit-exactly returns one MV per block instead of per candidate; until it exists
-(and passes the parity gate), the fast path can only be a separate flag, as the
-contract above says.
+M2 is the change that moves the work across the seam: instead of one call per
+candidate, hand the GPU many blocks per launch and pay the round trip once. What
+this tree now has (all of it measured, forced path `AV2_GPU_MIN_AREA=0`):
+
+- **No download per dispatch.** `avm_gpu_cuda_sad_mapped` writes the costs into
+  host-mapped memory and the last candidate publishes a sequence word, which the
+  host polls. `d2h` went from **3965 ms to 0 ms** over one 640x360 frame.
+  (The completion counter is device memory: atomics on host-mapped memory are
+  not reliable. Only the sequence store is mapped, same as the search box.)
+- **No plane copies per dispatch.** `avm_gpu_cuda_sad_set_planes_ref()` takes
+  the seam's already packed dense buffers instead of copying them into the
+  module first - two of the three copies per dispatch are gone.
+- **Queue dedupe in O(1).** The lookahead expansion scanned every queued entry
+  for duplicates (O(n^2) over up to 256 entries); it uses a probe table now.
+- **Dispatch timers** under `AV2_GPU_CUDA_TIMING=1`: `seam pack`, `device call`,
+  `mapped wait`, on top of the existing `h2d`/`launch`/`d2h`.
+
+Per-dispatch budget of a forced SAD encode (640x360, one frame, 178,436
+dispatches, 57.2 blocks each):
+
+```
+device call   34.4 us   of which mapped wait 16.8, h2d 11.5, launch 3.2
+seam pack      5.6 us
+frame         15.8 s   (was 17.6 s before the mapped results)
+CPU frame      1.8 s
+```
+
+**How many blocks per launch would it take to beat the CPU?** The SAD test
+prints a sweep (`avm_gpu_cuda_sad_test`, dense planes, mapped results, 16x16
+blocks):
+
+```
+blocks  us/dispatch   ns/block   cpu ns/block (C reference)
+     1       290.3    290270           253.1
+     8       326.7     40832           253.1
+    64       177.5      2774           253.1
+   256       191.2       747           253.1
+  1024       241.8       236           253.1
+  4096       697.6       170           253.1
+```
+
+Read as a line, that is ~170 us of fixed launch/poll latency and ~150 ns per
+block of marginal cost - and the marginal cost is *upload*, not GPU work: every
+block carries 512 B of reference data at the ~4 GB/s the staging copy reaches,
+while the kernel does its arithmetic in ~9 ns. So the GPU reaches parity with the
+C reference only at **~1000 blocks per launch** and passes it at 4096. Against
+AVM's SSE2/AVX2 SAD (0.15 ns/sample measured at init, ~38 ns for a 16x16 block)
+even 4096 is not enough.
+
+The search loop supplies **57.2** blocks per dispatch, and that number is a
+property of the algorithm, not of the plumbing: `diamond_search_sad()` prices one
+step's candidates, then its centre depends on that step's winner, so the
+candidates available at any instant are bounded by the diamond's sites
+(`AVM_GPU_HOOK_MAX_BATCH` = 256, in practice 4-62 plus lookahead). More lookahead
+does not help - it costs more than it saves:
+
+```
+640x360, one frame, forced SAD
+lookahead on    15.8 s      (57.2 blocks/dispatch)
+lookahead off   12.9 s      (fewer blocks/dispatch, fewer host cycles)
+```
+
+Reaching 1024+ blocks per launch means handing the GPU searches of *different
+blocks* in one queue. Those searches are independent, so the device side is
+fine - but which searches exist is decided by RD decisions taken from earlier
+results, so a bit-exact encoder cannot fill the queue without speculating on
+those decisions and rolling back. That is the milestone's remaining work, and it
+is a restructure of the encoder's search loop, not a tuning knob. Nothing in this
+tree claims it: the batched dispatch is faster than it was (17.6 s -> 12.9-15.8 s
+per forced frame) and still an order of magnitude slower than the CPU, which is
+why the default gates keep the SAD seam off.
+
+The device-resident search (`AV2_GPU_SEARCH=1`) remains the measured alternative
+to a queue: one launch per *search* instead of per step. It is correct and
+bit-different by construction (it replaces the diamond trajectory), and it
+measured 16.0 s/frame against 2.3 s of CPU for the same reason as above: 454,479
+searches per frame cannot each pay a 34 us dispatch.
 
 ## Switches
 

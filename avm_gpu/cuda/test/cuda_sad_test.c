@@ -65,6 +65,92 @@ static double now_ms(void) {
 void av2_rtcd(void);
 void avm_dsp_rtcd(void);
 
+/* M2 question: what does a dispatch cost as a function of how many blocks it
+ * prices? Splitting the per-dispatch time into a fixed part (launch + poll) and
+ * a per-block part says how many independent blocks one launch needs before the
+ * GPU is cheaper per block than the CPU. Measured with the mapped-result path,
+ * which is the one the seam uses. */
+static void batch_sweep(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
+                        const uint16_t *src, const uint16_t *ref,
+                        char err[AVM_GPU_CUDA_ERR_LEN]) {
+  enum { BW = 16, BH = 16, MAX_N = 4096 };
+  avm_gpu_cuda_sad_pos *pos = malloc(sizeof(*pos) * MAX_N);
+  if (!pos) return;
+  for (int i = 0; i < MAX_N; i++) {
+    const int y = (i * 7) % (PLANE_H - BH);
+    const int x = (i * 13) % (PLANE_W - BW);
+    pos[i].src_off = 0;
+    pos[i].ref_off = (uint32_t)(y * PLANE_W + x);
+  }
+  printf("\nbatch sweep, %dx%d blocks, %d plane, mapped results\n", BW, BH,
+         PLANE_W);
+  printf("%8s %10s %10s %10s %s\n", "blocks", "dispatches", "us/disp",
+         "ns/block", "cpu ns/block");
+  /* Dense planes, exactly what the seam hands over: one 16x16 source block and
+   * n reference blocks back to back. Uploading a full frame here instead would
+   * put the frame, not the dispatch, in the fixed term (measured: 350 us). */
+  uint16_t *src_dense = malloc(sizeof(uint16_t) * BW * BH);
+  uint16_t *ref_dense = malloc(sizeof(uint16_t) * BW * BH * MAX_N);
+  if (!src_dense || !ref_dense) {
+    free(pos);
+    return;
+  }
+  memcpy(src_dense, src, sizeof(uint16_t) * BW * BH);
+  for (int i = 0; i < MAX_N; i++) {
+    for (int y = 0; y < BH; y++) {
+      memcpy(ref_dense + (size_t)i * BW * BH + (size_t)y * BW,
+             ref + (size_t)pos[i].ref_off + (size_t)y * PLANE_W,
+             sizeof(uint16_t) * BW);
+    }
+    pos[i].src_off = 0;
+    pos[i].ref_off = (uint32_t)(i * BW * BH);
+  }
+  /* CPU cost per block, from the reference function the encoder calls. */
+  const int cpu_reps = 2000;
+  double cpu_ns_block = 0;
+  {
+    const double t0 = now_ms();
+    volatile unsigned int sink = 0;
+    for (int r = 0; r < cpu_reps; r++) {
+      sink += avm_highbd_sad16x16_c(src, PLANE_W,
+                                    ref + pos[r % MAX_N].ref_off, PLANE_W);
+    }
+    (void)sink;
+    cpu_ns_block = (now_ms() - t0) * 1e6 / (double)cpu_reps;
+  }
+  static const int kSizes[] = { 1, 8, 64, 256, 1024, 4096 };
+  for (size_t k = 0; k < sizeof(kSizes) / sizeof(kSizes[0]); k++) {
+    const int n = kSizes[k];
+    if (avm_gpu_cuda_sad_set_planes_ref(ctx, sad, src_dense, BW, BH, ref_dense,
+                                        BW, BH * n, err) != 0) {
+      fprintf(stderr, "sweep planes n=%d: %s\n", n, err);
+      break;
+    }
+    /* Repeat until at least ~20 ms of wall time so the per-dispatch figure is
+     * not dominated by the clock. */
+    int reps = 0;
+    double t0 = now_ms();
+    const uint32_t *cost = NULL;
+    double elapsed = 0;
+    do {
+      if (avm_gpu_cuda_sad_run_mapped(ctx, sad, pos, n, BW, BH, &cost, err) !=
+          0) {
+        fprintf(stderr, "sweep n=%d: %s\n", n, err);
+        free(pos);
+        return;
+      }
+      reps++;
+      elapsed = now_ms() - t0;
+    } while (elapsed < 20.0 && reps < 20000);
+    const double us_disp = elapsed * 1e3 / (double)reps;
+    printf("%8d %10d %10.3f %10.1f %10.1f\n", n, reps, us_disp,
+           us_disp * 1e3 / (double)n, cpu_ns_block);
+  }
+  free(src_dense);
+  free(ref_dense);
+  free(pos);
+}
+
 int main(void) {
   av2_rtcd();
   avm_dsp_rtcd();
@@ -151,6 +237,9 @@ int main(void) {
     printf("%-8s %10d %10.3f %10.3f %s\n", tc->name, BLOCKS_PER_CASE, cpu_ms,
            gpu_ms, diff ? "MISMATCH" : "ok");
   }
+
+
+  batch_sweep(ctx, sad, src, ref, err);
 
   free(src);
   free(ref);

@@ -118,6 +118,20 @@ static int g_search; /* AV2_GPU_SEARCH=1: device-resident search */
 static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Split of a dispatch under AV2_GPU_CUDA_TIMING: the seam's own packing against
+ * the device call, so the per-dispatch budget is measured, not inferred. */
+static double t_pack_us, t_call_us;
+static unsigned long n_split;
+
+static void print_split(void) {
+  if (!getenv("AV2_GPU_CUDA_TIMING") || !n_split) return;
+  fprintf(stderr,
+          "avm_gpu: cuda timing: seam pack %.0f ms, device call %.0f ms in %lu"
+          " (%.1f + %.1f us/call)\n",
+          t_pack_us / 1000.0, t_call_us / 1000.0, n_split,
+          t_pack_us / (double)n_split, t_call_us / (double)n_split);
+}
+
 static void print_stats(void) {
   if (g_hook.blocks && getenv("AV2_GPU_SAD_STATS")) {
     fprintf(stderr,
@@ -295,18 +309,18 @@ static int hook_run_locked(const uint16_t *src, int src_stride,
   pack_block(g_hook.ref_copy, ref, ref_stride, width, height);
 
   char err[AVM_GPU_CUDA_ERR_LEN];
-  if (avm_gpu_cuda_sad_set_planes(g_hook.ctx, g_hook.sad, g_hook.src_copy,
-                                  width, height, g_hook.ref_copy, width, height,
-                                  err) != 0) {
+  if (avm_gpu_cuda_sad_set_planes_ref(g_hook.ctx, g_hook.sad, g_hook.src_copy,
+                                      width, height, g_hook.ref_copy, width,
+                                      height, err) != 0) {
     return 0;
   }
   const avm_gpu_cuda_sad_pos pos = { 0, 0 };
-  uint32_t cost = 0;
-  if (avm_gpu_cuda_sad_run(g_hook.ctx, g_hook.sad, &pos, 1, width, height,
-                           &cost, err) != 0) {
+  const uint32_t *cost = NULL;
+  if (avm_gpu_cuda_sad_run_mapped(g_hook.ctx, g_hook.sad, &pos, 1, width,
+                                  height, &cost, err) != 0) {
     return 0;
   }
-  *sad = cost;
+  *sad = cost[0];
   g_hook.blocks++;
   g_hook.dispatches++;
   return 1;
@@ -316,6 +330,9 @@ static int hook_multi_locked(const uint16_t *src, int src_stride,
                              const uint16_t *const *ref_ptrs, int ref_stride,
                              int width, int height, int n,
                              unsigned int *sad) {
+  static int timing_on = -1;
+  if (timing_on < 0) timing_on = getenv("AV2_GPU_CUDA_TIMING") != NULL;
+  const double tp0 = timing_on ? now_us() : 0.0;
   const size_t block = (size_t)width * height;
   const size_t ref_need = block * (size_t)n;
   if (!ensure_caps_locked(block, ref_need, (size_t)n)) return 0;
@@ -396,18 +413,30 @@ static int hook_multi_locked(const uint16_t *src, int src_stride,
   if (n_miss == 0) return 1;
 
   char err[AVM_GPU_CUDA_ERR_LEN];
-  if (avm_gpu_cuda_sad_set_planes(g_hook.ctx, g_hook.sad, g_hook.src_copy,
-                                  width, height, g_hook.miss_ref, width,
-                                  height * n_miss, err) != 0) {
+  /* The dense buffers the seam already packed are handed over as they are:
+   * copying them into the module's own planes cost two memcpys per dispatch. */
+  if (avm_gpu_cuda_sad_set_planes_ref(g_hook.ctx, g_hook.sad, g_hook.src_copy,
+                                      width, height, g_hook.miss_ref, width,
+                                      height * n_miss, err) != 0) {
     return 0;
   }
-  uint32_t *costs = g_hook.miss_cost;
   for (int j = 0; j < n_miss; j++) {
     g_hook.pos[j].src_off = 0;
     g_hook.pos[j].ref_off = (uint32_t)(block * (size_t)j);
   }
-  if (avm_gpu_cuda_sad_run(g_hook.ctx, g_hook.sad, g_hook.pos, n_miss, width,
-                           height, costs, err) != 0) {
+  if (timing_on) t_pack_us += now_us() - tp0;
+  const uint32_t *costs = NULL;
+  const double tc0 = timing_on ? now_us() : 0.0;
+  const int rc = avm_gpu_cuda_sad_run_mapped(g_hook.ctx, g_hook.sad, g_hook.pos,
+                                             n_miss, width, height, &costs,
+                                             err);
+  if (timing_on) {
+    t_call_us += now_us() - tc0;
+    if (n_split++ == 0) atexit(print_split);
+  }
+  if (rc != 0) {
+    if (getenv("AV2_GPU_SAD_TRACE"))
+      fprintf(stderr, "multi: batch failed: %s\n", err);
     return 0;
   }
   g_hook.dispatches++;

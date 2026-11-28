@@ -1744,6 +1744,25 @@ static int gpu_sad_lookup(const intptr_t *keys, const unsigned int *sads,
   return 0;
 }
 
+/* Membership set for the positions a step queues: the lookahead expansion used
+ * to scan every entry already queued, which is O(n^2) over up to
+ * AVM_GPU_HOOK_MAX_BATCH entries and measured ~50 us of the ~89 us a forced
+ * dispatch cost. Insert returns 1 when the key was new. */
+#define GPU_PRICE_SEEN 512
+
+static int gpu_price_seen_put(intptr_t *tbl, intptr_t key) {
+  const size_t h = ((size_t)((uintptr_t)key >> 2)) & (GPU_PRICE_SEEN - 1);
+  for (size_t i = 0; i < GPU_PRICE_SEEN; i++) {
+    const size_t idx = (h + i) & (GPU_PRICE_SEEN - 1);
+    if (tbl[idx] == key) return 0;
+    if (tbl[idx] == 0) {
+      tbl[idx] = key;
+      return 1;
+    }
+  }
+  return 1;
+}
+
 static void gpu_sad_insert(intptr_t *keys, unsigned int *sads, intptr_t key,
                            unsigned int sad) {
   if (!key) return;
@@ -1976,6 +1995,8 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
        * already in the cache cost nothing. */
       uint16_t const *price_off[AVM_GPU_HOOK_MAX_BATCH];
       intptr_t price_key[AVM_GPU_HOOK_MAX_BATCH];
+      intptr_t seen[GPU_PRICE_SEEN];
+      memset(seen, 0, sizeof(seen));
       unsigned int price_sad[AVM_GPU_HOOK_MAX_BATCH];
       int price_slot[AVM_GPU_HOOK_MAX_BATCH]; /* j, or -1 for lookahead */
       int n_price = 0;
@@ -1984,6 +2005,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
       for (j = 0; j < n_cand; j++) {
         if (!cand_ok[j]) continue;
 #if defined(AVM_GPU_HOOKS)
+        (void)gpu_price_seen_put(seen, (intptr_t)cand_off[j]);
         unsigned int cached = 0;
         if (gpu_seen && lookahead_on &&
             gpu_sad_lookup(la_keys, la_sads, (intptr_t)cand_off[j], &cached)) {
@@ -2036,14 +2058,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
             if (gpu_sad_lookup(la_keys, la_sads, (intptr_t)off, &cached)) {
               continue;
             }
-            int dup = 0;
-            for (int q = 0; q < n_price; q++) {
-              if (price_key[q] == (intptr_t)off) {
-                dup = 1;
-                break;
-              }
-            }
-            if (dup) continue;
+            if (!gpu_price_seen_put(seen, (intptr_t)off)) continue;
             price_off[n_price] = off;
             price_key[n_price] = (intptr_t)off;
             price_slot[n_price] = -1;

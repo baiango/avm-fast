@@ -84,3 +84,50 @@ extern "C" __global__ void avm_gpu_cuda_sad_box(const unsigned short *src,
     *done = 0u;
   }
 }
+
+/* Batch SAD whose results land in host-mapped memory (M2).
+ *
+ * Same work as avm_gpu_cuda_sad, but the costs are written straight into memory
+ * the host can read and the last candidate publishes a sequence word, so a
+ * dispatch costs a launch plus a short poll instead of a blocking download
+ * (measured: d2h was 22 us of the 38 us fixed cost of every dispatch).
+ *
+ * The host passes a fresh sequence number per launch and waits for it to appear;
+ * the counter resets itself, so the host writes nothing between dispatches and
+ * the launch needs no ordering fence against a host store.
+ */
+typedef struct avm_gpu_cuda_sad_mp_params {
+  int bw;
+  int bh;
+  int src_stride;
+  int ref_stride;
+  int count;
+  unsigned int seq;
+} avm_gpu_cuda_sad_mp_params;
+
+extern "C" __global__ void avm_gpu_cuda_sad_mapped(
+    const unsigned short *src, const unsigned short *ref, const int *pos,
+    unsigned int *cost, unsigned int *ctr, unsigned int *done,
+    avm_gpu_cuda_sad_mp_params p) {
+  const int c = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (c >= p.count) return;
+
+  const int so = pos[2 * c];
+  const int ro = pos[2 * c + 1];
+  unsigned int acc = 0;
+  for (int y = 0; y < p.bh; ++y) {
+    const unsigned short *a = src + so + y * p.src_stride;
+    const unsigned short *b = ref + ro + y * p.ref_stride;
+    for (int x = 0; x < p.bw; ++x) {
+      const int d = (int)a[x] - (int)b[x];
+      acc += (unsigned int)(d < 0 ? -d : d);
+    }
+  }
+  cost[c] = acc;
+  __threadfence();
+  if (atomicAdd(ctr, 1u) == (unsigned)(p.count - 1)) {
+    *ctr = 0u;
+    __threadfence_system();
+    *done = p.seq;
+  }
+}

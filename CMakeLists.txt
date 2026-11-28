@@ -18,10 +18,23 @@ if(AV2_ENABLE_CUDA)
   # The seam headers live in avm_gpu/include/avm_gpu and are included by core
   # AVM files, so the directory has to be visible to every target below.
   include_directories("${CMAKE_CURRENT_SOURCE_DIR}/avm_gpu/include")
-  set_source_files_properties(
-    "${CMAKE_CURRENT_SOURCE_DIR}/avm_dsp/sad.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/avm_dsp/variance.c"
-    PROPERTIES COMPILE_DEFINITIONS AVM_GPU_HOOKS=1)
+  # Every file with a seam call site: the target-level definition does not
+  # reach them (they are compiled by more than one archive), and source
+  # properties are directory-scoped, so the list is spelled out here.
+  set(AVM_GPU_HOOK_SOURCES
+      "${CMAKE_CURRENT_SOURCE_DIR}/avm_dsp/sad.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/avm_dsp/variance.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/reconinter.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/reconintra.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/av2_loopfilter.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/cdef_block.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/ccso.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/idct.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/restoration.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/encoder/mcomp.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/av2/encoder/hybrid_fwd_txfm.c")
+  set_source_files_properties(${AVM_GPU_HOOK_SOURCES}
+                              PROPERTIES COMPILE_DEFINITIONS AVM_GPU_HOOKS=1)
 endif()
 
 set(AVM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")

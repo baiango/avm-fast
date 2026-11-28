@@ -125,7 +125,7 @@ static int convolve_impl(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_inter *in,
     return -1;
 
   const size_t dst_bytes = (size_t)dst_stride * (size_t)h * sizeof(uint16_t);
-  if (avm_gpu_cuda_buf_reserve(ctx, &in->dst, dst_bytes, err) != 0) return -1;
+  if (avm_gpu_cuda_upload(ctx, dst, dst_bytes, &in->dst, err) != 0) return -1;
   const size_t conv_bytes = (size_t)conv_stride * (size_t)h * sizeof(uint16_t);
   if (conv && avm_gpu_cuda_upload(ctx, conv, conv_bytes, &in->conv, err) != 0)
     return -1;
@@ -149,7 +149,15 @@ static int convolve_impl(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_inter *in,
   if (avm_gpu_cuda_launch_2d(ctx, &in->kernel, gx, gy, bx, by, args, 0, err) !=
       0)
     return -1;
-  if (avm_gpu_cuda_download(ctx, &in->dst, dst, dst_bytes, err) != 0) return -1;
+  /* The first compound pass writes only the high-precision buffer and leaves
+   * the prediction untouched, so it must not be copied back (the Vulkan host
+   * skips the pull for exactly this case; writing it back hands the caller
+   * uninitialised memory). */
+  const int compound_pass1 = conv != NULL && do_average == 0;
+  const int write_dst = !compound_pass1;
+  if (write_dst &&
+      avm_gpu_cuda_download(ctx, &in->dst, dst, dst_bytes, err) != 0)
+    return -1;
   if (conv) {
     if (avm_gpu_cuda_download(ctx, &in->conv, conv, conv_bytes, err) != 0)
       return -1;
@@ -268,7 +276,7 @@ static int blend_impl(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_inter *in,
   free(mask16);
   if (rc0 != 0 || rc1 != 0 || rc2 != 0) return -1;
   const size_t dst_bytes = (size_t)dst_stride * (size_t)h * sizeof(uint16_t);
-  if (avm_gpu_cuda_buf_reserve(ctx, &in->dst, dst_bytes, err) != 0) return -1;
+  if (avm_gpu_cuda_upload(ctx, dst, dst_bytes, &in->dst, err) != 0) return -1;
 
   const avm_gpu_cuda_blend_params p = {
     s0_stride, s1_stride, dst_stride, mask_stride, w,
@@ -326,7 +334,7 @@ int avm_gpu_cuda_inter_cwp(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_inter *in,
   if (avm_gpu_cuda_upload(ctx, pred, pred_bytes, &in->s0, err) != 0) return -1;
   if (avm_gpu_cuda_upload(ctx, ref, ref_bytes, &in->s1, err) != 0) return -1;
   const size_t dst_bytes = (size_t)dst_stride * (size_t)h * sizeof(uint16_t);
-  if (avm_gpu_cuda_buf_reserve(ctx, &in->dst, dst_bytes, err) != 0) return -1;
+  if (avm_gpu_cuda_upload(ctx, dst, dst_bytes, &in->dst, err) != 0) return -1;
 
   const avm_gpu_cuda_cwp_params p = { pred_stride, ref_stride, dst_stride,
                                       w,           h,          fwd_offset,

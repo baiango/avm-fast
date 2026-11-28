@@ -37,6 +37,7 @@ typedef struct inter_hook_state {
   avm_gpu_cuda_warp *warp;
   avm_gpu_cuda_txfm *txfm;
   unsigned long blocks;
+  int want_txfm; /* AV2_GPU_FWD_TXFM=0 keeps the transform on the CPU */
   unsigned long compound;
   unsigned long blends;
   unsigned long warped;
@@ -64,6 +65,14 @@ static void print_stats(void) {
   }
 }
 
+/* Part switches, for bisecting which seam a stream difference comes from:
+ * AV2_GPU_WARP=0, AV2_GPU_INTER_BLEND=0, AV2_GPU_INTER_MASKED=0,
+ * AV2_GPU_INTER_SUBPEL=0 keep that part on the CPU. Unset means on. */
+static int seam_wanted(const char *name) {
+  const char *v = getenv(name);
+  return !(v && !strcmp(v, "0"));
+}
+
 /* Caller holds g_lock. */
 static int hook_ready_locked(void) {
   if (g_hook.state) return g_hook.state == 2;
@@ -75,8 +84,8 @@ static int hook_ready_locked(void) {
   }
   char err[AVM_GPU_CUDA_ERR_LEN];
   const char *txf = getenv("AV2_GPU_FWD_TXFM");
-  const int want_txfm = txf && *txf && strcmp(txf, "0") != 0;
-  (void)want_txfm;
+  /* AV2_GPU_FWD_TXFM=0 keeps the forward transform on the CPU (A/B switch). */
+  g_hook.want_txfm = !(txf && !strcmp(txf, "0"));
   if (avm_gpu_cuda_ctx_create(&g_hook.ctx, err) != 0 ||
       avm_gpu_cuda_inter_create(g_hook.ctx, &g_hook.inter, err) != 0 ||
       avm_gpu_cuda_warp_create(g_hook.ctx, &g_hook.warp, err) != 0 ||
@@ -102,6 +111,7 @@ int avm_gpu_hook_inter(const uint16_t *src, int src_stride, uint16_t *dst,
                        int x_step_qn, int y_step_qn, int is_compound,
                        int do_average, uint16_t *conv_dst, int conv_stride,
                        int fwd_offset, int bck_offset) {
+  if (!seam_wanted("AV2_GPU_INTER_SUBPEL")) return 0;
   if (!src || !dst || !filter_x || !filter_y) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM || h > HOOK_MAX_DIM) return 0;
   if (taps_x != HOOK_SUBPEL_TAPS || taps_y != HOOK_SUBPEL_TAPS) return 0;
@@ -224,6 +234,7 @@ int avm_gpu_hook_blend_a64(uint16_t *dst, int dst_stride,
                            const uint16_t *src1, int s1_stride,
                            const uint8_t *mask, int mask_stride, int w, int h,
                            int subw, int subh, int bd) {
+  if (!seam_wanted("AV2_GPU_INTER_BLEND")) return 0;
   if (!dst || !src0 || !src1 || !mask) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM * 2 || h > HOOK_MAX_DIM * 2) return 0;
 
@@ -254,6 +265,7 @@ int avm_gpu_hook_blend_a64_d16(uint16_t *dst, int dst_stride,
                                const uint8_t *mask, int mask_stride, int w,
                                int h, int subw, int subh, int bd,
                                int round_offset, int round_bits) {
+  if (!seam_wanted("AV2_GPU_INTER_MASKED")) return 0;
   if (!dst || !src0 || !src1 || !mask) return 0;
   if (w <= 0 || h <= 0 || w > HOOK_MAX_DIM * 2 || h > HOOK_MAX_DIM * 2) return 0;
 
@@ -362,6 +374,7 @@ int avm_gpu_hook_warp(const int32_t wmmat[8], int wmtype, int alpha, int beta,
                       int use_warp_bd_box, const PadBlock *warp_bd_box,
                       int is_compound, int do_average, uint16_t *conv_dst,
                       int conv_stride, int fwd_offset, int bck_offset) {
+  if (!seam_wanted("AV2_GPU_WARP")) return 0;
   const int handled = warp_try(wmmat, wmtype, alpha, beta, gamma, delta,
                                use_affine_filter, bd, ref, width, height,
                                stride, pred, p_col, p_row, p_width, p_height,
@@ -382,6 +395,7 @@ int avm_gpu_hook_fwd_txfm(const int16_t *resi, int32_t *coeff, int diff_stride,
                           int kind_h, int scale_w, int scale_h, int flip_w,
                           int flip_h, const int *mat_w, const int *mat_h) {
   if (!resi || !coeff) return 0;
+  if (!g_hook.want_txfm) return 0;
   if (tx_w < 4 || tx_h < 4 || tx_w > 64 || tx_h > 64 || (tx_w & 3) ||
       (tx_h & 3)) {
     return 0;

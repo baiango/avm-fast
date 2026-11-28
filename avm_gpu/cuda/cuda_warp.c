@@ -101,6 +101,7 @@ static int warp_setup(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_warp *w,
   const size_t pred_bytes = (size_t)p_stride * (size_t)p_height * sizeof(uint16_t);
   if (avm_gpu_cuda_upload(ctx, pred, pred_bytes, &w->pred, err) != 0) return -1;
 
+
   if (cmp) {
     const size_t conv_bytes =
         (size_t)cmp->conv_stride * (size_t)p_height * sizeof(uint16_t);
@@ -117,7 +118,11 @@ static int warp_finish(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_warp *w,
                        const avm_gpu_cuda_warp_compound *cmp,
                        char err[AVM_GPU_CUDA_ERR_LEN]) {
   const size_t pred_bytes = (size_t)p_stride * (size_t)p_height * sizeof(uint16_t);
-  if (avm_gpu_cuda_download(ctx, &w->pred, pred, pred_bytes, err) != 0)
+  /* A first compound pass writes only the high-precision buffer: copying the
+   * prediction back would hand the caller uninitialised memory. */
+  const int write_pred = !(cmp && cmp->do_average == 0);
+  if (write_pred &&
+      avm_gpu_cuda_download(ctx, &w->pred, pred, pred_bytes, err) != 0)
     return -1;
   if (cmp) {
     const size_t conv_bytes =

@@ -12,6 +12,8 @@
 
 #include "avm_gpu/vulkan/vulkan_itxfm.h"
 
+#include "avm_gpu/txfm_common.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,45 +108,6 @@ static const int kMat8[64] = {
   35, -83, 83, -35, -35, 83, -83, 35, 18, -50, 75, -89, 89, -75, 50, -18
 };
 
-static int log2_of(int v) {
-  int r = 0;
-  while (v > 1) {
-    v >>= 1;
-    ++r;
-  }
-  return r;
-}
-
-/* inv_tx_shift[] from av2/common/common_data.h for the supported sizes. */
-static void shift_pair(int w, int h, uint32_t *s1, uint32_t *s2) {
-  static const struct {
-    int w, h, s1, s2;
-  } kTab[] = {
-    { 4, 4, 7, 10 },   { 8, 8, 7, 11 },   { 16, 16, 6, 13 },
-    { 32, 32, 6, 13 }, { 4, 8, 7, 10 },   { 8, 4, 7, 10 },
-    { 8, 16, 7, 11 },  { 16, 8, 7, 11 },  { 16, 32, 6, 12 },
-    { 32, 16, 6, 12 }, { 4, 16, 6, 12 },  { 16, 4, 6, 12 },
-    { 8, 32, 6, 13 },  { 32, 8, 6, 13 },  { 4, 32, 7, 11 },
-    { 32, 4, 7, 11 },
-    /* 64-wide/tall sizes: inv_tx_shift[TX_*] for the 64 row. */
-    { 64, 64, 6, 13 }, { 64, 32, 6, 12 }, { 32, 64, 6, 12 },
-    { 16, 64, 6, 13 }, { 64, 16, 6, 13 }, { 8, 64, 6, 12 },
-    { 64, 8, 6, 12 },  { 4, 64, 6, 13 },  { 64, 4, 6, 13 },
-  };
-  *s1 = 7;
-  *s2 = 10;
-  for (size_t i = 0; i < sizeof(kTab) / sizeof(kTab[0]); i++) {
-    if (kTab[i].w == w && kTab[i].h == h) {
-      *s1 = (uint32_t)kTab[i].s1;
-      *s2 = (uint32_t)kTab[i].s2;
-      return;
-    }
-  }
-}
-
-/* tx_w/tx_h are the block's transform size (4..64 in steps of 4); the 1D pass
- * runs at w = min(32, tx_w), h = min(32, tx_h) and the kernel replicates the
- * result, exactly as inv_txfm_c() does. */
 static int add_tx(avm_gpu_ctx *ctx, avm_gpu_itxfm *it, const int32_t *coeffs,
                   const uint32_t *dst_off, int n, int tx_w, int tx_h, int bd,
                   const int *mat_w, const int *mat_h, uint16_t *dest,
@@ -229,8 +192,8 @@ static int add_tx(avm_gpu_ctx *ctx, avm_gpu_itxfm *it, const int32_t *coeffs,
 
   const avm_gpu_buf bufs[4] = { it->coef, it->pos, it->dst, it->mat };
   uint32_t s1 = 7, s2 = 10;
-  shift_pair(tx_w, tx_h, &s1, &s2);
-  const int sqrt2 = ((log2_of(tx_w) + log2_of(tx_h)) & 1) ? 1 : 0;
+  avm_gpu_inv_tx_shift(tx_w, tx_h, &s1, &s2);
+  const int sqrt2 = avm_gpu_itxfm_sqrt2(tx_w, tx_h);
   push_constants pc = { (uint32_t)w,      (uint32_t)h,    (uint32_t)bd,
                         (uint32_t)stride, (uint32_t)n,    s1,
                         s2,               (uint32_t)sqrt2,

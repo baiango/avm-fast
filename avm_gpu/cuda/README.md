@@ -171,6 +171,27 @@ because AV2's mesh search calls the full-pel search once per mesh point. At a
 8-30 us round trip per call that is 130 s of pure latency, whatever the kernel
 does inside.
 
+The per-search split (`AV2_GPU_CUDA_TIMING=1`, 320x180 motion clip, 99,808
+searches over two frames):
+
+```
+h2d          598 ms  ->  6.0 us/search
+launch+sync  319 ms  ->  3.2 us/search
+d2h          933 ms  ->  9.3 us/search
+total       18.5 us/search
+```
+
+Nsight Compute cannot help on this instance (`ERR_NVGPUCTRPERM`: the container
+has no GPU performance-counter permission), but the kernel side is visible from
+the same numbers: on the 640x360 clip the cost rises to 286 us/search because the
+kernel prices 1089 positions (radius 16) of a large block per call, i.e. ~36x the
+samples AVM's diamond evaluates (~30 candidates), and its one-thread-per-position
+reads reuse nothing.
+
+Both halves are the wall, and together they are a proof, not an opinion:
+454,479 searches per frame x 15 us of copy alone = 7 s/frame against a 2.3 s CPU
+frame.
+
 That is the answer to "why is the seam never faster": the seam granularity, not
 the kernel, is the wall. Making GPUs pay requires the searches to be *batched* -
 one round trip per frame (or per row of blocks) - which means AV2's search loop

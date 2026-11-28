@@ -1890,6 +1890,73 @@ static unsigned int gpu_sad_ladder(const uint16_t *src_dense,
   return best;
 }
 
+int avm_gpu_queue_enabled(void) { return gpu_queue_on(); }
+
+/* Price n independent full-pel searches of one block in one queue call; costs
+ * carry the RD term as diamond_search_sad()'s queue path does. */
+int avm_gpu_queue_search_batch(const void *ms_params_v,
+                               const FULLPEL_MV *starts, int n,
+                               unsigned int *costs, FULLPEL_MV *best_mvs) {
+  const FULLPEL_MOTION_SEARCH_PARAMS *ms_params =
+      (const FULLPEL_MOTION_SEARCH_PARAMS *)ms_params_v;
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const search_site_config *cfg = ms_params->search_sites;
+  const int ref_stride = ref->stride;
+  const int prec_shift =
+      (ms_params->mv_cost_params.pb_mv_precision >= MV_PRECISION_ONE_PEL)
+          ? 0
+          : (MV_PRECISION_ONE_PEL - ms_params->mv_cost_params.pb_mv_precision);
+  const int prec_multiplier = (1 << prec_shift);
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+  const int tot_steps = cfg->num_search_steps;
+  const int row_min = ms_params->mv_limits.row_min;
+  const int limit_rows = ms_params->mv_limits.row_max - row_min + bh;
+  const int limit_cols = ref_stride - bw;
+  if (n <= 0 || n > 32 || tot_steps <= 0 || tot_steps > 32 || limit_rows <= 0 ||
+      limit_cols <= 0)
+    return -1;
+  int sites[32 * 8];
+  for (int k = 0; k < tot_steps; k++) {
+    const search_site *st = cfg->site[tot_steps - 1 - k];
+    for (int i = 0; i < 4; i++) {
+      sites[k * 8 + i * 2] = st[1 + i].mv.row * prec_multiplier;
+      sites[k * 8 + i * 2 + 1] = st[1 + i].mv.col * prec_multiplier;
+    }
+  }
+  static uint16_t *dense;
+  static size_t dense_cap;
+  const size_t need = (size_t)bw * (size_t)bh;
+  if (need > dense_cap) {
+    uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
+    if (!p2) return -1;
+    dense = p2;
+    dense_cap = need;
+  }
+  for (int y = 0; y < bh; y++)
+    memcpy(dense + (size_t)y * bw, src->buf + (size_t)y * src->stride,
+           (size_t)bw * sizeof(uint16_t));
+  const uint16_t *span = ref->buf + (size_t)row_min * ref_stride;
+  int pos[64];
+  for (int i = 0; i < n; i++) {
+    pos[2 * i] = (int)starts[i].row - row_min;
+    pos[2 * i + 1] = (int)starts[i].col;
+  }
+  int rr[32], cc[32];
+  unsigned int sad[32];
+  if (avm_gpu_hook_search_queue(dense, bw, bh, span, ref_stride, limit_rows,
+                                limit_cols, pos, n, sites, tot_steps, rr, cc,
+                                sad) != 0)
+    return -1;
+  for (int i = 0; i < n; i++) {
+    best_mvs[i].row = rr[i] + row_min;
+    best_mvs[i].col = cc[i];
+    costs[i] = sad[i] + mvsad_err_cost(best_mvs[i], &ms_params->mv_cost_params);
+  }
+  return 0;
+}
+
 #define GPU_SAD_CACHE_SIZE 256
 
 static int gpu_sad_lookup(const intptr_t *keys, const unsigned int *sads,

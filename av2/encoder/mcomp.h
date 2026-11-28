@@ -337,6 +337,12 @@ int av2_refining_search_8p_c_low_precision(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const FULLPEL_MV start_mv,
     FULLPEL_MV *best_mv, int fast_mv_refinement);
 
+/* AV2_GPU_QUEUE=1 helpers (mcomp.c). */
+int avm_gpu_queue_enabled(void);
+int avm_gpu_queue_search_batch(const void *ms_params, const FULLPEL_MV *starts,
+                               int n, unsigned int *costs,
+                               FULLPEL_MV *best_mvs);
+
 int av2_full_pixel_search(const FULLPEL_MV start_mv,
                           const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                           const int step_param, int *cost_list,

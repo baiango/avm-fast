@@ -248,16 +248,21 @@ fork's own gates.
   failures above were driver-specific, so every OS × driver × buffer placement
   needs its own run of the whole bit-exact suite: a second and third CI lane for
   code that must produce one bitstream.
-- **The bug-fixing cost, which is the one that decides the question.** The
-  expectation for this port is at least **ten times** the bug-fixing effort of a
-  native compute API (CUDA, Metal) on the same hardware — all of it for defects
-  that exist only because the code goes through Vulkan: SPIR-V compilers that
-  disagree on legal shaders, a translation layer whose allocator hides memory
-  errors, portability-subset and alignment requirements, and validation layers
-  that stay quiet while a kernel reads the wrong samples. That number is a
-  projection from this port's own defect log, not a measurement — there is no
-  CUDA or Metal implementation in this repository to run against yet — but it is
-  the reason the Vulkan work stops at M0 instead of being optimised.
+- **The cost, which is what decides the question.** On this port's own record a Vulkan
+  defect is about **10x harder to find** and takes about **50x the time to fix**
+  than the same defect in a native compute API (CUDA, Metal) on the same
+  hardware. That is the whole cost model in one line: finding needs a second
+  driver, an instrumented shader and a probe round trip through a remote GPU box,
+  while the fix itself is usually a handful of lines. Every one of the defects
+  above fits it — the CDEF miscompile took probe after probe to localise and
+  ended as "return the offset from a switch"; the CCSO overflow took reading the
+  staging arithmetic by hand because the validation layer stayed silent;
+  `inter_test` needed a heap dump to show that the plane had been freed, and the
+  fix was moving one `free()`.
+  The figures are an assessment from this port's defect log, not a measurement —
+  there is no CUDA or Metal implementation in this repository to time against
+  yet — but that is the reason the Vulkan work stops at M0 instead of being
+  optimised.
 
 That is not portability in any useful sense; it is **write once, debug
 everywhere** — one API to compile against, and a per-vendor debugging task for

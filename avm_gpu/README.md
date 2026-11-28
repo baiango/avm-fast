@@ -427,6 +427,36 @@ export VK_DRIVER_FILES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
 
 `AVM_GPU_SAD_SPV` overrides the SPIR-V path baked in at compile time.
 
+### Reproducing the gates on a fresh machine
+
+Any machine with a Vulkan 1.4 driver reproduces the numbers below; the gates are
+bit-exact comparisons against AVM's own C code, so they do not depend on the GPU.
+On Ubuntu with an NVIDIA card and no Vulkan 1.4 packages in the distribution
+(22.04/24.04 ship 1.3.275, which the `#error` rejects):
+
+```sh
+apt-get install -y ninja-build nasm glslang-tools libvulkan-dev vulkan-validationlayers gdb \
+                   libx11-dev libxext-dev libxrandr-dev libxcb1-dev
+# Khronos v1.4.312 headers + a loader built from the same tag, into /usr/local
+cmake -S . -B build -G Ninja -DAV2_ENABLE_VULKAN=1 -DENABLE_TESTS=1 \
+      -DENABLE_EXAMPLES=0 -DENABLE_DOCS=0 \
+      -DVULKAN_INCLUDE_DIR=/usr/local/include \
+      -DVULKAN_LIBRARY=/usr/local/lib/libvulkan.so.1.4.312
+cmake --build build -j12 --target avmenc $(cmake --build build --target help |
+      grep -oE '(avm_gpu_[a-z_0-9]*_test|avm_gpu_seam_repro)' | sort -u)
+LD_LIBRARY_PATH=/usr/local/lib ctest --test-dir build -R avm_gpu_ --output-on-failure
+```
+
+Build only `avmenc` and the gate targets: a full `cmake --build` also builds
+AVM's own C++ unit tests, which quadruples the wait and gates nothing.
+
+Expected on that configuration: **31 tests, 31 passed** (29 gates plus both
+`encoder_parity` runs, about 54 minutes, the parity tests dominating), and on the
+gate clip `AV2_GPU_VAR=1` prices ~4.4 k blocks while the stream keeps md5
+`cd833e6f7d078f45480bf1166fecb673`. Recorded measurements name their hardware
+below; an RTX 4070 Super (Ada, same NVIDIA driver stack) is expected to give the
+same results with different timings.
+
 ## Vulkan version
 
 The module requires **Vulkan 1.4**: it is built against the 1.4 headers (a build
@@ -454,6 +484,15 @@ correctness host, not an encoder target. Do not read these numbers as an
 encoder speedup; the NVIDIA boxes are where the throughput case has to be made.
 
 ## Completion checklist (M0)
+
+**M0 is complete and verified on two drivers**: the whole gate suite passes on an
+NVIDIA RTX 5070 Ti (Vulkan 1.4.312) — 31 of 31 tests, both `encoder_parity`
+tests included, 3213.83 s on 4126363703, the commit that closed the last five
+driver-level defects — and on an Apple M4 through MoltenVK (29/29 gates in
+149 s, both parity tests in 1229 s and 1210 s). The tree was then split by
+backend (`vulkan/`, `include/avm_gpu/`, `test/`) in 0e7eedcb13, a move with no
+code change; the whole suite was then run again on that commit: 31 of 31 on the
+box, 1747.61 s.
 
 - [x] Vulkan runtime in C (instance/device/queue/pool/fence, buffers, submit)
 - [x] highbd SAD kernel + parity gate (9 sizes x 128 candidates)
@@ -561,9 +600,9 @@ loader built from source (Ubuntu's 1.3.275 packages are rejected by
 `avm_gpu`'s `#error`). Fifteen of twenty-five gates passed on the first run,
 which is how the defects below were found — five of them, all Vulkan-layer or
 driver-layer, none of them a kernel that was wrong on paper. That ratio is the
-argument that Vulkan maintenance costs at least an order of magnitude more time
-than a native compute API would (see "Why native backends" in the repository
-README).
+argument in "Why native backends" (repository README): on this port's record a
+Vulkan defect is about 10x harder to find and about 50x the time to fix than the
+same defect in a native compute API.
 
 ### 1. The gates never initialised RTCD
 

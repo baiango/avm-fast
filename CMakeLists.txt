@@ -10,6 +10,20 @@
 #
 cmake_minimum_required(VERSION 3.16)
 
+# CUDA backend: the SAD and variance seams live inside avm_dsp/sad.c and
+# avm_dsp/variance.c, so those two files are compiled with AVM_GPU_HOOKS. The
+# property is set here, before the AVM subdirectories create their targets,
+# because source properties only reach targets in the same directory scope.
+if(AV2_ENABLE_CUDA)
+  # The seam headers live in avm_gpu/include/avm_gpu and are included by core
+  # AVM files, so the directory has to be visible to every target below.
+  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/avm_gpu/include")
+  set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/avm_dsp/sad.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/avm_dsp/variance.c"
+    PROPERTIES COMPILE_DEFINITIONS AVM_GPU_HOOKS=1)
+endif()
+
 set(AVM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 set(AVM_CONFIG_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 if("${AVM_ROOT}" STREQUAL "${AVM_CONFIG_DIR}")

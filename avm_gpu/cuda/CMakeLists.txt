@@ -63,7 +63,10 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/../txfm_common.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_txfm.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_pcwiener.c"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_warp.c")
+                      "${CMAKE_CURRENT_SOURCE_DIR}/cuda_warp.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_sad.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_var.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_fwd_txfm.c")
 target_include_directories(
   avm_gpu_cuda PUBLIC "${AVM_ROOT}" "${AVM_GPU_CUDA_INCLUDE_DIR}"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../include")
@@ -88,6 +91,25 @@ add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
 if(TARGET avm)
   target_link_libraries(avm PUBLIC avm_gpu_cuda)
 endif()
+
+# Core AVM files call the avm_gpu_hook_*() seams when built with AVM_GPU_HOOKS.
+# Only the targets whose call sites have a CUDA seam are listed: everything else
+# stays on the CPU until its seam is ported (avm_dsp carries SAD and variance
+# today; the av2 targets are added back as the remaining seams land).
+foreach (avm_gpu_hook_target avm_dsp_common avm_av2_encoder avm_rtcd)
+  if(TARGET ${avm_gpu_hook_target})
+    target_compile_definitions(${avm_gpu_hook_target} PRIVATE AVM_GPU_HOOKS=1)
+    target_include_directories(${avm_gpu_hook_target} PRIVATE
+                               "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+  endif()
+endforeach()
+
+# The SAD and variance seams live in avm_dsp/sad.c and avm_dsp/variance.c, and a
+# target-level definition did not reach them (they are compiled by more than one
+# archive), so the flag goes on the files themselves.
+set_source_files_properties(
+  "${AVM_ROOT}/avm_dsp/sad.c" "${AVM_ROOT}/avm_dsp/variance.c"
+  PROPERTIES COMPILE_DEFINITIONS AVM_GPU_HOOKS=1)
 
 if(ENABLE_TESTS)
   add_executable(avm_gpu_cuda_sad_test

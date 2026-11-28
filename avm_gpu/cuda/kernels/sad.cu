@@ -57,6 +57,9 @@ typedef struct avm_gpu_cuda_sad_box_params {
 extern "C" __global__ void avm_gpu_cuda_sad_box(const unsigned short *src,
                                                const unsigned short *ref,
                                                unsigned int *best,
+                                               unsigned int *done,
+                                               unsigned int *flag,
+                                               int total,
                                                avm_gpu_cuda_sad_box_params p) {
   const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
@@ -70,6 +73,14 @@ extern "C" __global__ void avm_gpu_cuda_sad_box(const unsigned short *src,
       acc += (unsigned)(d < 0 ? -d : d);
     }
   }
-  const unsigned int packed = (acc << 16) | (unsigned)(y * p.nx + x);
-  atomicMin(best, packed);
+  atomicMin(best, (acc << 16) | (unsigned)(y * p.nx + x));
+  __threadfence();
+  /* The last thread to fold publishes the winner into host-mapped memory and
+   * resets the scratch for the next call, so no copy and no sync is needed. */
+  if (atomicAdd(done, 1u) == (unsigned)(total - 1)) {
+    *flag = *best;
+    __threadfence_system();
+    *best = 0xffffffffu;
+    *done = 0u;
+  }
 }

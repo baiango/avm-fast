@@ -69,6 +69,22 @@ int avm_gpu_cuda_buf_reserve(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_buf *buf,
                              size_t bytes, char err[AVM_GPU_CUDA_ERR_LEN]);
 void avm_gpu_cuda_buf_free(avm_gpu_cuda_buf *buf);
 
+/*
+ * Pinned memory that is also a device pointer: a kernel can write into it and
+ * the host can read the result without a copy, which is how a per-call seam
+ * avoids paying a blocking cuMemcpyDtoH (9.3 us of the search path's 18.5 us).
+ */
+typedef struct avm_gpu_cuda_mapped {
+  void *host;
+  CUdeviceptr dev;
+  size_t bytes;
+} avm_gpu_cuda_mapped;
+
+int avm_gpu_cuda_mapped_create(avm_gpu_cuda_ctx *ctx, size_t bytes,
+                               avm_gpu_cuda_mapped *out,
+                               char err[AVM_GPU_CUDA_ERR_LEN]);
+void avm_gpu_cuda_mapped_free(avm_gpu_cuda_mapped *m);
+
 int avm_gpu_cuda_upload(avm_gpu_cuda_ctx *ctx, const void *src, size_t bytes,
                         avm_gpu_cuda_buf *buf, char err[AVM_GPU_CUDA_ERR_LEN]);
 int avm_gpu_cuda_download(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_buf *buf,

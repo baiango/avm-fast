@@ -188,6 +188,25 @@ kernel prices 1089 positions (radius 16) of a large block per call, i.e. ~36x th
 samples AVM's diamond evaluates (~30 candidates), and its one-thread-per-position
 reads reuse nothing.
 
+The download is gone: the box kernel publishes its winner through a device
+pointer aliasing pinned host memory (`avm_gpu_cuda_mapped_create`), and the last
+thread to fold spins it out, so the host reads the answer without `cuMemcpyDtoH`.
+Measured on an idle box (the earlier 129.8 s was taken while the parity gate was
+sharing the GPU):
+
+```
+                    1 frame, 640x360, AV2_GPU_SEARCH=1
+download path        19.8 s
+mapped flag          16.0 s      d2h 0 ms (was 7.9 s of the 454k calls)
+                    h2d 6.6 us/call, launch 3.0 us/call
+CPU                  2.3 s
+```
+
+What is left is CPU-side window staging (a 256x256 block means a 289x289 window,
+~167 KB copied per search) plus the kernel's own 1089-position box; both are
+properties of pricing a whole box per call, which is why batching, not tuning,
+is the next step.
+
 Both halves are the wall, and together they are a proof, not an opinion:
 454,479 searches per frame x 15 us of copy alone = 7 s/frame against a 2.3 s CPU
 frame.

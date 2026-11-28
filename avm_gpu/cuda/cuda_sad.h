@@ -36,6 +36,7 @@ typedef struct avm_gpu_cuda_sad_pos {
 typedef struct avm_gpu_cuda_sad {
   avm_gpu_cuda_kernel kernel;
   avm_gpu_cuda_kernel kernel_box; /* the fast search box */
+  avm_gpu_cuda_buf syncb;         /* {best, done} for the search box */
   avm_gpu_cuda_buf arena;
   uint16_t *src_host, *ref_host; /* cached plane contents */
   size_t src_cap, ref_cap;       /* samples */

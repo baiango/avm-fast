@@ -56,6 +56,7 @@ void avm_gpu_cuda_sad_destroy(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad) {
   if (!sad) return;
   avm_gpu_cuda_kernel_free(&sad->kernel);
   avm_gpu_cuda_kernel_free(&sad->kernel_box);
+  avm_gpu_cuda_buf_free(&sad->syncb);
   avm_gpu_cuda_buf_free(&sad->arena);
   free(sad->src_host);
   free(sad->ref_host);
@@ -182,6 +183,31 @@ typedef struct avm_gpu_cuda_sad_box_params {
   int ny;
 } avm_gpu_cuda_sad_box_params;
 
+/* Host-mapped winner word and the device scratch it is published from. */
+static unsigned int *g_flag;
+static CUdeviceptr g_flag_dev;
+static avm_gpu_cuda_ctx *g_flag_ctx;
+static avm_gpu_cuda_mapped g_flag_mem;
+
+static int search_scratch(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
+                          char err[AVM_GPU_CUDA_ERR_LEN]) {
+  if (!g_flag || g_flag_ctx != ctx) {
+    avm_gpu_cuda_mapped_free(&g_flag_mem);
+    if (avm_gpu_cuda_mapped_create(ctx, 64, &g_flag_mem, err) != 0) return -1;
+    g_flag = (unsigned int *)g_flag_mem.host;
+    g_flag_dev = g_flag_mem.dev;
+    g_flag_ctx = ctx;
+  }
+  if (!sad->syncb.ptr) {
+    const unsigned int init[2] = { 0xffffffffu, 0u };
+    if (avm_gpu_cuda_buf_reserve(ctx, &sad->syncb, sizeof(init), err) != 0)
+      return -1;
+    if (avm_gpu_cuda_upload(ctx, init, sizeof(init), &sad->syncb, err) != 0)
+      return -1;
+  }
+  return 0;
+}
+
 int avm_gpu_cuda_sad_search(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
                             const uint16_t *src, int src_stride,
                             const uint16_t *ref, int ref_stride, int bw,
@@ -205,13 +231,14 @@ int avm_gpu_cuda_sad_search(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
 
   /* One packed request: [window | dense src block | best word]. The window is
    * the reference region the box covers, so the kernel indexes it directly. */
+  if (search_scratch(ctx, sad, err) != 0) return -1;
+
   const size_t box_w = (size_t)nx + (size_t)bw - 1;
   const size_t box_h = (size_t)ny + (size_t)bh - 1;
   const size_t box_n = box_w * box_h;
   const size_t src_n = (size_t)bw * (size_t)bh;
-  size_t req = (box_n + src_n) * sizeof(uint16_t);
-  req = (req + 15) & ~(size_t)15; /* the best word must be 16-byte aligned */
-  const size_t req_bytes = req + sizeof(unsigned int);
+  const size_t req = (box_n + src_n) * sizeof(uint16_t);
+  const size_t req_bytes = req;
   unsigned char *stage =
       avm_gpu_cuda_stage(ctx, req_bytes, err);
   if (!stage) return -1;
@@ -226,9 +253,6 @@ int avm_gpu_cuda_sad_search(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
     memcpy(src_dense + (size_t)r * bw, src + (size_t)r * src_stride,
            (size_t)bw * sizeof(uint16_t));
   }
-  unsigned int *packed = (unsigned int *)(stage + req);
-  *packed = 0xffffffffu;
-
   avm_gpu_cuda_buf *arena = &sad->arena;
   if (req_bytes > sad->arena_cap) {
     if (avm_gpu_cuda_buf_reserve(ctx, arena, req_bytes, err) != 0) return -1;
@@ -239,17 +263,35 @@ int avm_gpu_cuda_sad_search(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_sad *sad,
   const avm_gpu_cuda_sad_box_params bp = { bw, bh, bw, (int)box_w, nx, ny };
   CUdeviceptr src_d = arena->ptr + box_n * sizeof(uint16_t);
   CUdeviceptr win_d = arena->ptr;
-  CUdeviceptr best_d = arena->ptr + req;
-  void *args[] = { &src_d, &win_d, &best_d, (void *)&bp };
+  CUdeviceptr best_w = sad->syncb.ptr;
+  CUdeviceptr done_w = sad->syncb.ptr + sizeof(unsigned int);
+  CUdeviceptr flag_d = g_flag_dev;
+  const int total = nx * ny;
+  void *args[] = { &src_d, &win_d, &best_w, &done_w,
+                   &flag_d, (void *)&total, (void *)&bp };
   const unsigned bx = 8, by = 8;
   const unsigned gx = (unsigned)((nx + (int)bx - 1) / (int)bx);
   const unsigned gy = (unsigned)((ny + (int)by - 1) / (int)by);
   if (avm_gpu_cuda_launch_2d(ctx, &sad->kernel_box, gx, gy, bx, by, args, 0,
                              err) != 0)
     return -1;
-  avm_gpu_cuda_buf one = { best_d, sizeof(unsigned int) };
-  unsigned int res = 0;
-  if (avm_gpu_cuda_download(ctx, &one, &res, sizeof(res), err) != 0) return -1;
+  /* No copy back: the kernel writes the winner into host-mapped memory and the
+   * host spins on it (a blocking download costs 9.3 us of the 18.5 us call). */
+  volatile unsigned int *flag = g_flag;
+  *flag = 0xffffffffu;
+  __sync_synchronize();
+  unsigned int res = 0xffffffffu;
+  for (unsigned spins = 0;; spins++) {
+    res = *flag;
+    if (res != 0xffffffffu) break;
+    if (spins == (1u << 22)) {
+      /* Fallback: the launch or the flag is wedged - order against the device
+       * and read once more, so a hang is reported, not spun on. */
+      if (avm_gpu_cuda_sync(ctx, err) != 0) return -1;
+      res = *flag;
+      break;
+    }
+  }
   if (res == 0xffffffffu) {
     snprintf(err, AVM_GPU_CUDA_ERR_LEN, "empty search box");
     return -1;

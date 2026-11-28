@@ -175,6 +175,33 @@ void *avm_gpu_cuda_stage(avm_gpu_cuda_ctx *ctx, size_t bytes,
   return g_stage->ptr;
 }
 
+int avm_gpu_cuda_mapped_create(avm_gpu_cuda_ctx *ctx, size_t bytes,
+                               avm_gpu_cuda_mapped *out,
+                               char err[AVM_GPU_CUDA_ERR_LEN]) {
+  memset(out, 0, sizeof(*out));
+  CUresult r = cuMemHostAlloc(&out->host, bytes,
+                              CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE);
+  if (r != CUDA_SUCCESS) {
+    CUDA_ERR(ctx, err, "cuMemHostAlloc(devicemap)", r);
+    return -1;
+  }
+  r = cuMemHostGetDevicePointer(&out->dev, out->host, 0);
+  if (r != CUDA_SUCCESS) {
+    CUDA_ERR(ctx, err, "cuMemHostGetDevicePointer", r);
+    cuMemFreeHost(out->host);
+    memset(out, 0, sizeof(*out));
+    return -1;
+  }
+  out->bytes = bytes;
+  return 0;
+}
+
+void avm_gpu_cuda_mapped_free(avm_gpu_cuda_mapped *m) {
+  if (!m || !m->host) return;
+  cuMemFreeHost(m->host);
+  memset(m, 0, sizeof(*m));
+}
+
 int avm_gpu_cuda_buf_reserve(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_buf *buf,
                              size_t bytes, char err[AVM_GPU_CUDA_ERR_LEN]) {
   (void)ctx;

@@ -112,6 +112,7 @@ static hook_state g_hook;
  * couple of loads, not a mutex round trip (1.1 M declines cost 2.5 s of an
  * otherwise 22.7 s encode). */
 static int g_active;
+static int g_probed; /* the one-shot init has run (see hook_probe) */
 static int g_search; /* AV2_GPU_SEARCH=1: device-resident search */
 static int g_min_area;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -437,14 +438,33 @@ int avm_gpu_hook_sad_multi(const uint16_t *src, int src_stride,
   return handled;
 }
 
-/* Two plain loads, no lock: the search calls this once per search (454k times
- * on a 10-frame 640x360 encode) and skips its whole GPU bookkeeping when the
- * answer is no. */
-int avm_gpu_hook_sad_wants(int width, int height) {
+/* Two plain loads after the first call: the search asks this once per search
+ * (454k times on a 10-frame 640x360 encode) and skips its whole GPU bookkeeping
+ * when the answer is no. The probe matters: the seam is only ever initialised
+ * from a call that gets this far, so the search's first question is also the
+ * hook's init point (it used to be the unconditional batch call from the step
+ * loop, which the search now makes only when this says yes). */
+static void hook_probe(void) {
+  if (__atomic_load_n(&g_probed, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&g_lock);
+  hook_init_locked();
+  pthread_mutex_unlock(&g_lock);
+  __atomic_store_n(&g_probed, 1, __ATOMIC_RELEASE);
+}
+
+static int hook_wants(int width, int height) {
+  hook_probe();
   return g_active && width * height >= g_min_area;
 }
 
-int avm_gpu_hook_search_enabled(void) { return g_search; }
+int avm_gpu_hook_sad_wants(int width, int height) {
+  return hook_wants(width, height);
+}
+
+int avm_gpu_hook_search_enabled(void) {
+  hook_probe();
+  return g_search;
+}
 
 /* The CUDA kernel holds its planes on the device per call, so the residency
  * scope only has to report that a resident source is in effect. */

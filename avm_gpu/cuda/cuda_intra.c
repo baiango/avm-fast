@@ -71,6 +71,7 @@ void avm_gpu_cuda_intra_destroy(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_intra *in) {
   avm_gpu_cuda_buf_free(&in->above);
   avm_gpu_cuda_buf_free(&in->left);
   avm_gpu_cuda_buf_free(&in->dst);
+  free(in->scratch);
   free(in);
 }
 
@@ -90,6 +91,9 @@ int avm_gpu_cuda_intra_predict_tl(avm_gpu_cuda_ctx *ctx,
   }
   /* V needs the above row, H the left column; the DC variants only need the
    * edge the host prepared. Missing edges are filled with the neutral value. */
+  if (getenv("AVM_GPU_CUDA_INTRA_TRACE"))
+    fprintf(stderr, "  host predict_tl w %d h %d stride %d mode %d bd %d\n", bw,
+            bh, stride, mode, bd);
   const uint16_t dummy = (uint16_t)(1 << (bd - 1));
   const int need_above = mode != AVM_GPU_CUDA_INTRA_H &&
                          mode != AVM_GPU_CUDA_INTRA_DC_LEFT &&
@@ -111,6 +115,15 @@ int avm_gpu_cuda_intra_predict_tl(avm_gpu_cuda_ctx *ctx,
     return -1;
   const size_t dst_bytes = (size_t)stride * (size_t)bh * sizeof(*dst);
   if (avm_gpu_cuda_buf_reserve(ctx, &in->dst, dst_bytes, err) != 0) return -1;
+  if (dst_bytes > in->scratch_cap) {
+    uint16_t *p2 = realloc(in->scratch, dst_bytes);
+    if (!p2) {
+      snprintf(err, AVM_GPU_CUDA_ERR_LEN, "out of memory");
+      return -1;
+    }
+    in->scratch = p2;
+    in->scratch_cap = dst_bytes;
+  }
 
   const avm_gpu_cuda_intra_params p = { bw, bh, mode, bd, stride, top_left };
   CUdeviceptr a = in->above.ptr, l = in->left.ptr, d = in->dst.ptr;
@@ -119,10 +132,19 @@ int avm_gpu_cuda_intra_predict_tl(avm_gpu_cuda_ctx *ctx,
   const unsigned grid = (unsigned)((bh + (int)block - 1) / (int)block);
   if (avm_gpu_cuda_launch(ctx, &in->kernel, grid, block, args, 0, err) != 0)
     return -1;
-  if (avm_gpu_cuda_download(ctx, &in->dst, dst, dst_bytes, err) != 0) return -1;
+  /* Row by row: the caller's buffer only has to hold w samples in each of the
+   * bh rows (the tightest layout its stride allows), not stride * bh. */
+  const int rc = avm_gpu_cuda_download(ctx, &in->dst, in->scratch, dst_bytes,
+                                       err);
+  if (rc != 0) return -1;
+  for (int y = 0; y < bh; y++) {
+    memcpy(dst + (size_t)y * stride, in->scratch + (size_t)y * stride,
+           (size_t)bw * sizeof(uint16_t));
+  }
   return 0;
 }
 
+/* The download lands here first; see the row-wise copy above. */
 int avm_gpu_cuda_intra_predict(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_intra *in,
                                const uint16_t *above, const uint16_t *left,
                                int bw, int bh, int mode, int bd,
@@ -166,6 +188,15 @@ int avm_gpu_cuda_intra_dr_predict(avm_gpu_cuda_ctx *ctx,
     return -1;
   const size_t dst_bytes = (size_t)stride * (size_t)bh * sizeof(*dst);
   if (avm_gpu_cuda_buf_reserve(ctx, &in->dst, dst_bytes, err) != 0) return -1;
+  if (dst_bytes > in->scratch_cap) {
+    uint16_t *p2 = realloc(in->scratch, dst_bytes);
+    if (!p2) {
+      snprintf(err, AVM_GPU_CUDA_ERR_LEN, "out of memory");
+      return -1;
+    }
+    in->scratch = p2;
+    in->scratch_cap = dst_bytes;
+  }
 
   const avm_gpu_cuda_intra_dir_params p = { bw,   bh,   dx,     dy,
                                             mrl_index, stride, zone };

@@ -40,6 +40,8 @@ typedef struct avm_gpu_cuda_intra {
   avm_gpu_cuda_buf above;
   avm_gpu_cuda_buf left;
   avm_gpu_cuda_buf dst;
+  uint16_t *scratch; /* download target, copied into the caller's plane */
+  size_t scratch_cap;
 } avm_gpu_cuda_intra;
 
 int avm_gpu_cuda_intra_create(avm_gpu_cuda_ctx *ctx, avm_gpu_cuda_intra **out,

@@ -91,6 +91,10 @@ int avm_gpu_hook_intra(int mode, uint16_t *dst, int dst_stride,
 
   pthread_mutex_lock(&g_lock);
   int handled = 0;
+  if (getenv("AV2_GPU_INTRA_TRACE")) {
+    fprintf(stderr, "trace intra mode %d w %d h %d stride %d top %d left %d\n",
+            mode, w, h, dst_stride, n_top_px, n_left_px);
+  }
   if (hook_ready_locked()) {
     char err[AVM_GPU_CUDA_ERR_LEN];
     const int ok =

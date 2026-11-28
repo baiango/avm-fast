@@ -58,6 +58,7 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_ccso.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_intra.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../intra_edges.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/../hook_live.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_inter.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_itxfm.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../txfm_common.c"

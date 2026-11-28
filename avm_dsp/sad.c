@@ -20,6 +20,7 @@
 #include "avm_dsp/blend.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_sad.h"
 #endif
 
@@ -31,7 +32,8 @@ static INLINE unsigned int highbd_sad(const uint16_t *a, int a_stride,
   // unless AV2_GPU_SAD=1 and a compute device is available, so a default run
   // is unchanged.
   unsigned int gpu_sad;
-  if (avm_gpu_hook_sad(a, a_stride, b, b_stride, width, height, &gpu_sad)) {
+  if (AVM_GPU_HOOKS_LIVE() &&
+      avm_gpu_hook_sad(a, a_stride, b, b_stride, width, height, &gpu_sad)) {
     return gpu_sad;
   }
 #endif

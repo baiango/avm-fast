@@ -31,6 +31,7 @@
 #include "av2/common/reconinter.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_inter.h"
 #endif
 #include "av2/common/reconintra.h"
@@ -144,7 +145,7 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
 #if defined(AVM_GPU_HOOKS)
     // Optional Vulkan path (avm_gpu/): affine prediction on the GPU. Returns 0
     // and falls through to av2_warp_plane() otherwise.
-    if (avm_gpu_hook_warp(
+    if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_warp(
             &inter_pred_params->warp_params.wmmat[0],
             inter_pred_params->warp_params.wmtype,
             inter_pred_params->warp_params.alpha,
@@ -198,7 +199,8 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
       /* 1/16 positions for an unscaled reference (the facade's convention),
        * 1/1024 for a scaled one. */
       if (!scaled) revert_scale_extra_bits(&sp);
-      if (avm_gpu_hook_inter(src, src_stride, dst, dst_stride,
+      if (AVM_GPU_HOOKS_LIVE() &&
+          avm_gpu_hook_inter(src, src_stride, dst, dst_stride,
                              inter_pred_params->block_width,
                              inter_pred_params->block_height,
                              inter_pred_params->bit_depth,
@@ -1374,7 +1376,8 @@ static AVM_INLINE void build_masked_compound_no_round(
     const int round_offset = (1 << (offset_bits - conv->round_1)) +
                              (1 << (offset_bits - conv->round_1 - 1));
     const int round_bits = 2 * FILTER_BITS - conv->round_0 - conv->round_1;
-    if (avm_gpu_hook_blend_a64_d16(dst, dst_stride, src0, src0_stride, src1,
+    if (AVM_GPU_HOOKS_LIVE() &&
+        avm_gpu_hook_blend_a64_d16(dst, dst_stride, src0, src0_stride, src1,
                                    src1_stride, mask, mask_stride, w, h, ssx,
                                    ssy, inter_pred_params->bit_depth,
                                    round_offset, round_bits)) {
@@ -3935,7 +3938,8 @@ static AVM_INLINE void combine_interintra_highbd(
 #if defined(AVM_GPU_HOOKS)
       // Optional Vulkan path (avm_gpu/): masked blend on the GPU. Returns 0 and
       // falls through to the C blend otherwise.
-      if (avm_gpu_hook_blend_a64(comppred8, compstride, intrapred8,
+      if (AVM_GPU_HOOKS_LIVE() &&
+          avm_gpu_hook_blend_a64(comppred8, compstride, intrapred8,
                                  intrastride, interpred8, interstride, mask,
                                  block_size_wide[bsize], bw, bh, subw, subh,
                                  bd)) {
@@ -3952,7 +3956,8 @@ static AVM_INLINE void combine_interintra_highbd(
   uint8_t mask[MAX_SB_SQUARE];
   build_smooth_interintra_mask(mask, bw, plane_bsize, mode);
 #if defined(AVM_GPU_HOOKS)
-  if (avm_gpu_hook_blend_a64(comppred8, compstride, intrapred8,
+  if (AVM_GPU_HOOKS_LIVE() &&
+      avm_gpu_hook_blend_a64(comppred8, compstride, intrapred8,
                              intrastride, interpred8, interstride, mask, bw, bw,
                              bh, 0, 0, bd)) {
     return;

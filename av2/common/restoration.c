@@ -24,6 +24,7 @@
 #include "av2/common/restoration.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_lr.h"
 #endif
 #include "avm_dsp/avm_dsp_common.h"
@@ -1252,7 +1253,7 @@ static void pc_wiener_stripe_highbd(const RestorationUnitInfo *rui,
         // The classifier's normalisers are set by apply_pc_wiener_highbd();
         // set them here too, from the same tables, so the GPU sees them.
         set_feature_normalizers(rui->pcwiener_buffers);
-        const int done = avm_gpu_hook_pcwiener(
+        const int done = AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_pcwiener(
             src + j, w, stripe_height, src_stride, dst + j, dst_stride,
             rui->tskip + (j >> MI_SIZE_LOG2), rui->tskip_stride,
             rui->wiener_class_id + (j >> MI_SIZE_LOG2),

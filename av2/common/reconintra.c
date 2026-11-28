@@ -27,6 +27,7 @@
 #include "av2/common/reconintra.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_intra.h"
 #endif
 #include <av2/encoder/block.h>
@@ -1693,7 +1694,8 @@ void av2_build_intra_predictors_high_default(
       // Optional Vulkan path (avm_gpu/): DC with the same n_top/n_left
       // availability variant as dc_pred_high[][]. Returns 0 and falls through
       // to the C predictor otherwise.
-      if (avm_gpu_hook_intra(mode, dst, dst_stride, above_row_1st,
+      if (AVM_GPU_HOOKS_LIVE() &&
+          avm_gpu_hook_intra(mode, dst, dst_stride, above_row_1st,
                              left_col_1st, txwpx, txhpx, xd->bd, n_top_px,
                              n_left_px)) {
         if (apply_ibp && ((plane == 0) || (mbmi->uv_mode != UV_CFL_PRED)) &&
@@ -1718,7 +1720,8 @@ void av2_build_intra_predictors_high_default(
     // Optional Vulkan path (avm_gpu/): SMOOTH, SMOOTH_V, SMOOTH_H and PAETH,
     // which read the neighbour arrays built above (top-left and far edges
     // included). Returns 0 and falls through to the C predictor otherwise.
-    if (avm_gpu_hook_intra(mode, dst, dst_stride, above_row_1st, left_col_1st,
+    if (AVM_GPU_HOOKS_LIVE() &&
+        avm_gpu_hook_intra(mode, dst, dst_stride, above_row_1st, left_col_1st,
                            txwpx, txhpx, xd->bd, n_top_px, n_left_px)) {
       return;
     }

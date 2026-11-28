@@ -24,6 +24,7 @@
 
 #if defined(AVM_GPU_HOOKS)
 #include "avm_gpu/hook_inter.h"
+#include "avm_gpu/hook_live.h"
 #endif
 
 void av2_lossless_fwd_idtx_c(const int16_t *src_diff, tran_low_t *coeff,
@@ -971,7 +972,8 @@ void av2_fwd_txfm(const int16_t *src_diff, tran_low_t *coeff, int diff_stride,
     const int kind_h = avm_gpu_fwd_kind(col);
     const int *mat_w = avm_gpu_fwd_kernel(row, w1);
     const int *mat_h = avm_gpu_fwd_kernel(col, h1);
-    if (mat_w != (const int *)-1 && mat_h != (const int *)-1 &&
+    if (AVM_GPU_HOOKS_LIVE() && mat_w != (const int *)-1 &&
+        mat_h != (const int *)-1 &&
         avm_gpu_hook_fwd_txfm(
             src_diff, coeff, diff_stride, tw, th, fwd_tx_shift[txs][0],
             fwd_tx_shift[txs][1], kind_w, kind_h,

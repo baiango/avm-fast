@@ -22,6 +22,7 @@
 #include "av2/common/idct.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_itxfm.h"
 #endif
 #include "av2/common/scan.h"
@@ -1024,7 +1025,8 @@ static void av2_highbd_inv_txfm_add_master(const tran_low_t *input,
         col_type = (col_type == DST7) ? DDTX : FDDT;
       }
     }
-    if (avm_gpu_hook_itxfm(input, dest, stride, tx_size_wide[tx_size],
+    if (AVM_GPU_HOOKS_LIVE() &&
+        avm_gpu_hook_itxfm(input, dest, stride, tx_size_wide[tx_size],
                            tx_size_high[tx_size], txfm_param->bd, row_type,
                            col_type)) {
       return;

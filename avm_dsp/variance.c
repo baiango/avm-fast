@@ -17,6 +17,7 @@
 #include "config/avm_dsp_rtcd.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_var.h"
 #endif
 #include "config/av2_rtcd.h"
@@ -107,7 +108,8 @@ static void highbd_variance64(const uint16_t *a, int a_stride,
 #if defined(AVM_GPU_HOOKS)
   // Optional Vulkan path (avm_gpu/). Returns 0 and falls through to the CPU
   // loop unless AV2_GPU_VAR=1 and a compute device is available.
-  if (avm_gpu_hook_variance64(a, a_stride, b, b_stride, w, h, sse, sum)) {
+  if (AVM_GPU_HOOKS_LIVE() &&
+      avm_gpu_hook_variance64(a, a_stride, b, b_stride, w, h, sse, sum)) {
     return;
   }
 #endif

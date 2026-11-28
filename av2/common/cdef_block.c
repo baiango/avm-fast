@@ -19,6 +19,7 @@
 #include "av2/common/cdef.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_cdef.h"
 #endif
 
@@ -391,7 +392,8 @@ void av2_cdef_filter_fb(uint8_t *dst8, uint16_t *dst16, int dstride,
                          : (by << bh_log2) * dstride + (bx << bw_log2)];
       const int dst_stride = dirinit ? 1 << bw_log2 : dstride;
 #if defined(AVM_GPU_HOOKS)
-      if (avm_gpu_hook_cdef(in, 0, CDEF_BSTRIDE, by << bh_log2, bx << bw_log2,
+      if (AVM_GPU_HOOKS_LIVE() &&
+          avm_gpu_hook_cdef(in, 0, CDEF_BSTRIDE, by << bh_log2, bx << bw_log2,
                             block_width, block_height,
                             pri_strength ? dir[by][bx] : 0, t, sec_strength,
                             damping, damping, coeff_shift,

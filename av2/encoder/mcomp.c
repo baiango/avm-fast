@@ -39,6 +39,7 @@
 #include "avm_dsp/binary_codes_writer.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_sad.h"
 #else
 /* The batched step pricing below is plain C when no GPU hook is built; it only
@@ -1342,7 +1343,7 @@ static void calc_sad_batch_prices(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   }
 
 #if defined(AVM_GPU_HOOKS)
-  if (valid > 0) {
+  if (AVM_GPU_HOOKS_LIVE() && valid > 0) {
     const BLOCK_SIZE bsize = ms_params->bsize;
     handled = avm_gpu_hook_sad_multi(src->buf, src->stride, ref_ptrs,
                                      ref->stride, block_size_wide[bsize],

@@ -20,6 +20,7 @@
 #include "av2/common/ccso.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_ccso.h"
 #endif
 #include "av2/common/reconinter.h"
@@ -396,7 +397,7 @@ void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
     } else {
       if (cm->ccso_info.ccso_bo_only[plane]) {
 #if defined(AVM_GPU_HOOKS)
-        if (avm_gpu_hook_ccso(
+        if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_ccso(
                 src_y, dst_yuv, blk_col, blk_row, pic_width, pic_height,
                 cm->ccso_info.filter_offset[plane], src_y_stride, dst_stride,
                 y_uv_hscale, y_uv_vscale, 0, 0, 0, 0, max_val, blk_size_proc,
@@ -411,7 +412,7 @@ void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
               is_single_band, shift_bits);
       } else {
 #if defined(AVM_GPU_HOOKS)
-        if (avm_gpu_hook_ccso(
+        if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_ccso(
                 src_y, dst_yuv, blk_col, blk_row, pic_width, pic_height,
                 cm->ccso_info.filter_offset[plane], src_y_stride, dst_stride,
                 y_uv_hscale, y_uv_vscale, thr, neg_thr, src_loc[0], src_loc[1],
@@ -569,7 +570,7 @@ void apply_ccso_filter(AV2_COMMON *cm, MACROBLOCKD *xd, int plane,
                 } else {
                   if (cm->ccso_info.ccso_bo_only[plane]) {
 #if defined(AVM_GPU_HOOKS)
-                    if (avm_gpu_hook_ccso(
+                    if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_ccso(
                             src_unit_y, dst_unit_yuv, tile_pxl_x + unit_x,
                             tile_pxl_y + unit_y, tile_width, tile_height,
                             cm->ccso_info.filter_offset[plane],
@@ -589,7 +590,7 @@ void apply_ccso_filter(AV2_COMMON *cm, MACROBLOCKD *xd, int plane,
                           edge_clf, cm->ccso_info.ccso_bo_only[plane]);
                   } else {
 #if defined(AVM_GPU_HOOKS)
-                    if (avm_gpu_hook_ccso(
+                    if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_ccso(
                             src_unit_y, dst_unit_yuv, tile_pxl_x + unit_x,
                             tile_pxl_y + unit_y, tile_width, tile_height,
                             cm->ccso_info.filter_offset[plane],

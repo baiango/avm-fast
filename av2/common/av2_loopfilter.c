@@ -22,6 +22,7 @@
 #include "av2/common/av2_loopfilter.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_deblock.h"
 #endif
 #include "av2/common/bru.h"
@@ -880,7 +881,7 @@ void av2_filter_block_plane_vert(AV2_COMMON *const cm,
               (params->filter_length_neg || params->filter_length_pos)) {
             if (!(is_lossless_prev_block || is_lossless_current_block)) {
 #if defined(AVM_GPU_HOOKS)
-              if (avm_gpu_hook_deblock(
+              if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_deblock(
                       p, 1, dst_stride, params->filter_length_neg,
                       params->filter_length_pos, params->q_threshold,
                       params->side_threshold, bit_depth, is_lossless_prev_block,
@@ -998,7 +999,7 @@ void av2_filter_block_plane_horz(AV2_COMMON *const cm,
               (params->filter_length_neg || params->filter_length_pos)) {
             if (!(is_lossless_current_block || is_lossless_prev_block)) {
 #if defined(AVM_GPU_HOOKS)
-              if (avm_gpu_hook_deblock(
+              if (AVM_GPU_HOOKS_LIVE() && avm_gpu_hook_deblock(
                       p, dst_stride, 1, params->filter_length_neg,
                       params->filter_length_pos, params->q_threshold,
                       params->side_threshold, bit_depth, is_lossless_prev_block,
@@ -1215,7 +1216,8 @@ AVM_INLINE void loop_filter_tip_plane(AV2_COMMON *cm, const int plane,
                               VERT_EDGE, i, &filter_length_neg,
                               &filter_length_pos);
 #if defined(AVM_GPU_HOOKS)
-        if (avm_gpu_hook_deblock(p, 1, dst_stride, filter_length_neg,
+        if (AVM_GPU_HOOKS_LIVE() &&
+            avm_gpu_hook_deblock(p, 1, dst_stride, filter_length_neg,
                                  filter_length_pos, q_vert, side_vert,
                                  bit_depth, 0, 0, 1)) {
           /* filtered on the GPU */
@@ -1247,7 +1249,8 @@ AVM_INLINE void loop_filter_tip_plane(AV2_COMMON *cm, const int plane,
                               HORZ_EDGE, j, &filter_length_neg,
                               &filter_length_pos);
 #if defined(AVM_GPU_HOOKS)
-        if (avm_gpu_hook_deblock(p, dst_stride, 1, filter_length_neg,
+        if (AVM_GPU_HOOKS_LIVE() &&
+            avm_gpu_hook_deblock(p, dst_stride, 1, filter_length_neg,
                                  filter_length_pos, q_horz, side_horz,
                                  bit_depth, 0, 0, 0)) {
           /* filtered on the GPU */

@@ -1807,6 +1807,25 @@ static void gpu_mv_report(void) {
           p99, GPU_MV_RAD_MAX);
 }
 
+/* M2: does a block's search start mv actually come from the neighbour
+ * predictor? Records the start mvs the search loop is handed, so the
+ * "blocks are not independent" claim is measured rather than assumed.
+ * AV2_GPU_MVP_STATS=1 prints it. */
+static unsigned long g_mvp_n, g_mvp_zero, g_mvp_nonzero, g_mvp_repeat;
+static intptr_t g_mvp_block_key;
+static FULLPEL_MV g_mvp_last;
+static int g_mvp_registered, g_mvp_on = -1;
+
+static void gpu_mvp_report(void) {
+  if (!getenv("AV2_GPU_MVP_STATS") || !g_mvp_n) return;
+  fprintf(stderr,
+          "avm_gpu: start mvs: %lu searches, %lu zero (%.1f%%), %lu non-zero, "
+          "%lu repeat the previous start in the same block (%.1f%%)\n",
+          g_mvp_n, g_mvp_zero, 100.0 * (double)g_mvp_zero / (double)g_mvp_n,
+          g_mvp_nonzero, g_mvp_repeat,
+          100.0 * (double)g_mvp_repeat / (double)g_mvp_n);
+}
+
 #define GPU_SAD_CACHE_SIZE 256
 
 static int gpu_sad_lookup(const intptr_t *keys, const unsigned int *sads,
@@ -1941,6 +1960,27 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   *best_mv = start_mv;
 
 #if defined(AVM_GPU_HOOKS)
+  if (g_mvp_on < 0) g_mvp_on = getenv("AV2_GPU_MVP_STATS") != NULL;
+  if (g_mvp_on) {
+    if (!g_mvp_registered) {
+      g_mvp_registered = 1;
+      atexit(gpu_mvp_report);
+    }
+    FULLPEL_MV s0 = start_mv;
+    clamp_fullmv(&s0, &ms_params->mv_limits);
+    if (!s0.row && !s0.col) {
+      g_mvp_zero++;
+    } else {
+      g_mvp_nonzero++;
+    }
+    if ((intptr_t)src->buf == g_mvp_block_key && s0.row == g_mvp_last.row &&
+        s0.col == g_mvp_last.col) {
+      g_mvp_repeat++;
+    }
+    g_mvp_block_key = (intptr_t)src->buf;
+    g_mvp_last = s0;
+    g_mvp_n++;
+  }
   if (g_mv_on < 0) g_mv_on = getenv("AV2_GPU_MV_STATS") != NULL;
   int mv_max_r = 0;
   unsigned long mv_sites = 0;

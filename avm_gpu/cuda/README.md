@@ -354,6 +354,23 @@ break-even for the residency case, an encoder would have to hold the searches of
 ~27 blocks in flight at once - i.e. batch across blocks, which is the step whose
 results decide the next block's RD choices.
 
+### The pre-priced box: the one bit-exact queue, and what it costs
+
+Putting a whole search in one dispatch without changing its result means pricing
+every position the trajectory could visit and replaying the trajectory on the
+CPU. Measured (`AV2_GPU_MV_STATS=1`, 640x360 x10):
+
+```
+386,718 searches, 44.9 sites priced per search
+radius from the start mv:  p50 20   p90 103   p99 128   max 128
+```
+
+A box covering p50 is 41x41 = 1,681 positions against the 44.9 actually priced
+(37x); p90 is 207x207 = 42,849 (950x). At the measured queued rate (~7 ns per
+candidate with a resident reference) that is 12 us to 300 us per search, against
+~1.7-4 us of CPU per search - so the only bit-exact queue loses by 3x to 175x,
+before any dispatch latency.
+
 **Status: closed as not achievable bit-exactly in this form.** Three measured
 walls, in order of size: the dispatch count (178,436/frame x 18.5 us of fixed
 cost = 3.3 s > 1.8 s), the per-block batch available (38, against the ~490-1000

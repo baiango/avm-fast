@@ -642,4 +642,6 @@ M2 queue (its own trajectory, never the default): `AV2_GPU_QUEUE=1` turns the
 full-pel search into the batched ladder, `AV2_GPU_QUEUE_CPU=1` runs that ladder
 on the CPU instead (the bit-exact A/B), `AV2_GPU_QPREF=0` turns the tile
 speculation off, and `AV2_GPU_QUEUE_STATS=1` prints the dispatch, upload and
-prefill counters at exit.
+prefill counters at exit. `AV2_GPU_QUEUE_DEFER_SB=1` adds a two-plane prefetch
+at the one site that has both reference planes materialised; it is exact and
+measured inert (DEFER.md, "First step, measured").

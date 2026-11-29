@@ -79,6 +79,34 @@ for the nodes pruning would have skipped.
 - [ ] report dispatch count and time; target ~2,200 dispatches
 - [ ] `AV2_GPU_QUEUE_BATCH_STATS=1` distribution for context
 
+## First step, measured: the two-plane prefetch cannot carry it
+
+`AV2_GPU_QUEUE_DEFER_SB=1` (`avm_gpu_queue_prefetch_refs()` in `mcomp.c`, called
+once per block from `av2_joint_motion_search()`) prices the block's full-pel
+diamond for both materialised reference planes in one dispatch and leaves both
+answers in the exact memo. Measured, 640x360 x10, cpu-used 8, memo on, md5
+`92d2683b` both ways, two runs each:
+
+```
+queue + memo             73,484 / 73,502 dispatches   24.9 / 24.8 s
+queue + memo + DEFER_SB  73,513 / 73,509 dispatches   24.5 / 24.8 s
+  defer_sb: 3 blocks, 6 planes priced, 0 answers used, declines: geom0 122
+```
+
+That site is the only one in the encoder with both reference planes materialised
+for a block, and it cannot form a batch:
+
+- 122 of its 125 blocks decline the geometry the queue's own path uses - the
+  block's column window starts further left than the span's 32-sample margin -
+  so nothing can be priced for them;
+- the other 3 price two answers that no search reads: the compound search there
+  is `av2_refining_search_8p_c()`, an 8-point refinement that never enters
+  `diamond_search_sad()` and therefore never consults the memo.
+
+So the flag cost 3 dispatches and saved none: the step that pays is the one in
+"Design" above - searches held in flight across blocks - not a second plane at a
+call site.
+
 ## What is already landed for it (verified)
 
 - `avm_gpu_cuda_diamond_multi`: plane pointer table + per-search `plane_idx` + per-plane strides (`f8b4ad26b5`)

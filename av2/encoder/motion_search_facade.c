@@ -722,6 +722,24 @@ void av2_joint_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
                    cm->width == scaled_ref_frame[1]->y_crop_width &&
                        cm->height == scaled_ref_frame[1]->y_crop_height));
 
+    /* AV2_GPU_QUEUE_DEFER_SB=1: both reference planes are materialised here, so
+     * one dispatch can price this block's full-pel search for each of them
+     * (mcomp.c) and leave both answers in the exact memo. The searches below
+     * are issued exactly as before; an answer they do not ask for is never
+     * read. Once per block - later iterations start from a new mv. */
+    if (ite == 0 && xd->plane[plane].pre[0].buf &&
+        xd->plane[plane].pre[1].buf) {
+      const struct buf_2d *const pre[2] = { &xd->plane[plane].pre[0],
+                                           &xd->plane[plane].pre[1] };
+      FULLPEL_MOTION_SEARCH_PARAMS pref_ms_params;
+      av2_make_default_fullpel_ms_params(
+          &pref_ms_params, cpi, x, bsize, &ref_mv[0].as_mv, pb_mv_precision,
+          /*is_ibc_cost=*/0, cpi->mv_search_params.search_site_cfg[SS_CFG_SRC],
+          /*fine_search_interval=*/0);
+      (void)avm_gpu_queue_prefetch_refs(
+          &pref_ms_params, get_fullmv_from_mv(&cur_mv[0].as_mv), pre);
+    }
+
     // Initialize based on (possibly scaled) prediction buffers.
     ref_yv12[0] = xd->plane[plane].pre[0];
     ref_yv12[1] = xd->plane[plane].pre[1];

@@ -1845,6 +1845,7 @@ typedef struct {
   uint64_t ladder, sig, csig;
   avm_gpu_queue_result res;
   int valid;
+  int from_prefetch; /* stored by avm_gpu_queue_prefetch_refs() */
 } gpu_qmemo_entry;
 static gpu_qmemo_entry g_qmemo[GPU_QMEMO_N];
 static pthread_mutex_t g_qmemo_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1854,6 +1855,17 @@ static void gpu_qmemo_report(void) {
   if (!n) return;
   fprintf(stderr, "avm_gpu: queue memo: %lu lookups, %lu hits (%.1f%%)\n", n,
           g_qmemo_hits, 100.0 * (double)g_qmemo_hits / (double)n);
+}
+/* One switch for both the lookups in diamond_search_sad() and the prefetch
+ * below: an answer stored by the prefetch is only ever read here. */
+static int gpu_qmemo_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_QUEUE_MEMO");
+    on = (e && !strcmp(e, "1"));
+    if (on) atexit(gpu_qmemo_report);
+  }
+  return on;
 }
 static uint64_t gpu_qmemo_hash(const gpu_qmemo_entry *k) {
   uint64_t h = (uint64_t)((uintptr_t)k->src >> 1) ^
@@ -2086,6 +2098,229 @@ static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   return 1;
 }
 
+/* diamond_search_sad()'s site table for `steps` steps, in search-site mv units
+ * scaled to the encoder's precision: [step][AVM_GPU_Q_STEP_MAX][2] ints.
+ * Returns 0 when a step has more candidates than the table holds. */
+static int gpu_queue_fill_sites(const search_site_config *cfg, int steps,
+                                int prec_multiplier, int *sites) {
+  for (int k = 0; k < steps; k++) {
+    const search_site *st = cfg->site[k];
+    const int nk = cfg->searches_per_step[k];
+    if (nk > AVM_GPU_Q_STEP_MAX) return 0;
+    for (int i = 0; i < nk; i++) {
+      sites[k * 2 * AVM_GPU_Q_STEP_MAX + i * 2] =
+          st[1 + i].mv.row * prec_multiplier;
+      sites[k * 2 * AVM_GPU_Q_STEP_MAX + i * 2 + 1] =
+          st[1 + i].mv.col * prec_multiplier;
+    }
+  }
+  return 1;
+}
+
+/* The caller's source block as one dense bw x bh buffer. Thread-local, grown
+ * only: the queue's every entry point hands it the same layout. */
+static uint16_t *gpu_queue_dense(const struct buf_2d *src, int bw, int bh) {
+  static _Thread_local uint16_t *dense;
+  static _Thread_local size_t dense_cap;
+  const size_t need = (size_t)bw * (size_t)bh;
+  if (need > dense_cap) {
+    uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
+    if (!p2) return NULL;
+    dense = p2;
+    dense_cap = need;
+  }
+  for (int y = 0; y < bh; y++)
+    memcpy(dense + (size_t)y * bw, src->buf + (size_t)y * src->stride,
+           (size_t)bw * sizeof(uint16_t));
+  return dense;
+}
+
+/* The exact memo's key for one plane's search: everything the kernel prices
+ * with, plus a content signature that samples the source block and the
+ * reference block at the start mv. Shared by the lookups in
+ * diamond_search_sad() and the prefetch, so a prefetched answer is found by
+ * exactly the search it priced. */
+static void gpu_qmemo_key(gpu_qmemo_entry *key,
+                          const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                          const gpu_queue_geom *g, const uint16_t *span,
+                          int row0, int col0, const int *sites, int steps,
+                          int ref_stride, FULLPEL_MV start,
+                          const uint16_t *dense) {
+  memset(key, 0, sizeof(*key));
+  key->src = ms_params->ms_buffers.src->buf;
+  key->ref = span;
+  key->bsize = (int)ms_params->bsize;
+  key->row = start.row;
+  key->col = start.col;
+  key->ref8r = g->cost.ref_row8;
+  key->ref8c = g->cost.ref_col8;
+  key->lo_r = g->low_rows - g->row0;
+  key->hi_r = g->limit_rows - 1 - g->row0;
+  key->lo_c = g->low_cols - g->col0;
+  key->hi_c = g->limit_cols - 1 - g->col0;
+  key->steps = steps;
+  for (int k = 0; k < steps; k++)
+    for (int i = 0; i < ms_params->search_sites->searches_per_step[k] * 2; i++)
+      key->ladder =
+          (key->ladder ^
+           (uint64_t)(unsigned)sites[k * 2 * AVM_GPU_Q_STEP_MAX + i]) *
+          0x100000001b3ull;
+  key->sig = gpu_qmemo_sig(dense, g->bw, g->bh, span, ref_stride,
+                           row0 + start.row, col0 + start.col);
+  key->csig = (uint64_t)(unsigned)g->cost.sadperbit ^
+              (uint64_t)(unsigned)g->cost.lsb << 8 ^
+              (uint64_t)(unsigned)g->cost.type << 16 ^
+              (uint64_t)(unsigned)g->sad_skip << 24;
+  for (int i = 0; i < 9; i++)
+    key->csig = (key->csig ^ (uint64_t)(unsigned)g->cost.colg[i]) *
+                0x100000001b3ull;
+  for (int i = 0; i < 8; i++)
+    key->csig = (key->csig ^ (uint64_t)(unsigned)g->cost.coli[i]) *
+                0x100000001b3ull;
+  for (int i = 0; i < 4; i++)
+    key->csig = (key->csig ^ (uint64_t)(unsigned)g->cost.sign[i]) *
+                0x100000001b3ull;
+  if (g->joint)
+    for (int i = 0; i < AVM_GPU_MV_JOINT_LEN; i += 997)
+      key->csig = (key->csig ^ (uint64_t)(unsigned)g->joint[i]) *
+                  0x100000001b3ull;
+  key->valid = 1;
+}
+
+/* AV2_GPU_QUEUE_DEFER_SB=1: price one block's full-pel diamond search for both
+ * materialised reference planes in a single queue call, before the caller's
+ * per-reference searches run, and leave both answers in the exact memo keyed
+ * by plane. Nothing else changes: the caller still issues its searches in its
+ * own order, each one looking the memo up first, so an answer nobody asks for
+ * is never read. The memo is the only reader, so the prefetch only runs with
+ * AV2_GPU_QUEUE_MEMO=1. */
+enum {
+  QPREF_PLANES,
+  QPREF_STEPS,
+  QPREF_GEOM0,
+  QPREF_GEOM1,
+  QPREF_SAME,
+  QPREF_SITES,
+  QPREF_DENSE,
+  QPREF_QUEUE,
+  QPREF_N
+};
+static const char *const k_qpref[QPREF_N] = { "planes", "steps", "geom0",
+                                              "geom1",  "same",  "sites",
+                                              "dense",  "queue" };
+static unsigned long g_qpref_blocks, g_qpref_planes, g_qpref_used,
+    g_qpref_declined[QPREF_N];
+static void gpu_qpref_report(void) {
+  const unsigned long priced = g_qpref_blocks;
+  unsigned long declined = 0;
+  for (int i = 0; i < QPREF_N; i++) declined += g_qpref_declined[i];
+  if (!priced && !declined) return;
+  fprintf(stderr,
+          "avm_gpu: defer_sb: %lu blocks, %lu planes priced, %lu answers used, "
+          "declines:",
+          priced, g_qpref_planes, g_qpref_used);
+  for (int i = 0; i < QPREF_N; i++)
+    if (g_qpref_declined[i])
+      fprintf(stderr, " %s %lu", k_qpref[i], g_qpref_declined[i]);
+  fprintf(stderr, "\n");
+}
+int avm_gpu_queue_prefetch_refs(const void *ms_params_v, FULLPEL_MV start_mv,
+                                const struct buf_2d *const pre[2]) {
+  const FULLPEL_MOTION_SEARCH_PARAMS *ms =
+      (const FULLPEL_MOTION_SEARCH_PARAMS *)ms_params_v;
+  static int defer_sb_on = -1;
+  if (defer_sb_on < 0) {
+    defer_sb_on = getenv("AV2_GPU_QUEUE_DEFER_SB") != NULL;
+    if (defer_sb_on) atexit(gpu_qpref_report);
+  }
+  if (!defer_sb_on || !gpu_queue_on() || !gpu_qmemo_on()) return 0;
+  if (!ms || !pre || !pre[0] || !pre[1] || !pre[0]->buf || !pre[1]->buf ||
+      pre[0]->stride != pre[1]->stride || !ms->search_sites || !ms->xd) {
+    g_qpref_declined[QPREF_PLANES]++;
+    return 0;
+  }
+  const search_site_config *cfg = ms->search_sites;
+  const int steps = cfg->num_search_steps;
+  if (steps <= 0 || steps > 32) {
+    g_qpref_declined[QPREF_STEPS]++;
+    return 0;
+  }
+  /* The queue prices one cost table for every search in a dispatch, so both
+   * planes are priced with this block's own mv cost and window. Anything the
+   * queue would decline (compound SAD, intra, ibc) is declined here: a
+   * declined dispatch would hide behind the prefetch. */
+  FULLPEL_MOTION_SEARCH_PARAMS p = *ms;
+  p.ms_buffers.mask = NULL;
+  p.ms_buffers.second_pred = NULL;
+  gpu_queue_geom g[2];
+  for (int k = 0; k < 2; k++) {
+    p.ms_buffers.ref = pre[k];
+    if (!gpu_queue_geometry(&p, &g[k])) {
+      g_qpref_declined[k ? QPREF_GEOM1 : QPREF_GEOM0]++;
+      return 0;
+    }
+  }
+  /* One dispatch addresses both spans with the same positions, so the block's
+   * place in both and the window must coincide. */
+  if (g[1].row0 != g[0].row0 || g[1].col0 != g[0].col0 ||
+      g[1].limit_rows != g[0].limit_rows ||
+      g[1].limit_cols != g[0].limit_cols || g[1].span == g[0].span) {
+    g_qpref_declined[QPREF_SAME]++;
+    return 0;
+  }
+  const int ref_stride = pre[0]->stride;
+  const int bw = g[0].bw, bh = g[0].bh;
+  const int prec_shift =
+      (p.mv_cost_params.pb_mv_precision >= MV_PRECISION_ONE_PEL)
+          ? 0
+          : (MV_PRECISION_ONE_PEL - p.mv_cost_params.pb_mv_precision);
+  int sites[32 * 2 * AVM_GPU_Q_STEP_MAX];
+  if (!gpu_queue_fill_sites(cfg, steps, 1 << prec_shift, sites)) {
+    g_qpref_declined[QPREF_SITES]++;
+    return 0;
+  }
+  const uint16_t *dense = gpu_queue_dense(p.ms_buffers.src, bw, bh);
+  if (!dense) {
+    g_qpref_declined[QPREF_DENSE]++;
+    return 0;
+  }
+  clamp_fullmv(&start_mv, &p.mv_limits);
+  const uint16_t *spans[2] = { g[0].span, g[1].span };
+  int searches[6 * 2];
+  for (int k = 0; k < 2; k++) {
+    searches[k * 6 + 0] = g[k].row0 + start_mv.row;
+    searches[k * 6 + 1] = g[k].col0 + start_mv.col;
+    searches[k * 6 + 2] = g[k].limit_rows;
+    searches[k * 6 + 3] = g[k].limit_cols;
+    searches[k * 6 + 4] = g[k].low_rows;
+    searches[k * 6 + 5] = g[k].low_cols;
+  }
+  avm_gpu_queue_result res[2];
+  memset(res, 0, sizeof(res));
+  if (avm_gpu_hook_search_queue(dense, 0, bw, bh, spans[0], ref_stride,
+                                searches, 2, sites, steps,
+                                cfg->searches_per_step, cfg->radius,
+                                g[0].sad_skip, g[0].joint, &g[0].cost, res,
+                                NULL, NULL, spans) != 0) {
+    g_qpref_declined[QPREF_QUEUE]++;
+    return 0;
+  }
+  for (int k = 0; k < 2; k++) {
+    gpu_qmemo_entry key;
+    gpu_qmemo_key(&key, &p, &g[k], spans[k], g[k].row0, g[k].col0, sites, steps,
+                  ref_stride, start_mv, dense);
+    key.res = res[k];
+    key.from_prefetch = 1;
+    gpu_qmemo_entry *slot = &g_qmemo[gpu_qmemo_hash(&key) & (GPU_QMEMO_N - 1)];
+    pthread_mutex_lock(&g_qmemo_lock);
+    *slot = key;
+    pthread_mutex_unlock(&g_qmemo_lock);
+  }
+  g_qpref_blocks++;
+  g_qpref_planes += 2;
+  return 2;
+}
+
 /* The CPU mirror of avm_gpu_cuda_diamond_multi(): diamond_search_sad()'s loop
  * with the RD term, in mv space. Every rule here is duplicated in the kernel;
  * keep them in step. */
@@ -2220,6 +2455,15 @@ static void gpu_sad_insert(intptr_t *keys, unsigned int *sads, intptr_t key,
     }
   }
 }
+#else
+/* No GPU hook is built: the prefetch has no queue to price with. */
+int avm_gpu_queue_prefetch_refs(const void *ms_params_v, FULLPEL_MV start_mv,
+                                const struct buf_2d *const pre[2]) {
+  (void)ms_params_v;
+  (void)start_mv;
+  (void)pre;
+  return 0;
+}
 #endif  // AVM_GPU_HOOKS
 
 static unsigned long g_qchk_calls, g_qchk_bad;
@@ -2318,42 +2562,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   if (gpu_queue_on()) {
     gpu_queue_geom g;
     const int steps = tot_steps;
-    static _Thread_local uint16_t *dense;
-    static _Thread_local size_t dense_cap;
+    int sites[32 * 2 * AVM_GPU_Q_STEP_MAX];
     int ran = 0;
-    if (steps > 0 && steps <= 32 && gpu_queue_geometry(ms_params, &g)) {
+    if (steps > 0 && steps <= 32 && gpu_queue_geometry(ms_params, &g) &&
+        gpu_queue_fill_sites(cfg, steps, prec_multiplier, sites)) {
       const int bw = g.bw, bh = g.bh;
-      const size_t need = (size_t)bw * (size_t)bh;
-      int sites[32 * 2 * AVM_GPU_Q_STEP_MAX];
-      int sites_ok = 1;
-      for (int k = 0; k < steps; k++) {
-        const search_site *st = cfg->site[k];
-        const int nk = cfg->searches_per_step[k];
-        if (nk > AVM_GPU_Q_STEP_MAX) {
-          sites_ok = 0;
-          break;
-        }
-        for (int i = 0; i < nk; i++) {
-          sites[k * 2 * AVM_GPU_Q_STEP_MAX + i * 2] =
-              st[1 + i].mv.row * prec_multiplier;
-          sites[k * 2 * AVM_GPU_Q_STEP_MAX + i * 2 + 1] =
-              st[1 + i].mv.col * prec_multiplier;
-        }
-      }
-      if (!sites_ok) {
-        (void)ran;
-      } else {
-      if (need > dense_cap) {
-        uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
-        if (p2) {
-          dense = p2;
-          dense_cap = need;
-        }
-      }
+      const uint16_t *dense = gpu_queue_dense(src, bw, bh);
       if (dense) {
-        for (int y = 0; y < bh; y++)
-          memcpy(dense + (size_t)y * bw, src->buf + (size_t)y * src->stride,
-                 (size_t)bw * sizeof(uint16_t));
         const int searches[6] = { g.row0 + best_mv->row,
                                   g.col0 + best_mv->col,
                                   g.limit_rows,
@@ -2362,54 +2577,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
                                   g.low_cols };
         avm_gpu_queue_result res;
         memset(&res, 0, sizeof(res));
-        static int memo_on = -1;
-        if (memo_on < 0) {
-          const char *e = getenv("AV2_GPU_QUEUE_MEMO");
-          memo_on = (e && !strcmp(e, "1"));
-          if (memo_on) atexit(gpu_qmemo_report);
-        }
+        const int memo_on = gpu_qmemo_on();
         gpu_qmemo_entry key;
         gpu_qmemo_entry *slot = NULL;
         int memo_hit = 0;
         if (memo_on) {
-          memset(&key, 0, sizeof(key));
-          key.src = src->buf;
-          key.ref = g.span;
-          key.bsize = (int)ms_params->bsize;
-          key.row = best_mv->row;
-          key.col = best_mv->col;
-          key.ref8r = g.cost.ref_row8;
-          key.ref8c = g.cost.ref_col8;
-          key.lo_r = g.low_rows - g.row0;
-          key.hi_r = g.limit_rows - 1 - g.row0;
-          key.lo_c = g.low_cols - g.col0;
-          key.hi_c = g.limit_cols - 1 - g.col0;
-          key.steps = steps;
-          for (int k = 0; k < steps; k++)
-            for (int i = 0; i < cfg->searches_per_step[k] * 2; i++)
-              key.ladder = (key.ladder ^ (uint64_t)(unsigned)sites[k * 2 *
-                                                    AVM_GPU_Q_STEP_MAX + i]) *
-                           0x100000001b3ull;
-          key.sig = gpu_qmemo_sig(dense, bw, bh, g.span, ref_stride,
-                                  g.row0 + best_mv->row,
-                                  g.col0 + best_mv->col);
-          key.csig = (uint64_t)(unsigned)g.cost.sadperbit ^
-                     (uint64_t)(unsigned)g.cost.lsb << 8 ^
-                     (uint64_t)(unsigned)g.cost.type << 16 ^
-                     (uint64_t)(unsigned)g.sad_skip << 24;
-          for (int i = 0; i < 9; i++)
-            key.csig = (key.csig ^ (uint64_t)(unsigned)g.cost.colg[i]) *
-                       0x100000001b3ull;
-          for (int i = 0; i < 8; i++)
-            key.csig = (key.csig ^ (uint64_t)(unsigned)g.cost.coli[i]) *
-                       0x100000001b3ull;
-          for (int i = 0; i < 4; i++)
-            key.csig = (key.csig ^ (uint64_t)(unsigned)g.cost.sign[i]) *
-                       0x100000001b3ull;
-          if (g.joint)
-            for (int i = 0; i < AVM_GPU_MV_JOINT_LEN; i += 997)
-              key.csig = (key.csig ^ (uint64_t)(unsigned)g.joint[i]) *
-                         0x100000001b3ull;
+          gpu_qmemo_key(&key, ms_params, &g, g.span, g.row0, g.col0, sites,
+                        steps, ref_stride, *best_mv, dense);
           slot = &g_qmemo[gpu_qmemo_hash(&key) & (GPU_QMEMO_N - 1)];
           pthread_mutex_lock(&g_qmemo_lock);
           memo_hit = slot->valid &&
@@ -2419,6 +2593,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
           if (memo_hit) {
             res = slot->res;
             g_qmemo_hits++;
+            if (slot->from_prefetch) g_qpref_used++;
           } else {
             g_qmemo_miss++;
           }
@@ -2518,7 +2693,6 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
           }
         }
       }
-    }
     }
   }
 #endif

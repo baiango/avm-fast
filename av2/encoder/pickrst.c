@@ -166,9 +166,9 @@ static void lr2_report(void) {
     fprintf(stderr, "lr_prof2: %-41s %9lld %10.1f %7.1f%% %11.1f\n",
             lr2_name[i], (long long)g_lr2_calls[i], ms, share, per_call);
   }
-  fprintf(stderr, "lr_prof2: depth_at_report %d, skipped_enter %lld, "
-                  "skipped_exit %lld\n",
-          lr2_depth, (long long)lr2_skip_enter, (long long)lr2_skip_exit);
+  fprintf(stderr, "lr_prof2: nesting: %d intervals open at exit, %lld "
+                  "enter/exit bookkeeping errors\n",
+          lr2_depth, (long long)lr2_unbalanced);
   fprintf(stderr, "lr_prof2: per-plane totals (ms): %-41s %8s %8s %8s\n",
           "step", "Y", "U", "V");
   for (int i = 0; i < LR2_STEPS; ++i) {
@@ -186,35 +186,33 @@ static int lr2_enabled(void) {
   return g_lr2_on;
 }
 
-static int64_t lr2_now_us(void) {
-  struct avm_usec_timer t;
-  avm_usec_timer_start(&t);
-  avm_usec_timer_mark(&t);
-  return avm_usec_timer_elapsed(&t);
-}
-
 #define LR2_ENTER(step) \
   do { \
-    if (g_lr2_on > 0 && lr2_depth >= LR2_MAX_DEPTH) lr2_skip_enter++; \
-    if (g_lr2_on > 0 && lr2_depth < LR2_MAX_DEPTH) { \
-      lr2_step_stack[lr2_depth] = (step); \
-      lr2_begin_us_stack[lr2_depth] = lr2_now_us(); \
-      lr2_depth++; \
+    if (g_lr2_on > 0) { \
+      if (lr2_depth < LR2_MAX_DEPTH) { \
+        lr2_step_stack[lr2_depth] = (step); \
+        avm_usec_timer_start(&lr2_timer_stack[lr2_depth]); \
+        lr2_depth++; \
+      } else { \
+        lr2_unbalanced++; \
+      } \
     } \
   } while (0)
 #define LR2_EXIT(step) \
   do { \
-    if (g_lr2_on > 0 && lr2_depth > 0 && \
-        lr2_step_stack[lr2_depth - 1] == (step)) { \
-      --lr2_depth; \
-      const double lr2_elapsed = \
-          (double)(lr2_now_us() - lr2_begin_us_stack[lr2_depth]); \
-      g_lr2_us[step] += lr2_elapsed; \
-      g_lr2_calls[step]++; \
-      if (g_lr2_plane >= 0 && g_lr2_plane < LR2_NPLANES) \
-        g_lr2_plane_us[step][g_lr2_plane] += lr2_elapsed; \
-    } else if (g_lr2_on > 0) { \
-      lr2_skip_exit++; \
+    if (g_lr2_on > 0) { \
+      if (lr2_depth > 0 && lr2_step_stack[lr2_depth - 1] == (step)) { \
+        --lr2_depth; \
+        avm_usec_timer_mark(&lr2_timer_stack[lr2_depth]); \
+        const double lr2_elapsed = \
+            (double)avm_usec_timer_elapsed(&lr2_timer_stack[lr2_depth]); \
+        g_lr2_us[step] += lr2_elapsed; \
+        g_lr2_calls[step]++; \
+        if (g_lr2_plane >= 0 && g_lr2_plane < LR2_NPLANES) \
+          g_lr2_plane_us[step][g_lr2_plane] += lr2_elapsed; \
+      } else { \
+        lr2_unbalanced++; \
+      } \
     } \
   } while (0)
 

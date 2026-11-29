@@ -128,7 +128,8 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               int sad_skip, const int *joint,
                               const avm_gpu_mv_cost *cost,
                               avm_gpu_queue_result *results,
-                              const int *ref_offs, const int *ref_strides);
+                              const int *ref_offs, const int *ref_strides,
+                              const uint16_t *const *ref_spans);
 
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
                         int ref_stride, int bw, int bh, int col_min,

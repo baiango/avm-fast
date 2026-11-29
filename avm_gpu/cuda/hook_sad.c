@@ -732,7 +732,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
                                const avm_gpu_mv_cost *cost,
                                avm_gpu_queue_result *results,
                                const int *ref_offs,
-                               const int *ref_strides) {
+                               const int *ref_strides,
+                               const uint16_t *const *ref_spans) {
   char err[AVM_GPU_CUDA_ERR_LEN];
   queue_stat_init();
   g_qstat.calls++;
@@ -768,16 +769,17 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
    * buffers; overflow reuses a slot and always re-uploads. */
   int pidx[4096];
   for (int i = 0; i < n; i++) {
+    const uint16_t *const span = ref_spans ? ref_spans[i] : ref_span;
     int slot = -1;
     for (int k = 0; k < g_q.planes_used; k++)
-      if (g_q.plane[k].key == ref_span && g_q.plane[k].stride == ref_stride) {
+      if (g_q.plane[k].key == span && g_q.plane[k].stride == ref_stride) {
         slot = k;
         break;
       }
     if (slot < 0) {
       slot = g_q.planes_used < QUEUE_PLANES ? g_q.planes_used++
                                             : (int)(g_qstat.priced % QUEUE_PLANES);
-      g_q.plane[slot].key = ref_span;
+      g_q.plane[slot].key = span;
       g_q.plane[slot].stride = ref_stride;
       g_q.plane[slot].rows = 0; /* forces the upload below */
       g_q.plane[slot].fp = 1;
@@ -785,14 +787,14 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     }
     const size_t resident = (size_t)ref_stride * (size_t)g_q.plane[slot].rows;
     const int grow = rows_needed > g_q.plane[slot].rows;
-    if (grow || plane_fingerprint(ref_span, resident) != g_q.plane[slot].fp) {
+    if (grow || plane_fingerprint(span, resident) != g_q.plane[slot].fp) {
       const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
-      if (avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes,
-                              &g_q.plane[slot].buf, err) != 0)
+      if (avm_gpu_cuda_upload(g_q.ctx, span, ref_bytes, &g_q.plane[slot].buf,
+                              err) != 0)
         return queue_decline(QDECL_UPLOAD);
       g_q.plane[slot].rows = rows_needed;
       g_q.plane[slot].fp =
-          plane_fingerprint(ref_span, (size_t)ref_stride * rows_needed);
+          plane_fingerprint(span, (size_t)ref_stride * rows_needed);
       g_qstat.uploads++;
       if (grow) {
         g_qstat.up_grow++;
@@ -957,12 +959,14 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               const avm_gpu_mv_cost *cost,
                               avm_gpu_queue_result *results,
                               const int *ref_offs,
-                              const int *ref_strides) {
+                              const int *ref_strides,
+                              const uint16_t *const *ref_spans) {
   pthread_mutex_lock(&g_q_lock);
   const int rc = search_queue_locked(src_blocks, src_step, bw, bh, ref_span,
                                      ref_stride, searches, n, sites, steps,
                                      nstep, radius, sad_skip, joint, cost,
-                                     results, ref_offs, ref_strides);
+                                     results, ref_offs, ref_strides,
+                                     ref_spans);
   pthread_mutex_unlock(&g_q_lock);
   return rc;
 }

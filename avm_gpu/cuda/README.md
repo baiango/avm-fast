@@ -724,6 +724,22 @@ encode time. The search is at most 7.7% of the encode, so batching it removed
 tails cannot be batched ahead of RD and cannot be shortened without losing
 ~15 BD-rate points.
 
+### M2 across presets
+
+The field search was measured at three presets (10 frames for 8, 6 frames for
+2/4, QP 27/32/37; pristine vs `AV2_GPU_FIELD_SEARCH=1 AV2_GPU_FIELD_ROWB=1`):
+
+| preset | served | BD-rate | encode time |
+|---|---|---|---|
+| 8 | 64.1% | -1.98% | 20.2 s vs 20.0 s |
+| 4 | 48.8% | +4.4% | neutral to +2 s |
+| 2 | 79.6% | +1.3% | mixed (+23 s at qp27, -8 s at qp37) |
+
+So the design engages everywhere (declines are frame-0 intrabc, TPL/first pass,
+scaled references and edge blocks), stays inside the 10% gate at every preset,
+but the -1.98% quality gain is specific to preset 8; at 4 and 2 it is a small
+in-gate regression with no speed benefit.
+
 ## M3: loop restoration
 
 First target chosen by profile rather than by guess. The encoder's component

@@ -99,6 +99,49 @@ arrive as **its own opt-in flag** and leave this default untouched — the gates
 keep comparing against the CPU, so the fast path can be measured against a
 bit-exact baseline instead of replacing it.
 
+## Speeding this encoder up with a GPU was harder than expected
+
+Written down because it is the main lesson of this port, and because every one of
+these numbers was measured twice - once optimistically, once after profiling.
+
+The expectation was the usual one: the hot loops are pixel arithmetic, a discrete
+GPU has an order of magnitude more of it, so offloading them should give an
+order of magnitude. What actually happened:
+
+| attempt (all bit-exact unless stated) | measured result | why |
+|---|---|---|
+| full-pel search queue, one dispatch per search | 24.0 s vs 18.6 s CPU (memo), 35.6 s plain | 46 us round trip per 4 us search |
+| batched search field, whole frame per dispatch | 660-740 ms vs 637 ms CPU at 640x360; 1.5-2x faster at 1080p | bandwidth-bound, and the CPU's working set fits in cache |
+| loop-restoration filter on GPU | 19.4 s vs 18.2 s | it offloaded the 4.8 ms half; the 1876 ms is the coefficient SEARCH |
+| batched inter predictor (128x128) | 1.1 us/trial kernel vs 4.23 us CPU convolve; 7.4 us/trial with transfers | wins on compute, loses on the round trip |
+| SSE shortlist for RD candidates | RD winner in top-4 for 100% of blocks | but RD keeps 1.2 candidates/block, so nothing to prune |
+| CPU threads (`--row-mt`, tiles) | 14.2 s / 10.8 s / 9.98 s / 9.22 s | the speedup that was actually available |
+
+What the measurements say the difficulty is:
+
+- **Granularity, not capability.** The encoder's hot work is ~300k tiny
+  per-block operations (a 4-16 us convolution, a 4 us SAD walk) whose inputs are
+  produced one at a time by the RD tree. A dispatch costs ~46 us of round trip on
+  this hardware, so any per-call offload loses by 4x before it computes anything.
+  The GPU only wins when a dispatch carries a large KNOWN batch - which is why a
+  frame-wide field is 1.5-2x faster at 1080p and only at parity at 640x360.
+- **The CPU is already SIMD-vectorised and cache-resident.** At 640x360 the
+  planes are ~0.45 MB; the host sustains ~22 Gpx/s at ~85-90 GB/s. The GPU hits
+  the same wall because the field's work is 14x redundant reads over small blocks.
+  Only when the working set leaves cache (1080p+) does the GPU's bandwidth win.
+- **Bit-exactness is a hard constraint on the tool, not the kernel.** Every
+  candidate had to reproduce an exact CPU trajectory, which rules out the usual
+  GPU tricks (different reduction order, approximate filters, textures).
+- **The structure wins that were available were on the CPU**: row-mt and tiles
+  gave 2x wall clock, and pruning the RD tree gave nothing (this encoder's speed
+  tables saturate at cpu-used 6).
+
+So: exact GPU kernels for this encoder were straightforward to write and easy to
+verify (0 mismatches over 80k+ entries); making them FASTER than the CPU on the
+encoder's own work was the hard part, and at 640x360 it did not happen. The one
+clean win is the frame-wide field at 1080p, once the reference planes were kept
+resident.
+
 ## M1: throughput
 
 The seam was round-trip bound, and M1's answer is to stop paying for round trips

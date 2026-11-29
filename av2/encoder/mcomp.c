@@ -2686,15 +2686,15 @@ static void gpu_queue_check_report(void) {
 }
 
 /* ===========================================================================
- * AV2_GPU_FIELD_SEARCH=1: the full-pel search becomes a lookup into a
- * deterministic per-frame motion field. This is phase 1: the CPU fills the
- * field. Phase 2's GPU kernel must reproduce every entry of this field bit for
- * bit, so the definition below is normative; it is plain C with no GPU/hook
- * dependency.
+ * AV2_GPU_FIELD_SEARCH=1: dual-basin full-pel search over a pixel-only field.
  *
- * Definition. For a request (source block, reference plane, BLOCK_SIZE, mv
- * window) the answer is the position minimising plain SAD over a three-level
- * hierarchy, with no dependence on start_mv:
+ * The field is the phase-1 candidate field: a deterministic, start-independent
+ * function of (source block, reference plane, BLOCK_SIZE, mv window). It is
+ * plain C with no GPU/hook dependency, so phase 2's kernel can reproduce every
+ * entry bit for bit.
+ *
+ * Field definition (unchanged from phase 1c; K only selects how many visited
+ * positions survive, never which pixels are read):
  *
  *   level 1: the 17x17 grid of positions at a 4-pel step over [-32, 32] in
  *            both components, i.e. dy,dx in {-32,-28,...,32}. These are the
@@ -2703,7 +2703,11 @@ static void gpu_queue_check_report(void) {
  *   level 3: the 3x3 neighbours of the level-2 winner at a 1-pel step.
  *
  * 289 + 9 + 9 = 307 sites, exactly the "3-level 4/2/1" shape of
- * avm_gpu/cuda/kernels/motion_field.cu. Arithmetic copied from that kernel:
+ * avm_gpu/cuda/kernels/motion_field.cu. The entry stores the K best positions
+ * by SAD over all 307 visited sites (duplicates ignored), ascending by SAD
+ * with equal SADs in visit order; K defaults to AVM_FIELD_DEFAULT_K (8, which
+ * the phase-1c sweep found identical to 16/32 in the final stream and faster).
+ * Arithmetic copied from that kernel:
  *
  *   - Candidates are visited row-major (index i = dy_index * n + dx_index) and
  *     accepted on strict '<' against the running (whole-search) minimum, so
@@ -2721,20 +2725,27 @@ static void gpu_queue_check_report(void) {
  *     window of its own (the frame check is its only bound); phase 2 must be
  *     handed these limits so that its candidate set is identical.
  *
- * SAD choice. This path prices a candidate with ms_params->sdf(src, src_stride,
- * ref, ref_stride) when the parameters provide it (they always do for the
- * encoder's full-pel searches; it is sdf or the downsampled sdsf, the same
- * function diamond_search_sad() uses). If it is absent, a plain four-
- * accumulator C SAD over the full block is used instead. The field is only
- * served for blocks that lie entirely inside the reference frame, so sdf reads
- * exactly the block and nothing from the encoder's source/reference padding.
+ * SAD choice. A candidate is priced with ms_params->sdf(src, src_stride, ref,
+ * ref_stride) when the parameters provide it (they always do for the encoder's
+ * full-pel searches; it is sdf or the downsampled sdsf, the same function
+ * diamond_search_sad() uses). If it is absent, a plain four-accumulator C SAD
+ * over the full block is used instead. The field is only served for blocks
+ * that lie entirely inside the reference frame, so sdf reads exactly the block
+ * and nothing from the encoder's source/reference padding.
  *
- * The returned cost is SAD + mvsad_err_cost(mv, &ms_params->mv_cost_params), so
- * full_pixel_diamond()'s RD comparisons keep their units.
+ * The field winner for a request is the position minimising
+ * SAD + mvsad_err_cost(mv, &ms_params->mv_cost_params) over the clamped start
+ * mv plus the K stored candidates, scanning start first then SAD order with
+ * strict '<'. That winner is only a second basin for the search:
  *
- * The caller's own accounting is the CPU path's when nothing improved: best_mv
- * is the field position, *num00 = 0, and second_best_mv (when asked for) is
- * also the field position.
+ *   Tail A: the existing diamond ladder from the clamped predictor start -
+ *           exactly today's search, unchanged code and bookkeeping.
+ *   Tail B: the same ladder from the field winner, run only when the winner
+ *           differs from the start mv.
+ *
+ * diamond_search_sad_impl() runs A and B and keeps the lower total
+ * (SAD + mv cost); ties keep A, so the baseline result always survives. It
+ * copies that tail's best_mv, second_best_mv and num00.
  *
  * Cache: one field per (current frame_number, reference plane, BLOCK_SIZE).
  * The source plane origin and both strides are part of the identity as well,
@@ -2743,18 +2754,20 @@ static void gpu_queue_check_report(void) {
  * not from buf0: the TPL and temporal-filter callers assign src.buf directly
  * and leave buf0 stale. Entries are filled lazily per block position on first
  * request and reused for the rest of the frame. A mutex makes the cache safe
- * if the encoder ever searches from more than one thread.
+ * if the encoder ever searches from more than one thread. Per block the entry
+ * costs about 40 bytes plus 12 bytes per stored candidate (K=8: ~136 B).
  *
- * Declines (each counted and reported at exit; a decline falls through to the
- * unchanged diamond path): no AV2_COMMON to name the frame or its references
- * (ms_params->cm); reference plane not one of cm->ref_frame_map[]'s unscaled
- * inter references (scaled references, TPL, first pass, intrabc); source plane
- * not the current source frame (TPL/temporal filter/first pass); block
- * geometry inconsistent with (mi_row, mi_col); block not wholly inside the
- * reference frame (phase 2 must decline the same block-edge positions); an
- * incoming mv window that differs from the one the entry was priced with; or
- * an allocation failure.
+ * Declines (each counted and reported at exit; a decline means Tail A only):
+ * no AV2_COMMON to name the frame or its references (ms_params->cm); reference
+ * plane not one of cm->ref_frame_map[]'s unscaled inter references (scaled
+ * references, TPL, first pass, intrabc); source plane not the current source
+ * frame (TPL/temporal filter/first pass); block geometry inconsistent with
+ * (mi_row, mi_col); block not wholly inside the reference frame (phase 2 must
+ * decline the same block-edge positions); an incoming mv window that differs
+ * from the one the entry was priced with; or an allocation failure.
  * ======================================================================== */
+
+#include <time.h>
 
 #define AVM_FIELD_L1_STEP 4
 #define AVM_FIELD_L1_N 17 /* 4-pel grid over [-32, 32]: 17x17 = 289 sites */
@@ -2764,11 +2777,25 @@ static void gpu_queue_check_report(void) {
 #define AVM_FIELD_L3_N 3
 
 #define AVM_FIELD_MAX_FIELDS 512
+#define AVM_FIELD_MAX_CAND 32
+#define AVM_FIELD_DEFAULT_K 8
+
+/* One stored position: pixel-only (the field never sees an mv cost). */
+typedef struct {
+  int mv_row, mv_col;
+  uint32_t sad;
+} avm_field_cand;
+
+/* The K candidates of one block, ascending by SAD with ties in visit order, so
+ * the stored order is the deterministic scan order at lookup. */
+typedef struct {
+  avm_field_cand c[AVM_FIELD_MAX_CAND];
+  int n, k;
+} avm_field_topk;
 
 typedef struct {
   int row, col; /* luma position of the block, relative to the frame */
-  uint32_t sad;
-  int mv_row, mv_col;
+  int first, n; /* slice of the field's candidate array */
   FullMvLimits lim; /* the window the entry was priced with */
   int used;
 } avm_field_entry;
@@ -2782,6 +2809,8 @@ typedef struct avm_field {
   int frame_w, frame_h, bw, bh;
   int cap, n;
   avm_field_entry *tab;
+  int cap_cand, n_cand;
+  avm_field_cand *cand;
 } avm_field;
 
 static pthread_mutex_t g_field_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2814,6 +2843,34 @@ static const char *const avm_field_reason_name[AVM_FIELD_REASONS] = {
 static unsigned long g_field_reason[AVM_FIELD_REASONS];
 static int g_field_report_registered;
 
+/* Dual-basin accounting: Tail A is the baseline diamond, Tail B the diamond
+ * from the field winner. g_field_saved is summed over searches where B won. */
+static unsigned long g_field_b_same, g_field_b_run, g_field_b_chosen;
+static unsigned long long g_field_saved;
+/* CPU time in the two halves of a flag-on search, for the CPU-vs-GPU bar. */
+static double g_field_us_field, g_field_us_tail;
+
+static double avm_field_now_us(void) {
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
+  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+
+/* How many candidates each block stores. A field entry is pixel-only; K only
+ * controls how many of the visited positions survive. AV2_GPU_FIELD_K lets a
+ * sweep run one binary at several K; the shipped default is
+ * AVM_FIELD_DEFAULT_K and phase 2 should use that value. */
+static int avm_field_k(void) {
+  static int k = -1;
+  if (k < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_K");
+    k = (e && *e) ? atoi(e) : AVM_FIELD_DEFAULT_K;
+    if (k < 1) k = 1;
+    if (k > AVM_FIELD_MAX_CAND) k = AVM_FIELD_MAX_CAND;
+  }
+  return k;
+}
+
 static void avm_field_report(void) {
   unsigned long total = 0, declined = 0;
   for (int i = 0; i < AVM_FIELD_REASONS; i++) {
@@ -2821,9 +2878,9 @@ static void avm_field_report(void) {
     if (i != AVM_FIELD_SERVED) declined += g_field_reason[i];
   }
   fprintf(stderr,
-          "avm_gpu: field search: %lu searches, %lu served (%.1f%%), %lu "
+          "avm_gpu: field search: K=%d, %lu searches, %lu served (%.1f%%), %lu "
           "declined (%.1f%%)\n",
-          total, g_field_reason[AVM_FIELD_SERVED],
+          avm_field_k(), total, g_field_reason[AVM_FIELD_SERVED],
           total ? 100.0 * (double)g_field_reason[AVM_FIELD_SERVED] / (double)total
                 : 0.0,
           declined, total ? 100.0 * (double)declined / (double)total : 0.0);
@@ -2832,6 +2889,18 @@ static void avm_field_report(void) {
       fprintf(stderr, "avm_gpu: field search:   declined %lu: %s\n",
               g_field_reason[i], avm_field_reason_name[i]);
   }
+  fprintf(stderr,
+          "avm_gpu: field dual: %lu same start, %lu Tail B run, %lu Tail B "
+          "chosen, RD saved %llu (%.3f per served search, %.2f per choice)\n",
+          g_field_b_same, g_field_b_run, g_field_b_chosen, g_field_saved,
+          g_field_reason[AVM_FIELD_SERVED]
+              ? (double)g_field_saved / (double)g_field_reason[AVM_FIELD_SERVED]
+              : 0.0,
+          g_field_b_chosen ? (double)g_field_saved / (double)g_field_b_chosen
+                           : 0.0);
+  fprintf(stderr,
+          "avm_gpu: field cpu: field lookup+fill %.1f ms, both tails %.1f ms\n",
+          g_field_us_field / 1e3, g_field_us_tail / 1e3);
 }
 
 static int avm_field_on(void) {
@@ -2878,15 +2947,42 @@ static unsigned int avm_field_sad(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   return s0 + s1 + s2 + s3;
 }
 
+/* Keep the K smallest SADs seen, first visit winning ties. The list stays
+ * ascending by SAD with equal SADs in visit order, so lookup can scan it
+ * directly. A duplicate position is ignored: it was already visited. */
+static void avm_field_topk_add(avm_field_topk *t, int mv_row, int mv_col,
+                               unsigned int sad) {
+  for (int i = 0; i < t->n; i++) {
+    if (t->c[i].mv_row == mv_row && t->c[i].mv_col == mv_col) return;
+  }
+  int pos;
+  if (t->n < t->k) {
+    pos = t->n;
+    t->n++;
+  } else {
+    if (!(sad < t->c[t->n - 1].sad)) return;
+    pos = t->n - 1;
+  }
+  int j = 0;
+  while (j < pos && !(t->c[j].sad > sad)) j++;
+  for (int m = pos; m > j; m--) t->c[m] = t->c[m - 1];
+  t->c[j].mv_row = mv_row;
+  t->c[j].mv_col = mv_col;
+  t->c[j].sad = sad;
+}
+
 /* One level, mirroring mf_level(): an n x n grid of step-`step` candidates
  * centred on the current best (bd_row, bd_col), row-major, strict '<', skipped
- * when outside the mv window or when the reference block leaves the frame. */
+ * when outside the mv window or when the reference block leaves the frame.
+ * Every legal site is also offered to the top-K list, so the candidates are
+ * chosen over the union of everything the hierarchy visits. */
 static void avm_field_level(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                             const uint16_t *src, int src_stride,
                             const uint16_t *ref_plane, int ref_stride, int row,
                             int col, int w, int h, int frame_h, int frame_w,
                             const FullMvLimits *lim, int step, int n,
-                            unsigned int *best, int *bd_row, int *bd_col) {
+                            unsigned int *best, int *bd_row, int *bd_col,
+                            avm_field_topk *topk) {
   const int base_r = *bd_row, base_c = *bd_col;
   const int n2 = n * n;
   for (int i = 0; i < n2; i++) {
@@ -2902,6 +2998,7 @@ static void avm_field_level(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
     const unsigned int s =
         avm_field_sad(ms_params, src, src_stride,
                       ref_plane + (size_t)rr * ref_stride + cc, ref_stride);
+    avm_field_topk_add(topk, dy, dx, s);
     if (s < *best) {
       *best = s;
       *bd_row = dy;
@@ -2927,6 +3024,18 @@ static avm_field_entry *avm_field_slot(avm_field *f, int row, int col) {
   return NULL;
 }
 
+static int avm_field_reserve_cand(avm_field *f, int need) {
+  if (f->n_cand + need <= f->cap_cand) return 1;
+  int cap = f->cap_cand ? f->cap_cand : 256;
+  while (cap < f->n_cand + need) cap *= 2;
+  avm_field_cand *const p =
+      (avm_field_cand *)realloc(f->cand, (size_t)cap * sizeof(*p));
+  if (!p) return 0;
+  f->cand = p;
+  f->cap_cand = cap;
+  return 1;
+}
+
 static int avm_field_grow(avm_field *f) {
   const int new_cap = f->cap ? f->cap * 2 : 256;
   avm_field_entry *const nt =
@@ -2945,33 +3054,29 @@ static int avm_field_grow(avm_field *f) {
   return 1;
 }
 
-/* Price one block: the 4/2/1 hierarchy above. Returns 0 when no candidate is
- * legal (the field declines that search rather than inventing an answer). */
+/* Price one block: the 4/2/1 hierarchy above. The result is the K best SADs
+ * over all visited sites, not just the hierarchy winner. Returns 0 when no
+ * candidate is legal (the field declines that search rather than inventing an
+ * answer). Pixel-only: no mv cost is involved here. */
 static int avm_field_compute(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                              const avm_field *f, int row, int col,
-                             const FullMvLimits *lim, avm_field_entry *e) {
+                             const FullMvLimits *lim, avm_field_topk *topk) {
   const uint16_t *const src =
       f->src_plane + (size_t)row * f->src_stride + col;
   unsigned int best = UINT_MAX;
   int dy = 0, dx = 0;
+  topk->n = 0;
+  topk->k = avm_field_k();
   avm_field_level(ms_params, src, f->src_stride, f->ref_plane, f->ref_stride,
                   row, col, f->bw, f->bh, f->frame_h, f->frame_w, lim,
-                  AVM_FIELD_L1_STEP, AVM_FIELD_L1_N, &best, &dy, &dx);
+                  AVM_FIELD_L1_STEP, AVM_FIELD_L1_N, &best, &dy, &dx, topk);
   avm_field_level(ms_params, src, f->src_stride, f->ref_plane, f->ref_stride,
                   row, col, f->bw, f->bh, f->frame_h, f->frame_w, lim,
-                  AVM_FIELD_L2_STEP, AVM_FIELD_L2_N, &best, &dy, &dx);
+                  AVM_FIELD_L2_STEP, AVM_FIELD_L2_N, &best, &dy, &dx, topk);
   avm_field_level(ms_params, src, f->src_stride, f->ref_plane, f->ref_stride,
                   row, col, f->bw, f->bh, f->frame_h, f->frame_w, lim,
-                  AVM_FIELD_L3_STEP, AVM_FIELD_L3_N, &best, &dy, &dx);
-  if (best == UINT_MAX) return 0;
-  e->row = row;
-  e->col = col;
-  e->sad = best;
-  e->mv_row = dy;
-  e->mv_col = dx;
-  e->lim = *lim;
-  e->used = 1;
-  return 1;
+                  AVM_FIELD_L3_STEP, AVM_FIELD_L3_N, &best, &dy, &dx, topk);
+  return best != UINT_MAX && topk->n > 0;
 }
 
 static avm_field *avm_field_find(unsigned int frame_number, BLOCK_SIZE bsize,
@@ -3006,6 +3111,7 @@ static void avm_field_evict_one(void) {
   avm_field *const f = *pp;
   *pp = NULL;
   free(f->tab);
+  free(f->cand);
   free(f);
   g_field_nfields--;
 }
@@ -3038,10 +3144,11 @@ static avm_field *avm_field_create(unsigned int frame_number, BLOCK_SIZE bsize,
   return f;
 }
 
-/* The lookup. Returns 1 and fills *best_mv / *cost when the field serves the
- * request, 0 when it declines (the caller then runs the diamond). */
+/* The lookup. Returns 1 and fills *field_mv (the field's RD-ranked position,
+ * the start of Tail B) when the field serves the request, 0 when it declines
+ * (the caller then runs Tail A only). */
 static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
-                            FULLPEL_MV *best_mv, int *cost) {
+                            const FULLPEL_MV start_mv, FULLPEL_MV *field_mv) {
   const AV2_COMMON *const cm = ms_params->cm;
   const MACROBLOCKD *const xd = ms_params->xd;
   const struct buf_2d *const src = ms_params->ms_buffers.src;
@@ -3077,7 +3184,7 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
 
   /* Only the frame being encoded is in the field. TPL and temporal-filter
    * callers point src.buf at their own buffers without setting cur_buf to
-   * match; they fall through to the diamond. */
+   * match; they fall through to Tail A. */
   if (!xd->cur_buf || src_origin != xd->cur_buf->buffers[0])
     FIELD_DECLINE(AVM_FIELD_DECLINE_SRC_NOT_CURRENT);
 
@@ -3127,13 +3234,16 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
       FIELD_DECLINE(AVM_FIELD_DECLINE_WINDOW);
     }
   } else {
-    avm_field_entry ne;
-    memset(&ne, 0, sizeof(ne));
-    if (!avm_field_compute(ms_params, f, row, col, lim, &ne)) {
+    avm_field_topk topk;
+    if (!avm_field_compute(ms_params, f, row, col, lim, &topk)) {
       pthread_mutex_unlock(&g_field_lock);
       FIELD_DECLINE(AVM_FIELD_DECLINE_NO_SITE);
     }
     if ((f->n + 1) * 2 >= f->cap && !avm_field_grow(f)) {
+      pthread_mutex_unlock(&g_field_lock);
+      FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
+    }
+    if (!avm_field_reserve_cand(f, topk.n)) {
       pthread_mutex_unlock(&g_field_lock);
       FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
     }
@@ -3142,24 +3252,52 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
       pthread_mutex_unlock(&g_field_lock);
       FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
     }
-    *e = ne;
+    e->row = row;
+    e->col = col;
+    e->lim = *lim;
+    e->first = f->n_cand;
+    e->n = topk.n;
+    e->used = 1;
+    memcpy(f->cand + f->n_cand, topk.c, (size_t)topk.n * sizeof(*topk.c));
+    f->n_cand += topk.n;
     f->n++;
   }
 
-  best_mv->row = e->mv_row;
-  best_mv->col = e->mv_col;
-  *cost = (int)(e->sad + mvsad_err_cost(*best_mv, &ms_params->mv_cost_params));
+  /* Rank by RD cost, not raw SAD: the clamped start mv first, then the K
+   * stored candidates in their SAD-ascending order. Strict '<' keeps the
+   * earlier position on ties. The field itself stays pixel-only; the mv cost is
+   * the request's, applied here. */
+  FULLPEL_MV start = start_mv;
+  clamp_fullmv(&start, &ms_params->mv_limits);
+  FULLPEL_MV best = start;
+  int best_cost =
+      (int)(avm_field_sad(ms_params, src->buf, src->stride,
+                          get_buf_from_fullmv(ref, &start), ref->stride) +
+            mvsad_err_cost(best, &ms_params->mv_cost_params));
+  for (int i = 0; i < e->n; i++) {
+    const avm_field_cand *const c = &f->cand[e->first + i];
+    const FULLPEL_MV mv = { c->mv_row, c->mv_col };
+    const int mv_cost =
+        (int)(c->sad + mvsad_err_cost(mv, &ms_params->mv_cost_params));
+    if (mv_cost < best_cost) {
+      best = mv;
+      best_cost = mv_cost;
+    }
+  }
+  *field_mv = best;
   pthread_mutex_unlock(&g_field_lock);
   g_field_reason[AVM_FIELD_SERVED]++;
   return 1;
 #undef FIELD_DECLINE
 }
 
-static int diamond_search_sad_impl(FULLPEL_MV start_mv,
-                                   const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
-                                   const int search_step, int *num00,
-                                   FULLPEL_MV *best_mv,
-                                   FULLPEL_MV *second_best_mv) {
+/* One unchanged diamond ladder ("tail") from `start_mv`: the body of the
+ * original diamond_search_sad_impl(), with the AV2_GPU_FIELD_SEARCH seam moved
+ * out to the dual-basin wrapper below. */
+static int diamond_tail(FULLPEL_MV start_mv,
+                        const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                        const int search_step, int *num00, FULLPEL_MV *best_mv,
+                        FULLPEL_MV *second_best_mv) {
   const struct buf_2d *const src = ms_params->ms_buffers.src;
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
 
@@ -3180,20 +3318,6 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
   assert(is_this_mv_precision_compliant(
       get_mv_from_fullmv(&start_mv),
       ms_params->mv_cost_params.pb_mv_precision));
-
-  /* AV2_GPU_FIELD_SEARCH=1: a per-frame deterministic integer-pel field answers
-   * the search by lookup and the diamond never runs. Off by default; when off
-   * nothing below changes. */
-  if (avm_field_on()) {
-    FULLPEL_MV field_mv;
-    int field_cost = 0;
-    if (avm_field_search(ms_params, &field_mv, &field_cost)) {
-      *best_mv = field_mv;
-      if (second_best_mv) *second_best_mv = *best_mv;
-      *num00 = 0;
-      return field_cost;
-    }
-  }
 
 #if defined(AVM_GPU_HOOKS)
   gpu_sb_add(src->buf);
@@ -3836,6 +3960,73 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
     }
   }
   return bestsad;
+}
+
+/* AV2_GPU_FIELD_SEARCH=1: dual-basin wrapper.
+ *
+ * Tail A is the unchanged diamond_tail() from the caller's start mv - exactly
+ * today's search. Tail B, when the field serves and its RD-ranked winner
+ * differs from the clamped start, runs the same diamond_tail() from that
+ * winner. The lower total (SAD + mv cost) wins; on ties Tail A is kept, so the
+ * baseline result is never lost. The chosen tail's num00 / best_mv /
+ * second_best_mv are copied out unchanged. */
+static int diamond_search_sad_impl(FULLPEL_MV start_mv,
+                                   const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                                   const int search_step, int *num00,
+                                   FULLPEL_MV *best_mv,
+                                   FULLPEL_MV *second_best_mv) {
+  if (!avm_field_on())
+    return diamond_tail(start_mv, ms_params, search_step, num00, best_mv,
+                        second_best_mv);
+
+  const FULLPEL_MV never = { 0x7fffffff, 0x7fffffff };
+
+  const double t_field0 = avm_field_now_us();
+  FULLPEL_MV field_mv;
+  const int served = avm_field_search(ms_params, start_mv, &field_mv);
+  g_field_us_field += avm_field_now_us() - t_field0;
+
+  /* Tail A: the baseline search, always. */
+  int num_a = 0;
+  FULLPEL_MV best_a, second_a = never;
+  const double t_a0 = avm_field_now_us();
+  const int cost_a =
+      diamond_tail(start_mv, ms_params, search_step, &num_a, &best_a, &second_a);
+  g_field_us_tail += avm_field_now_us() - t_a0;
+
+  FULLPEL_MV start_a = start_mv;
+  clamp_fullmv(&start_a, &ms_params->mv_limits);
+
+  int use_b = 0;
+  int cost_b = 0, num_b = 0;
+  FULLPEL_MV best_b, second_b = never;
+  if (served && (field_mv.row != start_a.row || field_mv.col != start_a.col)) {
+    g_field_b_run++;
+    const double t_b0 = avm_field_now_us();
+    cost_b = diamond_tail(field_mv, ms_params, search_step, &num_b, &best_b,
+                          &second_b);
+    g_field_us_tail += avm_field_now_us() - t_b0;
+    use_b = cost_b < cost_a; /* ties keep Tail A */
+    if (use_b) {
+      g_field_b_chosen++;
+      g_field_saved += (unsigned long long)(cost_a - cost_b);
+    }
+  } else if (served) {
+    g_field_b_same++;
+  }
+
+  if (use_b) {
+    *num00 = num_b;
+    *best_mv = best_b;
+    if (second_best_mv && second_b.row != never.row)
+      *second_best_mv = second_b;
+    return cost_b;
+  }
+  *num00 = num_a;
+  *best_mv = best_a;
+  if (second_best_mv && second_a.row != never.row)
+    *second_best_mv = second_a;
+  return cost_a;
 }
 
 #if defined(AVM_GPU_HOOKS)

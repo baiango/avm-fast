@@ -2852,6 +2852,10 @@ static int g_field_report_registered;
 static unsigned long g_field_b_same, g_field_b_run, g_field_b_chosen;
 static unsigned long g_field_batch_n;
 static unsigned long long g_field_saved;
+/* Phase 3a row-batch predictor: how often the row-above mv was used and the
+ * row width it makes independent, in units of searches. */
+static unsigned long g_rowb_used, g_rowb_fallback, g_rowb_batch_sum;
+static unsigned long g_rowb_big;
 /* CPU time in the two halves of a flag-on search, for the CPU-vs-GPU bar. */
 static double g_field_us_field, g_field_us_tail;
 /* Field fills (phase 1g): GPU dispatches vs lazy CPU fills, their time, and the
@@ -2940,6 +2944,17 @@ static void avm_field_report(void) {
                            : 0.0);
   fprintf(stderr, "avm_gpu: field batch: %lu dual searches ran batched\n",
           g_field_batch_n);
+  if (g_rowb_used || g_rowb_fallback)
+    fprintf(stderr,
+            "avm_gpu: field rowb: %lu used, %lu fallback (%.1f%%), mean row "
+            "batch %.2f, %lu used with batch >= 8\n",
+            g_rowb_used, g_rowb_fallback,
+            g_rowb_used + g_rowb_fallback
+                ? 100.0 * (double)g_rowb_fallback /
+                      (double)(g_rowb_used + g_rowb_fallback)
+                : 0.0,
+            g_rowb_used ? (double)g_rowb_batch_sum / (double)g_rowb_used : 0.0,
+            g_rowb_big);
   if (g_field_fill_gpu || g_field_fill_cpu || g_field_check_entries)
     fprintf(stderr,
             "avm_gpu: field fill: gpu %lu fields / %lu dispatches (call %.1f "
@@ -3554,6 +3569,52 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   g_field_reason[AVM_FIELD_SERVED]++;
   return 1;
 #undef FIELD_DECLINE
+}
+
+/* AV2_GPU_FIELD_ROWB=1: predictor and mv-cost reference from the block
+ * directly above (same column, previous block row inside the 128x128
+ * superblock), instead of the coded neighbour predictor. That makes every
+ * search in one block row independent of the others in that row, so the row's
+ * 128/bw searches can be handed to avm_tail_batch() together. The mv-cost term
+ * must reference the SAME mv as the search, otherwise mvsad_err_cost() would
+ * price the difference from one predictor while the search starts at another;
+ * both start_mv and full_ref_mv are therefore set to the row-above mv. If the
+ * above block is missing, uncoded, or does not use the current reference, the
+ * normal coded predictor is kept (fallback). */
+static int avm_field_rowb_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_ROWB");
+    on = (e && !strcmp(e, "1"));
+  }
+  return on;
+}
+
+static int avm_field_rowb_mv(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                             FULLPEL_MV *out) {
+  const MACROBLOCKD *const xd = ms_params->xd;
+  const AV2_COMMON *const cm = ms_params->cm;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  if (!cm || !ref || !ref->buf || !xd || !xd->mi || !xd->mi[0] ||
+      xd->mi_stride <= 0)
+    return 0;
+  /* Identify the reference by its plane, not by mbmi->ref_frame: during the
+   * RD loop the current mbmi's reference field is not necessarily populated. */
+  const uint16_t *const ref_origin =
+      ref->buf - (size_t)(xd->mi_row * MI_SIZE) * ref->stride -
+      xd->mi_col * MI_SIZE;
+  /* Only the row above inside the same 128x128 superblock (32 mi rows). */
+  if ((xd->mi_row & 31) < 1) return 0;
+  const MB_MODE_INFO *const above = xd->mi[-xd->mi_stride];
+  if (!above) return 0;
+  for (int i = 0; i < 2; i++) {
+    const RefCntBuffer *const rb = get_ref_frame_buf(cm, above->ref_frame[i]);
+    if (rb && rb->buf.buffers[0] == ref_origin) {
+      *out = get_fullmv_from_mv(&above->mv[i].as_mv);
+      return 1;
+    }
+  }
+  return 0;
 }
 
 /* One unchanged diamond ladder ("tail") from `start_mv`: the body of the
@@ -4411,12 +4472,43 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
     return diamond_tail(start_mv, ms_params, search_step, num00, best_mv,
                         second_best_mv);
 
+  /* AV2_GPU_FIELD_ROWB=1: use the row-above block's mv as both the search
+   * start and the mv-cost reference, so a whole block row shares a fixed
+   * predictor and can be batched. Falls back to the caller's predictor. */
+  FULLPEL_MOTION_SEARCH_PARAMS rowb_params;
+  int rowb_ok = 0;
+  const int rowb_bw = block_size_wide[ms_params->bsize];
+  const unsigned rowb_batch = rowb_bw > 0 ? (unsigned)(128 / rowb_bw) : 1u;
+  /* Only use the row predictor where the row actually meets the 8-search
+   * break-even; larger blocks keep the normal predictor (and are not batched). */
+  if (avm_field_rowb_on() && rowb_batch >= 8) {
+    FULLPEL_MV rowb_mv;
+    if (avm_field_rowb_mv(ms_params, &rowb_mv)) {
+      rowb_params = *ms_params;
+      rowb_params.mv_cost_params.full_ref_mv = rowb_mv;
+      ms_params = &rowb_params;
+      start_mv = rowb_mv;
+      rowb_ok = 1;
+    }
+  }
+
   const FULLPEL_MV never = { 0x7fffffff, 0x7fffffff };
 
   const double t_field0 = avm_field_now_us();
   FULLPEL_MV field_mv;
   const int served = avm_field_search(ms_params, start_mv, &field_mv);
   g_field_us_field += avm_field_now_us() - t_field0;
+  if (served && avm_field_rowb_on()) {
+    const int bw = block_size_wide[ms_params->bsize];
+    const unsigned batch = bw > 0 ? (unsigned)(128 / bw) : 1u;
+    if (rowb_ok) {
+      g_rowb_used++;
+      g_rowb_batch_sum += batch ? batch : 1u;
+      if (batch >= 8) g_rowb_big++;
+    } else {
+      g_rowb_fallback++;
+    }
+  }
 
   FULLPEL_MV start_a = start_mv;
   clamp_fullmv(&start_a, &ms_params->mv_limits);

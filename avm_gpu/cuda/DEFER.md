@@ -70,6 +70,18 @@ because the compound step runs `av2_refining_search_8p_c()`, which never enters
 `diamond_search_sad()`. So the declines were protecting the encode, and the
 margin stays at 32.
 
+## Measured floor: the CPU search is 1.56 s, one dispatch is 46 us
+
+`AV2_GPU_QUEUE_PROF=1` (10 frames, cpu-used 8): the CPU full-pel search costs
+386,718 calls / 1,561.1 ms / 4.04 us per call. The queue prices the same
+population in 73,486 dispatches at 46.0 us of wait each (3.38 s) plus 19.9 us of
+host work (1.46 s) plus ~0.43 s of caller-side key work: ~4.9 s. Zero host work
+and the gate's 25 us round trip would still be 1.84 s > 1.56 s. Break-even needs
+<= 21 us per dispatch or <= 34,000 dispatches (>= 2.2 unique searches each), and
+the largest batch measured anywhere in this encoder is 2.86 unique searches
+(first pass; TPL's 7 are already memo hits). The completion wait also does not
+depend on the polling: a driver fence instead of the spin measures identically.
+
 ## Design
 
 1. **Flag** `AV2_GPU_QUEUE_DEFER_SB=1`, default off. The default path must stay

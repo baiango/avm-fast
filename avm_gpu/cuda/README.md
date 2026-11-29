@@ -575,17 +575,53 @@ kernel at width 1024         36 ns/search
 
 The kernel is ~1500x cheaper per search than the CPU at the batch the queue
 would need, but the encoder asks for **one full-pel search at a time**, so each
-pays a full round trip: 73,486 x 56 us ~ 4.1 s, plus ~1.3 s of host and memo
-work, against an 18.5 s CPU encode. Pooling a block's reference frames (2-3 per
-block on this clip) divides the dispatch count by 2-3 and saves 2.3-3.0 s,
-leaving ~22-23 s - still behind the CPU. Closing the remaining ~3.5 s needs the
-encoder to present searches in flight across blocks, i.e. deferral and rollback
-of the RD decisions that decide them. That is an `av2_pick_inter_mode` redesign,
-not a change to this seam, and it is out of scope for the CUDA port.
+pays a full round trip: 73,486 x 46 us ~ 3.4 s of wait plus ~1.5 s of host work,
+against an 18.5 s CPU encode. Pooling a block's reference planes was measured
+rather than projected: it covers 1.7% of searches and saves 35 of 73,540
+dispatches (below), because `pre[0]/pre[1]` is the only pair the tree
+materialises. Closing the gap needs the encoder to present searches in flight
+across blocks, i.e. deferral and rollback of the RD decisions that decide them,
+and the next section shows that even that would not be enough here.
 
 So M2 is closed as measured: a bit-exact GPU search queue that is correct, gated
 and documented, and whose speed result is refuted by the dispatch granularity of
 the encoder it is attached to.
+
+### The bound: what the queue has to beat, measured on both sides
+
+`AV2_GPU_QUEUE_PROF=1` times the CPU search itself (queue off) and splits the
+queue's caller-side work; `AV2_GPU_QUEUE_STATS=1` splits the dispatch. 10 frames,
+640x360, cpu-used 8:
+
+```
+CPU search, queue off      386,718 calls, 1,561.1 ms total, 4.04 us/call
+queue+memo on              253,281 lookups, 179,839 memo hits (71.0%),
+                           73,486 dispatches, per dispatch:
+  wait (completion)          46.0 us   3,380.9 ms
+  stage + h2d upload         11.8 us     868.1 ms
+  resident-plane upkeep       4.4 us     325.0 ms
+  launch API                  3.6 us     266.9 ms
+  answers out                 0.04 us      2.9 ms
+  caller side (dense copy, memo key incl. content signature, lookup)
+                              1.6 us per lookup, ~431 ms over 253,281
+queue overhead in total     ~4.9 s
+```
+
+So the whole of the CPU full-pel search costs **1.56 s**, and the queue spends
+**4.9 s** to price the same 386,718 searches, of which 3.38 s is the wait: the
+completion wait alone is 2.2x the entire CPU cost it replaces. That is a round
+trip, not the polling - replacing the spin with a driver fence measures the same
+(1,451 ms both, 4 frames), and the kernel itself is 36-50 ns/search.
+
+Cutting the host side cannot close this. With **zero** caller and host work and
+the gate's best measured round trip (25 us at width 1024), the queue would still
+spend 73,486 x 25 us = **1.84 s against 1.56 s of CPU**: break-even needs
+<= 21 us per dispatch, or <= ~34,000 dispatches, i.e. >= 2.2 *unique* searches per
+dispatch. The batches the encoder actually offers are 2 (compound `pre[0]/pre[1]`,
+1.7% of searches), 2.86 (first pass) and 7 (TPL, whose searches the memo has
+already answered - the TPL block batch measured dispatch-neutral). Every one of
+those was implemented and measured; none reaches 2.2 on the searches that are
+actually misses.
 
 ### Reference-frame pooling: measured, and why it cannot carry M2
 
@@ -645,6 +681,8 @@ M2 queue (its own trajectory, never the default): `AV2_GPU_QUEUE=1` turns the
 full-pel search into the batched ladder, `AV2_GPU_QUEUE_CPU=1` runs that ladder
 on the CPU instead (the bit-exact A/B), `AV2_GPU_QPREF=0` turns the tile
 speculation off, and `AV2_GPU_QUEUE_STATS=1` prints the dispatch, upload and
-prefill counters at exit. `AV2_GPU_QUEUE_DEFER_SB=1` adds a two-plane prefetch
-at the one site that has both reference planes materialised; it is exact and
-measured inert (DEFER.md, "First step, measured").
+prefill counters at exit. `AV2_GPU_QUEUE_PROF=1` splits a priced search's host
+time (geometry, dense copy, memo key, lookup, hook) and, on a run with the queue
+off, times the CPU search it replaces. `AV2_GPU_QUEUE_DEFER_SB=1` adds a
+two-plane prefetch at the one site that has both reference planes materialised;
+it is exact and measured inert (DEFER.md, "First step, measured").

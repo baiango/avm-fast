@@ -1941,6 +1941,47 @@ static void gpu_batch_sb_add(const MACROBLOCKD *xd) {
   g_batch_cur++;
 }
 
+/* AV2_GPU_QUEUE_PROF=1: where a priced search's host time goes. The dispatch's
+ * own wait is measured in the hook (AV2_GPU_QUEUE_STATS=1); this splits the
+ * caller side into geometry, the dense source copy, the memo key (content
+ * signature), the memo lookup and the hook call. */
+#include <time.h>
+static double gpu_prof_now(void) {
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
+  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+static struct {
+  double geom, dense, key, memo, hook;
+  unsigned long n;
+  /* The CPU search's own time in a run where the queue is off: the cost the
+   * queue has to beat. */
+  double cpu;
+  unsigned long cpu_n;
+} g_prof;
+static void gpu_prof_report(void) {
+  if (g_prof.cpu_n)
+    fprintf(stderr,
+            "avm_gpu: cpu search: %lu calls, %.1f ms total, %.2f us/call\n",
+            g_prof.cpu_n, g_prof.cpu / 1000.0,
+            g_prof.cpu / (double)g_prof.cpu_n);
+  if (!g_prof.n) return;
+  fprintf(stderr,
+          "avm_gpu: queue prof: %lu searches; per search geom %.2f us, dense "
+          "%.2f us, key %.2f us, memo %.2f us, hook %.2f us\n",
+          g_prof.n, g_prof.geom / g_prof.n, g_prof.dense / g_prof.n,
+          g_prof.key / g_prof.n, g_prof.memo / g_prof.n,
+          g_prof.hook / g_prof.n);
+}
+static int gpu_prof_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_GPU_QUEUE_PROF") != NULL;
+    if (on) atexit(gpu_prof_report);
+  }
+  return on;
+}
+
 static int gpu_queue_on(void) {
   static int on = -1;
   if (on < 0) {
@@ -2641,10 +2682,11 @@ static void gpu_queue_check_report(void) {
           g_qchk_calls, g_qchk_bad);
 }
 
-static int diamond_search_sad(FULLPEL_MV start_mv,
-                              const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
-                              const int search_step, int *num00,
-                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+static int diamond_search_sad_impl(FULLPEL_MV start_mv,
+                                   const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                                   const int search_step, int *num00,
+                                   FULLPEL_MV *best_mv,
+                                   FULLPEL_MV *second_best_mv) {
   const struct buf_2d *const src = ms_params->ms_buffers.src;
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
 
@@ -2733,10 +2775,20 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
     const int steps = tot_steps;
     int sites[32 * 2 * AVM_GPU_Q_STEP_MAX];
     int ran = 0;
+    const int prof = gpu_prof_on();
+    double pt = prof ? gpu_prof_now() : 0.0;
     if (steps > 0 && steps <= 32 && gpu_queue_geometry(ms_params, &g) &&
         gpu_queue_fill_sites(cfg, steps, prec_multiplier, sites)) {
+      if (prof) {
+        g_prof.geom += gpu_prof_now() - pt;
+        pt = gpu_prof_now();
+      }
       const int bw = g.bw, bh = g.bh;
       const uint16_t *dense = gpu_queue_dense(src, bw, bh);
+      if (prof) {
+        g_prof.dense += gpu_prof_now() - pt;
+        pt = gpu_prof_now();
+      }
       if (dense) {
         const int searches[6] = { g.row0 + best_mv->row,
                                   g.col0 + best_mv->col,
@@ -2753,6 +2805,10 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         if (memo_on) {
           gpu_qmemo_key(&key, ms_params, &g, g.span, g.row0, g.col0, sites,
                         steps, ref_stride, *best_mv, dense);
+          if (prof) {
+            g_prof.key += gpu_prof_now() - pt;
+            pt = gpu_prof_now();
+          }
           slot = &g_qmemo[gpu_qmemo_hash(&key) & (GPU_QMEMO_N - 1)];
           pthread_mutex_lock(&g_qmemo_lock);
           memo_hit = slot->valid &&
@@ -2767,6 +2823,11 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
             g_qmemo_miss++;
           }
           pthread_mutex_unlock(&g_qmemo_lock);
+        }
+        if (prof) {
+          g_prof.memo += gpu_prof_now() - pt;
+          pt = gpu_prof_now();
+          g_prof.n++;
         }
         /* AV2_GPU_QUEUE_DEFER: price xd->plane[0].pre[1] - the only second
          * per-block reference plane this tree exposes - in the same dispatch
@@ -2828,6 +2889,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
             pthread_mutex_unlock(&g_qmemo_lock);
           }
         }
+        if (prof) g_prof.hook += gpu_prof_now() - pt;
         best_mv->row = (MV_COMP_DATA_TYPE)(res.best_row - g.row0);
         best_mv->col = (MV_COMP_DATA_TYPE)(res.best_col - g.col0);
         if (res.improved && second_best_mv) {
@@ -3288,6 +3350,26 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   }
   return bestsad;
 }
+
+#if defined(AVM_GPU_HOOKS)
+/* AV2_GPU_QUEUE_PROF: the CPU search's own cost, which is what the queue has to
+ * beat. Only timed in a run where the queue is off, so the number is not
+ * inflated by the queue path it is being compared with. */
+static int diamond_search_sad(FULLPEL_MV start_mv,
+                              const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                              const int search_step, int *num00,
+                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+  if (!gpu_prof_on() || gpu_queue_on())
+    return diamond_search_sad_impl(start_mv, ms_params, search_step, num00,
+                                   best_mv, second_best_mv);
+  const double t0 = gpu_prof_now();
+  const int rc = diamond_search_sad_impl(start_mv, ms_params, search_step,
+                                        num00, best_mv, second_best_mv);
+  g_prof.cpu += gpu_prof_now() - t0;
+  g_prof.cpu_n++;
+  return rc;
+}
+#endif
 
 /* do_refine: If last step (1-away) of n-step search doesn't pick the center
               point as the best match, we will do a final 1-away diamond

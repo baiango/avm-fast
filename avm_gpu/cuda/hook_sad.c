@@ -641,6 +641,10 @@ static struct {
   unsigned long calls, priced, declined, searches, uploads, up_grow, up_fp,
       spans, arena_up, sites_up, joint_up;
   double wait_us;
+  /* Where a dispatch's host time goes (AV2_GPU_QUEUE_STATS=1): resident-plane
+   * maintenance, arena staging + upload, kernel submission, the completion
+   * spin, and copying the answers out. */
+  double plane_us, stage_us, launch_us, out_us;
 } g_qstat;
 static int g_qstat_on = -1;
 
@@ -676,6 +680,16 @@ static void queue_report(void) {
           g_qstat.up_fp, g_qstat.arena_up, g_qstat.sites_up, g_qstat.joint_up,
           g_qstat.wait_us / 1000.0,
           g_qstat.priced ? g_qstat.wait_us / (double)g_qstat.priced : 0.0);
+  fprintf(stderr,
+          "avm_gpu: queue host: plane %.1f ms, stage %.1f ms, launch %.1f ms, "
+          "wait %.1f ms, out %.1f ms (%.1f us/dispatch total non-wait)\n",
+          g_qstat.plane_us / 1000.0, g_qstat.stage_us / 1000.0,
+          g_qstat.launch_us / 1000.0, g_qstat.wait_us / 1000.0,
+          g_qstat.out_us / 1000.0,
+          g_qstat.priced ? (g_qstat.plane_us + g_qstat.stage_us +
+                            g_qstat.launch_us + g_qstat.out_us) /
+                               (double)g_qstat.priced
+                         : 0.0);
   if (!g_qstat.declined) return;
   fprintf(stderr, "avm_gpu: queue declines:");
   for (int i = 0; i < QDECL_N; i++)
@@ -761,6 +775,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     if (s[2] + bh > rows_needed) rows_needed = s[2] + bh;
   }
   if (!queue_ready(err)) return queue_decline(QDECL_READY);
+  const double seg_t0 = g_qstat_on ? now_us() : 0.0;
 
   /* Resident reference planes. One slot per (plane pointer, stride) so that a
    * block's searches across reference frames can share a dispatch. A slot is
@@ -824,6 +839,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   const size_t nst_off = ref8_off + ref8_bytes;
   const size_t nst_bytes = sizeof(int) * (size_t)n;
   const size_t arena_bytes = nst_off + nst_bytes;
+  if (g_qstat_on) g_qstat.plane_us += now_us() - seg_t0;
+  const double seg_t1 = g_qstat_on ? now_us() : 0.0;
   unsigned char *stage = avm_gpu_cuda_stage(g_q.ctx, arena_bytes, err);
   if (!stage) return queue_decline(QDECL_STAGE);
   {
@@ -857,6 +874,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   if (avm_gpu_cuda_upload(g_q.ctx, stage, arena_bytes, &g_q.arena, err) != 0)
     return queue_decline(QDECL_UPLOAD);
   g_qstat.arena_up++;
+  if (g_qstat_on) g_qstat.stage_us += now_us() - seg_t1;
+  const double seg_t2 = g_qstat_on ? now_us() : 0.0;
 
   /* Results: QUEUE_OUT ints per search in host-mapped memory, then the sequence
    * word the device publishes. Grow only. */
@@ -941,6 +960,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
                              err) != 0)
     return queue_decline(QDECL_LAUNCH);
 
+  if (g_qstat_on) g_qstat.launch_us += now_us() - seg_t2;
   const double wait_t0 = g_qstat_on ? now_us() : 0.0;
   for (unsigned spins = 0;; spins++) {
     if (*done == seq) break;
@@ -956,6 +976,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     }
   }
   if (g_qstat_on) g_qstat.wait_us += now_us() - wait_t0;
+  const double seg_t3 = g_qstat_on ? now_us() : 0.0;
   g_qstat.priced++;
   g_qstat.searches += (unsigned long)n;
 
@@ -970,6 +991,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     results[i].improved = o[5];
     results[i].total = (unsigned int)o[6];
   }
+  if (g_qstat_on) g_qstat.out_us += now_us() - seg_t3;
   return 0;
 }
 

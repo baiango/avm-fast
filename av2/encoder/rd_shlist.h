@@ -26,7 +26,7 @@
  *   AV2_RD_SHLIST=1            enable (unset/0 disables)
  *   AV2_RD_SHLIST_FILE=<path>  output file (default rd_shlist.txt)
  *   AV2_RD_SHLIST_MAX_128=<n>  cap on recorded 128x128 blocks (default 400)
- *   AV2_RD_SHLIST_MAX_64=<n>   cap on recorded 64x64 blocks (default 400)
+ *   AV2_RD_SHLIST_MAX_64=<n>   cap on recorded 64x64 blocks (default 2000)
  */
 
 #ifndef AVM_AV2_ENCODER_RD_SHLIST_H_

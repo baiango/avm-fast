@@ -5218,6 +5218,8 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
   if (ret_val != INT64_MAX) {
     int64_t tmp_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
 
+    avm_rd_shlist_candidate(cpi, x, rd_stats, tmp_rd);
+
     if (is_pb_mv_prec_active && tmp_rd < *best_precision_rd_so_far) {
       *best_precision_so_far = mbmi->pb_mv_precision;
       *best_precision_dx_so_far = precision_dx;
@@ -10075,9 +10077,6 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
         rd_stats_uv.rate = 0;
       }
 
-      const int shlist_trial =
-          avm_rd_shlist_trial(shlist_ctx, cpi, x, &rd_stats, this_rd);
-
       // Did this mode help, i.e., is it the new best mode.
       if (this_rd < search_state.best_rd) {
         if (is_tip_ref_frame(ref_frame) &&
@@ -10088,7 +10087,6 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
         assert(IMPLIES(comp_pred, reference_mode != SINGLE_REFERENCE));
         update_search_state(&search_state, rd_cost, ctx, &rd_stats, &rd_stats_y,
                             &rd_stats_uv, this_mode, x, do_tx_search, cm);
-        avm_rd_shlist_mark_winner(shlist_ctx, shlist_trial);
         if (do_tx_search) search_state.best_skip_rd[0] = skip_rd[0];
         search_state.best_skip_rd[1] = skip_rd[1];
       }

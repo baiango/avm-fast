@@ -151,6 +151,7 @@ def analyse(blocks, kind):
         rec = {
             "bsize": b["bsize"],
             "class": "compound" if win["is_comp"] else "single",
+            "n": len(ts),
             "rank": rank,
             "win_rd": win["rdcost"],
             "win_rate": win["rate"],
@@ -170,10 +171,6 @@ def analyse(blocks, kind):
             rec["miss_%d" % K] = rank > K
         rows.append(rec)
     return rows
-
-
-def fmt_pct(a, b):
-    return "%.1f%%" % (100.0 * a / b) if b else "-"
 
 
 def report(blocks):
@@ -196,46 +193,87 @@ def report(blocks):
         if not rows:
             continue
         print("\n== %s ==" % label)
+        print("-- containment, all blocks with >=2 inter trials")
         print(
-            "%-16s %5s %7s %7s %7s %7s %7s %10s %10s"
-            % ("group", "N", "K=1", "K=2", "K=4", "K=8", "K=16",
-               "loss@1(rd)", "loss@1(rate)")
+            "%-16s %5s %7s %7s %7s %7s %7s"
+            % ("group", "N", "K=1", "K=2", "K=4", "K=8", "K=16")
         )
         for name, pred in groups:
             g = [r for r in rows if pred(r)]
             if not g:
                 continue
             cont = [sum(1 for r in g if not r["miss_%d" % K]) / len(g) for K in K_LIST]
-            loss_rd = sum(r["loss_rd_1"] for r in g)
-            loss_rate = sum(r["loss_rate_1"] for r in g)
             print(
-                "%-16s %5d %6.1f%% %6.1f%% %6.1f%% %6.1f%% %6.1f%% %10d %10d"
+                "%-16s %5d %6.1f%% %6.1f%% %6.1f%% %6.1f%% %6.1f%%"
                 % (name, len(g), 100 * cont[0], 100 * cont[1], 100 * cont[2],
-                   100 * cont[3], 100 * cont[4], loss_rd, loss_rate)
+                   100 * cont[3], 100 * cont[4])
             )
 
-        # Loss / >1% table per K, split by size and class.
+        # A block with <=K trials is contained by construction, so the
+        # meaningful containment is over blocks that actually have to drop
+        # candidates.  This table also reports the shortlist's RD loss:
+        # min RD among the K SSE-best minus the RD winner (zero if contained).
+        print("-- non-trivial blocks (n > K): containment and shortlist RD loss")
         print(
-            "%-16s %2s %10s %12s %12s %12s"
-            % ("group", "K", "sum loss rd", ">1% blocks", "sum loss rate", "misses")
+            "%-16s %2s %5s %7s %12s %9s %12s %8s"
+            % ("group", "K", "N_k", "cont", "sumloss rd", "loss %", ">1% blk",
+               "miss")
         )
         for name, pred in groups:
             g = [r for r in rows if pred(r)]
             if not g:
                 continue
             for K in K_LIST:
-                loss = sum(r["loss_rd_%d" % K] for r in g)
+                gk = [r for r in g if r["n"] > K]
+                if not gk:
+                    continue
+                cont = sum(1 for r in gk if not r["miss_%d" % K])
+                loss = sum(r["loss_rd_%d" % K] for r in gk)
+                win_rd = sum(r["win_rd"] for r in gk)
                 n_big = sum(
-                    1
-                    for r in g
-                    if r["loss_rd_%d" % K] * 100 > r["win_rd"]
+                    1 for r in gk if r["loss_rd_%d" % K] * 100 > r["win_rd"]
                 )
-                lr = sum(r["loss_rate_%d" % K] for r in g)
-                misses = sum(1 for r in g if r["miss_%d" % K])
+                misses = sum(1 for r in gk if r["miss_%d" % K])
                 print(
-                    "%-16s %2d %10d %12s %12d %12d"
-                    % (name, K, loss, "%d/%d" % (n_big, len(g)), lr, misses)
+                    "%-16s %2d %5d %6.1f%% %12d %8.2f%% %7s %8d"
+                    % (name, K, len(gk), 100.0 * cont / len(gk), loss,
+                       100.0 * loss / win_rd if win_rd else 0.0,
+                       "%d/%d" % (n_big, len(gk)), misses)
                 )
+        if kind == "sse":
+            print("-- loss of the K=1 SSE choice (all blocks)")
+            print(
+                "%-16s %5s %12s %10s %12s %12s"
+                % ("group", "N", "sumloss rd", "loss %", ">1% blk", "sumloss rate")
+            )
+            for name, pred in groups:
+                g = [r for r in rows if pred(r)]
+                if not g:
+                    continue
+                loss = sum(r["loss_rd_1"] for r in g)
+                win_rd = sum(r["win_rd"] for r in g)
+                lr = sum(r["loss_rate_1"] for r in g)
+                n_big = sum(1 for r in g if r["loss_rd_1"] * 100 > r["win_rd"])
+                print(
+                    "%-16s %5d %12d %9.2f%% %9s %12d"
+                    % (name, len(g), loss, 100.0 * loss / win_rd if win_rd else 0.0,
+                       "%d/%d" % (n_big, len(g)), lr)
+                )
+
+    counts = defaultdict(int)
+    for b in blocks.values():
+        counts[len(b["trials"])] += 1
+    total = sum(counts.values())
+    trials = sum(k * v for k, v in counts.items())
+    print(
+        "\ntrial count per recorded block (all sizes): total blocks=%d, trials=%d, "
+        "mean=%.2f, max=%d"
+        % (total, trials, trials / total if total else 0.0, max(counts) if counts else 0)
+    )
+    print(
+        "distribution: "
+        + " ".join("%d:%d" % (k, counts[k]) for k in sorted(counts))
+    )
 
     # Sanity: how often the main-loop inter winner is also the final block mode.
     rows = analyse(blocks, "sse")

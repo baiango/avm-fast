@@ -26,6 +26,7 @@
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/rd_shlist.h"
 #include "avm_dsp/variance.h"
+#include "avm_mem/avm_mem.h"
 
 struct avm_rd_shlist_ctx {
   int seq;
@@ -38,6 +39,7 @@ struct avm_rd_shlist_ctx {
   int ntrials;
   int winner;
   int64_t best_cost;
+  uint16_t *scratch;
 };
 
 static __thread avm_rd_shlist_ctx *shlist_current;
@@ -47,7 +49,7 @@ static pthread_mutex_t shlist_mu = PTHREAD_MUTEX_INITIALIZER;
 static FILE *shlist_fp;
 static int shlist_enabled;
 static int shlist_max_128 = 400;
-static int shlist_max_64 = 400;
+static int shlist_max_64 = 2000;
 static int shlist_blocks_128;
 static int shlist_blocks_64;
 static int shlist_next_seq;
@@ -65,7 +67,8 @@ static void shlist_init_once(void) {
     return;
   }
   const char *const path = getenv("AV2_RD_SHLIST_FILE");
-  shlist_fp = fopen(path != NULL && *path != '\0' ? path : "rd_shlist.txt", "w");
+  const char *const file = path != NULL && *path != '\0' ? path : "rd_shlist.txt";
+  shlist_fp = fopen(file, "w");
   if (shlist_fp == NULL) {
     shlist_enabled = 0;
     return;
@@ -112,8 +115,8 @@ static int shlist_rate_proxy(const MB_MODE_INFO *mbmi, int is_comp) {
   return bits;
 }
 
-static uint64_t shlist_plane_sse(const AV2_COMMON *cm, const MACROBLOCKD *xd,
-                                 const MACROBLOCK *x, int plane) {
+static uint64_t shlist_plane_sse(const MACROBLOCKD *xd, const MACROBLOCK *x,
+                                 int plane) {
   const struct macroblockd_plane *const pd = &xd->plane[plane];
   const struct macroblock_plane *const p = &x->plane[plane];
   if (p->src.buf == NULL || pd->dst.buf == NULL) return 0;
@@ -127,7 +130,6 @@ static uint64_t shlist_plane_sse(const AV2_COMMON *cm, const MACROBLOCKD *xd,
   if (x0 + w > pd->dst.width) w = pd->dst.width - x0;
   if (y0 + h > pd->dst.height) h = pd->dst.height - y0;
   if (w <= 0 || h <= 0) return 0;
-  (void)cm;
   return avm_highbd_sse_odd_size(p->src.buf, p->src.stride, pd->dst.buf,
                                  pd->dst.stride, w, h);
 }
@@ -144,8 +146,7 @@ avm_rd_shlist_ctx *avm_rd_shlist_block_begin(const struct AV2_COMP *cpi,
   pthread_mutex_lock(&shlist_mu);
   int *const count =
       bsize == BLOCK_128X128 ? &shlist_blocks_128 : &shlist_blocks_64;
-  const int cap =
-      bsize == BLOCK_128X128 ? shlist_max_128 : shlist_max_64;
+  const int cap = bsize == BLOCK_128X128 ? shlist_max_128 : shlist_max_64;
   if (*count >= cap) {
     pthread_mutex_unlock(&shlist_mu);
     return NULL;
@@ -154,6 +155,13 @@ avm_rd_shlist_ctx *avm_rd_shlist_block_begin(const struct AV2_COMP *cpi,
 
   avm_rd_shlist_ctx *const ctx = (avm_rd_shlist_ctx *)calloc(1, sizeof(*ctx));
   if (ctx == NULL) {
+    pthread_mutex_unlock(&shlist_mu);
+    return NULL;
+  }
+  ctx->scratch =
+      (uint16_t *)avm_memalign(32, 3 * MAX_SB_SQUARE * sizeof(uint16_t));
+  if (ctx->scratch == NULL) {
+    free(ctx);
     pthread_mutex_unlock(&shlist_mu);
     return NULL;
   }
@@ -182,17 +190,25 @@ void avm_rd_shlist_candidate(const struct AV2_COMP *cpi, struct macroblock *x,
   MB_MODE_INFO *const mbmi = xd->mi[0];
   const int is_comp = has_second_ref(mbmi) ? 1 : 0;
 
-  // Rebuild the trial's predictor through the encoder path into the same
-  // destination the trial used, and restore mbmi afterwards. The dst contents
-  // are dead after handle_inter_mode() returns; mbmi->bawp_flag can be cleared
-  // at frame edges inside the builder, so it must be put back.
+  // Rebuild the candidate's predictor through the encoder path into a private
+  // per-block scratch buffer, then restore mbmi. The builder can clear
+  // mbmi->bawp_flag at frame edges, so it must be put back.
   MB_MODE_INFO saved_mbmi;
   memcpy(&saved_mbmi, mbmi, sizeof(saved_mbmi));
   struct macroblockd_plane *const pd = xd->plane;
+  struct buf_2d saved_dst[MAX_MB_PLANE];
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    saved_dst[plane] = pd[plane].dst;
+  }
   const BUFFER_SET orig_dst = {
-    { pd[0].dst.buf, pd[1].dst.buf, pd[2].dst.buf },
-    { pd[0].dst.stride, pd[1].dst.stride, pd[2].dst.stride },
+    { ctx->scratch, ctx->scratch + MAX_SB_SQUARE,
+      ctx->scratch + 2 * MAX_SB_SQUARE },
+    { MAX_SB_SIZE, MAX_SB_SIZE, MAX_SB_SIZE },
   };
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    pd[plane].dst.buf = orig_dst.plane[plane];
+    pd[plane].dst.stride = MAX_SB_SIZE;
+  }
   av2_enc_build_inter_predictor(&cpi->common, xd, xd->mi_row, xd->mi_col,
                                 &orig_dst, (BLOCK_SIZE)ctx->bsize, 0,
                                 av2_num_planes(&cpi->common) - 1);
@@ -201,7 +217,10 @@ void avm_rd_shlist_candidate(const struct AV2_COMP *cpi, struct macroblock *x,
   uint64_t sse[MAX_MB_PLANE] = { 0, 0, 0 };
   for (int plane = 0; plane < num_planes; ++plane) {
     if (plane > 0 && !xd->is_chroma_ref) break;
-    sse[plane] = shlist_plane_sse(&cpi->common, xd, x, plane);
+    sse[plane] = shlist_plane_sse(xd, x, plane);
+  }
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    pd[plane].dst = saved_dst[plane];
   }
   memcpy(mbmi, &saved_mbmi, sizeof(saved_mbmi));
 
@@ -223,20 +242,19 @@ void avm_rd_shlist_candidate(const struct AV2_COMP *cpi, struct macroblock *x,
           (int)saved_mbmi.skip_txfm[0], (int)saved_mbmi.refinemv_flag,
           (int)saved_mbmi.bawp_flag[0], (int)saved_mbmi.bawp_flag[1],
           (int)saved_mbmi.cwp_idx, saved_mbmi.use_amvd,
-          (int64_t)rd->rate, (int64_t)rd->dist, this_rd, sse[0], sse[1],
+          (int64_t)rd->rate, (int64_t)rd->dist, rd_cost, sse[0], sse[1],
           sse[2], proxy_bits);
   pthread_mutex_unlock(&shlist_mu);
-  return idx;
-}
-
-void avm_rd_shlist_mark_winner(avm_rd_shlist_ctx *ctx, int trial_idx) {
-  if (ctx == NULL || trial_idx < 0) return;
-  ctx->winner = trial_idx;
+  if (rd_cost < ctx->best_cost) {
+    ctx->best_cost = rd_cost;
+    ctx->winner = idx;
+  }
 }
 
 void avm_rd_shlist_block_end(avm_rd_shlist_ctx *ctx,
                              const struct RD_STATS *final_rd,
                              const MB_MODE_INFO *final_mbmi) {
+  if (shlist_current == ctx) shlist_current = NULL;
   if (ctx == NULL) return;
   pthread_mutex_lock(&shlist_mu);
   fprintf(shlist_fp,
@@ -249,5 +267,6 @@ void avm_rd_shlist_block_end(avm_rd_shlist_ctx *ctx,
           final_mbmi->mv[0].as_mv.col, final_mbmi->mv[1].as_mv.row,
           final_mbmi->mv[1].as_mv.col, (int)final_mbmi->pb_mv_precision);
   pthread_mutex_unlock(&shlist_mu);
+  avm_free(ctx->scratch);
   free(ctx);
 }

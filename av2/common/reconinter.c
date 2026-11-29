@@ -29,6 +29,7 @@
 #include "av2/common/mvref_common.h"
 #include "av2/common/mv.h"
 #include "av2/common/reconinter.h"
+#include "av2/common/ipred_prof.h"
 #if defined(AVM_GPU_HOOKS)
 #include "avm_gpu/cuda/ivtrace.h"
 #endif
@@ -143,6 +144,7 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
                  inter_pred_params->conv_params.dst != NULL));
   assert(IMPLIES(av2_is_scaled(inter_pred_params->scale_factors),
                  av2_is_valid_scale(inter_pred_params->scale_factors)));
+  const int ipred_prof = avm_ipred_prof_pred_begin(inter_pred_params);
 #if defined(AVM_GPU_HOOKS)
   avm_gpu_ivtrace_predictor(inter_pred_params, subpel_params, src, src_stride,
                             dst, dst_stride);
@@ -180,6 +182,7 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
             inter_pred_params->conv_params.dst_stride,
             inter_pred_params->conv_params.fwd_offset,
             inter_pred_params->conv_params.bck_offset)) {
+      avm_ipred_prof_pred_end(ipred_prof);
       return;
     }
 #endif
@@ -225,6 +228,7 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
                              inter_pred_params->conv_params.dst_stride,
                              inter_pred_params->conv_params.fwd_offset,
                              inter_pred_params->conv_params.bck_offset)) {
+        avm_ipred_prof_pred_end(ipred_prof);
         return;
       }
     }
@@ -236,6 +240,7 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
         inter_pred_params->interp_filter_params, inter_pred_params->bit_depth,
         inter_pred_params->is_intrabc);
   }
+  avm_ipred_prof_pred_end(ipred_prof);
 }
 
 /* clang-format off */

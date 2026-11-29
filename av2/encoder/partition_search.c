@@ -24,6 +24,7 @@
 #include "av2/common/blockd.h"
 #include "av2/common/common_data.h"
 #include "av2/common/enums.h"
+#include "av2/common/ipred_prof.h"
 #include "av2/common/reconintra.h"
 
 #include "av2/encoder/aq_complexity.h"
@@ -701,6 +702,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
 
   RD_PROF_ENTER_B(RD_PROF_SB, bsize);
   if (rd_prof_active()) avm_rd_prof_block(mi_row, mi_col, bsize);
+  avm_ipred_prof_pick_begin(bsize);
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, rd_pick_sb_modes_time);
@@ -851,6 +853,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, rd_pick_sb_modes_time);
 #endif
+  avm_ipred_prof_pick_end(bsize);
   RD_PROF_EXIT(RD_PROF_SB);
 }
 

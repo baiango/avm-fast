@@ -26,6 +26,7 @@
 
 #include "av2/common/av2_common_int.h"
 #include "av2/common/blockd.h"
+#include "av2/common/ipred_prof.h"
 #include "av2/common/mvref_common.h"
 #include "av2/common/reconinter.h"
 #include "av2/common/reconintra.h"
@@ -165,6 +166,9 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                    int plane_from, int plane_to) {
   MB_MODE_INFO *mbmi = xd->mi[0];
   RD_PROF_ENTER(RD_PROF_IPRED);
+  const int ipred_prof = avm_ipred_prof_build_begin(
+      bsize, plane_from, plane_to, has_second_ref(mbmi),
+      mbmi->motion_mode == WARP_CAUSAL || mbmi->motion_mode == WARP_DELTA);
 
 #if defined(AVM_GPU_HOOKS)
   struct timeval ivtrace_t0;
@@ -300,6 +304,7 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
         (double)(ivtrace_t1.tv_usec - ivtrace_t0.tv_usec));
   }
 #endif
+  avm_ipred_prof_build_end(ipred_prof);
   RD_PROF_EXIT(RD_PROF_IPRED);
 }
 

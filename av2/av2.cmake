@@ -133,6 +133,9 @@ list(APPEND AVM_AV2_COMMON_SOURCES "${AVM_ROOT}/av2/common/bru.c"
 list(APPEND AVM_AV2_COMMON_SOURCES "${AVM_ROOT}/av2/common/banding_metadata.c"
      "${AVM_ROOT}/av2/common/banding_metadata.h")
 
+list(APPEND AVM_AV2_COMMON_SOURCES "${AVM_ROOT}/av2/common/ipred_prof.c"
+     "${AVM_ROOT}/av2/common/ipred_prof.h")
+
 list(APPEND AVM_AV2_ENCODER_SOURCES
      "${AVM_ROOT}/av2/encoder/banding_detection.c"
      "${AVM_ROOT}/av2/encoder/banding_detection.h")

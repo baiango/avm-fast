@@ -1836,6 +1836,56 @@ static void gpu_mvp_report(void) {
  * samples from ref->buf, so the queue's span is ref->buf shifted by
  * mv_limits->row_min, rows bounded by the limits and cols by the stride -
  * every address the kernel forms is inside a row it can prove. */
+/* ---- exact memo for the queue (opt-in: AV2_GPU_QUEUE_MEMO=1) ----------- */
+#define GPU_QMEMO_BITS 14
+#define GPU_QMEMO_N (1 << GPU_QMEMO_BITS)
+typedef struct {
+  const uint16_t *src, *ref;
+  int bsize, row, col, ref8r, ref8c, lo_r, hi_r, lo_c, hi_c, steps;
+  uint64_t ladder, sig, csig;
+  avm_gpu_queue_result res;
+  int valid;
+} gpu_qmemo_entry;
+static gpu_qmemo_entry g_qmemo[GPU_QMEMO_N];
+static pthread_mutex_t g_qmemo_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long g_qmemo_hits, g_qmemo_miss;
+static void gpu_qmemo_report(void) {
+  const unsigned long n = g_qmemo_hits + g_qmemo_miss;
+  if (!n) return;
+  fprintf(stderr, "avm_gpu: queue memo: %lu lookups, %lu hits (%.1f%%)\n", n,
+          g_qmemo_hits, 100.0 * (double)g_qmemo_hits / (double)n);
+}
+static uint64_t gpu_qmemo_hash(const gpu_qmemo_entry *k) {
+  uint64_t h = (uint64_t)((uintptr_t)k->src >> 1) ^
+               (uint64_t)((uintptr_t)k->ref >> 1) * 0x9e3779b97f4a7c15ull;
+  const int v[10] = { k->bsize, k->row,  k->col,   k->ref8r, k->ref8c,
+                      k->lo_r,  k->hi_r, k->lo_c,  k->hi_c,  k->steps };
+  for (int i = 0; i < 10; i++)
+    h = (h ^ (uint64_t)(unsigned)v[i]) * 0xc2b2ae3d27d4eb4full;
+  h = (h ^ k->ladder) * 0x165667b19e3779f9ull;
+  h = (h ^ k->sig) * 0x9e3779b97f4a7c15ull;
+  h = (h ^ k->csig) * 0xc2b2ae3d27d4eb4full;
+  return h ^ (h >> 29);
+}
+/* Source block samples plus 64 samples of the reference block at the start mv.
+ * Only the start block is sampled on purpose: the full window reaches above and
+ * left of the block and, in the first pass, outside the (downsampled) reference
+ * buffer - ASan flagged exactly that read. The start block is inside the frame
+ * by construction. */
+static uint64_t gpu_qmemo_sig(const uint16_t *dense, int bw, int bh,
+                              const uint16_t *ref, int ref_stride, int row0,
+                              int col0) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  const int n = bw * bh;
+  for (int i = 0; i < n; i++) h = (h ^ dense[i]) * 0x100000001b3ull;
+  for (int i = 0; i < 64; i++) {
+    const int r = row0 + (i * 13) % bh;
+    const int c = col0 + (i * 29) % bw;
+    h = (h ^ ref[(size_t)r * ref_stride + c]) * 0x100000001b3ull;
+  }
+  return h;
+}
+
 /* AV2_GPU_QUEUE=1: the full-pel search is priced by the queue. Its trajectory
  * is diamond_search_sad()'s own (same sites, window, RD cost and stop rule), so
  * the stream is the CPU's; AV2_GPU_QUEUE_CPU=1 makes the queue decline and runs
@@ -2271,22 +2321,88 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
                                   g.low_rows,
                                   g.low_cols };
         avm_gpu_queue_result res;
-        if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
-                                      searches, 1, sites, steps,
-                                      cfg->searches_per_step, cfg->radius,
-                                      g.sad_skip, g.joint, &g.cost,
-                                      &res) != 0) {
-          /* The queue declined: the CPU mirror of the same search, so the
-           * trajectory is the device's either way. */
-          res.total = gpu_sad_ladder(
-                                     dense, g.span, ref_stride, bw, bh,
-                                     ms_params, sites, steps,
-                                     g.row0 + best_mv->row,
-                                     g.col0 + best_mv->col, g.row0, g.col0,
-                                     g.limit_rows, g.limit_cols, &res.best_row,
-                                     &res.best_col, &res.second_row,
-                                     &res.second_col, &res.num00,
-                                     &res.improved);
+        memset(&res, 0, sizeof(res));
+        static int memo_on = -1;
+        if (memo_on < 0) {
+          const char *e = getenv("AV2_GPU_QUEUE_MEMO");
+          memo_on = (e && !strcmp(e, "1"));
+          if (memo_on) atexit(gpu_qmemo_report);
+        }
+        gpu_qmemo_entry key;
+        gpu_qmemo_entry *slot = NULL;
+        int memo_hit = 0;
+        if (memo_on) {
+          memset(&key, 0, sizeof(key));
+          key.src = src->buf;
+          key.ref = g.span;
+          key.bsize = (int)ms_params->bsize;
+          key.row = best_mv->row;
+          key.col = best_mv->col;
+          key.ref8r = g.cost.ref_row8;
+          key.ref8c = g.cost.ref_col8;
+          key.lo_r = g.low_rows - g.row0;
+          key.hi_r = g.limit_rows - 1 - g.row0;
+          key.lo_c = g.low_cols - g.col0;
+          key.hi_c = g.limit_cols - 1 - g.col0;
+          key.steps = steps;
+          for (int k = 0; k < steps; k++)
+            for (int i = 0; i < cfg->searches_per_step[k] * 2; i++)
+              key.ladder = (key.ladder ^ (uint64_t)(unsigned)sites[k * 2 *
+                                                    AVM_GPU_Q_STEP_MAX + i]) *
+                           0x100000001b3ull;
+          key.sig = gpu_qmemo_sig(dense, bw, bh, g.span, ref_stride,
+                                  g.row0 + best_mv->row,
+                                  g.col0 + best_mv->col);
+          key.csig = (uint64_t)(unsigned)g.cost.sadperbit ^
+                     (uint64_t)(unsigned)g.cost.lsb << 8 ^
+                     (uint64_t)(unsigned)g.cost.type << 16 ^
+                     (uint64_t)(unsigned)g.sad_skip << 24;
+          for (int i = 0; i < 9; i++)
+            key.csig = (key.csig ^ (uint64_t)(unsigned)g.cost.colg[i]) *
+                       0x100000001b3ull;
+          for (int i = 0; i < 8; i++)
+            key.csig = (key.csig ^ (uint64_t)(unsigned)g.cost.coli[i]) *
+                       0x100000001b3ull;
+          for (int i = 0; i < 4; i++)
+            key.csig = (key.csig ^ (uint64_t)(unsigned)g.cost.sign[i]) *
+                       0x100000001b3ull;
+          if (g.joint)
+            for (int i = 0; i < AVM_GPU_MV_JOINT_LEN; i += 997)
+              key.csig = (key.csig ^ (uint64_t)(unsigned)g.joint[i]) *
+                         0x100000001b3ull;
+          slot = &g_qmemo[gpu_qmemo_hash(&key) & (GPU_QMEMO_N - 1)];
+          pthread_mutex_lock(&g_qmemo_lock);
+          memo_hit = slot->valid &&
+                     memcmp(&slot->src, &key.src,
+                            (size_t)((const char *)&slot->res -
+                                     (const char *)&slot->src)) == 0;
+          if (memo_hit) {
+            res = slot->res;
+            g_qmemo_hits++;
+          } else {
+            g_qmemo_miss++;
+          }
+          pthread_mutex_unlock(&g_qmemo_lock);
+        }
+        if (!memo_hit) {
+          if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
+                                        searches, 1, sites, steps,
+                                        cfg->searches_per_step, cfg->radius,
+                                        g.sad_skip, g.joint, &g.cost,
+                                        &res) != 0) {
+            res.total = gpu_sad_ladder(
+                dense, g.span, ref_stride, bw, bh, ms_params, sites, steps,
+                g.row0 + best_mv->row, g.col0 + best_mv->col, g.row0, g.col0,
+                g.limit_rows, g.limit_cols, &res.best_row, &res.best_col,
+                &res.second_row, &res.second_col, &res.num00, &res.improved);
+          }
+          if (slot) {
+            key.res = res;
+            key.valid = 1;
+            pthread_mutex_lock(&g_qmemo_lock);
+            *slot = key;
+            pthread_mutex_unlock(&g_qmemo_lock);
+          }
         }
         best_mv->row = (MV_COMP_DATA_TYPE)(res.best_row - g.row0);
         best_mv->col = (MV_COMP_DATA_TYPE)(res.best_col - g.col0);

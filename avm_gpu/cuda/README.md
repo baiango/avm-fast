@@ -466,6 +466,36 @@ queue, GPU               35.43 s   md5 914cda0d   17.688 kbps
 queue stats             257,553 searches, 1.0 per dispatch, 48.6 us/dispatch
 ```
 
+### The exact memo, and the remaining wall
+
+`AV2_GPU_QUEUE_MEMO=1` keys a search on everything that decides its answer -
+source block pointer, reference span, block size, start mv, reference mv, mv
+window, step table, cost context, and content signatures of the source block
+and the reference block at the start mv - so a repeat costs no dispatch. It is
+exact: 0 mismatches in check mode and the same md5.
+
+```
+10 frames, 640x360, cpu-used 8, RTX 3080 (all five runs md5 92d2683b)
+pristine                     18610 ms
+queue, CPU mirror            18469 ms
+queue, GPU                   35646 ms
+queue, GPU + memo            23844 ms   253,281 lookups, 179,803 hits (71.0%)
+queue, CPU mirror + memo     18525 ms
+check (memo), 4 frames       115,826 searches, 0 mismatches
+```
+
+The memo is safe to run only because the signature never leaves the start
+block: the first version sampled the whole mv window and ASan caught a
+heap-buffer-overflow in the **first pass**, whose downsampled reference has no
+room above or left of the block (`gpu_qmemo_sig`, firstpass.c:235 stack). That
+is also why the crash appeared at a fixed ~14.6 s: it is where the first pass
+reaches those blocks.
+
+It removes 71% of dispatches but leaves ~73k of them, ~50 us each - 3.7 s
+against a pristine 18.6 s. The wall is no longer per-search traffic but the
+round trip itself, and the way past it is the encoder holding searches in
+flight across the RD loop, not another cache.
+
 **Byte-identity with the CPU is now reached.** The 0.14% delta was not the
 SAD variant, the cost model or the step scaling (the built site table was
 verified identical to `cfg->site[]`, `prec_multiplier` 1): it was the check

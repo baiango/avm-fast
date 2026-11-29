@@ -129,12 +129,19 @@ static const char *const lr2_name[LR2_STEPS] = {
   "replace_with_frame_filters",
 };
 
-static struct avm_usec_timer g_lr2_timer[LR2_STEPS];
 static double g_lr2_us[LR2_STEPS];
 static double g_lr2_plane_us[LR2_STEPS][LR2_NPLANES];
 static int64_t g_lr2_calls[LR2_STEPS];
 static int g_lr2_on = -1;
 static int g_lr2_plane = 0;  // AVM_PLANE_Y by default.
+// Open intervals, innermost last. A stack rather than one timer per step: a
+// step may be entered again while it is still running (e.g.
+// calc_finer_tile_search_error from compute_wienerns_filter_select_master),
+// and a single per-step timer would have its start overwritten.
+#define LR2_MAX_DEPTH 64
+static int lr2_step_stack[LR2_MAX_DEPTH];
+static int64_t lr2_begin_us_stack[LR2_MAX_DEPTH];
+static int lr2_depth = 0;
 
 static void lr2_set_plane(int plane) {
   if (g_lr2_on > 0) g_lr2_plane = plane;
@@ -175,16 +182,28 @@ static int lr2_enabled(void) {
   return g_lr2_on;
 }
 
+static int64_t lr2_now_us(void) {
+  struct avm_usec_timer t;
+  avm_usec_timer_start(&t);
+  avm_usec_timer_mark(&t);
+  return avm_usec_timer_elapsed(&t);
+}
+
 #define LR2_ENTER(step) \
   do { \
-    if (g_lr2_on > 0) avm_usec_timer_start(&g_lr2_timer[step]); \
+    if (g_lr2_on > 0 && lr2_depth < LR2_MAX_DEPTH) { \
+      lr2_step_stack[lr2_depth] = (step); \
+      lr2_begin_us_stack[lr2_depth] = lr2_now_us(); \
+      lr2_depth++; \
+    } \
   } while (0)
 #define LR2_EXIT(step) \
   do { \
-    if (g_lr2_on > 0) { \
-      avm_usec_timer_mark(&g_lr2_timer[step]); \
+    if (g_lr2_on > 0 && lr2_depth > 0 && \
+        lr2_step_stack[lr2_depth - 1] == (step)) { \
+      --lr2_depth; \
       const double lr2_elapsed = \
-          (double)avm_usec_timer_elapsed(&g_lr2_timer[step]); \
+          (double)(lr2_now_us() - lr2_begin_us_stack[lr2_depth]); \
       g_lr2_us[step] += lr2_elapsed; \
       g_lr2_calls[step]++; \
       if (g_lr2_plane >= 0 && g_lr2_plane < LR2_NPLANES) \

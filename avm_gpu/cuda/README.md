@@ -724,21 +724,26 @@ encode time. The search is at most 7.7% of the encode, so batching it removed
 tails cannot be batched ahead of RD and cannot be shortened without losing
 ~15 BD-rate points.
 
-### M2 across presets
+### M2 across presets, and why the field search is not shippable
 
 The field search was measured at three presets (10 frames for 8, 6 frames for
 2/4, QP 27/32/37; pristine vs `AV2_GPU_FIELD_SEARCH=1 AV2_GPU_FIELD_ROWB=1`):
 
-| preset | served | BD-rate | encode time |
-|---|---|---|---|
-| 8 | 64.1% | -1.98% | 20.2 s vs 20.0 s |
-| 4 | 48.8% | +4.4% | neutral to +2 s |
-| 2 | 79.6% | +1.3% | mixed (+23 s at qp27, -8 s at qp37) |
+| preset | served | BD-rate | encode time | verdict |
+|---|---|---|---|---|
+| 8 | 64.1% | -1.98% (better) | +0.2 s (slower) | quality gain, small time cost - not a speedup |
+| 4 | 48.8% | +4.4% (worse) | +0 to +2 s (slower) | **regression** |
+| 2 | 79.6% | +1.3% (worse) | mixed (+23 s qp27, -8 s qp37) | **regression** |
 
-So the design engages everywhere (declines are frame-0 intrabc, TPL/first pass,
-scaled references and edge blocks), stays inside the 10% gate at every preset,
-but the -1.98% quality gain is specific to preset 8; at 4 and 2 it is a small
-in-gate regression with no speed benefit.
+The 10% BD-rate figure is a tolerance for trading quality for speed, not an
+acceptance criterion: a variant that is worse in rate AND not faster is strictly
+dominated. By that rule the field search is a regression at presets 4 and 2, and
+at preset 8 it buys 2 rate points for a small time cost - it is not a speedup
+anywhere, and it is off by default. The same rule applies to M3.
+
+What survives M2 regardless, because it is exactness work rather than a
+quality/time trade: the queue, the memo, residency, the check modes and the
+GPU field that is bit-identical to its CPU reference.
 
 ## M3: loop restoration
 

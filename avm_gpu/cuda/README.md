@@ -587,6 +587,37 @@ So M2 is closed as measured: a bit-exact GPU search queue that is correct, gated
 and documented, and whose speed result is refuted by the dispatch granularity of
 the encoder it is attached to.
 
+### Where the encode time actually goes (measured before optimizing it)
+
+Every M2 measurement below optimized the full-pel search. This is the number that
+should have come first: the encoder's own component timers
+(`CONFIG_COLLECT_COMPONENT_TIMING=1`, 10 frames, 640x360, cpu-used 8, pristine,
+md5 92d2683b, 17.2 s):
+
+```
+encode_frame_to_data_rate     17.20 s  100%
+  encode_sb                   13.75 s   80%
+  rd_pick_partition           12.95 s   75%
+  rd_pick_sb_modes            12.11 s   70%
+    inter mode RD              8.09 s   47%
+    intra mode RD              4.00 s   23%
+    handle_newmv (contains the full-pel search)  1.33 s   7.7%
+    handle_intra_mode          1.10 s    6.4%
+  loop_restoration             2.19 s   13%
+  cdef                         0.51 s    3%
+  loop_filter                  0.08 s    0.5%
+  pack bitstream               0.00 s    0.0%
+```
+
+So M2's whole subject - the full-pel search - is **at most 7.7% of the encode**,
+and the motion search's own share of that is a fraction. Nothing done inside it
+can move the encode by more than a few percent, which is exactly what the
+measurements showed: batching removed 3.4 s of dispatch wait (a cost that only
+existed because of how M2 called the GPU) and the encode time did not move,
+because 92% of the encode is elsewhere. The large blocks are RD mode/partition
+evaluation (70%, of which inter 47% and intra 23%) and loop restoration (13%) -
+M1 territory, not M2's.
+
 ### The bound: what the queue has to beat, measured on both sides
 
 `AV2_GPU_QUEUE_PROF=1` times the CPU search itself (queue off) and splits the

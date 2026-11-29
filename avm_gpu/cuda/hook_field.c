@@ -51,6 +51,79 @@ typedef struct {
 static field_state g_field;
 static pthread_mutex_t g_field_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Resident source/reference planes, keyed by host pointer, stride and a
+ * 64-sample content fingerprint (the same scheme as plane_fingerprint() in
+ * hook_sad.c). A plane is uploaded only on a miss or when its content changes;
+ * device buffers grow in place and slots are reused. */
+#define FIELD_PLANE_SLOTS 32
+typedef struct {
+  const uint16_t *key;
+  int stride, rows;
+  avm_gpu_cuda_buf buf;
+  uint64_t fp;
+  int used;
+} field_plane;
+static field_plane g_planes[FIELD_PLANE_SLOTS];
+static int g_plane_next;
+static unsigned long g_plane_hits, g_plane_misses;
+static double g_plane_bytes;
+
+static uint64_t field_plane_fp(const uint16_t *p, size_t samples) {
+  if (!samples) return 0;
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (int i = 0; i < 64; i++) {
+    const size_t idx = (samples - 1) * (uint64_t)i / 63u;
+    h = (h ^ (uint64_t)p[idx]) * 0x100000001b3ull;
+  }
+  return h;
+}
+
+static void field_plane_report(void) {
+  if (!g_plane_hits && !g_plane_misses) return;
+  fprintf(stderr,
+          "avm_gpu: field planes: %lu hits / %lu misses, %.1f MB uploaded\n",
+          g_plane_hits, g_plane_misses, g_plane_bytes / (1024.0 * 1024.0));
+}
+
+static int field_plane_get(const uint16_t *p, int stride, int rows,
+                           char err[AVM_GPU_FIELD_ERR_LEN], CUdeviceptr *dev) {
+  const size_t samples = (size_t)stride * (size_t)rows;
+  const size_t bytes = samples * sizeof(uint16_t);
+  const uint64_t fp = field_plane_fp(p, samples);
+  int slot = -1;
+  for (int i = 0; i < FIELD_PLANE_SLOTS; i++) {
+    if (g_planes[i].used && g_planes[i].key == p &&
+        g_planes[i].stride == stride && g_planes[i].rows == rows) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot >= 0 && g_planes[slot].fp == fp) {
+    g_plane_hits++;
+    *dev = g_planes[slot].buf.ptr;
+    return 0;
+  }
+  if (slot < 0) {
+    slot = g_plane_next++ % FIELD_PLANE_SLOTS;
+    g_planes[slot].used = 1;
+    g_planes[slot].key = p;
+    g_planes[slot].stride = stride;
+    g_planes[slot].rows = rows;
+    g_planes[slot].fp = 0;
+  }
+  if (g_planes[slot].buf.bytes < bytes &&
+      avm_gpu_cuda_buf_reserve(g_field.ctx, &g_planes[slot].buf, bytes, err) !=
+          0)
+    return -1;
+  if (avm_gpu_cuda_upload(g_field.ctx, p, bytes, &g_planes[slot].buf, err) != 0)
+    return -1;
+  g_planes[slot].fp = fp;
+  g_plane_misses++;
+  g_plane_bytes += (double)bytes;
+  *dev = g_planes[slot].buf.ptr;
+  return 0;
+}
+
 static int field_init_locked(char err[AVM_GPU_FIELD_ERR_LEN]) {
   if (g_field.state) return g_field.state == 2;
   if (avm_gpu_cuda_ctx_create(&g_field.ctx, err) != 0) {
@@ -69,6 +142,7 @@ static int field_init_locked(char err[AVM_GPU_FIELD_ERR_LEN]) {
   }
   g_field.state = 2;
   atexit(field_timing_report);
+  atexit(field_plane_report);
   return 1;
 }
 
@@ -89,22 +163,8 @@ int avm_gpu_field_fill(const uint16_t *src, int src_stride, const uint16_t *ref,
     return -1;
   }
 
-  const size_t src_bytes = (size_t)src_stride * frame_h * sizeof(uint16_t);
-  const size_t ref_bytes = (size_t)ref_stride * frame_h * sizeof(uint16_t);
   const size_t blk_bytes = (size_t)nblocks * sizeof(*blocks);
   const size_t out_bytes = (size_t)nblocks * sizeof(*out);
-  if ((int)(src_bytes / sizeof(uint16_t)) > g_field.src_cap &&
-      avm_gpu_cuda_buf_reserve(g_field.ctx, &g_field.src, src_bytes, err) != 0) {
-    pthread_mutex_unlock(&g_field_lock);
-    return -1;
-  }
-  g_field.src_cap = (int)(src_bytes / sizeof(uint16_t));
-  if ((int)(ref_bytes / sizeof(uint16_t)) > g_field.ref_cap &&
-      avm_gpu_cuda_buf_reserve(g_field.ctx, &g_field.ref, ref_bytes, err) != 0) {
-    pthread_mutex_unlock(&g_field_lock);
-    return -1;
-  }
-  g_field.ref_cap = (int)(ref_bytes / sizeof(uint16_t));
   if (out_bytes > g_field.out_map_cap) {
     if (g_field.out_map.host) avm_gpu_cuda_mapped_free(&g_field.out_map);
     if (avm_gpu_cuda_mapped_create(g_field.ctx, out_bytes, &g_field.out_map,
@@ -123,8 +183,9 @@ int avm_gpu_field_fill(const uint16_t *src, int src_stride, const uint16_t *ref,
   g_field.blocks_cap = (int)blk_bytes;
 
   const double tu0 = field_now_us();
-  if (avm_gpu_cuda_upload(g_field.ctx, src, src_bytes, &g_field.src, err) != 0 ||
-      avm_gpu_cuda_upload(g_field.ctx, ref, ref_bytes, &g_field.ref, err) != 0 ||
+  CUdeviceptr src_p = 0, ref_p = 0;
+  if (field_plane_get(src, src_stride, frame_h, err, &src_p) != 0 ||
+      field_plane_get(ref, ref_stride, frame_h, err, &ref_p) != 0 ||
       avm_gpu_cuda_upload(g_field.ctx, blocks, blk_bytes, &g_field.blocks, err) !=
           0) {
     pthread_mutex_unlock(&g_field_lock);
@@ -132,9 +193,7 @@ int avm_gpu_field_fill(const uint16_t *src, int src_stride, const uint16_t *ref,
   }
   g_t_up += field_now_us() - tu0;
 
-  CUdeviceptr src_p = g_field.src.ptr, ref_p = g_field.ref.ptr,
-              blk_p = g_field.blocks.ptr,
-              out_p = g_field.out_map.dev;
+  CUdeviceptr blk_p = g_field.blocks.ptr, out_p = g_field.out_map.dev;
   void *args[] = { &src_p,       &ref_p, &blk_p,       &nblocks, &frame_w,
                    &frame_h,     &bw,    &bh,          &src_stride,
                    &ref_stride,  &sad_skip, &k,        &out_p };

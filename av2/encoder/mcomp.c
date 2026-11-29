@@ -2847,6 +2847,7 @@ static int g_field_report_registered;
 /* Dual-basin accounting: Tail A is the baseline diamond, Tail B the diamond
  * from the field winner. g_field_saved is summed over searches where B won. */
 static unsigned long g_field_b_same, g_field_b_run, g_field_b_chosen;
+static unsigned long g_field_batch_n;
 static unsigned long long g_field_saved;
 /* CPU time in the two halves of a flag-on search, for the CPU-vs-GPU bar. */
 static double g_field_us_field, g_field_us_tail;
@@ -2876,7 +2877,7 @@ static int avm_field_k(void) {
  * the baseline basin:
  *   AV2_GPU_FIELD_MARGIN=p:  cost_B * 100 < cost_A * (100 - p)  (percent)
  *   AV2_GPU_FIELD_MARGIN_SAD=k: cost_B + k * sadperbit < cost_A  (lambda-scaled)
- * margin 0 is phase-1d behaviour; the default is the sweep's winner (20%). When
+ * margin 0 is phase-1d behaviour; the default is the sweep's winner. When
  * AV2_GPU_FIELD_MARGIN_SAD is set it replaces the percent rule. */
 static int avm_field_margin(void) {
   static int m = -1;
@@ -2928,6 +2929,8 @@ static void avm_field_report(void) {
               : 0.0,
           g_field_b_chosen ? (double)g_field_saved / (double)g_field_b_chosen
                            : 0.0);
+  fprintf(stderr, "avm_gpu: field batch: %lu dual searches ran batched\n",
+          g_field_batch_n);
   fprintf(stderr,
           "avm_gpu: field cpu: field lookup+fill %.1f ms, both tails %.1f ms\n",
           g_field_us_field / 1e3, g_field_us_tail / 1e3);
@@ -3992,6 +3995,173 @@ static int diamond_tail(FULLPEL_MV start_mv,
   return bestsad;
 }
 
+/* AV2_GPU_FIELD_BATCH=1 (default): run the dual basin's two tails in one
+ * lockstep pass, rung by rung, pricing all candidates of all active searches
+ * together. AV2_GPU_FIELD_BATCH=0 forces the old one-at-a-time path. This is
+ * scheduling only: each search keeps its own centre, bestsad, rung, num00,
+ * second_best and off-centre state, and applies the same site table, strict
+ * '<' and early-exit rules in the same order, so the result is bit-identical.
+ * Only the plain-SAD, non-intrabc, non-GPU-hook case is batched; anything else
+ * falls back to two diamond_tail() calls. */
+#define AVM_TAIL_BATCH_MAX 2
+#define AVM_TAIL_BATCH_CAND 64
+
+typedef struct {
+  FULLPEL_MV best_mv;
+  const uint16_t *best_address;
+  unsigned int bestsad;
+  int num00;
+  int is_off_center;
+  int cur_step;
+  int next_step_size;
+  FULLPEL_MV *second_best; /* may be NULL */
+} avm_tail_state;
+
+static int avm_tail_batch_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_BATCH");
+    on = !(e && !strcmp(e, "0"));
+  }
+  return on;
+}
+
+static int avm_tail_batch_eligible(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params) {
+  if (!avm_tail_batch_on()) return 0;
+  if (!ms_params->sdf) return 0;
+  if (ms_params->ms_buffers.mask || ms_params->ms_buffers.second_pred) return 0;
+  if (ms_params->is_intra_mode) return 0;
+#if defined(AVM_GPU_HOOKS)
+  if (g_mv_on) return 0;
+#endif
+  /* Any of the hook paths must keep its own scheduling. */
+  if (getenv("AV2_GPU_QUEUE") || getenv("AV2_GPU_SEARCH") ||
+      getenv("AV2_GPU_SAD"))
+    return 0;
+  const search_site_config *const cfg = ms_params->search_sites;
+  if (!cfg) return 0;
+  for (int st = 0; st < cfg->num_search_steps; st++)
+    if (cfg->searches_per_step[st] > AVM_TAIL_BATCH_CAND) return 0;
+  return 1;
+}
+
+/* Price all in-range candidates at one rung for all active searches, then let
+ * each search apply them with its own state. Identical addresses (e.g. the two
+ * centres' overlapping candidates) are priced once. */
+static void avm_tail_batch(avm_tail_state *s, int n,
+                           const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                           const int search_step) {
+  const search_site_config *const cfg = ms_params->search_sites;
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const int ref_stride = ref->stride;
+  const MV_COST_PARAMS *const mv_cost_params = &ms_params->mv_cost_params;
+  const int prec_shift =
+      (mv_cost_params->pb_mv_precision >= MV_PRECISION_ONE_PEL)
+          ? 0
+          : (MV_PRECISION_ONE_PEL - mv_cost_params->pb_mv_precision);
+  const int prec_multiplier = (1 << prec_shift);
+  const int tot_steps = cfg->num_search_steps - search_step;
+
+  for (int i = 0; i < n; i++) {
+    s[i].cur_step = tot_steps - 1;
+    s[i].next_step_size = tot_steps > 2 ? cfg->radius[tot_steps - 2] : 1;
+  }
+
+  for (int step = tot_steps - 1; step >= 0; --step) {
+    int act[AVM_TAIL_BATCH_MAX];
+    int nact = 0;
+    for (int i = 0; i < n; i++)
+      if (s[i].cur_step == step) act[nact++] = i;
+    if (!nact) continue;
+
+    const search_site *const site = cfg->site[step];
+    const int n_cand = cfg->searches_per_step[step];
+    const uint16_t
+        *cand_addr[AVM_TAIL_BATCH_MAX * AVM_TAIL_BATCH_CAND];
+    int cand_slot[AVM_TAIL_BATCH_MAX][AVM_TAIL_BATCH_CAND];
+    int ncand = 0;
+    for (int ai = 0; ai < nact; ai++) {
+      const int i = act[ai];
+      if (step > 0) s[i].next_step_size = cfg->radius[step - 1];
+      for (int idx = 1; idx <= n_cand; idx++) {
+        cand_slot[ai][idx - 1] = -1;
+        const FULLPEL_MV this_mv = {
+          s[i].best_mv.row + (site[idx].mv.row * prec_multiplier),
+          s[i].best_mv.col + (site[idx].mv.col * prec_multiplier)
+        };
+        if (!av2_is_fullmv_in_range(&ms_params->mv_limits, this_mv,
+                                    mv_cost_params->pb_mv_precision))
+          continue;
+        const int r = site[idx].mv.row * prec_multiplier;
+        const int c = site[idx].mv.col * prec_multiplier;
+        assert(ncand < (int)(sizeof(cand_addr) / sizeof(cand_addr[0])));
+        cand_addr[ncand] = s[i].best_address + r * ref_stride + c;
+        cand_slot[ai][idx - 1] = ncand;
+        ncand++;
+      }
+    }
+
+    unsigned int cand_sad[AVM_TAIL_BATCH_MAX * AVM_TAIL_BATCH_CAND];
+    for (int k = 0; k < ncand;) {
+      if (ms_params->sdx4df && k + 4 <= ncand) {
+        const uint16_t *const b4[4] = { cand_addr[k], cand_addr[k + 1],
+                                        cand_addr[k + 2], cand_addr[k + 3] };
+        ms_params->sdx4df(src->buf, src->stride, b4, ref_stride, &cand_sad[k]);
+        k += 4;
+      } else {
+        cand_sad[k] =
+            ms_params->sdf(src->buf, src->stride, cand_addr[k], ref_stride);
+        k++;
+      }
+    }
+
+    for (int ai = 0; ai < nact; ai++) {
+      const int i = act[ai];
+      int best_site = 0;
+      for (int idx = 1; idx <= n_cand; idx++) {
+        const int k = cand_slot[ai][idx - 1];
+        if (k < 0) continue;
+        unsigned int thissad = cand_sad[k];
+        if (thissad < s[i].bestsad) {
+          const FULLPEL_MV this_mv = {
+            s[i].best_mv.row + (site[idx].mv.row * prec_multiplier),
+            s[i].best_mv.col + (site[idx].mv.col * prec_multiplier)
+          };
+          thissad += mvsad_err_cost(this_mv, mv_cost_params);
+          if (thissad < s[i].bestsad) {
+            s[i].bestsad = thissad;
+            best_site = idx;
+          }
+        }
+      }
+
+      if (best_site != 0) {
+        if (s[i].second_best) *s[i].second_best = s[i].best_mv;
+        s[i].best_mv.row += site[best_site].mv.row * prec_multiplier;
+        s[i].best_mv.col += site[best_site].mv.col * prec_multiplier;
+        s[i].best_address +=
+            (site[best_site].mv.row * prec_multiplier) * ref_stride +
+            (site[best_site].mv.col * prec_multiplier);
+        s[i].is_off_center = 1;
+      }
+
+      if (s[i].is_off_center == 0) s[i].num00++;
+
+      int st = step;
+      if (best_site == 0) {
+        while (s[i].next_step_size == cfg->radius[st] && st > 2) {
+          s[i].num00++;
+          --st;
+          s[i].next_step_size = cfg->radius[st - 1];
+        }
+      }
+      s[i].cur_step = st - 1;
+    }
+  }
+}
+
 /* AV2_GPU_FIELD_SEARCH=1: dual-basin wrapper.
  *
  * Tail A is the unchanged diamond_tail() from the caller's start mv - exactly
@@ -4016,47 +4186,82 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
   const int served = avm_field_search(ms_params, start_mv, &field_mv);
   g_field_us_field += avm_field_now_us() - t_field0;
 
-  /* Tail A: the baseline search, always. */
-  int num_a = 0;
-  FULLPEL_MV best_a, second_a = never;
-  const double t_a0 = avm_field_now_us();
-  const int cost_a =
-      diamond_tail(start_mv, ms_params, search_step, &num_a, &best_a, &second_a);
-  g_field_us_tail += avm_field_now_us() - t_a0;
-
   FULLPEL_MV start_a = start_mv;
   clamp_fullmv(&start_a, &ms_params->mv_limits);
 
-  int use_b = 0;
-  int cost_b = 0, num_b = 0;
-  FULLPEL_MV best_b, second_b = never;
-  if (served && (field_mv.row != start_a.row || field_mv.col != start_a.col)) {
+  const int run_b =
+      served && (field_mv.row != start_a.row || field_mv.col != start_a.col);
+  const int batched = run_b && avm_tail_batch_eligible(ms_params);
+
+  int num_a = 0, num_b = 0, cost_a = 0, cost_b = 0;
+  FULLPEL_MV best_a = start_a, best_b = field_mv;
+  FULLPEL_MV second_a = never, second_b = never;
+
+  if (batched) {
+    const struct buf_2d *const src = ms_params->ms_buffers.src;
+    const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+    avm_tail_state st[2];
+    memset(st, 0, sizeof(st));
+    FULLPEL_MV start_b = field_mv;
+    clamp_fullmv(&start_b, &ms_params->mv_limits);
+    st[0].best_mv = start_a;
+    st[1].best_mv = start_b;
+    st[0].best_address = get_buf_from_fullmv(ref, &start_a);
+    st[1].best_address = get_buf_from_fullmv(ref, &start_b);
+    st[0].bestsad =
+        ms_params->sdf(src->buf, src->stride, st[0].best_address, ref->stride) +
+        mvsad_err_cost(st[0].best_mv, &ms_params->mv_cost_params);
+    st[1].bestsad =
+        ms_params->sdf(src->buf, src->stride, st[1].best_address, ref->stride) +
+        mvsad_err_cost(st[1].best_mv, &ms_params->mv_cost_params);
+    st[0].second_best = &second_a;
+    st[1].second_best = &second_b;
+    const double tb0 = avm_field_now_us();
+    avm_tail_batch(st, 2, ms_params, search_step);
+    g_field_us_tail += avm_field_now_us() - tb0;
+    cost_a = (int)st[0].bestsad;
+    best_a = st[0].best_mv;
+    num_a = st[0].num00;
+    cost_b = (int)st[1].bestsad;
+    best_b = st[1].best_mv;
+    num_b = st[1].num00;
     g_field_b_run++;
-    const double t_b0 = avm_field_now_us();
-    cost_b = diamond_tail(field_mv, ms_params, search_step, &num_b, &best_b,
-                          &second_b);
-    g_field_us_tail += avm_field_now_us() - t_b0;
-    if (cost_b < cost_a) {
-      const int margin = avm_field_margin();
-      const int margin_sad = avm_field_margin_sad();
-      if (margin_sad > 0) {
-        const int spb = ms_params->mv_cost_params.mv_costs
-                            ? ms_params->mv_cost_params.mv_costs->sadperbit
-                            : 0;
-        use_b = (long long)cost_b + (long long)margin_sad * spb <
-                (long long)cost_a;
-      } else {
-        /* margin=0 is the phase-1d rule; ties keep Tail A. */
-        use_b = (long long)cost_b * 100 <
-                (long long)cost_a * (100 - margin);
-      }
+    g_field_batch_n++;
+  } else {
+    /* Tail A: the baseline search, always. */
+    const double t_a0 = avm_field_now_us();
+    cost_a = diamond_tail(start_mv, ms_params, search_step, &num_a, &best_a,
+                          &second_a);
+    g_field_us_tail += avm_field_now_us() - t_a0;
+    if (run_b) {
+      g_field_b_run++;
+      const double t_b0 = avm_field_now_us();
+      cost_b = diamond_tail(field_mv, ms_params, search_step, &num_b, &best_b,
+                            &second_b);
+      g_field_us_tail += avm_field_now_us() - t_b0;
     }
-    if (use_b) {
-      g_field_b_chosen++;
-      g_field_saved += (unsigned long long)(cost_a - cost_b);
+  }
+  if (served && !run_b) g_field_b_same++;
+
+  int use_b = 0;
+  if (run_b && cost_b < cost_a) {
+    const int margin = avm_field_margin();
+    const int margin_sad = avm_field_margin_sad();
+    if (margin_sad > 0) {
+      const int spb = ms_params->mv_cost_params.mv_costs
+                          ? ms_params->mv_cost_params.mv_costs->sadperbit
+                          : 0;
+      use_b =
+          (long long)cost_b + (long long)margin_sad * spb < (long long)cost_a;
+    } else {
+      /* margin=0 is the phase-1d rule; ties keep Tail A. */
+      use_b =
+          (long long)cost_b * 100 < (long long)cost_a * (100 - margin);
     }
-  } else if (served) {
-    g_field_b_same++;
+  }
+  if (use_b) {
+    g_field_b_chosen++;
+    g_field_saved += (unsigned long long)(cost_a - cost_b);
   }
 
   if (use_b) {

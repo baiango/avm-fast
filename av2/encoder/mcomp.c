@@ -2779,6 +2779,7 @@ static void gpu_queue_check_report(void) {
 #define AVM_FIELD_MAX_FIELDS 512
 #define AVM_FIELD_MAX_CAND 32
 #define AVM_FIELD_DEFAULT_K 8
+#define AVM_FIELD_DEFAULT_MARGIN 20
 
 /* One stored position: pixel-only (the field never sees an mv cost). */
 typedef struct {
@@ -2871,6 +2872,33 @@ static int avm_field_k(void) {
   return k;
 }
 
+/* Tail B gate (phase 1e). B must beat A by a margin before the search leaves
+ * the baseline basin:
+ *   AV2_GPU_FIELD_MARGIN=p:  cost_B * 100 < cost_A * (100 - p)  (percent)
+ *   AV2_GPU_FIELD_MARGIN_SAD=k: cost_B + k * sadperbit < cost_A  (lambda-scaled)
+ * margin 0 is phase-1d behaviour; the default is the sweep's winner (20%). When
+ * AV2_GPU_FIELD_MARGIN_SAD is set it replaces the percent rule. */
+static int avm_field_margin(void) {
+  static int m = -1;
+  if (m < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_MARGIN");
+    m = (e && *e) ? atoi(e) : AVM_FIELD_DEFAULT_MARGIN;
+    if (m < 0) m = 0;
+    if (m > 100) m = 100;
+  }
+  return m;
+}
+
+static int avm_field_margin_sad(void) {
+  static int m = -1;
+  if (m < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_MARGIN_SAD");
+    m = (e && *e) ? atoi(e) : 0;
+    if (m < 0) m = 0;
+  }
+  return m;
+}
+
 static void avm_field_report(void) {
   unsigned long total = 0, declined = 0;
   for (int i = 0; i < AVM_FIELD_REASONS; i++) {
@@ -2890,9 +2918,11 @@ static void avm_field_report(void) {
               g_field_reason[i], avm_field_reason_name[i]);
   }
   fprintf(stderr,
-          "avm_gpu: field dual: %lu same start, %lu Tail B run, %lu Tail B "
-          "chosen, RD saved %llu (%.3f per served search, %.2f per choice)\n",
-          g_field_b_same, g_field_b_run, g_field_b_chosen, g_field_saved,
+          "avm_gpu: field dual: margin %d%% (sad-margin %d), %lu same start, "
+          "%lu Tail B run, %lu Tail B chosen, RD saved %llu (%.3f per served "
+          "search, %.2f per choice)\n",
+          avm_field_margin(), avm_field_margin_sad(), g_field_b_same,
+          g_field_b_run, g_field_b_chosen, g_field_saved,
           g_field_reason[AVM_FIELD_SERVED]
               ? (double)g_field_saved / (double)g_field_reason[AVM_FIELD_SERVED]
               : 0.0,
@@ -4006,7 +4036,21 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
     cost_b = diamond_tail(field_mv, ms_params, search_step, &num_b, &best_b,
                           &second_b);
     g_field_us_tail += avm_field_now_us() - t_b0;
-    use_b = cost_b < cost_a; /* ties keep Tail A */
+    if (cost_b < cost_a) {
+      const int margin = avm_field_margin();
+      const int margin_sad = avm_field_margin_sad();
+      if (margin_sad > 0) {
+        const int spb = ms_params->mv_cost_params.mv_costs
+                            ? ms_params->mv_cost_params.mv_costs->sadperbit
+                            : 0;
+        use_b = (long long)cost_b + (long long)margin_sad * spb <
+                (long long)cost_a;
+      } else {
+        /* margin=0 is the phase-1d rule; ties keep Tail A. */
+        use_b = (long long)cost_b * 100 <
+                (long long)cost_a * (100 - margin);
+      }
+    }
     if (use_b) {
       g_field_b_chosen++;
       g_field_saved += (unsigned long long)(cost_a - cost_b);

@@ -26,6 +26,32 @@ the gate's ~25 us, dispatch latency becomes ~0.06 s instead of ~4.5 s, against
 ~0.8 s of CPU work for the same population — the first configuration that can
 beat pristine.
 
+## Correction (measured against the code, before implementing)
+
+The ceiling above counts searches **summed over the blocks of a superblock**. It
+is *not* a batch available at one call site, and the earlier premise "their
+block/start mv/ref mv/window/ladder are known when the block is reached" is only
+true for the **first** search of each (block, reference):
+
+- `av2_single_motion_search()` (`motion_search_facade.c:170-237`) builds its
+  candidate list `cand[m].fmv` *before* the search loop, so one call knows
+  several starts - but that path is never entered on these clips (its call
+  counter stays zero).
+- The hot path, `av2_simple_motion_search*()`, issues exactly one full-pel search
+  per (block, reference); its start is `av2_get_ref_mv(x, ref_idx)` for that
+  reference only.
+- `full_pixel_diamond()`'s second call uses `step_param + n`, where `n` is the
+  first call's result - sequential by construction.
+
+So at any given call site the batch is 1 search (or 2 with `pre[1]` compound,
+which is the 1.7% measured). Reaching ~173 per dispatch therefore requires
+evaluating **several blocks' searches before any of them is consumed** - i.e.
+running the partition search's sibling nodes' full-pel searches first and
+choosing afterwards. That is a larger change than this file first assumed: the
+RD loop would evaluate candidates without pruning *and* keep the original
+comparison order, so the stream stays identical, but the work doubles or worse
+for the nodes pruning would have skipped.
+
 ## Design
 
 1. **Flag** `AV2_GPU_QUEUE_DEFER_SB=1`, default off. The default path must stay

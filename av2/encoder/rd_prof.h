@@ -30,7 +30,10 @@ extern "C" {
  * the only cost is a branch on a cached flag and the bitstream is unchanged. */
 typedef enum {
   RD_PROF_SB,        // pick_sb_modes (one partition block)
-  RD_PROF_PICK_INTER,  // av2_rd_pick_inter_mode_sb
+  RD_PROF_PICK_INTER,  // av2_rd_pick_inter_mode_sb (first, warmstart bound)
+  // av2_rd_pick_inter_mode_sb re-run after the warmstart bound rejected every
+  // mode (the second entry for the same partition block).
+  RD_PROF_PICK_RERUN,
   RD_PROF_PICK_INTRA,  // av2_rd_pick_intra_mode_sb
   RD_PROF_ISETUP,    // set_params_rd_pick_inter_mode (ref/pred buffer setup)
   RD_PROF_IREFMV,    // setup_buffer_ref_mvs_inter

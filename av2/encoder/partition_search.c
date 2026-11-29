@@ -805,11 +805,13 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
       av2_rd_pick_inter_mode_sb(
           cpi, tile_data, x, rd_cost, bsize, ctx,
           warmstart_applied ? warmstart_bound : best_rd.rdcost);
+      RD_PROF_EXIT(RD_PROF_PICK_INTER);
       if (warmstart_applied && rd_cost->rate == INT_MAX) {
+        RD_PROF_ENTER(RD_PROF_PICK_RERUN);
         av2_rd_pick_inter_mode_sb(cpi, tile_data, x, rd_cost, bsize, ctx,
                                   best_rd.rdcost);
+        RD_PROF_EXIT(RD_PROF_PICK_RERUN);
       }
-      RD_PROF_EXIT(RD_PROF_PICK_INTER);
     }
     // Dry pass: record the rd it achieved, to bound the wet pass on this block.
     if (x->apply_dry_pass_shortcuts && rd_cost->rate != INT_MAX) {

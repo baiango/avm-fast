@@ -26,6 +26,7 @@ int avm_rd_prof_on = -1;
 static const char *const rd_prof_name[RD_PROF_STEPS] = {
   "pick_sb_modes",
   "av2_rd_pick_inter_mode_sb",
+  "av2_rd_pick_inter_mode_sb (rerun)",
   "av2_rd_pick_intra_mode_sb",
   "  set_params_rd_pick_inter_mode",
   "    setup_buffer_ref_mvs_inter",
@@ -71,6 +72,19 @@ static double g_class_us[RD_PROF_STEPS][RD_PROF_CLASSES];
 static int64_t g_class_calls[RD_PROF_STEPS][RD_PROF_CLASSES];
 static double g_bsize_us[RD_PROF_STEPS][BLOCK_SIZES_ALL];
 static int64_t g_bsize_calls[RD_PROF_STEPS][BLOCK_SIZES_ALL];
+// Direct parent -> child time at one block size, so a step's own cost can be
+// computed per size without charging time from a different caller of the same
+// child step.
+static double g_child_b_us[RD_PROF_STEPS][RD_PROF_STEPS][BLOCK_SIZES_ALL];
+// The same timers split by mode-search pass inside the partition block:
+// pass 0 is the first av2_rd_pick_inter_mode_sb call, pass 1 is the warmstart
+// re-run. Indexed [pass][step][bsize].
+static double g_pass_us[2][RD_PROF_STEPS][BLOCK_SIZES_ALL];
+static int64_t g_pass_calls[2][RD_PROF_STEPS][BLOCK_SIZES_ALL];
+// Trials logged by block size and mode class, split by which search loop
+// logged them: 0 unknown, 1 first inter pick, 2 warmstart re-run, 3 intra pick.
+static int64_t g_trial_pass[4][BLOCK_SIZES_ALL][RD_PROF_CLASSES];
+static int64_t g_trial_pass_total[4][BLOCK_SIZES_ALL];
 
 // Number of partition blocks whose modes were evaluated and the bsize tally.
 static int64_t g_blocks;
@@ -81,10 +95,15 @@ static int g_step_stack[RD_PROF_MAX_DEPTH];
 static struct avm_usec_timer g_timer_stack[RD_PROF_MAX_DEPTH];
 static int g_cls_stack[RD_PROF_MAX_DEPTH];
 static int g_bsize_stack[RD_PROF_MAX_DEPTH];
+static int g_pick_stack[RD_PROF_MAX_DEPTH];
 static uint8_t g_dup_stack[RD_PROF_MAX_DEPTH];
 static int g_depth;
 static int g_cls = -1;
 static int g_bsize = -1;
+// Which mode-search loop the code is in: 0 none, 1 first inter pick, 2
+// warmstart re-run, 3 intra pick. A trial inherits it, so trials can be split
+// by loop and re-run time can be told from first-pass time.
+static int g_pick;
 static int64_t g_unbalanced;  // enter/exit bookkeeping errors.
 
 // Repetition counter: open-addressed table of hashed trials (position, bsize,
@@ -103,6 +122,22 @@ static int64_t g_rep_redundant;  // extra evaluations of those keys
 static int64_t g_rep_overflow;
 static int64_t g_rep_trials_by_cls[RD_PROF_CLASSES];
 static int64_t g_rep_redundant_by_cls[RD_PROF_CLASSES];
+
+// Own time of a step at one block size: its inclusive time at that size minus
+// the time its direct children spent under it at that size.
+static double rd_prof_own_us(int step, int bsize) {
+  double own = g_bsize_us[step][bsize];
+  for (int j = 0; j < RD_PROF_STEPS; ++j)
+    own -= g_child_b_us[step][j][bsize];
+  return own;
+}
+
+static int rd_prof_bsize_wh(int w, int h) {
+  for (int b = 0; b < BLOCK_SIZES_ALL; ++b) {
+    if (block_size_wide[b] == w && block_size_high[b] == h) return b;
+  }
+  return -1;
+}
 
 static void rd_prof_report(void) {
   const double part_ms = g_us[RD_PROF_SB] / 1000.0;
@@ -181,6 +216,90 @@ static void rd_prof_report(void) {
   }
 
   fprintf(stderr,
+          "rd_prof: warmstart re-run split by block size: pick = first "
+          "av2_rd_pick_inter_mode_sb entry, rerun = second entry for the same "
+          "pick_sb_modes block\n");
+  fprintf(stderr,
+          "rd_prof: %-10s %8s %8s %8s %7s %10s %10s %10s %10s %9s %9s %8s "
+          "%10s %10s\n",
+          "size", "blocks", "pick", "rerun", "rerun%", "pick ms", "pick own",
+          "rerun ms", "rerun own", "int-tri", "re-tri", "tri/blk", "us/tri",
+          "re us/tri");
+  for (int k = 0; k < num_sizes; ++k) {
+    const int b = sizes[k];
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%dx%d", block_size_wide[b],
+             block_size_high[b]);
+    const int64_t blocks = g_blocks_by_bsize[b];
+    const int64_t pick = g_bsize_calls[RD_PROF_PICK_INTER][b];
+    const int64_t rerun = g_bsize_calls[RD_PROF_PICK_RERUN][b];
+    const int64_t tri = g_trial_pass_total[1][b];
+    const int64_t re_tri = g_trial_pass_total[2][b];
+    fprintf(stderr,
+            "rd_prof: %-10s %8lld %8lld %8lld %6.1f%% %10.1f %10.1f %10.1f "
+            "%10.1f %9lld %9lld %8.1f %10.2f %10.2f\n",
+            buf, (long long)blocks, (long long)pick, (long long)rerun,
+            pick > 0 ? 100.0 * rerun / pick : 0.0,
+            g_bsize_us[RD_PROF_PICK_INTER][b] / 1000.0,
+            rd_prof_own_us(RD_PROF_PICK_INTER, b) / 1000.0,
+            g_bsize_us[RD_PROF_PICK_RERUN][b] / 1000.0,
+            rd_prof_own_us(RD_PROF_PICK_RERUN, b) / 1000.0, (long long)tri,
+            (long long)re_tri, blocks > 0 ? (double)tri / blocks : 0.0,
+            tri > 0 ? g_bsize_us[RD_PROF_PICK_INTER][b] / (double)tri : 0.0,
+            re_tri > 0 ? g_bsize_us[RD_PROF_PICK_RERUN][b] / (double)re_tri
+                       : 0.0);
+  }
+
+  fprintf(stderr,
+          "rd_prof: trials by mode class per block size, first inter pick / "
+          "re-run / intra pick\n");
+  fprintf(stderr, "rd_prof: %-10s", "size");
+  for (int c = 0; c < RD_PROF_CLASSES; ++c)
+    fprintf(stderr, " %-23s", rd_prof_class_name[c]);
+  fprintf(stderr, "\n");
+  for (int k = 0; k < num_sizes; ++k) {
+    const int b = sizes[k];
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%dx%d", block_size_wide[b],
+             block_size_high[b]);
+    fprintf(stderr, "rd_prof: %-10s", buf);
+    for (int c = 0; c < RD_PROF_CLASSES; ++c)
+      fprintf(stderr, " %7lld/%-7lld/%-7lld", (long long)g_trial_pass[1][b][c],
+              (long long)g_trial_pass[2][b][c],
+              (long long)g_trial_pass[3][b][c]);
+    fprintf(stderr, "\n");
+  }
+
+  static const int focus_steps[] = {
+    RD_PROF_PICK_INTER, RD_PROF_PICK_RERUN, RD_PROF_IHANDLE, RD_PROF_IEVAL,
+    RD_PROF_IPRED,      RD_PROF_IMM,        RD_PROF_ITX,     RD_PROF_ISKIP,
+    RD_PROF_AISRCH,     RD_PROF_PICK_INTRA, RD_PROF_ASBY,    RD_PROF_AUV,
+  };
+  static const int focus_sizes[][2] = { { 128, 128 }, { 64, 64 }, { 32, 32 } };
+  for (int s = 0; s < 3; ++s) {
+    const int b = rd_prof_bsize_wh(focus_sizes[s][0], focus_sizes[s][1]);
+    if (b < 0 || g_blocks_by_bsize[b] == 0) continue;
+    fprintf(stderr,
+            "rd_prof: %dx%d mode-search pass split, inclusive ms (calls), "
+            "first / re-run\n",
+            focus_sizes[s][0], focus_sizes[s][1]);
+    fprintf(stderr, "rd_prof: %-36s %14s %14s %8s\n", "step", "first",
+            "rerun", "rerun%");
+    for (int f = 0; f < (int)(sizeof(focus_steps) / sizeof(focus_steps[0]));
+         ++f) {
+      const int i = focus_steps[f];
+      const double u0 = g_pass_us[0][i][b];
+      const double u1 = g_pass_us[1][i][b];
+      if (g_pass_calls[0][i][b] == 0 && g_pass_calls[1][i][b] == 0) continue;
+      fprintf(stderr, "rd_prof: %-36s %8.1f (%5lld) %8.1f (%5lld) %7.1f%%\n",
+              rd_prof_name[i], u0 / 1000.0,
+              (long long)g_pass_calls[0][i][b], u1 / 1000.0,
+              (long long)g_pass_calls[1][i][b],
+              u0 + u1 > 0 ? 100.0 * u1 / (u0 + u1) : 0.0);
+    }
+  }
+
+  fprintf(stderr,
           "rd_prof: repetition: trials %lld, distinct %lld, evaluated more "
           "than once %lld, redundant evaluations %lld (%.1f%% of trials)\n",
           (long long)g_rep_trials, (long long)g_rep_distinct,
@@ -228,6 +347,10 @@ void avm_rd_prof_enter(int step, int cls, int bsize) {
   g_dup_stack[g_depth] = 0;
   g_cls_stack[g_depth] = g_cls;
   g_bsize_stack[g_depth] = g_bsize;
+  g_pick_stack[g_depth] = g_pick;
+  if (step == RD_PROF_PICK_INTER) g_pick = 1;
+  else if (step == RD_PROF_PICK_RERUN) g_pick = 2;
+  else if (step == RD_PROF_PICK_INTRA) g_pick = 3;
   if (cls >= 0) g_cls = cls;
   if (bsize >= 0) g_bsize = bsize;
   avm_usec_timer_start(&g_timer_stack[g_depth]);
@@ -252,6 +375,9 @@ void avm_rd_prof_exit(int step) {
   if (g_bsize >= 0 && g_bsize < BLOCK_SIZES_ALL) {
     g_bsize_us[step][g_bsize] += elapsed;
     g_bsize_calls[step][g_bsize]++;
+    const int pass = g_pick == 2 ? 1 : 0;
+    g_pass_us[pass][step][g_bsize] += elapsed;
+    g_pass_calls[pass][step][g_bsize]++;
   }
   if (g_dup_stack[g_depth]) {
     g_dup_us[step] += elapsed;
@@ -261,9 +387,12 @@ void avm_rd_prof_exit(int step) {
     const int parent = g_step_stack[g_depth - 1];
     g_child_us[parent][step] += elapsed;
     g_child_calls[parent][step]++;
+    if (g_bsize >= 0 && g_bsize < BLOCK_SIZES_ALL)
+      g_child_b_us[parent][step][g_bsize] += elapsed;
   }
   g_cls = g_cls_stack[g_depth];
   g_bsize = g_bsize_stack[g_depth];
+  g_pick = g_pick_stack[g_depth];
 }
 
 void avm_rd_prof_block(int mi_row, int mi_col, int bsize) {
@@ -300,6 +429,11 @@ void avm_rd_prof_trial(int mi_row, int mi_col, int bsize, int mode, int rf0,
                                                         : RD_PROF_CLASS_SINGLE;
   g_rep_trials++;
   g_rep_trials_by_cls[cls]++;
+  if (g_bsize >= 0 && g_bsize < BLOCK_SIZES_ALL) {
+    const int pick = g_pick >= 0 && g_pick < 4 ? g_pick : 0;
+    g_trial_pass[pick][g_bsize][cls]++;
+    g_trial_pass_total[pick][g_bsize]++;
+  }
   if (!g_rep_key) return;
 
   uint64_t h = 0xcbf29ce484222325ull;

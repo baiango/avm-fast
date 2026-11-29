@@ -1,0 +1,63 @@
+# AV2_GPU_QUEUE_DEFER_SB — superblock-level deferral (the remaining lever)
+
+M2's speed bar (GPU faster than CPU on the encoder's own work) is not met. This
+file is the measured design for the one remaining change, so the next session
+can start implementing instead of re-deriving it.
+
+## Why it is the only lever
+
+Everything below is measured on the RTX 3080, 640x360, 10 frames, cpu-used 8:
+
+| quantity | value |
+|---|---|
+| pristine encode | 18.4–18.9 s |
+| queue, memo + DEFER | 25.08 s, 73,505 dispatches, 75,200 searches |
+| queue, plain | ~35.6 s |
+| searches per dispatch | 1.02 |
+| round trip per dispatch | ~62 us (the completion spin is 3.6–4.5 s of the gap) |
+| kernel cost per search | 36–50 ns at queue width 1024 (gate) |
+| pre[1] pooling | 1.7% of searches, 35 of 73,540 dispatches saved |
+| tile speculation (earlier attempts) | 1.7–7.6% hits — the mv window is `ref_mv`-derived and part of the exact key, so guessing it can only miss |
+| **batch ceiling** (`AV2_GPU_QUEUE_BATCH_STATS=1`) | **2,234 superblocks, 386,394 searches, mean 173.0, max 14,128; 1,223 SBs >= 64, 717 SBs >= 100 |
+
+The ceiling says the searches exist in batches of ~173 per superblock; the RD
+loop merely issues them one at a time. At ~2,200 dispatches (386,394 / 173) and
+the gate's ~25 us, dispatch latency becomes ~0.06 s instead of ~4.5 s, against
+~0.8 s of CPU work for the same population — the first configuration that can
+beat pristine.
+
+## Design
+
+1. **Flag** `AV2_GPU_QUEUE_DEFER_SB=1`, default off. The default path must stay
+   byte-identical (`md5 92d2683b`) at all times.
+2. **Capture** (in `av2_rd_pick_inter_mode_sb`, `av2/encoder/rdopt.c:9445`, and
+   the surrounding partition loop): for each block the RD loop is about to
+   search, record the queue inputs — dense source block, start mv, ref mv
+   (`mv_cost_params.full_ref_mv`), window (`mv_limits`), ladder (site table +
+   per-step counts + `radius`) — into a per-superblock buffer. All of these are
+   known at the moment the block is reached.
+3. **Flush** once per 128x128 superblock (or when the buffer fills): one
+   `avm_gpu_hook_search_queue()` call using the landed plane tables, per-search
+   `plane_idx`, per-plane strides and `ref_spans`.
+4. **Consume** through the existing exact memo: key = (src block, bsize, start
+   mv, ref mv, window, ladder, plane, content signature). `diamond_search_sad`
+   already looks the table up first; nothing in its control flow changes.
+5. **Rollback** is free: an answer the RD pruning never consumes is simply never
+   read. No encoder state changes from a speculative search.
+
+## Verification checklist
+
+- [ ] `AV2_GPU_QUEUE_CHECK=1` → 0 mismatches with `priced > 0` and 0 declined
+- [ ] `ctest -R avm_gpu_cuda_` → 13/13
+- [ ] 10 frames: md5 `92d2683b` for pristine, queue and queue+DEFER_SB
+- [ ] report dispatch count and time; target ~2,200 dispatches
+- [ ] `AV2_GPU_QUEUE_BATCH_STATS=1` distribution for context
+
+## What is already landed for it (verified)
+
+- `avm_gpu_cuda_diamond_multi`: plane pointer table + per-search `plane_idx` + per-plane strides (`f8b4ad26b5`)
+- 16-slot resident planes with invalidate-on-key-change (`3a1fb1f376`)
+- per-search plane pointers in the queue API (`14c4ad8004`)
+- `AV2_GPU_QUEUE_DEFER` two-plane pooling (`a9c52a464c`)
+- exact memo (`AV2_GPU_QUEUE_MEMO=1`, 71% hit rate), decline-reason counters, `priced > 0` guard
+- RD term and downsampled SAD replicated in the kernel; CPU mirror in `gpu_sad_ladder()`

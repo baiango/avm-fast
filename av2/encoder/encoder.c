@@ -3083,6 +3083,25 @@ static void avm_band_search(AV2_COMP *cpi, AV2_COMMON *cm, MACROBLOCKD *xd) {
  *
  * \ingroup high_level_algo
  */
+/* AV2_LR_PROF=1: split loop restoration into its search (Wiener/SGRPROJ
+ * coefficient estimation and unit decisions) and its filter application. The
+ * two halves have different fixes, so the split is measured before any
+ * optimization. */
+static struct avm_usec_timer g_lr_timer;
+static double g_lr_search_us, g_lr_apply_us;
+static void lr_prof_report(void) {
+  fprintf(stderr, "lr_prof: search %.1f ms, apply %.1f ms\n",
+          g_lr_search_us / 1000.0, g_lr_apply_us / 1000.0);
+}
+static int lr_prof_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_LR_PROF") != NULL;
+    if (on) atexit(lr_prof_report);
+  }
+  return on;
+}
+
 static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
                                    MACROBLOCKD *xd, int use_restoration,
                                    int use_cdef, int use_gdf) {
@@ -3238,8 +3257,15 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
   else {
     if (use_gdf) save_tile_row_boundary_lines(&cm->cur_frame->buf, 0, cm, 1);
   }
+  const int lr_prof = lr_prof_on();
+  if (lr_prof) avm_usec_timer_start(&g_lr_timer);
   if (use_restoration) {
     av2_pick_filter_restoration(cpi->source, cpi);
+    if (lr_prof) {
+      avm_usec_timer_mark(&g_lr_timer);
+      g_lr_search_us += (double)avm_usec_timer_elapsed(&g_lr_timer);
+      avm_usec_timer_start(&g_lr_timer);
+    }
     if (cm->rst_info[0].frame_restoration_type != RESTORE_NONE ||
         cm->rst_info[1].frame_restoration_type != RESTORE_NONE ||
         cm->rst_info[2].frame_restoration_type != RESTORE_NONE) {
@@ -3258,6 +3284,10 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
     cm->rst_info[0].frame_restoration_type = RESTORE_NONE;
     cm->rst_info[1].frame_restoration_type = RESTORE_NONE;
     cm->rst_info[2].frame_restoration_type = RESTORE_NONE;
+  }
+  if (lr_prof) {
+    avm_usec_timer_mark(&g_lr_timer);
+    g_lr_apply_us += (double)avm_usec_timer_elapsed(&g_lr_timer);
   }
 
   if (use_gdf) {

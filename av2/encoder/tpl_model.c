@@ -590,8 +590,17 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   /* AV2_GPU_QUEUE_TPL=1: the block's independent full-pel searches, priced in
    * one dispatch and left in the exact memo. Off by default; when it is off -
    * or the queue or memo is - this is a call that returns 0. */
-  tpl_queue_block(cpi, x, mi_row, mi_col, src_mb_buffer, src_stride, bsize,
-                  ref_ptr, centers, refmv_counts);
+  /* The switch is tested HERE, before the gather: building the block's
+   * per-reference search setups costs real time, and with the switch off this
+   * path added ~0.3 s to a default 10-frame encode while changing nothing. */
+  static int tpl_queue_on = -1;
+  if (tpl_queue_on < 0) {
+    const char *e = getenv("AV2_GPU_QUEUE_TPL");
+    tpl_queue_on = e && !strcmp(e, "1");
+  }
+  if (tpl_queue_on)
+    tpl_queue_block(cpi, x, mi_row, mi_col, src_mb_buffer, src_stride, bsize,
+                    ref_ptr, centers, refmv_counts);
 #endif
 
   /* Phase 2: the searches themselves, in the original order. */

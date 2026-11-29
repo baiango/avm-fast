@@ -2704,6 +2704,21 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
           : (MV_PRECISION_ONE_PEL - ms_params->mv_cost_params.pb_mv_precision);
   const int prec_multiplier = (1 << prec_shift);
 
+#if !defined(AVM_GPU_HOOKS)
+  /* No-GPU build: the port's hook state is compiled out, but the shared loop
+   * below still names it in branches that are always false here. Giving the
+   * names inert values keeps this file building without CUDA - upstream builds
+   * in that configuration and so must the port. */
+  const int gpu_sad_on = 0;
+  const int g_mv_on = 0;
+  const FULLPEL_MV mv_centre = { 0, 0 };
+  int mv_max_r = 0;
+  unsigned long mv_sites = 0;
+  const int q_valid = 0;
+  int q_total = 0, q_row = 0, q_col = 0, q_num00 = 0, q_improved = 0;
+#define GPU_PRICE_SEEN 8
+#endif
+
   assert(is_this_mv_precision_compliant(
       get_mv_from_fullmv(&start_mv),
       ms_params->mv_cost_params.pb_mv_precision));
@@ -3350,6 +3365,12 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
   }
   return bestsad;
 }
+
+#if !defined(AVM_GPU_HOOKS)
+/* No-GPU build: there is no profiling wrapper, so the search is the plain
+ * function. Upstream calls diamond_search_sad() here; the port must still. */
+#define diamond_search_sad diamond_search_sad_impl
+#endif
 
 #if defined(AVM_GPU_HOOKS)
 /* AV2_GPU_QUEUE_PROF: the CPU search's own cost, which is what the queue has to

@@ -140,10 +140,10 @@ static int64_t g_lr2_child_calls[LR2_STEPS][LR2_STEPS];
 // Work counters for compute_stats_for_wienerns_filter(), the dominant step.
 // They say how much of its 1.09 s is per-pixel least-squares accumulation
 // (one tap-vector extraction and one num_feat*(num_feat+1)/2 correlation
-// update per classified pixel) versus per-class re-scanning of the RU (the
-// class loop walks the whole RU rectangle once per class to test membership).
+// update per classified pixel) versus re-scanning of the RU. The scan walks
+// the whole RU rectangle once and classifies each pixel as it goes.
 static double g_lr2_stat_area;    // RU pixels scanned once (sum over calls)
-static double g_lr2_stat_scans;   // RU pixels scanned including the class loop
+static double g_lr2_stat_scans;   // RU pixels actually visited
 static double g_lr2_stat_pixels;  // pixels that contributed to A/b
 static double g_lr2_stat_taps;    // tap extractions (pixels * end_pixel)
 static int g_lr2_stat_num_feat = -1;
@@ -163,7 +163,7 @@ static void lr2_stat_account(const RestorationTileLimits *limits,
   int64_t pixels = 0;
   for (int c = 0; c < num_classes; ++c) pixels += num_pixels_in_class[c];
   g_lr2_stat_area += area;
-  g_lr2_stat_scans += area * (double)num_classes;
+  g_lr2_stat_scans += area;
   g_lr2_stat_pixels += (double)pixels;
   g_lr2_stat_taps += (double)pixels * (double)end_pixel;
   if (g_lr2_stat_num_feat < 0) {
@@ -1857,65 +1857,69 @@ static int64_t compute_stats_for_wienerns_filter(
                               : nsfilter_params->nsfilter_config.num_pixels;
   const int num_feat = nsfilter_params->ncoeffs;
 
+  // Single pass over the RU rectangle: each pixel is classified once and its
+  // taps are extracted once, then accumulated into the A/b block of its own
+  // class. Within a class the pixels are still visited in row-major order,
+  // exactly as the old per-class scan did, so the floating-point summation
+  // order (and hence the bitstream) is unchanged.
   int64_t real_sse = 0;  // for debuggung purposes
-  for (int c_id = 0; c_id < num_classes; ++c_id) {
-    for (int i = limits->v_start; i < limits->v_end; ++i) {
-      for (int j = limits->h_start; j < limits->h_end; ++j) {
-        int dgd_id = i * dgd_stride + j;
-        int src_id = i * src_stride + j;
+  for (int i = limits->v_start; i < limits->v_end; ++i) {
+    for (int j = limits->h_start; j < limits->h_end; ++j) {
+      int dgd_id = i * dgd_stride + j;
+      int src_id = i * src_stride + j;
 
-        // Skip pixel if not of sub_class_id.
-        if (num_classes > 1) {
-          const int full_class_id =
-              rui->wiener_class_id[(i >> MI_SIZE_LOG2) *
-                                       rui->wiener_class_id_stride +
-                                   (j >> MI_SIZE_LOG2)];
-          const int sub_class_id = pc_wiener_sub_classify[full_class_id];
-          if (c_id != sub_class_id) continue;
-        }
-
-        int luma_id = i * rui->luma_stride + j;
-        memset(buf, 0, sizeof(buf));
-        for (int k = 0; k < end_pixel; ++k) {
-          const int cross =
-              (is_uv && k >= nsfilter_params->nsfilter_config.num_pixels);
-
-          if (!cross) {
-            const int pos = wienerns_config[k][WIENERNS_BUF_POS];
-            const int r = wienerns_config[k][WIENERNS_ROW_ID];
-            const int c = wienerns_config[k][WIENERNS_COL_ID];
-            if (r == 0 && c == 0) {
-              buf[pos] += 1;
-              continue;
-            }
-            buf[pos] +=
-                clip_base((int16_t)dgd_hbd[(i + r) * dgd_stride + (j + c)] -
-                              (int16_t)dgd_hbd[dgd_id],
-                          bit_depth);
-          } else {
-            const int k2 = k - nsfilter_params->nsfilter_config.num_pixels;
-            const int pos = wienerns_config2[k2][WIENERNS_BUF_POS];
-            const int r = wienerns_config2[k2][WIENERNS_ROW_ID];
-            const int c = wienerns_config2[k2][WIENERNS_COL_ID];
-
-            buf[pos] += clip_base(
-                (int16_t)luma_hbd[(i + r) * rui->luma_stride + (j + c)] -
-                    (int16_t)luma_hbd[luma_id],
-                bit_depth);
-          }
-        }
-        int16_t y;
-        y = ((int64_t)src_hbd[src_id] - dgd_hbd[dgd_id]);
-        av2_accumulate_wienerns_correlation(
-            A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
-        real_sse += (int64_t)y * (int64_t)y;
-        ++num_pixels_in_class[c_id];
+      int c_id = 0;
+      if (num_classes > 1) {
+        const int full_class_id =
+            rui->wiener_class_id[(i >> MI_SIZE_LOG2) *
+                                     rui->wiener_class_id_stride +
+                                 (j >> MI_SIZE_LOG2)];
+        c_id = pc_wiener_sub_classify[full_class_id];
       }
+
+      int luma_id = i * rui->luma_stride + j;
+      memset(buf, 0, sizeof(buf));
+      for (int k = 0; k < end_pixel; ++k) {
+        const int cross =
+            (is_uv && k >= nsfilter_params->nsfilter_config.num_pixels);
+
+        if (!cross) {
+          const int pos = wienerns_config[k][WIENERNS_BUF_POS];
+          const int r = wienerns_config[k][WIENERNS_ROW_ID];
+          const int c = wienerns_config[k][WIENERNS_COL_ID];
+          if (r == 0 && c == 0) {
+            buf[pos] += 1;
+            continue;
+          }
+          buf[pos] +=
+              clip_base((int16_t)dgd_hbd[(i + r) * dgd_stride + (j + c)] -
+                            (int16_t)dgd_hbd[dgd_id],
+                        bit_depth);
+        } else {
+          const int k2 = k - nsfilter_params->nsfilter_config.num_pixels;
+          const int pos = wienerns_config2[k2][WIENERNS_BUF_POS];
+          const int r = wienerns_config2[k2][WIENERNS_ROW_ID];
+          const int c = wienerns_config2[k2][WIENERNS_COL_ID];
+
+          buf[pos] += clip_base(
+              (int16_t)luma_hbd[(i + r) * rui->luma_stride + (j + c)] -
+                  (int16_t)luma_hbd[luma_id],
+              bit_depth);
+        }
+      }
+      int16_t y;
+      y = ((int64_t)src_hbd[src_id] - dgd_hbd[dgd_id]);
+      av2_accumulate_wienerns_correlation(
+          A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
+      real_sse += (int64_t)y * (int64_t)y;
+      ++num_pixels_in_class[c_id];
     }
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    double *const A_class = A + c_id * stride_A;
     for (int k = 0; k < num_feat; ++k) {
       for (int l = k + 1; l < num_feat; ++l) {
-        A[k * num_feat + l + c_id * stride_A] =
-            A[l * num_feat + k + c_id * stride_A];
+        A_class[k * num_feat + l] = A_class[l * num_feat + k];
       }
     }
   }

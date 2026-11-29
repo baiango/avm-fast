@@ -141,8 +141,8 @@ static void cpu_ladder(const uint16_t *src_block, const uint16_t *ref,
     int best_site = 0;
     if (step > 0) next_step_size = radius[step - 1];
     for (int idx = 0; idx < nstep[step]; idx++) {
-      const int r = row + sites[step * 8 + idx * 2];
-      const int c = col + sites[step * 8 + idx * 2 + 1];
+      const int r = row + sites[step * 2 * AVM_GPU_Q_STEP_MAX + idx * 2];
+      const int c = col + sites[step * 2 * AVM_GPU_Q_STEP_MAX + idx * 2 + 1];
       if (r < 0 || c < 0 || r >= limit_rows || c >= limit_cols) continue;
       const unsigned int sad =
           block_sad(src_block, ref + (size_t)r * ref_stride + c, ref_stride,
@@ -158,8 +158,8 @@ static void cpu_ladder(const uint16_t *src_block, const uint16_t *ref,
     if (best_site != 0) {
       second_r = row;
       second_c = col;
-      row += sites[step * 8 + (best_site - 1) * 2];
-      col += sites[step * 8 + (best_site - 1) * 2 + 1];
+      row += sites[step * 2 * AVM_GPU_Q_STEP_MAX + (best_site - 1) * 2];
+      col += sites[step * 2 * AVM_GPU_Q_STEP_MAX + (best_site - 1) * 2 + 1];
       best_r = row;
       best_c = col;
       off_center = 1;
@@ -218,20 +218,21 @@ int main(void) {
 
   /* cfg order: site[step] has radius radius[step], smallest first, and the walk
    * starts at the largest step - as av2_init_dsmotion_compensation() builds it. */
-  int sites[STEPS * 8];
+  int sites[STEPS * 2 * AVM_GPU_Q_STEP_MAX];
   int radius[STEPS], nstep[STEPS];
   for (int s = 0; s < STEPS; s++) {
     const int rad = 1 << s;
     radius[s] = rad;
     nstep[s] = 4;
-    sites[s * 8 + 0] = 0;
-    sites[s * 8 + 1] = -rad;
-    sites[s * 8 + 2] = 0;
-    sites[s * 8 + 3] = rad;
-    sites[s * 8 + 4] = -rad;
-    sites[s * 8 + 5] = 0;
-    sites[s * 8 + 6] = rad;
-    sites[s * 8 + 7] = 0;
+    const int base = s * 2 * AVM_GPU_Q_STEP_MAX;
+    sites[base + 0] = 0;
+    sites[base + 1] = -rad;
+    sites[base + 2] = 0;
+    sites[base + 3] = rad;
+    sites[base + 4] = -rad;
+    sites[base + 5] = 0;
+    sites[base + 6] = rad;
+    sites[base + 7] = 0;
   }
   /* Start 24 full-pel away from the truth, so the ladder has to walk. */
   const int start_r = 24, start_c = 24;

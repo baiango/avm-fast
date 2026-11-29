@@ -617,7 +617,7 @@ static struct {
   const uint16_t *span_seen;
   int stride_seen, rows_seen;
   uint64_t fingerprint;
-  int sites_steps, have_sites, sites_cache[32 * 8];
+  int sites_steps, have_sites, sites_cache[32 * 2 * AVM_GPU_Q_STEP_MAX];
   int nstep_cache[32];
   int radius_cache[32];
   /* The mv-cost shell table changes with the entropy contexts, i.e. per frame
@@ -751,7 +751,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     }
   }
 
-  const size_t sites_bytes = sizeof(int) * 8 * (size_t)steps;
+  const size_t sites_bytes =
+      sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps;
   if (!g_q.have_sites || g_q.sites_steps != steps ||
       memcmp(g_q.sites_cache, sites, sites_bytes) != 0 ||
       memcmp(g_q.nstep_cache, nstep, sizeof(int) * (size_t)steps) != 0 ||
@@ -827,6 +828,13 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   for (int i = 0; i < 8; i++) sig = (sig ^ (uint64_t)(unsigned)cost->coli[i]) * 0x100000001b3ull;
   for (int i = 0; i < 4; i++) sig = (sig ^ (uint64_t)(unsigned)cost->sign[i]) * 0x100000001b3ull;
   sig = (sig ^ (uint64_t)(unsigned)cost->sadperbit) * 0x100000001b3ull;
+  if (joint) {
+    /* The shell-cost table is rebuilt per frame at the same address, so the
+     * cache key has to include its contents - a stale table prices every mv
+     * after the first frame with the previous frame's probabilities. */
+    for (int i = 0; i < AVM_GPU_MV_JOINT_LEN; i += 997)
+      sig = (sig ^ (uint64_t)(unsigned)joint[i]) * 0x100000001b3ull;
+  }
   if (cost->type == 1 &&
       (g_q.joint_seen != joint || g_q.joint_lsb_seen != cost->lsb ||
        g_q.joint_sig_seen != sig)) {

@@ -149,6 +149,7 @@ extern "C" __global__ void avm_gpu_cuda_sad_mapped(
  * units, already lowered to the search precision, so this is exactly what
  * mvsad_err_cost() computes on the host.
  */
+#define AVM_GPU_Q_STEP_MAX 12
 #define AVM_GPU_COST_NONE 0
 #define AVM_GPU_COST_ENTROPY 1
 #define AVM_GPU_COST_L1_LOW 2
@@ -298,8 +299,9 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
       int best_site = 0;
       if (step > 0) next_step_size = p.radius[step - 1];
       for (int idx = 0; idx < p.nstep[step]; ++idx) {
-        const int r = row + sites[step * 8 + idx * 2];
-        const int cc = col + sites[step * 8 + idx * 2 + 1];
+        const int r = row + sites[step * (2 * AVM_GPU_Q_STEP_MAX) + idx * 2];
+        const int cc =
+            col + sites[step * (2 * AVM_GPU_Q_STEP_MAX) + idx * 2 + 1];
         if (r < low_row || cc < low_col || r >= limit_rows || cc >= limit_cols)
           continue;
         unsigned int sad_site;
@@ -316,8 +318,9 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
       if (best_site != 0) {
         second_r = row;
         second_c = col;
-        row += sites[step * 8 + (best_site - 1) * 2];
-        col += sites[step * 8 + (best_site - 1) * 2 + 1];
+        row += sites[step * (2 * AVM_GPU_Q_STEP_MAX) + (best_site - 1) * 2];
+        col +=
+            sites[step * (2 * AVM_GPU_Q_STEP_MAX) + (best_site - 1) * 2 + 1];
         best_r = row;
         best_c = col;
         off_center = 1;

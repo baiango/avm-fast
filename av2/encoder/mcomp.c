@@ -2027,8 +2027,8 @@ static unsigned int gpu_sad_ladder(const uint16_t *src_dense, const uint16_t *re
     int best_site = 0;
     if (step > 0) next_step_size = radius[step - 1];
     for (int idx = 0; idx < nstep[step]; idx++) {
-      const int r = row + sites[step * 8 + idx * 2];
-      const int c = col + sites[step * 8 + idx * 2 + 1];
+      const int r = row + sites[step * 2 * AVM_GPU_Q_STEP_MAX + idx * 2];
+      const int c = col + sites[step * 2 * AVM_GPU_Q_STEP_MAX + idx * 2 + 1];
       /* the encoder's mv window, in plane coordinates */
       if (r - mv_r0 < ms_params->mv_limits.row_min ||
           r - mv_r0 > ms_params->mv_limits.row_max ||
@@ -2051,8 +2051,8 @@ static unsigned int gpu_sad_ladder(const uint16_t *src_dense, const uint16_t *re
     if (best_site != 0) {
       second_r = row;
       second_c = col;
-      row += sites[step * 8 + (best_site - 1) * 2];
-      col += sites[step * 8 + (best_site - 1) * 2 + 1];
+      row += sites[step * 2 * AVM_GPU_Q_STEP_MAX + (best_site - 1) * 2];
+      col += sites[step * 2 * AVM_GPU_Q_STEP_MAX + (best_site - 1) * 2 + 1];
       best_r = row;
       best_c = col;
       off_center = 1;
@@ -2133,6 +2133,12 @@ static void gpu_sad_insert(intptr_t *keys, unsigned int *sads, intptr_t key,
 }
 #endif  // AVM_GPU_HOOKS
 
+static unsigned long g_qchk_calls, g_qchk_bad;
+static void gpu_queue_check_report(void) {
+  fprintf(stderr, "avm_gpu: queue check: %lu searches, %lu mismatches\n",
+          g_qchk_calls, g_qchk_bad);
+}
+
 static int diamond_search_sad(FULLPEL_MV start_mv,
                               const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                               const int search_step, int *num00,
@@ -2212,6 +2218,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   *best_mv = start_mv;
 
 #if defined(AVM_GPU_HOOKS)
+  static int gpu_queue_check = -1;
+  if (gpu_queue_check < 0) {
+    gpu_queue_check = getenv("AV2_GPU_QUEUE_CHECK") != NULL;
+    if (gpu_queue_check) atexit(gpu_queue_check_report);
+  }
+  int q_total = 0, q_row = 0, q_col = 0, q_num00 = 0, q_improved = 0;
+  int q_valid = 0;
   if (gpu_queue_on()) {
     gpu_queue_geom g;
     const int steps = tot_steps;
@@ -2221,14 +2234,25 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
     if (steps > 0 && steps <= 32 && gpu_queue_geometry(ms_params, &g)) {
       const int bw = g.bw, bh = g.bh;
       const size_t need = (size_t)bw * (size_t)bh;
-      int sites[32 * 8];
+      int sites[32 * 2 * AVM_GPU_Q_STEP_MAX];
+      int sites_ok = 1;
       for (int k = 0; k < steps; k++) {
         const search_site *st = cfg->site[k];
-        for (int i = 0; i < 4; i++) {
-          sites[k * 8 + i * 2] = st[1 + i].mv.row * prec_multiplier;
-          sites[k * 8 + i * 2 + 1] = st[1 + i].mv.col * prec_multiplier;
+        const int nk = cfg->searches_per_step[k];
+        if (nk > AVM_GPU_Q_STEP_MAX) {
+          sites_ok = 0;
+          break;
+        }
+        for (int i = 0; i < nk; i++) {
+          sites[k * 2 * AVM_GPU_Q_STEP_MAX + i * 2] =
+              st[1 + i].mv.row * prec_multiplier;
+          sites[k * 2 * AVM_GPU_Q_STEP_MAX + i * 2 + 1] =
+              st[1 + i].mv.col * prec_multiplier;
         }
       }
+      if (!sites_ok) {
+        (void)ran;
+      } else {
       if (need > dense_cap) {
         uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
         if (p2) {
@@ -2272,10 +2296,29 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         }
         *num00 = res.num00;
         ran = 1;
-        return (int)res.total;
+        if (!gpu_queue_check) return (int)res.total;
+        /* AV2_GPU_QUEUE_CHECK: keep the queue's answer, run the CPU loop as
+         * well, and report every search the two disagree on. */
+        q_total = (int)res.total;
+        q_row = best_mv->row;
+        q_col = best_mv->col;
+        q_num00 = *num00;
+        q_improved = res.improved;
+        q_valid = 1;
+        *num00 = 0;
+        if (g_qchk_bad < 1) {
+          static int once;
+          if (!once++) {
+            fprintf(stderr, "avm_gpu: cfg steps %d per-step:", tot_steps);
+            for (int k = 0; k < tot_steps; k++)
+              fprintf(stderr, " %d/r%d", cfg->searches_per_step[k],
+                      cfg->radius[k]);
+            fprintf(stderr, "\n");
+          }
+        }
       }
     }
-    (void)ran;
+    }
   }
 #endif
 
@@ -2663,6 +2706,42 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   }
 #endif
 
+  if (q_valid) {
+    g_qchk_calls++;
+    if ((int)bestsad != q_total || best_mv->row != q_row ||
+        best_mv->col != q_col || *num00 != q_num00 || is_off_center != q_improved) {
+      if (g_qchk_bad < 3) {
+        const uint16_t *rp = ref->buf + (size_t)q_row * ref->stride + q_col;
+        const unsigned int sp =
+            ms_params->vfp->sdf(src->buf, src->stride, rp, ref->stride);
+        const unsigned int ss = ms_params->vfp->sdsf
+                                    ? ms_params->vfp->sdsf(src->buf, src->stride,
+                                                           rp, ref->stride)
+                                    : 0u;
+        FULLPEL_MV qmv = { (MV_COMP_DATA_TYPE)q_row, (MV_COMP_DATA_TYPE)q_col };
+        fprintf(stderr,
+                "avm_gpu: at queue mv %d,%d: sdf %u sdsf %u cost %d q_total %d "
+                "(sdf==sdsf %d sdf==sdf %d)\n",
+                q_row, q_col, sp, ss,
+                mvsad_err_cost(qmv, &ms_params->mv_cost_params), q_total,
+                ms_params->sdf == ms_params->vfp->sdsf,
+                ms_params->sdf == ms_params->vfp->sdf);
+        fprintf(stderr,
+                "avm_gpu: queue check MISMATCH bsize %d start %d,%d ref %d,%d "
+                "lim %d..%d %d..%d steps %d | cpu tot %d mv %d,%d n0 %d imp %d"
+                " | queue tot %d mv %d,%d n0 %d imp %d\n",
+                (int)ms_params->bsize, (int)start_mv.row, (int)start_mv.col,
+                (int)ms_params->mv_cost_params.full_ref_mv.row,
+                (int)ms_params->mv_cost_params.full_ref_mv.col,
+                ms_params->mv_limits.row_min, ms_params->mv_limits.row_max,
+                ms_params->mv_limits.col_min, ms_params->mv_limits.col_max,
+                tot_steps, (int)bestsad, (int)best_mv->row, (int)best_mv->col,
+                *num00, is_off_center, q_total, q_row, q_col, q_num00,
+                q_improved);
+      }
+      g_qchk_bad++;
+    }
+  }
   return bestsad;
 }
 

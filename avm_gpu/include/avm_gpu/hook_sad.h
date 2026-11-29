@@ -90,6 +90,10 @@ typedef struct avm_gpu_mv_cost {
   int sign[4];
 } avm_gpu_mv_cost;
 
+/* Candidates a search step can offer (cfg->searches_per_step[]): 12 for the
+ * n-step search the encoder uses, 4 for the plain diamond. */
+#define AVM_GPU_Q_STEP_MAX 12
+
 /* Length of the shell-cost table: one entry per reachable shell index,
  * (2 * MV_MAX + 1). */
 #define AVM_GPU_MV_JOINT_LEN 65535

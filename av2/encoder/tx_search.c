@@ -19,6 +19,7 @@
 #include "av2/common/idct.h"
 #include "av2/encoder/model_rd.h"
 #include "av2/encoder/random.h"
+#include "av2/encoder/rd_prof.h"
 #include "av2/encoder/rdopt_utils.h"
 #include "av2/encoder/tx_prune_model_weights.h"
 #include "av2/encoder/tx_search.h"
@@ -4546,9 +4547,9 @@ void av2_pick_recursive_tx_size_type_yrd(const AV2_COMP *cpi, MACROBLOCK *x,
   }
 }
 
-void av2_pick_uniform_tx_size_type_yrd(const AV2_COMP *const cpi, MACROBLOCK *x,
-                                       RD_STATS *rd_stats, BLOCK_SIZE bs,
-                                       int64_t ref_best_rd) {
+static void pick_uniform_tx_size_type_yrd_impl(
+    const AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats, BLOCK_SIZE bs,
+    int64_t ref_best_rd) {
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   const TxfmSearchParams *tx_params = &x->txfm_search_params;
@@ -4617,6 +4618,16 @@ void av2_pick_uniform_tx_size_type_yrd(const AV2_COMP *const cpi, MACROBLOCK *x,
   if (mb_rd_record) {
     save_tx_rd_info(num_blks, hash, x, rd_stats, mb_rd_record);
   }
+}
+
+// The transform size search has early exits (residue hash, skip prediction);
+// this entry point times the whole call.
+void av2_pick_uniform_tx_size_type_yrd(const AV2_COMP *const cpi,
+                                       MACROBLOCK *x, RD_STATS *rd_stats,
+                                       BLOCK_SIZE bs, int64_t ref_best_rd) {
+  RD_PROF_ENTER_B(RD_PROF_ATXYRD, bs);
+  pick_uniform_tx_size_type_yrd_impl(cpi, x, rd_stats, bs, ref_best_rd);
+  RD_PROF_EXIT(RD_PROF_ATXYRD);
 }
 
 int av2_txfm_uvrd(const AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
@@ -4690,10 +4701,12 @@ int av2_txfm_uvrd(const AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
   return is_cost_valid;
 }
 
-void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
-                          RD_STATS *rd_stats, int64_t ref_best_rd,
-                          int64_t current_rd, int plane, BLOCK_SIZE plane_bsize,
-                          FAST_TX_SEARCH_MODE ftxs_mode, int skip_trellis) {
+static void txfm_rd_in_plane_impl(MACROBLOCK *x, const AV2_COMP *cpi,
+                                  RD_STATS *rd_stats, int64_t ref_best_rd,
+                                  int64_t current_rd, int plane,
+                                  BLOCK_SIZE plane_bsize,
+                                  FAST_TX_SEARCH_MODE ftxs_mode,
+                                  int skip_trellis) {
   if (current_rd > ref_best_rd) {
     av2_invalid_rd_stats(rd_stats);
     return;
@@ -4782,6 +4795,17 @@ void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
   } else {
     *rd_stats = args.rd_stats;
   }
+}
+
+// The plane RD has early exits; this entry point times the whole call.
+void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
+                          RD_STATS *rd_stats, int64_t ref_best_rd,
+                          int64_t current_rd, int plane, BLOCK_SIZE plane_bsize,
+                          FAST_TX_SEARCH_MODE ftxs_mode, int skip_trellis) {
+  RD_PROF_ENTER(RD_PROF_ITXPLANE);
+  txfm_rd_in_plane_impl(x, cpi, rd_stats, ref_best_rd, current_rd, plane,
+                        plane_bsize, ftxs_mode, skip_trellis);
+  RD_PROF_EXIT(RD_PROF_ITXPLANE);
 }
 
 int av2_txfm_search(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,

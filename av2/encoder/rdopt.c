@@ -66,6 +66,7 @@
 #include "av2/encoder/random.h"
 #include "av2/encoder/ratectrl.h"
 #include "av2/encoder/rd.h"
+#include "av2/encoder/rd_prof.h"
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/tokenize.h"
@@ -3082,9 +3083,11 @@ static AVM_INLINE int evaluate_motion_mode_trial(
       (void)has_est_rd;
       assert(has_est_rd);
     } else if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 2) {
+      RD_PROF_ENTER(RD_PROF_IMODEL);
       model_rd_sb_fn[MODELRD_TYPE_MOTION_MODE_RD](
           cpi, bsize, x, xd, 0, num_planes - 1, &est_residue_cost, &est_dist,
           NULL, &curr_sse, NULL, NULL, NULL);
+      RD_PROF_EXIT(RD_PROF_IMODEL);
       sse_y = x->pred_sse[COMPACT_INDEX0_NRS(xd->mi[0]->ref_frame[0])];
     }
     est_rd = RDCOST(x->rdmult, rd_stats->rate + est_residue_cost, est_dist);
@@ -3134,9 +3137,11 @@ static AVM_INLINE int evaluate_motion_mode_trial(
       int est_residue_cost = 0;
       int64_t est_dist = 0;
       int64_t curr_sse = -1;
+      RD_PROF_ENTER(RD_PROF_IMODEL);
       model_rd_sb_fn[MODELRD_TYPE_MOTION_MODE_RD](
           cpi, bsize, x, xd, 0, num_planes - 1, &est_residue_cost, &est_dist,
           NULL, &curr_sse, NULL, NULL, NULL);
+      RD_PROF_EXIT(RD_PROF_IMODEL);
       int64_t est_rd =
           RDCOST(x->rdmult, rd_stats->rate + est_residue_cost, est_dist);
       update_inter_mode_rd(args, mbmi, est_rd, 1);
@@ -3146,9 +3151,13 @@ static AVM_INLINE int evaluate_motion_mode_trial(
     }
 
     // Do transform search
-    if (!av2_txfm_search(cpi, x, bsize, rd_stats, rd_stats_y, rd_stats_uv,
-                         rd_stats->rate, ctx->enable_tx_prune ? 0 : 1,
-                         *ref_best_rd)) {
+    RD_PROF_ENTER(RD_PROF_ITX);
+    const int txfm_ok =
+        av2_txfm_search(cpi, x, bsize, rd_stats, rd_stats_y, rd_stats_uv,
+                        rd_stats->rate, ctx->enable_tx_prune ? 0 : 1,
+                        *ref_best_rd);
+    RD_PROF_EXIT(RD_PROF_ITX);
+    if (!txfm_ok) {
       if (rd_stats_y->rate == INT_MAX && trial->mode_index == 0) {
         return 1;  // Fatal: caller should return INT64_MAX
       }
@@ -4958,6 +4967,30 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
                                      PredictorSearchState *search_state,
                                      MvSubpelPrecision *best_precision_so_far,
                                      int *best_precision_dx_so_far,
+                                     int64_t *best_precision_rd_so_far);
+// evaluate_inter_predictor() has many early exits; this entry point times the
+// whole trial (RD_PROF_IEVAL) so the phases below it can be read against the
+// trial they belong to.
+static void evaluate_inter_predictor_prof(
+    AV2_COMP *const cpi, TileDataEnc *tile_data, MACROBLOCK *x,
+    const PredictorSearchEnv *env, const PredictorIterationContext *it_ctx,
+    PredictorSearchState *search_state,
+    MvSubpelPrecision *best_precision_so_far,
+    int *best_precision_dx_so_far, int64_t *best_precision_rd_so_far) {
+  RD_PROF_ENTER(RD_PROF_IEVAL);
+  evaluate_inter_predictor(cpi, tile_data, x, env, it_ctx, search_state,
+                           best_precision_so_far, best_precision_dx_so_far,
+                           best_precision_rd_so_far);
+  RD_PROF_EXIT(RD_PROF_IEVAL);
+}
+
+static void evaluate_inter_predictor(AV2_COMP *const cpi,
+                                     TileDataEnc *tile_data, MACROBLOCK *x,
+                                     const PredictorSearchEnv *env,
+                                     const PredictorIterationContext *it_ctx,
+                                     PredictorSearchState *search_state,
+                                     MvSubpelPrecision *best_precision_so_far,
+                                     int *best_precision_dx_so_far,
                                      int64_t *best_precision_rd_so_far) {
   const AV2_COMMON *cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -5020,6 +5053,17 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
         cm, xd, bsize)][mbmi->refinemv_flag];
   }
 
+  if (rd_prof_active())
+    avm_rd_prof_trial(
+        xd->mi_row, xd->mi_col, bsize, eval_mode,
+        COMPACT_INDEX0_NRS(mbmi->ref_frame[0]),
+        COMPACT_INDEX1_NRS(mbmi->ref_frame[1]), tmp_cur_mv[0].as_int,
+        tmp_cur_mv[1].as_int, mbmi->pb_mv_precision,
+        (mbmi->refinemv_flag << 0) | (mbmi->bawp_flag[0] << 1) |
+            (mbmi->bawp_flag[1] << 3) | (mbmi->cwp_idx << 4) |
+            (mbmi->skip_mode << 8),
+        rd_stats->rate, x->rdmult);
+
   // Copy the motion vector for this mode into mbmi struct
   for (int i = 0; i < is_comp_pred + 1; ++i) {
     mbmi->mv[i].as_int = tmp_cur_mv[i].as_int;
@@ -5053,10 +5097,12 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
 
   // set cwp_search_mask
   if (is_cwp_allowed(mbmi) && mbmi->cwp_idx == CWP_EQUAL) {
+    RD_PROF_ENTER(RD_PROF_ICWP);
     set_cwp_search_mask(cpi, x, bsize, env->rd_buffers->pred0,
                         env->rd_buffers->pred1, env->rd_buffers->residual1,
                         env->rd_buffers->diff10, block_size_wide[bsize],
                         cwp_search_mask);
+    RD_PROF_EXIT(RD_PROF_ICWP);
   }
 
   int compmode_interinter_cost = 0;
@@ -5068,10 +5114,12 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
   // Handle a compound predictor, continue if it is determined
   // this cannot be the best compound mode
   if (needs_comp_type_eval(cpi, mbmi, is_comp_pred, is_opfl_mode)) {
+    RD_PROF_ENTER(RD_PROF_ICOMP);
     const int not_best_mode = process_compound_inter_mode(
         cpi, x, env->args, *search_state->ref_best_rd, tmp_cur_mv, bsize,
         &compmode_interinter_cost, env->rd_buffers, env->orig_dst, env->tmp_dst,
         &tmp_rate_mv, rd_stats, env->skip_rd, &skip_build_pred);
+    RD_PROF_EXIT(RD_PROF_ICOMP);
     if (not_best_mode) return;
   }
 
@@ -5088,10 +5136,13 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
   int64_t ret_val;
 
   // Determine the interpolation filter for this mode
-  if (!is_opfl_mode)
+  if (!is_opfl_mode) {
+    RD_PROF_ENTER(RD_PROF_IINTERP);
     ret_val = av2_interpolation_filter_search(
         x, cpi, tile_data, bsize, env->tmp_dst, env->orig_dst, &rd, &rs,
         &skip_build_pred, env->args, *search_state->ref_best_rd);
+    RD_PROF_EXIT(RD_PROF_IINTERP);
+  }
 
   assert(check_mv_precision(cm, mbmi, x));
 
@@ -5150,12 +5201,14 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
                  (rd_stats->rate == base_rate && tmp_rate_mv == 0)));
 
   env->args->skip_motion_mode = it_ctx->skip_motion_mode_value;
+  RD_PROF_ENTER(RD_PROF_IMM);
   ret_val = motion_mode_rd(
       cpi, tile_data, x, bsize, rd_stats, rd_stats_y, rd_stats_uv, env->args,
       *search_state->ref_best_rd, env->skip_rd, &tmp_rate_mv, env->orig_dst,
       env->best_est_rd, env->do_tx_search, env->inter_modes_info,
       env->top_motion_mode_model_rd,  // Passed directly (1D)
       0);
+  RD_PROF_EXIT(RD_PROF_IMM);
 
   assert(IMPLIES(!av2_check_newmv_joint_nonzero(cm, x), ret_val == INT64_MAX));
 
@@ -5476,9 +5529,10 @@ static void handle_single_inter_prediction(
           base_rate, cur_mv, rate_mv, &base_mbmi, 0, num_planes,
           args->skip_motion_mode);
       it_ctx.refinemv_loop = 0;
-      evaluate_inter_predictor(cpi, tile_data, x, env, &it_ctx, search_state,
-                               best_precision_so_far, best_precision_dx_so_far,
-                               best_precision_rd_so_far);
+      evaluate_inter_predictor_prof(cpi, tile_data, x, env, &it_ctx,
+                                    search_state, best_precision_so_far,
+                                    best_precision_dx_so_far,
+                                    best_precision_rd_so_far);
     }
   }
 }
@@ -5622,9 +5676,10 @@ static void handle_compound_inter_prediction(
         drl_cost, jmvd_scale_mode_cost, base_rate, cur_mv, rate_mv, &base_mbmi,
         0, num_planes, args->skip_motion_mode);
     it_ctx.refinemv_loop = 0;
-    evaluate_inter_predictor(cpi, tile_data, x, env, &it_ctx, search_state,
-                             best_precision_so_far, best_precision_dx_so_far,
-                             best_precision_rd_so_far);
+    evaluate_inter_predictor_prof(cpi, tile_data, x, env, &it_ctx,
+                                  search_state, best_precision_so_far,
+                                  best_precision_dx_so_far,
+                                  best_precision_rd_so_far);
 
     // =========================================================================
     // 2. Refine MV Search (scale_index = 0, CWP = EQUAL, refinemv_loop = 1)
@@ -5637,9 +5692,10 @@ static void handle_compound_inter_prediction(
           !(base_mbmi.ref_frame[0] == 0 && base_mbmi.ref_frame[1] == 1));
     if (eval_refinemv) {
       it_ctx.refinemv_loop = 1;
-      evaluate_inter_predictor(cpi, tile_data, x, env, &it_ctx, search_state,
-                               best_precision_so_far, best_precision_dx_so_far,
-                               best_precision_rd_so_far);
+      evaluate_inter_predictor_prof(cpi, tile_data, x, env, &it_ctx,
+                                    search_state, best_precision_so_far,
+                                    best_precision_dx_so_far,
+                                    best_precision_rd_so_far);
     }
 
     // =========================================================================
@@ -5705,8 +5761,8 @@ static void handle_compound_inter_prediction(
           drl_cost, jmvd_scale_mode_cost, base_rate, cwp_cur_mv, rate_mv_cwp,
           &cwp_mbmi, 0, num_planes, args->skip_motion_mode);
       cwp_it_ctx.refinemv_loop = 0;
-      evaluate_inter_predictor(cpi, tile_data, x, env, &cwp_it_ctx,
-                               search_state, best_precision_so_far,
+      evaluate_inter_predictor_prof(cpi, tile_data, x, env, &cwp_it_ctx,
+                                  search_state, best_precision_so_far,
                                best_precision_dx_so_far,
                                best_precision_rd_so_far);
     }
@@ -5800,8 +5856,8 @@ static void handle_compound_inter_prediction(
           scaled_cur_mv, rate_mv_scaled, &scaled_base_mbmi, 0, num_planes,
           args->skip_motion_mode);
       scaled_it_ctx.refinemv_loop = 0;
-      evaluate_inter_predictor(cpi, tile_data, x, env, &scaled_it_ctx,
-                               search_state, best_precision_so_far,
+      evaluate_inter_predictor_prof(cpi, tile_data, x, env, &scaled_it_ctx,
+                                  search_state, best_precision_so_far,
                                best_precision_dx_so_far,
                                best_precision_rd_so_far);
 
@@ -5814,8 +5870,8 @@ static void handle_compound_inter_prediction(
               scaled_base_mbmi.ref_frame[1] == 1));
       if (eval_refinemv_scaled) {
         scaled_it_ctx.refinemv_loop = 1;
-        evaluate_inter_predictor(cpi, tile_data, x, env, &scaled_it_ctx,
-                                 search_state, best_precision_so_far,
+        evaluate_inter_predictor_prof(cpi, tile_data, x, env, &scaled_it_ctx,
+                                  search_state, best_precision_so_far,
                                  best_precision_dx_so_far,
                                  best_precision_rd_so_far);
       }
@@ -7035,13 +7091,14 @@ void av2_rd_pick_intra_mode_sb(const struct AV2_COMP *cpi, ThreadData *td,
     mbmi->mv[0].as_int = 0;
     mbmi->skip_mode = 0;
   }
-  const int64_t intra_yrd =
-      (xd->tree_type == CHROMA_PART)
-          ? 0
-          : av2_rd_pick_intra_sby_mode(cpi, td, x, &rate_y, &rate_y_tokenonly,
-                                       &dist_y, &y_skip_txfm, bsize, best_rd,
-                                       ctx);
-
+  int64_t intra_yrd = 0;
+  if (xd->tree_type != CHROMA_PART) {
+    RD_PROF_ENTER_CLS(RD_PROF_ASBY, RD_PROF_CLASS_INTRA);
+    intra_yrd = av2_rd_pick_intra_sby_mode(cpi, td, x, &rate_y,
+                                           &rate_y_tokenonly, &dist_y,
+                                           &y_skip_txfm, bsize, best_rd, ctx);
+    RD_PROF_EXIT(RD_PROF_ASBY);
+  }
   // Initialize default mode evaluation params
   set_mode_eval_params(cpi, x, DEFAULT_EVAL);
 
@@ -7055,10 +7112,12 @@ void av2_rd_pick_intra_mode_sb(const struct AV2_COMP *cpi, ThreadData *td,
                sizeof(*txfm_info->blk_skip[AVM_PLANE_Y]) * ctx->num_4x4_blk);
         av2_copy_array(xd->tx_type_map, ctx->tx_type_map, ctx->num_4x4_blk);
       }
+      RD_PROF_ENTER_CLS(RD_PROF_AUV, RD_PROF_CLASS_INTRA);
       av2_rd_pick_intra_sbuv_mode(cpi, x, &rate_uv, &rate_uv_tokenonly,
                                   &dist_uv, &uv_skip_txfm, ctx, bsize,
                                   NULL /*ModeRDInfoUV*/
       );
+      RD_PROF_EXIT(RD_PROF_AUV);
       av2_copy_array(ctx->cctx_type_map, xd->cctx_type_map,
                      ctx->num_4x4_blk_chroma);
     }
@@ -7231,7 +7290,9 @@ static AVM_INLINE void rd_pick_skip_mode(
   for (int8_t rf_idx = 0; rf_idx < cpi->common.ref_frames_info.num_total_refs;
        ++rf_idx) {
     if (get_ref_frame_yv12_buf(cm, rf_idx) == NULL) continue;
+    RD_PROF_ENTER(RD_PROF_IREFMV);
     setup_buffer_ref_mvs_inter(cpi, x, rf_idx, bsize, yv12_mb);
+    RD_PROF_EXIT(RD_PROF_IREFMV);
   }
 
   const uint8_t ref_frame_type = av2_ref_frame_type(mbmi->ref_frame);
@@ -7308,9 +7369,13 @@ static AVM_INLINE void rd_pick_skip_mode(
     skip_mode_rd_stats.rate += drl_cost;
 
     // Do transform search
-    if (av2_txfm_search(cpi, x, bsize, &skip_mode_rd_stats,
+    RD_PROF_ENTER(RD_PROF_ITX);
+    const int skip_txfm_ok =
+        av2_txfm_search(cpi, x, bsize, &skip_mode_rd_stats,
                         &skip_mode_rd_stats_y, &skip_mode_rd_stats_uv,
-                        skip_mode_rd_stats.rate, 1, search_state->best_rd)) {
+                        skip_mode_rd_stats.rate, 1, search_state->best_rd);
+    RD_PROF_EXIT(RD_PROF_ITX);
+    if (skip_txfm_ok) {
       skip_mode_rd_stats.rdcost =
           RDCOST(x->rdmult, skip_mode_rd_stats.rate, skip_mode_rd_stats.dist);
     } else {
@@ -7771,7 +7836,9 @@ static AVM_INLINE void set_params_rd_pick_inter_mode(
     x->pred_mv_sad[ref_frame] = INT_MAX;
     if ((cm->ref_frame_flags & (1 << ref_frame))) {
       assert(get_ref_frame_yv12_buf(cm, ref_frame) != NULL);
+      RD_PROF_ENTER(RD_PROF_IREFMV);
       setup_buffer_ref_mvs_inter(cpi, x, ref_frame, bsize, yv12_mb);
+      RD_PROF_EXIT(RD_PROF_IREFMV);
     }
   }
 
@@ -7780,7 +7847,9 @@ static AVM_INLINE void set_params_rd_pick_inter_mode(
   x->pred_mv_sad[TIP_FRAME_INDEX] = INT_MAX;
   if (cm->seq_params.enable_tip && cm->features.tip_frame_mode) {
     assert(get_ref_frame_yv12_buf(cm, TIP_FRAME) != NULL);
+    RD_PROF_ENTER(RD_PROF_IREFMV);
     setup_buffer_ref_mvs_inter(cpi, x, TIP_FRAME, bsize, yv12_mb);
+    RD_PROF_EXIT(RD_PROF_IREFMV);
   }
 
   if (is_comp_ref_allowed(bsize)) {
@@ -8807,8 +8876,12 @@ static void tx_search_best_inter_candidates(
     }
 
     // Do the transform search
-    if (!av2_txfm_search(cpi, x, bsize, &rd_stats, &rd_stats_y, &rd_stats_uv,
-                         mode_rate, 1, search_state->best_rd)) {
+    RD_PROF_ENTER(RD_PROF_ITX);
+    const int best_txfm_ok =
+        av2_txfm_search(cpi, x, bsize, &rd_stats, &rd_stats_y, &rd_stats_uv,
+                        mode_rate, 1, search_state->best_rd);
+    RD_PROF_EXIT(RD_PROF_ITX);
+    if (!best_txfm_ok) {
       continue;
     } else if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 1) {
       inter_mode_data_push(
@@ -9148,12 +9221,21 @@ static void av2_evaluate_intra_modes_in_inter_frame(
                      .mrl0_dir_mode_survived[mbmi->mode])
               continue;
             RD_STATS intra_rd_stats, intra_rd_stats_y, intra_rd_stats_uv;
+            RD_PROF_ENTER_CLS(RD_PROF_AHANDLE, RD_PROF_CLASS_INTRA);
+            if (rd_prof_active())
+              avm_rd_prof_trial(xd->mi_row, xd->mi_col, bsize,
+                                mbmi->y_mode_idx, INTRA_FRAME, NONE_FRAME,
+                                mbmi->angle_delta[PLANE_TYPE_Y],
+                                mbmi->mrl_index, 0,
+                                (mbmi->use_dpcm_y << 8) | mbmi->uv_mode,
+                                mbmi->use_intra_dip, x->rdmult);
             intra_rd_stats.rdcost = av2_handle_intra_mode(
                 &search_state->intra_search_state, cpi, x, bsize,
                 intra_ref_frame_cost, ctx, &intra_rd_stats, &intra_rd_stats_y,
                 &intra_rd_stats_uv, &mode_rd_info_uv, search_state->best_rd,
                 &search_state->best_intra_rd, &best_model_rd,
                 top_intra_model_rd);
+            RD_PROF_EXIT(RD_PROF_AHANDLE);
 
             // Collect mode stats for multiwinner mode processing
             const int txfm_search_done = 1;
@@ -9605,8 +9687,10 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   mbmi->refinemv_flag = 0;
   mbmi->mode = NEARMV;
   // Initialize params, set frame modes, speed features.
+  RD_PROF_ENTER(RD_PROF_ISETUP);
   set_params_rd_pick_inter_mode(cpi, x, bsize, &mode_skip_mask,
                                 ref_costs_single, ref_costs_comp, yv12_mb);
+  RD_PROF_EXIT(RD_PROF_ISETUP);
 
   int64_t best_est_rd = INT64_MAX;
   const InterModeRdModel *const md = &tile_data->inter_mode_rd_models[bsize];
@@ -9955,12 +10039,15 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
               : NULL;
       const int is_best_mode_warp =
           is_warp_mode(search_state.best_mbmode.motion_mode);
+      RD_PROF_ENTER_CLS(RD_PROF_IHANDLE,
+                        avm_rd_prof_class(this_mode, comp_pred, 0, 0));
       int64_t this_rd = handle_inter_mode(
           cpi, tile_data, x, bsize, &rd_stats, &rd_stats_y, &rd_stats_uv, &args,
           ref_best_rd, tmp_buf, &x->comp_rd_buffer, &best_est_rd, do_tx_search,
           inter_modes_info, &motion_mode_cand, skip_rd,
           search_state.best_mbmode.mode, pool, &inter_cost_info_from_tpl,
           is_best_mode_warp);
+      RD_PROF_EXIT(RD_PROF_IHANDLE);
 
       // Collect_single_states uses simple_rd/modelled_rd populated by
       // handle_inter_mode even when this_rd == INT64_MAX, so call before
@@ -10044,10 +10131,12 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
       mbmi->chroma_ref_info.offset_started) {
     is_intra_mode_allowed = 0;
   }
+  RD_PROF_ENTER_CLS(RD_PROF_AISRCH, RD_PROF_CLASS_INTRA);
   av2_evaluate_intra_modes_in_inter_frame(
       cpi, x, bsize, ctx, inter_cost, intra_cost, &search_state, rd_cost,
       intra_ref_frame_cost, is_intra_mode_allowed,
       apply_dry_pass_shortcuts ? &dry_pass_cfg : NULL);
+  RD_PROF_EXIT(RD_PROF_AISRCH);
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, handle_intra_mode_time);
@@ -10076,11 +10165,15 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
 
   search_state.best_mbmode.skip_mode = 0;
   if (is_skip_mode_allowed(cm, xd)) {
+    RD_PROF_ENTER_CLS(RD_PROF_ISKIP, RD_PROF_CLASS_SKIP_NEARM);
     rd_pick_skip_mode(&search_state, cpi, x, bsize, yv12_mb, ctx, rd_cost);
+    RD_PROF_EXIT(RD_PROF_ISKIP);
   }
 
+  RD_PROF_ENTER(RD_PROF_IIBC);
   try_intrabc_after_inter_search(cpi, x, ctx, bsize, intra_ref_frame_cost,
                                  is_intra_mode_allowed, &search_state, rd_cost);
+  RD_PROF_EXIT(RD_PROF_IIBC);
 
   // Make sure that the ref_mv_idx is only nonzero when we're
   // using a mode which can support ref_mv_idx.

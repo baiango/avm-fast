@@ -266,6 +266,8 @@ list(
   "${AVM_ROOT}/av2/encoder/rc_utils.h"
   "${AVM_ROOT}/av2/encoder/rd.c"
   "${AVM_ROOT}/av2/encoder/rd.h"
+  "${AVM_ROOT}/av2/encoder/rd_prof.c"
+  "${AVM_ROOT}/av2/encoder/rd_prof.h"
   "${AVM_ROOT}/av2/encoder/rdopt.c"
   "${AVM_ROOT}/av2/encoder/rdopt.h"
   "${AVM_ROOT}/av2/encoder/rdopt_utils.h"

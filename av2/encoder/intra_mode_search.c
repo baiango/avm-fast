@@ -20,6 +20,7 @@
 #include "av2/encoder/intra_mode_search.h"
 #include "av2/encoder/intra_mode_search_utils.h"
 #include "av2/encoder/palette.h"
+#include "av2/encoder/rd_prof.h"
 #include "av2/encoder/tx_search.h"
 #include "av2/common/reconinter.h"
 #if CONFIG_DIP_EXT_PRUNING
@@ -136,7 +137,9 @@ static void rd_pick_intra_dip_sby_modelrd(
       int mode = get_intra_dip_mode(transpose, ml_mode);
       int dip_index = ml_mode + transpose * num_modes;
       mbmi->intra_dip_mode = mode;
+      RD_PROF_ENTER(RD_PROF_AMODEL);
       const int64_t this_model_rd = intra_model_yrd(cpi, x, bsize, mode_cost);
+      RD_PROF_EXIT(RD_PROF_AMODEL);
       dip_mode_model_log_rd[dip_index] =
           log10f((float)AVMMAX(this_model_rd, 1));
 
@@ -1079,7 +1082,9 @@ static INLINE int prune_intra_dip_mode(const AV2_COMP *cpi, MACROBLOCK *x,
 
   const MACROBLOCKD *xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
+  RD_PROF_ENTER(RD_PROF_AMODEL);
   const int64_t this_model_rd = intra_model_yrd(cpi, x, bsize, mode_cost);
+  RD_PROF_EXIT(RD_PROF_AMODEL);
   if (prune_intra_y_mode(this_model_rd, best_model_rd, top_intra_model_rd,
                          x->intra_mode_prune_top,
                          xd->lossless[mbmi->segment_id], mbmi->use_dpcm_y))
@@ -1292,7 +1297,9 @@ int64_t av2_handle_intra_mode(IntraModeSearchState *intra_search_state,
       return INT64_MAX;
   }
 
+  RD_PROF_ENTER(RD_PROF_AMODEL);
   int64_t this_model_rd = intra_model_yrd(cpi, x, bsize, mode_cost);
+  RD_PROF_EXIT(RD_PROF_AMODEL);
   if (prune_intra_y_mode(this_model_rd, best_model_rd, top_intra_model_rd,
                          x->intra_mode_prune_top,
                          xd->lossless[mbmi->segment_id], mbmi->use_dpcm_y))
@@ -1889,9 +1896,20 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
                 get_intra_mode_cost_y(xd, mbmi, mode_costs, mode_idx, context,
                                       is_lossless, enable_mrls_flag, fsc_mode);
 
+            if (rd_prof_active())
+              avm_rd_prof_trial(xd->mi_row, xd->mi_col, bsize, mbmi->y_mode_idx,
+                                INTRA_FRAME, NONE_FRAME,
+                                mbmi->angle_delta[PLANE_TYPE_Y],
+                                mbmi->mrl_index,
+                                mbmi->fsc_mode[xd->tree_type == CHROMA_PART],
+                                (mbmi->use_dpcm_y << 8) | mbmi->uv_mode,
+                                mbmi->use_intra_dip, x->rdmult);
+
             // Calculate intra model rd for Luma.
+            RD_PROF_ENTER(RD_PROF_AMODEL);
             const int64_t this_model_rd =
                 intra_model_yrd(cpi, x, bsize, this_mode_cost);
+            RD_PROF_EXIT(RD_PROF_AMODEL);
             if (prune_intra_y_mode(this_model_rd, &best_model_rd,
                                    top_intra_model_rd, x->intra_mode_prune_top,
                                    is_lossless, mbmi->use_dpcm_y))

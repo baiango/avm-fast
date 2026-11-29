@@ -37,6 +37,7 @@
 #include "av2/encoder/motion_search_facade.h"
 #include "av2/encoder/partition_search.h"
 #include "av2/encoder/partition_strategy.h"
+#include "av2/encoder/rd_prof.h"
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/tokenize.h"
 #include "av2/encoder/tx_search.h"
@@ -698,6 +699,9 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
 
   int i;
 
+  RD_PROF_ENTER_B(RD_PROF_SB, bsize);
+  if (rd_prof_active()) avm_rd_prof_block(mi_row, mi_col, bsize);
+
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, rd_pick_sb_modes_time);
 #endif
@@ -773,7 +777,9 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
 #if CONFIG_COLLECT_COMPONENT_TIMING
     start_timing(cpi, av2_rd_pick_intra_mode_sb_time);
 #endif
+    RD_PROF_ENTER_CLS(RD_PROF_PICK_INTRA, RD_PROF_CLASS_INTRA);
     av2_rd_pick_intra_mode_sb(cpi, td, x, rd_cost, bsize, ctx, best_rd.rdcost);
+    RD_PROF_EXIT(RD_PROF_PICK_INTRA);
 #if CONFIG_COLLECT_COMPONENT_TIMING
     end_timing(cpi, av2_rd_pick_intra_mode_sb_time);
 #endif
@@ -795,6 +801,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
           dry_pass_rd_bound(x, cm->sb_size, mi_row, mi_col, bsize);
       const bool warmstart_applied =
           warmstart_bound > 0 && warmstart_bound < best_rd.rdcost;
+      RD_PROF_ENTER(RD_PROF_PICK_INTER);
       av2_rd_pick_inter_mode_sb(
           cpi, tile_data, x, rd_cost, bsize, ctx,
           warmstart_applied ? warmstart_bound : best_rd.rdcost);
@@ -802,6 +809,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
         av2_rd_pick_inter_mode_sb(cpi, tile_data, x, rd_cost, bsize, ctx,
                                   best_rd.rdcost);
       }
+      RD_PROF_EXIT(RD_PROF_PICK_INTER);
     }
     // Dry pass: record the rd it achieved, to bound the wet pass on this block.
     if (x->apply_dry_pass_shortcuts && rd_cost->rate != INT_MAX) {
@@ -841,6 +849,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, rd_pick_sb_modes_time);
 #endif
+  RD_PROF_EXIT(RD_PROF_SB);
 }
 
 static void update_skip_drl_index_stats(int max_drl_bits, FRAME_CONTEXT *fc,

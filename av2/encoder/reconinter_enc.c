@@ -26,6 +26,7 @@
 #include "av2/common/mvref_common.h"
 #include "av2/common/reconinter.h"
 #include "av2/common/reconintra.h"
+#include "av2/encoder/rd_prof.h"
 #include "av2/encoder/reconinter_enc.h"
 
 void av2_enc_calc_subpel_params(const MV *const src_mv,
@@ -157,6 +158,7 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                    const BUFFER_SET *ctx, BLOCK_SIZE bsize,
                                    int plane_from, int plane_to) {
   MB_MODE_INFO *mbmi = xd->mi[0];
+  RD_PROF_ENTER(RD_PROF_IPRED);
 
   const int mi_luma_x = mi_col * MI_SIZE;
   const int mi_luma_y = mi_row * MI_SIZE;
@@ -276,6 +278,7 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
     assert(is_intrabc_block(mbmi, xd->tree_type));
     av2_build_morph_pred(cm, xd, bsize, mi_row, mi_col);
   }
+  RD_PROF_EXIT(RD_PROF_IPRED);
 }
 
 void av2_build_inter_predictor_single_buf_y(MACROBLOCKD *xd, BLOCK_SIZE bsize,

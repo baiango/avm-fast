@@ -40,6 +40,7 @@
 #include "avm_dsp/binary_codes_writer.h"
 
 #if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/hook_field.h"
 #include "avm_gpu/hook_live.h"
 #include "avm_gpu/hook_sad.h"
 #else
@@ -2799,6 +2800,7 @@ typedef struct {
   int first, n; /* slice of the field's candidate array */
   FullMvLimits lim; /* the window the entry was priced with */
   int used;
+  int gpu; /* filled by the GPU kernel: lim is the redundant frame window */
 } avm_field_entry;
 
 typedef struct avm_field {
@@ -2812,6 +2814,7 @@ typedef struct avm_field {
   avm_field_entry *tab;
   int cap_cand, n_cand;
   avm_field_cand *cand;
+  int gpu_filled; /* 0 = not tried, 1 = GPU-filled, -1 = CPU lazily */
 } avm_field;
 
 static pthread_mutex_t g_field_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2851,6 +2854,12 @@ static unsigned long g_field_batch_n;
 static unsigned long long g_field_saved;
 /* CPU time in the two halves of a flag-on search, for the CPU-vs-GPU bar. */
 static double g_field_us_field, g_field_us_tail;
+/* Field fills (phase 1g): GPU dispatches vs lazy CPU fills, their time, and the
+ * optional entry-for-entry GPU-vs-C check. */
+static unsigned long g_field_fill_gpu, g_field_fill_cpu, g_field_fill_disp;
+static double g_field_us_gpu_fill, g_field_us_cpu_fill;
+static double g_field_us_gpu_call, g_field_us_check;
+static unsigned long g_field_check_entries, g_field_check_bad;
 
 static double avm_field_now_us(void) {
   struct timespec ts;
@@ -2931,6 +2940,15 @@ static void avm_field_report(void) {
                            : 0.0);
   fprintf(stderr, "avm_gpu: field batch: %lu dual searches ran batched\n",
           g_field_batch_n);
+  if (g_field_fill_gpu || g_field_fill_cpu || g_field_check_entries)
+    fprintf(stderr,
+            "avm_gpu: field fill: gpu %lu fields / %lu dispatches (call %.1f "
+            "ms, total %.1f ms), cpu %lu fields (%.1f ms), check %.1f ms / "
+            "%lu entries %lu mismatches\n",
+            g_field_fill_gpu, g_field_fill_disp, g_field_us_gpu_call / 1e3,
+            g_field_us_gpu_fill / 1e3, g_field_fill_cpu,
+            g_field_us_cpu_fill / 1e3, g_field_us_check / 1e3,
+            g_field_check_entries, g_field_check_bad);
   fprintf(stderr,
           "avm_gpu: field cpu: field lookup+fill %.1f ms, both tails %.1f ms\n",
           g_field_us_field / 1e3, g_field_us_tail / 1e3);
@@ -2947,6 +2965,37 @@ static int avm_field_on(void) {
     }
   }
   return on;
+}
+
+/* AV2_GPU_FIELD_GPU=1: fill the field with one dispatch per (frame, reference,
+ * bsize) instead of the lazy CPU compute. Requires AV2_GPU_FIELD_SEARCH=1.
+ * AV2_GPU_FIELD_GPU_CHECK=1 also computes the C reference and compares every
+ * entry. */
+static int avm_field_gpu_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *g = getenv("AV2_GPU_FIELD_GPU");
+    const char *c = getenv("AV2_GPU_FIELD_GPU_CHECK");
+    on = (g && !strcmp(g, "1")) || (c && !strcmp(c, "1"));
+  }
+  return on;
+}
+
+static int avm_field_gpu_check(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_GPU_CHECK");
+    on = (e && !strcmp(e, "1"));
+  }
+  return on;
+}
+
+/* True when lim cannot remove any candidate the frame-bound test would accept
+ * for this full block, so a field entry priced without lim is still exact. */
+static int avm_field_lim_redundant(const FullMvLimits *lim, int row, int col,
+                                   int bw, int bh, int frame_w, int frame_h) {
+  return lim->row_min <= -row && lim->row_max >= frame_h - row - bh &&
+         lim->col_min <= -col && lim->col_max >= frame_w - col - bw;
 }
 
 /* The SAD this path prices candidates with: the encoder's full-pel SAD when
@@ -3112,6 +3161,162 @@ static int avm_field_compute(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   return best != UINT_MAX && topk->n > 0;
 }
 
+#if defined(AVM_GPU_HOOKS)
+/* Compare every GPU entry against the C reference (same frame-bound window the
+ * kernel uses). Counts entries and mismatches; prints the first mismatch. */
+static void avm_field_check_gpu(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                                const avm_field *f,
+                                const avm_gpu_field_block *blocks,
+                                const avm_gpu_field_result *res, int nblocks) {
+  for (int b = 0; b < nblocks; b++) {
+    const int row = blocks[b].row, col = blocks[b].col;
+    FullMvLimits flim;
+    flim.row_min = -row;
+    flim.row_max = f->frame_h - row - f->bh;
+    flim.col_min = -col;
+    flim.col_max = f->frame_w - col - f->bw;
+    avm_field_topk topk;
+    if (!avm_field_compute(ms_params, f, row, col, &flim, &topk)) continue;
+    g_field_check_entries++;
+    int bad = topk.n != res[b].n;
+    int bi = 0;
+    if (!bad) {
+      for (int i = 0; i < topk.n; i++) {
+        if (topk.c[i].mv_row != res[b].mv_row[i] ||
+            topk.c[i].mv_col != res[b].mv_col[i] ||
+            topk.c[i].sad != res[b].sad[i]) {
+          bad = 1;
+          bi = i;
+          break;
+        }
+      }
+    }
+    if (bad) {
+      if (g_field_check_bad == 0) {
+        const int i = bi;
+        const uint16_t *const sb =
+            f->src_plane + (size_t)row * f->src_stride + col;
+        unsigned int dg = 0, dc = 0;
+        if (i < res[b].n) {
+          const uint16_t *const rb = f->ref_plane +
+                                     (size_t)(row + res[b].mv_row[i]) *
+                                         f->ref_stride +
+                                     col + res[b].mv_col[i];
+          dg = ms_params->sdf(sb, f->src_stride, rb, f->ref_stride);
+        }
+        if (i < topk.n) {
+          const uint16_t *const rb = f->ref_plane +
+                                     (size_t)(row + topk.c[i].mv_row) *
+                                         f->ref_stride +
+                                     col + topk.c[i].mv_col;
+          dc = ms_params->sdf(sb, f->src_stride, rb, f->ref_stride);
+        }
+        fprintf(stderr,
+                "avm_gpu: field CHECK MISMATCH block %d,%d ref %p bsize %d at "
+                "%d: gpu n=%d %d,%d sad=%u (direct %u) | cpu n=%d %d,%d "
+                "sad=%u (direct %u)\n",
+                row, col, (void *)f->ref_plane, (int)f->bsize, i, res[b].n,
+                i < res[b].n ? res[b].mv_row[i] : 0,
+                i < res[b].n ? res[b].mv_col[i] : 0,
+                i < res[b].n ? res[b].sad[i] : 0u, dg, topk.n,
+                i < topk.n ? topk.c[i].mv_row : 0,
+                i < topk.n ? topk.c[i].mv_col : 0,
+                i < topk.n ? (unsigned)topk.c[i].sad : 0u, dc);
+      }
+      g_field_check_bad++;
+    }
+  }
+}
+
+/* One dispatch for the whole (frame, reference, bsize) grid. The kernel uses
+ * the frame-bound window; the caller only takes this path when the request's
+ * mv_limits are redundant for that bound. */
+static int avm_field_fill_gpu(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                              avm_field *f, const FullMvLimits *lim) {
+  const int nbx = f->frame_w / f->bw;
+  const int nby = f->frame_h / f->bh;
+  if (nbx <= 0 || nby <= 0) return 0;
+  const int nblocks = nbx * nby;
+  avm_gpu_field_block *blocks =
+      (avm_gpu_field_block *)malloc((size_t)nblocks * sizeof(*blocks));
+  avm_gpu_field_result *res =
+      (avm_gpu_field_result *)malloc((size_t)nblocks * sizeof(*res));
+  if (!blocks || !res) {
+    free(blocks);
+    free(res);
+    return 0;
+  }
+  int nb = 0;
+  for (int y = 0; y < nby; y++)
+    for (int x = 0; x < nbx; x++) {
+      blocks[nb].row = y * f->bh;
+      blocks[nb].col = x * f->bw;
+      nb++;
+    }
+  const int sad_skip =
+      ms_params->vfp && ms_params->sdf == ms_params->vfp->sdsf;
+  char err[AVM_GPU_FIELD_ERR_LEN];
+  const int k = avm_field_k();
+  const double tg0 = avm_field_now_us();
+  const int gpu_rc =
+      avm_gpu_field_fill(f->src_plane, f->src_stride, f->ref_plane,
+                         f->ref_stride, f->frame_w, f->frame_h, blocks,
+                         nblocks, f->bw, f->bh, sad_skip, k, res, err);
+  g_field_us_gpu_call += avm_field_now_us() - tg0;
+  if (gpu_rc != 0) {
+    free(blocks);
+    free(res);
+    return 0;
+  }
+
+  while (f->cap < nblocks * 2)
+    if (!avm_field_grow(f)) {
+      free(blocks);
+      free(res);
+      return 0;
+    }
+  if (!avm_field_reserve_cand(f, nblocks * k)) {
+    free(blocks);
+    free(res);
+    return 0;
+  }
+  for (int b = 0; b < nblocks; b++) {
+    avm_field_entry *const e = avm_field_slot(f, blocks[b].row, blocks[b].col);
+    if (!e || e->used) continue;
+    e->row = blocks[b].row;
+    e->col = blocks[b].col;
+    e->lim = *lim;
+    e->first = f->n_cand;
+    e->n = res[b].n;
+    e->used = 1;
+    e->gpu = 1;
+    for (int i = 0; i < res[b].n; i++) {
+      f->cand[f->n_cand + i].mv_row = res[b].mv_row[i];
+      f->cand[f->n_cand + i].mv_col = res[b].mv_col[i];
+      f->cand[f->n_cand + i].sad = res[b].sad[i];
+    }
+    f->n_cand += res[b].n;
+    f->n++;
+  }
+  if (avm_field_gpu_check()) {
+    const double tc0 = avm_field_now_us();
+    avm_field_check_gpu(ms_params, f, blocks, res, nblocks);
+    g_field_us_check += avm_field_now_us() - tc0;
+  }
+  free(blocks);
+  free(res);
+  return 1;
+}
+#else
+static int avm_field_fill_gpu(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                              avm_field *f, const FullMvLimits *lim) {
+  (void)ms_params;
+  (void)f;
+  (void)lim;
+  return 0;
+}
+#endif
+
 static avm_field *avm_field_find(unsigned int frame_number, BLOCK_SIZE bsize,
                                  const uint16_t *src_plane,
                                  const uint16_t *ref_plane, int src_stride,
@@ -3255,6 +3460,26 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
     FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
   }
 
+  if (!f->gpu_filled) {
+    if (avm_field_gpu_on() &&
+        avm_field_lim_redundant(lim, row, col, bw, bh, frame_w, frame_h)) {
+      const double t0 = avm_field_now_us();
+      const int ok = avm_field_fill_gpu(ms_params, f, lim);
+      g_field_us_gpu_fill += avm_field_now_us() - t0;
+      if (ok) {
+        f->gpu_filled = 1;
+        g_field_fill_gpu++;
+        g_field_fill_disp++;
+      } else {
+        f->gpu_filled = -1;
+        g_field_fill_cpu++;
+      }
+    } else {
+      f->gpu_filled = -1;
+      g_field_fill_cpu++;
+    }
+  }
+
   avm_field_entry *e = avm_field_slot(f, row, col);
   if (!e) {
     pthread_mutex_unlock(&g_field_lock);
@@ -3263,12 +3488,18 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   if (e->used) {
     if (e->lim.row_min != lim->row_min || e->lim.row_max != lim->row_max ||
         e->lim.col_min != lim->col_min || e->lim.col_max != lim->col_max) {
-      pthread_mutex_unlock(&g_field_lock);
-      FIELD_DECLINE(AVM_FIELD_DECLINE_WINDOW);
+      if (!e->gpu ||
+          !avm_field_lim_redundant(lim, row, col, bw, bh, frame_w, frame_h)) {
+        pthread_mutex_unlock(&g_field_lock);
+        FIELD_DECLINE(AVM_FIELD_DECLINE_WINDOW);
+      }
     }
   } else {
     avm_field_topk topk;
-    if (!avm_field_compute(ms_params, f, row, col, lim, &topk)) {
+    const double t_c0 = avm_field_now_us();
+    const int computed = avm_field_compute(ms_params, f, row, col, lim, &topk);
+    g_field_us_cpu_fill += avm_field_now_us() - t_c0;
+    if (!computed) {
       pthread_mutex_unlock(&g_field_lock);
       FIELD_DECLINE(AVM_FIELD_DECLINE_NO_SITE);
     }
@@ -3291,6 +3522,7 @@ static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
     e->first = f->n_cand;
     e->n = topk.n;
     e->used = 1;
+    e->gpu = 0;
     memcpy(f->cand + f->n_cand, topk.c, (size_t)topk.n * sizeof(*topk.c));
     f->n_cand += topk.n;
     f->n++;

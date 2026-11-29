@@ -32,7 +32,7 @@ set(AVM_GPU_CUDA_ARCH
     CACHE STRING "Virtual architecture the kernels are compiled for (PTX)")
 
 set(AVM_GPU_CUDA_PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp motion_field)
+set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp motion_field field)
 set(AVM_GPU_CUDA_PTX_ALL "")
 foreach(name ${AVM_GPU_KERNEL_NAMES})
   set(ptx "${AVM_GPU_CUDA_PTX_DIR}/${name}.ptx")
@@ -66,6 +66,7 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_pcwiener.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_warp.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_sad.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_field.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_var.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_intra.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_ccso.c"
@@ -91,7 +92,8 @@ target_compile_definitions(
           AVM_GPU_CUDA_TXFM_PTX_PATH="${AVM_GPU_CUDA_txfm_PTX}"
           AVM_GPU_CUDA_PCWIENER_PTX_PATH="${AVM_GPU_CUDA_pcwiener_PTX}"
           AVM_GPU_CUDA_PCWCLS_PTX_PATH="${AVM_GPU_CUDA_pcwcls_PTX}"
-          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}")
+          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}"
+          AVM_GPU_CUDA_FIELD_PTX_PATH="${AVM_GPU_CUDA_field_PTX}")
 target_link_libraries(avm_gpu_cuda PUBLIC "${AVM_GPU_CUDA_LIBRARY}")
 add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
 

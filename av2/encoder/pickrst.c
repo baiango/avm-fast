@@ -14,6 +14,8 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "config/avm_scale_rtcd.h"
 #include "config/av2_rtcd.h"
@@ -23,6 +25,7 @@
 #include "avm_dsp/mathutils.h"
 #include "avm_dsp/psnr.h"
 #include "avm_mem/avm_mem.h"
+#include "avm_ports/avm_timer.h"
 #include "avm_ports/mem.h"
 #include "avm_ports/system_state.h"
 #include "av2/common/av2_common_int.h"
@@ -51,6 +54,144 @@
 #define WIENERNS_B_SIZE (WIENERNS_MAX_CLASSES * WIENERNS_TAPS_MAX)
 #define WIENERNS_TMPBUF_SIZE (WIENERNS_R_SIZE + WIENERNS_B_SIZE + 1)
 
+/* AV2_LR_PROF2=1: sub-step profile of the loop-restoration coefficient search
+ * (av2_pick_filter_restoration() below). AV2_LR_PROF only separates the search
+ * from the filter application; the search itself is 99% of the cost, so this
+ * splits it into its internal steps. Timers are inclusive: a step's time
+ * contains the time of the steps nested inside it and the steps are not
+ * exclusive of each other. Read a step's own cost as its total minus the
+ * totals of the steps listed under it. Times and call counts are kept per
+ * plane (Y/U/V) and in total so a cheap-but-frequent step can be told apart
+ * from an expensive-but-rare one. Off by default: when the variable is unset
+ * the only cost is a branch on a cached flag and the bitstream is unchanged. */
+typedef enum {
+  LR2_PICK,    // av2_pick_filter_restoration
+  LR2_ALLOC,   // alloc_rst_search_context
+  LR2_PLANE,   // search_plane_restoration
+  LR2_EXTEND,  // av2_extend_frame (plane border extension)
+  LR2_UNIT,    // search_unit_size
+  LR2_RTYPE,   // search_restoration_type
+  LR2_GATHER,  // gather_stats_wienerns
+  LR2_STATPIX, // compute_stats_for_wienerns_filter
+  LR2_NCLASS,  // find_optimal_num_classes_and_frame_filters
+  LR2_FFIT,    // optimize_frame_filters_for_target_classes
+  LR2_FRND,    // optimize_frame_filters_with_rounding
+  LR2_RURD,    // update_cost_and_weights_wienerns
+  LR2_PCWV,    // search_pc_wiener_visitor
+  LR2_NOREV,   // search_norestore_visitor
+  LR2_WNV,     // search_wienerns_visitor
+  LR2_SWV,     // search_switchable_visitor
+  LR2_QUANT,   // compute_quantized_wienerns_filter
+  LR2_FINER,   // finer_tile_search_wienerns
+  LR2_EVAL,    // eval_wienerns_candidate
+  LR2_CALCERR, // calc_finer_tile_search_error
+  LR2_TRY,     // try_restoration_unit (filter a candidate + measure it)
+  LR2_FILTER,  // av2_loop_restoration_filter_unit (inside try)
+  LR2_SSE,     // sse_restoration_unit (inside try)
+  LR2_MERGE,   // search_wienerns_visitor merge-DRL loop
+  LR2_MACC,    // accumulate_merge_stats (in merge loop)
+  LR2_MSOLVE,  // compute_wienerns_filter_select_master
+  LR2_MCAND,   // set_cand_merge_sse_and_bits (in merge loop)
+  LR2_REPLACE, // replace_with_frame_filters
+  LR2_STEPS
+} LrProf2Step;
+
+#define LR2_NPLANES 3
+
+static const char *const lr2_name[LR2_STEPS] = {
+  "av2_pick_filter_restoration",
+  "alloc_rst_search_context",
+  "search_plane_restoration",
+  "av2_extend_frame",
+  "search_unit_size",
+  "search_restoration_type",
+  "gather_stats_wienerns",
+  "compute_stats_for_wienerns_filter",
+  "find_optimal_num_classes_and_frame_filters",
+  "optimize_frame_filters_for_target_classes",
+  "optimize_frame_filters_with_rounding",
+  "update_cost_and_weights_wienerns",
+  "search_pc_wiener_visitor",
+  "search_norestore_visitor",
+  "search_wienerns_visitor",
+  "search_switchable_visitor",
+  "compute_quantized_wienerns_filter",
+  "finer_tile_search_wienerns",
+  "eval_wienerns_candidate",
+  "calc_finer_tile_search_error",
+  "try_restoration_unit",
+  "av2_loop_restoration_filter_unit",
+  "sse_restoration_unit",
+  "search_wienerns_visitor:merge_drl",
+  "accumulate_merge_stats",
+  "compute_wienerns_filter_select_master",
+  "set_cand_merge_sse_and_bits",
+  "replace_with_frame_filters",
+};
+
+static struct avm_usec_timer g_lr2_timer[LR2_STEPS];
+static double g_lr2_us[LR2_STEPS];
+static double g_lr2_plane_us[LR2_STEPS][LR2_NPLANES];
+static int64_t g_lr2_calls[LR2_STEPS];
+static int g_lr2_on = -1;
+static int g_lr2_plane = 0;  // AVM_PLANE_Y by default.
+
+static void lr2_set_plane(int plane) {
+  if (g_lr2_on > 0) g_lr2_plane = plane;
+}
+
+static void lr2_report(void) {
+  const double total_ms = g_lr2_us[LR2_PICK] / 1000.0;
+  fprintf(stderr,
+          "lr_prof2: loop restoration coefficient search, sub-step profile\n");
+  fprintf(stderr,
+          "lr_prof2: times are inclusive (nested steps overlap); a step's own "
+          "cost = total - totals of the steps listed under it\n");
+  fprintf(stderr, "lr_prof2: %-41s %9s %10s %8s %11s\n", "step", "calls",
+          "total_ms", "%search", "us_per_call");
+  for (int i = 0; i < LR2_STEPS; ++i) {
+    const double ms = g_lr2_us[i] / 1000.0;
+    const double share =
+        total_ms > 0.0 ? 100.0 * g_lr2_us[i] / g_lr2_us[LR2_PICK] : 0.0;
+    const double per_call =
+        g_lr2_calls[i] ? g_lr2_us[i] / (double)g_lr2_calls[i] : 0.0;
+    fprintf(stderr, "lr_prof2: %-41s %9lld %10.1f %7.1f%% %11.1f\n",
+            lr2_name[i], (long long)g_lr2_calls[i], ms, share, per_call);
+  }
+  fprintf(stderr, "lr_prof2: per-plane totals (ms): %-41s %8s %8s %8s\n",
+          "step", "Y", "U", "V");
+  for (int i = 0; i < LR2_STEPS; ++i) {
+    fprintf(stderr, "lr_prof2: %-41s %8.1f %8.1f %8.1f\n", lr2_name[i],
+            g_lr2_plane_us[i][0] / 1000.0, g_lr2_plane_us[i][1] / 1000.0,
+            g_lr2_plane_us[i][2] / 1000.0);
+  }
+}
+
+static int lr2_enabled(void) {
+  if (g_lr2_on < 0) {
+    g_lr2_on = getenv("AV2_LR_PROF2") != NULL;
+    if (g_lr2_on) atexit(lr2_report);
+  }
+  return g_lr2_on;
+}
+
+#define LR2_ENTER(step) \
+  do { \
+    if (g_lr2_on > 0) avm_usec_timer_start(&g_lr2_timer[step]); \
+  } while (0)
+#define LR2_EXIT(step) \
+  do { \
+    if (g_lr2_on > 0) { \
+      avm_usec_timer_mark(&g_lr2_timer[step]); \
+      const double lr2_elapsed = \
+          (double)avm_usec_timer_elapsed(&g_lr2_timer[step]); \
+      g_lr2_us[step] += lr2_elapsed; \
+      g_lr2_calls[step]++; \
+      if (g_lr2_plane >= 0 && g_lr2_plane < LR2_NPLANES) \
+        g_lr2_plane_us[step][g_lr2_plane] += lr2_elapsed; \
+    } \
+  } while (0)
+
 typedef int64_t (*sse_part_extractor_type)(const YV12_BUFFER_CONFIG *a,
                                            const YV12_BUFFER_CONFIG *b,
                                            int hstart, int width, int vstart,
@@ -66,9 +207,12 @@ static const sse_part_extractor_type sse_part_extractors[NUM_EXTRACTORS] = {
 static int64_t sse_restoration_unit(const RestorationTileLimits *limits,
                                     const YV12_BUFFER_CONFIG *src,
                                     const YV12_BUFFER_CONFIG *dst, int plane) {
-  return sse_part_extractors[plane](
+  LR2_ENTER(LR2_SSE);
+  const int64_t sse = sse_part_extractors[plane](
       src, dst, limits->h_start, limits->h_end - limits->h_start,
       limits->v_start, limits->v_end - limits->v_start);
+  LR2_EXIT(LR2_SSE);
+  return sse;
 }
 
 typedef struct {
@@ -322,6 +466,8 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
   // TODO(yunqing): For now, only use optimized LR filter in decoder. Can be
   // also used in encoder.
   const int optimized_lr = 0;
+  LR2_ENTER(LR2_TRY);
+  LR2_ENTER(LR2_FILTER);
   av2_loop_restoration_filter_unit(
       limits, rui, &rsi->boundaries, rlbs, tile_rect, rsc->tile_stripe0,
       is_uv && cm->seq_params.subsampling_x,
@@ -329,8 +475,11 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
       fts->strides[is_uv], rsc->dst->buffers[plane], rsc->dst->strides[is_uv],
       rsc->plane_width, cm->seq_params.disable_loopfilters_across_tiles,
       optimized_lr);
+  LR2_EXIT(LR2_FILTER);
 
-  return sse_restoration_unit(limits, rsc->src, rsc->dst, plane);
+  const int64_t sse = sse_restoration_unit(limits, rsc->src, rsc->dst, plane);
+  LR2_EXIT(LR2_TRY);
+  return sse;
 }
 
 static void initialize_rui_for_nonsep_search(const RestSearchCtxt *rsc,
@@ -380,7 +529,7 @@ static int count_pc_wiener_bits() {
   return 0;
 }
 
-static AVM_INLINE void search_pc_wiener_visitor(
+static AVM_INLINE void search_pc_wiener_visitor_impl(
     const RestorationTileLimits *limits, const AV2PixelRect *tile_rect,
     int rest_unit_idx, int rest_unit_idx_seq, void *priv,
     RestorationLineBuffers *rlbs) {
@@ -452,12 +601,23 @@ static AVM_INLINE void search_pc_wiener_visitor(
   // No side-information for now to copy to info.
 }
 
+static void search_pc_wiener_visitor(const RestorationTileLimits *limits,
+                                     const AV2PixelRect *tile_rect,
+                                     int rest_unit_idx, int rest_unit_idx_seq,
+                                     void *priv, RestorationLineBuffers *rlbs) {
+  LR2_ENTER(LR2_PCWV);
+  search_pc_wiener_visitor_impl(limits, tile_rect, rest_unit_idx,
+                                rest_unit_idx_seq, priv, rlbs);
+  LR2_EXIT(LR2_PCWV);
+}
+
 // If limits != NULL, calculates error for current restoration unit.
 // Otherwise, calculates error for all units in the stack using stored limits.
 static int64_t calc_finer_tile_search_error(const RestSearchCtxt *rsc,
                                             const RestorationTileLimits *limits,
                                             const AV2PixelRect *tile,
                                             RestorationUnitInfo *rui) {
+  LR2_ENTER(LR2_CALCERR);
   int64_t err = 0;
   if (limits != NULL) {
     set_rui_mbmi_index(rsc, limits, rui);
@@ -478,6 +638,7 @@ static int64_t calc_finer_tile_search_error(const RestSearchCtxt *rsc,
       }
     }
   }
+  LR2_EXIT(LR2_CALCERR);
   return err;
 }
 
@@ -530,7 +691,7 @@ static int64_t reset_unit_stack_dst_buffers(const RestSearchCtxt *rsc,
   return err;
 }
 
-static AVM_INLINE void search_norestore_visitor(
+static AVM_INLINE void search_norestore_visitor_impl(
     const RestorationTileLimits *limits, const AV2PixelRect *tile_rect,
     int rest_unit_idx, int rest_unit_idx_seq, void *priv,
     RestorationLineBuffers *rlbs) {
@@ -548,6 +709,16 @@ static AVM_INLINE void search_norestore_visitor(
       limits, rsc->src, &rsc->cm->cur_frame->buf, rsc->plane);
 
   rsc->sse += rusi->sse[RESTORE_NONE];
+}
+
+static void search_norestore_visitor(const RestorationTileLimits *limits,
+                                     const AV2PixelRect *tile_rect,
+                                     int rest_unit_idx, int rest_unit_idx_seq,
+                                     void *priv, RestorationLineBuffers *rlbs) {
+  LR2_ENTER(LR2_NOREV);
+  search_norestore_visitor_impl(limits, tile_rect, rest_unit_idx,
+                                rest_unit_idx_seq, priv, rlbs);
+  LR2_EXIT(LR2_NOREV);
 }
 
 static int64_t count_wienerns_bits(
@@ -738,7 +909,7 @@ typedef struct {
   int *reset_dict;
 } FinerSearchState;
 
-static int eval_wienerns_candidate(
+static int eval_wienerns_candidate_impl(
     const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
     const AV2PixelRect *tile_rect, RestorationUnitInfo *rui,
     const WienernsFilterParameters *nsfilter_params, int wiener_class_id,
@@ -769,6 +940,18 @@ static int eval_wienerns_candidate(
   return 1;
 }
 
+static int eval_wienerns_candidate(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
+    const AV2PixelRect *tile_rect, RestorationUnitInfo *rui,
+    const WienernsFilterParameters *nsfilter_params, int wiener_class_id,
+    int c_id, FinerSearchState *st) {
+  LR2_ENTER(LR2_EVAL);
+  const int ret = eval_wienerns_candidate_impl(
+      rsc, limits, tile_rect, rui, nsfilter_params, wiener_class_id, c_id, st);
+  LR2_EXIT(LR2_EVAL);
+  return ret;
+}
+
 // After a per-class refinement pass, restore class c_id's taps to the best
 // found and recompute dst so it reflects the winning filter. No-op unless more
 // than one class is in play and a class restriction is active.
@@ -784,7 +967,7 @@ static void finer_reestablish_dst(const RestSearchCtxt *rsc,
   }
 }
 
-static int64_t finer_tile_search_wienerns(
+static int64_t finer_tile_search_wienerns_impl(
     const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
     const AV2PixelRect *tile_rect, RestorationUnitInfo *rui,
     const WienernsFilterParameters *nsfilter_params, int ext_search,
@@ -1104,6 +1287,20 @@ static int64_t finer_tile_search_wienerns(
   copy_nsfilter_taps(&rui->wienerns_info, &best);
   (void)count_wienerns_bits_set(rsc->plane, &x->mode_costs, &rui->wienerns_info,
                                 ref_bank_ptr, nsfilter_params, wiener_class_id);
+  return best_err;
+}
+
+static int64_t finer_tile_search_wienerns(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
+    const AV2PixelRect *tile_rect, RestorationUnitInfo *rui,
+    const WienernsFilterParameters *nsfilter_params, int ext_search,
+    const WienerNonsepInfoBank *reference_wienerns_bank,
+    int wiener_class_id) {
+  LR2_ENTER(LR2_FINER);
+  const int64_t best_err = finer_tile_search_wienerns_impl(
+      rsc, limits, tile_rect, rui, nsfilter_params, ext_search,
+      reference_wienerns_bank, wiener_class_id);
+  LR2_EXIT(LR2_FINER);
   return best_err;
 }
 
@@ -1453,7 +1650,7 @@ static int compute_wienerns_filter_select_master_basic(
   return 1;
 }
 
-static int compute_wienerns_filter_select_master(
+static int compute_wienerns_filter_select_master_impl(
     const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
     const AV2PixelRect *tile_rect, RestorationUnitInfo *rui, int c_id, int n,
     int s, const double *A, int stride, const double *b, double *tmpbuf,
@@ -1511,6 +1708,19 @@ static int compute_wienerns_filter_select_master(
   return 1;
 }
 
+static int compute_wienerns_filter_select_master(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
+    const AV2PixelRect *tile_rect, RestorationUnitInfo *rui, int c_id, int n,
+    int s, const double *A, int stride, const double *b, double *tmpbuf,
+    const WienernsFilterParameters *nsfilter_params, int do_sym_search) {
+  LR2_ENTER(LR2_MSOLVE);
+  const int ret = compute_wienerns_filter_select_master_impl(
+      rsc, limits, tile_rect, rui, c_id, n, s, A, stride, b, tmpbuf,
+      nsfilter_params, do_sym_search);
+  LR2_EXIT(LR2_MSOLVE);
+  return ret;
+}
+
 void av2_accumulate_wienerns_correlation_c(double *A_base, double *b_base,
                                            const int16_t *buf, int16_t y,
                                            int num_feat) {
@@ -1529,6 +1739,7 @@ static int64_t compute_stats_for_wienerns_filter(
     int *num_pixels_in_class, const WienernsFilterParameters *nsfilter_params,
     int num_classes) {
   (void)rui;
+  LR2_ENTER(LR2_STATPIX);
   const uint16_t *luma_hbd = rui->luma;
 
   const int total_dim_A = num_classes * WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
@@ -1617,6 +1828,7 @@ static int64_t compute_stats_for_wienerns_filter(
       }
     }
   }
+  LR2_EXIT(LR2_STATPIX);
   return real_sse;
 }
 
@@ -1625,6 +1837,7 @@ static int compute_quantized_wienerns_filter(
     const AV2PixelRect *tile_rect, RestorationUnitInfo *rui, const double *A,
     const double *b, int64_t real_sse,
     const WienernsFilterParameters *nsfilter_params) {
+  LR2_ENTER(LR2_QUANT);
   const int num_classes = rsc->num_filter_classes;
   assert(num_classes == rsc->wienerns_bank.filter[0].num_classes);
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
@@ -1678,6 +1891,7 @@ static int compute_quantized_wienerns_filter(
   if (ret) {
     copy_nsfilter_taps(&rui->wienerns_info, &best);
   }
+  LR2_EXIT(LR2_QUANT);
   return ret;
 }
 
@@ -1742,6 +1956,7 @@ double set_cand_merge_sse_and_bits(
     const AV2PixelRect *tile_rect, int begin_idx_cand,
     Vector *current_unit_stack, WienerNonsepInfo *token_wienerns_info_cand,
     RestorationUnitInfo *rui_merge_cand, int wiener_class_id) {
+  LR2_ENTER(LR2_MCAND);
   const int last_idx =
       ((RstUnitSnapshot *)avm_vector_back(current_unit_stack))->rest_unit_idx;
   const int is_uv = (rsc->plane != AVM_PLANE_Y);
@@ -1836,6 +2051,7 @@ double set_cand_merge_sse_and_bits(
         x->rdmult, old_unit->merge_bits_cand >> 4, old_unit->merge_sse_cand,
         bit_depth);
   }
+  LR2_EXIT(LR2_MCAND);
   return cost_merge_cand;
 }
 
@@ -1847,6 +2063,7 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
                               double *solver_A_AVG, double *solver_b_AVG,
                               int dim_A, int dim_b, int offset_A, int offset_b,
                               int wiener_class_id) {
+  LR2_ENTER(LR2_MACC);
   (void)current_unit_indices;
   const int last_idx =
       ((RstUnitSnapshot *)avm_vector_back(current_unit_stack))->rest_unit_idx;
@@ -1888,14 +2105,15 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
     solver_b_AVG[index] = DIVIDE_AND_ROUND(solver_b_AVG[index], num_units + 1);
   }
 
+  LR2_EXIT(LR2_MACC);
   return cost_nomerge_cand;
 }
 
-static void gather_stats_wienerns(const RestorationTileLimits *limits,
-                                  const AV2PixelRect *tile_rect,
-                                  int rest_unit_idx,
-                                  int rest_unit_idx_in_rutile, void *priv,
-                                  RestorationLineBuffers *rlbs) {
+static void gather_stats_wienerns_impl(const RestorationTileLimits *limits,
+                                       const AV2PixelRect *tile_rect,
+                                       int rest_unit_idx,
+                                       int rest_unit_idx_in_rutile, void *priv,
+                                       RestorationLineBuffers *rlbs) {
   (void)rlbs;
   (void)rest_unit_idx_in_rutile;
   (void)tile_rect;
@@ -1930,6 +2148,17 @@ static void gather_stats_wienerns(const RestorationTileLimits *limits,
   unit_stats.num_stats_classes = rsc->num_stats_classes;
   avm_vector_push_back(rsc->wienerns_stats, &unit_stats);
   return;
+}
+
+static void gather_stats_wienerns(const RestorationTileLimits *limits,
+                                  const AV2PixelRect *tile_rect,
+                                  int rest_unit_idx,
+                                  int rest_unit_idx_in_rutile, void *priv,
+                                  RestorationLineBuffers *rlbs) {
+  LR2_ENTER(LR2_GATHER);
+  gather_stats_wienerns_impl(limits, tile_rect, rest_unit_idx,
+                             rest_unit_idx_in_rutile, priv, rlbs);
+  LR2_EXIT(LR2_GATHER);
 }
 
 // Returns the sse of using the frame filters on the RU specified with limits.
@@ -2013,11 +2242,12 @@ static int64_t decide_wienerns_on_off(RestSearchCtxt *rsc, int rest_unit_idx,
   return bits;
 }
 
-static void search_wienerns_visitor(const RestorationTileLimits *limits,
-                                    const AV2PixelRect *tile_rect,
-                                    int rest_unit_idx,
-                                    int rest_unit_idx_in_rutile, void *priv,
-                                    RestorationLineBuffers *rlbs) {
+static void search_wienerns_visitor_impl(const RestorationTileLimits *limits,
+                                         const AV2PixelRect *tile_rect,
+                                         int rest_unit_idx,
+                                         int rest_unit_idx_in_rutile,
+                                         void *priv,
+                                         RestorationLineBuffers *rlbs) {
   (void)tile_rect;
   (void)rlbs;
   (void)rest_unit_idx_in_rutile;
@@ -2196,6 +2426,7 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
 
   // Trial start
   int merged_class_count = 0;
+  LR2_ENTER(LR2_MERGE);
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     bank_ref[c_id] = -1;
     begin_idx[c_id] = -1;
@@ -2332,6 +2563,7 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
       avm_vector_clear(current_unit_indices);
     }
     // Trial end
+    LR2_EXIT(LR2_MERGE);
 
     RstUnitSnapshot *last_unit = avm_vector_back(current_unit_stack);
     RestUnitSearchInfo *last_rusi = &rsc->rusi[last_unit->rest_unit_idx];
@@ -2428,6 +2660,17 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
     rsc->num_wiener_nonsep++;
 }
 
+static void search_wienerns_visitor(const RestorationTileLimits *limits,
+                                    const AV2PixelRect *tile_rect,
+                                    int rest_unit_idx,
+                                    int rest_unit_idx_in_rutile, void *priv,
+                                    RestorationLineBuffers *rlbs) {
+  LR2_ENTER(LR2_WNV);
+  search_wienerns_visitor_impl(limits, tile_rect, rest_unit_idx,
+                               rest_unit_idx_in_rutile, priv, rlbs);
+  LR2_EXIT(LR2_WNV);
+}
+
 static int get_switchable_restore_cost(const AV2_COMMON *const cm,
                                        const MACROBLOCK *const x, int plane,
                                        int rest_type) {
@@ -2485,11 +2728,10 @@ static int64_t count_switchable_bits(int rest_type, RestSearchCtxt *rsc,
   return bits;
 }
 
-static void search_switchable_visitor(const RestorationTileLimits *limits,
-                                      const AV2PixelRect *tile_rect,
-                                      int rest_unit_idx, int rest_unit_idx_seq,
-                                      void *priv,
-                                      RestorationLineBuffers *rlbs) {
+static void search_switchable_visitor_impl(
+    const RestorationTileLimits *limits, const AV2PixelRect *tile_rect,
+    int rest_unit_idx, int rest_unit_idx_seq, void *priv,
+    RestorationLineBuffers *rlbs) {
   (void)limits;
   (void)tile_rect;
   (void)rlbs;
@@ -2588,6 +2830,17 @@ static void search_switchable_visitor(const RestorationTileLimits *limits,
     for (int c_id = 0; c_id < rsc->num_filter_classes; ++c_id)
       assert(rsc->wienerns_bank.bank_size_for_class[c_id] <= 2);
   }
+}
+
+static void search_switchable_visitor(const RestorationTileLimits *limits,
+                                      const AV2PixelRect *tile_rect,
+                                      int rest_unit_idx, int rest_unit_idx_seq,
+                                      void *priv,
+                                      RestorationLineBuffers *rlbs) {
+  LR2_ENTER(LR2_SWV);
+  search_switchable_visitor_impl(limits, tile_rect, rest_unit_idx,
+                                 rest_unit_idx_seq, priv, rlbs);
+  LR2_EXIT(LR2_SWV);
 }
 
 static void adjust_frame_rtype(RestorationInfo *rsi, int plane_ntiles,
@@ -3097,6 +3350,7 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
                                                   RestorationUnitInfo *rui,
                                                   double *work_cost_array,
                                                   int fill_stat_distortion) {
+  LR2_ENTER(LR2_RURD);
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
   const int num_feat = nsfilter_params->ncoeffs;
@@ -3158,6 +3412,7 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
     }
     results.total_sse += distortion_none;
   }
+  LR2_EXIT(LR2_RURD);
   return results;
 }
 
@@ -3195,6 +3450,7 @@ static double obtain_temp_pred_frame_filters_cost(RestSearchCtxt *rsc,
 static double optimize_frame_filters_for_target_classes(
     RestSearchCtxt *rsc, WienerNonsepInfo *filter, int *best_utilization,
     double *best_cost_array) {
+  LR2_ENTER(LR2_FFIT);
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
   const int num_feat = nsfilter_params->ncoeffs;
@@ -3302,6 +3558,7 @@ static double optimize_frame_filters_for_target_classes(
              WIENERNS_TAPS_MAX * sizeof(*filter->allfiltertaps));
     }
   }
+  LR2_EXIT(LR2_FFIT);
   return best_cost;
 }
 
@@ -3322,7 +3579,7 @@ static AVM_INLINE void initialize_stat_weights(RestSearchCtxt *rsc) {
 // routine establishes fine-grain optimization that also accounts for rounding
 // that follows the filtering process, i.e., the actual final distortion after
 // rounding is used to guide the optimization.
-static double optimize_frame_filters_with_rounding(
+static double optimize_frame_filters_with_rounding_impl(
     RestSearchCtxt *rsc, WienerNonsepInfo *best_filter, double *cost_array) {
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
@@ -3376,10 +3633,20 @@ static double optimize_frame_filters_with_rounding(
 
   return cost;
 }
+
+static double optimize_frame_filters_with_rounding(
+    RestSearchCtxt *rsc, WienerNonsepInfo *best_filter, double *cost_array) {
+  LR2_ENTER(LR2_FRND);
+  const double cost = optimize_frame_filters_with_rounding_impl(
+      rsc, best_filter, cost_array);
+  LR2_EXIT(LR2_FRND);
+  return cost;
+}
 #endif  // USE_FINER_TILE
 
 // At the end of this routine all stats will be collapsed to one.
 static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
+  LR2_ENTER(LR2_NCLASS);
   const int max_num_classes_allowed = max_num_classes(rsc->plane);
   const int num_classes_to_try[] = { 16, 12, 8, 6, 4, 3, 2, 1 };
   const int num_try = sizeof(num_classes_to_try) / sizeof(*num_classes_to_try);
@@ -3521,6 +3788,7 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
 
   avm_free(best_cost_array);
   avm_free(work_cost_array);
+  LR2_EXIT(LR2_NCLASS);
 }
 
 static int rest_tiles_in_plane(const AV2_COMMON *cm, int plane) {
@@ -3576,6 +3844,7 @@ void av2_reset_restoration_struct(AV2_COMMON *cm, RestorationInfo *rsi,
 // should be frame-level-RESTORE_WIENER_NONSEP or RESTORE_SWITCHABLE with
 // frame-level-RESTORE_WIENER_NONSEP.
 static int replace_with_frame_filters(RestSearchCtxt *rsc, double *best_cost) {
+  LR2_ENTER(LR2_REPLACE);
   rsc->frame_filters_on = 1;
   rsc->num_filter_classes = rsc->best_num_filter_classes;
 
@@ -3601,6 +3870,7 @@ static int replace_with_frame_filters(RestSearchCtxt *rsc, double *best_cost) {
     cost = cost_again;
   }
   *best_cost = cost;
+  LR2_EXIT(LR2_REPLACE);
   return final_r;
 }
 
@@ -3618,6 +3888,7 @@ static void search_restoration_type(AV2_COMMON *const cm, RestSearchCtxt *rsc,
                                     RestorationType r_type,
                                     WienerNonsepInfoBank *frame_filter_dict,
                                     double *frame_filter_cost) {
+  LR2_ENTER(LR2_RTYPE);
   const uint8_t lr_disable_mask =
       rsc->cm->features.lr_tools_disable_mask[rsc->plane != AVM_PLANE_Y];
   const bool frame_filters_configured =
@@ -3698,10 +3969,12 @@ static void search_restoration_type(AV2_COMMON *const cm, RestSearchCtxt *rsc,
     assert(best->temp_pred_flag == 0);
     assert(best->frame_filters_on == 0);
   }
+  LR2_EXIT(LR2_RTYPE);
 }
 
 static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
                              PlaneSearchBest *best, int ru_size) {
+  LR2_ENTER(LR2_UNIT);
   RestorationInfo *rsi = &cm->rst_info[rsc->plane];
 
   assert(rsc->adjust_switchable_for_frame_filters == 0);
@@ -3729,10 +4002,11 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
   rsc->frame_filters_on = best->frame_filters_on;
   rsc->temporal_pred_flag = best->temp_pred_flag;
   rsc->rst_ref_pic_idx = best->temp_ref_idx;
+  LR2_EXIT(LR2_UNIT);
 }
 
-static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
-                                     int plane) {
+static void search_plane_restoration_impl(AV2_COMP *const cpi,
+                                          RestSearchCtxt *rsc, int plane) {
   AV2_COMMON *const cm = &cpi->common;
   RestorationInfo *rsi = &cm->rst_info[plane];
   const LOOP_FILTER_SPEED_FEATURES *const sf = rsc->lpf_sf;
@@ -3748,9 +4022,11 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
     return;
   }
 
+  LR2_ENTER(LR2_EXTEND);
   av2_extend_frame(rsc->dgd_buffer, rsc->plane_width, rsc->plane_height,
                    rsc->dgd_stride, RESTORATION_BORDER_HORZ,
                    RESTORATION_BORDER_VERT);
+  LR2_EXIT(LR2_EXTEND);
 
   int min_ru_size = rsi->min_restoration_unit_size;
   int max_ru_size = rsi->max_restoration_unit_size;
@@ -3801,6 +4077,16 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
   av2_reset_restoration_struct(cm, rsi, plane != AVM_PLANE_Y);
   int ru_num = rest_tiles_in_plane(cm, plane != AVM_PLANE_Y);
   adjust_frame_rtype(rsi, ru_num, rsc, &cpi->oxcf.tool_cfg);
+}
+
+static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
+                                     int plane) {
+  const int prev_plane = g_lr2_plane;
+  LR2_ENTER(LR2_PLANE);
+  lr2_set_plane(plane);
+  search_plane_restoration_impl(cpi, rsc, plane);
+  lr2_set_plane(prev_plane);
+  LR2_EXIT(LR2_PLANE);
 }
 
 static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
@@ -3896,6 +4182,8 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
 }
 
 void av2_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV2_COMP *cpi) {
+  if (lr2_enabled()) g_lr2_plane = -1;
+  LR2_ENTER(LR2_PICK);
   AV2_COMMON *const cm = &cpi->common;
   MACROBLOCK *const x = &cpi->td.mb;
   const int is_mono = cm->seq_params.monochrome;
@@ -3915,10 +4203,13 @@ void av2_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV2_COMP *cpi) {
     max_ntile = AVMMAX(max_ntile, ntiles[is_uv]);
   }
 
+  LR2_ENTER(LR2_ALLOC);
   RestSearchCtxt *rsc = alloc_rst_search_context(cpi, src, max_ntile);
+  LR2_EXIT(LR2_ALLOC);
   for (int plane = AVM_PLANE_Y; plane <= (is_mono ? AVM_PLANE_Y : AVM_PLANE_V);
        ++plane) {
     search_plane_restoration(cpi, rsc, plane);
   }
   free_rst_search_context(rsc);
+  LR2_EXIT(LR2_PICK);
 }

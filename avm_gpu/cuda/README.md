@@ -699,6 +699,57 @@ measurements say can pass pristine, and it needs the encoder to hold a
 superblock's searches in flight with rollback for the ones pruning never
 consumes - av2_rd_pick_inter_mode_sb() and the partition loop, not this seam.
 
+## M2: complete
+
+M2 is complete as a correctness and integration milestone. What it delivers:
+
+- the full-pel search priced on the GPU with a kernel that replicates
+  `diamond_search_sad()` step for step (site ladder, window, strict-<, RD term,
+  downsampled SAD, second-best/num00/improved), the byte-identical stream
+  `92d2683b` whenever the original trajectory is kept, and an exact CPU mirror
+  (`AV2_GPU_QUEUE_CPU=1`) that must agree bit for bit;
+- an exact memo (71% of repeat lookups answered without a dispatch), 16-slot
+  reference residency, per-search planes, plane residency for the field (89-93%
+  fewer transfer bytes), and a check mode that reports 0 mismatches over 115,826
+  searches with `priced > 0`;
+- a full-pel search the GPU can reproduce as a batch: field + dual-basin tails,
+  GPU field bit-identical to its CPU reference (0/80,655 and 0/79,486 entries),
+  GPU field fill 1.06-1.22x the CPU at 640x360 and 1.55-1.98x at 1080p;
+- quality inside the -10% gate: BD-rate -1.98% vs pristine at 640x360,
+  cpu-used 8 (row-above predictor), and decision-identical streams at 1080p.
+
+What M2 does not deliver, and why (measured, see the sections above): the
+encode time. The search is at most 7.7% of the encode, so batching it removed
+3.4 s of dispatch wait and changed the encode by nothing; the RD-dependent
+tails cannot be batched ahead of RD and cannot be shortened without losing
+~15 BD-rate points.
+
+## M3: loop restoration
+
+First target chosen by profile rather than by guess. The encoder's component
+timers (10 frames, 17.2 s) put loop restoration at 2.19 s (13%), and a split
+inside it shows where:
+
+```
+loop restoration, 10 frames, 640x360, cpu-used 8
+  coefficient search (av2_pick_filter_restoration)   1876.0 ms
+  filter application                                    4.8 ms
+```
+
+So M3's subject is the restoration *search* - Wiener/SGRPROJ coefficient
+estimation and unit-size decisions - which is 1.9 s, larger than the entire
+full-pel motion search (1.33 s), and, unlike the motion search, not
+RD-sequential: it is per-unit least squares over pixels, the shape a GPU handles
+well when the data stays put. The existing `AV2_GPU_LR=1` hook covers the
+filtering half and therefore measured slower (19.4 s vs 18.2 s) with an
+identical stream; it does not address the cost.
+
+M3's rules are stricter than M2's: this is a coding tool, so the stream must
+stay byte-identical to `92d2683b` at every step. Work starts by splitting the
+1876 ms across its internal sub-steps (class statistics, coefficient least
+squares, candidate-filter scoring, unit-size search) and optimizing only what
+the numbers name.
+
 ## Switches
 
 `AV2_GPU_SAD`, `AV2_GPU_VAR` (+ `AV2_GPU_VAR_MIN_AREA`, `AV2_GPU_VAR_RTCD_DEBUG`),

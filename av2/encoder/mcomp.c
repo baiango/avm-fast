@@ -2384,23 +2384,63 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
           }
           pthread_mutex_unlock(&g_qmemo_lock);
         }
+        /* AV2_GPU_QUEUE_DEFER: price xd->plane[0].pre[1] - the only second
+         * per-block reference plane this tree exposes - in the same dispatch
+         * and leave its answer in the memo. Its span is anchored on its own
+         * plane base (buf0), so the key's signature samples the right pixels. */
+        const uint16_t *spans[2];
+        int searches_multi[6 * 2];
+        avm_gpu_queue_result res_multi[2];
+        int nq = 1;
+        {
+          static int defer_on = -1;
+          if (defer_on < 0) defer_on = getenv("AV2_GPU_QUEUE_DEFER") != NULL;
+          const struct buf_2d *const p1 = ms_params->xd
+                                               ? &ms_params->xd->plane[0].pre[1]
+                                               : NULL;
+          if (defer_on && !memo_hit && p1 && p1->buf && p1->buf0 &&
+              p1->stride == ref_stride) {
+            spans[0] = g.span;
+            spans[1] = p1->buf0 - (size_t)256 * p1->stride - 32;
+            memcpy(searches_multi, searches, sizeof(int) * 6);
+            memcpy(searches_multi + 6, searches, sizeof(int) * 6);
+            nq = 2;
+          }
+        }
         if (!memo_hit) {
           if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
-                                        searches, 1, sites, steps,
-                                        cfg->searches_per_step, cfg->radius,
-                                        g.sad_skip, g.joint, &g.cost, &res,
-                                        NULL, NULL, NULL) != 0) {
+                                        nq > 1 ? searches_multi : searches, nq,
+                                        sites, steps, cfg->searches_per_step,
+                                        cfg->radius, g.sad_skip, g.joint,
+                                        &g.cost, nq > 1 ? res_multi : &res,
+                                        NULL, NULL, nq > 1 ? spans : NULL) !=
+              0) {
             res.total = gpu_sad_ladder(
                 dense, g.span, ref_stride, bw, bh, ms_params, sites, steps,
                 g.row0 + best_mv->row, g.col0 + best_mv->col, g.row0, g.col0,
                 g.limit_rows, g.limit_cols, &res.best_row, &res.best_col,
                 &res.second_row, &res.second_col, &res.num00, &res.improved);
           }
+          if (nq > 1) res = res_multi[0];
           if (slot) {
             key.res = res;
             key.valid = 1;
             pthread_mutex_lock(&g_qmemo_lock);
             *slot = key;
+            pthread_mutex_unlock(&g_qmemo_lock);
+          }
+          if (nq > 1) {
+            gpu_qmemo_entry k2 = key;
+            k2.ref = spans[1];
+            k2.sig = gpu_qmemo_sig(dense, bw, bh, spans[1], ref_stride,
+                                   g.row0 + best_mv->row,
+                                   g.col0 + best_mv->col);
+            k2.res = res_multi[1];
+            k2.valid = 1;
+            gpu_qmemo_entry *s2 =
+                &g_qmemo[gpu_qmemo_hash(&k2) & (GPU_QMEMO_N - 1)];
+            pthread_mutex_lock(&g_qmemo_lock);
+            *s2 = k2;
             pthread_mutex_unlock(&g_qmemo_lock);
           }
         }

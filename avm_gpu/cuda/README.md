@@ -584,6 +584,29 @@ So M2 is closed as measured: a bit-exact GPU search queue that is correct, gated
 and documented, and whose speed result is refuted by the dispatch granularity of
 the encoder it is attached to.
 
+### Reference-frame pooling: measured, and why it cannot carry M2
+
+`AV2_GPU_QUEUE_DEFER=1` prices `xd->plane[0].pre[1]` - the only second per-block
+reference plane this tree exposes (`xd->block_refs` does not exist here) - in the
+same dispatch as `pre[0]`, anchoring its span on its own `buf0` so the memo's
+content signature samples the right pixels. It is exact (0 mismatches) but the
+population is tiny:
+
+```
+10 frames, cpu-used 8      time      md5        dispatches   searches
+pristine                   18.4 s    92d2683b
+queue + memo + DEFER       25.08 s   92d2683b   73,505       75,200
+queue + memo               25.08 s   92d2683b   73,540       73,540
+```
+
+1.7% of the searches ride in a two-plane dispatch, so the pooling saves 35
+dispatches out of 73,540: the time is unchanged, and pristine stays ~6.6 s
+ahead. That closes the pooling question with a measurement rather than an
+estimate: the batch an exact queue can form in this encoder is one or two
+searches, never the ~100-1000 a dispatch needs to amortise its ~62 us round
+trip. Lifting it needs the encoder to hold searches in flight across blocks
+(defer the RD decisions in av2_pick_inter_mode), which is encoder work.
+
 ## Switches
 
 `AV2_GPU_SAD`, `AV2_GPU_VAR` (+ `AV2_GPU_VAR_MIN_AREA`, `AV2_GPU_VAR_RTCD_DEBUG`),

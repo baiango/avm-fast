@@ -677,12 +677,25 @@ consumes - av2_rd_pick_inter_mode_sb() and the partition loop, not this seam.
 `AV2_GPU_DEBLOCK`, `AV2_GPU_ITXFM`, `AV2_GPU_LR`, and `*_STATS` for each. Unset
 means the CPU runs, exactly as on the Vulkan side.
 
-M2 queue (its own trajectory, never the default): `AV2_GPU_QUEUE=1` turns the
-full-pel search into the batched ladder, `AV2_GPU_QUEUE_CPU=1` runs that ladder
-on the CPU instead (the bit-exact A/B), `AV2_GPU_QPREF=0` turns the tile
-speculation off, and `AV2_GPU_QUEUE_STATS=1` prints the dispatch, upload and
-prefill counters at exit. `AV2_GPU_QUEUE_PROF=1` splits a priced search's host
-time (geometry, dense copy, memo key, lookup, hook) and, on a run with the queue
-off, times the CPU search it replaces. `AV2_GPU_QUEUE_DEFER_SB=1` adds a
-two-plane prefetch at the one site that has both reference planes materialised;
-it is exact and measured inert (DEFER.md, "First step, measured").
+M2 queue (its own trajectory, never the default). 10 frames, 640x360,
+cpu-used 8, pristine 18.65-18.72 s:
+
+| switch | what it adds | measured |
+|---|---|---|
+| unset | the CPU search, as M1 | 18.65-18.72 s |
+| `AV2_GPU_QUEUE=1` | the queue, no memo | ~35.6 s, ~253 k dispatches |
+| `+ AV2_GPU_QUEUE_MEMO=1` | the exact memo (71% hits) | 24.0 s, 73,486 dispatches |
+| `+ AV2_GPU_QUEUE_TPL=1` | a TPL block's 7 searches per dispatch | 24.1 s, dispatch-neutral |
+| `+ AV2_GPU_QUEUE_DEFER=1` | `pre[0]/pre[1]` in one dispatch (1.7% of searches) | 24.8 s |
+| `+ AV2_GPU_QUEUE_DEFER_SB=1` | two-plane prefetch at the compound site | 24.8 s, 0 answers used |
+
+Diagnostics: `AV2_GPU_QUEUE=1` turns the full-pel search into the batched ladder,
+`AV2_GPU_QUEUE_CPU=1` runs that ladder on the CPU instead (the bit-exact A/B),
+`AV2_GPU_QUEUE_CHECK=1` runs both and reports every disagreement,
+`AV2_GPU_QPREF=0` turns the tile speculation off, and `AV2_GPU_QUEUE_STATS=1`
+prints the dispatch, upload, host-split and prefill counters at exit.
+`AV2_GPU_QUEUE_PROF=1` splits a priced search's host time (geometry, dense copy,
+memo key, lookup, hook) and, on a run with the queue off, times the CPU search it
+replaces. `AV2_GPU_QUEUE_BATCH_STATS=1` counts full-pel searches per superblock,
+`AV2_GPU_QUEUE_DEBUG=1` counts geometry declines by reason. The prefetches
+(`DEFER_SB`, `TPL`) are exact and measured inert; DEFER.md has each measurement.

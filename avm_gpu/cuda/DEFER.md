@@ -82,6 +82,38 @@ the largest batch measured anywhere in this encoder is 2.86 unique searches
 (first pass; TPL's 7 are already memo hits). The completion wait also does not
 depend on the polling: a driver fence instead of the spin measures identically.
 
+## Measured: a block's DRL candidate set, prefetched at RD entry - inert
+
+The one place a block's searches are all known at once is
+`set_params_rd_pick_inter_mode()` (`av2/encoder/rdopt.c:9604`): every inter
+reference's `ref_mv_stack` and plane are filled before the mode loop runs. A
+prefetch there - one dispatch per block, one search per (reference, DRL index),
+built through the very builder `av2_single_motion_search()` now uses, so the keys
+match by construction - is exact (0 mismatches, md5 `92d2683b`) and does hit
+(402 of 5,340 answers used, deeper ladder steps included), but it does not pay:
+
+```
+10 frames, cpu-used 8
+  queue+memo            73,504 dispatches   3,378.5 ms wait   23.2 s
+  queue+memo+prefetch   73,299 dispatches   3,380.0 ms wait   23.3 s   (-0.28%)
+  prefetch              173 blocks, 5,340 searches (30.9 per dispatch),
+                        402 answers used, 4,755 declined at the geometry's
+                        column test (mcomp.c:2128), where this seam's window
+                        starts further left than the span margin
+```
+
+Two reasons, both structural:
+
+- RD pruning reads only ~2.3 of the ~17.4 (reference, DRL) searches a block
+  offers, so a 30-search batch replaces ~2.3 dispatches at best.
+- Removing the geometry wall (span margin 32 -> 288) prices every block and
+  raises the batch's hit count to 11,131 of 148,271 - and still only cuts
+  dispatches 106,650 -> 103,130 (-3.3%) while the wider span costs 30.6 -> 31.4 s,
+  which is the margin loss DEFER.md already measured.
+
+So the batch an encoder that prunes cannot exceed is small, and batching cannot
+carry M2.
+
 ## Design
 
 1. **Flag** `AV2_GPU_QUEUE_DEFER_SB=1`, default off. The default path must stay

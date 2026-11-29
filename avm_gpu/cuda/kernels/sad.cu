@@ -132,19 +132,40 @@ extern "C" __global__ void avm_gpu_cuda_sad_mapped(
   }
 }
 
-/* Cross-search queue prototype (M2): N independent full-pel diamond searches in
- * one dispatch.
+/* Cross-search queue (M2): N full-pel diamond searches in one dispatch.
  *
- * One thread per search walks the same site ladder the CPU diamond walks - the
- * centre moves to the best site of each step, steps shrink, the walk stops when
- * a step finds nothing better - but the reference is a resident plane, so a
- * search costs no upload and the dispatch amortises over N searches. The
- * trajectory is priced exactly (no box), which is what makes the result
- * comparable with the CPU's rather than an approximation of it.
+ * Each search replicates av2/encoder/mcomp.c::diamond_search_sad() step for
+ * step: the same site table and per-step candidate count, the same mv window,
+ * the same strict-< acceptance, the same stop rule and the same second-best /
+ * num00 bookkeeping. Crucially it compares `sad + mvsad_err_cost(mv)`, not raw
+ * SAD - the RD term is what makes the CPU's trajectory what it is, and without
+ * it the queue costs rate (measured: +29% at 10 frames).
  *
- * The site table is shared by every search: sites[step * 4 + k] is the k-th
- * offset of step `step` in (row, col), full-pel samples.
+ * avm_gpu_mv_cost carries the mv-cost inputs for the dispatch. `type` is
+ * COST_NONE (0), COST_ENTROPY (1) or the L1 variants (2-4); the entropy form is
+ * get_vq_mvd_cost()*sadperbit rounded, decomposed into the shell-cost table
+ * (`joint`, uploaded once per frame), the col greater-flags / index tables and
+ * the sign costs. ref_row8/ref_col8 are the block's reference mv in 1/8-pel
+ * units, already lowered to the search precision, so this is exactly what
+ * mvsad_err_cost() computes on the host.
  */
+#define AVM_GPU_COST_NONE 0
+#define AVM_GPU_COST_ENTROPY 1
+#define AVM_GPU_COST_L1_LOW 2
+#define AVM_GPU_COST_L1_MID 3
+#define AVM_GPU_COST_L1_HIGH 4
+
+typedef struct avm_gpu_mv_cost {
+  int type;
+  int sadperbit;
+  int lsb; /* MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision */
+  int ref_row8;
+  int ref_col8;
+  int colg[9]; /* [MAX_COL_TRUNCATED_UNARY_VAL+1][MAX_COL_TRUNCATED_UNARY_VAL+1] */
+  int coli[8]; /* [NUM_CTX_COL_MV_INDEX][2] */
+  int sign[4]; /* [component][negative] */
+} avm_gpu_mv_cost;
+
 typedef struct avm_gpu_cuda_diamond_params {
   int bw;
   int bh;
@@ -153,34 +174,44 @@ typedef struct avm_gpu_cuda_diamond_params {
   int count;
   int src_step; /* samples between consecutive searches' source blocks; 0 means
                  * every search prices the same block */
+  int nstep[32]; /* candidates per step, as cfg->searches_per_step[] */
+  int radius[32]; /* cfg->radius[], for the num00 skip rule */
+  avm_gpu_mv_cost cost;
   unsigned int seq;
 } avm_gpu_cuda_diamond_params;
 
-/* One warp per search: the 32 lanes split the bw*bh block (8 samples each for a
- * 16x16 block) and a shuffle reduction folds them. Pricing a site costs
- * samples/32 per lane instead of samples, which is what makes the queue pay:
- * one thread per search measured 1.1 us/search against 0.84 us of CPU.
- *
- * The results land in host-mapped memory and the last block publishes the
- * sequence word, as avm_gpu_cuda_sad_mapped does: the three blocking
- * cuMemcpyDtoH a download-per-dispatch queue needed were most of its fixed
- * cost. Inactive warps fall through to the block barrier instead of returning,
- * so every block counts exactly once. */
+/* Per-search outputs, contiguous in the mapped result area. */
+#define AVM_GPU_Q_BEST_ROW 0
+#define AVM_GPU_Q_BEST_COL 1
+#define AVM_GPU_Q_SECOND_ROW 2
+#define AVM_GPU_Q_SECOND_COL 3
+#define AVM_GPU_Q_NUM00 4
+#define AVM_GPU_Q_IMPROVED 5
+#define AVM_GPU_Q_TOTAL 6
+#define AVM_GPU_Q_OUT 8
+
+/* One warp per search: the 32 lanes split the bw*bh block and a shuffle
+ * reduction folds them. The results land in host-mapped memory and the last
+ * block publishes the sequence word, as avm_gpu_cuda_sad_mapped does. Inactive
+ * warps fall through to the block barrier instead of returning, so every block
+ * counts exactly once. */
 extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const unsigned short *src, const unsigned short *ref, const int *blk,
-    const int *sites, int *best_row, int *best_col, unsigned int *best_sad,
-    unsigned int *ctr, unsigned int *done, avm_gpu_cuda_diamond_params p) {
+    const int *sites, const int *joint, int *out, unsigned int *ctr,
+    unsigned int *done, avm_gpu_cuda_diamond_params p) {
   const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
   const int lane = (int)(threadIdx.x & 31u);
   if (warp < p.count) {
-    /* blk holds (row, col, limit_rows, limit_cols) per search: a queue that
-     * spans blocks no longer shares one mv window, because each block's limits
-     * depend on where it sits in the frame. */
-    const int *const b = blk + 4 * warp;
+    /* blk holds (row, col, limit_rows, limit_cols, low_row, low_col): the
+     * window is the encoder's mv box, which is not anchored at the plane
+     * origin. */
+    const int *const b = blk + 6 * warp;
     const unsigned short *src_block = src + (size_t)warp * (size_t)p.src_step;
     const int samples = p.bw * p.bh;
     const int limit_rows = b[2];
     const int limit_cols = b[3];
+    const int low_row = b[4];
+    const int low_col = b[5];
     int row = b[0];
     int col = b[1];
 
@@ -188,10 +219,10 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
 #define SITE_SAD(rr, cc, out)                                                  \
   do {                                                                         \
     unsigned int local = 0;                                                    \
-    const unsigned short *b = ref + (size_t)(rr) * p.ref_stride + (cc);        \
+    const unsigned short *bb = ref + (size_t)(rr) * p.ref_stride + (cc);       \
     for (int i = lane; i < samples; i += 32) {                                 \
-      const int d = (int)src_block[i] - (int)b[(i / p.bw) * p.ref_stride +      \
-                                             (i % p.bw)];                      \
+      const int d = (int)src_block[i] - (int)bb[(i / p.bw) * p.ref_stride +     \
+                                               (i % p.bw)];                    \
       local += (unsigned int)(d < 0 ? -d : d);                                 \
     }                                                                          \
     for (int off = 16; off > 0; off >>= 1)                                     \
@@ -199,40 +230,111 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     out = __shfl_sync(0xffffffffu, local, 0);                                  \
   } while (0)
 
-    unsigned int best;
-    SITE_SAD(row, col, best);
-    int best_r = row, best_c = col;
+    /* mvsad_err_cost() at a position. */
+#define MV_COST(rr, cc, out)                                                   \
+  do {                                                                         \
+    const avm_gpu_mv_cost *const c = &p.cost;                                  \
+    out = 0;                                                                   \
+    if (c->type == AVM_GPU_COST_ENTROPY) {                                     \
+      const int sdr = ((rr) << 3) - c->ref_row8;                               \
+      const int sdc = ((cc) << 3) - c->ref_col8;                               \
+      const int adr = sdr < 0 ? -sdr : sdr;                                    \
+      const int adc = sdc < 0 ? -sdc : sdc;                                    \
+      const int ar = adr >> c->lsb;                                            \
+      const int ac = adc >> c->lsb;                                            \
+      const int sh = ar + ac;                                                  \
+      int bits = joint[sh];                                                    \
+      if (sh > 0) {                                                            \
+        const int mp = sh >> 1;                                                \
+        const int pair = ac <= mp ? ac : sh - ac;                              \
+        if (mp > 0)                                                            \
+          bits += c->colg[(mp < 2 ? mp : 2) * 3 + (pair < 2 ? pair : 2)];      \
+        if (!((pair == mp) && ((sh & 1) == 0))) {                              \
+          int cls = sh < 2 ? 0 : (31 - __clz(sh));                             \
+          if (cls > 3) cls = 3;                                                \
+          bits += c->coli[cls * 2 + (ac > mp)];                                \
+        }                                                                      \
+        if (mp > 2 && pair >= 2) {                                             \
+          const int n = mp - 1; /* remainder_max_value + 1 */                  \
+          int l = 0;                                                           \
+          for (int nn = n; nn; nn >>= 1) l++;                                  \
+          const int m = (1 << l) - n;                                          \
+          bits += ((pair - 2) < m ? l - 1 : l) << 9;                           \
+        }                                                                      \
+      }                                                                        \
+      if (sdr) bits += c->sign[sdr < 0];                                       \
+      if (sdc) bits += c->sign[2 + (sdc < 0)];                                 \
+      out = (bits * c->sadperbit + 256) >> 9;                                  \
+    } else if (c->type >= AVM_GPU_COST_L1_LOW) {                               \
+      const int lam = c->type == AVM_GPU_COST_L1_LOW                           \
+                          ? 32                                                 \
+                          : (c->type == AVM_GPU_COST_L1_MID ? 15 : 8);         \
+      const int adr = ((rr) << 3) - c->ref_row8;                               \
+      const int adc = ((cc) << 3) - c->ref_col8;                               \
+      out = (lam * ((adr < 0 ? -adr : adr) + (adc < 0 ? -adc : adc))) >> 3;    \
+    }                                                                          \
+  } while (0)
 
-    for (int step = 0; step < p.steps; ++step) {
-      int step_r = row, step_c = col;
-      unsigned int step_best = best;
-      for (int k = 0; k < 4; ++k) {
-        const int r = row + sites[step * 8 + k * 2];
-        const int c = col + sites[step * 8 + k * 2 + 1];
-        if (r < 0 || c < 0 || r >= limit_rows || c >= limit_cols) continue;
-        unsigned int acc;
-        SITE_SAD(r, c, acc);
-        if (acc < step_best) {
-          step_best = acc;
-          step_r = r;
-          step_c = c;
+    unsigned int raw;
+    SITE_SAD(row, col, raw);
+    int cost0;
+    MV_COST(row, col, cost0);
+    unsigned int best_total = raw + (unsigned int)cost0;
+    int best_r = row, best_c = col;
+    int second_r = row, second_c = col;
+    int off_center = 0;
+    int num00 = 0;
+    int next_step_size = p.steps > 2 ? p.radius[p.steps - 2] : 1;
+
+    for (int step = p.steps - 1; step >= 0; --step) {
+      int best_site = 0;
+      if (step > 0) next_step_size = p.radius[step - 1];
+      for (int idx = 0; idx < p.nstep[step]; ++idx) {
+        const int r = row + sites[step * 8 + idx * 2];
+        const int cc = col + sites[step * 8 + idx * 2 + 1];
+        if (r < low_row || cc < low_col || r >= limit_rows || cc >= limit_cols)
+          continue;
+        unsigned int sad_site;
+        SITE_SAD(r, cc, sad_site);
+        if (sad_site >= best_total) continue;
+        int cost_site;
+        MV_COST(r, cc, cost_site);
+        const unsigned int total = sad_site + (unsigned int)cost_site;
+        if (total < best_total) {
+          best_total = total;
+          best_site = idx + 1;
         }
       }
-      if (step_best >= best) break;
-      best = step_best;
-      row = step_r;
-      col = step_c;
-      best_r = row;
-      best_c = col;
+      if (best_site != 0) {
+        second_r = row;
+        second_c = col;
+        row += sites[step * 8 + (best_site - 1) * 2];
+        col += sites[step * 8 + (best_site - 1) * 2 + 1];
+        best_r = row;
+        best_c = col;
+        off_center = 1;
+      }
+      if (off_center == 0) num00++;
+      if (best_site == 0) {
+        while (step > 2 && next_step_size == p.radius[step]) {
+          num00++;
+          step--;
+          next_step_size = p.radius[step - 1];
+        }
+      }
     }
 #undef SITE_SAD
+#undef MV_COST
 
     if (lane == 0) {
-      best_sad[warp] = best;
-      best_row[warp] = best_r;
-      best_col[warp] = best_c;
-      /* Release the warp's writes before the block counts itself, the same
-       * order cuda_sad's per-thread fence gives its costs. */
+      int *const o = out + (size_t)warp * AVM_GPU_Q_OUT;
+      o[AVM_GPU_Q_BEST_ROW] = best_r;
+      o[AVM_GPU_Q_BEST_COL] = best_c;
+      o[AVM_GPU_Q_SECOND_ROW] = second_r;
+      o[AVM_GPU_Q_SECOND_COL] = second_c;
+      o[AVM_GPU_Q_NUM00] = num00;
+      o[AVM_GPU_Q_IMPROVED] = off_center;
+      o[AVM_GPU_Q_TOTAL] = (int)best_total;
       __threadfence();
     }
   }

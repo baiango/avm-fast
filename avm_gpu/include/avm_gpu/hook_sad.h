@@ -74,23 +74,54 @@ int avm_gpu_hook_sad_wants(int width, int height);
 /* 1 when the opt-in device search is enabled (AV2_GPU_SEARCH=1). */
 int avm_gpu_hook_search_enabled(void);
 
+/* MV cost for the queue, the same numbers mvsad_err_cost() uses in
+ * av2/encoder/mcomp.c. type: 0 = none, 1 = entropy, 2/3/4 = L1 low/mid/high.
+ * ref_row8/ref_col8 are the block's reference mv in 1/8-pel units, already
+ * lowered to the search precision. joint points at the shell-cost table for the
+ * precision (2 * MV_MAX + 1 ints); it is uploaded once per frame. */
+typedef struct avm_gpu_mv_cost {
+  int type;
+  int sadperbit;
+  int lsb;
+  int ref_row8;
+  int ref_col8;
+  int colg[9];
+  int coli[8];
+  int sign[4];
+} avm_gpu_mv_cost;
+
+/* Length of the shell-cost table: one entry per reachable shell index,
+ * (2 * MV_MAX + 1). */
+#define AVM_GPU_MV_JOINT_LEN 65535
+
+typedef struct avm_gpu_queue_result {
+  int best_row, best_col;     /* reference-plane coordinates */
+  int second_row, second_col;
+  int num00;
+  int improved; /* 1 when the search moved off its start */
+  unsigned int total; /* sad + mv cost, as diamond_search_sad() returns */
+} avm_gpu_queue_result;
+
 /*
- * M2 queue: prices n independent full-pel diamond searches in one dispatch,
- * each walking the same site ladder the CPU walks. src_blocks holds n dense
- * bw x bh blocks, src_step samples apart (0 = every search prices the same
- * block, which is how the facade's candidate batch is handed over); ref_span is
- * the reference region they address (ref_stride samples per row); searches
- * holds (row, col, limit_rows, limit_cols) per search, rows relative to
- * ref_span and columns absolute, so one queue can span blocks whose mv windows
- * differ; sites is the ladder (steps x 4 offsets, row, col pairs in full-pel
- * samples). Returns 0 when every search was priced, -1 when the caller must
- * price them itself.
+ * M2 queue: prices n full-pel diamond searches in one dispatch, each replicating
+ * diamond_search_sad() exactly - same site table, per-step candidate count, mv
+ * window, acceptance, stop rule and second-best / num00 bookkeeping - including
+ * the mvsad_err_cost() RD term, so the trajectory matches the CPU's. src_blocks
+ * holds n dense bw x bh blocks src_step samples apart (0 = every search prices
+ * the same block); ref_span is the reference plane region they address, with
+ * positions relative to it; searches holds (row, col, limit_rows, limit_cols)
+ * per search; nstep / radius are cfg->searches_per_step[] and cfg->radius[];
+ * joint is the shell-cost table (AVM_GPU_MV_JOINT_LEN ints) for the entropy
+ * cost type, NULL otherwise.
+ * Returns 0 when every search was priced, -1 when the caller must price them
+ * itself (the CPU mirror is exact, so both are acceptable).
  */
 int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               int bh, const uint16_t *ref_span, int ref_stride,
                               const int *searches, int n, const int *sites,
-                              int steps, int *best_row, int *best_col,
-                              unsigned int *best_sad);
+                              int steps, const int *nstep, const int *radius,
+                              const int *joint, const avm_gpu_mv_cost *cost,
+                              avm_gpu_queue_result *results);
 
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
                         int ref_stride, int bw, int bh, int col_min,

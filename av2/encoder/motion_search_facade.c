@@ -231,19 +231,9 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
     case SIMPLE_TRANSLATION: {
       int sum_weight = 0;
 
-      /* AV2_GPU_QUEUE=1 and no optical-flow refinement: the candidates'
-       * searches are independent, so price them in one queue call and let the
-       * loop below run unchanged, reading its result from the table. Nothing of
-       * the loop's control flow is re-implemented. */
-      int bq = 0;
-      unsigned int bcost[32];
-      FULLPEL_MV bmv[32];
-      if (opfl_its == 0 && cnt > 0 && cnt <= 32 && avm_gpu_queue_enabled()) {
-        FULLPEL_MV bstarts[32];
-        for (int m = 0; m < cnt; m++) bstarts[m] = cand[m].fmv;
-        bq = avm_gpu_queue_search_batch(&full_ms_params, bstarts, cnt, bcost,
-                                        bmv) == 0;
-      }
+      /* The candidate batch is priced per search: the M2 queue lives inside
+       * diamond_search_sad() and is exact there, so batching the candidates
+       * separately would only add a second trajectory. */
       for (int m = 0; m < cnt; m++) {
         FULLPEL_MV smv = cand[m].fmv;
         FULLPEL_MV this_best_mv, this_second_best_mv;
@@ -276,17 +266,9 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
             }
           }
 
-          int thissme;
-          if (bq) {
-            thissme = (int)bcost[m];
-            this_best_mv = bmv[m];
-            this_second_best_mv = bmv[m];
-          } else {
-            thissme = av2_full_pixel_search(
-                smv, &full_ms_params, step_param,
-                cond_cost_list(cpi, cost_list), &this_best_mv,
-                &this_second_best_mv);
-          }
+          const int thissme = av2_full_pixel_search(
+              smv, &full_ms_params, step_param, cond_cost_list(cpi, cost_list),
+              &this_best_mv, &this_second_best_mv);
 
           full_pel_lower_mv_precision(&this_second_best_mv,
                                       mbmi->pb_mv_precision);

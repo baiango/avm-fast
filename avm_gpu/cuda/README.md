@@ -466,6 +466,23 @@ queue, GPU               35.43 s   md5 914cda0d   17.688 kbps
 queue stats             257,553 searches, 1.0 per dispatch, 48.6 us/dispatch
 ```
 
+### What the round trip is made of
+
+`AV2_GPU_QUEUE_STATS=1 AV2_GPU_CUDA_TIMING=1`, 10 frames, memo on, 73,468
+dispatches:
+
+```
+before: h2d 1361 ms in 133,790 copies | launch+sync 241 ms | queue wait 3655 ms
+after : h2d 1152 ms in  75,250 copies | launch+sync 244 ms | queue wait 3649 ms
+```
+
+The step table used to be re-uploaded on most dispatches, so a dispatch often
+paid two pinned copies (~10 us each); it now rides in the same copy as the
+source and the searches, so there is exactly one. That removes 58k copies and
+209 ms of h2d but no wall-clock time: the completion spin is 3.6 s of the 5.5 s
+gap, i.e. ~50 us of GPU-side latency per dispatch, and only fewer dispatches
+reduce it.
+
 ### The exact memo, and the remaining wall
 
 `AV2_GPU_QUEUE_MEMO=1` keys a search on everything that decides its answer -

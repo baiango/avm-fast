@@ -751,32 +751,24 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     }
   }
 
+  /* The step table rides in the same copy as src and the searches: a pinned
+   * cuMemcpyHtoD costs ~10 us whatever its size, and two copies per dispatch
+   * were a fifth of the round trip (measured: h2d 1361 ms in 133,790 copies
+   * for 73,468 dispatches). Fixed size, so the offset is stable. */
   const size_t sites_bytes =
-      sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps;
-  if (!g_q.have_sites || g_q.sites_steps != steps ||
-      memcmp(g_q.sites_cache, sites, sites_bytes) != 0 ||
-      memcmp(g_q.nstep_cache, nstep, sizeof(int) * (size_t)steps) != 0 ||
-      memcmp(g_q.radius_cache, radius, sizeof(int) * (size_t)steps) != 0) {
-    if (avm_gpu_cuda_upload(g_q.ctx, sites, sites_bytes, &g_q.sites, err) != 0)
-      return queue_decline();
-    memcpy(g_q.sites_cache, sites, sites_bytes);
-    memcpy(g_q.nstep_cache, nstep, sizeof(int) * (size_t)steps);
-    memcpy(g_q.radius_cache, radius, sizeof(int) * (size_t)steps);
-    g_q.sites_steps = steps;
-    g_q.have_sites = 1;
-    g_qstat.sites_up++;
-  }
+      sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * 32u;
 
-  /* src | searches in one pinned upload. */
+  /* sites | src | searches in one pinned upload. */
   const size_t one_block = (size_t)bw * (size_t)bh * 2u;
   const size_t src_bytes = src_step ? one_block * (size_t)n : one_block;
-  const size_t src_pad = (src_bytes + 3u) & ~(size_t)3u;
-  const size_t srch_bytes = sizeof(int) * 6 * (size_t)n;
-  const size_t arena_bytes = src_pad + srch_bytes;
+  const size_t src_off = sites_bytes;
+  const size_t srch_off = (src_off + src_bytes + 3u) & ~(size_t)3u;
+  const size_t arena_bytes = srch_off + sizeof(int) * 6 * (size_t)n;
   unsigned char *stage = avm_gpu_cuda_stage(g_q.ctx, arena_bytes, err);
   if (!stage) return queue_decline();
-  memcpy(stage, src_blocks, src_bytes);
-  memcpy(stage + src_pad, searches, srch_bytes);
+  memcpy(stage, sites, sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps);
+  memcpy(stage + src_off, src_blocks, src_bytes);
+  memcpy(stage + srch_off, searches, sizeof(int) * 6 * (size_t)n);
   if (avm_gpu_cuda_upload(g_q.ctx, stage, arena_bytes, &g_q.arena, err) != 0)
     return queue_decline();
   g_qstat.arena_up++;
@@ -848,8 +840,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     g_qstat.joint_up++;
   }
 
-  CUdeviceptr s = g_q.arena.ptr, r = g_q.ref.ptr,
-              po = g_q.arena.ptr + src_pad, si = g_q.sites.ptr,
+  CUdeviceptr s = g_q.arena.ptr + src_off, r = g_q.ref.ptr,
+              po = g_q.arena.ptr + srch_off, si = g_q.arena.ptr,
               jo = g_q.joint.ptr, ou = g_q.res.dev, ct = g_q.ctr.ptr,
               dn = g_q.res.dev + done_off;
   void *args[] = { &s, &r, &po, &si, &jo, &ou, &ct, &dn, (void *)&p };

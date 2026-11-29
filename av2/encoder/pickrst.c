@@ -131,9 +131,48 @@ static const char *const lr2_name[LR2_STEPS] = {
 
 static double g_lr2_us[LR2_STEPS];
 static double g_lr2_plane_us[LR2_STEPS][LR2_NPLANES];
+// Time and call count of each step broken down by the step that invoked it.
+// Several steps are shared by many callers (calc_finer_tile_search_error and
+// try_restoration_unit in particular), so this is what separates a step's own
+// cost from the cost it incurs on behalf of one particular caller.
+static double g_lr2_child_us[LR2_STEPS][LR2_STEPS];
+static int64_t g_lr2_child_calls[LR2_STEPS][LR2_STEPS];
+// Work counters for compute_stats_for_wienerns_filter(), the dominant step.
+// They say how much of its 1.09 s is per-pixel least-squares accumulation
+// (one tap-vector extraction and one num_feat*(num_feat+1)/2 correlation
+// update per classified pixel) versus per-class re-scanning of the RU (the
+// class loop walks the whole RU rectangle once per class to test membership).
+static double g_lr2_stat_area;    // RU pixels scanned once (sum over calls)
+static double g_lr2_stat_scans;   // RU pixels scanned including the class loop
+static double g_lr2_stat_pixels;  // pixels that contributed to A/b
+static double g_lr2_stat_taps;    // tap extractions (pixels * end_pixel)
+static int g_lr2_stat_num_feat = -1;
+static int g_lr2_stat_end_pixel = -1;
+static int g_lr2_stat_num_classes = -1;
 static int64_t g_lr2_calls[LR2_STEPS];
 static int g_lr2_on = -1;
 static int g_lr2_plane = 0;  // AVM_PLANE_Y by default.
+
+static void lr2_stat_account(const RestorationTileLimits *limits,
+                             const int *num_pixels_in_class, int num_classes,
+                             int end_pixel, int num_feat) {
+  if (g_lr2_on <= 0) return;
+  const double area =
+      (double)(limits->h_end - limits->h_start) *
+      (double)(limits->v_end - limits->v_start);
+  int64_t pixels = 0;
+  for (int c = 0; c < num_classes; ++c) pixels += num_pixels_in_class[c];
+  g_lr2_stat_area += area;
+  g_lr2_stat_scans += area * (double)num_classes;
+  g_lr2_stat_pixels += (double)pixels;
+  g_lr2_stat_taps += (double)pixels * (double)end_pixel;
+  if (g_lr2_stat_num_feat < 0) {
+    g_lr2_stat_num_feat = num_feat;
+    g_lr2_stat_end_pixel = end_pixel;
+    g_lr2_stat_num_classes = num_classes;
+  }
+}
+
 // Open intervals, innermost last. A stack rather than one timer per step: a
 // step may be entered again while it is still running (e.g.
 // calc_finer_tile_search_error from compute_wienerns_filter_select_master),
@@ -169,6 +208,30 @@ static void lr2_report(void) {
   fprintf(stderr, "lr_prof2: nesting: %d intervals open at exit, %lld "
                   "enter/exit bookkeeping errors\n",
           lr2_depth, (long long)lr2_unbalanced);
+  fprintf(stderr, "lr_prof2: step <- caller: inclusive ms / calls, top "
+                  "callees only\n");
+  for (int p = 0; p < LR2_STEPS; ++p) {
+    int printed = 0;
+    for (int c = 0; c < LR2_STEPS; ++c) {
+      if (g_lr2_child_us[p][c] < 1000.0) continue;
+      if (!printed) {
+        fprintf(stderr, "lr_prof2: %-41s\n", lr2_name[p]);
+        printed = 1;
+      }
+      fprintf(stderr, "lr_prof2:   <- %-38s %9lld %10.1f\n", lr2_name[c],
+              (long long)g_lr2_child_calls[p][c],
+              g_lr2_child_us[p][c] / 1000.0);
+    }
+  }
+  fprintf(stderr,
+          "lr_prof2: class stats (%s): RU px %.3fM, px incl. class loop %.3fM"
+          " (%.2fx), classified px %.3fM, taps %.3fM, num_feat %d, "
+          "end_pixel %d, num_classes %d\n",
+          lr2_name[LR2_STATPIX], g_lr2_stat_area / 1e6,
+          g_lr2_stat_scans / 1e6,
+          g_lr2_stat_area > 0 ? g_lr2_stat_scans / g_lr2_stat_area : 0.0,
+          g_lr2_stat_pixels / 1e6, g_lr2_stat_taps / 1e6, g_lr2_stat_num_feat,
+          g_lr2_stat_end_pixel, g_lr2_stat_num_classes);
   fprintf(stderr, "lr_prof2: per-plane totals (ms): %-41s %8s %8s %8s\n",
           "step", "Y", "U", "V");
   for (int i = 0; i < LR2_STEPS; ++i) {
@@ -208,6 +271,10 @@ static int lr2_enabled(void) {
             (double)avm_usec_timer_elapsed(&lr2_timer_stack[lr2_depth]); \
         g_lr2_us[step] += lr2_elapsed; \
         g_lr2_calls[step]++; \
+        if (lr2_depth > 0) { \
+          g_lr2_child_us[lr2_step_stack[lr2_depth - 1]][step] += lr2_elapsed; \
+          g_lr2_child_calls[lr2_step_stack[lr2_depth - 1]][step]++; \
+        } \
         if (g_lr2_plane >= 0 && g_lr2_plane < LR2_NPLANES) \
           g_lr2_plane_us[step][g_lr2_plane] += lr2_elapsed; \
       } else { \
@@ -1852,6 +1919,8 @@ static int64_t compute_stats_for_wienerns_filter(
       }
     }
   }
+  lr2_stat_account(limits, num_pixels_in_class, num_classes, end_pixel,
+                   num_feat);
   LR2_EXIT(LR2_STATPIX);
   return real_sse;
 }

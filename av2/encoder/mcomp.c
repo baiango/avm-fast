@@ -2301,7 +2301,7 @@ int avm_gpu_queue_prefetch_refs(const void *ms_params_v, FULLPEL_MV start_mv,
                                 searches, 2, sites, steps,
                                 cfg->searches_per_step, cfg->radius,
                                 g[0].sad_skip, g[0].joint, &g[0].cost, res,
-                                NULL, NULL, spans) != 0) {
+                                NULL, NULL, spans, NULL, NULL) != 0) {
     g_qpref_declined[QPREF_QUEUE]++;
     return 0;
   }
@@ -2319,6 +2319,164 @@ int avm_gpu_queue_prefetch_refs(const void *ms_params_v, FULLPEL_MV start_mv,
   g_qpref_blocks++;
   g_qpref_planes += 2;
   return 2;
+}
+
+/* AV2_GPU_QUEUE_TPL=1: a temporal-propagation block's full-pel searches are
+ * independent. Every one of them prices the same source block against its own
+ * reference plane from its own centre mv, with the block's mv window; the
+ * neighbour statistics that seed the centres belong to earlier blocks, so all of
+ * them are known before any of them runs. They go out in one dispatch and their
+ * answers land in the exact memo, keyed exactly as the searches themselves will
+ * look them up. Nothing else changes: the caller issues its searches in its own
+ * order and compares them as before, so an answer nobody asks for is never read,
+ * and a batch can only add hits. */
+enum { QBLK_MAX = 64 };
+static unsigned long g_qblk_blocks, g_qblk_searches, g_qblk_declined;
+static void gpu_qblk_report(void) {
+  if (!g_qblk_blocks && !g_qblk_declined) return;
+  fprintf(stderr,
+          "avm_gpu: queue tpl: %lu blocks, %lu searches (%.2f per dispatch), "
+          "%lu declined\n",
+          g_qblk_blocks, g_qblk_searches,
+          g_qblk_blocks ? (double)g_qblk_searches / (double)g_qblk_blocks : 0.0,
+          g_qblk_declined);
+}
+/* The dispatch prices one mv-cost table for the whole batch, so the searches
+ * may differ only in their reference mv, plane and window. */
+static int gpu_qblk_same_cost(const avm_gpu_mv_cost *a,
+                              const avm_gpu_mv_cost *b) {
+  return a->type == b->type && a->sadperbit == b->sadperbit && a->lsb == b->lsb &&
+         !memcmp(a->colg, b->colg, sizeof(a->colg)) &&
+         !memcmp(a->coli, b->coli, sizeof(a->coli)) &&
+         !memcmp(a->sign, b->sign, sizeof(a->sign));
+}
+int avm_gpu_queue_prefetch_block(const void *const *ms_params_v,
+                                 const struct buf_2d *const *ref,
+                                 const FULLPEL_MV *start, const int *search_step,
+                                 int n) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_QUEUE_TPL");
+    on = e && !strcmp(e, "1");
+    if (on) atexit(gpu_qblk_report);
+  }
+  if (!on || !gpu_queue_on() || !gpu_qmemo_on()) return 0;
+  if (!ms_params_v || !ref || !start || !search_step || n < 2 || n > QBLK_MAX) {
+    if (on) g_qblk_declined++;
+    return 0;
+  }
+  const FULLPEL_MOTION_SEARCH_PARAMS *const ms0 =
+      (const FULLPEL_MOTION_SEARCH_PARAMS *)ms_params_v[0];
+  if (!ms0 || !ms0->search_sites || !ms0->xd || !ms0->ms_buffers.src ||
+      !ms0->ms_buffers.src->buf || !ref[0] || !ref[0]->buf) {
+    g_qblk_declined++;
+    return 0;
+  }
+  const search_site_config *const cfg = ms0->search_sites;
+  /* Each search's own ladder: full_pixel_diamond() enters diamond_search_sad()
+   * with a step_param, and that call prices num_search_steps - step_param
+   * steps. Keying on the full table instead would never be read, so the depth
+   * is per search and the site table is built for the deepest one. */
+  int steps_of[QBLK_MAX];
+  int steps = 0;
+  for (int k = 0; k < n; k++) {
+    steps_of[k] = cfg->num_search_steps - search_step[k];
+    if (steps_of[k] <= 0 || steps_of[k] > 32) {
+      g_qblk_declined++;
+      return 0;
+    }
+    if (steps_of[k] > steps) steps = steps_of[k];
+  }
+  const int bw = block_size_wide[ms0->bsize];
+  const int bh = block_size_high[ms0->bsize];
+  if (bw <= 0 || bh <= 0) {
+    g_qblk_declined++;
+    return 0;
+  }
+  const int ref_stride = ref[0]->stride;
+  const int prec_shift = (ms0->mv_cost_params.pb_mv_precision >=
+                          MV_PRECISION_ONE_PEL)
+                             ? 0
+                             : (MV_PRECISION_ONE_PEL -
+                                ms0->mv_cost_params.pb_mv_precision);
+  int sites[32 * 2 * AVM_GPU_Q_STEP_MAX];
+  if (!gpu_queue_fill_sites(cfg, steps, 1 << prec_shift, sites)) {
+    g_qblk_declined++;
+    return 0;
+  }
+  const uint16_t *const dense = gpu_queue_dense(ms0->ms_buffers.src, bw, bh);
+  if (!dense) {
+    g_qblk_declined++;
+    return 0;
+  }
+  gpu_queue_geom g[QBLK_MAX];
+  int searches[QBLK_MAX * 6];
+  int ref8[QBLK_MAX * 2];
+  const uint16_t *spans[QBLK_MAX];
+  FULLPEL_MV s[QBLK_MAX];
+  gpu_qmemo_entry key[QBLK_MAX];
+  for (int k = 0; k < n; k++) {
+    const FULLPEL_MOTION_SEARCH_PARAMS *const ms =
+        (const FULLPEL_MOTION_SEARCH_PARAMS *)ms_params_v[k];
+    if (!ms || ms->bsize != ms0->bsize || ms->xd != ms0->xd ||
+        ms->search_sites != cfg ||
+        ms->ms_buffers.src != ms0->ms_buffers.src ||
+        !ref[k] || !ref[k]->buf || ref[k]->stride != ref_stride ||
+        ms->mv_cost_params.pb_mv_precision !=
+            ms0->mv_cost_params.pb_mv_precision ||
+        ms->mv_cost_params.mv_costs != ms0->mv_cost_params.mv_costs) {
+      g_qblk_declined++;
+      return 0;
+    }
+    FULLPEL_MOTION_SEARCH_PARAMS p = *ms;
+    p.ms_buffers.ref = ref[k];
+    p.ms_buffers.mask = NULL;
+    p.ms_buffers.second_pred = NULL;
+    if (!gpu_queue_geometry(&p, &g[k])) {
+      g_qblk_declined++;
+      return 0;
+    }
+    if (g[k].bw != bw || g[k].bh != bh || g[k].joint != g[0].joint ||
+        g[k].sad_skip != g[0].sad_skip ||
+        !gpu_qblk_same_cost(&g[k].cost, &g[0].cost)) {
+      g_qblk_declined++;
+      return 0;
+    }
+    s[k] = start[k];
+    clamp_fullmv(&s[k], &ms->mv_limits);
+    spans[k] = g[k].span;
+    searches[k * 6 + 0] = g[k].row0 + s[k].row;
+    searches[k * 6 + 1] = g[k].col0 + s[k].col;
+    searches[k * 6 + 2] = g[k].limit_rows;
+    searches[k * 6 + 3] = g[k].limit_cols;
+    searches[k * 6 + 4] = g[k].low_rows;
+    searches[k * 6 + 5] = g[k].low_cols;
+    ref8[k * 2 + 0] = g[k].cost.ref_row8;
+    ref8[k * 2 + 1] = g[k].cost.ref_col8;
+    gpu_qmemo_key(&key[k], ms, &g[k], spans[k], g[k].row0, g[k].col0, sites,
+                  steps_of[k], ref_stride, s[k], dense);
+  }
+  avm_gpu_queue_result res[QBLK_MAX];
+  memset(res, 0, sizeof(res));
+  if (avm_gpu_hook_search_queue(dense, 0, bw, bh, spans[0], ref_stride, searches,
+                                n, sites, steps, cfg->searches_per_step,
+                                cfg->radius, g[0].sad_skip, g[0].joint,
+                                &g[0].cost, res, NULL, NULL, spans, ref8,
+                                steps_of) != 0) {
+    g_qblk_declined++;
+    return 0;
+  }
+  for (int k = 0; k < n; k++) {
+    key[k].res = res[k];
+    key[k].from_prefetch = 1;
+    gpu_qmemo_entry *slot = &g_qmemo[gpu_qmemo_hash(&key[k]) & (GPU_QMEMO_N - 1)];
+    pthread_mutex_lock(&g_qmemo_lock);
+    *slot = key[k];
+    pthread_mutex_unlock(&g_qmemo_lock);
+  }
+  g_qblk_blocks++;
+  g_qblk_searches += (unsigned long)n;
+  return n;
 }
 
 /* The CPU mirror of avm_gpu_cuda_diamond_multi(): diamond_search_sad()'s loop
@@ -2462,6 +2620,17 @@ int avm_gpu_queue_prefetch_refs(const void *ms_params_v, FULLPEL_MV start_mv,
   (void)ms_params_v;
   (void)start_mv;
   (void)pre;
+  return 0;
+}
+int avm_gpu_queue_prefetch_block(const void *const *ms_params_v,
+                                 const struct buf_2d *const *ref,
+                                 const FULLPEL_MV *start, const int *search_step,
+                                 int n) {
+  (void)ms_params_v;
+  (void)ref;
+  (void)start;
+  (void)search_step;
+  (void)n;
   return 0;
 }
 #endif  // AVM_GPU_HOOKS
@@ -2628,8 +2797,8 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
                                         sites, steps, cfg->searches_per_step,
                                         cfg->radius, g.sad_skip, g.joint,
                                         &g.cost, nq > 1 ? res_multi : &res,
-                                        NULL, NULL, nq > 1 ? spans : NULL) !=
-              0) {
+                                        NULL, NULL, nq > 1 ? spans : NULL,
+                                        NULL, NULL) != 0) {
             res.total = gpu_sad_ladder(
                 dense, g.span, ref_stride, bw, bh, ms_params, sites, steps,
                 g.row0 + best_mv->row, g.col0 + best_mv->col, g.row0, g.col0,

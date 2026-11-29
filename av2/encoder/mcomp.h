@@ -347,6 +347,16 @@ int av2_refining_search_8p_c_low_precision(
 int avm_gpu_queue_prefetch_refs(const void *ms_params, FULLPEL_MV start_mv,
                                 const struct buf_2d *const pre[2]);
 
+/* AV2_GPU_QUEUE_TPL=1: price a temporal-propagation block's independent
+ * full-pel searches - one ms_params each, its own reference plane and start mv -
+ * in a single queue call and leave the answers in the exact memo. Returns the
+ * number of answers stored (0 when the switch, the queue or the memo is off, or
+ * any search declines). */
+int avm_gpu_queue_prefetch_block(const void *const *ms_params,
+                                 const struct buf_2d *const *ref,
+                                 const FULLPEL_MV *start,
+                                 const int *search_step, int n);
+
 int av2_full_pixel_search(const FULLPEL_MV start_mv,
                           const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                           const int step_param, int *cost_list,

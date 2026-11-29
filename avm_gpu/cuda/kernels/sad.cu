@@ -145,9 +145,12 @@ extern "C" __global__ void avm_gpu_cuda_sad_mapped(
  * COST_NONE (0), COST_ENTROPY (1) or the L1 variants (2-4); the entropy form is
  * get_vq_mvd_cost()*sadperbit rounded, decomposed into the shell-cost table
  * (`joint`, uploaded once per frame), the col greater-flags / index tables and
- * the sign costs. ref_row8/ref_col8 are the block's reference mv in 1/8-pel
+ * the sign costs. ref_row8/ref_col8 are the plane's reference mv in 1/8-pel
  * units, already lowered to the search precision, so this is exactly what
- * mvsad_err_cost() computes on the host.
+ * mvsad_err_cost() computes on the host; `ref8` carries one such pair per
+ * search (plane-absolute, like `blk`), because a batch of one block's searches
+ * runs the same cost model from a different reference mv each - a block's
+ * temporal-prediction candidates are independent searches, not one ladder.
  */
 #define AVM_GPU_Q_STEP_MAX 12
 #define AVM_GPU_COST_NONE 0
@@ -203,8 +206,8 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const unsigned short *src, const unsigned short *ref, const int *blk,
     const int *sites, const int *joint, int *out,
     const unsigned long long *planes, const int *plane_idx,
-    const int *ref_strides, unsigned int *ctr, unsigned int *done,
-    avm_gpu_cuda_diamond_params p) {
+    const int *ref_strides, const int *ref8, const int *nsteps,
+    unsigned int *ctr, unsigned int *done, avm_gpu_cuda_diamond_params p) {
   const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
   const int lane = (int)(threadIdx.x & 31u);
   if (warp < p.count) {
@@ -224,6 +227,12 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const unsigned short *const plane =
         (const unsigned short *)(size_t)planes[pidx];
     const int ref_stride = ref_strides[pidx];
+    const int ref_r8 = ref8[warp * 2 + 0];
+    const int ref_c8 = ref8[warp * 2 + 1];
+    /* The ladder depth is per search too: diamond_search_sad() is entered at a
+     * step_param, so a search of one block walks site[steps-1] down to
+     * site[0] with `steps` its own. */
+    const int ssteps = nsteps ? nsteps[warp] : p.steps;
 
     /* SAD of one site, reduced across the warp. With sad_skip this is the
      * encoder's downsampled SAD: even source rows only, doubling the sum. */
@@ -246,14 +255,16 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     if (p.sad_skip) out *= 2u;                                                 \
   } while (0)
 
-    /* mvsad_err_cost() at a position. */
+    /* mvsad_err_cost() at a position. The reference mv is per search: the
+     * mv cost of a candidate is relative to the search's own reference, which
+     * differs between the searches of one block. */
 #define MV_COST(rr, cc, out)                                                   \
   do {                                                                         \
     const avm_gpu_mv_cost *const c = &p.cost;                                  \
     out = 0;                                                                   \
     if (c->type == AVM_GPU_COST_ENTROPY) {                                     \
-      const int sdr = ((rr) << 3) - c->ref_row8;                               \
-      const int sdc = ((cc) << 3) - c->ref_col8;                               \
+      const int sdr = ((rr) << 3) - ref_r8;                                    \
+      const int sdc = ((cc) << 3) - ref_c8;                                    \
       const int adr = sdr < 0 ? -sdr : sdr;                                    \
       const int adc = sdc < 0 ? -sdc : sdc;                                    \
       const int ar = adr >> c->lsb;                                            \
@@ -285,8 +296,8 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
       const int lam = c->type == AVM_GPU_COST_L1_LOW                           \
                           ? 32                                                 \
                           : (c->type == AVM_GPU_COST_L1_MID ? 15 : 8);         \
-      const int adr = ((rr) << 3) - c->ref_row8;                               \
-      const int adc = ((cc) << 3) - c->ref_col8;                               \
+      const int adr = ((rr) << 3) - ref_r8;                                    \
+      const int adc = ((cc) << 3) - ref_c8;                                    \
       out = (lam * ((adr < 0 ? -adr : adr) + (adc < 0 ? -adc : adc))) >> 3;    \
     }                                                                          \
   } while (0)
@@ -300,9 +311,9 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     int second_r = row, second_c = col;
     int off_center = 0;
     int num00 = 0;
-    int next_step_size = p.steps > 2 ? p.radius[p.steps - 2] : 1;
+    int next_step_size = ssteps > 2 ? p.radius[ssteps - 2] : 1;
 
-    for (int step = p.steps - 1; step >= 0; --step) {
+    for (int step = ssteps - 1; step >= 0; --step) {
       int best_site = 0;
       if (step > 0) next_step_size = p.radius[step - 1];
       for (int idx = 0; idx < p.nstep[step]; ++idx) {

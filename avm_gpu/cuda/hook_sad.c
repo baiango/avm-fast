@@ -733,7 +733,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
                                avm_gpu_queue_result *results,
                                const int *ref_offs,
                                const int *ref_strides,
-                               const uint16_t *const *ref_spans) {
+                               const uint16_t *const *ref_spans,
+                               const int *ref_mv8, const int *nsteps) {
   char err[AVM_GPU_CUDA_ERR_LEN];
   queue_stat_init();
   g_qstat.calls++;
@@ -805,7 +806,9 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     pidx[i] = slot;
   }
 
-  /* [plane table 16*8][plane strides 16*4][sites][plane_idx 4n][src][searches] */
+  /* [plane table 16*8][plane strides 16*4][sites][plane_idx 4n][src][searches]
+   * [ref mv 8n] - one (row, col) reference mv in 1/8-pel per search, because a
+   * batch holds independent searches, each with its own reference. */
   const size_t hdr_bytes =
       sizeof(unsigned long long) * QUEUE_PLANES + sizeof(int) * QUEUE_PLANES;
   const size_t sites_bytes = sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * 32u;
@@ -816,7 +819,11 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   const size_t src_bytes = src_step ? one_block * (size_t)n : one_block;
   const size_t srch_off = (src_off + src_bytes + 3u) & ~(size_t)3u;
   const size_t srch_bytes = sizeof(int) * 6 * (size_t)n;
-  const size_t arena_bytes = srch_off + srch_bytes;
+  const size_t ref8_off = srch_off + srch_bytes;
+  const size_t ref8_bytes = sizeof(int) * 2 * (size_t)n;
+  const size_t nst_off = ref8_off + ref8_bytes;
+  const size_t nst_bytes = sizeof(int) * (size_t)n;
+  const size_t arena_bytes = nst_off + nst_bytes;
   unsigned char *stage = avm_gpu_cuda_stage(g_q.ctx, arena_bytes, err);
   if (!stage) return queue_decline(QDECL_STAGE);
   {
@@ -833,6 +840,20 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   }
   memcpy(stage + src_off, src_blocks, src_bytes);
   memcpy(stage + srch_off, searches, srch_bytes);
+  {
+    /* The per-search reference mv and ladder depth: the caller's arrays when
+     * it has them (a block's batch of independent searches), else the
+     * dispatch-wide ones in `cost` / `steps`. */
+    int *r8 = (int *)(stage + ref8_off);
+    int *ns = (int *)(stage + nst_off);
+    for (int i = 0; i < n; i++) {
+      r8[2 * i + 0] = ref_mv8 ? ref_mv8[2 * i + 0] : cost->ref_row8;
+      r8[2 * i + 1] = ref_mv8 ? ref_mv8[2 * i + 1] : cost->ref_col8;
+      const int si = nsteps ? nsteps[i] : steps;
+      if (si <= 0 || si > 32) return queue_decline(QDECL_SEARCH);
+      ns[i] = si;
+    }
+  }
   if (avm_gpu_cuda_upload(g_q.ctx, stage, arena_bytes, &g_q.arena, err) != 0)
     return queue_decline(QDECL_UPLOAD);
   g_qstat.arena_up++;
@@ -909,10 +930,11 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
               si = g_q.arena.ptr + sites_off, pl_a = g_q.arena.ptr,
               ps_a = g_q.arena.ptr + sizeof(unsigned long long) * QUEUE_PLANES,
               pi_a = g_q.arena.ptr + sites_off + sites_bytes,
+              r8_a = g_q.arena.ptr + ref8_off, ns_a = g_q.arena.ptr + nst_off,
               jo = g_q.joint.ptr, ou = g_q.res.dev, ct = g_q.ctr.ptr,
               dn = g_q.res.dev + done_off;
-  void *args[] = { &s,    &r,    &po, &si,   &jo, &ou,
-                   &pl_a, &pi_a, &ps_a, &ct, &dn, (void *)&p };
+  void *args[] = { &s,    &r,    &po,  &si,   &jo,  &ou, &pl_a,
+                   &pi_a, &ps_a, &r8_a, &ns_a, &ct, &dn, (void *)&p };
   const unsigned threads = 128; /* 4 warps: one warp per search */
   const unsigned grid = ((unsigned)n + 3u) / 4u;
   if (avm_gpu_cuda_launch_2d(g_q.ctx, &g_q.k, grid, 1, threads, 1, args, 0,
@@ -960,13 +982,14 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               avm_gpu_queue_result *results,
                               const int *ref_offs,
                               const int *ref_strides,
-                              const uint16_t *const *ref_spans) {
+                              const uint16_t *const *ref_spans,
+                              const int *ref_mv8, const int *nsteps) {
   pthread_mutex_lock(&g_q_lock);
   const int rc = search_queue_locked(src_blocks, src_step, bw, bh, ref_span,
                                      ref_stride, searches, n, sites, steps,
                                      nstep, radius, sad_skip, joint, cost,
                                      results, ref_offs, ref_strides,
-                                     ref_spans);
+                                     ref_spans, ref_mv8, nsteps);
   pthread_mutex_unlock(&g_q_lock);
   return rc;
 }

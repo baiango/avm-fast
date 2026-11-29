@@ -133,3 +133,62 @@ call site.
 - `AV2_GPU_QUEUE_DEFER` two-plane pooling (`a9c52a464c`)
 - exact memo (`AV2_GPU_QUEUE_MEMO=1`, 71% hit rate), decline-reason counters, `priced > 0` guard
 - RD term and downsampled SAD replicated in the kernel; CPU mirror in `gpu_sad_ladder()`
+
+## The TPL block's batch: 7 independent searches, exact, dispatch-neutral
+
+The probe priced the queue's population by site (`diamond_search_sad` call site,
+640x360 x10): TPL 174,391 calls (24,973 of 73,482 dispatches), first pass 72,693
+(42,388), partition RD 43,377 and intrabc 93,028 (the two never or rarely
+priceable). Those two sites are the ones that could batch.
+
+**Independence, measured** (`tpl_model.c`, `mode_estimation()`): a TPL block's
+searches are indexed by `(rf_idx, idx)` over `INTER_REFS_PER_FRAME` references
+and up to `refmv_count` centre mvs each. Every input of every one of them -
+source block, reference plane, centre mv (which is also the reference mv), mv
+window, ladder - is decided before any of them runs; only the neighbour
+statistics that seed the centres belong to earlier blocks. On the clip, all
+8,280 blocks issue exactly **7** searches (21.06 diamond calls), and 8,279 of
+the 8,280 blocks pass the queue's own geometry.
+
+| site | searches/block | diamond/block | dispatches (memo on) |
+|---|---|---|---|
+| TPL (`tpl_model.c`) | 7 on 8,279 of 8,280 blocks | 21.06 | 24,973 of 73,482 |
+| first pass (`firstpass.c`) | 2.86 (1:23 2:1,081 3:7,175) | 8.78 | 42,388 of 73,482 |
+
+So TPL batches without speculation; the first pass cannot - its block's searches
+are predicated on `best_ref_mv`, the golden and the alt frame, and the clip never
+forms more than 3 in one block.
+
+**What was built** (`AV2_GPU_QUEUE_TPL=1`, default off). `mode_estimation()` is
+split into a gather phase (every reference's centre mvs, pruning and refmv
+count, stored) and its search phase, which is unchanged; between them
+`tpl_queue_block()` builds each search's exact `FULLPEL_MOTION_SEARCH_PARAMS`
+from the same `fullpel_setup()` the search itself uses and calls
+`avm_gpu_queue_prefetch_block()`. That prices the block's searches - including
+the ladder each one may walk (`step_param + n`, same start mv and window) - in
+one `avm_gpu_hook_search_queue()` call and leaves the answers in the exact memo;
+the caller then runs its searches in the original order and comparison, so an
+unused answer is never read. The queue needed two per-search fields first:
+the reference mv (`mvsad_err_cost()` is relative to it, and a block's searches
+each have their own) and the ladder depth (`diamond_search_sad()` is entered at
+a step_param, so each search walks its own number of steps).
+
+**Measured** (640x360 x10, cpu-used 8, RTX 3080, all md5 `92d2683b`):
+
+```
+pristine                            18.71 s
+queue + memo                        24.09 s   73,486 dispatches   45.9 us   71.0% hits
+queue + memo + QUEUE_TPL            24.01 s   69,615 dispatches   44.8 us   75.8% hits
+  queue tpl: 8,280 blocks, 289,800 searches (35.00 per dispatch), 0 declined
+check mode, 4 frames, 1 thread      0 mismatches, 26,923 priced, 0 declined
+```
+
+Exact, and it removes 3,871 dispatches (5.3%) - and it does not move the clock:
+four interleaved A/B pairs sit within +-0.2 s of each other both ways. The
+mechanism is right and the population is not: 179,795 of the 253,281 lookups are
+already memo hits, so of the 57,960 prefetched first calls only ~8,300 replace a
+dispatch, and the 8,280 batch dispatches that do cost 44.8 us against 45.9 us for
+a single-search dispatch. A dispatch at this span size is fixed cost, so a 5%
+cut in dispatches cannot pay for the batch that achieves it. What is left is the
+first pass (42,388 dispatches, 2.86 searches per block) and the RD loop, and
+neither offers 4 independent searches per block.

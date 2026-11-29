@@ -118,6 +118,12 @@ typedef struct avm_gpu_queue_result {
  * joint is the shell-cost table (AVM_GPU_MV_JOINT_LEN ints) for the entropy
  * cost type, NULL otherwise; sad_skip selects the encoder's downsampled SAD
  * (ms_params->sdf == sdsf): even source rows only, sum doubled.
+ * ref_mv8 holds one plane-absolute reference mv per search (2 ints in 1/8-pel,
+ * as cost->ref_row8/ref_col8), or NULL when every search shares the one in
+ * `cost`: a block's batch prices independent searches, each against its own
+ * reference, and the entropy term has to follow. nsteps holds one ladder depth
+ * per search (diamond_search_sad() is entered at a step_param, so each search
+ * walks its own number of steps), or NULL when every search uses `steps`.
  * Returns 0 when every search was priced, -1 when the caller must price them
  * itself (the CPU mirror is exact, so both are acceptable).
  */
@@ -129,7 +135,8 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               const avm_gpu_mv_cost *cost,
                               avm_gpu_queue_result *results,
                               const int *ref_offs, const int *ref_strides,
-                              const uint16_t *const *ref_spans);
+                              const uint16_t *const *ref_spans,
+                              const int *ref_mv8, const int *nsteps);
 
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,
                         int ref_stride, int bw, int bh, int col_min,

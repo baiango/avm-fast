@@ -557,7 +557,10 @@ is byte-identical to the CPU (`92d2683b`, 17.712 kbps, 10 frames), the check mod
 reports 0 mismatches over 115,826 searches with ~30 k dispatches actually priced
 and 0 declined, and 13/13 CUDA gates pass. The exact memo is landed
 (`AV2_GPU_QUEUE_MEMO=1`: 71% of dispatches are repeats) and the kernel takes a
-per-search reference span (`ref_off`/`ref_stride`).
+per-search reference span (`ref_off`/`ref_stride`), a per-search reference mv
+(`ref8`: `mvsad_err_cost()` is relative to it, so a batch of one block's searches
+needs one per search) and a per-search ladder depth (`nsteps`:
+`diamond_search_sad()` is entered at a step_param).
 
 The milestone's result is not reached, and the measurements say why:
 

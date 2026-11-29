@@ -635,6 +635,23 @@ static struct {
 } g_qstat;
 static int g_qstat_on = -1;
 
+/* Decline reasons, counted so a silent decline is never mistaken for a pass. */
+enum {
+  QDECL_CPU_ONLY,
+  QDECL_ARGS,
+  QDECL_SEARCH,
+  QDECL_READY,
+  QDECL_STAGE,
+  QDECL_UPLOAD,
+  QDECL_LAUNCH,
+  QDECL_STUCK,
+  QDECL_N
+};
+static unsigned long g_decl[QDECL_N];
+static const char *const k_decl[QDECL_N] = { "cpu_only", "args", "search",
+                                             "ready",    "stage", "upload",
+                                             "launch",   "stuck" };
+
 static void queue_report(void) {
   if (!g_qstat_on || !g_qstat.calls) return;
   fprintf(stderr,
@@ -650,6 +667,11 @@ static void queue_report(void) {
           g_qstat.up_fp, g_qstat.arena_up, g_qstat.sites_up, g_qstat.joint_up,
           g_qstat.wait_us / 1000.0,
           g_qstat.priced ? g_qstat.wait_us / (double)g_qstat.priced : 0.0);
+  if (!g_qstat.declined) return;
+  fprintf(stderr, "avm_gpu: queue declines:");
+  for (int i = 0; i < QDECL_N; i++)
+    if (g_decl[i]) fprintf(stderr, " %s %lu", k_decl[i], g_decl[i]);
+  fprintf(stderr, "\n");
 }
 
 static void queue_stat_init(void) {
@@ -659,8 +681,9 @@ static void queue_stat_init(void) {
   if (g_qstat_on) atexit(queue_report);
 }
 
-static int queue_decline(void) {
+static int queue_decline(int why) {
   g_qstat.declined++;
+  if (why >= 0 && why < QDECL_N) g_decl[why]++;
   return -1;
 }
 
@@ -698,7 +721,9 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
                                int steps, const int *nstep, const int *radius,
                                int sad_skip, const int *joint,
                                const avm_gpu_mv_cost *cost,
-                               avm_gpu_queue_result *results) {
+                               avm_gpu_queue_result *results,
+                               const int *ref_offs,
+                               const int *ref_strides) {
   char err[AVM_GPU_CUDA_ERR_LEN];
   queue_stat_init();
   g_qstat.calls++;
@@ -706,12 +731,12 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
    * CPU mirror of the same search: the md5 of the two builds must be equal. */
   static int cpu_only = -1;
   if (cpu_only < 0) cpu_only = getenv("AV2_GPU_QUEUE_CPU") != NULL;
-  if (cpu_only) return queue_decline();
+  if (cpu_only) return queue_decline(QDECL_CPU_ONLY);
   if (!src_blocks || src_step < 0 || !ref_span || !searches || !sites ||
       !nstep || !radius || !cost || !results || n <= 0 || n > (1 << 20) ||
       bw <= 0 || bh <= 0 || steps <= 0 || steps > 32 ||
       (cost->type == 1 && !joint))
-    return queue_decline();
+    return queue_decline(QDECL_ARGS);
   /* Every search must address rows and columns inside the span the caller
    * handed over: a negative row would read before it, and the centre is read
    * unconditionally at row..row+bh-1, col..col+bw-1. */
@@ -721,10 +746,10 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     if (s[0] < s[4] || s[0] >= s[2] || s[1] < s[5] || s[1] > s[3] || s[4] < 0 ||
         s[5] < 0 || s[2] <= 0 || s[2] > 1 << 20 || s[3] <= 0 ||
         s[3] > ref_stride)
-      return queue_decline();
+      return queue_decline(QDECL_SEARCH);
     if (s[2] + bh > rows_needed) rows_needed = s[2] + bh;
   }
-  if (!queue_ready(err)) return queue_decline();
+  if (!queue_ready(err)) return queue_decline(QDECL_READY);
 
   /* Resident reference plane: same span for every search of a frame, growing
    * only as the encoder walks downwards. */
@@ -737,7 +762,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   if (grow || plane_fingerprint(ref_span, resident) != g_q.fingerprint) {
     const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
     if (avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes, &g_q.ref, err) != 0)
-      return queue_decline();
+      return queue_decline(QDECL_UPLOAD);
     g_q.span_seen = ref_span;
     g_q.stride_seen = ref_stride;
     g_q.rows_seen = rows_needed;
@@ -751,26 +776,30 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     }
   }
 
-  /* The step table rides in the same copy as src and the searches: a pinned
-   * cuMemcpyHtoD costs ~10 us whatever its size, and two copies per dispatch
-   * were a fifth of the round trip (measured: h2d 1361 ms in 133,790 copies
-   * for 73,468 dispatches). Fixed size, so the offset is stable. */
-  const size_t sites_bytes =
-      sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * 32u;
-
-  /* sites | src | searches in one pinned upload. */
+  const size_t sites_bytes = sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * 32u;
+  const size_t roff_bytes = sizeof(int) * (size_t)n;
+  const size_t rstr_bytes = sizeof(int) * (size_t)n;
+  const size_t src_off = sites_bytes + roff_bytes + rstr_bytes;
   const size_t one_block = (size_t)bw * (size_t)bh * 2u;
   const size_t src_bytes = src_step ? one_block * (size_t)n : one_block;
-  const size_t src_off = sites_bytes;
   const size_t srch_off = (src_off + src_bytes + 3u) & ~(size_t)3u;
-  const size_t arena_bytes = srch_off + sizeof(int) * 6 * (size_t)n;
+  const size_t srch_bytes = sizeof(int) * 6 * (size_t)n;
+  const size_t arena_bytes = srch_off + srch_bytes;
   unsigned char *stage = avm_gpu_cuda_stage(g_q.ctx, arena_bytes, err);
-  if (!stage) return queue_decline();
+  if (!stage) return queue_decline(QDECL_STAGE);
   memcpy(stage, sites, sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps);
+  {
+    int *ro = (int *)(stage + sites_bytes);
+    int *rs = (int *)(stage + sites_bytes + roff_bytes);
+    for (int i = 0; i < n; i++) {
+      ro[i] = ref_offs ? ref_offs[i] : 0;
+      rs[i] = ref_offs ? ref_strides[i] : ref_stride;
+    }
+  }
   memcpy(stage + src_off, src_blocks, src_bytes);
-  memcpy(stage + srch_off, searches, sizeof(int) * 6 * (size_t)n);
+  memcpy(stage + srch_off, searches, srch_bytes);
   if (avm_gpu_cuda_upload(g_q.ctx, stage, arena_bytes, &g_q.arena, err) != 0)
-    return queue_decline();
+    return queue_decline(QDECL_UPLOAD);
   g_qstat.arena_up++;
 
   /* Results: QUEUE_OUT ints per search in host-mapped memory, then the sequence
@@ -781,7 +810,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   if ((size_t)n > g_q.res_cap || res_bytes > g_q.res.bytes) {
     avm_gpu_cuda_mapped_free(&g_q.res);
     if (avm_gpu_cuda_mapped_create(g_q.ctx, res_bytes, &g_q.res, err) != 0)
-      return queue_decline();
+      return queue_decline(QDECL_UPLOAD);
     g_q.res_cap = (size_t)n;
     g_q.seq = 0;
   }
@@ -833,7 +862,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     if (avm_gpu_cuda_upload(g_q.ctx, joint,
                             sizeof(int) * (size_t)AVM_GPU_MV_JOINT_LEN,
                             &g_q.joint, err) != 0)
-      return queue_decline();
+      return queue_decline(QDECL_UPLOAD);
     g_q.joint_seen = joint;
     g_q.joint_lsb_seen = cost->lsb;
     g_q.joint_sig_seen = sig;
@@ -842,25 +871,28 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
 
   CUdeviceptr s = g_q.arena.ptr + src_off, r = g_q.ref.ptr,
               po = g_q.arena.ptr + srch_off, si = g_q.arena.ptr,
+              ro_a = g_q.arena.ptr + sites_bytes,
+              rs_a = g_q.arena.ptr + sites_bytes + roff_bytes,
               jo = g_q.joint.ptr, ou = g_q.res.dev, ct = g_q.ctr.ptr,
               dn = g_q.res.dev + done_off;
-  void *args[] = { &s, &r, &po, &si, &jo, &ou, &ct, &dn, (void *)&p };
+  void *args[] = { &s,  &r,   &po,  &si,   &jo, &ou,
+                   &ro_a, &rs_a, &ct, &dn, (void *)&p };
   const unsigned threads = 128; /* 4 warps: one warp per search */
   const unsigned grid = ((unsigned)n + 3u) / 4u;
   if (avm_gpu_cuda_launch_2d(g_q.ctx, &g_q.k, grid, 1, threads, 1, args, 0,
                              err) != 0)
-    return queue_decline();
+    return queue_decline(QDECL_LAUNCH);
 
   const double wait_t0 = g_qstat_on ? now_us() : 0.0;
   for (unsigned spins = 0;; spins++) {
     if (*done == seq) break;
     if (spins == (1u << 22)) {
-      if (avm_gpu_cuda_sync(g_q.ctx, err) != 0) return queue_decline();
+      if (avm_gpu_cuda_sync(g_q.ctx, err) != 0) return queue_decline(QDECL_UPLOAD);
       if (*done != seq) {
         char rerr[AVM_GPU_CUDA_ERR_LEN];
         (void)avm_gpu_cuda_upload(g_q.ctx, &(const unsigned int){ 0u },
                                   sizeof(unsigned int), &g_q.ctr, rerr);
-        return queue_decline();
+        return queue_decline(QDECL_UPLOAD);
       }
       break;
     }
@@ -889,12 +921,14 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               int steps, const int *nstep, const int *radius,
                               int sad_skip, const int *joint,
                               const avm_gpu_mv_cost *cost,
-                              avm_gpu_queue_result *results) {
+                              avm_gpu_queue_result *results,
+                              const int *ref_offs,
+                              const int *ref_strides) {
   pthread_mutex_lock(&g_q_lock);
   const int rc = search_queue_locked(src_blocks, src_step, bw, bh, ref_span,
                                      ref_stride, searches, n, sites, steps,
                                      nstep, radius, sad_skip, joint, cost,
-                                     results);
+                                     results, ref_offs, ref_strides);
   pthread_mutex_unlock(&g_q_lock);
   return rc;
 }

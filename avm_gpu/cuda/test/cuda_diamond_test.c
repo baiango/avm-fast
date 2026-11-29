@@ -248,7 +248,8 @@ int main(void) {
   }
 
   avm_gpu_cuda_buf ref_d = { 0 }, src_d = { 0 }, blk_d = { 0 },
-                   sites_d = { 0 }, joint_d = { 0 }, ctr_d = { 0 };
+                   sites_d = { 0 }, joint_d = { 0 }, ctr_d = { 0 },
+                   roff_d = { 0 }, rstride_d = { 0 };
   if (avm_gpu_cuda_upload(ctx, ref, sizeof(uint16_t) * PLANE_W * PLANE_H,
                           &ref_d, err) != 0 ||
       avm_gpu_cuda_buf_reserve(ctx, &sites_d, sizeof(sites), err) != 0 ||
@@ -267,6 +268,19 @@ int main(void) {
   if (avm_gpu_cuda_mapped_create(ctx, done_off + 64, &res, err) != 0) {
     fprintf(stderr, "avm_gpu diamond mapped: %s\n", err);
     return 1;
+  }
+  {
+    static int roff[MAX_N], rstride[MAX_N];
+    for (int i = 0; i < MAX_N; i++) {
+      roff[i] = 0;
+      rstride[i] = PLANE_W;
+    }
+    if (avm_gpu_cuda_upload(ctx, roff, sizeof(int) * MAX_N, &roff_d, err) != 0 ||
+        avm_gpu_cuda_upload(ctx, rstride, sizeof(int) * MAX_N, &rstride_d,
+                            err) != 0) {
+      fprintf(stderr, "avm_gpu diamond span arrays: %s\n", err);
+      return 1;
+    }
   }
   const unsigned int zero = 0u;
   if (avm_gpu_cuda_buf_reserve(ctx, &ctr_d, sizeof(zero), err) != 0 ||
@@ -332,15 +346,16 @@ int main(void) {
     CUdeviceptr src_p = src_d.ptr, ref_p = ref_d.ptr, blk_p = blk_d.ptr,
                 sites_p = sites_d.ptr, joint_p = joint_d.ptr,
                 out_p = res.dev, ctr_p = ctr_d.ptr,
-                done_p = res.dev + (CUdeviceptr)done_off;
+                done_p = res.dev + (CUdeviceptr)done_off,
+                ro_p = roff_d.ptr, rs_p = rstride_d.ptr;
     const unsigned threads = 128; /* 4 warps: one warp per search */
     const unsigned grid = ((unsigned)n + 3u) / 4u;
     int reps = 0;
     double t0 = now_ms();
     do {
       p.seq = ++seq;
-      void *args[] = { &src_p, &ref_p,  &blk_p,  &sites_p, &joint_p,
-                       &out_p, &ctr_p,  &done_p, (void *)&p };
+      void *args[] = { &src_p, &ref_p, &blk_p, &sites_p, &joint_p, &out_p,
+                       &ro_p,  &rs_p,  &ctr_p, &done_p,  (void *)&p };
       if (avm_gpu_cuda_launch_2d(ctx, &kernel, grid, 1, threads, 1, args, 0,
                                  err) != 0) {
         fprintf(stderr, "avm_gpu diamond launch: %s\n", err);

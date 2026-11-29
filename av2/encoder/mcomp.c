@@ -2388,8 +2388,8 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
           if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
                                         searches, 1, sites, steps,
                                         cfg->searches_per_step, cfg->radius,
-                                        g.sad_skip, g.joint, &g.cost,
-                                        &res) != 0) {
+                                        g.sad_skip, g.joint, &g.cost, &res,
+                                        NULL, NULL) != 0) {
             res.total = gpu_sad_ladder(
                 dense, g.span, ref_stride, bw, bh, ms_params, sites, steps,
                 g.row0 + best_mv->row, g.col0 + best_mv->col, g.row0, g.col0,

@@ -201,8 +201,9 @@ typedef struct avm_gpu_cuda_diamond_params {
  * counts exactly once. */
 extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const unsigned short *src, const unsigned short *ref, const int *blk,
-    const int *sites, const int *joint, int *out, unsigned int *ctr,
-    unsigned int *done, avm_gpu_cuda_diamond_params p) {
+    const int *sites, const int *joint, int *out, const int *ref_offs,
+    const int *ref_strides, unsigned int *ctr, unsigned int *done,
+    avm_gpu_cuda_diamond_params p) {
   const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
   const int lane = (int)(threadIdx.x & 31u);
   if (warp < p.count) {
@@ -218,18 +219,21 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const int low_col = b[5];
     int row = b[0];
     int col = b[1];
+    const size_t ref_base = (size_t)ref_offs[warp];
+    const int ref_stride = ref_strides[warp];
 
     /* SAD of one site, reduced across the warp. With sad_skip this is the
      * encoder's downsampled SAD: even source rows only, doubling the sum. */
 #define SITE_SAD(rr, cc, out)                                                  \
   do {                                                                         \
     unsigned int local = 0;                                                    \
-    const unsigned short *bb = ref + (size_t)(rr) * p.ref_stride + (cc);       \
+    const unsigned short *bb =                                                 \
+        ref + ref_base + (size_t)(rr) * ref_stride + (cc);                     \
     const int row_step = p.sad_skip ? 2 : 1;                                   \
     for (int i = lane; i < samples; i += 32) {                                 \
       if (p.sad_skip && ((i / p.bw) & 1)) continue;                            \
-      const int d = (int)src_block[i] - (int)bb[(i / p.bw) * p.ref_stride +     \
-                                               (i % p.bw)];                    \
+      const int d = (int)src_block[i] - (int)bb[(i / p.bw) * ref_stride +       \
+                                              (i % p.bw)];                     \
       local += (unsigned int)(d < 0 ? -d : d);                                 \
     }                                                                          \
     (void)row_step;                                                            \

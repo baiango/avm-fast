@@ -151,28 +151,40 @@ typedef struct avm_gpu_cuda_diamond_params {
   int ref_stride;
   int steps;
   int count;
-  int limit_rows;
-  int limit_cols;
+  int src_step; /* samples between consecutive searches' source blocks; 0 means
+                 * every search prices the same block */
+  unsigned int seq;
 } avm_gpu_cuda_diamond_params;
 
 /* One warp per search: the 32 lanes split the bw*bh block (8 samples each for a
  * 16x16 block) and a shuffle reduction folds them. Pricing a site costs
  * samples/32 per lane instead of samples, which is what makes the queue pay:
- * one thread per search measured 1.1 us/search against 0.84 us of CPU. */
+ * one thread per search measured 1.1 us/search against 0.84 us of CPU.
+ *
+ * The results land in host-mapped memory and the last block publishes the
+ * sequence word, as avm_gpu_cuda_sad_mapped does: the three blocking
+ * cuMemcpyDtoH a download-per-dispatch queue needed were most of its fixed
+ * cost. Inactive warps fall through to the block barrier instead of returning,
+ * so every block counts exactly once. */
 extern "C" __global__ void avm_gpu_cuda_diamond_multi(
-    const unsigned short *src, const unsigned short *ref, const int *pos,
+    const unsigned short *src, const unsigned short *ref, const int *blk,
     const int *sites, int *best_row, int *best_col, unsigned int *best_sad,
-    avm_gpu_cuda_diamond_params p) {
+    unsigned int *ctr, unsigned int *done, avm_gpu_cuda_diamond_params p) {
   const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
   const int lane = (int)(threadIdx.x & 31u);
-  if (warp >= p.count) return;
+  if (warp < p.count) {
+    /* blk holds (row, col, limit_rows, limit_cols) per search: a queue that
+     * spans blocks no longer shares one mv window, because each block's limits
+     * depend on where it sits in the frame. */
+    const int *const b = blk + 4 * warp;
+    const unsigned short *src_block = src + (size_t)warp * (size_t)p.src_step;
+    const int samples = p.bw * p.bh;
+    const int limit_rows = b[2];
+    const int limit_cols = b[3];
+    int row = b[0];
+    int col = b[1];
 
-  const unsigned short *src_block = src + (size_t)warp * p.bw * p.bh;
-  const int samples = p.bw * p.bh;
-  int row = pos[2 * warp];
-  int col = pos[2 * warp + 1];
-
-  /* SAD of one site, reduced across the warp. */
+    /* SAD of one site, reduced across the warp. */
 #define SITE_SAD(rr, cc, out)                                                  \
   do {                                                                         \
     unsigned int local = 0;                                                    \
@@ -187,37 +199,53 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     out = __shfl_sync(0xffffffffu, local, 0);                                  \
   } while (0)
 
-  unsigned int best;
-  SITE_SAD(row, col, best);
-  int best_r = row, best_c = col;
+    unsigned int best;
+    SITE_SAD(row, col, best);
+    int best_r = row, best_c = col;
 
-  for (int step = 0; step < p.steps; ++step) {
-    int step_r = row, step_c = col;
-    unsigned int step_best = best;
-    for (int k = 0; k < 4; ++k) {
-      const int r = row + sites[step * 8 + k * 2];
-      const int c = col + sites[step * 8 + k * 2 + 1];
-      if (r < 0 || c < 0 || r >= p.limit_rows || c >= p.limit_cols) continue;
-      unsigned int acc;
-      SITE_SAD(r, c, acc);
-      if (acc < step_best) {
-        step_best = acc;
-        step_r = r;
-        step_c = c;
+    for (int step = 0; step < p.steps; ++step) {
+      int step_r = row, step_c = col;
+      unsigned int step_best = best;
+      for (int k = 0; k < 4; ++k) {
+        const int r = row + sites[step * 8 + k * 2];
+        const int c = col + sites[step * 8 + k * 2 + 1];
+        if (r < 0 || c < 0 || r >= limit_rows || c >= limit_cols) continue;
+        unsigned int acc;
+        SITE_SAD(r, c, acc);
+        if (acc < step_best) {
+          step_best = acc;
+          step_r = r;
+          step_c = c;
+        }
       }
+      if (step_best >= best) break;
+      best = step_best;
+      row = step_r;
+      col = step_c;
+      best_r = row;
+      best_c = col;
     }
-    if (step_best >= best) break;
-    best = step_best;
-    row = step_r;
-    col = step_c;
-    best_r = row;
-    best_c = col;
-  }
 #undef SITE_SAD
 
-  if (lane == 0) {
-    best_sad[warp] = best;
-    best_row[warp] = best_r;
-    best_col[warp] = best_c;
+    if (lane == 0) {
+      best_sad[warp] = best;
+      best_row[warp] = best_r;
+      best_col[warp] = best_c;
+      /* Release the warp's writes before the block counts itself, the same
+       * order cuda_sad's per-thread fence gives its costs. */
+      __threadfence();
+    }
+  }
+
+  /* One count per block: the counter is device memory (atomics on host-mapped
+   * memory are not reliable) and only the final sequence store is mapped. */
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence();
+    if (atomicAdd(ctr, 1u) == (unsigned)(gridDim.x - 1u)) {
+      *ctr = 0u;
+      __threadfence_system();
+      *done = p.seq;
+    }
   }
 }

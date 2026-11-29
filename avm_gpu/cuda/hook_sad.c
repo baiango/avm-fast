@@ -583,13 +583,83 @@ int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref
  * resident reference span and the site table; the device walks each search's
  * ladder exactly as the CPU does. Returns 0 when the queue priced every search,
  * -1 otherwise (the caller then falls back to its own path per search).
+ *
+ * Costs this path does not pay per dispatch, all measured on the SAD seam
+ * before they were removed there:
+ *   - no cuMemcpyDtoH: results are written into host-mapped memory and the last
+ *     block publishes a sequence word the host spins on (the three blocking
+ *     downloads were the bulk of the 32 us fixed cost the diamond gate
+ *     measured);
+ *   - no per-call upload of the reference span (resident, re-uploaded only when
+ *     the span, stride or extent changes) or of the site table (uploaded only
+ *     when it changes);
+ *   - src and pos go up in one pinned upload instead of two pageable copies.
  */
+/* 64 samples spread over the resident rows: a frame buffer reused at the same
+ * address has new content, and reading the old image would price stale pixels.
+ * Cheap enough per dispatch to keep. */
+static uint64_t plane_fingerprint(const uint16_t *p, size_t samples) {
+  if (!samples) return 0;
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (int i = 0; i < 64; i++) {
+    const size_t idx = (samples - 1) * (uint64_t)i / 63u;
+    h = (h ^ (uint64_t)p[idx]) * 0x100000001b3ull;
+  }
+  return h;
+}
+
 static struct {
   int state;
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_kernel k;
-  avm_gpu_cuda_buf src, ref, pos, sites, row, col, sad;
+  avm_gpu_cuda_buf arena, ref, sites, ctr;
+  avm_gpu_cuda_mapped res;
+  size_t res_cap; /* searches the mapped result area holds */
+  unsigned int seq;
+  /* Resident reference: the same plane and limits come back thousands of times
+   * within a frame. Known hazard, unchanged: this is keyed by pointer, stride
+   * and extent, so a frame buffer reused at the same address with new content
+   * would be priced stale - the seam needs a versioned plane from the encoder
+   * before that can be trusted across frames. */
+  const uint16_t *span_seen;
+  int stride_seen, rows_seen;
+  uint64_t fingerprint;
+  int sites_steps;
+  int have_sites, sites_cache[32 * 8];
 } g_q;
+
+static struct {
+  unsigned long calls, priced, declined, searches, uploads, up_grow, up_fp,
+      spans, arena_up;
+  double wait_us;
+} g_qstat;
+static int g_qstat_on = -1;
+
+static void queue_report(void) {
+  if (!g_qstat_on || !g_qstat.calls) return;
+  fprintf(stderr,
+          "avm_gpu: queue: %lu calls, %lu priced (%lu searches, %.1f per "
+          "dispatch), %lu declined, %lu ref uploads (%lu spans, %lu grow, %lu "
+          "fp, %lu src uploads); wait %.1f ms (%.1f us/dispatch)\n",
+          g_qstat.calls, g_qstat.priced, g_qstat.searches,
+          g_qstat.priced ? (double)g_qstat.searches / (double)g_qstat.priced
+                         : 0.0,
+          g_qstat.declined, g_qstat.uploads, g_qstat.spans, g_qstat.up_grow,
+          g_qstat.up_fp, g_qstat.arena_up, g_qstat.wait_us / 1000.0,
+          g_qstat.priced ? g_qstat.wait_us / (double)g_qstat.priced : 0.0);
+}
+
+static void queue_stat_init(void) {
+  if (g_qstat_on >= 0) return;
+  g_qstat_on = getenv("AV2_GPU_QUEUE_STATS") != NULL ||
+               getenv("AV2_GPU_CUDA_TIMING") != NULL;
+  if (g_qstat_on) atexit(queue_report);
+}
+
+static int queue_decline(void) {
+  g_qstat.declined++;
+  return -1;
+}
 
 static int queue_ready(char err[AVM_GPU_CUDA_ERR_LEN]) {
   if (g_q.state) return g_q.state == 2;
@@ -602,75 +672,193 @@ static int queue_ready(char err[AVM_GPU_CUDA_ERR_LEN]) {
     g_q.state = 1;
     return 0;
   }
+  const unsigned int zero = 0u;
+  if (avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.ctr, sizeof(zero), err) != 0 ||
+      avm_gpu_cuda_upload(g_q.ctx, &zero, sizeof(zero), &g_q.ctr, err) != 0) {
+    avm_gpu_cuda_ctx_destroy(g_q.ctx);
+    g_q.ctx = NULL;
+    g_q.state = 1;
+    return 0;
+  }
   g_q.state = 2;
   return 1;
 }
 
-int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int bw, int bh,
-                              const uint16_t *ref_span, int ref_stride,
-                              int limit_rows, int limit_cols, const int *pos,
-                              int n, const int *sites, int steps,
-                              int *best_row, int *best_col,
-                              unsigned int *best_sad) {
+/* The queue owns one context, one arena and one result area, so it is entered
+ * by one thread at a time: the encoder runs frame threads and they all reach
+ * the full-pel search. */
+static pthread_mutex_t g_q_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
+                               int bh, const uint16_t *ref_span, int ref_stride,
+                               const int *searches, int n, const int *sites,
+                               int steps, int *best_row, int *best_col,
+                               unsigned int *best_sad) {
   char err[AVM_GPU_CUDA_ERR_LEN];
+  queue_stat_init();
+  g_qstat.calls++;
   /* AV2_GPU_QUEUE_CPU=1 makes the queue decline, so an encode runs the CPU
    * replica of the same ladder: the md5 of the two builds must be equal. */
   static int cpu_only = -1;
   if (cpu_only < 0) cpu_only = getenv("AV2_GPU_QUEUE_CPU") != NULL;
-  if (cpu_only) return -1;
-  if (!src_blocks || !ref_span || !pos || !sites || !best_row || !best_col ||
-      !best_sad || n <= 0 || n > (1 << 20))
-    return -1;
-  if (!queue_ready(err)) return -1;
-  /* The span must hold every row a priced site can touch: a centre below
-   * limit_rows still reads bh rows from it. */
-  const int rows_needed = limit_rows + bh;
-  const size_t src_bytes = (size_t)bw * (size_t)bh * (size_t)n * 2;
-  const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
-  /* The reference is resident: within a search frame the same plane and limits
-   * come back thousands of times, and re-uploading it (about half a frame per
-   * call) cost 332 s per encode. A new pointer, stride or extent re-uploads. */
-  static const uint16_t *span_seen;
-  static int stride_seen, rows_seen;
-  if (span_seen != ref_span || stride_seen != ref_stride ||
-      rows_seen != rows_needed ||
-      avm_gpu_cuda_upload(g_q.ctx, src_blocks, src_bytes, &g_q.src, err) != 0 ||
-      avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes, &g_q.ref, err) != 0 ||
-      avm_gpu_cuda_upload(g_q.ctx, pos, sizeof(int) * 2 * (size_t)n, &g_q.pos,
-                          err) != 0 ||
-      avm_gpu_cuda_upload(g_q.ctx, sites, sizeof(int) * 8 * (size_t)steps,
-                          &g_q.sites, err) != 0)
-    return -1;
-  span_seen = ref_span;
-  stride_seen = ref_stride;
-  rows_seen = rows_needed;
-  if (avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.row, sizeof(int) * (size_t)n,
-                               err) != 0 ||
-      avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.col, sizeof(int) * (size_t)n,
-                               err) != 0 ||
-      avm_gpu_cuda_buf_reserve(g_q.ctx, &g_q.sad,
-                               sizeof(unsigned int) * (size_t)n, err) != 0)
-    return -1;
+  if (cpu_only) return queue_decline();
+  if (!src_blocks || src_step < 0 || !ref_span || !searches || !sites ||
+      !best_row || !best_col || !best_sad || n <= 0 || n > (1 << 20) ||
+      bw <= 0 || bh <= 0 || steps <= 0 || steps > 32)
+    return queue_decline();
+  /* Every search must address rows and columns inside the span the caller
+   * handed over: a negative row would read before it, and the centre is read
+   * unconditionally at row..row+bh-1, col..col+bw-1. */
+  int rows_needed = 0;
+  for (int i = 0; i < n; i++) {
+    const int *s = searches + 4 * i;
+    if (s[0] < 0 || s[0] >= s[2] || s[1] < 0 || s[1] > s[3] || s[2] <= 0 ||
+        s[2] > 1 << 20 || s[3] <= 0 || s[3] > ref_stride)
+      return queue_decline();
+    if (s[2] + bh > rows_needed) rows_needed = s[2] + bh;
+  }
+  if (!queue_ready(err)) return queue_decline();
+
+  /* Resident reference. The queue path hands over the frame plane
+   * (ref->buf0), so the span is the same for every search of a frame and the
+   * image only ever grows downwards: the rows a block can address grow as the
+   * encoder walks down the frame, so this re-uploads at most once per block
+   * row, not once per dispatch. (This used to sit in an OR chain with the
+   * uploads, which made it decline on every span change and re-upload the whole
+   * span on every call that kept the same one - the queue never ran, and its
+   * "no win" measurement was the CPU fallback.)
+   *
+   * Known hazard, guarded rather than solved: AVM reuses frame buffers, so the
+   * same plane pointer can hold a different frame. A sampling fingerprint of
+   * the resident rows catches that and forces the upload; a versioned plane
+   * from the encoder is what would make it exact. */
+  if (g_q.span_seen != ref_span || g_q.stride_seen != ref_stride) {
+    g_q.rows_seen = 0;
+    g_qstat.spans++;
+  }
+  const size_t resident = (size_t)ref_stride * (size_t)g_q.rows_seen;
+  const int grow = rows_needed > g_q.rows_seen;
+  if (grow || plane_fingerprint(ref_span, resident) != g_q.fingerprint) {
+    const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
+    if (avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes, &g_q.ref, err) != 0)
+      return queue_decline();
+    g_qstat.uploads++;
+    if (grow) {
+      g_qstat.up_grow++;
+    } else {
+      g_qstat.up_fp++;
+    }
+    g_q.span_seen = ref_span;
+    g_q.stride_seen = ref_stride;
+    g_q.rows_seen = rows_needed;
+    g_q.fingerprint = plane_fingerprint(ref_span, (size_t)ref_stride * rows_needed);
+  }
+  const size_t sites_bytes = sizeof(int) * 8 * (size_t)steps;
+  if (!g_q.have_sites || g_q.sites_steps != steps ||
+      memcmp(g_q.sites_cache, sites, sites_bytes) != 0) {
+    if (avm_gpu_cuda_upload(g_q.ctx, sites, sites_bytes, &g_q.sites, err) != 0)
+      return queue_decline();
+    memcpy(g_q.sites_cache, sites, sites_bytes);
+    g_q.sites_steps = steps;
+    g_q.have_sites = 1;
+  }
+
+  /* src | searches in one pinned upload: two pageable copies per dispatch cost
+   * more than the launch they feed. With src_step 0 every search prices the
+   * same block, so only that block goes up. */
+  const size_t one_block = (size_t)bw * (size_t)bh * 2u;
+  const size_t src_bytes = src_step ? one_block * (size_t)n : one_block;
+  const size_t src_pad = (src_bytes + 3u) & ~(size_t)3u;
+  const size_t srch_bytes = sizeof(int) * 4 * (size_t)n;
+  const size_t arena_bytes = src_pad + srch_bytes;
+  unsigned char *stage = avm_gpu_cuda_stage(g_q.ctx, arena_bytes, err);
+  if (!stage) return queue_decline();
+  memcpy(stage, src_blocks, src_bytes);
+  memcpy(stage + src_pad, searches, srch_bytes);
+  if (avm_gpu_cuda_upload(g_q.ctx, stage, arena_bytes, &g_q.arena, err) != 0)
+    return queue_decline();
+  g_qstat.arena_up++;
+
+  /* Results: row[a] | col[a] | sad[a] in host-mapped memory, then the sequence
+   * word the device publishes. Grow only. */
+  const size_t row_off = 0;
+  const size_t col_off = sizeof(int) * (size_t)n;
+  const size_t sad_off = 2 * sizeof(int) * (size_t)n;
+  const size_t done_off =
+      (sad_off + sizeof(unsigned int) * (size_t)n + 63u) & ~(size_t)63u;
+  const size_t res_bytes = done_off + 64;
+  if ((size_t)n > g_q.res_cap || res_bytes > g_q.res.bytes) {
+    avm_gpu_cuda_mapped_free(&g_q.res);
+    if (avm_gpu_cuda_mapped_create(g_q.ctx, res_bytes, &g_q.res, err) != 0)
+      return queue_decline();
+    g_q.res_cap = (size_t)n;
+    g_q.seq = 0;
+  }
+  volatile unsigned int *done =
+      (volatile unsigned int *)((char *)g_q.res.host + done_off);
+  *done = 0u;
 
   typedef struct {
-    int bw, bh, ref_stride, steps, count, limit_rows, limit_cols;
+    int bw, bh, ref_stride, steps, count;
+    int src_step;
+    unsigned int seq;
   } qp_t;
-  const qp_t p = { bw, bh, ref_stride, steps, n, limit_rows, limit_cols };
-  CUdeviceptr s = g_q.src.ptr, r = g_q.ref.ptr, po = g_q.pos.ptr,
-              si = g_q.sites.ptr, ro = g_q.row.ptr, co = g_q.col.ptr,
-              sa = g_q.sad.ptr;
-  void *args[] = { &s, &r, &po, &si, &ro, &co, &sa, (void *)&p };
+  const unsigned int seq = ++g_q.seq;
+  /* src_step is how far the source pointer moves per search, in samples: 0
+   * means every search prices the same dense block (the facade's candidate
+   * batch hands over one block and n start mvs). */
+  const qp_t p = { bw, bh, ref_stride, steps, n, src_step, seq };
+  CUdeviceptr s = g_q.arena.ptr, r = g_q.ref.ptr,
+              po = g_q.arena.ptr + src_pad, si = g_q.sites.ptr,
+              ro = g_q.res.dev + row_off, co = g_q.res.dev + col_off,
+              sa = g_q.res.dev + sad_off, ct = g_q.ctr.ptr,
+              dn = g_q.res.dev + done_off;
+  void *args[] = { &s,  &r,  &po, &si, &ro,
+                   &co, &sa, &ct, &dn, (void *)&p };
   const unsigned threads = 128; /* 4 warps: one warp per search */
   const unsigned grid = ((unsigned)n + 3u) / 4u;
   if (avm_gpu_cuda_launch_2d(g_q.ctx, &g_q.k, grid, 1, threads, 1, args, 0,
                              err) != 0)
-    return -1;
-  if (avm_gpu_cuda_download(g_q.ctx, &g_q.row, best_row, sizeof(int) * (size_t)n,
-                            err) != 0 ||
-      avm_gpu_cuda_download(g_q.ctx, &g_q.col, best_col, sizeof(int) * (size_t)n,
-                            err) != 0 ||
-      avm_gpu_cuda_download(g_q.ctx, &g_q.sad, best_sad,
-                            sizeof(unsigned int) * (size_t)n, err) != 0)
-    return -1;
+    return queue_decline();
+
+  const double wait_t0 = g_qstat_on ? now_us() : 0.0;
+  for (unsigned spins = 0;; spins++) {
+    if (*done == seq) break;
+    if (spins == (1u << 22)) {
+      /* Wedged or lost launch: order against the device and read once more. */
+      if (avm_gpu_cuda_sync(g_q.ctx, err) != 0) return queue_decline();
+      if (*done != seq) {
+        char rerr[AVM_GPU_CUDA_ERR_LEN];
+        (void)avm_gpu_cuda_upload(g_q.ctx, &(const unsigned int){ 0u },
+                                  sizeof(unsigned int), &g_q.ctr, rerr);
+        return queue_decline();
+      }
+      break;
+    }
+  }
+  if (g_qstat_on) g_qstat.wait_us += now_us() - wait_t0;
+  g_qstat.priced++;
+  g_qstat.searches += (unsigned long)n;
+
+  const int *rows = (const int *)((const char *)g_q.res.host + row_off);
+  const int *cols = (const int *)((const char *)g_q.res.host + col_off);
+  const unsigned int *sads =
+      (const unsigned int *)((const char *)g_q.res.host + sad_off);
+  memcpy(best_row, rows, sizeof(int) * (size_t)n);
+  memcpy(best_col, cols, sizeof(int) * (size_t)n);
+  memcpy(best_sad, sads, sizeof(unsigned int) * (size_t)n);
   return 0;
+}
+
+int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
+                              int bh, const uint16_t *ref_span, int ref_stride,
+                              const int *searches, int n, const int *sites,
+                              int steps, int *best_row, int *best_col,
+                              unsigned int *best_sad) {
+  pthread_mutex_lock(&g_q_lock);
+  const int rc = search_queue_locked(src_blocks, src_step, bw, bh, ref_span,
+                                     ref_stride, searches, n, sites, steps,
+                                     best_row, best_col, best_sad);
+  pthread_mutex_unlock(&g_q_lock);
+  return rc;
 }

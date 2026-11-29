@@ -12,6 +12,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1835,11 +1836,339 @@ static void gpu_mvp_report(void) {
  * samples from ref->buf, so the queue's span is ref->buf shifted by
  * mv_limits->row_min, rows bounded by the limits and cols by the stride -
  * every address the kernel forms is inside a row it can prove. */
+/* ---- M2: queue geometry --------------------------------------------------
+ * The queue walks the ladder in the reference plane's own coordinates: the
+ * span a dispatch reads is `ref->buf0` (the frame plane, which
+ * setup_pred_plane() records and which is constant for the whole frame), and a
+ * position is (block position + mv). The mv window is derived from the frame
+ * edges instead of from the block's ref_mv, which is what makes the guess in
+ * the prefill below exact: every block of a size inside a tile shares the
+ * window, so only the start mv is speculated.
+ */
+typedef struct gpu_queue_geom {
+  int bw, bh;
+  int row0, col0; /* the block's position inside the reference plane */
+  int limit_rows, limit_cols;
+  const uint16_t *span; /* the plane base */
+} gpu_queue_geom;
+
+static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                              gpu_queue_geom *g) {
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const MACROBLOCKD *const xd = ms_params->xd;
+  if (!ref || !ref->buf || !xd || ref->stride <= 0) return 0;
+  /* No scaling test here on purpose: the encoder installs a scale-factor
+   * object even for a 1:1 reference (av2_is_scaled() reports true on this
+   * stream), and for a scaled reference the span is still a valid, frame-stable
+   * base - the CPU replica walks the same span, so CPU and GPU stay identical
+   * whether or not the reference is scaled. */
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+  if (bw <= 0 || bh <= 0) return 0;
+  const int frame_w = xd->mi_col * MI_SIZE + bw + (xd->mb_to_right_edge >> 3);
+  const int frame_h = xd->mi_row * MI_SIZE + bh + (xd->mb_to_bottom_edge >> 3);
+  if (frame_w < bw || frame_h < bh) return 0;
+  /* Frame-stable span and position. ref->buf is the block's place in the
+   * reference frame, so removing the block's own offset leaves the same base
+   * (the plane plus the frame border, which cancels) for every block of the
+   * frame - that is what keeps the reference resident. buf0 is not reliable
+   * here: the encoder leaves it equal to buf for these planes. */
+  const int bx = xd->mi_col * MI_SIZE;
+  const int by = xd->mi_row * MI_SIZE;
+  g->span = ref->buf - (size_t)by * ref->stride - bx;
+  g->bw = bw;
+  g->bh = bh;
+  g->row0 = by;
+  g->col0 = bx;
+  /* The ladder may only visit positions that keep the block in the frame. */
+  g->limit_rows = g->row0 + frame_h - bh + 1;
+  g->limit_cols = g->col0 + frame_w - bw + 1;
+  return g->limit_cols <= ref->stride;
+}
+
+/* ---- M2: SB-wide speculative queue ---------------------------------------
+ * A block's own searches cannot fill a dispatch - the facade hands over 2-5
+ * candidates and a block's lifetime is ~38 searches - but a superblock's
+ * partition search eventually prices many: every candidate block size and
+ * position in the SB, before any of them is chosen. Those searches do not
+ * depend on each other, so one dispatch can price them all. The seam cannot
+ * know the list before the encoder asks, so it guesses: at the first search of
+ * (tile, bsize, reference) it prices every position of that bsize inside a
+ * 128x128 tile, at two start mvs (the one it was asked for, and zero), and
+ * keeps the answers in a table keyed by the exact inputs. A later search that
+ * matches is a hit and costs nothing; anything else misses and runs as a single
+ * dispatch. Only consumed results are ever read, so the guesses cannot change
+ * the stream; the hit rate is the efficiency question and AV2_GPU_QUEUE_STATS
+ * prints it. AV2_GPU_QPREF=0 turns the speculation off for the A/B.
+ *
+ * Bounds: the batch is capped by count and by the bytes of dense source it
+ * would upload, since a prefill uploads everything it prices.
+ */
+#define GPU_QPREF_TBL 8192
+#define GPU_QPREF_MAX 1024
+#define GPU_QPREF_BYTES (512u << 10)
+
+typedef struct gpu_qpref_entry {
+  unsigned long gen;
+  const uint16_t *src;
+  int bsize, row, col;     /* start mv */
+  int base_row, base_col;  /* block position in the reference plane */
+  int limit_rows, limit_cols;
+  uint64_t ladder;
+  int best_row, best_col;  /* result, in reference-plane coordinates */
+  unsigned int sad;
+} gpu_qpref_entry;
+
+static gpu_qpref_entry g_qpref[GPU_QPREF_TBL];
+static unsigned long g_qpref_gen, g_qpref_fills, g_qpref_priced, g_qpref_hits,
+    g_qpref_misses;
+static int g_qpref_key_ready, g_qpref_key_sb_row, g_qpref_key_sb_col,
+    g_qpref_key_bsize;
+static const uint16_t *g_qpref_key_ref;
+static int g_qpref_stats = -1;
+static int g_qpref_off = -1;
+/* The encoder runs frame threads, so every scratch buffer below is per thread;
+ * only the table is shared, and a hit is valid for any thread because a
+ * search's answer is a pure function of its key. */
+static pthread_mutex_t g_qpref_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void gpu_qpref_report(void) {
+  if (g_qpref_stats <= 0 || !g_qpref_fills) return;
+  const unsigned long asks = g_qpref_hits + g_qpref_misses;
+  fprintf(stderr,
+          "avm_gpu: prefill: %lu fills, %lu speculative searches (%.0f per "
+          "dispatch), %lu hits, %lu misses (%.1f%% hit)\n",
+          g_qpref_fills, g_qpref_priced,
+          g_qpref_fills ? (double)g_qpref_priced / (double)g_qpref_fills : 0.0,
+          g_qpref_hits, g_qpref_misses,
+          asks ? 100.0 * (double)g_qpref_hits / (double)asks : 0.0);
+}
+
+/* The ladder (site offsets per step) is part of a search's inputs: the same
+ * block can be walked with fewer steps or other sites, and an answer priced
+ * with one ladder is wrong for another. */
+static uint64_t gpu_qpref_ladder(const int *sites, int steps) {
+  uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)(unsigned)steps;
+  for (int i = 0; i < 8 * steps; i++)
+    h = (h ^ (uint64_t)(unsigned)sites[i]) * 0x100000001b3ull;
+  return h;
+}
+
+static uint64_t gpu_qpref_hash(const uint16_t *src, int bsize, int row, int col,
+                               int base_row, int base_col, int limit_rows,
+                               int limit_cols, uint64_t ladder) {
+  uint64_t h = (uint64_t)((uintptr_t)src >> 1) ^ ladder;
+  h = (h ^ (uint64_t)(unsigned)bsize) * 0x9e3779b97f4a7c15ull;
+  h = (h ^ (uint64_t)(unsigned)row) * 0xc2b2ae3d27d4eb4full;
+  h = (h ^ (uint64_t)(unsigned)col) * 0x165667b19e3779f9ull;
+  h = (h ^ (uint64_t)(unsigned)base_row) * 0x9e3779b97f4a7c15ull;
+  h = (h ^ (uint64_t)(unsigned)base_col) * 0xc2b2ae3d27d4eb4full;
+  h = (h ^ (uint64_t)(unsigned)limit_rows) * 0x165667b19e3779f9ull;
+  h = (h ^ (uint64_t)(unsigned)limit_cols) * 0x9e3779b97f4a7c15ull;
+  return h ^ (h >> 29);
+}
+
+/* Exact-input lookup: a hit is a search the prefill already priced. */
+static int gpu_qpref_lookup(const uint16_t *src, int bsize, int row, int col,
+                            int base_row, int base_col, int limit_rows,
+                            int limit_cols, uint64_t ladder, int *best_row,
+                            int *best_col, unsigned int *sad) {
+  const size_t h = (size_t)gpu_qpref_hash(src, bsize, row, col, base_row,
+                                          base_col, limit_rows, limit_cols,
+                                          ladder);
+  for (size_t probe = 0; probe < GPU_QPREF_TBL; probe++) {
+    const gpu_qpref_entry *e = &g_qpref[(h + probe) & (GPU_QPREF_TBL - 1)];
+    if (e->gen != g_qpref_gen) return 0;
+    if (e->src == src && e->bsize == bsize && e->row == row && e->col == col &&
+        e->base_row == base_row && e->base_col == base_col &&
+        e->limit_rows == limit_rows && e->limit_cols == limit_cols &&
+        e->ladder == ladder) {
+      *best_row = e->best_row;
+      *best_col = e->best_col;
+      *sad = e->sad;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Price every position of this bsize in this tile, once per (tile, bsize,
+ * reference): the per-position work is a copy of the block and a start mv, so
+ * the guess costs nothing but the searches themselves. */
+static void gpu_qpref_maybe_fill(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                                 const FULLPEL_MV *start, const int *sites,
+                                 int steps, const gpu_queue_geom *g) {
+  if (g_qpref_off < 0) {
+    const char *e = getenv("AV2_GPU_QPREF");
+    g_qpref_off = e && !strcmp(e, "0");
+  }
+  if (g_qpref_off) return;
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const MACROBLOCKD *const xd = ms_params->xd;
+  const int bw = g->bw, bh = g->bh;
+  if (!src || !src->buf || !xd || steps <= 0 || steps > 32) return;
+  /* Grouping tile: 128x128 samples (5 mi). It only decides how often the
+   * prefill refills, so a fixed size is enough - mib_size_log2 is not filled
+   * in for these parameters. */
+  const int mib = 5;
+  const int sb = 1 << (mib + MI_SIZE_LOG2);
+  const int sb_mi_col = xd->mi_col & ~((1 << mib) - 1);
+  const int sb_mi_row = xd->mi_row & ~((1 << mib) - 1);
+  const int dx = (xd->mi_col - sb_mi_col) * MI_SIZE;
+  const int dy = (xd->mi_row - sb_mi_row) * MI_SIZE;
+  if (g_qpref_key_ready && g_qpref_key_sb_row == sb_mi_row &&
+      g_qpref_key_sb_col == sb_mi_col &&
+      g_qpref_key_bsize == (int)ms_params->bsize &&
+      g_qpref_key_ref == g->span)
+    return;
+  g_qpref_key_ready = 1;
+  g_qpref_key_sb_row = sb_mi_row;
+  g_qpref_key_sb_col = sb_mi_col;
+  g_qpref_key_bsize = (int)ms_params->bsize;
+  g_qpref_key_ref = g->span;
+
+  /* Positions past the frame edge are left out: their windows would leave the
+   * plane. The frame size is recovered from the block's distance to each edge
+   * because ms_params->cm is not filled in by the encoder here. */
+  const int frame_w =
+      xd->mi_col * MI_SIZE + bw + (xd->mb_to_right_edge >> 3);
+  const int frame_h =
+      xd->mi_row * MI_SIZE + bh + (xd->mb_to_bottom_edge >> 3);
+  const int sb_x = sb_mi_col * MI_SIZE;
+  const int sb_y = sb_mi_row * MI_SIZE;
+  const int w = AVMMIN(sb, frame_w - sb_x);
+  const int h = AVMMIN(sb, frame_h - sb_y);
+  if (w < bw || h < bh) return;
+
+  const size_t one = (size_t)bw * (size_t)bh;
+  int cap = GPU_QPREF_MAX;
+  if ((size_t)cap * one * 2u > GPU_QPREF_BYTES)
+    cap = (int)(GPU_QPREF_BYTES / (one * 2u));
+  if (cap < 2) return;
+
+  FULLPEL_MV hy[2];
+  hy[0] = *start;
+  hy[1].row = hy[1].col = 0;
+  for (int k = 0; k < 2; k++) clamp_fullmv(&hy[k], &ms_params->mv_limits);
+
+  static _Thread_local const uint16_t *sib[GPU_QPREF_MAX];
+  static _Thread_local FULLPEL_MV st[GPU_QPREF_MAX];
+  static _Thread_local int br[GPU_QPREF_MAX], bc[GPU_QPREF_MAX];
+  static _Thread_local int lr[GPU_QPREF_MAX], lc[GPU_QPREF_MAX];
+  static _Thread_local int srch[4 * GPU_QPREF_MAX];
+  static _Thread_local int rr[GPU_QPREF_MAX], cc[GPU_QPREF_MAX];
+  static _Thread_local unsigned int sad[GPU_QPREF_MAX];
+  int n = 0;
+  int rows_needed = 0;
+  for (int py = 0; py < h && n + 1 < cap; py += bh) {
+    for (int px = 0; px < w && n + 1 < cap; px += bw) {
+      const int dr = py - dy, dc = px - dx;
+      const uint16_t *s = src->buf + (size_t)dr * src->stride + dc;
+      for (int k = 0; k < 2 && n + 1 < cap; k++) {
+        sib[n] = s;
+        st[n] = hy[k];
+        br[n] = g->row0 + dr;
+        bc[n] = g->col0 + dc;
+        lr[n] = g->limit_rows + dr;
+        lc[n] = g->limit_cols + dc;
+        if (lr[n] + bh > rows_needed) rows_needed = lr[n] + bh;
+        n++;
+      }
+    }
+  }
+  if (n < 2) return;
+
+  static _Thread_local uint16_t *dense;
+  static _Thread_local size_t dense_cap;
+  const size_t need = (size_t)n * one;
+  if (need > dense_cap) {
+    uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
+    if (!p2) return;
+    dense = p2;
+    dense_cap = need;
+  }
+  for (int i = 0; i < n; i++) {
+    for (int y = 0; y < bh; y++)
+      memcpy(dense + (size_t)i * one + (size_t)y * bw,
+             sib[i] + (size_t)y * src->stride, (size_t)bw * sizeof(uint16_t));
+    srch[4 * i + 0] = br[i] + st[i].row;
+    srch[4 * i + 1] = bc[i] + st[i].col;
+    srch[4 * i + 2] = lr[i];
+    srch[4 * i + 3] = lc[i];
+  }
+  if (avm_gpu_hook_search_queue(dense, (int)one, bw, bh, g->span,
+                                ms_params->ms_buffers.ref->stride, srch, n,
+                                sites, steps, rr, cc, sad) != 0)
+    return;
+
+  g_qpref_gen++;
+  const uint64_t ladder = gpu_qpref_ladder(sites, steps);
+  int stored = 0;
+  for (int i = 0; i < n; i++) {
+    const size_t h0 = (size_t)gpu_qpref_hash(sib[i], (int)ms_params->bsize,
+                                             st[i].row, st[i].col, br[i],
+                                             bc[i], lr[i], lc[i], ladder);
+    for (size_t probe = 0; probe < GPU_QPREF_TBL; probe++) {
+      gpu_qpref_entry *e = &g_qpref[(h0 + probe) & (GPU_QPREF_TBL - 1)];
+      if (e->gen != g_qpref_gen) {
+        e->gen = g_qpref_gen;
+        e->src = sib[i];
+        e->bsize = (int)ms_params->bsize;
+        e->row = st[i].row;
+        e->col = st[i].col;
+        e->base_row = br[i];
+        e->base_col = bc[i];
+        e->limit_rows = lr[i];
+        e->limit_cols = lc[i];
+        e->ladder = ladder;
+        e->best_row = rr[i];
+        e->best_col = cc[i];
+        e->sad = sad[i];
+        stored++;
+        break;
+      }
+    }
+  }
+  g_qpref_fills++;
+  g_qpref_priced += (unsigned long)stored;
+}
+
+/* One queue lookup for a search whose inputs are already known: prefill, then
+ * look the search up again. Returns 1 when the table priced it. */
+static int gpu_qpref_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                            const FULLPEL_MV *start, const int *sites,
+                            int steps, const gpu_queue_geom *g, int *best_row,
+                            int *best_col, unsigned int *sad) {
+  const uint16_t *src = ms_params->ms_buffers.src->buf;
+  const uint64_t ladder = gpu_qpref_ladder(sites, steps);
+  pthread_mutex_lock(&g_qpref_lock);
+  int hit = gpu_qpref_lookup(src, (int)ms_params->bsize, start->row, start->col,
+                             g->row0, g->col0, g->limit_rows, g->limit_cols,
+                             ladder, best_row, best_col, sad);
+  if (!hit) {
+    gpu_qpref_maybe_fill(ms_params, start, sites, steps, g);
+    hit = gpu_qpref_lookup(src, (int)ms_params->bsize, start->row, start->col,
+                           g->row0, g->col0, g->limit_rows, g->limit_cols,
+                           ladder, best_row, best_col, sad);
+  }
+  if (hit) {
+    g_qpref_hits++;
+  } else {
+    g_qpref_misses++;
+  }
+  pthread_mutex_unlock(&g_qpref_lock);
+  return hit;
+}
+
 static int gpu_queue_on(void) {
   static int on = -1;
   if (on < 0) {
     const char *e = getenv("AV2_GPU_QUEUE");
     on = e && !strcmp(e, "1");
+    if (on) {
+      g_qpref_stats = getenv("AV2_GPU_QUEUE_STATS") != NULL;
+      atexit(gpu_qpref_report);
+    }
   }
   return on;
 }
@@ -1893,30 +2222,26 @@ static unsigned int gpu_sad_ladder(const uint16_t *src_dense,
 int avm_gpu_queue_enabled(void) { return gpu_queue_on(); }
 
 /* Price n independent full-pel searches of one block in one queue call; costs
- * carry the RD term as diamond_search_sad()'s queue path does. */
+ * carry the RD term as diamond_search_sad()'s queue path does. A candidate the
+ * SB prefill already priced is taken from its table. */
 int avm_gpu_queue_search_batch(const void *ms_params_v,
                                const FULLPEL_MV *starts, int n,
                                unsigned int *costs, FULLPEL_MV *best_mvs) {
   const FULLPEL_MOTION_SEARCH_PARAMS *ms_params =
       (const FULLPEL_MOTION_SEARCH_PARAMS *)ms_params_v;
   const struct buf_2d *const src = ms_params->ms_buffers.src;
-  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
   const search_site_config *cfg = ms_params->search_sites;
-  const int ref_stride = ref->stride;
+  gpu_queue_geom g;
+  if (n <= 0 || n > 32 || !gpu_queue_geometry(ms_params, &g)) return -1;
+  const int bw = g.bw, bh = g.bh;
+  const int ref_stride = ms_params->ms_buffers.ref->stride;
+  const int tot_steps = cfg->num_search_steps;
+  if (tot_steps <= 0 || tot_steps > 32) return -1;
   const int prec_shift =
       (ms_params->mv_cost_params.pb_mv_precision >= MV_PRECISION_ONE_PEL)
           ? 0
           : (MV_PRECISION_ONE_PEL - ms_params->mv_cost_params.pb_mv_precision);
   const int prec_multiplier = (1 << prec_shift);
-  const int bw = block_size_wide[ms_params->bsize];
-  const int bh = block_size_high[ms_params->bsize];
-  const int tot_steps = cfg->num_search_steps;
-  const int row_min = ms_params->mv_limits.row_min;
-  const int limit_rows = ms_params->mv_limits.row_max - row_min + bh;
-  const int limit_cols = ref_stride - bw;
-  if (n <= 0 || n > 32 || tot_steps <= 0 || tot_steps > 32 || limit_rows <= 0 ||
-      limit_cols <= 0)
-    return -1;
   int sites[32 * 8];
   for (int k = 0; k < tot_steps; k++) {
     const search_site *st = cfg->site[tot_steps - 1 - k];
@@ -1925,8 +2250,8 @@ int avm_gpu_queue_search_batch(const void *ms_params_v,
       sites[k * 8 + i * 2 + 1] = st[1 + i].mv.col * prec_multiplier;
     }
   }
-  static uint16_t *dense;
-  static size_t dense_cap;
+  static _Thread_local uint16_t *dense;
+  static _Thread_local size_t dense_cap;
   const size_t need = (size_t)bw * (size_t)bh;
   if (need > dense_cap) {
     uint16_t *p2 = (uint16_t *)realloc(dense, need * sizeof(uint16_t));
@@ -1937,21 +2262,45 @@ int avm_gpu_queue_search_batch(const void *ms_params_v,
   for (int y = 0; y < bh; y++)
     memcpy(dense + (size_t)y * bw, src->buf + (size_t)y * src->stride,
            (size_t)bw * sizeof(uint16_t));
-  const uint16_t *span = ref->buf + (size_t)row_min * ref_stride;
-  int pos[64];
-  for (int i = 0; i < n; i++) {
-    pos[2 * i] = (int)starts[i].row - row_min;
-    pos[2 * i + 1] = (int)starts[i].col;
-  }
+  int searches[4 * 32];
   int rr[32], cc[32];
   unsigned int sad[32];
-  if (avm_gpu_hook_search_queue(dense, bw, bh, span, ref_stride, limit_rows,
-                                limit_cols, pos, n, sites, tot_steps, rr, cc,
-                                sad) != 0)
-    return -1;
+  /* Candidates the prefill priced come from the table; the rest go in this one
+   * dispatch, so a batch with any miss is still one round trip. */
+  int all_hit = 1;
   for (int i = 0; i < n; i++) {
-    best_mvs[i].row = rr[i] + row_min;
-    best_mvs[i].col = cc[i];
+    FULLPEL_MV st = starts[i];
+    clamp_fullmv(&st, &ms_params->mv_limits);
+    if (gpu_qpref_search(ms_params, &st, sites, tot_steps, &g, &rr[i], &cc[i],
+                         &sad[i])) {
+      /* already in reference-plane coordinates */
+    } else {
+      all_hit = 0;
+    }
+    searches[4 * i + 0] = g.row0 + st.row;
+    searches[4 * i + 1] = g.col0 + st.col;
+    searches[4 * i + 2] = g.limit_rows;
+    searches[4 * i + 3] = g.limit_cols;
+  }
+  if (!all_hit) {
+    if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
+                                  searches, n, sites, tot_steps, rr, cc,
+                                  sad) != 0) {
+      /* The queue declined: price the same ladder here, so this path selects
+       * exactly what the device would (falling back to av2_full_pixel_search
+       * instead would switch this call site's trajectory mid-encode). */
+      for (int i = 0; i < n; i++) {
+        rr[i] = searches[4 * i + 0];
+        cc[i] = searches[4 * i + 1];
+        sad[i] = gpu_sad_ladder(dense, g.span, ref_stride, bw, bh, rr[i],
+                                cc[i], sites, tot_steps, g.limit_rows,
+                                g.limit_cols, &rr[i], &cc[i]);
+      }
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    best_mvs[i].row = rr[i] - g.row0;
+    best_mvs[i].col = cc[i] - g.col0;
     costs[i] = sad[i] + mvsad_err_cost(best_mvs[i], &ms_params->mv_cost_params);
   }
   return 0;
@@ -2092,17 +2441,14 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
 
 #if defined(AVM_GPU_HOOKS)
   if (gpu_queue_on()) {
-    const int bw = block_size_wide[ms_params->bsize];
-    const int bh = block_size_high[ms_params->bsize];
-    const int row_min = ms_params->mv_limits.row_min;
-    const int limit_rows = ms_params->mv_limits.row_max - row_min + bh;
-    const int limit_cols = ref_stride - bw;
+    gpu_queue_geom g;
     const int steps = tot_steps;
-    static uint16_t *dense;
-    static size_t dense_cap;
-    const size_t need = (size_t)bw * (size_t)bh;
+    static _Thread_local uint16_t *dense;
+    static _Thread_local size_t dense_cap;
     int ran = 0;
-    if (steps > 0 && steps <= 32 && limit_rows > 0 && limit_cols > 0) {
+    if (steps > 0 && steps <= 32 && gpu_queue_geometry(ms_params, &g)) {
+      const int bw = g.bw, bh = g.bh;
+      const size_t need = (size_t)bw * (size_t)bh;
       int sites[32 * 8];
       for (int k = 0; k < steps; k++) {
         const search_site *st = cfg->site[tot_steps - 1 - k];
@@ -2122,21 +2468,26 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         for (int y = 0; y < bh; y++)
           memcpy(dense + (size_t)y * bw, src->buf + (size_t)y * src->stride,
                  (size_t)bw * sizeof(uint16_t));
-        const uint16_t *span = ref->buf + (size_t)row_min * ref_stride;
-        int pos[2] = { (int)best_mv->row - row_min, (int)best_mv->col };
         int rr = 0, cc = 0;
         unsigned int sad = 0;
-        int handled = avm_gpu_hook_search_queue(
-            dense, bw, bh, span, ref_stride, limit_rows, limit_cols, pos, 1,
-            sites, steps, &rr, &cc, &sad);
-        if (!handled) {
-          /* The queue declined: the CPU replica of the same ladder, so both
-           * paths select identically. */
-          sad = gpu_sad_ladder(dense, span, ref_stride, bw, bh, pos[0], pos[1],
-                               sites, steps, limit_rows, limit_cols, &rr, &cc);
+        /* The tile prefill first: a hit is a search already priced, which is
+         * the only way a single-search call avoids its own dispatch. */
+        if (!gpu_qpref_search(ms_params, best_mv, sites, steps, &g, &rr, &cc,
+                              &sad)) {
+          int searches[4] = { g.row0 + best_mv->row, g.col0 + best_mv->col,
+                              g.limit_rows, g.limit_cols };
+          if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
+                                        searches, 1, sites, steps, &rr, &cc,
+                                        &sad) != 0) {
+            /* The queue declined: the CPU replica of the same ladder, so both
+             * paths select identically. */
+            sad = gpu_sad_ladder(dense, g.span, ref_stride, bw, bh, searches[0],
+                                 searches[1], sites, steps, g.limit_rows,
+                                 g.limit_cols, &rr, &cc);
+          }
         }
-        best_mv->row = rr + row_min;
-        best_mv->col = cc;
+        best_mv->row = rr - g.row0;
+        best_mv->col = cc - g.col0;
         if (second_best_mv) *second_best_mv = *best_mv;
         *num00 = 0;
         ran = 1;

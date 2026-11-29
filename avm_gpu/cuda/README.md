@@ -260,12 +260,14 @@ M2 change, and this fast path is its measured starting point: the kernel exists
 and is correct enough to run a whole encode, the plumbing around it is what has
 to change.
 
-## M2: batched dispatch - closed, not achieved bit-exactly
+## M2: batched dispatch - built, integrated, measured, closed
 
 M2 was the change that would move the work across the seam: hand the GPU many
-blocks per launch so one round trip covers them. The dispatch machinery is
-implemented and measured here; the milestone's *result* (a GPU faster than the
-CPU on the encoder's own work) is not reached, and the numbers below say why.
+searches per launch so one round trip covers them. The dispatch machinery, the
+encoder integration and the bit-exact CPU A/B are implemented and measured here;
+the milestone's *result* (a GPU faster than the CPU on the encoder's own work) is
+not reached, and the numbers below say why - ending with the queue width the
+kernel needs and the width the encoder can supply.
 
 ### What the dispatch does now (all forced-path measurements)
 
@@ -376,40 +378,105 @@ before any dispatch latency.
 `avm_gpu_cuda_diamond_multi` runs N independent full-pel diamond searches in one
 dispatch against a resident reference plane: one **warp** per search, the 32
 lanes split the block and a shuffle reduction folds them, and the walk follows
-the same site ladder the CPU runs (no pre-priced box, so no over-pricing). The
-gate `avm_gpu_cuda_diamond_test` checks every search against a CPU
-implementation of that trajectory and times both:
+the same site ladder the CPU runs (no pre-priced box, so no over-pricing). Each
+search carries its own `(row, col, limit_rows, limit_cols)` - a queue that spans
+blocks needs its own mv window per search - and the answers come back through
+host-mapped memory with a published sequence word. The gate
+`avm_gpu_cuda_diamond_test` checks every search against a CPU implementation of
+that trajectory and times both:
 
 ```
 queue  us/dispatch   ns/search   cpu ns/search   parity
-    1      32.0       32041          806          ok
-    8      40.6        5075          806          ok
-   32      40.7        1271          806          ok
-  128      40.5         316          806          ok
-  256      41.1         161          806          ok
+    1      15.08      15077.9        898.9         ok
+    8      22.16       2770.0        898.9         ok
+   32      22.93        716.7        898.9         ok
+  128      25.50        199.2        898.9         ok
+  256      25.46         99.4        898.9         ok
+  512      26.46         51.7        898.9         ok
+ 1024      28.02         27.4        898.9         ok
 ```
 
-Fixed cost ~32 us, marginal ~30 ns per search, and at 256 searches a dispatch is
-**5x faster than the CPU** for the same trajectory (both bit-identical here).
+Fixed cost **15.1 us** (it was 32.0 us when three blocking `cuMemcpyDtoH` were
+inside the timed loop), marginal ~13 ns per search, and at 1024 searches a
+dispatch is **33x faster than the CPU** for the same trajectory, bit-identical.
 The first version - one thread per search - measured 1.1 us/search and was
-*slower* than the CPU; the warp split is what flips it, which is worth knowing:
-the wall was per-search parallelism, not the dispatch.
+*slower* than the CPU; the warp split is what flips it.
 
-What remains is the encoder side: the queue needs N searches in flight, the
-search loop issues them one at a time in RD order, and the two halves have to
-agree bit-for-bit. The contract for that work is the CPU loop may change, as long
-as the GPU reproduces it exactly - so the plan is to make the CPU issue its
-searches in batches against the same warp kernel and keep the existing
-CPU-vs-GPU gate as the check.
+### Encoder integration: what the encoder can actually supply
 
-**Status: prototype measured, encoder integration not done.** Three measured
-walls, in order of size: the dispatch count (178,436/frame x 18.5 us of fixed
-cost = 3.3 s > 1.8 s), the per-block batch available (38, against the ~490-1000
-needed), and the per-block upload (512 B at ~4 GB/s) that residency would
-remove. What would reopen it: an encoder contract for a resident reference plane
-(lifetime/version, not a raw pointer - AVM reuses frame buffers), plus a search
-loop that can defer and roll back RD decisions so different blocks' searches can
-share a launch. Both are encoder-side, and neither exists in this tree.
+`AV2_GPU_QUEUE=1` routes the full-pel search through that queue
+(`avm_gpu_hook_search_queue`). Three call sites feed it: the facade's candidate
+batch (one block, 2-5 start mvs), `diamond_search_sad` itself (one search), and a
+tile prefill (`AV2_GPU_QPREF`, below). When the queue declines, the same ladder
+is priced on the CPU (`gpu_sad_ladder()`), so `AV2_GPU_QUEUE_CPU=1` (which makes
+the queue decline) is the bit-exact A/B: the two builds must produce the same
+md5, and they do - 2 frames and 10 frames, one thread and 48.
+
+Queue path geometry is the reference plane, not a per-block span: a position is
+(the block's place in the frame + its mv) and the mv window is derived from the
+frame edges. Two things follow. The span a dispatch reads is the same for every
+search of a frame, so the reference stays resident (**23 uploads for 479k
+dispatches** over two frames, re-uploaded only as the encoder walks down the
+frame and on a fingerprint mismatch, which guards the frame-buffer-reuse
+hazard). And every block of a size inside a tile shares its window, so a
+prefill can name its searches exactly.
+
+The prefill (`AV2_GPU_QPREF`, on by default under `AV2_GPU_QUEUE=1`) prices
+every position of a block size inside a 128x128 tile at the first search of that
+(tile, size, reference), at two start mvs (the one asked for, and zero), and
+serves later matching searches from a table keyed by the exact inputs. Only
+consumed answers are read, so the guesses cannot change the stream.
+
+Measured on the RTX 3080, 640x360, cpu-used 8, three runs interleaved (md5 of
+the queue runs equal to each other, pristine differs - the queue path is its
+own trajectory):
+
+| run | 2 frames, 1 thread | 10 frames, default threads |
+|---|---|---|
+| pristine AVM | 7.28 s, md5 5df6a754, 32.64 kbps | 18.4 s, md5 92d2683b, 17.71 kbps |
+| queue, CPU replica | 14.96 s, md5 c3747c6a, 33.00 kbps | 38.1 s, md5 826eb6b6, 22.87 kbps |
+| queue, GPU | 19.58 s, md5 c3747c6a (parity) | 52.2 s, md5 826eb6b6 (parity) |
+
+The dispatch statistics say exactly why it is slower:
+
+```
+2 frames   1 thread : 482,958 dispatches, 3.4 searches each, 11.0 us/dispatch
+           prefill   : 1,164,430 speculative searches, 1.7% hit
+10 frames  48 thrd  : 1,023,842 dispatches, 2.2 searches each, 11.7 us/dispatch
+           prefill   : 1,202,398 speculative searches, 7.6% hit
+```
+
+At 2-3 searches per dispatch the 11 us round trip is charged to every search
+(~5 us), against 0.8 us of CPU. The batch cannot be enlarged by speculation:
+start mvs are predictor-derived per block, so guessing a tile's searches hits
+1.7-7.6% - and the misses cost the dispatch they were meant to save. The
+prefill is kept because it is the measurement that proves this, switchable by
+`AV2_GPU_QPREF=0`.
+
+The trajectory also costs rate: +1.1% at 2 frames, **+29% at 10 frames** (the
+window is the frame, not the encoder's ref_mv-relative window, and the ladder
+ignores the RD term). So even a free kernel would have to buy back that rate.
+
+**M2 status: closed, and now for a measured reason.** The kernel is 33x the CPU
+at the batch the encoder would need; the encoder supplies 2.2-3.4. Three
+independent measurements now say the same thing: the batch available
+(2-5 per call site, ~38 per block lifetime, 1.7-7.6% by speculation) is two
+orders of magnitude below the ~1000 a dispatch needs to amortise its round trip.
+What would reopen it: a queue whose searches are *known* to be independent -
+batching the same block across reference frames needs a multi-span kernel
+(one resident plane per ref, an index per search), and that is the one source
+that is exact rather than guessed. Both remaining pieces are encoder-side
+contracts, not kernel work.
+
+The bugs this integration found, all fixed here: the residency test sat in an OR
+chain with the uploads, so the queue declined on every span change and
+re-uploaded the whole span otherwise - it never ran, and the earlier "gpu queue
+no win" measurement was the CPU fallback; the facade's candidate batch passed
+one source block for n searches, so the kernel read past it (`src_step` now);
+the queue's scratch and table were file statics reached from every frame thread
+(now thread-local plus a lock on the table); and `ms_params->cm` / `buf0` are
+not what they look like for these params (`cm` is never filled in, `buf0`
+equals `buf`), so the frame geometry is derived from `mb_to_*_edge`.
 
 The device-resident search (`AV2_GPU_SEARCH=1`) remains the measured alternative
 to a queue: one launch per *search* instead of per step, bit-different by
@@ -424,3 +491,9 @@ CPU for the same reason - 454,479 searches per frame cannot each pay a dispatch.
 `AV2_GPU_INTRA` (+ `AV2_GPU_INTRA_TRACE`), `AV2_GPU_CDEF`, `AV2_GPU_CCSO`,
 `AV2_GPU_DEBLOCK`, `AV2_GPU_ITXFM`, `AV2_GPU_LR`, and `*_STATS` for each. Unset
 means the CPU runs, exactly as on the Vulkan side.
+
+M2 queue (its own trajectory, never the default): `AV2_GPU_QUEUE=1` turns the
+full-pel search into the batched ladder, `AV2_GPU_QUEUE_CPU=1` runs that ladder
+on the CPU instead (the bit-exact A/B), `AV2_GPU_QPREF=0` turns the tile
+speculation off, and `AV2_GPU_QUEUE_STATS=1` prints the dispatch, upload and
+prefill counters at exit.

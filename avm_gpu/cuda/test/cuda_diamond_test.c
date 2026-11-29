@@ -51,7 +51,9 @@ static double now_ms(void) {
 }
 
 typedef struct {
-  int bw, bh, ref_stride, steps, count, limit_rows, limit_cols;
+  int bw, bh, ref_stride, steps, count;
+  int src_step;
+  unsigned int seq;
 } diamond_params;
 
 /* Same ladder on the CPU: full-pel diamond radii 16, 8, 4, 2, 1. */
@@ -144,16 +146,19 @@ int main(void) {
     sites[s * 8 + 6] = radii[s];
     sites[s * 8 + 7] = 0;
   }
-  /* Start 24 full-pel away from the truth, so the ladder has to walk. */
-  int *pos = malloc(sizeof(int) * 2 * MAX_N);
+  /* Start 24 full-pel away from the truth, so the ladder has to walk.
+   * blk is (row, col, limit_rows, limit_cols) per search, as the queue takes
+   * it now that a batch can span blocks with different mv windows. */
+  int *blk = malloc(sizeof(int) * 4 * MAX_N);
   for (int i = 0; i < MAX_N; i++) {
-    pos[2 * i] = 24;
-    pos[2 * i + 1] = 24;
+    blk[4 * i + 0] = 24;
+    blk[4 * i + 1] = 24;
+    blk[4 * i + 2] = PLANE_H - BH;
+    blk[4 * i + 3] = PLANE_W - BW;
   }
 
   avm_gpu_cuda_buf ref_d = { 0 }, src_d = { 0 }, pos_d = { 0 },
-                   sites_d = { 0 }, mv_d = { 0 }, mc_d = { 0 },
-                   sad_d = { 0 };
+                   sites_d = { 0 }, ctr_d = { 0 };
   if (avm_gpu_cuda_upload(ctx, ref, sizeof(uint16_t) * PLANE_W * PLANE_H,
                           &ref_d, err) != 0 ||
       avm_gpu_cuda_buf_reserve(ctx, &sites_d, sizeof(sites), err) != 0 ||
@@ -161,6 +166,31 @@ int main(void) {
     fprintf(stderr, "avm_gpu diamond upload: %s\n", err);
     return 1;
   }
+
+  /* Results as the encoder path gets them: host-mapped row / col / sad plus a
+   * published sequence word, so the sweep measures the dispatch without three
+   * blocking downloads in it. */
+  const size_t row_off = 0;
+  const size_t col_off = sizeof(int) * (size_t)MAX_N;
+  const size_t sad_off = 2 * sizeof(int) * (size_t)MAX_N;
+  const size_t done_off = (sad_off + sizeof(unsigned int) * (size_t)MAX_N + 63u) &
+                          ~(size_t)63u;
+  avm_gpu_cuda_mapped res = { 0 };
+  if (avm_gpu_cuda_mapped_create(ctx, done_off + 64, &res, err) != 0) {
+    fprintf(stderr, "avm_gpu diamond mapped: %s\n", err);
+    return 1;
+  }
+  const unsigned int zero = 0u;
+  if (avm_gpu_cuda_buf_reserve(ctx, &ctr_d, sizeof(zero), err) != 0 ||
+      avm_gpu_cuda_upload(ctx, &zero, sizeof(zero), &ctr_d, err) != 0) {
+    fprintf(stderr, "avm_gpu diamond counter: %s\n", err);
+    return 1;
+  }
+  int *gpu_mv = (int *)((char *)res.host + row_off);
+  int *gpu_mc = (int *)((char *)res.host + col_off);
+  unsigned int *gpu_sad = (unsigned int *)((char *)res.host + sad_off);
+  volatile unsigned int *done =
+      (volatile unsigned int *)((char *)res.host + done_off);
 
   printf("device: %s\n", avm_gpu_cuda_device_name(ctx));
   printf("%6s %10s %10s %12s %10s %10s %s\n", "queue", "dispatches",
@@ -173,50 +203,50 @@ int main(void) {
   int cpu_r[MAX_N], cpu_c[MAX_N];
   avm_gpu_cuda_buf_reserve(ctx, &src_d, sizeof(uint16_t) * BW * BH * MAX_N,
                            err);
-  avm_gpu_cuda_buf_reserve(ctx, &pos_d, sizeof(int) * 2 * MAX_N, err);
-  avm_gpu_cuda_buf_reserve(ctx, &mv_d, sizeof(int) * MAX_N, err);
-  avm_gpu_cuda_buf_reserve(ctx, &mc_d, sizeof(int) * MAX_N, err);
-  avm_gpu_cuda_buf_reserve(ctx, &sad_d, sizeof(unsigned int) * MAX_N, err);
-  int *gpu_mv = malloc(sizeof(int) * MAX_N);
-  int *gpu_mc = malloc(sizeof(int) * MAX_N);
-  unsigned int *gpu_sad = malloc(sizeof(unsigned int) * MAX_N);
+  avm_gpu_cuda_buf_reserve(ctx, &pos_d, sizeof(int) * 4 * MAX_N, err);
 
   /* CPU reference once, for parity and its cost. */
   double t_cpu = now_ms();
   for (int i = 0; i < MAX_N; i++) {
-    cpu_diamond(src + (size_t)i * BW * BH, ref, PLANE_W, pos[2 * i],
-                pos[2 * i + 1], sites, STEPS, PLANE_H - BH, PLANE_W - BW,
+    cpu_diamond(src + (size_t)i * BW * BH, ref, PLANE_W, blk[4 * i + 0],
+                blk[4 * i + 1], sites, STEPS, blk[4 * i + 2], blk[4 * i + 3],
                 &cpu_sad[i], &cpu_r[i], &cpu_c[i]);
   }
   t_cpu = now_ms() - t_cpu;
 
+  unsigned int seq = 0;
   for (size_t t = 0; t < sizeof(kSizes) / sizeof(kSizes[0]); t++) {
     const int n = kSizes[t];
     avm_gpu_cuda_upload(ctx, src, sizeof(uint16_t) * BW * BH * n, &src_d, err);
-    avm_gpu_cuda_upload(ctx, pos, sizeof(int) * 2 * n, &pos_d, err);
-    diamond_params p = { BW,      BH,       PLANE_W, STEPS, n,
-                         PLANE_H - BH, PLANE_W - BW };
+    avm_gpu_cuda_upload(ctx, blk, sizeof(int) * 4 * n, &pos_d, err);
+    diamond_params p = { BW, BH, PLANE_W, STEPS, n, BW * BH, 0u };
     CUdeviceptr src_p = src_d.ptr, ref_p = ref_d.ptr, pos_p = pos_d.ptr,
-                sites_p = sites_d.ptr, mv_p = mv_d.ptr, mc_p = mc_d.ptr,
-                sad_p = sad_d.ptr;
-    void *args[] = { &src_p, &ref_p, &pos_p, &sites_p,
-                     &mv_p,  &mc_p,  &sad_p, (void *)&p };
+                sites_p = sites_d.ptr,
+                mv_p = res.dev + (CUdeviceptr)row_off,
+                mc_p = res.dev + (CUdeviceptr)col_off,
+                sad_p = res.dev + (CUdeviceptr)sad_off, ctr_p = ctr_d.ptr,
+                done_p = res.dev + (CUdeviceptr)done_off;
     const unsigned threads = 128; /* 4 warps: one warp per search */
     const unsigned grid = ((unsigned)n + 3u) / 4u;
     int reps = 0;
     double t0 = now_ms();
     do {
+      p.seq = ++seq;
+      void *args[] = { &src_p, &ref_p, &pos_p,      &sites_p, &mv_p,
+                       &mc_p,  &sad_p, &ctr_p,      &done_p,  (void *)&p };
       if (avm_gpu_cuda_launch_2d(ctx, &kernel, grid, 1, threads, 1, args, 0,
                                  err) != 0) {
         fprintf(stderr, "avm_gpu diamond launch: %s\n", err);
         return 1;
       }
-      if (avm_gpu_cuda_download(ctx, &mv_d, gpu_mv, sizeof(int) * n, err) != 0 ||
-          avm_gpu_cuda_download(ctx, &mc_d, gpu_mc, sizeof(int) * n, err) != 0 ||
-          avm_gpu_cuda_download(ctx, &sad_d, gpu_sad, sizeof(unsigned int) * n,
-                                err) != 0) {
-        fprintf(stderr, "avm_gpu diamond download: %s\n", err);
-        return 1;
+      for (unsigned spins = 0; *done != p.seq; spins++) {
+        if (spins == (1u << 24)) {
+          avm_gpu_cuda_sync(ctx, err);
+          if (*done != p.seq) {
+            fprintf(stderr, "avm_gpu diamond: dispatch did not complete\n");
+            return 1;
+          }
+        }
       }
       reps++;
     } while (now_ms() - t0 < 20.0 && reps < 20000);
@@ -244,6 +274,17 @@ int main(void) {
   }
 
   printf("\nqueue prototype: %d searches priced in one dispatch, "
-         "reference resident (no per-search upload)\n", MAX_N);
+         "reference resident (no per-search upload), results host-mapped "
+         "(no download)\n", MAX_N);
+  avm_gpu_cuda_mapped_free(&res);
+  avm_gpu_cuda_buf_free(&ref_d);
+  avm_gpu_cuda_buf_free(&src_d);
+  avm_gpu_cuda_buf_free(&pos_d);
+  avm_gpu_cuda_buf_free(&sites_d);
+  avm_gpu_cuda_buf_free(&ctr_d);
+  avm_gpu_cuda_ctx_destroy(ctx);
+  free(ref);
+  free(src);
+  free(blk);
   return 0;
 }

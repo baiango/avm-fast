@@ -76,18 +76,20 @@ int avm_gpu_hook_search_enabled(void);
 
 /*
  * M2 queue: prices n independent full-pel diamond searches in one dispatch,
- * each walking the same site ladder the CPU walks. src_blocks is n dense
- * bw x bh blocks, ref_span the reference region they address (ref_stride
- * samples per row, limit_rows/limit_cols the addressable extent), pos the n
- * (row, col) starts, sites the ladder (steps x 4 offsets, row, col pairs in
- * full-pel samples). Returns 0 when every search was priced, -1 when the
- * caller must price them itself.
+ * each walking the same site ladder the CPU walks. src_blocks holds n dense
+ * bw x bh blocks, src_step samples apart (0 = every search prices the same
+ * block, which is how the facade's candidate batch is handed over); ref_span is
+ * the reference region they address (ref_stride samples per row); searches
+ * holds (row, col, limit_rows, limit_cols) per search, rows relative to
+ * ref_span and columns absolute, so one queue can span blocks whose mv windows
+ * differ; sites is the ladder (steps x 4 offsets, row, col pairs in full-pel
+ * samples). Returns 0 when every search was priced, -1 when the caller must
+ * price them itself.
  */
-int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int bw, int bh,
-                              const uint16_t *ref_span, int ref_stride,
-                              int limit_rows, int limit_cols, const int *pos,
-                              int n, const int *sites, int steps,
-                              int *best_row, int *best_col,
+int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
+                              int bh, const uint16_t *ref_span, int ref_stride,
+                              const int *searches, int n, const int *sites,
+                              int steps, int *best_row, int *best_col,
                               unsigned int *best_sad);
 
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,

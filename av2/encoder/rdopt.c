@@ -67,6 +67,7 @@
 #include "av2/encoder/ratectrl.h"
 #include "av2/encoder/rd.h"
 #include "av2/encoder/rd_prof.h"
+#include "av2/encoder/rd_shlist.h"
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/tokenize.h"
@@ -9573,6 +9574,8 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   const INTER_MODE_SPEED_FEATURES *const inter_sf = &sf->inter_sf;
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
+  avm_rd_shlist_ctx *const shlist_ctx =
+      avm_rd_shlist_block_begin(cpi, x, bsize, xd->tree_type);
   TxfmSearchInfo *const txfm_info = &x->txfm_search_info;
   const ModeCosts *const mode_costs = &x->mode_costs;
   const int *const comp_inter_cost =
@@ -10072,6 +10075,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
         rd_stats_uv.rate = 0;
       }
 
+      const int shlist_trial =
+          avm_rd_shlist_trial(shlist_ctx, cpi, x, &rd_stats, this_rd);
+
       // Did this mode help, i.e., is it the new best mode.
       if (this_rd < search_state.best_rd) {
         if (is_tip_ref_frame(ref_frame) &&
@@ -10082,6 +10088,7 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
         assert(IMPLIES(comp_pred, reference_mode != SINGLE_REFERENCE));
         update_search_state(&search_state, rd_cost, ctx, &rd_stats, &rd_stats_y,
                             &rd_stats_uv, this_mode, x, do_tx_search, cm);
+        avm_rd_shlist_mark_winner(shlist_ctx, shlist_trial);
         if (do_tx_search) search_state.best_skip_rd[0] = skip_rd[0];
         search_state.best_skip_rd[1] = skip_rd[1];
       }
@@ -10255,6 +10262,7 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   // longer allowed for chroma.
   assert(mbmi->palette_mode_info.palette_size[1] == 0);
 dry_pass_cleanup:
+  avm_rd_shlist_block_end(shlist_ctx, rd_cost, &search_state.best_mbmode);
   if (apply_dry_pass_shortcuts) {
     x->rd_model = saved_rd_model;
   }

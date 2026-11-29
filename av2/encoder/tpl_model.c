@@ -214,22 +214,20 @@ static AVM_INLINE void txfm_quant_rdcost(
   tpl_inv_txfm(dqcoeff, dst, dst_stride, tx_size, eob, xd->bd);
 }
 
-/* The full-pel half of motion_estimation(): the block's source and reference
- * pointers, the mv window, the cost context, the start mv and the ladder.
- * Split out so the queue prefetch can build a search's exact inputs - the same
- * ones the search itself will use - without running it. */
-static AVM_INLINE void fullpel_setup(AV2_COMP *cpi, MACROBLOCK *x,
-                                     uint16_t *cur_frame_buf,
-                                     uint16_t *ref_frame_buf, int stride,
-                                     int stride_ref, BLOCK_SIZE bsize,
-                                     MV center_mv,
-                                     FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
-                                     const search_site_config **cfg_out,
-                                     FULLPEL_MV *start_mv, int *step_param_out) {
+static uint32_t motion_estimation(AV2_COMP *cpi, MACROBLOCK *x,
+                                  uint16_t *cur_frame_buf,
+                                  uint16_t *ref_frame_buf, int stride,
+                                  int stride_ref, BLOCK_SIZE bsize,
+                                  MV center_mv, int_mv *best_mv) {
   AV2_COMMON *cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
   TPL_SPEED_FEATURES *tpl_sf = &cpi->sf.tpl_sf;
   int step_param;
+  uint32_t bestsme = UINT_MAX;
+  int distortion;
+  uint32_t sse;
+  int cost_list[5];
+  FULLPEL_MV start_mv = get_fullmv_from_mv(&center_mv);
 
   // Setup frame pointers
   x->plane[0].src.buf = cur_frame_buf;
@@ -251,14 +249,14 @@ static AVM_INLINE void fullpel_setup(AV2_COMP *cpi, MACROBLOCK *x,
   assert(search_site_cfg->stride == stride_ref);
 
   const MvSubpelPrecision pb_mv_precision = cm->features.fr_mv_precision;
-  *start_mv = get_fullmv_from_mv(&center_mv);
-  full_pel_lower_mv_precision(start_mv, pb_mv_precision);
+  full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
   const int is_ibc_cost = 0;
 
   // motion search parameter depends on the prediction mode
   // Set the mode to NEWMV to make sure AMVD mvcost is not used.
   xd->mi[0]->mode = NEWMV;
-  av2_make_default_fullpel_ms_params(full_ms_params, cpi, x, bsize, &center_mv,
+  FULLPEL_MOTION_SEARCH_PARAMS full_ms_params;
+  av2_make_default_fullpel_ms_params(&full_ms_params, cpi, x, bsize, &center_mv,
                                      pb_mv_precision, is_ibc_cost,
 
                                      search_site_cfg,
@@ -270,33 +268,7 @@ static AVM_INLINE void fullpel_setup(AV2_COMP *cpi, MACROBLOCK *x,
       (search_method != NSTEP && search_method != DIAMOND))
     search_method = NSTEP;
 
-  av2_set_mv_search_method(full_ms_params, search_site_cfg, search_method);
-  *cfg_out = search_site_cfg;
-  *step_param_out = step_param;
-}
-
-static uint32_t motion_estimation(AV2_COMP *cpi, MACROBLOCK *x,
-                                  uint16_t *cur_frame_buf,
-                                  uint16_t *ref_frame_buf, int stride,
-                                  int stride_ref, BLOCK_SIZE bsize,
-                                  MV center_mv, int_mv *best_mv) {
-  AV2_COMMON *cm = &cpi->common;
-  MACROBLOCKD *const xd = &x->e_mbd;
-  TPL_SPEED_FEATURES *tpl_sf = &cpi->sf.tpl_sf;
-  uint32_t bestsme = UINT_MAX;
-  int distortion;
-  uint32_t sse;
-  int cost_list[5];
-
-  FULLPEL_MOTION_SEARCH_PARAMS full_ms_params;
-  const search_site_config *search_site_cfg;
-  FULLPEL_MV start_mv;
-  int step_param;
-  fullpel_setup(cpi, x, cur_frame_buf, ref_frame_buf, stride, stride_ref, bsize,
-                center_mv, &full_ms_params, &search_site_cfg, &start_mv,
-                &step_param);
-  (void)search_site_cfg;
-  const MvSubpelPrecision pb_mv_precision = cm->features.fr_mv_precision;
+  av2_set_mv_search_method(&full_ms_params, search_site_cfg, search_method);
 
   av2_full_pixel_search(start_mv, &full_ms_params, step_param,
                         cond_cost_list(cpi, cost_list), &best_mv->as_fullmv,
@@ -346,60 +318,6 @@ static int is_alike_mv(int_mv candidate_mv, center_mv_t *center_mvs,
 
   return 0;
 }
-
-/* AV2_GPU_QUEUE_TPL=1: build this block's searches - one full-pel search per
- * (reference, centre mv) - exactly as motion_estimation() will build them, and
- * price the whole set in one queue call. Answers land in the exact memo, so the
- * searches below find them; a search whose inputs the queue declines simply
- * runs as before. */
-#if defined(AVM_GPU_HOOKS)
-static void tpl_queue_block(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
-                            int mi_col, uint16_t *src_mb_buffer,
-                            int src_stride, BLOCK_SIZE bsize,
-                            const YV12_BUFFER_CONFIG *const *ref_ptr,
-                            center_mv_t (*centers)[4], const int *refmv_counts) {
-  enum { TPL_QUEUE_SRC = 16, TPL_QUEUE_MAX = 64 };
-  FULLPEL_MOTION_SEARCH_PARAMS ms[TPL_QUEUE_SRC];
-  struct buf_2d pre[TPL_QUEUE_SRC] = { { 0 } };
-  const void *ms_params[TPL_QUEUE_MAX];
-  const struct buf_2d *ref_of[TPL_QUEUE_MAX];
-  FULLPEL_MV start[TPL_QUEUE_MAX];
-  int entry_step[TPL_QUEUE_MAX];
-  int nsrc = 0, n = 0;
-  for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
-    if (ref_ptr[rf_idx] == NULL) continue;
-    const int ref_stride = ref_ptr[rf_idx]->y_stride;
-    uint16_t *const ref_mb = ref_ptr[rf_idx]->y_buffer +
-                             mi_row * MI_SIZE * ref_stride + mi_col * MI_SIZE;
-    for (int idx = 0; idx < refmv_counts[rf_idx]; ++idx) {
-      if (nsrc == TPL_QUEUE_SRC) return;
-      const search_site_config *cfg;
-      int step_param;
-      fullpel_setup(cpi, x, src_mb_buffer, ref_mb, src_stride, ref_stride,
-                    bsize, centers[rf_idx][idx].mv.as_mv, &ms[nsrc], &cfg,
-                    &start[nsrc], &step_param);
-      pre[nsrc].buf = ref_mb;
-      pre[nsrc].stride = ref_stride;
-      /* full_pixel_diamond() enters diamond_search_sad() at step_param and may
-       * then refine at step_param + n for n = 1..further_steps, each with the
-       * same start mv and window - so the whole ladder of this search is known
-       * here too. The entries the trajectory never asks for are never read. */
-      const int further_steps = cfg->num_search_steps - 1 - step_param;
-      for (int s = 0; s <= further_steps; ++s) {
-        if (n == TPL_QUEUE_MAX) return;
-        ms_params[n] = &ms[nsrc];
-        ref_of[n] = &pre[nsrc];
-        start[n] = start[nsrc];
-        entry_step[n] = step_param + s;
-        ++n;
-      }
-      ++nsrc;
-    }
-  }
-  if (n < 2) return;
-  avm_gpu_queue_prefetch_block(ms_params, ref_of, start, entry_step, n);
-}
-#endif  // AVM_GPU_HOOKS
 
 static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
                                        int mi_col, BLOCK_SIZE bsize,
@@ -498,31 +416,28 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   best_mv.as_int = INVALID_MV;
 
-  /* Phase 1: every input of this block's searches. The searches of one block
-   * are independent - the source block, the reference planes, the centre and
-   * reference mvs, the mv window and the ladder are all decided here, and only
-   * the neighbour statistics that seed the centres come from earlier blocks -
-   * so the whole block can be handed to the queue before any result exists.
-   * Phase 2 then runs the searches in the original order; nothing about the
-   * order or the comparisons below changes. */
-  const YV12_BUFFER_CONFIG *ref_ptr[INTER_REFS_PER_FRAME];
-  center_mv_t centers[INTER_REFS_PER_FRAME][4];
-  int refmv_counts[INTER_REFS_PER_FRAME] = { 0 };
   for (rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
-    ref_ptr[rf_idx] = NULL;
     if (tpl_data->ref_frame[rf_idx] == NULL ||
         tpl_data->src_ref_frame[rf_idx] == NULL) {
       tpl_stats->mv[rf_idx].as_int = INVALID_MV;
       continue;
     }
-    ref_ptr[rf_idx] = tpl_data->src_ref_frame[rf_idx];
 
-    center_mv_t *const center_mvs = centers[rf_idx];
-    for (int k = 0; k < 4; ++k) {
-      center_mvs[k].mv.as_int = 0;
-      center_mvs[k].sad = INT_MAX;
-    }
+    const YV12_BUFFER_CONFIG *ref_frame_ptr = tpl_data->src_ref_frame[rf_idx];
+    int ref_mb_offset =
+        mi_row * MI_SIZE * ref_frame_ptr->y_stride + mi_col * MI_SIZE;
+    uint16_t *ref_mb = ref_frame_ptr->y_buffer + ref_mb_offset;
+    int ref_stride = ref_frame_ptr->y_stride;
+
+    int_mv best_rfidx_mv = { 0 };
+    uint32_t bestsme = UINT32_MAX;
+
+    center_mv_t center_mvs[4] = { { { 0 }, INT_MAX },
+                                  { { 0 }, INT_MAX },
+                                  { { 0 }, INT_MAX },
+                                  { { 0 }, INT_MAX } };
     int refmv_count = 1;
+    int idx;
 
     if (xd->up_available) {
       TplDepStats *ref_tpl_stats = &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
@@ -557,12 +472,8 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
     // Prune starting mvs
     if (cpi->sf.tpl_sf.prune_starting_mv) {
-      const int ref_stride = ref_ptr[rf_idx]->y_stride;
-      const uint16_t *const ref_mb =
-          ref_ptr[rf_idx]->y_buffer +
-          mi_row * MI_SIZE * ref_stride + mi_col * MI_SIZE;
       // Get each center mv's sad.
-      for (int idx = 0; idx < refmv_count; ++idx) {
+      for (idx = 0; idx < refmv_count; ++idx) {
         FULLPEL_MV mv = get_fullmv_from_mv(&center_mvs[idx].mv.as_mv);
         clamp_fullmv(&mv, &x->mv_limits);
         center_mvs[idx].sad = (int)cpi->fn_ptr[bsize].sdf(
@@ -583,43 +494,8 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
           refmv_count--;
       }
     }
-    refmv_counts[rf_idx] = refmv_count;
-  }
 
-#if defined(AVM_GPU_HOOKS)
-  /* AV2_GPU_QUEUE_TPL=1: the block's independent full-pel searches, priced in
-   * one dispatch and left in the exact memo. Off by default; when it is off -
-   * or the queue or memo is - this is a call that returns 0. */
-  /* The switch is tested HERE, before the gather: building the block's
-   * per-reference search setups costs real time, and with the switch off this
-   * path added ~0.3 s to a default 10-frame encode while changing nothing. */
-  static int tpl_queue_on = -1;
-  if (tpl_queue_on < 0) {
-    const char *e = getenv("AV2_GPU_QUEUE_TPL");
-    tpl_queue_on = e && !strcmp(e, "1");
-  }
-  if (tpl_queue_on)
-    tpl_queue_block(cpi, x, mi_row, mi_col, src_mb_buffer, src_stride, bsize,
-                    ref_ptr, centers, refmv_counts);
-#endif
-
-  /* Phase 2: the searches themselves, in the original order. */
-  for (rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
-    if (ref_ptr[rf_idx] == NULL) continue;
-
-    const YV12_BUFFER_CONFIG *ref_frame_ptr = ref_ptr[rf_idx];
-    int ref_mb_offset =
-        mi_row * MI_SIZE * ref_frame_ptr->y_stride + mi_col * MI_SIZE;
-    uint16_t *ref_mb = ref_frame_ptr->y_buffer + ref_mb_offset;
-    int ref_stride = ref_frame_ptr->y_stride;
-
-    int_mv best_rfidx_mv = { 0 };
-    uint32_t bestsme = UINT32_MAX;
-
-    const center_mv_t *const center_mvs = centers[rf_idx];
-    const int refmv_count = refmv_counts[rf_idx];
-
-    for (int idx = 0; idx < refmv_count; ++idx) {
+    for (idx = 0; idx < refmv_count; ++idx) {
       int_mv this_mv;
       uint32_t thissme = motion_estimation(cpi, x, src_mb_buffer, ref_mb,
                                            src_stride, ref_stride, bsize,

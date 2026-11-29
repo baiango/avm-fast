@@ -32,7 +32,7 @@ set(AVM_GPU_CUDA_ARCH
     CACHE STRING "Virtual architecture the kernels are compiled for (PTX)")
 
 set(AVM_GPU_CUDA_PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp)
+set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp inter_batch)
 set(AVM_GPU_CUDA_PTX_ALL "")
 foreach(name ${AVM_GPU_KERNEL_NAMES})
   set(ptx "${AVM_GPU_CUDA_PTX_DIR}/${name}.ptx")
@@ -60,6 +60,7 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/../intra_edges.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../hook_live.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_inter.c"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/ivtrace.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_itxfm.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/../txfm_common.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_txfm.c"
@@ -91,7 +92,8 @@ target_compile_definitions(
           AVM_GPU_CUDA_TXFM_PTX_PATH="${AVM_GPU_CUDA_txfm_PTX}"
           AVM_GPU_CUDA_PCWIENER_PTX_PATH="${AVM_GPU_CUDA_pcwiener_PTX}"
           AVM_GPU_CUDA_PCWCLS_PTX_PATH="${AVM_GPU_CUDA_pcwcls_PTX}"
-          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}")
+          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}"
+          AVM_GPU_CUDA_INTER_BATCH_PTX_PATH="${AVM_GPU_CUDA_inter_batch_PTX}")
 target_link_libraries(avm_gpu_cuda PUBLIC "${AVM_GPU_CUDA_LIBRARY}")
 add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
 
@@ -180,6 +182,16 @@ if(ENABLE_TESTS)
   target_link_libraries(avm_gpu_cuda_inter_test PRIVATE avm_gpu_cuda avm)
   add_test(NAME avm_gpu_cuda_inter_test COMMAND avm_gpu_cuda_inter_test)
   set_tests_properties(avm_gpu_cuda_inter_test PROPERTIES SKIP_RETURN_CODE 77)
+
+  # Measurement prototype, not a gate: reads an AV2_IVTRACE=1 trace and replays
+  # real 128x128 inter tuples on CPU and GPU. Built but not registered with
+  # ctest (it needs a trace file); run it by hand.
+  add_executable(avm_gpu_cuda_ivbatch_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_ivbatch_test.c")
+  target_link_libraries(avm_gpu_cuda_ivbatch_test PRIVATE avm_gpu_cuda avm)
+  target_compile_definitions(
+    avm_gpu_cuda_ivbatch_test
+    PRIVATE AVM_GPU_CUDA_INTER_BATCH_PTX_PATH="${AVM_GPU_CUDA_inter_batch_PTX}")
 
   add_executable(avm_gpu_cuda_itxfm_test
                  "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_itxfm_test.c")

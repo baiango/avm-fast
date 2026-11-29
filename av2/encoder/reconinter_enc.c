@@ -13,6 +13,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <limits.h>
+#if defined(AVM_GPU_HOOKS)
+#include <sys/time.h>
+#endif
 
 #include "config/avm_config.h"
 #include "config/avm_dsp_rtcd.h"
@@ -28,6 +31,9 @@
 #include "av2/common/reconintra.h"
 #include "av2/encoder/rd_prof.h"
 #include "av2/encoder/reconinter_enc.h"
+#if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/cuda/ivtrace.h"
+#endif
 
 void av2_enc_calc_subpel_params(const MV *const src_mv,
                                 InterPredParams *const inter_pred_params,
@@ -160,6 +166,13 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
   MB_MODE_INFO *mbmi = xd->mi[0];
   RD_PROF_ENTER(RD_PROF_IPRED);
 
+#if defined(AVM_GPU_HOOKS)
+  struct timeval ivtrace_t0;
+  const int ivtrace_on =
+      avm_gpu_ivtrace_trial_begin(xd, bsize, mi_row, mi_col, plane_from);
+  if (ivtrace_on) gettimeofday(&ivtrace_t0, NULL);
+#endif
+
   const int mi_luma_x = mi_col * MI_SIZE;
   const int mi_luma_y = mi_row * MI_SIZE;
   for (int plane = plane_from; plane <= plane_to; ++plane) {
@@ -278,6 +291,15 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
     assert(is_intrabc_block(mbmi, xd->tree_type));
     av2_build_morph_pred(cm, xd, bsize, mi_row, mi_col);
   }
+#if defined(AVM_GPU_HOOKS)
+  if (ivtrace_on) {
+    struct timeval ivtrace_t1;
+    gettimeofday(&ivtrace_t1, NULL);
+    avm_gpu_ivtrace_trial_end(
+        (double)(ivtrace_t1.tv_sec - ivtrace_t0.tv_sec) * 1e6 +
+        (double)(ivtrace_t1.tv_usec - ivtrace_t0.tv_usec));
+  }
+#endif
   RD_PROF_EXIT(RD_PROF_IPRED);
 }
 

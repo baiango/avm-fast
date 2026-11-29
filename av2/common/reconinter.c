@@ -29,6 +29,9 @@
 #include "av2/common/mvref_common.h"
 #include "av2/common/mv.h"
 #include "av2/common/reconinter.h"
+#if defined(AVM_GPU_HOOKS)
+#include "avm_gpu/cuda/ivtrace.h"
+#endif
 
 #if defined(AVM_GPU_HOOKS)
 #include "avm_gpu/hook_live.h"
@@ -140,6 +143,10 @@ void av2_make_inter_predictor(const uint16_t *src, int src_stride,
                  inter_pred_params->conv_params.dst != NULL));
   assert(IMPLIES(av2_is_scaled(inter_pred_params->scale_factors),
                  av2_is_valid_scale(inter_pred_params->scale_factors)));
+#if defined(AVM_GPU_HOOKS)
+  avm_gpu_ivtrace_predictor(inter_pred_params, subpel_params, src, src_stride,
+                            dst, dst_stride);
+#endif
   // TODO(jingning): av2_warp_plane() can be further cleaned up.
   if (inter_pred_params->mode == WARP_PRED) {
 #if defined(AVM_GPU_HOOKS)
@@ -1772,6 +1779,10 @@ void av2_build_one_inter_predictor(
   calc_subpel_params_func(src_mv, inter_pred_params, xd, mi_x, mi_y, ref,
                           1 /* is_mv_1_16th_pel  */, mc_buf, &src,
                           &subpel_params, &src_stride);
+#if defined(AVM_GPU_HOOKS)
+  avm_gpu_ivtrace_note_ref(
+      ref, src_mv, (xd && xd->mi[0]) ? xd->mi[0]->pb_mv_precision : 0);
+#endif
 
   int use_bacp = 0;
   int sub_block_id = 0;

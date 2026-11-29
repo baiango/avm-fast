@@ -91,6 +91,9 @@ void av2_make_default_fullpel_ms_params(
       enable_adaptive_mvd_resolution(&cpi->common, mbmi);
 
   ms_params->xd = xd;
+  // Name the frame and its references for the AV2_GPU_FIELD_SEARCH cache. The
+  // field search declines if this is not set; intrabc callers set it again.
+  ms_params->cm = &cpi->common;
 
   // High level params
   ms_params->bsize = bsize;
@@ -2682,6 +2685,476 @@ static void gpu_queue_check_report(void) {
           g_qchk_calls, g_qchk_bad);
 }
 
+/* ===========================================================================
+ * AV2_GPU_FIELD_SEARCH=1: the full-pel search becomes a lookup into a
+ * deterministic per-frame motion field. This is phase 1: the CPU fills the
+ * field. Phase 2's GPU kernel must reproduce every entry of this field bit for
+ * bit, so the definition below is normative; it is plain C with no GPU/hook
+ * dependency.
+ *
+ * Definition. For a request (source block, reference plane, BLOCK_SIZE, mv
+ * window) the answer is the position minimising plain SAD over a three-level
+ * hierarchy, with no dependence on start_mv:
+ *
+ *   level 1: the 17x17 grid of positions at a 4-pel step over [-32, 32] in
+ *            both components, i.e. dy,dx in {-32,-28,...,32}. These are the
+ *            289 sites motion_field.cu visits with mf_level(..., 4, 17).
+ *   level 2: the 3x3 neighbours of the level-1 winner at a 2-pel step.
+ *   level 3: the 3x3 neighbours of the level-2 winner at a 1-pel step.
+ *
+ * 289 + 9 + 9 = 307 sites, exactly the "3-level 4/2/1" shape of
+ * avm_gpu/cuda/kernels/motion_field.cu. Arithmetic copied from that kernel:
+ *
+ *   - Candidates are visited row-major (index i = dy_index * n + dx_index) and
+ *     accepted on strict '<' against the running (whole-search) minimum, so
+ *     the winner is the first minimum in that order. The incumbent carries
+ *     over between levels.
+ *   - A candidate is skipped, in that same order, when its reference block
+ *     would read outside the reference plane:
+ *         row + dy < 0 || col + dx < 0 ||
+ *         row + dy + h > frame_h || col + dx + w > frame_w
+ *     Here w = block_size_wide[bsize] and h = block_size_high[bsize] (the
+ *     field declines blocks that do not fit inside the frame, so w,h are never
+ *     clipped - see below). This is motion_field.cu's mf_level() check.
+ *   - The encoder's mv_limits are applied as an additional skip: dy in
+ *     [row_min,row_max], dx in [col_min,col_max]. motion_field.cu has no mv
+ *     window of its own (the frame check is its only bound); phase 2 must be
+ *     handed these limits so that its candidate set is identical.
+ *
+ * SAD choice. This path prices a candidate with ms_params->sdf(src, src_stride,
+ * ref, ref_stride) when the parameters provide it (they always do for the
+ * encoder's full-pel searches; it is sdf or the downsampled sdsf, the same
+ * function diamond_search_sad() uses). If it is absent, a plain four-
+ * accumulator C SAD over the full block is used instead. The field is only
+ * served for blocks that lie entirely inside the reference frame, so sdf reads
+ * exactly the block and nothing from the encoder's source/reference padding.
+ *
+ * The returned cost is SAD + mvsad_err_cost(mv, &ms_params->mv_cost_params), so
+ * full_pixel_diamond()'s RD comparisons keep their units.
+ *
+ * The caller's own accounting is the CPU path's when nothing improved: best_mv
+ * is the field position, *num00 = 0, and second_best_mv (when asked for) is
+ * also the field position.
+ *
+ * Cache: one field per (current frame_number, reference plane, BLOCK_SIZE).
+ * The source plane origin and both strides are part of the identity as well,
+ * because a field is only meaningful for one source/reference pixel pair. Both
+ * origins are recovered from the block's own buf pointer and (mi_row, mi_col),
+ * not from buf0: the TPL and temporal-filter callers assign src.buf directly
+ * and leave buf0 stale. Entries are filled lazily per block position on first
+ * request and reused for the rest of the frame. A mutex makes the cache safe
+ * if the encoder ever searches from more than one thread.
+ *
+ * Declines (each counted and reported at exit; a decline falls through to the
+ * unchanged diamond path): no AV2_COMMON to name the frame or its references
+ * (ms_params->cm); reference plane not one of cm->ref_frame_map[]'s unscaled
+ * inter references (scaled references, TPL, first pass, intrabc); source plane
+ * not the current source frame (TPL/temporal filter/first pass); block
+ * geometry inconsistent with (mi_row, mi_col); block not wholly inside the
+ * reference frame (phase 2 must decline the same block-edge positions); an
+ * incoming mv window that differs from the one the entry was priced with; or
+ * an allocation failure.
+ * ======================================================================== */
+
+#define AVM_FIELD_L1_STEP 4
+#define AVM_FIELD_L1_N 17 /* 4-pel grid over [-32, 32]: 17x17 = 289 sites */
+#define AVM_FIELD_L2_STEP 2
+#define AVM_FIELD_L2_N 3
+#define AVM_FIELD_L3_STEP 1
+#define AVM_FIELD_L3_N 3
+
+#define AVM_FIELD_MAX_FIELDS 512
+
+typedef struct {
+  int row, col; /* luma position of the block, relative to the frame */
+  uint32_t sad;
+  int mv_row, mv_col;
+  FullMvLimits lim; /* the window the entry was priced with */
+  int used;
+} avm_field_entry;
+
+typedef struct avm_field {
+  struct avm_field *next;
+  unsigned int frame_number;
+  BLOCK_SIZE bsize;
+  const uint16_t *src_plane, *ref_plane;
+  int src_stride, ref_stride;
+  int frame_w, frame_h, bw, bh;
+  int cap, n;
+  avm_field_entry *tab;
+} avm_field;
+
+static pthread_mutex_t g_field_lock = PTHREAD_MUTEX_INITIALIZER;
+static avm_field *g_fields;
+static int g_field_nfields;
+
+enum {
+  AVM_FIELD_SERVED = 0,
+  AVM_FIELD_DECLINE_NO_CM,
+  AVM_FIELD_DECLINE_NOT_INTER_REF,
+  AVM_FIELD_DECLINE_GEOMETRY,
+  AVM_FIELD_DECLINE_SRC_NOT_CURRENT,
+  AVM_FIELD_DECLINE_EDGE,
+  AVM_FIELD_DECLINE_WINDOW,
+  AVM_FIELD_DECLINE_NO_SITE,
+  AVM_FIELD_DECLINE_ALLOC,
+  AVM_FIELD_REASONS
+};
+static const char *const avm_field_reason_name[AVM_FIELD_REASONS] = {
+  "served",
+  "no cm (frame/reference identity unknown)",
+  "not an unscaled inter reference (scaled/TPL/first pass/intrabc)",
+  "block geometry inconsistent with (mi_row, mi_col)",
+  "source is not the current frame (TPL/temporal filter/first pass)",
+  "block not wholly inside the reference frame",
+  "mv window differs from the cached entry's",
+  "no legal candidate",
+  "allocation failure"
+};
+static unsigned long g_field_reason[AVM_FIELD_REASONS];
+static int g_field_report_registered;
+
+static void avm_field_report(void) {
+  unsigned long total = 0, declined = 0;
+  for (int i = 0; i < AVM_FIELD_REASONS; i++) {
+    total += g_field_reason[i];
+    if (i != AVM_FIELD_SERVED) declined += g_field_reason[i];
+  }
+  fprintf(stderr,
+          "avm_gpu: field search: %lu searches, %lu served (%.1f%%), %lu "
+          "declined (%.1f%%)\n",
+          total, g_field_reason[AVM_FIELD_SERVED],
+          total ? 100.0 * (double)g_field_reason[AVM_FIELD_SERVED] / (double)total
+                : 0.0,
+          declined, total ? 100.0 * (double)declined / (double)total : 0.0);
+  for (int i = 1; i < AVM_FIELD_REASONS; i++) {
+    if (g_field_reason[i])
+      fprintf(stderr, "avm_gpu: field search:   declined %lu: %s\n",
+              g_field_reason[i], avm_field_reason_name[i]);
+  }
+}
+
+static int avm_field_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_GPU_FIELD_SEARCH");
+    on = (e && !strcmp(e, "1"));
+    if (on && !g_field_report_registered) {
+      g_field_report_registered = 1;
+      atexit(avm_field_report);
+    }
+  }
+  return on;
+}
+
+/* The SAD this path prices candidates with: the encoder's full-pel SAD when
+ * one is configured, else a plain C SAD over the whole block. */
+static unsigned int avm_field_sad(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                                  const uint16_t *src, int src_stride,
+                                  const uint16_t *ref, int ref_stride) {
+  if (ms_params->sdf) return ms_params->sdf(src, src_stride, ref, ref_stride);
+  const int w = block_size_wide[ms_params->bsize];
+  const int h = block_size_high[ms_params->bsize];
+  unsigned int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  for (int y = 0; y < h; y++) {
+    const uint16_t *p = src + (size_t)y * src_stride;
+    const uint16_t *q = ref + (size_t)y * ref_stride;
+    int x = 0;
+    for (; x + 4 <= w; x += 4) {
+      const int d0 = (int)p[x + 0] - (int)q[x + 0];
+      const int d1 = (int)p[x + 1] - (int)q[x + 1];
+      const int d2 = (int)p[x + 2] - (int)q[x + 2];
+      const int d3 = (int)p[x + 3] - (int)q[x + 3];
+      s0 += (unsigned int)(d0 < 0 ? -d0 : d0);
+      s1 += (unsigned int)(d1 < 0 ? -d1 : d1);
+      s2 += (unsigned int)(d2 < 0 ? -d2 : d2);
+      s3 += (unsigned int)(d3 < 0 ? -d3 : d3);
+    }
+    for (; x < w; x++) {
+      const int d = (int)p[x] - (int)q[x];
+      s0 += (unsigned int)(d < 0 ? -d : d);
+    }
+  }
+  return s0 + s1 + s2 + s3;
+}
+
+/* One level, mirroring mf_level(): an n x n grid of step-`step` candidates
+ * centred on the current best (bd_row, bd_col), row-major, strict '<', skipped
+ * when outside the mv window or when the reference block leaves the frame. */
+static void avm_field_level(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                            const uint16_t *src, int src_stride,
+                            const uint16_t *ref_plane, int ref_stride, int row,
+                            int col, int w, int h, int frame_h, int frame_w,
+                            const FullMvLimits *lim, int step, int n,
+                            unsigned int *best, int *bd_row, int *bd_col) {
+  const int base_r = *bd_row, base_c = *bd_col;
+  const int n2 = n * n;
+  for (int i = 0; i < n2; i++) {
+    const int j = i / n;
+    const int k = i - j * n;
+    const int dy = base_r + (j - n / 2) * step;
+    const int dx = base_c + (k - n / 2) * step;
+    if (dy < lim->row_min || dy > lim->row_max || dx < lim->col_min ||
+        dx > lim->col_max)
+      continue;
+    const int rr = row + dy, cc = col + dx;
+    if (rr < 0 || cc < 0 || rr + h > frame_h || cc + w > frame_w) continue;
+    const unsigned int s =
+        avm_field_sad(ms_params, src, src_stride,
+                      ref_plane + (size_t)rr * ref_stride + cc, ref_stride);
+    if (s < *best) {
+      *best = s;
+      *bd_row = dy;
+      *bd_col = dx;
+    }
+  }
+}
+
+static unsigned int avm_field_hash(int row, int col) {
+  return (unsigned int)row * 73856093u ^ (unsigned int)col * 19349663u;
+}
+
+/* Open-addressing table: the entry for (row, col), or the first free slot. */
+static avm_field_entry *avm_field_slot(avm_field *f, int row, int col) {
+  if (f->cap == 0) return NULL;
+  const unsigned int mask = (unsigned int)f->cap - 1u;
+  const unsigned int h = avm_field_hash(row, col) & mask;
+  for (unsigned int i = 0; i < (unsigned int)f->cap; i++) {
+    avm_field_entry *const e = &f->tab[(h + i) & mask];
+    if (!e->used) return e;
+    if (e->row == row && e->col == col) return e;
+  }
+  return NULL;
+}
+
+static int avm_field_grow(avm_field *f) {
+  const int new_cap = f->cap ? f->cap * 2 : 256;
+  avm_field_entry *const nt =
+      (avm_field_entry *)calloc((size_t)new_cap, sizeof(*nt));
+  if (!nt) return 0;
+  avm_field_entry *const old = f->tab;
+  const int old_cap = f->cap;
+  f->tab = nt;
+  f->cap = new_cap;
+  for (int i = 0; i < old_cap; i++) {
+    if (!old[i].used) continue;
+    avm_field_entry *const e = avm_field_slot(f, old[i].row, old[i].col);
+    if (e) *e = old[i];
+  }
+  free(old);
+  return 1;
+}
+
+/* Price one block: the 4/2/1 hierarchy above. Returns 0 when no candidate is
+ * legal (the field declines that search rather than inventing an answer). */
+static int avm_field_compute(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                             const avm_field *f, int row, int col,
+                             const FullMvLimits *lim, avm_field_entry *e) {
+  const uint16_t *const src =
+      f->src_plane + (size_t)row * f->src_stride + col;
+  unsigned int best = UINT_MAX;
+  int dy = 0, dx = 0;
+  avm_field_level(ms_params, src, f->src_stride, f->ref_plane, f->ref_stride,
+                  row, col, f->bw, f->bh, f->frame_h, f->frame_w, lim,
+                  AVM_FIELD_L1_STEP, AVM_FIELD_L1_N, &best, &dy, &dx);
+  avm_field_level(ms_params, src, f->src_stride, f->ref_plane, f->ref_stride,
+                  row, col, f->bw, f->bh, f->frame_h, f->frame_w, lim,
+                  AVM_FIELD_L2_STEP, AVM_FIELD_L2_N, &best, &dy, &dx);
+  avm_field_level(ms_params, src, f->src_stride, f->ref_plane, f->ref_stride,
+                  row, col, f->bw, f->bh, f->frame_h, f->frame_w, lim,
+                  AVM_FIELD_L3_STEP, AVM_FIELD_L3_N, &best, &dy, &dx);
+  if (best == UINT_MAX) return 0;
+  e->row = row;
+  e->col = col;
+  e->sad = best;
+  e->mv_row = dy;
+  e->mv_col = dx;
+  e->lim = *lim;
+  e->used = 1;
+  return 1;
+}
+
+static avm_field *avm_field_find(unsigned int frame_number, BLOCK_SIZE bsize,
+                                 const uint16_t *src_plane,
+                                 const uint16_t *ref_plane, int src_stride,
+                                 int ref_stride, int frame_w, int frame_h,
+                                 int bw, int bh) {
+  avm_field **pp = &g_fields;
+  while (*pp) {
+    avm_field *const f = *pp;
+    if (f->frame_number == frame_number && f->bsize == bsize &&
+        f->src_plane == src_plane && f->ref_plane == ref_plane &&
+        f->src_stride == src_stride && f->ref_stride == ref_stride &&
+        f->frame_w == frame_w && f->frame_h == frame_h && f->bw == bw &&
+        f->bh == bh) {
+      if (pp != &g_fields) { /* move to front: reuse is within one frame */
+        *pp = f->next;
+        f->next = g_fields;
+        g_fields = f;
+      }
+      return f;
+    }
+    pp = &f->next;
+  }
+  return NULL;
+}
+
+static void avm_field_evict_one(void) {
+  avm_field **pp = &g_fields;
+  if (!*pp) return;
+  while ((*pp)->next) pp = &(*pp)->next;
+  avm_field *const f = *pp;
+  *pp = NULL;
+  free(f->tab);
+  free(f);
+  g_field_nfields--;
+}
+
+static avm_field *avm_field_create(unsigned int frame_number, BLOCK_SIZE bsize,
+                                   const uint16_t *src_plane,
+                                   const uint16_t *ref_plane, int src_stride,
+                                   int ref_stride, int frame_w, int frame_h,
+                                   int bw, int bh) {
+  while (g_field_nfields >= AVM_FIELD_MAX_FIELDS) avm_field_evict_one();
+  avm_field *const f = (avm_field *)calloc(1, sizeof(*f));
+  if (!f) return NULL;
+  f->frame_number = frame_number;
+  f->bsize = bsize;
+  f->src_plane = src_plane;
+  f->ref_plane = ref_plane;
+  f->src_stride = src_stride;
+  f->ref_stride = ref_stride;
+  f->frame_w = frame_w;
+  f->frame_h = frame_h;
+  f->bw = bw;
+  f->bh = bh;
+  if (!avm_field_grow(f)) {
+    free(f);
+    return NULL;
+  }
+  f->next = g_fields;
+  g_fields = f;
+  g_field_nfields++;
+  return f;
+}
+
+/* The lookup. Returns 1 and fills *best_mv / *cost when the field serves the
+ * request, 0 when it declines (the caller then runs the diamond). */
+static int avm_field_search(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                            FULLPEL_MV *best_mv, int *cost) {
+  const AV2_COMMON *const cm = ms_params->cm;
+  const MACROBLOCKD *const xd = ms_params->xd;
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+#define FIELD_DECLINE(why)                                                     \
+  do {                                                                         \
+    g_field_reason[(why)]++;                                                   \
+    return 0;                                                                  \
+  } while (0)
+
+  if (!cm) FIELD_DECLINE(AVM_FIELD_DECLINE_NO_CM);
+  if (!xd || !src || !ref || !src->buf || !ref->buf || src->stride <= 0 ||
+      ref->stride <= 0)
+    FIELD_DECLINE(AVM_FIELD_DECLINE_GEOMETRY);
+
+  const int bw = block_size_wide[ms_params->bsize];
+  const int bh = block_size_high[ms_params->bsize];
+  const int frame_w = ref->crop_width;
+  const int frame_h = ref->crop_height;
+  const int row = xd->mi_row * MI_SIZE;
+  const int col = xd->mi_col * MI_SIZE;
+  if (bw <= 0 || bh <= 0 || frame_w <= 0 || frame_h <= 0)
+    FIELD_DECLINE(AVM_FIELD_DECLINE_GEOMETRY);
+  /* Recover each plane's origin from the block's own pointer, which is the one
+   * thing every caller sets. (buf0 is left stale by the TPL and temporal-filter
+   * callers, which assign src.buf directly and never call setup_pred_plane().)
+   * An unscaled reference has origin == its frame buffer; a scaled reference,
+   * TPL or first-pass buffer has some other origin, or a stride mismatch. */
+  const uint16_t *const src_origin =
+      src->buf - (size_t)row * src->stride - col;
+  const uint16_t *const ref_origin =
+      ref->buf - (size_t)row * ref->stride - col;
+
+  /* Only the frame being encoded is in the field. TPL and temporal-filter
+   * callers point src.buf at their own buffers without setting cur_buf to
+   * match; they fall through to the diamond. */
+  if (!xd->cur_buf || src_origin != xd->cur_buf->buffers[0])
+    FIELD_DECLINE(AVM_FIELD_DECLINE_SRC_NOT_CURRENT);
+
+  /* The reference plane has to be one of this frame's unscaled reference
+   * buffers. Scaled references, TPL/first-pass buffers and intrabc's own frame
+   * are different pointers and fall through here. */
+  int ref_stride_ok = 0;
+  for (int i = 0; i < REF_FRAMES; i++) {
+    const RefCntBuffer *const rb = cm->ref_frame_map[i];
+    if (rb && rb->buf.buffers[0] == ref_origin) {
+      ref_stride_ok = (rb->buf.strides[0] == ref->stride);
+      break;
+    }
+  }
+  if (!ref_stride_ok) FIELD_DECLINE(AVM_FIELD_DECLINE_NOT_INTER_REF);
+
+  /* Only blocks wholly inside the reference frame are served, so the SAD is
+   * exactly the block and the candidate legality test needs no clipping. */
+  if (row < 0 || col < 0 || row + bh > frame_h || col + bw > frame_w)
+    FIELD_DECLINE(AVM_FIELD_DECLINE_EDGE);
+
+  const FullMvLimits *const lim = &ms_params->mv_limits;
+  pthread_mutex_lock(&g_field_lock);
+  avm_field *f = avm_field_find(cm->current_frame.frame_number,
+                                ms_params->bsize, src_origin, ref_origin,
+                                src->stride, ref->stride, frame_w, frame_h, bw,
+                                bh);
+  if (!f) {
+    f = avm_field_create(cm->current_frame.frame_number, ms_params->bsize,
+                         src_origin, ref_origin, src->stride, ref->stride,
+                         frame_w, frame_h, bw, bh);
+  }
+  if (!f) {
+    pthread_mutex_unlock(&g_field_lock);
+    FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
+  }
+
+  avm_field_entry *e = avm_field_slot(f, row, col);
+  if (!e) {
+    pthread_mutex_unlock(&g_field_lock);
+    FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
+  }
+  if (e->used) {
+    if (e->lim.row_min != lim->row_min || e->lim.row_max != lim->row_max ||
+        e->lim.col_min != lim->col_min || e->lim.col_max != lim->col_max) {
+      pthread_mutex_unlock(&g_field_lock);
+      FIELD_DECLINE(AVM_FIELD_DECLINE_WINDOW);
+    }
+  } else {
+    avm_field_entry ne;
+    memset(&ne, 0, sizeof(ne));
+    if (!avm_field_compute(ms_params, f, row, col, lim, &ne)) {
+      pthread_mutex_unlock(&g_field_lock);
+      FIELD_DECLINE(AVM_FIELD_DECLINE_NO_SITE);
+    }
+    if ((f->n + 1) * 2 >= f->cap && !avm_field_grow(f)) {
+      pthread_mutex_unlock(&g_field_lock);
+      FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
+    }
+    e = avm_field_slot(f, row, col);
+    if (!e) {
+      pthread_mutex_unlock(&g_field_lock);
+      FIELD_DECLINE(AVM_FIELD_DECLINE_ALLOC);
+    }
+    *e = ne;
+    f->n++;
+  }
+
+  best_mv->row = e->mv_row;
+  best_mv->col = e->mv_col;
+  *cost = (int)(e->sad + mvsad_err_cost(*best_mv, &ms_params->mv_cost_params));
+  pthread_mutex_unlock(&g_field_lock);
+  g_field_reason[AVM_FIELD_SERVED]++;
+  return 1;
+#undef FIELD_DECLINE
+}
+
 static int diamond_search_sad_impl(FULLPEL_MV start_mv,
                                    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                                    const int search_step, int *num00,
@@ -2707,6 +3180,20 @@ static int diamond_search_sad_impl(FULLPEL_MV start_mv,
   assert(is_this_mv_precision_compliant(
       get_mv_from_fullmv(&start_mv),
       ms_params->mv_cost_params.pb_mv_precision));
+
+  /* AV2_GPU_FIELD_SEARCH=1: a per-frame deterministic integer-pel field answers
+   * the search by lookup and the diamond never runs. Off by default; when off
+   * nothing below changes. */
+  if (avm_field_on()) {
+    FULLPEL_MV field_mv;
+    int field_cost = 0;
+    if (avm_field_search(ms_params, &field_mv, &field_cost)) {
+      *best_mv = field_mv;
+      if (second_best_mv) *second_best_mv = *best_mv;
+      *num00 = 0;
+      return field_cost;
+    }
+  }
 
 #if defined(AVM_GPU_HOOKS)
   gpu_sb_add(src->buf);

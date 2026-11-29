@@ -466,33 +466,36 @@ queue, GPU               35.43 s   md5 914cda0d   17.688 kbps
 queue stats             257,553 searches, 1.0 per dispatch, 48.6 us/dispatch
 ```
 
-Three things are now measured rather than argued:
+**Byte-identity with the CPU is now reached.** The 0.14% delta was not the
+SAD variant, the cost model or the step scaling (the built site table was
+verified identical to `cfg->site[]`, `prec_multiplier` 1): it was the check
+harness - it wrote the queue's mv into `best_mv` before running the original
+loop, so the CPU started from the queue's answer and moved one step further
+(the "cpu mv is twice the queue's" pattern). With the loop restarted from the
+start mv, the check reports **0 mismatches** over a frame:
 
-1. **The batch is one search.** Every accepted search arrives on its own
-   (257,553 dispatches for 257,553 searches). The dispatch round trip is
-   48.6 us against ~2 us of CPU work per search, which is the whole 1.9x
-   slowdown; the kernel itself is 36 ns/search at width 1024.
-2. **The stream still differs slightly** (17.688 vs 17.712 kbps) and the cause
-   is still open. `ms_params->sdf` (the `avm_highbd_sad_skip_WxH` downsampled
-   SAD: even source rows, sum doubled) is now replicated - the gate runs both
-   SAD variants and passes at every queue size - and compound candidates
-   (`mask` / `second_pred`, which price a masked or averaged SAD) are declined,
-   but neither moved the 10-frame md5. Remaining suspects are the per-site
-   `av2_is_fullmv_in_range()` precision test and the `get_mvpred_compound_sad()`
-   centre price.
-3. **is_intra_mode is not the blocker** on this clip: with a frame that allows
-   intrabc the inter searches carry it, and they are exactly the ones the span
-   fix let through; the intrabc searches themselves (dv costs, `av2_is_dv_valid`
-   per site) are still declined, which is what keeps the queue's own stream
-   equal to the CPU mirror's.
+```
+AV2_GPU_QUEUE=1 AV2_GPU_QUEUE_CPU=1 AV2_GPU_QUEUE_CHECK=1, 4 frames, 1 thread
+avm_gpu: queue check: 115826 searches, 0 mismatches      (CPU mirror)
+avm_gpu: queue check: 115826 searches, 0 mismatches      (GPU)
+```
 
-**M2 status: kernel exact, integration attached to the real inter search, speed
-bar not met.** The wall is no longer the seam, the span or the cost model: it is
-that the search loop asks for one search at a time, so a GPU round trip is
-charged per search. Beating the CPU therefore needs the encoder to hold
-searches in flight across a block boundary (deferral and rollback of the RD
-decisions that decide them) - the encoder-side contract this file has named
-since M2 was opened - not a wider kernel.
+and the 10-frame triple is byte-identical:
+
+| run | time | md5 | rate |
+|---|---|---|---|
+| pristine AVM | 18.25 s | 92d2683b | 17.712 kbps |
+| queue, CPU mirror | 18.43 s | 92d2683b | 17.712 kbps |
+| queue, GPU | 35.28 s | 92d2683b | 17.712 kbps |
+
+```
+queue stats: 253,281 searches, 1.0 per dispatch, 51.2 us/dispatch,
+             1,634 spans, 1,726 reference uploads
+```
+
+So the queue is now **the encoder's search, bit for bit**; what is left is only
+speed, and the reason is unchanged: 253,281 searches arrive one at a time, so a
+~50 us round trip is charged per search against ~2 us of CPU work.
 
 The device-resident search (`AV2_GPU_SEARCH=1`) remains the measured alternative
 to a queue: one launch per *search* instead of per step, bit-different by

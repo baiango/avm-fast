@@ -2305,6 +2305,11 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         q_num00 = *num00;
         q_improved = res.improved;
         q_valid = 1;
+        /* Restart the CPU loop exactly as the function does: without this the
+         * original loop would begin at the queue's answer and its result would
+         * be the queue's plus one more step - which showed up as the "cpu mv is
+         * twice the queue's" pattern. */
+        *best_mv = start_mv;
         *num00 = 0;
         if (g_qchk_bad < 1) {
           static int once;

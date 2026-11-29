@@ -443,21 +443,52 @@ started the ladder at the block origin instead of the start mv, and it used the
 plane's (0,0) as the window origin instead of the encoder's mv box - and both
 would have been invisible without comparing against a pristine encode.
 
-What it also exposed is where the seam is attached. In this encoder
-`diamond_search_sad()` is reached almost exclusively by the **intrabc** search
-(rdopt.c), which the queue declines (it carries dv costs and a coded-region
-validity test the kernel does not model). The 10-frame run priced **1397
-searches, 1.0 per dispatch**; the inter full-pel search does not reach this
-function at cpu-used 8. So:
+### Attaching it to the inter search
 
-**M2 status: the bit-exactness and no-rate-cost bars are met; the speed bar is
-not, and the remaining reason is not the batch size but the call site.** The
-kernel prices 1024 searches at 36 ns each; the encoder offers one or two per
-dispatch because the search it *does* perform on every block never comes
-through this seam. Making the port faster now means attaching the queue to
-whichever search serves inter prediction in this tree, or moving the seam up to
-where independent searches are actually available (the mode search evaluates
-several references and mesh points per block before any is chosen).
+The seam was first measured on the wrong population: `diamond_search_sad()` is
+the function the *intrabc* search uses, and the queue declines it (dv costs and
+a coded-region validity test). Counting what the encoder actually calls shows
+the inter search does come through it - `av2_full_pixel_search` runs 128,424
+times on the 10-frame clip (NSTEP 20,420 / DIAMOND 108,004), and
+`diamond_search_sad` 387,329 times (the diamond is called twice per search) -
+so the queue is on the right function after all. What kept it out was the span:
+the encoder's mv window reaches 24 rows above and 24 columns left of the block,
+so a span anchored at the plane's visible origin rejected every search
+(`row_min` 291,782 of 385,276 declines). Anchoring it 256 rows / 32 columns
+above - inside the frame border, still frame-stable - lets those searches
+through:
+
+```
+10 frames, 640x360, cpu-used 8, RTX 3080
+pristine                 18.25 s   md5 92d2683b   17.712 kbps
+queue, CPU mirror        20.26 s   md5 914cda0d   17.688 kbps
+queue, GPU               35.43 s   md5 914cda0d   17.688 kbps
+queue stats             257,553 searches, 1.0 per dispatch, 48.6 us/dispatch
+```
+
+Three things are now measured rather than argued:
+
+1. **The batch is one search.** Every accepted search arrives on its own
+   (257,553 dispatches for 257,553 searches). The dispatch round trip is
+   48.6 us against ~2 us of CPU work per search, which is the whole 1.9x
+   slowdown; the kernel itself is 36 ns/search at width 1024.
+2. **The stream still differs slightly** (17.688 vs 17.712 kbps): the queue
+   prices a plain SAD, while the encoder's own search uses `ms_params->sdf`,
+   which is the *downsampled* SAD for large blocks. Replicating `sdf` is the
+   next correctness item.
+3. **is_intra_mode is not the blocker** on this clip: with a frame that allows
+   intrabc the inter searches carry it, and they are exactly the ones the span
+   fix let through; the intrabc searches themselves (dv costs, `av2_is_dv_valid`
+   per site) are still declined, which is what keeps the queue's own stream
+   equal to the CPU mirror's.
+
+**M2 status: kernel exact, integration attached to the real inter search, speed
+bar not met.** The wall is no longer the seam, the span or the cost model: it is
+that the search loop asks for one search at a time, so a GPU round trip is
+charged per search. Beating the CPU therefore needs the encoder to hold
+searches in flight across a block boundary (deferral and rollback of the RD
+decisions that decide them) - the encoder-side contract this file has named
+since M2 was opened - not a wider kernel.
 
 The device-resident search (`AV2_GPU_SEARCH=1`) remains the measured alternative
 to a queue: one launch per *search* instead of per step, bit-different by

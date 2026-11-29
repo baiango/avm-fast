@@ -1873,9 +1873,14 @@ typedef struct gpu_queue_geom {
 } gpu_queue_geom;
 
 static unsigned long g_geom_ok, g_geom_fail;
+static unsigned long g_geom_reason[8];
 static void gpu_geom_report(void) {
-  fprintf(stderr, "avm_gpu: queue geometry: %lu usable, %lu declined\n",
-          g_geom_ok, g_geom_fail);
+  fprintf(stderr,
+          "avm_gpu: queue geometry: %lu usable, %lu declined (plane %lu cost "
+          "%lu intra %lu ibc %lu amvd %lu rowmin %lu colmin %lu colmax %lu)\n",
+          g_geom_ok, g_geom_fail, g_geom_reason[0], g_geom_reason[1],
+          g_geom_reason[2], g_geom_reason[3], g_geom_reason[4],
+          g_geom_reason[5], g_geom_reason[6], g_geom_reason[7]);
 }
 
 static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
@@ -1890,16 +1895,23 @@ static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   }
 #define GEOM_FAIL(why)                                                         \
   do {                                                                         \
-    if (dbg) g_geom_fail++;                                                    \
-    (void)(why);                                                               \
+    if (dbg) {                                                                 \
+      g_geom_fail++;                                                           \
+      g_geom_reason[(why)]++;                                                  \
+    }                                                                          \
     return 0;                                                                  \
   } while (0)
-  if (!ref || !ref->buf || !xd || ref->stride <= 0) GEOM_FAIL("plane");
-  /* The intrabc and adaptive-mvd paths cost their mvs differently; leave them
-   * to the CPU. */
+  if (!ref || !ref->buf || !xd || ref->stride <= 0) GEOM_FAIL(0);
+  /* Adaptive-mvd and intrabc-style costs have their own tables; leave them to
+   * the CPU. is_intra_mode matters too even when the cost is an mv cost: with
+   * intrabc enabled for the frame the CPU search also rejects each site with
+   * av2_is_dv_valid() (a coded-region and chroma test, not a box), and the
+   * kernel does not model it. Those searches are the inter ones on a frame that
+   * allows intrabc - measured at 257k of 387k on the 640x360 clip - so
+   * replicating that predicate is the next increment, not a detail. */
   if (ms_params->is_intra_mode || mp->is_adaptive_mvd || mp->is_ibc_cost ||
       !mp->mv_costs) {
-    GEOM_FAIL("cost type");
+    GEOM_FAIL(1);
   }
   const int bw = block_size_wide[ms_params->bsize];
   const int bh = block_size_high[ms_params->bsize];
@@ -1936,17 +1948,35 @@ static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
    * reference frame, so removing the block's own offset leaves the same base
    * for every block of the frame. (buf0 is not usable here: the encoder leaves
    * it equal to buf.) */
+  /* The mv window reaches above and left of the block, so the span is anchored
+   * that far above the plane's visible origin - inside the frame border, and
+   * still the same anchor for every block of the frame (the block offset
+   * cancels), which is what keeps the reference resident. */
+  const int margin_r = 256;
+  const int margin_c = 32;
   const int bx = xd->mi_col * MI_SIZE;
   const int by = xd->mi_row * MI_SIZE;
-  g->span = ref->buf - (size_t)by * ref->stride - bx;
+  g->span = ref->buf - (size_t)(by + margin_r) * ref->stride - (bx + margin_c);
   g->bw = bw;
   g->bh = bh;
-  g->row0 = by;
-  g->col0 = bx;
+  g->row0 = by + margin_r;
+  g->col0 = bx + margin_c;
   /* The kernel accepts a position when 0 <= row < limit_rows and 0 <= col <
    * limit_cols, which has to be exactly the encoder's mv window. */
-  if (g->row0 + ms_params->mv_limits.row_min < 0) GEOM_FAIL("row_min");
-  if (g->col0 + ms_params->mv_limits.col_min < 0) GEOM_FAIL("col_min");
+  if (g->row0 + ms_params->mv_limits.row_min < 0) {
+    if (dbg) {
+      static int once;
+      if (once++ < 4)
+        fprintf(stderr,
+                "avm_gpu: geom rowmin: by %d bx %d row %d..%d col %d..%d bh %d "
+                "stride %d\n",
+                g->row0, g->col0, ms_params->mv_limits.row_min,
+                ms_params->mv_limits.row_max, ms_params->mv_limits.col_min,
+                ms_params->mv_limits.col_max, g->bh, ref->stride);
+    }
+    GEOM_FAIL(5);
+  }
+  if (g->col0 + ms_params->mv_limits.col_min < 0) GEOM_FAIL(6);
   g->limit_rows = g->row0 + ms_params->mv_limits.row_max + 1;
   g->limit_cols = g->col0 + ms_params->mv_limits.col_max + 1;
   g->low_rows = g->row0 + ms_params->mv_limits.row_min;
@@ -1954,7 +1984,7 @@ static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   /* The kernel's positions are plane-absolute, so the reference mv is too. */
   g->cost.ref_row8 = ref8.row + g->row0 * 8;
   g->cost.ref_col8 = ref8.col + g->col0 * 8;
-  if (g->limit_cols > ref->stride) GEOM_FAIL("col_max");
+  if (g->limit_cols > ref->stride) GEOM_FAIL(7);
 #undef GEOM_FAIL
   if (dbg) g_geom_ok++;
   return 1;

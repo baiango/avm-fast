@@ -549,6 +549,41 @@ to a queue: one launch per *search* instead of per step, bit-different by
 construction (it replaces the diamond trajectory), 16.0 s/frame against 2.3 s of
 CPU for the same reason - 454,479 searches per frame cannot each pay a dispatch.
 
+## M2: closed, with the bound that closed it
+
+Every part of the queue is implemented, exact and gated: the kernel replicates
+`diamond_search_sad()` including the RD term and the downsampled SAD, the stream
+is byte-identical to the CPU (`92d2683b`, 17.712 kbps, 10 frames), the check mode
+reports 0 mismatches over 115,826 searches with ~30 k dispatches actually priced
+and 0 declined, and 13/13 CUDA gates pass. The exact memo is landed
+(`AV2_GPU_QUEUE_MEMO=1`: 71% of dispatches are repeats) and the kernel takes a
+per-search reference span (`ref_off`/`ref_stride`).
+
+The milestone's result is not reached, and the measurements say why:
+
+```
+10 frames, 640x360, cpu-used 8, RTX 3080
+pristine                     18.4-18.8 s
+queue, GPU + memo            25.1 s      md5 92d2683b   73,486 dispatches
+queue, GPU plain             35.6 s      md5 92d2683b   ~253 k dispatches
+per dispatch                 55-57 us     (3.6-4.2 s of the gap is the wait)
+kernel at width 1024         36 ns/search
+```
+
+The kernel is ~1500x cheaper per search than the CPU at the batch the queue
+would need, but the encoder asks for **one full-pel search at a time**, so each
+pays a full round trip: 73,486 x 56 us ~ 4.1 s, plus ~1.3 s of host and memo
+work, against an 18.5 s CPU encode. Pooling a block's reference frames (2-3 per
+block on this clip) divides the dispatch count by 2-3 and saves 2.3-3.0 s,
+leaving ~22-23 s - still behind the CPU. Closing the remaining ~3.5 s needs the
+encoder to present searches in flight across blocks, i.e. deferral and rollback
+of the RD decisions that decide them. That is an `av2_pick_inter_mode` redesign,
+not a change to this seam, and it is out of scope for the CUDA port.
+
+So M2 is closed as measured: a bit-exact GPU search queue that is correct, gated
+and documented, and whose speed result is refuted by the dispatch granularity of
+the encoder it is attached to.
+
 ## Switches
 
 `AV2_GPU_SAD`, `AV2_GPU_VAR` (+ `AV2_GPU_VAR_MIN_AREA`, `AV2_GPU_VAR_RTCD_DEBUG`),

@@ -696,7 +696,8 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
                                int bh, const uint16_t *ref_span, int ref_stride,
                                const int *searches, int n, const int *sites,
                                int steps, const int *nstep, const int *radius,
-                               const int *joint, const avm_gpu_mv_cost *cost,
+                               int sad_skip, const int *joint,
+                               const avm_gpu_mv_cost *cost,
                                avm_gpu_queue_result *results) {
   char err[AVM_GPU_CUDA_ERR_LEN];
   queue_stat_init();
@@ -798,6 +799,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   typedef struct {
     int bw, bh, ref_stride, steps, count, src_step;
     int nstep[32], radius[32];
+    int sad_skip, pad[3];
     avm_gpu_mv_cost cost;
     unsigned int seq;
   } qp_t;
@@ -810,6 +812,7 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   p.steps = steps;
   p.count = n;
   p.src_step = src_step;
+  p.sad_skip = sad_skip ? 1 : 0;
   for (int i = 0; i < steps; i++) {
     p.nstep[i] = nstep[i];
     p.radius[i] = radius[i];
@@ -884,12 +887,14 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               int bh, const uint16_t *ref_span, int ref_stride,
                               const int *searches, int n, const int *sites,
                               int steps, const int *nstep, const int *radius,
-                              const int *joint, const avm_gpu_mv_cost *cost,
+                              int sad_skip, const int *joint,
+                              const avm_gpu_mv_cost *cost,
                               avm_gpu_queue_result *results) {
   pthread_mutex_lock(&g_q_lock);
   const int rc = search_queue_locked(src_blocks, src_step, bw, bh, ref_span,
                                      ref_stride, searches, n, sites, steps,
-                                     nstep, radius, joint, cost, results);
+                                     nstep, radius, sad_skip, joint, cost,
+                                     results);
   pthread_mutex_unlock(&g_q_lock);
   return rc;
 }

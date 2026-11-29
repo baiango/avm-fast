@@ -99,6 +99,7 @@ typedef struct {
   int bw, bh, ref_stride, steps, count;
   int src_step;
   int nstep[32], radius[32];
+  int sad_skip, pad[3];
   avm_gpu_mv_cost cost;
   unsigned int seq;
 } diamond_params;
@@ -110,18 +111,28 @@ typedef struct {
 
 /* The CPU mirror: step for step the kernel's loop, in plane coordinates with a
  * box window. */
+/* The encoder's SAD and its downsampled form (avm_highbd_sad_skip_WxH_c:
+ * even source rows only, sum doubled). */
+static unsigned int block_sad(const uint16_t *src_block, const uint16_t *ref,
+                              int ref_stride, int sad_skip) {
+  unsigned int s = 0;
+  for (int y = 0; y < BH; y += sad_skip ? 2 : 1)
+    for (int x = 0; x < BW; x++) {
+      const int d =
+          (int)src_block[y * BW + x] - (int)ref[(size_t)y * ref_stride + x];
+      s += (unsigned int)(d < 0 ? -d : d);
+    }
+  return sad_skip ? 2 * s : s;
+}
+
 static void cpu_ladder(const uint16_t *src_block, const uint16_t *ref,
                        int ref_stride, const int *sites, int steps,
                        const int *nstep, const int *radius, int row, int col,
                        int limit_rows, int limit_cols, int mv_r0, int mv_c0,
-                       ladder_result *out) {
-  unsigned int best = 0;
-  for (int y = 0; y < BH; y++)
-    for (int x = 0; x < BW; x++) {
-      const int d = (int)src_block[y * BW + x] -
-                    (int)ref[(size_t)(row + y) * ref_stride + col + x];
-      best += (unsigned int)(d < 0 ? -d : d);
-    }
+                       int sad_skip, ladder_result *out) {
+  unsigned int best =
+      block_sad(src_block, ref + (size_t)row * ref_stride + col, ref_stride,
+                sad_skip);
   int best_total = (int)best + mv_cost((row - mv_r0) << 3, (col - mv_c0) << 3);
   int best_r = row, best_c = col, second_r = row, second_c = col;
   int off_center = 0, num00 = 0;
@@ -133,13 +144,9 @@ static void cpu_ladder(const uint16_t *src_block, const uint16_t *ref,
       const int r = row + sites[step * 8 + idx * 2];
       const int c = col + sites[step * 8 + idx * 2 + 1];
       if (r < 0 || c < 0 || r >= limit_rows || c >= limit_cols) continue;
-      unsigned int sad = 0;
-      for (int y = 0; y < BH; y++)
-        for (int x = 0; x < BW; x++) {
-          const int d = (int)src_block[y * BW + x] -
-                        (int)ref[(size_t)(r + y) * ref_stride + c + x];
-          sad += (unsigned int)(d < 0 ? -d : d);
-        }
+      const unsigned int sad =
+          block_sad(src_block, ref + (size_t)r * ref_stride + c, ref_stride,
+                    sad_skip);
       if (sad >= (unsigned int)best_total) continue;
       const unsigned int total =
           sad + (unsigned int)mv_cost((r - mv_r0) << 3, (c - mv_c0) << 3);
@@ -282,17 +289,19 @@ int main(void) {
                            err);
   avm_gpu_cuda_buf_reserve(ctx, &blk_d, sizeof(int) * 6 * MAX_N, err);
 
-  /* CPU reference once, for parity and its cost. */
-  double t_cpu = now_ms();
-  for (int i = 0; i < MAX_N; i++) {
-    cpu_ladder(src + (size_t)i * BW * BH, ref, PLANE_W, sites, STEPS, nstep,
-               radius, start_r, start_c, limit_rows, limit_cols, start_r,
-               start_c, &cpu[i]);
-  }
-  t_cpu = now_ms() - t_cpu;
+  /* CPU reference, recomputed per SAD variant (it is also the timing base). */
+  double t_cpu = 0.0;
 
   unsigned int seq = 0;
   int failed = 0;
+  for (int skip = 0; skip < 2 && !failed; skip++) {
+  if (skip) printf("\n-- downsampled SAD (ms_params->sdf == sdsf)\n");
+  t_cpu = now_ms();
+  for (int i = 0; i < MAX_N; i++)
+    cpu_ladder(src + (size_t)i * BW * BH, ref, PLANE_W, sites, STEPS, nstep,
+               radius, start_r, start_c, limit_rows, limit_cols, start_r,
+               start_c, skip, &cpu[i]);
+  t_cpu = now_ms() - t_cpu;
   for (size_t t = 0; t < sizeof(kSizes) / sizeof(kSizes[0]); t++) {
     const int n = kSizes[t];
     avm_gpu_cuda_upload(ctx, src, sizeof(uint16_t) * BW * BH * n, &src_d, err);
@@ -309,6 +318,7 @@ int main(void) {
       p.nstep[i] = nstep[i];
       p.radius[i] = radius[i];
     }
+    p.sad_skip = skip;
     p.cost.type = 1; /* entropy */
     p.cost.sadperbit = COST_SADPERBIT;
     p.cost.lsb = 0;
@@ -373,6 +383,7 @@ int main(void) {
       failed = 1;
       break;
     }
+  }
   }
 
   printf("\nqueue: %d searches priced in one dispatch, reference resident, "

@@ -1869,6 +1869,7 @@ typedef struct gpu_queue_geom {
   int low_rows, low_cols;     /* pos-relative window origin */
   const uint16_t *span;
   const int *joint; /* shell-cost table, AVM_GPU_MV_JOINT_LEN ints */
+  int sad_skip;     /* the encoder's downsampled SAD (ms_params->sdf == sdsf) */
   avm_gpu_mv_cost cost;
 } gpu_queue_geom;
 
@@ -1913,6 +1914,9 @@ static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
       !mp->mv_costs) {
     GEOM_FAIL(1);
   }
+  /* Compound candidates price a masked / averaged SAD, not sdf. */
+  if (ms_params->ms_buffers.mask || ms_params->ms_buffers.second_pred)
+    GEOM_FAIL(1);
   const int bw = block_size_wide[ms_params->bsize];
   const int bh = block_size_high[ms_params->bsize];
   if (bw <= 0 || bh <= 0) return 0;
@@ -1928,6 +1932,9 @@ static int gpu_queue_geometry(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
   }
   const MvCosts *const mvc = mp->mv_costs;
   const MvSubpelPrecision pb = mp->pb_mv_precision;
+  /* The encoder may price blocks with the downsampled SAD; the queue has to
+   * use the same one or its totals differ. */
+  g->sad_skip = (ms_params->vfp && ms_params->sdf == ms_params->vfp->sdsf);
   g->cost.sadperbit = mvc->sadperbit;
   g->cost.lsb = MV_PRECISION_ONE_EIGHTH_PEL - pb;
   MV ref8 = { GET_MV_SUBPEL(mp->full_ref_mv.row),
@@ -2003,13 +2010,10 @@ static unsigned int gpu_sad_ladder(const uint16_t *src_dense, const uint16_t *re
                                    int *out_sc, int *out_num00,
                                    int *out_improved) {
   const struct buf_2d *const src = ms_params->ms_buffers.src;
-  unsigned int best = 0;
-  for (int y = 0; y < bh; y++)
-    for (int x = 0; x < bw; x++) {
-      const int d = (int)src_dense[y * bw + x] -
-                    (int)ref[(size_t)(start_r + y) * ref_stride + start_c + x];
-      best += (unsigned int)(d < 0 ? -d : d);
-    }
+  (void)bh;
+  const avm_sad_fn_t sdf = ms_params->sdf;
+  unsigned int best = sdf(src_dense, bw, ref + (size_t)start_r * ref_stride +
+                                                start_c, ref_stride);
   int row = start_r, col = start_c;
   int best_r = row, best_c = col, second_r = row, second_c = col;
   FULLPEL_MV mv = { (MV_COMP_DATA_TYPE)(row - mv_r0),
@@ -2032,13 +2036,8 @@ static unsigned int gpu_sad_ladder(const uint16_t *src_dense, const uint16_t *re
           c - mv_c0 > ms_params->mv_limits.col_max)
         continue;
       if (r >= limit_rows || c >= limit_cols) continue;
-      unsigned int sad = 0;
-      for (int y = 0; y < bh; y++)
-        for (int x = 0; x < bw; x++) {
-          const int d = (int)src_dense[y * bw + x] -
-                        (int)ref[(size_t)(r + y) * ref_stride + c + x];
-          sad += (unsigned int)(d < 0 ? -d : d);
-        }
+      const unsigned int sad =
+          sdf(src_dense, bw, ref + (size_t)r * ref_stride + c, ref_stride);
       if (sad >= (unsigned int)best_total) continue;
       const FULLPEL_MV this_mv = { (MV_COMP_DATA_TYPE)(r - mv_r0),
                                    (MV_COMP_DATA_TYPE)(c - mv_c0) };
@@ -2251,7 +2250,8 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         if (avm_gpu_hook_search_queue(dense, 0, bw, bh, g.span, ref_stride,
                                       searches, 1, sites, steps,
                                       cfg->searches_per_step, cfg->radius,
-                                      g.joint, &g.cost, &res) != 0) {
+                                      g.sad_skip, g.joint, &g.cost,
+                                      &res) != 0) {
           /* The queue declined: the CPU mirror of the same search, so the
            * trajectory is the device's either way. */
           res.total = gpu_sad_ladder(

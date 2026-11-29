@@ -112,7 +112,8 @@ typedef struct avm_gpu_queue_result {
  * positions relative to it; searches holds (row, col, limit_rows, limit_cols)
  * per search; nstep / radius are cfg->searches_per_step[] and cfg->radius[];
  * joint is the shell-cost table (AVM_GPU_MV_JOINT_LEN ints) for the entropy
- * cost type, NULL otherwise.
+ * cost type, NULL otherwise; sad_skip selects the encoder's downsampled SAD
+ * (ms_params->sdf == sdsf): even source rows only, sum doubled.
  * Returns 0 when every search was priced, -1 when the caller must price them
  * itself (the CPU mirror is exact, so both are acceptable).
  */
@@ -120,7 +121,8 @@ int avm_gpu_hook_search_queue(const uint16_t *src_blocks, int src_step, int bw,
                               int bh, const uint16_t *ref_span, int ref_stride,
                               const int *searches, int n, const int *sites,
                               int steps, const int *nstep, const int *radius,
-                              const int *joint, const avm_gpu_mv_cost *cost,
+                              int sad_skip, const int *joint,
+                              const avm_gpu_mv_cost *cost,
                               avm_gpu_queue_result *results);
 
 int avm_gpu_hook_search(const uint16_t *src, int src_stride, const uint16_t *ref,

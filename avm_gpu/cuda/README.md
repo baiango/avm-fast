@@ -472,10 +472,14 @@ Three things are now measured rather than argued:
    (257,553 dispatches for 257,553 searches). The dispatch round trip is
    48.6 us against ~2 us of CPU work per search, which is the whole 1.9x
    slowdown; the kernel itself is 36 ns/search at width 1024.
-2. **The stream still differs slightly** (17.688 vs 17.712 kbps): the queue
-   prices a plain SAD, while the encoder's own search uses `ms_params->sdf`,
-   which is the *downsampled* SAD for large blocks. Replicating `sdf` is the
-   next correctness item.
+2. **The stream still differs slightly** (17.688 vs 17.712 kbps) and the cause
+   is still open. `ms_params->sdf` (the `avm_highbd_sad_skip_WxH` downsampled
+   SAD: even source rows, sum doubled) is now replicated - the gate runs both
+   SAD variants and passes at every queue size - and compound candidates
+   (`mask` / `second_pred`, which price a masked or averaged SAD) are declined,
+   but neither moved the 10-frame md5. Remaining suspects are the per-site
+   `av2_is_fullmv_in_range()` precision test and the `get_mvpred_compound_sad()`
+   centre price.
 3. **is_intra_mode is not the blocker** on this clip: with a frame that allows
    intrabc the inter searches carry it, and they are exactly the ones the span
    fix let through; the intrabc searches themselves (dv costs, `av2_is_dv_valid`

@@ -176,6 +176,9 @@ typedef struct avm_gpu_cuda_diamond_params {
                  * every search prices the same block */
   int nstep[32]; /* candidates per step, as cfg->searches_per_step[] */
   int radius[32]; /* cfg->radius[], for the num00 skip rule */
+  int sad_skip; /* 1 = the encoder's downsampled SAD (ms_params->sdf == sdsf):
+                 * even rows only, sum doubled */
+  int pad[3];
   avm_gpu_mv_cost cost;
   unsigned int seq;
 } avm_gpu_cuda_diamond_params;
@@ -215,19 +218,24 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     int row = b[0];
     int col = b[1];
 
-    /* SAD of one site, reduced across the warp. */
+    /* SAD of one site, reduced across the warp. With sad_skip this is the
+     * encoder's downsampled SAD: even source rows only, doubling the sum. */
 #define SITE_SAD(rr, cc, out)                                                  \
   do {                                                                         \
     unsigned int local = 0;                                                    \
     const unsigned short *bb = ref + (size_t)(rr) * p.ref_stride + (cc);       \
+    const int row_step = p.sad_skip ? 2 : 1;                                   \
     for (int i = lane; i < samples; i += 32) {                                 \
+      if (p.sad_skip && ((i / p.bw) & 1)) continue;                            \
       const int d = (int)src_block[i] - (int)bb[(i / p.bw) * p.ref_stride +     \
                                                (i % p.bw)];                    \
       local += (unsigned int)(d < 0 ? -d : d);                                 \
     }                                                                          \
+    (void)row_step;                                                            \
     for (int off = 16; off > 0; off >>= 1)                                     \
       local += __shfl_down_sync(0xffffffffu, local, off);                      \
     out = __shfl_sync(0xffffffffu, local, 0);                                  \
+    if (p.sad_skip) out *= 2u;                                                 \
   } while (0)
 
     /* mvsad_err_cost() at a position. */

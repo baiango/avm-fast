@@ -52,6 +52,24 @@ RD loop would evaluate candidates without pruning *and* keep the original
 comparison order, so the stream stays identical, but the work doubles or worse
 for the nodes pruning would have skipped.
 
+## Measured: widening the span margin makes it slower, not better
+
+`gpu_queue_geometry()` anchored its span 256 rows / 32 columns above the block,
+which declined 122 of 125 blocks at the only multi-reference site. Widening the
+column margin to the frame border (288) prices them - and is a loss:
+
+```
+10 frames, cpu-used 8, DEFER_SB on
+margin 32   (122/125 declined)   24.8-28.8 s   73.5k dispatches   ~62 us  0 answers used
+margin 288  (0 declined)         36.5 s       106,744 dispatches  145 us  0 answers used
+```
+
+Every search the wider window converts from the CPU mirror (~2 us) into a GPU
+dispatch (~145 us with the larger span) costs time, and `answers used` stays 0
+because the compound step runs `av2_refining_search_8p_c()`, which never enters
+`diamond_search_sad()`. So the declines were protecting the encode, and the
+margin stays at 32.
+
 ## Design
 
 1. **Flag** `AV2_GPU_QUEUE_DEFER_SB=1`, default off. The default path must stay

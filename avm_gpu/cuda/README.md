@@ -777,7 +777,6 @@ cpu-used 8, pristine 18.65-18.72 s:
 | unset | the CPU search, as M1 | 18.65-18.72 s |
 | `AV2_GPU_QUEUE=1` | the queue, no memo | ~35.6 s, ~253 k dispatches |
 | `+ AV2_GPU_QUEUE_MEMO=1` | the exact memo (71% hits) | 24.0 s, 73,486 dispatches |
-| `+ AV2_GPU_QUEUE_TPL=1` | a TPL block's 7 searches per dispatch | 24.1 s, dispatch-neutral |
 | `+ AV2_GPU_QUEUE_DEFER=1` | `pre[0]/pre[1]` in one dispatch (1.7% of searches) | 24.8 s |
 | `+ AV2_GPU_QUEUE_DEFER_SB=1` | two-plane prefetch at the compound site | 24.8 s, 0 answers used |
 
@@ -789,5 +788,7 @@ prints the dispatch, upload, host-split and prefill counters at exit.
 `AV2_GPU_QUEUE_PROF=1` splits a priced search's host time (geometry, dense copy,
 memo key, lookup, hook) and, on a run with the queue off, times the CPU search it
 replaces. `AV2_GPU_QUEUE_BATCH_STATS=1` counts full-pel searches per superblock,
-`AV2_GPU_QUEUE_DEBUG=1` counts geometry declines by reason. The prefetches
-(`DEFER_SB`, `TPL`) are exact and measured inert; DEFER.md has each measurement.
+`AV2_GPU_QUEUE_DEBUG=1` counts geometry declines by reason. The prefetch
+(`DEFER_SB`) is exact and measured inert, and so was the TPL block batch, which
+has since been deleted; DEFER.md has each measurement. The queue's encoder side
+lives in `queue_enc.c`, so `av2/encoder/mcomp.c` carries its call site only.

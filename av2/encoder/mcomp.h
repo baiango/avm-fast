@@ -337,8 +337,8 @@ int av2_refining_search_8p_c_low_precision(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const FULLPEL_MV start_mv,
     FULLPEL_MV *best_mv, int fast_mv_refinement);
 
-/* AV2_GPU_QUEUE=1 (mcomp.c): the search queue lives inside
- * diamond_search_sad(); nothing else needs to know about it. */
+/* AV2_GPU_QUEUE=1 (avm_gpu/cuda/queue_enc.c): the search queue prices
+ * diamond_search_sad()'s trajectory; mcomp.c only calls into it. */
 
 /* AV2_GPU_QUEUE_DEFER_SB=1: price one block's full-pel search for both
  * materialised reference planes in one queue call and leave both answers in the
@@ -346,16 +346,6 @@ int av2_refining_search_8p_c_low_precision(
  * switch, the queue or the memo is off, or the geometry declines). */
 int avm_gpu_queue_prefetch_refs(const void *ms_params, FULLPEL_MV start_mv,
                                 const struct buf_2d *const pre[2]);
-
-/* AV2_GPU_QUEUE_TPL=1: price a temporal-propagation block's independent
- * full-pel searches - one ms_params each, its own reference plane and start mv -
- * in a single queue call and leave the answers in the exact memo. Returns the
- * number of answers stored (0 when the switch, the queue or the memo is off, or
- * any search declines). */
-int avm_gpu_queue_prefetch_block(const void *const *ms_params,
-                                 const struct buf_2d *const *ref,
-                                 const FULLPEL_MV *start,
-                                 const int *search_step, int n);
 
 int av2_full_pixel_search(const FULLPEL_MV start_mv,
                           const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,

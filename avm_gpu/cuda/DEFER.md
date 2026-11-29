@@ -203,7 +203,8 @@ So TPL batches without speculation; the first pass cannot - its block's searches
 are predicated on `best_ref_mv`, the golden and the alt frame, and the clip never
 forms more than 3 in one block.
 
-**What was built** (`AV2_GPU_QUEUE_TPL=1`, default off). `mode_estimation()` is
+**What was built** (`AV2_GPU_QUEUE_TPL=1`, default off; since removed - see
+below). `mode_estimation()` was
 split into a gather phase (every reference's centre mvs, pruning and refmv
 count, stored) and its search phase, which is unchanged; between them
 `tpl_queue_block()` builds each search's exact `FULLPEL_MOTION_SEARCH_PARAMS`
@@ -236,6 +237,12 @@ a single-search dispatch. A dispatch at this span size is fixed cost, so a 5%
 cut in dispatches cannot pay for the batch that achieves it. What is left is the
 first pass (42,388 dispatches, 2.86 searches per block) and the RD loop, and
 neither offers 4 independent searches per block.
+
+**Removed.** Since it bought no time, the batch was deleted: `tpl_queue_block()`,
+`fullpel_setup()`, the gather phase and `avm_gpu_queue_prefetch_block()` are
+gone and `tpl_model.c` is again upstream's. The queue itself (this file's other
+sections) lives in `queue_enc.c` now; removing the TPL split of
+`mode_estimation()` was most of the port's patch on that upstream file.
 
 ## Closed: the field / dual-basin search (measured, then reverted)
 

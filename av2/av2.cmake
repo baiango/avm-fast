@@ -315,6 +315,8 @@ list(
   "${AVM_ROOT}/third_party/vector/vector.h"
   "${AVM_ROOT}/av2/encoder/dwt.c"
   "${AVM_ROOT}/av2/encoder/dwt.h"
+  "${AVM_ROOT}/avm_gpu/cuda/queue_enc.c"
+  "${AVM_ROOT}/avm_gpu/cuda/queue_enc.h"
   "${AVM_ROOT}/common/md5_utils.c"
   "${AVM_ROOT}/common/md5_utils.h"
   "${AVM_ROOT}/common/rawenc.c"

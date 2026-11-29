@@ -33,6 +33,7 @@ if(AV2_ENABLE_CUDA)
       "${CMAKE_CURRENT_SOURCE_DIR}/av2/common/restoration.c"
       "${CMAKE_CURRENT_SOURCE_DIR}/av2/encoder/mcomp.c"
       "${CMAKE_CURRENT_SOURCE_DIR}/av2/encoder/reconinter_enc.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/avm_gpu/cuda/queue_enc.c"
       "${CMAKE_CURRENT_SOURCE_DIR}/av2/encoder/hybrid_fwd_txfm.c")
   set_source_files_properties(${AVM_GPU_HOOK_SOURCES}
                               PROPERTIES COMPILE_DEFINITIONS AVM_GPU_HOOKS=1)

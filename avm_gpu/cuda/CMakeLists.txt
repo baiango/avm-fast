@@ -32,7 +32,7 @@ set(AVM_GPU_CUDA_ARCH
     CACHE STRING "Virtual architecture the kernels are compiled for (PTX)")
 
 set(AVM_GPU_CUDA_PTX_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp motion_field field)
+set(AVM_GPU_KERNEL_NAMES sad variance cdef deblock ccso intra inter blend itxfm txfm pcwiener pcwcls warp)
 set(AVM_GPU_CUDA_PTX_ALL "")
 foreach(name ${AVM_GPU_KERNEL_NAMES})
   set(ptx "${AVM_GPU_CUDA_PTX_DIR}/${name}.ptx")
@@ -66,7 +66,6 @@ add_library(
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_pcwiener.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/cuda_warp.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_sad.c"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/hook_field.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_var.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_intra.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/hook_ccso.c"
@@ -92,8 +91,7 @@ target_compile_definitions(
           AVM_GPU_CUDA_TXFM_PTX_PATH="${AVM_GPU_CUDA_txfm_PTX}"
           AVM_GPU_CUDA_PCWIENER_PTX_PATH="${AVM_GPU_CUDA_pcwiener_PTX}"
           AVM_GPU_CUDA_PCWCLS_PTX_PATH="${AVM_GPU_CUDA_pcwcls_PTX}"
-          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}"
-          AVM_GPU_CUDA_FIELD_PTX_PATH="${AVM_GPU_CUDA_field_PTX}")
+          AVM_GPU_CUDA_WARP_PTX_PATH="${AVM_GPU_CUDA_warp_PTX}")
 target_link_libraries(avm_gpu_cuda PUBLIC "${AVM_GPU_CUDA_LIBRARY}")
 add_dependencies(avm_gpu_cuda avm_gpu_cuda_kernels)
 
@@ -144,19 +142,6 @@ if(ENABLE_TESTS)
     PRIVATE AVM_GPU_CUDA_SAD_PTX_PATH="${AVM_GPU_CUDA_sad_PTX}")
   add_test(NAME avm_gpu_cuda_diamond_test COMMAND avm_gpu_cuda_diamond_test)
   set_tests_properties(avm_gpu_cuda_diamond_test PROPERTIES
-                       SKIP_RETURN_CODE 77)
-
-  # M2 measurement: a whole frame's integer-pel motion field in one dispatch
-  # (or one per 128x128 superblock), timed against the CPU's own SAD loop.
-  add_executable(avm_gpu_cuda_motion_field_test
-                 "${CMAKE_CURRENT_SOURCE_DIR}/test/cuda_motion_field_test.c")
-  target_link_libraries(avm_gpu_cuda_motion_field_test PRIVATE avm_gpu_cuda avm)
-  target_compile_definitions(
-    avm_gpu_cuda_motion_field_test
-    PRIVATE AVM_GPU_CUDA_MF_PTX_PATH="${AVM_GPU_CUDA_motion_field_PTX}")
-  add_test(NAME avm_gpu_cuda_motion_field_test
-           COMMAND avm_gpu_cuda_motion_field_test)
-  set_tests_properties(avm_gpu_cuda_motion_field_test PROPERTIES
                        SKIP_RETURN_CODE 77)
 
   add_executable(avm_gpu_cuda_var_test

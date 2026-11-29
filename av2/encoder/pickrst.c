@@ -140,8 +140,9 @@ static int g_lr2_plane = 0;  // AVM_PLANE_Y by default.
 // and a single per-step timer would have its start overwritten.
 #define LR2_MAX_DEPTH 64
 static int lr2_step_stack[LR2_MAX_DEPTH];
-static int64_t lr2_begin_us_stack[LR2_MAX_DEPTH];
+static struct avm_usec_timer lr2_timer_stack[LR2_MAX_DEPTH];
 static int lr2_depth = 0;
+static int64_t lr2_unbalanced = 0;  // sanity: enter/exit bookkeeping errors.
 
 static void lr2_set_plane(int plane) {
   if (g_lr2_on > 0) g_lr2_plane = plane;
@@ -165,6 +166,9 @@ static void lr2_report(void) {
     fprintf(stderr, "lr_prof2: %-41s %9lld %10.1f %7.1f%% %11.1f\n",
             lr2_name[i], (long long)g_lr2_calls[i], ms, share, per_call);
   }
+  fprintf(stderr, "lr_prof2: depth_at_report %d, skipped_enter %lld, "
+                  "skipped_exit %lld\n",
+          lr2_depth, (long long)lr2_skip_enter, (long long)lr2_skip_exit);
   fprintf(stderr, "lr_prof2: per-plane totals (ms): %-41s %8s %8s %8s\n",
           "step", "Y", "U", "V");
   for (int i = 0; i < LR2_STEPS; ++i) {
@@ -191,6 +195,7 @@ static int64_t lr2_now_us(void) {
 
 #define LR2_ENTER(step) \
   do { \
+    if (g_lr2_on > 0 && lr2_depth >= LR2_MAX_DEPTH) lr2_skip_enter++; \
     if (g_lr2_on > 0 && lr2_depth < LR2_MAX_DEPTH) { \
       lr2_step_stack[lr2_depth] = (step); \
       lr2_begin_us_stack[lr2_depth] = lr2_now_us(); \
@@ -208,6 +213,8 @@ static int64_t lr2_now_us(void) {
       g_lr2_calls[step]++; \
       if (g_lr2_plane >= 0 && g_lr2_plane < LR2_NPLANES) \
         g_lr2_plane_us[step][g_lr2_plane] += lr2_elapsed; \
+    } else if (g_lr2_on > 0) { \
+      lr2_skip_exit++; \
     } \
   } while (0)
 

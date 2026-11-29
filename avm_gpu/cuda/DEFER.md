@@ -237,48 +237,34 @@ cut in dispatches cannot pay for the batch that achieves it. What is left is the
 first pass (42,388 dispatches, 2.86 searches per block) and the RD loop, and
 neither offers 4 independent searches per block.
 
-## M2 as redefined: a search the GPU can reproduce, with a quality gate
+## Closed: the field / dual-basin search (measured, then reverted)
 
-Criterion changed (user): the GPU no longer has to match the original CPU search.
-It has to match a MODIFIED CPU search bit-for-bit, and that search's rate may not
-be more than 10% worse than pristine. All numbers below are 640x360, 10 frames,
-cpu-used 8, QP 27/32/37 for the quality column; pristine is 18.0-18.7 s,
-md5 92d2683b, search cost 1.56 s.
+Under a redefined criterion - the GPU matches a MODIFIED CPU search bit-for-bit,
+rate within 10% of pristine - a batchable full-pel search was built and measured
+end to end (640x360, 10 frames, cpu-used 8; pristine 18.0-18.7 s, md5 92d2683b,
+search 1.56 s):
 
-| design | flag | quality | search cost | verdict |
-|---|---|---|---|---|
-| batched field only, raw SAD | FIELD_SEARCH | +16.7% | 0.72 s field | fails gate |
-| field candidates + start, by cost | + K sweep | +14.9% (K 8/16/32 identical) | 0.72 s | fails gate |
-| field as diamond start, full ladder | FIELD_STEPS=0 | +13.6% | 0.72 + 0.9 s | fails gate |
-| dual basin (baseline tail always) | FIELD_SEARCH | +7.8% | 1.50 + 0.72 s | passes |
-| dual basin, margin 20% | 09f10fe419 | -0.44% | 1.50 + 0.73 s | passes |
-| batched dual tails (md5-identical) | FIELD_BATCH | -0.44% | 1.59 + 0.73 s | passes, tails -12% |
-| GPU field fill, exact | 94b174b528 | -0.44% | 0.66 s GPU (parity) | exact, not faster |
-| row-above predictor, full tails | dbd591e886 | **-1.98%** | 1.82 + 0.78 s | passes, batch 8.0 |
-| field only, row predictor (no tails) | FIELD_ONLY | +15.9% | 0.98 s + 0.73 fallback | fails gate |
-| row predictor, 2-rung tails | FIELD_STEPS=2 | +13.2% | 1.46 + 0.87 s | fails gate |
-| row predictor, 3-rung tails | FIELD_STEPS=3 | +16.0% | 1.60 + 0.85 s | fails gate |
+| design | BD-rate | search cost | verdict |
+|---|---|---|---|
+| field only, raw SAD | +16.7% | 0.72 s | worse |
+| field candidates + start | +14.9% | 0.72 s | worse |
+| field as diamond start | +13.6% | 1.62 s | worse |
+| dual basin | +7.8% | 2.22 s | dominated (slower) |
+| dual basin, margin 20% | -0.44% | 2.23 s | dominated (slower) |
+| batched dual tails (md5-identical, -12%) | -0.44% | 2.32 s | dominated |
+| row-above predictor, full tails | -1.98% | 2.60 s | dominated |
+| field only, no tails | +15.9% | 1.71 s | worse |
 
-What the measurements establish:
+and across presets: 8 -> -1.98% (slower), 4 -> +4.4% (slower), 2 -> +1.3%
+(mixed). Under the rule that a variant which is worse in rate AND not faster is
+a regression, none of these is shippable, so the whole experiment - the field,
+the dual basin, the batched tails, the row predictor, the GPU field fill and its
+plane cache - was reverted. The measurements above are kept as the record of
+what was tried and why it does not work; the exactness work it proved (GPU field
+bit-identical to a CPU reference, 0/80,655 and 0/79,486 entries) still holds as
+evidence that the seam can be reproduced, but it ships nothing.
 
-- The tails (predictor-relative ladder) carry ~18 BD-rate points: no field
-  candidate set replaces them, and shortening them to 2-3 rungs costs ~15
-  points. They are RD-dependent by construction, so they cannot be batched
-  ahead of RD (17 candidates would be run to serve ~2.3).
-- The row-above predictor is the one batching structure the dependency graph
-  allows (mean batch 8.0 default, 16.4 at the QPs) and it IMPROVES rate
-  (-1.98% vs -0.44%), but the searches still arrive one at a time, so nothing
-  is dispatched together yet.
-- The GPU field is bit-exact with its CPU reference (80,655 entries, 0
-  mismatches, identical md5 at four settings) but at parity in time (660-740 ms
-  vs 637 ms), and four kernel strategies were measured and rejected: warp per
-  block, one thread per candidate, 16-bit vectorised loads (misaligned by
-  candidate parity), shared-memory tiling (populated by 4x4/4x8 grids whose
-  halo makes the tile useless: 1.26x traffic reduction overall).
-
-So the only quality-qualified design costs 2.60 s of search against pristine's
-1.56 s, and even with a free field it is 1.82 s. Being both faster than pristine
-and inside the gate needs the design that drops the baseline tail (field-seeded
-single tail: +13.6% BD-rate, 1.0-1.3 s with the GPU field) to gain ~3 rate points,
-i.e. a stronger field (finer level-1 grid, or cost-ranked candidates spanning
-more of the window), paid for in field time.
+The two structural facts behind the table: the RD-dependent tails carry ~18
+BD-rate points and cannot be batched ahead of RD (17 candidates to serve ~2.3),
+and the whole search is at most 7.7% of the encode (README, "Where the encode
+time actually goes").

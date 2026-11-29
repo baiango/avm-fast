@@ -701,49 +701,38 @@ consumes - av2_rd_pick_inter_mode_sb() and the partition loop, not this seam.
 
 ## M2: complete
 
-M2 is complete as a correctness and integration milestone. What it delivers:
+M2 is complete as an exactness and integration milestone:
 
 - the full-pel search priced on the GPU with a kernel that replicates
   `diamond_search_sad()` step for step (site ladder, window, strict-<, RD term,
   downsampled SAD, second-best/num00/improved), the byte-identical stream
-  `92d2683b` whenever the original trajectory is kept, and an exact CPU mirror
-  (`AV2_GPU_QUEUE_CPU=1`) that must agree bit for bit;
+  `92d2683b`, and an exact CPU mirror (`AV2_GPU_QUEUE_CPU=1`) that must agree bit
+  for bit;
 - an exact memo (71% of repeat lookups answered without a dispatch), 16-slot
-  reference residency, per-search planes, plane residency for the field (89-93%
-  fewer transfer bytes), and a check mode that reports 0 mismatches over 115,826
-  searches with `priced > 0`;
-- a full-pel search the GPU can reproduce as a batch: field + dual-basin tails,
-  GPU field bit-identical to its CPU reference (0/80,655 and 0/79,486 entries),
-  GPU field fill 1.06-1.22x the CPU at 640x360 and 1.55-1.98x at 1080p;
-- quality inside the -10% gate: BD-rate -1.98% vs pristine at 640x360,
-  cpu-used 8 (row-above predictor), and decision-identical streams at 1080p.
+  reference residency, per-search planes, and a check mode reporting 0
+  mismatches over 115,826 searches with `priced > 0`;
+- measured bounds for what the seam can and cannot do (the dispatch floor, the
+  batch ceiling, the RD dependency of the tails).
 
-What M2 does not deliver, and why (measured, see the sections above): the
-encode time. The search is at most 7.7% of the encode, so batching it removed
-3.4 s of dispatch wait and changed the encode by nothing; the RD-dependent
-tails cannot be batched ahead of RD and cannot be shortened without losing
-~15 BD-rate points.
+It does not deliver encode time, and the reason is measured: the search is at
+most 7.7% of the encode (below), so batching it removed 3.4 s of dispatch wait
+that only existed because of how it called the GPU, and changed the encode by
+nothing.
 
-### M2 across presets, and why the field search is not shippable
+### Closed: the field / dual-basin search
 
-The field search was measured at three presets (10 frames for 8, 6 frames for
-2/4, QP 27/32/37; pristine vs `AV2_GPU_FIELD_SEARCH=1 AV2_GPU_FIELD_ROWB=1`):
+A batchable replacement search was built, measured at presets 8, 4 and 2, and
+reverted outright (DEFER.md, "Closed: the field / dual-basin search"):
 
-| preset | served | BD-rate | encode time | verdict |
-|---|---|---|---|---|
-| 8 | 64.1% | -1.98% (better) | +0.2 s (slower) | quality gain, small time cost - not a speedup |
-| 4 | 48.8% | +4.4% (worse) | +0 to +2 s (slower) | **regression** |
-| 2 | 79.6% | +1.3% (worse) | mixed (+23 s qp27, -8 s qp37) | **regression** |
+| preset | BD-rate | encode time | verdict |
+|---|---|---|---|
+| 8 | -1.98% | +0.2 s | slower for a small rate gain |
+| 4 | +4.4% | +0-2 s | **regression** |
+| 2 | +1.3% | mixed | **regression** |
 
-The 10% BD-rate figure is a tolerance for trading quality for speed, not an
-acceptance criterion: a variant that is worse in rate AND not faster is strictly
-dominated. By that rule the field search is a regression at presets 4 and 2, and
-at preset 8 it buys 2 rate points for a small time cost - it is not a speedup
-anywhere, and it is off by default. The same rule applies to M3.
-
-What survives M2 regardless, because it is exactness work rather than a
-quality/time trade: the queue, the memo, residency, the check modes and the
-GPU field that is bit-identical to its CPU reference.
+The 10% BD-rate band is a tolerance for trading quality for speed, not an
+acceptance criterion: worse rate and not faster is strictly dominated. No
+variant of that experiment qualifies, so none of it remains in the tree.
 
 ## M3: loop restoration
 

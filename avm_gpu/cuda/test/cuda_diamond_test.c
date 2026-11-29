@@ -201,6 +201,7 @@ int main(void) {
 
   uint16_t *ref = malloc(sizeof(uint16_t) * PLANE_W * PLANE_H);
   uint16_t *src = malloc(sizeof(uint16_t) * BW * BH * MAX_N);
+  uint16_t *ref2 = malloc(sizeof(uint16_t) * PLANE_W * PLANE_H);
   if (!ref || !src) return 1;
   /* Motion-like content: the reference is the source shifted, so searches
    * actually move away from their start instead of stopping immediately. */
@@ -249,7 +250,9 @@ int main(void) {
 
   avm_gpu_cuda_buf ref_d = { 0 }, src_d = { 0 }, blk_d = { 0 },
                    sites_d = { 0 }, joint_d = { 0 }, ctr_d = { 0 },
-                   roff_d = { 0 }, rstride_d = { 0 };
+                   roff_d = { 0 }, rstride_d = { 0 },
+                   plane2_d = { 0 }, ptab_d = { 0 }, pidx_d = { 0 },
+                   pstr_d = { 0 };
   if (avm_gpu_cuda_upload(ctx, ref, sizeof(uint16_t) * PLANE_W * PLANE_H,
                           &ref_d, err) != 0 ||
       avm_gpu_cuda_buf_reserve(ctx, &sites_d, sizeof(sites), err) != 0 ||
@@ -279,6 +282,29 @@ int main(void) {
         avm_gpu_cuda_upload(ctx, rstride, sizeof(int) * MAX_N, &rstride_d,
                             err) != 0) {
       fprintf(stderr, "avm_gpu diamond span arrays: %s\n", err);
+      return 1;
+    }
+  }
+  /* Second reference plane with distinct content, a device plane table, a
+   * per-search plane index and per-plane strides. */
+  for (int i = 0; i < PLANE_W * PLANE_H; i++)
+    ref2[i] = (uint16_t)(RAND_MAX_VAL - ref[i]);
+  {
+    static int pidx[MAX_N], pstr[2];
+    for (int i = 0; i < MAX_N; i++) pidx[i] = (i & 1) ? 1 : 0;
+    pstr[0] = pstr[1] = PLANE_W;
+    if (avm_gpu_cuda_upload(ctx, ref2, sizeof(uint16_t) * PLANE_W * PLANE_H,
+                            &plane2_d, err) != 0 ||
+        avm_gpu_cuda_upload(ctx, pidx, sizeof(int) * MAX_N, &pidx_d, err) != 0 ||
+        avm_gpu_cuda_upload(ctx, pstr, sizeof(pstr), &pstr_d, err) != 0) {
+      fprintf(stderr, "avm_gpu diamond planes: %s\n", err);
+      return 1;
+    }
+    unsigned long long ptab[2];
+    ptab[0] = (unsigned long long)ref_d.ptr;
+    ptab[1] = (unsigned long long)plane2_d.ptr;
+    if (avm_gpu_cuda_upload(ctx, ptab, sizeof(ptab), &ptab_d, err) != 0) {
+      fprintf(stderr, "avm_gpu diamond plane table: %s\n", err);
       return 1;
     }
   }
@@ -313,9 +339,9 @@ int main(void) {
   if (skip) printf("\n-- downsampled SAD (ms_params->sdf == sdsf)\n");
   t_cpu = now_ms();
   for (int i = 0; i < MAX_N; i++)
-    cpu_ladder(src + (size_t)i * BW * BH, ref, PLANE_W, sites, STEPS, nstep,
-               radius, start_r, start_c, limit_rows, limit_cols, start_r,
-               start_c, skip, &cpu[i]);
+    cpu_ladder(src + (size_t)i * BW * BH, (i & 1) ? ref2 : ref, PLANE_W,
+                   sites, STEPS, nstep, radius, start_r, start_c, limit_rows,
+                   limit_cols, start_r, start_c, skip, &cpu[i]);
   t_cpu = now_ms() - t_cpu;
   for (size_t t = 0; t < sizeof(kSizes) / sizeof(kSizes[0]); t++) {
     const int n = kSizes[t];
@@ -347,15 +373,16 @@ int main(void) {
                 sites_p = sites_d.ptr, joint_p = joint_d.ptr,
                 out_p = res.dev, ctr_p = ctr_d.ptr,
                 done_p = res.dev + (CUdeviceptr)done_off,
-                ro_p = roff_d.ptr, rs_p = rstride_d.ptr;
+                pt_p = ptab_d.ptr, pi_p = pidx_d.ptr, ps_p = pstr_d.ptr;
     const unsigned threads = 128; /* 4 warps: one warp per search */
     const unsigned grid = ((unsigned)n + 3u) / 4u;
     int reps = 0;
     double t0 = now_ms();
     do {
       p.seq = ++seq;
-      void *args[] = { &src_p, &ref_p, &blk_p, &sites_p, &joint_p, &out_p,
-                       &ro_p,  &rs_p,  &ctr_p, &done_p,  (void *)&p };
+      void *args[] = { &src_p, &ref_p,  &blk_p, &sites_p, &joint_p, &out_p,
+                       &pt_p,  &pi_p,   &ps_p,  &ctr_p,   &done_p,
+                       (void *)&p };
       if (avm_gpu_cuda_launch_2d(ctx, &kernel, grid, 1, threads, 1, args, 0,
                                  err) != 0) {
         fprintf(stderr, "avm_gpu diamond launch: %s\n", err);

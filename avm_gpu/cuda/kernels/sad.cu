@@ -201,7 +201,8 @@ typedef struct avm_gpu_cuda_diamond_params {
  * counts exactly once. */
 extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const unsigned short *src, const unsigned short *ref, const int *blk,
-    const int *sites, const int *joint, int *out, const int *ref_offs,
+    const int *sites, const int *joint, int *out,
+    const unsigned long long *planes, const int *plane_idx,
     const int *ref_strides, unsigned int *ctr, unsigned int *done,
     avm_gpu_cuda_diamond_params p) {
   const int warp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
@@ -219,8 +220,10 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
     const int low_col = b[5];
     int row = b[0];
     int col = b[1];
-    const size_t ref_base = (size_t)ref_offs[warp];
-    const int ref_stride = ref_strides[warp];
+    const int pidx = plane_idx[warp];
+    const unsigned short *const plane =
+        (const unsigned short *)(size_t)planes[pidx];
+    const int ref_stride = ref_strides[pidx];
 
     /* SAD of one site, reduced across the warp. With sad_skip this is the
      * encoder's downsampled SAD: even source rows only, doubling the sum. */
@@ -228,7 +231,7 @@ extern "C" __global__ void avm_gpu_cuda_diamond_multi(
   do {                                                                         \
     unsigned int local = 0;                                                    \
     const unsigned short *bb =                                                 \
-        ref + ref_base + (size_t)(rr) * ref_stride + (cc);                     \
+        plane + (size_t)(rr) * ref_stride + (cc);                              \
     const int row_step = p.sad_skip ? 2 : 1;                                   \
     for (int i = lane; i < samples; i += 32) {                                 \
       if (p.sad_skip && ((i / p.bw) & 1)) continue;                            \

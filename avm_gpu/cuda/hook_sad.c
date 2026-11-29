@@ -776,10 +776,12 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     }
   }
 
+  /* [planes 8][plane strides 4][pad 4][sites][plane_idx 4n][src][searches] */
+  const size_t hdr_bytes = 16u;
   const size_t sites_bytes = sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * 32u;
-  const size_t roff_bytes = sizeof(int) * (size_t)n;
-  const size_t rstr_bytes = sizeof(int) * (size_t)n;
-  const size_t src_off = sites_bytes + roff_bytes + rstr_bytes;
+  const size_t idx_bytes = sizeof(int) * (size_t)n;
+  const size_t sites_off = hdr_bytes;
+  const size_t src_off = sites_off + sites_bytes + idx_bytes;
   const size_t one_block = (size_t)bw * (size_t)bh * 2u;
   const size_t src_bytes = src_step ? one_block * (size_t)n : one_block;
   const size_t srch_off = (src_off + src_bytes + 3u) & ~(size_t)3u;
@@ -787,14 +789,15 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   const size_t arena_bytes = srch_off + srch_bytes;
   unsigned char *stage = avm_gpu_cuda_stage(g_q.ctx, arena_bytes, err);
   if (!stage) return queue_decline(QDECL_STAGE);
-  memcpy(stage, sites, sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps);
   {
-    int *ro = (int *)(stage + sites_bytes);
-    int *rs = (int *)(stage + sites_bytes + roff_bytes);
-    for (int i = 0; i < n; i++) {
-      ro[i] = ref_offs ? ref_offs[i] : 0;
-      rs[i] = ref_offs ? ref_strides[i] : ref_stride;
-    }
+    unsigned long long *pl = (unsigned long long *)stage;
+    int *ps = (int *)(stage + 8);
+    int *pi = (int *)(stage + sites_off + sites_bytes);
+    pl[0] = (unsigned long long)g_q.ref.ptr;
+    ps[0] = ref_stride;
+    for (int i = 0; i < n; i++) pi[i] = 0;
+    memcpy(stage + sites_off, sites,
+           sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps);
   }
   memcpy(stage + src_off, src_blocks, src_bytes);
   memcpy(stage + srch_off, searches, srch_bytes);
@@ -870,13 +873,14 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   }
 
   CUdeviceptr s = g_q.arena.ptr + src_off, r = g_q.ref.ptr,
-              po = g_q.arena.ptr + srch_off, si = g_q.arena.ptr,
-              ro_a = g_q.arena.ptr + sites_bytes,
-              rs_a = g_q.arena.ptr + sites_bytes + roff_bytes,
+              po = g_q.arena.ptr + srch_off,
+              si = g_q.arena.ptr + sites_off, pl_a = g_q.arena.ptr,
+              ps_a = g_q.arena.ptr + 8,
+              pi_a = g_q.arena.ptr + sites_off + sites_bytes,
               jo = g_q.joint.ptr, ou = g_q.res.dev, ct = g_q.ctr.ptr,
               dn = g_q.res.dev + done_off;
-  void *args[] = { &s,  &r,   &po,  &si,   &jo, &ou,
-                   &ro_a, &rs_a, &ct, &dn, (void *)&p };
+  void *args[] = { &s,    &r,    &po, &si,   &jo, &ou,
+                   &pl_a, &pi_a, &ps_a, &ct, &dn, (void *)&p };
   const unsigned threads = 128; /* 4 warps: one warp per search */
   const unsigned grid = ((unsigned)n + 3u) / 4u;
   if (avm_gpu_cuda_launch_2d(g_q.ctx, &g_q.k, grid, 1, threads, 1, args, 0,

@@ -607,6 +607,28 @@ searches, never the ~100-1000 a dispatch needs to amortise its ~62 us round
 trip. Lifting it needs the encoder to hold searches in flight across blocks
 (defer the RD decisions in av2_pick_inter_mode), which is encoder work.
 
+### The deferral target, measured
+
+`AV2_GPU_QUEUE_BATCH_STATS=1` counts the full-pel searches issued per 128x128
+superblock - the largest unit the RD loop evaluates together, and therefore the
+ceiling on any dispatch an encoder-side deferral could form:
+
+```
+10 frames, 640x360, cpu-used 8
+  2,234 superblocks, 386,394 searches, mean 173.0 per superblock, max 14,128
+  superblocks with >= 64 searches: 1,223   with >= 100: 717
+```
+
+That reframes the wall. The searches *exist* at 173 per superblock on average;
+what keeps the queue at 1.0 per dispatch is that the RD loop issues them one at
+a time as it prunes. A superblock-level deferral would issue ~2,200 dispatches
+instead of 73,505 - at the gate's ~25 us per dispatch that is ~0.06 s of latency
+instead of ~4.5 s, against ~0.8 s of CPU work for the same search population.
+Unlike the pooling attempts (1.7% of searches), this is the one lever the
+measurements say can pass pristine, and it needs the encoder to hold a
+superblock's searches in flight with rollback for the ones pruning never
+consumes - av2_rd_pick_inter_mode_sb() and the partition loop, not this seam.
+
 ## Switches
 
 `AV2_GPU_SAD`, `AV2_GPU_VAR` (+ `AV2_GPU_VAR_MIN_AREA`, `AV2_GPU_VAR_RTCD_DEBUG`),

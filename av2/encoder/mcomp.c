@@ -1890,6 +1890,45 @@ static uint64_t gpu_qmemo_sig(const uint16_t *dense, int bw, int bh,
  * is diamond_search_sad()'s own (same sites, window, RD cost and stop rule), so
  * the stream is the CPU's; AV2_GPU_QUEUE_CPU=1 makes the queue decline and runs
  * the CPU mirror instead, which must give the same md5. */
+/* What batch could an exact queue actually form? Count the full-pel searches
+ * issued per 128x128 superblock (AV2_GPU_QUEUE_BATCH_STATS=1): the RD loop can
+ * only be handed searches that belong to units it evaluates together, so this
+ * is the ceiling on any dispatch. */
+static unsigned long g_batch_searches, g_batch_done, g_batch_max, g_batch_hist[8];
+static unsigned long g_batch_cur, g_batch_row = ~0ul, g_batch_col = ~0ul;
+static void gpu_batch_report(void) {
+  if (!g_batch_done) return;
+  fprintf(stderr,
+          "avm_gpu: batch ceiling: %lu superblocks, %lu searches, mean %.1f, "
+          "max %lu, >=64 %lu, >=100 %lu\n",
+          g_batch_done, g_batch_searches,
+          (double)g_batch_searches / (double)g_batch_done, g_batch_max, g_batch_hist[4],
+          g_batch_hist[5]);
+}
+static void gpu_batch_sb_add(const MACROBLOCKD *xd) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_GPU_QUEUE_BATCH_STATS") != NULL;
+    if (on) atexit(gpu_batch_report);
+  }
+  if (!on || !xd) return;
+  const unsigned long row = (unsigned long)xd->mi_row & ~31ul;
+  const unsigned long col = (unsigned long)xd->mi_col & ~31ul;
+  if (row != g_batch_row || col != g_batch_col) {
+    if (g_batch_cur) {
+      g_batch_done++;
+      g_batch_searches += g_batch_cur;
+      if (g_batch_cur > g_batch_max) g_batch_max = g_batch_cur;
+      g_batch_hist[g_batch_cur >= 512 ? 7 : g_batch_cur >= 100 ? 5 : g_batch_cur >= 64 ? 4
+                   : g_batch_cur >= 16 ? 3 : g_batch_cur >= 8 ? 2 : 1]++;
+    }
+    g_batch_cur = 0;
+    g_batch_row = row;
+    g_batch_col = col;
+  }
+  g_batch_cur++;
+}
+
 static int gpu_queue_on(void) {
   static int on = -1;
   if (on < 0) {
@@ -2275,6 +2314,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   }
   int q_total = 0, q_row = 0, q_col = 0, q_num00 = 0, q_improved = 0;
   int q_valid = 0;
+  gpu_batch_sb_add(ms_params->xd);
   if (gpu_queue_on()) {
     gpu_queue_geom g;
     const int steps = tot_steps;

@@ -610,7 +610,16 @@ static struct {
   int state;
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_kernel k;
-  avm_gpu_cuda_buf arena, ref, sites, ctr, joint;
+  avm_gpu_cuda_buf arena, sites, ctr, joint;
+#define QUEUE_PLANES 16
+  /* One resident device plane per reference buffer. */
+  struct {
+    const uint16_t *key;
+    int stride, rows;
+    avm_gpu_cuda_buf buf;
+    uint64_t fp;
+  } plane[QUEUE_PLANES];
+  int planes_used;
   avm_gpu_cuda_mapped res;
   size_t res_cap;
   unsigned int seq;
@@ -751,33 +760,52 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   }
   if (!queue_ready(err)) return queue_decline(QDECL_READY);
 
-  /* Resident reference plane: same span for every search of a frame, growing
-   * only as the encoder walks downwards. */
-  if (g_q.span_seen != ref_span || g_q.stride_seen != ref_stride) {
-    g_q.rows_seen = 0;
-    g_qstat.spans++;
-  }
-  const size_t resident = (size_t)ref_stride * (size_t)g_q.rows_seen;
-  const int grow = rows_needed > g_q.rows_seen;
-  if (grow || plane_fingerprint(ref_span, resident) != g_q.fingerprint) {
-    const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
-    if (avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes, &g_q.ref, err) != 0)
-      return queue_decline(QDECL_UPLOAD);
-    g_q.span_seen = ref_span;
-    g_q.stride_seen = ref_stride;
-    g_q.rows_seen = rows_needed;
-    g_q.fingerprint =
-        plane_fingerprint(ref_span, (size_t)ref_stride * rows_needed);
-    g_qstat.uploads++;
-    if (grow) {
-      g_qstat.up_grow++;
-    } else {
-      g_qstat.up_fp++;
+  /* Resident reference planes. One slot per (plane pointer, stride) so that a
+   * block's searches across reference frames can share a dispatch. A slot is
+   * claimed by its key; when a different plane takes a slot, rows/fp are reset
+   * so the next dispatch must upload - skipping that served stale pixels.
+   * Sixteen slots because a frame uses more than four distinct reference
+   * buffers; overflow reuses a slot and always re-uploads. */
+  int pidx[4096];
+  for (int i = 0; i < n; i++) {
+    int slot = -1;
+    for (int k = 0; k < g_q.planes_used; k++)
+      if (g_q.plane[k].key == ref_span && g_q.plane[k].stride == ref_stride) {
+        slot = k;
+        break;
+      }
+    if (slot < 0) {
+      slot = g_q.planes_used < QUEUE_PLANES ? g_q.planes_used++
+                                            : (int)(g_qstat.priced % QUEUE_PLANES);
+      g_q.plane[slot].key = ref_span;
+      g_q.plane[slot].stride = ref_stride;
+      g_q.plane[slot].rows = 0; /* forces the upload below */
+      g_q.plane[slot].fp = 1;
+      g_qstat.spans++;
     }
+    const size_t resident = (size_t)ref_stride * (size_t)g_q.plane[slot].rows;
+    const int grow = rows_needed > g_q.plane[slot].rows;
+    if (grow || plane_fingerprint(ref_span, resident) != g_q.plane[slot].fp) {
+      const size_t ref_bytes = (size_t)ref_stride * (size_t)rows_needed * 2;
+      if (avm_gpu_cuda_upload(g_q.ctx, ref_span, ref_bytes,
+                              &g_q.plane[slot].buf, err) != 0)
+        return queue_decline(QDECL_UPLOAD);
+      g_q.plane[slot].rows = rows_needed;
+      g_q.plane[slot].fp =
+          plane_fingerprint(ref_span, (size_t)ref_stride * rows_needed);
+      g_qstat.uploads++;
+      if (grow) {
+        g_qstat.up_grow++;
+      } else {
+        g_qstat.up_fp++;
+      }
+    }
+    pidx[i] = slot;
   }
 
-  /* [planes 8][plane strides 4][pad 4][sites][plane_idx 4n][src][searches] */
-  const size_t hdr_bytes = 16u;
+  /* [plane table 16*8][plane strides 16*4][sites][plane_idx 4n][src][searches] */
+  const size_t hdr_bytes =
+      sizeof(unsigned long long) * QUEUE_PLANES + sizeof(int) * QUEUE_PLANES;
   const size_t sites_bytes = sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * 32u;
   const size_t idx_bytes = sizeof(int) * (size_t)n;
   const size_t sites_off = hdr_bytes;
@@ -791,11 +819,13 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
   if (!stage) return queue_decline(QDECL_STAGE);
   {
     unsigned long long *pl = (unsigned long long *)stage;
-    int *ps = (int *)(stage + 8);
+    int *ps = (int *)(stage + sizeof(unsigned long long) * QUEUE_PLANES);
     int *pi = (int *)(stage + sites_off + sites_bytes);
-    pl[0] = (unsigned long long)g_q.ref.ptr;
-    ps[0] = ref_stride;
-    for (int i = 0; i < n; i++) pi[i] = 0;
+    for (int k = 0; k < QUEUE_PLANES; k++) {
+      pl[k] = (unsigned long long)g_q.plane[k].buf.ptr;
+      ps[k] = g_q.plane[k].stride;
+    }
+    memcpy(pi, pidx, sizeof(int) * (size_t)n);
     memcpy(stage + sites_off, sites,
            sizeof(int) * 2 * AVM_GPU_Q_STEP_MAX * (size_t)steps);
   }
@@ -872,10 +902,10 @@ static int search_queue_locked(const uint16_t *src_blocks, int src_step, int bw,
     g_qstat.joint_up++;
   }
 
-  CUdeviceptr s = g_q.arena.ptr + src_off, r = g_q.ref.ptr,
+  CUdeviceptr s = g_q.arena.ptr + src_off, r = g_q.arena.ptr,
               po = g_q.arena.ptr + srch_off,
               si = g_q.arena.ptr + sites_off, pl_a = g_q.arena.ptr,
-              ps_a = g_q.arena.ptr + 8,
+              ps_a = g_q.arena.ptr + sizeof(unsigned long long) * QUEUE_PLANES,
               pi_a = g_q.arena.ptr + sites_off + sites_bytes,
               jo = g_q.joint.ptr, ou = g_q.res.dev, ct = g_q.ctr.ptr,
               dn = g_q.res.dev + done_off;

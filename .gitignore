@@ -43,3 +43,6 @@ venv/
 CLAUDE.md
 AGENTS.md
 .claude/
+
+# local build dirs (cmake)
+build*/

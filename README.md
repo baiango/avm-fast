@@ -33,48 +33,21 @@ loop restoration search      3.6 s
 
 So the next target is intra mode RD, profiled before it is touched.
 
-**Measured wins so far.**
+**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; combined: **25.7-30.1 % faster** than unmodified AVM, three interleaved pairs, bitstream `a727ae57` unchanged):
 
-| change | speed-up | rate cost | bitstream |
+| commit | change | isolated gain | bitstream |
 |---|---|---|---|
-| hardware CRC-32C in the transform-search cache (`__crc32cd`, arm64) | **+20 %** (17.6-21.0 %, 3 interleaved pairs) | 0 | identical |
-| CCSO parameter search: fold `edge_clf` 1 into 0, fuse class derivation into the statistics pass, one finest-band BO histogram per plane (`av2/encoder/pickccso.c`) | **+12.6 %** (12.4-12.8 %, 3 interleaved pairs) | 0 | identical |
+| `24a15372e4` | hardware CRC-32C in the transform-search cache (`__crc32cd`) - was a bit-by-bit software CRC costing 7.8 % of the encode | ~20 % | identical |
+| `baf42e6ae2` | NEON directional intra prediction (IDIF z1/z2/z3, 5.5-5.7x in the kernel; 240,300 call exactness test, 0 mismatched pixels) | 5.4-5.6 % | identical |
+| `3dd47e0366` | CCSO search: fold `edge_clf` 1 into 0, one finest-band BO histogram; 462 -> 113 picture traversals per plane-frame, 194 -> 55 ms of class work | 12.6 % | identical |
 
-That one came from a real function profile (`xctrace`): `av2_tx_cache_hash_c` was
-7.8 % of the encode, hashing every residual block with a bit-by-bit software
-CRC-32C (64 iterations per 8 bytes). ARMv8.1-A has the same CRC in hardware, as
-x86 does in SSE4.2.
+All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
 
-The CCSO one came from counters rather than sampling. Per plane per frame the
-parameter search evaluates all 116 candidates (4 `scale_idx` x [1 BO + 7
-`ext_filter_support` x 4 `quant_idx`], no early exit fires on the 720p clip) and
-the search re-read the picture **462 times** (217 class passes for `edge_clf` 0,
-217 for `edge_clf` 1, 28 for BO - the BO path recomputed once per
-`max_band_log2`): `ccso_derive_src_info` 69 ms + `ccso_pre_compute_class_err`
-112 ms + `ccso_pre_compute_class_err_bo` 13 ms = 194 ms per plane-frame, of
-~425 ms of CCSO search time. Almost none of that is candidate-dependent work:
-`edge_clf` 1 is a folding of `edge_clf` 0 (class 0 stays 0, classes 1 and 2 both
-become 1, in each dimension), so its classes and statistics are derived from
-the `edge_clf` 0 histogram, the sample-class pass is fused into the statistics
-pass, and BO keeps one finest-band (64-band) histogram per plane and sums it
-down. 462 -> 113 picture traversals per plane per frame, 194 -> 55 ms, same
-bitstream. What is left of CCSO is the filtered-reconstruction loop inside the
-training iterations (`ccso_try_chroma_filter`, 185 ms/plane-frame): that is
-where the next CCSO win is, not in the statistics.
+**How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.
 
-**Profile after the fix** (720p, 4 frames, 13,088 samples - flat, no hotspot):
+**Profile after those three** (720p, flat, top item 2.8 %): `fwd_txfm_dct2_size32_c` 2.8 %, `av2_convolve_symmetric_highbd_c` 2.1 %, `_platform_memmove` 2.1 % (spread over a dozen callers), `ccso_try_chroma_filter` (now the largest CCSO item), `av2_highbd_quantize_fp_facade` 1.3 %.
 
-```
-2.8% fwd_txfm_dct2_size32_c      2.1% av2_convolve_symmetric_highbd_c
-2.1% _platform_memmove           1.9% av2_ccso_param_search
-1.8% ccso_pre_compute_class_err  1.7% av2_highbd_dr_prediction_z2_idif_c
-1.3% av2_highbd_quantize_fp_facade  1.2% cal_filter_support
-```
-
-Rejected on measurement (do not retry): NEON 8-bit intra predictors (0.5 % wall,
-store-bound), allocator arena (2 %), transform-tool pruning (IST off: +2 %
-BD-rate and slower in QP mode), and forcing all SIMD off changes nothing -
-the encoder is not bound by vectorisable kernels.
+**Rejected on measurement (do not retry):** NEON 8-bit intra predictors (0.5 % wall, store-bound), allocator arena (2 %), transform-tool pruning (IST off: +2 % BD-rate and slower in QP mode), forcing all SIMD off changes nothing.
 
 **Build (CPU only, no GPU needed):**
 

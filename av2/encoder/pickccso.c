@@ -284,12 +284,134 @@ static void ccso_pre_compute_class_err(const AV2_COMMON *cm, CcsoCtx *ctx,
   }
 }
 
-// pre compute classes for band offset only option
-static void ccso_pre_compute_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
-                                          MACROBLOCKD *xd) {
+// Fused sample-class derivation and class-statistics accumulation for edge_clf
+// 0. Produces the same src_cls0/src_cls1 and total_class_*/reuse_total_class_*
+// contents as ccso_derive_src_info() followed by
+// ccso_pre_compute_class_err() at the finest band, but in a single pass over
+// the picture. Only used when the class statistics are reusable (BRU off).
+static void ccso_derive_src_info_and_class_err(AV2_COMMON *cm, CcsoCtx *ctx,
+                                               MACROBLOCKD *xd) {
   CcsoCtxCommon *s = &ctx->ccso_cm;
+  assert(!cm->bru.enabled);
+  assert(ctx->edge_clf == 0);
   const uint8_t shift_bits = ctx->shift_bits;
-  const int max_band = 1 << ctx->max_band_log2;
+  const int sb_count = s->sb_count;
+  const int max_band = 1 << (cm->seq_params.bit_depth - shift_bits);
+  const uint16_t qstep = quant_sz[ctx->scale_idx][ctx->quant_idx];
+  const int neg_qstep = -(int)qstep;
+  int src_loc[2];
+  derive_ccso_sample_pos(src_loc, ctx->ccso_stride_ext,
+                         ctx->ext_filter_support);
+
+  for (int d0 = 0; d0 < ctx->max_edge_interval; d0++) {
+    for (int d1 = 0; d1 < ctx->max_edge_interval; d1++) {
+      av2_zero_array(ctx->total_class_err[d0][d1][0], max_band * sb_count);
+      av2_zero_array(ctx->total_class_cnt[d0][d1][0], max_band * sb_count);
+    }
+  }
+
+  uint8_t *src_cls0 = ctx->src_cls0;
+  uint8_t *src_cls1 = ctx->src_cls1;
+  const int pic_height = xd->plane[s->plane].dst.height;
+  const int pic_width = xd->plane[s->plane].dst.width;
+  const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
+  const int y_uv_vscale = xd->plane[s->plane].subsampling_y;
+  const uint16_t *src_y = s->ext_rec_y;
+  const uint16_t *ref = s->org_uv;
+  const uint16_t *dst = s->rec_uv;
+  const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int blk_log2_x = s->log2_filter_unit_size_x;
+  const int blk_size_y = 1 << blk_log2_y;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int scaled_ext_stride = (ctx->ccso_stride_ext << y_uv_vscale);
+  const int scaled_stride = (ctx->ccso_stride << y_uv_vscale);
+  const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
+  const int unit_size_x = 1 << unit_log2_x;
+  const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
+  const int unit_size_y = 1 << unit_log2_y;
+  int fb_idx = 0;
+
+  src_y += CCSO_PADDING_SIZE * ctx->ccso_stride_ext + CCSO_PADDING_SIZE;
+  for (int y = 0; y < pic_height; y += blk_size_y) {
+    for (int x = 0; x < pic_width; x += blk_size_x) {
+      fb_idx++;
+      const int y_end = AVMMIN(pic_height - y, blk_size_y);
+      const int x_end = AVMMIN(pic_width - x, blk_size_x);
+      const uint16_t *ref_unit = ref;
+      const uint16_t *dst_unit = dst;
+      const uint16_t *src_y_unit = src_y;
+      uint8_t *src_unit0 = src_cls0;
+      uint8_t *src_unit1 = src_cls1;
+      for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
+        for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
+          const int y_end_unit = AVMMIN(pic_height - y - unit_y, unit_size_y);
+          const int x_end_unit = AVMMIN(pic_width - x - unit_x, unit_size_x);
+          for (int y_start = 0; y_start < y_end_unit; y_start++) {
+            for (int x_start = 0; x_start < x_end_unit; x_start++) {
+              const int idx = (x + unit_x + x_start) << y_uv_hscale;
+              const uint16_t *px = src_y_unit + idx;
+              const int diff0 = px[src_loc[0]] - px[0];
+              const int diff1 = px[src_loc[1]] - px[0];
+              const int cls0 =
+                  diff0 > (int)qstep ? 2 : (diff0 < neg_qstep ? 0 : 1);
+              const int cls1 =
+                  diff1 > (int)qstep ? 2 : (diff1 < neg_qstep ? 0 : 1);
+              src_unit0[idx] = (uint8_t)cls0;
+              src_unit1[idx] = (uint8_t)cls1;
+              const int band_num = px[0] >> shift_bits;
+              const int fb = fb_idx - 1;
+              const int x_off = x + unit_x + x_start;
+              ctx->total_class_err[cls0][cls1][band_num][fb] +=
+                  ref_unit[x_off] - dst_unit[x_off];
+              ctx->total_class_cnt[cls0][cls1][band_num][fb]++;
+            }
+            ref_unit += ctx->ccso_stride;
+            dst_unit += ctx->ccso_stride;
+            src_y_unit += scaled_ext_stride;
+            src_unit0 += scaled_stride;
+            src_unit1 += scaled_stride;
+          }
+          ref_unit -= ctx->ccso_stride * y_end_unit;
+          dst_unit -= ctx->ccso_stride * y_end_unit;
+          src_y_unit -= scaled_ext_stride * y_end_unit;
+          src_unit0 -= scaled_stride * y_end_unit;
+          src_unit1 -= scaled_stride * y_end_unit;
+        }
+        ref_unit += unit_size_y * ctx->ccso_stride;
+        dst_unit += unit_size_y * ctx->ccso_stride;
+        src_y_unit += scaled_ext_stride * unit_size_y;
+        src_unit0 += scaled_stride * unit_size_y;
+        src_unit1 += scaled_stride * unit_size_y;
+      }
+    }
+    ref += (ctx->ccso_stride << blk_log2_y);
+    dst += (ctx->ccso_stride << blk_log2_y);
+    src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale));
+    src_cls0 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale));
+    src_cls1 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale));
+  }
+
+  for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+    for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+      av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
+                     ctx->total_class_err[d0][d1][0], max_band * sb_count);
+      av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
+                     ctx->total_class_cnt[d0][d1][0], max_band * sb_count);
+    }
+  }
+}
+
+// Computes the BO class histogram for the finest band resolution
+// (CCSO_BAND_NUM bands) in a single pass over the picture. The histogram is
+// accumulated for every filter unit: the per-candidate filter-unit skip is
+// applied when the coarser level is derived, so the fine histogram only
+// depends on the picture and is shared by all BO candidates of the plane.
+static void ccso_pre_compute_class_err_bo_fine(const AV2_COMMON *cm,
+                                               CcsoCtx *ctx, MACROBLOCKD *xd) {
+  CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int shift_bits =
+      cm->seq_params.bit_depth - avm_ceil_log2(CCSO_BAND_NUM);
+  const int sb_count = s->sb_count;
   const int pic_height = xd->plane[s->plane].dst.height;
   const int pic_width = xd->plane[s->plane].dst.width;
   const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
@@ -309,19 +431,13 @@ static void ccso_pre_compute_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
   int fb_idx = 0;
 
   src_y += CCSO_PADDING_SIZE * ctx->ccso_stride_ext + CCSO_PADDING_SIZE;
-  av2_zero_array(ctx->total_class_err_bo[0], max_band * s->sb_count);
-  av2_zero_array(ctx->total_class_cnt_bo[0], max_band * s->sb_count);
+  av2_zero_array(ctx->bo_fine_err_slab, CCSO_BAND_NUM * sb_count);
+  av2_zero_array(ctx->bo_fine_cnt_slab, CCSO_BAND_NUM * sb_count);
   for (int y = 0; y < pic_height; y += blk_size_y) {
     for (int x = 0; x < pic_width; x += blk_size_x) {
       fb_idx++;
-      assert(ctx->filter_control);
-      if (cm->bru.enabled && !ctx->filter_control[fb_idx - 1]) {
-        continue;
-      }
       const int y_end = AVMMIN(pic_height - y, blk_size_y);
       const int x_end = AVMMIN(pic_width - x, blk_size_x);
-      assert(ctx->filter_control);
-      // reset temp pointers for sbs
       const uint16_t *ref_unit = ref;
       const uint16_t *dst_unit = dst;
       const uint16_t *src_y_unit = src_y;
@@ -342,9 +458,9 @@ static void ccso_pre_compute_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
               const int x_pos = x + unit_x + x_start;
               const int band_num =
                   src_y_unit[x_pos << y_uv_hscale] >> shift_bits;
-              ctx->total_class_err_bo[band_num][fb_idx - 1] +=
+              ctx->bo_fine_err_slab[band_num * sb_count + fb_idx - 1] +=
                   ref_unit[x_pos] - dst_unit[x_pos];
-              ctx->total_class_cnt_bo[band_num][fb_idx - 1]++;
+              ctx->bo_fine_cnt_slab[band_num * sb_count + fb_idx - 1]++;
             }
             ref_unit += ctx->ccso_stride;
             dst_unit += ctx->ccso_stride;
@@ -364,6 +480,49 @@ static void ccso_pre_compute_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
     ref += (ctx->ccso_stride << blk_log2_y);
     dst += (ctx->ccso_stride << blk_log2_y);
     src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale));
+  }
+}
+
+// pre compute classes for band offset only option
+static void ccso_pre_compute_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                          MACROBLOCKD *xd) {
+  CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int sb_count = s->sb_count;
+  const int max_band_log2 = ctx->max_band_log2;
+  const int max_band = 1 << max_band_log2;
+  const int num_bins_to_be_summed = CCSO_BAND_NUM >> max_band_log2;
+
+  if (!ctx->bo_fine_valid) {
+    ccso_pre_compute_class_err_bo_fine(cm, ctx, xd);
+    ctx->bo_fine_valid = 1;
+  }
+
+  for (int band_num = 0; band_num < max_band; band_num++) {
+    int *dst_err = ctx->total_class_err_bo[band_num];
+    int *dst_cnt = ctx->total_class_cnt_bo[band_num];
+    const int bin_index = band_num * num_bins_to_be_summed;
+    for (int fb = 0; fb < sb_count; fb++) {
+      int err = 0;
+      int cnt = 0;
+      for (int bin = bin_index; bin < bin_index + num_bins_to_be_summed;
+           ++bin) {
+        err += ctx->bo_fine_err_slab[bin * sb_count + fb];
+        cnt += ctx->bo_fine_cnt_slab[bin * sb_count + fb];
+      }
+      dst_err[fb] = err;
+      dst_cnt[fb] = cnt;
+    }
+  }
+  // A filter unit that was disabled when the statistics were computed keeps
+  // zero statistics, exactly as if it had been skipped by the pass above.
+  if (cm->bru.enabled) {
+    for (int fb = 0; fb < sb_count; fb++) {
+      if (ctx->filter_control[fb]) continue;
+      for (int band_num = 0; band_num < max_band; band_num++) {
+        ctx->total_class_err_bo[band_num][fb] = 0;
+        ctx->total_class_cnt_bo[band_num][fb] = 0;
+      }
+    }
   }
 }
 
@@ -1079,6 +1238,16 @@ void av2_ccso_alloc_search_buffers(AV2_COMMON *cm, CcsoCtx *ctx,
         cm, ctx->class_cnt_bo_slab,
         avm_malloc(sizeof(*ctx->class_cnt_bo_slab) * CCSO_BAND_NUM * sb_count));
 
+    avm_free(ctx->bo_fine_err_slab);
+    CHECK_MEM_ERROR(
+        cm, ctx->bo_fine_err_slab,
+        avm_malloc(sizeof(*ctx->bo_fine_err_slab) * CCSO_BAND_NUM * sb_count));
+
+    avm_free(ctx->bo_fine_cnt_slab);
+    CHECK_MEM_ERROR(
+        cm, ctx->bo_fine_cnt_slab,
+        avm_malloc(sizeof(*ctx->bo_fine_cnt_slab) * CCSO_BAND_NUM * sb_count));
+
     avm_free(ctx->training_dist_block);
     CHECK_MEM_ERROR(cm, ctx->training_dist_block,
                     avm_malloc(sb_count * sizeof(*ctx->training_dist_block)));
@@ -1178,6 +1347,8 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   avm_free(ctx->class_cnt_slab);
   avm_free(ctx->class_err_bo_slab);
   avm_free(ctx->class_cnt_bo_slab);
+  avm_free(ctx->bo_fine_err_slab);
+  avm_free(ctx->bo_fine_cnt_slab);
   avm_free(ctx->reuse_class_err_slab);
   avm_free(ctx->reuse_class_cnt_slab);
   avm_free(ctx->training_dist_block);
@@ -1192,6 +1363,22 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   for (int plane = 0; plane < CCSO_NUM_COMPONENTS; ++plane) {
     avm_free(cpi->ccso_rec_uv[plane]);
     avm_free(cpi->ccso_org_uv[plane]);
+  }
+}
+
+// Edge classifier 1 folds class 2 into class 1 (both are "d >= -qstep"). When
+// the edge_clf 1 statistics are derived from the edge_clf 0 statistics the
+// stored sample classes are still the edge_clf 0 classes (0/1/2), so the LUT
+// entries addressed by the folded class must be filled from the canonical
+// entry. Entries outside the coded range are never tested or signalled.
+static AVM_INLINE void fold_lut_edge_clf1(int8_t *filter_offset, int max_band) {
+  for (int band = 0; band < max_band; ++band) {
+    int8_t *lut = filter_offset + (band << 4);
+    lut[2] = lut[1];   // (0,2) <- (0,1)
+    lut[6] = lut[5];   // (1,2) <- (1,1)
+    lut[8] = lut[4];   // (2,0) <- (1,0)
+    lut[9] = lut[5];   // (2,1) <- (1,1)
+    lut[10] = lut[5];  // (2,2) <- (1,1)
   }
 }
 
@@ -1218,11 +1405,17 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
         if (!ctx->reuse_ccso_idx) {
           ccso_compute_class_err(ctx);
           derive_lut_offset(ctx, filter_offset);
+          if (!ctx->ccso_bo_only && ctx->edge_clf == 1) {
+            fold_lut_edge_clf1(filter_offset, 1 << ctx->max_band_log2);
+          }
         } else {
           const int max_band = 1 << ctx->max_band_log2;
           av2_copy_array(filter_offset,
                          ctx->ref_frame_ccso_info->filter_offset[plane],
                          max_band * 16);
+          if (!ctx->ccso_bo_only && ctx->edge_clf == 1) {
+            fold_lut_edge_clf1(filter_offset, max_band);
+          }
         }
       }
       av2_copy_array(ctx->temp_rec_uv_buf, s->rec_uv,
@@ -1465,6 +1658,46 @@ static AVM_INLINE bool search_max_band_log2(AV2_COMMON *cm, CcsoCtx *ctx,
   return false;
 }
 
+// Derives the edge_clf 1 class statistics from the edge_clf 0 statistics
+// stored in reuse_total_class_*: class 0 maps to 0 and classes 1 and 2 map to
+// 1, so each folded entry is the sum over the folded classes. Sets
+// total_class_* to the folded finest-band statistics and mirrors them into
+// reuse_total_class_* for the coarser band iterations.
+static void ccso_fold_class_stats(CcsoCtx *ctx, int max_band) {
+  const int sb_count = ctx->ccso_cm.sb_count;
+  const int n = max_band * sb_count;
+  for (int d0 = 0; d0 < 2; ++d0) {
+    const int c0_start = d0 ? 1 : 0;
+    const int c0_end = d0 ? 3 : 1;
+    for (int d1 = 0; d1 < 2; ++d1) {
+      const int c1_start = d1 ? 1 : 0;
+      const int c1_end = d1 ? 3 : 1;
+      int *dst_err = ctx->total_class_err[d0][d1][0];
+      int *dst_cnt = ctx->total_class_cnt[d0][d1][0];
+      av2_zero_array(dst_err, n);
+      av2_zero_array(dst_cnt, n);
+      for (int c0 = c0_start; c0 < c0_end; ++c0) {
+        for (int c1 = c1_start; c1 < c1_end; ++c1) {
+          const int *src_err = ctx->reuse_total_class_err[c0][c1][0];
+          const int *src_cnt = ctx->reuse_total_class_cnt[c0][c1][0];
+          for (int i = 0; i < n; ++i) {
+            dst_err[i] += src_err[i];
+            dst_cnt[i] += src_cnt[i];
+          }
+        }
+      }
+    }
+  }
+  for (int d0 = 0; d0 < 2; ++d0) {
+    for (int d1 = 0; d1 < 2; ++d1) {
+      av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
+                     ctx->total_class_err[d0][d1][0], n);
+      av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
+                     ctx->total_class_cnt[d0][d1][0], n);
+    }
+  }
+}
+
 // Evaluates edge_clf0 and edge_clf1 for the current (scale_idx, so mode,
 // filter, qstep) candidate.
 static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
@@ -1483,14 +1716,32 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
       continue;
     }
     if (!ctx->ccso_bo_only) {
-      ccso_derive_src_info(cm, ctx, xd);
+      // edge_clf 1 is a folding of edge_clf 0: its sample classes are
+      // (edge_clf 0 class != 0) and its statistics are the folded sums of the
+      // edge_clf 0 statistics, both of which are already available. Only the
+      // edge_clf 0 pass is a full-frame recomputation.
+      const bool fold_edge_clf1 = edge_clf == 1 && reuse_ccso_class_info(cm);
+      if (!fold_edge_clf1 && !cm->bru.enabled && edge_clf == 0) {
+        // compute the total_class_err for minimum shift_bits possible before
+        // the below loop starts, later use the same in the
+        // ccso_pre_compute_class_err calls.
+        ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
+        ctx->shift_bits = ctx->init_shift_bits;
+        ccso_derive_src_info_and_class_err(cm, ctx, xd);
+      } else {
+        if (!fold_edge_clf1) ccso_derive_src_info(cm, ctx, xd);
 
-      // compute the total_class_err for minimum shift_bits possible before the
-      // below loop starts, later use the same in the ccso_pre_compute_class_err
-      // calls.
-      ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
-      ctx->shift_bits = ctx->init_shift_bits;
-      ccso_pre_compute_class_err(cm, ctx, xd);
+        // compute the total_class_err for minimum shift_bits possible before
+        // the below loop starts, later use the same in the
+        // ccso_pre_compute_class_err calls.
+        ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
+        ctx->shift_bits = ctx->init_shift_bits;
+        if (fold_edge_clf1) {
+          ccso_fold_class_stats(ctx, 1 << total_band_log2);
+        } else {
+          ccso_pre_compute_class_err(cm, ctx, xd);
+        }
+      }
     }
 
     if (search_max_band_log2(cm, ctx, xd)) return true;

@@ -100,6 +100,8 @@ typedef struct {
   int *total_class_cnt[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL][CCSO_BAND_NUM];
   int *total_class_err_bo[CCSO_BAND_NUM];
   int *total_class_cnt_bo[CCSO_BAND_NUM];
+  // Whether the finest-band BO histogram (bo_fine_*) is valid for this plane.
+  int bo_fine_valid;
   int ccso_stride;
   int ccso_stride_ext;
   int *reuse_total_class_err[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL]
@@ -115,6 +117,8 @@ typedef struct {
   int *class_cnt_slab;        // backs total_class_cnt
   int *class_err_bo_slab;     // backs total_class_err_bo
   int *class_cnt_bo_slab;     // backs total_class_cnt_bo
+  int *bo_fine_err_slab;      // finest-band BO histogram (all filter units)
+  int *bo_fine_cnt_slab;      // finest-band BO histogram (all filter units)
   int *reuse_class_err_slab;  // backs reuse_total_class_err
   int *reuse_class_cnt_slab;  // backs reuse_total_class_cnt
   uint64_t *training_dist_block;

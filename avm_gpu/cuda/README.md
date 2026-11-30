@@ -777,6 +777,44 @@ The 10% BD-rate band is a tolerance for trading quality for speed, not an
 acceptance criterion: worse rate and not faster is strictly dominated. No
 variant of that experiment qualifies, so none of it remains in the tree.
 
+### RD enumeration, rewritten and measured: the GPU loses per tuple
+
+The last structural idea was to rewrite the inter RD mode loop so it consumes a
+batch of GPU-computed predictors instead of building each one on the CPU. It was
+implemented (exact predictor cache keyed on the full `InterPredParams` /
+`SubpelParams` tuple plus a per-block GPU batch), gated off by default, and
+measured on the 3080 host, 10 frames, qp32:
+
+```
+predictor tuples                     9,648,514   166.4 per block
+distinct                              5,878,473
+repeated (identical inputs)           3,770,041   39.1% of calls
+decidable at block entry              4,496,498   76.5% of distinct
+CPU time in build_inter_predictor        10.27 s
+  recoverable by the exact cache          1.38 s
+  coverable by entry-decidable batching   8.50 s
+```
+
+and then the number that closes it:
+
+```
+CPU cost per predictor tuple in this encoder      1.06 us
+batched GPU cost per tuple (measured, N=69)       1.15 us
+```
+
+The 2.29x GPU win was measured on **128x128** tuples. This encoder's RD blocks
+are dominated by 4x4/8x8 (1.0M / 1.0M / 2.0M predictor calls), where the work per
+tuple is ~1 us - below the batched GPU cost - so no batch size recovers it. The
+exact cache alone hit 1.17M times and saved 1.2 s of convolve, but spent 5.0 s
+keying the tuples: the encode measured **+5.9% slower**. Byte-identity held at
+every step (identical md5 at default and QP 27/32/37, identical decoded YUV), so
+the change was correct and merely useless; it is not in the tree.
+
+The conclusion for any future attempt: a GPU predictor batch pays only where the
+blocks are large (128x128: 1.15 vs 2.64 us, 2.29x). At the block sizes this
+encoder actually spends its time on, the CPU's SIMD convolve is already at or
+below the per-tuple cost of handing the work to the device.
+
 ## M3: loop restoration
 
 First target chosen by profile rather than by guess. The encoder's component

@@ -36,6 +36,8 @@ typedef struct avm_gpu_batch_params {
   int bck;
   int fx_offset; /* taps into filt (8 taps) */
   int fy_offset;
+  int sse_offset; /* samples into win: source block for the on-device stat */
+  int sse_stride;
 } avm_gpu_batch_params;
 
 __device__ __forceinline__ int batch_clip(int v, int maxv) {
@@ -118,4 +120,54 @@ extern "C" __global__ void avm_gpu_cuda_inter_batch(
     res = res < 0 ? -((-res + rb) >> bits) : ((res + rb) >> bits);
   }
   d[y * ds + x] = (unsigned short)batch_clip(res, maxv);
+}
+
+/* On-device statistic: one 32-bit SSE per tuple, computed from the predictor
+ * left in device memory by avm_gpu_cuda_inter_batch. One CTA per tuple (grid x
+ * selects it), block (128,2) walking the rows two at a time: the x index is the
+ * thread id so no integer division is needed in the inner loop. Only N * 4
+ * bytes ever come back to the host.
+ *
+ * The accumulator is unsigned and intentionally wraps modulo 2^32: the SSE of
+ * a 128x128 block of 16-bit samples does not fit in 32 bits, and wrapping makes
+ * the value independent of the reduction order. The CPU reference uses the same
+ * uint32_t arithmetic, so the two are bit-identical. */
+extern "C" __global__ void avm_gpu_cuda_inter_batch_sse(
+    const unsigned short *win, const unsigned short *dst,
+    const unsigned short *conv, const avm_gpu_batch_params *params,
+    unsigned int *sse) {
+  const avm_gpu_batch_params p = params[blockIdx.x];
+  const unsigned short *d;
+  int ds;
+  if (p.compound != 0 && p.do_average == 0) {
+    /* Compound pass 1 writes the high-precision conv buffer, not dst. */
+    d = conv + p.conv_offset;
+    ds = p.conv_stride;
+  } else {
+    d = dst + p.dst_offset;
+    ds = p.dst_stride;
+  }
+  const unsigned short *s = win + p.src_offset + p.sse_offset;
+  const int ss = p.sse_stride;
+
+  const int x = (int)threadIdx.x;
+  const int tid = (int)(threadIdx.y * blockDim.x + threadIdx.x);
+  unsigned int acc = 0;
+  if (x < p.w) {
+    for (int y = (int)threadIdx.y; y < p.h; y += (int)blockDim.y) {
+      const unsigned int a = d[y * ds + x];
+      const unsigned int b = s[y * ss + x];
+      const unsigned int diff = a > b ? a - b : b - a;
+      acc += diff * diff;
+    }
+  }
+
+  __shared__ unsigned int part[256];
+  part[tid] = acc;
+  __syncthreads();
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (tid < stride) part[tid] += part[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0) sse[blockIdx.x] = part[0];
 }

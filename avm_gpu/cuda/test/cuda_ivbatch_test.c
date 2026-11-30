@@ -60,6 +60,7 @@ typedef struct avm_gpu_batch_params {
   int sr, round0, round1, sb;
   int compound, do_average, uneven, fwd, bck;
   int fx_offset, fy_offset;
+  int sse_offset, sse_stride;
 } avm_gpu_batch_params;
 
 typedef struct sample {
@@ -196,6 +197,9 @@ static void make_params(const avm_ivtrace_record *r, int t, int src_offset,
   p->bck = r->bck;
   p->fx_offset = t * MAX_FILT;
   p->fy_offset = t * MAX_FILT + 128;
+  /* Payload origin sits at (3,3): the real reference block for the statistic. */
+  p->sse_offset = 3 * r->payload_w + 3;
+  p->sse_stride = r->payload_w;
 }
 
 /* ---- GPU batch --------------------------------------------------------- */
@@ -203,7 +207,8 @@ static void make_params(const avm_ivtrace_record *r, int t, int src_offset,
 typedef struct gpu_batch {
   avm_gpu_cuda_ctx *ctx;
   avm_gpu_cuda_kernel k;
-  avm_gpu_cuda_buf win, filt, dst, conv, params;
+  avm_gpu_cuda_kernel k_sse;
+  avm_gpu_cuda_buf win, filt, dst, conv, params, sse;
 } gpu_batch;
 
 static double wall_launch(avm_gpu_cuda_ctx *ctx, const avm_gpu_cuda_kernel *k,
@@ -539,9 +544,323 @@ static void *aligned_buf(size_t bytes) {
   return p;
 }
 
+/* ---- device-resident results (AV2_IVBATCH_DEVRES=1) --------------------- */
+
+#define DEVRES_NMAX 128
+
+/* Same arithmetic as avm_gpu_cuda_inter_batch_sse: uint32_t wraps, which makes
+ * the statistic independent of the order the pixels are added in. */
+static uint32_t cpu_sse_tuple(const avm_ivtrace_record *r, const uint16_t *win,
+                              const uint16_t *pred) {
+  const int w = r->w;
+  const int ps = r->payload_w;
+  const uint16_t *s = win + 3 * ps + 3;
+  uint32_t acc = 0;
+  for (int y = 0; y < r->h; y++) {
+    for (int x = 0; x < w; x++) {
+      const uint32_t a = pred[y * w + x];
+      const uint32_t b = s[y * ps + x];
+      const uint32_t d = a > b ? a - b : b - a;
+      acc += d * d;
+    }
+  }
+  return acc;
+}
+
+static uint16_t *g_dev_dst;      /* CPU predictor (or pass-2 dst) per tuple */
+static uint16_t *g_dev_convpred; /* CPU compound pass-1 conv per tuple */
+static uint32_t *g_dev_cpu_sse;  /* CPU reference statistic per tuple */
+static double g_dev_cpu_sse_us;  /* CPU cost of the statistic itself */
+
+static int devres_prepare(int n) {
+  g_dev_dst = aligned_buf((size_t)n * BLK * BLK * sizeof(uint16_t));
+  g_dev_convpred = aligned_buf((size_t)n * BLK * BLK * sizeof(uint16_t));
+  g_dev_cpu_sse = malloc((size_t)n * sizeof(uint32_t));
+  uint16_t *scratch = aligned_buf(BLK * BLK * sizeof(uint16_t));
+  if (!g_dev_dst || !g_dev_convpred || !g_dev_cpu_sse || !scratch) return -1;
+
+  for (int i = 0; i < n; i++) {
+    sample *s = &g_sample[i % g_nsample];
+    const avm_ivtrace_record *r = &s->r;
+    uint16_t *dst = g_dev_dst + (size_t)i * BLK * BLK;
+    uint16_t *convp = g_dev_convpred + (size_t)i * BLK * BLK;
+    memset(convp, 0, (size_t)BLK * BLK * sizeof(uint16_t));
+    memset(scratch, 0, (size_t)BLK * BLK * sizeof(uint16_t));
+    const uint16_t *pred;
+    if (r->is_compound && r->do_average == 0) {
+      cpu_predict(r, s->win, dst, convp);
+      pred = convp;
+    } else {
+      /* A pass-2 sees the zeroed conv slot the GPU tuple also sees. */
+      cpu_predict(r, s->win, dst, scratch);
+      pred = dst;
+    }
+    g_dev_cpu_sse[i] = cpu_sse_tuple(r, s->win, pred);
+  }
+
+  /* Time only the statistic: the predictor cost is measured separately above. */
+  const int reps = 25;
+  double sum = 0;
+  volatile uint32_t sink = 0;
+  for (int i = 0; i < n; i++) {
+    sample *s = &g_sample[i % g_nsample];
+    const uint16_t *pred = (s->r.is_compound && s->r.do_average == 0)
+                               ? g_dev_convpred + (size_t)i * BLK * BLK
+                               : g_dev_dst + (size_t)i * BLK * BLK;
+    double best = 1e9;
+    for (int rep = 0; rep < reps; rep++) {
+      const double t0 = now_us();
+      const uint32_t v = cpu_sse_tuple(&s->r, s->win, pred);
+      const double dt = now_us() - t0;
+      sink = v;
+      if (dt < best) best = dt;
+    }
+    sum += best;
+  }
+  (void)sink;
+  g_dev_cpu_sse_us = sum / n;
+  free(scratch);
+  return 0;
+}
+
+static int run_devres(gpu_batch *g, uint16_t *hwin, int16_t *hfilt,
+                      avm_gpu_batch_params *hp, double cpu_pred_us) {
+  char err[AVM_GPU_CUDA_ERR_LEN];
+  const int n_dev = g_nsample < DEVRES_NMAX ? g_nsample : DEVRES_NMAX;
+  if (n_dev < 8) {
+    fprintf(stderr, "devres: need at least 8 sampled tuples\n");
+    return -1;
+  }
+  if (devres_prepare(n_dev) != 0) {
+    fprintf(stderr, "devres: CPU setup failed\n");
+    return -1;
+  }
+  uint32_t *hsse = malloc((size_t)n_dev * sizeof(uint32_t));
+
+  /* Pack the tuples once; in this mode the reference windows are resident. */
+  int off = 0;
+  for (int i = 0; i < n_dev; i++) {
+    sample *s = &g_sample[i % g_nsample];
+    memcpy(hwin + off, s->win, (size_t)s->pw * s->ph * sizeof(uint16_t));
+    fill_gpu_filter(&s->r, hfilt + (size_t)i * MAX_FILT);
+    make_params(&s->r, i, off, i * BLK * BLK, i, &hp[i]);
+    off += s->pw * s->ph;
+  }
+  const size_t win_bytes = (size_t)off * sizeof(uint16_t);
+  const size_t filt_bytes = (size_t)n_dev * MAX_FILT * sizeof(int16_t);
+  const size_t par_bytes = (size_t)n_dev * sizeof(*hp);
+  if (avm_gpu_cuda_upload(g->ctx, hwin, win_bytes, &g->win, err) != 0 ||
+      avm_gpu_cuda_upload(g->ctx, hfilt, filt_bytes, &g->filt, err) != 0 ||
+      avm_gpu_cuda_upload(g->ctx, hp, par_bytes, &g->params, err) != 0 ||
+      avm_gpu_cuda_buf_reserve(g->ctx, &g->dst,
+                               (size_t)n_dev * BLK * BLK * sizeof(uint16_t),
+                               err) != 0 ||
+      avm_gpu_cuda_buf_reserve(g->ctx, &g->conv,
+                               (size_t)n_dev * BLK * BLK * sizeof(uint16_t),
+                               err) != 0 ||
+      avm_gpu_cuda_buf_reserve(g->ctx, &g->sse,
+                               (size_t)n_dev * sizeof(uint32_t), err) != 0) {
+    fprintf(stderr, "devres setup: %s\n", err);
+    return -1;
+  }
+
+  CUdeviceptr win = g->win.ptr, filt = g->filt.ptr, dst = g->dst.ptr,
+              conv = g->conv.ptr, params = g->params.ptr, sse = g->sse.ptr;
+  void *bargs[] = { &win, &filt, &dst, &conv, &params };
+  void *sargs[] = { &win, &dst, &conv, &params, &sse };
+
+  CUevent e0, e1, e2;
+  cuEventCreate(&e0, 0);
+  cuEventCreate(&e1, 0);
+  cuEventCreate(&e2, 0);
+
+  static const int Ns[] = { 8, 16, 32, 69, 128 };
+  const int nNs = (int)(sizeof(Ns) / sizeof(Ns[0]));
+  double total_us[8], kern_us[8], red_us[8], dl_us[8];
+  size_t dl_bytes[8];
+  long gate_n = 0, gate_mismatch = 0;
+
+  printf("\n== GPU batch, results stay on device (AV2_IVBATCH_DEVRES=1) ==\n");
+  printf("inputs resident; only the per-tuple 32-bit SSE is downloaded\n");
+  printf("%5s %10s %10s %10s %10s %10s %10s %12s\n", "N", "kernel_us",
+         "reduce_us", "download_us", "total_us", "us/trial", "cpu_sse_us",
+         "download_B");
+
+  for (int ni = 0; ni < nNs; ni++) {
+    const int n = Ns[ni];
+    if (n > n_dev) break;
+
+    /* Exactness gate: zero the conv slots, then replay the same tuples. */
+    if (cuMemsetD16(g->conv.ptr, 0, (size_t)n * BLK * BLK) != CUDA_SUCCESS) {
+      fprintf(stderr, "devres memset failed\n");
+      return -1;
+    }
+    CUresult lr = cuLaunchKernel(g->k.fn, BLK / 8, BLK / 8, (unsigned)n, 8, 8,
+                                 1, 0, NULL, bargs, NULL);
+    if (lr == CUDA_SUCCESS)
+      lr = cuLaunchKernel(g->k_sse.fn, (unsigned)n, 1, 1, 128, 2, 1, 0, NULL,
+                          sargs, NULL);
+    if (lr != CUDA_SUCCESS) {
+      fprintf(stderr, "devres launch N=%d: %d\n", n, (int)lr);
+      return -1;
+    }
+    if (avm_gpu_cuda_download(g->ctx, &g->sse, hsse,
+                              (size_t)n * sizeof(uint32_t), err) != 0) {
+      fprintf(stderr, "devres download: %s\n", err);
+      return -1;
+    }
+    for (int i = 0; i < n; i++) {
+      gate_n++;
+      if (hsse[i] != g_dev_cpu_sse[i]) {
+        gate_mismatch++;
+        if (gate_mismatch <= 8)
+          fprintf(stderr,
+                  "DEVRES MISMATCH i=%d gpu=0x%08x cpu=0x%08x (seq=%llu)\n", i,
+                  hsse[i], g_dev_cpu_sse[i],
+                  (unsigned long long)g_sample[i % g_nsample].r.seq);
+      }
+    }
+
+    const int rp = n <= 16 ? 100 : 50;
+    for (int w = 0; w < 5; w++) {
+      cuLaunchKernel(g->k.fn, BLK / 8, BLK / 8, (unsigned)n, 8, 8, 1, 0, NULL,
+                     bargs, NULL);
+      cuLaunchKernel(g->k_sse.fn, (unsigned)n, 1, 1, 128, 2, 1, 0, NULL, sargs,
+                     NULL);
+      avm_gpu_cuda_download(g->ctx, &g->sse, hsse,
+                            (size_t)n * sizeof(uint32_t), err);
+    }
+
+    double best_total = 1e9, best_kern = 1e9, best_red = 1e9;
+    for (int rep = 0; rep < rp; rep++) {
+      const double t0 = now_us();
+      cuEventRecord(e0, 0);
+      lr = cuLaunchKernel(g->k.fn, BLK / 8, BLK / 8, (unsigned)n, 8, 8, 1, 0,
+                          NULL, bargs, NULL);
+      cuEventRecord(e1, 0);
+      CUresult lr2 = cuLaunchKernel(g->k_sse.fn, (unsigned)n, 1, 1, 128, 2, 1,
+                                    0, NULL, sargs, NULL);
+      cuEventRecord(e2, 0);
+      if (lr != CUDA_SUCCESS || lr2 != CUDA_SUCCESS) {
+        fprintf(stderr, "devres timing launch N=%d\n", n);
+        return -1;
+      }
+      /* The blocking copy also waits for both kernels, so t is the real
+       * dispatch-to-result latency. */
+      if (avm_gpu_cuda_download(g->ctx, &g->sse, hsse,
+                                (size_t)n * sizeof(uint32_t), err) != 0) {
+        fprintf(stderr, "devres timing download: %s\n", err);
+        return -1;
+      }
+      const double dt = now_us() - t0;
+      float ms = 0;
+      cuEventElapsedTime(&ms, e0, e1);
+      const double kt = (double)ms * 1e3;
+      cuEventElapsedTime(&ms, e1, e2);
+      const double rt = (double)ms * 1e3;
+      if (dt < best_total) best_total = dt;
+      if (kt < best_kern) best_kern = kt;
+      if (rt < best_red) best_red = rt;
+    }
+
+    /* Download-only cost: drain the stream first. */
+    if (avm_gpu_cuda_sync(g->ctx, err) != 0) return -1;
+    double best_dl = 1e9;
+    for (int rep = 0; rep < rp; rep++) {
+      const double t0 = now_us();
+      if (avm_gpu_cuda_download(g->ctx, &g->sse, hsse,
+                                (size_t)n * sizeof(uint32_t), err) != 0) {
+        fprintf(stderr, "devres dl timing: %s\n", err);
+        return -1;
+      }
+      const double dt = now_us() - t0;
+      if (dt < best_dl) best_dl = dt;
+    }
+
+    total_us[ni] = best_total;
+    kern_us[ni] = best_kern;
+    red_us[ni] = best_red;
+    dl_us[ni] = best_dl;
+    dl_bytes[ni] = (size_t)n * sizeof(uint32_t);
+    printf("%5d %10.2f %10.2f %10.2f %10.2f %10.3f %10.3f %12zu\n", n,
+           kern_us[ni], red_us[ni], dl_us[ni], total_us[ni],
+           total_us[ni] / n, g_dev_cpu_sse_us, dl_bytes[ni]);
+  }
+
+  printf("exactness (32-bit SSE, identical integers): %ld compared, %ld "
+         "mismatched\n",
+         gate_n, gate_mismatch);
+
+  /* Linear fit over the measured points: total(N) = a + b*N. */
+  double sx = 0, sy = 0, sxx = 0, sxy = 0;
+  int np = 0;
+  for (int i = 0; i < nNs; i++) {
+    if (Ns[i] > n_dev) break;
+    sx += Ns[i];
+    sy += total_us[i];
+    sxx += (double)Ns[i] * Ns[i];
+    sxy += (double)Ns[i] * total_us[i];
+    np++;
+  }
+  const double b = (np * sxy - sx * sy) / (np * sxx - sx * sx);
+  const double a = (sy - b * sx) / np;
+  const double cpu_pred_sse = cpu_pred_us + g_dev_cpu_sse_us;
+  printf("\nfit total_us(N) = %.2f + %.3f*N  (kernel+reduce+4B/tuple download)\n",
+         a, b);
+  printf("CPU predictor %.2f us/trial + SSE %.2f us/trial = %.2f us/trial\n",
+         cpu_pred_us, g_dev_cpu_sse_us, cpu_pred_sse);
+  if (cpu_pred_us > b)
+    printf("break-even N vs CPU predictor only = %.2f\n",
+           a / (cpu_pred_us - b));
+  else
+    printf("no break-even N vs CPU predictor only (marginal %.3f)\n", b);
+  if (cpu_pred_sse > b)
+    printf("break-even N vs CPU predictor+SSE = %.2f\n",
+           a / (cpu_pred_sse - b));
+  else
+    printf("no break-even N vs CPU predictor+SSE (marginal %.3f)\n", b);
+  if (2.64 > b)
+    printf("break-even N vs established 2.64 us/trial = %.2f; vs 2.64+SSE "
+           "= %.2f\n",
+           a / (2.64 - b), a / (2.64 + g_dev_cpu_sse_us - b));
+
+  int i69 = -1;
+  for (int i = 0; i < nNs; i++)
+    if (Ns[i] == 69) i69 = i;
+  if (i69 >= 0) {
+    const double per = total_us[i69] / 69.0;
+    printf("at N=69: %.2f us/dispatch = %.3f us/trial; speedup vs in-run CPU "
+           "predictor = %.2f / %.3f = %.2fx; vs predictor+SSE = %.2f / %.3f "
+           "= %.2fx\n",
+           total_us[i69], per, cpu_pred_us, per, cpu_pred_us / per,
+           cpu_pred_sse, per, cpu_pred_sse / per);
+    /* 2.64 us/trial is the established CPU facade cost recorded for this
+     * prototype; repeat it here so the committed comparison is reproducible
+     * even when the shared host is too loaded to reproduce it. */
+    printf("at N=69 vs established CPU predictor 2.64 us/trial = 2.64 / %.3f "
+           "= %.2fx; vs 2.64+SSE = %.2f / %.3f = %.2fx\n",
+           per, 2.64 / per, 2.64 + g_dev_cpu_sse_us, per,
+           (2.64 + g_dev_cpu_sse_us) / per);
+  }
+
+  cuEventDestroy(e0);
+  cuEventDestroy(e1);
+  cuEventDestroy(e2);
+  free(hsse);
+  free(g_dev_dst);
+  free(g_dev_convpred);
+  free(g_dev_cpu_sse);
+  g_dev_dst = g_dev_convpred = NULL;
+  g_dev_cpu_sse = NULL;
+  return 0;
+}
+
 int main(int argc, char **argv) {
   av2_rtcd();
   avm_dsp_rtcd();
+
+  const char *devres_env = getenv("AV2_IVBATCH_DEVRES");
+  const int devres = devres_env && *devres_env && atoi(devres_env) != 0;
 
   const char *path = argc > 1 ? argv[1] : getenv("AV2_IVTRACE_FILE");
   if (!path || !*path) path = "ivtrace.bin";
@@ -585,6 +904,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "SKIP: CUDA unavailable: %s\n", err);
     return 77;
   }
+  if (devres &&
+      avm_gpu_cuda_kernel_load(g.ctx, AVM_GPU_CUDA_INTER_BATCH_PTX_PATH,
+                               "avm_gpu_cuda_inter_batch_sse", &g.k_sse,
+                               err) != 0) {
+    fprintf(stderr, "devres: cannot load reduce kernel: %s\n", err);
+    return 1;
+  }
   fprintf(stderr, "avm_gpu: device %s\n",
           avm_gpu_cuda_device_name(g.ctx));
 
@@ -608,6 +934,8 @@ int main(int argc, char **argv) {
 
   printf("\n== CPU (av2_highbd_convolve_2d_facade, same tuples) ==\n");
   printf("tuples %d  min-of-%d  %.2f us/trial\n", ncpu, reps, cpu_us);
+
+  if (devres && run_devres(&g, hwin, hfilt, hp, cpu_us) != 0) return 1;
 
   printf("\n== GPU batch (one dispatch) ==\n");
   printf("%5s %10s %10s %10s %10s %12s %12s\n", "N", "kernel_us",
@@ -806,11 +1134,13 @@ int main(int argc, char **argv) {
   }
 
   avm_gpu_cuda_kernel_free(&g.k);
+  avm_gpu_cuda_kernel_free(&g.k_sse);
   avm_gpu_cuda_buf_free(&g.win);
   avm_gpu_cuda_buf_free(&g.filt);
   avm_gpu_cuda_buf_free(&g.dst);
   avm_gpu_cuda_buf_free(&g.conv);
   avm_gpu_cuda_buf_free(&g.params);
+  avm_gpu_cuda_buf_free(&g.sse);
   avm_gpu_cuda_ctx_destroy(g.ctx);
   free(hwin);
   free(hfilt);

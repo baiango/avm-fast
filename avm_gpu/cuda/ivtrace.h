@@ -76,6 +76,8 @@ typedef struct avm_ivtrace_record {
 
 /* Called at entry of av2_enc_build_inter_predictor. Returns nonzero when this
  * call is being traced, so the caller knows to time it. */
+int avm_gpu_ivtrace_active(void);
+
 int avm_gpu_ivtrace_trial_begin(const MACROBLOCKD *xd, int bsize, int mi_row,
                                 int mi_col, int plane_from);
 

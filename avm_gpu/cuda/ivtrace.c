@@ -51,6 +51,19 @@ static void ivtrace_close(void) {
   }
 }
 
+/* Cheap, cached "is tracing on" test for the call sites in shared code. It must
+ * be the FIRST thing they do: the trace reads state (xd->mi) that only the
+ * encoder path guarantees, and an unguarded call there segfaulted the decoder
+ * once already. With the switch off nothing is read at all. */
+int avm_gpu_ivtrace_active(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("AV2_IVTRACE");
+    on = e && *e && strcmp(e, "0");
+  }
+  return on;
+}
+
 static int ivtrace_ready(void) {
   if (g_state) return g_state == 2;
   g_state = 1;

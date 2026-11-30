@@ -33,6 +33,31 @@ loop restoration search      3.6 s
 
 So the next target is intra mode RD, profiled before it is touched.
 
+**Measured wins so far.**
+
+| change | speed-up | rate cost | bitstream |
+|---|---|---|---|
+| hardware CRC-32C in the transform-search cache (`__crc32cd`, arm64) | **+20 %** (17.6-21.0 %, 3 interleaved pairs) | 0 | identical |
+
+That one came from a real function profile (`xctrace`): `av2_tx_cache_hash_c` was
+7.8 % of the encode, hashing every residual block with a bit-by-bit software
+CRC-32C (64 iterations per 8 bytes). ARMv8.1-A has the same CRC in hardware, as
+x86 does in SSE4.2.
+
+**Profile after the fix** (720p, 4 frames, 13,088 samples - flat, no hotspot):
+
+```
+2.8% fwd_txfm_dct2_size32_c      2.1% av2_convolve_symmetric_highbd_c
+2.1% _platform_memmove           1.9% av2_ccso_param_search
+1.8% ccso_pre_compute_class_err  1.7% av2_highbd_dr_prediction_z2_idif_c
+1.3% av2_highbd_quantize_fp_facade  1.2% cal_filter_support
+```
+
+Rejected on measurement (do not retry): NEON 8-bit intra predictors (0.5 % wall,
+store-bound), allocator arena (2 %), transform-tool pruning (IST off: +2 %
+BD-rate and slower in QP mode), and forcing all SIMD off changes nothing -
+the encoder is not bound by vectorisable kernels.
+
 **Build (CPU only, no GPU needed):**
 
 ```

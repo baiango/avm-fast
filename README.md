@@ -1,4 +1,45 @@
-# AVM
+# avm-fast
+
+This is a speed-oriented fork of the AVM reference encoder.
+
+**What it is.** Upstream AVM, unmodified in behaviour, plus measured encoder-speed
+work. The goal is fewer seconds per encode at equal quality, not a different
+bitstream unless a change pays for itself in rate.
+
+**Branch layout.**
+
+| branch | contents |
+|---|---|
+| `cpu` (current) | upstream AVM at `1cfda4fa48`, plus CPU-side speed work |
+| `vulkan` (tag `gpu-port-end`) | the completed GPU port and every GPU measurement, parked |
+
+**What already measured out, so nobody repeats it.**
+
+- A discrete GPU does not speed this encoder up. Batched prediction is 1.6x
+  faster than the CPU at 1080p but is ~1% of that encode; at 640x360 the GPU is
+  slower per tuple than the CPU's SIMD convolve. Full measurements are in
+  `avm_gpu/cuda/README.md` on the `vulkan` branch.
+- Speed tables saturate: cpu-used 7-9 are byte-identical to 6 here.
+- CPU threading is the one measured win: at 1080p `--threads=16 --row-mt=1
+  --tile-columns=1` gives **1.55x** for +2.8% rate (4 tiles: 1.93x for +13.2%).
+
+**Where the time goes** (1080p, 3 frames, cpu-used 8, single thread, 57 s):
+
+```
+av2_rd_pick_intra_mode_sb   36.3 s   98.5% of partition time (155,671 picks @ 233 us)
+av2_rd_pick_inter_mode_sb    0.5 s    1.3%
+loop restoration search      3.6 s
+```
+
+So the next target is intra mode RD, profiled before it is touched.
+
+**Build (CPU only, no GPU needed):**
+
+```
+cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DAV2_ENABLE_CUDA=0
+cmake --build build-cpu -j $(nproc) --target avmenc
+```
+
 
 ## Building
 

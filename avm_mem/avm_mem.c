@@ -47,13 +47,61 @@ static void *GetActualMallocAddress(void *const mem) {
   return (void *)(*malloc_addr_location);
 }
 
+/* AV2_ALLOC_PROF=1: how much of an encode is the allocator. A goose-style
+ * memory model (bump allocation on scope exit, no free) only pays if allocation
+ * is a measurable share of the run, so this counts calls, bytes and time. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static struct {
+  unsigned long n_alloc, n_free;
+  unsigned long long bytes;
+  double us;
+} g_aprof;
+static double aprof_now(void) {
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
+  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+static unsigned long g_hist[8];
+static void aprof_report(void) {
+  if (!g_aprof.n_alloc && !g_aprof.n_free) return;
+  fprintf(stderr, "alloc_prof sizes: <=64B %lu, <=256B %lu, <=1K %lu, <=4K %lu, <=64K %lu, <=1M %lu, >1M %lu\n",
+          g_hist[0], g_hist[1], g_hist[2], g_hist[3], g_hist[4], g_hist[5], g_hist[6]);
+  fprintf(stderr, "alloc_prof: %lu allocs, %lu frees, %.1f MB, %.1f ms in malloc/free\n",
+          g_aprof.n_alloc, g_aprof.n_free,
+          (double)g_aprof.bytes / (1024.0 * 1024.0), g_aprof.us / 1000.0);
+}
+static int aprof_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_ALLOC_PROF") != NULL;
+    if (on) atexit(aprof_report);
+  }
+  return on;
+}
+
 void *avm_memalign(size_t align, size_t size) {
   void *x = NULL;
   const size_t aligned_size = GetAlignedMallocSize(size, align);
 #if defined(AVM_MAX_ALLOCABLE_MEMORY)
   if (!check_size_argument_overflow(1, aligned_size)) return NULL;
 #endif
+  const int aprof = aprof_on();
+  const double t0 = aprof ? aprof_now() : 0.0;
   void *const addr = malloc(aligned_size);
+  if (aprof) {
+    g_aprof.us += aprof_now() - t0;
+    if (addr) {
+      g_aprof.n_alloc++;
+      {
+        int b = size <= 64 ? 0 : size <= 256 ? 1 : size <= 1024 ? 2 : size <= 4096 ? 3
+                : size <= 65536 ? 4 : size <= 1048576 ? 5 : 6;
+        g_hist[b]++;
+      }
+      g_aprof.bytes += (unsigned long long)size;
+    }
+  }
   if (addr) {
     x = avm_align_addr((unsigned char *)addr + ADDRESS_STORAGE_SIZE, align);
     SetActualMallocAddress(x, addr);
@@ -73,7 +121,14 @@ void *avm_calloc(size_t num, size_t size) {
 void avm_free(void *memblk) {
   if (memblk) {
     void *addr = GetActualMallocAddress(memblk);
-    free(addr);
+    if (aprof_on()) {
+      const double t0 = aprof_now();
+      free(addr);
+      g_aprof.us += aprof_now() - t0;
+      g_aprof.n_free++;
+    } else {
+      free(addr);
+    }
   }
 }
 

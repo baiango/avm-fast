@@ -11,8 +11,248 @@
  */
 
 #include <arm_neon.h>
+#include <assert.h>
+#include <string.h>
 
+#include "config/av2_rtcd.h"
+#include "config/avm_config.h"
+#include "config/avm_dsp_rtcd.h"
+
+#include "av2/common/av2_txfm.h"
+#include "av2/common/txb_common.h"
+#include "av2/encoder/hybrid_fwd_txfm.h"
 #include "avm_dsp/txfm_common.h"
+
+void fwd_txfm_dct2_size32_c(const int *src, int *dst, int shift, int line,
+                            int skip_line, int zero_line);
+
+// ---------------------------------------------------------------------------
+// 32-point forward DCT-II.
+//
+// The scalar kernel forms the same butterfly tree but then evaluates every
+// output as a dot product of one of the butterfly stages (g/h: 2 terms,
+// f: 4 terms, d: 8 terms, b: 16 terms) with a row of tx_kernel_dct2_size32.
+// We vectorise across four independent lines ("j"), keeping the exact same
+// 32-bit integer multiply/accumulate order-independent arithmetic (no
+// overflow occurs for the valid input range), then transpose 4x4 blocks before
+// storing the per-line contiguous coefficients.
+// ---------------------------------------------------------------------------
+
+static INLINE int32x4_t dot2(const int32x4_t *x, const int *m,
+                             int32x4_t addv, int32x4_t neg_shift) {
+  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
+  acc = vmlaq_n_s32(acc, x[1], m[1]);
+  return vshlq_s32(acc, neg_shift);
+}
+
+static INLINE int32x4_t dot4(const int32x4_t *x, const int *m,
+                             int32x4_t addv, int32x4_t neg_shift) {
+  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
+  acc = vmlaq_n_s32(acc, x[1], m[1]);
+  acc = vmlaq_n_s32(acc, x[2], m[2]);
+  acc = vmlaq_n_s32(acc, x[3], m[3]);
+  return vshlq_s32(acc, neg_shift);
+}
+
+static INLINE int32x4_t dot8(const int32x4_t *x, const int *m,
+                             int32x4_t addv, int32x4_t neg_shift) {
+  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
+  acc = vmlaq_n_s32(acc, x[1], m[1]);
+  acc = vmlaq_n_s32(acc, x[2], m[2]);
+  acc = vmlaq_n_s32(acc, x[3], m[3]);
+  acc = vmlaq_n_s32(acc, x[4], m[4]);
+  acc = vmlaq_n_s32(acc, x[5], m[5]);
+  acc = vmlaq_n_s32(acc, x[6], m[6]);
+  acc = vmlaq_n_s32(acc, x[7], m[7]);
+  return vshlq_s32(acc, neg_shift);
+}
+
+static INLINE int32x4_t dot16(const int32x4_t *x, const int *m,
+                              int32x4_t addv, int32x4_t neg_shift) {
+  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
+  acc = vmlaq_n_s32(acc, x[1], m[1]);
+  acc = vmlaq_n_s32(acc, x[2], m[2]);
+  acc = vmlaq_n_s32(acc, x[3], m[3]);
+  acc = vmlaq_n_s32(acc, x[4], m[4]);
+  acc = vmlaq_n_s32(acc, x[5], m[5]);
+  acc = vmlaq_n_s32(acc, x[6], m[6]);
+  acc = vmlaq_n_s32(acc, x[7], m[7]);
+  acc = vmlaq_n_s32(acc, x[8], m[8]);
+  acc = vmlaq_n_s32(acc, x[9], m[9]);
+  acc = vmlaq_n_s32(acc, x[10], m[10]);
+  acc = vmlaq_n_s32(acc, x[11], m[11]);
+  acc = vmlaq_n_s32(acc, x[12], m[12]);
+  acc = vmlaq_n_s32(acc, x[13], m[13]);
+  acc = vmlaq_n_s32(acc, x[14], m[14]);
+  acc = vmlaq_n_s32(acc, x[15], m[15]);
+  return vshlq_s32(acc, neg_shift);
+}
+
+static INLINE void transpose4x4_s32(int32x4_t *r0, int32x4_t *r1,
+                                    int32x4_t *r2, int32x4_t *r3) {
+  int32x4x2_t t0 = vtrnq_s32(*r0, *r1);
+  int32x4x2_t t1 = vtrnq_s32(*r2, *r3);
+  int32x4_t o0 =
+      vcombine_s32(vget_low_s32(t0.val[0]), vget_low_s32(t1.val[0]));
+  int32x4_t o1 =
+      vcombine_s32(vget_low_s32(t0.val[1]), vget_low_s32(t1.val[1]));
+  int32x4_t o2 =
+      vcombine_s32(vget_high_s32(t0.val[0]), vget_high_s32(t1.val[0]));
+  int32x4_t o3 =
+      vcombine_s32(vget_high_s32(t0.val[1]), vget_high_s32(t1.val[1]));
+  *r0 = o0;
+  *r1 = o1;
+  *r2 = o2;
+  *r3 = o3;
+}
+
+void fwd_txfm_dct2_size32_neon(const int *src, int *dst, int shift, int line,
+                               int skip_line, int zero_line) {
+  (void)zero_line;
+  const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
+  const int nz_line = line - skip_line;
+  const int *tx_mat = tx_kernel_dct2_size32[FWD_TXFM][0];
+
+  const int32x4_t addv = vdupq_n_s32(add);
+  const int32x4_t neg_shift = vdupq_n_s32(-shift);
+
+  int j = 0;
+  for (; j + 4 <= nz_line; j += 4) {
+    int32x4_t a[16], b[16];
+    int32x4_t c[8], d[8];
+    int32x4_t e[4], f[4];
+    int32x4_t g[2], h[2];
+    int32x4_t out[32];
+
+    for (int k = 0; k < 16; k++) {
+      const int32x4_t s0 = vld1q_s32(src + k * line + j);
+      const int32x4_t s1 = vld1q_s32(src + (31 - k) * line + j);
+      a[k] = vaddq_s32(s0, s1);
+      b[k] = vsubq_s32(s0, s1);
+    }
+    for (int k = 0; k < 8; k++) {
+      c[k] = vaddq_s32(a[k], a[15 - k]);
+      d[k] = vsubq_s32(a[k], a[15 - k]);
+    }
+    for (int k = 0; k < 4; k++) {
+      e[k] = vaddq_s32(c[k], c[7 - k]);
+      f[k] = vsubq_s32(c[k], c[7 - k]);
+    }
+    g[0] = vaddq_s32(e[0], e[3]);
+    h[0] = vsubq_s32(e[0], e[3]);
+    g[1] = vaddq_s32(e[1], e[2]);
+    h[1] = vsubq_s32(e[1], e[2]);
+
+    out[0] = dot2(g, tx_mat + 0 * 32, addv, neg_shift);
+    out[16] = dot2(g, tx_mat + 16 * 32, addv, neg_shift);
+    out[8] = dot2(h, tx_mat + 8 * 32, addv, neg_shift);
+    out[24] = dot2(h, tx_mat + 24 * 32, addv, neg_shift);
+    for (int k = 4; k < 32; k += 8) {
+      out[k] = dot4(f, tx_mat + k * 32, addv, neg_shift);
+    }
+    for (int k = 2; k < 32; k += 4) {
+      out[k] = dot8(d, tx_mat + k * 32, addv, neg_shift);
+    }
+    for (int k = 1; k < 32; k += 2) {
+      out[k] = dot16(b, tx_mat + k * 32, addv, neg_shift);
+    }
+
+    for (int k = 0; k < 32; k += 4) {
+      int32x4_t r0 = out[k + 0];
+      int32x4_t r1 = out[k + 1];
+      int32x4_t r2 = out[k + 2];
+      int32x4_t r3 = out[k + 3];
+      transpose4x4_s32(&r0, &r1, &r2, &r3);
+      vst1q_s32(dst + (j + 0) * 32 + k, r0);
+      vst1q_s32(dst + (j + 1) * 32 + k, r1);
+      vst1q_s32(dst + (j + 2) * 32 + k, r2);
+      vst1q_s32(dst + (j + 3) * 32 + k, r3);
+    }
+  }
+
+  // Leftover lines (and the skip_line tail) are handled by the scalar kernel.
+  if (j < nz_line) {
+    fwd_txfm_dct2_size32_c(src + j, dst + j * 32, shift, line, skip_line + j,
+                           zero_line);
+  }
+  if (skip_line) {
+    memset(dst + nz_line * 32, 0, sizeof(int) * 32 * skip_line);
+  }
+}
+
+void fwd_transform_1d_neon(const int *src, int *dst, int shift, int line,
+                           int skip_line, int zero_line, const int tx_type_index,
+                           const int size_index) {
+  if (size_index == 3 && tx_type_index == 0) {
+    fwd_txfm_dct2_size32_neon(src, dst, shift, line, skip_line, zero_line);
+    return;
+  }
+  fwd_transform_1d_c(src, dst, shift, line, skip_line, zero_line, tx_type_index,
+                     size_index);
+}
+
+void fwd_txfm_neon(const int16_t *resi, tran_low_t *coeff, int diff_stride,
+                   TxfmParam *txfm_param) {
+  const TX_SIZE tx_size = txfm_param->tx_size;
+
+  const int width = tx_size_wide[tx_size];
+  const int height = tx_size_high[tx_size];
+
+  PRIMARY_TX_TYPE primary_tx_type = txfm_param->primary_tx_type;
+
+  if (txfm_param->lossless) {
+    assert(primary_tx_type == DCT_DCT);
+    av2_highbd_fwht4x4(resi, coeff, diff_stride);
+    return;
+  }
+
+  int tx_type_row = g_hor_tx_type[primary_tx_type];
+  int tx_type_col = g_ver_tx_type[primary_tx_type];
+
+  if (txfm_param->use_ddt) {
+    const int use_ddt_row = (width == 4 && REPLACE_ADST4) ||
+                            (width == 8 && REPLACE_ADST8) ||
+                            (width == 16 && REPLACE_ADST16);
+    if (use_ddt_row && (tx_type_row == DST7 || tx_type_row == DCT8)) {
+      tx_type_row = (tx_type_row == DST7) ? DDTX : FDDT;
+    }
+    const int use_ddt_col = (height == 4 && REPLACE_ADST4) ||
+                            (height == 8 && REPLACE_ADST8) ||
+                            (height == 16 && REPLACE_ADST16);
+    if (use_ddt_col && (tx_type_col == DST7 || tx_type_col == DCT8)) {
+      tx_type_col = (tx_type_col == DST7) ? DDTX : FDDT;
+    }
+  }
+
+  int buf[MAX_TX_SQUARE];
+  assert(width >= 4 && height >= 4);
+
+  // For 64-length dimensions, downsample the residual by 2 along such
+  // dimensions, then apply 32-point kernels.
+  int w, h;
+  av2_fwd_txfm_downsample_input(resi, diff_stride, tx_size, coeff, &w, &h);
+  const uint32_t tx_wide_index =
+      AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_wide_log2[tx_size]) - 2;
+  const uint32_t tx_high_index =
+      AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_high_log2[tx_size]) - 2;
+
+  const int shift_1st = fwd_tx_shift[tx_size][0];
+  const int shift_2nd = fwd_tx_shift[tx_size][1];
+
+  fwd_transform_1d_neon(coeff, buf, shift_1st, w, 0, 0, tx_type_col,
+                        tx_high_index);
+  fwd_transform_1d_neon(buf, coeff, shift_2nd, h, 0, 0, tx_type_row,
+                        tx_wide_index);
+
+  const int log2width = tx_size_wide_log2[tx_size];
+  const int log2height = tx_size_high_log2[tx_size];
+  const int sqrt2 = ((log2width + log2height) & 1) ? 1 : 0;
+  if (sqrt2) {
+    for (int i = 0; i < w * h; i++) {
+      coeff[i] = round_shift((int64_t)coeff[i] * NewSqrt2, NewSqrt2Bits);
+    }
+  }
+}
 
 static void transpose4x4(int16x8_t in[2], int16x4_t out[4]) {
   int32x4x2_t b0 =

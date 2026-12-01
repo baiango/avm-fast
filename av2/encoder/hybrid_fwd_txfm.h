@@ -67,6 +67,13 @@ static INLINE void av2_fwd_txfm_downsample_input(const int16_t *resi,
 void av2_fwd_txfm(const int16_t *src_diff, tran_low_t *coeff, int diff_stride,
                   TxfmParam *txfm_param);
 
+// C 1D forward transform dispatcher. Shared with the arch-specific wrappers so
+// they can reuse the scalar kernels for transform types that have no SIMD
+// implementation yet.
+void fwd_transform_1d_c(const int *src, int *dst, int shift, int line,
+                        int skip_line, int zero_line, const int tx_type_index,
+                        const int size_index);
+
 void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
                    int64_t *sec_tx_sse);
 

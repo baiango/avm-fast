@@ -89,6 +89,10 @@ typedef struct {
   bool skip_filter_calculation;
   int shift_bits;
   int init_shift_bits;
+  // Min/max reconstructed sample of this plane, used to prove that a candidate
+  // LUT cannot clamp and may therefore be scored from the class statistics.
+  int rec_min;
+  int rec_max;
   uint64_t last_best_cost;
   unsigned int checked_reuse_ref[2][7];
   int checked_reuse_ref_idx[2];

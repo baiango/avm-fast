@@ -52,6 +52,26 @@ All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
 
 **Rejected on measurement (do not retry):** NEON 8-bit intra predictors (0.5 % wall, store-bound), allocator arena (2 %), transform-tool pruning (IST off: +2 % BD-rate and slower in QP mode), forcing all SIMD off changes nothing.
 
+**Quality: avm-fast and av2-enc vs SVT-AV1** (32 frames of downscaled 8K space
+footage at 480p, mean Y-PSNR over frames 1..31 computed from the decoded stream
+for every encoder, BD-rate over the overlap 35.4-43.2 dB):
+
+| comparison | BD-rate |
+|---|---|
+| `avm-fast` vs SVT-AV1 preset 8 | **-27.9 %** |
+| `av2-enc` vs SVT-AV1 preset 8 | **-27.5 %** |
+| `av2-enc` vs `avm-fast` | **+0.5 %** |
+
+So the fast AV2 branch codes essentially as well as ours (the +0.5 %), and both
+are ~28 % more efficient than SVT-AV1 in that band. The advantage is
+rate-dependent: SVT is marginally ahead at ~35 dB, AVM ~44 % ahead at ~42.5 dB.
+
+Caveats, because this is the sort of number that gets quoted without them: one
+smooth clip, 32 frames, SVT at preset 8 (its fast preset, not its best), AV2 QP
+against SVT QP (scales differ by ~10 dB at the same index - hence matched-PSNR,
+not matched-QP). Speed is not compared here: SVT runs at ~160-190 fps on this
+clip, AVM at ~0.1 fps.
+
 **Build (CPU only, no GPU needed):**
 
 ```

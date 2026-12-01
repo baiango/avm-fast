@@ -56,15 +56,18 @@ All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
 footage at 480p, mean Y-PSNR over frames 1..31 computed from the decoded stream
 for every encoder, BD-rate over the overlap 35.4-43.2 dB):
 
-| comparison | BD-rate |
-|---|---|
-| `avm-fast` vs SVT-AV1 preset 8 | **-27.9 %** |
-| `av2-enc` vs SVT-AV1 preset 8 | **-27.5 %** |
-| `av2-enc` vs `avm-fast` | **+0.5 %** |
+| comparison | 35.4-43.2 dB | 30.4-43.2 dB (whole SVT range) |
+|---|---|---|
+| `avm-fast` vs SVT-AV1 preset 8 | **-27.9 %** | **-19.3 %** |
+| `av2-enc` vs SVT-AV1 preset 8 | **-27.5 %** | **-17.8 %** |
+| `av2-enc` vs `avm-fast` | **+0.5 %** | +5.5 % (unreliable, see below) |
 
-So the fast AV2 branch codes essentially as well as ours (the +0.5 %), and both
-are ~28 % more efficient than SVT-AV1 in that band. The advantage is
-rate-dependent: SVT is marginally ahead at ~35 dB, AVM ~44 % ahead at ~42.5 dB.
+The advantage is rate-dependent, and the two ranges are the same measurement
+integrated over different bands: at 40-43 dB AVM needs ~28 % less rate than SVT,
+averaged over 30-43 dB ~18 % less, and at ~35 dB SVT matches it. The
+`av2-enc` vs `avm-fast` +5.5 % spans 29.6-50.1 dB, where part of each curve is
+extrapolated and the branches cross point-to-point (+/-3 %); inside the
+well-supported 35-43 dB band it is +0.5 %, which is the number to use.
 
 Caveats, because this is the sort of number that gets quoted without them: one
 smooth clip, 32 frames, SVT at preset 8 (its fast preset, not its best), AV2 QP

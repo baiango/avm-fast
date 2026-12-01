@@ -36,13 +36,14 @@ of the encode and the whole intra search ~6 % (see the saturation section), so
 the lever is the serial loop-filter searches, not intra.
 
 **Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined:
-~2.5x less wall time and ~1.8x less CPU time than unmodified AVM** - six
-interleaved pairs on this shared machine, median of the per-pair ratios 2.53x
-wall / 1.81x CPU, range 1.79-2.89x / 1.44-1.90x; on an idle machine the same
-build measured 15.5-15.7 s -> 6.3-7.3 s. Bitstream `a727ae57` in every pair.
-Threading spends CPU to buy wall, so the two ratios differ by design: with
-`AV2_LFMT=0` the tree is 1.9x less CPU (8.05 s user, 8.38 s wall), while
-default-on adds ~1.1 s of user time to remove ~1.6 s of wall):
+~2.4-2.5x less wall time and ~1.8x less CPU time than unmodified AVM** - three
+interleaved pairs on a quiet machine, 16.08-16.92 s -> 6.19-6.94 s, per pair
+2.33x / 2.44x / 2.66x wall and 1.72-1.79x less CPU (median 2.44x / 1.77x); an
+earlier six-pair run on a contended machine gave a median of 2.53x / 1.81x.
+Bitstream `a727ae57` in every pair. Threading spends CPU to buy wall, so the two
+ratios differ by design: with `AV2_LFMT=0` the tree is 1.9x less CPU (8.05 s
+user, 8.38 s wall), while default-on adds ~1.1 s of user time to remove ~1.6 s
+of wall):
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|
@@ -53,10 +54,14 @@ default-on adds ~1.1 s of user time to remove ~1.6 s of wall):
 | `1c6ddf7400` | hardware CRC-32C in the RD hash (4.8-6.2x) + NEON skip-SAD, all 29 sizes (1.3-3.1x); 2,407 + 32,776 exactness comparisons, 0 mismatches | 3.1-3.2 % (median) | identical |
 | `b28d450778` | CCSO parameter search: per-FU SSD computed from class sums instead of 896 full-plane filter passes per plane-frame; 304 -> 74 ms/plane-frame | 27.2 % (user) | identical |
 | `815b8b68f0` `2ed1a504db` `17ab2a3e07` `af547ca7f4` | loop-filter mode threading (`AV2_LFMT`): per-RU WienerNS statistics + frame-filter cost, CCSO class derivation, GDF block cost, CDEF per-filter-block MSE | 20 % wall (8.38 -> 6.70 s), 1.00 -> 1.40 cores | identical at 0/2/4/8 threads |
+| `d10eae7626` `f8bd9cce22` `b01e721cfd` | NEON for the three forward-transform kernels that had none on arm64: DCT-32 (2.3-2.5x), cross-chroma rotation (1.74-1.78x), TCQ neighbour diagonal (8.8-9.4x); 4.80M + 32k + 21.6k `memcmp` comparisons, 0 mismatches | 3.3-3.6 % wall | identical |
 
 Every change keeps the stream byte-identical, so the total BD-rate is exactly
 0.000 % - including the threading stages, which reproduce `a727ae57` at 0, 2, 4
-and 8 threads.
+and 8 threads. Reference streams: 720p `--limit=4` is `a727ae57...`; the 480p
+32-frame reference `d997b948...` is the whole clip with **no** `--limit` (adding
+`--limit=32` changes rate-control state and changes the stream, on the unmodified
+encoder too); QP 27 and 37 are `f7a4ee3c...` and `a6fb1ec1...`.
 
 ## CPU saturation: what threads can and cannot reach
 
@@ -145,6 +150,16 @@ convolve, WienerNS stats, GDF inference, CCSO derivation), so no new independent
 work appeared. From this profile further loop-filter threading could recover at
 most ~0.3 s; the remaining 6.4 s needs the partition search itself, which is
 row/tile-parallel or not parallel at all.
+
+**Profile after the NEON transforms**: transform-related main-thread work fell
+from 8.4 % to 4.8 % of that thread. `fwd_txfm_dct2_size32_c` (7.0 % in that
+tracing run) disappears and its NEON replacement costs 3.5 %; the cross-chroma
+rotation goes 1.5 % -> 0.9 % and the TCQ diagonal update 1.8 % -> 0.1 %. The next
+transform items are `fwd_txfm_dct2_size16_c` (~0.9 %) and then ADST/DCT-8 - the
+same gap at smaller sizes. The rest of that list looking worse in the second
+snapshot (`_platform_memmove` 4.1 -> 5.2 %, `__psynch_mutexwait` 6.5 -> 7.9 %) is
+an artefact of shares: the main thread got shorter, so unchanged work is a
+larger fraction of it.
 
 
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.

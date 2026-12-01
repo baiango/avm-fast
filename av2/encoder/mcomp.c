@@ -2869,6 +2869,18 @@ int upsampled_pref_error(MACROBLOCKD *xd, const AV2_COMMON *cm,
                                            subpel_search_type, is_scaled_ref);
     }
   } else {
+    // With an integer motion vector and a reference at the current size, the
+    // reference block *is* the prediction: no filter is applied and nothing is
+    // rescaled. The variance kernels take the stride of both operands, so the
+    // block can be measured in place instead of being copied into a
+    // unit-stride temporary first.
+    const int is_intrabc = is_intrabc_block(xd->mi[0], xd->tree_type);
+    const struct scale_factors *const sf =
+        (is_intrabc || is_scaled_ref) ? &cm->sf_identity
+                                      : xd->block_ref_scale_factors[0];
+    if (!subpel_x_q3 && !subpel_y_q3 && !av2_is_scaled(sf)) {
+      return vfp->vf(ref, ref_stride, src, src_stride, sse);
+    }
     avm_highbd_upsampled_pred(xd, cm, mi_row, mi_col, this_mv, pred, w, h,
                               subpel_x_q3, subpel_y_q3, ref, ref_stride, xd->bd,
                               subpel_search_type, is_scaled_ref);

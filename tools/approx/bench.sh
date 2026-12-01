@@ -91,6 +91,7 @@ rd)
 time)
   # Interleaved pairs; A first on even pairs, B first on odd ones. Reports
   # wall (real), user, and cores (user/real) for each side.
+  shift
   a=$1; b=$2; clip=$3; N=$4; shift 4
   qp=32
   if [ $# -gt 0 ] && [ "${1}" != "--" ]; then qp=$1; shift; fi

@@ -33,13 +33,14 @@ loop restoration search      3.6 s
 
 So the next target is intra mode RD, profiled before it is touched.
 
-**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; combined: **25.7-30.1 % faster** than unmodified AVM, three interleaved pairs, bitstream `a727ae57` unchanged):
+**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined: 48-52 % less CPU time than unmodified AVM** - three interleaved pairs, user time 18.99-21.46 s -> 9.06-11.16 s, bitstream `a727ae57` unchanged):
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|
 | `24a15372e4` | hardware CRC-32C in the transform-search cache (`__crc32cd`) - was a bit-by-bit software CRC costing 7.8 % of the encode | ~20 % | identical |
 | `baf42e6ae2` | NEON directional intra prediction (IDIF z1/z2/z3, 5.5-5.7x in the kernel; 240,300 call exactness test, 0 mismatched pixels) | 5.4-5.6 % | identical |
 | `3dd47e0366` | CCSO search: fold `edge_clf` 1 into 0, one finest-band BO histogram; 462 -> 113 picture traversals per plane-frame, 194 -> 55 ms of class work | 12.6 % | identical |
+| `609257045d` | NEON symmetric nonsep convolve (11.2x in the kernel) and fp quantise (1.5x); 6,828,570 exactness checks, 0 mismatches | 11-17 % (user time) | identical |
 
 All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
 

@@ -132,6 +132,20 @@ this branch verifiable by md5, and it means the encoder's quality is exactly
 upstream AVM's. So for constant-quality encodes this branch is a 2x CPU
 reduction on one core, not a saturated machine - by choice, not by omission.
 
+**Profile after the threading** (same clip, workers on): the main thread runs
+6.44 s of the 6.70 s wall while all threads together run 9.89 s, i.e. 1.53x
+parallelism and **96 % of what remains is one thread**. That thread is no longer
+spending its time on loop filters - the top of it is
+`fwd_txfm_dct2_size32_c` 5.9 %, `av2_highbd_quantize_fp_neon` 4.2 %,
+`_platform_memmove` 2.5 %, `av2_fwd_cross_chroma_tx_block_c` 2.0 %,
+`avm_highbd_sse_neon` 2.0 %, `resample_output_c` 1.9 %, `diamond_search_sad`
+1.5 % - per-block kernels inside the RD chain, not independent units. The
+workers' own samples are exactly the stages already parallelised (CDEF filter,
+convolve, WienerNS stats, GDF inference, CCSO derivation), so no new independent
+work appeared. From this profile further loop-filter threading could recover at
+most ~0.3 s; the remaining 6.4 s needs the partition search itself, which is
+row/tile-parallel or not parallel at all.
+
 
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.
 

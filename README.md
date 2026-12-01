@@ -36,11 +36,13 @@ of the encode and the whole intra search ~6 % (see the saturation section), so
 the lever is the serial loop-filter searches, not intra.
 
 **Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined:
-1.68-1.76x less CPU time and 2.15-2.49x less wall time than unmodified AVM** -
-three interleaved pairs, user time 15.26-15.51 s -> 8.82-9.09 s, wall time
-15.50-15.70 s -> 6.29-7.29 s, bitstream `a727ae57` unchanged. Threading spends
-CPU to buy wall, so the two ratios differ: single-threaded the tree is 1.9x less
-CPU, at 8.05 s user / 8.38 s wall):
+~2.5x less wall time and ~1.8x less CPU time than unmodified AVM** - six
+interleaved pairs on this shared machine, median of the per-pair ratios 2.53x
+wall / 1.81x CPU, range 1.79-2.89x / 1.44-1.90x; on an idle machine the same
+build measured 15.5-15.7 s -> 6.3-7.3 s. Bitstream `a727ae57` in every pair.
+Threading spends CPU to buy wall, so the two ratios differ by design: with
+`AV2_LFMT=0` the tree is 1.9x less CPU (8.05 s user, 8.38 s wall), while
+default-on adds ~1.1 s of user time to remove ~1.6 s of wall):
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|
@@ -94,23 +96,27 @@ a 20 us condvar (55 us for OpenMP) plus an 85 KB prediction-halo copy per worker
 On this clip intra is 6 %, so it also had only a 0.5 s ceiling. Threading pays
 when the unit is ~100 us or more; per-block mode search is not.
 
-`AV2_LFMT` is env-gated and **off by default** (unset/0/1 = serial), so the
-default binary is still the single-threaded result. On macOS each worker raises
-its own QoS class - `pthread_create()` otherwise inherits a lower class and the
-workers land on efficiency cores.
+`AV2_LFMT` is **on by default**: unset means `min(cores-1, 8)`, serial on 2
+cores or fewer, and an explicit `AV2_LFMT=0` (or `1`) restores the serial path.
+It also stays serial when `--threads`/row-mt is already in use (`max_threads >
+1`), so the two thread pools never compete. One pool is created lazily per
+encoder context and shared by all four stages, joined at teardown; it costs
++34 MB peak RSS at 720p, +12 MB at 480p. On macOS each worker raises its own QoS
+class - `pthread_create()` otherwise inherits a lower class and the workers land
+on efficiency cores.
 
 The gain is content-dependent and should be quoted with the clip: **20 % on the
 4-frame 720p clip above, but only 3.7 % on a 32-frame 480p clip** (138.5 -> 133.4 s),
 because a longer inter-coded sequence puts proportionally more time into the
-partition search that stays serial. **It also nearly vanishes in
-constant-quality mode**: the same clip at `--end-usage=q --qp=27` takes 65.5 s
-and `AV2_LFMT=8` gives 62.8 s (1.04x, user 64.74 -> 63.61 s), and at QP 37 it is
-54.4 -> 53.8 s (1.01x) - i.e. inside noise, with no cores gained. QP mode spends
-~8x more work in the partition search (8684 kbps vs 62 kbps at the same
-cpu-used) while the loop-filter work barely grows, so the threaded share shrinks
-to a few percent. In that mode tiles are the only lever that moves: `--threads=8
---row-mt=1 --tile-columns=1` measured 72.3 -> 33.2 s at QP 27 (2.2x, ~2 cores),
-for the +0.3-0.6 % BD-rate above.
+partition search that stays serial. **In constant-quality mode the gain shrinks
+to a few percent**: 720p 4 frames at `--end-usage=q --qp=27` is 65.5 s either way
+(1.04x, user time flat - noise), and 480p 32 frames at cq27 is 140.0 -> 134.0 s
+(-4.3 % wall, +2.4 % user). QP mode does ~8x more work in the partition search
+(8684 kbps vs 62 kbps at the same cpu-used) while the loop-filter work grows only
+with frame count, so the threaded share falls from 46 % to a few percent. Tiles
+are the only lever that still scales there (`--threads=8 --row-mt=1
+--tile-columns=1`: 72.3 -> 33.2 s at QP 27, 2.2x, ~2 cores) but they cost the
++0.3-0.6 % BD-rate above, so they are not used.
 
 That same serial partition search is the ceiling: no amount of loop-filter
 threading gets past ~1.4 cores, and the only

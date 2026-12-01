@@ -36,14 +36,14 @@ of the encode and the whole intra search ~6 % (see the saturation section), so
 the lever is the serial loop-filter searches, not intra.
 
 **Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined:
-~2.4-2.5x less wall time and ~1.8x less CPU time than unmodified AVM** - three
-interleaved pairs on a quiet machine, 16.08-16.92 s -> 6.19-6.94 s, per pair
-2.33x / 2.44x / 2.66x wall and 1.72-1.79x less CPU (median 2.44x / 1.77x); an
+~2.8x less wall time and ~1.9x less CPU time than unmodified AVM** - three
+interleaved pairs on a quiet machine, 15.42-16.14 s -> 5.42-6.08 s, per pair
+2.65x / 2.87x / 2.79x wall and 1.92-1.97x less CPU (median 2.79x / 1.94x); an
 earlier six-pair run on a contended machine gave a median of 2.53x / 1.81x.
 Bitstream `a727ae57` in every pair. Threading spends CPU to buy wall, so the two
-ratios differ by design: with `AV2_LFMT=0` the tree is 1.9x less CPU (8.05 s
-user, 8.38 s wall), while default-on adds ~1.1 s of user time to remove ~1.6 s
-of wall):
+ratios differ by design: the same build with `AV2_LFMT=0` runs 7.03-7.29 s wall /
+6.95-7.10 s user (2.1-2.3x less CPU than pristine), while default-on adds ~0.9 s
+of user time to remove ~1.5 s of wall):
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|
@@ -57,6 +57,10 @@ of wall):
 | `d10eae7626` `f8bd9cce22` `b01e721cfd` | NEON for the three forward-transform kernels that had none on arm64: DCT-32 (2.3-2.5x), cross-chroma rotation (1.74-1.78x), TCQ neighbour diagonal (8.8-9.4x); 4.80M + 32k + 21.6k `memcmp` comparisons, 0 mismatches | 3.3-3.6 % wall | identical |
 | `d391a7233e` | NEON 16-point forward DCT-II (1.23-1.50x in the kernel; 3.01M calls / 1.10G elements, 0 mismatches) | end-to-end inside noise (0.6 % share) | identical |
 | `7cf37be8a8` | `get_uv_mode_cost()` took `const ModeCosts` **by value** (19,628 bytes) inside the UV mode loop: 525 MB of `memcpy` per 4-frame encode, now passed by pointer | inside noise; the calls are gone from the profile | identical |
+| `27e845d394` | NEON DIP: `resample_output` 6.0x, `av2_dip_matrix_multiplication` 3.6x (1.32M calls / 789M elements, 0 mismatches) | 1.2-1.3 % less user time | identical |
+| `e61a48f2a9` | NEON CWP convolve `x`/`y`/`2d_copy`, 4.0-6.3x (1.59M calls / 27.3G elements, 0 mismatches) | 3.7 % wall, 2.6 % user | identical |
+| `78de3dee43` | NEON bicubic gradient interpolation, 2.74x (4.85G elements, 0 mismatches) | inside noise (1.2 % share) | identical |
+| `4ad5f78baa` | NEON MHCCP predict + neighbour fetch luma/chroma, 3.7-9.0x (1.51M calls / 1.87G elements, 0 mismatches) | ~0.9 % wall, at the noise floor | identical |
 | `5e2725e6b6` | integer-MV reference measured in place instead of copied through `avm_highbd_convolve_copy` only to normalise a stride (642 MB/encode) | inside noise | identical |
 | `27e845d394` | NEON DIP `resample_output` (6.0x) and `av2_dip_matrix_multiplication` (3.6x); 1.32M calls / 789M element comparisons, 0 mismatches | 1.2-1.3 % less user time (all three pairs) | identical |
 | `e61a48f2a9` | NEON CWP `av2_highbd_cwp_convolve_{x,y,2d_copy}` (4.0x / 5.8x / 4.5-6.3x); 1.59M calls / 27.3G element comparisons, 0 mismatches | 2.6 % user, 3.7 % wall (median) | identical |
@@ -186,6 +190,27 @@ of the list: `resample_output` 120 ms, `mhccp_predict_hv_hbd` 54,
 `av2_mhccp_implicit_fetch_neighbor_luma_420` 30,
 `av2_dip_matrix_multiplication` 30. They cluster into families (MHCCP, CWP
 convolve, TCQ, DIP, opfl), which is what makes them worth doing in batches.
+
+Porting four of those families (`27e845d394`, `e61a48f2a9`, `78de3dee43`,
+`4ad5f78baa`) took them from **8.7 % to 1.8 % of the main thread**:
+`resample_output` 91 -> 19 ms, `mhccp_predict_hv_hbd` 60 -> 10, bicubic gradient
+33 -> 12, the three CWP convolves 23 -> 4, MHCCP fetch 36 -> 7, DIP matmul 20 -> 3
+- 5.42M calls and 34.8G element comparisons, 0 mismatches, all four reference
+streams unchanged. Kernel gains were 2.7-9.0x, but only CWP resolved end-to-end
+(3.7 % wall); at 0.3-1.2 % shares the others are honestly inside noise.
+
+Two notes from that port worth keeping. `av2_mhccp_derive_multi_param_hv` was
+abandoned after vectorising it 1.19x: the reference accumulates `A^T A` in
+`int32`, which overflows for bd 12 once the set reaches 512 samples, so outside
+that region there is no defined value to be bit-exact with. And two kernels needed
+guards rather than straight ports - `mhccp_predict_hv_hbd` falls back to C when
+the adaptive operand shifts do not fit 29 bits, and the CWP residuals wrap in
+`uint16`, matched with wrapping 16-bit arithmetic.
+
+What remains is `av2_trellis_loop_diagonal_st8` + `av2_decide_states_q1` at 2.2 %
+(~85 ms); the AVX2 specialisation there replaces the whole diagonal loop, so it is
+a reimplementation rather than a leaf port, plus `refinemv_highbd_pad_mc_border`
+at 0.26 %.
 
 **The first five families, ported** (`27e845d394` `e61a48f2a9` `78de3dee43`
 `4ad5f78baa`). Nine of those kernels now have NEON and no longer appear on the

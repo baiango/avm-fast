@@ -30,7 +30,11 @@ Notes:
   first output frame does not line up with source frame 0 and ffmpeg mispairs
   the frames.
 * Rate is read from the IVF frame records, so it does not depend on the encoder
-  summary format.
+  summary format. The number of displayed frames comes from the IVF header
+  (offset 24), not from the record count: the encoder writes one record per
+  coded frame, and a stream with show_existing/hidden frames can have fewer
+  records than displayed frames (e.g. 19 records for 32 frames here). Dividing
+  the payload by the record count inflates the rate by 32/19.
 * `bdrate.py` interpolates log10(rate) against PSNR over the PSNR range covered
   by both curves. With 3 QPs it uses piecewise-linear interpolation (the
   classic Bjontegaard cubic needs at least 4 points, and the curves are close to

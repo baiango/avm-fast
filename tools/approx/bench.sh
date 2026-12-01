@@ -25,13 +25,20 @@ PSNR=${PSNR:-$HERE/ypsnr.py}
 OUT=${OUT:-/tmp/approx_bench}
 mkdir -p "$OUT"
 
-# rate (kbps) from the ivf file: 32-byte header, 12-byte frame records.
+# rate (kbps) from the ivf file: 32-byte header, 12-byte frame records.  The
+# record count is *not* the frame count: the encoder emits one record per coded
+# frame, while show_existing/hidden frames are carried in the bitstream without
+# their own record, so the header's frame count (offset 24) is the number of
+# displayed frames the rate has to be divided by.
 rate_kbps() {
   python3 - "$1" "$2" <<'PY'
 import os, sys
 path, fps = sys.argv[1], float(sys.argv[2])
 size = os.path.getsize(path)
-off, frames = 32, 0
+with open(path, 'rb') as f:
+    header = f.read(32)
+    frames = int.from_bytes(header[24:28], 'little')
+off, records = 32, 0
 with open(path, 'rb') as f:
     while True:
         f.seek(off)
@@ -42,8 +49,10 @@ with open(path, 'rb') as f:
         if n == 0:
             break
         off += 12 + n
-        frames += 1
-bits = (size - 32 - 12 * frames) * 8
+        records += 1
+if frames == 0:
+    frames = records
+bits = (size - 32 - 12 * records) * 8
 print('%.3f' % (bits * fps / frames / 1000.0))
 PY
 }

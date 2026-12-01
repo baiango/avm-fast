@@ -11,6 +11,8 @@
  */
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config/avm_dsp_rtcd.h"
@@ -22,6 +24,11 @@
 #include "av2/common/reconinter.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/pickcdef.h"
+#include "avm_util/avm_thread.h"
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #define REDUCED_PRI_STRENGTHS_LVL1 8
 #define REDUCED_PRI_STRENGTHS_LVL2 5
@@ -414,6 +421,196 @@ static AVM_INLINE void reset_frame_mi_cdef_strength(AV2_COMMON *cm) {
   }
 }
 
+typedef struct {
+  int fbr;
+  int fbc;
+  int idx;
+} CdefSbUnit;
+
+typedef struct {
+  AV2_COMMON *cm;
+  const YV12_BUFFER_CONFIG *frame;
+  const YV12_BUFFER_CONFIG *ref;
+  MACROBLOCKD *xd;
+  const CdefSbUnit *units;
+  int num_units;
+  int nthreads;
+  int worker;
+  int pick_method;
+  int total_strengths;
+  int damping;
+  int coeff_shift;
+  int num_planes;
+  const CommonModeInfoParams *mi_params;
+  int nvfb;
+  int nhfb;
+  uint64_t (*mse0)[TOTAL_STRENGTHS];
+  uint64_t (*mse1)[TOTAL_STRENGTHS];
+  int *sb_index;
+  uint16_t *ref_buffer[3];
+  int ref_stride[3];
+  int bsize[3];
+  int xdec[3];
+  int ydec[3];
+  int mi_wide_l2[3];
+  int mi_high_l2[3];
+  uint64_t unfiltered_sum;
+} CdefCtx;
+
+static int cdef_lfmt_threads(void) {
+#if CONFIG_MULTITHREAD
+  const char *env = getenv("AV2_LFMT");
+  int n = env ? atoi(env) : 0;
+  if (n < 0) n = 0;
+  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
+  return n;
+#else
+  return 0;
+#endif
+}
+
+static void cdef_lfmt_qos(void) {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+// Enumerates the filter blocks that the serial search would visit, in the same
+// order, and records the index of each block in the MSE arrays. BRU-inactive
+// blocks are marked in the mode info exactly as the serial loop does.
+static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_params,
+                            int nvfb, int nhfb, CdefSbUnit **out) {
+  const int max_sbs = nvfb * nhfb;
+  CdefSbUnit *units = (CdefSbUnit *)avm_malloc(max_sbs * sizeof(*units));
+  int count = 0;
+  for (int fbr = 0; fbr < nvfb; ++fbr) {
+    for (int fbc = 0; fbc < nhfb; ++fbc) {
+      if (cm->cdef_info.cdef_on_skip_txfm_frame_enable == 0 &&
+          sb_all_skip(mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64)) {
+        continue;
+      }
+      MB_MODE_INFO *const mbmi =
+          mi_params->mi_grid_base[MI_SIZE_64X64 * fbr * mi_params->mi_stride +
+                                  MI_SIZE_64X64 * fbc];
+      if (cm->bru.enabled && mbmi->sb_active_mode != BRU_ACTIVE_SB) {
+        mbmi->cdef_strength = -1;
+        continue;
+      }
+      BLOCK_SIZE bs = mbmi->sb_type[PLANE_TYPE_Y];
+      if (bs > BLOCK_64X64 && bs <= BLOCK_256X256) {
+        const int bw = block_size_wide[bs];
+        const int bh = block_size_high[bs];
+        if ((bw == 256 && (fbc & 3)) || (bh == 256 && (fbr & 3))) continue;
+        if ((bw == 128 && (fbc & 1)) || (bh == 128 && (fbr & 1))) continue;
+      }
+      units[count].fbr = fbr;
+      units[count].fbc = fbc;
+      units[count].idx = count;
+      count++;
+    }
+  }
+  *out = units;
+  return count;
+}
+
+static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
+                         uint64_t *unfiltered_out) {
+  const int fbr = sb->fbr;
+  const int fbc = sb->fbc;
+  const int sb_count = sb->idx;
+  const CommonModeInfoParams *const mi_params = ctx->mi_params;
+  MACROBLOCKD *xd = ctx->xd;
+  copy_fn_t copy_fn = copy_sb16_16_highbd;
+  compute_cdef_dist_t compute_cdef_dist_fn = compute_cdef_dist_highbd;
+  DECLARE_ALIGNED(32, uint16_t, tmp_dst[1 << (MAX_SB_SIZE_LOG2 * 2)]);
+  DECLARE_ALIGNED(32, uint16_t, inbuf[CDEF_INBUF_SIZE]);
+  uint16_t *const in = inbuf + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
+  cdef_list dlist[MI_SIZE_256X256 * MI_SIZE_256X256];
+  int dir[CDEF_NBLOCKS][CDEF_NBLOCKS] = { { 0 } };
+  int var[CDEF_NBLOCKS][CDEF_NBLOCKS] = { { 0 } };
+
+  MB_MODE_INFO *const mbmi =
+      mi_params->mi_grid_base[MI_SIZE_64X64 * fbr * mi_params->mi_stride +
+                              MI_SIZE_64X64 * fbc];
+  BLOCK_SIZE bs = mbmi->sb_type[PLANE_TYPE_Y];
+  int nhb = AVMMIN(MI_SIZE_64X64, mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+  int nvb = AVMMIN(MI_SIZE_64X64, mi_params->mi_rows - MI_SIZE_64X64 * fbr);
+  int hb_step = 1;
+  int vb_step = 1;
+  if (bs > BLOCK_64X64 && bs <= BLOCK_256X256) {
+    if (block_size_wide[bs] == 256) {
+      nhb = AVMMIN(MI_SIZE_256X256, mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+      hb_step = 4;
+    }
+    if (block_size_high[bs] == 256) {
+      nvb = AVMMIN(MI_SIZE_256X256, mi_params->mi_rows - MI_SIZE_64X64 * fbr);
+      vb_step = 4;
+    }
+    if (block_size_wide[bs] == 128) {
+      nhb = AVMMIN(MI_SIZE_128X128, mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+      hb_step = 2;
+    }
+    if (block_size_high[bs] == 128) {
+      nvb = AVMMIN(MI_SIZE_128X128, mi_params->mi_rows - MI_SIZE_64X64 * fbr);
+      vb_step = 2;
+    }
+  } else {
+    bs = BLOCK_64X64;
+  }
+
+  const int cdef_count = av2_cdef_compute_sb_list(
+      ctx->cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64, dlist, bs,
+      ctx->num_planes);
+  const int yoff = CDEF_VBORDER * (fbr != 0);
+  const int xoff = CDEF_HBORDER * (fbc != 0);
+  int dirinit = 0;
+  for (int pli = 0; pli < ctx->num_planes; pli++) {
+    for (int i = 0; i < CDEF_INBUF_SIZE; i++) inbuf[i] = CDEF_VERY_LARGE;
+    const int ysize = (nvb << ctx->mi_high_l2[pli]) +
+                      CDEF_VBORDER * (fbr + vb_step < ctx->nvfb) + yoff;
+    const int xsize = (nhb << ctx->mi_wide_l2[pli]) +
+                      CDEF_HBORDER * (fbc + hb_step < ctx->nhfb) + xoff;
+    const int row = fbr * MI_SIZE_64X64 << ctx->mi_high_l2[pli];
+    const int col = fbc * MI_SIZE_64X64 << ctx->mi_wide_l2[pli];
+    for (int gi = 0; gi < ctx->total_strengths; gi++) {
+      int pri_strength, sec_strength;
+      get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
+                                gi);
+      copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
+              xd->plane[pli].dst.buf, row - yoff, col - xoff,
+              xd->plane[pli].dst.stride, ysize, xsize);
+      av2_cdef_filter_fb(
+          NULL, tmp_dst, CDEF_BSTRIDE, in, ctx->xdec[pli], ctx->ydec[pli], dir,
+          &dirinit, var, pli, dlist, cdef_count, pri_strength,
+          sec_strength + (sec_strength == 3), ctx->damping, ctx->coeff_shift);
+      const uint64_t curr_mse = compute_cdef_dist_fn(
+          ctx->ref_buffer[pli], ctx->ref_stride[pli], tmp_dst, dlist, cdef_count,
+          ctx->bsize[pli], ctx->coeff_shift, row, col);
+      if (gi == 0) *unfiltered_out += curr_mse;
+      if (pli == 0)
+        ctx->mse0[sb_count][gi] = curr_mse;
+      else if (pli == 1)
+        ctx->mse1[sb_count][gi] = curr_mse;
+      else
+        ctx->mse1[sb_count][gi] += curr_mse;
+    }
+  }
+  ctx->sb_index[sb_count] =
+      MI_SIZE_64X64 * fbr * mi_params->mi_stride + MI_SIZE_64X64 * fbc;
+}
+
+static int cdef_eval_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefCtx *ctx = (CdefCtx *)arg1;
+  uint64_t unfiltered = 0;
+  for (int i = ctx->worker; i < ctx->num_units; i += ctx->nthreads) {
+    cdef_eval_sb(ctx, &ctx->units[i], &unfiltered);
+  }
+  ctx->unfiltered_sum = unfiltered;
+  return 1;
+}
+
 void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
                      const YV12_BUFFER_CONFIG *ref, AV2_COMMON *cm,
                      MACROBLOCKD *xd,
@@ -494,6 +691,86 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
   uint16_t *const in = inbuf + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
   const int coeff_shift = AVMMAX(cm->seq_params.bit_depth - 8, 0);
   int sb_count = 0;
+  const int lfmt_threads = cdef_lfmt_threads();
+  if (lfmt_threads > 1) {
+    CdefSbUnit *units = NULL;
+    sb_count = cdef_collect_sbs(cm, mi_params, nvfb, nhfb, &units);
+    CdefCtx ctxs[MAX_NUM_THREADS];
+    for (int t = 0; t < lfmt_threads; ++t) {
+      CdefCtx *c = &ctxs[t];
+      memset(c, 0, sizeof(*c));
+      c->cm = cm;
+      c->frame = frame;
+      c->ref = ref;
+      c->xd = xd;
+      c->units = units;
+      c->num_units = sb_count;
+      c->nthreads = lfmt_threads;
+      c->worker = t;
+      c->pick_method = pick_method;
+      c->total_strengths = total_strengths;
+      c->damping = damping;
+      c->coeff_shift = coeff_shift;
+      c->num_planes = num_planes;
+      c->mi_params = mi_params;
+      c->nvfb = nvfb;
+      c->nhfb = nhfb;
+      c->mse0 = mse[0];
+      c->mse1 = mse[1];
+      c->sb_index = sb_index;
+      for (int p = 0; p < 3; ++p) {
+        c->ref_buffer[p] = ref_buffer[p];
+        c->ref_stride[p] = ref_stride[p];
+        c->bsize[p] = bsize[p];
+        c->xdec[p] = xdec[p];
+        c->ydec[p] = ydec[p];
+        c->mi_wide_l2[p] = mi_wide_l2[p];
+        c->mi_high_l2[p] = mi_high_l2[p];
+      }
+    }
+    AVxWorker workers[MAX_NUM_THREADS];
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    int launched = 1;
+    for (int i = 0; i < lfmt_threads - 1; ++i) {
+      AVxWorker *const worker = &workers[i];
+      winterface->init(worker);
+      worker->thread_name = "avm cdef wrk";
+      if (!winterface->reset(worker)) {
+        launched = 0;
+        break;
+      }
+    }
+    if (launched) {
+      for (int i = 1; i < lfmt_threads; ++i) {
+        AVxWorker *const worker = &workers[i - 1];
+        worker->hook = cdef_eval_worker_hook;
+        worker->data1 = &ctxs[i];
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      cdef_eval_worker_hook(&ctxs[0], NULL);
+      for (int i = 1; i < lfmt_threads; ++i) {
+        if (!winterface->sync(&workers[i - 1])) {
+          assert(0 && "AV2_LFMT CDEF worker failed");
+        }
+      }
+      for (int i = 0; i < lfmt_threads - 1; ++i) {
+        winterface->end(&workers[i]);
+      }
+    } else {
+      for (int i = 0; i < lfmt_threads - 1; ++i) {
+        if (workers[i].impl_ != NULL) winterface->end(&workers[i]);
+      }
+      for (int t = 0; t < lfmt_threads; ++t) {
+        cdef_eval_worker_hook(&ctxs[t], NULL);
+      }
+    }
+    unfiltered_mse = 0;
+    for (int t = 0; t < lfmt_threads; ++t) {
+      unfiltered_mse += ctxs[t].unfiltered_sum;
+    }
+    avm_free(units);
+  } else {
   for (int fbr = 0; fbr < nvfb; ++fbr) {
     for (int fbc = 0; fbc < nhfb; ++fbc) {
       // No filtering if the entire filter block is skipped
@@ -594,6 +871,7 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
       sb_index[sb_count++] =
           MI_SIZE_64X64 * fbr * mi_params->mi_stride + MI_SIZE_64X64 * fbc;
     }
+  }
   }
 
   /* Search for different number of signalling bits. */

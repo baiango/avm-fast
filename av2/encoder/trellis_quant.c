@@ -1013,7 +1013,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       col--;
       row++;
     }
-    av2_update_nbr_diagonal_c(tcq_ctx, row - 1, col + 1, bwl);
+    av2_update_nbr_diagonal(tcq_ctx, row - 1, col + 1, bwl);
     scan_hi = scan_lo - 1;
   }
   // Handle LF region.
@@ -1070,7 +1070,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       row++;
     }
     if (scan_hi != 0) {
-      av2_update_nbr_diagonal_c(tcq_ctx, row - 1, col + 1, bwl);
+      av2_update_nbr_diagonal(tcq_ctx, row - 1, col + 1, bwl);
     }
     scan_hi = scan_lo - 1;
   }

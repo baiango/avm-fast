@@ -15,6 +15,7 @@
 
 #include "av2/common/ccso.h"
 #include "av2/encoder/speed_features.h"
+#include "avm_util/avm_thread.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -135,6 +136,9 @@ typedef struct {
   int alloc_sb_count;
   int alloc_reuse_sb_count;
   size_t alloc_luma_size;
+  // AV2_LFMT worker pool (persistent across frames/planes).
+  int lfmt_nthreads;
+  AVxWorker *lfmt_workers;
 } CcsoCtx;
 
 void av2_ccso_ctx_free(struct AV2_COMP *cpi);

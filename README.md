@@ -102,8 +102,18 @@ workers land on efficiency cores.
 The gain is content-dependent and should be quoted with the clip: **20 % on the
 4-frame 720p clip above, but only 3.7 % on a 32-frame 480p clip** (138.5 -> 133.4 s),
 because a longer inter-coded sequence puts proportionally more time into the
-partition search that stays serial. That same serial partition search is the
-ceiling: no amount of loop-filter threading gets past ~1.4 cores, and the only
+partition search that stays serial. **It also nearly vanishes in
+constant-quality mode**: the same clip at `--end-usage=q --qp=27` takes 65.5 s
+and `AV2_LFMT=8` gives 62.8 s (1.04x, user 64.74 -> 63.61 s), and at QP 37 it is
+54.4 -> 53.8 s (1.01x) - i.e. inside noise, with no cores gained. QP mode spends
+~8x more work in the partition search (8684 kbps vs 62 kbps at the same
+cpu-used) while the loop-filter work barely grows, so the threaded share shrinks
+to a few percent. In that mode tiles are the only lever that moves: `--threads=8
+--row-mt=1 --tile-columns=1` measured 72.3 -> 33.2 s at QP 27 (2.2x, ~2 cores),
+for the +0.3-0.6 % BD-rate above.
+
+That same serial partition search is the ceiling: no amount of loop-filter
+threading gets past ~1.4 cores, and the only
 AVM path that spreads it is `--threads=N --row-mt=1 --tile-columns=1`, measured
 at 1.5-2.2x wall but **+0.3-0.6 % BD-rate** - the threading work above is free
 in rate, tiles are not.

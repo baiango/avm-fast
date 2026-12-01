@@ -31,9 +31,16 @@ av2_rd_pick_inter_mode_sb    0.5 s    1.3%
 loop restoration search      3.6 s
 ```
 
-So the next target is intra mode RD, profiled before it is touched.
+Intra mode RD turned out to be a dead end on this clip: the model-RD loop is 2 %
+of the encode and the whole intra search ~6 % (see the saturation section), so
+the lever is the serial loop-filter searches, not intra.
 
-**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined: 1.94-2.07x less CPU time than unmodified AVM** - three interleaved pairs, user time 15.96-17.29 s -> 8.13-8.36 s, bitstream `a727ae57` unchanged):
+**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined:
+1.68-1.76x less CPU time and 2.15-2.49x less wall time than unmodified AVM** -
+three interleaved pairs, user time 15.26-15.51 s -> 8.82-9.09 s, wall time
+15.50-15.70 s -> 6.29-7.29 s, bitstream `a727ae57` unchanged. Threading spends
+CPU to buy wall, so the two ratios differ: single-threaded the tree is 1.9x less
+CPU, at 8.05 s user / 8.38 s wall):
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|
@@ -43,8 +50,64 @@ So the next target is intra mode RD, profiled before it is touched.
 | `609257045d` | NEON symmetric nonsep convolve (11.2x in the kernel) and fp quantise (1.5x); 6,828,570 exactness checks, 0 mismatches | 11-17 % (user time) | identical |
 | `1c6ddf7400` | hardware CRC-32C in the RD hash (4.8-6.2x) + NEON skip-SAD, all 29 sizes (1.3-3.1x); 2,407 + 32,776 exactness comparisons, 0 mismatches | 3.1-3.2 % (median) | identical |
 | `b28d450778` | CCSO parameter search: per-FU SSD computed from class sums instead of 896 full-plane filter passes per plane-frame; 304 -> 74 ms/plane-frame | 27.2 % (user) | identical |
+| `815b8b68f0` `2ed1a504db` `17ab2a3e07` `af547ca7f4` | loop-filter mode threading (`AV2_LFMT`): per-RU WienerNS statistics + frame-filter cost, CCSO class derivation, GDF block cost, CDEF per-filter-block MSE | 20 % wall (8.38 -> 6.70 s), 1.00 -> 1.40 cores | identical at 0/2/4/8 threads |
 
-All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
+Every change keeps the stream byte-identical, so the total BD-rate is exactly
+0.000 % - including the threading stages, which reproduce `a727ae57` at 0, 2, 4
+and 8 threads.
+
+## CPU saturation: what threads can and cannot reach
+
+A single-threaded encode used **1.0 of 10 cores**. The phase split on the 720p
+clip (8.4 s, `sample` tally) explains both what is available and why it is not
+more:
+
+| phase | share | of the 8.4 s |
+|---|---|---|
+| partition search (`encode_frame_internal`) | 45 % | 3.8 s |
+| loop restoration search | 24 % | 2.0 s |
+| CCSO search | 10.5 % | 0.9 s |
+| GDF | 9 % | 0.8 s |
+| CDEF | 3 % | 0.3 s |
+| intra luma + chroma | 6 % | 0.5 s |
+
+The loop-filter searches are 46 % of the encode and are the only large-grained,
+independent work in a frame: hundreds of restoration units, 896 CCSO class
+derivations, 60 GDF blocks, 60-126 CDEF filter blocks per frame. Parallelising
+them (`AV2_LFMT=<n>`) gives **20 % wall on this clip at 1.40 cores**, with the
+bitstream unchanged.
+
+Two things are *not* parallelisable there, and both were found by measurement
+rather than assumed:
+
+- the WienerNS **filter-search** pass merges each RU's filter with earlier RUs
+  through `wienerns_bank`/`unit_stack`, and the PC-Wiener pass 4x4-classifies
+  across RU boundaries, so both stay serial (this is why 24 % of the encode
+  yields 11 % of wall, not 23 %);
+- the restoration filter overwrites 4 rows above/below each stripe **in place**,
+  so every parallel filter pass needs a private copy of the reconstructed plane.
+
+Granularity is the whole game. Intra RD was tried first because it is 56 % of a
+1080p encode: it made the encoder **1.45x slower** (2.1 cores busy, 8.2 -> 11.9 s)
+because a block's mode batch is 10-40 us while the cheapest thread rendezvous is
+a 20 us condvar (55 us for OpenMP) plus an 85 KB prediction-halo copy per worker.
+On this clip intra is 6 %, so it also had only a 0.5 s ceiling. Threading pays
+when the unit is ~100 us or more; per-block mode search is not.
+
+`AV2_LFMT` is env-gated and **off by default** (unset/0/1 = serial), so the
+default binary is still the single-threaded result. On macOS each worker raises
+its own QoS class - `pthread_create()` otherwise inherits a lower class and the
+workers land on efficiency cores.
+
+The gain is content-dependent and should be quoted with the clip: **20 % on the
+4-frame 720p clip above, but only 3.7 % on a 32-frame 480p clip** (138.5 -> 133.4 s),
+because a longer inter-coded sequence puts proportionally more time into the
+partition search that stays serial. That same serial partition search is the
+ceiling: no amount of loop-filter threading gets past ~1.4 cores, and the only
+AVM path that spreads it is `--threads=N --row-mt=1 --tile-columns=1`, measured
+at 1.5-2.2x wall but **+0.3-0.6 % BD-rate** - the threading work above is free
+in rate, tiles are not.
+
 
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.
 

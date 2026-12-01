@@ -33,7 +33,7 @@ loop restoration search      3.6 s
 
 So the next target is intra mode RD, profiled before it is touched.
 
-**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined: 48-52 % less CPU time than unmodified AVM** - three interleaved pairs, user time 18.99-21.46 s -> 9.06-11.16 s, bitstream `a727ae57` unchanged):
+**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined: 1.94-2.07x less CPU time than unmodified AVM** - three interleaved pairs, user time 15.96-17.29 s -> 8.13-8.36 s, bitstream `a727ae57` unchanged):
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|
@@ -42,6 +42,7 @@ So the next target is intra mode RD, profiled before it is touched.
 | `3dd47e0366` | CCSO search: fold `edge_clf` 1 into 0, one finest-band BO histogram; 462 -> 113 picture traversals per plane-frame, 194 -> 55 ms of class work | 12.6 % | identical |
 | `609257045d` | NEON symmetric nonsep convolve (11.2x in the kernel) and fp quantise (1.5x); 6,828,570 exactness checks, 0 mismatches | 11-17 % (user time) | identical |
 | `1c6ddf7400` | hardware CRC-32C in the RD hash (4.8-6.2x) + NEON skip-SAD, all 29 sizes (1.3-3.1x); 2,407 + 32,776 exactness comparisons, 0 mismatches | 3.1-3.2 % (median) | identical |
+| `b28d450778` | CCSO parameter search: per-FU SSD computed from class sums instead of 896 full-plane filter passes per plane-frame; 304 -> 74 ms/plane-frame | 27.2 % (user) | identical |
 
 All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
 

@@ -26,6 +26,8 @@
 
 void fwd_txfm_dct2_size32_c(const int *src, int *dst, int shift, int line,
                             int skip_line, int zero_line);
+void fwd_txfm_dct2_size16_c(const int *src, int *dst, int shift, int line,
+                            int skip_line, int zero_line);
 
 // ---------------------------------------------------------------------------
 // 32-point forward DCT-II.
@@ -182,6 +184,75 @@ void fwd_txfm_dct2_size32_neon(const int *src, int *dst, int shift, int line,
 }
 
 // ---------------------------------------------------------------------------
+// 16-point forward DCT-II, same structure as the 32-point kernel above:
+// butterfly stages feed 2/4/8-term matrix rows, vectorised across four lines.
+// ---------------------------------------------------------------------------
+void fwd_txfm_dct2_size16_neon(const int *src, int *dst, int shift, int line,
+                               int skip_line, int zero_line) {
+  (void)zero_line;
+  const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
+  const int nz_line = line - skip_line;
+  const int *tx_mat = tx_kernel_dct2_size16[FWD_TXFM][0];
+
+  const int32x4_t addv = vdupq_n_s32(add);
+  const int32x4_t neg_shift = vdupq_n_s32(-shift);
+
+  int j = 0;
+  for (; j + 4 <= nz_line; j += 4) {
+    int32x4_t a[8], b[8];
+    int32x4_t c[4], d[4];
+    int32x4_t e[2], f[2];
+    int32x4_t out[16];
+
+    for (int k = 0; k < 8; k++) {
+      const int32x4_t s0 = vld1q_s32(src + k * line + j);
+      const int32x4_t s1 = vld1q_s32(src + (15 - k) * line + j);
+      a[k] = vaddq_s32(s0, s1);
+      b[k] = vsubq_s32(s0, s1);
+    }
+    for (int k = 0; k < 4; k++) {
+      c[k] = vaddq_s32(a[k], a[7 - k]);
+      d[k] = vsubq_s32(a[k], a[7 - k]);
+    }
+    e[0] = vaddq_s32(c[0], c[3]);
+    f[0] = vsubq_s32(c[0], c[3]);
+    e[1] = vaddq_s32(c[1], c[2]);
+    f[1] = vsubq_s32(c[1], c[2]);
+
+    out[0] = dot2(e, tx_mat + 0 * 16, addv, neg_shift);
+    out[8] = dot2(e, tx_mat + 8 * 16, addv, neg_shift);
+    out[4] = dot2(f, tx_mat + 4 * 16, addv, neg_shift);
+    out[12] = dot2(f, tx_mat + 12 * 16, addv, neg_shift);
+    for (int k = 2; k < 16; k += 4) {
+      out[k] = dot4(d, tx_mat + k * 16, addv, neg_shift);
+    }
+    for (int k = 1; k < 16; k += 2) {
+      out[k] = dot8(b, tx_mat + k * 16, addv, neg_shift);
+    }
+
+    for (int k = 0; k < 16; k += 4) {
+      int32x4_t r0 = out[k + 0];
+      int32x4_t r1 = out[k + 1];
+      int32x4_t r2 = out[k + 2];
+      int32x4_t r3 = out[k + 3];
+      transpose4x4_s32(&r0, &r1, &r2, &r3);
+      vst1q_s32(dst + (j + 0) * 16 + k, r0);
+      vst1q_s32(dst + (j + 1) * 16 + k, r1);
+      vst1q_s32(dst + (j + 2) * 16 + k, r2);
+      vst1q_s32(dst + (j + 3) * 16 + k, r3);
+    }
+  }
+
+  if (j < nz_line) {
+    fwd_txfm_dct2_size16_c(src + j, dst + j * 16, shift, line, skip_line + j,
+                           zero_line);
+  }
+  if (skip_line) {
+    memset(dst + nz_line * 16, 0, sizeof(int) * 16 * skip_line);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Forward cross-chroma transform: a 2x2 rotation by (cos, sin) evaluated in
 // 64-bit, rounded to CCTX_PREC_BITS with the signed rounding macro used by
 // the C code (i.e. sign * ((abs(v) + 128) >> 8)), then clamped to 8+bd bits.
@@ -252,6 +323,10 @@ void fwd_transform_1d_neon(const int *src, int *dst, int shift, int line,
                            const int size_index) {
   if (size_index == 3 && tx_type_index == 0) {
     fwd_txfm_dct2_size32_neon(src, dst, shift, line, skip_line, zero_line);
+    return;
+  }
+  if (size_index == 2 && tx_type_index == 0) {
+    fwd_txfm_dct2_size16_neon(src, dst, shift, line, skip_line, zero_line);
     return;
   }
   fwd_transform_1d_c(src, dst, shift, line, skip_line, zero_line, tx_type_index,

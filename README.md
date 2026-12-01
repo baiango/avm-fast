@@ -56,6 +56,8 @@ of wall):
 | `815b8b68f0` `2ed1a504db` `17ab2a3e07` `af547ca7f4` | loop-filter mode threading (`AV2_LFMT`): per-RU WienerNS statistics + frame-filter cost, CCSO class derivation, GDF block cost, CDEF per-filter-block MSE | 20 % wall (8.38 -> 6.70 s), 1.00 -> 1.40 cores | identical at 0/2/4/8 threads |
 | `d10eae7626` `f8bd9cce22` `b01e721cfd` | NEON for the three forward-transform kernels that had none on arm64: DCT-32 (2.3-2.5x), cross-chroma rotation (1.74-1.78x), TCQ neighbour diagonal (8.8-9.4x); 4.80M + 32k + 21.6k `memcmp` comparisons, 0 mismatches | 3.3-3.6 % wall | identical |
 | `d391a7233e` | NEON 16-point forward DCT-II (1.23-1.50x in the kernel; 3.01M calls / 1.10G elements, 0 mismatches) | end-to-end inside noise (0.6 % share) | identical |
+| `7cf37be8a8` | `get_uv_mode_cost()` took `const ModeCosts` **by value** (19,628 bytes) inside the UV mode loop: 525 MB of `memcpy` per 4-frame encode, now passed by pointer | inside noise; the calls are gone from the profile | identical |
+| `5e2725e6b6` | integer-MV reference measured in place instead of copied through `avm_highbd_convolve_copy` only to normalise a stride (642 MB/encode) | inside noise | identical |
 
 Every change keeps the stream byte-identical, so the total BD-rate is exactly
 0.000 % - including the threading stages, which reproduce `a727ae57` at 0, 2, 4
@@ -169,6 +171,17 @@ less, the size-4 family and `idtx` unsampled. There is no 64-point forward kerne
 to port - 64-length transforms are downsampled to the 32-point kernels. Every
 type not ported still routes to `_c` through the same dispatcher, so the C path
 stays intact and selectable.
+
+**Where the remaining SIMD actually is.** Auditing `av2/common/av2_rtcd_defs.pl`
+for functions specialised for AVX2 but not neon, then cross-checking against the
+trace, gives **63 such functions, 33 of them hot**: ~9 % of the main thread. Top
+of the list: `resample_output` 120 ms, `mhccp_predict_hv_hbd` 54,
+`av2_highbd_cwp_convolve_2d_copy` 49, `av2_bicubic_grad_interpolation_highbd` 48,
+`av2_trellis_loop_diagonal_st8` 46, `av2_highbd_cwp_convolve_x` 42,
+`av2_decide_states_q1` 39, `av2_highbd_cwp_convolve_y` 34,
+`av2_mhccp_implicit_fetch_neighbor_luma_420` 30,
+`av2_dip_matrix_multiplication` 30. They cluster into families (MHCCP, CWP
+convolve, TCQ, DIP, opfl), which is what makes them worth doing in batches.
 
 
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.

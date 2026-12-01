@@ -2809,6 +2809,13 @@ typedef struct AV2_COMP {
    */
   MultiThreadInfo mt_info;
   /*!
+   * Shared, lazily created AV2_LFMT pool used by all loop-filter stages.
+   * lfmt_pool_nthreads includes the calling thread; lfmt_pool_workers holds
+   * lfmt_pool_nthreads - 1 auxiliary workers.
+   */
+  int lfmt_pool_nthreads;
+  AVxWorker *lfmt_pool_workers;
+  /*!
    * Specifies the frame to be output. It is valid only if show_existing_frame
    * is 1. When show_existing_frame is 0, existing_fb_idx_to_show is set to
    * INVALID_IDX.

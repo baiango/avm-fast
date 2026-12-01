@@ -35,6 +35,7 @@
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/picklpf.h"
 #include "av2/encoder/pickrst.h"
+#include "av2/encoder/lfmt.h"
 #include "avm_util/avm_thread.h"
 
 #if defined(__APPLE__)
@@ -2870,18 +2871,6 @@ static double process_rd_by_rutile(RestSearchCtxt *rsc,
 // per-worker private copies of the reconstructed plane.
 // ---------------------------------------------------------------------------
 
-static int lfmt_get_nthreads(void) {
-#if CONFIG_MULTITHREAD
-  const char *env = getenv("AV2_LFMT");
-  int n = env ? atoi(env) : 0;
-  if (n < 0) n = 0;
-  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
-  return n;
-#else
-  return 0;
-#endif
-}
-
 // On macOS, threads created by pthread_create() inherit a lower scheduling QoS
 // than the main thread and are steered onto the efficiency cores. Raise the
 // worker QoS so the auxiliary workers use the performance cores too.
@@ -4266,9 +4255,9 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->filter_src = NULL;
   rsc->filter_src_stride = 0;
 
-  const int lfmt_nthreads = lfmt_get_nthreads();
-  if (lfmt_nthreads > 1) {
-    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  const int lfmt_nthreads = av2_lfmt_num_workers(cpi);
+  AVxWorker *const lfmt_workers = av2_lfmt_pool_get(cpi, lfmt_nthreads);
+  if (lfmt_workers != NULL) {
     CHECK_MEM_ERROR(cm, rsc->lfmt_scratch,
                     avm_malloc(lfmt_nthreads * sizeof(RestSearchCtxt)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_rlbs,
@@ -4277,46 +4266,11 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_alloc,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_alloc)));
-    CHECK_MEM_ERROR(
-        cm, rsc->lfmt_workers,
-        avm_calloc(lfmt_nthreads - 1, sizeof(*rsc->lfmt_workers)));
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
-    int ok = 1;
-    for (int i = 0; i < lfmt_nthreads - 1; ++i) {
-      AVxWorker *const worker = &rsc->lfmt_workers[i];
-      winterface->init(worker);
-      worker->thread_name = "avm lfmt wrk";
-      if (!winterface->reset(worker)) {
-        ok = 0;
-        break;
-      }
-    }
-    if (ok) {
-      rsc->lfmt_nthreads = lfmt_nthreads;
-    } else {
-      // Fall back to the serial path if the threads could not be created.
-      for (int i = 0; i < lfmt_nthreads - 1; ++i) {
-        if (rsc->lfmt_workers[i].status_ > OK) {
-          winterface->end(&rsc->lfmt_workers[i]);
-        }
-      }
-      for (int i = 0; i < lfmt_nthreads; ++i) {
-        av2_free_restoration_line_buffers(rsc->lfmt_rlbs[i]);
-        rsc->lfmt_rlbs[i] = NULL;
-      }
-      avm_free(rsc->lfmt_scratch);
-      rsc->lfmt_scratch = NULL;
-      avm_free(rsc->lfmt_rlbs);
-      rsc->lfmt_rlbs = NULL;
-      avm_free(rsc->lfmt_dgd);
-      rsc->lfmt_dgd = NULL;
-      avm_free(rsc->lfmt_dgd_alloc);
-      rsc->lfmt_dgd_alloc = NULL;
-      avm_free(rsc->lfmt_workers);
-      rsc->lfmt_workers = NULL;
-    }
+    rsc->lfmt_workers = lfmt_workers;
+    rsc->lfmt_nthreads = lfmt_nthreads;
   }
 
   return rsc;
@@ -4324,10 +4278,6 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
 
 static void free_rst_search_context(RestSearchCtxt *rsc) {
   if (rsc->lfmt_nthreads > 1) {
-    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-    for (int i = 0; i < rsc->lfmt_nthreads - 1; ++i) {
-      winterface->end(&rsc->lfmt_workers[i]);
-    }
     for (int i = 0; i < rsc->lfmt_nthreads; ++i) {
       av2_free_restoration_line_buffers(rsc->lfmt_rlbs[i]);
       avm_free(rsc->lfmt_dgd_alloc[i]);
@@ -4336,7 +4286,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
     avm_free(rsc->lfmt_scratch);
-    avm_free(rsc->lfmt_workers);
+    // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }
   avm_free(rsc->lfmt_units);
   avm_free(rsc->rusi);

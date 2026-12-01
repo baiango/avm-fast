@@ -27,6 +27,10 @@
 #include "avm_mem/avm_mem.h"
 #include "avm_util/avm_thread.h"
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #if CONFIG_MULTITHREAD
 
 struct AVxWorkerImpl {
@@ -113,7 +117,7 @@ static void init(AVxWorker *const worker) {
   worker->status_ = NOT_OK;
 }
 
-static int sync(AVxWorker *const worker) {
+static int worker_sync(AVxWorker *const worker) {
 #if CONFIG_MULTITHREAD
   change_state(worker, OK);
 #endif
@@ -168,7 +172,7 @@ static int reset(AVxWorker *const worker) {
     worker->status_ = OK;
 #endif
   } else if (worker->status_ > OK) {
-    ok = sync(worker);
+    ok = worker_sync(worker);
   }
   assert(!ok || (worker->status_ == OK));
   return ok;
@@ -207,7 +211,7 @@ static void end(AVxWorker *const worker) {
 
 //------------------------------------------------------------------------------
 
-static AVxWorkerInterface g_worker_interface = { init,   reset,   sync,
+static AVxWorkerInterface g_worker_interface = { init,   reset,   worker_sync,
                                                  launch, execute, end };
 
 int avm_set_worker_interface(const AVxWorkerInterface *const winterface) {
@@ -223,6 +227,19 @@ int avm_set_worker_interface(const AVxWorkerInterface *const winterface) {
 
 const AVxWorkerInterface *avm_get_worker_interface(void) {
   return &g_worker_interface;
+}
+
+int avm_num_cores(void) {
+#if defined(_WIN32)
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  return info.dwNumberOfProcessors > 0 ? (int)info.dwNumberOfProcessors : 1;
+#elif defined(_SC_NPROCESSORS_ONLN)
+  const long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? (int)n : 1;
+#else
+  return 1;
+#endif
 }
 
 //------------------------------------------------------------------------------

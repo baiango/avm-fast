@@ -16,6 +16,8 @@
 #include "av2/common/cdef.h"
 #include "av2/encoder/speed_features.h"
 
+struct AV2_COMP;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -45,7 +47,7 @@ extern "C" {
  * \arg \c damping_factor: CDEF damping factor.
  *
  */
-void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
+void av2_cdef_search(struct AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                      const YV12_BUFFER_CONFIG *ref, AV2_COMMON *cm,
                      MACROBLOCKD *xd,
 #if CONFIG_ENTROPY_STATS

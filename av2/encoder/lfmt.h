@@ -1,0 +1,105 @@
+/*
+ * Copyright (c) 2021, Alliance for Open Media. All rights reserved
+ *
+ * This source code is subject to the terms of the BSD 3-Clause Clear License
+ * and the Alliance for Open Media Patent License 1.0. If the BSD 3-Clause Clear
+ * License was not distributed with this source code in the file LICENSE, a copy
+ * can be obtained from the Alliance for Open Media at aomedia.org/license/
+ * software-license/bsd-3-c-c/.  If the Alliance for Open Media Patent License
+ * 1.0 was not distributed with this source code in the file PATENTS, a copy can
+ * be obtained from the Alliance for Open Media at
+ * aomedia.org/license/patent-license/.
+ */
+
+#ifndef AVM_AV2_ENCODER_LFMT_H_
+#define AVM_AV2_ENCODER_LFMT_H_
+
+#include <stdlib.h>
+
+#include "av2/encoder/encoder.h"
+#include "avm_mem/avm_mem.h"
+#include "avm_util/avm_thread.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Tears down the shared loop-filter worker pool. Safe to call when no pool
+// exists. Must be invoked when the encoder context is destroyed.
+static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {
+  if (cpi == NULL || cpi->lfmt_pool_workers == NULL) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < cpi->lfmt_pool_nthreads - 1; ++i) {
+    winterface->end(&cpi->lfmt_pool_workers[i]);
+  }
+  avm_free(cpi->lfmt_pool_workers);
+  cpi->lfmt_pool_workers = NULL;
+  cpi->lfmt_pool_nthreads = 0;
+}
+
+// Returns (creating lazily) the shared pool for `nthreads` total workers
+// (including the calling thread). Returns NULL when serial or on failure.
+static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
+  if (cpi == NULL || nthreads <= 1) return NULL;
+  if (cpi->lfmt_pool_nthreads == nthreads && cpi->lfmt_pool_workers != NULL) {
+    return cpi->lfmt_pool_workers;
+  }
+  av2_lfmt_pool_release(cpi);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *workers =
+      (AVxWorker *)avm_calloc(nthreads - 1, sizeof(*workers));
+  if (workers == NULL) return NULL;
+  for (int i = 0; i < nthreads - 1; ++i) {
+    AVxWorker *const worker = &workers[i];
+    winterface->init(worker);
+    worker->thread_name = "avm lfmt wrk";
+    if (!winterface->reset(worker)) {
+      for (int j = 0; j < i; ++j) winterface->end(&workers[j]);
+      avm_free(workers);
+      return NULL;
+    }
+  }
+  cpi->lfmt_pool_workers = workers;
+  cpi->lfmt_pool_nthreads = nthreads;
+  return workers;
+}
+
+// Single source of truth for the AV2_LFMT worker count used by the
+// loop-filter stages (restoration, CCSO, GDF, CDEF).
+//
+//  * AV2_LFMT unset  -> auto: min(cores - 1, 8); serial on <= 2 cores.
+//  * AV2_LFMT < 1    -> 0 (explicit serial; overrides auto).
+//  * AV2_LFMT = 1    -> 0 (explicit single-thread; same as serial).
+//  * AV2_LFMT >= 2   -> n, clamped to MAX_NUM_THREADS.
+//  * If the encoder already runs multiple threads/tiles (--threads / row-mt),
+//    the loop-filter workers stay serial to avoid oversubscription.
+//
+// Returns 0 for "stay serial" and >= 2 to run that many loop-filter workers
+// (the calling thread participates as one of them).
+static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
+#if CONFIG_MULTITHREAD
+  if (cpi != NULL && cpi->oxcf.max_threads > 1) return 0;
+  const char *env = getenv("AV2_LFMT");
+  int n;
+  if (env != NULL) {
+    n = atoi(env);
+  } else {
+    const int cores = avm_num_cores();
+    if (cores <= 2) return 0;
+    n = cores - 1;
+    if (n > 8) n = 8;
+  }
+  if (n <= 1) return 0;
+  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
+  return n;
+#else
+  (void)cpi;
+  return 0;
+#endif
+}
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+#endif  // AVM_AV2_ENCODER_LFMT_H_

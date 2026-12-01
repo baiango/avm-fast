@@ -376,6 +376,10 @@ int avm_set_worker_interface(const AVxWorkerInterface *const winterface);
 // Retrieve the currently set thread worker interface.
 const AVxWorkerInterface *avm_get_worker_interface(void);
 
+// Returns the number of logical processors available to the process, or 1 if
+// it cannot be determined.
+int avm_num_cores(void);
+
 //------------------------------------------------------------------------------
 
 #ifdef __cplusplus

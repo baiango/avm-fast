@@ -62,6 +62,7 @@
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encode_strategy.h"
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/lfmt.h"
 #include "av2/encoder/encoder_alloc.h"
 #include "av2/encoder/encoder_utils.h"
 #include "av2/encoder/encodetxb.h"
@@ -2015,6 +2016,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   free_bru_info(cm);
 
   av2_ccso_ctx_free(cpi);
+  av2_lfmt_pool_release(cpi);
 
   av2_remove_common(cm);
   av2_free_ref_frame_buffers(cm->buffer_pool);
@@ -2810,18 +2812,6 @@ static void gdf_lfmt_qos(void) {
 #endif
 }
 
-static int gdf_lfmt_threads(void) {
-#if CONFIG_MULTITHREAD
-  const char *env = getenv("AV2_LFMT");
-  int n = env ? atoi(env) : 0;
-  if (n < 0) n = 0;
-  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
-  return n;
-#else
-  return 0;
-#endif
-}
-
 // Prepares the list of blocks in the exact order and block-index layout used
 // by the serial loop, and marks BRU-skipped blocks.
 static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
@@ -3101,7 +3091,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int num_tile_cols = cm->tiles.cols;
   int blk_idx = 0;
   int tile_blk_stripe0 = 0;
-  const int lfmt_threads = gdf_lfmt_threads();
+  const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads > 1) {
     GdfBlockUnit *blocks = NULL;
     const int num_blocks = gdf_collect_blocks(cm, bru_skip_blk, &blocks);
@@ -3136,20 +3126,9 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->flg_pic_error = flg_pic_error;
       c->worker = t;
     }
-    AVxWorker *workers = (AVxWorker *)avm_calloc(
-        lfmt_threads - 1, sizeof(*workers));
+    AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
     const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-    int launched = 1;
-    for (int i = 0; i < lfmt_threads - 1; ++i) {
-      AVxWorker *const worker = &workers[i];
-      winterface->init(worker);
-      worker->thread_name = "avm gdf wrk";
-      if (!winterface->reset(worker)) {
-        launched = 0;
-        break;
-      }
-    }
-    if (launched) {
+    if (workers != NULL) {
       for (int i = 1; i < lfmt_threads; ++i) {
         AVxWorker *const worker = &workers[i - 1];
         worker->hook = gdf_eval_worker_hook;
@@ -3163,19 +3142,12 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
           assert(0 && "AV2_LFMT GDF worker failed");
         }
       }
-      for (int i = 0; i < lfmt_threads - 1; ++i) {
-        winterface->end(&workers[i]);
-      }
     } else {
-      // Thread creation failed: run the same per-block evaluation serially.
-      for (int i = 0; i < lfmt_threads - 1; ++i) {
-        if (workers[i].impl_ != NULL) winterface->end(&workers[i]);
-      }
+      // Worker pool unavailable: run the same per-block evaluation serially.
       for (int t = 0; t < lfmt_threads; ++t) {
         gdf_eval_worker_hook(&ctxs[t], NULL);
       }
     }
-    avm_free(workers);
     for (int t = 0; t < lfmt_threads; ++t) {
       gdf_worker_info_free(&thread_gdf[t]);
     }
@@ -3522,7 +3494,7 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
     start_timing(cpi, cdef_time);
 #endif
     // Find CDEF parameters
-    av2_cdef_search(&cm->cur_frame->buf, cpi->source, cm, xd,
+    av2_cdef_search(cpi, &cm->cur_frame->buf, cpi->source, cm, xd,
 #if CONFIG_ENTROPY_STATS
                     &cpi->td,
 #endif  // CONFIG_ENTROPY_STATS

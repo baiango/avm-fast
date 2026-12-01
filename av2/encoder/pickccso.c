@@ -28,6 +28,7 @@
 #include "av2/common/reconinter.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/pickccso.h"
+#include "av2/encoder/lfmt.h"
 
 const int ccso_offset[8] = { -10, -7, -3, -1, 0, 1, 3, 7 };
 const int ccso_scale[4] = { 1, 2, 3, 4 };
@@ -181,39 +182,14 @@ static int ccso_lfmt_hook(void *arg1, void *arg2) {
 }
 
 static void ccso_lfmt_init(CcsoCtx *ctx) {
-  if (ctx->lfmt_workers != NULL) return;
-#if CONFIG_MULTITHREAD
-  const char *env = getenv("AV2_LFMT");
-  int n = env ? atoi(env) : 0;
-#else
-  int n = 0;
-#endif
-  if (n < 0) n = 0;
-  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
-  ctx->lfmt_nthreads = n > 1 ? n : 1;
-  if (ctx->lfmt_nthreads > 1) {
-    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-    ctx->lfmt_workers = (AVxWorker *)avm_calloc(ctx->lfmt_nthreads - 1,
-                                                sizeof(*ctx->lfmt_workers));
-    for (int i = 0; i < ctx->lfmt_nthreads - 1; ++i) {
-      AVxWorker *const worker = &ctx->lfmt_workers[i];
-      winterface->init(worker);
-      worker->thread_name = "avm ccso wrk";
-      if (!winterface->reset(worker)) {
-        // Fall back to serial on thread creation failure.
-        for (int j = 0; j < i; ++j) winterface->end(&ctx->lfmt_workers[j]);
-        avm_free(ctx->lfmt_workers);
-        ctx->lfmt_workers = NULL;
-        ctx->lfmt_nthreads = 1;
-        break;
-      }
-    }
-  }
+  const int n = ctx->lfmt_threads_req;
+  ctx->lfmt_nthreads = (n > 1 && ctx->lfmt_workers != NULL) ? n : 1;
 }
 
 static void ccso_lfmt_run(CcsoCtx *ctx, ccso_lfmt_fn fn, void *arg) {
   const int nthreads = ctx->lfmt_nthreads;
-  if (nthreads <= 1 || ctx->lfmt_workers == NULL) {
+  if (ctx->lfmt_threads_req <= 1 || nthreads <= 1 ||
+      ctx->lfmt_workers == NULL) {
     fn(arg, 0, 1);
     return;
   }
@@ -241,14 +217,9 @@ static void ccso_lfmt_run(CcsoCtx *ctx, ccso_lfmt_fn fn, void *arg) {
 }
 
 static void ccso_lfmt_free(CcsoCtx *ctx) {
-  if (ctx->lfmt_workers != NULL) {
-    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-    for (int i = 0; i < ctx->lfmt_nthreads - 1; ++i) {
-      winterface->end(&ctx->lfmt_workers[i]);
-    }
-    avm_free(ctx->lfmt_workers);
-    ctx->lfmt_workers = NULL;
-  }
+  // The worker pool is shared with the other loop-filter stages and owned by
+  // the encoder context.
+  ctx->lfmt_workers = NULL;
   ctx->lfmt_nthreads = 1;
 }
 
@@ -2487,6 +2458,9 @@ void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
   ThreadData *td = &cpi->td;
   MACROBLOCKD *const xd = &td->mb.e_mbd;
   const int num_planes = av2_num_planes(cm);
+  cpi->ccso_ctx.lfmt_threads_req = av2_lfmt_num_workers(cpi);
+  cpi->ccso_ctx.lfmt_workers =
+      av2_lfmt_pool_get(cpi, cpi->ccso_ctx.lfmt_threads_req);
   const int rdmult_weight = clamp(cm->quant_params.base_qindex >> 3, 1, 37);
   const int rdmult = td->mb.rdmult;
 

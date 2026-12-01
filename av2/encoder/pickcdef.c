@@ -24,6 +24,7 @@
 #include "av2/common/reconinter.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/pickcdef.h"
+#include "av2/encoder/lfmt.h"
 #include "avm_util/avm_thread.h"
 
 #if defined(__APPLE__)
@@ -457,18 +458,6 @@ typedef struct {
   uint64_t unfiltered_sum;
 } CdefCtx;
 
-static int cdef_lfmt_threads(void) {
-#if CONFIG_MULTITHREAD
-  const char *env = getenv("AV2_LFMT");
-  int n = env ? atoi(env) : 0;
-  if (n < 0) n = 0;
-  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
-  return n;
-#else
-  return 0;
-#endif
-}
-
 static void cdef_lfmt_qos(void) {
 #if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -611,7 +600,7 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
-void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
+void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                      const YV12_BUFFER_CONFIG *ref, AV2_COMMON *cm,
                      MACROBLOCKD *xd,
 #if CONFIG_ENTROPY_STATS
@@ -691,7 +680,7 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
   uint16_t *const in = inbuf + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
   const int coeff_shift = AVMMAX(cm->seq_params.bit_depth - 8, 0);
   int sb_count = 0;
-  const int lfmt_threads = cdef_lfmt_threads();
+  const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads > 1) {
     CdefSbUnit *units = NULL;
     sb_count = cdef_collect_sbs(cm, mi_params, nvfb, nhfb, &units);
@@ -728,19 +717,9 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
         c->mi_high_l2[p] = mi_high_l2[p];
       }
     }
-    AVxWorker workers[MAX_NUM_THREADS];
+    AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
     const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-    int launched = 1;
-    for (int i = 0; i < lfmt_threads - 1; ++i) {
-      AVxWorker *const worker = &workers[i];
-      winterface->init(worker);
-      worker->thread_name = "avm cdef wrk";
-      if (!winterface->reset(worker)) {
-        launched = 0;
-        break;
-      }
-    }
-    if (launched) {
+    if (workers != NULL) {
       for (int i = 1; i < lfmt_threads; ++i) {
         AVxWorker *const worker = &workers[i - 1];
         worker->hook = cdef_eval_worker_hook;
@@ -754,13 +733,7 @@ void av2_cdef_search(const YV12_BUFFER_CONFIG *frame,
           assert(0 && "AV2_LFMT CDEF worker failed");
         }
       }
-      for (int i = 0; i < lfmt_threads - 1; ++i) {
-        winterface->end(&workers[i]);
-      }
     } else {
-      for (int i = 0; i < lfmt_threads - 1; ++i) {
-        if (workers[i].impl_ != NULL) winterface->end(&workers[i]);
-      }
       for (int t = 0; t < lfmt_threads; ++t) {
         cdef_eval_worker_hook(&ctxs[t], NULL);
       }

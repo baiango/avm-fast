@@ -136,6 +136,8 @@ typedef struct {
   int alloc_sb_count;
   int alloc_reuse_sb_count;
   size_t alloc_luma_size;
+  // Requested AV2_LFMT worker count for the current frame (0/1 = serial).
+  int lfmt_threads_req;
   // AV2_LFMT worker pool (persistent across frames/planes).
   int lfmt_nthreads;
   AVxWorker *lfmt_workers;

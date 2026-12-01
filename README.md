@@ -41,6 +41,7 @@ So the next target is intra mode RD, profiled before it is touched.
 | `baf42e6ae2` | NEON directional intra prediction (IDIF z1/z2/z3, 5.5-5.7x in the kernel; 240,300 call exactness test, 0 mismatched pixels) | 5.4-5.6 % | identical |
 | `3dd47e0366` | CCSO search: fold `edge_clf` 1 into 0, one finest-band BO histogram; 462 -> 113 picture traversals per plane-frame, 194 -> 55 ms of class work | 12.6 % | identical |
 | `609257045d` | NEON symmetric nonsep convolve (11.2x in the kernel) and fp quantise (1.5x); 6,828,570 exactness checks, 0 mismatches | 11-17 % (user time) | identical |
+| `1c6ddf7400` | hardware CRC-32C in the RD hash (4.8-6.2x) + NEON skip-SAD, all 29 sizes (1.3-3.1x); 2,407 + 32,776 exactness comparisons, 0 mismatches | 3.1-3.2 % (median) | identical |
 
 All three keep the stream byte-identical, so their BD-rate is exactly 0.000 %.
 

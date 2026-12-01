@@ -122,7 +122,7 @@ specialize qw/av2_convolve_symmetric_blk8x8_highbd avx2 neon/;
 
 # optical flow interpolation function
 add_proto qw/void av2_bicubic_grad_interpolation_highbd/, "const int16_t *pred_src, int16_t *x_grad, int16_t *y_grad, const int stride, const int blk_width, const int blk_height";
-specialize qw/av2_bicubic_grad_interpolation_highbd sse4_1 avx2 avx512/;
+specialize qw/av2_bicubic_grad_interpolation_highbd sse4_1 avx2 avx512 neon/;
 
 add_proto qw/int av2_opfl_mv_refinement_nxn/, " const int16_t *pdiff, int pstride, const int16_t *gx, const int16_t *gy, int gstride, int bw, int bh, int n, int d0, int d1, int grad_prec_bits, int mv_prec_bits, int mi_x, int mi_y, int mi_cols, int mi_rows, int is_decode, int *vx0, int *vy0, int *vx1, int *vy1";
 specialize qw/av2_opfl_mv_refinement_nxn sse4_1 avx2 avx512/;

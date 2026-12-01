@@ -19,6 +19,7 @@
 #include "avm_ports/mem.h"
 #include "avm_dsp/arm/mem_neon.h"
 #include "av2/common/blockd.h"
+#include "av2/common/reconinter.h"
 #include "config/av2_rtcd.h"
 
 void av2_build_compound_diffwtd_mask_d16_neon(
@@ -82,6 +83,147 @@ void av2_build_compound_diffwtd_mask_d16_neon(
       src0 += src0_stride * 2;
       src1 += src1_stride * 2;
       mask += w * 2;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Optical-flow bicubic gradient (OPFL_BICUBIC_GRAD).
+//
+//   gx[j] = c0 * (p[j+d] - p[j-d]) + c1 * (p[j+2d] - p[j-2d])
+//
+// with the taps clamped at the block edge and a larger coefficient pair on the
+// boundary columns/rows, then a signed round-by-7 and a symmetric clamp.
+// ---------------------------------------------------------------------------
+
+// The rounding shift has to be an immediate, so mirror bicubic_bits here.
+enum { kGradBits = 7 };
+
+static inline int16x8_t grad_round_clamp(int32x4_t lo, int32x4_t hi) {
+  const int32x4_t zero = vdupq_n_s32(0);
+  const int32x4_t rnd = vdupq_n_s32(1 << (kGradBits - 1));
+  const int32x4_t cl = vdupq_n_s32(OPFL_GRAD_CLAMP_VAL);
+  const int32x4_t lo_neg = vcltq_s32(lo, zero);
+  const int32x4_t hi_neg = vcltq_s32(hi, zero);
+  int32x4_t lo_r = vminq_s32(
+      vshrq_n_s32(vaddq_s32(vabsq_s32(lo), rnd), kGradBits), cl);
+  int32x4_t hi_r = vminq_s32(
+      vshrq_n_s32(vaddq_s32(vabsq_s32(hi), rnd), kGradBits), cl);
+  lo_r = vbslq_s32(lo_neg, vnegq_s32(lo_r), lo_r);
+  hi_r = vbslq_s32(hi_neg, vnegq_s32(hi_r), hi_r);
+  return vcombine_s16(vmovn_s32(lo_r), vmovn_s32(hi_r));
+}
+
+// Accumulates c0 * (a0 - b0) + c1 * (a1 - b1) over four int16 lanes.
+static inline int32x4_t grad_acc(int16x4_t a0, int16x4_t b0, int16x4_t a1,
+                                 int16x4_t b1, int32_t c0, int32_t c1) {
+  int32x4_t acc = vmull_n_s16(a0, (int16_t)c0);
+  acc = vmlsl_n_s16(acc, b0, (int16_t)c0);
+  acc = vmlal_n_s16(acc, a1, (int16_t)c1);
+  acc = vmlsl_n_s16(acc, b1, (int16_t)c1);
+  return acc;
+}
+
+static inline int16_t grad_scalar(const int16_t *s, int ia0, int ib0, int ia1,
+                                  int ib1, int32_t c0, int32_t c1) {
+  const int32_t temp = c0 * (int32_t)(s[ia0] - s[ib0]) +
+                       c1 * (int32_t)(s[ia1] - s[ib1]);
+  const int32_t mag = (temp < 0 ? -temp : temp) + (1 << (kGradBits - 1));
+  int32_t r = mag >> kGradBits;
+  if (r > OPFL_GRAD_CLAMP_VAL) r = OPFL_GRAD_CLAMP_VAL;
+  return (int16_t)(temp < 0 ? -r : r);
+}
+
+// One horizontal-gradient column with the C's tap clamping and the boundary
+// coefficient pair selected exactly as in the reference.
+static inline int16_t grad_x_col(const int16_t *row, int j, int bw, int32_t c0b,
+                                 int32_t c1b, int32_t c0i, int32_t c1i) {
+  const int in = AVMMIN(j + 1, bw - 1), ip = AVMMAX(j - 1, 0);
+  const int in2 = AVMMIN(j + 2, bw - 1), ip2 = AVMMAX(j - 2, 0);
+  const int isb = (j + 1 > bw - 1 || j - 1 < 0);
+  return grad_scalar(row, in, ip, in2, ip2, isb ? c0b : c0i,
+                     isb ? c1b : c1i);
+}
+
+void av2_bicubic_grad_interpolation_highbd_neon(const int16_t *pred_src,
+                                                int16_t *x_grad,
+                                                int16_t *y_grad,
+                                                const int stride, const int bw,
+                                                const int bh) {
+  assert(bicubic_bits == kGradBits);
+  const int32_t c0i = coeffs_bicubic[SUBPEL_GRAD_DELTA_BITS][0][0];
+  const int32_t c1i = coeffs_bicubic[SUBPEL_GRAD_DELTA_BITS][1][0];
+  const int32_t c0b = coeffs_bicubic[SUBPEL_GRAD_DELTA_BITS][0][1];
+  const int32_t c1b = coeffs_bicubic[SUBPEL_GRAD_DELTA_BITS][1][1];
+
+  for (int i = 0; i < bh; ++i) {
+    const int16_t *const row = pred_src + i * stride;
+    int16_t *const xr = x_grad + i * stride;
+
+    // ---- horizontal gradient -------------------------------------------
+    // The C clamps each tap to [0, bw-1] at every column, so only
+    // 2 <= j <= bw-3 is free of clamping; the boundary pair of coefficients is
+    // selected for j == 0 and j == bw-1.
+    if (bw <= 5) {
+      for (int j = 0; j < bw; ++j)
+        xr[j] = grad_x_col(row, j, bw, c0b, c1b, c0i, c1i);
+    } else {
+      xr[0] = grad_x_col(row, 0, bw, c0b, c1b, c0i, c1i);
+      xr[1] = grad_x_col(row, 1, bw, c0b, c1b, c0i, c1i);
+      int j = 2;
+      for (; j + 8 <= bw - 2; j += 8) {
+        const int16x8_t p1 = vld1q_s16(row + j + 1);
+        const int16x8_t m1 = vld1q_s16(row + j - 1);
+        const int16x8_t p2 = vld1q_s16(row + j + 2);
+        const int16x8_t m2 = vld1q_s16(row + j - 2);
+        const int32x4_t lo = grad_acc(vget_low_s16(p1), vget_low_s16(m1),
+                                      vget_low_s16(p2), vget_low_s16(m2), c0i,
+                                      c1i);
+        const int32x4_t hi = grad_acc(vget_high_s16(p1), vget_high_s16(m1),
+                                      vget_high_s16(p2), vget_high_s16(m2), c0i,
+                                      c1i);
+        vst1q_s16(xr + j, grad_round_clamp(lo, hi));
+      }
+      for (; j <= bw - 3; ++j) {
+        xr[j] = grad_scalar(row, j + 1, j - 1, j + 2, j - 2, c0i, c1i);
+      }
+      xr[bw - 2] = grad_x_col(row, bw - 2, bw, c0b, c1b, c0i, c1i);
+      xr[bw - 1] = grad_x_col(row, bw - 1, bw, c0b, c1b, c0i, c1i);
+    }
+
+    // ---- vertical gradient ---------------------------------------------
+    const int ip1 = AVMMIN(i + 1, bh - 1);
+    const int ip2 = AVMMIN(i + 2, bh - 1);
+    const int im1 = AVMMAX(i - 1, 0);
+    const int im2 = AVMMAX(i - 2, 0);
+    const int32_t c0 = (i + 1 > bh - 1 || i - 1 < 0) ? c0b : c0i;
+    const int32_t c1 = (i + 1 > bh - 1 || i - 1 < 0) ? c1b : c1i;
+    const int16_t *const rp1 = pred_src + ip1 * stride;
+    const int16_t *const rp2 = pred_src + ip2 * stride;
+    const int16_t *const rm1 = pred_src + im1 * stride;
+    const int16_t *const rm2 = pred_src + im2 * stride;
+    int16_t *const yr = y_grad + i * stride;
+    int j = 0;
+    for (; j + 8 <= bw; j += 8) {
+      const int32x4_t lo =
+          grad_acc(vget_low_s16(vld1q_s16(rp1 + j)),
+                   vget_low_s16(vld1q_s16(rm1 + j)),
+                   vget_low_s16(vld1q_s16(rp2 + j)),
+                   vget_low_s16(vld1q_s16(rm2 + j)), c0, c1);
+      const int32x4_t hi =
+          grad_acc(vget_high_s16(vld1q_s16(rp1 + j)),
+                   vget_high_s16(vld1q_s16(rm1 + j)),
+                   vget_high_s16(vld1q_s16(rp2 + j)),
+                   vget_high_s16(vld1q_s16(rm2 + j)), c0, c1);
+      vst1q_s16(yr + j, grad_round_clamp(lo, hi));
+    }
+    for (; j < bw; ++j) {
+      const int32_t temp =
+          c0 * (int32_t)(rp1[j] - rm1[j]) + c1 * (int32_t)(rp2[j] - rm2[j]);
+      const int32_t mag = (temp < 0 ? -temp : temp) + (1 << (kGradBits - 1));
+      int32_t r = mag >> kGradBits;
+      if (r > OPFL_GRAD_CLAMP_VAL) r = OPFL_GRAD_CLAMP_VAL;
+      yr[j] = (int16_t)(temp < 0 ? -r : r);
     }
   }
 }

@@ -1732,3 +1732,340 @@ void av2_highbd_cwp_convolve_2d_neon(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Single-direction CWP convolutions (_x, _y) and the no-filter copy.
+//
+// All three finish with the same compound-averaging tail:
+//
+//   tmp = dst16[..]
+//   tmp = use_wtd ? (tmp * fwd + res * bck) >> DIST_PRECISION_BITS
+//                 : (tmp + res) >> 1
+//   tmp -= round_offset
+//   dst[..] = clip(ROUND_POWER_OF_TWO(tmp, round_bits), bd)
+//
+// and, when do_average is 0, store the (uint16) residual into dst16 instead.
+// ---------------------------------------------------------------------------
+
+typedef struct CwpAvgParams {
+  int32_t round_offset;
+  int32_t round_bits;
+  int32_t rnd;  // (1 << round_bits) >> 1, zero when round_bits is zero
+  int32_t fwd, bck;
+  int32_t maxval;
+  int use_wtd_comp_avg;
+} CwpAvgParams;
+
+static inline CwpAvgParams cwp_avg_params(const ConvolveParams *conv_params,
+                                          int round_offset, int round_bits,
+                                          int bd) {
+  CwpAvgParams p;
+  p.round_offset = round_offset;
+  p.round_bits = round_bits;
+  p.rnd = round_bits > 0 ? (1 << (round_bits - 1)) : 0;
+  p.fwd = conv_params->fwd_offset;
+  p.bck = conv_params->bck_offset;
+  p.maxval = (1 << bd) - 1;
+  p.use_wtd_comp_avg = is_uneven_wtd_comp_avg(conv_params);
+  return p;
+}
+
+// res holds 4 residuals already carrying round_offset; d16 is the four
+// matching CONV_BUF_TYPE values of the first prediction.
+static inline uint16x4_t cwp_avg4(int32x4_t res, const uint16_t *d16,
+                                  const CwpAvgParams *p) {
+  const int32x4_t d = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(d16)));
+  int32x4_t t;
+  if (p->use_wtd_comp_avg) {
+    t = vmlaq_s32(vmulq_s32(d, vdupq_n_s32(p->fwd)), res,
+                  vdupq_n_s32(p->bck));
+    t = vshrq_n_s32(t, DIST_PRECISION_BITS);
+  } else {
+    t = vshrq_n_s32(vaddq_s32(d, res), 1);
+  }
+  t = vsubq_s32(t, vdupq_n_s32(p->round_offset));
+  t = vaddq_s32(t, vdupq_n_s32(p->rnd));
+  t = vshlq_s32(t, vdupq_n_s32(-p->round_bits));
+  t = vmaxq_s32(t, vdupq_n_s32(0));
+  t = vminq_s32(t, vdupq_n_s32(p->maxval));
+  return vreinterpret_u16_s16(vmovn_s32(t));
+}
+
+static inline uint16x8_t cwp_avg8(int32x4_t lo, int32x4_t hi,
+                                  const uint16_t *d16, const CwpAvgParams *p) {
+  return vcombine_u16(cwp_avg4(lo, d16, p), cwp_avg4(hi, d16 + 4, p));
+}
+
+void av2_highbd_cwp_convolve_2d_copy_neon(const uint16_t *src, int src_stride,
+                                          uint16_t *dst, int dst_stride, int w,
+                                          int h, ConvolveParams *conv_params,
+                                          int bd) {
+  CONV_BUF_TYPE *dst16 = conv_params->dst;
+  const int dst16_stride = conv_params->dst_stride;
+  const int bits =
+      FILTER_BITS * 2 - conv_params->round_1 - conv_params->round_0;
+  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
+  const int round_offset = (1 << (offset_bits - conv_params->round_1)) +
+                           (1 << (offset_bits - conv_params->round_1 - 1));
+  assert(bits >= 0);
+
+  const int16x8_t shl8 = vdupq_n_s16((int16_t)bits);
+  const int16x4_t shl4 = vdup_n_s16((int16_t)bits);
+  const uint16x8_t off8 = vdupq_n_u16((uint16_t)round_offset);
+  const uint16x4_t off4 = vdup_n_u16((uint16_t)round_offset);
+
+  if (!conv_params->do_average) {
+    // uint16 residual store; the shift and the offset add wrap exactly like the
+    // C's CONV_BUF_TYPE arithmetic.
+    for (int y = 0; y < h; ++y) {
+      const uint16_t *s = src + y * src_stride;
+      uint16_t *d = dst16 + y * dst16_stride;
+      int x = 0;
+      for (; x + 8 <= w; x += 8) {
+        const uint16x8_t r =
+            vaddq_u16(vshlq_u16(vld1q_u16(s + x), shl8), off8);
+        vst1q_u16(d + x, r);
+      }
+      for (; x + 4 <= w; x += 4) {
+        const uint16x4_t r = vadd_u16(vshl_u16(vld1_u16(s + x), shl4), off4);
+        vst1_u16(d + x, r);
+      }
+      for (; x < w; ++x) d[x] = (uint16_t)((s[x] << bits) + round_offset);
+    }
+    return;
+  }
+
+  const int round_bits =
+      2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+  assert(round_bits >= 0);
+  const CwpAvgParams p = cwp_avg_params(conv_params, round_offset, round_bits,
+                                        bd);
+  for (int y = 0; y < h; ++y) {
+    const uint16_t *s = src + y * src_stride;
+    uint16_t *d16 = dst16 + y * dst16_stride;
+    uint16_t *d = dst + y * dst_stride;
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+      const uint16x8_t r =
+          vaddq_u16(vshlq_u16(vld1q_u16(s + x), shl8), off8);
+      const int32x4_t res_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(r)));
+      const int32x4_t res_hi =
+          vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(r)));
+      vst1q_u16(d + x, cwp_avg8(res_lo, res_hi, d16 + x, &p));
+    }
+    for (; x + 4 <= w; x += 4) {
+      const uint16x4_t r = vadd_u16(vshl_u16(vld1_u16(s + x), shl4), off4);
+      const int32x4_t res = vreinterpretq_s32_u32(vmovl_u16(r));
+      vst1_u16(d + x, cwp_avg4(res, d16 + x, &p));
+    }
+    for (; x < w; ++x) {
+      const int32_t res = (uint16_t)((s[x] << bits) + round_offset);
+      int32_t tmp = d16[x];
+      if (p.use_wtd_comp_avg) {
+        tmp = (tmp * p.fwd + res * p.bck) >> DIST_PRECISION_BITS;
+      } else {
+        tmp = (tmp + res) >> 1;
+      }
+      tmp -= p.round_offset;
+      tmp = (tmp + p.rnd) >> p.round_bits;
+      d[x] = (uint16_t)(tmp < 0 ? 0 : (tmp > p.maxval ? p.maxval : tmp));
+    }
+  }
+}
+
+// Horizontal 8-tap family: accumulate taps into 4-lane 32-bit values.
+static inline void cwp_horiz_acc8(const uint16_t *s, const int16_t *f, int taps,
+                                  int32x4_t *acc_lo, int32x4_t *acc_hi) {
+  int32x4_t lo = vdupq_n_s32(0);
+  int32x4_t hi = vdupq_n_s32(0);
+  for (int k = 0; k < taps; ++k) {
+    const int16x8_t v = vreinterpretq_s16_u16(vld1q_u16(s + k));
+    lo = vmlal_n_s16(lo, vget_low_s16(v), f[k]);
+    hi = vmlal_n_s16(hi, vget_high_s16(v), f[k]);
+  }
+  *acc_lo = lo;
+  *acc_hi = hi;
+}
+
+void av2_highbd_cwp_convolve_x_neon(const uint16_t *src, int src_stride,
+                                    uint16_t *dst, int dst_stride, int w, int h,
+                                    const InterpFilterParams *filter_params_x,
+                                    const int subpel_x_qn,
+                                    ConvolveParams *conv_params, int bd) {
+  CONV_BUF_TYPE *dst16 = conv_params->dst;
+  const int dst16_stride = conv_params->dst_stride;
+  const int taps = filter_params_x->taps;
+  const int fo_horiz = taps / 2 - 1;
+  const int bits = FILTER_BITS - conv_params->round_1;
+  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
+  const int round_offset = (1 << (offset_bits - conv_params->round_1)) +
+                           (1 << (offset_bits - conv_params->round_1 - 1));
+  const int round_bits =
+      2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+  assert(round_bits >= 0);
+  assert(bits >= 0);
+
+  const int16_t *x_filter = av2_get_interp_filter_subpel_kernel(
+      filter_params_x, subpel_x_qn & SUBPEL_MASK);
+  const int32_t rnd0 = conv_params->round_0 > 0
+                           ? (1 << (conv_params->round_0 - 1))
+                           : 0;
+  const int32x4_t vrnd0 = vdupq_n_s32(rnd0);
+  const int32x4_t vneg_r0 = vdupq_n_s32(-conv_params->round_0);
+  const int32x4_t shl_bits = vdupq_n_s32(bits);
+  // round_offset is added to the residual before averaging and taken back out
+  // inside the averaging tail, exactly as the C does.
+  const int32x4_t off = vdupq_n_s32(round_offset);
+  const int do_average = conv_params->do_average;
+  CwpAvgParams p;
+  if (do_average)
+    p = cwp_avg_params(conv_params, round_offset, round_bits, bd);
+
+  for (int y = 0; y < h; ++y) {
+    const uint16_t *s = src + y * src_stride - fo_horiz;
+    uint16_t *d = dst + y * dst_stride;
+    uint16_t *d16 = dst16 + y * dst16_stride;
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+      int32x4_t lo, hi;
+      cwp_horiz_acc8(s + x, x_filter, taps, &lo, &hi);
+      lo = vshlq_s32(vaddq_s32(lo, vrnd0), vneg_r0);
+      hi = vshlq_s32(vaddq_s32(hi, vrnd0), vneg_r0);
+      lo = vaddq_s32(vshlq_s32(lo, shl_bits), off);
+      hi = vaddq_s32(vshlq_s32(hi, shl_bits), off);
+      if (do_average) {
+        vst1q_u16(d + x, cwp_avg8(lo, hi, d16 + x, &p));
+      } else {
+        vst1q_u16(d16 + x,
+                  vreinterpretq_u16_s16(
+                      vcombine_s16(vmovn_s32(lo), vmovn_s32(hi))));
+      }
+    }
+    for (; x + 4 <= w; x += 4) {
+      int32x4_t acc = vdupq_n_s32(0);
+      for (int k = 0; k < taps; ++k)
+        acc = vmlal_n_s16(acc, vreinterpret_s16_u16(vld1_u16(s + x + k)),
+                          x_filter[k]);
+      acc = vshlq_s32(vaddq_s32(acc, vrnd0), vneg_r0);
+      acc = vaddq_s32(vshlq_s32(acc, shl_bits), off);
+      if (do_average) {
+        vst1_u16(d + x, cwp_avg4(acc, d16 + x, &p));
+      } else {
+        vst1_u16(d16 + x, vreinterpret_u16_s16(vmovn_s32(acc)));
+      }
+    }
+    for (; x < w; ++x) {
+      int32_t acc = 0;
+      for (int k = 0; k < taps; ++k) acc += x_filter[k] * s[x + k];
+      acc = (1 << bits) * ((acc + rnd0) >> conv_params->round_0);
+      acc += round_offset;
+      if (do_average) {
+        int32_t tmp = d16[x];
+        if (p.use_wtd_comp_avg) {
+          tmp = (tmp * p.fwd + acc * p.bck) >> DIST_PRECISION_BITS;
+        } else {
+          tmp = (tmp + acc) >> 1;
+        }
+        tmp -= round_offset;
+        tmp = (tmp + p.rnd) >> round_bits;
+        d[x] = (uint16_t)(tmp < 0 ? 0 : (tmp > p.maxval ? p.maxval : tmp));
+      } else {
+        d16[x] = (uint16_t)acc;
+      }
+    }
+  }
+}
+
+void av2_highbd_cwp_convolve_y_neon(const uint16_t *src, int src_stride,
+                                    uint16_t *dst, int dst_stride, int w, int h,
+                                    const InterpFilterParams *filter_params_y,
+                                    const int subpel_y_qn,
+                                    ConvolveParams *conv_params, int bd) {
+  CONV_BUF_TYPE *dst16 = conv_params->dst;
+  const int dst16_stride = conv_params->dst_stride;
+  const int taps = filter_params_y->taps;
+  const int fo_vert = taps / 2 - 1;
+  const int bits = FILTER_BITS - conv_params->round_0;
+  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
+  const int round_offset = (1 << (offset_bits - conv_params->round_1)) +
+                           (1 << (offset_bits - conv_params->round_1 - 1));
+  const int round_bits =
+      2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+  assert(round_bits >= 0);
+  assert(bits >= 0);
+
+  const int16_t *y_filter = av2_get_interp_filter_subpel_kernel(
+      filter_params_y, subpel_y_qn & SUBPEL_MASK);
+  const int32_t rnd1 =
+      conv_params->round_1 > 0 ? (1 << (conv_params->round_1 - 1)) : 0;
+  const int32x4_t vrnd1 = vdupq_n_s32(rnd1);
+  const int32x4_t vneg_r1 = vdupq_n_s32(-conv_params->round_1);
+  const int32x4_t shl_bits = vdupq_n_s32(bits);
+  const int32x4_t off = vdupq_n_s32(round_offset);
+  const int do_average = conv_params->do_average;
+  CwpAvgParams p;
+  if (do_average)
+    p = cwp_avg_params(conv_params, round_offset, round_bits, bd);
+
+  for (int y = 0; y < h; ++y) {
+    const uint16_t *s0 = src + (y - fo_vert) * src_stride;
+    uint16_t *d = dst + y * dst_stride;
+    uint16_t *d16 = dst16 + y * dst16_stride;
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+      int32x4_t lo = vdupq_n_s32(0);
+      int32x4_t hi = vdupq_n_s32(0);
+      for (int k = 0; k < taps; ++k) {
+        const int16x8_t v =
+            vreinterpretq_s16_u16(vld1q_u16(s0 + k * src_stride + x));
+        lo = vmlal_n_s16(lo, vget_low_s16(v), y_filter[k]);
+        hi = vmlal_n_s16(hi, vget_high_s16(v), y_filter[k]);
+      }
+      lo = vshlq_s32(lo, shl_bits);
+      hi = vshlq_s32(hi, shl_bits);
+      lo = vaddq_s32(vshlq_s32(vaddq_s32(lo, vrnd1), vneg_r1), off);
+      hi = vaddq_s32(vshlq_s32(vaddq_s32(hi, vrnd1), vneg_r1), off);
+      if (do_average) {
+        vst1q_u16(d + x, cwp_avg8(lo, hi, d16 + x, &p));
+      } else {
+        vst1q_u16(d16 + x,
+                  vreinterpretq_u16_s16(
+                      vcombine_s16(vmovn_s32(lo), vmovn_s32(hi))));
+      }
+    }
+    for (; x + 4 <= w; x += 4) {
+      int32x4_t acc = vdupq_n_s32(0);
+      for (int k = 0; k < taps; ++k)
+        acc = vmlal_n_s16(
+            acc, vreinterpret_s16_u16(vld1_u16(s0 + k * src_stride + x)),
+            y_filter[k]);
+      acc = vshlq_s32(acc, shl_bits);
+      acc = vaddq_s32(vshlq_s32(vaddq_s32(acc, vrnd1), vneg_r1), off);
+      if (do_average) {
+        vst1_u16(d + x, cwp_avg4(acc, d16 + x, &p));
+      } else {
+        vst1_u16(d16 + x, vreinterpret_u16_s16(vmovn_s32(acc)));
+      }
+    }
+    for (; x < w; ++x) {
+      int32_t acc = 0;
+      for (int k = 0; k < taps; ++k)
+        acc += y_filter[k] * s0[k * src_stride + x];
+      acc *= (1 << bits);
+      acc = ((acc + rnd1) >> conv_params->round_1) + round_offset;
+      if (do_average) {
+        int32_t tmp = d16[x];
+        if (p.use_wtd_comp_avg) {
+          tmp = (tmp * p.fwd + acc * p.bck) >> DIST_PRECISION_BITS;
+        } else {
+          tmp = (tmp + acc) >> 1;
+        }
+        tmp -= round_offset;
+        tmp = (tmp + p.rnd) >> round_bits;
+        d[x] = (uint16_t)(tmp < 0 ? 0 : (tmp > p.maxval ? p.maxval : tmp));
+      } else {
+        d16[x] = (uint16_t)acc;
+      }
+    }
+  }
+}

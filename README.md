@@ -118,6 +118,14 @@ AVM path that spreads it is `--threads=N --row-mt=1 --tile-columns=1`, measured
 at 1.5-2.2x wall but **+0.3-0.6 % BD-rate** - the threading work above is free
 in rate, tiles are not.
 
+**Decision: tiles are not used in this branch.** They change the tile layout and
+therefore the bitstream, and cost +0.3-0.6 % BD-rate for wall-clock that the
+`AV2_LFMT` path already gives without touching the stream. Byte-identical
+output is worth more than the extra core here: it is what makes every change in
+this branch verifiable by md5, and it means the encoder's quality is exactly
+upstream AVM's. So for constant-quality encodes this branch is a 2x CPU
+reduction on one core, not a saturated machine - by choice, not by omission.
+
 
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.
 

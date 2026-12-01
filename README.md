@@ -262,6 +262,22 @@ work rather than the one-function ports above. Everything not ported still route
 to `_c` through the dispatcher, so the C path stays intact and selectable.
 
 
+**Realistic sequence lengths** (default settings, no `--limit`, cpu-used 6;
+bitstream identical on both sides):
+
+| clip | unmodified AVM | avm-fast | speedup |
+|---|---|---|---|
+| 720p, 4 frames | 15.4-16.1 s | 5.4-6.1 s | 2.65-2.87x |
+| 720p, 32 frames | 282.0 s (8.8 s/frame, 0.11 fps) | 123.6 s (3.9 s/frame, 0.26 fps) | 2.28x |
+| 480p, 32 frames | 197.0-203.4 s (6.3 s/frame) | 106.0-106.2 s (3.3 s/frame, 0.30 fps) | 1.85-1.92x |
+
+The 4-frame figure is the benchmark the table above uses, not a production
+estimate. The ratio falls with sequence length because inter frames cost ~3x the
+per-frame time of keyframes and are dominated by the partition search that was
+not touched, and it falls with resolution because 480p is only 14 % faster per
+frame than 720p despite 2.25x fewer pixels - per-frame fixed costs, including the
+loop-filter threading overhead, dominate at small frame sizes.
+
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.
 
 **Profile after those three** (720p, flat, top item 2.8 %): `fwd_txfm_dct2_size32_c` 2.8 %, `av2_convolve_symmetric_highbd_c` 2.1 %, `_platform_memmove` 2.1 % (spread over a dozen callers), `ccso_try_chroma_filter` (now the largest CCSO item), `av2_highbd_quantize_fp_facade` 1.3 %.

@@ -22,6 +22,7 @@
 #include "av2/common/txb_common.h"
 #include "av2/encoder/hybrid_fwd_txfm.h"
 #include "avm_dsp/txfm_common.h"
+#include "avm_ports/mem.h"
 
 void fwd_txfm_dct2_size32_c(const int *src, int *dst, int shift, int line,
                             int skip_line, int zero_line);
@@ -177,6 +178,72 @@ void fwd_txfm_dct2_size32_neon(const int *src, int *dst, int shift, int line,
   }
   if (skip_line) {
     memset(dst + nz_line * 32, 0, sizeof(int) * 32 * skip_line);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Forward cross-chroma transform: a 2x2 rotation by (cos, sin) evaluated in
+// 64-bit, rounded to CCTX_PREC_BITS with the signed rounding macro used by
+// the C code (i.e. sign * ((abs(v) + 128) >> 8)), then clamped to 8+bd bits.
+// Two coefficients are handled per 64-bit lane.
+// ---------------------------------------------------------------------------
+static INLINE int64x2_t round_pow2_signed_64(int64x2_t v) {
+  const int64x2_t sign = vshrq_n_s64(v, 63);
+  const int64x2_t abs_v = vsubq_s64(veorq_s64(v, sign), sign);
+  const int64x2_t bias = vdupq_n_s64((1 << CCTX_PREC_BITS) >> 1);
+  const int64x2_t r = vshrq_n_s64(vaddq_s64(abs_v, bias), CCTX_PREC_BITS);
+  return vsubq_s64(veorq_s64(r, sign), sign);
+}
+
+static INLINE int32x4_t cctx_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
+                                 int32x2_t min_v, int32x2_t max_v) {
+  const int32x2_t a_lo = vget_low_s32(a);
+  const int32x2_t a_hi = vget_high_s32(a);
+  const int32x2_t b_lo = vget_low_s32(b);
+  const int32x2_t b_hi = vget_high_s32(b);
+
+  int64x2_t lo = vmull_n_s32(a_lo, m0);
+  lo = vmlal_n_s32(lo, b_lo, m1);
+  int64x2_t hi = vmull_n_s32(a_hi, m0);
+  hi = vmlal_n_s32(hi, b_hi, m1);
+
+  int32x2_t r_lo = vmovn_s64(round_pow2_signed_64(lo));
+  int32x2_t r_hi = vmovn_s64(round_pow2_signed_64(hi));
+  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
+  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
+  return vcombine_s32(r_lo, r_hi);
+}
+
+void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
+                                        tran_low_t *coeff_c2, TX_SIZE tx_size,
+                                        CctxType cctx_type, const int bd) {
+  if (cctx_type == CCTX_NONE) return;
+  const int ncoeffs = av2_get_max_eob(tx_size);
+  int32_t *src_c1 = (int32_t *)coeff_c1;
+  int32_t *src_c2 = (int32_t *)coeff_c2;
+
+  const int angle_idx = cctx_type - CCTX_START;
+  const int m0 = cctx_mtx[angle_idx][0];
+  const int m1 = cctx_mtx[angle_idx][1];
+  const int32x2_t min_v = vdup_n_s32(-(1 << (7 + bd)));
+  const int32x2_t max_v = vdup_n_s32((1 << (7 + bd)) - 1);
+
+  int i = 0;
+  for (; i + 4 <= ncoeffs; i += 4) {
+    const int32x4_t c1 = vld1q_s32(src_c1 + i);
+    const int32x4_t c2 = vld1q_s32(src_c2 + i);
+    vst1q_s32(src_c1 + i, cctx_2x4(c1, c2, m0, m1, min_v, max_v));
+    vst1q_s32(src_c2 + i, cctx_2x4(c1, c2, -m1, m0, min_v, max_v));
+  }
+  for (; i < ncoeffs; i++) {
+    const int64_t tmp0 = (int64_t)m0 * (int64_t)src_c1[i] +
+                         (int64_t)m1 * (int64_t)src_c2[i];
+    const int64_t tmp1 = (int64_t)-m1 * (int64_t)src_c1[i] +
+                         (int64_t)m0 * (int64_t)src_c2[i];
+    src_c1[i] = (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp0, CCTX_PREC_BITS);
+    src_c2[i] = (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp1, CCTX_PREC_BITS);
+    src_c1[i] = clamp_value(src_c1[i], 8 + bd);
+    src_c2[i] = clamp_value(src_c2[i], 8 + bd);
   }
 }
 

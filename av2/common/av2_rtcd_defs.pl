@@ -108,17 +108,17 @@ specialize qw/av2_fill_tskip_feature_accumulator avx2/;
 
 # Non-separable Wiener filter
 add_proto qw/void av2_convolve_symmetric_highbd/, "const uint16_t *dgd, int stride, const NonsepFilterConfig *filter_config, const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth, int block_row_begin, int block_row_end, int block_col_begin, int block_col_end";
-specialize qw/av2_convolve_symmetric_highbd avx2/;
+specialize qw/av2_convolve_symmetric_highbd avx2 neon/;
 add_proto qw/void av2_convolve_symmetric_subtract_center_highbd/, "const uint16_t *dgd, int stride, const NonsepFilterConfig *filter_config, const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth, int block_row_begin, int block_row_end, int block_col_begin, int block_col_end";
 specialize qw/av2_convolve_symmetric_subtract_center_highbd avx2/;
 add_proto qw/void av2_convolve_symmetric_dual_highbd/, "const uint16_t *dgd, int dgd_stride, const uint16_t *dgd_dual, int dgd_dual_stride, const NonsepFilterConfig *filter_config, const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth, int block_row_begin, int block_row_end, int block_col_begin, int block_col_end";
-specialize qw/av2_convolve_symmetric_dual_highbd avx2/;
+specialize qw/av2_convolve_symmetric_dual_highbd avx2 neon/;
 add_proto qw/void av2_convolve_symmetric_dual_subtract_center_highbd/, "const uint16_t *dgd, int dgd_stride, const uint16_t *dgd_dual, int dgd_dual_stride, const NonsepFilterConfig *filter_config, const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth, int block_row_begin, int block_row_end, int block_col_begin, int block_col_end";
 specialize qw/av2_convolve_symmetric_dual_subtract_center_highbd avx2/;
 add_proto qw/void av2_convolve_mixedsymmetric_highbd/, "const uint16_t *dgd, int stride, const NonsepFilterConfig *filter_config, const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth, int block_row_begin, int block_row_end, int block_col_begin, int block_col_end";
 specialize qw/av2_convolve_mixedsymmetric_highbd avx2/;
 add_proto qw/void av2_convolve_symmetric_blk8x8_highbd/, "const uint16_t *dgd, int stride, const NonsepFilterConfig *filter_config, const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth, int block_row_begin, int block_row_end, int block_col_begin, int block_col_end";
-specialize qw/av2_convolve_symmetric_blk8x8_highbd avx2/;
+specialize qw/av2_convolve_symmetric_blk8x8_highbd avx2 neon/;
 
 # optical flow interpolation function
 add_proto qw/void av2_bicubic_grad_interpolation_highbd/, "const int16_t *pred_src, int16_t *x_grad, int16_t *y_grad, const int stride, const int blk_width, const int blk_height";
@@ -277,7 +277,7 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/av2_highbd_block_error sse2 avx2/;
 
   add_proto qw/void av2_highbd_quantize_fp/, "const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, int log_scale";
-  specialize qw/av2_highbd_quantize_fp sse4_1 avx2/;
+  specialize qw/av2_highbd_quantize_fp sse4_1 avx2 neon/;
 
   add_proto qw/void av2_highbd_fwht4x4/, "const int16_t *input, tran_low_t *output, int stride";
   specialize qw/av2_highbd_fwht4x4 neon/;

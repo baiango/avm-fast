@@ -442,7 +442,8 @@ list(
   "${AVM_ROOT}/av2/encoder/arm/neon/intra_mode_mlp_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/rdopt_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/encodetxb_neon.c"
-  "${AVM_ROOT}/av2/encoder/arm/neon/hybrid_fwd_txfm_neon.c")
+  "${AVM_ROOT}/av2/encoder/arm/neon/hybrid_fwd_txfm_neon.c"
+  "${AVM_ROOT}/av2/encoder/arm/neon/av2_highbd_quantize_neon.c")
 
 list(APPEND AVM_AV2_ENCODER_INTRIN_MSA
      "${AVM_ROOT}/av2/encoder/mips/msa/fdct4x4_msa.c"
@@ -456,6 +457,7 @@ list(
   "${AVM_ROOT}/av2/common/arm/convolve_neon.h"
   "${AVM_ROOT}/av2/common/arm/dr_prediction_neon.c"
   "${AVM_ROOT}/av2/common/arm/highbd_convolve_neon.c"
+  "${AVM_ROOT}/av2/common/arm/highbd_nonsep_convolve_neon.c"
   "${AVM_ROOT}/av2/common/arm/highbd_cwp_convolve_neon.c"
   "${AVM_ROOT}/av2/common/arm/highbd_inv_txfm_neon.c"
   "${AVM_ROOT}/av2/common/arm/reconinter_neon.c"

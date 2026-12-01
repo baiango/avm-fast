@@ -1,0 +1,55 @@
+# Approximate RD-cost search: measurement harness
+
+Scripts used to gate every approximation on BD-rate and speed, so that a change
+is only kept when it costs at most 0.1 % BD-rate.
+
+## Harness
+
+`tools/approx/bench.sh` (bash) plus `tools/approx/bdrate.py` and
+`tools/approx/ypsnr.py`.
+
+```
+# RD table: encodes at QP 27/32/37, decodes, measures mean Y-PSNR over
+# frames 1..31 against the source.
+OUT=/tmp/ap bash tools/approx/bench.sh rd \
+    build-ap/avmenc build-ap/avmdec /tmp/sp480_32.y4m cand "27 32 37" \
+    -- --good --cpu-used=8
+
+# BD-rate of a candidate table against the reference table, in %.
+bash tools/approx/bench.sh bd /tmp/ap/base.txt /tmp/ap/cand.txt
+
+# Interleaved timing (alternating order, wall/user/cores per pair).
+bash tools/approx/bench.sh time ./build-ap/avmenc /tmp/ap/base_enc \
+    /tmp/sp480_32.y4m 3 32 -- --good --cpu-used=8
+```
+
+Notes:
+
+* The PSNR is computed per frame with `ypsnr.py` (luma only, mean over frames
+  1..N). Do **not** use ffmpeg's `psnr` filter on these files: the encoder's
+  first output frame does not line up with source frame 0 and ffmpeg mispairs
+  the frames.
+* Rate is read from the IVF frame records, so it does not depend on the encoder
+  summary format.
+* `bdrate.py` interpolates log10(rate) against PSNR over the PSNR range covered
+  by both curves. With 3 QPs it uses piecewise-linear interpolation (the
+  classic Bjontegaard cubic needs at least 4 points, and the curves are close to
+  straight over 2-3 dB). Positive = the candidate needs more rate.
+* The reference encoder is built from a pristine worktree of HEAD
+  (`git worktree add /tmp/avm-head HEAD`, `cmake -B build-apbase ...`) so the
+  uncommitted env-gated instrumentation in the main tree never enters the
+  baseline.
+
+## Reference reproduction (default behaviour)
+
+`AV2_APPROX=0` (the default) must reproduce HEAD byte for byte:
+
+```
+build-ap/avmenc --good --cpu-used=8 -o /tmp/x.ivf /tmp/sp480_32.y4m
+md5 /tmp/x.ivf   # d997b948a7eb289afbb7c7ae7d16f341
+```
+
+`--good --cpu-used=8` is the profile the numbers below use; it is the setting
+that produces the reference streams quoted in the README (`d997b948...`,
+`a727ae57...`), and the RD tables use `--end-usage=q --qp={27,32,37}` on top of
+it.

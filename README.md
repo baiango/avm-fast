@@ -58,6 +58,10 @@ of wall):
 | `d391a7233e` | NEON 16-point forward DCT-II (1.23-1.50x in the kernel; 3.01M calls / 1.10G elements, 0 mismatches) | end-to-end inside noise (0.6 % share) | identical |
 | `7cf37be8a8` | `get_uv_mode_cost()` took `const ModeCosts` **by value** (19,628 bytes) inside the UV mode loop: 525 MB of `memcpy` per 4-frame encode, now passed by pointer | inside noise; the calls are gone from the profile | identical |
 | `5e2725e6b6` | integer-MV reference measured in place instead of copied through `avm_highbd_convolve_copy` only to normalise a stride (642 MB/encode) | inside noise | identical |
+| `27e845d394` | NEON DIP `resample_output` (6.0x) and `av2_dip_matrix_multiplication` (3.6x); 1.32M calls / 789M element comparisons, 0 mismatches | 1.2-1.3 % less user time (all three pairs) | identical |
+| `e61a48f2a9` | NEON CWP `av2_highbd_cwp_convolve_{x,y,2d_copy}` (4.0x / 5.8x / 4.5-6.3x); 1.59M calls / 27.3G element comparisons, 0 mismatches | 2.6 % user, 3.7 % wall (median) | identical |
+| `78de3dee43` | NEON OPFL `av2_bicubic_grad_interpolation_highbd` (2.74x); 1.00M calls / 4.85G element comparisons, 0 mismatches | inside noise (1.2 % share) | identical |
+| `4ad5f78baa` | NEON MHCCP `mhccp_predict_hv_hbd` (6.4-9.0x) and the two reference fetches (5.8-6.6x, 3.7x); 1.51M calls / 1.87G element comparisons, 0 mismatches | 0.6-0.9 % (median, at the noise floor) | identical |
 
 Every change keeps the stream byte-identical, so the total BD-rate is exactly
 0.000 % - including the threading stages, which reproduce `a727ae57` at 0, 2, 4
@@ -182,6 +186,55 @@ of the list: `resample_output` 120 ms, `mhccp_predict_hv_hbd` 54,
 `av2_mhccp_implicit_fetch_neighbor_luma_420` 30,
 `av2_dip_matrix_multiplication` 30. They cluster into families (MHCCP, CWP
 convolve, TCQ, DIP, opfl), which is what makes them worth doing in batches.
+
+**The first five families, ported** (`27e845d394` `e61a48f2a9` `78de3dee43`
+`4ad5f78baa`). Nine of those kernels now have NEON and no longer appear on the
+main thread. Combined, they were **8.7 % of the main-thread samples** and are
+now **1.8 %**, measured by sampling the same 720p `--limit=4` encode with
+`/usr/bin/sample` before and after (sum of a leaf symbol's samples over every
+call-graph node, out of ~3040 samples):
+
+| kernel | before | after | speedup |
+|---|---|---|---|
+| `resample_output_c` | 91 (3.00 %) | 19 (0.62 %) | 6.0x |
+| `mhccp_predict_hv_hbd_c` | 60 (1.98 %) | 10 (0.33 %) | 6.4-9.0x |
+| `av2_bicubic_grad_interpolation_highbd_c` | 33 (1.09 %) | 12 (0.39 %) | 2.74x |
+| `av2_highbd_cwp_convolve_{2d_copy,x,y}_c` | 23 (0.76 %) | 4 (0.13 %) | 4.0-6.3x |
+| `av2_mhccp_implicit_fetch_neighbor_{luma_420,chroma}_c` | 36 (1.19 %) | 7 (0.23 %) | 3.7-6.6x |
+| `av2_dip_matrix_multiplication_c` | 20 (0.66 %) | 3 (0.10 %) | 3.6x |
+
+End-to-end (3-5 interleaved pairs each against the previous commit's binary,
+720p `--limit=4 --good --cpu-used=8`): DIP 1.2-1.3 % less user time, CWP 2.6 %
+user / 3.7 % wall, OPFL and MHCCP at the noise floor. Every kernel is gated on a
+`memcmp` harness against the `_c` object from the same build - 5.42M calls and
+34.8G element comparisons here, 0 mismatches - and all four reference streams are
+unchanged after each commit.
+
+Two of these needed a *guarded* design rather than a straight port, because the
+reference kernel has no defined value to match for some inputs:
+
+- `mhccp_predict_hv_hbd` multiplies through `mul_fixed32_adapt`, which strips
+  `(bits_a + bits_b - 29) >> 1` bits from each operand. The NEON form is
+  `sign(a) * ((|a| * b + 32768) >> 16)`, valid only when those strips are zero;
+  the kernel bounds both bit lengths for the whole call and calls the scalar
+  kernel when the bounds do not fit in 29 bits.
+- `av2_mhccp_derive_multi_param_hv` accumulates `A^T A` and `A^T y` in `int32`
+  and **overflows for bd 12 once the reference set has >= 512 samples**
+  (`mid = 2048`, so `ATA[2][2] = count * 2^22`). A vector version is only exact in
+  the non-overflowing region, so it would need the same guard - and it was
+  measured at only **1.19x** (the scalar sample-collection loop dominates, the
+  accumulation is nine multiply-adds per sample), i.e. ~4 ms of the 22 ms
+  available. **Abandoned**, below the stopping threshold.
+
+**Where the SIMD work stops.** Of the 63 AVX2-without-NEON functions, the
+remaining hot ones are now `av2_trellis_loop_diagonal_st8` + `av2_decide_states_q1`
+(**2.2 % of the main thread**, ~85 ms in the original tally) and
+`refinemv_highbd_pad_mc_border` (0.26 %, ~19 ms). TCQ is the only large item left,
+and it is not an independent kernel: `av2_decide_states_q1` is called from inside
+`av2_trellis_loop_diagonal_st8`, so the AVX2 "specialisation" is a *replacement
+of the whole loop*, not a leaf function - the same shape as the forward-transform
+work rather than the one-function ports above. Everything not ported still routes
+to `_c` through the dispatcher, so the C path stays intact and selectable.
 
 
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.

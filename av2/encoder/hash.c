@@ -10,7 +10,13 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include <string.h>
+
 #include "av2/encoder/hash.h"
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 static void crc_calculator_process_data(CRC_CALCULATOR *p_crc_calculator,
                                         uint8_t *pData, uint32_t dataLength) {
@@ -97,11 +103,38 @@ void av2_crc32c_calculator_init(CRC32C *p_crc32c) {
   }
 }
 
-/* Table-driven software version as a fall-back.  This is about 15 times slower
- than using the hardware instructions.  This assumes little-endian integers,
- as is the case on Intel processors that the assembler code here is for. */
+/* CRC-32C (iSCSI) of a buffer, initial value and final xor 0xffffffff.
+ *
+ * The table-driven software version below is the fall-back.  This is about 15
+ * times slower than using the hardware instructions.  This assumes
+ * little-endian integers, as is the case on Intel processors that the
+ * assembler code here is for.
+ *
+ * ARMv8.1-A has the same CRC-32C in hardware (CRC32CX/CRC32CD), as x86 has it
+ * in SSE4.2 (the sse4_2 rtcd variant), so where the instruction exists it is
+ * used and the value is unchanged. */
 uint32_t av2_get_crc32c_value_c(void *c, uint8_t *buf, size_t len) {
   const uint8_t *next = (const uint8_t *)(buf);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+  (void)c;
+  uint32_t crc = 0xffffffffu;
+  while (len && ((uintptr_t)next & 7) != 0) {
+    crc = __crc32cb(crc, *next++);
+    len--;
+  }
+  while (len >= 8) {
+    uint64_t v;
+    memcpy(&v, next, sizeof(v));
+    crc = __crc32cd(crc, v);
+    next += 8;
+    len -= 8;
+  }
+  while (len) {
+    crc = __crc32cb(crc, *next++);
+    len--;
+  }
+  return crc ^ 0xffffffffu;
+#else
   uint64_t crc;
   CRC32C *p = (CRC32C *)c;
   crc = 0 ^ 0xffffffff;
@@ -123,4 +156,5 @@ uint32_t av2_get_crc32c_value_c(void *c, uint8_t *buf, size_t len) {
     len--;
   }
   return (uint32_t)crc ^ 0xffffffff;
+#endif
 }

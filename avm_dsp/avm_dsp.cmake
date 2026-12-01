@@ -279,6 +279,7 @@ if(CONFIG_AV2_ENCODER)
     APPEND
     AVM_DSP_ENCODER_INTRIN_NEON
     "${AVM_ROOT}/avm_dsp/arm/avg_neon.c"
+    "${AVM_ROOT}/avm_dsp/arm/highbd_sad_neon.c"
     "${AVM_ROOT}/avm_dsp/arm/highbd_variance_neon.c"
     "${AVM_ROOT}/avm_dsp/arm/sse_neon.c"
     "${AVM_ROOT}/avm_dsp/arm/sum_squares_neon.c")

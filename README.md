@@ -301,6 +301,15 @@ averaged over 30-43 dB ~18 % less, and at ~35 dB SVT matches it. The
 extrapolated and the branches cross point-to-point (+/-3 %); inside the
 well-supported 35-43 dB band it is +0.5 %, which is the number to use.
 
+Speed against `av2-enc` on the same 32-frame 720p clip (default settings):
+`av2-enc` 59.4-60.9 s / 518.0 kbps, `avm-fast` 121.2-122.9 s / 350.7 kbps, so
+`av2-enc` is ~2x less wall (2.3x less CPU) at 1.48x the bitrate; at matched PSNR
+the difference is the +0.5 % above. The gap widens with sequence length (~1.3x on
+4 frames, ~2x on 32) because its search reductions target the inter-frame
+partition search, which this branch leaves untouched precisely because touching
+it changes the bitstream. Both are ~4.6x and 2.3x less CPU than pristine AVM
+respectively.
+
 Caveats, because this is the sort of number that gets quoted without them: one
 smooth clip, 32 frames, SVT at preset 8 (its fast preset, not its best), AV2 QP
 against SVT QP (scales differ by ~10 dB at the same index - hence matched-PSNR,

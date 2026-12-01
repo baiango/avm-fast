@@ -284,6 +284,33 @@ loop-filter threading overhead, dominate at small frame sizes.
 
 **Rejected on measurement (do not retry):** NEON 8-bit intra predictors (0.5 % wall, store-bound), allocator arena (2 %), transform-tool pruning (IST off: +2 % BD-rate and slower in QP mode), forcing all SIMD off changes nothing.
 
+**Search approximation: tried, null result.** With a hard budget of <= 0.1 %
+BD-rate the cheapest-risk variant was built and measured: every candidate still
+visited, forward transform run, then a quantiser-free pass (no trellis, no
+`optimize_b`, transform-domain distortion) - and if that cheap cost already
+exceeded the best by 5 %, the exact stage (trellis quantisation, inverse
+transform, pixel SSE) was skipped. It gated **70.1 % of candidates** and came in
+at BD-rate **-0.099 %** (a tie), but the wall-clock change was **~0 % (median
+1.02x, i.e. slightly slower)**. The cheap pass costs almost exactly what skipping
+70 % of the exact stages saves: an extra quantisation plus transform-domain
+distortion on every candidate. At `--cpu-used=8` most RDOQ/trellis is already off
+and much tx-type pruning is already enabled, so the remaining exact per-candidate
+work is only ~1-2 % of wall - the other three planned proxies (two-stage tx-type,
+EOB rate estimate, subsampled SSE) sit inside that same quantise stage and are
+bounded by the same ~1-2 %. Getting past this needs a quantiser-free proxy
+accurate enough to rank candidates *before* quantisation. Not committed; the
+patch is not in the tree.
+
+The measurement harness for this is committed and usable for anything similar:
+`tools/approx/bench.sh` with `rd` (QP 27/32/37 table), `bd` (BD-rate, log-rate
+over the overlapping PSNR range) and `time` (interleaved pairs), PSNR computed
+per frame over frames 1..N from the decoded stream. Two bugs were found and fixed
+while wiring it up, both worth remembering: the rate divisor must come from the
+**IVF header frame count**, not the number of records - this stream has 32
+displayed frames and only 19 records (show-existing frames carry none), so
+record-counting inflates every rate by 32/19 = 1.684x - and ffmpeg's `psnr`
+filter mispairs frames on these files, so never use it.
+
 **Quality: avm-fast and av2-enc vs SVT-AV1** (32 frames of downscaled 8K space
 footage at 480p, mean Y-PSNR over frames 1..31 computed from the decoded stream
 for every encoder, BD-rate over the overlap 35.4-43.2 dB):

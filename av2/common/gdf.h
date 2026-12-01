@@ -55,14 +55,14 @@ void gdf_extend_frame_highbd(uint16_t *data, int width, int height, int stride,
 
 /*!\brief Function to setup reference lines for filtering stripe
  */
-void gdf_setup_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
-                               int frame_stripe, int copy_above,
+void gdf_setup_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
+                               int i_max, int frame_stripe, int copy_above,
                                int copy_below);
 
 /*!\brief Function to unset reference lines for filtering stripe
  */
-void gdf_unset_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
-                               int copy_above, int copy_below);
+void gdf_unset_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
+                               int i_max, int copy_above, int copy_below);
 
 /*!\brief Function to allocate memory and copy guided frame of GDF
  */

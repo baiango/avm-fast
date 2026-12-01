@@ -377,8 +377,8 @@ void gdf_restore_processing_stripe_leftright_boundary(GdfInfo *gdf, int i_min,
   }
 }
 
-void gdf_setup_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
-                               int frame_stripe, int copy_above,
+void gdf_setup_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
+                               int i_max, int frame_stripe, int copy_above,
                                int copy_below) {
   const RestorationStripeBoundaries *rsb = &cm->rst_info[0].boundaries;
   const int rsb_row = frame_stripe * RESTORATION_CTX_VERT;
@@ -386,18 +386,18 @@ void gdf_setup_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
   const int rec_width = cm->cur_frame->buf.y_width;
   const int buf_x0_off = RESTORATION_BORDER_HORZ;
   const int buf_stride = rsb->stripe_boundary_stride;
-  const int data_stride = cm->gdf_info.inp_stride;
+  const int data_stride = gi->inp_stride;
   const int line_size = rec_width << 1;
 
   if (copy_above) {
-    uint16_t *data_tl = cm->gdf_info.inp_ptr + i_min * data_stride;
+    uint16_t *data_tl = gi->inp_ptr + i_min * data_stride;
     for (int i = -GDF_TEST_EXTRA_VER_BORDER; i < 0; ++i) {
       const int buf_row = rsb_row + AVMMAX(i + RESTORATION_CTX_VERT, 0);
       const int buf_off = buf_x0_off + buf_row * buf_stride;
       const uint16_t *buf = rsb->stripe_boundary_above + buf_off;
       uint16_t *dst = data_tl + i * data_stride;
       // Save old pixels, then replace with data from stripe_boundary_above
-      memcpy(cm->gdf_info.glbs->gdf_save_above[i + GDF_TEST_EXTRA_VER_BORDER],
+      memcpy(gi->glbs->gdf_save_above[i + GDF_TEST_EXTRA_VER_BORDER],
              dst - GDF_TEST_EXTRA_HOR_BORDER,
              line_size +
                  4 * GDF_TEST_EXTRA_HOR_BORDER);  // (sizeof(int16_t) * width +
@@ -417,14 +417,14 @@ void gdf_setup_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
     }
   }
   if (copy_below) {
-    uint16_t *data_bl = cm->gdf_info.inp_ptr + i_max * data_stride;
+    uint16_t *data_bl = gi->inp_ptr + i_max * data_stride;
     for (int i = 0; i < GDF_TEST_EXTRA_VER_BORDER; ++i) {
       const int buf_row = rsb_row + AVMMIN(i, RESTORATION_CTX_VERT - 1);
       const int buf_off = buf_x0_off + buf_row * buf_stride;
       const uint16_t *src = rsb->stripe_boundary_below + buf_off;
       uint16_t *dst = data_bl + i * data_stride;
       // Save old pixels, then replace with data from stripe_boundary_below
-      memcpy(cm->gdf_info.glbs->gdf_save_below[i],
+      memcpy(gi->glbs->gdf_save_below[i],
              dst - GDF_TEST_EXTRA_HOR_BORDER,
              line_size + 4 * GDF_TEST_EXTRA_HOR_BORDER);
       memcpy(dst, src, line_size);
@@ -442,28 +442,28 @@ void gdf_setup_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
   }
 }
 
-void gdf_unset_reference_lines(AV2_COMMON *cm, int i_min, int i_max,
-                               int copy_above, int copy_below) {
+void gdf_unset_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
+                               int i_max, int copy_above, int copy_below) {
   const int rec_width = cm->cur_frame->buf.y_width;
-  const int data_stride = cm->gdf_info.inp_stride;
+  const int data_stride = gi->inp_stride;
   const int line_size = rec_width << 1;
 
   if (copy_above) {
-    uint16_t *data_tl = cm->gdf_info.inp_ptr + i_min * data_stride;
+    uint16_t *data_tl = gi->inp_ptr + i_min * data_stride;
     for (int i = -GDF_TEST_EXTRA_VER_BORDER; i < 0; ++i) {
       uint16_t *dst = data_tl + i * data_stride;
       memcpy(dst - GDF_TEST_EXTRA_HOR_BORDER,
-             cm->gdf_info.glbs->gdf_save_above[i + GDF_TEST_EXTRA_VER_BORDER],
+             gi->glbs->gdf_save_above[i + GDF_TEST_EXTRA_VER_BORDER],
              line_size + 4 * GDF_TEST_EXTRA_HOR_BORDER);
     }
   }
 
   if (copy_below) {
-    uint16_t *data_bl = cm->gdf_info.inp_ptr + i_max * data_stride;
+    uint16_t *data_bl = gi->inp_ptr + i_max * data_stride;
     for (int i = 0; i < GDF_TEST_EXTRA_VER_BORDER; ++i) {
       uint16_t *dst = data_bl + i * data_stride;
       memcpy(dst - GDF_TEST_EXTRA_HOR_BORDER,
-             cm->gdf_info.glbs->gdf_save_below[i],
+             gi->glbs->gdf_save_below[i],
              line_size + 4 * GDF_TEST_EXTRA_HOR_BORDER);
     }
   }
@@ -605,7 +605,7 @@ void gdf_filter_frame(AV2_COMMON *cm) {
                 copy_below = 0;
             }
 
-            gdf_setup_reference_lines(cm, i_min, i_max,
+            gdf_setup_reference_lines(cm, &cm->gdf_info, i_min, i_max,
                                       tile_blk_stripe0 + blk_stripe, copy_above,
                                       copy_below);
             for (int u_pos = x_pos;
@@ -726,7 +726,8 @@ void gdf_filter_frame(AV2_COMMON *cm) {
                   &cm->gdf_info, i_min, i_max, j_min, j_max, tile_boundary_left,
                   tile_boundary_right);
             }
-            gdf_unset_reference_lines(cm, i_min, i_max, copy_above, copy_below);
+            gdf_unset_reference_lines(cm, &cm->gdf_info, i_min, i_max,
+                                      copy_above, copy_below);
             blk_stripe++;
           }
           blk_idx++;

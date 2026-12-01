@@ -10,6 +10,7 @@
  * aomedia.org/license/patent-license/.
  */
 #include <arm_neon.h>
+#include <stdint.h>
 
 #include "config/av2_rtcd.h"
 
@@ -444,3 +445,163 @@ static INLINE void av2_cfl_predict_hbd_neon(const int16_t *pred_buf_q3,
 }
 
 CFL_PREDICT_FN(neon, hbd)
+
+// ---------------------------------------------------------------------------
+// MHCCP luma->chroma prediction: a 3-parameter model evaluated per pixel.
+//
+//   convolve() = sum_k mul_fixed32_adapt(alpha_q3[k], v[k], 16)
+//   v = { C|T|L, NON_LINEAR(luma >> 3), mid }
+//
+// mul_fixed32_adapt drops (bits_a + bits_b - 29) >> 1 bits from each operand
+// before the multiply so the 32-bit product cannot overflow.  When
+// bits_a + bits_b <= 29 that drop is zero and the whole expression is
+// sign(a) * ((|a| * b + 32768) >> 16).  The bit lengths below are upper bounds
+// on bits_a and bits_b for the whole call; when they do not fit, the call goes
+// to the scalar kernel, so no input can reach a shortcut.
+// ---------------------------------------------------------------------------
+
+// Upper bound on ilog2_32(v) + 1, i.e. on the bit length mul_fixed32_adapt
+// uses.  ilog2_32(0) is zero there, so the bit length of 0 is one.
+static inline int bitlen32(uint32_t v) {
+  return v ? 32 - __builtin_clz(v) : 1;
+}
+
+static inline int32_t mhccp_param_term(int32_t a, int32_t b) {
+  // exact mul_fixed32_adapt(a, b, 16) when bits_a + bits_b <= 29
+  const uint32_t mag = a < 0 ? (uint32_t)(-a) : (uint32_t)a;
+  const int32_t r = (int32_t)((mag * (uint32_t)b + (1u << 15)) >> 16);
+  return a < 0 ? -r : r;
+}
+
+static inline uint32x4_t mhccp_term4(uint16x4_t b, uint32_t A, int neg,
+                                     uint32x4_t rnd) {
+  uint32x4_t t =
+      vshrq_n_u32(vaddq_u32(vmulq_n_u32(vmovl_u16(b), A), rnd), 16);
+  if (neg) t = vsubq_u32(vdupq_n_u32(0), t);
+  return t;
+}
+
+// NON_LINEAR(v) = (v * v + mid) >> bd
+static inline uint16x8_t mhccp_nonlinear8(uint16x8_t v, uint32_t mid, int bd) {
+  const int32x4_t shift = vdupq_n_s32(-bd);
+  const uint32x4_t vmid = vdupq_n_u32(mid);
+  uint32x4_t lo = vmovl_u16(vget_low_u16(v));
+  uint32x4_t hi = vmovl_u16(vget_high_u16(v));
+  lo = vshlq_u32(vaddq_u32(vmulq_u32(lo, lo), vmid), shift);
+  hi = vshlq_u32(vaddq_u32(vmulq_u32(hi, hi), vmid), shift);
+  return vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
+}
+
+void mhccp_predict_hv_hbd_neon(const uint16_t *input, uint16_t *dst,
+                               bool have_top, bool have_left, int dst_stride,
+                               int32_t *alpha_q3, int bit_depth, int width,
+                               int height, int dir) {
+  const uint32_t mid = 1u << (bit_depth - 1);
+  const int32_t a[3] = { alpha_q3[0], alpha_q3[1], alpha_q3[2] };
+  // Unsigned negation so INT32_MIN does not overflow; an |a| that large makes
+  // the bit-length guard below fail anyway.
+  const uint32_t Amag[3] = { a[0] < 0 ? 0u - (uint32_t)a[0] : (uint32_t)a[0],
+                             a[1] < 0 ? 0u - (uint32_t)a[1] : (uint32_t)a[1],
+                             a[2] < 0 ? 0u - (uint32_t)a[2] : (uint32_t)a[2] };
+  const int Aneg[3] = { a[0] < 0, a[1] < 0, a[2] < 0 };
+
+  // Largest luma sample read anywhere in the block bounds bits_b.
+  uint32_t vmax = 0;
+  const int i0 = have_left ? -1 : 0;
+  for (int j = 0; j < height; ++j) {
+    const uint16_t *r = input + j * CFL_BUF_LINE * 2;
+    for (int i = i0; i < width; ++i) {
+      const uint32_t x = r[i];
+      if (x > vmax) vmax = x;
+    }
+    if (j == 0 && have_top) {
+      const uint16_t *ra = r - CFL_BUF_LINE * 2;
+      for (int i = i0; i < width; ++i) {
+        const uint32_t x = ra[i];
+        if (x > vmax) vmax = x;
+      }
+    }
+  }
+  const uint32_t vs = vmax >> 3;
+  const uint32_t nlmax = (vs * vs + mid) >> bit_depth;
+  int bits_b = bitlen32(mid);
+  if (bitlen32(vs) > bits_b) bits_b = bitlen32(vs);
+  if (bitlen32(nlmax) > bits_b) bits_b = bitlen32(nlmax);
+  int bits_a = 0;
+  for (int k = 0; k < 3; ++k)
+    if (bitlen32(Amag[k]) > bits_a) bits_a = bitlen32(Amag[k]);
+
+  if (bits_a + bits_b > 29) {
+    mhccp_predict_hv_hbd_c(input, dst, have_top, have_left, dst_stride, alpha_q3,
+                           bit_depth, width, height, dir);
+    return;
+  }
+
+  const uint32x4_t rnd = vdupq_n_u32(1u << 15);
+  // The third parameter's contribution is a per-call constant.
+  const int32_t c2 = mhccp_param_term(a[2], (int32_t)mid);
+  const int32x4_t acc2 = vdupq_n_s32(c2);
+  const int32x4_t vmaxp = vdupq_n_s32((1 << bit_depth) - 1);
+  const int32x4_t vzero = vdupq_n_s32(0);
+
+  for (int j = 0; j < height; ++j) {
+    const uint16_t *const row = input + j * CFL_BUF_LINE * 2;
+    const uint16_t *const arow =
+        (j == 0 && !have_top) ? row : row - CFL_BUF_LINE * 2;
+    uint16_t *d = dst;
+    int i = 0;
+    for (; i + 8 <= width; i += 8) {
+      const uint16x8_t v = vshrq_n_u16(vld1q_u16(row + i), 3);
+      const uint16x8_t nl = mhccp_nonlinear8(v, mid, bit_depth);
+      uint16x8_t v0;
+      if (dir == 1) {
+        v0 = vshrq_n_u16(vld1q_u16(arow + i), 3);
+      } else if (dir == 2) {
+        if (i == 0 && !have_left) {
+          // No left neighbour: sample 0 repeats its own value, and the C never
+          // reads input[-1], so shift the row up instead of loading below it.
+          v0 = vextq_u16(vdupq_n_u16(0), v, 7);
+          v0 = vsetq_lane_u16(vgetq_lane_u16(v, 0), v0, 0);
+        } else {
+          v0 = vshrq_n_u16(vld1q_u16(row + i - 1), 3);
+        }
+      } else {
+        v0 = v;
+      }
+      int32x4_t lo = acc2, hi = acc2;
+      lo = vaddq_s32(lo, vreinterpretq_s32_u32(
+                              mhccp_term4(vget_low_u16(v0), Amag[0], Aneg[0],
+                                          rnd)));
+      hi = vaddq_s32(hi, vreinterpretq_s32_u32(
+                              mhccp_term4(vget_high_u16(v0), Amag[0], Aneg[0],
+                                          rnd)));
+      lo = vaddq_s32(lo, vreinterpretq_s32_u32(
+                              mhccp_term4(vget_low_u16(nl), Amag[1], Aneg[1],
+                                          rnd)));
+      hi = vaddq_s32(hi, vreinterpretq_s32_u32(
+                              mhccp_term4(vget_high_u16(nl), Amag[1], Aneg[1],
+                                          rnd)));
+      lo = vminq_s32(vmaxq_s32(lo, vzero), vmaxp);
+      hi = vminq_s32(vmaxq_s32(hi, vzero), vmaxp);
+      vst1q_u16(d + i, vreinterpretq_u16_s16(
+                           vcombine_s16(vmovn_s32(lo), vmovn_s32(hi))));
+    }
+    for (; i < width; ++i) {
+      const uint32_t v = row[i] >> 3;
+      int32_t v0;
+      if (dir == 1) {
+        v0 = (int32_t)(arow[i] >> 3);
+      } else if (dir == 2) {
+        v0 = (i == 0 && !have_left) ? (int32_t)v : (int32_t)(row[i - 1] >> 3);
+      } else {
+        v0 = (int32_t)v;
+      }
+      const int32_t nl = (int32_t)((v * v + mid) >> bit_depth);
+      int32_t s = c2 + mhccp_param_term(a[0], v0) + mhccp_param_term(a[1], nl);
+      if (s < 0) s = 0;
+      if (s > (1 << bit_depth) - 1) s = (1 << bit_depth) - 1;
+      d[i] = (uint16_t)s;
+    }
+    dst += dst_stride;
+  }
+}

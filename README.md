@@ -57,6 +57,7 @@ of user time to remove ~1.5 s of wall):
 | `d10eae7626` `f8bd9cce22` `b01e721cfd` | NEON for the three forward-transform kernels that had none on arm64: DCT-32 (2.3-2.5x), cross-chroma rotation (1.74-1.78x), TCQ neighbour diagonal (8.8-9.4x); 4.80M + 32k + 21.6k `memcmp` comparisons, 0 mismatches | 3.3-3.6 % wall | identical |
 | `d391a7233e` | NEON 16-point forward DCT-II (1.23-1.50x in the kernel; 3.01M calls / 1.10G elements, 0 mismatches) | end-to-end inside noise (0.6 % share) | identical |
 | `7cf37be8a8` | `get_uv_mode_cost()` took `const ModeCosts` **by value** (19,628 bytes) inside the UV mode loop: 525 MB of `memcpy` per 4-frame encode, now passed by pointer | inside noise; the calls are gone from the profile | identical |
+| `2446e13e8f` | inter: `ref_mv_idx_to_search` ran its curvature-fit pre-screen once per BAWP option, including two (explicit-scale) options that only exist for `NEWMV`/`NEARMV` and whose results are never read - ~80 % of that pre-screen is predictor construction | 2.3 % (user, 480p/8) | identical |
 | `27e845d394` | NEON DIP: `resample_output` 6.0x, `av2_dip_matrix_multiplication` 3.6x (1.32M calls / 789M elements, 0 mismatches) | 1.2-1.3 % less user time | identical |
 | `e61a48f2a9` | NEON CWP convolve `x`/`y`/`2d_copy`, 4.0-6.3x (1.59M calls / 27.3G elements, 0 mismatches) | 3.7 % wall, 2.6 % user | identical |
 | `78de3dee43` | NEON bicubic gradient interpolation, 2.74x (4.85G elements, 0 mismatches) | inside noise (1.2 % share) | identical |
@@ -300,6 +301,27 @@ EOB rate estimate, subsampled SSE) sit inside that same quantise stage and are
 bounded by the same ~1-2 %. Getting past this needs a quantiser-free proxy
 accurate enough to rank candidates *before* quantisation. Not committed; the
 patch is not in the tree.
+
+The same was then tried where the time actually is - the inter mode search, 75 %
+of the main thread on a 32-frame 720p encode (480p QP27/32/37 tables, confirmed
+on 720p before any commit). The cheap proxies turned out to be **already there**:
+`curvfit` model RD in the DRL pre-screen, `estimate_yrd_for_sb` for masked
+compounds, and the shared `prune_motion_mode` pool across the superblock. Gating
+on absolute or relative model RD therefore caught under 1 % of candidates. The
+only lever with real effect is tightening that existing pool, and it prices
+straight into BD-rate:
+
+| candidate pool | motion-mode TX searches | speed | BD-rate 480p | BD-rate 720p |
+|---|---|---|---|---|
+| 10 of 11 (default) | -0 % | ~0 | -0.009 % | - |
+| 4 | -27.6 % | ~1.5 % | +0.087 % | **+0.344 %** |
+| 1 (best only) | -52.9 % | 6.1 % (user) | **+1.03 %** | - |
+
+So the frontier on this content is **~6 % speed for ~1 % BD-rate**, and nothing
+reaches 2 % speed inside a 0.1 % budget. Approximation is the safer failure mode
+(it degrades gracefully rather than excluding a good mode), but AVM has already
+spent that margin - which is why what remains exact is small enough that
+approximating it cannot pay for itself.
 
 The measurement harness for this is committed and usable for anything similar:
 `tools/approx/bench.sh` with `rd` (QP 27/32/37 table), `bd` (BD-rate, log-rate

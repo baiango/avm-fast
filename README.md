@@ -123,9 +123,21 @@ class - `pthread_create()` otherwise inherits a lower class and the workers land
 on efficiency cores.
 
 The gain is content-dependent and should be quoted with the clip: **20 % on the
-4-frame 720p clip above, but only 3.7 % on a 32-frame 480p clip** (138.5 -> 133.4 s),
-because a longer inter-coded sequence puts proportionally more time into the
-partition search that stays serial. **In constant-quality mode the gain shrinks
+4-frame 720p clip above, 3.7 % on 32-frame 480p** (138.5 -> 133.4 s) and
+**~12 % on 32-frame 720p** (four pairs, alternating which build runs first, so
+load drift cannot bias the sign: 171.6/154.5 s threaded vs 186.2/178.1 s serial
+in the serial-first pairs, 180.8/157.8 vs 196.4/182.7 threaded-first, median
+1.12x; CPU rises only ~2 %, so the parallelism is efficient). A longer sequence
+still shifts time into the partition search that stays serial, which is why the
+gain is below the 4-frame keyframe-heavy figure.
+
+One measurement hazard worth recording: the loop-filter stages look like ~1.5 %
+of the *main thread* in an inclusive profile, because the work happens on the
+worker threads and their samples do not attribute to the caller's stack. Reading
+that as "threading cannot help realistic footage" is wrong - the end-to-end
+measurement above is the only reliable number. Equally, ~93 % of worker samples
+had no resolvable stack and looked like parking; they were NEON filter code that
+fails to unwind, not idle threads. **In constant-quality mode the gain shrinks
 to a few percent**: 720p 4 frames at `--end-usage=q --qp=27` is 65.5 s either way
 (1.04x, user time flat - noise), and 480p 32 frames at cq27 is 140.0 -> 134.0 s
 (-4.3 % wall, +2.4 % user). QP mode does ~8x more work in the partition search

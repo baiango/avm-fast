@@ -153,6 +153,32 @@ AVM path that spreads it is `--threads=N --row-mt=1 --tile-columns=1`, measured
 at 1.5-2.2x wall but **+0.3-0.6 % BD-rate** - the threading work above is free
 in rate, tiles are not.
 
+**Where the remaining time actually goes** (32-frame 720p, main thread = 96 %
+of wall, inclusive):
+
+| item | % of main thread |
+|---|---|
+| inter mode search (`av2_rd_pick_inter_mode_sb`) | **75.0** |
+| - `evaluate_inter_predictor` | 41.0 |
+| -- `motion_mode_rd` | 23.4 |
+| -- `av2_enc_build_inter_predictor` | 6.5 |
+| -- `av2_compound_type_rd` | 6.2 |
+| -- `av2_interpolation_filter_search` | 4.0 |
+| - `av2_handle_intra_mode` (inside inter pick) | 18.7 |
+| - `handle_newmv` (motion search) | 16.5 |
+| - `ref_mv_idx_to_search` pre-screen | 7.3 |
+| - `av2_txfm_search` | 5.1 |
+
+So 89 % of the realistic encode is mode search, and its unit of work is one
+candidate for one block - the 10-40 us granularity that already measured slower
+than a thread rendezvous. The three ways left to attack it, each with its price:
+
+| option | gain | cost |
+|---|---|---|
+| tiles / row-mt | 1.3-2.2x wall | +0.3-0.6 % BD-rate, changes the bitstream |
+| tighten the existing model-RD pool | ~6 % speed | ~+1 % BD-rate (below 0.1 % it gains nothing) |
+| frame-level parallelism (encode each temporal level's independent frames concurrently) | several cores | bit-identical in principle, but needs per-frame encoder contexts, shared reference buffers and deterministic rate control - a restructuring, not a patch; not attempted |
+
 **Decision: tiles are not used in this branch.** They change the tile layout and
 therefore the bitstream, and cost +0.3-0.6 % BD-rate for wall-clock that the
 `AV2_LFMT` path already gives without touching the stream. Byte-identical

@@ -1,3 +1,33 @@
+/* AV2_INTRA_PROF=1: split the intra pick into the luma (sby) and chroma (sbuv)
+ * searches, so the luma mode loop's own time can be separated from the
+ * transform search and from chroma. */
+#include <stdio.h>
+#include <stdlib.h>
+#include "avm_ports/avm_timer.h"
+static struct {
+  double sby_us, sbuv_us;
+  unsigned long sby_n, sbuv_n;
+} g_iprof2;
+static struct avm_usec_timer g_itimer2;
+static double iprof2_mark(void) {
+  avm_usec_timer_mark(&g_itimer2);
+  return (double)avm_usec_timer_elapsed(&g_itimer2);
+}
+static void iprof2_report(void) {
+  if (!g_iprof2.sby_n && !g_iprof2.sbuv_n) return;
+  fprintf(stderr, "intra_split: sby %.1f ms (%lu calls), sbuv %.1f ms (%lu calls)\n",
+          g_iprof2.sby_us / 1000.0, g_iprof2.sby_n,
+          g_iprof2.sbuv_us / 1000.0, g_iprof2.sbuv_n);
+}
+static int iprof2_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_INTRA_PROF") != NULL;
+    if (on) atexit(iprof2_report);
+  }
+  return on;
+}
+
 /*
  * Copyright (c) 2021, Alliance for Open Media. All rights reserved
  *
@@ -7044,12 +7074,18 @@ void av2_rd_pick_intra_mode_sb(const struct AV2_COMP *cpi, ThreadData *td,
     mbmi->mv[0].as_int = 0;
     mbmi->skip_mode = 0;
   }
+  const int iprof2 = iprof2_on();
+  if (iprof2) {
+    g_iprof2.sby_n++;
+    avm_usec_timer_start(&g_itimer2);
+  }
   const int64_t intra_yrd =
       (xd->tree_type == CHROMA_PART)
           ? 0
           : av2_rd_pick_intra_sby_mode(cpi, td, x, &rate_y, &rate_y_tokenonly,
                                        &dist_y, &y_skip_txfm, bsize, best_rd,
                                        ctx);
+  if (iprof2) g_iprof2.sby_us += iprof2_mark();
 
   // Initialize default mode evaluation params
   set_mode_eval_params(cpi, x, DEFAULT_EVAL);
@@ -7064,10 +7100,15 @@ void av2_rd_pick_intra_mode_sb(const struct AV2_COMP *cpi, ThreadData *td,
                sizeof(*txfm_info->blk_skip[AVM_PLANE_Y]) * ctx->num_4x4_blk);
         av2_copy_array(xd->tx_type_map, ctx->tx_type_map, ctx->num_4x4_blk);
       }
+      if (iprof2) {
+        g_iprof2.sbuv_n++;
+        avm_usec_timer_start(&g_itimer2);
+      }
       av2_rd_pick_intra_sbuv_mode(cpi, x, &rate_uv, &rate_uv_tokenonly,
                                   &dist_uv, &uv_skip_txfm, ctx, bsize,
                                   NULL /*ModeRDInfoUV*/
       );
+      if (iprof2) g_iprof2.sbuv_us += iprof2_mark();
       av2_copy_array(ctx->cctx_type_map, xd->cctx_type_map,
                      ctx->num_4x4_blk_chroma);
     }

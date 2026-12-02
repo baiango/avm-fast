@@ -323,6 +323,36 @@ loop-filter threading overhead, dominate at small frame sizes.
 
 **Rejected on measurement (do not retry):** NEON 8-bit intra predictors (0.5 % wall, store-bound), allocator arena (2 %), transform-tool pruning (IST off: +2 % BD-rate and slower in QP mode), forcing all SIMD off changes nothing.
 
+**Frame-level parallelism: rejected on measurement.** The idea was to encode
+frames that do not depend on each other concurrently - bit-identical, no rate
+cost, the last way to use more cores. Measured on the coding-order reference
+graph (instrumented, `AV2_FP_TRACE`): AVM builds its 7-slot reference list as the
+top 7 by temporal distance, so **every coded frame's ref list contains the
+immediately preceding coded frame** (32/32 at both 720p and 480p), and 62-66 % of
+those are selected by at least one block. Same temporal level is not independent
+either: 52 same-level ref edges exist in the list and 8-9 of them are actually
+used. The DAG is a chain, not a pyramid:
+
+| cores | bound, ref list as implemented | bound, only refs a block uses (unreachable) |
+|---|---|---|
+| 2 | **1.00x** | 1.18x (720p) / 1.26x (480p) |
+| 4 | **1.00x** | 1.23x / 1.30x |
+| 8 | **1.00x** | 1.23x / 1.30x |
+
+33 real frames produce 32 waves, 31 of them width 1; the only width-2 wave is the
+keyframe plus its own filtered overlay, which refreshes no slot. The optimistic
+column is unreachable by construction: it counts only the references that win a
+block, and reading the pixels of a reference is exactly what creates the
+dependency. Three further order-dependent edges would each restore the chain:
+VBR rate control (`av2_rc_postencode_update` -> next frame's
+`av2_rc_pick_q_and_bounds`), MV precision (`high_precision_mv_usage =
+LAST_MV_DATA` reads the previous frame's `mv_stats`), and the reference-count
+ownership invariant (`FRAME_BUFFERS = 24` is sized for one context). Effort for a
+partial prototype was estimated at 3-5 weeks across 6-9 files for a ceiling of
+1.23-1.30x on favourable content and 1.00x on the graph the encoder actually has.
+Not built. If byte-identity is negotiable, tiles are the strictly better trade
+(1.5-2.2x wall for +0.3-0.6 % BD-rate).
+
 **Search approximation: tried, null result.** With a hard budget of <= 0.1 %
 BD-rate the cheapest-risk variant was built and measured: every candidate still
 visited, forward transform run, then a quantiser-free pass (no trellis, no

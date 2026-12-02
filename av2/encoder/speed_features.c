@@ -1562,6 +1562,22 @@ void av2_set_speed_features_framesize_independent(AV2_COMP *cpi, int speed) {
         cpi->oxcf.max_threads >= sf->gm_sf.max_ref_frames)
       sf->gm_sf.prune_ref_frame_for_gm_search = 0;
   }
+
+  /* AV2_FAST_TX=1: aggressive transform-type pruning, a quality/rate trade for
+   * a CPU build. Measured as speed against BD-rate, not for bit-exactness. */
+  {
+    static int fast_tx = -1;
+    if (fast_tx < 0) {
+      const char *e = getenv("AV2_FAST_TX");
+      fast_tx = e && *e && strcmp(e, "0") != 0;
+    }
+    if (fast_tx) {
+      sf->tx_sf.tx_type_search.use_reduced_intra_txset = 1;
+      sf->tx_sf.tx_type_search.prune_tx_type_using_stats = 1;
+      sf->tx_sf.tx_type_search.prune_tx_type_est_rd = 1;
+      sf->tx_sf.tx_type_search.skip_tx_search = 1;
+    }
+  }
 }
 
 static AVM_INLINE void set_erp_speed_features_qindex_dependent(AV2_COMP *cpi) {

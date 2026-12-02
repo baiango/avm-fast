@@ -11,10 +11,57 @@
  */
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "avm_ports/avm_timer.h"
 
 #include "av2/common/av2_common_int.h"
 #include "av2/common/intra_dip.h"
 #include "av2/common/reconintra.h"
+
+/* AV2_INTRA_PROF=1: where intra mode RD spends its time. Two calls carry a
+ * candidate: the model RD (prediction + model distortion, used for pruning) and
+ * the transform-size/type RD (transform, quantise, distortion, rate). The loop
+ * around them is pruned aggressively, so this split says whether the cost is in
+ * generating candidates or in scoring the ones that survive. */
+static struct {
+  double model_us, tx_us, loop_us;
+  unsigned long modes, survived;
+  double sby_us, sbuv_us;
+  unsigned long sby_n, sbuv_n;
+} g_iprof;
+
+static void intra_prof_report(void) {
+  if (!g_iprof.modes) return;
+  fprintf(stderr,
+          "intra_prof: modes %lu (survived %lu), model_rd %.1f ms (%.1f us/mode), "
+          "tx_rd %.1f ms (%.1f us/survivor), loop %.1f ms\n",
+          g_iprof.modes, g_iprof.survived, g_iprof.model_us / 1000.0,
+          g_iprof.model_us / (double)g_iprof.modes, g_iprof.tx_us / 1000.0,
+          g_iprof.survived ? g_iprof.tx_us / (double)g_iprof.survived : 0.0,
+          g_iprof.loop_us / 1000.0);
+  fprintf(stderr,
+          "intra_prof: sby %.1f ms (%lu calls), sbuv %.1f ms (%lu calls), "
+          "unattributed-in-sby %.1f ms\n",
+          g_iprof.sby_us / 1000.0, g_iprof.sby_n,
+          g_iprof.sbuv_us / 1000.0, g_iprof.sbuv_n,
+          (g_iprof.sby_us - g_iprof.model_us - g_iprof.tx_us) / 1000.0);
+}
+
+static int intra_prof_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_INTRA_PROF") != NULL;
+    if (on) atexit(intra_prof_report);
+  }
+  return on;
+}
+
+static struct avm_usec_timer g_itimer;
+static double intra_prof_mark(void) {
+  avm_usec_timer_mark(&g_itimer);
+  return (double)avm_usec_timer_elapsed(&g_itimer);
+}
 
 #include "av2/encoder/intra_mode_mlp.h"
 #include "av2/encoder/intra_mode_search.h"
@@ -1890,8 +1937,14 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
                                       is_lossless, enable_mrls_flag, fsc_mode);
 
             // Calculate intra model rd for Luma.
+            const int iprof = intra_prof_on();
+            if (iprof) {
+              g_iprof.modes++;
+              avm_usec_timer_start(&g_itimer);
+            }
             const int64_t this_model_rd =
                 intra_model_yrd(cpi, x, bsize, this_mode_cost);
+            if (iprof) g_iprof.model_us += intra_prof_mark();
             if (prune_intra_y_mode(this_model_rd, &best_model_rd,
                                    top_intra_model_rd, x->intra_mode_prune_top,
                                    is_lossless, mbmi->use_dpcm_y))
@@ -1905,8 +1958,13 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
 
             // Evaluate best transform size and type for Luma.
             RD_STATS this_rd_stats;
+            if (iprof) {
+              g_iprof.survived++;
+              avm_usec_timer_start(&g_itimer);
+            }
             av2_pick_uniform_tx_size_type_yrd(cpi, x, &this_rd_stats, bsize,
                                               best_rd_so_far);
+            if (iprof) g_iprof.tx_us += intra_prof_mark();
             int this_rate_tokenonly = this_rd_stats.rate;
             const int64_t this_distortion = this_rd_stats.dist;
             const int this_skip_txfm = this_rd_stats.skip_txfm;

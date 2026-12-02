@@ -24,6 +24,9 @@
 #include "av2/encoder/tx_search.h"
 #include "av2/encoder/tx_cache.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 struct rdcost_block_args {
   const AV2_COMP *cpi;
   MACROBLOCK *x;
@@ -2430,6 +2433,52 @@ static AVM_INLINE int64_t get_ist_input_energy_bound(const MACROBLOCK *x,
   return (int64_t)energy;
 }
 
+// AV2_APPROX=<n> selects an approximate-cost scheme for the RD search; 0 (the
+// default) keeps the exact search. AV2_APPROX_MARGIN_SHIFT controls how far a
+// cheap cost may exceed the best exact cost and still be worth the exact stage
+// (1/2^n relative margin, default 3 = 12.5 %).
+static int approx_level(void) {
+  static int level = -1;
+  if (level < 0) {
+    const char *const e = getenv("AV2_APPROX");
+    level = e ? atoi(e) : 0;
+  }
+  return level;
+}
+
+static int approx_margin_shift(void) {
+  static int shift = -1;
+  if (shift < 0) {
+    const char *const e = getenv("AV2_APPROX_MARGIN_SHIFT");
+    shift = e ? atoi(e) : 3;
+    if (shift < 0) shift = 0;
+    if (shift > 10) shift = 10;
+  }
+  return shift;
+}
+
+static unsigned long g_approx_kept, g_approx_gated;
+
+static void approx_report(void) {
+  const unsigned long n = g_approx_kept + g_approx_gated;
+  fprintf(stderr, "approx_gate: kept %lu, gated %lu (%.1f %% skipped)\n",
+          g_approx_kept, g_approx_gated,
+          n ? 100.0 * (double)g_approx_gated / (double)n : 0.0);
+}
+
+static void approx_gate_count(int64_t best_rd, int64_t cheap_rd) {
+  static int stats = -1;
+  if (stats < 0) {
+    stats = getenv("AV2_APPROX_STATS") != NULL;
+    if (stats) atexit(approx_report);
+  }
+  if (!stats) return;
+  if (cheap_rd > best_rd + (best_rd >> approx_margin_shift()))
+    g_approx_gated++;
+  else
+    g_approx_kept++;
+}
+
 typedef struct {
   const AV2_COMP *cpi;
   MACROBLOCK *x;
@@ -2523,6 +2572,49 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
       use_tcq && quant_param->use_optimize_b && !fsc_mode_in &&
       tx_sf->enable_adaptive_tcq_threshold &&
       cm->quant_params.base_qindex < tx_sf->adaptive_tcq_threshold_qidx;
+
+  // AV2_APPROX=1: cheap gate before the exact (trellis/RDOQ) quantiser.
+  //
+  // The candidate is first evaluated with the same transform coefficients and
+  // the same quantiser, but without coefficient optimisation (no TCQ trellis,
+  // no optimize_b), using transform-domain distortion. That is a lower bound on
+  // the exact cost of this candidate: quantisation without RDOQ cannot be
+  // better than the RDOQ result in RD terms, and transform-domain distortion
+  // is close to pixel-domain distortion for the same coefficients. When even
+  // this bound exceeds the current best RD by a margin, the candidate cannot
+  // win and the exact stage (trellis, inverse transform, pixel-domain SSE) is
+  // skipped. Candidates that pass are then evaluated exactly as before, so the
+  // RD stats of the winner are the exact ones.
+  if (approx_level() >= 1 && !ctx->is_lossless && !ctx->dc_only_blk &&
+      !fsc_mode_in && !x->seg_skip_block && quant_param->use_optimize_b &&
+      *best_rd != INT64_MAX) {
+    QUANT_PARAM cheap_param = *quant_param;
+    cheap_param.use_optimize_b = 0;
+    // Level 1 uses the integer (B) quantiser for the cheap pass; level 2 uses
+    // the same floating-point quantiser as the exact stage, which makes the
+    // cheap cost an upper bound on the exact one (RDOQ can only improve on the
+    // non-RDOQ result) and allows a much tighter margin.
+    cheap_param.xform_quant_idx = approx_level() >= 2 ? AV2_XFORM_QUANT_FP
+                                                      : AV2_XFORM_QUANT_B;
+    av2_quant(0, x, ctx->plane, ctx->block, txfm_param, &cheap_param);
+    const uint16_t cheap_eob = mb_plane->eobs[ctx->block];
+    if (cheap_eob > 0) {
+      int64_t cheap_dist, cheap_sse;
+      dist_block_tx_domain(x, ctx->plane, ctx->block, ctx->tx_size, &cheap_dist,
+                           &cheap_sse);
+      if (stx != 0 || txsize_sqr_up_map[ctx->tx_size] == TX_64X64)
+        cheap_dist += AVMMAX(ctx->block_sse - cheap_sse, 0);
+      const int cheap_rate =
+          cost_coeffs(cm, x, ctx->plane, ctx->block, ctx->tx_size, tx_type,
+                      CCTX_NONE, ctx->txb_ctx,
+                      cm->features.reduced_tx_set_used);
+      const int64_t cheap_rd = RDCOST(x->rdmult, cheap_rate, cheap_dist);
+      approx_gate_count(*best_rd, cheap_rd);
+      if (cheap_rd > *best_rd + (*best_rd >> approx_margin_shift()))
+        return INT64_MAX;
+    }
+  }
+
   av2_quant(use_tcq_deadzone_boost, x, ctx->plane, ctx->block, txfm_param,
             quant_param);
   uint16_t *const eob = &mb_plane->eobs[ctx->block];
@@ -4690,6 +4782,37 @@ int av2_txfm_uvrd(const AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
   return is_cost_valid;
 }
 
+/* AV2_TX_PROF=1: which transform sizes and types the transform RD actually
+ * spends its time on. Nothing else changes. */
+#include <stdio.h>
+#include <stdlib.h>
+#include "avm_ports/avm_timer.h"
+static struct { double us; unsigned long n; } g_txp[TX_SIZES_ALL][BLOCK_SIZES_ALL][2];
+static struct avm_usec_timer g_ttimer;
+static void tx_prof_report(void) {
+  double tot = 0;
+  for (int t = 0; t < TX_SIZES_ALL; ++t)
+    for (int b = 0; b < BLOCK_SIZES_ALL; ++b)
+      for (int p = 0; p < 2; ++p) tot += g_txp[t][b][p].us;
+  if (!(tot > 0)) return;
+  fprintf(stderr, "tx_prof: total %.1f ms\n", tot / 1000.0);
+  for (int t = 0; t < TX_SIZES_ALL; ++t)
+    for (int b = 0; b < BLOCK_SIZES_ALL; ++b)
+      for (int p = 0; p < 2; ++p)
+        if (g_txp[t][b][p].us > 20000.0)
+          fprintf(stderr, "tx_prof: size %2d bsize %2d plane %d: %8.1f ms  %7lu calls (%6.1f us)\n",
+                  t, b, p, g_txp[t][b][p].us / 1000.0, g_txp[t][b][p].n,
+                  g_txp[t][b][p].us / (double)g_txp[t][b][p].n);
+}
+static int tx_prof_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    on = getenv("AV2_TX_PROF") != NULL;
+    if (on) atexit(tx_prof_report);
+  }
+  return on;
+}
+
 void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
                           RD_STATS *rd_stats, int64_t ref_best_rd,
                           int64_t current_rd, int plane, BLOCK_SIZE plane_bsize,
@@ -4697,6 +4820,12 @@ void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
   if (current_rd > ref_best_rd) {
     av2_invalid_rd_stats(rd_stats);
     return;
+  }
+  const int txp = tx_prof_on();
+  TX_SIZE txp_sz = 0;
+  if (txp) {
+    txp_sz = x->e_mbd.mi[0]->tx_size;
+    avm_usec_timer_start(&g_ttimer);
   }
 
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -4781,6 +4910,12 @@ void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
     av2_invalid_rd_stats(rd_stats);
   } else {
     *rd_stats = args.rd_stats;
+  }
+  if (txp) {
+    avm_usec_timer_mark(&g_ttimer);
+    const double el = (double)avm_usec_timer_elapsed(&g_ttimer);
+    g_txp[txp_sz][plane_bsize][plane ? 1 : 0].us += el;
+    g_txp[txp_sz][plane_bsize][plane ? 1 : 0].n++;
   }
 }
 

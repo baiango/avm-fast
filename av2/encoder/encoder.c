@@ -5614,6 +5614,39 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
   return AVM_CODEC_OK;
 }
 
+// ---- Temporary frame-parallel feasibility instrumentation (AV2_FP_TRACE) ----
+static int fp_trace_on(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("AV2_FP_TRACE") != NULL;
+  return on;
+}
+
+static void fp_trace_frame(const AV2_COMMON *cm, int frame_number, int disp,
+                           int type, int pyr, int nrefs, const int *ref_disp,
+                           int64_t usec) {
+  if (!fp_trace_on()) return;
+  fprintf(stderr, "FPTRACE fn=%d disp=%d type=%d pyr=%d nrefs=%d us=%" PRId64,
+          frame_number, disp, type, pyr, nrefs, usec);
+  for (int i = 0; i < nrefs; i++) fprintf(stderr, " r%d=%d", i, ref_disp[i]);
+  int hist[INTER_REFS_PER_FRAME] = { 0 };
+  const CommonModeInfoParams *mi_params = &cm->mi_params;
+  for (int row = 0; row < mi_params->mi_rows; row++) {
+    for (int col = 0; col < mi_params->mi_cols; col++) {
+      const MB_MODE_INFO *mbmi =
+          mi_params->mi_grid_base[row * mi_params->mi_stride + col];
+      if (mbmi == NULL) continue;
+      const MV_REFERENCE_FRAME rf = mbmi->ref_frame[0];
+      if (rf >= 0 && rf < INTER_REFS_PER_FRAME) hist[rf]++;
+    }
+  }
+  fprintf(stderr, " use=");
+  for (int i = 0; i < INTER_REFS_PER_FRAME; i++)
+    fprintf(stderr, "%d%s", hist[i], i == INTER_REFS_PER_FRAME - 1 ? "" : ",");
+  fprintf(stderr, " dbg=%dx%d", mi_params->mi_rows, mi_params->mi_cols);
+  fprintf(stderr, " refresh=0x%x show=%d\n",
+          cm->current_frame.refresh_frame_flags, cm->immediate_output_picture);
+}
+
 int av2_encode(AV2_COMP *const cpi, uint8_t *const dest,
                const EncodeFrameInput *const frame_input,
                const EncodeFrameParams *const frame_params,
@@ -5885,10 +5918,27 @@ int av2_encode(AV2_COMP *const cpi, uint8_t *const dest,
       }
     }
 
+    int fp_ref_disp[INTER_REFS_PER_FRAME];
+    const int fp_nrefs = cm->ref_frames_info.num_total_refs;
+    for (int i = 0; i < INTER_REFS_PER_FRAME; i++) {
+      fp_ref_disp[i] = -1;
+      const int slot = cm->remapped_ref_idx[i];
+      if (slot >= 0 && slot < REF_FRAMES && cm->ref_frame_map[slot] != NULL)
+        fp_ref_disp[i] = (int)cm->ref_frame_map[slot]->display_order_hint;
+    }
+    const int fp_fn = cm->current_frame.frame_number;
+    const int fp_disp = cm->current_frame.display_order_hint;
+    const int fp_type = cm->current_frame.frame_type;
+    const int fp_pyr = cm->current_frame.pyramid_level;
+    struct avm_usec_timer fp_timer;
+    avm_usec_timer_start(&fp_timer);
     if (encode_frame_to_data_rate(cpi, &frame_results->size, dest, time_stamp,
                                   time_end) != AVM_CODEC_OK) {
       return AVM_CODEC_ERROR;
     }
+    avm_usec_timer_mark(&fp_timer);
+    fp_trace_frame(cm, fp_fn, fp_disp, fp_type, fp_pyr, fp_nrefs, fp_ref_disp,
+                   avm_usec_timer_elapsed(&fp_timer));
     cm->bridge_frame_info.frame_count++;
     if (cm->bridge_frame_info.is_bridge_frame) {
       features->disable_cdf_update = current_disable_cdf_update;

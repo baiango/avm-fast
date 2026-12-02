@@ -6080,7 +6080,14 @@ static int64_t handle_inter_mode(
 
       if (cm->features.enable_bawp &&
           av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
-        for (int bawp = 1; bawp < BAWP_OPTION_CNT; bawp++) {
+        // The simple-translation pre-screen does not depend on the BAWP scale
+        // beyond whether BAWP is used at all. Explicit-scale BAWP flags (2, 3)
+        // exist only for NEWMV/NEARMV; for every other mode the evaluation
+        // loop in handle_single_inter_prediction() never reads them, so do not
+        // recompute the identical pre-screen for them.
+        const int bawp_options =
+            2 + (av2_allow_explicit_bawp(mbmi) ? EXPLICIT_BAWP_SCALE_CNT : 0);
+        for (int bawp = 1; bawp < bawp_options; bawp++) {
           mbmi->bawp_flag[0] = bawp;
           idx_mask[bawp][pb_mv_precision] =
               ref_mv_idx_to_search(cpi, x, rd_stats, args, ref_best_rd,
@@ -6101,7 +6108,9 @@ static int64_t handle_inter_mode(
 
     if (cm->features.enable_bawp &&
         av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
-      for (int bawp = 1; bawp < BAWP_OPTION_CNT; bawp++) {
+      const int bawp_options =
+          2 + (av2_allow_explicit_bawp(mbmi) ? EXPLICIT_BAWP_SCALE_CNT : 0);
+      for (int bawp = 1; bawp < bawp_options; bawp++) {
         mbmi->bawp_flag[0] = bawp;
         idx_mask[bawp][mbmi->max_mv_precision] = ref_mv_idx_to_search(
             cpi, x, rd_stats, args, ref_best_rd,

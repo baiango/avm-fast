@@ -49,9 +49,15 @@ Notes:
 `AV2_APPROX=0` (the default) must reproduce HEAD byte for byte:
 
 ```
-build-ap/avmenc --good --cpu-used=8 -o /tmp/x.ivf /tmp/sp480_32.y4m
+build-ap/avmenc --good --cpu-used=8 -t 1 --tile-columns=0 --row-mt=0 \
+    -o /tmp/x.ivf /tmp/sp480_32.y4m
 md5 /tmp/x.ivf   # d997b948a7eb289afbb7c7ae7d16f341
 ```
+
+The `-t 1 --tile-columns=0 --row-mt=0` matters since the encoder now defaults to
+multi-threaded tiling (see the main README's *Defaults*): without them the
+bitstream legitimately differs, so the reference hashes only reproduce on the
+serial, single-tile configuration.
 
 `--good --cpu-used=8` is the profile the numbers below use; it is the setting
 that produces the reference streams quoted in the README (`d997b948...`,

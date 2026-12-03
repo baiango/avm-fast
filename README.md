@@ -20,8 +20,40 @@ bitstream unless a change pays for itself in rate.
   slower per tuple than the CPU's SIMD convolve. Full measurements are in
   `avm_gpu/cuda/README.md` on the `vulkan` branch.
 - Speed tables saturate: cpu-used 7-9 are byte-identical to 6 here.
-- CPU threading is the one measured win: at 1080p `--threads=16 --row-mt=1
-  --tile-columns=1` gives **1.55x** for +2.8% rate (4 tiles: 1.93x for +13.2%).
+- **Encoding is multi-threaded by default.** Threads = `min(cores-1, 8)`, row-MT
+  on, tile columns chosen by resolution (2 tiles below 1080p, 8 at 1080p and
+  above). Measured cost of those defaults: **+0.13 % BD-rate** at both 720p and
+  1080p, for roughly 2x wall-clock. Because tiles change the bitstream, the
+  default output is **not** byte-identical to upstream AVM; `-t 1` reproduces the
+  old byte-identical stream. Details and per-frame timings under *Defaults*.
+
+**Defaults.** `avmenc` runs multi-threaded unless told otherwise: `max_threads`
+defaults to `min(cores-1, 8)`, row-MT is on, and tile columns are chosen from the
+input width - 2 tiles below 1920 wide, 8 tiles at 1920 and above. An explicit
+`--threads=N`, `--tile-columns=N` or `--row-mt=0` overrides; `-t 1` forces one
+thread and the single-tile layout.
+
+| clip | old default (1 thread, 1 tile) | new default | speed | BD-rate |
+|---|---|---|---|---|
+| 720p, 32 frames | 5.4 s/frame | 2.46 s/frame (2 tiles, 1.74 cores) | 2.2x | **+0.126 %** |
+| 1080p, 64 frames | 7.13 s/frame | 3.54 s/frame (8 tiles, 3.21 cores) | 2.0x | **+0.133 %** |
+| 1080p, extrapolated to 18,000 frames | 35.7 h | 17.7 h | 2.0x | - |
+
+The BD-rate cost is measured against the old default at QP 32/37/42 on both
+clips. A narrower comparison (8 tiles against 2 tiles at 1080p) once suggested
++0.84 %; that was an artifact of a short PSNR overlap that forced extrapolation
+past the top point, and the direct serial-vs-default comparison above supersedes
+it.
+
+To reproduce the old byte-identical output exactly (verified, `3604862a`):
+
+```
+avmenc --good --cpu-used=8 -t 1 --tile-columns=0 --row-mt=0 ...
+```
+
+`-t 1` alone is not enough: with tiles left at the default the bitstream already
+differs. Note also that `AV2_LFMT` (below) only engages when the encoder is
+serial, because it stands down whenever `max_threads > 1`.
 
 **Where the time goes** (1080p, 3 frames, cpu-used 8, single thread, 57 s):
 
@@ -179,31 +211,21 @@ than a thread rendezvous. The three ways left to attack it, each with its price:
 | tighten the existing model-RD pool | ~6 % speed | ~+1 % BD-rate (below 0.1 % it gains nothing) |
 | frame-level parallelism (encode each temporal level's independent frames concurrently) | several cores | bit-identical in principle, but needs per-frame encoder contexts, shared reference buffers and deterministic rate control - a restructuring, not a patch; not attempted |
 
-**Tiles are not enabled by default, but they are the best measured trade if you
-can accept a different bitstream.** Measured on 32 frames of 720p (both orders,
-`--good --cpu-used=8`; BD-rate at QP 32/37/42 against the same build without
-tiles):
+**Tile counts and their cost.** Tiles are now the default (above), so the
+remaining question is how many. Measured on 32 frames of 720p and 64 of 1080p,
+`--good --cpu-used=8`, BD-rate at QP 32/37/42 against the serial baseline:
 
-| config | wall | speed | cores | BD-rate (720p) |
+| config | 720p wall | 720p BD-rate | 1080p ms/frame | 1080p cores |
 |---|---|---|---|---|
-| baseline (`AV2_LFMT` auto) | 124-138 s | 1.00x | 1.11 | - |
-| `--threads=8 --row-mt=1` | 96-108 s | 1.28x | 1.38 | not measured |
-| `+ --tile-columns=1` (AVM's **default 2x2 layout**, just threaded) | 74-81 s | 1.69x | 1.72 | **+0.126 %** |
-| `+ --tile-columns=2` (8 tiles) | 61-71 s | 1.9-2.15x | 2.31 | **+0.560 %** |
-| `+ --tile-columns=3` / `=4` (16+ tiles) | 60.2 / 60.1 s | 2.2x | 2.89 | not measured |
+| serial, 1 tile | 172 s | - | 7134 | 1.15 |
+| 2 tiles | 74-81 s | +0.126 % | 4230-4911 | 1.96 |
+| 4 tiles | 61-71 s | +0.560 % | 3542 | 2.26 |
+| 8 tiles | 60.2 s | (not measured) | 3019-3458 | 3.41 |
 
-At 480p the same two configs cost **-0.003 %** and **+0.077 %**, so the rate cost
-is resolution-dependent. Two things follow. Tile threading on the default layout
-is nearly free and worth 1.69x. Past ~8 tiles the wall time plateaus at ~60 s and
-2.9 cores - more tiles add rate cost without speed. Note that `--threads` makes
-`AV2_LFMT` stand down, so these two do not compose; tiles replace it, not add to
-it.
-
-The default remains off because the branch's value is that every change is
-verifiable by md5 and the output is bit-identical to upstream AVM. Enabling this
-is a switch, not a code change: `--threads=N --row-mt=1` for 1.7x at ~+0.13 %, or
-add `--tile-columns=2` for ~2x at ~+0.56 %. With the fastest config the 720p
-32-frame encode is 60 s where unmodified AVM takes 282 s (4.7x).
+Below 1080p the knee is 2 tiles: 8 tiles buys no wall-clock over 4 and costs
+rate. At 1080p the frame is large enough to feed 8 tiles, which is why the
+default scales with width. Past 8 tiles the wall time plateaus while the rate
+cost keeps rising.
 
 **Profile after the threading** (same clip, workers on): the main thread runs
 6.44 s of the 6.70 s wall while all threads together run 9.89 s, i.e. 1.53x

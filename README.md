@@ -150,8 +150,8 @@ are the only lever that still scales there (`--threads=8 --row-mt=1
 That same serial partition search is the ceiling: no amount of loop-filter
 threading gets past ~1.4 cores, and the only
 AVM path that spreads it is `--threads=N --row-mt=1 --tile-columns=1`, measured
-at 1.5-2.2x wall but **+0.3-0.6 % BD-rate** - the threading work above is free
-in rate, tiles are not.
+at 1.7-2.2x wall, for **+0.13-0.56 % BD-rate** at 720p (see the tile table) -
+the threading work above is free in rate, tiles are not.
 
 **Where the remaining time actually goes** (32-frame 720p, main thread = 96 %
 of wall, inclusive):
@@ -175,17 +175,35 @@ than a thread rendezvous. The three ways left to attack it, each with its price:
 
 | option | gain | cost |
 |---|---|---|
-| tiles / row-mt | 1.3-2.2x wall | +0.3-0.6 % BD-rate, changes the bitstream |
+| tiles / row-mt | 1.7-2.2x wall (plateau ~2.9 cores) | +0.13-0.56 % BD-rate at 720p, ~0-0.08 % at 480p; changes the bitstream |
 | tighten the existing model-RD pool | ~6 % speed | ~+1 % BD-rate (below 0.1 % it gains nothing) |
 | frame-level parallelism (encode each temporal level's independent frames concurrently) | several cores | bit-identical in principle, but needs per-frame encoder contexts, shared reference buffers and deterministic rate control - a restructuring, not a patch; not attempted |
 
-**Decision: tiles are not used in this branch.** They change the tile layout and
-therefore the bitstream, and cost +0.3-0.6 % BD-rate for wall-clock that the
-`AV2_LFMT` path already gives without touching the stream. Byte-identical
-output is worth more than the extra core here: it is what makes every change in
-this branch verifiable by md5, and it means the encoder's quality is exactly
-upstream AVM's. So for constant-quality encodes this branch is a 2x CPU
-reduction on one core, not a saturated machine - by choice, not by omission.
+**Tiles are not enabled by default, but they are the best measured trade if you
+can accept a different bitstream.** Measured on 32 frames of 720p (both orders,
+`--good --cpu-used=8`; BD-rate at QP 32/37/42 against the same build without
+tiles):
+
+| config | wall | speed | cores | BD-rate (720p) |
+|---|---|---|---|---|
+| baseline (`AV2_LFMT` auto) | 124-138 s | 1.00x | 1.11 | - |
+| `--threads=8 --row-mt=1` | 96-108 s | 1.28x | 1.38 | not measured |
+| `+ --tile-columns=1` (AVM's **default 2x2 layout**, just threaded) | 74-81 s | 1.69x | 1.72 | **+0.126 %** |
+| `+ --tile-columns=2` (8 tiles) | 61-71 s | 1.9-2.15x | 2.31 | **+0.560 %** |
+| `+ --tile-columns=3` / `=4` (16+ tiles) | 60.2 / 60.1 s | 2.2x | 2.89 | not measured |
+
+At 480p the same two configs cost **-0.003 %** and **+0.077 %**, so the rate cost
+is resolution-dependent. Two things follow. Tile threading on the default layout
+is nearly free and worth 1.69x. Past ~8 tiles the wall time plateaus at ~60 s and
+2.9 cores - more tiles add rate cost without speed. Note that `--threads` makes
+`AV2_LFMT` stand down, so these two do not compose; tiles replace it, not add to
+it.
+
+The default remains off because the branch's value is that every change is
+verifiable by md5 and the output is bit-identical to upstream AVM. Enabling this
+is a switch, not a code change: `--threads=N --row-mt=1` for 1.7x at ~+0.13 %, or
+add `--tile-columns=2` for ~2x at ~+0.56 %. With the fastest config the 720p
+32-frame encode is 60 s where unmodified AVM takes 282 s (4.7x).
 
 **Profile after the threading** (same clip, workers on): the main thread runs
 6.44 s of the 6.70 s wall while all threads together run 9.89 s, i.e. 1.53x
@@ -351,7 +369,7 @@ ownership invariant (`FRAME_BUFFERS = 24` is sized for one context). Effort for 
 partial prototype was estimated at 3-5 weeks across 6-9 files for a ceiling of
 1.23-1.30x on favourable content and 1.00x on the graph the encoder actually has.
 Not built. If byte-identity is negotiable, tiles are the strictly better trade
-(1.5-2.2x wall for +0.3-0.6 % BD-rate).
+(1.7-2.2x wall for +0.13-0.56 % BD-rate at 720p).
 
 **Search approximation: tried, null result.** With a hard budget of <= 0.1 %
 BD-rate the cheapest-risk variant was built and measured: every candidate still

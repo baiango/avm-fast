@@ -106,15 +106,25 @@ Intra mode RD turned out to be a dead end on this clip: the model-RD loop is 2 %
 of the encode and the whole intra search ~6 % (see the saturation section), so
 the lever is the serial loop-filter searches, not intra.
 
-**Measured wins so far** (720p real footage, 4 frames, cpu-used 8; **combined:
-~2.8x less wall time and ~1.9x less CPU time than unmodified AVM** - three
-interleaved pairs on a quiet machine, 15.42-16.14 s -> 5.42-6.08 s, per pair
-2.65x / 2.87x / 2.79x wall and 1.92-1.97x less CPU (median 2.79x / 1.94x); an
-earlier six-pair run on a contended machine gave a median of 2.53x / 1.81x.
-Bitstream `a727ae57` in every pair. Threading spends CPU to buy wall, so the two
-ratios differ by design: the same build with `AV2_LFMT=0` runs 7.03-7.29 s wall /
-6.95-7.10 s user (2.1-2.3x less CPU than pristine), while default-on adds ~0.9 s
-of user time to remove ~1.5 s of wall):
+**Measured wins so far.** Headline measurement, 1080p detailed content, QP 210
+(delivery range), 16 frames, interleaved pairs, unmodified AVM against the
+current default:
+
+| | wall | CPU | cores |
+|---|---|---|---|
+| unmodified AVM | 178.5 s | 173.6 s | 1.00 |
+| this branch | **43.5 s** | **88.5 s** | 2.03 |
+| | **4.11x** | **1.96x less** | |
+
+That costs **+0.38 % BD-rate** (row-MT's CDF averaging at superblock-row starts;
+measured QP 190/210/230 on three video scenes). The tool defaults (CWP, BAWP,
+OPFL-refine off) are free at that quality - BD-rate -0.11 to -0.42 % across four
+sources.
+
+Earlier tables in this file quote an older 4-frame 720p benchmark and, in a few
+places, a 2.79x figure measured with 8-tile tiling whose rate cost was
+mis-attributed to threading (+8.5 % at QP 190, not +0.13 %). The numbers above
+supersede them. Per-change contributions:
 
 | commit | change | isolated gain | bitstream |
 |---|---|---|---|

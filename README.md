@@ -51,6 +51,27 @@ thread count. 1080p, 32 frames, QP 190, cpu-used 8:
 | `-t 8 --tile-columns=0 --row-mt=0` (exact) | 52.5 s | 1.18x | **0.000 %** |
 | `-t 8 --tile-columns=0 AV2_AUTO_TILES=1` (old default: 8 tiles) | 21.2 s | 2.92x | ~**+8.5 %** at QP 190 |
 
+**Tools switched off by default.** Every search-heavy tool was disabled one at
+a time at QP 210 on detailed 1080p (34.5 dB) and the candidates were gated on
+BD-rate at QP 190/210/230:
+
+| tool off | speed | verdict |
+|---|---|---|
+| `--enable-cwp=0` | 1.22x | **free** |
+| `--enable-bawp=0` | 1.20x | **free** |
+| `--enable-opfl-refine=0` | 1.16x | **free** |
+| the three together | **1.09x wall / 8 % less CPU** | **free** |
+| `--enable-restoration=0` | 1.25x | +1.8 % BD-rate - kept on |
+| `--enable-cdef=0`, `--enable-gdf=0`, `--enable-ccso=0`, `--enable-cctx=0`, `--enable-mv-traj=0` | 0.99-1.20x | neutral or negative |
+| `--enable-tip=0`, `--enable-ref-frame-mvs=0` | 1.35x | -55 % rate: load-bearing, never disable |
+
+CWP, BAWP and OPFL-refine are now off by default. Measured BD-rate with the
+layout held fixed, QP 190/210/230, four sources (three photo stills with motion
+plus one real video scene): **-0.167 / -0.422 / -0.114 / -0.143 %** - i.e. no
+measurable cost, and slightly better on all four. Passing `--enable-cwp=1`
+(etc.) restores them; the defaults live in `default_extra_cfg` because the
+app-level config fields are not authoritative.
+
 The BD-rate column is QP 190/210/230 on `lh1080_{a,b,c}` (`--limit=32`), per
 clip: +0.95 % / +0.22 % / +0.38 %. Row-MT's CDF average at superblock-row
 starts is the whole delta; it is a property of row-MT, not of the thread count

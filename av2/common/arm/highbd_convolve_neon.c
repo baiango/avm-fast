@@ -709,7 +709,7 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
                                     const int subpel_x_qn,
                                     const int subpel_y_qn,
                                     ConvolveParams *conv_params, int bd) {
-  if (w < 4 || h < 4 || (w != 4 && (w % 8) != 0) || (h % 4) != 0) {
+  if (w < 4 || h < 4 || (w % 4) != 0 || (h % 4) != 0) {
     av2_highbd_convolve_2d_sr_c(src, src_stride, dst, dst_stride, w, h,
                                 filter_params_x, filter_params_y, subpel_x_qn,
                                 subpel_y_qn, conv_params, bd);
@@ -720,7 +720,7 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
   const int im_h = h + filter_params_y->taps - 1;
   const int im_stride = w;
   assert(w <= MAX_SB_SIZE && h <= MAX_SB_SIZE);
-  assert(w == 4 || (w % 8) == 0);
+  assert((w % 4) == 0);
   assert(h % 4 == 0);
   assert(bd + FILTER_BITS + 2 - conv_params->round_0 <= 16);
 
@@ -759,11 +759,25 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
                                           h, y_filter, vert_offset_v,
                                           round_shift, sub_v, bd);
   } else {
+    // Process the largest multiple-of-8 prefix with the 8-wide kernels, then
+    // handle a trailing 4-column group (w % 8 == 4) with the 4-wide ones.
+    const int w8 = w & ~7;
     highbd_convolve_2d_sr_horiz_8wide_neon(src_horiz, src_stride, im_block,
-                                           im_stride, w, im_h, x_filter,
+                                           im_stride, w8, im_h, x_filter,
                                            horiz_offset_v, horiz_round_shift);
     highbd_convolve_2d_sr_vert_8wide_neon(im_block, im_stride, dst, dst_stride,
-                                          w, h, y_filter, vert_offset_v,
+                                          w8, h, y_filter, vert_offset_v,
                                           round_shift, sub_v, bd);
+    if (w8 != w) {
+      const int16x4_t xf_lo = vget_low_s16(x_filter);
+      const int16x4_t xf_hi = vget_high_s16(x_filter);
+      highbd_convolve_2d_sr_horiz_4wide_neon(
+          src_horiz + w8, src_stride, im_block + w8, im_stride, im_h, xf_lo,
+          xf_hi, horiz_offset_v, horiz_round_shift);
+      highbd_convolve_2d_sr_vert_4wide_neon(im_block + w8, im_stride, dst + w8,
+                                            dst_stride, h, y_filter,
+                                            vert_offset_v, round_shift, sub_v,
+                                            bd);
+    }
   }
 }

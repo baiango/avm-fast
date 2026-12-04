@@ -20,39 +20,47 @@ bitstream unless a change pays for itself in rate.
   slower per tuple than the CPU's SIMD convolve. Full measurements are in
   `avm_gpu/cuda/README.md` on the `vulkan` branch.
 - Speed tables saturate: cpu-used 7-9 are byte-identical to 6 here.
-- **Encoding is multi-threaded by default.** Threads = `min(cores-1, 8)`, row-MT
-  on, tile columns chosen by resolution (2 tiles below 1080p, 8 at 1080p and
-  above). Measured cost of those defaults: **+0.13 % BD-rate** at both 720p and
-  1080p, for roughly 2x wall-clock. Because tiles change the bitstream, the
-  default output is **not** byte-identical to upstream AVM; `-t 1` reproduces the
-  old byte-identical stream. Details and per-frame timings under *Defaults*.
+- **Encoding is multi-threaded by default, and the thread count does not
+  change the bitstream.** Threads = `min(cores-1, 8)`, row-MT on, one tile.
+  Row-MT is part of the coding path (it averages the above/left CDFs at
+  superblock-row starts), so `-t 1` runs that same path with one worker and
+  `-t 1` / `-t 2` / `-t 4` / `-t 8` produce byte-identical output. Tile columns
+  are no longer derived from the thread count: they are used only when
+  `--tile-columns=N` is given, and the old resolution-scaled layout is opt-in
+  with `AV2_AUTO_TILES=1`. Measured cost of the default: **+0.38 % BD-rate**
+  (median over three 1080p clips, QP 190/210/230) for ~1.5x wall-clock over the
+  true serial path (`--row-mt=0`). Details and per-frame timings under
+  *Defaults*.
 
 **Defaults.** `avmenc` runs multi-threaded unless told otherwise: `max_threads`
-defaults to `min(cores-1, 8)`, row-MT is on, and tile columns are chosen from the
-input width - 2 tiles below 1920 wide, 8 tiles at 1920 and above. The loop-filter pool (`AV2_LFMT`, below) now also
-runs when tiles are active, using `cores-2` workers, because tiles finish before
-the filter search starts and those cores would otherwise idle. An explicit
-`--threads=N`, `--tile-columns=N` or `--row-mt=0` overrides; `-t 1` forces one
-thread and the single-tile layout.
+defaults to `min(cores-1, 8)`, row-MT is on, and the frame is encoded as a
+single tile. An explicit `--threads=N`, `--tile-columns=N` or `--row-mt=0`
+overrides. `--tile-columns=0` means exactly one tile; `--tile-columns=N` tiles
+the frame and thread-MT then codes the tiles in parallel (tile boundaries are
+bit-exact across thread counts, but tiling itself costs rate at high QP).
 
-| clip | old default (1 thread, 1 tile) | new default | speed | BD-rate |
-|---|---|---|---|---|
-| 720p, 32 frames | 5.4 s/frame | 2.11 s/frame (2 tiles + filter pool, 2.8 cores) | 2.6x | **+0.126 %** |
-| 1080p, 32 frames | 7.13 s/frame | ~1.55 s/frame (7 tiles + filter pool, ~4.0 cores) | ~4.6x | **+0.133 %** |
-| 1080p, extrapolated to 18,000 frames | 35.7 h | ~7.8 h | ~4.6x | - |
+Tile layout used to be a function of `max_threads` (2 tiles below 1080p, 8 at
+1080p+), which made `-t 8 --tile-columns=0` silently encode 8 tiles while `-t 1`
+used one: **+8.5 % bits** at QP 190 on 1080p. It is now independent of the
+thread count. 1080p, 32 frames, QP 190, cpu-used 8:
 
-The filter pool is what makes the 1080p number: tiles alone reached 3.54 s/frame
-and left most cores idle while the loop-filter search ran on one thread. Letting
-the pool run alongside tiles is **1.38x further** (three interleaved pairs:
-1.36x / 1.37x / 1.40x, median 1.38x) and is **bit-identical** - verified with
-`AV2_LFMT=0/2/4/8` at both 720p (`7f326ba2`) and 1080p (`840c1232`). So the whole
-composition costs no rate over tiles alone.
+| configuration | wall (16 frames) | speed | BD-rate vs true serial |
+|---|---|---|---|
+| `-t 1 --tile-columns=0 --row-mt=0` (true serial) | 61.9 s | 1.0x | 0 |
+| `-t 8 --tile-columns=0` (new default: 1 tile + row-MT) | 33.3 s | 1.86x | **+0.38 %** median |
+| `-t 8 --tile-columns=0 --row-mt=0` (exact) | 52.5 s | 1.18x | **0.000 %** |
+| `-t 8 --tile-columns=0 AV2_AUTO_TILES=1` (old default: 8 tiles) | 21.2 s | 2.92x | ~**+8.5 %** at QP 190 |
 
-The BD-rate cost is measured against the old default at QP 32/37/42 on both
-clips. A narrower comparison (8 tiles against 2 tiles at 1080p) once suggested
-+0.84 %; that was an artifact of a short PSNR overlap that forced extrapolation
-past the top point, and the direct serial-vs-default comparison above supersedes
-it.
+The BD-rate column is QP 190/210/230 on `lh1080_{a,b,c}` (`--limit=32`), per
+clip: +0.95 % / +0.22 % / +0.38 %. Row-MT's CDF average at superblock-row
+starts is the whole delta; it is a property of row-MT, not of the thread count
+(`-t 1` and `-t 8` use the same path). The auto-tile layout is still available
+for the ~2.4x mode, but it is no longer the default because of its high-QP cost.
+
+The loop-filter pool (`AV2_LFMT`, below) runs while row-MT is active, using
+`cores-2` workers; it is bit-identical (`AV2_LFMT=0/2/4/8` at 720p `7f326ba2`
+and 1080p `840c1232`). With `--row-mt=0` it is the only parallel stage, which is
+why that mode is ~1.16x rather than ~1.5x.
 
 To reproduce the old byte-identical output exactly (verified, `3604862a`):
 
@@ -60,9 +68,10 @@ To reproduce the old byte-identical output exactly (verified, `3604862a`):
 avmenc --good --cpu-used=8 -t 1 --tile-columns=0 --row-mt=0 ...
 ```
 
-`-t 1` alone is not enough: with tiles left at the default the bitstream already
-differs. Note also that `AV2_LFMT` (below) only engages when the encoder is
-serial, because it stands down whenever `max_threads > 1`.
+`-t 1 --tile-columns=0 --row-mt=0` and `-t 8` with the same tile/row-MT flags
+produce the same md5 at every thread count. `AV2_ROWMT_SF=1` restores the old
+thread-gated speed features (which made row-MT search differently);
+`AV2_ROWMT_CANON=0` keeps row-MT off at one thread (the old `-t 1` output).
 
 **Where the time goes** (1080p, 3 frames, cpu-used 8, single thread, 57 s):
 

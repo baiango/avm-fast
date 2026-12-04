@@ -1549,7 +1549,13 @@ void av2_set_speed_features_framesize_independent(AV2_COMP *cpi, int speed) {
          predict_dc_levels[cpi->sf.winner_mode_sf.dc_blk_pred_level],
          sizeof(winner_mode_params->predict_dc_level));
 
-  if (cpi->oxcf.row_mt == 1 && (cpi->oxcf.max_threads > 1)) {
+  // Row-MT is a scheduling change and must not change RD decisions. The old
+  // thread-gated overrides below made -t 8 search differently from -t 1; keep
+  // them available with AV2_ROWMT_SF=1 for comparison but default to the
+  // thread-independent setting.
+  static int rowmt_sf = -1;
+  if (rowmt_sf < 0) rowmt_sf = getenv("AV2_ROWMT_SF") != NULL;
+  if (rowmt_sf && cpi->oxcf.row_mt == 1 && (cpi->oxcf.max_threads > 1)) {
     if (sf->inter_sf.inter_mode_rd_model_estimation == 1) {
       // Revert to type 2
       sf->inter_sf.inter_mode_rd_model_estimation = 2;

@@ -10,6 +10,7 @@
  * aomedia.org/license/patent-license/.
  */
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -385,7 +386,7 @@ static struct av2_extracfg default_extra_cfg = {
   0,  // sharpness
   0,  // static_thresh
   1,  // row_mt
-  0,  // tile_columns (0 = auto: 2 tiles below 1080p, 8 at 1080p+)
+  UINT_MAX,  // tile_columns (UINT_MAX = auto; 0 = one tile)
   0,  // tile_rows
   1,  // enable_tpl_model
   2,  // enable_keyframe_filtering
@@ -587,7 +588,7 @@ static struct av2_extracfg default_extra_cfg_rt = {
   .sharpness = 0,
   .static_thresh = 0,
   .row_mt = 0,
-  .tile_columns = 0,
+  .tile_columns = UINT_MAX,
   .tile_rows = 0,
   .enable_tpl_model = 0,
   .enable_keyframe_filtering = 0,
@@ -936,7 +937,8 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
 
   RANGE_CHECK_HI(extra_cfg, row_mt, 1);
 
-  RANGE_CHECK_HI(extra_cfg, tile_columns, 6);
+  if (extra_cfg->tile_columns != UINT_MAX)
+    RANGE_CHECK_HI(extra_cfg, tile_columns, 6);
   RANGE_CHECK_HI(extra_cfg, tile_rows, 6);
 
   RANGE_CHECK_HI(cfg, monochrome, 1);
@@ -1517,13 +1519,21 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
     const int cores = avm_num_cores();
     oxcf->max_threads = (cores > 2) ? ((cores - 1 > 8) ? 8 : cores - 1) : 1;
   }
-  // Tile columns: 0 means auto. Below 1080p two tiles are the knee (more tiles
-  // buy little wall and cost BD-rate); at 1080p and above the frame is big
-  // enough to fill the workers, measured at ~2.4x for +0.84 % BD-rate versus
-  // two tiles. An explicit --tile-columns still wins, and a serial encode keeps
-  // the single-tile layout so its bitstream is unchanged.
-  int tile_columns = (int)extra_cfg->tile_columns;
-  if (tile_columns == 0) {
+  // Tile columns: the default (UINT_MAX) means "one tile". Tile count is part
+  // of the bitstream, so it must not be derived from the thread count: deriving
+  // it made -t 8 silently re-encode at 8 tiles (and cost ~8.5 % bits at high
+  // QP), while -t 1 used one tile. Parallelism now comes from row-MT inside a
+  // single tile, which is thread-count independent. An explicit
+  // --tile-columns=N, including 0, is always honoured.
+  // AV2_AUTO_TILES=1 restores the old resolution-scaled default (2 tiles below
+  // 1080p, 8 at 1080p+) for comparison.
+  static int auto_tiles = -1;
+  if (auto_tiles < 0) auto_tiles = getenv("AV2_AUTO_TILES") != NULL;
+  int tile_columns = (extra_cfg->tile_columns == UINT_MAX)
+                         ? 0
+                         : (int)extra_cfg->tile_columns;
+  if (auto_tiles &&
+      (extra_cfg->tile_columns == UINT_MAX || extra_cfg->tile_columns == 0)) {
     if (oxcf->max_threads > 1)
       tile_columns = (cfg->g_w >= 1920) ? 3 : 1;
     else
@@ -3747,7 +3757,19 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
     int num_workers = 0;
 
     num_workers = av2_compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
-    if ((num_workers > 1) && (cpi->mt_info.num_workers == 0))
+    // Row-MT is a coding path as well as a scheduling choice (it averages the
+    // above/left CDFs at superblock-row starts), so -t 1 and -t N only agree if
+    // both take that path. Create the single worker that the -t 1 case needs so
+    // row-MT is selected for every thread count; AV2_ROWMT_CANON=0 keeps the
+    // old "row-MT only above one thread" behaviour.
+    static int rowmt_canon = -1;
+    if (rowmt_canon < 0) {
+      const char *e = getenv("AV2_ROWMT_CANON");
+      rowmt_canon = !(e != NULL && *e != 0 && atoi(e) == 0);
+    }
+    if ((num_workers > 1 ||
+         (rowmt_canon && cpi->oxcf.row_mt && num_workers >= 1)) &&
+        (cpi->mt_info.num_workers == 0))
       av2_create_workers(cpi, num_workers);
 
     // Call for LAP stage

@@ -424,6 +424,10 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   # WienerNS filter stats accumulation
   add_proto qw/void av2_accumulate_wienerns_correlation/, "double *A_base, double *b_base, const int16_t *buf, int16_t y, int num_feat";
   specialize qw/av2_accumulate_wienerns_correlation sse4_1 avx2/;
+
+  # WienerNS per-restoration-unit statistics
+  add_proto qw/int64_t av2_compute_stats_for_wienerns_filter/, "const uint16_t *dgd_hbd, const uint16_t *src_hbd, const RestorationTileLimits *limits, int dgd_stride, int src_stride, const RestorationUnitInfo *rui, int bit_depth, double *A, double *b, int *num_pixels_in_class, const WienernsFilterParameters *nsfilter_params, int num_classes";
+  specialize qw/av2_compute_stats_for_wienerns_filter neon/;
 }
 
 # WARPED_MOTION / GLOBAL_MOTION functions

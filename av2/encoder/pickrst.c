@@ -1604,7 +1604,7 @@ void av2_accumulate_wienerns_correlation_c(double *A_base, double *b_base,
   }
 }
 
-static int64_t compute_stats_for_wienerns_filter(
+int64_t av2_compute_stats_for_wienerns_filter_c(
     const uint16_t *dgd_hbd, const uint16_t *src_hbd,
     const RestorationTileLimits *limits, int dgd_stride, int src_stride,
     const RestorationUnitInfo *rui, int bit_depth, double *A, double *b,
@@ -1993,7 +1993,7 @@ static void gather_stats_wienerns_unit(RestSearchCtxt *rsc,
   RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
   unit_stats.real_sse = 0;
   if (!rusi->bru_unit_skipped) {
-    unit_stats.real_sse = compute_stats_for_wienerns_filter(
+    unit_stats.real_sse = av2_compute_stats_for_wienerns_filter(
         rsc->dgd_buffer, rsc->src_buffer, limits, rsc->dgd_stride,
         rsc->src_stride, &rui, rsc->cm->seq_params.bit_depth, unit_stats.A,
         unit_stats.b, unit_stats.num_pixels_in_class, nsfilter_params,

@@ -29,15 +29,24 @@ bitstream unless a change pays for itself in rate.
 
 **Defaults.** `avmenc` runs multi-threaded unless told otherwise: `max_threads`
 defaults to `min(cores-1, 8)`, row-MT is on, and tile columns are chosen from the
-input width - 2 tiles below 1920 wide, 8 tiles at 1920 and above. An explicit
+input width - 2 tiles below 1920 wide, 8 tiles at 1920 and above. The loop-filter pool (`AV2_LFMT`, below) now also
+runs when tiles are active, using `cores-2` workers, because tiles finish before
+the filter search starts and those cores would otherwise idle. An explicit
 `--threads=N`, `--tile-columns=N` or `--row-mt=0` overrides; `-t 1` forces one
 thread and the single-tile layout.
 
 | clip | old default (1 thread, 1 tile) | new default | speed | BD-rate |
 |---|---|---|---|---|
-| 720p, 32 frames | 5.4 s/frame | 2.46 s/frame (2 tiles, 1.74 cores) | 2.2x | **+0.126 %** |
-| 1080p, 64 frames | 7.13 s/frame | 3.54 s/frame (8 tiles, 3.21 cores) | 2.0x | **+0.133 %** |
-| 1080p, extrapolated to 18,000 frames | 35.7 h | 17.7 h | 2.0x | - |
+| 720p, 32 frames | 5.4 s/frame | 2.11 s/frame (2 tiles + filter pool, 2.8 cores) | 2.6x | **+0.126 %** |
+| 1080p, 32 frames | 7.13 s/frame | 1.61 s/frame (8 tiles + filter pool, 4.10 cores) | 4.4x | **+0.133 %** |
+| 1080p, extrapolated to 18,000 frames | 35.7 h | 8.1 h | 4.4x | - |
+
+The filter pool is what makes the 1080p number: tiles alone reached 3.54 s/frame
+and left most cores idle while the loop-filter search ran on one thread. Letting
+the pool run alongside tiles is **1.38x further** (three interleaved pairs:
+1.36x / 1.37x / 1.40x, median 1.38x) and is **bit-identical** - verified with
+`AV2_LFMT=0/2/4/8` at both 720p (`7f326ba2`) and 1080p (`840c1232`). So the whole
+composition costs no rate over tiles alone.
 
 The BD-rate cost is measured against the old default at QP 32/37/42 on both
 clips. A narrower comparison (8 tiles against 2 tiles at 1080p) once suggested

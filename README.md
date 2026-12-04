@@ -261,6 +261,17 @@ snapshot (`_platform_memmove` 4.1 -> 5.2 %, `__psynch_mutexwait` 6.5 -> 7.9 %) i
 an artefact of shares: the main thread got shorter, so unchanged work is a
 larger fraction of it.
 
+**Checked: no other missed fast paths behind `assert`.** The 20x20 convolve
+bug was found because a compiled-out `assert(w % 8 == 0)` documented a SIMD
+requirement that the caller silently violated. A build with assertions live
+(`RelWithDebInfo` + `-UNDEBUG`, `-O2`) encodes 1080p/32, 720p/32 and 720p QP 32
+with exit 0, so no other invariant is being violated in release. A census of
+NEON code that calls its own `_c` sibling finds only four left
+(`avm_highbd_convolve8_horiz_c`, `..._vert_c`, `av2_highbd_cwp_convolve_2d_c`,
+`avm_sum_squares_2d_i16_c`), so the fallback class is closed - further kernel
+gains have to come from functions that were never vectorised at all, such as
+`gdf_inference_unit_c` (11.4 % of work in the shipping configuration).
+
 **Known caveat in the NEON convolve.** The pre-existing `w == 4` highbd
 convolve path reads samples as `int16_t` while the C reference reads `uint16_t`,
 so the two disagree for raw values above 2^15. That is outside the kernel's

@@ -11,6 +11,7 @@
  */
 
 #include <math.h>
+#include <string.h>
 
 #include "av2/common/common.h"
 #include "av2/common/entropymode.h"
@@ -492,6 +493,17 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
     }
   }
 
+  // The shell-cost table is a pure function of the nmv_context and the
+  // precision.  The per-SB/frame refresh calls it again even though the
+  // context often has not changed since the last build, so reuse the table
+  // instead of walking max_shell_idx entries again.
+  nmv_context *shell_cost_ctx = is_ibc ? &dv_costs->shell_cost_ctx[precision]
+                                       : &mv_costs->shell_cost_ctx[precision];
+  uint8_t *shell_cost_valid =
+      is_ibc ? &dv_costs->shell_cost_valid[precision]
+             : &mv_costs->shell_cost_valid[precision];
+  if (*shell_cost_valid && !memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
+
   int max_shell_idx = (2 * MV_MAX) >> start_lsb;
 
 #ifndef NDEBUG
@@ -577,6 +589,9 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
       }
     }
   }
+
+  *shell_cost_ctx = *ctx;
+  *shell_cost_valid = 1;
 }
 
 int_mv av2_get_ref_mv_from_stack(int ref_idx,

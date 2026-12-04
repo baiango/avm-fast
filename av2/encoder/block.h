@@ -1159,6 +1159,12 @@ typedef struct {
   /*! Costs for coding the sign of each component. */
   int dv_sign_cost[NUM_MV_PRECISIONS][2][2];
 
+  /*! nmv_context for which each nmv_joint_shell_cost slot was last built. */
+  nmv_context shell_cost_ctx[NUM_MV_PRECISIONS];
+
+  /*! Nonzero when the matching shell_cost_ctx slot is populated. */
+  uint8_t shell_cost_valid[NUM_MV_PRECISIONS];
+
   /**@}*/
 } MvCosts;
 
@@ -1177,6 +1183,12 @@ typedef struct {
 
   /*! Costs for coding the sign components. */
   int dv_sign_cost[NUM_MV_PRECISIONS][2][2];
+
+  /*! nmv_context for which each dv_joint_shell_cost slot was last built. */
+  nmv_context shell_cost_ctx[NUM_MV_PRECISIONS];
+
+  /*! Nonzero when the matching shell_cost_ctx slot is populated. */
+  uint8_t shell_cost_valid[NUM_MV_PRECISIONS];
 
 } IntraBCMvCosts;
 

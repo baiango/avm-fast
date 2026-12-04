@@ -116,10 +116,22 @@ current default:
 | this branch | **43.5 s** | **88.5 s** | 2.03 |
 | | **4.11x** | **1.96x less** | |
 
-That costs **+0.38 % BD-rate** (row-MT's CDF averaging at superblock-row starts;
-measured QP 190/210/230 on three video scenes). The tool defaults (CWP, BAWP,
-OPFL-refine off) are free at that quality - BD-rate -0.11 to -0.42 % across four
-sources.
+BD-rate of the shipped defaults against unmodified AVM, QP 190/210/230 on three
+720p clips (photo-with-motion, two video scenes):
+
+| clip | BD-rate |
+|---|---|
+| p720_a | +2.48 % |
+| p720_b | +0.41 % |
+| p720_c | +1.41 % |
+| **median** | **+1.41 %** (worst +2.48 %) |
+
+Per-change, same clips: the tool defaults alone cost +0.18 % median (+0.84 %
+worst), row-MT alone +0.11 % median (+2.40 % worst) - the two do not add cleanly,
+so the honest statement is "about +1 % at 720p, +2.5 % worst case". At 1080p the
+same row-MT setting measured +0.38 % median on three video scenes. Three clips
+and three QPs are too few to resolve a 1 % effect; treat these as bounds, not
+precise values.
 
 Earlier tables in this file quote an older 4-frame 720p benchmark and, in a few
 places, a 2.79x figure measured with 8-tile tiling whose rate cost was

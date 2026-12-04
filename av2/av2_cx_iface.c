@@ -578,6 +578,13 @@ static struct av2_extracfg default_extra_cfg = {
   0,      // multi_layers_test for nozero lag
   0,      // force_deferred_frames_for_ras_test
   0,      // enable_low_complexity_decode
+  // Fork defaults: these three tools cost ~11%% CPU and measured no BD-rate
+  // benefit at delivery quality (QP 190-230 across four sources). Designated
+  // initialisers override the positional values above; passing --enable-cwp=1
+  // etc. still restores them.
+  .enable_bawp = 0,
+  .enable_cwp = 0,
+  .enable_opfl_refine = AVM_OPFL_REFINE_NONE,
 };
 
 static struct av2_extracfg default_extra_cfg_rt = {

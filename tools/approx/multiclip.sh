@@ -23,6 +23,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BENCH=$HERE/bench.sh
 ENC=${1:?usage: multiclip.sh <enc> <dec>}
 DEC=${2:?usage: multiclip.sh <enc> <dec>}
+# Different binaries are allowed; both default to the same encoder, which only
+# makes sense when BASE and CAND differ by flags.
+BASE_ENC=${BASE_ENC:-$ENC}
+CAND_ENC=${CAND_ENC:-$ENC}
 CLIPS=${CLIPS:?set CLIPS to a list of y4m files}
 QPS=${QPS:-"32 37 42"}
 BASE=${BASE:?set BASE to the reference encoder args}
@@ -35,8 +39,8 @@ for clip in $CLIPS; do
   name=$(basename "$clip" .y4m)
   dir=$OUT/$name
   mkdir -p "$dir"
-  OUT=$dir bash "$BENCH" rd "$ENC" "$DEC" "$clip" base "$QPS" -- $BASE >/dev/null || exit 1
-  OUT=$dir bash "$BENCH" rd "$ENC" "$DEC" "$clip" cand "$QPS" -- $CAND >/dev/null || exit 1
+  OUT=$dir bash "$BENCH" rd "$BASE_ENC" "$DEC" "$clip" base "$QPS" -- $BASE >/dev/null || exit 1
+  OUT=$dir bash "$BENCH" rd "$CAND_ENC" "$DEC" "$clip" cand "$QPS" -- $CAND >/dev/null || exit 1
   python3 - "$dir/base.txt" "$dir/cand.txt" "$name" <<'PY'
 import sys
 def load(p):

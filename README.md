@@ -38,8 +38,8 @@ thread and the single-tile layout.
 | clip | old default (1 thread, 1 tile) | new default | speed | BD-rate |
 |---|---|---|---|---|
 | 720p, 32 frames | 5.4 s/frame | 2.11 s/frame (2 tiles + filter pool, 2.8 cores) | 2.6x | **+0.126 %** |
-| 1080p, 32 frames | 7.13 s/frame | ~1.6-1.8 s/frame (7 tiles + filter pool, 3.8-4.1 cores) | ~4.4x | **+0.133 %** |
-| 1080p, extrapolated to 18,000 frames | 35.7 h | ~8-9 h | ~4.4x | - |
+| 1080p, 32 frames | 7.13 s/frame | ~1.55 s/frame (7 tiles + filter pool, ~4.0 cores) | ~4.6x | **+0.133 %** |
+| 1080p, extrapolated to 18,000 frames | 35.7 h | ~7.8 h | ~4.6x | - |
 
 The filter pool is what makes the 1080p number: tiles alone reached 3.54 s/frame
 and left most cores idle while the loop-filter search ran on one thread. Letting
@@ -97,6 +97,8 @@ of user time to remove ~1.5 s of wall):
 | `815b8b68f0` `2ed1a504db` `17ab2a3e07` `af547ca7f4` | loop-filter mode threading (`AV2_LFMT`): per-RU WienerNS statistics + frame-filter cost, CCSO class derivation, GDF block cost, CDEF per-filter-block MSE | 20 % wall (8.38 -> 6.70 s), 1.00 -> 1.40 cores | identical at 0/2/4/8 threads |
 | `d10eae7626` `f8bd9cce22` `b01e721cfd` | NEON for the three forward-transform kernels that had none on arm64: DCT-32 (2.3-2.5x), cross-chroma rotation (1.74-1.78x), TCQ neighbour diagonal (8.8-9.4x); 4.80M + 32k + 21.6k `memcmp` comparisons, 0 mismatches | 3.3-3.6 % wall | identical |
 | `8ef11d00e7` | NEON highbd 2D-sr for `w % 8 == 4`: every 20x20 padded motion-refinement window (16+2+2 border) fell back to C - 3.47M calls per 32-frame 1080p encode, 1.5 % of CPU. Kernel 9.46x; 2.38M exactness calls / 1.46G elements, 0 mismatches | 3.3-4.1 % wall (median 3.45 %, every pair) | identical |
+| `46b2144ca8` | NEON `gdf_inference_unit` (was scalar C; rtcd had an AVX2 specialisation only): 8 pixels/iteration, per-class weights gathered with `vqtbl2q_u8`, int16 accumulate via `vmlal_s16`; 4.5-7.2x in the kernel | median 1.057x (agent), 1.13x in a clean A/B over GDF+cache | identical |
+| `008f969708` | reuse the VQ shell-cost table when `nmv_context` is unchanged - it was rebuilt on 98.3 % of calls for an identical input; cache keyed by a full context copy, per precision, and validated against forced-invalidation configs | 2.2-2.5 % (agent), included above | identical |
 | `d391a7233e` | NEON 16-point forward DCT-II (1.23-1.50x in the kernel; 3.01M calls / 1.10G elements, 0 mismatches) | end-to-end inside noise (0.6 % share) | identical |
 | `7cf37be8a8` | `get_uv_mode_cost()` took `const ModeCosts` **by value** (19,628 bytes) inside the UV mode loop: 525 MB of `memcpy` per 4-frame encode, now passed by pointer | inside noise; the calls are gone from the profile | identical |
 | `2446e13e8f` | inter: `ref_mv_idx_to_search` ran its curvature-fit pre-screen once per BAWP option, including two (explicit-scale) options that only exist for `NEWMV`/`NEARMV` and whose results are never read - ~80 % of that pre-screen is predictor construction | 2.3 % (user, 480p/8) | identical |
@@ -269,8 +271,10 @@ with exit 0, so no other invariant is being violated in release. A census of
 NEON code that calls its own `_c` sibling finds only four left
 (`avm_highbd_convolve8_horiz_c`, `..._vert_c`, `av2_highbd_cwp_convolve_2d_c`,
 `avm_sum_squares_2d_i16_c`), so the fallback class is closed - further kernel
-gains have to come from functions that were never vectorised at all, such as
-`gdf_inference_unit_c` (11.4 % of work in the shipping configuration).
+gains have to come from functions that were never vectorised at all.
+`gdf_inference_unit_c` (11.4 % of work) was the largest and is now NEON
+(`46b2144ca8`); what is left in scalar C is `compute_stats_for_wienerns_filter`
+(4.9 %), `ccso_derive_fused_rows` (3.6 %) and `_platform_memmove` (3.1 %).
 
 **Known caveat in the NEON convolve.** The pre-existing `w == 4` highbd
 convolve path reads samples as `int16_t` while the C reference reads `uint16_t`,

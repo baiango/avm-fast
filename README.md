@@ -465,7 +465,13 @@ approximating it cannot pay for itself.
 The measurement harness for this is committed and usable for anything similar:
 `tools/approx/bench.sh` with `rd` (QP 27/32/37 table), `bd` (BD-rate, log-rate
 over the overlapping PSNR range) and `time` (interleaved pairs), PSNR computed
-per frame over frames 1..N from the decoded stream. Two bugs were found and fixed
+per frame over frames 1..N from the decoded stream. `tools/approx/multiclip.sh`
+wraps `rd`/`bd` over several clips and prints **per-QP** rate and PSNR deltas
+before the integrated number: a single clip at three QPs is not enough, because
+the RD search can re-optimise around a change and cancel its cost - the sign of
+the per-QP deltas is the tell. The multi-clip set is three 48-frame 1080p scenes
+from `~/work/loral_ohara_training_orig.mp4` (4K source, luma std 49-62), which is
+more representative than the smooth space footage used for the early numbers. Two bugs were found and fixed
 while wiring it up, both worth remembering: the rate divisor must come from the
 **IVF header frame count**, not the number of records - this stream has 32
 displayed frames and only 19 records (show-existing frames carry none), so

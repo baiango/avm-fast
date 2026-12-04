@@ -457,6 +457,7 @@ list(
   "${AVM_ROOT}/av2/common/arm/convolve_neon.c"
   "${AVM_ROOT}/av2/common/arm/convolve_neon.h"
   "${AVM_ROOT}/av2/common/arm/dr_prediction_neon.c"
+  "${AVM_ROOT}/av2/common/arm/gdf_block_neon.c"
   "${AVM_ROOT}/av2/common/arm/highbd_convolve_neon.c"
   "${AVM_ROOT}/av2/common/arm/highbd_nonsep_convolve_neon.c"
   "${AVM_ROOT}/av2/common/arm/highbd_cwp_convolve_neon.c"

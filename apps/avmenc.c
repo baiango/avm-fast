@@ -552,8 +552,8 @@ static void init_config(cfg_options_t *config) {
   config->enable_mv_traj = 1;
   config->enable_high_motion = 0;
   config->enable_tip_refinemv = 1;
-  config->enable_bawp = 0;
-  config->enable_cwp = 0;
+  config->enable_bawp = 1;
+  config->enable_cwp = 1;
   config->enable_imp_msk_bld = 1;
   config->enable_fsc = 1;
   config->enable_idtx_intra = 1;
@@ -600,7 +600,7 @@ static void init_config(cfg_options_t *config) {
   config->enable_smooth_intra = 1;
   config->enable_intra_dip = 1;
   config->enable_angle_delta = 1;
-  config->enable_opfl_refine = 0;
+  config->enable_opfl_refine = 1;
   config->explicit_ref_frame_map = 0;
   config->add_sef_for_hidden_frames = 0;
   config->monotonic_output_order = 0;

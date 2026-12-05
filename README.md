@@ -319,6 +319,18 @@ AVX2 specialisations and no NEON. Ported (3.35x on 8x8, 1.68x on 4x4;
 SSE is only 2.3 % of work, so a 3.35x kernel buys under 1.6 % and that is below
 measurement resolution. Kept as a completeness fix, not as a speed win.
 
+**Rejected: seeding motion search from the TPL MV field.** Motion estimation is
+5.6 % of the critical (main) thread, and `cm->tpl_mvs_rows` already holds a
+motion field computed in parallel by the TPL pass. Seeding the single-reference
+search's start MV from it (rescaled to the current-to-ref span, as TIP does)
+changed **nothing measurable**: 1,020,852 vs 1,020,873 diamond-search calls,
+65,916,764 vs 65,916,963 SAD evaluations, and byte-identical streams
+(`bea545a9`) at QP 190/210/230 on the first clip. The reason is structural: the
+full-pel search runs a fixed step schedule from `search_site_config.radius`, so
+a better start does not reduce the number of candidates evaluated. Making the
+field useful would require *pruning* search around it, which changes decisions
+and pays rate.
+
 **Checked: no other missed fast paths behind `assert`.** The 20x20 convolve
 bug was found because a compiled-out `assert(w % 8 == 0)` documented a SIMD
 requirement that the caller silently violated. A build with assertions live

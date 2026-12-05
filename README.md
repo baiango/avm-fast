@@ -129,7 +129,13 @@ BD-rate of the shipped defaults against unmodified AVM, QP 190/210/230 on three
 Per-change, same clips: the tool defaults alone cost +0.18 % median (+0.84 %
 worst), row-MT alone +0.11 % median (+2.40 % worst) - the two do not add cleanly,
 so the honest statement is "about +1 % at 720p, +2.5 % worst case". At 1080p the
-same row-MT setting measured +0.38 % median on three video scenes. Three clips
+same row-MT setting measured +0.38 % median on three video scenes.
+
+Row-MT is worth keeping at 720p too, and the numbers say why: with it off the
+720p BD-rate falls to +0.18 % median (worst +0.84 %) but the encode goes from
+25.6 s to 45.4 s, i.e. **1.77x slower**. So at 720p the trade is ~1.2 % BD-rate
+for 1.77x. `--row-mt=0` opts out for anyone who wants the rate instead; the
+default keeps the speed. Three clips
 and three QPs are too few to resolve a 1 % effect; treat these as bounds, not
 precise values.
 

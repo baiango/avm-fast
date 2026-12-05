@@ -84,4 +84,38 @@ void avm_highbd_cwp_upsampled_neon(
   }
 }
 
+uint64_t avm_mse_wxh_16bit_highbd_neon(uint16_t *dst, int dstride,
+                                       uint16_t *src, int sstride, int w,
+                                       int h) {
+  // CDEF's block search uses 4x4 .. 8x8 only; anything else goes to C.
+  if (w > 64 || (w & 3) != 0) {
+    return avm_mse_wxh_16bit_highbd_c(dst, dstride, src, sstride, w, h);
+  }
+  uint64x2_t acc64 = vdupq_n_u64(0);
+  for (int i = 0; i < h; ++i) {
+    const uint16_t *d = dst + (size_t)i * dstride;
+    const uint16_t *s = src + (size_t)i * sstride;
+    uint32x4_t row = vdupq_n_u32(0);
+    int j = 0;
+    for (; j + 8 <= w; j += 8) {
+      const int16x8_t e = vreinterpretq_s16_u16(
+          vsubq_u16(vld1q_u16(d + j), vld1q_u16(s + j)));
+      row = vaddq_u32(row, vreinterpretq_u32_s32(
+                               vmull_s16(vget_low_s16(e), vget_low_s16(e))));
+      row = vaddq_u32(
+          row, vreinterpretq_u32_s32(vmull_high_s16(e, e)));
+    }
+    for (; j + 4 <= w; j += 4) {
+      const int16x4_t e = vreinterpret_s16_u16(
+          vsub_u16(vld1_u16(d + j), vld1_u16(s + j)));
+      row = vaddq_u32(row,
+                      vreinterpretq_u32_s32(vmull_s16(e, e)));
+    }
+    // Widen per row so the 32-bit lanes cannot overflow for any w h <= 64.
+    acc64 = vaddq_u64(acc64, vmovl_u32(vget_low_u32(row)));
+    acc64 = vaddq_u64(acc64, vmovl_u32(vget_high_u32(row)));
+  }
+  return vgetq_lane_u64(acc64, 0) + vgetq_lane_u64(acc64, 1);
+}
+
 #endif  // CONFIG_AV2_ENCODER

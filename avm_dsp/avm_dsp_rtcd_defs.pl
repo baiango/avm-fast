@@ -920,7 +920,7 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/avm_highbd_cwp sse2/;
 
   add_proto qw/uint64_t/, "avm_mse_wxh_16bit_highbd", "uint16_t *dst, int dstride,uint16_t *src, int sstride, int w, int h";
-  specialize qw/avm_mse_wxh_16bit_highbd   sse2 avx2/;
+  specialize qw/avm_mse_wxh_16bit_highbd   sse2 avx2 neon/;
 
   #
   # Subpixel Variance

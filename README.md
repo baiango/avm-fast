@@ -312,6 +312,13 @@ snapshot (`_platform_memmove` 4.1 -> 5.2 %, `__psynch_mutexwait` 6.5 -> 7.9 %) i
 an artefact of shares: the main thread got shorter, so unchanged work is a
 larger fraction of it.
 
+**NEON `avm_mse_wxh_16bit_highbd`** (CDEF block SSE): the function had SSE2 and
+AVX2 specialisations and no NEON. Ported (3.35x on 8x8, 1.68x on 4x4;
+2,400,030 comparisons, 0 mismatches; stream byte-identical). End-to-end it is
+**neutral - 0.999x median over three interleaved pairs** - because CDEF's block
+SSE is only 2.3 % of work, so a 3.35x kernel buys under 1.6 % and that is below
+measurement resolution. Kept as a completeness fix, not as a speed win.
+
 **Checked: no other missed fast paths behind `assert`.** The 20x20 convolve
 bug was found because a compiled-out `assert(w % 8 == 0)` documented a SIMD
 requirement that the caller silently violated. A build with assertions live

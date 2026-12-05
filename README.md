@@ -331,6 +331,26 @@ a better start does not reduce the number of candidates evaluated. Making the
 field useful would require *pruning* search around it, which changes decisions
 and pays rate.
 
+**Rejected: pruning motion estimation to fund quality tools.** The hypothesis
+was that ME (5.6 % of the critical thread) is over-searched, so pruning it could
+pay for re-enabling CWP/BAWP/OPFL-refine or refineMV at net-zero rate. Measured
+beyond the stock cpu-used-6 settings:
+
+| prune level | BD-rate vs default | wall |
+|---|---|---|
+| `SUBPEL_TREE_PRUNED_EVENMORE` | +0.000 % (bit-identical) | 1.00x - no-op |
+| + `FAST_BIGDIA` | +0.777 % | 0.964x (slower) |
+| + `FAST_DIAMOND` | +0.625 % | 0.975x (slower) |
+
+The subpel level is a no-op because `use_fullpel_costlist = 0` makes
+`PRUNED_MORE` and `EVENMORE` take the same branch, and the fast full-pel
+patterns are slower than the stock `NSTEP` + bsize-dependent `DIAMOND` for
+32-px-and-up blocks. Re-enabling the tools on top does restore the rate
+(`refinemv` +0.004 %, cwp/bawp/opfl +0.012 % median) but every combination is
+7.8-16.4 % slower, so nothing met the >= 2 % faster bar. Hence the ME search at
+this preset is already at its efficient point; the disabled tools were the cheap
+ones, and the expensive ones are carrying the encode.
+
 **Checked: no other missed fast paths behind `assert`.** The 20x20 convolve
 bug was found because a compiled-out `assert(w % 8 == 0)` documented a SIMD
 requirement that the caller silently violated. A build with assertions live

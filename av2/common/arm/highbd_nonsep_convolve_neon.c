@@ -72,23 +72,75 @@ void av2_convolve_symmetric_highbd_neon(
     uint16_t *d = dst + r * dst_stride;
     int c = block_col_begin;
 
+    for (; c + 16 <= block_col_end; c += 16) {
+      const uint16_t *base = src + c;
+      const int16x8_t center0 = vreinterpretq_s16_u16(vld1q_u16(base));
+      const int16x8_t center1 = vreinterpretq_s16_u16(vld1q_u16(base + 8));
+      int32x4_t lo0 = vmulq_s32(vmovl_s16(vget_low_s16(center0)), singleton);
+      int32x4_t hi0 = vmulq_s32(vmovl_s16(vget_high_s16(center0)), singleton);
+      int32x4_t lo1 = vmulq_s32(vmovl_s16(vget_low_s16(center1)), singleton);
+      int32x4_t hi1 = vmulq_s32(vmovl_s16(vget_high_s16(center1)), singleton);
+      for (int k = 0; k < num_sym_taps; ++k) {
+        const int diff = pixel_offset_diffs[k];
+        const int16_t tap = tap_vals[k];
+        const int16x8_t a0 = vreinterpretq_s16_u16(vld1q_u16(base - diff));
+        const int16x8_t b0 = vreinterpretq_s16_u16(vld1q_u16(base + diff));
+        const int16x8_t cb0 = vaddq_s16(a0, b0);
+        lo0 = vmlal_n_s16(lo0, vget_low_s16(cb0), tap);
+        hi0 = vmlal_n_s16(hi0, vget_high_s16(cb0), tap);
+        const int16x8_t a1 = vreinterpretq_s16_u16(vld1q_u16(base + 8 - diff));
+        const int16x8_t b1 = vreinterpretq_s16_u16(vld1q_u16(base + 8 + diff));
+        const int16x8_t cb1 = vaddq_s16(a1, b1);
+        lo1 = vmlal_n_s16(lo1, vget_low_s16(cb1), tap);
+        hi1 = vmlal_n_s16(hi1, vget_high_s16(cb1), tap);
+      }
+      const int prec = filter_config->prec_bits;
+      lo0 = round_power_of_two_signed_s32(lo0, prec);
+      hi0 = round_power_of_two_signed_s32(hi0, prec);
+      lo1 = round_power_of_two_signed_s32(lo1, prec);
+      hi1 = round_power_of_two_signed_s32(hi1, prec);
+      store_clipped_u16(d + c, lo0, hi0, bit_depth);
+      store_clipped_u16(d + c + 8, lo1, hi1, bit_depth);
+    }
     for (; c + 8 <= block_col_end; c += 8) {
       const uint16_t *base = src + c;
       const int16x8_t center = vreinterpretq_s16_u16(vld1q_u16(base));
-      int32x4_t sum_lo =
+      // Two independent accumulator pairs: the 16 taps were a single
+      // multiply-accumulate chain (~3-4 cycles per link), which limited
+      // throughput well before the vector units were busy.
+      int32x4_t sum_lo0 =
           vmulq_s32(vmovl_s16(vget_low_s16(center)), singleton);
-      int32x4_t sum_hi =
+      int32x4_t sum_hi0 =
           vmulq_s32(vmovl_s16(vget_high_s16(center)), singleton);
+      int32x4_t sum_lo1 = vdupq_n_s32(0);
+      int32x4_t sum_hi1 = vdupq_n_s32(0);
 
-      for (int k = 0; k < num_sym_taps; ++k) {
+      int k = 0;
+      for (; k + 1 < num_sym_taps; k += 2) {
+        const int diff0 = pixel_offset_diffs[k];
+        const int16x8_t a0 = vreinterpretq_s16_u16(vld1q_u16(base - diff0));
+        const int16x8_t b0 = vreinterpretq_s16_u16(vld1q_u16(base + diff0));
+        const int16x8_t cb0 = vaddq_s16(a0, b0);
+        sum_lo0 = vmlal_n_s16(sum_lo0, vget_low_s16(cb0), tap_vals[k]);
+        sum_hi0 = vmlal_n_s16(sum_hi0, vget_high_s16(cb0), tap_vals[k]);
+
+        const int diff1 = pixel_offset_diffs[k + 1];
+        const int16x8_t a1 = vreinterpretq_s16_u16(vld1q_u16(base - diff1));
+        const int16x8_t b1 = vreinterpretq_s16_u16(vld1q_u16(base + diff1));
+        const int16x8_t cb1 = vaddq_s16(a1, b1);
+        sum_lo1 = vmlal_n_s16(sum_lo1, vget_low_s16(cb1), tap_vals[k + 1]);
+        sum_hi1 = vmlal_n_s16(sum_hi1, vget_high_s16(cb1), tap_vals[k + 1]);
+      }
+      if (k < num_sym_taps) {
         const int diff = pixel_offset_diffs[k];
         const int16x8_t a = vreinterpretq_s16_u16(vld1q_u16(base - diff));
         const int16x8_t b = vreinterpretq_s16_u16(vld1q_u16(base + diff));
         const int16x8_t cb = vaddq_s16(a, b);
-        const int16_t tap = tap_vals[k];
-        sum_lo = vmlal_n_s16(sum_lo, vget_low_s16(cb), tap);
-        sum_hi = vmlal_n_s16(sum_hi, vget_high_s16(cb), tap);
+        sum_lo0 = vmlal_n_s16(sum_lo0, vget_low_s16(cb), tap_vals[k]);
+        sum_hi0 = vmlal_n_s16(sum_hi0, vget_high_s16(cb), tap_vals[k]);
       }
+      int32x4_t sum_lo = vaddq_s32(sum_lo0, sum_lo1);
+      int32x4_t sum_hi = vaddq_s32(sum_hi0, sum_hi1);
 
       const int prec = filter_config->prec_bits;
       sum_lo = round_power_of_two_signed_s32(sum_lo, prec);

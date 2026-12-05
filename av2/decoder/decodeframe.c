@@ -73,6 +73,7 @@
 #include "av2/decoder/decodeframe.h"
 #include "av2/decoder/decodemv.h"
 #include "av2/decoder/decoder.h"
+#include "av2/decoder/decoder_model.h"
 #include "av2/decoder/decodetxb.h"
 #include "av2/decoder/detokenize.h"
 #include "av2/decoder/obu.h"
@@ -837,6 +838,10 @@ static AVM_INLINE void predict_inter_block(AV2_COMMON *const cm,
       const RefCntBuffer *ref_buf = is_tip_ref_frame(mbmi->ref_frame[0])
                                         ? cm->tip_ref.ref_frame_buffer[ref]
                                         : get_ref_frame_buf(cm, frame);
+      if (ref_buf == NULL) {
+        avm_internal_error(xd->error_info, AVM_CODEC_CORRUPT_FRAME,
+                           "Invalid reference frame buffer");
+      }
       const struct scale_factors *ref_scale_factors =
           get_ref_scale_factors_const(cm, frame);
 
@@ -2220,6 +2225,10 @@ static AVM_INLINE void setup_bru_active_info(AV2_COMMON *const cm,
   if (cm->seq_params.enable_bru) {
     cm->bru.enabled = avm_rb_read_bit(rb);
     if (cm->bru.enabled) {
+      if (cm->ref_frames_info.num_total_refs <= 0) {
+        avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                           "Invalid BRU Ref: no valid reference frames");
+      }
       memset(cm->bru.active_mode_map, 0, sizeof(uint8_t) * cm->bru.total_units);
       cm->bru.update_ref_idx = avm_rb_read_literal(
           rb, avm_ceil_log2(cm->ref_frames_info.num_total_refs));
@@ -3747,19 +3756,27 @@ void av2_validate_frame_level_conformance(
 
   const int SubX = seq_params->subsampling_x + 1;
   const int SubY = seq_params->subsampling_y + 1;
+  // The offsets are validated to be less than max_frame_width/max_frame_height
+  // and frame_width/frame_height do not exceed the maxima, but the products
+  // below can still exceed INT32_MAX (e.g. 65535 * 65536), so they are
+  // computed in 64 bits to avoid signed integer overflow.
   const int LeftPosX =
-      (conf->conf_win_left_offset * frame_width) / seq_params->max_frame_width;
+      (int)(((int64_t)conf->conf_win_left_offset * frame_width) /
+            seq_params->max_frame_width);
 
-  const int RightPosX = frame_width - 1 -
-                        ((conf->conf_win_right_offset * frame_width) /
-                         seq_params->max_frame_width);
+  const int RightPosX =
+      frame_width - 1 -
+      (int)(((int64_t)conf->conf_win_right_offset * frame_width) /
+            seq_params->max_frame_width);
 
   const int TopPosY =
-      (conf->conf_win_top_offset * frame_height) / seq_params->max_frame_height;
+      (int)(((int64_t)conf->conf_win_top_offset * frame_height) /
+            seq_params->max_frame_height);
 
-  const int BottomPosY = frame_height - 1 -
-                         ((conf->conf_win_bottom_offset * frame_height) /
-                          seq_params->max_frame_height);
+  const int BottomPosY =
+      frame_height - 1 -
+      (int)(((int64_t)conf->conf_win_bottom_offset * frame_height) /
+            seq_params->max_frame_height);
 
   // Conformance requirement 1: LeftPosX == SubX * (LeftPosX/Subx)
   if (!seq_params->monochrome && SubX > 1 &&
@@ -4622,6 +4639,7 @@ static const uint8_t *decode_tiles(AV2Decoder *pbi, const uint8_t *data,
       td->dcb.xd.current_base_qindex = cm->quant_params.base_qindex;
       setup_bool_decoder(tile_bs_buf->data, data_end, tile_bs_buf->size,
                          &cm->error, td->bit_reader, allow_update_cdf);
+      td->bit_reader->count_frame_symbols = pbi->decoder_model_verifier != NULL;
 #if CONFIG_ACCOUNTING
       if (pbi->acct_enabled) {
         td->bit_reader->accounting = &pbi->accounting;
@@ -4697,6 +4715,7 @@ static AVM_INLINE void tile_worker_hook_init(
   setup_bool_decoder(tile_buffer->data, thread_data->data_end,
                      tile_buffer->size, &thread_data->error_info,
                      td->bit_reader, allow_update_cdf);
+  td->bit_reader->count_frame_symbols = pbi->decoder_model_verifier != NULL;
 #if CONFIG_ACCOUNTING
   if (pbi->acct_enabled) {
     td->bit_reader->accounting = &pbi->accounting;
@@ -6773,6 +6792,10 @@ static void reset_buffer_other_than_OLK(AV2Decoder *pbi) {
     }
   }
 
+  if (pbi->decoder_model_verifier != NULL) {
+    av2_decoder_model_verifier_on_reference_invalidation(pbi, false);
+  }
+
   for (int layer = 0; layer <= seq_params->max_mlayer_id; layer++) {
     cm->olk_refresh_frame_flags[layer] = -1;
     cm->olk_co_vcl_refresh_frame_flags[layer] = -1;
@@ -7538,7 +7561,13 @@ static void handle_sequence_header(AV2Decoder *pbi, OBU_TYPE obu_type,
         cm->mlayer_id, cm->seq_params.max_mlayer_id);
   }
 
+  av2_update_layer_ci_at_frame_header(pbi, obu_type);
+
   if (!keyframe_unit_in_tu) {
+    if (pbi->decoder_model_verifier != NULL) {
+      av2_decoder_model_verifier_on_active_configuration(pbi, xlayer_id,
+                                                         seq_header_id);
+    }
     return;
   }
 
@@ -7559,56 +7588,14 @@ static void handle_sequence_header(AV2Decoder *pbi, OBU_TYPE obu_type,
     }
   }
 
-  // When OBU_CONTENT_INTERPRETATION is not accompanied with the current obu
-  // at a RAP boundary, cm->ci_params_per_layer[cm->mlayer_id] is reset to
-  // default values and then inherited from a dependent layer.
-  // CI params are initialized at:
-  //   - All CLK frames
-  //   - OLK or RAS frames only when random access decoding starts at this TU
-  // For higher mlayers, the RAP boundary is inherited from transitively
-  // dependent layers that have a CLK, or an OLK/RAS with random access.
-  const bool is_ci_present =
-      pbi->obus_in_frame_unit_data[cm->tlayer_id][cm->mlayer_id]
-                                  [OBU_CONTENT_INTERPRETATION];
-  bool is_rap_boundary =
-      (obu_type == OBU_CLOSED_LOOP_KEY) ||
-      ((obu_type == OBU_OPEN_LOOP_KEY || obu_type == OBU_RAS_FRAME) &&
-       pbi->random_accessed);
-  if (!is_rap_boundary && cm->mlayer_id > 0) {
-    for (int ref = 0; ref < cm->mlayer_id; ref++) {
-      if (is_mlayer_transitively_dependent(&cm->seq_params, cm->mlayer_id,
-                                           ref) &&
-          (pbi->obus_in_frame_unit_data[cm->tlayer_id][ref]
-                                       [OBU_CLOSED_LOOP_KEY] ||
-           ((pbi->obus_in_frame_unit_data[cm->tlayer_id][ref]
-                                         [OBU_OPEN_LOOP_KEY] ||
-             pbi->obus_in_frame_unit_data[cm->tlayer_id][ref][OBU_RAS_FRAME]) &&
-            pbi->random_accessed))) {
-        is_rap_boundary = true;
-        break;
-      }
-    }
-  }
-  if (!is_ci_present && is_rap_boundary) {
-    // Initialize to default first
-    av2_initialize_ci_params(&cm->ci_params_per_layer[cm->mlayer_id]);
-
-    // Then, inherit ci_params from the first transitively dependent layer
-    for (int ref_layer_id = cm->mlayer_id - 1; ref_layer_id >= 0;
-         ref_layer_id--) {
-      if (is_mlayer_transitively_dependent(&cm->seq_params, cm->mlayer_id,
-                                           ref_layer_id)) {
-        cm->ci_params_per_layer[cm->mlayer_id] =
-            cm->ci_params_per_layer[ref_layer_id];
-        break;
-      }
-    }
-  }
-
   // check dependency map consistency for LCR
   check_lcr_layer_map_conformance(pbi, xlayer_id);
   // check dependency map consistency for OPS
   check_ops_layer_map_conformance(pbi, xlayer_id);
+  if (pbi->decoder_model_verifier != NULL) {
+    av2_decoder_model_verifier_on_active_configuration(pbi, xlayer_id,
+                                                       seq_header_id);
+  }
 }
 
 static int is_reference_mapping_consistent(
@@ -7672,14 +7659,15 @@ static int setup_sequence_header_id(AV2_COMMON *const cm,
                                     struct avm_read_bit_buffer *rb) {
   int seq_header_id_in_frame_header = -1;
   if (cm->cur_mfh_id == 0) {
-    seq_header_id_in_frame_header = avm_rb_read_uvlc(rb);
-    if (seq_header_id_in_frame_header >= MAX_SEQ_NUM) {
+    const uint32_t seq_header_id = avm_rb_read_uvlc(rb);
+    if (seq_header_id >= MAX_SEQ_NUM) {
       avm_internal_error(
           &cm->error, AVM_CODEC_CORRUPT_FRAME,
           "Unsupported Sequence Header ID in uncompressed_header()");
     }
+    seq_header_id_in_frame_header = (int)seq_header_id;
     cm->mfh_params[cm->cur_mfh_id].mfh_seq_header_id =
-        (int)seq_header_id_in_frame_header;
+        seq_header_id_in_frame_header;
   } else {
     if (!cm->mfh_valid[cm->cur_mfh_id]) {
       avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
@@ -8025,7 +8013,14 @@ static int read_uncompressed_header(AV2Decoder *pbi, OBU_TYPE obu_type,
 
   features->cross_frame_context = CROSS_FRAME_CONTEXT_FORWARD;
 
-  if (!seq_params->single_picture_header_flag) {
+  if (seq_params->single_picture_header_flag) {
+    // For a single picture, OrderHintBits is 0 and the frame is a closed
+    // loop key frame. Thus order_hint and the display order hint are 0.
+    current_frame->order_hint = 0;
+    current_frame->display_order_hint = 0;
+    current_frame->display_order_hint_restricted = 0;
+    current_frame->frame_number = 0;
+  } else {
     if (obu_type == OBU_CLOSED_LOOP_KEY) {
       pbi->olk_encountered = 0;
     } else if (obu_type == OBU_OPEN_LOOP_KEY) {
@@ -8185,6 +8180,9 @@ static int read_uncompressed_header(AV2Decoder *pbi, OBU_TYPE obu_type,
           decrease_ref_count(cm->ref_frame_map[ref_pos], pool);
           cm->ref_frame_map[ref_pos] = NULL;
         }
+      }
+      if (pbi->decoder_model_verifier != NULL) {
+        av2_decoder_model_verifier_on_reference_invalidation(pbi, true);
       }
     }
     if (obu_type == OBU_OPEN_LOOP_KEY) {
@@ -9453,6 +9451,12 @@ int32_t av2_read_tilegroup_header(
   *first_tile_group_in_frame = is_first_tile_group;
 
   if (is_first_tile_group) {
+    if (pbi->decoder_model_verifier != NULL) {
+      cm->features.frame_symbol_count = 0;
+      for (int tile = 0; tile < pbi->allocated_tiles; ++tile) {
+        pbi->tile_data[tile].bit_reader.frame_symbol_count = 0;
+      }
+    }
 #if CONFIG_MISMATCH_DEBUG
     mismatch_move_frame_idx_r(1);
 #endif  // CONFIG_MISMATCH_DEBUG
@@ -9744,6 +9748,21 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
     return;
   }
 
+  if (pbi->decoder_model_verifier != NULL) {
+    uint64_t frame_symbol_count = 0;
+    for (int tile = 0; tile < tiles->rows * tiles->cols; ++tile) {
+      const uint64_t tile_symbol_count =
+          pbi->tile_data[tile].bit_reader.frame_symbol_count;
+      if (UINT64_MAX - frame_symbol_count < tile_symbol_count) {
+        av2_decoder_model_verifier_on_accounting_failure(pbi);
+        frame_symbol_count = UINT64_MAX;
+        break;
+      }
+      frame_symbol_count += tile_symbol_count;
+    }
+    cm->features.frame_symbol_count = frame_symbol_count;
+  }
+
   av2_alloc_cdef_buffers(cm, &pbi->cdef_worker, &pbi->cdef_sync,
                          pbi->num_workers);
   av2_alloc_cdef_sync(cm, &pbi->cdef_sync, pbi->num_workers);
@@ -9761,21 +9780,24 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
   // drop the recon
   // 3. if any inactive block exists and bru enabled, update ref and drop the
   // if enabled flag signaled == 1, do swap
-  if (cm->bru.enabled && pbi->bru_opt_mode &&
-      cm->current_frame.frame_type != KEY_FRAME) {
-    dec_bru_swap_stage(cm, xd);
-    if (cm->bru.frame_inactive_flag) {
-      cm->cur_frame->frame_context = *cm->fc;
+  const bool swap_bru_frame = cm->bru.enabled && pbi->bru_opt_mode &&
+                              cm->current_frame.frame_type != KEY_FRAME;
+  if (swap_bru_frame) dec_bru_swap_stage(cm, xd);
+  // Bind the generation to the physical buffer that will reach output.
+  if (pbi->decoder_model_verifier != NULL) {
+    av2_decoder_model_verifier_on_frame_wrapup_start(pbi);
+  }
+  if (swap_bru_frame && cm->bru.frame_inactive_flag) {
+    cm->cur_frame->frame_context = *cm->fc;
 #if CONFIG_PARAKIT_COLLECT_DATA
-      for (int i = 0; i < MAX_NUM_CTX_GROUPS; i++)
-        for (int j = 0; j < MAX_DIMS_CONTEXT3; j++)
-          for (int k = 0; k < MAX_DIMS_CONTEXT2; k++)
-            for (int l = 0; l < MAX_DIMS_CONTEXT1; l++)
-              for (int h = 0; h < MAX_DIMS_CONTEXT0; h++)
-                beginningFrameFlag[i][j][k][l][h] = 1;
+    for (int i = 0; i < MAX_NUM_CTX_GROUPS; i++)
+      for (int j = 0; j < MAX_DIMS_CONTEXT3; j++)
+        for (int k = 0; k < MAX_DIMS_CONTEXT2; k++)
+          for (int l = 0; l < MAX_DIMS_CONTEXT1; l++)
+            for (int h = 0; h < MAX_DIMS_CONTEXT0; h++)
+              beginningFrameFlag[i][j][k][l][h] = 1;
 #endif
-      return;
-    }
+    return;
   }
 
   if (!cm->bru.frame_inactive_flag) {

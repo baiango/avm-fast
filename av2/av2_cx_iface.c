@@ -585,6 +585,12 @@ static struct av2_extracfg default_extra_cfg = {
   .enable_bawp = 0,
   .enable_cwp = 0,
   .enable_opfl_refine = AVM_OPFL_REFINE_NONE,
+  // Further search reductions measured at QP 190/210/230 on three 720p clips:
+  // 1.27x wall / 19% less CPU together, BD-rate +0.18% median / +0.89% worst,
+  // no sign flips across clips. Pass --enable-refinemv=1 or
+  // --reduced-tx-type-set=0 to restore.
+  .enable_refinemv = 0,
+  .reduced_tx_type_set = 1,
 };
 
 static struct av2_extracfg default_extra_cfg_rt = {

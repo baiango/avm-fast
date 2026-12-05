@@ -437,6 +437,30 @@ not touched, and it falls with resolution because 480p is only 14 % faster per
 frame than 720p despite 2.25x fewer pixels - per-frame fixed costs, including the
 loop-filter threading overhead, dominate at small frame sizes.
 
+**Comparison with av2-enc, after syncing upstream.** The two branches sit on
+different upstream commits (`0bafa3d252` here, `86a23026b0` there), so each is
+measured against its own base rather than a shared one - a shared baseline mixes
+upstream drift into the branch difference. QP 190/210/230, three 720p clips:
+
+| | speed (QP210, 16 frames) | BD-rate vs own base |
+|---|---|---|
+| this branch | 13.1 s / 17.9 s CPU | **+1.24 %** median (worst +1.68) |
+| av2-enc `e9ee412cce` | **7.4 s / 6.6 s CPU** | **+2.69 %** median (worst +8.48) |
+
+Direct head-to-head at matched PSNR agrees: this branch needs 1.28 % less rate
+(median; one clip is 0.12 % worse). So av2-enc is ~1.8x faster in wall and 2.7x
+cheaper in CPU, and this branch codes ~1.4 points better. Against a single shared
+baseline the ordering is the same (av2 +2.16 %, this branch +1.19 %), but the
+per-base numbers are the fair ones.
+
+**Rejected after measurement: the intraBC DV-check hoist.** Profiling put
+`av2_is_dv_valid` + `av2_is_dv_in_local_range` at 8.7 % of work. Hoisting the
+block/tile invariants into a per-search context is provably exact (1.40 billion
+comparisons, 0 mismatches; bit-identical streams including forced-intraBC screen
+content) but worth only **1.2-1.3 %**, inside noise and below the 2 % gate. The
+profile share was mostly inlining/attribution, not removable cost. Kept on branch
+`dv-check` only.
+
 **How they were found:** `xctrace record --template 'Time Profiler'` on the encoder, then a per-function sample tally. The first profile's top item was a *hash* function at 7.8 %, not a transform: CRC-32C computed one bit per iteration. The pattern that pays in this encoder is **recomputation**, not pixel math - CCSO ran a full-plane statistics pass per candidate, and directional prediction had no NEON on arm64 at all.
 
 **Profile after those three** (720p, flat, top item 2.8 %): `fwd_txfm_dct2_size32_c` 2.8 %, `av2_convolve_symmetric_highbd_c` 2.1 %, `_platform_memmove` 2.1 % (spread over a dozen callers), `ccso_try_chroma_filter` (now the largest CCSO item), `av2_highbd_quantize_fp_facade` 1.3 %.

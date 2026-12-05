@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "avm/avm_integer.h"
 #include "av2/common/av2_common_int.h"
 #include "av2/common/bru.h"
 #include "config/avm_config.h"
@@ -2518,10 +2519,14 @@ void av2_validate_crop_window_chroma_alignment(AV2_COMP *cpi, int frame_width,
 
   const int SubX = seq_params->subsampling_x + 1;
   const int SubY = seq_params->subsampling_y + 1;
+  // Computed in 64 bits to avoid signed integer overflow, since
+  // conf_win_left_offset * frame_width can exceed INT32_MAX.
   const int LeftPosX =
-      (conf->conf_win_left_offset * frame_width) / seq_params->max_frame_width;
+      (int)(((int64_t)conf->conf_win_left_offset * frame_width) /
+            seq_params->max_frame_width);
   const int TopPosY =
-      (conf->conf_win_top_offset * frame_height) / seq_params->max_frame_height;
+      (int)(((int64_t)conf->conf_win_top_offset * frame_height) /
+            seq_params->max_frame_height);
 
   // Conformance requirement 1: LeftPosX == SubX * (LeftPosX/Subx)
   if (!seq_params->monochrome && SubX > 1 &&
@@ -3067,8 +3072,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
           (int64_t *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int64_t));
     }
   }
-  const int64_t rdmult =
-      av2_compute_rd_mult_based_on_qindex(cpi, cm->quant_params.base_qindex);
+  const int64_t rdmult = av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
 
   int *block_ids;
   block_ids = (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
@@ -5088,6 +5092,21 @@ static bool need_sef_obu_for_hidden_frame(AV2_COMP *cpi) {
          cpi->common.ref_frame_map[cpi->fb_idx_for_overlay] != NULL;
 }
 
+static void update_level_info_for_frame_unit(AV2_COMP *cpi, const uint8_t *data,
+                                             size_t size, int64_t time_stamp,
+                                             int64_t time_end) {
+  uint64_t dfg_prefix_bits = 0;
+  if (size > 0 && cpi->dm_starts_temporal_unit) {
+    uint8_t obu_header[2];
+    const uint32_t obu_header_size = av2_write_obu_header(
+        OBU_TEMPORAL_DELIMITER, 0, GLOBAL_XLAYER_ID, obu_header);
+    const size_t delimiter_size = obu_header_size + avm_uleb_size_in_bytes(0);
+    dfg_prefix_bits = (uint64_t)delimiter_size * 8;
+  }
+  av2_update_level_info(cpi, data, size, time_stamp, time_end, size > 0,
+                        dfg_prefix_bits);
+}
+
 /*!\brief Run the final pass encoding for 1-pass/2-pass encoding mode, and pack
  * the bitstream
  *
@@ -5232,6 +5251,7 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
           }
         }
       }
+      av2_decoder_model_invalidate_olk_ref_buffers_for_operating_points(cpi);
       cpi->is_olk_overlay = 1;
       cpi->gf_state.olk_overlay_last = 1;
       cpi->olk_encountered = 0;
@@ -5242,9 +5262,10 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     if (cm->immediate_output_picture) cpi->last_show_frame_buf = cm->cur_frame;
 
     if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi)) {
-      av2_update_level_info(cpi, *size, *time_stamp, *time_end, 0);
-      av2_decoder_model_check_output_frame_for_operating_points(
-          cpi, ref_idx_for_dm, cm->ref_frame_map[cpi->fb_idx_for_overlay]);
+      update_level_info_for_frame_unit(cpi, dest, *size, *time_stamp,
+                                       *time_end);
+      av2_decoder_model_observe_displaced_output_for_operating_points(
+          cpi, ref_idx_for_dm);
     }
 
     // current_frame->frame_number is incremented already for
@@ -5275,6 +5296,7 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
           }
         }
       }
+      av2_decoder_model_invalidate_olk_ref_buffers_for_operating_points(cpi);
       cpi->is_olk_overlay = 1;
       cpi->gf_state.olk_overlay_last = 1;
       cpi->olk_encountered = 0;
@@ -5306,9 +5328,10 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     cpi->last_show_frame_buf = cm->cur_frame;
 
     if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi)) {
-      av2_update_level_info(cpi, *size, *time_stamp, *time_end, 0);
-      av2_decoder_model_check_output_frame_for_operating_points(
-          cpi, cpi->fb_idx_for_overlay, cm->cur_frame);
+      update_level_info_for_frame_unit(cpi, dest, *size, *time_stamp,
+                                       *time_end);
+      av2_decoder_model_observe_output_frame_buffers_for_operating_points(cpi,
+                                                                          -1);
     }
 
     if (!av2_check_keyframe_overlay(cpi->gf_group.index, &cpi->gf_group,
@@ -5350,9 +5373,10 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     refresh_reference_frames(cpi);
 
     if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi)) {
-      av2_update_level_info(cpi, *size, *time_stamp, *time_end, 0);
-      av2_decoder_model_check_output_frame_for_operating_points(
-          cpi, cm->sef_ref_fb_idx, cpi->last_show_frame_buf);
+      update_level_info_for_frame_unit(cpi, dest, *size, *time_stamp,
+                                       *time_end);
+      av2_decoder_model_observe_output_frame_buffers_for_operating_points(cpi,
+                                                                          -1);
     }
 
     // Since we allocate a spot for the OVERLAY frame in the gf group, we need
@@ -5541,20 +5565,23 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
   }
 
   if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi)) {
-    // Initialize level info. at the beginning of each sequence.
-    if (av2_is_shown_keyframe(cpi, cm->current_frame.frame_type)) {
-      av2_init_level_info(cpi);
+    // Reset per-CVS level statistics at the beginning of each sequence.
+    if (cm->current_frame.cm_obu_type == OBU_CLOSED_LOOP_KEY &&
+        cpi->dm_starts_temporal_unit) {
+      av2_decoder_model_flush_implicit_output_for_operating_points(cpi, false);
+      av2_encoder_check_target_level(cpi, true);
+      av2_prepare_level_info_for_new_cvs(cpi);
     }
-    av2_update_level_info(cpi, *size, *time_stamp, *time_end, 1);
-  }
-
-  if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi) &&
-      cm->immediate_output_picture) {
-    av2_decoder_model_check_output_frame_for_operating_points(cpi, -1,
-                                                              cm->cur_frame);
+    update_level_info_for_frame_unit(cpi, dest, *size, *time_stamp, *time_end);
   }
 
   refresh_reference_frames(cpi);
+
+  if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi) &&
+      cm->immediate_output_picture) {
+    av2_decoder_model_observe_output_frame_buffers_for_operating_points(cpi,
+                                                                        -1);
+  }
 
 #if CONFIG_ENTROPY_STATS
   av2_accumulate_frame_counts(&aggregate_fc, &cpi->counts);
@@ -5766,6 +5793,7 @@ int av2_encode(AV2_COMP *const cpi, uint8_t *const dest,
 
   if (cm->restricted_prediction_switch) {
     if (current_frame->frame_type == S_FRAME) {
+      av2_decoder_model_observe_restricted_output_for_operating_points(cpi);
       for (int i = 0; i < cm->seq_params.ref_frames; i++) {
         if (cm->ref_frame_map[i] != NULL) {
           if (is_mlayer_transitively_dependent(&cm->seq_params,
@@ -6123,12 +6151,14 @@ static void compute_internal_stats(AV2_COMP *cpi, int frame_bytes) {
 int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
                             size_t *size, uint8_t *dest, int64_t *time_stamp,
                             int64_t *time_end, int flush,
-                            const avm_rational64_t *timestamp_ratio) {
+                            const avm_rational64_t *timestamp_ratio,
+                            bool dm_starts_temporal_unit) {
   const AV2EncoderConfig *const oxcf = &cpi->oxcf;
   AV2_COMMON *const cm = &cpi->common;
   cm->cur_mfh_id = oxcf->tool_cfg.enable_mfh_obu_signaling ? 1 : 0;
   cm->implicit_output_picture = 0;
   cm->allow_direct_use = 0;
+  cpi->dm_starts_temporal_unit = dm_starts_temporal_unit;
   *size = 0;
 #if CONFIG_INTERNAL_STATS
   struct avm_usec_timer cmptimer;
@@ -6154,11 +6184,16 @@ int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
                           timestamp_ratio, flush);
   if (result == -1) {
     // Returning -1 indicates no frame encoded; more input is required
+    if (flush) {
+      av2_encoder_decoder_model_finish_for_operating_points(cpi);
+      av2_encoder_check_target_level(cpi, true);
+    }
     return -1;
   }
   if (result != AVM_CODEC_OK) {
     return AVM_CODEC_ERROR;
   }
+  av2_encoder_check_target_level(cpi, false);
 #if CONFIG_INTERNAL_STATS
   avm_usec_timer_mark(&cmptimer);
   cpi->time_compress_data += avm_usec_timer_elapsed(&cmptimer);

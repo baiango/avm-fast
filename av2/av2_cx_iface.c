@@ -884,6 +884,10 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
   RANGE_CHECK(cfg, g_timebase.num, 1, cfg->g_timebase.den);
 
   RANGE_CHECK_HI(cfg, g_profile, MAX_PROFILES - 1);
+  if (cfg->g_profile >= (unsigned int)RESERVED_PROFILES_START &&
+      cfg->g_profile < (unsigned int)CONFIGURABLE) {
+    ERROR("g_profile selects a reserved profile");
+  }
 #if !CONFIG_12BIT_PROFILE
   RANGE_CHECK(cfg, g_bit_depth, AVM_BITS_8, AVM_BITS_10);
   RANGE_CHECK(cfg, g_input_bit_depth, AVM_BITS_8, AVM_BITS_10);
@@ -993,12 +997,15 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
           "crop_win_top_offset and crop_win_bottom_offset must each be less "
           "than the frame height, and must not together span it");
     }
-    const int LeftPosX = (left * (int)cfg->g_w) / max_width;
+    // Computed in 64 bits to avoid signed integer overflow, since
+    // left * g_w can exceed INT32_MAX when both are large.
+    const int LeftPosX = (int)(((int64_t)left * (int)cfg->g_w) / max_width);
     const int RightPosX =
-        (int)cfg->g_w - 1 - ((right * (int)cfg->g_w) / max_width);
-    const int TopPosY = (top * (int)cfg->g_h) / max_height;
+        (int)cfg->g_w - 1 - (int)(((int64_t)right * (int)cfg->g_w) / max_width);
+    const int TopPosY = (int)(((int64_t)top * (int)cfg->g_h) / max_height);
     const int BottomPosY =
-        (int)cfg->g_h - 1 - ((bottom * (int)cfg->g_h) / max_height);
+        (int)cfg->g_h - 1 -
+        (int)(((int64_t)bottom * (int)cfg->g_h) / max_height);
     // Conformance requirement 3: LeftPosX<= RightPosX
     if (LeftPosX > RightPosX) {
       ERROR(
@@ -3796,7 +3803,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       cpi_lap->mt_info.num_workers = cpi->mt_info.num_workers;
       const int status = av2_get_compressed_data(
           cpi_lap, &lib_flags, &frame_size, NULL, &dst_time_stamp_la,
-          &dst_end_time_stamp_la, !img, timestamp_ratio);
+          &dst_end_time_stamp_la, !img, timestamp_ratio, false);
       if (status != -1) {
         if (status != AVM_CODEC_OK) {
           avm_internal_error(&cpi_lap->common.error, status, NULL);
@@ -3828,7 +3835,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
 
       const int status = av2_get_compressed_data(
           cpi, &lib_flags, &frame_size, cx_data, &dst_time_stamp,
-          &dst_end_time_stamp, !img, timestamp_ratio);
+          &dst_end_time_stamp, !img, timestamp_ratio, ready_for_next_tu != 0);
       avm_usec_timer_mark(&timer);
       cx_time += avm_usec_timer_elapsed(&timer);
       if (status == -1) break;
@@ -3859,7 +3866,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       if (!is_frame_visible_null && frame_size == 0) is_frame_visible = 0;
       if (frame_size) {
         if (ctx->pending_cx_data == 0) ctx->pending_cx_data = cx_data;
-        if (ready_for_next_tu && mlayer_id == 0) {
+        if (cpi->dm_starts_temporal_unit) {
           const uint32_t obu_payload_size = 0;
           const size_t length_field_size =
               avm_uleb_size_in_bytes(obu_payload_size);

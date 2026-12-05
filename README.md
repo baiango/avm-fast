@@ -106,38 +106,29 @@ Intra mode RD turned out to be a dead end on this clip: the model-RD loop is 2 %
 of the encode and the whole intra search ~6 % (see the saturation section), so
 the lever is the serial loop-filter searches, not intra.
 
-**Measured wins so far.** Headline measurement, 1080p detailed content, QP 210
-(delivery range), 16 frames, interleaved pairs, unmodified AVM against the
-current default:
+**Measured wins so far.** Headline, measured on one build against unmodified
+AVM: 720p, QP 210, 16 frames, interleaved pairs, three clips for the rate side.
 
-| | wall | CPU | cores |
-|---|---|---|---|
-| unmodified AVM | 178.5 s | 173.6 s | 1.00 |
-| this branch | **43.5 s** | **88.5 s** | 2.03 |
-| | **4.11x** | **1.96x less** | |
+| | wall | CPU |
+|---|---|---|
+| unmodified AVM | 47.9 s | 38.0 s |
+| this branch | **15.3 s** | **19.0 s** |
+| | **3.12x** | **2.00x less** |
 
-BD-rate of the shipped defaults against unmodified AVM, QP 190/210/230 on three
-720p clips (photo-with-motion, two video scenes):
+BD-rate against pristine at QP 190/210/230 on the three 720p clips:
+**+1.74 % / +1.19 % / +0.87 %** - median **+1.19 %**, worst +1.74 %, no sign
+flips. At 1080p the same build measured 4.11x wall (more cores available) at QP
+210 on one clip.
 
-| clip | BD-rate |
-|---|---|
-| p720_a | +2.48 % |
-| p720_b | +0.41 % |
-| p720_c | +1.41 % |
-| **median** | **+1.41 %** (worst +2.48 %) |
+Where the speed comes from, each measured separately:
 
-Per-change, same clips: the tool defaults alone cost +0.18 % median (+0.84 %
-worst), row-MT alone +0.11 % median (+2.40 % worst) - the two do not add cleanly,
-so the honest statement is "about +1 % at 720p, +2.5 % worst case". At 1080p the
-same row-MT setting measured +0.38 % median on three video scenes.
-
-Row-MT is worth keeping at 720p too, and the numbers say why: with it off the
-720p BD-rate falls to +0.18 % median (worst +0.84 %) but the encode goes from
-25.6 s to 45.4 s, i.e. **1.77x slower**. So at 720p the trade is ~1.2 % BD-rate
-for 1.77x. `--row-mt=0` opts out for anyone who wants the rate instead; the
-default keeps the speed. Three clips
-and three QPs are too few to resolve a 1 % effect; treat these as bounds, not
-precise values.
+| change | speed | BD-rate |
+|---|---|---|
+| kernels (CRC-32C, NEON transforms/convolve/GDF/WienerNS/2D-sr) | ~1.9x less CPU | 0 (bit-identical) |
+| row-MT, 1 tile, all thread counts | 1.86x | ~+1 % at 720p |
+| CWP + BAWP + OPFL-refine off | 1.09x | free |
+| refineMV off + reduced tx-type set | 1.27x | +0.18 % median |
+| `--tile-columns=3` (not default) | 2.92x | ~+8.5 % at QP 190 |
 
 Earlier tables in this file quote an older 4-frame 720p benchmark and, in a few
 places, a 2.79x figure measured with 8-tile tiling whose rate cost was

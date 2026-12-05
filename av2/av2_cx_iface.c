@@ -591,6 +591,10 @@ static struct av2_extracfg default_extra_cfg = {
   // --reduced-tx-type-set=0 to restore.
   .enable_refinemv = 0,
   .reduced_tx_type_set = 1,
+  // CDEF on skip blocks costs 13.7% CPU (median of five pairs) and measured
+  // -0.045% median BD-rate (worst +0.082%) at QP 190/210/230 on three clips.
+  // --enable-cdef-on-skip-txfm=1 restores it.
+  .enable_cdef_on_skip_txfm = 0,
 };
 
 static struct av2_extracfg default_extra_cfg_rt = {

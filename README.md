@@ -319,6 +319,22 @@ AVX2 specialisations and no NEON. Ported (3.35x on 8x8, 1.68x on 4x4;
 SSE is only 2.3 % of work, so a 3.35x kernel buys under 1.6 % and that is below
 measurement resolution. Kept as a completeness fix, not as a speed win.
 
+**Default: CDEF disabled on skip blocks** (`enable_cdef_on_skip_txfm = 0`).
+Found by sweeping every remaining tool switch at QP 210 and then gating on
+BD-rate: it is the only one that was both free and fast.
+
+| measurement | result |
+|---|---|
+| CPU (median of five interleaved pairs) | 15.3 -> 13.2 s, **13.7 % less** |
+| wall | 9.8 -> 8.3 s, **1.18x** |
+| BD-rate, QP 190/210/230 on three 720p clips | **-0.045 %** median, +0.082 % worst |
+
+`--enable-cdef-on-skip-txfm=1` restores the old stream (`bea545a9`). The rest of
+that sweep was rejected: the MV-signalling group (`adaptive-mvd`, `flex-mvres`,
+`mvd-sign-derive`) is 1.16 % median / 2.48 % worst BD-rate for a similar speed,
+`imp-msk-bld` showed no measurable speed, and `joint-mvd`, `diff-wtd-comp` and
+`angle-delta` are bit-identical no-ops.
+
 **Rejected: seeding motion search from the TPL MV field.** Motion estimation is
 5.6 % of the critical (main) thread, and `cm->tpl_mvs_rows` already holds a
 motion field computed in parallel by the TPL pass. Seeding the single-reference

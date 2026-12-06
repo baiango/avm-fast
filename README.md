@@ -389,6 +389,23 @@ runs at QP 210; 111 invocations at QP 150/190, 0 RD improvements), TIP weighted
 search (~1 %), and LR frame-filter class search (starting at 1 class was 10 %
 *slower* - a different filter triggers recodes).
 
+**Default: explicit warp-model search disabled** (`enable_warp_delta = 0`).
+Found by the full CLI-flag sweep as the only flag that was both fast and free at
+30 dB:
+
+| measurement | result |
+|---|---|
+| CPU (median of 3 pairs, QP 235) | 41.8 -> 35.4 s, **15.2 % less** |
+| BD-rate, QP 235/245/255 on three 720p clips | **+0.177 %** median, +1.043 % worst |
+| per clip | p720_a +1.043 %, p720_b -1.599 %, p720_c +0.177 % |
+
+`--enable-warp-delta=1` restores the old stream. The same sweep rejected 30+
+other switches, including `--enable-warp-causal=0` (passes alone at -3.7 % CPU,
+but the pair with warp-delta costs +0.604 %), `--enable-wiener-nonsep=0` (-13 %
+CPU, +0.594 % median / +2.599 % worst), `--enable-low-complexity-decode=1`
+(+1.569 %), `--enable-intrabc=0` (+9.16 %), `--enable-deblocking=0` (slower and
+more rate), and around twenty switches that are bit-identical no-ops.
+
 **Rejected as a default: intraBC local-range only** (`--enable-intrabc-ext=2`).
 Free on natural video at 30 dB (-0.051 / 0.000 / 0.000 %) for ~2.7 % CPU, but it
 costs **+3.9 %** on tiled/screen content where intraBC is load-bearing, and it

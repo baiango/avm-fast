@@ -595,6 +595,10 @@ static struct av2_extracfg default_extra_cfg = {
   // -0.045% median BD-rate (worst +0.082%) at QP 190/210/230 on three clips.
   // --enable-cdef-on-skip-txfm=1 restores it.
   .enable_cdef_on_skip_txfm = 0,
+  // Explicit warp-model search: 15.2% less CPU (median of 3 pairs) for
+  // +0.177% median BD-rate (worst +1.043%) at 30 dB, QP 235/245/255 on three
+  // clips. --enable-warp-delta=1 restores it.
+  .enable_warp_delta = 0,
 };
 
 static struct av2_extracfg default_extra_cfg_rt = {

@@ -63,3 +63,24 @@ serial, single-tile configuration.
 that produces the reference streams quoted in the README (`d997b948...`,
 `a727ae57...`), and the RD tables use `--end-usage=q --qp={27,32,37}` on top of
 it.
+
+## Adversarial / synthetic clips
+
+`~/work/avm-testclips/` holds probes generated to see whether synthetic content
+makes small tool changes show larger rate differences. Measured sensitivity at
+QP 210 (default vs re-enabling CWP+BAWP+OPFL-refine+refineMV+tx-type-set):
+
+| clip | rate | default vs restored tools | note |
+|---|---|---|---|
+| `adv_crop.y4m` | 197 kbps | +1.12 % (+0.09 dB) | 1:1 crop of 4K detail; closest to real texture |
+| `adv_grain2.y4m` | 54 kbps | +1.11 % (+0.01 dB) | strong temporal grain |
+| `adv_screen.y4m` | 18 kbps | +0.33 % (+1.11 dB) | scrolling hard-edged bars; big quality gap, tiny rate |
+| `adv_mandel.y4m` | 1146 kbps | +0.26 % (+0.14 dB) | fractal zoom |
+| `adv_check2.y4m` | 20 kbps | TCQ-off +6.38 % | only real canary found, but at 20 kbps |
+
+Conclusion: the tool defaults cost ~1 % on everything, so synthetic clips do not
+expose a hidden regression; content that is trivially predictable (checker,
+screen, 18-20 kbps) exaggerates relative deltas without being representative,
+and incompressible content (uniform noise, 10 Mbps at 12.8 dB) makes tools
+irrelevant. Use `adv_crop` as an extra gate clip for texture, and do not expect
+synthetic content to replace the real corpus.

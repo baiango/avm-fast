@@ -406,6 +406,23 @@ CPU, +0.594 % median / +2.599 % worst), `--enable-low-complexity-decode=1`
 (+1.569 %), `--enable-intrabc=0` (+9.16 %), `--enable-deblocking=0` (slower and
 more rate), and around twenty switches that are bit-identical no-ops.
 
+**Default: SMS vertical pruning at 720p + selective ref pruning at speed 6**
+(`2d5d60a934`, from the speed-feature sweep). Incremental cost +0.110 % median
+BD-rate (worst +0.373 %) for 1.033x CPU at the higher band.
+
+With every default in place the **cumulative** cost against pristine AVM,
+measured at 30 dB (QP 235/245/255 on three 720p clips), is now:
+
+| clip | BD-rate vs pristine |
+|---|---|
+| p720_a | +0.394 % |
+| p720_b | -0.109 % |
+| p720_c | -0.721 % |
+| **median** | **-0.109 %**, worst +0.394 % |
+
+i.e. six disabled tools and one disabled search feature later, the branch is
+rate-neutral against unmodified AVM at a delivery-quality operating point.
+
 **Rejected as a default: intraBC local-range only** (`--enable-intrabc-ext=2`).
 Free on natural video at 30 dB (-0.051 / 0.000 / 0.000 %) for ~2.7 % CPU, but it
 costs **+3.9 %** on tiled/screen content where intraBC is load-bearing, and it

@@ -367,6 +367,34 @@ patterns are slower than the stock `NSTEP` + bsize-dependent `DIAMOND` for
 this preset is already at its efficient point; the disabled tools were the cheap
 ones, and the expensive ones are carrying the encode.
 
+**Where the time actually goes at 30 dB (the correction that reframes everything).**
+Almost all inter blocks are skip at that quality (8-byte payloads), so the encode
+is dominated by keyframes:
+
+```
+p720_b/c (16 frames, QP 210): one keyframe = 16.9 s of the ~37 s encode
+  inside that keyframe: diamond_search_sad 10.9 %, DV validity checks 16.3 %,
+  get_vq_mvd_cost 2.9 %  ->  ~30 % of keyframe time is intraBC DV search
+```
+
+This is why `--enable-cdef-on-skip-txfm=0` was worth 13.7 % (it removed
+per-filter-block work that was almost entirely dead at this quality) and why the
+remaining candidates do little: at 30 dB the search work is concentrated in
+keyframe intraBC. A full audit of work spent on skip / zero-residual / lossless
+blocks found everything else already short-circuited (`encodemb.c:1263`,
+`tokenize.c:298`, `pickcdef.c:478`, `rdopt.c:10091`, `tx_search.c` skip gate,
+`encodetxb.c:3537`), and the four candidates that still spend known-dead work
+measured <2 %: skip_mode tx search (~1 %), winner-mode TX re-evaluation (never
+runs at QP 210; 111 invocations at QP 150/190, 0 RD improvements), TIP weighted
+search (~1 %), and LR frame-filter class search (starting at 1 class was 10 %
+*slower* - a different filter triggers recodes).
+
+**Rejected as a default: intraBC local-range only** (`--enable-intrabc-ext=2`).
+Free on natural video at 30 dB (-0.051 / 0.000 / 0.000 %) for ~2.7 % CPU, but it
+costs **+3.9 %** on tiled/screen content where intraBC is load-bearing, and it
+loses the entire 3.8 % that the extended search range provides there. Available
+as a flag, not a default.
+
 **Checked: no other missed fast paths behind `assert`.** The 20x20 convolve
 bug was found because a compiled-out `assert(w % 8 == 0)` documented a SIMD
 requirement that the caller silently violated. A build with assertions live

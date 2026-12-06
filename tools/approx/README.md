@@ -84,3 +84,27 @@ screen, 18-20 kbps) exaggerates relative deltas without being representative,
 and incompressible content (uniform noise, 10 Mbps at 12.8 dB) makes tools
 irrelevant. Use `adv_crop` as an extra gate clip for texture, and do not expect
 synthetic content to replace the real corpus.
+
+## Operating point: 30 dB, and what it changes
+
+Every gate in this repo used QP 190/210/230, which on 720p real content is
+**35-41 dB** - well above a delivery point. Calibration on `p720_*` and the
+probes (all-intra, `--limit=8`):
+
+| clip | QP | PSNR |
+|---|---|---|
+| p720 photo/video | 190 | 38-41 dB |
+| p720 photo/video | 235 | ~31 dB |
+| `tex_p320` (tiled texture) | 235 | 30.9 dB |
+| `tex_p320` | 250 | 29.3 dB |
+
+Use **QP 235/245/255** to bracket 30 dB on 720p, and report PSNR in every table
+so the band is visible rather than assumed. Tool values shrink sharply at 30 dB:
+intraBC is worth **+3.9 %** rate on `tex_p320` at 30.9 dB (46.7 -> 48.5 kbps with
+`--enable-intrabc=0`), against 49 % at 33.7 dB; the CWP/BAWP/OPFL/refineMV
+defaults cost ~1 % at 30 dB on real content.
+
+`tex_p320.y4m` is therefore the canary for the intraBC path (DV validity, IBC
+range/search): a change that breaks it shows ~4 % there and ~0 % on smooth
+content. Its value is specifically the *extended* search range - local-only
+loses the full 3.8 %.

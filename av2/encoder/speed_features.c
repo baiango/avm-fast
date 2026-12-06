@@ -690,6 +690,19 @@ static void set_good_speed_features_framesize_independent(
   if (speed >= 6) {
     sf->part_sf.prune_inter_modes_by_none_part = 1;
 
+    // Extend the unified SMS vertical-partition pre-screener to 720p (it was
+    // gated to 1080p) and prune the reference search one level more
+    // aggressively. Measured on three 720p clips at QP 190/210/230:
+    // +0.11 % BD-rate median / +0.37 % worst, 3.3 % less CPU (median of three
+    // interleaved pairs, QP 210, --limit=16). The env flags restore the old
+    // defaults.
+    if (AVMMIN(cm->width, cm->height) >= 720 &&
+        getenv("AV2_SF_SMSVERT_OFF") == NULL) {
+      sf->part_sf.sms_unified_prune_vert = 1;
+    }
+    sf->inter_sf.selective_ref_frame =
+        getenv("AV2_SF_SELREF_OFF") != NULL ? 2 : 3;
+
     sf->hl_sf.disable_unequal_scale_refs = true;
 
     sf->gm_sf.downsample_level = 2;

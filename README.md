@@ -106,19 +106,18 @@ Intra mode RD turned out to be a dead end on this clip: the model-RD loop is 2 %
 of the encode and the whole intra search ~6 % (see the saturation section), so
 the lever is the serial loop-filter searches, not intra.
 
-**Measured wins so far.** Headline, measured on one build against unmodified
-AVM: 720p, QP 210, 16 frames, interleaved pairs, three clips for the rate side.
+**Measured wins so far.** Headline at a delivery operating point: 720p video
+(`p720_b`), **QP 235 = 30 dB**, 16 frames, three interleaved pairs.
 
-| | wall | CPU |
-|---|---|---|
-| unmodified AVM | 47.9 s | 38.0 s |
-| this branch | **15.3 s** | **19.0 s** |
-| | **3.12x** | **2.00x less** |
+| | wall | CPU | cores |
+|---|---|---|---|
+| unmodified AVM | 123.3 s | 116.7 s | 0.95 |
+| this branch | **18.6 s** | **32.0 s** | **1.72** |
+| | **6.64x** | **3.65x less** | |
 
-BD-rate against pristine at QP 190/210/230 on the three 720p clips:
-**+1.74 % / +1.19 % / +0.87 %** - median **+1.19 %**, worst +1.74 %, no sign
-flips. At 1080p the same build measured 4.11x wall (more cores available) at QP
-210 on one clip.
+And it is rate-neutral at that point: **BD-rate -0.109 % median, worst +0.394 %**
+against pristine AVM (QP 235/245/255 on three 720p clips, per clip +0.394 /
+-0.109 / -0.721 %).
 
 Where the speed comes from, each measured separately:
 

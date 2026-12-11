@@ -59,6 +59,12 @@
 #define NCOUNT_INTRA_THRESH 8192
 #define NCOUNT_INTRA_FACTOR 3
 
+// First pass inter prediction relies on last and golden frames as reference
+// frames. In the AV2 reference framework, proxies 0 and 2 map to dedicated
+// ref_frame_map slots 0 and 2 during first pass.
+#define LAST_FRAME_PROXY 0
+#define GOLDEN_FRAME_PROXY 2  // Any distinct proxy index < INTER_REFS_PER_FRAME
+
 static AVM_INLINE void output_stats(FIRSTPASS_STATS *stats,
                                     struct avm_codec_pkt_list *pktlist) {
   struct avm_codec_cx_pkt pkt;
@@ -96,9 +102,11 @@ void av2_twopass_zero_stats(FIRSTPASS_STATS *section) {
   section->frame_avg_wavelet_energy = 0.0;
   section->coded_error = 0.0;
   section->sr_coded_error = 0.0;
+  section->tr_coded_error = 0.0;
   section->pcnt_inter = 0.0;
   section->pcnt_motion = 0.0;
   section->pcnt_second_ref = 0.0;
+  section->pcnt_third_ref = 0.0;
   section->pcnt_neutral = 0.0;
   section->intra_skip_pct = 0.0;
   section->inactive_zone_rows = 0.0;
@@ -111,6 +119,7 @@ void av2_twopass_zero_stats(FIRSTPASS_STATS *section) {
   section->MVcv = 0.0;
   section->mv_in_out_count = 0.0;
   section->new_mv_count = 0.0;
+  section->raw_error_stdev = 0.0;
   section->count = 0.0;
   section->duration = 1.0;
 }
@@ -123,9 +132,11 @@ void av2_accumulate_stats(FIRSTPASS_STATS *section,
   section->frame_avg_wavelet_energy += frame->frame_avg_wavelet_energy;
   section->coded_error += frame->coded_error;
   section->sr_coded_error += frame->sr_coded_error;
+  section->tr_coded_error += frame->tr_coded_error;
   section->pcnt_inter += frame->pcnt_inter;
   section->pcnt_motion += frame->pcnt_motion;
   section->pcnt_second_ref += frame->pcnt_second_ref;
+  section->pcnt_third_ref += frame->pcnt_third_ref;
   section->pcnt_neutral += frame->pcnt_neutral;
   section->intra_skip_pct += frame->intra_skip_pct;
   section->inactive_zone_rows += frame->inactive_zone_rows;
@@ -138,6 +149,7 @@ void av2_accumulate_stats(FIRSTPASS_STATS *section,
   section->MVcv += frame->MVcv;
   section->mv_in_out_count += frame->mv_in_out_count;
   section->new_mv_count += frame->new_mv_count;
+  section->raw_error_stdev += frame->raw_error_stdev;
   section->count += frame->count;
   section->duration += frame->duration;
 }
@@ -424,7 +436,8 @@ static AVM_INLINE int firstpass_haar_8x8_lv0_ac(const tran_low_t low[8][4],
   return sum;
 }
 
-static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride) {
+static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride,
+                                       int bd_shift) {
   int total = 0;
   for (int band = 0; band < 2; ++band) {
     tran_low_t low_l[8][4], high_l[8][4], low_r[8][4], high_r[8][4];
@@ -433,8 +446,8 @@ static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride) {
       firstpass_haar_row_lv0(row, low_l[r], high_l[r]);
       firstpass_haar_row_lv0(row + 8, low_r[r], high_r[r]);
     }
-    total += firstpass_haar_8x8_lv0_ac(low_l, high_l);
-    total += firstpass_haar_8x8_lv0_ac(low_r, high_r);
+    total += firstpass_haar_8x8_lv0_ac(low_l, high_l) >> bd_shift;
+    total += firstpass_haar_8x8_lv0_ac(low_r, high_r) >> bd_shift;
   }
   return total;
 }
@@ -449,7 +462,8 @@ static AVM_INLINE int firstpass_wavelet_mb_energy(const AV2_COMP *cpi,
   const uint16_t *buf = src->y_buffer +
                         (size_t)mb_row * FP_MIB_SIZE * MI_SIZE * src->y_stride +
                         (size_t)mb_col * FP_MIB_SIZE * MI_SIZE;
-  return firstpass_haar_ac_sad_16x16(buf, src->y_stride);
+  const int bd_shift = cpi->common.seq_params.bit_depth - AVM_BITS_8;
+  return firstpass_haar_ac_sad_16x16(buf, src->y_stride, bd_shift);
 }
 
 static void firstpass_wavelet_compute_strip(AV2_COMP *cpi, int strip) {
@@ -580,7 +594,8 @@ static int firstpass_intra_prediction(
 
   if (this_intra_error < UL_INTRA_THRESH) {
     ++stats->intra_skip_count;
-  } else if ((mb_col > 0) && (stats->image_data_start_row == INVALID_ROW)) {
+  } else if (xd->left_available &&
+             (stats->image_data_start_row == INVALID_ROW)) {
     stats->image_data_start_row = mb_row;
   }
 
@@ -633,6 +648,7 @@ static int firstpass_intra_prediction(
 
   const int stride = x->plane[0].src.stride;
   uint16_t *buf = x->plane[0].src.buf;
+  const int bd_shift = seq_params->bit_depth - AVM_BITS_8;
   int wavelet_energy;
   if (cpi->firstpass_data.wavelet_mt_enabled) {
     FirstPassData *const fd = &cpi->firstpass_data;
@@ -646,10 +662,10 @@ static int firstpass_intra_prediction(
     } else {
       // Another lane already claimed this strip; compute the value for this
       // macroblock locally instead of waiting for it.
-      wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride);
+      wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride, bd_shift);
     }
   } else {
-    wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride);
+    wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride, bd_shift);
   }
   stats->frame_avg_wavelet_energy += wavelet_energy;
 
@@ -917,13 +933,7 @@ static int firstpass_inter_prediction(
     // best of the motion predicted score and the intra coded error
     // (just as will be done for) accumulation of "coded_error" for
     // the last frame.
-    if ((current_frame->frame_number > 1) && golden_frame != NULL) {
-      stats->sr_coded_error += AVMMIN(gf_motion_error, this_intra_error);
-    } else {
-      // TODO(chengchen): I believe logically this should also be changed to
-      // stats->sr_coded_error += AVMMIN(gf_motion_error, this_intra_error).
-      stats->sr_coded_error += motion_error;
-    }
+    stats->sr_coded_error += AVMMIN(gf_motion_error, this_intra_error);
 
     // Motion search in 3rd reference frame.
     int alt_motion_error = motion_error;
@@ -943,13 +953,7 @@ static int firstpass_inter_prediction(
     // best of the motion predicted score and the intra coded error
     // (just as will be done for) accumulation of "coded_error" for
     // the last frame.
-    if (alt_ref_frame != NULL) {
-      stats->tr_coded_error += AVMMIN(alt_motion_error, this_intra_error);
-    } else {
-      // TODO(chengchen): I believe logically this should also be changed to
-      // stats->tr_coded_error += AVMMIN(alt_motion_error, this_intra_error).
-      stats->tr_coded_error += motion_error;
-    }
+    stats->tr_coded_error += AVMMIN(alt_motion_error, this_intra_error);
 
     // Reset to last frame as reference buffer.
     xd->plane[0].pre[0].buf = last_frame->y_buffer + recon_yoffset;
@@ -986,7 +990,7 @@ static int firstpass_inter_prediction(
     xd->mi[0]->mode = NEWMV;
     xd->mi[0]->mv[0].as_mv = best_mv;
     xd->mi[0]->tx_size = TX_4X4;
-    xd->mi[0]->ref_frame[0] = get_closest_pastcur_ref_or_ref0(cm);
+    xd->mi[0]->ref_frame[0] = LAST_FRAME_PROXY;
     xd->mi[0]->ref_frame[1] = NONE_FRAME;
     xd->mi[0]->cwp_idx = CWP_EQUAL;
     av2_enc_build_inter_predictor(cm, xd, mb_row * mb_scale, mb_col * mb_scale,
@@ -1358,12 +1362,6 @@ static void first_pass_tiles(AV2_COMP *cpi) {
   }
 }
 
-// First pass inter prediction relies on last and golden frames as reference
-// frames. In new reference framework, references with rank 0 and 2 are used
-// as their proxies.
-#define LAST_FRAME_PROXY 0
-#define GOLDEN_FRAME_PROXY 2  // Any proxy index will do
-
 // Coarsen row progress publication: release column 0 promptly (the top-right
 // dependency prompt), then publish at a coarse cadence and at the terminal
 // column. Consumers acquire once for the furthest dependency of each run.
@@ -1682,6 +1680,10 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
 
   av2_init_tile_data(cpi);
 
+  cm->remapped_ref_idx[LAST_FRAME_PROXY] = LAST_FRAME_PROXY;
+  cm->remapped_ref_idx[GOLDEN_FRAME_PROXY] =
+      (cm->seq_params.ref_frames > GOLDEN_FRAME_PROXY) ? GOLDEN_FRAME_PROXY : 0;
+
   const YV12_BUFFER_CONFIG *const last_frame =
       !frame_is_intra_only(cm) ? &cm->ref_frame_map[LAST_FRAME_PROXY]->buf
                                : NULL;
@@ -1691,6 +1693,10 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
   assert(frame_is_intra_only(cm) || (last_frame != NULL));
 
   av2_setup_frame_size(cpi);
+  // av2_setup_frame_size() may call av2_get_ref_frames(); re-pin proxies.
+  cm->remapped_ref_idx[LAST_FRAME_PROXY] = LAST_FRAME_PROXY;
+  cm->remapped_ref_idx[GOLDEN_FRAME_PROXY] =
+      (cm->seq_params.ref_frames > GOLDEN_FRAME_PROXY) ? GOLDEN_FRAME_PROXY : 0;
   avm_clear_system_state();
 
   set_mi_offsets(mi_params, xd, 0, 0, 0, 0);

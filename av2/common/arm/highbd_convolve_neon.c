@@ -1300,6 +1300,11 @@ void av2_highbd_convolve_x_sr_neon(const uint16_t *src, int src_stride,
                                    const InterpFilterParams *filter_params_x,
                                    const int subpel_x_qn,
                                    ConvolveParams *conv_params, int bd) {
+  if (filter_params_x->taps > SUBPEL_TAPS) {
+    av2_highbd_convolve_x_sr_c(src, src_stride, dst, dst_stride, w, h,
+                               filter_params_x, subpel_x_qn, conv_params, bd);
+    return;
+  }
   const int fo_horiz = filter_params_x->taps / 2 - 1;
   const int bits = FILTER_BITS - conv_params->round_0;
   assert(bits >= 0);
@@ -1636,6 +1641,11 @@ void av2_highbd_convolve_y_sr_neon(const uint16_t *src, int src_stride,
                                    uint16_t *dst, int dst_stride, int w, int h,
                                    const InterpFilterParams *filter_params_y,
                                    const int subpel_y_qn, int bd) {
+  if (filter_params_y->taps > SUBPEL_TAPS) {
+    av2_highbd_convolve_y_sr_c(src, src_stride, dst, dst_stride, w, h,
+                               filter_params_y, subpel_y_qn, bd);
+    return;
+  }
   const int fo_vert = filter_params_y->taps / 2 - 1;
   const int16_t *y_filter_ptr = av2_get_interp_filter_subpel_kernel(
       filter_params_y, subpel_y_qn & SUBPEL_MASK);
@@ -3652,6 +3662,13 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
                                     const int subpel_x_qn,
                                     const int subpel_y_qn,
                                     ConvolveParams *conv_params, int bd) {
+  if (filter_params_x->taps > SUBPEL_TAPS ||
+      filter_params_y->taps > SUBPEL_TAPS) {
+    av2_highbd_convolve_2d_sr_c(src, src_stride, dst, dst_stride, w, h,
+                                filter_params_x, filter_params_y, subpel_x_qn,
+                                subpel_y_qn, conv_params, bd);
+    return;
+  }
   if (w < 4 || h < 4 || (w % 4) != 0 || (h % 4) != 0) {
     av2_highbd_convolve_2d_sr_c(src, src_stride, dst, dst_stride, w, h,
                                 filter_params_x, filter_params_y, subpel_x_qn,

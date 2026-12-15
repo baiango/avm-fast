@@ -38,11 +38,6 @@
 
 namespace {
 
-// TODO(any): Remove following INTERP_FILTERS_ALL define, so that 12-tap filter
-// is tested once 12-tap filter SIMD is done.
-#undef INTERP_FILTERS_ALL
-#define INTERP_FILTERS_ALL 4
-
 // All single reference convolve tests are parameterized on block size,
 // bit-depth, and function to test.
 //
@@ -196,7 +191,7 @@ class AV2ConvolveTest : public ::testing::TestWithParam<TestParam<T>> {
   // the pointer is safe to use with an 8-tap filter. The stride can range
   // from width to (width + kPadding). Also note that the pointer is to the
   // same memory location.
-  static constexpr int kInputPadding = 8;
+  static constexpr int kInputPadding = 12;
 
   // Get a pointer to a buffer with stride == width. Note that we must have
   // the test param passed in explicitly -- the gtest framework does not
@@ -357,16 +352,34 @@ typedef void (*highbd_convolve_x_func)(
 class AV2ConvolveXHighbdTest : public AV2ConvolveTest<highbd_convolve_x_func> {
  public:
   void RunTest() {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const bool is_tf_pred_block_size =
+        (width == 16 && height == 16) ||
+        (width == 8 && (height == 8 || height == 16));
     for (int sub_x = 0; sub_x < 16; ++sub_x) {
       for (int filter = EIGHTTAP_REGULAR; filter < INTERP_FILTERS_ALL;
            ++filter) {
+        // Test MULTITAP_SHARP2 only for 16x16, 8x8 and 8x16 blocks.
+        if (!is_tf_pred_block_size && filter == MULTITAP_SHARP2) continue;
         InterpFilter f = static_cast<InterpFilter>(filter);
         TestConvolve(sub_x, f);
       }
     }
   }
 
-  void SpeedTest() { TestConvolveSpeed(EIGHTTAP_REGULAR, 8, 20000); }
+  void SpeedTest() {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const bool is_tf_pred_block_size =
+        (width == 16 && height == 16) ||
+        (width == 8 && (height == 8 || height == 16));
+    for (int filter = EIGHTTAP_REGULAR; filter < INTERP_FILTERS_ALL; ++filter) {
+      // Test MULTITAP_SHARP2 only for 16x16, 8x8 and 8x16 blocks.
+      if (!is_tf_pred_block_size && filter == MULTITAP_SHARP2) continue;
+      TestConvolveSpeed(static_cast<InterpFilter>(filter), 8, 20000);
+    }
+  }
 
  private:
   void TestConvolve(const int sub_x, const InterpFilter filter) {
@@ -466,16 +479,34 @@ typedef void (*highbd_convolve_y_func)(
 class AV2ConvolveYHighbdTest : public AV2ConvolveTest<highbd_convolve_y_func> {
  public:
   void RunTest() {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const bool is_tf_pred_block_size =
+        (width == 16 && height == 16) ||
+        (width == 8 && (height == 8 || height == 16));
     for (int sub_y = 0; sub_y < 16; ++sub_y) {
       for (int filter = EIGHTTAP_REGULAR; filter < INTERP_FILTERS_ALL;
            ++filter) {
+        // Test MULTITAP_SHARP2 only for 16x16, 8x8 and 8x16 blocks.
+        if (!is_tf_pred_block_size && filter == MULTITAP_SHARP2) continue;
         InterpFilter f = static_cast<InterpFilter>(filter);
         TestConvolve(sub_y, f);
       }
     }
   }
 
-  void SpeedTest() { TestConvolveSpeed(EIGHTTAP_REGULAR, 8, 20000); }
+  void SpeedTest() {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const bool is_tf_pred_block_size =
+        (width == 16 && height == 16) ||
+        (width == 8 && (height == 8 || height == 16));
+    for (int filter = EIGHTTAP_REGULAR; filter < INTERP_FILTERS_ALL; ++filter) {
+      // Test MULTITAP_SHARP2 only for 16x16, 8x8 and 8x16 blocks.
+      if (!is_tf_pred_block_size && filter == MULTITAP_SHARP2) continue;
+      TestConvolveSpeed(static_cast<InterpFilter>(filter), 8, 20000);
+    }
+  }
 
  private:
   void TestConvolve(const int sub_y, const InterpFilter filter) {
@@ -605,10 +636,19 @@ class AV2Convolve2DHighbdTest
     : public AV2ConvolveTest<highbd_convolve_2d_func> {
  public:
   void RunTest() {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const bool is_tf_pred_block_size =
+        (width == 16 && height == 16) ||
+        (width == 8 && (height == 8 || height == 16));
     for (int sub_x = 0; sub_x < 16; ++sub_x) {
       for (int sub_y = 0; sub_y < 16; ++sub_y) {
-        for (int h_f = EIGHTTAP_REGULAR; h_f <= BILINEAR; ++h_f) {
-          for (int v_f = EIGHTTAP_REGULAR; v_f <= BILINEAR; ++v_f) {
+        for (int h_f = EIGHTTAP_REGULAR; h_f < INTERP_FILTERS_ALL; ++h_f) {
+          for (int v_f = EIGHTTAP_REGULAR; v_f < INTERP_FILTERS_ALL; ++v_f) {
+            // Test MULTITAP_SHARP2 only for 16x16, 8x8 and 8x16 blocks.
+            if ((h_f == MULTITAP_SHARP2 || v_f == MULTITAP_SHARP2) &&
+                (h_f != v_f || !is_tf_pred_block_size))
+              continue;
             TestConvolve(static_cast<InterpFilter>(h_f),
                          static_cast<InterpFilter>(v_f), sub_x, sub_y);
           }
@@ -618,8 +658,17 @@ class AV2Convolve2DHighbdTest
   }
 
   void SpeedTest() {
-    for (int h_f = EIGHTTAP_REGULAR; h_f <= BILINEAR; ++h_f) {
-      for (int v_f = EIGHTTAP_REGULAR; v_f <= BILINEAR; ++v_f) {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const bool is_tf_pred_block_size =
+        (width == 16 && height == 16) ||
+        (width == 8 && (height == 8 || height == 16));
+    for (int h_f = EIGHTTAP_REGULAR; h_f < INTERP_FILTERS_ALL; ++h_f) {
+      for (int v_f = EIGHTTAP_REGULAR; v_f < INTERP_FILTERS_ALL; ++v_f) {
+        // Test MULTITAP_SHARP2 only for 16x16, 8x8 and 8x16 blocks.
+        if ((h_f == MULTITAP_SHARP2 || v_f == MULTITAP_SHARP2) &&
+            (h_f != v_f || !is_tf_pred_block_size))
+          continue;
         TestConvolveSpeed(static_cast<InterpFilter>(h_f),
                           static_cast<InterpFilter>(v_f), 50000, 8, 8);
       }
@@ -833,7 +882,7 @@ class AV2ConvolveXHighbdCompoundTest
   void RunTest() {
     auto compound_params = GetCompoundParams();
     for (int sub_pix = 0; sub_pix < 16; ++sub_pix) {
-      for (int f = EIGHTTAP_REGULAR; f < INTERP_FILTERS_ALL; ++f) {
+      for (int f = EIGHTTAP_REGULAR; f <= BILINEAR; ++f) {
         for (const auto &c : compound_params) {
           TestConvolve(sub_pix, static_cast<InterpFilter>(f), c);
         }
@@ -1096,8 +1145,8 @@ class AV2Convolve2DHighbdCompoundTestLarge
  public:
   void RunTest() {
     auto compound_params = GetCompoundParams();
-    for (int h_f = EIGHTTAP_REGULAR; h_f < INTERP_FILTERS_ALL; ++h_f) {
-      for (int v_f = EIGHTTAP_REGULAR; v_f < INTERP_FILTERS_ALL; ++v_f) {
+    for (int h_f = EIGHTTAP_REGULAR; h_f <= BILINEAR; ++h_f) {
+      for (int v_f = EIGHTTAP_REGULAR; v_f <= BILINEAR; ++v_f) {
         for (int sub_x = 0; sub_x < 16; ++sub_x) {
           for (int sub_y = 0; sub_y < 16; ++sub_y) {
             for (const auto &compound : compound_params) {
@@ -1112,8 +1161,8 @@ class AV2Convolve2DHighbdCompoundTestLarge
   }
   void SpeedTest() {
     auto compound_params = GetCompoundParams();
-    for (int h_f = EIGHTTAP_REGULAR; h_f < INTERP_FILTERS_ALL; ++h_f) {
-      for (int v_f = EIGHTTAP_REGULAR; v_f < INTERP_FILTERS_ALL; ++v_f) {
+    for (int h_f = EIGHTTAP_REGULAR; h_f <= BILINEAR; ++h_f) {
+      for (int v_f = EIGHTTAP_REGULAR; v_f <= BILINEAR; ++v_f) {
         if (h_f != v_f) continue;
         ConvolveSpeed(static_cast<InterpFilter>(h_f),
                       static_cast<InterpFilter>(v_f), 10, 10,

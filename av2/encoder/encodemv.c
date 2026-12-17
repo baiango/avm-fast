@@ -65,6 +65,14 @@ static void write_truncated_unary(avm_writer *w, nmv_context *mvctx,
   (void)is_low_class;
   (void)num_of_ctx;
 
+  if (max_coded_value == 3) {
+    static const uint8_t literal_value[4] = { 0, 0, 2, 3 };
+    static const uint8_t literal_bits[4] = { 0, 1, 2, 2 };
+    avm_write_symbol(w, coded_value != 0, mvctx->shell_offset_class2_cdf, 2);
+    const int bits = literal_bits[coded_value];
+    if (bits) avm_write_literal(w, literal_value[coded_value], bits);
+    return;
+  }
   int max_idx_bits = max_coded_value;
   for (int bit_idx = 0; bit_idx < max_idx_bits; ++bit_idx) {
     avm_cdf_prob *cdf = mvctx->shell_offset_class2_cdf;

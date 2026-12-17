@@ -239,6 +239,7 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
                                                  int block_size) {
   const int x_end = pic_width - block_size + 1;
   const int y_end = pic_height - block_size + 1;
+  if (x_end <= 0 || y_end <= 0) return;
 
   const int8_t *src_is_added = pic_is_same;
   const uint32_t *src_hash[2] = { pic_hash[0], pic_hash[1] };
@@ -248,22 +249,50 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   add_value <<= kSrcBits;
   const int crc_mask = (1 << kSrcBits) - 1;
 
-  for (int x_pos = 0; x_pos < x_end; x_pos++) {
+  // The map is filled column-major (x outer, y inner) while the hash planes
+  // are stored row-major. Read 32 adjacent columns at a time into a
+  // transposed scratch strip so each row is fetched from one cache line
+  // instead of striding across the picture once per x, then emit the columns
+  // in the original x-major order so bucket insertion order is unchanged.
+  const int strip_cols = 32;
+  const size_t strip_elems = (size_t)strip_cols * (size_t)y_end;
+  uint32_t *strip_hash0 =
+      (uint32_t *)avm_malloc(strip_elems * 2 * sizeof(uint32_t) +
+                             strip_elems * sizeof(uint8_t));
+  uint32_t *strip_hash1 = strip_hash0 + strip_elems;
+  uint8_t *strip_same = (uint8_t *)(strip_hash1 + strip_elems);
+
+  for (int x0 = 0; x0 < x_end; x0 += strip_cols) {
+    const int sw = x_end - x0 < strip_cols ? x_end - x0 : strip_cols;
     for (int y_pos = 0; y_pos < y_end; y_pos++) {
-      const int pos = y_pos * pic_width + x_pos;
-      // valid data
-      if (src_is_added[pos]) {
-        block_hash curr_block_hash;
-        curr_block_hash.x = x_pos;
-        curr_block_hash.y = y_pos;
+      const int row = y_pos * pic_width + x0;
+      for (int dx = 0; dx < sw; dx++) {
+        const size_t dst = (size_t)dx * y_end + y_pos;
+        strip_hash0[dst] = src_hash[0][row + dx];
+        strip_hash1[dst] = src_hash[1][row + dx];
+        strip_same[dst] = (uint8_t)src_is_added[row + dx];
+      }
+    }
+    for (int dx = 0; dx < sw; dx++) {
+      const int x_pos = x0 + dx;
+      const uint32_t *hash0 = strip_hash0 + (size_t)dx * y_end;
+      const uint32_t *hash1 = strip_hash1 + (size_t)dx * y_end;
+      const uint8_t *is_added = strip_same + (size_t)dx * y_end;
+      for (int y_pos = 0; y_pos < y_end; y_pos++) {
+        if (is_added[y_pos]) {
+          block_hash curr_block_hash;
+          curr_block_hash.x = (int16_t)x_pos;
+          curr_block_hash.y = (int16_t)y_pos;
 
-        const uint32_t hash_value1 = (src_hash[0][pos] & crc_mask) + add_value;
-        curr_block_hash.hash_value2 = src_hash[1][pos];
+          const uint32_t hash_value1 = (hash0[y_pos] & crc_mask) + add_value;
+          curr_block_hash.hash_value2 = hash1[y_pos];
 
-        hash_table_add_to_table(p_hash_table, hash_value1, &curr_block_hash);
+          hash_table_add_to_table(p_hash_table, hash_value1, &curr_block_hash);
+        }
       }
     }
   }
+  avm_free(strip_hash0);
 }
 
 int av2_hash_is_horizontal_perfect(const YV12_BUFFER_CONFIG *picture,

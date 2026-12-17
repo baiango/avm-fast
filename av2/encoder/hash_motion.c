@@ -22,6 +22,24 @@
 #define kBlockSizeBits 3
 #define kMaxAddr (1 << (kSrcBits + kBlockSizeBits))
 
+// Private backing store for hash_table::p_lookup_table. The public header
+// keeps the field as an opaque pointer so unrelated translation units do not
+// need to know the table layout.
+typedef struct {
+  Vector **buckets;
+  uint32_t *occupied;
+  uint32_t num_occupied;
+} hash_table_impl;
+
+static INLINE hash_table_impl *hash_table_get_impl(const hash_table *table) {
+  return (hash_table_impl *)(void *)table->p_lookup_table;
+}
+
+static INLINE void hash_table_set_impl(hash_table *table,
+                                       hash_table_impl *impl) {
+  table->p_lookup_table = (Vector **)(void *)impl;
+}
+
 static void get_pixels_in_1D_short_array_by_block_2x2(const uint16_t *y_src,
                                                       int stride,
                                                       uint16_t *p_pixels_in1D) {
@@ -75,64 +93,80 @@ void av2_hash_table_init(IntraBCHashInfo *intrabc_hash_info) {
 }
 
 void av2_hash_table_clear_all(hash_table *p_hash_table) {
-  if (p_hash_table->p_lookup_table == NULL) {
+  hash_table_impl *impl = hash_table_get_impl(p_hash_table);
+  if (impl == NULL) {
     return;
   }
-  for (int i = 0; i < kMaxAddr; i++) {
-    if (p_hash_table->p_lookup_table[i] != NULL) {
-      avm_vector_destroy(p_hash_table->p_lookup_table[i]);
-      avm_free(p_hash_table->p_lookup_table[i]);
-      p_hash_table->p_lookup_table[i] = NULL;
+  for (uint32_t i = 0; i < impl->num_occupied; i++) {
+    const uint32_t hash_value = impl->occupied[i];
+    Vector *bucket = impl->buckets[hash_value];
+    if (bucket != NULL) {
+      avm_vector_destroy(bucket);
+      avm_free(bucket);
+      impl->buckets[hash_value] = NULL;
     }
   }
+  impl->num_occupied = 0;
 }
 
 void av2_hash_table_destroy(hash_table *p_hash_table) {
+  hash_table_impl *impl = hash_table_get_impl(p_hash_table);
+  if (impl == NULL) {
+    return;
+  }
   av2_hash_table_clear_all(p_hash_table);
-  avm_free(p_hash_table->p_lookup_table);
-  p_hash_table->p_lookup_table = NULL;
+  avm_free(impl->buckets);
+  avm_free(impl->occupied);
+  avm_free(impl);
+  hash_table_set_impl(p_hash_table, NULL);
 }
 
 void av2_hash_table_create(hash_table *p_hash_table) {
-  if (p_hash_table->p_lookup_table != NULL) {
+  hash_table_impl *impl = hash_table_get_impl(p_hash_table);
+  if (impl != NULL) {
     av2_hash_table_clear_all(p_hash_table);
     return;
   }
-  p_hash_table->p_lookup_table =
-      (Vector **)avm_malloc(sizeof(p_hash_table->p_lookup_table[0]) * kMaxAddr);
-  memset(p_hash_table->p_lookup_table, 0,
-         sizeof(p_hash_table->p_lookup_table[0]) * kMaxAddr);
+  impl = (hash_table_impl *)avm_malloc(sizeof(*impl));
+  memset(impl, 0, sizeof(*impl));
+  impl->buckets =
+      (Vector **)avm_malloc(sizeof(impl->buckets[0]) * kMaxAddr);
+  memset(impl->buckets, 0, sizeof(impl->buckets[0]) * kMaxAddr);
+  impl->occupied = (uint32_t *)avm_malloc(sizeof(impl->occupied[0]) * kMaxAddr);
+  hash_table_set_impl(p_hash_table, impl);
 }
 
-static void hash_table_add_to_table(hash_table *p_hash_table,
+static void hash_table_add_to_table(hash_table_impl *impl,
                                     uint32_t hash_value,
                                     block_hash *curr_block_hash) {
-  if (p_hash_table->p_lookup_table[hash_value] == NULL) {
-    p_hash_table->p_lookup_table[hash_value] =
-        avm_malloc(sizeof(p_hash_table->p_lookup_table[0][0]));
-    avm_vector_setup(p_hash_table->p_lookup_table[hash_value], 10,
-                     sizeof(curr_block_hash[0]));
-    avm_vector_push_back(p_hash_table->p_lookup_table[hash_value],
-                         curr_block_hash);
+  Vector *bucket = impl->buckets[hash_value];
+  if (bucket == NULL) {
+    assert(impl->num_occupied < kMaxAddr);
+    impl->occupied[impl->num_occupied++] = hash_value;
+    bucket = (Vector *)avm_malloc(sizeof(Vector));
+    impl->buckets[hash_value] = bucket;
+    avm_vector_setup(bucket, 10, sizeof(curr_block_hash[0]));
+    avm_vector_push_back(bucket, curr_block_hash);
   } else {
-    avm_vector_push_back(p_hash_table->p_lookup_table[hash_value],
-                         curr_block_hash);
+    avm_vector_push_back(bucket, curr_block_hash);
   }
 }
 
 int32_t av2_hash_table_count(const hash_table *p_hash_table,
                              uint32_t hash_value) {
-  if (p_hash_table->p_lookup_table[hash_value] == NULL) {
+  const hash_table_impl *impl = hash_table_get_impl(p_hash_table);
+  if (impl == NULL || impl->buckets[hash_value] == NULL) {
     return 0;
   } else {
-    return (int32_t)(p_hash_table->p_lookup_table[hash_value]->size);
+    return (int32_t)(impl->buckets[hash_value]->size);
   }
 }
 
 Iterator av2_hash_get_first_iterator(hash_table *p_hash_table,
                                      uint32_t hash_value) {
+  hash_table_impl *impl = hash_table_get_impl(p_hash_table);
   assert(av2_hash_table_count(p_hash_table, hash_value) > 0);
-  return avm_vector_begin(p_hash_table->p_lookup_table[hash_value]);
+  return avm_vector_begin(impl->buckets[hash_value]);
 }
 
 void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
@@ -237,6 +271,7 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
                                                  int8_t *pic_is_same,
                                                  int pic_width, int pic_height,
                                                  int block_size) {
+  hash_table_impl *const impl = hash_table_get_impl(p_hash_table);
   const int x_end = pic_width - block_size + 1;
   const int y_end = pic_height - block_size + 1;
   if (x_end <= 0 || y_end <= 0) return;
@@ -287,7 +322,7 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
           const uint32_t hash_value1 = (hash0[y_pos] & crc_mask) + add_value;
           curr_block_hash.hash_value2 = hash1[y_pos];
 
-          hash_table_add_to_table(p_hash_table, hash_value1, &curr_block_hash);
+          hash_table_add_to_table(impl, hash_value1, &curr_block_hash);
         }
       }
     }

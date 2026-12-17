@@ -319,22 +319,25 @@ void gdf_copy_guided_frame(AV2_COMMON *cm) {
                                 // 16: AVX2 vector length
   cm->gdf_info.inp_stride = input_stride;
 
-  cm->gdf_info.inp_pad_ptr =
-      (uint16_t *)avm_memalign(32, (top_buf + rec_height + bot_buf + 4) *
-                                       input_stride * sizeof(uint16_t));
-  for (int i = top_buf; i < top_buf + rec_height; i++) {
-    memcpy(
-        cm->gdf_info.inp_pad_ptr + i * input_stride + GDF_TEST_EXTRA_HOR_BORDER,
-        cm->cur_frame->buf.buffers[AVM_PLANE_Y] + (i - top_buf) * rec_stride,
-        sizeof(uint16_t) * rec_width);
-    if (cm->cur_frame->buf.bit_depth > GDF_TEST_INP_PREC) {
-      const unsigned int diff_bit_depth =
-          cm->cur_frame->buf.bit_depth - GDF_TEST_INP_PREC;
-      uint16_t *cur_line = cm->gdf_info.inp_pad_ptr + i * input_stride +
-                           GDF_TEST_EXTRA_HOR_BORDER;
+  uint16_t *const pad_ptr = (uint16_t *)avm_memalign(
+      32, (top_buf + rec_height + bot_buf + 4) * input_stride *
+              sizeof(uint16_t));
+  cm->gdf_info.inp_pad_ptr = pad_ptr;
+  const uint16_t *const rec_ptr =
+      cm->cur_frame->buf.buffers[AVM_PLANE_Y];
+  const int bit_depth = cm->cur_frame->buf.bit_depth;
+  const int diff_bit_depth =
+      bit_depth > GDF_TEST_INP_PREC ? bit_depth - GDF_TEST_INP_PREC : 0;
+  for (int i = 0; i < rec_height; i++) {
+    const uint16_t *const src_row = rec_ptr + i * rec_stride;
+    uint16_t *const dst_row = pad_ptr + (i + top_buf) * input_stride +
+                              GDF_TEST_EXTRA_HOR_BORDER;
+    if (diff_bit_depth > 0) {
       for (int j = 0; j < rec_width; j++) {
-        cur_line[j] >>= diff_bit_depth;
+        dst_row[j] = (uint16_t)(src_row[j] >> diff_bit_depth);
       }
+    } else {
+      memcpy(dst_row, src_row, sizeof(uint16_t) * rec_width);
     }
   }
   cm->gdf_info.inp_ptr = cm->gdf_info.inp_pad_ptr + top_buf * input_stride +

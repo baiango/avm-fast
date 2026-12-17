@@ -1083,10 +1083,12 @@ void avm_highbd_lpf_vertical_generic_neon(
   const int width_neg = AVMMIN(filter, filt_neg);
   const int width_pos = filter;
   if (width_neg < 1 || width_pos < 1) return;
+  if (is_lossless_neg && is_lossless_pos) return;
 
   const int width = AVMMAX(width_neg, width_pos);
   const int q_thresh_clamp = *q_thresh * q_thresh_mults[width - 1];
   const int maxval = hbd_lpf_maxval(bd);
+  const int32x4_t v_max = vdupq_n_s32(maxval);
   const int delta_neg_mult = w_mult[width_neg - 1];
   const int delta_pos_mult = w_mult[width_pos - 1];
 
@@ -1116,6 +1118,17 @@ void avm_highbd_lpf_vertical_generic_neon(
     return;
   }
 
+  int32_t deltas[4];
+  int any_delta = 0;
+  for (int r = 0; r < 4; r++) {
+    uint16_t *base = s + r * pitch;
+    int delta = (3 * (base[0] - base[-1]) - (base[1] - base[-2])) * 4;
+    delta = clamp(delta, -q_thresh_clamp, q_thresh_clamp);
+    deltas[r] = delta;
+    any_delta |= delta;
+  }
+  if (!any_delta) return;
+
   const int use_vec_neg = !is_lossless_neg && width_neg >= 4;
   const int use_vec_pos = !is_lossless_pos && width_pos >= 4;
   int32x4_t v_neg_mul_lo, v_neg_mul_hi, v_pos_mul_lo, v_pos_mul_hi;
@@ -1130,12 +1143,10 @@ void avm_highbd_lpf_vertical_generic_neon(
     v_pos_mul_hi = vld1q_s32(k_hbd_pos_mul[width_pos] + 4);
     v_pos_mask = vld1q_u16(k_hbd_pos_mask[width_pos]);
   }
-  const int32x4_t v_max = vdupq_n_s32(maxval);
 
   for (int r = 0; r < 4; r++) {
     uint16_t *base = s + r * pitch;
-    int delta = (3 * (base[0] - base[-1]) - (base[1] - base[-2])) * 4;
-    delta = clamp(delta, -q_thresh_clamp, q_thresh_clamp);
+    const int delta = deltas[r];
 
     if (!is_lossless_neg) {
       const int delta_neg = delta * delta_neg_mult;

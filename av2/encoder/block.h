@@ -1194,6 +1194,54 @@ typedef struct {
 
 } IntraBCMvCosts;
 
+//! Snapshot of the coefficient CDF groups used by av2_fill_coeff_costs().
+/*! Keeps per-worker source CDF copies so unchanged groups can be skipped when
+ * refreshing the coefficient rate tables. */
+typedef struct {
+  uint8_t valid;
+  uint8_t nplanes;
+  avm_cdf_prob eob_flag_cdf16[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 6)];
+  avm_cdf_prob eob_flag_cdf32[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 5)];
+  avm_cdf_prob eob_flag_cdf64[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 4)];
+  avm_cdf_prob eob_flag_cdf128[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 3)];
+  avm_cdf_prob eob_flag_cdf256[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 3)];
+  avm_cdf_prob eob_flag_cdf512[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 3)];
+  avm_cdf_prob eob_flag_cdf1024[EOB_PLANE_CTXS][CDF_SIZE(EOB_MAX_SYMS - 3)];
+  avm_cdf_prob txb_skip_cdf[TXB_SKIP_PRED_MODE_CTXS][TX_SIZES]
+                           [TXB_SKIP_CONTEXTS][CDF_SIZE(2)];
+  avm_cdf_prob v_txb_skip_cdf[V_TXB_SKIP_CONTEXTS][CDF_SIZE(2)];
+  avm_cdf_prob eob_extra_cdf[CDF_SIZE(2)];
+  avm_cdf_prob dc_sign_cdf[PLANE_TYPES][DC_SIGN_GROUPS][DC_SIGN_CONTEXTS]
+                          [CDF_SIZE(2)];
+  avm_cdf_prob coeff_base_lf_cdf[TX_SIZES][LF_SIG_COEF_CONTEXTS][TCQ_CTXS]
+                                [CDF_SIZE(LF_BASE_SYMBOLS)];
+  avm_cdf_prob coeff_base_lf_eob_cdf[TX_SIZES][SIG_COEF_CONTEXTS_EOB]
+                                    [CDF_SIZE(LF_BASE_SYMBOLS - 1)];
+  avm_cdf_prob coeff_base_cdf[TX_SIZES][SIG_COEF_CONTEXTS][TCQ_CTXS]
+                             [CDF_SIZE(4)];
+  avm_cdf_prob coeff_base_eob_cdf[TX_SIZES][SIG_COEF_CONTEXTS_EOB]
+                                 [CDF_SIZE(3)];
+  avm_cdf_prob coeff_br_lf_cdf[LF_LEVEL_CONTEXTS][CDF_SIZE(BR_CDF_SIZE)];
+  avm_cdf_prob coeff_br_cdf[LEVEL_CONTEXTS][CDF_SIZE(BR_CDF_SIZE)];
+  avm_cdf_prob coeff_base_lf_uv_cdf[LF_SIG_COEF_CONTEXTS_UV]
+                                   [CDF_SIZE(LF_BASE_SYMBOLS)];
+  avm_cdf_prob coeff_base_lf_eob_uv_cdf[SIG_COEF_CONTEXTS_EOB]
+                                       [CDF_SIZE(LF_BASE_SYMBOLS - 1)];
+  avm_cdf_prob coeff_base_uv_cdf[SIG_COEF_CONTEXTS_UV][CDF_SIZE(4)];
+  avm_cdf_prob coeff_base_eob_uv_cdf[SIG_COEF_CONTEXTS_EOB][CDF_SIZE(3)];
+  avm_cdf_prob coeff_br_uv_cdf[LEVEL_CONTEXTS_UV][CDF_SIZE(BR_CDF_SIZE)];
+  avm_cdf_prob idtx_sign_cdf[FSC_TX_SIZE_CONTEXTS][IDTX_SIGN_CONTEXTS]
+                            [CDF_SIZE(2)];
+  avm_cdf_prob coeff_base_cdf_idtx[FSC_TX_SIZE_CONTEXTS][IDTX_SIG_COEF_CONTEXTS]
+                                  [CDF_SIZE(4)];
+  avm_cdf_prob coeff_br_cdf_idtx[FSC_TX_SIZE_CONTEXTS][IDTX_LEVEL_CONTEXTS]
+                                [CDF_SIZE(BR_CDF_SIZE)];
+  avm_cdf_prob coeff_base_bob_cdf[FSC_TX_SIZE_CONTEXTS][SIG_COEF_CONTEXTS_BOB]
+                                 [CDF_SIZE(3)];
+  avm_cdf_prob coeff_base_ph_cdf[COEFF_BASE_PH_CONTEXTS]
+                                [CDF_SIZE(NUM_BASE_LEVELS + 2)];
+} CoeffCostSnapshot;
+
 /*! \brief Holds the costs needed to encode the coefficients
  */
 typedef struct {
@@ -1201,6 +1249,8 @@ typedef struct {
   LV_MAP_COEFF_COST coeff_costs[TX_SIZES][PLANE_TYPES];
   //! Costs for coding the eobs.
   LV_MAP_EOB_COST eob_costs[7][2];
+  //! Source CDF snapshot for skipping unchanged groups in refills.
+  CoeffCostSnapshot cdf_snapshot;
 } CoeffCosts;
 
 /*!\cond */

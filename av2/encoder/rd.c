@@ -850,7 +850,83 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
     { 8, 9, 9, 8 },  // qidx=15
   };
   const int nplanes = AVMMIN(num_planes, PLANE_TYPES);
+  CoeffCostSnapshot *const snap = &coeff_costs->cdf_snapshot;
+  const int force = !snap->valid || snap->nplanes != (uint8_t)nplanes;
+  uint8_t dirty_eob[7];
+  uint8_t dirty_txb_skip[TX_SIZES];
+  uint8_t dirty_base_lf_eob[TX_SIZES];
+  uint8_t dirty_base_eob[TX_SIZES];
+  uint8_t dirty_base_lf[TX_SIZES];
+  uint8_t dirty_base[TX_SIZES];
+  uint8_t dirty_bob[TX_SIZES];
+  uint8_t dirty_dc_sign[PLANE_TYPES];
+  uint8_t dirty_idtx_base[FSC_TX_SIZE_CONTEXTS];
+  uint8_t dirty_idtx_sign[FSC_TX_SIZE_CONTEXTS];
+  uint8_t dirty_idtx_br[FSC_TX_SIZE_CONTEXTS];
+#define CDF_DIRTY(field) \
+  (force || memcmp(fc->field, snap->field, sizeof(fc->field)) != 0)
+  dirty_eob[0] = CDF_DIRTY(eob_flag_cdf16);
+  dirty_eob[1] = CDF_DIRTY(eob_flag_cdf32);
+  dirty_eob[2] = CDF_DIRTY(eob_flag_cdf64);
+  dirty_eob[3] = CDF_DIRTY(eob_flag_cdf128);
+  dirty_eob[4] = CDF_DIRTY(eob_flag_cdf256);
+  dirty_eob[5] = CDF_DIRTY(eob_flag_cdf512);
+  dirty_eob[6] = CDF_DIRTY(eob_flag_cdf1024);
+  const uint8_t dirty_v_txb_skip = CDF_DIRTY(v_txb_skip_cdf);
+  const uint8_t dirty_lf_eob_uv = CDF_DIRTY(coeff_base_lf_eob_uv_cdf);
+  const uint8_t dirty_eob_uv = CDF_DIRTY(coeff_base_eob_uv_cdf);
+  const uint8_t dirty_lf_uv = CDF_DIRTY(coeff_base_lf_uv_cdf);
+  const uint8_t dirty_uv = CDF_DIRTY(coeff_base_uv_cdf);
+  const uint8_t dirty_br_uv = CDF_DIRTY(coeff_br_uv_cdf);
+  const uint8_t dirty_br_lf = CDF_DIRTY(coeff_br_lf_cdf);
+  const uint8_t dirty_br = CDF_DIRTY(coeff_br_cdf);
+  const uint8_t dirty_eob_extra = CDF_DIRTY(eob_extra_cdf);
+  const uint8_t dirty_ph = CDF_DIRTY(coeff_base_ph_cdf);
+  for (int plane = 0; plane < PLANE_TYPES; ++plane) {
+    dirty_dc_sign[plane] = force || memcmp(fc->dc_sign_cdf[plane],
+                                            snap->dc_sign_cdf[plane],
+                                            sizeof(fc->dc_sign_cdf[plane])) != 0;
+  }
+  for (int i = 0; i < TX_SIZES; ++i) {
+    dirty_txb_skip[i] = force ||
+                        memcmp(fc->txb_skip_cdf[0][i], snap->txb_skip_cdf[0][i],
+                               sizeof(fc->txb_skip_cdf[0][i])) != 0 ||
+                        memcmp(fc->txb_skip_cdf[1][i], snap->txb_skip_cdf[1][i],
+                               sizeof(fc->txb_skip_cdf[1][i])) != 0;
+    dirty_base_lf_eob[i] =
+        force ||
+        memcmp(fc->coeff_base_lf_eob_cdf[i], snap->coeff_base_lf_eob_cdf[i],
+               sizeof(fc->coeff_base_lf_eob_cdf[i])) != 0;
+    dirty_base_eob[i] =
+        force || memcmp(fc->coeff_base_eob_cdf[i], snap->coeff_base_eob_cdf[i],
+                        sizeof(fc->coeff_base_eob_cdf[i])) != 0;
+    dirty_base_lf[i] =
+        force || memcmp(fc->coeff_base_lf_cdf[i], snap->coeff_base_lf_cdf[i],
+                        sizeof(fc->coeff_base_lf_cdf[i])) != 0;
+    dirty_base[i] =
+        force || memcmp(fc->coeff_base_cdf[i], snap->coeff_base_cdf[i],
+                        sizeof(fc->coeff_base_cdf[i])) != 0;
+    const int bob_ctx = AVMMIN(i, TX_16X16);
+    dirty_bob[i] = force || memcmp(fc->coeff_base_bob_cdf[bob_ctx],
+                                   snap->coeff_base_bob_cdf[bob_ctx],
+                                   sizeof(fc->coeff_base_bob_cdf[bob_ctx])) !=
+                               0;
+  }
+  for (int ctx = 0; ctx < FSC_TX_SIZE_CONTEXTS; ++ctx) {
+    dirty_idtx_base[ctx] =
+        force || memcmp(fc->coeff_base_cdf_idtx[ctx],
+                        snap->coeff_base_cdf_idtx[ctx],
+                        sizeof(fc->coeff_base_cdf_idtx[ctx])) != 0;
+    dirty_idtx_sign[ctx] =
+        force || memcmp(fc->idtx_sign_cdf[ctx], snap->idtx_sign_cdf[ctx],
+                        sizeof(fc->idtx_sign_cdf[ctx])) != 0;
+    dirty_idtx_br[ctx] =
+        force || memcmp(fc->coeff_br_cdf_idtx[ctx], snap->coeff_br_cdf_idtx[ctx],
+                        sizeof(fc->coeff_br_cdf_idtx[ctx])) != 0;
+  }
+#undef CDF_DIRTY
   for (int eob_multi_size = 0; eob_multi_size < 7; ++eob_multi_size) {
+    if (!dirty_eob[eob_multi_size]) continue;
     for (int plane = 0; plane < nplanes; ++plane) {
       LV_MAP_EOB_COST *pcost = &coeff_costs->eob_costs[eob_multi_size][plane];
       avm_cdf_prob *pcdf;
@@ -899,134 +975,183 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
     for (int plane = 0; plane < nplanes; ++plane) {
       LV_MAP_COEFF_COST *pcost = &coeff_costs->coeff_costs[tx_size][plane];
 
-      for (int ctx = 0; ctx < TXB_SKIP_CONTEXTS; ++ctx) {
-        av2_cost_tokens_from_cdf(pcost->txb_skip_cost[0][ctx],
-                                 fc->txb_skip_cdf[0][tx_size][ctx], 2, NULL);
-        av2_cost_tokens_from_cdf(pcost->txb_skip_cost[1][ctx],
-                                 fc->txb_skip_cdf[1][tx_size][ctx], 2, NULL);
-      }
-
-      for (int ctx = 0; ctx < V_TXB_SKIP_CONTEXTS; ++ctx)
-        av2_cost_tokens_from_cdf(pcost->v_txb_skip_cost[ctx],
-                                 fc->v_txb_skip_cdf[ctx], 2, NULL);
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
-        av2_cost_tokens_from_cdf(pcost->base_lf_eob_cost_uv[ctx],
-                                 fc->coeff_base_lf_eob_uv_cdf[ctx],
-                                 LF_BASE_SYMBOLS - 1, NULL);
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
-        av2_cost_tokens_from_cdf(pcost->base_eob_cost_uv[ctx],
-                                 fc->coeff_base_eob_uv_cdf[ctx], 3, NULL);
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
-        av2_cost_tokens_from_cdf(pcost->base_eob_cost[ctx],
-                                 fc->coeff_base_eob_cdf[tx_size][ctx], 3, NULL);
-
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
-        av2_cost_tokens_from_cdf(pcost->base_lf_eob_cost[ctx],
-                                 fc->coeff_base_lf_eob_cdf[tx_size][ctx],
-                                 LF_BASE_SYMBOLS - 1, NULL);
-      for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
-        for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
-          av2_cost_tokens_from_cdf(pcost->base_lf_cost[ctx][q_i],
-                                   fc->coeff_base_lf_cdf[tx_size][ctx][q_i],
-                                   LF_BASE_SYMBOLS, NULL);
-        }
-      }
-      for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS_UV; ++ctx) {
-        av2_cost_tokens_from_cdf(pcost->base_lf_cost_uv[ctx],
-                                 fc->coeff_base_lf_uv_cdf[ctx], LF_BASE_SYMBOLS,
-                                 NULL);
-      }
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
-        for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
-          av2_cost_tokens_from_cdf(pcost->base_cost[ctx][q_i],
-                                   fc->coeff_base_cdf[tx_size][ctx][q_i], 4,
+      if (dirty_txb_skip[tx_size]) {
+        for (int ctx = 0; ctx < TXB_SKIP_CONTEXTS; ++ctx) {
+          av2_cost_tokens_from_cdf(pcost->txb_skip_cost[0][ctx],
+                                   fc->txb_skip_cdf[0][tx_size][ctx], 2,
+                                   NULL);
+          av2_cost_tokens_from_cdf(pcost->txb_skip_cost[1][ctx],
+                                   fc->txb_skip_cdf[1][tx_size][ctx], 2,
                                    NULL);
         }
       }
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_UV; ++ctx) {
-        av2_cost_tokens_from_cdf(pcost->base_cost_uv[ctx],
-                                 fc->coeff_base_uv_cdf[ctx], 4, NULL);
+
+      if (dirty_v_txb_skip) {
+        for (int ctx = 0; ctx < V_TXB_SKIP_CONTEXTS; ++ctx)
+          av2_cost_tokens_from_cdf(pcost->v_txb_skip_cost[ctx],
+                                   fc->v_txb_skip_cdf[ctx], 2, NULL);
       }
-      // Rearrange costs into base_cost_zero[] array for quicker access.
-      for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
-        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
-          pcost->base_cost_zero[q_i][ctx] = pcost->base_cost[ctx][q_i][0];
+      if (dirty_lf_eob_uv) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
+          av2_cost_tokens_from_cdf(pcost->base_lf_eob_cost_uv[ctx],
+                                   fc->coeff_base_lf_eob_uv_cdf[ctx],
+                                   LF_BASE_SYMBOLS - 1, NULL);
+      }
+      if (dirty_eob_uv) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
+          av2_cost_tokens_from_cdf(pcost->base_eob_cost_uv[ctx],
+                                   fc->coeff_base_eob_uv_cdf[ctx], 3, NULL);
+      }
+      if (dirty_base_eob[tx_size]) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
+          av2_cost_tokens_from_cdf(pcost->base_eob_cost[ctx],
+                                   fc->coeff_base_eob_cdf[tx_size][ctx], 3,
+                                   NULL);
+      }
+
+      if (dirty_base_lf_eob[tx_size]) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx)
+          av2_cost_tokens_from_cdf(pcost->base_lf_eob_cost[ctx],
+                                   fc->coeff_base_lf_eob_cdf[tx_size][ctx],
+                                   LF_BASE_SYMBOLS - 1, NULL);
+      }
+      if (dirty_base_lf[tx_size]) {
+        for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
+          for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
+            av2_cost_tokens_from_cdf(pcost->base_lf_cost[ctx][q_i],
+                                     fc->coeff_base_lf_cdf[tx_size][ctx][q_i],
+                                     LF_BASE_SYMBOLS, NULL);
+          }
+        }
+        // Rearrange costs into base_lf_cost_zero[] array for quicker access.
+        for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
+          for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
+            pcost->base_lf_cost_zero[q_i][ctx] =
+                pcost->base_lf_cost[ctx][q_i][0];
+          }
         }
       }
-      // Rearrange costs into base_lf_cost_zero[] array for quicker access.
-      for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
-        for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
-          pcost->base_lf_cost_zero[q_i][ctx] = pcost->base_lf_cost[ctx][q_i][0];
+      if (dirty_lf_uv) {
+        for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS_UV; ++ctx) {
+          av2_cost_tokens_from_cdf(pcost->base_lf_cost_uv[ctx],
+                                   fc->coeff_base_lf_uv_cdf[ctx],
+                                   LF_BASE_SYMBOLS, NULL);
+        }
+      }
+      if (dirty_base[tx_size]) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
+          for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
+            av2_cost_tokens_from_cdf(pcost->base_cost[ctx][q_i],
+                                     fc->coeff_base_cdf[tx_size][ctx][q_i], 4,
+                                     NULL);
+          }
+        }
+        // Rearrange costs into base_cost_zero[] array for quicker access.
+        for (int q_i = 0; q_i < TCQ_CTXS; q_i++) {
+          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
+            pcost->base_cost_zero[q_i][ctx] = pcost->base_cost[ctx][q_i][0];
+          }
+        }
+      }
+      if (dirty_uv) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_UV; ++ctx) {
+          av2_cost_tokens_from_cdf(pcost->base_cost_uv[ctx],
+                                   fc->coeff_base_uv_cdf[ctx], 4, NULL);
         }
       }
 
       // Precompute some base_costs for trellis, interleaved for quick access.
-      for (int idx = 0; idx < 5; idx++) {
-        int a0 = AVMMIN(trel_abslev[idx][0], 3);
-        int a1 = AVMMIN(trel_abslev[idx][1], 3);
-        int a2 = AVMMIN(trel_abslev[idx][2], 3);
-        int a3 = AVMMIN(trel_abslev[idx][3], 3);
-        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
-          // Q0, absLev 0 / 2
-          pcost->base_cost_low_tbl[idx][ctx][0][0] =
-              pcost->base_cost[ctx][0][a0] + av2_cost_literal(1);
-          pcost->base_cost_low_tbl[idx][ctx][0][1] =
-              pcost->base_cost[ctx][0][a2] + av2_cost_literal(1);
-          // Q1, absLev 1 / 3
-          pcost->base_cost_low_tbl[idx][ctx][1][0] =
-              pcost->base_cost[ctx][1][a1] + av2_cost_literal(1);
-          pcost->base_cost_low_tbl[idx][ctx][1][1] =
-              pcost->base_cost[ctx][1][a3] + av2_cost_literal(1);
-        }
-        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
-          // EOB coeff, absLev 0 / 2
-          pcost->base_eob_cost_tbl[idx][ctx][0] =
-              pcost->base_eob_cost[ctx][a0 - 1] + av2_cost_literal(1);
-          pcost->base_eob_cost_tbl[idx][ctx][1] =
-              pcost->base_eob_cost[ctx][a2 - 1] + av2_cost_literal(1);
+      if (dirty_base[tx_size]) {
+        for (int idx = 0; idx < 5; idx++) {
+          int a0 = AVMMIN(trel_abslev[idx][0], 3);
+          int a1 = AVMMIN(trel_abslev[idx][1], 3);
+          int a2 = AVMMIN(trel_abslev[idx][2], 3);
+          int a3 = AVMMIN(trel_abslev[idx][3], 3);
+          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
+            // Q0, absLev 0 / 2
+            pcost->base_cost_low_tbl[idx][ctx][0][0] =
+                pcost->base_cost[ctx][0][a0] + av2_cost_literal(1);
+            pcost->base_cost_low_tbl[idx][ctx][0][1] =
+                pcost->base_cost[ctx][0][a2] + av2_cost_literal(1);
+            // Q1, absLev 1 / 3
+            pcost->base_cost_low_tbl[idx][ctx][1][0] =
+                pcost->base_cost[ctx][1][a1] + av2_cost_literal(1);
+            pcost->base_cost_low_tbl[idx][ctx][1][1] =
+                pcost->base_cost[ctx][1][a3] + av2_cost_literal(1);
+          }
         }
       }
-      for (int idx = 0; idx < 9; idx++) {
-        int max = LF_BASE_SYMBOLS - 1;
-        int a0 = AVMMIN(trel_abslev[idx][0], max);
-        int a1 = AVMMIN(trel_abslev[idx][1], max);
-        int a2 = AVMMIN(trel_abslev[idx][2], max);
-        int a3 = AVMMIN(trel_abslev[idx][3], max);
-        for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
-          // Q0, absLev 0 / 2
-          pcost->base_lf_cost_low_tbl[idx][ctx][0][0] =
-              pcost->base_lf_cost[ctx][0][a0] + av2_cost_literal(1);
-          pcost->base_lf_cost_low_tbl[idx][ctx][0][1] =
-              pcost->base_lf_cost[ctx][0][a2] + av2_cost_literal(1);
-          // Q1, absLev 1 / 3
-          pcost->base_lf_cost_low_tbl[idx][ctx][1][0] =
-              pcost->base_lf_cost[ctx][1][a1] + av2_cost_literal(1);
-          pcost->base_lf_cost_low_tbl[idx][ctx][1][1] =
-              pcost->base_lf_cost[ctx][1][a3] + av2_cost_literal(1);
-        }
-        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
-          // EOB coeff, absLev 0 / 2
-          pcost->base_lf_eob_cost_tbl[idx][ctx][0] =
-              pcost->base_lf_eob_cost[ctx][a0 - 1] + av2_cost_literal(1);
-          pcost->base_lf_eob_cost_tbl[idx][ctx][1] =
-              pcost->base_lf_eob_cost[ctx][a2 - 1] + av2_cost_literal(1);
+      if (dirty_base_eob[tx_size]) {
+        for (int idx = 0; idx < 5; idx++) {
+          int a0 = AVMMIN(trel_abslev[idx][0], 3);
+          int a2 = AVMMIN(trel_abslev[idx][2], 3);
+          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
+            // EOB coeff, absLev 0 / 2
+            pcost->base_eob_cost_tbl[idx][ctx][0] =
+                pcost->base_eob_cost[ctx][a0 - 1] + av2_cost_literal(1);
+            pcost->base_eob_cost_tbl[idx][ctx][1] =
+                pcost->base_eob_cost[ctx][a2 - 1] + av2_cost_literal(1);
+          }
         }
       }
-      for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_BOB; ++ctx)
-        av2_cost_tokens_from_cdf(
-            pcost->base_bob_cost[ctx],
-            fc->coeff_base_bob_cdf[AVMMIN(tx_size, TX_16X16)][ctx], 3, NULL);
-      for (int ctx = 0; ctx < EOB_COEF_CONTEXTS; ++ctx)
-        av2_cost_tokens_from_cdf(pcost->eob_extra_cost[ctx], fc->eob_extra_cdf,
-                                 2, NULL);
-      for (int gr = 0; gr < DC_SIGN_GROUPS; ++gr) {
-        for (int ctx = 0; ctx < DC_SIGN_CONTEXTS; ++ctx) {
-          if (plane == PLANE_TYPE_Y) {
-            av2_cost_tokens_from_cdf(pcost->dc_sign_cost[gr][ctx],
-                                     fc->dc_sign_cdf[plane][gr][ctx], 2, NULL);
-          } else {
-            pcost->dc_sign_cost[gr][ctx][0] = av2_cost_literal(1);
-            pcost->dc_sign_cost[gr][ctx][1] = av2_cost_literal(1);
+      if (dirty_base_lf[tx_size]) {
+        for (int idx = 0; idx < 9; idx++) {
+          int max = LF_BASE_SYMBOLS - 1;
+          int a0 = AVMMIN(trel_abslev[idx][0], max);
+          int a1 = AVMMIN(trel_abslev[idx][1], max);
+          int a2 = AVMMIN(trel_abslev[idx][2], max);
+          int a3 = AVMMIN(trel_abslev[idx][3], max);
+          for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
+            // Q0, absLev 0 / 2
+            pcost->base_lf_cost_low_tbl[idx][ctx][0][0] =
+                pcost->base_lf_cost[ctx][0][a0] + av2_cost_literal(1);
+            pcost->base_lf_cost_low_tbl[idx][ctx][0][1] =
+                pcost->base_lf_cost[ctx][0][a2] + av2_cost_literal(1);
+            // Q1, absLev 1 / 3
+            pcost->base_lf_cost_low_tbl[idx][ctx][1][0] =
+                pcost->base_lf_cost[ctx][1][a1] + av2_cost_literal(1);
+            pcost->base_lf_cost_low_tbl[idx][ctx][1][1] =
+                pcost->base_lf_cost[ctx][1][a3] + av2_cost_literal(1);
+          }
+        }
+      }
+      if (dirty_base_lf_eob[tx_size]) {
+        for (int idx = 0; idx < 9; idx++) {
+          int max = LF_BASE_SYMBOLS - 1;
+          int a0 = AVMMIN(trel_abslev[idx][0], max);
+          int a2 = AVMMIN(trel_abslev[idx][2], max);
+          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
+            // EOB coeff, absLev 0 / 2
+            pcost->base_lf_eob_cost_tbl[idx][ctx][0] =
+                pcost->base_lf_eob_cost[ctx][a0 - 1] + av2_cost_literal(1);
+            pcost->base_lf_eob_cost_tbl[idx][ctx][1] =
+                pcost->base_lf_eob_cost[ctx][a2 - 1] + av2_cost_literal(1);
+          }
+        }
+      }
+      if (dirty_bob[tx_size]) {
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_BOB; ++ctx)
+          av2_cost_tokens_from_cdf(
+              pcost->base_bob_cost[ctx],
+              fc->coeff_base_bob_cdf[AVMMIN(tx_size, TX_16X16)][ctx], 3,
+              NULL);
+      }
+      if (dirty_eob_extra) {
+        for (int ctx = 0; ctx < EOB_COEF_CONTEXTS; ++ctx)
+          av2_cost_tokens_from_cdf(pcost->eob_extra_cost[ctx],
+                                   fc->eob_extra_cdf, 2, NULL);
+      }
+      if (dirty_dc_sign[plane]) {
+        for (int gr = 0; gr < DC_SIGN_GROUPS; ++gr) {
+          for (int ctx = 0; ctx < DC_SIGN_CONTEXTS; ++ctx) {
+            if (plane == PLANE_TYPE_Y) {
+              av2_cost_tokens_from_cdf(pcost->dc_sign_cost[gr][ctx],
+                                       fc->dc_sign_cdf[plane][gr][ctx], 2,
+                                       NULL);
+            } else {
+              pcost->dc_sign_cost[gr][ctx][0] = av2_cost_literal(1);
+              pcost->dc_sign_cost[gr][ctx][1] = av2_cost_literal(1);
+            }
           }
         }
       }
@@ -1038,117 +1163,120 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
           }
       }
 
-      for (int ctx = 0; ctx < LEVEL_CONTEXTS_UV; ++ctx) {
-        int br_rate_cctx[BR_CDF_SIZE];
-        int prev_cost_cctx = 0;
-        int i, j;
-        av2_cost_tokens_from_cdf(br_rate_cctx, fc->coeff_br_uv_cdf[ctx],
-                                 BR_CDF_SIZE, NULL);
-        for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
-          for (j = 0; j < BR_CDF_SIZE - 1; j++) {
-            pcost->lps_cost_uv[ctx][i + j] = prev_cost_cctx + br_rate_cctx[j];
+      if (dirty_br_uv) {
+        for (int ctx = 0; ctx < LEVEL_CONTEXTS_UV; ++ctx) {
+          int br_rate_cctx[BR_CDF_SIZE];
+          int prev_cost_cctx = 0;
+          int i, j;
+          av2_cost_tokens_from_cdf(br_rate_cctx, fc->coeff_br_uv_cdf[ctx],
+                                   BR_CDF_SIZE, NULL);
+          for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
+            for (j = 0; j < BR_CDF_SIZE - 1; j++) {
+              pcost->lps_cost_uv[ctx][i + j] =
+                  prev_cost_cctx + br_rate_cctx[j];
+            }
+            prev_cost_cctx += br_rate_cctx[j];
           }
-          prev_cost_cctx += br_rate_cctx[j];
+          pcost->lps_cost_uv[ctx][i] = prev_cost_cctx;
         }
-        pcost->lps_cost_uv[ctx][i] = prev_cost_cctx;
-      }
-      for (int ctx = 0; ctx < LEVEL_CONTEXTS_UV; ++ctx) {
-        pcost->lps_cost_uv[ctx][0 + COEFF_BASE_RANGE + 1] =
-            pcost->lps_cost_uv[ctx][0];
-        for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
-          pcost->lps_cost_uv[ctx][i + COEFF_BASE_RANGE + 1] =
-              pcost->lps_cost_uv[ctx][i] - pcost->lps_cost_uv[ctx][i - 1];
+        for (int ctx = 0; ctx < LEVEL_CONTEXTS_UV; ++ctx) {
+          pcost->lps_cost_uv[ctx][0 + COEFF_BASE_RANGE + 1] =
+              pcost->lps_cost_uv[ctx][0];
+          for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
+            pcost->lps_cost_uv[ctx][i + COEFF_BASE_RANGE + 1] =
+                pcost->lps_cost_uv[ctx][i] - pcost->lps_cost_uv[ctx][i - 1];
+          }
         }
       }
 
-      for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
-        int br_lf_rate[BR_CDF_SIZE];
-        int prev_cost_lf = 0;
-        int i, j;
-        av2_cost_tokens_from_cdf(br_lf_rate, fc->coeff_br_lf_cdf[ctx],
-                                 BR_CDF_SIZE, NULL);
-        for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
-          for (j = 0; j < BR_CDF_SIZE - 1; j++) {
-            pcost->lps_lf_cost[ctx][i + j] = prev_cost_lf + br_lf_rate[j];
-          }
-          prev_cost_lf += br_lf_rate[j];
-        }
-        pcost->lps_lf_cost[ctx][i] = prev_cost_lf;
-      }
-      for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
-        pcost->lps_lf_cost[ctx][0 + COEFF_BASE_RANGE + 1] =
-            pcost->lps_lf_cost[ctx][0];
-        for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
-          pcost->lps_lf_cost[ctx][i + COEFF_BASE_RANGE + 1] =
-              pcost->lps_lf_cost[ctx][i] - pcost->lps_lf_cost[ctx][i - 1];
-        }
-      }
-      for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
-        int br_rate[BR_CDF_SIZE];
-        int prev_cost = 0;
-        int i, j;
-        av2_cost_tokens_from_cdf(br_rate, fc->coeff_br_cdf[ctx], BR_CDF_SIZE,
-                                 NULL);
-        // printf("br_rate: ");
-        // for(j = 0; j < BR_CDF_SIZE; j++)
-        //  printf("%4d ", br_rate[j]);
-        // printf("\n");
-        for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
-          for (j = 0; j < BR_CDF_SIZE - 1; j++) {
-            pcost->lps_cost[ctx][i + j] = prev_cost + br_rate[j];
-          }
-          prev_cost += br_rate[j];
-        }
-        pcost->lps_cost[ctx][i] = prev_cost;
-        // printf("lps_cost: %d %d %2d : ", tx_size, plane, ctx);
-        // for (i = 0; i <= COEFF_BASE_RANGE; i++)
-        //  printf("%5d ", pcost->lps_cost[ctx][i]);
-        // printf("\n");
-      }
-      for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
-        pcost->lps_cost[ctx][0 + COEFF_BASE_RANGE + 1] =
-            pcost->lps_cost[ctx][0];
-        for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
-          pcost->lps_cost[ctx][i + COEFF_BASE_RANGE + 1] =
-              pcost->lps_cost[ctx][i] - pcost->lps_cost[ctx][i - 1];
-        }
-      }
-      // Precalc mid costs for default region.
-      for (int idx = 0; idx < 5 + 2 * COEFF_BASE_RANGE; idx++) {
-        int a0 = get_low_range(trel_abslev[idx][0], 0);
-        int a1 = get_low_range(trel_abslev[idx][1], 0);
-        int a2 = get_low_range(trel_abslev[idx][2], 0);
-        int a3 = get_low_range(trel_abslev[idx][3], 0);
-        for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
-          // Q0, absLev 0 / 2
-          pcost->mid_cost_tbl[idx][ctx][0][0] =
-              a0 < 0 ? 0 : pcost->lps_cost[ctx][a0];
-          pcost->mid_cost_tbl[idx][ctx][0][1] =
-              a2 < 0 ? 0 : pcost->lps_cost[ctx][a2];
-          // Q1, absLev 1 / 3
-          pcost->mid_cost_tbl[idx][ctx][1][0] =
-              a1 < 0 ? 0 : pcost->lps_cost[ctx][a1];
-          pcost->mid_cost_tbl[idx][ctx][1][1] =
-              a3 < 0 ? 0 : pcost->lps_cost[ctx][a3];
-        }
-      }
-      // Precalc mid costs for default region.
-      for (int idx = 0; idx < 9 + 2 * COEFF_BASE_RANGE; idx++) {
-        int a0 = get_low_range(trel_abslev[idx][0], 1);
-        int a1 = get_low_range(trel_abslev[idx][1], 1);
-        int a2 = get_low_range(trel_abslev[idx][2], 1);
-        int a3 = get_low_range(trel_abslev[idx][3], 1);
+      if (dirty_br_lf) {
         for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
-          // Q0, absLev 0 / 2
-          pcost->mid_lf_cost_tbl[idx][ctx][0][0] =
-              a0 < 0 ? 0 : pcost->lps_lf_cost[ctx][a0];
-          pcost->mid_lf_cost_tbl[idx][ctx][0][1] =
-              a2 < 0 ? 0 : pcost->lps_lf_cost[ctx][a2];
-          // Q1, absLev 1 / 3
-          pcost->mid_lf_cost_tbl[idx][ctx][1][0] =
-              a1 < 0 ? 0 : pcost->lps_lf_cost[ctx][a1];
-          pcost->mid_lf_cost_tbl[idx][ctx][1][1] =
-              a3 < 0 ? 0 : pcost->lps_lf_cost[ctx][a3];
+          int br_lf_rate[BR_CDF_SIZE];
+          int prev_cost_lf = 0;
+          int i, j;
+          av2_cost_tokens_from_cdf(br_lf_rate, fc->coeff_br_lf_cdf[ctx],
+                                   BR_CDF_SIZE, NULL);
+          for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
+            for (j = 0; j < BR_CDF_SIZE - 1; j++) {
+              pcost->lps_lf_cost[ctx][i + j] = prev_cost_lf + br_lf_rate[j];
+            }
+            prev_cost_lf += br_lf_rate[j];
+          }
+          pcost->lps_lf_cost[ctx][i] = prev_cost_lf;
+        }
+        for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
+          pcost->lps_lf_cost[ctx][0 + COEFF_BASE_RANGE + 1] =
+              pcost->lps_lf_cost[ctx][0];
+          for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
+            pcost->lps_lf_cost[ctx][i + COEFF_BASE_RANGE + 1] =
+                pcost->lps_lf_cost[ctx][i] - pcost->lps_lf_cost[ctx][i - 1];
+          }
+        }
+      }
+      if (dirty_br) {
+        for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
+          int br_rate[BR_CDF_SIZE];
+          int prev_cost = 0;
+          int i, j;
+          av2_cost_tokens_from_cdf(br_rate, fc->coeff_br_cdf[ctx], BR_CDF_SIZE,
+                                   NULL);
+          for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
+            for (j = 0; j < BR_CDF_SIZE - 1; j++) {
+              pcost->lps_cost[ctx][i + j] = prev_cost + br_rate[j];
+            }
+            prev_cost += br_rate[j];
+          }
+          pcost->lps_cost[ctx][i] = prev_cost;
+        }
+        for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
+          pcost->lps_cost[ctx][0 + COEFF_BASE_RANGE + 1] =
+              pcost->lps_cost[ctx][0];
+          for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
+            pcost->lps_cost[ctx][i + COEFF_BASE_RANGE + 1] =
+                pcost->lps_cost[ctx][i] - pcost->lps_cost[ctx][i - 1];
+          }
+        }
+      }
+      // Precalc mid costs for default region.
+      if (dirty_br) {
+        for (int idx = 0; idx < 5 + 2 * COEFF_BASE_RANGE; idx++) {
+          int a0 = get_low_range(trel_abslev[idx][0], 0);
+          int a1 = get_low_range(trel_abslev[idx][1], 0);
+          int a2 = get_low_range(trel_abslev[idx][2], 0);
+          int a3 = get_low_range(trel_abslev[idx][3], 0);
+          for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
+            // Q0, absLev 0 / 2
+            pcost->mid_cost_tbl[idx][ctx][0][0] =
+                a0 < 0 ? 0 : pcost->lps_cost[ctx][a0];
+            pcost->mid_cost_tbl[idx][ctx][0][1] =
+                a2 < 0 ? 0 : pcost->lps_cost[ctx][a2];
+            // Q1, absLev 1 / 3
+            pcost->mid_cost_tbl[idx][ctx][1][0] =
+                a1 < 0 ? 0 : pcost->lps_cost[ctx][a1];
+            pcost->mid_cost_tbl[idx][ctx][1][1] =
+                a3 < 0 ? 0 : pcost->lps_cost[ctx][a3];
+          }
+        }
+      }
+      // Precalc mid costs for default region.
+      if (dirty_br_lf) {
+        for (int idx = 0; idx < 9 + 2 * COEFF_BASE_RANGE; idx++) {
+          int a0 = get_low_range(trel_abslev[idx][0], 1);
+          int a1 = get_low_range(trel_abslev[idx][1], 1);
+          int a2 = get_low_range(trel_abslev[idx][2], 1);
+          int a3 = get_low_range(trel_abslev[idx][3], 1);
+          for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
+            // Q0, absLev 0 / 2
+            pcost->mid_lf_cost_tbl[idx][ctx][0][0] =
+                a0 < 0 ? 0 : pcost->lps_lf_cost[ctx][a0];
+            pcost->mid_lf_cost_tbl[idx][ctx][0][1] =
+                a2 < 0 ? 0 : pcost->lps_lf_cost[ctx][a2];
+            // Q1, absLev 1 / 3
+            pcost->mid_lf_cost_tbl[idx][ctx][1][0] =
+                a1 < 0 ? 0 : pcost->lps_lf_cost[ctx][a1];
+            pcost->mid_lf_cost_tbl[idx][ctx][1][1] =
+                a3 < 0 ? 0 : pcost->lps_lf_cost[ctx][a3];
+          }
         }
       }
     }
@@ -1158,56 +1286,161 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
     int plane = PLANE_TYPE_Y;
     int tx_size_ctx = AVMMIN(tx_size, TX_16X16);
     LV_MAP_COEFF_COST *pcost = &coeff_costs->coeff_costs[tx_size][plane];
-    for (int ctx = 0; ctx < IDTX_SIG_COEF_CONTEXTS; ++ctx)
-      av2_cost_tokens_from_cdf(pcost->idtx_base_cost[ctx],
-                               fc->coeff_base_cdf_idtx[tx_size_ctx][ctx], 4,
-                               NULL);
-    for (int ctx = 0; ctx < IDTX_SIG_COEF_CONTEXTS; ++ctx) {
-      pcost->idtx_base_cost[ctx][4] = 0;
-      pcost->idtx_base_cost[ctx][5] = pcost->idtx_base_cost[ctx][1] +
-                                      av2_cost_literal(1) -
-                                      pcost->idtx_base_cost[ctx][0];
-      pcost->idtx_base_cost[ctx][6] =
-          pcost->idtx_base_cost[ctx][2] - pcost->idtx_base_cost[ctx][1];
-      pcost->idtx_base_cost[ctx][7] =
-          pcost->idtx_base_cost[ctx][3] - pcost->idtx_base_cost[ctx][2];
-    }
-    for (int ctx = 0; ctx < IDTX_SIGN_CONTEXTS; ++ctx)
-      av2_cost_tokens_from_cdf(pcost->idtx_sign_cost[ctx],
-                               fc->idtx_sign_cdf[tx_size_ctx][ctx], 2, NULL);
-    for (int ctx = 0; ctx < IDTX_LEVEL_CONTEXTS; ++ctx) {
-      int br_rate_skip[BR_CDF_SIZE];
-      int prev_cost_skip = 0;
-      int i, j;
-      av2_cost_tokens_from_cdf(br_rate_skip,
-                               fc->coeff_br_cdf_idtx[tx_size_ctx][ctx],
-                               BR_CDF_SIZE, NULL);
-      for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
-        for (j = 0; j < BR_CDF_SIZE - 1; j++) {
-          pcost->lps_cost_skip[ctx][i + j] = prev_cost_skip + br_rate_skip[j];
-        }
-        prev_cost_skip += br_rate_skip[j];
+    if (dirty_idtx_base[tx_size_ctx]) {
+      for (int ctx = 0; ctx < IDTX_SIG_COEF_CONTEXTS; ++ctx)
+        av2_cost_tokens_from_cdf(pcost->idtx_base_cost[ctx],
+                                 fc->coeff_base_cdf_idtx[tx_size_ctx][ctx], 4,
+                                 NULL);
+      for (int ctx = 0; ctx < IDTX_SIG_COEF_CONTEXTS; ++ctx) {
+        pcost->idtx_base_cost[ctx][4] = 0;
+        pcost->idtx_base_cost[ctx][5] = pcost->idtx_base_cost[ctx][1] +
+                                        av2_cost_literal(1) -
+                                        pcost->idtx_base_cost[ctx][0];
+        pcost->idtx_base_cost[ctx][6] =
+            pcost->idtx_base_cost[ctx][2] - pcost->idtx_base_cost[ctx][1];
+        pcost->idtx_base_cost[ctx][7] =
+            pcost->idtx_base_cost[ctx][3] - pcost->idtx_base_cost[ctx][2];
       }
-      pcost->lps_cost_skip[ctx][i] = prev_cost_skip;
     }
-    for (int ctx = 0; ctx < IDTX_LEVEL_CONTEXTS; ++ctx) {
-      pcost->lps_cost_skip[ctx][0 + COEFF_BASE_RANGE + 1] =
-          pcost->lps_cost_skip[ctx][0];
-      for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
-        pcost->lps_cost_skip[ctx][i + COEFF_BASE_RANGE + 1] =
-            pcost->lps_cost_skip[ctx][i] - pcost->lps_cost_skip[ctx][i - 1];
+    if (dirty_idtx_sign[tx_size_ctx]) {
+      for (int ctx = 0; ctx < IDTX_SIGN_CONTEXTS; ++ctx)
+        av2_cost_tokens_from_cdf(pcost->idtx_sign_cost[ctx],
+                                 fc->idtx_sign_cdf[tx_size_ctx][ctx], 2, NULL);
+    }
+    if (dirty_idtx_br[tx_size_ctx]) {
+      for (int ctx = 0; ctx < IDTX_LEVEL_CONTEXTS; ++ctx) {
+        int br_rate_skip[BR_CDF_SIZE];
+        int prev_cost_skip = 0;
+        int i, j;
+        av2_cost_tokens_from_cdf(br_rate_skip,
+                                 fc->coeff_br_cdf_idtx[tx_size_ctx][ctx],
+                                 BR_CDF_SIZE, NULL);
+        for (i = 0; i < COEFF_BASE_RANGE; i += BR_CDF_SIZE - 1) {
+          for (j = 0; j < BR_CDF_SIZE - 1; j++) {
+            pcost->lps_cost_skip[ctx][i + j] =
+                prev_cost_skip + br_rate_skip[j];
+          }
+          prev_cost_skip += br_rate_skip[j];
+        }
+        pcost->lps_cost_skip[ctx][i] = prev_cost_skip;
+      }
+      for (int ctx = 0; ctx < IDTX_LEVEL_CONTEXTS; ++ctx) {
+        pcost->lps_cost_skip[ctx][0 + COEFF_BASE_RANGE + 1] =
+            pcost->lps_cost_skip[ctx][0];
+        for (int i = 1; i <= COEFF_BASE_RANGE; ++i) {
+          pcost->lps_cost_skip[ctx][i + COEFF_BASE_RANGE + 1] =
+              pcost->lps_cost_skip[ctx][i] - pcost->lps_cost_skip[ctx][i - 1];
+        }
       }
     }
   }
 
-  const int tx_size = TX_4X4;
-  const int plane_type = 0;
-  LV_MAP_COEFF_COST *pcost = &coeff_costs->coeff_costs[tx_size][plane_type];
-  for (int ctx = 0; ctx < COEFF_BASE_PH_CONTEXTS; ++ctx) {
-    av2_cost_tokens_from_cdf(pcost->base_ph_cost[ctx],
-                             fc->coeff_base_ph_cdf[ctx], NUM_BASE_LEVELS + 2,
-                             NULL);
+  if (dirty_ph) {
+    const int tx_size = TX_4X4;
+    const int plane_type = 0;
+    LV_MAP_COEFF_COST *pcost =
+        &coeff_costs->coeff_costs[tx_size][plane_type];
+    for (int ctx = 0; ctx < COEFF_BASE_PH_CONTEXTS; ++ctx) {
+      av2_cost_tokens_from_cdf(pcost->base_ph_cost[ctx],
+                               fc->coeff_base_ph_cdf[ctx], NUM_BASE_LEVELS + 2,
+                               NULL);
+    }
   }
+
+  if (dirty_eob[0])
+    memcpy(snap->eob_flag_cdf16, fc->eob_flag_cdf16,
+           sizeof(fc->eob_flag_cdf16));
+  if (dirty_eob[1])
+    memcpy(snap->eob_flag_cdf32, fc->eob_flag_cdf32,
+           sizeof(fc->eob_flag_cdf32));
+  if (dirty_eob[2])
+    memcpy(snap->eob_flag_cdf64, fc->eob_flag_cdf64,
+           sizeof(fc->eob_flag_cdf64));
+  if (dirty_eob[3])
+    memcpy(snap->eob_flag_cdf128, fc->eob_flag_cdf128,
+           sizeof(fc->eob_flag_cdf128));
+  if (dirty_eob[4])
+    memcpy(snap->eob_flag_cdf256, fc->eob_flag_cdf256,
+           sizeof(fc->eob_flag_cdf256));
+  if (dirty_eob[5])
+    memcpy(snap->eob_flag_cdf512, fc->eob_flag_cdf512,
+           sizeof(fc->eob_flag_cdf512));
+  if (dirty_eob[6])
+    memcpy(snap->eob_flag_cdf1024, fc->eob_flag_cdf1024,
+           sizeof(fc->eob_flag_cdf1024));
+  for (int i = 0; i < TX_SIZES; ++i) {
+    if (dirty_txb_skip[i]) {
+      memcpy(snap->txb_skip_cdf[0][i], fc->txb_skip_cdf[0][i],
+             sizeof(fc->txb_skip_cdf[0][i]));
+      memcpy(snap->txb_skip_cdf[1][i], fc->txb_skip_cdf[1][i],
+             sizeof(fc->txb_skip_cdf[1][i]));
+    }
+    if (dirty_base_lf_eob[i])
+      memcpy(snap->coeff_base_lf_eob_cdf[i], fc->coeff_base_lf_eob_cdf[i],
+             sizeof(fc->coeff_base_lf_eob_cdf[i]));
+    if (dirty_base_eob[i])
+      memcpy(snap->coeff_base_eob_cdf[i], fc->coeff_base_eob_cdf[i],
+             sizeof(fc->coeff_base_eob_cdf[i]));
+    if (dirty_base_lf[i])
+      memcpy(snap->coeff_base_lf_cdf[i], fc->coeff_base_lf_cdf[i],
+             sizeof(fc->coeff_base_lf_cdf[i]));
+    if (dirty_base[i])
+      memcpy(snap->coeff_base_cdf[i], fc->coeff_base_cdf[i],
+             sizeof(fc->coeff_base_cdf[i]));
+    if (dirty_bob[i]) {
+      const int bob_ctx = AVMMIN(i, TX_16X16);
+      memcpy(snap->coeff_base_bob_cdf[bob_ctx],
+             fc->coeff_base_bob_cdf[bob_ctx],
+             sizeof(fc->coeff_base_bob_cdf[bob_ctx]));
+    }
+  }
+  if (dirty_v_txb_skip)
+    memcpy(snap->v_txb_skip_cdf, fc->v_txb_skip_cdf,
+           sizeof(fc->v_txb_skip_cdf));
+  if (dirty_lf_eob_uv)
+    memcpy(snap->coeff_base_lf_eob_uv_cdf, fc->coeff_base_lf_eob_uv_cdf,
+           sizeof(fc->coeff_base_lf_eob_uv_cdf));
+  if (dirty_eob_uv)
+    memcpy(snap->coeff_base_eob_uv_cdf, fc->coeff_base_eob_uv_cdf,
+           sizeof(fc->coeff_base_eob_uv_cdf));
+  if (dirty_lf_uv)
+    memcpy(snap->coeff_base_lf_uv_cdf, fc->coeff_base_lf_uv_cdf,
+           sizeof(fc->coeff_base_lf_uv_cdf));
+  if (dirty_uv)
+    memcpy(snap->coeff_base_uv_cdf, fc->coeff_base_uv_cdf,
+           sizeof(fc->coeff_base_uv_cdf));
+  if (dirty_br_uv)
+    memcpy(snap->coeff_br_uv_cdf, fc->coeff_br_uv_cdf,
+           sizeof(fc->coeff_br_uv_cdf));
+  if (dirty_br_lf)
+    memcpy(snap->coeff_br_lf_cdf, fc->coeff_br_lf_cdf,
+           sizeof(fc->coeff_br_lf_cdf));
+  if (dirty_br)
+    memcpy(snap->coeff_br_cdf, fc->coeff_br_cdf, sizeof(fc->coeff_br_cdf));
+  if (dirty_eob_extra)
+    memcpy(snap->eob_extra_cdf, fc->eob_extra_cdf,
+           sizeof(fc->eob_extra_cdf));
+  if (dirty_ph)
+    memcpy(snap->coeff_base_ph_cdf, fc->coeff_base_ph_cdf,
+           sizeof(fc->coeff_base_ph_cdf));
+  for (int plane = 0; plane < PLANE_TYPES; ++plane) {
+    if (dirty_dc_sign[plane])
+      memcpy(snap->dc_sign_cdf[plane], fc->dc_sign_cdf[plane],
+             sizeof(fc->dc_sign_cdf[plane]));
+  }
+  for (int ctx = 0; ctx < FSC_TX_SIZE_CONTEXTS; ++ctx) {
+    if (dirty_idtx_base[ctx])
+      memcpy(snap->coeff_base_cdf_idtx[ctx], fc->coeff_base_cdf_idtx[ctx],
+             sizeof(fc->coeff_base_cdf_idtx[ctx]));
+    if (dirty_idtx_sign[ctx])
+      memcpy(snap->idtx_sign_cdf[ctx], fc->idtx_sign_cdf[ctx],
+             sizeof(fc->idtx_sign_cdf[ctx]));
+    if (dirty_idtx_br[ctx])
+      memcpy(snap->coeff_br_cdf_idtx[ctx], fc->coeff_br_cdf_idtx[ctx],
+             sizeof(fc->coeff_br_cdf_idtx[ctx]));
+  }
+  snap->valid = 1;
+  snap->nplanes = (uint8_t)nplanes;
 }
 
 void fill_dv_costs(IntraBCMvCosts *dv_costs, const FRAME_CONTEXT *fc,

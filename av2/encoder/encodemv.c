@@ -489,6 +489,19 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
              : &mv_costs->shell_cost_valid[precision];
   if (*shell_cost_valid && !memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
 
+  // Build the two-component sign price grid for this cost view.
+  int *sign_cost_grid = is_ibc ? dv_costs->dv_sign_cost_grid[precision]
+                               : mv_costs->nmv_sign_cost_grid;
+  const int(*sign_cost)[2] = is_ibc ? dv_costs->dv_sign_cost[precision]
+                                    : mv_costs->nmv_sign_cost;
+  for (int row_cat = 0; row_cat < 3; ++row_cat) {
+    const int row_cost = row_cat != 1 ? sign_cost[0][row_cat == 0] : 0;
+    for (int col_cat = 0; col_cat < 3; ++col_cat) {
+      const int col_cost = col_cat != 1 ? sign_cost[1][col_cat == 0] : 0;
+      sign_cost_grid[row_cat * 3 + col_cat] = row_cost + col_cost;
+    }
+  }
+
   int max_shell_idx = (2 * MV_MAX) >> start_lsb;
 
 #ifndef NDEBUG

@@ -1155,6 +1155,10 @@ typedef struct {
   /*! Costs for coding the sign components. */
   int nmv_sign_cost[2][2];
 
+  /*! Sum of component sign costs indexed by row then column sign category
+   * (0 = negative, 1 = zero, 2 = positive). */
+  int nmv_sign_cost_grid[9];
+
   /*! Costs for coding the shell cost of dv cost. */
   int *dv_joint_shell_cost[NUM_MV_PRECISIONS];
 
@@ -1167,6 +1171,10 @@ typedef struct {
 
   /*! Costs for coding the sign of each component. */
   int (*dv_sign_cost[NUM_MV_PRECISIONS])[2];
+
+  /*! Nine-entry DV sign cost grid per precision (row category * 3 + column
+   * category, where categories are negative, zero and positive). */
+  const int *dv_sign_cost_grid[NUM_MV_PRECISIONS];
 
   /*! nmv_context for which each nmv_joint_shell_cost slot was last built. */
   nmv_context shell_cost_ctx[NUM_MV_PRECISIONS];
@@ -1192,6 +1200,10 @@ typedef struct {
 
   /*! Costs for coding the sign components. */
   int dv_sign_cost[NUM_MV_PRECISIONS][2][2];
+
+  /*! Nine-entry DV sign cost grid per precision (row category * 3 + column
+   * category, where categories are negative, zero and positive). */
+  int dv_sign_cost_grid[NUM_MV_PRECISIONS][9];
 
   /*! nmv_context for which each dv_joint_shell_cost slot was last built. */
   nmv_context shell_cost_ctx[NUM_MV_PRECISIONS];

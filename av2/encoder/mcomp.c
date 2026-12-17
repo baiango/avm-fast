@@ -548,22 +548,15 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   }
   total_cost += col_cost;
 
-  // Add sign costs
-  int sign_costs = 0;
-  for (int component = 0; component < 2; component++) {
-    int value = component == 0 ? mv_diff.row : mv_diff.col;
-    if (value) {
-      sign_costs +=
-          is_ibc_cost
-              ? (dv_costs
-                     ? dv_costs
-                           ->dv_sign_cost[pb_mv_precision][component][value < 0]
-                     : mv_costs->dv_sign_cost[pb_mv_precision][component]
-                                             [value < 0])
-              : mv_costs->nmv_sign_cost[component][value < 0];
-    }
-  }
-  total_cost += sign_costs;
+  // Add sign costs using the two-component price grid indexed by the
+  // original component signs.
+  const int row_cat = (mv_diff.row > 0) - (mv_diff.row < 0) + 1;
+  const int col_cat = (mv_diff.col > 0) - (mv_diff.col < 0) + 1;
+  const int *sign_cost_grid =
+      is_ibc_cost ? (dv_costs ? dv_costs->dv_sign_cost_grid[pb_mv_precision]
+                              : mv_costs->dv_sign_cost_grid[pb_mv_precision])
+                  : mv_costs->nmv_sign_cost_grid;
+  total_cost += sign_cost_grid[row_cat * 3 + col_cat];
 
   // printf(" total cost = %d \n", total_cost);
   return total_cost;

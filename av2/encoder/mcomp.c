@@ -472,6 +472,10 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   if (is_adaptive_mvd) {
     return get_vq_amvd_cost(mv_diff, cost_view);
   }
+  const int *joint_shell_cost = cost_view->joint_shell_cost;
+  assert(joint_shell_cost);
+  if ((mv_diff.row | mv_diff.col) == 0) return joint_shell_cost[0];
+
   int total_cost = 0;
   int start_lsb = (MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision);
   const MV scaled_mv_diff = { abs(mv_diff.row) >> start_lsb,
@@ -479,8 +483,6 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
 
   const int shell_index = (scaled_mv_diff.row) + (scaled_mv_diff.col);
   assert(shell_index <= ((2 * MV_MAX) >> start_lsb));
-  const int *joint_shell_cost = cost_view->joint_shell_cost;
-  assert(joint_shell_cost);
   total_cost += joint_shell_cost[shell_index];
 
   assert(scaled_mv_diff.col <= shell_index);

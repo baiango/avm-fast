@@ -3933,11 +3933,81 @@ static INLINE int get_jmvd_scale_mode_cost(const MB_MODE_INFO *mbmi,
   return jmvd_scale_mode_cost;
 }
 
+// Cache for the simple-translation DRL pre-screen. Repeated DRL tuples can
+// resolve to the same clipped MV pair, references, filter and blend state, in
+// which case the luma prediction and its model RD are identical. Keep entries
+// local to one handle_inter_mode() call so the source/reference pointers and
+// block geometry remain fixed.
+#define SIMPLE_TRANS_PRED_CACHE_SIZE 128
+typedef struct {
+  uint64_t mv0;
+  uint64_t mv1;
+  int8_t ref0;
+  int8_t ref1;
+  uint8_t interp_fltr;
+  uint8_t pb_mv_precision;
+  uint8_t mode;
+  uint8_t refinemv_flag;
+  uint8_t use_amvd;
+  uint8_t comp_type;
+  uint8_t comp_group_idx;
+  uint8_t cwp_idx;
+  uint8_t skip_mode;
+  int est_rate;
+  int64_t est_dist;
+  uint32_t pred_sse;
+} SimpleTransPredCacheEntry;
+
+typedef struct {
+  SimpleTransPredCacheEntry entries[SIMPLE_TRANS_PRED_CACHE_SIZE];
+  uint8_t valid[SIMPLE_TRANS_PRED_CACHE_SIZE];
+} SimpleTransPredCache;
+
+static AVM_INLINE int simple_trans_pred_cache_match(
+    const SimpleTransPredCacheEntry *e, const MB_MODE_INFO *mbmi,
+    uint64_t mv0, uint64_t mv1) {
+  return e->mv0 == mv0 && e->mv1 == mv1 &&
+         e->ref0 == (int8_t)mbmi->ref_frame[0] &&
+         e->ref1 == (int8_t)mbmi->ref_frame[1] &&
+         e->interp_fltr == (uint8_t)mbmi->interp_fltr &&
+         e->pb_mv_precision == (uint8_t)mbmi->pb_mv_precision &&
+         e->mode == (uint8_t)mbmi->mode &&
+         e->refinemv_flag == (uint8_t)mbmi->refinemv_flag &&
+         e->use_amvd == (uint8_t)mbmi->use_amvd &&
+         e->comp_type == (uint8_t)mbmi->interinter_comp.type &&
+         e->comp_group_idx == (uint8_t)mbmi->comp_group_idx &&
+         e->cwp_idx == (uint8_t)mbmi->cwp_idx &&
+         e->skip_mode == (uint8_t)mbmi->skip_mode;
+}
+
+static AVM_INLINE unsigned simple_trans_pred_cache_hash(
+    const MB_MODE_INFO *mbmi, uint64_t mv0, uint64_t mv1) {
+  uint32_t h = (uint32_t)mv0 * 0x9e3779b1u;
+  h ^= (uint32_t)(mv0 >> 32) * 0x85ebca6bu;
+  h ^= (uint32_t)mv1 * 0xc2b2ae35u;
+  h ^= (uint32_t)(mv1 >> 32) * 0x27d4eb2fu;
+  h ^= ((uint32_t)(uint8_t)mbmi->ref_frame[0] << 24) ^
+       ((uint32_t)(uint8_t)mbmi->ref_frame[1] << 16) ^
+       ((uint32_t)(uint8_t)mbmi->interp_fltr << 8) ^
+       (uint32_t)(uint8_t)mbmi->pb_mv_precision;
+  h ^= ((uint32_t)(uint8_t)mbmi->mode << 20) ^
+       ((uint32_t)(uint8_t)mbmi->refinemv_flag << 13) ^
+       ((uint32_t)(uint8_t)mbmi->use_amvd << 9) ^
+       ((uint32_t)(uint8_t)mbmi->interinter_comp.type << 4) ^
+       ((uint32_t)(uint8_t)mbmi->comp_group_idx << 3) ^
+       (uint32_t)(uint8_t)mbmi->skip_mode;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  return h & (SIMPLE_TRANS_PRED_CACHE_SIZE - 1);
+}
+
 // Compute the estimated RD cost for the motion vector with simple translation.
 static int64_t simple_translation_pred_rd(
     AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
     HandleInterModeArgs *args, int *ref_mv_idx, inter_mode_info *mode_info,
-    int64_t ref_best_rd, BLOCK_SIZE bsize, const int flex_mv_cost) {
+    int64_t ref_best_rd, BLOCK_SIZE bsize, const int flex_mv_cost,
+    SimpleTransPredCache *pred_cache) {
   MACROBLOCKD *xd = &x->e_mbd;
   MB_MODE_INFO *mbmi = xd->mi[0];
   MB_MODE_INFO_EXT *const mbmi_ext = x->mbmi_ext;
@@ -4008,6 +4078,38 @@ static int64_t simple_translation_pred_rd(
 
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
+  const uint64_t pred_mv0 = mbmi->mv[0].as_int;
+  const uint64_t pred_mv1 = is_comp_pred ? mbmi->mv[1].as_int : 0;
+  const int pred_ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
+  SimpleTransPredCacheEntry *pred_entry = NULL;
+  unsigned pred_entry_idx = 0;
+  const int cache_allowed = pred_cache != NULL && mbmi->bawp_flag[0] == 0 &&
+                            mbmi->bawp_flag[1] == 0 && !mbmi->skip_mode &&
+                            mbmi->refinemv_flag == 0;
+  if (cache_allowed) {
+    pred_entry_idx = simple_trans_pred_cache_hash(mbmi, pred_mv0, pred_mv1);
+    if (pred_cache->valid[pred_entry_idx] &&
+        simple_trans_pred_cache_match(&pred_cache->entries[pred_entry_idx],
+                                      mbmi, pred_mv0, pred_mv1)) {
+      SimpleTransPredCacheEntry *const e = &pred_cache->entries[pred_entry_idx];
+      x->pred_sse[pred_ref_idx] = e->pred_sse;
+      return RDCOST(x->rdmult, rd_stats->rate + e->est_rate, e->est_dist);
+    }
+    pred_entry = &pred_cache->entries[pred_entry_idx];
+    pred_entry->mv0 = pred_mv0;
+    pred_entry->mv1 = pred_mv1;
+    pred_entry->ref0 = (int8_t)mbmi->ref_frame[0];
+    pred_entry->ref1 = (int8_t)mbmi->ref_frame[1];
+    pred_entry->interp_fltr = (uint8_t)mbmi->interp_fltr;
+    pred_entry->pb_mv_precision = (uint8_t)mbmi->pb_mv_precision;
+    pred_entry->mode = (uint8_t)mbmi->mode;
+    pred_entry->refinemv_flag = (uint8_t)mbmi->refinemv_flag;
+    pred_entry->use_amvd = (uint8_t)mbmi->use_amvd;
+    pred_entry->comp_type = (uint8_t)mbmi->interinter_comp.type;
+    pred_entry->comp_group_idx = (uint8_t)mbmi->comp_group_idx;
+    pred_entry->cwp_idx = (uint8_t)mbmi->cwp_idx;
+    pred_entry->skip_mode = (uint8_t)mbmi->skip_mode;
+  }
 
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
                                 AVM_PLANE_Y, AVM_PLANE_Y);
@@ -4015,6 +4117,12 @@ static int64_t simple_translation_pred_rd(
   int64_t est_dist;
   model_rd_sb_fn[MODELRD_CURVFIT](cpi, bsize, x, xd, 0, 0, &est_rate, &est_dist,
                                   NULL, NULL, NULL, NULL, NULL);
+  if (pred_entry) {
+    pred_entry->est_rate = est_rate;
+    pred_entry->est_dist = est_dist;
+    pred_entry->pred_sse = x->pred_sse[pred_ref_idx];
+    pred_cache->valid[pred_entry_idx] = 1;
+  }
   return RDCOST(x->rdmult, rd_stats->rate + est_rate, est_dist);
 }
 
@@ -4108,7 +4216,8 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
                                      int64_t ref_best_rd,
                                      inter_mode_info *mode_info,
                                      BLOCK_SIZE bsize, const int *ref_set,
-                                     const int flex_mv_cost) {
+                                     const int flex_mv_cost,
+                                     SimpleTransPredCache *pred_cache) {
   AV2_COMMON *const cm = &cpi->common;
   const MACROBLOCKD *const xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
@@ -4170,7 +4279,7 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
       }
       idx_rdcost[i] = simple_translation_pred_rd(
           cpi, x, rd_stats, args, ref_mv_idx, mode_info, ref_best_rd, bsize,
-          flex_mv_cost);
+          flex_mv_cost, pred_cache);
     }
   }
 
@@ -6240,6 +6349,8 @@ static int64_t handle_inter_mode(
 
   int flex_mv_cost[NUM_MV_PRECISIONS] = { 0, 0, 0, 0, 0, 0, 0 };
   uint64_t idx_mask[BAWP_OPTION_CNT][NUM_MV_PRECISIONS] = { 0 };
+  SimpleTransPredCache pred_cache;
+  memset(pred_cache.valid, 0, sizeof(pred_cache.valid));
   if (is_pb_mv_prec_active) {
     const int down_ctx = av2_get_pb_mv_precision_down_context(cm, xd);
     const int mpp_flag_context = av2_get_mpp_flag_context(cm, xd);
@@ -6262,7 +6373,7 @@ static int64_t handle_inter_mode(
 
       idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
           cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
-          bsize, ref_set, flex_mv_cost[pb_mv_precision]);
+          bsize, ref_set, flex_mv_cost[pb_mv_precision], &pred_cache);
 
       if (cm->features.enable_bawp &&
           av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
@@ -6278,7 +6389,8 @@ static int64_t handle_inter_mode(
           idx_mask[bawp][pb_mv_precision] =
               ref_mv_idx_to_search(cpi, x, rd_stats, args, ref_best_rd,
                                    mode_info[bawp][pb_mv_precision], bsize,
-                                   ref_set, flex_mv_cost[pb_mv_precision]);
+                                   ref_set, flex_mv_cost[pb_mv_precision],
+                                   &pred_cache);
         }
         mbmi->bawp_flag[0] = 0;
       }
@@ -6290,7 +6402,7 @@ static int64_t handle_inter_mode(
 
     idx_mask[0][mbmi->max_mv_precision] = ref_mv_idx_to_search(
         cpi, x, rd_stats, args, ref_best_rd,
-        mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0);
+        mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0, &pred_cache);
 
     if (cm->features.enable_bawp &&
         av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
@@ -6300,7 +6412,8 @@ static int64_t handle_inter_mode(
         mbmi->bawp_flag[0] = bawp;
         idx_mask[bawp][mbmi->max_mv_precision] = ref_mv_idx_to_search(
             cpi, x, rd_stats, args, ref_best_rd,
-            mode_info[bawp][mbmi->max_mv_precision], bsize, ref_set, 0);
+            mode_info[bawp][mbmi->max_mv_precision], bsize, ref_set, 0,
+            &pred_cache);
       }
       mbmi->bawp_flag[0] = 0;
     }

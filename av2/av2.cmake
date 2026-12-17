@@ -13,6 +13,14 @@ if(AVM_AV2_AV2_CMAKE_)
 endif() # AVM_AV2_AV2_CMAKE_
 set(AVM_AV2_AV2_CMAKE_ 1)
 
+# Mark non-exported encoder object symbols hidden (measurement knob; off by
+# default). The exported encoder interface in av2_cx_iface.c stays default
+# visibility so exports_enc and test hooks remain intact.
+set(AVM_HIDE_ENCODER_SYMBOLS
+    OFF
+    CACHE BOOL
+          "Mark non-exported encoder objects hidden (-fvisibility=hidden).")
+
 list(
   APPEND
   AVM_AV2_COMMON_SOURCES
@@ -520,6 +528,15 @@ function(setup_av2_targets)
     target_sources(avm PRIVATE $<TARGET_OBJECTS:avm_av2_encoder>)
     if(BUILD_SHARED_LIBS)
       target_sources(avm_static PRIVATE $<TARGET_OBJECTS:avm_av2_encoder>)
+    endif()
+    if(AVM_HIDE_ENCODER_SYMBOLS)
+      target_compile_options(
+        avm_av2_encoder PRIVATE
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-fvisibility=hidden>")
+      # Keep the exported encoder interface symbols visible.
+      set_source_files_properties(
+        "${AVM_ROOT}/av2/av2_cx_iface.c"
+        PROPERTIES COMPILE_OPTIONS "-fvisibility=default")
     endif()
   endif()
 

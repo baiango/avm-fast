@@ -240,6 +240,19 @@ int av2_block_wavelet_energy_level(const AV2_COMP *cpi, MACROBLOCK *x,
   return clamp((int)round(energy), ENERGY_MIN, ENERGY_MAX);
 }
 
+typedef struct PerceptualQLadderCache {
+  int frame_type;
+  int base_qindex;
+  int bit_depth;
+  int is_screen_content_type;
+  int best_quality;
+  int worst_quality;
+  unsigned int valid_mask;
+  int qindex[ENERGY_SPAN];
+} PerceptualQLadderCache;
+
+static _Thread_local PerceptualQLadderCache q_ladder_cache;
+
 int av2_compute_q_from_energy_level_deltaq_mode(const AV2_COMP *const cpi,
                                                 int block_var_level) {
   int rate_level;
@@ -251,14 +264,44 @@ int av2_compute_q_from_energy_level_deltaq_mode(const AV2_COMP *const cpi,
   } else {
     rate_level = block_var_level;
   }
+  const int frame_type = cm->current_frame.frame_type;
   const int base_qindex = cm->quant_params.base_qindex;
-  int qindex_delta = av2_compute_qdelta_by_rate(
-      &cpi->rc, cm->current_frame.frame_type, base_qindex,
-      deltaq_rate_ratio[rate_level], cpi->is_screen_content_type,
-      cm->seq_params.bit_depth);
-
-  if ((base_qindex != 0) && ((base_qindex + qindex_delta) == 0)) {
-    qindex_delta = -base_qindex + 1;
+  const int bit_depth = cm->seq_params.bit_depth;
+  const int is_screen_content_type = cpi->is_screen_content_type;
+  const int best_quality = cpi->rc.best_quality;
+  const int worst_quality = cpi->rc.worst_quality;
+  PerceptualQLadderCache *const cache = &q_ladder_cache;
+  if (cache->frame_type != frame_type ||
+      cache->base_qindex != base_qindex || cache->bit_depth != bit_depth ||
+      cache->is_screen_content_type != is_screen_content_type ||
+      cache->best_quality != best_quality ||
+      cache->worst_quality != worst_quality) {
+    cache->frame_type = frame_type;
+    cache->base_qindex = base_qindex;
+    cache->bit_depth = bit_depth;
+    cache->is_screen_content_type = is_screen_content_type;
+    cache->best_quality = best_quality;
+    cache->worst_quality = worst_quality;
+    cache->valid_mask = 0;
   }
-  return base_qindex + qindex_delta;
+  const int level_index = block_var_level - ENERGY_MIN;
+  if (!(DELTA_Q_PERCEPTUAL_MODULATION == 1) || level_index < 0 ||
+      level_index >= ENERGY_SPAN ||
+      !(cache->valid_mask & (1u << level_index))) {
+    int qindex_delta = av2_compute_qdelta_by_rate(
+        &cpi->rc, cm->current_frame.frame_type, base_qindex,
+        deltaq_rate_ratio[rate_level], cpi->is_screen_content_type,
+        cm->seq_params.bit_depth);
+    if ((base_qindex != 0) && ((base_qindex + qindex_delta) == 0)) {
+      qindex_delta = -base_qindex + 1;
+    }
+    const int qindex = base_qindex + qindex_delta;
+    if (DELTA_Q_PERCEPTUAL_MODULATION == 1 && level_index >= 0 &&
+        level_index < ENERGY_SPAN) {
+      cache->qindex[level_index] = qindex;
+      cache->valid_mask |= 1u << level_index;
+    }
+    return qindex;
+  }
+  return cache->qindex[level_index];
 }

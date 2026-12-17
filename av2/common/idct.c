@@ -1063,16 +1063,32 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
                          : ((size == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
     reduced_width = IST_8x8_WIDTH;
   }
-  for (int j = 0; j < reduced_width; j++) {
-    int32_t resi = 0;
-    const int16_t *kernel_tmp = kernel;
-    int *srcPtr = src;
+  // Traverse row-first so each input is broadcast across eight adjacent
+  // output accumulators fed by contiguous weights. Every output keeps the
+  // original ascending input accumulation order.
+  for (int j = 0; j < reduced_width; j += 8) {
+    int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    int32_t a4 = 0, a5 = 0, a6 = 0, a7 = 0;
     for (int i = 0; i < reduced_height; i++) {
-      resi += *srcPtr++ * *kernel_tmp;
-      kernel_tmp += reduced_width;
+      const int32_t s = src[i];
+      const int16_t *k = kernel + i * reduced_width + j;
+      a0 += s * k[0];
+      a1 += s * k[1];
+      a2 += s * k[2];
+      a3 += s * k[3];
+      a4 += s * k[4];
+      a5 += s * k[5];
+      a6 += s * k[6];
+      a7 += s * k[7];
     }
-    *out++ = clamp_value(ROUND_POWER_OF_TWO_SIGNED(resi, shift), 8 + bd);
-    kernel++;
+    out[j + 0] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a0, shift), 8 + bd);
+    out[j + 1] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a1, shift), 8 + bd);
+    out[j + 2] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a2, shift), 8 + bd);
+    out[j + 3] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a3, shift), 8 + bd);
+    out[j + 4] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a4, shift), 8 + bd);
+    out[j + 5] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a5, shift), 8 + bd);
+    out[j + 6] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a6, shift), 8 + bd);
+    out[j + 7] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a7, shift), 8 + bd);
   }
 }
 

@@ -13,6 +13,10 @@
 #include <assert.h>
 #include <math.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "config/avm_dsp_rtcd.h"
 
 #include "avm_dsp/psnr.h"
@@ -83,11 +87,73 @@ static int64_t highbd_get_sse_shift(const uint16_t *a, int a_stride,
   return total_sse;
 }
 
+// Sum squared differences over a rectangular region. The 16x16 blocks of
+// highbd_get_sse can be summed directly in 64 bits: for 12-bit input each tile
+// contributes at most 256 * 4095^2 = 4292870400, which fits in uint32_t, so
+// this matches the sum of the original per-tile uint32_t results.
+static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
+                                     const uint16_t *b, int b_stride,
+                                     int width, int height) {
+#if defined(__aarch64__)
+  uint64x2_t sse64 = vdupq_n_u64(0);
+  int32x4_t q0 = vdupq_n_s32(0);
+  int32x4_t q1 = vdupq_n_s32(0);
+  int pending = 0;
+  uint64_t tail_sse = 0;
+  for (int y = 0; y < height; ++y) {
+    int x = 0;
+    while (x + 8 <= width) {
+      int nvec = (width - x) >> 3;
+      const int room = 32 - pending;
+      if (nvec > room) nvec = room;
+      const int xend = x + (nvec << 3);
+      for (; x < xend; x += 8) {
+        const int16x8_t d = vsubq_s16(
+            vreinterpretq_s16_u16(vld1q_u16(a + x)),
+            vreinterpretq_s16_u16(vld1q_u16(b + x)));
+        const int16x4_t dl = vget_low_s16(d);
+        q0 = vmlal_s16(q0, dl, dl);
+        q1 = vmlal_high_s16(q1, d, d);
+      }
+      pending += nvec;
+      if (pending == 32) {
+        sse64 = vpadalq_u32(sse64, vreinterpretq_u32_s32(q0));
+        sse64 = vpadalq_u32(sse64, vreinterpretq_u32_s32(q1));
+        q0 = vdupq_n_s32(0);
+        q1 = vdupq_n_s32(0);
+        pending = 0;
+      }
+    }
+    for (; x < width; ++x) {
+      const int diff = (int)a[x] - (int)b[x];
+      tail_sse += (uint64_t)((int64_t)diff * diff);
+    }
+    a += a_stride;
+    b += b_stride;
+  }
+  if (pending > 0) {
+    sse64 = vpadalq_u32(sse64, vreinterpretq_u32_s32(q0));
+    sse64 = vpadalq_u32(sse64, vreinterpretq_u32_s32(q1));
+  }
+  return tail_sse + vgetq_lane_u64(sse64, 0) + vgetq_lane_u64(sse64, 1);
+#else
+  uint64_t sse = 0;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int diff = (int)a[x] - (int)b[x];
+      sse += (uint64_t)((int64_t)diff * diff);
+    }
+    a += a_stride;
+    b += b_stride;
+  }
+  return sse;
+#endif
+}
+
 static int64_t highbd_get_sse(const uint16_t *a, int a_stride,
                               const uint16_t *b, int b_stride, int width,
                               int height) {
   int64_t total_sse = 0;
-  int x, y;
   const int dw = width % 16;
   const int dh = height % 16;
   unsigned int sse = 0;
@@ -103,17 +169,11 @@ static int64_t highbd_get_sse(const uint16_t *a, int a_stride,
                               width - dw, dh, &sse, &sum);
     total_sse += sse;
   }
-  for (y = 0; y < height / 16; ++y) {
-    const uint16_t *pa = a;
-    const uint16_t *pb = b;
-    for (x = 0; x < width / 16; ++x) {
-      avm_highbd_8_mse16x16(pa, a_stride, pb, b_stride, &sse);
-      total_sse += sse;
-      pa += 16;
-      pb += 16;
-    }
-    a += 16 * a_stride;
-    b += 16 * b_stride;
+  const int w16 = width - dw;
+  const int h16 = height - dh;
+  if (w16 > 0 && h16 > 0) {
+    total_sse += (int64_t)highbd_get_sse_batch(a, a_stride, b, b_stride, w16,
+                                               h16);
   }
   return total_sse;
 }

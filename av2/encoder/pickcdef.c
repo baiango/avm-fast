@@ -202,16 +202,15 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
 static uint64_t joint_strength_search(int *best_lev, int nb_strengths,
                                       uint64_t mse[][TOTAL_STRENGTHS],
                                       int sb_count,
-                                      CDEF_PICK_METHOD pick_method) {
+                                      CDEF_PICK_METHOD pick_method,
+                                      const int *greedy_lev,
+                                      const uint64_t *greedy_cost) {
   uint64_t best_tot_mse;
   int fast = (pick_method >= CDEF_FAST_SEARCH_LVL1 &&
               pick_method <= CDEF_FAST_SEARCH_LVL3);
   int i;
-  best_tot_mse = (uint64_t)1 << 63;
-  /* Greedy search: add one strength options at a time. */
-  for (i = 0; i < nb_strengths; i++) {
-    best_tot_mse = search_one(best_lev, i, mse, sb_count, pick_method);
-  }
+  memcpy(best_lev, greedy_lev, nb_strengths * sizeof(best_lev[0]));
+  best_tot_mse = greedy_cost[nb_strengths - 1];
   /* Trying to refine the greedy search by reconsidering each
      already-selected option. */
   if (!fast) {
@@ -230,15 +229,14 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
                                            int nb_strengths,
                                            uint64_t (**mse)[TOTAL_STRENGTHS],
                                            int sb_count,
-                                           CDEF_PICK_METHOD pick_method) {
-  uint64_t best_tot_mse;
+                                           CDEF_PICK_METHOD pick_method,
+                                           const int *greedy_lev0,
+                                           const int *greedy_lev1,
+                                           const uint64_t *greedy_cost) {
+  uint64_t best_tot_mse = greedy_cost[nb_strengths - 1];
   int i;
-  best_tot_mse = (uint64_t)1 << 63;
-  /* Greedy search: add one strength options at a time. */
-  for (i = 0; i < nb_strengths; i++) {
-    best_tot_mse =
-        search_one_dual(best_lev0, best_lev1, i, mse, sb_count, pick_method);
-  }
+  memcpy(best_lev0, greedy_lev0, nb_strengths * sizeof(best_lev0[0]));
+  memcpy(best_lev1, greedy_lev1, nb_strengths * sizeof(best_lev1[0]));
   /* Trying to refine the greedy search by reconsidering each
      already-selected option. */
   int total_iters = 4 * nb_strengths;
@@ -905,6 +903,23 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   }
   }
 
+  /* The greedy additions are prefixes of one sequence shared by all strength
+     counts, so compute them once and extend the immutable prefix per count. */
+  int greedy_lev0[CDEF_MAX_STRENGTHS];
+  int greedy_lev1[CDEF_MAX_STRENGTHS];
+  uint64_t greedy_cost[CDEF_MAX_STRENGTHS];
+  if (num_planes > 1) {
+    for (int i = 0; i < 8; i++) {
+      greedy_cost[i] = search_one_dual(greedy_lev0, greedy_lev1, i, mse,
+                                       sb_count, pick_method);
+    }
+  } else {
+    for (int i = 0; i < 8; i++) {
+      greedy_cost[i] =
+          search_one(greedy_lev0, i, mse[0], sb_count, pick_method);
+    }
+  }
+
   /* Search for different number of signalling bits. */
   int best_nb_strength = 0;
   uint64_t best_rd = UINT64_MAX;
@@ -915,11 +930,12 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     int best_lev1[CDEF_MAX_STRENGTHS] = { 0 };
     uint64_t tot_mse;
     if (num_planes > 1) {
-      tot_mse = joint_strength_search_dual(best_lev0, best_lev1, nb_strengths,
-                                           mse, sb_count, pick_method);
+      tot_mse = joint_strength_search_dual(
+          best_lev0, best_lev1, nb_strengths, mse, sb_count, pick_method,
+          greedy_lev0, greedy_lev1, greedy_cost);
     } else {
       tot_mse = joint_strength_search(best_lev0, nb_strengths, mse[0], sb_count,
-                                      pick_method);
+                                      pick_method, greedy_lev0, greedy_cost);
     }
 
     int luma_strength_less_4_count = 0;

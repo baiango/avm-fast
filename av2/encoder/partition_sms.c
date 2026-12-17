@@ -349,6 +349,9 @@ static const NN_CONFIG sms_nn_configs[SMS_N_BSIZE_SLOTS] = {
     { sms_b1_8, sms_b2_8, sms_b3_8 } },
 };
 
+static int sms_active_thresholds_safe(const AV2_COMP *cpi, const MACROBLOCK *x,
+                                      int slot);
+
 /* -------------------------------------------------------------------
  * Public API — Step 1: compute and cache MLP output
  * ------------------------------------------------------------------- */
@@ -369,9 +372,27 @@ void av2_sms_unified_compute(AV2_COMP *const cpi, MACROBLOCK *x,
   float feat[SMS_UNIFIED_IN_DIM];
   extract_sms_features(cpi, x, sms_tree, mi_row, mi_col, bsize, feat);
 
-  av2_nn_predict(feat, nn_config, 1, sms_tree->sms_unified_probs);
-  av2_nn_softmax(sms_tree->sms_unified_probs, sms_tree->sms_unified_probs,
-                 SMS_UNIFIED_N_CLASSES);
+  float *const probs = sms_tree->sms_unified_probs;
+  av2_nn_predict(feat, nn_config, 1, probs);
+  float top1 = probs[0], top2 = -1e30f;
+  int top_idx = 0;
+  for (int i = 1; i < SMS_UNIFIED_N_CLASSES; ++i) {
+    if (probs[i] > top1) {
+      top2 = top1;
+      top1 = probs[i];
+      top_idx = i;
+    } else if (probs[i] > top2) {
+      top2 = probs[i];
+    }
+  }
+  if (top1 - top2 > 8.0f && sms_active_thresholds_safe(cpi, x, slot)) {
+    /* Decisive logit gap: every non-top class is below 0.01 and the top class
+     * is above 0.99, so one-hot probabilities give identical gate decisions. */
+    for (int i = 0; i < SMS_UNIFIED_N_CLASSES; ++i)
+      probs[i] = (i == top_idx) ? 1.0f : 0.0f;
+  } else {
+    av2_nn_softmax(probs, probs, SMS_UNIFIED_N_CLASSES);
+  }
   sms_tree->sms_unified_valid = 1;
 }
 
@@ -426,6 +447,18 @@ static int sms_qp_bucket(int qindex, int bit_depth) {
 
 static int sms_res_bucket(const AV2_COMMON *cm) {
   return (AVMMIN(cm->width, cm->height) >= 2160) ? 1 : 0;
+}
+
+static int sms_active_thresholds_safe(const AV2_COMP *cpi, const MACROBLOCK *x,
+                                      int slot) {
+  const float hth = sms_horz_thresh[slot];
+  if (hth > 0.0f && !(hth > 0.01f && hth < 0.99f)) return 0;
+  const int rbucket = sms_res_bucket(&cpi->common);
+  const int qbucket =
+      sms_qp_bucket(x->qindex, cpi->common.seq_params.bit_depth);
+  const float vth = sms_vert_thresh[rbucket][qbucket][slot];
+  if (vth > 0.0f && !(vth > 0.01f && vth < 0.99f)) return 0;
+  return 1;
 }
 
 void av2_sms_unified_prune_vert(const AV2_COMP *cpi, const MACROBLOCK *x,

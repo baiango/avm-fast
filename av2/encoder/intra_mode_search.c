@@ -247,6 +247,8 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
   int num_modes = av2_intra_dip_modes(bsize);
   int has_transpose = av2_intra_dip_has_transpose(bsize);
   int num_transpose = has_transpose ? 2 : 1;
+  int dip_forced_transpose[INTRA_DIP_MODE_CNT];
+  for (int i = 0; i < INTRA_DIP_MODE_CNT; ++i) dip_forced_transpose[i] = -1;
 
 #if CONFIG_DIP_EXT_PRUNING
   int64_t dip_mode_model_rd[12] = { 0 };
@@ -258,6 +260,24 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
 
   rd_pick_intra_dip_sby_modelrd(cpi, x, bsize, mode_cost, intra_model_rds,
                                 dip_mode_model_rd);
+
+  if (num_transpose == 2 && block_size_wide[bsize] == block_size_high[bsize]) {
+    int boundary_close = 1;
+    for (int j = 0; j < 4; ++j) {
+      if (abs((int)mbmi->intra_dip_features[1 + j] -
+              (int)mbmi->intra_dip_features[5 + j]) > 1)
+        boundary_close = 0;
+    }
+    if (abs((int)mbmi->intra_dip_features[9] -
+            (int)mbmi->intra_dip_features[10]) > 1)
+      boundary_close = 0;
+    if (boundary_close) {
+      for (int ml = 0; ml < num_modes; ++ml) {
+        dip_forced_transpose[ml] =
+            dip_mode_model_rd[ml] <= dip_mode_model_rd[num_modes + ml] ? 0 : 1;
+      }
+    }
+  }
 
   // Evaluate pruning decision using intra_dip_features computed by modelrd
   // pass.
@@ -290,6 +310,9 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
   for (int transpose = 0; transpose < num_transpose; ++transpose) {
     for (int ml_mode = 0; ml_mode < num_modes; ++ml_mode) {
       int mode = get_intra_dip_mode(transpose, ml_mode);
+      if (dip_forced_transpose[ml_mode] >= 0 &&
+          transpose != dip_forced_transpose[ml_mode])
+        continue;
       mbmi->intra_dip_mode = mode;
 #if CONFIG_DIP_EXT_PRUNING
       if (!(dip_mode_bits & ((uint64_t)1 << mode))) continue;

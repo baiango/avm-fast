@@ -84,7 +84,7 @@ static AVM_INLINE int get_intra_dip_mode(int transpose, int ml_mode) {
  * \param[in]     x                     MACROBLOCK structure.
  * \param[in]     bsize                 Block size.
  * \param[in]     intra_dip_features    DIP features array.
- * \param[in]     dip_mode_model_log_rd Log RD values for DIP modes.
+ * \param[in]     dip_mode_model_rd     Integer model RD values for DIP modes.
  * \param[in]     best_rd               Best rate-distortion found so far.
  * \param[in]     best_model_rd         Best model rate-distortion found.
  * \param[in]     base_y_dc_delta_q     Base delta Q value of DC for luma plane.
@@ -93,7 +93,7 @@ static AVM_INLINE int get_intra_dip_mode(int transpose, int ml_mode) {
 static bool keep_intra_dip_mode(ThreadData *const td, const MACROBLOCK *const x,
                                 BLOCK_SIZE bsize,
                                 const uint16_t intra_dip_features[11],
-                                const float dip_mode_model_log_rd[12],
+                                const int64_t dip_mode_model_rd[12],
                                 int64_t best_rd, int64_t best_model_rd,
                                 int8_t base_y_dc_delta_q) {
   const MACROBLOCKD *const xd = &x->e_mbd;
@@ -139,7 +139,8 @@ static bool keep_intra_dip_mode(ThreadData *const td, const MACROBLOCK *const x,
   dip_pruning_in->inputs[3].values[0] = log2f((float)block_size_wide[bsize]);
   dip_pruning_in->inputs[3].values[1] = log2f((float)block_size_high[bsize]);
   for (int i = 0; i < 12; ++i) {
-    dip_pruning_in->inputs[4].values[i] = dip_mode_model_log_rd[i];
+    dip_pruning_in->inputs[4].values[i] =
+        log10f((float)AVMMAX(dip_mode_model_rd[i], 1));
   }
   float dip_prune_output = -1.0;
   intra_dip_mode_prune_tflite(&td->dip_pruning_model, &dip_prune_output,
@@ -152,7 +153,7 @@ static bool keep_intra_dip_mode(ThreadData *const td, const MACROBLOCK *const x,
 static void rd_pick_intra_dip_sby_modelrd(
     const AV2_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mode_cost,
     DIPModeRDInfo intra_model_rds[TOP_DIP_INTRA_MODEL_COUNT],
-    float dip_mode_model_log_rd[12]) {
+    int64_t dip_mode_model_rd[12]) {
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *mbmi = xd->mi[0];
 
@@ -170,8 +171,7 @@ static void rd_pick_intra_dip_sby_modelrd(
       int dip_index = ml_mode + transpose * num_modes;
       mbmi->intra_dip_mode = mode;
       const int64_t this_model_rd = intra_model_yrd(cpi, x, bsize, mode_cost);
-      dip_mode_model_log_rd[dip_index] =
-          log10f((float)AVMMAX(this_model_rd, 1));
+      dip_mode_model_rd[dip_index] = this_model_rd;
 
       for (int i = 0; i < TOP_DIP_INTRA_MODEL_COUNT; ++i) {
         if (this_model_rd < intra_model_rds[i].modelrd) {
@@ -246,7 +246,7 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
   int num_transpose = has_transpose ? 2 : 1;
 
 #if CONFIG_DIP_EXT_PRUNING
-  float dip_mode_model_log_rd[12] = { 0.0f };
+  int64_t dip_mode_model_rd[12] = { 0 };
 
   // Save baseline MB_MODE_INFO state since model RD evaluation modifies mbmi
   // fields.
@@ -254,12 +254,12 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
   DIPModeRDInfo intra_model_rds[TOP_DIP_INTRA_MODEL_COUNT];
 
   rd_pick_intra_dip_sby_modelrd(cpi, x, bsize, mode_cost, intra_model_rds,
-                                dip_mode_model_log_rd);
+                                dip_mode_model_rd);
 
   // Evaluate pruning decision using intra_dip_features computed by modelrd
   // pass.
   const bool pred_keep = keep_intra_dip_mode(
-      td, x, bsize, mbmi->intra_dip_features, dip_mode_model_log_rd, *best_rd,
+      td, x, bsize, mbmi->intra_dip_features, dip_mode_model_rd, *best_rd,
       *best_model_rd, cpi->common.seq_params.base_y_dc_delta_q);
 
   // Restore baseline mode info after ML pruning evaluation.

@@ -162,8 +162,6 @@ static int search_filter_offsets(
   int64_t ss_err[MAX_DF_OFFSETS + 1];
   memset(ss_err, 0xFF, sizeof(ss_err));  // Set each entry to -1
 
-  yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, plane);
-
   start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
                                           partial_frame, plane, dir);
   ss_err[offset_mid + ZERO_DF_OFFSET] = best_err;
@@ -331,6 +329,8 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     int64_t best_dual_sse = 0;
 
     // luma
+    // Snapshot the unfiltered luma plane once; every trial restores it.
+    yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y);
     // both directions same offset
     int offset = search_filter_offsets(
         sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
@@ -403,6 +403,8 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
                                         &lf->delta_side_v };
 
       for (int plane = AVM_PLANE_U; plane < num_planes; ++plane) {
+        // Snapshot the unfiltered chroma plane once for both passes.
+        yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, plane);
         no_deblocking_sse =
             get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
         zero_filter_sse[plane] = no_deblocking_sse;

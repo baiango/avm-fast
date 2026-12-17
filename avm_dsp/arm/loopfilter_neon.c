@@ -1025,3 +1025,168 @@ void avm_highbd_lpf_horizontal_generic_neon(
   hbd_lpf_asym_horizontal_4cols(*q_thresh, width_neg, filter, s, pitch, bd,
                                 is_lossless_neg, is_lossless_pos);
 }
+
+static const int32_t k_hbd_neg_mul[9][8] = {
+  { 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 0, 0, 0, 0, 0, 0, 0, 1 },
+  { 0, 0, 0, 0, 0, 0, 1, 2 },
+  { 0, 0, 0, 0, 0, 1, 2, 3 },
+  { 0, 0, 0, 0, 1, 2, 3, 4 },
+  { 0, 0, 0, 1, 2, 3, 4, 5 },
+  { 0, 0, 1, 2, 3, 4, 5, 6 },
+  { 0, 1, 2, 3, 4, 5, 6, 7 },
+  { 1, 2, 3, 4, 5, 6, 7, 8 }
+};
+static const int32_t k_hbd_pos_mul[9][8] = {
+  { 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 1, 0, 0, 0, 0, 0, 0, 0 },
+  { 2, 1, 0, 0, 0, 0, 0, 0 },
+  { 3, 2, 1, 0, 0, 0, 0, 0 },
+  { 4, 3, 2, 1, 0, 0, 0, 0 },
+  { 5, 4, 3, 2, 1, 0, 0, 0 },
+  { 6, 5, 4, 3, 2, 1, 0, 0 },
+  { 7, 6, 5, 4, 3, 2, 1, 0 },
+  { 8, 7, 6, 5, 4, 3, 2, 1 }
+};
+static const uint16_t k_hbd_neg_mask[9][8] = {
+  { 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 0, 0, 0, 0, 0, 0, 0, 0xffff },
+  { 0, 0, 0, 0, 0, 0, 0xffff, 0xffff },
+  { 0, 0, 0, 0, 0, 0xffff, 0xffff, 0xffff },
+  { 0, 0, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff },
+  { 0, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff },
+  { 0, 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff },
+  { 0, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff },
+  { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff }
+};
+static const uint16_t k_hbd_pos_mask[9][8] = {
+  { 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 0xffff, 0, 0, 0, 0, 0, 0, 0 },
+  { 0xffff, 0xffff, 0, 0, 0, 0, 0, 0 },
+  { 0xffff, 0xffff, 0xffff, 0, 0, 0, 0, 0 },
+  { 0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0 },
+  { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0 },
+  { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0, 0 },
+  { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0 },
+  { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff }
+};
+
+void avm_highbd_lpf_vertical_generic_neon(
+    uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos,
+    const uint16_t *q_thresh, const uint16_t *side_thresh, int bd,
+    int is_lossless_neg, int is_lossless_pos) {
+  const int filt_neg = (filt_width_neg >> 1) - 1;
+  const int filter = filt_choice_highbd(
+      s, 1, filt_width_neg, filt_width_pos, *q_thresh, *side_thresh,
+      s + 3 * pitch);
+  const int width_neg = AVMMIN(filter, filt_neg);
+  const int width_pos = filter;
+  if (width_neg < 1 || width_pos < 1) return;
+
+  const int width = AVMMAX(width_neg, width_pos);
+  const int q_thresh_clamp = *q_thresh * q_thresh_mults[width - 1];
+  const int maxval = hbd_lpf_maxval(bd);
+  const int delta_neg_mult = w_mult[width_neg - 1];
+  const int delta_pos_mult = w_mult[width_pos - 1];
+
+  if (!is_lossless_neg && !is_lossless_pos && width_neg <= 3 &&
+      width_pos <= 3) {
+    for (int r = 0; r < 4; r++) {
+      uint16_t *base = s + r * pitch;
+      int delta = (3 * (base[0] - base[-1]) - (base[1] - base[-2])) * 4;
+      delta = clamp(delta, -q_thresh_clamp, q_thresh_clamp);
+      const int delta_neg = delta * delta_neg_mult;
+      for (int i = 0; i < width_neg; i++) {
+        uint16_t *p = base + (-(i + 1));
+        *p = (uint16_t)clamp(
+            *p + ROUND_POWER_OF_TWO(delta_neg * (width_neg - i),
+                                    3 + DF_SHIFT),
+            0, maxval);
+      }
+      const int delta_pos = delta * delta_pos_mult;
+      for (int i = 0; i < width_pos; i++) {
+        uint16_t *p = base + i;
+        *p = (uint16_t)clamp(
+            *p - ROUND_POWER_OF_TWO(delta_pos * (width_pos - i),
+                                    3 + DF_SHIFT),
+            0, maxval);
+      }
+    }
+    return;
+  }
+
+  const int use_vec_neg = !is_lossless_neg && width_neg >= 4;
+  const int use_vec_pos = !is_lossless_pos && width_pos >= 4;
+  int32x4_t v_neg_mul_lo, v_neg_mul_hi, v_pos_mul_lo, v_pos_mul_hi;
+  uint16x8_t v_neg_mask, v_pos_mask;
+  if (use_vec_neg) {
+    v_neg_mul_lo = vld1q_s32(k_hbd_neg_mul[width_neg]);
+    v_neg_mul_hi = vld1q_s32(k_hbd_neg_mul[width_neg] + 4);
+    v_neg_mask = vld1q_u16(k_hbd_neg_mask[width_neg]);
+  }
+  if (use_vec_pos) {
+    v_pos_mul_lo = vld1q_s32(k_hbd_pos_mul[width_pos]);
+    v_pos_mul_hi = vld1q_s32(k_hbd_pos_mul[width_pos] + 4);
+    v_pos_mask = vld1q_u16(k_hbd_pos_mask[width_pos]);
+  }
+  const int32x4_t v_max = vdupq_n_s32(maxval);
+
+  for (int r = 0; r < 4; r++) {
+    uint16_t *base = s + r * pitch;
+    int delta = (3 * (base[0] - base[-1]) - (base[1] - base[-2])) * 4;
+    delta = clamp(delta, -q_thresh_clamp, q_thresh_clamp);
+
+    if (!is_lossless_neg) {
+      const int delta_neg = delta * delta_neg_mult;
+      if (use_vec_neg) {
+        const uint16x8_t px = vld1q_u16(base - 8);
+        const int32x4_t p_lo =
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(px)));
+        const int32x4_t p_hi =
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(px)));
+        const int32x4_t adj_lo = hbd_lpf_round_shift11(
+            vmulq_s32(vdupq_n_s32(delta_neg), v_neg_mul_lo));
+        const int32x4_t adj_hi = hbd_lpf_round_shift11(
+            vmulq_s32(vdupq_n_s32(delta_neg), v_neg_mul_hi));
+        const uint16x8_t res = vcombine_u16(
+            hbd_lpf_clip_u16(vaddq_s32(p_lo, adj_lo), v_max),
+            hbd_lpf_clip_u16(vaddq_s32(p_hi, adj_hi), v_max));
+        vst1q_u16(base - 8, vbslq_u16(v_neg_mask, res, px));
+      } else {
+        for (int i = 0; i < width_neg; i++) {
+          uint16_t *p = base + (-(i + 1));
+          *p = (uint16_t)clamp(
+              *p + ROUND_POWER_OF_TWO(delta_neg * (width_neg - i),
+                                      3 + DF_SHIFT),
+              0, maxval);
+        }
+      }
+    }
+    if (!is_lossless_pos) {
+      const int delta_pos = delta * delta_pos_mult;
+      if (use_vec_pos) {
+        const uint16x8_t px = vld1q_u16(base);
+        const int32x4_t p_lo =
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(px)));
+        const int32x4_t p_hi =
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(px)));
+        const int32x4_t adj_lo = hbd_lpf_round_shift11(
+            vmulq_s32(vdupq_n_s32(delta_pos), v_pos_mul_lo));
+        const int32x4_t adj_hi = hbd_lpf_round_shift11(
+            vmulq_s32(vdupq_n_s32(delta_pos), v_pos_mul_hi));
+        const uint16x8_t res = vcombine_u16(
+            hbd_lpf_clip_u16(vsubq_s32(p_lo, adj_lo), v_max),
+            hbd_lpf_clip_u16(vsubq_s32(p_hi, adj_hi), v_max));
+        vst1q_u16(base, vbslq_u16(v_pos_mask, res, px));
+      } else {
+        for (int i = 0; i < width_pos; i++) {
+          uint16_t *p = base + i;
+          *p = (uint16_t)clamp(
+              *p - ROUND_POWER_OF_TWO(delta_pos * (width_pos - i),
+                                      3 + DF_SHIFT),
+              0, maxval);
+        }
+      }
+    }
+  }
+}

@@ -961,6 +961,27 @@ void av2_highbd_apply_temporal_filter_c(
     plane_offset += mb_pels;
   }
 
+  // For 4:2:0, each chroma pixel adds a 2x2 block of luma square differences.
+  // Build that luma contribution plane once and share it between U and V.
+  const int share_luma_2x2 =
+      num_planes > 1 && mbd->plane[0].subsampling_x == 0 &&
+      mbd->plane[0].subsampling_y == 0 && mbd->plane[1].subsampling_x == 1 &&
+      mbd->plane[1].subsampling_y == 1;
+  uint64_t luma_2x2_sum[(BH / 2) * (BW / 2)];
+  if (share_luma_2x2) {
+    const int chroma_w = mb_width >> 1;
+    const int chroma_h = mb_height >> 1;
+    for (int y = 0; y < chroma_h; ++y) {
+      const uint32_t *const row0 = square_diff + (2 * y) * mb_width;
+      const uint32_t *const row1 = row0 + mb_width;
+      for (int x = 0; x < chroma_w; ++x) {
+        luma_2x2_sum[y * chroma_w + x] = (uint64_t)row0[2 * x] +
+                                         row0[2 * x + 1] + row1[2 * x] +
+                                         row1[2 * x + 1];
+      }
+    }
+  }
+
   // Get window size for pixel-wise filtering.
   assert(TF_WINDOW_LENGTH % 2 == 1);
   const int half_window = TF_WINDOW_LENGTH >> 1;
@@ -1011,6 +1032,8 @@ void av2_highbd_apply_temporal_filter_c(
     const int num_ref_pixels =
         TF_WINDOW_LENGTH * TF_WINDOW_LENGTH +
         (plane != 0 ? (1 << ss_y_shift) * (1 << ss_x_shift) : 0);
+    const int use_luma_2x2 =
+        share_luma_2x2 && plane != 0 && ss_y_shift == 1 && ss_x_shift == 1;
     const uint32_t *const plane_square_diff = square_diff + plane_offset;
 
     // Rolling horizontal window sums for the TF_WINDOW_LENGTH rows of the
@@ -1042,12 +1065,16 @@ void av2_highbd_apply_temporal_filter_c(
         // search is only done on Y-plane, so the information from Y-plane will
         // be more accurate.
         if (plane != 0) {
-          for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
-            for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
-              const int yy = (i << ss_y_shift) + ii;  // Y-coord on Y-plane.
-              const int xx = (j << ss_x_shift) + jj;  // X-coord on Y-plane.
-              const int ww = w << ss_x_shift;         // Width of Y-plane.
-              sum_square_diff += square_diff[yy * ww + xx];
+          if (use_luma_2x2) {
+            sum_square_diff += luma_2x2_sum[i * w + j];
+          } else {
+            for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
+              for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
+                const int yy = (i << ss_y_shift) + ii;  // Y-coord on Y-plane.
+                const int xx = (j << ss_x_shift) + jj;  // X-coord on Y-plane.
+                const int ww = w << ss_x_shift;         // Width of Y-plane.
+                sum_square_diff += square_diff[yy * ww + xx];
+              }
             }
           }
         }

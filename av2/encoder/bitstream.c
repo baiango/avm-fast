@@ -5906,11 +5906,11 @@ uint32_t write_multi_frame_header_obu(const MultiFrameHeader *mfh_param,
   return size;
 }
 
-static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
-                                        struct avm_write_bit_buffer *saved_wb,
-                                        int num_tgs, int start_tile_idx,
-                                        int end_tile_idx,
-                                        int *const largest_tile_id) {
+static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
+    AV2_COMP *const cpi, uint8_t *const dst,
+    struct avm_write_bit_buffer *saved_wb, int num_tgs, int start_tile_idx,
+    int end_tile_idx, int *const largest_tile_id,
+    const int *const num_filter_classes, int num_planes) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonTileParams *const tiles = &cm->tiles;
   avm_writer mode_bc;
@@ -5922,19 +5922,10 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
   const int tile_rows = tiles->rows;
   unsigned int max_tile_size = 0;
   unsigned int max_tile_col_size = 0;
-  const int num_planes = av2_num_planes(cm);
-  int num_filter_classes[MAX_MB_PLANE];
-  for (int p = 0; p < num_planes; ++p)
-    num_filter_classes[p] = cm->rst_info[p].num_filter_classes;
-  // int curr_tg_data_size = 0;
 
   *largest_tile_id = 0;
 
   uint8_t *tile_data_start = dst + total_size;
-  // Level monitoring spans tile groups. Other callers use the current group.
-  if (!cpi->level_params.keep_level_stats || is_stat_generation_stage(cpi)) {
-    cm->features.frame_symbol_count = 0;
-  }
   int tile_idx = 0;
   for (tile_row = 0; tile_row < tile_rows; tile_row++) {
     TileInfo tile_info;
@@ -5972,8 +5963,6 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
       unsigned int tile_size = mode_bc.pos;
       assert(tile_size >= AV2_MIN_TILE_SIZE_BYTES);
 
-      // curr_tg_data_size += (tile_size + (tile_idx < end_tile_idx  ? 0 :
-      // 4));
       buf->size = tile_size;
       if (tile_size > max_tile_size) {
         *largest_tile_id = tile_cols * tile_row + tile_col;
@@ -6020,6 +6009,58 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
   }
 
   return total_size;
+}
+
+static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
+                                        struct avm_write_bit_buffer *saved_wb,
+                                        int num_tgs, int start_tile_idx,
+                                        int end_tile_idx,
+                                        int *const largest_tile_id) {
+  AV2_COMMON *const cm = &cpi->common;
+  const CommonTileParams *const tiles = &cm->tiles;
+  avm_writer mode_bc;
+  const int tile_cols = tiles->cols;
+  const int tile_rows = tiles->rows;
+  const int num_planes = av2_num_planes(cm);
+  int num_filter_classes[MAX_MB_PLANE];
+  for (int p = 0; p < num_planes; ++p)
+    num_filter_classes[p] = cm->rst_info[p].num_filter_classes;
+
+  *largest_tile_id = 0;
+
+  // Level monitoring spans tile groups. Other callers use the current group.
+  if (!cpi->level_params.keep_level_stats || is_stat_generation_stage(cpi)) {
+    cm->features.frame_symbol_count = 0;
+  }
+
+  if (tile_cols != 1 || tile_rows != 1 || start_tile_idx != 0 ||
+      end_tile_idx != 0) {
+    return write_tilegroup_payload_multi(
+        cpi, dst, saved_wb, num_tgs, start_tile_idx, end_tile_idx,
+        largest_tile_id, num_filter_classes, num_planes);
+  }
+
+  TileInfo tile_info;
+  av2_tile_set_row(&tile_info, cm, 0);
+  av2_tile_set_col(&tile_info, cm, 0);
+  TileDataEnc *const this_tile = &cpi->tile_data[0];
+  cpi->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
+  mode_bc.allow_update_cdf = !cm->features.disable_cdf_update;
+  av2_reset_loop_restoration(&cpi->td.mb.e_mbd, 0, num_planes,
+                             num_filter_classes);
+  tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
+  avm_start_encode(&mode_bc, dst);
+  if (!cm->bru.frame_inactive_flag &&
+      !cm->bridge_frame_info.is_bridge_frame)
+    write_modes(cpi, &tile_info, &mode_bc, 0, 0);
+  avm_stop_encode(&mode_bc);
+  if (!av2_encoder_decoder_model_accumulate_frame_symbols(
+          &cm->features.frame_symbol_count, mode_bc.frame_symbol_count)) {
+    cpi->dm_frame_symbol_count_overflow = true;
+  }
+  const unsigned int tile_size = mode_bc.pos;
+  assert(tile_size >= AV2_MIN_TILE_SIZE_BYTES);
+  return tile_size;
 }
 
 static uint32_t write_tile_indices_in_tilegroup(

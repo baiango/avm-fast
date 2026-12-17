@@ -62,8 +62,9 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 
 // Row progress counters are written by one row's workers while the next row's
 // workers poll them; give each row its own 128-byte slot to avoid false sharing.
-// Word 0 is the completed column counter and word 1 is the row consumer's
-// cached safe-through frontier, written only by the worker encoding that row.
+// Word 0 is the completed column counter, word 1 is the row consumer's cached
+// safe-through frontier (written only by the worker encoding that row), and
+// word 2 is the wait threshold registered by a row consumer for this row.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
@@ -78,6 +79,11 @@ static AVM_INLINE int *row_mt_sync_cached_safe_cols(
   return row_mt_sync_finished_cols(row_mt_sync, row) + 1;
 }
 
+static AVM_INLINE int *row_mt_sync_wait_threshold(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return row_mt_sync_finished_cols(row_mt_sync, row) + 2;
+}
+
 void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
@@ -87,20 +93,28 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     if (c <= *cached_safe_cols) return;
     int *const num_finished_cols =
         row_mt_sync_finished_cols(row_mt_sync, r - 1);
-    // Progress is published with a release store before the writer signals,
-    // so an acquire load can usually skip the mutex entirely.
+    // Progress is published with a sequential-consistency store before the
+    // writer checks the wait threshold, so an acquire load can usually skip
+    // the mutex entirely.
     int finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
     int safe = finished - nsync;
     *cached_safe_cols = safe;
     if (c <= safe) return;
     pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
+    int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r - 1);
+    // Register the threshold before rechecking progress. Together with the
+    // sequential-consistency store of progress and load of the threshold in
+    // the writer, this handshake guarantees the writer either observes the
+    // registered threshold or the reader observes sufficient progress.
+    __atomic_store_n(wait_threshold, c + nsync, __ATOMIC_SEQ_CST);
 
     while (c > (finished = __atomic_load_n(num_finished_cols,
-                                           __ATOMIC_ACQUIRE)) -
+                                           __ATOMIC_SEQ_CST)) -
                    nsync) {
       pthread_cond_wait(&row_mt_sync->cond_[r - 1], mutex);
     }
+    __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
     *cached_safe_cols = finished - nsync;
     pthread_mutex_unlock(mutex);
   }
@@ -127,13 +141,17 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
   }
 
   if (sig) {
-    pthread_mutex_lock(&row_mt_sync->mutex_[r]);
-
-    __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, r), cur,
-                     __ATOMIC_RELEASE);
-
-    pthread_cond_signal(&row_mt_sync->cond_[r]);
-    pthread_mutex_unlock(&row_mt_sync->mutex_[r]);
+    int *const num_finished_cols =
+        row_mt_sync_finished_cols(row_mt_sync, r);
+    int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
+    __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
+    const int threshold =
+        __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
+    if (threshold != 0 && cur >= threshold) {
+      pthread_mutex_lock(&row_mt_sync->mutex_[r]);
+      pthread_cond_signal(&row_mt_sync->cond_[r]);
+      pthread_mutex_unlock(&row_mt_sync->mutex_[r]);
+    }
   }
 #else
   (void)row_mt_sync;
@@ -1348,6 +1366,8 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
+        __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
+                         __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;

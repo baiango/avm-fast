@@ -680,6 +680,23 @@ static INLINE PREDICTION_MODE get_single_mode(PREDICTION_MODE this_mode,
                  : compound_ref0_mode(this_mode);
 }
 
+// Evaluates av2_get_ref_pred_context() for all reference indices in one
+// backward sweep over the neighbor reference counts. The context of ref i
+// compares the count of ref i with the sum of counts of all refs after i.
+static AVM_INLINE void fill_ref_pred_contexts(
+    const MACROBLOCKD *xd, int n_refs,
+    avm_cdf_prob ctx[INTER_REFS_PER_FRAME]) {
+  const uint8_t *const ref_counts = &xd->neighbors_ref_counts[0];
+  int next_refs_count = 0;
+  for (int i = n_refs - 1; i >= 0; --i) {
+    const int this_ref_count = ref_counts[i];
+    ctx[i] = (this_ref_count == next_refs_count)
+                 ? 1
+                 : ((this_ref_count < next_refs_count) ? 0 : 2);
+    next_refs_count += this_ref_count;
+  }
+}
+
 static AVM_INLINE void estimate_ref_frame_costs(
     const AV2_COMMON *cm, const MACROBLOCKD *xd, const ModeCosts *mode_costs,
     int segment_id, unsigned int *ref_costs_single,
@@ -727,19 +744,26 @@ static AVM_INLINE void estimate_ref_frame_costs(
       ref_costs_single[i] = base_cost;
 
     const int n_refs = cm->ref_frames_info.num_total_refs;
+    avm_cdf_prob ref_pred_ctx[INTER_REFS_PER_FRAME];
+    fill_ref_pred_contexts(xd, n_refs, ref_pred_ctx);
+    // Shared prefix sum of the zero bits of the single-ref tree. For ref i
+    // the coded path is all zero bits for j < i followed by a one bit at i
+    // (except the last reference, which is implicit).
+    unsigned int single_prefix = base_cost;
     for (int i = 0; i < n_refs; i++) {
       if (cm->bru.enabled && i == cm->bru.update_ref_idx) {
         ref_costs_single[i] = INT_MAX;  // set bru ref cost max to prevent
                                         // inter pred from bru ref frames
         continue;
       }
-      for (int j = 0; j <= AVMMIN(i, n_refs - 2); j++) {
-        if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-          continue;
-        }
-        avm_cdf_prob ctx = av2_get_ref_pred_context(xd, j, n_refs);
-        const int bit = i == j;
-        ref_costs_single[i] += mode_costs->single_ref_cost[ctx][j][bit];
+      const int has_one_bit = i < n_refs - 1;
+      ref_costs_single[i] =
+          single_prefix +
+          (has_one_bit ? mode_costs->single_ref_cost[ref_pred_ctx[i]][i][1]
+                       : 0);
+      if (has_one_bit) {
+        single_prefix +=
+            mode_costs->single_ref_cost[ref_pred_ctx[i]][i][0];
       }
     }
 
@@ -753,6 +777,22 @@ static AVM_INLINE void estimate_ref_frame_costs(
       }
 
       int use_same_ref_comp = cm->ref_frames_info.num_same_ref_compound > 0;
+      // Prefix costs of the zero bits for the first compound reference.
+      // They are shared by all rows whose first reference index exceeds j.
+      unsigned int comp_ref0_prefix[INTER_REFS_PER_FRAME];
+      unsigned int ref0_prefix = 0;
+      for (int j = 0; j < n_refs; j++) {
+        comp_ref0_prefix[j] = ref0_prefix;
+        if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
+          continue;
+        }
+        const int implicit_ref0 =
+            j >= RANKED_REF0_TO_PRUNE - 1 ||
+            (j >= n_refs - 2 && j >= cm->ref_frames_info.num_same_ref_compound);
+        if (!implicit_ref0) {
+          ref0_prefix += mode_costs->comp_ref0_cost[ref_pred_ctx[j]][j][0];
+        }
+      }
       for (int i = 0; i < n_refs + use_same_ref_comp - 1; i++) {
         if (i >= RANKED_REF0_TO_PRUNE) break;
         if (cm->bru.enabled && i == cm->bru.update_ref_idx) {
@@ -760,24 +800,24 @@ static AVM_INLINE void estimate_ref_frame_costs(
         }
         if (i == n_refs - 1 && i >= cm->ref_frames_info.num_same_ref_compound)
           break;
-        int prev_cost = base_cost;
-        for (int j = 0; j < n_refs; j++) {
+        unsigned int prev_cost = base_cost + comp_ref0_prefix[i];
+        for (int j = i; j < n_refs; j++) {
           int implicit_ref0_bit =
               j >= RANKED_REF0_TO_PRUNE - 1 ||
               (i == j && i < cm->ref_frames_info.num_same_ref_compound &&
                i + 1 >= cm->ref_frames_info.num_same_ref_compound &&
                i >= n_refs - 2);
           int implicit_ref0_ref1_bits =
-              j >= n_refs - 2 && j >= cm->ref_frames_info.num_same_ref_compound;
-          if (j <= i) {
+              j >= n_refs - 2 &&
+              j >= cm->ref_frames_info.num_same_ref_compound;
+          if (j == i) {
             if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
               continue;
             }
             // Keep track of the cost to encode the first reference
-            avm_cdf_prob ctx = av2_get_ref_pred_context(xd, j, n_refs);
-            const int bit = i == j;
             if (!implicit_ref0_bit && !implicit_ref0_ref1_bits)
-              prev_cost += mode_costs->comp_ref0_cost[ctx][j][bit];
+              prev_cost +=
+                  mode_costs->comp_ref0_cost[ref_pred_ctx[j]][j][1];
           }
           if (j > i ||
               (j == i && i < cm->ref_frames_info.num_same_ref_compound)) {
@@ -789,7 +829,7 @@ static AVM_INLINE void estimate_ref_frame_costs(
                 ref_costs_comp[j][i] = INT_MAX;
                 continue;
               }
-              avm_cdf_prob ctx = av2_get_ref_pred_context(xd, j, n_refs);
+              avm_cdf_prob ctx = ref_pred_ctx[j];
               const int bit_type =
                   av2_get_compound_ref_bit_type(&cm->ref_frames_info, i, j);
               if (cm->bru.enabled &&

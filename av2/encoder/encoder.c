@@ -2240,8 +2240,8 @@ static void av2_cfl_predict_hbd_pre_analysis(const int16_t *ac_buf_q3,
   }
 }
 
-static void av2_cfl_predict_hbd_dc(const uint16_t *src, uint16_t *dst,
-                                   int src_stride, int width, int height) {
+static int cfl_block_dc_value(const uint16_t *src, int src_stride, int width,
+                              int height) {
   int dc_val = 0;
   const uint16_t *chroma = src;
   for (int i = 0; i < width; ++i) {
@@ -2254,13 +2254,35 @@ static void av2_cfl_predict_hbd_dc(const uint16_t *src, uint16_t *dst,
     chroma += src_stride;
   }
 
-  dc_val = dc_val / (width + height);
+  return dc_val / (width + height);
+}
+
+static void av2_cfl_predict_hbd_dc(const uint16_t *src, uint16_t *dst,
+                                   int src_stride, int width, int height) {
+  const int dc_val = cfl_block_dc_value(src, src_stride, width, height);
   for (int j = 0; j < height; ++j) {
     for (int i = 0; i < width; ++i) {
       dst[i] = dc_val;
     }
     dst += CFL_BUF_LINE;
   }
+}
+
+static int64_t av2_cfl_predict_hbd_sad(const int16_t *ac_buf_q3,
+                                       const uint16_t *src, int src_stride,
+                                       int dc_val, int alpha_q3, int bit_depth,
+                                       int width, int height) {
+  int sad = 2;
+  for (int j = 0; j < height; ++j) {
+    for (int i = 0; i < width; ++i) {
+      const int pred = clip_pixel_highbd(
+          get_scaled_luma_q0(alpha_q3, ac_buf_q3[i]) + dc_val, bit_depth);
+      sad += abs(pred - src[i]);
+    }
+    ac_buf_q3 += CFL_BUF_LINE;
+    src += src_stride;
+  }
+  return sad;
 }
 
 static void cfl_luma_subsampling_420_hbd_c(const uint16_t *input,
@@ -2354,16 +2376,25 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
             (blk_w >> subsampling_x) * (blk_h >> subsampling_y));
         for (int comp = 0; comp < 2; comp++) {
           uint16_t *const this_chroma = this_src_chroma[comp];
-          av2_cfl_predict_hbd_dc(this_chroma - chroma_stride, dc_buf_q3,
-                                 chroma_stride, blk_w >> subsampling_x,
-                                 blk_h >> subsampling_y);
-          av2_cfl_predict_hbd_pre_analysis(ac_buf_q3, dc_buf_q3, CFL_BUF_LINE,
-                                           alpha[comp], bd,
-                                           blk_w >> subsampling_x,
-                                           blk_h >> subsampling_y);
-          int64_t filter_cost =
-              compute_sad(dc_buf_q3, this_chroma, blk_w >> 1, blk_h >> 1, 2,
-                          chroma_stride);
+          int64_t filter_cost;
+          if (subsampling_x == 1 && subsampling_y == 1) {
+            const int dc_val = cfl_block_dc_value(
+                this_chroma - chroma_stride, chroma_stride, blk_w >> 1,
+                blk_h >> 1);
+            filter_cost = av2_cfl_predict_hbd_sad(
+                ac_buf_q3, this_chroma, chroma_stride, dc_val, alpha[comp], bd,
+                blk_w >> 1, blk_h >> 1);
+          } else {
+            av2_cfl_predict_hbd_dc(this_chroma - chroma_stride, dc_buf_q3,
+                                   chroma_stride, blk_w >> subsampling_x,
+                                   blk_h >> subsampling_y);
+            av2_cfl_predict_hbd_pre_analysis(ac_buf_q3, dc_buf_q3, CFL_BUF_LINE,
+                                             alpha[comp], bd,
+                                             blk_w >> subsampling_x,
+                                             blk_h >> subsampling_y);
+            filter_cost = compute_sad(dc_buf_q3, this_chroma, blk_w >> 1,
+                                      blk_h >> 1, 2, chroma_stride);
+          }
           cost[filter_type] = cost[filter_type] + filter_cost;
         }
       }

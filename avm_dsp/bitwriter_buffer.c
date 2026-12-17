@@ -53,17 +53,52 @@ void avm_wb_overwrite_bit(struct avm_write_bit_buffer *wb, int bit) {
   wb->bit_offset = off + 1;
 }
 
+static AVM_INLINE void wb_write_literal_bits(struct avm_write_bit_buffer *wb,
+                                              uint32_t data, int bits) {
+  assert(bits >= 0 && bits <= 32);
+  if (bits == 0) return;
+  uint8_t *const bit_buffer = wb->bit_buffer;
+  uint32_t off = wb->bit_offset;
+  const int bit_in_byte = (int)(off & 7);
+  const uint32_t v =
+      bits == 32 ? data : (data & (((uint32_t)1 << bits) - 1));
+  int remaining = bits;
+  uint32_t value = v;
+  if (bit_in_byte != 0) {
+    const int room = 8 - bit_in_byte;
+    const int take = remaining < room ? remaining : room;
+    const int shift = room - take;
+    const uint8_t mask = (uint8_t)(((1u << take) - 1) << shift);
+    const uint32_t top = value >> (remaining - take);
+    bit_buffer[off >> 3] = (uint8_t)((bit_buffer[off >> 3] & ~mask) |
+                                     ((uint8_t)(top << shift) & mask));
+    off += take;
+    remaining -= take;
+    value &= ((uint32_t)1 << remaining) - 1;
+  }
+  int byte_pos = (int)(off >> 3);
+  while (remaining >= 8) {
+    remaining -= 8;
+    bit_buffer[byte_pos++] = (uint8_t)(value >> remaining);
+    value &= ((uint32_t)1 << remaining) - 1;
+    off += 8;
+  }
+  if (remaining > 0) {
+    bit_buffer[byte_pos] = (uint8_t)(value << (8 - remaining));
+    off += remaining;
+  }
+  wb->bit_offset = off;
+}
+
 void avm_wb_write_literal(struct avm_write_bit_buffer *wb, int data, int bits) {
   assert(bits <= 31);
-  int bit;
-  for (bit = bits - 1; bit >= 0; bit--) avm_wb_write_bit(wb, (data >> bit) & 1);
+  wb_write_literal_bits(wb, (uint32_t)data, bits);
 }
 
 void avm_wb_write_unsigned_literal(struct avm_write_bit_buffer *wb,
                                    uint32_t data, int bits) {
   assert(bits <= 32);
-  int bit;
-  for (bit = bits - 1; bit >= 0; bit--) avm_wb_write_bit(wb, (data >> bit) & 1);
+  wb_write_literal_bits(wb, data, bits);
 }
 
 void avm_wb_overwrite_literal(struct avm_write_bit_buffer *wb, int data,

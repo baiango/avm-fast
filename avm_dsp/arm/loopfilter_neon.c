@@ -18,6 +18,8 @@
 #include "avm/avm_integer.h"
 #include "avm_dsp/arm/mem_neon.h"
 #include "avm_dsp/arm/transpose_neon.h"
+#include "avm_dsp/avm_dsp_common.h"
+#include "avm_dsp/loopfilter.h"
 
 static INLINE uint8x8_t lpf_mask(uint8x8_t p3q3, uint8x8_t p2q2, uint8x8_t p1q1,
                                  uint8x8_t p0q0, const uint8_t blimit,
@@ -939,4 +941,87 @@ void avm_lpf_horizontal_4_neon(uint8_t *src, int stride, const uint8_t *blimit,
 
   store_u8x4_strided_x2(src - 1 * stride, 1 * stride, p0q0);
   store_u8x4_strided_x2(src - 2 * stride, 3 * stride, p1q1);
+}
+
+// ---------------------------------------------------------------------------
+// High-bit-depth generic edge filters.
+// ---------------------------------------------------------------------------
+
+static INLINE int hbd_lpf_maxval(int bd) {
+  switch (bd) {
+    case 10: return 1023;
+    case 12: return 4095;
+    case 8:
+    default: return 255;
+  }
+}
+
+static INLINE int32x4_t hbd_lpf_round_shift11(int32x4_t v) {
+  return vshlq_s32(vaddq_s32(v, vdupq_n_s32(1 << (3 + DF_SHIFT - 1))),
+                   vdupq_n_s32(-(3 + DF_SHIFT)));
+}
+
+static INLINE uint16x4_t hbd_lpf_clip_u16(int32x4_t v, int32x4_t v_max) {
+  v = vminq_s32(vmaxq_s32(v, vdupq_n_s32(0)), v_max);
+  return vmovn_u32(vreinterpretq_u32_s32(v));
+}
+
+static INLINE void hbd_lpf_asym_horizontal_4cols(
+    int q_threshold, int width_neg, int width_pos, uint16_t *s, int pitch,
+    int bd, int is_lossless_neg, int is_lossless_pos) {
+  if (width_neg < 1 || width_pos < 1) return;
+  const int width = AVMMAX(width_neg, width_pos);
+  const int q_thresh_clamp = q_threshold * q_thresh_mults[width - 1];
+  const int32x4_t v_clamp = vdupq_n_s32(q_thresh_clamp);
+  const int32x4_t v_max = vdupq_n_s32(hbd_lpf_maxval(bd));
+
+  const int32x4_t c0 = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(s)));
+  const int32x4_t cm1 =
+      vreinterpretq_s32_u32(vmovl_u16(vld1_u16(s - pitch)));
+  const int32x4_t cp1 =
+      vreinterpretq_s32_u32(vmovl_u16(vld1_u16(s + pitch)));
+  const int32x4_t cm2 =
+      vreinterpretq_s32_u32(vmovl_u16(vld1_u16(s - 2 * pitch)));
+
+  int32x4_t delta = vsubq_s32(vmulq_n_s32(vsubq_s32(c0, cm1), 3),
+                              vsubq_s32(cp1, cm2));
+  delta = vshlq_n_s32(delta, 2);
+  delta = vmaxq_s32(vminq_s32(delta, v_clamp), vnegq_s32(v_clamp));
+
+  if (!is_lossless_neg) {
+    const int32x4_t delta_neg =
+        vmulq_n_s32(delta, w_mult[width_neg - 1]);
+    for (int i = 0; i < width_neg; i++) {
+      uint16_t *p = s + (-(i + 1)) * pitch;
+      const int32x4_t cur = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(p)));
+      const int32x4_t adj =
+          hbd_lpf_round_shift11(vmulq_n_s32(delta_neg, width_neg - i));
+      vst1_u16(p, hbd_lpf_clip_u16(vaddq_s32(cur, adj), v_max));
+    }
+  }
+  if (!is_lossless_pos) {
+    const int32x4_t delta_pos =
+        vmulq_n_s32(delta, w_mult[width_pos - 1]);
+    for (int i = 0; i < width_pos; i++) {
+      uint16_t *p = s + i * pitch;
+      const int32x4_t cur = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(p)));
+      const int32x4_t adj =
+          hbd_lpf_round_shift11(vmulq_n_s32(delta_pos, width_pos - i));
+      vst1_u16(p, hbd_lpf_clip_u16(vsubq_s32(cur, adj), v_max));
+    }
+  }
+}
+
+void avm_highbd_lpf_horizontal_generic_neon(
+    uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos,
+    const uint16_t *q_thresh, const uint16_t *side_thresh, int bd,
+    int is_lossless_neg, int is_lossless_pos) {
+  const int filt_neg = (filt_width_neg >> 1) - 1;
+  const int filter = filt_choice_highbd(s, pitch, filt_width_neg,
+                                        filt_width_pos, *q_thresh,
+                                        *side_thresh, s + 4 - 1);
+  const int width_neg = AVMMIN(filter, filt_neg);
+  if (filter < 1 || width_neg < 1) return;
+  hbd_lpf_asym_horizontal_4cols(*q_thresh, width_neg, filter, s, pitch, bd,
+                                is_lossless_neg, is_lossless_pos);
 }

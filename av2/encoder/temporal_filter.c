@@ -927,13 +927,30 @@ static INLINE void tf_row_window_sums(const uint32_t *src, const int width,
  * Nothing returned, But the contents of `accum`, `pred` and 'count'
  * will be modified.
  */
+static INLINE void tf_compute_decay_factors(const int num_planes,
+                                            const double *noise_levels,
+                                            const int q_factor,
+                                            const int filter_strength,
+                                            double *const decay_factor) {
+  // Smaller q -> smaller filtering weight.
+  const double q_decay =
+      CLIP(pow((double)q_factor / TF_Q_DECAY_THRESHOLD, 2), 1e-5, 1);
+  // Smaller strength -> smaller filtering weight.
+  const double s_decay =
+      CLIP(pow((double)filter_strength / TF_STRENGTH_THRESHOLD, 2), 1e-5, 1);
+  for (int plane = 0; plane < num_planes; plane++) {
+    // Larger noise -> larger filtering weight.
+    const double n_decay = 0.5 + log(2 * noise_levels[plane] + 5.0);
+    decay_factor[plane] = 1.0 / (n_decay * q_decay * s_decay);
+  }
+}
+
 static void tf_apply_temporal_filter_c_impl(
     const YV12_BUFFER_CONFIG *frame_to_filter, const MACROBLOCKD *mbd,
     const BLOCK_SIZE block_size, const int mb_row, const int mb_col,
-    const int num_planes, const double *noise_levels, const MV *subblock_mvs,
-    const int *subblock_mses, const int q_factor, const int filter_strength,
-    uint32_t *square_diff, const uint16_t *pred, uint32_t *accum,
-    uint16_t *count) {
+    const int num_planes, const double *decay_factor, const MV *subblock_mvs,
+    const int *subblock_mses, uint32_t *square_diff, const uint16_t *pred,
+    uint32_t *accum, uint16_t *count) {
   // Block information.
   const int mb_height = block_size_high[block_size];
   const int mb_width = block_size_wide[block_size];
@@ -986,22 +1003,6 @@ static void tf_apply_temporal_filter_c_impl(
                                    TF_SEARCH_ERROR_NORM_WEIGHT);
   const double weight_factor =
       (double)TF_WINDOW_BLOCK_BALANCE_WEIGHT * inv_factor;
-
-  // Decay factors for non-local mean approach.
-  double decay_factor[MAX_MB_PLANE] = { 0 };
-  // Smaller q -> smaller filtering weight.
-  const double q_decay =
-      CLIP(pow((double)q_factor / TF_Q_DECAY_THRESHOLD, 2), 1e-5, 1);
-
-  // Smaller strength -> smaller filtering weight.
-  const double s_decay =
-      CLIP(pow((double)filter_strength / TF_STRENGTH_THRESHOLD, 2), 1e-5, 1);
-
-  for (int plane = 0; plane < num_planes; plane++) {
-    // Larger noise -> larger filtering weight.
-    const double n_decay = 0.5 + log(2 * noise_levels[plane] + 5.0);
-    decay_factor[plane] = 1.0 / (n_decay * q_decay * s_decay);
-  }
 
   // Figure out each 16x16 block's d_factor beforehand.
   // Number of 16x16 blocks within one 64x64 TF block is 16.
@@ -1142,12 +1143,15 @@ void av2_highbd_apply_temporal_filter_c(
   const int mb_height = block_size_high[block_size];
   const int mb_width = block_size_wide[block_size];
   const int mb_pels = mb_height * mb_width;
+  double decay_factor[MAX_MB_PLANE] = { 0 };
+  tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
+                           decay_factor);
   uint32_t *square_diff =
       avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
   tf_apply_temporal_filter_c_impl(
       frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-      noise_levels, subblock_mvs, subblock_mses, q_factor, filter_strength,
-      square_diff, pred, accum, count);
+      decay_factor, subblock_mvs, subblock_mses, square_diff, pred, accum,
+      count);
   avm_free(square_diff);
 }
 
@@ -1309,6 +1313,9 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
 #if defined(__ARM_NEON)
   uint32_t *square_diff =
       avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
+  double decay_factor[MAX_MB_PLANE] = { 0 };
+  tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
+                           decay_factor);
 #endif
 
   // Do filtering.
@@ -1364,8 +1371,8 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
 #if defined(__ARM_NEON)
           tf_apply_temporal_filter_c_impl(
               frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-              noise_levels, subblock_mvs, subblock_mses, q_factor,
-              filter_strength, square_diff, pred, accum, count);
+              decay_factor, subblock_mvs, subblock_mses, square_diff, pred,
+              accum, count);
 #else
           if (!is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
               TF_WINDOW_LENGTH == 5) {

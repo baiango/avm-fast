@@ -31,6 +31,11 @@
 #include <arm_neon.h>
 #endif
 
+#if HAVE_NEON
+uint64_t avm_sum_sse_2d_i16_neon_bounded(const int16_t *src, int src_stride,
+                                         int width, int height, int *sum);
+#endif
+
 struct rdcost_block_args {
   const AV2_COMP *cpi;
   MACROBLOCK *x;
@@ -216,7 +221,17 @@ static INLINE int64_t pixel_diff_stats(
   diff += ((blk_row * diff_stride + blk_col) << MI_SIZE_LOG2);
   uint64_t sse = 0;
   int sum = 0;
+#if HAVE_NEON
+  if (visible_cols >= 32) {
+    sse = avm_sum_sse_2d_i16_neon_bounded(diff, diff_stride, visible_cols,
+                                          visible_rows, &sum);
+  } else {
+    sse = avm_sum_sse_2d_i16(diff, diff_stride, visible_cols, visible_rows,
+                             &sum);
+  }
+#else
   sse = avm_sum_sse_2d_i16(diff, diff_stride, visible_cols, visible_rows, &sum);
+#endif
   if (visible_cols > 0 && visible_rows > 0) {
     avm_clear_system_state();
     double norm_factor = 1.0 / (visible_cols * visible_rows);

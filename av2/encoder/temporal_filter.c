@@ -1052,68 +1052,75 @@ static void tf_apply_temporal_filter_c_impl(
 
     // Perform filtering.
     int pred_idx = 0;
+    const int span_w = w / 4;
     for (int i = 0; i < h; ++i) {
-      for (int j = 0; j < w; ++j) {
-        // non-local mean approach
-        uint64_t sum_square_diff = vsum[j];
+      const int y32 = i / (h / 2);
+      const int y16 = (i % (h / 2)) / (h / 4);
+      const int row_subblock_base = y32 * 8 + y16 * 2;
+      for (int span = 0; span < 4; ++span) {
+        const int x_part = (span < 2 ? 0 : 4) + (span & 1);
+        const int subblock_idx = row_subblock_base + x_part;
+        const double block_error = (double)subblock_mses[subblock_idx];
+        const double span_d_factor = d_factor[subblock_idx];
+        const int j_begin = span * span_w;
+        const int j_end = j_begin + span_w;
+        for (int j = j_begin; j < j_end; ++j) {
+          // non-local mean approach
+          uint64_t sum_square_diff = vsum[j];
 
-        // Filter U-plane and V-plane using Y-plane. This is because motion
-        // search is only done on Y-plane, so the information from Y-plane will
-        // be more accurate.
-        if (plane != 0) {
-          if (use_luma_2x2) {
-            sum_square_diff += luma_2x2_sum[i * w + j];
-          } else {
-            for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
-              for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
-                const int yy = (i << ss_y_shift) + ii;  // Y-coord on Y-plane.
-                const int xx = (j << ss_x_shift) + jj;  // X-coord on Y-plane.
-                const int ww = w << ss_x_shift;         // Width of Y-plane.
-                sum_square_diff += square_diff[yy * ww + xx];
+          // Filter U-plane and V-plane using Y-plane. This is because motion
+          // search is only done on Y-plane, so the information from Y-plane
+          // will be more accurate.
+          if (plane != 0) {
+            if (use_luma_2x2) {
+              sum_square_diff += luma_2x2_sum[i * w + j];
+            } else {
+              for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
+                for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
+                  const int yy =
+                      (i << ss_y_shift) + ii;  // Y-coord on Y-plane.
+                  const int xx =
+                      (j << ss_x_shift) + jj;  // X-coord on Y-plane.
+                  const int ww = w << ss_x_shift;  // Width of Y-plane.
+                  sum_square_diff += square_diff[yy * ww + xx];
+                }
               }
             }
           }
+
+          // Scale down the difference for high bit depth input.
+          if (mbd->bd > 8) sum_square_diff >>= ((mbd->bd - 8) * 2);
+
+          // Combine window error and block error, and normalize it.
+          const double window_error =
+              (double)sum_square_diff / num_ref_pixels;
+          const double combined_error =
+              weight_factor * window_error + block_error * inv_factor;
+
+          // Compute filter weight.
+          const double scaled_error = AVMMIN(
+              combined_error * span_d_factor * decay_factor[plane], 7);
+          const double pos = scaled_error * (1024.0 / 7.0);
+          int table_idx = (int)pos;
+          if (table_idx > 1023) table_idx = 1023;
+          const double frac = pos - table_idx;
+          const double interp = tf_exp_table[table_idx] +
+                                frac * (tf_exp_table[table_idx + 1] -
+                                        tf_exp_table[table_idx]);
+          const double weight_f = interp * TF_WEIGHT_SCALE;
+          int weight = (int)weight_f;
+          const double weight_frac = weight_f - (double)weight;
+          if (weight_frac < 0.01 || weight_frac > 0.99) {
+            weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
+          }
+
+          const int idx = plane_offset + pred_idx;  // Index with plane shift.
+          const int pred_value = pred[idx];
+          accum[idx] += weight * pred_value;
+          count[idx] += weight;
+
+          ++pred_idx;
         }
-
-        // Scale down the difference for high bit depth input.
-        if (mbd->bd > 8) sum_square_diff >>= ((mbd->bd - 8) * 2);
-
-        // Combine window error and block error, and normalize it.
-        const double window_error = (double)sum_square_diff / num_ref_pixels;
-
-        // 16x16 block index
-        const int y32 = i / (h / 2);
-        const int x32 = j / (w / 2);
-        const int y16 = (i % (h / 2)) / (h / 4);
-        const int x16 = (j % (w / 2)) / (w / 4);
-        const int subblock_idx = (y32 * 2 + x32) * 4 + (y16 * 2 + x16);
-        const double block_error = (double)subblock_mses[subblock_idx];
-        const double combined_error =
-            weight_factor * window_error + block_error * inv_factor;
-
-        // Compute filter weight.
-        const double scaled_error = AVMMIN(
-            combined_error * d_factor[subblock_idx] * decay_factor[plane], 7);
-        const double pos = scaled_error * (1024.0 / 7.0);
-        int table_idx = (int)pos;
-        if (table_idx > 1023) table_idx = 1023;
-        const double frac = pos - table_idx;
-        const double interp = tf_exp_table[table_idx] +
-                              frac * (tf_exp_table[table_idx + 1] -
-                                      tf_exp_table[table_idx]);
-        const double weight_f = interp * TF_WEIGHT_SCALE;
-        int weight = (int)weight_f;
-        const double weight_frac = weight_f - (double)weight;
-        if (weight_frac < 0.01 || weight_frac > 0.99) {
-          weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
-        }
-
-        const int idx = plane_offset + pred_idx;  // Index with plane shift.
-        const int pred_value = pred[idx];
-        accum[idx] += weight * pred_value;
-        count[idx] += weight;
-
-        ++pred_idx;
       }
 
       if (i + 1 < h) {

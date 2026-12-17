@@ -140,6 +140,42 @@ static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
   }
 }
 
+// Accumulates two four-pixel groups of the same class in one pass over the
+// accumulator tiles. Used when the two halves of an eight-pixel group share a
+// class and there is room for both groups before the flush bound.
+static inline void k2_acc_group_pair(K2Acc *s, int c, const int16x4_t *tv_lo,
+                                     const int16x4_t *tv_hi, int16x4_t y_lo,
+                                     int16x4_t y_hi, int num_feat,
+                                     double *A_cls, double *b_cls) {
+  if (!(s->seen & (1u << c))) {
+    s->seen |= 1u << c;
+    memset(s->A[c], 0, sizeof(s->A[c]));
+    memset(s->b[c], 0, sizeof(s->b[c]));
+  }
+  int32_t *aa = s->A[c];
+  int32_t *ba = s->b[c];
+  for (int k = 0; k < num_feat; ++k) {
+    const int16x4_t vk_lo = tv_lo[k];
+    const int16x4_t vk_hi = tv_hi[k];
+    int32x4_t bv = vld1q_s32(ba + 4 * k);
+    bv = vmlal_s16(bv, vk_lo, y_lo);
+    bv = vmlal_s16(bv, vk_hi, y_hi);
+    vst1q_s32(ba + 4 * k, bv);
+    const int base = k * (k + 1) / 2;
+    for (int l = 0; l <= k; ++l) {
+      int32x4_t a = vld1q_s32(aa + 4 * (base + l));
+      a = vmlal_s16(a, vk_lo, tv_lo[l]);
+      a = vmlal_s16(a, vk_hi, tv_hi[l]);
+      vst1q_s32(aa + 4 * (base + l), a);
+    }
+  }
+  s->cnt[c] += 2;
+  if (s->cnt[c] == K2_GROUPS_PER_FLUSH) {
+    s->cnt[c] = 0;
+    k2_flush_class(s, c, num_feat, A_cls, b_cls);
+  }
+}
+
 // Accumulates buf[] * buf[] into the lower triangle of A and buf[] * y into b.
 // Used only for the few pixels that are not part of a four-pixel, class-uniform
 // group; every product is an exact integer below 2^30 and every accumulator
@@ -331,10 +367,16 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         lo[pos] = vget_low_s16(tv8[pos]);
         hi[pos] = vget_high_s16(tv8[pos]);
       }
-      k2_acc_group(&acc, c0, lo, vget_low_s16(yv8), num_feat,
-                   A + c0 * stride_A, b + c0 * stride_b);
-      k2_acc_group(&acc, c1, hi, vget_high_s16(yv8), num_feat,
-                   A + c1 * stride_A, b + c1 * stride_b);
+      if (c0 == c1 && acc.cnt[c0] <= K2_GROUPS_PER_FLUSH - 2) {
+        k2_acc_group_pair(&acc, c0, lo, hi, vget_low_s16(yv8),
+                          vget_high_s16(yv8), num_feat, A + c0 * stride_A,
+                          b + c0 * stride_b);
+      } else {
+        k2_acc_group(&acc, c0, lo, vget_low_s16(yv8), num_feat,
+                     A + c0 * stride_A, b + c0 * stride_b);
+        k2_acc_group(&acc, c1, hi, vget_high_s16(yv8), num_feat,
+                     A + c1 * stride_A, b + c1 * stride_b);
+      }
       num_pixels_in_class[c0] += 4;
       num_pixels_in_class[c1] += 4;
       j += 8;

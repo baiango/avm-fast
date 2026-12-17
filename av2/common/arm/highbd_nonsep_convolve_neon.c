@@ -233,21 +233,31 @@ void av2_convolve_symmetric_dual_highbd_neon(
   assert(num_sym_taps <= 24);
   int pixel_offset_diffs[24];
   int16_t tap_vals[24];
+  int n_primary = 0;
   for (int k = 0; k < num_sym_taps; ++k) {
+    const int16_t tap =
+        filter[filter_config->config[2 * k][NONSEP_BUF_POS]];
+    if (tap == 0) continue;
     const int r = filter_config->config[2 * k][NONSEP_ROW_ID];
     const int c = filter_config->config[2 * k][NONSEP_COL_ID];
-    pixel_offset_diffs[k] = r * dgd_stride + c;
-    tap_vals[k] = filter[filter_config->config[2 * k][NONSEP_BUF_POS]];
+    pixel_offset_diffs[n_primary] = r * dgd_stride + c;
+    tap_vals[n_primary] = tap;
+    ++n_primary;
   }
 
   assert(num_taps_dual <= 24);
   int pixel_offset_diffs_dual[24];
   int16_t tap_vals_dual[24];
+  int n_dual = 0;
   for (int k = 0; k < num_taps_dual; ++k) {
+    const int16_t tap =
+        filter[filter_config->config2[k][NONSEP_BUF_POS]];
+    if (tap == 0) continue;
     const int r = filter_config->config2[k][NONSEP_ROW_ID];
     const int c = filter_config->config2[k][NONSEP_COL_ID];
-    pixel_offset_diffs_dual[k] = r * dgd_dual_stride + c;
-    tap_vals_dual[k] = filter[filter_config->config2[k][NONSEP_BUF_POS]];
+    pixel_offset_diffs_dual[n_dual] = r * dgd_dual_stride + c;
+    tap_vals_dual[n_dual] = tap;
+    ++n_dual;
   }
 
   int32_t singleton_tap_dual = 0;
@@ -262,6 +272,7 @@ void av2_convolve_symmetric_dual_highbd_neon(
 
   const int32x4_t singleton = vdupq_n_s32(singleton_tap);
   const int32x4_t singleton_dual = vdupq_n_s32(singleton_tap_dual);
+  const int prec = filter_config->prec_bits;
 
   for (int r = block_row_begin; r < block_row_end; ++r) {
     const uint16_t *src = dgd + r * dgd_stride;
@@ -275,38 +286,96 @@ void av2_convolve_symmetric_dual_highbd_neon(
       const int16x8_t center = vreinterpretq_s16_u16(vld1q_u16(base));
       const int16x8_t center_dual =
           vreinterpretq_s16_u16(vld1q_u16(base_dual));
-      int32x4_t sum_lo =
+      int32x4_t prim_lo =
           vmulq_s32(vmovl_s16(vget_low_s16(center)), singleton);
-      int32x4_t sum_hi =
+      int32x4_t prim_hi =
           vmulq_s32(vmovl_s16(vget_high_s16(center)), singleton);
-      sum_lo =
-          vmlaq_s32(sum_lo, vmovl_s16(vget_low_s16(center_dual)), singleton_dual);
-      sum_hi = vmlaq_s32(sum_hi, vmovl_s16(vget_high_s16(center_dual)),
-                         singleton_dual);
+      int32x4_t dual_lo =
+          vmulq_s32(vmovl_s16(vget_low_s16(center_dual)), singleton_dual);
+      int32x4_t dual_hi =
+          vmulq_s32(vmovl_s16(vget_high_s16(center_dual)), singleton_dual);
 
-      for (int k = 0; k < num_sym_taps; ++k) {
+      int k = 0;
+      int m = 0;
+      for (; k < n_primary && m < n_dual; ++k, ++m) {
         const int diff = pixel_offset_diffs[k];
         const int16x8_t a = vreinterpretq_s16_u16(vld1q_u16(base - diff));
         const int16x8_t b = vreinterpretq_s16_u16(vld1q_u16(base + diff));
         const int16x8_t cb = vaddq_s16(a, b);
         const int16_t tap = tap_vals[k];
-        sum_lo = vmlal_n_s16(sum_lo, vget_low_s16(cb), tap);
-        sum_hi = vmlal_n_s16(sum_hi, vget_high_s16(cb), tap);
-      }
+        prim_lo = vmlal_n_s16(prim_lo, vget_low_s16(cb), tap);
+        prim_hi = vmlal_n_s16(prim_hi, vget_high_s16(cb), tap);
 
-      for (int k = 0; k < num_taps_dual; ++k) {
-        const int diff = pixel_offset_diffs_dual[k];
+        const int diff_d = pixel_offset_diffs_dual[m];
+        const int16x8_t cb_d =
+            vreinterpretq_s16_u16(vld1q_u16(base_dual + diff_d));
+        const int16_t tap_d = tap_vals_dual[m];
+        dual_lo = vmlal_n_s16(dual_lo, vget_low_s16(cb_d), tap_d);
+        dual_hi = vmlal_n_s16(dual_hi, vget_high_s16(cb_d), tap_d);
+      }
+      for (; k < n_primary; ++k) {
+        const int diff = pixel_offset_diffs[k];
+        const int16x8_t a = vreinterpretq_s16_u16(vld1q_u16(base - diff));
+        const int16x8_t b = vreinterpretq_s16_u16(vld1q_u16(base + diff));
+        const int16x8_t cb = vaddq_s16(a, b);
+        const int16_t tap = tap_vals[k];
+        prim_lo = vmlal_n_s16(prim_lo, vget_low_s16(cb), tap);
+        prim_hi = vmlal_n_s16(prim_hi, vget_high_s16(cb), tap);
+      }
+      for (; m < n_dual; ++m) {
+        const int diff = pixel_offset_diffs_dual[m];
         const int16x8_t cb =
             vreinterpretq_s16_u16(vld1q_u16(base_dual + diff));
-        const int16_t tap = tap_vals_dual[k];
-        sum_lo = vmlal_n_s16(sum_lo, vget_low_s16(cb), tap);
-        sum_hi = vmlal_n_s16(sum_hi, vget_high_s16(cb), tap);
+        const int16_t tap = tap_vals_dual[m];
+        dual_lo = vmlal_n_s16(dual_lo, vget_low_s16(cb), tap);
+        dual_hi = vmlal_n_s16(dual_hi, vget_high_s16(cb), tap);
       }
-
-      const int prec = filter_config->prec_bits;
+      int32x4_t sum_lo = vaddq_s32(prim_lo, dual_lo);
+      int32x4_t sum_hi = vaddq_s32(prim_hi, dual_hi);
       sum_lo = round_power_of_two_signed_s32(sum_lo, prec);
       sum_hi = round_power_of_two_signed_s32(sum_hi, prec);
       store_clipped_u16(d + c, sum_lo, sum_hi, bit_depth);
+    }
+
+    for (; c + 4 <= block_col_end; c += 4) {
+      const uint16_t *base = src + c;
+      const uint16_t *base_dual = src_dual + c;
+      const int16x4_t center = vreinterpret_s16_u16(vld1_u16(base));
+      const int16x4_t center_dual =
+          vreinterpret_s16_u16(vld1_u16(base_dual));
+      int32x4_t prim = vmulq_s32(vmovl_s16(center), singleton);
+      int32x4_t dual = vmulq_s32(vmovl_s16(center_dual), singleton_dual);
+
+      int k = 0;
+      int m = 0;
+      for (; k < n_primary && m < n_dual; ++k, ++m) {
+        const int diff = pixel_offset_diffs[k];
+        const int16x4_t a = vreinterpret_s16_u16(vld1_u16(base - diff));
+        const int16x4_t b = vreinterpret_s16_u16(vld1_u16(base + diff));
+        const int16x4_t cb = vadd_s16(a, b);
+        prim = vmlal_n_s16(prim, cb, tap_vals[k]);
+
+        const int diff_d = pixel_offset_diffs_dual[m];
+        const int16x4_t cb_d =
+            vreinterpret_s16_u16(vld1_u16(base_dual + diff_d));
+        dual = vmlal_n_s16(dual, cb_d, tap_vals_dual[m]);
+      }
+      for (; k < n_primary; ++k) {
+        const int diff = pixel_offset_diffs[k];
+        const int16x4_t a = vreinterpret_s16_u16(vld1_u16(base - diff));
+        const int16x4_t b = vreinterpret_s16_u16(vld1_u16(base + diff));
+        const int16x4_t cb = vadd_s16(a, b);
+        prim = vmlal_n_s16(prim, cb, tap_vals[k]);
+      }
+      for (; m < n_dual; ++m) {
+        const int diff = pixel_offset_diffs_dual[m];
+        const int16x4_t cb =
+            vreinterpret_s16_u16(vld1_u16(base_dual + diff));
+        dual = vmlal_n_s16(dual, cb, tap_vals_dual[m]);
+      }
+      int32x4_t sum = vaddq_s32(prim, dual);
+      sum = round_power_of_two_signed_s32(sum, prec);
+      store_clipped_u16_4(d + c, sum, bit_depth);
     }
 
     for (; c < block_col_end; ++c) {
@@ -314,22 +383,22 @@ void av2_convolve_symmetric_dual_highbd_neon(
       const int dgd_dual_id = r * dgd_dual_stride + c;
       int16_t compute_buffer[24];
       int16_t compute_buffer_dual[24];
-      for (int k = 0; k < num_sym_taps; ++k) {
+      for (int k = 0; k < n_primary; ++k) {
         compute_buffer[k] = (int16_t)dgd[dgd_id - pixel_offset_diffs[k]];
       }
-      for (int k = 0; k < num_sym_taps; ++k) {
+      for (int k = 0; k < n_primary; ++k) {
         compute_buffer[k] += (int16_t)dgd[dgd_id + pixel_offset_diffs[k]];
       }
-      for (int k = 0; k < num_taps_dual; ++k) {
+      for (int k = 0; k < n_dual; ++k) {
         compute_buffer_dual[k] =
             (int16_t)dgd_dual[dgd_dual_id + pixel_offset_diffs_dual[k]];
       }
       int32_t tmp = singleton_tap * dgd[dgd_id];
-      for (int k = 0; k < num_sym_taps; ++k) {
+      for (int k = 0; k < n_primary; ++k) {
         tmp += (int32_t)tap_vals[k] * compute_buffer[k];
       }
       tmp += singleton_tap_dual * dgd_dual[dgd_dual_id];
-      for (int k = 0; k < num_taps_dual; ++k) {
+      for (int k = 0; k < n_dual; ++k) {
         tmp += (int32_t)tap_vals_dual[k] * compute_buffer_dual[k];
       }
       tmp = ROUND_POWER_OF_TWO_SIGNED(tmp, filter_config->prec_bits);

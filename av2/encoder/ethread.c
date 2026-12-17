@@ -1453,6 +1453,57 @@ void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
   tpl_sync->sync_range = 1;
 }
 
+static AVM_INLINE void copy_tpl_worker_mv_costs(MvCosts *dst,
+                                                const MvCosts *src,
+                                                MvSubpelPrecision fr_precision) {
+  dst->errorperbit = src->errorperbit;
+  dst->sadperbit = src->sadperbit;
+  memcpy(dst->nmv_joint_shell_cost[fr_precision],
+         src->nmv_joint_shell_cost[fr_precision],
+         sizeof(dst->nmv_joint_shell_cost[fr_precision]));
+  memcpy(dst->col_mv_greater_flags_costs, src->col_mv_greater_flags_costs,
+         sizeof(dst->col_mv_greater_flags_costs));
+  memcpy(dst->col_mv_index_cost, src->col_mv_index_cost,
+         sizeof(dst->col_mv_index_cost));
+  memcpy(dst->amvd_index_mag_cost, src->amvd_index_mag_cost,
+         sizeof(dst->amvd_index_mag_cost));
+  memcpy(dst->amvd_index_sign_cost, src->amvd_index_sign_cost,
+         sizeof(dst->amvd_index_sign_cost));
+  memcpy(dst->nmv_sign_cost, src->nmv_sign_cost, sizeof(dst->nmv_sign_cost));
+  memcpy(dst->nmv_sign_cost_grid, src->nmv_sign_cost_grid,
+         sizeof(dst->nmv_sign_cost_grid));
+  memcpy(dst->shell_cost_ctx, src->shell_cost_ctx,
+         sizeof(dst->shell_cost_ctx));
+  memcpy(dst->shell_cost_valid, src->shell_cost_valid,
+         sizeof(dst->shell_cost_valid));
+}
+
+// TPL workers only read the luma plane geometry, quantizer descriptors and
+// the active motion-vector precision, so avoid copying the whole MACROBLOCK
+// (including its 10 MB of coding cost tables and scratch buffers) per frame.
+static AVM_INLINE void copy_tpl_worker_mb(MACROBLOCK *dst,
+                                          const MACROBLOCK *src,
+                                          const AV2_COMMON *cm) {
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    dst->plane[plane].src = src->plane[plane].src;
+    dst->plane[plane].quant_fp_QTX = src->plane[plane].quant_fp_QTX;
+    dst->plane[plane].round_fp_QTX = src->plane[plane].round_fp_QTX;
+    dst->plane[plane].quant_QTX = src->plane[plane].quant_QTX;
+    dst->plane[plane].round_QTX = src->plane[plane].round_QTX;
+    dst->plane[plane].quant_shift_QTX = src->plane[plane].quant_shift_QTX;
+    dst->plane[plane].zbin_QTX = src->plane[plane].zbin_QTX;
+    dst->plane[plane].dequant_QTX = src->plane[plane].dequant_QTX;
+  }
+  dst->e_mbd = src->e_mbd;
+  dst->mv_limits = src->mv_limits;
+  copy_tpl_worker_mv_costs(&dst->mv_costs, &src->mv_costs,
+                           cm->features.fr_mv_precision);
+  dst->qindex = src->qindex;
+  dst->qindex_without_seg_delta = src->qindex_without_seg_delta;
+  dst->delta_qindex = src->delta_qindex;
+  dst->rdmult = src->rdmult;
+}
+
 // Each worker is prepared by assigning the hook function and individual thread
 // data.
 static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
@@ -1475,7 +1526,7 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     if (thread_data->td != &cpi->td) {
       InterModesInfo *const worker_inter_modes_info =
           thread_data->td->mb.inter_modes_info;
-      thread_data->td->mb = cpi->td.mb;
+      copy_tpl_worker_mb(&thread_data->td->mb, &cpi->td.mb, &cpi->common);
       av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
                         &thread_data->td->mb.dv_costs);
       thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;

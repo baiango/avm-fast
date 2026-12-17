@@ -6745,7 +6745,7 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
                                         &fullms_params.mv_cost_params);
 
       const int use_subpel_search =
-          bestsme < INT_MAX &&
+          bestsme < INT_MAX && best_dist > 0 &&
           !cpi->common.features.cur_frame_force_integer_mv &&
           mbmi->pb_mv_precision > MV_PRECISION_ONE_PEL &&
           is_bv_valid(&best_full_pel_mv, cm, xd, mi_row, mi_col, bsize,

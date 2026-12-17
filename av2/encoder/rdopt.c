@@ -171,6 +171,9 @@ typedef struct InterModeSearchState {
   int64_t modelled_rd[MB_MODE_COUNT][MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES];
   // The rd of simple translation in single inter modes
   int64_t simple_rd[MB_MODE_COUNT][MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES];
+  // Bit per mode: the corresponding rd slice has been initialized.
+  uint32_t modelled_rd_valid;
+  uint32_t simple_rd_valid;
   // Lazily built reference-frame masks of already coded neighbours used by
   // the TPL inter-mode prune. Valid for the lifetime of this per-pick state.
   uint32_t ref_match_above_mask;
@@ -197,6 +200,39 @@ typedef struct InterModeSearchState {
   IntraModeSearchState intra_search_state;
 } InterModeSearchState;
 /*!\endcond */
+
+// A mode slice of modelled_rd/simple_rd is initialized to INT64_MAX on its
+// first write. Reads of a slice that was never written return INT64_MAX, which
+// matches the fully pre-initialized array semantics.
+static AVM_INLINE void ensure_mode_rd_slice(
+    int64_t (*arr)[MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES],
+    uint32_t *valid_mask, int mode) {
+  assert(mode >= 0 && mode < MB_MODE_COUNT);
+  const uint32_t bit = (uint32_t)1 << mode;
+  if (!(*valid_mask & bit)) {
+    for (int i = 0; i < MAX_REF_MV_SEARCH; ++i) {
+      for (int r = 0; r < SINGLE_REF_FRAMES; ++r) {
+        arr[mode][i][r] = INT64_MAX;
+      }
+    }
+    *valid_mask |= bit;
+  }
+}
+
+static AVM_INLINE int64_t get_mode_rd_slice(
+    const int64_t (*arr)[MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES],
+    uint32_t valid_mask, int mode, int idx, int ref) {
+  assert(mode >= 0 && mode < MB_MODE_COUNT);
+  if (!(valid_mask & ((uint32_t)1 << mode))) return INT64_MAX;
+  return arr[mode][idx][ref];
+}
+
+static AVM_INLINE void set_mode_rd_slice(
+    int64_t (*arr)[MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES],
+    uint32_t *valid_mask, int mode, int idx, int ref, int64_t value) {
+  ensure_mode_rd_slice(arr, valid_mask, mode);
+  arr[mode][idx][ref] = value;
+}
 
 void av2_inter_mode_data_init(TileDataEnc *tile_data) {
   for (int i = 0; i < BLOCK_SIZES_ALL; ++i) {
@@ -923,7 +959,10 @@ static int skip_repeated_mv(const AV2_COMMON *const cm,
   }
 
   const MV_REFERENCE_FRAME ref_frame0 = COMPACT_INDEX0_NRS(ref_frames[0]);
-  if (search_state->modelled_rd[compare_mode][0][ref_frame0] == INT64_MAX) {
+  const int64_t compare_rd = get_mode_rd_slice(
+      search_state->modelled_rd, search_state->modelled_rd_valid, compare_mode,
+      0, ref_frame0);
+  if (compare_rd == INT64_MAX) {
     return 0;
   }
   const int16_t mode_ctx =
@@ -936,8 +975,9 @@ static int skip_repeated_mv(const AV2_COMMON *const cm,
 
   // Only skip if the mode cost is larger than compare mode cost
   if (this_cost > compare_cost) {
-    search_state->modelled_rd[this_mode][0][ref_frame0] =
-        search_state->modelled_rd[compare_mode][0][ref_frame0];
+    set_mode_rd_slice(search_state->modelled_rd,
+                      &search_state->modelled_rd_valid, this_mode, 0,
+                      ref_frame0, compare_rd);
     return 1;
   }
   return 0;
@@ -3036,7 +3076,8 @@ static AVM_INLINE int evaluate_motion_mode_trial(
     int do_tx_search, InterModesInfo *inter_modes_info,
     int64_t top_motion_mode_model_rd[], const MB_MODE_INFO *base_mbmi,
     const MotionModeTrialParams *trial, const MotionModeTrialCtx *ctx,
-    MotionModeBestState *best, int eval_motion_mode) {
+    MotionModeBestState *best, int eval_motion_mode,
+    uint32_t *simple_rd_valid) {
   const AV2_COMMON *const cm = &cpi->common;
   TxfmSearchInfo *txfm_info = &x->txfm_search_info;
   const int num_planes = av2_num_planes(cm);
@@ -3233,8 +3274,9 @@ static AVM_INLINE int evaluate_motion_mode_trial(
   const int64_t tmp_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
 
   if (best->num_rd_check == 0) {
-    args->simple_rd[base_mbmi->mode][get_ref_mv_idx(mbmi, 0)]
-                   [COMPACT_INDEX0_NRS(mbmi->ref_frame[0])] = tmp_rd;
+    set_mode_rd_slice(args->simple_rd, simple_rd_valid, base_mbmi->mode,
+                      get_ref_mv_idx(mbmi, 0),
+                      COMPACT_INDEX0_NRS(mbmi->ref_frame[0]), tmp_rd);
   }
 
   if (best->num_rd_check == 0 || tmp_rd < best->best_rd) {
@@ -3334,7 +3376,8 @@ static int64_t motion_mode_rd(
     RD_STATS *rd_stats_uv, HandleInterModeArgs *const args, int64_t ref_best_rd,
     int64_t *ref_skip_rd, int *rate_mv, const BUFFER_SET *orig_dst,
     int64_t *best_est_rd, int do_tx_search, InterModesInfo *inter_modes_info,
-    int64_t top_motion_mode_model_rd[], int eval_motion_mode) {
+    int64_t top_motion_mode_model_rd[], int eval_motion_mode,
+    uint32_t *simple_rd_valid) {
   const AV2_COMMON *const cm = &cpi->common;
   TxfmSearchInfo *txfm_info = &x->txfm_search_info;
   const int num_planes = av2_num_planes(cm);
@@ -3420,7 +3463,7 @@ static int64_t motion_mode_rd(
           cpi, tile_data, x, bsize, rd_stats, rd_stats_y, rd_stats_uv, args,
           &ref_best_rd, ref_skip_rd, orig_dst, best_est_rd, do_tx_search,
           inter_modes_info, top_motion_mode_model_rd, &base_mbmi, &trial, &ctx,
-          &best, eval_motion_mode);
+          &best, eval_motion_mode, simple_rd_valid);
       if (ret > 0) return INT64_MAX;
     } else if (base_mbmi.mode == WARPMV) {
       // WARP_DELTA + WARPMV: iterate warp_inter_intra × ref_idx × mvd_flag
@@ -3462,7 +3505,8 @@ static int64_t motion_mode_rd(
                 cpi, tile_data, x, bsize, rd_stats, rd_stats_y, rd_stats_uv,
                 args, &ref_best_rd, ref_skip_rd, orig_dst, best_est_rd,
                 do_tx_search, inter_modes_info, top_motion_mode_model_rd,
-                &base_mbmi, &trial, &ctx, &best, eval_motion_mode);
+                &base_mbmi, &trial, &ctx, &best, eval_motion_mode,
+                simple_rd_valid);
             if (ret > 0) return INT64_MAX;
           }
         }
@@ -3490,7 +3534,7 @@ static int64_t motion_mode_rd(
               cpi, tile_data, x, bsize, rd_stats, rd_stats_y, rd_stats_uv, args,
               &ref_best_rd, ref_skip_rd, orig_dst, best_est_rd, do_tx_search,
               inter_modes_info, top_motion_mode_model_rd, &base_mbmi, &trial,
-              &ctx, &best, eval_motion_mode);
+              &ctx, &best, eval_motion_mode, simple_rd_valid);
           if (ret > 0) return INT64_MAX;
         }
       }
@@ -4350,7 +4394,8 @@ static int skip_repeated_newmv(
     RD_STATS *best_rd_stats, RD_STATS *best_rd_stats_y,
     RD_STATS *best_rd_stats_uv, inter_mode_info *mode_info,
     HandleInterModeArgs *args, int drl_cost, int_mv *cur_mv, int64_t *best_rd,
-    const BUFFER_SET orig_dst, int ref_mv_idx[2]) {
+    const BUFFER_SET orig_dst, int ref_mv_idx[2],
+    uint32_t *modelled_rd_valid, uint32_t *simple_rd_valid) {
   // This feature only works for NEWMV when a previous mv has been searched
   if ((this_mode != NEWMV && this_mode != WARP_NEWMV) ||
       (ref_mv_idx[0] == 0 && ref_mv_idx[1] == 0))
@@ -4462,10 +4507,14 @@ static int skip_repeated_newmv(
         cpi->sf.winner_mode_sf.multi_winner_mode_type, do_tx_search);
     assert(i != -1);
 
-    args->modelled_rd[this_mode][ref_mv_idx[0]][refs[0]] =
-        args->modelled_rd[this_mode][i][refs[0]];
-    args->simple_rd[this_mode][ref_mv_idx[0]][refs[0]] =
-        args->simple_rd[this_mode][i][refs[0]];
+    const int64_t copied_modelled_rd = get_mode_rd_slice(
+        args->modelled_rd, *modelled_rd_valid, this_mode, i, refs[0]);
+    const int64_t copied_simple_rd = get_mode_rd_slice(
+        args->simple_rd, *simple_rd_valid, this_mode, i, refs[0]);
+    set_mode_rd_slice(args->modelled_rd, modelled_rd_valid, this_mode,
+                      ref_mv_idx[0], refs[0], copied_modelled_rd);
+    set_mode_rd_slice(args->simple_rd, simple_rd_valid, this_mode,
+                      ref_mv_idx[0], refs[0], copied_simple_rd);
     mode_info[ref_mv_idx_type].rd = mode_info[i].rd;
     mode_info[ref_mv_idx_type].rate_mv = this_rate_mv;
 
@@ -4817,6 +4866,8 @@ typedef struct {
   int64_t *best_est_rd;
   int is_best_mode_warp;
   int64_t best_mode_rd_so_far;
+  uint32_t *modelled_rd_valid;
+  uint32_t *simple_rd_valid;
 } PredictorSearchEnv;
 
 // Holds the context for a single iteration of the predictor evaluation.
@@ -4851,7 +4902,8 @@ static AVM_INLINE void init_predictor_search_env(
     const BUFFER_SET *tmp_dst, int64_t *skip_rd, int do_tx_search,
     InterModesInfo *inter_modes_info, motion_mode_candidate *motion_mode_cand,
     int64_t *top_motion_mode_model_rd, int64_t *best_est_rd,
-    int is_best_mode_warp, int64_t best_mode_rd_so_far) {
+    int is_best_mode_warp, int64_t best_mode_rd_so_far,
+    uint32_t *modelled_rd_valid, uint32_t *simple_rd_valid) {
   env->args = args;
   env->rd_buffers = rd_buffers;
   env->orig_dst = orig_dst;
@@ -4864,6 +4916,8 @@ static AVM_INLINE void init_predictor_search_env(
   env->best_est_rd = best_est_rd;
   env->is_best_mode_warp = is_best_mode_warp;
   env->best_mode_rd_so_far = best_mode_rd_so_far;
+  env->modelled_rd_valid = modelled_rd_valid;
+  env->simple_rd_valid = simple_rd_valid;
 }
 
 // Initializes the PredictorIterationContext structure.
@@ -5142,15 +5196,27 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
   int64_t ret_val;
 
   // Determine the interpolation filter for this mode
-  if (!is_opfl_mode)
+  if (!is_opfl_mode) {
+    if (env->args->modelled_rd != NULL && is_comp_pred) {
+      // interp_search reads the single-mode modelled_rd slices directly.
+      // Make sure any not-yet-written slice is populated with INT64_MAX.
+      const int mode0 = compound_ref0_mode(eval_mode);
+      const int mode1 = compound_ref1_mode(eval_mode);
+      ensure_mode_rd_slice(env->args->modelled_rd, env->modelled_rd_valid,
+                           mode0);
+      ensure_mode_rd_slice(env->args->modelled_rd, env->modelled_rd_valid,
+                           mode1);
+    }
     ret_val = av2_interpolation_filter_search(
         x, cpi, tile_data, bsize, env->tmp_dst, env->orig_dst, &rd, &rs,
         &skip_build_pred, env->args, *search_state->ref_best_rd);
+  }
 
   assert(check_mv_precision(cm, mbmi, x));
 
   if (env->args->modelled_rd != NULL && !is_comp_pred) {
-    env->args->modelled_rd[eval_mode][ref_mv_idx_type][refs[0]] = rd;
+    set_mode_rd_slice(env->args->modelled_rd, env->modelled_rd_valid, eval_mode,
+                      ref_mv_idx_type, refs[0], rd);
   }
 
   if (mbmi->mode != WARPMV && !is_opfl_mode) {
@@ -5170,8 +5236,10 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
       const int mode0 = compound_ref0_mode(eval_mode);
       const int mode1 = compound_ref1_mode(eval_mode);
       const int64_t mrd = AVMMIN(
-          env->args->modelled_rd[mode0][get_ref_mv_idx(mbmi, 0)][refs[0]],
-          env->args->modelled_rd[mode1][get_ref_mv_idx(mbmi, 1)][refs[1]]);
+          get_mode_rd_slice(env->args->modelled_rd, *env->modelled_rd_valid,
+                            mode0, get_ref_mv_idx(mbmi, 0), refs[0]),
+          get_mode_rd_slice(env->args->modelled_rd, *env->modelled_rd_valid,
+                            mode1, get_ref_mv_idx(mbmi, 1), refs[1]));
 
       if ((rd >> 3) * 6 > mrd && *search_state->ref_best_rd < INT64_MAX) {
         restore_dst_buf(xd, *env->orig_dst, num_planes);
@@ -5209,7 +5277,7 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
       *search_state->ref_best_rd, env->skip_rd, &tmp_rate_mv, env->orig_dst,
       env->best_est_rd, env->do_tx_search, env->inter_modes_info,
       env->top_motion_mode_model_rd,  // Passed directly (1D)
-      0);
+      0, env->simple_rd_valid);
 
   assert(IMPLIES(!av2_check_newmv_joint_nonzero(cm, x), ret_val == INT64_MAX));
 
@@ -5326,7 +5394,7 @@ static INLINE int should_skip_newmv(
           search_state->best_rd_stats_uv,
           (*search_state->mode_info)[mbmi->bawp_flag[0]][mbmi->pb_mv_precision],
           args, drl_cost, cur_mv, search_state->best_rd, *env->orig_dst,
-          ref_mv_idx)) {
+          ref_mv_idx, env->modelled_rd_valid, env->simple_rd_valid)) {
     return 1;
   }
 
@@ -6199,7 +6267,9 @@ static int64_t handle_inter_mode(
   init_predictor_search_env(
       &env, args, rd_buffers, &orig_dst, &tmp_dst, skip_rd, do_tx_search,
       inter_modes_info, motion_mode_cand, top_motion_mode_model_rd, best_est_rd,
-      is_best_mode_warp, best_mode_rd_so_far);
+      is_best_mode_warp, best_mode_rd_so_far,
+      &inter_mode_search_state->modelled_rd_valid,
+      &inter_mode_search_state->simple_rd_valid);
 
   PredictorSearchState search_state;
   init_predictor_search_state(
@@ -7960,14 +8030,8 @@ static AVM_INLINE void init_inter_mode_search_state(
   av2_zero(search_state->single_newmv_rate);
   av2_zero(search_state->single_newmv_valid);
 
-  for (int i = 0; i < MB_MODE_COUNT; ++i) {
-    for (int j = 0; j < MAX_REF_MV_SEARCH; ++j) {
-      for (int ref_frame = 0; ref_frame < SINGLE_REF_FRAMES; ++ref_frame) {
-        search_state->modelled_rd[i][j][ref_frame] = INT64_MAX;
-        search_state->simple_rd[i][j][ref_frame] = INT64_MAX;
-      }
-    }
-  }
+  search_state->modelled_rd_valid = 0;
+  search_state->simple_rd_valid = 0;
 
   if (cpi->sf.inter_sf.prune_newmv_modes_using_prior_rd) {
     for (int m = 0; m < SINGLE_INTER_MODE_NUM; ++m) {
@@ -8280,10 +8344,14 @@ static AVM_INLINE void collect_single_states(const AV2_COMMON *const cm,
   assert(!has_second_drl(mbmi));
   if (mbmi->use_amvd) return;
   // Simple rd
-  int64_t simple_rd = search_state->simple_rd[this_mode][0][ref_frame];
+  int64_t simple_rd =
+      get_mode_rd_slice(search_state->simple_rd,
+                        search_state->simple_rd_valid, this_mode, 0, ref_frame);
   for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
     const int64_t rd =
-        search_state->simple_rd[this_mode][ref_mv_idx][ref_frame];
+        get_mode_rd_slice(search_state->simple_rd,
+                          search_state->simple_rd_valid, this_mode, ref_mv_idx,
+                          ref_frame);
     if (rd < simple_rd) simple_rd = rd;
   }
 
@@ -8297,10 +8365,13 @@ static AVM_INLINE void collect_single_states(const AV2_COMMON *const cm,
   search_state->single_state_cnt[dir][mode_offset]++;
 
   // Modelled rd
-  int64_t modelled_rd = search_state->modelled_rd[this_mode][0][ref_frame];
+  int64_t modelled_rd = get_mode_rd_slice(
+      search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
+      0, ref_frame);
   for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
-    const int64_t rd =
-        search_state->modelled_rd[this_mode][ref_mv_idx][ref_frame];
+    const int64_t rd = get_mode_rd_slice(
+        search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
+        ref_mv_idx, ref_frame);
     if (rd < modelled_rd) modelled_rd = rd;
   }
 
@@ -8668,7 +8739,8 @@ static AVM_INLINE void evaluate_motion_mode_for_winner_candidates(
     int64_t ret_value = motion_mode_rd(
         cpi, tile_data, x, bsize, &rd_stats, &rd_stats_y, &rd_stats_uv, args,
         search_state->best_rd, skip_rd, &rate_mv, &orig_dst, best_est_rd,
-        do_tx_search, inter_modes_info, NULL, 1);
+        do_tx_search, inter_modes_info, NULL, 1,
+        &search_state->simple_rd_valid);
 
     if (ret_value != INT64_MAX) {
       rd_stats.rdcost = RDCOST(x->rdmult, rd_stats.rate, rd_stats.dist);

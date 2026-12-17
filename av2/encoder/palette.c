@@ -432,19 +432,31 @@ void av2_rd_pick_palette_intra_sby(
     uint16_t color_cache[2 * PALETTE_MAX_SIZE];
     const int n_cache = av2_get_palette_cache(xd, 0, color_cache);
 
-    // Find the dominant colors, stored in top_colors[].
+    // Find the dominant colors, stored in top_colors[], in a single pass over
+    // the histogram. The old loop rescanned the full histogram once per color;
+    // a bounded insertion-sorted list gives the same order (count descending,
+    // color ascending on ties).
     int top_colors[PALETTE_MAX_SIZE] = { 0 };
-    for (int i = 0; i < AVMMIN(colors, PALETTE_MAX_SIZE); ++i) {
-      int max_count = 0;
-      for (int j = 0; j < (1 << bit_depth); ++j) {
-        if (count_buf[j] > max_count) {
-          max_count = count_buf[j];
-          top_colors[i] = j;
-        }
+    int top_counts[PALETTE_MAX_SIZE] = { 0 };
+    const int num_top_max = AVMMIN(colors, PALETTE_MAX_SIZE);
+    const int num_levels = 1 << bit_depth;
+    int num_top = 0;
+    for (int j = 0; j < num_levels; ++j) {
+      const int count = count_buf[j];
+      if (count <= 0) continue;
+      int pos = num_top;
+      while (pos > 0 && top_counts[pos - 1] < count) --pos;
+      if (pos >= num_top_max) continue;
+      const int new_top = AVMMIN(num_top + 1, num_top_max);
+      for (int k = new_top - 1; k > pos; --k) {
+        top_colors[k] = top_colors[k - 1];
+        top_counts[k] = top_counts[k - 1];
       }
-      assert(max_count > 0);
-      count_buf[top_colors[i]] = 0;
+      top_colors[pos] = j;
+      top_counts[pos] = count;
+      num_top = new_top;
     }
+    assert(num_top == num_top_max);
 
     // TODO(huisu@google.com): Try to avoid duplicate computation in cases
     // where the dominant colors and the k-means results are similar.

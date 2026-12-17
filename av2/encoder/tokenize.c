@@ -333,6 +333,16 @@ void av2_tokenize_sb_vartx(const AV2_COMP *cpi, ThreadData *td,
 
     const int mu128_wide = mi_size_wide[BLOCK_128X128] >> ss_x;
     const int mu128_high = mi_size_high[BLOCK_128X128] >> ss_y;
+    if (mi_width == bw && mi_height == bh &&
+        (plane || mbmi->tx_partition_type[0] == TX_PARTITION_NONE) &&
+        mi_width <= mu_blocks_wide && mi_height <= mu_blocks_high &&
+        mi_width <= mu128_wide && mi_height <= mu128_high) {
+      // The whole plane block is one transform: skip the partition loops and
+      // call the coefficient/context callback directly.
+      av2_update_and_record_txb_context(plane, 0, 0, 0, plane_bsize,
+                                        max_tx_size, &arg);
+      continue;
+    }
     // Loop through each 128x128 block within the current coding block
     for (int row128 = 0; row128 < mi_height; row128 += mu128_high) {
       for (int col128 = 0; col128 < mi_width; col128 += mu128_wide) {

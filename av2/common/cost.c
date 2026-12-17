@@ -341,14 +341,24 @@ void av2_cost_tokens_from_cdf(int *costs, const avm_cdf_prob *cdf,
       return;
     }
   }
+  if (inv_map != NULL) {
+    avm_cdf_prob p0 = CDF_PROB_TOP;
+    int *restrict dst = costs;
+    const int *restrict map = inv_map;
+    for (int i = 0; i < nsym; i++) {
+      const avm_cdf_prob p1 = get_adjusted_prob(cdf[i], i, nsym);
+      const avm_cdf_prob p15 = p0 - p1;
+      p0 = p1;
+      dst[map[i]] = av2_cost_symbol_adjusted(p15);
+    }
+    return;
+  }
   avm_cdf_prob p0 = CDF_PROB_TOP;
+  int *restrict dst = costs;
   for (int i = 0; i < nsym; i++) {
-    avm_cdf_prob p1 = get_adjusted_prob(cdf[i], i, nsym);
-    avm_cdf_prob p15 = p0 - p1;
+    const avm_cdf_prob p1 = get_adjusted_prob(cdf[i], i, nsym);
+    const avm_cdf_prob p15 = p0 - p1;
     p0 = p1;
-    if (inv_map)
-      costs[inv_map[i]] = av2_cost_symbol_adjusted(p15);
-    else
-      costs[i] = av2_cost_symbol_adjusted(p15);
+    dst[i] = av2_cost_symbol_adjusted(p15);
   }
 }

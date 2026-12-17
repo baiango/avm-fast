@@ -3375,6 +3375,11 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
                             blk_x1, b->stripe_base + blk_stripe, copy_above,
                             copy_below);
     const int win_y0 = stripe_i_min - GDF_TEST_EXTRA_VER_BORDER;
+    const int stripe_full =
+        stripe_i_min == v_pos + b->tile_top &&
+        stripe_i_max == v_pos + unit_size + b->tile_top &&
+        stripe_i_max > stripe_i_min && ((stripe_i_min & 1) == 0) &&
+        ((stripe_i_max & 1) == 0);
     for (int u_pos = b->x_pos;
          u_pos < b->x_pos + block_size && u_pos < b->tile_width;
          u_pos += unit_size) {
@@ -3382,6 +3387,10 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
       int j_max = AVMMIN(u_pos + unit_size,
                          b->tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
                   b->tile_left;
+      const int unit_full =
+          stripe_full && j_min == u_pos + b->tile_left &&
+          j_max == u_pos + unit_size + b->tile_left && j_max > j_min &&
+          ((j_min & 1) == 0) && ((j_max & 1) == 0);
       if (!bru_is_sb_active(cm, j_min >> MI_SIZE_LOG2, i_min >> MI_SIZE_LOG2)) {
         continue;
       }
@@ -3391,10 +3400,14 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
       int tile_boundary_right = cm->seq_params.disable_loopfilters_across_tiles
                                     ? (j_max == b->tile_right)
                                     : (j_max == cm->cur_frame->buf.y_width);
-      gdf_patch_guided_window(gi, win_x0, win_y0, i_min, i_max, j_min, j_max,
-                              tile_boundary_left, tile_boundary_right);
+      if (!unit_full || tile_boundary_left || tile_boundary_right) {
+        gdf_patch_guided_window(gi, win_x0, win_y0, i_min, i_max, j_min, j_max,
+                                tile_boundary_left, tile_boundary_right);
+      }
       int use_gdf_local =
-          gdf_block_adjust_and_validate(&i_min, &i_max, &j_min, &j_max);
+          unit_full ? 1
+                    : gdf_block_adjust_and_validate(&i_min, &i_max, &j_min,
+                                                    &j_max);
       const uint16_t *win = gi->win_ptr;
       const int ws = gi->win_stride;
       if (use_gdf_local) {
@@ -3742,6 +3755,12 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
                                     tile_blk_stripe0 + blk_stripe, copy_above,
                                     copy_below);
             const int win_y0 = stripe_i_min - GDF_TEST_EXTRA_VER_BORDER;
+            const int stripe_full =
+                stripe_i_min == v_pos + tile_rect.top &&
+                stripe_i_max == v_pos + cm->gdf_info.gdf_unit_size +
+                                     tile_rect.top &&
+                stripe_i_max > stripe_i_min &&
+                ((stripe_i_min & 1) == 0) && ((stripe_i_max & 1) == 0);
             for (int u_pos = x_pos;
                  u_pos < x_pos + cm->gdf_info.gdf_block_size &&
                  u_pos < tile_width;
@@ -3751,6 +3770,11 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
               int j_max = AVMMIN(u_pos + cm->gdf_info.gdf_unit_size,
                                  tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
                           tile_rect.left;
+              const int unit_full =
+                  stripe_full && j_min == u_pos + tile_rect.left &&
+                  j_max == u_pos + cm->gdf_info.gdf_unit_size +
+                               tile_rect.left &&
+                  j_max > j_min && ((j_min & 1) == 0) && ((j_max & 1) == 0);
               // skip optimize on not active SB
               // only matter if SB < 128
               if (!bru_is_sb_active(cm, j_min >> MI_SIZE_LOG2,
@@ -3766,11 +3790,16 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
                       ? (j_max == tile_rect.right)
                       : (j_max == cm->cur_frame->buf.y_width);
 
-              gdf_patch_guided_window(&cm->gdf_info, win_x0, win_y0, i_min,
-                                      i_max, j_min, j_max, tile_boundary_left,
-                                      tile_boundary_right);
+              if (!unit_full || tile_boundary_left || tile_boundary_right) {
+                gdf_patch_guided_window(&cm->gdf_info, win_x0, win_y0, i_min,
+                                        i_max, j_min, j_max,
+                                        tile_boundary_left,
+                                        tile_boundary_right);
+              }
               int use_gdf_local =
-                  gdf_block_adjust_and_validate(&i_min, &i_max, &j_min, &j_max);
+                  unit_full ? 1
+                            : gdf_block_adjust_and_validate(&i_min, &i_max,
+                                                            &j_min, &j_max);
               const uint16_t *win = cm->gdf_info.win_ptr;
               const int ws = cm->gdf_info.win_stride;
               if (use_gdf_local) {

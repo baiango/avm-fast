@@ -139,6 +139,14 @@ static AVM_INLINE void extend_palette_color_map(uint8_t *const color_map,
   assert(new_width >= orig_width);
   assert(new_height >= orig_height);
   if (new_width == orig_width && new_height == orig_height) return;
+  if (new_width == orig_width) {
+    // Only missing rows need to be filled from the last valid row.
+    for (j = orig_height; j < new_height; ++j) {
+      memcpy(color_map + j * new_width,
+             color_map + (orig_height - 1) * new_width, new_width);
+    }
+    return;
+  }
 
   for (j = orig_height - 1; j >= 0; --j) {
     memmove(color_map + j * new_width, color_map + j * orig_width, orig_width);

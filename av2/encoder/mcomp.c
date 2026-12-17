@@ -1738,7 +1738,47 @@ static int fast_bigdia_search(const FULLPEL_MV start_mv,
                        do_init_search, cost_list, best_mv);
 }
 
-static int diamond_search_sad(FULLPEL_MV start_mv,
+typedef struct {
+  FULLPEL_MV mv;
+  const uint16_t *address;
+  unsigned int sad;
+} DIAMOND_SEARCH_START;
+
+static INLINE void init_diamond_search_start(
+    const FULLPEL_MV start_mv,
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+    DIAMOND_SEARCH_START *start) {
+  const struct buf_2d *const src = ms_params->ms_buffers.src;
+  const struct buf_2d *const ref = ms_params->ms_buffers.ref;
+  const int ref_stride = ref->stride;
+  assert(is_this_mv_precision_compliant(
+      get_mv_from_fullmv(&start_mv),
+      ms_params->mv_cost_params.pb_mv_precision));
+  start->mv = start_mv;
+  clamp_fullmv(&start->mv, &ms_params->mv_limits);
+  start->address = get_buf_from_fullmv(ref, &start->mv);
+  if (ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc) {
+    const MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start->mv.row),
+                        (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start->mv.col) };
+    if (av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
+                        ms_params->mi_col, ms_params->bsize,
+                        ms_params->mib_size_log2)) {
+      start->sad =
+          (unsigned int)get_mvpred_compound_sad(ms_params, src, start->address,
+                                                ref_stride) +
+          (unsigned int)mvsad_err_cost(start->mv, &ms_params->mv_cost_params);
+    } else {
+      start->sad = INT_MAX;
+    }
+  } else {
+    start->sad =
+        (unsigned int)get_mvpred_compound_sad(ms_params, src, start->address,
+                                              ref_stride) +
+        (unsigned int)mvsad_err_cost(start->mv, &ms_params->mv_cost_params);
+  }
+}
+
+static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                               const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                               const int search_step, int *num00,
                               FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
@@ -1746,7 +1786,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
 
   const int ref_stride = ref->stride;
-  const uint16_t *best_address;
+  const uint16_t *best_address = start->address;
 
   const uint8_t *mask = ms_params->ms_buffers.mask;
   const uint16_t *second_pred = ms_params->ms_buffers.second_pred;
@@ -1759,44 +1799,16 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
           : (MV_PRECISION_ONE_PEL - ms_params->mv_cost_params.pb_mv_precision);
   const int prec_multiplier = (1 << prec_shift);
 
-  assert(is_this_mv_precision_compliant(
-      get_mv_from_fullmv(&start_mv),
-      ms_params->mv_cost_params.pb_mv_precision));
-
-  unsigned int bestsad = INT_MAX;
+  unsigned int bestsad = start->sad;
   int best_site = 0;
   int is_off_center = 0;
-
-  clamp_fullmv(&start_mv, &ms_params->mv_limits);
 
   // search_step determines the length of the initial step and hence the number
   // of iterations.
   const int tot_steps = cfg->num_search_steps - search_step;
 
   *num00 = 0;
-  *best_mv = start_mv;
-
-  // Check the starting position
-
-  if (ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc) {
-    MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.row),
-                  (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.col) };
-    if (av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
-                        ms_params->mi_col, ms_params->bsize,
-                        ms_params->mib_size_log2)) {
-      best_address = get_buf_from_fullmv(ref, &start_mv);
-      bestsad =
-          get_mvpred_compound_sad(ms_params, src, best_address, ref_stride);
-      bestsad += mvsad_err_cost(*best_mv, &ms_params->mv_cost_params);
-    } else {
-      best_address = get_buf_from_fullmv(ref, &start_mv);
-      bestsad = INT_MAX;
-    }
-  } else {
-    best_address = get_buf_from_fullmv(ref, &start_mv);
-    bestsad = get_mvpred_compound_sad(ms_params, src, best_address, ref_stride);
-    bestsad += mvsad_err_cost(*best_mv, &ms_params->mv_cost_params);
-  }
+  *best_mv = start->mv;
 
   int next_step_size = tot_steps > 2 ? cfg->radius[tot_steps - 2] : 1;
   for (int step = tot_steps - 1; step >= 0; --step) {
@@ -2021,7 +2033,9 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
                               FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
   const search_site_config *cfg = ms_params->search_sites;
   int thissme, n, num00 = 0;
-  int bestsme = diamond_search_sad(start_mv, ms_params, step_param, &n, best_mv,
+  DIAMOND_SEARCH_START start;
+  init_diamond_search_start(start_mv, ms_params, &start);
+  int bestsme = diamond_search_sad(&start, ms_params, step_param, &n, best_mv,
                                    second_best_mv);
 
   if (bestsme < INT_MAX) {
@@ -2040,7 +2054,7 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
       // TODO(chiyotsai@google.com): There is another bug here where the second
       // best mv gets incorrectly overwritten. Fix it later.
       FULLPEL_MV tmp_best_mv;
-      thissme = diamond_search_sad(start_mv, ms_params, step_param + n, &num00,
+      thissme = diamond_search_sad(&start, ms_params, step_param + n, &num00,
                                    &tmp_best_mv, second_best_mv);
 
       if (thissme < INT_MAX) {

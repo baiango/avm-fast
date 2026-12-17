@@ -157,21 +157,42 @@ void av2_caq_select_segment(const AV2_COMP *cpi, MACROBLOCK *mb, BLOCK_SIZE bs,
 
   av2_setup_src_planes(mb, cpi->source, mi_row, mi_col, num_planes,
                        &mb->e_mbd.mi[0]->chroma_ref_info);
-  logvar = av2_log_block_var(cpi, mb, bs
-#if CONFIG_MIXED_LOSSLESS_ENCODE
-                             ,
-                             mi_row, mi_col
-#endif  // CONFIG_MIXED_LOSSLESS_ENCODE
-  );
 
-  segment = AQ_C_SEGMENTS - 1;  // Just in case no break out below.
+  // Find the first segment whose projected-rate test can pass. Segments at or
+  // beyond the first such index whose logvar threshold lies above the maximum
+  // possible logvar (av2_log_block_var returns 0..7) are selected without
+  // reading source variance. If no rate test passes, the default assignment
+  // already applies.
+  int first_rate_segment = AQ_C_SEGMENTS;
   for (i = 0; i < AQ_C_SEGMENTS; ++i) {
-    // Test rate against a threshold value and variance against a threshold.
-    // Increasing segment number (higher variance and complexity) = higher Q.
-    if ((projected_rate < target_rate * aq_c_transitions[aq_strength][i]) &&
-        (logvar < (low_var_thresh + aq_c_var_thresholds[aq_strength][i]))) {
-      segment = i;
+    if (projected_rate < target_rate * aq_c_transitions[aq_strength][i]) {
+      first_rate_segment = i;
       break;
+    }
+  }
+  segment = AQ_C_SEGMENTS - 1;  // Just in case no break out below.
+  if (first_rate_segment == AQ_C_SEGMENTS) {
+    // Every rate test fails: the default segment is retained regardless of
+    // logvar.
+  } else if (low_var_thresh +
+                 aq_c_var_thresholds[aq_strength][first_rate_segment] >
+             7.0) {
+    segment = (unsigned char)first_rate_segment;
+  } else {
+    logvar = av2_log_block_var(cpi, mb, bs
+#if CONFIG_MIXED_LOSSLESS_ENCODE
+                               ,
+                               mi_row, mi_col
+#endif  // CONFIG_MIXED_LOSSLESS_ENCODE
+    );
+    for (i = 0; i < AQ_C_SEGMENTS; ++i) {
+      // Test rate against a threshold value and variance against a threshold.
+      // Increasing segment number (higher variance and complexity) = higher Q.
+      if ((projected_rate < target_rate * aq_c_transitions[aq_strength][i]) &&
+          (logvar < (low_var_thresh + aq_c_var_thresholds[aq_strength][i]))) {
+        segment = (unsigned char)i;
+        break;
+      }
     }
   }
 

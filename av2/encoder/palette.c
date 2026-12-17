@@ -164,7 +164,7 @@ static AVM_INLINE void optimize_palette_colors(uint16_t *color_cache,
   for (int i = 0; i < n_colors * stride; i += stride) {
     int min_diff = abs(centroids[i] - (int)color_cache[0]);
     int idx = 0;
-    for (int j = 1; j < n_cache; ++j) {
+    for (int j = 1; j < n_cache && min_diff > 0; ++j) {
       const int this_diff = abs(centroids[i] - color_cache[j]);
       if (this_diff < min_diff) {
         min_diff = this_diff;

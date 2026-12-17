@@ -892,6 +892,41 @@ void tf_apply_temporal_filter_self(const MACROBLOCKD *mbd,
   }
 }
 
+// Applies the center frame's contribution directly from source strides when
+// the frame is unscaled and its motion is zero. At zero MV and unit scale the
+// predictor is an exact copy of the source samples, including border padding,
+// so the prediction buffer and its copy can be bypassed.
+static void tf_apply_temporal_filter_self_direct(
+    const YV12_BUFFER_CONFIG *frame_to_filter, const MACROBLOCKD *mbd,
+    const BLOCK_SIZE block_size, const int mb_row, const int mb_col,
+    const int num_planes, uint32_t *accum, uint16_t *count) {
+  const int mb_height = block_size_high[block_size];
+  const int mb_width = block_size_wide[block_size];
+  const int mb_pels = mb_height * mb_width;
+
+  int plane_offset = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const int subsampling_y = mbd->plane[plane].subsampling_y;
+    const int subsampling_x = mbd->plane[plane].subsampling_x;
+    const int h = mb_height >> subsampling_y;
+    const int w = mb_width >> subsampling_x;
+    const int frame_stride = frame_to_filter->strides[plane == 0 ? 0 : 1];
+    const int frame_offset = mb_row * h * frame_stride + mb_col * w;
+    const uint16_t *src = frame_to_filter->buffers[plane] + frame_offset;
+
+    int idx = plane_offset;
+    for (int i = 0; i < h; ++i) {
+      for (int j = 0; j < w; ++j) {
+        accum[idx] += TF_WEIGHT_SCALE * src[j];
+        count[idx] += TF_WEIGHT_SCALE;
+        ++idx;
+      }
+      src += frame_stride;
+    }
+    plane_offset += mb_pels;
+  }
+}
+
 // Function to compute pixel-wise squared difference between two buffers.
 // Inputs:
 //   ref: Pointer to reference buffer.
@@ -1427,6 +1462,15 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
           tf_motion_search(cpi, frame_to_filter, frames[frame], block_size,
                            mb_row, mb_col, &ref_mv, subblock_mvs,
                            subblock_mses);
+        }
+        // With an unscaled frame and zero motion (the self contribution), the
+        // source samples can be accumulated directly without building a
+        // predictor copy.
+        if (frame == filter_frame_idx && !av2_is_scaled(scale)) {
+          tf_apply_temporal_filter_self_direct(frame_to_filter, mbd,
+                                               block_size, mb_row, mb_col,
+                                               num_planes, accum, count);
+          continue;
         }
         tf_build_predictor(frames[frame], mbd, block_size, mb_row, mb_col,
                            num_planes, scale, subblock_mvs, pred);

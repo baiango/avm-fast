@@ -179,7 +179,8 @@ typedef struct {
   // (WienerNS statistics gathering and the frame-filter cost evaluation).
   int lfmt_nthreads;
   AVxWorker *lfmt_workers;
-  void *lfmt_scratch;  // RestSearchCtxt[lfmt_nthreads]
+  void *lfmt_scratch;  // RestSearchCtxt slots, 128-byte aligned and padded
+  size_t lfmt_scratch_stride;
   RestorationLineBuffers **lfmt_rlbs;
   struct LfmtUnit *lfmt_units;
   int lfmt_units_cap;
@@ -211,6 +212,14 @@ typedef struct RdResults {
   double total_cost;
 } RdResults;
 
+// Each worker writes its cost-pass totals once at the end of the pass. Pad
+// every slot to its own 128-byte cache line so concurrent worker stores do not
+// invalidate neighbours.
+typedef union LfmtCostResult {
+  RdResults results;
+  uint8_t pad[128];
+} LfmtCostResult;
+
 // One restoration unit to be processed by a parallel per-RU pass. The tile
 // dependent fields are captured during enumeration so that workers do not need
 // to walk the tile structure themselves.
@@ -234,7 +243,7 @@ typedef struct LfmtJob {
   int nthreads;
   LfmtKind kind;
   RestSearchCtxt *base;
-  RestSearchCtxt *scratch;
+  void *scratch;
   RestorationLineBuffers **rlbs;
   // Frame-filter cost pass.
   const RestorationUnitInfo *cost_rui;
@@ -242,13 +251,21 @@ typedef struct LfmtJob {
   int cost_fill_stat_distortion;
   int64_t cost_bits_none;
   int64_t cost_bits_wienerns;
-  RdResults cost_results[MAX_NUM_THREADS];
+  DECLARE_ALIGNED(128, LfmtCostResult, cost_results[MAX_NUM_THREADS]);
 } LfmtJob;
 
 typedef struct LfmtWorkerCtx {
   LfmtJob *job;
   int worker_idx;
 } LfmtWorkerCtx;
+
+// Per-worker scratch contexts start on distinct 128-byte cache lines; each
+// worker initialises its own context at the start of every pass.
+static AVM_INLINE RestSearchCtxt *lfmt_scratch_slot(const LfmtJob *job,
+                                                    int idx) {
+  return (RestSearchCtxt *)((uint8_t *)job->scratch +
+                            (size_t)idx * job->base->lfmt_scratch_stride);
+}
 
 // RU statistics for solving Wiener filters.
 typedef struct RstUnitStats {
@@ -2954,7 +2971,7 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
   LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
   LfmtJob *job = wctx->job;
   const int idx = wctx->worker_idx;
-  RestSearchCtxt *scratch = &job->scratch[idx];
+  RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
   assert(job->kind == LFMT_KIND_GATHER_STATS);
 
   // Shallow copy of the shared read-only context once; only the mutable state
@@ -3095,7 +3112,7 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   job.nthreads = nthreads;
   job.kind = LFMT_KIND_GATHER_STATS;
   job.base = rsc;
-  job.scratch = (RestSearchCtxt *)rsc->lfmt_scratch;
+  job.scratch = rsc->lfmt_scratch;
   job.rlbs = rsc->lfmt_rlbs;
 
   // Each unit writes its own stats slot; an empty partition adds nothing, so
@@ -3576,7 +3593,7 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
     lfmt_ensure_dgd_rows(job->base, idx, v_lo - RESTORATION_BORDER_VERT,
                          v_hi + RESTORATION_BORDER_VERT);
   }
-  RestSearchCtxt *scratch = &job->scratch[idx];
+  RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
   *scratch = *job->base;
   scratch->rlbs = job->rlbs[idx];
   scratch->filter_src = job->base->lfmt_dgd[idx];
@@ -3594,7 +3611,7 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
                          job->cost_fill_stat_distortion, job->cost_array,
                          &results);
   }
-  job->cost_results[idx] = results;
+  job->cost_results[idx].results = results;
   return 1;
 }
 
@@ -3617,7 +3634,7 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   job.nthreads = nthreads;
   job.kind = LFMT_KIND_FRAME_FILTER_COST;
   job.base = rsc;
-  job.scratch = (RestSearchCtxt *)rsc->lfmt_scratch;
+  job.scratch = rsc->lfmt_scratch;
   job.rlbs = rsc->lfmt_rlbs;
   job.cost_rui = rui;
   job.cost_array = work_cost_array;
@@ -3647,12 +3664,13 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
 
   RdResults total = { 0 };
   for (int i = 0; i < nthreads; ++i) {
-    total.utilization += job.cost_results[i].utilization;
-    total.total_distortion += job.cost_results[i].total_distortion;
-    total.total_bits += job.cost_results[i].total_bits;
-    total.total_stat_distortion += job.cost_results[i].total_stat_distortion;
-    total.total_sse += job.cost_results[i].total_sse;
-    total.total_cost += job.cost_results[i].total_cost;
+    const RdResults *r = &job.cost_results[i].results;
+    total.utilization += r->utilization;
+    total.total_distortion += r->total_distortion;
+    total.total_bits += r->total_bits;
+    total.total_stat_distortion += r->total_stat_distortion;
+    total.total_sse += r->total_sse;
+    total.total_cost += r->total_cost;
   }
   return total;
 }
@@ -4446,6 +4464,7 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_nthreads = 0;
   rsc->lfmt_workers = NULL;
   rsc->lfmt_scratch = NULL;
+  rsc->lfmt_scratch_stride = 0;
   rsc->lfmt_rlbs = NULL;
   rsc->lfmt_units = NULL;
   rsc->lfmt_units_cap = 0;
@@ -4462,8 +4481,11 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   const int lfmt_nthreads = av2_lfmt_num_workers(cpi);
   AVxWorker *const lfmt_workers = av2_lfmt_pool_get(cpi, lfmt_nthreads);
   if (lfmt_workers != NULL) {
+    const size_t scratch_stride =
+        ALIGN_POWER_OF_TWO(sizeof(RestSearchCtxt), 7);
     CHECK_MEM_ERROR(cm, rsc->lfmt_scratch,
-                    avm_malloc(lfmt_nthreads * sizeof(RestSearchCtxt)));
+                    avm_memalign(128, (size_t)lfmt_nthreads * scratch_stride));
+    rsc->lfmt_scratch_stride = scratch_stride;
     CHECK_MEM_ERROR(cm, rsc->lfmt_rlbs,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_rlbs)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd,

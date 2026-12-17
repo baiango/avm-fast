@@ -1122,6 +1122,10 @@ typedef struct {
   /**@}*/
 } ModeCosts;
 
+/*! \brief Shared constants used by the VQ motion-vector cost path. */
+#define MV_SHELL_CTX_SHIFT 24
+#define MV_SHELL_COST_MASK ((1 << MV_SHELL_CTX_SHIFT) - 1)
+
 /*! \brief Holds mv costs for encoding and motion search.
  */
 typedef struct {

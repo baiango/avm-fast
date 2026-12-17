@@ -414,6 +414,12 @@ void av2_build_vq_amvd_nmv_cost_table(MvCosts *mv_costs,
   }
 }
 
+static INLINE int pack_shell_cost(int price, int context_index) {
+  assert(price >= 0 && price <= MV_SHELL_COST_MASK);
+  assert(context_index >= 0 && context_index < NUM_CTX_COL_MV_INDEX);
+  return price | (context_index << MV_SHELL_CTX_SHIFT);
+}
+
 void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                                  MvSubpelPrecision precision,
                                  IntraBCMvCosts *dv_costs, int is_ibc) {
@@ -566,12 +572,21 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
   }
 
   // Precompute all possible shell cost by class.  Classes 0 and 1 use the
-  // low-class offset CDF and class 2 a short truncated unary.
-  shell_cost[0] = shell_class_cost[0] + shell_offset_low_class_cost[0][0];
-  shell_cost[1] = shell_class_cost[0] + shell_offset_low_class_cost[0][1];
+  // low-class offset CDF and class 2 a short truncated unary.  The saturated
+  // column-index context is packed into the high bits alongside the price.
+  shell_cost[0] =
+      pack_shell_cost(shell_class_cost[0] + shell_offset_low_class_cost[0][0],
+                      0);
+  shell_cost[1] =
+      pack_shell_cost(shell_class_cost[0] + shell_offset_low_class_cost[0][1],
+                      0);
   assert(check_num_mv_class > 1);
-  shell_cost[2] = shell_class_cost[1] + shell_offset_low_class_cost[1][0];
-  shell_cost[3] = shell_class_cost[1] + shell_offset_low_class_cost[1][1];
+  shell_cost[2] =
+      pack_shell_cost(shell_class_cost[1] + shell_offset_low_class_cost[1][0],
+                      1);
+  shell_cost[3] =
+      pack_shell_cost(shell_class_cost[1] + shell_offset_low_class_cost[1][1],
+                      1);
   assert(check_num_mv_class > 2);
   for (int shell_cls_offset = 0; shell_cls_offset < 4; ++shell_cls_offset) {
     int cost = shell_class_cost[2];
@@ -580,7 +595,7 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                       : shell_offset_class2_cost[shell_cls_offset != bit_idx];
       if (shell_cls_offset == bit_idx) break;
     }
-    shell_cost[4 + shell_cls_offset] = cost;
+    shell_cost[4 + shell_cls_offset] = pack_shell_cost(cost, 2);
   }
 
   // Higher classes code the offset as one binary bit per level, with a
@@ -590,11 +605,16 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
     const int base = 1 << shell_class;
     const int count = 1 << shell_class;
     if (base > max_shell_idx) break;
+    const int context_index = shell_class < NUM_CTX_COL_MV_INDEX
+                                  ? shell_class
+                                  : NUM_CTX_COL_MV_INDEX - 1;
     if (base + count - 1 <= max_shell_idx) {
       int *const dst = shell_cost + base;
       const int cls_cost = shell_class_cost[shell_class];
-      dst[0] = cls_cost + shell_offset_other_class_cost[0][0][0];
-      dst[1] = cls_cost + shell_offset_other_class_cost[0][0][1];
+      dst[0] = pack_shell_cost(
+          cls_cost + shell_offset_other_class_cost[0][0][0], context_index);
+      dst[1] = pack_shell_cost(
+          cls_cost + shell_offset_other_class_cost[0][0][1], context_index);
       int size = 2;
       for (int bit = 1; bit < shell_class; ++bit) {
         const int cost0 = shell_offset_other_class_cost[0][bit][0];
@@ -614,8 +634,10 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
       int *const dst = shell_cost + base;
       const int cls_cost = shell_class_cost[shell_class];
       if (valid_count >= 2) {
-        dst[0] = cls_cost + shell_offset_other_class_cost[0][0][0];
-        dst[1] = cls_cost + shell_offset_other_class_cost[0][0][1];
+        dst[0] = pack_shell_cost(
+            cls_cost + shell_offset_other_class_cost[0][0][0], context_index);
+        dst[1] = pack_shell_cost(
+            cls_cost + shell_offset_other_class_cost[0][0][1], context_index);
         int size = 2;
         for (int bit = 1; bit < shell_class; ++bit) {
           const int cost0 = shell_offset_other_class_cost[0][bit][0];
@@ -638,7 +660,7 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
             cost += shell_offset_other_class_cost[0][i]
                                                 [(shell_cls_offset >> i) & 1];
           }
-          shell_cost[shell_index] = cost;
+          shell_cost[shell_index] = pack_shell_cost(cost, context_index);
         }
       }
     }

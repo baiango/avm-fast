@@ -483,7 +483,8 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
 
   const int shell_index = (scaled_mv_diff.row) + (scaled_mv_diff.col);
   assert(shell_index <= ((2 * MV_MAX) >> start_lsb));
-  total_cost += joint_shell_cost[shell_index];
+  const int shell_entry = joint_shell_cost[shell_index];
+  total_cost += shell_entry & MV_SHELL_COST_MASK;
 
   assert(scaled_mv_diff.col <= shell_index);
   assert(IMPLIES(shell_index == 0, scaled_mv_diff.col == 0));
@@ -507,17 +508,8 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
     const int skip_coding_col_bit = col_mvd == row_mvd;
     assert(IMPLIES(skip_coding_col_bit, col_mvd == maximum_pair_index));
     if (!skip_coding_col_bit) {
-#ifndef NDEBUG
-      int num_mv_class = get_default_num_shell_class(pb_mv_precision);
-#endif
-      int shell_cls_offset;
-      const int shell_class =
-          get_shell_class_with_precision(shell_index, &shell_cls_offset);
-      assert(shell_class >= 0 && shell_class < num_mv_class);
-      int context_index = shell_class < NUM_CTX_COL_MV_INDEX
-                              ? shell_class
-                              : NUM_CTX_COL_MV_INDEX - 1;
-      assert(context_index < NUM_CTX_COL_MV_INDEX);
+      const int context_index = shell_entry >> MV_SHELL_CTX_SHIFT;
+      assert(context_index >= 0 && context_index < NUM_CTX_COL_MV_INDEX);
       col_cost += cost_view->col_mv_index_cost[context_index][col_side];
     }
   }

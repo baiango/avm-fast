@@ -30,6 +30,9 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define REDUCED_PRI_STRENGTHS_LVL1 8
 #define REDUCED_PRI_STRENGTHS_LVL2 5
@@ -170,14 +173,29 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       }
     }
     baseline += best_mse;
-    /* Accumulate only UV savings that can beat best_mse for each Y row. */
+    /* Accumulate only UV savings that can beat best_mse for each Y row.
+       Savings are accumulated as wrapping subtractions from zero and the
+       baseline is added afterwards, exactly as before.  On AArch64 the
+       saturating subtraction produces the per-lane "max(limit - uv, 0)"
+       value branchlessly in two 64-bit lanes. */
     for (j = 0; j < total_strengths; j++) {
       const uint64_t y = mse[0][i][j];
       if (y >= best_mse) continue;
       const uint64_t limit = best_mse - y;
+      const uint64_t *const uv_row = mse[1][i];
       uint64_t *const row = tot_mse[j];
-      for (int k = 0; k < total_strengths; k++) {
-        const uint64_t uv = mse[1][i][k];
+      int k = 0;
+#if defined(__aarch64__)
+      const uint64x2_t vlimit = vdupq_n_u64(limit);
+      for (; k + 2 <= total_strengths; k += 2) {
+        const uint64x2_t vuv = vld1q_u64(uv_row + k);
+        const uint64x2_t vrow = vld1q_u64(row + k);
+        const uint64x2_t saving = vqsubq_u64(vlimit, vuv);
+        vst1q_u64(row + k, vsubq_u64(vrow, saving));
+      }
+#endif
+      for (; k < total_strengths; k++) {
+        const uint64_t uv = uv_row[k];
         if (uv < limit) row[k] -= (limit - uv);
       }
     }

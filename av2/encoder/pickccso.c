@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <float.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "avm_ports/avm_timer.h"
 #include "av2/common/enums.h"
@@ -606,7 +609,60 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 local_cnt[bin]++;
               }
             } else {
-              for (int x_start = 0; x_start < x_end_unit; x_start++) {
+              int x_start = 0;
+#if defined(__aarch64__)
+              const int16x8_t vqstep = vdupq_n_s16((int16_t)qstep);
+              const int16x8_t vneg_qstep = vdupq_n_s16((int16_t)neg_qstep);
+              const int16x8_t vshift = vdupq_n_s16((int16_t)-shift_bits);
+              const uint16x8_t vcls0 = vdupq_n_u16(0);
+              const uint16x8_t vcls1 = vdupq_n_u16(1);
+              const uint16x8_t vcls2 = vdupq_n_u16(2);
+              for (; x_start + 8 <= x_end_unit; x_start += 8) {
+                const int x_off = x + unit_x + x_start;
+                const uint16_t *const pc = src_y_unit + (x_off << y_uv_hscale);
+                uint16x8_t vc, v0, v1;
+                if (y_uv_hscale) {
+                  vc = vld2q_u16(pc).val[0];
+                  v0 = vld2q_u16(pc + src_loc[0]).val[0];
+                  v1 = vld2q_u16(pc + src_loc[1]).val[0];
+                } else {
+                  vc = vld1q_u16(pc);
+                  v0 = vld1q_u16(pc + src_loc[0]);
+                  v1 = vld1q_u16(pc + src_loc[1]);
+                }
+                const int16x8_t vc_s = vreinterpretq_s16_u16(vc);
+                const int16x8_t d0 =
+                    vsubq_s16(vreinterpretq_s16_u16(v0), vc_s);
+                const int16x8_t d1 =
+                    vsubq_s16(vreinterpretq_s16_u16(v1), vc_s);
+                const uint16x8_t gt0 = vcgtq_s16(d0, vqstep);
+                const uint16x8_t lt0 = vcltq_s16(d0, vneg_qstep);
+                const uint16x8_t gt1 = vcgtq_s16(d1, vqstep);
+                const uint16x8_t lt1 = vcltq_s16(d1, vneg_qstep);
+                uint16x8_t cls0v = vbslq_u16(gt0, vcls2, vcls1);
+                cls0v = vbslq_u16(lt0, vcls0, cls0v);
+                uint16x8_t cls1v = vbslq_u16(gt1, vcls2, vcls1);
+                cls1v = vbslq_u16(lt1, vcls0, cls1v);
+                const uint16x8_t band = vshlq_u16(vc, vshift);
+                uint16x8_t binv = vmulq_n_u16(band, 9);
+                binv = vmlaq_n_u16(binv, cls0v, 3);
+                binv = vaddq_u16(binv, cls1v);
+                uint16_t bins[8];
+                vst1q_u16(bins, binv);
+                int16_t diffs[8];
+                vst1q_s16(
+                    diffs,
+                    vsubq_s16(
+                        vreinterpretq_s16_u16(vld1q_u16(ref_unit + x_off)),
+                        vreinterpretq_s16_u16(vld1q_u16(dst_unit + x_off))));
+                for (int k = 0; k < 8; ++k) {
+                  const int bin = bins[k];
+                  local_err[bin] += diffs[k];
+                  local_cnt[bin]++;
+                }
+              }
+#endif
+              for (; x_start < x_end_unit; x_start++) {
                 const int idx = (x + unit_x + x_start) << y_uv_hscale;
                 const uint16_t *px = src_y_unit + idx;
                 const int diff0 = px[src_loc[0]] - px[0];

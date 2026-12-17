@@ -79,7 +79,19 @@ void av2_default_coef_probs(AV2_COMMON *cm) {
 static AVM_INLINE void reset_cdf_symbol_counter(avm_cdf_prob *cdf_ptr,
                                                 int num_cdfs, int cdf_stride,
                                                 int nsymbs) {
-  for (int i = 0; i < num_cdfs; i++) {
+  int i = 0;
+  for (; i + 8 <= num_cdfs; i += 8) {
+    avm_cdf_prob *p = cdf_ptr + i * cdf_stride + nsymbs;
+    p[0 * cdf_stride] = (avm_cdf_prob)((p[0 * cdf_stride] * 3) >> 2);
+    p[1 * cdf_stride] = (avm_cdf_prob)((p[1 * cdf_stride] * 3) >> 2);
+    p[2 * cdf_stride] = (avm_cdf_prob)((p[2 * cdf_stride] * 3) >> 2);
+    p[3 * cdf_stride] = (avm_cdf_prob)((p[3 * cdf_stride] * 3) >> 2);
+    p[4 * cdf_stride] = (avm_cdf_prob)((p[4 * cdf_stride] * 3) >> 2);
+    p[5 * cdf_stride] = (avm_cdf_prob)((p[5 * cdf_stride] * 3) >> 2);
+    p[6 * cdf_stride] = (avm_cdf_prob)((p[6 * cdf_stride] * 3) >> 2);
+    p[7 * cdf_stride] = (avm_cdf_prob)((p[7 * cdf_stride] * 3) >> 2);
+  }
+  for (; i < num_cdfs; i++) {
     cdf_ptr[i * cdf_stride + nsymbs] =
         (cdf_ptr[i * cdf_stride + nsymbs] * 3) >> 2;
   }

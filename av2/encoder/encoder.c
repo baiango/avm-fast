@@ -4783,7 +4783,11 @@ static INLINE int compute_tip_direct_output_mode_RD(
     int best_center[2] = { 0, 0 };
 
     int search_step = 8;
+    int coarse_stable = 0;
+    const int allow_coarse_stop = !frame_is_kf_gf_arf(cpi);
     while (search_step > 0) {
+      const int prev_best_mv_as_int = best_mv.as_int;
+      int64_t best_neighbor_sse = INT64_MAX;
       for (int idx = 0; idx < 8; ++idx) {
         ref_mv.as_mv.row = best_center[0] + search_dir[idx][0] * search_step;
         ref_mv.as_mv.col = best_center[1] + search_dir[idx][1] * search_step;
@@ -4804,6 +4808,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
             (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
                 rdmult, (sym_rate_cost << 5), this_sse,
                 cm->seq_params.bit_depth);
+        if (luma_rdcost < best_neighbor_sse) best_neighbor_sse = luma_rdcost;
         // Chroma distortion is non-negative, so once the luma-only RD cost
         // already reaches the incumbent this offset cannot improve it. Skip
         // both chroma plane scans in that case.
@@ -4820,11 +4825,24 @@ static INLINE int compute_tip_direct_output_mode_RD(
         const int64_t raw_this_sse = this_sse;
         this_sse = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
             rdmult, (sym_rate_cost << 5), this_sse, cm->seq_params.bit_depth);
+        if (this_sse < best_neighbor_sse) best_neighbor_sse = this_sse;
         if (this_sse < best_sse) {
           best_mv = ref_mv;
           best_sse = this_sse;
           best_motion_sse = raw_this_sse;
         }
+      }
+      const int center_moved = best_mv.as_int != prev_best_mv_as_int;
+      const int neighbor_trails_5pct =
+          best_neighbor_sse != INT64_MAX &&
+          (double)best_neighbor_sse >= 1.05 * (double)best_sse;
+      const int step_stable = !center_moved && neighbor_trails_5pct;
+      if (search_step == 8) {
+        coarse_stable = allow_coarse_stop && step_stable;
+      } else if (search_step == 4 && coarse_stable && step_stable) {
+        // Both coarse probes left the center in place and all neighbors trail
+        // it by at least 5%; the finer probes cannot recover on this basin.
+        break;
       }
       best_center[0] = best_mv.as_mv.row;
       best_center[1] = best_mv.as_mv.col;

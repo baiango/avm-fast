@@ -173,14 +173,17 @@ static void rd_pick_intra_dip_sby_modelrd(
       const int64_t this_model_rd = intra_model_yrd(cpi, x, bsize, mode_cost);
       dip_mode_model_rd[dip_index] = this_model_rd;
 
-      for (int i = 0; i < TOP_DIP_INTRA_MODEL_COUNT; ++i) {
-        if (this_model_rd < intra_model_rds[i].modelrd) {
-          for (int j = TOP_DIP_INTRA_MODEL_COUNT - 1; j > i; --j) {
-            intra_model_rds[j] = intra_model_rds[j - 1];
+      if (this_model_rd <
+          intra_model_rds[TOP_DIP_INTRA_MODEL_COUNT - 1].modelrd) {
+        for (int i = 0; i < TOP_DIP_INTRA_MODEL_COUNT; ++i) {
+          if (this_model_rd < intra_model_rds[i].modelrd) {
+            for (int j = TOP_DIP_INTRA_MODEL_COUNT - 1; j > i; --j) {
+              intra_model_rds[j] = intra_model_rds[j - 1];
+            }
+            intra_model_rds[i].modelrd = this_model_rd;
+            intra_model_rds[i].intra_dip_mode = mbmi->intra_dip_mode;
+            break;
           }
-          intra_model_rds[i].modelrd = this_model_rd;
-          intra_model_rds[i].intra_dip_mode = mbmi->intra_dip_mode;
-          break;
         }
       }
     }

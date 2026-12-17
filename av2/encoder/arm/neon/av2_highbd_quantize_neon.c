@@ -11,6 +11,7 @@
  */
 
 #include <assert.h>
+#include <limits.h>
 #include <arm_neon.h>
 
 #include "config/av2_rtcd.h"
@@ -38,7 +39,23 @@ void av2_highbd_quantize_fp_neon(
   const int dq_shift = log_scale;
   const int use_tcq = use_tcq_deadzone_boost == 1;
 
+  // Folding the rounding add into the multiplicand is exact only while the
+  // log-scaled rounds are non-negative and abs(coeff) + round fits in int32.
+  // External/odd parameter ranges fall back to the C helper.
+  const int32_t round_half = log_scale > 0 ? (1 << (log_scale - 1)) : 0;
+  if (log_scale < 0 || round_ptr[0] < 0 || round_ptr[1] < 0 ||
+      (log_scale > 0 &&
+       (round_ptr[0] > INT32_MAX - round_half ||
+        round_ptr[1] > INT32_MAX - round_half))) {
+    av2_highbd_quantize_fp_c(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
+                             zbin_ptr, round_ptr, quant_ptr, quant_shift_ptr,
+                             qcoeff_ptr, dqcoeff_ptr, dequant_ptr, eob_ptr, scan,
+                             iscan, log_scale);
+    return;
+  }
+
   const int64x2_t shift_v = vdupq_n_s64(-shift);
+  int32x4_t min_sum_acc = vdupq_n_s32(INT32_MAX);
   const int64x2_t dq_shift_v = vdupq_n_s64(-QUANT_TABLE_BITS);
   const int64x2_t dq_round = vdupq_n_s64(1 << (QUANT_TABLE_BITS - 1));
   const int64x2_t abs_shift_v = vdupq_n_s64(abs_shift);
@@ -78,18 +95,12 @@ void av2_highbd_quantize_fp_neon(
     const uint32x4_t keep_ =                                               \
         vcombine_u32(vmovn_u64(vcgeq_s64(abs_s_lo_, dq_lo_)),              \
                      vmovn_u64(vcgeq_s64(abs_s_hi_, dq_hi_)));             \
+    const int32x4_t sum_ = vaddq_s32(abs_coeff_, round_);                 \
+    min_sum_acc = vminq_s32(min_sum_acc, sum_);                            \
     const int64x2_t q_lo_ = vshlq_s64(                                     \
-        vaddq_s64(vmull_s32(vget_low_s32(abs_coeff_),                      \
-                            vget_low_s32(quant_)),                         \
-                  vmull_s32(vget_low_s32(round_),                          \
-                            vget_low_s32(quant_))),                        \
-        shift_v);                                                          \
+        vmull_s32(vget_low_s32(sum_), vget_low_s32(quant_)), shift_v);     \
     const int64x2_t q_hi_ = vshlq_s64(                                     \
-        vaddq_s64(vmull_s32(vget_high_s32(abs_coeff_),                     \
-                            vget_high_s32(quant_)),                        \
-                  vmull_s32(vget_high_s32(round_),                         \
-                            vget_high_s32(quant_))),                       \
-        shift_v);                                                          \
+        vmull_s32(vget_high_s32(sum_), vget_high_s32(quant_)), shift_v);   \
     int32x4_t abs_q_ = vcombine_s32(vmovn_s64(q_lo_), vmovn_s64(q_hi_));   \
     abs_q_ = vreinterpretq_s32_u32(                                        \
         vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                  \
@@ -131,6 +142,14 @@ void av2_highbd_quantize_fp_neon(
     }
   }
 #undef QUANTIZE_FP_CHUNK4
+
+  if (vminvq_s32(min_sum_acc) < 0) {
+    av2_highbd_quantize_fp_c(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
+                             zbin_ptr, round_ptr, quant_ptr, quant_shift_ptr,
+                             qcoeff_ptr, dqcoeff_ptr, dequant_ptr, eob_ptr, scan,
+                             iscan, log_scale);
+    return;
+  }
 
   // Scalar tail.
   uint16_t eob = (uint16_t)vmaxvq_s32(eob_acc);

@@ -499,10 +499,14 @@ static AVM_INLINE void reset_frame_mi_cdef_strength(AV2_COMMON *cm) {
   const int mi_cols = mi_params->mi_cols;
   const int mi_stride = mi_params->mi_stride;
   for (int mi_row = 0; mi_row < mi_rows; mi_row++) {
+    MB_MODE_INFO *prev = NULL;
     for (int mi_col = 0; mi_col < mi_cols; mi_col++) {
       const int grid_idx = mi_row * mi_stride + mi_col;
       MB_MODE_INFO *const mbmi = mi_params->mi_grid_base[grid_idx];
-      mbmi->cdef_strength = -1;
+      if (mbmi != prev) {
+        mbmi->cdef_strength = -1;
+        prev = mbmi;
+      }
     }
   }
 }

@@ -39,18 +39,24 @@ static void update_truncated_unary(nmv_context *mvctx,
 static void update_tu_quasi_uniform(nmv_context *mvctx,
                                     const int max_coded_value, int col,
                                     int max_trunc_unary_value) {
-  int max_idx_bits = AVMMIN(max_coded_value, max_trunc_unary_value);
+  const int max_idx_bits = AVMMIN(max_coded_value, max_trunc_unary_value);
   const int coded_col =
       col > max_trunc_unary_value ? max_trunc_unary_value : col;
-  int max_num_of_ctx = NUM_CTX_COL_MV_GTX;
-  for (int bit_idx = 0; bit_idx < max_idx_bits; ++bit_idx) {
-    int context_index =
-        (bit_idx < max_num_of_ctx ? bit_idx : max_num_of_ctx - 1);
-    assert(context_index < max_num_of_ctx);
+  const int num_updates = AVMMIN(max_idx_bits, coded_col + 1);
+  int bit_idx = 0;
+  for (; bit_idx + 1 < num_updates; ++bit_idx) {
+    const int context_index =
+        bit_idx < NUM_CTX_COL_MV_GTX ? bit_idx : NUM_CTX_COL_MV_GTX - 1;
+    assert(context_index < NUM_CTX_COL_MV_GTX);
+    update_cdf(mvctx->col_mv_greater_flags_cdf[context_index], 1, 2);
+  }
+  if (num_updates > 0) {
+    const int context_index = bit_idx < NUM_CTX_COL_MV_GTX
+                                  ? bit_idx
+                                  : NUM_CTX_COL_MV_GTX - 1;
+    assert(context_index < NUM_CTX_COL_MV_GTX);
     update_cdf(mvctx->col_mv_greater_flags_cdf[context_index],
-               coded_col != bit_idx, 2);
-
-    if (coded_col == bit_idx) break;
+               coded_col >= max_idx_bits, 2);
   }
 }
 static void write_truncated_unary(avm_writer *w, nmv_context *mvctx,

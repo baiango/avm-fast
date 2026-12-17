@@ -949,6 +949,159 @@ void ccso_filter_block_hbd_with_buf_c(
     }
   }
 }
+/* Score one filtered (or untouched) block directly against the source without
+ * materialising the filtered picture.  This is the fused equivalent of
+ * ccso_try_{luma,chroma}_filter() followed by compute_distortion_block(). */
+static uint64_t ccso_filter_dist_block(const CcsoCtx *ctx,
+                                       const int8_t *filter_offset,
+                                       const int x, const int y,
+                                       const int log2_y, const int log2_x,
+                                       const int height, const int width,
+                                       const bool apply_filter,
+                                       const uint8_t shift_bits,
+                                       const int max_val, const int hscale,
+                                       const int vscale) {
+  const CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int stride = ctx->ccso_stride;
+  const int stride_ext = ctx->ccso_stride_ext;
+  const uint16_t *const org = s->org_uv;
+  const uint16_t *const rec = s->rec_uv;
+  const uint16_t *const src_y = s->ext_rec_y +
+                                CCSO_PADDING_SIZE * stride_ext +
+                                CCSO_PADDING_SIZE;
+  const int y_offset =
+      (y + (1 << log2_y) >= height) ? height - y : (1 << log2_y);
+  const int x_offset =
+      (x + (1 << log2_x) >= width) ? width - x : (1 << log2_x);
+  uint64_t ssd = 0;
+
+  if (!apply_filter) {
+    for (int y_off = 0; y_off < y_offset; ++y_off) {
+      const int py = y + y_off;
+      const int row = py * stride + x;
+      for (int x_off = 0; x_off < x_offset; ++x_off) {
+        const int err = org[row + x_off] - rec[row + x_off];
+        ssd += err * err;
+      }
+    }
+    return ssd;
+  }
+
+  if (ctx->ccso_bo_only) {
+    for (int y_off = 0; y_off < y_offset; ++y_off) {
+      const int py = y + y_off;
+      const int row = py * stride + x;
+      const uint16_t *const src_row = src_y + ((py << vscale) * stride_ext);
+      for (int x_off = 0; x_off < x_offset; ++x_off) {
+        const int px = x + x_off;
+        const int band =
+            src_row[px << hscale] >> shift_bits;
+        const int off = filter_offset[band << 4];
+        const int filtered = clamp(rec[row + x_off] + off, 0, max_val);
+        const int err = org[row + x_off] - filtered;
+        ssd += err * err;
+      }
+    }
+    return ssd;
+  }
+
+  const uint8_t *const src_cls0 = ctx->src_cls0;
+  const uint8_t *const src_cls1 = ctx->src_cls1;
+  for (int y_off = 0; y_off < y_offset; ++y_off) {
+    const int py = y + y_off;
+    const int row = py * stride + x;
+    const int src_row = (py << vscale) * stride_ext;
+    const int cls_row = (py << vscale) * stride;
+    for (int x_off = 0; x_off < x_offset; ++x_off) {
+      const int px = x + x_off;
+      const int src_idx = src_row + (px << hscale);
+      const int band = src_y[src_idx] >> shift_bits;
+      const int cls_idx = cls_row + (px << hscale);
+      const int cls0 = src_cls0[cls_idx];
+      const int cls1 = src_cls1[cls_idx];
+      const int lut_idx_ext = (band << 4) + (cls0 << 2) + cls1;
+      const int off = filter_offset[lut_idx_ext];
+      const int filtered = clamp(rec[row + x_off] + off, 0, max_val);
+      const int err = org[row + x_off] - filtered;
+      ssd += err * err;
+    }
+  }
+  return ssd;
+}
+
+/* Fused fallback filter + distortion used when the class statistics cannot
+ * predict the pixel-domain result exactly.  It avoids cloning rec_uv and
+ * scoring the temporary plane in a second pass while keeping disabled or
+ * BRU-skipped pixels untouched. */
+static void ccso_filter_distortion(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                   MACROBLOCKD *xd, const int8_t *filter_offset,
+                                   uint64_t *distortion_buf,
+                                   uint64_t *total_distortion) {
+  const CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int blk_log2_x = s->log2_filter_unit_size_x;
+  const int plane = s->plane;
+  const int distortion_buf_stride = s->ccso_nhfb;
+  const int subsampling_y = xd->plane[plane].subsampling_y;
+  const int subsampling_x = xd->plane[plane].subsampling_x;
+  const int height = xd->plane[plane].dst.crop_height;
+  const int width = xd->plane[plane].dst.crop_width;
+  const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
+  const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
+  const int unit_size_x = 1 << unit_log2_x;
+  const int unit_size_y = 1 << unit_log2_y;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int blk_size_y = 1 << blk_log2_y;
+  const int max_val = (1 << cm->seq_params.bit_depth) - 1;
+  const uint8_t shift_bits = ctx->shift_bits;
+
+  *total_distortion = 0;
+  for (int y = 0; y < height; y += blk_size_y) {
+    for (int x = 0; x < width; x += blk_size_x) {
+      const int h_scale = MI_SIZE_LOG2 - subsampling_x;
+      const int v_scale = MI_SIZE_LOG2 - subsampling_y;
+      // check BRU skip in entire CCSO FSU
+      if (bru_is_fu_skipped_mbmi(cm, x >> h_scale, y >> v_scale,
+                                 blk_size_x >> h_scale,
+                                 blk_size_y >> v_scale)) {
+        distortion_buf[(y >> blk_log2_y) * distortion_buf_stride +
+                       (x >> blk_log2_x)] = 0;
+        continue;
+      }
+      const int fu = (y >> blk_log2_y) * distortion_buf_stride +
+                     (x >> blk_log2_x);
+      const bool apply_filter = !cm->bru.enabled || ctx->filter_control[fu];
+      uint64_t sb_ssd = 0;
+      if (cm->bru.enabled) {
+        const int y_end = AVMMIN(height - y, blk_size_y);
+        const int x_end = AVMMIN(width - x, blk_size_x);
+        for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
+          for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
+            const int mbmi_idx =
+                get_mi_grid_idx(&cm->mi_params, (y + unit_y) >> v_scale,
+                                (x + unit_x) >> h_scale);
+            if (cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
+                BRU_ACTIVE_SB) {
+              continue;
+            }
+            sb_ssd += ccso_filter_dist_block(
+                ctx, filter_offset, x + unit_x, y + unit_y, unit_log2_y,
+                unit_log2_x, height, width, apply_filter, shift_bits, max_val,
+                subsampling_x, subsampling_y);
+          }
+        }
+      } else {
+        sb_ssd = ccso_filter_dist_block(ctx, filter_offset, x, y, blk_log2_y,
+                                        blk_log2_x, height, width, true,
+                                        shift_bits, max_val, subsampling_x,
+                                        subsampling_y);
+      }
+      distortion_buf[fu] = sb_ssd;
+      *total_distortion += sb_ssd;
+    }
+  }
+}
+
 /* Apply CCSO on luma component at encoder (high bit-depth) */
 static void ccso_try_luma_filter(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
                                  const int8_t *filter_offset) {
@@ -1937,26 +2090,38 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
         CCSO_PROF_END(sd, dist_us);
       } else {
         CCSO_PROF_START(cp);
-        g_ccso_prof.copy_calls++;
-        av2_copy_array(ctx->temp_rec_uv_buf, s->rec_uv,
-                       xd->plane[plane].dst.height * ctx->ccso_stride);
-        CCSO_PROF_END(cp, copy_us);
-        CCSO_PROF_START(ft);
-        g_ccso_prof.filter_calls++;
-        g_ccso_prof.luma_filter_calls += plane == 0;
-        g_ccso_prof.chroma_filter_calls += plane != 0;
-        g_ccso_prof.filter_by_reuse[ctx->reuse_ccso_idx & 1][0]++;
-        g_ccso_prof.filter_by_ref[ctx->ref_idx < 8 ? ctx->ref_idx : 7]++;
-        if (plane > 0)
-          ccso_try_chroma_filter(cm, ctx, xd, filter_offset);
-        else
-          ccso_try_luma_filter(cm, ctx, xd, filter_offset);
-        CCSO_PROF_END(ft, filter_us);
-        CCSO_PROF_START(dt);
-        g_ccso_prof.dist_calls++;
-        compute_distortion(cm, ctx, xd, ctx->temp_rec_uv_buf,
-                           ctx->training_dist_block, &filtered_dist_frame);
-        CCSO_PROF_END(dt, dist_us);
+        if (!cm->bru.enabled ||
+            xd->plane[plane].subsampling_x ==
+                xd->plane[plane].subsampling_y) {
+          /* Fused pixel-domain filter and distortion. */
+          g_ccso_prof.dist_calls++;
+          CCSO_PROF_START(dt);
+          ccso_filter_distortion(cm, ctx, xd, filter_offset,
+                                 ctx->training_dist_block,
+                                 &filtered_dist_frame);
+          CCSO_PROF_END(dt, dist_us);
+        } else {
+          g_ccso_prof.copy_calls++;
+          av2_copy_array(ctx->temp_rec_uv_buf, s->rec_uv,
+                         xd->plane[plane].dst.height * ctx->ccso_stride);
+          CCSO_PROF_END(cp, copy_us);
+          CCSO_PROF_START(ft);
+          g_ccso_prof.filter_calls++;
+          g_ccso_prof.luma_filter_calls += plane == 0;
+          g_ccso_prof.chroma_filter_calls += plane != 0;
+          g_ccso_prof.filter_by_reuse[ctx->reuse_ccso_idx & 1][0]++;
+          g_ccso_prof.filter_by_ref[ctx->ref_idx < 8 ? ctx->ref_idx : 7]++;
+          if (plane > 0)
+            ccso_try_chroma_filter(cm, ctx, xd, filter_offset);
+          else
+            ccso_try_luma_filter(cm, ctx, xd, filter_offset);
+          CCSO_PROF_END(ft, filter_us);
+          CCSO_PROF_START(dt);
+          g_ccso_prof.dist_calls++;
+          compute_distortion(cm, ctx, xd, ctx->temp_rec_uv_buf,
+                             ctx->training_dist_block, &filtered_dist_frame);
+          CCSO_PROF_END(dt, dist_us);
+        }
       }
     } else {
       g_ccso_prof.training_skip_filter++;

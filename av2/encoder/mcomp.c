@@ -2038,8 +2038,14 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
   int bestsme = diamond_search_sad(&start, ms_params, step_param, &n, best_mv,
                                    second_best_mv);
 
+  FULLPEL_MV cached_mv[2];
+  int cached_cost[2];
+  int num_cached = 0;
   if (bestsme < INT_MAX) {
     bestsme = get_mvpred_compound_var_cost(ms_params, best_mv);
+    cached_mv[0] = *best_mv;
+    cached_cost[0] = bestsme;
+    num_cached = 1;
   }
 
   // If there won't be more n-step search, check to see if refining search is
@@ -2058,7 +2064,35 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
                                    &tmp_best_mv, second_best_mv);
 
       if (thissme < INT_MAX) {
-        thissme = get_mvpred_compound_var_cost(ms_params, &tmp_best_mv);
+        int cached_idx = -1;
+        for (int i = 0; i < num_cached; i++) {
+          if (cached_mv[i].row == tmp_best_mv.row &&
+              cached_mv[i].col == tmp_best_mv.col) {
+            cached_idx = i;
+            break;
+          }
+        }
+        if (cached_idx >= 0) {
+          thissme = cached_cost[cached_idx];
+          if (cached_idx == 0 && num_cached == 2) {
+            cached_mv[0] = cached_mv[1];
+            cached_cost[0] = cached_cost[1];
+            cached_mv[1] = tmp_best_mv;
+            cached_cost[1] = thissme;
+          }
+        } else {
+          thissme = get_mvpred_compound_var_cost(ms_params, &tmp_best_mv);
+          if (num_cached < 2) {
+            cached_mv[num_cached] = tmp_best_mv;
+            cached_cost[num_cached] = thissme;
+            num_cached++;
+          } else {
+            cached_mv[0] = cached_mv[1];
+            cached_cost[0] = cached_cost[1];
+            cached_mv[1] = tmp_best_mv;
+            cached_cost[1] = thissme;
+          }
+        }
       }
 
       if (thissme < bestsme) {

@@ -127,6 +127,37 @@ static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
   const uint16_t *p3 = refs[3];
   const int rs = ref_stride;
 
+  if (width == 8) {
+    uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
+    int y = 0;
+    while (y < height) {
+      int n = height - y;
+      if (n > 16) n = 16;
+      uint16x8_t u0 = vdupq_n_u16(0), u1 = u0, u2 = u0, u3 = u0;
+      for (int i = 0; i < n; ++i) {
+        const uint16x8_t sv = vld1q_u16(src);
+        u0 = vabaq_u16(u0, sv, vld1q_u16(p0));
+        u1 = vabaq_u16(u1, sv, vld1q_u16(p1));
+        u2 = vabaq_u16(u2, sv, vld1q_u16(p2));
+        u3 = vabaq_u16(u3, sv, vld1q_u16(p3));
+        src += src_stride;
+        p0 += rs;
+        p1 += rs;
+        p2 += rs;
+        p3 += rs;
+      }
+      a0 = vpadalq_u16(a0, u0);
+      a1 = vpadalq_u16(a1, u1);
+      a2 = vpadalq_u16(a2, u2);
+      a3 = vpadalq_u16(a3, u3);
+      y += n;
+    }
+    out[0] = horizontal_add_u32x4(a0);
+    out[1] = horizontal_add_u32x4(a1);
+    out[2] = horizontal_add_u32x4(a2);
+    out[3] = horizontal_add_u32x4(a3);
+    return;
+  }
   for (int y = 0; y < height; ++y) {
     int x = 0;
     for (; x + 16 <= width; x += 16) {

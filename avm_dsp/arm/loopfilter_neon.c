@@ -987,6 +987,7 @@ static INLINE void hbd_lpf_asym_horizontal_4cols(
                               vsubq_s32(cp1, cm2));
   delta = vshlq_n_s32(delta, 2);
   delta = vmaxq_s32(vminq_s32(delta, v_clamp), vnegq_s32(v_clamp));
+  if (vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(delta))) == 0) return;
 
   if (!is_lossless_neg) {
     const int32x4_t delta_neg =

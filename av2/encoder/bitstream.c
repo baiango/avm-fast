@@ -582,28 +582,55 @@ static AVM_INLINE void pack_map_tokens(const MACROBLOCKD *xd, avm_writer *w,
   }
   const int ax1_limit = direction ? rows : cols;
   const int ax2_limit = direction ? cols : rows;
-
-  // for (int y = 0; y < rows; y++) {
-  for (int ax2 = 0; ax2 < ax2_limit; ax2++) {
+  if (ax2_limit > 0) {
+    // First row: the first token is coded as a uniform literal.
     assert(p->identity_row_ctx >= 0 &&
            p->identity_row_ctx < PALETTE_ROW_FLAG_CONTEXTS);
-    int identity_row_flag = p->identity_row_flag;
+    const int identity_row_flag = p->identity_row_flag;
     const int ctx = p->identity_row_ctx;
-    // Derive the cdf corresponding to identity_row using the context
-    // (i.e.,identify_row_ctx) stored during the encoding.
     avm_cdf_prob *identity_row_cdf =
         plane ? xd->tile_ctx->identity_row_cdf_uv[ctx]
               : xd->tile_ctx->identity_row_cdf_y[ctx];
-
     avm_write_symbol(w, identity_row_flag, identity_row_cdf, 3);
-    // for (int x = 0; x < cols; x++) {
-    for (int ax1 = 0; ax1 < ax1_limit; ax1++) {
-      // if (y == 0 && x == 0) {
-      if (ax2 == 0 && ax1 == 0) {
-        write_uniform(w, n, p->token);
+    write_uniform(w, n, p->token);
+    p++;
+    if (identity_row_flag == 0) {
+      for (int ax1 = 1; ax1 < ax1_limit; ax1++, p++) {
+        assert(p->color_map_palette_size_idx >= 0 &&
+               p->color_map_ctx_idx >= 0);
+        avm_cdf_prob *color_map_pb_cdf =
+            xd->tile_ctx
+                ->palette_y_color_index_cdf[p->color_map_palette_size_idx]
+                                           [p->color_map_ctx_idx];
+        avm_write_symbol(w, p->token, color_map_pb_cdf, n);
+      }
+    } else {
+      p += ax1_limit - 1;
+    }
+    // Remaining rows: identity flag 1 codes only the first token, identity
+    // flag 2 copies the whole row; skip their implicit tokens in bulk.
+    for (int ax2 = 1; ax2 < ax2_limit; ax2++) {
+      assert(p->identity_row_ctx >= 0 &&
+             p->identity_row_ctx < PALETTE_ROW_FLAG_CONTEXTS);
+      const int row_flag = p->identity_row_flag;
+      const int row_ctx = p->identity_row_ctx;
+      avm_cdf_prob *row_cdf =
+          plane ? xd->tile_ctx->identity_row_cdf_uv[row_ctx]
+                : xd->tile_ctx->identity_row_cdf_y[row_ctx];
+      avm_write_symbol(w, row_flag, row_cdf, 3);
+      if (row_flag == 2) {
+        p += ax1_limit;
+      } else if (row_flag == 1) {
+        assert(p->color_map_palette_size_idx >= 0 &&
+               p->color_map_ctx_idx >= 0);
+        avm_cdf_prob *color_map_pb_cdf =
+            xd->tile_ctx
+                ->palette_y_color_index_cdf[p->color_map_palette_size_idx]
+                                           [p->color_map_ctx_idx];
+        avm_write_symbol(w, p->token, color_map_pb_cdf, n);
+        p += ax1_limit;
       } else {
-        if (!(identity_row_flag == 2) &&
-            (!(identity_row_flag == 1) || ax1 == 0)) {
+        for (int ax1 = 0; ax1 < ax1_limit; ax1++, p++) {
           assert(p->color_map_palette_size_idx >= 0 &&
                  p->color_map_ctx_idx >= 0);
           avm_cdf_prob *color_map_pb_cdf =
@@ -613,7 +640,6 @@ static AVM_INLINE void pack_map_tokens(const MACROBLOCKD *xd, avm_writer *w,
           avm_write_symbol(w, p->token, color_map_pb_cdf, n);
         }
       }
-      p++;
     }
   }
   *tp = p;

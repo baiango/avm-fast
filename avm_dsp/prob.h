@@ -216,19 +216,21 @@ static INLINE uint8_t get_prob(unsigned int num, unsigned int den) {
 }
 
 static INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val, int nsymbs) {
-  int i, tmp;
+  int i;
   assert(nsymbs < 17);
+  assert(val >= 0 && val < nsymbs);
   const int time_interval = cdf[nsymbs] > 31 ? 2 : cdf[nsymbs] > 15 ? 1 : 0;
   const int rate = 2 + cdf[nsymbs + 1 + time_interval];
-  tmp = AVM_ICDF(0);
-
-  // Single loop (faster)
-  for (i = 0; i < nsymbs - 1; ++i) {
-    tmp = (i == val) ? 0 : tmp;
-    if (tmp < cdf[i]) {
-      cdf[i] -= ((cdf[i] - tmp) >> rate);
-    } else {
-      cdf[i] += ((tmp - cdf[i]) >> rate);
+  if (nsymbs == 2) {
+    const avm_cdf_prob c = cdf[0];
+    cdf[0] = (avm_cdf_prob)(val == 0 ? c - (c >> rate)
+                                     : c + ((CDF_PROB_TOP - c) >> rate));
+  } else {
+    for (i = 0; i < val && i < nsymbs - 1; ++i) {
+      cdf[i] = (avm_cdf_prob)(cdf[i] + ((CDF_PROB_TOP - cdf[i]) >> rate));
+    }
+    for (; i < nsymbs - 1; ++i) {
+      cdf[i] = (avm_cdf_prob)(cdf[i] - (cdf[i] >> rate));
     }
   }
   cdf[nsymbs] += (cdf[nsymbs] < 32);

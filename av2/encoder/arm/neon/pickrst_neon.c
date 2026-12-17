@@ -27,6 +27,7 @@
 
 typedef struct {
   int npos;
+  int need_luma;
   int nt[K2_MAX_POS];     // number of taps for a buffer position
   int nc[K2_MAX_POS];     // number of (0,0) centre taps for a position
   int off[K2_MAX_POS][2]; // r * stride + c for each tap
@@ -66,6 +67,7 @@ static int k2_build_taps(const WienernsFilterParameters *nsfilter_params,
       if (n > 0 && t->pl[pos][0] != cross) return 0;
       t->off[pos][n] = r * (cross ? luma_stride : dgd_stride) + c;
       t->pl[pos][n] = cross;
+      t->need_luma |= cross;
       t->nt[pos] = n + 1;
     }
     if (t->nt[pos] + t->nc[pos] > 2) return 0;
@@ -176,6 +178,21 @@ static inline void k2_acc_group_pair(K2Acc *s, int c, const int16x4_t *tv_lo,
   }
 }
 
+// Per-thread cache of the validated tap table. The filter parameters, plane
+// type and strides are constant across the RUs of a worker's batch, so the
+// offset construction only runs when one of them changes.
+typedef struct {
+  const WienernsFilterParameters *params;
+  int is_uv;
+  int dgd_stride;
+  int luma_stride;
+  int num_feat;
+  int valid;
+  K2Taps taps;
+} K2TapsCache;
+
+static _Thread_local K2TapsCache k2_taps_cache;
+
 // Accumulates buf[] * buf[] into the lower triangle of A and buf[] * y into b.
 // Used only for the few pixels that are not part of a four-pixel, class-uniform
 // group; every product is an exact integer below 2^30 and every accumulator
@@ -237,10 +254,7 @@ static inline void k2_gather4(const K2Taps *t, const uint16_t *dgd_row,
                               int16x4_t tv[K2_MAX_POS]) {
   const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row));
   int16x4_t luma_ctr;
-  int need_luma = 0;
-  for (int pos = 0; pos < t->npos; ++pos)
-    for (int q = 0; q < t->nt[pos]; ++q) need_luma |= t->pl[pos][q];
-  if (need_luma) luma_ctr = vreinterpret_s16_u16(vld1_u16(luma_row));
+  if (t->need_luma) luma_ctr = vreinterpret_s16_u16(vld1_u16(luma_row));
 
   for (int pos = 0; pos < t->npos; ++pos) {
     int16x4_t acc = vdup_n_s16((int16_t)t->nc[pos]);
@@ -260,10 +274,7 @@ static inline void k2_gather8(const K2Taps *t, const uint16_t *dgd_row,
                               int16x8_t tv[K2_MAX_POS]) {
   const int16x8_t dgd_ctr = vreinterpretq_s16_u16(vld1q_u16(dgd_row));
   int16x8_t luma_ctr;
-  int need_luma = 0;
-  for (int pos = 0; pos < t->npos; ++pos)
-    for (int q = 0; q < t->nt[pos]; ++q) need_luma |= t->pl[pos][q];
-  if (need_luma) luma_ctr = vreinterpretq_s16_u16(vld1q_u16(luma_row));
+  if (t->need_luma) luma_ctr = vreinterpretq_s16_u16(vld1q_u16(luma_row));
 
   for (int pos = 0; pos < t->npos; ++pos) {
     int16x8_t acc = vdupq_n_s16((int16_t)t->nc[pos]);
@@ -307,12 +318,28 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         dgd_hbd, src_hbd, limits, dgd_stride, src_stride, rui, bit_depth, A, b,
         num_pixels_in_class, nsfilter_params, num_classes);
 
-  K2Taps taps;
-  if (!k2_build_taps(nsfilter_params, is_uv, dgd_stride, rui->luma_stride,
-                     num_feat, &taps))
-    return av2_compute_stats_for_wienerns_filter_c(
-        dgd_hbd, src_hbd, limits, dgd_stride, src_stride, rui, bit_depth, A, b,
-        num_pixels_in_class, nsfilter_params, num_classes);
+  K2TapsCache *const cache = &k2_taps_cache;
+  const K2Taps *taps;
+  if (cache->valid && cache->params == nsfilter_params &&
+      cache->is_uv == is_uv && cache->dgd_stride == dgd_stride &&
+      cache->luma_stride == rui->luma_stride &&
+      cache->num_feat == num_feat) {
+    taps = &cache->taps;
+  } else {
+    cache->valid = 0;
+    if (!k2_build_taps(nsfilter_params, is_uv, dgd_stride, rui->luma_stride,
+                       num_feat, &cache->taps))
+      return av2_compute_stats_for_wienerns_filter_c(
+          dgd_hbd, src_hbd, limits, dgd_stride, src_stride, rui, bit_depth, A,
+          b, num_pixels_in_class, nsfilter_params, num_classes);
+    cache->params = nsfilter_params;
+    cache->is_uv = is_uv;
+    cache->dgd_stride = dgd_stride;
+    cache->luma_stride = rui->luma_stride;
+    cache->num_feat = num_feat;
+    cache->valid = 1;
+    taps = &cache->taps;
+  }
 
   int16_t buf[K2_MAX_FEAT];
   int16x4_t tv[K2_MAX_POS];
@@ -338,7 +365,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       if (num_classes > 1)
         c_id = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
       int16_t y;
-      k2_stats_pixel(&taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
+      k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
       k2_accumulate(A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
       real_sse += (int64_t)y * (int64_t)y;
@@ -352,7 +379,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         c1 = pc_wiener_sub_classify[class_row[(j + 4) >> MI_SIZE_LOG2]];
       }
       int16x8_t tv8[K2_MAX_POS];
-      k2_gather8(&taps, dgd_row + j, luma_row + j, num_feat, tv8);
+      k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
 
       const int16x8_t dgd_ctr = vreinterpretq_s16_u16(vld1q_u16(dgd_row + j));
       const int16x8_t src_v = vreinterpretq_s16_u16(vld1q_u16(src_row + j));
@@ -385,7 +412,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       int c_id = 0;
       if (num_classes > 1)
         c_id = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
-      k2_gather4(&taps, dgd_row + j, luma_row + j, num_feat, tv);
+      k2_gather4(taps, dgd_row + j, luma_row + j, num_feat, tv);
 
       const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row + j));
       const int16x4_t src_v = vreinterpret_s16_u16(vld1_u16(src_row + j));
@@ -403,7 +430,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       if (num_classes > 1)
         c_id = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
       int16_t y;
-      k2_stats_pixel(&taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
+      k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
       k2_accumulate(A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
       real_sse += (int64_t)y * (int64_t)y;

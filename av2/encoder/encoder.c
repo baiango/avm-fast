@@ -4726,6 +4726,15 @@ static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
         }
 
         int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
+        sym_rate_cost = 13;
+        const int64_t luma_rdcost =
+            (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+                rdmult, (sym_rate_cost << 5), this_sse,
+                cm->seq_params.bit_depth);
+        // Chroma distortion is non-negative, so once the luma-only RD cost
+        // already reaches the incumbent this offset cannot improve it. Skip
+        // both chroma plane scans in that case.
+        if (luma_rdcost >= best_sse) continue;
         this_sse +=
             avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
                            tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
@@ -4735,7 +4744,6 @@ static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
                            tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
                            cpi->source->uv_width, cpi->source->uv_height);
 
-        sym_rate_cost = 13;
         this_sse = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
             rdmult, (sym_rate_cost << 5), this_sse, cm->seq_params.bit_depth);
         if (this_sse < best_sse) {

@@ -1994,6 +1994,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
   const int prec_multiplier = (1 << prec_shift);
   const int use_site_offsets =
       (prec_multiplier == 1) && (cfg->stride == ref_stride);
+  const int is_local_ibc = ms_params->is_intra_mode &&
+                           ms_params->cm->features.allow_local_intrabc;
+  const int fast_unit_inter =
+      !mask && !second_pred && use_site_offsets && !is_local_ibc;
 
   unsigned int bestsad = start->sad;
   int best_site = 0;
@@ -2020,7 +2024,6 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
     const search_site *site = cfg->site[step];
     best_site = 0;
     if (step > 0) next_step_size = cfg->radius[step - 1];
-
     int all_in = 1, j;
     // Trap illegal vectors
 
@@ -2054,7 +2057,42 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
       }
     }
     // TODO(anyone): Implement 4 points search for msdf&sdaf
-    if (all_in && !mask && !second_pred) {
+    if (all_in && fast_unit_inter) {
+      const uint16_t *src_buf = src->buf;
+      const int src_stride = src->stride;
+      for (int idx = 1; idx <= cfg->searches_per_step[step]; idx += 4) {
+        uint16_t const *block_offset[4];
+        unsigned int sads[4];
+
+        for (j = 0; j < 4; j++) {
+          block_offset[j] = best_address + site[idx + j].offset;
+        }
+
+        diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
+                       ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
+                       sad_bw, sad_bh);
+        unsigned int min_sad = sads[0];
+        if (sads[1] < min_sad) min_sad = sads[1];
+        if (sads[2] < min_sad) min_sad = sads[2];
+        if (sads[3] < min_sad) min_sad = sads[3];
+        if (min_sad >= bestsad) continue;
+        for (j = 0; j < 4; j++) {
+          if (sads[j] < bestsad) {
+            const FULLPEL_MV this_mv = {
+              best_mv->row + site[idx + j].mv.row,
+              best_mv->col + site[idx + j].mv.col
+            };
+
+            unsigned int thissad =
+                sads[j] + mvsad_err_cost(this_mv, mv_cost_params);
+            if (thissad < bestsad) {
+              bestsad = thissad;
+              best_site = idx + j;
+            }
+          }
+        }
+      }
+    } else if (all_in && !mask && !second_pred) {
       const uint16_t *src_buf = src->buf;
       const int src_stride = src->stride;
       if (use_site_offsets) {

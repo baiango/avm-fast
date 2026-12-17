@@ -17,7 +17,16 @@
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#include <stddef.h>
 #include "av2/encoder/tx_cache.h"
+_Static_assert(sizeof(TxCacheEntry) == 16 &&
+                   offsetof(TxCacheEntry, tag) == 12,
+               "NEON tag probe expects four 32-bit words per entry");
+#else
+#include "av2/encoder/tx_cache.h"
+#endif
 
 #if defined(__clang__) && defined(__has_attribute)
 #if __has_attribute(no_sanitize)
@@ -116,12 +125,52 @@ void av2_tx_cache_new_scope(TxCache *cache) {
   }
 }
 
+#if defined(__ARM_NEON)
+// Converts four all-zero/all-one comparison lanes into a four-bit mask.
+static AVM_INLINE uint32_t tx_cache_cmp_mask(uint32x4_t cmp) {
+  static const uint32_t lane_bits[4] = { 1u, 2u, 4u, 8u };
+  return vaddvq_u32(vandq_u32(cmp, vld1q_u32(lane_bits)));
+}
+#endif
+
 // Cached winning tx_type for the current scope, or -1 on a miss. A
 // never-written slot (tag 0) ends the probe: no store for this scope can have
 // walked past it.
 int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
   const uint32_t tag = cache->scope + 1;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
+#if defined(__ARM_NEON)
+  if (idx <= TX_CACHE_SIZE - TX_CACHE_PROBE) {
+    const uint32x4_t cur = vdupq_n_u32(tag);
+    const uint32x4_t zero = vdupq_n_u32(0);
+    const uint32x4_t key_lo = vdupq_n_u32((uint32_t)key);
+    const uint32x4_t key_hi = vdupq_n_u32((uint32_t)(key >> 32));
+    for (int base = 0; base < TX_CACHE_PROBE; base += 4) {
+      const uint32x4x4_t q = vld4q_u32(
+          (const uint32_t *)(cache->entries + idx + base));
+      const uint32x4_t tags = q.val[3];
+      const uint32_t match = tx_cache_cmp_mask(vceqq_u32(tags, cur));
+      const uint32_t empty = tx_cache_cmp_mask(vceqq_u32(tags, zero));
+      const int first_empty =
+          empty ? __builtin_ctz(empty) : TX_CACHE_PROBE;
+      uint32_t lanes = match & ((1u << first_empty) - 1u);
+      if (lanes) {
+        const uint32_t key_eq =
+            tx_cache_cmp_mask(vandq_u32(vceqq_u32(q.val[0], key_lo),
+                                        vceqq_u32(q.val[1], key_hi)));
+        lanes &= key_eq;
+        if (lanes) {
+          const int p = __builtin_ctz(lanes);
+          uint32_t words[4];
+          vst1q_u32(words, q.val[2]);
+          return words[p] & 0xffffu;
+        }
+      }
+      if (empty) return -1;
+    }
+    return -1;
+  }
+#endif
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
     const TxCacheEntry *e = &cache->entries[(idx + p) & TX_CACHE_MASK];
     if (e->tag == 0) return -1;

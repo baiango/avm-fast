@@ -14,6 +14,14 @@
 #include "av2/encoder/encodeframe_utils.h"
 #include "av2/encoder/partition_ml.h"
 
+#define ML_PART_SCRATCH_BLOCKS (MAX_SB_SQUARE / (TX_SIZE_W_MIN * TX_SIZE_H_MIN))
+static _Thread_local DECLARE_ALIGNED(32, uint16_t,
+                                     ml_eobs[ML_PART_SCRATCH_BLOCKS]);
+static _Thread_local DECLARE_ALIGNED(32, uint16_t,
+                                     ml_bobs[ML_PART_SCRATCH_BLOCKS]);
+static _Thread_local DECLARE_ALIGNED(
+    32, uint8_t, ml_txb_entropy_ctx[ML_PART_SCRATCH_BLOCKS]);
+
 // Computes residual stats on a transformed and quantized residual of the
 // block. This is used as ML features for prediction. The information computed
 // is NNZ (Number of Non-Zero coefficients of the transformed and quantized
@@ -41,21 +49,23 @@ void compute_residual_stats(AV2_COMP *const cpi, ThreadData *td, MACROBLOCK *x,
   const int dst_stride = xd->plane[0].dst.stride;
   out->var = cpi->fn_ptr[bsize].vf(src, src_stride, dst, dst_stride, &out->sse);
 
-  const int num_blk = mi_size_wide[bsize] * mi_size_high[bsize];
-  struct avm_internal_error_info error;
-  AVM_CHECK_MEM_ERROR(&error, p->eobs,
-                      avm_memalign(32, num_blk * sizeof(p->eobs[0])));
+  assert(mi_size_wide[bsize] * mi_size_high[bsize] <=
+         (int)(sizeof(ml_eobs) / sizeof(ml_eobs[0])));
+  tran_low_t *const saved_coeff = p->coeff;
+  tran_low_t *const saved_qcoeff = p->qcoeff;
+  tran_low_t *const saved_dqcoeff = p->dqcoeff;
+  uint16_t *const saved_eobs = p->eobs;
+  uint16_t *const saved_bobs = p->bobs;
+  uint8_t *const saved_txb_entropy_ctx = p->txb_entropy_ctx;
   p->coeff = td->shared_coeff_buf.coeff_buf[plane];
   p->qcoeff = td->shared_coeff_buf.qcoeff_buf[plane];
   p->dqcoeff = td->shared_coeff_buf.dqcoeff_buf[plane];
+  p->eobs = ml_eobs;
+  p->bobs = ml_bobs;
+  p->txb_entropy_ctx = ml_txb_entropy_ctx;
   tran_low_t *const dqcoeff = p->dqcoeff + BLOCK_OFFSET(block);
   tran_low_t *const qcoeff = p->qcoeff + BLOCK_OFFSET(block);
   tran_low_t *const coeff = p->coeff + BLOCK_OFFSET(block);
-  AVM_CHECK_MEM_ERROR(&error, p->bobs,
-                      avm_memalign(32, num_blk * sizeof(p->bobs[0])));
-  AVM_CHECK_MEM_ERROR(
-      &error, p->txb_entropy_ctx,
-      avm_memalign(32, num_blk * sizeof(p->txb_entropy_ctx[0])));
 
   TxfmParam txfm_param;
   QUANT_PARAM quant_param;
@@ -102,16 +112,12 @@ void compute_residual_stats(AV2_COMP *const cpi, ThreadData *td, MACROBLOCK *x,
       ((double)sse) / (block_size_high[bsize] * block_size_wide[bsize]);
   out->psnr = (float)(sse == 0 ? 70 : AVMMIN(70, 20 * log10(255 / sqrt(mse))));
 
-  // TODO: figure out the way to do it w/o allocations
-  p->coeff = NULL;
-  p->qcoeff = NULL;
-  p->dqcoeff = NULL;
-  avm_free(p->eobs);
-  p->eobs = NULL;
-  avm_free(p->bobs);
-  p->bobs = NULL;
-  avm_free(p->txb_entropy_ctx);
-  p->txb_entropy_ctx = NULL;
+  p->coeff = saved_coeff;
+  p->qcoeff = saved_qcoeff;
+  p->dqcoeff = saved_dqcoeff;
+  p->eobs = saved_eobs;
+  p->bobs = saved_bobs;
+  p->txb_entropy_ctx = saved_txb_entropy_ctx;
   xd->tree_type = old_tree_type;
 }
 

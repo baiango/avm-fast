@@ -669,3 +669,145 @@ void avm_highbd_blend_a64_d16_mask_neon(
     }
   }
 }
+
+
+static INLINE uint16x4_t load_mask_u8x4_exact_u16x4(const uint8_t *p) {
+  uint32_t v;
+  memcpy(&v, p, sizeof(v));
+  return vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(v))));
+}
+
+void avm_highbd_blend_a64_mask_neon(uint16_t *dst, uint32_t dst_stride,
+                                    const uint16_t *src0, uint32_t src0_stride,
+                                    const uint16_t *src1, uint32_t src1_stride,
+                                    const uint8_t *mask, uint32_t mask_stride,
+                                    int w, int h, int subw, int subh, int bd) {
+  (void)bd;
+  assert(IMPLIES(src0 == dst, src0_stride == dst_stride));
+  assert(IMPLIES(src1 == dst, src1_stride == dst_stride));
+  assert(h >= 1);
+  assert(w >= 1);
+  assert(bd == 8 || bd == 10 || bd == 12);
+
+  if (subw == 0 && subh == 0) {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        const uint16x8_t m = vmovl_u8(vld1_u8(mask + j));
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+      }
+      if (j + 4 <= w) {
+        const uint16x4_t m = load_mask_u8x4_exact_u16x4(mask + j);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        dst[j] = (uint16_t)AVM_BLEND_A64(mask[j], src0[j], src1[j]);
+      }
+      mask += mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  } else if (subw == 1 && subh == 1) {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        uint16x8_t e0, o0, e1, o1;
+        load_mask_pair_u8x8_to_u16x8(mask + 2 * j, &e0, &o0);
+        load_mask_pair_u8x8_to_u16x8(mask + mask_stride + 2 * j, &e1, &o1);
+        const uint16x8_t m = vrshrq_n_u16(
+            vaddq_u16(vaddq_u16(e0, o0), vaddq_u16(e1, o1)), 2);
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+      }
+      if (j + 4 <= w) {
+        uint16x4_t e0, o0, e1, o1;
+        load_mask_pair_u8x4_to_u16x4(mask + 2 * j, &e0, &o0);
+        load_mask_pair_u8x4_to_u16x4(mask + mask_stride + 2 * j, &e1, &o1);
+        const uint16x4_t m =
+            vrshr_n_u16(vadd_u16(vadd_u16(e0, o0), vadd_u16(e1, o1)), 2);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        const int m = ROUND_POWER_OF_TWO(
+            mask[2 * j] + mask[2 * j + 1] + mask[mask_stride + 2 * j] +
+                mask[mask_stride + 2 * j + 1],
+            2);
+        dst[j] = (uint16_t)AVM_BLEND_A64(m, src0[j], src1[j]);
+      }
+      mask += 2 * mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  } else if (subw == 1 && subh == 0) {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        uint16x8_t e0, o0;
+        load_mask_pair_u8x8_to_u16x8(mask + 2 * j, &e0, &o0);
+        const uint16x8_t m = vrshrq_n_u16(vaddq_u16(e0, o0), 1);
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+      }
+      if (j + 4 <= w) {
+        uint16x4_t e0, o0;
+        load_mask_pair_u8x4_to_u16x4(mask + 2 * j, &e0, &o0);
+        const uint16x4_t m = vrshr_n_u16(vadd_u16(e0, o0), 1);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        const int m = AVM_BLEND_AVG(mask[2 * j], mask[2 * j + 1]);
+        dst[j] = (uint16_t)AVM_BLEND_A64(m, src0[j], src1[j]);
+      }
+      mask += mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  } else {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        const uint16x8_t m = vrshrq_n_u16(
+            vaddq_u16(vmovl_u8(vld1_u8(mask + j)),
+                      vmovl_u8(vld1_u8(mask + mask_stride + j))),
+            1);
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+      }
+      if (j + 4 <= w) {
+        const uint16x4_t m =
+            vrshr_n_u16(vadd_u16(load_mask_u8x4_exact_u16x4(mask + j),
+                                 load_mask_u8x4_exact_u16x4(mask + mask_stride + j)),
+                        1);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        const int m = AVM_BLEND_AVG(mask[j], mask[mask_stride + j]);
+        dst[j] = (uint16_t)AVM_BLEND_A64(m, src0[j], src1[j]);
+      }
+      mask += 2 * mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  }
+}

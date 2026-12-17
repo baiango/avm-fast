@@ -27,6 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 struct rdcost_block_args {
   const AV2_COMP *cpi;
   MACROBLOCK *x;
@@ -3163,6 +3167,66 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   }
 }
 
+#if defined(__ARM_NEON)
+static inline int64x2_t cctx_round_pow2_signed_64(int64x2_t v) {
+  const int64x2_t sign = vshrq_n_s64(v, 63);
+  const int64x2_t abs_v = vsubq_s64(veorq_s64(v, sign), sign);
+  const int64x2_t bias = vdupq_n_s64((1 << CCTX_PREC_BITS) >> 1);
+  const int64x2_t r = vshrq_n_s64(vaddq_s64(abs_v, bias), CCTX_PREC_BITS);
+  return vsubq_s64(veorq_s64(r, sign), sign);
+}
+
+static inline int32x4_t cctx_rotate_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
+                                        int32x2_t min_v, int32x2_t max_v) {
+  const int32x2_t a_lo = vget_low_s32(a);
+  const int32x2_t a_hi = vget_high_s32(a);
+  const int32x2_t b_lo = vget_low_s32(b);
+  const int32x2_t b_hi = vget_high_s32(b);
+  int64x2_t lo = vmull_n_s32(a_lo, m0);
+  lo = vmlal_n_s32(lo, b_lo, m1);
+  int64x2_t hi = vmull_n_s32(a_hi, m0);
+  hi = vmlal_n_s32(hi, b_hi, m1);
+  int32x2_t r_lo = vmovn_s64(cctx_round_pow2_signed_64(lo));
+  int32x2_t r_hi = vmovn_s64(cctx_round_pow2_signed_64(hi));
+  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
+  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
+  return vcombine_s32(r_lo, r_hi);
+}
+#endif
+
+#if defined(__ARM_NEON)
+// Rotate the saved U/V cross-chroma transform coefficients into separate
+// output spans, matching av2_fwd_cross_chroma_tx_block() bit for bit.
+static void rotate_cross_chroma_coeffs(const tran_low_t *src_c1,
+                                       const tran_low_t *src_c2,
+                                       tran_low_t *dst_c1, tran_low_t *dst_c2,
+                                       int ncoeffs, CctxType cctx_type,
+                                       int bd) {
+  const int angle_idx = cctx_type - CCTX_START;
+  const int m0 = cctx_mtx[angle_idx][0];
+  const int m1 = cctx_mtx[angle_idx][1];
+  const int32x2_t min_v = vdup_n_s32(-(1 << (7 + bd)));
+  const int32x2_t max_v = vdup_n_s32((1 << (7 + bd)) - 1);
+  int i = 0;
+  for (; i + 4 <= ncoeffs; i += 4) {
+    const int32x4_t c1 = vld1q_s32(src_c1 + i);
+    const int32x4_t c2 = vld1q_s32(src_c2 + i);
+    vst1q_s32(dst_c1 + i, cctx_rotate_2x4(c1, c2, m0, m1, min_v, max_v));
+    vst1q_s32(dst_c2 + i, cctx_rotate_2x4(c1, c2, -m1, m0, min_v, max_v));
+  }
+  for (; i < ncoeffs; i++) {
+    const int64_t tmp0 = (int64_t)m0 * (int64_t)src_c1[i] +
+                         (int64_t)m1 * (int64_t)src_c2[i];
+    const int64_t tmp1 = (int64_t)-m1 * (int64_t)src_c1[i] +
+                         (int64_t)m0 * (int64_t)src_c2[i];
+    dst_c1[i] = clamp_value(
+        (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp0, CCTX_PREC_BITS), 8 + bd);
+    dst_c2[i] = clamp_value(
+        (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp1, CCTX_PREC_BITS), 8 + bd);
+  }
+}
+#endif
+
 // Search for the best CCTX type for a given transform block.
 static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
                              int blk_row, int blk_col, BLOCK_SIZE plane_bsize,
@@ -3267,7 +3331,16 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
     av2_invalid_rd_stats(&this_rd_stats);
 
     update_cctx_array(xd, blk_row, blk_col, 0, 0, TX_4X4, cctx_type);
+#if defined(__ARM_NEON)
+    if (cctx_type != CCTX_NONE) {
+      rotate_cross_chroma_coeffs(orig_coeff_c1, orig_coeff_c2,
+                                 p_c1->coeff + BLOCK_OFFSET(block),
+                                 p_c2->coeff + BLOCK_OFFSET(block), max_eob,
+                                 cctx_type, xd->bd);
+    }
+#else
     forward_cross_chroma_transform(x, block, tx_size, cctx_type);
+#endif
 
     int skip_cctx_eval = 0;
     for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; plane++) {
@@ -3303,6 +3376,7 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
       }
     }
 
+#if !defined(__ARM_NEON)
     // Recover the original transform coefficients
     if (cctx_type < CCTX_TYPES - 1) {
       memcpy(p_c1->coeff + BLOCK_OFFSET(block), orig_coeff_c1,
@@ -3310,6 +3384,7 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
       memcpy(p_c2->coeff + BLOCK_OFFSET(block), orig_coeff_c2,
              sizeof(tran_low_t) * max_eob);
     }
+#endif
     if (skip_cctx_eval) continue;
 
     // If rd cost based on coeff rate alone is already more than best_rd,

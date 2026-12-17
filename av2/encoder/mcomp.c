@@ -2024,6 +2024,16 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
     const search_site *site = cfg->site[step];
     best_site = 0;
     if (step > 0) next_step_size = cfg->radius[step - 1];
+    if (bestsad == 0) {
+      if (is_off_center == 0) (*num00)++;
+      while (next_step_size == cfg->radius[step] && step > 2) {
+        ++(*num00);
+        --step;
+        next_step_size = cfg->radius[step - 1];
+      }
+      continue;
+    }
+
     int all_in = 1, j;
     // Trap illegal vectors
 

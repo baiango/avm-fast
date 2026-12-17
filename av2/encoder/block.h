@@ -1477,6 +1477,19 @@ typedef struct macroblock {
   int comp_rd_stats_idx;
   //! Bitmaps of \ref comp_rd_stats indices per (ref, MV) hash bucket.
   uint64_t comp_rd_stats_buckets[COMP_RD_STATS_BUCKETS];
+  //! Cached unblended luma intra predictors for interintra mode search.
+  uint16_t interintra_luma_cache[INTERINTRA_MODES][MAX_INTERINTRA_SB_SQUARE];
+  //! Bitmask of valid entries in \ref interintra_luma_cache.
+  uint8_t interintra_luma_cache_valid;
+  //! Key for \ref interintra_luma_cache (block position/context epoch).
+  int interintra_cache_row;
+  int interintra_cache_col;
+  int interintra_cache_bsize;
+  int interintra_cache_stride;
+  const uint16_t *interintra_cache_ctx;
+  uint8_t interintra_cache_up;
+  uint8_t interintra_cache_left;
+  uint8_t interintra_cache_dip;
 
   /*! \brief Whether to recompute the luma prediction.
    *

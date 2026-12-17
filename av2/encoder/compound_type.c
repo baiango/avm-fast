@@ -458,6 +458,64 @@ static AVM_INLINE void get_inter_predictor_masked_compound_y(
   avm_highbd_subtract_block(bh, bw, diff10, bw, pred1, bw, pred0, bw, xd->bd);
 }
 
+// Builds the luma intra predictor for interintra, reusing a cached copy for
+// the same block/neighbor epoch and intra mode. The cached copy is read-only;
+// callers receive a copy in their writable scratch buffer.
+static AVM_INLINE void build_interintra_intra_pred_cached(
+    const AV2_COMP *const cpi, MACROBLOCK *const x, BLOCK_SIZE bsize,
+    const BUFFER_SET *orig_dst, uint16_t *intrapred, int bw) {
+  const AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  const INTERINTRA_MODE mode = mbmi->interintra_mode;
+  assert(mode >= 0 && mode < INTERINTRA_MODES);
+  assert(bw == block_size_wide[bsize]);
+  if (mbmi->use_intra_dip) {
+    av2_build_intra_predictors_for_interintra(cm, xd, 0, orig_dst, intrapred,
+                                              bw);
+    return;
+  }
+  const int bh = block_size_high[bsize];
+  assert(bw * bh <= MAX_INTERINTRA_SB_SQUARE);
+  const uint16_t *const ctx = orig_dst->plane[0];
+  const int stride = orig_dst->stride[0];
+  const int cache_ok =
+      x->interintra_luma_cache_valid != 0 &&
+      x->interintra_cache_row == xd->mi_row &&
+      x->interintra_cache_col == xd->mi_col &&
+      x->interintra_cache_bsize == (int)bsize &&
+      x->interintra_cache_stride == stride &&
+      x->interintra_cache_ctx == ctx &&
+      x->interintra_cache_up == (uint8_t)xd->up_available &&
+      x->interintra_cache_left == (uint8_t)xd->left_available &&
+      x->interintra_cache_dip == (uint8_t)mbmi->use_intra_dip;
+  if (!cache_ok) {
+    x->interintra_luma_cache_valid = 0;
+    x->interintra_cache_row = xd->mi_row;
+    x->interintra_cache_col = xd->mi_col;
+    x->interintra_cache_bsize = (int)bsize;
+    x->interintra_cache_stride = stride;
+    x->interintra_cache_ctx = ctx;
+    x->interintra_cache_up = (uint8_t)xd->up_available;
+    x->interintra_cache_left = (uint8_t)xd->left_available;
+    x->interintra_cache_dip = (uint8_t)mbmi->use_intra_dip;
+  }
+  const int n = bw * bh;
+  if (x->interintra_luma_cache_valid & (1u << mode)) {
+    memcpy(intrapred, x->interintra_luma_cache[mode],
+           (size_t)n * sizeof(*intrapred));
+    // Preserve the side effects of av2_build_intra_predictors_for_interintra().
+    mbmi->txb_idx = 0;
+    mbmi->is_wide_angle[0][0] = 0;
+    mbmi->mapped_intra_mode[0][0] = DC_PRED;
+    return;
+  }
+  uint16_t *const cache = x->interintra_luma_cache[mode];
+  av2_build_intra_predictors_for_interintra(cm, xd, 0, orig_dst, cache, bw);
+  memcpy(intrapred, cache, (size_t)n * sizeof(*intrapred));
+  x->interintra_luma_cache_valid |= (uint8_t)(1u << mode);
+}
+
 // Computes the rd cost for the given interintra mode and updates the best.
 static AVM_INLINE void compute_best_interintra_mode(
     const AV2_COMP *const cpi, MB_MODE_INFO *mbmi, MACROBLOCKD *xd,
@@ -465,7 +523,6 @@ static AVM_INLINE void compute_best_interintra_mode(
     const BUFFER_SET *orig_dst, uint16_t *intrapred, const uint16_t *tmp_buf,
     INTERINTRA_MODE *best_interintra_mode, int64_t *best_interintra_rd,
     INTERINTRA_MODE interintra_mode, BLOCK_SIZE bsize) {
-  const AV2_COMMON *const cm = &cpi->common;
   int rate, skip_txfm_sb;
   int64_t dist, skip_sse_sb;
   const int bw = block_size_wide[bsize];
@@ -475,7 +532,7 @@ static AVM_INLINE void compute_best_interintra_mode(
   assert(mbmi->ref_frame[1] == NONE_FRAME);
 
   const int rmode = interintra_mode_cost[interintra_mode];
-  av2_build_intra_predictors_for_interintra(cm, xd, 0, orig_dst, intrapred, bw);
+  build_interintra_intra_pred_cached(cpi, x, bsize, orig_dst, intrapred, bw);
   av2_combine_interintra(xd, bsize, 0, tmp_buf, bw, intrapred, bw);
   model_rd_sb_fn[MODELRD_TYPE_INTERINTRA](cpi, bsize, x, xd, 0, 0, &rate, &dist,
                                           &skip_txfm_sb, &skip_sse_sb, NULL,
@@ -534,7 +591,6 @@ static AVM_INLINE int64_t compute_best_wedge_interintra(
     const BUFFER_SET *orig_dst, uint16_t *intrapred, uint16_t *tmp_buf_,
     int *best_mode, int *best_wedge_index, int *best_boundary_index,
     BLOCK_SIZE bsize) {
-  const AV2_COMMON *const cm = &cpi->common;
   const int bw = block_size_wide[bsize];
   int64_t best_interintra_rd_wedge = INT64_MAX;
   int64_t best_total_rd = INT64_MAX;
@@ -543,8 +599,7 @@ static AVM_INLINE int64_t compute_best_wedge_interintra(
     assert(IMPLIES(!mbmi->warp_inter_intra, mbmi->motion_mode == INTERINTRA));
     assert(IMPLIES(mbmi->warp_inter_intra, mbmi->motion_mode >= WARP_CAUSAL));
     assert(mbmi->ref_frame[1] == NONE_FRAME);
-    av2_build_intra_predictors_for_interintra(cm, xd, 0, orig_dst, intrapred,
-                                              bw);
+    build_interintra_intra_pred_cached(cpi, x, bsize, orig_dst, intrapred, bw);
     int64_t rd = pick_interintra_wedge(cpi, x, bsize, intrapred, tmp_buf_);
     const int rate_overhead = interintra_mode_cost[mode] +
                               get_wedge_cost(mbmi->interintra_wedge_index, x);
@@ -570,7 +625,6 @@ static int handle_smooth_inter_intra_mode(
   const ModeCosts *mode_costs = &x->mode_costs;
   const int *const interintra_mode_cost =
       mode_costs->interintra_mode_cost[size_group_lookup[bsize]];
-  const AV2_COMMON *const cm = &cpi->common;
   const int bw = block_size_wide[bsize];
 
   mbmi->use_wedge_interintra = 0;
@@ -597,8 +651,7 @@ static int handle_smooth_inter_intra_mode(
                                *best_interintra_mode != INTERINTRA_MODES;
   if (interintra_mode_reuse || *best_interintra_mode != INTERINTRA_MODES - 1) {
     mbmi->interintra_mode = *best_interintra_mode;
-    av2_build_intra_predictors_for_interintra(cm, xd, 0, orig_dst, intrapred,
-                                              bw);
+    build_interintra_intra_pred_cached(cpi, x, bsize, orig_dst, intrapred, bw);
     av2_combine_interintra(xd, bsize, 0, tmp_buf, bw, intrapred, bw);
   }
 
@@ -656,8 +709,7 @@ static int handle_wedge_inter_intra_mode(
   mbmi->interintra_wedge_index = best_wedge_index;
   mbmi->wedge_boundary_index = best_boundary_index;
   if (best_mode != INTERINTRA_MODES - 1) {
-    av2_build_intra_predictors_for_interintra(cm, xd, 0, orig_dst, intrapred,
-                                              bw);
+    build_interintra_intra_pred_cached(cpi, x, bsize, orig_dst, intrapred, bw);
   }
 
   *rate_overhead = interintra_mode_cost[mbmi->interintra_mode] +

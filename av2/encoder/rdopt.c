@@ -9550,6 +9550,7 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   mbmi->local_rest_type = 1;
   mbmi->local_ccso_blk_flag = 1;
   mbmi->local_gdf_mode = 1;
+  x->interintra_luma_cache_valid = 0;
   InterModeSearchState search_state;
   init_inter_mode_search_state(&search_state, cpi, x, bsize, best_rd_so_far);
   INTERINTRA_MODE interintra_modes[MAX_COMPOUND_REF_INDEX] = {

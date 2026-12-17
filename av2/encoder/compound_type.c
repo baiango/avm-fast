@@ -77,6 +77,16 @@ static AVM_INLINE int is_comp_rd_match(const AV2_COMP *const cpi,
   return 1;
 }
 
+// Hash bucket for a compound search record, keyed by ordered ref/MV pair.
+static AVM_INLINE unsigned int comp_rd_stats_bucket(
+    const MV_REFERENCE_FRAME ref_frames[2], const int_mv mv[2]) {
+  uint32_t h = (uint32_t)mv[0].as_int * 0x9e3779b1u;
+  h ^= (uint32_t)mv[1].as_int * 0x85ebca6bu;
+  h ^= (uint32_t)ref_frames[0] * 0x27d4eb2du + (uint32_t)ref_frames[1];
+  h ^= h >> 16;
+  return h & (COMP_RD_STATS_BUCKETS - 1);
+}
+
 // Checks if similar compound type search case is accounted earlier and returns
 // relevant rd data if found.
 static AVM_INLINE int find_comp_rd_in_stats(const AV2_COMP *const cpi,
@@ -86,6 +96,20 @@ static AVM_INLINE int find_comp_rd_in_stats(const AV2_COMP *const cpi,
                                             int *match_index) {
   if (mbmi->cwp_idx != CWP_EQUAL) return 0;
 
+  if (x->comp_rd_stats_idx > 8) {
+    const unsigned int bucket =
+        comp_rd_stats_bucket(mbmi->ref_frame, mbmi->mv);
+    uint64_t bits = x->comp_rd_stats_buckets[bucket];
+    while (bits) {
+      const int j = __builtin_ctzll(bits);
+      bits &= bits - 1;
+      if (is_comp_rd_match(cpi, x, &x->comp_rd_stats[j], mbmi, comp_stats)) {
+        *match_index = j;
+        return 1;
+      }
+    }
+    return 0;  // no match result found
+  }
   for (int j = 0; j < x->comp_rd_stats_idx; ++j) {
     if (is_comp_rd_match(cpi, x, &x->comp_rd_stats[j], mbmi, comp_stats)) {
       *match_index = j;
@@ -954,6 +978,9 @@ static AVM_INLINE void save_comp_rd_search_stat(
       rd_stats->is_global[i] = is_global_mv_block(mbmi, wm->wmtype);
     }
     rd_stats->interinter_comp = mbmi->interinter_comp;
+    const unsigned int bucket =
+        comp_rd_stats_bucket(mbmi->ref_frame, cur_mv);
+    x->comp_rd_stats_buckets[bucket] |= (uint64_t)1 << offset;
     ++x->comp_rd_stats_idx;
   }
 }

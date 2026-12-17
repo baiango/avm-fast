@@ -7871,6 +7871,7 @@ static AVM_INLINE void set_params_rd_pick_inter_mode(
   set_mode_eval_params(cpi, x, MODE_EVAL);
 
   x->comp_rd_stats_idx = 0;
+  memset(x->comp_rd_stats_buckets, 0, sizeof(x->comp_rd_stats_buckets));
 }
 
 static AVM_INLINE void init_intra_mode_search_state(

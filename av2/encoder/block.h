@@ -385,6 +385,8 @@ typedef struct {
 
 //! Number of compound rd stats
 #define MAX_COMP_RD_STATS 64
+//! Number of hash buckets indexing \ref comp_rd_stats by ref/MV pair.
+#define COMP_RD_STATS_BUCKETS 16
 
 /*! \brief Rate-distortion statistics for a compound type.
  */
@@ -1473,6 +1475,8 @@ typedef struct macroblock {
   COMP_RD_STATS comp_rd_stats[MAX_COMP_RD_STATS];
   //! The idx for the latest compound mode in the cache \ref comp_rd_stats.
   int comp_rd_stats_idx;
+  //! Bitmaps of \ref comp_rd_stats indices per (ref, MV) hash bucket.
+  uint64_t comp_rd_stats_buckets[COMP_RD_STATS_BUCKETS];
 
   /*! \brief Whether to recompute the luma prediction.
    *

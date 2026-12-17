@@ -381,37 +381,22 @@ void av2_build_vq_amvd_nmv_cost_table(MvCosts *mv_costs,
     mv_costs->amvd_index_sign_cost[i][1] = av2_cost_literal(1);
   }
 
-  for (int row_index = 0; row_index <= MAX_AMVD_INDEX; row_index++) {
-    for (int col_index = 0; col_index <= MAX_AMVD_INDEX; col_index++) {
-      mv_costs->amvd_index_mag_cost[row_index][col_index] = 0;
-
-      // In current AMVD encoder, one of the row_index or col_index has to be 0
-      if (row_index && col_index) continue;
-      const MV mv_diff_index = { row_index, col_index };
-      const MV_JOINT_TYPE j = av2_get_mv_joint(&mv_diff_index);
-      assert(j < MV_JOINTS);
-      mv_costs->amvd_index_mag_cost[row_index][col_index] +=
-          amvd_joints_costs[j];
-      int code_row = mv_joint_vertical(j);
-      int code_col = mv_joint_horizontal(j);
-
-      if (code_row) {
-        const int sign = mv_diff_index.row < 0;
-        const int mag = sign ? -mv_diff_index.row : mv_diff_index.row;
-        assert(mag <= MAX_AMVD_INDEX);
-        assert(mag > 0);
-        mv_costs->amvd_index_mag_cost[row_index][col_index] +=
-            amvd_indices_costs[0][mag - 1];
-      }
-      if (code_col) {
-        const int sign = mv_diff_index.col < 0;
-        const int mag = sign ? -mv_diff_index.col : mv_diff_index.col;
-        assert(mag <= MAX_AMVD_INDEX);
-        assert(mag > 0);
-        mv_costs->amvd_index_mag_cost[row_index][col_index] +=
-            amvd_indices_costs[1][mag - 1];
-      }
-    }
+  // The interior entries (row_index && col_index) are impossible for AMVD and
+  // are zero-initialized with MvCosts.  Refresh only the axes on each build.
+  for (int index = 0; index <= MAX_AMVD_INDEX; index++) {
+    const MV mv_diff_index = { index, 0 };
+    const MV_JOINT_TYPE j = av2_get_mv_joint(&mv_diff_index);
+    assert(j < MV_JOINTS);
+    int cost = amvd_joints_costs[j];
+    if (index > 0) cost += amvd_indices_costs[0][index - 1];
+    mv_costs->amvd_index_mag_cost[index][0] = cost;
+  }
+  for (int index = 1; index <= MAX_AMVD_INDEX; index++) {
+    const MV mv_diff_index = { 0, index };
+    const MV_JOINT_TYPE j = av2_get_mv_joint(&mv_diff_index);
+    assert(j < MV_JOINTS);
+    mv_costs->amvd_index_mag_cost[0][index] =
+        amvd_joints_costs[j] + amvd_indices_costs[1][index - 1];
   }
 }
 

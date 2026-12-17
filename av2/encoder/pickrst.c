@@ -190,7 +190,10 @@ typedef struct {
   // share that buffer.
   uint16_t **lfmt_dgd;
   uint16_t **lfmt_dgd_alloc;
-  uint8_t *lfmt_dgd_ready;  // per-worker flag: private plane populated
+  // Per-worker initialized row interval of the private plane, in image rows.
+  // Empty when lo >= hi. Rows outside the interval have not been populated.
+  int *lfmt_dgd_init_lo;
+  int *lfmt_dgd_init_hi;
   size_t lfmt_dgd_alloc_size;
   int lfmt_dgd_plane;
   // Filter input override used by per-worker scratch contexts (NULL => the
@@ -2993,24 +2996,56 @@ static int lfmt_collect_units(RestSearchCtxt *rsc) {
   return rsc->lfmt_num_units;
 }
 
-// Populates one worker's private copy of the reconstructed plane. Called by
-// the owning worker immediately before its first filter pass of this
-// generation, so the serial copy is removed from the dispatch path. Safe as a
-// serial fallback too because each index is populated at most once.
-static void lfmt_fill_dgd_copy(RestSearchCtxt *rsc, int idx) {
-  if (rsc->lfmt_dgd_ready[idx]) return;
+// Copies rows [y_lo, y_hi) of the reconstructed plane into worker `idx`'s
+// private plane. The row range is in image coordinates and may include the
+// vertical frame border.
+static void lfmt_copy_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
+                               int y_hi) {
   const int margin = RESTORATION_BORDER_HORZ;
   const int stride = rsc->dgd_stride;
   const int width = rsc->plane_width;
-  const int height = rsc->plane_height;
   const size_t row_bytes = (size_t)(width + 2 * margin) * sizeof(uint16_t);
   uint16_t *dst = rsc->lfmt_dgd[idx];
   assert(dst != NULL);
-  for (int y = -margin; y < height + margin; ++y) {
+  for (int y = y_lo; y < y_hi; ++y) {
     memcpy(dst + y * stride - margin, rsc->dgd_buffer + y * stride - margin,
            row_bytes);
   }
-  rsc->lfmt_dgd_ready[idx] = 1;
+}
+
+// Populates only the rows of worker `idx`'s private plane needed to filter
+// the restoration units assigned to it: the unit row band plus the vertical
+// stripe halo on both sides. Called by the owning worker before its first
+// filter pass of this plane; extending the interval on reassignment copies
+// just the newly exposed rows. The restoration filters restore every halo row
+// they overwrite in place, so populated rows stay valid across passes.
+static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
+                                 int y_hi) {
+  const int margin = RESTORATION_BORDER_HORZ;
+  assert(rsc->lfmt_dgd[idx] != NULL);
+  if (y_lo < -margin) y_lo = -margin;
+  if (y_hi > rsc->plane_height + margin) y_hi = rsc->plane_height + margin;
+  if (y_lo >= y_hi) return;
+  int old_lo = rsc->lfmt_dgd_init_lo[idx];
+  int old_hi = rsc->lfmt_dgd_init_hi[idx];
+  if (old_lo >= old_hi) {
+    lfmt_copy_dgd_rows(rsc, idx, y_lo, y_hi);
+    rsc->lfmt_dgd_init_lo[idx] = y_lo;
+    rsc->lfmt_dgd_init_hi[idx] = y_hi;
+    return;
+  }
+  if (y_lo < old_lo) {
+    lfmt_copy_dgd_rows(rsc, idx, y_lo, old_lo);
+    old_lo = y_lo;
+  }
+  if (y_hi > old_hi) {
+    // Extend upward from the old high-water mark; if the new band sits above
+    // the old interval this also fills the gap, keeping the hull initialized.
+    lfmt_copy_dgd_rows(rsc, idx, old_hi, y_hi);
+    old_hi = y_hi;
+  }
+  rsc->lfmt_dgd_init_lo[idx] = old_lo;
+  rsc->lfmt_dgd_init_hi[idx] = old_hi;
 }
 
 // Allocates per-worker copies of the current plane of the reconstructed frame.
@@ -3039,9 +3074,9 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
     rsc->lfmt_dgd_alloc_size = alloc_size;
   }
   for (int i = 0; i < nthreads; ++i) {
-    rsc->lfmt_dgd[i] =
-        rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
-    rsc->lfmt_dgd_ready[i] = 0;
+    rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
+    rsc->lfmt_dgd_init_lo[i] = 0;
+    rsc->lfmt_dgd_init_hi[i] = 0;
   }
   rsc->lfmt_dgd_plane = rsc->plane;
 }
@@ -3527,9 +3562,20 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
   const int end =
       (int)(((int64_t)job->num_units * (idx + 1)) / job->nthreads);
   if (begin >= end) return 1;
-  // Populate this worker's private plane before its first use in this plane's
-  // cost passes.
-  lfmt_fill_dgd_copy(job->base, idx);
+  // Populate only the rows this worker's assigned units can touch: the RU row
+  // band plus the vertical stripe halo. Extends the interval on later passes.
+  {
+    const RstUnitStats *stats =
+        (const RstUnitStats *)job->base->wienerns_stats->data;
+    int v_lo = job->base->plane_height;
+    int v_hi = 0;
+    for (int slot = begin; slot < end; ++slot) {
+      v_lo = AVMMIN(v_lo, stats[slot].limits.v_start);
+      v_hi = AVMMAX(v_hi, stats[slot].limits.v_end);
+    }
+    lfmt_ensure_dgd_rows(job->base, idx, v_lo - RESTORATION_BORDER_VERT,
+                         v_hi + RESTORATION_BORDER_VERT);
+  }
   RestSearchCtxt *scratch = &job->scratch[idx];
   *scratch = *job->base;
   scratch->rlbs = job->rlbs[idx];
@@ -4406,7 +4452,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_num_units = 0;
   rsc->lfmt_dgd = NULL;
   rsc->lfmt_dgd_alloc = NULL;
-  rsc->lfmt_dgd_ready = NULL;
+  rsc->lfmt_dgd_init_lo = NULL;
+  rsc->lfmt_dgd_init_hi = NULL;
   rsc->lfmt_dgd_alloc_size = 0;
   rsc->lfmt_dgd_plane = -1;
   rsc->filter_src = NULL;
@@ -4423,8 +4470,10 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_alloc,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_alloc)));
-    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_ready,
-                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_ready)));
+    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_init_lo,
+                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_init_lo)));
+    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_init_hi,
+                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_init_hi)));
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
@@ -4444,7 +4493,8 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_rlbs);
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
-    avm_free(rsc->lfmt_dgd_ready);
+    avm_free(rsc->lfmt_dgd_init_lo);
+    avm_free(rsc->lfmt_dgd_init_hi);
     avm_free(rsc->lfmt_scratch);
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }

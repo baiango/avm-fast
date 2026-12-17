@@ -180,6 +180,11 @@ typedef struct InterModeSearchState {
   uint32_t ref_match_above_mask;
   uint32_t ref_match_left_mask;
   int ref_match_mask_valid;
+  // Lazily computed results of prune_ref_frame() for each reference type id.
+  // The prune decision only depends on frame-level restrictions, so it is
+  // shared by all modes using the same reference combination in this block.
+  uint64_t pruned_ref_type_known_mask;
+  uint64_t pruned_ref_type_mask;
   // Best fast/full RD per single-ref inter mode, use_amvd option, and
   // reference frame. Aggregated as the minimum across all motion modes,
   // ref_mv_idx, MV precisions, bawp, refinemv and jmvd tuples for a given
@@ -8145,6 +8150,8 @@ static AVM_INLINE void init_inter_mode_search_state(
   av2_zero(search_state->single_state_cnt);
   av2_zero(search_state->single_state_modelled_cnt);
   search_state->ref_match_mask_valid = 0;
+  search_state->pruned_ref_type_known_mask = 0;
+  search_state->pruned_ref_type_mask = 0;
 }
 
 static bool mask_says_skip(const mode_skip_mask_t *mode_skip_mask,
@@ -8313,7 +8320,16 @@ static int inter_mode_search_order_independent_skip(
     return 1;
   }
   const uint8_t ref_type = av2_ref_frame_type(ref_frame);
-  if (prune_ref_frame(cpi, x, ref_type)) return 1;
+  const uint64_t ref_type_bit = (uint64_t)1 << ref_type;
+  if (search_state->pruned_ref_type_known_mask & ref_type_bit) {
+    if (search_state->pruned_ref_type_mask & ref_type_bit) return 1;
+  } else {
+    search_state->pruned_ref_type_known_mask |= ref_type_bit;
+    if (prune_ref_frame(cpi, x, ref_type)) {
+      search_state->pruned_ref_type_mask |= ref_type_bit;
+      return 1;
+    }
+  }
 
   // This is only used in motion vector unit test.
   if (cpi->oxcf.unit_test_cfg.motion_vector_unit_test &&

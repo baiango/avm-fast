@@ -51,7 +51,8 @@ enum {
 };
 
 void compute_residual_stats(AV2_COMP *const cpi, ThreadData *td, MACROBLOCK *x,
-                            BLOCK_SIZE bsize, ResidualStats *out);
+                            BLOCK_SIZE bsize, unsigned int var, unsigned int sse,
+                            ResidualStats *out);
 enum {
   ML_PART_DONT_FORCE = 0,
   ML_PART_FORCE_NONE,

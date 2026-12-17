@@ -27,7 +27,8 @@ static _Thread_local DECLARE_ALIGNED(
 // is NNZ (Number of Non-Zero coefficients of the transformed and quantized
 // residual), MAX_COEFF, PSNR.
 void compute_residual_stats(AV2_COMP *const cpi, ThreadData *td, MACROBLOCK *x,
-                            BLOCK_SIZE bsize, ResidualStats *out) {
+                            BLOCK_SIZE bsize, unsigned int var, unsigned int sse,
+                            ResidualStats *out) {
   AV2_COMMON *cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
   TX_SIZE tx_size = max_txsize_rect_lookup[bsize];
@@ -43,11 +44,8 @@ void compute_residual_stats(AV2_COMP *const cpi, ThreadData *td, MACROBLOCK *x,
 
   av2_subtract_plane(x, bsize, plane, cm->width, cm->height);
 
-  const uint16_t *src = x->plane[0].src.buf;
-  const uint16_t *dst = xd->plane[0].dst.buf;
-  const int src_stride = x->plane[0].src.stride;
-  const int dst_stride = xd->plane[0].dst.stride;
-  out->var = cpi->fn_ptr[bsize].vf(src, src_stride, dst, dst_stride, &out->sse);
+  out->var = var;
+  out->sse = sse;
 
   assert(mi_size_wide[bsize] * mi_size_high[bsize] <=
          (int)(sizeof(ml_eobs) / sizeof(ml_eobs[0])));
@@ -100,17 +98,18 @@ void compute_residual_stats(AV2_COMP *const cpi, ThreadData *td, MACROBLOCK *x,
 
     av2_highbd_inv_txfm_add(dqcoeff, pd->dst.buf, pd->dst.stride, &txfm_param);
   }
-  int sse = 0;
+  int post_sse = 0;
   for (int i = 0; i < block_size_high[bsize]; i++) {
     for (int j = 0; j < block_size_wide[bsize]; j++) {
       int d = pd->dst.buf[i * pd->dst.stride + j] -
               x->plane[plane].src.buf[i * x->plane[plane].src.stride + j];
-      sse += d * d;
+      post_sse += d * d;
     }
   }
-  double mse =
-      ((double)sse) / (block_size_high[bsize] * block_size_wide[bsize]);
-  out->psnr = (float)(sse == 0 ? 70 : AVMMIN(70, 20 * log10(255 / sqrt(mse))));
+  double mse = ((double)post_sse) /
+               (block_size_high[bsize] * block_size_wide[bsize]);
+  out->psnr =
+      (float)(post_sse == 0 ? 70 : AVMMIN(70, 20 * log10(255 / sqrt(mse))));
 
   p->coeff = saved_coeff;
   p->qcoeff = saved_qcoeff;

@@ -918,7 +918,8 @@ static void compute_sms_data(AV2_COMP *const cpi, const TileInfo *const tile,
                                             dst_stride, &sms_data->sse);
 #if CONFIG_ML_PART_SPLIT
       if (need_residual_stats) {
-        compute_residual_stats(cpi, td, x, bsize, &sms_data->residual_stats);
+        compute_residual_stats(cpi, td, x, bsize, sms_data->var, sms_data->sse,
+                               &sms_data->residual_stats);
         sms_data->residual_stats_valid = true;
 
         assert(sms_data->var == sms_data->residual_stats.var);

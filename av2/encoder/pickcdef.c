@@ -92,7 +92,8 @@ static INLINE void get_cdef_filter_strengths(CDEF_PICK_METHOD pick_method,
    already selected nb_strengths options. */
 static uint64_t search_one(int *lev, int nb_strengths,
                            uint64_t mse[][TOTAL_STRENGTHS], int sb_count,
-                           CDEF_PICK_METHOD pick_method) {
+                           CDEF_PICK_METHOD pick_method,
+                           const uint64_t *best_sb) {
   uint64_t tot_mse[TOTAL_STRENGTHS];
   const int total_strengths = nb_cdef_strengths[pick_method];
   int i, j;
@@ -101,11 +102,18 @@ static uint64_t search_one(int *lev, int nb_strengths,
   memset(tot_mse, 0, sizeof(tot_mse));
   for (i = 0; i < sb_count; i++) {
     int gi;
-    uint64_t best_mse = (uint64_t)1 << 63;
-    /* Find best mse among already selected options. */
-    for (gi = 0; gi < nb_strengths; gi++) {
-      if (mse[i][lev[gi]] < best_mse) {
-        best_mse = mse[i][lev[gi]];
+    uint64_t best_mse;
+    /* Find best mse among already selected options.  The greedy caller
+       carries the appended-pair minimum per SB; any other caller recomputes
+       it so replaced or reordered prefixes stay exact. */
+    if (best_sb != NULL) {
+      best_mse = best_sb[i];
+    } else {
+      best_mse = (uint64_t)1 << 63;
+      for (gi = 0; gi < nb_strengths; gi++) {
+        if (mse[i][lev[gi]] < best_mse) {
+          best_mse = mse[i][lev[gi]];
+        }
       }
     }
     /* Find best mse when adding each possible new option. */
@@ -129,7 +137,8 @@ static uint64_t search_one(int *lev, int nb_strengths,
    already selected nb_strengths options. */
 static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
                                 uint64_t (**mse)[TOTAL_STRENGTHS], int sb_count,
-                                CDEF_PICK_METHOD pick_method) {
+                                CDEF_PICK_METHOD pick_method,
+                                const uint64_t *best_sb) {
   uint64_t tot_mse[TOTAL_STRENGTHS][TOTAL_STRENGTHS];
   int i, j;
   uint64_t best_tot_mse = (uint64_t)1 << 63;
@@ -163,13 +172,21 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
   memset(tot_mse, 0, sizeof(tot_mse));
   for (i = 0; i < sb_count; i++) {
     int gi;
-    uint64_t best_mse = (uint64_t)1 << 63;
-    /* Find best mse among already selected options. */
-    for (gi = 0; gi < nb_strengths; gi++) {
-      uint64_t curr = mse[0][i][lev0[gi]];
-      curr += mse[1][i][lev1[gi]];
-      if (curr < best_mse) {
-        best_mse = curr;
+    uint64_t best_mse;
+    /* Find best mse among already selected options.  The greedy caller
+       updates this minimum as pairs are appended; any other caller (such as
+       the refinement loop after shifting the prefix) passes NULL so the
+       selected set is rescanned exactly. */
+    if (best_sb != NULL) {
+      best_mse = best_sb[i];
+    } else {
+      best_mse = (uint64_t)1 << 63;
+      for (gi = 0; gi < nb_strengths; gi++) {
+        uint64_t curr = mse[0][i][lev0[gi]];
+        curr += mse[1][i][lev1[gi]];
+        if (curr < best_mse) {
+          best_mse = curr;
+        }
       }
     }
     baseline += best_mse;
@@ -236,7 +253,8 @@ static uint64_t joint_strength_search(int *best_lev, int nb_strengths,
       int j;
       for (j = 0; j < nb_strengths - 1; j++) best_lev[j] = best_lev[j + 1];
       best_tot_mse =
-          search_one(best_lev, nb_strengths - 1, mse, sb_count, pick_method);
+          search_one(best_lev, nb_strengths - 1, mse, sb_count, pick_method,
+                     NULL);
     }
   }
   return best_tot_mse;
@@ -293,7 +311,7 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
       best_lev1[j] = best_lev1[j + 1];
     }
     best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1, mse,
-                                   sb_count, pick_method);
+                                   sb_count, pick_method, NULL);
     memcpy(lev0_hist[i + 1], best_lev0, nb_strengths * sizeof(best_lev0[0]));
     memcpy(lev1_hist[i + 1], best_lev1, nb_strengths * sizeof(best_lev1[0]));
     cost_hist[i + 1] = best_tot_mse;
@@ -962,15 +980,45 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   int greedy_lev1[CDEF_MAX_STRENGTHS];
   uint64_t greedy_cost[CDEF_MAX_STRENGTHS];
   if (num_planes > 1) {
-    for (int i = 0; i < 8; i++) {
-      greedy_cost[i] = search_one_dual(greedy_lev0, greedy_lev1, i, mse,
-                                       sb_count, pick_method);
-    }
-  } else {
+    uint64_t *best_sb =
+        avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*best_sb));
     for (int i = 0; i < 8; i++) {
       greedy_cost[i] =
-          search_one(greedy_lev0, i, mse[0], sb_count, pick_method);
+          search_one_dual(greedy_lev0, greedy_lev1, i, mse, sb_count,
+                          pick_method, i == 0 ? NULL : best_sb);
+      if (i == 0) {
+        for (int s = 0; s < sb_count; s++) {
+          best_sb[s] = mse[0][s][greedy_lev0[0]] + mse[1][s][greedy_lev1[0]];
+        }
+      } else {
+        const int l0 = greedy_lev0[i];
+        const int l1 = greedy_lev1[i];
+        for (int s = 0; s < sb_count; s++) {
+          const uint64_t cand = mse[0][s][l0] + mse[1][s][l1];
+          if (cand < best_sb[s]) best_sb[s] = cand;
+        }
+      }
     }
+    avm_free(best_sb);
+  } else {
+    uint64_t *best_sb =
+        avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*best_sb));
+    for (int i = 0; i < 8; i++) {
+      greedy_cost[i] = search_one(greedy_lev0, i, mse[0], sb_count,
+                                  pick_method, i == 0 ? NULL : best_sb);
+      if (i == 0) {
+        for (int s = 0; s < sb_count; s++) {
+          best_sb[s] = mse[0][s][greedy_lev0[0]];
+        }
+      } else {
+        const int l0 = greedy_lev0[i];
+        for (int s = 0; s < sb_count; s++) {
+          const uint64_t cand = mse[0][s][l0];
+          if (cand < best_sb[s]) best_sb[s] = cand;
+        }
+      }
+    }
+    avm_free(best_sb);
   }
 
   /* Search for different number of signalling bits. */

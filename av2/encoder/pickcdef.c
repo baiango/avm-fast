@@ -215,14 +215,46 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
   }
   /* Trying to refine the greedy search by reconsidering each
      already-selected option. */
-  for (i = 0; i < 4 * nb_strengths; i++) {
+  int total_iters = 4 * nb_strengths;
+  int lev0_hist[4 * CDEF_MAX_STRENGTHS + 1][CDEF_MAX_STRENGTHS];
+  int lev1_hist[4 * CDEF_MAX_STRENGTHS + 1][CDEF_MAX_STRENGTHS];
+  uint64_t cost_hist[4 * CDEF_MAX_STRENGTHS + 1];
+  memcpy(lev0_hist[0], best_lev0, nb_strengths * sizeof(best_lev0[0]));
+  memcpy(lev1_hist[0], best_lev1, nb_strengths * sizeof(best_lev1[0]));
+  cost_hist[0] = best_tot_mse;
+  for (i = 0; i < total_iters; i++) {
     int j;
+    /* A repeated deterministic state means all remaining full cycles repeat
+       exactly; skip them and keep only the partial tail so the final ordered
+       strengths match the full run. */
+    for (int h = 0; h < i; h++) {
+      if (cost_hist[h] != cost_hist[i]) continue;
+      if (memcmp(lev0_hist[h], lev0_hist[i],
+                 nb_strengths * sizeof(best_lev0[0])) ||
+          memcmp(lev1_hist[h], lev1_hist[i],
+                 nb_strengths * sizeof(best_lev1[0])))
+        continue;
+      const int period = i - h;
+      const int remaining = total_iters - i;
+      if (period <= remaining) {
+        const int rem = remaining % period;
+        if (rem == 0) {
+          best_tot_mse = cost_hist[i];
+          return best_tot_mse;
+        }
+        total_iters = i + rem;
+      }
+      break;
+    }
     for (j = 0; j < nb_strengths - 1; j++) {
       best_lev0[j] = best_lev0[j + 1];
       best_lev1[j] = best_lev1[j + 1];
     }
     best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1, mse,
                                    sb_count, pick_method);
+    memcpy(lev0_hist[i + 1], best_lev0, nb_strengths * sizeof(best_lev0[0]));
+    memcpy(lev1_hist[i + 1], best_lev1, nb_strengths * sizeof(best_lev1[0]));
+    cost_hist[i + 1] = best_tot_mse;
   }
   return best_tot_mse;
 }

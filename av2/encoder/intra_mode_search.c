@@ -861,6 +861,12 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
         if (cfl_alpha_rate == INT_MAX) continue;
       }
       mode_cost += cfl_alpha_rate + cfl_idx_rate + filter_dir_rate;
+      // Even a zero-rate, zero-distortion mode cannot beat the incumbent when
+      // its syntax cost alone is already worse. Keep ties and keep the
+      // mandatory final re-evaluation of a fetched winner.
+      if (!is_reevaluation && best_rd != INT64_MAX &&
+          RDCOST(x->rdmult, mode_cost, 0) > best_rd)
+        continue;
       // Check if the reuse is enabled. If enabled, save the mode information
       // (i.e., rate and distortion) when the mode is evaluated for the first
       // time, else fetch the mode info saved.

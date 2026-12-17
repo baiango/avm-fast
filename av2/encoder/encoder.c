@@ -6487,59 +6487,128 @@ int av2_get_quantizer(AV2_COMP *cpi) {
   return cpi->common.quant_params.base_qindex;
 }
 
-int av2_convert_sect5obus_to_annexb(uint8_t *buffer, size_t *frame_size) {
-  size_t output_size = 0;
-  size_t total_bytes_read = 0;
-  size_t remaining_size = *frame_size;
-  uint8_t *buff_ptr = buffer;
+typedef struct {
+  size_t src_offset;
+  size_t payload_size;
+  size_t dst_offset;
+  uint16_t header_size;
+  uint8_t old_length_size;
+  uint8_t new_length_size;
+  uint8_t header[2];
+} AnnexBObuInfo;
 
-  // go through each OBUs
-  while (total_bytes_read < *frame_size) {
-    uint8_t saved_obu_header[2];
-    uint64_t obu_payload_size;
-    size_t length_of_payload_size;
-    size_t length_of_obu_size;
-    uint32_t obu_header_size = (buff_ptr[0] >> 7) & 0x1 ? 2 : 1;
-    size_t obu_bytes_read = obu_header_size;  // bytes read for current obu
+int av2_convert_sect5obus_to_annexb_capacity(uint8_t *buffer,
+                                             size_t *frame_size,
+                                             size_t capacity) {
+  const size_t input_size = *frame_size;
+  AnnexBObuInfo stack_obus[32];
+  AnnexBObuInfo *obus = stack_obus;
+  size_t num_obus = 0;
+  size_t obu_capacity = sizeof(stack_obus) / sizeof(stack_obus[0]);
+  size_t in_offset = 0;
+  size_t out_offset = 0;
 
-    // save the obu header (1 or 2 bytes)
-    memmove(saved_obu_header, buff_ptr, obu_header_size);
-
-    // get the payload_size and length of payload_size
-    if (avm_uleb_decode(buff_ptr + obu_header_size, remaining_size,
-                        &obu_payload_size, &length_of_payload_size) != 0) {
-      return AVM_CODEC_ERROR;
+  // Parse and validate all OBU spans before modifying the buffer.
+  while (in_offset < input_size) {
+    const size_t remaining = input_size - in_offset;
+    if (remaining < 1) goto error;
+    const uint32_t obu_header_size = (buffer[in_offset] >> 7) & 1 ? 2 : 1;
+    if (remaining < obu_header_size) goto error;
+    uint64_t obu_payload_size = 0;
+    size_t length_of_payload_size = 0;
+    if (avm_uleb_decode(buffer + in_offset + obu_header_size,
+                        remaining - obu_header_size, &obu_payload_size,
+                        &length_of_payload_size) != 0) {
+      goto error;
     }
-    obu_bytes_read += length_of_payload_size;
-
-    // calculate the length of size of the obu header plus payload
-    length_of_obu_size =
-        avm_uleb_size_in_bytes((uint64_t)(obu_header_size + obu_payload_size));
-
-    // move the rest of data to new location
-    memmove(buff_ptr + length_of_obu_size + obu_header_size,
-            buff_ptr + obu_bytes_read, remaining_size - obu_bytes_read);
-    obu_bytes_read += (size_t)obu_payload_size;
-
-    // write the new obu size
-    const uint64_t obu_size = obu_header_size + obu_payload_size;
-    size_t coded_obu_size;
-    if (avm_uleb_encode(obu_size, sizeof(obu_size), buff_ptr,
-                        &coded_obu_size) != 0) {
-      return AVM_CODEC_ERROR;
+    const size_t payload_offset =
+        in_offset + obu_header_size + length_of_payload_size;
+    if (obu_payload_size > input_size - payload_offset) goto error;
+    const uint64_t obu_size = (uint64_t)obu_header_size + obu_payload_size;
+    if (obu_size > UINT32_MAX) goto error;
+    const size_t new_length_size = avm_uleb_size_in_bytes(obu_size);
+    if (obu_size > SIZE_MAX - out_offset ||
+        new_length_size > SIZE_MAX - out_offset - (size_t)obu_size) {
+      goto error;
     }
+    if (num_obus == obu_capacity) {
+      if (obu_capacity > SIZE_MAX / 2) goto error;
+      const size_t new_capacity = obu_capacity * 2;
+      AnnexBObuInfo *new_obus =
+          obus == stack_obus
+              ? (AnnexBObuInfo *)malloc(sizeof(*new_obus) * new_capacity)
+              : (AnnexBObuInfo *)realloc(obus,
+                                         sizeof(*new_obus) * new_capacity);
+      if (new_obus == NULL) goto error;
+      if (obus == stack_obus) {
+        memcpy(new_obus, stack_obus, sizeof(stack_obus));
+      }
+      obus = new_obus;
+      obu_capacity = new_capacity;
+    }
+    AnnexBObuInfo *const obu = &obus[num_obus++];
+    obu->src_offset = in_offset;
+    obu->payload_size = (size_t)obu_payload_size;
+    obu->dst_offset = out_offset;
+    obu->header_size = (uint16_t)obu_header_size;
+    obu->old_length_size = (uint8_t)length_of_payload_size;
+    obu->new_length_size = (uint8_t)new_length_size;
+    memcpy(obu->header, buffer + in_offset, obu_header_size);
+    in_offset = payload_offset + (size_t)obu_payload_size;
+    out_offset += new_length_size + (size_t)obu_size;
+  }
+  if (out_offset > capacity) goto error;
 
-    // write the saved (modified) obu_header following obu size
-    memmove(buff_ptr + length_of_obu_size, saved_obu_header, obu_header_size);
-
-    total_bytes_read += obu_bytes_read;
-    remaining_size -= obu_bytes_read;
-    buff_ptr += length_of_obu_size + obu_size;
-    output_size += length_of_obu_size + (size_t)obu_size;
+  if (out_offset == input_size) {
+    // All length fields keep their original width; patch headers in place.
+    for (size_t i = 0; i < num_obus; ++i) {
+      const AnnexBObuInfo *const obu = &obus[i];
+      uint8_t *const dst = buffer + obu->dst_offset;
+      const uint64_t obu_size = (uint64_t)obu->header_size + obu->payload_size;
+      size_t coded_obu_size = 0;
+      if (avm_uleb_encode(obu_size, obu->new_length_size, dst,
+                          &coded_obu_size) != 0 ||
+          coded_obu_size != obu->new_length_size) {
+        goto error;
+      }
+      memcpy(dst + obu->new_length_size, obu->header, obu->header_size);
+    }
+  } else {
+    // Relocate payloads once, from the end, so growing prefixes never
+    // overwrite unread OBU data.
+    for (size_t i = num_obus; i-- > 0;) {
+      const AnnexBObuInfo *const obu = &obus[i];
+      uint8_t *const dst = buffer + obu->dst_offset;
+      const uint8_t *const src_payload =
+          buffer + obu->src_offset + obu->old_length_size + obu->header_size;
+      uint8_t *const dst_payload =
+          dst + obu->new_length_size + obu->header_size;
+      if (dst_payload != src_payload) {
+        memmove(dst_payload, src_payload, obu->payload_size);
+      }
+      const uint64_t obu_size = (uint64_t)obu->header_size + obu->payload_size;
+      size_t coded_obu_size = 0;
+      if (avm_uleb_encode(obu_size, obu->new_length_size, dst,
+                          &coded_obu_size) != 0 ||
+          coded_obu_size != obu->new_length_size) {
+        goto error;
+      }
+      memcpy(dst + obu->new_length_size, obu->header, obu->header_size);
+    }
   }
 
-  *frame_size = output_size;
+  if (obus != stack_obus) free(obus);
+  *frame_size = out_offset;
   return AVM_CODEC_OK;
+
+error:
+  if (obus != stack_obus) free(obus);
+  return AVM_CODEC_ERROR;
+}
+
+int av2_convert_sect5obus_to_annexb(uint8_t *buffer, size_t *frame_size) {
+  return av2_convert_sect5obus_to_annexb_capacity(buffer, frame_size,
+                                                  SIZE_MAX);
 }
 
 void av2_apply_encoding_flags(AV2_COMP *cpi, avm_enc_frame_flags_t flags) {

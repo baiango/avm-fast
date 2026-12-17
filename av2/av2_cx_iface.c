@@ -40,6 +40,10 @@
 #include "avm_dsp/psnr.h"
 #include "avm_ports/avm_timer.h"
 
+int av2_convert_sect5obus_to_annexb_capacity(uint8_t *buffer,
+                                             size_t *input_size,
+                                             size_t capacity);
+
 #define MAG_SIZE (4)
 
 struct av2_extracfg {
@@ -3900,8 +3904,8 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
         }
 
         size_t curr_frame_size = frame_size;
-        if (av2_convert_sect5obus_to_annexb(cx_data, &curr_frame_size) !=
-            AVM_CODEC_OK) {
+        if (av2_convert_sect5obus_to_annexb_capacity(
+                cx_data, &curr_frame_size, cx_data_sz) != AVM_CODEC_OK) {
           avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR, NULL);
         }
         frame_size = curr_frame_size;

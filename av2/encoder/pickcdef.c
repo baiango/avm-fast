@@ -133,6 +133,7 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
   int best_id0 = 0;
   int best_id1 = 0;
   const int total_strengths = nb_cdef_strengths[pick_method];
+  uint64_t baseline = 0;
   memset(tot_mse, 0, sizeof(tot_mse));
   for (i = 0; i < sb_count; i++) {
     int gi;
@@ -145,23 +146,25 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
         best_mse = curr;
       }
     }
-    /* Find best mse when adding each possible new option. */
+    baseline += best_mse;
+    /* Accumulate only UV savings that can beat best_mse for each Y row. */
     for (j = 0; j < total_strengths; j++) {
-      int k;
-      for (k = 0; k < total_strengths; k++) {
-        uint64_t best = best_mse;
-        uint64_t curr = mse[0][i][j];
-        curr += mse[1][i][k];
-        if (curr < best) best = curr;
-        tot_mse[j][k] += best;
+      const uint64_t y = mse[0][i][j];
+      if (y >= best_mse) continue;
+      const uint64_t limit = best_mse - y;
+      uint64_t *const row = tot_mse[j];
+      for (int k = 0; k < total_strengths; k++) {
+        const uint64_t uv = mse[1][i][k];
+        if (uv < limit) row[k] -= (limit - uv);
       }
     }
   }
   for (j = 0; j < total_strengths; j++) {
-    int k;
-    for (k = 0; k < total_strengths; k++) {
-      if (tot_mse[j][k] < best_tot_mse) {
-        best_tot_mse = tot_mse[j][k];
+    uint64_t *const row = tot_mse[j];
+    for (int k = 0; k < total_strengths; k++) {
+      row[k] += baseline;
+      if (row[k] < best_tot_mse) {
+        best_tot_mse = row[k];
         best_id0 = j;
         best_id1 = k;
       }

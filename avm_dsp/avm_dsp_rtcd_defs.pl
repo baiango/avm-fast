@@ -451,6 +451,13 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/avm_highbd_sad_skip_4x64   sse2 neon/;
   specialize qw/avm_highbd_sad_skip_64x4   avx2 sse2 neon/;
 
+  foreach (@block_sizes) {
+    ($w, $h) = @$_;
+    specialize "avm_highbd_sad${w}x${h}x4d", "neon";
+  }
+  specialize qw/avm_highbd_sad_skip_4x4x4d neon/;
+  specialize qw/avm_highbd_sad_skip_8x4x4d neon/;
+
   #
   # Masked SAD
   #

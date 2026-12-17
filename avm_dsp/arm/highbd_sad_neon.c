@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2026, Alliance for Open Media. All rights reserved.
+ *
  * This source code is subject to the terms of the BSD 3-Clause Clear License
  * and the Alliance for Open Media Patent License 1.0. If the BSD 3-Clause Clear
  * License was not distributed with this source code in the LICENSE file, you
@@ -16,6 +17,15 @@
 #include "config/avm_dsp_rtcd.h"
 
 #if CONFIG_AV2_ENCODER
+
+static INLINE uint32_t horizontal_add_u32x4(uint32x4_t sum) {
+#if defined(__aarch64__)
+  return vaddvq_u32(sum);
+#else
+  const uint32x2_t s = vadd_u32(vget_low_u32(sum), vget_high_u32(sum));
+  return vget_lane_u32(vpadd_u32(s, s), 0);
+#endif
+}
 
 /* Sum of absolute differences of a width x height block, width a multiple of
  * 4.  Every pixel is 16 bit, the difference of two is at most 65535, and the
@@ -93,13 +103,73 @@ static INLINE uint32_t highbd_sad_neon(const uint16_t *src, int src_stride,
   const uint32x4_t sum =
       vaddq_u32(vaddq_u32(vaddq_u32(s0, s1), vaddq_u32(s2, s3)),
                 vaddq_u32(vaddq_u32(t0, t1), vaddq_u32(t2, t3)));
-#if defined(__aarch64__)
-  return vaddvq_u32(sum);
-#else
-  const uint32x2_t s = vadd_u32(vget_low_u32(sum), vget_high_u32(sum));
-  return vget_lane_u32(vpadd_u32(s, s), 0);
-#endif
+  return horizontal_add_u32x4(sum);
 }
+
+/* Four reference blocks against one shared source traversal.  Source rows are
+ * loaded once and reused for all four references, cutting source traffic by
+ * 4x compared with four independent SADs.  One row at a time keeps the eight
+ * accumulators and five row pointers in registers (the previous four-row
+ * version spilled every vector accumulator to the stack). */
+#define SAD_X4_ACC8(A, S, R) (A) = vpadalq_u16((A), vabdq_u16((S), (R)))
+#define SAD_X4_ACC4(A, S, R) (A) = vaddw_u16((A), vabd_u16((S), (R)))
+
+static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
+                                      const uint16_t *const refs[4],
+                                      int ref_stride, int width, int height,
+                                      uint32_t out[4]) {
+  uint32x4_t a0l = vdupq_n_u32(0), a0h = a0l;
+  uint32x4_t a1l = a0l, a1h = a0l, a2l = a0l, a2h = a0l;
+  uint32x4_t a3l = a0l, a3h = a0l;
+  const uint16_t *p0 = refs[0];
+  const uint16_t *p1 = refs[1];
+  const uint16_t *p2 = refs[2];
+  const uint16_t *p3 = refs[3];
+  const int rs = ref_stride;
+
+  for (int y = 0; y < height; ++y) {
+    int x = 0;
+    for (; x + 16 <= width; x += 16) {
+      uint16x8_t sv = vld1q_u16(src + x);
+      SAD_X4_ACC8(a0l, sv, vld1q_u16(p0 + x));
+      SAD_X4_ACC8(a1l, sv, vld1q_u16(p1 + x));
+      SAD_X4_ACC8(a2l, sv, vld1q_u16(p2 + x));
+      SAD_X4_ACC8(a3l, sv, vld1q_u16(p3 + x));
+      sv = vld1q_u16(src + x + 8);
+      SAD_X4_ACC8(a0h, sv, vld1q_u16(p0 + x + 8));
+      SAD_X4_ACC8(a1h, sv, vld1q_u16(p1 + x + 8));
+      SAD_X4_ACC8(a2h, sv, vld1q_u16(p2 + x + 8));
+      SAD_X4_ACC8(a3h, sv, vld1q_u16(p3 + x + 8));
+    }
+    for (; x + 8 <= width; x += 8) {
+      const uint16x8_t sv = vld1q_u16(src + x);
+      SAD_X4_ACC8(a0l, sv, vld1q_u16(p0 + x));
+      SAD_X4_ACC8(a1l, sv, vld1q_u16(p1 + x));
+      SAD_X4_ACC8(a2l, sv, vld1q_u16(p2 + x));
+      SAD_X4_ACC8(a3l, sv, vld1q_u16(p3 + x));
+    }
+    if (x < width) {
+      const uint16x4_t sv = vld1_u16(src + x);
+      SAD_X4_ACC4(a0l, sv, vld1_u16(p0 + x));
+      SAD_X4_ACC4(a1l, sv, vld1_u16(p1 + x));
+      SAD_X4_ACC4(a2l, sv, vld1_u16(p2 + x));
+      SAD_X4_ACC4(a3l, sv, vld1_u16(p3 + x));
+    }
+    src += src_stride;
+    p0 += rs;
+    p1 += rs;
+    p2 += rs;
+    p3 += rs;
+  }
+
+  out[0] = horizontal_add_u32x4(vaddq_u32(a0l, a0h));
+  out[1] = horizontal_add_u32x4(vaddq_u32(a1l, a1h));
+  out[2] = horizontal_add_u32x4(vaddq_u32(a2l, a2h));
+  out[3] = horizontal_add_u32x4(vaddq_u32(a3l, a3h));
+}
+
+#undef SAD_X4_ACC8
+#undef SAD_X4_ACC4
 
 /* Skip SAD: every other row, starting at row 0, doubled.  Identical result to
  * the C version in avm_dsp/sad4d.c (2 * highbd_sad(src, 2 * src_stride, ...,
@@ -116,12 +186,25 @@ static INLINE uint32_t highbd_sad_neon(const uint16_t *src, int src_stride,
   void avm_highbd_sad_skip_##m##x##n##x4d_neon(                               \
       const uint16_t *src, int src_stride, const uint16_t *const ref_array[], \
       int ref_stride, uint32_t *sad_array) {                                  \
-    for (int i = 0; i < 4; ++i) {                                             \
-      sad_array[i] = 2 * highbd_sad_neon(src, 2 * src_stride, ref_array[i],   \
-                                         2 * ref_stride, (m), (n) / 2);       \
-    }                                                                         \
+    uint32_t tmp[4];                                                          \
+    highbd_sad_x4_neon(src, 2 * src_stride, ref_array, 2 * ref_stride, (m),   \
+                       (n) / 2, tmp);                                         \
+    sad_array[0] = 2 * tmp[0];                                                \
+    sad_array[1] = 2 * tmp[1];                                                \
+    sad_array[2] = 2 * tmp[2];                                                \
+    sad_array[3] = 2 * tmp[3];                                                \
   }
 
+/* Full-row four-reference SAD wrappers sharing one source traversal. */
+#define highbd_sad_x4d_neon(m, n)                                            \
+  void avm_highbd_sad##m##x##n##x4d_neon(                                    \
+      const uint16_t *src, int src_stride, const uint16_t *const ref_array[], \
+      int ref_stride, uint32_t *sad_array) {                                 \
+    highbd_sad_x4_neon(src, src_stride, ref_array, ref_stride, (m), (n),     \
+                       sad_array);                                           \
+  }
+
+/* Skip single-reference SADs. */
 highbd_sad_skip_neon(256, 256);
 highbd_sad_skip_neon(256, 128);
 highbd_sad_skip_neon(128, 256);
@@ -152,6 +235,7 @@ highbd_sad_skip_neon(64, 8);
 highbd_sad_skip_neon(4, 64);
 highbd_sad_skip_neon(64, 4);
 
+/* Skip four-reference SADs. */
 highbd_sad_skip_x4d_neon(256, 256);
 highbd_sad_skip_x4d_neon(256, 128);
 highbd_sad_skip_x4d_neon(128, 256);
@@ -168,6 +252,7 @@ highbd_sad_skip_x4d_neon(16, 16);
 highbd_sad_skip_x4d_neon(16, 8);
 highbd_sad_skip_x4d_neon(8, 16);
 highbd_sad_skip_x4d_neon(8, 8);
+highbd_sad_skip_x4d_neon(8, 4);
 highbd_sad_skip_x4d_neon(4, 8);
 highbd_sad_skip_x4d_neon(4, 16);
 highbd_sad_skip_x4d_neon(16, 4);
@@ -181,5 +266,39 @@ highbd_sad_skip_x4d_neon(8, 64);
 highbd_sad_skip_x4d_neon(64, 8);
 highbd_sad_skip_x4d_neon(4, 64);
 highbd_sad_skip_x4d_neon(64, 4);
+highbd_sad_skip_x4d_neon(4, 4);
+
+/* Full-row four-reference SADs. */
+highbd_sad_x4d_neon(256, 256);
+highbd_sad_x4d_neon(256, 128);
+highbd_sad_x4d_neon(128, 256);
+highbd_sad_x4d_neon(128, 128);
+highbd_sad_x4d_neon(128, 64);
+highbd_sad_x4d_neon(64, 128);
+highbd_sad_x4d_neon(64, 64);
+highbd_sad_x4d_neon(64, 32);
+highbd_sad_x4d_neon(32, 64);
+highbd_sad_x4d_neon(32, 32);
+highbd_sad_x4d_neon(32, 16);
+highbd_sad_x4d_neon(16, 64);
+highbd_sad_x4d_neon(16, 32);
+highbd_sad_x4d_neon(16, 16);
+highbd_sad_x4d_neon(16, 8);
+highbd_sad_x4d_neon(8, 16);
+highbd_sad_x4d_neon(8, 8);
+highbd_sad_x4d_neon(8, 4);
+highbd_sad_x4d_neon(4, 8);
+highbd_sad_x4d_neon(4, 16);
+highbd_sad_x4d_neon(16, 4);
+highbd_sad_x4d_neon(8, 32);
+highbd_sad_x4d_neon(32, 8);
+highbd_sad_x4d_neon(64, 16);
+highbd_sad_x4d_neon(4, 32);
+highbd_sad_x4d_neon(32, 4);
+highbd_sad_x4d_neon(8, 64);
+highbd_sad_x4d_neon(64, 8);
+highbd_sad_x4d_neon(4, 64);
+highbd_sad_x4d_neon(64, 4);
+highbd_sad_x4d_neon(4, 4);
 
 #endif  // CONFIG_AV2_ENCODER

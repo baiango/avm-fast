@@ -119,7 +119,8 @@ int av2_get_hier_tpl_rdmult(const AV2_COMP *const cpi, MACROBLOCK *const x,
          col < sb_bcol_end;
          ++col) {
       const int index = row * num_cols + col;
-      geom_mean_of_scale += log(cpi->tpl_sb_rdmult_scaling_factors[index]);
+      geom_mean_of_scale +=
+          cpi->tpl_sb_rdmult_log_scaling_factors[index];
       base_block_count += 1.0;
     }
   }

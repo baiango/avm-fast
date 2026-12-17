@@ -1724,6 +1724,9 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
     CHECK_MEM_ERROR(cm, cpi->tpl_sb_rdmult_scaling_factors,
                     avm_calloc(num_rows * num_cols,
                                sizeof(*cpi->tpl_sb_rdmult_scaling_factors)));
+    CHECK_MEM_ERROR(cm, cpi->tpl_sb_rdmult_log_scaling_factors,
+                    avm_calloc(num_rows * num_cols,
+                               sizeof(*cpi->tpl_sb_rdmult_log_scaling_factors)));
   }
 
   {

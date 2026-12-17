@@ -1439,6 +1439,8 @@ void av2_tpl_rdmult_setup_sb(AV2_COMP *cpi, MACROBLOCK *const x,
       const int index = row * num_cols + col;
       cpi->tpl_sb_rdmult_scaling_factors[index] =
           scale_adj * cpi->tpl_rdmult_scaling_factors[index];
+      cpi->tpl_sb_rdmult_log_scaling_factors[index] =
+          log(cpi->tpl_sb_rdmult_scaling_factors[index]);
     }
   }
   avm_clear_system_state();

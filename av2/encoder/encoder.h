@@ -2930,6 +2930,11 @@ typedef struct AV2_COMP {
    */
   double *tpl_sb_rdmult_scaling_factors;
   /*!
+   * tpl_sb_rdmult_log_scaling_factors[i] stores log of the RD multiplier
+   * scaling factor of the ith 16 x 16 block in raster scan order.
+   */
+  double *tpl_sb_rdmult_log_scaling_factors;
+  /*!
    * ssim_rdmult_scaling_factors[i] stores the RD multiplier scaling factor of
    * the ith 16 x 16 block in raster scan order. This scaling factor is used for
    * RD multiplier modulation when SSIM tuning is enabled.

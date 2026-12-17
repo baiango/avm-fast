@@ -12,6 +12,10 @@
 
 #include <assert.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "avm/avm_integer.h"
 
 #include "avm_ports/mem.h"
@@ -21,6 +25,27 @@
 #include "av2/common/reconinter.h"
 
 #define MAX_MASK_VALUE (1 << WEDGE_WEIGHT_BITS)
+
+#if defined(__ARM_NEON)
+static AVM_INLINE uint64x2_t wedge_sse_vec8(const int16_t *r1,
+                                            const int16_t *d,
+                                            const uint8_t *m) {
+  const int16x8_t r1_v = vld1q_s16(r1);
+  const int16x8_t d_v = vld1q_s16(d);
+  const int16x8_t m_v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(m)));
+
+  int32x4_t t_lo = vshll_n_s16(vget_low_s16(r1_v), WEDGE_WEIGHT_BITS);
+  int32x4_t t_hi = vshll_n_s16(vget_high_s16(r1_v), WEDGE_WEIGHT_BITS);
+  t_lo = vmlal_s16(t_lo, vget_low_s16(m_v), vget_low_s16(d_v));
+  t_hi = vmlal_s16(t_hi, vget_high_s16(m_v), vget_high_s16(d_v));
+
+  const int16x8_t t = vcombine_s16(vqmovn_s32(t_lo), vqmovn_s32(t_hi));
+  const int32x4_t sq_lo = vmull_s16(vget_low_s16(t), vget_low_s16(t));
+  const int32x4_t sq_hi = vmull_s16(vget_high_s16(t), vget_high_s16(t));
+  return vaddq_u64(vpaddlq_u32(vreinterpretq_u32_s32(sq_lo)),
+                   vpaddlq_u32(vreinterpretq_u32_s32(sq_hi)));
+}
+#endif
 
 /**
  * Computes SSE of a compound predictor constructed from 2 fundamental
@@ -53,9 +78,26 @@
 uint64_t av2_wedge_sse_from_residuals_c(const int16_t *r1, const int16_t *d,
                                         const uint8_t *m, int N) {
   uint64_t csse = 0;
-  int i;
+  int i = 0;
 
-  for (i = 0; i < N; i++) {
+#if defined(__ARM_NEON)
+  if (N >= 8) {
+    uint64x2_t acc0 = vdupq_n_u64(0);
+    uint64x2_t acc1 = vdupq_n_u64(0);
+    for (; i + 16 <= N; i += 16) {
+      acc0 = vaddq_u64(acc0, wedge_sse_vec8(r1 + i, d + i, m + i));
+      acc1 =
+          vaddq_u64(acc1, wedge_sse_vec8(r1 + i + 8, d + i + 8, m + i + 8));
+    }
+    if (i + 8 <= N) {
+      acc0 = vaddq_u64(acc0, wedge_sse_vec8(r1 + i, d + i, m + i));
+      i += 8;
+    }
+    csse = vaddvq_u64(vaddq_u64(acc0, acc1));
+  }
+#endif
+
+  for (; i < N; i++) {
     int32_t t = MAX_MASK_VALUE * r1[i] + m[i] * d[i];
     t = clamp(t, INT16_MIN, INT16_MAX);
     csse += t * t;

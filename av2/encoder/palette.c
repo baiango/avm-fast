@@ -241,7 +241,8 @@ static AVM_INLINE void palette_rd_y(
     uint8_t *best_palette_color_map, int64_t *best_rd, int64_t *best_model_rd,
     int *rate, int *rate_tokenonly, int64_t *distortion, int *skippable,
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *blk_skip,
-    TX_TYPE *tx_type_map, int *beat_best_palette_rd, PaletteRdCache *cache) {
+    TX_TYPE *tx_type_map, int *beat_best_palette_rd, const int *levels,
+    int num_levels, const uint8_t *pixel_level_ids, PaletteRdCache *cache) {
   optimize_palette_colors(color_cache, n_cache, n, 1, centroids,
                           cpi->common.seq_params.bit_depth);
   const int num_unique_colors = av2_remove_duplicates(centroids, n);
@@ -273,8 +274,34 @@ static AVM_INLINE void palette_rd_y(
   int block_width, block_height, rows, cols;
   av2_get_block_dimensions(bsize, 0, xd, &block_width, &block_height, &rows,
                            &cols);
-  av2_calc_indices(data, centroids, color_map, rows * cols, num_unique_colors,
-                   1);
+  if (pixel_level_ids != NULL) {
+    // Map each distinct level in the block to its nearest sorted centroid once,
+    // then expand pixel assignments through a byte lookup. Strict '<' keeps the
+    // first centroid on equal distance, matching av2_calc_indices().
+    uint8_t level_to_centroid[256];
+    for (int li = 0; li < num_levels; ++li) {
+      const int value = levels[li];
+      const int first = value - centroids[0];
+      int min_dist = first * first;
+      int best = 0;
+      for (int j = 1; j < num_unique_colors; ++j) {
+        const int diff = value - centroids[j];
+        const int dist = diff * diff;
+        if (dist < min_dist) {
+          min_dist = dist;
+          best = j;
+        }
+      }
+      level_to_centroid[li] = (uint8_t)best;
+    }
+    const int n_pix = rows * cols;
+    for (int i = 0; i < n_pix; ++i) {
+      color_map[i] = level_to_centroid[pixel_level_ids[i]];
+    }
+  } else {
+    av2_calc_indices(data, centroids, color_map, rows * cols, num_unique_colors,
+                     1);
+  }
   extend_palette_color_map(color_map, cols, rows, block_width, block_height);
 
   const int palette_mode_cost =
@@ -343,7 +370,8 @@ static AVM_INLINE int perform_top_color_palette_search(
     uint8_t *best_palette_color_map, int64_t *best_rd, int64_t *best_model_rd,
     int *rate, int *rate_tokenonly, int64_t *distortion, int *skippable,
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *best_blk_skip,
-    TX_TYPE *tx_type_map, PaletteRdCache *cache) {
+    TX_TYPE *tx_type_map, const int *levels, int num_levels,
+    const uint8_t *pixel_level_ids, PaletteRdCache *cache) {
   int centroids[PALETTE_MAX_SIZE];
   int n = start_n;
   int top_color_winner = end_n;
@@ -358,7 +386,8 @@ static AVM_INLINE int perform_top_color_palette_search(
                  color_cache, n_cache, best_mbmi, best_palette_color_map,
                  best_rd, best_model_rd, rate, rate_tokenonly, distortion,
                  skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-                 &beat_best_palette_rd, cache);
+                 &beat_best_palette_rd, levels, num_levels, pixel_level_ids,
+                 cache);
     *last_n_searched = n;
     if (beat_best_palette_rd) {
       top_color_winner = n;
@@ -385,7 +414,7 @@ static AVM_INLINE int perform_k_means_palette_search(
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *best_blk_skip,
     TX_TYPE *tx_type_map, uint8_t *color_map, int data_points,
     const int *levels, const int *weights, int num_levels,
-    PaletteRdCache *cache) {
+    const uint8_t *pixel_level_ids, PaletteRdCache *cache) {
   int centroids[PALETTE_MAX_SIZE];
   const int max_itr = 50;
   int n = start_n;
@@ -409,7 +438,8 @@ static AVM_INLINE int perform_k_means_palette_search(
                  color_cache, n_cache, best_mbmi, best_palette_color_map,
                  best_rd, best_model_rd, rate, rate_tokenonly, distortion,
                  skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-                 &beat_best_palette_rd, cache);
+                 &beat_best_palette_rd, levels, num_levels, pixel_level_ids,
+                 cache);
     *last_n_searched = n;
     if (beat_best_palette_rd) {
       top_color_winner = n;
@@ -546,6 +576,20 @@ void av2_rd_pick_palette_intra_sby(
     }
     assert(num_top == num_top_max);
 
+    uint8_t pixel_level_ids[64 * 64];
+    uint8_t level_value_to_id[1 << 12];
+    const uint8_t *pixel_ids = NULL;
+    if (num_palette_levels <= 256) {
+      for (int i = 0; i < num_palette_levels; ++i) {
+        level_value_to_id[palette_levels[i]] = (uint8_t)i;
+      }
+      const int n_pix = rows * cols;
+      for (int i = 0; i < n_pix; ++i) {
+        pixel_level_ids[i] = level_value_to_id[data[i]];
+      }
+      pixel_ids = pixel_level_ids;
+    }
+
     // TODO(huisu@google.com): Try to avoid duplicate computation in cases
     // where the dominant colors and the k-means results are similar.
     if ((cpi->sf.intra_sf.prune_palette_search_level == 1) &&
@@ -585,7 +629,8 @@ void av2_rd_pick_palette_intra_sby(
           cpi, x, mbmi, bsize, dc_mode_cost, data, top_colors, min_n, max_n + 1,
           step_size, &unused, color_cache, n_cache, best_mbmi,
           best_palette_color_map, best_rd, best_model_rd, rate, rate_tokenonly,
-          distortion, skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map, &cache);
+          distortion, skippable, beat_best_rd, ctx, best_blk_skip,
+          tx_type_map, palette_levels, num_palette_levels, pixel_ids, &cache);
       // Evaluate neighbors for the winner color (if winner is found) in the
       // above coarse search for dominant colors
       if (top_color_winner <= max_n) {
@@ -598,7 +643,8 @@ void av2_rd_pick_palette_intra_sby(
             stage2_max_n + 1, stage2_step_size, &unused, color_cache, n_cache,
             best_mbmi, best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-            best_blk_skip, tx_type_map, &cache);
+            best_blk_skip, tx_type_map, palette_levels, num_palette_levels,
+            pixel_ids, &cache);
       }
       // K-means clustering.
       // Perform k-means coarse palette search to find the winner candidate
@@ -608,7 +654,7 @@ void av2_rd_pick_palette_intra_sby(
           best_palette_color_map, best_rd, best_model_rd, rate, rate_tokenonly,
           distortion, skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
           color_map, rows * cols, palette_levels, palette_weights,
-          num_palette_levels, &cache);
+          num_palette_levels, pixel_ids, &cache);
       // Evaluate neighbors for the winner color (if winner is found) in the
       // above coarse search for k-means
       if (k_means_winner <= max_n) {
@@ -622,7 +668,8 @@ void av2_rd_pick_palette_intra_sby(
             best_mbmi, best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
             best_blk_skip, tx_type_map, color_map, rows * cols,
-            palette_levels, palette_weights, num_palette_levels, &cache);
+            palette_levels, palette_weights, num_palette_levels, pixel_ids,
+            &cache);
       }
     } else {
       const int max_n = AVMMIN(colors, PALETTE_MAX_SIZE),
@@ -633,7 +680,8 @@ void av2_rd_pick_palette_intra_sby(
           cpi, x, mbmi, bsize, dc_mode_cost, data, top_colors, max_n, min_n - 1,
           -1, &last_n_searched, color_cache, n_cache, best_mbmi,
           best_palette_color_map, best_rd, best_model_rd, rate, rate_tokenonly,
-          distortion, skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map, &cache);
+          distortion, skippable, beat_best_rd, ctx, best_blk_skip,
+          tx_type_map, palette_levels, num_palette_levels, pixel_ids, &cache);
 
       if (last_n_searched > min_n) {
         // Search in ascending order until we get to the previous best
@@ -642,7 +690,8 @@ void av2_rd_pick_palette_intra_sby(
             last_n_searched, 1, &unused, color_cache, n_cache, best_mbmi,
             best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-            best_blk_skip, tx_type_map, &cache);
+            best_blk_skip, tx_type_map, palette_levels, num_palette_levels,
+            pixel_ids, &cache);
       }
       // K-means clustering.
       if (colors == PALETTE_MIN_SIZE) {
@@ -654,7 +703,8 @@ void av2_rd_pick_palette_intra_sby(
                      color_cache, n_cache, best_mbmi, best_palette_color_map,
                      best_rd, best_model_rd, rate, rate_tokenonly, distortion,
                      skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-                     NULL, &cache);
+                     NULL, palette_levels, num_palette_levels, pixel_ids,
+                     &cache);
       } else {
         // Perform k-means palette search in descending order
         last_n_searched = max_n;
@@ -664,7 +714,8 @@ void av2_rd_pick_palette_intra_sby(
             best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
             best_blk_skip, tx_type_map, color_map, rows * cols,
-            palette_levels, palette_weights, num_palette_levels, &cache);
+            palette_levels, palette_weights, num_palette_levels, pixel_ids,
+            &cache);
         if (last_n_searched > min_n) {
           // Search in ascending order until we get to the previous best
           perform_k_means_palette_search(
@@ -673,7 +724,8 @@ void av2_rd_pick_palette_intra_sby(
               best_palette_color_map, best_rd, best_model_rd, rate,
               rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
               best_blk_skip, tx_type_map, color_map, rows * cols,
-              palette_levels, palette_weights, num_palette_levels, &cache);
+              palette_levels, palette_weights, num_palette_levels, pixel_ids,
+              &cache);
         }
       }
     }

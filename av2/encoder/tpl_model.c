@@ -759,6 +759,33 @@ static AVM_INLINE void tpl_model_update_b(TplParams *const tpl_data, int mi_row,
       delta_rate_cost(tpl_stats_ptr->mc_dep_rate, tpl_stats_ptr->recrf_dist,
                       tpl_stats_ptr->srcrf_dist, pix_num);
 
+  if (grid_pos_row_base == ref_pos_row &&
+      grid_pos_col_base == ref_pos_col) {
+    // Both reference offsets are cell-aligned: only the first grid cell has
+    // a non-zero overlap (the full pix_num); the other three have zero area.
+    if (grid_pos_row_base >= 0 &&
+        grid_pos_row_base < ref_tpl_frame->mi_rows * MI_SIZE &&
+        grid_pos_col_base >= 0 &&
+        grid_pos_col_base < ref_tpl_frame->mi_cols * MI_SIZE) {
+      const int ref_mi_row = round_floor(grid_pos_row_base, bh) * mi_height;
+      const int ref_mi_col = round_floor(grid_pos_col_base, bw) * mi_width;
+      const int step = 1 << block_mis_log2;
+      const int overlap_area = bw * bh;
+      for (int idy = 0; idy < mi_height; idy += step) {
+        for (int idx = 0; idx < mi_width; idx += step) {
+          TplDepStats *des_stats = &ref_stats_ptr[av2_tpl_ptr_pos(
+              ref_mi_row + idy, ref_mi_col + idx, ref_tpl_frame->stride,
+              block_mis_log2)];
+          des_stats->mc_dep_dist +=
+              ((cur_dep_dist + mc_dep_dist) * overlap_area) / pix_num;
+          des_stats->mc_dep_rate +=
+              ((delta_rate + mc_dep_rate) * overlap_area) / pix_num;
+        }
+      }
+    }
+    return;
+  }
+
   for (block = 0; block < 4; ++block) {
     int grid_pos_row = grid_pos_row_base + bh * (block >> 1);
     int grid_pos_col = grid_pos_col_base + bw * (block & 0x01);

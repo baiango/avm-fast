@@ -104,6 +104,173 @@ static inline int16x8_t gdf_lookup_s16(const int16_t *tab, uint8x16_t idx) {
   return vreinterpretq_s16_u8(vqtbl2q_u8(tbl, idx));
 }
 
+#define GDF_LAP_MAX_BLKS 64
+#define GDF_LAP_MAX_CENTERS (2 * GDF_LAP_MAX_BLKS + 2)
+
+// Computes one row of the four absolute second-derivative terms for the
+// center columns C = 0 .. ncent - 1 of a GDF unit.  rec points at the padded
+// input halo (one row and one column before the unit), so center row R and
+// column C address rec[R * stride + C].  Values are widened to int32 so the
+// result matches the int-promoted C reference for every int16 input.
+static void gdf_lap_term_row(const int16_t *rec, const int stride,
+                             const int R, const int ncent, int32_t *ver,
+                             int32_t *hor, int32_t *dia0, int32_t *dia1) {
+  const int16_t *mid = rec + (ptrdiff_t)R * stride;
+  const int16_t *up = mid - stride;
+  const int16_t *dn = mid + stride;
+  int C = 0;
+  for (; C + 4 <= ncent; C += 4) {
+    const int32x4_t m = vmovl_s16(vld1_s16(mid + C));
+    const int32x4_t u = vmovl_s16(vld1_s16(up + C));
+    const int32x4_t d = vmovl_s16(vld1_s16(dn + C));
+    const int32x4_t ml = vmovl_s16(vld1_s16(mid + C - 1));
+    const int32x4_t mr = vmovl_s16(vld1_s16(mid + C + 1));
+    const int32x4_t ul = vmovl_s16(vld1_s16(up + C - 1));
+    const int32x4_t ur = vmovl_s16(vld1_s16(up + C + 1));
+    const int32x4_t dl = vmovl_s16(vld1_s16(dn + C - 1));
+    const int32x4_t dr = vmovl_s16(vld1_s16(dn + C + 1));
+    const int32x4_t two = vaddq_s32(m, m);
+    vst1q_s32(ver + C, vabsq_s32(vsubq_s32(vsubq_s32(two, u), d)));
+    vst1q_s32(hor + C, vabsq_s32(vsubq_s32(vsubq_s32(two, ml), mr)));
+    vst1q_s32(dia0 + C, vabsq_s32(vsubq_s32(vsubq_s32(two, ul), dr)));
+    vst1q_s32(dia1 + C, vabsq_s32(vsubq_s32(vsubq_s32(two, ur), dl)));
+  }
+  for (; C < ncent; ++C) {
+    const int32_t m = mid[C];
+    const int32_t two = m + m;
+    int32_t t = two - up[C] - dn[C];
+    ver[C] = t < 0 ? -t : t;
+    t = two - mid[C - 1] - mid[C + 1];
+    hor[C] = t < 0 ? -t : t;
+    t = two - up[C - 1] - dn[C + 1];
+    dia0[C] = t < 0 ? -t : t;
+    t = two - up[C + 1] - dn[C - 1];
+    dia1[C] = t < 0 ? -t : t;
+  }
+}
+
+static void gdf_lap_pair_sums(const int32_t *t, const int nblks,
+                              int32_t *ps) {
+  int i = 0;
+  for (; i + 4 <= nblks + 1; i += 4) {
+    const int32x4x2_t v = vld2q_s32(t + 2 * i);
+    vst1q_s32(ps + i, vaddq_s32(v.val[0], v.val[1]));
+  }
+  for (; i <= nblks; ++i) ps[i] = t[2 * i] + t[2 * i + 1];
+}
+
+/*!\brief NEON implementation of gdf_set_lap_and_cls_unit.
+ *
+ * Computes the 4x4-window directional gradients for each 2x2 block and the
+ * per-block class labels.  Falls back to C for odd or oversized units.
+ */
+void gdf_set_lap_and_cls_unit_neon(
+    const int i_min, const int i_max, const int j_min, const int j_max,
+    const uint16_t *rec_pnt, const int rec_stride, const int bit_depth,
+    uint16_t *const *gdf_lap_y, const int gdf_lap_y_stride, uint32_t *gdf_cls_y,
+    const int gdf_cls_y_stride) {
+  const int blk_height = i_max - i_min;
+  const int blk_width = j_max - j_min;
+  if (blk_height <= 0 || blk_width <= 0 || (blk_height & 1) ||
+      (blk_width & 1) || blk_width > 2 * GDF_LAP_MAX_BLKS) {
+    gdf_set_lap_and_cls_unit_c(
+        i_min, i_max, j_min, j_max, rec_pnt, rec_stride, bit_depth, gdf_lap_y,
+        gdf_lap_y_stride, gdf_cls_y, gdf_cls_y_stride);
+    return;
+  }
+
+  const int nblks = blk_width >> 1;
+  const int nrows = blk_height >> 1;
+  const int ncent = blk_width + 2;
+  const int clip_mask =
+      (1 << (16 - (GDF_TEST_INP_PREC -
+                   AVMMIN(GDF_TEST_INP_PREC, bit_depth)))) -
+      1;
+  const int16_t *rec = (const int16_t *)rec_pnt;
+
+  // term[slot][dir][C] keeps the most recent four center rows, one slot per
+  // row modulo 4.  Row r of output uses center rows 2r .. 2r+3.
+  int32_t term[4][4][GDF_LAP_MAX_CENTERS];
+  int32_t pair_sum[4][4][GDF_LAP_MAX_BLKS + 4];
+  int32_t grad[4][GDF_LAP_MAX_BLKS + 4];
+
+  for (int R = 0; R < 4; ++R) {
+    const int slot = R & 3;
+    gdf_lap_term_row(rec, rec_stride, R, ncent, term[slot][0], term[slot][1],
+                     term[slot][2], term[slot][3]);
+  }
+
+  const int32x4_t clip_mask_v = vdupq_n_s32(clip_mask);
+  for (int r = 0; r < nrows; ++r) {
+    if (r > 0) {
+      for (int add = 0; add < 2; ++add) {
+        const int R = 2 * r + 2 + add;
+        const int slot = R & 3;
+        gdf_lap_term_row(rec, rec_stride, R, ncent, term[slot][0],
+                         term[slot][1], term[slot][2], term[slot][3]);
+      }
+    }
+
+    int slot_k[4];
+    for (int k = 0; k < 4; ++k) {
+      slot_k[k] = (2 * r + k) & 3;
+      for (int d = 0; d < 4; ++d) {
+        gdf_lap_pair_sums(term[slot_k[k]][d], nblks, pair_sum[k][d]);
+      }
+    }
+
+    uint16_t *lap_row[4];
+    for (int d = 0; d < 4; ++d) {
+      lap_row[d] = gdf_lap_y[d] + (ptrdiff_t)r * gdf_lap_y_stride;
+      int b = 0;
+      for (; b + 4 <= nblks; b += 4) {
+        int32x4_t g = vdupq_n_s32(0);
+        for (int k = 0; k < 4; ++k) {
+          const int32x4_t p0 = vld1q_s32(pair_sum[k][d] + b);
+          const int32x4_t p1 = vld1q_s32(pair_sum[k][d] + b + 1);
+          g = vaddq_s32(g, vaddq_s32(p0, p1));
+        }
+        g = vandq_s32(g, clip_mask_v);
+        vst1q_s32(grad[d] + b, g);
+        const uint16x4_t g16 = vmovn_u32(vreinterpretq_u32_s32(g));
+        const uint16x8_t packed = vcombine_u16(vzip1_u16(g16, g16),
+                                                vzip2_u16(g16, g16));
+        vst1q_u16(lap_row[d] + 2 * b, packed);
+      }
+      for (; b < nblks; ++b) {
+        int32_t g = 0;
+        for (int k = 0; k < 4; ++k) {
+          g += pair_sum[k][d][b] + pair_sum[k][d][b + 1];
+        }
+        g &= clip_mask;
+        grad[d][b] = g;
+        lap_row[d][2 * b] = (uint16_t)g;
+        lap_row[d][2 * b + 1] = (uint16_t)g;
+      }
+    }
+
+    uint32_t *cls_row = gdf_cls_y + (ptrdiff_t)r * gdf_cls_y_stride;
+    int b = 0;
+    for (; b + 4 <= nblks; b += 4) {
+      const int32x4_t ver = vld1q_s32(grad[GDF_VER] + b);
+      const int32x4_t hor = vld1q_s32(grad[GDF_HOR] + b);
+      const int32x4_t d0 = vld1q_s32(grad[GDF_DIAG0] + b);
+      const int32x4_t d1 = vld1q_s32(grad[GDF_DIAG1] + b);
+      // (ver > hor ? 0 : 1) | (d0 > d1 ? 0 : 2)
+      const uint32x4_t m0 = vcgtq_s32(ver, hor);
+      const uint32x4_t m1 = vcgtq_s32(d0, d1);
+      const uint32x4_t cls =
+          vaddq_u32(vandq_u32(vmvnq_u32(m0), vdupq_n_u32(1)),
+                    vandq_u32(vmvnq_u32(m1), vdupq_n_u32(2)));
+      vst1q_u32(cls_row + b, cls);
+    }
+    for (; b < nblks; ++b) {
+      cls_row[b] = (grad[GDF_VER][b] > grad[GDF_HOR][b] ? 0 : 1) |
+                   (grad[GDF_DIAG0][b] > grad[GDF_DIAG1][b] ? 0 : 2);
+    }
+  }
+}
+
 /*!\brief NEON implementation of gdf_inference_unit.
  *
  * Processes the block in groups of 8 pixels horizontally.  For widths that are

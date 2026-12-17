@@ -1079,6 +1079,14 @@ static void loop_filter_rows(YV12_BUFFER_CONFIG *frame_buffer, AV2_COMMON *cm,
   }
 }
 
+void av2_loop_filter_frame_rows(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
+                                MACROBLOCKD *xd, int start_mi_row,
+                                int end_mi_row, int plane_start,
+                                int plane_end) {
+  loop_filter_rows(frame, cm, xd, start_mi_row, end_mi_row, plane_start,
+                   plane_end);
+}
+
 void av2_loop_filter_frame(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
                            MACROBLOCKD *xd, int plane_start, int plane_end,
                            int partial_frame) {

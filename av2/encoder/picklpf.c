@@ -65,6 +65,75 @@ get_sse_plane_active_region(AV2_COMMON *const cm, const YV12_BUFFER_CONFIG *a,
   return err;
 }
 
+static uint64_t sse_row(const uint16_t *s, const uint16_t *d, int width) {
+  uint64_t row_sse = 0;
+  int x = 0;
+#if defined(__aarch64__)
+  // Score 32 samples per iteration into two 32-bit widening square
+  // accumulators. Each input is at most 12 bits, so the signed 16-bit
+  // difference is exact and 4 squares per lane stay below 2^31 when a
+  // block is reduced at most every 256 samples.
+  while (x + 16 <= width) {
+    const int x_end = AVMMIN(width, x + 256);
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    while (x + 32 <= x_end) {
+      int16x8_t ds0 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(s + x)),
+          vreinterpretq_s16_u16(vld1q_u16(d + x)));
+      int16x8_t ds1 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(s + x + 8)),
+          vreinterpretq_s16_u16(vld1q_u16(d + x + 8)));
+      int16x8_t ds2 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(s + x + 16)),
+          vreinterpretq_s16_u16(vld1q_u16(d + x + 16)));
+      int16x8_t ds3 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(s + x + 24)),
+          vreinterpretq_s16_u16(vld1q_u16(d + x + 24)));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds2), vget_low_s16(ds2));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds2), vget_high_s16(ds2));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds3), vget_low_s16(ds3));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds3), vget_high_s16(ds3));
+      x += 32;
+    }
+    if (x + 16 <= x_end) {
+      int16x8_t ds0 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(s + x)),
+          vreinterpretq_s16_u16(vld1q_u16(d + x)));
+      int16x8_t ds1 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(s + x + 8)),
+          vreinterpretq_s16_u16(vld1q_u16(d + x + 8)));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
+      x += 16;
+    }
+    row_sse += (uint64_t)(vaddvq_s32(acc0) + vaddvq_s32(acc1));
+  }
+#endif
+  for (; x < width; x++) {
+    const int diff = (int)s[x] - (int)d[x];
+    row_sse += (uint64_t)(diff * diff);
+  }
+  return row_sse;
+}
+
+static int64_t sse_plane_rows(const uint16_t *src, int src_stride,
+                              const uint16_t *dst, int dst_stride, int width,
+                              int y0, int y1) {
+  int64_t total = 0;
+  for (int y = y0; y < y1; y++) {
+    total += (int64_t)sse_row(src + y * src_stride, dst + y * dst_stride,
+                              width);
+  }
+  return total;
+}
+
 static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
                                      int crop_w, int crop_h, uint16_t *dst,
                                      int dst_stride, const uint16_t *backup,
@@ -73,68 +142,85 @@ static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
   int64_t total_sse = 0;
   for (int y = 0; y < copy_h; y++) {
     if (y < crop_h) {
-      const uint16_t *s = src + y * src_stride;
-      const uint16_t *d = dst + y * dst_stride;
-      uint64_t row_sse = 0;
-      int x = 0;
-#if defined(__aarch64__)
-      // Score 32 samples per iteration into two 32-bit widening square
-      // accumulators. Each input is at most 12 bits, so the signed 16-bit
-      // difference is exact and 4 squares per lane stay below 2^31 when a
-      // block is reduced at most every 256 samples.
-      while (x + 16 <= crop_w) {
-        const int x_end = AVMMIN(crop_w, x + 256);
-        int32x4_t acc0 = vdupq_n_s32(0);
-        int32x4_t acc1 = vdupq_n_s32(0);
-        while (x + 32 <= x_end) {
-          int16x8_t ds0 = vsubq_s16(
-              vreinterpretq_s16_u16(vld1q_u16(s + x)),
-              vreinterpretq_s16_u16(vld1q_u16(d + x)));
-          int16x8_t ds1 = vsubq_s16(
-              vreinterpretq_s16_u16(vld1q_u16(s + x + 8)),
-              vreinterpretq_s16_u16(vld1q_u16(d + x + 8)));
-          int16x8_t ds2 = vsubq_s16(
-              vreinterpretq_s16_u16(vld1q_u16(s + x + 16)),
-              vreinterpretq_s16_u16(vld1q_u16(d + x + 16)));
-          int16x8_t ds3 = vsubq_s16(
-              vreinterpretq_s16_u16(vld1q_u16(s + x + 24)),
-              vreinterpretq_s16_u16(vld1q_u16(d + x + 24)));
-          acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
-          acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
-          acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
-          acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
-          acc0 = vmlal_s16(acc0, vget_low_s16(ds2), vget_low_s16(ds2));
-          acc1 = vmlal_s16(acc1, vget_high_s16(ds2), vget_high_s16(ds2));
-          acc0 = vmlal_s16(acc0, vget_low_s16(ds3), vget_low_s16(ds3));
-          acc1 = vmlal_s16(acc1, vget_high_s16(ds3), vget_high_s16(ds3));
-          x += 32;
-        }
-        if (x + 16 <= x_end) {
-          int16x8_t ds0 = vsubq_s16(
-              vreinterpretq_s16_u16(vld1q_u16(s + x)),
-              vreinterpretq_s16_u16(vld1q_u16(d + x)));
-          int16x8_t ds1 = vsubq_s16(
-              vreinterpretq_s16_u16(vld1q_u16(s + x + 8)),
-              vreinterpretq_s16_u16(vld1q_u16(d + x + 8)));
-          acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
-          acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
-          acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
-          acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
-          x += 16;
-        }
-        row_sse += (uint64_t)(vaddvq_s32(acc0) + vaddvq_s32(acc1));
-      }
-#endif
-      for (; x < crop_w; x++) {
-        const int diff = (int)s[x] - (int)d[x];
-        row_sse += (uint64_t)(diff * diff);
-      }
-      total_sse += (int64_t)row_sse;
+      total_sse +=
+          (int64_t)sse_row(src + y * src_stride, dst + y * dst_stride, crop_w);
     }
     memcpy(dst + y * dst_stride, backup + y * backup_stride,
            copy_w * sizeof(*dst));
   }
   return total_sse;
+}
+
+typedef struct {
+  const uint16_t *src;
+  int src_stride;
+  uint16_t *dst;
+  int dst_stride;
+  const uint16_t *backup;
+  int backup_stride;
+  int crop_w;
+  int crop_h;
+  int copy_w;
+  int copy_h;
+  int scale_vert;
+} DeblockPlaneView;
+
+static void get_deblock_plane_view(const YV12_BUFFER_CONFIG *sd,
+                                   YV12_BUFFER_CONFIG *buf,
+                                   const YV12_BUFFER_CONFIG *backup, int plane,
+                                   DeblockPlaneView *v) {
+  memset(v, 0, sizeof(*v));
+  switch (plane) {
+    case AVM_PLANE_Y:
+      v->src = sd->y_buffer;
+      v->src_stride = sd->y_stride;
+      v->dst = buf->y_buffer;
+      v->dst_stride = buf->y_stride;
+      v->backup = backup->y_buffer;
+      v->backup_stride = backup->y_stride;
+      v->crop_w = sd->y_crop_width;
+      v->crop_h = sd->y_crop_height;
+      v->copy_w = backup->y_width;
+      v->copy_h = backup->y_height;
+      v->scale_vert = 0;
+      break;
+    case AVM_PLANE_U:
+      v->src = sd->u_buffer;
+      v->src_stride = sd->uv_stride;
+      v->dst = buf->u_buffer;
+      v->dst_stride = buf->uv_stride;
+      v->backup = backup->u_buffer;
+      v->backup_stride = backup->uv_stride;
+      v->crop_w = sd->uv_crop_width;
+      v->crop_h = sd->uv_crop_height;
+      v->copy_w = backup->uv_width;
+      v->copy_h = backup->uv_height;
+      v->scale_vert = 1;
+      break;
+    case AVM_PLANE_V:
+      v->src = sd->v_buffer;
+      v->src_stride = sd->uv_stride;
+      v->dst = buf->v_buffer;
+      v->dst_stride = buf->uv_stride;
+      v->backup = backup->v_buffer;
+      v->backup_stride = backup->uv_stride;
+      v->crop_w = sd->uv_crop_width;
+      v->crop_h = sd->uv_crop_height;
+      v->copy_w = backup->uv_width;
+      v->copy_h = backup->uv_height;
+      v->scale_vert = 1;
+      break;
+    default: assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V); break;
+  }
+}
+
+static void restore_plane_rows(uint16_t *dst, int dst_stride,
+                               const uint16_t *backup, int backup_stride,
+                               int copy_w, int copy_h) {
+  for (int y = 0; y < copy_h; y++) {
+    memcpy(dst + y * dst_stride, backup + y * backup_stride,
+           copy_w * sizeof(*dst));
+  }
 }
 
 // Compute SSE over the active plane and restore the unfiltered pixels from
@@ -242,12 +328,14 @@ static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
 static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                                 AV2_COMP *const cpi, int q_offset,
                                 int side_offset, int partial_frame, int plane,
-                                int dir, DeblockTrialCache *cache) {
+                                int dir, DeblockTrialCache *cache,
+                                int64_t abort_bound, int *aborted) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   int num_workers = mt_info->num_workers;
   AV2_COMMON *const cm = &cpi->common;
   int64_t filt_err;
 
+  if (aborted != NULL) *aborted = 0;
   set_filter_level_params(cm, plane, dir, q_offset, side_offset);
 
   DeblockTrialKey key;
@@ -261,21 +349,82 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     }
   }
 
-  if (num_workers > 1)
+  if (num_workers <= 1 && !cm->bru.enabled && abort_bound >= 0) {
+    DeblockPlaneView v;
+    get_deblock_plane_view(sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane,
+                           &v);
+    const int mi_rows = cm->mi_params.mi_rows;
+    int start_mi_row = 0;
+    int mi_rows_to_filter = mi_rows;
+    if (partial_frame && mi_rows > 8) {
+      start_mi_row = (mi_rows >> 1) & ~7;
+      mi_rows_to_filter = AVMMAX(mi_rows / 8, 8);
+    }
+    const int end_mi_row = start_mi_row + mi_rows_to_filter;
+    const int mib_size = cm->mib_size;
+    av2_loop_filter_frame_init(cm, plane, plane + 1);
+    int scored_y = (start_mi_row * MI_SIZE) >> v.scale_vert;
+    if (scored_y > v.crop_h) scored_y = v.crop_h;
+    int64_t partial_sse = 0;
+    for (int mi_row = start_mi_row; mi_row < end_mi_row;
+         mi_row += mib_size) {
+      const int stop_mi_row = AVMMIN(mi_row + mib_size, end_mi_row);
+      av2_loop_filter_frame_rows(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd,
+                                 mi_row, stop_mi_row, plane, plane + 1);
+      int end_y = (stop_mi_row * MI_SIZE) >> v.scale_vert;
+      // Horizontal filters in the next SB row can reach upwards by at most
+      // 9 luma samples; keep a conservative 16-row unfinalised margin.
+      int final_y = end_y - 16;
+      if (final_y > v.crop_h) final_y = v.crop_h;
+      if (final_y > scored_y) {
+        partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
+                                      v.crop_w, scored_y, final_y);
+        scored_y = final_y;
+      }
+      // Remaining rows can only add nonnegative squared error.
+      if (partial_sse >= abort_bound) {
+        const int restore_h = AVMMIN(v.copy_h, end_y + 16);
+        restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
+                           v.copy_w, restore_h);
+        if (aborted != NULL) *aborted = 1;
+        return abort_bound;
+      }
+    }
+    const int start_y = (start_mi_row * MI_SIZE) >> v.scale_vert;
+    if (start_y > 0) {
+      const int head = AVMMIN(start_y, v.crop_h);
+      partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
+                                    v.crop_w, 0, head);
+    }
+    if (scored_y < v.crop_h) {
+      partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
+                                    v.crop_w, scored_y, v.crop_h);
+    }
+    restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
+                       v.copy_w, v.copy_h);
+    filt_err = partial_sse;
+  } else if (num_workers > 1) {
     av2_loop_filter_frame_mt(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd, plane,
                              plane + 1, partial_frame, mt_info->workers,
                              num_workers, &mt_info->lf_row_sync);
-  else
+    if (!cm->bru.enabled) {
+      filt_err = get_sse_and_restore_plane_active(
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+    } else {
+      filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
+      yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
+    }
+  } else {
     av2_loop_filter_frame(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd, plane,
                           plane + 1, partial_frame);
-
-  if (!cm->bru.enabled) {
-    filt_err = get_sse_and_restore_plane_active(
-        sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
-  } else {
-    filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
-    // Re-instate the unfiltered frame
-    yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
+    if (!cm->bru.enabled) {
+      filt_err = get_sse_and_restore_plane_active(
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+    } else {
+      filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
+      // Re-instate the unfiltered frame
+      yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
+    }
   }
 
   if (cache != NULL && cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
@@ -335,7 +484,8 @@ static int search_filter_offsets(
   memset(ss_err, 0xFF, sizeof(ss_err));  // Set each entry to -1
 
   start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
-                                          partial_frame, plane, dir, cache);
+                                          partial_frame, plane, dir, cache, -1,
+                                          NULL);
   ss_err[offset_mid + ZERO_DF_OFFSET] = best_err;
   offset_best = offset_mid;
 
@@ -351,8 +501,11 @@ static int search_filter_offsets(
     if (filt_direction <= 0 && offset_low != offset_mid) {
       // Get Low filter error score
       if (ss_err[offset_low + ZERO_DF_OFFSET] < 0) {
+        int64_t bound = best_err + bias;
+        if (bound < 0) bound = -1;
         ss_err[offset_low + ZERO_DF_OFFSET] = try_filter_frame(
-            sd, cpi, offset_low, offset_low, partial_frame, plane, dir, cache);
+            sd, cpi, offset_low, offset_low, partial_frame, plane, dir, cache,
+            bound, NULL);
       }
       // If value is close to the best so far then bias towards a lower loop
       // filter value.
@@ -368,8 +521,11 @@ static int search_filter_offsets(
     // Now look at filt_high
     if (filt_direction >= 0 && offset_high != offset_mid) {
       if (ss_err[offset_high + ZERO_DF_OFFSET] < 0) {
+        int64_t bound = best_err - bias;
+        if (bound < 0) bound = -1;
         ss_err[offset_high + ZERO_DF_OFFSET] = try_filter_frame(
-            sd, cpi, offset_high, offset_high, partial_frame, plane, dir, cache);
+            sd, cpi, offset_high, offset_high, partial_frame, plane, dir, cache,
+            bound, NULL);
       }
       // If value is significantly better than previous best, bias added against
       // raising filter value

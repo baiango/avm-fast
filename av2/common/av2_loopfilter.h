@@ -90,6 +90,11 @@ void av2_loop_filter_frame_init(struct AV2Common *cm, int plane_start,
 void av2_loop_filter_frame(YV12_BUFFER_CONFIG *frame, struct AV2Common *cm,
                            struct macroblockd *xd, int plane_start,
                            int plane_end, int partial_frame);
+/* Apply the already-initialised loop filter to a range of SB rows. */
+void av2_loop_filter_frame_rows(YV12_BUFFER_CONFIG *frame, struct AV2Common *cm,
+                                struct macroblockd *xd, int start_mi_row,
+                                int end_mi_row, int plane_start,
+                                int plane_end);
 void loop_filter_tip_plane(struct AV2Common *cm, const int plane, uint16_t *dst,
                            const int dst_stride, const int plane_w,
                            const int plane_h);

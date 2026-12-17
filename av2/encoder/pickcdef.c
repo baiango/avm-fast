@@ -956,6 +956,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   }
 
   /* Search for different number of signalling bits. */
+  int *sim_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*sim_gi));
+  int *win_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*win_gi));
+  int replay_ok = 0;
   int best_nb_strength = 0;
   uint64_t best_rd = UINT64_MAX;
   CdefInfo *const cdef_info = &cm->cdef_info;
@@ -1056,6 +1059,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         }
         rate_cost += best_sb_rate_cost;
         tot_mse += best_mse;
+        if (nb_strengths == 2) sim_gi[count_idx] = best_gi;
         if (nb_strengths >= 2) {
           update_cdf(cdef_strength_index0_cdf[strength_index0_ctx],
                      best_gi == 0, 2);
@@ -1093,6 +1097,11 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       best_cdef_on = is_cdef_on;
       best_rd = rd;
       best_nb_strength = nb_strengths;
+      // The count-2 simulation starts from the same CDF seed and raster-order
+      // contexts as this final minimisation (count 1 updates no CDF), so its
+      // per-block winners can be replayed.
+      replay_ok = (nb_strengths == 2);
+      if (replay_ok) memcpy(win_gi, sim_gi, sb_count * sizeof(*win_gi));
       memcpy(cdef_info->cdef_strengths, best_lev0,
              nb_strengths * sizeof(best_lev0[0]));
       if (num_planes > 1) {
@@ -1128,7 +1137,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     int best_gi = 0;
     int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
     int cost_from_cdf[CDEF_STRENGTHS_NUM - 1][CDEF_STRENGTHS_NUM];
-    if (best_nb_strength >= 2) {
+    if (best_nb_strength >= 2 && !replay_ok) {
       for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
         av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
                                  cdef_strength_index0_cdf[ctx], 2, NULL);
@@ -1140,25 +1149,33 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       }
     }
     const int strength_index0_ctx = get_cdef_context(cm, sb_index[i]);
-    for (int gi = 0; gi < best_nb_strength; gi++) {
-      uint64_t curr = mse[0][i][cdef_info->cdef_strengths[gi]];
-      if (num_planes > 1) curr += mse[1][i][cdef_info->cdef_uv_strengths[gi]];
-      int sb_rate_cost = 0;
-      if (best_nb_strength >= 2) {
-        if (gi == 0) {
-          sb_rate_cost = strength_index0_cost_from_cdf[strength_index0_ctx][1];
-        } else if (gi == 1 && best_nb_strength == 2) {
-          sb_rate_cost = strength_index0_cost_from_cdf[strength_index0_ctx][0];
-        } else {
-          sb_rate_cost = strength_index0_cost_from_cdf[strength_index0_ctx][0] +
-                         cost_from_cdf[best_nb_strength - 3][gi - 1];
-        }
-      }
+    if (best_nb_strength >= 2) {
+      if (replay_ok) {
+        best_gi = win_gi[i];
+      } else {
+        for (int gi = 0; gi < best_nb_strength; gi++) {
+          uint64_t curr = mse[0][i][cdef_info->cdef_strengths[gi]];
+          if (num_planes > 1)
+            curr += mse[1][i][cdef_info->cdef_uv_strengths[gi]];
+          int sb_rate_cost = 0;
+          if (gi == 0) {
+            sb_rate_cost =
+                strength_index0_cost_from_cdf[strength_index0_ctx][1];
+          } else if (gi == 1 && best_nb_strength == 2) {
+            sb_rate_cost =
+                strength_index0_cost_from_cdf[strength_index0_ctx][0];
+          } else {
+            sb_rate_cost =
+                strength_index0_cost_from_cdf[strength_index0_ctx][0] +
+                cost_from_cdf[best_nb_strength - 3][gi - 1];
+          }
 
-      curr = RDCOST(rdmult, sb_rate_cost, curr * 16);
-      if (curr < best_mse) {
-        best_gi = gi;
-        best_mse = curr;
+          curr = RDCOST(rdmult, sb_rate_cost, curr * 16);
+          if (curr < best_mse) {
+            best_gi = gi;
+            best_mse = curr;
+          }
+        }
       }
     }
     if (best_nb_strength >= 2) {
@@ -1214,5 +1231,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
 
   avm_free(mse[0]);
   avm_free(mse[1]);
+  avm_free(sim_gi);
+  avm_free(win_gi);
   avm_free(sb_index);
 }

@@ -97,6 +97,9 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
   int downsample_level = cpi->sf.gm_sf.downsample_level;
   int num_refinements = cpi->sf.gm_sf.num_refinement_steps;
   bool mem_alloc_failed = false;
+  GmActiveBlock *active_blocks = (GmActiveBlock *)avm_malloc(
+      sizeof(*active_blocks) * segment_map_w * segment_map_h);
+  int num_active_blocks = 0;
 
   // Select the best model based on fractional error reduction.
   // By initializing this to erroradv_tr, the same logic which is used to
@@ -142,13 +145,14 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
       if (tmp_wm_params.wmtype <= TRANSLATION) continue;
 
       av2_compute_feature_segmentation_map(
-          segment_map, segment_map_w, segment_map_h, motion_models[i].inliers,
-          motion_models[i].num_inliers);
+          segment_map, segment_map_w, segment_map_h, src_width, src_height,
+          motion_models[i].inliers, motion_models[i].num_inliers,
+          active_blocks, &num_active_blocks);
 
       int64_t ref_frame_error = av2_segmented_frame_error(
           bit_depth, ref_buf[frame]->y_buffer, ref_buf[frame]->y_stride,
           cpi->source->y_buffer, src_stride, src_width, src_height, segment_map,
-          segment_map_w);
+          segment_map_w, active_blocks, num_active_blocks);
 
       if (ref_frame_error == 0) continue;
 
@@ -158,6 +162,7 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
           ref_buf[frame]->y_crop_height, ref_buf[frame]->y_stride,
           cpi->source->y_buffer, src_width, src_height, src_stride,
           num_refinements, ref_frame_error, segment_map, segment_map_w,
+          active_blocks, num_active_blocks,
           get_ref_scale_factors_const(cm, frame));
 
       // av2_refine_integerized_param() can return a simpler model type than
@@ -177,6 +182,7 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
     }
   }
   gm_info->erroradvantage[frame] = best_erroradv;
+  avm_free(active_blocks);
   avm_clear_system_state();
 }
 

@@ -101,10 +101,20 @@ static const double erroradv_early_tr = 0.70;
 
 int av2_is_enough_erroradvantage(double best_erroradvantage, int params_cost);
 
+// Packed active WARP_ERROR_BLOCK segment with clipped extents.
+typedef struct {
+  uint16_t x;
+  uint16_t y;
+  uint8_t w;
+  uint8_t h;
+} GmActiveBlock;
+
 int64_t av2_segmented_frame_error(int bd, const uint16_t *ref, int ref_stride,
                                   uint16_t *dst, int dst_stride, int p_width,
                                   int p_height, uint8_t *segment_map,
-                                  int segment_map_stride);
+                                  int segment_map_stride,
+                                  const GmActiveBlock *active_blocks,
+                                  int num_active_blocks);
 
 // Returns the error between the result of applying motion 'wm' to the frame
 // described by 'ref' and the frame described by 'dst'.
@@ -113,7 +123,9 @@ int64_t av2_warp_error(WarpedMotionParams *wm, int bd, const uint16_t *ref,
                        uint16_t *dst, int dst_stride, int p_col, int p_row,
                        int p_width, int p_height, int subsampling_x,
                        int subsampling_y, int64_t best_error,
-                       uint8_t *segment_map, int segment_map_stride);
+                       uint8_t *segment_map, int segment_map_stride,
+                       const GmActiveBlock *active_blocks,
+                       int num_active_blocks);
 
 // Returns the av2_warp_error between "dst" and the result of applying the
 // motion params that result from fine-tuning "wm" to "ref". Note that "wm" is
@@ -123,11 +135,15 @@ int64_t av2_refine_integerized_param(
     int r_width, int r_height, int r_stride, uint16_t *dst, int d_width,
     int d_height, int d_stride, int n_refinements, int64_t ref_frame_error,
     uint8_t *segment_map, int segment_map_stride,
+    const GmActiveBlock *active_blocks, int num_active_blocks,
     const struct scale_factors *sf);
 
 void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
-                                          int height, int *inliers,
-                                          int num_inliers);
+                                          int height, int frame_width,
+                                          int frame_height, int *inliers,
+                                          int num_inliers,
+                                          GmActiveBlock *active_blocks,
+                                          int *num_active_blocks);
 
 #ifdef __cplusplus
 }  // extern "C"

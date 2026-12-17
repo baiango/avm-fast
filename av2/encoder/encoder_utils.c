@@ -10,6 +10,12 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include <stdint.h>
+#include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "avm_ports/system_state.h"
 
 #include "av2/encoder/bitstream.h"
@@ -1138,6 +1144,37 @@ void av2_finalize_encoded_frame(AV2_COMP *const cpi) {
   fix_interp_filter(&cm->features.interp_filter, cpi->td.counts);
 }
 
+static int collocated_block_matches(const uint16_t *cur, const uint16_t *ref,
+                                    int block_size, int cur_stride,
+                                    int ref_stride) {
+  for (int y = 0; y < block_size; ++y) {
+    uint64_t mismatch = 0;
+#if defined(__aarch64__)
+    if (block_size == 8) {
+      const uint16x8_t diff = veorq_u16(vld1q_u16(cur), vld1q_u16(ref));
+      mismatch = vgetq_lane_u64(vreinterpretq_u64_u16(diff), 0) |
+                 vgetq_lane_u64(vreinterpretq_u64_u16(diff), 1);
+    } else
+#endif
+    {
+      int x = 0;
+      for (; x + 4 <= block_size; x += 4) {
+        uint64_t a, b;
+        memcpy(&a, cur + x, sizeof(a));
+        memcpy(&b, ref + x, sizeof(b));
+        mismatch |= a ^ b;
+      }
+      for (; x < block_size; ++x) {
+        mismatch |= (uint64_t)(cur[x] != ref[x]);
+      }
+    }
+    if (mismatch != 0) return 0;
+    cur += cur_stride;
+    ref += ref_stride;
+  }
+  return 1;
+}
+
 int av2_is_integer_mv(const YV12_BUFFER_CONFIG *cur_picture,
                       const YV12_BUFFER_CONFIG *last_picture,
                       ForceIntegerMVInfo *const force_intpel_info) {
@@ -1159,7 +1196,6 @@ int av2_is_integer_mv(const YV12_BUFFER_CONFIG *cur_picture,
     for (int j = 0; j + block_size <= pic_width; j += block_size) {
       const int x_pos = j;
       const int y_pos = i;
-      int match = 1;
       T++;
 
       // check whether collocated block match with current
@@ -1170,17 +1206,8 @@ int av2_is_integer_mv(const YV12_BUFFER_CONFIG *cur_picture,
       p_cur += (y_pos * stride_cur + x_pos);
       p_ref += (y_pos * stride_ref + x_pos);
 
-      for (int tmpY = 0; tmpY < block_size && match; tmpY++) {
-        for (int tmpX = 0; tmpX < block_size && match; tmpX++) {
-          if (p_cur[tmpX] != p_ref[tmpX]) {
-            match = 0;
-          }
-        }
-        p_cur += stride_cur;
-        p_ref += stride_ref;
-      }
-
-      if (match) {
+      if (collocated_block_matches(p_cur, p_ref, block_size, stride_cur,
+                                   stride_ref)) {
         C++;
         continue;
       }

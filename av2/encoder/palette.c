@@ -95,18 +95,15 @@ int av2_index_color_cache(const uint16_t *color_cache, int n_cache,
   int in_cache_flags[PALETTE_MAX_SIZE];
   memset(in_cache_flags, 0, sizeof(in_cache_flags));
   for (int i = 0; i < n_cache; ++i) {
-    int duplicate = 0;
-    for (int j = 0; j < i; j++) {
-      if (color_cache[i] == color_cache[j]) duplicate = 1;
-    }
-    if (duplicate) continue;
     for (int j = 0; j < n_colors; ++j) {
       if (colors[j] == color_cache[i]) {
-        in_cache_flags[j] = 1;
-        cache_color_found[i] = 1;
+        if (!in_cache_flags[j]) {
+          in_cache_flags[j] = 1;
+          cache_color_found[i] = 1;
 #ifndef NDEBUG
-        ++n_in_cache;
+          ++n_in_cache;
 #endif  // NDEBUG
+        }
         break;
       }
     }

@@ -406,6 +406,31 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
       best_intra_cost = intra_cost;
       best_mode = mode;
     }
+    if (mode == DC_PRED && intra_cost < (int64_t)(bw * bh)) {
+      int above_span = 0;
+      int left_span = 0;
+      if (xd->up_available) {
+        int mn = dst_buffer[-dst_buffer_stride];
+        int mx = mn;
+        for (int i = 1; i < bw; ++i) {
+          const int v = dst_buffer[-dst_buffer_stride + i];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        above_span = mx - mn;
+      }
+      if (xd->left_available) {
+        int mn = dst_buffer[-1];
+        int mx = mn;
+        for (int i = 1; i < bh; ++i) {
+          const int v = dst_buffer[i * dst_buffer_stride - 1];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        left_span = mx - mn;
+      }
+      if (above_span <= 2 && left_span <= 2) break;
+    }
   }
 
   // Motion compensated prediction

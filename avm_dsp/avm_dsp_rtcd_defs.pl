@@ -325,7 +325,7 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   }
 
   add_proto qw/uint64_t avm_sum_sse_2d_i16/, "const int16_t *src, int src_stride, int width, int height, int *sum";
-  specialize qw/avm_sum_sse_2d_i16 sse2 avx2/;
+  specialize qw/avm_sum_sse_2d_i16 sse2 avx2 neon/;
 
   foreach (@block_sizes) {
     ($w, $h) = @$_;

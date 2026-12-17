@@ -13,6 +13,9 @@
 #include <limits.h>
 #include <math.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "av2/common/seg_common.h"
 #include "av2/encoder/aq_cyclicrefresh.h"
 #include "av2/encoder/ratectrl.h"
@@ -267,6 +270,45 @@ void av2_cyclic_refresh_set_golden_update(AV2_COMP *const cpi) {
   if (cr->avg_frame_low_motion < 40) rc->baseline_gf_interval = 8;
 }
 
+#if defined(__ARM_NEON)
+// Age negative entries and count zero entries whose last coded Q exceeds the
+// threshold over one row of the cyclic-refresh maps.
+static int cyclic_refresh_update_map_row_neon(int8_t *map,
+                                              const uint16_t *last_coded_q_map,
+                                              int count,
+                                              int qindex_thresh) {
+  const int8x16_t zero = vdupq_n_s8(0);
+  const int8x16_t one = vdupq_n_s8(1);
+  const uint16x8_t thresh = vdupq_n_u16((uint16_t)qindex_thresh);
+  const uint16x8_t one16 = vdupq_n_u16(1);
+  uint16x8_t matches = vdupq_n_u16(0);
+  int x = 0;
+  for (; x + 16 <= count; x += 16) {
+    const int8x16_t m = vld1q_s8(map + x);
+    const uint8x16_t is_zero = vceqq_s8(m, zero);
+    const uint8x16_t is_neg = vcltq_s8(m, zero);
+    const int8x16_t aged = vaddq_s8(m, one);
+    vst1q_s8(map + x, vbslq_s8(is_neg, aged, m));
+    const uint16x8_t z0 = vminq_u16(vmovl_u8(vget_low_u8(is_zero)), one16);
+    const uint16x8_t z1 = vminq_u16(vmovl_u8(vget_high_u8(is_zero)), one16);
+    const uint16x8_t q0 = vld1q_u16(last_coded_q_map + x);
+    const uint16x8_t q1 = vld1q_u16(last_coded_q_map + x + 8);
+    matches = vaddq_u16(matches, vandq_u16(vcgtq_u16(q0, thresh), z0));
+    matches = vaddq_u16(matches, vandq_u16(vcgtq_u16(q1, thresh), z1));
+  }
+  int sum = (int)vaddvq_u16(matches);
+  for (; x < count; ++x) {
+    const int8_t m = map[x];
+    if (m == 0) {
+      if (last_coded_q_map[x] > qindex_thresh) sum++;
+    } else if (m < 0) {
+      map[x] = (int8_t)(m + 1);
+    }
+  }
+  return sum;
+}
+#endif
+
 // Update the segmentation map, and related quantities: cyclic refresh map,
 // refresh sb_index, and target number of blocks to be refreshed.
 // The map is set to either 0/CR_SEGMENT_ID_BASE (no refresh) or to
@@ -317,8 +359,19 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
     xmis = AVMMIN(mi_params->mi_cols - mi_col, cm->mib_size);
     ymis = AVMMIN(mi_params->mi_rows - mi_row, cm->mib_size);
     for (y = 0; y < ymis; y++) {
+      const int row_index = bl_index + y * mi_params->mi_cols;
+#if defined(__ARM_NEON)
+      const int vector_cells = (xmis / 16) * 16;
+      if (vector_cells > 0) {
+        sum_map += cyclic_refresh_update_map_row_neon(
+            cr->map + row_index, cr->last_coded_q_map + row_index,
+            vector_cells, qindex_thresh);
+      }
+      for (x = vector_cells; x < xmis; x++) {
+#else
       for (x = 0; x < xmis; x++) {
-        const int bl_index2 = bl_index + y * mi_params->mi_cols + x;
+#endif
+        const int bl_index2 = row_index + x;
         // If the block is as a candidate for clean up then mark it
         // for possible boost/refresh (segment 1). The segment id may get
         // reset to 0 later if block gets coded anything other than GLOBALMV.

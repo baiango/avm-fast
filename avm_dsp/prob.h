@@ -242,6 +242,20 @@ static INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val, int nsymbs) {
     const int nlive = nsymbs - 1;
     i = 0;
 #if defined(__ARM_NEON)
+    if (nsymbs >= 5 && nsymbs < 9) {
+      const uint16x4_t lane = { 0, 1, 2, 3 };
+      const uint16x4_t top = vdup_n_u16(CDF_PROB_TOP);
+      const int16x4_t vneg_rate = vdup_n_s16((int16_t)-rate);
+      const uint16x4_t vval = vdup_n_u16((uint16_t)val);
+      const uint16x4_t pr = vld1_u16(cdf);
+      const uint16x4_t mask = vclt_u16(lane, vval);
+      const uint16x4_t up = vshl_u16(vsub_u16(top, pr), vneg_rate);
+      const uint16x4_t down = vshl_u16(pr, vneg_rate);
+      const uint16x4_t res =
+          vbsl_u16(mask, vadd_u16(pr, up), vsub_u16(pr, down));
+      vst1_u16(cdf, res);
+      i = 4;
+    }
     if (nsymbs >= 9) {
       const uint16x8_t lane = { 0, 1, 2, 3, 4, 5, 6, 7 };
       const uint16x8_t top = vdupq_n_u16(CDF_PROB_TOP);

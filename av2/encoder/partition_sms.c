@@ -53,16 +53,25 @@ static int sms_bsize_slot(BLOCK_SIZE bsize) {
  * smaller than the TMVP granularity (e.g. 4×4 quadrants of an 8×8 block, where
  * mi_h = mi_w = 1 < step = 2) the loop still executes once, reading the TMVP
  * entry at the top-left corner of the sub-block. */
-static MV get_tmvp_mv_avg(const AV2_COMMON *cm, int mi_row, int mi_col,
-                          int mi_h, int mi_w) {
-  MV avg = { 0, 0 };
-  if (!cm->features.allow_ref_frame_mvs || !cm->tpl_mvs_rows) return avg;
+typedef struct TmvpAccum {
+  int sum_row;
+  int sum_col;
+  int count;
+} TmvpAccum;
+
+/* Accumulate raw TMVP MV sums and the valid sample count over a rectangular
+ * region (mi_row, mi_col, mi_h×mi_w). */
+static void get_tmvp_mv_accum(const AV2_COMMON *cm, int mi_row, int mi_col,
+                              int mi_h, int mi_w, TmvpAccum *acc) {
+  acc->sum_row = 0;
+  acc->sum_col = 0;
+  acc->count = 0;
+  if (!cm->features.allow_ref_frame_mvs || !cm->tpl_mvs_rows) return;
 
   const int tpl_rows = cm->mi_params.mi_rows >> TMVP_SHIFT_BITS;
   const int tpl_cols = cm->mi_params.mi_cols >> TMVP_SHIFT_BITS;
   const int step = 1 << TMVP_SHIFT_BITS;
 
-  int sum_row = 0, sum_col = 0, count = 0;
   for (int r = mi_row; r < mi_row + mi_h; r += step) {
     for (int c = mi_col; c < mi_col + mi_w; c += step) {
       const int tr = r >> TMVP_SHIFT_BITS;
@@ -70,16 +79,27 @@ static MV get_tmvp_mv_avg(const AV2_COMMON *cm, int mi_row, int mi_col,
       if (tr < 0 || tr >= tpl_rows || tc < 0 || tc >= tpl_cols) continue;
       const TPL_MV_REF *tpl = &cm->tpl_mvs_rows[tr][tc];
       if (tpl->mfmv0.as_int == INVALID_MV) continue;
-      sum_row += tpl->mfmv0.as_mv.row;
-      sum_col += tpl->mfmv0.as_mv.col;
-      count++;
+      acc->sum_row += tpl->mfmv0.as_mv.row;
+      acc->sum_col += tpl->mfmv0.as_mv.col;
+      acc->count++;
     }
   }
-  if (count > 0) {
-    avg.row = sum_row / count;
-    avg.col = sum_col / count;
+}
+
+static MV tmvp_mv_from_accum(const TmvpAccum *acc) {
+  MV avg = { 0, 0 };
+  if (acc->count > 0) {
+    avg.row = acc->sum_row / acc->count;
+    avg.col = acc->sum_col / acc->count;
   }
   return avg;
+}
+
+static MV get_tmvp_mv_avg(const AV2_COMMON *cm, int mi_row, int mi_col,
+                          int mi_h, int mi_w) {
+  TmvpAccum acc;
+  get_tmvp_mv_accum(cm, mi_row, mi_col, mi_h, mi_w, &acc);
+  return tmvp_mv_from_accum(&acc);
 }
 
 /* Features: block/sub-block/rect-half SSE and variance, whole-block and
@@ -134,10 +154,28 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
   const int qc[SMS_N_SPLIT_PARTS] = { mi_col, mi_col + half_w, mi_col,
                                       mi_col + half_w };
 
-  const MV tmvp_whole = get_tmvp_mv_avg(cm, mi_row, mi_col, blk_h, blk_w);
+  const int step = 1 << TMVP_SHIFT_BITS;
+  MV tmvp_whole;
   MV tmvp_quad[SMS_N_SPLIT_PARTS];
-  for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
-    tmvp_quad[i] = get_tmvp_mv_avg(cm, qr[i], qc[i], half_h, half_w);
+  if (half_h % step == 0 && half_w % step == 0) {
+    /* Quadrants tile the whole block's TMVP sample grid, so accumulate each
+     * quadrant once and combine raw sums for the whole-block mean. */
+    TmvpAccum total = { 0, 0, 0 };
+    for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i) {
+      TmvpAccum acc;
+      get_tmvp_mv_accum(cm, qr[i], qc[i], half_h, half_w, &acc);
+      tmvp_quad[i] = tmvp_mv_from_accum(&acc);
+      total.sum_row += acc.sum_row;
+      total.sum_col += acc.sum_col;
+      total.count += acc.count;
+    }
+    tmvp_whole = tmvp_mv_from_accum(&total);
+  } else {
+    /* Sub-TMVP cells (4x4 children of 8x8): keep the separate top-left reads. */
+    tmvp_whole = get_tmvp_mv_avg(cm, mi_row, mi_col, blk_h, blk_w);
+    for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
+      tmvp_quad[i] = get_tmvp_mv_avg(cm, qr[i], qc[i], half_h, half_w);
+  }
 
   feat[f++] = (float)tmvp_whole.row / 128.0f;
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)

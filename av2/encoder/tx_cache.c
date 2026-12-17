@@ -156,8 +156,30 @@ AVM_NO_UNSIGNED_OVERFLOW_CHECK uint64_t av2_tx_cache_mix(
 
 #undef AVM_NO_UNSIGNED_OVERFLOW_CHECK
 
+typedef struct {
+  const TxCache *cache;
+  uint64_t key;
+  uint32_t scope;
+  uint64_t mutation;
+  int slot;
+} TxCachePendingStore;
+
+static _Thread_local TxCachePendingStore tx_cache_pending;
+static _Thread_local uint64_t tx_cache_mutation;
+
+static AVM_INLINE void tx_cache_set_pending_miss(const TxCache *cache,
+                                                 uint64_t key, int slot) {
+  tx_cache_pending.cache = cache;
+  tx_cache_pending.key = key;
+  tx_cache_pending.scope = cache->scope;
+  tx_cache_pending.mutation = tx_cache_mutation;
+  tx_cache_pending.slot = slot;
+}
+
 void av2_tx_cache_new_scope(TxCache *cache) {
   ++cache->scope;
+  ++tx_cache_mutation;
+  tx_cache_pending.slot = -1;
   if (cache->scope + 1 == 0) {
     // The tag (scope + 1) would wrap to 0, which means "never written", and
     // would also start reusing old tags: clear the table and start over.
@@ -180,18 +202,25 @@ static AVM_INLINE uint32_t tx_cache_cmp_mask(uint32x4_t cmp) {
 int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
   const uint32_t tag = cache->scope + 1;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
+  tx_cache_pending.slot = -1;
 #if defined(__ARM_NEON)
   if (idx <= TX_CACHE_SIZE - TX_CACHE_PROBE) {
     const uint32x4_t cur = vdupq_n_u32(tag);
     const uint32x4_t zero = vdupq_n_u32(0);
     const uint32x4_t key_lo = vdupq_n_u32((uint32_t)key);
     const uint32x4_t key_hi = vdupq_n_u32((uint32_t)(key >> 32));
+    int first_free = -1;
     for (int base = 0; base < TX_CACHE_PROBE; base += 4) {
       const uint32x4x4_t q = vld4q_u32(
           (const uint32_t *)(cache->entries + idx + base));
       const uint32x4_t tags = q.val[3];
       const uint32_t match = tx_cache_cmp_mask(vceqq_u32(tags, cur));
       const uint32_t empty = tx_cache_cmp_mask(vceqq_u32(tags, zero));
+      if (first_free < 0) {
+        const uint32_t free_lanes = (~match) & 0xfu;
+        if (free_lanes)
+          first_free = (int)idx + base + __builtin_ctz(free_lanes);
+      }
       const int first_empty =
           empty ? __builtin_ctz(empty) : TX_CACHE_PROBE;
       uint32_t lanes = match & ((1u << first_empty) - 1u);
@@ -207,16 +236,32 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
           return words[p] & 0xffffu;
         }
       }
-      if (empty) return -1;
+      if (empty) {
+        if (first_free < 0)
+          first_free = (int)idx + base + __builtin_ctz(empty);
+        tx_cache_set_pending_miss(cache, key, first_free);
+        return -1;
+      }
     }
+    tx_cache_set_pending_miss(cache, key,
+                              first_free >= 0 ? first_free : (int)idx);
     return -1;
   }
 #endif
+  int first_free = -1;
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
-    const TxCacheEntry *e = &cache->entries[(idx + p) & TX_CACHE_MASK];
-    if (e->tag == 0) return -1;
+    const uint32_t slot = (idx + p) & TX_CACHE_MASK;
+    const TxCacheEntry *e = &cache->entries[slot];
+    if (e->tag == 0) {
+      tx_cache_set_pending_miss(cache, key,
+                                first_free >= 0 ? first_free : (int)slot);
+      return -1;
+    }
     if (e->tag == tag && e->key == key) return e->winner;
+    if (first_free < 0 && e->tag != tag) first_free = (int)slot;
   }
+  tx_cache_set_pending_miss(cache, key,
+                            first_free >= 0 ? first_free : (int)idx);
   return -1;
 }
 
@@ -224,12 +269,25 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
 void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner) {
   const uint32_t tag = cache->scope + 1;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
+  if (tx_cache_pending.slot >= 0 && tx_cache_pending.cache == cache &&
+      tx_cache_pending.key == key && tx_cache_pending.scope == cache->scope &&
+      tx_cache_pending.mutation == tx_cache_mutation) {
+    TxCacheEntry *e = &cache->entries[tx_cache_pending.slot];
+    e->key = key;
+    e->winner = winner;
+    e->tag = tag;
+    tx_cache_pending.slot = -1;
+    ++tx_cache_mutation;
+    return;
+  }
+  tx_cache_pending.slot = -1;
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
     TxCacheEntry *e = &cache->entries[(idx + p) & TX_CACHE_MASK];
     if (e->tag != tag || e->key == key) {
       e->key = key;
       e->winner = winner;
       e->tag = tag;
+      ++tx_cache_mutation;
       return;
     }
   }
@@ -239,4 +297,5 @@ void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner) {
   e->key = key;
   e->winner = winner;
   e->tag = tag;
+  ++tx_cache_mutation;
 }

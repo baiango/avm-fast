@@ -220,18 +220,19 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
 
   for (i = 0; i < PALETTE_SIZES; ++i) {
     for (j = 0; j < PALETTE_COLOR_INDEX_CONTEXTS; ++j) {
-      av2_cost_tokens_from_cdf(mode_costs->palette_y_color_cost[i][j],
-                               fc->palette_y_color_index_cdf[i][j],
-                               PALETTE_COLORS, NULL);
+      memcpy(mode_costs->palette_cdf_snapshot[i][j],
+             fc->palette_y_color_index_cdf[i][j],
+             PALETTE_COLORS * sizeof(avm_cdf_prob));
     }
   }
 
   for (i = 0; i < PALETTE_ROW_FLAG_CONTEXTS; ++i) {
-    av2_cost_tokens_from_cdf(mode_costs->palette_y_row_flag_cost[i],
-                             fc->identity_row_cdf_y[i], 3, NULL);
-    av2_cost_tokens_from_cdf(mode_costs->palette_uv_row_flag_cost[i],
-                             fc->identity_row_cdf_uv[i], 3, NULL);
+    memcpy(mode_costs->palette_y_row_snapshot[i], fc->identity_row_cdf_y[i],
+           3 * sizeof(avm_cdf_prob));
+    memcpy(mode_costs->palette_uv_row_snapshot[i], fc->identity_row_cdf_uv[i],
+           3 * sizeof(avm_cdf_prob));
   }
+  mode_costs->palette_costs_valid = 0;
   int sign_cost[CFL_JOINT_SIGNS];
   av2_cost_tokens_from_cdf(sign_cost, fc->cfl_sign_cdf, CFL_JOINT_SIGNS, NULL);
   for (int joint_sign = 0; joint_sign < CFL_JOINT_SIGNS; joint_sign++) {
@@ -603,6 +604,25 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
       }
     }
   }
+}
+
+void av2_fill_palette_costs(const ModeCosts *mode_costs_const) {
+  ModeCosts *const mode_costs = (ModeCosts *)mode_costs_const;
+  if (mode_costs->palette_costs_valid) return;
+  for (int i = 0; i < PALETTE_SIZES; ++i) {
+    for (int j = 0; j < PALETTE_COLOR_INDEX_CONTEXTS; ++j) {
+      av2_cost_tokens_from_cdf(mode_costs->palette_y_color_cost[i][j],
+                               mode_costs->palette_cdf_snapshot[i][j],
+                               PALETTE_COLORS, NULL);
+    }
+  }
+  for (int i = 0; i < PALETTE_ROW_FLAG_CONTEXTS; ++i) {
+    av2_cost_tokens_from_cdf(mode_costs->palette_y_row_flag_cost[i],
+                             mode_costs->palette_y_row_snapshot[i], 3, NULL);
+    av2_cost_tokens_from_cdf(mode_costs->palette_uv_row_flag_cost[i],
+                             mode_costs->palette_uv_row_snapshot[i], 3, NULL);
+  }
+  mode_costs->palette_costs_valid = 1;
 }
 
 void av2_fill_lr_rates(ModeCosts *mode_costs, FRAME_CONTEXT *fc) {

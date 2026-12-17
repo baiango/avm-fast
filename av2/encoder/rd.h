@@ -313,6 +313,7 @@ int av2_get_intra_cost_penalty(int qindex, int qdelta, int base_y_dc_delta_q,
                                avm_bit_depth_t bit_depth);
 void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
                          FRAME_CONTEXT *fc);
+void av2_fill_palette_costs(const ModeCosts *mode_costs);
 
 void av2_fill_lr_rates(ModeCosts *mode_costs, FRAME_CONTEXT *fc);
 

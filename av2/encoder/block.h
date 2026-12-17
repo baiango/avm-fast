@@ -873,6 +873,14 @@ typedef struct {
   int palette_y_row_flag_cost[PALETTE_ROW_FLAG_CONTEXTS][3];
   //! palette_uv_row_flag_cost
   int palette_uv_row_flag_cost[PALETTE_ROW_FLAG_CONTEXTS][3];
+  //! Saved palette CDF slices for deferred color-index cost expansion.
+  avm_cdf_prob palette_cdf_snapshot[PALETTE_SIZES]
+                                   [PALETTE_COLOR_INDEX_CONTEXTS]
+                                   [PALETTE_COLORS];
+  avm_cdf_prob palette_y_row_snapshot[PALETTE_ROW_FLAG_CONTEXTS][3];
+  avm_cdf_prob palette_uv_row_snapshot[PALETTE_ROW_FLAG_CONTEXTS][3];
+  //! Nonzero once palette color-index and row-flag costs hold the snapshot.
+  uint8_t palette_costs_valid;
   /**@}*/
 
   /*****************************************************************************

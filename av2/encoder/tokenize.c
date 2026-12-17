@@ -25,6 +25,7 @@
 #include "av2/common/cost.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/encodetxb.h"
+#include "av2/encoder/rd.h"
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/tokenize.h"
 
@@ -174,6 +175,7 @@ static void get_palette_params(const MACROBLOCK *const x, int plane,
   const MACROBLOCKD *const xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   const PALETTE_MODE_INFO *const pmi = &mbmi->palette_mode_info;
+  av2_fill_palette_costs(&x->mode_costs);
   params->color_map = xd->plane[plane].color_index_map;
   params->map_cdf = xd->tile_ctx->palette_y_color_index_cdf;
 

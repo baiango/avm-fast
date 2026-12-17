@@ -810,8 +810,34 @@ static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
                        error_info.detail);
 }
 
+// Merged FRAME_COUNTS reduction: keep a cache-sized destination chunk hot
+// while adding every worker's copy, in the same order as the old per-worker
+// reductions. FRAME_COUNTS consists solely of unsigned int members.
+static AVM_INLINE void accumulate_frame_counts_workers(
+    FRAME_COUNTS *const acc_counts,
+    const FRAME_COUNTS *const *worker_counts, int num_worker_counts) {
+  if (num_worker_counts == 0) return;
+  unsigned int *const acc = (unsigned int *)acc_counts;
+  const size_t n_counts = sizeof(FRAME_COUNTS) / sizeof(unsigned int);
+  enum { ACCUM_CHUNK_INTS = 256 };
+  unsigned int chunk[ACCUM_CHUNK_INTS];
+  for (size_t base = 0; base < n_counts; base += ACCUM_CHUNK_INTS) {
+    const size_t len = (n_counts - base < (size_t)ACCUM_CHUNK_INTS)
+                           ? n_counts - base
+                           : (size_t)ACCUM_CHUNK_INTS;
+    memcpy(chunk, acc + base, len * sizeof(*chunk));
+    for (int w = 0; w < num_worker_counts; ++w) {
+      const unsigned int *const cnt = (const unsigned int *)worker_counts[w];
+      for (size_t i = 0; i < len; ++i) chunk[i] += cnt[base + i];
+    }
+    memcpy(acc + base, chunk, len * sizeof(*chunk));
+  }
+}
+
 static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
                                                        int num_workers) {
+  const FRAME_COUNTS *worker_counts[MAX_NUM_THREADS];
+  int num_worker_counts = 0;
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &cpi->mt_info.workers[i];
     EncWorkerData *const thread_data = (EncWorkerData *)worker->data1;
@@ -822,7 +848,8 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
 
     // Accumulate counters.
     if (i > 0) {
-      av2_accumulate_frame_counts(&cpi->counts, thread_data->td->counts);
+      assert(num_worker_counts < MAX_NUM_THREADS);
+      worker_counts[num_worker_counts++] = thread_data->td->counts;
       accumulate_rd_opt(&cpi->td, thread_data->td);
       cpi->td.mb.txfm_search_info.txb_split_count +=
           thread_data->td->mb.txfm_search_info.txb_split_count;
@@ -832,6 +859,8 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
 #endif  // CONFIG_SPEED_STATS
     }
   }
+  accumulate_frame_counts_workers(&cpi->counts, worker_counts,
+                                  num_worker_counts);
 }
 
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,

@@ -191,7 +191,6 @@ static AVM_INLINE void optimize_palette_colors(uint16_t *color_cache,
 // complete once the RD cost has been computed.
 #define PALETTE_RD_CACHE_SIZE 64
 typedef struct PaletteRdCacheEntry {
-  int num_colors;
   int colors[PALETTE_MAX_SIZE];
   int64_t rd;
   int complete;
@@ -199,15 +198,19 @@ typedef struct PaletteRdCacheEntry {
 
 typedef struct PaletteRdCache {
   PaletteRdCacheEntry entries[PALETTE_RD_CACHE_SIZE];
+  // Bit i is set when entries[i] has num_colors == index.
+  uint64_t by_num_colors[PALETTE_MAX_SIZE + 1];
   int count;
 } PaletteRdCache;
 
 static AVM_INLINE int palette_rd_cache_find(const PaletteRdCache *cache,
                                             int num_colors,
                                             const int *centroids) {
-  for (int i = 0; i < cache->count; ++i) {
+  uint64_t mask = cache->by_num_colors[num_colors];
+  while (mask) {
+    const int i = __builtin_ctzll(mask);
+    mask &= mask - 1;
     const PaletteRdCacheEntry *entry = &cache->entries[i];
-    if (entry->num_colors != num_colors) continue;
     if (memcmp(entry->colors, centroids,
                num_colors * sizeof(entry->colors[0])) == 0) {
       return i;
@@ -220,8 +223,9 @@ static AVM_INLINE void palette_rd_cache_add(PaletteRdCache *cache,
                                             int num_colors,
                                             const int *centroids) {
   if (cache->count >= PALETTE_RD_CACHE_SIZE) return;
-  PaletteRdCacheEntry *entry = &cache->entries[cache->count++];
-  entry->num_colors = num_colors;
+  const int i = cache->count++;
+  PaletteRdCacheEntry *entry = &cache->entries[i];
+  cache->by_num_colors[num_colors] |= (uint64_t)1 << i;
   memcpy(entry->colors, centroids, num_colors * sizeof(entry->colors[0]));
   entry->rd = INT64_MAX;
   entry->complete = 0;
@@ -553,6 +557,7 @@ void av2_rd_pick_palette_intra_sby(
     const int n_cache = av2_get_palette_cache(xd, 0, color_cache);
     PaletteRdCache cache;
     cache.count = 0;
+    memset(cache.by_num_colors, 0, sizeof(cache.by_num_colors));
 
     // Find the dominant colors, stored in top_colors[], in a single pass over
     // the histogram. The old loop rescanned the full histogram once per color;

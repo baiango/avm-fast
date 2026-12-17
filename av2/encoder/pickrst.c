@@ -251,6 +251,10 @@ typedef struct LfmtJob {
   int cost_fill_stat_distortion;
   int64_t cost_bits_none;
   int64_t cost_bits_wienerns;
+  // Statistics-gather work stealing: units are immutable and each writes its
+  // own stats slot, so workers pull chunks from this cursor in any order.
+  int chunk_units;
+  DECLARE_ALIGNED(128, int, next_unit);
   DECLARE_ALIGNED(128, LfmtCostResult, cost_results[MAX_NUM_THREADS]);
 } LfmtJob;
 
@@ -2979,18 +2983,23 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
   *scratch = *job->base;
   scratch->rlbs = job->rlbs[idx];
 
-  const int begin = (int)(((int64_t)job->num_units * idx) / job->nthreads);
-  const int end =
-      (int)(((int64_t)job->num_units * (idx + 1)) / job->nthreads);
-  for (int i = begin; i < end; ++i) {
-    const LfmtUnit *unit = &job->units[i];
-    scratch->tile_rect = unit->tile_rect;
-    scratch->tile_stripe0 = unit->tile_stripe0;
-    scratch->ru_idx_base = unit->ru_idx_base;
-    RstUnitStats *stats =
-        (RstUnitStats *)job->base->wienerns_stats->data + unit->seq;
-    gather_stats_wienerns_unit(scratch, &unit->limits, unit->rest_unit_idx,
-                               unit->seq, stats);
+  const int num_units = job->num_units;
+  const int chunk = job->chunk_units;
+  for (;;) {
+    const int begin = __atomic_fetch_add(&job->next_unit, chunk,
+                                         __ATOMIC_RELAXED);
+    if (begin >= num_units) break;
+    const int end = AVMMIN(begin + chunk, num_units);
+    for (int i = begin; i < end; ++i) {
+      const LfmtUnit *unit = &job->units[i];
+      scratch->tile_rect = unit->tile_rect;
+      scratch->tile_stripe0 = unit->tile_stripe0;
+      scratch->ru_idx_base = unit->ru_idx_base;
+      RstUnitStats *stats =
+          (RstUnitStats *)job->base->wienerns_stats->data + unit->seq;
+      gather_stats_wienerns_unit(scratch, &unit->limits, unit->rest_unit_idx,
+                                 unit->seq, stats);
+    }
   }
   return 1;
 }
@@ -3120,6 +3129,10 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   const int active = AVMMIN(nthreads, job.num_units);
   assert(active >= 1);
   job.nthreads = active;
+  // Split into roughly thirds of a worker's share so fast workers absorb
+  // stragglers while each atomic cursor update is amortised over a chunk.
+  job.chunk_units = AVMMAX(1, job.num_units / (3 * active));
+  job.next_unit = 0;
 
   // Pre-size the stats vector: each worker writes the slot belonging to its
   // RU (by bitstream order), so no concurrent push_back is needed.

@@ -3170,37 +3170,66 @@ const uint8_t *get_class_converter(const RestSearchCtxt *rsc,
 // having WIENERNS_MAX_CLASSES leaves reduced to the single-class root.
 static void collapse_stats_to_target_classes(int target_classes,
                                              const uint8_t *class_converter,
+                                             int num_feat,
                                              RstUnitStats *unit_stats) {
   assert(unit_stats->num_stats_classes >= target_classes);
   if (unit_stats->num_stats_classes == target_classes) return;
+  assert(num_feat <= WIENERNS_SIGNALED_TAPS_MAX);
 
-  // TODO: Reduce buffer/copy size.
-  RstUnitStats collapsed_unit_stats;
-  memset(&collapsed_unit_stats, 0, sizeof(collapsed_unit_stats));
-  collapsed_unit_stats.ru_idx = unit_stats->ru_idx;
-  collapsed_unit_stats.ru_idx_in_tile = unit_stats->ru_idx_in_tile;
-  collapsed_unit_stats.plane = unit_stats->plane;
-  collapsed_unit_stats.real_sse = unit_stats->real_sse;
-  collapsed_unit_stats.limits = unit_stats->limits;
-  collapsed_unit_stats.weight = unit_stats->weight;
-  collapsed_unit_stats.num_stats_classes = target_classes;
-
+  const int num_classes = unit_stats->num_stats_classes;
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
   const int stride_b = WIENERNS_TAPS_MAX;
-  for (int c_id = 0; c_id < unit_stats->num_stats_classes; ++c_id) {
-    const int tc_id = class_converter[c_id];
-    for (int i = 0; i < stride_A; ++i) {
-      collapsed_unit_stats.A[tc_id * stride_A + i] +=
-          unit_stats->A[c_id * stride_A + i];
-    }
-    for (int i = 0; i < stride_b; ++i) {
-      collapsed_unit_stats.b[tc_id * stride_b + i] +=
-          unit_stats->b[c_id * stride_b + i];
-    }
-    collapsed_unit_stats.num_pixels_in_class[tc_id] +=
-        unit_stats->num_pixels_in_class[c_id];
+  const int feat_A = num_feat * num_feat;
+  const int feat_b = num_feat;
+
+  // Only the active num_feat x num_feat statistics of each class are used
+  // (the rest of the fixed-size class slot is zero padding). Collapse in
+  // place: first copy the source classes that overlap the destination range
+  // so writing a target class cannot clobber an unread source class.
+  double saved_A[WIENERNS_MAX_CLASSES * WIENERNS_SIGNALED_TAPS_MAX *
+                 WIENERNS_SIGNALED_TAPS_MAX];
+  double saved_b[WIENERNS_MAX_CLASSES * WIENERNS_SIGNALED_TAPS_MAX];
+  int saved_count[WIENERNS_MAX_CLASSES];
+  for (int c_id = 0; c_id < target_classes; ++c_id) {
+    memcpy(saved_A + c_id * feat_A, unit_stats->A + c_id * stride_A,
+           feat_A * sizeof(*saved_A));
+    memcpy(saved_b + c_id * feat_b, unit_stats->b + c_id * stride_b,
+           feat_b * sizeof(*saved_b));
+    saved_count[c_id] = unit_stats->num_pixels_in_class[c_id];
   }
-  *unit_stats = collapsed_unit_stats;
+  for (int tc_id = 0; tc_id < target_classes; ++tc_id) {
+    memset(unit_stats->A + tc_id * stride_A, 0, feat_A * sizeof(double));
+    memset(unit_stats->b + tc_id * stride_b, 0, feat_b * sizeof(double));
+    unit_stats->num_pixels_in_class[tc_id] = 0;
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    const int tc_id = class_converter[c_id];
+    assert(tc_id < target_classes);
+    const double *src_A;
+    const double *src_b;
+    int src_count;
+    if (c_id < target_classes) {
+      src_A = saved_A + c_id * feat_A;
+      src_b = saved_b + c_id * feat_b;
+      src_count = saved_count[c_id];
+    } else {
+      src_A = unit_stats->A + c_id * stride_A;
+      src_b = unit_stats->b + c_id * stride_b;
+      src_count = unit_stats->num_pixels_in_class[c_id];
+    }
+    double *dst_A = unit_stats->A + tc_id * stride_A;
+    double *dst_b = unit_stats->b + tc_id * stride_b;
+    for (int i = 0; i < feat_A; ++i) dst_A[i] += src_A[i];
+    for (int i = 0; i < feat_b; ++i) dst_b[i] += src_b[i];
+    unit_stats->num_pixels_in_class[tc_id] += src_count;
+  }
+  // Classes above the new target are unused; keep them cleared as before.
+  for (int c_id = target_classes; c_id < num_classes; ++c_id) {
+    memset(unit_stats->A + c_id * stride_A, 0, feat_A * sizeof(double));
+    memset(unit_stats->b + c_id * stride_b, 0, feat_b * sizeof(double));
+    unit_stats->num_pixels_in_class[c_id] = 0;
+  }
+  unit_stats->num_stats_classes = target_classes;
 }
 
 // Initial set of stats are determined using num_stats_classes classes. This
@@ -3210,11 +3239,14 @@ static void collapse_all_stats(RestSearchCtxt *rsc, int num_stats_classes,
                                int num_target_classes) {
   const uint8_t *class_converter =
       get_class_converter(rsc, num_stats_classes, num_target_classes);
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  const int num_feat = nsfilter_params->ncoeffs;
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     RstUnitStats *unit_stats_ptr = (RstUnitStats *)unit_stats.pointer;
     assert(unit_stats_ptr->num_stats_classes == num_stats_classes);
     collapse_stats_to_target_classes(num_target_classes, class_converter,
-                                     unit_stats_ptr);
+                                     num_feat, unit_stats_ptr);
   }
 }
 

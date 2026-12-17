@@ -458,10 +458,10 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   if (shell_index > 0) {
     int max_trunc_unary_value = MAX_COL_TRUNCATED_UNARY_VAL;
     // Coding the col here
-    int maximum_pair_index = shell_index >> 1;
-    int this_pair_index = scaled_mv_diff.col <= maximum_pair_index
-                              ? scaled_mv_diff.col
-                              : shell_index - scaled_mv_diff.col;
+    const int row_mvd = scaled_mv_diff.row;
+    const int col_mvd = scaled_mv_diff.col;
+    const int maximum_pair_index = shell_index >> 1;
+    const int this_pair_index = AVMMIN(row_mvd, col_mvd);
     assert(this_pair_index <= maximum_pair_index);
     // Encode the pair index
     if (maximum_pair_index > 0) {
@@ -469,10 +469,9 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
           mv_costs, pb_mv_precision, maximum_pair_index, this_pair_index,
           max_trunc_unary_value, is_ibc_cost, dv_costs);
     }
-    int skip_coding_col_bit =
-        (this_pair_index == maximum_pair_index) && ((shell_index % 2 == 0));
-    assert(
-        IMPLIES(skip_coding_col_bit, scaled_mv_diff.col == maximum_pair_index));
+    const int col_side = col_mvd > row_mvd;
+    const int skip_coding_col_bit = col_mvd == row_mvd;
+    assert(IMPLIES(skip_coding_col_bit, col_mvd == maximum_pair_index));
     if (!skip_coding_col_bit) {
 #ifndef NDEBUG
       int num_mv_class = get_default_num_shell_class(pb_mv_precision);
@@ -489,16 +488,13 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
           is_ibc_cost
               ? (dv_costs ? dv_costs->dv_col_mv_index_cost[pb_mv_precision]
                                                           [context_index]
-                                                          [scaled_mv_diff.col >
-                                                           maximum_pair_index]
+                                                          [col_side]
                           : mv_costs->dv_col_mv_index_cost[pb_mv_precision]
                                                           [context_index]
-                                                          [scaled_mv_diff.col >
-                                                           maximum_pair_index])
+                                                          [col_side])
 
               : mv_costs->col_mv_index_cost[pb_mv_precision][context_index]
-                                           [scaled_mv_diff.col >
-                                            maximum_pair_index];
+                                           [col_side];
     }
   }
   total_cost += col_cost;

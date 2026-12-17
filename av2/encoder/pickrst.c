@@ -937,16 +937,23 @@ static int64_t finer_tile_search_wienerns(
   const MACROBLOCK *const x = rsc->x;
   // WienerNonsepInfo curr = rui->wienerns_info;
   WienerNonsepInfo best = rui->wienerns_info;
-  WienerNonsepInfoBank tmp_bank = *reference_wienerns_bank;
-  WienerNonsepInfoBank *ref_bank_ptr = &tmp_bank;
-  WienerNonsepInfoBank *cur_bank_ptr = ref_bank_ptr;
-  // If frame filters are on ref_bank_ptr points to the bank matched to the
-  // best filters. work_bank is used in trials and gets swapped with
-  // ref_bank_ptr as needed.
-  WienerNonsepInfoBank work_bank = *reference_wienerns_bank;
+  WienerNonsepInfoBank tmp_bank;
+  WienerNonsepInfoBank work_bank;
+  WienerNonsepInfoBank *ref_bank_ptr;
+  WienerNonsepInfoBank *cur_bank_ptr;
   if (rsc->frame_filters_on) {
+    // If frame filters are on ref_bank_ptr points to the bank matched to the
+    // best filters. work_bank is used in trials and gets swapped with
+    // ref_bank_ptr as needed.
+    tmp_bank = *reference_wienerns_bank;
+    ref_bank_ptr = &tmp_bank;
+    work_bank = *reference_wienerns_bank;
     cur_bank_ptr = &work_bank;
-    *cur_bank_ptr = *ref_bank_ptr;
+  } else {
+    // The bank is immutable during ordinary per-RU refinement; reference it
+    // directly instead of snapshotting it for every candidate.
+    ref_bank_ptr = (WienerNonsepInfoBank *)reference_wienerns_bank;
+    cur_bank_ptr = ref_bank_ptr;
   }
 
   const int num_feat = nsfilter_params->ncoeffs;

@@ -2382,6 +2382,11 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
     features->is_scc_content_by_detector = features->allow_screen_content_tools;
     return;
   }
+  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) {
+    features->allow_screen_content_tools = features->allow_intrabc =
+        features->is_scc_content_by_detector = 1;
+    return;
+  }
   // Estimate if the source frame is screen content, based on the portion of
   // blocks that have few luma colors.
   const uint16_t *src = cpi->unfiltered_source->y_buffer;
@@ -2435,12 +2440,6 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
   features->is_scc_content_by_detector =
       features->allow_screen_content_tools &&
       counts_2 * blk_h * blk_w * var_factor > width * height;
-
-  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) {
-    features->allow_screen_content_tools = features->allow_intrabc =
-        features->is_scc_content_by_detector = 1;
-    return;
-  }
 
   if (cm->seq_params.force_screen_content_tools > 0) {
     features->allow_intrabc = 1;

@@ -138,17 +138,21 @@ static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
                                      int crop_w, int crop_h, uint16_t *dst,
                                      int dst_stride, const uint16_t *backup,
                                      int backup_stride, int copy_w,
-                                     int copy_h) {
+                                     int copy_h, int64_t abort_bound,
+                                     int *aborted) {
   int64_t total_sse = 0;
+  int stopped = 0;
   for (int y = 0; y < copy_h; y++) {
-    if (y < crop_h) {
+    if (y < crop_h && !stopped) {
       total_sse +=
           (int64_t)sse_row(src + y * src_stride, dst + y * dst_stride, crop_w);
+      if (abort_bound >= 0 && total_sse >= abort_bound) stopped = 1;
     }
     memcpy(dst + y * dst_stride, backup + y * backup_stride,
            copy_w * sizeof(*dst));
   }
-  return total_sse;
+  if (aborted != NULL) *aborted = stopped;
+  return stopped ? abort_bound : total_sse;
 }
 
 typedef struct {
@@ -227,23 +231,24 @@ static void restore_plane_rows(uint16_t *dst, int dst_stride,
 // backup in one row-wise pass.
 static int64_t get_sse_and_restore_plane_active(
     const YV12_BUFFER_CONFIG *sd, YV12_BUFFER_CONFIG *buf,
-    const YV12_BUFFER_CONFIG *backup, int plane) {
+    const YV12_BUFFER_CONFIG *backup, int plane, int64_t abort_bound,
+    int *aborted) {
   switch (plane) {
     case AVM_PLANE_Y:
       return sse_and_restore_plane(
           sd->y_buffer, sd->y_stride, sd->y_crop_width, sd->y_crop_height,
           buf->y_buffer, buf->y_stride, backup->y_buffer, backup->y_stride,
-          backup->y_width, backup->y_height);
+          backup->y_width, backup->y_height, abort_bound, aborted);
     case AVM_PLANE_U:
       return sse_and_restore_plane(
           sd->u_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
           buf->u_buffer, buf->uv_stride, backup->u_buffer, backup->uv_stride,
-          backup->uv_width, backup->uv_height);
+          backup->uv_width, backup->uv_height, abort_bound, aborted);
     case AVM_PLANE_V:
       return sse_and_restore_plane(
           sd->v_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
           buf->v_buffer, buf->uv_stride, backup->v_buffer, backup->uv_stride,
-          backup->uv_width, backup->uv_height);
+          backup->uv_width, backup->uv_height, abort_bound, aborted);
     default:
       assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
       return 0;
@@ -349,6 +354,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     }
   }
 
+  int trial_aborted = 0;
   if (num_workers <= 1 && !cm->bru.enabled && abort_bound >= 0) {
     DeblockPlaneView v;
     get_deblock_plane_view(sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane,
@@ -409,7 +415,8 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                              num_workers, &mt_info->lf_row_sync);
     if (!cm->bru.enabled) {
       filt_err = get_sse_and_restore_plane_active(
-          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, abort_bound,
+          &trial_aborted);
     } else {
       filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
       yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
@@ -419,7 +426,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                           plane + 1, partial_frame);
     if (!cm->bru.enabled) {
       filt_err = get_sse_and_restore_plane_active(
-          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, -1, NULL);
     } else {
       filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
       // Re-instate the unfiltered frame
@@ -427,7 +434,10 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     }
   }
 
-  if (cache != NULL && cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
+  if (trial_aborted) {
+    if (aborted != NULL) *aborted = 1;
+  } else if (cache != NULL &&
+             cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
     cache->entries[cache->count].key = key;
     cache->entries[cache->count].sse = filt_err;
     cache->count++;

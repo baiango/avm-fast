@@ -47,7 +47,13 @@ static int scan_order_is_full_inverse(const int16_t *scan, const int16_t *iscan,
   return 1;
 }
 
-static void highbd_quantize_fp_helper_c(
+#if defined(__GNUC__) || defined(__clang__)
+#define QUANT_NOINLINE __attribute__((noinline))
+#else
+#define QUANT_NOINLINE
+#endif
+
+static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
     const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
     intptr_t count, const int32_t *zbin_ptr, const int32_t *round_ptr,
     const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
@@ -232,19 +238,19 @@ void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
                                    const QUANT_PARAM *qparam) {
   const qm_val_t *qm_ptr = qparam->qmatrix;
   const qm_val_t *iqm_ptr = qparam->iqmatrix;
-  if (qm_ptr != NULL && iqm_ptr != NULL) {
+  if (UNLIKELY(qm_ptr != NULL && iqm_ptr != NULL)) {
     highbd_quantize_fp_helper_c(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
                                 p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
                                 p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
                                 p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
                                 qm_ptr, iqm_ptr, qparam->log_scale);
-  } else {
-    av2_highbd_quantize_fp(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
-                           p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
-                           p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
-                           p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
-                           qparam->log_scale);
+    return;
   }
+  av2_highbd_quantize_fp(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
+                         p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
+                         p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
+                         p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
+                         qparam->log_scale);
 }
 
 void av2_highbd_quantize_b_facade(const int use_tcq_deadzone_boost,

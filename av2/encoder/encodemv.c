@@ -543,6 +543,40 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
     }
   }
 
+  int (*short_col_cost)[MV_SHORT_COL_COST_MAX + 1] =
+      is_ibc ? dv_costs->short_col_mv_cost[precision]
+             : mv_costs->short_col_mv_cost[precision];
+  for (int max_pair = 0; max_pair <= MV_SHORT_COL_COST_MAX; ++max_pair) {
+    for (int coded_col = 0; coded_col <= MV_SHORT_COL_COST_MAX;
+         ++coded_col) {
+      short_col_cost[max_pair][coded_col] = 0;
+    }
+  }
+  for (int max_pair = 1; max_pair <= MV_SHORT_COL_COST_MAX; ++max_pair) {
+    const int max_idx_bits = AVMMIN(max_pair, max_trunc_unary_value);
+    for (int coded_col = 0; coded_col <= max_pair; ++coded_col) {
+      const int coded = coded_col > max_trunc_unary_value
+                            ? max_trunc_unary_value
+                            : coded_col;
+      int cost = is_ibc
+                     ? dv_costs->dv_col_mv_greater_flags_costs[precision]
+                                                            [max_idx_bits]
+                                                            [coded]
+                     : mv_costs->col_mv_greater_flags_costs[precision]
+                                                           [max_idx_bits]
+                                                           [coded];
+      if (max_pair > max_trunc_unary_value &&
+          coded_col >= max_trunc_unary_value) {
+        const int remainder = coded_col - max_trunc_unary_value;
+        const int remainder_max_value = max_pair - max_trunc_unary_value;
+        const int length =
+            avm_count_primitive_quniform(remainder_max_value + 1, remainder);
+        cost += av2_cost_literal(length);
+      }
+      short_col_cost[max_pair][coded_col] = cost;
+    }
+  }
+
   const int check_num_mv_class = get_default_num_shell_class(precision);
   int num_mv_class_0, num_mv_class_1;
   split_num_shell_class(check_num_mv_class, &num_mv_class_0, &num_mv_class_1);

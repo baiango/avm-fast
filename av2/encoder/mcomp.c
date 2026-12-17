@@ -421,6 +421,11 @@ static const uint16_t
 static INLINE int get_vq_col_mvd_cost(const MvCostView *cost_view,
                                       const int max_coded_value, int col,
                                       int max_trunc_unary_value) {
+  assert(max_coded_value > 0);
+  if (max_coded_value <= MV_SHORT_COL_COST_MAX) {
+    assert(col <= max_coded_value);
+    return cost_view->short_col_mv_cost[max_coded_value][col];
+  }
   int cost = 0;
   int max_idx_bits = AVMMIN(max_coded_value, max_trunc_unary_value);
   assert(max_idx_bits > 0);
@@ -476,11 +481,11 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   assert(joint_shell_cost);
   if ((mv_diff.row | mv_diff.col) == 0) return joint_shell_cost[0];
 
-  int total_cost = 0;
   int start_lsb = (MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision);
   const MV scaled_mv_diff = { abs(mv_diff.row) >> start_lsb,
                               abs(mv_diff.col) >> start_lsb };
 
+  int total_cost = 0;
   const int shell_index = (scaled_mv_diff.row) + (scaled_mv_diff.col);
   assert(shell_index <= ((2 * MV_MAX) >> start_lsb));
   const int shell_entry = joint_shell_cost[shell_index];

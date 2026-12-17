@@ -1123,6 +1123,7 @@ typedef struct {
 } ModeCosts;
 
 /*! \brief Shared constants used by the VQ motion-vector cost path. */
+#define MV_SHORT_COL_COST_MAX 15
 #define MV_SHELL_CTX_SHIFT 24
 #define MV_SHELL_COST_MASK ((1 << MV_SHELL_CTX_SHIFT) - 1)
 
@@ -1188,6 +1189,11 @@ typedef struct {
   /*! Nonzero when the matching shell_cost_ctx slot is populated. */
   uint8_t shell_cost_valid[NUM_MV_PRECISIONS];
 
+  /*! Precomputed column-index cost triangles for pair index <= 15. */
+  int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_MAX + 1]
+                       [MV_SHORT_COL_COST_MAX + 1];
+  int (*dv_short_col_mv_cost[NUM_MV_PRECISIONS])[MV_SHORT_COL_COST_MAX + 1];
+
   /**@}*/
 } MvCosts;
 
@@ -1216,6 +1222,10 @@ typedef struct {
 
   /*! Nonzero when the matching shell_cost_ctx slot is populated. */
   uint8_t shell_cost_valid[NUM_MV_PRECISIONS];
+
+  /*! Precomputed column-index cost triangles for pair index <= 15. */
+  int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_MAX + 1]
+                       [MV_SHORT_COL_COST_MAX + 1];
 
 } IntraBCMvCosts;
 

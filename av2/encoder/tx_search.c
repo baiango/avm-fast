@@ -3198,19 +3198,29 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
   av2_setup_quant(tx_size, !skip_trellis, xform_quant_idx,
                   cpi->oxcf.q_cfg.quant_b_adapt, &quant_param);
 
+  // Quant matrix selection depends only on the plane, transform size and
+  // primary transform type, none of which change across CCTX candidates.
+  // Precompute one descriptor per plane and copy it per quant call.
+  const int use_qmatrix =
+      av2_use_qmatrix(&cm->quant_params, xd, mbmi->segment_id);
+  QUANT_PARAM plane_quant_param[2];
+  for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; plane++) {
+    QUANT_PARAM *const plane_qp = &plane_quant_param[plane - AVM_PLANE_U];
+    *plane_qp = quant_param;
+    if (use_qmatrix)
+      av2_setup_qmatrix(&cm->quant_params, xd, plane, tx_size,
+                        tx_type.primary_tx, plane_qp);
+  }
+
   if (!uv_coeffs_available) {
     av2_xform(x, AVM_PLANE_U, block, blk_row, blk_col, plane_bsize, &txfm_param,
               0, NULL);
     av2_xform(x, AVM_PLANE_V, block, blk_row, blk_col, plane_bsize, &txfm_param,
               0, NULL);
-    if (av2_use_qmatrix(&cm->quant_params, xd, mbmi->segment_id))
-      av2_setup_qmatrix(&cm->quant_params, xd, AVM_PLANE_U, tx_size,
-                        tx_type.primary_tx, &quant_param);
-    av2_quant(0, x, AVM_PLANE_U, block, &txfm_param, &quant_param);
-    if (av2_use_qmatrix(&cm->quant_params, xd, mbmi->segment_id))
-      av2_setup_qmatrix(&cm->quant_params, xd, AVM_PLANE_V, tx_size,
-                        tx_type.primary_tx, &quant_param);
-    av2_quant(0, x, AVM_PLANE_V, block, &txfm_param, &quant_param);
+    av2_quant(0, x, AVM_PLANE_U, block, &txfm_param,
+              &plane_quant_param[AVM_PLANE_U - AVM_PLANE_U]);
+    av2_quant(0, x, AVM_PLANE_V, block, &txfm_param,
+              &plane_quant_param[AVM_PLANE_V - AVM_PLANE_U]);
   }
 
   int rate_cost[2] = { 0, 0 };
@@ -3261,10 +3271,8 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
 
     int skip_cctx_eval = 0;
     for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; plane++) {
-      if (av2_use_qmatrix(&cm->quant_params, xd, mbmi->segment_id))
-        av2_setup_qmatrix(&cm->quant_params, xd, plane, tx_size,
-                          tx_type.primary_tx, &quant_param);
-      av2_quant(0, x, plane, block, &txfm_param, &quant_param);
+      av2_quant(0, x, plane, block, &txfm_param,
+                &plane_quant_param[plane - AVM_PLANE_U]);
 
       skip_cctx_eval = skip_cctx_eval_based_on_eob(
           plane, is_inter, eobs_ptr_c1[block], cctx_type);

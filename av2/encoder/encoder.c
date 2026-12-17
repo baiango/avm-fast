@@ -2315,51 +2315,54 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   int16_t ac_buf_q3[CFL_BUF_SQUARE];
   int64_t cost[3] = { 0, 0, 0 };
   for (int filter_type = 0; filter_type < 3; ++filter_type) {
-    for (int comp = 0; comp < 2; comp++) {
-      for (int r = 2; r + blk_h <= height - 2; r += blk_h) {
-        for (int c = 2; c + blk_w <= width - 2; c += blk_w) {
-          const uint16_t *const this_src = src + r * stride + c;
-          uint16_t *this_src_chroma = src_chroma_u +
-                                      (r >> subsampling_y) * chroma_stride +
-                                      (c >> subsampling_x);
-          if (comp) {
-            this_src_chroma = src_chroma_v +
-                              (r >> subsampling_y) * chroma_stride +
-                              (c >> subsampling_x);
-          }
+    for (int r = 2; r + blk_h <= height - 2; r += blk_h) {
+      for (int c = 2; c + blk_w <= width - 2; c += blk_w) {
+        const uint16_t *const this_src = src + r * stride + c;
+        uint16_t *const this_src_chroma[2] = {
+          src_chroma_u + (r >> subsampling_y) * chroma_stride +
+              (c >> subsampling_x),
+          src_chroma_v + (r >> subsampling_y) * chroma_stride +
+              (c >> subsampling_x)
+        };
 
-          int alpha = 0;
-          if (subsampling_x == 1 && subsampling_y == 0) {
-            cfl_adaptive_luma_subsampling_422_hbd_c(
-                this_src, stride, recon_buf_q3, blk_w, blk_h, filter_type);
-          } else if (subsampling_x == 0 && subsampling_y == 0) {
-            cfl_luma_subsampling_444_hbd_c(this_src, stride, recon_buf_q3,
-                                           blk_w, blk_h);
-          } else if (filter_type == 1) {
-            cfl_luma_subsampling_420_hbd_121_c(this_src, stride, recon_buf_q3,
-                                               blk_w, blk_h);
-          } else if (filter_type == 2) {
-            cfl_luma_subsampling_420_hbd_colocated_c(
-                this_src, stride, recon_buf_q3, blk_w, blk_h);
-          } else {
-            cfl_luma_subsampling_420_hbd_c(this_src, stride, recon_buf_q3,
-                                           blk_w, blk_h);
-          }
+        if (subsampling_x == 1 && subsampling_y == 0) {
+          cfl_adaptive_luma_subsampling_422_hbd_c(
+              this_src, stride, recon_buf_q3, blk_w, blk_h, filter_type);
+        } else if (subsampling_x == 0 && subsampling_y == 0) {
+          cfl_luma_subsampling_444_hbd_c(this_src, stride, recon_buf_q3, blk_w,
+                                         blk_h);
+        } else if (filter_type == 1) {
+          cfl_luma_subsampling_420_hbd_121_c(this_src, stride, recon_buf_q3,
+                                             blk_w, blk_h);
+        } else if (filter_type == 2) {
+          cfl_luma_subsampling_420_hbd_colocated_c(this_src, stride,
+                                                   recon_buf_q3, blk_w, blk_h);
+        } else {
+          cfl_luma_subsampling_420_hbd_c(this_src, stride, recon_buf_q3, blk_w,
+                                         blk_h);
+        }
+        int alpha[2];
+        for (int comp = 0; comp < 2; comp++) {
           cfl_derive_block_implicit_scaling_factor(
-              recon_buf_q3, this_src_chroma, blk_w >> subsampling_x,
-              blk_h >> subsampling_y, CFL_BUF_LINE, chroma_stride, &alpha);
-          subtract_average_c(
-              recon_buf_q3, ac_buf_q3, blk_w >> subsampling_x,
-              blk_h >> subsampling_y, 4,
-              (blk_w >> subsampling_x) * (blk_h >> subsampling_y));
-          av2_cfl_predict_hbd_dc(this_src_chroma - chroma_stride, dc_buf_q3,
+              recon_buf_q3, this_src_chroma[comp], blk_w >> subsampling_x,
+              blk_h >> subsampling_y, CFL_BUF_LINE, chroma_stride,
+              &alpha[comp]);
+        }
+        subtract_average_c(
+            recon_buf_q3, ac_buf_q3, blk_w >> subsampling_x,
+            blk_h >> subsampling_y, 4,
+            (blk_w >> subsampling_x) * (blk_h >> subsampling_y));
+        for (int comp = 0; comp < 2; comp++) {
+          uint16_t *const this_chroma = this_src_chroma[comp];
+          av2_cfl_predict_hbd_dc(this_chroma - chroma_stride, dc_buf_q3,
                                  chroma_stride, blk_w >> subsampling_x,
                                  blk_h >> subsampling_y);
           av2_cfl_predict_hbd_pre_analysis(ac_buf_q3, dc_buf_q3, CFL_BUF_LINE,
-                                           alpha, bd, blk_w >> subsampling_x,
+                                           alpha[comp], bd,
+                                           blk_w >> subsampling_x,
                                            blk_h >> subsampling_y);
           int64_t filter_cost =
-              compute_sad(dc_buf_q3, this_src_chroma, blk_w >> 1, blk_h >> 1, 2,
+              compute_sad(dc_buf_q3, this_chroma, blk_w >> 1, blk_h >> 1, 2,
                           chroma_stride);
           cost[filter_type] = cost[filter_type] + filter_cost;
         }

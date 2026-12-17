@@ -18,6 +18,7 @@
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/rdopt_utils.h"
 #include "avm_ports/system_state.h"
+#include "av2/common/pred_sse_cache.h"
 #include "config/avm_dsp_rtcd.h"
 
 #ifdef __cplusplus
@@ -45,16 +46,42 @@ typedef void (*model_rd_from_sse_type)(const AV2_COMP *const cpi,
                                        int64_t sse, int num_samples, int *rate,
                                        int64_t *dist);
 
-static int64_t calculate_sse(MACROBLOCKD *const xd,
-                             const struct macroblock_plane *p,
-                             struct macroblockd_plane *pd, const int bw,
-                             const int bh) {
-  int64_t sse = 0;
+static int64_t calculate_sse_ex(MACROBLOCKD *const xd,
+                                const struct macroblock_plane *p,
+                                struct macroblockd_plane *pd, const int bw,
+                                const int bh, uint64_t *raw_sse) {
   const int shift = xd->bd - 8;
-  sse = avm_highbd_sse(p->src.buf, p->src.stride, pd->dst.buf, pd->dst.stride,
-                       bw, bh);
+  uint64_t sse = avm_highbd_sse(p->src.buf, p->src.stride, pd->dst.buf,
+                                pd->dst.stride, bw, bh);
+  if (raw_sse != NULL) *raw_sse = sse;
   sse = ROUND_POWER_OF_TWO(sse, shift * 2);
-  return sse;
+  return (int64_t)sse;
+}
+
+static AVM_INLINE int64_t calculate_sse(MACROBLOCKD *const xd,
+                                        const struct macroblock_plane *p,
+                                        struct macroblockd_plane *pd,
+                                        const int bw, const int bh) {
+  return calculate_sse_ex(xd, p, pd, bw, bh, NULL);
+}
+
+static AVM_INLINE void set_pred_sse_cache(MACROBLOCKD *xd,
+                                          const struct macroblock_plane *p,
+                                          const struct macroblockd_plane *pd,
+                                          int width, int height,
+                                          uint64_t raw_sse,
+                                          uint32_t norm_sse) {
+  PredictionSseCache *const cache = &av2_pred_sse_cache;
+  cache->src_buf = p->src.buf;
+  cache->dst_buf = pd->dst.buf;
+  cache->sse = raw_sse;
+  cache->sse_norm = norm_sse;
+  cache->src_stride = p->src.stride;
+  cache->dst_stride = pd->dst.stride;
+  cache->width = width;
+  cache->height = height;
+  cache->bd = xd->bd;
+  cache->valid = 1;
 }
 
 static AVM_INLINE int64_t compute_sse_plane(MACROBLOCK *x, MACROBLOCKD *xd,
@@ -66,7 +93,12 @@ static AVM_INLINE int64_t compute_sse_plane(MACROBLOCK *x, MACROBLOCKD *xd,
   const struct macroblock_plane *const p = &x->plane[plane];
   get_txb_dimensions(xd, plane, plane_bsize, 0, 0, block_size_wide[plane_bsize],
                      block_size_high[plane_bsize], NULL, NULL, &bw, &bh);
-  int64_t sse = calculate_sse(xd, p, pd, bw, bh);
+  uint64_t raw_sse = 0;
+  int64_t sse = calculate_sse_ex(xd, p, pd, bw, bh, &raw_sse);
+  if (plane == AVM_PLANE_Y) {
+    set_pred_sse_cache(xd, p, pd, bw, bh, raw_sse,
+                       (uint32_t)AVMMIN(sse, UINT_MAX));
+  }
   return sse;
 }
 
@@ -177,10 +209,15 @@ static AVM_INLINE void model_rd_for_sb(
     int64_t sse;
     int rate;
     int64_t dist;
-    sse = calculate_sse(xd, p, pd, bw, bh);
+    uint64_t raw_sse = 0;
+    sse = calculate_sse_ex(xd, p, pd, bw, bh, &raw_sse);
     model_rd_from_sse(cpi, x, plane_bsize, plane, sse, bw * bh, &rate, &dist);
 
-    if (plane == 0) x->pred_sse[ref] = (unsigned int)AVMMIN(sse, UINT_MAX);
+    if (plane == 0) {
+      const uint32_t norm_sse = (uint32_t)AVMMIN(sse, UINT_MAX);
+      x->pred_sse[ref] = norm_sse;
+      set_pred_sse_cache(xd, p, pd, bw, bh, raw_sse, norm_sse);
+    }
 
     total_sse += sse;
     rate_sum += rate;
@@ -231,18 +268,23 @@ static AVM_INLINE void model_rd_for_sb_with_curvfit(
         get_visible_dimensions(xd, plane, 0, 0, block_width, block_height,
                                cm->width, cm->height, &bw, &bh);
     const int shift = xd->bd - 8;
+    uint64_t raw_sse;
     if (!is_border_block)
-      sse = avm_highbd_sse(p->src.buf, p->src.stride, pd->dst.buf,
-                           pd->dst.stride, bw, bh);
+      raw_sse = avm_highbd_sse(p->src.buf, p->src.stride, pd->dst.buf,
+                               pd->dst.stride, bw, bh);
     else
-      sse = avm_highbd_sse_c(p->src.buf, p->src.stride, pd->dst.buf,
-                             pd->dst.stride, bw, bh);
+      raw_sse = avm_highbd_sse_c(p->src.buf, p->src.stride, pd->dst.buf,
+                                 pd->dst.stride, bw, bh);
 
-    sse = ROUND_POWER_OF_TWO(sse, shift * 2);
+    sse = ROUND_POWER_OF_TWO(raw_sse, shift * 2);
     model_rd_with_curvfit(cpi, x, plane_bsize, plane, sse, bw * bh, &rate,
                           &dist);
 
-    if (plane == 0) x->pred_sse[ref] = (unsigned int)AVMMIN(sse, UINT_MAX);
+    if (plane == 0) {
+      const uint32_t norm_sse = (uint32_t)AVMMIN(sse, UINT_MAX);
+      x->pred_sse[ref] = norm_sse;
+      set_pred_sse_cache(xd, p, pd, bw, bh, raw_sse, norm_sse);
+    }
 
     total_sse += sse;
     rate_sum += rate;

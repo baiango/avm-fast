@@ -23,6 +23,7 @@
 #include "av2/encoder/tx_prune_model_weights.h"
 #include "av2/encoder/tx_search.h"
 #include "av2/encoder/tx_cache.h"
+#include "av2/common/pred_sse_cache.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -257,13 +258,26 @@ static int predict_skip_txfm(const AV2_COMMON *cm, MACROBLOCK *x,
   const int bw = block_size_wide[bsize];
   const int bh = block_size_high[bsize];
   const MACROBLOCKD *xd = &x->e_mbd;
-  (void)cm;
+  const struct macroblock_plane *const p0 = &x->plane[AVM_PLANE_Y];
+  const struct macroblockd_plane *const pd0 = &xd->plane[AVM_PLANE_Y];
 
   const int32_t dc_q =
       av2_dc_quant_QTX(x->qindex, 0, cm->seq_params.base_y_dc_delta_q, xd->bd);
 
-  *dist = pixel_diff_dist(cm, x, 0, 0, 0, bsize, block_size_wide[bsize],
-                          block_size_high[bsize], NULL);
+  const int txb_cols = block_size_wide[bsize];
+  const int txb_rows = block_size_high[bsize];
+  int visible_cols, visible_rows;
+  get_visible_dimensions(xd, AVM_PLANE_Y, 0, 0, txb_cols, txb_rows, cm->width,
+                         cm->height, &visible_cols, &visible_rows);
+  const PredictionSseCache *const cache = &av2_pred_sse_cache;
+  if (cache->valid && cache->src_buf == p0->src.buf &&
+      cache->src_stride == p0->src.stride && cache->dst_buf == pd0->dst.buf &&
+      cache->dst_stride == pd0->dst.stride && cache->width == visible_cols &&
+      cache->height == visible_rows && cache->bd == xd->bd) {
+    *dist = (int64_t)cache->sse;
+  } else {
+    *dist = pixel_diff_dist(cm, x, 0, 0, 0, bsize, txb_cols, txb_rows, NULL);
+  }
 
   const int64_t mse = *dist / bw / bh;
   // Normalized quantizer takes the transform upscaling factor (8 for tx size

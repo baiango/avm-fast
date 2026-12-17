@@ -27,6 +27,7 @@
 #include "av2/common/reconinter.h"
 #include "av2/common/reconintra.h"
 #include "av2/encoder/reconinter_enc.h"
+#include "av2/common/pred_sse_cache.h"
 
 void av2_enc_calc_subpel_params(const MV *const src_mv,
                                 InterPredParams *const inter_pred_params,
@@ -365,6 +366,7 @@ void av2_build_wedge_inter_predictor_from_buf_y(
     MACROBLOCKD *xd, BLOCK_SIZE bsize, uint16_t *ext_dst0, int ext_dst_stride0,
     uint16_t *ext_dst1, int ext_dst_stride1) {
   assert(bsize < BLOCK_SIZES_ALL);
+  av2_pred_sse_cache.valid = 0;
   const int plane = AVM_PLANE_Y;
   const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
       xd, xd->mi[0], plane, xd->plane[plane].subsampling_x,

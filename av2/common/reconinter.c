@@ -30,6 +30,7 @@
 #include "av2/common/mvref_common.h"
 #include "av2/common/mv.h"
 #include "av2/common/reconinter.h"
+#include "av2/common/pred_sse_cache.h"
 #include "av2/common/reconintra.h"
 #include "av2/common/tip.h"
 
@@ -3761,6 +3762,8 @@ static void build_inter_predictors_8x8_and_bigger_facade(
   }
 }
 
+_Thread_local PredictionSseCache av2_pred_sse_cache;
+
 void av2_build_inter_predictors(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                 int plane, MB_MODE_INFO *mi,
                                 const BUFFER_SET *dst_orig,
@@ -3768,6 +3771,7 @@ void av2_build_inter_predictors(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                 int build_for_decode, int bw, int bh, int mi_x,
                                 int mi_y, uint16_t **mc_buf,
                                 CalcSubpelParamsFunc calc_subpel_params_func) {
+  if (plane == AVM_PLANE_Y) av2_pred_sse_cache.valid = 0;
   // xd->mv_refined is 2 * N_OF_OFFSETS int_mv = 8192 bytes, sized for a whole
   // 256x256 superblock's optical-flow subblock grid. It is a large memset
   // in the encoder. Only memeset it when necessary.
@@ -3887,6 +3891,7 @@ void av2_build_intra_predictors_for_interintra(const AV2_COMMON *cm,
 void av2_combine_interintra(MACROBLOCKD *xd, BLOCK_SIZE bsize, int plane,
                             const uint16_t *inter_pred, int inter_stride,
                             const uint16_t *intra_pred, int intra_stride) {
+  if (plane == AVM_PLANE_Y) av2_pred_sse_cache.valid = 0;
   const int ssx = xd->plane[plane].subsampling_x;
   const int ssy = xd->plane[plane].subsampling_y;
   BLOCK_SIZE plane_bsize =
@@ -4107,6 +4112,7 @@ bool av2_build_morph_pred(const AV2_COMMON *const cm, MACROBLOCKD *const xd,
                           const BLOCK_SIZE bsize, const int mi_row,
                           const int mi_col) {
   (void)cm;
+  av2_pred_sse_cache.valid = 0;
   // Predictor, i.e., the reconstructed block
   // found from intrabc.
   struct macroblockd_plane *const pd = &xd->plane[AVM_PLANE_Y];

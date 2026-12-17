@@ -127,12 +127,31 @@ int av2_find_interp_filter_match(
   return match_found_idx;
 }
 
-static INLINE void swap_dst_buf(MACROBLOCKD *xd, const BUFFER_SET *dst_bufs[2],
-                                int num_planes) {
+static INLINE void swap_dst_buf_range(MACROBLOCKD *xd,
+                                       const BUFFER_SET *dst_bufs[2],
+                                       int first_plane, int num_planes) {
   const BUFFER_SET *buf0 = dst_bufs[0];
   dst_bufs[0] = dst_bufs[1];
   dst_bufs[1] = buf0;
-  restore_dst_buf(xd, *dst_bufs[0], num_planes);
+  for (int i = first_plane; i < num_planes; ++i) {
+    xd->plane[i].dst.buf = dst_bufs[0]->plane[i];
+    xd->plane[i].dst.stride = dst_bufs[0]->stride[i];
+  }
+}
+
+static INLINE void swap_dst_buf(MACROBLOCKD *xd, const BUFFER_SET *dst_bufs[2],
+                                int num_planes) {
+  swap_dst_buf_range(xd, dst_bufs, 0, num_planes);
+}
+
+static INLINE int is_split_luma_uv(const MB_MODE_INFO *mbmi,
+                                   int num_planes, int skip_pred) {
+  // A chroma-only trial (luma phase integer) can keep the already-valid luma
+  // destination while only the UV planes alternate. Compound diff-weight masks
+  // couple the two predictions, so keep the coupled path there.
+  return num_planes > 1 && skip_pred == INTERP_SKIP_LUMA_EVAL_CHROMA &&
+         !(has_second_ref(mbmi) &&
+           mbmi->interinter_comp.type == COMPOUND_DIFFWTD);
 }
 
 static INLINE int get_switchable_rate(MACROBLOCK *const x,
@@ -272,6 +291,7 @@ static INLINE int64_t interpolation_filter_rd(
   int64_t tmp_rd =
       RDCOST(x->rdmult, tmp_rs + this_rd_stats.rate, this_rd_stats.dist);
 
+  const int split_luma_uv = is_split_luma_uv(mbmi, num_planes, skip_pred);
   if (tmp_rd < *rd) {
     *rd = tmp_rd;
     *switchable_rate = tmp_rs;
@@ -285,13 +305,19 @@ static INLINE int64_t interpolation_filter_rd(
       } else if (skip_pred == INTERP_SKIP_LUMA_EVAL_CHROMA) {
         // As luma MC data is not computed, update of luma data can be skipped
         *rd_stats = this_rd_stats;
-        // As luma MC data is not recomputed and current filter is the best,
-        // indicate the possibility of recomputing MC data
-        // If current buffer contains valid MC data, toggle to indicate that
-        // luma MC data needs to be recomputed
-        x->recalc_luma_mc_data ^= 1;
+        if (!split_luma_uv) {
+          // As luma MC data is not recomputed and current filter is the best,
+          // indicate the possibility of recomputing MC data
+          // If current buffer contains valid MC data, toggle to indicate that
+          // luma MC data needs to be recomputed
+          x->recalc_luma_mc_data ^= 1;
+        }
       }
-      swap_dst_buf(xd, dst_bufs, num_planes);
+      if (split_luma_uv) {
+        swap_dst_buf_range(xd, dst_bufs, 1, num_planes);
+      } else {
+        swap_dst_buf(xd, dst_bufs, num_planes);
+      }
     }
     return 1;
   }
@@ -554,12 +580,27 @@ int64_t av2_interpolation_filter_search(
   calc_interp_skip_pred_flag(x, cpi, &skip_hor, &skip_ver);
 
   // do interp_filter search
-  restore_dst_buf(xd, *tmp_dst, num_planes);
+  const int skip_pred = skip_hor & skip_ver;
+  const int split_luma_uv = is_split_luma_uv(mbmi, num_planes, skip_pred);
+  if (split_luma_uv) {
+    // Keep the valid luma destination in orig_dst; only UV alternates.
+    restore_dst_buf(xd, *orig_dst, 1);
+    for (int plane = 1; plane < num_planes; ++plane) {
+      xd->plane[plane].dst.buf = tmp_dst->plane[plane];
+      xd->plane[plane].dst.stride = tmp_dst->stride[plane];
+    }
+  } else {
+    restore_dst_buf(xd, *tmp_dst, num_planes);
+  }
   const BUFFER_SET *dst_bufs[2] = { tmp_dst, orig_dst };
   find_best_non_dual_interp_filter(
       x, cpi, tile_data, bsize, orig_dst, rd, &rd_stats_luma, &rd_stats,
       switchable_rate, dst_bufs, switchable_ctx, skip_ver, skip_hor);
-  swap_dst_buf(xd, dst_bufs, num_planes);
+  if (split_luma_uv) {
+    swap_dst_buf_range(xd, dst_bufs, 1, num_planes);
+  } else {
+    swap_dst_buf(xd, dst_bufs, num_planes);
+  }
   // Recompute final MC data if required
   if (x->recalc_luma_mc_data == 1) {
     // Recomputing final luma MC data is required only if the same was skipped

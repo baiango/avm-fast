@@ -460,12 +460,19 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
 
   int end_of_frame = 0;
   bool row_mt_exit = false;
+  int completed_tile_id = -1;
 
   while (1) {
     int current_mi_row = -1;
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(enc_row_mt_mutex_);
 #endif
+    // Retire the row just encoded and claim the next one in one critical
+    // section, preserving the same job-selection order and exit predicates.
+    if (completed_tile_id >= 0) {
+      cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
+      completed_tile_id = -1;
+    }
     row_mt_exit = enc_row_mt->row_mt_exit;
     if (!row_mt_exit && !get_next_job(&cpi->tile_data[cur_tile_id],
                                       &current_mi_row, cm->mib_size)) {
@@ -484,7 +491,6 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     if (end_of_frame == 1) break;
 
     TileDataEnc *const this_tile = &cpi->tile_data[cur_tile_id];
-    AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
     const TileInfo *const tile_info = &this_tile->tile_info;
     const int tile_row = tile_info->tile_row;
     const int tile_col = tile_info->tile_col;
@@ -513,13 +519,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     av2_zero(td->mb.e_mbd.warp_param_bank);
 
     av2_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(enc_row_mt_mutex_);
-#endif
-    row_mt_sync->num_threads_working--;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_unlock(enc_row_mt_mutex_);
-#endif
+    completed_tile_id = cur_tile_id;
   }
 
   av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,

@@ -1879,51 +1879,97 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         }
       }
     } else {
+      const int can_batch = !mask && !second_pred;
+      int batch_count = 0;
+      int batch_idx[4];
+      FULLPEL_MV batch_mv[4];
+      const uint16_t *batch_addr[4];
       for (int idx = 1; idx <= cfg->searches_per_step[step]; idx++) {
         const FULLPEL_MV this_mv = {
           best_mv->row + (site[idx].mv.row * prec_multiplier),
           best_mv->col + (site[idx].mv.col * prec_multiplier)
         };
 
-        if (av2_is_fullmv_in_range(&ms_params->mv_limits, this_mv,
-                                   ms_params->mv_cost_params.pb_mv_precision)) {
-          if (ms_params->is_intra_mode &&
-              ms_params->cm->features.allow_local_intrabc) {
-            int valid;
-            if (prec_multiplier == 1 && idx <= 4 &&
-                (dv_tested_bits & (1 << (idx - 1)))) {
-              valid = (dv_valid_bits >> (idx - 1)) & 1;
-            } else {
-              MV sub_mv = {
-                (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
-                (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col)
-              };
-              valid = av2_is_dv_valid(
-                  sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
-                  ms_params->mi_col, ms_params->bsize,
-                  ms_params->mib_size_log2);
-            }
-            if (!valid) continue;
+        if (!av2_is_fullmv_in_range(&ms_params->mv_limits, this_mv,
+                                    ms_params->mv_cost_params.pb_mv_precision))
+          continue;
+        if (ms_params->is_intra_mode &&
+            ms_params->cm->features.allow_local_intrabc) {
+          int valid;
+          if (prec_multiplier == 1 && idx <= 4 &&
+              (dv_tested_bits & (1 << (idx - 1)))) {
+            valid = (dv_valid_bits >> (idx - 1)) & 1;
+          } else {
+            MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
+                          (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col) };
+            valid = av2_is_dv_valid(
+                sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
+                ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
           }
+          if (!valid) continue;
+        }
 
-          int r = (site[idx].mv.row * prec_multiplier);
-          int c = (site[idx].mv.col * prec_multiplier);
-          const uint16_t *const check_here =
-              (r * ref_stride + c) + best_address;
-          unsigned int thissad;
+        int r = (site[idx].mv.row * prec_multiplier);
+        int c = (site[idx].mv.col * prec_multiplier);
+        const uint16_t *const check_here =
+            (r * ref_stride + c) + best_address;
+        if (can_batch) {
+          batch_idx[batch_count] = idx;
+          batch_mv[batch_count] = this_mv;
+          batch_addr[batch_count] = check_here;
+          batch_count++;
+          if (batch_count == 4) {
+            unsigned int sads[4];
+            ms_params->sdx4df(src->buf, src->stride, batch_addr, ref_stride,
+                              sads);
+            for (int k = 0; k < 4; k++) {
+              const FULLPEL_MV mv = batch_mv[k];
+              assert(is_this_mv_precision_compliant(
+                  get_mv_from_fullmv(&mv),
+                  ms_params->mv_cost_params.pb_mv_precision));
+              unsigned int sad = sads[k];
+              if (sad < bestsad) {
+                sad += mvsad_err_cost(mv, mv_cost_params);
+                if (sad < bestsad) {
+                  bestsad = sad;
+                  best_site = batch_idx[k];
+                }
+              }
+            }
+            batch_count = 0;
+          }
+          continue;
+        }
+        unsigned int thissad;
 
-          thissad =
-              get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
+        thissad =
+            get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
 
-          assert(is_this_mv_precision_compliant(
-              get_mv_from_fullmv(&this_mv),
-              ms_params->mv_cost_params.pb_mv_precision));
+        assert(is_this_mv_precision_compliant(
+            get_mv_from_fullmv(&this_mv),
+            ms_params->mv_cost_params.pb_mv_precision));
 
+        if (thissad < bestsad) {
+          thissad += mvsad_err_cost(this_mv, mv_cost_params);
           if (thissad < bestsad) {
-            thissad += mvsad_err_cost(this_mv, mv_cost_params);
+            bestsad = thissad;
+            best_site = idx;
+          }
+        }
+      }
+      if (can_batch) {
+        for (int k = 0; k < batch_count; k++) {
+          const FULLPEL_MV mv = batch_mv[k];
+          unsigned int thissad = get_mvpred_compound_sad(
+              ms_params, src, batch_addr[k], ref_stride);
+          assert(is_this_mv_precision_compliant(
+              get_mv_from_fullmv(&mv),
+              ms_params->mv_cost_params.pb_mv_precision));
+          if (thissad < bestsad) {
+            thissad += mvsad_err_cost(mv, mv_cost_params);
             if (thissad < bestsad) {
               bestsad = thissad;
-              best_site = idx;
+              best_site = batch_idx[k];
             }
           }
         }

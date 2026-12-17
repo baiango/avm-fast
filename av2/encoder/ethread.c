@@ -844,10 +844,8 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
 
       for (int x = 0; x < 2; x++) {
         for (int y = 0; y < 2; y++) {
-          memcpy(thread_data->td->hash_value_buffer[x][y],
-                 cpi->td.mb.intrabc_hash_info.hash_value_buffer[x][y],
-                 AVM_BUFFER_SIZE_FOR_BLOCK_HASH *
-                     sizeof(*thread_data->td->hash_value_buffer[0][0]));
+          // av2_get_block_hash_value() writes every entry it reads, so the
+          // worker scratch buffers are write-only state: bind them directly.
           thread_data->td->mb.intrabc_hash_info.hash_value_buffer[x][y] =
               thread_data->td->hash_value_buffer[x][y];
         }

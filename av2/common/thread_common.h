@@ -125,6 +125,15 @@ typedef struct AV2LrMTInfo {
   int proc_height;
   int start_height;
   int none_type_count;
+  // Weighted work estimate and enqueue order for encoder job sorting.
+  int work_estimate;
+  int order;
+  // Precomputed restoration geometry for encoder row workers.
+  int unit_idx0;
+  int tile_stripe0;
+  int hunits_per_tile;
+  int unit_stride;
+  int unit_size;
 } AV2LrMTInfo;
 
 typedef struct LoopRestorationWorkerData {
@@ -226,11 +235,19 @@ void av2_loop_filter_frame_mt(YV12_BUFFER_CONFIG *frame, struct AV2Common *cm,
                               int plane_end, int partial_frame,
                               AVxWorker *workers, int num_workers,
                               AV2LfSync *lf_sync);
+void av2_loop_filter_frame_mt_enc(YV12_BUFFER_CONFIG *frame,
+                                  struct AV2Common *cm, struct macroblockd *xd,
+                                  int plane_start, int plane_end,
+                                  int partial_frame, AVxWorker *workers,
+                                  int num_workers, AV2LfSync *lf_sync);
 void av2_loop_restoration_filter_frame_mt(YV12_BUFFER_CONFIG *frame,
                                           struct AV2Common *cm,
                                           int optimized_lr, AVxWorker *workers,
                                           int num_workers, AV2LrSync *lr_sync,
                                           void *lr_ctxt);
+void av2_loop_restoration_filter_frame_mt_enc(
+    YV12_BUFFER_CONFIG *frame, struct AV2Common *cm, int optimized_lr,
+    AVxWorker *workers, int num_workers, AV2LrSync *lr_sync, void *lr_ctxt);
 void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers);
 
 // Apply LR for each restoration unit in a tile row.

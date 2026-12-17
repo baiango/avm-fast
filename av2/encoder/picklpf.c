@@ -463,7 +463,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                        v.copy_w, v.copy_h);
     filt_err = partial_sse;
   } else if (num_workers > 1) {
-    av2_loop_filter_frame_mt(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd, plane,
+    av2_loop_filter_frame_mt_enc(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd, plane,
                              plane + 1, partial_frame, mt_info->workers,
                              num_workers, &mt_info->lf_row_sync);
     if (!cm->bru.enabled) {

@@ -296,6 +296,23 @@ static AV2LfMTInfo *get_lf_job_info(AV2LfSync *lf_sync) {
   return cur_job_info;
 }
 
+// Encoder-private ticket dispatch: jobs are immutable once published, so
+// workers claim unique indices with a relaxed fetch-add and a bounds check.
+static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync) {
+  AV2LfMTInfo *cur_job_info = NULL;
+
+#if CONFIG_MULTITHREAD
+  const int idx =
+      __atomic_fetch_add(&lf_sync->jobs_dequeued, 1, __ATOMIC_RELAXED);
+  if (idx < lf_sync->jobs_enqueued)
+    cur_job_info = lf_sync->job_queue + idx;
+#else
+  (void)lf_sync;
+#endif
+
+  return cur_job_info;
+}
+
 // Implement row loopfiltering for each thread.
 static INLINE void thread_loop_filter_rows(
     const YV12_BUFFER_CONFIG *const frame_buffer, AV2_COMMON *const cm,
@@ -352,6 +369,78 @@ static INLINE void thread_loop_filter_rows(
   }
 }
 
+// Encoder-private row loop filter implementation. Sets up the destination
+// plane view once per job row and advances the buffer pointer across columns
+// instead of rebuilding the view for every superblock.
+static INLINE void thread_loop_filter_rows_enc(
+    const YV12_BUFFER_CONFIG *const frame_buffer, AV2_COMMON *const cm,
+    struct macroblockd_plane *planes, MACROBLOCKD *xd,
+    AV2LfSync *const lf_sync) {
+  const int mib_size = cm->mib_size;
+  const int mib_size_log2 = cm->mib_size_log2;
+  const int sb_cols =
+      ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >> mib_size_log2;
+  int mi_row, mi_col, plane, dir;
+  int r, c;
+
+  while (1) {
+    AV2LfMTInfo *cur_job_info = get_lf_job_info_enc(lf_sync);
+
+    if (cur_job_info != NULL) {
+      mi_row = cur_job_info->mi_row;
+      plane = cur_job_info->plane;
+      dir = cur_job_info->dir;
+      r = mi_row >> mib_size_log2;
+      struct macroblockd_plane *const pd = &planes[plane];
+      const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
+
+      if (dir == 0) {
+        av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane,
+                             plane + 1, NULL);
+        uint16_t *dst_row = pd->dst.buf;
+        for (mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mib_size) {
+          c = mi_col >> mib_size_log2;
+          pd->dst.buf = dst_row;
+          av2_filter_block_plane_vert(cm, xd, plane, pd, mi_row, mi_col, 0,
+                                      BLOCK_INVALID);
+          sync_write(lf_sync, r, c, sb_cols, plane);
+          dst_row += x_step;
+        }
+      } else if (dir == 1) {
+        av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane,
+                             plane + 1, NULL);
+        uint16_t *dst_row = pd->dst.buf;
+        for (mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mib_size) {
+          c = mi_col >> mib_size_log2;
+
+          // Wait for vertical edge filtering of the top-right block to be
+          // completed
+          sync_read(lf_sync, r, c, plane);
+
+          // Wait for vertical edge filtering of the right block to be
+          // completed
+          sync_read(lf_sync, r + 1, c, plane);
+
+          pd->dst.buf = dst_row;
+          av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
+                                      BLOCK_INVALID);
+          dst_row += x_step;
+        }
+      }
+    } else {
+      break;
+    }
+  }
+}
+
+// Row-based multi-threaded loopfilter hook (encoder path).
+static int loop_filter_row_worker_enc(void *arg1, void *arg2) {
+  AV2LfSync *const lf_sync = (AV2LfSync *)arg1;
+  LFWorkerData *const lf_data = (LFWorkerData *)arg2;
+  thread_loop_filter_rows_enc(lf_data->frame_buffer, lf_data->cm,
+                              lf_data->planes, lf_data->xd, lf_sync);
+  return 1;
+}
 // Row-based multi-threaded loopfilter hook
 static int loop_filter_row_worker(void *arg1, void *arg2) {
   AV2LfSync *const lf_sync = (AV2LfSync *)arg1;
@@ -365,7 +454,7 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
                                 MACROBLOCKD *xd, int start, int stop,
                                 int plane_start, int plane_end,
                                 AVxWorker *workers, int nworkers,
-                                AV2LfSync *lf_sync) {
+                                AV2LfSync *lf_sync, int enc_mode) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   const int mib_size = cm->mib_size;
   const int mib_size_log2 = cm->mib_size_log2;
@@ -381,20 +470,54 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
     loop_filter_alloc(lf_sync, cm, sb_rows, cm->width, num_workers);
   }
 
-  // Initialize cur_sb_col to -1 for all SB rows.
-  for (i = 0; i < MAX_MB_PLANE; i++) {
-    memset(lf_sync->cur_sb_col[i], -1,
-           sizeof(*(lf_sync->cur_sb_col[i])) * sb_rows);
+  // Initialize cur_sb_col to -1. The encoder path only resets the rows and
+  // planes touched by the enqueued jobs (plus the predecessor row read by the
+  // first horizontal job); the shared decoder path keeps the full reset.
+  if (enc_mode) {
+    int active_planes[MAX_MB_PLANE] = { 0 };
+    for (int plane = plane_start; plane < plane_end; plane++) {
+      if (plane == 0 && !(cm->lf.apply_deblocking_filter[0]) &&
+          !(cm->lf.apply_deblocking_filter[1]))
+        break;
+      else if (plane == 1 && !(cm->lf.apply_deblocking_filter_u))
+        continue;
+      else if (plane == 2 && !(cm->lf.apply_deblocking_filter_v))
+        continue;
+      active_planes[plane] = 1;
+    }
+    if (start < stop) {
+      const int first_row = start >> mib_size_log2;
+      const int last_mi_row =
+          start + ((stop - 1 - start) / mib_size) * mib_size;
+      const int last_row = last_mi_row >> mib_size_log2;
+      const int row_lo = first_row > 0 ? first_row - 1 : 0;
+      const int row_hi = AVMMIN(last_row, sb_rows - 1);
+      const int rows_to_reset = row_hi >= row_lo ? row_hi - row_lo + 1 : 0;
+      for (i = 0; i < MAX_MB_PLANE; i++) {
+        if (!active_planes[i] || rows_to_reset <= 0) continue;
+        memset(lf_sync->cur_sb_col[i] + row_lo, -1,
+               sizeof(*(lf_sync->cur_sb_col[i])) * rows_to_reset);
+      }
+    }
+  } else {
+    for (i = 0; i < MAX_MB_PLANE; i++) {
+      memset(lf_sync->cur_sb_col[i], -1,
+             sizeof(*(lf_sync->cur_sb_col[i])) * sb_rows);
+    }
   }
 
   enqueue_lf_jobs(lf_sync, cm, start, stop, plane_start, plane_end, mib_size);
+#if CONFIG_MULTITHREAD
+  if (enc_mode)
+    __atomic_store_n(&lf_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
+#endif
 
   // Set up loopfilter thread data.
   for (i = 0; i < num_workers; ++i) {
     AVxWorker *const worker = &workers[i];
     LFWorkerData *const lf_data = &lf_sync->lfdata[i];
 
-    worker->hook = loop_filter_row_worker;
+    worker->hook = enc_mode ? loop_filter_row_worker_enc : loop_filter_row_worker;
     worker->data1 = lf_sync;
     worker->data2 = lf_data;
 
@@ -436,7 +559,34 @@ void av2_loop_filter_frame_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
   av2_loop_filter_frame_init(cm, plane_start, plane_end);
 
   loop_filter_rows_mt(frame, cm, xd, start_mi_row, end_mi_row, plane_start,
-                      plane_end, workers, num_workers, lf_sync);
+                      plane_end, workers, num_workers, lf_sync, 0);
+}
+
+// Encoder-private entry point: same row-filter work with encoder scheduling and
+// setup optimisations; the shared decoder entry above is left unchanged.
+void av2_loop_filter_frame_mt_enc(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
+                                  MACROBLOCKD *xd, int plane_start,
+                                  int plane_end, int partial_frame,
+                                  AVxWorker *workers, int num_workers,
+                                  AV2LfSync *lf_sync) {
+  if (cm->bridge_frame_info.is_bridge_frame) {
+    return;
+  }
+
+  int start_mi_row, end_mi_row, mi_rows_to_filter;
+
+  start_mi_row = 0;
+  mi_rows_to_filter = cm->mi_params.mi_rows;
+  if (partial_frame && cm->mi_params.mi_rows > 8) {
+    start_mi_row = cm->mi_params.mi_rows >> 1;
+    start_mi_row &= 0xfffffff8;
+    mi_rows_to_filter = AVMMAX(cm->mi_params.mi_rows / 8, 8);
+  }
+  end_mi_row = start_mi_row + mi_rows_to_filter;
+  av2_loop_filter_frame_init(cm, plane_start, plane_end);
+
+  loop_filter_rows_mt(frame, cm, xd, start_mi_row, end_mi_row, plane_start,
+                      plane_end, workers, num_workers, lf_sync, 1);
 }
 
 // Initialize ccso worker data
@@ -917,6 +1067,33 @@ static int compare_lr_none_blk_proc(const void *a, const void *b) {
     return 0;
 }
 
+// Estimated relative per-pixel cost of filtering a restoration unit of the
+// given type. NONE still copies the stripe; chroma adds cross-plane/setup cost.
+static INLINE int lr_unit_cost(RestorationType rtype, int is_uv) {
+  int cost;
+  switch (rtype) {
+    case RESTORE_NONE: cost = 1; break;
+    case RESTORE_PC_WIENER: cost = 9; break;
+    case RESTORE_WIENER_NONSEP: cost = 6; break;
+    default: cost = 4; break;
+  }
+  if (is_uv && rtype != RESTORE_NONE) cost += 2;
+  return cost;
+}
+
+// Orders encoder restoration jobs by descending estimated work; equal work
+// keeps raster enqueue order so job assignment stays deterministic.
+static int compare_lr_work_proc(const void *a, const void *b) {
+  const AV2LrMTInfo *structA = (const AV2LrMTInfo *)a;
+  const AV2LrMTInfo *structB = (const AV2LrMTInfo *)b;
+
+  if (structA->work_estimate != structB->work_estimate)
+    return structA->work_estimate < structB->work_estimate ? 1 : -1;
+  if (structA->order != structB->order)
+    return structA->order < structB->order ? -1 : 1;
+  return 0;
+}
+
 // Prepares lr stripe row job list and sorts the jobs in descending order based
 // on number of none type LRU.
 static void enqueue_lr_jobs(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
@@ -1044,6 +1221,191 @@ static void enqueue_lr_jobs(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
         sizeof(lr_sync->job_queue[0]), compare_lr_none_blk_proc);
 }
 
+// Encoder-private restoration job enqueue. Populates the per-tile geometry
+// (first unit index, tile stripe origin, unit stride/size and horizontal unit
+// count) in each job so workers do not repeat lookup chains.
+// Upper bound on the number of restoration stripe jobs for every plane and
+// tile of the frame. Computed from tile geometry only, so the job vector can
+// be sized before the single fill pass and kept stable across frames.
+static int count_lr_jobs_upper(AV2_COMMON *cm, int num_planes) {
+  const int num_tile_rows = cm->tiles.rows;
+  const int num_tile_cols = cm->tiles.cols;
+  int capacity = 0;
+
+  for (int plane = 0; plane < num_planes; plane++) {
+    const int is_uv = plane > 0;
+    const int ss_y = is_uv && cm->seq_params.subsampling_y;
+    const int full_stripe_height = RESTORATION_PROC_UNIT_SIZE >> ss_y;
+    const int runit_offset = RESTORATION_UNIT_OFFSET >> ss_y;
+    for (int tile_row = 0; tile_row < num_tile_rows; ++tile_row) {
+      for (int tile_col = 0; tile_col < num_tile_cols; ++tile_col) {
+        TileInfo tile_info;
+        av2_tile_init(&tile_info, cm, tile_row, tile_col);
+        const AV2PixelRect tile_rect =
+            av2_get_tile_rect(&tile_info, cm, is_uv);
+        const int tile_h = tile_rect.bottom - tile_rect.top;
+        capacity += (tile_h + runit_offset + full_stripe_height - 1) /
+                    full_stripe_height;
+      }
+    }
+  }
+  return capacity;
+}
+
+static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
+                               AV2_COMMON *cm) {
+  FilterFrameCtxt *ctxt = lr_ctxt->ctxt;
+
+  const int num_planes = av2_num_planes(cm);
+  AV2LrMTInfo *lr_job_queue = lr_sync->job_queue;
+  int32_t job_counter = 0;
+  lr_sync->jobs_enqueued = 0;
+  lr_sync->jobs_dequeued = 0;
+
+  const int num_tile_rows = cm->tiles.rows;
+  const int num_tile_cols = cm->tiles.cols;
+
+  for (int plane = 0; plane < num_planes; plane++) {
+    if (cm->rst_info[plane].frame_restoration_type == RESTORE_NONE) continue;
+    const int is_uv = plane > 0;
+    const int ss_y = is_uv && cm->seq_params.subsampling_y;
+    const int unit_size = ctxt[plane].rsi->restoration_unit_size;
+    const int unit_stride = ctxt[plane].rsi->horz_units_per_frame;
+
+    for (int tile_row = 0; tile_row < num_tile_rows; ++tile_row) {
+      for (int tile_col = 0; tile_col < num_tile_cols; ++tile_col) {
+        AV2PixelRect tile_rect;
+        TileInfo tile_info;
+        av2_tile_init(&tile_info, cm, tile_row, tile_col);
+        tile_rect = av2_get_tile_rect(&tile_info, cm, is_uv);
+        const int unit_idx0 =
+            get_ru_index_for_tile_start(&cm->rst_info[plane], tile_row,
+                                        tile_col);
+        const int tile_stripe0 =
+            get_top_stripe_idx_in_tile(tile_row, 0, cm,
+                                       RESTORATION_PROC_UNIT_SIZE,
+                                       RESTORATION_UNIT_OFFSET);
+        const int hunits_per_tile =
+            ctxt[plane].rsi->horz_units_per_tile[tile_col];
+        const int tile_h = tile_rect.bottom - tile_rect.top;
+        int y0 = 0, lr_unit_row = 0;
+
+        // Loop over tile height in steps of LR unit size.
+        while (y0 < tile_h) {
+          int remaining_h = tile_h - y0;
+          int lru_height = (lr_unit_row ==
+                            ctxt[plane].rsi->vert_units_per_tile[tile_row] - 1)
+                               ? remaining_h
+                               : unit_size;
+          RestorationTileLimits limits;
+          limits.v_start = tile_rect.top + y0;
+          limits.v_end = tile_rect.top + y0 + lru_height;
+          assert(limits.v_end <= tile_rect.bottom);
+          if (limits.v_start == tile_rect.top) {
+            const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
+            if (limits.v_end < tile_rect.bottom) limits.v_end -= voffset;
+            lru_height = limits.v_end - limits.v_start;
+          }
+
+          RestorationTileLimits remaining_stripes = limits;
+          int unit_row = 0;
+          int unit_h = limits.v_end - limits.v_start;
+          const int tile_w = tile_rect.right - tile_rect.left;
+          int lru_none_count = 0;
+          int lru_row_work = 0;
+
+          // Summarise the horizontal units of this LRU row once; every stripe
+          // slice of the row shares the same unit descriptors.
+          {
+            int x0 = 0, stripe_col = 0;
+            while (x0 < tile_w) {
+              const int remaining_w = tile_w - x0;
+              const int lru_width =
+                  (stripe_col == hunits_per_tile - 1) ? remaining_w : unit_size;
+
+              limits.h_start = tile_rect.left + x0;
+              limits.h_end = tile_rect.left + x0 + lru_width;
+              assert(limits.h_end <= tile_rect.right);
+              const int unit_idx =
+                  unit_idx0 + lr_unit_row * unit_stride + stripe_col;
+              const RestorationUnitInfo *lr_unit_info =
+                  &ctxt[plane].rsi->unit_info[unit_idx];
+              const RestorationType unit_rtype = lr_unit_info->restoration_type;
+              if (unit_rtype == RESTORE_NONE) lru_none_count++;
+              lru_row_work += lru_width * lr_unit_cost(unit_rtype, is_uv);
+              x0 += lru_width;
+              ++stripe_col;
+            }
+          }
+
+          while (unit_row < unit_h) {
+            remaining_stripes.v_start = limits.v_start + unit_row;
+            const int full_stripe_height = RESTORATION_PROC_UNIT_SIZE >> ss_y;
+            const int runit_offset = RESTORATION_UNIT_OFFSET >> ss_y;
+            const int rel_tile_stripe =
+                (remaining_stripes.v_start - tile_rect.top + runit_offset) /
+                full_stripe_height;
+            const int nominal_stripe_height =
+                full_stripe_height -
+                ((rel_tile_stripe == 0) ? runit_offset : 0);
+            const int proc_height =
+                AVMMIN(nominal_stripe_height,
+                       remaining_stripes.v_end - remaining_stripes.v_start);
+
+            if (job_counter >= lr_sync->rows) return 0;
+            lr_job_queue[job_counter].lr_unit_row = lr_unit_row;
+            lr_job_queue[job_counter].plane = plane;
+            lr_job_queue[job_counter].limits = limits;
+            lr_job_queue[job_counter].remaining_stripes = remaining_stripes;
+            lr_job_queue[job_counter].tile_rect = tile_rect;
+            lr_job_queue[job_counter].tile_row = tile_row;
+            lr_job_queue[job_counter].tile_col = tile_col;
+            lr_job_queue[job_counter].proc_height = proc_height;
+            lr_job_queue[job_counter].start_height = unit_row;
+            lr_job_queue[job_counter].none_type_count = lru_none_count;
+            lr_job_queue[job_counter].work_estimate =
+                lru_row_work * proc_height;
+            lr_job_queue[job_counter].order = job_counter;
+            lr_job_queue[job_counter].unit_idx0 = unit_idx0;
+            lr_job_queue[job_counter].tile_stripe0 = tile_stripe0;
+            lr_job_queue[job_counter].hunits_per_tile = hunits_per_tile;
+            lr_job_queue[job_counter].unit_stride = unit_stride;
+            lr_job_queue[job_counter].unit_size = unit_size;
+            job_counter++;
+            lr_sync->jobs_enqueued++;
+            unit_row += proc_height;
+          }
+          y0 += lru_height;
+          ++lr_unit_row;
+        }
+      }
+    }
+  }
+
+  qsort(lr_sync->job_queue, lr_sync->jobs_enqueued,
+        sizeof(lr_sync->job_queue[0]), compare_lr_work_proc);
+  return 1;
+}
+
+static AV2LrMTInfo *get_lr_job_info_enc(AV2LrSync *lr_sync) {
+  AV2LrMTInfo *cur_job_info = NULL;
+
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(lr_sync->job_mutex);
+
+  if (lr_sync->jobs_dequeued < lr_sync->jobs_enqueued) {
+    cur_job_info = lr_sync->job_queue + lr_sync->jobs_dequeued;
+    lr_sync->jobs_dequeued++;
+  }
+
+  pthread_mutex_unlock(lr_sync->job_mutex);
+#else
+  (void)lr_sync;
+#endif
+
+  return cur_job_info;
+}
+
 static AV2LrMTInfo *get_lr_job_info(AV2LrSync *lr_sync) {
   AV2LrMTInfo *cur_job_info = NULL;
 
@@ -1097,9 +1459,40 @@ static int loop_restoration_row_worker(void *arg1, void *arg2) {
   return 1;
 }
 
+// Encoder-private restoration row worker: uses the geometry stored in each
+// job descriptor instead of rebuilding it from tile lookup helpers.
+static int loop_restoration_row_worker_enc(void *arg1, void *arg2) {
+  AV2LrSync *const lr_sync = (AV2LrSync *)arg1;
+  LRWorkerData *lrworkerdata = (LRWorkerData *)arg2;
+  AV2LrStruct *lr_ctxt = (AV2LrStruct *)lrworkerdata->lr_ctxt;
+  FilterFrameCtxt *ctxt = lr_ctxt->ctxt;
+  AV2_COMMON *cm = lrworkerdata->cm;
+
+  while (1) {
+    AV2LrMTInfo *cur_job_info = get_lr_job_info_enc(lr_sync);
+    if (cur_job_info == NULL) break;
+
+    const int lr_unit_row = cur_job_info->lr_unit_row;
+    const int start_height = cur_job_info->start_height;
+    const int proc_height = cur_job_info->proc_height;
+    const int plane = cur_job_info->plane;
+
+    av2_foreach_rest_unit_in_tile_row(
+        &cur_job_info->limits, &cur_job_info->remaining_stripes,
+        &cur_job_info->tile_rect, lr_unit_row, start_height, proc_height,
+        cur_job_info->unit_size, cur_job_info->unit_idx0,
+        cur_job_info->hunits_per_tile, cur_job_info->unit_stride,
+        cur_job_info->tile_stripe0, &ctxt[plane],
+        lrworkerdata->scratch_buf);
+  }
+  (void)cm;
+  return 1;
+}
+
 static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
                                            AVxWorker *workers, int nworkers,
-                                           AV2LrSync *lr_sync, AV2_COMMON *cm) {
+                                           AV2LrSync *lr_sync, AV2_COMMON *cm,
+                                           int enc_mode) {
   FilterFrameCtxt *ctxt = lr_ctxt->ctxt;
 
   uint16_t *luma = NULL;
@@ -1137,56 +1530,59 @@ static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
         cm->mi_params.wiener_class_id_stride[plane];
     ctxt[plane].tskip_zero_flag = 0;
 
-    TileInfo tile_info;
-    const int ss_y = is_uv && cm->seq_params.subsampling_y;
-    for (int tile_row = 0; tile_row < num_tile_rows; ++tile_row) {
-      for (int tile_col = 0; tile_col < num_tile_cols; ++tile_col) {
-        av2_tile_init(&tile_info, cm, tile_row, tile_col);
-        AV2PixelRect tile_rect = av2_get_tile_rect(&tile_info, cm, is_uv);
-        const int tile_h = tile_rect.bottom - tile_rect.top;
+    if (!enc_mode) {
+      TileInfo tile_info;
+      const int ss_y = is_uv && cm->seq_params.subsampling_y;
+      for (int tile_row = 0; tile_row < num_tile_rows; ++tile_row) {
+        for (int tile_col = 0; tile_col < num_tile_cols; ++tile_col) {
+          av2_tile_init(&tile_info, cm, tile_row, tile_col);
+          AV2PixelRect tile_rect = av2_get_tile_rect(&tile_info, cm, is_uv);
+          const int tile_h = tile_rect.bottom - tile_rect.top;
 
-        int y0 = 0, lr_unit_row = 0;
-        // Loop over tile height in steps of LR unit size.
-        while (y0 < tile_h) {
-          int remaining_h = tile_h - y0;
-          int lru_height =
-              (lr_unit_row ==
-               cm->rst_info[plane].vert_units_per_tile[tile_row] - 1)
-                  ? remaining_h
-                  : cm->rst_info[plane].restoration_unit_size;
-          RestorationTileLimits limits;
-          limits.v_start = tile_rect.top + y0;
-          limits.v_end = tile_rect.top + y0 + lru_height;
-          if (limits.v_start == tile_rect.top) {
-            const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
-            if (limits.v_end < tile_rect.bottom) limits.v_end -= voffset;
-            lru_height = limits.v_end - limits.v_start;
+          int y0 = 0, lr_unit_row = 0;
+          // Loop over tile height in steps of LR unit size.
+          while (y0 < tile_h) {
+            int remaining_h = tile_h - y0;
+            int lru_height =
+                (lr_unit_row ==
+                 cm->rst_info[plane].vert_units_per_tile[tile_row] - 1)
+                    ? remaining_h
+                    : cm->rst_info[plane].restoration_unit_size;
+            RestorationTileLimits limits;
+            limits.v_start = tile_rect.top + y0;
+            limits.v_end = tile_rect.top + y0 + lru_height;
+            if (limits.v_start == tile_rect.top) {
+              const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
+              if (limits.v_end < tile_rect.bottom) limits.v_end -= voffset;
+              lru_height = limits.v_end - limits.v_start;
+            }
+
+            RestorationTileLimits remaining_stripes = limits;
+            int unit_row = 0;
+            int unit_h = limits.v_end - limits.v_start;
+
+            // Loop over LRU height in steps of stripe_height. Count the
+            // total number of rows in steps of stripe height.
+            while (unit_row < unit_h) {
+              remaining_stripes.v_start = limits.v_start + unit_row;
+              const int full_stripe_height =
+                  RESTORATION_PROC_UNIT_SIZE >> ss_y;
+              const int runit_offset = RESTORATION_UNIT_OFFSET >> ss_y;
+              const int rel_tile_stripe =
+                  (remaining_stripes.v_start - tile_rect.top + runit_offset) /
+                  full_stripe_height;
+              const int nominal_stripe_height =
+                  full_stripe_height -
+                  ((rel_tile_stripe == 0) ? runit_offset : 0);
+              const int height =
+                  AVMMIN(nominal_stripe_height,
+                         remaining_stripes.v_end - remaining_stripes.v_start);
+              num_rows_lr++;
+              unit_row += height;
+            }
+            y0 += lru_height;
+            ++lr_unit_row;
           }
-
-          RestorationTileLimits remaining_stripes = limits;
-          int unit_row = 0;
-          int unit_h = limits.v_end - limits.v_start;
-
-          // Loop over LRU height in steps of stripe_height. Count the
-          // total number of rows in steps of stripe height.
-          while (unit_row < unit_h) {
-            remaining_stripes.v_start = limits.v_start + unit_row;
-            const int full_stripe_height = RESTORATION_PROC_UNIT_SIZE >> ss_y;
-            const int runit_offset = RESTORATION_UNIT_OFFSET >> ss_y;
-            const int rel_tile_stripe =
-                (remaining_stripes.v_start - tile_rect.top + runit_offset) /
-                full_stripe_height;
-            const int nominal_stripe_height =
-                full_stripe_height -
-                ((rel_tile_stripe == 0) ? runit_offset : 0);
-            const int height =
-                AVMMIN(nominal_stripe_height,
-                       remaining_stripes.v_end - remaining_stripes.v_start);
-            num_rows_lr++;
-            unit_row += height;
-          }
-          y0 += lru_height;
-          ++lr_unit_row;
         }
       }
     }
@@ -1196,19 +1592,39 @@ static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
   int i;
   static_assert(MAX_MB_PLANE == 3, "");
 
-  if (num_rows_lr != lr_sync->rows || num_workers > lr_sync->num_workers) {
-    av2_loop_restoration_dealloc(lr_sync, num_workers);
-    loop_restoration_alloc(lr_sync, cm, num_workers, num_rows_lr);
+  if (enc_mode) {
+    int capacity = count_lr_jobs_upper(cm, num_planes);
+    if (capacity <= 0) capacity = 1;
+    for (int attempt = 0;; ++attempt) {
+      if (capacity > lr_sync->rows || num_workers > lr_sync->num_workers) {
+        const int new_capacity =
+            capacity > lr_sync->rows ? capacity : lr_sync->rows;
+        const int old_workers = lr_sync->num_workers;
+        av2_loop_restoration_dealloc(lr_sync,
+                                     old_workers > 0 ? old_workers : num_workers);
+        loop_restoration_alloc(lr_sync, cm, num_workers, new_capacity);
+      }
+      if (enqueue_lr_jobs_enc(lr_sync, lr_ctxt, cm)) break;
+      capacity = lr_sync->rows * 2 + 1;
+      if (attempt > 2)
+        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                           "Restoration job queue capacity overflow");
+    }
+  } else {
+    if (num_rows_lr != lr_sync->rows || num_workers > lr_sync->num_workers) {
+      av2_loop_restoration_dealloc(lr_sync, num_workers);
+      loop_restoration_alloc(lr_sync, cm, num_workers, num_rows_lr);
+    }
+    enqueue_lr_jobs(lr_sync, lr_ctxt, cm);
   }
-
-  enqueue_lr_jobs(lr_sync, lr_ctxt, cm);
 
   // Set up looprestoration thread data.
   for (i = 0; i < num_workers; ++i) {
     AVxWorker *const worker = &workers[i];
     lr_sync->lrworkerdata[i].lr_ctxt = (void *)lr_ctxt;
     lr_sync->lrworkerdata[i].cm = cm;
-    worker->hook = loop_restoration_row_worker;
+    worker->hook = enc_mode ? loop_restoration_row_worker_enc
+                            : loop_restoration_row_worker;
     worker->data1 = lr_sync;
     worker->data2 = &lr_sync->lrworkerdata[i];
 
@@ -1241,7 +1657,25 @@ void av2_loop_restoration_filter_frame_mt(YV12_BUFFER_CONFIG *frame,
                                          optimized_lr, num_planes);
 
   foreach_rest_unit_in_planes_mt(loop_rest_ctxt, workers, num_workers, lr_sync,
-                                 cm);
+                                 cm, 0);
+  av2_loop_restoration_copy_planes(loop_rest_ctxt, cm, num_planes);
+}
+
+// Encoder-private entry point; the shared decoder path above is unchanged.
+void av2_loop_restoration_filter_frame_mt_enc(
+    YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm, int optimized_lr,
+    AVxWorker *workers, int num_workers, AV2LrSync *lr_sync, void *lr_ctxt) {
+  assert(!cm->features.all_lossless);
+
+  const int num_planes = av2_num_planes(cm);
+
+  AV2LrStruct *loop_rest_ctxt = (AV2LrStruct *)lr_ctxt;
+
+  av2_loop_restoration_filter_frame_init(loop_rest_ctxt, frame, cm,
+                                         optimized_lr, num_planes);
+
+  foreach_rest_unit_in_planes_mt(loop_rest_ctxt, workers, num_workers, lr_sync,
+                                 cm, 1);
   av2_loop_restoration_copy_planes(loop_rest_ctxt, cm, num_planes);
 }
 

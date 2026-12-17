@@ -3819,7 +3819,7 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
         cm->rst_info[1].frame_restoration_type != RESTORE_NONE ||
         cm->rst_info[2].frame_restoration_type != RESTORE_NONE) {
       if (num_workers > 1 && !cm->seq_params.disable_loopfilters_across_tiles)
-        av2_loop_restoration_filter_frame_mt(
+        av2_loop_restoration_filter_frame_mt_enc(
             &cm->cur_frame->buf, cm, 0, mt_info->workers, num_workers,
             &mt_info->lr_row_sync, &cpi->lr_ctxt);
       else
@@ -3975,7 +3975,7 @@ static void loopfilter_frame(AV2_COMP *cpi, AV2_COMMON *cm) {
       lf->apply_deblocking_filter_v;
   if (lf->apply_deblocking_filter[0] || lf->apply_deblocking_filter[1]) {
     if (num_workers > 1)
-      av2_loop_filter_frame_mt(&cm->cur_frame->buf, cm, xd, 0, num_planes, 0,
+      av2_loop_filter_frame_mt_enc(&cm->cur_frame->buf, cm, xd, 0, num_planes, 0,
                                mt_info->workers, num_workers,
                                &mt_info->lf_row_sync);
     else

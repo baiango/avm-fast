@@ -139,7 +139,7 @@ static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
                                      int dst_stride, const uint16_t *backup,
                                      int backup_stride, int copy_w,
                                      int copy_h, int64_t abort_bound,
-                                     int *aborted) {
+                                     int64_t *lower_bound, int *aborted) {
   int64_t total_sse = 0;
   int stopped = 0;
   for (int y = 0; y < copy_h; y++) {
@@ -151,6 +151,7 @@ static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
     memcpy(dst + y * dst_stride, backup + y * backup_stride,
            copy_w * sizeof(*dst));
   }
+  if (lower_bound != NULL) *lower_bound = total_sse;
   if (aborted != NULL) *aborted = stopped;
   return stopped ? abort_bound : total_sse;
 }
@@ -232,23 +233,26 @@ static void restore_plane_rows(uint16_t *dst, int dst_stride,
 static int64_t get_sse_and_restore_plane_active(
     const YV12_BUFFER_CONFIG *sd, YV12_BUFFER_CONFIG *buf,
     const YV12_BUFFER_CONFIG *backup, int plane, int64_t abort_bound,
-    int *aborted) {
+    int64_t *lower_bound, int *aborted) {
   switch (plane) {
     case AVM_PLANE_Y:
       return sse_and_restore_plane(
           sd->y_buffer, sd->y_stride, sd->y_crop_width, sd->y_crop_height,
           buf->y_buffer, buf->y_stride, backup->y_buffer, backup->y_stride,
-          backup->y_width, backup->y_height, abort_bound, aborted);
+          backup->y_width, backup->y_height, abort_bound, lower_bound,
+          aborted);
     case AVM_PLANE_U:
       return sse_and_restore_plane(
           sd->u_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
           buf->u_buffer, buf->uv_stride, backup->u_buffer, backup->uv_stride,
-          backup->uv_width, backup->uv_height, abort_bound, aborted);
+          backup->uv_width, backup->uv_height, abort_bound, lower_bound,
+          aborted);
     case AVM_PLANE_V:
       return sse_and_restore_plane(
           sd->v_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
           buf->v_buffer, buf->uv_stride, backup->v_buffer, backup->uv_stride,
-          backup->uv_width, backup->uv_height, abort_bound, aborted);
+          backup->uv_width, backup->uv_height, abort_bound, lower_bound,
+          aborted);
     default:
       assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
       return 0;
@@ -307,9 +311,16 @@ typedef struct {
 } DeblockTrialEntry;
 
 #define DEBLOCK_TRIAL_CACHE_SIZE 256
+#define DEBLOCK_REJECT_CACHE_SIZE 256
+typedef struct {
+  DeblockTrialKey key;
+  int64_t lower_bound;
+} DeblockRejectEntry;
 typedef struct {
   int count;
   DeblockTrialEntry entries[DEBLOCK_TRIAL_CACHE_SIZE];
+  int reject_count;
+  DeblockRejectEntry rejects[DEBLOCK_REJECT_CACHE_SIZE];
 } DeblockTrialCache;
 
 static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
@@ -328,6 +339,37 @@ static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
   key->delta_side_v = cm->lf.delta_side_v;
   key->apply_deblocking_filter_u = cm->lf.apply_deblocking_filter_u;
   key->apply_deblocking_filter_v = cm->lf.apply_deblocking_filter_v;
+}
+
+static void record_deblock_reject(DeblockTrialCache *cache,
+                                  const DeblockTrialKey *key,
+                                  int64_t lower_bound) {
+  if (cache == NULL) return;
+  for (int i = 0; i < cache->reject_count; ++i) {
+    if (memcmp(&cache->rejects[i].key, key, sizeof(*key)) == 0) {
+      if (lower_bound > cache->rejects[i].lower_bound) {
+        cache->rejects[i].lower_bound = lower_bound;
+      }
+      return;
+    }
+  }
+  if (cache->reject_count < DEBLOCK_REJECT_CACHE_SIZE) {
+    cache->rejects[cache->reject_count].key = *key;
+    cache->rejects[cache->reject_count].lower_bound = lower_bound;
+    cache->reject_count++;
+  }
+}
+
+static int lookup_deblock_reject(const DeblockTrialCache *cache,
+                                 const DeblockTrialKey *key,
+                                 int64_t abort_bound) {
+  if (cache == NULL || abort_bound < 0) return 0;
+  for (int i = 0; i < cache->reject_count; ++i) {
+    if (memcmp(&cache->rejects[i].key, key, sizeof(*key)) == 0) {
+      return abort_bound <= cache->rejects[i].lower_bound;
+    }
+  }
+  return 0;
 }
 
 static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
@@ -353,8 +395,14 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
       }
     }
   }
-
+  if (lookup_deblock_reject(cache, &key, abort_bound)) {
+    av2_loop_filter_frame_init(cm, plane, plane + 1);
+    if (aborted != NULL) *aborted = 1;
+    return abort_bound;
+  }
   int trial_aborted = 0;
+  int64_t trial_lower_bound = 0;
+
   if (num_workers <= 1 && !cm->bru.enabled && abort_bound >= 0) {
     DeblockPlaneView v;
     get_deblock_plane_view(sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane,
@@ -392,6 +440,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
         const int restore_h = AVMMIN(v.copy_h, end_y + 16);
         restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
                            v.copy_w, restore_h);
+        record_deblock_reject(cache, &key, partial_sse);
         if (aborted != NULL) *aborted = 1;
         return abort_bound;
       }
@@ -416,7 +465,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     if (!cm->bru.enabled) {
       filt_err = get_sse_and_restore_plane_active(
           sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, abort_bound,
-          &trial_aborted);
+          &trial_lower_bound, &trial_aborted);
     } else {
       filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
       yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
@@ -426,7 +475,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                           plane + 1, partial_frame);
     if (!cm->bru.enabled) {
       filt_err = get_sse_and_restore_plane_active(
-          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, -1, NULL);
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, -1, NULL, NULL);
     } else {
       filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
       // Re-instate the unfiltered frame
@@ -435,6 +484,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
   }
 
   if (trial_aborted) {
+    record_deblock_reject(cache, &key, trial_lower_bound);
     if (aborted != NULL) *aborted = 1;
   } else if (cache != NULL &&
              cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
@@ -670,6 +720,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     // filter parameters can be replayed across directional passes.
     DeblockTrialCache trial_cache;
     trial_cache.count = 0;
+    trial_cache.reject_count = 0;
 
     // luma
     // Snapshot the unfiltered luma plane once; every trial restores it.

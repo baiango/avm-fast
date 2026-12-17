@@ -3063,18 +3063,24 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   job.scratch = (RestSearchCtxt *)rsc->lfmt_scratch;
   job.rlbs = rsc->lfmt_rlbs;
 
+  // Each unit writes its own stats slot; an empty partition adds nothing, so
+  // skip workers that would receive no units (and their rendezvous).
+  const int active = AVMMIN(nthreads, job.num_units);
+  assert(active >= 1);
+  job.nthreads = active;
+
   // Pre-size the stats vector: each worker writes the slot belonging to its
   // RU (by bitstream order), so no concurrent push_back is needed.
   avm_vector_resize(rsc->wienerns_stats, job.num_units);
   assert(rsc->wienerns_stats->size == (size_t)job.num_units);
 
   LfmtWorkerCtx wctx[MAX_NUM_THREADS];
-  for (int i = 0; i < nthreads; ++i) {
+  for (int i = 0; i < active; ++i) {
     wctx[i].job = &job;
     wctx[i].worker_idx = i;
   }
 
-  for (int i = 1; i < nthreads; ++i) {
+  for (int i = 1; i < active; ++i) {
     AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
     worker->hook = lfmt_worker_hook;
     worker->data1 = &wctx[i];
@@ -3083,7 +3089,7 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   }
   // Main thread participates as worker 0.
   lfmt_worker_hook(&wctx[0], NULL);
-  for (int i = 1; i < nthreads; ++i) {
+  for (int i = 1; i < active; ++i) {
     AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
     if (!winterface->sync(worker)) {
       assert(0 && "AV2_LFMT worker failed");
@@ -3495,12 +3501,32 @@ static AVM_INLINE void update_cost_one_unit(
   results->total_sse += distortion_none;
 }
 
+// Right-sizes the worker count for one frame-filter cost pass. Each unit
+// filters a full restoration unit, so the pass work is proportional to the
+// plane area. Keep enough work per worker to amortise the rendezvous (~20 us);
+// below one worker's minimum, run the pass serially on the shared plane.
+#define LFMT_COST_MIN_PIXELS_PER_WORKER (16 * 1024)
+static int lfmt_cost_num_workers(const RestSearchCtxt *rsc, int num_slots) {
+  const int max_threads = AVMMIN(rsc->lfmt_nthreads, num_slots);
+  const int64_t plane_pixels =
+      (int64_t)rsc->plane_width * (int64_t)rsc->plane_height;
+  int active = (int)((plane_pixels + LFMT_COST_MIN_PIXELS_PER_WORKER - 1) /
+                     LFMT_COST_MIN_PIXELS_PER_WORKER);
+  if (active < 1) active = 1;
+  if (active > max_threads) active = max_threads;
+  return active;
+}
+
 static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   lfmt_boost_worker_qos();
   LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
   LfmtJob *job = wctx->job;
   const int idx = wctx->worker_idx;
+  const int begin = (int)(((int64_t)job->num_units * idx) / job->nthreads);
+  const int end =
+      (int)(((int64_t)job->num_units * (idx + 1)) / job->nthreads);
+  if (begin >= end) return 1;
   // Populate this worker's private plane before its first use in this plane's
   // cost passes.
   lfmt_fill_dgd_copy(job->base, idx);
@@ -3514,9 +3540,6 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
   RestorationUnitInfo rui = *job->cost_rui;
   RdResults results = { 0 };
 
-  const int begin = (int)(((int64_t)job->num_units * idx) / job->nthreads);
-  const int end =
-      (int)(((int64_t)job->num_units * (idx + 1)) / job->nthreads);
   for (int slot = begin; slot < end; ++slot) {
     RstUnitStats *unit_stats_ptr =
         (RstUnitStats *)job->base->wienerns_stats->data + slot;
@@ -3534,9 +3557,10 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
                                               double *work_cost_array,
                                               int fill_stat_distortion,
                                               int64_t bits_none,
-                                              int64_t bits_wienerns) {
+                                              int64_t bits_wienerns,
+                                              int active_threads) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  const int nthreads = rsc->lfmt_nthreads;
+  const int nthreads = active_threads;
   assert(nthreads >= 2 && nthreads <= MAX_NUM_THREADS);
 
   lfmt_prepare_dgd_copies(rsc);
@@ -3634,9 +3658,12 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
   RdResults results = { 0 };
   const int num_slots = (int)rsc->wienerns_stats->size;
   if (rsc->lfmt_nthreads > 1 && num_slots > 1) {
-    return lfmt_update_cost_and_weights(rsc, rui, work_cost_array,
-                                        fill_stat_distortion, bits_none,
-                                        bits_wienerns);
+    const int active = lfmt_cost_num_workers(rsc, num_slots);
+    if (active > 1) {
+      return lfmt_update_cost_and_weights(rsc, rui, work_cost_array,
+                                          fill_stat_distortion, bits_none,
+                                          bits_wienerns, active);
+    }
   }
   int stat_slot = -1;
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {

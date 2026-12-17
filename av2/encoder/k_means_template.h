@@ -98,6 +98,9 @@ void RENAME(av2_k_means)(const int *data, int *centroids, uint8_t *indices,
     memcpy(pre_indices, indices, sizeof(pre_indices[0]) * n);
 
     RENAME(calc_centroids)(data, centroids, indices, n, k);
+    if (!memcmp(centroids, pre_centroids,
+                sizeof(pre_centroids[0]) * k * AV2_K_MEANS_DIM))
+      break;
     this_dist = RENAME(av2_calc_indices)(data, centroids, indices, n, k);
 
     if (this_dist > pre_dist) {
@@ -106,9 +109,6 @@ void RENAME(av2_k_means)(const int *data, int *centroids, uint8_t *indices,
       memcpy(indices, pre_indices, sizeof(pre_indices[0]) * n);
       break;
     }
-    if (!memcmp(centroids, pre_centroids,
-                sizeof(pre_centroids[0]) * k * AV2_K_MEANS_DIM))
-      break;
   }
 }
 #undef RENAME_

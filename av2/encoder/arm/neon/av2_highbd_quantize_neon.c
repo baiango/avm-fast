@@ -42,91 +42,95 @@ void av2_highbd_quantize_fp_neon(
   const int64x2_t dq_shift_v = vdupq_n_s64(-QUANT_TABLE_BITS);
   const int64x2_t dq_round = vdupq_n_s64(1 << (QUANT_TABLE_BITS - 1));
   const int64x2_t abs_shift_v = vdupq_n_s64(abs_shift);
+
   const int32x4_t one = vdupq_n_s32(1);
   int32x4_t eob_acc = vdupq_n_s32(0);
 
+  // Peel the mixed DC/AC group, then run a homogeneous AC loop with
+  // broadcast parameter vectors.
+  const int32_t log_round0 = ROUND_POWER_OF_TWO(round_ptr[0], log_scale);
+  const int32_t log_round1 = ROUND_POWER_OF_TWO(round_ptr[1], log_scale);
+  const int32x4_t ac_round = vdupq_n_s32(log_round1);
+  const int32x4_t ac_quant = vdupq_n_s32(quant_ptr[1]);
+  const int32x4_t ac_dequant = vdupq_n_s32(dequant_ptr[1]);
+
+#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_QUANT, V_DEQUANT)               \
+  do {                                                                     \
+    const intptr_t idx_ = (IDX);                                           \
+    const int32x4_t round_ = (V_ROUND);                                    \
+    const int32x4_t quant_ = (V_QUANT);                                    \
+    const int32x4_t dequant_ = (V_DEQUANT);                                \
+    const int32x4_t coeff_ = vld1q_s32(coeff_ptr + idx_);                  \
+    const int32x4_t sign_ = vshrq_n_s32(coeff_, 31);                       \
+    const int32x4_t abs_coeff_ = vabsq_s32(coeff_);                        \
+    int64x2_t abs_s_lo_ =                                                  \
+        vshlq_s64(vmovl_s32(vget_low_s32(abs_coeff_)), abs_shift_v);       \
+    int64x2_t abs_s_hi_ =                                                  \
+        vshlq_s64(vmovl_s32(vget_high_s32(abs_coeff_)), abs_shift_v);      \
+    int64x2_t dq_lo_ = vmovl_s32(vget_low_s32(dequant_));                  \
+    int64x2_t dq_hi_ = vmovl_s32(vget_high_s32(dequant_));                 \
+    if (use_tcq) {                                                         \
+      abs_s_lo_ = vaddq_s64(vshlq_n_s64(abs_s_lo_, 3), abs_s_lo_);         \
+      abs_s_hi_ = vaddq_s64(vshlq_n_s64(abs_s_hi_, 3), abs_s_hi_);         \
+      dq_lo_ = vaddq_s64(vshlq_n_s64(dq_lo_, 3), vshlq_n_s64(dq_lo_, 1));  \
+      dq_hi_ = vaddq_s64(vshlq_n_s64(dq_hi_, 3), vshlq_n_s64(dq_hi_, 1));  \
+    }                                                                      \
+    const uint32x4_t keep_ =                                               \
+        vcombine_u32(vmovn_u64(vcgeq_s64(abs_s_lo_, dq_lo_)),              \
+                     vmovn_u64(vcgeq_s64(abs_s_hi_, dq_hi_)));             \
+    const int64x2_t q_lo_ = vshlq_s64(                                     \
+        vaddq_s64(vmull_s32(vget_low_s32(abs_coeff_),                      \
+                            vget_low_s32(quant_)),                         \
+                  vmull_s32(vget_low_s32(round_),                          \
+                            vget_low_s32(quant_))),                        \
+        shift_v);                                                          \
+    const int64x2_t q_hi_ = vshlq_s64(                                     \
+        vaddq_s64(vmull_s32(vget_high_s32(abs_coeff_),                     \
+                            vget_high_s32(quant_)),                        \
+                  vmull_s32(vget_high_s32(round_),                         \
+                            vget_high_s32(quant_))),                       \
+        shift_v);                                                          \
+    int32x4_t abs_q_ = vcombine_s32(vmovn_s64(q_lo_), vmovn_s64(q_hi_));   \
+    abs_q_ = vreinterpretq_s32_u32(                                        \
+        vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                  \
+    const int64x2_t dp_lo_ =                                               \
+        vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_));           \
+    const int64x2_t dp_hi_ =                                               \
+        vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_));         \
+    const int64x2_t dq2_lo_ =                                              \
+        vshlq_s64(vaddq_s64(dp_lo_, dq_round), dq_shift_v);                \
+    const int64x2_t dq2_hi_ =                                              \
+        vshlq_s64(vaddq_s64(dp_hi_, dq_round), dq_shift_v);                \
+    int32x4_t dq_ = vcombine_s32(vmovn_s64(dq2_lo_), vmovn_s64(dq2_hi_));  \
+    if (dq_shift > 0) dq_ = vshlq_s32(dq_, vdupq_n_s32(-dq_shift));        \
+    const int32x4_t q_out_ = vsubq_s32(veorq_s32(abs_q_, sign_), sign_);   \
+    const int32x4_t dq_out_ = vsubq_s32(veorq_s32(dq_, sign_), sign_);     \
+    vst1q_s32(qcoeff_ptr + idx_, q_out_);                                  \
+    vst1q_s32(dqcoeff_ptr + idx_, dq_out_);                                \
+    const int16x4_t iscan16_ = vld1_s16(iscan + idx_);                     \
+    const int32x4_t iscan32_ = vmovl_s16(iscan16_);                        \
+    const uint32x4_t abs_q_u_ = vreinterpretq_u32_s32(abs_q_);              \
+    const uint32x4_t nz_ = vtstq_u32(abs_q_u_, abs_q_u_);                  \
+    const int32x4_t nz_eob_ = vandq_s32(                                        \
+        vaddq_s32(iscan32_, one), vreinterpretq_s32_u32(nz_));             \
+    eob_acc = vmaxq_s32(eob_acc, nz_eob_);                                 \
+  } while (0)
+
   intptr_t i = 0;
-  // DC uses the scalar params at index 0, all AC coefficients use index 1.
-  for (; i + 4 <= n_coeffs; i += 4) {
-    int32x4_t round =
-        i == 0 ? vld1q_s32(round_ptr) : vdupq_n_s32(round_ptr[1]);
-    if (log_scale > 0) {
-      round = vshlq_s32(
-          vaddq_s32(round, vdupq_n_s32(1 << (log_scale - 1))),
-          vdupq_n_s32(-log_scale));
-    }
+  if (n_coeffs >= 4) {
+    const int32x4_t round =
+        vsetq_lane_s32(log_round0, ac_round, 0);
     const int32x4_t quant =
-        i == 0 ? vld1q_s32(quant_ptr) : vdupq_n_s32(quant_ptr[1]);
+        vsetq_lane_s32(quant_ptr[0], ac_quant, 0);
     const int32x4_t dequant =
-        i == 0 ? vld1q_s32(dequant_ptr) : vdupq_n_s32(dequant_ptr[1]);
-
-    const int32x4_t coeff = vld1q_s32(coeff_ptr + i);
-    const int32x4_t sign = vshrq_n_s32(coeff, 31);
-    const int32x4_t abs_coeff = vabsq_s32(coeff);
-
-    // Deadzone test. Use 64-bit arithmetic to match the C reference exactly.
-    int64x2_t abs_s_lo = vshlq_s64(vmovl_s32(vget_low_s32(abs_coeff)),
-                                   abs_shift_v);
-    int64x2_t abs_s_hi = vshlq_s64(vmovl_s32(vget_high_s32(abs_coeff)),
-                                   abs_shift_v);
-    int64x2_t dq_lo = vmovl_s32(vget_low_s32(dequant));
-    int64x2_t dq_hi = vmovl_s32(vget_high_s32(dequant));
-    if (use_tcq) {
-      abs_s_lo = vaddq_s64(vshlq_n_s64(abs_s_lo, 3), abs_s_lo);
-      abs_s_hi = vaddq_s64(vshlq_n_s64(abs_s_hi, 3), abs_s_hi);
-      dq_lo = vaddq_s64(vshlq_n_s64(dq_lo, 3), vshlq_n_s64(dq_lo, 1));
-      dq_hi = vaddq_s64(vshlq_n_s64(dq_hi, 3), vshlq_n_s64(dq_hi, 1));
+        vsetq_lane_s32(dequant_ptr[0], ac_dequant, 0);
+    QUANTIZE_FP_CHUNK4(0, round, quant, dequant);
+    i = 4;
+    for (; i + 4 <= n_coeffs; i += 4) {
+      QUANTIZE_FP_CHUNK4(i, ac_round, ac_quant, ac_dequant);
     }
-    const uint32x4_t keep =
-        vcombine_u32(vmovn_u64(vcgeq_s64(abs_s_lo, dq_lo)),
-                     vmovn_u64(vcgeq_s64(abs_s_hi, dq_hi)));
-
-    // Quantization: (abs_coeff + round) * quant >> shift, in 64-bit.
-    // Compute as two 32x32->64 products to avoid needing a 64x64 multiply.
-    const int32x2_t abs_coeff_lo = vget_low_s32(abs_coeff);
-    const int32x2_t abs_coeff_hi = vget_high_s32(abs_coeff);
-    const int32x2_t round_lo = vget_low_s32(round);
-    const int32x2_t round_hi = vget_high_s32(round);
-    const int32x2_t quant_lo = vget_low_s32(quant);
-    const int32x2_t quant_hi = vget_high_s32(quant);
-    const int64x2_t q_lo = vshlq_s64(
-        vaddq_s64(vmull_s32(abs_coeff_lo, quant_lo),
-                  vmull_s32(round_lo, quant_lo)),
-        shift_v);
-    const int64x2_t q_hi = vshlq_s64(
-        vaddq_s64(vmull_s32(abs_coeff_hi, quant_hi),
-                  vmull_s32(round_hi, quant_hi)),
-        shift_v);
-    int32x4_t abs_q =
-        vcombine_s32(vmovn_s64(q_lo), vmovn_s64(q_hi));
-    abs_q = vreinterpretq_s32_u32(vandq_u32(vreinterpretq_u32_s32(abs_q),
-                                            keep));
-
-    // Dequantization: ((abs_q * dequant + round) >> 3) >> log_scale.
-    const int64x2_t dp_lo = vmull_s32(vget_low_s32(abs_q), vget_low_s32(dequant));
-    const int64x2_t dp_hi =
-        vmull_s32(vget_high_s32(abs_q), vget_high_s32(dequant));
-    const int64x2_t dq2_lo =
-        vshlq_s64(vaddq_s64(dp_lo, dq_round), dq_shift_v);
-    const int64x2_t dq2_hi =
-        vshlq_s64(vaddq_s64(dp_hi, dq_round), dq_shift_v);
-    int32x4_t dq = vcombine_s32(vmovn_s64(dq2_lo), vmovn_s64(dq2_hi));
-    if (dq_shift > 0) dq = vshlq_s32(dq, vdupq_n_s32(-dq_shift));
-
-    // Apply the original coefficient sign to both outputs.
-    const int32x4_t q_out = vsubq_s32(veorq_s32(abs_q, sign), sign);
-    const int32x4_t dq_out = vsubq_s32(veorq_s32(dq, sign), sign);
-    vst1q_s32(qcoeff_ptr + i, q_out);
-    vst1q_s32(dqcoeff_ptr + i, dq_out);
-
-    // Accumulate eob using iscan; only non-zero quantized values count.
-    const int16x4_t iscan16 = vld1_s16(iscan + i);
-    const int32x4_t iscan32 = vmovl_s16(iscan16);
-    const uint32x4_t nz = vcgtq_s32(abs_q, vdupq_n_s32(0));
-    const int32x4_t nz_eob =
-        vandq_s32(vaddq_s32(iscan32, one), vreinterpretq_s32_u32(nz));
-    eob_acc = vmaxq_s32(eob_acc, nz_eob);
   }
+#undef QUANTIZE_FP_CHUNK4
 
   // Scalar tail.
   uint16_t eob = (uint16_t)vmaxvq_s32(eob_acc);

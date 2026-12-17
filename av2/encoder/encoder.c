@@ -4579,10 +4579,79 @@ static INLINE bool allow_tip_direct_output(AV2_COMMON *const cm) {
 #define TIP_OUTPUT_EARLY_TERM_MARGIN_PCT 20
 #define TIP_OUTPUT_MIN_BITS 40
 
-static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
-                                                    uint8_t *dest, size_t *size,
-                                                    int64_t *sse, int64_t *rate,
-                                                    int *largest_tile_id) {
+// Distortion of the normally coded frame measured while checking the TIP
+// direct-output early-termination bound. It can be reused for the final TIP
+// decision when the rate still comes from the final packet size.
+typedef struct TipNormalSseCache {
+  int valid;
+  int64_t sse;
+  const YV12_BUFFER_CONFIG *source;
+  const RefCntBuffer *cur_frame;
+  const uint16_t *y_buf;
+  const uint16_t *u_buf;
+  const uint16_t *v_buf;
+  int y_stride;
+  int uv_stride;
+  int source_y_crop_width;
+  int source_y_crop_height;
+  int source_uv_width;
+  int source_uv_height;
+  int recon_y_crop_width;
+  int recon_y_crop_height;
+  int frame_number;
+  int display_order_hint;
+  int bit_depth;
+} TipNormalSseCache;
+
+static INLINE void tip_cache_normal_sse(const AV2_COMP *cpi,
+                                        TipNormalSseCache *cache,
+                                        int64_t sse) {
+  const AV2_COMMON *const cm = &cpi->common;
+  cache->valid = 1;
+  cache->sse = sse;
+  cache->source = cpi->source;
+  cache->cur_frame = cm->cur_frame;
+  cache->y_buf = cm->cur_frame->buf.y_buffer;
+  cache->u_buf = cm->cur_frame->buf.u_buffer;
+  cache->v_buf = cm->cur_frame->buf.v_buffer;
+  cache->y_stride = cm->cur_frame->buf.y_stride;
+  cache->uv_stride = cm->cur_frame->buf.uv_stride;
+  cache->source_y_crop_width = cpi->source->y_crop_width;
+  cache->source_y_crop_height = cpi->source->y_crop_height;
+  cache->source_uv_width = cpi->source->uv_width;
+  cache->source_uv_height = cpi->source->uv_height;
+  cache->recon_y_crop_width = cm->cur_frame->buf.y_crop_width;
+  cache->recon_y_crop_height = cm->cur_frame->buf.y_crop_height;
+  cache->frame_number = cm->current_frame.frame_number;
+  cache->display_order_hint = cm->current_frame.display_order_hint;
+  cache->bit_depth = cm->seq_params.bit_depth;
+}
+
+static INLINE int tip_normal_sse_cache_valid(const AV2_COMP *cpi,
+                                             const TipNormalSseCache *cache) {
+  const AV2_COMMON *const cm = &cpi->common;
+  if (cache == NULL || !cache->valid) return 0;
+  return cache->source == cpi->source && cache->cur_frame == cm->cur_frame &&
+         cache->y_buf == cm->cur_frame->buf.y_buffer &&
+         cache->u_buf == cm->cur_frame->buf.u_buffer &&
+         cache->v_buf == cm->cur_frame->buf.v_buffer &&
+         cache->y_stride == cm->cur_frame->buf.y_stride &&
+         cache->uv_stride == cm->cur_frame->buf.uv_stride &&
+         cache->source_y_crop_width == cpi->source->y_crop_width &&
+         cache->source_y_crop_height == cpi->source->y_crop_height &&
+         cache->source_uv_width == cpi->source->uv_width &&
+         cache->source_uv_height == cpi->source->uv_height &&
+         cache->recon_y_crop_width == cm->cur_frame->buf.y_crop_width &&
+         cache->recon_y_crop_height == cm->cur_frame->buf.y_crop_height &&
+         cache->frame_number == cm->current_frame.frame_number &&
+         cache->display_order_hint ==
+             cm->current_frame.display_order_hint &&
+         cache->bit_depth == cm->seq_params.bit_depth;
+}
+
+static INLINE int compute_tip_direct_output_mode_RD(
+    AV2_COMP *cpi, uint8_t *dest, size_t *size, int64_t *sse, int64_t *rate,
+    int *largest_tile_id, TipNormalSseCache *normal_sse_cache) {
   AV2_COMMON *const cm = &cpi->common;
 
   if (allow_tip_direct_output(cm)) {
@@ -4606,6 +4675,7 @@ static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
           cpi->source->v_buffer, cpi->source->uv_stride,
           cm->cur_frame->buf.v_buffer, cm->cur_frame->buf.uv_stride,
           cpi->source->uv_width, cpi->source->uv_height);
+      tip_cache_normal_sse(cpi, normal_sse_cache, coded_sse);
     }
 
     cm->features.tip_frame_mode = TIP_FRAME_AS_OUTPUT;
@@ -4823,7 +4893,8 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
                                     int64_t *sse, int64_t *rate,
                                     int64_t tip_as_output_sse,
                                     int64_t tip_as_output_rate,
-                                    int *largest_tile_id) {
+                                    int *largest_tile_id,
+                                    const TipNormalSseCache *normal_sse_cache) {
   AV2_COMMON *const cm = &cpi->common;
 
   int64_t tip_as_ref_sse = INT64_MAX;
@@ -4832,15 +4903,19 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
     tip_as_ref_sse = *sse;
     tip_as_ref_rate = *rate;
   } else {
-    tip_as_ref_sse = avm_highbd_get_y_sse(cpi->source, &cm->cur_frame->buf);
-    tip_as_ref_sse += avm_highbd_sse(
-        cpi->source->u_buffer, cpi->source->uv_stride,
-        cm->cur_frame->buf.u_buffer, cm->cur_frame->buf.uv_stride,
-        cpi->source->uv_width, cpi->source->uv_height);
-    tip_as_ref_sse += avm_highbd_sse(
-        cpi->source->v_buffer, cpi->source->uv_stride,
-        cm->cur_frame->buf.v_buffer, cm->cur_frame->buf.uv_stride,
-        cpi->source->uv_width, cpi->source->uv_height);
+    if (tip_normal_sse_cache_valid(cpi, normal_sse_cache)) {
+      tip_as_ref_sse = normal_sse_cache->sse;
+    } else {
+      tip_as_ref_sse = avm_highbd_get_y_sse(cpi->source, &cm->cur_frame->buf);
+      tip_as_ref_sse += avm_highbd_sse(
+          cpi->source->u_buffer, cpi->source->uv_stride,
+          cm->cur_frame->buf.u_buffer, cm->cur_frame->buf.uv_stride,
+          cpi->source->uv_width, cpi->source->uv_height);
+      tip_as_ref_sse += avm_highbd_sse(
+          cpi->source->v_buffer, cpi->source->uv_stride,
+          cm->cur_frame->buf.v_buffer, cm->cur_frame->buf.uv_stride,
+          cpi->source->uv_width, cpi->source->uv_height);
+    }
 
     const int64_t bits = (*size << 3);
     tip_as_ref_rate = (bits << 5);  // To match scale.
@@ -5097,9 +5172,11 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   }
   int64_t tip_as_output_sse = INT64_MAX;
   int64_t tip_as_output_rate = INT64_MAX;
+  TipNormalSseCache normal_sse_cache = { 0 };
 
   compute_tip_direct_output_mode_RD(cpi, dest, size, &tip_as_output_sse,
-                                    &tip_as_output_rate, largest_tile_id);
+                                    &tip_as_output_rate, largest_tile_id,
+                                    &normal_sse_cache);
 
   // TODO(debargha): Fix mv search range on encoder side
   // avm_extend_frame_inner_borders(&cm->cur_frame->buf, av2_num_planes(cm));
@@ -5331,7 +5408,8 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
 
   if (allow_tip_direct_output(cm)) {
     finalize_tip_mode(cpi, dest, size, sse, rate, tip_as_output_sse,
-                      tip_as_output_rate, largest_tile_id);
+                      tip_as_output_rate, largest_tile_id,
+                      &normal_sse_cache);
   }
 
   cpi->last_encoded_frame_order_hint = cm->current_frame.display_order_hint;

@@ -311,6 +311,54 @@ typedef struct RstUnitStats {
   int plane;                                      // debug.
 } RstUnitStats;
 
+// Evaluates d = sse - 2 b^T f + f^T A f from the normal equations with the
+// candidate taps, normalized to pixel-squared units.
+static double estimate_wienerns_distortion(const double *A, const double *b,
+                                           int64_t real_sse,
+                                           const WienerNonsepInfo *filter,
+                                           int num_classes, int num_feat,
+                                           int tap_qstep) {
+  const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
+  const int stride_b = WIENERNS_TAPS_MAX;
+  double scaled = (double)real_sse * (double)tap_qstep * (double)tap_qstep;
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    const int16_t *filter_taps = const_nsfilter_taps(filter, c_id);
+    const double *A_c = A + c_id * stride_A;
+    const double *b_c = b + c_id * stride_b;
+    double del_d = 0;
+    for (int i = 0; i < num_feat; ++i) {
+      double tmp_sum = 0;
+      for (int j = 0; j < num_feat; ++j) {
+        tmp_sum += A_c[i * num_feat + j] * (double)filter_taps[j];
+      }
+      del_d += (tmp_sum - 2.0 * b_c[i] * (double)tap_qstep) *
+               (double)filter_taps[i];
+    }
+    scaled += del_d;
+  }
+  return scaled / ((double)tap_qstep * (double)tap_qstep);
+}
+
+// Returns 1 when the quadratic-model RD cost already exceeds the incumbent.
+// Exact filtering is skipped only for such clearly weak candidates.
+static int wienerns_candidate_pruned_by_quadratic(
+    const RestSearchCtxt *rsc, const double *A, const double *b,
+    int64_t real_sse, const WienerNonsepInfo *filter,
+    const WienernsFilterParameters *nsfilter_params, int64_t bits,
+    double best_cost) {
+  if (best_cost == DBL_MAX) return 0;
+  const int tap_shift = nsfilter_params->nsfilter_config.prec_bits;
+  const int tap_qstep = 1 << tap_shift;
+  double est = estimate_wienerns_distortion(
+      A, b, real_sse, filter, filter->num_classes, nsfilter_params->ncoeffs,
+      tap_qstep);
+  if (!(est >= 0.0)) est = 0.0;
+  const int64_t est_dist = (int64_t)(est + 0.5);
+  const double est_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+      rsc->x->rdmult, bits >> 4, est_dist, rsc->cm->seq_params.bit_depth);
+  return est_cost > best_cost;
+}
+
 typedef struct RstUnitSnapshot {
   RestorationTileLimits limits;
   int rest_unit_idx;  // update filter value and sse as needed
@@ -874,6 +922,7 @@ typedef struct {
   WienerNonsepInfoBank **ref_bank_ptr;
   WienerNonsepInfoBank **cur_bank_ptr;
   int *reset_dict;
+  const RstUnitStats *unit_stats;
 } FinerSearchState;
 
 static int eval_wienerns_candidate(
@@ -898,6 +947,13 @@ static int eval_wienerns_candidate(
   const double rate_only_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
       x->rdmult, bits >> 4, 0, bit_depth);
   if (rate_only_cost >= *st->best_cost) return 0;
+  if (st->unit_stats != NULL &&
+      wienerns_candidate_pruned_by_quadratic(
+          rsc, st->unit_stats->A, st->unit_stats->b,
+          st->unit_stats->real_sse, &rui->wienerns_info, nsfilter_params, bits,
+          *st->best_cost)) {
+    return 0;
+  }
   const int64_t err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
   const double cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
       x->rdmult, bits >> 4, err, bit_depth);
@@ -932,7 +988,8 @@ static int64_t finer_tile_search_wienerns(
     const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
     const AV2PixelRect *tile_rect, RestorationUnitInfo *rui,
     const WienernsFilterParameters *nsfilter_params, int ext_search,
-    const WienerNonsepInfoBank *reference_wienerns_bank, int wiener_class_id) {
+    const WienerNonsepInfoBank *reference_wienerns_bank, int wiener_class_id,
+    const RstUnitStats *unit_stats) {
   assert(rsc->plane == rui->plane);
   const MACROBLOCK *const x = rsc->x;
   // WienerNonsepInfo curr = rui->wienerns_info;
@@ -987,7 +1044,8 @@ static int64_t finer_tile_search_wienerns(
 
   int reset_dict = 1;
   FinerSearchState st = { &best_err,     &best_cost,    &best,
-                          &ref_bank_ptr, &cur_bank_ptr, &reset_dict };
+                          &ref_bank_ptr, &cur_bank_ptr, &reset_dict,
+                          unit_stats };
   if (rsc->frame_filters_on) {
     assert(wiener_class_id == ALL_WIENERNS_CLASSES);
     copy_nsfilter_taps(&rui->wienerns_info, &best);
@@ -1807,11 +1865,17 @@ static int compute_quantized_wienerns_filter(
     if (linsolve_successful) {
       do {
         assert(rui->wiener_class_id_restrict == -1);
-        int64_t real_errq =
-            calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
         int64_t bits = count_wienerns_bits_set(
             rui->plane, &rsc->x->mode_costs, &rui->wienerns_info,
             &rsc->wienerns_bank, nsfilter_params, ALL_WIENERNS_CLASSES);
+        if (wienerns_candidate_pruned_by_quadratic(
+                rsc, A, b, real_sse, &rui->wienerns_info, nsfilter_params, bits,
+                best_cost)) {
+          copy_nsfilter_taps(&rui->wienerns_info, &best);
+          break;
+        }
+        int64_t real_errq =
+            calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
         double cost =
             RDCOST_DBL_WITH_NATIVE_BD_DIST(rsc->x->rdmult, bits >> 4, real_errq,
                                            rsc->cm->seq_params.bit_depth);
@@ -2278,7 +2342,7 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
   avm_clear_system_state();
   rusi->sse[RESTORE_WIENER_NONSEP] = finer_tile_search_wienerns(
       rsc, limits, &rsc->tile_rect, &rui, nsfilter_params, 1,
-      &rsc->wienerns_bank, ALL_WIENERNS_CLASSES);
+      &rsc->wienerns_bank, ALL_WIENERNS_CLASSES, unit_stats);
 
   rusi->wienerns_info = rui.wienerns_info;
   assert(rusi->sse[RESTORE_WIENER_NONSEP] != INT64_MAX);
@@ -2476,7 +2540,8 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
       // After this call rsc will have updated buffers. We will reset below if
       // not merging.
       finer_tile_search_wienerns(rsc, NULL, &rsc->tile_rect, &rui_merge_cand,
-                                 nsfilter_params, 1, begin_wienerns_bank, c_id);
+                                 nsfilter_params, 1, begin_wienerns_bank, c_id,
+                                 NULL);
 
       // Iterate through vector to set candidate merge sse and bits on
       // current_unit_stack.
@@ -4089,7 +4154,7 @@ static double optimize_frame_filters_with_rounding(
   rui.wienerns_info = *best_filter;
   rui.wiener_class_id_restrict = -1;
   finer_tile_search_wienerns(rsc, NULL, &rsc->tile_rect, &rui, nsfilter_params,
-                             1, &tmp_bank, ALL_WIENERNS_CLASSES);
+                             1, &tmp_bank, ALL_WIENERNS_CLASSES, NULL);
   *best_filter = rui.wienerns_info;
   RdResults rd_results =
       update_cost_and_weights_wienerns(rsc, &rui, cost_array, 0);

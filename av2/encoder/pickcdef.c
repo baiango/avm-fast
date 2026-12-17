@@ -400,6 +400,38 @@ static uint64_t compute_cdef_dist_highbd(void *dst, int dstride, uint16_t *src,
   return sum >> 2 * coeff_shift;
 }
 
+/* Distortion of listed blocks taken directly from the staged input (the
+   primary and secondary strengths are both zero, so filtering is the
+   identity).  The zero-strength call otherwise copies every listed block
+   into the temporary buffer before computing the same error. */
+static uint64_t compute_cdef_dist_staged_highbd(
+    uint16_t *ref, int ref_stride, const uint16_t *in, int in_stride,
+    cdef_list *dlist, int cdef_count, BLOCK_SIZE bsize, int coeff_shift,
+    int row, int col) {
+  int src_stride, width, height, width_log2, height_log2;
+  init_src_params(&src_stride, &width, &height, &width_log2, &height_log2,
+                  bsize);
+  (void)src_stride;
+  uint64_t sum = 0;
+  for (int bi = 0; bi < cdef_count; bi++) {
+    const int by = dlist[bi].by;
+    const int bx = dlist[bi].bx;
+    const uint16_t *src =
+        &in[((by << height_log2) * in_stride) + (bx << width_log2)];
+    const uint16_t *dst =
+        &ref[(row + (by << height_log2)) * ref_stride + col +
+             (bx << width_log2)];
+    for (int iy = 0; iy < height; iy++) {
+      for (int ix = 0; ix < width; ix++) {
+        const int e =
+            (int)dst[iy * ref_stride + ix] - (int)src[iy * in_stride + ix];
+        sum += e * e;
+      }
+    }
+  }
+  return sum >> (2 * coeff_shift);
+}
+
 static int sb_all_skip(const CommonModeInfoParams *const mi_params, int mi_row,
                        int mi_col) {
   const int maxr = AVMMIN(mi_params->mi_rows - mi_row, MI_SIZE_64X64);
@@ -694,13 +726,24 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       int pri_strength, sec_strength;
       get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
                                 gi);
-      av2_cdef_filter_fb(
-          NULL, tmp_dst, CDEF_BSTRIDE, in, ctx->xdec[pli], ctx->ydec[pli], dir,
-          &dirinit, var, pli, dlist, cdef_count, pri_strength,
-          sec_strength + (sec_strength == 3), ctx->damping, ctx->coeff_shift);
-      const uint64_t curr_mse = compute_cdef_dist_fn(
-          ctx->ref_buffer[pli], ctx->ref_stride[pli], tmp_dst, dlist, cdef_count,
-          ctx->bsize[pli], ctx->coeff_shift, row, col);
+      uint64_t curr_mse;
+      if (pri_strength == 0 && sec_strength == 0) {
+        /* Leaving dirinit/var untouched here keeps the direction
+           initialization for later strengths identical to the copy-through
+           path of av2_cdef_filter_fb. */
+        curr_mse = compute_cdef_dist_staged_highbd(
+            ctx->ref_buffer[pli], ctx->ref_stride[pli], in, CDEF_BSTRIDE,
+            dlist, cdef_count, ctx->bsize[pli], ctx->coeff_shift, row, col);
+      } else {
+        av2_cdef_filter_fb(
+            NULL, tmp_dst, CDEF_BSTRIDE, in, ctx->xdec[pli], ctx->ydec[pli],
+            dir, &dirinit, var, pli, dlist, cdef_count, pri_strength,
+            sec_strength + (sec_strength == 3), ctx->damping,
+            ctx->coeff_shift);
+        curr_mse = compute_cdef_dist_fn(
+            ctx->ref_buffer[pli], ctx->ref_stride[pli], tmp_dst, dlist,
+            cdef_count, ctx->bsize[pli], ctx->coeff_shift, row, col);
+      }
       if (gi == 0) *unfiltered_out += curr_mse;
       if (pli == 0)
         ctx->mse0[sb_count][gi] = curr_mse;
@@ -952,13 +995,20 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           int pri_strength, sec_strength;
           get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength,
                                     gi);
-          av2_cdef_filter_fb(
-              NULL, tmp_dst, CDEF_BSTRIDE, in, xdec[pli], ydec[pli], dir,
-              &dirinit, var, pli, dlist, cdef_count, pri_strength,
-              sec_strength + (sec_strength == 3), damping, coeff_shift);
-          const uint64_t curr_mse = compute_cdef_dist_fn(
-              ref_buffer[pli], ref_stride[pli], tmp_dst, dlist, cdef_count,
-              bsize[pli], coeff_shift, row, col);
+          uint64_t curr_mse;
+          if (pri_strength == 0 && sec_strength == 0) {
+            curr_mse = compute_cdef_dist_staged_highbd(
+                ref_buffer[pli], ref_stride[pli], in, CDEF_BSTRIDE, dlist,
+                cdef_count, bsize[pli], coeff_shift, row, col);
+          } else {
+            av2_cdef_filter_fb(
+                NULL, tmp_dst, CDEF_BSTRIDE, in, xdec[pli], ydec[pli], dir,
+                &dirinit, var, pli, dlist, cdef_count, pri_strength,
+                sec_strength + (sec_strength == 3), damping, coeff_shift);
+            curr_mse = compute_cdef_dist_fn(
+                ref_buffer[pli], ref_stride[pli], tmp_dst, dlist, cdef_count,
+                bsize[pli], coeff_shift, row, col);
+          }
           if (gi == 0) {
             unfiltered_mse += curr_mse;
           }

@@ -2462,28 +2462,44 @@ static void init_partition_costs(const AV2_COMMON *const cm,
   const ModeCosts *const mode_costs = &x->mode_costs;
   const MACROBLOCKD *const xd = &x->e_mbd;
   const int plane_index = (tree_type == CHROMA_PART);
+  const RECT_PART_TYPE implied_rect_type =
+      rect_type_implied_by_bsize(bsize, tree_type);
+
+  bool implied_do_split = false;
+  const bool do_split_implied =
+      is_do_split_implied(partition_allowed, &implied_do_split);
+  int do_split_ctx = -1;
+  int square_split_ctx = -1;
+  int rect_type_ctx = -1;
+  bool rect_type_resolved = false;
+  RECT_PART_TYPE resolved_rect_type = RECT_INVALID;
+  int ext_ctx[2] = { -1, -1 };
+  int four_way_ctx[2] = { -1, -1 };
 
   for (PARTITION_TYPE part = 0; part < ALL_PARTITION_TYPES; part++) {
     if (!partition_allowed[part]) {
       continue;  // keep signaling costs zero (unused).
     }
     const bool do_split = part != PARTITION_NONE;
-    bool implied_do_split;
-    if (is_do_split_implied(partition_allowed, &implied_do_split)) {
+    if (do_split_implied) {
       assert(do_split == implied_do_split);
     } else {
-      const int ctx =
-          partition_plane_context(xd, mi_row, mi_col, bsize, 0, SPLIT_CTX_MODE);
+      if (do_split_ctx < 0) {
+        do_split_ctx = partition_plane_context(xd, mi_row, mi_col, bsize, 0,
+                                               SPLIT_CTX_MODE);
+      }
       partition_cost[part] +=
-          mode_costs->do_split_cost[plane_index][ctx][do_split];
+          mode_costs->do_split_cost[plane_index][do_split_ctx][do_split];
     }
     if (!do_split) {
       continue;
     }
     const bool do_square_split = part == PARTITION_SPLIT;
     if (partition_allowed[PARTITION_SPLIT]) {
-      const int square_split_ctx = partition_plane_context(
-          xd, mi_row, mi_col, bsize, 0, SQUARE_SPLIT_CTX_MODE);
+      if (square_split_ctx < 0) {
+        square_split_ctx = partition_plane_context(
+            xd, mi_row, mi_col, bsize, 0, SQUARE_SPLIT_CTX_MODE);
+      }
       partition_cost[part] +=
           mode_costs->do_square_split_cost[plane_index][square_split_ctx]
                                           [do_square_split];
@@ -2491,14 +2507,20 @@ static void init_partition_costs(const AV2_COMMON *const cm,
     if (do_square_split) {
       continue;
     }
-    RECT_PART_TYPE rect_type = rect_type_implied_by_bsize(bsize, tree_type);
-    if (rect_type == RECT_INVALID) {
-      rect_type = only_allowed_rect_type(partition_allowed);
+    if (!rect_type_resolved) {
+      resolved_rect_type = implied_rect_type;
+      if (resolved_rect_type == RECT_INVALID) {
+        resolved_rect_type = only_allowed_rect_type(partition_allowed);
+      }
+      rect_type_resolved = true;
     }
+    RECT_PART_TYPE rect_type = resolved_rect_type;
     if (rect_type == RECT_INVALID) {
       rect_type = get_rect_part_type(part);
-      const int rect_type_ctx = partition_plane_context(
-          xd, mi_row, mi_col, bsize, 0, RECT_TYPE_CTX_MODE);
+      if (rect_type_ctx < 0) {
+        rect_type_ctx = partition_plane_context(xd, mi_row, mi_col, bsize, 0,
+                                                RECT_TYPE_CTX_MODE);
+      }
       partition_cost[part] +=
           mode_costs->rect_type_cost[plane_index][rect_type_ctx][rect_type];
     } else if (rect_type != get_rect_part_type(part)) {
@@ -2506,8 +2528,9 @@ static void init_partition_costs(const AV2_COMMON *const cm,
       continue;
     }
     const int rect_type_context = 0;
-    bool do_ext_partition = (part >= PARTITION_HORZ_3);
-    bool implied_do_ext;
+    const int ridx = rect_type == HORZ ? 0 : 1;
+    const bool do_ext_partition = (part >= PARTITION_HORZ_3);
+    bool implied_do_ext = false;
     if (is_do_ext_partition_implied(partition_allowed, rect_type,
                                     &implied_do_ext)) {
       if (do_ext_partition != implied_do_ext) {
@@ -2515,28 +2538,33 @@ static void init_partition_costs(const AV2_COMMON *const cm,
         continue;
       }
     } else {
-      const int ctx = partition_plane_context(xd, mi_row, mi_col, bsize,
-                                              rect_type, EXT_PART_CTX_MODE);
+      if (ext_ctx[ridx] < 0) {
+        ext_ctx[ridx] = partition_plane_context(
+            xd, mi_row, mi_col, bsize, rect_type, EXT_PART_CTX_MODE);
+      }
       partition_cost[part] +=
-          mode_costs->do_ext_partition_cost[plane_index][rect_type_context][ctx]
-                                           [do_ext_partition];
+          mode_costs->do_ext_partition_cost[plane_index][rect_type_context]
+                                           [ext_ctx[ridx]][do_ext_partition];
     }
     if (do_ext_partition) {
       const bool do_uneven_4way_partition = (part >= PARTITION_HORZ_4A);
-      bool implied_do_uneven_4way;
-      if (is_do_uneven_4way_partition_implied(partition_allowed, rect_type,
-                                              &implied_do_uneven_4way)) {
+      bool implied_do_uneven_4way = false;
+      if (is_do_uneven_4way_partition_implied(
+              partition_allowed, rect_type, &implied_do_uneven_4way)) {
         if (do_uneven_4way_partition != implied_do_uneven_4way) {
           partition_cost[part] = 0;  // unused
           continue;
         }
       } else {
-        const int ctx = partition_plane_context(xd, mi_row, mi_col, bsize,
-                                                rect_type, FOUR_WAY_CTX_MODE);
+        if (four_way_ctx[ridx] < 0) {
+          four_way_ctx[ridx] = partition_plane_context(
+              xd, mi_row, mi_col, bsize, rect_type, FOUR_WAY_CTX_MODE);
+        }
         partition_cost[part] +=
             mode_costs
                 ->do_uneven_4way_partition_cost[plane_index][rect_type_context]
-                                               [ctx][do_uneven_4way_partition];
+                                               [four_way_ctx[ridx]]
+                                               [do_uneven_4way_partition];
       }
       if (do_uneven_4way_partition) {
         partition_cost[part] += av2_cost_literal(1);
@@ -2544,7 +2572,6 @@ static void init_partition_costs(const AV2_COMMON *const cm,
     }
   }
 }
-
 /*!\brief Fast non-RD block partition encoding.
  *
  * \ingroup partition_search

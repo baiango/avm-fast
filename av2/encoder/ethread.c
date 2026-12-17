@@ -64,10 +64,15 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
   const int nsync = row_mt_sync->sync_range;
 
   if (r) {
+    int *const num_finished_cols = &row_mt_sync->num_finished_cols[r - 1];
+    // Progress is published with a release store before the writer signals,
+    // so an acquire load can usually skip the mutex entirely.
+    if (c <= __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
+      return;
     pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
 
-    while (c > row_mt_sync->num_finished_cols[r - 1] - nsync) {
+    while (c > __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync) {
       pthread_cond_wait(&row_mt_sync->cond_[r - 1], mutex);
     }
     pthread_mutex_unlock(mutex);
@@ -97,7 +102,8 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
   if (sig) {
     pthread_mutex_lock(&row_mt_sync->mutex_[r]);
 
-    row_mt_sync->num_finished_cols[r] = cur;
+    __atomic_store_n(&row_mt_sync->num_finished_cols[r], cur,
+                     __ATOMIC_RELEASE);
 
     pthread_cond_signal(&row_mt_sync->cond_[r]);
     pthread_mutex_unlock(&row_mt_sync->mutex_[r]);
@@ -1092,8 +1098,10 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
       // Initialize num_finished_cols to -1 for all rows.
-      memset(row_mt_sync->num_finished_cols, -1,
-             sizeof(*row_mt_sync->num_finished_cols) * max_sb_rows);
+      for (int row = 0; row < max_sb_rows; row++) {
+        __atomic_store_n(&row_mt_sync->num_finished_cols[row], -1,
+                         __ATOMIC_RELAXED);
+      }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
 
@@ -1162,8 +1170,10 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
       // Initialize num_finished_cols to -1 for all rows.
-      memset(row_mt_sync->num_finished_cols, -1,
-             sizeof(*row_mt_sync->num_finished_cols) * max_mb_rows);
+      for (int row = 0; row < max_mb_rows; row++) {
+        __atomic_store_n(&row_mt_sync->num_finished_cols[row], -1,
+                         __ATOMIC_RELAXED);
+      }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
     }

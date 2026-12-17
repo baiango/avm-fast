@@ -74,6 +74,26 @@ static int gm_get_params_cost(const WarpedMotionParams *gm,
   return (params_cost << AV2_PROB_COST_SHIFT);
 }
 
+// Returns true if the inliers occupy at least three of sixteen
+// spatial grid cells. Tiny frames are always accepted.
+static int gm_inliers_have_broad_support(const MotionModel *model, int width,
+                                         int height) {
+  if (width < 4 * WARP_ERROR_BLOCK || height < 4 * WARP_ERROR_BLOCK) return 1;
+  uint32_t occupied = 0;
+  for (int k = 0; k < model->num_inliers; ++k) {
+    int cx = (model->inliers[2 * k] * 4) / width;
+    int cy = (model->inliers[2 * k + 1] * 4) / height;
+    if (cx < 0) cx = 0;
+    if (cx > 3) cx = 3;
+    if (cy < 0) cy = 0;
+    if (cy > 3) cy = 3;
+    occupied |= 1u << (cy * 4 + cx);
+  }
+  int cells = 0;
+  for (int i = 0; i < 16; ++i) cells += (occupied >> i) & 1u;
+  return cells >= 3;
+}
+
 // For the given reference frame, computes the global motion parameters for
 // different motion models and finds the best.
 static AVM_INLINE void compute_global_motion_for_ref_frame(
@@ -143,6 +163,11 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
       // As translation-type models do not give much gain, we can avoid this bug
       // by never choosing a TRANSLATION type model
       if (tmp_wm_params.wmtype <= TRANSLATION) continue;
+
+      if (!gm_inliers_have_broad_support(&motion_models[i], src_width,
+                                         src_height)) {
+        continue;
+      }
 
       av2_compute_feature_segmentation_map(
           segment_map, segment_map_w, segment_map_h, src_width, src_height,

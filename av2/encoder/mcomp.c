@@ -1798,6 +1798,8 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           ? 0
           : (MV_PRECISION_ONE_PEL - ms_params->mv_cost_params.pb_mv_precision);
   const int prec_multiplier = (1 << prec_shift);
+  const int use_site_offsets =
+      (prec_multiplier == 1) && (cfg->stride == ref_stride);
 
   unsigned int bestsad = start->sad;
   int best_site = 0;
@@ -1852,50 +1854,99 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
     if (all_in && !mask && !second_pred) {
       const uint16_t *src_buf = src->buf;
       const int src_stride = src->stride;
-      for (int idx = 1; idx <= cfg->searches_per_step[step]; idx += 4) {
-        uint16_t const *block_offset[4];
-        unsigned int sads[4];
+      if (use_site_offsets) {
+        for (int idx = 1; idx <= cfg->searches_per_step[step]; idx += 4) {
+          uint16_t const *block_offset[4];
+          unsigned int sads[4];
 
-        int valid = 1;
-        if (idx > 1) {
+          int valid = 1;
+          if (idx > 1) {
+            for (j = 0; j < 4; j++) {
+              if (ms_params->is_intra_mode &&
+                  ms_params->cm->features.allow_local_intrabc) {
+                MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
+                                  best_mv->row + site[idx + j].mv.row),
+                              (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
+                                  best_mv->col + site[idx + j].mv.col) };
+                if (!av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                                     ms_params->mi_row, ms_params->mi_col,
+                                     ms_params->bsize,
+                                     ms_params->mib_size_log2)) {
+                  valid = 0;
+                  break;
+                }
+              }
+            }
+          }
+          if (!valid) continue;
+
           for (j = 0; j < 4; j++) {
-            if (ms_params->is_intra_mode &&
-                ms_params->cm->features.allow_local_intrabc) {
-              MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
-                                best_mv->row + site[idx + j].mv.row),
-                            (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
-                                best_mv->col + site[idx + j].mv.col) };
-              if (!av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
-                                   ms_params->mi_row, ms_params->mi_col,
-                                   ms_params->bsize,
-                                   ms_params->mib_size_log2)) {
-                valid = 0;
-                break;
+            block_offset[j] = best_address + site[idx + j].offset;
+          }
+
+          ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+          for (j = 0; j < 4; j++) {
+            if (sads[j] < bestsad) {
+              const FULLPEL_MV this_mv = {
+                best_mv->row + site[idx + j].mv.row,
+                best_mv->col + site[idx + j].mv.col
+              };
+
+              unsigned int thissad =
+                  sads[j] + mvsad_err_cost(this_mv, mv_cost_params);
+              if (thissad < bestsad) {
+                bestsad = thissad;
+                best_site = idx + j;
               }
             }
           }
         }
-        if (!valid) continue;
+      } else {
+        for (int idx = 1; idx <= cfg->searches_per_step[step]; idx += 4) {
+          uint16_t const *block_offset[4];
+          unsigned int sads[4];
 
-        for (j = 0; j < 4; j++) {
-          int row = (site[idx + j].mv.row * prec_multiplier);
-          int col = (site[idx + j].mv.col * prec_multiplier);
-          block_offset[j] = (row * ref_stride + col) + best_address;
-        }
+          int valid = 1;
+          if (idx > 1) {
+            for (j = 0; j < 4; j++) {
+              if (ms_params->is_intra_mode &&
+                  ms_params->cm->features.allow_local_intrabc) {
+                MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
+                                  best_mv->row + site[idx + j].mv.row),
+                              (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
+                                  best_mv->col + site[idx + j].mv.col) };
+                if (!av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                                     ms_params->mi_row, ms_params->mi_col,
+                                     ms_params->bsize,
+                                     ms_params->mib_size_log2)) {
+                  valid = 0;
+                  break;
+                }
+              }
+            }
+          }
+          if (!valid) continue;
 
-        ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
-        for (j = 0; j < 4; j++) {
-          if (sads[j] < bestsad) {
-            const FULLPEL_MV this_mv = {
-              best_mv->row + (site[idx + j].mv.row * prec_multiplier),
-              best_mv->col + (site[idx + j].mv.col * prec_multiplier)
-            };
+          for (j = 0; j < 4; j++) {
+            int row = (site[idx + j].mv.row * prec_multiplier);
+            int col = (site[idx + j].mv.col * prec_multiplier);
+            block_offset[j] = (row * ref_stride + col) + best_address;
+          }
 
-            unsigned int thissad =
-                sads[j] + mvsad_err_cost(this_mv, mv_cost_params);
-            if (thissad < bestsad) {
-              bestsad = thissad;
-              best_site = idx + j;
+          ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+          for (j = 0; j < 4; j++) {
+            if (sads[j] < bestsad) {
+              const FULLPEL_MV this_mv = {
+                best_mv->row + (site[idx + j].mv.row * prec_multiplier),
+                best_mv->col + (site[idx + j].mv.col * prec_multiplier)
+              };
+
+              unsigned int thissad =
+                  sads[j] + mvsad_err_cost(this_mv, mv_cost_params);
+              if (thissad < bestsad) {
+                bestsad = thissad;
+                best_site = idx + j;
+              }
             }
           }
         }
@@ -1931,10 +1982,12 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           if (!valid) continue;
         }
 
-        int r = (site[idx].mv.row * prec_multiplier);
-        int c = (site[idx].mv.col * prec_multiplier);
         const uint16_t *const check_here =
-            (r * ref_stride + c) + best_address;
+            use_site_offsets
+                ? best_address + site[idx].offset
+                : best_address +
+                      ((site[idx].mv.row * prec_multiplier) * ref_stride +
+                       (site[idx].mv.col * prec_multiplier));
         if (can_batch) {
           batch_idx[batch_count] = idx;
           batch_mv[batch_count] = this_mv;
@@ -2002,10 +2055,17 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
       if (second_best_mv) {
         *second_best_mv = *best_mv;
       }
-      best_mv->row += (site[best_site].mv.row * prec_multiplier);
-      best_mv->col += (site[best_site].mv.col * prec_multiplier);
-      best_address += (site[best_site].mv.row * prec_multiplier) * ref_stride +
-                      (site[best_site].mv.col * prec_multiplier);
+      if (use_site_offsets) {
+        best_mv->row += site[best_site].mv.row;
+        best_mv->col += site[best_site].mv.col;
+        best_address += site[best_site].offset;
+      } else {
+        best_mv->row += (site[best_site].mv.row * prec_multiplier);
+        best_mv->col += (site[best_site].mv.col * prec_multiplier);
+        best_address +=
+            (site[best_site].mv.row * prec_multiplier) * ref_stride +
+            (site[best_site].mv.col * prec_multiplier);
+      }
 
       is_off_center = 1;
     }

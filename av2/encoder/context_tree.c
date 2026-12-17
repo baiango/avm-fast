@@ -292,20 +292,24 @@ PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
                       parent ? &parent->chroma_ref_info : NULL,
                       parent ? parent->block_size : BLOCK_INVALID,
                       parent_partition, subsampling_x, subsampling_y);
+  // pc_tree was allocated with avm_calloc(), so none[], none_chroma and all
+  // child pointer slots are already NULL on supported zero-null ABIs.
+#ifndef NDEBUG
   for (REGION_TYPE cur_region_type = INTRA_REGION;
        cur_region_type < REGION_TYPES; ++cur_region_type) {
-    pc_tree->none[cur_region_type] = NULL;
+    assert(pc_tree->none[cur_region_type] == NULL);
     for (PARTITION_TYPE partition_type = PARTITION_HORZ;
          partition_type < ALL_PARTITION_TYPES; ++partition_type) {
       int num_sub_parts = 0;
-      PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
+      PC_TREE *const *child_nodes = get_child_pc_trees(
           pc_tree, partition_type, cur_region_type, &num_sub_parts);
       for (int sub_idx = 0; sub_idx < num_sub_parts; ++sub_idx) {
-        child_nodes[sub_idx] = NULL;
+        assert(child_nodes[sub_idx] == NULL);
       }
     }
   }
-  pc_tree->none_chroma = NULL;
+  assert(pc_tree->none_chroma == NULL);
+#endif
   return pc_tree;
 }
 

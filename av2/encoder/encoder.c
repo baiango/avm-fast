@@ -231,8 +231,18 @@ static void update_reference_segmentation_map(AV2_COMP *cpi) {
   for (int row = 0; row < mi_params->mi_rows; row++) {
     MB_MODE_INFO **mi_4x4 = mi_4x4_ptr;
     uint8_t *cache = cache_ptr;
-    for (int col = 0; col < mi_params->mi_cols; col++, mi_4x4++, cache++)
-      cache[0] = mi_4x4[0]->segment_id;
+    int col = 0;
+    while (col < mi_params->mi_cols) {
+      MB_MODE_INFO *const mi = mi_4x4[col];
+      const int start = col++;
+      while (col < mi_params->mi_cols && mi_4x4[col] == mi) col++;
+      const int run = col - start;
+      if (run > 1) {
+        memset(cache + start, mi->segment_id, (size_t)run);
+      } else {
+        cache[start] = mi->segment_id;
+      }
+    }
     mi_4x4_ptr += mi_params->mi_stride;
     cache_ptr += mi_params->mi_cols;
   }

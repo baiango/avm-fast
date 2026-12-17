@@ -31,6 +31,14 @@ static INLINE int is_interp_filter_good_match(
     if (st->comp_type != mi->interinter_comp.type) return INT_MAX;
   }
 
+  if (skip_level == 1) {
+    // Threshold is zero at this level: only an exact MV match qualifies.
+    for (i = 0; i < 1 + is_comp; ++i) {
+      if (st->mv[i].as_int != mi->mv[i].as_int) return INT_MAX;
+    }
+    return 0;
+  }
+
   int mv_diff = 0;
   for (i = 0; i < 1 + is_comp; ++i) {
     mv_diff += abs(st->mv[i].as_mv.row - mi->mv[i].as_mv.row) +

@@ -356,9 +356,9 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
   int64_t best_rd = INT64_MAX;
   DIFFWTD_MASK_TYPE best_mask_type = 0;
   const int bd_round = (xd->bd - 8) * 2;
-  DECLARE_ALIGNED(16, uint8_t, seg_mask[MAX_SB_SQUARE]);
-  // Build the base diff-weighted mask once and accumulate the exact SSE for
-  // both its polarities in a single pass over the predictors and residuals.
+  // Build the base diff-weighted mask directly in the destination and
+  // accumulate the exact SSE for both its polarities in a single pass over
+  // the predictors and residuals.
   uint64_t csse[2] = { 0, 0 };
   const int bd_shift = xd->bd - 8;
   int idx = 0;
@@ -371,7 +371,7 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
                                 : (absdiff / DIFF_FACTOR);
       const uint8_t m = (uint8_t)AVMMIN(negative_to_zero(38 + diff),
                                         AVM_BLEND_A64_MAX_ALPHA);
-      seg_mask[idx] = m;
+      xd->seg_mask[idx] = m;
       const int32_t t0 = clamp(
           (1 << WEDGE_WEIGHT_BITS) * (int32_t)residual1[idx] + m * diff10[idx],
           INT16_MIN, INT16_MAX);
@@ -400,11 +400,9 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
     }
   }
   mbmi->interinter_comp.mask_type = best_mask_type;
-  if (best_mask_type == DIFFWTD_38) {
-    memcpy(xd->seg_mask, seg_mask, N);
-  } else {
+  if (best_mask_type != DIFFWTD_38) {
     for (int i = 0; i < N; ++i)
-      xd->seg_mask[i] = (uint8_t)(AVM_BLEND_A64_MAX_ALPHA - seg_mask[i]);
+      xd->seg_mask[i] = (uint8_t)(AVM_BLEND_A64_MAX_ALPHA - xd->seg_mask[i]);
   }
   return best_rd;
 }

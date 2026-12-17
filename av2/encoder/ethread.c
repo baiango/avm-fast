@@ -800,19 +800,21 @@ static AVM_INLINE void launch_enc_workers(MultiThreadInfo *const mt_info,
 static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
                                         AV2_COMMON *const cm, int num_workers) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  int had_error = mt_info->workers[0].had_error;
+  int had_error = 0;
   struct avm_internal_error_info error_info;
 
-  // Read the error_info of main thread.
-  if (had_error) {
-    AVxWorker *const worker = &mt_info->workers[0];
-    error_info = ((EncWorkerData *)worker->data1)->error_info;
-  }
-
-  // Encoding ends.
-  for (int i = num_workers - 1; i >= 0; i--) {
+  // Encoding ends: join only the launched slots. Slot zero was executed
+  // synchronously by the caller, so consume its captured error directly.
+  for (int i = num_workers - 1; i >= 1; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     if (!winterface->sync(worker)) {
+      had_error = 1;
+      error_info = ((EncWorkerData *)worker->data1)->error_info;
+    }
+  }
+  {
+    AVxWorker *const worker = &mt_info->workers[0];
+    if (worker->had_error) {
       had_error = 1;
       error_info = ((EncWorkerData *)worker->data1)->error_info;
     }

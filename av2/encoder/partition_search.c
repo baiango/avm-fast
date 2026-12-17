@@ -6255,38 +6255,41 @@ BEGIN_PARTITION_SEARCH:
   // Search extended partitions.
   const int ext_recur_depth = get_ext_partitions_recur_depth(
       &cpi->sf.part_sf, bsize, eff_max_recursion_depth, false);
-  // Bitmask of (1 << HORZ) | (1 << VERT); must not be bool, which would fold
-  // (1 << VERT) into (1 << HORZ). Only cleared when a boundary trace is
-  // actually requested.
-  uint8_t partition_boundaries[MAX_MIB_SQUARE];
-  bool partition_boundaries_cleared = false;
+  if (cm->seq_params.enable_ext_partitions) {
+    // Bitmask of (1 << HORZ) | (1 << VERT); must not be bool, which would fold
+    // (1 << VERT) into (1 << HORZ). Only cleared when a boundary trace is
+    // actually requested.
+    uint8_t partition_boundaries[MAX_MIB_SQUARE];
+    bool partition_boundaries_cleared = false;
 
-  prune_ext_partitions_3way(cpi, x, pc_tree, &part_search_state,
-                            partition_boundaries,
-                            &partition_boundaries_cleared);
-  for (PARTITION_TYPE partition_type = PARTITION_HORZ_3;
-       partition_type <= PARTITION_VERT_3; ++partition_type) {
-    search_extended_partition(cpi, td, tile_data, tp, &best_rdc, pc_tree,
-                              ptree_luma, template_tree, &x_ctx,
-                              &part_search_state, &level_banks, multi_pass_mode,
-                              ext_recur_depth, partition_type);
-  }
-
-  if ((pc_tree->region_type != INTRA_REGION || frame_is_intra_only(cm))) {
-    const int uneven_4way_recur_depth = get_ext_partitions_recur_depth(
-        &cpi->sf.part_sf, bsize, eff_max_recursion_depth, true);
-
-    prune_ext_partitions_4way(cpi, x, pc_tree, &part_search_state,
+    prune_ext_partitions_3way(cpi, x, pc_tree, &part_search_state,
                               partition_boundaries,
                               &partition_boundaries_cleared);
-    for (PARTITION_TYPE partition_type = PARTITION_HORZ_4A;
-         partition_type <= PARTITION_VERT_4B; ++partition_type) {
-      search_extended_partition(
-          cpi, td, tile_data, tp, &best_rdc, pc_tree, ptree_luma, template_tree,
-          &x_ctx, &part_search_state, &level_banks, multi_pass_mode,
-          uneven_4way_recur_depth, partition_type);
-      prune_4way_partitions_based_on_4way_search(
-          &cpi->sf.part_sf, pc_tree, &part_search_state, partition_type);
+    for (PARTITION_TYPE partition_type = PARTITION_HORZ_3;
+         partition_type <= PARTITION_VERT_3; ++partition_type) {
+      search_extended_partition(cpi, td, tile_data, tp, &best_rdc, pc_tree,
+                                ptree_luma, template_tree, &x_ctx,
+                                &part_search_state, &level_banks,
+                                multi_pass_mode, ext_recur_depth,
+                                partition_type);
+    }
+
+    if ((pc_tree->region_type != INTRA_REGION || frame_is_intra_only(cm))) {
+      const int uneven_4way_recur_depth = get_ext_partitions_recur_depth(
+          &cpi->sf.part_sf, bsize, eff_max_recursion_depth, true);
+
+      prune_ext_partitions_4way(cpi, x, pc_tree, &part_search_state,
+                                partition_boundaries,
+                                &partition_boundaries_cleared);
+      for (PARTITION_TYPE partition_type = PARTITION_HORZ_4A;
+           partition_type <= PARTITION_VERT_4B; ++partition_type) {
+        search_extended_partition(
+            cpi, td, tile_data, tp, &best_rdc, pc_tree, ptree_luma,
+            template_tree, &x_ctx, &part_search_state, &level_banks,
+            multi_pass_mode, uneven_4way_recur_depth, partition_type);
+        prune_4way_partitions_based_on_4way_search(
+            &cpi->sf.part_sf, pc_tree, &part_search_state, partition_type);
+      }
     }
   }
 

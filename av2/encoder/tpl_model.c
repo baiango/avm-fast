@@ -18,6 +18,7 @@
 #include "config/avm_scale_rtcd.h"
 
 #include "avm/avm_codec.h"
+#include "avm_ports/bitops.h"
 #include "avm_ports/system_state.h"
 
 #include "av2/common/av2_common_int.h"
@@ -188,8 +189,8 @@ static int rate_estimator(const tran_low_t *qcoeff, int eob, TX_SIZE tx_size) {
   int rate_cost = 1;
 
   for (int idx = 0; idx < eob; ++idx) {
-    int abs_level = abs(qcoeff[scan_order->scan[idx]]);
-    rate_cost += (int)(log(abs_level + 1.0) / log(2.0)) + 1;
+    const int abs_level = abs(qcoeff[scan_order->scan[idx]]);
+    rate_cost += get_msb((unsigned int)abs_level + 1u) + 1;
   }
 
   return (rate_cost << AV2_PROB_COST_SHIFT);
@@ -615,7 +616,6 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
       }
     }
   }
-
 }
 
 static int round_floor(int ref_pos, int bsize_pix) {

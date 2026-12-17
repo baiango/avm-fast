@@ -28,12 +28,24 @@
 #include <arm_neon.h>
 #endif
 
-static AVM_INLINE void init_tcq_decision(tcq_node_t *decision) {
+static AVM_FORCE_INLINE void init_tcq_decision(tcq_node_t *decision) {
   static const tcq_node_t def = { INT64_MAX >> 10, 0, -1, -2 };
   for (int state = 0; state < TCQ_N_STATES; state++) {
     memcpy(&decision[state], &def, sizeof(def));
   }
 }
+
+#if HAVE_NEON
+#define TCQ_SENTINEL_RD ((int64_t)(INT64_MAX >> 10))
+
+static AVM_FORCE_INLINE int64x2_t tcq_rdcost_zero_pair(int32x2_t rate,
+                                                       uint32_t rdmult) {
+  int64x2_t prod = vreinterpretq_s64_u64(
+      vmull_u32(vreinterpret_u32_s32(rate), vdup_n_u32(rdmult)));
+  prod = vaddq_s64(prod, vdupq_n_s64((int64_t)1 << (AV2_PROB_COST_SHIFT - 1)));
+  return vshrq_n_s64(prod, AV2_PROB_COST_SHIFT);
+}
+#endif
 
 // Initialize coeff neighbor magnitudes to zero before starting trellis
 // optimization for a coeff block.
@@ -491,6 +503,114 @@ void av2_decide_states_q1_c(const struct tcq_node_t *prev,
   }
 }
 
+#if HAVE_NEON
+// Eight-state Q1 transition competition. Candidate RD costs are evaluated two
+// lanes at a time with unsigned 32x32->64 widening multiplies; the winner for
+// each destination state is then chosen with the scalar zero-first tie rule.
+static AVM_FORCE_INLINE void decide_states_q1_neon_impl(
+    const struct tcq_node_t *prev, const struct tcq_rate_t *rd,
+    const struct prequant_t *pq, int limits, int try_eob, int64_t rdmult,
+    struct tcq_node_t *decision) {
+  if ((uint64_t)rdmult > UINT32_MAX) {
+    av2_decide_states_q1_c(prev, rd, pq, limits, try_eob, rdmult, decision);
+    return;
+  }
+  const uint32_t rm = (uint32_t)rdmult;
+  const int64_t dt1 = pq->deltaDist[1];
+  const int64_t dt2 = pq->deltaDist[2];
+  (void)limits;
+
+  int32_t odd_rate_src[8] = { rd->rate[1],  rd->rate[3],  rd->rate[4],
+                              rd->rate[6],  rd->rate[9],  rd->rate[11],
+                              rd->rate[12], rd->rate[14] };
+  int64_t odd_dist_src[8] __attribute__((aligned(16))) = {
+    dt2, dt2, dt1, dt1, dt2, dt2, dt1, dt1
+  };
+  int32_t zero_rate_tot[8], odd_rate_tot[8];
+  int64_t zero_cost[8] __attribute__((aligned(16)));
+  int64_t odd_cost[8] __attribute__((aligned(16)));
+  for (int j = 0; j < 4; j++) {
+    const int k = 2 * j;
+    zero_rate_tot[k] = prev[k].rate + rd->rate_zero[k];
+    zero_rate_tot[k + 1] = prev[k + 1].rate + rd->rate_zero[k + 1];
+    odd_rate_tot[k] = prev[k].rate + odd_rate_src[k];
+    odd_rate_tot[k + 1] = prev[k + 1].rate + odd_rate_src[k + 1];
+    const int64_t pk0 = prev[k].rdCost;
+    const int64_t pk1 = prev[k + 1].rdCost;
+    const int64x2_t prev_rd =
+        vcombine_s64(vdup_n_s64(pk0), vdup_n_s64(pk1));
+    int64x2_t zc =
+        tcq_rdcost_zero_pair(vld1_s32(&rd->rate_zero[k]), rm);
+    zc = vaddq_s64(zc, prev_rd);
+    vst1q_s64(&zero_cost[k], zc);
+    int64x2_t oc =
+        tcq_rdcost_zero_pair(vld1_s32(&odd_rate_src[k]), rm);
+    int64x2_t od = vld1q_s64(&odd_dist_src[k]);
+    oc = vaddq_s64(oc, vshlq_n_s64(od, RDDIV_BITS));
+    oc = vaddq_s64(oc, prev_rd);
+    vst1q_s64(&odd_cost[k], oc);
+  }
+
+  const int32_t a1 = pq->absLevel[1];
+  const int32_t a2 = pq->absLevel[2];
+  const int32_t odd_abs_src[8] = { a2, a2, a1, a1, a2, a2, a1, a1 };
+  // (zero source, odd source) for destination states 0..7.
+  static const int8_t zsrc[8] = { 0, 2, 5, 7, 1, 3, 4, 6 };
+  static const int8_t osrc[8] = { 1, 3, 4, 6, 0, 2, 5, 7 };
+  const int64_t sent = TCQ_SENTINEL_RD;
+  for (int st = 0; st < 8; st++) {
+    const int zs = zsrc[st];
+    const int os = osrc[st];
+    const int64_t zc = zero_cost[zs];
+    const int64_t oc = odd_cost[os];
+    const int use_zero = (zc <= sent) && (zc <= oc);
+    const int use_odd = !use_zero && (oc < sent);
+    int64_t rd_cost;
+    int rate, abs_level, prev_id;
+    if (use_zero) {
+      rd_cost = zc;
+      rate = zero_rate_tot[zs];
+      abs_level = 0;
+      prev_id = zs;
+    } else if (use_odd) {
+      rd_cost = oc;
+      rate = odd_rate_tot[os];
+      abs_level = odd_abs_src[os];
+      prev_id = os;
+    } else {
+      rd_cost = sent;
+      rate = 0;
+      abs_level = -1;
+      prev_id = -2;
+    }
+    decision[st].rdCost = rd_cost;
+    decision[st].rate = rate;
+    decision[st].absLevel = abs_level;
+    decision[st].prevId = prev_id;
+  }
+
+  if (try_eob) {
+    const int64_t rd_cost_eob =
+        RDCOST(rdmult, rd->rate_eob[1], pq->deltaDist[2]);
+    if (rd_cost_eob < decision[4].rdCost) {
+      decision[4].rdCost = rd_cost_eob;
+      decision[4].rate = rd->rate_eob[1];
+      decision[4].prevId = -1;
+      decision[4].absLevel = pq->absLevel[2];
+    }
+  }
+}
+
+void av2_decide_states_q1_neon(const struct tcq_node_t *prev,
+                               const struct tcq_rate_t *rd,
+                               const struct prequant_t *pq, int limits,
+                               int try_eob, int64_t rdmult,
+                               struct tcq_node_t *decision) {
+  decide_states_q1_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
+}
+
+#endif
+
 void av2_pre_quant_q1_c(tran_low_t tqc, struct prequant_t *pqData,
                         const int32_t *quant_ptr, int dqv, int log_scale,
                         int scan_pos) {
@@ -515,6 +635,7 @@ void av2_pre_quant_q1_c(tran_low_t tqc, struct prequant_t *pqData,
   pqData->absLevel[2] = 1;
   pqData->deltaDist[2] = get_coeff_dist(abs_tqc, dqcb, log_scale - 1) - dist0;
 }
+
 
 // Prepare 4 quant candidates for each coeff
 // [0] and [2] are for Q0. One is even and the other is odd
@@ -985,7 +1106,7 @@ static AVM_FORCE_INLINE void tcq_update_states(const tcq_node_t *decision,
 #if HAVE_NEON
   update_states_neon_impl(decision, col, tcq_ctx);
 #else
-  tcq_update_states(decision, col, tcq_ctx);
+  av2_update_states_c(decision, col, tcq_ctx);
 #endif
 }
 
@@ -996,6 +1117,18 @@ static AVM_FORCE_INLINE void tcq_get_coeff_ctx(const struct tcq_ctx_t *tcq_ctx,
   get_coeff_ctx_neon_impl(tcq_ctx, col, coeff_ctx);
 #else
   av2_get_coeff_ctx_c(tcq_ctx, col, coeff_ctx);
+#endif
+}
+
+
+static AVM_FORCE_INLINE void tcq_decide_states_q1(
+    const struct tcq_node_t *prev, const struct tcq_rate_t *rd,
+    const struct prequant_t *pq, int limits, int try_eob, int64_t rdmult,
+    struct tcq_node_t *decision) {
+#if HAVE_NEON
+  decide_states_q1_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
+#else
+  av2_decide_states_q1_c(prev, rd, pq, limits, try_eob, rdmult, decision);
 #endif
 }
 
@@ -1076,8 +1209,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
                            scan_pos);
         av2_get_rate_dist_def_luma_q1_c(p, &pqData, &coeff_ctx, blk_pos,
                                         diag_ctx, eob_rate, &rd);
-        av2_decide_states_q1_c(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
-                               decision);
+        tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                             decision);
       } else {
         av2_pre_quant_c(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale,
                         scan_pos);
@@ -1132,8 +1265,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
                            scan_pos);
         av2_get_rate_dist_lf_luma_q1_c(p, &pqData, &coeff_ctx, blk_pos,
                                        diag_ctx, eob_rate, dc_coeff_sign, &rd);
-        av2_decide_states_q1_c(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
-                               decision);
+        tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                             decision);
       } else {
         // Calculate rate and distortion.
         av2_pre_quant_c(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale,

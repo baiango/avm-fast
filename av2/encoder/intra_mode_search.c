@@ -357,6 +357,8 @@ void av2_count_colors_highbd(const uint16_t *src, int stride, int rows,
   memset(bin_val_count, 0, max_bin_val * sizeof(val_count[0]));
   if (val_count != NULL)
     memset(val_count, 0, max_pix_val * sizeof(val_count[0]));
+  int num_bins = 0;
+  int num_vals = 0;
   for (int r = 0; r < rows; ++r) {
     for (int c = 0; c < cols; ++c) {
       /*
@@ -368,24 +370,19 @@ void av2_count_colors_highbd(const uint16_t *src, int stride, int rows,
       const int this_val = ((src[r * stride + c]) >> (bit_depth - 8));
       assert(this_val < max_bin_val);
       if (this_val >= max_bin_val) continue;
-      ++bin_val_count[this_val];
-      if (val_count != NULL) ++val_count[(src[r * stride + c])];
+      if (bin_val_count[this_val]++ == 0) ++num_bins;
+      if (val_count != NULL) {
+        const int pix_val = src[r * stride + c];
+        if (val_count[pix_val]++ == 0) ++num_vals;
+      }
     }
   }
-  int n = 0;
   // Count the colors based on 8-bit domain used to gate the palette path
-  for (int i = 0; i < max_bin_val; ++i) {
-    if (bin_val_count[i]) ++n;
-  }
-  *num_color_bins = n;
+  *num_color_bins = num_bins;
 
   // Count the actual hbd colors used to create top_colors
-  n = 0;
   if (val_count != NULL) {
-    for (int i = 0; i < max_pix_val; ++i) {
-      if (val_count[i]) ++n;
-    }
-    *num_colors = n;
+    *num_colors = num_vals;
   }
 }
 

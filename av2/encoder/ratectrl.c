@@ -636,10 +636,14 @@ static int find_closest_qindex_by_rate(int desired_bits_per_mb,
   assert(best_qindex <= worst_qindex);
   int low = best_qindex;
   int high = worst_qindex;
+  int last_mid = -1;
+  int last_mid_bits_per_mb = 0;
   while (low < high) {
     const int mid = (low + high) >> 1;
     const int mid_bits_per_mb =
         get_bits_per_mb(cpi, use_cyclic_refresh, correction_factor, mid);
+    last_mid = mid;
+    last_mid_bits_per_mb = mid_bits_per_mb;
     if (mid_bits_per_mb > desired_bits_per_mb) {
       low = mid + 1;
     } else {
@@ -648,10 +652,15 @@ static int find_closest_qindex_by_rate(int desired_bits_per_mb,
   }
   assert(low == high);
 
-  // Calculate rate difference of this q index from the desired rate.
+  // Calculate rate difference of this q index from the desired rate. The last
+  // midpoint evaluated by the binary search is always either curr_q or prev_q,
+  // so its rate estimate can be reused here.
   const int curr_q = low;
   const int curr_bits_per_mb =
-      get_bits_per_mb(cpi, use_cyclic_refresh, correction_factor, curr_q);
+      (last_mid == curr_q)
+          ? last_mid_bits_per_mb
+          : get_bits_per_mb(cpi, use_cyclic_refresh, correction_factor,
+                            curr_q);
   const int curr_bit_diff = (curr_bits_per_mb <= desired_bits_per_mb)
                                 ? desired_bits_per_mb - curr_bits_per_mb
                                 : INT_MAX;
@@ -665,7 +674,10 @@ static int find_closest_qindex_by_rate(int desired_bits_per_mb,
     prev_bit_diff = INT_MAX;
   } else {
     const int prev_bits_per_mb =
-        get_bits_per_mb(cpi, use_cyclic_refresh, correction_factor, prev_q);
+        (last_mid == prev_q)
+            ? last_mid_bits_per_mb
+            : get_bits_per_mb(cpi, use_cyclic_refresh, correction_factor,
+                              prev_q);
     assert(prev_bits_per_mb > desired_bits_per_mb);
     prev_bit_diff = prev_bits_per_mb - desired_bits_per_mb;
   }

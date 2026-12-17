@@ -17,6 +17,9 @@
 #include "av2/common/blockd.h"
 #include "av2/common/enums.h"
 #include "config/av2_rtcd.h"
+#if HAVE_NEON
+#include <arm_neon.h>
+#endif
 
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"
@@ -1764,6 +1767,38 @@ void av2_model_rd_from_var_lapndz(int64_t var, unsigned int n_log2,
   }
 }
 
+#if HAVE_NEON
+void av2_interp_cubic_rate_dist_c(const double *p1, const double *p2, double x,
+                                  double rate_dist_f[2]) {
+  const float64x2_t xv = vdupq_n_f64(x);
+  const float64x2_t halfx = vmulq_f64(xv, vdupq_n_f64(0.5));
+  const float64x2_t v0 = vld1q_f64(p1);
+  const float64x2_t v1 = vld1q_f64(p1 + 2);
+  const float64x2_t v2 = vld1q_f64(p2);
+  const float64x2_t v3 = vld1q_f64(p2 + 2);
+  const float64x2_t p0v = vzip1q_f64(v0, v2);
+  const float64x2_t p1v = vzip2q_f64(v0, v2);
+  const float64x2_t p2v = vzip1q_f64(v1, v3);
+  const float64x2_t p3v = vzip2q_f64(v1, v3);
+
+  // Match the scalar contraction order exactly:
+  // p[1] + (0.5 * x) * ((p[2] - p[0]) +
+  //     x * (((2*p[0] - 5*p[1]) + 4*p[2] - p[3]) +
+  //          x * (3*(p[1] - p[2]) + p[3] - p[0])))
+  const float64x2_t d6 = vsubq_f64(p2v, p0v);
+  float64x2_t a = vmulq_f64(p1v, vdupq_n_f64(-5.0));
+  a = vfmaq_f64(a, p0v, vdupq_n_f64(2.0));
+  a = vfmaq_f64(a, p2v, vdupq_n_f64(4.0));
+  a = vsubq_f64(a, p3v);
+  float64x2_t b = vsubq_f64(p1v, p2v);
+  b = vfmaq_f64(p3v, b, vdupq_n_f64(3.0));
+  b = vsubq_f64(b, p0v);
+  const float64x2_t c = vfmaq_f64(a, xv, b);
+  const float64x2_t d = vfmaq_f64(d6, xv, c);
+  const float64x2_t res = vfmaq_f64(p1v, halfx, d);
+  vst1q_f64(rate_dist_f, res);
+}
+#else
 static double interp_cubic(const double *p, double x) {
   return p[1] + 0.5 * x *
                     (p[2] - p[0] +
@@ -1776,6 +1811,7 @@ void av2_interp_cubic_rate_dist_c(const double *p1, const double *p2, double x,
   rate_dist_f[0] = interp_cubic(p1, x);
   rate_dist_f[1] = interp_cubic(p2, x);
 }
+#endif
 
 /*
 static double interp_bicubic(const double *p, int p_stride, double x,

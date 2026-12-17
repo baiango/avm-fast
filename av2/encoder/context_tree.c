@@ -83,6 +83,8 @@ void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
       // The index maps are only consumed when palette mode is signalled for
       // the plane; skip up to two block-sized copies for ordinary modes.
       if (pmi->palette_size[i] == 0) continue;
+      av2_pmc_ensure_palette_maps(dst_ctx, NULL);
+      assert(src_ctx->color_index_map[i] != NULL);
       const int num_blk =
           (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
       const int color_map_size = num_blk * 16;
@@ -190,16 +192,34 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
         avm_memalign(32, num_blk_plane * sizeof(*ctx->txb_entropy_ctx[i])));
   }
 
-  if (num_pix <= MAX_PALETTE_SQUARE) {
-    for (int i = 0; i < 2; ++i) {
-      const int color_map_size = (i == 0) ? num_pix : num_pix_bize_base;
-      AVM_CHECK_MEM_ERROR(
-          &error, ctx->color_index_map[i],
-          avm_memalign(32, color_map_size * sizeof(*ctx->color_index_map[i])));
-    }
-  }
+  // Palette index maps are allocated lazily by av2_pmc_ensure_palette_maps()
+  // only if palette mode is actually evaluated for this node.
   av2_invalid_rd_stats(&ctx->rd_stats);
   return ctx;
+}
+
+void av2_pmc_ensure_palette_maps(PICK_MODE_CONTEXT *ctx, MACROBLOCKD *xd) {
+  if (ctx == NULL) return;
+  const int num_pix = ctx->num_4x4_blk * 16;
+  if (num_pix <= MAX_PALETTE_SQUARE &&
+      (ctx->color_index_map[0] == NULL || ctx->color_index_map[1] == NULL)) {
+    const int num_pix_chroma = ctx->num_4x4_blk_chroma * 16;
+    const int color_map_size[2] = { num_pix,
+                                    num_pix_chroma > 0 ? num_pix_chroma : 1 };
+    struct avm_internal_error_info error;
+    for (int i = 0; i < 2; ++i) {
+      if (ctx->color_index_map[i] == NULL) {
+        AVM_CHECK_MEM_ERROR(
+            &error, ctx->color_index_map[i],
+            avm_memalign(32,
+                         color_map_size[i] * sizeof(*ctx->color_index_map[i])));
+      }
+    }
+  }
+  if (xd != NULL) {
+    xd->plane[0].color_index_map = ctx->color_index_map[0];
+    xd->plane[1].color_index_map = ctx->color_index_map[1];
+  }
 }
 
 // Resets the state of a PICK_MODE_CONTEXT node so it can be reused across
@@ -241,8 +261,10 @@ void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   }
 
   for (int i = 0; i < 2; ++i) {
-    avm_free(ctx->color_index_map[i]);
-    ctx->color_index_map[i] = NULL;
+    if (ctx->color_index_map[i] != NULL) {
+      avm_free(ctx->color_index_map[i]);
+      ctx->color_index_map[i] = NULL;
+    }
   }
 
   avm_free(ctx);

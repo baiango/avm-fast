@@ -139,6 +139,11 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
                                  int subsampling_x, int subsampling_y,
                                  PC_TREE_SHARED_BUFFERS *shared_bufs);
 void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes);
+/*!\brief Allocate palette index maps on first use.
+ *
+ * When xd is non-NULL, also refresh its plane color_index_map pointers.
+ */
+void av2_pmc_ensure_palette_maps(PICK_MODE_CONTEXT *ctx, MACROBLOCKD *xd);
 /*!\brief Resets the state of a PICK_MODE_CONTEXT node for reuse.
  *
  * \param[in,out]  ctx  Pointer to the PICK_MODE_CONTEXT to reset

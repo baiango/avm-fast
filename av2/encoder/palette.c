@@ -464,8 +464,10 @@ void av2_rd_pick_palette_intra_sby(
   av2_count_colors_highbd(src, src_stride, rows, cols, bit_depth, count_buf,
                           count_buf_8bit, &colors_threshold, &colors);
 
-  uint8_t *const color_map = xd->plane[0].color_index_map;
+  uint8_t *color_map = xd->plane[0].color_index_map;
   if (colors_threshold > 1 && colors_threshold <= 64) {
+    av2_pmc_ensure_palette_maps(ctx, xd);
+    color_map = xd->plane[0].color_index_map;
     int *const data = x->palette_buffer->kmeans_data_buf;
     int centroids[PALETTE_MAX_SIZE];
     int lb, ub;
@@ -648,6 +650,8 @@ void av2_rd_pick_palette_intra_sby(
   }
 
   if (best_mbmi->palette_mode_info.palette_size[0] > 0) {
+    av2_pmc_ensure_palette_maps(ctx, xd);
+    color_map = xd->plane[0].color_index_map;
     memcpy(color_map, best_palette_color_map,
            block_width * block_height * sizeof(best_palette_color_map[0]));
     // Gather the stats to determine whether to use screen content tools in

@@ -921,7 +921,6 @@ int av2_search_palette_mode(IntraModeSearchState *intra_search_state,
   int skippable = 0;
   uint8_t *const best_palette_color_map =
       x->palette_buffer->best_palette_color_map;
-  uint8_t *const color_map = xd->plane[0].color_index_map;
   MB_MODE_INFO best_mbmi_palette = *mbmi;
   uint8_t best_blk_skip[MAX_MIB_SIZE * MAX_MIB_SIZE];
   TX_TYPE best_tx_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
@@ -969,7 +968,7 @@ int av2_search_palette_mode(IntraModeSearchState *intra_search_state,
   memcpy(x->txfm_search_info.blk_skip[AVM_PLANE_Y], best_blk_skip,
          sizeof(best_blk_skip[0]) * bsize_to_num_blk(bsize));
   av2_copy_array(xd->tx_type_map, best_tx_type_map, ctx->num_4x4_blk);
-  memcpy(color_map, best_palette_color_map,
+  memcpy(xd->plane[0].color_index_map, best_palette_color_map,
          rows * cols * sizeof(best_palette_color_map[0]));
 
   skippable = rd_stats_y.skip_txfm;
@@ -1710,8 +1709,10 @@ static AVM_INLINE bool skip_intra_mode(
 static AVM_INLINE void restore_palette_color_map(MACROBLOCKD *xd,
                                                  BLOCK_SIZE bsize,
                                                  const MB_MODE_INFO *mbmi,
-                                                 const uint8_t *color_map_src) {
+                                                 const uint8_t *color_map_src,
+                                                 PICK_MODE_CONTEXT *ctx) {
   if (mbmi->palette_mode_info.palette_size[PLANE_TYPE_Y] > 0) {
+    av2_pmc_ensure_palette_maps(ctx, xd);
     int block_width, block_height;
     av2_get_block_dimensions(bsize, AVM_PLANE_Y, xd, &block_width,
                              &block_height, /*rows_within_bounds*/ NULL,
@@ -1750,7 +1751,8 @@ static AVM_INLINE void refine_winner_intra_mode_tx(
       if (is_winner_mode_processing_enabled(cpi, mbmi, mbmi->mode)) {
         // Restore color_map of palette mode before winner mode processing.
         restore_palette_color_map(
-            xd, bsize, mbmi, x->winner_mode_stats[mode_idx].color_index_map);
+            xd, bsize, mbmi, x->winner_mode_stats[mode_idx].color_index_map,
+            ctx);
         // Set params for winner mode evaluation.
         set_mode_eval_params(cpi, x, WINNER_MODE_EVAL);
 
@@ -1764,7 +1766,7 @@ static AVM_INLINE void refine_winner_intra_mode_tx(
     // Copy color_map of palette mode for final winner mode.
     restore_palette_color_map(
         xd, bsize, best_mbmi,
-        x->winner_mode_stats[best_mode_idx].color_index_map);
+        x->winner_mode_stats[best_mode_idx].color_index_map, ctx);
   } else {
     if (is_winner_mode_processing_enabled(cpi, mbmi, best_mbmi->mode)) {
       // Set params for winner mode evaluation.

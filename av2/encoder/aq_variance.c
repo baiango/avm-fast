@@ -13,6 +13,7 @@
 #include <math.h>
 
 #include "avm_ports/mem.h"
+#include "avm_ports/avm_once.h"
 
 #include "av2/encoder/aq_variance.h"
 #include "av2/common/seg_common.h"
@@ -22,6 +23,15 @@
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/dwt.h"
 #include "avm_ports/system_state.h"
+
+#define LOG_BLOCK_VAR_LUT_SIZE 4096
+static double log_block_var_lut[LOG_BLOCK_VAR_LUT_SIZE];
+
+static void init_log_block_var_lut(void) {
+  for (int i = 0; i < LOG_BLOCK_VAR_LUT_SIZE; ++i) {
+    log_block_var_lut[i] = log(1.0 + i);
+  }
+}
 
 static const double rate_ratio[MAX_SEGMENTS] = { 2.2, 1.7, 1.3, 1.0,
                                                  0.9, .8,  .7,  .6 };
@@ -176,14 +186,17 @@ int av2_log_block_var(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bs
   const int bh = MI_SIZE * mi_size_high[bs] - bottom_overflow;
 
   avm_clear_system_state();
+  avm_once(init_log_block_var_lut);
 
   for (i = 0; i < bh; i += 4) {
     for (j = 0; j < bw; j += 4) {
-      var +=
-          log(1.0 + cpi->fn_ptr[BLOCK_4X4].vf(
-                        x->plane[0].src.buf + i * x->plane[0].src.stride + j,
-                        x->plane[0].src.stride, av2_highbd_all_zeros, 0, &sse) /
-                        16);
+      const unsigned int v = cpi->fn_ptr[BLOCK_4X4].vf(
+                                 x->plane[0].src.buf +
+                                     i * x->plane[0].src.stride + j,
+                                 x->plane[0].src.stride,
+                                 av2_highbd_all_zeros, 0, &sse) /
+                             16;
+      var += v < LOG_BLOCK_VAR_LUT_SIZE ? log_block_var_lut[v] : log(1.0 + v);
     }
   }
   // Use average of 4x4 log variance. The range for 8 bit 0 - 9.704121561.

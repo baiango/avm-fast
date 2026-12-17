@@ -4598,9 +4598,9 @@ typedef struct TipNormalSseCache {
   int source_uv_height;
   int recon_y_crop_width;
   int recon_y_crop_height;
-  int frame_number;
-  int display_order_hint;
-  int bit_depth;
+  unsigned int frame_number;
+  unsigned int display_order_hint;
+  unsigned int bit_depth;
 } TipNormalSseCache;
 
 static INLINE void tip_cache_normal_sse(const AV2_COMP *cpi,
@@ -4624,7 +4624,7 @@ static INLINE void tip_cache_normal_sse(const AV2_COMP *cpi,
   cache->recon_y_crop_height = cm->cur_frame->buf.y_crop_height;
   cache->frame_number = cm->current_frame.frame_number;
   cache->display_order_hint = cm->current_frame.display_order_hint;
-  cache->bit_depth = cm->seq_params.bit_depth;
+  cache->bit_depth = (unsigned int)cm->seq_params.bit_depth;
 }
 
 static INLINE int tip_normal_sse_cache_valid(const AV2_COMP *cpi,
@@ -4786,7 +4786,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
     int coarse_stable = 0;
     const int allow_coarse_stop = !frame_is_kf_gf_arf(cpi);
     while (search_step > 0) {
-      const int prev_best_mv_as_int = best_mv.as_int;
+      const uint64_t prev_best_mv_as_int = best_mv.as_int;
       int64_t best_neighbor_sse = INT64_MAX;
       for (int idx = 0; idx < 8; ++idx) {
         ref_mv.as_mv.row = best_center[0] + search_dir[idx][0] * search_step;

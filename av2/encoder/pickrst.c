@@ -832,7 +832,6 @@ static int eval_wienerns_candidate(
     const WienernsFilterParameters *nsfilter_params, int wiener_class_id,
     int c_id, FinerSearchState *st) {
   const MACROBLOCK *const x = rsc->x;
-  const int64_t err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
   if (rsc->frame_filters_on) {
     initialize_bank_with_best_frame_filter_match(
         rsc, &rui->wienerns_info, *st->cur_bank_ptr, *st->reset_dict);
@@ -843,8 +842,15 @@ static int eval_wienerns_candidate(
   const int64_t bits = count_wienerns_bits_set(
       rsc->plane, &x->mode_costs, &rui->wienerns_info, *st->cur_bank_ptr,
       nsfilter_params, c_id_for_bits);
+  const int bit_depth = rsc->cm->seq_params.bit_depth;
+  // Distortion is nonnegative, so a candidate whose rate alone already
+  // reaches the best cost can never win; skip filtering it.
+  const double rate_only_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+      x->rdmult, bits >> 4, 0, bit_depth);
+  if (rate_only_cost >= *st->best_cost) return 0;
+  const int64_t err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
   const double cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits >> 4, err, rsc->cm->seq_params.bit_depth);
+      x->rdmult, bits >> 4, err, bit_depth);
   if (cost >= *st->best_cost) return 0;
   *st->best_err = err;
   *st->best_cost = cost;

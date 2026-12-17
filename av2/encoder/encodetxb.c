@@ -536,8 +536,6 @@ void av2_txb_init_levels_signs_c(const tran_low_t *const coeff, const int width,
                                  const int height, uint8_t *const levels,
                                  int8_t *const signs) {
   const int stride = width + TX_PAD_LEFT;
-  int8_t *si = signs;
-  uint8_t *ls = levels;
   // bottom 4 pad
   memset(levels + stride * (height + TX_PAD_TOP), 0,
          sizeof(*levels) * (TX_PAD_BOTTOM * stride + TX_PAD_END));
@@ -545,19 +543,27 @@ void av2_txb_init_levels_signs_c(const tran_low_t *const coeff, const int width,
          sizeof(*signs) * (TX_PAD_BOTTOM * stride + TX_PAD_END));
   // top 4 pad
   memset(levels, 0, sizeof(*levels) * (TX_PAD_TOP * stride));
-  ls += TX_PAD_TOP * stride;
   memset(signs, 0, sizeof(*signs) * (TX_PAD_TOP * stride));
-  si += TX_PAD_TOP * stride;
+  const tran_low_t *__restrict cf = coeff;
+  uint8_t *__restrict ls = levels + TX_PAD_TOP * stride;
+  int8_t *__restrict si = signs + TX_PAD_TOP * stride;
   for (int i = 0; i < height; i++) {
     // left 4 pad
     for (int j = 0; j < TX_PAD_LEFT; j++) {
-      *ls++ = 0;
-      *si++ = 0;
+      ls[j] = 0;
+      si[j] = 0;
     }
+    ls += TX_PAD_LEFT;
+    si += TX_PAD_LEFT;
     for (int j = 0; j < width; j++) {
-      *si++ = (int8_t)(coeff[i * width + j] > 0) ? 1 : -1;
-      *ls++ = (uint8_t)clamp(abs(coeff[i * width + j]), 0, INT8_MAX);
+      const tran_low_t v = cf[j];
+      const int a = v < 0 ? -v : v;
+      si[j] = (int8_t)(v > 0 ? 1 : -1);
+      ls[j] = (uint8_t)(a > INT8_MAX ? INT8_MAX : a);
     }
+    ls += width;
+    si += width;
+    cf += width;
   }
 }
 

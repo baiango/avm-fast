@@ -1438,6 +1438,13 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
   const int mib_size_log2 = cm->mib_size_log2;
   const int sb_row = (mi_row - tile_info->mi_row_start) >> mib_size_log2;
   bool row_mt_exit = false;
+  // A row consumer only waits on the row above it (r - 1); completion of the
+  // last row is observed through worker join, so bind a no-consumer writer
+  // there to skip its locking and signaling.
+  void (*const sync_write_ptr)(AV2EncRowMultiThreadSync *const, int, int, int) =
+      (tile_info->mi_row_end > mi_row + mib_size)
+          ? enc_row_mt->sync_write_ptr
+          : av2_row_mt_sync_write_dummy;
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, encode_sb_time);
@@ -1600,8 +1607,7 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
         memcpy(x->row_ctx + sb_col_in_tile - 1, xd->tile_ctx,
                sizeof(*xd->tile_ctx));
     }
-    (*(enc_row_mt->sync_write_ptr))(row_mt_sync, sb_row, sb_col_in_tile,
-                                    sb_cols_in_tile);
+    sync_write_ptr(row_mt_sync, sb_row, sb_col_in_tile, sb_cols_in_tile);
   }
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, encode_sb_time);

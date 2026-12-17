@@ -227,3 +227,54 @@ void av2_bicubic_grad_interpolation_highbd_neon(const int16_t *pred_src,
     }
   }
 }
+
+void av2_build_compound_diffwtd_mask_highbd_neon(
+    uint8_t *mask, DIFFWTD_MASK_TYPE mask_type, const uint16_t *src0,
+    int src0_stride, const uint16_t *src1, int src1_stride, int h, int w,
+    int bd) {
+  assert(bd == 8 || bd == 10 || bd == 12);
+  assert(mask_type == DIFFWTD_38 || mask_type == DIFFWTD_38_INV);
+  const int shift = bd - 4;
+  const int16x8_t vshift = vdupq_n_s16((int16_t)(-shift));
+  const uint16x8_t vmax_diff = vdupq_n_u16(64 - 38);
+  const uint8x8_t v38 = vdup_n_u8(38);
+  const uint8x8_t v64 = vdup_n_u8(AVM_BLEND_A64_MAX_ALPHA);
+  const uint8x8_t inv_sel =
+      mask_type == DIFFWTD_38 ? vdup_n_u8(255) : vdup_n_u8(0);
+  for (int i = 0; i < h; ++i) {
+    int j = 0;
+    for (; j + 16 <= w; j += 16) {
+      uint16x8_t d0 = vabdq_u16(vld1q_u16(src0 + j), vld1q_u16(src1 + j));
+      uint16x8_t d1 =
+          vabdq_u16(vld1q_u16(src0 + j + 8), vld1q_u16(src1 + j + 8));
+      d0 = vminq_u16(vshlq_u16(d0, vshift), vmax_diff);
+      d1 = vminq_u16(vshlq_u16(d1, vshift), vmax_diff);
+      uint8x8_t m0 = vmin_u8(vadd_u8(vmovn_u16(d0), v38), v64);
+      uint8x8_t m1 = vmin_u8(vadd_u8(vmovn_u16(d1), v38), v64);
+      m0 = vbsl_u8(inv_sel, m0, vsub_u8(v64, m0));
+      m1 = vbsl_u8(inv_sel, m1, vsub_u8(v64, m1));
+      vst1q_u8(mask + j, vcombine_u8(m0, m1));
+    }
+    for (; j + 8 <= w; j += 8) {
+      uint16x8_t diff =
+          vabdq_u16(vld1q_u16(src0 + j), vld1q_u16(src1 + j));
+      diff = vminq_u16(vshlq_u16(diff, vshift), vmax_diff);
+      uint8x8_t m = vmin_u8(vadd_u8(vmovn_u16(diff), v38), v64);
+      m = vbsl_u8(inv_sel, m, vsub_u8(v64, m));
+      vst1_u8(mask + j, m);
+    }
+    for (; j < w; ++j) {
+      const int bd_shift = bd - 8;
+      const int diff =
+          (abs((int)src0[j] - (int)src1[j]) >> bd_shift) / DIFF_FACTOR;
+      unsigned int m = (unsigned int)(38 + diff);
+      if (m > AVM_BLEND_A64_MAX_ALPHA) m = AVM_BLEND_A64_MAX_ALPHA;
+      mask[j] = (uint8_t)(mask_type == DIFFWTD_38
+                              ? m
+                              : AVM_BLEND_A64_MAX_ALPHA - m);
+    }
+    src0 += src0_stride;
+    src1 += src1_stride;
+    mask += w;
+  }
+}

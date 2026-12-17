@@ -197,7 +197,7 @@ specialize qw/resample_output avx2 neon/;
 
 # build compound seg mask functions
 add_proto qw/void av2_build_compound_diffwtd_mask_highbd/, "uint8_t *mask, DIFFWTD_MASK_TYPE mask_type, const uint16_t *src0, int src0_stride, const uint16_t *src1, int src1_stride, int h, int w, int bd";
-specialize qw/av2_build_compound_diffwtd_mask_highbd ssse3 avx2/;
+specialize qw/av2_build_compound_diffwtd_mask_highbd ssse3 avx2 neon/;
 
 add_proto qw/void av2_build_compound_diffwtd_mask_d16/, "uint8_t *mask, DIFFWTD_MASK_TYPE mask_type, const CONV_BUF_TYPE *src0, int src0_stride, const CONV_BUF_TYPE *src1, int src1_stride, int h, int w, ConvolveParams *conv_params, int bd";
 specialize qw/av2_build_compound_diffwtd_mask_d16 sse4_1 avx2 neon/;

@@ -2370,6 +2370,27 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   }
 }
 
+static int count_colors_detector(const uint16_t *src, int stride, int rows,
+                                 int cols, int bit_depth) {
+  const int shift = bit_depth - 8;
+  uint8_t colors[4];
+  int num_colors = 0;
+  for (int r = 0; r < rows; ++r) {
+    const uint16_t *const row = src + r * stride;
+    for (int c = 0; c < cols; ++c) {
+      const int this_val = row[c] >> shift;
+      if (this_val >= 256) continue;
+      int k = 0;
+      while (k < num_colors && colors[k] != this_val) ++k;
+      if (k == num_colors) {
+        if (num_colors == 4) return 5;
+        colors[num_colors++] = (uint8_t)this_val;
+      }
+    }
+  }
+  return num_colors;
+}
+
 void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
   const AV2_COMMON *const cm = &cpi->common;
   if (cpi->oxcf.mode == REALTIME) {
@@ -2408,11 +2429,9 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
 
   for (int r = 0; r + blk_h <= height; r += blk_h) {
     for (int c = 0; c + blk_w <= width; c += blk_w) {
-      int count_buf[1 << 8];  // Maximum (1 << 8) bins for hbd path.
       const uint16_t *const this_src = src + r * stride + c;
-      int n_colors;
-      av2_count_colors_highbd(this_src, stride, blk_w, blk_h, bd, NULL,
-                              count_buf, &n_colors, NULL);
+      const int n_colors =
+          count_colors_detector(this_src, stride, blk_w, blk_h, bd);
       if (n_colors > 1 && n_colors <= color_thresh) {
         ++counts_1;
         struct buf_2d buf;

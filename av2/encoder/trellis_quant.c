@@ -1900,7 +1900,6 @@ int av2_find_best_path_c(const struct tcq_node_t *trellis, const int16_t *scan,
       trel_min_rate = decision->rate;
     }
   }
-
   // Backtrack to reconstruct qcoeff / dqcoeff blocks.
   int scan_pos = 0;
   if (!iqmatrix) {
@@ -1912,9 +1911,15 @@ int av2_find_best_path_c(const struct tcq_node_t *trellis, const int16_t *scan,
       prev_id = decision->prevId;
       int abs_level = decision->absLevel;
       int blk_pos = scan[scan_pos];
+      if (abs_level == 0) {
+        qcoeff[blk_pos] = 0;
+        dqcoeff[blk_pos] = 0;
+        dqv = dqv_ac;
+        continue;
+      }
       int sign = -(tcoeff[blk_pos] < 0);
       int q_i = prev_id >= 0 ? tcq_quant(prev_id) : 0;
-      int qc = (abs_level == 0) ? 0 : (2 * abs_level - q_i);
+      int qc = 2 * abs_level - q_i;
       int dqc = (tran_low_t)ROUND_POWER_OF_TWO_64((tran_high_t)qc * dqv,
                                                   QUANT_TABLE_BITS) >>
                 log_scale;
@@ -1929,11 +1934,16 @@ int av2_find_best_path_c(const struct tcq_node_t *trellis, const int16_t *scan,
       prev_id = decision->prevId;
       int abs_level = decision->absLevel;
       int blk_pos = scan[scan_pos];
+      if (abs_level == 0) {
+        qcoeff[blk_pos] = 0;
+        dqcoeff[blk_pos] = 0;
+        continue;
+      }
       int sign = tcoeff[blk_pos] < 0;
       qcoeff[blk_pos] = sign ? -abs_level : abs_level;
       int dqv = get_dqv(dequant, blk_pos, iqmatrix);
       int q_i = prev_id >= 0 ? tcq_quant(prev_id) : 0;
-      int qc = (abs_level == 0) ? 0 : (2 * abs_level - q_i);
+      int qc = 2 * abs_level - q_i;
       int dqc = (tran_low_t)ROUND_POWER_OF_TWO_64((tran_high_t)qc * dqv,
                                                   QUANT_TABLE_BITS) >>
                 log_scale;

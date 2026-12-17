@@ -1614,6 +1614,11 @@ void av2_ccso_alloc_search_buffers(AV2_COMMON *cm, CcsoCtx *ctx,
     CHECK_MEM_ERROR(cm, ctx->final_filter_control,
                     avm_malloc(sb_count * sizeof(*ctx->final_filter_control)));
 
+    avm_free(ctx->training_filter_control);
+    CHECK_MEM_ERROR(
+        cm, ctx->training_filter_control,
+        avm_malloc(sb_count * sizeof(*ctx->training_filter_control)));
+
     ctx->alloc_sb_count = sb_count;
   }
 
@@ -1706,6 +1711,7 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   avm_free(ctx->filter_control);
   avm_free(ctx->best_filter_control);
   avm_free(ctx->final_filter_control);
+  avm_free(ctx->training_filter_control);
   avm_free(ctx->temp_rec_uv_buf);
   avm_free(ctx->src_cls0);
   avm_free(ctx->src_cls1);
@@ -1811,6 +1817,14 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
 
     uint64_t cur_total_dist = 0;
     int cur_total_rate = 0;
+    const bool check_fixed_point = !ctx->reuse_ccso_idx && !ctx->sb_reuse_idx;
+    bool incoming_enable = ccso_enable;
+    avm_cdf_prob cdf_seed_before[CCSO_CONTEXT][CDF_SIZE(2)];
+    if (check_fixed_point) {
+      av2_copy_array(ctx->training_filter_control, ctx->filter_control,
+                     s->sb_count);
+      av2_copy(cdf_seed_before, cm->fc->ccso_cdf[plane]);
+    }
 
     CCSO_PROF_START(bl);
     g_ccso_prof.blk_calls++;
@@ -1824,6 +1838,14 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
                     &ccso_enable);
     }
     CCSO_PROF_END(bl, blk_us);
+    bool fixed_point = false;
+    if (check_fixed_point && incoming_enable && ccso_enable) {
+      fixed_point =
+          memcmp(ctx->training_filter_control, ctx->filter_control,
+                 s->sb_count * sizeof(*ctx->filter_control)) == 0 &&
+          memcmp(cdf_seed_before, cm->fc->ccso_cdf[plane],
+                 sizeof(cdf_seed_before)) == 0;
+    }
 
     if (ccso_enable) {
       CCSO_PROF_START(ct);
@@ -1866,8 +1888,9 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
     }
 
     training_iter_count++;
-    if (!improvement || training_iter_count > CCSO_MAX_ITERATIONS ||
-        ctx->sb_reuse_idx || ctx->reuse_ccso_idx) {
+    if (!improvement || fixed_point ||
+        training_iter_count > CCSO_MAX_ITERATIONS || ctx->sb_reuse_idx ||
+        ctx->reuse_ccso_idx) {
       keep_training = false;
     }
   }

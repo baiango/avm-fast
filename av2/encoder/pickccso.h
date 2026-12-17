@@ -130,6 +130,8 @@ typedef struct {
   bool *filter_control;
   bool *best_filter_control;
   bool *final_filter_control;
+  // Incoming per-FU enable state saved to detect a training fixed point.
+  bool *training_filter_control;
   uint16_t *temp_rec_uv_buf;
   uint8_t *src_cls0;
   uint8_t *src_cls1;

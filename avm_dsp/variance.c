@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "config/avm_config.h"
 #include "config/avm_dsp_rtcd.h"
 #include "config/av2_rtcd.h"
@@ -97,9 +101,166 @@ void avm_var_filter_block2d_bil_second_pass_c(const uint16_t *a, uint8_t *b,
   }
 }
 
-static void highbd_variance64(const uint16_t *a, int a_stride,
-                              const uint16_t *b, int b_stride, int w, int h,
-                              uint64_t *sse, int64_t *sum) {
+#if defined(__aarch64__)
+static INLINE void variance64_widen_add(int64x2_t *sum64, uint64x2_t *sse64,
+                                        int32x4_t s32, int32x4_t q0,
+                                        int32x4_t q1) {
+  int64x2_t s = *sum64;
+  s = vaddw_s32(s, vget_low_s32(s32));
+  s = vaddw_high_s32(s, s32);
+  *sum64 = s;
+  uint64x2_t v = *sse64;
+  const uint32x4_t a0 = vreinterpretq_u32_s32(q0);
+  const uint32x4_t a1 = vreinterpretq_u32_s32(q1);
+  v = vaddw_u32(v, vget_low_u32(a0));
+  v = vaddw_high_u32(v, a0);
+  v = vaddw_u32(v, vget_low_u32(a1));
+  v = vaddw_high_u32(v, a1);
+  *sse64 = v;
+}
+
+static INLINE int64_t variance64_hsum_s32(int32x4_t v) {
+  const int64x2_t s = vpaddlq_s32(v);
+  return vgetq_lane_s64(s, 0) + vgetq_lane_s64(s, 1);
+}
+
+static INLINE uint64_t variance64_hsum_u32(int32x4_t v) {
+  const uint64x2_t s = vpaddlq_u32(vreinterpretq_u32_s32(v));
+  return vgetq_lane_u64(s, 0) + vgetq_lane_u64(s, 1);
+}
+
+/* Residuals fit int16 for high bit depths; vpadalq_s16 sums them pairwise
+ * and vmlal_s16 accumulates squares in 32-bit lanes.  Widen every 32 vectors
+ * so the 12-bit worst case (32 * 4095^2) stays below the 32-bit cap. */
+static void highbd_variance64_neon(const uint16_t *a, int a_stride,
+                                   const uint16_t *b, int b_stride, int w,
+                                   int h, uint64_t *sse, int64_t *sum) {
+  int64x2_t sum64 = vdupq_n_s64(0);
+  uint64x2_t sse64 = vdupq_n_u64(0);
+  int64_t scalar_sum = 0;
+  uint64_t scalar_sse = 0;
+  int pending = 0;
+  int32x4_t s32 = vdupq_n_s32(0);
+  int32x4_t q0 = s32;
+  int32x4_t q1 = s32;
+  const uint16_t *ra = a;
+  const uint16_t *rb = b;
+
+  for (int i = 0; i < h; ++i) {
+    int j = 0;
+    while (j + 8 <= w) {
+      int nvec = (w - j) >> 3;
+      const int room = 32 - pending;
+      if (nvec > room) nvec = room;
+      const int jend = j + (nvec << 3);
+      for (; j < jend; j += 8) {
+        const int16x8_t d = vsubq_s16(
+            vreinterpretq_s16_u16(vld1q_u16(ra + j)),
+            vreinterpretq_s16_u16(vld1q_u16(rb + j)));
+        s32 = vpadalq_s16(s32, d);
+        const int16x4_t dl = vget_low_s16(d);
+        q0 = vmlal_s16(q0, dl, dl);
+        q1 = vmlal_high_s16(q1, d, d);
+      }
+      pending += nvec;
+      if (pending == 32) {
+        variance64_widen_add(&sum64, &sse64, s32, q0, q1);
+        s32 = vdupq_n_s32(0);
+        q0 = s32;
+        q1 = s32;
+        pending = 0;
+      }
+    }
+    if (j + 4 <= w) {
+      const int16x4_t d = vsub_s16(
+          vreinterpret_s16_u16(vld1_u16(ra + j)),
+          vreinterpret_s16_u16(vld1_u16(rb + j)));
+      s32 = vaddq_s32(s32, vmovl_s16(d));
+      q0 = vmlal_s16(q0, d, d);
+      j += 4;
+      if (++pending == 32) {
+        variance64_widen_add(&sum64, &sse64, s32, q0, q1);
+        s32 = vdupq_n_s32(0);
+        q0 = s32;
+        q1 = s32;
+        pending = 0;
+      }
+    }
+    for (; j < w; ++j) {
+      const int diff = (int)ra[j] - (int)rb[j];
+      scalar_sum += diff;
+      scalar_sse += (uint64_t)((int64_t)diff * diff);
+    }
+    ra += a_stride;
+    rb += b_stride;
+  }
+  if (pending > 0) {
+    variance64_widen_add(&sum64, &sse64, s32, q0, q1);
+  }
+  *sum = scalar_sum + vgetq_lane_s64(sum64, 0) + vgetq_lane_s64(sum64, 1);
+  *sse = scalar_sse + vgetq_lane_u64(sse64, 0) + vgetq_lane_u64(sse64, 1);
+}
+#endif
+
+static AVM_FORCE_INLINE void highbd_variance64(const uint16_t *a, int a_stride,
+                                               const uint16_t *b, int b_stride,
+                                               int w, int h, uint64_t *sse,
+                                               int64_t *sum) {
+#if defined(__aarch64__)
+  if (w == 4) {
+    int64_t tsum = 0;
+    uint64_t tsse = 0;
+    for (int i = 0; i < h;) {
+      const int rows = (h - i) < 64 ? (h - i) : 64;
+      int32x4_t s32 = vdupq_n_s32(0);
+      int32x4_t q = s32;
+      for (int r = 0; r < rows; ++r, ++i) {
+        const int16x4_t d = vsub_s16(
+            vreinterpret_s16_u16(vld1_u16(a)),
+            vreinterpret_s16_u16(vld1_u16(b)));
+        s32 = vaddq_s32(s32, vmovl_s16(d));
+        q = vmlal_s16(q, d, d);
+        a += a_stride;
+        b += b_stride;
+      }
+      tsum += variance64_hsum_s32(s32);
+      tsse += variance64_hsum_u32(q);
+    }
+    *sum = tsum;
+    *sse = tsse;
+    return;
+  }
+  if (w == 8) {
+    int64_t tsum = 0;
+    uint64_t tsse = 0;
+    for (int i = 0; i < h;) {
+      const int rows = (h - i) < 64 ? (h - i) : 64;
+      int32x4_t s32 = vdupq_n_s32(0);
+      int32x4_t q0 = s32;
+      int32x4_t q1 = s32;
+      for (int r = 0; r < rows; ++r, ++i) {
+        const int16x8_t d = vsubq_s16(
+            vreinterpretq_s16_u16(vld1q_u16(a)),
+            vreinterpretq_s16_u16(vld1q_u16(b)));
+        s32 = vpadalq_s16(s32, d);
+        const int16x4_t dl = vget_low_s16(d);
+        q0 = vmlal_s16(q0, dl, dl);
+        q1 = vmlal_high_s16(q1, d, d);
+        a += a_stride;
+        b += b_stride;
+      }
+      tsum += variance64_hsum_s32(s32);
+      tsse += variance64_hsum_u32(q0) + variance64_hsum_u32(q1);
+    }
+    *sum = tsum;
+    *sse = tsse;
+    return;
+  }
+  if (w >= 16) {
+    highbd_variance64_neon(a, a_stride, b, b_stride, w, h, sse, sum);
+    return;
+  }
+#endif
   int64_t tsum = 0;
   uint64_t tsse = 0;
   for (int i = 0; i < h; ++i) {

@@ -3441,6 +3441,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
                      << AV2_PROB_COST_SHIFT;
         slice_error = 0;
         av2_copy(gdf_cdf, cm->fc->gdf_cdf);
+        int abandoned = 0;
         for (int ci = 0; ci < cm->gdf_info.gdf_block_num; ci++) {
           blk_idx = block_ids[ci];
           if (gdf_mode == 1) {
@@ -3473,7 +3474,19 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
             slice_error += best_block_error;
             update_cdf(gdf_cdf, block_flags[blk_idx], 2);
           }
+          // Rate and distortion both only grow from here, so a partial cost
+          // at or above the best finished trial can never win later.
+          if (((ci + 1) & 7) == 0 &&
+              ci + 1 < cm->gdf_info.gdf_block_num) {
+            const double partial_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+                rdmult, (double)slice_rate / 16, slice_error, bit_depth);
+            if (partial_cost >= best_cost) {
+              abandoned = 1;
+              break;
+            }
+          }
         }
+        if (abandoned) continue;
         double slice_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
             rdmult, (double)slice_rate / 16, slice_error, bit_depth);
 

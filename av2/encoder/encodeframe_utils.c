@@ -727,18 +727,31 @@ void av2_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
   const int num_4x4_blocks_high = mi_size_high[bsize];
   int mi_width = mi_size_wide[bsize];
   int mi_height = mi_size_high[bsize];
-  for (p = (xd->tree_type == CHROMA_PART); p < num_planes; p++) {
+  int a_offset = 0;
+  int l_offset = 0;
+  const int start_plane = (xd->tree_type == CHROMA_PART);
+  for (p = 0; p < start_plane; ++p) {
+    a_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_wide) >>
+              xd->plane[p].subsampling_x);
+    l_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_high) >>
+              xd->plane[p].subsampling_y);
+  }
+  for (p = start_plane; p < num_planes; p++) {
     int tx_col = mi_col;
     int tx_row = mi_row & MAX_MIB_MASK;
+    const int a_len = (sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_wide) >>
+                      xd->plane[p].subsampling_x;
+    const int l_len = (sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_high) >>
+                      xd->plane[p].subsampling_y;
     memcpy(
         xd->above_entropy_context[p] + (tx_col >> xd->plane[p].subsampling_x),
-        ctx->a + num_4x4_blocks_wide * p,
-        (sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_wide) >>
-            xd->plane[p].subsampling_x);
+        ctx->a + a_offset, a_len);
+    a_offset += a_len;
     memcpy(xd->left_entropy_context[p] + (tx_row >> xd->plane[p].subsampling_y),
-           ctx->l + num_4x4_blocks_high * p,
-           (sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_high) >>
-               xd->plane[p].subsampling_y);
+           ctx->l + l_offset, l_len);
+    l_offset += l_len;
     memcpy(xd->above_partition_context[p] + mi_col, ctx->sa + mi_width * p,
            sizeof(*xd->above_partition_context[p]) * mi_width);
     memcpy(xd->left_partition_context[p] + (mi_row & MAX_MIB_MASK),
@@ -757,16 +770,34 @@ void av2_save_context(const MACROBLOCK *x, RD_SEARCH_MACROBLOCK_CONTEXT *ctx,
   int mi_height = mi_size_high[bsize];
 
   // buffer the above/left context information of the block in search.
-  for (p = (xd->tree_type == CHROMA_PART); p < num_planes; ++p) {
+  int a_offset = 0;
+  int l_offset = 0;
+  const int start_plane = (xd->tree_type == CHROMA_PART);
+  for (p = 0; p < start_plane; ++p) {
+    a_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * mi_width) >>
+              xd->plane[p].subsampling_x);
+    l_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * mi_height) >>
+              xd->plane[p].subsampling_y);
+  }
+  for (p = start_plane; p < num_planes; ++p) {
     int tx_col = mi_col;
     int tx_row = mi_row & MAX_MIB_MASK;
-    memcpy(
-        ctx->a + mi_width * p,
-        xd->above_entropy_context[p] + (tx_col >> xd->plane[p].subsampling_x),
-        (sizeof(ENTROPY_CONTEXT) * mi_width) >> xd->plane[p].subsampling_x);
-    memcpy(ctx->l + mi_height * p,
-           xd->left_entropy_context[p] + (tx_row >> xd->plane[p].subsampling_y),
-           (sizeof(ENTROPY_CONTEXT) * mi_height) >> xd->plane[p].subsampling_y);
+    const int a_len =
+        (sizeof(ENTROPY_CONTEXT) * mi_width) >> xd->plane[p].subsampling_x;
+    const int l_len =
+        (sizeof(ENTROPY_CONTEXT) * mi_height) >> xd->plane[p].subsampling_y;
+    memcpy(ctx->a + a_offset,
+           xd->above_entropy_context[p] +
+               (tx_col >> xd->plane[p].subsampling_x),
+           a_len);
+    a_offset += a_len;
+    memcpy(ctx->l + l_offset,
+           xd->left_entropy_context[p] +
+               (tx_row >> xd->plane[p].subsampling_y),
+           l_len);
+    l_offset += l_len;
     memcpy(ctx->sa + mi_width * p, xd->above_partition_context[p] + mi_col,
            sizeof(*xd->above_partition_context[p]) * mi_width);
     memcpy(ctx->sl + mi_height * p,

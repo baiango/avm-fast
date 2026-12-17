@@ -878,6 +878,171 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
                                   num_worker_counts);
 }
 
+static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
+                                                const MvCosts *src,
+                                                MvSubpelPrecision fr_precision) {
+  dst->errorperbit = src->errorperbit;
+  dst->sadperbit = src->sadperbit;
+  const int mb_precision_set =
+      fr_precision < MV_PRECISION_HALF_PEL
+          ? 0
+          : MV_PRECISION_ONE_EIGHTH_PEL - fr_precision;
+  const PRECISION_SET *const precision_def =
+      &av2_mv_precision_sets[mb_precision_set];
+  for (int i = 0; i < precision_def->num_precisions; ++i) {
+    const MvSubpelPrecision precision = precision_def->precision[i];
+    memcpy(dst->nmv_joint_shell_cost[precision],
+           src->nmv_joint_shell_cost[precision],
+           sizeof(dst->nmv_joint_shell_cost[precision]));
+  }
+  memcpy(dst->col_mv_greater_flags_costs, src->col_mv_greater_flags_costs,
+         sizeof(dst->col_mv_greater_flags_costs));
+  memcpy(dst->col_mv_index_cost, src->col_mv_index_cost,
+         sizeof(dst->col_mv_index_cost));
+  memcpy(dst->amvd_index_mag_cost, src->amvd_index_mag_cost,
+         sizeof(dst->amvd_index_mag_cost));
+  memcpy(dst->amvd_index_sign_cost, src->amvd_index_sign_cost,
+         sizeof(dst->amvd_index_sign_cost));
+  memcpy(dst->nmv_sign_cost, src->nmv_sign_cost, sizeof(dst->nmv_sign_cost));
+  memcpy(dst->nmv_sign_cost_grid, src->nmv_sign_cost_grid,
+         sizeof(dst->nmv_sign_cost_grid));
+  memcpy(dst->shell_cost_ctx, src->shell_cost_ctx,
+         sizeof(dst->shell_cost_ctx));
+  memcpy(dst->shell_cost_valid, src->shell_cost_valid,
+         sizeof(dst->shell_cost_valid));
+}
+
+// Inherit the frame-level MACROBLOCK state needed by a coding worker without
+// copying the whole 10 MB structure: the per-plane source-difference
+// scratch buffers and the per-thread transform result cache are private,
+// the MB RD hash record is reset per superblock, the DV cost tables are only
+// live for intra block copy, and only the precisions selected for this frame
+// are filled.
+static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src,
+                                          const AV2_COMMON *cm) {
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    dst->plane[plane].dqcoeff = src->plane[plane].dqcoeff;
+    dst->plane[plane].qcoeff = src->plane[plane].qcoeff;
+    dst->plane[plane].coeff = src->plane[plane].coeff;
+    dst->plane[plane].eobs = src->plane[plane].eobs;
+    dst->plane[plane].bobs = src->plane[plane].bobs;
+    dst->plane[plane].txb_entropy_ctx = src->plane[plane].txb_entropy_ctx;
+    dst->plane[plane].src = src->plane[plane].src;
+    dst->plane[plane].quant_fp_QTX = src->plane[plane].quant_fp_QTX;
+    dst->plane[plane].round_fp_QTX = src->plane[plane].round_fp_QTX;
+    dst->plane[plane].quant_QTX = src->plane[plane].quant_QTX;
+    dst->plane[plane].round_QTX = src->plane[plane].round_QTX;
+    dst->plane[plane].quant_shift_QTX = src->plane[plane].quant_shift_QTX;
+    dst->plane[plane].zbin_QTX = src->plane[plane].zbin_QTX;
+    dst->plane[plane].dequant_QTX = src->plane[plane].dequant_QTX;
+  }
+  dst->e_mbd = src->e_mbd;
+  dst->mbmi_ext = src->mbmi_ext;
+  dst->mbmi_ext_frame = src->mbmi_ext_frame;
+  dst->row_ctx = src->row_ctx;
+  dst->cb_coef_buff = src->cb_coef_buff;
+  memcpy(dst->cb_offset, src->cb_offset, sizeof(dst->cb_offset));
+  dst->palette_buffer = src->palette_buffer;
+  dst->comp_rd_buffer = src->comp_rd_buffer;
+  dst->tmp_conv_dst = src->tmp_conv_dst;
+  dst->opfl_vxy_bufs = src->opfl_vxy_bufs;
+  dst->opfl_gxy_bufs = src->opfl_gxy_bufs;
+  dst->opfl_dst_bufs = src->opfl_dst_bufs;
+  dst->tmp_pred_bufs = src->tmp_pred_bufs;
+  dst->upsample_pred = src->upsample_pred;
+  dst->qindex = src->qindex;
+  dst->qindex_without_seg_delta = src->qindex_without_seg_delta;
+  dst->delta_qindex = src->delta_qindex;
+  dst->rdmult = src->rdmult;
+  dst->mb_energy = src->mb_energy;
+  dst->sb_energy_level = src->sb_energy_level;
+  dst->mode_costs = src->mode_costs;
+  copy_enc_worker_mv_costs(&dst->mv_costs, &src->mv_costs,
+                           cm->features.fr_mv_precision);
+  if (cm->features.allow_intrabc) dst->dv_costs = src->dv_costs;
+  dst->coeff_costs = src->coeff_costs;
+  dst->seg_skip_block = src->seg_skip_block;
+  dst->sb_enc = src->sb_enc;
+  memcpy(dst->pred_mv_sad, src->pred_mv_sad, sizeof(dst->pred_mv_sad));
+  dst->best_pred_mv_sad = src->best_pred_mv_sad;
+  memcpy(dst->tpl_keep_ref_frame, src->tpl_keep_ref_frame,
+         sizeof(dst->tpl_keep_ref_frame));
+  // picked_ref_frames_mask is cleared at the start of every superblock.
+  dst->must_find_valid_partition = src->must_find_valid_partition;
+  memcpy(dst->thresh_freq_fact, src->thresh_freq_fact,
+         sizeof(dst->thresh_freq_fact));
+  memcpy(dst->winner_mode_stats, src->winner_mode_stats,
+         sizeof(dst->winner_mode_stats));
+  dst->winner_mode_count = src->winner_mode_count;
+  dst->rd_model = src->rd_model;
+  dst->inter_modes_info = src->inter_modes_info;
+  memcpy(dst->comp_rd_stats, src->comp_rd_stats, sizeof(dst->comp_rd_stats));
+  dst->comp_rd_stats_idx = src->comp_rd_stats_idx;
+  memcpy(dst->comp_rd_stats_buckets, src->comp_rd_stats_buckets,
+         sizeof(dst->comp_rd_stats_buckets));
+  memcpy(dst->interintra_luma_cache, src->interintra_luma_cache,
+         sizeof(dst->interintra_luma_cache));
+  dst->interintra_luma_cache_valid = src->interintra_luma_cache_valid;
+  dst->interintra_cache_row = src->interintra_cache_row;
+  dst->interintra_cache_col = src->interintra_cache_col;
+  dst->interintra_cache_bsize = src->interintra_cache_bsize;
+  dst->interintra_cache_stride = src->interintra_cache_stride;
+  dst->interintra_cache_ctx = src->interintra_cache_ctx;
+  dst->interintra_cache_up = src->interintra_cache_up;
+  dst->interintra_cache_left = src->interintra_cache_left;
+  dst->interintra_cache_dip = src->interintra_cache_dip;
+  dst->recalc_luma_mc_data = src->recalc_luma_mc_data;
+  dst->intrabc_hash_info = src->intrabc_hash_info;
+  memcpy(dst->max_mv_context, src->max_mv_context,
+         sizeof(dst->max_mv_context));
+  dst->mv_limits = src->mv_limits;
+  dst->txfm_search_params = src->txfm_search_params;
+  dst->txfm_search_info.skip_txfm = src->txfm_search_info.skip_txfm;
+  memcpy(dst->txfm_search_info.blk_skip, src->txfm_search_info.blk_skip,
+         sizeof(dst->txfm_search_info.blk_skip));
+  memcpy(dst->txfm_search_info.tx_type_map_,
+         src->txfm_search_info.tx_type_map_,
+         sizeof(dst->txfm_search_info.tx_type_map_));
+  memcpy(dst->txfm_search_info.cctx_type_map_,
+         src->txfm_search_info.cctx_type_map_,
+         sizeof(dst->txfm_search_info.cctx_type_map_));
+  dst->txfm_search_info.mb_rd_record.index_start = 0;
+  dst->txfm_search_info.mb_rd_record.num = 0;
+  dst->txfm_search_info.txb_split_count =
+      src->txfm_search_info.txb_split_count;
+#if CONFIG_SPEED_STATS
+  dst->txfm_search_info.tx_search_count =
+      src->txfm_search_info.tx_search_count;
+#endif
+  dst->source_variance = src->source_variance;
+  dst->source_sad = src->source_sad;
+  dst->source_sad_level = src->source_sad_level;
+  memcpy(dst->pred_sse, src->pred_sse, sizeof(dst->pred_sse));
+  dst->sms_bufs = src->sms_bufs;
+  dst->reuse_inter_mode_cache_type = src->reuse_inter_mode_cache_type;
+  memcpy(dst->inter_mode_cache, src->inter_mode_cache,
+         sizeof(dst->inter_mode_cache));
+  dst->is_whole_sb = src->is_whole_sb;
+  dst->apply_dry_pass_shortcuts = src->apply_dry_pass_shortcuts;
+  memcpy(dst->unit_dry_rd, src->unit_dry_rd, sizeof(dst->unit_dry_rd));
+  dst->may_consume_dry_pass_info = src->may_consume_dry_pass_info;
+  dst->intra_mode_prune_top = src->intra_mode_prune_top;
+  dst->inter_mode_prune_top = src->inter_mode_prune_top;
+  dst->coef_info = src->coef_info;
+  dst->palette_pixels = src->palette_pixels;
+  dst->prune_tx_partition = src->prune_tx_partition;
+  memcpy(dst->top_tx_part_rd, src->top_tx_part_rd,
+         sizeof(dst->top_tx_part_rd));
+  memcpy(dst->top_tx_part_rd_inter, src->top_tx_part_rd_inter,
+         sizeof(dst->top_tx_part_rd_inter));
+  memcpy(dst->top_comp_est_rd, src->top_comp_est_rd,
+         sizeof(dst->top_comp_est_rd));
+#if CONFIG_DIP_EXT_PRUNING
+  dst->dip_ml_feature = src->dip_ml_feature;
+#endif
+  dst->skip_inter_modes_by_none_part = src->skip_inter_modes_by_none_part;
+}
+
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                            int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
@@ -904,7 +1069,7 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       // (~1.4 MB) and each worker owns its own buffer.
       InterModesInfo *const worker_inter_modes_info =
           thread_data->td->mb.inter_modes_info;
-      thread_data->td->mb = cpi->td.mb;
+      copy_enc_worker_mb(&thread_data->td->mb, &cpi->td.mb, cm);
       av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
                         &thread_data->td->mb.dv_costs);
       thread_data->td->rd_counts = cpi->td.rd_counts;

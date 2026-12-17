@@ -971,7 +971,7 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
     PREDICTION_MODE mode = 0, mode_t = 0;
     const int log2width = tx_size_wide_log2[txfm_param->tx_size];
     const int sb_size = (width >= 8 && height >= 8) ? 8 : 4;
-    tran_low_t buf0[64] = { 0 }, buf1[64] = { 0 };
+    tran_low_t buf0[64], buf1[64];
     int8_t transpose = 0;
     mode = AVMMIN(intra_mode, SMOOTH_H_PRED);
     if ((mode == H_PRED) || (mode == D157_PRED) || (mode == D67_PRED) ||
@@ -1011,13 +1011,17 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
         : (width >= 8 && height >= 8)
             ? (txfm_param->primary_tx_type == DCT_DCT ? 2 : 3)
             : 0;
+    const int reduced_height =
+        (st_size_class == 0) ? IST_4x4_HEIGHT
+        : (st_size_class == 1)
+            ? IST_8x8_HEIGHT_RED
+            : ((st_size_class == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
     fwd_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class, txfm_param->bd);
+    // fwd_stxfm only writes the first reduced_height entries; clear the
+    // remaining lanes read by the SSE padding and the scatter below.
+    memset(buf1 + reduced_height, 0,
+           (reduced_width - reduced_height) * sizeof(tran_low_t));
     if (sec_tx_sse != NULL) {
-      const int reduced_height =
-          (st_size_class == 0) ? IST_4x4_HEIGHT
-          : (st_size_class == 1)
-              ? IST_8x8_HEIGHT_RED
-              : ((st_size_class == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
       // SIMD implementation of avm_sum_squares_i32() only supports if n value
       // is multiple of 16. Hence, the n value is ensured to be at least 16
       // since the remaining elements of buf1[] are initialized with zero.

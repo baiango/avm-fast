@@ -20,6 +20,7 @@
 #include "av2/encoder/firstpass.h"
 #include "av2/encoder/global_motion.h"
 #include "av2/encoder/global_motion_facade.h"
+#include "av2/encoder/rd.h"
 #include "av2/encoder/rdopt.h"
 #include "avm_dsp/avm_dsp_common.h"
 #include "av2/encoder/tpl_model.h"
@@ -840,6 +841,8 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     // Before encoding a frame, copy the thread data from cpi.
     if (thread_data->td != &cpi->td) {
       thread_data->td->mb = cpi->td.mb;
+      av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
+                        &thread_data->td->mb.dv_costs);
       thread_data->td->rd_counts = cpi->td.rd_counts;
 
       for (int x = 0; x < 2; x++) {
@@ -910,6 +913,8 @@ static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     // Before encoding a frame, copy the thread data from cpi.
     if (thread_data->td != &cpi->td) {
       thread_data->td->mb = cpi->td.mb;
+      av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
+                        &thread_data->td->mb.dv_costs);
     }
 
     if (i > 0) {
@@ -1353,6 +1358,8 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     // Before encoding a frame, copy the thread data from cpi.
     if (thread_data->td != &cpi->td) {
       thread_data->td->mb = cpi->td.mb;
+      av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
+                        &thread_data->td->mb.dv_costs);
       thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;
     }
 

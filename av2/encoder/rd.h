@@ -323,6 +323,8 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
 void av2_fill_mv_costs(const FRAME_CONTEXT *fc, int integer_mv,
                        MvSubpelPrecision precision, MvCosts *mv_costs);
 
+void av2_bind_dv_costs(MvCosts *mv_costs, IntraBCMvCosts *dv_costs);
+
 void fill_dv_costs(IntraBCMvCosts *dv_costs, const FRAME_CONTEXT *fc,
                    MvCosts *mv_costs);
 

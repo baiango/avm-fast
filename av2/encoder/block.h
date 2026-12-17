@@ -1159,15 +1159,14 @@ typedef struct {
   int *dv_joint_shell_cost[NUM_MV_PRECISIONS];
 
   /*! Costs for coding the col mv greater flags  of dv cost. */
-  int dv_col_mv_greater_flags_costs[NUM_MV_PRECISIONS]
-                                   [MAX_COL_TRUNCATED_UNARY_VAL + 1]
-                                   [MAX_COL_TRUNCATED_UNARY_VAL + 1];
+  int (*dv_col_mv_greater_flags_costs[NUM_MV_PRECISIONS])
+      [MAX_COL_TRUNCATED_UNARY_VAL + 1];
 
   /*! Costs for coding the col mv index  of dv cost. */
-  int dv_col_mv_index_cost[NUM_MV_PRECISIONS][NUM_CTX_COL_MV_INDEX][2];
+  int (*dv_col_mv_index_cost[NUM_MV_PRECISIONS])[2];
 
   /*! Costs for coding the sign of each component. */
-  int dv_sign_cost[NUM_MV_PRECISIONS][2][2];
+  int (*dv_sign_cost[NUM_MV_PRECISIONS])[2];
 
   /*! nmv_context for which each nmv_joint_shell_cost slot was last built. */
   nmv_context shell_cost_ctx[NUM_MV_PRECISIONS];

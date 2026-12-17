@@ -1463,35 +1463,27 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
   snap->nplanes = (uint8_t)nplanes;
 }
 
+void av2_bind_dv_costs(MvCosts *mv_costs, IntraBCMvCosts *dv_costs) {
+  for (MvSubpelPrecision pb_mv_precision = 0;
+       pb_mv_precision < NUM_MV_PRECISIONS; pb_mv_precision++) {
+    mv_costs->dv_joint_shell_cost[pb_mv_precision] =
+        &dv_costs->dv_joint_shell_cost[pb_mv_precision][0];
+    mv_costs->dv_col_mv_greater_flags_costs[pb_mv_precision] =
+        dv_costs->dv_col_mv_greater_flags_costs[pb_mv_precision];
+    mv_costs->dv_col_mv_index_cost[pb_mv_precision] =
+        dv_costs->dv_col_mv_index_cost[pb_mv_precision];
+    mv_costs->dv_sign_cost[pb_mv_precision] =
+        dv_costs->dv_sign_cost[pb_mv_precision];
+  }
+}
+
 void fill_dv_costs(IntraBCMvCosts *dv_costs, const FRAME_CONTEXT *fc,
                    MvCosts *mv_costs) {
   for (MvSubpelPrecision pb_mv_precision = 0;
        pb_mv_precision < NUM_MV_PRECISIONS; pb_mv_precision++) {
     av2_build_vq_nmv_cost_table(NULL, &fc->ndvc, pb_mv_precision, dv_costs, 1);
-    // Copy values from the dv_costs to the mv_costs
-    mv_costs->dv_joint_shell_cost[pb_mv_precision] =
-        &dv_costs->dv_joint_shell_cost[pb_mv_precision][0];
-    for (int i = 0; i < (MAX_COL_TRUNCATED_UNARY_VAL + 1); i++) {
-      for (int j = 0; j < (MAX_COL_TRUNCATED_UNARY_VAL + 1); j++) {
-        mv_costs->dv_col_mv_greater_flags_costs[pb_mv_precision][i][j] =
-            dv_costs->dv_col_mv_greater_flags_costs[pb_mv_precision][i][j];
-      }
-    }
-
-    for (int i = 0; i < NUM_CTX_COL_MV_INDEX; i++) {
-      for (int j = 0; j < 2; j++) {
-        mv_costs->dv_col_mv_index_cost[pb_mv_precision][i][j] =
-            dv_costs->dv_col_mv_index_cost[pb_mv_precision][i][j];
-      }
-    }
-
-    for (int i = 0; i < 2; i++) {
-      for (int j = 0; j < 2; j++) {
-        mv_costs->dv_sign_cost[pb_mv_precision][i][j] =
-            dv_costs->dv_sign_cost[pb_mv_precision][i][j];
-      }
-    }
   }
+  av2_bind_dv_costs(mv_costs, dv_costs);
 }
 
 void av2_fill_mv_costs(const FRAME_CONTEXT *fc, int integer_mv,

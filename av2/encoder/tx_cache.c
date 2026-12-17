@@ -97,16 +97,34 @@ uint64_t av2_tx_cache_hash_c(const int16_t *residual, int stride, int tx_w,
                              int dc_sign_ctx) {
   assert(stride >= tx_w);  // else rows overlap and distinct residuals alias
   assert((tx_w & 3) == 0);
+  const int nwords = (tx_w >> 2) * tx_h;
   uint32_t crc_lo = 0xFFFFFFFFu;
-  for (int r = 0; r < tx_h; ++r) {
-    const int16_t *row = residual + (size_t)r * stride;
-    for (int c = 0; c < tx_w; c += 4) {
+  if (stride == tx_w) {
+    const int16_t *words = residual;
+    int i = 0;
+    for (; i + 1 < nwords; i += 2) {
+      uint64_t v0, v1;
+      memcpy(&v0, words, sizeof(v0));
+      memcpy(&v1, words + 4, sizeof(v1));
+      words += 8;
+      crc_lo = crc32c_u64_c(crc_lo, v0);
+      crc_lo = crc32c_u64_c(crc_lo, v1);
+    }
+    if (i < nwords) {
       uint64_t v;
-      memcpy(&v, &row[c], sizeof(v));
+      memcpy(&v, words, sizeof(v));
       crc_lo = crc32c_u64_c(crc_lo, v);
     }
+  } else {
+    for (int r = 0; r < tx_h; ++r) {
+      const int16_t *row = residual + (size_t)r * stride;
+      for (int c = 0; c < tx_w; c += 4) {
+        uint64_t v;
+        memcpy(&v, &row[c], sizeof(v));
+        crc_lo = crc32c_u64_c(crc_lo, v);
+      }
+    }
   }
-  const int nwords = (tx_w >> 2) * tx_h;
   uint32_t crc_hi = crc_lo ^ tx_cache_residual_crc_delta(nwords);
   const uint64_t meta0 = ((uint64_t)qindex << 32) |
                          ((uint64_t)txb_skip_ctx << 16) | (uint32_t)dc_sign_ctx;

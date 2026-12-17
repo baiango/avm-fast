@@ -2963,16 +2963,17 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
       if (!av2_is_dv_valid(dv, &cpi->common, xd, mi_row, mi_col, bsize,
                            cpi->common.mib_size_log2))
         continue;
-      int refCost = get_mvpred_var_cost(ms_params, &hash_mv);
+      int refCost;
       int cur_intrabc_mode = 0;
       int cur_intrabc_drl_idx = 0;
       int_mv cur_ref_bv;
       cur_ref_bv.as_mv = *(ms_params->mv_cost_params.ref_mv);
-      int_mv cur_bv;
-      cur_bv.as_mv = get_mv_from_fullmv(&hash_mv);
 
-      int cur_dist = refCost - av2_get_mv_err_cost(&cur_bv.as_mv,
-                                                   &ms_params->mv_cost_params);
+      unsigned int unused;
+      int cur_dist =
+          ms_params->vfp->vf(src, src_stride,
+                             get_buf_from_fullmv(ms_buffer->ref, &hash_mv),
+                             ms_buffer->ref->stride, &unused);
       int cur_rate = av2_pick_ref_bv(
           &hash_mv, cpi->common.features.max_bvp_drl_bits, ms_params);
       if (cur_rate != INT_MAX) {
@@ -2981,6 +2982,17 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
         cur_intrabc_mode = mbmi->intrabc_mode;
         assert(cur_intrabc_mode == 0);
         refCost = cur_dist + cur_rate;
+      } else {
+        MV sub_this_mv = get_mv_from_fullmv(&hash_mv);
+        MV sub_mv_offset = { 0, 0 };
+        get_phase_from_mv(*ms_params->mv_cost_params.ref_mv, &sub_mv_offset,
+                          ms_params->mv_cost_params.pb_mv_precision);
+        if (ms_params->mv_cost_params.pb_mv_precision >= MV_PRECISION_HALF_PEL) {
+          sub_this_mv.col += sub_mv_offset.col;
+          sub_this_mv.row += sub_mv_offset.row;
+        }
+        refCost =
+            cur_dist + mv_err_cost(sub_this_mv, &ms_params->mv_cost_params);
       }
       if (refCost < best_hash_cost) {
         best_hash_cost = refCost;

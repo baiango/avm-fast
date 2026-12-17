@@ -353,6 +353,8 @@ static INLINE void calc_interp_skip_pred_flag(MACROBLOCK *const x,
     // It is not valid that "luma MV is sub-pel, whereas chroma MV is not"
     assert(*skip_hor != 2);
     assert(*skip_ver != 2);
+    // Zero is absorbing under the intersection above.
+    if (*skip_hor == 0 && *skip_ver == 0) break;
   }
   // When compond prediction type is compound segment wedge, luma MC and chroma
   // MC need to go hand in hand as mask generated during luma MC is reuired for

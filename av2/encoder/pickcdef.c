@@ -133,6 +133,29 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
   int best_id0 = 0;
   int best_id1 = 0;
   const int total_strengths = nb_cdef_strengths[pick_method];
+  if (nb_strengths == 0) {
+    uint64_t tot_y[TOTAL_STRENGTHS];
+    uint64_t tot_uv[TOTAL_STRENGTHS];
+    memset(tot_y, 0, sizeof(tot_y));
+    memset(tot_uv, 0, sizeof(tot_uv));
+    for (i = 0; i < sb_count; i++) {
+      const uint64_t *const row0 = mse[0][i];
+      const uint64_t *const row1 = mse[1][i];
+      for (j = 0; j < total_strengths; j++) {
+        tot_y[j] += row0[j];
+        tot_uv[j] += row1[j];
+      }
+    }
+    int best_y = 0;
+    int best_uv = 0;
+    for (j = 1; j < total_strengths; j++) {
+      if (tot_y[j] < tot_y[best_y]) best_y = j;
+      if (tot_uv[j] < tot_uv[best_uv]) best_uv = j;
+    }
+    lev0[0] = best_y;
+    lev1[0] = best_uv;
+    return tot_y[best_y] + tot_uv[best_uv];
+  }
   uint64_t baseline = 0;
   memset(tot_mse, 0, sizeof(tot_mse));
   for (i = 0; i < sb_count; i++) {

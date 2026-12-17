@@ -1797,17 +1797,17 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
     int all_in = 1, j;
     // Trap illegal vectors
 
-    all_in &= best_mv->row + (site[1].mv.row * prec_multiplier) >=
-              ms_params->mv_limits.row_min;
-    all_in &= best_mv->row + (site[2].mv.row * prec_multiplier) <=
-              ms_params->mv_limits.row_max;
-    all_in &= best_mv->col + (site[3].mv.col * prec_multiplier) >=
-              ms_params->mv_limits.col_min;
-    all_in &= best_mv->col + (site[4].mv.col * prec_multiplier) <=
-              ms_params->mv_limits.col_max;
+    all_in = best_mv->row + (site[1].mv.row * prec_multiplier) >=
+                 ms_params->mv_limits.row_min &&
+             best_mv->row + (site[2].mv.row * prec_multiplier) <=
+                 ms_params->mv_limits.row_max &&
+             best_mv->col + (site[3].mv.col * prec_multiplier) >=
+                 ms_params->mv_limits.col_min &&
+             best_mv->col + (site[4].mv.col * prec_multiplier) <=
+                 ms_params->mv_limits.col_max;
 
     int dv_valid_bits = 0, dv_tested_bits = 0;
-    if (ms_params->is_intra_mode &&
+    if (all_in && !mask && !second_pred && ms_params->is_intra_mode &&
         ms_params->cm->features.allow_local_intrabc) {
       for (j = 0; j < 4; j++) {
         MV sub_mv = {
@@ -1819,8 +1819,11 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
                             ms_params->mi_row, ms_params->mi_col,
                             ms_params->bsize, ms_params->mib_size_log2);
         dv_tested_bits |= 1 << j;
-        if (valid) dv_valid_bits |= 1 << j;
-        all_in &= valid;
+        if (!valid) {
+          all_in = 0;
+          break;
+        }
+        dv_valid_bits |= 1 << j;
       }
     }
     // TODO(anyone): Implement 4 points search for msdf&sdaf
@@ -1840,10 +1843,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
                                 best_mv->row + site[idx + j].mv.row),
                             (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
                                 best_mv->col + site[idx + j].mv.col) };
-              valid &= av2_is_dv_valid(
-                  sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
-                  ms_params->mi_col, ms_params->bsize,
-                  ms_params->mib_size_log2);
+              if (!av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                                   ms_params->mi_row, ms_params->mi_col,
+                                   ms_params->bsize,
+                                   ms_params->mib_size_log2)) {
+                valid = 0;
+                break;
+              }
             }
           }
         }

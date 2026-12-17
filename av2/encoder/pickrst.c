@@ -14,6 +14,7 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 #include "config/avm_scale_rtcd.h"
@@ -126,8 +127,6 @@ typedef struct {
   // Helps convert tile-localized RU indices to frame RU indices.
   int ru_idx_base;
 
-  WienerNonsepInfoBank wienerns_bank;
-
   // Vector storing statistics for all RUs.
   Vector *wienerns_stats;
 
@@ -140,7 +139,6 @@ typedef struct {
   // Whether frame-level filters are on or off.
   int frame_filters_on;
 
-  WienerNonsepInfoBank frame_filter_bank;
   double frame_filter_cost;
   double frame_filters_total_cost;
   int num_wiener_nonsep;  // debug: number of RESTORE_WIENER_NONSEP RUs.
@@ -171,7 +169,6 @@ typedef struct {
   uint8_t temporal_pred_flag;
   // reference picture index for frame level filter prediction
   int8_t rst_ref_pic_idx;
-  WienerNonsepInfo frame_filters;
   AV2PixelRect tile_rect;
 
   // Loop-filter mode threading (AV2_LFMT). Worker pool and per-worker scratch
@@ -201,7 +198,22 @@ typedef struct {
   // shared reconstructed frame).
   uint16_t *filter_src;
   int filter_src_stride;
+
+  // Large state that is read-only for the worker passes and therefore sits
+  // after every worker-visible field: lfmt worker scratch slots copy only the
+  // prefix up to wienerns_bank instead of the whole search context.
+  WienerNonsepInfoBank wienerns_bank;
+  WienerNonsepInfoBank frame_filter_bank;
+  WienerNonsepInfo frame_filters;
 } RestSearchCtxt;
+
+// Copies only the worker-visible prefix of the shared search context into a
+// worker scratch slot. The trailing WienerNonsepInfoBank/frame_filters state is
+// not read by the statistics-gather or frame-filter-cost passes.
+static AVM_INLINE void lfmt_copy_scratch_shared(RestSearchCtxt *dst,
+                                                const RestSearchCtxt *src) {
+  memcpy(dst, src, offsetof(RestSearchCtxt, wienerns_bank));
+}
 
 typedef struct RdResults {
   int utilization;
@@ -2978,10 +2990,13 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
   RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
   assert(job->kind == LFMT_KIND_GATHER_STATS);
 
-  // Shallow copy of the shared read-only context once; only the mutable state
-  // (tile dependent fields) changes per unit.
-  *scratch = *job->base;
+  // Shallow copy of the shared read-only fields once; only the mutable state
+  // (tile dependent fields) changes per unit. The large bank/filter state is
+  // not used by the gather pass and stays in the shared context.
+  lfmt_copy_scratch_shared(scratch, job->base);
   scratch->rlbs = job->rlbs[idx];
+  scratch->wienerns_bank.filter[0].num_classes =
+      job->base->wienerns_bank.filter[0].num_classes;
 
   const int num_units = job->num_units;
   const int chunk = job->chunk_units;
@@ -3607,7 +3622,7 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
                          v_hi + RESTORATION_BORDER_VERT);
   }
   RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
-  *scratch = *job->base;
+  lfmt_copy_scratch_shared(scratch, job->base);
   scratch->rlbs = job->rlbs[idx];
   scratch->filter_src = job->base->lfmt_dgd[idx];
   scratch->filter_src_stride = job->base->dgd_stride;

@@ -417,6 +417,45 @@ bool prune_intra_y_mode(int64_t this_model_rd, int64_t *best_model_rd,
 
 #define PLANE_SIGN_TO_JOINT_SIGN(plane, a, b) \
   (plane == CFL_PRED_U ? a * CFL_SIGNS + b - 1 : b * CFL_SIGNS + a - 1)
+
+// Map the current signed CfL alpha for one plane to a dense cache slot:
+// 0 = zero alpha, 1..8 = positive magnitudes, 9..16 = negative magnitudes.
+static AVM_INLINE int cfl_alpha_cache_index(const MB_MODE_INFO *mbmi,
+                                            int plane) {
+  const int pidx = plane - 1;
+  const int sign =
+      pidx == CFL_PRED_U ? CFL_SIGN_U(mbmi->cfl_alpha_signs)
+                         : CFL_SIGN_V(mbmi->cfl_alpha_signs);
+  if (sign == CFL_SIGN_ZERO) return 0;
+  const int mag = pidx == CFL_PRED_U ? CFL_IDX_U(mbmi->cfl_alpha_idx)
+                                     : CFL_IDX_V(mbmi->cfl_alpha_idx);
+  return (sign == CFL_SIGN_POS ? 1 : 1 + CFL_ALPHABET_SIZE) + mag;
+}
+
+// The CfL predictor for a given plane depends only on that plane's signed
+// alpha once the block's luma AC and DC predictors are fixed. Identical
+// signed alphas therefore produce byte-identical predictors; replay the token
+// RD under the same best-RD pruning threshold instead of rebuilding it.
+static AVM_INLINE void cfl_txfm_rd_in_plane_cached(
+    MACROBLOCK *const x, const AV2_COMP *const cpi, RD_STATS *rd_stats,
+    int64_t best_rd, int plane, BLOCK_SIZE plane_bsize, int skip_trellis,
+    RD_STATS cache[CFL_PRED_PLANES][1 + 2 * CFL_ALPHABET_SIZE],
+    int64_t cache_rd[CFL_PRED_PLANES][1 + 2 * CFL_ALPHABET_SIZE],
+    uint32_t cache_valid[CFL_PRED_PLANES]) {
+  const int pidx = plane - 1;
+  const int ci = cfl_alpha_cache_index(x->e_mbd.mi[0], plane);
+  const uint32_t bit = 1u << ci;
+  if ((cache_valid[pidx] & bit) && cache_rd[pidx][ci] == best_rd) {
+    *rd_stats = cache[pidx][ci];
+    return;
+  }
+  av2_txfm_rd_in_plane(x, cpi, rd_stats, best_rd, 0, plane, plane_bsize,
+                       FTXS_NONE, skip_trellis);
+  cache[pidx][ci] = *rd_stats;
+  cache_rd[pidx][ci] = best_rd;
+  cache_valid[pidx] |= bit;
+}
+
 static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
                              int64_t best_rd) {
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -443,6 +482,9 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
   int best_c[CFL_JOINT_SIGNS][CFL_PRED_PLANES];
 
   const int skip_trellis = 0;
+  RD_STATS cfl_cache_stats[CFL_PRED_PLANES][1 + 2 * CFL_ALPHABET_SIZE];
+  int64_t cfl_cache_rd[CFL_PRED_PLANES][1 + 2 * CFL_ALPHABET_SIZE];
+  uint32_t cfl_cache_valid[CFL_PRED_PLANES] = { 0, 0 };
   int8_t best_joint_sign = -1;
   // Cache key identifying which U-plane CFL candidate currently sits in
   // x->plane[AVM_PLANE_U]. Set before each V search; if unchanged from the
@@ -470,8 +512,9 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
     mbmi->cfl_alpha_idx = 0;
     mbmi->cfl_alpha_signs = joint_sign;
     if (cfl_u_key != 0) {
-      av2_txfm_rd_in_plane(x, cpi, &rd_stats, best_rd, 0, 1, plane_bsize,
-                           FTXS_NONE, skip_trellis);
+      cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 1, plane_bsize,
+                                  skip_trellis, cfl_cache_stats, cfl_cache_rd,
+                                  cfl_cache_valid);
       cfl_u_key = 0;
     }
     if (rd_stats.rate == INT_MAX) break;
@@ -492,8 +535,10 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
         mbmi->cfl_alpha_idx = (c << CFL_ALPHABET_SIZE_LOG2) + c;
         mbmi->cfl_alpha_signs = joint_sign;
         if (i == 0) {
-          av2_txfm_rd_in_plane(x, cpi, &rd_stats, best_rd, 0, 1, plane_bsize,
-                               FTXS_NONE, skip_trellis);
+          cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 1,
+                                      plane_bsize, skip_trellis,
+                                      cfl_cache_stats, cfl_cache_rd,
+                                      cfl_cache_valid);
           cfl_u_key = 1 + (pn_sign - 1) * CFL_ALPHABET_SIZE + c;
         }
         if (rd_stats.rate == INT_MAX) break;
@@ -535,12 +580,14 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
                             : 1 + (u_sign - 1) * CFL_ALPHABET_SIZE +
                                   best_c[joint_sign][CFL_PRED_U];
       if (u_key != cfl_u_key) {
-        av2_txfm_rd_in_plane(x, cpi, &rd_stats, best_rd, 0, 1, plane_bsize,
-                             FTXS_NONE, skip_trellis);
+        cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 1, plane_bsize,
+                                    skip_trellis, cfl_cache_stats, cfl_cache_rd,
+                                    cfl_cache_valid);
         cfl_u_key = u_key;
       }
-      av2_txfm_rd_in_plane(x, cpi, &rd_stats, best_rd, 0, 2, plane_bsize,
-                           FTXS_NONE, skip_trellis);
+      cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 2, plane_bsize,
+                                  skip_trellis, cfl_cache_stats, cfl_cache_rd,
+                                  cfl_cache_valid);
       if (rd_stats.rate == INT_MAX) break;
       const int alpha_rate = mode_costs->cfl_cost[joint_sign][CFL_PRED_V][c];
       int64_t this_rd =

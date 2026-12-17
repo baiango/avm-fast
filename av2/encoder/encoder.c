@@ -101,6 +101,8 @@
 #include "av2/encoder/intra_dip_mode_prune_tflite.h"
 #endif  // CONFIG_DIP_EXT_PRUNING
 
+void av2_release_scaled_references_cached(AV2_COMP *cpi);
+
 #define DEFAULT_EXPLICIT_ORDER_HINT_BITS 7
 
 #define DEF_MAX_DRL_REFMVS 4
@@ -4346,7 +4348,7 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
 
     if (!frame_is_intra_only(cm)) {
       if (loop_count > 0) {
-        release_scaled_references(cpi);
+        av2_release_scaled_references_cached(cpi);
       }
       av2_scale_references(cpi, EIGHTTAP_REGULAR, 0, 0);
     }
@@ -5664,7 +5666,7 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     if (av2_rc_drop_frame(cpi)) {
       av2_setup_frame_size(cpi);
       av2_rc_postencode_update_drop_frame(cpi);
-      release_scaled_references(cpi);
+      av2_release_scaled_references_cached(cpi);
       return AVM_CODEC_OK;
     }
   }
@@ -5747,7 +5749,7 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     }
   }
   if (frame_is_intra_only(cm) == 0) {
-    release_scaled_references(cpi);
+    av2_release_scaled_references_cached(cpi);
   }
   // key frame here and other immediate output pictures
   //  NOTE: Save the new show frame buffer index for --test-code=warn, i.e.,

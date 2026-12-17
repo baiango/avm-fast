@@ -449,11 +449,139 @@ void av2_update_film_grain_parameters(struct AV2_COMP *cpi,
   }
 }
 
+// One-entry cache for a scaled reference copy. A scaled copy is a pure
+// function of the immutable source frame generation and the scaling
+// parameters (target geometry, filter, phase, depth and subsampling).
+// The cache is stored in unused RefCntBuffer metadata fields of the scaled
+// buffer and kept alive in cpi->scaled_ref_buf across frames; its single
+// cache ownership is represented by the retained scaled_ref_buf slot.
+#define SCALED_REF_CACHE_MAGIC 0x5C1A7E3
+
+static int is_scaled_ref_cache_buf(const RefCntBuffer *buf) {
+  return buf != NULL && buf->long_term_id == SCALED_REF_CACHE_MAGIC;
+}
+
+static int scaled_ref_cache_matches(const AV2_COMMON *cm,
+                                    const RefCntBuffer *cache_buf,
+                                    const RefCntBuffer *src_fb,
+                                    const YV12_BUFFER_CONFIG *src,
+                                    InterpFilter filter, int phase,
+                                    int use_optimized_scaler) {
+  if (!is_scaled_ref_cache_buf(cache_buf) || src_fb == NULL) return 0;
+  if (cache_buf->buf.y_crop_width != cm->width ||
+      cache_buf->buf.y_crop_height != cm->height)
+    return 0;
+  return cache_buf->avg_col[0] == (int64_t)(uintptr_t)src_fb &&
+         cache_buf->avg_col[1] == (int64_t)(uintptr_t)src->y_buffer &&
+         cache_buf->absolute_poc == src_fb->absolute_poc &&
+         cache_buf->display_order_hint == src_fb->display_order_hint &&
+         (int)cache_buf->pyramid_level == src->y_crop_width &&
+         (int)cache_buf->tlayer_id == src->y_crop_height &&
+         cache_buf->mlayer_id == (int)filter &&
+         cache_buf->xlayer_id == phase &&
+         cache_buf->stream_id == use_optimized_scaler &&
+         cache_buf->num_ref_frames == (int)cm->seq_params.bit_depth &&
+         cache_buf->base_qindex == (int)cm->seq_params.subsampling_x &&
+         cache_buf->u_ac_delta_q == (int)cm->seq_params.subsampling_y;
+}
+
+static void mark_scaled_ref_cache(RefCntBuffer *buf, const AV2_COMMON *cm,
+                                   const RefCntBuffer *src_fb,
+                                   const YV12_BUFFER_CONFIG *src,
+                                   InterpFilter filter, int phase,
+                                   int use_optimized_scaler) {
+  buf->long_term_id = SCALED_REF_CACHE_MAGIC;
+  buf->avg_col[0] = (int64_t)(uintptr_t)src_fb;
+  buf->avg_col[1] = (int64_t)(uintptr_t)src->y_buffer;
+  buf->absolute_poc = src_fb->absolute_poc;
+  buf->display_order_hint = src_fb->display_order_hint;
+  buf->pyramid_level = src->y_crop_width;
+  buf->tlayer_id = src->y_crop_height;
+  buf->mlayer_id = (int)filter;
+  buf->xlayer_id = phase;
+  buf->stream_id = use_optimized_scaler;
+  buf->num_ref_frames = (int)cm->seq_params.bit_depth;
+  buf->base_qindex = (int)cm->seq_params.subsampling_x;
+  buf->u_ac_delta_q = (int)cm->seq_params.subsampling_y;
+}
+
+void av2_release_scaled_references_cached(AV2_COMP *cpi) {
+  int kept_cache = 0;
+  for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
+    RefCntBuffer *const buf = cpi->scaled_ref_buf[i];
+    if (buf == NULL) continue;
+    if (!kept_cache && is_scaled_ref_cache_buf(buf)) {
+      // Keep one ownership and the slot pointer alive as the cache entry.
+      kept_cache = 1;
+      continue;
+    }
+    --buf->ref_count;
+    cpi->scaled_ref_buf[i] = NULL;
+  }
+}
+
 void av2_scale_references(AV2_COMP *cpi, const InterpFilter filter,
                           const int phase, const int use_optimized_scaler) {
   AV2_COMMON *cm = &cpi->common;
   const int num_planes = av2_num_planes(cm);
   MV_REFERENCE_FRAME ref_frame;
+  // Track scaled copies created or reused in this call so alias reference
+  // slots that resolve to the same immutable source share one scaled buffer.
+  const RefCntBuffer *scaled_src[INTER_REFS_PER_FRAME] = { NULL };
+  RefCntBuffer *scaled_dst[INTER_REFS_PER_FRAME] = { NULL };
+
+  // Locate a cached scaled copy retained from an earlier call. Collapse any
+  // duplicate slots that still alias the cached buffer down to one ownership.
+  int cache_slot = -1;
+  RefCntBuffer *cache_buf = NULL;
+  for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
+    RefCntBuffer *const buf = cpi->scaled_ref_buf[i];
+    if (!is_scaled_ref_cache_buf(buf)) continue;
+    if (cache_buf == NULL) {
+      cache_slot = i;
+      cache_buf = buf;
+    } else if (buf == cache_buf) {
+      --buf->ref_count;
+      cpi->scaled_ref_buf[i] = NULL;
+    } else {
+      --buf->ref_count;
+      buf->long_term_id = -1;
+      cpi->scaled_ref_buf[i] = NULL;
+    }
+  }
+  int cache_match_ref = -1;
+  const RefCntBuffer *cache_match_src = NULL;
+  if (cache_buf != NULL) {
+    for (ref_frame = 0; ref_frame < INTER_REFS_PER_FRAME; ++ref_frame) {
+      if (!(cm->ref_frame_flags & (1 << ref_frame))) continue;
+      const YV12_BUFFER_CONFIG *const ref =
+          get_ref_frame_yv12_buf(cm, ref_frame);
+      if (ref == NULL) continue;
+      if (ref->y_crop_width == cm->width && ref->y_crop_height == cm->height)
+        continue;
+      const RefCntBuffer *const src_fb = get_ref_frame_buf(cm, ref_frame);
+      if (scaled_ref_cache_matches(cm, cache_buf, src_fb, ref, filter, phase,
+                                   use_optimized_scaler)) {
+        cache_match_ref = ref_frame;
+        cache_match_src = src_fb;
+        break;
+      }
+    }
+    if (cache_match_ref >= 0) {
+      if (cache_slot != cache_match_ref) {
+        cpi->scaled_ref_buf[cache_match_ref] = cache_buf;
+        cpi->scaled_ref_buf[cache_slot] = NULL;
+        cache_slot = cache_match_ref;
+      }
+    } else {
+      --cache_buf->ref_count;
+      cache_buf->long_term_id = -1;
+      cpi->scaled_ref_buf[cache_slot] = NULL;
+      cache_buf = NULL;
+      cache_slot = -1;
+    }
+  }
+  int cache_designated = cache_buf != NULL;
 
   for (ref_frame = 0; ref_frame < INTER_REFS_PER_FRAME; ++ref_frame) {
     // Need to convert from AVM_REFFRAME to index into ref_mask (subtract 1).
@@ -468,6 +596,7 @@ void av2_scale_references(AV2_COMP *cpi, const InterpFilter filter,
       }
 
       if (ref->y_crop_width != cm->width || ref->y_crop_height != cm->height) {
+        const RefCntBuffer *const src_fb = get_ref_frame_buf(cm, ref_frame);
         // Replace the reference buffer with a copy having a thicker border,
         // if the reference buffer is higher resolution than the current
         // frame, and the border is thin.
@@ -483,8 +612,26 @@ void av2_scale_references(AV2_COMP *cpi, const InterpFilter filter,
                                "Failed to allocate frame buffer");
           }
         }
+        if (cache_buf != NULL && ref_frame == cache_match_ref) {
+          // Ownership of the cached slot is transferred to this active ref.
+          scaled_src[ref_frame] = cache_match_src;
+          scaled_dst[ref_frame] = cache_buf;
+          continue;
+        }
         int force_scaling = 0;
+        int shared_alias = 0;
         RefCntBuffer *new_fb = cpi->scaled_ref_buf[ref_frame];
+        if (new_fb == NULL) {
+          for (int prev = 0; prev < ref_frame; ++prev) {
+            if (scaled_dst[prev] != NULL && scaled_src[prev] == src_fb) {
+              new_fb = scaled_dst[prev];
+              shared_alias = 1;
+              ++new_fb->ref_count;
+              cpi->scaled_ref_buf[ref_frame] = new_fb;
+              break;
+            }
+          }
+        }
         if (new_fb == NULL) {
           check_ref_count_status_enc(cpi);
           const int new_fb_idx = get_free_fb(cm);
@@ -496,8 +643,9 @@ void av2_scale_references(AV2_COMP *cpi, const InterpFilter filter,
           new_fb = &pool->frame_bufs[new_fb_idx];
         }
 
-        if (force_scaling || new_fb->buf.y_crop_width != cm->width ||
-            new_fb->buf.y_crop_height != cm->height) {
+        if (!shared_alias &&
+            (force_scaling || new_fb->buf.y_crop_width != cm->width ||
+             new_fb->buf.y_crop_height != cm->height)) {
           if (avm_realloc_frame_buffer(
                   &new_fb->buf, cm->width, cm->height,
                   cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
@@ -518,6 +666,16 @@ void av2_scale_references(AV2_COMP *cpi, const InterpFilter filter,
                 ref, &new_fb->buf, (int)cm->seq_params.bit_depth, num_planes);
           cpi->scaled_ref_buf[ref_frame] = new_fb;
           alloc_frame_mvs(cm, new_fb);
+          if (!cache_designated) {
+            mark_scaled_ref_cache(new_fb, cm, src_fb, ref, filter, phase,
+                                  use_optimized_scaler);
+            cache_designated = 1;
+          }
+          scaled_src[ref_frame] = src_fb;
+          scaled_dst[ref_frame] = new_fb;
+        } else if (shared_alias) {
+          scaled_src[ref_frame] = src_fb;
+          scaled_dst[ref_frame] = new_fb;
         }
       } else {
         RefCntBuffer *buf = get_ref_frame_buf(cm, ref_frame);

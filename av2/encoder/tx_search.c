@@ -3603,20 +3603,66 @@ static INLINE bool prune_tx_part_eval_using_none_rd(
   return false;
 }
 
-static AVM_INLINE int skip_tx_partition_by_eval_type(
-    TX_PARTITION_TYPE type, int eval_mode_type, REGION_TYPE region_type,
-    int disable_multiway_tx_part_in_rough_mode) {
-  if (!disable_multiway_tx_part_in_rough_mode) return 0;
+// Geometry-legal TX partition types for each block size. Bit t is set when
+// use_tx_partition(t, bsize, max_txsize_rect_lookup[bsize]) is true.
+static const uint8_t tx_part_geometry_mask[BLOCK_SIZES_ALL] = {
+  0x01,  // 4X4
+  0x05,  // 4X8
+  0x09,  // 8X4
+  0x0f,  // 8X8
+  0x5f,  // 8X16
+  0xaf,  // 16X8
+  0xff,  // 16X16
+  0xff,  // 16X32
+  0xff,  // 32X16
+  0xff,  // 32X32
+  0xff,  // 32X64
+  0xff,  // 64X32
+  0xff,  // 64X64
+  0x01,  // 64X128
+  0x01,  // 128X64
+  0x01,  // 128X128
+  0x01,  // 128X256
+  0x01,  // 256X128
+  0x01,  // 256X256
+  0x15,  // 4X16
+  0x29,  // 16X4
+  0x5f,  // 8X32
+  0xaf,  // 32X8
+  0xff,  // 16X64
+  0xff,  // 64X16
+  0x15,  // 4X32
+  0x29,  // 32X4
+  0x5f,  // 8X64
+  0xaf,  // 64X8
+};
 
-  if (eval_mode_type == MODE_EVAL && region_type == MIXED_INTER_INTRA_REGION &&
-      type > TX_PARTITION_VERT)
-    return 1;
-
-  if (eval_mode_type == WINNER_MODE_EVAL &&
-      region_type == MIXED_INTER_INTRA_REGION && type <= TX_PARTITION_VERT)
-    return 1;
-
-  return 0;
+// Builds the bitmask of TX partition types that survive the static geometry,
+// configuration and eval-mode checks for this block.
+static AVM_INLINE uint32_t get_tx_partition_search_mask(
+    const AV2_COMP *cpi, const MB_MODE_INFO *mbmi, BLOCK_SIZE bsize,
+    const TxfmSearchParams *txfm_params, int is_rect, int max_tx_part_type) {
+  uint32_t mask = tx_part_geometry_mask[bsize];
+  if (!cpi->sf.tx_sf.enable_tx_partition) mask &= 1u;
+  if (cpi->oxcf.txfm_cfg.reduced_tx_part_set)
+    mask &= (1u << (TX_PARTITION_VERT + 1)) - 1u;
+  if (max_tx_part_type < TX_PARTITION_TYPES)
+    mask &= (1u << max_tx_part_type) - 1u;
+  if (cpi->sf.winner_mode_sf.disable_multiway_tx_part_in_rough_mode &&
+      mbmi->region_type == MIXED_INTER_INTRA_REGION) {
+    if (txfm_params->eval_mode_type == MODE_EVAL)
+      mask &= (1u << (TX_PARTITION_VERT + 1)) - 1u;
+    else if (txfm_params->eval_mode_type == WINNER_MODE_EVAL)
+      mask &= ~((1u << (TX_PARTITION_VERT + 1)) - 1u);
+  }
+  const int restrict_level = cpi->sf.tx_sf.restrict_tx_partition_type_search;
+  if (restrict_level > 0) {
+    if (restrict_level >= 3)
+      mask &= (1u << TX_PARTITION_HORZ) - 1u;
+    else if (!is_rect)
+      mask &= (1u << TX_PARTITION_HORZ4) - 1u;
+  }
+  return mask;
 }
 
 // Search for the best tx partition type for a given luma block.
@@ -3784,20 +3830,13 @@ static void select_tx_partition_type(
       (dry_pass_caps_tx_search(x, cpi) && !tx_partition_preselected)
           ? DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES
           : TX_PARTITION_TYPES;
+  uint32_t tx_part_mask =
+      get_tx_partition_search_mask(cpi, mbmi, plane_bsize, txfm_params,
+                                   is_rect, max_tx_part_type);
 
-  for (TX_PARTITION_TYPE type = 0; type < max_tx_part_type; ++type) {
-    if (cpi->oxcf.txfm_cfg.reduced_tx_part_set && type > TX_PARTITION_VERT) {
-      break;
-    }
-
-    if (skip_tx_partition_by_eval_type(
-            type, txfm_params->eval_mode_type, mbmi->region_type,
-            cpi->sf.winner_mode_sf.disable_multiway_tx_part_in_rough_mode))
-      continue;
-
-    // Skip any illegal partitions for this block size
-    if (!use_tx_partition(type, plane_bsize, max_tx_size)) continue;
-    if (cpi->sf.tx_sf.enable_tx_partition == false && type) continue;
+  for (; tx_part_mask != 0; tx_part_mask &= tx_part_mask - 1) {
+    const TX_PARTITION_TYPE type =
+        (TX_PARTITION_TYPE)__builtin_ctz(tx_part_mask);
 
     if ((type == TX_PARTITION_HORZ4 &&
          best_tx_partition == TX_PARTITION_VERT) ||
@@ -3839,15 +3878,6 @@ static void select_tx_partition_type(
              best_tx_partition != TX_PARTITION_VERT4)) {
           continue;
         }
-      }
-
-      if (type >= TX_PARTITION_HORZ4 && !is_rect) {
-        continue;
-      }
-
-      if (cpi->sf.tx_sf.restrict_tx_partition_type_search >= 3 &&
-          type >= TX_PARTITION_HORZ) {
-        continue;
       }
     }
 
@@ -4138,20 +4168,12 @@ static void choose_tx_size_type_from_rd(const AV2_COMP *const cpi,
       (dry_pass_caps_tx_search(x, cpi) && !tx_partition_preselected)
           ? DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES
           : TX_PARTITION_TYPES;
-  for (TX_PARTITION_TYPE type = 0; type < max_tx_part_type; ++type) {
-    if (cpi->oxcf.txfm_cfg.reduced_tx_part_set && type > TX_PARTITION_VERT) {
-      break;
-    }
-
-    if (skip_tx_partition_by_eval_type(
-            type, txfm_params->eval_mode_type, mbmi->region_type,
-            cpi->sf.winner_mode_sf.disable_multiway_tx_part_in_rough_mode))
-      continue;
-
-    // Skip any illegal partitions for this block size
-    if (!use_tx_partition(type, bs, max_tx_size)) continue;
-    if (cpi->sf.tx_sf.enable_tx_partition == false && type) continue;
-
+  uint32_t tx_part_mask =
+      get_tx_partition_search_mask(cpi, mbmi, bs, txfm_params, is_rect,
+                                   max_tx_part_type);
+  for (; tx_part_mask != 0; tx_part_mask &= tx_part_mask - 1) {
+    const TX_PARTITION_TYPE type =
+        (TX_PARTITION_TYPE)__builtin_ctz(tx_part_mask);
     mbmi->tx_partition_type[0] = type;
     get_tx_partition_sizes(type, max_tx_size, &mbmi->txb_pos, mbmi->sub_txs,
                            xd->error_info);
@@ -4185,15 +4207,6 @@ static void choose_tx_size_type_from_rd(const AV2_COMP *const cpi,
           (type == TX_PARTITION_VERT5 &&
            best_tx_partition_type != TX_PARTITION_VERT &&
            best_tx_partition_type != TX_PARTITION_VERT4)) {
-        continue;
-      }
-
-      if (type >= TX_PARTITION_HORZ4 && !is_rect) {
-        continue;
-      }
-
-      if (cpi->sf.tx_sf.restrict_tx_partition_type_search >= 3 &&
-          type >= TX_PARTITION_HORZ) {
         continue;
       }
     }

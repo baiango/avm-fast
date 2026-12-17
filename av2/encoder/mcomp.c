@@ -1806,6 +1806,7 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
     all_in &= best_mv->col + (site[4].mv.col * prec_multiplier) <=
               ms_params->mv_limits.col_max;
 
+    int dv_valid_bits = 0, dv_tested_bits = 0;
     if (ms_params->is_intra_mode &&
         ms_params->cm->features.allow_local_intrabc) {
       for (j = 0; j < 4; j++) {
@@ -1813,9 +1814,13 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
           (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv->row + site[1 + j].mv.row),
           (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(best_mv->col + site[1 + j].mv.col)
         };
-        all_in &= av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
-                                  ms_params->mi_row, ms_params->mi_col,
-                                  ms_params->bsize, ms_params->mib_size_log2);
+        const int valid =
+            av2_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                            ms_params->mi_row, ms_params->mi_col,
+                            ms_params->bsize, ms_params->mib_size_log2);
+        dv_tested_bits |= 1 << j;
+        if (valid) dv_valid_bits |= 1 << j;
+        all_in &= valid;
       }
     }
     // TODO(anyone): Implement 4 points search for msdf&sdaf
@@ -1827,16 +1832,19 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         unsigned int sads[4];
 
         int valid = 1;
-        for (j = 0; j < 4; j++) {
-          if (ms_params->is_intra_mode &&
-              ms_params->cm->features.allow_local_intrabc) {
-            MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
-                              best_mv->row + site[idx + j].mv.row),
-                          (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
-                              best_mv->col + site[idx + j].mv.col) };
-            valid &= av2_is_dv_valid(
-                sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
-                ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
+        if (idx > 1) {
+          for (j = 0; j < 4; j++) {
+            if (ms_params->is_intra_mode &&
+                ms_params->cm->features.allow_local_intrabc) {
+              MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
+                                best_mv->row + site[idx + j].mv.row),
+                            (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(
+                                best_mv->col + site[idx + j].mv.col) };
+              valid &= av2_is_dv_valid(
+                  sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
+                  ms_params->mi_col, ms_params->bsize,
+                  ms_params->mib_size_log2);
+            }
           }
         }
         if (!valid) continue;
@@ -1875,11 +1883,20 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
                                    ms_params->mv_cost_params.pb_mv_precision)) {
           if (ms_params->is_intra_mode &&
               ms_params->cm->features.allow_local_intrabc) {
-            MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
-                          (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col) };
-            int valid = av2_is_dv_valid(
-                sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
-                ms_params->mi_col, ms_params->bsize, ms_params->mib_size_log2);
+            int valid;
+            if (prec_multiplier == 1 && idx <= 4 &&
+                (dv_tested_bits & (1 << (idx - 1)))) {
+              valid = (dv_valid_bits >> (idx - 1)) & 1;
+            } else {
+              MV sub_mv = {
+                (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.row),
+                (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(this_mv.col)
+              };
+              valid = av2_is_dv_valid(
+                  sub_mv, ms_params->cm, ms_params->xd, ms_params->mi_row,
+                  ms_params->mi_col, ms_params->bsize,
+                  ms_params->mib_size_log2);
+            }
             if (!valid) continue;
           }
 

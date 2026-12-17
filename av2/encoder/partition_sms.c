@@ -12,6 +12,7 @@
 #include "av2/common/pred_common.h"
 #include "av2/common/quant_common.h"
 #include "av2/encoder/ml.h"
+#include "avm_ports/avm_once.h"
 #include "avm_ports/system_state.h"
 
 #include <assert.h>
@@ -20,6 +21,31 @@
  * bsize_slot: 0=128x128, 1=64x64, 2=32x32, 3=16x16, 4=8x8 */
 #define SMS_N_BSIZE_SLOTS 5
 #define SMS_N_SPLIT_PARTS 4
+#define SMS_LOG_TABLE_SIZE 1024
+
+/* Exact log1pf table for the small nonnegative integer SMS inputs.  Filled
+ * from libm at runtime in the normal FP environment so results match a direct
+ * log1pf call bit for bit; larger or non-integer inputs fall back to libm. */
+static float sms_log1pf_table[SMS_LOG_TABLE_SIZE];
+
+static void init_sms_log1pf_table(void) {
+  avm_clear_system_state();
+  for (int i = 0; i < SMS_LOG_TABLE_SIZE; ++i)
+    sms_log1pf_table[i] = log1pf((float)i);
+}
+
+static AVM_INLINE float sms_log1pf_u32(unsigned int v) {
+  if (v < SMS_LOG_TABLE_SIZE) return sms_log1pf_table[v];
+  return log1pf((float)v);
+}
+
+static AVM_INLINE float sms_log1pf_float(float v) {
+  if (v >= 0.0f && v <= (float)(SMS_LOG_TABLE_SIZE - 1)) {
+    const unsigned int iv = (unsigned int)v;
+    if ((float)iv == v) return sms_log1pf_table[iv];
+  }
+  return log1pf(v);
+}
 
 static const float sms_horz_thresh[SMS_N_BSIZE_SLOTS] = {
   /* 128x128 */ 0.55f,
@@ -113,6 +139,7 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
                                  float *feat) {
   const AV2_COMMON *const cm = &cpi->common;
   const MACROBLOCKD *const xd = &x->e_mbd;
+  avm_once(init_sms_log1pf_table);
   int f = 0;
 
   /* Gather sub-block pointers */
@@ -129,21 +156,21 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
     }
   }
 
-  feat[f++] = log1pf((float)sms_tree->sms_none_feat[0]);
+  feat[f++] = sms_log1pf_u32(sms_tree->sms_none_feat[0]);
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
-    feat[f++] = q[i] ? log1pf((float)q[i]->sms_none_feat[0]) : 0.0f;
-  feat[f++] = log1pf(rect_sse[0]);
-  feat[f++] = log1pf(rect_sse[1]);
-  feat[f++] = log1pf(rect_sse[2]);
-  feat[f++] = log1pf(rect_sse[3]);
+    feat[f++] = q[i] ? sms_log1pf_u32(q[i]->sms_none_feat[0]) : 0.0f;
+  feat[f++] = sms_log1pf_float(rect_sse[0]);
+  feat[f++] = sms_log1pf_float(rect_sse[1]);
+  feat[f++] = sms_log1pf_float(rect_sse[2]);
+  feat[f++] = sms_log1pf_float(rect_sse[3]);
 
-  feat[f++] = log1pf((float)sms_tree->sms_none_feat[1]);
+  feat[f++] = sms_log1pf_u32(sms_tree->sms_none_feat[1]);
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
-    feat[f++] = q[i] ? log1pf((float)q[i]->sms_none_feat[1]) : 0.0f;
-  feat[f++] = log1pf(rect_var[0]);
-  feat[f++] = log1pf(rect_var[1]);
-  feat[f++] = log1pf(rect_var[2]);
-  feat[f++] = log1pf(rect_var[3]);
+    feat[f++] = q[i] ? sms_log1pf_u32(q[i]->sms_none_feat[1]) : 0.0f;
+  feat[f++] = sms_log1pf_float(rect_var[0]);
+  feat[f++] = sms_log1pf_float(rect_var[1]);
+  feat[f++] = sms_log1pf_float(rect_var[2]);
+  feat[f++] = sms_log1pf_float(rect_var[3]);
 
   const int blk_h = mi_size_high[bsize];
   const int blk_w = mi_size_wide[bsize];
@@ -222,7 +249,7 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
   const float mc_q0 = feat[24], mc_q1 = feat[25], mc_q2 = feat[26],
               mc_q3 = feat[27];
 
-  const float dc_q_norm = log1pf((float)dc_q) / 10.0f;
+  const float dc_q_norm = sms_log1pf_float((float)dc_q) / 10.0f;
   feat[f++] = dc_q_norm;
 
   float qmax = sse_q0, qmin = sse_q0;
@@ -252,8 +279,8 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
 
   feat[f++] = sse_w / (dc_q_norm * dc_q_norm + eps);
 
-  feat[f++] =
-      log1pf((sse_q0 + sse_q1 + sse_q2 + sse_q3) / (expm1f(sse_w) + eps));
+  feat[f++] = sms_log1pf_float((sse_q0 + sse_q1 + sse_q2 + sse_q3) /
+                               (expm1f(sse_w) + eps));
 
   feat[f++] = (mr_q0 + mr_q1 - mr_q2 - mr_q3) * 0.5f;
   feat[f++] = (mc_q0 + mc_q1 - mc_q2 - mc_q3) * 0.5f;

@@ -624,6 +624,23 @@ static INLINE void compute_square_diff(
 }
 
 /*!\endcond */
+// Computes the horizontal window sums of one row of square differences using
+// a rolling sum, replicating the clamped boundary multiplicities.
+static INLINE void tf_row_window_sums(const uint32_t *src, const int width,
+                                      const int half_window, uint64_t *dst) {
+  const int window = 2 * half_window + 1;
+  uint64_t sum = 0;
+  for (int wj = 0; wj < window; ++wj) {
+    sum += src[CLIP(wj - half_window, 0, width - 1)];
+  }
+  dst[0] = sum;
+  for (int x = 1; x < width; ++x) {
+    sum -= src[CLIP(x - 1 - half_window, 0, width - 1)];
+    sum += src[CLIP(x + half_window, 0, width - 1)];
+    dst[x] = sum;
+  }
+}
+
 /*!\brief Applies temporal filtering. NOTE that there are various optimised
  * versions of this function called where the appropriate instruction set is
  * supported.
@@ -734,37 +751,49 @@ void av2_highbd_apply_temporal_filter_c(
     const int subsampling_x = mbd->plane[plane].subsampling_x;
     const int h = mb_height >> subsampling_y;  // Plane height.
     const int w = mb_width >> subsampling_x;   // Plane width.
+    assert(w <= BW && h <= BH);
+    const int ss_y_shift = subsampling_y - mbd->plane[0].subsampling_y;
+    const int ss_x_shift = subsampling_x - mbd->plane[0].subsampling_x;
+    const int num_ref_pixels =
+        TF_WINDOW_LENGTH * TF_WINDOW_LENGTH +
+        (plane != 0 ? (1 << ss_y_shift) * (1 << ss_x_shift) : 0);
+    const uint32_t *const plane_square_diff = square_diff + plane_offset;
+
+    // Rolling horizontal window sums for the TF_WINDOW_LENGTH rows of the
+    // vertical window, indexed by original row modulo the window size.
+    uint64_t hrows[TF_WINDOW_LENGTH][BW];
+    uint64_t vsum[BW];
+    int last_row = -1;
+    const int max_initial_row = AVMMIN(h - 1, half_window);
+    for (int r = 0; r <= max_initial_row; ++r) {
+      tf_row_window_sums(plane_square_diff + r * w, w, half_window,
+                         hrows[r % TF_WINDOW_LENGTH]);
+      last_row = r;
+    }
+    for (int x = 0; x < w; ++x) vsum[x] = 0;
+    for (int wi = 0; wi < TF_WINDOW_LENGTH; ++wi) {
+      const int r = CLIP(wi - half_window, 0, h - 1);
+      const uint64_t *const hs = hrows[r % TF_WINDOW_LENGTH];
+      for (int x = 0; x < w; ++x) vsum[x] += hs[x];
+    }
 
     // Perform filtering.
     int pred_idx = 0;
     for (int i = 0; i < h; ++i) {
       for (int j = 0; j < w; ++j) {
         // non-local mean approach
-        uint64_t sum_square_diff = 0;
-        int num_ref_pixels = 0;
-
-        for (int wi = -half_window; wi <= half_window; ++wi) {
-          for (int wj = -half_window; wj <= half_window; ++wj) {
-            const int y = CLIP(i + wi, 0, h - 1);  // Y-coord on current plane.
-            const int x = CLIP(j + wj, 0, w - 1);  // X-coord on current plane.
-            sum_square_diff += square_diff[plane_offset + y * w + x];
-            ++num_ref_pixels;
-          }
-        }
+        uint64_t sum_square_diff = vsum[j];
 
         // Filter U-plane and V-plane using Y-plane. This is because motion
         // search is only done on Y-plane, so the information from Y-plane will
         // be more accurate.
         if (plane != 0) {
-          const int ss_y_shift = subsampling_y - mbd->plane[0].subsampling_y;
-          const int ss_x_shift = subsampling_x - mbd->plane[0].subsampling_x;
           for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
             for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
               const int yy = (i << ss_y_shift) + ii;  // Y-coord on Y-plane.
               const int xx = (j << ss_x_shift) + jj;  // X-coord on Y-plane.
               const int ww = w << ss_x_shift;         // Width of Y-plane.
               sum_square_diff += square_diff[yy * ww + xx];
-              ++num_ref_pixels;
             }
           }
         }
@@ -796,6 +825,20 @@ void av2_highbd_apply_temporal_filter_c(
         count[idx] += weight;
 
         ++pred_idx;
+      }
+
+      if (i + 1 < h) {
+        const int r_out = CLIP(i - half_window, 0, h - 1);
+        const int r_in = CLIP(i + half_window + 1, 0, h - 1);
+        const uint64_t *const out_row = hrows[r_out % TF_WINDOW_LENGTH];
+        for (int x = 0; x < w; ++x) vsum[x] -= out_row[x];
+        if (r_in > last_row) {
+          tf_row_window_sums(plane_square_diff + r_in * w, w, half_window,
+                             hrows[r_in % TF_WINDOW_LENGTH]);
+          last_row = r_in;
+        }
+        const uint64_t *const in_row = hrows[r_in % TF_WINDOW_LENGTH];
+        for (int x = 0; x < w; ++x) vsum[x] += in_row[x];
       }
     }
     plane_offset += mb_pels;

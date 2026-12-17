@@ -3028,6 +3028,7 @@ typedef struct {
   int64_t best_rd;     /*!< Best RD cost across motion-mode trials. */
   int best_rate_mv;    /*!< MV rate corresponding to the best trial. */
   int best_xskip_txfm; /*!< skip_txfm flag for the best trial. */
+  int best_maps_live;  /*!< Best skip/TX/CCTX maps are still in xd. */
   int num_rd_check;    /*!< Number of motion-mode RD evaluations done. */
 } MotionModeBestState;
 
@@ -3239,7 +3240,22 @@ static AVM_INLINE int evaluate_motion_mode_trial(
         return -1;
     }
 
-    // Do transform search
+    // Do transform search. Before it overwrites the live maps, back up the
+    // previously selected trial's maps if they have not been saved yet.
+    if (best->best_maps_live) {
+      for (int i = 0; i < num_planes; ++i) {
+        const int num_blk_plane =
+            (xd->plane[i].height * xd->plane[i].width) >> (2 * MI_SIZE_LOG2);
+        memcpy(best->best_blk_skip[i], txfm_info->blk_skip[i],
+               sizeof(*txfm_info->blk_skip[i]) * num_blk_plane);
+      }
+      av2_copy_array(best->best_tx_type_map, xd->tx_type_map,
+                     xd->height * xd->width);
+      av2_copy_array(
+          best->best_cctx_type_map, xd->cctx_type_map,
+          (xd->plane[1].height * xd->plane[1].width) >> (2 * MI_SIZE_LOG2));
+      best->best_maps_live = 0;
+    }
     if (!av2_txfm_search(cpi, x, bsize, rd_stats, rd_stats_y, rd_stats_uv,
                          rd_stats->rate, ctx->enable_tx_prune ? 0 : 1,
                          *ref_best_rd)) {
@@ -3287,17 +3303,9 @@ static AVM_INLINE int evaluate_motion_mode_trial(
     best->best_rd_stats_y = *rd_stats_y;
     best->best_rate_mv = tmp_rate_mv;
     if (num_planes > 1) best->best_rd_stats_uv = *rd_stats_uv;
-    for (int i = 0; i < num_planes; ++i) {
-      const int num_blk_plane =
-          (xd->plane[i].height * xd->plane[i].width) >> (2 * MI_SIZE_LOG2);
-      memcpy(best->best_blk_skip[i], txfm_info->blk_skip[i],
-             sizeof(*txfm_info->blk_skip[i]) * num_blk_plane);
-    }
-    av2_copy_array(best->best_tx_type_map, xd->tx_type_map,
-                   xd->height * xd->width);
-    av2_copy_array(
-        best->best_cctx_type_map, xd->cctx_type_map,
-        (xd->plane[1].height * xd->plane[1].width) >> (2 * MI_SIZE_LOG2));
+    // The maps currently in xd belong to this trial; keep them in place and
+    // only save them if a later trial overwrites them.
+    best->best_maps_live = 1;
     best->best_xskip_txfm = mbmi->skip_txfm[xd->tree_type == CHROMA_PART];
   }
   best->num_rd_check++;
@@ -3426,6 +3434,7 @@ static int64_t motion_mode_rd(
   best.best_rd = INT64_MAX;
   best.best_rate_mv = rate_mv0;
   best.best_xskip_txfm = 0;
+  best.best_maps_live = 0;
   best.num_rd_check = 0;
   av2_invalid_rd_stats(&best.best_rd_stats);
 
@@ -3553,17 +3562,19 @@ static int64_t motion_mode_rd(
   *rd_stats = best.best_rd_stats;
   *rd_stats_y = best.best_rd_stats_y;
   if (num_planes > 1) *rd_stats_uv = best.best_rd_stats_uv;
-  for (int i = 0; i < num_planes; ++i) {
-    const int num_blk_plane =
-        (xd->plane[i].height * xd->plane[i].width) >> (2 * MI_SIZE_LOG2);
-    memcpy(txfm_info->blk_skip[i], best.best_blk_skip[i],
-           sizeof(*txfm_info->blk_skip[i]) * num_blk_plane);
+  if (!best.best_maps_live) {
+    for (int i = 0; i < num_planes; ++i) {
+      const int num_blk_plane =
+          (xd->plane[i].height * xd->plane[i].width) >> (2 * MI_SIZE_LOG2);
+      memcpy(txfm_info->blk_skip[i], best.best_blk_skip[i],
+             sizeof(*txfm_info->blk_skip[i]) * num_blk_plane);
+    }
+    av2_copy_array(xd->tx_type_map, best.best_tx_type_map,
+                   xd->height * xd->width);
+    av2_copy_array(
+        xd->cctx_type_map, best.best_cctx_type_map,
+        (xd->plane[1].height * xd->plane[1].width) >> (2 * MI_SIZE_LOG2));
   }
-  av2_copy_array(xd->tx_type_map, best.best_tx_type_map,
-                 xd->height * xd->width);
-  av2_copy_array(
-      xd->cctx_type_map, best.best_cctx_type_map,
-      (xd->plane[1].height * xd->plane[1].width) >> (2 * MI_SIZE_LOG2));
   txfm_info->skip_txfm = best.best_xskip_txfm;
 
   restore_dst_buf(xd, *orig_dst, num_planes);

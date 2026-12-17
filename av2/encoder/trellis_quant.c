@@ -1889,17 +1889,25 @@ int av2_find_best_path_c(const struct tcq_node_t *trellis, const int16_t *scan,
                          const tran_low_t *tcoeff, int first_scan_pos,
                          int log_scale, tran_low_t *qcoeff, tran_low_t *dqcoeff,
                          int *min_rate, int64_t *min_cost) {
-  int64_t min_path_cost = INT64_MAX;
-  int trel_min_rate = 0;
-  int prev_id = -2;
-  for (int state = 0; state < TCQ_N_STATES; state++) {
-    const tcq_node_t *decision = &trellis[state];
-    if (decision->rdCost < min_path_cost) {
-      prev_id = state;
-      min_path_cost = decision->rdCost;
-      trel_min_rate = decision->rate;
-    }
+  const int best01 = trellis[0].rdCost <= trellis[1].rdCost ? 0 : 1;
+  const int best23 = trellis[2].rdCost <= trellis[3].rdCost ? 2 : 3;
+  const int best45 = trellis[4].rdCost <= trellis[5].rdCost ? 4 : 5;
+  const int best67 = trellis[6].rdCost <= trellis[7].rdCost ? 6 : 7;
+  const int best03 =
+      trellis[best01].rdCost <= trellis[best23].rdCost ? best01 : best23;
+  const int best47 =
+      trellis[best45].rdCost <= trellis[best67].rdCost ? best45 : best67;
+  const int best =
+      trellis[best03].rdCost <= trellis[best47].rdCost ? best03 : best47;
+  int64_t min_path_cost = trellis[best].rdCost;
+  int trel_min_rate = trellis[best].rate;
+  int prev_id = best;
+  if (min_path_cost >= INT64_MAX) {
+    min_path_cost = INT64_MAX;
+    trel_min_rate = 0;
+    prev_id = -2;
   }
+
   // Backtrack to reconstruct qcoeff / dqcoeff blocks.
   int scan_pos = 0;
   if (!iqmatrix) {

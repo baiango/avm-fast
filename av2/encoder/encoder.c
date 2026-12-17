@@ -4705,6 +4705,9 @@ static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
 
     int sym_rate_cost = 1;
     int_mv best_mv = ref_mv;
+    // Unpriced SSE of the best motion offset under MULTITAP_SHARP, which is
+    // the interpolation used throughout the offset search.
+    int64_t best_motion_sse = best_sse;
     best_sse = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
         rdmult, (sym_rate_cost << 5), best_sse, cm->seq_params.bit_depth);
     int best_center[2] = { 0, 0 };
@@ -4744,11 +4747,13 @@ static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
                            tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
                            cpi->source->uv_width, cpi->source->uv_height);
 
+        const int64_t raw_this_sse = this_sse;
         this_sse = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
             rdmult, (sym_rate_cost << 5), this_sse, cm->seq_params.bit_depth);
         if (this_sse < best_sse) {
           best_mv = ref_mv;
           best_sse = this_sse;
+          best_motion_sse = raw_this_sse;
         }
       }
       best_center[0] = best_mv.as_mv.row;
@@ -4764,23 +4769,31 @@ static INLINE int compute_tip_direct_output_mode_RD(AV2_COMP *cpi,
     for (InterpFilter interp_filter = EIGHTTAP_REGULAR;
          interp_filter <= MULTITAP_SHARP; ++interp_filter) {
       cm->tip_interp_filter = interp_filter;
-      av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                          av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-      );
-      if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
-        loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
+      int64_t this_sse;
+      if (interp_filter == MULTITAP_SHARP) {
+        // The winning motion was already measured with MULTITAP_SHARP under
+        // the same loop-filter state, so the final sharp slot can reuse its
+        // unpriced SSE instead of synthesizing and scoring the frame again.
+        this_sse = best_motion_sse;
+      } else {
+        av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+                            av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
+        );
+        if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
+          loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
+        }
+
+        this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
+        this_sse +=
+            avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
+                           tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
+                           cpi->source->uv_width, cpi->source->uv_height);
+
+        this_sse +=
+            avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
+                           tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
+                           cpi->source->uv_width, cpi->source->uv_height);
       }
-
-      int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
-      this_sse +=
-          avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
-                         tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
-                         cpi->source->uv_width, cpi->source->uv_height);
-
-      this_sse +=
-          avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
-                         tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
-                         cpi->source->uv_width, cpi->source->uv_height);
 
       if (this_sse < best_sse) {
         best_interp_filter = interp_filter;

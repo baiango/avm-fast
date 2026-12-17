@@ -5740,13 +5740,26 @@ int av2_write_uleb_obu_size(size_t obu_header_size, size_t obu_payload_size,
   return AVM_CODEC_OK;
 }
 
-static size_t obu_memmove(size_t obu_header_size, size_t obu_payload_size,
-                          uint8_t *data) {
+static _Thread_local uint8_t obu_prefix_width[NUM_OBU_TYPES];
+
+static AVM_INLINE size_t obu_reserve_length(OBU_TYPE obu_type) {
+  const uint8_t hint = obu_prefix_width[obu_type];
+  return hint ? hint : 1;
+}
+
+// Commits a payload written at data + obu_header_size + reserved_length.
+// If the minimal ULEB length matches the reserved width, no move is needed;
+// otherwise relocate the payload once to the actual prefix width.
+static AVM_INLINE size_t obu_finish_length(OBU_TYPE obu_type, uint8_t *data,
+                                           size_t obu_header_size,
+                                           size_t obu_payload_size,
+                                           size_t reserved_length) {
   const size_t length_field_size = avm_uleb_size_in_bytes(obu_payload_size);
-  const size_t move_dst_offset = length_field_size + obu_header_size;
-  const size_t move_src_offset = obu_header_size;
-  const size_t move_size = obu_payload_size;
-  memmove(data + move_dst_offset, data + move_src_offset, move_size);
+  if (length_field_size != reserved_length) {
+    memmove(data + obu_header_size + length_field_size,
+            data + obu_header_size + reserved_length, obu_payload_size);
+  }
+  obu_prefix_width[obu_type] = (uint8_t)length_field_size;
   return length_field_size;
 }
 void av2_add_trailing_bits(struct avm_write_bit_buffer *wb) {
@@ -6390,31 +6403,34 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
         }
       }
 
+      const size_t reserved_length =
+          obu_reserve_length(obu_header.type);
       obu_header_size = av2_write_obu_header(obu_header.type, 0, 0, dst);
-      obu_payload_size = av2_write_metadata_group_header(dst + obu_header_size,
-                                                         count, metadata);
+      uint8_t *const payload = dst + obu_header_size + reserved_length;
+      obu_payload_size =
+          av2_write_metadata_group_header(payload, count, metadata);
       total_bytes_written += obu_header_size + obu_payload_size;
 
       for (size_t i = 0; i < arr->sz; i++) {
         avm_metadata_t *current_metadata = arr->metadata_array[i];
         if (categories[i] == c) {
           const size_t mu_header_size = av2_write_metadata_unit_header(
-              current_metadata, dst + obu_header_size + obu_payload_size,
-              &obu_header);
+              current_metadata, payload + obu_payload_size, &obu_header);
           obu_payload_size += mu_header_size;
           const size_t mu_payload_size = av2_write_metadata_unit(
-              current_metadata, dst + obu_header_size + obu_payload_size);
+              current_metadata, payload + obu_payload_size);
           obu_payload_size += mu_payload_size;
           total_bytes_written += mu_header_size + mu_payload_size;
         }
       }
 
       // trailing bits
-      dst[obu_header_size + obu_payload_size] = 0x80;
-      obu_payload_size++;
+      payload[obu_payload_size++] = 0x80;
       total_bytes_written++;
 
-      length_field_size = obu_memmove(obu_header_size, obu_payload_size, dst);
+      length_field_size =
+          obu_finish_length(obu_header.type, dst, obu_header_size,
+                            obu_payload_size, reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, dst) ==
           AVM_CODEC_OK) {
         const size_t obu_size = obu_header_size + obu_payload_size;
@@ -6435,11 +6451,15 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
             (cm->current_frame.frame_type != KEY_FRAME &&
              current_metadata->insert_flag == AVM_MIF_NON_KEY_FRAME) ||
             current_metadata->insert_flag == AVM_MIF_ANY_FRAME) {
-          obu_header_size = av2_write_obu_header(OBU_METADATA_SHORT, 0, 0, dst);
-          obu_payload_size =
-              av2_write_metadata_obu(current_metadata, dst + obu_header_size);
-          length_field_size =
-              obu_memmove(obu_header_size, obu_payload_size, dst);
+          const size_t reserved_length =
+              obu_reserve_length(OBU_METADATA_SHORT);
+          obu_header_size =
+              av2_write_obu_header(OBU_METADATA_SHORT, 0, 0, dst);
+          obu_payload_size = av2_write_metadata_obu(
+              current_metadata, dst + obu_header_size + reserved_length);
+          length_field_size = obu_finish_length(
+              OBU_METADATA_SHORT, dst, obu_header_size, obu_payload_size,
+              reserved_length);
           if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, dst) ==
               AVM_CODEC_OK) {
             const size_t obu_size = obu_header_size + obu_payload_size;
@@ -6509,12 +6529,15 @@ static size_t write_scan_type_metadata(AV2_COMP *const cpi, uint8_t *dst,
 
   if (use_short_metadata) {
     metadata->is_suffix = 1;
+    const size_t reserved_length =
+        obu_reserve_length(OBU_METADATA_SHORT);
     size_t obu_header_size =
         av2_write_obu_header(OBU_METADATA_SHORT, 0, 0, dst);
-    size_t obu_payload_size =
-        av2_write_metadata_obu(metadata, dst + obu_header_size);
-    size_t length_field_size =
-        obu_memmove(obu_header_size, obu_payload_size, dst);
+    size_t obu_payload_size = av2_write_metadata_obu(
+        metadata, dst + obu_header_size + reserved_length);
+    size_t length_field_size = obu_finish_length(
+        OBU_METADATA_SHORT, dst, obu_header_size, obu_payload_size,
+        reserved_length);
     if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, dst) ==
         AVM_CODEC_OK) {
       const size_t obu_size = obu_header_size + obu_payload_size;
@@ -6562,11 +6585,13 @@ static size_t write_temporal_point_info_metadata(AV2_COMP *const cpi,
   size_t total_bytes_written = 0;
   // Temporal point info metadata is only valid in SHORT format.
   assert(cpi->oxcf.tool_cfg.use_short_metadata);
+  const size_t reserved_length = obu_reserve_length(OBU_METADATA_SHORT);
   size_t obu_header_size = av2_write_obu_header(OBU_METADATA_SHORT, 0, 0, dst);
-  size_t obu_payload_size =
-      av2_write_metadata_obu(metadata, dst + obu_header_size);
-  size_t length_field_size =
-      obu_memmove(obu_header_size, obu_payload_size, dst);
+  size_t obu_payload_size = av2_write_metadata_obu(
+      metadata, dst + obu_header_size + reserved_length);
+  size_t length_field_size = obu_finish_length(
+      OBU_METADATA_SHORT, dst, obu_header_size, obu_payload_size,
+      reserved_length);
   if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, dst) ==
       AVM_CODEC_OK) {
     const size_t obu_size = obu_header_size + obu_payload_size;
@@ -6700,12 +6725,17 @@ size_t av2_write_banding_hints_metadata(
   size_t obu_header_size = 0;
   size_t obu_payload_size = 0;
 
+  const OBU_TYPE obu_type = cpi->oxcf.tool_cfg.use_short_metadata
+                                ? OBU_METADATA_SHORT
+                                : OBU_METADATA_GROUP;
+  const size_t reserved_length = obu_reserve_length(obu_type);
   if (cpi->oxcf.tool_cfg.use_short_metadata) {
     // SHORT format: use av2_write_metadata_obu which writes the short metadata
     // format (is_suffix, layer_idc, cancel_flag, persistence_idc,
     // metadata_type, payload, trailing 0x80).
     obu_header_size = av2_write_obu_header(OBU_METADATA_SHORT, 0, 0, dst);
-    obu_payload_size = av2_write_metadata_obu(metadata, dst + obu_header_size);
+    obu_payload_size = av2_write_metadata_obu(
+        metadata, dst + obu_header_size + reserved_length);
   } else {
     // GROUP format: write group_header + unit_header + payload + trailing 0x80
     ObuHeader obu_header;
@@ -6716,21 +6746,22 @@ size_t av2_write_banding_hints_metadata(
     obu_header.obu_xlayer_id = 0;
 
     obu_header_size = av2_write_obu_header(OBU_METADATA_GROUP, 0, 0, dst);
+    uint8_t *const payload_dst = dst + obu_header_size + reserved_length;
     obu_payload_size =
-        av2_write_metadata_group_header(dst + obu_header_size, 1, metadata);
+        av2_write_metadata_group_header(payload_dst, 1, metadata);
     obu_payload_size += av2_write_metadata_unit_header(
-        metadata, dst + obu_header_size + obu_payload_size, &obu_header);
+        metadata, payload_dst + obu_payload_size, &obu_header);
     obu_payload_size += av2_write_metadata_unit(
-        metadata, dst + obu_header_size + obu_payload_size);
+        metadata, payload_dst + obu_payload_size);
 
     // trailing bits
-    dst[obu_header_size + obu_payload_size] = 0x80;
-    obu_payload_size++;
+    payload_dst[obu_payload_size++] = 0x80;
   }
 
   size_t total_bytes_written = 0;
   size_t length_field_size =
-      obu_memmove(obu_header_size, obu_payload_size, dst);
+      obu_finish_length(obu_type, dst, obu_header_size, obu_payload_size,
+                        reserved_length);
   if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, dst) ==
       AVM_CODEC_OK) {
     const size_t obu_size = obu_header_size + obu_payload_size;
@@ -6770,11 +6801,13 @@ size_t av2_write_metadata_user_data_unregistered(AV2_COMP *const cpi,
   OBU_TYPE obu_type = cpi->oxcf.tool_cfg.use_short_metadata
                           ? OBU_METADATA_SHORT
                           : OBU_METADATA_GROUP;
+  const size_t reserved_length = obu_reserve_length(obu_type);
   size_t obu_header_size = av2_write_obu_header(obu_type, 0, 0, dst);
-  size_t obu_payload_size =
-      av2_write_metadata_unit(metadata, dst + obu_header_size);
+  size_t obu_payload_size = av2_write_metadata_unit(
+      metadata, dst + obu_header_size + reserved_length);
   size_t length_field_size =
-      obu_memmove(obu_header_size, obu_payload_size, dst);
+      obu_finish_length(obu_type, dst, obu_header_size, obu_payload_size,
+                        reserved_length);
   if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, dst) ==
       AVM_CODEC_OK) {
     const size_t obu_size = obu_header_size + obu_payload_size;
@@ -6826,10 +6859,13 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
       int xlayer_id = 0;
       obu_header_size = av2_write_obu_header(OBU_LAYER_CONFIGURATION_RECORD, 0,
                                              xlayer_id, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_LAYER_CONFIGURATION_RECORD);
       obu_payload_size = av2_write_layer_configuration_record_obu(
-          cpi, xlayer_id, data + obu_header_size);
-      const size_t length_field_size =
-          obu_memmove(obu_header_size, obu_payload_size, data);
+          cpi, xlayer_id, data + obu_header_size + reserved_length);
+      const size_t length_field_size = obu_finish_length(
+          OBU_LAYER_CONFIGURATION_RECORD, data, obu_header_size,
+          obu_payload_size, reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
           AVM_CODEC_OK) {
         return AVM_CODEC_ERROR;
@@ -6850,10 +6886,13 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         if (!ops->valid) continue;
         obu_header_size =
             av2_write_obu_header(OBU_OPERATING_POINT_SET, 0, xlayer_id, data);
+        const size_t reserved_length =
+            obu_reserve_length(OBU_OPERATING_POINT_SET);
         obu_payload_size = av2_write_operating_point_set_obu(
-            cpi, xlayer_id, ops_idx, data + obu_header_size);
-        const size_t length_field_size =
-            obu_memmove(obu_header_size, obu_payload_size, data);
+            cpi, xlayer_id, ops_idx, data + obu_header_size + reserved_length);
+        const size_t length_field_size = obu_finish_length(
+            OBU_OPERATING_POINT_SET, data, obu_header_size,
+            obu_payload_size, reserved_length);
         if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
             AVM_CODEC_OK) {
           return AVM_CODEC_ERROR;
@@ -6871,10 +6910,13 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
       struct AtlasSegmentInfo *atlas_params = &cpi->atlas_list[xlayer_id][0];
       av2_set_atlas_segment_info_params(cpi, atlas_params, xlayer_id);
       obu_header_size = av2_write_obu_header(OBU_ATLAS_SEGMENT, 0, 0, data);
-      obu_payload_size =
-          av2_write_atlas_segment_info_obu(cpi, data + obu_header_size);
-      const size_t length_field_size =
-          obu_memmove(obu_header_size, obu_payload_size, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_ATLAS_SEGMENT);
+      obu_payload_size = av2_write_atlas_segment_info_obu(
+          cpi, data + obu_header_size + reserved_length);
+      const size_t length_field_size = obu_finish_length(
+          OBU_ATLAS_SEGMENT, data, obu_header_size, obu_payload_size,
+          reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
           AVM_CODEC_OK) {
         return AVM_CODEC_ERROR;
@@ -6888,12 +6930,15 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
   if (cm->current_frame.cm_obu_type == OBU_CLOSED_LOOP_KEY ||
       cm->current_frame.cm_obu_type == OBU_OPEN_LOOP_KEY) {
     obu_header_size = av2_write_obu_header(OBU_SEQUENCE_HEADER, 0, 0, data);
+    const size_t reserved_length =
+        obu_reserve_length(OBU_SEQUENCE_HEADER);
     if (cm->seq_params.seq_seg_info_present_flag)
       av2_set_seq_seg_info(&cm->seq_params, &cm->seg);
     obu_payload_size = av2_write_sequence_header_obu(
-        &cm->seq_params, data + obu_header_size, &cm->error);
-    size_t length_field_size =
-        obu_memmove(obu_header_size, obu_payload_size, data);
+        &cm->seq_params, data + obu_header_size + reserved_length, &cm->error);
+    size_t length_field_size = obu_finish_length(
+        OBU_SEQUENCE_HEADER, data, obu_header_size, obu_payload_size,
+        reserved_length);
     if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
         AVM_CODEC_OK) {
       return AVM_CODEC_ERROR;
@@ -6908,10 +6953,13 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         cpi->write_ci_obu_flag) {
       obu_header_size =
           av2_write_obu_header(OBU_CONTENT_INTERPRETATION, 0, 0, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_CONTENT_INTERPRETATION);
       obu_payload_size = av2_write_content_interpretation_obu(
-          &cm->ci_params_encoder, data + obu_header_size);
-      size_t length_field_size1 =
-          obu_memmove(obu_header_size, obu_payload_size, data);
+          &cm->ci_params_encoder, data + obu_header_size + reserved_length);
+      size_t length_field_size1 = obu_finish_length(
+          OBU_CONTENT_INTERPRETATION, data, obu_header_size,
+          obu_payload_size, reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
           AVM_CODEC_OK) {
         return AVM_CODEC_ERROR;
@@ -6925,9 +6973,14 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
                                            &cm->mfh_params[cm->cur_mfh_id]);
       obu_header_size =
           av2_write_obu_header(OBU_MULTI_FRAME_HEADER, 0, 0, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_MULTI_FRAME_HEADER);
       obu_payload_size = write_multi_frame_header_obu(
-          &cm->mfh_params[cm->cur_mfh_id], data + obu_header_size);
-      length_field_size = obu_memmove(obu_header_size, obu_payload_size, data);
+          &cm->mfh_params[cm->cur_mfh_id],
+          data + obu_header_size + reserved_length);
+      length_field_size = obu_finish_length(
+          OBU_MULTI_FRAME_HEADER, data, obu_header_size, obu_payload_size,
+          reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
           AVM_CODEC_OK) {
         return AVM_CODEC_ERROR;
@@ -6940,10 +6993,14 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
       av2_set_buffer_removal_timing_params(cpi);
       obu_header_size =
           av2_write_obu_header(OBU_BUFFER_REMOVAL_TIMING, 0, 0, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_BUFFER_REMOVAL_TIMING);
 
       obu_payload_size = av2_write_buffer_removal_timing_obu(
-          &cm->brt_info, data + obu_header_size);
-      length_field_size = obu_memmove(obu_header_size, obu_payload_size, data);
+          &cm->brt_info, data + obu_header_size + reserved_length);
+      length_field_size = obu_finish_length(
+          OBU_BUFFER_REMOVAL_TIMING, data, obu_header_size,
+          obu_payload_size, reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
           AVM_CODEC_OK) {
         return AVM_CODEC_ERROR;
@@ -6985,10 +7042,14 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     assert(cpi->total_signalled_qmobu_count > 0);
     obu_header_size = av2_write_obu_header(OBU_QUANTIZATION_MATRIX,
                                            obu_temporal, obu_layer, data);
-    obu_payload_size = write_qm_obu(cpi, cpi->total_signalled_qmobu_count - 1,
-                                    data + obu_header_size);
-    size_t length_field_size_qm =
-        obu_memmove(obu_header_size, obu_payload_size, data);
+    const size_t reserved_length =
+        obu_reserve_length(OBU_QUANTIZATION_MATRIX);
+    obu_payload_size = write_qm_obu(
+        cpi, cpi->total_signalled_qmobu_count - 1,
+        data + obu_header_size + reserved_length);
+    size_t length_field_size_qm = obu_finish_length(
+        OBU_QUANTIZATION_MATRIX, data, obu_header_size, obu_payload_size,
+        reserved_length);
     if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
         AVM_CODEC_OK) {
       return AVM_CODEC_ERROR;
@@ -7033,10 +7094,13 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     if (use_existing_fgm == -1) {
       // write the current obu off and restart a new one
       obu_header_size = av2_write_obu_header(OBU_FILM_GRAIN_MODEL, 0, 0, data);
-      obu_payload_size =
-          write_fgm_obu(cpi, &fgm_current, data + obu_header_size);
-      const size_t length_field_size =
-          obu_memmove(obu_header_size, obu_payload_size, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_FILM_GRAIN_MODEL);
+      obu_payload_size = write_fgm_obu(
+          cpi, &fgm_current, data + obu_header_size + reserved_length);
+      const size_t length_field_size = obu_finish_length(
+          OBU_FILM_GRAIN_MODEL, data, obu_header_size, obu_payload_size,
+          reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
           AVM_CODEC_OK) {
         return AVM_CODEC_ERROR;
@@ -7092,13 +7156,16 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         if (write_raw_frame_hash) {
           obu_header.type = OBU_METADATA_SHORT;
           obu_header_size = av2_write_obu_header(obu_header.type, 0, 0, data);
+          const size_t reserved_length =
+              obu_reserve_length(OBU_METADATA_SHORT);
+          uint8_t *const payload = data + obu_header_size + reserved_length;
           obu_payload_size = (uint32_t)av2_write_frame_hash_metadata(
-              cpi, data + obu_header_size, NULL, &obu_header);
+              cpi, payload, NULL, &obu_header);
           // Add trailing bits
-          data[obu_header_size + obu_payload_size] = 0x80;
-          obu_payload_size++;
-          size_t length_field_size =
-              obu_memmove(obu_header_size, obu_payload_size, data);
+          payload[obu_payload_size++] = 0x80;
+          size_t length_field_size = obu_finish_length(
+              OBU_METADATA_SHORT, data, obu_header_size, obu_payload_size,
+              reserved_length);
           if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size,
                                       data) == AVM_CODEC_OK) {
             data += obu_header_size + length_field_size + obu_payload_size;
@@ -7110,13 +7177,16 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         if (write_grain_frame_hash) {
           obu_header.type = OBU_METADATA_SHORT;
           obu_header_size = av2_write_obu_header(obu_header.type, 0, 0, data);
+          const size_t reserved_length =
+              obu_reserve_length(OBU_METADATA_SHORT);
+          uint8_t *const payload = data + obu_header_size + reserved_length;
           obu_payload_size = (uint32_t)av2_write_frame_hash_metadata(
-              cpi, data + obu_header_size, grain_params, &obu_header);
+              cpi, payload, grain_params, &obu_header);
           // Add trailing bits
-          data[obu_header_size + obu_payload_size] = 0x80;
-          obu_payload_size++;
-          size_t length_field_size =
-              obu_memmove(obu_header_size, obu_payload_size, data);
+          payload[obu_payload_size++] = 0x80;
+          size_t length_field_size = obu_finish_length(
+              OBU_METADATA_SHORT, data, obu_header_size, obu_payload_size,
+              reserved_length);
           if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size,
                                       data) == AVM_CODEC_OK) {
             data += obu_header_size + length_field_size + obu_payload_size;
@@ -7129,24 +7199,25 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         // GROUP format: write all metadata units in one OBU
         obu_header.type = OBU_METADATA_GROUP;
         obu_header_size = av2_write_obu_header(obu_header.type, 0, 0, data);
+        const size_t reserved_length =
+            obu_reserve_length(OBU_METADATA_GROUP);
+        uint8_t *const payload = data + obu_header_size + reserved_length;
         obu_payload_size = 0;
         obu_payload_size += (uint32_t)av2_write_metadata_group_header(
-            data + obu_header_size, arr.sz, &metadata_base);
+            payload, arr.sz, &metadata_base);
         if (write_raw_frame_hash)
           obu_payload_size += (uint32_t)av2_write_frame_hash_metadata(
-              cpi, data + obu_header_size + obu_payload_size, NULL,
-              &obu_header);
+              cpi, payload + obu_payload_size, NULL, &obu_header);
         if (write_grain_frame_hash)
           obu_payload_size += (uint32_t)av2_write_frame_hash_metadata(
-              cpi, data + obu_header_size + obu_payload_size, grain_params,
-              &obu_header);
+              cpi, payload + obu_payload_size, grain_params, &obu_header);
 
         // trailing bits
-        data[obu_header_size + obu_payload_size] = 0x80;
-        obu_payload_size++;
+        payload[obu_payload_size++] = 0x80;
 
-        size_t length_field_size =
-            obu_memmove(obu_header_size, obu_payload_size, data);
+        size_t length_field_size = obu_finish_length(
+            OBU_METADATA_GROUP, data, obu_header_size, obu_payload_size,
+            reserved_length);
         if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) ==
             AVM_CODEC_OK) {
           data += obu_header_size + length_field_size + obu_payload_size;
@@ -7194,20 +7265,26 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     start_tile_idx = end_tile_idx + 1;
     end_tile_idx = start_tile_idx + num_tiles_per_tg - 1;
     if (tg_idx < extra_tiles) end_tile_idx++;
+    const size_t reserved_length = obu_reserve_length(obu_type);
     obu_payload_size = write_tilegroup_obu(
-        cpi, obu_type, data + obu_header_size, &saved_wb_first_tg, max_tg_num,
-        start_tile_idx, end_tile_idx, &first_saved_wb_bit_offset,
-        largest_tile_id);
+        cpi, obu_type, data + obu_header_size + reserved_length,
+        &saved_wb_first_tg, max_tg_num, start_tile_idx, end_tile_idx,
+        &first_saved_wb_bit_offset, largest_tile_id);
 
-    const size_t length_field_size =
-        obu_memmove(obu_header_size, obu_payload_size, data);
+    const size_t length_field_size = obu_finish_length(
+        obu_type, data, obu_header_size, obu_payload_size,
+        reserved_length);
     if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
         AVM_CODEC_OK) {
       return AVM_CODEC_ERROR;
     }
 
-    if (saved_wb_first_tg.bit_buffer && tg_idx == 0)
-      saved_wb_first_tg.bit_buffer += length_field_size;
+    if (saved_wb_first_tg.bit_buffer && tg_idx == 0) {
+      if (length_field_size >= reserved_length)
+        saved_wb_first_tg.bit_buffer += length_field_size - reserved_length;
+      else
+        saved_wb_first_tg.bit_buffer -= reserved_length - length_field_size;
+    }
     data += obu_header_size + obu_payload_size + length_field_size;
 
     if (obu_type == OBU_LEADING_SEF || obu_type == OBU_REGULAR_SEF) break;
@@ -7242,18 +7319,21 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
       // GROUP format: write metadata in GROUP OBU
       obu_header.type = OBU_METADATA_GROUP;
       obu_header_size = av2_write_obu_header(obu_header.type, 0, 0, data);
+      const size_t reserved_length =
+          obu_reserve_length(OBU_METADATA_GROUP);
+      uint8_t *const payload = data + obu_header_size + reserved_length;
       obu_payload_size = 0;
       obu_payload_size += (uint32_t)av2_write_metadata_group_header(
-          data + obu_header_size, arr.sz, &metadata_base);
+          payload, arr.sz, &metadata_base);
       obu_payload_size += (uint32_t)write_scan_type_metadata(
-          cpi, data + obu_header_size + obu_payload_size, &obu_header, 0);
+          cpi, payload + obu_payload_size, &obu_header, 0);
 
       // trailing bits
-      data[obu_header_size + obu_payload_size] = 0x80;
-      obu_payload_size++;
+      payload[obu_payload_size++] = 0x80;
 
-      size_t length_field_size =
-          obu_memmove(obu_header_size, obu_payload_size, data);
+      size_t length_field_size = obu_finish_length(
+          OBU_METADATA_GROUP, data, obu_header_size, obu_payload_size,
+          reserved_length);
       if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) ==
           AVM_CODEC_OK) {
         data += obu_header_size + length_field_size + obu_payload_size;

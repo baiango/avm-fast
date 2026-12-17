@@ -1072,6 +1072,30 @@ static const uint16_t k_hbd_pos_mask[9][8] = {
   { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff }
 };
 
+static INLINE uint16x4_t hbd_gather_u16_4rows(const uint16_t *p, int pitch) {
+  uint16x4_t v = vdup_n_u16(0);
+  v = vld1_lane_u16(p + 0 * pitch, v, 0);
+  v = vld1_lane_u16(p + 1 * pitch, v, 1);
+  v = vld1_lane_u16(p + 2 * pitch, v, 2);
+  v = vld1_lane_u16(p + 3 * pitch, v, 3);
+  return v;
+}
+
+static INLINE void hbd_scatter_u16_4rows(uint16_t *p, int pitch,
+                                         uint16x4_t v) {
+  vst1_lane_u16(p + 0 * pitch, v, 0);
+  vst1_lane_u16(p + 1 * pitch, v, 1);
+  vst1_lane_u16(p + 2 * pitch, v, 2);
+  vst1_lane_u16(p + 3 * pitch, v, 3);
+}
+
+static INLINE uint16x4_t hbd_lpf_apply_u16x4(uint16x4_t col, int32x4_t adj,
+                                             int add, int32x4_t v_max) {
+  const int32x4_t cur = vreinterpretq_s32_u32(vmovl_u16(col));
+  const int32x4_t res = add ? vaddq_s32(cur, adj) : vsubq_s32(cur, adj);
+  return hbd_lpf_clip_u16(res, v_max);
+}
+
 void avm_highbd_lpf_vertical_generic_neon(
     uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos,
     const uint16_t *q_thresh, const uint16_t *side_thresh, int bd,
@@ -1092,32 +1116,75 @@ void avm_highbd_lpf_vertical_generic_neon(
   const int delta_neg_mult = w_mult[width_neg - 1];
   const int delta_pos_mult = w_mult[width_pos - 1];
 
-  if (!is_lossless_neg && !is_lossless_pos && width_neg <= 3 &&
-      width_pos <= 3) {
-    for (int r = 0; r < 4; r++) {
-      uint16_t *base = s + r * pitch;
-      int delta = (3 * (base[0] - base[-1]) - (base[1] - base[-2])) * 4;
-      delta = clamp(delta, -q_thresh_clamp, q_thresh_clamp);
-      const int delta_neg = delta * delta_neg_mult;
+  // Narrow edges: transpose four rows and apply all four updates together.
+  if (width_neg <= 3 && width_pos <= 3) {
+    uint16x4_t r0 = vld1_u16(s + 0 * pitch - 2);
+    uint16x4_t r1 = vld1_u16(s + 1 * pitch - 2);
+    uint16x4_t r2 = vld1_u16(s + 2 * pitch - 2);
+    uint16x4_t r3 = vld1_u16(s + 3 * pitch - 2);
+    transpose_elems_inplace_u16_4x4(&r0, &r1, &r2, &r3);
+    uint16x4_t m2 = r0;
+    uint16x4_t m1 = r1;
+    uint16x4_t p0 = r2;
+    uint16x4_t p1 = r3;
+
+    const int32x4_t vm2 = vreinterpretq_s32_u32(vmovl_u16(m2));
+    const int32x4_t vm1 = vreinterpretq_s32_u32(vmovl_u16(m1));
+    const int32x4_t vp0 = vreinterpretq_s32_u32(vmovl_u16(p0));
+    const int32x4_t vp1 = vreinterpretq_s32_u32(vmovl_u16(p1));
+    int32x4_t delta = vsubq_s32(
+        vmulq_n_s32(vsubq_s32(vp0, vm1), 3), vsubq_s32(vp1, vm2));
+    delta = vshlq_n_s32(delta, 2);
+    const int32x4_t v_clamp = vdupq_n_s32(q_thresh_clamp);
+    delta = vmaxq_s32(vminq_s32(delta, v_clamp), vnegq_s32(v_clamp));
+    if (vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(delta))) == 0) return;
+
+    if (!is_lossless_neg) {
+      const int32x4_t delta_neg = vmulq_n_s32(delta, delta_neg_mult);
       for (int i = 0; i < width_neg; i++) {
-        uint16_t *p = base + (-(i + 1));
-        *p = (uint16_t)clamp(
-            *p + ROUND_POWER_OF_TWO(delta_neg * (width_neg - i),
-                                    3 + DF_SHIFT),
-            0, maxval);
-      }
-      const int delta_pos = delta * delta_pos_mult;
-      for (int i = 0; i < width_pos; i++) {
-        uint16_t *p = base + i;
-        *p = (uint16_t)clamp(
-            *p - ROUND_POWER_OF_TWO(delta_pos * (width_pos - i),
-                                    3 + DF_SHIFT),
-            0, maxval);
+        const int32x4_t adj =
+            hbd_lpf_round_shift11(vmulq_n_s32(delta_neg, width_neg - i));
+        if (i == 0) {
+          m1 = hbd_lpf_apply_u16x4(m1, adj, 1, v_max);
+        } else if (i == 1) {
+          m2 = hbd_lpf_apply_u16x4(m2, adj, 1, v_max);
+        } else {
+          const uint16x4_t m3 = hbd_lpf_apply_u16x4(
+              hbd_gather_u16_4rows(s - 3, pitch), adj, 1, v_max);
+          hbd_scatter_u16_4rows(s - 3, pitch, m3);
+        }
       }
     }
+    if (!is_lossless_pos) {
+      const int32x4_t delta_pos = vmulq_n_s32(delta, delta_pos_mult);
+      for (int i = 0; i < width_pos; i++) {
+        const int32x4_t adj =
+            hbd_lpf_round_shift11(vmulq_n_s32(delta_pos, width_pos - i));
+        if (i == 0) {
+          p0 = hbd_lpf_apply_u16x4(p0, adj, 0, v_max);
+        } else if (i == 1) {
+          p1 = hbd_lpf_apply_u16x4(p1, adj, 0, v_max);
+        } else {
+          const uint16x4_t p2 = hbd_lpf_apply_u16x4(
+              hbd_gather_u16_4rows(s + 2, pitch), adj, 0, v_max);
+          hbd_scatter_u16_4rows(s + 2, pitch, p2);
+        }
+      }
+    }
+
+    uint16x4_t o0 = m2;
+    uint16x4_t o1 = m1;
+    uint16x4_t o2 = p0;
+    uint16x4_t o3 = p1;
+    transpose_elems_inplace_u16_4x4(&o0, &o1, &o2, &o3);
+    vst1_u16(s + 0 * pitch - 2, o0);
+    vst1_u16(s + 1 * pitch - 2, o1);
+    vst1_u16(s + 2 * pitch - 2, o2);
+    vst1_u16(s + 3 * pitch - 2, o3);
     return;
   }
 
+  // Evaluate all four clamped deltas before loading any wide side taps.
   int32_t deltas[4];
   int any_delta = 0;
   for (int r = 0; r < 4; r++) {

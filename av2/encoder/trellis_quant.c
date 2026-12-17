@@ -773,6 +773,40 @@ void av2_pre_quant_q1_c(tran_low_t tqc, struct prequant_t *pqData,
   pqData->deltaDist[2] = get_coeff_dist(abs_tqc, dqcb, log_scale - 1) - dist0;
 }
 
+// Cached Q1 dequant candidates for one (dqv, log_scale) pair.  For a plain
+// (unweighted) block the AC candidates are constant for the whole block, so
+// the rounded magnitudes and the squared shift factor are computed once.
+typedef struct {
+  tran_low_t dqca;
+  tran_low_t dqcb;
+  int64_t mul;
+} tcq_q1_dq_t;
+
+static AVM_FORCE_INLINE void tcq_q1_prepare_cache(int dqv, int log_scale,
+                                                  tcq_q1_dq_t *q) {
+  q->dqca =
+      (tran_low_t)ROUND_POWER_OF_TWO_64(dqv, QUANT_TABLE_BITS) >> log_scale;
+  q->dqcb = (tran_low_t)ROUND_POWER_OF_TWO_64(dqv << 1, QUANT_TABLE_BITS) >>
+            log_scale;
+  const int64_t scale = (int64_t)1 << (log_scale - 1);
+  q->mul = scale * scale;
+}
+
+// Equivalent to av2_pre_quant_q1_c() with the dequant candidates supplied:
+// deltaDist = ((abs - dq)^2 - abs^2) * mul = dq * (dq - 2*abs) * mul.
+static AVM_FORCE_INLINE void tcq_pre_quant_q1_cached(
+    tran_low_t abs_tqc, struct prequant_t *pqData, const tcq_q1_dq_t *q) {
+  pqData->qIdx = 1;
+  pqData->absLevel[1] = 1;
+  pqData->absLevel[2] = 1;
+  const int64_t abs_qc = abs_tqc;
+  const int64_t dqca = q->dqca;
+  const int64_t dqcb = q->dqcb;
+  pqData->deltaDist[1] = dqca * (dqca - 2 * abs_qc) * q->mul;
+  pqData->deltaDist[2] = dqcb * (dqcb - 2 * abs_qc) * q->mul;
+}
+
+
 // Prepare 4 quant candidates for each coeff
 // [0] and [2] are for Q0. One is even and the other is odd
 // [1] and [3] are for Q1. One is even and the other is odd
@@ -1586,6 +1620,13 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
   int blk_pos, row, col;
   int shift = 16 - log_scale + QUANT_FP_BITS;
 
+  tcq_q1_dq_t q1_dc, q1_ac;
+  const int plain_dequant = iqmatrix == NULL;
+  if (plain_dequant) {
+    tcq_q1_prepare_cache(dequant[0], log_scale, &q1_dc);
+    tcq_q1_prepare_cache(dequant[1], log_scale, &q1_ac);
+  }
+
   // Handle default region.
   while (scan_hi >= 10) {
     blk_pos = scan[scan_hi];
@@ -1628,8 +1669,13 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
         tcq_rate_t rd;
 
         if (orig_q[k] < 2) {
-          av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k], log_scale,
-                             sp);
+          if (plain_dequant) {
+            tcq_pre_quant_q1_cached(abs_tc[k], &pqData,
+                                    sp == 0 ? &q1_dc : &q1_ac);
+          } else {
+            av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
+                               log_scale, sp);
+          }
           tcq_rate_dist_def_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx,
                                     eob_rate, &rd);
           tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,
@@ -1696,8 +1742,13 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
         tcq_rate_t rd;
 
         if (orig_q[k] < 2) {
-          av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k], log_scale,
-                             sp);
+          if (plain_dequant) {
+            tcq_pre_quant_q1_cached(abs_tc[k], &pqData,
+                                    sp == 0 ? &q1_dc : &q1_ac);
+          } else {
+            av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
+                               log_scale, sp);
+          }
           tcq_rate_dist_lf_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx,
                                    eob_rate, dc_coeff_sign, &rd);
           tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,

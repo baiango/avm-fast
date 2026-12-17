@@ -297,6 +297,11 @@ add_proto qw/unsigned int/, "avm_highbd_sad20x12", "const uint16_t *src_ptr, int
 add_proto qw/unsigned int/, "avm_highbd_sad12x20", "const uint16_t *src_ptr, int src_stride, const uint16_t *ref_ptr, int ref_stride";
 add_proto qw/unsigned int/, "avm_highbd_sad12x12", "const uint16_t *src_ptr, int src_stride, const uint16_t *ref_ptr, int ref_stride";
 
+specialize qw/avm_highbd_sad20x20 neon/;
+specialize qw/avm_highbd_sad20x12 neon/;
+specialize qw/avm_highbd_sad12x20 neon/;
+specialize qw/avm_highbd_sad12x12 neon/;
+
 if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   add_proto qw/void/, "avm_get_blk_sse_sum", "const int16_t *data, int stride, int bw, int bh, int *x_sum, int64_t *x2_sum";
   specialize qw/avm_get_blk_sse_sum sse2 avx2/;
@@ -455,8 +460,14 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
     ($w, $h) = @$_;
     specialize "avm_highbd_sad${w}x${h}x4d", "neon";
   }
+  foreach (@block_sizes) {
+    ($w, $h) = @$_;
+    specialize "avm_highbd_sad${w}x${h}", "neon";
+  }
   specialize qw/avm_highbd_sad_skip_4x4x4d neon/;
   specialize qw/avm_highbd_sad_skip_8x4x4d neon/;
+  specialize qw/avm_highbd_sad_skip_4x4 neon/;
+  specialize qw/avm_highbd_sad_skip_8x4 neon/;
 
   #
   # Masked SAD

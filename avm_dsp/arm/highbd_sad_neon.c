@@ -195,6 +195,14 @@ static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
     sad_array[3] = 2 * tmp[3];                                                \
   }
 
+/* Full-row single-reference SAD wrappers around the NEON vector core. */
+#define highbd_sad_full_neon(m, n)                                           \
+  unsigned int avm_highbd_sad##m##x##n##_neon(                               \
+      const uint16_t *src, int src_stride, const uint16_t *ref,              \
+      int ref_stride) {                                                      \
+    return highbd_sad_neon(src, src_stride, ref, ref_stride, (m), (n));      \
+  }
+
 /* Full-row four-reference SAD wrappers sharing one source traversal. */
 #define highbd_sad_x4d_neon(m, n)                                            \
   void avm_highbd_sad##m##x##n##x4d_neon(                                    \
@@ -222,6 +230,7 @@ highbd_sad_skip_neon(16, 16);
 highbd_sad_skip_neon(16, 8);
 highbd_sad_skip_neon(8, 16);
 highbd_sad_skip_neon(8, 8);
+highbd_sad_skip_neon(8, 4);
 highbd_sad_skip_neon(4, 8);
 highbd_sad_skip_neon(4, 16);
 highbd_sad_skip_neon(16, 4);
@@ -234,6 +243,7 @@ highbd_sad_skip_neon(8, 64);
 highbd_sad_skip_neon(64, 8);
 highbd_sad_skip_neon(4, 64);
 highbd_sad_skip_neon(64, 4);
+highbd_sad_skip_neon(4, 4);
 
 /* Skip four-reference SADs. */
 highbd_sad_skip_x4d_neon(256, 256);
@@ -267,6 +277,43 @@ highbd_sad_skip_x4d_neon(64, 8);
 highbd_sad_skip_x4d_neon(4, 64);
 highbd_sad_skip_x4d_neon(64, 4);
 highbd_sad_skip_x4d_neon(4, 4);
+
+/* Full-row single-reference SADs. */
+highbd_sad_full_neon(256, 256);
+highbd_sad_full_neon(256, 128);
+highbd_sad_full_neon(128, 256);
+highbd_sad_full_neon(128, 128);
+highbd_sad_full_neon(128, 64);
+highbd_sad_full_neon(64, 128);
+highbd_sad_full_neon(64, 64);
+highbd_sad_full_neon(64, 32);
+highbd_sad_full_neon(32, 64);
+highbd_sad_full_neon(32, 32);
+highbd_sad_full_neon(32, 16);
+highbd_sad_full_neon(16, 64);
+highbd_sad_full_neon(16, 32);
+highbd_sad_full_neon(16, 16);
+highbd_sad_full_neon(16, 8);
+highbd_sad_full_neon(8, 16);
+highbd_sad_full_neon(8, 8);
+highbd_sad_full_neon(8, 4);
+highbd_sad_full_neon(4, 8);
+highbd_sad_full_neon(4, 16);
+highbd_sad_full_neon(16, 4);
+highbd_sad_full_neon(8, 32);
+highbd_sad_full_neon(32, 8);
+highbd_sad_full_neon(64, 16);
+highbd_sad_full_neon(4, 32);
+highbd_sad_full_neon(32, 4);
+highbd_sad_full_neon(8, 64);
+highbd_sad_full_neon(64, 8);
+highbd_sad_full_neon(4, 64);
+highbd_sad_full_neon(64, 4);
+highbd_sad_full_neon(4, 4);
+highbd_sad_full_neon(12, 12);
+highbd_sad_full_neon(12, 20);
+highbd_sad_full_neon(20, 12);
+highbd_sad_full_neon(20, 20);
 
 /* Full-row four-reference SADs. */
 highbd_sad_x4d_neon(256, 256);

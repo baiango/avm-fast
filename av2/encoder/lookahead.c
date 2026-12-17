@@ -193,8 +193,10 @@ int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
   buf->ts_start = ts_start;
   buf->ts_end = ts_end;
   buf->flags = flags;
-  avm_remove_metadata_from_frame_buffer(&buf->img);
-  avm_copy_metadata_to_frame_buffer(&buf->img, src->metadata);
+  if (buf->img.metadata != NULL || src->metadata != NULL) {
+    avm_remove_metadata_from_frame_buffer(&buf->img);
+    avm_copy_metadata_to_frame_buffer(&buf->img, src->metadata);
+  }
   buf->disp_order_hint = disp_order_hint;
   return 0;
 }

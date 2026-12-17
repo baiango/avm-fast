@@ -61,6 +61,56 @@ get_sse_plane_active_region(AV2_COMMON *const cm, const YV12_BUFFER_CONFIG *a,
   return err;
 }
 
+static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
+                                     int crop_w, int crop_h, uint16_t *dst,
+                                     int dst_stride, const uint16_t *backup,
+                                     int backup_stride, int copy_w,
+                                     int copy_h) {
+  int64_t total_sse = 0;
+  for (int y = 0; y < copy_h; y++) {
+    if (y < crop_h) {
+      const uint16_t *s = src + y * src_stride;
+      const uint16_t *d = dst + y * dst_stride;
+      uint64_t row_sse = 0;
+      for (int x = 0; x < crop_w; x++) {
+        const int diff = (int)s[x] - (int)d[x];
+        row_sse += (uint64_t)(diff * diff);
+      }
+      total_sse += (int64_t)row_sse;
+    }
+    memcpy(dst + y * dst_stride, backup + y * backup_stride,
+           copy_w * sizeof(*dst));
+  }
+  return total_sse;
+}
+
+// Compute SSE over the active plane and restore the unfiltered pixels from
+// backup in one row-wise pass.
+static int64_t get_sse_and_restore_plane_active(
+    const YV12_BUFFER_CONFIG *sd, YV12_BUFFER_CONFIG *buf,
+    const YV12_BUFFER_CONFIG *backup, int plane) {
+  switch (plane) {
+    case AVM_PLANE_Y:
+      return sse_and_restore_plane(
+          sd->y_buffer, sd->y_stride, sd->y_crop_width, sd->y_crop_height,
+          buf->y_buffer, buf->y_stride, backup->y_buffer, backup->y_stride,
+          backup->y_width, backup->y_height);
+    case AVM_PLANE_U:
+      return sse_and_restore_plane(
+          sd->u_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
+          buf->u_buffer, buf->uv_stride, backup->u_buffer, backup->uv_stride,
+          backup->uv_width, backup->uv_height);
+    case AVM_PLANE_V:
+      return sse_and_restore_plane(
+          sd->v_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
+          buf->v_buffer, buf->uv_stride, backup->v_buffer, backup->uv_stride,
+          backup->uv_width, backup->uv_height);
+    default:
+      assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
+      return 0;
+  }
+}
+
 static void set_filter_level_params(AV2_COMMON *const cm, int plane, int dir,
                                     int q_offset, int side_offset) {
   // set base filters for use of av2_get_filter_level when searching for delta_q
@@ -166,10 +216,14 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     av2_loop_filter_frame(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd, plane,
                           plane + 1, partial_frame);
 
-  filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
-
-  // Re-instate the unfiltered frame
-  yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
+  if (!cm->bru.enabled) {
+    filt_err = get_sse_and_restore_plane_active(
+        sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+  } else {
+    filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
+    // Re-instate the unfiltered frame
+    yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
+  }
 
   if (cache != NULL && cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
     cache->entries[cache->count].key = key;

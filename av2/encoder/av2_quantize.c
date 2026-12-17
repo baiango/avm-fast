@@ -406,12 +406,92 @@ static int get_qzbin_factor(int q, int base_y_dc_delta_q,
   }
 }
 
+typedef struct QuantYKey {
+  int bit_depth;
+  int base_y_dc_delta_q;
+  int y_dc_delta_q;
+} QuantYKey;
+
+typedef struct QuantUVKey {
+  int bit_depth;
+  int base_y_dc_delta_q;
+  int base_uv_dc_delta_q;
+  int base_uv_ac_delta_q;
+  int dc_delta_q;
+  int ac_delta_q;
+} QuantUVKey;
+
+typedef struct QuantBuildCache {
+  const QUANTS *quants;
+  const Dequants *deq;
+  int have_y, have_u, have_v;
+  QuantYKey y;
+  QuantUVKey u;
+  QuantUVKey v;
+} QuantBuildCache;
+
+static INLINE int quant_y_key_eq(const QuantYKey *a, const QuantYKey *b) {
+  return a->bit_depth == b->bit_depth &&
+         a->base_y_dc_delta_q == b->base_y_dc_delta_q &&
+         a->y_dc_delta_q == b->y_dc_delta_q;
+}
+
+static INLINE int quant_uv_key_eq(const QuantUVKey *a, const QuantUVKey *b) {
+  return a->bit_depth == b->bit_depth &&
+         a->base_y_dc_delta_q == b->base_y_dc_delta_q &&
+         a->base_uv_dc_delta_q == b->base_uv_dc_delta_q &&
+         a->base_uv_ac_delta_q == b->base_uv_ac_delta_q &&
+         a->dc_delta_q == b->dc_delta_q && a->ac_delta_q == b->ac_delta_q;
+}
+
+static INLINE int quant_plane_entry_valid(const int32_t *quant_fp0,
+                                          const int32_t *dequant0,
+                                          int dc_delta_q,
+                                          int base_dc_delta_q,
+                                          avm_bit_depth_t bit_depth) {
+  const int dc = av2_dc_quant_QTX(0, dc_delta_q, base_dc_delta_q, bit_depth);
+  const int fp = (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / dc;
+  return dequant0[0] == dc && quant_fp0[0] == fp;
+}
+
 void av2_build_quantizer(avm_bit_depth_t bit_depth, int y_dc_delta_q,
                          int u_dc_delta_q, int u_ac_delta_q, int v_dc_delta_q,
                          int v_ac_delta_q, int base_y_dc_delta_q,
                          int base_uv_dc_delta_q, int base_uv_ac_delta_q,
                          QUANTS *const quants, Dequants *const deq) {
   int i, q, quant_QTX;
+  const QuantYKey y_key = { (int)bit_depth, base_y_dc_delta_q, y_dc_delta_q };
+  const QuantUVKey u_key = { (int)bit_depth, base_y_dc_delta_q,
+                             base_uv_dc_delta_q, base_uv_ac_delta_q,
+                             u_dc_delta_q, u_ac_delta_q };
+  const QuantUVKey v_key = { (int)bit_depth, base_y_dc_delta_q,
+                             base_uv_dc_delta_q, base_uv_ac_delta_q,
+                             v_dc_delta_q, v_ac_delta_q };
+  static _Thread_local QuantBuildCache cache;
+  int do_y = 1, do_u = 1, do_v = 1;
+  if (cache.quants == quants && cache.deq == deq) {
+    if (cache.have_y && quant_y_key_eq(&cache.y, &y_key) &&
+        quant_plane_entry_valid(quants->y_quant_fp[0], deq->y_dequant_QTX[0],
+                                y_dc_delta_q, base_y_dc_delta_q, bit_depth)) {
+      do_y = 0;
+    }
+    if (cache.have_u && quant_uv_key_eq(&cache.u, &u_key) &&
+        quant_plane_entry_valid(quants->u_quant_fp[0], deq->u_dequant_QTX[0],
+                                u_dc_delta_q, base_uv_dc_delta_q, bit_depth)) {
+      do_u = 0;
+    }
+    // V also reads the replicated U quant lanes, so it is only clean when U is.
+    if (!do_u && cache.have_v && quant_uv_key_eq(&cache.v, &v_key) &&
+        quant_plane_entry_valid(quants->v_quant_fp[0], deq->v_dequant_QTX[0],
+                                v_dc_delta_q, base_uv_dc_delta_q, bit_depth)) {
+      do_v = 0;
+    }
+  } else {
+    cache.quants = quants;
+    cache.deq = deq;
+    cache.have_y = cache.have_u = cache.have_v = 0;
+  }
+  if (!do_y && !do_u && !do_v) return;
 
   int qindex_range = (bit_depth == AVM_BITS_8    ? QINDEX_RANGE_8_BITS
                       : bit_depth == AVM_BITS_10 ? QINDEX_RANGE_10_BITS
@@ -424,94 +504,119 @@ void av2_build_quantizer(avm_bit_depth_t bit_depth, int y_dc_delta_q,
     const int qzbin_factor = get_qzbin_factor(q, base_y_dc_delta_q, bit_depth);
     for (i = 0; i < 2; ++i) {
       int qrounding_factor_fp = 64;
-      // y quantizer with TX scale
-      quant_QTX = i == 0 ? av2_dc_quant_QTX(q, y_dc_delta_q, base_y_dc_delta_q,
-                                            bit_depth)
-                         : av2_ac_quant_QTX(q, 0, 0, bit_depth);
-      invert_quant(&quants->y_quant[q][i], &quants->y_quant_shift[q][i],
-                   quant_QTX);
-      quants->y_quant_fp[q][i] =
-          (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
-      quants->y_round_fp[q][i] =
-          (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-      quants->y_zbin[q][i] =
-          ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX, (7 + QUANT_TABLE_BITS));
-      quants->y_round[q][i] =
-          (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-      deq->y_dequant_QTX[q][i] = quant_QTX;
-
-      // u quantizer with TX scale
-      quant_QTX = i == 0 ? av2_dc_quant_QTX(q, u_dc_delta_q, base_uv_dc_delta_q,
-                                            bit_depth)
-                         : av2_ac_quant_QTX(q, u_ac_delta_q, base_uv_ac_delta_q,
-                                            bit_depth);
-      invert_quant(&quants->u_quant[q][i], &quants->u_quant_shift[q][i],
-                   quant_QTX);
-      quants->u_quant_fp[q][i] =
-          (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
-      quants->u_round_fp[q][i] =
-          (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-      quants->u_zbin[q][i] =
-          ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX, (7 + QUANT_TABLE_BITS));
-      quants->u_round[q][i] =
-          (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-      deq->u_dequant_QTX[q][i] = quant_QTX;
-
-      if (share_uv) {
-        // Identical chroma delta tuples produce the same quantizer values:
-        // replicate the U row into V without repeating reciprocal setup.
-        quants->v_quant[q][i] = quants->u_quant[q][i];
-        quants->v_quant_shift[q][i] = quants->u_quant_shift[q][i];
-        quants->v_quant_fp[q][i] = quants->u_quant_fp[q][i];
-        quants->v_round_fp[q][i] = quants->u_round_fp[q][i];
-        quants->v_zbin[q][i] = quants->u_zbin[q][i];
-        quants->v_round[q][i] = quants->u_round[q][i];
-        deq->v_dequant_QTX[q][i] = deq->u_dequant_QTX[q][i];
-      } else {
-        // v quantizer with TX scale
-        quant_QTX =
-            i == 0 ? av2_dc_quant_QTX(q, v_dc_delta_q, base_uv_dc_delta_q,
-                                      bit_depth)
-                   : av2_ac_quant_QTX(q, v_ac_delta_q, base_uv_ac_delta_q,
-                                      bit_depth);
-        invert_quant(&quants->v_quant[q][i], &quants->v_quant_shift[q][i],
+      if (do_y) {
+        // y quantizer with TX scale
+        quant_QTX = i == 0
+                        ? av2_dc_quant_QTX(q, y_dc_delta_q, base_y_dc_delta_q,
+                                           bit_depth)
+                        : av2_ac_quant_QTX(q, 0, 0, bit_depth);
+        invert_quant(&quants->y_quant[q][i], &quants->y_quant_shift[q][i],
                      quant_QTX);
-        quants->v_quant_fp[q][i] =
+        quants->y_quant_fp[q][i] =
             (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
-        quants->v_round_fp[q][i] =
+        quants->y_round_fp[q][i] =
             (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-        quants->v_zbin[q][i] = ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX,
+        quants->y_zbin[q][i] = ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX,
                                                   (7 + QUANT_TABLE_BITS));
-        quants->v_round[q][i] =
+        quants->y_round[q][i] =
             (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-        deq->v_dequant_QTX[q][i] = quant_QTX;
+        deq->y_dequant_QTX[q][i] = quant_QTX;
+      }
+
+      if (do_u) {
+        // u quantizer with TX scale
+        quant_QTX =
+            i == 0 ? av2_dc_quant_QTX(q, u_dc_delta_q, base_uv_dc_delta_q,
+                                      bit_depth)
+                   : av2_ac_quant_QTX(q, u_ac_delta_q, base_uv_ac_delta_q,
+                                      bit_depth);
+        invert_quant(&quants->u_quant[q][i], &quants->u_quant_shift[q][i],
+                     quant_QTX);
+        quants->u_quant_fp[q][i] =
+            (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
+        quants->u_round_fp[q][i] =
+            (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
+        quants->u_zbin[q][i] = ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX,
+                                                  (7 + QUANT_TABLE_BITS));
+        quants->u_round[q][i] =
+            (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
+        deq->u_dequant_QTX[q][i] = quant_QTX;
+      }
+
+      if (do_v) {
+        if (share_uv) {
+          // Identical chroma delta tuples produce the same quantizer values:
+          // replicate the U row into V without repeating reciprocal setup.
+          quants->v_quant[q][i] = quants->u_quant[q][i];
+          quants->v_quant_shift[q][i] = quants->u_quant_shift[q][i];
+          quants->v_quant_fp[q][i] = quants->u_quant_fp[q][i];
+          quants->v_round_fp[q][i] = quants->u_round_fp[q][i];
+          quants->v_zbin[q][i] = quants->u_zbin[q][i];
+          quants->v_round[q][i] = quants->u_round[q][i];
+          deq->v_dequant_QTX[q][i] = deq->u_dequant_QTX[q][i];
+        } else {
+          // v quantizer with TX scale
+          quant_QTX =
+              i == 0 ? av2_dc_quant_QTX(q, v_dc_delta_q, base_uv_dc_delta_q,
+                                        bit_depth)
+                     : av2_ac_quant_QTX(q, v_ac_delta_q, base_uv_ac_delta_q,
+                                        bit_depth);
+          invert_quant(&quants->v_quant[q][i], &quants->v_quant_shift[q][i],
+                       quant_QTX);
+          quants->v_quant_fp[q][i] =
+              (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
+          quants->v_round_fp[q][i] =
+              (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
+          quants->v_zbin[q][i] = ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX,
+                                                    (7 + QUANT_TABLE_BITS));
+          quants->v_round[q][i] =
+              (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
+          deq->v_dequant_QTX[q][i] = quant_QTX;
+        }
       }
     }
 
     for (i = 2; i < 8; i++) {  // 8: SIMD width
-      quants->y_quant[q][i] = quants->y_quant[q][1];
-      quants->y_quant_fp[q][i] = quants->y_quant_fp[q][1];
-      quants->y_round_fp[q][i] = quants->y_round_fp[q][1];
-      quants->y_quant_shift[q][i] = quants->y_quant_shift[q][1];
-      quants->y_zbin[q][i] = quants->y_zbin[q][1];
-      quants->y_round[q][i] = quants->y_round[q][1];
-      deq->y_dequant_QTX[q][i] = deq->y_dequant_QTX[q][1];
-
-      quants->u_quant[q][i] = quants->u_quant[q][1];
-      quants->u_quant_fp[q][i] = quants->u_quant_fp[q][1];
-      quants->u_round_fp[q][i] = quants->u_round_fp[q][1];
-      quants->u_quant_shift[q][i] = quants->u_quant_shift[q][1];
-      quants->u_zbin[q][i] = quants->u_zbin[q][1];
-      quants->u_round[q][i] = quants->u_round[q][1];
-      deq->u_dequant_QTX[q][i] = deq->u_dequant_QTX[q][1];
-      quants->v_quant[q][i] = quants->u_quant[q][1];
-      quants->v_quant_fp[q][i] = quants->v_quant_fp[q][1];
-      quants->v_round_fp[q][i] = quants->v_round_fp[q][1];
-      quants->v_quant_shift[q][i] = quants->v_quant_shift[q][1];
-      quants->v_zbin[q][i] = quants->v_zbin[q][1];
-      quants->v_round[q][i] = quants->v_round[q][1];
-      deq->v_dequant_QTX[q][i] = deq->v_dequant_QTX[q][1];
+      if (do_y) {
+        quants->y_quant[q][i] = quants->y_quant[q][1];
+        quants->y_quant_fp[q][i] = quants->y_quant_fp[q][1];
+        quants->y_round_fp[q][i] = quants->y_round_fp[q][1];
+        quants->y_quant_shift[q][i] = quants->y_quant_shift[q][1];
+        quants->y_zbin[q][i] = quants->y_zbin[q][1];
+        quants->y_round[q][i] = quants->y_round[q][1];
+        deq->y_dequant_QTX[q][i] = deq->y_dequant_QTX[q][1];
+      }
+      if (do_u) {
+        quants->u_quant[q][i] = quants->u_quant[q][1];
+        quants->u_quant_fp[q][i] = quants->u_quant_fp[q][1];
+        quants->u_round_fp[q][i] = quants->u_round_fp[q][1];
+        quants->u_quant_shift[q][i] = quants->u_quant_shift[q][1];
+        quants->u_zbin[q][i] = quants->u_zbin[q][1];
+        quants->u_round[q][i] = quants->u_round[q][1];
+        deq->u_dequant_QTX[q][i] = deq->u_dequant_QTX[q][1];
+      }
+      if (do_v) {
+        quants->v_quant[q][i] = quants->u_quant[q][1];
+        quants->v_quant_fp[q][i] = quants->v_quant_fp[q][1];
+        quants->v_round_fp[q][i] = quants->v_round_fp[q][1];
+        quants->v_quant_shift[q][i] = quants->v_quant_shift[q][1];
+        quants->v_zbin[q][i] = quants->v_zbin[q][1];
+        quants->v_round[q][i] = quants->v_round[q][1];
+        deq->v_dequant_QTX[q][i] = deq->v_dequant_QTX[q][1];
+      }
     }
+  }
+  if (do_y) {
+    cache.y = y_key;
+    cache.have_y = 1;
+  }
+  if (do_u) {
+    cache.u = u_key;
+    cache.have_u = 1;
+  }
+  if (do_v) {
+    cache.v = v_key;
+    cache.have_v = 1;
   }
 }
 

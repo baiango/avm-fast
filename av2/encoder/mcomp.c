@@ -3304,6 +3304,79 @@ static INLINE const uint16_t *get_buf_from_mv(const struct buf_2d *buf,
   return &buf->buf[offset];
 }
 
+// Converts accumulated residual sums to the variance and SSE produced by the
+// highbd 8/10/12-bit variance kernels, matching their rounding and clamping.
+static INLINE void store_subpel_bilinear_variance(int bd, uint64_t sse_long,
+                                                   int64_t sum_long, int area,
+                                                   unsigned int *sse_out,
+                                                   int *var_out) {
+  if (bd == 8) {
+    const unsigned int sse = (unsigned int)sse_long;
+    const int sum = (int)sum_long;
+    *sse_out = sse;
+    *var_out =
+        (int)(sse - (unsigned int)(((int64_t)sum * sum) / (uint64_t)area));
+  } else {
+    const int shift = bd == 10 ? 4 : 8;
+    const unsigned int sse =
+        (unsigned int)ROUND_POWER_OF_TWO(sse_long, shift);
+    const int sum = (int)ROUND_POWER_OF_TWO(sum_long, shift >> 1);
+    const int64_t var =
+        (int64_t)sse - (((int64_t)sum * sum) / (uint64_t)area);
+    *sse_out = sse;
+    *var_out = (int)(var >= 0 ? (uint32_t)var : 0);
+  }
+}
+
+// Computes both opposite half-pixel horizontal probes at an integer center in
+// one pass. Left predicts (ref[j - 1] + ref[j] + 1) >> 1 and right predicts
+// (ref[j] + ref[j + 1] + 1) >> 1, exactly the two-stage bilinear roundings of
+// the scalar sub-pixel variance path for xoffset 4, yoffset 0.
+static INLINE void estimated_pref_error_halfpel_lr(
+    const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params, int bd,
+    unsigned int *var_l, unsigned int *sse_l, unsigned int *var_r,
+    unsigned int *sse_r) {
+  const MSBuffers *ms_buffers = &var_params->ms_buffers;
+  const uint16_t *src = ms_buffers->src->buf;
+  const uint16_t *ref = get_buf_from_mv(ms_buffers->ref, *this_mv);
+  const int src_stride = ms_buffers->src->stride;
+  const int ref_stride = ms_buffers->ref->stride;
+  const int w = var_params->w;
+  const int h = var_params->h;
+  uint64_t sse_l_long = 0;
+  uint64_t sse_r_long = 0;
+  int64_t sum_l = 0;
+  int64_t sum_r = 0;
+
+  for (int i = 0; i < h; ++i) {
+    const uint16_t *s = src + i * src_stride;
+    const uint16_t *r = ref + i * ref_stride;
+    unsigned int row_sse_l = 0;
+    unsigned int row_sse_r = 0;
+    int row_sum_l = 0;
+    int row_sum_r = 0;
+    for (int j = 0; j < w; ++j) {
+      const int a = r[j - 1];
+      const int b = r[j];
+      const int c = r[j + 1];
+      const int sv = s[j];
+      const int dl = ((a + b + 1) >> 1) - sv;
+      const int dr = ((b + c + 1) >> 1) - sv;
+      row_sum_l += dl;
+      row_sum_r += dr;
+      row_sse_l += (unsigned int)(dl * dl);
+      row_sse_r += (unsigned int)(dr * dr);
+    }
+    sum_l += row_sum_l;
+    sum_r += row_sum_r;
+    sse_l_long += row_sse_l;
+    sse_r_long += row_sse_r;
+  }
+  const int area = w * h;
+  store_subpel_bilinear_variance(bd, sse_l_long, sum_l, area, sse_l, var_l);
+  store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
+}
+
 // Estimates the variance of prediction residue using bilinear filter for fast
 // search.
 static INLINE int estimated_pref_error(
@@ -3512,7 +3585,51 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                        (this_mv.col + hstep) <= mv_limits->col_max;
   int dummy = 0;
   unsigned int left, right, up, down;
-  if (interior) {
+  const int fuse_lr = hstep == INIT_SUBPEL_STEP_SIZE && !is_scaled &&
+                      var_params->ms_buffers.second_pred == NULL &&
+                      (this_mv.row & 7) == 0 && (this_mv.col & 7) == 0 &&
+                      av2_is_subpelmv_in_range(mv_limits, left_mv) &&
+                      av2_is_subpelmv_in_range(mv_limits, right_mv);
+  if (fuse_lr) {
+    unsigned int var_l, sse_l, var_r, sse_r;
+    estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
+                                    &sse_l, &var_r, &sse_r);
+    const int thismse_l = (int)var_l;
+    left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
+    left += thismse_l;
+    if (left < *besterr) {
+      *besterr = left;
+      *best_mv = left_mv;
+      *distortion = thismse_l;
+      *sse1 = sse_l;
+      dummy |= 1;
+    }
+    const int thismse_r = (int)var_r;
+    right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
+    right += thismse_r;
+    if (right < *besterr) {
+      *besterr = right;
+      *best_mv = right_mv;
+      *distortion = thismse_r;
+      *sse1 = sse_r;
+      dummy |= 1;
+    }
+    if (interior) {
+      up = check_better_fast_unchecked(xd, cm, &top_mv, best_mv, var_params,
+                                       mv_cost_params, besterr, sse1, distortion,
+                                       &dummy, is_scaled);
+      down = check_better_fast_unchecked(xd, cm, &bottom_mv, best_mv, var_params,
+                                         mv_cost_params, besterr, sse1,
+                                         distortion, &dummy, is_scaled);
+    } else {
+      up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
+                             mv_cost_params, besterr, sse1, distortion, &dummy,
+                             is_scaled);
+      down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
+                               var_params, mv_cost_params, besterr, sse1,
+                               distortion, &dummy, is_scaled);
+    }
+  } else if (interior) {
     // Every cardinal and diagonal probe lies inside the enclosing box.
     left = check_better_fast_unchecked(xd, cm, &left_mv, best_mv, var_params,
                                        mv_cost_params, besterr, sse1,

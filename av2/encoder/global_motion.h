@@ -107,6 +107,7 @@ typedef struct {
   uint16_t y;
   uint8_t w;
   uint8_t h;
+  int64_t warp_error;
 } GmActiveBlock;
 
 int64_t av2_segmented_frame_error(int bd, const uint16_t *ref, int ref_stride,
@@ -124,7 +125,7 @@ int64_t av2_warp_error(WarpedMotionParams *wm, int bd, const uint16_t *ref,
                        int p_width, int p_height, int subsampling_x,
                        int subsampling_y, int64_t best_error,
                        uint8_t *segment_map, int segment_map_stride,
-                       const GmActiveBlock *active_blocks,
+                       GmActiveBlock *active_blocks,
                        int num_active_blocks);
 
 // Returns the av2_warp_error between "dst" and the result of applying the
@@ -135,7 +136,7 @@ int64_t av2_refine_integerized_param(
     int r_width, int r_height, int r_stride, uint16_t *dst, int d_width,
     int d_height, int d_stride, int n_refinements, int64_t ref_frame_error,
     uint8_t *segment_map, int segment_map_stride,
-    const GmActiveBlock *active_blocks, int num_active_blocks,
+    GmActiveBlock *active_blocks, int num_active_blocks,
     const struct scale_factors *sf);
 
 void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,

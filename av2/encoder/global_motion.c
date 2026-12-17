@@ -100,6 +100,22 @@ static INLINE int generic_sad_highbd(const uint16_t *const ref, int ref_stride,
   return sad;
 }
 
+static INLINE int64_t highbd_warp_block_error(
+    WarpedMotionParams *wm, const uint16_t *const ref, int ref_width,
+    int ref_height, int ref_stride, const uint16_t *const dst, int dst_stride,
+    int j, int i, int warp_w, int warp_h, int subsampling_x,
+    int subsampling_y, int bd, uint16_t *tmp, ConvolveParams *conv_params) {
+  av2_highbd_warp_plane(wm, ref, ref_width, ref_height, ref_stride, tmp, j, i,
+                        warp_w, warp_h, WARP_ERROR_BLOCK, subsampling_x,
+                        subsampling_y, bd, conv_params, NULL, 0, NULL);
+  if (warp_w == WARP_ERROR_BLOCK && warp_h == WARP_ERROR_BLOCK) {
+    return avm_highbd_sad32x32(tmp, WARP_ERROR_BLOCK,
+                               dst + j + i * dst_stride, dst_stride);
+  }
+  return generic_sad_highbd(tmp, WARP_ERROR_BLOCK, dst + j + i * dst_stride,
+                            dst_stride, warp_w, warp_h);
+}
+
 #if WARP_ERROR_BLOCK != 32
 #error "Need to change SAD call size in highbd_segmented_frame_error"
 #endif  // WARP_ERROR_BLOCK != 32
@@ -166,7 +182,7 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
                                  int p_height, int subsampling_x,
                                  int subsampling_y, int bd, int64_t best_error,
                                  uint8_t *segment_map, int segment_map_stride,
-                                 const GmActiveBlock *active_blocks,
+                                 GmActiveBlock *active_blocks,
                                  int num_active_blocks) {
   int64_t gm_sumerr = 0;
   const int error_bsize_w = AVMMIN(p_width, WARP_ERROR_BLOCK);
@@ -175,26 +191,43 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
 
   ConvolveParams conv_params = get_conv_params(0, 0, bd);
   if (active_blocks != NULL && p_col == 0 && p_row == 0) {
-    for (int b = 0; b < num_active_blocks; ++b) {
-      const int j = active_blocks[b].x;
-      const int i = active_blocks[b].y;
-      const int warp_w =
-          AVMMIN(active_blocks[b].w, p_col + ref_width - j);
-      const int warp_h =
-          AVMMIN(active_blocks[b].h, p_row + ref_height - i);
-      av2_highbd_warp_plane(wm, ref, ref_width, ref_height, ref_stride, tmp, j,
-                            i, warp_w, warp_h, WARP_ERROR_BLOCK, subsampling_x,
-                            subsampling_y, bd, &conv_params, NULL, 0, NULL);
-
-      if (warp_w == WARP_ERROR_BLOCK && warp_h == WARP_ERROR_BLOCK) {
-        gm_sumerr += avm_highbd_sad32x32(tmp, WARP_ERROR_BLOCK,
-                                         dst + j + i * dst_stride, dst_stride);
-      } else {
-        gm_sumerr +=
-            generic_sad_highbd(tmp, WARP_ERROR_BLOCK, dst + j + i * dst_stride,
-                               dst_stride, warp_w, warp_h);
+    const int two_pass = num_active_blocks >= 32;
+    if (two_pass) {
+      int64_t partial_sum = 0;
+      int sampled = 0;
+      for (int b = 0; b < num_active_blocks; b += 4) {
+        const int j = active_blocks[b].x;
+        const int i = active_blocks[b].y;
+        const int warp_w = AVMMIN(active_blocks[b].w, ref_width - j);
+        const int warp_h = AVMMIN(active_blocks[b].h, ref_height - i);
+        const int64_t block_error = highbd_warp_block_error(
+            wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j, i,
+            warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp, &conv_params);
+        active_blocks[b].warp_error = block_error;
+        partial_sum += block_error;
+        sampled++;
+        if (partial_sum > best_error) return INT64_MAX;
       }
-
+      if (best_error < INT64_MAX / 6 &&
+          partial_sum <= INT64_MAX / num_active_blocks) {
+        const int64_t estimated = partial_sum * num_active_blocks / sampled;
+        if (estimated > best_error + best_error / 5) return INT64_MAX;
+      }
+    }
+    for (int b = 0; b < num_active_blocks; ++b) {
+      int64_t block_error;
+      if (two_pass && (b % 4) == 0) {
+        block_error = active_blocks[b].warp_error;
+      } else {
+        const int j = active_blocks[b].x;
+        const int i = active_blocks[b].y;
+        const int warp_w = AVMMIN(active_blocks[b].w, ref_width - j);
+        const int warp_h = AVMMIN(active_blocks[b].h, ref_height - i);
+        block_error = highbd_warp_block_error(
+            wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j, i,
+            warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp, &conv_params);
+      }
+      gm_sumerr += block_error;
       if (gm_sumerr > best_error) return INT64_MAX;
     }
     return gm_sumerr;
@@ -247,7 +280,7 @@ int64_t av2_warp_error(WarpedMotionParams *wm, int bd, const uint16_t *ref,
                        int p_stride, int subsampling_x, int subsampling_y,
                        int64_t best_error, uint8_t *segment_map,
                        int segment_map_stride,
-                       const GmActiveBlock *active_blocks,
+                       GmActiveBlock *active_blocks,
                        int num_active_blocks) {
   if (wm->wmtype <= AFFINE) {
     av2_reduce_warp_model(wm);
@@ -265,7 +298,7 @@ int64_t av2_refine_integerized_param(
     int r_width, int r_height, int r_stride, uint16_t *dst, int d_width,
     int d_height, int d_stride, int n_refinements, int64_t ref_frame_error,
     uint8_t *segment_map, int segment_map_stride,
-    const GmActiveBlock *active_blocks, int num_active_blocks,
+    GmActiveBlock *active_blocks, int num_active_blocks,
     const struct scale_factors *sf) {
   static const int max_trans_model_params[TRANS_TYPES] = { 0, 2, 4, 6 };
   const int border = ERRORADV_BORDER;

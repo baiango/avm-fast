@@ -171,6 +171,10 @@ static AVM_INLINE size_t align_meta_offset(size_t offset) {
   return (offset + 31) & ~(size_t)31;
 }
 
+static AVM_INLINE size_t align_map_offset(size_t offset) {
+  return (offset + 7) & ~(size_t)7;
+}
+
 PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
                                  int mi_row, int mi_col, BLOCK_SIZE bsize,
                                  PC_TREE *parent,
@@ -180,14 +184,12 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   PICK_MODE_CONTEXT *ctx = NULL;
   struct avm_internal_error_info error;
 
-  AVM_CHECK_MEM_ERROR(&error, ctx, avm_calloc(1, sizeof(*ctx)));
-  ctx->rd_mode_is_ready = 0;
+  CHROMA_REF_INFO chroma_ref_info;
   set_chroma_ref_info(tree_type, mi_row, mi_col, index, bsize,
-                      &ctx->chroma_ref_info,
+                      &chroma_ref_info,
                       parent ? &parent->chroma_ref_info : NULL,
                       parent ? parent->block_size : BLOCK_INVALID,
                       parent_partition, subsampling_x, subsampling_y);
-  ctx->mic.chroma_ref_info = ctx->chroma_ref_info;
 
   const int num_planes = av2_num_planes(cm);
   const int num_pix = block_size_wide[bsize] * block_size_high[bsize];
@@ -196,15 +198,50 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   // We need to get actual chroma block size due to possible sub-8x8 luma block
   // sizes.
   const int num_pix_bize_base = get_num_pix_bsize_base(
-      bsize, tree_type, &ctx->chroma_ref_info, num_planes);
-  ctx->num_4x4_blk = num_blk;
-  ctx->num_4x4_blk_chroma = num_pix_bize_base / 16;
+      bsize, tree_type, &chroma_ref_info, num_planes);
+  const int num_blk_chroma = num_pix_bize_base / 16;
 
-  AVM_CHECK_MEM_ERROR(&error, ctx->tx_type_map,
-                      avm_calloc(num_blk, sizeof(*ctx->tx_type_map)));
-  AVM_CHECK_MEM_ERROR(
-      &error, ctx->cctx_type_map,
-      avm_calloc(ctx->num_4x4_blk_chroma, sizeof(*ctx->cctx_type_map)));
+  // Small contexts keep their skip and transform-type maps in trailing
+  // storage owned by the context allocation.
+  const bool inline_small_maps = num_blk <= 16 && num_blk_chroma <= 16;
+  size_t ctx_alloc_size = sizeof(*ctx);
+  if (inline_small_maps) {
+    const size_t num_skip_blks =
+        (size_t)num_blk + (size_t)(num_planes - 1) * num_blk_chroma;
+    size_t inline_size = align_map_offset(num_skip_blks);
+    inline_size += (size_t)num_blk * sizeof(TX_TYPE);
+    inline_size = align_map_offset(inline_size);
+    inline_size += (size_t)num_blk_chroma * sizeof(CctxType);
+    ctx_alloc_size = align_map_offset(sizeof(*ctx)) + inline_size;
+  }
+  AVM_CHECK_MEM_ERROR(&error, ctx, avm_calloc(1, ctx_alloc_size));
+  ctx->rd_mode_is_ready = 0;
+  ctx->chroma_ref_info = chroma_ref_info;
+  ctx->mic.chroma_ref_info = chroma_ref_info;
+  ctx->num_4x4_blk = num_blk;
+  ctx->num_4x4_blk_chroma = num_blk_chroma;
+
+  if (inline_small_maps) {
+    uint8_t *const inline_maps =
+        (uint8_t *)ctx + align_map_offset(sizeof(*ctx));
+    size_t map_offset = 0;
+    for (int i = 0; i < num_planes; ++i) {
+      const int n = (i == 0) ? num_blk : num_blk_chroma;
+      ctx->blk_skip[i] = inline_maps + map_offset;
+      map_offset += (size_t)n;
+    }
+    map_offset = align_map_offset(map_offset);
+    ctx->tx_type_map = (TX_TYPE *)(inline_maps + map_offset);
+    map_offset += (size_t)num_blk * sizeof(TX_TYPE);
+    map_offset = align_map_offset(map_offset);
+    ctx->cctx_type_map = (CctxType *)(inline_maps + map_offset);
+  } else {
+    AVM_CHECK_MEM_ERROR(&error, ctx->tx_type_map,
+                        avm_calloc(num_blk, sizeof(*ctx->tx_type_map)));
+    AVM_CHECK_MEM_ERROR(
+        &error, ctx->cctx_type_map,
+        avm_calloc(num_blk_chroma, sizeof(*ctx->cctx_type_map)));
+  }
 
   // Coallocate all per-plane coefficient metadata so node churn performs one
   // large aligned allocation instead of 3 * num_planes small ones.
@@ -242,8 +279,11 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
     ctx->txb_entropy_ctx[i] = coeff_meta + coeff_meta_offset;
     coeff_meta_offset +=
         (size_t)num_blk_plane * sizeof(*ctx->txb_entropy_ctx[i]);
-    AVM_CHECK_MEM_ERROR(&error, ctx->blk_skip[i],
-                        avm_calloc(num_blk_plane, sizeof(*ctx->blk_skip[i])));
+    if (!inline_small_maps) {
+      AVM_CHECK_MEM_ERROR(&error, ctx->blk_skip[i],
+                          avm_calloc(num_blk_plane,
+                                     sizeof(*ctx->blk_skip[i])));
+    }
   }
 
   // Palette index maps are allocated lazily by av2_pmc_ensure_palette_maps()
@@ -294,13 +334,15 @@ void av2_reset_pmc(PICK_MODE_CONTEXT *ctx) {
 void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   if (ctx == NULL) return;
 
-  for (int i = 0; i < MAX_MB_PLANE; ++i) {
-    avm_free(ctx->blk_skip[i]);
-    ctx->blk_skip[i] = NULL;
+  const bool maps_inline =
+      ctx->num_4x4_blk <= 16 && ctx->num_4x4_blk_chroma <= 16;
+  if (!maps_inline) {
+    for (int i = 0; i < MAX_MB_PLANE; ++i) avm_free(ctx->blk_skip[i]);
+    avm_free(ctx->tx_type_map);
+    avm_free(ctx->cctx_type_map);
   }
-  avm_free(ctx->tx_type_map);
+  for (int i = 0; i < MAX_MB_PLANE; ++i) ctx->blk_skip[i] = NULL;
   ctx->tx_type_map = NULL;
-  avm_free(ctx->cctx_type_map);
   ctx->cctx_type_map = NULL;
   avm_free(ctx->coeff_meta_buf);
   ctx->coeff_meta_buf = NULL;

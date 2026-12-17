@@ -778,26 +778,83 @@ int av2_compute_rd_mult(const AV2_COMP *cpi, int qindex) {
 
 int av2_get_deltaq_offset(const AV2_COMP *cpi, int qindex, double beta) {
   assert(beta > 0.0);
-  int q = av2_dc_quant_QTX(qindex, 0, cpi->common.seq_params.base_y_dc_delta_q,
-                           cpi->common.seq_params.bit_depth);
+  const int dc_delta_q = cpi->common.seq_params.base_y_dc_delta_q;
+  const avm_bit_depth_t bit_depth = cpi->common.seq_params.bit_depth;
+  int q = av2_dc_quant_QTX(qindex, 0, dc_delta_q, bit_depth);
   int newq = (int)rint(q / sqrt(beta));
-  int orig_qindex = qindex;
-  const int max_qindex =
-      MAXQ_FOR_GIVEN_BIT_DEPTH(cpi->common.seq_params.bit_depth);
+  const int orig_qindex = qindex;
+  const int max_qindex = MAXQ_FOR_GIVEN_BIT_DEPTH(bit_depth);
+  int qi = orig_qindex;
   if (newq < q) {
-    do {
-      qindex--;
-      q = av2_dc_quant_QTX(qindex, 0, cpi->common.seq_params.base_y_dc_delta_q,
-                           cpi->common.seq_params.bit_depth);
-    } while (newq < q && qindex > 0);
+    for (int step = 0; step < 4; ++step) {
+      qi--;
+      q = av2_dc_quant_QTX(qi, 0, dc_delta_q, bit_depth);
+      if (newq >= q || qi <= 0) return qi - orig_qindex;
+    }
+    // qi >= 1 and quant(qi) > newq. Gallop down, then binary-search the
+    // bracket for the largest index whose quantizer is <= newq.
+    int hi = qi;
+    int step = 4;
+    for (;;) {
+      const int lo = hi - step;
+      if (lo <= 0) {
+        if (av2_dc_quant_QTX(1, 0, dc_delta_q, bit_depth) > newq)
+          return -orig_qindex;
+        int l = 1, h = hi;
+        while (l + 1 < h) {
+          const int mid = l + ((h - l) >> 1);
+          if (av2_dc_quant_QTX(mid, 0, dc_delta_q, bit_depth) <= newq)
+            l = mid;
+          else
+            h = mid;
+        }
+        return l - orig_qindex;
+      }
+      if (av2_dc_quant_QTX(lo, 0, dc_delta_q, bit_depth) <= newq) {
+        int l = lo, h = hi;
+        while (l + 1 < h) {
+          const int mid = l + ((h - l) >> 1);
+          if (av2_dc_quant_QTX(mid, 0, dc_delta_q, bit_depth) <= newq)
+            l = mid;
+          else
+            h = mid;
+        }
+        return l - orig_qindex;
+      }
+      hi = lo;
+      step <<= 1;
+    }
   } else {
-    do {
-      qindex++;
-      q = av2_dc_quant_QTX(qindex, 0, cpi->common.seq_params.base_y_dc_delta_q,
-                           cpi->common.seq_params.bit_depth);
-    } while (newq > q && qindex < max_qindex);
+    for (int step = 0; step < 4; ++step) {
+      qi++;
+      q = av2_dc_quant_QTX(qi, 0, dc_delta_q, bit_depth);
+      if (newq <= q || qi >= max_qindex) return qi - orig_qindex;
+    }
+    // qi < max_qindex and quant(qi) < newq. Gallop up, then binary-search
+    // the bracket for the first index whose quantizer is >= newq.
+    int lo = qi;
+    int step = 4;
+    for (;;) {
+      int hi = lo + step;
+      if (hi >= max_qindex) {
+        hi = max_qindex;
+        if (av2_dc_quant_QTX(hi, 0, dc_delta_q, bit_depth) < newq)
+          return max_qindex - orig_qindex;
+      } else if (av2_dc_quant_QTX(hi, 0, dc_delta_q, bit_depth) < newq) {
+        lo = hi;
+        step <<= 1;
+        continue;
+      }
+      while (lo + 1 < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if (av2_dc_quant_QTX(mid, 0, dc_delta_q, bit_depth) >= newq)
+          hi = mid;
+        else
+          lo = mid;
+      }
+      return hi - orig_qindex;
+    }
   }
-  return qindex - orig_qindex;
 }
 
 int av2_get_adaptive_rdmult(const AV2_COMP *cpi, double beta) {

@@ -4868,11 +4868,20 @@ static AVM_INLINE void prune_part_4_with_partition_boundary(
   }
 }
 
+static AVM_INLINE void ensure_partition_boundaries_cleared(
+    uint8_t *partition_boundaries, bool *partition_boundaries_cleared) {
+  if (!*partition_boundaries_cleared) {
+    memset(partition_boundaries, 0, MAX_MIB_SQUARE);
+    *partition_boundaries_cleared = true;
+  }
+}
+
 /*!\brief Pruning logic for PARTITION_HORZ_3 and PARTITION_VERT_3 based on
  * non-ext partitions search results. */
 static AVM_INLINE void prune_ext_partitions_3way(
     AV2_COMP *const cpi, const MACROBLOCK *x, PC_TREE *pc_tree,
-    PartitionSearchState *part_search_state, uint8_t *partition_boundaries) {
+    PartitionSearchState *part_search_state, uint8_t *partition_boundaries,
+    bool *partition_boundaries_cleared) {
   const AV2_COMMON *const cm = &cpi->common;
   const PARTITION_SPEED_FEATURES *part_sf = &cpi->sf.part_sf;
   const PARTITION_TYPE forced_partition = part_search_state->forced_partition;
@@ -4957,6 +4966,8 @@ static AVM_INLINE void prune_ext_partitions_3way(
       (can_search_horz || can_search_vert) &&
       part_search_state->found_best_partition) {
     if (!part_search_state->partition_boundaries) {
+      ensure_partition_boundaries_cleared(partition_boundaries,
+                                          partition_boundaries_cleared);
       part_search_state->partition_boundaries = partition_boundaries;
       trace_partition_boundary(partition_boundaries, pc_tree, mi_row, mi_col,
                                bsize);
@@ -5090,7 +5101,8 @@ static INLINE void search_intra_region_partitioning(
  * non-ext and 3 way partitions search results.*/
 static AVM_INLINE void prune_ext_partitions_4way(
     AV2_COMP *const cpi, const MACROBLOCK *x, PC_TREE *pc_tree,
-    PartitionSearchState *part_search_state, uint8_t *partition_boundaries) {
+    PartitionSearchState *part_search_state, uint8_t *partition_boundaries,
+    bool *partition_boundaries_cleared) {
   const AV2_COMMON *const cm = &cpi->common;
   const PARTITION_SPEED_FEATURES *part_sf = &cpi->sf.part_sf;
   const PARTITION_TYPE forced_partition = part_search_state->forced_partition;
@@ -5319,6 +5331,8 @@ static AVM_INLINE void prune_ext_partitions_4way(
     if (!part_search_state->partition_boundaries ||
         pc_tree->partitioning == PARTITION_HORZ_3 ||
         pc_tree->partitioning == PARTITION_VERT_3) {
+      ensure_partition_boundaries_cleared(partition_boundaries,
+                                          partition_boundaries_cleared);
       part_search_state->partition_boundaries = partition_boundaries;
       trace_partition_boundary(partition_boundaries, pc_tree, mi_row, mi_col,
                                bsize);
@@ -6208,11 +6222,14 @@ BEGIN_PARTITION_SEARCH:
   const int ext_recur_depth = get_ext_partitions_recur_depth(
       &cpi->sf.part_sf, bsize, eff_max_recursion_depth, false);
   // Bitmask of (1 << HORZ) | (1 << VERT); must not be bool, which would fold
-  // (1 << VERT) into (1 << HORZ).
-  uint8_t partition_boundaries[MAX_MIB_SQUARE] = { 0 };
+  // (1 << VERT) into (1 << HORZ). Only cleared when a boundary trace is
+  // actually requested.
+  uint8_t partition_boundaries[MAX_MIB_SQUARE];
+  bool partition_boundaries_cleared = false;
 
   prune_ext_partitions_3way(cpi, x, pc_tree, &part_search_state,
-                            partition_boundaries);
+                            partition_boundaries,
+                            &partition_boundaries_cleared);
   for (PARTITION_TYPE partition_type = PARTITION_HORZ_3;
        partition_type <= PARTITION_VERT_3; ++partition_type) {
     search_extended_partition(cpi, td, tile_data, tp, &best_rdc, pc_tree,
@@ -6226,7 +6243,8 @@ BEGIN_PARTITION_SEARCH:
         &cpi->sf.part_sf, bsize, eff_max_recursion_depth, true);
 
     prune_ext_partitions_4way(cpi, x, pc_tree, &part_search_state,
-                              partition_boundaries);
+                              partition_boundaries,
+                              &partition_boundaries_cleared);
     for (PARTITION_TYPE partition_type = PARTITION_HORZ_4A;
          partition_type <= PARTITION_VERT_4B; ++partition_type) {
       search_extended_partition(

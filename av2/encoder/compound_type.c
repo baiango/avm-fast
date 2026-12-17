@@ -222,6 +222,16 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
 
   const int sign_start = use_fixed_wedge_sign ? *best_wedge_sign : 0;
   const int sign_end = use_fixed_wedge_sign ? *best_wedge_sign : 1;
+  // Small direct cache of the model-RD mapping from rounded SSE to rate/dist.
+  // The model is a pure function of SSE for this block, so reusing it preserves
+  // the exact rate/dist values while skipping repeated evaluations.
+  struct {
+    uint64_t sse;
+    int rate;
+    int64_t dist;
+  } sse_cache[4];
+  int sse_cache_count = 0;
+  int sse_cache_next = 0;
 
   for (int8_t wedge_index = 0; wedge_index < wedge_types; ++wedge_index) {
     const int k = get_wedge_boundary_type(bsize);
@@ -232,8 +242,29 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
       uint64_t sse = av2_wedge_sse_from_residuals(residual1, diff10, mask, N);
       sse = ROUND_POWER_OF_TWO(sse, bd_round);
 
-      model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](cpi, x, bsize, 0, sse, N,
-                                                    &rate, &dist);
+      int hit = -1;
+      for (int i = 0; i < sse_cache_count; ++i) {
+        if (sse_cache[i].sse == sse) {
+          hit = i;
+          break;
+        }
+      }
+      if (hit >= 0) {
+        rate = sse_cache[hit].rate;
+        dist = sse_cache[hit].dist;
+      } else {
+        model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](cpi, x, bsize, 0, sse, N,
+                                                      &rate, &dist);
+        const int slot =
+            sse_cache_count < 4 ? sse_cache_count : sse_cache_next;
+        sse_cache[slot].sse = sse;
+        sse_cache[slot].rate = rate;
+        sse_cache[slot].dist = dist;
+        if (sse_cache_count < 4)
+          ++sse_cache_count;
+        else
+          sse_cache_next = (sse_cache_next + 1) & 3;
+      }
 
       rate += get_wedge_cost(wedge_index, x);
       rd = RDCOST(x->rdmult, rate, dist);

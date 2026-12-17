@@ -356,14 +356,32 @@ static int compare_rd_idx_pair(const void *a, const void *b) {
 
 static AVM_INLINE void inter_modes_info_sort(
     const InterModesInfo *inter_modes_info, RdIdxPair *rd_idx_pair_arr) {
-  if (inter_modes_info->num == 0) {
+  const int num = inter_modes_info->num;
+  if (num == 0) {
     return;
   }
-  for (int i = 0; i < inter_modes_info->num; ++i) {
+  for (int i = 0; i < num; ++i) {
     rd_idx_pair_arr[i].idx = i;
     rd_idx_pair_arr[i].rd = inter_modes_info->est_rd_arr[i];
   }
-  qsort(rd_idx_pair_arr, inter_modes_info->num, sizeof(rd_idx_pair_arr[0]),
+  if (num <= 12) {
+    // Small candidate lists: insertion sort by (rd, idx) avoids the qsort
+    // call and indirect comparator overhead. Inputs are in ascending idx
+    // order, so only strictly greater rd entries need to move.
+    for (int i = 1; i < num; ++i) {
+      const RdIdxPair key = rd_idx_pair_arr[i];
+      int j = i - 1;
+      while (j >= 0 && (rd_idx_pair_arr[j].rd > key.rd ||
+                        (rd_idx_pair_arr[j].rd == key.rd &&
+                         rd_idx_pair_arr[j].idx > key.idx))) {
+        rd_idx_pair_arr[j + 1] = rd_idx_pair_arr[j];
+        --j;
+      }
+      rd_idx_pair_arr[j + 1] = key;
+    }
+    return;
+  }
+  qsort(rd_idx_pair_arr, num, sizeof(rd_idx_pair_arr[0]),
         compare_rd_idx_pair);
 }
 

@@ -193,10 +193,13 @@ static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
     p3 += rs;
   }
 
-  out[0] = horizontal_add_u32x4(vaddq_u32(a0l, a0h));
-  out[1] = horizontal_add_u32x4(vaddq_u32(a1l, a1h));
-  out[2] = horizontal_add_u32x4(vaddq_u32(a2l, a2h));
-  out[3] = horizontal_add_u32x4(vaddq_u32(a3l, a3h));
+  const uint32x4_t s0 = vaddq_u32(a0l, a0h);
+  const uint32x4_t s1 = vaddq_u32(a1l, a1h);
+  const uint32x4_t s2 = vaddq_u32(a2l, a2h);
+  const uint32x4_t s3 = vaddq_u32(a3l, a3h);
+  const uint32x4_t r01 = vpaddq_u32(s0, s1);
+  const uint32x4_t r23 = vpaddq_u32(s2, s3);
+  vst1q_u32(out, vpaddq_u32(r01, r23));
 }
 
 #undef SAD_X4_ACC8

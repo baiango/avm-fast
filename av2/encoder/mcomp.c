@@ -3501,7 +3501,7 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
     int hstep, const SubpelMvLimits *mv_limits,
     const SUBPEL_SEARCH_VAR_PARAMS *var_params,
     const MV_COST_PARAMS *mv_cost_params, unsigned int *besterr,
-    unsigned int *sse1, int *distortion, int is_scaled) {
+    unsigned int *sse1, int *distortion, int is_scaled, int iters) {
   const MV left_mv = { this_mv.row, this_mv.col - hstep };
   const MV right_mv = { this_mv.row, this_mv.col + hstep };
   const MV top_mv = { this_mv.row - hstep, this_mv.col };
@@ -3545,15 +3545,24 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
   const MV diag_mv = { this_mv.row + diag_step.row,
                        this_mv.col + diag_step.col };
 
-  // Check the diagonal direction with the best mv
-  if (interior) {
-    check_better_fast_unchecked(xd, cm, &diag_mv, best_mv, var_params,
-                                mv_cost_params, besterr, sse1, distortion,
-                                &dummy, is_scaled);
-  } else {
-    check_better_fast(xd, cm, &diag_mv, best_mv, mv_limits, var_params,
-                      mv_cost_params, besterr, sse1, distortion, &dummy,
-                      is_scaled);
+  // Check the diagonal direction with the best mv. With a single iteration
+  // the returned cost is unused and the rate is a lower bound on the cost, so
+  // a diagonal whose MV price already reaches the incumbent cannot win. Keep
+  // the short-circuit to block areas whose variance fits in a positive int.
+  const int skip_diag =
+      iters == 1 && var_params->w * var_params->h <= 32768 &&
+      av2_is_subpelmv_in_range(mv_limits, diag_mv) &&
+      (unsigned int)mv_err_cost(diag_mv, mv_cost_params) >= *besterr;
+  if (!skip_diag) {
+    if (interior) {
+      check_better_fast_unchecked(xd, cm, &diag_mv, best_mv, var_params,
+                                  mv_cost_params, besterr, sse1, distortion,
+                                  &dummy, is_scaled);
+    } else {
+      check_better_fast(xd, cm, &diag_mv, best_mv, mv_limits, var_params,
+                        mv_cost_params, besterr, sse1, distortion, &dummy,
+                        is_scaled);
+    }
   }
 
   return diag_step;
@@ -3634,7 +3643,7 @@ static AVM_FORCE_INLINE void two_level_checks_fast(
     unsigned int *sse1, int *distortion, int iters, int is_scaled) {
   const MV diag_step = first_level_check_fast(
       xd, cm, this_mv, best_mv, hstep, mv_limits, var_params, mv_cost_params,
-      besterr, sse1, distortion, is_scaled);
+      besterr, sse1, distortion, is_scaled, iters);
   if (iters > 1) {
     second_level_check_fast(xd, cm, this_mv, diag_step, best_mv, hstep,
                             mv_limits, var_params, mv_cost_params, besterr,

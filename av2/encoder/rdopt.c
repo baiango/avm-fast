@@ -907,6 +907,13 @@ static AVM_INLINE void setup_buffer_ref_mvs_inter(
 
   const int ref_frame_idx = COMPACT_INDEX0_NRS(ref_frame);
 
+  if (mbmi->skip_mode) {
+    // Skip mode never calls av2_mv_pred(), so initialise the unscaled
+    // prediction view directly instead of the temporary scaled detour.
+    av2_setup_pred_block(xd, yv12_mb[ref_frame_idx], yv12, sf, sf, num_planes);
+    return;
+  }
+
   if (scaled_ref_frame) {
     // Setup pred block based on scaled reference, because av2_mv_pred() doesn't
     // support scaling.
@@ -914,18 +921,6 @@ static AVM_INLINE void setup_buffer_ref_mvs_inter(
                          NULL, num_planes);
   } else {
     av2_setup_pred_block(xd, yv12_mb[ref_frame_idx], yv12, sf, sf, num_planes);
-  }
-
-  if (mbmi->skip_mode) {
-    // Go back to unscaled reference.
-    if (scaled_ref_frame) {
-      // We had temporarily setup pred block based on scaled reference above. Go
-      // back to unscaled reference now, for subsequent use.
-      av2_setup_pred_block(xd, yv12_mb[ref_frame_idx], yv12, sf, sf,
-                           num_planes);
-    }
-
-    return;
   }
 
   // Gets an initial list of candidate vectors from neighbours and orders them

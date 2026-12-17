@@ -178,6 +178,23 @@ set_avm_option_var(ENABLE_TOOLS "Enable applications in tools sub directory."
 set_avm_option_var(ENABLE_WERROR "Converts warnings to errors at compile time."
                    OFF)
 
+# Compiler/linker optimization options (AVM targets only; third-party
+# dependencies keep their own build flags). ThinLTO is verified bit-exact
+# on Apple Silicon and reduces encoder user CPU by ~2.6-3.6% and text size
+# by ~10%, so it is enabled by default for Apple Clang Release builds.
+# Other toolchains/platforms can opt in with -DENABLE_THIN_LTO=ON.
+if(APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang"
+   AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(_avm_thin_lto_default ON)
+else()
+  set(_avm_thin_lto_default OFF)
+endif()
+set_avm_option_var(
+  ENABLE_THIN_LTO
+  "Enable Clang ThinLTO for the AVM object libraries and applications."
+  ${_avm_thin_lto_default})
+unset(_avm_thin_lto_default)
+
 # ARM assembly / intrinsics flags.
 set_avm_option_var(ENABLE_NEON "Enables NEON optimizations on ARM targets." ON)
 

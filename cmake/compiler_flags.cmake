@@ -351,6 +351,49 @@ function(require_linker_flag flag)
   endif()
 endfunction()
 
+# Optional compiler/linker optimization for the AVM libraries.
+#
+# ENABLE_THIN_LTO adds -flto=thin to the AVM object libraries (avm_av2_*,
+# avm_dsp_*, avm_scale, avm_rtcd, ...) and to the AVM library link, so
+# ThinLTO runs when avmenc/avmdec/tests link libavm. The flag is deliberately
+# not added to global CMAKE_*_FLAGS: third-party static libraries (TFLite,
+# XNNPACK, libyuv, ...) are compiled with their upstream non-LTO flags and
+# are linked as native objects into the ThinLTO link (mixed native/bitcode
+# links are supported by ld64). C/C++ compilers and the final link are
+# probed before enabling; FP flags are untouched so the bitstream is
+# unchanged.
+function(configure_avm_target_options)
+  if(NOT ENABLE_THIN_LTO)
+    return()
+  endif()
+
+  if(MSVC)
+    message(FATAL_ERROR "ENABLE_THIN_LTO is not supported with MSVC.")
+  endif()
+  check_c_compiler_flag("-flto=thin" AVM_HAVE_C_FLTO_THIN)
+  check_cxx_compiler_flag("-flto=thin" AVM_HAVE_CXX_FLTO_THIN)
+  if(NOT AVM_HAVE_C_FLTO_THIN OR NOT AVM_HAVE_CXX_FLTO_THIN)
+    message(
+      FATAL_ERROR
+        "ENABLE_THIN_LTO=1 requires C and C++ compilers supporting -flto=thin.")
+  endif()
+
+  foreach(tgt IN LISTS AVM_LIB_TARGETS)
+    if(TARGET ${tgt})
+      target_compile_options(
+        ${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
+    endif()
+  endforeach()
+
+  # PUBLIC propagates the LTO link flag to avmenc, avmdec, tests and examples
+  # that link avm/avm_static.
+  foreach(tgt avm avm_static)
+    if(TARGET ${tgt})
+      target_link_options(${tgt} PUBLIC "-flto=thin")
+    endif()
+  endforeach()
+endfunction()
+
 # Appends flags in $AVM_EXTRA_<TYPE>_FLAGS variables to the flags used at build
 # time.
 function(set_user_flags)
@@ -384,4 +427,6 @@ function(set_user_flags)
       require_cxx_flag("${AVM_EXTRA_CXX_FLAGS}" YES)
     endif()
   endif()
+
+  configure_avm_target_options()
 endfunction()

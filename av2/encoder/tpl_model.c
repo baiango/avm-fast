@@ -327,11 +327,11 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   AV2_COMMON *cm = &cpi->common;
   const GF_GROUP *gf_group = &cpi->gf_group;
 
-  (void)gf_group;
-
   MACROBLOCKD *xd = &x->e_mbd;
   TplParams *tpl_data = &cpi->tpl_data;
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_data->frame_idx];
+  const int tpl_frame_boosted =
+      is_frame_tpl_eligible(gf_group, tpl_data->frame_idx);
   const uint8_t block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
 
   const int bw = 4 << mi_size_wide_log2[bsize];
@@ -466,6 +466,7 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
                                   { { 0 }, INT_MAX } };
     int refmv_count = 1;
     int idx;
+    int keep_zero_center = 0;
 
     if (xd->up_available) {
       TplDepStats *ref_tpl_stats = &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
@@ -509,6 +510,13 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
             ref_stride);
       }
 
+      // In stable areas the zero center and all neighboring candidates
+      // collapse to one center with a very small SAD. Retain it without a
+      // motion search; boosted frames keep the full search.
+      if (refmv_count == 1 && !tpl_frame_boosted &&
+          center_mvs[0].sad * 2 < bw * bh) {
+        keep_zero_center = 1;
+      }
       // Rank center_mv using sad.
       if (refmv_count > 1) {
         qsort(center_mvs, refmv_count, sizeof(center_mvs[0]), compare_sad);
@@ -523,15 +531,19 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
       }
     }
 
-    for (idx = 0; idx < refmv_count; ++idx) {
-      int_mv this_mv;
-      uint32_t thissme = motion_estimation(cpi, x, src_mb_buffer, ref_mb,
-                                           src_stride, ref_stride, bsize,
-                                           center_mvs[idx].mv.as_mv, &this_mv);
+    if (keep_zero_center && refmv_count == 1) {
+      best_rfidx_mv = center_mvs[0].mv;
+    } else {
+      for (idx = 0; idx < refmv_count; ++idx) {
+        int_mv this_mv;
+        uint32_t thissme = motion_estimation(cpi, x, src_mb_buffer, ref_mb,
+                                             src_stride, ref_stride, bsize,
+                                             center_mvs[idx].mv.as_mv, &this_mv);
 
-      if (thissme < bestsme) {
-        bestsme = thissme;
-        best_rfidx_mv = this_mv;
+        if (thissme < bestsme) {
+          bestsme = thissme;
+          best_rfidx_mv = this_mv;
+        }
       }
     }
 

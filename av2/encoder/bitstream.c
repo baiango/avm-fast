@@ -5922,6 +5922,10 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
   const int tile_rows = tiles->rows;
   unsigned int max_tile_size = 0;
   unsigned int max_tile_col_size = 0;
+  const int num_planes = av2_num_planes(cm);
+  int num_filter_classes[MAX_MB_PLANE];
+  for (int p = 0; p < num_planes; ++p)
+    num_filter_classes[p] = cm->rst_info[p].num_filter_classes;
   // int curr_tg_data_size = 0;
 
   *largest_tile_id = 0;
@@ -5953,10 +5957,6 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
       mode_bc.allow_update_cdf = 1;
       mode_bc.allow_update_cdf =
           mode_bc.allow_update_cdf && !cm->features.disable_cdf_update;
-      const int num_planes = av2_num_planes(cm);
-      int num_filter_classes[MAX_MB_PLANE];
-      for (int p = 0; p < num_planes; ++p)
-        num_filter_classes[p] = cm->rst_info[p].num_filter_classes;
       av2_reset_loop_restoration(&cpi->td.mb.e_mbd, 0, num_planes,
                                  num_filter_classes);
       tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;

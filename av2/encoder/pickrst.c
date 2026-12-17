@@ -165,6 +165,9 @@ typedef struct {
   // Stack offsets of the entries recorded in unit_indices, in the same order.
   // Used by accumulate_merge_stats() to avoid rescanning the whole stack.
   Vector *unit_offsets;
+  // High-water RU cost work buffers reused across frame-filter class trials.
+  double *cost_buf[3];
+  int cost_buf_dim;
   // whether frame filter is predicted from a reference picture
   uint8_t temporal_pred_flag;
   // reference picture index for frame level filter prediction
@@ -3866,6 +3869,23 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
   return results;
 }
 
+// Returns a reusable per-RU cost buffer for one of three concurrent users.
+// Storage grows to a high-water mark for the restoration context and is freed
+// when the context is destroyed.
+static double *get_cost_buf(RestSearchCtxt *rsc, int slot, int dim) {
+  assert(slot >= 0 && slot < 3);
+  assert(dim > 0);
+  if (rsc->cost_buf_dim < dim) {
+    avm_free(rsc->cost_buf[0]);
+    double *buf = (double *)avm_malloc((size_t)dim * 3 * sizeof(*buf));
+    for (int i = 0; i < 3; ++i) {
+      rsc->cost_buf[i] = buf + (size_t)i * dim;
+    }
+    rsc->cost_buf_dim = dim;
+  }
+  return rsc->cost_buf[slot];
+}
+
 // Returns the cost of using frame-level filters directly obtained from
 // reference frames.
 static double obtain_temp_pred_frame_filters_cost(RestSearchCtxt *rsc,
@@ -3873,8 +3893,7 @@ static double obtain_temp_pred_frame_filters_cost(RestSearchCtxt *rsc,
   assert(rsc->temporal_pred_flag);
 
   const int work_array_dim = (int)rsc->wienerns_stats->size;
-  double *work_cost_array =
-      (double *)(avm_malloc(work_array_dim * sizeof(*work_cost_array)));
+  double *work_cost_array = get_cost_buf(rsc, 2, work_array_dim);
   RestorationUnitInfo rui;
   initialize_rui_for_nonsep_search(rsc, &rui);
   rui.restoration_type = RESTORE_WIENER_NONSEP;
@@ -3887,7 +3906,6 @@ static double obtain_temp_pred_frame_filters_cost(RestSearchCtxt *rsc,
       rsc->x->rdmult, rd_results.total_bits >> 4, rd_results.total_distortion,
       rsc->cm->seq_params.bit_depth);
   // cost += frame level infor cos, to be added;
-  avm_free(work_cost_array);
   return cost;
 }
 
@@ -3927,8 +3945,7 @@ static double optimize_frame_filters_for_target_classes(
   rui.restoration_type = RESTORE_WIENER_NONSEP;
 
   const int work_array_dim = (int)rsc->wienerns_stats->size;
-  double *work_cost_array =
-      (double *)(avm_malloc(work_array_dim * sizeof(*work_cost_array)));
+  double *work_cost_array = get_cost_buf(rsc, 2, work_array_dim);
 
   // First run is with the initial stats. Then we try to refine
   // num_ru_perc_to_try times. Then a final round to better optimize the best
@@ -3999,7 +4016,6 @@ static double optimize_frame_filters_for_target_classes(
       }
     }
   }
-  avm_free(work_cost_array);
 
   if (*best_utilization == 0) {
     for (int c_id = 0; c_id < num_target_classes; ++c_id) {
@@ -4094,10 +4110,8 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
   WienerNonsepInfo best_filter;
 
   const int work_array_dim = (int)rsc->wienerns_stats->size;
-  double *best_cost_array =
-      (double *)(avm_malloc(work_array_dim * sizeof(*best_cost_array)));
-  double *work_cost_array =
-      (double *)(avm_malloc(work_array_dim * sizeof(*work_cost_array)));
+  double *best_cost_array = get_cost_buf(rsc, 0, work_array_dim);
+  double *work_cost_array = get_cost_buf(rsc, 1, work_array_dim);
   double best_cost = DBL_MAX;
   int best_utilization = 0;
   int best_num_classes = -1;
@@ -4126,12 +4140,10 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
       best_utilization = utilization;
       best_num_classes = num_target_classes;
       best_filter = tmp_filter;
-      for (int n = 0; n < work_array_dim; ++n) {
-        best_cost_array[n] = work_cost_array[n];
-      }
-      //      double *tmp_array = work_cost_array;
-      //      work_cost_array = best_cost_array;
-      //      best_cost_array = tmp_array;
+      // Exchange the winner and work buffers instead of copying the costs.
+      double *tmp_cost_array = best_cost_array;
+      best_cost_array = work_cost_array;
+      work_cost_array = tmp_cost_array;
     }
   }
 
@@ -4223,9 +4235,6 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
   }
 
   rsc->frame_filters = best_filter;
-
-  avm_free(best_cost_array);
-  avm_free(work_cost_array);
 }
 
 static int rest_tiles_in_plane(const AV2_COMMON *cm, int plane) {
@@ -4603,6 +4612,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_dgd_plane = -1;
   rsc->filter_src = NULL;
   rsc->filter_src_stride = 0;
+  for (int i = 0; i < 3; ++i) rsc->cost_buf[i] = NULL;
+  rsc->cost_buf_dim = 0;
 
   const int lfmt_nthreads = av2_lfmt_num_workers(cpi);
   AVxWorker *const lfmt_workers = av2_lfmt_pool_get(cpi, lfmt_nthreads);
@@ -4647,6 +4658,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }
   avm_free(rsc->lfmt_units);
+  avm_free(rsc->cost_buf[0]);
   avm_free(rsc->rusi);
   avm_free(rsc->luma_stat_buf);
   avm_free(rsc->luma_buf);

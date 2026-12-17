@@ -187,6 +187,23 @@ static INLINE void copy_mbmi_ext_frame_to_mbmi_ext(
   }
 }
 
+static AVM_INLINE void copy_mi_for_chroma_part(MB_MODE_INFO *dst,
+                                               const MB_MODE_INFO *src) {
+  dst->sb_type[PLANE_TYPE_UV] = src->sb_type[PLANE_TYPE_UV];
+  dst->uv_mode = src->uv_mode;
+  dst->angle_delta[PLANE_TYPE_UV] = src->angle_delta[PLANE_TYPE_UV];
+  dst->cfl_alpha_signs = src->cfl_alpha_signs;
+  dst->cfl_alpha_idx = src->cfl_alpha_idx;
+  dst->partition = src->partition;
+  dst->chroma_mi_row_start = src->chroma_mi_row_start;
+  dst->chroma_mi_col_start = src->chroma_mi_col_start;
+  dst->palette_mode_info.palette_size[PLANE_TYPE_UV] =
+      src->palette_mode_info.palette_size[PLANE_TYPE_UV];
+  for (int i = PALETTE_MAX_SIZE; i < 3 * PALETTE_MAX_SIZE; i++)
+    dst->palette_mode_info.palette_colors[i] =
+        src->palette_mode_info.palette_colors[i];
+}
+
 void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
                       const PICK_MODE_CONTEXT *const ctx, int mi_row,
                       int mi_col, BLOCK_SIZE bsize, RUN_TYPE dry_run) {
@@ -331,37 +348,50 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
   // Note: the copying here must match corresponding decoder-side copying in
   // parse_decode_block().
   // TODO(any): Refactor.
-  for (y = 0; y < mi_height; y++) {
-    for (x_idx = 0; x_idx < mi_width; x_idx++) {
-      if ((xd->mb_to_right_edge >> (3 + MI_SIZE_LOG2)) + mi_width > x_idx &&
-          (xd->mb_to_bottom_edge >> (3 + MI_SIZE_LOG2)) + mi_height > y) {
-        const int mi_idx =
-            get_alloc_mi_idx(mi_params, mi_row + y, mi_col + x_idx);
-        xd->mi[x_idx + y * mis] = &mi_params->mi_alloc[mi_idx];
-        if (xd->tree_type == LUMA_PART) {
-          *(xd->mi[x_idx + y * mis]) = *mi_addr;
-        } else if (xd->tree_type == CHROMA_PART) {
-          xd->mi[x_idx + y * mis]->sb_type[PLANE_TYPE_UV] =
-              mi_addr->sb_type[PLANE_TYPE_UV];
-          xd->mi[x_idx + y * mis]->uv_mode = mi_addr->uv_mode;
-          xd->mi[x_idx + y * mis]->angle_delta[PLANE_TYPE_UV] =
-              mi_addr->angle_delta[PLANE_TYPE_UV];
-          xd->mi[x_idx + y * mis]->cfl_alpha_signs = mi_addr->cfl_alpha_signs;
-          xd->mi[x_idx + y * mis]->cfl_alpha_idx = mi_addr->cfl_alpha_idx;
-          xd->mi[x_idx + y * mis]->partition = mi_addr->partition;
-          xd->mi[x_idx + y * mis]->chroma_mi_row_start =
-              mi_addr->chroma_mi_row_start;
-          xd->mi[x_idx + y * mis]->chroma_mi_col_start =
-              mi_addr->chroma_mi_col_start;
-          xd->mi[x_idx + y * mis]
-              ->palette_mode_info.palette_size[PLANE_TYPE_UV] =
-              mi_addr->palette_mode_info.palette_size[PLANE_TYPE_UV];
-          for (i = PALETTE_MAX_SIZE; i < 3 * PALETTE_MAX_SIZE; i++)
-            xd->mi[x_idx + y * mis]->palette_mode_info.palette_colors[i] =
-                mi_addr->palette_mode_info.palette_colors[i];
-        } else {
-          xd->mi[x_idx + y * mis] = mi_addr;
+  const int right_limit =
+      mi_width + (xd->mb_to_right_edge >> (3 + MI_SIZE_LOG2));
+  const int bottom_limit =
+      mi_height + (xd->mb_to_bottom_edge >> (3 + MI_SIZE_LOG2));
+  const int write_width = right_limit <= 0 ? 0 : AVMMIN(mi_width, right_limit);
+  const int write_height =
+      bottom_limit <= 0 ? 0 : AVMMIN(mi_height, bottom_limit);
+  if (write_width > 0 && write_height > 0) {
+    if (xd->tree_type == SHARED_PART) {
+      // Every cell in the block points at the same mode-info record.
+      for (y = 0; y < write_height; y++) {
+        MB_MODE_INFO **const row_mi = xd->mi + y * mis;
+        for (x_idx = 0; x_idx < write_width; x_idx++)
+          row_mi[x_idx] = mi_addr;
+      }
+    } else {
+      // The mode-info allocation may be coarser than 4x4 MI. Emit each
+      // committed metadata write once per distinct allocation cell while
+      // filling every covered grid pointer, including partial edge cells.
+      const int alloc_mi = mi_size_wide[mi_params->mi_alloc_bsize];
+      const int alloc_mask = alloc_mi - 1;
+      for (y = 0; y < write_height;) {
+        const int rows_left = alloc_mi - ((mi_row + y) & alloc_mask);
+        const int y_end = AVMMIN(write_height, y + rows_left);
+        for (x_idx = 0; x_idx < write_width;) {
+          const int cols_left = alloc_mi - ((mi_col + x_idx) & alloc_mask);
+          const int x_end = AVMMIN(write_width, x_idx + cols_left);
+          const int mi_idx =
+              get_alloc_mi_idx(mi_params, mi_row + y, mi_col + x_idx);
+          MB_MODE_INFO *const dst_mi = &mi_params->mi_alloc[mi_idx];
+          for (int yy = y; yy < y_end; ++yy) {
+            MB_MODE_INFO **const row_mi = xd->mi + yy * mis;
+            for (int xx = x_idx; xx < x_end; ++xx) row_mi[xx] = dst_mi;
+          }
+          if (dst_mi != mi_addr) {
+            if (xd->tree_type == LUMA_PART) {
+              *dst_mi = *mi_addr;
+            } else {
+              copy_mi_for_chroma_part(dst_mi, mi_addr);
+            }
+          }
+          x_idx = x_end;
         }
+        y = y_end;
       }
     }
   }

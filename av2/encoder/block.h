@@ -379,6 +379,8 @@ typedef struct {
   int index_start;
   //! Number of info stored in this record.
   int num;
+  //! Compact mirror of the active hash values, indexed like tx_rd_info.
+  uint32_t hash_values[RD_RECORD_BUFFER_LEN];
   //! Hash function
   CRC32C crc_calculator;
 } MB_RD_RECORD;

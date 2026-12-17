@@ -137,19 +137,21 @@ static INLINE uint32_t get_block_residue_hash(MACROBLOCK *x, BLOCK_SIZE bsize) {
 static INLINE int32_t find_mb_rd_info(const MB_RD_RECORD *const mb_rd_record,
                                       const int64_t ref_best_rd,
                                       const uint32_t hash) {
-  int32_t match_index = -1;
-  if (ref_best_rd != INT64_MAX) {
-    for (int i = 0; i < mb_rd_record->num; ++i) {
-      const int index = (mb_rd_record->index_start + i) % RD_RECORD_BUFFER_LEN;
-      // If there is a match in the tx_rd_record, fetch the RD decision and
-      // terminate early.
-      if (mb_rd_record->tx_rd_info[index].hash_value == hash) {
-        match_index = index;
-        break;
-      }
-    }
+  if (ref_best_rd == INT64_MAX) return -1;
+  const uint32_t *const hashes = mb_rd_record->hash_values;
+  const int start = mb_rd_record->index_start;
+  const int num = mb_rd_record->num;
+  const int first_span = AVMMIN(num, RD_RECORD_BUFFER_LEN - start);
+  // Scan the two contiguous spans in record order without loading the full
+  // MB_RD_INFO lines on misses.
+  for (int i = 0; i < first_span; ++i) {
+    if (hashes[start + i] == hash) return start + i;
   }
-  return match_index;
+  for (int i = first_span; i < num; ++i) {
+    const int index = i - first_span;
+    if (hashes[index] == hash) return index;
+  }
+  return -1;
 }
 
 static AVM_INLINE void fetch_tx_rd_info(int n4,
@@ -378,6 +380,7 @@ static AVM_INLINE void save_tx_rd_info(int n4, uint32_t hash,
   const MACROBLOCKD *const xd = &x->e_mbd;
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   tx_rd_info->hash_value = hash;
+  tx_rd_record->hash_values[index] = hash;
   tx_rd_info->tx_size = mbmi->tx_size;
   memcpy(tx_rd_info->blk_skip, x->txfm_search_info.blk_skip[AVM_PLANE_Y],
          sizeof(*tx_rd_info->blk_skip) * n4);

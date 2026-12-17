@@ -24,6 +24,10 @@
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/tokenize.h"
 
+#if HAVE_NEON
+#include <arm_neon.h>
+#endif
+
 static AVM_INLINE void init_tcq_decision(tcq_node_t *decision) {
   static const tcq_node_t def = { INT64_MAX >> 10, 0, -1, -2 };
   for (int state = 0; state < TCQ_N_STATES; state++) {
@@ -919,6 +923,83 @@ void av2_get_coeff_ctx_c(const struct tcq_ctx_t *tcq_ctx, int col,
   }
 }
 
+#if HAVE_NEON
+// Extract the eight absolute levels and predecessors from the packed
+// tcq_node_t records with vld4, then permute the survivor origins with a byte
+// table lookup. Clamping and packing are done in parallel.
+static AVM_FORCE_INLINE void update_states_neon_impl(const tcq_node_t *decision,
+                                                     int col,
+                                                     struct tcq_ctx_t *tcq_ctx) {
+  const uint32x4x4_t d0 = vld4q_u32((const uint32_t *)&decision[0]);
+  const uint32x4x4_t d1 = vld4q_u32((const uint32_t *)&decision[4]);
+  const uint32x4_t info0 = d0.val[3];
+  const uint32x4_t info1 = d1.val[3];
+
+  int32x4_t lev0 = vreinterpretq_s32_u32(info0);
+  int32x4_t lev1 = vreinterpretq_s32_u32(info1);
+  lev0 = vshrq_n_s32(vshlq_n_s32(lev0, 8), 8);
+  lev1 = vshrq_n_s32(vshlq_n_s32(lev1, 8), 8);
+  const int32x4_t zero = vdupq_n_s32(0);
+  const int32x4_t max_lev = vdupq_n_s32(MAX_VAL_BR_CTX);
+  lev0 = vminq_s32(vmaxq_s32(lev0, zero), max_lev);
+  lev1 = vminq_s32(vmaxq_s32(lev1, zero), max_lev);
+  const int16x8_t lev16 = vcombine_s16(vmovn_s32(lev0), vmovn_s32(lev1));
+  vst1_u8(tcq_ctx->lev_new[col], vmovn_u16(vreinterpretq_u16_s16(lev16)));
+
+  const int32x4_t prev0 = vshrq_n_s32(vreinterpretq_s32_u32(info0), 24);
+  const int32x4_t prev1 = vshrq_n_s32(vreinterpretq_s32_u32(info1), 24);
+  const int16x8_t prev16 = vcombine_s16(vmovn_s32(prev0), vmovn_s32(prev1));
+  const int8x8_t prev8 = vmovn_s16(prev16);
+  vst1_s8(tcq_ctx->prev_st[col], prev8);
+
+  const uint8x8_t orig = vld1_u8((const uint8_t *)tcq_ctx->orig_st);
+  const uint8x8_t prev_u8 = vreinterpret_u8_s8(prev8);
+  const uint8x8_t mapped = vtbl1_u8(orig, prev_u8);
+  const uint8x8_t is_neg = vcge_u8(prev_u8, vdup_n_u8(0x80));
+  vst1_u8((uint8_t *)tcq_ctx->orig_st,
+          vbsl_u8(is_neg, vdup_n_u8(0xff), mapped));
+}
+
+static AVM_FORCE_INLINE void get_coeff_ctx_neon_impl(
+    const struct tcq_ctx_t *tcq_ctx, int col,
+    struct tcq_coeff_ctx_t *coeff_ctx) {
+  const uint8x8_t orig = vld1_u8((const uint8_t *)tcq_ctx->orig_st);
+  const uint8x8_t mag = vld1_u8(tcq_ctx->ctx[col]);
+  vst1_u8(coeff_ctx->coef, vtbl1_u8(mag, orig));
+}
+
+void av2_update_states_neon(const tcq_node_t *decision, int col,
+                            struct tcq_ctx_t *tcq_ctx) {
+  update_states_neon_impl(decision, col, tcq_ctx);
+}
+
+void av2_get_coeff_ctx_neon(const struct tcq_ctx_t *tcq_ctx, int col,
+                            struct tcq_coeff_ctx_t *coeff_ctx) {
+  get_coeff_ctx_neon_impl(tcq_ctx, col, coeff_ctx);
+}
+#endif
+
+static AVM_FORCE_INLINE void tcq_update_states(const tcq_node_t *decision,
+                                               int col,
+                                               struct tcq_ctx_t *tcq_ctx) {
+#if HAVE_NEON
+  update_states_neon_impl(decision, col, tcq_ctx);
+#else
+  tcq_update_states(decision, col, tcq_ctx);
+#endif
+}
+
+static AVM_FORCE_INLINE void tcq_get_coeff_ctx(const struct tcq_ctx_t *tcq_ctx,
+                                               int col,
+                                               struct tcq_coeff_ctx_t *coeff_ctx) {
+#if HAVE_NEON
+  get_coeff_ctx_neon_impl(tcq_ctx, col, coeff_ctx);
+#else
+  av2_get_coeff_ctx_c(tcq_ctx, col, coeff_ctx);
+#endif
+}
+
+
 // Get diagonal context for 2D luma block
 static AVM_INLINE int get_diag_ctx(int lf, int blk_pos, int scan_pos, int bwl) {
   int diag_ctx;
@@ -985,7 +1066,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
 
       // Get coeff contexts
       tcq_coeff_ctx_t coeff_ctx;
-      av2_get_coeff_ctx_c(tcq_ctx, col, &coeff_ctx);
+      tcq_get_coeff_ctx(tcq_ctx, col, &coeff_ctx);
       coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, scan_pos);
       int eob_rate = block_eob_rate[scan_pos];
       tcq_rate_t rd;
@@ -1007,7 +1088,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
                             decision);
       }
 
-      av2_update_states_c(decision, col, tcq_ctx);
+      tcq_update_states(decision, col, tcq_ctx);
 
       blk_pos += blk_pos_inc;
       col--;
@@ -1041,7 +1122,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
 
       // Get coeff contexts
       tcq_coeff_ctx_t coeff_ctx;
-      av2_get_coeff_ctx_c(tcq_ctx, col, &coeff_ctx);
+      tcq_get_coeff_ctx(tcq_ctx, col, &coeff_ctx);
       coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, scan_pos);
       int eob_rate = block_eob_rate[scan_pos];
       tcq_rate_t rd;
@@ -1063,7 +1144,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
                             decision);
       }
 
-      av2_update_states_c(decision, col, tcq_ctx);
+      tcq_update_states(decision, col, tcq_ctx);
 
       blk_pos += blk_pos_inc;
       col--;

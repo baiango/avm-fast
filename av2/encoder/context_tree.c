@@ -527,51 +527,51 @@ static AVM_INLINE int get_pc_tree_nodes(const BLOCK_SIZE sb_size,
   return tree_nodes;
 }
 
+// Builds one SMS quadtree subtree depth-first: each child subtree occupies a
+// contiguous range, and the parent node is stored after its children so the
+// root stays at the final index.
+static int setup_sms_subtree(SIMPLE_MOTION_DATA_TREE *nodes, int *next_index,
+                             int level) {
+  if (level == 0) {
+    const int index = (*next_index)++;
+    nodes[index].block_size = square[0];
+    return index;
+  }
+  int child_index[4];
+  for (int j = 0; j < 4; ++j)
+    child_index[j] = setup_sms_subtree(nodes, next_index, level - 1);
+  const int index = (*next_index)++;
+  SIMPLE_MOTION_DATA_TREE *const tree = &nodes[index];
+  tree->block_size = square[level];
+  for (int j = 0; j < 4; ++j) tree->split[j] = &nodes[child_index[j]];
+  return index;
+}
+
 void av2_setup_sms_tree(AV2_COMP *const cpi, ThreadData *td) {
   AV2_COMMON *const cm = &cpi->common;
   const int stat_generation_stage = is_stat_generation_stage(cpi);
   const int is_sb_size_128 = cm->sb_size == BLOCK_128X128;
   const int is_sb_size_256 = cm->sb_size == BLOCK_256X256;
   const int tree_nodes = get_pc_tree_nodes(cm->sb_size, stat_generation_stage);
-  int sms_tree_index = 0;
-  SIMPLE_MOTION_DATA_TREE *this_sms;
-  int square_index = 1;
-  int nodes;
 
   avm_free(td->sms_tree);
   CHECK_MEM_ERROR(cm, td->sms_tree,
                   avm_calloc(tree_nodes, sizeof(*td->sms_tree)));
-  this_sms = &td->sms_tree[0];
 
   if (!stat_generation_stage) {
     const int leaf_factor = is_sb_size_256 ? 16 : is_sb_size_128 ? 4 : 1;
-
     const int leaf_nodes = 256 * leaf_factor;
-
-    // Sets up all the leaf nodes in the tree.
-    for (sms_tree_index = 0; sms_tree_index < leaf_nodes; ++sms_tree_index) {
-      SIMPLE_MOTION_DATA_TREE *const tree = &td->sms_tree[sms_tree_index];
-      tree->block_size = square[0];
-    }
-
-    // Each node has 4 leaf nodes, fill each block_size level of the tree
-    // from leafs to the root.
-    for (nodes = leaf_nodes >> 2; nodes > 0; nodes >>= 2) {
-      for (int i = 0; i < nodes; ++i) {
-        SIMPLE_MOTION_DATA_TREE *const tree = &td->sms_tree[sms_tree_index];
-        tree->block_size = square[square_index];
-        for (int j = 0; j < 4; j++) tree->split[j] = this_sms++;
-        ++sms_tree_index;
-      }
-      ++square_index;
-    }
+    int depth = 0;
+    for (int nodes = leaf_nodes; nodes > 1; nodes >>= 2) ++depth;
+    int next_index = 0;
+    const int root_index = setup_sms_subtree(td->sms_tree, &next_index, depth);
+    assert(root_index == tree_nodes - 1);
+    (void)root_index;
   } else {
     // Allocation for firstpass/LAP stage
     // TODO(Mufaddal): refactor square_index to use a common block_size macro
     // from firstpass.c
-    SIMPLE_MOTION_DATA_TREE *const tree = &td->sms_tree[sms_tree_index];
-    square_index = 2;
-    tree->block_size = square[square_index];
+    td->sms_tree[0].block_size = square[2];
   }
 
   // Set up the root node for the largest superblock size

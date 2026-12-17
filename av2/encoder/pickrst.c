@@ -190,6 +190,8 @@ typedef struct {
   // share that buffer.
   uint16_t **lfmt_dgd;
   uint16_t **lfmt_dgd_alloc;
+  uint8_t *lfmt_dgd_ready;  // per-worker flag: private plane populated
+  size_t lfmt_dgd_alloc_size;
   int lfmt_dgd_plane;
   // Filter input override used by per-worker scratch contexts (NULL => the
   // shared reconstructed frame).
@@ -2985,8 +2987,29 @@ static int lfmt_collect_units(RestSearchCtxt *rsc) {
   return rsc->lfmt_num_units;
 }
 
-// Creates per-worker copies of the current plane of the reconstructed frame.
-// Done once per plane and reused by all parallel filter passes.
+// Populates one worker's private copy of the reconstructed plane. Called by
+// the owning worker immediately before its first filter pass of this
+// generation, so the serial copy is removed from the dispatch path. Safe as a
+// serial fallback too because each index is populated at most once.
+static void lfmt_fill_dgd_copy(RestSearchCtxt *rsc, int idx) {
+  if (rsc->lfmt_dgd_ready[idx]) return;
+  const int margin = RESTORATION_BORDER_HORZ;
+  const int stride = rsc->dgd_stride;
+  const int width = rsc->plane_width;
+  const int height = rsc->plane_height;
+  const size_t row_bytes = (size_t)(width + 2 * margin) * sizeof(uint16_t);
+  uint16_t *dst = rsc->lfmt_dgd[idx];
+  assert(dst != NULL);
+  for (int y = -margin; y < height + margin; ++y) {
+    memcpy(dst + y * stride - margin, rsc->dgd_buffer + y * stride - margin,
+           row_bytes);
+  }
+  rsc->lfmt_dgd_ready[idx] = 1;
+}
+
+// Allocates per-worker copies of the current plane of the reconstructed frame.
+// The pixel copy itself is deferred to each worker's first use. Capacity is
+// kept across planes and reused whenever it is large enough.
 static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
   if (rsc->lfmt_dgd_plane == rsc->plane) return;
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
@@ -2997,21 +3020,22 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
   const int height = rsc->plane_height;
   const size_t alloc_size =
       (size_t)(height + 2 * margin) * stride * sizeof(uint16_t);
-  const size_t row_bytes = (size_t)(width + 2 * margin) * sizeof(uint16_t);
 
-  for (int i = 0; i < nthreads; ++i) {
-    avm_free(rsc->lfmt_dgd_alloc[i]);
-    rsc->lfmt_dgd_alloc[i] = NULL;
-    rsc->lfmt_dgd[i] = NULL;
-    uint16_t *alloc;
-    CHECK_MEM_ERROR(cm, alloc, avm_malloc(alloc_size));
-    rsc->lfmt_dgd_alloc[i] = alloc;
-    uint16_t *dst = alloc + margin * stride + margin;
-    for (int y = -margin; y < height + margin; ++y) {
-      memcpy(dst + y * stride - margin,
-             rsc->dgd_buffer + y * stride - margin, row_bytes);
+  if (alloc_size > rsc->lfmt_dgd_alloc_size) {
+    for (int i = 0; i < nthreads; ++i) {
+      avm_free(rsc->lfmt_dgd_alloc[i]);
+      rsc->lfmt_dgd_alloc[i] = NULL;
+      rsc->lfmt_dgd[i] = NULL;
+      uint16_t *alloc;
+      CHECK_MEM_ERROR(cm, alloc, avm_malloc(alloc_size));
+      rsc->lfmt_dgd_alloc[i] = alloc;
     }
-    rsc->lfmt_dgd[i] = dst;
+    rsc->lfmt_dgd_alloc_size = alloc_size;
+  }
+  for (int i = 0; i < nthreads; ++i) {
+    rsc->lfmt_dgd[i] =
+        rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
+    rsc->lfmt_dgd_ready[i] = 0;
   }
   rsc->lfmt_dgd_plane = rsc->plane;
 }
@@ -3439,6 +3463,9 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
   LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
   LfmtJob *job = wctx->job;
   const int idx = wctx->worker_idx;
+  // Populate this worker's private plane before its first use in this plane's
+  // cost passes.
+  lfmt_fill_dgd_copy(job->base, idx);
   RestSearchCtxt *scratch = &job->scratch[idx];
   *scratch = *job->base;
   scratch->rlbs = job->rlbs[idx];
@@ -4314,6 +4341,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_num_units = 0;
   rsc->lfmt_dgd = NULL;
   rsc->lfmt_dgd_alloc = NULL;
+  rsc->lfmt_dgd_ready = NULL;
+  rsc->lfmt_dgd_alloc_size = 0;
   rsc->lfmt_dgd_plane = -1;
   rsc->filter_src = NULL;
   rsc->filter_src_stride = 0;
@@ -4329,6 +4358,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_alloc,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_alloc)));
+    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_ready,
+                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_ready)));
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
@@ -4348,6 +4379,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_rlbs);
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
+    avm_free(rsc->lfmt_dgd_ready);
     avm_free(rsc->lfmt_scratch);
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }

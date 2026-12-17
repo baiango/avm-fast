@@ -42,7 +42,8 @@ static INLINE int is_interp_filter_good_match(
 static INLINE int save_interp_filter_search_stat(
     MB_MODE_INFO *const mbmi, int64_t rd, unsigned int pred_sse,
     INTERPOLATION_FILTER_STATS *interp_filter_stats,
-    int interp_filter_stats_idx) {
+    int interp_filter_stats_idx, uint8_t *ref_index_list,
+    uint8_t *ref_index_count) {
   if (interp_filter_stats_idx < MAX_INTERP_FILTER_STATS) {
     INTERPOLATION_FILTER_STATS stat = { mbmi->interp_fltr,
                                         { mbmi->mv[0], mbmi->mv[1] },
@@ -52,14 +53,20 @@ static INLINE int save_interp_filter_search_stat(
                                         rd,
                                         pred_sse };
     interp_filter_stats[interp_filter_stats_idx] = stat;
+    const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
+    assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
+    if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
+      ref_index_list[*ref_index_count] = (uint8_t)interp_filter_stats_idx;
+      ++(*ref_index_count);
+    }
     interp_filter_stats_idx++;
   }
   return interp_filter_stats_idx;
 }
 
 static INLINE int find_interp_filter_in_stats(
-    MB_MODE_INFO *const mbmi, INTERPOLATION_FILTER_STATS *interp_filter_stats,
-    int interp_filter_stats_idx, int skip_level) {
+    MB_MODE_INFO *const mbmi, const INTERPOLATION_FILTER_STATS *interp_filter_stats,
+    const uint8_t *ref_index_list, int ref_index_count, int skip_level) {
   // [skip_levels][single or comp]
   const int thr[2][2] = { { 0, 0 }, { 3, 7 } };
   const int is_comp = has_second_ref(mbmi);
@@ -69,7 +76,8 @@ static INLINE int find_interp_filter_in_stats(
   // search.
   int best = INT_MAX;
   int match = -1;
-  for (int j = 0; j < interp_filter_stats_idx; ++j) {
+  for (int k = 0; k < ref_index_count; ++k) {
+    const int j = ref_index_list[k];
     const INTERPOLATION_FILTER_STATS *st = &interp_filter_stats[j];
     const int mv_diff = is_interp_filter_good_match(st, mbmi, skip_level);
     // Exact match is found.
@@ -92,13 +100,19 @@ static INLINE int find_interp_filter_in_stats(
 int av2_find_interp_filter_match(
     MB_MODE_INFO *const mbmi, const AV2_COMP *const cpi,
     const InterpFilter assign_filter, const int need_search,
-    INTERPOLATION_FILTER_STATS *interp_filter_stats, MACROBLOCKD *xd,
-    int interp_filter_stats_idx) {
+    HandleInterModeArgs *args, MACROBLOCKD *xd) {
   int match_found_idx = -1;
-  if (cpi->sf.interp_sf.use_interp_filter && need_search)
-    match_found_idx = find_interp_filter_in_stats(
-        mbmi, interp_filter_stats, interp_filter_stats_idx,
-        cpi->sf.interp_sf.use_interp_filter);
+  if (cpi->sf.interp_sf.use_interp_filter && need_search) {
+    const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
+    assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
+    if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
+      match_found_idx = find_interp_filter_in_stats(
+          mbmi, args->interp_filter_stats,
+          args->interp_filter_stats_by_ref[ref_idx],
+          args->interp_filter_stats_ref_count[ref_idx],
+          cpi->sf.interp_sf.use_interp_filter);
+    }
+  }
 
   if (!need_search || match_found_idx == -1)
     set_default_interp_filters(mbmi, &cpi->common, xd, assign_filter);
@@ -413,9 +427,8 @@ int64_t av2_interpolation_filter_search(
   int match_found_idx = -1;
   const InterpFilter assign_filter = cm->features.interp_filter;
 
-  match_found_idx = av2_find_interp_filter_match(
-      mbmi, cpi, assign_filter, need_search, args->interp_filter_stats, xd,
-      args->interp_filter_stats_idx);
+  match_found_idx = av2_find_interp_filter_match(mbmi, cpi, assign_filter,
+                                                 need_search, args, xd);
 
   if (match_found_idx != -1) {
     *rd = args->interp_filter_stats[match_found_idx].rd;
@@ -553,9 +566,15 @@ int64_t av2_interpolation_filter_search(
   // save search results
   if (cpi->sf.interp_sf.use_interp_filter) {
     assert(match_found_idx == -1);
-    args->interp_filter_stats_idx = save_interp_filter_search_stat(
-        mbmi, *rd, x->pred_sse[ref_frame], args->interp_filter_stats,
-        args->interp_filter_stats_idx);
+    const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
+    assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
+    if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
+      args->interp_filter_stats_idx = save_interp_filter_search_stat(
+          mbmi, *rd, x->pred_sse[ref_frame], args->interp_filter_stats,
+          args->interp_filter_stats_idx,
+          args->interp_filter_stats_by_ref[ref_idx],
+          &args->interp_filter_stats_ref_count[ref_idx]);
+    }
   }
   return 0;
 }

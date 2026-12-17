@@ -205,6 +205,14 @@ typedef struct {
 
   /*! \brief Dry-pass caps, or NULL outside a dry pass. */
   const DryPassCfg *dry_pass_cfg;
+  /*!
+   * Insertion-ordered indices into interp_filter_stats, grouped by primary
+   * reference frame.
+   */
+  uint8_t interp_filter_stats_by_ref[SINGLE_REF_FRAMES]
+                                    [MAX_INTERP_FILTER_STATS];
+  /*! Number of valid entries in each interp_filter_stats_by_ref list. */
+  uint8_t interp_filter_stats_ref_count[SINGLE_REF_FRAMES];
 } HandleInterModeArgs;
 
 /*!\cond */
@@ -212,8 +220,7 @@ typedef struct {
 int av2_find_interp_filter_match(
     MB_MODE_INFO *const mbmi, const AV2_COMP *const cpi,
     const InterpFilter assign_filter, const int need_search,
-    INTERPOLATION_FILTER_STATS *interp_filter_stats, MACROBLOCKD *xd,
-    int interp_filter_stats_idx);
+    HandleInterModeArgs *args, MACROBLOCKD *xd);
 
 int64_t av2_interpolation_filter_search(
     MACROBLOCK *const x, const AV2_COMP *const cpi,

@@ -4664,9 +4664,8 @@ static int process_compound_inter_mode(
   const int need_search = av2_is_interp_needed(cm, xd);
   const InterpFilter assign_filter = cm->features.interp_filter;
   int is_luma_interp_done = 0;
-  av2_find_interp_filter_match(mbmi, cpi, assign_filter, need_search,
-                               args->interp_filter_stats, xd,
-                               args->interp_filter_stats_idx);
+  av2_find_interp_filter_match(mbmi, cpi, assign_filter, need_search, args,
+                               xd);
 
   int64_t best_rd_compound;
   int64_t rd_thresh;
@@ -9704,6 +9703,8 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     { { 0 } },
     0,
     apply_dry_pass_shortcuts ? &dry_pass_cfg : NULL,
+    { { 0 } },
+    { 0 },
   };
 
   // Indicates the appropriate number of simple translation winner modes for

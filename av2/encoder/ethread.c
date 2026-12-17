@@ -1333,18 +1333,18 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
                      cpi->oxcf.algo_cfg.cdf_update_mode);
   }
 
-  memset(thread_id_to_tile_id, -1,
-         sizeof(*thread_id_to_tile_id) * MAX_NUM_THREADS);
-
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
     for (int tile_col = 0; tile_col < tile_cols; tile_col++) {
       int tile_index = tile_row * tile_cols + tile_col;
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
+      const int num_sb_rows_in_tile =
+          av2_get_sb_rows_in_tile(cm, this_tile->tile_info);
 
-      // Initialize num_finished_cols to -1 for all rows and invalidate the
-      // row-local cached frontier.
-      for (int row = 0; row < max_sb_rows; row++) {
+      // Initialize num_finished_cols to -1 for the live rows of this tile and
+      // invalidate their cached frontier. Rows newly exposed if a tile grows
+      // are reset here on the frame where they become live.
+      for (int row = 0; row < num_sb_rows_in_tile; row++) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
@@ -1364,6 +1364,7 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
     create_enc_workers(cpi, mt_info->num_workers);
   }
   num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
+  memset(thread_id_to_tile_id, -1, sizeof(*thread_id_to_tile_id) * num_workers);
   assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
                         num_workers);
   prepare_enc_workers(cpi, enc_row_mt_worker_hook, num_workers);

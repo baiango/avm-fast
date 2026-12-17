@@ -171,6 +171,11 @@ typedef struct InterModeSearchState {
   int64_t modelled_rd[MB_MODE_COUNT][MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES];
   // The rd of simple translation in single inter modes
   int64_t simple_rd[MB_MODE_COUNT][MAX_REF_MV_SEARCH][SINGLE_REF_FRAMES];
+  // Lazily built reference-frame masks of already coded neighbours used by
+  // the TPL inter-mode prune. Valid for the lifetime of this per-pick state.
+  uint32_t ref_match_above_mask;
+  uint32_t ref_match_left_mask;
+  int ref_match_mask_valid;
   // Best fast/full RD per single-ref inter mode, use_amvd option, and
   // reference frame. Aggregated as the minimum across all motion modes,
   // ref_mv_idx, MV precisions, bawp, refinemv and jmvd tuples for a given
@@ -4145,65 +4150,66 @@ typedef struct motion_mode_best_st_candidate {
   int num_motion_mode_cand;
 } motion_mode_best_st_candidate;
 
-// Checks if the current reference frame matches with neighbouring block's
-// (top/left) reference frames
-static AVM_INLINE int ref_match_found_in_nb_blocks(MB_MODE_INFO *cur_mbmi,
-                                                   MB_MODE_INFO *nb_mbmi) {
-  MV_REFERENCE_FRAME nb_ref_frames[2] = { nb_mbmi->ref_frame[0],
-                                          nb_mbmi->ref_frame[1] };
-  MV_REFERENCE_FRAME cur_ref_frames[2] = { cur_mbmi->ref_frame[0],
-                                           cur_mbmi->ref_frame[1] };
-  const int is_cur_comp_pred = has_second_ref(cur_mbmi);
-  int match_found = 0;
-
-  if (cur_ref_frames[0] == nb_ref_frames[0] ||
-      cur_ref_frames[0] == nb_ref_frames[1] ||
-      (is_cur_comp_pred && (cur_ref_frames[1] == nb_ref_frames[0] ||
-                            cur_ref_frames[1] == nb_ref_frames[1])))
-    match_found = 1;
-  return match_found;
+// Adds both reference frames of an inter block to a reference-frame bitmask.
+static AVM_INLINE void add_ref_frames_to_mask(uint32_t *mask,
+                                              const MB_MODE_INFO *mbmi) {
+  for (int i = 0; i < 2; ++i) {
+    const MV_REFERENCE_FRAME ref = mbmi->ref_frame[i];
+    if (ref >= 0 && ref < 32) *mask |= (uint32_t)1 << ref;
+  }
 }
 
-static AVM_INLINE int find_ref_match_in_above_nbs(const int total_mi_cols,
-                                                  MACROBLOCKD *xd) {
-  if (!xd->up_available) return 0;
+// Builds the union of reference frames used by the already coded above
+// neighbours of the current block.
+static AVM_INLINE uint32_t collect_ref_mask_in_above_nbs(
+    const int total_mi_cols, MACROBLOCKD *xd) {
+  uint32_t mask = 0;
+  if (!xd->up_available) return mask;
   const int mi_col = xd->mi_col;
-  MB_MODE_INFO **cur_mbmi = xd->mi;
   // prev_row_mi points into the mi array, starting at the beginning of the
   // previous row.
   MB_MODE_INFO **prev_row_mi = xd->mi - mi_col - 1 * xd->mi_stride;
   const int end_col = AVMMIN(mi_col + xd->width, total_mi_cols);
-  uint8_t mi_step;
-  for (int above_mi_col = mi_col; above_mi_col < end_col;
-       above_mi_col += mi_step) {
+  for (int above_mi_col = mi_col; above_mi_col < end_col;) {
     MB_MODE_INFO **above_mi = prev_row_mi + above_mi_col;
-    mi_step = mi_size_wide[above_mi[0]->sb_type[PLANE_TYPE_Y]];
-    int match_found = 0;
+    const uint8_t mi_step =
+        mi_size_wide[above_mi[0]->sb_type[PLANE_TYPE_Y]];
     if (is_inter_block(*above_mi, xd->tree_type))
-      match_found = ref_match_found_in_nb_blocks(*cur_mbmi, *above_mi);
-    if (match_found) return 1;
+      add_ref_frames_to_mask(&mask, *above_mi);
+    above_mi_col += mi_step;
   }
-  return 0;
+  return mask;
 }
 
-static AVM_INLINE int find_ref_match_in_left_nbs(const int total_mi_rows,
-                                                 MACROBLOCKD *xd) {
-  if (!xd->left_available) return 0;
+// Builds the union of reference frames used by the already coded left
+// neighbours of the current block.
+static AVM_INLINE uint32_t collect_ref_mask_in_left_nbs(
+    const int total_mi_rows, MACROBLOCKD *xd) {
+  uint32_t mask = 0;
+  if (!xd->left_available) return mask;
   const int mi_row = xd->mi_row;
-  MB_MODE_INFO **cur_mbmi = xd->mi;
   // prev_col_mi points into the mi array, starting at the top of the
   // previous column
   MB_MODE_INFO **prev_col_mi = xd->mi - 1 - mi_row * xd->mi_stride;
   const int end_row = AVMMIN(mi_row + xd->height, total_mi_rows);
-  uint8_t mi_step;
-  for (int left_mi_row = mi_row; left_mi_row < end_row;
-       left_mi_row += mi_step) {
+  for (int left_mi_row = mi_row; left_mi_row < end_row;) {
     MB_MODE_INFO **left_mi = prev_col_mi + left_mi_row * xd->mi_stride;
-    mi_step = mi_size_high[left_mi[0]->sb_type[PLANE_TYPE_Y]];
-    int match_found = 0;
+    const uint8_t mi_step =
+        mi_size_high[left_mi[0]->sb_type[PLANE_TYPE_Y]];
     if (is_inter_block(*left_mi, xd->tree_type))
-      match_found = ref_match_found_in_nb_blocks(*cur_mbmi, *left_mi);
-    if (match_found) return 1;
+      add_ref_frames_to_mask(&mask, *left_mi);
+    left_mi_row += mi_step;
+  }
+  return mask;
+}
+
+static AVM_INLINE int ref_match_found_in_mask(const uint32_t mask,
+                                              const MB_MODE_INFO *cur_mbmi) {
+  const MV_REFERENCE_FRAME ref0 = cur_mbmi->ref_frame[0];
+  if (ref0 >= 0 && ref0 < 32 && (mask & ((uint32_t)1 << ref0))) return 1;
+  if (has_second_ref(cur_mbmi)) {
+    const MV_REFERENCE_FRAME ref1 = cur_mbmi->ref_frame[1];
+    if (ref1 >= 0 && ref1 < 32 && (mask & ((uint32_t)1 << ref1))) return 1;
   }
   return 0;
 }
@@ -5980,7 +5986,8 @@ static int64_t handle_inter_mode(
     InterModesInfo *inter_modes_info, motion_mode_candidate *motion_mode_cand,
     int64_t *skip_rd, PREDICTION_MODE best_ref_mode,
     int64_t top_motion_mode_model_rd[],
-    PruneInfoFromTpl *inter_cost_info_from_tpl, int is_best_mode_warp) {
+    PruneInfoFromTpl *inter_cost_info_from_tpl, int is_best_mode_warp,
+    InterModeSearchState *inter_mode_search_state) {
   const AV2_COMMON *cm = &cpi->common;
   const int num_planes = av2_num_planes(cm);
   MACROBLOCKD *xd = &x->e_mbd;
@@ -6073,10 +6080,17 @@ static int64_t handle_inter_mode(
   int ref_match_found_in_above_nb = 0;
   int ref_match_found_in_left_nb = 0;
   if (prune_modes_based_on_tpl) {
-    ref_match_found_in_above_nb =
-        find_ref_match_in_above_nbs(cm->mi_params.mi_cols, xd);
-    ref_match_found_in_left_nb =
-        find_ref_match_in_left_nbs(cm->mi_params.mi_rows, xd);
+    if (!inter_mode_search_state->ref_match_mask_valid) {
+      inter_mode_search_state->ref_match_above_mask =
+          collect_ref_mask_in_above_nbs(cm->mi_params.mi_cols, xd);
+      inter_mode_search_state->ref_match_left_mask =
+          collect_ref_mask_in_left_nbs(cm->mi_params.mi_rows, xd);
+      inter_mode_search_state->ref_match_mask_valid = 1;
+    }
+    ref_match_found_in_above_nb = ref_match_found_in_mask(
+        inter_mode_search_state->ref_match_above_mask, mbmi);
+    ref_match_found_in_left_nb = ref_match_found_in_mask(
+        inter_mode_search_state->ref_match_left_mask, mbmi);
   }
 
   assert(IMPLIES(this_mode == WARPMV, ref_set[0] == 1));
@@ -7995,6 +8009,7 @@ static AVM_INLINE void init_inter_mode_search_state(
   }
   av2_zero(search_state->single_state_cnt);
   av2_zero(search_state->single_state_modelled_cnt);
+  search_state->ref_match_mask_valid = 0;
 }
 
 static bool mask_says_skip(const mode_skip_mask_t *mode_skip_mask,
@@ -10030,7 +10045,7 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
           ref_best_rd, tmp_buf, &x->comp_rd_buffer, &best_est_rd, do_tx_search,
           inter_modes_info, &motion_mode_cand, skip_rd,
           search_state.best_mbmode.mode, pool, &inter_cost_info_from_tpl,
-          is_best_mode_warp);
+          is_best_mode_warp, &search_state);
 
       // Collect_single_states uses simple_rd/modelled_rd populated by
       // handle_inter_mode even when this_rd == INT64_MAX, so call before

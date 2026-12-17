@@ -78,7 +78,11 @@ void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
   dst_ctx->rd_mode_is_ready = src_ctx->rd_mode_is_ready;
   const int num_pix = src_ctx->num_4x4_blk * 16;
   if (num_pix <= MAX_PALETTE_SQUARE) {
+    const PALETTE_MODE_INFO *const pmi = &src_ctx->mic.palette_mode_info;
     for (int i = 0; i < 2; ++i) {
+      // The index maps are only consumed when palette mode is signalled for
+      // the plane; skip up to two block-sized copies for ordinary modes.
+      if (pmi->palette_size[i] == 0) continue;
       const int num_blk =
           (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
       const int color_map_size = num_blk * 16;

@@ -17,34 +17,53 @@ static INLINE uint64x2_t sse_widen_add_u32(uint64x2_t acc, uint32x4_t v) {
   return vaddq_u64(acc, vaddl_u32(vget_low_u32(v), vget_high_u32(v)));
 }
 
-/* Fixed-width row chunk: accumulate up to 32 vectors (256 pixels) in 32-bit
- * lanes, then widen once into the 64-bit accumulator.  Lo/hi each receive one
- * product per lane per 8-pixel vector, which stays under 12-bit limits for 32
- * vectors (32 * 4095^2 < 2^32). */
-#define HIGHBD_SSE_FIXED(W)                                                  \
-  do {                                                                       \
-    const int vpr = (W) / 8;                                                 \
-    const int rchunk = 32 / vpr;                                             \
-    int y = 0;                                                               \
-    while (y < height) {                                                     \
-      const int r = (height - y) < rchunk ? (height - y) : rchunk;           \
-      lo = vdupq_n_u32(0);                                                   \
-      hi = lo;                                                               \
-      for (int ri = 0; ri < r; ++ri) {                                       \
-        const uint16_t *pa = a + (size_t)(y + ri) * a_stride;                \
-        const uint16_t *pb = b + (size_t)(y + ri) * b_stride;                \
-        for (int x = 0; x < (W); x += 8) {                                   \
-          const uint16x8_t d = vabdq_u16(vld1q_u16(pa + x), vld1q_u16(pb + x)); \
-          const uint16x4_t dl = vget_low_u16(d);                             \
-          const uint16x4_t dh = vget_high_u16(d);                            \
-          lo = vmlal_u16(lo, dl, dl);                                        \
-          hi = vmlal_u16(hi, dh, dh);                                        \
-        }                                                                    \
-      }                                                                      \
-      acc = sse_widen_add_u32(acc, lo);                                      \
-      acc = sse_widen_add_u32(acc, hi);                                      \
-      y += r;                                                                \
-    }                                                                        \
+/* Fixed-width row chunk using four independent 32-bit accumulator pairs.  Each
+ * lane of each pair receives at most 128 products (128 * 4095^2 < 2^32) before
+ * widening into the 64-bit accumulator.  Multiple pairs keep enough
+ * independent multiply-add chains to cover latency while reducing widening
+ * frequency. */
+#define HIGHBD_SSE_FIXED4(W)                                                   \
+  do {                                                                         \
+    const int ppr = (W) / 32;                                                  \
+    const int rchunk = 128 / ppr;                                              \
+    int y = 0;                                                                 \
+    while (y < height) {                                                       \
+      const int r = (height - y) < rchunk ? (height - y) : rchunk;             \
+      uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;                              \
+      uint32x4_t lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0;                   \
+      uint32x4_t lo3 = lo0, hi3 = lo0;                                         \
+      for (int ri = 0; ri < r; ++ri) {                                         \
+        const uint16_t *pa = a + (size_t)(y + ri) * a_stride;                  \
+        const uint16_t *pb = b + (size_t)(y + ri) * b_stride;                  \
+        for (int x = 0; x < (W); x += 32) {                                    \
+          const uint16x8_t d0 =                                                \
+              vabdq_u16(vld1q_u16(pa + x), vld1q_u16(pb + x));                 \
+          const uint16x8_t d1 =                                                \
+              vabdq_u16(vld1q_u16(pa + x + 8), vld1q_u16(pb + x + 8));         \
+          const uint16x8_t d2 =                                                \
+              vabdq_u16(vld1q_u16(pa + x + 16), vld1q_u16(pb + x + 16));       \
+          const uint16x8_t d3 =                                                \
+              vabdq_u16(vld1q_u16(pa + x + 24), vld1q_u16(pb + x + 24));       \
+          lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));            \
+          hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));          \
+          lo1 = vmlal_u16(lo1, vget_low_u16(d1), vget_low_u16(d1));            \
+          hi1 = vmlal_u16(hi1, vget_high_u16(d1), vget_high_u16(d1));          \
+          lo2 = vmlal_u16(lo2, vget_low_u16(d2), vget_low_u16(d2));            \
+          hi2 = vmlal_u16(hi2, vget_high_u16(d2), vget_high_u16(d2));          \
+          lo3 = vmlal_u16(lo3, vget_low_u16(d3), vget_low_u16(d3));            \
+          hi3 = vmlal_u16(hi3, vget_high_u16(d3), vget_high_u16(d3));          \
+        }                                                                      \
+      }                                                                        \
+      acc = sse_widen_add_u32(acc, lo0);                                       \
+      acc = sse_widen_add_u32(acc, hi0);                                       \
+      acc = sse_widen_add_u32(acc, lo1);                                       \
+      acc = sse_widen_add_u32(acc, hi1);                                       \
+      acc = sse_widen_add_u32(acc, lo2);                                       \
+      acc = sse_widen_add_u32(acc, hi2);                                       \
+      acc = sse_widen_add_u32(acc, lo3);                                       \
+      acc = sse_widen_add_u32(acc, hi3);                                       \
+      y += r;                                                                  \
+    }                                                                          \
   } while (0)
 
 static INLINE uint32_t highbd_sse_W8x1_neon(uint16x8_t q2, uint16x8_t q3) {
@@ -97,22 +116,122 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
       scalar_sse += (uint64_t)sse;
       break;
     }
-    case 8:
-      HIGHBD_SSE_FIXED(8);
+    case 8: {
+      int y = 0;
+      while (y < height) {
+        const int r = (height - y) < 256 ? (height - y) : 256;
+        uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
+        uint32x4_t lo1 = lo0, hi1 = lo0;
+        int ri = 0;
+        for (; ri + 2 <= r; ri += 2) {
+          const uint16_t *pa0 = a + (size_t)(y + ri) * a_stride;
+          const uint16_t *pb0 = b + (size_t)(y + ri) * b_stride;
+          const uint16x8_t d0 =
+              vabdq_u16(vld1q_u16(pa0), vld1q_u16(pb0));
+          const uint16_t *pa1 = pa0 + a_stride;
+          const uint16_t *pb1 = pb0 + b_stride;
+          const uint16x8_t d1 =
+              vabdq_u16(vld1q_u16(pa1), vld1q_u16(pb1));
+          lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));
+          hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));
+          lo1 = vmlal_u16(lo1, vget_low_u16(d1), vget_low_u16(d1));
+          hi1 = vmlal_u16(hi1, vget_high_u16(d1), vget_high_u16(d1));
+        }
+        if (ri < r) {
+          const uint16_t *pa0 = a + (size_t)(y + ri) * a_stride;
+          const uint16_t *pb0 = b + (size_t)(y + ri) * b_stride;
+          const uint16x8_t d0 =
+              vabdq_u16(vld1q_u16(pa0), vld1q_u16(pb0));
+          lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));
+          hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));
+        }
+        acc = sse_widen_add_u32(acc, lo0);
+        acc = sse_widen_add_u32(acc, hi0);
+        acc = sse_widen_add_u32(acc, lo1);
+        acc = sse_widen_add_u32(acc, hi1);
+        y += r;
+      }
       break;
-    case 16:
-      HIGHBD_SSE_FIXED(16);
+    }
+    case 16: {
+      int y = 0;
+      while (y < height) {
+        const int r = (height - y) < 128 ? (height - y) : 128;
+        uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
+        uint32x4_t lo1 = lo0, hi1 = lo0;
+        for (int ri = 0; ri < r; ++ri) {
+          const uint16_t *pa = a + (size_t)(y + ri) * a_stride;
+          const uint16_t *pb = b + (size_t)(y + ri) * b_stride;
+          const uint16x8_t d0 =
+              vabdq_u16(vld1q_u16(pa), vld1q_u16(pb));
+          const uint16x8_t d1 =
+              vabdq_u16(vld1q_u16(pa + 8), vld1q_u16(pb + 8));
+          lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));
+          hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));
+          lo1 = vmlal_u16(lo1, vget_low_u16(d1), vget_low_u16(d1));
+          hi1 = vmlal_u16(hi1, vget_high_u16(d1), vget_high_u16(d1));
+        }
+        acc = sse_widen_add_u32(acc, lo0);
+        acc = sse_widen_add_u32(acc, hi0);
+        acc = sse_widen_add_u32(acc, lo1);
+        acc = sse_widen_add_u32(acc, hi1);
+        y += r;
+      }
       break;
+    }
     case 32:
-      HIGHBD_SSE_FIXED(32);
+      HIGHBD_SSE_FIXED4(32);
       break;
     case 64:
-      HIGHBD_SSE_FIXED(64);
+      HIGHBD_SSE_FIXED4(64);
       break;
     case 128:
-      HIGHBD_SSE_FIXED(128);
+      HIGHBD_SSE_FIXED4(128);
       break;
     default: {
+      if ((width & 31) == 0 && width <= 4096) {
+        const int chunks = width >> 5;
+        const int rchunk = 128 / chunks;
+        int y = 0;
+        while (y < height) {
+          const int r = (height - y) < rchunk ? (height - y) : rchunk;
+          uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
+          uint32x4_t lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0;
+          uint32x4_t lo3 = lo0, hi3 = lo0;
+          for (int ri = 0; ri < r; ++ri) {
+            const uint16_t *pa = a + (size_t)(y + ri) * a_stride;
+            const uint16_t *pb = b + (size_t)(y + ri) * b_stride;
+            for (int x = 0; x < width; x += 32) {
+              const uint16x8_t d0 =
+                  vabdq_u16(vld1q_u16(pa + x), vld1q_u16(pb + x));
+              const uint16x8_t d1 =
+                  vabdq_u16(vld1q_u16(pa + x + 8), vld1q_u16(pb + x + 8));
+              const uint16x8_t d2 =
+                  vabdq_u16(vld1q_u16(pa + x + 16), vld1q_u16(pb + x + 16));
+              const uint16x8_t d3 =
+                  vabdq_u16(vld1q_u16(pa + x + 24), vld1q_u16(pb + x + 24));
+              lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));
+              hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));
+              lo1 = vmlal_u16(lo1, vget_low_u16(d1), vget_low_u16(d1));
+              hi1 = vmlal_u16(hi1, vget_high_u16(d1), vget_high_u16(d1));
+              lo2 = vmlal_u16(lo2, vget_low_u16(d2), vget_low_u16(d2));
+              hi2 = vmlal_u16(hi2, vget_high_u16(d2), vget_high_u16(d2));
+              lo3 = vmlal_u16(lo3, vget_low_u16(d3), vget_low_u16(d3));
+              hi3 = vmlal_u16(hi3, vget_high_u16(d3), vget_high_u16(d3));
+            }
+          }
+          acc = sse_widen_add_u32(acc, lo0);
+          acc = sse_widen_add_u32(acc, hi0);
+          acc = sse_widen_add_u32(acc, lo1);
+          acc = sse_widen_add_u32(acc, hi1);
+          acc = sse_widen_add_u32(acc, lo2);
+          acc = sse_widen_add_u32(acc, hi2);
+          acc = sse_widen_add_u32(acc, lo3);
+          acc = sse_widen_add_u32(acc, hi3);
+          y += r;
+        }
+        break;
+      }
       const uint16_t *pa = a;
       const uint16_t *pb = b;
       int pending = 0;

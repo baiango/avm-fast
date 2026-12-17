@@ -417,59 +417,12 @@ void av2_build_vq_amvd_nmv_cost_table(MvCosts *mv_costs,
 void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                                  MvSubpelPrecision precision,
                                  IntraBCMvCosts *dv_costs, int is_ibc) {
-  int joint_shell_set_cost[2];
-  int joint_shell_class_cost_0[FIRST_SHELL_CLASS];
-  int joint_shell_class_cost_1[SECOND_SHELL_CLASS];
-
-  int joint_shell_last_two_classes_cost[2];
-
-  int shell_offset_low_class_cost[2][2];
-
-  int shell_offset_class2_cost[2];
-
-  int shell_offset_other_class_cost[NUM_CTX_CLASS_OFFSETS][SHELL_INT_OFFSET_BIT]
-                                   [2];
-
   assert(IMPLIES(is_ibc, dv_costs != NULL));
 
   int *shell_cost = is_ibc ? dv_costs->dv_joint_shell_cost[precision]
                            : mv_costs->nmv_joint_shell_cost[precision];
 
   int start_lsb = (MV_PRECISION_ONE_EIGHTH_PEL - precision);
-
-  // Symbols related to shell index
-  av2_cost_tokens_from_cdf(joint_shell_set_cost, ctx->joint_shell_set_cdf, 2,
-                           NULL);
-  av2_cost_tokens_from_cdf(joint_shell_class_cost_0,
-                           ctx->joint_shell_class_cdf_0[precision],
-                           FIRST_SHELL_CLASS, NULL);
-  av2_cost_tokens_from_cdf(joint_shell_class_cost_1,
-                           ctx->joint_shell_class_cdf_1[precision],
-                           SECOND_SHELL_CLASS, NULL);
-
-  if (precision == MV_PRECISION_ONE_EIGHTH_PEL) {
-    av2_cost_tokens_from_cdf(joint_shell_last_two_classes_cost,
-                             ctx->joint_shell_last_two_classes_cdf, 2, NULL);
-  }
-
-  for (int i = 0; i < 2; i++) {
-    av2_cost_tokens_from_cdf(shell_offset_low_class_cost[i],
-                             ctx->shell_offset_low_class_cdf[i], 2, NULL);
-  }
-  av2_cost_tokens_from_cdf(shell_offset_class2_cost,
-                           ctx->shell_offset_class2_cdf, 2, NULL);
-  for (int j = 0; j < NUM_CTX_CLASS_OFFSETS; j++) {
-    for (int i = 0; i < SHELL_INT_OFFSET_BIT; i++) {
-      av2_cost_tokens_from_cdf(shell_offset_other_class_cost[j][i],
-                               ctx->shell_offset_other_class_cdf[j][i], 2,
-                               NULL);
-    }
-  }
-  int col_mv_greater_flags_cost[NUM_CTX_COL_MV_GTX][2];
-  for (int i = 0; i < NUM_CTX_COL_MV_GTX; i++) {
-    av2_cost_tokens_from_cdf(col_mv_greater_flags_cost[i],
-                             ctx->col_mv_greater_flags_cdf[i], 2, NULL);
-  }
 
   for (int i = 0; i < NUM_CTX_COL_MV_INDEX; i++) {
     av2_cost_tokens_from_cdf(is_ibc
@@ -502,6 +455,49 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
       is_ibc ? &dv_costs->shell_cost_valid[precision]
              : &mv_costs->shell_cost_valid[precision];
   if (*shell_cost_valid && !memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
+
+  // Local CDF conversions are only needed when the cached table is invalid.
+  int joint_shell_set_cost[2];
+  int joint_shell_class_cost_0[FIRST_SHELL_CLASS];
+  int joint_shell_class_cost_1[SECOND_SHELL_CLASS];
+  int joint_shell_last_two_classes_cost[2];
+  int shell_offset_low_class_cost[2][2];
+  int shell_offset_class2_cost[2];
+  int shell_offset_other_class_cost[NUM_CTX_CLASS_OFFSETS][SHELL_INT_OFFSET_BIT]
+                                   [2];
+  int col_mv_greater_flags_cost[NUM_CTX_COL_MV_GTX][2];
+
+  av2_cost_tokens_from_cdf(joint_shell_set_cost, ctx->joint_shell_set_cdf, 2,
+                           NULL);
+  av2_cost_tokens_from_cdf(joint_shell_class_cost_0,
+                           ctx->joint_shell_class_cdf_0[precision],
+                           FIRST_SHELL_CLASS, NULL);
+  av2_cost_tokens_from_cdf(joint_shell_class_cost_1,
+                           ctx->joint_shell_class_cdf_1[precision],
+                           SECOND_SHELL_CLASS, NULL);
+
+  if (precision == MV_PRECISION_ONE_EIGHTH_PEL) {
+    av2_cost_tokens_from_cdf(joint_shell_last_two_classes_cost,
+                             ctx->joint_shell_last_two_classes_cdf, 2, NULL);
+  }
+
+  for (int i = 0; i < 2; i++) {
+    av2_cost_tokens_from_cdf(shell_offset_low_class_cost[i],
+                             ctx->shell_offset_low_class_cdf[i], 2, NULL);
+  }
+  av2_cost_tokens_from_cdf(shell_offset_class2_cost,
+                           ctx->shell_offset_class2_cdf, 2, NULL);
+  for (int j = 0; j < NUM_CTX_CLASS_OFFSETS; j++) {
+    for (int i = 0; i < SHELL_INT_OFFSET_BIT; i++) {
+      av2_cost_tokens_from_cdf(shell_offset_other_class_cost[j][i],
+                               ctx->shell_offset_other_class_cdf[j][i], 2,
+                               NULL);
+    }
+  }
+  for (int i = 0; i < NUM_CTX_COL_MV_GTX; i++) {
+    av2_cost_tokens_from_cdf(col_mv_greater_flags_cost[i],
+                             ctx->col_mv_greater_flags_cdf[i], 2, NULL);
+  }
 
   // Build the two-component sign price grid for this cost view.
   int *sign_cost_grid = is_ibc ? dv_costs->dv_sign_cost_grid[precision]

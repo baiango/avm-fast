@@ -927,12 +927,13 @@ static INLINE void tf_row_window_sums(const uint32_t *src, const int width,
  * Nothing returned, But the contents of `accum`, `pred` and 'count'
  * will be modified.
  */
-void av2_highbd_apply_temporal_filter_c(
+static void tf_apply_temporal_filter_c_impl(
     const YV12_BUFFER_CONFIG *frame_to_filter, const MACROBLOCKD *mbd,
     const BLOCK_SIZE block_size, const int mb_row, const int mb_col,
     const int num_planes, const double *noise_levels, const MV *subblock_mvs,
     const int *subblock_mses, const int q_factor, const int filter_strength,
-    const uint16_t *pred, uint32_t *accum, uint16_t *count) {
+    uint32_t *square_diff, const uint16_t *pred, uint32_t *accum,
+    uint16_t *count) {
   // Block information.
   const int mb_height = block_size_high[block_size];
   const int mb_width = block_size_wide[block_size];
@@ -941,12 +942,6 @@ void av2_highbd_apply_temporal_filter_c(
   const int frame_height = frame_to_filter->y_crop_height;
   const int frame_width = frame_to_filter->y_crop_width;
   const int min_frame_size = AVMMIN(frame_height, frame_width);
-
-  // Allocate memory for pixel-wise squared differences for all planes. They,
-  // regardless of the subsampling, are assigned with memory of size `mb_pels`.
-  uint32_t *square_diff =
-      avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
-  memset(square_diff, 0, num_planes * mb_pels * sizeof(square_diff[0]));
 
   int plane_offset = 0;
   for (int plane = 0; plane < num_planes; ++plane) {
@@ -1136,7 +1131,23 @@ void av2_highbd_apply_temporal_filter_c(
     }
     plane_offset += mb_pels;
   }
+}
 
+void av2_highbd_apply_temporal_filter_c(
+    const YV12_BUFFER_CONFIG *frame_to_filter, const MACROBLOCKD *mbd,
+    const BLOCK_SIZE block_size, const int mb_row, const int mb_col,
+    const int num_planes, const double *noise_levels, const MV *subblock_mvs,
+    const int *subblock_mses, const int q_factor, const int filter_strength,
+    const uint16_t *pred, uint32_t *accum, uint16_t *count) {
+  const int mb_height = block_size_high[block_size];
+  const int mb_width = block_size_wide[block_size];
+  const int mb_pels = mb_height * mb_width;
+  uint32_t *square_diff =
+      avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
+  tf_apply_temporal_filter_c_impl(
+      frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+      noise_levels, subblock_mvs, subblock_mses, q_factor, filter_strength,
+      square_diff, pred, accum, count);
   avm_free(square_diff);
 }
 
@@ -1272,6 +1283,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   // Determine whether the video is with `YUV 4:2:2` format, since the avx2/sse2
   // function only supports square block size. We will use C function instead
   // for videos with `YUV 4:2:2` format.
+#if !defined(__ARM_NEON)
   int is_yuv422_format = 0;
   for (int plane = 1; plane < num_planes; ++plane) {
     if (mbd->plane[plane].subsampling_x != mbd->plane[plane].subsampling_y) {
@@ -1279,6 +1291,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       break;
     }
   }
+#endif
 
   // Setup.
   mbd->block_ref_scale_factors[0] = scale;
@@ -1293,6 +1306,10 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   uint32_t *accum = avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
   uint16_t *count = avm_memalign(16, num_planes * mb_pels * sizeof(uint16_t));
   memset(pred, 0, num_planes * mb_pels * sizeof(pred[0]));
+#if defined(__ARM_NEON)
+  uint32_t *square_diff =
+      avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
+#endif
 
   // Do filtering.
   FRAME_DIFF diff = { 0, 0 };
@@ -1344,6 +1361,12 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
           // only supports 32x32 block size, 5x5 filtering window, 8-bit
           // encoding, and the case when the video is not with `YUV 4:2:2`
           // format.
+#if defined(__ARM_NEON)
+          tf_apply_temporal_filter_c_impl(
+              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+              noise_levels, subblock_mvs, subblock_mses, q_factor,
+              filter_strength, square_diff, pred, accum, count);
+#else
           if (!is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
               TF_WINDOW_LENGTH == 5) {
             av2_highbd_apply_temporal_filter(
@@ -1356,6 +1379,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
                 noise_levels, subblock_mvs, subblock_mses, q_factor,
                 filter_strength, pred, accum, count);
           }
+#endif
         }
       }
       tf_normalize_filtered_frame(mbd, block_size, mb_row, mb_col, num_planes,
@@ -1391,6 +1415,9 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   avm_free(pred);
   avm_free(accum);
   avm_free(count);
+#if defined(__ARM_NEON)
+  avm_free(square_diff);
+#endif
 
   return diff;
 }

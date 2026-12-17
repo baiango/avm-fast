@@ -3655,30 +3655,36 @@ static AVM_INLINE void prune_rect_with_none_rd(
     PartitionSearchState *part_search_state, BLOCK_SIZE bsize, int q_index,
     int bit_depth, int rdmult, int64_t part_none_rd,
     const int *is_not_edge_block) {
+  bool eligible[NUM_RECT_PARTS];
+  bool any_eligible = false;
   for (RECT_PART_TYPE rect = 0; rect < NUM_RECT_PARTS; ++rect) {
-    // Disable pruning on the boundary
-    if (!is_not_edge_block[rect]) continue;
-
     const PARTITION_TYPE partition_type = rect_partition_type[rect];
-    if (part_search_state->prune_partition[partition_type]) continue;
+    eligible[rect] =
+        is_not_edge_block[rect] &&
+        !part_search_state->prune_partition[partition_type];
+    any_eligible |= eligible[rect];
+  }
+  if (!any_eligible) return;
 
-    float discount_factor = 1.1f;
-    const int q_thresh = 180 + MAXQ_OFFSET * (bit_depth - AVM_BITS_8);
-    if (q_index < q_thresh) {
-      discount_factor -= 0.025f;
-    }
-    if (AVMMAX(block_size_wide[bsize], block_size_high[bsize]) < 16) {
-      discount_factor -= 0.02f;
-    }
+  const int q_thresh = 180 + MAXQ_OFFSET * (bit_depth - AVM_BITS_8);
+  float discount_factor = 1.1f;
+  if (q_index < q_thresh) {
+    discount_factor -= 0.025f;
+  }
+  if (AVMMAX(block_size_wide[bsize], block_size_high[bsize]) < 16) {
+    discount_factor -= 0.02f;
+  }
+  const int64_t discounted_none = (int64_t)(part_none_rd / discount_factor);
+  for (RECT_PART_TYPE rect = 0; rect < NUM_RECT_PARTS; ++rect) {
+    if (!eligible[rect]) continue;
+    const PARTITION_TYPE partition_type = rect_partition_type[rect];
     const int part_rate = part_search_state->partition_cost[partition_type];
-    const int64_t est_rd = (int64_t)(part_none_rd / discount_factor) +
-                           RDCOST(rdmult, part_rate, 0);
+    const int64_t est_rd = discounted_none + RDCOST(rdmult, part_rate, 0);
     if (est_rd > part_none_rd) {
       part_search_state->prune_partition[partition_type] = true;
     }
   }
 }
-
 // Runs the partition MLP on eligible blocks (both dims >= 32px) and prunes the
 // less-likely rectangular direction when it confidently predicts NONE. Skipped
 // during the retry pass to avoid an infinite loop if pruning is enabled.

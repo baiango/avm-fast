@@ -2951,18 +2951,17 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
   for (int i = 0; i < count; i++, avm_iterator_increment(&iterator)) {
     block_hash ref_block_hash = *(block_hash *)(avm_iterator_get(&iterator));
     if (hash_value2 == ref_block_hash.hash_value2) {
-      // Make sure the prediction is from valid area.
-      const MV dv = { GET_MV_SUBPEL(ref_block_hash.y - y_pos),
-                      GET_MV_SUBPEL(ref_block_hash.x - x_pos) };
-      if (!av2_is_dv_valid(dv, &cpi->common, xd, mi_row, mi_col, bsize,
-                           cpi->common.mib_size_log2))
-        continue;
-
       FULLPEL_MV hash_mv;
       hash_mv.col = ref_block_hash.x - x_pos;
       hash_mv.row = ref_block_hash.y - y_pos;
       if (!av2_is_fullmv_in_range(mv_limits, hash_mv,
                                   ms_params->mv_cost_params.pb_mv_precision))
+        continue;
+      // Make sure the prediction is from valid area.
+      const MV dv = { GET_MV_SUBPEL(ref_block_hash.y - y_pos),
+                      GET_MV_SUBPEL(ref_block_hash.x - x_pos) };
+      if (!av2_is_dv_valid(dv, &cpi->common, xd, mi_row, mi_col, bsize,
+                           cpi->common.mib_size_log2))
         continue;
       int refCost = get_mvpred_var_cost(ms_params, &hash_mv);
       int cur_intrabc_mode = 0;

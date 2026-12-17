@@ -760,8 +760,6 @@ static void tf_build_predictor(const YV12_BUFFER_CONFIG *ref_frame,
     const int plane_w = mb_width >> subsampling_x;   // Plane width.
     const int plane_y = mb_y >> subsampling_y;       // Y-coord (Top-left).
     const int plane_x = mb_x >> subsampling_x;       // X-coord (Top-left).
-    const int h32 = plane_h >> 1;                    // 32x32 sub-block height.
-    const int w32 = plane_w >> 1;                    // 32x32 sub-block width.
     const int h16 = plane_h >> 2;                    // 16x16 sub-block height.
     const int w16 = plane_w >> 2;                    // 16x16 sub-block width.
 
@@ -775,31 +773,75 @@ static void tf_build_predictor(const YV12_BUFFER_CONFIG *ref_frame,
                                     ref_frame->crop_heights[is_y_plane ? 0 : 1],
                                     ref_frame->strides[is_y_plane ? 0 : 1] };
 
-    const int sub_y[4] = { 0, 0, h32, h32 };
-    const int sub_x[4] = { 0, w32, 0, w32 };
-    // Handle each 16x16 subblock.
+    // Collect the four by four grid of subblock motion vectors. Subblocks
+    // are searched quadrant by quadrant; remap them into raster order so
+    // contiguous subblocks with equal motion can share one predictor call.
+    MV mv_grid[4][4];
     for (int idx = 0; idx < 4; ++idx) {
-      int subblock_idx = idx * 4;
-      for (int i = 0; i < h32; i += h16) {
-        for (int j = 0; j < w32; j += w16) {
-          // Choose proper motion vector.
-          const MV mv = subblock_mvs[subblock_idx++];
-          assert(mv.row >= INT16_MIN && mv.row <= INT16_MAX &&
-                 mv.col >= INT16_MIN && mv.col <= INT16_MAX);
-
-          const int y = plane_y + sub_y[idx] + i;
-          const int x = plane_x + sub_x[idx] + j;
-
-          // Build predictior for each sub-block on current plane.
-          InterPredParams inter_pred_params;
-          av2_init_inter_params(&inter_pred_params, w16, h16, y, x,
-                                subsampling_x, subsampling_y, bit_depth,
-                                is_intrabc, scale, &ref_buf, interp_filters);
-          inter_pred_params.conv_params = get_conv_params(0, plane, bit_depth);
-          av2_enc_build_one_inter_predictor(
-              &pred[plane_offset + (sub_y[idx] + i) * plane_w + sub_x[idx] + j],
-              plane_w, &mv, &inter_pred_params);
+      for (int ri = 0; ri < 2; ++ri) {
+        for (int cj = 0; cj < 2; ++cj) {
+          mv_grid[(idx >> 1) * 2 + ri][(idx & 1) * 2 + cj] =
+              subblock_mvs[idx * 4 + ri * 2 + cj];
         }
+      }
+    }
+
+    int used[4][4] = { { 0 } };
+    const InterpFilterParams *const base_fx =
+        av2_get_interp_filter_params_with_block_size(interp_filters, w16);
+    const InterpFilterParams *const base_fy =
+        av2_get_interp_filter_params_with_block_size(interp_filters, h16);
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        if (used[r][c]) continue;
+        const MV mv = mv_grid[r][c];
+        assert(mv.row >= INT16_MIN && mv.row <= INT16_MAX &&
+               mv.col >= INT16_MIN && mv.col <= INT16_MAX);
+        int wcells = 1;
+        while (c + wcells < 4 && !used[r][c + wcells] &&
+               mv_grid[r][c + wcells].row == mv.row &&
+               mv_grid[r][c + wcells].col == mv.col) {
+          ++wcells;
+        }
+        int hcells = 1;
+        while (r + hcells < 4) {
+          int match = 1;
+          for (int cc = c; cc < c + wcells; ++cc) {
+            if (used[r + hcells][cc] ||
+                mv_grid[r + hcells][cc].row != mv.row ||
+                mv_grid[r + hcells][cc].col != mv.col) {
+              match = 0;
+              break;
+            }
+          }
+          if (!match) break;
+          ++hcells;
+        }
+        if (av2_get_interp_filter_params_with_block_size(interp_filters,
+                                                         w16 * wcells) !=
+                base_fx ||
+            av2_get_interp_filter_params_with_block_size(interp_filters,
+                                                         h16 * hcells) !=
+                base_fy) {
+          wcells = 1;
+          hcells = 1;
+        }
+        for (int rr = r; rr < r + hcells; ++rr) {
+          for (int cc = c; cc < c + wcells; ++cc) used[rr][cc] = 1;
+        }
+
+        const int y = plane_y + r * h16;
+        const int x = plane_x + c * w16;
+        const int bw = w16 * wcells;
+        const int bh = h16 * hcells;
+        InterPredParams inter_pred_params;
+        av2_init_inter_params(&inter_pred_params, bw, bh, y, x, subsampling_x,
+                              subsampling_y, bit_depth, is_intrabc, scale,
+                              &ref_buf, interp_filters);
+        inter_pred_params.conv_params = get_conv_params(0, plane, bit_depth);
+        av2_enc_build_one_inter_predictor(
+            &pred[plane_offset + (r * h16) * plane_w + c * w16], plane_w, &mv,
+            &inter_pred_params);
       }
     }
     plane_offset += mb_pels;

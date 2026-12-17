@@ -4581,10 +4581,12 @@ int av2_find_best_sub_pixel_tree_pruned_evenmore(
   return besterr;
 }
 
-int av2_find_best_sub_pixel_tree_pruned_more(
+static __attribute__((noinline)) int
+find_best_sub_pixel_tree_pruned_more_cold(
     MACROBLOCKD *xd, const AV2_COMMON *const cm,
     const SUBPEL_MOTION_SEARCH_PARAMS *ms_params, MV start_mv, MV *bestmv,
-    int *distortion, unsigned int *sse1, int_mv *last_mv_search_list) {
+    int *distortion, unsigned int *sse1, int_mv *last_mv_search_list,
+    int is_scaled) {
   (void)cm;
   const int iters_per_step = ms_params->iters_per_step;
   const int *cost_list = ms_params->cost_list;
@@ -4604,11 +4606,6 @@ int av2_find_best_sub_pixel_tree_pruned_more(
   int hstep = INIT_SUBPEL_STEP_SIZE;  // Step size, initialized to 4/8=1/2 pel
   unsigned int besterr = INT_MAX;
   *bestmv = start_mv;
-  const struct scale_factors *const sf =
-      is_intrabc_block(xd->mi[0], xd->tree_type)
-          ? &cm->sf_identity
-          : xd->block_ref_scale_factors[0];
-  const int is_scaled = av2_is_scaled(sf);
   besterr = setup_center_error_facade(
       xd, cm, bestmv, var_params, mv_cost_params, sse1, distortion, is_scaled);
 
@@ -4664,6 +4661,83 @@ int av2_find_best_sub_pixel_tree_pruned_more(
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
                           distortion, iters_per_step, is_scaled);
+  }
+
+  return besterr;
+}
+
+int av2_find_best_sub_pixel_tree_pruned_more(
+    MACROBLOCKD *xd, const AV2_COMMON *const cm,
+    const SUBPEL_MOTION_SEARCH_PARAMS *ms_params, MV start_mv, MV *bestmv,
+    int *distortion, unsigned int *sse1, int_mv *last_mv_search_list) {
+  const SubpelMvLimits *mv_limits = &ms_params->mv_limits;
+  const MV_COST_PARAMS *mv_cost_params = &ms_params->mv_cost_params;
+  const SUBPEL_SEARCH_VAR_PARAMS *var_params = &ms_params->var_params;
+  const struct scale_factors *const sf =
+      is_intrabc_block(xd->mi[0], xd->tree_type)
+          ? &cm->sf_identity
+          : xd->block_ref_scale_factors[0];
+  const int is_scaled = av2_is_scaled(sf);
+  if (is_scaled || ms_params->cost_list != NULL ||
+      ms_params->iters_per_step != 1) {
+    return find_best_sub_pixel_tree_pruned_more_cold(
+        xd, cm, ms_params, start_mv, bestmv, distortion, sse1,
+        last_mv_search_list, is_scaled);
+  }
+
+  const MvSubpelPrecision pb_mv_precision = mv_cost_params->pb_mv_precision;
+  const int forced_stop =
+      (pb_mv_precision >= MV_PRECISION_ONE_PEL)
+          ? AVMMAX(ms_params->forced_stop,
+                   MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision)
+          : FULL_PEL;
+
+  // The iteration we are current searching for. Iter 0 corresponds to fullpel
+  // mv, iter 1 to half pel, and so on
+  int iter = 0;
+  int hstep = INIT_SUBPEL_STEP_SIZE;  // Step size, initialized to 4/8=1/2 pel
+  unsigned int besterr = INT_MAX;
+  *bestmv = start_mv;
+  besterr = setup_center_error(xd, bestmv, var_params, mv_cost_params, sse1,
+                               distortion);
+
+  // If forced_stop is FULL_PEL, return.
+  if (forced_stop == FULL_PEL) return besterr;
+
+  if (check_repeated_mv_and_update(last_mv_search_list, *bestmv, iter)) {
+    return INT_MAX;
+  }
+  iter++;
+
+  two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
+                        var_params, mv_cost_params, &besterr, sse1,
+                        distortion, 1, 0);
+
+  // Each subsequent iteration checks at least one point in common with
+  // the last iteration could be 2 ( if diag selected) 1/4 pel
+  if (forced_stop < HALF_PEL) {
+    if (check_repeated_mv_and_update(last_mv_search_list, *bestmv, iter)) {
+      return INT_MAX;
+    }
+    iter++;
+
+    hstep >>= 1;
+    start_mv = *bestmv;
+    two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
+                          var_params, mv_cost_params, &besterr, sse1,
+                          distortion, 1, 0);
+  }
+  if (forced_stop == EIGHTH_PEL) {
+    if (check_repeated_mv_and_update(last_mv_search_list, *bestmv, iter)) {
+      return INT_MAX;
+    }
+    iter++;
+
+    hstep >>= 1;
+    start_mv = *bestmv;
+    two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
+                          var_params, mv_cost_params, &besterr, sse1,
+                          distortion, 1, 0);
   }
 
   return besterr;

@@ -224,13 +224,17 @@ typedef struct RdResults {
   double total_cost;
 } RdResults;
 
-// Each worker writes its cost-pass totals once at the end of the pass. Pad
-// every slot to its own 128-byte cache line so concurrent worker stores do not
-// invalidate neighbours.
-typedef union LfmtCostResult {
-  RdResults results;
-  uint8_t pad[128];
-} LfmtCostResult;
+// Per-RU outcome of the frame-filter cost pass. Parallel workers write one
+// entry per statistics slot; the main thread reduces the entries in original
+// slot order so the total-cost double additions stay in the serial order.
+typedef struct {
+  int64_t distortion;
+  int64_t bits;
+  int64_t stat_distortion;
+  int64_t sse;
+  double cost;
+  int utilization;
+} LfmtUnitCost;
 
 // One restoration unit to be processed by a parallel per-RU pass. The tile
 // dependent fields are captured during enumeration so that workers do not need
@@ -263,11 +267,15 @@ typedef struct LfmtJob {
   int cost_fill_stat_distortion;
   int64_t cost_bits_none;
   int64_t cost_bits_wienerns;
+  // Frame-filter cost pass: prefix sum of predicted per-unit work and the
+  // per-slot outcomes reduced by the main thread in original order.
+  const int64_t *cost_prefix;
+  int64_t cost_total_weight;
+  LfmtUnitCost *cost_unit_results;
   // Statistics-gather work stealing: units are immutable and each writes its
   // own stats slot, so workers pull chunks from this cursor in any order.
   int chunk_units;
   DECLARE_ALIGNED(128, int, next_unit);
-  DECLARE_ALIGNED(128, LfmtCostResult, cost_results[MAX_NUM_THREADS]);
 } LfmtJob;
 
 typedef struct LfmtWorkerCtx {
@@ -3530,7 +3538,7 @@ static double get_scaled_filter_distortion(const RstUnitStats *stats,
 static AVM_INLINE void update_cost_one_unit(
     RestSearchCtxt *rsc, RestorationUnitInfo *rui, RstUnitStats *unit_stats_ptr,
     int stat_slot, int64_t bits_none, int64_t bits_wienerns,
-    int fill_stat_distortion, double *work_cost_array, RdResults *results) {
+    int fill_stat_distortion, double *work_cost_array, LfmtUnitCost *out) {
   int64_t distortion = INT64_MAX;
   int64_t distortion_none = 0;
   if (!rsc->rusi[unit_stats_ptr->ru_idx].bru_unit_skipped) {
@@ -3550,11 +3558,13 @@ static AVM_INLINE void update_cost_one_unit(
   work_cost_array[stat_slot] = cost_diff;
   const int condn = cost_wienerns < cost_none;
 
+  out->sse = distortion_none;
   if (condn) {
-    results->total_distortion += distortion;
-    results->total_bits += bits_wienerns;
-    results->utilization++;
-    results->total_cost += cost_wienerns;
+    out->distortion = distortion;
+    out->bits = bits_wienerns;
+    out->utilization = 1;
+    out->cost = cost_wienerns;
+    out->stat_distortion = 0;
     unit_stats_ptr->weight = RU_ON_WEIGHT;
 
     if (fill_stat_distortion) {
@@ -3565,20 +3575,27 @@ static AVM_INLINE void update_cost_one_unit(
       const int tap_qstep = 1 << tap_shift;
       const double scaled_distortion = get_scaled_filter_distortion(
           unit_stats_ptr, &rui->wienerns_info, num_feat, tap_qstep);
-      results->total_stat_distortion +=
+      out->stat_distortion =
           ROUND_POWER_OF_TWO((int64_t)scaled_distortion, 2 * tap_shift);
     }
   } else {
-    results->total_distortion += distortion_none;
-    results->total_bits += bits_none;
-    results->total_cost += cost_none;
+    out->distortion = distortion_none;
+    out->bits = bits_none;
+    out->utilization = 0;
+    out->cost = cost_none;
+    out->stat_distortion = fill_stat_distortion ? distortion_none : 0;
     unit_stats_ptr->weight = RU_OFF_WEIGHT;
-
-    if (fill_stat_distortion) {
-      results->total_stat_distortion += distortion_none;
-    }
   }
-  results->total_sse += distortion_none;
+}
+
+static AVM_INLINE void rd_results_add(RdResults *results,
+                                      const LfmtUnitCost *unit_cost) {
+  results->total_distortion += unit_cost->distortion;
+  results->total_bits += unit_cost->bits;
+  results->utilization += unit_cost->utilization;
+  results->total_cost += unit_cost->cost;
+  results->total_stat_distortion += unit_cost->stat_distortion;
+  results->total_sse += unit_cost->sse;
 }
 
 // Right-sizes the worker count for one frame-filter cost pass. Each unit
@@ -3597,15 +3614,40 @@ static int lfmt_cost_num_workers(const RestSearchCtxt *rsc, int num_slots) {
   return active;
 }
 
+// Returns the first unit index in [0, num_units] whose weighted work prefix
+// reaches this worker's share of the total. Boundaries are computed from the
+// same prefix sum for every worker, so spans are contiguous, disjoint and
+// cover all slots; zero-weight units attach to the preceding span.
+static int lfmt_cost_span_boundary(const int64_t *prefix, int num_units,
+                                   int64_t total, int part, int nparts) {
+  if (part <= 0) return 0;
+  if (part >= nparts) return num_units;
+  if (total <= 0) return (int)(((int64_t)num_units * part) / nparts);
+  const int64_t target = total * part;
+  int lo = 0;
+  int hi = num_units;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (prefix[mid] * nparts < target)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
 static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   lfmt_boost_worker_qos();
   LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
   LfmtJob *job = wctx->job;
   const int idx = wctx->worker_idx;
-  const int begin = (int)(((int64_t)job->num_units * idx) / job->nthreads);
-  const int end =
-      (int)(((int64_t)job->num_units * (idx + 1)) / job->nthreads);
+  const int begin = lfmt_cost_span_boundary(
+      job->cost_prefix, job->num_units, job->cost_total_weight, idx,
+      job->nthreads);
+  const int end = lfmt_cost_span_boundary(
+      job->cost_prefix, job->num_units, job->cost_total_weight, idx + 1,
+      job->nthreads);
   if (begin >= end) return 1;
   // Populate only the rows this worker's assigned units can touch: the RU row
   // band plus the vertical stripe halo. Extends the interval on later passes.
@@ -3629,7 +3671,6 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
   // calc_finer_tile_search_error() mutates the rui mode info, so each worker
   // needs its own copy of the template.
   RestorationUnitInfo rui = *job->cost_rui;
-  RdResults results = { 0 };
 
   for (int slot = begin; slot < end; ++slot) {
     RstUnitStats *unit_stats_ptr =
@@ -3637,9 +3678,8 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
     update_cost_one_unit(scratch, &rui, unit_stats_ptr, slot,
                          job->cost_bits_none, job->cost_bits_wienerns,
                          job->cost_fill_stat_distortion, job->cost_array,
-                         &results);
+                         &job->cost_unit_results[slot]);
   }
-  job->cost_results[idx].results = results;
   return 1;
 }
 
@@ -3656,9 +3696,33 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
 
   lfmt_prepare_dgd_copies(rsc);
 
+  const int num_units = (int)rsc->wienerns_stats->size;
+  int64_t *prefix =
+      (int64_t *)avm_malloc((size_t)(num_units + 1) * sizeof(*prefix));
+  LfmtUnitCost *unit_results =
+      (LfmtUnitCost *)avm_malloc((size_t)num_units * sizeof(*unit_results));
+  const RstUnitStats *stats =
+      (const RstUnitStats *)rsc->wienerns_stats->data;
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  const int num_feat = nsfilter_params->ncoeffs;
+  prefix[0] = 0;
+  for (int i = 0; i < num_units; ++i) {
+    const RestorationTileLimits *limits = &stats[i].limits;
+    const int h_start = AVMMAX(limits->h_start, 0);
+    const int h_end = AVMMIN(limits->h_end, rsc->plane_width);
+    const int v_start = AVMMAX(limits->v_start, 0);
+    const int v_end = AVMMIN(limits->v_end, rsc->plane_height);
+    int64_t weight = 0;
+    if (h_end > h_start && v_end > v_start) {
+      weight = (int64_t)(h_end - h_start) * (v_end - v_start) * num_feat;
+    }
+    prefix[i + 1] = prefix[i] + weight;
+  }
+
   LfmtJob job;
   memset(&job, 0, sizeof(job));
-  job.num_units = (int)rsc->wienerns_stats->size;
+  job.num_units = num_units;
   job.nthreads = nthreads;
   job.kind = LFMT_KIND_FRAME_FILTER_COST;
   job.base = rsc;
@@ -3669,6 +3733,9 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   job.cost_fill_stat_distortion = fill_stat_distortion;
   job.cost_bits_none = bits_none;
   job.cost_bits_wienerns = bits_wienerns;
+  job.cost_prefix = prefix;
+  job.cost_total_weight = prefix[num_units];
+  job.cost_unit_results = unit_results;
 
   LfmtWorkerCtx wctx[MAX_NUM_THREADS];
   for (int i = 0; i < nthreads; ++i) {
@@ -3691,15 +3758,10 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   }
 
   RdResults total = { 0 };
-  for (int i = 0; i < nthreads; ++i) {
-    const RdResults *r = &job.cost_results[i].results;
-    total.utilization += r->utilization;
-    total.total_distortion += r->total_distortion;
-    total.total_bits += r->total_bits;
-    total.total_stat_distortion += r->total_stat_distortion;
-    total.total_sse += r->total_sse;
-    total.total_cost += r->total_cost;
-  }
+  for (int slot = 0; slot < num_units; ++slot)
+    rd_results_add(&total, &unit_results[slot]);
+  avm_free(unit_results);
+  avm_free(prefix);
   return total;
 }
 
@@ -3761,9 +3823,11 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     stat_slot++;
     RstUnitStats *unit_stats_ptr = (RstUnitStats *)(unit_stats.pointer);
+    LfmtUnitCost unit_cost;
     update_cost_one_unit(rsc, rui, unit_stats_ptr, stat_slot, bits_none,
                          bits_wienerns, fill_stat_distortion, work_cost_array,
-                         &results);
+                         &unit_cost);
+    rd_results_add(&results, &unit_cost);
   }
   return results;
 }

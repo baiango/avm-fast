@@ -311,6 +311,35 @@ static INLINE void init_src_params(int *src_stride, int *width, int *height,
   *height_log2 = MI_SIZE_LOG2 + mi_size_high_log2[bsize];
 }
 
+// The filter only reads taps up to two rows/columns outside the copied
+// rectangle. Partial 8x8 edge blocks can extend four pixels past the copied
+// content when the frame dimension is not a multiple of eight, so keep a halo
+// of eight samples around the rectangle instead of clearing the whole
+// MAX_SB_SIZE scratch buffer.
+#define CDEF_HALO_MARGIN 8
+static void fill_cdef_halo(uint16_t *inbuf, int r0, int c0, int h, int w) {
+  const int rows = (1 << MAX_SB_SIZE_LOG2) + 2 * CDEF_VBORDER;
+  const int rs = AVMMAX(0, r0 - CDEF_HALO_MARGIN);
+  const int cs = AVMMAX(0, c0 - CDEF_HALO_MARGIN);
+  const int re = AVMMIN(rows, r0 + h + CDEF_HALO_MARGIN);
+  const int ce = AVMMIN(CDEF_BSTRIDE, c0 + w + CDEF_HALO_MARGIN);
+  uint16_t *row;
+  for (int r = rs; r < r0; r++) {
+    row = inbuf + r * CDEF_BSTRIDE;
+    for (int c = cs; c < ce; c++) row[c] = CDEF_VERY_LARGE;
+  }
+  for (int r = r0 + h; r < re; r++) {
+    row = inbuf + r * CDEF_BSTRIDE;
+    for (int c = cs; c < ce; c++) row[c] = CDEF_VERY_LARGE;
+  }
+  const int r_end = AVMMIN(r0 + h, rows);
+  for (int r = r0; r < r_end; r++) {
+    row = inbuf + r * CDEF_BSTRIDE;
+    for (int c = cs; c < c0; c++) row[c] = CDEF_VERY_LARGE;
+    for (int c = c0 + w; c < ce; c++) row[c] = CDEF_VERY_LARGE;
+  }
+}
+
 /* Compute MSE only on the blocks we filtered. */
 static uint64_t compute_cdef_dist_highbd(void *dst, int dstride, uint16_t *src,
                                          cdef_list *dlist, int cdef_count,
@@ -610,13 +639,14 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
   const int xoff = CDEF_HBORDER * (fbc != 0);
   int dirinit = 0;
   for (int pli = 0; pli < ctx->num_planes; pli++) {
-    for (int i = 0; i < CDEF_INBUF_SIZE; i++) inbuf[i] = CDEF_VERY_LARGE;
     const int ysize = (nvb << ctx->mi_high_l2[pli]) +
                       CDEF_VBORDER * (fbr + vb_step < ctx->nvfb) + yoff;
     const int xsize = (nhb << ctx->mi_wide_l2[pli]) +
                       CDEF_HBORDER * (fbc + hb_step < ctx->nhfb) + xoff;
     const int row = fbr * MI_SIZE_64X64 << ctx->mi_high_l2[pli];
     const int col = fbc * MI_SIZE_64X64 << ctx->mi_wide_l2[pli];
+    fill_cdef_halo(inbuf, CDEF_VBORDER - yoff, CDEF_HBORDER - xoff, ysize,
+                   xsize);
     copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
             xd->plane[pli].dst.buf, row - yoff, col - xoff,
             xd->plane[pli].dst.stride, ysize, xsize);
@@ -864,7 +894,6 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       const int xoff = CDEF_HBORDER * (fbc != 0);
       int dirinit = 0;
       for (int pli = 0; pli < num_planes; pli++) {
-        for (int i = 0; i < CDEF_INBUF_SIZE; i++) inbuf[i] = CDEF_VERY_LARGE;
         /* We avoid filtering the pixels for which some of the pixels to
            average are outside the frame. We could change the filter instead,
            but it would add special cases for any future vectorization. */
@@ -874,6 +903,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                           CDEF_HBORDER * (fbc + hb_step < nhfb) + xoff;
         const int row = fbr * MI_SIZE_64X64 << mi_high_l2[pli];
         const int col = fbc * MI_SIZE_64X64 << mi_wide_l2[pli];
+        fill_cdef_halo(inbuf, CDEF_VBORDER - yoff, CDEF_HBORDER - xoff, ysize,
+                       xsize);
         copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
                 xd->plane[pli].dst.buf, row - yoff, col - xoff,
                 xd->plane[pli].dst.stride, ysize, xsize);

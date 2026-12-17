@@ -3411,6 +3411,35 @@ int upsampled_pref_error(MACROBLOCKD *xd, const AV2_COMMON *cm,
   return besterr;
 }
 
+// Estimates whether this_mv is better than best_mv, assuming this_mv is
+// already known to be inside mv_limits. This function incorporates both
+// prediction error and residue into account. It is suffixed "fast" because it
+// uses bilinear filter to estimate the prediction.
+static INLINE unsigned int check_better_fast_unchecked(
+    MACROBLOCKD *xd, const AV2_COMMON *cm, const MV *this_mv, MV *best_mv,
+    const SUBPEL_SEARCH_VAR_PARAMS *var_params,
+    const MV_COST_PARAMS *mv_cost_params, unsigned int *besterr,
+    unsigned int *sse1, int *distortion, int *has_better_mv, int is_scaled) {
+  unsigned int sse;
+  int thismse;
+  if (is_scaled) {
+    thismse = upsampled_pref_error(xd, cm, this_mv, var_params, &sse);
+  } else {
+    thismse = estimated_pref_error(this_mv, var_params, &sse);
+  }
+  unsigned int cost = mv_err_cost(*this_mv, mv_cost_params);
+  cost += thismse;
+
+  if (cost < *besterr) {
+    *besterr = cost;
+    *best_mv = *this_mv;
+    *distortion = thismse;
+    *sse1 = sse;
+    *has_better_mv |= 1;
+  }
+  return cost;
+}
+
 // Estimates whether this_mv is better than best_mv. This function incorporates
 // both prediction error and residue into account. It is suffixed "fast" because
 // it uses bilinear filter to estimate the prediction.
@@ -3419,29 +3448,12 @@ static INLINE unsigned int check_better_fast(
     const SubpelMvLimits *mv_limits, const SUBPEL_SEARCH_VAR_PARAMS *var_params,
     const MV_COST_PARAMS *mv_cost_params, unsigned int *besterr,
     unsigned int *sse1, int *distortion, int *has_better_mv, int is_scaled) {
-  unsigned int cost;
   if (av2_is_subpelmv_in_range(mv_limits, *this_mv)) {
-    unsigned int sse;
-    int thismse;
-    if (is_scaled) {
-      thismse = upsampled_pref_error(xd, cm, this_mv, var_params, &sse);
-    } else {
-      thismse = estimated_pref_error(this_mv, var_params, &sse);
-    }
-    cost = mv_err_cost(*this_mv, mv_cost_params);
-    cost += thismse;
-
-    if (cost < *besterr) {
-      *besterr = cost;
-      *best_mv = *this_mv;
-      *distortion = thismse;
-      *sse1 = sse;
-      *has_better_mv |= 1;
-    }
-  } else {
-    cost = INT_MAX;
+    return check_better_fast_unchecked(xd, cm, this_mv, best_mv, var_params,
+                                       mv_cost_params, besterr, sse1, distortion,
+                                       has_better_mv, is_scaled);
   }
-  return cost;
+  return INT_MAX;
 }
 
 // Checks whether this_mv is better than best_mv. This function incorporates
@@ -3490,36 +3502,59 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
     const SUBPEL_SEARCH_VAR_PARAMS *var_params,
     const MV_COST_PARAMS *mv_cost_params, unsigned int *besterr,
     unsigned int *sse1, int *distortion, int is_scaled) {
-  // Check the four cardinal directions
   const MV left_mv = { this_mv.row, this_mv.col - hstep };
-  int dummy = 0;
-  const unsigned int left = check_better_fast(
-      xd, cm, &left_mv, best_mv, mv_limits, var_params, mv_cost_params, besterr,
-      sse1, distortion, &dummy, is_scaled);
-
   const MV right_mv = { this_mv.row, this_mv.col + hstep };
-  const unsigned int right = check_better_fast(
-      xd, cm, &right_mv, best_mv, mv_limits, var_params, mv_cost_params,
-      besterr, sse1, distortion, &dummy, is_scaled);
-
   const MV top_mv = { this_mv.row - hstep, this_mv.col };
-  const unsigned int up = check_better_fast(
-      xd, cm, &top_mv, best_mv, mv_limits, var_params, mv_cost_params, besterr,
-      sse1, distortion, &dummy, is_scaled);
-
   const MV bottom_mv = { this_mv.row + hstep, this_mv.col };
-  const unsigned int down = check_better_fast(
-      xd, cm, &bottom_mv, best_mv, mv_limits, var_params, mv_cost_params,
-      besterr, sse1, distortion, &dummy, is_scaled);
+  const int interior = (this_mv.row - hstep) >= mv_limits->row_min &&
+                       (this_mv.row + hstep) <= mv_limits->row_max &&
+                       (this_mv.col - hstep) >= mv_limits->col_min &&
+                       (this_mv.col + hstep) <= mv_limits->col_max;
+  int dummy = 0;
+  unsigned int left, right, up, down;
+  if (interior) {
+    // Every cardinal and diagonal probe lies inside the enclosing box.
+    left = check_better_fast_unchecked(xd, cm, &left_mv, best_mv, var_params,
+                                       mv_cost_params, besterr, sse1,
+                                       distortion, &dummy, is_scaled);
+    right = check_better_fast_unchecked(xd, cm, &right_mv, best_mv, var_params,
+                                        mv_cost_params, besterr, sse1,
+                                        distortion, &dummy, is_scaled);
+    up = check_better_fast_unchecked(xd, cm, &top_mv, best_mv, var_params,
+                                     mv_cost_params, besterr, sse1, distortion,
+                                     &dummy, is_scaled);
+    down = check_better_fast_unchecked(xd, cm, &bottom_mv, best_mv, var_params,
+                                       mv_cost_params, besterr, sse1,
+                                       distortion, &dummy, is_scaled);
+  } else {
+    left = check_better_fast(xd, cm, &left_mv, best_mv, mv_limits, var_params,
+                             mv_cost_params, besterr, sse1, distortion, &dummy,
+                             is_scaled);
+    right = check_better_fast(xd, cm, &right_mv, best_mv, mv_limits, var_params,
+                              mv_cost_params, besterr, sse1, distortion,
+                              &dummy, is_scaled);
+    up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
+                           mv_cost_params, besterr, sse1, distortion, &dummy,
+                           is_scaled);
+    down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits, var_params,
+                             mv_cost_params, besterr, sse1, distortion, &dummy,
+                             is_scaled);
+  }
 
   const MV diag_step = get_best_diag_step(hstep, left, right, up, down);
   const MV diag_mv = { this_mv.row + diag_step.row,
                        this_mv.col + diag_step.col };
 
   // Check the diagonal direction with the best mv
-  check_better_fast(xd, cm, &diag_mv, best_mv, mv_limits, var_params,
-                    mv_cost_params, besterr, sse1, distortion, &dummy,
-                    is_scaled);
+  if (interior) {
+    check_better_fast_unchecked(xd, cm, &diag_mv, best_mv, var_params,
+                                mv_cost_params, besterr, sse1, distortion,
+                                &dummy, is_scaled);
+  } else {
+    check_better_fast(xd, cm, &diag_mv, best_mv, mv_limits, var_params,
+                      mv_cost_params, besterr, sse1, distortion, &dummy,
+                      is_scaled);
+  }
 
   return diag_step;
 }

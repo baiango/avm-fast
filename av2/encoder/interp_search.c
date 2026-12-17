@@ -174,8 +174,10 @@ static INLINE void interp_model_rd_eval(
     RD_STATS *rd_stats, int is_skip_build_pred) {
   const AV2_COMMON *cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
+  const int direct_luma =
+      plane_from == AVM_PLANE_Y && cpi->sf.interp_sf.skip_model_rd_uv;
   RD_STATS tmp_rd_stats;
-  av2_init_rd_stats(&tmp_rd_stats);
+  if (!direct_luma) av2_init_rd_stats(&tmp_rd_stats);
 
   // Skip inter predictor if the predictor is already available.
   if (!is_skip_build_pred) {
@@ -192,12 +194,12 @@ static INLINE void interp_model_rd_eval(
     bsize = get_bsize_base(xd, xd->mi[0], AVM_PLANE_U);
   }
 
+  RD_STATS *const out_stats = direct_luma ? rd_stats : &tmp_rd_stats;
   model_rd_for_sb_with_curvfit(
-      cpi, bsize, x, xd, plane_from, plane_to, &tmp_rd_stats.rate,
-      &tmp_rd_stats.dist, &tmp_rd_stats.skip_txfm, &tmp_rd_stats.sse, NULL,
-      NULL, NULL);
-
-  av2_merge_rd_stats(rd_stats, &tmp_rd_stats);
+      cpi, bsize, x, xd, plane_from, plane_to, &out_stats->rate,
+      &out_stats->dist, &out_stats->skip_txfm, &out_stats->sse, NULL, NULL,
+      NULL);
+  if (!direct_luma) av2_merge_rd_stats(rd_stats, &tmp_rd_stats);
 }
 
 // calculate the rdcost of given interpolation_filter
@@ -495,12 +497,13 @@ int64_t av2_interpolation_filter_search(
   if (num_planes > 1 && !skip_model_rd_uv) {
     interp_model_rd_eval(x, cpi, bsize, orig_dst, AVM_PLANE_U, AVM_PLANE_V,
                          &rd_stats, *skip_build_pred);
+    av2_merge_rd_stats(&rd_stats, &rd_stats_luma);
+  } else {
+    rd_stats = rd_stats_luma;
   }
   *skip_build_pred = num_planes > 1 && skip_model_rd_uv
                          ? INTERP_SKIP_LUMA_EVAL_CHROMA
                          : INTERP_SKIP_LUMA_SKIP_CHROMA;
-
-  av2_merge_rd_stats(&rd_stats, &rd_stats_luma);
 
   assert(rd_stats.rate >= 0);
 

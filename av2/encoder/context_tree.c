@@ -20,6 +20,35 @@ static const BLOCK_SIZE square[MAX_SB_SIZE_LOG2 - 1] = {
   BLOCK_64X64, BLOCK_128X128, BLOCK_256X256,
 };
 
+// Bit offset of each partition's child slots inside PC_TREE::child_mask.
+// Every non-none partition fits in 32 bits per region.
+static const int partition_child_bit_offset[ALL_PARTITION_TYPES] = {
+  0,   // PARTITION_NONE (no children)
+  0,   // PARTITION_HORZ (2 slots)
+  2,   // PARTITION_VERT (2 slots)
+  4,   // PARTITION_HORZ_3 (4 slots)
+  8,   // PARTITION_VERT_3 (4 slots)
+  12,  // PARTITION_HORZ_4A (4 slots)
+  16,  // PARTITION_HORZ_4B (4 slots)
+  20,  // PARTITION_VERT_4A (4 slots)
+  24,  // PARTITION_VERT_4B (4 slots)
+  28,  // PARTITION_SPLIT (4 slots)
+};
+
+static const PARTITION_TYPE partition_child_bit_type[32] = {
+  PARTITION_HORZ,    PARTITION_HORZ,    PARTITION_VERT,
+  PARTITION_VERT,    PARTITION_HORZ_3,  PARTITION_HORZ_3,
+  PARTITION_HORZ_3,  PARTITION_HORZ_3,  PARTITION_VERT_3,
+  PARTITION_VERT_3,  PARTITION_VERT_3,  PARTITION_VERT_3,
+  PARTITION_HORZ_4A, PARTITION_HORZ_4A, PARTITION_HORZ_4A,
+  PARTITION_HORZ_4A, PARTITION_HORZ_4B, PARTITION_HORZ_4B,
+  PARTITION_HORZ_4B, PARTITION_HORZ_4B, PARTITION_VERT_4A,
+  PARTITION_VERT_4A, PARTITION_VERT_4A, PARTITION_VERT_4A,
+  PARTITION_VERT_4B, PARTITION_VERT_4B, PARTITION_VERT_4B,
+  PARTITION_VERT_4B, PARTITION_SPLIT,   PARTITION_SPLIT,
+  PARTITION_SPLIT,   PARTITION_SPLIT,
+};
+
 /*!\brief Retrieves the array of child PC_TREE nodes corresponding to a specific
  * partition type and region. */
 PC_TREE *const *get_child_pc_trees(const PC_TREE *pc_tree,
@@ -287,6 +316,12 @@ PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
   pc_tree->index = index;
   pc_tree->partitioning = PARTITION_NONE;
   if (parent) {
+    assert(parent_partition > PARTITION_NONE &&
+           parent_partition < ALL_PARTITION_TYPES);
+    assert(index >= 0 && index < 4);
+    const int bit = partition_child_bit_offset[parent_partition] + index;
+    assert(bit >= 0 && bit < 32);
+    parent->child_mask[parent->region_type] |= (uint32_t)1 << bit;
     if (parent->block_size == sb_size) {
       if (parent_partition == PARTITION_VERT)
         pc_tree->sb_root_partition_info = SB_VERT_PARTITION;
@@ -362,21 +397,29 @@ void av2_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
     if (!keep_none && (!keep_best || (partition != PARTITION_NONE)))
       FREE_PMC_NODE(pc_tree->none[cur_region_type]);
 
-    for (PARTITION_TYPE partition_type = PARTITION_HORZ;
-         partition_type < ALL_PARTITION_TYPES; ++partition_type) {
-      if (!keep_best || (partition != partition_type) ||
-          (cur_region_type != pc_tree->region_type)) {
-        int num_sub_parts = 0;
-        PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
-            pc_tree, partition_type, cur_region_type, &num_sub_parts);
-        for (int sub_idx = 0; sub_idx < num_sub_parts; ++sub_idx) {
-          if (child_nodes[sub_idx] != NULL) {
-            av2_free_pc_tree_recursive(child_nodes[sub_idx], num_planes, 0, 0);
-            child_nodes[sub_idx] = NULL;
-          }
-        }
+    uint32_t occupied = pc_tree->child_mask[cur_region_type];
+    if (!occupied) continue;
+    uint32_t kept = 0;
+    while (occupied) {
+      const int bit = __builtin_ctz(occupied);
+      occupied &= occupied - 1;
+      const PARTITION_TYPE partition_type = partition_child_bit_type[bit];
+      if (keep_best && partition == partition_type &&
+          cur_region_type == pc_tree->region_type) {
+        kept |= (uint32_t)1 << bit;
+        continue;
+      }
+      int num_sub_parts = 0;
+      PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
+          pc_tree, partition_type, cur_region_type, &num_sub_parts);
+      const int sub_idx = bit - partition_child_bit_offset[partition_type];
+      assert(sub_idx >= 0 && sub_idx < num_sub_parts);
+      if (child_nodes[sub_idx] != NULL) {
+        av2_free_pc_tree_recursive(child_nodes[sub_idx], num_planes, 0, 0);
+        child_nodes[sub_idx] = NULL;
       }
     }
+    pc_tree->child_mask[cur_region_type] = kept;
   }
   if (!keep_best && !keep_none) avm_free(pc_tree);
 }

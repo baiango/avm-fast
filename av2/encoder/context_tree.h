@@ -73,6 +73,7 @@ typedef struct PC_TREE {
   PICK_MODE_CONTEXT *none[REGION_TYPES];
   // record the chroma information in intra region.
   PICK_MODE_CONTEXT *none_chroma;
+  uint32_t child_mask[REGION_TYPES];
   struct PC_TREE *horizontal[REGION_TYPES][2];
   struct PC_TREE *vertical[REGION_TYPES][2];
   struct PC_TREE *horizontal4a[REGION_TYPES][4];

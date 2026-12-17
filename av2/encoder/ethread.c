@@ -60,12 +60,24 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
   return;
 }
 
+// Row progress counters are written by one row's workers while the next row's
+// workers poll them; give each row its own 128-byte slot to avoid false sharing.
+#define ROW_MT_SYNC_STRIDE_BYTES 128
+#define ROW_MT_SYNC_STRIDE_INTS \
+  (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
+
+static AVM_INLINE int *row_mt_sync_finished_cols(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return &row_mt_sync->num_finished_cols[row * ROW_MT_SYNC_STRIDE_INTS];
+}
+
 void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
 
   if (r) {
-    int *const num_finished_cols = &row_mt_sync->num_finished_cols[r - 1];
+    int *const num_finished_cols =
+        row_mt_sync_finished_cols(row_mt_sync, r - 1);
     // Progress is published with a release store before the writer signals,
     // so an acquire load can usually skip the mutex entirely.
     if (c <= __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
@@ -103,7 +115,7 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
   if (sig) {
     pthread_mutex_lock(&row_mt_sync->mutex_[r]);
 
-    __atomic_store_n(&row_mt_sync->num_finished_cols[r], cur,
+    __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, r), cur,
                      __ATOMIC_RELEASE);
 
     pthread_cond_signal(&row_mt_sync->cond_[r]);
@@ -140,8 +152,11 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
   }
 #endif  // CONFIG_MULTITHREAD
 
-  CHECK_MEM_ERROR(cm, row_mt_sync->num_finished_cols,
-                  avm_malloc(sizeof(*row_mt_sync->num_finished_cols) * rows));
+  CHECK_MEM_ERROR(
+      cm, row_mt_sync->num_finished_cols,
+      (int *)avm_memalign(ROW_MT_SYNC_STRIDE_BYTES,
+                          sizeof(*row_mt_sync->num_finished_cols) *
+                              ROW_MT_SYNC_STRIDE_INTS * rows));
 
   row_mt_sync->rows = rows;
   // Set up nsync.
@@ -1102,7 +1117,7 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
 
       // Initialize num_finished_cols to -1 for all rows.
       for (int row = 0; row < max_sb_rows; row++) {
-        __atomic_store_n(&row_mt_sync->num_finished_cols[row], -1,
+        __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
@@ -1174,7 +1189,7 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
 
       // Initialize num_finished_cols to -1 for all rows.
       for (int row = 0; row < max_mb_rows; row++) {
-        __atomic_store_n(&row_mt_sync->num_finished_cols[row], -1,
+        __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;

@@ -416,6 +416,8 @@ void av2_build_quantizer(avm_bit_depth_t bit_depth, int y_dc_delta_q,
   int qindex_range = (bit_depth == AVM_BITS_8    ? QINDEX_RANGE_8_BITS
                       : bit_depth == AVM_BITS_10 ? QINDEX_RANGE_10_BITS
                                                  : QINDEX_RANGE);
+  const int share_uv = u_dc_delta_q == v_dc_delta_q &&
+                       u_ac_delta_q == v_ac_delta_q;
 
   for (q = 0; q < qindex_range; q++) {
     const int qrounding_factor = q == 0 ? 64 : 48;
@@ -455,22 +457,35 @@ void av2_build_quantizer(avm_bit_depth_t bit_depth, int y_dc_delta_q,
           (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
       deq->u_dequant_QTX[q][i] = quant_QTX;
 
-      // v quantizer with TX scale
-      quant_QTX = i == 0 ? av2_dc_quant_QTX(q, v_dc_delta_q, base_uv_dc_delta_q,
-                                            bit_depth)
-                         : av2_ac_quant_QTX(q, v_ac_delta_q, base_uv_ac_delta_q,
-                                            bit_depth);
-      invert_quant(&quants->v_quant[q][i], &quants->v_quant_shift[q][i],
-                   quant_QTX);
-      quants->v_quant_fp[q][i] =
-          (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
-      quants->v_round_fp[q][i] =
-          (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-      quants->v_zbin[q][i] =
-          ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX, (7 + QUANT_TABLE_BITS));
-      quants->v_round[q][i] =
-          (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
-      deq->v_dequant_QTX[q][i] = quant_QTX;
+      if (share_uv) {
+        // Identical chroma delta tuples produce the same quantizer values:
+        // replicate the U row into V without repeating reciprocal setup.
+        quants->v_quant[q][i] = quants->u_quant[q][i];
+        quants->v_quant_shift[q][i] = quants->u_quant_shift[q][i];
+        quants->v_quant_fp[q][i] = quants->u_quant_fp[q][i];
+        quants->v_round_fp[q][i] = quants->u_round_fp[q][i];
+        quants->v_zbin[q][i] = quants->u_zbin[q][i];
+        quants->v_round[q][i] = quants->u_round[q][i];
+        deq->v_dequant_QTX[q][i] = deq->u_dequant_QTX[q][i];
+      } else {
+        // v quantizer with TX scale
+        quant_QTX =
+            i == 0 ? av2_dc_quant_QTX(q, v_dc_delta_q, base_uv_dc_delta_q,
+                                      bit_depth)
+                   : av2_ac_quant_QTX(q, v_ac_delta_q, base_uv_ac_delta_q,
+                                      bit_depth);
+        invert_quant(&quants->v_quant[q][i], &quants->v_quant_shift[q][i],
+                     quant_QTX);
+        quants->v_quant_fp[q][i] =
+            (1 << (16 + QUANT_FP_BITS + QUANT_TABLE_BITS)) / quant_QTX;
+        quants->v_round_fp[q][i] =
+            (qrounding_factor_fp * quant_QTX) >> (7 + QUANT_TABLE_BITS);
+        quants->v_zbin[q][i] = ROUND_POWER_OF_TWO(qzbin_factor * quant_QTX,
+                                                  (7 + QUANT_TABLE_BITS));
+        quants->v_round[q][i] =
+            (qrounding_factor * quant_QTX) >> (7 + QUANT_TABLE_BITS);
+        deq->v_dequant_QTX[q][i] = quant_QTX;
+      }
     }
 
     for (i = 2; i < 8; i++) {  // 8: SIMD width

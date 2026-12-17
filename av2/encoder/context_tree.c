@@ -167,6 +167,10 @@ static INLINE int get_num_pix_bsize_base(
   return block_size_wide[bsize_base] * block_size_high[bsize_base];
 }
 
+static AVM_INLINE size_t align_meta_offset(size_t offset) {
+  return (offset + 31) & ~(size_t)31;
+}
+
 PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
                                  int mi_row, int mi_col, BLOCK_SIZE bsize,
                                  PC_TREE *parent,
@@ -202,23 +206,44 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
       &error, ctx->cctx_type_map,
       avm_calloc(ctx->num_4x4_blk_chroma, sizeof(*ctx->cctx_type_map)));
 
+  // Coallocate all per-plane coefficient metadata so node churn performs one
+  // large aligned allocation instead of 3 * num_planes small ones.
+  size_t coeff_meta_size = 0;
+  for (int i = 0; i < num_planes; ++i) {
+    const size_t num_blk_plane =
+        (size_t)((i == 0) ? ctx->num_4x4_blk : ctx->num_4x4_blk_chroma);
+    coeff_meta_size =
+        align_meta_offset(coeff_meta_size) +
+        num_blk_plane * sizeof(*ctx->eobs[i]);
+    coeff_meta_size =
+        align_meta_offset(coeff_meta_size) +
+        num_blk_plane * sizeof(*ctx->bobs[i]);
+    coeff_meta_size =
+        align_meta_offset(coeff_meta_size) +
+        num_blk_plane * sizeof(*ctx->txb_entropy_ctx[i]);
+  }
+  AVM_CHECK_MEM_ERROR(&error, ctx->coeff_meta_buf,
+                      avm_memalign(32, coeff_meta_size));
+  uint8_t *const coeff_meta = ctx->coeff_meta_buf;
+  size_t coeff_meta_offset = 0;
   for (int i = 0; i < num_planes; ++i) {
     ctx->coeff[i] = shared_bufs->coeff_buf[i];
     ctx->qcoeff[i] = shared_bufs->qcoeff_buf[i];
     ctx->dqcoeff[i] = shared_bufs->dqcoeff_buf[i];
     const int num_blk_plane =
         (i == 0) ? ctx->num_4x4_blk : ctx->num_4x4_blk_chroma;
+    coeff_meta_offset = align_meta_offset(coeff_meta_offset);
+    ctx->eobs[i] = (uint16_t *)(coeff_meta + coeff_meta_offset);
+    coeff_meta_offset += (size_t)num_blk_plane * sizeof(*ctx->eobs[i]);
+    coeff_meta_offset = align_meta_offset(coeff_meta_offset);
+    ctx->bobs[i] = (uint16_t *)(coeff_meta + coeff_meta_offset);
+    coeff_meta_offset += (size_t)num_blk_plane * sizeof(*ctx->bobs[i]);
+    coeff_meta_offset = align_meta_offset(coeff_meta_offset);
+    ctx->txb_entropy_ctx[i] = coeff_meta + coeff_meta_offset;
+    coeff_meta_offset +=
+        (size_t)num_blk_plane * sizeof(*ctx->txb_entropy_ctx[i]);
     AVM_CHECK_MEM_ERROR(&error, ctx->blk_skip[i],
                         avm_calloc(num_blk_plane, sizeof(*ctx->blk_skip[i])));
-    AVM_CHECK_MEM_ERROR(
-        &error, ctx->eobs[i],
-        avm_memalign(32, num_blk_plane * sizeof(*ctx->eobs[i])));
-    AVM_CHECK_MEM_ERROR(
-        &error, ctx->bobs[i],
-        avm_memalign(32, num_blk_plane * sizeof(*ctx->bobs[i])));
-    AVM_CHECK_MEM_ERROR(
-        &error, ctx->txb_entropy_ctx[i],
-        avm_memalign(32, num_blk_plane * sizeof(*ctx->txb_entropy_ctx[i])));
   }
 
   // Palette index maps are allocated lazily by av2_pmc_ensure_palette_maps()
@@ -277,15 +302,14 @@ void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   ctx->tx_type_map = NULL;
   avm_free(ctx->cctx_type_map);
   ctx->cctx_type_map = NULL;
+  avm_free(ctx->coeff_meta_buf);
+  ctx->coeff_meta_buf = NULL;
   for (int i = 0; i < num_planes; ++i) {
     ctx->coeff[i] = NULL;
     ctx->qcoeff[i] = NULL;
     ctx->dqcoeff[i] = NULL;
-    avm_free(ctx->eobs[i]);
     ctx->eobs[i] = NULL;
-    avm_free(ctx->bobs[i]);
     ctx->bobs[i] = NULL;
-    avm_free(ctx->txb_entropy_ctx[i]);
     ctx->txb_entropy_ctx[i] = NULL;
   }
 

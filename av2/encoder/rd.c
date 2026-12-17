@@ -849,26 +849,19 @@ static void set_block_thresholds(const AV2_COMMON *cm, RD_OPT *rd) {
   }
 }
 
+static INLINE void store_u16x2(uint16_t *dst, uint16_t v0, uint16_t v1) {
+  const uint16_t tmp[2] = { v0, v1 };
+  memcpy(dst, tmp, sizeof(tmp));
+}
+
+static INLINE void store_u16x4(uint16_t *dst, uint16_t v0, uint16_t v1,
+                               uint16_t v2, uint16_t v3) {
+  const uint16_t tmp[4] = { v0, v1, v2, v3 };
+  memcpy(dst, tmp, sizeof(tmp));
+}
+
 void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
                           const int num_planes) {
-  // Look-up take to retrive data from precomputed cost array
-  static const uint8_t trel_abslev[15][4] = {
-    { 2, 1, 1, 2 },  // qIdx=1
-    { 2, 3, 1, 2 },  // qidx=2
-    { 2, 3, 3, 2 },  // qidx=3
-    { 2, 3, 3, 4 },  // qidx=4
-    { 4, 3, 3, 4 },  // qidx=5
-    { 4, 5, 3, 4 },  // qidx=6
-    { 4, 5, 5, 4 },  // qidx=7
-    { 4, 5, 5, 6 },  // qidx=8
-    { 6, 5, 5, 6 },  // qidx=9
-    { 6, 7, 5, 6 },  // qidx=10
-    { 6, 7, 7, 6 },  // qidx=11
-    { 6, 7, 7, 8 },  // qidx=12
-    { 8, 7, 7, 8 },  // qidx=13
-    { 8, 9, 7, 8 },  // qidx=14
-    { 8, 9, 9, 8 },  // qidx=15
-  };
   const int nplanes = AVMMIN(num_planes, PLANE_TYPES);
   CoeffCostSnapshot *const snap = &coeff_costs->cdf_snapshot;
   const int force = !snap->valid || snap->nplanes != (uint8_t)nplanes;
@@ -1082,70 +1075,77 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
 
       // Precompute some base_costs for trellis, interleaved for quick access.
       if (dirty_base[tx_size]) {
-        for (int idx = 0; idx < 5; idx++) {
-          int a0 = AVMMIN(trel_abslev[idx][0], 3);
-          int a1 = AVMMIN(trel_abslev[idx][1], 3);
-          int a2 = AVMMIN(trel_abslev[idx][2], 3);
-          int a3 = AVMMIN(trel_abslev[idx][3], 3);
-          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
-            // Q0, absLev 0 / 2
-            pcost->base_cost_low_tbl[idx][ctx][0][0] =
-                pcost->base_cost[ctx][0][a0] + av2_cost_literal(1);
-            pcost->base_cost_low_tbl[idx][ctx][0][1] =
-                pcost->base_cost[ctx][0][a2] + av2_cost_literal(1);
-            // Q1, absLev 1 / 3
-            pcost->base_cost_low_tbl[idx][ctx][1][0] =
-                pcost->base_cost[ctx][1][a1] + av2_cost_literal(1);
-            pcost->base_cost_low_tbl[idx][ctx][1][1] =
-                pcost->base_cost[ctx][1][a3] + av2_cost_literal(1);
+        static const uint8_t lanes[5][4] = {
+          { 2, 1, 1, 2 }, { 2, 3, 1, 2 }, { 2, 3, 3, 2 },
+          { 2, 3, 3, 3 }, { 3, 3, 3, 3 },
+        };
+        const int lit = av2_cost_literal(1);
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
+          uint16_t v[2][4];
+          for (int q = 0; q < TCQ_CTXS; ++q) {
+            for (int sym = 1; sym < 4; ++sym) {
+              v[q][sym] = (uint16_t)(pcost->base_cost[ctx][q][sym] + lit);
+            }
+          }
+          for (int idx = 0; idx < 5; ++idx) {
+            store_u16x4(&pcost->base_cost_low_tbl[idx][ctx][0][0],
+                        v[0][lanes[idx][0]], v[0][lanes[idx][2]],
+                        v[1][lanes[idx][1]], v[1][lanes[idx][3]]);
           }
         }
       }
       if (dirty_base_eob[tx_size]) {
-        for (int idx = 0; idx < 5; idx++) {
-          int a0 = AVMMIN(trel_abslev[idx][0], 3);
-          int a2 = AVMMIN(trel_abslev[idx][2], 3);
-          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
-            // EOB coeff, absLev 0 / 2
-            pcost->base_eob_cost_tbl[idx][ctx][0] =
-                pcost->base_eob_cost[ctx][a0 - 1] + av2_cost_literal(1);
-            pcost->base_eob_cost_tbl[idx][ctx][1] =
-                pcost->base_eob_cost[ctx][a2 - 1] + av2_cost_literal(1);
+        static const uint8_t lanes[5][2] = {
+          { 1, 0 }, { 1, 0 }, { 1, 2 }, { 1, 2 }, { 2, 2 },
+        };
+        const int lit = av2_cost_literal(1);
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
+          uint16_t v[3];
+          for (int k = 0; k < 3; ++k) {
+            v[k] = (uint16_t)(pcost->base_eob_cost[ctx][k] + lit);
+          }
+          for (int idx = 0; idx < 5; ++idx) {
+            store_u16x2(&pcost->base_eob_cost_tbl[idx][ctx][0],
+                        v[lanes[idx][0]], v[lanes[idx][1]]);
           }
         }
       }
       if (dirty_base_lf[tx_size]) {
-        for (int idx = 0; idx < 9; idx++) {
-          int max = LF_BASE_SYMBOLS - 1;
-          int a0 = AVMMIN(trel_abslev[idx][0], max);
-          int a1 = AVMMIN(trel_abslev[idx][1], max);
-          int a2 = AVMMIN(trel_abslev[idx][2], max);
-          int a3 = AVMMIN(trel_abslev[idx][3], max);
-          for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
-            // Q0, absLev 0 / 2
-            pcost->base_lf_cost_low_tbl[idx][ctx][0][0] =
-                pcost->base_lf_cost[ctx][0][a0] + av2_cost_literal(1);
-            pcost->base_lf_cost_low_tbl[idx][ctx][0][1] =
-                pcost->base_lf_cost[ctx][0][a2] + av2_cost_literal(1);
-            // Q1, absLev 1 / 3
-            pcost->base_lf_cost_low_tbl[idx][ctx][1][0] =
-                pcost->base_lf_cost[ctx][1][a1] + av2_cost_literal(1);
-            pcost->base_lf_cost_low_tbl[idx][ctx][1][1] =
-                pcost->base_lf_cost[ctx][1][a3] + av2_cost_literal(1);
+        static const uint8_t lanes[9][4] = {
+          { 2, 1, 1, 2 }, { 2, 3, 1, 2 }, { 2, 3, 3, 2 },
+          { 2, 3, 3, 4 }, { 4, 3, 3, 4 }, { 4, 5, 3, 4 },
+          { 4, 5, 5, 4 }, { 4, 5, 5, 5 }, { 5, 5, 5, 5 },
+        };
+        const int lit = av2_cost_literal(1);
+        for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS; ++ctx) {
+          uint16_t v[2][LF_BASE_SYMBOLS];
+          for (int q = 0; q < TCQ_CTXS; ++q) {
+            for (int sym = 1; sym < LF_BASE_SYMBOLS; ++sym) {
+              v[q][sym] =
+                  (uint16_t)(pcost->base_lf_cost[ctx][q][sym] + lit);
+            }
+          }
+          for (int idx = 0; idx < 9; ++idx) {
+            store_u16x4(&pcost->base_lf_cost_low_tbl[idx][ctx][0][0],
+                        v[0][lanes[idx][0]], v[0][lanes[idx][2]],
+                        v[1][lanes[idx][1]], v[1][lanes[idx][3]]);
           }
         }
       }
       if (dirty_base_lf_eob[tx_size]) {
-        for (int idx = 0; idx < 9; idx++) {
-          int max = LF_BASE_SYMBOLS - 1;
-          int a0 = AVMMIN(trel_abslev[idx][0], max);
-          int a2 = AVMMIN(trel_abslev[idx][2], max);
-          for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
-            // EOB coeff, absLev 0 / 2
-            pcost->base_lf_eob_cost_tbl[idx][ctx][0] =
-                pcost->base_lf_eob_cost[ctx][a0 - 1] + av2_cost_literal(1);
-            pcost->base_lf_eob_cost_tbl[idx][ctx][1] =
-                pcost->base_lf_eob_cost[ctx][a2 - 1] + av2_cost_literal(1);
+        static const uint8_t lanes[9][2] = {
+          { 1, 0 }, { 1, 0 }, { 1, 2 }, { 1, 2 }, { 3, 2 },
+          { 3, 2 }, { 3, 4 }, { 3, 4 }, { 4, 4 },
+        };
+        const int lit = av2_cost_literal(1);
+        for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
+          uint16_t v[LF_BASE_SYMBOLS - 1];
+          for (int k = 0; k < LF_BASE_SYMBOLS - 1; ++k) {
+            v[k] = (uint16_t)(pcost->base_lf_eob_cost[ctx][k] + lit);
+          }
+          for (int idx = 0; idx < 9; ++idx) {
+            store_u16x2(&pcost->base_lf_eob_cost_tbl[idx][ctx][0],
+                        v[lanes[idx][0]], v[lanes[idx][1]]);
           }
         }
       }
@@ -1259,43 +1259,59 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
       }
       // Precalc mid costs for default region.
       if (dirty_br) {
-        for (int idx = 0; idx < 5 + 2 * COEFF_BASE_RANGE; idx++) {
-          int a0 = get_low_range(trel_abslev[idx][0], 0);
-          int a1 = get_low_range(trel_abslev[idx][1], 0);
-          int a2 = get_low_range(trel_abslev[idx][2], 0);
-          int a3 = get_low_range(trel_abslev[idx][3], 0);
-          for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
-            // Q0, absLev 0 / 2
-            pcost->mid_cost_tbl[idx][ctx][0][0] =
-                a0 < 0 ? 0 : pcost->lps_cost[ctx][a0];
-            pcost->mid_cost_tbl[idx][ctx][0][1] =
-                a2 < 0 ? 0 : pcost->lps_cost[ctx][a2];
-            // Q1, absLev 1 / 3
-            pcost->mid_cost_tbl[idx][ctx][1][0] =
-                a1 < 0 ? 0 : pcost->lps_cost[ctx][a1];
-            pcost->mid_cost_tbl[idx][ctx][1][1] =
-                a3 < 0 ? 0 : pcost->lps_cost[ctx][a3];
+        static const uint8_t lanes[7][4] = {
+          { 0, 0, 0, 0 }, { 0, 0, 0, 1 }, { 1, 0, 0, 1 },
+          { 1, 0, 2, 1 }, { 1, 2, 2, 1 }, { 1, 2, 2, 3 },
+          { 3, 2, 2, 3 },
+        };
+        static const uint8_t row_of_idx[5 + 2 * COEFF_BASE_RANGE] = {
+          0, 0, 0, 1, 2, 3, 4, 5, 6, 6, 6,
+        };
+        for (int ctx = 0; ctx < LEVEL_CONTEXTS; ++ctx) {
+          uint16_t v[COEFF_BASE_RANGE + 1];
+          for (int k = 0; k <= COEFF_BASE_RANGE; ++k) {
+            v[k] = (uint16_t)pcost->lps_cost[ctx][k];
+          }
+          uint16_t rows[7][4];
+          for (int k = 0; k < 7; ++k) {
+            rows[k][0] = v[lanes[k][0]];
+            rows[k][1] = v[lanes[k][1]];
+            rows[k][2] = v[lanes[k][2]];
+            rows[k][3] = v[lanes[k][3]];
+          }
+          for (int idx = 0; idx < 5 + 2 * COEFF_BASE_RANGE; ++idx) {
+            const uint16_t *row = rows[row_of_idx[idx]];
+            store_u16x4(&pcost->mid_cost_tbl[idx][ctx][0][0], row[0], row[1],
+                        row[2], row[3]);
           }
         }
       }
       // Precalc mid costs for default region.
       if (dirty_br_lf) {
-        for (int idx = 0; idx < 9 + 2 * COEFF_BASE_RANGE; idx++) {
-          int a0 = get_low_range(trel_abslev[idx][0], 1);
-          int a1 = get_low_range(trel_abslev[idx][1], 1);
-          int a2 = get_low_range(trel_abslev[idx][2], 1);
-          int a3 = get_low_range(trel_abslev[idx][3], 1);
-          for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
-            // Q0, absLev 0 / 2
-            pcost->mid_lf_cost_tbl[idx][ctx][0][0] =
-                a0 < 0 ? 0 : pcost->lps_lf_cost[ctx][a0];
-            pcost->mid_lf_cost_tbl[idx][ctx][0][1] =
-                a2 < 0 ? 0 : pcost->lps_lf_cost[ctx][a2];
-            // Q1, absLev 1 / 3
-            pcost->mid_lf_cost_tbl[idx][ctx][1][0] =
-                a1 < 0 ? 0 : pcost->lps_lf_cost[ctx][a1];
-            pcost->mid_lf_cost_tbl[idx][ctx][1][1] =
-                a3 < 0 ? 0 : pcost->lps_lf_cost[ctx][a3];
+        static const uint8_t lanes[7][4] = {
+          { 0, 0, 0, 0 }, { 0, 0, 0, 1 }, { 1, 0, 0, 1 },
+          { 1, 0, 2, 1 }, { 1, 2, 2, 1 }, { 1, 2, 2, 3 },
+          { 3, 2, 2, 3 },
+        };
+        static const uint8_t row_of_idx[9 + 2 * COEFF_BASE_RANGE] = {
+          0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 6, 6,
+        };
+        for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {
+          uint16_t v[COEFF_BASE_RANGE + 1];
+          for (int k = 0; k <= COEFF_BASE_RANGE; ++k) {
+            v[k] = (uint16_t)pcost->lps_lf_cost[ctx][k];
+          }
+          uint16_t rows[7][4];
+          for (int k = 0; k < 7; ++k) {
+            rows[k][0] = v[lanes[k][0]];
+            rows[k][1] = v[lanes[k][1]];
+            rows[k][2] = v[lanes[k][2]];
+            rows[k][3] = v[lanes[k][3]];
+          }
+          for (int idx = 0; idx < 9 + 2 * COEFF_BASE_RANGE; ++idx) {
+            const uint16_t *row = rows[row_of_idx[idx]];
+            store_u16x4(&pcost->mid_lf_cost_tbl[idx][ctx][0][0], row[0],
+                        row[1], row[2], row[3]);
           }
         }
       }

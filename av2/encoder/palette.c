@@ -33,17 +33,21 @@
 #include "av2/encoder/k_means_template.h"
 #undef AV2_K_MEANS_DIM
 
-static int int_comparer(const void *a, const void *b) {
-  return (*(int *)a - *(int *)b);
-}
-
 int av2_remove_duplicates(int *centroids, int num_centroids) {
-  int num_unique;  // number of unique centroids
-  int i;
-  qsort(centroids, num_centroids, sizeof(*centroids), int_comparer);
+  if (num_centroids <= 1) return 1;
+  // Sort the palette-sized list in place in ascending order.
+  for (int i = 1; i < num_centroids; ++i) {
+    const int value = centroids[i];
+    int j = i;
+    while (j > 0 && centroids[j - 1] > value) {
+      centroids[j] = centroids[j - 1];
+      --j;
+    }
+    centroids[j] = value;
+  }
   // Remove duplicates.
-  num_unique = 1;
-  for (i = 1; i < num_centroids; ++i) {
+  int num_unique = 1;
+  for (int i = 1; i < num_centroids; ++i) {
     if (centroids[i] != centroids[i - 1]) {  // found a new unique centroid
       centroids[num_unique++] = centroids[i];
     }

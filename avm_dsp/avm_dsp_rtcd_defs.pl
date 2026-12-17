@@ -260,7 +260,7 @@ add_proto qw/void avm_highbd_blend_a64_d16_mask/, "uint16_t *dst, uint32_t dst_s
 specialize "avm_highbd_blend_a64_mask", qw/sse4_1/;
 specialize "avm_highbd_blend_a64_hmask", qw/sse4_1/;
 specialize "avm_highbd_blend_a64_vmask", qw/sse4_1/;
-specialize "avm_highbd_blend_a64_d16_mask", qw/sse4_1 avx2/;
+specialize "avm_highbd_blend_a64_d16_mask", qw/sse4_1 avx2 neon/;
 
 #
 # Block subtraction

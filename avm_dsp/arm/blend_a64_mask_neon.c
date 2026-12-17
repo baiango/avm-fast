@@ -12,6 +12,7 @@
 
 #include <arm_neon.h>
 #include <assert.h>
+#include <string.h>
 
 #include "avm/avm_integer.h"
 #include "avm_dsp/avm_dsp_common.h"
@@ -20,6 +21,7 @@
 #include "avm_dsp/arm/mem_neon.h"
 #include "avm_ports/mem.h"
 #include "config/avm_dsp_rtcd.h"
+#include "av2/common/convolve.h"
 
 uint8x8_t alpha_blend_a64_d16_u16x8(uint16x8_t m, uint16x8_t a, uint16x8_t b,
                                     uint16x8_t round_offset) {
@@ -411,6 +413,259 @@ void avm_blend_a64_mask_neon(uint8_t *dst, uint32_t dst_stride,
         dst += 2 * dst_stride;
         h -= 2;
       } while (h != 0);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// High-bit-depth A64 d16 mask blend.
+// ---------------------------------------------------------------------------
+
+static INLINE uint16x4_t load_mask_u8x4_to_u16x4(const uint8_t *p) {
+  uint32_t v;
+  memcpy(&v, p, sizeof(v));
+  const uint8x8_t b = vreinterpret_u8_u32(vdup_n_u32(v));
+  return vget_low_u16(vmovl_u8(b));
+}
+
+static INLINE void load_mask_pair_u8x8_to_u16x8(const uint8_t *p,
+                                                uint16x8_t *even,
+                                                uint16x8_t *odd) {
+  const uint8x8x2_t d = vld2_u8(p);
+  *even = vmovl_u8(d.val[0]);
+  *odd = vmovl_u8(d.val[1]);
+}
+
+static INLINE void load_mask_pair_u8x4_to_u16x4(const uint8_t *p,
+                                                uint16x4_t *even,
+                                                uint16x4_t *odd) {
+  const uint8x8_t b = vld1_u8(p);
+  const uint8x8_t ev8 = vuzp1_u8(b, b);
+  const uint8x8_t od8 = vuzp2_u8(b, b);
+  *even = vget_low_u16(vmovl_u8(ev8));
+  *odd = vget_low_u16(vmovl_u8(od8));
+}
+
+static INLINE int16x4_t highbd_d16_4(uint16x4_t m, uint16x4_t a,
+                                     uint16x4_t b, int32x4_t v_off,
+                                     int32x4_t v_half, int32x4_t v_negshift,
+                                     int16x4_t v_zero, int16x4_t v_sat) {
+  const uint16x4_t m_inv = vsub_u16(vdup_n_u16(AVM_BLEND_A64_MAX_ALPHA), m);
+  uint32x4_t sum = vmull_u16(m, a);
+  sum = vmlal_u16(sum, m_inv, b);
+  int32x4_t res = vreinterpretq_s32_u32(
+      vshrq_n_u32(sum, AVM_BLEND_A64_ROUND_BITS));
+  res = vshlq_s32(vaddq_s32(vsubq_s32(res, v_off), v_half), v_negshift);
+  int16x4_t r = vqmovn_s32(res);
+  r = vmax_s16(r, v_zero);
+  r = vmin_s16(r, v_sat);
+  return r;
+}
+
+static INLINE int16x8_t highbd_d16_8(uint16x8_t m, uint16x8_t a,
+                                     uint16x8_t b, int32x4_t v_off,
+                                     int32x4_t v_half, int32x4_t v_negshift,
+                                     int16x8_t v_zero, int16x8_t v_sat) {
+  const uint16x8_t m_inv = vsubq_u16(vdupq_n_u16(AVM_BLEND_A64_MAX_ALPHA), m);
+  uint32x4_t sum_lo = vmull_u16(vget_low_u16(m), vget_low_u16(a));
+  uint32x4_t sum_hi = vmull_u16(vget_high_u16(m), vget_high_u16(a));
+  sum_lo = vmlal_u16(sum_lo, vget_low_u16(m_inv), vget_low_u16(b));
+  sum_hi = vmlal_u16(sum_hi, vget_high_u16(m_inv), vget_high_u16(b));
+  int32x4_t res_lo = vreinterpretq_s32_u32(
+      vshrq_n_u32(sum_lo, AVM_BLEND_A64_ROUND_BITS));
+  int32x4_t res_hi = vreinterpretq_s32_u32(
+      vshrq_n_u32(sum_hi, AVM_BLEND_A64_ROUND_BITS));
+  res_lo = vshlq_s32(vaddq_s32(vsubq_s32(res_lo, v_off), v_half), v_negshift);
+  res_hi = vshlq_s32(vaddq_s32(vsubq_s32(res_hi, v_off), v_half), v_negshift);
+  int16x8_t r = vcombine_s16(vqmovn_s32(res_lo), vqmovn_s32(res_hi));
+  r = vmaxq_s16(r, v_zero);
+  r = vminq_s16(r, v_sat);
+  return r;
+}
+
+static INLINE uint16_t highbd_d16_scalar(int m, uint16_t s0, uint16_t s1,
+                                         int32_t round_offset, int round_bits,
+                                         unsigned int saturation_value) {
+  int32_t res = ((m * s0 + (AVM_BLEND_A64_MAX_ALPHA - m) * s1) >>
+                 AVM_BLEND_A64_ROUND_BITS);
+  res -= round_offset;
+  const unsigned int v = negative_to_zero(ROUND_POWER_OF_TWO(res, round_bits));
+  return (uint16_t)AVMMIN(v, saturation_value);
+}
+
+void avm_highbd_blend_a64_d16_mask_neon(
+    uint16_t *dst, uint32_t dst_stride, const CONV_BUF_TYPE *src0,
+    uint32_t src0_stride, const CONV_BUF_TYPE *src1, uint32_t src1_stride,
+    const uint8_t *mask, uint32_t mask_stride, int w, int h, int subw, int subh,
+    ConvolveParams *conv_params, const int bd) {
+  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
+  const int round_offset = (1 << (offset_bits - conv_params->round_1)) +
+                           (1 << (offset_bits - conv_params->round_1 - 1));
+  const int round_bits =
+      2 * FILTER_BITS - conv_params->round_0 - conv_params->round_1;
+
+  assert(IMPLIES(src0 == dst, src0_stride == dst_stride));
+  assert(IMPLIES(src1 == dst, src1_stride == dst_stride));
+  assert(h >= 1);
+  assert(w >= 1);
+  assert(IS_POWER_OF_TWO(h));
+  assert(IS_POWER_OF_TWO(w));
+
+  unsigned int saturation_value;
+  switch (bd) {
+    case 8:
+    default: saturation_value = 255; break;
+    case 10: saturation_value = 1023; break;
+    case 12: saturation_value = 4095; break;
+  }
+  const int32x4_t v_off = vdupq_n_s32(round_offset);
+  const int32x4_t v_half =
+      vdupq_n_s32(round_bits > 0 ? 1 << (round_bits - 1) : 0);
+  const int32x4_t v_negshift = vdupq_n_s32(-round_bits);
+  const int16x8_t v_zero8 = vdupq_n_s16(0);
+  const int16x4_t v_zero4 = vdup_n_s16(0);
+  const int16x8_t v_sat8 = vdupq_n_s16((int16_t)saturation_value);
+  const int16x4_t v_sat4 = vdup_n_s16((int16_t)saturation_value);
+
+  if (subw == 0 && subh == 0) {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        const uint16x8_t m = vmovl_u8(vld1_u8(mask + j));
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        const int16x8_t r =
+            highbd_d16_8(m, s0, s1, v_off, v_half, v_negshift, v_zero8, v_sat8);
+        vst1q_u16(dst + j, vreinterpretq_u16_s16(r));
+      }
+      if (j + 4 <= w) {
+        const uint16x4_t m = load_mask_u8x4_to_u16x4(mask + j);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        const int16x4_t r =
+            highbd_d16_4(m, s0, s1, v_off, v_half, v_negshift, v_zero4, v_sat4);
+        vst1_u16(dst + j, vreinterpret_u16_s16(r));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        dst[j] = highbd_d16_scalar(mask[j], src0[j], src1[j], round_offset,
+                                   round_bits, saturation_value);
+      }
+      mask += mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  } else if (subw == 1 && subh == 1) {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        uint16x8_t e0, o0, e1, o1;
+        load_mask_pair_u8x8_to_u16x8(mask + 2 * j, &e0, &o0);
+        load_mask_pair_u8x8_to_u16x8(mask + mask_stride + 2 * j, &e1, &o1);
+        const uint16x8_t m = vrshrq_n_u16(
+            vaddq_u16(vaddq_u16(e0, o0), vaddq_u16(e1, o1)), 2);
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        const int16x8_t r =
+            highbd_d16_8(m, s0, s1, v_off, v_half, v_negshift, v_zero8, v_sat8);
+        vst1q_u16(dst + j, vreinterpretq_u16_s16(r));
+      }
+      if (j + 4 <= w) {
+        uint16x4_t e0, o0, e1, o1;
+        load_mask_pair_u8x4_to_u16x4(mask + 2 * j, &e0, &o0);
+        load_mask_pair_u8x4_to_u16x4(mask + mask_stride + 2 * j, &e1, &o1);
+        const uint16x4_t m =
+            vrshr_n_u16(vadd_u16(vadd_u16(e0, o0), vadd_u16(e1, o1)), 2);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        const int16x4_t r =
+            highbd_d16_4(m, s0, s1, v_off, v_half, v_negshift, v_zero4, v_sat4);
+        vst1_u16(dst + j, vreinterpret_u16_s16(r));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        const int m = ROUND_POWER_OF_TWO(
+            mask[2 * j] + mask[2 * j + 1] + mask[mask_stride + 2 * j] +
+                mask[mask_stride + 2 * j + 1],
+            2);
+        dst[j] = highbd_d16_scalar(m, src0[j], src1[j], round_offset,
+                                   round_bits, saturation_value);
+      }
+      mask += 2 * mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  } else if (subw == 1 && subh == 0) {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        uint16x8_t e0, o0;
+        load_mask_pair_u8x8_to_u16x8(mask + 2 * j, &e0, &o0);
+        const uint16x8_t m = vrshrq_n_u16(vaddq_u16(e0, o0), 1);
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        const int16x8_t r =
+            highbd_d16_8(m, s0, s1, v_off, v_half, v_negshift, v_zero8, v_sat8);
+        vst1q_u16(dst + j, vreinterpretq_u16_s16(r));
+      }
+      if (j + 4 <= w) {
+        uint16x4_t e0, o0;
+        load_mask_pair_u8x4_to_u16x4(mask + 2 * j, &e0, &o0);
+        const uint16x4_t m = vrshr_n_u16(vadd_u16(e0, o0), 1);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        const int16x4_t r =
+            highbd_d16_4(m, s0, s1, v_off, v_half, v_negshift, v_zero4, v_sat4);
+        vst1_u16(dst + j, vreinterpret_u16_s16(r));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        const int m = AVM_BLEND_AVG(mask[2 * j], mask[2 * j + 1]);
+        dst[j] = highbd_d16_scalar(m, src0[j], src1[j], round_offset,
+                                   round_bits, saturation_value);
+      }
+      mask += mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
+    }
+  } else {
+    for (int i = 0; i < h; ++i) {
+      int j = 0;
+      for (; j + 8 <= w; j += 8) {
+        const uint16x8_t m = vrshrq_n_u16(
+            vaddq_u16(vmovl_u8(vld1_u8(mask + j)),
+                      vmovl_u8(vld1_u8(mask + mask_stride + j))),
+            1);
+        const uint16x8_t s0 = vld1q_u16(src0 + j);
+        const uint16x8_t s1 = vld1q_u16(src1 + j);
+        const int16x8_t r =
+            highbd_d16_8(m, s0, s1, v_off, v_half, v_negshift, v_zero8, v_sat8);
+        vst1q_u16(dst + j, vreinterpretq_u16_s16(r));
+      }
+      if (j + 4 <= w) {
+        const uint16x4_t m = vrshr_n_u16(
+            vadd_u16(load_mask_u8x4_to_u16x4(mask + j),
+                     load_mask_u8x4_to_u16x4(mask + mask_stride + j)),
+            1);
+        const uint16x4_t s0 = vld1_u16(src0 + j);
+        const uint16x4_t s1 = vld1_u16(src1 + j);
+        const int16x4_t r =
+            highbd_d16_4(m, s0, s1, v_off, v_half, v_negshift, v_zero4, v_sat4);
+        vst1_u16(dst + j, vreinterpret_u16_s16(r));
+        j += 4;
+      }
+      for (; j < w; ++j) {
+        const int m = AVM_BLEND_AVG(mask[j], mask[mask_stride + j]);
+        dst[j] = highbd_d16_scalar(m, src0[j], src1[j], round_offset,
+                                   round_bits, saturation_value);
+      }
+      mask += 2 * mask_stride;
+      src0 += src0_stride;
+      src1 += src1_stride;
+      dst += dst_stride;
     }
   }
 }

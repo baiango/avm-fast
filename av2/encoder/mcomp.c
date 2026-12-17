@@ -418,28 +418,15 @@ static const uint16_t
       0x0108,
     };
 
-static INLINE int get_vq_col_mvd_cost(const MvCosts *mv_costs,
-                                      const MvSubpelPrecision pb_mv_precision,
+static INLINE int get_vq_col_mvd_cost(const MvCostView *cost_view,
                                       const int max_coded_value, int col,
-                                      int max_trunc_unary_value,
-                                      int is_ibc_cost,
-                                      const IntraBCMvCosts *dv_costs) {
+                                      int max_trunc_unary_value) {
   int cost = 0;
   int max_idx_bits = AVMMIN(max_coded_value, max_trunc_unary_value);
   assert(max_idx_bits > 0);
   const int coded_col =
       col > max_trunc_unary_value ? max_trunc_unary_value : col;
-  cost =
-      is_ibc_cost
-          ? (dv_costs
-                 ? dv_costs
-                       ->dv_col_mv_greater_flags_costs[pb_mv_precision]
-                                                      [max_idx_bits][coded_col]
-                 : mv_costs
-                       ->dv_col_mv_greater_flags_costs[pb_mv_precision]
-                                                      [max_idx_bits][coded_col])
-          : mv_costs->col_mv_greater_flags_costs[pb_mv_precision][max_idx_bits]
-                                                [coded_col];
+  cost = cost_view->col_mv_greater_flags_costs[max_idx_bits][coded_col];
   if (max_coded_value > max_trunc_unary_value && col >= max_trunc_unary_value) {
     const int remainder = col - max_trunc_unary_value;
     int length;
@@ -457,33 +444,33 @@ static INLINE int get_vq_col_mvd_cost(const MvCosts *mv_costs,
   return cost;
 }
 
-static INLINE int get_vq_amvd_cost(const MV mv_diff, const MvCosts *mv_costs) {
+static INLINE int get_vq_amvd_cost(const MV mv_diff,
+                                   const MvCostView *cost_view) {
   int total_cost = 0;
   const MV mv_diff_index = { get_index_from_amvd_mvd(mv_diff.row),
                              get_index_from_amvd_mvd(mv_diff.col) };
   assert(abs(mv_diff_index.row) <= MAX_AMVD_INDEX);
   assert(abs(mv_diff_index.col) <= MAX_AMVD_INDEX);
   total_cost +=
-      mv_costs
+      cost_view
           ->amvd_index_mag_cost[abs(mv_diff_index.row)][abs(mv_diff_index.col)];
   if (mv_diff_index.row) {
     int sign = mv_diff_index.row < 0;
-    total_cost += mv_costs->amvd_index_sign_cost[0][sign];
+    total_cost += cost_view->amvd_index_sign_cost[0][sign];
   }
   if (mv_diff_index.col) {
     int sign = mv_diff_index.col < 0;
-    total_cost += mv_costs->amvd_index_sign_cost[1][sign];
+    total_cost += cost_view->amvd_index_sign_cost[1][sign];
   }
   return total_cost;
 }
 
 static INLINE int get_vq_mvd_cost(const MV mv_diff,
                                   const MvSubpelPrecision pb_mv_precision,
-                                  const MvCosts *mv_costs, int is_adaptive_mvd,
-                                  int is_ibc_cost,
-                                  const IntraBCMvCosts *dv_costs) {
+                                  const MvCostView *cost_view,
+                                  int is_adaptive_mvd) {
   if (is_adaptive_mvd) {
-    return get_vq_amvd_cost(mv_diff, mv_costs);
+    return get_vq_amvd_cost(mv_diff, cost_view);
   }
   int total_cost = 0;
   int start_lsb = (MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision);
@@ -492,12 +479,9 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
 
   const int shell_index = (scaled_mv_diff.row) + (scaled_mv_diff.col);
   assert(shell_index <= ((2 * MV_MAX) >> start_lsb));
-  const int *nmv_joint_shell_cost =
-      is_ibc_cost ? (dv_costs ? dv_costs->dv_joint_shell_cost[pb_mv_precision]
-                              : mv_costs->dv_joint_shell_cost[pb_mv_precision])
-                  : (mv_costs->nmv_joint_shell_cost[pb_mv_precision]);
-  assert(nmv_joint_shell_cost);
-  total_cost += nmv_joint_shell_cost[shell_index];
+  const int *joint_shell_cost = cost_view->joint_shell_cost;
+  assert(joint_shell_cost);
+  total_cost += joint_shell_cost[shell_index];
 
   assert(scaled_mv_diff.col <= shell_index);
   assert(IMPLIES(shell_index == 0, scaled_mv_diff.col == 0));
@@ -514,9 +498,8 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
     assert(this_pair_index <= maximum_pair_index);
     // Encode the pair index
     if (maximum_pair_index > 0) {
-      col_cost += get_vq_col_mvd_cost(
-          mv_costs, pb_mv_precision, maximum_pair_index, this_pair_index,
-          max_trunc_unary_value, is_ibc_cost, dv_costs);
+      col_cost += get_vq_col_mvd_cost(cost_view, maximum_pair_index,
+                                      this_pair_index, max_trunc_unary_value);
     }
     const int col_side = col_mvd > row_mvd;
     const int skip_coding_col_bit = col_mvd == row_mvd;
@@ -533,17 +516,7 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
                               ? shell_class
                               : NUM_CTX_COL_MV_INDEX - 1;
       assert(context_index < NUM_CTX_COL_MV_INDEX);
-      col_cost +=
-          is_ibc_cost
-              ? (dv_costs ? dv_costs->dv_col_mv_index_cost[pb_mv_precision]
-                                                          [context_index]
-                                                          [col_side]
-                          : mv_costs->dv_col_mv_index_cost[pb_mv_precision]
-                                                          [context_index]
-                                                          [col_side])
-
-              : mv_costs->col_mv_index_cost[pb_mv_precision][context_index]
-                                           [col_side];
+      col_cost += cost_view->col_mv_index_cost[context_index][col_side];
     }
   }
   total_cost += col_cost;
@@ -552,20 +525,17 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   // original component signs.
   const int row_cat = (mv_diff.row > 0) - (mv_diff.row < 0) + 1;
   const int col_cat = (mv_diff.col > 0) - (mv_diff.col < 0) + 1;
-  const int *sign_cost_grid =
-      is_ibc_cost ? (dv_costs ? dv_costs->dv_sign_cost_grid[pb_mv_precision]
-                              : mv_costs->dv_sign_cost_grid[pb_mv_precision])
-                  : mv_costs->nmv_sign_cost_grid;
-  total_cost += sign_cost_grid[row_cat * 3 + col_cat];
+  total_cost += cost_view->sign_cost_grid[row_cat * 3 + col_cat];
 
   // printf(" total cost = %d \n", total_cost);
   return total_cost;
 }
 
-static INLINE int get_mv_cost_with_precision(
-    const MV mv, const MV ref_mv, const MvSubpelPrecision pb_mv_precision,
-    const int is_adaptive_mvd, const int is_ibc_cost, const MvCosts *mv_costs,
-    int weight, int round_bits) {
+static INLINE int get_mv_cost_with_view(const MV mv, const MV ref_mv,
+                                        const MvSubpelPrecision pb_mv_precision,
+                                        const int is_adaptive_mvd,
+                                        const MvCostView *cost_view, int weight,
+                                        int round_bits) {
   MV low_prec_ref_mv = ref_mv;
   if (!is_adaptive_mvd && pb_mv_precision < MV_PRECISION_HALF_PEL)
     lower_mv_precision(&low_prec_ref_mv, pb_mv_precision);
@@ -575,8 +545,8 @@ static INLINE int get_mv_cost_with_precision(
                  is_this_mv_precision_compliant(diff, pb_mv_precision)));
 
   return (int)ROUND_POWER_OF_TWO_64(
-      (int64_t)get_vq_mvd_cost(diff, pb_mv_precision, mv_costs, is_adaptive_mvd,
-                               is_ibc_cost, NULL) *
+      (int64_t)get_vq_mvd_cost(diff, pb_mv_precision, cost_view,
+                               is_adaptive_mvd) *
           weight,
       round_bits);
 }
@@ -585,9 +555,10 @@ static INLINE int get_intrabc_mv_cost_with_precision(
     const MV diff, const IntraBCMvCosts *dv_costs, int weight, int round_bits,
     MvSubpelPrecision precision) {
   if (dv_costs) {
+    MvCostView cost_view;
+    bind_mv_cost_view(&cost_view, NULL, precision, 1, dv_costs);
     return (int)ROUND_POWER_OF_TWO_64(
-        (int64_t)get_vq_mvd_cost(diff, precision, NULL, 0, 1, dv_costs) *
-            weight,
+        (int64_t)get_vq_mvd_cost(diff, precision, &cost_view, 0) * weight,
         round_bits);
   }
   return 0;
@@ -616,9 +587,10 @@ int av2_mv_bit_cost(const MV *mv, const MV *ref_mv,
   // For ibc block this function should not be called
   const int is_ibc_cost = 0;
 
-  return get_mv_cost_with_precision(*mv, *ref_mv, pb_mv_precision,
-                                    is_adaptive_mvd, is_ibc_cost, mv_costs,
-                                    weight, 7);
+  MvCostView cost_view;
+  bind_mv_cost_view(&cost_view, mv_costs, pb_mv_precision, is_ibc_cost, NULL);
+  return get_mv_cost_with_view(*mv, *ref_mv, pb_mv_precision, is_adaptive_mvd,
+                               &cost_view, weight, 7);
 }
 
 int av2_intrabc_mv_bit_cost(const MV *mv, const MV *ref_mv,
@@ -650,10 +622,10 @@ static INLINE int mv_err_cost(const MV mv,
 
   switch (mv_cost_type) {
     case MV_COST_ENTROPY:
-      return get_mv_cost_with_precision(
+      return get_mv_cost_with_view(
           mv, ref_mv, mv_cost_params->pb_mv_precision,
-          mv_cost_params->is_adaptive_mvd, mv_cost_params->is_ibc_cost,
-          mv_costs, mv_costs->errorperbit,
+          mv_cost_params->is_adaptive_mvd, &mv_cost_params->mv_cost_view,
+          mv_costs->errorperbit,
           RDDIV_BITS + AV2_PROB_COST_SHIFT - RD_EPB_SHIFT +
               PIXEL_TRANSFORM_ERROR_SCALE);
 
@@ -695,9 +667,9 @@ static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
   switch (mv_cost_type) {
     case MV_COST_ENTROPY:
       return ROUND_POWER_OF_TWO(
-          (unsigned)get_vq_mvd_cost(diff, pb_mv_precision, mv_costs,
-                                    mv_cost_params->is_adaptive_mvd,
-                                    mv_cost_params->is_ibc_cost, NULL) *
+          (unsigned)get_vq_mvd_cost(diff, pb_mv_precision,
+                                    &mv_cost_params->mv_cost_view,
+                                    mv_cost_params->is_adaptive_mvd) *
               sad_per_bit,
           AV2_PROB_COST_SHIFT);
     case MV_COST_L1_LOWRES:
@@ -3887,6 +3859,7 @@ int adaptive_mvd_search(const AV2_COMMON *const cm, MACROBLOCKD *xd,
   MB_MODE_INFO *const mbmi = xd->mi[0];
   set_amvd_mv_precision(mbmi, mbmi->max_mv_precision);
   mv_cost_params->pb_mv_precision = mbmi->pb_mv_precision;
+  rebind_mv_cost_view(mv_cost_params);
 
   unsigned int besterr = INT_MAX;
 

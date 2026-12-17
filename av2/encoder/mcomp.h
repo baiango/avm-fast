@@ -71,6 +71,18 @@ typedef struct {
 struct AV2_COMP;
 struct SPEED_FEATURES;
 
+// Precision-bound cost tables for one motion-vector cost source.  Binding
+// these pointers at search setup keeps the inner cost path free of ordinary/
+// DV and precision selection chains.
+typedef struct {
+  const int *joint_shell_cost;
+  const int (*col_mv_greater_flags_costs)[MAX_COL_TRUNCATED_UNARY_VAL + 1];
+  const int (*col_mv_index_cost)[2];
+  const int *sign_cost_grid;
+  const int (*amvd_index_mag_cost)[MAX_AMVD_INDEX + 1];
+  const int (*amvd_index_sign_cost)[2];
+} MvCostView;
+
 typedef struct {
   // The reference mv used to compute the mv cost
   const MV *ref_mv;
@@ -82,6 +94,8 @@ typedef struct {
   MvSubpelPrecision pb_mv_precision;
   int is_adaptive_mvd;
   int is_ibc_cost;
+  // Cost tables bound for mv_costs, pb_mv_precision and is_ibc_cost.
+  MvCostView mv_cost_view;
 } MV_COST_PARAMS;
 
 int av2_mv_sign_cost(const int sign, const int comp, const MvCosts *mv_costs,
@@ -674,6 +688,55 @@ static INLINE int av2_is_subpelmv_in_range(const SubpelMvLimits *mv_limits,
 
 void get_default_ref_bv(int_mv *cur_ref_bv,
                         const FULLPEL_MOTION_SEARCH_PARAMS *fullms_params);
+static INLINE void bind_mv_cost_view(MvCostView *cost_view,
+                                     const MvCosts *mv_costs,
+                                     MvSubpelPrecision pb_mv_precision,
+                                     int is_ibc_cost,
+                                     const IntraBCMvCosts *dv_costs) {
+  if (is_ibc_cost) {
+    if (dv_costs) {
+      cost_view->joint_shell_cost =
+          dv_costs->dv_joint_shell_cost[pb_mv_precision];
+      cost_view->col_mv_greater_flags_costs =
+          dv_costs->dv_col_mv_greater_flags_costs[pb_mv_precision];
+      cost_view->col_mv_index_cost =
+          dv_costs->dv_col_mv_index_cost[pb_mv_precision];
+      cost_view->sign_cost_grid =
+          dv_costs->dv_sign_cost_grid[pb_mv_precision];
+    } else {
+      cost_view->joint_shell_cost =
+          mv_costs->dv_joint_shell_cost[pb_mv_precision];
+      cost_view->col_mv_greater_flags_costs =
+          mv_costs->dv_col_mv_greater_flags_costs[pb_mv_precision];
+      cost_view->col_mv_index_cost =
+          mv_costs->dv_col_mv_index_cost[pb_mv_precision];
+      cost_view->sign_cost_grid =
+          mv_costs->dv_sign_cost_grid[pb_mv_precision];
+    }
+  } else {
+    cost_view->joint_shell_cost =
+        mv_costs->nmv_joint_shell_cost[pb_mv_precision];
+    cost_view->col_mv_greater_flags_costs =
+        mv_costs->col_mv_greater_flags_costs[pb_mv_precision];
+    cost_view->col_mv_index_cost =
+        mv_costs->col_mv_index_cost[pb_mv_precision];
+    cost_view->sign_cost_grid = mv_costs->nmv_sign_cost_grid;
+  }
+  if (mv_costs) {
+    cost_view->amvd_index_mag_cost = mv_costs->amvd_index_mag_cost;
+    cost_view->amvd_index_sign_cost = mv_costs->amvd_index_sign_cost;
+  } else {
+    cost_view->amvd_index_mag_cost = NULL;
+    cost_view->amvd_index_sign_cost = NULL;
+  }
+}
+
+static INLINE void rebind_mv_cost_view(MV_COST_PARAMS *mv_cost_params) {
+  bind_mv_cost_view(&mv_cost_params->mv_cost_view, mv_cost_params->mv_costs,
+                    mv_cost_params->pb_mv_precision,
+                    mv_cost_params->is_ibc_cost, NULL);
+}
+
 static INLINE void init_mv_cost_params(MV_COST_PARAMS *mv_cost_params,
                                        const MvCosts *mv_costs,
                                        int is_adaptive_mvd, const MV *ref_mv,
@@ -689,6 +752,8 @@ static INLINE void init_mv_cost_params(MV_COST_PARAMS *mv_cost_params,
   mv_cost_params->is_adaptive_mvd = is_adaptive_mvd;
 
   mv_cost_params->is_ibc_cost = is_ibc_cost;
+  bind_mv_cost_view(&mv_cost_params->mv_cost_view, mv_costs, pb_mv_precision,
+                    is_ibc_cost, NULL);
 }
 
 // Check if the MV is valid for IBC mode

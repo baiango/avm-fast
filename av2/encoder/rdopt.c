@@ -7568,6 +7568,10 @@ static AVM_INLINE void rd_pick_skip_mode(
     av2_rd_cost_update(x->rdmult, best_rd_cost);
   }
   search_state->best_rd = best_rd_cost->rdcost;
+  const int skip_txfm_ctx = av2_get_skip_txfm_context(xd);
+  const int min_residual_rate =
+      AVMMIN(mode_costs->skip_txfm_cost[skip_txfm_ctx][0],
+             mode_costs->skip_txfm_cost[skip_txfm_ctx][1]);
 
   for (int8_t rf_idx = 0; rf_idx < cpi->common.ref_frames_info.num_total_refs;
        ++rf_idx) {
@@ -7618,6 +7622,16 @@ static AVM_INLINE void rd_pick_skip_mode(
       continue;
     }
 
+    // Reject on mandatory syntax alone before building predictors. This
+    // mirrors av2_txfm_search()'s zero-distortion lower bound exactly.
+    const int mode_rate =
+        mode_costs->skip_mode_cost[skip_mode_ctx][1] +
+        get_skip_drl_cost(cpi->common.features.max_drl_bits, mbmi, x);
+    if (RDCOST(x->rdmult, mode_rate + min_residual_rate, 0) >=
+        search_state->best_rd) {
+      continue;
+    }
+
     set_ref_ptrs(cm, xd, mbmi->ref_frame[0], mbmi->ref_frame[1]);
     for (int i = 0; i < num_planes; i++) {
       xd->plane[i].pre[0] = yv12_mb[COMPACT_INDEX0_NRS(mbmi->ref_frame[0])][i];
@@ -7638,15 +7652,7 @@ static AVM_INLINE void rd_pick_skip_mode(
     av2_invalid_rd_stats(&skip_mode_rd_stats_y);
     av2_invalid_rd_stats(&skip_mode_rd_stats_uv);
 
-    skip_mode_rd_stats.rate = mode_costs->skip_mode_cost[skip_mode_ctx][1];
-
-    // add ref_mv_idx rate
-    // MB_MODE_INFO_EXT *const mbmi_ext = x->mbmi_ext;
-    // add ref_mv_idx rate
-    const int drl_cost =
-        get_skip_drl_cost(cpi->common.features.max_drl_bits, mbmi, x);
-
-    skip_mode_rd_stats.rate += drl_cost;
+    skip_mode_rd_stats.rate = mode_rate;
 
     // Do transform search
     if (av2_txfm_search(cpi, x, bsize, &skip_mode_rd_stats,

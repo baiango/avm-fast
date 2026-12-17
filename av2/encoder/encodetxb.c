@@ -1868,8 +1868,6 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
     cost = coeff_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][0];
   }
 
-  av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
-
   const int bob_code = p->bobs[block];
   const int is_inter = is_inter_block(xd->mi[0], xd->tree_type);
   const int is_fsc = ((cm->seq_params.enable_fsc &&
@@ -1882,6 +1880,65 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
   cost += get_cctx_type_cost(cm, x, xd, plane, tx_size, block, cctx_type);
   cost += get_eob_cost(eob, eob_costs, coeff_costs, is_inter, tx_size);
 
+  if (eob == 1 && qcoeff[scan[0]] != 0) {
+    // A single non-zero coefficient always has context 0 (derived from zero
+    // neighbours), so derive its price without building the levels grid or
+    // running the neighbour-context scan.
+    const int pos = scan[0];
+    const tran_low_t v = qcoeff[pos];
+    const int sign = AVMSIGN(v);
+    const int level = (v ^ sign) - sign;
+    const int row = pos >> bwl;
+    const int col = pos - (row << bwl);
+    const int limits = get_lf_limits(row, col, tx_class, plane);
+    const int coeff_ctx = 0;
+    int hr_level = 0;
+    if (plane > 0) {
+      if (limits) {
+        cost += coeff_costs
+                    ->base_lf_eob_cost_uv[coeff_ctx]
+                                         [AVMMIN(level, LF_BASE_SYMBOLS - 1) -
+                                          1];
+      } else {
+        cost +=
+            coeff_costs->base_eob_cost_uv[coeff_ctx][AVMMIN(level, 3) - 1];
+      }
+      if (limits) {
+        if (level > LF_NUM_BASE_LEVELS)
+          cost += get_br_lf_cost_uv(level, 0, &hr_level);
+      } else if (level > NUM_BASE_LEVELS) {
+        cost += get_br_cost(level, coeff_costs->lps_cost_uv[0], 0, &hr_level);
+      }
+    } else {
+      if (limits) {
+        cost += coeff_costs
+                    ->base_lf_eob_cost[coeff_ctx]
+                                      [AVMMIN(level, LF_BASE_SYMBOLS - 1) - 1];
+      } else {
+        cost += coeff_costs->base_eob_cost[coeff_ctx][AVMMIN(level, 3) - 1];
+      }
+      if (limits) {
+        if (level > LF_NUM_BASE_LEVELS) {
+          const int ctx = get_br_ctx_lf_eob(pos, tx_class);
+          cost +=
+              get_br_lf_cost(level, coeff_costs->lps_lf_cost[ctx], 0, &hr_level);
+        }
+      } else if (level > NUM_BASE_LEVELS) {
+        cost += get_br_cost(level, coeff_costs->lps_cost[0], 0, &hr_level);
+      }
+    }
+    const int dc_sign_ctx = txb_ctx->dc_sign_ctx;
+    const int sign01 = (sign ^ sign) - sign;
+    if (plane == AVM_PLANE_V) {
+      cost +=
+          coeff_costs->v_dc_sign_cost[xd->tmp_sign[pos]][dc_sign_ctx][sign01];
+    } else {
+      cost += coeff_costs->dc_sign_cost[0][dc_sign_ctx][sign01];
+    }
+    return cost;
+  }
+
+  av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
   av2_get_nz_map_contexts(levels, scan, eob, tx_size, tx_class, coeff_contexts,
                           plane);
 

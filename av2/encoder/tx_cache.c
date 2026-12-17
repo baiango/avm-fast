@@ -67,6 +67,29 @@ static AVM_INLINE uint32_t crc32c_u64_c(uint32_t crc, uint64_t v) {
 #endif
 }
 
+// The CRC-32C state update is linear over GF(2), so processing the masked
+// input from the second seed differs from processing the raw input from the
+// first seed by a constant that depends only on the number of words. The
+// table holds that difference for the power-of-two word counts of transform
+// sizes (1 to 1024 words).
+static const uint32_t tx_cache_crc_delta[11] = {
+  0x4e5afc30u, 0x5ae46e07u, 0x3bba76dau, 0xa90c387au, 0xe15415afu, 0x0ba6500eu,
+  0xb1396c5au, 0xd48e3f2bu, 0x87877c80u, 0xe7efab1du, 0x8e6eb903u,
+};
+
+static uint32_t tx_cache_residual_crc_delta(int nwords) {
+  if (nwords > 0 && (nwords & (nwords - 1)) == 0) {
+    const int log2 = __builtin_ctz((unsigned)nwords);
+    if (log2 <
+        (int)(sizeof(tx_cache_crc_delta) / sizeof(tx_cache_crc_delta[0])))
+      return tx_cache_crc_delta[log2];
+  }
+  uint32_t crc = 0x9E3779B9u ^ 0xFFFFFFFFu;
+  for (int i = 0; i < nwords; ++i)
+    crc = crc32c_u64_c(crc, 0xA5A5A5A5A5A5A5A5ULL);
+  return crc;
+}
+
 // Dual-stream CRC-32C over the residual, the quantizer and the entropy
 // contexts.
 uint64_t av2_tx_cache_hash_c(const int16_t *residual, int stride, int tx_w,
@@ -75,16 +98,16 @@ uint64_t av2_tx_cache_hash_c(const int16_t *residual, int stride, int tx_w,
   assert(stride >= tx_w);  // else rows overlap and distinct residuals alias
   assert((tx_w & 3) == 0);
   uint32_t crc_lo = 0xFFFFFFFFu;
-  uint32_t crc_hi = 0x9E3779B9u;
   for (int r = 0; r < tx_h; ++r) {
     const int16_t *row = residual + (size_t)r * stride;
     for (int c = 0; c < tx_w; c += 4) {
       uint64_t v;
       memcpy(&v, &row[c], sizeof(v));
       crc_lo = crc32c_u64_c(crc_lo, v);
-      crc_hi = crc32c_u64_c(crc_hi, v ^ 0xA5A5A5A5A5A5A5A5ULL);
     }
   }
+  const int nwords = (tx_w >> 2) * tx_h;
+  uint32_t crc_hi = crc_lo ^ tx_cache_residual_crc_delta(nwords);
   const uint64_t meta0 = ((uint64_t)qindex << 32) |
                          ((uint64_t)txb_skip_ctx << 16) | (uint32_t)dc_sign_ctx;
   const uint64_t meta1 = ((uint64_t)tx_w << 32) | (uint32_t)tx_h;

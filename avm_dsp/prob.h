@@ -225,6 +225,15 @@ static INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val, int nsymbs) {
     const avm_cdf_prob c = cdf[0];
     cdf[0] = (avm_cdf_prob)(val == 0 ? c - (c >> rate)
                                      : c + ((CDF_PROB_TOP - c) >> rate));
+  } else if (nsymbs == 3) {
+    const avm_cdf_prob c0 = cdf[0];
+    const avm_cdf_prob c1 = cdf[1];
+    cdf[0] = (avm_cdf_prob)(val == 0
+                                ? c0 - (c0 >> rate)
+                                : c0 + ((CDF_PROB_TOP - c0) >> rate));
+    cdf[1] = (avm_cdf_prob)(val == 2
+                                ? c1 + ((CDF_PROB_TOP - c1) >> rate)
+                                : c1 - (c1 >> rate));
   } else {
     for (i = 0; i < val && i < nsymbs - 1; ++i) {
       cdf[i] = (avm_cdf_prob)(cdf[i] + ((CDF_PROB_TOP - cdf[i]) >> rate));

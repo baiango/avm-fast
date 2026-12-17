@@ -3086,18 +3086,48 @@ typedef struct LevelBanksRDO {
   WARP_PARAM_BANK curr_level_warp_bank;
   //! The best warp level bank from the rdopt process.
   WARP_PARAM_BANK best_level_warp_bank;
+  //! Bank progress counters at entry, used to skip unchanged restores.
+  int curr_rmb_sb_hits;
+  int curr_remain_hits;
+  int curr_rmb_unit_hits;
+  int curr_wpb_sb_hits;
+  //! Whether best_level_bank / best_level_warp_bank were updated.
+  bool best_valid;
+  bool best_ref_copied;
+  bool best_warp_copied;
 } LevelBanksRDO;
+
+static AVM_INLINE bool ref_bank_changed(const MACROBLOCKD *xd,
+                                        const LevelBanksRDO *level_banks) {
+  return xd->ref_mv_bank.rmb_sb_hits != level_banks->curr_rmb_sb_hits ||
+         xd->ref_mv_bank.remain_hits != level_banks->curr_remain_hits ||
+         xd->ref_mv_bank.rmb_unit_hits != level_banks->curr_rmb_unit_hits;
+}
+
+static AVM_INLINE bool warp_bank_changed(const MACROBLOCKD *xd,
+                                         const LevelBanksRDO *level_banks) {
+  return xd->warp_param_bank.wpb_sb_hits != level_banks->curr_wpb_sb_hits;
+}
 
 static AVM_INLINE void update_best_level_banks(LevelBanksRDO *level_banks,
                                                const MACROBLOCKD *xd) {
-  level_banks->best_level_bank = xd->ref_mv_bank;
-  level_banks->best_level_warp_bank = xd->warp_param_bank;
+  level_banks->best_valid = true;
+  // The reference-MV bank only advances its hit counters when a slot changes;
+  // the warp bank similarly bumps wpb_sb_hits on every mutation.
+  level_banks->best_ref_copied = ref_bank_changed(xd, level_banks);
+  if (level_banks->best_ref_copied)
+    level_banks->best_level_bank = xd->ref_mv_bank;
+  level_banks->best_warp_copied = warp_bank_changed(xd, level_banks);
+  if (level_banks->best_warp_copied)
+    level_banks->best_level_warp_bank = xd->warp_param_bank;
 }
 
 static AVM_INLINE void restore_level_banks(MACROBLOCKD *xd,
                                            const LevelBanksRDO *level_banks) {
-  xd->ref_mv_bank = level_banks->curr_level_bank;
-  xd->warp_param_bank = level_banks->curr_level_warp_bank;
+  if (ref_bank_changed(xd, level_banks))
+    xd->ref_mv_bank = level_banks->curr_level_bank;
+  if (warp_bank_changed(xd, level_banks))
+    xd->warp_param_bank = level_banks->curr_level_warp_bank;
 }
 
 static AVM_INLINE PARTITION_TYPE get_forced_partition_type(
@@ -6060,12 +6090,16 @@ bool av2_rd_pick_partition(
         !blk_params->has_cols;
   }
 
-  LevelBanksRDO level_banks = {
-    xd->ref_mv_bank,     /* curr_level_bank*/
-    xd->ref_mv_bank,     /* best_level_bank*/
-    xd->warp_param_bank, /* curr_level_warp_bank*/
-    xd->warp_param_bank, /* best_level_warp_bank*/
-  };
+  LevelBanksRDO level_banks;
+  level_banks.curr_level_bank = xd->ref_mv_bank;
+  level_banks.curr_level_warp_bank = xd->warp_param_bank;
+  level_banks.curr_rmb_sb_hits = xd->ref_mv_bank.rmb_sb_hits;
+  level_banks.curr_remain_hits = xd->ref_mv_bank.remain_hits;
+  level_banks.curr_rmb_unit_hits = xd->ref_mv_bank.rmb_unit_hits;
+  level_banks.curr_wpb_sb_hits = xd->warp_param_bank.wpb_sb_hits;
+  level_banks.best_valid = false;
+  level_banks.best_ref_copied = false;
+  level_banks.best_warp_copied = false;
   SimpleMotionData *sms_data =
       av2_get_sms_data_entry(x->sms_bufs, mi_row, mi_col, bsize, cm->sb_size,
                              (int8_t)pc_tree->region_type);
@@ -6329,8 +6363,13 @@ BEGIN_PARTITION_SEARCH:
     apply_partition_size_bias(&best_rdc, bsize,
                               part_search_state.found_best_partition);
   *rd_cost = best_rdc;
-  xd->ref_mv_bank = level_banks.best_level_bank;
-  xd->warp_param_bank = level_banks.best_level_warp_bank;
+  restore_level_banks(xd, &level_banks);
+  if (level_banks.best_valid) {
+    if (level_banks.best_ref_copied)
+      xd->ref_mv_bank = level_banks.best_level_bank;
+    if (level_banks.best_warp_copied)
+      xd->warp_param_bank = level_banks.best_level_warp_bank;
+  }
   pc_tree->rd_cost = best_rdc;
   if (!part_search_state.found_best_partition) {
     av2_invalid_rd_stats(&pc_tree->rd_cost);

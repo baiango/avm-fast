@@ -1435,13 +1435,35 @@ static void ccso_compute_class_err(CcsoCtx *ctx) {
   }
 }
 
+/* Unary code length of each scaled CCSO offset, indexed by offset + 40.
+ * Entries outside the eight-value alphabet have the default length seven. */
+static const uint8_t ccso_offset_unary_bits[4][69] = {
+  {
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 5, 7, 3, 1, 2, 7, 4, 7, 7,
+    7, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+  },
+  {
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 5, 7, 7, 7, 3, 7, 1, 7, 2, 7, 7, 7,
+    4, 7, 7, 7, 7, 7, 7, 7, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+  },
+  {
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 5, 7, 7, 7, 7, 7, 3, 7, 7, 1, 7, 7, 2, 7, 7,
+    7, 7, 7, 4, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 6, 7, 7, 7, 7, 7, 7, 7,
+  },
+  {
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 5, 7, 7, 7, 7, 7, 7, 7, 3, 7, 7, 7, 1, 7, 7, 7, 2, 7,
+    7, 7, 7, 7, 7, 7, 4, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 6,
+  },
+};
+
 /* Count the bits for signaling the offset index */
 static INLINE int count_lut_bits(const CcsoCtx *ctx,
                                  const int8_t *filter_offset) {
-  int ccso_offset_reordered[8] = { 0, 1, -1, 3, -3, 7, -7, -10 };
-  for (int idx = 0; idx < 8; ++idx)
-    ccso_offset_reordered[idx] =
-        ccso_offset_reordered[idx] * ccso_scale[ctx->scale_idx];
+  const uint8_t *const bits = ccso_offset_unary_bits[ctx->scale_idx];
   int temp_bits = 0;
   int num_edge_offset_intervals =
       ctx->ccso_bo_only ? 1 : ctx->max_edge_interval;
@@ -1449,10 +1471,9 @@ static INLINE int count_lut_bits(const CcsoCtx *ctx,
     for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
       for (int band_num = 0; band_num < (1 << ctx->max_band_log2); band_num++) {
         const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
-        for (int idx = 0; idx < 7; ++idx) {
-          temp_bits++;
-          if (ccso_offset_reordered[idx] == filter_offset[lut_idx_ext]) break;
-        }
+        const unsigned int off_idx =
+            (unsigned int)(filter_offset[lut_idx_ext] + 40);
+        temp_bits += off_idx < 69 ? bits[off_idx] : 7;
       }
     }
   }

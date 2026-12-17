@@ -23,6 +23,10 @@
 #include "avm_ports/bitops.h"
 #include "avm_ports/mem.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 typedef uint16_t avm_cdf_prob;
 
 #define EC_PROB_SHIFT 7
@@ -235,10 +239,32 @@ static INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val, int nsymbs) {
                                 ? c1 + ((CDF_PROB_TOP - c1) >> rate)
                                 : c1 - (c1 >> rate));
   } else {
-    for (i = 0; i < val && i < nsymbs - 1; ++i) {
+    const int nlive = nsymbs - 1;
+    i = 0;
+#if defined(__ARM_NEON)
+    if (nsymbs >= 9) {
+      const uint16x8_t lane = { 0, 1, 2, 3, 4, 5, 6, 7 };
+      const uint16x8_t top = vdupq_n_u16(CDF_PROB_TOP);
+      const int16x8_t vneg_rate = vdupq_n_s16((int16_t)-rate);
+      const uint16x8_t vval = vdupq_n_u16((uint16_t)val);
+      while (i + 8 <= nlive) {
+        const uint16x8_t pr = vld1q_u16(cdf + i);
+        const uint16x8_t lane_idx =
+            vaddq_u16(lane, vdupq_n_u16((uint16_t)i));
+        const uint16x8_t mask = vcltq_u16(lane_idx, vval);
+        const uint16x8_t up = vshlq_u16(vsubq_u16(top, pr), vneg_rate);
+        const uint16x8_t down = vshlq_u16(pr, vneg_rate);
+        const uint16x8_t res =
+            vbslq_u16(mask, vaddq_u16(pr, up), vsubq_u16(pr, down));
+        vst1q_u16(cdf + i, res);
+        i += 8;
+      }
+    }
+#endif
+    for (; i < val && i < nlive; ++i) {
       cdf[i] = (avm_cdf_prob)(cdf[i] + ((CDF_PROB_TOP - cdf[i]) >> rate));
     }
-    for (; i < nsymbs - 1; ++i) {
+    for (; i < nlive; ++i) {
       cdf[i] = (avm_cdf_prob)(cdf[i] - (cdf[i] >> rate));
     }
   }

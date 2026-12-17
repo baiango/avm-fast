@@ -61,15 +61,8 @@ get_sse_plane_active_region(AV2_COMMON *const cm, const YV12_BUFFER_CONFIG *a,
   return err;
 }
 
-static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
-                                AV2_COMP *const cpi, int q_offset,
-                                int side_offset, int partial_frame, int plane,
-                                int dir) {
-  MultiThreadInfo *const mt_info = &cpi->mt_info;
-  int num_workers = mt_info->num_workers;
-  AV2_COMMON *const cm = &cpi->common;
-  int64_t filt_err;
-
+static void set_filter_level_params(AV2_COMMON *const cm, int plane, int dir,
+                                    int q_offset, int side_offset) {
   // set base filters for use of av2_get_filter_level when searching for delta_q
   // and delta_side
   switch (plane) {
@@ -96,7 +89,73 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
       cm->lf.delta_q_v = q_offset;
       cm->lf.delta_side_v = side_offset;
       break;
-    default: assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V); return -1;
+    default: assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V); break;
+  }
+}
+
+typedef struct {
+  int plane;
+  int partial_frame;
+  int delta_q_luma[NUM_EDGE_DIRS];
+  int delta_side_luma[NUM_EDGE_DIRS];
+  int delta_q_u;
+  int delta_side_u;
+  int delta_q_v;
+  int delta_side_v;
+  int apply_deblocking_filter[NUM_EDGE_DIRS];
+  int apply_deblocking_filter_u;
+  int apply_deblocking_filter_v;
+} DeblockTrialKey;
+
+typedef struct {
+  DeblockTrialKey key;
+  int64_t sse;
+} DeblockTrialEntry;
+
+#define DEBLOCK_TRIAL_CACHE_SIZE 256
+typedef struct {
+  int count;
+  DeblockTrialEntry entries[DEBLOCK_TRIAL_CACHE_SIZE];
+} DeblockTrialCache;
+
+static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
+                                   int partial_frame, DeblockTrialKey *key) {
+  memset(key, 0, sizeof(*key));
+  key->plane = plane;
+  key->partial_frame = partial_frame;
+  for (int dir = 0; dir < NUM_EDGE_DIRS; ++dir) {
+    key->delta_q_luma[dir] = cm->lf.delta_q_luma[dir];
+    key->delta_side_luma[dir] = cm->lf.delta_side_luma[dir];
+    key->apply_deblocking_filter[dir] = cm->lf.apply_deblocking_filter[dir];
+  }
+  key->delta_q_u = cm->lf.delta_q_u;
+  key->delta_side_u = cm->lf.delta_side_u;
+  key->delta_q_v = cm->lf.delta_q_v;
+  key->delta_side_v = cm->lf.delta_side_v;
+  key->apply_deblocking_filter_u = cm->lf.apply_deblocking_filter_u;
+  key->apply_deblocking_filter_v = cm->lf.apply_deblocking_filter_v;
+}
+
+static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
+                                AV2_COMP *const cpi, int q_offset,
+                                int side_offset, int partial_frame, int plane,
+                                int dir, DeblockTrialCache *cache) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  int num_workers = mt_info->num_workers;
+  AV2_COMMON *const cm = &cpi->common;
+  int64_t filt_err;
+
+  set_filter_level_params(cm, plane, dir, q_offset, side_offset);
+
+  DeblockTrialKey key;
+  fill_deblock_trial_key(cm, plane, partial_frame, &key);
+  if (cache != NULL) {
+    for (int i = 0; i < cache->count; ++i) {
+      if (memcmp(&cache->entries[i].key, &key, sizeof(key)) == 0) {
+        av2_loop_filter_frame_init(cm, plane, plane + 1);
+        return cache->entries[i].sse;
+      }
+    }
   }
 
   if (num_workers > 1)
@@ -112,6 +171,12 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
   // Re-instate the unfiltered frame
   yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);
 
+  if (cache != NULL && cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
+    cache->entries[cache->count].key = key;
+    cache->entries[cache->count].sse = filt_err;
+    cache->count++;
+  }
+
   return filt_err;
 }
 
@@ -120,7 +185,7 @@ static int search_filter_offsets(
     const int last_frame_q_offsets[MAX_MB_PLANE][NUM_EDGE_DIRS],
     const int last_frame_side_offsets[MAX_MB_PLANE][NUM_EDGE_DIRS],
     double *best_cost_ret, int plane, int search_side_offset, int dir,
-    int64_t *best_filter_sse) {
+    int64_t *best_filter_sse, DeblockTrialCache *cache) {
   const AV2_COMMON *const cm = &cpi->common;
   MACROBLOCK *x = &cpi->td.mb;
   const uint8_t df_par_bits = cm->seq_params.df_par_bits_minus2 + 2;
@@ -163,7 +228,7 @@ static int search_filter_offsets(
   memset(ss_err, 0xFF, sizeof(ss_err));  // Set each entry to -1
 
   start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
-                                          partial_frame, plane, dir);
+                                          partial_frame, plane, dir, cache);
   ss_err[offset_mid + ZERO_DF_OFFSET] = best_err;
   offset_best = offset_mid;
 
@@ -180,7 +245,7 @@ static int search_filter_offsets(
       // Get Low filter error score
       if (ss_err[offset_low + ZERO_DF_OFFSET] < 0) {
         ss_err[offset_low + ZERO_DF_OFFSET] = try_filter_frame(
-            sd, cpi, offset_low, offset_low, partial_frame, plane, dir);
+            sd, cpi, offset_low, offset_low, partial_frame, plane, dir, cache);
       }
       // If value is close to the best so far then bias towards a lower loop
       // filter value.
@@ -197,7 +262,7 @@ static int search_filter_offsets(
     if (filt_direction >= 0 && offset_high != offset_mid) {
       if (ss_err[offset_high + ZERO_DF_OFFSET] < 0) {
         ss_err[offset_high + ZERO_DF_OFFSET] = try_filter_frame(
-            sd, cpi, offset_high, offset_high, partial_frame, plane, dir);
+            sd, cpi, offset_high, offset_high, partial_frame, plane, dir, cache);
       }
       // If value is significantly better than previous best, bias added against
       // raising filter value
@@ -327,6 +392,11 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     double best_dual_cost = DBL_MAX;
     int64_t best_single_sse = 0;
     int64_t best_dual_sse = 0;
+    // Valid for this unfiltered frame generation: every trial restores the
+    // plane before returning, so a raw SSE keyed by the full effective
+    // filter parameters can be replayed across directional passes.
+    DeblockTrialCache trial_cache;
+    trial_cache.count = 0;
 
     // luma
     // Snapshot the unfiltered luma plane once; every trial restores it.
@@ -335,7 +405,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     int offset = search_filter_offsets(
         sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
         last_frame_delta_side, &best_single_cost, AVM_PLANE_Y,
-        search_side_offset, /*dir=*/2, &best_single_sse);
+        search_side_offset, /*dir=*/2, &best_single_sse, &trial_cache);
     for (EDGE_DIR dir = VERT_EDGE; dir < NUM_EDGE_DIRS; ++dir) {
       last_frame_delta_side[AVM_PLANE_Y][dir] = offset;
       lf->delta_side_luma[dir] = offset;
@@ -351,7 +421,8 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
       offset = search_filter_offsets(sd, cpi, method == LPF_PICK_FROM_SUBIMAGE,
                                      last_frame_delta_q, last_frame_delta_side,
                                      &best_dual_cost, AVM_PLANE_Y,
-                                     search_side_offset, dir, &best_dual_sse);
+                                     search_side_offset, dir, &best_dual_sse,
+                                     &trial_cache);
       last_frame_delta_side[AVM_PLANE_Y][dir] = offset;
       lf->delta_side_luma[dir] = offset;
 
@@ -415,7 +486,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
           offset = search_filter_offsets(
               sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
               last_frame_delta_side, &best_cost[plane], plane,
-              search_side_offset, dir, &best_filter_sse[plane]);
+              search_side_offset, dir, &best_filter_sse[plane], &trial_cache);
           last_frame_delta_side[plane][0] = offset;
           *delta_side[plane] = offset;
           last_frame_delta_q[plane][0] = offset;

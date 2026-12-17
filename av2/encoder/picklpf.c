@@ -14,6 +14,10 @@
 #include <float.h>
 #include <limits.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "config/avm_scale_rtcd.h"
 
 #include "avm_dsp/avm_dsp_common.h"
@@ -72,7 +76,56 @@ static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
       const uint16_t *s = src + y * src_stride;
       const uint16_t *d = dst + y * dst_stride;
       uint64_t row_sse = 0;
-      for (int x = 0; x < crop_w; x++) {
+      int x = 0;
+#if defined(__aarch64__)
+      // Score 32 samples per iteration into two 32-bit widening square
+      // accumulators. Each input is at most 12 bits, so the signed 16-bit
+      // difference is exact and 4 squares per lane stay below 2^31 when a
+      // block is reduced at most every 256 samples.
+      while (x + 16 <= crop_w) {
+        const int x_end = AVMMIN(crop_w, x + 256);
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        while (x + 32 <= x_end) {
+          int16x8_t ds0 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(s + x)),
+              vreinterpretq_s16_u16(vld1q_u16(d + x)));
+          int16x8_t ds1 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(s + x + 8)),
+              vreinterpretq_s16_u16(vld1q_u16(d + x + 8)));
+          int16x8_t ds2 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(s + x + 16)),
+              vreinterpretq_s16_u16(vld1q_u16(d + x + 16)));
+          int16x8_t ds3 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(s + x + 24)),
+              vreinterpretq_s16_u16(vld1q_u16(d + x + 24)));
+          acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
+          acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
+          acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
+          acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
+          acc0 = vmlal_s16(acc0, vget_low_s16(ds2), vget_low_s16(ds2));
+          acc1 = vmlal_s16(acc1, vget_high_s16(ds2), vget_high_s16(ds2));
+          acc0 = vmlal_s16(acc0, vget_low_s16(ds3), vget_low_s16(ds3));
+          acc1 = vmlal_s16(acc1, vget_high_s16(ds3), vget_high_s16(ds3));
+          x += 32;
+        }
+        if (x + 16 <= x_end) {
+          int16x8_t ds0 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(s + x)),
+              vreinterpretq_s16_u16(vld1q_u16(d + x)));
+          int16x8_t ds1 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(s + x + 8)),
+              vreinterpretq_s16_u16(vld1q_u16(d + x + 8)));
+          acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
+          acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
+          acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
+          acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
+          x += 16;
+        }
+        row_sse += (uint64_t)(vaddvq_s32(acc0) + vaddvq_s32(acc1));
+      }
+#endif
+      for (; x < crop_w; x++) {
         const int diff = (int)s[x] - (int)d[x];
         row_sse += (uint64_t)(diff * diff);
       }

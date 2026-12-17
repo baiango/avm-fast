@@ -29,12 +29,12 @@ struct macroblock;
 /*!\cond */
 #define AV2_K_MEANS_RENAME(func, dim) func##_dim##dim
 
-void AV2_K_MEANS_RENAME(av2_calc_indices, 1)(const int *data,
-                                             const int *centroids,
-                                             uint8_t *indices, int n, int k);
-void AV2_K_MEANS_RENAME(av2_calc_indices, 2)(const int *data,
-                                             const int *centroids,
-                                             uint8_t *indices, int n, int k);
+int64_t AV2_K_MEANS_RENAME(av2_calc_indices, 1)(const int *data,
+                                                const int *centroids,
+                                                uint8_t *indices, int n, int k);
+int64_t AV2_K_MEANS_RENAME(av2_calc_indices, 2)(const int *data,
+                                                const int *centroids,
+                                                uint8_t *indices, int n, int k);
 void AV2_K_MEANS_RENAME(av2_k_means, 1)(const int *data, int *centroids,
                                         uint8_t *indices, int n, int k,
                                         int max_itr);
@@ -56,18 +56,23 @@ void AV2_K_MEANS_RENAME(av2_k_means, 2)(const int *data, int *centroids,
  * \param[in]    k                  Number of clusters.
  * \param[in]    dim                Data dimension.
  *
- * Returns nothing, but saves each data's cluster index in indices.
+ * Returns the total squared distance of the assignments and saves each data's
+ * cluster index in indices.
  */
-static INLINE void av2_calc_indices(const int *data, const int *centroids,
-                                    uint8_t *indices, int n, int k, int dim) {
+static INLINE int64_t av2_calc_indices(const int *data, const int *centroids,
+                                       uint8_t *indices, int n, int k,
+                                       int dim) {
   assert(n > 0);
   assert(k > 0);
   if (dim == 1) {
-    AV2_K_MEANS_RENAME(av2_calc_indices, 1)(data, centroids, indices, n, k);
+    return AV2_K_MEANS_RENAME(av2_calc_indices, 1)(data, centroids, indices, n,
+                                                   k);
   } else if (dim == 2) {
-    AV2_K_MEANS_RENAME(av2_calc_indices, 2)(data, centroids, indices, n, k);
+    return AV2_K_MEANS_RENAME(av2_calc_indices, 2)(data, centroids, indices, n,
+                                                   k);
   } else {
     assert(0 && "Untemplated k means dimension");
+    return 0;
   }
 }
 

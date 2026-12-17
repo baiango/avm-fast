@@ -26,6 +26,26 @@
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/tokenize.h"
 
+#if HAVE_NEON
+void av2_txb_init_levels_neon_eob(const tran_low_t *const coeff,
+                                  const int width, const int height,
+                                  uint8_t *const levels,
+                                  const int16_t *const scan,
+                                  const uint16_t eob);
+#endif
+
+static AVM_FORCE_INLINE void av2_txb_init_levels_txb(
+    const tran_low_t *const coeff, const int width, const int height,
+    uint8_t *const levels, const int16_t *const scan, const uint16_t eob) {
+#if HAVE_NEON
+  av2_txb_init_levels_neon_eob(coeff, width, height, levels, scan, eob);
+#else
+  (void)scan;
+  (void)eob;
+  av2_txb_init_levels(coeff, width, height, levels);
+#endif
+}
+
 // set rd related information for the coefficient at current position.
 void set_coeff_info(tran_low_t qc_low, tran_low_t dqc_low, tran_low_t qc_up,
                     tran_low_t dqc_up, int64_t cost_low, int64_t cost_up,
@@ -1047,9 +1067,9 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
   const tran_low_t *tcoeff_txb =
       cb_coef_buff->tcoeff[plane] + x->mbmi_ext_frame->cb_offset[plane];
   const tran_low_t *tcoeff = tcoeff_txb + BLOCK_OFFSET(block);
-  av2_txb_init_levels(tcoeff, width, height, levels);
   const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type.primary_tx);
   const int16_t *const scan = scan_order->scan;
+  av2_txb_init_levels_txb(tcoeff, width, height, levels, scan, eob);
   DECLARE_ALIGNED(16, int8_t, coeff_contexts[MAX_TX_SQUARE]);
   av2_get_nz_map_contexts(levels, scan, eob, tx_size, tx_class, coeff_contexts,
                           plane);
@@ -1783,7 +1803,7 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
     cost = coeff_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][0];
   }
 
-  av2_txb_init_levels(qcoeff, width, height, levels);
+  av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
 
   const int bob_code = p->bobs[block];
   const int is_inter = is_inter_block(xd->mi[0], xd->tree_type);
@@ -3699,7 +3719,8 @@ int av2_optimize_txb_new(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
   uint8_t levels_buf[TX_PAD_2D];
   uint8_t *const levels = set_levels(levels_buf, width);
 
-  if (eob > 1) av2_txb_init_levels(qcoeff, width, height, levels);
+  if (eob > 1)
+    av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
 
   int txb_skip_ctx = txb_ctx->txb_skip_ctx;
   int non_skip_cost = 0;
@@ -4370,7 +4391,8 @@ void av2_update_and_record_txb_context(int plane, int block, int blk_row,
 
     uint8_t levels_buf[TX_PAD_2D];
     uint8_t *const levels = set_levels(levels_buf, width);
-    av2_txb_init_levels(tcoeff, width, height, levels);
+    av2_txb_init_levels_txb(tcoeff, width, height, levels, scan_order->scan,
+                            eob);
     update_tx_type_count(cpi, cm, xd, blk_row, blk_col, plane, tx_size,
                          td->counts, allow_update_cdf, eob, bob_code,
                          0 /* is_fsc */);

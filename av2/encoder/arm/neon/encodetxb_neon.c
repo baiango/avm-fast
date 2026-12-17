@@ -18,6 +18,37 @@
 #include "av2/encoder/encodetxb.h"
 #include "avm_dsp/arm/mem_neon.h"
 
+// EOB/scan-aware arm64 levels initializer. Sparse blocks dominate at high QP:
+// zero the padded grid directly and populate only the coefficients in the scan
+// prefix, avoiding NEON loads/narrowing of the known zero suffix. Blocks with
+// more than 1/16 occupancy use the full-grid NEON routine above.
+void av2_txb_init_levels_neon_eob(const tran_low_t *const coeff,
+                                  const int width, const int height,
+                                  uint8_t *const levels,
+                                  const int16_t *const scan,
+                                  const uint16_t eob) {
+  const int stride = width + TX_PAD_HOR;
+  const int area = width * height;
+  if ((int)eob * 16 > area) {
+    av2_txb_init_levels_neon(coeff, width, height, levels);
+    return;
+  }
+  memset(levels - TX_PAD_TOP * stride, 0,
+         sizeof(*levels) * ((size_t)(height + TX_PAD_TOP + TX_PAD_BOTTOM) * stride +
+                            TX_PAD_END));
+  const int bwl = __builtin_ctz((unsigned)width);
+  uint8_t *const base = levels;
+  const tran_low_t *const cf = coeff;
+  for (int i = 0; i < (int)eob; i++) {
+    const int pos = scan[i];
+    const int row = pos >> bwl;
+    const int col = pos - (row << bwl);
+    const tran_low_t v = cf[pos];
+    const int a = v < 0 ? -v : v;
+    base[row * stride + col] = (uint8_t)(a > INT8_MAX ? INT8_MAX : a);
+  }
+}
+
 void av2_txb_init_levels_neon(const tran_low_t *const coeff, const int width,
                               const int height, uint8_t *const levels) {
   const int stride = width + TX_PAD_HOR;

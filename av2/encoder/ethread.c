@@ -62,6 +62,8 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 
 // Row progress counters are written by one row's workers while the next row's
 // workers poll them; give each row its own 128-byte slot to avoid false sharing.
+// Word 0 is the completed column counter and word 1 is the row consumer's
+// cached safe-through frontier, written only by the worker encoding that row.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
@@ -71,23 +73,35 @@ static AVM_INLINE int *row_mt_sync_finished_cols(
   return &row_mt_sync->num_finished_cols[row * ROW_MT_SYNC_STRIDE_INTS];
 }
 
+static AVM_INLINE int *row_mt_sync_cached_safe_cols(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return row_mt_sync_finished_cols(row_mt_sync, row) + 1;
+}
+
 void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
 
   if (r) {
+    int *const cached_safe_cols = row_mt_sync_cached_safe_cols(row_mt_sync, r);
+    if (c <= *cached_safe_cols) return;
     int *const num_finished_cols =
         row_mt_sync_finished_cols(row_mt_sync, r - 1);
     // Progress is published with a release store before the writer signals,
     // so an acquire load can usually skip the mutex entirely.
-    if (c <= __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
-      return;
+    int finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
+    int safe = finished - nsync;
+    *cached_safe_cols = safe;
+    if (c <= safe) return;
     pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
 
-    while (c > __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync) {
+    while (c > (finished = __atomic_load_n(num_finished_cols,
+                                           __ATOMIC_ACQUIRE)) -
+                   nsync) {
       pthread_cond_wait(&row_mt_sync->cond_[r - 1], mutex);
     }
+    *cached_safe_cols = finished - nsync;
     pthread_mutex_unlock(mutex);
   }
 #else
@@ -1161,10 +1175,12 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
-      // Initialize num_finished_cols to -1 for all rows.
+      // Initialize num_finished_cols to -1 for all rows and invalidate the
+      // row-local cached frontier.
       for (int row = 0; row < max_sb_rows; row++) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
+        *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;

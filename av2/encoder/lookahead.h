@@ -56,6 +56,14 @@ struct lookahead_ctx {
   struct lookahead_entry *buf;           /* Buffer list */
   int extra_sz;                          /* Num of extra buffer used by bru*/
   int updated_idx;                       /* idx of active buffer used by bru*/
+  /* Allocation parameters for frame buffers allocated on first write. */
+  int init_width;
+  int init_height;
+  int init_subsampling_x;
+  int init_subsampling_y;
+  int border_in_pixels;
+  int byte_alignment;
+  bool alloc_pyramid;
 };
 /*!\endcond */
 

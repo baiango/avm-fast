@@ -31,6 +31,29 @@ static struct lookahead_entry *pop(struct lookahead_ctx *ctx, int *idx) {
   return buf;
 }
 
+// Initialize the geometry fields that are observable before a slot's backing
+// storage is allocated. Matches avm_realloc_frame_buffer() for these inputs.
+static void init_lookahead_image_geometry(YV12_BUFFER_CONFIG *img, int width,
+                                          int height, int subsampling_x,
+                                          int subsampling_y, int border) {
+  const int aligned_width = (width + 7) & ~7;
+  const int aligned_height = (height + 7) & ~7;
+  const int y_stride = ((aligned_width + 2 * border) + 31) & ~31;
+  img->y_crop_width = width;
+  img->y_crop_height = height;
+  img->y_width = aligned_width;
+  img->y_height = aligned_height;
+  img->y_stride = y_stride;
+  img->uv_crop_width = (width + subsampling_x) >> subsampling_x;
+  img->uv_crop_height = (height + subsampling_y) >> subsampling_y;
+  img->uv_width = aligned_width >> subsampling_x;
+  img->uv_height = aligned_height >> subsampling_y;
+  img->uv_stride = y_stride >> subsampling_x;
+  img->border = border;
+  img->subsampling_x = subsampling_x;
+  img->subsampling_y = subsampling_y;
+}
+
 void av2_lookahead_destroy(struct lookahead_ctx *ctx) {
   if (ctx) {
     if (ctx->buf) {
@@ -70,15 +93,19 @@ struct lookahead_ctx *av2_lookahead_init(
       ctx->read_ctxs[LAP_STAGE].pop_sz = lag_in_frames;
       ctx->read_ctxs[LAP_STAGE].valid = 1;
     }
+    ctx->init_width = width;
+    ctx->init_height = height;
+    ctx->init_subsampling_x = subsampling_x;
+    ctx->init_subsampling_y = subsampling_y;
+    ctx->border_in_pixels = border_in_pixels;
+    ctx->byte_alignment = byte_alignment;
+    ctx->alloc_pyramid = alloc_pyramid;
     ctx->buf = calloc(depth, sizeof(*ctx->buf));
     if (!ctx->buf) goto fail;
     for (int i = 0; i < depth; i++) {
-      avm_free_frame_buffer(&ctx->buf[i].img);
-      if (avm_realloc_frame_buffer(&ctx->buf[i].img, width, height,
-                                   subsampling_x, subsampling_y,
-                                   border_in_pixels, byte_alignment, NULL, NULL,
-                                   NULL, alloc_pyramid))
-        goto fail;
+      init_lookahead_image_geometry(&ctx->buf[i].img, width, height,
+                                    subsampling_x, subsampling_y,
+                                    border_in_pixels);
     }
   }
   return ctx;
@@ -102,6 +129,10 @@ int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
   assert(ctx->read_ctxs[ENCODE_STAGE].valid == 1);
   if (ctx->read_ctxs[ENCODE_STAGE].sz + 1 + MAX_PRE_FRAMES > ctx->max_sz)
     return 1;
+  const int old_write_idx = ctx->write_idx;
+  const int old_updated_idx = ctx->updated_idx;
+  const int old_encode_sz = ctx->read_ctxs[ENCODE_STAGE].sz;
+  const int old_lap_sz = ctx->read_ctxs[LAP_STAGE].sz;
   ctx->read_ctxs[ENCODE_STAGE].sz++;
   if (ctx->read_ctxs[LAP_STAGE].valid) {
     ctx->read_ctxs[LAP_STAGE].sz++;
@@ -118,13 +149,34 @@ int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
                       uv_height > buf->img.uv_height;
   assert(!larger_dimensions || new_dimensions);
 
+  if (buf->img.buffer_alloc == NULL) {
+    YV12_BUFFER_CONFIG new_img;
+    memset(&new_img, 0, sizeof(new_img));
+    if (avm_alloc_frame_buffer(&new_img, ctx->init_width, ctx->init_height,
+                               ctx->init_subsampling_x,
+                               ctx->init_subsampling_y, ctx->border_in_pixels,
+                               ctx->byte_alignment, ctx->alloc_pyramid)) {
+      ctx->write_idx = old_write_idx;
+      ctx->updated_idx = old_updated_idx;
+      ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;
+      ctx->read_ctxs[LAP_STAGE].sz = old_lap_sz;
+      return 1;
+    }
+    buf->img = new_img;
+  }
+
   if (larger_dimensions) {
     YV12_BUFFER_CONFIG new_img;
     memset(&new_img, 0, sizeof(new_img));
     if (avm_alloc_frame_buffer(&new_img, width, height, subsampling_x,
                                subsampling_y, AVM_BORDER_IN_PIXELS, 0,
-                               alloc_pyramid))
+                               alloc_pyramid)) {
+      ctx->write_idx = old_write_idx;
+      ctx->updated_idx = old_updated_idx;
+      ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;
+      ctx->read_ctxs[LAP_STAGE].sz = old_lap_sz;
       return 1;
+    }
     avm_free_frame_buffer(&buf->img);
     buf->img = new_img;
   } else if (new_dimensions) {

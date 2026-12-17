@@ -1263,6 +1263,19 @@ typedef struct {
                                 [CDF_SIZE(NUM_BASE_LEVELS + 2)];
 } CoeffCostSnapshot;
 
+/*! \brief Cache of generated EOB rate runs per coefficient cost refresh. */
+typedef struct {
+  /*! Generation of the coefficient cost tables; bumped on refresh. */
+  uint32_t generation;
+  /*! Generation for which filled[] holds valid lengths. */
+  uint32_t filled_generation;
+  /*! Number of generated slots (scan positions) per key. */
+  uint16_t filled[TX_SIZES][PLANE_TYPES][2][7];
+  /*! Generated block_eob_rate arrays.  The last dimension packs the seven
+   *  eob_multi_size ranges: 16 + 32 + 64 + 128 + 256 + 512 + 1024 = 2032. */
+  uint16_t rate[TX_SIZES][PLANE_TYPES][2][2032];
+} EobRateCache;
+
 /*! \brief Holds the costs needed to encode the coefficients
  */
 typedef struct {
@@ -1272,6 +1285,8 @@ typedef struct {
   LV_MAP_EOB_COST eob_costs[7][2];
   //! Source CDF snapshot for skipping unchanged groups in refills.
   CoeffCostSnapshot cdf_snapshot;
+  //! Cached block EOB rate runs for trellis coefficient optimization.
+  EobRateCache eob_rate_cache;
 } CoeffCosts;
 
 /*!\cond */

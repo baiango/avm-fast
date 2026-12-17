@@ -1746,6 +1746,69 @@ void av2_calc_block_eob_rate_c(struct macroblock *x, int plane, TX_SIZE tx_size,
   }
 }
 
+// Cached equivalent of av2_calc_block_eob_rate_c().  The generated values for
+// scan positions below eob do not depend on eob, so each (size, plane, inter,
+// entropy context) run is extended only when a larger EOB is requested.  The
+// cache is invalidated when the coefficient cost tables that feed it refresh.
+static const uint16_t *tcq_get_block_eob_rate(struct macroblock *x, int plane,
+                                              TX_SIZE tx_size, int eob,
+                                              int is_inter) {
+  const PLANE_TYPE plane_type = get_plane_type(plane);
+  const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
+  const int eob_multi_size = txsize_log2_minus4[tx_size];
+  CoeffCosts *const coeff_costs = &x->coeff_costs;
+  const LV_MAP_COEFF_COST *const txb_costs =
+      &coeff_costs->coeff_costs[txs_ctx][plane_type];
+  const LV_MAP_EOB_COST *const txb_eob_costs =
+      &coeff_costs->eob_costs[eob_multi_size][plane_type];
+  const int *const tbl_eob_cost = txb_eob_costs->eob_cost[is_inter];
+  EobRateCache *const cache = &coeff_costs->eob_rate_cache;
+
+  if (cache->filled_generation != cache->generation) {
+    memset(cache->filled, 0, sizeof(cache->filled));
+    cache->filled_generation = cache->generation;
+  }
+
+  uint16_t *const filled =
+      &cache->filled[txs_ctx][plane_type][is_inter][eob_multi_size];
+  const int offset = ((1 << eob_multi_size) - 1) << 4;
+  uint16_t *const out = &cache->rate[txs_ctx][plane_type][is_inter][offset];
+  int scan_pos = *filled;
+  if (scan_pos >= eob) return out;
+
+  int n_offset_bits;
+  if (scan_pos < 2) {
+    out[0] = tbl_eob_cost[0];
+    out[1] = tbl_eob_cost[1];
+    scan_pos = 2;
+    n_offset_bits = 0;
+  } else {
+    n_offset_bits = 0;
+    for (int s = scan_pos; s > 2; s >>= 1) n_offset_bits++;
+  }
+
+  while (scan_pos < eob) {
+    int eob_pt_low = AVMMIN(2 + n_offset_bits, EOB_PT_INDEX_COUNT - 1);
+    int eob_pt_rate = tbl_eob_cost[eob_pt_low];
+    if (eob_multi_size == 4 && (eob_pt_low == EOB_PT_INDEX_COUNT - 1))
+      eob_pt_rate += av2_cost_literal(1);
+    else if (eob_multi_size > 4 && (eob_pt_low == EOB_PT_INDEX_COUNT - 1))
+      eob_pt_rate += av2_cost_literal(2);
+    for (int bit = 0; bit < 2; bit++) {
+      int eob_ctx = n_offset_bits;
+      int extra_bit_rate = txb_costs->eob_extra_cost[eob_ctx][bit];
+      int eob_rate =
+          eob_pt_rate + extra_bit_rate + av2_cost_literal(n_offset_bits);
+      for (int i = 0; i < (1 << n_offset_bits); i++) {
+        out[scan_pos++] = eob_rate;
+      }
+    }
+    n_offset_bits++;
+  }
+  *filled = (uint16_t)scan_pos;
+  return out;
+}
+
 // Determine the best quantization option for each coeff from DC to EOB
 int av2_find_best_path_c(const struct tcq_node_t *trellis, const int16_t *scan,
                          const int32_t *dequant, const qm_val_t *iqmatrix,
@@ -1937,8 +2000,8 @@ int av2_trellis_quant(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
   tcq_node_t trellis[MAX_TRELLIS * TCQ_MAX_STATES];
 
   // Precalc block eob rate.
-  uint16_t block_eob_rate[MAX_TRELLIS];
-  av2_calc_block_eob_rate(x, plane, tx_size, eob, block_eob_rate);
+  const uint16_t *block_eob_rate =
+      tcq_get_block_eob_rate(x, plane, tx_size, eob, is_inter);
 
   // Collect TCQ related parameters.
   tcq_param_t param;

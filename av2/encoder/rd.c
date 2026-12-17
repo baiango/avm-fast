@@ -1595,6 +1595,10 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
   }
   snap->valid = 1;
   snap->nplanes = (uint8_t)nplanes;
+  if (dirty_eob_extra || dirty_eob[0] || dirty_eob[1] || dirty_eob[2] ||
+      dirty_eob[3] || dirty_eob[4] || dirty_eob[5] || dirty_eob[6]) {
+    coeff_costs->eob_rate_cache.generation++;
+  }
 }
 
 void av2_bind_dv_costs(MvCosts *mv_costs, IntraBCMvCosts *dv_costs) {

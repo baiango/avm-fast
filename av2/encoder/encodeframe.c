@@ -317,7 +317,7 @@ static AVM_INLINE void setup_delta_q(AV2_COMP *const cpi, ThreadData *td,
              cpi->oxcf.algo_cfg.enable_tpl_model) {
     // Setup deltaq based on tpl stats
     current_qindex =
-        av2_get_q_for_deltaq_objective(cpi, sb_size, mi_row, mi_col);
+        av2_get_q_for_deltaq_objective(cpi, x, sb_size, mi_row, mi_col);
   }
 
   const int delta_q_res = delta_q_info->delta_q_res;

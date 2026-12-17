@@ -1071,8 +1071,8 @@ void av2_get_tpl_stats_sb(AV2_COMP *cpi, BLOCK_SIZE bsize, int mi_row,
 // analysis_type 1: Use count of best inter predictor chosen
 // analysis_type 2: Use cost reduction from intra to inter for best inter
 //                  predictor chosen
-int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, BLOCK_SIZE bsize,
-                                   int mi_row, int mi_col) {
+int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, MACROBLOCK *const x,
+                                   BLOCK_SIZE bsize, int mi_row, int mi_col) {
   AV2_COMMON *const cm = &cpi->common;
   const GF_GROUP *const gf_group = &cpi->gf_group;
   assert(IMPLIES(cpi->gf_group.size > 0,
@@ -1095,31 +1095,48 @@ int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, BLOCK_SIZE bsize,
 
   if (cpi->gf_group.index >= MAX_TPL_FRAME_IDX) return base_qindex;
 
+  const int base_rdmult = tpl_frame->base_rdmult;
+  if (x != NULL && x->tpl_dq_epoch == cpi->tpl_frame_epoch &&
+      x->tpl_dq_base_rdmult == base_rdmult && x->tpl_dq_bsize == bsize &&
+      x->tpl_dq_mi_row == mi_row && x->tpl_dq_mi_col == mi_col) {
+    intra_cost = x->tpl_dq_intra_cost;
+    mc_dep_cost = x->tpl_dq_mc_dep_cost;
+  } else {
 #ifndef NDEBUG
-  int mi_count = 0;
+    int mi_count = 0;
 #endif  // NDEBUG
-  const int mi_col_sr = mi_col;
-  const int mi_col_end_sr = mi_col + mi_wide;
-  const int mi_cols_sr = av2_pixels_to_mi(cm->width);
-  const int step = 1 << block_mis_log2;
-  const int row_step = step;
-  const int col_step_sr = step;
-  for (int row = mi_row; row < mi_row + mi_high; row += row_step) {
-    for (int col = mi_col_sr; col < mi_col_end_sr; col += col_step_sr) {
-      if (row >= cm->mi_params.mi_rows || col >= mi_cols_sr) continue;
-      TplDepStats *this_stats =
-          &tpl_stats[av2_tpl_ptr_pos(row, col, tpl_stride, block_mis_log2)];
-      int64_t mc_dep_delta =
-          RDCOST(tpl_frame->base_rdmult, this_stats->mc_dep_rate,
-                 this_stats->mc_dep_dist);
-      intra_cost += this_stats->recrf_dist << RDDIV_BITS;
-      mc_dep_cost += (this_stats->recrf_dist << RDDIV_BITS) + mc_dep_delta;
+    const int mi_col_sr = mi_col;
+    const int mi_col_end_sr = mi_col + mi_wide;
+    const int mi_cols_sr = av2_pixels_to_mi(cm->width);
+    const int step = 1 << block_mis_log2;
+    const int row_step = step;
+    const int col_step_sr = step;
+    for (int row = mi_row; row < mi_row + mi_high; row += row_step) {
+      for (int col = mi_col_sr; col < mi_col_end_sr; col += col_step_sr) {
+        if (row >= cm->mi_params.mi_rows || col >= mi_cols_sr) continue;
+        TplDepStats *this_stats =
+            &tpl_stats[av2_tpl_ptr_pos(row, col, tpl_stride, block_mis_log2)];
+        int64_t mc_dep_delta =
+            RDCOST(tpl_frame->base_rdmult, this_stats->mc_dep_rate,
+                   this_stats->mc_dep_dist);
+        intra_cost += this_stats->recrf_dist << RDDIV_BITS;
+        mc_dep_cost += (this_stats->recrf_dist << RDDIV_BITS) + mc_dep_delta;
 #ifndef NDEBUG
-      mi_count++;
+        mi_count++;
 #endif  // NDEBUG
+      }
+    }
+    assert(mi_count <= MAX_TPL_BLK_IN_SB * MAX_TPL_BLK_IN_SB);
+    if (x != NULL) {
+      x->tpl_dq_epoch = cpi->tpl_frame_epoch;
+      x->tpl_dq_base_rdmult = base_rdmult;
+      x->tpl_dq_bsize = bsize;
+      x->tpl_dq_mi_row = mi_row;
+      x->tpl_dq_mi_col = mi_col;
+      x->tpl_dq_intra_cost = intra_cost;
+      x->tpl_dq_mc_dep_cost = mc_dep_cost;
     }
   }
-  assert(mi_count <= MAX_TPL_BLK_IN_SB * MAX_TPL_BLK_IN_SB);
 
   avm_clear_system_state();
 

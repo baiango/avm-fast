@@ -337,8 +337,8 @@ int av2_active_v_edge(const AV2_COMP *cpi, int mi_col, int mi_step);
 void av2_get_tpl_stats_sb(AV2_COMP *cpi, BLOCK_SIZE bsize, int mi_row,
                           int mi_col, SuperBlockEnc *sb_enc);
 
-int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, BLOCK_SIZE bsize,
-                                   int mi_row, int mi_col);
+int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, MACROBLOCK *const x,
+                                   BLOCK_SIZE bsize, int mi_row, int mi_col);
 
 void av2_set_ssim_rdmult(const AV2_COMP *const cpi, MvCosts *const mv_costs,
                          const BLOCK_SIZE bsize, const int mi_row,

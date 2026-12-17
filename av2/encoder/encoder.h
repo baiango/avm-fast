@@ -2934,6 +2934,8 @@ typedef struct AV2_COMP {
    * scaling factor of the ith 16 x 16 block in raster scan order.
    */
   double *tpl_sb_rdmult_log_scaling_factors;
+  /*! Epoch bumped on each TPL RD-mult setup; invalidates delta-q totals. */
+  uint64_t tpl_frame_epoch;
   /*!
    * ssim_rdmult_scaling_factors[i] stores the RD multiplier scaling factor of
    * the ith 16 x 16 block in raster scan order. This scaling factor is used for

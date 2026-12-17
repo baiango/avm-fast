@@ -1517,6 +1517,15 @@ typedef struct macroblock {
    */
   uint8_t tpl_keep_ref_frame[REF_FRAMES];
 
+  //! Cache of intra/dependency TPL cost totals for delta-q objective.
+  uint64_t tpl_dq_epoch;
+  int tpl_dq_base_rdmult;
+  BLOCK_SIZE tpl_dq_bsize;
+  int tpl_dq_mi_row;
+  int tpl_dq_mi_col;
+  int64_t tpl_dq_intra_cost;
+  int64_t tpl_dq_mc_dep_cost;
+
   /*! \brief Reference frames picked by the square subblocks in a superblock.
    *
    * Keeps track of ref frames that are selected by square partition blocks

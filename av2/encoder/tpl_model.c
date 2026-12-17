@@ -1333,6 +1333,7 @@ void av2_tpl_rdmult_setup(AV2_COMP *cpi) {
 
   assert(IMPLIES(gf_group->size > 0, tpl_idx < gf_group->size));
 
+  cpi->tpl_frame_epoch++;
   TplParams *const tpl_data = &cpi->tpl_data;
   const TplDepFrame *const tpl_frame = &tpl_data->tpl_frame[tpl_idx];
 

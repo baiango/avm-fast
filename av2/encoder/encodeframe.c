@@ -1461,9 +1461,8 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
 
 #if CONFIG_MULTITHREAD
     if (row_mt_enabled) {
-      pthread_mutex_lock(enc_row_mt->mutex_);
-      row_mt_exit = enc_row_mt->row_mt_exit;
-      pthread_mutex_unlock(enc_row_mt->mutex_);
+      row_mt_exit =
+          __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
     }
 #endif
     // Exit in case any worker has encountered an error.

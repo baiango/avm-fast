@@ -221,7 +221,7 @@ static void row_mt_mem_alloc(AV2_COMP *cpi, int max_rows, int max_cols,
   enc_row_mt->allocated_tile_rows = tile_rows;
   enc_row_mt->allocated_rows = max_rows;
   enc_row_mt->allocated_cols = max_cols - 1;
-  enc_row_mt->row_mt_exit = false;
+  __atomic_store_n(&enc_row_mt->row_mt_exit, false, __ATOMIC_RELEASE);
 }
 
 void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
@@ -435,9 +435,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   if (setjmp(error_info->jmp)) {
     error_info->setjmp = 0;
 #if CONFIG_MULTITHREAD
-    pthread_mutex_lock(enc_row_mt_mutex_);
-    enc_row_mt->row_mt_exit = true;
-    pthread_mutex_unlock(enc_row_mt_mutex_);
+    __atomic_store_n(&enc_row_mt->row_mt_exit, true, __ATOMIC_RELEASE);
 #endif
     set_encoding_done(cpi);
     av2_free_pc_tree_recursive(thread_data->td->pc_root,
@@ -473,7 +471,8 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
       cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
       completed_tile_id = -1;
     }
-    row_mt_exit = enc_row_mt->row_mt_exit;
+    row_mt_exit =
+        __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
     if (!row_mt_exit && !get_next_job(&cpi->tile_data[cur_tile_id],
                                       &current_mi_row, cm->mib_size)) {
       // No jobs are available for the current tile. Query for the status of

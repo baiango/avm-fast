@@ -609,6 +609,143 @@ void av2_decide_states_q1_neon(const struct tcq_node_t *prev,
   decide_states_q1_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
 }
 
+// General-path transition competition. Computes zero/even/odd RD costs in
+// paired 64-bit lanes and resolves each destination with the exact scalar
+// update order; uninitialized states are written once rather than seeded via
+// init_tcq_decision.
+static AVM_FORCE_INLINE void decide_states_neon_impl(
+    const struct tcq_node_t *prev, const struct tcq_rate_t *rd,
+    const struct prequant_t *pq, int limits, int try_eob, int64_t rdmult,
+    struct tcq_node_t *decision) {
+  if ((uint64_t)rdmult > UINT32_MAX) {
+    av2_decide_states_c(prev, rd, pq, limits, try_eob, rdmult, decision);
+    return;
+  }
+  const uint32_t rm = (uint32_t)rdmult;
+  (void)limits;
+
+  const int32_t a_rate_idx[8] = { 0, 2, 5, 7, 8, 10, 13, 15 };
+  const int32_t b_rate_idx[8] = { 1, 3, 4, 6, 9, 11, 12, 14 };
+  const int64_t d0 = pq->deltaDist[0];
+  const int64_t d1 = pq->deltaDist[1];
+  const int64_t d2 = pq->deltaDist[2];
+  const int64_t d3 = pq->deltaDist[3];
+  int32_t a_rate_src[8], b_rate_src[8];
+  int64_t a_dist_src[8] __attribute__((aligned(16)));
+  int64_t b_dist_src[8] __attribute__((aligned(16)));
+  for (int k = 0; k < 8; k++) {
+    a_rate_src[k] = rd->rate[a_rate_idx[k]];
+    b_rate_src[k] = rd->rate[b_rate_idx[k]];
+    const int q1 = (k >> 1) & 1;
+    a_dist_src[k] = q1 ? d3 : d0;
+    b_dist_src[k] = q1 ? d1 : d2;
+  }
+  int32_t zero_rate_tot[8], a_rate_tot[8], b_rate_tot[8];
+  int64_t zero_cost[8] __attribute__((aligned(16)));
+  int64_t a_cost[8] __attribute__((aligned(16)));
+  int64_t b_cost[8] __attribute__((aligned(16)));
+  for (int j = 0; j < 4; j++) {
+    const int k = 2 * j;
+    zero_rate_tot[k] = prev[k].rate + rd->rate_zero[k];
+    zero_rate_tot[k + 1] = prev[k + 1].rate + rd->rate_zero[k + 1];
+    a_rate_tot[k] = prev[k].rate + a_rate_src[k];
+    a_rate_tot[k + 1] = prev[k + 1].rate + a_rate_src[k + 1];
+    b_rate_tot[k] = prev[k].rate + b_rate_src[k];
+    b_rate_tot[k + 1] = prev[k + 1].rate + b_rate_src[k + 1];
+    const int64_t pk0 = prev[k].rdCost;
+    const int64_t pk1 = prev[k + 1].rdCost;
+    const int64x2_t prev_rd = vcombine_s64(vdup_n_s64(pk0), vdup_n_s64(pk1));
+    int64x2_t zc = tcq_rdcost_zero_pair(vld1_s32(&rd->rate_zero[k]), rm);
+    zc = vaddq_s64(zc, prev_rd);
+    vst1q_s64(&zero_cost[k], zc);
+    int64x2_t ac = tcq_rdcost_zero_pair(vld1_s32(&a_rate_src[k]), rm);
+    ac = vaddq_s64(ac, vshlq_n_s64(vld1q_s64(&a_dist_src[k]), RDDIV_BITS));
+    ac = vaddq_s64(ac, prev_rd);
+    vst1q_s64(&a_cost[k], ac);
+    int64x2_t bc = tcq_rdcost_zero_pair(vld1_s32(&b_rate_src[k]), rm);
+    bc = vaddq_s64(bc, vshlq_n_s64(vld1q_s64(&b_dist_src[k]), RDDIV_BITS));
+    bc = vaddq_s64(bc, prev_rd);
+    vst1q_s64(&b_cost[k], bc);
+  }
+
+  const int32_t a_abs_src[8] = { pq->absLevel[0], pq->absLevel[0],
+                                 pq->absLevel[3], pq->absLevel[3],
+                                 pq->absLevel[0], pq->absLevel[0],
+                                 pq->absLevel[3], pq->absLevel[3] };
+  const int32_t b_abs_src[8] = { pq->absLevel[2], pq->absLevel[2],
+                                 pq->absLevel[1], pq->absLevel[1],
+                                 pq->absLevel[2], pq->absLevel[2],
+                                 pq->absLevel[1], pq->absLevel[1] };
+  static const int8_t zsrc[8] = { 0, 2, 5, 7, 1, 3, 4, 6 };
+  static const int8_t bsrc[8] = { 1, 3, 4, 6, 0, 2, 5, 7 };
+  const int64_t sent = TCQ_SENTINEL_RD;
+  for (int st = 0; st < 8; st++) {
+    const int zs = zsrc[st];
+    const int bs = bsrc[st];
+    const int za_first = (st == 0 || st == 1 || st == 6 || st == 7);
+    int64_t cur_rd = sent;
+    int cur_rate = 0;
+    int cur_abs = -1;
+    int cur_prev = -2;
+    for (int phase = 0; phase < 2; phase++) {
+      if ((phase == 0) == (za_first != 0)) {
+        const int64_t zc = zero_cost[zs];
+        const int64_t ac = a_cost[zs];
+        const int zero_wins = zc < ac;
+        const int64_t wc = zero_wins ? zc : ac;
+        if (wc <= cur_rd) {
+          cur_rd = wc;
+          if (zero_wins) {
+            cur_rate = zero_rate_tot[zs];
+            cur_abs = 0;
+          } else {
+            cur_rate = a_rate_tot[zs];
+            cur_abs = a_abs_src[zs];
+          }
+          cur_prev = zs;
+        }
+      } else {
+        if (b_cost[bs] < cur_rd) {
+          cur_rd = b_cost[bs];
+          cur_rate = b_rate_tot[bs];
+          cur_abs = b_abs_src[bs];
+          cur_prev = bs;
+        }
+      }
+    }
+    decision[st].rdCost = cur_rd;
+    decision[st].rate = cur_rate;
+    decision[st].absLevel = cur_abs;
+    decision[st].prevId = cur_prev;
+  }
+
+  if (try_eob) {
+    const int64_t eob_cost0 =
+        RDCOST(rdmult, rd->rate_eob[0], pq->deltaDist[0]);
+    if (eob_cost0 < decision[0].rdCost) {
+      decision[0].rdCost = eob_cost0;
+      decision[0].rate = rd->rate_eob[0];
+      decision[0].prevId = -1;
+      decision[0].absLevel = pq->absLevel[0];
+    }
+    const int64_t eob_cost1 =
+        RDCOST(rdmult, rd->rate_eob[1], pq->deltaDist[2]);
+    if (eob_cost1 < decision[4].rdCost) {
+      decision[4].rdCost = eob_cost1;
+      decision[4].rate = rd->rate_eob[1];
+      decision[4].prevId = -1;
+      decision[4].absLevel = pq->absLevel[2];
+    }
+  }
+}
+
+void av2_decide_states_neon(const struct tcq_node_t *prev,
+                            const struct tcq_rate_t *rd,
+                            const struct prequant_t *pq, int limits,
+                            int try_eob, int64_t rdmult,
+                            struct tcq_node_t *decision) {
+  decide_states_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
+}
 #endif
 
 void av2_pre_quant_q1_c(tran_low_t tqc, struct prequant_t *pqData,
@@ -1132,6 +1269,16 @@ static AVM_FORCE_INLINE void tcq_decide_states_q1(
 #endif
 }
 
+static AVM_FORCE_INLINE void tcq_decide_states(
+    const struct tcq_node_t *prev, const struct tcq_rate_t *rd,
+    const struct prequant_t *pq, int limits, int try_eob, int64_t rdmult,
+    struct tcq_node_t *decision) {
+#if HAVE_NEON
+  decide_states_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
+#else
+  av2_decide_states_c(prev, rd, pq, limits, try_eob, rdmult, decision);
+#endif
+}
 
 // Get diagonal context for 2D luma block
 static AVM_INLINE int get_diag_ctx(int lf, int blk_pos, int scan_pos, int bwl) {
@@ -1217,8 +1364,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
         av2_get_rate_dist_def_luma_c(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
                                      eob_rate, &rd);
 
-        av2_decide_states_c(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
-                            decision);
+        tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                          decision);
       }
 
       tcq_update_states(decision, col, tcq_ctx);
@@ -1273,8 +1420,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
                         scan_pos);
         av2_get_rate_dist_lf_luma_c(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
                                     eob_rate, dc_coeff_sign, &rd);
-        av2_decide_states_c(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
-                            decision);
+        tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                          decision);
       }
 
       tcq_update_states(decision, col, tcq_ctx);

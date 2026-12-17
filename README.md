@@ -167,6 +167,66 @@ and 8 threads. Reference streams: 720p `--limit=4` is `a727ae57...`; the 480p
 `--limit=32` changes rate-control state and changes the stream, on the unmodified
 encoder too); QP 27 and 37 are `f7a4ee3c...` and `a6fb1ec1...`.
 
+## 300-recommendation batch (2026-12-18)
+
+Applied on top of the upstream merge (`c851c67596`): a 300-item audit split into
+30 workstreams of 10, one implementer per workstream, each working in an isolated
+worktree on the serial, single-tile profile. **108 commits landed from 28 of the
+30 streams.** Every landed change is bitstream-identical to the pre-batch tree on
+`nasa`, `loral`, `adv_crop`, `tex_p320` and `adv_screen` x QP 190/235 x `-t 1/8`
+(16/16 hashes), so BD-rate is exactly 0.000 % on the gated streams.
+
+Timing against the pre-batch baseline, idle machine, three interleaved pairs,
+`--good --cpu-used=8 --tile-columns=0`:
+
+| clip / point | wall | CPU |
+|---|---|---|
+| `nasa` 720p, QP 235, 16 frames | **-11.6 %** | **-14.8 %** |
+| `adv_crop` 1080p, QP 210, 4 frames | **-10.1 %** | **-10.0 %** |
+| `adv_screen` 1080p, QP 210, 2 frames | **-26.8 %** | **-27.0 %** |
+
+Every pair agreed in direction; per-pair spread was under 1 %. These are short
+runs (`--limit` 16/4/2) and the usual delivery-point band has not been re-gated.
+
+| stream | commits | best measured effect |
+|---|---:|---|
+| 01 motion search | 4 | endpoint cache hits 38 %, start score shared across restarts |
+| 02 intraBC / hashes | 6 | -2.1 to -4.3 % user on screen content; -75 % source-hash computations |
+| 03 inter mode RD | 4 | -0.07 to -0.11 % retired instructions (lazy model-RD slices, neighbour-mask cache) |
+| 04 compound | 2 | NEON wedge SSE 1.2-1.4x (only with masked compound enabled); diffwtd in place |
+| 05 interpolation | 4 | ref-indexed history; small, path mostly short-circuits at cu8 |
+| 06 intra | 3 | DIP mode bitset, color-bin counting, deferred `log10f` |
+| 07 partition | 4 | +0.33-0.45 % (all pairs), dead extended-partition paths guarded |
+| 08 palette | 7 | -3.4 % on paletted content; k-means 1.6-2x in kernel |
+| 09 transform search | 3 | -1.8 % combined |
+| 10 trellis | 4 | state update 1.96x, context lookup 2.14x, rate-dist 1.4-1.6x |
+| 12 RD prices | 5 | threshold update 1.32x, base multipliers tabulated, galloping delta-q walk |
+| 13 CDF | 4 | ternary adaptation 3.18x, long alphabet 2.70x, palette perms 5.45x |
+| 14 MV coding | 7 | cost path 1.3-2.2x, shell table rebuild 4.1-6.0x |
+| 15 deblock | 2 | -2.6 % combined |
+| 16 CDEF | 5 | greedy searches 36 -> 8 per frame; halo fill only |
+| 17 CCSO | 5 | fused class derivation -20 % (serial probe) |
+| 18 GDF | 6 | +6 % user / +7 % wall (5 pairs) |
+| 19 restoration search | 2 | rate-before-filter rejection, in-place stats collapse |
+| 20 LFMT workers | 4 | row-local private planes, cache-line padded results |
+| 21 NEON convolve | 3 | **-7.4 %** (4-wide symmetric) + **-5.4 %** incremental (dual); kernels 3.7-5.6x |
+| 22 NEON error metrics | 4 | +2.2 % user (all pairs); shared x4 SAD, full-row SAD dispatch |
+| 24 NEON edge/blend | 3 | blend 2-6x, diffwtd mask 1.6-1.9x, flat-edge LPF 1.9x |
+| 26 buffers / locality | 5 | -1 % (child-slot init); allocations -9.5 % |
+| 27 scheduling | 5 | cache-line-isolated progress, resident worker lists, monotonic TPL tickets |
+| 28 lookahead / RC | 5 | window sum 6.2x, TPL log2 48x, exp table 1.88x; RC targets unchanged |
+| 29 build | 1 | **ThinLTO by default for Apple Clang Release** (`-DENABLE_THIN_LTO=OFF` to disable): -2.6 to -3.8 % user, text -10 % |
+| 30 stream assembly | 1 | bulk-skip implicit palette tokens |
+
+Held back because they measured consistently slower: `ws11-work` (coefficient
+coding, +2-5 % CPU in every screen) and `ws23-work` (NEON transforms, +3.3 %
+cumulative, 6/6 pairs). Their branches are kept for reference but are not merged.
+
+As in the earlier audit, many proposed items were dead at `--cpu-used=8`:
+extended partitions/SDP, TX partition search, causal warp, fractional-tool paths
+and several kernels with **zero calls** (`avg-SAD`, `SATD`, `refineMV`). Those
+were skipped after counter checks rather than implemented.
+
 ## CPU saturation: what threads can and cannot reach
 
 A single-threaded encode used **1.0 of 10 cores**. The phase split on the 720p

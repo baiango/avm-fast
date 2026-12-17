@@ -14,6 +14,61 @@ endif() # AVM_BUILD_CMAKE_AVM_OPTIMIZATION_CMAKE_
 set(AVM_BUILD_CMAKE_AVM_OPTIMIZATION_CMAKE_ 1)
 
 include("${AVM_ROOT}/cmake/util.cmake")
+include(CheckCCompilerFlag)
+
+# Optional Apple Silicon scheduling model for NEON intrinsic objects. -mtune
+# changes only instruction scheduling; target-cpu/target-features remain at
+# the compiler's arm64 baseline. Empty=off, "auto" probes apple-m4..apple-m1.
+set(AVM_NEON_INTRIN_MTUNE
+    ""
+    CACHE STRING
+          "Optional -mtune=<cpu> for NEON intrinsic objects (empty=off, auto=probe).")
+
+function(avm_resolve_apple_mtune out requested)
+  set(${out}
+      ""
+      PARENT_SCOPE)
+  if(NOT APPLE
+     OR NOT (CMAKE_C_COMPILER_ID MATCHES "Clang")
+     OR NOT "${AVM_TARGET_CPU}" STREQUAL "arm64"
+     OR "${requested}" STREQUAL "")
+    return()
+  endif()
+  if("${requested}" STREQUAL "auto")
+    set(candidates apple-m4 apple-m3 apple-m2 apple-m1)
+  else()
+    set(candidates "${requested}")
+  endif()
+  foreach(tune IN LISTS candidates)
+    string(MAKE_C_IDENTIFIER "${tune}" tune_id)
+    if(NOT DEFINED AVM_HAVE_MTUNE_${tune_id})
+      check_c_compiler_flag("-mtune=${tune}" AVM_HAVE_MTUNE_${tune_id})
+    endif()
+    if(AVM_HAVE_MTUNE_${tune_id})
+      set(${out}
+          "${tune}"
+          PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  if("${requested}" STREQUAL "auto")
+    message(
+      WARNING "No supported -mtune=apple-m* spelling found; tuning disabled.")
+    return()
+  endif()
+  message(
+    FATAL_ERROR
+      "Requested -mtune=${requested} is not supported by ${CMAKE_C_COMPILER_ID}."
+  )
+endfunction()
+
+function(avm_add_apple_mtune target requested)
+  avm_resolve_apple_mtune(tune "${requested}")
+  if(NOT "${tune}" STREQUAL "")
+    target_compile_options(
+      ${target} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-mtune=${tune}>")
+  endif()
+endfunction()
 
 # Translate $flag to one which MSVC understands, and write the new flag to the
 # variable named by $translated_flag (or unset it, when MSVC needs no flag).
@@ -77,6 +132,10 @@ function(add_intrinsics_object_library flag opt_name target_to_update sources)
   if(flag)
     separate_arguments(flag)
     target_compile_options(${target_name} PUBLIC ${flag})
+  endif()
+
+  if("${opt_name}" STREQUAL "neon")
+    avm_add_apple_mtune(${target_name} "${AVM_NEON_INTRIN_MTUNE}")
   endif()
 
   target_sources(avm PRIVATE $<TARGET_OBJECTS:${target_name}>)

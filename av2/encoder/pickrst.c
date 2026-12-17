@@ -246,6 +246,9 @@ typedef struct LfmtUnit {
   int seq;
   int tile_stripe0;
   int ru_idx_base;
+  // Estimate of the statistics-gather work: clipped RU area times the active
+  // feature count. Used to schedule heavy units first.
+  int64_t work_weight;
 } LfmtUnit;
 
 typedef enum {
@@ -2987,6 +2990,33 @@ static void lfmt_collect_visitor(const RestorationTileLimits *limits,
   unit->seq = rest_unit_idx_seq;
   unit->tile_stripe0 = rsc->tile_stripe0;
   unit->ru_idx_base = rsc->ru_idx_base;
+  if (rsc->rusi[rest_unit_idx].bru_unit_skipped) {
+    unit->work_weight = 0;
+  } else {
+    const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+        rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+    const int h_start = AVMMAX(limits->h_start, 0);
+    const int h_end = AVMMIN(limits->h_end, rsc->plane_width);
+    const int v_start = AVMMAX(limits->v_start, 0);
+    const int v_end = AVMMIN(limits->v_end, rsc->plane_height);
+    int64_t weight = 0;
+    if (h_end > h_start && v_end > v_start) {
+      weight = (int64_t)(h_end - h_start) * (v_end - v_start) *
+               nsfilter_params->ncoeffs;
+    }
+    unit->work_weight = weight;
+  }
+}
+
+// Orders gather units by descending estimated work, keeping the original
+// raster order for ties so each worker still walks the plane sequentially.
+static int lfmt_unit_work_cmp(const void *a, const void *b) {
+  const LfmtUnit *ua = (const LfmtUnit *)a;
+  const LfmtUnit *ub = (const LfmtUnit *)b;
+  if (ua->work_weight != ub->work_weight)
+    return ua->work_weight < ub->work_weight ? 1 : -1;
+  if (ua->seq != ub->seq) return ua->seq < ub->seq ? -1 : 1;
+  return 0;
 }
 
 static int lfmt_worker_hook(void *arg1, void *arg2) {
@@ -3042,6 +3072,10 @@ static int lfmt_collect_units(RestSearchCtxt *rsc) {
   rsc->lfmt_num_units = 0;
   process_by_rutile(rsc, lfmt_collect_visitor);
   assert(rsc->lfmt_num_units == needed);
+  if (rsc->lfmt_num_units > 1) {
+    qsort(rsc->lfmt_units, rsc->lfmt_num_units, sizeof(*rsc->lfmt_units),
+          lfmt_unit_work_cmp);
+  }
   return rsc->lfmt_num_units;
 }
 

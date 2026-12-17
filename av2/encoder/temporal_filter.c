@@ -1200,14 +1200,38 @@ static void tf_normalize_filtered_frame(
     int plane_idx = 0;             // Pixel index on current plane (block-base).
     int frame_idx = frame_offset;  // Pixel index on the entire frame.
     for (int i = 0; i < plane_h; ++i) {
-      for (int j = 0; j < plane_w; ++j) {
-        const int idx = plane_idx + plane_offset;
-        const uint16_t rounding = count[idx] >> 1;
-        buf[frame_idx] = (uint16_t)OD_DIVU(accum[idx] + rounding, count[idx]);
-        ++plane_idx;
-        ++frame_idx;
+      int j = 0;
+      for (; j + 8 <= plane_w;) {
+        const int idx0 = plane_offset + plane_idx + j;
+        const uint16_t c = count[idx0];
+        const bool same_count = c != 0 && count[idx0 + 1] == c &&
+                                count[idx0 + 2] == c && count[idx0 + 3] == c &&
+                                count[idx0 + 4] == c && count[idx0 + 5] == c &&
+                                count[idx0 + 6] == c && count[idx0 + 7] == c;
+        if (same_count) {
+          const uint64_t inv = ((uint64_t)1 << 32) / c;
+          for (int k = 0; k < 8; ++k) {
+            const int idx = idx0 + k;
+            const uint16_t rounding = count[idx] >> 1;
+            buf[frame_idx + j + k] = (uint16_t)tf_div_recip(
+                accum[idx] + rounding, c, inv);
+          }
+          j += 8;
+        } else {
+          const uint16_t rounding = count[idx0] >> 1;
+          buf[frame_idx + j] =
+              (uint16_t)OD_DIVU(accum[idx0] + rounding, count[idx0]);
+          ++j;
+        }
       }
-      frame_idx += (frame_stride - plane_w);
+      for (; j < plane_w; ++j) {
+        const int idx = plane_offset + plane_idx + j;
+        const uint16_t rounding = count[idx] >> 1;
+        buf[frame_idx + j] =
+            (uint16_t)OD_DIVU(accum[idx] + rounding, count[idx]);
+      }
+      plane_idx += plane_w;
+      frame_idx += frame_stride;
     }
     plane_offset += mb_pels;
   }

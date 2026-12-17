@@ -1293,6 +1293,12 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 #endif  // CONFIG_MULTITHREAD
 }
 
+// The slot after the per-row completion counters holds the next-row ticket.
+static AVM_INLINE int *tpl_next_row_ticket(
+    AV2TplRowMultiThreadSync *tpl_sync) {
+  return &tpl_sync->num_finished_cols[tpl_sync->rows];
+}
+
 // Each worker calls tpl_worker_hook() and computes the tpl data.
 static int tpl_worker_hook(void *arg1, void *unused) {
   (void)unused;
@@ -1305,9 +1311,12 @@ static int tpl_worker_hook(void *arg1, void *unused) {
   BLOCK_SIZE bsize = convert_length_to_bsize(cpi->tpl_data.tpl_bsize_1d);
   TX_SIZE tx_size = max_txsize_lookup[bsize];
   int mi_height = mi_size_high[bsize];
-  int num_active_workers = cpi->tpl_data.tpl_mt_sync.num_threads_working;
-  for (int mi_row = thread_data->start * mi_height; mi_row < mi_params->mi_rows;
-       mi_row += num_active_workers * mi_height) {
+  AV2TplRowMultiThreadSync *const tpl_sync = &cpi->tpl_data.tpl_mt_sync;
+  for (;;) {
+    const int tpl_row =
+        __atomic_fetch_add(tpl_next_row_ticket(tpl_sync), 1, __ATOMIC_RELAXED);
+    const int mi_row = tpl_row * mi_height;
+    if (mi_row >= mi_params->mi_rows) break;
     // Motion estimation row boundary
     av2_set_mv_row_limits(mi_params, &x->mv_limits, mi_row, mi_height,
                           cpi->oxcf.border_in_pixels);
@@ -1364,7 +1373,8 @@ void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
   }
 #endif  // CONFIG_MULTITHREAD
   CHECK_MEM_ERROR(cm, tpl_sync->num_finished_cols,
-                  avm_malloc(sizeof(*tpl_sync->num_finished_cols) * mb_rows));
+                  avm_malloc(sizeof(*tpl_sync->num_finished_cols) *
+                             (mb_rows + 1)));
 
   // Set up nsync.
   tpl_sync->sync_range = 1;
@@ -1435,6 +1445,7 @@ void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   // Initialize cur_mb_col to -1 for all MB rows.
   memset(tpl_sync->num_finished_cols, -1,
          sizeof(*tpl_sync->num_finished_cols) * mb_rows);
+  __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);
 
   prepare_tpl_workers(cpi, tpl_worker_hook, num_workers);
   launch_enc_workers(&cpi->mt_info, num_workers);

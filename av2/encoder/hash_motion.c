@@ -219,24 +219,16 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
           src_pic_block_same_info[1][pos + quad_size * pic_width + src_size] &&
           src_pic_block_same_info[1][pos + src_size * pic_width] &&
           src_pic_block_same_info[1][pos + src_size * pic_width + src_size];
-      pos++;
-    }
-    pos += block_size - 1;
-  }
-
-  if (block_size >= 4) {
-    const int size_minus_1 = block_size - 1;
-    pos = 0;
-    for (int y_pos = 0; y_pos < y_end; y_pos++) {
-      for (int x_pos = 0; x_pos < x_end; x_pos++) {
+      if (block_size >= 4) {
+        const int size_minus_1 = block_size - 1;
         dst_pic_block_same_info[2][pos] =
             (!dst_pic_block_same_info[0][pos] &&
              !dst_pic_block_same_info[1][pos]) ||
             (((x_pos & size_minus_1) == 0) && ((y_pos & size_minus_1) == 0));
-        pos++;
       }
-      pos += block_size - 1;
+      pos++;
     }
+    pos += block_size - 1;
   }
 }
 

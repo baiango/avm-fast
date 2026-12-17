@@ -573,11 +573,13 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
     for (int x = 0; x < pic_width; x += blk_size_x) {
       fb_idx++;
       const int fb = fb_idx - 1;
-      int local_err[CCSO_BAND_NUM * 9];
-      int local_cnt[CCSO_BAND_NUM * 9];
+      int local_err[4][CCSO_BAND_NUM * 9];
+      int local_cnt[4][CCSO_BAND_NUM * 9];
       const int num_bins = max_band * 9;
-      memset(local_err, 0, num_bins * sizeof(*local_err));
-      memset(local_cnt, 0, num_bins * sizeof(*local_cnt));
+      for (int bank = 0; bank < 4; ++bank) {
+        memset(local_err[bank], 0, num_bins * sizeof(*local_err[bank]));
+        memset(local_cnt[bank], 0, num_bins * sizeof(*local_cnt[bank]));
+      }
       const int y_end = AVMMIN(pic_height - y, blk_size_y);
       const int x_end = AVMMIN(pic_width - x, blk_size_x);
       const uint16_t *ref_unit = ref;
@@ -605,8 +607,9 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 const int band_num = px[0] >> shift_bits;
                 const int bin = band_num * 9 + cls0 * 3 + cls1;
                 const int x_off = x + unit_x + x_start;
-                local_err[bin] += ref_unit[x_off] - dst_unit[x_off];
-                local_cnt[bin]++;
+                const int bank = x_start & 3;
+                local_err[bank][bin] += ref_unit[x_off] - dst_unit[x_off];
+                local_cnt[bank][bin]++;
               }
             } else {
               int x_start = 0;
@@ -657,8 +660,9 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                         vreinterpretq_s16_u16(vld1q_u16(dst_unit + x_off))));
                 for (int k = 0; k < 8; ++k) {
                   const int bin = bins[k];
-                  local_err[bin] += diffs[k];
-                  local_cnt[bin]++;
+                  const int bank = (x_start + k) & 3;
+                  local_err[bank][bin] += diffs[k];
+                  local_cnt[bank][bin]++;
                 }
               }
 #endif
@@ -674,8 +678,9 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 const int band_num = px[0] >> shift_bits;
                 const int bin = band_num * 9 + cls0 * 3 + cls1;
                 const int x_off = x + unit_x + x_start;
-                local_err[bin] += ref_unit[x_off] - dst_unit[x_off];
-                local_cnt[bin]++;
+                const int bank = x_start & 3;
+                local_err[bank][bin] += ref_unit[x_off] - dst_unit[x_off];
+                local_cnt[bank][bin]++;
               }
             }
             ref_unit += ctx->ccso_stride;
@@ -702,9 +707,13 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
         for (int c0 = 0; c0 < 3; ++c0) {
           for (int c1 = 0; c1 < 3; ++c1) {
             const int bin = band * 9 + c0 * 3 + c1;
-            if (!local_cnt[bin]) continue;
-            ctx->total_class_err[c0][c1][band][fb] += local_err[bin];
-            ctx->total_class_cnt[c0][c1][band][fb] += local_cnt[bin];
+            const int cnt = local_cnt[0][bin] + local_cnt[1][bin] +
+                            local_cnt[2][bin] + local_cnt[3][bin];
+            if (!cnt) continue;
+            const int err = local_err[0][bin] + local_err[1][bin] +
+                            local_err[2][bin] + local_err[3][bin];
+            ctx->total_class_err[c0][c1][band][fb] += err;
+            ctx->total_class_cnt[c0][c1][band][fb] += cnt;
           }
         }
       }

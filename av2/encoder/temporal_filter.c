@@ -29,6 +29,7 @@
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/temporal_filter.h"
+#include "av2/encoder/temporal_filter_kernels.h"
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"
 #include "avm_ports/avm_timer.h"
@@ -1515,9 +1516,6 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
 
 /*!\cond */
 
-// A constant number, sqrt(pi / 2),  used for noise estimation.
-static const double SQRT_PI_BY_2 = 1.25331413732;
-
 double av2_estimate_noise_from_single_plane(const YV12_BUFFER_CONFIG *frame,
                                             const int plane,
                                             const int bit_depth) {
@@ -1527,38 +1525,14 @@ double av2_estimate_noise_from_single_plane(const YV12_BUFFER_CONFIG *frame,
   const int stride = frame->strides[is_y_plane ? 0 : 1];
   const uint16_t *src16 = frame->buffers[plane];
 
-  int64_t accum = 0;
-  int count = 0;
-  for (int i = 1; i < height - 1; ++i) {
-    for (int j = 1; j < width - 1; ++j) {
-      // Setup a small 3x3 matrix.
-      const int center_idx = i * stride + j;
-      int mat[3][3];
-      for (int ii = -1; ii <= 1; ++ii) {
-        for (int jj = -1; jj <= 1; ++jj) {
-          const int idx = center_idx + ii * stride + jj;
-          mat[ii + 1][jj + 1] = src16[idx];
-        }
-      }
-      // Compute sobel gradients.
-      const int Gx = (mat[0][0] - mat[0][2]) + (mat[2][0] - mat[2][2]) +
-                     2 * (mat[1][0] - mat[1][2]);
-      const int Gy = (mat[0][0] - mat[2][0]) + (mat[0][2] - mat[2][2]) +
-                     2 * (mat[0][1] - mat[2][1]);
-      const int Ga = ROUND_POWER_OF_TWO(abs(Gx) + abs(Gy), bit_depth - 8);
-      // Accumulate Laplacian.
-      if (Ga < NOISE_ESTIMATION_EDGE_THRESHOLD) {  // Only count smooth pixels.
-        const int v = 4 * mat[1][1] -
-                      2 * (mat[0][1] + mat[2][1] + mat[1][0] + mat[1][2]) +
-                      (mat[0][0] + mat[0][2] + mat[2][0] + mat[2][2]);
-        accum += ROUND_POWER_OF_TWO(abs(v), bit_depth - 8);
-        ++count;
-      }
-    }
+#if defined(__ARM_NEON)
+  if (bit_depth >= 8 && bit_depth <= 12) {
+    return tf_noise_estimate_plane_neon(src16, width, height, stride,
+                                        bit_depth);
   }
-
-  // Return -1.0 (unreliable estimation) if there are too few smooth pixels.
-  return (count < 16) ? -1.0 : (double)accum / (6 * count) * SQRT_PI_BY_2;
+#endif
+  return tf_noise_estimate_plane_scalar(src16, width, height, stride,
+                                        bit_depth);
 }
 
 int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,

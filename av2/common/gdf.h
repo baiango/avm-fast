@@ -64,6 +64,18 @@ void gdf_setup_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
 void gdf_unset_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
                                int i_max, int copy_above, int copy_below);
 
+/*!\brief Stage a padded guided-frame window for one GDF stripe
+ */
+void gdf_stage_guided_window(const AV2_COMMON *cm, GdfInfo *gi, int i_min,
+                             int i_max, int j_x0, int j_x1, int frame_stripe,
+                             int copy_above, int copy_below);
+
+/*!\brief Replicate frame/tile edge halo inside a staged GDF unit window
+ */
+void gdf_patch_guided_window(GdfInfo *gi, int win_x0, int win_y0, int i_min,
+                             int i_max, int j_min, int j_max,
+                             int tile_boundary_left, int tile_boundary_right);
+
 /*!\brief Function to allocate memory and copy guided frame of GDF
  */
 void gdf_copy_guided_frame(AV2_COMMON *cm);

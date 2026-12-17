@@ -24,6 +24,22 @@
 extern "C" {
 #endif
 
+// Frees the persistent per-worker GDF evaluation scratch. Safe to call when
+// no scratch exists; must be invoked when the encoder context is destroyed.
+static AVM_INLINE void av2_lfmt_gdf_scratch_release(AV2_COMP *cpi) {
+  if (cpi == NULL || cpi->gdf_worker_info == NULL) return;
+  for (int i = 0; i < cpi->gdf_worker_info_num; ++i) {
+    GdfInfo *gi = &cpi->gdf_worker_info[i];
+    free_gdf_buffers(gi);
+    avm_free(gi->inp_pad_ptr);
+    gi->inp_pad_ptr = NULL;
+    gi->inp_ptr = NULL;
+  }
+  avm_free(cpi->gdf_worker_info);
+  cpi->gdf_worker_info = NULL;
+  cpi->gdf_worker_info_num = 0;
+}
+
 // Tears down the shared loop-filter worker pool. Safe to call when no pool
 // exists. Must be invoked when the encoder context is destroyed.
 static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {

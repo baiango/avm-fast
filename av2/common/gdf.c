@@ -135,32 +135,74 @@ static void free_gdf_line_buffers(GDFLineBuffers *glbs) {
 }
 
 void alloc_gdf_buffers(GdfInfo *gi, int frame_width) {
-  free_gdf_buffers(gi);
-  gi->lap_ptr =
-      (uint16_t **)avm_malloc(GDF_NET_INP_GRD_NUM * sizeof(uint16_t *));
   const int lap_buf_height = (gi->err_height >> 1) + 2;
   const int cls_buf_height = (gi->err_height >> 1) + 2;
-  for (int i = 0; i < GDF_NET_INP_GRD_NUM; i++) {
-    gi->lap_ptr[i] = (uint16_t *)avm_memalign(
-        32, lap_buf_height * gi->lap_stride * sizeof(uint16_t));
-    memset(gi->lap_ptr[i], 0,
-           lap_buf_height * gi->lap_stride * sizeof(uint16_t));
+  if (gi->lap_ptr == NULL || gi->lap_cap_height != lap_buf_height ||
+      gi->lap_cap_stride != gi->lap_stride) {
+    if (gi->lap_ptr != NULL) {
+      for (int i = 0; i < GDF_NET_INP_GRD_NUM; i++) {
+        avm_free(gi->lap_ptr[i]);
+        gi->lap_ptr[i] = NULL;
+      }
+      avm_free(gi->lap_ptr);
+      gi->lap_ptr = NULL;
+    }
+    gi->lap_ptr =
+        (uint16_t **)avm_malloc(GDF_NET_INP_GRD_NUM * sizeof(uint16_t *));
+    for (int i = 0; i < GDF_NET_INP_GRD_NUM; i++) {
+      gi->lap_ptr[i] = (uint16_t *)avm_memalign(
+          32, (size_t)lap_buf_height * gi->lap_stride * sizeof(uint16_t));
+    }
+    gi->lap_cap_height = lap_buf_height;
+    gi->lap_cap_stride = gi->lap_stride;
   }
-  gi->cls_ptr = (uint32_t *)avm_memalign(
-      32, cls_buf_height * gi->cls_stride * sizeof(uint32_t));
-  memset(gi->cls_ptr, 0, cls_buf_height * gi->cls_stride * sizeof(uint32_t));
-  gi->err_ptr = (int16_t *)avm_memalign(
-      32, gi->err_height * gi->err_stride * sizeof(int16_t));
-  memset(gi->err_ptr, 0, gi->err_height * gi->err_stride * sizeof(int16_t));
-  gi->gdf_block_flags = (int32_t *)avm_malloc(gi->gdf_block_num * sizeof(int));
-  memset(gi->gdf_block_flags, 0, gi->gdf_block_num * sizeof(int));
-  gi->glbs = alloc_gdf_line_buffers(frame_width);
-  gi->tmp_save_left = (uint16_t *)avm_malloc(
-      (gi->gdf_unit_size + 2 * GDF_TEST_EXTRA_VER_BORDER) *
-      GDF_TEST_EXTRA_HOR_BORDER * sizeof(*gi->tmp_save_left));
-  gi->tmp_save_right = (uint16_t *)avm_malloc(
-      (gi->gdf_unit_size + 2 * GDF_TEST_EXTRA_VER_BORDER) *
-      GDF_TEST_EXTRA_HOR_BORDER * sizeof(*gi->tmp_save_right));
+  for (int i = 0; i < GDF_NET_INP_GRD_NUM; i++) {
+    memset(gi->lap_ptr[i], 0,
+           (size_t)lap_buf_height * gi->lap_stride * sizeof(uint16_t));
+  }
+  if (gi->cls_ptr == NULL || gi->cls_cap_height != cls_buf_height ||
+      gi->cls_cap_stride != gi->cls_stride) {
+    avm_free(gi->cls_ptr);
+    gi->cls_ptr = (uint32_t *)avm_memalign(
+        32, (size_t)cls_buf_height * gi->cls_stride * sizeof(uint32_t));
+    gi->cls_cap_height = cls_buf_height;
+    gi->cls_cap_stride = gi->cls_stride;
+  }
+  memset(gi->cls_ptr, 0,
+         (size_t)cls_buf_height * gi->cls_stride * sizeof(uint32_t));
+  if (gi->err_ptr == NULL || gi->err_cap_height != gi->err_height ||
+      gi->err_cap_stride != gi->err_stride) {
+    avm_free(gi->err_ptr);
+    gi->err_ptr = (int16_t *)avm_memalign(
+        32, (size_t)gi->err_height * gi->err_stride * sizeof(int16_t));
+    gi->err_cap_height = gi->err_height;
+    gi->err_cap_stride = gi->err_stride;
+  }
+  memset(gi->err_ptr, 0,
+         (size_t)gi->err_height * gi->err_stride * sizeof(int16_t));
+  if (gi->gdf_block_flags == NULL || gi->flags_cap_num < gi->gdf_block_num) {
+    avm_free(gi->gdf_block_flags);
+    gi->gdf_block_flags =
+        (int32_t *)avm_malloc((size_t)gi->gdf_block_num * sizeof(int32_t));
+    gi->flags_cap_num = gi->gdf_block_num;
+  }
+  memset(gi->gdf_block_flags, 0,
+         (size_t)gi->gdf_block_num * sizeof(int32_t));
+  if (gi->glbs == NULL || gi->glbs_cap_width < frame_width) {
+    if (gi->glbs != NULL) free_gdf_line_buffers(gi->glbs);
+    gi->glbs = alloc_gdf_line_buffers(frame_width);
+    gi->glbs_cap_width = frame_width;
+  }
+  if (gi->tmp_save_left == NULL) {
+    gi->tmp_save_left = (uint16_t *)avm_malloc(
+        (gi->gdf_unit_size + 2 * GDF_TEST_EXTRA_VER_BORDER) *
+        GDF_TEST_EXTRA_HOR_BORDER * sizeof(*gi->tmp_save_left));
+  }
+  if (gi->tmp_save_right == NULL) {
+    gi->tmp_save_right = (uint16_t *)avm_malloc(
+        (gi->gdf_unit_size + 2 * GDF_TEST_EXTRA_VER_BORDER) *
+        GDF_TEST_EXTRA_HOR_BORDER * sizeof(*gi->tmp_save_right));
+  }
 }
 
 void free_gdf_buffers(GdfInfo *gi) {
@@ -172,22 +214,30 @@ void free_gdf_buffers(GdfInfo *gi) {
     avm_free(gi->lap_ptr);
     gi->lap_ptr = NULL;
   }
+  gi->lap_cap_height = 0;
+  gi->lap_cap_stride = 0;
   if (gi->cls_ptr != NULL) {
     avm_free(gi->cls_ptr);
     gi->cls_ptr = NULL;
   }
+  gi->cls_cap_height = 0;
+  gi->cls_cap_stride = 0;
   if (gi->err_ptr != NULL) {
     avm_free(gi->err_ptr);
     gi->err_ptr = NULL;
   }
+  gi->err_cap_height = 0;
+  gi->err_cap_stride = 0;
   if (gi->gdf_block_flags != NULL) {
     avm_free(gi->gdf_block_flags);
     gi->gdf_block_flags = NULL;
   }
+  gi->flags_cap_num = 0;
   if (gi->glbs != NULL) {
     free_gdf_line_buffers(gi->glbs);
     gi->glbs = NULL;
   }
+  gi->glbs_cap_width = 0;
   if (gi->tmp_save_left != NULL) {
     avm_free(gi->tmp_save_left);
     gi->tmp_save_left = NULL;
@@ -196,6 +246,12 @@ void free_gdf_buffers(GdfInfo *gi) {
     avm_free(gi->tmp_save_right);
     gi->tmp_save_right = NULL;
   }
+  if (gi->win_ptr != NULL) {
+    avm_free(gi->win_ptr);
+    gi->win_ptr = NULL;
+  }
+  gi->win_stride = 0;
+  gi->win_rows = 0;
 }
 
 #define GDF_PRINT_INT(x) printf(#x " : %d\n", x)

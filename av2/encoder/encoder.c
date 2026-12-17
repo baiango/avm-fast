@@ -2031,6 +2031,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
 
   av2_ccso_ctx_free(cpi);
   av2_lfmt_pool_release(cpi);
+  av2_lfmt_gdf_scratch_release(cpi);
 
   av2_remove_common(cm);
   av2_free_ref_frame_buffers(cm->buffer_pool);
@@ -3158,7 +3159,6 @@ static int gdf_eval_worker_hook(void *arg1, void *arg2) {
 }
 
 static void gdf_worker_info_init(GdfInfo *gi, const AV2_COMMON *cm) {
-  memset(gi, 0, sizeof(*gi));
   gi->gdf_unit_size = cm->gdf_info.gdf_unit_size;
   gi->err_height = cm->gdf_info.err_height;
   gi->lap_stride = cm->gdf_info.lap_stride;
@@ -3177,13 +3177,6 @@ static void gdf_worker_info_init(GdfInfo *gi, const AV2_COMMON *cm) {
   memcpy(gi->inp_pad_ptr, cm->gdf_info.inp_pad_ptr, bytes);
   gi->inp_ptr =
       gi->inp_pad_ptr + (cm->gdf_info.inp_ptr - cm->gdf_info.inp_pad_ptr);
-}
-
-static void gdf_worker_info_free(GdfInfo *gi) {
-  free_gdf_buffers(gi);
-  avm_free(gi->inp_pad_ptr);
-  gi->inp_pad_ptr = NULL;
-  gi->inp_ptr = NULL;
 }
 
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
@@ -3254,8 +3247,13 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   if (lfmt_threads > 1) {
     GdfBlockUnit *blocks = NULL;
     const int num_blocks = gdf_collect_blocks(cm, bru_skip_blk, &blocks);
-    GdfInfo *thread_gdf =
-        (GdfInfo *)avm_malloc(lfmt_threads * sizeof(*thread_gdf));
+    if (cpi->gdf_worker_info_num != lfmt_threads) {
+      av2_lfmt_gdf_scratch_release(cpi);
+      cpi->gdf_worker_info =
+          (GdfInfo *)avm_calloc(lfmt_threads, sizeof(GdfInfo));
+      cpi->gdf_worker_info_num = lfmt_threads;
+    }
+    GdfInfo *thread_gdf = cpi->gdf_worker_info;
     GdfEvalCtx *ctxs =
         (GdfEvalCtx *)avm_malloc(lfmt_threads * sizeof(*ctxs));
     int64_t *worker_totals = (int64_t *)avm_calloc(
@@ -3316,6 +3314,11 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       }
     }
     for (int t = 0; t < lfmt_threads; ++t) {
+      avm_free(thread_gdf[t].inp_pad_ptr);
+      thread_gdf[t].inp_pad_ptr = NULL;
+      thread_gdf[t].inp_ptr = NULL;
+    }
+    for (int t = 0; t < lfmt_threads; ++t) {
       const int64_t *totals = worker_totals +
                               (size_t)t * GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
       for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
@@ -3326,11 +3329,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       }
     }
     avm_free(worker_totals);
-    for (int t = 0; t < lfmt_threads; ++t) {
-      gdf_worker_info_free(&thread_gdf[t]);
-    }
     avm_free(ctxs);
-    avm_free(thread_gdf);
     avm_free(blocks);
   } else {
   for (int tile_row = 0; tile_row < num_tile_rows; ++tile_row) {

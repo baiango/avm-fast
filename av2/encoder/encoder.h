@@ -2823,6 +2823,12 @@ typedef struct AV2_COMP {
   int lfmt_pool_nthreads;
   AVxWorker *lfmt_pool_workers;
   /*!
+   * Persistent per-worker GDF evaluation scratch for AV2_LFMT, reused across
+   * frames and freed with the compressor context.
+   */
+  GdfInfo *gdf_worker_info;
+  int gdf_worker_info_num;
+  /*!
    * Specifies the frame to be output. It is valid only if show_existing_frame
    * is 1. When show_existing_frame is 0, existing_fb_idx_to_show is set to
    * INVALID_IDX.

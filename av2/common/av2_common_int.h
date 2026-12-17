@@ -491,6 +491,17 @@ typedef struct {
                              left of tile boundary */
   uint16_t *tmp_save_right; /*!< pointer to memory storing pixels to
                              right of tile boundary */
+  uint16_t *win_ptr;  /*!< Private staged guided-stripe window */
+  int win_stride;     /*!< Stride of \c win_ptr */
+  int win_rows;       /*!< Allocated rows of \c win_ptr */
+  int lap_cap_height; /*!< Allocated rows of \c lap_ptr[i] */
+  int lap_cap_stride; /*!< Allocated stride of \c lap_ptr[i] */
+  int cls_cap_height; /*!< Allocated rows of \c cls_ptr */
+  int cls_cap_stride; /*!< Allocated stride of \c cls_ptr */
+  int err_cap_height; /*!< Allocated rows of \c err_ptr */
+  int err_cap_stride; /*!< Allocated stride of \c err_ptr */
+  int flags_cap_num;  /*!< Allocated entries of \c gdf_block_flags */
+  int glbs_cap_width; /*!< Frame width capacity of \c glbs */
 } GdfInfo;
 
 /*!\brief Parameters related to CDEF */

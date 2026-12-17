@@ -1910,6 +1910,11 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           }
 
           ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+          unsigned int min_sad = sads[0];
+          if (sads[1] < min_sad) min_sad = sads[1];
+          if (sads[2] < min_sad) min_sad = sads[2];
+          if (sads[3] < min_sad) min_sad = sads[3];
+          if (min_sad >= bestsad) continue;
           for (j = 0; j < 4; j++) {
             if (sads[j] < bestsad) {
               const FULLPEL_MV this_mv = {
@@ -1959,6 +1964,11 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           }
 
           ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
+          unsigned int min_sad = sads[0];
+          if (sads[1] < min_sad) min_sad = sads[1];
+          if (sads[2] < min_sad) min_sad = sads[2];
+          if (sads[3] < min_sad) min_sad = sads[3];
+          if (min_sad >= bestsad) continue;
           for (j = 0; j < 4; j++) {
             if (sads[j] < bestsad) {
               const FULLPEL_MV this_mv = {
@@ -2022,17 +2032,23 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
             unsigned int sads[4];
             ms_params->sdx4df(src->buf, src->stride, batch_addr, ref_stride,
                               sads);
-            for (int k = 0; k < 4; k++) {
-              const FULLPEL_MV mv = batch_mv[k];
-              assert(is_this_mv_precision_compliant(
-                  get_mv_from_fullmv(&mv),
-                  ms_params->mv_cost_params.pb_mv_precision));
-              unsigned int sad = sads[k];
-              if (sad < bestsad) {
-                sad += mvsad_err_cost(mv, mv_cost_params);
+            unsigned int min_sad = sads[0];
+            if (sads[1] < min_sad) min_sad = sads[1];
+            if (sads[2] < min_sad) min_sad = sads[2];
+            if (sads[3] < min_sad) min_sad = sads[3];
+            if (min_sad < bestsad) {
+              for (int k = 0; k < 4; k++) {
+                const FULLPEL_MV mv = batch_mv[k];
+                assert(is_this_mv_precision_compliant(
+                    get_mv_from_fullmv(&mv),
+                    ms_params->mv_cost_params.pb_mv_precision));
+                unsigned int sad = sads[k];
                 if (sad < bestsad) {
-                  bestsad = sad;
-                  best_site = batch_idx[k];
+                  sad += mvsad_err_cost(mv, mv_cost_params);
+                  if (sad < bestsad) {
+                    bestsad = sad;
+                    best_site = batch_idx[k];
+                  }
                 }
               }
             }

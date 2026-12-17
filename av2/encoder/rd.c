@@ -549,31 +549,38 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
     av2_cost_tokens_from_cdf(mode_costs->warpmv_with_mvd_flag_cost,
                              fc->warpmv_with_mvd_flag_cdf, 2, NULL);
 
-    for (i = BLOCK_8X8; i < BLOCK_SIZES_ALL; i++) {
-      av2_cost_tokens_from_cdf(mode_costs->warp_precision_idx_cost[i],
-                               fc->warp_precision_idx_cdf[i],
-                               NUM_WARP_PRECISION_MODES, NULL);
-    }
+    const int warp_delta_enabled =
+        (cm->features.enabled_motion_modes & (1 << WARP_DELTA)) != 0;
+    const int warp_param_signaling =
+        warp_delta_enabled && cm->features.allow_warpmv_mode;
+    if (warp_param_signaling) {
+      for (i = BLOCK_8X8; i < BLOCK_SIZES_ALL; i++) {
+        av2_cost_tokens_from_cdf(mode_costs->warp_precision_idx_cost[i],
+                                 fc->warp_precision_idx_cdf[i],
+                                 NUM_WARP_PRECISION_MODES, NULL);
+      }
 
-    for (i = 0; i < 3; i++) {
-      for (j = 0; j < WARP_REF_CONTEXTS; j++) {
-        av2_cost_tokens_from_cdf(mode_costs->warp_ref_idx_cost[i][j],
-                                 fc->warp_ref_idx_cdf[i][j], 2, NULL);
+      for (i = 0; i < 2; i++) {
+        av2_cost_tokens_from_cdf(mode_costs->warp_delta_param_cost[i],
+                                 fc->warp_delta_param_cdf[i],
+                                 WARP_DELTA_NUMSYMBOLS_LOW, NULL);
+      }
+
+      av2_cost_tokens_from_cdf(mode_costs->warp_param_sign_cost,
+                               fc->warp_param_sign_cdf, 2, NULL);
+      for (i = 0; i < 2; i++) {
+        av2_cost_tokens_from_cdf(mode_costs->warp_delta_param_high_cost[i],
+                                 fc->warp_delta_param_high_cdf[i],
+                                 WARP_DELTA_NUMSYMBOLS_HIGH, NULL);
       }
     }
-
-    for (i = 0; i < 2; i++) {
-      av2_cost_tokens_from_cdf(mode_costs->warp_delta_param_cost[i],
-                               fc->warp_delta_param_cdf[i],
-                               WARP_DELTA_NUMSYMBOLS_LOW, NULL);
-    }
-
-    av2_cost_tokens_from_cdf(mode_costs->warp_param_sign_cost,
-                             fc->warp_param_sign_cdf, 2, NULL);
-    for (i = 0; i < 2; i++) {
-      av2_cost_tokens_from_cdf(mode_costs->warp_delta_param_high_cost[i],
-                               fc->warp_delta_param_high_cdf[i],
-                               WARP_DELTA_NUMSYMBOLS_HIGH, NULL);
+    if (warp_delta_enabled) {
+      for (i = 0; i < 3; i++) {
+        for (j = 0; j < WARP_REF_CONTEXTS; j++) {
+          av2_cost_tokens_from_cdf(mode_costs->warp_ref_idx_cost[i][j],
+                                   fc->warp_ref_idx_cdf[i][j], 2, NULL);
+        }
+      }
     }
 
     for (i = 0; i < WARP_EXTEND_CTX; i++) {
@@ -585,22 +592,26 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
                              NULL);
     av2_cost_tokens_from_cdf(mode_costs->bawp_flg_cost[1], fc->bawp_cdf[1], 2,
                              NULL);
-    for (i = 0; i < BAWP_SCALES_CTX_COUNT; ++i) {
-      av2_cost_tokens_from_cdf(mode_costs->explicit_bawp_cost[i],
-                               fc->explicit_bawp_cdf[i], 2, NULL);
+    if (cm->features.enable_bawp) {
+      for (i = 0; i < BAWP_SCALES_CTX_COUNT; ++i) {
+        av2_cost_tokens_from_cdf(mode_costs->explicit_bawp_cost[i],
+                                 fc->explicit_bawp_cdf[i], 2, NULL);
+      }
+      av2_cost_tokens_from_cdf(mode_costs->explicit_bawp_scale_cost,
+                               fc->explicit_bawp_scale_cdf,
+                               EXPLICIT_BAWP_SCALE_CNT, NULL);
     }
-    av2_cost_tokens_from_cdf(mode_costs->explicit_bawp_scale_cost,
-                             fc->explicit_bawp_scale_cdf,
-                             EXPLICIT_BAWP_SCALE_CNT, NULL);
 
     for (i = 0; i < COMP_GROUP_IDX_CONTEXTS; ++i) {
       av2_cost_tokens_from_cdf(mode_costs->comp_group_idx_cost[i],
                                fc->comp_group_idx_cdf[i], 2, NULL);
     }
-    for (j = 0; j < MAX_CWP_CONTEXTS; j++) {
-      for (i = 0; i < MAX_CWP_NUM - 1; ++i) {
-        av2_cost_tokens_from_cdf(mode_costs->cwp_idx_cost[j][i],
-                                 fc->cwp_idx_cdf[j][i], 2, NULL);
+    if (cm->features.enable_cwp) {
+      for (j = 0; j < MAX_CWP_CONTEXTS; j++) {
+        for (i = 0; i < MAX_CWP_NUM - 1; ++i) {
+          av2_cost_tokens_from_cdf(mode_costs->cwp_idx_cost[j][i],
+                                   fc->cwp_idx_cdf[j][i], 2, NULL);
+        }
       }
     }
   }

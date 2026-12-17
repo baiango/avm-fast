@@ -549,6 +549,7 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
   const int row_stride = ctx->ccso_stride << blk_log2_y;
   const int row_stride_y = ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale);
   const int row_stride_c = ctx->ccso_stride << (blk_log2_y + y_uv_vscale);
+  const int max_band = 1 << (cm->seq_params.bit_depth - shift_bits);
   int src_loc[2];
 
   derive_ccso_sample_pos(src_loc, ctx->ccso_stride_ext,
@@ -568,6 +569,12 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
     uint8_t *src_cls1 = ctx->src_cls1 + (int64_t)r * row_stride_c;
     for (int x = 0; x < pic_width; x += blk_size_x) {
       fb_idx++;
+      const int fb = fb_idx - 1;
+      int local_err[CCSO_BAND_NUM * 9];
+      int local_cnt[CCSO_BAND_NUM * 9];
+      const int num_bins = max_band * 9;
+      memset(local_err, 0, num_bins * sizeof(*local_err));
+      memset(local_cnt, 0, num_bins * sizeof(*local_cnt));
       const int y_end = AVMMIN(pic_height - y, blk_size_y);
       const int x_end = AVMMIN(pic_width - x, blk_size_x);
       const uint16_t *ref_unit = ref;
@@ -593,14 +600,12 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 src_unit0[idx] = (uint8_t)cls0;
                 src_unit1[idx] = (uint8_t)cls1;
                 const int band_num = px[0] >> shift_bits;
-                const int fb = fb_idx - 1;
+                const int bin = band_num * 9 + cls0 * 3 + cls1;
                 const int x_off = x + unit_x + x_start;
-                ctx->total_class_err[cls0][cls1][band_num][fb] +=
-                    ref_unit[x_off] - dst_unit[x_off];
-                ctx->total_class_cnt[cls0][cls1][band_num][fb]++;
+                local_err[bin] += ref_unit[x_off] - dst_unit[x_off];
+                local_cnt[bin]++;
               }
             } else {
-              const int fb = fb_idx - 1;
               for (int x_start = 0; x_start < x_end_unit; x_start++) {
                 const int idx = (x + unit_x + x_start) << y_uv_hscale;
                 const uint16_t *px = src_y_unit + idx;
@@ -611,10 +616,10 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 const int cls1 =
                     diff1 > (int)qstep ? 2 : (diff1 < neg_qstep ? 0 : 1);
                 const int band_num = px[0] >> shift_bits;
+                const int bin = band_num * 9 + cls0 * 3 + cls1;
                 const int x_off = x + unit_x + x_start;
-                ctx->total_class_err[cls0][cls1][band_num][fb] +=
-                    ref_unit[x_off] - dst_unit[x_off];
-                ctx->total_class_cnt[cls0][cls1][band_num][fb]++;
+                local_err[bin] += ref_unit[x_off] - dst_unit[x_off];
+                local_cnt[bin]++;
               }
             }
             ref_unit += ctx->ccso_stride;
@@ -634,6 +639,18 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
         src_y_unit += scaled_ext_stride * unit_size_y;
         src_unit0 += scaled_stride * unit_size_y;
         src_unit1 += scaled_stride * unit_size_y;
+      }
+      // Scatter the filter-unit-local histograms once into the band-major
+      // per-FU statistics layout.
+      for (int band = 0; band < max_band; ++band) {
+        for (int c0 = 0; c0 < 3; ++c0) {
+          for (int c1 = 0; c1 < 3; ++c1) {
+            const int bin = band * 9 + c0 * 3 + c1;
+            if (!local_cnt[bin]) continue;
+            ctx->total_class_err[c0][c1][band][fb] += local_err[bin];
+            ctx->total_class_cnt[c0][c1][band][fb] += local_cnt[bin];
+          }
+        }
       }
     }
   }

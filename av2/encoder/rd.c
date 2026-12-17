@@ -1981,15 +1981,14 @@ void av2_update_rd_thresh_fact(const AV2_COMMON *const cm,
     max_size = AVMMIN(bsize + 2, (int)cm->sb_size);
   }
 
-  for (PREDICTION_MODE mode = 0; mode < MB_MODE_COUNT; ++mode) {
-    for (BLOCK_SIZE bs = min_size; bs <= max_size; ++bs) {
-      int *const fact = &factor_buf[bs][mode];
-      if (mode == best_mode) {
-        *fact -= (*fact >> RD_THRESH_LOG_DEC_FACTOR);
-      } else {
-        *fact = AVMMIN(*fact + RD_THRESH_INC, max_rd_thresh_factor);
-      }
+  for (BLOCK_SIZE bs = min_size; bs <= max_size; ++bs) {
+    int *const fact = factor_buf[bs];
+    const int best_fact = fact[best_mode];
+    for (int mode = 0; mode < MB_MODE_COUNT; ++mode) {
+      const int f = fact[mode] + RD_THRESH_INC;
+      fact[mode] = f < max_rd_thresh_factor ? f : max_rd_thresh_factor;
     }
+    fact[best_mode] = best_fact - (best_fact >> RD_THRESH_LOG_DEC_FACTOR);
   }
 }
 

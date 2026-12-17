@@ -328,17 +328,21 @@ static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
   memset(key, 0, sizeof(*key));
   key->plane = plane;
   key->partial_frame = partial_frame;
-  for (int dir = 0; dir < NUM_EDGE_DIRS; ++dir) {
-    key->delta_q_luma[dir] = cm->lf.delta_q_luma[dir];
-    key->delta_side_luma[dir] = cm->lf.delta_side_luma[dir];
-    key->apply_deblocking_filter[dir] = cm->lf.apply_deblocking_filter[dir];
+  if (plane == AVM_PLANE_Y) {
+    for (int dir = 0; dir < NUM_EDGE_DIRS; ++dir) {
+      key->delta_q_luma[dir] = cm->lf.delta_q_luma[dir];
+      key->delta_side_luma[dir] = cm->lf.delta_side_luma[dir];
+      key->apply_deblocking_filter[dir] = cm->lf.apply_deblocking_filter[dir];
+    }
+  } else if (plane == AVM_PLANE_U) {
+    key->delta_q_u = cm->lf.delta_q_u;
+    key->delta_side_u = cm->lf.delta_side_u;
+    key->apply_deblocking_filter_u = cm->lf.apply_deblocking_filter_u;
+  } else if (plane == AVM_PLANE_V) {
+    key->delta_q_v = cm->lf.delta_q_v;
+    key->delta_side_v = cm->lf.delta_side_v;
+    key->apply_deblocking_filter_v = cm->lf.apply_deblocking_filter_v;
   }
-  key->delta_q_u = cm->lf.delta_q_u;
-  key->delta_side_u = cm->lf.delta_side_u;
-  key->delta_q_v = cm->lf.delta_q_v;
-  key->delta_side_v = cm->lf.delta_side_v;
-  key->apply_deblocking_filter_u = cm->lf.apply_deblocking_filter_u;
-  key->apply_deblocking_filter_v = cm->lf.apply_deblocking_filter_v;
 }
 
 static void record_deblock_reject(DeblockTrialCache *cache,

@@ -4563,6 +4563,7 @@ static void split_partition_search(
 #endif  // CONFIG_ML_PART_SPLIT
 
   // Recursive partition search on 4 sub-blocks
+  int64_t child_rd[2] = { 0, 0 };
   for (int sub_idx = 0; sub_idx < SUB_PARTITIONS_SPLIT; ++sub_idx) {
     const int this_mi_col = mi_col + (sub_idx & 1) * blk_params->mi_step;
     const int this_mi_row = mi_row + (sub_idx >> 1) * blk_params->mi_step;
@@ -4611,6 +4612,38 @@ static void split_partition_search(
             )) {
       av2_invalid_rd_stats(&sum_rdc);
       break;
+    }
+
+    if (sub_idx < 2) {
+      child_rd[sub_idx] = av2_calculate_rd_cost(
+          x->rdmult, part_search_state->this_rdc.rate,
+          part_search_state->this_rdc.dist);
+    }
+
+    // After the top two quadrants of an interior inter split have been
+    // evaluated, project the full split cost from the spent RD. The remaining
+    // half of the area is estimated from the spent children's mean RD scaled
+    // by area, discounted by half since trailing quadrants are often cheaper.
+    // Prune the split when the projected total exceeds the incumbent by 15%
+    // and the two evaluated children are reasonably balanced (within 1.5x),
+    // since asymmetric halves make the area-scaled projection unreliable.
+    const int64_t min_child_rd = AVMMIN(child_rd[0], child_rd[1]);
+    const int64_t max_child_rd = AVMMAX(child_rd[0], child_rd[1]);
+    if (sub_idx == 1 && min_child_rd > 0 &&
+        max_child_rd * 2 <= 3 * min_child_rd && !frame_is_intra_only(cm) &&
+        part_search_state->forced_partition == PARTITION_INVALID &&
+        !x->must_find_valid_partition && !allow_partition_size_bias(cpi) &&
+        blk_params->mi_row + mi_size_high[bsize] <= cm->mi_params.mi_rows &&
+        blk_params->mi_col + mi_size_wide[bsize] <= cm->mi_params.mi_cols &&
+        best_rdc->rdcost < INT64_MAX && sum_rdc.rdcost < INT64_MAX) {
+      const int64_t spent =
+          av2_calculate_rd_cost(x->rdmult, sum_rdc.rate, sum_rdc.dist);
+      const int64_t projected = spent + spent / 2;
+      const int64_t incumbent = best_rdc->rdcost;
+      if (projected > incumbent + (incumbent / 20) * 3) {
+        av2_invalid_rd_stats(&sum_rdc);
+        break;
+      }
     }
   }
 

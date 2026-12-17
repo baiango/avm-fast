@@ -2097,33 +2097,68 @@ static AVM_INLINE bool search_max_band_log2(AV2_COMMON *cm, CcsoCtx *ctx,
 // 1, so each folded entry is the sum over the folded classes. Sets
 // total_class_* to the folded finest-band statistics and mirrors them into
 // reuse_total_class_* for the coarser band iterations.
+static AVM_INLINE void ccso_copy_fold_stats(int *dst_err, int *dst_cnt,
+                                            const int *src_err,
+                                            const int *src_cnt, int n) {
+  for (int i = 0; i < n; ++i) {
+    dst_err[i] = src_err[i];
+    dst_cnt[i] = src_cnt[i];
+  }
+}
+
+static AVM_INLINE void ccso_sum2_fold_stats(int *dst_err, int *dst_cnt,
+                                            const int *e1, const int *c1,
+                                            const int *e2, const int *c2,
+                                            int n) {
+  for (int i = 0; i < n; ++i) {
+    dst_err[i] = e1[i] + e2[i];
+    dst_cnt[i] = c1[i] + c2[i];
+  }
+}
+
+static AVM_INLINE void ccso_sum4_fold_stats(int *dst_err, int *dst_cnt,
+                                            const int *e1, const int *c1,
+                                            const int *e2, const int *c2,
+                                            const int *e3, const int *c3,
+                                            const int *e4, const int *c4,
+                                            int n) {
+  for (int i = 0; i < n; ++i) {
+    dst_err[i] = e1[i] + e2[i] + e3[i] + e4[i];
+    dst_cnt[i] = c1[i] + c2[i] + c3[i] + c4[i];
+  }
+}
+
 static void ccso_fold_class_stats(CcsoCtx *ctx, int max_band) {
   CCSO_PROF_START(pt);
   g_ccso_prof.fold_calls++;
   const int sb_count = ctx->ccso_cm.sb_count;
   const int n = max_band * sb_count;
-  for (int d0 = 0; d0 < 2; ++d0) {
-    const int c0_start = d0 ? 1 : 0;
-    const int c0_end = d0 ? 3 : 1;
-    for (int d1 = 0; d1 < 2; ++d1) {
-      const int c1_start = d1 ? 1 : 0;
-      const int c1_end = d1 ? 3 : 1;
-      int *dst_err = ctx->total_class_err[d0][d1][0];
-      int *dst_cnt = ctx->total_class_cnt[d0][d1][0];
-      av2_zero_array(dst_err, n);
-      av2_zero_array(dst_cnt, n);
-      for (int c0 = c0_start; c0 < c0_end; ++c0) {
-        for (int c1 = c1_start; c1 < c1_end; ++c1) {
-          const int *src_err = ctx->reuse_total_class_err[c0][c1][0];
-          const int *src_cnt = ctx->reuse_total_class_cnt[c0][c1][0];
-          for (int i = 0; i < n; ++i) {
-            dst_err[i] += src_err[i];
-            dst_cnt[i] += src_cnt[i];
-          }
-        }
-      }
-    }
-  }
+  ccso_copy_fold_stats(
+      ctx->total_class_err[0][0][0], ctx->total_class_cnt[0][0][0],
+      ctx->reuse_total_class_err[0][0][0],
+      ctx->reuse_total_class_cnt[0][0][0], n);
+  ccso_sum2_fold_stats(
+      ctx->total_class_err[0][1][0], ctx->total_class_cnt[0][1][0],
+      ctx->reuse_total_class_err[0][1][0],
+      ctx->reuse_total_class_cnt[0][1][0],
+      ctx->reuse_total_class_err[0][2][0],
+      ctx->reuse_total_class_cnt[0][2][0], n);
+  ccso_sum2_fold_stats(
+      ctx->total_class_err[1][0][0], ctx->total_class_cnt[1][0][0],
+      ctx->reuse_total_class_err[1][0][0],
+      ctx->reuse_total_class_cnt[1][0][0],
+      ctx->reuse_total_class_err[2][0][0],
+      ctx->reuse_total_class_cnt[2][0][0], n);
+  ccso_sum4_fold_stats(
+      ctx->total_class_err[1][1][0], ctx->total_class_cnt[1][1][0],
+      ctx->reuse_total_class_err[1][1][0],
+      ctx->reuse_total_class_cnt[1][1][0],
+      ctx->reuse_total_class_err[1][2][0],
+      ctx->reuse_total_class_cnt[1][2][0],
+      ctx->reuse_total_class_err[2][1][0],
+      ctx->reuse_total_class_cnt[2][1][0],
+      ctx->reuse_total_class_err[2][2][0],
+      ctx->reuse_total_class_cnt[2][2][0], n);
   for (int d0 = 0; d0 < 2; ++d0) {
     for (int d1 = 0; d1 < 2; ++d1) {
       av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],

@@ -133,8 +133,22 @@ static MV get_tmvp_mv_avg(const AV2_COMMON *cm, int mi_row, int mi_col,
  * pyramid level, and derived terms (dc_q, SSE spread, SSE/variance asymmetry,
  * MV std-dev, MV split interactions). */
 
+static AVM_INLINE float sms_log1pf_none_feat(SIMPLE_MOTION_DATA_TREE *tree,
+                                              int idx) {
+  const unsigned int raw = tree->sms_none_feat[idx];
+  const unsigned int bit = 1u << idx;
+  if ((tree->sms_none_log_valid & bit) && tree->sms_none_log_raw[idx] == raw) {
+    return tree->sms_none_log_val[idx];
+  }
+  const float val = sms_log1pf_u32(raw);
+  tree->sms_none_log_raw[idx] = raw;
+  tree->sms_none_log_val[idx] = val;
+  tree->sms_none_log_valid |= bit;
+  return val;
+}
+
 static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
-                                 const SIMPLE_MOTION_DATA_TREE *sms_tree,
+                                 SIMPLE_MOTION_DATA_TREE *sms_tree,
                                  int mi_row, int mi_col, BLOCK_SIZE bsize,
                                  float *feat) {
   const AV2_COMMON *const cm = &cpi->common;
@@ -143,7 +157,7 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
   int f = 0;
 
   /* Gather sub-block pointers */
-  const SIMPLE_MOTION_DATA_TREE *q[SMS_N_SPLIT_PARTS];
+  SIMPLE_MOTION_DATA_TREE *q[SMS_N_SPLIT_PARTS];
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i) q[i] = sms_tree->split[i];
 
   /* Gather rect SSE/var (h0,h1,v0,v1) */
@@ -156,17 +170,17 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
     }
   }
 
-  feat[f++] = sms_log1pf_u32(sms_tree->sms_none_feat[0]);
+  feat[f++] = sms_log1pf_none_feat(sms_tree, 0);
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
-    feat[f++] = q[i] ? sms_log1pf_u32(q[i]->sms_none_feat[0]) : 0.0f;
+    feat[f++] = q[i] ? sms_log1pf_none_feat(q[i], 0) : 0.0f;
   feat[f++] = sms_log1pf_float(rect_sse[0]);
   feat[f++] = sms_log1pf_float(rect_sse[1]);
   feat[f++] = sms_log1pf_float(rect_sse[2]);
   feat[f++] = sms_log1pf_float(rect_sse[3]);
 
-  feat[f++] = sms_log1pf_u32(sms_tree->sms_none_feat[1]);
+  feat[f++] = sms_log1pf_none_feat(sms_tree, 1);
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
-    feat[f++] = q[i] ? sms_log1pf_u32(q[i]->sms_none_feat[1]) : 0.0f;
+    feat[f++] = q[i] ? sms_log1pf_none_feat(q[i], 1) : 0.0f;
   feat[f++] = sms_log1pf_float(rect_var[0]);
   feat[f++] = sms_log1pf_float(rect_var[1]);
   feat[f++] = sms_log1pf_float(rect_var[2]);

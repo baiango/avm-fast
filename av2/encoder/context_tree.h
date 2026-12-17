@@ -112,6 +112,12 @@ typedef struct SIMPLE_MOTION_DATA_TREE {
   // pruning gate.
   float sms_unified_probs[ALL_PARTITION_TYPES];
   int sms_unified_valid;
+
+  // Cached log1pf of sms_none_feat[0..1], keyed by the raw input value so a
+  // refreshed motion measurement naturally misses.
+  unsigned int sms_none_log_raw[2];
+  float sms_none_log_val[2];
+  unsigned int sms_none_log_valid;
 } SIMPLE_MOTION_DATA_TREE;
 
 PC_TREE *av2_look_for_counterpart_block(PC_TREE *pc_tree);

@@ -1156,6 +1156,220 @@ void av2_get_rate_dist_lf_luma_c(const struct tcq_param_t *p,
                                     bwl, tx_class, t_sign, plane);
 }
 
+#if HAVE_NEON
+typedef struct tcq_cand_t {
+  int32_t base_sym;
+  int32_t nz;
+  int32_t need_br;
+  int32_t low;
+  int32_t gol;
+} tcq_cand_t;
+
+static AVM_FORCE_INLINE tcq_cand_t tcq_prep_cand(int abs_qc, int lf) {
+  tcq_cand_t c;
+  c.nz = abs_qc != 0;
+  c.need_br = 0;
+  c.low = 0;
+  c.gol = 0;
+  if (lf) {
+    c.base_sym = AVMMIN(abs_qc, LF_BASE_SYMBOLS - 1);
+    if (abs_qc > LF_NUM_BASE_LEVELS) {
+      c.need_br = 1;
+      c.low = get_low_range(abs_qc, 1);
+      if (c.low >= COEFF_BASE_RANGE - 1)
+        c.gol = get_golomb_cost_tcq(abs_qc, 1);
+    }
+  } else {
+    c.base_sym = AVMMIN(abs_qc, 3);
+    if (abs_qc > NUM_BASE_LEVELS) {
+      c.need_br = 1;
+      c.low = get_low_range(abs_qc, 0);
+      if (c.low >= COEFF_BASE_RANGE - 1)
+        c.gol = get_golomb_cost_tcq(abs_qc, 0);
+    }
+  }
+  return c;
+}
+
+static AVM_FORCE_INLINE int tcq_def_cost(const LV_MAP_COEFF_COST *tc,
+                                         int base_ctx, int mid_ctx, int q_i,
+                                         const tcq_cand_t *c) {
+  int cost = tc->base_cost[base_ctx][q_i][c->base_sym];
+  if (c->nz) cost += av2_cost_literal(1);
+  if (c->need_br) cost += tc->lps_cost[mid_ctx][c->low] + c->gol;
+  return cost;
+}
+
+static AVM_FORCE_INLINE int tcq_lf_cost(const LV_MAP_COEFF_COST *tc,
+                                        int base_ctx, int mid_ctx, int q_i,
+                                        const tcq_cand_t *c, int sign_cost) {
+  int cost = tc->base_lf_cost[base_ctx][q_i][c->base_sym];
+  if (c->nz) cost += sign_cost;
+  if (c->need_br) cost += tc->lps_lf_cost[mid_ctx][c->low] + c->gol;
+  return cost;
+}
+
+static AVM_FORCE_INLINE void rate_dist_def_luma_q1_neon_impl(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, struct tcq_rate_t *rd) {
+  const LV_MAP_COEFF_COST *tc = p->txb_costs;
+  const int base_diag = get_base_diag_ctx(diag_ctx);
+  const tcq_cand_t c1 = tcq_prep_cand(pq->absLevel[1], 0);
+  const tcq_cand_t c2 = tcq_prep_cand(pq->absLevel[2], 0);
+  for (int i = 0; i < TCQ_N_STATES; i++) {
+    const int coef = coeff_ctx->coef[i];
+    const int base_ctx = base_diag + (coef & 15);
+    const int mid_ctx = coef >> 4;
+    const int q_i = (i >> 1) & 1;
+    rd->rate_zero[i] = tc->base_cost[base_ctx][q_i][0];
+    if (q_i) {
+      rd->rate[2 * i] = tcq_def_cost(tc, base_ctx, mid_ctx, 1, &c1);
+    } else {
+      rd->rate[2 * i + 1] = tcq_def_cost(tc, base_ctx, mid_ctx, 0, &c2);
+    }
+  }
+  rd->rate_eob[1] = eob_rate + get_coeff_cost_eob(
+      blk_pos, pq->absLevel[2], 0, coeff_ctx->coef_eob, 0, tc, p->bwl,
+      p->tx_class, 0, 0);
+}
+
+static AVM_FORCE_INLINE void rate_dist_def_luma_neon_impl(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, struct tcq_rate_t *rd) {
+  const LV_MAP_COEFF_COST *tc = p->txb_costs;
+  const int base_diag = get_base_diag_ctx(diag_ctx);
+  tcq_cand_t cand[4];
+  for (int c = 0; c < 4; c++)
+    cand[c] = tcq_prep_cand(pq->absLevel[c], 0);
+  for (int i = 0; i < TCQ_N_STATES; i++) {
+    const int coef = coeff_ctx->coef[i];
+    const int base_ctx = base_diag + (coef & 15);
+    const int mid_ctx = coef >> 4;
+    const int q_i = (i >> 1) & 1;
+    rd->rate_zero[i] = tc->base_cost[base_ctx][q_i][0];
+    rd->rate[2 * i] = tcq_def_cost(tc, base_ctx, mid_ctx, q_i, &cand[q_i]);
+    rd->rate[2 * i + 1] =
+        tcq_def_cost(tc, base_ctx, mid_ctx, q_i, &cand[q_i + 2]);
+  }
+  rd->rate_eob[0] = eob_rate + get_coeff_cost_eob(
+      blk_pos, pq->absLevel[0], 0, coeff_ctx->coef_eob, 0, tc, p->bwl,
+      p->tx_class, 0, 0);
+  rd->rate_eob[1] = eob_rate + get_coeff_cost_eob(
+      blk_pos, pq->absLevel[2], 0, coeff_ctx->coef_eob, 0, tc, p->bwl,
+      p->tx_class, 0, 0);
+}
+
+static AVM_FORCE_INLINE void rate_dist_lf_luma_q1_neon_impl(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, int coeff_sign, struct tcq_rate_t *rd) {
+  const LV_MAP_COEFF_COST *tc = p->txb_costs;
+  const int base_diag = get_base_diag_ctx(diag_ctx);
+  const int mid_diag = get_mid_diag_ctx(diag_ctx);
+  const int bwl = p->bwl;
+  const TX_CLASS tx_class = p->tx_class;
+  const int row = blk_pos >> bwl;
+  const int col = blk_pos - (row << bwl);
+  const int dc_coeff = (blk_pos == 0) ||
+                       (col == 0 && tx_class == TX_CLASS_HORIZ) ||
+                       (row == 0 && tx_class == TX_CLASS_VERT);
+  const int sign_cost = dc_coeff
+                            ? tc->dc_sign_cost[0][p->dc_sign_ctx][coeff_sign]
+                            : av2_cost_literal(1);
+  const tcq_cand_t c1 = tcq_prep_cand(pq->absLevel[1], 1);
+  const tcq_cand_t c2 = tcq_prep_cand(pq->absLevel[2], 1);
+  for (int i = 0; i < TCQ_N_STATES; i++) {
+    const int coef = coeff_ctx->coef[i];
+    const int base_ctx = base_diag + (coef & 15);
+    const int mid_ctx = mid_diag + (coef >> 4);
+    const int q_i = (i >> 1) & 1;
+    rd->rate_zero[i] = tc->base_lf_cost[base_ctx][q_i][0];
+    if (q_i) {
+      rd->rate[2 * i] = tcq_lf_cost(tc, base_ctx, mid_ctx, 1, &c1, sign_cost);
+    } else {
+      rd->rate[2 * i + 1] =
+          tcq_lf_cost(tc, base_ctx, mid_ctx, 0, &c2, sign_cost);
+    }
+  }
+  rd->rate_eob[1] =
+      eob_rate + get_coeff_cost_eob(blk_pos, pq->absLevel[2], coeff_sign,
+                                    coeff_ctx->coef_eob, p->dc_sign_ctx, tc,
+                                    bwl, tx_class, p->tmp_sign[blk_pos], 0);
+}
+
+static AVM_FORCE_INLINE void rate_dist_lf_luma_neon_impl(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, int coeff_sign, struct tcq_rate_t *rd) {
+  const LV_MAP_COEFF_COST *tc = p->txb_costs;
+  const int base_diag = get_base_diag_ctx(diag_ctx);
+  const int mid_diag = get_mid_diag_ctx(diag_ctx);
+  const int bwl = p->bwl;
+  const TX_CLASS tx_class = p->tx_class;
+  const int row = blk_pos >> bwl;
+  const int col = blk_pos - (row << bwl);
+  const int dc_coeff = (blk_pos == 0) ||
+                       (col == 0 && tx_class == TX_CLASS_HORIZ) ||
+                       (row == 0 && tx_class == TX_CLASS_VERT);
+  const int sign_cost = dc_coeff
+                            ? tc->dc_sign_cost[0][p->dc_sign_ctx][coeff_sign]
+                            : av2_cost_literal(1);
+  tcq_cand_t cand[4];
+  for (int c = 0; c < 4; c++)
+    cand[c] = tcq_prep_cand(pq->absLevel[c], 1);
+  for (int i = 0; i < TCQ_N_STATES; i++) {
+    const int coef = coeff_ctx->coef[i];
+    const int base_ctx = base_diag + (coef & 15);
+    const int mid_ctx = mid_diag + (coef >> 4);
+    const int q_i = (i >> 1) & 1;
+    rd->rate_zero[i] = tc->base_lf_cost[base_ctx][q_i][0];
+    rd->rate[2 * i] =
+        tcq_lf_cost(tc, base_ctx, mid_ctx, q_i, &cand[q_i], sign_cost);
+    rd->rate[2 * i + 1] =
+        tcq_lf_cost(tc, base_ctx, mid_ctx, q_i, &cand[q_i + 2], sign_cost);
+  }
+  rd->rate_eob[0] =
+      eob_rate + get_coeff_cost_eob(blk_pos, pq->absLevel[0], coeff_sign,
+                                    coeff_ctx->coef_eob, p->dc_sign_ctx, tc,
+                                    bwl, tx_class, p->tmp_sign[blk_pos], 0);
+  rd->rate_eob[1] =
+      eob_rate + get_coeff_cost_eob(blk_pos, pq->absLevel[2], coeff_sign,
+                                    coeff_ctx->coef_eob, p->dc_sign_ctx, tc,
+                                    bwl, tx_class, p->tmp_sign[blk_pos], 0);
+}
+
+void av2_get_rate_dist_def_luma_q1_neon(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, struct tcq_rate_t *rd) {
+  rate_dist_def_luma_q1_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                                  rd);
+}
+void av2_get_rate_dist_def_luma_neon(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, struct tcq_rate_t *rd) {
+  rate_dist_def_luma_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                               rd);
+}
+void av2_get_rate_dist_lf_luma_q1_neon(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, int coeff_sign, struct tcq_rate_t *rd) {
+  rate_dist_lf_luma_q1_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                                 coeff_sign, rd);
+}
+void av2_get_rate_dist_lf_luma_neon(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, int coeff_sign, struct tcq_rate_t *rd) {
+  rate_dist_lf_luma_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                              coeff_sign, rd);
+}
+#endif
+
 void av2_update_states_c(const tcq_node_t *decision, int col,
                          struct tcq_ctx_t *tcq_ctx) {
   int8_t tmp_orig_st[TCQ_N_STATES];
@@ -1280,6 +1494,58 @@ static AVM_FORCE_INLINE void tcq_decide_states(
 #endif
 }
 
+static AVM_FORCE_INLINE void tcq_rate_dist_def_luma_q1(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, struct tcq_rate_t *rd) {
+#if HAVE_NEON
+  rate_dist_def_luma_q1_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                                  rd);
+#else
+  av2_get_rate_dist_def_luma_q1_c(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                                  rd);
+#endif
+}
+
+static AVM_FORCE_INLINE void tcq_rate_dist_def_luma(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, struct tcq_rate_t *rd) {
+#if HAVE_NEON
+  rate_dist_def_luma_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                               rd);
+#else
+  av2_get_rate_dist_def_luma_c(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                               rd);
+#endif
+}
+
+static AVM_FORCE_INLINE void tcq_rate_dist_lf_luma_q1(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, int coeff_sign, struct tcq_rate_t *rd) {
+#if HAVE_NEON
+  rate_dist_lf_luma_q1_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                                 coeff_sign, rd);
+#else
+  av2_get_rate_dist_lf_luma_q1_c(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                                 coeff_sign, rd);
+#endif
+}
+
+static AVM_FORCE_INLINE void tcq_rate_dist_lf_luma(
+    const struct tcq_param_t *p, const struct prequant_t *pq,
+    const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx,
+    int eob_rate, int coeff_sign, struct tcq_rate_t *rd) {
+#if HAVE_NEON
+  rate_dist_lf_luma_neon_impl(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                              coeff_sign, rd);
+#else
+  av2_get_rate_dist_lf_luma_c(p, pq, coeff_ctx, blk_pos, diag_ctx, eob_rate,
+                              coeff_sign, rd);
+#endif
+}
+
 // Get diagonal context for 2D luma block
 static AVM_INLINE int get_diag_ctx(int lf, int blk_pos, int scan_pos, int bwl) {
   int diag_ctx;
@@ -1354,15 +1620,15 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       if (pqData.orig_qIdx < 2) {
         av2_pre_quant_q1_c(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale,
                            scan_pos);
-        av2_get_rate_dist_def_luma_q1_c(p, &pqData, &coeff_ctx, blk_pos,
-                                        diag_ctx, eob_rate, &rd);
+        tcq_rate_dist_def_luma_q1(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
+                                  eob_rate, &rd);
         tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
                              decision);
       } else {
         av2_pre_quant_c(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale,
                         scan_pos);
-        av2_get_rate_dist_def_luma_c(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
-                                     eob_rate, &rd);
+        tcq_rate_dist_def_luma(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
+                               eob_rate, &rd);
 
         tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
                           decision);
@@ -1410,16 +1676,16 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       if (pqData.orig_qIdx < 2) {
         av2_pre_quant_q1_c(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale,
                            scan_pos);
-        av2_get_rate_dist_lf_luma_q1_c(p, &pqData, &coeff_ctx, blk_pos,
-                                       diag_ctx, eob_rate, dc_coeff_sign, &rd);
+        tcq_rate_dist_lf_luma_q1(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
+                                 eob_rate, dc_coeff_sign, &rd);
         tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
                              decision);
       } else {
         // Calculate rate and distortion.
         av2_pre_quant_c(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale,
                         scan_pos);
-        av2_get_rate_dist_lf_luma_c(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
-                                    eob_rate, dc_coeff_sign, &rd);
+        tcq_rate_dist_lf_luma(p, &pqData, &coeff_ctx, blk_pos, diag_ctx,
+                              eob_rate, dc_coeff_sign, &rd);
         tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
                           decision);
       }

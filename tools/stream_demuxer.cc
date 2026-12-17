@@ -273,39 +273,33 @@ void ExtractTU(const uint8_t *data, int length, int *obu_overhead_bytes,
   if (obu_overhead_bytes != nullptr) *obu_overhead_bytes = obu_overhead;
 }
 
-void generate_filenames(char *base_filename, int num_files, char **file_names) {
-  char *dot_pos;
+static std::vector<std::string> generate_filenames(
+    const std::string &base_filename, int num_files) {
 #if PRINT_TU_INFO
   printf("generate_filenames : base filne name :%s, num of riles: %d\n",
-         base_filename, num_files);
+         base_filename.c_str(), num_files);
 #endif  // PRINT_TU_INFO
   // Find the position of the last dot (extension)
-  dot_pos = strrchr(base_filename, '.');
+  const size_t dot_pos = base_filename.rfind('.');
 
   // Generate filenames for the specified number of files
+  std::vector<std::string> file_names;
+  file_names.reserve(static_cast<size_t>(num_files));
   for (int index = 0; index < num_files; index++) {
-    if (dot_pos != NULL) {
-      // Copy the part before the extension
-      strncpy(file_names[index], base_filename, dot_pos - base_filename);
-      file_names[index][dot_pos - base_filename] = '\0';
-
-      // Add the index
-      sprintf(file_names[index] + strlen(file_names[index]), "_");
-      sprintf(file_names[index] + strlen(file_names[index]), "%d", index);
-
-      // Add the extension
-      strcat(file_names[index], dot_pos);
+    if (dot_pos != std::string::npos) {
+      file_names.push_back(base_filename.substr(0, dot_pos) + "_" +
+                           std::to_string(index) +
+                           base_filename.substr(dot_pos));
     } else {
       // No extension in the base filename
-      strcpy(file_names[index], base_filename);
-      sprintf(file_names[index] + strlen(file_names[index]), "_");
-      sprintf(file_names[index] + strlen(file_names[index]), "%d", index);
+      file_names.push_back(base_filename + "_" + std::to_string(index));
     }
   }
 #if PRINT_TU_INFO
   for (int index = 0; index < num_files; index++)
-    printf("File name: %s\n", file_names[index]);
+    printf("File name: %s\n", file_names[index].c_str());
 #endif  // PRINT_TU_INFO
+  return file_names;
 }
 
 int main(int argc, const char *argv[]) {
@@ -316,8 +310,7 @@ int main(int argc, const char *argv[]) {
 
   int num_streams = 1;
   int stream_ids[AVM_MAX_NUM_STREAMS] = { -1, -1, -1, -1 };
-  char base_filename[100];
-  strcpy(base_filename, argv[2]);
+  const std::string base_filename = argv[2];
 
   // Initialize file read for the merged stream
   FILE *fin;
@@ -355,25 +348,17 @@ int main(int argc, const char *argv[]) {
   input_ctx.unit_buffer_size = kInitialBufferSize;
 
   // Initialize file write for each stream
-  char *output_file_names[AVM_MAX_NUM_STREAMS];
-  for (int i = 0; i < AVM_MAX_NUM_STREAMS; ++i) {
-    output_file_names[i] = (char *)malloc(100 * sizeof(char));
-    if (output_file_names[i] == NULL) {
-      fprintf(stderr, "Error: No memory, can't alloc output_file_names.\n");
-      exit(1);
-    }
-  }
+  const std::vector<std::string> output_file_names =
+      generate_filenames(base_filename, AVM_MAX_NUM_STREAMS);
 
   FILE *fout[AVM_MAX_NUM_STREAMS];
 
-  generate_filenames(base_filename, AVM_MAX_NUM_STREAMS, output_file_names);
-
   for (int i = 0; i < num_streams; ++i) {
-    fout[i] = fopen(output_file_names[i], "wb");
+    fout[i] = fopen(output_file_names[i].c_str(), "wb");
 
     if (fout[i] == nullptr) {
       fprintf(stderr, "Error: failed to open the output file: %s",
-              output_file_names[i]);
+              output_file_names[i].c_str());
       exit(1);
     }
   }
@@ -383,9 +368,10 @@ int main(int argc, const char *argv[]) {
 
   // Multiplex TUs of multi-streams
   int num_tu_read = 1;
-  int num_total_tus = 0;
+#if PRINT_TU_INFO
   int unit_number[AVM_MAX_NUM_STREAMS];
   for (int i = 0; i < AVM_MAX_NUM_STREAMS; ++i) unit_number[i] = 0;
+#endif  // PRINT_TU_INFO
 
   while (num_tu_read) {
     size_t unit_size = 0;
@@ -412,10 +398,10 @@ int main(int argc, const char *argv[]) {
           return -1;
         } else if (updated_num_streams > num_streams) {
           for (int i = num_streams; i < updated_num_streams; ++i) {
-            fout[i] = fopen(output_file_names[i], "wb");
+            fout[i] = fopen(output_file_names[i].c_str(), "wb");
             if (fout[i] == nullptr) {
               fprintf(stderr, "Error: failed to open the output file: %s",
-                      output_file_names[i]);
+                      output_file_names[i].c_str());
               exit(1);
             }
           }
@@ -431,8 +417,8 @@ int main(int argc, const char *argv[]) {
 #if PRINT_TU_INFO
           printf("Stream Id %d\n", stream_ids[i]);
           printf("Temporal unit %d\n", unit_number[i]);
-#endif  // PRINT_TU_INFO
           ++unit_number[i];
+#endif  // PRINT_TU_INFO
         }
       }
 #if PRINT_TU_INFO
@@ -443,8 +429,9 @@ int main(int argc, const char *argv[]) {
     }
   }
 
-  for (int i = 0; i < num_streams; ++i) num_total_tus += unit_number[i];
 #if PRINT_TU_INFO
+  int num_total_tus = 0;
+  for (int i = 0; i < num_streams; ++i) num_total_tus += unit_number[i];
   printf("  Total number of TUs: %d\n\n", num_total_tus);
   for (int i = 0; i < num_streams; ++i)
     printf("  Number of TUs with stream ID %d: %d\n", stream_ids[i],
@@ -452,10 +439,6 @@ int main(int argc, const char *argv[]) {
   printf("\n ========= Completed demuxing bitstreams ========= \n\n");
 #endif  // PRINT_TU_INFO
   for (int i = 0; i < num_streams; ++i) fclose(fout[i]);
-
-  for (int i = 0; i < AVM_MAX_NUM_STREAMS; ++i) {
-    free(output_file_names[i]);
-  }
 
   return EXIT_SUCCESS;
 }

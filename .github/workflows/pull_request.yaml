@@ -20,7 +20,6 @@ jobs:
     outputs:
       runner: self-hosted
       container-image: docker-registry-internal.aom-infra.org/aomediacodec/aom-testing/ubuntu2404:20260116205104
-      container-image-multilib: docker-registry-internal.aom-infra.org/aomediacodec/aom-testing/ubuntu2404-multilib:20260116205104
       timeout-minutes: 660
     steps:
       - name: Do nothing
@@ -29,7 +28,6 @@ jobs:
 
   style-checks:
     name: Style Checks
-    if: (!cancelled())
     needs:
       - vars
     timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
@@ -78,13 +76,8 @@ jobs:
 
   pr-checks:
     name: PR Checks
-    if: (!cancelled())
-    needs:
-      - vars
-    timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
-    runs-on: ${{ needs.vars.outputs.runner }}
-    container:
-      image: ${{ needs.vars.outputs.container-image }}
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
     env:
       DIFF_REF: ${{ github.event.pull_request.base.sha }}
     steps:
@@ -118,13 +111,8 @@ jobs:
 
   test-data-checks:
     name: Test Data Checks
-    if: (!cancelled())
-    needs:
-      - vars
-    timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
-    runs-on: ${{ needs.vars.outputs.runner }}
-    container:
-      image: ${{ needs.vars.outputs.container-image }}
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
     env:
       DIFF_REF: ${{ github.event.pull_request.base.sha }}
     steps:
@@ -155,17 +143,9 @@ jobs:
   previous-build-x86_64-linux-gcc:
     name: Previous Build (x86_64-linux-gcc)
     uses: ./.github/workflows/build-job-reusable.yaml
-    needs:
-      - style-checks
-      - pr-checks
-      - test-data-checks
-      - vars
-    if: (!cancelled())
     with:
       avm-build-config: ${{ matrix.avm-build-config }}
       parent-job-name: previous-build-x86_64-linux-gcc
-      runner: '["${{ needs.vars.outputs.runner }}"]'
-      container-image: ${{ needs.vars.outputs.container-image }}
       show-github-context: true
       extra-env-vars: |
         DIFF_REF=${{ github.event.pull_request.base.sha }}
@@ -175,7 +155,7 @@ jobs:
       before-script: |
         #TODO: git fetch --unshallow
         git checkout "${DIFF_REF}"
-      artifact-paths: /installroot_old
+      artifact-paths: installroot_old
     strategy:
       matrix:
         avm-build-config:
@@ -184,26 +164,25 @@ jobs:
   test-data:
     name: Test Data
     uses: ./.github/workflows/common-test-data-reusable.yaml
-    needs:
-      - vars
-    if: (!cancelled())
-    with:
-      runner: '["${{ needs.vars.outputs.runner }}"]'
-      container-image: ${{ needs.vars.outputs.container-image }}
 
   common-builds:
     name: Common Builds
     uses: ./.github/workflows/common-builds-reusable.yaml
-    needs:
-      - style-checks
-      - pr-checks
-      - test-data-checks
-      - vars
-    if: (!cancelled())
+
+  build-x86_64-linux-gcc-shared:
+    name: Build (x86_64-linux-gcc, shared)
+    uses: ./.github/workflows/build-job-reusable.yaml
     with:
-      runner: '["${{ needs.vars.outputs.runner }}"]'
-      container-image: ${{ needs.vars.outputs.container-image }}
-      container-image-multilib: ${{ needs.vars.outputs.container-image-multilib }}
+      avm-build-config: shared
+      parent-job-name: build-x86_64-linux-gcc
+      show-github-context: true
+      artifact-paths: installroot
+
+  example-build-x86_64-gcc:
+    name: Example Build (x86_64-gcc)
+    uses: ./.github/workflows/example-build-job-reusable.yaml
+    with:
+      upload-artifact: true
 
   build-x86_64-windows-msvc:
     name: Build (x86_64-windows-msvc)
@@ -244,7 +223,44 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B avm_build -G "Visual Studio 17 2022" -A x64 -DENABLE_DOCS=0
+          cmake -S . -B avm_build -G "Visual Studio 17 2022" -A x64 -DENABLE_DOCS=0 -DENABLE_WERROR=1
+
+      - name: Build
+        run: |
+          cmake --build avm_build --config $env:BUILD_TYPE -j
+
+  build-arm64-windows-clangcl:
+    name: Build (arm64-windows-clangcl)
+    timeout-minutes: 90
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        build-type:
+          - Release
+          - Debug
+    env:
+      BUILD_TYPE: ${{ matrix.build-type }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 50
+          lfs: true
+          persist-credentials: false
+
+      - name: Verify tools
+        run: |
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          perl --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure
+        run: |
+          cmake -S . -B avm_build -A ARM64 -T ClangCL -DENABLE_DOCS=0 -DENABLE_WERROR=1
 
       - name: Build
         run: |
@@ -279,7 +295,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B avm_build -G Ninja -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DENABLE_DOCS=0
+          cmake -S . -B avm_build -G Ninja -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DENABLE_DOCS=0 -DENABLE_WERROR=1
 
       - name: Build
         run: |
@@ -288,14 +304,10 @@ jobs:
   example-test-x86_64-gcc:
     name: Example Test (x86_64-gcc)
     needs:
-      - common-builds
+      - example-build-x86_64-gcc
       - test-data
-      - vars
-    if: (!cancelled())
-    timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
-    runs-on: ${{ needs.vars.outputs.runner }}
-    container:
-      image: ${{ needs.vars.outputs.container-image }}
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
     env:
       LIBAVM_TEST_DATA_PATH: ${{ github.workspace }}/libavm-test-data
     steps:
@@ -360,44 +372,105 @@ jobs:
           retention-days: 1
           path: example.test.*.log
 
-  linux-sanitizer-test:
-    name: Linux Sanitizer Test
+  build-sanitizer-address:
+    name: Build Linux Sanitizer (address)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: address
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-address:
+    name: Linux Sanitizer Test (address)
     uses: ./.github/workflows/sanitizer-job-reusable.yaml
     needs:
-      - common-builds
+      - build-sanitizer-address
+      - test-data
       - vars
-    if: (!cancelled())
     with:
-      avm-sanitizer-type: ${{ matrix.avm-sanitizer-type }}
-      max-total-shards: ${{ matrix.max-total-shards }}
+      avm-sanitizer-type: address
       runner: '["${{ needs.vars.outputs.runner }}"]'
       container-image: ${{ needs.vars.outputs.container-image }}
       show-github-context: true
-    strategy:
-      fail-fast: false
-      matrix:
-        avm-sanitizer-type:
-          - address
-          - integer
-          - thread
-          - undefined
-          # CFI Sanitizer commented for now, as lto build does not work
-          # - cfi
-        include:
-          # default to unlimited
-          - max-total-shards: 0
+
+  build-sanitizer-integer:
+    name: Build Linux Sanitizer (integer)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: integer
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-integer:
+    name: Linux Sanitizer Test (integer)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-integer
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: integer
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
+
+  build-sanitizer-thread:
+    name: Build Linux Sanitizer (thread)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: thread
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-thread:
+    name: Linux Sanitizer Test (thread)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-thread
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: thread
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
+
+  build-sanitizer-undefined:
+    name: Build Linux Sanitizer (undefined)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: undefined
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-undefined:
+    name: Linux Sanitizer Test (undefined)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-undefined
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: undefined
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
 
   encdec-run:
     name: Enc/Dec
     needs:
-      - common-builds
+      - example-build-x86_64-gcc
       - previous-build-x86_64-linux-gcc
-      - vars
-    if: (!cancelled())
-    timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
-    runs-on: ${{ needs.vars.outputs.runner }}
-    container:
-      image: ${{ needs.vars.outputs.container-image }}
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
     env:
       AVMENC_OUTPUT: ${{ matrix.avm-enc-output }}
       AVMENC_LIMIT: ${{ matrix.avm-enc-limit }}
@@ -536,22 +609,22 @@ jobs:
         run: |
           enc-current/avmdec \
             ${AVMENC_OUTPUT}.current.obu \
-            --output=${AVMDEC_OUTPUT}.current.decoded.y4m \
+            --output=${AVMENC_OUTPUT}.current.decoded.y4m \
             --summary \
-            2>&1 | tee ${AVMDEC_OUTPUT}.current.summary.log
+            2>&1 | tee ${AVMENC_OUTPUT}.current.summary.log
 
-          if [ ! -f ${AVMDEC_OUTPUT}.current.decoded.y4m ]; then
+          if [ ! -f ${AVMENC_OUTPUT}.current.decoded.y4m ]; then
             echo "Cannot find decoded Y4M file" >&2
             exit 1
           fi
 
-          if [ ! -f ${AVMDEC_OUTPUT}.current.summary.log ]; then
+          if [ ! -f ${AVMENC_OUTPUT}.current.summary.log ]; then
             echo "Cannot find decoder summary log file" >&2
             exit 1
           fi
 
           for str in 'decoded frames' 'showed frames'; do
-            frame_count=$(grep -E -o "[0-9]+ ${str}" "${AVMDEC_OUTPUT}.current.summary.log" | sed -E "s/([0-9]+) ${str}/\1/g")
+            frame_count=$(grep -E -o "[0-9]+ ${str}" "${AVMENC_OUTPUT}.current.summary.log" | sed -E "s/([0-9]+) ${str}/\1/g")
             echo "${str} = ${frame_count}"
             if [ ${frame_count} -ne ${AVMENC_LIMIT} ]; then
               echo "ERROR: Unexpected number of ${str}. Got ${frame_count}, expected ${AVMENC_LIMIT}" >&2
@@ -567,8 +640,6 @@ jobs:
           if [ -n "$(git --no-pager log --grep STATS_CHANGED --format=format:"%H" "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")" ]; then
             ALLOW_FAIL=1
           fi
-
-          variant=${AVMDEC_OUTPUT}
 
           if diff -- "${AVMENC_OUTPUT}.previous.obu.md5" "${AVMENC_OUTPUT}.current.obu.md5" &>/dev/null; then
             echo "OK: No differences in ${AVMENC_OUTPUT} outputs found."
@@ -621,7 +692,6 @@ jobs:
     name: Static Analyzer
     needs:
       - vars
-    if: (!cancelled())
     timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
     runs-on: ${{ needs.vars.outputs.runner }}
     container:
@@ -698,13 +768,9 @@ jobs:
   so-checks:
     name: SO checks
     needs:
-      - common-builds
-      - vars
-    if: (!cancelled())
-    timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
-    runs-on: ${{ needs.vars.outputs.runner }}
-    container:
-      image: ${{ needs.vars.outputs.container-image }}
+      - build-x86_64-linux-gcc-shared
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
     steps:
       - name: Pull build
         uses: actions/download-artifact@v8
@@ -716,6 +782,7 @@ jobs:
           for so in $(find -name '*.so*'); do
             echo "Checking ${so} for textrels..."
             if readelf -dW ${so} | grep TEXTREL; then
+              command -v eu-findtextrel >/dev/null || (sudo rm -f /etc/apt/sources.list.d/microsoft* && sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 elfutils)
               textrels=$(eu-findtextrel ${so} | sort | uniq)
               if [ -n "${textrels}" ]; then
                 echo "${textrels}"

@@ -21,7 +21,6 @@ jobs:
     outputs:
       runner: self-hosted
       container-image: docker-registry-internal.aom-infra.org/aomediacodec/aom-testing/ubuntu2404:20260116205104
-      container-image-multilib: docker-registry-internal.aom-infra.org/aomediacodec/aom-testing/ubuntu2404-multilib:20260116205104
       timeout-minutes: 660
     steps:
       - name: Do nothing
@@ -31,29 +30,29 @@ jobs:
   test-data:
     name: Test Data
     uses: ./.github/workflows/common-test-data-reusable.yaml
-    needs:
-      - vars
-    if: (!cancelled())
-    with:
-      runner: '["${{ needs.vars.outputs.runner }}"]'
-      container-image: ${{ needs.vars.outputs.container-image }}
 
   common-builds:
     name: Common Builds
     uses: ./.github/workflows/common-builds-reusable.yaml
-    needs:
-      - vars
-    if: (!cancelled())
+
+  build-x86_64-linux-gcc-shared:
+    name: Build (x86_64-linux-gcc, shared)
+    uses: ./.github/workflows/build-job-reusable.yaml
     with:
-      runner: '["${{ needs.vars.outputs.runner }}"]'
-      container-image: ${{ needs.vars.outputs.container-image }}
-      container-image-multilib: ${{ needs.vars.outputs.container-image-multilib }}
+      avm-build-config: shared
+      parent-job-name: build-x86_64-linux-gcc
+      show-github-context: true
+
+  example-build-x86_64-gcc:
+    name: Example Build (x86_64-gcc)
+    uses: ./.github/workflows/example-build-job-reusable.yaml
+    with:
+      upload-artifact: false
 
   linux-build-nightly:
     name: Linux Build Nightly
     needs:
       - vars
-    if: (!cancelled())
     timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
     runs-on: ${{ needs.vars.outputs.runner }}
     container:
@@ -127,7 +126,6 @@ jobs:
       - linux-build-nightly
       - test-data
       - vars
-    if: (!cancelled())
     timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
     runs-on: ${{ needs.vars.outputs.runner }}
     container:
@@ -352,7 +350,6 @@ jobs:
       - linux-build-nightly
       - test-data
       - vars
-    if: (!cancelled())
     timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
     runs-on: ${{ needs.vars.outputs.runner }}
     container:
@@ -455,45 +452,133 @@ jobs:
           - ssse3
           - sse4_2
 
-  linux-sanitizer-test:
-    name: Linux Sanitizer Test
+  build-sanitizer-address:
+    name: Build Linux Sanitizer (address)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: address
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-address:
+    name: Linux Sanitizer Test (address)
     uses: ./.github/workflows/sanitizer-job-reusable.yaml
     needs:
-      - common-builds
+      - build-sanitizer-address
       - test-data
       - vars
-    if: (!cancelled())
     with:
-      avm-sanitizer-type: ${{ matrix.avm-sanitizer-type }}
-      max-total-shards: ${{ matrix.max-total-shards }}
+      avm-sanitizer-type: address
       runner: '["${{ needs.vars.outputs.runner }}"]'
       container-image: ${{ needs.vars.outputs.container-image }}
       show-github-context: true
       use-large-tests: true
-    strategy:
-      fail-fast: false
-      matrix:
-        avm-sanitizer-type:
-          - address
-          - integer
-          - memory
-          - thread
-          - undefined
-          # CFI Sanitizer commented for now, as lto build does not work
-          # - cfi
-        include:
-          # default to unlimited
-          - max-total-shards: 0
-          # limit thread sanitizer to 6 parallel processes to avoid being OOM-killed
-          - avm-sanitizer-type: thread
-            max-total-shards: 6
+
+  build-sanitizer-integer:
+    name: Build Linux Sanitizer (integer)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: integer
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-integer:
+    name: Linux Sanitizer Test (integer)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-integer
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: integer
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
+      use-large-tests: true
+
+  build-sanitizer-memory:
+    name: Build Linux Sanitizer (memory)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: memory
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-memory:
+    name: Linux Sanitizer Test (memory)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-memory
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: memory
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
+      use-large-tests: true
+
+  build-sanitizer-thread:
+    name: Build Linux Sanitizer (thread)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: thread
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-thread:
+    name: Linux Sanitizer Test (thread)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-thread
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: thread
+      # limit thread sanitizer to 6 parallel processes to avoid being OOM-killed
+      max-total-shards: 6
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
+      use-large-tests: true
+
+  build-sanitizer-undefined:
+    name: Build Linux Sanitizer (undefined)
+    uses: ./.github/workflows/sanitizer-build-job-reusable.yaml
+    needs:
+      - vars
+    with:
+      avm-sanitizer-type: undefined
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+
+  test-sanitizer-undefined:
+    name: Linux Sanitizer Test (undefined)
+    uses: ./.github/workflows/sanitizer-job-reusable.yaml
+    needs:
+      - build-sanitizer-undefined
+      - test-data
+      - vars
+    with:
+      avm-sanitizer-type: undefined
+      runner: '["${{ needs.vars.outputs.runner }}"]'
+      container-image: ${{ needs.vars.outputs.container-image }}
+      show-github-context: true
+      use-large-tests: true
 
   serial-parallel-encode:
     name: Serial/Parallel GOP encode
     needs:
       - linux-build-nightly
       - vars
-    if: (!cancelled())
     timeout-minutes: ${{ fromJson(needs.vars.outputs.timeout-minutes) }}
     runs-on: ${{ needs.vars.outputs.runner }}
     container:

@@ -2223,23 +2223,31 @@ static AVM_INLINE void setup_bru_active_info(AV2_COMMON *const cm,
   // need to refresh bru.active_mode_map every frame
   memset(cm->bru.active_mode_map, 2, sizeof(uint8_t) * cm->bru.total_units);
   if (cm->seq_params.enable_bru) {
-    cm->bru.enabled = avm_rb_read_bit(rb);
-    if (cm->bru.enabled) {
+    const int bru_enabled = avm_rb_read_bit(rb);
+    if (bru_enabled) {
       if (cm->ref_frames_info.num_total_refs <= 0) {
         avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
                            "Invalid BRU Ref: no valid reference frames");
       }
-      memset(cm->bru.active_mode_map, 0, sizeof(uint8_t) * cm->bru.total_units);
-      cm->bru.update_ref_idx = avm_rb_read_literal(
+      const int update_ref_idx = avm_rb_read_literal(
           rb, avm_ceil_log2(cm->ref_frames_info.num_total_refs));
-      cm->bru.frame_inactive_flag = avm_rb_read_bit(rb);
-      if (cm->bru.frame_inactive_flag) {
-        cm->features.disable_cdf_update = 1;
+      if (update_ref_idx >= cm->ref_frames_info.num_total_refs) {
+        avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                           "Invalid BRU Ref: out of range (%d >= %d)",
+                           update_ref_idx, cm->ref_frames_info.num_total_refs);
       }
+      const int frame_inactive_flag = avm_rb_read_bit(rb);
       if (!cm->immediate_output_picture) {
         avm_internal_error(&cm->error, AVM_CODEC_ERROR,
                            "Invalid immediate_output_picture: BRU frame must "
                            "be immediate_output_picture");
+      }
+      memset(cm->bru.active_mode_map, 0, sizeof(uint8_t) * cm->bru.total_units);
+      cm->bru.enabled = 1;
+      cm->bru.update_ref_idx = update_ref_idx;
+      cm->bru.frame_inactive_flag = frame_inactive_flag;
+      if (cm->bru.frame_inactive_flag) {
+        cm->features.disable_cdf_update = 1;
       }
     }
   }
@@ -2400,60 +2408,58 @@ static AVM_INLINE void decode_restoration_mode(AV2_COMMON *cm,
       rsi->frame_filters_initialized = 0;
       rsi->frame_filters_on = avm_rb_read_bit(rb);
       rsi->rst_ref_pic_idx = 0;
-      rsi->temporal_pred_flag = 0;
+      rsi->num_filter_classes = 1;
       if (rsi->frame_filters_on) {
         const int num_ref_frames =
             (frame_is_intra_only(cm) || frame_is_sframe(cm))
                 ? 0
                 : cm->ref_frames_info.num_total_refs;
-
-        if (num_ref_frames > 0) rsi->temporal_pred_flag = avm_rb_read_bit(rb);
-        int num_ref_frames_available = 0;
-        for (int i = 0; i < num_ref_frames; i++) {
-          if (cm->ref_frame_map[cm->remapped_ref_idx[i]] != NULL)
-            num_ref_frames_available +=
-                !cm->ref_frame_map[cm->remapped_ref_idx[i]]->is_restricted;
+        if (num_ref_frames > 0) {
+          rsi->temporal_pred_flag = avm_rb_read_bit(rb);
         }
-        if (num_ref_frames_available == 0) assert(rsi->temporal_pred_flag == 0);
-        if (rsi->temporal_pred_flag && num_ref_frames > 1) {
-          rsi->rst_ref_pic_idx = avm_rb_read_literal(
-              rb,
-              avm_ceil_log2(num_ref_frames));  // read_lr_reference_idx
-          if (get_ref_frame_buf(cm, rsi->rst_ref_pic_idx)->is_restricted) {
+
+        if (rsi->temporal_pred_flag) {
+          if (num_ref_frames > 1) {
+            rsi->rst_ref_pic_idx = avm_rb_read_literal(
+                rb,
+                avm_ceil_log2(num_ref_frames));  // read_lr_reference_idx
+            if (rsi->rst_ref_pic_idx >= num_ref_frames) {
+              avm_internal_error(
+                  &cm->error, AVM_CODEC_ERROR,
+                  "Invalid rst_ref_pic_idx: out of range (%d >= %d)",
+                  rsi->rst_ref_pic_idx, num_ref_frames);
+            }
+          }
+          const RefCntBuffer *const ref_buf =
+              get_ref_frame_buf(cm, rsi->rst_ref_pic_idx);
+          if (ref_buf == NULL || ref_buf->is_restricted) {
             avm_internal_error(
                 &cm->error, AVM_CODEC_ERROR,
-                "Invalid rst_ref_pic_idx: restricted reference buffer");
+                "Invalid rst_ref_pic_idx: invalid or restricted reference "
+                "buffer");
+          }
+          const RestorationInfo *ref_rsi = &ref_buf->rst_info[p];
+          if (!ref_rsi->frame_filters_on) {
+            const int alternate_plane = alternate_ref_plane(p);
+            if (alternate_plane == -1 ||
+                !ref_buf->rst_info[alternate_plane].frame_filters_on) {
+              avm_internal_error(
+                  &cm->error, AVM_CODEC_ERROR,
+                  "Invalid rst_ref_pic_idx: ref frame frame filters disabled");
+            }
+            ref_rsi = &ref_buf->rst_info[alternate_plane];
+          }
+          av2_copy_rst_frame_filters(rsi, ref_rsi);
+          rsi->frame_filters_initialized = 1;
+          av2_copy_rst_frame_filters(&cm->cur_frame->rst_info[p], rsi);
+        } else {  // !rsi->temporal_pred_flag
+          if (max_num_classes(p) > 1) {
+            rsi->num_filter_classes = decode_num_filter_classes(
+                avm_rb_read_literal(rb, NUM_FILTER_CLASSES_BITS));
           }
         }
       }
-
-      if (rsi->temporal_pred_flag) {
-        RestorationInfo tmp_rsi =
-            get_ref_frame_buf(cm, rsi->rst_ref_pic_idx)->rst_info[p];
-        if (!tmp_rsi.frame_filters_on) {
-          const int alternate_plane = alternate_ref_plane(p);
-          assert(alternate_plane != -1);
-          tmp_rsi = get_ref_frame_buf(cm, rsi->rst_ref_pic_idx)
-                        ->rst_info[alternate_plane];
-        }
-        if (!tmp_rsi.frame_filters_on) {
-          avm_internal_error(
-              &cm->error, AVM_CODEC_ERROR,
-              "Invalid rst_ref_pic_idx: ref frame frame filter disabled");
-        }
-        av2_copy_rst_frame_filters(rsi, &tmp_rsi);
-        rsi->frame_filters_initialized = 1;
-
-        av2_copy_rst_frame_filters(&cm->cur_frame->rst_info[p], rsi);
-      } else {
-        if (rsi->frame_filters_on && max_num_classes(p) > 1) {
-          rsi->num_filter_classes = decode_num_filter_classes(
-              avm_rb_read_literal(rb, NUM_FILTER_CLASSES_BITS));
-        } else
-          rsi->num_filter_classes = 1;
-      }
     }
-    assert(IMPLIES(!rsi->frame_filters_on, !rsi->temporal_pred_flag));
   }
   int subsampling_xy =
       AVMMAX(cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
@@ -7845,13 +7851,6 @@ static int read_uncompressed_header(AV2Decoder *pbi, OBU_TYPE obu_type,
     }
   }
 
-  if (color_info->matrix_coefficients == AVM_CICP_MC_IDENTITY &&
-      (seq_params->subsampling_x || seq_params->subsampling_y)) {
-    avm_internal_error(
-        &cm->error, AVM_CODEC_UNSUP_BITSTREAM,
-        "Matrix coefficients incompatible with non 4:4:4 color sampling.");
-  }
-
   if (seq_params->single_picture_header_flag) {
     cm->show_existing_frame = 0;
     cm->immediate_output_picture = 1;
@@ -8643,6 +8642,8 @@ static int read_uncompressed_header(AV2Decoder *pbi, OBU_TYPE obu_type,
         }
       }
       if (cm->bru.update_ref_idx != -1) {
+        assert(cm->bru.explicit_ref_idx >= 0 &&
+               cm->bru.explicit_ref_idx < seq_params->ref_frames);
         for (int i = 0; i < cm->ref_frames_info.num_total_refs; ++i) {
           if (cm->bru.update_ref_idx != i) {
             if (cm->ref_frame_map[cm->bru.explicit_ref_idx] ==

@@ -818,7 +818,7 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
     cpi->intrabc_used |= thread_data->td->intrabc_used;
     cpi->deltaq_used |= thread_data->td->deltaq_used;
     cpi->palette_pixel_num += thread_data->td->mb.palette_pixels;
-    dealloc_inter_modes_info_data(&thread_data->td->mb);
+    if (i == 0) dealloc_inter_modes_info_data(&thread_data->td->mb);
 
     // Accumulate counters.
     if (i > 0) {
@@ -837,6 +837,7 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                            int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV2_COMMON *const cm = &cpi->common;
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
@@ -855,6 +856,10 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
 
     // Before encoding a frame, copy the thread data from cpi.
     if (thread_data->td != &cpi->td) {
+      // Keep the worker's inter-mode list resident across frames: it is large
+      // (~1.4 MB) and each worker owns its own buffer.
+      InterModesInfo *const worker_inter_modes_info =
+          thread_data->td->mb.inter_modes_info;
       thread_data->td->mb = cpi->td.mb;
       av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
                         &thread_data->td->mb.dv_costs);
@@ -869,10 +874,20 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
         }
       }
       thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;
+      thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
     }
     thread_data->td->mb.palette_pixels = 0;
 
-    alloc_inter_modes_info_data(&cpi->common, &thread_data->td->mb);
+    if (thread_data->td == &cpi->td) {
+      alloc_inter_modes_info_data(cm, &thread_data->td->mb);
+    } else if (thread_data->td->mb.inter_modes_info == NULL &&
+               !frame_is_intra_only(cm)) {
+      CHECK_MEM_ERROR(cm, thread_data->td->mb.inter_modes_info,
+                      (InterModesInfo *)avm_malloc(
+                          sizeof(*thread_data->td->mb.inter_modes_info)));
+    }
+    if (thread_data->td->mb.inter_modes_info != NULL)
+      thread_data->td->mb.inter_modes_info->num = 0;
     if (thread_data->td->counts != &cpi->counts) {
       memcpy(thread_data->td->counts, &cpi->counts, sizeof(cpi->counts));
     }
@@ -927,9 +942,12 @@ static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
 
     // Before encoding a frame, copy the thread data from cpi.
     if (thread_data->td != &cpi->td) {
+      InterModesInfo *const worker_inter_modes_info =
+          thread_data->td->mb.inter_modes_info;
       thread_data->td->mb = cpi->td.mb;
       av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
                         &thread_data->td->mb.dv_costs);
+      thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
     }
 
     if (i > 0) {
@@ -1372,10 +1390,13 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
 
     // Before encoding a frame, copy the thread data from cpi.
     if (thread_data->td != &cpi->td) {
+      InterModesInfo *const worker_inter_modes_info =
+          thread_data->td->mb.inter_modes_info;
       thread_data->td->mb = cpi->td.mb;
       av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
                         &thread_data->td->mb.dv_costs);
       thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;
+      thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
     }
 
     if (i > 0) {

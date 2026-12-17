@@ -446,9 +446,77 @@ PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
     CTX = NULL;                    \
   } while (0)
 
+// Frees an entire disposable subtree with a bounded postorder stack, visiting
+// occupied child slots in their original order.
+static void free_pc_tree_all(PC_TREE *root, int num_planes) {
+  enum { PC_TREE_FREE_MAX_DEPTH = 64 };
+  typedef struct {
+    PC_TREE *tree;
+    uint32_t occupied;
+    int region;
+    int started;
+  } PcTreeFreeFrame;
+  PcTreeFreeFrame stack[PC_TREE_FREE_MAX_DEPTH];
+  int top = 1;
+  stack[0].tree = root;
+  stack[0].occupied = 0;
+  stack[0].region = INTRA_REGION;
+  stack[0].started = 0;
+  while (top > 0) {
+    PcTreeFreeFrame *const frame = &stack[top - 1];
+    PC_TREE *const tree = frame->tree;
+    if (!frame->started) {
+      frame->started = 1;
+      FREE_PMC_NODE(tree->none_chroma);
+      for (int r = INTRA_REGION; r < REGION_TYPES; ++r)
+        FREE_PMC_NODE(tree->none[r]);
+      frame->region = INTRA_REGION;
+      frame->occupied = tree->child_mask[INTRA_REGION];
+    }
+    PC_TREE *next_child = NULL;
+    while (frame->region < REGION_TYPES) {
+      if (frame->occupied) {
+        const int bit = __builtin_ctz(frame->occupied);
+        frame->occupied &= frame->occupied - 1;
+        const PARTITION_TYPE partition_type = partition_child_bit_type[bit];
+        int num_sub_parts = 0;
+        PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
+            tree, partition_type, frame->region, &num_sub_parts);
+        const int sub_idx = bit - partition_child_bit_offset[partition_type];
+        assert(sub_idx >= 0 && sub_idx < num_sub_parts);
+        next_child = child_nodes[sub_idx];
+        if (next_child != NULL) {
+          child_nodes[sub_idx] = NULL;
+          break;
+        }
+        continue;
+      }
+      ++frame->region;
+      if (frame->region < REGION_TYPES)
+        frame->occupied = tree->child_mask[frame->region];
+    }
+    if (next_child != NULL) {
+      assert(top < PC_TREE_FREE_MAX_DEPTH);
+      PcTreeFreeFrame *const child = &stack[top++];
+      child->tree = next_child;
+      child->occupied = 0;
+      child->region = INTRA_REGION;
+      child->started = 0;
+    } else {
+      avm_free(tree);
+      --top;
+    }
+  }
+}
+
 void av2_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
                                 int keep_none) {
   if (pc_tree == NULL) return;
+
+  if (!keep_best && !keep_none) {
+    free_pc_tree_all(pc_tree, num_planes);
+    return;
+  }
 
   const PARTITION_TYPE partition = pc_tree->partitioning;
 
@@ -481,13 +549,12 @@ void av2_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
       const int sub_idx = bit - partition_child_bit_offset[partition_type];
       assert(sub_idx >= 0 && sub_idx < num_sub_parts);
       if (child_nodes[sub_idx] != NULL) {
-        av2_free_pc_tree_recursive(child_nodes[sub_idx], num_planes, 0, 0);
+        free_pc_tree_all(child_nodes[sub_idx], num_planes);
         child_nodes[sub_idx] = NULL;
       }
     }
     pc_tree->child_mask[cur_region_type] = kept;
   }
-  if (!keep_best && !keep_none) avm_free(pc_tree);
 }
 
 void av2_copy_pc_tree_recursive(MACROBLOCKD *xd, const AV2_COMMON *cm,

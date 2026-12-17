@@ -1400,35 +1400,90 @@ static void get_sb_reuse_dist(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
 /* Compute the residual for each entry of the LUT using CCSO enabled filter
  * blocks
  */
+static void ccso_sum_enabled_row(const int *err, const int *cnt,
+                                 const bool *mask, int fb_count,
+                                 bool all_enabled, int64_t *err_sum,
+                                 int64_t *cnt_sum) {
+  int64_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+  int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+  int fb = 0;
+  if (all_enabled) {
+    for (; fb + 3 < fb_count; fb += 4) {
+      e0 += err[fb];
+      e1 += err[fb + 1];
+      e2 += err[fb + 2];
+      e3 += err[fb + 3];
+      c0 += cnt[fb];
+      c1 += cnt[fb + 1];
+      c2 += cnt[fb + 2];
+      c3 += cnt[fb + 3];
+    }
+  } else {
+    for (; fb + 3 < fb_count; fb += 4) {
+      if (mask[fb]) {
+        e0 += err[fb];
+        c0 += cnt[fb];
+      }
+      if (mask[fb + 1]) {
+        e1 += err[fb + 1];
+        c1 += cnt[fb + 1];
+      }
+      if (mask[fb + 2]) {
+        e2 += err[fb + 2];
+        c2 += cnt[fb + 2];
+      }
+      if (mask[fb + 3]) {
+        e3 += err[fb + 3];
+        c3 += cnt[fb + 3];
+      }
+    }
+  }
+  for (; fb < fb_count; ++fb) {
+    if (all_enabled || mask[fb]) {
+      e0 += err[fb];
+      c0 += cnt[fb];
+    }
+  }
+  *err_sum = e0 + e1 + e2 + e3;
+  *cnt_sum = c0 + c1 + c2 + c3;
+}
+
 static void ccso_compute_class_err(CcsoCtx *ctx) {
   const int max_edge_interval = ctx->max_edge_interval;
   const int fb_count = ctx->ccso_cm.sb_count;
   const int max_band = 1 << ctx->max_band_log2;
+  const bool *const mask = ctx->filter_control;
+  bool all_enabled = true;
+  for (int fb_idx = 0; fb_idx < fb_count; ++fb_idx) {
+    if (!mask[fb_idx]) {
+      all_enabled = false;
+      break;
+    }
+  }
 
   av2_zero_array(ctx->chroma_error, max_band * 16);
   av2_zero_array(ctx->chroma_count, max_band * 16);
-  for (int fb_idx = 0; fb_idx < fb_count; fb_idx++) {
-    if (!ctx->filter_control[fb_idx]) continue;
-    if (ctx->ccso_bo_only) {
-      int d0 = 0;
-      int d1 = 0;
-      for (int band_num = 0; band_num < max_band; band_num++) {
-        const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
-        ctx->chroma_error[lut_idx_ext] +=
-            ctx->total_class_err_bo[band_num][fb_idx];
-        ctx->chroma_count[lut_idx_ext] +=
-            ctx->total_class_cnt_bo[band_num][fb_idx];
-      }
-    } else {
-      for (int d0 = 0; d0 < max_edge_interval; d0++) {
-        for (int d1 = 0; d1 < max_edge_interval; d1++) {
-          for (int band_num = 0; band_num < max_band; band_num++) {
-            const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
-            ctx->chroma_error[lut_idx_ext] +=
-                ctx->total_class_err[d0][d1][band_num][fb_idx];
-            ctx->chroma_count[lut_idx_ext] +=
-                ctx->total_class_cnt[d0][d1][band_num][fb_idx];
-          }
+  if (ctx->ccso_bo_only) {
+    for (int band_num = 0; band_num < max_band; band_num++) {
+      const int lut_idx_ext = band_num << 4;
+      int64_t err_sum, cnt_sum;
+      ccso_sum_enabled_row(ctx->total_class_err_bo[band_num],
+                           ctx->total_class_cnt_bo[band_num], mask, fb_count,
+                           all_enabled, &err_sum, &cnt_sum);
+      ctx->chroma_error[lut_idx_ext] = (int)err_sum;
+      ctx->chroma_count[lut_idx_ext] = (int)cnt_sum;
+    }
+  } else {
+    for (int d0 = 0; d0 < max_edge_interval; d0++) {
+      for (int d1 = 0; d1 < max_edge_interval; d1++) {
+        for (int band_num = 0; band_num < max_band; band_num++) {
+          const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
+          int64_t err_sum, cnt_sum;
+          ccso_sum_enabled_row(ctx->total_class_err[d0][d1][band_num],
+                               ctx->total_class_cnt[d0][d1][band_num], mask,
+                               fb_count, all_enabled, &err_sum, &cnt_sum);
+          ctx->chroma_error[lut_idx_ext] = (int)err_sum;
+          ctx->chroma_count[lut_idx_ext] = (int)cnt_sum;
         }
       }
     }

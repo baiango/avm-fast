@@ -16,8 +16,7 @@
 
 #include "av2/encoder/partition_mlp.h"
 #include "av2/encoder/partition_mlp_hog_table.h"
-#include "av2/encoder/partition_mlp_inter_weights.h"
-#include "av2/encoder/partition_mlp_kf_weights.h"
+#include "av2/encoder/partition_mlp_packed_weights.h"
 
 #define PART_MLP_PI 3.14159265f
 
@@ -90,25 +89,49 @@ static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
 
 /* ------------------------------------------------------------------ */
 /* FC layer: out = ReLU(W @ in + b)                                    */
-/* W is stored row-major: W[out_dim][in_dim]                           */
+/* Weights are packed input-major in groups of four outputs: for each  */
+/* group g and input j, w[((g * in_dim) + j) * 4 + k] is the weight    */
+/* from input j to output g * 4 + k. Each output lane keeps the scalar */
+/* reference's sequential accumulation order (ascending j) and fused   */
+/* multiply-add contraction.                                           */
 /* ------------------------------------------------------------------ */
 static void fc_relu(const float *w, const float *b, const float *in, float *out,
                     int in_dim, int out_dim) {
-  for (int i = 0; i < out_dim; i++) {
-    float acc = b[i];
-    const float *row = w + i * in_dim;
-    for (int j = 0; j < in_dim; j++) acc += row[j] * in[j];
-    out[i] = acc > 0.0f ? acc : 0.0f;
+  for (int i = 0; i < out_dim; i += 4) {
+    const float *wp = w + (size_t)(i >> 2) * (size_t)in_dim * 4;
+    float a0 = b[i], a1 = b[i + 1], a2 = b[i + 2], a3 = b[i + 3];
+    for (int j = 0; j < in_dim; j++) {
+      const float x = in[j];
+      a0 = fmaf(x, wp[0], a0);
+      a1 = fmaf(x, wp[1], a1);
+      a2 = fmaf(x, wp[2], a2);
+      a3 = fmaf(x, wp[3], a3);
+      wp += 4;
+    }
+    out[i] = a0 > 0.0f ? a0 : 0.0f;
+    out[i + 1] = a1 > 0.0f ? a1 : 0.0f;
+    out[i + 2] = a2 > 0.0f ? a2 : 0.0f;
+    out[i + 3] = a3 > 0.0f ? a3 : 0.0f;
   }
 }
 
 static void fc(const float *w, const float *b, const float *in, float *out,
                int in_dim, int out_dim) {
-  for (int i = 0; i < out_dim; i++) {
-    float acc = b[i];
-    const float *row = w + i * in_dim;
-    for (int j = 0; j < in_dim; j++) acc += row[j] * in[j];
-    out[i] = acc;
+  for (int i = 0; i < out_dim; i += 4) {
+    const float *wp = w + (size_t)(i >> 2) * (size_t)in_dim * 4;
+    float a0 = b[i], a1 = b[i + 1], a2 = b[i + 2], a3 = b[i + 3];
+    for (int j = 0; j < in_dim; j++) {
+      const float x = in[j];
+      a0 = fmaf(x, wp[0], a0);
+      a1 = fmaf(x, wp[1], a1);
+      a2 = fmaf(x, wp[2], a2);
+      a3 = fmaf(x, wp[3], a3);
+      wp += 4;
+    }
+    out[i] = a0;
+    out[i + 1] = a1;
+    out[i + 2] = a2;
+    out[i + 3] = a3;
   }
 }
 
@@ -154,9 +177,10 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
   input[37] = ((float)left_part + 1.0f) / 10.0f;
 
   if (is_intra) {
-    return forward(kf_w0, kf_b0, kf_w1, kf_b1, kf_w2, kf_b2, input, logits_out);
+    return forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
+                   logits_out);
   } else {
-    return forward(inter_w0, inter_b0, inter_w1, inter_b1, inter_w2, inter_b2,
-                   input, logits_out);
+    return forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
+                   inter_b2, input, logits_out);
   }
 }

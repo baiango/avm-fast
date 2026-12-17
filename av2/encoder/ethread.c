@@ -1276,9 +1276,12 @@ static AVM_INLINE int *tpl_row_waiter_need(
   return &tpl_sync->num_finished_cols[tpl_sync->rows + row];
 }
 
+// Keep the shared next-row ticket off the last live progress cache line.
+#define TPL_SYNC_TICKET_PAD_INTS 32
 static AVM_INLINE int *tpl_next_row_ticket(
     AV2TplRowMultiThreadSync *tpl_sync) {
-  return &tpl_sync->num_finished_cols[2 * tpl_sync->rows];
+  return &tpl_sync->num_finished_cols[2 * tpl_sync->rows +
+                                      TPL_SYNC_TICKET_PAD_INTS];
 }
 
 void av2_tpl_row_mt_sync_read_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
@@ -1442,7 +1445,7 @@ void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
 #endif  // CONFIG_MULTITHREAD
   CHECK_MEM_ERROR(cm, tpl_sync->num_finished_cols,
                   avm_malloc(sizeof(*tpl_sync->num_finished_cols) *
-                             (2 * mb_rows + 1)));
+                             (2 * mb_rows + 1 + TPL_SYNC_TICKET_PAD_INTS)));
 
   // Set up nsync.
   tpl_sync->sync_range = 1;

@@ -2821,6 +2821,7 @@ typedef struct {
   int org_stride;
   int64_t *rec_pic_error;
   int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM];
+  int *next_block;
   int worker;
 } GdfEvalCtx;
 
@@ -3109,8 +3110,24 @@ static int gdf_eval_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   gdf_lfmt_qos();
   GdfEvalCtx *ctx = (GdfEvalCtx *)arg1;
-  for (int i = ctx->worker; i < ctx->num_blocks; i += ctx->nthreads) {
-    gdf_eval_block(ctx, &ctx->blocks[i]);
+  for (;;) {
+    int cur = __atomic_load_n(ctx->next_block, __ATOMIC_RELAXED);
+    for (;;) {
+      if (cur >= ctx->num_blocks) return 1;
+      // Claim neighboring block pairs to keep each worker's error slot writes
+      // adjacent, then switch to single blocks near the tail for balance.
+      const int chunk =
+          (ctx->num_blocks - cur > 2 * ctx->nthreads) ? 2 : 1;
+      const int next = cur + chunk;
+      if (__atomic_compare_exchange_n(ctx->next_block, &cur, next, 0,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        const int end = AVMMIN(next, ctx->num_blocks);
+        for (int i = cur; i < end; ++i) {
+          gdf_eval_block(ctx, &ctx->blocks[i]);
+        }
+        break;
+      }
+    }
   }
   return 1;
 }
@@ -3209,6 +3226,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
         (GdfInfo *)avm_malloc(lfmt_threads * sizeof(*thread_gdf));
     GdfEvalCtx *ctxs =
         (GdfEvalCtx *)avm_malloc(lfmt_threads * sizeof(*ctxs));
+    int next_block = 0;
     for (int t = 0; t < lfmt_threads; ++t) {
       gdf_worker_info_init(&thread_gdf[t], cm);
       GdfEvalCtx *c = &ctxs[t];
@@ -3234,6 +3252,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->org_stride = org_stride;
       c->rec_pic_error = rec_pic_error;
       c->flg_pic_error = flg_pic_error;
+      c->next_block = &next_block;
       c->worker = t;
     }
     AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);

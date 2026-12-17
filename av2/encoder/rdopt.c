@@ -84,6 +84,7 @@ static int iprof2_on(void) {
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/encodetxb.h"
+#include "av2/encoder/hash_motion.h"
 #include "av2/encoder/hybrid_fwd_txfm.h"
 #include "av2/encoder/interp_search.h"
 #include "av2/encoder/intra_mode_search.h"
@@ -6707,6 +6708,11 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
   fullms_params.x = x;
   fullms_params.cm = cm;
   fullms_params.ref_bv_cnt = mbmi_ext->ref_mv_count[INTRA_FRAME];
+  IntraBCHashInfo *intrabc_hash_info = &x->intrabc_hash_info;
+  uint32_t src_hash_value1 = 0;
+  uint32_t src_hash_value2 = 0;
+  int src_hash_valid = 0;
+  const int use_ibc_hash = av2_use_hash_me(cpi) && (w == h);
   mbmi->intrabc_mode = 0;
   mbmi->intrabc_drl_idx = 0;
   mbmi->ref_bv.as_int = 0;
@@ -6852,7 +6858,6 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
 
       const int step_param = cpi->mv_search_params.mv_step_param;
       const FULLPEL_MV start_mv = get_fullmv_from_mv(&dv_ref.as_mv);
-      IntraBCHashInfo *intrabc_hash_info = &x->intrabc_hash_info;
       int_mv best_mv, best_hash_mv;
 
       int bestsme = av2_full_pixel_search(start_mv, &fullms_params, step_param,
@@ -6932,8 +6937,16 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
         }
       }
 
+      if (use_ibc_hash && !src_hash_valid) {
+        const MSBuffers *ms_buffer = &fullms_params.ms_buffers;
+        av2_get_block_hash_value(intrabc_hash_info, ms_buffer->src->buf,
+                                 ms_buffer->src->stride, w, &src_hash_value1,
+                                 &src_hash_value2);
+        src_hash_valid = 1;
+      }
       const int hashsme = av2_intrabc_hash_search(
-          cpi, xd, &fullms_params, intrabc_hash_info, &best_hash_mv.as_fullmv);
+          cpi, xd, &fullms_params, intrabc_hash_info, src_hash_value1,
+          src_hash_value2, &best_hash_mv.as_fullmv);
 
       if (hashsme != INT_MAX &&
           is_bv_valid(&best_hash_mv.as_fullmv, cm, xd, mi_row, mi_col, bsize,

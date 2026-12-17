@@ -2908,6 +2908,7 @@ int av2_pick_ref_bv(FULLPEL_MV *best_full_mv, int max_bvp_drl_bits,
 int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
                             const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                             IntraBCHashInfo *intrabc_hash_info,
+                            uint32_t hash_value1, uint32_t hash_value2,
                             FULLPEL_MV *best_mv) {
   if (!av2_use_hash_me(cpi)) return INT_MAX;
 
@@ -2928,7 +2929,6 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
   const int x_pos = mi_col * MI_SIZE;
   const int y_pos = mi_row * MI_SIZE;
 
-  uint32_t hash_value1, hash_value2;
   int best_hash_cost = INT_MAX;
   int best_intrabc_mode = 0;
   int best_intrabc_drl_idx = 0;
@@ -2938,9 +2938,6 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
 
   // for the hashMap
   hash_table *ref_frame_hash = &intrabc_hash_info->intrabc_hash_table;
-
-  av2_get_block_hash_value(intrabc_hash_info, src, src_stride, block_width,
-                           &hash_value1, &hash_value2);
 
   const int count = av2_hash_table_count(ref_frame_hash, hash_value1);
   if (count <= 1) {

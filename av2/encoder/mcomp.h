@@ -359,6 +359,7 @@ int av2_full_pixel_search(const FULLPEL_MV start_mv,
 int av2_intrabc_hash_search(const struct AV2_COMP *cpi, const MACROBLOCKD *xd,
                             const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                             IntraBCHashInfo *intrabc_hash_info,
+                            uint32_t hash_value1, uint32_t hash_value2,
                             FULLPEL_MV *best_mv);
 
 static INLINE int av2_is_fullmv_in_range(const FullMvLimits *mv_limits,

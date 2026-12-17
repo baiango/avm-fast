@@ -30,6 +30,23 @@
 
 void av2_quantize_skip(uint16_t *eob_ptr) { *eob_ptr = 0; }
 
+// Returns 1 when iscan is the inverse of scan over [0, count): every storage
+// index maps to a unique scan position in range. In that case the weighted
+// quantization loop can walk coefficient storage order instead of the
+// scattered scan order.
+static int scan_order_is_full_inverse(const int16_t *scan, const int16_t *iscan,
+                                      intptr_t count) {
+  if (count <= 0 || count > 4096) return 0;
+  for (intptr_t rc = 0; rc < count; ++rc) {
+    const int pos = iscan[rc];
+    if ((unsigned int)pos >= (unsigned int)count ||
+        scan[pos] != (int16_t)rc) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static void highbd_quantize_fp_helper_c(
     const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
     intptr_t count, const int32_t *zbin_ptr, const int32_t *round_ptr,
@@ -52,6 +69,86 @@ static void highbd_quantize_fp_helper_c(
     dequant_ptr_scale = 10;
   }
   if (qm_ptr || iqm_ptr) {
+    if (qm_ptr != NULL && iqm_ptr != NULL &&
+        scan_order_is_full_inverse(scan, iscan, count)) {
+      // The inverse scan is a full permutation, so visit coefficients in
+      // storage order for sequential coefficient/matrix loads and derive the
+      // end-of-block index from the maximum iscan of the nonzero outputs.
+      const int q_shift = shift + AVM_QM_BITS;
+      const int dq_shift_exp = AVM_QM_BITS - (1 + log_scale);
+      // DC coefficient (position 0).
+      {
+        const int coeff = coeff_ptr[0];
+        const qm_val_t wt = qm_ptr[0];
+        const qm_val_t iwt = iqm_ptr[0];
+        const int dequant =
+            (dequant_ptr[0] * iwt + (1 << (AVM_QM_BITS - 1))) >> AVM_QM_BITS;
+        const int coeff_sign = AVMSIGN(coeff);
+        const int64_t abs_coeff = (coeff ^ coeff_sign) - coeff_sign;
+        if (abs_coeff_scale *
+                (((tran_high_t)abs_coeff * wt) << QUANT_TABLE_BITS) >=
+            dequant_ptr_scale * ((tran_high_t)dequant_ptr[0] << dq_shift_exp)) {
+          const int64_t tmp =
+              abs_coeff + ROUND_POWER_OF_TWO(round_ptr[0], log_scale);
+          const int abs_qcoeff =
+              (int)((tmp * quant_ptr[0] * wt) >> q_shift);
+          qcoeff_ptr[0] =
+              (tran_low_t)((abs_qcoeff ^ coeff_sign) - coeff_sign);
+          const tran_low_t abs_dqcoeff =
+              (tran_low_t)ROUND_POWER_OF_TWO_64(
+                  (tran_high_t)abs_qcoeff * dequant, QUANT_TABLE_BITS) >>
+              log_scale;
+          dqcoeff_ptr[0] =
+              (tran_low_t)((abs_dqcoeff ^ coeff_sign) - coeff_sign);
+          if (abs_qcoeff) eob = iscan[0];
+        } else {
+          qcoeff_ptr[0] = 0;
+          dqcoeff_ptr[0] = 0;
+        }
+      }
+      // AC coefficients (positions 1..count-1) all share the AC quantizer
+      // parameters.
+      const int32_t ac_quant = quant_ptr[1];
+      const int32_t ac_round = ROUND_POWER_OF_TWO(round_ptr[1], log_scale);
+      const int32_t ac_dequant_base = dequant_ptr[1];
+      const tran_high_t ac_dz_rhs =
+          dequant_ptr_scale *
+          ((tran_high_t)ac_dequant_base << dq_shift_exp);
+      for (intptr_t rc = 1; rc < count; ++rc) {
+        const int coeff = coeff_ptr[rc];
+        const qm_val_t wt = qm_ptr[rc];
+        const qm_val_t iwt = iqm_ptr[rc];
+        const int coeff_sign = AVMSIGN(coeff);
+        const int64_t abs_coeff = (coeff ^ coeff_sign) - coeff_sign;
+        if (abs_coeff_scale *
+                (((tran_high_t)abs_coeff * wt) << QUANT_TABLE_BITS) >=
+            ac_dz_rhs) {
+          const int dequant =
+              (ac_dequant_base * iwt + (1 << (AVM_QM_BITS - 1))) >>
+              AVM_QM_BITS;
+          const int64_t tmp = abs_coeff + ac_round;
+          const int abs_qcoeff =
+              (int)((tmp * ac_quant * wt) >> q_shift);
+          qcoeff_ptr[rc] =
+              (tran_low_t)((abs_qcoeff ^ coeff_sign) - coeff_sign);
+          const tran_low_t abs_dqcoeff =
+              (tran_low_t)ROUND_POWER_OF_TWO_64(
+                  (tran_high_t)abs_qcoeff * dequant, QUANT_TABLE_BITS) >>
+              log_scale;
+          dqcoeff_ptr[rc] =
+              (tran_low_t)((abs_dqcoeff ^ coeff_sign) - coeff_sign);
+          if (abs_qcoeff) {
+            const int pos = iscan[rc];
+            if (pos > eob) eob = pos;
+          }
+        } else {
+          qcoeff_ptr[rc] = 0;
+          dqcoeff_ptr[rc] = 0;
+        }
+      }
+      *eob_ptr = eob + 1;
+      return;
+    }
     // Quantization pass: All coefficients with index >= zero_flag are
     // skippable. Note: zero_flag can be zero.
     for (i = 0; i < count; i++) {

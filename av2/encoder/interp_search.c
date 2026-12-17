@@ -475,6 +475,32 @@ int64_t av2_interpolation_filter_search(
                 : EIGHTTAP_REGULAR));
     return 0;
   }
+
+  // When both neighbors agree with the default filter and the default luma
+  // residual is below one level per pixel, avoid the alternative filter trials
+  // and keep the already evaluated default result.
+  if (!has_second_ref(mbmi)) {
+    const struct scale_factors *const sf =
+        get_ref_scale_factors_const(cm, mbmi->ref_frame[0]);
+    if (!av2_is_scaled(sf)) {
+      const MV_REFERENCE_FRAME ref_frame = mbmi->ref_frame[0];
+      const MB_MODE_INFO *const nb0 = xd->neighbors[0];
+      const MB_MODE_INFO *const nb1 = xd->neighbors[1];
+      const int match0 =
+          nb0 && (nb0->ref_frame[0] == ref_frame ||
+                  nb0->ref_frame[1] == ref_frame) &&
+          nb0->interp_fltr == mbmi->interp_fltr;
+      const int match1 =
+          nb1 && (nb1->ref_frame[0] == ref_frame ||
+                  nb1->ref_frame[1] == ref_frame) &&
+          nb1->interp_fltr == mbmi->interp_fltr;
+      const int num_pix = 1 << num_pels_log2_lookup[bsize];
+      if (match0 && match1 &&
+          (rd_stats_luma.sse >> 4) < (int64_t)num_pix) {
+        return 0;
+      }
+    }
+  }
   if (args->modelled_rd != NULL) {
     int use_default_filter = mbmi->refinemv_flag ||
                              opfl_allowed_cur_pred_mode(cm, xd, mbmi) ||

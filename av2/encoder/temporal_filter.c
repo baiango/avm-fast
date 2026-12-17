@@ -868,24 +868,13 @@ static INLINE void compute_square_diff(
     const uint16_t *ref, const int ref_offset, const int ref_stride,
     const uint16_t *tgt, const int tgt_offset, const int tgt_stride,
     const int height, const int width, uint32_t *square_diff) {
-  int ref_idx = 0;
-  int tgt_idx = 0;
-  int idx = 0;
-  for (int i = 0; i < height; ++i) {
-    for (int j = 0; j < width; ++j) {
-      const uint16_t ref_value = ref[ref_offset + ref_idx];
-      const uint16_t tgt_value = tgt[tgt_offset + tgt_idx];
-      const uint32_t diff = (ref_value > tgt_value) ? (ref_value - tgt_value)
-                                                    : (tgt_value - ref_value);
-      square_diff[idx] = diff * diff;
-
-      ++ref_idx;
-      ++tgt_idx;
-      ++idx;
-    }
-    ref_idx += (ref_stride - width);
-    tgt_idx += (tgt_stride - width);
-  }
+#if defined(__ARM_NEON)
+  tf_square_diff_neon(ref + ref_offset, ref_stride, tgt + tgt_offset,
+                      tgt_stride, height, width, square_diff);
+#else
+  tf_square_diff_scalar(ref + ref_offset, ref_stride, tgt + tgt_offset,
+                        tgt_stride, height, width, square_diff);
+#endif
 }
 
 /*!\endcond */

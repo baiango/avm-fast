@@ -3230,6 +3230,7 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
 
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
   const int stride_b = WIENERNS_TAPS_MAX;
+  const int num_classes = sum_stats->num_stats_classes;
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     const RstUnitStats *unit_stat = (const RstUnitStats *)unit_stats.pointer;
     const double weight = unit_stat->weight;
@@ -3239,17 +3240,33 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
     sum_stats->weight += weight;
     // End: not really needed.
 
-    for (int c_id = 0; c_id < sum_stats->num_stats_classes; ++c_id) {
-      for (int i = 0; i < num_feat * num_feat; ++i) {
-        sum_stats->A[c_id * stride_A + i] +=
-            weight * unit_stat->A[c_id * stride_A + i];
+    for (int c_id = 0; c_id < num_classes; ++c_id) {
+      const int count = unit_stat->num_pixels_in_class[c_id];
+      if (count == 0) continue;
+      const double *unit_A = unit_stat->A + c_id * stride_A;
+      double *sum_A = sum_stats->A + c_id * stride_A;
+      const double *unit_b = unit_stat->b + c_id * stride_b;
+      double *sum_b = sum_stats->b + c_id * stride_b;
+      // The per-unit statistics are symmetric, so accumulate only the lower
+      // triangle and mirror it once after all units have been added.
+      for (int k = 0; k < num_feat; ++k) {
+        const int row = k * num_feat;
+        for (int l = 0; l <= k; ++l) {
+          sum_A[row + l] += weight * unit_A[row + l];
+        }
       }
       for (int i = 0; i < num_feat; ++i) {
-        sum_stats->b[c_id * stride_b + i] +=
-            weight * unit_stat->b[c_id * stride_b + i];
+        sum_b[i] += weight * unit_b[i];
       }
-      sum_stats->num_pixels_in_class[c_id] +=
-          (int)(weight * unit_stat->num_pixels_in_class[c_id]);
+      sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
+    }
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    double *sum_A = sum_stats->A + c_id * stride_A;
+    for (int k = 0; k < num_feat; ++k) {
+      for (int l = k + 1; l < num_feat; ++l) {
+        sum_A[k * num_feat + l] = sum_A[l * num_feat + k];
+      }
     }
   }
 }

@@ -1515,30 +1515,48 @@ static void ccso_stats_distortion(CcsoCtx *ctx, uint64_t *dist) {
   const int8_t *filter_offset = ctx->filter_offset;
   const int max_edge_interval = ctx->max_edge_interval;
 
-  for (int fb = 0; fb < sb_count; ++fb) {
-    int64_t delta = 0;
-    if (ctx->ccso_bo_only) {
-      for (int band = 0; band < max_band; ++band) {
-        const int off = filter_offset[band << 4];
-        if (!off) continue;
-        const int err = ctx->total_class_err_bo[band][fb];
-        const int cnt = ctx->total_class_cnt_bo[band][fb];
-        delta += (int64_t)-2 * off * err + (int64_t)off * off * cnt;
-      }
-    } else {
-      for (int d0 = 0; d0 < max_edge_interval; ++d0) {
-        for (int d1 = 0; d1 < max_edge_interval; ++d1) {
-          for (int band = 0; band < max_band; ++band) {
-            const int off = filter_offset[(band << 4) + (d0 << 2) + d1];
-            if (!off) continue;
-            const int err = ctx->total_class_err[d0][d1][band][fb];
-            const int cnt = ctx->total_class_cnt[d0][d1][band][fb];
-            delta += (int64_t)-2 * off * err + (int64_t)off * off * cnt;
-          }
+  // Build one descriptor per nonzero LUT entry, then stream each descriptor's
+  // contiguous per-FU statistics row across all filter units.
+  typedef struct {
+    const int *err;
+    const int *cnt;
+    int off;
+  } DistDesc;
+  DistDesc descs[CCSO_BAND_NUM * CCSO_INPUT_INTERVAL * CCSO_INPUT_INTERVAL];
+  int num_desc = 0;
+  if (ctx->ccso_bo_only) {
+    for (int band = 0; band < max_band; ++band) {
+      const int off = filter_offset[band << 4];
+      if (!off) continue;
+      descs[num_desc].err = ctx->total_class_err_bo[band];
+      descs[num_desc].cnt = ctx->total_class_cnt_bo[band];
+      descs[num_desc].off = off;
+      num_desc++;
+    }
+  } else {
+    for (int d0 = 0; d0 < max_edge_interval; ++d0) {
+      for (int d1 = 0; d1 < max_edge_interval; ++d1) {
+        for (int band = 0; band < max_band; ++band) {
+          const int off = filter_offset[(band << 4) + (d0 << 2) + d1];
+          if (!off) continue;
+          descs[num_desc].err = ctx->total_class_err[d0][d1][band];
+          descs[num_desc].cnt = ctx->total_class_cnt[d0][d1][band];
+          descs[num_desc].off = off;
+          num_desc++;
         }
       }
     }
-    dist[fb] = unf[fb] + delta;
+  }
+  for (int fb = 0; fb < sb_count; ++fb) dist[fb] = unf[fb];
+  for (int d = 0; d < num_desc; ++d) {
+    const int *err = descs[d].err;
+    const int *cnt = descs[d].cnt;
+    const int off = descs[d].off;
+    const int64_t c1 = (int64_t)-2 * off;
+    const int64_t c2 = (int64_t)off * off;
+    for (int fb = 0; fb < sb_count; ++fb) {
+      dist[fb] += c1 * err[fb] + c2 * cnt[fb];
+    }
   }
 }
 

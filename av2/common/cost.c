@@ -27,8 +27,52 @@ const uint16_t av2_prob_cost[128] = {
   23,  20,  18,  15,  12,  9,   6,   3,
 };
 
+static INLINE avm_cdf_prob adjusted_prob_with_inc(avm_cdf_prob p, int inc) {
+  int adj_prob = (p >> EC_PROB_SHIFT) << EC_PROB_SHIFT;
+  adj_prob += inc << (EC_PROB_SHIFT - 4);
+  return (avm_cdf_prob)adj_prob;
+}
+
 void av2_cost_tokens_from_cdf(int *costs, const avm_cdf_prob *cdf,
                               const int nsym, const int *inv_map) {
+  if (inv_map == NULL) {
+    if (nsym == 2) {
+      avm_cdf_prob p0 = CDF_PROB_TOP;
+      avm_cdf_prob p1 = adjusted_prob_with_inc(cdf[0], 8);
+      costs[0] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      p0 = p1;
+      p1 = adjusted_prob_with_inc(cdf[1], 0);
+      costs[1] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      return;
+    }
+    if (nsym == 3) {
+      avm_cdf_prob p0 = CDF_PROB_TOP;
+      avm_cdf_prob p1 = adjusted_prob_with_inc(cdf[0], 10);
+      costs[0] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      p0 = p1;
+      p1 = adjusted_prob_with_inc(cdf[1], 5);
+      costs[1] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      p0 = p1;
+      p1 = adjusted_prob_with_inc(cdf[2], 0);
+      costs[2] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      return;
+    }
+    if (nsym == 4) {
+      avm_cdf_prob p0 = CDF_PROB_TOP;
+      avm_cdf_prob p1 = adjusted_prob_with_inc(cdf[0], 12);
+      costs[0] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      p0 = p1;
+      p1 = adjusted_prob_with_inc(cdf[1], 8);
+      costs[1] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      p0 = p1;
+      p1 = adjusted_prob_with_inc(cdf[2], 4);
+      costs[2] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      p0 = p1;
+      p1 = adjusted_prob_with_inc(cdf[3], 0);
+      costs[3] = av2_cost_symbol((avm_cdf_prob)(p0 - p1));
+      return;
+    }
+  }
   avm_cdf_prob p0 = CDF_PROB_TOP;
   for (int i = 0; i < nsym; i++) {
     avm_cdf_prob p1 = get_adjusted_prob(cdf[i], i, nsym);

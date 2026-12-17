@@ -218,10 +218,6 @@ static AVM_INLINE void first_pass_motion_search(AV2_COMP *cpi, MACROBLOCK *x,
       cpi->mv_search_params.search_site_cfg[SS_CFG_FPF];
   const int fine_search_interval =
       cpi->is_screen_content_type && cm->features.allow_intrabc;
-
-  if (fine_search_interval) {
-    av2_set_speed_features_framesize_independent(cpi, cpi->oxcf.speed);
-  }
   const MvSubpelPrecision pb_mv_precision = cm->features.fr_mv_precision;
   const int is_ibc_cost = 0;
 
@@ -1230,6 +1226,13 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
 
   enc_row_mt->sync_read_ptr = av2_row_mt_sync_read_dummy;
   enc_row_mt->sync_write_ptr = av2_row_mt_sync_write_dummy;
+
+  // The first-pass screen-content search mode resets the speed features.
+  // Do it once per frame before any worker reads them.
+  if (!frame_is_intra_only(cm) && cpi->is_screen_content_type &&
+      cm->features.allow_intrabc) {
+    av2_set_speed_features_framesize_independent(cpi, cpi->oxcf.speed);
+  }
 
   if (mt_info->num_workers > 1) {
     enc_row_mt->sync_read_ptr = av2_row_mt_sync_read;

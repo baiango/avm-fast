@@ -1122,10 +1122,18 @@ typedef struct {
   /**@}*/
 } ModeCosts;
 
-/*! \brief Shared constants used by the VQ motion-vector cost path. */
+/*! \brief Shelf constants used by the VQ motion-vector cost path. */
+#define MV_SMALL_COST_RADIUS 8
+#define MV_SMALL_COST_DIM (2 * MV_SMALL_COST_RADIUS + 1)
 #define MV_SHORT_COL_COST_MAX 15
 #define MV_SHELL_CTX_SHIFT 24
 #define MV_SHELL_COST_MASK ((1 << MV_SHELL_CTX_SHIFT) - 1)
+
+/*! \brief Cached full price for one signed small-vector displacement. */
+typedef struct {
+  uint32_t gen;
+  int cost;
+} MvSmallCostEntry;
 
 /*! \brief Holds mv costs for encoding and motion search.
  */
@@ -1189,6 +1197,15 @@ typedef struct {
   /*! Nonzero when the matching shell_cost_ctx slot is populated. */
   uint8_t shell_cost_valid[NUM_MV_PRECISIONS];
 
+  /*! Lazy 17x17 signed displacement cache and per-precision generation. */
+  MvSmallCostEntry small_cost_cache[NUM_MV_PRECISIONS]
+                                   [MV_SMALL_COST_DIM * MV_SMALL_COST_DIM];
+  uint32_t small_cost_gen[NUM_MV_PRECISIONS];
+
+  /*! Pointers to the matching IntraBCMvCosts cache/generation fields. */
+  MvSmallCostEntry *dv_small_cost_cache[NUM_MV_PRECISIONS];
+  uint32_t *dv_small_cost_gen[NUM_MV_PRECISIONS];
+
   /*! Precomputed column-index cost triangles for pair index <= 15. */
   int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_MAX + 1]
                        [MV_SHORT_COL_COST_MAX + 1];
@@ -1222,6 +1239,11 @@ typedef struct {
 
   /*! Nonzero when the matching shell_cost_ctx slot is populated. */
   uint8_t shell_cost_valid[NUM_MV_PRECISIONS];
+
+  /*! Lazy 17x17 signed displacement cache and per-precision generation. */
+  MvSmallCostEntry small_cost_cache[NUM_MV_PRECISIONS]
+                                   [MV_SMALL_COST_DIM * MV_SMALL_COST_DIM];
+  uint32_t small_cost_gen[NUM_MV_PRECISIONS];
 
   /*! Precomputed column-index cost triangles for pair index <= 15. */
   int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_MAX + 1]

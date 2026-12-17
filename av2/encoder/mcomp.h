@@ -82,6 +82,8 @@ typedef struct {
   const int *sign_cost_grid;
   const int (*amvd_index_mag_cost)[MAX_AMVD_INDEX + 1];
   const int (*amvd_index_sign_cost)[2];
+  MvSmallCostEntry *small_cost_cache;
+  const uint32_t *small_cost_gen;
 } MvCostView;
 
 typedef struct {
@@ -708,6 +710,9 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
               dv_costs->short_col_mv_cost[pb_mv_precision];
       cost_view->sign_cost_grid =
           dv_costs->dv_sign_cost_grid[pb_mv_precision];
+      cost_view->small_cost_cache =
+          dv_costs->small_cost_cache[pb_mv_precision];
+      cost_view->small_cost_gen = &dv_costs->small_cost_gen[pb_mv_precision];
     } else {
       cost_view->joint_shell_cost =
           mv_costs->dv_joint_shell_cost[pb_mv_precision];
@@ -719,6 +724,10 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
           mv_costs->dv_short_col_mv_cost[pb_mv_precision];
       cost_view->sign_cost_grid =
           mv_costs->dv_sign_cost_grid[pb_mv_precision];
+      cost_view->small_cost_cache =
+          mv_costs->dv_small_cost_cache[pb_mv_precision];
+      cost_view->small_cost_gen =
+          mv_costs->dv_small_cost_gen[pb_mv_precision];
     }
   } else {
     cost_view->joint_shell_cost =
@@ -731,6 +740,9 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
         (const int (*)[MV_SHORT_COL_COST_MAX + 1])
             mv_costs->short_col_mv_cost[pb_mv_precision];
     cost_view->sign_cost_grid = mv_costs->nmv_sign_cost_grid;
+    cost_view->small_cost_cache =
+        mv_costs->small_cost_cache[pb_mv_precision];
+    cost_view->small_cost_gen = &mv_costs->small_cost_gen[pb_mv_precision];
   }
   if (mv_costs) {
     cost_view->amvd_index_mag_cost = mv_costs->amvd_index_mag_cost;

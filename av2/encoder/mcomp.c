@@ -485,6 +485,27 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   const MV scaled_mv_diff = { abs(mv_diff.row) >> start_lsb,
                               abs(mv_diff.col) >> start_lsb };
 
+  MvSmallCostEntry *cache_entry = NULL;
+  uint32_t cache_gen = 0;
+  if (cost_view->small_cost_cache && cost_view->small_cost_gen &&
+      scaled_mv_diff.row <= MV_SMALL_COST_RADIUS &&
+      scaled_mv_diff.col <= MV_SMALL_COST_RADIUS &&
+      (scaled_mv_diff.row || mv_diff.row == 0) &&
+      (scaled_mv_diff.col || mv_diff.col == 0)) {
+    cache_gen = *cost_view->small_cost_gen;
+    if (cache_gen != 0) {
+      const int srow = mv_diff.row < 0 ? -(int)scaled_mv_diff.row
+                                       : (int)scaled_mv_diff.row;
+      const int scol = mv_diff.col < 0 ? -(int)scaled_mv_diff.col
+                                       : (int)scaled_mv_diff.col;
+      const int cache_idx =
+          (srow + MV_SMALL_COST_RADIUS) * MV_SMALL_COST_DIM +
+          (scol + MV_SMALL_COST_RADIUS);
+      cache_entry = &cost_view->small_cost_cache[cache_idx];
+      if (cache_entry->gen == cache_gen) return cache_entry->cost;
+    }
+  }
+
   int total_cost = 0;
   const int shell_index = (scaled_mv_diff.row) + (scaled_mv_diff.col);
   assert(shell_index <= ((2 * MV_MAX) >> start_lsb));
@@ -525,6 +546,11 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
   const int row_cat = (mv_diff.row > 0) - (mv_diff.row < 0) + 1;
   const int col_cat = (mv_diff.col > 0) - (mv_diff.col < 0) + 1;
   total_cost += cost_view->sign_cost_grid[row_cat * 3 + col_cat];
+
+  if (cache_entry) {
+    cache_entry->cost = total_cost;
+    cache_entry->gen = cache_gen;
+  }
 
   // printf(" total cost = %d \n", total_cost);
   return total_cost;

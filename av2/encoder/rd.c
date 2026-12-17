@@ -1614,6 +1614,10 @@ void av2_bind_dv_costs(MvCosts *mv_costs, IntraBCMvCosts *dv_costs) {
         dv_costs->dv_sign_cost[pb_mv_precision];
     mv_costs->dv_sign_cost_grid[pb_mv_precision] =
         dv_costs->dv_sign_cost_grid[pb_mv_precision];
+    mv_costs->dv_small_cost_cache[pb_mv_precision] =
+        &dv_costs->small_cost_cache[pb_mv_precision][0];
+    mv_costs->dv_small_cost_gen[pb_mv_precision] =
+        &dv_costs->small_cost_gen[pb_mv_precision];
     mv_costs->dv_short_col_mv_cost[pb_mv_precision] =
         dv_costs->short_col_mv_cost[pb_mv_precision];
   }

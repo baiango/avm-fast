@@ -505,6 +505,11 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                              ctx->col_mv_greater_flags_cdf[i], 2, NULL);
   }
 
+  uint32_t *small_cost_gen =
+      is_ibc ? &dv_costs->small_cost_gen[precision]
+             : &mv_costs->small_cost_gen[precision];
+  if (++*small_cost_gen == 0) *small_cost_gen = 1;
+
   // Build the two-component sign price grid for this cost view.
   int *sign_cost_grid = is_ibc ? dv_costs->dv_sign_cost_grid[precision]
                                : mv_costs->nmv_sign_cost_grid;

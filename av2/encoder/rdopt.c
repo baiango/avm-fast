@@ -7573,13 +7573,8 @@ static AVM_INLINE void rd_pick_skip_mode(
       AVMMIN(mode_costs->skip_txfm_cost[skip_txfm_ctx][0],
              mode_costs->skip_txfm_cost[skip_txfm_ctx][1]);
 
-  for (int8_t rf_idx = 0; rf_idx < cpi->common.ref_frames_info.num_total_refs;
-       ++rf_idx) {
-    if (get_ref_frame_yv12_buf(cm, rf_idx) == NULL) continue;
-    setup_buffer_ref_mvs_inter(cpi, x, rf_idx, bsize, yv12_mb);
-  }
-
   const uint8_t ref_frame_type = av2_ref_frame_type(mbmi->ref_frame);
+  bool skip_ref_bound[SINGLE_REF_FRAMES] = { false };
 
   av2_find_mv_refs(cm, xd, mbmi, ref_frame_type, mbmi_ext->ref_mv_count,
                    xd->ref_mv_stack, xd->weight, NULL, mbmi_ext->global_mvs,
@@ -7630,6 +7625,16 @@ static AVM_INLINE void rd_pick_skip_mode(
     if (RDCOST(x->rdmult, mode_rate + min_residual_rate, 0) >=
         search_state->best_rd) {
       continue;
+    }
+
+    for (int ref_idx = 0; ref_idx < 2; ++ref_idx) {
+      const MV_REFERENCE_FRAME frame = mbmi->ref_frame[ref_idx];
+      if (frame < 0) continue;
+      const int yv12_idx = COMPACT_INDEX0_NRS(frame);
+      if (yv12_idx < SINGLE_REF_FRAMES && !skip_ref_bound[yv12_idx]) {
+        setup_buffer_ref_mvs_inter(cpi, x, frame, bsize, yv12_mb);
+        skip_ref_bound[yv12_idx] = true;
+      }
     }
 
     set_ref_ptrs(cm, xd, mbmi->ref_frame[0], mbmi->ref_frame[1]);

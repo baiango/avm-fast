@@ -2233,16 +2233,44 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
            part_start_col += part_size) {
         part_end_col = AVMMIN(part_start_col + part_size - 1, end_col);
         for (r = part_start_row; r <= part_end_row; r += step) {
-          for (c = part_start_col; c <= part_end_col; c += col_step) {
-            // Step > 1 means we are not checking every location in this pass.
-            if (step > 1) {
-              const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c };
-              unsigned int sad = get_mvpred_sad(
-                  ms_params, src, get_buf_from_fullmv(ref, &mv), ref_stride);
-              update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
-                                 /*raw_best_sad=*/NULL, best_mv,
-                                 second_best_mv);
-            } else {
+          if (step > 1) {
+            for (c = part_start_col; c <= part_end_col; c += 4 * col_step) {
+              if (c + 3 * col_step <= part_end_col) {
+                unsigned int sads[4];
+                const uint16_t *addrs[4];
+                for (i = 0; i < 4; ++i) {
+                  const FULLPEL_MV mv = { start_mv.row + r,
+                                          start_mv.col + c + i * col_step };
+                  addrs[i] = get_buf_from_fullmv(ref, &mv);
+                }
+
+                ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride,
+                                  sads);
+
+                for (i = 0; i < 4; ++i) {
+                  if (sads[i] < best_sad) {
+                    const FULLPEL_MV mv = { start_mv.row + r,
+                                            start_mv.col + c + i * col_step };
+                    update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+                                       /*raw_best_sad=*/NULL, best_mv,
+                                       second_best_mv);
+                  }
+                }
+              } else {
+                for (i = 0; c + i * col_step <= part_end_col; ++i) {
+                  const FULLPEL_MV mv = { start_mv.row + r,
+                                          start_mv.col + c + i * col_step };
+                  unsigned int sad =
+                      get_mvpred_sad(ms_params, src,
+                                     get_buf_from_fullmv(ref, &mv), ref_stride);
+                  update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
+                                     /*raw_best_sad=*/NULL, best_mv,
+                                     second_best_mv);
+                }
+              }
+            }
+          } else {
+            for (c = part_start_col; c <= part_end_col; c += col_step) {
               // 4 sads in a single call if we are checking every location
               if (c + 3 <= part_end_col) {
                 unsigned int sads[4];
@@ -2301,15 +2329,41 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   }
 
   for (r = start_row; r <= end_row; r += step) {
-    for (c = start_col; c <= end_col; c += col_step) {
-      // Step > 1 means we are not checking every location in this pass.
-      if (step > 1) {
-        const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c };
-        unsigned int sad = get_mvpred_sad(
-            ms_params, src, get_buf_from_fullmv(ref, &mv), ref_stride);
-        update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
-                           /*raw_best_sad=*/NULL, best_mv, second_best_mv);
-      } else {
+    if (step > 1) {
+      for (c = start_col; c <= end_col; c += 4 * col_step) {
+        if (c + 3 * col_step <= end_col) {
+          unsigned int sads[4];
+          const uint16_t *addrs[4];
+          for (i = 0; i < 4; ++i) {
+            const FULLPEL_MV mv = { start_mv.row + r,
+                                    start_mv.col + c + i * col_step };
+            addrs[i] = get_buf_from_fullmv(ref, &mv);
+          }
+
+          ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride, sads);
+
+          for (i = 0; i < 4; ++i) {
+            if (sads[i] < best_sad) {
+              const FULLPEL_MV mv = { start_mv.row + r,
+                                      start_mv.col + c + i * col_step };
+              update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+                                 /*raw_best_sad=*/NULL, best_mv,
+                                 second_best_mv);
+            }
+          }
+        } else {
+          for (i = 0; c + i * col_step <= end_col; ++i) {
+            const FULLPEL_MV mv = { start_mv.row + r,
+                                    start_mv.col + c + i * col_step };
+            unsigned int sad = get_mvpred_sad(
+                ms_params, src, get_buf_from_fullmv(ref, &mv), ref_stride);
+            update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
+                               /*raw_best_sad=*/NULL, best_mv, second_best_mv);
+          }
+        }
+      }
+    } else {
+      for (c = start_col; c <= end_col; c += col_step) {
         // 4 sads in a single call if we are checking every location
         if (c + 3 <= end_col) {
           unsigned int sads[4];

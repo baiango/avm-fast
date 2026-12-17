@@ -269,6 +269,21 @@ static AVM_INLINE void palette_rd_y(
         clip_pixel_highbd((int)centroids[i], cpi->common.seq_params.bit_depth);
   }
   pmi->palette_size[0] = num_unique_colors;
+  // Reject by the header rate lower bound before building the color map or
+  // running the model-RD pass. Skipping is only safe when the model history
+  // cannot change and winner-mode stats are disabled.
+  if (cpi->sf.winner_mode_sf.multi_winner_mode_type == MULTI_WINNER_MODE_OFF) {
+    const int header_lb =
+        dc_mode_cost + x->mode_costs.palette_y_mode_cost[1] +
+        x->mode_costs.palette_y_size_cost[num_unique_colors -
+                                          PALETTE_MIN_SIZE] +
+        av2_palette_color_cost_y(pmi, color_cache, n_cache,
+                                 cpi->common.seq_params.bit_depth);
+    const int64_t header_rd = RDCOST(x->rdmult, header_lb, 0);
+    if (header_rd >= *best_rd && header_rd >= *best_model_rd) {
+      return;
+    }
+  }
   MACROBLOCKD *const xd = &x->e_mbd;
   uint8_t *const color_map = xd->plane[0].color_index_map;
   int block_width, block_height, rows, cols;

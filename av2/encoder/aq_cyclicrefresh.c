@@ -218,24 +218,34 @@ void av2_cyclic_refresh_postencode(AV2_COMP *const cpi) {
   cr->cnt_zeromv = 0;
   cr->actual_num_seg1_blocks = 0;
   cr->actual_num_seg2_blocks = 0;
+  const int mi_stride = mi_params->mi_stride;
+  const int mi_cols = mi_params->mi_cols;
   for (int mi_row = 0; mi_row < mi_params->mi_rows; mi_row++) {
-    for (int mi_col = 0; mi_col < mi_params->mi_cols; mi_col++) {
-      MB_MODE_INFO **mi =
-          mi_params->mi_grid_base + mi_row * mi_params->mi_stride + mi_col;
-      MV mv = mi[0]->mv[0].as_mv;
+    const int row_offset = mi_row * mi_stride;
+    const int map_row_offset = mi_row * mi_cols;
+    int mi_col = 0;
+    while (mi_col < mi_cols) {
+      MB_MODE_INFO **mi = mi_params->mi_grid_base + row_offset + mi_col;
+      MB_MODE_INFO *const mbmi = mi[0];
+      int run = 1;
+      while (mi_col + run < mi_cols && mi[run] == mbmi) run++;
+      const MV mv = mbmi->mv[0].as_mv;
       if (cm->seg.enabled) {
-        int map_index = mi_row * mi_params->mi_cols + mi_col;
-        if (cyclic_refresh_segment_id(seg_map[map_index]) ==
-            CR_SEGMENT_ID_BOOST1)
-          cr->actual_num_seg1_blocks++;
-        else if (cyclic_refresh_segment_id(seg_map[map_index]) ==
-                 CR_SEGMENT_ID_BOOST2)
-          cr->actual_num_seg2_blocks++;
+        for (int k = 0; k < run; k++) {
+          int map_index = map_row_offset + mi_col + k;
+          if (cyclic_refresh_segment_id(seg_map[map_index]) ==
+              CR_SEGMENT_ID_BOOST1)
+            cr->actual_num_seg1_blocks++;
+          else if (cyclic_refresh_segment_id(seg_map[map_index]) ==
+                   CR_SEGMENT_ID_BOOST2)
+            cr->actual_num_seg2_blocks++;
+        }
       }
       // Accumulate low_content_frame.
-      if (is_inter_block(mi[0], SHARED_PART) && abs(mv.row) < 16 &&
+      if (is_inter_block(mbmi, SHARED_PART) && abs(mv.row) < 16 &&
           abs(mv.col) < 16)
-        cr->cnt_zeromv++;
+        cr->cnt_zeromv += run;
+      mi_col += run;
     }
   }
   cr->cnt_zeromv =

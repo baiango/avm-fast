@@ -73,6 +73,7 @@
 #include "av2/encoder/ethread.h"
 #include "av2/encoder/firstpass.h"
 #include "av2/encoder/hash_motion.h"
+#include "av2/encoder/hybrid_fwd_txfm.h"
 #include "av2/encoder/intra_mode_search.h"
 #include "av2/encoder/mv_prec.h"
 #include "av2/encoder/pass2_strategy.h"
@@ -225,6 +226,7 @@ void av2_initialize_enc(void) {
   av2_init_wedge_masks();
   init_cwp_masks();
   av2_init_stxfm_kernels();
+  av2_init_stxfm_gather_maps();
 }
 
 static void update_reference_segmentation_map(AV2_COMP *cpi) {

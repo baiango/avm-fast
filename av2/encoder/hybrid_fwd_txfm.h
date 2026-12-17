@@ -77,6 +77,9 @@ void fwd_transform_1d_c(const int *src, int *dst, int shift, int line,
 void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
                    int64_t *sec_tx_sse);
 
+// Precompute the IST gather/scatter offsets once at encoder initialization.
+void av2_init_stxfm_gather_maps(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

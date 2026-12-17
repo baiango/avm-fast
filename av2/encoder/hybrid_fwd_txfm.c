@@ -917,6 +917,43 @@ void av2_fwd_cross_chroma_tx_block_c(tran_low_t *coeff_c1, tran_low_t *coeff_c2,
   }
 }
 
+static int16_t
+    stx_gather_4x4[2][TX_SIZES][IST_4x4_WIDTH];
+static int16_t
+    stx_gather_8x8[2][TX_SIZES][IST_8x8_SET_SIZE * 3][IST_8x8_WIDTH];
+static int16_t
+    stx_scatter[TX_SIZES_ALL][PRIMARY_TX_TYPES][IST_8x8_WIDTH];
+
+void av2_init_stxfm_gather_maps(void) {
+  for (int transpose = 0; transpose < 2; transpose++) {
+    const int16_t (*scan4)[IST_4x4_WIDTH] =
+        transpose ? stx_scan_orders_transpose_4x4 : stx_scan_orders_4x4;
+    const int16_t (*scan8)[IST_8x8_WIDTH_MAX] =
+        transpose ? stx_scan_orders_transpose_8x8 : stx_scan_orders_8x8;
+    for (int lw = 0; lw < TX_SIZES; lw++) {
+      for (int r = 0; r < IST_4x4_WIDTH; r++) {
+        stx_gather_4x4[transpose][lw][r] = scan4[lw][r];
+      }
+      for (int map = 0; map < IST_8x8_SET_SIZE * 3; map++) {
+        for (int r = 0; r < IST_8x8_WIDTH; r++) {
+          stx_gather_8x8[transpose][lw][map][r] =
+              scan8[lw][coeff8x8_mapping[map][r]];
+        }
+      }
+    }
+  }
+  for (int tx_size = 0; tx_size < TX_SIZES_ALL; tx_size++) {
+    const int n = AVMMIN(IST_8x8_WIDTH,
+                         tx_size_wide[tx_size] * tx_size_high[tx_size]);
+    for (int tx_type = 0; tx_type < PRIMARY_TX_TYPES; tx_type++) {
+      const int16_t *scan = av2_scan_orders[tx_size][tx_type].scan;
+      for (int r = 0; r < n; r++) {
+        stx_scatter[tx_size][tx_type][r] = scan[r];
+      }
+    }
+  }
+}
+
 void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
                    int64_t *sec_tx_sse) {
   const SEC_TX_TYPE stx_type = txfm_param->sec_tx_type;
@@ -934,14 +971,7 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
     PREDICTION_MODE mode = 0, mode_t = 0;
     const int log2width = tx_size_wide_log2[txfm_param->tx_size];
     const int sb_size = (width >= 8 && height >= 8) ? 8 : 4;
-    const int16_t *scan_order_in;
-    // Align scan order of IST with primary transform scan order
-    const SCAN_ORDER *scan_order_out =
-        get_scan(txfm_param->tx_size, txfm_param->primary_tx_type);
-    const int16_t *const scan = scan_order_out->scan;
     tran_low_t buf0[64] = { 0 }, buf1[64] = { 0 };
-    tran_low_t *tmp = buf0;
-    tran_low_t *src = coeff;
     int8_t transpose = 0;
     mode = AVMMIN(intra_mode, SMOOTH_H_PRED);
     if ((mode == H_PRED) || (mode == D157_PRED) || (mode == D67_PRED) ||
@@ -964,23 +994,16 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
       fprintf(stderr, "\n");
     }
 #endif  // STX_COEFF_DEBUG
-    if (transpose) {
-      scan_order_in = (sb_size == 4)
-                          ? stx_scan_orders_transpose_4x4[log2width - 2]
-                          : stx_scan_orders_transpose_8x8[log2width - 2];
+    const int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
+    const int16_t *gather;
+    if (sb_size == 8) {
+      const int map_idx = txfm_param->sec_tx_set * 3 + stx_type - 1;
+      gather = stx_gather_8x8[transpose][log2width - 2][map_idx];
     } else {
-      scan_order_in = (sb_size == 4) ? stx_scan_orders_4x4[log2width - 2]
-                                     : stx_scan_orders_8x8[log2width - 2];
+      gather = stx_gather_4x4[transpose][log2width - 2];
     }
-    int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
-    const int16_t *sup_reg_mapping =
-        sb_size == 8
-            ? &coeff8x8_mapping[txfm_param->sec_tx_set * 3 + stx_type - 1][0]
-            : NULL;
     for (int r = 0; r < reduced_width; r++) {
-      *tmp = sb_size == 8 ? src[scan_order_in[sup_reg_mapping[r]]]
-                          : src[scan_order_in[r]];
-      tmp++;
+      buf0[r] = coeff[gather[r]];
     }
     const int st_size_class =
         (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)
@@ -1009,10 +1032,11 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
       *sec_tx_sse = sec_tx_coeff_energy;
     }
     memset(coeff, 0, width * height * sizeof(tran_low_t));
-    tmp = buf1;
+    const int16_t *scatter =
+        stx_scatter[txfm_param->tx_size][txfm_param->primary_tx_type];
     for (int i = 0; i < reduced_width; i++) {
       // Align scan order of IST with primary transform scan order
-      coeff[scan[i]] = *tmp++;
+      coeff[scatter[i]] = buf1[i];
     }
 #if STX_COEFF_DEBUG
     fprintf(stderr, "(stx coeff)\n");

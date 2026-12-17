@@ -11,9 +11,11 @@
  */
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "av2/encoder/partition_mlp.h"
+#include "av2/encoder/partition_mlp_hog_table.h"
 #include "av2/encoder/partition_mlp_inter_weights.h"
 #include "av2/encoder/partition_mlp_kf_weights.h"
 
@@ -31,6 +33,33 @@
 /* ------------------------------------------------------------------ */
 /* HOG computation (same as partition feature logging)                 */
 /* ------------------------------------------------------------------ */
+static int hog_bin_atan2(int dx, int dy) {
+  float angle = atan2f((float)dy, (float)dx);
+  if (angle < 0) angle += PART_MLP_PI;
+  int bin = (int)(angle * 32.0f / PART_MLP_PI);
+  if (bin >= 32) bin = 31;
+  if (bin < 0) bin = 0;
+  return bin;
+}
+
+/* Returns the same HOG bin as the atan2f expression above without calling
+ * atan2f except for the ambiguous ratios marked 255 in the table. */
+static int hog_bin(int dx, int dy) {
+  if (dy == 0) return dx < 0 ? 31 : 0;
+  const int ax = dx < 0 ? -dx : dx;
+  const int ay = dy < 0 ? -dy : dy;
+  const int swapped = ay > ax;
+  const int mn = swapped ? ax : ay;
+  const int mx = swapped ? ay : ax;
+  const int high = (dx < 0) != (dy < 0);
+  if (mn == mx) return high ? 24 : 8;
+  const unsigned ratio = ((unsigned)mn << 12) / (unsigned)mx;
+  const unsigned j0 = part_mlp_hog_ratio_bin[ratio];
+  if (j0 == 255) return hog_bin_atan2(dx, dy);
+  const unsigned j = swapped ? 15 - j0 : j0;
+  return high ? 31 - (int)j : (int)j;
+}
+
 static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
                         float *hog) {
   float hog_total = 0.1f;
@@ -52,12 +81,7 @@ static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
         hog[0] += mag / 2.0f;
         hog[31] += mag / 2.0f;
       } else {
-        float angle = atan2f((float)dy, (float)dx);
-        if (angle < 0) angle += PART_MLP_PI;
-        int bin = (int)(angle * 32.0f / PART_MLP_PI);
-        if (bin >= 32) bin = 31;
-        if (bin < 0) bin = 0;
-        hog[bin] += mag;
+        hog[hog_bin(dx, dy)] += mag;
       }
     }
   }

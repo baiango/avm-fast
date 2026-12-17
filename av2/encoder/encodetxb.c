@@ -600,10 +600,112 @@ void av2_txb_init_levels_c(const tran_low_t *const coeff, const int width,
   }
 }
 
+static INLINE uint8_t clip_max3_u8(uint8_t v) { return v < 3 ? v : 3; }
+
+// Raster-order context extraction for 2D transforms with dense EOB coverage.
+// Computing a row of neighbor sums at a time reuses adjacent level loads and
+// avoids the per-coefficient region branches of the scan-order loop; the final
+// results are scattered only to the positions in the scan list.
+static void get_nz_map_contexts_2d_batched(const uint8_t *const levels,
+                                           const int16_t *const scan,
+                                           const int eob, TX_SIZE tx_size,
+                                           int8_t *const coeff_contexts,
+                                           const int plane) {
+  const int bwl = get_txb_bwl(tx_size);
+  const int width = get_txb_wide(tx_size);
+  const int height = get_txb_high(tx_size);
+  const int stride = width + TX_PAD_HOR;
+  const int full_block = eob == width * height;
+  uint8_t ctx[TX_PAD_2D];
+
+  if (plane == 0) {
+    for (int r = 0; r < height; r++) {
+      const uint8_t *const r0 = levels + r * stride;
+      const uint8_t *const r1 = r0 + stride;
+      const uint8_t *const r2 = r1 + stride;
+      uint8_t *const out = ctx + r * width;
+      int lf_end = 4 - r;
+      if (lf_end > width) lf_end = width;
+      if (lf_end < 0) lf_end = 0;
+      for (int c = 0; c < lf_end; c++) {
+        const int pos = (r << bwl) + c;
+        out[c] = (uint8_t)get_nz_map_ctx(levels, pos, bwl, height, 0, 0,
+                                         TX_CLASS_2D, 0);
+      }
+      int b6 = 6 - r;
+      int b8 = 8 - r;
+      if (b6 < lf_end) b6 = lf_end;
+      if (b6 > width) b6 = width;
+      if (b8 < b6) b8 = b6;
+      if (b8 > width) b8 = width;
+      for (int pass = 0; pass < 3; pass++) {
+        const int cs = pass == 0 ? lf_end : (pass == 1 ? b6 : b8);
+        const int ce = pass == 0 ? b6 : (pass == 1 ? b8 : width);
+        const int off = pass == 0 ? 0 : (pass == 1 ? 5 : 10);
+        for (int c = cs; c < ce; c++) {
+          const int s = clip_max3_u8(r0[c + 1]) + clip_max3_u8(r1[c]) +
+                        clip_max3_u8(r1[c + 1]) + clip_max3_u8(r0[c + 2]) +
+                        clip_max3_u8(r2[c]);
+          int v = (s + 1) >> 1;
+          v = v > 4 ? 4 : v;
+          out[c] = (uint8_t)(v + off);
+        }
+      }
+    }
+  } else {
+    const int plane_off = plane == AVM_PLANE_U ? 0 : 4;
+    for (int r = 0; r < height; r++) {
+      const uint8_t *const r0 = levels + r * stride;
+      const uint8_t *const r1 = r0 + stride;
+      uint8_t *const out = ctx + r * width;
+      int start = 0;
+      if (r == 0) {
+        out[0] = (uint8_t)get_nz_map_ctx_chroma(levels, 0, bwl, height, 0, 0,
+                                                TX_CLASS_2D, plane);
+        start = 1;
+      }
+      for (int c = start; c < width; c++) {
+        const int s = clip_max3_u8(r0[c + 1]) + clip_max3_u8(r1[c]) +
+                      clip_max3_u8(r1[c + 1]);
+        int v = (s + 1) >> 1;
+        v = v > 3 ? 3 : v;
+        out[c] = (uint8_t)(v + plane_off);
+      }
+    }
+  }
+
+  if (full_block) {
+    memcpy(coeff_contexts, ctx, (size_t)width * height);
+    coeff_contexts[scan[eob - 1]] =
+        (int8_t)get_lower_levels_ctx_eob(bwl, height, eob - 1);
+    return;
+  }
+  for (int i = 0; i < eob - 1; ++i) {
+    const int pos = scan[i];
+    coeff_contexts[pos] = (int8_t)ctx[pos];
+  }
+  coeff_contexts[scan[eob - 1]] =
+      (int8_t)get_lower_levels_ctx_eob(bwl, height, eob - 1);
+}
+
 void av2_get_nz_map_contexts_c(const uint8_t *const levels,
                                const int16_t *const scan, const uint16_t eob,
                                const TX_SIZE tx_size, const TX_CLASS tx_class,
                                int8_t *const coeff_contexts, const int plane) {
+  if (eob == 0) return;
+  if (eob == 1) {
+    coeff_contexts[scan[0]] = 0;
+    return;
+  }
+  if (tx_class == TX_CLASS_2D) {
+    const int width = get_txb_wide(tx_size);
+    const int height = get_txb_high(tx_size);
+    if (eob * 4 >= width * height * 3) {
+      get_nz_map_contexts_2d_batched(levels, scan, eob, tx_size,
+                                     coeff_contexts, plane);
+      return;
+    }
+  }
   const int bwl = get_txb_bwl(tx_size);
   const int height = get_txb_high(tx_size);
   for (int i = 0; i < eob; ++i) {

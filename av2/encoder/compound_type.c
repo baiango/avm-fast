@@ -11,6 +11,7 @@
  */
 
 #include "av2/common/pred_common.h"
+#include "avm_dsp/blend.h"
 #include "av2/encoder/compound_type.h"
 #include "av2/encoder/encoder_alloc.h"
 #include "av2/encoder/model_rd.h"
@@ -300,16 +301,37 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
   int64_t best_rd = INT64_MAX;
   DIFFWTD_MASK_TYPE best_mask_type = 0;
   const int bd_round = (xd->bd - 8) * 2;
-  DECLARE_ALIGNED(16, uint8_t, seg_mask[2 * MAX_SB_SQUARE]);
-  uint8_t *tmp_mask[2] = { xd->seg_mask, seg_mask };
-  // Try each mask type and its inverse.
+  DECLARE_ALIGNED(16, uint8_t, seg_mask[MAX_SB_SQUARE]);
+  // Build the base diff-weighted mask once and accumulate the exact SSE for
+  // both its polarities in a single pass over the predictors and residuals.
+  uint64_t csse[2] = { 0, 0 };
+  const int bd_shift = xd->bd - 8;
+  int idx = 0;
+  for (int i = 0; i < bh; ++i) {
+    const uint16_t *const row0 = p0 + i * bw;
+    const uint16_t *const row1 = p1 + i * bw;
+    for (int j = 0; j < bw; ++j, ++idx) {
+      const int absdiff = abs((int)row0[j] - (int)row1[j]);
+      const int diff = bd_shift ? ((absdiff >> bd_shift) / DIFF_FACTOR)
+                                : (absdiff / DIFF_FACTOR);
+      const uint8_t m = (uint8_t)AVMMIN(negative_to_zero(38 + diff),
+                                        AVM_BLEND_A64_MAX_ALPHA);
+      seg_mask[idx] = m;
+      const int32_t t0 = clamp(
+          (1 << WEDGE_WEIGHT_BITS) * (int32_t)residual1[idx] + m * diff10[idx],
+          INT16_MIN, INT16_MAX);
+      const int32_t t1 = clamp(
+          (1 << WEDGE_WEIGHT_BITS) * (int32_t)residual1[idx] +
+              (AVM_BLEND_A64_MAX_ALPHA - m) * diff10[idx],
+          INT16_MIN, INT16_MAX);
+      csse[0] += (uint64_t)((int64_t)t0 * t0);
+      csse[1] += (uint64_t)((int64_t)t1 * t1);
+    }
+  }
+  // Try each mask type and its inverse, preserving base-first tie order.
   for (cur_mask_type = 0; cur_mask_type < DIFFWTD_MASK_TYPES; ++cur_mask_type) {
-    av2_build_compound_diffwtd_mask_highbd(
-        tmp_mask[cur_mask_type], cur_mask_type, p0, bw, p1, bw, bh, bw, xd->bd);
-
-    // Compute rd cost.
-    uint64_t sse = av2_wedge_sse_from_residuals(residual1, diff10,
-                                                tmp_mask[cur_mask_type], N);
+    uint64_t sse = ROUND_POWER_OF_TWO(csse[cur_mask_type],
+                                      2 * WEDGE_WEIGHT_BITS);
     sse = ROUND_POWER_OF_TWO(sse, bd_round);
 
     model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](cpi, x, bsize, 0, sse, N,
@@ -323,8 +345,11 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
     }
   }
   mbmi->interinter_comp.mask_type = best_mask_type;
-  if (best_mask_type == DIFFWTD_38_INV) {
-    memcpy(xd->seg_mask, seg_mask, N * 2);
+  if (best_mask_type == DIFFWTD_38) {
+    memcpy(xd->seg_mask, seg_mask, N);
+  } else {
+    for (int i = 0; i < N; ++i)
+      xd->seg_mask[i] = (uint8_t)(AVM_BLEND_A64_MAX_ALPHA - seg_mask[i]);
   }
   return best_rd;
 }

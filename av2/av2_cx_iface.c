@@ -821,6 +821,11 @@ struct avm_codec_alg_priv {
   unsigned char *pending_cx_data;
   size_t pending_cx_data_sz;
   int pending_frame_count;
+  avm_codec_pts_t ts_cache_end_pts;
+  int64_t ts_cache_end_tick;
+  int64_t ts_cache_ratio_num;
+  int ts_cache_ratio_den;
+  unsigned char ts_cache_valid;
   avm_image_t preview_img;
   avm_enc_frame_flags_t next_frame_flags;
   avm_codec_pkt_list_decl(256) pkt_list;
@@ -836,6 +841,24 @@ struct avm_codec_alg_priv {
   int num_lap_buffers;
   STATS_BUFFER_CTX stats_buf_context;
 };
+
+static void apply_init_reporting_flags(avm_codec_alg_priv_t *ctx) {
+  AV2_COMP *const cpi = ctx->cpi;
+  if (cpi == NULL) return;
+  const avm_codec_flags_t init_flags = ctx->base.init_flags;
+  if (init_flags & AVM_CODEC_USE_PSNR) {
+    cpi->b_calculate_psnr = 1;
+  }
+  if (init_flags & AVM_CODEC_USE_STREAM_PSNR) {
+    cpi->b_calculate_psnr = 2;
+  }
+  if (init_flags & AVM_CODEC_USE_PER_FRAME_STATS) {
+    cpi->print_per_frame_stats = 1;
+  }
+  if (init_flags & AVM_CODEC_USE_PER_FRAME_HLS_INFO) {
+    cpi->print_per_frame_hls_info = 1;
+  }
+}
 
 static INLINE int gcd(int64_t a, int b) {
   int remainder;
@@ -2179,6 +2202,7 @@ static avm_codec_err_t encoder_set_config(avm_codec_alg_priv_t *ctx,
     if (ctx->cpi_lap != NULL) {
       av2_change_config(ctx->cpi_lap, &ctx->oxcf);
     }
+    apply_init_reporting_flags(ctx);
   }
 
   if (force_key) ctx->next_frame_flags |= AVM_EFLAG_FORCE_KF;
@@ -2286,6 +2310,7 @@ static avm_codec_err_t update_extra_cfg(avm_codec_alg_priv_t *ctx,
     if (ctx->cpi_lap != NULL) {
       av2_change_config(ctx->cpi_lap, &ctx->oxcf);
     }
+    apply_init_reporting_flags(ctx);
   }
   return res;
 }
@@ -3282,6 +3307,7 @@ static avm_codec_err_t encoder_init(avm_codec_ctx_t *ctx) {
       }
       assert(priv->cpi->common.ibp_directional_weights != NULL);
       init_ibp_info(priv->cpi->common.ibp_directional_weights);
+      apply_init_reporting_flags(priv);
     }
   }
 
@@ -3670,29 +3696,34 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
   }
 
   if (res == AVM_CODEC_OK) {
-    // Set up internal flags
-    if (ctx->base.init_flags & AVM_CODEC_USE_PSNR) {
-      cpi->b_calculate_psnr = 1;
-    }
-    if (ctx->base.init_flags & AVM_CODEC_USE_STREAM_PSNR) {
-      cpi->b_calculate_psnr = 2;
-    }
-    if (ctx->base.init_flags & AVM_CODEC_USE_PER_FRAME_STATS) {
-      cpi->print_per_frame_stats = 1;
-    }
-    if (ctx->base.init_flags & AVM_CODEC_USE_PER_FRAME_HLS_INFO) {
-      cpi->print_per_frame_hls_info = 1;
-    }
-
     if (img != NULL) {
       if (!ctx->pts_offset_initialized) {
         ctx->pts_offset = ptsvol;
         ctx->pts_offset_initialized = 1;
       }
       ptsvol -= ctx->pts_offset;
-      int64_t src_time_stamp = timebase_units_to_ticks(timestamp_ratio, ptsvol);
-      int64_t src_end_time_stamp =
-          timebase_units_to_ticks(timestamp_ratio, ptsvol + duration);
+      const int64_t end_pts = ptsvol + duration;
+      const int ts_cache_match =
+          ctx->ts_cache_valid &&
+          ctx->ts_cache_ratio_num == timestamp_ratio->num &&
+          ctx->ts_cache_ratio_den == timestamp_ratio->den;
+      int64_t src_time_stamp;
+      if (ts_cache_match && ptsvol == ctx->ts_cache_end_pts) {
+        src_time_stamp = ctx->ts_cache_end_tick;
+      } else {
+        src_time_stamp = timebase_units_to_ticks(timestamp_ratio, ptsvol);
+      }
+      int64_t src_end_time_stamp;
+      if (ts_cache_match && end_pts == ctx->ts_cache_end_pts) {
+        src_end_time_stamp = ctx->ts_cache_end_tick;
+      } else {
+        src_end_time_stamp = timebase_units_to_ticks(timestamp_ratio, end_pts);
+        ctx->ts_cache_valid = 1;
+        ctx->ts_cache_end_pts = end_pts;
+        ctx->ts_cache_end_tick = src_end_time_stamp;
+        ctx->ts_cache_ratio_num = timestamp_ratio->num;
+        ctx->ts_cache_ratio_den = timestamp_ratio->den;
+      }
 
       YV12_BUFFER_CONFIG sd;
       avm_image_t *hbd_img = NULL;

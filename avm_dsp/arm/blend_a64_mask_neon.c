@@ -483,7 +483,7 @@ static INLINE int16x8_t highbd_d16_8(uint16x8_t m, uint16x8_t a,
   return r;
 }
 
-
+// Blend two 4-wide rows together in eight lanes and split the stores.
 static INLINE void highbd_d16_4x2(uint16_t *dst, uint32_t dst_stride,
                                   const CONV_BUF_TYPE *src0,
                                   uint32_t src0_stride,
@@ -777,28 +777,79 @@ void avm_highbd_blend_a64_mask_neon(uint16_t *dst, uint32_t dst_stride,
   assert(bd == 8 || bd == 10 || bd == 12);
 
   if (subw == 0 && subh == 0) {
-    for (int i = 0; i < h; ++i) {
-      int j = 0;
-      for (; j + 8 <= w; j += 8) {
-        const uint16x8_t m = vmovl_u8(vld1_u8(mask + j));
-        const uint16x8_t s0 = vld1q_u16(src0 + j);
-        const uint16x8_t s1 = vld1q_u16(src1 + j);
-        vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+    // Long opaque spans can copy the selected source without blending.
+    if (w >= 32) {
+      for (int i = 0; i < h; ++i) {
+        int j = 0;
+        for (; j + 16 <= w; j += 16) {
+          const uint8x16_t mp = vld1q_u8(mask + j);
+          const uint16_t sum = vaddlvq_u8(mp);
+          if (sum == 0) {
+            const uint16x8_t c0 = vld1q_u16(src1 + j);
+            const uint16x8_t c1 = vld1q_u16(src1 + j + 8);
+            vst1q_u16(dst + j, c0);
+            vst1q_u16(dst + j + 8, c1);
+          } else if (sum == 16 * AVM_BLEND_A64_MAX_ALPHA) {
+            const uint16x8_t c0 = vld1q_u16(src0 + j);
+            const uint16x8_t c1 = vld1q_u16(src0 + j + 8);
+            vst1q_u16(dst + j, c0);
+            vst1q_u16(dst + j + 8, c1);
+          } else {
+            const uint16x8_t m0 = vmovl_u8(vget_low_u8(mp));
+            const uint16x8_t m1 = vmovl_u8(vget_high_u8(mp));
+            vst1q_u16(dst + j,
+                      alpha_blend_a64_u16x8(m0, vld1q_u16(src0 + j),
+                                            vld1q_u16(src1 + j)));
+            vst1q_u16(dst + j + 8,
+                      alpha_blend_a64_u16x8(m1, vld1q_u16(src0 + j + 8),
+                                            vld1q_u16(src1 + j + 8)));
+          }
+        }
+        for (; j + 8 <= w; j += 8) {
+          const uint16x8_t m = vmovl_u8(vld1_u8(mask + j));
+          const uint16x8_t s0 = vld1q_u16(src0 + j);
+          const uint16x8_t s1 = vld1q_u16(src1 + j);
+          vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+        }
+        if (j + 4 <= w) {
+          const uint16x4_t m = load_mask_u8x4_exact_u16x4(mask + j);
+          const uint16x4_t s0 = vld1_u16(src0 + j);
+          const uint16x4_t s1 = vld1_u16(src1 + j);
+          vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
+          j += 4;
+        }
+        for (; j < w; ++j) {
+          dst[j] = (uint16_t)AVM_BLEND_A64(mask[j], src0[j], src1[j]);
+        }
+        mask += mask_stride;
+        src0 += src0_stride;
+        src1 += src1_stride;
+        dst += dst_stride;
       }
-      if (j + 4 <= w) {
-        const uint16x4_t m = load_mask_u8x4_exact_u16x4(mask + j);
-        const uint16x4_t s0 = vld1_u16(src0 + j);
-        const uint16x4_t s1 = vld1_u16(src1 + j);
-        vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
-        j += 4;
+    } else {
+      for (int i = 0; i < h; ++i) {
+        int j = 0;
+        for (; j + 8 <= w; j += 8) {
+          const uint16x8_t m = vmovl_u8(vld1_u8(mask + j));
+          const uint16x8_t s0 = vld1q_u16(src0 + j);
+          const uint16x8_t s1 = vld1q_u16(src1 + j);
+          vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
+        }
+        if (j + 4 <= w) {
+          const uint16x4_t m = load_mask_u8x4_exact_u16x4(mask + j);
+          const uint16x4_t s0 = vld1_u16(src0 + j);
+          const uint16x4_t s1 = vld1_u16(src1 + j);
+          vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));
+          j += 4;
+        }
+        for (; j < w; ++j) {
+          dst[j] = (uint16_t)AVM_BLEND_A64(mask[j], src0[j], src1[j]);
+        }
+        mask += mask_stride;
+        src0 += src0_stride;
+        src1 += src1_stride;
+        dst += dst_stride;
       }
-      for (; j < w; ++j) {
-        dst[j] = (uint16_t)AVM_BLEND_A64(mask[j], src0[j], src1[j]);
-      }
-      mask += mask_stride;
-      src0 += src0_stride;
-      src1 += src1_stride;
-      dst += dst_stride;
     }
   } else if (subw == 1 && subh == 1) {
     for (int i = 0; i < h; ++i) {

@@ -1480,42 +1480,57 @@ static INLINE int count_lut_bits(const CcsoCtx *ctx,
   return temp_bits;
 }
 
+static const int ccso_scaled_offset[4][8] = {
+  { -10, -7, -3, -1, 0, 1, 3, 7 },
+  { -20, -14, -6, -2, 0, 2, 6, 14 },
+  { -30, -21, -9, -3, 0, 3, 9, 21 },
+  { -40, -28, -12, -4, 0, 4, 12, 28 },
+};
+
+/* Midpoints between adjacent scaled offsets; a quotient equal to a midpoint
+ * rounds down to the lower offset, matching the original fabs comparison. */
+static const float ccso_offset_midpoint[4][7] = {
+  { -8.5f, -5.0f, -2.0f, -0.5f, 0.5f, 2.0f, 5.0f },
+  { -17.0f, -10.0f, -4.0f, -1.0f, 1.0f, 4.0f, 10.0f },
+  { -25.5f, -15.0f, -6.0f, -1.5f, 1.5f, 6.0f, 15.0f },
+  { -34.0f, -20.0f, -8.0f, -2.0f, 2.0f, 8.0f, 20.0f },
+};
+
 /* Derive the offset value in the look-up table */
 static void derive_lut_offset(CcsoCtx *ctx, int8_t *filter_offset) {
   const int *chroma_count = ctx->chroma_count;
-  float temp_offset = 0;
+  const int *const offsets = ccso_scaled_offset[ctx->scale_idx];
+  const float *const midpoints = ccso_offset_midpoint[ctx->scale_idx];
   int num_edge_offset_intervals =
       ctx->ccso_bo_only ? 1 : ctx->max_edge_interval;
-  int this_ccso_offset[8] = { 0 };
 
   av2_zero_array(filter_offset, (1 << ctx->max_band_log2) * 16);
-  for (int idx = 0; idx < 8; ++idx)
-    this_ccso_offset[idx] = ccso_offset[idx] * ccso_scale[ctx->scale_idx];
   for (int d0 = 0; d0 < num_edge_offset_intervals; d0++) {
     for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
       for (int band_num = 0; band_num < (1 << ctx->max_band_log2); band_num++) {
         const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
         if (chroma_count[lut_idx_ext]) {
-          temp_offset =
+          const float temp_offset =
               (float)ctx->chroma_error[lut_idx_ext] / chroma_count[lut_idx_ext];
-          if ((temp_offset < this_ccso_offset[0]) ||
-              (temp_offset >= this_ccso_offset[7])) {
-            filter_offset[lut_idx_ext] = clamp(
-                (int)temp_offset, this_ccso_offset[0], this_ccso_offset[7]);
+          int offset_idx;
+          if (temp_offset < offsets[0]) {
+            offset_idx = 0;
+          } else if (temp_offset >= offsets[7]) {
+            offset_idx = 7;
           } else {
-            for (int offset_idx = 0; offset_idx < 7; offset_idx++) {
-              if ((temp_offset >= this_ccso_offset[offset_idx]) &&
-                  (temp_offset <= this_ccso_offset[offset_idx + 1])) {
-                if (fabs(temp_offset - this_ccso_offset[offset_idx]) >
-                    fabs(temp_offset - this_ccso_offset[offset_idx + 1])) {
-                  filter_offset[lut_idx_ext] = this_ccso_offset[offset_idx + 1];
-                } else {
-                  filter_offset[lut_idx_ext] = this_ccso_offset[offset_idx];
-                }
-                break;
+            int lo = 0;
+            int hi = 7;
+            while (lo < hi) {
+              const int mid = (lo + hi) >> 1;
+              if (temp_offset > midpoints[mid]) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
               }
             }
+            offset_idx = lo;
           }
+          filter_offset[lut_idx_ext] = (int8_t)offsets[offset_idx];
         }
       }
     }

@@ -50,39 +50,44 @@
     const uint32x4_t keep_ =                                               \
         vcombine_u32(vmovn_u64(vcgeq_s64(abs_s_lo_, dq_lo_)),              \
                      vmovn_u64(vcgeq_s64(abs_s_hi_, dq_hi_)));             \
-    const int32x4_t sum_ = vaddq_s32(abs_coeff_, round_);                  \
-    min_sum_acc = vminq_s32(min_sum_acc, sum_);                            \
-    const int64x2_t q_lo_ = vshrq_n_s64(                                   \
-        vmull_s32(vget_low_s32(sum_), vget_low_s32(quant_)),               \
-        16 - (LOG_SCALE) + QUANT_FP_BITS);                                 \
-    const int64x2_t q_hi_ = vshrq_n_s64(                                   \
-        vmull_s32(vget_high_s32(sum_), vget_high_s32(quant_)),             \
-        16 - (LOG_SCALE) + QUANT_FP_BITS);                                 \
-    int32x4_t abs_q_ = vcombine_s32(vmovn_s64(q_lo_), vmovn_s64(q_hi_));   \
-    abs_q_ = vreinterpretq_s32_u32(                                        \
-        vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                  \
-    const int64x2_t dp_lo_ =                                               \
-        vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_));           \
-    const int64x2_t dp_hi_ =                                               \
-        vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_));         \
-    const int64x2_t dq2_lo_ =                                              \
-        vshrq_n_s64(vaddq_s64(dp_lo_, dq_round_), QUANT_TABLE_BITS);       \
-    const int64x2_t dq2_hi_ =                                              \
-        vshrq_n_s64(vaddq_s64(dp_hi_, dq_round_), QUANT_TABLE_BITS);       \
-    int32x4_t dq_ = vcombine_s32(vmovn_s64(dq2_lo_), vmovn_s64(dq2_hi_));  \
-    if ((LOG_SCALE) > 0)                                                   \
-      dq_ = vshlq_s32(dq_, vdupq_n_s32(-(LOG_SCALE)));                     \
-    const int32x4_t q_out_ = vsubq_s32(veorq_s32(abs_q_, sign_), sign_);   \
-    const int32x4_t dq_out_ = vsubq_s32(veorq_s32(dq_, sign_), sign_);     \
-    vst1q_s32(qcoeff_ptr + idx_, q_out_);                                  \
-    vst1q_s32(dqcoeff_ptr + idx_, dq_out_);                                \
-    const int16x4_t iscan16_ = vld1_s16(iscan + idx_);                     \
-    const int32x4_t iscan32_ = vmovl_s16(iscan16_);                        \
-    const uint32x4_t abs_q_u_ = vreinterpretq_u32_s32(abs_q_);             \
-    const uint32x4_t nz_ = vtstq_u32(abs_q_u_, abs_q_u_);                  \
-    const int32x4_t nz_eob_ = vandq_s32(                                   \
-        vaddq_s32(iscan32_, one_), vreinterpretq_s32_u32(nz_));            \
-    eob_acc = vmaxq_s32(eob_acc, nz_eob_);                                 \
+    if (vmaxvq_u32(keep_) == 0) {                                          \
+      vst1q_s32(qcoeff_ptr + idx_, zero_);                                 \
+      vst1q_s32(dqcoeff_ptr + idx_, zero_);                                \
+    } else {                                                               \
+      const int32x4_t sum_ = vaddq_s32(abs_coeff_, round_);                \
+      min_sum_acc = vminq_s32(min_sum_acc, sum_);                          \
+      const int64x2_t q_lo_ = vshrq_n_s64(                                 \
+          vmull_s32(vget_low_s32(sum_), vget_low_s32(quant_)),             \
+          16 - (LOG_SCALE) + QUANT_FP_BITS);                               \
+      const int64x2_t q_hi_ = vshrq_n_s64(                                 \
+          vmull_s32(vget_high_s32(sum_), vget_high_s32(quant_)),           \
+          16 - (LOG_SCALE) + QUANT_FP_BITS);                               \
+      int32x4_t abs_q_ = vcombine_s32(vmovn_s64(q_lo_), vmovn_s64(q_hi_)); \
+      abs_q_ = vreinterpretq_s32_u32(                                      \
+          vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                \
+      const int64x2_t dp_lo_ =                                             \
+          vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_));         \
+      const int64x2_t dp_hi_ =                                             \
+          vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_));       \
+      const int64x2_t dq2_lo_ =                                            \
+          vshrq_n_s64(vaddq_s64(dp_lo_, dq_round_), QUANT_TABLE_BITS);     \
+      const int64x2_t dq2_hi_ =                                            \
+          vshrq_n_s64(vaddq_s64(dp_hi_, dq_round_), QUANT_TABLE_BITS);     \
+      int32x4_t dq_ = vcombine_s32(vmovn_s64(dq2_lo_), vmovn_s64(dq2_hi_));\
+      if ((LOG_SCALE) > 0)                                                 \
+        dq_ = vshlq_s32(dq_, vdupq_n_s32(-(LOG_SCALE)));                   \
+      const int32x4_t q_out_ = vsubq_s32(veorq_s32(abs_q_, sign_), sign_); \
+      const int32x4_t dq_out_ = vsubq_s32(veorq_s32(dq_, sign_), sign_);   \
+      vst1q_s32(qcoeff_ptr + idx_, q_out_);                                \
+      vst1q_s32(dqcoeff_ptr + idx_, dq_out_);                              \
+      const int16x4_t iscan16_ = vld1_s16(iscan + idx_);                   \
+      const int32x4_t iscan32_ = vmovl_s16(iscan16_);                      \
+      const uint32x4_t abs_q_u_ = vreinterpretq_u32_s32(abs_q_);           \
+      const uint32x4_t nz_ = vtstq_u32(abs_q_u_, abs_q_u_);                \
+      const int32x4_t nz_eob_ = vandq_s32(                                 \
+          vaddq_s32(iscan32_, one_), vreinterpretq_s32_u32(nz_));          \
+      eob_acc = vmaxq_s32(eob_acc, nz_eob_);                               \
+    }                                                                      \
   } while (0)
 
 void av2_highbd_quantize_fp_neon(
@@ -120,6 +125,7 @@ void av2_highbd_quantize_fp_neon(
     int32x4_t min_sum_acc = vdupq_n_s32(INT32_MAX);                         \
     const int64x2_t dq_round_ = vdupq_n_s64(1 << (QUANT_TABLE_BITS - 1));   \
     const int32x4_t one_ = vdupq_n_s32(1);                                  \
+    const int32x4_t zero_ = vdupq_n_s32(0);                                 \
     int32x4_t eob_acc = vdupq_n_s32(0);                                     \
     /* Peel the mixed DC/AC group, then run a homogeneous AC loop with      \
        broadcast parameter vectors. */                                      \

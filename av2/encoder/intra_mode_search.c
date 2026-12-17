@@ -78,20 +78,6 @@ static AVM_INLINE int get_intra_dip_mode(int transpose, int ml_mode) {
 }
 
 #if CONFIG_DIP_EXT_PRUNING
-// Check if the mode is found in the modelrd list
-static uint8_t skip_this_dip_mode(
-    DIPModeRDInfo intra_model_rds[TOP_DIP_INTRA_MODEL_COUNT], int this_mode) {
-  uint8_t mode_found = 0;
-  for (int i = 0; i < TOP_DIP_INTRA_MODEL_COUNT; i++) {
-    if (this_mode == intra_model_rds[i].intra_dip_mode &&
-        intra_model_rds[i].modelrd != INT64_MAX) {
-      mode_found = 1;
-      break;
-    }
-  }
-  return !mode_found;
-}
-
 /*! \brief Determine whether to keep DIP mode search based on pruning model.
  * \param[in/out] td                    ThreadData structure with pruning
  *                                      model.
@@ -283,6 +269,17 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
     mbmi->use_intra_dip = 0;
     return false;
   }
+
+  // Encode the retained DIP mode IDs (both orientations) as a bitset so each
+  // exact trial is an O(1) membership test instead of a shortlist scan.
+  uint64_t dip_mode_bits = 0;
+  for (int i = 0; i < TOP_DIP_INTRA_MODEL_COUNT; ++i) {
+    if (intra_model_rds[i].modelrd != INT64_MAX) {
+      const int mode = intra_model_rds[i].intra_dip_mode;
+      assert(mode >= 0 && mode < 64);
+      dip_mode_bits |= (uint64_t)1 << mode;
+    }
+  }
 #else
   (void)td;
 #endif  // CONFIG_DIP_EXT_PRUNING
@@ -292,7 +289,7 @@ static bool rd_pick_intra_dip_sby(const AV2_COMP *const cpi, ThreadData *td,
       int mode = get_intra_dip_mode(transpose, ml_mode);
       mbmi->intra_dip_mode = mode;
 #if CONFIG_DIP_EXT_PRUNING
-      if (skip_this_dip_mode(intra_model_rds, mbmi->intra_dip_mode)) continue;
+      if (!(dip_mode_bits & ((uint64_t)1 << mode))) continue;
 #else
       if (model_intra_yrd_and_prune(cpi, x, bsize, mode_cost, best_model_rd)) {
         continue;

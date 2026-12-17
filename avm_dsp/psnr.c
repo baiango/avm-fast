@@ -33,37 +33,6 @@ double avm_sse_to_psnr(double samples, double peak, double sse) {
   return psnr;
 }
 
-static void encoder_highbd_variance64(const uint16_t *a, int a_stride,
-                                      const uint16_t *b, int b_stride, int w,
-                                      int h, uint64_t *sse, int64_t *sum) {
-  int64_t tsum = 0;
-  uint64_t tsse = 0;
-  for (int i = 0; i < h; ++i) {
-    int32_t lsum = 0;
-    for (int j = 0; j < w; ++j) {
-      const int diff = a[j] - b[j];
-      lsum += diff;
-      tsse += (uint32_t)(diff * diff);
-    }
-    tsum += lsum;
-    a += a_stride;
-    b += b_stride;
-  }
-  *sum = tsum;
-  *sse = tsse;
-}
-
-static void encoder_highbd_8_variance(const uint16_t *a8, int a_stride,
-                                      const uint16_t *b8, int b_stride, int w,
-                                      int h, unsigned int *sse, int *sum) {
-  uint64_t sse_long = 0;
-  int64_t sum_long = 0;
-  encoder_highbd_variance64(a8, a_stride, b8, b_stride, w, h, &sse_long,
-                            &sum_long);
-  *sse = (unsigned int)sse_long;
-  *sum = (int)sum_long;
-}
-
 static int64_t highbd_get_sse_shift(const uint16_t *a, int a_stride,
                                     const uint16_t *b, int b_stride, int width,
                                     int height, unsigned int down_shift,
@@ -87,8 +56,8 @@ static int64_t highbd_get_sse_shift(const uint16_t *a, int a_stride,
   return total_sse;
 }
 
-// Sum squared differences over a rectangular region. The 16x16 blocks of
-// highbd_get_sse can be summed directly in 64 bits: for 12-bit input each tile
+// Sum squared differences over a rectangular region in 64 bits. The 16x16
+// blocks of highbd_get_sse can be summed directly: for 12-bit input each tile
 // contributes at most 256 * 4095^2 = 4292870400, which fits in uint32_t, so
 // this matches the sum of the original per-tile uint32_t results.
 static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
@@ -156,18 +125,16 @@ static int64_t highbd_get_sse(const uint16_t *a, int a_stride,
   int64_t total_sse = 0;
   const int dw = width % 16;
   const int dh = height % 16;
-  unsigned int sse = 0;
-  int sum = 0;
   if (dw > 0) {
-    encoder_highbd_8_variance(&a[width - dw], a_stride, &b[width - dw],
-                              b_stride, dw, height, &sse, &sum);
-    total_sse += sse;
+    // Keep the per-strip uint32 conversion of the old variance helper.
+    total_sse +=
+        (uint32_t)highbd_get_sse_batch(&a[width - dw], a_stride,
+                                       &b[width - dw], b_stride, dw, height);
   }
   if (dh > 0) {
-    encoder_highbd_8_variance(&a[(height - dh) * a_stride], a_stride,
-                              &b[(height - dh) * b_stride], b_stride,
-                              width - dw, dh, &sse, &sum);
-    total_sse += sse;
+    total_sse += (uint32_t)highbd_get_sse_batch(
+        &a[(height - dh) * a_stride], a_stride,
+        &b[(height - dh) * b_stride], b_stride, width - dw, dh);
   }
   const int w16 = width - dw;
   const int h16 = height - dh;

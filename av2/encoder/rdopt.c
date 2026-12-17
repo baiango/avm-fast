@@ -6422,6 +6422,9 @@ int rd_pick_ref_bv_sub_pel(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
     int intrabc_drl_idx;
     int_mv cur_ref_bv;
     int cur_cost = INT_MAX;
+    MV_DATA_TYPE cached_bv_as_int = 0;
+    int cached_dist = 0;
+    int has_cached_dist = 0;
 
     best_bv.as_int = 0;
     best_intrabc_drl_idx = 0;
@@ -6469,14 +6472,19 @@ int rd_pick_ref_bv_sub_pel(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
                                      &fullms_params.mv_limits,
                                      &cur_ref_bv.as_mv, mbmi->pb_mv_precision);
 
-      unsigned int not_used = 0;
       if (is_sub_pel_bv_valid(cur_ref_bv.as_mv, cm, xd, mi_row, mi_col, bsize,
                               &sub_pel_ms_params.mv_limits,
                               &fullms_params.mv_limits,
                               mbmi->pb_mv_precision)) {
-        cur_cost =
-            upsampled_pref_error(xd, cm, &cur_ref_bv.as_mv,
-                                 &sub_pel_ms_params.var_params, &not_used);
+        if (!has_cached_dist || cached_bv_as_int != cur_ref_bv.as_int) {
+          unsigned int not_used = 0;
+          cached_dist =
+              upsampled_pref_error(xd, cm, &cur_ref_bv.as_mv,
+                                   &sub_pel_ms_params.var_params, &not_used);
+          cached_bv_as_int = cur_ref_bv.as_int;
+          has_cached_dist = 1;
+        }
+        cur_cost = cached_dist;
 
         if (cur_cost != INT_MAX)
           cur_cost += av2_get_ref_bv_rate_cost(

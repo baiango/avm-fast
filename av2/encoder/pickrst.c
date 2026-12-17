@@ -164,6 +164,9 @@ typedef struct {
   // includes all previous RUs covering all entries in the drl list, but only
   // a subset needs to be considered for merging for a given drl candidate.
   Vector *unit_indices;
+  // Stack offsets of the entries recorded in unit_indices, in the same order.
+  // Used by accumulate_merge_stats() to avoid rescanning the whole stack.
+  Vector *unit_offsets;
   // whether frame filter is predicted from a reference picture
   uint8_t temporal_pred_flag;
   // reference picture index for frame level filter prediction
@@ -355,6 +358,7 @@ static AVM_INLINE void reset_rsc(RestSearchCtxt *rsc) {
   rsc->bits = 0;
   avm_vector_clear(rsc->unit_stack);
   avm_vector_clear(rsc->unit_indices);
+  avm_vector_clear(rsc->unit_offsets);
 }
 
 static AVM_INLINE void init_rsc(RestSearchCtxt *rsc, int plane) {
@@ -1799,11 +1803,13 @@ void populate_current_unit_indices(
     const RestSearchCtxt *rsc, const WienernsFilterParameters *nsfilter_params,
     const WienerNonsepInfo *token_wienerns_info, int begin_idx_cand,
     Vector *current_unit_stack, Vector *current_unit_indices,
-    int wiener_class_id) {
+    Vector *current_unit_offsets, int wiener_class_id) {
   const int last_idx =
       ((RstUnitSnapshot *)avm_vector_back(current_unit_stack))->rest_unit_idx;
   bool has_begun = false;
+  int stack_pos = -1;
   VECTOR_FOR_EACH(current_unit_stack, listed_unit) {
+    ++stack_pos;
     RstUnitSnapshot *old_unit = (RstUnitSnapshot *)(listed_unit.pointer);
     RestUnitSearchInfo *old_rusi = &rsc->rusi[old_unit->rest_unit_idx];
     if (old_unit->rest_unit_idx == begin_idx_cand) has_begun = true;
@@ -1816,6 +1822,7 @@ void populate_current_unit_indices(
       continue;
     int index = old_unit->rest_unit_idx;
     avm_vector_push_back(current_unit_indices, &index);
+    avm_vector_push_back(current_unit_offsets, &stack_pos);
   }
 }
 
@@ -1926,29 +1933,29 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
                               const WienerNonsepInfo *ref_wienerns_info_cand,
                               int begin_idx_cand, Vector *current_unit_stack,
                               Vector *current_unit_indices,
+                              Vector *current_unit_offsets,
                               double *solver_A_AVG, double *solver_b_AVG,
                               int dim_A, int dim_b, int offset_A, int offset_b,
                               int wiener_class_id) {
-  (void)current_unit_indices;
   const int last_idx =
       ((RstUnitSnapshot *)avm_vector_back(current_unit_stack))->rest_unit_idx;
   const MACROBLOCK *const x = rsc->x;
   const int bit_depth = rsc->cm->seq_params.bit_depth;
   double cost_nomerge_cand = 0;
-  bool has_begun = false;
   int num_units = 0;
-  VECTOR_FOR_EACH(current_unit_stack, listed_unit) {
-    RstUnitSnapshot *old_unit = (RstUnitSnapshot *)(listed_unit.pointer);
-    RestUnitSearchInfo *old_rusi = &rsc->rusi[old_unit->rest_unit_idx];
-    if (old_unit->rest_unit_idx == begin_idx_cand) has_begun = true;
-    if (!has_begun) continue;
-    if (old_unit->rest_unit_idx == last_idx) continue;
-    if (old_rusi->best_rtype[RESTORE_WIENER_NONSEP - 1] ==
-            RESTORE_WIENER_NONSEP &&
-        !check_wienerns_eq(&old_rusi->wienerns_info, ref_wienerns_info_cand,
-                           nsfilter_params->ncoeffs, wiener_class_id))
-      continue;
-
+  const int num_entries = (int)current_unit_indices->size;
+  // The list ends with the last unit on the stack, which is excluded from the
+  // merge statistics accumulation.
+  assert((int)current_unit_offsets->size == num_entries);
+  assert(num_entries > 0);
+  for (int n = 0; n + 1 < num_entries; ++n) {
+    const int stack_pos =
+        *(const int *)avm_vector_const_get(current_unit_offsets, n);
+    RstUnitSnapshot *old_unit = (RstUnitSnapshot *)avm_vector_const_get(
+        current_unit_stack, stack_pos);
+    assert(old_unit->rest_unit_idx ==
+           *(const int *)avm_vector_const_get(current_unit_indices, n));
+    assert(old_unit->rest_unit_idx != last_idx);
     cost_nomerge_cand +=
         RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, old_unit->current_bits >> 4,
                                        old_unit->current_sse, bit_depth);
@@ -1961,7 +1968,36 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
     }
     num_units++;
   }
-  assert(num_units + 1 == (int)current_unit_indices->size);
+#ifndef NDEBUG
+  // Verify that the stored index list is exactly what a full stack scan with
+  // the selection predicates would produce.
+  {
+    int expected = 0;
+    bool has_begun = false;
+    VECTOR_FOR_EACH(current_unit_stack, listed_unit) {
+      RstUnitSnapshot *old_unit = (RstUnitSnapshot *)(listed_unit.pointer);
+      RestUnitSearchInfo *old_rusi = &rsc->rusi[old_unit->rest_unit_idx];
+      if (old_unit->rest_unit_idx == begin_idx_cand) has_begun = true;
+      if (!has_begun) continue;
+      if (old_unit->rest_unit_idx == last_idx) continue;
+      if (old_rusi->best_rtype[RESTORE_WIENER_NONSEP - 1] ==
+              RESTORE_WIENER_NONSEP &&
+          !check_wienerns_eq(&old_rusi->wienerns_info,
+                             ref_wienerns_info_cand, nsfilter_params->ncoeffs,
+                             wiener_class_id))
+        continue;
+      assert(expected < num_entries);
+      assert(*(const int *)avm_vector_const_get(current_unit_indices,
+                                                expected) ==
+             old_unit->rest_unit_idx);
+      expected++;
+    }
+    assert(expected == num_units);
+    assert(*(const int *)avm_vector_const_get(current_unit_indices,
+                                              num_entries - 1) == last_idx);
+  }
+#endif
+  assert(num_units + 1 == num_entries);
   // Divide A and b by vector size + 1 to get average.
   for (int index = 0; index < dim_A; ++index) {
     solver_A_AVG[index] = DIVIDE_AND_ROUND(solver_A_AVG[index], num_units + 1);
@@ -2334,10 +2370,13 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
       // Populate current_unit_indices with the indices of RUs using this
       // filter.
       Vector *current_unit_indices = rsc->unit_indices;
+      Vector *current_unit_offsets = rsc->unit_offsets;
       avm_vector_clear(current_unit_indices);
+      avm_vector_clear(current_unit_offsets);
       populate_current_unit_indices(
           rsc, nsfilter_params, &token_wienerns_info_cand, begin_idx_cand,
-          current_unit_stack, current_unit_indices, c_id);
+          current_unit_stack, current_unit_indices, current_unit_offsets,
+          c_id);
 
       // Initialize stats.
       double cost_nomerge_cand = cost_nomerge_base;
@@ -2352,8 +2391,9 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
       // Get current cost and the average of A and b.
       cost_nomerge_cand += accumulate_merge_stats(
           rsc, nsfilter_params, &token_wienerns_info_cand, begin_idx_cand,
-          current_unit_stack, current_unit_indices, solver_A_AVG, solver_b_AVG,
-          coeffs_dim_A, coeffs_dim_b, offset_A, offset_b, c_id);
+          current_unit_stack, current_unit_indices, current_unit_offsets,
+          solver_A_AVG, solver_b_AVG, coeffs_dim_A, coeffs_dim_b, offset_A,
+          offset_b, c_id);
 
       // Generate new filter.
       RestorationUnitInfo rui_merge_cand = rui_merge_best;
@@ -2423,6 +2463,7 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
                                      &rui_merge_best);
       }
       avm_vector_clear(current_unit_indices);
+      avm_vector_clear(current_unit_offsets);
     }
     // Trial end
 
@@ -4192,6 +4233,10 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   CHECK_MEM_ERROR(cm, unit_indices, avm_memalign(16, sizeof(*unit_indices)));
   avm_vector_setup(unit_indices, /*capacity=*/1, /*element_size=*/sizeof(int));
 
+  Vector *unit_offsets;
+  CHECK_MEM_ERROR(cm, unit_offsets, avm_memalign(16, sizeof(*unit_offsets)));
+  avm_vector_setup(unit_offsets, /*capacity=*/1, /*element_size=*/sizeof(int));
+
   Vector *wienerns_stats;
   CHECK_MEM_ERROR(cm, wienerns_stats,
                   avm_memalign(16, sizeof(*wienerns_stats)));
@@ -4241,6 +4286,7 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->wienerns_tmpbuf = wienerns_tmpbuf;
   rsc->unit_stack = unit_stack;
   rsc->unit_indices = unit_indices;
+  rsc->unit_offsets = unit_offsets;
 
   rsc->lfmt_nthreads = 0;
   rsc->lfmt_workers = NULL;
@@ -4300,6 +4346,8 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
   avm_free(rsc->unit_stack);
   avm_vector_destroy(rsc->unit_indices);
   avm_free(rsc->unit_indices);
+  avm_vector_destroy(rsc->unit_offsets);
+  avm_free(rsc->unit_offsets);
   avm_free(rsc);
 }
 

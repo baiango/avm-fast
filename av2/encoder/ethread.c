@@ -1269,6 +1269,18 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
 }
 
+// The completion counters are followed by one wait-threshold slot per row and
+// then the next-row ticket.
+static AVM_INLINE int *tpl_row_waiter_need(
+    AV2TplRowMultiThreadSync *tpl_sync, int row) {
+  return &tpl_sync->num_finished_cols[tpl_sync->rows + row];
+}
+
+static AVM_INLINE int *tpl_next_row_ticket(
+    AV2TplRowMultiThreadSync *tpl_sync) {
+  return &tpl_sync->num_finished_cols[2 * tpl_sync->rows];
+}
+
 void av2_tpl_row_mt_sync_read_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
                                     int r, int c) {
   (void)tpl_mt_sync;
@@ -1289,19 +1301,28 @@ void av2_tpl_row_mt_sync_write_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
 void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                               int c) {
 #if CONFIG_MULTITHREAD
-  int nsync = tpl_row_mt_sync->sync_range;
+  const int nsync = tpl_row_mt_sync->sync_range;
 
   if (r) {
+    const int need = c + nsync;
     int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r - 1];
+    int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r - 1);
     // Progress is published with a release store before the writer signals,
     // so an acquire load can usually skip the mutex entirely.
-    if (c <= __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
-      return;
+    if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) return;
     pthread_mutex_t *const mutex = &tpl_row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
 
-    while (c > __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
+    for (;;) {
+      if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) break;
+      int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
+      if (need < cur_need)
+        __atomic_store_n(waiter_need, need, __ATOMIC_RELEASE);
+      // Close the race with a writer that published progress before this
+      // waiter was registered.
+      if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
       pthread_cond_wait(&tpl_row_mt_sync->cond_[r - 1], mutex);
+    }
     pthread_mutex_unlock(mutex);
   }
 #else
@@ -1314,9 +1335,9 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                                int c, int cols) {
 #if CONFIG_MULTITHREAD
-  int nsync = tpl_row_mt_sync->sync_range;
+  const int nsync = tpl_row_mt_sync->sync_range;
   int cur;
-  // Only signal when there are enough encoded blocks for next row to run.
+  // Only publish when there are enough encoded blocks for the next row.
   int sig = 1;
 
   if (c < cols - 1) {
@@ -1327,13 +1348,16 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   }
 
   if (sig) {
-    pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
-
-    __atomic_store_n(&tpl_row_mt_sync->num_finished_cols[r], cur,
-                     __ATOMIC_RELEASE);
-
-    pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
-    pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+    int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r];
+    int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r);
+    __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
+    const int need = __atomic_load_n(waiter_need, __ATOMIC_SEQ_CST);
+    if (need <= cur || c >= cols - 1) {
+      pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
+      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_RELEASE);
+      pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
+      pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+    }
   }
 #else
   (void)tpl_row_mt_sync;
@@ -1341,12 +1365,6 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   (void)c;
   (void)cols;
 #endif  // CONFIG_MULTITHREAD
-}
-
-// The slot after the per-row completion counters holds the next-row ticket.
-static AVM_INLINE int *tpl_next_row_ticket(
-    AV2TplRowMultiThreadSync *tpl_sync) {
-  return &tpl_sync->num_finished_cols[tpl_sync->rows];
 }
 
 // Each worker calls tpl_worker_hook() and computes the tpl data.
@@ -1424,7 +1442,7 @@ void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
 #endif  // CONFIG_MULTITHREAD
   CHECK_MEM_ERROR(cm, tpl_sync->num_finished_cols,
                   avm_malloc(sizeof(*tpl_sync->num_finished_cols) *
-                             (mb_rows + 1)));
+                             (2 * mb_rows + 1)));
 
   // Set up nsync.
   tpl_sync->sync_range = 1;
@@ -1495,6 +1513,9 @@ void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   // Initialize cur_mb_col to -1 for all MB rows.
   memset(tpl_sync->num_finished_cols, -1,
          sizeof(*tpl_sync->num_finished_cols) * mb_rows);
+  for (int row = 0; row < mb_rows; ++row)
+    __atomic_store_n(tpl_row_waiter_need(tpl_sync, row), INT_MAX,
+                     __ATOMIC_RELAXED);
   __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);
 
   prepare_tpl_workers(cpi, tpl_worker_hook, num_workers);

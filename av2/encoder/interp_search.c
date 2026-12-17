@@ -476,12 +476,16 @@ int64_t av2_interpolation_filter_search(
     return 0;
   }
 
-  int switchable_ctx = av2_get_pred_context_switchable_interp(xd);
+  const int zero_switchable_rate =
+      opfl_allowed_cur_pred_mode(cm, xd, mbmi) || mbmi->refinemv_flag ||
+      is_tip_ref_frame(mbmi->ref_frame[0]);
+  int switchable_ctx = 0;
   *switchable_rate =
-      (opfl_allowed_cur_pred_mode(cm, xd, mbmi) || mbmi->refinemv_flag ||
-       is_tip_ref_frame(mbmi->ref_frame[0]))
+      zero_switchable_rate
           ? 0
-          : get_switchable_rate(x, mbmi->interp_fltr, switchable_ctx);
+          : get_switchable_rate(
+                x, mbmi->interp_fltr,
+                switchable_ctx = av2_get_pred_context_switchable_interp(xd));
 
   // Do MC evaluation for default filter_type.
   // Luma MC

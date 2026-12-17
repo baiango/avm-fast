@@ -1292,10 +1292,15 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   int nsync = tpl_row_mt_sync->sync_range;
 
   if (r) {
+    int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r - 1];
+    // Progress is published with a release store before the writer signals,
+    // so an acquire load can usually skip the mutex entirely.
+    if (c <= __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
+      return;
     pthread_mutex_t *const mutex = &tpl_row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
 
-    while (c > tpl_row_mt_sync->num_finished_cols[r - 1] - nsync)
+    while (c > __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) - nsync)
       pthread_cond_wait(&tpl_row_mt_sync->cond_[r - 1], mutex);
     pthread_mutex_unlock(mutex);
   }
@@ -1324,7 +1329,8 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   if (sig) {
     pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
 
-    tpl_row_mt_sync->num_finished_cols[r] = cur;
+    __atomic_store_n(&tpl_row_mt_sync->num_finished_cols[r], cur,
+                     __ATOMIC_RELEASE);
 
     pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
     pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);

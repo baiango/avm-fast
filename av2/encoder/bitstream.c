@@ -5919,6 +5919,20 @@ uint32_t write_multi_frame_header_obu(const MultiFrameHeader *mfh_param,
   return size;
 }
 
+static AVM_INLINE void tile_encode_start(avm_writer *w, uint8_t *dst) {
+  w->buffer = dst;
+  w->pos = 0;
+  w->frame_symbol_count = 0;
+  avm_od_ec_enc_reset(&w->ec);
+}
+
+static AVM_INLINE void tile_encode_stop(avm_writer *w) {
+  uint32_t bytes = 0;
+  unsigned char *const data = avm_od_ec_enc_done(&w->ec, &bytes);
+  if (data != NULL) memcpy(w->buffer, data, bytes);
+  w->pos = bytes;
+}
+
 static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
     AV2_COMP *const cpi, uint8_t *const dst,
     struct avm_write_bit_buffer *saved_wb, int num_tgs, int start_tile_idx,
@@ -5927,6 +5941,7 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
   AV2_COMMON *const cm = &cpi->common;
   const CommonTileParams *const tiles = &cm->tiles;
   avm_writer mode_bc;
+  avm_od_ec_enc_init(&mode_bc.ec, 62025);
   int tile_row, tile_col;
   // Store the location and size of each tile's data in the bitstream:
   TileBufferEnc tile_buffers[MAX_TILE_ROWS][MAX_TILE_COLS];
@@ -5958,17 +5973,15 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
       if (tile_idx < end_tile_idx) total_size += 4;
 
       cpi->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
-      mode_bc.allow_update_cdf = 1;
-      mode_bc.allow_update_cdf =
-          mode_bc.allow_update_cdf && !cm->features.disable_cdf_update;
+      mode_bc.allow_update_cdf = !cm->features.disable_cdf_update;
       av2_reset_loop_restoration(&cpi->td.mb.e_mbd, 0, num_planes,
                                  num_filter_classes);
       tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
-      avm_start_encode(&mode_bc, dst + total_size);
+      tile_encode_start(&mode_bc, dst + total_size);
       if (!cm->bru.frame_inactive_flag &&
           !cm->bridge_frame_info.is_bridge_frame)
         write_modes(cpi, &tile_info, &mode_bc, tile_row, tile_col);
-      avm_stop_encode(&mode_bc);
+      tile_encode_stop(&mode_bc);
       if (!av2_encoder_decoder_model_accumulate_frame_symbols(
               &cm->features.frame_symbol_count, mode_bc.frame_symbol_count)) {
         cpi->dm_frame_symbol_count_overflow = true;
@@ -6021,6 +6034,7 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
     }
   }
 
+  avm_od_ec_enc_clear(&mode_bc.ec);
   return total_size;
 }
 

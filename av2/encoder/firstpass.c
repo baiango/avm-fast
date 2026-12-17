@@ -13,6 +13,9 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "config/avm_dsp_rtcd.h"
 #include "config/avm_scale_rtcd.h"
@@ -443,6 +446,96 @@ static int get_prediction_error_bitdepth(const int bitdepth,
   return highbd_get_prediction_error(block_size, src, ref, bitdepth);
 }
 
+// Computes the prediction errors of a source block against two reference
+// blocks in a single traversal of the source. Bit-depth scaling matches the
+// avm_highbd_*_mse routines.
+static void fused_prediction_errors(const int bitdepth,
+                                    const BLOCK_SIZE block_size,
+                                    const struct buf_2d *src,
+                                    const struct buf_2d *ref1,
+                                    const struct buf_2d *ref2, int *err1,
+                                    int *err2) {
+  int w, h;
+  switch (block_size) {
+    case BLOCK_8X8: w = 8; h = 8; break;
+    case BLOCK_16X8: w = 16; h = 8; break;
+    case BLOCK_8X16: w = 8; h = 16; break;
+    default: w = 16; h = 16; break;
+  }
+  const uint16_t *s = src->buf;
+  const uint16_t *r1 = ref1->buf;
+  const uint16_t *r2 = ref2->buf;
+  const int src_stride = src->stride;
+  const int ref1_stride = ref1->stride;
+  const int ref2_stride = ref2->stride;
+  uint64_t sse1;
+  uint64_t sse2;
+#if defined(__aarch64__)
+  int32x4_t q1_lo = vdupq_n_s32(0);
+  int32x4_t q1_hi = vdupq_n_s32(0);
+  int32x4_t q2_lo = vdupq_n_s32(0);
+  int32x4_t q2_hi = vdupq_n_s32(0);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; x += 8) {
+      const uint16x8_t sv = vld1q_u16(s + x);
+      const int16x8_t d1 =
+          vsubq_s16(vreinterpretq_s16_u16(sv),
+                    vreinterpretq_s16_u16(vld1q_u16(r1 + x)));
+      const int16x8_t d2 =
+          vsubq_s16(vreinterpretq_s16_u16(sv),
+                    vreinterpretq_s16_u16(vld1q_u16(r2 + x)));
+      q1_lo = vmlal_s16(q1_lo, vget_low_s16(d1), vget_low_s16(d1));
+      q1_hi = vmlal_high_s16(q1_hi, d1, d1);
+      q2_lo = vmlal_s16(q2_lo, vget_low_s16(d2), vget_low_s16(d2));
+      q2_hi = vmlal_high_s16(q2_hi, d2, d2);
+    }
+    s += src_stride;
+    r1 += ref1_stride;
+    r2 += ref2_stride;
+  }
+  uint64x2_t p1 =
+      vpaddlq_u32(vreinterpretq_u32_s32(vaddq_s32(q1_lo, q1_hi)));
+  sse1 = (uint64_t)vgetq_lane_u64(p1, 0) + vgetq_lane_u64(p1, 1);
+  uint64x2_t p2 =
+      vpaddlq_u32(vreinterpretq_u32_s32(vaddq_s32(q2_lo, q2_hi)));
+  sse2 = (uint64_t)vgetq_lane_u64(p2, 0) + vgetq_lane_u64(p2, 1);
+#else
+  sse1 = 0;
+  sse2 = 0;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int d1 = (int)s[x] - (int)r1[x];
+      const int d2 = (int)s[x] - (int)r2[x];
+      sse1 += (uint64_t)(d1 * d1);
+      sse2 += (uint64_t)(d2 * d2);
+    }
+    s += src_stride;
+    r1 += ref1_stride;
+    r2 += ref2_stride;
+  }
+#endif
+  switch (bitdepth) {
+    case AVM_BITS_8:
+      *err1 = (int)(uint32_t)sse1;
+      *err2 = (int)(uint32_t)sse2;
+      break;
+    case AVM_BITS_10:
+      *err1 = (int)(uint32_t)ROUND_POWER_OF_TWO(sse1, 4);
+      *err2 = (int)(uint32_t)ROUND_POWER_OF_TWO(sse2, 4);
+      break;
+    case AVM_BITS_12:
+      *err1 = (int)(uint32_t)ROUND_POWER_OF_TWO(sse1, 8);
+      *err2 = (int)(uint32_t)ROUND_POWER_OF_TWO(sse2, 8);
+      break;
+    default:
+      assert(0 && "seq_params->bit_depth should be AVM_BITS_8, "
+                  "AVM_BITS_10 or AVM_BITS_12");
+      *err1 = 0;
+      *err2 = 0;
+      break;
+  }
+}
+
 // Accumulates motion vector stats.
 // Modifies member variables of "stats".
 static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
@@ -547,9 +640,6 @@ static int firstpass_inter_prediction(
                         (fp_block_size_height >> MI_SIZE_LOG2),
                         cpi->oxcf.border_in_pixels);
 
-  int motion_error = get_prediction_error_bitdepth(
-      bitdepth, bsize, &x->plane[0].src, &xd->plane[0].pre[0]);
-
   // Compute the motion error of the 0,0 motion using the last source
   // frame as the reference. Skip the further motion search on
   // reconstructed frame if this error is small.
@@ -557,8 +647,11 @@ static int firstpass_inter_prediction(
   unscaled_last_source_buf_2d.buf =
       cpi->unscaled_last_source->y_buffer + src_yoffset;
   unscaled_last_source_buf_2d.stride = cpi->unscaled_last_source->y_stride;
-  const int raw_motion_error = get_prediction_error_bitdepth(
-      bitdepth, bsize, &x->plane[0].src, &unscaled_last_source_buf_2d);
+  int motion_error;
+  int raw_motion_error;
+  fused_prediction_errors(bitdepth, bsize, &x->plane[0].src,
+                          &xd->plane[0].pre[0], &unscaled_last_source_buf_2d,
+                          &motion_error, &raw_motion_error);
   raw_motion_err_list[raw_motion_err_counts] = raw_motion_error;
 
   // TODO(pengchong): Replace the hard-coded threshold

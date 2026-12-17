@@ -353,14 +353,16 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   // Number of pixels in a tpl block
   const int tpl_block_pels = tpl_data->tpl_bsize_1d * tpl_data->tpl_bsize_1d;
-  // Allocate temporary buffers used in motion estimation.
-  uint16_t *predictor = avm_memalign(32, tpl_block_pels * sizeof(uint16_t));
-  int16_t *src_diff = avm_memalign(32, tpl_block_pels * sizeof(int16_t));
-  tran_low_t *coeff = avm_memalign(32, tpl_block_pels * sizeof(tran_low_t));
-  tran_low_t *qcoeff = avm_memalign(32, tpl_block_pels * sizeof(tran_low_t));
-  tran_low_t *dqcoeff = avm_memalign(32, tpl_block_pels * sizeof(tran_low_t));
-  tran_low_t *best_coeff =
-      avm_memalign(32, tpl_block_pels * sizeof(tran_low_t));
+  // Reuse the worker-private scratch buffers used in mode estimation.
+  ThreadData *const td = (ThreadData *)x;
+  assert(&td->mb == x);
+  assert(tpl_block_pels <= 256 && bw * bh <= 256);
+  uint16_t *const predictor = td->tpl_predictor;
+  int16_t *const src_diff = td->tpl_src_diff;
+  tran_low_t *const coeff = td->tpl_coeff;
+  tran_low_t *const qcoeff = td->tpl_qcoeff;
+  tran_low_t *const dqcoeff = td->tpl_dqcoeff;
+  tran_low_t *const best_coeff = td->tpl_best_coeff;
   int64_t recon_error = 1, sse = 1;
 
   memset(tpl_stats, 0, sizeof(*tpl_stats));
@@ -614,13 +616,6 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     }
   }
 
-  // Free temporary buffers.
-  avm_free(predictor);
-  avm_free(src_diff);
-  avm_free(coeff);
-  avm_free(qcoeff);
-  avm_free(dqcoeff);
-  avm_free(best_coeff);
 }
 
 static int round_floor(int ref_pos, int bsize_pix) {

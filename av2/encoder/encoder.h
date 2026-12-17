@@ -1753,6 +1753,13 @@ typedef struct ThreadData {
   // Root node for pre-allocated partition context tree (PC_TREE) reused
   // across superblocks in real-time non-RD mode.
   struct PC_TREE *pc_root;
+  // Private scratch buffers for TPL mode estimation (max 16x16 TPL block).
+  DECLARE_ALIGNED(32, uint16_t, tpl_predictor[256]);
+  DECLARE_ALIGNED(32, int16_t, tpl_src_diff[256]);
+  DECLARE_ALIGNED(32, tran_low_t, tpl_coeff[256]);
+  DECLARE_ALIGNED(32, tran_low_t, tpl_qcoeff[256]);
+  DECLARE_ALIGNED(32, tran_low_t, tpl_dqcoeff[256]);
+  DECLARE_ALIGNED(32, tran_low_t, tpl_best_coeff[256]);
 } ThreadData;
 
 struct EncWorkerData;

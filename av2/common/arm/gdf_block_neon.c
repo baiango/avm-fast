@@ -14,6 +14,67 @@
 
 #include "config/av2_rtcd.h"
 #include "av2/common/gdf_block.h"
+#include "avm_dsp/avm_dsp_common.h"
+#include "avm_ports/mem.h"
+
+// Apply the final GDF scaling/compensation to a block. The C reference stores
+// the scaled error in int16 before taking its magnitude, so keep that narrow
+// wrapping product and only widen afterwards.
+void gdf_compensation_unit_neon(uint16_t *rec_pnt, const int rec_stride,
+                                int16_t *err_pnt, const int err_stride,
+                                const int err_shift, const int scale,
+                                const int pxl_max, const int blk_height,
+                                const int blk_width) {
+  const int err_shift_half = err_shift > 0 ? 1 << (err_shift - 1) : 0;
+  const int16x8_t v_scale = vdupq_n_s16((int16_t)scale);
+  const int32x4_t v_half = vdupq_n_s32(err_shift_half);
+  const int32x4_t v_zero = vdupq_n_s32(0);
+  const int32x4_t v_pxl_max = vdupq_n_s32(pxl_max);
+  const int32x4_t v_shift = vdupq_n_s32(-err_shift);
+
+  for (int i = 0; i < blk_height; i++) {
+    int j = 0;
+    for (; j + 8 <= blk_width; j += 8) {
+      const int16x8_t v_err = vld1q_s16(err_pnt + j);
+      const int16x8_t v_prod = vmulq_s16(v_err, v_scale);
+      const int32x4_t p_lo = vmovl_s16(vget_low_s16(v_prod));
+      const int32x4_t p_hi = vmovl_s16(vget_high_s16(v_prod));
+      const int32x4_t mag_lo =
+          vshlq_s32(vaddq_s32(vabsq_s32(p_lo), v_half), v_shift);
+      const int32x4_t mag_hi =
+          vshlq_s32(vaddq_s32(vabsq_s32(p_hi), v_half), v_shift);
+      const uint32x4_t neg_lo = vcltzq_s32(p_lo);
+      const uint32x4_t neg_hi = vcltzq_s32(p_hi);
+      const int32x4_t adj_lo = vbslq_s32(neg_lo, vnegq_s32(mag_lo), mag_lo);
+      const int32x4_t adj_hi = vbslq_s32(neg_hi, vnegq_s32(mag_hi), mag_hi);
+
+      const uint16x8_t v_rec = vld1q_u16(rec_pnt + j);
+      const int32x4_t rec_lo = vaddq_s32(adj_lo, vreinterpretq_s32_u32(
+                                                    vmovl_u16(vget_low_u16(v_rec))));
+      const int32x4_t rec_hi = vaddq_s32(adj_hi, vreinterpretq_s32_u32(
+                                                    vmovl_u16(vget_high_u16(v_rec))));
+      const int32x4_t clip_lo =
+          vminq_s32(vmaxq_s32(rec_lo, v_zero), v_pxl_max);
+      const int32x4_t clip_hi =
+          vminq_s32(vmaxq_s32(rec_hi, v_zero), v_pxl_max);
+      const uint16x8_t out =
+          vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(clip_lo)),
+                       vmovn_u32(vreinterpretq_u32_s32(clip_hi)));
+      vst1q_u16(rec_pnt + j, out);
+    }
+    for (; j < blk_width; j++) {
+      int16_t res_pxl = (int16_t)(scale * err_pnt[j]);
+      if (res_pxl > 0) {
+        res_pxl = (int16_t)((res_pxl + err_shift_half) >> err_shift);
+      } else {
+        res_pxl = (int16_t)(-(((-res_pxl) + err_shift_half) >> err_shift));
+      }
+      rec_pnt[j] = (uint16_t)clamp(res_pxl + rec_pnt[j], 0, pxl_max);
+    }
+    rec_pnt += rec_stride;
+    err_pnt += err_stride;
+  }
+}
 
 // Scalar version of the C normalisation macro, kept in sync with
 // gdf_inference_unit_c().

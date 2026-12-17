@@ -371,7 +371,7 @@ if ($opts{config} !~ /libs-x86-win32-vs.*/) {
   add_proto qw/void gdf_inference_unit/, "const int i_min, const int i_max, const int j_min, const int j_max, const int qp_idx, const uint16_t* rec_pnt, const int rec_stride, uint16_t *const *gdf_lap_pnt, const int gdf_lap_stride, const uint32_t *gdf_cls_pnt, const int gdf_cls_stride, int16_t* err_pnt, const int err_stride, const int pxl_shift, const int ref_dst_idx";
   specialize qw/gdf_inference_unit avx2 neon/;
   add_proto qw/void gdf_compensation_unit/, "uint16_t* rec_pnt, const int rec_stride, int16_t* err_pnt, const int err_stride, const int err_shift, const int scale, const int pxl_max, const int blk_height, const int blk_width";
-  specialize qw/gdf_compensation_unit avx2/;
+  specialize qw/gdf_compensation_unit avx2 neon/;
 
 add_proto qw/void refinemv_highbd_pad_mc_border/, "const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int x0, int y0, int b_w, int b_h, const ReferenceArea *ref_area";
 specialize qw/refinemv_highbd_pad_mc_border avx2/;

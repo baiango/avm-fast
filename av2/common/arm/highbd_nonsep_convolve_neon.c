@@ -41,13 +41,21 @@ static INLINE void store_clipped_u16(uint16_t *dst, int32x4_t lo, int32x4_t hi,
   vst1q_u16(dst, vreinterpretq_u16_s16(res));
 }
 
+static INLINE void store_clipped_u16_4(uint16_t *dst, int32x4_t v,
+                                       int bit_depth) {
+  const int32x4_t zero = vdupq_n_s32(0);
+  const int32x4_t max_val = vdupq_n_s32((1 << bit_depth) - 1);
+  v = vminq_s32(vmaxq_s32(v, zero), max_val);
+  vst1_u16(dst, vreinterpret_u16_s16(vqmovn_s32(v)));
+}
+
 void av2_convolve_symmetric_highbd_neon(
     const uint16_t *dgd, int stride, const NonsepFilterConfig *filter_config,
     const int16_t *filter, uint16_t *dst, int dst_stride, int bit_depth,
     int block_row_begin, int block_row_end, int block_col_begin,
     int block_col_end) {
   assert(!filter_config->subtract_center);
-  const int num_sym_taps = filter_config->num_pixels / 2;
+  int num_sym_taps = filter_config->num_pixels / 2;
   int32_t singleton_tap = 1 << filter_config->prec_bits;
   if (filter_config->num_pixels % 2) {
     const int singleton_tap_index =
@@ -58,12 +66,18 @@ void av2_convolve_symmetric_highbd_neon(
   assert(num_sym_taps <= 24);
   int pixel_offset_diffs[24];
   int16_t tap_vals[24];
+  int num_taps = 0;
   for (int k = 0; k < num_sym_taps; ++k) {
+    const int16_t tap =
+        filter[filter_config->config[2 * k][NONSEP_BUF_POS]];
+    if (tap == 0) continue;
     const int r = filter_config->config[2 * k][NONSEP_ROW_ID];
     const int c = filter_config->config[2 * k][NONSEP_COL_ID];
-    pixel_offset_diffs[k] = r * stride + c;
-    tap_vals[k] = filter[filter_config->config[2 * k][NONSEP_BUF_POS]];
+    pixel_offset_diffs[num_taps] = r * stride + c;
+    tap_vals[num_taps] = tap;
+    ++num_taps;
   }
+  num_sym_taps = num_taps;
 
   const int32x4_t singleton = vdupq_n_s32(singleton_tap);
 
@@ -146,6 +160,38 @@ void av2_convolve_symmetric_highbd_neon(
       sum_lo = round_power_of_two_signed_s32(sum_lo, prec);
       sum_hi = round_power_of_two_signed_s32(sum_hi, prec);
       store_clipped_u16(d + c, sum_lo, sum_hi, bit_depth);
+    }
+    for (; c + 4 <= block_col_end; c += 4) {
+      const uint16_t *base = src + c;
+      const int16x4_t center = vreinterpret_s16_u16(vld1_u16(base));
+      int32x4_t sum0 = vmulq_s32(vmovl_s16(center), singleton);
+      int32x4_t sum1 = vdupq_n_s32(0);
+
+      int k = 0;
+      for (; k + 1 < num_sym_taps; k += 2) {
+        const int diff0 = pixel_offset_diffs[k];
+        const int16x4_t a0 = vreinterpret_s16_u16(vld1_u16(base - diff0));
+        const int16x4_t b0 = vreinterpret_s16_u16(vld1_u16(base + diff0));
+        const int16x4_t cb0 = vadd_s16(a0, b0);
+        sum0 = vmlal_n_s16(sum0, cb0, tap_vals[k]);
+
+        const int diff1 = pixel_offset_diffs[k + 1];
+        const int16x4_t a1 = vreinterpret_s16_u16(vld1_u16(base - diff1));
+        const int16x4_t b1 = vreinterpret_s16_u16(vld1_u16(base + diff1));
+        const int16x4_t cb1 = vadd_s16(a1, b1);
+        sum1 = vmlal_n_s16(sum1, cb1, tap_vals[k + 1]);
+      }
+      if (k < num_sym_taps) {
+        const int diff = pixel_offset_diffs[k];
+        const int16x4_t a = vreinterpret_s16_u16(vld1_u16(base - diff));
+        const int16x4_t b = vreinterpret_s16_u16(vld1_u16(base + diff));
+        const int16x4_t cb = vadd_s16(a, b);
+        sum0 = vmlal_n_s16(sum0, cb, tap_vals[k]);
+      }
+      int32x4_t sum = vaddq_s32(sum0, sum1);
+      const int prec = filter_config->prec_bits;
+      sum = round_power_of_two_signed_s32(sum, prec);
+      store_clipped_u16_4(d + c, sum, bit_depth);
     }
 
     // Scalar tail, replicating av2_convolve_symmetric_highbd_c exactly.

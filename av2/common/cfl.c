@@ -1150,6 +1150,19 @@ void gauss_back_substitute(int32_t *x,
   }
 }
 
+typedef struct MhccpFactorCache {
+  int valid;
+  int num_eq;
+  int bd;
+  int32_t a[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS];
+  int32_t scale[MHCCP_NUM_PARAMS];
+  int32_t shift[MHCCP_NUM_PARAMS];
+  int32_t elim[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS];
+  int32_t upper[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS];
+} MhccpFactorCache;
+
+static _Thread_local MhccpFactorCache mhccp_factor_cache;
+
 void gauss_elimination_mhccp(int32_t A[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS],
                              int32_t C[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS + 1],
                              int32_t *y0, int32_t *x0, int numEq, int bd) {
@@ -1158,6 +1171,44 @@ void gauss_elimination_mhccp(int32_t A[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS],
   int reg = 2 << (bd - 8);
   const int decimBits = MHCCP_DECIM_BITS;
   const int decimRound = (1 << (decimBits - 1));
+  // The U and V fits use the same design matrix and regularization.  Cache
+  // the normalized upper triangle, division scales and elimination
+  // multipliers from the first fit and replay the exact per-step RHS
+  // operations for the second target.  12-bit fits stay on the original path.
+  const int cacheable = numEq == MHCCP_NUM_PARAMS && bd <= 10;
+  MhccpFactorCache *const cache = &mhccp_factor_cache;
+  if (cacheable && cache->valid && cache->num_eq == numEq &&
+      cache->bd == bd) {
+    int same = 1;
+    for (int i = 0; i < numEq && same; ++i) {
+      for (int j = 0; j < numEq; ++j) {
+        if (cache->a[i][j] != A[i][j]) {
+          same = 0;
+          break;
+        }
+      }
+    }
+    if (same) {
+      int32_t rhs[MHCCP_NUM_PARAMS];
+      for (int i = 0; i < numEq; ++i) rhs[i] = y0[i];
+      for (int i = 0; i < numEq; ++i) {
+        rhs[i] = mul_fixed32_adapt(rhs[i], cache->scale[i], cache->shift[i]);
+        for (int j = i + 1; j < numEq; ++j) {
+          const int32_t delta =
+              mul_fixed32_adapt(cache->elim[i][j], rhs[i], decimBits);
+          rhs[j] -= delta;
+        }
+      }
+      x0[numEq - 1] = rhs[numEq - 1];
+      for (int i = numEq - 2; i >= 0; --i) {
+        x0[i] = rhs[i];
+        for (int j = i + 1; j < numEq; ++j) {
+          x0[i] -= mul_fixed32_adapt(cache->upper[i][j], x0[j], decimBits);
+        }
+      }
+      return;
+    }
+  }
   // Create an [M][M+2] matrix system (could have been done already when
   // calculating auto/cross-correlations)
   for (int i = 0; i < numEq; i++) {
@@ -1175,6 +1226,10 @@ void gauss_elimination_mhccp(int32_t A[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS],
     int32_t round;
     int32_t scale, shift;
     get_division_scale_shift(diag, &scale, &round, &shift);
+    if (cacheable) {
+      cache->scale[i] = scale;
+      cache->shift[i] = shift;
+    }
 
     for (int j = i + 1; j < numEq + 1; j++) {
       int32_t tmp = mul_fixed32_adapt(src[j], scale, shift);
@@ -1184,6 +1239,7 @@ void gauss_elimination_mhccp(int32_t A[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS],
     for (int j = i + 1; j < numEq; j++) {
       int32_t *dst = C[j];
       int32_t scale_factor = dst[i];
+      if (cacheable) cache->elim[i][j] = scale_factor;
 
       // On row j all elements with k < i+1 are now zero (not zeroing those here
       // as backsubstitution does not need them)
@@ -1193,6 +1249,15 @@ void gauss_elimination_mhccp(int32_t A[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS],
         dst[k] -= delta;
       }
     }
+  }
+  if (cacheable) {
+    for (int i = 0; i < numEq; ++i) {
+      for (int j = 0; j < numEq; ++j) cache->a[i][j] = A[i][j];
+      for (int j = i + 1; j < numEq; ++j) cache->upper[i][j] = C[i][j];
+    }
+    cache->num_eq = numEq;
+    cache->bd = bd;
+    cache->valid = 1;
   }
 
   // Solve with backsubstitution

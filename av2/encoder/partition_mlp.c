@@ -87,6 +87,19 @@ static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = 0.0f;
   if (bw <= 2 || bh <= 2) return;
 
+  const uint16_t first = src[0];
+  int flat = 1;
+  for (int r = 0; r < bh && flat; r++) {
+    const uint16_t *row_flat = src + r * stride;
+    for (int c = 0; c < bw; c++) {
+      if (row_flat[c] != first) {
+        flat = 0;
+        break;
+      }
+    }
+  }
+  if (flat) return;
+
   int h0[256], h1[256], h2[256];
   int v0[256], v1[256], v2[256];
   int *hp = h0, *hc = h1, *hn = h2;

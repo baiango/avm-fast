@@ -471,8 +471,6 @@ static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
                          &td->mb.e_mbd);
 
   av2_cfl_init(&td->mb.e_mbd.cfl, &cm->seq_params);
-  av2_crc32c_calculator_init(
-      &td->mb.txfm_search_info.mb_rd_record.crc_calculator);
   av2_zero(td->mb.e_mbd.ref_mv_bank);
 
   av2_zero(td->mb.e_mbd.warp_param_bank);
@@ -774,6 +772,10 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
       CHECK_MEM_ERROR(
           cm, thread_data->td->tctx,
           (FRAME_CONTEXT *)avm_memalign(16, sizeof(*thread_data->td->tctx)));
+    // The CRC-32C tables are constant; av2_get_crc32c_value_c() keeps its
+    // running value in a local, so per-row initialization is unnecessary.
+    av2_crc32c_calculator_init(
+        &thread_data->td->mb.txfm_search_info.mb_rd_record.crc_calculator);
     winterface->sync(worker);
   }
 }

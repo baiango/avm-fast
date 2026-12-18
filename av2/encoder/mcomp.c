@@ -5240,18 +5240,6 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                        (av2_is_subpelmv_in_range(mv_limits, left_mv) &&
                         av2_is_subpelmv_in_range(mv_limits, right_mv)));
   const unsigned int center_cost = *besterr;
-  const int center_distortion = *distortion;
-  const int low_texture_leaf =
-      var_params->is_leaf_frame &&
-      center_distortion < var_params->w * var_params->h;
-  const int omit_left =
-      low_texture_leaf && (this_mv.col - hstep <= mv_limits->col_min);
-  const int omit_right =
-      low_texture_leaf && (this_mv.col + hstep >= mv_limits->col_max);
-  const int omit_top =
-      low_texture_leaf && (this_mv.row - hstep <= mv_limits->row_min);
-  const int omit_bottom =
-      low_texture_leaf && (this_mv.row + hstep >= mv_limits->row_max);
   if (fuse_lr) {
     unsigned int var_l, sse_l, var_r, sse_r;
     estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
@@ -5259,11 +5247,9 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
     const int thismse_l = (int)var_l;
     left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
     left += thismse_l;
-    if (omit_left) left = INT_MAX;
     const int thismse_r = (int)var_r;
     right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
     right += thismse_r;
-    if (omit_right) right = INT_MAX;
     if (interior) {
       unsigned int var_t, sse_t, var_u, sse_u;
       estimated_pref_error_halfpel_ud(&this_mv, var_params, xd->bd, &var_t,
@@ -5271,11 +5257,9 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
       const int thismse_t = (int)var_t;
       up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
       up += thismse_t;
-      if (omit_top) up = INT_MAX;
       const int thismse_u = (int)var_u;
       down = (unsigned int)mv_err_cost(bottom_mv, mv_cost_params);
       down += thismse_u;
-      if (omit_bottom) down = INT_MAX;
       const FastProbeResult probes[4] = {
         { left_mv, left, thismse_l, sse_l },
         { right_mv, right, thismse_r, sse_r },
@@ -5303,15 +5287,12 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
         *sse1 = sse_r;
         dummy |= 1;
       }
-      up = omit_top ? INT_MAX
-                    : check_better_fast(xd, cm, &top_mv, best_mv, mv_limits,
-                                        var_params, mv_cost_params, besterr,
-                                        sse1, distortion, &dummy, is_scaled);
-      down = omit_bottom
-                 ? INT_MAX
-                 : check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
-                                     var_params, mv_cost_params, besterr, sse1,
-                                     distortion, &dummy, is_scaled);
+      up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
+                             mv_cost_params, besterr, sse1, distortion, &dummy,
+                             is_scaled);
+      down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
+                               var_params, mv_cost_params, besterr, sse1,
+                               distortion, &dummy, is_scaled);
     }
   } else {
     const int xoff = get_subpel_part(this_mv.col);
@@ -5328,26 +5309,14 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
       // Every cardinal and diagonal probe lies inside the enclosing box.
       FastProbeResult probes[4];
       probes[0].mv = left_mv;
-      if (omit_left) {
-        probes[0].cost = INT_MAX;
-        probes[0].mse = 0;
-        probes[0].sse = 0;
-      } else {
-        probes[0].cost = eval_fast_probe_unchecked(
-            xd, cm, &left_mv, var_params, mv_cost_params, &probes[0].mse,
-            &probes[0].sse, is_scaled);
-      }
+      probes[0].cost = eval_fast_probe_unchecked(
+          xd, cm, &left_mv, var_params, mv_cost_params, &probes[0].mse,
+          &probes[0].sse, is_scaled);
       probes[1].mv = right_mv;
-      if (omit_right) {
-        probes[1].cost = INT_MAX;
-        probes[1].mse = 0;
-        probes[1].sse = 0;
-      } else {
-        probes[1].cost = eval_fast_probe_unchecked(
-            xd, cm, &right_mv, var_params, mv_cost_params, &probes[1].mse,
-            &probes[1].sse, is_scaled);
-      }
-      if (can_fuse_ud && !omit_top && !omit_bottom) {
+      probes[1].cost = eval_fast_probe_unchecked(
+          xd, cm, &right_mv, var_params, mv_cost_params, &probes[1].mse,
+          &probes[1].sse, is_scaled);
+      if (can_fuse_ud) {
         const MSBuffers *ms_buffers = &var_params->ms_buffers;
         const uint16_t *src = ms_buffers->src->buf;
         const uint16_t *ref_t = get_buf_from_mv(ms_buffers->ref, top_mv);
@@ -5369,25 +5338,13 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
         probes[3].cost += var_b;
       } else {
         probes[2].mv = top_mv;
-        if (omit_top) {
-          probes[2].cost = INT_MAX;
-          probes[2].mse = 0;
-          probes[2].sse = 0;
-        } else {
-          probes[2].cost = eval_fast_probe_unchecked(
-              xd, cm, &top_mv, var_params, mv_cost_params, &probes[2].mse,
-              &probes[2].sse, is_scaled);
-        }
+        probes[2].cost = eval_fast_probe_unchecked(
+            xd, cm, &top_mv, var_params, mv_cost_params, &probes[2].mse,
+            &probes[2].sse, is_scaled);
         probes[3].mv = bottom_mv;
-        if (omit_bottom) {
-          probes[3].cost = INT_MAX;
-          probes[3].mse = 0;
-          probes[3].sse = 0;
-        } else {
-          probes[3].cost = eval_fast_probe_unchecked(
-              xd, cm, &bottom_mv, var_params, mv_cost_params, &probes[3].mse,
-              &probes[3].sse, is_scaled);
-        }
+        probes[3].cost = eval_fast_probe_unchecked(
+            xd, cm, &bottom_mv, var_params, mv_cost_params, &probes[3].mse,
+            &probes[3].sse, is_scaled);
       }
       left = probes[0].cost;
       right = probes[1].cost;
@@ -5400,17 +5357,13 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                                       sse1, &dummy);
       }
     } else {
-      left = omit_left ? INT_MAX
-                       : check_better_fast(xd, cm, &left_mv, best_mv,
-                                           mv_limits, var_params, mv_cost_params,
-                                           besterr, sse1, distortion, &dummy,
-                                           is_scaled);
-      right = omit_right
-                  ? INT_MAX
-                  : check_better_fast(xd, cm, &right_mv, best_mv, mv_limits,
-                                      var_params, mv_cost_params, besterr,
-                                      sse1, distortion, &dummy, is_scaled);
-      if (can_fuse_ud && !omit_top && !omit_bottom) {
+      left = check_better_fast(xd, cm, &left_mv, best_mv, mv_limits,
+                               var_params, mv_cost_params, besterr, sse1,
+                               distortion, &dummy, is_scaled);
+      right = check_better_fast(xd, cm, &right_mv, best_mv, mv_limits,
+                                var_params, mv_cost_params, besterr, sse1,
+                                distortion, &dummy, is_scaled);
+      if (can_fuse_ud) {
         const MSBuffers *ms_buffers = &var_params->ms_buffers;
         const uint16_t *src = ms_buffers->src->buf;
         const uint16_t *ref_t = get_buf_from_mv(ms_buffers->ref, top_mv);
@@ -5439,15 +5392,12 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
           dummy |= 1;
         }
       } else {
-        up = omit_top ? INT_MAX
-                      : check_better_fast(xd, cm, &top_mv, best_mv, mv_limits,
-                                          var_params, mv_cost_params, besterr,
-                                          sse1, distortion, &dummy, is_scaled);
-        down = omit_bottom
-                   ? INT_MAX
-                   : check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
-                                       var_params, mv_cost_params, besterr,
-                                       sse1, distortion, &dummy, is_scaled);
+        up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits,
+                               var_params, mv_cost_params, besterr, sse1,
+                               distortion, &dummy, is_scaled);
+        down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
+                                 var_params, mv_cost_params, besterr, sse1,
+                                 distortion, &dummy, is_scaled);
       }
     }
   }

@@ -74,6 +74,9 @@ void od_ec_enc_patch_initial_bits(od_ec_enc *enc, unsigned val, int nbits)
 OD_WARN_UNUSED_RESULT unsigned char *avm_od_ec_enc_done(od_ec_enc *enc,
                                                         uint32_t *nbytes)
     OD_ARG_NONNULL(1) OD_ARG_NONNULL(2);
+OD_WARN_UNUSED_RESULT unsigned char *avm_od_ec_enc_done_to(
+    od_ec_enc *enc, unsigned char *dst, size_t dst_capacity, uint32_t *nbytes)
+    OD_ARG_NONNULL(1) OD_ARG_NONNULL(2) OD_ARG_NONNULL(4);
 
 OD_WARN_UNUSED_RESULT int avm_od_ec_enc_tell(const od_ec_enc *enc)
     OD_ARG_NONNULL(1);

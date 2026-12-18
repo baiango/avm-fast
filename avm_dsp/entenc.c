@@ -330,7 +330,9 @@ void od_ec_enc_patch_initial_bits(od_ec_enc *enc, unsigned val, int nbits) {
   bytes: Returns the size of the encoded data in the returned buffer.
   Return: A pointer to the start of the final buffer, or NULL if there was an
            encoding error.*/
-unsigned char *avm_od_ec_enc_done(od_ec_enc *enc, uint32_t *nbytes) {
+static unsigned char *od_ec_enc_done_impl(od_ec_enc *enc, unsigned char *dst,
+                                          size_t dst_capacity,
+                                          uint32_t *nbytes) {
   unsigned char *out;
   uint32_t storage;
   uint16_t *buf;
@@ -385,24 +387,29 @@ unsigned char *avm_od_ec_enc_done(od_ec_enc *enc, uint32_t *nbytes) {
       n >>= 8;
     } while (s > 0);
   }
-  /*Make sure there's enough room for the entropy-coded bits.*/
-  out = enc->buf;
-  storage = enc->storage;
-  c = OD_MAXI((s + 7) >> 3, 0);
-  if (offs + c > storage) {
-    storage = offs + c;
-    out = (unsigned char *)realloc(out, sizeof(*out) * storage);
-    if (out == NULL) {
-      enc->error = -1;
-      return NULL;
+  if (dst != NULL && offs <= dst_capacity) {
+    out = dst;
+    assert(offs <= dst_capacity);
+  } else {
+    /*Make sure there's enough room for the entropy-coded bits.*/
+    out = enc->buf;
+    storage = enc->storage;
+    c = OD_MAXI((s + 7) >> 3, 0);
+    if (offs + c > storage) {
+      storage = offs + c;
+      out = (unsigned char *)realloc(out, sizeof(*out) * storage);
+      if (out == NULL) {
+        enc->error = -1;
+        return NULL;
+      }
+      enc->buf = out;
+      enc->storage = storage;
     }
-    enc->buf = out;
-    enc->storage = storage;
+    out = out + storage - offs;
+    assert(offs <= storage);
   }
   *nbytes = offs;
   /*Perform carry propagation.*/
-  assert(offs <= storage);
-  out = out + storage - offs;
   c = 0;
   while (offs > 0) {
     offs--;
@@ -417,6 +424,15 @@ unsigned char *avm_od_ec_enc_done(od_ec_enc *enc, uint32_t *nbytes) {
     However, this function is O(N) where N is the amount of data coded so far,
      so calling it more than once for a given packet is a bad idea.*/
   return out;
+}
+
+unsigned char *avm_od_ec_enc_done(od_ec_enc *enc, uint32_t *nbytes) {
+  return od_ec_enc_done_impl(enc, NULL, 0, nbytes);
+}
+
+unsigned char *avm_od_ec_enc_done_to(od_ec_enc *enc, unsigned char *dst,
+                                     size_t dst_capacity, uint32_t *nbytes) {
+  return od_ec_enc_done_impl(enc, dst, dst_capacity, nbytes);
 }
 
 /*Returns the number of bits "used" by the encoded symbols so far.

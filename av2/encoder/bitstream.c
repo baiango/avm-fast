@@ -5926,18 +5926,24 @@ static AVM_INLINE void tile_encode_start(avm_writer *w, uint8_t *dst) {
   avm_od_ec_enc_reset(&w->ec);
 }
 
-static AVM_INLINE void tile_encode_stop(avm_writer *w) {
+static AVM_INLINE void tile_encode_stop(avm_writer *w, size_t dst_capacity) {
   uint32_t bytes = 0;
-  unsigned char *const data = avm_od_ec_enc_done(&w->ec, &bytes);
-  if (data != NULL) memcpy(w->buffer, data, bytes);
+  unsigned char *const data =
+      avm_od_ec_enc_done_to(&w->ec, w->buffer, dst_capacity, &bytes);
+  if (data != NULL && data != w->buffer) memcpy(w->buffer, data, bytes);
   w->pos = bytes;
+}
+
+static AVM_INLINE size_t tile_dst_capacity(const AV2_COMMON *const cm) {
+  return (size_t)cm->width * (size_t)cm->height * 12;
 }
 
 static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
     AV2_COMP *const cpi, uint8_t *const dst,
     struct avm_write_bit_buffer *saved_wb, int num_tgs, int start_tile_idx,
     int end_tile_idx, int *const largest_tile_id,
-    const int *const num_filter_classes, int num_planes) {
+    const int *const num_filter_classes, int num_planes,
+    size_t dst_capacity) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonTileParams *const tiles = &cm->tiles;
   avm_writer mode_bc;
@@ -5981,7 +5987,9 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
       if (!cm->bru.frame_inactive_flag &&
           !cm->bridge_frame_info.is_bridge_frame)
         write_modes(cpi, &tile_info, &mode_bc, tile_row, tile_col);
-      tile_encode_stop(&mode_bc);
+      tile_encode_stop(&mode_bc, dst_capacity > total_size
+                                      ? dst_capacity - total_size
+                                      : 0);
       if (!av2_encoder_decoder_model_accumulate_frame_symbols(
               &cm->features.frame_symbol_count, mode_bc.frame_symbol_count)) {
         cpi->dm_frame_symbol_count_overflow = true;
@@ -6042,7 +6050,8 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
                                         struct avm_write_bit_buffer *saved_wb,
                                         int num_tgs, int start_tile_idx,
                                         int end_tile_idx,
-                                        int *const largest_tile_id) {
+                                        int *const largest_tile_id,
+                                        size_t dst_capacity) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonTileParams *const tiles = &cm->tiles;
   avm_writer mode_bc;
@@ -6064,28 +6073,30 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
       end_tile_idx != 0) {
     return write_tilegroup_payload_multi(
         cpi, dst, saved_wb, num_tgs, start_tile_idx, end_tile_idx,
-        largest_tile_id, num_filter_classes, num_planes);
+        largest_tile_id, num_filter_classes, num_planes, dst_capacity);
   }
 
   TileInfo tile_info;
   av2_tile_set_row(&tile_info, cm, 0);
   av2_tile_set_col(&tile_info, cm, 0);
   TileDataEnc *const this_tile = &cpi->tile_data[0];
+  avm_od_ec_enc_init(&mode_bc.ec, 62025);
   cpi->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
   mode_bc.allow_update_cdf = !cm->features.disable_cdf_update;
   av2_reset_loop_restoration(&cpi->td.mb.e_mbd, 0, num_planes,
                              num_filter_classes);
   tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
-  avm_start_encode(&mode_bc, dst);
+  tile_encode_start(&mode_bc, dst);
   if (!cm->bru.frame_inactive_flag &&
       !cm->bridge_frame_info.is_bridge_frame)
     write_modes(cpi, &tile_info, &mode_bc, 0, 0);
-  avm_stop_encode(&mode_bc);
+  tile_encode_stop(&mode_bc, dst_capacity);
   if (!av2_encoder_decoder_model_accumulate_frame_symbols(
           &cm->features.frame_symbol_count, mode_bc.frame_symbol_count)) {
     cpi->dm_frame_symbol_count_overflow = true;
   }
   const unsigned int tile_size = mode_bc.pos;
+  avm_od_ec_enc_clear(&mode_bc.ec);
   assert(tile_size >= AV2_MIN_TILE_SIZE_BYTES);
   return tile_size;
 }
@@ -6175,7 +6186,7 @@ static uint32_t write_tilegroup_obu(
     AV2_COMP *const cpi, OBU_TYPE obu_type, uint8_t *const dst,
     struct avm_write_bit_buffer *saved_wb_first_tg, int num_tgs,
     int start_tile_idx, int end_tile_idx, int *first_tg_bitoffset,
-    int *largest_tile_id) {
+    int *largest_tile_id, size_t dst_capacity) {
   // int *const largest_tile_id,
   // int tile_idx){
   struct avm_write_bit_buffer saved_wb = { NULL, 0 };
@@ -6203,7 +6214,10 @@ static uint32_t write_tilegroup_obu(
   if (!skip_tilegroup_payload)
     curr_tg_data_size = write_tilegroup_payload(
         cpi, dst + curr_tg_header_size, saved_wb_first_tg, num_tgs,
-        start_tile_idx, end_tile_idx, largest_tile_id);
+        start_tile_idx, end_tile_idx, largest_tile_id,
+        dst_capacity > (size_t)curr_tg_header_size
+            ? dst_capacity - (size_t)curr_tg_header_size
+            : 0);
   return curr_tg_header_size + curr_tg_data_size;
 }
 
@@ -7280,10 +7294,15 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     end_tile_idx = start_tile_idx + num_tiles_per_tg - 1;
     if (tg_idx < extra_tiles) end_tile_idx++;
     const size_t reserved_length = obu_reserve_length(obu_type);
+    const size_t obu_offset = (size_t)(data - dst) + obu_header_size +
+                              reserved_length;
+    const size_t frame_capacity = tile_dst_capacity(cm);
+    const size_t remaining_capacity =
+        obu_offset < frame_capacity ? frame_capacity - obu_offset : 0;
     obu_payload_size = write_tilegroup_obu(
         cpi, obu_type, data + obu_header_size + reserved_length,
         &saved_wb_first_tg, max_tg_num, start_tile_idx, end_tile_idx,
-        &first_saved_wb_bit_offset, largest_tile_id);
+        &first_saved_wb_bit_offset, largest_tile_id, remaining_capacity);
 
     const size_t length_field_size = obu_finish_length(
         obu_type, data, obu_header_size, obu_payload_size,

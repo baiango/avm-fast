@@ -1433,6 +1433,35 @@ int get_ccso_context(const int sb_y, const int sb_x, const int ccso_nhfb,
   }
 }
 
+/* Exact binary token price for symbol 1 as a function of (cdf[0] >>
+ * EC_PROB_SHIFT), precomputed from av2_cost_tokens_from_cdf for a binary CDF
+ * with cdf[1] == 0. The adjusted probabilities for symbols 0 and 1 sum to
+ * CDF_PROB_TOP, so the price of symbol 0 is the mirror entry 255 - q. */
+static const uint16_t ccso_binary_symbol1_cost[256] = {
+  4608, 3796, 3419, 3171, 2985, 2837, 2713, 2608, 2515, 2433, 2359, 2292,
+  2230, 2173, 2121, 2071, 2025, 1982, 1941, 1902, 1865, 1830, 1796, 1764,
+  1733, 1704, 1675, 1648, 1622, 1596, 1571, 1548, 1525, 1502, 1480, 1459,
+  1439, 1419, 1399, 1380, 1362, 1344, 1326, 1309, 1292, 1276, 1260, 1244,
+  1229, 1214, 1199, 1185, 1170, 1156, 1143, 1129, 1116, 1103, 1090, 1078,
+  1066, 1053, 1042, 1030, 1018, 1007, 996, 985, 974, 963, 953, 942,
+  932, 922, 912, 902, 892, 883, 873, 864, 855, 845, 836, 828,
+  819, 810, 801, 793, 785, 776, 768, 760, 752, 744, 736, 728,
+  721, 713, 706, 698, 691, 683, 676, 669, 662, 655, 648, 641,
+  634, 627, 621, 614, 607, 601, 594, 588, 582, 575, 569, 563,
+  557, 550, 544, 538, 532, 527, 521, 515, 506, 501, 495, 489,
+  484, 478, 473, 467, 462, 456, 451, 446, 441, 435, 430, 425,
+  420, 415, 410, 405, 400, 395, 390, 385, 380, 375, 371, 366,
+  361, 356, 352, 347, 343, 338, 333, 329, 324, 320, 316, 311,
+  307, 302, 298, 294, 289, 285, 281, 277, 273, 268, 264, 260,
+  256, 252, 248, 244, 240, 236, 232, 228, 224, 220, 216, 212,
+  209, 205, 201, 197, 194, 190, 186, 182, 179, 175, 171, 168,
+  164, 161, 157, 153, 150, 146, 143, 139, 136, 132, 129, 125,
+  122, 119, 115, 112, 109, 105, 102, 99, 95, 92, 89, 86,
+  82, 79, 76, 73, 70, 66, 63, 60, 57, 54, 51, 48,
+  45, 42, 38, 35, 32, 29, 26, 23, 20, 18, 15, 12,
+  9, 6, 3, 3,
+};
+
 /* Derive block level on/off for CCSO */
 static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
                           uint64_t *cur_total_dist, int *cur_total_rate,
@@ -1451,8 +1480,9 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
   const CommonTileParams *const tiles = &cm->tiles;
   const int tile_cols = tiles->cols;
   const int tile_rows = tiles->rows;
-  const int blk_size_y = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
-  const int blk_size_x = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
+  const int step_log2 = ccso_blk_size - MI_SIZE_LOG2;
+  const int step_y = 1 << step_log2;
+  const int step_x = step_y;
   avm_cdf_prob ccso_cdf[CCSO_CONTEXT][CDF_SIZE(2)];
   bool cur_filter_enabled = false;
   int sb_idx = 0;
@@ -1472,16 +1502,18 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
       const int mi_col_start = tile_info.mi_col_start;
       const int mi_col_end = tile_info.mi_col_end;
 
-      for (int mi_row = mi_row_start; mi_row < mi_row_end; ++mi_row) {
-        for (int mi_col = mi_col_start; mi_col < mi_col_end; ++mi_col) {
-          if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x)) {
-            sb_idx = (mi_row / (blk_size_y + 1)) * ccso_nhfb +
-                     (mi_col / (blk_size_x + 1));
-          } else {
-            continue;
-          }
-          const int ccso_ctx = get_ccso_context((mi_row / (blk_size_y + 1)),
-                                                (mi_col / (blk_size_x + 1)),
+      const int mi_row_first =
+          ((mi_row_start + step_y - 1) / step_y) * step_y;
+      const int mi_col_first =
+          ((mi_col_start + step_x - 1) / step_x) * step_x;
+      for (int mi_row = mi_row_first; mi_row < mi_row_end;
+           mi_row += step_y) {
+        for (int mi_col = mi_col_first; mi_col < mi_col_end;
+             mi_col += step_x) {
+          sb_idx = (mi_row >> step_log2) * ccso_nhfb +
+                   (mi_col >> step_log2);
+          const int ccso_ctx = get_ccso_context((mi_row >> step_log2),
+                                                (mi_col >> step_log2),
                                                 ccso_nhfb, m_filter_control);
           uint64_t ssd;
           uint64_t best_ssd = UINT64_MAX;
@@ -1491,9 +1523,16 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
 
           uint8_t cur_best_filter_control = 0;
 
-          int cost_from_cdf[CCSO_CONTEXT][2];
-          av2_cost_tokens_from_cdf(cost_from_cdf[ccso_ctx], ccso_cdf[ccso_ctx],
-                                   2, NULL);
+          const unsigned p0 = ccso_cdf[ccso_ctx][0];
+          int cost_from_cdf[2];
+          if (LIKELY(ccso_cdf[ccso_ctx][1] == 0 && p0 < CDF_PROB_TOP)) {
+            const unsigned q = p0 >> EC_PROB_SHIFT;
+            cost_from_cdf[1] = ccso_binary_symbol1_cost[q];
+            cost_from_cdf[0] = ccso_binary_symbol1_cost[255 - q];
+          } else {
+            av2_cost_tokens_from_cdf(cost_from_cdf, ccso_cdf[ccso_ctx],
+                                     2, NULL);
+          }
           // check BRU skip in entire CCSO FU
           if (bru_is_fu_skipped_mbmi(cm, mi_col, mi_row, sb_unit_size_x,
                                      sb_unit_size_y)) {
@@ -1514,12 +1553,11 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
             ssd = ROUND_POWER_OF_TWO(ssd, (xd->bd - 8) * 2);
 
             const uint64_t rd_cost =
-                RDCOST(s->rdmult, cost_from_cdf[ccso_ctx][cur_filter_control],
-                       ssd * 16);
+                RDCOST(s->rdmult, cost_from_cdf[cur_filter_control], ssd * 16);
             if (rd_cost < best_cost) {
               best_cost = rd_cost;
 
-              best_rate = cost_from_cdf[ccso_ctx][cur_filter_control];
+              best_rate = cost_from_cdf[cur_filter_control];
 
               best_ssd = ssd;
               cur_best_filter_control = cur_filter_control;

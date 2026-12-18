@@ -29,11 +29,82 @@
 typedef struct {
   int npos;
   int need_luma;
+  int layout;
+  int dgd_stride;
+  int luma_stride;
   int nt[K2_MAX_POS];     // number of taps for a buffer position
   int nc[K2_MAX_POS];     // number of (0,0) centre taps for a position
   int off[K2_MAX_POS][2]; // r * stride + c for each tap
   int pl[K2_MAX_POS][2];  // 0: dgd plane, 1: luma plane
 } K2Taps;
+
+#define K2_LAYOUT_DYNAMIC 0
+#define K2_LAYOUT_LUMA 1
+#define K2_LAYOUT_CHROMA 2
+
+// Tap coordinates of the two dominant filter configurations: luma uses 16
+// symmetric dgd pairs, chroma uses 6 symmetric dgd pairs plus 12 single luma
+// offsets. Validated against the built table before the fixed-offset gathers
+// are selected; any other configuration keeps the dynamic gather.
+static const int8_t k2_luma_rc[16][2][2] = {
+  { { 1, 0 }, { -1, 0 } },  { { 0, 1 }, { 0, -1 } },
+  { { 2, 0 }, { -2, 0 } },  { { 0, 2 }, { 0, -2 } },
+  { { 1, 1 }, { -1, -1 } }, { { -1, 1 }, { 1, -1 } },
+  { { 2, 1 }, { -2, -1 } }, { { 2, -1 }, { -2, 1 } },
+  { { 1, 2 }, { -1, -2 } }, { { 1, -2 }, { -1, 2 } },
+  { { 3, 0 }, { -3, 0 } },  { { 0, 3 }, { 0, -3 } },
+  { { 4, 0 }, { -4, 0 } },  { { 0, 4 }, { 0, -4 } },
+  { { 3, 3 }, { -3, -3 } }, { { 3, -3 }, { -3, 3 } }
+};
+
+static const int8_t k2_chroma_rc[18][2][2] = {
+  { { 1, 0 }, { -1, 0 } },  { { 0, 1 }, { 0, -1 } },
+  { { 1, 1 }, { -1, -1 } }, { { -1, 1 }, { 1, -1 } },
+  { { 2, 0 }, { -2, 0 } },  { { 0, 2 }, { 0, -2 } },
+  { { 1, 0 }, { 0, 0 } },   { { -1, 0 }, { 0, 0 } },
+  { { 0, 1 }, { 0, 0 } },   { { 0, -1 }, { 0, 0 } },
+  { { 1, 1 }, { 0, 0 } },   { { -1, -1 }, { 0, 0 } },
+  { { -1, 1 }, { 0, 0 } },  { { 1, -1 }, { 0, 0 } },
+  { { 2, 0 }, { 0, 0 } },   { { -2, 0 }, { 0, 0 } },
+  { { 0, 2 }, { 0, 0 } },   { { 0, -2 }, { 0, 0 } }
+};
+
+static int k2_classify_layout(const K2Taps *t, int num_feat, int dgd_stride,
+                              int luma_stride) {
+  if (num_feat == 16 && t->npos == 16 && !t->need_luma) {
+    for (int pos = 0; pos < 16; ++pos) {
+      if (t->nt[pos] != 2 || t->nc[pos] != 0 || t->pl[pos][0] != 0 ||
+          t->pl[pos][1] != 0)
+        return K2_LAYOUT_DYNAMIC;
+      for (int q = 0; q < 2; ++q) {
+        if (t->off[pos][q] !=
+            k2_luma_rc[pos][q][0] * dgd_stride + k2_luma_rc[pos][q][1])
+          return K2_LAYOUT_DYNAMIC;
+      }
+    }
+    return K2_LAYOUT_LUMA;
+  }
+  if (num_feat == 18 && t->npos == 18 && t->need_luma) {
+    for (int pos = 0; pos < 6; ++pos) {
+      if (t->nt[pos] != 2 || t->nc[pos] != 0 || t->pl[pos][0] != 0 ||
+          t->pl[pos][1] != 0)
+        return K2_LAYOUT_DYNAMIC;
+      for (int q = 0; q < 2; ++q) {
+        if (t->off[pos][q] !=
+            k2_chroma_rc[pos][q][0] * dgd_stride + k2_chroma_rc[pos][q][1])
+          return K2_LAYOUT_DYNAMIC;
+      }
+    }
+    for (int pos = 6; pos < 18; ++pos) {
+      if (t->nt[pos] != 1 || t->nc[pos] != 0 || t->pl[pos][0] != 1 ||
+          t->off[pos][0] !=
+              k2_chroma_rc[pos][0][0] * luma_stride + k2_chroma_rc[pos][0][1])
+        return K2_LAYOUT_DYNAMIC;
+    }
+    return K2_LAYOUT_CHROMA;
+  }
+  return K2_LAYOUT_DYNAMIC;
+}
 
 // Builds the per-position tap table from the filter configuration. Returns 0
 // when the configuration does not fit the table (or a position needs more than
@@ -74,6 +145,9 @@ static int k2_build_taps(const WienernsFilterParameters *nsfilter_params,
     if (t->nt[pos] + t->nc[pos] > 2) return 0;
     if (pos + 1 > t->npos) t->npos = pos + 1;
   }
+  t->dgd_stride = dgd_stride;
+  t->luma_stride = luma_stride;
+  t->layout = k2_classify_layout(t, num_feat, dgd_stride, luma_stride);
   return 1;
 }
 
@@ -273,9 +347,159 @@ static inline void k2_stats_pixel(const K2Taps *t, const uint16_t *dgd_row,
   *y_out = (int16_t)((int64_t)src[0] - dgd_row[0]);
 }
 
+static inline int16x4_t k2_load4(const uint16_t *p) {
+  return vreinterpret_s16_u16(vld1_u16(p));
+}
+
+static inline int16x8_t k2_load8(const uint16_t *p) {
+  return vreinterpretq_s16_u16(vld1q_u16(p));
+}
+
+static inline void k2_gather4_luma(const K2Taps *t, const uint16_t *dgd_row,
+                                   int16x4_t tv[K2_MAX_POS]) {
+  const int stride = t->dgd_stride;
+  const int16x4_t ctr = k2_load4(dgd_row);
+  const int16x4_t ctr2 = vadd_s16(ctr, ctr);
+#define K2_G4_LUMA(pos, r0, c0, r1, c1)                           \
+  tv[pos] = vsub_s16(                                             \
+      vadd_s16(k2_load4(dgd_row + (r0) * stride + (c0)),          \
+               k2_load4(dgd_row + (r1) * stride + (c1))),         \
+      ctr2)
+  K2_G4_LUMA(0, 1, 0, -1, 0);
+  K2_G4_LUMA(1, 0, 1, 0, -1);
+  K2_G4_LUMA(2, 2, 0, -2, 0);
+  K2_G4_LUMA(3, 0, 2, 0, -2);
+  K2_G4_LUMA(4, 1, 1, -1, -1);
+  K2_G4_LUMA(5, -1, 1, 1, -1);
+  K2_G4_LUMA(6, 2, 1, -2, -1);
+  K2_G4_LUMA(7, 2, -1, -2, 1);
+  K2_G4_LUMA(8, 1, 2, -1, -2);
+  K2_G4_LUMA(9, 1, -2, -1, 2);
+  K2_G4_LUMA(10, 3, 0, -3, 0);
+  K2_G4_LUMA(11, 0, 3, 0, -3);
+  K2_G4_LUMA(12, 4, 0, -4, 0);
+  K2_G4_LUMA(13, 0, 4, 0, -4);
+  K2_G4_LUMA(14, 3, 3, -3, -3);
+  K2_G4_LUMA(15, 3, -3, -3, 3);
+#undef K2_G4_LUMA
+}
+
+static inline void k2_gather4_chroma(const K2Taps *t, const uint16_t *dgd_row,
+                                     const uint16_t *luma_row,
+                                     int16x4_t tv[K2_MAX_POS]) {
+  const int dstride = t->dgd_stride;
+  const int lstride = t->luma_stride;
+  const int16x4_t dctr = k2_load4(dgd_row);
+  const int16x4_t lctr = k2_load4(luma_row);
+  const int16x4_t dctr2 = vadd_s16(dctr, dctr);
+#define K2_G4_CHROMA_PAIR(pos, r0, c0, r1, c1)                    \
+  tv[pos] = vsub_s16(                                             \
+      vadd_s16(k2_load4(dgd_row + (r0) * dstride + (c0)),         \
+               k2_load4(dgd_row + (r1) * dstride + (c1))),         \
+      dctr2)
+#define K2_G4_CHROMA_LUMA(pos, r, c)                              \
+  tv[pos] =                                                       \
+      vsub_s16(k2_load4(luma_row + (r) * lstride + (c)), lctr)
+  K2_G4_CHROMA_PAIR(0, 1, 0, -1, 0);
+  K2_G4_CHROMA_PAIR(1, 0, 1, 0, -1);
+  K2_G4_CHROMA_PAIR(2, 1, 1, -1, -1);
+  K2_G4_CHROMA_PAIR(3, -1, 1, 1, -1);
+  K2_G4_CHROMA_PAIR(4, 2, 0, -2, 0);
+  K2_G4_CHROMA_PAIR(5, 0, 2, 0, -2);
+  K2_G4_CHROMA_LUMA(6, 1, 0);
+  K2_G4_CHROMA_LUMA(7, -1, 0);
+  K2_G4_CHROMA_LUMA(8, 0, 1);
+  K2_G4_CHROMA_LUMA(9, 0, -1);
+  K2_G4_CHROMA_LUMA(10, 1, 1);
+  K2_G4_CHROMA_LUMA(11, -1, -1);
+  K2_G4_CHROMA_LUMA(12, -1, 1);
+  K2_G4_CHROMA_LUMA(13, 1, -1);
+  K2_G4_CHROMA_LUMA(14, 2, 0);
+  K2_G4_CHROMA_LUMA(15, -2, 0);
+  K2_G4_CHROMA_LUMA(16, 0, 2);
+  K2_G4_CHROMA_LUMA(17, 0, -2);
+#undef K2_G4_CHROMA_PAIR
+#undef K2_G4_CHROMA_LUMA
+}
+
+static inline void k2_gather8_luma(const K2Taps *t, const uint16_t *dgd_row,
+                                   int16x8_t tv[K2_MAX_POS]) {
+  const int stride = t->dgd_stride;
+  const int16x8_t ctr = k2_load8(dgd_row);
+  const int16x8_t ctr2 = vaddq_s16(ctr, ctr);
+#define K2_G8_LUMA(pos, r0, c0, r1, c1)                           \
+  tv[pos] = vsubq_s16(                                            \
+      vaddq_s16(k2_load8(dgd_row + (r0) * stride + (c0)),         \
+                k2_load8(dgd_row + (r1) * stride + (c1))),        \
+      ctr2)
+  K2_G8_LUMA(0, 1, 0, -1, 0);
+  K2_G8_LUMA(1, 0, 1, 0, -1);
+  K2_G8_LUMA(2, 2, 0, -2, 0);
+  K2_G8_LUMA(3, 0, 2, 0, -2);
+  K2_G8_LUMA(4, 1, 1, -1, -1);
+  K2_G8_LUMA(5, -1, 1, 1, -1);
+  K2_G8_LUMA(6, 2, 1, -2, -1);
+  K2_G8_LUMA(7, 2, -1, -2, 1);
+  K2_G8_LUMA(8, 1, 2, -1, -2);
+  K2_G8_LUMA(9, 1, -2, -1, 2);
+  K2_G8_LUMA(10, 3, 0, -3, 0);
+  K2_G8_LUMA(11, 0, 3, 0, -3);
+  K2_G8_LUMA(12, 4, 0, -4, 0);
+  K2_G8_LUMA(13, 0, 4, 0, -4);
+  K2_G8_LUMA(14, 3, 3, -3, -3);
+  K2_G8_LUMA(15, 3, -3, -3, 3);
+#undef K2_G8_LUMA
+}
+
+static inline void k2_gather8_chroma(const K2Taps *t, const uint16_t *dgd_row,
+                                     const uint16_t *luma_row,
+                                     int16x8_t tv[K2_MAX_POS]) {
+  const int dstride = t->dgd_stride;
+  const int lstride = t->luma_stride;
+  const int16x8_t dctr = k2_load8(dgd_row);
+  const int16x8_t lctr = k2_load8(luma_row);
+  const int16x8_t dctr2 = vaddq_s16(dctr, dctr);
+#define K2_G8_CHROMA_PAIR(pos, r0, c0, r1, c1)                    \
+  tv[pos] = vsubq_s16(                                            \
+      vaddq_s16(k2_load8(dgd_row + (r0) * dstride + (c0)),        \
+                k2_load8(dgd_row + (r1) * dstride + (c1))),       \
+      dctr2)
+#define K2_G8_CHROMA_LUMA(pos, r, c)                              \
+  tv[pos] =                                                       \
+      vsubq_s16(k2_load8(luma_row + (r) * lstride + (c)), lctr)
+  K2_G8_CHROMA_PAIR(0, 1, 0, -1, 0);
+  K2_G8_CHROMA_PAIR(1, 0, 1, 0, -1);
+  K2_G8_CHROMA_PAIR(2, 1, 1, -1, -1);
+  K2_G8_CHROMA_PAIR(3, -1, 1, 1, -1);
+  K2_G8_CHROMA_PAIR(4, 2, 0, -2, 0);
+  K2_G8_CHROMA_PAIR(5, 0, 2, 0, -2);
+  K2_G8_CHROMA_LUMA(6, 1, 0);
+  K2_G8_CHROMA_LUMA(7, -1, 0);
+  K2_G8_CHROMA_LUMA(8, 0, 1);
+  K2_G8_CHROMA_LUMA(9, 0, -1);
+  K2_G8_CHROMA_LUMA(10, 1, 1);
+  K2_G8_CHROMA_LUMA(11, -1, -1);
+  K2_G8_CHROMA_LUMA(12, -1, 1);
+  K2_G8_CHROMA_LUMA(13, 1, -1);
+  K2_G8_CHROMA_LUMA(14, 2, 0);
+  K2_G8_CHROMA_LUMA(15, -2, 0);
+  K2_G8_CHROMA_LUMA(16, 0, 2);
+  K2_G8_CHROMA_LUMA(17, 0, -2);
+#undef K2_G8_CHROMA_PAIR
+#undef K2_G8_CHROMA_LUMA
+}
+
 static inline void k2_gather4(const K2Taps *t, const uint16_t *dgd_row,
                               const uint16_t *luma_row, int num_feat,
                               int16x4_t tv[K2_MAX_POS]) {
+  if (t->layout == K2_LAYOUT_LUMA) {
+    k2_gather4_luma(t, dgd_row, tv);
+    return;
+  }
+  if (t->layout == K2_LAYOUT_CHROMA) {
+    k2_gather4_chroma(t, dgd_row, luma_row, tv);
+    return;
+  }
   const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row));
   int16x4_t luma_ctr;
   if (t->need_luma) luma_ctr = vreinterpret_s16_u16(vld1_u16(luma_row));
@@ -296,6 +520,14 @@ static inline void k2_gather4(const K2Taps *t, const uint16_t *dgd_row,
 static inline void k2_gather8(const K2Taps *t, const uint16_t *dgd_row,
                               const uint16_t *luma_row, int num_feat,
                               int16x8_t tv[K2_MAX_POS]) {
+  if (t->layout == K2_LAYOUT_LUMA) {
+    k2_gather8_luma(t, dgd_row, tv);
+    return;
+  }
+  if (t->layout == K2_LAYOUT_CHROMA) {
+    k2_gather8_chroma(t, dgd_row, luma_row, tv);
+    return;
+  }
   const int16x8_t dgd_ctr = vreinterpretq_s16_u16(vld1q_u16(dgd_row));
   int16x8_t luma_ctr;
   if (t->need_luma) luma_ctr = vreinterpretq_s16_u16(vld1q_u16(luma_row));

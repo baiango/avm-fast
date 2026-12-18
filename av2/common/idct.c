@@ -12,6 +12,10 @@
 
 #include <math.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "config/avm_dsp_rtcd.h"
 #include "config/av2_rtcd.h"
 
@@ -1050,7 +1054,6 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
   assert(stx_idx < STX_TYPES - 1);
   const int16_t *kernel = (size == 0) ? ist_4x4_kernel[mode][stx_idx][0]
                                       : ist_8x8_kernel[mode][stx_idx][0];
-  int *out = dst;
   const int shift = 7;
 
   int reduced_width, reduced_height;
@@ -1066,12 +1069,51 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
   // Traverse row-first so each input is broadcast across eight adjacent
   // output accumulators fed by contiguous weights. Every output keeps the
   // original ascending input accumulation order.
-  for (int j = 0; j < reduced_width; j += 8) {
+#if defined(__ARM_NEON)
+  const int clamp_bits = 8 + bd;
+  const int max_value = (1 << (clamp_bits - 1)) - 1;
+  const int min_value = -(1 << (clamp_bits - 1));
+  const int32x4_t vmax = vdupq_n_s32(max_value);
+  const int32x4_t vmin = vdupq_n_s32(min_value);
+  const int32x4_t vround = vdupq_n_s32(1 << (shift - 1));
+  const int32x4_t vshift = vdupq_n_s32(-shift);
+  const int32x4_t zero = vdupq_n_s32(0);
+  const int16_t *kernel_row = kernel;
+  tran_low_t *out_ptr = dst;
+  for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
+    int32x4_t lo = vdupq_n_s32(0);
+    int32x4_t hi = vdupq_n_s32(0);
+    const int16_t *k = kernel_row;
+    const tran_low_t *sptr = src;
+    for (int i = 0; i < reduced_height; i++) {
+      const int32_t s = *sptr++;
+      const int16x8_t kw = vld1q_s16(k);
+      const int32x4_t sv = vdupq_n_s32(s);
+      lo = vmlaq_s32(lo, sv, vmovl_s16(vget_low_s16(kw)));
+      hi = vmlaq_s32(hi, sv, vmovl_s16(vget_high_s16(kw)));
+      k += reduced_width;
+    }
+    int32x4_t rlo =
+        vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
+    int32x4_t rhi =
+        vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
+    rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
+    rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
+    rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
+    rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
+    vst1q_s32(out_ptr, rlo);
+    vst1q_s32(out_ptr + 4, rhi);
+  }
+#else
+  const int16_t *kernel_row = kernel;
+  tran_low_t *out_ptr = dst;
+  for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
     int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     int32_t a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+    const int16_t *k = kernel_row;
+    const tran_low_t *sptr = src;
     for (int i = 0; i < reduced_height; i++) {
-      const int32_t s = src[i];
-      const int16_t *k = kernel + i * reduced_width + j;
+      const int32_t s = *sptr++;
       a0 += s * k[0];
       a1 += s * k[1];
       a2 += s * k[2];
@@ -1080,16 +1122,18 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
       a5 += s * k[5];
       a6 += s * k[6];
       a7 += s * k[7];
+      k += reduced_width;
     }
-    out[j + 0] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a0, shift), 8 + bd);
-    out[j + 1] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a1, shift), 8 + bd);
-    out[j + 2] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a2, shift), 8 + bd);
-    out[j + 3] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a3, shift), 8 + bd);
-    out[j + 4] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a4, shift), 8 + bd);
-    out[j + 5] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a5, shift), 8 + bd);
-    out[j + 6] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a6, shift), 8 + bd);
-    out[j + 7] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a7, shift), 8 + bd);
+    out_ptr[0] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a0, shift), 8 + bd);
+    out_ptr[1] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a1, shift), 8 + bd);
+    out_ptr[2] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a2, shift), 8 + bd);
+    out_ptr[3] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a3, shift), 8 + bd);
+    out_ptr[4] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a4, shift), 8 + bd);
+    out_ptr[5] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a5, shift), 8 + bd);
+    out_ptr[6] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a6, shift), 8 + bd);
+    out_ptr[7] = clamp_value(ROUND_POWER_OF_TWO_SIGNED(a7, shift), 8 + bd);
   }
+#endif
 }
 
 void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {

@@ -1230,6 +1230,7 @@ void avm_highbd_lpf_horizontal_generic_neon(
     uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos,
     const uint16_t *q_thresh, const uint16_t *side_thresh, int bd,
     int is_lossless_neg, int is_lossless_pos) {
+  if (*q_thresh == 0 || *side_thresh == 0) return;
   const int filt_neg = (filt_width_neg >> 1) - 1;
   const int filter = filt_choice_highbd(s, pitch, filt_width_neg,
                                         filt_width_pos, *q_thresh,
@@ -1336,6 +1337,7 @@ void avm_highbd_lpf_vertical_generic_neon(
     uint16_t *s, int pitch, int filt_width_neg, int filt_width_pos,
     const uint16_t *q_thresh, const uint16_t *side_thresh, int bd,
     int is_lossless_neg, int is_lossless_pos) {
+  if (*q_thresh == 0 || *side_thresh == 0) return;
   const int filt_neg = (filt_width_neg >> 1) - 1;
   const int filter = filt_choice_highbd(
       s, 1, filt_width_neg, filt_width_pos, *q_thresh, *side_thresh,

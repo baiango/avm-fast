@@ -430,24 +430,16 @@ void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
     segment_map[seg_y * width + seg_x] += 1;
   }
 
+  const int emit_blocks = active_blocks != NULL && num_active_blocks != NULL;
+  int count = 0;
   for (int i = 0; i < height; i++) {
     for (int j = 0; j < width; j++) {
       uint8_t feat_count = segment_map[i * width + j];
-      segment_map[i * width + j] = (feat_count >= FEAT_COUNT_TR);
-      seg_count += (segment_map[i * width + j]);
-    }
-  }
-
-  // If this motion does not make up a large enough portion of the frame,
-  // use the unsegmented version of the error metric
-  if (seg_count < SEG_COUNT_TR)
-    memset(segment_map, 1, width * height * sizeof(*segment_map));
-
-  if (active_blocks != NULL && num_active_blocks != NULL) {
-    int count = 0;
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        if (!segment_map[i * width + j]) continue;
+      uint8_t active = (feat_count >= FEAT_COUNT_TR);
+      segment_map[i * width + j] = active;
+      if (!active) continue;
+      seg_count++;
+      if (emit_blocks) {
         const int x = j << WARP_ERROR_BLOCK_LOG;
         const int y = i << WARP_ERROR_BLOCK_LOG;
         active_blocks[count].x = (uint16_t)x;
@@ -459,6 +451,30 @@ void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
         count++;
       }
     }
-    *num_active_blocks = count;
   }
+
+  // If this motion does not make up a large enough portion of the frame,
+  // use the unsegmented version of the error metric
+  if (seg_count < SEG_COUNT_TR) {
+    memset(segment_map, 1, width * height * sizeof(*segment_map));
+    if (emit_blocks) {
+      count = 0;
+      for (int i = 0; i < height; i++) {
+        const int y = i << WARP_ERROR_BLOCK_LOG;
+        const uint8_t h =
+            (uint8_t)AVMMIN(WARP_ERROR_BLOCK, frame_height - y);
+        for (int j = 0; j < width; j++) {
+          const int x = j << WARP_ERROR_BLOCK_LOG;
+          active_blocks[count].x = (uint16_t)x;
+          active_blocks[count].y = (uint16_t)y;
+          active_blocks[count].w =
+              (uint8_t)AVMMIN(WARP_ERROR_BLOCK, frame_width - x);
+          active_blocks[count].h = h;
+          count++;
+        }
+      }
+    }
+  }
+
+  if (emit_blocks) *num_active_blocks = count;
 }

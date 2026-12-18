@@ -2604,7 +2604,7 @@ static inline void highbd_convolve_2d_sr_vert_8wide_2tap_neon(
   const int16x8_t max_val = vdupq_n_s16((1 << bd) - 1);
   const int16x4_t f_lo = vget_low_s16(y_filter);
   const int16x4_t f_hi = vget_high_s16(y_filter);
-  const int16_t *src_base = src + 3 * src_stride;
+  const int16_t *src_base = src;
   do {
     int height = h;
     const int16_t *s = src_base;
@@ -2644,7 +2644,7 @@ static inline void highbd_convolve_2d_sr_vert_8wide_4tap_neon(
   const int16x8_t max_val = vdupq_n_s16((1 << bd) - 1);
   const int16x4_t f_lo = vget_low_s16(y_filter);
   const int16x4_t f_hi = vget_high_s16(y_filter);
-  const int16_t *src_base = src + 2 * src_stride;
+  const int16_t *src_base = src;
   do {
     int height = h;
     const int16_t *s = src_base;
@@ -2690,7 +2690,7 @@ static inline void highbd_convolve_2d_sr_vert_8wide_6tap_neon(
   const int16x8_t max_val = vdupq_n_s16((1 << bd) - 1);
   const int16x4_t f_lo = vget_low_s16(y_filter);
   const int16x4_t f_hi = vget_high_s16(y_filter);
-  const int16_t *src_base = src + 1 * src_stride;
+  const int16_t *src_base = src;
   do {
     int height = h;
     const int16_t *s = src_base;
@@ -2842,7 +2842,7 @@ static inline void highbd_convolve_2d_sr_vert_4wide_2tap_neon(
   const int16x4_t f_lo = vget_low_s16(y_filter);
   const int16x4_t f_hi = vget_high_s16(y_filter);
 
-  const int16_t *src_base = src + 3 * src_stride;
+  const int16_t *src_base = src;
   do {
     int height = h;
     const int16_t *s = src_base;
@@ -2880,7 +2880,7 @@ static inline void highbd_convolve_2d_sr_vert_4wide_4tap_neon(
   const int16x4_t f_lo = vget_low_s16(y_filter);
   const int16x4_t f_hi = vget_high_s16(y_filter);
 
-  const int16_t *src_base = src + 2 * src_stride;
+  const int16_t *src_base = src;
   do {
     int height = h;
     const int16_t *s = src_base;
@@ -2924,7 +2924,7 @@ static inline void highbd_convolve_2d_sr_vert_4wide_6tap_neon(
   const int16x4_t f_lo = vget_low_s16(y_filter);
   const int16x4_t f_hi = vget_high_s16(y_filter);
 
-  const int16_t *src_base = src + 1 * src_stride;
+  const int16_t *src_base = src;
   do {
     int height = h;
     const int16_t *s = src_base;
@@ -3074,7 +3074,6 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
   }
 
   int16_t im_block[(MAX_SB_SIZE + MAX_FILTER_TAP) * MAX_SB_SIZE];
-  const int im_h = h + filter_params_y->taps - 1;
   const int im_stride = w;
   assert(w <= MAX_SB_SIZE && h <= MAX_SB_SIZE);
   assert((w % 4) == 0);
@@ -3101,8 +3100,6 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
                             (1 << (offset_bits - conv_params->round_1 - 1));
   const int32x4_t sub_v = vdupq_n_s32(sub_const);
 
-  const uint16_t *src_horiz = src - fo_vert * src_stride - fo_horiz;
-
   const int16x8_t x_filter = vld1q_s16(x_filter_ptr);
   const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
 
@@ -3128,6 +3125,18 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
   } else if (y_filter_ptr[0] == 0 && y_filter_ptr[7] == 0) {
     y_tap_class = 6;
   }
+  const int y_taps = y_tap_class == 2 ? 2
+                    : y_tap_class == 4 ? 4
+                    : y_tap_class == 6 ? 6
+                                       : 8;
+  const int y_first_row = y_tap_class == 2 ? 3
+                          : y_tap_class == 4 ? 2
+                          : y_tap_class == 6 ? 1
+                                             : 0;
+  const int im_h = h + y_taps - 1;
+  const uint16_t *src_horiz =
+      src + (y_first_row - fo_vert) * src_stride - fo_horiz;
+
   const int16x4_t xf_lo = vget_low_s16(x_filter);
   const int16x4_t xf_hi = vget_high_s16(x_filter);
   if (w == 4) {

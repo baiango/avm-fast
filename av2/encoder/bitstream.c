@@ -5773,27 +5773,46 @@ int av2_write_uleb_obu_size(size_t obu_header_size, size_t obu_payload_size,
   return AVM_CODEC_OK;
 }
 
-static _Thread_local uint8_t obu_prefix_width[NUM_OBU_TYPES];
+static _Thread_local uint8_t obu_prefix_width[NUM_OBU_TYPES * 3];
+
+static AVM_INLINE int obu_prefix_key(OBU_TYPE obu_type, int frame_class) {
+  assert((int)obu_type >= 0 && (int)obu_type < NUM_OBU_TYPES);
+  assert(frame_class >= 0 && frame_class < 3);
+  return (int)obu_type * 3 + frame_class;
+}
+
+static AVM_INLINE size_t obu_reserve_length_key(int key) {
+  const uint8_t hint = obu_prefix_width[key];
+  return hint ? hint : 1;
+}
 
 static AVM_INLINE size_t obu_reserve_length(OBU_TYPE obu_type) {
-  const uint8_t hint = obu_prefix_width[obu_type];
-  return hint ? hint : 1;
+  return obu_reserve_length_key(obu_prefix_key(obu_type, 0));
 }
 
 // Commits a payload written at data + obu_header_size + reserved_length.
 // If the minimal ULEB length matches the reserved width, no move is needed;
 // otherwise relocate the payload once to the actual prefix width.
-static AVM_INLINE size_t obu_finish_length(OBU_TYPE obu_type, uint8_t *data,
-                                           size_t obu_header_size,
-                                           size_t obu_payload_size,
-                                           size_t reserved_length) {
+static AVM_INLINE size_t obu_finish_length_key(int key, uint8_t *data,
+                                               size_t obu_header_size,
+                                               size_t obu_payload_size,
+                                               size_t reserved_length) {
   const size_t length_field_size = avm_uleb_size_in_bytes(obu_payload_size);
   if (length_field_size != reserved_length) {
     memmove(data + obu_header_size + length_field_size,
             data + obu_header_size + reserved_length, obu_payload_size);
   }
-  obu_prefix_width[obu_type] = (uint8_t)length_field_size;
+  obu_prefix_width[key] = (uint8_t)length_field_size;
   return length_field_size;
+}
+
+static AVM_INLINE size_t obu_finish_length(OBU_TYPE obu_type, uint8_t *data,
+                                           size_t obu_header_size,
+                                           size_t obu_payload_size,
+                                           size_t reserved_length) {
+  return obu_finish_length_key(obu_prefix_key(obu_type, 0), data,
+                               obu_header_size, obu_payload_size,
+                               reserved_length);
 }
 void av2_add_trailing_bits(struct avm_write_bit_buffer *wb) {
   if (avm_wb_is_byte_aligned(wb)) {
@@ -7316,6 +7335,14 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
   const int max_tg_num = AVMMIN(cpi->num_tg, num_tiles);
   const int num_tiles_per_tg = num_tiles / max_tg_num;
   const int extra_tiles = num_tiles % max_tg_num;
+  // Keep reservation history separate for key, hidden inter, and displayed
+  // inter frame OBUs so alternating frame classes do not thrash the hint.
+  const int frame_class =
+      !cm->show_existing_frame && cm->current_frame.frame_type == INTER_FRAME
+          ? ((cm->immediate_output_picture || cm->implicit_output_picture) ? 2
+                                                                            : 1)
+          : 0;
+  const int obu_key = obu_prefix_key(obu_type, frame_class);
   struct avm_write_bit_buffer saved_wb_first_tg = { NULL, 0 };
   int first_saved_wb_bit_offset = 0;
   int start_tile_idx;
@@ -7326,7 +7353,7 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     start_tile_idx = end_tile_idx + 1;
     end_tile_idx = start_tile_idx + num_tiles_per_tg - 1;
     if (tg_idx < extra_tiles) end_tile_idx++;
-    const size_t reserved_length = obu_reserve_length(obu_type);
+    const size_t reserved_length = obu_reserve_length_key(obu_key);
     const size_t obu_offset = (size_t)(data - dst) + obu_header_size +
                               reserved_length;
     const size_t frame_capacity = tile_dst_capacity(cm);
@@ -7337,9 +7364,8 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         &saved_wb_first_tg, max_tg_num, start_tile_idx, end_tile_idx,
         &first_saved_wb_bit_offset, largest_tile_id, remaining_capacity);
 
-    const size_t length_field_size = obu_finish_length(
-        obu_type, data, obu_header_size, obu_payload_size,
-        reserved_length);
+    const size_t length_field_size = obu_finish_length_key(
+        obu_key, data, obu_header_size, obu_payload_size, reserved_length);
     if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
         AVM_CODEC_OK) {
       return AVM_CODEC_ERROR;

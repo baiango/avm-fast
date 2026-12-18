@@ -183,6 +183,7 @@ typedef struct {
   int32_t A[K2_MAX_CLASSES][K2_MAX_PAIRS][4];
   int32_t b[K2_MAX_CLASSES][K2_MAX_FEAT][4];
   uint32_t seen;
+  uint32_t written;
   int flush_groups;
   int cnt[K2_MAX_CLASSES];
 } K2Acc;
@@ -239,6 +240,67 @@ static void k2_flush_class(K2Acc *s, int c, int num_feat, double *A,
   s->cnt[c] = 0;
 }
 
+// First flush into a class that has no prior scalar-fringe contribution:
+// the reduced integer totals overwrite the active lower triangle and RHS
+// directly, and the unused padding of the class block is zeroed once so the
+// output layout matches the fully-cleared reference buffer.
+static void k2_flush_class_set(K2Acc *s, int c, int num_feat, double *A,
+                               double *b) {
+  const int32x4_t zero = vdupq_n_s32(0);
+  int32_t *ba = s->b[c];
+  int k = 0;
+  for (; k + 1 < num_feat; k += 2) {
+    const int32x4_t v0 = vld1q_s32(ba + 4 * k);
+    const int32x4_t v1 = vld1q_s32(ba + 4 * (k + 1));
+    vst1q_f64(b + k, k2_reduce_pair(v0, v1));
+    vst1q_s32(ba + 4 * k, zero);
+    vst1q_s32(ba + 4 * (k + 1), zero);
+  }
+  for (; k < num_feat; ++k) {
+    const int32x4_t v = vld1q_s32(ba + 4 * k);
+    b[k] = (double)k2_reduce(v);
+    vst1q_s32(ba + 4 * k, zero);
+  }
+  int32_t *aa = s->A[c];
+  for (int row = 0; row < num_feat; ++row) {
+    const int base = row * (row + 1) / 2;
+    int l = 0;
+    for (; l + 1 <= row; l += 2) {
+      const int32x4_t v0 = vld1q_s32(aa + 4 * (base + l));
+      const int32x4_t v1 = vld1q_s32(aa + 4 * (base + l + 1));
+      vst1q_f64(A + row * num_feat + l, k2_reduce_pair(v0, v1));
+      vst1q_s32(aa + 4 * (base + l), zero);
+      vst1q_s32(aa + 4 * (base + l + 1), zero);
+    }
+    for (; l <= row; ++l) {
+      const int32x4_t v = vld1q_s32(aa + 4 * (base + l));
+      A[row * num_feat + l] = (double)k2_reduce(v);
+      vst1q_s32(aa + 4 * (base + l), zero);
+    }
+  }
+  s->cnt[c] = 0;
+}
+
+static inline void k2_flush_class_auto(K2Acc *s, int c, int num_feat,
+                                       double *A, double *b) {
+  const uint32_t bit = 1u << c;
+  if (!(s->written & bit)) {
+    k2_flush_class_set(s, c, num_feat, A, b);
+    const int used = num_feat * num_feat;
+    if (used < WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX) {
+      memset(A + used, 0,
+             sizeof(*A) *
+                 (WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX - used));
+    }
+    if (num_feat < WIENERNS_TAPS_MAX) {
+      memset(b + num_feat, 0, sizeof(*b) * (WIENERNS_TAPS_MAX - num_feat));
+    }
+    s->written |= bit;
+  } else {
+    k2_flush_class(s, c, num_feat, A, b);
+  }
+}
+
 static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
                                 int16x4_t yv, int num_feat, double *A_cls,
                                 double *b_cls) {
@@ -261,7 +323,7 @@ static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
   }
   if (++s->cnt[c] == s->flush_groups) {
     s->cnt[c] = 0;
-    k2_flush_class(s, c, num_feat, A_cls, b_cls);
+    k2_flush_class_auto(s, c, num_feat, A_cls, b_cls);
   }
 }
 
@@ -297,7 +359,7 @@ static inline void k2_acc_group_pair(K2Acc *s, int c, const int16x4_t *tv_lo,
   s->cnt[c] += 2;
   if (s->cnt[c] == s->flush_groups) {
     s->cnt[c] = 0;
-    k2_flush_class(s, c, num_feat, A_cls, b_cls);
+    k2_flush_class_auto(s, c, num_feat, A_cls, b_cls);
   }
 }
 
@@ -349,6 +411,20 @@ static inline void k2_accumulate(double *A, double *b, const int16_t *buf,
     }
     for (; j <= i; ++j) A_row[j] += bi * buf_d[j];
   }
+}
+
+// Scalar-fringe contribution: lazily initialize a class block once, then use
+// the original additive path (subsequent vector flushes must also add).
+static inline void k2_accumulate_fringe(K2Acc *s, int c, int num_feat,
+                                        double *A, double *b,
+                                        const int16_t *buf, int16_t y) {
+  const uint32_t bit = 1u << c;
+  if (!(s->written & bit)) {
+    memset(A, 0, sizeof(*A) * WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX);
+    memset(b, 0, sizeof(*b) * WIENERNS_TAPS_MAX);
+    s->written |= bit;
+  }
+  k2_accumulate(A, b, buf, y, num_feat);
 }
 
 // One pixel of statistics, used for the pixels that do not fall in a
@@ -579,9 +655,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
     const RestorationUnitInfo *rui, int bit_depth, double *A, double *b,
     int *num_pixels_in_class,
     const WienernsFilterParameters *nsfilter_params, int num_classes) {
-  const int total_dim_A = num_classes * WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
-  const int total_dim_b = num_classes * WIENERNS_TAPS_MAX;
   const int stride_b = WIENERNS_TAPS_MAX;
 
   const int set_index =
@@ -631,10 +705,9 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   int16x4_t tv[K2_MAX_POS];
   K2Acc acc;
   acc.seen = 0;
+  acc.written = 0;
   acc.flush_groups = cache->flush_groups;
   memset(acc.cnt, 0, sizeof(acc.cnt));
-  memset(A, 0, sizeof(*A) * total_dim_A);
-  memset(b, 0, sizeof(*b) * total_dim_b);
   memset(num_pixels_in_class, 0, sizeof(*num_pixels_in_class) * num_classes);
 
   const uint16_t *luma_hbd = rui->luma;
@@ -672,7 +745,8 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       int16_t y;
       k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
-      k2_accumulate(A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
+      k2_accumulate_fringe(&acc, c_id, num_feat, A + c_id * stride_A,
+                           b + c_id * stride_b, buf, y);
       fringe_sse += (int64_t)y * (int64_t)y;
       ++num_pixels_in_class[c_id];
       ++j;
@@ -731,7 +805,8 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       int16_t y;
       k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
-      k2_accumulate(A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
+      k2_accumulate_fringe(&acc, c_id, num_feat, A + c_id * stride_A,
+                           b + c_id * stride_b, buf, y);
       fringe_sse += (int64_t)y * (int64_t)y;
       ++num_pixels_in_class[c_id];
       ++j;
@@ -741,9 +816,15 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   real_sse += fringe_sse;
 
   for (int c_id = 0; c_id < num_classes; ++c_id) {
-    if (acc.seen & (1u << c_id))
-      k2_flush_class(&acc, c_id, num_feat, A + c_id * stride_A,
-                     b + c_id * stride_b);
+    if ((acc.seen & (1u << c_id)) && acc.cnt[c_id] != 0)
+      k2_flush_class_auto(&acc, c_id, num_feat, A + c_id * stride_A,
+                          b + c_id * stride_b);
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    if (!(acc.written & (1u << c_id))) {
+      memset(A + c_id * stride_A, 0, sizeof(*A) * stride_A);
+      memset(b + c_id * stride_b, 0, sizeof(*b) * stride_b);
+    }
   }
 
   for (int c_id = 0; c_id < num_classes; ++c_id) {

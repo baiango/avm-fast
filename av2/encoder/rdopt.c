@@ -6903,6 +6903,41 @@ static int get_intrabc_morph_luma_model(const MACROBLOCKD *xd,
   return 1;
 }
 
+// Compare transformed and baseline luma on four sparse interior rows before
+// rendering the whole block. Reject only clear regressions.
+static int intrabc_morph_sparse_regression(const MACROBLOCK *x,
+                                           const MACROBLOCKD *xd,
+                                           BLOCK_SIZE bsize, int16_t alpha,
+                                           int32_t beta) {
+  const struct macroblockd_plane *const pd = &xd->plane[AVM_PLANE_Y];
+  const struct macroblock_plane *const p = &x->plane[AVM_PLANE_Y];
+  const int bw = block_size_wide[bsize];
+  const int bh = block_size_high[bsize];
+  const uint16_t *const src = p->src.buf;
+  const int src_stride = p->src.stride;
+  const uint16_t *const dst = pd->dst.buf;
+  const int dst_stride = pd->dst.stride;
+  int64_t base_sse = 0;
+  int64_t morph_sse = 0;
+  int samples = 0;
+  for (int k = 0; k < 4; ++k) {
+    const int row = (bh * (2 * k + 1)) >> 3;
+    const uint16_t *const srow = src + row * src_stride;
+    const uint16_t *const drow = dst + row * dst_stride;
+    for (int i = 0; i < bw; ++i) {
+      const int ref = drow[i];
+      const int src_px = srow[i];
+      const int morph = clip_pixel_highbd((ref * alpha + beta) >> 8, xd->bd);
+      const int e0 = src_px - ref;
+      const int e1 = src_px - morph;
+      base_sse += e0 * e0;
+      morph_sse += e1 * e1;
+      ++samples;
+    }
+  }
+  return morph_sse > base_sse + (base_sse >> 1) + (int64_t)samples * 2;
+}
+
 /*!\brief Search for the best intrabc predictor
  *
  * \ingroup intra_mode_search
@@ -7447,10 +7482,18 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
             int16_t morph_alpha;
             int32_t morph_beta;
             if (get_intrabc_morph_luma_model(xd, mbmi, bsize, mi_row, mi_col,
-                                             &morph_alpha, &morph_beta) &&
-                abs(morph_alpha - (1 << 8)) <= 4 && abs(morph_beta) <= 2 &&
-                baseline_luma_sse <= (int64_t)w * h * 16) {
-              continue;
+                                             &morph_alpha, &morph_beta)) {
+              const int simple_model =
+                  abs(morph_alpha - (1 << 8)) <= 4 && abs(morph_beta) <= 2;
+              if (simple_model &&
+                  baseline_luma_sse <= (int64_t)w * h * 16) {
+                continue;
+              }
+              if (!simple_model &&
+                  intrabc_morph_sparse_regression(x, xd, bsize, morph_alpha,
+                                                  morph_beta)) {
+                continue;
+              }
             }
           }
           if (morph_idx == 0) {

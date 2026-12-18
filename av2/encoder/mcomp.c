@@ -100,6 +100,8 @@ static INLINE void diamond_sad_x4_bounded_neon(
   const uint16_t *p3 = refs[3];
   int y = 0;
   int tight = 0;
+  const uint32x4_t limit_v = vdupq_n_u32(limit);
+  const uint32x4_t dead_weights = { 1, 2, 4, 8 };
 
   while (y < rows) {
     const int max_chunk = tight ? 2 : 8;
@@ -157,40 +159,24 @@ static INLINE void diamond_sad_x4_bounded_neon(
       }
     }
     y += chunk;
-    unsigned int v;
-    unsigned int min_v = UINT_MAX;
-    if (active & 1) {
-      v = diamond_sad_hsum_u32x4(vaddq_u32(l0, h0));
-      if (skip) v *= 2;
-      sads[0] = v;
-      if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~1;
-    }
-    if (active & 2) {
-      v = diamond_sad_hsum_u32x4(vaddq_u32(l1, h1));
-      if (skip) v *= 2;
-      sads[1] = v;
-      if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~2;
-    }
-    if (active & 4) {
-      v = diamond_sad_hsum_u32x4(vaddq_u32(l2, h2));
-      if (skip) v *= 2;
-      sads[2] = v;
-      if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~4;
-    }
-    if (active & 8) {
-      v = diamond_sad_hsum_u32x4(vaddq_u32(l3, h3));
-      if (skip) v *= 2;
-      sads[3] = v;
-      if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~8;
-    }
+    const uint32x4_t t01 =
+        vpaddq_u32(vaddq_u32(l0, h0), vaddq_u32(l1, h1));
+    const uint32x4_t t23 =
+        vpaddq_u32(vaddq_u32(l2, h2), vaddq_u32(l3, h3));
+    uint32x4_t totals = vpaddq_u32(t01, t23);
+    if (skip) totals = vshlq_n_u32(totals, 1);
+    vst1q_u32(sads, totals);
+    const uint32x4_t dead_v = vcgeq_u32(totals, limit_v);
+    const unsigned int dead =
+        vaddvq_u32(vandq_u32(dead_v, dead_weights));
+    active &= ~(int)dead;
     if (active == 0) return;
-    if (!tight && (unsigned long long)min_v * 4ULL >
-                      (unsigned long long)limit * 3ULL) {
-      tight = 1;
+    if (!tight) {
+      const unsigned int min_v = vminvq_u32(totals);
+      if ((unsigned long long)min_v * 4ULL >
+          (unsigned long long)limit * 3ULL) {
+        tight = 1;
+      }
     }
   }
 }

@@ -3082,6 +3082,70 @@ static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
   return count;
 }
 
+#if defined(__aarch64__)
+typedef struct {
+  int16x8_t zero16;
+  int16x8_t pxlmax16;
+  int16x8_t half16;
+  int16x8_t neg_shift16;
+  int16x8_t half2_16;
+  int16x8_t half4_16;
+  int16x8_t shift2_16;
+  int16x8_t shift4_16;
+  int fold2;
+  int fold4;
+} GdfScoreVecConsts;
+
+// Applies the signed magnitude rounding of one correction value vector whose
+// magnitude is already formed and whose sign bit mask is `neg`.
+static inline int16x8_t gdf_round_scaled_s16(const int16x8_t mag,
+                                             const int16x8_t half,
+                                             const int16x8_t shift,
+                                             const int16x8_t neg) {
+  const int16x8_t r = vshlq_s16(vaddq_s16(mag, half), shift);
+  return vsubq_s16(veorq_s16(r, neg), neg);
+}
+
+// Scores one error vector for all four GDF scales from shared reconstructed
+// and original vectors. Error values come from the int8 GDF lookup tables, so
+// |err| <= 128 and all scaled magnitudes (up to 4*|err| = 512) fit int16.
+static inline void gdf_score_err_vec_s16(const int16x8_t e16,
+                                         const int16x8_t r16,
+                                         const int16x8_t o16,
+                                         int32x4_t flg_row_acc[GDF_RDO_SCALE_NUM],
+                                         const GdfScoreVecConsts *c) {
+  const int16x8_t neg = vcltzq_s16(e16);
+  const int16x8_t abse = vabsq_s16(e16);
+  const int16x8_t abse2 = vaddq_s16(abse, abse);
+  const int16x8_t rnd0 =
+      gdf_round_scaled_s16(abse, c->half16, c->neg_shift16, neg);
+  int16x8_t rnd1;
+  if (c->fold2) {
+    rnd1 = gdf_round_scaled_s16(abse, c->half2_16, c->shift2_16, neg);
+  } else {
+    rnd1 = gdf_round_scaled_s16(abse2, c->half16, c->neg_shift16, neg);
+  }
+  const int16x8_t rnd2 = gdf_round_scaled_s16(vaddq_s16(abse2, abse),
+                                              c->half16, c->neg_shift16, neg);
+  int16x8_t rnd3;
+  if (c->fold4) {
+    rnd3 = gdf_round_scaled_s16(abse, c->half4_16, c->shift4_16, neg);
+  } else {
+    rnd3 = gdf_round_scaled_s16(vaddq_s16(abse2, abse2), c->half16,
+                                c->neg_shift16, neg);
+  }
+  const int16x8_t rnd[GDF_RDO_SCALE_NUM] = { rnd0, rnd1, rnd2, rnd3 };
+  for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+    const int16x8_t clipped =
+        vminq_s16(vmaxq_s16(vaddq_s16(rnd[s], r16), c->zero16), c->pxlmax16);
+    const int16x8_t d = vsubq_s16(clipped, o16);
+    flg_row_acc[s] =
+        vmlal_s16(flg_row_acc[s], vget_low_s16(d), vget_low_s16(d));
+    flg_row_acc[s] = vmlal_high_s16(flg_row_acc[s], d, d);
+  }
+}
+#endif  // defined(__aarch64__)
+
 static void gdf_score_unit_local(
     const uint16_t *rec_pnt, const uint16_t *org_pnt,
     const int rec_stride, const int org_stride, const int16_t *err_pnt,
@@ -3093,10 +3157,17 @@ static void gdf_score_unit_local(
   int64_t local_rec = 0;
   int64_t local_flg[GDF_RDO_SCALE_NUM] = { 0 };
 #if defined(__aarch64__)
-  const int16x8_t zero16 = vdupq_n_s16(0);
-  const int16x8_t pxlmax16 = vdupq_n_s16((int16_t)pxl_max);
-  const int16x8_t half16 = vdupq_n_s16((int16_t)err_half);
-  const int16x8_t neg_shift16 = vdupq_n_s16((int16_t)(-err_shift));
+  GdfScoreVecConsts c;
+  c.zero16 = vdupq_n_s16(0);
+  c.pxlmax16 = vdupq_n_s16((int16_t)pxl_max);
+  c.half16 = vdupq_n_s16((int16_t)err_half);
+  c.neg_shift16 = vdupq_n_s16((int16_t)(-err_shift));
+  c.half2_16 = vdupq_n_s16((int16_t)(err_half >> 1));
+  c.half4_16 = vdupq_n_s16((int16_t)(err_half >> 2));
+  c.shift2_16 = vdupq_n_s16((int16_t)(1 - err_shift));
+  c.shift4_16 = vdupq_n_s16((int16_t)(2 - err_shift));
+  c.fold2 = err_shift >= 1;
+  c.fold4 = err_shift >= 2;
   int64x2_t rec_acc = vdupq_n_s64(0);
   int64x2_t flg_acc[GDF_RDO_SCALE_NUM];
   for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) flg_acc[s] = vdupq_n_s64(0);
@@ -3123,26 +3194,7 @@ static void gdf_score_unit_local(
                                 vget_low_s16(drec));
         rec_row_acc = vmlal_high_s16(rec_row_acc, drec, drec);
       }
-      const int16x8_t e2 = vaddq_s16(e16, e16);
-      int16x8_t scaled[GDF_RDO_SCALE_NUM];
-      scaled[0] = e16;
-      scaled[1] = e2;
-      scaled[2] = vaddq_s16(e2, e16);
-      scaled[3] = vaddq_s16(e2, e2);
-      for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
-        const int16x8_t v = scaled[s];
-        const int16x8_t neg = vcltzq_s16(v);
-        const int16x8_t mag =
-            vshlq_s16(vaddq_s16(vabsq_s16(v), half16), neg_shift16);
-        const int16x8_t rnd =
-            vsubq_s16(veorq_s16(mag, neg), neg);
-        const int16x8_t clipped =
-            vminq_s16(vmaxq_s16(vaddq_s16(rnd, r16), zero16), pxlmax16);
-        const int16x8_t d = vsubq_s16(clipped, o16);
-        flg_row_acc[s] =
-            vmlal_s16(flg_row_acc[s], vget_low_s16(d), vget_low_s16(d));
-        flg_row_acc[s] = vmlal_high_s16(flg_row_acc[s], d, d);
-      }
+      gdf_score_err_vec_s16(e16, r16, o16, flg_row_acc, &c);
     }
     if (qp_idx == 0) {
       rec_acc = vaddq_s64(rec_acc, vpaddlq_s32(rec_row_acc));

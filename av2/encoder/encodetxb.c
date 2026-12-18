@@ -1832,64 +1832,6 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb_skip(
   return cost;
 }
 
-// Trial-only context extraction used by warehouse_efficients_txb. After a run
-// of eight interior zero coefficients the remaining zeros in that run use the
-// exact empty-neighborhood context; boundaries, LF positions and EOB stay exact.
-static void get_nz_map_contexts_trial(const uint8_t *const levels,
-                                      const int16_t *const scan,
-                                      const uint16_t eob,
-                                      const TX_SIZE tx_size,
-                                      const TX_CLASS tx_class,
-                                      int8_t *const coeff_contexts,
-                                      const int plane) {
-  if (eob == 0) return;
-  if (eob == 1) {
-    coeff_contexts[scan[0]] = 0;
-    return;
-  }
-  const int bwl = get_txb_bwl(tx_size);
-  const int height = get_txb_high(tx_size);
-  coeff_contexts[scan[eob - 1]] =
-      (int8_t)get_lower_levels_ctx_eob(bwl, height, eob - 1);
-  int zero_run = 0;
-  for (int i = (int)eob - 2; i >= 1; --i) {
-    const int pos = scan[i];
-    const int row = pos >> bwl;
-    const int col = pos - (row << bwl);
-    const int limits = get_lf_limits(row, col, tx_class, plane);
-    const int is_zero = levels[get_padded_idx(pos, bwl)] == 0;
-    if (is_zero) {
-      ++zero_run;
-    } else {
-      zero_run = 0;
-    }
-    if (is_zero && !limits && zero_run > 8) {
-      if (plane > 0) {
-        coeff_contexts[pos] = (int8_t)get_nz_map_ctx_from_stats_chroma(
-            0, pos, tx_class, plane);
-      } else {
-        coeff_contexts[pos] = (int8_t)get_nz_map_ctx_from_stats(
-            0, pos, bwl, tx_class, plane);
-      }
-    } else if (plane > 0) {
-      coeff_contexts[pos] = (int8_t)get_nz_map_ctx_chroma(
-          levels, pos, bwl, height, i, 0, tx_class, plane);
-    } else {
-      coeff_contexts[pos] =
-          (int8_t)get_nz_map_ctx(levels, pos, bwl, height, i, 0, tx_class,
-                                 plane);
-    }
-  }
-  const int pos = scan[0];
-  if (plane > 0) {
-    coeff_contexts[pos] = (int8_t)get_nz_map_ctx_chroma(
-        levels, pos, bwl, height, 0, 0, tx_class, plane);
-  } else {
-    coeff_contexts[pos] =
-        (int8_t)get_nz_map_ctx(levels, pos, bwl, height, 0, 0, tx_class, plane);
-  }
-}
-
 static AVM_FORCE_INLINE int warehouse_efficients_txb(
     const AV2_COMMON *cm, const MACROBLOCK *x, const int plane, const int block,
     const TX_SIZE tx_size, const TXB_CTX *const txb_ctx,
@@ -2040,8 +1982,8 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
   if (!use_short_levels) {
     levels = set_levels(levels_buf, width);
     av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
-    get_nz_map_contexts_trial(levels, scan, eob, tx_size, tx_class,
-                              coeff_contexts, plane);
+    av2_get_nz_map_contexts(levels, scan, eob, tx_size, tx_class,
+                            coeff_contexts, plane);
   }
 
   const int(*lps_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =

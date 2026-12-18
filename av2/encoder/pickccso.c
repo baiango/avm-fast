@@ -650,19 +650,25 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 uint16x8_t binv = vmulq_n_u16(band, 9);
                 binv = vmlaq_n_u16(binv, cls0v, 3);
                 binv = vaddq_u16(binv, cls1v);
-                uint16_t bins[8];
-                vst1q_u16(bins, binv);
-                int16_t diffs[8];
-                vst1q_s16(
-                    diffs,
-                    vsubq_s16(
-                        vreinterpretq_s16_u16(vld1q_u16(ref_unit + x_off)),
-                        vreinterpretq_s16_u16(vld1q_u16(dst_unit + x_off))));
-                for (int k = 0; k < 8; ++k) {
-                  const int bin = bins[k];
-                  const int bank = (x_start + k) & 3;
-                  local_err[bank][bin] += diffs[k];
-                  local_cnt[bank][bin]++;
+                const int16x8_t vdiff = vsubq_s16(
+                    vreinterpretq_s16_u16(vld1q_u16(ref_unit + x_off)),
+                    vreinterpretq_s16_u16(vld1q_u16(dst_unit + x_off)));
+                if (vminvq_u16(binv) == vmaxvq_u16(binv)) {
+                  const int bin = vgetq_lane_u16(binv, 0);
+                  const int bank = (x_start >> 3) & 3;
+                  local_err[bank][bin] += vaddlvq_s16(vdiff);
+                  local_cnt[bank][bin] += 8;
+                } else {
+                  uint16_t bins[8];
+                  vst1q_u16(bins, binv);
+                  int16_t diffs[8];
+                  vst1q_s16(diffs, vdiff);
+                  for (int k = 0; k < 8; ++k) {
+                    const int bin = bins[k];
+                    const int bank = (x_start + k) & 3;
+                    local_err[bank][bin] += diffs[k];
+                    local_cnt[bank][bin]++;
+                  }
                 }
               }
 #endif

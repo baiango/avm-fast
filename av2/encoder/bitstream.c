@@ -5732,25 +5732,21 @@ static int remux_tiles(const CommonTileParams *const tiles, uint8_t *dst,
 
 uint32_t av2_write_obu_header(OBU_TYPE obu_type, int obu_temporal,
                               int obu_layer, uint8_t *const dst) {
-  struct avm_write_bit_buffer wb = { dst, 0 };
-  uint32_t size = 0;
-
   assert(IMPLIES(obu_type == OBU_MULTI_STREAM_DECODER_OPERATION,
                  obu_temporal == 0 && obu_layer == GLOBAL_XLAYER_ID));
   assert(IMPLIES(obu_type == OBU_TEMPORAL_DELIMITER,
                  obu_layer == GLOBAL_XLAYER_ID));
-  int obu_header_extension_flag =
+  const int obu_header_extension_flag =
       (obu_type != OBU_MULTI_STREAM_DECODER_OPERATION &&
        obu_type != OBU_TEMPORAL_DELIMITER && obu_layer != 0);
-  avm_wb_write_bit(&wb, obu_header_extension_flag);
-  avm_wb_write_literal(&wb, (int)obu_type, 5);
-  avm_wb_write_literal(&wb, obu_temporal, TLAYER_BITS);
+  dst[0] = (uint8_t)((obu_header_extension_flag << 7) |
+                     (((int)obu_type & 0x1f) << TLAYER_BITS) |
+                     (obu_temporal & ((1 << TLAYER_BITS) - 1)));
   if (obu_header_extension_flag) {
-    avm_wb_write_literal(&wb, obu_layer, 8);
+    dst[1] = (uint8_t)obu_layer;
+    return 2;
   }
-
-  size = avm_wb_bytes_written(&wb);
-  return size;
+  return 1;
 }
 
 int av2_write_uleb_obu_size(size_t obu_header_size, size_t obu_payload_size,

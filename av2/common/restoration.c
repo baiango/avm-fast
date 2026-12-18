@@ -1001,6 +1001,9 @@ static uint8_t get_pcwiener_index(int bit_depth, int32_t *multiplier, int col,
   return class_index;
 }
 
+// Incremented whenever the buffered WienerNS class map is (re)written.
+static unsigned long long g_wn_class_map_gen;
+
 void apply_pc_wiener_highbd(
     const uint16_t *dgd, int width, int height, int stride, uint16_t *dst,
     int dst_stride, const uint8_t *tskip, int tskip_stride,
@@ -1011,6 +1014,7 @@ void apply_pc_wiener_highbd(
     bool tskip_zero_flag, const struct AV2Common *cm,
     MB_MODE_INFO **mbmi_ptr_procunit, int mi_stride, int ss_x, int ss_y,
     const bool *lossless_segment) {
+  __atomic_add_fetch(&g_wn_class_map_gen, 1ULL, __ATOMIC_RELAXED);
   const bool skip_filtering = classify_only;
   assert(!is_uv || skip_filtering);
   const int pc_filter_num_taps =
@@ -1543,6 +1547,146 @@ static AVM_INLINE int wienerns_quad_is_lossless(
                                    ss_x, ss_y, plane);
 }
 
+#define WN_CLASS_CACHE_SLOTS 1024
+#define WN_CLASS_CACHE_MAX_ENC 256
+typedef struct {
+  const uint8_t *class_id;
+  unsigned long long generation;
+  int class_id_stride;
+  int width;
+  int height;
+  int num_classes;
+  int set_index;
+  int allow_quad;
+  uint16_t starts[WIENERNS_MAX_CLASSES + 1];
+  uint16_t entries[WN_CLASS_CACHE_MAX_ENC];
+} WnClassCacheSlot;
+
+static WnClassCacheSlot g_wn_class_cache[WN_CLASS_CACHE_SLOTS];
+
+static AVM_INLINE uint32_t wn_class_cache_hash(const uint8_t *class_id,
+                                               int class_id_stride, int width,
+                                               int height, int num_classes,
+                                               int set_index, int allow_quad) {
+  uint64_t h = (uint64_t)(uintptr_t)class_id * 0x9e3779b97f4a7c15ULL;
+  h ^= (uint64_t)(unsigned int)class_id_stride * 0xbf58476d1ce4e5b9ULL;
+  h ^= (uint64_t)((unsigned int)width | ((unsigned int)height << 8) |
+                  ((unsigned int)num_classes << 16) |
+                  ((unsigned int)set_index << 24) |
+                  ((unsigned int)allow_quad << 31)) *
+       0x94d049bb133111ebULL;
+  h ^= h >> 32;
+  return (uint32_t)h;
+}
+
+static const WnClassCacheSlot *wn_class_cache_get(
+    const uint8_t *class_id, int class_id_stride, int width, int height,
+    int num_classes, int set_index, int allow_quad,
+    const uint8_t *pc_wiener_sub_classify) {
+  const unsigned long long generation =
+      __atomic_load_n(&g_wn_class_map_gen, __ATOMIC_RELAXED);
+  const uint32_t hash = wn_class_cache_hash(class_id, class_id_stride, width,
+                                            height, num_classes, set_index,
+                                            allow_quad);
+  WnClassCacheSlot *slot = &g_wn_class_cache[hash & (WN_CLASS_CACHE_SLOTS - 1)];
+  if (slot->class_id == class_id && slot->generation == generation &&
+      slot->class_id_stride == class_id_stride && slot->width == width &&
+      slot->height == height && slot->num_classes == num_classes &&
+      slot->set_index == set_index && slot->allow_quad == allow_quad) {
+    return slot;
+  }
+
+  const int block_size = 4;
+  const int quad_size = 2 * block_size;
+  uint8_t classes[WN_CLASS_CACHE_MAX_ENC];
+  uint16_t packed[WN_CLASS_CACHE_MAX_ENC];
+  uint16_t counts[WIENERNS_MAX_CLASSES] = { 0 };
+  int n = 0;
+
+  for (int r = 0; r < height; r += quad_size) {
+    const int band_h = AVMMIN(quad_size, height - r);
+    int c = 0;
+    while (c < width) {
+      const int full_quad =
+          allow_quad && band_h == quad_size && c + quad_size <= width;
+      int stored_quad = 0;
+      if (full_quad) {
+        const uint8_t *row0 =
+            class_id + (r >> MI_SIZE_LOG2) * class_id_stride +
+            (c >> MI_SIZE_LOG2);
+        const uint8_t *row1 = row0 + class_id_stride;
+        const int s0 = pc_wiener_sub_classify[row0[0]];
+        const int s1 = pc_wiener_sub_classify[row0[1]];
+        const int s2 = pc_wiener_sub_classify[row1[0]];
+        const int s3 = pc_wiener_sub_classify[row1[1]];
+        if (s0 == s1 && s0 == s2 && s0 == s3) {
+          classes[n] = (uint8_t)s0;
+          packed[n] = (uint16_t)((r | 0x80) | (c << 8));
+          counts[s0]++;
+          n++;
+          c += quad_size;
+          stored_quad = 1;
+        }
+      }
+      if (stored_quad) continue;
+      if (full_quad) {
+        for (int rr = 0; rr < quad_size; rr += block_size) {
+          for (int cc = 0; cc < quad_size; cc += block_size) {
+            const int r2 = r + rr;
+            const int c2 = c + cc;
+            const int sub =
+                pc_wiener_sub_classify
+                    [class_id[(r2 >> MI_SIZE_LOG2) * class_id_stride +
+                              (c2 >> MI_SIZE_LOG2)]];
+            assert(sub < num_classes && n < WN_CLASS_CACHE_MAX_ENC);
+            classes[n] = (uint8_t)sub;
+            packed[n] = (uint16_t)(r2 | (c2 << 8));
+            counts[sub]++;
+            n++;
+          }
+        }
+        c += quad_size;
+      } else {
+        for (int rr = 0; rr < band_h; rr += block_size) {
+          const int r2 = r + rr;
+          const int sub =
+              pc_wiener_sub_classify
+                  [class_id[(r2 >> MI_SIZE_LOG2) * class_id_stride +
+                            (c >> MI_SIZE_LOG2)]];
+          assert(sub < num_classes && n < WN_CLASS_CACHE_MAX_ENC);
+          classes[n] = (uint8_t)sub;
+          packed[n] = (uint16_t)(r2 | (c << 8));
+          counts[sub]++;
+          n++;
+        }
+        c += block_size;
+      }
+    }
+  }
+
+  uint16_t starts[WIENERNS_MAX_CLASSES + 1];
+  uint16_t next[WIENERNS_MAX_CLASSES];
+  starts[0] = 0;
+  for (int i = 0; i < num_classes; ++i) {
+    starts[i + 1] = (uint16_t)(starts[i] + counts[i]);
+    next[i] = starts[i];
+  }
+  assert(starts[num_classes] == n);
+  for (int i = 0; i < n; ++i) {
+    slot->entries[next[classes[i]]++] = packed[i];
+  }
+  memcpy(slot->starts, starts, (size_t)(num_classes + 1) * sizeof(starts[0]));
+  slot->class_id = class_id;
+  slot->generation = generation;
+  slot->class_id_stride = class_id_stride;
+  slot->width = width;
+  slot->height = height;
+  slot->num_classes = num_classes;
+  slot->set_index = set_index;
+  slot->allow_quad = allow_quad;
+  return slot;
+}
+
 // The function applies Non-separable Wiener filter at 4x4 level for the given
 // LR unit when multiple class is used.
 static AVM_INLINE void apply_wienerns_multi_class_highbd(
@@ -1564,6 +1708,42 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     class_identity[c_id] = wienerns_filter_is_identity(
         nsfilter_config, const_nsfilter_taps(wienerns_info, c_id));
+  }
+
+  if (multi_class && class_id_restrict >= 0 && !has_lossless && width > 0 &&
+      height > 0 && width <= 64 && height <= 64 &&
+      num_classes <= WIENERNS_MAX_CLASSES) {
+    const WnClassCacheSlot *slot = wn_class_cache_get(
+        class_id, class_id_stride, width, height, num_classes, set_index,
+        allow_quad, pc_wiener_sub_classify);
+    const int start = slot->starts[class_id_restrict];
+    const int end = slot->starts[class_id_restrict + 1];
+    const int identity = class_identity[class_id_restrict];
+    const int16_t *block_filter =
+        identity ? NULL
+                 : const_nsfilter_taps(wienerns_info, class_id_restrict);
+    for (int i = start; i < end; ++i) {
+      const uint16_t entry = slot->entries[i];
+      const int r = entry & 0x7f;
+      const int c = entry >> 8;
+      const int is_quad = (entry & 0x80) != 0;
+      const int w = is_quad ? quad_size : AVMMIN(block_size, width - c);
+      const int h = is_quad ? quad_size : AVMMIN(block_size, height - r);
+      const uint16_t *cell_dgd = dgd + r * stride + c;
+      uint16_t *cell_dst = dst + r * dst_stride + c;
+      if (identity) {
+        copy_tile(w, h, cell_dgd, stride, cell_dst, dst_stride);
+      } else if (is_quad) {
+        av2_convolve_nonsep_blk8x8_highbd(cell_dgd, quad_size, quad_size,
+                                          stride, nsfilter_config, block_filter,
+                                          cell_dst, dst_stride, bit_depth);
+      } else {
+        av2_convolve_nonsep_blk4x4_highbd(cell_dgd, w, h, stride,
+                                          nsfilter_config, block_filter,
+                                          cell_dst, dst_stride, bit_depth);
+      }
+    }
+    return;
   }
 
   for (int r = 0; r < height; r += quad_size) {

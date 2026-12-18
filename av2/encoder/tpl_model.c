@@ -1551,9 +1551,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
       ++process_frame_count;
     }
 
-    const int true_disp =
-        (int)(tpl_frame->frame_display_index) -
-        (gf_group->subgop_cfg != NULL && frame_params.immediate_output_picture);
+    const int true_disp = (int)tpl_frame->frame_display_index;
     if (cm->seq_params.enable_explicit_ref_frame_map || frame_is_sframe(cm))
       av2_get_ref_frames_enc(cpi, true_disp, ref_frame_map_pairs);
     else
@@ -1588,9 +1586,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
 
   if (cpi->rc.frames_since_key == 0) {
     TplDepFrame *tpl_frame = &tpl_data->tpl_frame[cur_frame_idx];
-    const int true_disp = (int)(tpl_frame->frame_display_index) -
-                          (gf_group->subgop_cfg != NULL &&
-                           init_frame_params->immediate_output_picture);
+    const int true_disp = (int)tpl_frame->frame_display_index;
     init_ref_map_pair(cm, ref_frame_map_pairs,
                       init_frame_params->frame_type == KEY_FRAME,
                       cpi->is_ras_frame == 1, /*use_olk_tu_ref_only=*/0);
@@ -1644,9 +1640,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
     gf_group->update_type[gf_index] = LF_UPDATE;
     gf_group->q_val[gf_index] = *pframe_qindex;
 
-    const int true_disp =
-        (int)(tpl_frame->frame_display_index) -
-        (gf_group->subgop_cfg != NULL && frame_params.immediate_output_picture);
+    const int true_disp = (int)tpl_frame->frame_display_index;
     if (cm->seq_params.enable_explicit_ref_frame_map || frame_is_sframe(cm) ||
         cpi->is_ras_frame == 1)
       av2_get_ref_frames_enc(cpi, true_disp, ref_frame_map_pairs);
@@ -1686,9 +1680,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
   }
 
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[cur_frame_idx];
-  const int true_disp = (int)(tpl_frame->frame_display_index) -
-                        (gf_group->subgop_cfg != NULL &&
-                         init_frame_params->immediate_output_picture);
+  const int true_disp = (int)tpl_frame->frame_display_index;
   init_ref_map_pair(cm, ref_frame_map_pairs,
                     init_frame_params->frame_type == KEY_FRAME,
                     cpi->is_ras_frame == 1, /*use_olk_tu_ref_only=*/0);

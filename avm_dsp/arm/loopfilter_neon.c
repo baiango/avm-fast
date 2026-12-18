@@ -1198,7 +1198,7 @@ void avm_highbd_lpf_vertical_generic_neon(
     return;
   }
 
-  // Form all four clamped deltas together in four lanes.
+  // Evaluate all four clamped deltas together in four lanes.
   const uint16x4_t vm2 = hbd_gather_u16_4rows(s - 2, pitch);
   const uint16x4_t vm1 = hbd_gather_u16_4rows(s - 1, pitch);
   const uint16x4_t vp0 = hbd_gather_u16_4rows(s, pitch);
@@ -1214,36 +1214,25 @@ void avm_highbd_lpf_vertical_generic_neon(
   v_delta = vmaxq_s32(vminq_s32(v_delta, v_clamp), vnegq_s32(v_clamp));
   if (vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(v_delta))) == 0) return;
 
-  int32_t deltas[4];
-  if ((!is_lossless_neg && width_neg < 4) ||
-      (!is_lossless_pos && width_pos < 4)) {
-    vst1q_s32(deltas, v_delta);
-  }
-
+  // Narrow sides of mixed-width edges update all four rows at once.
   if (!is_lossless_neg && width_neg < 4) {
-    for (int r = 0; r < 4; r++) {
-      uint16_t *base = s + r * pitch;
-      const int delta_neg = deltas[r] * delta_neg_mult;
-      for (int i = 0; i < width_neg; i++) {
-        uint16_t *p = base + (-(i + 1));
-        *p = (uint16_t)clamp(
-            *p + ROUND_POWER_OF_TWO(delta_neg * (width_neg - i),
-                                    3 + DF_SHIFT),
-            0, maxval);
-      }
+    const int32x4_t v_delta_neg = vmulq_n_s32(v_delta, delta_neg_mult);
+    for (int i = 0; i < width_neg; i++) {
+      const int32x4_t adj = hbd_lpf_round_shift11(
+          vmulq_n_s32(v_delta_neg, width_neg - i));
+      const uint16x4_t col = hbd_lpf_apply_u16x4(
+          hbd_gather_u16_4rows(s - (i + 1), pitch), adj, 1, v_max);
+      hbd_scatter_u16_4rows(s - (i + 1), pitch, col);
     }
   }
   if (!is_lossless_pos && width_pos < 4) {
-    for (int r = 0; r < 4; r++) {
-      uint16_t *base = s + r * pitch;
-      const int delta_pos = deltas[r] * delta_pos_mult;
-      for (int i = 0; i < width_pos; i++) {
-        uint16_t *p = base + i;
-        *p = (uint16_t)clamp(
-            *p - ROUND_POWER_OF_TWO(delta_pos * (width_pos - i),
-                                    3 + DF_SHIFT),
-            0, maxval);
-      }
+    const int32x4_t v_delta_pos = vmulq_n_s32(v_delta, delta_pos_mult);
+    for (int i = 0; i < width_pos; i++) {
+      const int32x4_t adj = hbd_lpf_round_shift11(
+          vmulq_n_s32(v_delta_pos, width_pos - i));
+      const uint16x4_t col = hbd_lpf_apply_u16x4(
+          hbd_gather_u16_4rows(s + i, pitch), adj, 0, v_max);
+      hbd_scatter_u16_4rows(s + i, pitch, col);
     }
   }
 

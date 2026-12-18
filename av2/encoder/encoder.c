@@ -5120,6 +5120,11 @@ static INLINE int compute_tip_direct_output_mode_RD(
     int search_step = 8;
     int coarse_stable = 0;
     const int allow_coarse_stop = !frame_is_kf_gf_arf(cpi);
+    // Without sub-PU MV refinement, chroma prediction does not depend on the
+    // luma plane. Synthesize luma first and defer both chroma planes until the
+    // luma RD bound accepts the offset.
+    const int defer_chroma = !is_any_mv_refinement_allowed_in_tip(cm);
+    const int num_planes = av2_num_planes(cm);
     while (search_step > 0) {
       const uint64_t prev_best_mv_as_int = best_mv.as_int;
       int64_t best_neighbor_sse = INT64_MAX;
@@ -5130,11 +5135,22 @@ static INLINE int compute_tip_direct_output_mode_RD(
         if (abs(ref_mv.as_mv.row) > 15 || abs(ref_mv.as_mv.col) > 15) continue;
 
         cm->tip_global_motion.as_int = ref_mv.as_int;
-        av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                            av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-        );
+        if (defer_chroma) {
+          av2_setup_tip_frame_plane_range(
+              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+              av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 0, 1,
+              0 /* extend_borders */);
+        } else {
+          av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+                              av2_enc_calc_subpel_params,
+                              0 /* copy_refined_mvs */);
+        }
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
-          loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
+          if (defer_chroma) {
+            loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, 1);
+          } else {
+            loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, num_planes);
+          }
         }
 
         int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
@@ -5146,8 +5162,17 @@ static INLINE int compute_tip_direct_output_mode_RD(
         if (luma_rdcost < best_neighbor_sse) best_neighbor_sse = luma_rdcost;
         // Chroma distortion is non-negative, so once the luma-only RD cost
         // already reaches the incumbent this offset cannot improve it. Skip
-        // both chroma plane scans in that case.
+        // both chroma planes and their synthesis in that case.
         if (luma_rdcost >= best_sse) continue;
+        if (defer_chroma) {
+          av2_setup_tip_frame_plane_range(
+              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+              av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 1,
+              num_planes, 1 /* extend_borders */);
+          if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
+            loop_filter_tip_frame(cm, &td->mb.e_mbd, 1, num_planes);
+          }
+        }
         this_sse +=
             avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
                            tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,

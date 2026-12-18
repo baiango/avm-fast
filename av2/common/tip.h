@@ -35,6 +35,14 @@ void av2_enc_setup_tip_motion_field(AV2_COMMON *cm);
 // backward reference frames, then fill the hole
 void av2_setup_tip_motion_field(AV2_COMMON *cm);
 
+// Generate a range of TIP frame planes (luma only or chroma only when the
+// planes are independent), optionally extending frame borders.
+void av2_setup_tip_frame_plane_range(
+    AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end, int extend_borders);
+
 // Generate the whole TIP frame with the temporal motion field
 void av2_setup_tip_frame(AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
                          CONV_BUF_TYPE *tmp_conv_dst,

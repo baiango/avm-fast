@@ -800,13 +800,12 @@ static AVM_INLINE void tip_component_setup_dst_planes(
                        tpl_col, NULL, subsampling_x, subsampling_y);
 }
 
-void av2_tip_setup_tip_frame_row(AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
-                                 int blk_col_start, int blk_row_end,
-                                 int blk_col_end, int mvs_stride,
-                                 int unit_blk_size, int max_allow_blk_size,
-                                 uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
-                                 CalcSubpelParamsFunc calc_subpel_params_func,
-                                 int copy_refined_mvs) {
+static void tip_setup_tip_frame_row_planes(
+    AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row, int blk_col_start,
+    int blk_row_end, int blk_col_end, int mvs_stride, int unit_blk_size,
+    int max_allow_blk_size, uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end) {
   TIP *tip_ref = &cm->tip_ref;
   const TPL_MV_REF *tpl_mvs_base = cm->tpl_mvs;
   int enable_tip_refinemv = cm->seq_params.enable_tip_refinemv;
@@ -849,7 +848,14 @@ void av2_tip_setup_tip_frame_row(AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
       mv[1] = cm->tip_global_motion.as_mv;
     }
 
-    for (int plane = 0; plane < av2_num_planes(cm); plane++) {
+    if (plane_start > 0) {
+      // Chroma-only pass after an independent luma synthesis: recreate the
+      // converted MVs that the luma plane would have left in xd->mv_refined.
+      xd->mv_refined[0].as_mv = convert_mv_to_1_16th_pel(&mv[0]);
+      xd->mv_refined[1].as_mv = convert_mv_to_1_16th_pel(&mv[1]);
+    }
+
+    for (int plane = plane_start; plane < plane_end; plane++) {
       if (plane == 0 && copy_refined_mvs) {
         REFINEMV_SUBMB_INFO *refinemv_subinfo = &xd->refinemv_subinfo[0];
         fill_subblock_refine_mv(refinemv_subinfo, blk_width, blk_height, mv[0],
@@ -912,49 +918,65 @@ void av2_tip_setup_tip_frame_row(AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
   }
 }
 
+void av2_tip_setup_tip_frame_row(AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
+                                 int blk_col_start, int blk_row_end,
+                                 int blk_col_end, int mvs_stride,
+                                 int unit_blk_size, int max_allow_blk_size,
+                                 uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
+                                 CalcSubpelParamsFunc calc_subpel_params_func,
+                                 int copy_refined_mvs) {
+  tip_setup_tip_frame_row_planes(
+      cm, xd, blk_row, blk_col_start, blk_row_end, blk_col_end, mvs_stride,
+      unit_blk_size, max_allow_blk_size, mc_buf, tmp_conv_dst,
+      calc_subpel_params_func, copy_refined_mvs, 0, av2_num_planes(cm));
+}
+
 // Frame processing for TIP
 static void tip_setup_tip_frame_plane(
     AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row_start, int blk_col_start,
     int blk_row_end, int blk_col_end, int mvs_stride, int unit_blk_size,
     int max_allow_blk_size, uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
-    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs) {
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end) {
   const int step = (unit_blk_size >> TMVP_MI_SZ_LOG2);
   for (int blk_row = blk_row_start; blk_row < blk_row_end; blk_row += step) {
-    av2_tip_setup_tip_frame_row(cm, xd, blk_row, blk_col_start, blk_row_end,
-                                blk_col_end, mvs_stride, unit_blk_size,
-                                max_allow_blk_size, mc_buf, tmp_conv_dst,
-                                calc_subpel_params_func, copy_refined_mvs);
+    tip_setup_tip_frame_row_planes(
+        cm, xd, blk_row, blk_col_start, blk_row_end, blk_col_end, mvs_stride,
+        unit_blk_size, max_allow_blk_size, mc_buf, tmp_conv_dst,
+        calc_subpel_params_func, copy_refined_mvs, plane_start, plane_end);
   }
 }
 
-static AVM_INLINE void tip_setup_tip_frame_planes(
-    AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row_start, int blk_col_start,
-    int blk_row_end, int blk_col_end, int mvs_stride, uint16_t **mc_buf,
-    CONV_BUF_TYPE *tmp_conv_dst, CalcSubpelParamsFunc calc_subpel_params_func,
-    int copy_refined_mvs) {
+void av2_setup_tip_frame_plane_range(
+    AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end, int extend_borders) {
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int mvs_cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
   int unit_blk_size = (get_unit_bsize_for_tip_frame(
                            cm->features.tip_frame_mode, cm->tip_interp_filter,
                            cm->seq_params.enable_tip_refinemv) == BLOCK_16X16)
                           ? 16
                           : 8;
-  tip_setup_tip_frame_plane(cm, xd, blk_row_start, blk_col_start, blk_row_end,
-                            blk_col_end, mvs_stride, unit_blk_size,
-                            MAX_BLOCK_SIZE_WITH_SAME_MV, mc_buf, tmp_conv_dst,
-                            calc_subpel_params_func, copy_refined_mvs);
+  tip_setup_tip_frame_plane(cm, xd, 0, 0, mvs_rows, mvs_cols, mvs_cols,
+                            unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, mc_buf,
+                            tmp_conv_dst, calc_subpel_params_func,
+                            copy_refined_mvs, plane_start, plane_end);
 
-  avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf, av2_num_planes(cm),
-                           cm->decoding);
+  if (extend_borders) {
+    avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf, av2_num_planes(cm),
+                             cm->decoding);
+  }
 }
 
 void av2_setup_tip_frame(AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
                          CONV_BUF_TYPE *tmp_conv_dst,
                          CalcSubpelParamsFunc calc_subpel_params_func,
                          int copy_refined_mvs) {
-  const int mvs_rows =
-      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
-  const int mvs_cols =
-      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
-  tip_setup_tip_frame_planes(cm, xd, 0, 0, mvs_rows, mvs_cols, mvs_cols, mc_buf,
-                             tmp_conv_dst, calc_subpel_params_func,
-                             copy_refined_mvs);
+  av2_setup_tip_frame_plane_range(cm, xd, mc_buf, tmp_conv_dst,
+                                  calc_subpel_params_func, copy_refined_mvs, 0,
+                                  av2_num_planes(cm), 1);
 }

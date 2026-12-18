@@ -217,6 +217,58 @@ static INLINE void sync_read(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
+#define AV2_LF_SAFE_COL_CACHE_SIZE 8
+
+typedef struct AV2LfSafeColCache {
+  int row[AV2_LF_SAFE_COL_CACHE_SIZE];
+  int plane[AV2_LF_SAFE_COL_CACHE_SIZE];
+  int safe_col[AV2_LF_SAFE_COL_CACHE_SIZE];
+  int next;
+} AV2LfSafeColCache;
+
+// Encoder-private sync_read with a per-pass cache of the last acquired safe
+// column for each producer row and plane. cur_sb_col is monotonic during a
+// pass, so a cached bound avoids rebuilding the mutex/condvar wait when the
+// vertical producer is ahead.
+static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
+                                 int plane, AV2LfSafeColCache *const cache) {
+#if CONFIG_MULTITHREAD
+  const int nsync = lf_sync->sync_range;
+  if (!r || (c & (nsync - 1))) return;
+  const int producer_row = r - 1;
+  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
+    if (cache->row[i] == producer_row && cache->plane[i] == plane &&
+        c <= cache->safe_col[i]) {
+      return;
+    }
+  }
+  pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][producer_row];
+  pthread_mutex_lock(mutex);
+  while (c > lf_sync->cur_sb_col[plane][producer_row] - nsync) {
+    pthread_cond_wait(&lf_sync->cond_[plane][producer_row], mutex);
+  }
+  const int safe_col = lf_sync->cur_sb_col[plane][producer_row] - nsync;
+  pthread_mutex_unlock(mutex);
+  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
+    if (cache->row[i] == producer_row && cache->plane[i] == plane) {
+      cache->safe_col[i] = safe_col;
+      return;
+    }
+  }
+  const int slot = cache->next;
+  cache->row[slot] = producer_row;
+  cache->plane[slot] = plane;
+  cache->safe_col[slot] = safe_col;
+  cache->next = (slot + 1) & (AV2_LF_SAFE_COL_CACHE_SIZE - 1);
+#else
+  (void)lf_sync;
+  (void)r;
+  (void)c;
+  (void)plane;
+  (void)cache;
+#endif  // CONFIG_MULTITHREAD
+}
+
 static INLINE void sync_write(AV2LfSync *const lf_sync, int r, int c,
                               const int sb_cols, int plane) {
 #if CONFIG_MULTITHREAD
@@ -382,6 +434,13 @@ static INLINE void thread_loop_filter_rows_enc(
       ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >> mib_size_log2;
   int mi_row, mi_col, plane, dir;
   int r, c;
+  AV2LfSafeColCache safe_cache;
+  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
+    safe_cache.row[i] = -1;
+    safe_cache.plane[i] = -1;
+    safe_cache.safe_col[i] = -1;
+  }
+  safe_cache.next = 0;
 
   while (1) {
     AV2LfMTInfo *cur_job_info = get_lf_job_info_enc(lf_sync);
@@ -415,11 +474,11 @@ static INLINE void thread_loop_filter_rows_enc(
 
           // Wait for vertical edge filtering of the top-right block to be
           // completed
-          sync_read(lf_sync, r, c, plane);
+          sync_read_enc(lf_sync, r, c, plane, &safe_cache);
 
           // Wait for vertical edge filtering of the right block to be
           // completed
-          sync_read(lf_sync, r + 1, c, plane);
+          sync_read_enc(lf_sync, r + 1, c, plane, &safe_cache);
 
           pd->dst.buf = dst_row;
           av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,

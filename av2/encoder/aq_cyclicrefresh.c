@@ -213,6 +213,36 @@ void av2_cyclic_refresh_update_segment(const AV2_COMP *cpi,
     }
 }
 
+static AVM_INLINE int count_refresh_segment(const unsigned char *map, int run,
+                                            int *seg2) {
+  int seg1_count = 0;
+  int seg2_count = 0;
+  int k = 0;
+#if defined(__ARM_NEON)
+  if (run >= 16) {
+    const uint8x16_t one = vdupq_n_u8(CR_SEGMENT_ID_BOOST1);
+    const uint8x16_t two = vdupq_n_u8(CR_SEGMENT_ID_BOOST2);
+    const uint8x16_t mask = vdupq_n_u8(1);
+    uint16x8_t acc1 = vdupq_n_u16(0);
+    uint16x8_t acc2 = vdupq_n_u16(0);
+    for (; k + 16 <= run; k += 16) {
+      const uint8x16_t v = vld1q_u8(map + k);
+      acc1 = vpadalq_u8(acc1, vandq_u8(vceqq_u8(v, one), mask));
+      acc2 = vpadalq_u8(acc2, vandq_u8(vceqq_u8(v, two), mask));
+    }
+    seg1_count = (int)vaddvq_u16(acc1);
+    seg2_count = (int)vaddvq_u16(acc2);
+  }
+#endif
+  for (; k < run; ++k) {
+    const unsigned char v = map[k];
+    seg1_count += (v == CR_SEGMENT_ID_BOOST1);
+    seg2_count += (v == CR_SEGMENT_ID_BOOST2);
+  }
+  *seg2 = seg2_count;
+  return seg1_count;
+}
+
 void av2_cyclic_refresh_postencode(AV2_COMP *const cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -234,15 +264,10 @@ void av2_cyclic_refresh_postencode(AV2_COMP *const cpi) {
       while (mi_col + run < mi_cols && mi[run] == mbmi) run++;
       const MV mv = mbmi->mv[0].as_mv;
       if (cm->seg.enabled) {
-        for (int k = 0; k < run; k++) {
-          int map_index = map_row_offset + mi_col + k;
-          if (cyclic_refresh_segment_id(seg_map[map_index]) ==
-              CR_SEGMENT_ID_BOOST1)
-            cr->actual_num_seg1_blocks++;
-          else if (cyclic_refresh_segment_id(seg_map[map_index]) ==
-                   CR_SEGMENT_ID_BOOST2)
-            cr->actual_num_seg2_blocks++;
-        }
+        int seg2_count;
+        cr->actual_num_seg1_blocks += count_refresh_segment(
+            seg_map + map_row_offset + mi_col, run, &seg2_count);
+        cr->actual_num_seg2_blocks += seg2_count;
       }
       // Accumulate low_content_frame.
       if (is_inter_block(mbmi, SHARED_PART) && abs(mv.row) < 16 &&

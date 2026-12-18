@@ -35,6 +35,8 @@ typedef struct {
   uint32_t *bucket_count;
   uint32_t *occupied;
   uint32_t num_occupied;
+  uint32_t *alt_counts;
+  int alt_active;
   uint32_t occupied_begin[1 << kBlockSizeBits];
   uint32_t occupied_num[1 << kBlockSizeBits];
   int crc_pos_ready;
@@ -263,6 +265,7 @@ void av2_hash_table_destroy(hash_table *p_hash_table) {
     return;
   }
   av2_hash_table_clear_all(p_hash_table);
+  avm_free(impl->alt_counts);
   avm_free(impl->bucket_offset);
   avm_free(impl->bucket_count);
   avm_free(impl->occupied);
@@ -395,6 +398,63 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
   }
 }
 
+
+static int hash_primary_keys_repetitive(const uint32_t *src_hash0,
+                                        const int8_t *same0,
+                                        const int8_t *same1,
+                                        const uint32_t (*crc_tab)[256],
+                                        int pic_width, int x_end, int y_end,
+                                        int block_size, int src_size,
+                                        int quad_size) {
+  const int size_minus_1 = block_size - 1;
+  const uint32_t crc_mask = (1u << kSrcBits) - 1;
+  uint32_t pilot[64];
+  int n = 0;
+  for (int y_pos = 0; y_pos < y_end && n < 64; y_pos++) {
+    const int row = y_pos * pic_width;
+    const int y_aligned = ((y_pos & size_minus_1) == 0);
+    for (int x_pos = 0; x_pos < x_end && n < 64; x_pos++) {
+      const int idx = row + x_pos;
+      const int8_t s0 = same0[idx] & same0[idx + quad_size] &
+                        same0[idx + src_size] &
+                        same0[idx + src_size * pic_width] &
+                        same0[idx + src_size * pic_width + quad_size] &
+                        same0[idx + src_size * pic_width + src_size];
+      const int8_t s1 = same1[idx] & same1[idx + src_size] &
+                        same1[idx + quad_size * pic_width] &
+                        same1[idx + quad_size * pic_width + src_size] &
+                        same1[idx + src_size * pic_width] &
+                        same1[idx + src_size * pic_width + src_size];
+      if ((((int)s0 | (int)s1) != 0) &&
+          !(y_aligned && ((x_pos & size_minus_1) == 0))) {
+        continue;
+      }
+      uint32_t msg[4] = {
+        src_hash0[idx], src_hash0[idx + src_size],
+        src_hash0[idx + src_size * pic_width],
+        src_hash0[idx + src_size * pic_width + src_size]
+      };
+      pilot[n++] = crc_fold_16(crc_tab, (const uint8_t *)msg) & crc_mask;
+    }
+  }
+  if (n < 8) return 0;
+  for (int i = 1; i < n; i++) {
+    const uint32_t v = pilot[i];
+    int j = i - 1;
+    while (j >= 0 && pilot[j] > v) {
+      pilot[j + 1] = pilot[j];
+      j--;
+    }
+    pilot[j + 1] = v;
+  }
+  int max_run = 1, run = 1;
+  for (int i = 1; i < n; i++) {
+    run = (pilot[i] == pilot[i - 1]) ? run + 1 : 1;
+    if (run > max_run) max_run = run;
+  }
+  return max_run >= 8 && max_run * 4 >= n;
+}
+
 void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
                                    const YV12_BUFFER_CONFIG *picture,
                                    int block_size,
@@ -418,12 +478,34 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
   const int quad_size = block_size >> 2;
   const int crc_mask = (1 << kSrcBits) - 1;
   uint32_t *key_counts = NULL;
+  int use_alt = 0;
   if (count_keys) {
     const int add_value = hash_block_size_to_index(block_size);
     assert(add_value >= 0);
     assert(impl != NULL);
     key_counts = impl->bucket_count + (add_value << kSrcBits);
     memset(key_counts, 0, (size_t)(1 << kSrcBits) * sizeof(key_counts[0]));
+    use_alt = use_pos_tables &&
+              hash_primary_keys_repetitive(
+                  src_pic_block_hash[0], src_pic_block_same_info[0],
+                  src_pic_block_same_info[1], impl->crc_pos[0], pic_width,
+                  x_end, y_end, block_size, src_size, quad_size);
+    if (use_alt) {
+      if (impl->alt_counts == NULL) {
+        impl->alt_counts = (uint32_t *)avm_malloc(
+            (size_t)(1 << kSrcBits) * sizeof(impl->alt_counts[0]));
+      }
+      if (impl->alt_counts != NULL) {
+        memset(impl->alt_counts, 0,
+               (size_t)(1 << kSrcBits) * sizeof(impl->alt_counts[0]));
+        impl->alt_active = 1;
+      } else {
+        use_alt = 0;
+        impl->alt_active = 0;
+      }
+    } else {
+      impl->alt_active = 0;
+    }
   }
 
   uint32_t p[4];
@@ -445,6 +527,7 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
 #endif
 
   int pos = 0;
+  int alt_parity = 0;
   for (int y_pos = 0; y_pos < y_end; y_pos++) {
     const int y_aligned = ((y_pos & size_minus_1) == 0);
     int x_pos = 0;
@@ -519,7 +602,14 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
         if (key_counts != NULL) {
           for (int t = 0; t < 32; t++) {
             const int pidx = idx + t;
-            if (out_same2[pidx]) key_counts[dst0[pidx] & crc_mask]++;
+            if (out_same2[pidx]) {
+              const uint32_t hk = dst0[pidx] & crc_mask;
+              if (use_alt && (alt_parity++ & 1)) {
+                impl->alt_counts[hk]++;
+              } else {
+                key_counts[hk]++;
+              }
+            }
           }
         }
       }
@@ -547,7 +637,12 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
               : av2_get_crc_value(calc_2, (uint8_t *)p, length);
 
       if (key_counts != NULL && out_same2[idx]) {
-        key_counts[hash0 & crc_mask]++;
+        const uint32_t hk = hash0 & crc_mask;
+        if (use_alt && (alt_parity++ & 1)) {
+          impl->alt_counts[hk]++;
+        } else {
+          key_counts[hk]++;
+        }
       }
     }
     pos += pic_width;
@@ -580,6 +675,14 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   // The scatter below keeps the original x-major, y-inner insertion order,
   // so bucket hit order is unchanged.
   uint32_t *const counts = impl->bucket_count + add_base;
+  if (impl->alt_active) {
+    uint32_t *const alt = impl->alt_counts;
+    for (int k = 0; k < num_keys; k++) {
+      counts[k] += alt[k];
+      alt[k] = 0;
+    }
+    impl->alt_active = 0;
+  }
 
   const uint32_t occupied_begin = impl->num_occupied;
   uint32_t call_total = 0;

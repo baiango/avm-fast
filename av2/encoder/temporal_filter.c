@@ -1643,7 +1643,8 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   uint16_t *pred = avm_memalign(32, num_planes * mb_pels * sizeof(uint16_t));
   uint32_t *accum = avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
   uint16_t *count = avm_memalign(16, num_planes * mb_pels * sizeof(uint16_t));
-  memset(pred, 0, num_planes * mb_pels * sizeof(pred[0]));
+  // pred is fully written for each active plane rectangle before it is read;
+  // the unused chroma gaps between plane strides are never accessed.
 #if defined(__ARM_NEON)
   uint32_t *square_diff =
       avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
@@ -1672,8 +1673,16 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
             frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
             accum, count);
       } else {
-        memset(accum, 0, num_planes * mb_pels * sizeof(accum[0]));
-        memset(count, 0, num_planes * mb_pels * sizeof(count[0]));
+        int plane_offset = 0;
+        for (int plane = 0; plane < num_planes; ++plane) {
+          const int plane_h = mb_height >> mbd->plane[plane].subsampling_y;
+          const int plane_w = mb_width >> mbd->plane[plane].subsampling_x;
+          memset(accum + plane_offset, 0,
+                 plane_h * plane_w * sizeof(accum[0]));
+          memset(count + plane_offset, 0,
+                 plane_h * plane_w * sizeof(count[0]));
+          plane_offset += mb_pels;
+        }
       }
       MV ref_mv = kZeroMv;  // Reference motion vector passed down along frames.
       // Perform temporal filtering frame by frame.

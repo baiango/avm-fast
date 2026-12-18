@@ -792,6 +792,30 @@ static AVM_FORCE_INLINE void tcq_q1_prepare_cache(int dqv, int log_scale,
   q->mul = scale * scale;
 }
 
+typedef struct {
+  int dqv;
+  int log_scale;
+  int valid;
+  tcq_q1_dq_t q;
+} tcq_q1_cache_entry_t;
+
+// Worker-local Q1 tables: a constant QP repeats the same dequant/log_scale
+// pair across transforms, so DC and AC entries are updated independently.
+static _Thread_local tcq_q1_cache_entry_t tcq_q1_dc_cache;
+static _Thread_local tcq_q1_cache_entry_t tcq_q1_ac_cache;
+
+static AVM_FORCE_INLINE void tcq_q1_get_cached(int dqv, int log_scale,
+                                               tcq_q1_cache_entry_t *entry,
+                                               tcq_q1_dq_t *q) {
+  if (!entry->valid || entry->dqv != dqv || entry->log_scale != log_scale) {
+    tcq_q1_prepare_cache(dqv, log_scale, &entry->q);
+    entry->dqv = dqv;
+    entry->log_scale = log_scale;
+    entry->valid = 1;
+  }
+  *q = entry->q;
+}
+
 // Equivalent to av2_pre_quant_q1_c() with the dequant candidates supplied:
 // deltaDist = ((abs - dq)^2 - abs^2) * mul = dq * (dq - 2*abs) * mul.
 static AVM_FORCE_INLINE void tcq_pre_quant_q1_cached(
@@ -1623,8 +1647,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
   tcq_q1_dq_t q1_dc, q1_ac;
   const int plain_dequant = iqmatrix == NULL;
   if (plain_dequant) {
-    tcq_q1_prepare_cache(dequant[0], log_scale, &q1_dc);
-    tcq_q1_prepare_cache(dequant[1], log_scale, &q1_ac);
+    tcq_q1_get_cached(dequant[0], log_scale, &tcq_q1_dc_cache, &q1_dc);
+    tcq_q1_get_cached(dequant[1], log_scale, &tcq_q1_ac_cache, &q1_ac);
   }
 
   // Handle default region.

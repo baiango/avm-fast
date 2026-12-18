@@ -292,6 +292,14 @@ typedef struct {
   int *shared_mv_row;
   int *shared_mv_col;
   unsigned char *shared_mv_valid;
+  // Retained half-scale planes for large-offset first-pass searches.
+  uint16_t *pyramid_src;
+  uint16_t *pyramid_ref;
+  int pyramid_cap;
+  int pyramid_stride;
+  int pyramid_w;
+  int pyramid_h;
+  int pyramid_frame;
 } FirstPassData;
 
 struct AV2_COMP;

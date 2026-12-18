@@ -889,6 +889,128 @@ static AVM_INLINE int firstpass_error_at_mv(AV2_COMP *cpi, MACROBLOCK *x,
          NEW_MV_MODE_PENALTY;
 }
 
+#define PYRAMID_LARGE_OFFSET_THRESH 32
+
+static void firstpass_downsample_half(const YV12_BUFFER_CONFIG *src,
+                                      uint16_t *dst, int dst_stride,
+                                      int hw, int hh) {
+  const int w = src->y_crop_width;
+  const int h = src->y_crop_height;
+  const int stride = src->y_stride;
+  for (int y = 0; y < hh; ++y) {
+    const int sy = 2 * y;
+    const int sy1 = AVMMIN(sy + 1, h - 1);
+    const uint16_t *r0 = src->y_buffer + sy * stride;
+    const uint16_t *r1 = src->y_buffer + sy1 * stride;
+    uint16_t *out = dst + y * dst_stride;
+    for (int x = 0; x < hw; ++x) {
+      const int sx = 2 * x;
+      const int sx1 = AVMMIN(sx + 1, w - 1);
+      out[x] = (uint16_t)((r0[sx] + r0[sx1] + r1[sx] + r1[sx1] + 2) >> 2);
+    }
+  }
+}
+
+static int build_firstpass_pyramid(AV2_COMP *cpi,
+                                   const YV12_BUFFER_CONFIG *last_frame) {
+  AV2_COMMON *const cm = &cpi->common;
+  FirstPassData *const fpd = &cpi->firstpass_data;
+  const YV12_BUFFER_CONFIG *const src = cpi->source;
+  if (src == NULL || last_frame == NULL) return 0;
+  const int w = src->y_crop_width;
+  const int h = src->y_crop_height;
+  if (w < 32 || h < 32 || last_frame->y_crop_width != w ||
+      last_frame->y_crop_height != h) {
+    return 0;
+  }
+  const int hw = (w + 1) >> 1;
+  const int hh = (h + 1) >> 1;
+  const int frame_number = (int)cm->current_frame.frame_number;
+  if (fpd->pyramid_frame == frame_number && fpd->pyramid_src != NULL &&
+      fpd->pyramid_ref != NULL && fpd->pyramid_w == hw &&
+      fpd->pyramid_h == hh) {
+    return 1;
+  }
+  const int stride = (hw + 15) & ~15;
+  const int need = hh * stride;
+  if (fpd->pyramid_cap < need) {
+    avm_free(fpd->pyramid_src);
+    fpd->pyramid_src = NULL;
+    avm_free(fpd->pyramid_ref);
+    fpd->pyramid_ref = NULL;
+    fpd->pyramid_cap = 0;
+    CHECK_MEM_ERROR(cm, fpd->pyramid_src,
+                    (uint16_t *)avm_malloc(need * sizeof(uint16_t)));
+    CHECK_MEM_ERROR(cm, fpd->pyramid_ref,
+                    (uint16_t *)avm_malloc(need * sizeof(uint16_t)));
+    fpd->pyramid_cap = need;
+  }
+  firstpass_downsample_half(src, fpd->pyramid_src, stride, hw, hh);
+  firstpass_downsample_half(last_frame, fpd->pyramid_ref, stride, hw, hh);
+  fpd->pyramid_stride = stride;
+  fpd->pyramid_w = hw;
+  fpd->pyramid_h = hh;
+  fpd->pyramid_frame = frame_number;
+  return 1;
+}
+
+static AVM_INLINE int pyramid_sad8(const uint16_t *a, int a_stride,
+                                   const uint16_t *b, int b_stride) {
+  int sum = 0;
+  for (int y = 0; y < 8; ++y) {
+    const uint16_t *ar = a + y * a_stride;
+    const uint16_t *br = b + y * b_stride;
+    for (int x = 0; x < 8; ++x) sum += abs((int)ar[x] - (int)br[x]);
+  }
+  return sum;
+}
+
+static int firstpass_pyramid_coarse(const AV2_COMP *cpi, int x_px,
+                                    int y_px) {
+  const FirstPassData *const fpd = &cpi->firstpass_data;
+  const int stride = fpd->pyramid_stride;
+  const int hw = fpd->pyramid_w;
+  const int hh = fpd->pyramid_h;
+  const int xh = x_px >> 1;
+  const int yh = y_px >> 1;
+  if (xh + 8 > hw || yh + 8 > hh) return 0;
+  int dx = 0, dy = 0;
+  int best = pyramid_sad8(fpd->pyramid_src + yh * stride + xh, stride,
+                          fpd->pyramid_ref + yh * stride + xh, stride);
+  const int zero_sad = best;
+  static const int dirs[8][2] = {
+    { -1, -1 }, { 0, -1 }, { 1, -1 }, { 1, 0 },
+    { 1, 1 },   { 0, 1 },  { -1, 1 }, { -1, 0 }
+  };
+  for (int step = 16; step >= 1; step >>= 1) {
+    for (int iter = 0; iter < 8; ++iter) {
+      int improved = 0;
+      for (int d = 0; d < 8; ++d) {
+        const int ndx = dx + dirs[d][0] * step;
+        const int ndy = dy + dirs[d][1] * step;
+        const int rx = xh + ndx;
+        const int ry = yh + ndy;
+        if (rx < 0 || ry < 0 || rx + 8 > hw || ry + 8 > hh) continue;
+        const int sad = pyramid_sad8(fpd->pyramid_src + yh * stride + xh,
+                                     stride, fpd->pyramid_ref + ry * stride + rx,
+                                     stride);
+        if (sad < best) {
+          best = sad;
+          dx = ndx;
+          dy = ndy;
+          improved = 1;
+        }
+      }
+      if (!improved) break;
+    }
+  }
+  if (dx == 0 && dy == 0) return 0;
+  if (best * 4 >= zero_sad * 3) return 0;
+  if (dy * 2 < -2048 || dy * 2 > 2047 || dx * 2 < -2048 || dx * 2 > 2047)
+    return 0;
+  return (dx << 16) | (dy & 0xffff);
+}
+
 // Computes and returns the inter prediction error from the last frame.
 // Computes inter prediction errors from the golden and alt ref frams and
 // Updates stats accordingly.
@@ -984,9 +1106,49 @@ static int firstpass_inter_prediction(
         used_shared = 1;
       }
     }
+    int used_pyramid = 0;
+    const FULLPEL_MV ref_full_mv = get_fullmv_from_mv(best_ref_mv);
+    if (!used_shared && bsize == BLOCK_16X16 &&
+        (abs(ref_full_mv.row) >= PYRAMID_LARGE_OFFSET_THRESH ||
+         abs(ref_full_mv.col) >= PYRAMID_LARGE_OFFSET_THRESH) &&
+        build_firstpass_pyramid(cpi, last_frame)) {
+      const int packed =
+          firstpass_pyramid_coarse(cpi, mb_col * 16, mb_row * 16);
+      if (packed != 0) {
+        int py_col = (int16_t)(packed & 0xffff);
+        int py_row = (int16_t)(packed >> 16);
+        FULLPEL_MV start_mv;
+        start_mv.row = (int16_t)(py_row * 2);
+        start_mv.col = (int16_t)(py_col * 2);
+        full_pel_lower_mv_precision(&start_mv, search_cache->pb_mv_precision);
+        FULLPEL_MOTION_SEARCH_PARAMS *ms_params =
+            firstpass_get_ms_params(cpi, x, best_ref_mv, search_cache);
+        if (start_mv.col < ms_params->mv_limits.col_min)
+          start_mv.col = ms_params->mv_limits.col_min;
+        if (start_mv.col > ms_params->mv_limits.col_max)
+          start_mv.col = ms_params->mv_limits.col_max;
+        if (start_mv.row < ms_params->mv_limits.row_min)
+          start_mv.row = ms_params->mv_limits.row_min;
+        if (start_mv.row > ms_params->mv_limits.row_max)
+          start_mv.row = ms_params->mv_limits.row_max;
+        const int small_step = AVMMAX(0, search_cache->step_param - 2);
+        FULLPEL_MV local_mv;
+        int local_err = av2_full_pixel_search(start_mv, ms_params, small_step,
+                                              NULL, &local_mv, NULL);
+        if (local_err < INT_MAX) {
+          local_err = firstpass_error_at_mv(cpi, x, best_ref_mv, local_mv,
+                                            search_cache);
+          if (local_err < motion_error) {
+            motion_error = local_err;
+            mv = local_mv;
+            used_pyramid = 1;
+          }
+        }
+      }
+    }
     // Test last reference frame using the previous best mv as the
     // starting point (best reference) for the search.
-    if (!used_shared) {
+    if (!used_shared && !used_pyramid) {
       first_pass_motion_search(cpi, x, best_ref_mv, &mv, &motion_error,
                                search_cache);
     }
@@ -1319,6 +1481,14 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   firstpass_data->shared_mv_col = NULL;
   avm_free(firstpass_data->shared_mv_valid);
   firstpass_data->shared_mv_valid = NULL;
+  avm_free(firstpass_data->pyramid_src);
+  firstpass_data->pyramid_src = NULL;
+  avm_free(firstpass_data->pyramid_ref);
+  firstpass_data->pyramid_ref = NULL;
+  firstpass_data->pyramid_cap = 0;
+  firstpass_data->pyramid_w = 0;
+  firstpass_data->pyramid_h = 0;
+  firstpass_data->pyramid_frame = -1;
   firstpass_data->mb_count_capacity = 0;
 }
 

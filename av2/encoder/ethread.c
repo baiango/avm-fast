@@ -705,6 +705,12 @@ static int enc_worker_hook(void *arg1, void *arg2) {
         cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
   }
 
+  // Reset the worker-private MV banks here rather than serially before launch
+  // so each owner thread clears its own pages. Row-MT also resets them per
+  // encoded row; this covers each whole tile for tile-MT.
+  reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
+                     &thread_data->td->mb.e_mbd.warp_param_bank);
+
   for (t = thread_data->start; t < tile_rows * tile_cols; t += num_workers) {
     int tile_row = t / tile_cols;
     int tile_col = t % tile_cols;
@@ -967,6 +973,11 @@ static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
                        error_info.detail);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+typedef unsigned int row_mt_u32x4 __attribute__(
+    (vector_size(16), aligned(4), may_alias));
+#endif
+
 // Merged FRAME_COUNTS reduction: keep a cache-sized destination chunk hot
 // while adding every worker's copy, in the same order as the old per-worker
 // reductions. FRAME_COUNTS consists solely of unsigned int members.
@@ -976,18 +987,35 @@ static AVM_INLINE void accumulate_frame_counts_workers(
   if (num_worker_counts == 0) return;
   unsigned int *const acc = (unsigned int *)acc_counts;
   const size_t n_counts = sizeof(FRAME_COUNTS) / sizeof(unsigned int);
-  enum { ACCUM_CHUNK_INTS = 256 };
-  unsigned int chunk[ACCUM_CHUNK_INTS];
-  for (size_t base = 0; base < n_counts; base += ACCUM_CHUNK_INTS) {
-    const size_t len = (n_counts - base < (size_t)ACCUM_CHUNK_INTS)
-                           ? n_counts - base
-                           : (size_t)ACCUM_CHUNK_INTS;
-    memcpy(chunk, acc + base, len * sizeof(*chunk));
+  enum { ACCUM_STRIP_INTS = 16 };
+  size_t base = 0;
+#if defined(__GNUC__) || defined(__clang__)
+  for (; base + ACCUM_STRIP_INTS <= n_counts; base += ACCUM_STRIP_INTS) {
+    row_mt_u32x4 dst0 = *(const row_mt_u32x4 *)(acc + base + 0);
+    row_mt_u32x4 dst1 = *(const row_mt_u32x4 *)(acc + base + 4);
+    row_mt_u32x4 dst2 = *(const row_mt_u32x4 *)(acc + base + 8);
+    row_mt_u32x4 dst3 = *(const row_mt_u32x4 *)(acc + base + 12);
+    for (int w = 0; w < num_worker_counts; ++w) {
+      const unsigned int *const cnt =
+          (const unsigned int *)worker_counts[w] + base;
+      dst0 += *(const row_mt_u32x4 *)(cnt + 0);
+      dst1 += *(const row_mt_u32x4 *)(cnt + 4);
+      dst2 += *(const row_mt_u32x4 *)(cnt + 8);
+      dst3 += *(const row_mt_u32x4 *)(cnt + 12);
+    }
+    *(row_mt_u32x4 *)(acc + base + 0) = dst0;
+    *(row_mt_u32x4 *)(acc + base + 4) = dst1;
+    *(row_mt_u32x4 *)(acc + base + 8) = dst2;
+    *(row_mt_u32x4 *)(acc + base + 12) = dst3;
+  }
+#endif
+  for (; base < n_counts; ++base) {
+    unsigned int sum = acc[base];
     for (int w = 0; w < num_worker_counts; ++w) {
       const unsigned int *const cnt = (const unsigned int *)worker_counts[w];
-      for (size_t i = 0; i < len; ++i) chunk[i] += cnt[base + i];
+      sum += cnt[base];
     }
-    memcpy(acc + base, chunk, len * sizeof(*chunk));
+    acc[base] = sum;
   }
 }
 

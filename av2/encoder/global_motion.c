@@ -203,7 +203,6 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
         const int64_t block_error = highbd_warp_block_error(
             wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j, i,
             warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp, &conv_params);
-        active_blocks[b].warp_error = block_error;
         partial_sum += block_error;
         sampled++;
         if (partial_sum > best_error) return INT64_MAX;
@@ -213,20 +212,32 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
         const int64_t estimated = partial_sum * num_active_blocks / sampled;
         if (estimated > best_error + best_error / 5) return INT64_MAX;
       }
+      gm_sumerr = partial_sum;
+      for (int b = 0; b < num_active_blocks; b += 4) {
+        for (int off = 1; off < 4 && b + off < num_active_blocks; ++off) {
+          const int k = b + off;
+          const int j = active_blocks[k].x;
+          const int i = active_blocks[k].y;
+          const int warp_w = AVMMIN(active_blocks[k].w, ref_width - j);
+          const int warp_h = AVMMIN(active_blocks[k].h, ref_height - i);
+          const int64_t block_error = highbd_warp_block_error(
+              wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j,
+              i, warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp,
+              &conv_params);
+          gm_sumerr += block_error;
+          if (gm_sumerr > best_error) return INT64_MAX;
+        }
+      }
+      return gm_sumerr;
     }
     for (int b = 0; b < num_active_blocks; ++b) {
-      int64_t block_error;
-      if (two_pass && (b % 4) == 0) {
-        block_error = active_blocks[b].warp_error;
-      } else {
-        const int j = active_blocks[b].x;
-        const int i = active_blocks[b].y;
-        const int warp_w = AVMMIN(active_blocks[b].w, ref_width - j);
-        const int warp_h = AVMMIN(active_blocks[b].h, ref_height - i);
-        block_error = highbd_warp_block_error(
-            wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j, i,
-            warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp, &conv_params);
-      }
+      const int j = active_blocks[b].x;
+      const int i = active_blocks[b].y;
+      const int warp_w = AVMMIN(active_blocks[b].w, ref_width - j);
+      const int warp_h = AVMMIN(active_blocks[b].h, ref_height - i);
+      const int64_t block_error = highbd_warp_block_error(
+          wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j, i,
+          warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp, &conv_params);
       gm_sumerr += block_error;
       if (gm_sumerr > best_error) return INT64_MAX;
     }

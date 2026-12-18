@@ -1013,6 +1013,9 @@ void av2_cfl_predict_block(bool seq_enable_cfl_intra, bool seq_enable_mhccp,
     alpha_q3 *= (1 << CFL_ADD_BITS_ALPHA);
   }
 
+  // With a zero slope the predictor already holds the clipped DC prediction.
+  if (alpha_q3 == 0) return;
+
   assert((tx_size_high[tx_size] - 1) * CFL_BUF_LINE + tx_size_wide[tx_size] <=
          CFL_BUF_SQUARE);
 

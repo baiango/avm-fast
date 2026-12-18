@@ -683,6 +683,24 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
 
   assert(scaled_mv_diff.col <= shell_index);
   assert(IMPLIES(shell_index == 0, scaled_mv_diff.col == 0));
+
+  // A one-axis displacement outside the small cache has pair index zero, so
+  // its column cost is the stop price of the first greater-flag bit plus the
+  // known side index.  The nonzero component is always the larger one.
+  if (shell_index > MV_SMALL_COST_RADIUS &&
+      (mv_diff.row == 0 || mv_diff.col == 0)) {
+    total_cost +=
+        cost_view->col_mv_greater_flags_costs[MAX_COL_TRUNCATED_UNARY_VAL][0];
+    const int context_index = shell_entry >> MV_SHELL_CTX_SHIFT;
+    assert(context_index >= 0 && context_index < NUM_CTX_COL_MV_INDEX);
+    total_cost +=
+        cost_view->col_mv_index_cost[context_index][scaled_mv_diff.col != 0];
+    const int row_cat = (mv_diff.row > 0) - (mv_diff.row < 0) + 1;
+    const int col_cat = (mv_diff.col > 0) - (mv_diff.col < 0) + 1;
+    total_cost += cost_view->sign_cost_grid[row_cat * 3 + col_cat];
+    return total_cost;
+  }
+
   // Compute cost of column
   // For a given shell_index compute the cost of col_mvd
   int col_cost = 0;

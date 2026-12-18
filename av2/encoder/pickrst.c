@@ -536,7 +536,7 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
       is_uv && cm->seq_params.subsampling_y, bit_depth, filter_src,
       filter_src_stride, rsc->dst->buffers[plane], rsc->dst->strides[is_uv],
       rsc->plane_width, cm->seq_params.disable_loopfilters_across_tiles,
-      optimized_lr, 1);
+      optimized_lr);
 
   return sse_restoration_unit(limits, rsc->src, rsc->dst, plane);
 }

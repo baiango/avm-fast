@@ -11,6 +11,10 @@
  */
 #include <assert.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "av2/common/cost.h"
 #include "av2/common/entropy.h"
 
@@ -385,24 +389,44 @@ void av2_cost_tokens_from_cdf(int *costs, const avm_cdf_prob *cdf,
       return;
     }
   }
-  if (inv_map != NULL) {
-    avm_cdf_prob p0 = CDF_PROB_TOP;
-    int *restrict dst = costs;
-    const int *restrict map = inv_map;
-    for (int i = 0; i < nsym; i++) {
-      const avm_cdf_prob p1 = get_adjusted_prob(cdf[i], i, nsym);
-      const avm_cdf_prob p15 = p0 - p1;
-      p0 = p1;
-      dst[map[i]] = av2_cost_symbol_adjusted(p15);
-    }
-    return;
-  }
-  avm_cdf_prob p0 = CDF_PROB_TOP;
   int *restrict dst = costs;
-  for (int i = 0; i < nsym; i++) {
+  const int *restrict map = inv_map;
+  avm_cdf_prob p0 = CDF_PROB_TOP;
+  int i = 0;
+#if defined(__ARM_NEON)
+  if (nsym >= 8) {
+    const uint16_t *const inc = av2_prob_inc_tbl[nsym - 2];
+    const uint16x8_t cdf_mask =
+        vdupq_n_u16((uint16_t)~((1u << EC_PROB_SHIFT) - 1u));
+    const uint16x8_t max_idx = vdupq_n_u16(4096);
+    for (; i + 8 <= nsym; i += 8) {
+      const uint16x8_t c = vld1q_u16(cdf + i);
+      const uint16x8_t inc8 = vld1q_u16(inc + i);
+      const uint16x8_t p1v = vaddq_u16(
+          vandq_u16(c, cdf_mask), vshlq_n_u16(inc8, EC_PROB_SHIFT - 4));
+      const uint16x8_t p0v = vextq_u16(vdupq_n_u16(p0), p1v, 7);
+      const uint16x8_t idxv =
+          vminq_u16(vshrq_n_u16(vsubq_u16(p0v, p1v), 3), max_idx);
+      uint16_t idx[8];
+      vst1q_u16(idx, idxv);
+      if (map) {
+        for (int k = 0; k < 8; ++k)
+          dst[map[i + k]] = av2_adjusted_prob_cost[idx[k]];
+      } else {
+        for (int k = 0; k < 8; ++k) dst[i + k] = av2_adjusted_prob_cost[idx[k]];
+      }
+      p0 = (avm_cdf_prob)vgetq_lane_u16(p1v, 7);
+    }
+  }
+#endif
+  for (; i < nsym; i++) {
     const avm_cdf_prob p1 = get_adjusted_prob(cdf[i], i, nsym);
     const avm_cdf_prob p15 = p0 - p1;
     p0 = p1;
-    dst[i] = av2_cost_symbol_adjusted(p15);
+    if (map) {
+      dst[map[i]] = av2_cost_symbol_adjusted(p15);
+    } else {
+      dst[i] = av2_cost_symbol_adjusted(p15);
+    }
   }
 }

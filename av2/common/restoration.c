@@ -2779,25 +2779,15 @@ static uint16_t *prepare_lru_stripe_buf(
       dst_col = -border;
       row_bytes = new_data_w * (int)sizeof(uint16_t);
     }
-    memcpy(stripe_buf_tl + k * new_data_stride + dst_col, src_row, row_bytes);
-  }
-
-  if (!tile_boundary_left && !tile_boundary_right) return stripe_buf_tl;
-
-  if (tile_boundary_left) {
-    uint16_t *d = stripe_buf_tl - border * new_data_stride - border;
-    for (int i = 0; i < stripe_h + 2 * border; ++i) {
-      // Replicate
-      avm_memset16(d + i * new_data_stride, *(d + i * new_data_stride + border),
-                   border);
-    }
-  }
-  if (tile_boundary_right) {
-    uint16_t *d = stripe_buf_tl + lru_width - border * new_data_stride;
-    for (int i = 0; i < stripe_h + 2 * border; ++i) {
-      // Replicate
-      avm_memset16(d + i * new_data_stride, *(d + i * new_data_stride - 1),
-                   border);
+    uint16_t *dst_row = stripe_buf_tl + k * new_data_stride;
+    memcpy(dst_row + dst_col, src_row, row_bytes);
+    if (in_initial) {
+      if (tile_boundary_left) {
+        avm_memset16(dst_row - border, dst_row[0], border);
+      }
+      if (tile_boundary_right) {
+        avm_memset16(dst_row + lru_width, dst_row[lru_width - 1], border);
+      }
     }
   }
   return stripe_buf_tl;

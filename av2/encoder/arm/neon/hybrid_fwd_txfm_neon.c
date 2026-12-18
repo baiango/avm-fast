@@ -379,6 +379,19 @@ static INLINE int32x4_t cctx_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
   return vcombine_s32(r_lo, r_hi);
 }
 
+static INLINE int32x4_t cctx_2x4_s32(int32x4_t a, int32x4_t b, int m0, int m1,
+                                     int32x4_t min_v, int32x4_t max_v) {
+  int32x4_t v = vmulq_n_s32(a, m0);
+  v = vmlaq_n_s32(v, b, m1);
+  const int32x4_t sign = vshrq_n_s32(v, 31);
+  const int32x4_t abs_v = vsubq_s32(veorq_s32(v, sign), sign);
+  const int32x4_t r = vshrq_n_s32(
+      vaddq_s32(abs_v, vdupq_n_s32((1 << CCTX_PREC_BITS) >> 1)),
+      CCTX_PREC_BITS);
+  const int32x4_t sr = vsubq_s32(veorq_s32(r, sign), sign);
+  return vminq_s32(vmaxq_s32(sr, min_v), max_v);
+}
+
 void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
                                         tran_low_t *coeff_c2, TX_SIZE tx_size,
                                         CctxType cctx_type, const int bd) {
@@ -393,12 +406,48 @@ void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
   const int32x2_t min_v = vdup_n_s32(-(1 << (7 + bd)));
   const int32x2_t max_v = vdup_n_s32((1 << (7 + bd)) - 1);
 
+  // Bound both rotated outputs: the row absolute sums are equal for a
+  // rotation, so a single shared maximum magnitude certifies 32-bit rounding.
+  uint32x4_t vmax = vdupq_n_u32(0);
   int i = 0;
   for (; i + 4 <= ncoeffs; i += 4) {
     const int32x4_t c1 = vld1q_s32(src_c1 + i);
     const int32x4_t c2 = vld1q_s32(src_c2 + i);
-    vst1q_s32(src_c1 + i, cctx_2x4(c1, c2, m0, m1, min_v, max_v));
-    vst1q_s32(src_c2 + i, cctx_2x4(c1, c2, -m1, m0, min_v, max_v));
+    vmax = vmaxq_u32(vmax, vreinterpretq_u32_s32(vabsq_s32(c1)));
+    vmax = vmaxq_u32(vmax, vreinterpretq_u32_s32(vabsq_s32(c2)));
+  }
+  uint64_t max_abs = vmaxvq_u32(vmax);
+  for (; i < ncoeffs; i++) {
+    int64_t a = src_c1[i];
+    int64_t b = src_c2[i];
+    uint64_t ma = a < 0 ? (uint64_t)(-a) : (uint64_t)a;
+    uint64_t mb = b < 0 ? (uint64_t)(-b) : (uint64_t)b;
+    if (ma > max_abs) max_abs = ma;
+    if (mb > max_abs) max_abs = mb;
+  }
+  const uint64_t row_abs_sum = (uint64_t)(m0 < 0 ? -m0 : m0) +
+                               (uint64_t)(m1 < 0 ? -m1 : m1);
+  const uint64_t bias = (uint64_t)1 << (CCTX_PREC_BITS - 1);
+  const int use_s32 =
+      row_abs_sum * max_abs + bias <= (uint64_t)INT32_MAX;
+
+  i = 0;
+  if (use_s32) {
+    const int32x4_t min_v4 = vdupq_n_s32(-(1 << (7 + bd)));
+    const int32x4_t max_v4 = vdupq_n_s32((1 << (7 + bd)) - 1);
+    for (; i + 4 <= ncoeffs; i += 4) {
+      const int32x4_t c1 = vld1q_s32(src_c1 + i);
+      const int32x4_t c2 = vld1q_s32(src_c2 + i);
+      vst1q_s32(src_c1 + i, cctx_2x4_s32(c1, c2, m0, m1, min_v4, max_v4));
+      vst1q_s32(src_c2 + i, cctx_2x4_s32(c1, c2, -m1, m0, min_v4, max_v4));
+    }
+  } else {
+    for (; i + 4 <= ncoeffs; i += 4) {
+      const int32x4_t c1 = vld1q_s32(src_c1 + i);
+      const int32x4_t c2 = vld1q_s32(src_c2 + i);
+      vst1q_s32(src_c1 + i, cctx_2x4(c1, c2, m0, m1, min_v, max_v));
+      vst1q_s32(src_c2 + i, cctx_2x4(c1, c2, -m1, m0, min_v, max_v));
+    }
   }
   for (; i < ncoeffs; i++) {
     const int64_t tmp0 = (int64_t)m0 * (int64_t)src_c1[i] +

@@ -2568,62 +2568,6 @@ static AVM_FORCE_INLINE int get_two_coeff_cost_simple(
   return cost;
 }
 
-// Returns only the cost of the current level, without pricing the reduced
-// level. Used when a high-confidence level is frozen or when the reduced level
-// is never evaluated.
-static AVM_FORCE_INLINE int get_two_coeff_cost_simple_only(
-    int plane, tran_low_t abs_qc, int coeff_ctx,
-    const LV_MAP_COEFF_COST *txb_costs, int ci, int bwl, TX_CLASS tx_class,
-    const uint8_t *levels, int limits, int hr_level_avg, int *hr_level) {
-  int cost = 0;
-  if (limits) {
-    if (plane > 0) {
-      cost = txb_costs->base_lf_cost_uv[coeff_ctx]
-                                          [AVMMIN(abs_qc, LF_BASE_SYMBOLS - 1)];
-    } else {
-      cost = txb_costs->base_lf_cost[coeff_ctx][0]
-                                          [AVMMIN(abs_qc, LF_BASE_SYMBOLS - 1)];
-    }
-  } else {
-    if (plane > 0) {
-      cost = txb_costs->base_cost_uv[coeff_ctx][AVMMIN(abs_qc, 3)];
-    } else {
-      cost = txb_costs->base_cost[coeff_ctx][0][AVMMIN(abs_qc, 3)];
-    }
-  }
-  if (abs_qc) {
-    cost += av2_cost_literal(1);
-    if (plane > 0) {
-      if (limits) {
-        if (abs_qc > LF_NUM_BASE_LEVELS) {
-          cost += get_br_lf_cost_uv(abs_qc, hr_level_avg, hr_level);
-        }
-      } else {
-        if (abs_qc > NUM_BASE_LEVELS) {
-          const int br_ctx = get_br_ctx_chroma(levels, ci, bwl, tx_class);
-          cost += get_br_cost(abs_qc, txb_costs->lps_cost_uv[br_ctx],
-                              hr_level_avg, hr_level);
-        }
-      }
-    } else {
-      if (limits) {
-        if (abs_qc > LF_NUM_BASE_LEVELS) {
-          const int br_ctx = get_br_lf_ctx(levels, ci, bwl, tx_class);
-          cost += get_br_lf_cost(abs_qc, txb_costs->lps_lf_cost[br_ctx],
-                                 hr_level_avg, hr_level);
-        }
-      } else {
-        if (abs_qc > NUM_BASE_LEVELS) {
-          const int br_ctx = get_br_ctx(levels, ci, bwl, tx_class);
-          cost += get_br_cost(abs_qc, txb_costs->lps_cost[br_ctx], hr_level_avg,
-                              hr_level);
-        }
-      }
-    }
-  }
-  return cost;
-}
-
 /* returns the coefficient encoding cost (level and sign) for first position */
 static INLINE int get_coeff_cost_bob(int pos, tran_low_t abs_qc, int sign,
                                      int coeff_ctx,
@@ -3061,37 +3005,25 @@ static AVM_FORCE_INLINE void update_coeff_simple(
     const tran_low_t abs_qc = abs(qc);
     const tran_low_t abs_tqc = abs(tcoeff[ci]);
     const tran_low_t abs_dqc = abs(dqcoeff[ci]);
+    int rate_low = 0;
+    const int rate = get_two_coeff_cost_simple(
+        plane, ci, abs_qc, coeff_ctx, txb_costs, bwl, tx_class, levels,
+        &rate_low, limits, *hr_level_avg, &hr_level);
+
+    if (abs_dqc < abs_tqc) {
+      *accu_rate += rate;
+      return;
+    }
+
+    const int64_t dist = get_coeff_dist(abs_tqc, abs_dqc, shift);
+    const int64_t rd = RDCOST(rdmult, rate, dist);
+
     const tran_low_t abs_qc_low = abs_qc - 1;
     const tran_low_t abs_dqc_low =
         (tran_low_t)ROUND_POWER_OF_TWO_64((tran_high_t)abs_qc_low * dqv,
                                           QUANT_TABLE_BITS) >>
         shift;
-    const int64_t dist = get_coeff_dist(abs_tqc, abs_dqc, shift);
     const int64_t dist_low = get_coeff_dist(abs_tqc, abs_dqc_low, shift);
-
-    if (abs_dqc < abs_tqc) {
-      const int rate_only = get_two_coeff_cost_simple_only(
-          plane, abs_qc, coeff_ctx, txb_costs, ci, bwl, tx_class, levels,
-          limits, *hr_level_avg, &hr_level);
-      *accu_rate += rate_only;
-      return;
-    }
-
-    if (si > 16 && !enable_parity_hiding &&
-        (dist_low - dist) * (1 << RDDIV_BITS) > 6 * rdmult) {
-      const int rate_only = get_two_coeff_cost_simple_only(
-          plane, abs_qc, coeff_ctx, txb_costs, ci, bwl, tx_class, levels,
-          limits, *hr_level_avg, &hr_level);
-      *accu_rate += rate_only;
-      *hr_level_avg = (*hr_level_avg + hr_level) >> 1;
-      return;
-    }
-
-    int rate_low = 0;
-    const int rate = get_two_coeff_cost_simple(
-        plane, ci, abs_qc, coeff_ctx, txb_costs, bwl, tx_class, levels,
-        &rate_low, limits, *hr_level_avg, &hr_level);
-    const int64_t rd = RDCOST(rdmult, rate, dist);
     const int64_t rd_low = RDCOST(rdmult, rate_low, dist_low);
 
     if (rd_low < rd) {

@@ -926,48 +926,11 @@ static int neon_path_supported(int tx_type_row, int tx_type_col,
 // ---------------------------------------------------------------------------
 // 2D entry point.
 // ---------------------------------------------------------------------------
-void inv_txfm_neon(const tran_low_t *input, uint16_t *dest, int stride,
-                   const TxfmParam *txfm_param) {
+static __attribute__((noinline)) void inv_txfm_neon_block(
+    const tran_low_t *input, uint16_t *dest, int stride,
+    const TxfmParam *txfm_param, int tx_type_row, int tx_type_col,
+    int width, int height, uint32_t tx_wide_index, uint32_t tx_high_index) {
   const TX_SIZE tx_size = txfm_param->tx_size;
-  const PRIMARY_TX_TYPE primary_tx_type = txfm_param->primary_tx_type;
-
-  // Lossless: delegate to C (uses WHT, not DCT).
-  if (txfm_param->lossless) {
-    inv_txfm_c(input, dest, stride, txfm_param);
-    return;
-  }
-
-  int width = AVMMIN(MAX_TX_SIZE >> 1, tx_size_wide[tx_size]);
-  int height = AVMMIN(MAX_TX_SIZE >> 1, tx_size_high[tx_size]);
-  const uint32_t tx_wide_index =
-      AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_wide_log2[tx_size]) - 2;
-  const uint32_t tx_high_index =
-      AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_high_log2[tx_size]) - 2;
-
-  int tx_type_row = g_hor_tx_type[primary_tx_type];
-  int tx_type_col = g_ver_tx_type[primary_tx_type];
-
-  // Apply DDT substitution (same logic as inv_txfm_c).
-  if (txfm_param->use_ddt) {
-    const int use_ddt_row = (width == 4 && REPLACE_ADST4) ||
-                            (width == 8 && REPLACE_ADST8) ||
-                            (width == 16 && REPLACE_ADST16);
-    if (use_ddt_row && (tx_type_row == DST7 || tx_type_row == DCT8))
-      tx_type_row = (tx_type_row == DST7) ? DDTX : FDDT;
-    const int use_ddt_col = (height == 4 && REPLACE_ADST4) ||
-                            (height == 8 && REPLACE_ADST8) ||
-                            (height == 16 && REPLACE_ADST16);
-    if (use_ddt_col && (tx_type_col == DST7 || tx_type_col == DCT8))
-      tx_type_col = (tx_type_col == DST7) ? DDTX : FDDT;
-  }
-
-  // Check if we can handle both axes in NEON.
-  if (!neon_path_supported(tx_type_row, tx_type_col, tx_wide_index,
-                           tx_high_index)) {
-    inv_txfm_c(input, dest, stride, txfm_param);
-    return;
-  }
-
   const int intermediate_bitdepth = txfm_param->bd + 8;
   const int rng_min = -(1 << (intermediate_bitdepth - 1));
   const int rng_max = (1 << (intermediate_bitdepth - 1)) - 1;
@@ -1078,6 +1041,113 @@ void inv_txfm_neon(const tran_low_t *input, uint16_t *dest, int stride,
           dest[y * stride + x], block[y * width + x], txfm_param->bd);
     }
   }
+}
+
+void inv_txfm_neon(const tran_low_t *input, uint16_t *dest, int stride,
+                   const TxfmParam *txfm_param) {
+  const TX_SIZE tx_size = txfm_param->tx_size;
+  const PRIMARY_TX_TYPE primary_tx_type = txfm_param->primary_tx_type;
+
+  // Lossless: delegate to C (uses WHT, not DCT).
+  if (txfm_param->lossless) {
+    inv_txfm_c(input, dest, stride, txfm_param);
+    return;
+  }
+
+  int width = AVMMIN(MAX_TX_SIZE >> 1, tx_size_wide[tx_size]);
+  int height = AVMMIN(MAX_TX_SIZE >> 1, tx_size_high[tx_size]);
+  const uint32_t tx_wide_index =
+      AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_wide_log2[tx_size]) - 2;
+  const uint32_t tx_high_index =
+      AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_high_log2[tx_size]) - 2;
+
+  int tx_type_row = g_hor_tx_type[primary_tx_type];
+  int tx_type_col = g_ver_tx_type[primary_tx_type];
+
+  // Apply DDT substitution (same logic as inv_txfm_c).
+  if (txfm_param->use_ddt) {
+    const int use_ddt_row = (width == 4 && REPLACE_ADST4) ||
+                            (width == 8 && REPLACE_ADST8) ||
+                            (width == 16 && REPLACE_ADST16);
+    if (use_ddt_row && (tx_type_row == DST7 || tx_type_row == DCT8))
+      tx_type_row = (tx_type_row == DST7) ? DDTX : FDDT;
+    const int use_ddt_col = (height == 4 && REPLACE_ADST4) ||
+                            (height == 8 && REPLACE_ADST8) ||
+                            (height == 16 && REPLACE_ADST16);
+    if (use_ddt_col && (tx_type_col == DST7 || tx_type_col == DCT8))
+      tx_type_col = (tx_type_col == DST7) ? DDTX : FDDT;
+  }
+
+  // Check if we can handle both axes in NEON.
+  if (!neon_path_supported(tx_type_row, tx_type_col, tx_wide_index,
+                           tx_high_index)) {
+    inv_txfm_c(input, dest, stride, txfm_param);
+    return;
+  }
+
+  const int intermediate_bitdepth = txfm_param->bd + 8;
+  const int rng_min = -(1 << (intermediate_bitdepth - 1));
+  const int rng_max = (1 << (intermediate_bitdepth - 1)) - 1;
+  const int col_rng_min = -(1 << txfm_param->bd);
+  const int col_rng_max = (1 << txfm_param->bd) - 1;
+
+  const int log2width = tx_size_wide_log2[tx_size];
+  const int log2height = tx_size_high_log2[tx_size];
+  const int do_sqrt2 = ((log2width + log2height) & 1) ? 1 : 0;
+  const int shift_1st = inv_tx_shift[tx_size][0];
+  const int shift_2nd = inv_tx_shift[tx_size][1];
+
+  // DC-only DCT_DCT: every stage output is the same constant, so evaluate the
+  // two constant DCT basis products (row 0 of each kernel is 64) once and
+  // broadcast the result to the destination add. eob == 1 proves that only
+  // coefficient zero is populated (secondary transforms are handled before
+  // this call and overwrite eob, so exclude them explicitly).
+  if (tx_type_row == DCT2 && tx_type_col == DCT2 &&
+      txfm_param->sec_tx_type == 0 && txfm_param->eob == 1) {
+    int v;
+    if (do_sqrt2) {
+      v = round_shift((int64_t)input[0] * NewInvSqrt2, NewSqrt2Bits);
+      v = clamp(v, rng_min, rng_max);
+    } else {
+      v = clamp(input[0], rng_min, rng_max);
+    }
+    const int r = clamp((64 * v + (1 << (shift_1st - 1))) >> shift_1st,
+                        rng_min, rng_max);
+    const int dc = clamp((64 * r + (1 << (shift_2nd - 1))) >> shift_2nd,
+                         col_rng_min, col_rng_max);
+    const int ow = tx_size_wide[tx_size];
+    const int oh = tx_size_high[tx_size];
+    const uint16x8_t bd_max_u16 = vdupq_n_u16((1 << txfm_param->bd) - 1);
+    const int32x4_t dc_v = vdupq_n_s32(dc);
+    for (int y = 0; y < oh; y++) {
+      int x = 0;
+      for (; x + 7 < ow; x += 8) {
+        uint16x8_t dw = vld1q_u16(dest + y * stride + x);
+        int16x8_t dest_s16 = vreinterpretq_s16_u16(dw);
+        int32x4_t sum_lo = vaddw_s16(dc_v, vget_low_s16(dest_s16));
+        int32x4_t sum_hi = vaddw_s16(dc_v, vget_high_s16(dest_s16));
+        uint16x4_t out_lo = vqmovun_s32(sum_lo);
+        uint16x4_t out_hi = vqmovun_s32(sum_hi);
+        vst1q_u16(dest + y * stride + x,
+                  vminq_u16(vcombine_u16(out_lo, out_hi), bd_max_u16));
+      }
+      for (; x + 3 < ow; x += 4) {
+        uint16x4_t d = vld1_u16(dest + y * stride + x);
+        int32x4_t sum = vaddw_s16(dc_v, vreinterpret_s16_u16(d));
+        vst1_u16(dest + y * stride + x,
+                 vmin_u16(vqmovun_s32(sum), vget_low_u16(bd_max_u16)));
+      }
+      for (; x < ow; x++) {
+        dest[y * stride + x] =
+            highbd_clip_pixel_add(dest[y * stride + x], dc, txfm_param->bd);
+      }
+    }
+    return;
+  }
+
+  inv_txfm_neon_block(input, dest, stride, txfm_param, tx_type_row,
+                      tx_type_col, width, height, tx_wide_index,
+                      tx_high_index);
 }
 
 void av2_highbd_inv_txfm_add_neon(const tran_low_t *input, uint16_t *dest,

@@ -62,12 +62,12 @@ int av2_allow_warp(const MB_MODE_INFO *const mbmi,
   return 0;
 }
 
-void av2_init_inter_params(InterPredParams *inter_pred_params, int block_width,
-                           int block_height, int pix_row, int pix_col,
-                           int subsampling_x, int subsampling_y, int bit_depth,
-                           int is_intrabc, const struct scale_factors *sf,
-                           const struct buf_2d *ref_buf,
-                           InterpFilter interp_filter) {
+static INLINE void init_inter_params_with_filters(
+    InterPredParams *inter_pred_params, int block_width, int block_height,
+    int pix_row, int pix_col, int subsampling_x, int subsampling_y,
+    int bit_depth, int is_intrabc, const struct scale_factors *sf,
+    const struct buf_2d *ref_buf, const InterpFilterParams *filter_x,
+    const InterpFilterParams *filter_y) {
   inter_pred_params->block_width = block_width;
   inter_pred_params->block_height = block_height;
   inter_pred_params->orig_block_width = block_width;
@@ -95,17 +95,31 @@ void av2_init_inter_params(InterPredParams *inter_pred_params, int block_width,
   inter_pred_params->border_data.enable_bacp = 0;
   inter_pred_params->border_data.bacp_block_data = NULL;
 
+  inter_pred_params->interp_filter_params[0] = filter_x;
+  inter_pred_params->interp_filter_params[1] = filter_y;
+}
+
+void av2_init_inter_params(InterPredParams *inter_pred_params, int block_width,
+                           int block_height, int pix_row, int pix_col,
+                           int subsampling_x, int subsampling_y, int bit_depth,
+                           int is_intrabc, const struct scale_factors *sf,
+                           const struct buf_2d *ref_buf,
+                           InterpFilter interp_filter) {
+  const InterpFilterParams *filter_x;
+  const InterpFilterParams *filter_y;
   if (is_intrabc) {
-    inter_pred_params->interp_filter_params[0] = &av2_intrabc_filter_params;
-    inter_pred_params->interp_filter_params[1] = &av2_intrabc_filter_params;
+    filter_x = &av2_intrabc_filter_params;
+    filter_y = &av2_intrabc_filter_params;
   } else {
-    inter_pred_params->interp_filter_params[0] =
-        av2_get_interp_filter_params_with_block_size(interp_filter,
-                                                     block_width);
-    inter_pred_params->interp_filter_params[1] =
-        av2_get_interp_filter_params_with_block_size(interp_filter,
-                                                     block_height);
+    filter_x = av2_get_interp_filter_params_with_block_size(interp_filter,
+                                                            block_width);
+    filter_y = av2_get_interp_filter_params_with_block_size(interp_filter,
+                                                            block_height);
   }
+  init_inter_params_with_filters(inter_pred_params, block_width, block_height,
+                                 pix_row, pix_col, subsampling_x, subsampling_y,
+                                 bit_depth, is_intrabc, sf, ref_buf, filter_x,
+                                 filter_y);
 }
 
 void av2_init_comp_mode(InterPredParams *inter_pred_params) {
@@ -3216,8 +3230,8 @@ static void build_inter_predictors_8x8_and_bigger_refinemv(
         &bacp_block_data[0];  // Always point
                               // to the first
                               // ref
-    inter_pred_params.conv_params = get_conv_params_no_round(
-        ref, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
+    inter_pred_params.conv_params = shared_conv;
+    inter_pred_params.conv_params.do_average = ref;
 
     av2_init_warp_params(&inter_pred_params, &warp_types, ref, xd, mi);
     assert(inter_pred_params.mode != WARP_PRED);
@@ -3537,6 +3551,21 @@ static void build_inter_predictors_8x8_and_bigger(
       return;
     }
   }
+  const int shared_comp_bw = tip_ref_frame ? (bw >> ss_x) : bw;
+  const int shared_comp_bh = tip_ref_frame ? (bh >> ss_y) : bh;
+  const InterpFilterParams *const shared_filter_x =
+      is_intrabc
+          ? &av2_intrabc_filter_params
+          : av2_get_interp_filter_params_with_block_size(mi->interp_fltr,
+                                                         shared_comp_bw);
+  const InterpFilterParams *const shared_filter_y =
+      is_intrabc
+          ? &av2_intrabc_filter_params
+          : av2_get_interp_filter_params_with_block_size(mi->interp_fltr,
+                                                         shared_comp_bh);
+  ConvolveParams shared_conv = get_conv_params_no_round(
+      0, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
+
   PadBlock warp_bd_box_mem[MAX_WARP_BD_SQ];
   assert(IMPLIES(singleref_for_compound, !is_compound));
   for (int ref = 0; ref < 1 + is_compound; ++ref) {
@@ -3552,9 +3581,10 @@ static void build_inter_predictors_8x8_and_bigger(
     InterPredParams inter_pred_params;
     const int comp_bw = tip_ref_frame ? (bw >> ss_x) : bw;
     const int comp_bh = tip_ref_frame ? (bh >> ss_y) : bh;
-    av2_init_inter_params(&inter_pred_params, comp_bw, comp_bh, pre_y, pre_x,
-                          pd->subsampling_x, pd->subsampling_y, xd->bd,
-                          mi->use_intrabc[0], sf, pre_buf, mi->interp_fltr);
+    init_inter_params_with_filters(&inter_pred_params, comp_bw, comp_bh, pre_y,
+                                   pre_x, pd->subsampling_x, pd->subsampling_y,
+                                   xd->bd, mi->use_intrabc[0], sf, pre_buf,
+                                   shared_filter_x, shared_filter_y);
     inter_pred_params.original_pu_width = pu_width;
     inter_pred_params.original_pu_height = pu_height;
 

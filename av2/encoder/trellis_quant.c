@@ -63,6 +63,9 @@ static AVM_INLINE void init_tcq_ctx(struct tcq_ctx_t *tcq_ctx,
   const int col = blk_pos - (row << bwl);
 
   int diag = AVMMIN(row + col, MAX_DIAG) + 2;
+  // Only the active transform columns and the two-column neighbor halo can be
+  // read; clamp tall/narrow blocks that would otherwise clear the full array.
+  diag = AVMMIN(diag, (1 << bwl) + 2);
   int ctx_array_size = diag << TCQ_N_STATES_LOG;
 
   static const int8_t init_st[4][TCQ_MAX_STATES] = {
@@ -78,7 +81,9 @@ static AVM_INLINE void init_tcq_ctx(struct tcq_ctx_t *tcq_ctx,
   memset(&tcq_ctx->lev_new, 0, ctx_array_size);
 
   for (int i = 0; i < diag; i += 4) {
-    memcpy(tcq_ctx->prev_st[i], init_st, sizeof(init_st));
+    const int rows = AVMMIN(4, diag - i);
+    memcpy(tcq_ctx->prev_st[i], init_st,
+           (size_t)rows * TCQ_MAX_STATES);
   }
 }
 

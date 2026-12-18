@@ -284,6 +284,8 @@ typedef struct {
   // raw_motion_err_list[i] stores the raw_motion_err of
   // the ith MB in raster scan order.
   int *raw_motion_err_list;
+  // Number of macroblocks the two retained arrays above can hold.
+  int mb_count_capacity;
 } FirstPassData;
 
 struct AV2_COMP;
@@ -293,6 +295,8 @@ struct TileDataEnc;
 
 int av2_get_mb_rows_in_tile(TileInfo tile);
 int av2_get_mb_cols_in_tile(TileInfo tile);
+
+void av2_free_firstpass_data(FirstPassData *firstpass_data);
 
 void av2_first_pass_row(struct AV2_COMP *cpi, struct ThreadData *td,
                         struct TileDataEnc *tile_data, int mb_row);

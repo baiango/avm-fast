@@ -2027,6 +2027,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   }
 
   dealloc_compressor_data(cpi);
+  av2_free_firstpass_data(&cpi->firstpass_data);
 
 #if CONFIG_INTERNAL_STATS
   avm_free(cpi->ssim_vars);

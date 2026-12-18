@@ -1046,17 +1046,33 @@ static FRAME_STATS accumulate_frame_stats(FRAME_STATS *mb_stats, int mb_rows,
 static void setup_firstpass_data(AV2_COMMON *const cm,
                                  FirstPassData *firstpass_data) {
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
-  CHECK_MEM_ERROR(cm, firstpass_data->raw_motion_err_list,
-                  avm_calloc(mi_params->mb_rows * mi_params->mb_cols,
-                             sizeof(*firstpass_data->raw_motion_err_list)));
-  CHECK_MEM_ERROR(cm, firstpass_data->mb_stats,
-                  avm_calloc(mi_params->mb_rows * mi_params->mb_cols,
-                             sizeof(*firstpass_data->mb_stats)));
+  const int mb_count = mi_params->mb_rows * mi_params->mb_cols;
+  if (firstpass_data->mb_count_capacity < mb_count) {
+    avm_free(firstpass_data->raw_motion_err_list);
+    firstpass_data->raw_motion_err_list = NULL;
+    avm_free(firstpass_data->mb_stats);
+    firstpass_data->mb_stats = NULL;
+    firstpass_data->mb_count_capacity = 0;
+    CHECK_MEM_ERROR(cm, firstpass_data->raw_motion_err_list,
+                    avm_calloc(mb_count,
+                               sizeof(*firstpass_data->raw_motion_err_list)));
+    CHECK_MEM_ERROR(cm, firstpass_data->mb_stats,
+                    avm_calloc(mb_count, sizeof(*firstpass_data->mb_stats)));
+    firstpass_data->mb_count_capacity = mb_count;
+  } else {
+    memset(firstpass_data->raw_motion_err_list, 0,
+           mb_count * sizeof(*firstpass_data->raw_motion_err_list));
+    memset(firstpass_data->mb_stats, 0,
+           mb_count * sizeof(*firstpass_data->mb_stats));
+  }
 }
 
-static void free_firstpass_data(FirstPassData *firstpass_data) {
+void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   avm_free(firstpass_data->raw_motion_err_list);
+  firstpass_data->raw_motion_err_list = NULL;
   avm_free(firstpass_data->mb_stats);
+  firstpass_data->mb_stats = NULL;
+  firstpass_data->mb_count_capacity = 0;
 }
 
 int av2_get_mb_rows_in_tile(TileInfo tile) {
@@ -1356,7 +1372,6 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
       frame_is_intra_only(cm) ? 0 : mi_params->mb_rows * mi_params->mb_cols;
   const double raw_err_stdev =
       raw_motion_error_stdev(raw_motion_err_list, total_raw_motion_err_count);
-  free_firstpass_data(&cpi->firstpass_data);
 
   // Clamp the image start to rows/2. This number of rows is discarded top
   // and bottom as dead data so rows / 2 means the frame is blank.

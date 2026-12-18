@@ -5651,6 +5651,29 @@ static AVM_INLINE void mem_put_varsize(uint8_t *const dst, const int sz,
   }
 }
 
+static AVM_INLINE void copy_tile_payload(uint8_t *dst, const uint8_t *src,
+                                         int size) {
+  switch (size) {
+    case 1: dst[0] = src[0]; break;
+    case 2: memcpy(dst, src, 2); break;
+    case 3: memcpy(dst, src, 3); break;
+    case 4: memcpy(dst, src, 4); break;
+    case 5: memcpy(dst, src, 5); break;
+    case 6: memcpy(dst, src, 6); break;
+    case 7: memcpy(dst, src, 7); break;
+    case 8: memcpy(dst, src, 8); break;
+    case 9: memcpy(dst, src, 9); break;
+    case 10: memcpy(dst, src, 10); break;
+    case 11: memcpy(dst, src, 11); break;
+    case 12: memcpy(dst, src, 12); break;
+    case 13: memcpy(dst, src, 13); break;
+    case 14: memcpy(dst, src, 14); break;
+    case 15: memcpy(dst, src, 15); break;
+    case 16: memcpy(dst, src, 16); break;
+    default: memmove(dst, src, (size_t)size); break;
+  }
+}
+
 static int remux_tiles(const CommonTileParams *const tiles, uint8_t *dst,
                        const uint32_t data_size, const uint32_t max_tile_size,
                        const uint32_t max_tile_col_size,
@@ -5690,7 +5713,12 @@ static int remux_tiles(const CommonTileParams *const tiles, uint8_t *dst,
       wpos += tsb;
     }
 
-    memmove(dst + wpos, dst + rpos, tile_size);
+    if (tile_size > 0 && tile_size <= 16 &&
+        wpos + (uint32_t)tile_size <= rpos) {
+      copy_tile_payload(dst + wpos, dst + rpos, tile_size);
+    } else {
+      memmove(dst + wpos, dst + rpos, tile_size);
+    }
 
     rpos += tile_size;
     wpos += tile_size;

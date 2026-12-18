@@ -353,6 +353,15 @@ endfunction()
 
 # Optional compiler/linker optimization for the AVM libraries.
 #
+# AVM_SAMPLE_PROFILE points to a symbolized LLVM sample profile consumed with
+# -fprofile-sample-use on the AVM targets only (measurement knob; empty=off).
+# ThinLTO needs the profile at link codegen as well, so the option is also
+# propagated through avm/avm_static PUBLIC link options.
+set(AVM_SAMPLE_PROFILE
+    ""
+    CACHE STRING
+          "Optional LLVM sample profile for -fprofile-sample-use (empty=off).")
+
 # ENABLE_THIN_LTO adds -flto=thin to the AVM object libraries (avm_av2_*,
 # avm_dsp_*, avm_scale, avm_rtcd, ...) and to the AVM library link, so
 # ThinLTO runs when avmenc/avmdec/tests link libavm. The flag is deliberately
@@ -388,6 +397,34 @@ function(configure_avm_target_options)
     foreach(tgt avm avm_static)
       if(TARGET ${tgt})
         target_link_options(${tgt} PUBLIC "-flto=thin")
+      endif()
+    endforeach()
+  endif()
+
+  if(NOT "${AVM_SAMPLE_PROFILE}" STREQUAL "")
+    if(MSVC OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+      message(
+        FATAL_ERROR "AVM_SAMPLE_PROFILE requires Clang sample-profile use.")
+    endif()
+    if(NOT EXISTS "${AVM_SAMPLE_PROFILE}" OR IS_DIRECTORY
+                                                 "${AVM_SAMPLE_PROFILE}")
+      message(
+        FATAL_ERROR
+          "AVM_SAMPLE_PROFILE does not exist: ${AVM_SAMPLE_PROFILE}.")
+    endif()
+    message(STATUS "AVM sample-use profile: ${AVM_SAMPLE_PROFILE}")
+    foreach(tgt IN LISTS AVM_LIB_TARGETS)
+      if(TARGET ${tgt})
+        target_compile_options(
+          ${tgt} PRIVATE
+          "$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-sample-use=${AVM_SAMPLE_PROFILE}>"
+        )
+      endif()
+    endforeach()
+    foreach(tgt avm avm_static)
+      if(TARGET ${tgt})
+        target_link_options(
+          ${tgt} PUBLIC "-fprofile-sample-use=${AVM_SAMPLE_PROFILE}")
       endif()
     endforeach()
   endif()

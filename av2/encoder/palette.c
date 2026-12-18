@@ -169,6 +169,37 @@ static AVM_INLINE void optimize_palette_colors(uint16_t *color_cache,
                                                int stride, int *centroids,
                                                int bit_depth) {
   if (n_cache <= 0) return;
+  const int min_threshold = (PALETTE_CACHE_BIAS_THRESH) << (bit_depth - 8);
+  int sorted = 1;
+  for (int j = 1; j < n_cache; ++j) {
+    if (color_cache[j] <= color_cache[j - 1]) {
+      sorted = 0;
+      break;
+    }
+  }
+  if (sorted) {
+    for (int i = stride; i < n_colors * stride; i += stride) {
+      if (centroids[i] < centroids[i - stride]) {
+        sorted = 0;
+        break;
+      }
+    }
+  }
+  if (sorted) {
+    int idx = 0;
+    for (int i = 0; i < n_colors * stride; i += stride) {
+      const int centroid = centroids[i];
+      while (idx + 1 < n_cache) {
+        const int cur_diff = abs(centroid - (int)color_cache[idx]);
+        const int next_diff = abs(centroid - (int)color_cache[idx + 1]);
+        if (next_diff >= cur_diff) break;
+        ++idx;
+      }
+      const int min_diff = abs(centroid - (int)color_cache[idx]);
+      if (min_diff <= min_threshold) centroids[i] = color_cache[idx];
+    }
+    return;
+  }
   for (int i = 0; i < n_colors * stride; i += stride) {
     int min_diff = abs(centroids[i] - (int)color_cache[0]);
     int idx = 0;
@@ -179,7 +210,6 @@ static AVM_INLINE void optimize_palette_colors(uint16_t *color_cache,
         idx = j;
       }
     }
-    const int min_threshold = (PALETTE_CACHE_BIAS_THRESH) << (bit_depth - 8);
     if (min_diff <= min_threshold) centroids[i] = color_cache[idx];
   }
 }

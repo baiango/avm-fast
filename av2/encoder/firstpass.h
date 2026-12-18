@@ -288,10 +288,6 @@ typedef struct {
   int mb_count_capacity;
   // Raw-error gate for the current frame, raised on stable noisy frames.
   int low_motion_error_thresh;
-  // Common displacement for flat 2x2 first-pass block groups.
-  int *shared_mv_row;
-  int *shared_mv_col;
-  unsigned char *shared_mv_valid;
 } FirstPassData;
 
 struct AV2_COMP;

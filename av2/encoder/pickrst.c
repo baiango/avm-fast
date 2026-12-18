@@ -103,6 +103,8 @@ typedef struct {
   int bru_unit_skipped;
 } RestUnitSearchInfo;
 
+typedef struct LfmtUnitCost LfmtUnitCost;
+
 typedef struct {
   const YV12_BUFFER_CONFIG *src;
   YV12_BUFFER_CONFIG *dst;
@@ -192,6 +194,17 @@ typedef struct {
   struct LfmtUnit *lfmt_units;
   int lfmt_units_cap;
   int lfmt_num_units;
+  // Reused work-prefix and per-slot results for the frame-filter cost pass.
+  int64_t *lfmt_cost_prefix;
+  int lfmt_cost_prefix_cap;
+  int lfmt_cost_prefix_valid;
+  int lfmt_cost_prefix_plane;
+  int lfmt_cost_prefix_width;
+  int lfmt_cost_prefix_height;
+  int lfmt_cost_prefix_units;
+  int lfmt_cost_prefix_num_feat;
+  LfmtUnitCost *lfmt_cost_unit_results;
+  int lfmt_cost_results_cap;
   // Per-worker private copies of the reconstructed plane. The loop
   // restoration filter temporarily overwrites rows above/below each stripe of
   // its input in place, so concurrent filtering of different RUs must not
@@ -237,14 +250,14 @@ typedef struct RdResults {
 // Per-RU outcome of the frame-filter cost pass. Parallel workers write one
 // entry per statistics slot; the main thread reduces the entries in original
 // slot order so the total-cost double additions stay in the serial order.
-typedef struct {
+struct LfmtUnitCost {
   int64_t distortion;
   int64_t bits;
   int64_t stat_distortion;
   int64_t sse;
   double cost;
   int utilization;
-} LfmtUnitCost;
+};
 
 // One restoration unit to be processed by a parallel per-RU pass. The tile
 // dependent fields are captured during enumeration so that workers do not need
@@ -3333,6 +3346,8 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   const int nthreads = rsc->lfmt_nthreads;
   assert(nthreads >= 2 && nthreads <= MAX_NUM_THREADS);
+  // New statistics may have different unit geometry; rebuild the cost prefix.
+  rsc->lfmt_cost_prefix_valid = 0;
 
   LfmtJob job;
   job.units = rsc->lfmt_units;
@@ -3893,27 +3908,58 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   lfmt_prepare_dgd_copies(rsc);
 
   const int num_units = (int)rsc->wienerns_stats->size;
-  int64_t *prefix =
-      (int64_t *)avm_malloc((size_t)(num_units + 1) * sizeof(*prefix));
-  LfmtUnitCost *unit_results =
-      (LfmtUnitCost *)avm_malloc((size_t)num_units * sizeof(*unit_results));
+  AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
+  if (num_units + 1 > rsc->lfmt_cost_prefix_cap) {
+    int64_t *prefix;
+    CHECK_MEM_ERROR(
+        cm, prefix,
+        avm_malloc((size_t)(num_units + 1) * sizeof(*prefix)));
+    avm_free(rsc->lfmt_cost_prefix);
+    rsc->lfmt_cost_prefix = prefix;
+    rsc->lfmt_cost_prefix_cap = num_units + 1;
+    rsc->lfmt_cost_prefix_valid = 0;
+  }
+  if (num_units > rsc->lfmt_cost_results_cap) {
+    LfmtUnitCost *unit_results;
+    CHECK_MEM_ERROR(
+        cm, unit_results,
+        avm_malloc((size_t)num_units * sizeof(*unit_results)));
+    avm_free(rsc->lfmt_cost_unit_results);
+    rsc->lfmt_cost_unit_results = unit_results;
+    rsc->lfmt_cost_results_cap = num_units;
+  }
+  int64_t *prefix = rsc->lfmt_cost_prefix;
+  LfmtUnitCost *unit_results = rsc->lfmt_cost_unit_results;
   const RstUnitStats *stats =
       (const RstUnitStats *)rsc->wienerns_stats->data;
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
   const int num_feat = nsfilter_params->ncoeffs;
-  prefix[0] = 0;
-  for (int i = 0; i < num_units; ++i) {
-    const RestorationTileLimits *limits = &stats[i].limits;
-    const int h_start = AVMMAX(limits->h_start, 0);
-    const int h_end = AVMMIN(limits->h_end, rsc->plane_width);
-    const int v_start = AVMMAX(limits->v_start, 0);
-    const int v_end = AVMMIN(limits->v_end, rsc->plane_height);
-    int64_t weight = 0;
-    if (h_end > h_start && v_end > v_start) {
-      weight = (int64_t)(h_end - h_start) * (v_end - v_start) * num_feat;
+  if (!rsc->lfmt_cost_prefix_valid ||
+      rsc->lfmt_cost_prefix_plane != rsc->plane ||
+      rsc->lfmt_cost_prefix_width != rsc->plane_width ||
+      rsc->lfmt_cost_prefix_height != rsc->plane_height ||
+      rsc->lfmt_cost_prefix_units != num_units ||
+      rsc->lfmt_cost_prefix_num_feat != num_feat) {
+    prefix[0] = 0;
+    for (int i = 0; i < num_units; ++i) {
+      const RestorationTileLimits *limits = &stats[i].limits;
+      const int h_start = AVMMAX(limits->h_start, 0);
+      const int h_end = AVMMIN(limits->h_end, rsc->plane_width);
+      const int v_start = AVMMAX(limits->v_start, 0);
+      const int v_end = AVMMIN(limits->v_end, rsc->plane_height);
+      int64_t weight = 0;
+      if (h_end > h_start && v_end > v_start) {
+        weight = (int64_t)(h_end - h_start) * (v_end - v_start) * num_feat;
+      }
+      prefix[i + 1] = prefix[i] + weight;
     }
-    prefix[i + 1] = prefix[i] + weight;
+    rsc->lfmt_cost_prefix_plane = rsc->plane;
+    rsc->lfmt_cost_prefix_width = rsc->plane_width;
+    rsc->lfmt_cost_prefix_height = rsc->plane_height;
+    rsc->lfmt_cost_prefix_units = num_units;
+    rsc->lfmt_cost_prefix_num_feat = num_feat;
+    rsc->lfmt_cost_prefix_valid = 1;
   }
 
   LfmtJob job;
@@ -3956,8 +4002,6 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   RdResults total = { 0 };
   for (int slot = 0; slot < num_units; ++slot)
     rd_results_add(&total, &unit_results[slot]);
-  avm_free(unit_results);
-  avm_free(prefix);
   return total;
 }
 
@@ -4772,6 +4816,16 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_units = NULL;
   rsc->lfmt_units_cap = 0;
   rsc->lfmt_num_units = 0;
+  rsc->lfmt_cost_prefix = NULL;
+  rsc->lfmt_cost_prefix_cap = 0;
+  rsc->lfmt_cost_prefix_valid = 0;
+  rsc->lfmt_cost_prefix_plane = -1;
+  rsc->lfmt_cost_prefix_width = 0;
+  rsc->lfmt_cost_prefix_height = 0;
+  rsc->lfmt_cost_prefix_units = 0;
+  rsc->lfmt_cost_prefix_num_feat = 0;
+  rsc->lfmt_cost_unit_results = NULL;
+  rsc->lfmt_cost_results_cap = 0;
   rsc->lfmt_dgd = NULL;
   rsc->lfmt_dgd_alloc = NULL;
   rsc->lfmt_dgd_init_lo = NULL;
@@ -4826,6 +4880,8 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }
   avm_free(rsc->lfmt_units);
+  avm_free(rsc->lfmt_cost_prefix);
+  avm_free(rsc->lfmt_cost_unit_results);
   avm_free(rsc->cost_buf[0]);
   avm_free(rsc->rusi);
   avm_free(rsc->luma_stat_buf);

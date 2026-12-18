@@ -2296,8 +2296,42 @@ DEFINE_HORIZ_8WIDE(highbd_convolve_2d_sr_horiz_8wide_4tap_neon,
                     highbd_convolve8_8_2d_h_4tap)
 DEFINE_HORIZ_8WIDE(highbd_convolve_2d_sr_horiz_8wide_6tap_neon,
                     highbd_convolve8_8_2d_h_6tap)
-DEFINE_HORIZ_8WIDE(highbd_convolve_2d_sr_horiz_8wide_neon,
-                    highbd_convolve8_8_2d_h_8tap)
+
+static inline int16x8_t highbd_convolve8_8_2d_h_8tap_ext(
+    const int16x8_t lo, const int16x8_t hi, const int16x8_t x_filter,
+    const int32x4_t offset, const int32x4_t round_shift) {
+  return highbd_convolve8_8_2d_h(
+      lo, vextq_s16(lo, hi, 1), vextq_s16(lo, hi, 2), vextq_s16(lo, hi, 3),
+      vextq_s16(lo, hi, 4), vextq_s16(lo, hi, 5), vextq_s16(lo, hi, 6),
+      vextq_s16(lo, hi, 7), x_filter, offset, round_shift);
+}
+
+static inline void highbd_convolve_2d_sr_horiz_8wide_neon(
+    const uint16_t *src, int src_stride, int16_t *im, int im_stride, int w,
+    int h, const int16x8_t x_filter, const int32x4_t offset,
+    const int32x4_t round_shift) {
+  do {
+    int width = w;
+    const int16_t *s = (const int16_t *)src;
+    int16_t *d = im;
+    if (width > 8) {
+      int16x8_t lo = vld1q_s16(s);
+      do {
+        const int16x8_t hi = vld1q_s16(s + 8);
+        vst1q_s16(d, highbd_convolve8_8_2d_h_8tap_ext(lo, hi, x_filter, offset,
+                                                      round_shift));
+        s += 8;
+        d += 8;
+        width -= 8;
+        lo = hi;
+      } while (width > 8);
+    }
+    vst1q_s16(d, highbd_convolve8_8_2d_h_8tap(s, x_filter, offset,
+                                              round_shift));
+    src += src_stride;
+    im += im_stride;
+  } while (--h > 0);
+}
 
 static inline int16x4_t highbd_convolve8_4_2d_h_2tap(
     const int16_t *s, const int16x4_t f_lo, const int16x4_t f_hi,

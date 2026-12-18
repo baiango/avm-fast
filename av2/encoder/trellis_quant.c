@@ -1616,6 +1616,32 @@ static AVM_FORCE_INLINE void tcq_rate_dist_lf_luma(
 #endif
 }
 
+static AVM_FORCE_INLINE void tcq_simplify_coeff_ctx(tcq_coeff_ctx_t *coeff_ctx) {
+#if HAVE_NEON
+  const uint8x8_t v = vld1_u8(coeff_ctx->coef);
+  const uint8_t lo = vminv_u8(v);
+  const uint8_t hi = vmaxv_u8(v);
+  if (hi - lo <= 1) {
+    const uint8x8_t eq = vceq_u8(v, vdup_n_u8(lo));
+    const int nlo = vaddv_u8(vshr_n_u8(eq, 7));
+    vst1_u8(coeff_ctx->coef, vdup_n_u8(nlo >= 4 ? lo : hi));
+  }
+#else
+  uint8_t lo = 255, hi = 0;
+  for (int i = 0; i < TCQ_MAX_STATES; i++) {
+    const uint8_t c = coeff_ctx->coef[i];
+    if (c < lo) lo = c;
+    if (c > hi) hi = c;
+  }
+  if (hi - lo <= 1) {
+    int nlo = 0;
+    for (int i = 0; i < TCQ_MAX_STATES; i++) nlo += coeff_ctx->coef[i] == lo;
+    const uint8_t modal = nlo >= TCQ_MAX_STATES / 2 ? lo : hi;
+    for (int i = 0; i < TCQ_MAX_STATES; i++) coeff_ctx->coef[i] = modal;
+  }
+#endif
+}
+
 static AVM_FORCE_INLINE void tcq_diag_q1_step(
     const tcq_param_t *p, tcq_ctx_t *tcq_ctx, tcq_node_t *trellis, int sp,
     int bp, int cur_col, int lf, int diag_ctx, int eob_rate, int coeff_sign,
@@ -1627,6 +1653,7 @@ static AVM_FORCE_INLINE void tcq_diag_q1_step(
   pqData.orig_qIdx = orig_q;
   tcq_coeff_ctx_t coeff_ctx;
   tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
+  if (p->leaf) tcq_simplify_coeff_ctx(&coeff_ctx);
   coeff_ctx.coef_eob = get_lower_levels_ctx_eob(p->bwl, p->txb_height, sp);
   tcq_rate_t rd;
   if (use_cache) {
@@ -1958,6 +1985,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           // Get coeff contexts
           tcq_coeff_ctx_t coeff_ctx;
           tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
+          if (p->leaf) tcq_simplify_coeff_ctx(&coeff_ctx);
           coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, sp);
           int eob_rate = block_eob_rate[sp];
           tcq_rate_t rd;
@@ -2104,6 +2132,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           // Get coeff contexts
           tcq_coeff_ctx_t coeff_ctx;
           tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
+          if (p->leaf) tcq_simplify_coeff_ctx(&coeff_ctx);
           coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, sp);
           int eob_rate = block_eob_rate[sp];
           tcq_rate_t rd;
@@ -2502,6 +2531,7 @@ int av2_trellis_quant(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
   param.iqmatrix = iqmatrix;
   param.block_eob_rate = block_eob_rate;
   param.txb_costs = txb_costs;
+  param.leaf = get_frame_update_type(&cpi->gf_group) == LF_UPDATE;
 
   const int txb_skip_ctx = txb_ctx->txb_skip_ctx;
   const int pred_mode_ctx =

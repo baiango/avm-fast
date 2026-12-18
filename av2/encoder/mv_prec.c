@@ -21,6 +21,11 @@
 
 #include "av2/common/reconinter.h"
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define MV_PREC_TEXTURE_NEON 1
+#endif
+
 static AVM_INLINE int_mv get_ref_mv_for_mv_stats(
     const MB_MODE_INFO *mbmi, const MB_MODE_INFO_EXT_FRAME *mbmi_ext_frame,
     int ref_idx) {
@@ -301,6 +306,81 @@ static AVM_INLINE void keep_vq_one_mv_stat(
   }
 }
 
+static AVM_INLINE void collect_mv_texture_stats(MV_STATS *mv_stats,
+                                                const uint16_t *source_buf,
+                                                int y_stride, int num_rows,
+                                                int num_cols, int bd) {
+#if defined(MV_PREC_TEXTURE_NEON)
+  if (num_rows > 1 && num_cols > 1) {
+    const int rows = num_rows - 1;
+    const int cols = num_cols - 1;
+    const int shift = bd - 8;
+    const int16x8_t rshift = vdupq_n_s16((int16_t)(8 - bd));
+    const int16x4_t rshift_lo = vget_low_s16(rshift);
+    uint32x4_t horz_acc = vdupq_n_u32(0);
+    uint32x4_t vert_acc = vdupq_n_u32(0);
+    uint32x4_t diag_acc = vdupq_n_u32(0);
+    int horz_tail = 0, vert_tail = 0, diag_tail = 0;
+    for (int row = 0; row < rows; ++row) {
+      const uint16_t *cur_row = source_buf + row * y_stride;
+      const uint16_t *next_row = cur_row + y_stride;
+      int col = 0;
+      for (; col + 8 <= cols; col += 8) {
+        uint16x8_t cur = vld1q_u16(cur_row + col);
+        uint16x8_t right = vld1q_u16(cur_row + col + 1);
+        uint16x8_t down = vld1q_u16(next_row + col);
+        uint16x8_t h = vshlq_u16(vabdq_u16(right, cur), rshift);
+        uint16x8_t v = vshlq_u16(vabdq_u16(down, cur), rshift);
+        uint16x4_t h_lo = vget_low_u16(h);
+        uint16x4_t v_lo = vget_low_u16(v);
+        uint16x4_t h_hi = vget_high_u16(h);
+        uint16x4_t v_hi = vget_high_u16(v);
+        horz_acc = vaddw_u16(horz_acc, h_lo);
+        horz_acc = vaddw_u16(horz_acc, h_hi);
+        vert_acc = vaddw_u16(vert_acc, v_lo);
+        vert_acc = vaddw_u16(vert_acc, v_hi);
+        diag_acc = vaddq_u32(diag_acc, vmull_u16(h_lo, v_lo));
+        diag_acc = vaddq_u32(diag_acc, vmull_u16(h_hi, v_hi));
+      }
+      if (col + 4 <= cols) {
+        uint16x4_t cur = vld1_u16(cur_row + col);
+        uint16x4_t right = vld1_u16(cur_row + col + 1);
+        uint16x4_t down = vld1_u16(next_row + col);
+        uint16x4_t h = vshl_u16(vabd_u16(right, cur), rshift_lo);
+        uint16x4_t v = vshl_u16(vabd_u16(down, cur), rshift_lo);
+        horz_acc = vaddw_u16(horz_acc, h);
+        vert_acc = vaddw_u16(vert_acc, v);
+        diag_acc = vaddq_u32(diag_acc, vmull_u16(h, v));
+        col += 4;
+      }
+      for (; col < cols; ++col) {
+        const int h = abs(cur_row[col + 1] - cur_row[col]) >> shift;
+        const int v = abs(next_row[col] - cur_row[col]) >> shift;
+        horz_tail += h;
+        vert_tail += v;
+        diag_tail += h * v;
+      }
+    }
+    mv_stats->horz_text += (int)vaddvq_u32(horz_acc) + horz_tail;
+    mv_stats->vert_text += (int)vaddvq_u32(vert_acc) + vert_tail;
+    mv_stats->diag_text += (int)vaddvq_u32(diag_acc) + diag_tail;
+    return;
+  }
+#endif
+  for (int row = 0; row < num_rows - 1; row++) {
+    for (int col = 0; col < num_cols - 1; col++) {
+      const int offset = row * y_stride + col;
+      const int horz_diff =
+          abs(source_buf[offset + 1] - source_buf[offset]) >> (bd - 8);
+      const int vert_diff =
+          abs(source_buf[offset + y_stride] - source_buf[offset]) >> (bd - 8);
+      mv_stats->horz_text += horz_diff;
+      mv_stats->vert_text += vert_diff;
+      mv_stats->diag_text += horz_diff * vert_diff;
+    }
+  }
+}
+
 static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
                                           const AV2_COMP *cpi, int mi_row,
                                           int mi_col) {
@@ -370,19 +450,10 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
   const int y_stride = cpi->source->y_stride;
   const int px_row = 4 * mi_row, px_col = 4 * mi_col;
   const int bd = cm->seq_params.bit_depth;
-  uint16_t *source_buf = cpi->source->y_buffer + px_row * y_stride + px_col;
-  for (int row = 0; row < num_rows - 1; row++) {
-    for (int col = 0; col < num_cols - 1; col++) {
-      const int offset = row * y_stride + col;
-      const int horz_diff =
-          abs(source_buf[offset + 1] - source_buf[offset]) >> (bd - 8);
-      const int vert_diff =
-          abs(source_buf[offset + y_stride] - source_buf[offset]) >> (bd - 8);
-      mv_stats->horz_text += horz_diff;
-      mv_stats->vert_text += vert_diff;
-      mv_stats->diag_text += horz_diff * vert_diff;
-    }
-  }
+  const uint16_t *source_buf =
+      cpi->source->y_buffer + px_row * y_stride + px_col;
+  collect_mv_texture_stats(mv_stats, source_buf, y_stride, num_rows, num_cols,
+                           bd);
 }
 
 // Split block

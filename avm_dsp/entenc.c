@@ -54,6 +54,45 @@
    necessary), and stores them back in the encoder context.
   low: The new value of low.
   rng: The new value of the range.*/
+static __attribute__((noinline)) void od_ec_enc_normalize_flush_slow(
+    od_ec_enc *enc, od_ec_window low, unsigned rng, int c, int d, int s) {
+  uint16_t *buf;
+  uint32_t storage;
+  uint32_t offs;
+  unsigned m;
+  buf = enc->precarry_buf;
+  storage = enc->precarry_storage;
+  offs = enc->offs;
+  if (offs + 2 > storage) {
+    storage = 2 * storage + 2;
+    buf = (uint16_t *)realloc(buf, sizeof(*buf) * storage);
+    if (buf == NULL) {
+      enc->error = -1;
+      enc->offs = 0;
+      return;
+    }
+    enc->precarry_buf = buf;
+    enc->precarry_storage = storage;
+  }
+  c += 16;
+  m = (1 << c) - 1;
+  if (s >= 8) {
+    assert(offs < storage);
+    buf[offs++] = (uint16_t)(low >> c);
+    low &= m;
+    c -= 8;
+    m >>= 8;
+  }
+  assert(offs < storage);
+  buf[offs++] = (uint16_t)(low >> c);
+  s = c + d - 24;
+  low &= m;
+  enc->offs = offs;
+  enc->low = low << d;
+  enc->rng = rng << d;
+  enc->cnt = s;
+}
+
 static void od_ec_enc_normalize(od_ec_enc *enc, od_ec_window low, unsigned rng,
                                 int n_bypass) {
   int d;
@@ -77,36 +116,20 @@ static void od_ec_enc_normalize(od_ec_enc *enc, od_ec_window low, unsigned rng,
      window it should be a fair win.*/
   if (s >= 0) {
     uint16_t *buf;
-    uint32_t storage;
     uint32_t offs;
     unsigned m;
-    buf = enc->precarry_buf;
-    storage = enc->precarry_storage;
-    offs = enc->offs;
-    if (offs + 2 > storage) {
-      storage = 2 * storage + 2;
-      buf = (uint16_t *)realloc(buf, sizeof(*buf) * storage);
-      if (buf == NULL) {
-        enc->error = -1;
-        enc->offs = 0;
-        return;
-      }
-      enc->precarry_buf = buf;
-      enc->precarry_storage = storage;
+    if (UNLIKELY(enc->offs + 2 > enc->precarry_storage || s >= 8)) {
+      od_ec_enc_normalize_flush_slow(enc, low, rng, c, d, s);
+      return;
     }
+    buf = enc->precarry_buf;
+    offs = enc->offs;
     c += 16;
     m = (1 << c) - 1;
-    if (s >= 8) {
-      assert(offs < storage);
-      buf[offs++] = (uint16_t)(low >> c);
-      low &= m;
-      c -= 8;
-      m >>= 8;
-    }
-    assert(offs < storage);
+    assert(offs < enc->precarry_storage);
     buf[offs++] = (uint16_t)(low >> c);
-    s = c + d - 24;
     low &= m;
+    s = c + d - 24;
     enc->offs = offs;
   }
   enc->low = low << d;

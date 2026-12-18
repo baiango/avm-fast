@@ -16,6 +16,7 @@
 #include "avm_ports/system_state.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -573,6 +574,49 @@ static int sms_active_thresholds_safe(const AV2_COMP *cpi, const MACROBLOCK *x,
   return 1;
 }
 
+// Detect a strong vertical seam near the block's centre line. Sampling a few
+// rows keeps this cheap; uncertain gradients return no seam so the pruning
+// bias is only applied on smooth vertical transitions.
+static AVM_INLINE int sms_has_vertical_seam(const MACROBLOCK *x, BLOCK_SIZE bsize) {
+  const struct buf_2d *const src = &x->plane[AVM_PLANE_Y].src;
+  const int w = block_size_wide[bsize];
+  const int h = block_size_high[bsize];
+  if (!src->buf || w < 16 || h < 16) return 0;
+  const int stride = src->stride;
+  const int mid = w >> 1;
+  const int dleft = mid >> 1;
+  const int dright = mid + (mid >> 1);
+  const int step = AVMMAX(1, h >> 3);
+  int seam = 0;
+  int other = 0;
+  for (int y = 0; y < h; y += step) {
+    const uint16_t *const row = src->buf + (size_t)y * stride;
+    seam += abs((int)row[mid] - (int)row[mid - 1]);
+    other += abs((int)row[dleft] - (int)row[dleft - 1]);
+    other += abs((int)row[dright] - (int)row[dright - 1]);
+  }
+  return seam > 2 * other;
+}
+
+static AVM_INLINE int sms_vert_biased_by_neighbors(const AV2_COMP *cpi,
+                                                   const MACROBLOCK *x,
+                                                   BLOCK_SIZE bsize) {
+  if (frame_is_kf_gf_arf(cpi)) return 0;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  if (!xd->up_available || !xd->left_available || !xd->above_mbmi ||
+      !xd->left_mbmi)
+    return 0;
+  const bool is_chroma = (xd->tree_type == CHROMA_PART);
+  const BLOCK_SIZE above_bs = xd->above_mbmi->sb_type[is_chroma];
+  const BLOCK_SIZE left_bs = xd->left_mbmi->sb_type[is_chroma];
+  const int bw = block_size_wide[bsize];
+  const int bh = block_size_high[bsize];
+  if (block_size_wide[above_bs] < bw || block_size_high[above_bs] < bh ||
+      block_size_wide[left_bs] < bw || block_size_high[left_bs] < bh)
+    return 0;
+  return !sms_has_vertical_seam(x, bsize);
+}
+
 void av2_sms_unified_prune_vert(const AV2_COMP *cpi, const MACROBLOCK *x,
                                 SIMPLE_MOTION_DATA_TREE *sms_tree,
                                 PartitionSearchState *part_search_state) {
@@ -586,7 +630,11 @@ void av2_sms_unified_prune_vert(const AV2_COMP *cpi, const MACROBLOCK *x,
   const int rbucket = sms_res_bucket(&cpi->common);
   const int qbucket =
       sms_qp_bucket(x->qindex, cpi->common.seq_params.bit_depth);
-  const float thresh = sms_vert_thresh[rbucket][qbucket][slot];
+  float thresh = sms_vert_thresh[rbucket][qbucket][slot];
+  if (thresh > 0.0f &&
+      sms_vert_biased_by_neighbors(cpi, x, sms_tree->block_size)) {
+    thresh *= 1.02f;
+  }
 
   const bool vert_qualifies =
       thresh > 0.0f && probs[PARTITION_VERT] < thresh &&

@@ -412,6 +412,21 @@ void av2_build_vq_amvd_nmv_cost_table(MvCosts *mv_costs,
     mv_costs->amvd_index_mag_cost[0][index] =
         amvd_joints_costs[j] + amvd_indices_costs[1][index - 1];
   }
+  // Collapse expensive last-index prices onto the maximum adjacent category
+  // when the spread is tiny; this gives coarse ranking a single scalar lookup
+  // for the uncommon long-motion axis pair.
+  const int adjacent_max =
+      AVMMAX(mv_costs->amvd_index_mag_cost[MAX_AMVD_INDEX - 1][0],
+             mv_costs->amvd_index_mag_cost[0][MAX_AMVD_INDEX - 1]);
+  for (int axis = 0; axis < 2; ++axis) {
+    const int last = axis == 0
+                         ? mv_costs->amvd_index_mag_cost[MAX_AMVD_INDEX][0]
+                         : mv_costs->amvd_index_mag_cost[0][MAX_AMVD_INDEX];
+    mv_costs->amvd_last_upper[axis] =
+        (last > adjacent_max && last - adjacent_max <= av2_cost_literal(1))
+            ? adjacent_max
+            : last;
+  }
 }
 
 static INLINE int pack_shell_cost(int price, int context_index) {

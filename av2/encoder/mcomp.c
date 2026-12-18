@@ -1102,16 +1102,33 @@ static INLINE int get_amvd_component_index(int mvd) {
   return get_index_from_amvd_mvd(mvd);
 }
 
+static INLINE int ws17_item167_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *const e = getenv("AV2_APPROX_167");
+    enabled = e ? (atoi(e) != 0) : 1;
+  }
+  return enabled;
+}
+
 static INLINE int get_vq_amvd_cost(const MV mv_diff,
-                                   const MvCostView *cost_view) {
+                                   const MvCostView *cost_view,
+                                   int preliminary) {
   int total_cost = 0;
   const MV mv_diff_index = { get_amvd_component_index(mv_diff.row),
                              get_amvd_component_index(mv_diff.col) };
   assert(abs(mv_diff_index.row) <= MAX_AMVD_INDEX);
   assert(abs(mv_diff_index.col) <= MAX_AMVD_INDEX);
-  total_cost +=
-      cost_view
-          ->amvd_index_mag_cost[abs(mv_diff_index.row)][abs(mv_diff_index.col)];
+  const int row_index = abs(mv_diff_index.row);
+  const int col_index = abs(mv_diff_index.col);
+  const int last_axis = (row_index == MAX_AMVD_INDEX && col_index == 0) ||
+                        (col_index == MAX_AMVD_INDEX && row_index == 0);
+  if (preliminary && last_axis && cost_view->amvd_last_upper &&
+      ws17_item167_enabled()) {
+    total_cost += cost_view->amvd_last_upper[row_index != 0];
+  } else {
+    total_cost += cost_view->amvd_index_mag_cost[row_index][col_index];
+  }
   if (mv_diff_index.row) {
     int sign = mv_diff_index.row < 0;
     total_cost += cost_view->amvd_index_sign_cost[0][sign];
@@ -1137,7 +1154,7 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
                                   const MvCostView *cost_view,
                                   int is_adaptive_mvd, int preliminary) {
   if (is_adaptive_mvd) {
-    return get_vq_amvd_cost(mv_diff, cost_view);
+    return get_vq_amvd_cost(mv_diff, cost_view, preliminary);
   }
   const int *joint_shell_cost = cost_view->joint_shell_cost;
   assert(joint_shell_cost);

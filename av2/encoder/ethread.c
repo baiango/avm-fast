@@ -1008,6 +1008,8 @@ static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
          sizeof(dst->amvd_index_mag_cost));
   memcpy(dst->amvd_index_sign_cost, src->amvd_index_sign_cost,
          sizeof(dst->amvd_index_sign_cost));
+  memcpy(dst->amvd_last_upper, src->amvd_last_upper,
+         sizeof(dst->amvd_last_upper));
   memcpy(dst->nmv_sign_cost, src->nmv_sign_cost, sizeof(dst->nmv_sign_cost));
   memcpy(dst->nmv_sign_cost_grid, src->nmv_sign_cost_grid,
          sizeof(dst->nmv_sign_cost_grid));
@@ -1753,6 +1755,8 @@ static AVM_INLINE void copy_tpl_worker_mv_costs(MvCosts *dst,
          sizeof(dst->amvd_index_mag_cost));
   memcpy(dst->amvd_index_sign_cost, src->amvd_index_sign_cost,
          sizeof(dst->amvd_index_sign_cost));
+  memcpy(dst->amvd_last_upper, src->amvd_last_upper,
+         sizeof(dst->amvd_last_upper));
   memcpy(dst->nmv_sign_cost, src->nmv_sign_cost, sizeof(dst->nmv_sign_cost));
   memcpy(dst->nmv_sign_cost_grid, src->nmv_sign_cost_grid,
          sizeof(dst->nmv_sign_cost_grid));

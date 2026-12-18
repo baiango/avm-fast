@@ -450,6 +450,7 @@ typedef struct {
   int apply_deblocking_filter[NUM_EDGE_DIRS];
   int apply_deblocking_filter_u;
   int apply_deblocking_filter_v;
+  uint64_t packed;
 } DeblockTrialKey;
 
 typedef struct {
@@ -459,16 +460,49 @@ typedef struct {
 
 #define DEBLOCK_TRIAL_CACHE_SIZE 256
 #define DEBLOCK_REJECT_CACHE_SIZE 256
+#define DEBLOCK_HASH_SLOTS 256
 typedef struct {
   DeblockTrialKey key;
   int64_t lower_bound;
 } DeblockRejectEntry;
 typedef struct {
   int count;
+  uint16_t trial_slots[DEBLOCK_HASH_SLOTS];
   DeblockTrialEntry entries[DEBLOCK_TRIAL_CACHE_SIZE];
   int reject_count;
+  uint16_t reject_slots[DEBLOCK_HASH_SLOTS];
   DeblockRejectEntry rejects[DEBLOCK_REJECT_CACHE_SIZE];
 } DeblockTrialCache;
+
+// Pack the effective, plane-local filter parameters into a single word. The
+// search keeps delta offsets within the signed df_par bit range (at most
+// [-16, 15]), so six biased bits per offset are lossless; callers still
+// validate the full key before using a cached result.
+static uint64_t pack_deblock_trial_key(const DeblockTrialKey *key) {
+  uint64_t h = (uint64_t)(key->plane & 3) |
+               ((uint64_t)(key->partial_frame & 1) << 2);
+  const int offsets[8] = {
+    key->delta_q_luma[0], key->delta_q_luma[1],
+    key->delta_side_luma[0], key->delta_side_luma[1],
+    key->delta_q_u, key->delta_side_u,
+    key->delta_q_v, key->delta_side_v,
+  };
+  int shift = 3;
+  for (int i = 0; i < 8; ++i) {
+    h |= ((uint64_t)((uint32_t)offsets[i] + 32) & 63) << shift;
+    shift += 6;
+  }
+  h |= (uint64_t)(key->apply_deblocking_filter[0] & 1) << shift++;
+  h |= (uint64_t)(key->apply_deblocking_filter[1] & 1) << shift++;
+  h |= (uint64_t)(key->apply_deblocking_filter_u & 1) << shift++;
+  h |= (uint64_t)(key->apply_deblocking_filter_v & 1) << shift;
+  return h;
+}
+
+static AVM_INLINE unsigned int deblock_key_slot(const DeblockTrialKey *key) {
+  uint64_t h = key->packed * 0x9e3779b97f4a7c15ULL;
+  return (unsigned int)((h >> 56) ^ (h >> 32)) & (DEBLOCK_HASH_SLOTS - 1);
+}
 
 static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
                                    int partial_frame, DeblockTrialKey *key) {
@@ -490,24 +524,38 @@ static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
     key->delta_side_v = cm->lf.delta_side_v;
     key->apply_deblocking_filter_v = cm->lf.apply_deblocking_filter_v;
   }
+  key->packed = pack_deblock_trial_key(key);
 }
 
 static void record_deblock_reject(DeblockTrialCache *cache,
                                   const DeblockTrialKey *key,
                                   int64_t lower_bound) {
   if (cache == NULL) return;
+  const unsigned int slot = deblock_key_slot(key);
+  const uint16_t ref = cache->reject_slots[slot];
+  if (ref != 0) {
+    DeblockRejectEntry *const e = &cache->rejects[ref - 1];
+    if (e->key.packed == key->packed &&
+        memcmp(&e->key, key, sizeof(*key)) == 0) {
+      if (lower_bound > e->lower_bound) e->lower_bound = lower_bound;
+      return;
+    }
+  }
   for (int i = 0; i < cache->reject_count; ++i) {
-    if (memcmp(&cache->rejects[i].key, key, sizeof(*key)) == 0) {
-      if (lower_bound > cache->rejects[i].lower_bound) {
-        cache->rejects[i].lower_bound = lower_bound;
-      }
+    DeblockRejectEntry *const e = &cache->rejects[i];
+    if (e->key.packed == key->packed &&
+        memcmp(&e->key, key, sizeof(*key)) == 0) {
+      if (lower_bound > e->lower_bound) e->lower_bound = lower_bound;
       return;
     }
   }
   if (cache->reject_count < DEBLOCK_REJECT_CACHE_SIZE) {
-    cache->rejects[cache->reject_count].key = *key;
-    cache->rejects[cache->reject_count].lower_bound = lower_bound;
-    cache->reject_count++;
+    const int idx = cache->reject_count++;
+    cache->rejects[idx].key = *key;
+    cache->rejects[idx].lower_bound = lower_bound;
+    if (cache->reject_slots[slot] == 0) {
+      cache->reject_slots[slot] = (uint16_t)(idx + 1);
+    }
   }
 }
 
@@ -515,9 +563,20 @@ static int lookup_deblock_reject(const DeblockTrialCache *cache,
                                  const DeblockTrialKey *key,
                                  int64_t abort_bound) {
   if (cache == NULL || abort_bound < 0) return 0;
+  const unsigned int slot = deblock_key_slot(key);
+  const uint16_t ref = cache->reject_slots[slot];
+  if (ref != 0) {
+    const DeblockRejectEntry *const e = &cache->rejects[ref - 1];
+    if (e->key.packed == key->packed &&
+        memcmp(&e->key, key, sizeof(*key)) == 0) {
+      return abort_bound <= e->lower_bound;
+    }
+  }
   for (int i = 0; i < cache->reject_count; ++i) {
-    if (memcmp(&cache->rejects[i].key, key, sizeof(*key)) == 0) {
-      return abort_bound <= cache->rejects[i].lower_bound;
+    const DeblockRejectEntry *const e = &cache->rejects[i];
+    if (e->key.packed == key->packed &&
+        memcmp(&e->key, key, sizeof(*key)) == 0) {
+      return abort_bound <= e->lower_bound;
     }
   }
   return 0;
@@ -539,10 +598,22 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
   DeblockTrialKey key;
   fill_deblock_trial_key(cm, plane, partial_frame, &key);
   if (cache != NULL) {
-    for (int i = 0; i < cache->count; ++i) {
-      if (memcmp(&cache->entries[i].key, &key, sizeof(key)) == 0) {
+    const unsigned int slot = deblock_key_slot(&key);
+    const uint16_t ref = cache->trial_slots[slot];
+    if (ref != 0) {
+      const DeblockTrialEntry *const e = &cache->entries[ref - 1];
+      if (e->key.packed == key.packed &&
+          memcmp(&e->key, &key, sizeof(key)) == 0) {
         av2_loop_filter_frame_init(cm, plane, plane + 1);
-        return cache->entries[i].sse;
+        return e->sse;
+      }
+    }
+    for (int i = 0; i < cache->count; ++i) {
+      const DeblockTrialEntry *const e = &cache->entries[i];
+      if (e->key.packed == key.packed &&
+          memcmp(&e->key, &key, sizeof(key)) == 0) {
+        av2_loop_filter_frame_init(cm, plane, plane + 1);
+        return e->sse;
       }
     }
   }
@@ -639,9 +710,13 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     if (aborted != NULL) *aborted = 1;
   } else if (cache != NULL &&
              cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
-    cache->entries[cache->count].key = key;
-    cache->entries[cache->count].sse = filt_err;
-    cache->count++;
+    const int idx = cache->count++;
+    cache->entries[idx].key = key;
+    cache->entries[idx].sse = filt_err;
+    const unsigned int slot = deblock_key_slot(&key);
+    if (cache->trial_slots[slot] == 0) {
+      cache->trial_slots[slot] = (uint16_t)(idx + 1);
+    }
   }
 
   return filt_err;
@@ -879,6 +954,8 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     DeblockTrialCache trial_cache;
     trial_cache.count = 0;
     trial_cache.reject_count = 0;
+    memset(trial_cache.trial_slots, 0, sizeof(trial_cache.trial_slots));
+    memset(trial_cache.reject_slots, 0, sizeof(trial_cache.reject_slots));
 
     // luma
     // The unfiltered luma plane was snapshotted with its no-deblocking SSE.

@@ -5815,8 +5815,9 @@ static AVM_INLINE size_t obu_finish_length(OBU_TYPE obu_type, uint8_t *data,
                                reserved_length);
 }
 void av2_add_trailing_bits(struct avm_write_bit_buffer *wb) {
-  if (avm_wb_is_byte_aligned(wb)) {
-    avm_wb_write_literal(wb, 0x80, 8);
+  if ((wb->bit_offset & 7) == 0) {
+    wb->bit_buffer[wb->bit_offset >> 3] = 0x80;
+    wb->bit_offset += 8;
   } else {
     // assumes that the other bits are already 0s
     avm_wb_write_bit(wb, 1);

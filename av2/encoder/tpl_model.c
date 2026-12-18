@@ -627,13 +627,14 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     }
   }
 
+  uint16_t best_eob = 0;
+  int best_rate_cost = 0;
   if (best_inter_cost < INT64_MAX) {
-    uint16_t eob;
-    get_quantize_error(x, 0, best_coeff, qcoeff, dqcoeff, tx_size, &eob,
+    get_quantize_error(x, 0, best_coeff, qcoeff, dqcoeff, tx_size, &best_eob,
                        &recon_error, &sse);
 
-    const int rate_cost = rate_estimator(qcoeff, eob, tx_size);
-    tpl_stats->srcrf_rate = rate_cost << TPL_DEP_COST_SCALE_LOG2;
+    best_rate_cost = rate_estimator(qcoeff, best_eob, tx_size);
+    tpl_stats->srcrf_rate = best_rate_cost << TPL_DEP_COST_SCALE_LOG2;
   }
 
   best_intra_cost = AVMMAX(best_intra_cost, 1);
@@ -670,9 +671,20 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   }
 
   int rate_cost;
-  txfm_quant_rdcost(x, src_diff, bw, src_mb_buffer, src_stride, dst_buffer,
-                    dst_buffer_stride, coeff, qcoeff, dqcoeff, bw, bh, tx_size,
-                    &rate_cost, &recon_error, &sse);
+  if (is_inter_mode(best_mode) &&
+      tpl_data->ref_frame[best_rf_idx] ==
+          tpl_data->src_ref_frame[best_rf_idx]) {
+    // The winner's source and reconstructed references are the same buffer,
+    // so the final residual and quantized coefficients equal the ones already
+    // produced from best_coeff. Reuse them and only reconstruct dst_buffer.
+    rate_cost = best_rate_cost;
+    tpl_inv_txfm(dqcoeff, dst_buffer, dst_buffer_stride, tx_size, best_eob,
+                 xd->bd);
+  } else {
+    txfm_quant_rdcost(x, src_diff, bw, src_mb_buffer, src_stride, dst_buffer,
+                      dst_buffer_stride, coeff, qcoeff, dqcoeff, bw, bh,
+                      tx_size, &rate_cost, &recon_error, &sse);
+  }
 
   tpl_stats->recrf_dist = recon_error << (TPL_DEP_COST_SCALE_LOG2);
   tpl_stats->recrf_rate = rate_cost << TPL_DEP_COST_SCALE_LOG2;

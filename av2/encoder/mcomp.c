@@ -5231,33 +5231,76 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                                var_params, mv_cost_params, besterr, sse1,
                                distortion, &dummy, is_scaled);
     }
-  } else if (interior) {
-    // Every cardinal and diagonal probe lies inside the enclosing box.
-    left = check_better_fast_unchecked(xd, cm, &left_mv, best_mv, var_params,
-                                       mv_cost_params, besterr, sse1,
-                                       distortion, &dummy, is_scaled);
-    right = check_better_fast_unchecked(xd, cm, &right_mv, best_mv, var_params,
-                                        mv_cost_params, besterr, sse1,
-                                        distortion, &dummy, is_scaled);
-    up = check_better_fast_unchecked(xd, cm, &top_mv, best_mv, var_params,
-                                     mv_cost_params, besterr, sse1, distortion,
-                                     &dummy, is_scaled);
-    down = check_better_fast_unchecked(xd, cm, &bottom_mv, best_mv, var_params,
-                                       mv_cost_params, besterr, sse1,
-                                       distortion, &dummy, is_scaled);
   } else {
-    left = check_better_fast(xd, cm, &left_mv, best_mv, mv_limits, var_params,
+    const int xoff = get_subpel_part(this_mv.col);
+    const int yoff_t = get_subpel_part(top_mv.row);
+    const int yoff_b = get_subpel_part(bottom_mv.row);
+    const int row_shift = (bottom_mv.row >> 3) - (top_mv.row >> 3);
+    const int can_fuse_ud =
+        !is_scaled && var_params->ms_buffers.second_pred == NULL &&
+        xoff != 0 && yoff_t != 0 && yoff_b != 0 && row_shift >= 0 &&
+        row_shift <= 1 &&
+        (interior || (av2_is_subpelmv_in_range(mv_limits, top_mv) &&
+                      av2_is_subpelmv_in_range(mv_limits, bottom_mv)));
+    if (interior) {
+      // Every cardinal and diagonal probe lies inside the enclosing box.
+      left = check_better_fast_unchecked(xd, cm, &left_mv, best_mv, var_params,
+                                         mv_cost_params, besterr, sse1,
+                                         distortion, &dummy, is_scaled);
+      right = check_better_fast_unchecked(xd, cm, &right_mv, best_mv,
+                                          var_params, mv_cost_params, besterr,
+                                          sse1, distortion, &dummy, is_scaled);
+    } else {
+      left = check_better_fast(xd, cm, &left_mv, best_mv, mv_limits,
+                               var_params, mv_cost_params, besterr, sse1,
+                               distortion, &dummy, is_scaled);
+      right = check_better_fast(xd, cm, &right_mv, best_mv, mv_limits,
+                                var_params, mv_cost_params, besterr, sse1,
+                                distortion, &dummy, is_scaled);
+    }
+    if (can_fuse_ud) {
+      const MSBuffers *ms_buffers = &var_params->ms_buffers;
+      const uint16_t *src = ms_buffers->src->buf;
+      const uint16_t *ref_t = get_buf_from_mv(ms_buffers->ref, top_mv);
+      unsigned int sse_t, sse_b;
+      int var_t, var_b;
+      estimated_pref_error_bilinear2d_ud(
+          src, ms_buffers->src->stride, ref_t, ms_buffers->ref->stride, xoff,
+          yoff_t, yoff_b, row_shift, var_params->w, var_params->h, xd->bd,
+          &sse_t, &var_t, &sse_b, &var_b);
+      up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
+      up += var_t;
+      if (up < *besterr) {
+        *besterr = up;
+        *best_mv = top_mv;
+        *distortion = var_t;
+        *sse1 = sse_t;
+        dummy |= 1;
+      }
+      down = (unsigned int)mv_err_cost(bottom_mv, mv_cost_params);
+      down += var_b;
+      if (down < *besterr) {
+        *besterr = down;
+        *best_mv = bottom_mv;
+        *distortion = var_b;
+        *sse1 = sse_b;
+        dummy |= 1;
+      }
+    } else if (interior) {
+      up = check_better_fast_unchecked(xd, cm, &top_mv, best_mv, var_params,
+                                       mv_cost_params, besterr, sse1,
+                                       distortion, &dummy, is_scaled);
+      down = check_better_fast_unchecked(xd, cm, &bottom_mv, best_mv,
+                                         var_params, mv_cost_params, besterr,
+                                         sse1, distortion, &dummy, is_scaled);
+    } else {
+      up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
                              mv_cost_params, besterr, sse1, distortion, &dummy,
                              is_scaled);
-    right = check_better_fast(xd, cm, &right_mv, best_mv, mv_limits, var_params,
-                              mv_cost_params, besterr, sse1, distortion,
-                              &dummy, is_scaled);
-    up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
-                           mv_cost_params, besterr, sse1, distortion, &dummy,
-                           is_scaled);
-    down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits, var_params,
-                             mv_cost_params, besterr, sse1, distortion, &dummy,
-                             is_scaled);
+      down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
+                               var_params, mv_cost_params, besterr, sse1,
+                               distortion, &dummy, is_scaled);
+    }
   }
 
   const MV diag_step = get_best_diag_step(hstep, left, right, up, down);

@@ -2112,6 +2112,10 @@ static int test_candidate_kf(TWO_PASS *twopass,
       // Keep a running total.
       boost_score += (decay_accumulator * next_iiratio);
 
+      // Once acceptance is irreversible, stop examining future frames. All
+      // remaining boost contributions are nonnegative.
+      if (boost_score > 30.0 && i > count_for_tolerable_prediction) break;
+
       // Test various breakout clauses.
       if ((local_next_frame.pcnt_inter < 0.05) || (next_iiratio < 1.5) ||
           (((local_next_frame.pcnt_inter - local_next_frame.pcnt_neutral) <

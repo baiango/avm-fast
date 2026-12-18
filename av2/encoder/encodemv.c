@@ -525,17 +525,31 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
 
   const int max_shell_idx = (2 * MV_MAX) >> start_lsb;
   const int max_trunc_unary_value = MAX_COL_TRUNCATED_UNARY_VAL;
+  // Continue-bit costs form a prefix sum over bit positions; each finite
+  // code length adds its stop bit cost unless truncated by max_idx_bits.
+  int continue_cost[MAX_COL_TRUNCATED_UNARY_VAL + 1];
+  continue_cost[0] = 0;
+  for (int bit_idx = 0; bit_idx < max_trunc_unary_value; ++bit_idx) {
+    const int context_index =
+        bit_idx < NUM_CTX_COL_MV_GTX ? bit_idx : NUM_CTX_COL_MV_GTX - 1;
+    assert(context_index < NUM_CTX_COL_MV_GTX);
+    continue_cost[bit_idx + 1] =
+        continue_cost[bit_idx] + col_mv_greater_flags_cost[context_index][1];
+  }
   for (int max_idx_bits = 1; max_idx_bits <= max_trunc_unary_value;
        max_idx_bits++) {
     for (int coded_col = 0; coded_col <= max_trunc_unary_value; coded_col++) {
       assert(max_idx_bits > 0);
-      int cost = 0;
-      for (int bit_idx = 0; bit_idx < max_idx_bits; ++bit_idx) {
-        int context_index =
-            bit_idx < NUM_CTX_COL_MV_GTX ? bit_idx : NUM_CTX_COL_MV_GTX - 1;
+      int cost;
+      if (coded_col < max_idx_bits) {
+        const int context_index = coded_col < NUM_CTX_COL_MV_GTX
+                                      ? coded_col
+                                      : NUM_CTX_COL_MV_GTX - 1;
         assert(context_index < NUM_CTX_COL_MV_GTX);
-        cost += col_mv_greater_flags_cost[context_index][coded_col != bit_idx];
-        if (coded_col == bit_idx) break;
+        cost = continue_cost[coded_col] +
+               col_mv_greater_flags_cost[context_index][0];
+      } else {
+        cost = continue_cost[max_idx_bits];
       }
       if (is_ibc) {
         dv_costs->dv_col_mv_greater_flags_costs[precision][max_idx_bits]

@@ -1263,10 +1263,15 @@ void avm_highbd_lpf_vertical_generic_neon(
   }
 
   // Evaluate all four clamped deltas together in four lanes.
-  const uint16x4_t vm2 = hbd_gather_u16_4rows(s - 2, pitch);
-  const uint16x4_t vm1 = hbd_gather_u16_4rows(s - 1, pitch);
-  const uint16x4_t vp0 = hbd_gather_u16_4rows(s, pitch);
-  const uint16x4_t vp1 = hbd_gather_u16_4rows(s + 1, pitch);
+  uint16x4_t r0 = vld1_u16(s + 0 * pitch - 2);
+  uint16x4_t r1 = vld1_u16(s + 1 * pitch - 2);
+  uint16x4_t r2 = vld1_u16(s + 2 * pitch - 2);
+  uint16x4_t r3 = vld1_u16(s + 3 * pitch - 2);
+  transpose_elems_inplace_u16_4x4(&r0, &r1, &r2, &r3);
+  const uint16x4_t vm2 = r0;
+  const uint16x4_t vm1 = r1;
+  const uint16x4_t vp0 = r2;
+  const uint16x4_t vp1 = r3;
   int32x4_t v_delta = vsubq_s32(
       vmulq_n_s32(vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vp0)),
                             vreinterpretq_s32_u32(vmovl_u16(vm1))),

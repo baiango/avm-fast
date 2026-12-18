@@ -387,14 +387,31 @@ static void resample_1d_core(const int16_t *x, int inlen,
                              RationalResampleFilter *rf, int downshift,
                              ClipProfile *clip, int16_t *y, int outlen) {
   (void)inlen;
+  const int p = rf->p;
   const int tapsby2 = rf->length / 2;
-  const int16_t *xext = x;
-  xext += rf->start;
-  for (int i = 0, p = 0; i < outlen; ++i, p = (p + 1) % rf->p) {
-    const int64_t sum =
-        lanczos_dot_s16(xext - tapsby2 + 1, rf->filter[p], rf->length);
-    y[i] = round_clip_s16(sum, downshift, clip);
-    xext += rf->steps[p];
+  const int16_t *xbase = x + rf->start;
+  int prefix[MAX_RATIONAL_FACTOR];
+  int advance = 0;
+  for (int ph = 0; ph < p; ++ph) {
+    prefix[ph] = advance;
+    advance += rf->steps[ph];
+  }
+  const int full = outlen / p;
+  const int rem = outlen - full * p;
+  int outi = 0;
+  for (int per = 0; per < full; ++per) {
+    for (int ph = 0; ph < p; ++ph) {
+      const int16_t *window = xbase + prefix[ph] - tapsby2 + 1;
+      const int64_t sum =
+          lanczos_dot_s16(window, rf->filter[ph], rf->length);
+      y[outi++] = round_clip_s16(sum, downshift, clip);
+    }
+    xbase += advance;
+  }
+  for (int ph = 0; ph < rem; ++ph) {
+    const int16_t *window = xbase + prefix[ph] - tapsby2 + 1;
+    const int64_t sum = lanczos_dot_s16(window, rf->filter[ph], rf->length);
+    y[outi++] = round_clip_s16(sum, downshift, clip);
   }
 }
 

@@ -338,6 +338,25 @@ static INLINE int tf_fullpel_hit_boundary(
          best_mv.col >= ms_params->mv_limits.col_max;
 }
 
+// Returns true for a sampled low-contrast block; used to select cheaper
+// fractional search interpolation on noisy subblocks.
+static INLINE int tf_block_low_contrast(const uint16_t *src, int stride,
+                                        int w, int h, int bd) {
+  const int step_y = AVMMAX(1, h >> 2);
+  const int step_x = AVMMAX(1, w >> 2);
+  int lo = 65535;
+  int hi = 0;
+  for (int y = 0; y < h; y += step_y) {
+    const uint16_t *row = src + y * stride;
+    for (int x = 0; x < w; x += step_x) {
+      const int v = row[x];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  return (hi - lo) < (40 << (bd - 8));
+}
+
 // Prebind the size-dependent full-pixel and sub-pixel search parameters for
 // TF child blocks. Only the per-position MV limits and per-call cost list
 // pointer change between invocations.
@@ -405,7 +424,8 @@ static void subblock_motion_search(
     int subblock_ofst_j, FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
     SUBPEL_MOTION_SEARCH_PARAMS *ms_params, const MV *ref_mv,
     FULLPEL_MV start_mv, int step_param, int normal_step_param,
-    SUBPEL_FORCE_STOP forced_stop, MV *subblock_mvs, int *subblock_mses) {
+    SUBPEL_FORCE_STOP forced_stop, int high_noise_source, MV *subblock_mvs,
+    int *subblock_mses) {
   MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
 
@@ -463,6 +483,12 @@ static void subblock_motion_search(
                                  pb_mv_precision);
   ms_params->cost_list = cond_cost_list_const(cpi, cost_list);
   ms_params->forced_stop = forced_stop;
+  ms_params->var_params.subpel_search_type =
+      (high_noise_source &&
+       tf_block_low_contrast(mb->plane[0].src.buf, y_stride, subblock_width,
+                             subblock_height, mbd->bd))
+          ? USE_4_TAPS
+          : USE_8_TAPS;
 
   MV subpel_start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
   error = cpi->mv_search_params.find_fractional_mv_step(
@@ -513,7 +539,7 @@ static void tf_motion_search(AV2_COMP *cpi,
                              const int mb_col, MV *ref_mv, MV *subblock_mvs,
                              int *subblock_mses,
                              SUBPEL_FORCE_STOP child_forced_stop,
-                             int reduce_radius) {
+                             int reduce_radius, int high_noise_source) {
   // Frame information
   const int min_frame_size = AVMMIN(cpi->common.width, cpi->common.height);
 
@@ -661,8 +687,8 @@ static void tf_motion_search(AV2_COMP *cpi,
                                  mb_row, mb_col, midblock_size, midblock_idx, i,
                                  j, &full_ms_mid, &ms_mid, &baseline_mv,
                                  start_mv, search_step_param, step_param,
-                                 child_forced_stop, midblock_mvs,
-                                 midblock_mses);
+                                 child_forced_stop, high_noise_source,
+                                 midblock_mvs, midblock_mses);
 
           // On 4 sub-blocks in 1 mid-block.
           {
@@ -679,8 +705,8 @@ static void tf_motion_search(AV2_COMP *cpi,
                     cpi, frame_to_filter, ref_frame, block_size, mb_row, mb_col,
                     subblock_size, bidx, (i + bi), (j + bj), &full_ms_sub,
                     &ms_sub, &baseline_mv, start_mv, search_step_param,
-                    step_param, child_forced_stop, subblock_mvs,
-                    subblock_mses);
+                    step_param, child_forced_stop, high_noise_source,
+                    subblock_mvs, subblock_mses);
                 ++bidx;
               }
             }
@@ -1602,7 +1628,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
               tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
           tf_motion_search(cpi, frame_to_filter, frames[frame], block_size,
                            mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
-                           child_forced_stop, reduce_radius);
+                           child_forced_stop, reduce_radius, high_noise_source);
           prev_frame_block_mv[frame] = ref_mv;
           prev_frame_block_mv_valid[frame] = 1;
         }

@@ -303,27 +303,129 @@ static int64_t intra_model_yrd(const AV2_COMP *const cpi, MACROBLOCK *const x,
   mbmi->sub_txs[0] = tx_size;
   mbmi->txb_idx = 0;
 
-  // Prediction.
-  int row128, col128;
-  int mu128_wide = mi_size_wide[BLOCK_128X128];
-  int mu128_high = mi_size_high[BLOCK_128X128];
-  // Loop through each 128x128 block within the current coding block
-  for (row128 = 0; row128 < max_blocks_high; row128 += mu128_high) {
-    for (col128 = 0; col128 < max_blocks_wide; col128 += mu128_wide) {
-      // Loop through each 64x64 block within the current 128x128 block
-      for (row = row128; row < AVMMIN(row128 + mu128_high, max_blocks_high);
-           row += stepr) {
-        for (col = col128; col < AVMMIN(col128 + mu128_wide, max_blocks_wide);
-             col += stepc) {
-          av2_predict_intra_block_facade(cm, xd, 0, col, row, tx_size);
+  // Horizontal and vertical predictions replicate a single edge value across
+  // each row or column. When the block is a single transform block with no
+  // blended/filtered prediction, evaluate the exact model SSE from source
+  // moments without writing the prediction buffer.
+  const PREDICTION_MODE pred_mode = mbmi->mode;
+  int use_moments =
+      (pred_mode == V_PRED || pred_mode == H_PRED) &&
+      xd->tree_type != CHROMA_PART &&
+      !xd->lossless[mbmi->segment_id] && !mbmi->use_intra_dip &&
+      mbmi->mrl_index == 0 && mbmi->multi_line_mrl == 0 &&
+      mbmi->angle_delta[0] == 0 &&
+      mbmi->palette_mode_info.palette_size[0] == 0 && !mbmi->fsc_mode[0];
+  int model_bw = 0, model_bh = 0;
+  BLOCK_SIZE plane_bsize = BLOCK_INVALID;
+  if (use_moments) {
+    const struct macroblockd_plane *const pd = &xd->plane[0];
+    plane_bsize =
+        get_mb_plane_block_size(xd, mbmi, 0, pd->subsampling_x,
+                                pd->subsampling_y);
+    model_bw = block_size_wide[plane_bsize];
+    model_bh = block_size_high[plane_bsize];
+    int vis_bw = 0, vis_bh = 0;
+    const int is_border_block = get_visible_dimensions(
+        xd, 0, 0, 0, model_bw, model_bh, cm->width, cm->height, &vis_bw,
+        &vis_bh);
+    if (is_border_block || vis_bw != model_bw || vis_bh != model_bh ||
+        pd->width != model_bw || pd->height != model_bh) {
+      use_moments = 0;
+    }
+  }
+  if (use_moments) {
+    const struct macroblockd_plane *const pd = &xd->plane[0];
+    const uint16_t *const src = x->plane[0].src.buf;
+    const int src_stride = x->plane[0].src.stride;
+    const uint16_t *const ref = pd->dst.buf;
+    const int ref_stride = pd->dst.stride;
+    int have_top, have_left;
+    set_have_top_and_left(&have_top, &have_left, xd, 0, 0, 0);
+    // av2_predict_intra_block clears the wide-angle bookkeeping for this txb.
+    mbmi->is_wide_angle[0][0] = 0;
+    mbmi->mapped_intra_mode[0][0] = DC_PRED;
+    uint64_t raw_sse = 0;
+    if (pred_mode == V_PRED) {
+      uint32_t col_sum[MAX_SB_SIZE] = { 0 };
+      uint32_t col_sq[MAX_SB_SIZE] = { 0 };
+      for (int r = 0; r < model_bh; ++r) {
+        const uint16_t *const src_row = src + r * src_stride;
+        for (int c = 0; c < model_bw; ++c) {
+          const uint32_t v = src_row[c];
+          col_sum[c] += v;
+          col_sq[c] += v * v;
+        }
+      }
+      if (!have_top) {
+        const int base = 128 << (xd->bd - 8);
+        const int64_t a = have_left ? ref[-1] : base - 1;
+        int64_t err_sum = 0;
+        for (int c = 0; c < model_bw; ++c) {
+          err_sum += (int64_t)col_sq[c] - 2 * a * (int64_t)col_sum[c] +
+                     (int64_t)model_bh * a * a;
+        }
+        raw_sse = (uint64_t)err_sum;
+      } else {
+        for (int c = 0; c < model_bw; ++c) {
+          const int64_t a = ref[c - ref_stride];
+          const int64_t err =
+              (int64_t)col_sq[c] - 2 * a * (int64_t)col_sum[c] +
+              (int64_t)model_bh * a * a;
+          raw_sse += (uint64_t)err;
+        }
+      }
+    } else {
+      const int base = 128 << (xd->bd - 8);
+      const int64_t const_left =
+          have_left ? 0 : (have_top ? ref[-ref_stride] : base + 1);
+      for (int r = 0; r < model_bh; ++r) {
+        const uint16_t *const src_row = src + r * src_stride;
+        uint32_t row_sum = 0, row_sq = 0;
+        for (int c = 0; c < model_bw; ++c) {
+          const uint32_t v = src_row[c];
+          row_sum += v;
+          row_sq += v * v;
+        }
+        const int64_t l = have_left ? ref[r * ref_stride - 1] : const_left;
+        const int64_t err = (int64_t)row_sq - 2 * l * (int64_t)row_sum +
+                            (int64_t)model_bw * l * l;
+        raw_sse += (uint64_t)err;
+      }
+    }
+    const int64_t sse =
+        (int64_t)ROUND_POWER_OF_TWO(raw_sse, (xd->bd - 8) * 2);
+    model_rd_sse_fn[MODELRD_TYPE_INTRA](cpi, x, plane_bsize, 0, sse,
+                                         model_bw * model_bh,
+                                         &this_rd_stats.rate,
+                                         &this_rd_stats.dist);
+    const uint32_t norm_sse = (uint32_t)AVMMIN(sse, UINT_MAX);
+    const int ref_idx = COMPACT_INDEX0_NRS(xd->mi[0]->ref_frame[0]);
+    x->pred_sse[ref_idx] = norm_sse;
+    set_pred_sse_cache(xd, &x->plane[0], &xd->plane[0], model_bw, model_bh,
+                       raw_sse, norm_sse);
+  } else {
+    // Prediction.
+    int row128, col128;
+    int mu128_wide = mi_size_wide[BLOCK_128X128];
+    int mu128_high = mi_size_high[BLOCK_128X128];
+    // Loop through each 128x128 block within the current coding block
+    for (row128 = 0; row128 < max_blocks_high; row128 += mu128_high) {
+      for (col128 = 0; col128 < max_blocks_wide; col128 += mu128_wide) {
+        // Loop through each 64x64 block within the current 128x128 block
+        for (row = row128; row < AVMMIN(row128 + mu128_high, max_blocks_high);
+             row += stepr) {
+          for (col = col128; col < AVMMIN(col128 + mu128_wide, max_blocks_wide);
+               col += stepc) {
+            av2_predict_intra_block_facade(cm, xd, 0, col, row, tx_size);
+          }
         }
       }
     }
+    // RD estimation.
+    model_rd_sb_fn[MODELRD_TYPE_INTRA](
+        cpi, bsize, x, xd, 0, 0, &this_rd_stats.rate, &this_rd_stats.dist,
+        &this_rd_stats.skip_txfm, &temp_sse, NULL, NULL, NULL);
   }
-  // RD estimation.
-  model_rd_sb_fn[MODELRD_TYPE_INTRA](
-      cpi, bsize, x, xd, 0, 0, &this_rd_stats.rate, &this_rd_stats.dist,
-      &this_rd_stats.skip_txfm, &temp_sse, NULL, NULL, NULL);
   const int use_intra_dip = mbmi->use_intra_dip;
   if (av2_intra_dip_allowed(&cpi->common, mbmi)) {
     int ctx = get_intra_dip_ctx(xd->neighbors[0], xd->neighbors[1], bsize);

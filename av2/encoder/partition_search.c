@@ -4818,38 +4818,6 @@ static int64_t get_dist_offset_by_deblock(
   }
 }
 
-// True when a 32x32 leaf-frame block has no coded residual and the four
-// quadrant DC residuals agree within one normalised quantiser level.
-static int none_flat_quadrant_dc_agree(const AV2_COMP *cpi, const MACROBLOCK *x,
-                                       const MACROBLOCKD *xd, BLOCK_SIZE bsize) {
-  if (bsize != BLOCK_32X32) return 0;
-  const AV2_COMMON *const cm = &cpi->common;
-  const struct buf_2d *const src = &x->plane[AVM_PLANE_Y].src;
-  const struct buf_2d *const dst = &xd->plane[AVM_PLANE_Y].dst;
-  if (!src->buf || !dst->buf) return 0;
-  int64_t sums[4] = { 0, 0, 0, 0 };
-  const int sstride = src->stride;
-  const int dstride = dst->stride;
-  for (int r = 0; r < 32; ++r) {
-    const uint16_t *const sr = src->buf + r * sstride;
-    const uint16_t *const dr = dst->buf + r * dstride;
-    const int qrow = (r >= 16) ? 2 : 0;
-    for (int c = 0; c < 32; ++c) {
-      sums[qrow + (c >= 16)] += (int)sr[c] - (int)dr[c];
-    }
-  }
-  int err[4];
-  for (int i = 0; i < 4; ++i) err[i] = (int)(sums[i] / 256);
-  int mn = err[0], mx = err[0];
-  for (int i = 1; i < 4; ++i) {
-    if (err[i] < mn) mn = err[i];
-    if (err[i] > mx) mx = err[i];
-  }
-  const int dc_q = av2_dc_quant_QTX(x->qindex, 0,
-                                    cm->seq_params.base_y_dc_delta_q, xd->bd);
-  return (mx - mn) <= dc_q;
-}
-
 // PARTITION_NONE search.
 static void none_partition_search(
     AV2_COMP *const cpi, ThreadData *td, TileDataEnc *tile_data,
@@ -5012,14 +4980,6 @@ static void none_partition_search(
       part_search_state->found_best_partition = true;
       if (!sdp_inter_chroma_flag) {
         pc_tree->partitioning = PARTITION_NONE;
-        if (bsize == BLOCK_32X32 && !frame_is_intra_only(cm) &&
-            !frame_is_kf_gf_arf(cpi) && !x->must_find_valid_partition &&
-            part_search_state->forced_partition == PARTITION_INVALID &&
-            blk_params->has_rows && blk_params->has_cols &&
-            (*ctx_none)->skippable &&
-            none_flat_quadrant_dc_agree(cpi, x, xd, bsize)) {
-          part_search_state->prune_partition[PARTITION_SPLIT] = true;
-        }
         // Disable split and rectangular partition search based on
         // PARTITION_NONE cost.
         prune_partitions_after_none(cpi, x, sms_tree, *ctx_none,

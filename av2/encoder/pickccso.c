@@ -1583,9 +1583,10 @@ static const uint16_t ccso_binary_symbol1_cost[256] = {
 /* Derive block level on/off for CCSO */
 static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
                           uint64_t *cur_total_dist, int *cur_total_rate,
-                          bool *filter_enable) {
+                          bool *filter_enable, bool *control_changed) {
   const CcsoCtxCommon *s = &ctx->ccso_cm;
   bool *m_filter_control = ctx->filter_control;
+  bool changed = false;
   const int plane = s->plane;
   const int ccso_blk_size = s->ccso_blk_size;
   const int ccso_nhfb = s->ccso_nhfb;
@@ -1655,9 +1656,11 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
           if (bru_is_fu_skipped_mbmi(cm, mi_col, mi_row, sb_unit_size_x,
                                      sb_unit_size_y)) {
             // assert(m_filter_control[sb_idx] == 0);
+            if (m_filter_control[sb_idx] != 0) changed = true;
             m_filter_control[sb_idx] = 0;
             continue;
           }
+          const bool original_control = m_filter_control[sb_idx];
           for (int cur_filter_control = 0; cur_filter_control < 2;
                cur_filter_control++) {
             if (!(*filter_enable)) {
@@ -1682,6 +1685,7 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
               m_filter_control[sb_idx] = cur_filter_control;
             }
           }
+          if (m_filter_control[sb_idx] != original_control) changed = true;
 
           update_cdf(ccso_cdf[ccso_ctx], cur_best_filter_control, 2);
 
@@ -1696,6 +1700,7 @@ static void derive_blk_md(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
   }
 
   *filter_enable = cur_filter_enabled;
+  *control_changed = changed;
 }
 
 static void get_sb_reuse_dist(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
@@ -2314,11 +2319,10 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
     bool incoming_enable = ccso_enable;
     avm_cdf_prob cdf_seed_before[CCSO_CONTEXT][CDF_SIZE(2)];
     if (check_fixed_point) {
-      av2_copy_array(ctx->training_filter_control, ctx->filter_control,
-                     s->sb_count);
       av2_copy(cdf_seed_before, cm->fc->ccso_cdf[plane]);
     }
 
+    bool control_changed = false;
     CCSO_PROF_START(bl);
     g_ccso_prof.blk_calls++;
     if (ctx->sb_reuse_idx) {
@@ -2328,14 +2332,13 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
           ctx->reuse_ccso_idx ? 0 : avm_ceil_log2(s->num_ref_frames));
     } else {
       derive_blk_md(cm, ctx, xd, &cur_total_dist, &cur_total_rate,
-                    &ccso_enable);
+                    &ccso_enable, &control_changed);
     }
     CCSO_PROF_END(bl, blk_us);
     bool fixed_point = false;
     if (check_fixed_point && incoming_enable && ccso_enable) {
       fixed_point =
-          memcmp(ctx->training_filter_control, ctx->filter_control,
-                 s->sb_count * sizeof(*ctx->filter_control)) == 0 &&
+          !control_changed &&
           memcmp(cdf_seed_before, cm->fc->ccso_cdf[plane],
                  sizeof(cdf_seed_before)) == 0;
     }

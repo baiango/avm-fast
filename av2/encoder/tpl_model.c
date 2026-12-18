@@ -541,12 +541,25 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     // Prune starting mvs
     if (cpi->sf.tpl_sf.prune_starting_mv) {
       // Get each center mv's sad.
-      for (idx = 0; idx < refmv_count; ++idx) {
-        FULLPEL_MV mv = get_fullmv_from_mv(&center_mvs[idx].mv.as_mv);
-        clamp_fullmv(&mv, &x->mv_limits);
-        center_mvs[idx].sad = (int)cpi->fn_ptr[bsize].sdf(
-            src_mb_buffer, src_stride, &ref_mb[mv.row * ref_stride + mv.col],
-            ref_stride);
+      if (refmv_count == 4) {
+        const uint16_t *ref_ptrs[4];
+        for (idx = 0; idx < 4; ++idx) {
+          FULLPEL_MV mv = get_fullmv_from_mv(&center_mvs[idx].mv.as_mv);
+          clamp_fullmv(&mv, &x->mv_limits);
+          ref_ptrs[idx] = &ref_mb[mv.row * ref_stride + mv.col];
+        }
+        unsigned int sads[4];
+        cpi->fn_ptr[bsize].sdx4df(src_mb_buffer, src_stride, ref_ptrs,
+                                  ref_stride, sads);
+        for (idx = 0; idx < 4; ++idx) center_mvs[idx].sad = (int)sads[idx];
+      } else {
+        for (idx = 0; idx < refmv_count; ++idx) {
+          FULLPEL_MV mv = get_fullmv_from_mv(&center_mvs[idx].mv.as_mv);
+          clamp_fullmv(&mv, &x->mv_limits);
+          center_mvs[idx].sad = (int)cpi->fn_ptr[bsize].sdf(
+              src_mb_buffer, src_stride,
+              &ref_mb[mv.row * ref_stride + mv.col], ref_stride);
+        }
       }
 
       // In stable areas the zero center and all neighboring candidates

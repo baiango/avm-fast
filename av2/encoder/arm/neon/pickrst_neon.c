@@ -192,21 +192,48 @@ static inline int64_t k2_reduce(int32x4_t v) {
   return vaddvq_s64(p);
 }
 
+// Reduces two four-lane int32 accumulators together, widening before the
+// horizontal add so neither signed pair sum can overflow, and returns the two
+// exact sums as a double pair for contiguous output updates.
+static inline float64x2_t k2_reduce_pair(int32x4_t v0, int32x4_t v1) {
+  const int64x2_t p0 = vpaddlq_s32(v0);
+  const int64x2_t p1 = vpaddlq_s32(v1);
+  return vcvtq_f64_s64(vpaddq_s64(p0, p1));
+}
+
 static void k2_flush_class(K2Acc *s, int c, int num_feat, double *A,
                            double *b) {
+  const int32x4_t zero = vdupq_n_s32(0);
   int32_t *ba = s->b[c];
-  for (int k = 0; k < num_feat; ++k) {
+  int k = 0;
+  for (; k + 1 < num_feat; k += 2) {
+    const int32x4_t v0 = vld1q_s32(ba + 4 * k);
+    const int32x4_t v1 = vld1q_s32(ba + 4 * (k + 1));
+    vst1q_f64(b + k, vaddq_f64(vld1q_f64(b + k), k2_reduce_pair(v0, v1)));
+    vst1q_s32(ba + 4 * k, zero);
+    vst1q_s32(ba + 4 * (k + 1), zero);
+  }
+  for (; k < num_feat; ++k) {
     const int32x4_t v = vld1q_s32(ba + 4 * k);
     b[k] += (double)k2_reduce(v);
-    vst1q_s32(ba + 4 * k, vdupq_n_s32(0));
+    vst1q_s32(ba + 4 * k, zero);
   }
   int32_t *aa = s->A[c];
-  for (int k = 0; k < num_feat; ++k) {
-    const int base = k * (k + 1) / 2;
-    for (int l = 0; l <= k; ++l) {
-      int32x4_t v = vld1q_s32(aa + 4 * (base + l));
-      A[k * num_feat + l] += (double)k2_reduce(v);
-      vst1q_s32(aa + 4 * (base + l), vdupq_n_s32(0));
+  for (int row = 0; row < num_feat; ++row) {
+    const int base = row * (row + 1) / 2;
+    int l = 0;
+    for (; l + 1 <= row; l += 2) {
+      const int32x4_t v0 = vld1q_s32(aa + 4 * (base + l));
+      const int32x4_t v1 = vld1q_s32(aa + 4 * (base + l + 1));
+      double *dst = A + row * num_feat + l;
+      vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), k2_reduce_pair(v0, v1)));
+      vst1q_s32(aa + 4 * (base + l), zero);
+      vst1q_s32(aa + 4 * (base + l + 1), zero);
+    }
+    for (; l <= row; ++l) {
+      const int32x4_t v = vld1q_s32(aa + 4 * (base + l));
+      A[row * num_feat + l] += (double)k2_reduce(v);
+      vst1q_s32(aa + 4 * (base + l), zero);
     }
   }
   s->cnt[c] = 0;

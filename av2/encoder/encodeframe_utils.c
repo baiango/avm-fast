@@ -298,6 +298,64 @@ static void record_pending_mi_fill(const CommonModeInfoParams *mi_params,
   pending->valid = 1;
 }
 
+#define RD_THRESH_JOURNAL_HEAVY_ROWS ((BLOCK_SIZES_ALL * 2) / 3)
+
+typedef struct {
+  int (*factor_buf)[MB_MODE_COUNT];
+  int (*backup_buf)[MB_MODE_COUNT];
+  uint32_t logged_rows_mask;
+  int logged_rows;
+  int active;
+  int full_backup;
+} RdThreshJournal;
+
+static _Thread_local RdThreshJournal g_rd_thresh_journal;
+
+void av2_journal_rd_thresh_rows(int (*factor_buf)[MB_MODE_COUNT], int min_size,
+                                int max_size) {
+  RdThreshJournal *const journal = &g_rd_thresh_journal;
+  if (!journal->active || journal->factor_buf != factor_buf ||
+      journal->full_backup) {
+    return;
+  }
+  if (min_size < 0) min_size = 0;
+  if (max_size >= BLOCK_SIZES_ALL) max_size = BLOCK_SIZES_ALL - 1;
+  if (min_size > max_size) return;
+  const uint32_t range_mask = ((1u << (max_size + 1)) - 1u) &
+                              ~((1u << min_size) - 1u);
+  const uint32_t missing = range_mask & ~journal->logged_rows_mask;
+  if (missing == range_mask) {
+    memcpy(journal->backup_buf[min_size], factor_buf[min_size],
+           (size_t)(max_size - min_size + 1) * sizeof(factor_buf[0]));
+    journal->logged_rows_mask |= range_mask;
+    journal->logged_rows += max_size - min_size + 1;
+  } else if (missing) {
+    for (int bs = min_size; bs <= max_size; ++bs) {
+      const uint32_t bit = 1u << bs;
+      if (!(journal->logged_rows_mask & bit)) {
+        memcpy(journal->backup_buf[bs], factor_buf[bs],
+               sizeof(factor_buf[bs]));
+        journal->logged_rows_mask |= bit;
+        journal->logged_rows++;
+      }
+    }
+  } else {
+    return;
+  }
+  if (journal->logged_rows >= RD_THRESH_JOURNAL_HEAVY_ROWS) {
+    for (int bs = 0; bs < BLOCK_SIZES_ALL; ++bs) {
+      const uint32_t bit = 1u << bs;
+      if (!(journal->logged_rows_mask & bit)) {
+        memcpy(journal->backup_buf[bs], factor_buf[bs],
+               sizeof(factor_buf[bs]));
+      }
+    }
+    journal->logged_rows_mask = (1u << BLOCK_SIZES_ALL) - 1u;
+    journal->logged_rows = BLOCK_SIZES_ALL;
+    journal->full_backup = 1;
+  }
+}
+
 void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
                       const PICK_MODE_CONTEXT *const ctx, int mi_row,
                       int mi_col, BLOCK_SIZE bsize, RUN_TYPE dry_run) {
@@ -1454,8 +1512,15 @@ void av2_backup_sb_state(SB_FIRST_PASS_STATS *sb_fp_stats, const AV2_COMP *cpi,
            sizeof(sb_fp_stats->inter_mode_rd_models));
   }
 
-  memcpy(sb_fp_stats->thresh_freq_fact, x->thresh_freq_fact,
-         sizeof(sb_fp_stats->thresh_freq_fact));
+  {
+    RdThreshJournal *const journal = &g_rd_thresh_journal;
+    journal->factor_buf = x->thresh_freq_fact;
+    journal->backup_buf = sb_fp_stats->thresh_freq_fact;
+    journal->logged_rows_mask = 0;
+    journal->logged_rows = 0;
+    journal->full_backup = 0;
+    journal->active = 1;
+  }
 
   const int alloc_mi_idx = get_alloc_mi_idx(&cm->mi_params, mi_row, mi_col);
   sb_fp_stats->current_qindex =
@@ -1486,8 +1551,27 @@ void av2_restore_sb_state(const SB_FIRST_PASS_STATS *sb_fp_stats, AV2_COMP *cpi,
     memcpy(tile_data->inter_mode_rd_models, sb_fp_stats->inter_mode_rd_models,
            sizeof(sb_fp_stats->inter_mode_rd_models));
   }
-  memcpy(x->thresh_freq_fact, sb_fp_stats->thresh_freq_fact,
-         sizeof(sb_fp_stats->thresh_freq_fact));
+  {
+    RdThreshJournal *const journal = &g_rd_thresh_journal;
+    if (journal->active && journal->factor_buf == x->thresh_freq_fact) {
+      if (journal->full_backup) {
+        memcpy(x->thresh_freq_fact, sb_fp_stats->thresh_freq_fact,
+               sizeof(x->thresh_freq_fact));
+      } else {
+        uint32_t mask = journal->logged_rows_mask;
+        while (mask) {
+          const int bs = __builtin_ctz(mask);
+          memcpy(x->thresh_freq_fact[bs], sb_fp_stats->thresh_freq_fact[bs],
+                 sizeof(x->thresh_freq_fact[0]));
+          mask &= mask - 1;
+        }
+      }
+      journal->active = 0;
+    } else {
+      memcpy(x->thresh_freq_fact, sb_fp_stats->thresh_freq_fact,
+             sizeof(sb_fp_stats->thresh_freq_fact));
+    }
+  }
 
   const int alloc_mi_idx = get_alloc_mi_idx(&cm->mi_params, mi_row, mi_col);
   cm->mi_params.mi_alloc[alloc_mi_idx].current_qindex =

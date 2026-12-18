@@ -42,6 +42,7 @@
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/encodetxb.h"
+#include "av2/encoder/encodeframe_utils.h"
 #include "av2/encoder/mcomp.h"
 #include "av2/encoder/ratectrl.h"
 #include "av2/encoder/rd.h"
@@ -2343,6 +2344,7 @@ void av2_update_rd_thresh_fact(const AV2_COMMON *const cm,
     max_size = AVMMIN(bsize + 2, (int)cm->sb_size);
   }
 
+  av2_journal_rd_thresh_rows(factor_buf, (int)min_size, (int)max_size);
   for (BLOCK_SIZE bs = min_size; bs <= max_size; ++bs) {
     int *const fact = factor_buf[bs];
     const int best_fact = fact[best_mode];

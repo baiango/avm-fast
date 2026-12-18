@@ -1827,24 +1827,6 @@ static void define_gf_group(AV2_COMP *cpi, FIRSTPASS_STATS *this_frame,
         rc->use_arf_in_this_kf_group && (i <= gf_cfg->lag_in_frames) && (i > 2);
   }
 
-  // Incoherent/noisy groups with little second-reference gain do not benefit
-  // from the alternate-reference layout. Use the existing legal no-ARF path.
-  if (use_alt_ref && !rc->constrained_gf_group &&
-      !av2_find_subgop_config_exact(&cpi->subgop_config_set, i - 1,
-                                    SUBGOP_IN_GOP_LAST)) {
-    const double avg_coded_error =
-        gf_stats.gf_group_raw_error / AVMMAX(1, i);
-    const double second_ref_gain =
-        (avg_coded_error - gf_stats.avg_sr_coded_error) /
-        DOUBLE_DIVIDE_CHECK(avg_coded_error);
-    const double motion_dispersion =
-        gf_stats.mv_ratio_accumulator / AVMMAX(1, i - 1);
-    if (motion_dispersion > 0.05 && second_ref_gain < 0.20 &&
-        gf_stats.avg_raw_err_stdev > MAX_RAW_ERR_VAR) {
-      use_alt_ref = 0;
-    }
-  }
-
 #define REDUCE_GF_LENGTH_TO_KEY_THRESH 9
 #define REDUCE_GF_LENGTH_BY 1
   int alt_offset = 0;

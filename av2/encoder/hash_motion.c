@@ -516,9 +516,32 @@ void av2_get_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
 
   // 4x4 subblock hash values to current block hash values
   uint32_t to_hash[4];
+  uint32_t final_hash1 = 0;
+  uint32_t final_hash2 = 0;
+  int have_final = 0;
   for (int sub_width = 4; sub_width <= block_size; sub_width *= 2) {
     src_idx = 1 - src_idx;
     dst_idx = 1 - dst_idx;
+
+    if (sub_width == block_size) {
+      // The last reduction produces a single node; feed its four children
+      // straight to the calculators instead of bouncing through the buffer.
+      assert(src_sub_block_in_width == 2);
+      to_hash[0] = buf_1[src_idx][0];
+      to_hash[1] = buf_1[src_idx][1];
+      to_hash[2] = buf_1[src_idx][2];
+      to_hash[3] = buf_1[src_idx][3];
+      final_hash1 =
+          av2_get_crc_value(calc_1, (uint8_t *)to_hash, sizeof(to_hash));
+      to_hash[0] = buf_2[src_idx][0];
+      to_hash[1] = buf_2[src_idx][1];
+      to_hash[2] = buf_2[src_idx][2];
+      to_hash[3] = buf_2[src_idx][3];
+      final_hash2 =
+          av2_get_crc_value(calc_2, (uint8_t *)to_hash, sizeof(to_hash));
+      have_final = 1;
+      break;
+    }
 
     int dst_pos = 0;
     for (int y_pos = 0; y_pos < sub_block_in_width; y_pos++) {
@@ -551,6 +574,10 @@ void av2_get_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
     sub_block_in_width >>= 1;
   }
 
-  *hash_value1 = (buf_1[dst_idx][0] & crc_mask) + add_value;
-  *hash_value2 = buf_2[dst_idx][0];
+  if (!have_final) {
+    final_hash1 = buf_1[dst_idx][0];
+    final_hash2 = buf_2[dst_idx][0];
+  }
+  *hash_value1 = (final_hash1 & crc_mask) + add_value;
+  *hash_value2 = final_hash2;
 }

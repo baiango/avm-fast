@@ -163,6 +163,8 @@ typedef struct {
   double *wienerns_tmpbuf;
 
   bool tskip_zero_flag;
+  // Bitmask of planes whose restoration rate rows have been built.
+  uint8_t lr_rates_plane_mask;
 
   // This vector holds the most recent list of units with merged coefficients.
   Vector *unit_stack;
@@ -4717,6 +4719,14 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
     return;
   }
 
+  const int lr_plane = plane == AVM_PLANE_Y ? AVM_PLANE_Y : AVM_PLANE_U;
+  const uint8_t lr_bit = (uint8_t)(1u << lr_plane);
+  if (!(rsc->lr_rates_plane_mask & lr_bit)) {
+    av2_fill_lr_rates(&cpi->td.mb.mode_costs, cpi->td.mb.e_mbd.tile_ctx,
+                      lr_plane);
+    rsc->lr_rates_plane_mask |= lr_bit;
+  }
+
   if (plane != AVM_PLANE_Y) materialize_chroma_guides(&cpi->common, rsc);
 
   av2_extend_frame(rsc->dgd_buffer, rsc->plane_width, rsc->plane_height,
@@ -4826,6 +4836,7 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->cm = cm;
   rsc->x = x;
   rsc->rusi = rusi;
+  rsc->lr_rates_plane_mask = 0;
   rsc->lpf_sf = &cpi->sf.lpf_sf;
   rsc->lc_sf = &cpi->sf.lc_sf;
   rsc->wienerns_stats = wienerns_stats;
@@ -4940,7 +4951,6 @@ void av2_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV2_COMP *cpi) {
 
   assert(!cm->features.all_lossless);
 
-  av2_fill_lr_rates(&x->mode_costs, x->e_mbd.tile_ctx);
   x->rdmult = cpi->rd.RDMULT;
 
   int ntiles[2];

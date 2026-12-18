@@ -315,7 +315,7 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
                          FRAME_CONTEXT *fc, unsigned int model_reuse_mask);
 void av2_fill_palette_costs(const ModeCosts *mode_costs);
 
-void av2_fill_lr_rates(ModeCosts *mode_costs, FRAME_CONTEXT *fc);
+void av2_fill_lr_rates(ModeCosts *mode_costs, FRAME_CONTEXT *fc, int plane);
 
 void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
                           const int num_planes);

@@ -655,26 +655,31 @@ void av2_fill_palette_costs(const ModeCosts *mode_costs_const) {
   mode_costs->palette_costs_valid = 1;
 }
 
-void av2_fill_lr_rates(ModeCosts *mode_costs, FRAME_CONTEXT *fc) {
-  for (int c = 0; c < MAX_LR_FLEX_SWITCHABLE_BITS; ++c)
-    for (int p = 0; p < MAX_MB_PLANE; ++p)
-      av2_cost_tokens_from_cdf(mode_costs->switchable_flex_restore_cost[c][p],
-                               fc->switchable_flex_restore_cdf[c][p], 2, NULL);
-  av2_cost_tokens_from_cdf(mode_costs->wienerns_restore_cost,
-                           fc->wienerns_restore_cdf, 2, NULL);
-  for (int c = 0; c < 2; ++c)
-    av2_cost_tokens_from_cdf(mode_costs->wienerns_length_cost[c],
-                             fc->wienerns_length_cdf[c], 2, NULL);
-  av2_cost_tokens_from_cdf(mode_costs->wienerns_uv_sym_cost,
-                           fc->wienerns_uv_sym_cdf, 2, NULL);
-  for (int c = 0; c < WIENERNS_4PART_CTX_MAX; ++c)
-    av2_cost_tokens_from_cdf(mode_costs->wienerns_4part_cost[c],
-                             fc->wienerns_4part_cdf[c], 4, NULL);
-  av2_cost_tokens_from_cdf(mode_costs->pc_wiener_restore_cost,
-                           fc->pc_wiener_restore_cdf, 2, NULL);
-  // Bit cost for parameter to designate whether unit coeffs are merged.
-  mode_costs->merged_param_cost[0] = av2_cost_literal(1);
-  mode_costs->merged_param_cost[1] = av2_cost_literal(1);
+void av2_fill_lr_rates(ModeCosts *mode_costs, FRAME_CONTEXT *fc, int plane) {
+  if (plane == AVM_PLANE_Y) {
+    // Only the luma plane references switchable_flex_restore_cost.
+    for (int c = 0; c < MAX_LR_FLEX_SWITCHABLE_BITS; ++c)
+      av2_cost_tokens_from_cdf(
+          mode_costs->switchable_flex_restore_cost[c][AVM_PLANE_Y],
+          fc->switchable_flex_restore_cdf[c][AVM_PLANE_Y], 2, NULL);
+    av2_cost_tokens_from_cdf(mode_costs->wienerns_restore_cost,
+                             fc->wienerns_restore_cdf, 2, NULL);
+    av2_cost_tokens_from_cdf(mode_costs->wienerns_length_cost[AVM_PLANE_Y],
+                             fc->wienerns_length_cdf[0], 2, NULL);
+    for (int c = 0; c < WIENERNS_4PART_CTX_MAX; ++c)
+      av2_cost_tokens_from_cdf(mode_costs->wienerns_4part_cost[c],
+                               fc->wienerns_4part_cdf[c], 4, NULL);
+    av2_cost_tokens_from_cdf(mode_costs->pc_wiener_restore_cost,
+                             fc->pc_wiener_restore_cdf, 2, NULL);
+    // Bit cost for parameter to designate whether unit coeffs are merged.
+    mode_costs->merged_param_cost[0] = av2_cost_literal(1);
+    mode_costs->merged_param_cost[1] = av2_cost_literal(1);
+  } else {
+    av2_cost_tokens_from_cdf(mode_costs->wienerns_length_cost[1],
+                             fc->wienerns_length_cdf[1], 2, NULL);
+    av2_cost_tokens_from_cdf(mode_costs->wienerns_uv_sym_cost,
+                             fc->wienerns_uv_sym_cdf, 2, NULL);
+  }
 }
 
 // Values are now correlated to quantizer.

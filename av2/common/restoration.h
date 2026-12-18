@@ -526,7 +526,8 @@ void av2_loop_restoration_filter_unit(
     const RestorationStripeBoundaries *rsb, RestorationLineBuffers *rlbs,
     const AV2PixelRect *tile_rect, int tile_stripe0, int ss_x, int ss_y,
     int bit_depth, uint16_t *data, int stride, uint16_t *dst, int dst_stride,
-    int plane_width, int disable_loopfilters_across_tiles, int optimized_lr);
+    int plane_width, int disable_loopfilters_across_tiles, int optimized_lr,
+    int encoder_trial);
 
 /*!\brief Function for applying loop restoration filter to a frame
  *

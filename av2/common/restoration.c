@@ -1336,9 +1336,11 @@ static void pc_wiener_stripe_highbd(const RestorationUnitInfo *rui,
                                     int procunit_width, const uint16_t *src,
                                     int src_stride, uint16_t *dst,
                                     int dst_stride, int bit_depth,
+                                    int encoder_trial,
                                     const NonsepFilterConfig *pre_config,
                                     const WienerNonsepInfo *pre_info) {
   (void)bit_depth;
+  (void)encoder_trial;
   (void)pre_config;
   (void)pre_info;
   const int set_index =
@@ -1696,7 +1698,8 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
     int bit_depth, const uint8_t *class_id, int class_id_stride,
     int class_id_restrict, int num_classes, int set_index,
     const struct AV2Common *cm, MB_MODE_INFO **mbmi_ptr_procunit, int mi_stride,
-    int ss_x, int ss_y, const bool *lossless_segment, int plane) {
+    int ss_x, int ss_y, const bool *lossless_segment, int plane,
+    int encoder_trial) {
   const int block_size = 4;
   const int quad_size = 2 * block_size;
   const uint8_t *pc_wiener_sub_classify =
@@ -1746,6 +1749,30 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
     return;
   }
 
+  int rare_class[WIENERNS_MAX_CLASSES] = { 0 };
+  const int sample_rare = encoder_trial && multi_class &&
+                          class_id_restrict < 0 && !has_lossless;
+  if (sample_rare) {
+    int occ[WIENERNS_MAX_CLASSES] = { 0 };
+    int total_cells = 0;
+    for (int rr = 0; rr < height; rr += block_size) {
+      const int row = rr >> MI_SIZE_LOG2;
+      for (int cc = 0; cc < width; cc += block_size) {
+        const int full_class_id =
+            class_id[row * class_id_stride + (cc >> MI_SIZE_LOG2)];
+        const int sub = pc_wiener_sub_classify[full_class_id];
+        occ[sub]++;
+        total_cells++;
+      }
+    }
+    if (total_cells > 0) {
+      for (int c_id = 0; c_id < num_classes; ++c_id) {
+        rare_class[c_id] =
+            occ[c_id] > 0 && occ[c_id] * 8 <= total_cells;
+      }
+    }
+  }
+
   for (int r = 0; r < height; r += quad_size) {
     const int band_h = AVMMIN(quad_size, height - r);
     const uint16_t *dgd_row = dgd + r * stride;
@@ -1754,21 +1781,22 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
     while (c < width) {
       const int w = AVMMIN(block_size, width - c);
       if (allow_quad && band_h == quad_size && c + quad_size <= width) {
-        int sub_class_id;
+        int sub_ids[4] = { 0, 0, 0, 0 };
+        int sub_class_id = 0;
         int uniform = 1;
         if (multi_class) {
           const uint8_t *class_id_row =
               class_id + (r >> MI_SIZE_LOG2) * class_id_stride +
               (c >> MI_SIZE_LOG2);
-          sub_class_id = pc_wiener_sub_classify[class_id_row[0]];
-          uniform = pc_wiener_sub_classify[class_id_row[1]] == sub_class_id &&
-                    pc_wiener_sub_classify[class_id_row[class_id_stride]] ==
-                        sub_class_id &&
-                    pc_wiener_sub_classify
-                            [class_id_row[class_id_stride + 1]] ==
-                        sub_class_id;
-        } else {
-          sub_class_id = 0;
+          sub_ids[0] = pc_wiener_sub_classify[class_id_row[0]];
+          sub_ids[1] = pc_wiener_sub_classify[class_id_row[1]];
+          sub_ids[2] = pc_wiener_sub_classify[class_id_row[class_id_stride]];
+          sub_ids[3] =
+              pc_wiener_sub_classify[class_id_row[class_id_stride + 1]];
+          sub_class_id = sub_ids[0];
+          uniform = sub_ids[1] == sub_class_id &&
+                    sub_ids[2] == sub_class_id &&
+                    sub_ids[3] == sub_class_id;
         }
         if (uniform &&
             (!has_lossless ||
@@ -1786,6 +1814,56 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
               av2_convolve_nonsep_blk8x8_highbd(
                   dgd_row + c, quad_size, quad_size, stride, nsfilter_config,
                   block_filter, dst_row + c, dst_stride, bit_depth);
+            }
+          }
+          c += quad_size;
+          continue;
+        }
+        if (sample_rare && !uniform) {
+          for (int pr = 0; pr < quad_size; pr += block_size) {
+            const int pair = (pr >> MI_SIZE_LOG2) * 2;
+            const int sl = sub_ids[pair];
+            const int sr = sub_ids[pair + 1];
+            const uint16_t *dgd_l = dgd_row + pr * stride + c;
+            uint16_t *dst_l = dst_row + pr * dst_stride + c;
+            if (class_identity[sl]) {
+              copy_tile(block_size, block_size, dgd_l, stride, dst_l,
+                        dst_stride);
+            } else {
+              const int16_t *filter_l =
+                  const_nsfilter_taps(wienerns_info, sl);
+              av2_convolve_nonsep_blk4x4_highbd(
+                  dgd_l, block_size, block_size, stride, nsfilter_config,
+                  filter_l, dst_l, dst_stride, bit_depth);
+            }
+            const uint16_t *dgd_r = dgd_l + block_size;
+            uint16_t *dst_r = dst_l + block_size;
+            if (sl == sr && rare_class[sl]) {
+              const int max_pix = (1 << bit_depth) - 1;
+              for (int i = 0; i < block_size; ++i) {
+                const uint16_t *s_l = dgd_l + i * stride;
+                const uint16_t *s_r = dgd_r + i * stride;
+                const uint16_t *d_l = dst_l + i * dst_stride;
+                uint16_t *d_r = dst_r + i * dst_stride;
+                for (int j = 0; j < block_size; ++j) {
+                  int v = (int)s_r[j] + ((int)d_l[j] - (int)s_l[j]);
+                  if (v < 0) {
+                    v = 0;
+                  } else if (v > max_pix) {
+                    v = max_pix;
+                  }
+                  d_r[j] = (uint16_t)v;
+                }
+              }
+            } else if (class_identity[sr]) {
+              copy_tile(block_size, block_size, dgd_r, stride, dst_r,
+                        dst_stride);
+            } else {
+              const int16_t *filter_r =
+                  const_nsfilter_taps(wienerns_info, sr);
+              av2_convolve_nonsep_blk4x4_highbd(
+                  dgd_r, block_size, block_size, stride, nsfilter_config,
+                  filter_r, dst_r, dst_stride, bit_depth);
             }
           }
           c += quad_size;
@@ -1860,7 +1938,7 @@ void apply_wienerns_class_id_highbd(
     const uint8_t *class_id, int class_id_stride, int class_id_restrict,
     int num_classes, int set_index, const struct AV2Common *cm,
     MB_MODE_INFO **mbmi_ptr_procunit, int mi_stride, int ss_x, int ss_y,
-    const bool *lossless_segment) {
+    const bool *lossless_segment, int encoder_trial) {
   (void)luma;
   (void)luma_stride;
   const uint8_t *pc_wiener_sub_classify =
@@ -1998,7 +2076,7 @@ void apply_wienerns_class_id_highbd(
       dgd, width, height, stride, wienerns_info, nsfilter_config, dst,
       dst_stride, bit_depth, class_id, class_id_stride, class_id_restrict,
       num_classes, set_index, cm, mbmi_ptr_procunit, mi_stride, ss_x, ss_y,
-      lossless_segment, plane);
+      lossless_segment, plane, encoder_trial);
 
   return;
 }
@@ -2008,7 +2086,7 @@ static void wiener_nsfilter_stripe_highbd(const RestorationUnitInfo *rui,
                                           int procunit_width,
                                           const uint16_t *src, int src_stride,
                                           uint16_t *dst, int dst_stride,
-                                          int bit_depth,
+                                          int bit_depth, int encoder_trial,
                                           const NonsepFilterConfig *pre_config,
                                           const WienerNonsepInfo *pre_info) {
   (void)bit_depth;
@@ -2096,7 +2174,8 @@ static void wiener_nsfilter_stripe_highbd(const RestorationUnitInfo *rui,
         rui->luma_stride, bit_depth, rui->wiener_class_id + (j >> MI_SIZE_LOG2),
         rui->wiener_class_id_stride, rui->wiener_class_id_restrict,
         rui->wienerns_info.num_classes, set_index, rui->cm, mbmi_ptr_procunit,
-        rui->mi_stride, rui->ss_x, rui->ss_y, rui->lossless_segment);
+        rui->mi_stride, rui->ss_x, rui->ss_y, rui->lossless_segment,
+        encoder_trial);
   }
 }
 
@@ -2302,7 +2381,7 @@ typedef void (*stripe_filter_fun)(const RestorationUnitInfo *rui,
                                   int stripe_width, int stripe_height,
                                   int procunit_width, const uint16_t *src,
                                   int src_stride, uint16_t *dst, int dst_stride,
-                                  int bit_depth,
+                                  int bit_depth, int encoder_trial,
                                   const NonsepFilterConfig *pre_config,
                                   const WienerNonsepInfo *pre_info);
 #define NUM_STRIPE_FILTERS 2
@@ -2317,7 +2396,8 @@ void av2_loop_restoration_filter_unit(
     const RestorationStripeBoundaries *rsb, RestorationLineBuffers *rlbs,
     const AV2PixelRect *tile_rect, int tile_stripe0, int ss_x, int ss_y,
     int bit_depth, uint16_t *data, int stride, uint16_t *dst, int dst_stride,
-    int plane_width, int disable_loopfilters_across_tiles, int optimized_lr) {
+    int plane_width, int disable_loopfilters_across_tiles, int optimized_lr,
+    int encoder_trial) {
   RestorationType unit_rtype = rui->restoration_type;
 
   int unit_h = limits->v_end - limits->v_start;
@@ -2482,7 +2562,8 @@ void av2_loop_restoration_filter_unit(
             : NULL;
 
     stripe_filter(tmp_rui, unit_w, h, procunit_width, data_stripe_tl, stride,
-                  dst_stripe_tl, dst_stride, bit_depth, pre_config, pre_info);
+                  dst_stripe_tl, dst_stride, bit_depth, encoder_trial,
+                  pre_config, pre_info);
 
     if (tile_boundary_left || tile_boundary_right) {
       // Deallocate the allocated tmp buffers and reassign from backup
@@ -2545,7 +2626,7 @@ static void filter_frame_on_unit(const RestorationTileLimits *limits,
       limits, &rsi->unit_info[rest_unit_idx], &rsi->boundaries, rlbs, tile_rect,
       ctxt->tile_stripe0, ctxt->ss_x, ctxt->ss_y, ctxt->bit_depth, ctxt->data8,
       ctxt->data_stride, ctxt->dst8, ctxt->dst_stride, ctxt->plane_width,
-      ctxt->disable_loopfilters_across_tiles, rsi->optimized_lr);
+      ctxt->disable_loopfilters_across_tiles, rsi->optimized_lr, 0);
 }
 
 void av2_loop_restoration_filter_frame_init(AV2LrStruct *lr_ctxt,
@@ -2992,7 +3073,7 @@ static void for_each_restoration_unit(RestorationTileLimits *limits,
       rsi->optimized_lr, stripe_buf, &new_stride);
 
   stripe_filter(&tmp_rui, lru_width, stripe_height, procunit_width, data_buf,
-                new_stride, dst_tl, dst_stride, ctxt->bit_depth, NULL, NULL);
+                new_stride, dst_tl, dst_stride, ctxt->bit_depth, 0, NULL, NULL);
 
   if (tile_boundary_left || tile_boundary_right) {
     // Deallocate the allocated tmp buffers and reassign from backup

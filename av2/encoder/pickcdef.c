@@ -885,21 +885,6 @@ static int cdef_has_clear_direction(const int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
   return high * 2 >= cdef_count;
 }
 
-static int cdef_is_smooth(const int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
-                          const cdef_list *dlist, int cdef_count) {
-  if (cdef_count <= 0) return 0;
-  int64_t sum = 0;
-  int max_var = 0;
-  for (int bi = 0; bi < cdef_count; ++bi) {
-    const int by = dlist[bi].by;
-    const int bx = dlist[bi].bx;
-    const int v = var[by][bx];
-    sum += v;
-    if (v > max_var) max_var = v;
-  }
-  return sum <= (int64_t)cdef_count * 512 && max_var <= 2048;
-}
-
 static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
                          uint64_t *unfiltered_out) {
   const int fbr = sb->fbr;
@@ -952,11 +937,6 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
   const int xoff = CDEF_HBORDER * (fbc != 0);
   int dirinit = 0;
   int prune_secondary = 0;
-  int smooth_luma = 0;
-  const int tot_sec = ctx->pick_method == CDEF_FAST_SEARCH_LVL3
-                          ? REDUCED_SEC_STRENGTHS_LVL3
-                          : CDEF_SEC_STRENGTHS;
-  const int total_pri = ctx->total_strengths / tot_sec;
   for (int pli = 0; pli < ctx->num_planes; pli++) {
     const int block_h = nvb << ctx->mi_high_l2[pli];
     const int ysize = block_h + CDEF_VBORDER * (fbr + vb_step < ctx->nvfb) +
@@ -1011,11 +991,6 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       int pri_strength, sec_strength;
       get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
                                 gi);
-      const int pri_idx = gi / tot_sec;
-      if (pli == 0 && smooth_luma && (pri_idx & 1) &&
-          pri_idx + 1 < total_pri) {
-        continue;
-      }
       uint64_t curr_mse;
       if (pli == 0 && prune_secondary && sec_strength >= 2) {
         curr_mse = CDEF_UNAVAILABLE;
@@ -1038,7 +1013,6 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       }
       if (pli == 0 && gi == 1) {
         prune_secondary = cdef_has_clear_direction(var, dlist, cdef_count);
-        smooth_luma = cdef_is_smooth(var, dlist, cdef_count);
       }
       if (gi == 0) *unfiltered_out += curr_mse;
       if (pli == 0)
@@ -1047,32 +1021,6 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
         ctx->mse1[sb_count][gi] = curr_mse;
       else
         ctx->mse1[sb_count][gi] += curr_mse;
-    }
-    if (pli == 0 && smooth_luma) {
-      for (int pri_idx = 1; pri_idx + 1 < total_pri; pri_idx += 2) {
-        for (int sec_idx = 0; sec_idx < tot_sec; ++sec_idx) {
-          const int gi = pri_idx * tot_sec + sec_idx;
-          const int gi_lo = (pri_idx - 1) * tot_sec + sec_idx;
-          const int gi_hi = (pri_idx + 1) * tot_sec + sec_idx;
-          int p_lo, sec_lo, p_mid, sec_mid, p_hi, sec_hi;
-          get_cdef_filter_strengths(ctx->pick_method, &p_lo, &sec_lo, gi_lo);
-          get_cdef_filter_strengths(ctx->pick_method, &p_mid, &sec_mid, gi);
-          get_cdef_filter_strengths(ctx->pick_method, &p_hi, &sec_hi, gi_hi);
-          const uint64_t lo = ctx->mse0[sb_count][gi_lo];
-          const uint64_t hi = ctx->mse0[sb_count][gi_hi];
-          if ((prune_secondary && sec_mid >= 2) || lo >= CDEF_UNAVAILABLE ||
-              hi >= CDEF_UNAVAILABLE) {
-            ctx->mse0[sb_count][gi] = CDEF_UNAVAILABLE;
-          } else {
-            const int den = p_hi - p_lo;
-            const uint64_t num =
-                lo * (uint64_t)(p_hi - p_mid) +
-                hi * (uint64_t)(p_mid - p_lo);
-            ctx->mse0[sb_count][gi] =
-                (num + (uint64_t)(den / 2)) / (uint64_t)den;
-          }
-        }
-      }
     }
   }
   ctx->sb_index[sb_count] =
@@ -1350,11 +1298,6 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       const int xoff = CDEF_HBORDER * (fbc != 0);
       int dirinit = 0;
       int prune_secondary = 0;
-      int smooth_luma = 0;
-      const int tot_sec = pick_method == CDEF_FAST_SEARCH_LVL3
-                              ? REDUCED_SEC_STRENGTHS_LVL3
-                              : CDEF_SEC_STRENGTHS;
-      const int total_pri = total_strengths / tot_sec;
       for (int pli = 0; pli < num_planes; pli++) {
         /* We avoid filtering the pixels for which some of the pixels to
            average are outside the frame. We could change the filter instead,
@@ -1374,11 +1317,6 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           int pri_strength, sec_strength;
           get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength,
                                     gi);
-          const int pri_idx = gi / tot_sec;
-          if (pli == 0 && smooth_luma && (pri_idx & 1) &&
-              pri_idx + 1 < total_pri) {
-            continue;
-          }
           uint64_t curr_mse;
           if (pli == 0 && prune_secondary && sec_strength >= 2) {
             curr_mse = CDEF_UNAVAILABLE;
@@ -1397,7 +1335,6 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           }
           if (pli == 0 && gi == 1) {
             prune_secondary = cdef_has_clear_direction(var, dlist, cdef_count);
-            smooth_luma = cdef_is_smooth(var, dlist, cdef_count);
           }
           if (gi == 0) {
             unfiltered_mse += curr_mse;
@@ -1406,32 +1343,6 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
             mse[pli][sb_count][gi] = curr_mse;
           else
             mse[1][sb_count][gi] += curr_mse;
-        }
-        if (pli == 0 && smooth_luma) {
-          for (int pri_idx = 1; pri_idx + 1 < total_pri; pri_idx += 2) {
-            for (int sec_idx = 0; sec_idx < tot_sec; ++sec_idx) {
-              const int gi = pri_idx * tot_sec + sec_idx;
-              const int gi_lo = (pri_idx - 1) * tot_sec + sec_idx;
-              const int gi_hi = (pri_idx + 1) * tot_sec + sec_idx;
-              int p_lo, sec_lo, p_mid, sec_mid, p_hi, sec_hi;
-              get_cdef_filter_strengths(pick_method, &p_lo, &sec_lo, gi_lo);
-              get_cdef_filter_strengths(pick_method, &p_mid, &sec_mid, gi);
-              get_cdef_filter_strengths(pick_method, &p_hi, &sec_hi, gi_hi);
-              const uint64_t lo = mse[0][sb_count][gi_lo];
-              const uint64_t hi = mse[0][sb_count][gi_hi];
-              if ((prune_secondary && sec_mid >= 2) ||
-                  lo >= CDEF_UNAVAILABLE || hi >= CDEF_UNAVAILABLE) {
-                mse[0][sb_count][gi] = CDEF_UNAVAILABLE;
-              } else {
-                const int den = p_hi - p_lo;
-                const uint64_t num =
-                    lo * (uint64_t)(p_hi - p_mid) +
-                    hi * (uint64_t)(p_mid - p_lo);
-                mse[0][sb_count][gi] =
-                    (num + (uint64_t)(den / 2)) / (uint64_t)den;
-              }
-            }
-          }
         }
       }
       sb_index[sb_count++] =

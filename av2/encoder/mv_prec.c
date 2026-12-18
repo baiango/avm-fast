@@ -458,11 +458,11 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
 
 // Split block
 static AVM_INLINE void collect_mv_stats_sb(MV_STATS *mv_stats,
-                                           const AV2_COMP *cpi, int mi_row,
-                                           int mi_col, BLOCK_SIZE bsize,
-                                           PARTITION_TREE *ptree) {
-  assert(bsize < BLOCK_SIZES_ALL);
+                                           const AV2_COMP *cpi,
+                                           const PARTITION_TREE *ptree) {
   const AV2_COMMON *cm = &cpi->common;
+  const int mi_row = ptree->mi_row;
+  const int mi_col = ptree->mi_col;
 
   if (mi_row >= cm->mi_params.mi_rows || mi_col >= cm->mi_params.mi_cols)
     return;
@@ -471,14 +471,9 @@ static AVM_INLINE void collect_mv_stats_sb(MV_STATS *mv_stats,
   if (partition == PARTITION_NONE) {
     collect_mv_stats_b(mv_stats, cpi, mi_row, mi_col);
   } else {
-    BLOCK_SIZE sub_sizes[4];
-    int mi_rows[4], mi_cols[4];
-    get_partition_subblock_layout(partition, bsize, mi_row, mi_col, sub_sizes,
-                                  mi_rows, mi_cols);
     const int num_subblocks = get_subblock_count(partition);
     for (int sub_idx = 0; sub_idx < num_subblocks; ++sub_idx) {
-      collect_mv_stats_sb(mv_stats, cpi, mi_rows[sub_idx], mi_cols[sub_idx],
-                          sub_sizes[sub_idx], ptree->sub_tree[sub_idx]);
+      collect_mv_stats_sb(mv_stats, cpi, ptree->sub_tree[sub_idx]);
     }
   }
 }
@@ -492,12 +487,10 @@ static AVM_INLINE void collect_mv_stats_tile(MV_STATS *mv_stats,
   const int mi_col_start = tile_info->mi_col_start;
   const int mi_col_end = tile_info->mi_col_end;
   const int sb_size_mi = cm->mib_size;
-  BLOCK_SIZE sb_size = cm->sb_size;
   for (int mi_row = mi_row_start; mi_row < mi_row_end; mi_row += sb_size_mi) {
     for (int mi_col = mi_col_start; mi_col < mi_col_end; mi_col += sb_size_mi) {
       const SB_INFO *sb_info = av2_get_sb_info(cm, mi_row, mi_col);
-      collect_mv_stats_sb(mv_stats, cpi, mi_row, mi_col, sb_size,
-                          sb_info->ptree_root[0]);
+      collect_mv_stats_sb(mv_stats, cpi, sb_info->ptree_root[0]);
     }
   }
 }

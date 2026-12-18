@@ -442,7 +442,6 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
   const int N = 1 << num_pels_log2_lookup[bsize];
   int rate;
   int64_t dist;
-  DIFFWTD_MASK_TYPE cur_mask_type;
   int64_t best_rd = INT64_MAX;
   DIFFWTD_MASK_TYPE best_mask_type = 0;
   const int bd_round = (xd->bd - 8) * 2;
@@ -451,12 +450,14 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
   // the predictors and residuals.
   uint64_t csse[2] = { 0, 0 };
   const int bd_shift = xd->bd - 8;
+  int has_diff = 0;
   int idx = 0;
   for (int i = 0; i < bh; ++i) {
     const uint16_t *const row0 = p0 + i * bw;
     const uint16_t *const row1 = p1 + i * bw;
     for (int j = 0; j < bw; ++j, ++idx) {
       const int absdiff = abs((int)row0[j] - (int)row1[j]);
+      has_diff |= absdiff;
       const int diff = bd_shift ? ((absdiff >> bd_shift) / DIFF_FACTOR)
                                 : (absdiff / DIFF_FACTOR);
       const uint8_t m = (uint8_t)AVMMIN(negative_to_zero(38 + diff),
@@ -474,19 +475,30 @@ static int64_t pick_interinter_seg(const AV2_COMP *const cpi,
     }
   }
   // Try each mask type and its inverse, preserving base-first tie order.
-  for (cur_mask_type = 0; cur_mask_type < DIFFWTD_MASK_TYPES; ++cur_mask_type) {
-    uint64_t sse = ROUND_POWER_OF_TWO(csse[cur_mask_type],
-                                      2 * WEDGE_WEIGHT_BITS);
-    sse = ROUND_POWER_OF_TWO(sse, bd_round);
+  // Identical predictors blend identically for both polarities.
+  uint64_t sse0 = ROUND_POWER_OF_TWO(csse[0], 2 * WEDGE_WEIGHT_BITS);
+  sse0 = ROUND_POWER_OF_TWO(sse0, bd_round);
+  model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](cpi, x, bsize, 0, sse0, N,
+                                                &rate, &dist);
+  const int64_t rd0 = RDCOST(x->rdmult, rate, dist);
+  if (rd0 < best_rd) {
+    best_mask_type = DIFFWTD_38;
+    best_rd = rd0;
+    *best_sse = sse0;
+  }
 
-    model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](cpi, x, bsize, 0, sse, N,
-                                                  &rate, &dist);
-    const int64_t rd0 = RDCOST(x->rdmult, rate, dist);
-
-    if (rd0 < best_rd) {
-      best_mask_type = cur_mask_type;
-      best_rd = rd0;
-      *best_sse = sse;
+  if (has_diff) {
+    uint64_t sse1 = ROUND_POWER_OF_TWO(csse[1], 2 * WEDGE_WEIGHT_BITS);
+    sse1 = ROUND_POWER_OF_TWO(sse1, bd_round);
+    if (sse1 != sse0) {
+      model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](cpi, x, bsize, 0, sse1, N,
+                                                    &rate, &dist);
+      const int64_t rd1 = RDCOST(x->rdmult, rate, dist);
+      if (rd1 < best_rd) {
+        best_mask_type = DIFFWTD_38_INV;
+        best_rd = rd1;
+        *best_sse = sse1;
+      }
     }
   }
   mbmi->interinter_comp.mask_type = best_mask_type;

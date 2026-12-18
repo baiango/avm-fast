@@ -4813,57 +4813,6 @@ static INLINE bool prune_comp_eval_using_est_rd(
  * \return Returns 1 if this mode is worse than one already seen and 0 if it is
  * a viable candidate.
  */
-static AVM_INLINE int ws06_item53_neighbor_median(const MACROBLOCKD *xd,
-                                                  const AV2_COMMON *cm,
-                                                  MV *med) {
-  const int mi_row = xd->mi_row;
-  const int mi_col = xd->mi_col;
-  const int rows = cm->mi_params.mi_rows;
-  const int cols = cm->mi_params.mi_cols;
-  const TileInfo *const tile = &xd->tile;
-  static const int dr[4] = { 0, -1, -1, -1 };
-  static const int dc[4] = { -1, 0, -1, 0 };
-  int offs[4];
-  offs[0] = -1;
-  offs[1] = -xd->mi_stride;
-  offs[2] = -xd->mi_stride - 1;
-  offs[3] = -xd->mi_stride + xd->width;
-  int rws[4], cls[4], n = 0;
-  for (int k = 0; k < 4; ++k) {
-    const int r = mi_row + dr[k];
-    const int c = (k == 3) ? mi_col + xd->width : mi_col + dc[k];
-    if (r < tile->mi_row_start || r >= tile->mi_row_end ||
-        c < tile->mi_col_start || c >= tile->mi_col_end || r < 0 || c < 0 ||
-        r >= rows || c >= cols)
-      continue;
-    const MB_MODE_INFO *const nb = xd->mi[offs[k]];
-    if (!nb || !is_inter_block(nb, xd->tree_type)) continue;
-    const FULLPEL_MV fmv = get_fullmv_from_mv(&nb->mv[0].as_mv);
-    rws[n] = fmv.row;
-    cls[n] = fmv.col;
-    ++n;
-  }
-  if (n < 2) return 0;
-  for (int a = 1; a < n; ++a) {
-    const int kr = rws[a], kc = cls[a];
-    int b = a - 1;
-    while (b >= 0 && rws[b] > kr) {
-      rws[b + 1] = rws[b];
-      --b;
-    }
-    rws[b + 1] = kr;
-    b = a - 1;
-    while (b >= 0 && cls[b] > kc) {
-      cls[b + 1] = cls[b];
-      --b;
-    }
-    cls[b + 1] = kc;
-  }
-  med->row = rws[n / 2];
-  med->col = cls[n / 2];
-  return 1;
-}
-
 static int process_compound_inter_mode(
     AV2_COMP *const cpi, MACROBLOCK *x, HandleInterModeArgs *args,
     int64_t ref_best_rd, int_mv *cur_mv, BLOCK_SIZE bsize,
@@ -4899,52 +4848,6 @@ static int process_compound_inter_mode(
   int is_luma_interp_done = 0;
   av2_find_interp_filter_match(mbmi, cpi, assign_filter, need_search, args,
                                xd);
-
-  if (!frame_is_kf_gf_arf(cpi) &&
-      has_second_ref(mbmi) && is_inter_ref_frame(mbmi->ref_frame[1])) {
-    MV med;
-    if (ws06_item53_neighbor_median(xd, cm, &med)) {
-      const int side0 = cm->ref_frame_side[mbmi->ref_frame[0]];
-      const int side1 = cm->ref_frame_side[mbmi->ref_frame[1]];
-      const int opposite = (side0 > 0 && side1 < 0) || (side0 < 0 && side1 > 0);
-      if (!opposite) {
-        const FULLPEL_MV f0 = get_fullmv_from_mv(&cur_mv[0].as_mv);
-        const FULLPEL_MV f1 = get_fullmv_from_mv(&cur_mv[1].as_mv);
-        const int d0 = abs(f0.row - med.row) + abs(f0.col - med.col);
-        const int d1 = abs(f1.row - med.row) + abs(f1.col - med.col);
-        const int th = AVMMAX(
-            8, AVMMIN(block_size_wide[bsize], block_size_high[bsize]) / 2);
-        const int out0 = d0 > th;
-        const int out1 = d1 > th;
-        if (out0 != out1 && args->single_inter_rd != NULL) {
-          const int rf0 = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
-          const int rf1 = COMPACT_INDEX0_NRS(mbmi->ref_frame[1]);
-          int64_t srd[2] = { INT64_MAX, INT64_MAX };
-          const int rfs[2] = { rf0, rf1 };
-          for (int ri = 0; ri < 2; ++ri) {
-            if (rfs[ri] < 0 || rfs[ri] >= SINGLE_REF_FRAMES) continue;
-            for (int m = 0; m < SINGLE_INTER_MODE_NUM; ++m) {
-              for (int u = 0; u < NUM_USE_AMVD_OPTIONS; ++u) {
-                const InterModeRdPair *const p =
-                    &args->single_inter_rd[m][u][rfs[ri]];
-                const int64_t e = p->full_rd != INT64_MAX ? p->full_rd
-                                                          : p->fast_rd;
-                if (e < srd[ri]) srd[ri] = e;
-              }
-            }
-          }
-          if (srd[0] != INT64_MAX && srd[1] != INT64_MAX) {
-            const int weak = out0 ? 1 : 0;
-            const int64_t best = AVMMIN(srd[0], srd[1]);
-            if (srd[weak] > best + best / 4) {
-              restore_dst_buf(xd, *orig_dst, num_planes);
-              return 1;
-            }
-          }
-        }
-      }
-    }
-  }
 
   int64_t best_rd_compound;
   int64_t rd_thresh;

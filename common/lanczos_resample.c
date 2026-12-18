@@ -584,6 +584,72 @@ static int resample_vert_repeat_band(const int16_t *tmpbuf, int outwidth,
   return 1;
 }
 
+static int buffers_overlap_s16(const int16_t *x, int inwidth, int inheight,
+                               int instride, const int16_t *y, int outwidth,
+                               int outheight, int outstride) {
+  const uintptr_t xs = (uintptr_t)x;
+  const uintptr_t xe =
+      xs + (((size_t)(inheight - 1) * instride + inwidth) * sizeof(int16_t));
+  const uintptr_t ys = (uintptr_t)y;
+  const uintptr_t ye =
+      ys + (((size_t)(outheight - 1) * outstride + outwidth) * sizeof(int16_t));
+  return xs < ye && ys < xe;
+}
+
+static int resample_2d_stream_repeat(const int16_t *x, int inwidth,
+                                     int inheight, int instride,
+                                     RationalResampleFilter *rfh,
+                                     RationalResampleFilter *rfv, int downshifth,
+                                     int downshiftv, ClipProfile *clip,
+                                     int16_t *y, int outwidth, int outheight,
+                                     int outstride) {
+  if (rfv->ext_type != EXT_REPEAT) return 0;
+  if (!vert_repeat_params_ok(rfv, downshiftv, clip)) return 0;
+  if (buffers_overlap_s16(x, inwidth, inheight, instride, y, outwidth,
+                          outheight, outstride))
+    return 0;
+  const int len = rfv->length;
+  const int cap = len;
+  if (cap <= 0) return 0;
+  int16_t *ring = (int16_t *)malloc(sizeof(int16_t) * outwidth * cap);
+  int16_t *scratch_ = (int16_t *)calloc(inwidth + rfh->length, sizeof(int16_t));
+  if (!ring || !scratch_) {
+    free(ring);
+    free(scratch_);
+    return 0;
+  }
+  int16_t *tmparrh = scratch_ + rfh->length / 2;
+  const int tapsby2 = len / 2;
+  const int16_t *rows[MAX_FILTER_LEN];
+  int loaded = 0;
+  int pos = rfv->start;
+  int ph = 0;
+  for (int row = 0; row < outheight; ++row) {
+    int maxrow = pos + tapsby2;
+    if (maxrow >= inheight) maxrow = inheight - 1;
+    if (maxrow < 0) maxrow = 0;
+    while (loaded <= maxrow) {
+      int16_t *dstrow = ring + (size_t)(loaded % cap) * outwidth;
+      resample_1d_xc(x + (size_t)loaded * instride, inwidth, rfh, downshifth,
+                     NULL, dstrow, outwidth, tmparrh);
+      loaded++;
+    }
+    for (int k = 0; k < len; ++k) {
+      int srow = pos + (k - tapsby2 + 1);
+      if (srow < 0) srow = 0;
+      else if (srow >= inheight) srow = inheight - 1;
+      rows[k] = ring + (size_t)(srow % cap) * outwidth;
+    }
+    resample_vert_row_repeat(rows, rfv->filter[ph], len, outwidth, downshiftv,
+                             clip, y + (size_t)row * outstride);
+    pos += rfv->steps[ph];
+    if (++ph == rfv->p) ph = 0;
+  }
+  free(ring);
+  free(scratch_);
+  return 1;
+}
+
 void av2_resample_2d(const int16_t *x, int inwidth, int inheight, int instride,
                      RationalResampleFilter *rfh, RationalResampleFilter *rfv,
                      int int_extra_bits, ClipProfile *clip, int16_t *y,
@@ -598,6 +664,15 @@ void av2_resample_2d(const int16_t *x, int inwidth, int inheight, int instride,
                   outstride);
     return;
   }
+  // intermediate data is stored in 16 bit buffers, so limit int_extra_bits
+  int_extra_bits = MIN(int_extra_bits, 14 - clip->bits);
+  const int downshifth = rfh->filter_bits - int_extra_bits;
+  const int downshiftv = rfh->filter_bits + int_extra_bits;
+  if (resample_2d_stream_repeat(x, inwidth, inheight, instride, rfh, rfv,
+                                downshifth, downshiftv, clip, y, outwidth,
+                                outheight, outstride)) {
+    return;
+  }
   int16_t *tmpbuf = (int16_t *)malloc(sizeof(int16_t) * outwidth * inheight);
   const int arrsize =
       outheight + ((inheight + rfv->length > inwidth + rfh->length)
@@ -608,10 +683,6 @@ void av2_resample_2d(const int16_t *x, int inwidth, int inheight, int instride,
   int16_t *tmparrv = tmparr_ + outheight + rfv->length / 2;
   int16_t *tmparro = tmparr_;
   int tmpstride = outwidth;
-  // intermediate data is stored in 16 bit buffers, so limit int_extra_bits
-  int_extra_bits = MIN(int_extra_bits, 14 - clip->bits);
-  const int downshifth = rfh->filter_bits - int_extra_bits;
-  const int downshiftv = rfh->filter_bits + int_extra_bits;
   for (int i = 0; i < inheight; ++i) {
     resample_1d_xc(x + instride * i, inwidth, rfh, downshifth, NULL,
                    tmpbuf + i * tmpstride, outwidth, tmparrh);

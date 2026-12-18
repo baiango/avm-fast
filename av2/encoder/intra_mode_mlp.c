@@ -206,13 +206,35 @@ void intra_mode_mlp_predict(const float *features, float *logits) {
                       1);
   av2_intra_mlp_layer(h1, MLP_H1_DIM, mlp_w2, mlp_b2, h2, MLP_H2_DIM, 1);
   av2_intra_mlp_layer(h2, MLP_H2_DIM, mlp_w3, mlp_b3, h3, MLP_H3_DIM, 1);
-  // Layer 4: output dim=13, not a multiple of the SIMD widths above — scalar.
+  // Layer 4: outputs 0..11 in three vectors; output 12 stays scalar.  Each
+  // lane keeps the scalar layer's sequential j order and fused multiply-add
+  // contraction.
+#if defined(__ARM_NEON)
+  float32x4_t sum0 = vld1q_f32(&mlp_b4[0]);
+  float32x4_t sum1 = vld1q_f32(&mlp_b4[4]);
+  float32x4_t sum2 = vld1q_f32(&mlp_b4[8]);
+  for (int j = 0; j < MLP_H3_DIM; j++) {
+    const float *const w = &mlp_w4[j * MLP_OUTPUT_DIM];
+    const float32x4_t hj = vdupq_n_f32(h3[j]);
+    sum0 = vmlaq_f32(sum0, hj, vld1q_f32(w));
+    sum1 = vmlaq_f32(sum1, hj, vld1q_f32(w + 4));
+    sum2 = vmlaq_f32(sum2, hj, vld1q_f32(w + 8));
+  }
+  vst1q_f32(&logits[0], sum0);
+  vst1q_f32(&logits[4], sum1);
+  vst1q_f32(&logits[8], sum2);
+  float sum12 = mlp_b4[12];
+  for (int j = 0; j < MLP_H3_DIM; j++)
+    sum12 += h3[j] * mlp_w4[j * MLP_OUTPUT_DIM + 12];
+  logits[12] = sum12;
+#else
   for (int i = 0; i < MLP_OUTPUT_DIM; i++) {
     float sum = mlp_b4[i];
     for (int j = 0; j < MLP_H3_DIM; j++)
       sum += h3[j] * mlp_w4[j * MLP_OUTPUT_DIM + i];
     logits[i] = sum;
   }
+#endif
 }
 
 void intra_mode_mlp_get_topk(const float *logits, int k, int *modes) {

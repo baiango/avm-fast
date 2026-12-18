@@ -493,6 +493,7 @@ void av2_set_offsets_without_segment_id(
     const AV2_COMP *const cpi, const TileInfo *const tile, MACROBLOCK *const x,
     int mi_row, int mi_col, BLOCK_SIZE bsize,
     const CHROMA_REF_INFO *chroma_ref_info) {
+  av2_flush_pending_mi_fill();
   const AV2_COMMON *const cm = &cpi->common;
   const int num_planes = av2_num_planes(cm);
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -720,6 +721,7 @@ static void pick_sb_modes(AV2_COMP *const cpi, ThreadData *td,
     av2_invalid_rd_stats(rd_cost);
     return;
   }
+  av2_flush_pending_mi_fill();
 
   // Own the per-block two-pass flags here so every caller is covered.
   av2_set_two_pass_flags(cpi, x, multi_pass_mode, part_search_state);
@@ -1760,6 +1762,11 @@ static void encode_b(const AV2_COMP *const cpi, TileDataEnc *tile_data,
   MACROBLOCKD *xd = &x->e_mbd;
   assert(ctx != NULL);
 
+  if (dry_run && xd->tree_type == SHARED_PART) {
+    av2_drop_covered_pending_mi_fill(
+        &cm->mi_params, mi_row, mi_col, mi_size_wide[bsize],
+        mi_size_high[bsize]);
+  }
   av2_set_offsets_without_segment_id(cpi, tile, x, mi_row, mi_col, bsize,
                                      &ctx->chroma_ref_info);
   const int origin_mult = x->rdmult;
@@ -3029,6 +3036,7 @@ void av2_rd_use_partition(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   const int ss_x = xd->plane[1].subsampling_x;
   const int ss_y = xd->plane[1].subsampling_y;
   assert(bsize < BLOCK_SIZES_ALL);
+  av2_flush_pending_mi_fill();
   const int bs = mi_size_wide[bsize];
   const int hbs = bs / 2;
   const int hbh = mi_size_high[bsize] / 2;
@@ -6158,6 +6166,7 @@ bool av2_rd_pick_partition(
   (void)tp_orig;
   assert(pc_tree != NULL);
   assert(bsize < BLOCK_SIZES_ALL);
+  av2_flush_pending_mi_fill();
 
   if (frame_is_intra_only(cm)) pc_tree->region_type = INTRA_REGION;
   if (bsize == cm->sb_size)

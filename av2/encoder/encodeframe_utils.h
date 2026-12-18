@@ -405,6 +405,11 @@ void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
                     BLOCK_SIZE sb_size, int mi_row, int mi_col,
                     int clear_cctx);
 
+void av2_flush_pending_mi_fill(void);
+void av2_drop_covered_pending_mi_fill(const CommonModeInfoParams *mi_params,
+                                      int mi_row, int mi_col, int mi_width,
+                                      int mi_height);
+
 void av2_backup_sb_state(SB_FIRST_PASS_STATS *sb_fp_stats, const AV2_COMP *cpi,
                          ThreadData *td, const TileDataEnc *tile_data,
                          int mi_row, int mi_col);

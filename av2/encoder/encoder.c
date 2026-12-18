@@ -2337,7 +2337,9 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   // Q3 AC contributions (reconstructed luma pixels - tx block avg)
   int16_t ac_buf_q3[CFL_BUF_SQUARE];
   int64_t cost[3] = { 0, 0, 0 };
+  int64_t best_cost = INT64_MAX;
   for (int filter_type = 0; filter_type < 3; ++filter_type) {
+    bool prune = false;
     for (int r = 2; r + blk_h <= height - 2; r += blk_h) {
       for (int c = 2; c + blk_w <= width - 2; c += blk_w) {
         const uint16_t *const this_src = src + r * stride + c;
@@ -2395,8 +2397,17 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
                                       blk_h >> 1, 2, chroma_stride);
           }
           cost[filter_type] = cost[filter_type] + filter_cost;
+          if (cost[filter_type] >= best_cost) {
+            prune = true;
+            break;
+          }
         }
+        if (prune) break;
       }
+      if (prune) break;
+    }
+    if (!prune && cost[filter_type] < best_cost) {
+      best_cost = cost[filter_type];
     }
   }
   int64_t min_cost = INT64_MAX;

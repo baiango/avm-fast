@@ -293,6 +293,68 @@ int av2_log_block_var(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bs
 
 #define DEFAULT_E_MIDPOINT 10.0
 
+// The Haar AC SAD only counts the 48 coefficients outside the coarsest
+// low-pass subband. Those are exactly the first-level row/column high-pass
+// outputs, so compute just that stage instead of running all four levels.
+static int haar_ac_sad_8x8(const uint16_t *src, int stride) {
+  int32_t low[8][4];
+  int32_t high[8][4];
+  for (int r = 0; r < 8; ++r) {
+    const uint16_t *row = src + r * stride;
+    int32_t x[8];
+    for (int i = 0; i < 8; ++i) x[i] = ((int32_t)row[i]) << 2;
+    int32_t l[4];
+    int32_t h[4];
+    for (int k = 0; k < 3; ++k) {
+      const int32_t rv = x[2 * k];
+      l[k] = rv * 2;
+      h[k] = x[2 * k + 1] - ((rv + x[2 * k + 2] + 1) >> 1);
+    }
+    l[3] = x[6] * 2;
+    h[3] = x[7] - x[6];
+    int32_t rv = h[0];
+    for (int k = 0; k < 4; ++k) {
+      l[k] += (rv + h[k] + 1) >> 1;
+      rv = h[k];
+    }
+    for (int k = 0; k < 4; ++k) {
+      low[r][k] = l[k];
+      high[r][k] = h[k];
+    }
+  }
+  int acsad = 0;
+  for (int j = 0; j < 8; ++j) {
+    int32_t x[8];
+    if (j < 4) {
+      for (int r = 0; r < 8; ++r) x[r] = low[r][j];
+    } else {
+      for (int r = 0; r < 8; ++r) x[r] = high[r][j - 4];
+    }
+    int32_t l[4];
+    int32_t h[4];
+    for (int k = 0; k < 3; ++k) {
+      const int32_t rv = x[2 * k];
+      l[k] = rv;
+      h[k] = (2 * x[2 * k + 1] - (rv + x[2 * k + 2]) + 2) >> 2;
+    }
+    l[3] = x[6];
+    h[3] = (x[7] - x[6] + 1) >> 1;
+    int32_t rv = h[0];
+    for (int k = 0; k < 4; ++k) {
+      l[k] += (rv + h[k] + 1) >> 1;
+      rv = h[k];
+    }
+    if (j < 4) {
+      for (int k = 0; k < 4; ++k) acsad += h[k] < 0 ? -h[k] : h[k];
+    } else {
+      for (int k = 0; k < 4; ++k) {
+        acsad += (l[k] < 0 ? -l[k] : l[k]) + (h[k] < 0 ? -h[k] : h[k]);
+      }
+    }
+  }
+  return acsad;
+}
+
 static unsigned int haar_ac_energy(MACROBLOCK *x, BLOCK_SIZE bs) {
   int stride = x->plane[0].src.stride;
   uint16_t *buf = x->plane[0].src.buf;
@@ -302,7 +364,7 @@ static unsigned int haar_ac_energy(MACROBLOCK *x, BLOCK_SIZE bs) {
   int var = 0;
   for (int r = 0; r < bh; r += 8)
     for (int c = 0; c < bw; c += 8) {
-      var += av2_haar_ac_sad_8x8_uint8_input(buf + c + r * stride, stride);
+      var += haar_ac_sad_8x8(buf + c + r * stride, stride);
     }
 
   return (unsigned int)((uint64_t)var * 256) >> num_pels_log2_lookup[bs];

@@ -821,6 +821,12 @@ struct avm_codec_alg_priv {
   unsigned char *pending_cx_data;
   size_t pending_cx_data_sz;
   int pending_frame_count;
+  // Cached high-depth upshift image for low-bit-depth submissions.
+  avm_image_t *hbd_img;
+  unsigned int hbd_img_w;
+  unsigned int hbd_img_h;
+  unsigned int hbd_img_bit_depth;
+  avm_img_fmt_t hbd_img_fmt;
   avm_codec_pts_t ts_cache_end_pts;
   int64_t ts_cache_end_tick;
   int64_t ts_cache_ratio_num;
@@ -3332,6 +3338,7 @@ static void destroy_stats_buffer(STATS_BUFFER_CTX *stats_buf_context,
 
 static avm_codec_err_t encoder_destroy(avm_codec_alg_priv_t *ctx) {
   free(ctx->cx_data);
+  avm_img_free(ctx->hbd_img);
   destroy_context_and_bufferpool(ctx->cpi, ctx->buffer_pool);
   if (ctx->cpi_lap) {
     // As both cpi and cpi_lap have the same lookahead_ctx, it is already freed
@@ -3726,18 +3733,33 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       }
 
       YV12_BUFFER_CONFIG sd;
-      avm_image_t *hbd_img = NULL;
       // May need to allocate larger buffer to use hbd internal.
       if (!(img->fmt & AVM_IMG_FMT_HIGHBITDEPTH)) {
-        hbd_img = avm_img_alloc(NULL, img->fmt | AVM_IMG_FMT_HIGHBITDEPTH,
-                                img->d_w, img->d_h, 32);
-        if (!hbd_img) {
-          cpi->common.error.setjmp = 0;
-          if (cpi_lap != NULL) {
-            cpi_lap->common.error.setjmp = 0;
+        const avm_img_fmt_t hbd_fmt = img->fmt | AVM_IMG_FMT_HIGHBITDEPTH;
+        if (ctx->hbd_img == NULL || ctx->hbd_img_w != img->d_w ||
+            ctx->hbd_img_h != img->d_h ||
+            ctx->hbd_img_bit_depth != img->bit_depth ||
+            ctx->hbd_img_fmt != hbd_fmt) {
+          avm_image_t *const new_hbd_img =
+              avm_img_alloc(NULL, hbd_fmt, img->d_w, img->d_h, 32);
+          if (!new_hbd_img) {
+            cpi->common.error.setjmp = 0;
+            if (cpi_lap != NULL) {
+              cpi_lap->common.error.setjmp = 0;
+            }
+            return AVM_CODEC_MEM_ERROR;
           }
-          return AVM_CODEC_MEM_ERROR;
+          avm_img_free(ctx->hbd_img);
+          ctx->hbd_img = new_hbd_img;
+          ctx->hbd_img_w = img->d_w;
+          ctx->hbd_img_h = img->d_h;
+          ctx->hbd_img_bit_depth = img->bit_depth;
+          ctx->hbd_img_fmt = hbd_fmt;
         }
+        avm_image_t *const hbd_img = ctx->hbd_img;
+        // Restore per-call state that the upshift path leaves behind.
+        hbd_img->monochrome = 0;
+        avm_img_remove_metadata(hbd_img);
         image2yuvconfig_upshift(hbd_img, img, &sd);
       } else {
         res = image2yuvconfig(img, &sd);
@@ -3786,7 +3808,6 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
                                 src_time_stamp, src_end_time_stamp)) {
         res = update_error_state(ctx, &cpi->common.error);
       }
-      avm_img_free(hbd_img);
       ctx->next_frame_flags = 0;
     }
 

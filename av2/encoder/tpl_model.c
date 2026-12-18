@@ -1490,9 +1490,6 @@ void av2_tpl_rdmult_setup(AV2_COMP *cpi) {
 
   // Loop through each 'block_size' X 'block_size' block.
   for (int row = 0; row < num_rows; row++) {
-    double prev_rk = 0.0;
-    double prev_factor = 0.0;
-    int has_prev_interior = 0;
     for (int col = 0; col < num_cols; col++) {
       double intra_cost = 0.0, mc_dep_cost = 0.0;
       // Loop through each mi block.
@@ -1513,18 +1510,7 @@ void av2_tpl_rdmult_setup(AV2_COMP *cpi) {
       }
       const double rk = intra_cost / mc_dep_cost;
       const int index = row * num_cols + col;
-      const int is_interior = col > 0 && col + 1 < num_cols;
-      double factor;
-      if (is_interior && has_prev_interior && prev_rk > 0.0 &&
-          fabs(rk - prev_rk) <= prev_rk * (1.0 / 64.0)) {
-        factor = prev_factor;
-      } else {
-        factor = rk / cpi->rd.r0 + c;
-        prev_factor = factor;
-      }
-      prev_rk = rk;
-      has_prev_interior = is_interior;
-      cpi->tpl_rdmult_scaling_factors[index] = factor;
+      cpi->tpl_rdmult_scaling_factors[index] = rk / cpi->rd.r0 + c;
     }
   }
   avm_clear_system_state();

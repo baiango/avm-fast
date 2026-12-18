@@ -4620,6 +4620,22 @@ static INLINE void estimated_pref_error_halfpel_ud(
   store_subpel_bilinear_variance(bd, sse_u_long, sum_u, area, sse_u, var_u);
 }
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+static INLINE uint16x8_t bilinear_phase8_u16(uint16x8_t a, uint16x8_t b,
+                                             int w0, int w1, int half) {
+  if (half) return vrhaddq_u16(a, b);
+  return vrshrq_n_u16(
+      vmlaq_n_u16(vmulq_n_u16(a, (uint16_t)w0), b, (uint16_t)w1), 3);
+}
+
+static INLINE uint16x4_t bilinear_phase4_u16(uint16x4_t a, uint16x4_t b,
+                                             int w0, int w1, int half) {
+  if (half) return vrhadd_u16(a, b);
+  return vrshr_n_u16(
+      vmla_n_u16(vmul_n_u16(a, (uint16_t)w0), b, (uint16_t)w1), 3);
+}
+#endif
+
 // Computes the two-axis bilinear variance in one streaming pass. Two rows of
 // horizontally rounded samples are carried between vertical steps, so the
 // block-sized temporary arrays of the generic sub-pixel variance path are not
@@ -4632,6 +4648,8 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
   const int fx1 = xoff;
   const int fy0 = 8 - yoff;
   const int fy1 = yoff;
+  const int xhalf = (xoff == 4);
+  const int yhalf = (yoff == 4);
   int64_t sum = 0;
   uint64_t sse_long = 0;
   int var;
@@ -4643,19 +4661,13 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
   int j = 0;
   for (; j + 8 <= w; j += 8) {
     const uint16_t *r0 = ref + j;
-    const uint16x8_t p00 = vld1q_u16(r0);
-    const uint16x8_t p01 = vld1q_u16(r0 + 1);
-    uint16x8_t prev = vrshrq_n_u16(
-        vmlaq_n_u16(vmulq_n_u16(p00, (uint16_t)fx0), p01, (uint16_t)fx1), 3);
+    uint16x8_t prev = bilinear_phase8_u16(
+        vld1q_u16(r0), vld1q_u16(r0 + 1), fx0, fx1, xhalf);
     for (int i = 1; i <= h; ++i) {
       const uint16_t *r = ref + i * ref_stride + j;
-      const uint16x8_t p0 = vld1q_u16(r);
-      const uint16x8_t p1 = vld1q_u16(r + 1);
-      const uint16x8_t cur = vrshrq_n_u16(
-          vmlaq_n_u16(vmulq_n_u16(p0, (uint16_t)fx0), p1, (uint16_t)fx1), 3);
-      const uint16x8_t pr = vrshrq_n_u16(
-          vmlaq_n_u16(vmulq_n_u16(prev, (uint16_t)fy0), cur, (uint16_t)fy1),
-          3);
+      const uint16x8_t cur = bilinear_phase8_u16(
+          vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+      const uint16x8_t pr = bilinear_phase8_u16(prev, cur, fy0, fy1, yhalf);
       const int16x8_t d = vsubq_s16(
           vreinterpretq_s16_u16(pr),
           vreinterpretq_s16_u16(vld1q_u16(src + (i - 1) * src_stride + j)));
@@ -4665,18 +4677,13 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
   }
   if (j + 4 <= w) {
     const uint16_t *r0 = ref + j;
-    const uint16x4_t p00 = vld1_u16(r0);
-    const uint16x4_t p01 = vld1_u16(r0 + 1);
-    uint16x4_t prev = vrshr_n_u16(
-        vmla_n_u16(vmul_n_u16(p00, (uint16_t)fx0), p01, (uint16_t)fx1), 3);
+    uint16x4_t prev = bilinear_phase4_u16(
+        vld1_u16(r0), vld1_u16(r0 + 1), fx0, fx1, xhalf);
     for (int i = 1; i <= h; ++i) {
       const uint16_t *r = ref + i * ref_stride + j;
-      const uint16x4_t p0 = vld1_u16(r);
-      const uint16x4_t p1 = vld1_u16(r + 1);
-      const uint16x4_t cur = vrshr_n_u16(
-          vmla_n_u16(vmul_n_u16(p0, (uint16_t)fx0), p1, (uint16_t)fx1), 3);
-      const uint16x4_t pr = vrshr_n_u16(
-          vmla_n_u16(vmul_n_u16(prev, (uint16_t)fy0), cur, (uint16_t)fy1), 3);
+      const uint16x4_t cur = bilinear_phase4_u16(
+          vld1_u16(r), vld1_u16(r + 1), fx0, fx1, xhalf);
+      const uint16x4_t pr = bilinear_phase4_u16(prev, cur, fy0, fy1, yhalf);
       const int16x4_t d = vsub_s16(
           vreinterpret_s16_u16(pr),
           vreinterpret_s16_u16(vld1_u16(src + (i - 1) * src_stride + j)));
@@ -4718,6 +4725,235 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
 #endif
   store_subpel_bilinear_variance(bd, sse_long, sum, w * h, sse, &var);
   return var;
+}
+
+// Computes both opposite vertical bilinear probes that share a fractional
+// horizontal phase in one pass over the reference rows. The bottom probe's
+// integer base row is row_shift rows below the top probe's base row. The
+// per-phase rounding and top-first ordering match the two independent
+// bilinear2d calls exactly.
+static __attribute__((noinline)) void estimated_pref_error_bilinear2d_ud(
+    const uint16_t *src, int src_stride, const uint16_t *ref, int ref_stride,
+    int xoff, int yoff_t, int yoff_b, int row_shift, int w, int h, int bd,
+    unsigned int *sse_t, int *var_t, unsigned int *sse_b, int *var_b) {
+  assert(row_shift == 0 || row_shift == 1);
+  const int fx0 = 8 - xoff;
+  const int fx1 = xoff;
+  const int fy0_t = 8 - yoff_t;
+  const int fy1_t = yoff_t;
+  const int fy0_b = 8 - yoff_b;
+  const int fy1_b = yoff_b;
+  const int xhalf = (xoff == 4);
+  const int yhalf_t = (yoff_t == 4);
+  const int yhalf_b = (yoff_b == 4);
+  const int area = w * h;
+  int64_t sum_t = 0;
+  int64_t sum_b = 0;
+  uint64_t sse_long_t = 0;
+  uint64_t sse_long_b = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  SubpelMomentAcc acc_t;
+  SubpelMomentAcc acc_b;
+  subpel_moment_acc_init(&acc_t);
+  subpel_moment_acc_init(&acc_b);
+  int64_t tail_sum_t = 0;
+  int64_t tail_sum_b = 0;
+  uint64_t tail_sse_t = 0;
+  uint64_t tail_sse_b = 0;
+  int j = 0;
+  for (; j + 8 <= w; j += 8) {
+    uint16x8_t h_prev = bilinear_phase8_u16(
+        vld1q_u16(ref + j), vld1q_u16(ref + j + 1), fx0, fx1, xhalf);
+    if (row_shift == 0) {
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const uint16x8_t h_cur = bilinear_phase8_u16(
+            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+        const uint16x8_t pr_t =
+            bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+        const uint16x8_t pr_b =
+            bilinear_phase8_u16(h_prev, h_cur, fy0_b, fy1_b, yhalf_b);
+        const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
+        const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
+                                       vreinterpretq_s16_u16(sv));
+        const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
+                                       vreinterpretq_s16_u16(sv));
+        subpel_moment_acc_add8(&acc_t, dt);
+        subpel_moment_acc_add8(&acc_b, db);
+        h_prev = h_cur;
+      }
+    } else {
+      uint16x8_t h_cur = bilinear_phase8_u16(
+          vld1q_u16(ref + ref_stride + j),
+          vld1q_u16(ref + ref_stride + j + 1), fx0, fx1, xhalf);
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + (i + 1) * ref_stride + j;
+        const uint16x8_t h_next = bilinear_phase8_u16(
+            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+        const uint16x8_t pr_t =
+            bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+        const uint16x8_t pr_b =
+            bilinear_phase8_u16(h_cur, h_next, fy0_b, fy1_b, yhalf_b);
+        const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
+        const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
+                                       vreinterpretq_s16_u16(sv));
+        const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
+                                       vreinterpretq_s16_u16(sv));
+        subpel_moment_acc_add8(&acc_t, dt);
+        subpel_moment_acc_add8(&acc_b, db);
+        h_prev = h_cur;
+        h_cur = h_next;
+      }
+    }
+  }
+  if (j + 4 <= w) {
+    uint16x4_t h_prev = bilinear_phase4_u16(
+        vld1_u16(ref + j), vld1_u16(ref + j + 1), fx0, fx1, xhalf);
+    if (row_shift == 0) {
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const uint16x4_t h_cur = bilinear_phase4_u16(
+            vld1_u16(r), vld1_u16(r + 1), fx0, fx1, xhalf);
+        const uint16x4_t pr_t =
+            bilinear_phase4_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+        const uint16x4_t pr_b =
+            bilinear_phase4_u16(h_prev, h_cur, fy0_b, fy1_b, yhalf_b);
+        const uint16x4_t sv = vld1_u16(src + (i - 1) * src_stride + j);
+        const int16x4_t dt = vsub_s16(vreinterpret_s16_u16(pr_t),
+                                      vreinterpret_s16_u16(sv));
+        const int16x4_t db = vsub_s16(vreinterpret_s16_u16(pr_b),
+                                      vreinterpret_s16_u16(sv));
+        subpel_moment_acc_add4(&acc_t, dt);
+        subpel_moment_acc_add4(&acc_b, db);
+        h_prev = h_cur;
+      }
+    } else {
+      uint16x4_t h_cur = bilinear_phase4_u16(
+          vld1_u16(ref + ref_stride + j),
+          vld1_u16(ref + ref_stride + j + 1), fx0, fx1, xhalf);
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + (i + 1) * ref_stride + j;
+        const uint16x4_t h_next = bilinear_phase4_u16(
+            vld1_u16(r), vld1_u16(r + 1), fx0, fx1, xhalf);
+        const uint16x4_t pr_t =
+            bilinear_phase4_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+        const uint16x4_t pr_b =
+            bilinear_phase4_u16(h_cur, h_next, fy0_b, fy1_b, yhalf_b);
+        const uint16x4_t sv = vld1_u16(src + (i - 1) * src_stride + j);
+        const int16x4_t dt = vsub_s16(vreinterpret_s16_u16(pr_t),
+                                      vreinterpret_s16_u16(sv));
+        const int16x4_t db = vsub_s16(vreinterpret_s16_u16(pr_b),
+                                      vreinterpret_s16_u16(sv));
+        subpel_moment_acc_add4(&acc_t, dt);
+        subpel_moment_acc_add4(&acc_b, db);
+        h_prev = h_cur;
+        h_cur = h_next;
+      }
+    }
+    j += 4;
+  }
+  for (; j < w; ++j) {
+    const uint16_t *r0 = ref + j;
+    int h_prev = xhalf ? ((r0[0] + r0[1] + 1) >> 1)
+                       : (((int)r0[0] * fx0 + (int)r0[1] * fx1 + 4) >> 3);
+    if (row_shift == 0) {
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const int h_cur = xhalf ? ((r[0] + r[1] + 1) >> 1)
+                               : (((int)r[0] * fx0 + (int)r[1] * fx1 + 4) >> 3);
+        const int pr_t = yhalf_t ? ((h_prev + h_cur + 1) >> 1)
+                                 : ((h_prev * fy0_t + h_cur * fy1_t + 4) >> 3);
+        const int pr_b = yhalf_b ? ((h_prev + h_cur + 1) >> 1)
+                                 : ((h_prev * fy0_b + h_cur * fy1_b + 4) >> 3);
+        const int sv = src[(i - 1) * src_stride + j];
+        const int dt = pr_t - sv;
+        const int db = pr_b - sv;
+        tail_sum_t += dt;
+        tail_sse_t += (uint64_t)((int64_t)dt * dt);
+        tail_sum_b += db;
+        tail_sse_b += (uint64_t)((int64_t)db * db);
+        h_prev = h_cur;
+      }
+    } else {
+      const uint16_t *r1 = ref + ref_stride + j;
+      int h_cur = xhalf ? ((r1[0] + r1[1] + 1) >> 1)
+                        : (((int)r1[0] * fx0 + (int)r1[1] * fx1 + 4) >> 3);
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + (i + 1) * ref_stride + j;
+        const int h_next = xhalf ? ((r[0] + r[1] + 1) >> 1)
+                                 : (((int)r[0] * fx0 + (int)r[1] * fx1 + 4) >> 3);
+        const int pr_t = yhalf_t ? ((h_prev + h_cur + 1) >> 1)
+                                 : ((h_prev * fy0_t + h_cur * fy1_t + 4) >> 3);
+        const int pr_b = yhalf_b ? ((h_cur + h_next + 1) >> 1)
+                                 : ((h_cur * fy0_b + h_next * fy1_b + 4) >> 3);
+        const int sv = src[(i - 1) * src_stride + j];
+        const int dt = pr_t - sv;
+        const int db = pr_b - sv;
+        tail_sum_t += dt;
+        tail_sse_t += (uint64_t)((int64_t)dt * dt);
+        tail_sum_b += db;
+        tail_sse_b += (uint64_t)((int64_t)db * db);
+        h_prev = h_cur;
+        h_cur = h_next;
+      }
+    }
+  }
+  subpel_moment_acc_flush(&acc_t);
+  subpel_moment_acc_flush(&acc_b);
+  sum_t = subpel_moment_acc_sum(&acc_t) + tail_sum_t;
+  sum_b = subpel_moment_acc_sum(&acc_b) + tail_sum_b;
+  sse_long_t = subpel_moment_acc_sse(&acc_t) + tail_sse_t;
+  sse_long_b = subpel_moment_acc_sse(&acc_b) + tail_sse_b;
+#else
+  for (int j = 0; j < w; ++j) {
+    const uint16_t *r0 = ref + j;
+    int h_prev = xhalf ? ((r0[0] + r0[1] + 1) >> 1)
+                       : (((int)r0[0] * fx0 + (int)r0[1] * fx1 + 4) >> 3);
+    if (row_shift == 0) {
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const int h_cur = xhalf ? ((r[0] + r[1] + 1) >> 1)
+                                : (((int)r[0] * fx0 + (int)r[1] * fx1 + 4) >> 3);
+        const int pr_t = yhalf_t ? ((h_prev + h_cur + 1) >> 1)
+                                 : ((h_prev * fy0_t + h_cur * fy1_t + 4) >> 3);
+        const int pr_b = yhalf_b ? ((h_prev + h_cur + 1) >> 1)
+                                 : ((h_prev * fy0_b + h_cur * fy1_b + 4) >> 3);
+        const int sv = src[(i - 1) * src_stride + j];
+        const int dt = pr_t - sv;
+        const int db = pr_b - sv;
+        sum_t += dt;
+        sum_b += db;
+        sse_long_t += (uint64_t)((int64_t)dt * dt);
+        sse_long_b += (uint64_t)((int64_t)db * db);
+        h_prev = h_cur;
+      }
+    } else {
+      const uint16_t *r1 = ref + ref_stride + j;
+      int h_cur = xhalf ? ((r1[0] + r1[1] + 1) >> 1)
+                        : (((int)r1[0] * fx0 + (int)r1[1] * fx1 + 4) >> 3);
+      for (int i = 1; i <= h; ++i) {
+        const uint16_t *r = ref + (i + 1) * ref_stride + j;
+        const int h_next = xhalf ? ((r[0] + r[1] + 1) >> 1)
+                                 : (((int)r[0] * fx0 + (int)r[1] * fx1 + 4) >> 3);
+        const int pr_t = yhalf_t ? ((h_prev + h_cur + 1) >> 1)
+                                 : ((h_prev * fy0_t + h_cur * fy1_t + 4) >> 3);
+        const int pr_b = yhalf_b ? ((h_cur + h_next + 1) >> 1)
+                                 : ((h_cur * fy0_b + h_next * fy1_b + 4) >> 3);
+        const int sv = src[(i - 1) * src_stride + j];
+        const int dt = pr_t - sv;
+        const int db = pr_b - sv;
+        sum_t += dt;
+        sum_b += db;
+        sse_long_t += (uint64_t)((int64_t)dt * dt);
+        sse_long_b += (uint64_t)((int64_t)db * db);
+        h_prev = h_cur;
+        h_cur = h_next;
+      }
+    }
+  }
+#endif
+  store_subpel_bilinear_variance(bd, sse_long_t, sum_t, area, sse_t, var_t);
+  store_subpel_bilinear_variance(bd, sse_long_b, sum_b, area, sse_b, var_b);
 }
 
 // Estimates the variance of prediction residue using bilinear filter for fast

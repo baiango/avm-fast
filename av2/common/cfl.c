@@ -21,23 +21,6 @@
 
 _Thread_local int av2_mhccp_trial_approx;
 
-typedef struct MhccpTrialModelCache {
-  int valid;
-  int plane;
-  int dir;
-  int bd;
-  int above;
-  int left;
-  int rw;
-  int rh;
-  int top;
-  int ns;
-  int32_t sig[16];
-  int32_t params[MHCCP_NUM_PARAMS];
-} MhccpTrialModelCache;
-
-static _Thread_local MhccpTrialModelCache mhccp_trial_model_cache[3][2];
-
 /*
  * Approximate ((a * b) + round) >> shift using only 32-bit intermediates.
  * Strategy:
@@ -1263,10 +1246,6 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
   MB_MODE_INFO *mbmi = xd->mi[0];
 
   int count = 0;
-  int32_t sig[16];
-  int ns = 0;
-  MhccpTrialModelCache *trial_cache = NULL;
-  const int trial_ok = av2_mhccp_trial_approx && xd->bd <= 10;
 
   // Collect reference data to input matrix A and target vector Y
   int16_t A[MHCCP_NUM_PARAMS][MHCCP_MAX_REF_SAMPLES];
@@ -1279,72 +1258,6 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
 
     int ref_stride = CFL_BUF_LINE * 2;
     assert(dir >= 0 && dir <= 2);
-    if (trial_ok) {
-      if (xd->mi_row == xd->tile.mi_row_start ||
-          xd->mi_col == xd->tile.mi_col_start ||
-          ((xd->mi_row & 15) == 0 && (xd->mi_col & 15) == 0)) {
-        for (int d = 0; d < 3; ++d)
-          for (int pl = 0; pl < 2; ++pl)
-            mhccp_trial_model_cache[d][pl].valid = 0;
-      }
-      if (above_lines && ref_height > 2 && ref_width > 2) {
-        const int j = 1;
-        int off = 0;
-        if (is_top_sb_boundary && above_lines == (LINE_NUM + 1) && j < above_lines)
-          off = above_lines - 1 - j;
-        const int row = (j + off) * ref_stride;
-        const int iend = ref_width - 1;
-        const int pos[3] = { 1, iend / 2, iend - 1 };
-        for (int k = 0; k < 3; ++k) {
-          const int i = pos[k];
-          if (i >= 1 && i < iend && ns + 2 <= 16) {
-            sig[ns++] = (int32_t)(l[i + row] >> 3);
-            sig[ns++] = (int32_t)c[i + row];
-          }
-        }
-      }
-      if (left_lines > 1 && ref_height > 2) {
-        const int j0 = above_lines > 1 ? above_lines : 1;
-        const int j1 = ref_height - 2;
-        if (j0 <= j1) {
-          const int pos[3] = { j0, (j0 + j1) / 2, j1 };
-          for (int k = 0; k < 3; ++k) {
-            const int j = pos[k];
-            const int row = j * ref_stride;
-            if (ns + 2 <= 16) {
-              sig[ns++] = (int32_t)(l[1 + row] >> 3);
-              sig[ns++] = (int32_t)c[1 + row];
-            }
-          }
-        }
-      }
-      if (ns > 0) {
-        trial_cache = &mhccp_trial_model_cache[dir][plane - 1];
-        if (trial_cache->valid && trial_cache->plane == plane &&
-            trial_cache->bd == xd->bd &&
-            trial_cache->above == above_lines &&
-            trial_cache->left == left_lines && trial_cache->rw == ref_width &&
-            trial_cache->rh == ref_height &&
-            trial_cache->top == is_top_sb_boundary &&
-            trial_cache->ns == ns) {
-          int match = 1;
-          for (int k = 0; k < ns; ++k) {
-            int32_t d = sig[k] - trial_cache->sig[k];
-            if (d < 0) d = -d;
-            if (d > 2) {
-              match = 0;
-              break;
-            }
-          }
-          if (match) {
-            int32_t *params = mbmi->mhccp_implicit_param[plane - 1];
-            for (int k = 0; k < MHCCP_NUM_PARAMS; ++k)
-              params[k] = trial_cache->params[k];
-            return;
-          }
-        }
-      }
-    }
     // Visit the L-shaped training area directly: full-width rows above the
     // block, then only the left-band columns for the remaining rows.  This is
     // the same sample order as skipping the interior in the nested loop, but
@@ -1532,21 +1445,6 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
     }
     gauss_elimination_mhccp(ATA, C, Ty, mbmi->mhccp_implicit_param[plane - 1],
                             MHCCP_NUM_PARAMS, xd->bd);
-    if (trial_cache && ns > 0) {
-      trial_cache->valid = 1;
-      trial_cache->plane = plane;
-      trial_cache->dir = dir;
-      trial_cache->bd = xd->bd;
-      trial_cache->above = above_lines;
-      trial_cache->left = left_lines;
-      trial_cache->rw = ref_width;
-      trial_cache->rh = ref_height;
-      trial_cache->top = is_top_sb_boundary;
-      trial_cache->ns = ns;
-      for (int k = 0; k < ns; ++k) trial_cache->sig[k] = sig[k];
-      for (int k = 0; k < MHCCP_NUM_PARAMS; ++k)
-        trial_cache->params[k] = mbmi->mhccp_implicit_param[plane - 1][k];
-    }
   } else {
     for (int i = 0; i < MHCCP_NUM_PARAMS - 1; ++i) {
       mbmi->mhccp_implicit_param[plane - 1][i] = 0;

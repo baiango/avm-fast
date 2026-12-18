@@ -1846,25 +1846,6 @@ static void define_gf_group(AV2_COMP *cpi, FIRSTPASS_STATS *this_frame,
   // Should we use the alternate reference frame.
   if (use_alt_ref) {
     gf_group->max_layer_depth_allowed = max_pyr_height;
-    // Deep hidden frames add little when the older reference gives no
-    // improvement over the second reference and coded error stays low
-    // throughout the group. Keep all required ARF/overlay structure intact.
-    const double avg_coded_error =
-        gf_stats.gf_group_raw_error / AVMMAX(1, i);
-    const double max_group_coded_error =
-        AVMMAX(avg_coded_error,
-               AVMMAX(first_frame_stats.frame_coded_error,
-                      last_frame_stats.frame_coded_error));
-    const double older_ref_improvement =
-        (gf_stats.avg_sr_coded_error - gf_stats.avg_tr_coded_error) /
-        DOUBLE_DIVIDE_CHECK(gf_stats.avg_sr_coded_error);
-    if (gf_group->max_layer_depth_allowed > 1 &&
-        older_ref_improvement < 0.02 &&
-        max_group_coded_error < 50.0 * num_mbs &&
-        !av2_find_subgop_config_exact(&cpi->subgop_config_set, i - 1,
-                                      SUBGOP_IN_GOP_LAST)) {
-      gf_group->max_layer_depth_allowed--;
-    }
     set_baseline_gf_interval(cpi, (i - 1), active_max_gf_interval, use_alt_ref,
                              frame_params->frame_type);
 

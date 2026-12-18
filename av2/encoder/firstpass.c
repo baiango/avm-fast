@@ -340,6 +340,93 @@ static double raw_motion_error_stdev(int *raw_motion_err_list,
   return raw_err_stdev;
 }
 
+// Computes the first-level Haar high-pass terms for an 8-wide row. The deeper
+// levels of the dyadic transform only touch the top-left 4x4 block, which is
+// excluded by av2_haar_ac_sad(..., 8, 8, 8), so the returned AC sum depends
+// only on this level.
+static AVM_INLINE void firstpass_haar_row_lv0(const uint16_t *src,
+                                              tran_low_t low[4],
+                                              tran_low_t high[4]) {
+  const tran_low_t x0 = (tran_low_t)src[0] << 2;
+  const tran_low_t x1 = (tran_low_t)src[1] << 2;
+  const tran_low_t x2 = (tran_low_t)src[2] << 2;
+  const tran_low_t x3 = (tran_low_t)src[3] << 2;
+  const tran_low_t x4 = (tran_low_t)src[4] << 2;
+  const tran_low_t x5 = (tran_low_t)src[5] << 2;
+  const tran_low_t x6 = (tran_low_t)src[6] << 2;
+  const tran_low_t x7 = (tran_low_t)src[7] << 2;
+  const tran_low_t h0 = x1 - ((x0 + x2 + 1) >> 1);
+  const tran_low_t h1 = x3 - ((x2 + x4 + 1) >> 1);
+  const tran_low_t h2 = x5 - ((x4 + x6 + 1) >> 1);
+  const tran_low_t h3 = x7 - x6;
+  high[0] = h0;
+  high[1] = h1;
+  high[2] = h2;
+  high[3] = h3;
+  low[0] = x0 * 2 + ((h0 + h0 + 1) >> 1);
+  low[1] = x2 * 2 + ((h0 + h1 + 1) >> 1);
+  low[2] = x4 * 2 + ((h1 + h2 + 1) >> 1);
+  low[3] = x6 * 2 + ((h2 + h3 + 1) >> 1);
+}
+
+static AVM_INLINE int firstpass_haar_8x8_lv0_ac(const tran_low_t low[8][4],
+                                                const tran_low_t high[8][4]) {
+  int sum = 0;
+  // Columns 4..7: horizontal high-pass band, all vertical outputs included.
+  for (int c = 0; c < 4; ++c) {
+    const tran_low_t x0 = high[0][c];
+    const tran_low_t x1 = high[1][c];
+    const tran_low_t x2 = high[2][c];
+    const tran_low_t x3 = high[3][c];
+    const tran_low_t x4 = high[4][c];
+    const tran_low_t x5 = high[5][c];
+    const tran_low_t x6 = high[6][c];
+    const tran_low_t x7 = high[7][c];
+    const tran_low_t h0 = (x1 * 2 - (x0 + x2) + 2) >> 2;
+    const tran_low_t h1 = (x3 * 2 - (x2 + x4) + 2) >> 2;
+    const tran_low_t h2 = (x5 * 2 - (x4 + x6) + 2) >> 2;
+    const tran_low_t h3 = (x7 - x6 + 1) >> 1;
+    const tran_low_t l0 = x0 + ((h0 + h0 + 1) >> 1);
+    const tran_low_t l1 = x2 + ((h0 + h1 + 1) >> 1);
+    const tran_low_t l2 = x4 + ((h1 + h2 + 1) >> 1);
+    const tran_low_t l3 = x6 + ((h2 + h3 + 1) >> 1);
+    sum += abs(l0) + abs(l1) + abs(l2) + abs(l3);
+    sum += abs(h0) + abs(h1) + abs(h2) + abs(h3);
+  }
+  // Columns 0..3: only vertical high-pass rows 4..7 are included.
+  for (int c = 0; c < 4; ++c) {
+    const tran_low_t x0 = low[0][c];
+    const tran_low_t x1 = low[1][c];
+    const tran_low_t x2 = low[2][c];
+    const tran_low_t x3 = low[3][c];
+    const tran_low_t x4 = low[4][c];
+    const tran_low_t x5 = low[5][c];
+    const tran_low_t x6 = low[6][c];
+    const tran_low_t x7 = low[7][c];
+    const tran_low_t h0 = (x1 * 2 - (x0 + x2) + 2) >> 2;
+    const tran_low_t h1 = (x3 * 2 - (x2 + x4) + 2) >> 2;
+    const tran_low_t h2 = (x5 * 2 - (x4 + x6) + 2) >> 2;
+    const tran_low_t h3 = (x7 - x6 + 1) >> 1;
+    sum += abs(h0) + abs(h1) + abs(h2) + abs(h3);
+  }
+  return sum;
+}
+
+static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride) {
+  int total = 0;
+  for (int band = 0; band < 2; ++band) {
+    tran_low_t low_l[8][4], high_l[8][4], low_r[8][4], high_r[8][4];
+    for (int r = 0; r < 8; ++r) {
+      const uint16_t *row = buf + (band * 8 + r) * stride;
+      firstpass_haar_row_lv0(row, low_l[r], high_l[r]);
+      firstpass_haar_row_lv0(row + 8, low_r[r], high_r[r]);
+    }
+    total += firstpass_haar_8x8_lv0_ac(low_l, high_l);
+    total += firstpass_haar_8x8_lv0_ac(low_r, high_r);
+  }
+  return total;
+}
+
 #define UL_INTRA_THRESH 50
 #define INVALID_ROW -1
 // Computes and returns the intra pred error of a block.
@@ -466,12 +553,8 @@ static int firstpass_intra_prediction(
 
   const int stride = x->plane[0].src.stride;
   uint16_t *buf = x->plane[0].src.buf;
-  for (int r8 = 0; r8 < 2; ++r8) {
-    for (int c8 = 0; c8 < 2; ++c8) {
-      stats->frame_avg_wavelet_energy += av2_haar_ac_sad_8x8_uint8_input(
-          buf + c8 * 8 + r8 * 8 * stride, stride);
-    }
-  }
+  stats->frame_avg_wavelet_energy +=
+      firstpass_haar_ac_sad_16x16(buf, stride);
 
   return this_intra_error;
 }

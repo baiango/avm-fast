@@ -61,6 +61,10 @@ void av2_init_intra_predictors(void);
 void av2_predict_intra_block_facade(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                     int plane, int blk_col, int blk_row,
                                     TX_SIZE tx_size);
+void av2_predict_intra_block_facade_model(const AV2_COMMON *cm,
+                                          MACROBLOCKD *xd, int plane,
+                                          int blk_col, int blk_row,
+                                          TX_SIZE tx_size);
 void av2_predict_intra_block(const AV2_COMMON *cm, const MACROBLOCKD *xd,
                              int wpx, int hpx, TX_SIZE tx_size,
                              PREDICTION_MODE mode, int angle_delta,

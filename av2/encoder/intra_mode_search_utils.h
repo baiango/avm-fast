@@ -417,7 +417,7 @@ static int64_t intra_model_yrd(const AV2_COMP *const cpi, MACROBLOCK *const x,
              row += stepr) {
           for (col = col128; col < AVMMIN(col128 + mu128_wide, max_blocks_wide);
                col += stepc) {
-            av2_predict_intra_block_facade(cm, xd, 0, col, row, tx_size);
+            av2_predict_intra_block_facade_model(cm, xd, 0, col, row, tx_size);
           }
         }
       }

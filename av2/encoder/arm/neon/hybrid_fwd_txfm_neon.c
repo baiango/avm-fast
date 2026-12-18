@@ -105,6 +105,17 @@ static INLINE void transpose4x4_s32(int32x4_t *r0, int32x4_t *r1,
   *r3 = o3;
 }
 
+#define NO_SCALE(v) (v)
+static INLINE int32x4_t sqrt2_scale_vec(int32x4_t v) {
+  const int64x2_t bias = vdupq_n_s64(1 << (NewSqrt2Bits - 1));
+  int64x2_t lo = vmlal_n_s32(bias, vget_low_s32(v), NewSqrt2);
+  int64x2_t hi = vmlal_n_s32(bias, vget_high_s32(v), NewSqrt2);
+  lo = vshrq_n_s64(lo, NewSqrt2Bits);
+  hi = vshrq_n_s64(hi, NewSqrt2Bits);
+  return vcombine_s32(vmovn_s64(lo), vmovn_s64(hi));
+}
+#define SQRT2_SCALE(v) sqrt2_scale_vec(v)
+
 #define LOAD_BFLY_32_I32(K)                                            \
   do {                                                                 \
     const int32x4_t s0_ = vld1q_s32(src + (K) * line + j);             \
@@ -121,7 +132,7 @@ static INLINE void transpose4x4_s32(int32x4_t *r0, int32x4_t *r1,
     b[K] = vsubl_s16(s0_, s1_);                                        \
   } while (0)
 
-#define DCT32_LOOP(LOAD_BFLY)                                          \
+#define DCT32_LOOP(LOAD_BFLY, SCALE_OUT)                               \
   for (; j + 4 <= nz_line; j += 4) {                                   \
     int32x4_t a[16], b[16];                                            \
     int32x4_t c[8], d[8];                                              \
@@ -157,10 +168,10 @@ static INLINE void transpose4x4_s32(int32x4_t *r0, int32x4_t *r1,
       out[k] = dot16(b, tx_mat + k * 32, addv, neg_shift);             \
     }                                                                  \
     for (int k = 0; k < 32; k += 4) {                                  \
-      int32x4_t r0 = out[k + 0];                                       \
-      int32x4_t r1 = out[k + 1];                                       \
-      int32x4_t r2 = out[k + 2];                                       \
-      int32x4_t r3 = out[k + 3];                                       \
+      int32x4_t r0 = SCALE_OUT(out[k + 0]);                            \
+      int32x4_t r1 = SCALE_OUT(out[k + 1]);                            \
+      int32x4_t r2 = SCALE_OUT(out[k + 2]);                            \
+      int32x4_t r3 = SCALE_OUT(out[k + 3]);                            \
       transpose4x4_s32(&r0, &r1, &r2, &r3);                            \
       vst1q_s32(dst + (j + 0) * 32 + k, r0);                           \
       vst1q_s32(dst + (j + 1) * 32 + k, r1);                           \
@@ -178,7 +189,7 @@ void fwd_txfm_dct2_size32_neon(const int *src, int *dst, int shift, int line,
   const int32x4_t addv = vdupq_n_s32(add);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
   int j = 0;
-  DCT32_LOOP(LOAD_BFLY_32_I32);
+  DCT32_LOOP(LOAD_BFLY_32_I32, NO_SCALE);
 
   // Leftover lines (and the skip_line tail) are handled by the scalar kernel.
   if (j < nz_line) {
@@ -199,7 +210,28 @@ void fwd_txfm_dct2_size32_neon_i16(const int16_t *src, int *dst,
   const int32x4_t addv = vdupq_n_s32(add);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
   int j = 0;
-  DCT32_LOOP(LOAD_BFLY_32_I16);
+  DCT32_LOOP(LOAD_BFLY_32_I16, NO_SCALE);
+}
+
+void fwd_txfm_dct2_size32_neon_scaled(const int *src, int *dst, int shift,
+                                      int line, int skip_line, int zero_line) {
+  (void)zero_line;
+  const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
+  const int nz_line = line - skip_line;
+  const int *tx_mat = tx_kernel_dct2_size32[FWD_TXFM][0];
+  const int32x4_t addv = vdupq_n_s32(add);
+  const int32x4_t neg_shift = vdupq_n_s32(-shift);
+  int j = 0;
+  DCT32_LOOP(LOAD_BFLY_32_I32, SQRT2_SCALE);
+  if (j < nz_line) {
+    fwd_txfm_dct2_size32_c(src + j, dst + j * 32, shift, line, skip_line + j,
+                           zero_line);
+    for (int i = j * 32; i < nz_line * 32; i++)
+      dst[i] = round_shift((int64_t)dst[i] * NewSqrt2, NewSqrt2Bits);
+  }
+  if (skip_line) {
+    memset(dst + nz_line * 32, 0, sizeof(int) * 32 * skip_line);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -222,7 +254,7 @@ void fwd_txfm_dct2_size32_neon_i16(const int16_t *src, int *dst,
     b[K] = vsubl_s16(s0_, s1_);                                        \
   } while (0)
 
-#define DCT16_LOOP(LOAD_BFLY)                                          \
+#define DCT16_LOOP(LOAD_BFLY, SCALE_OUT)                               \
   for (; j + 4 <= nz_line; j += 4) {                                   \
     int32x4_t a[8], b[8];                                              \
     int32x4_t c[4], d[4];                                              \
@@ -250,10 +282,10 @@ void fwd_txfm_dct2_size32_neon_i16(const int16_t *src, int *dst,
       out[k] = dot8(b, tx_mat + k * 16, addv, neg_shift);              \
     }                                                                  \
     for (int k = 0; k < 16; k += 4) {                                  \
-      int32x4_t r0 = out[k + 0];                                       \
-      int32x4_t r1 = out[k + 1];                                       \
-      int32x4_t r2 = out[k + 2];                                       \
-      int32x4_t r3 = out[k + 3];                                       \
+      int32x4_t r0 = SCALE_OUT(out[k + 0]);                            \
+      int32x4_t r1 = SCALE_OUT(out[k + 1]);                            \
+      int32x4_t r2 = SCALE_OUT(out[k + 2]);                            \
+      int32x4_t r3 = SCALE_OUT(out[k + 3]);                            \
       transpose4x4_s32(&r0, &r1, &r2, &r3);                            \
       vst1q_s32(dst + (j + 0) * 16 + k, r0);                           \
       vst1q_s32(dst + (j + 1) * 16 + k, r1);                           \
@@ -271,7 +303,7 @@ void fwd_txfm_dct2_size16_neon(const int *src, int *dst, int shift, int line,
   const int32x4_t addv = vdupq_n_s32(add);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
   int j = 0;
-  DCT16_LOOP(LOAD_BFLY_16_I32);
+  DCT16_LOOP(LOAD_BFLY_16_I32, NO_SCALE);
 
   if (j < nz_line) {
     fwd_txfm_dct2_size16_c(src + j, dst + j * 16, shift, line, skip_line + j,
@@ -290,7 +322,28 @@ void fwd_txfm_dct2_size16_neon_i16(const int16_t *src, int *dst,
   const int32x4_t addv = vdupq_n_s32(add);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
   int j = 0;
-  DCT16_LOOP(LOAD_BFLY_16_I16);
+  DCT16_LOOP(LOAD_BFLY_16_I16, NO_SCALE);
+}
+
+void fwd_txfm_dct2_size16_neon_scaled(const int *src, int *dst, int shift,
+                                      int line, int skip_line, int zero_line) {
+  (void)zero_line;
+  const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
+  const int nz_line = line - skip_line;
+  const int *tx_mat = tx_kernel_dct2_size16[FWD_TXFM][0];
+  const int32x4_t addv = vdupq_n_s32(add);
+  const int32x4_t neg_shift = vdupq_n_s32(-shift);
+  int j = 0;
+  DCT16_LOOP(LOAD_BFLY_16_I32, SQRT2_SCALE);
+  if (j < nz_line) {
+    fwd_txfm_dct2_size16_c(src + j, dst + j * 16, shift, line, skip_line + j,
+                           zero_line);
+    for (int i = j * 16; i < nz_line * 16; i++)
+      dst[i] = round_shift((int64_t)dst[i] * NewSqrt2, NewSqrt2Bits);
+  }
+  if (skip_line) {
+    memset(dst + nz_line * 16, 0, sizeof(int) * 16 * skip_line);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,13 +495,22 @@ void fwd_txfm_neon(const int16_t *resi, tran_low_t *coeff, int diff_stride,
     fwd_transform_1d_neon(coeff, buf, shift_1st, w, 0, 0, tx_type_col,
                           tx_high_index);
   }
-  fwd_transform_1d_neon(buf, coeff, shift_2nd, h, 0, 0, tx_type_row,
-                        tx_wide_index);
-
   const int log2width = tx_size_wide_log2[tx_size];
   const int log2height = tx_size_high_log2[tx_size];
   const int sqrt2 = ((log2width + log2height) & 1) ? 1 : 0;
-  if (sqrt2) {
+  int scaled = 0;
+  if (sqrt2 && tx_type_row == DCT_DCT &&
+      (tx_wide_index == 2 || tx_wide_index == 3)) {
+    if (tx_wide_index == 3)
+      fwd_txfm_dct2_size32_neon_scaled(buf, coeff, shift_2nd, h, 0, 0);
+    else
+      fwd_txfm_dct2_size16_neon_scaled(buf, coeff, shift_2nd, h, 0, 0);
+    scaled = 1;
+  } else {
+    fwd_transform_1d_neon(buf, coeff, shift_2nd, h, 0, 0, tx_type_row,
+                          tx_wide_index);
+  }
+  if (sqrt2 && !scaled) {
     for (int i = 0; i < w * h; i++) {
       coeff[i] = round_shift((int64_t)coeff[i] * NewSqrt2, NewSqrt2Bits);
     }

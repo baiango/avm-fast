@@ -223,7 +223,9 @@ static INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val, int nsymbs) {
   int i;
   assert(nsymbs < 17);
   assert(val >= 0 && val < nsymbs);
-  const int time_interval = cdf[nsymbs] > 31 ? 2 : cdf[nsymbs] > 15 ? 1 : 0;
+  const unsigned int counter = cdf[nsymbs];
+  const int ti = (int)(counter >> 4);
+  const int time_interval = ti < 2 ? ti : 2;
   const int rate = 2 + cdf[nsymbs + 1 + time_interval];
   if (nsymbs == 2) {
     const avm_cdf_prob c = cdf[0];

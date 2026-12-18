@@ -523,6 +523,7 @@ void mhccp_predict_hv_hbd_neon(const uint16_t *input, uint16_t *dst,
     return;
   }
 
+  const int trial_nl = av2_mhccp_trial_approx && bit_depth <= 10;
   const uint32x4_t rnd = vdupq_n_u32(1u << 15);
   // The third parameter's contribution is a per-call constant.
   const int32_t c2 = mhccp_param_term(a[2], (int32_t)mid);
@@ -538,7 +539,24 @@ void mhccp_predict_hv_hbd_neon(const uint16_t *input, uint16_t *dst,
     int i = 0;
     for (; i + 8 <= width; i += 8) {
       const uint16x8_t v = vshrq_n_u16(vld1q_u16(row + i), 3);
-      const uint16x8_t nl = mhccp_nonlinear8(v, mid, bit_depth);
+      uint16x8_t nl;
+#if defined(__aarch64__)
+      if (trial_nl) {
+        const uint16_t vmin = vminvq_u16(v);
+        const uint16_t vmax = vmaxvq_u16(v);
+        if ((uint16_t)(vmax - vmin) <= 1) {
+          const uint32_t vsum = vaddvq_u16(v);
+          const uint32_t vmean = (vsum + 4u) >> 3;
+          const uint32_t nlm = (vmean * vmean + mid) >> bit_depth;
+          nl = vdupq_n_u16((uint16_t)nlm);
+        } else {
+          nl = mhccp_nonlinear8(v, mid, bit_depth);
+        }
+      } else
+#endif
+      {
+        nl = mhccp_nonlinear8(v, mid, bit_depth);
+      }
       uint16x8_t v0;
       if (dir == 1) {
         v0 = vshrq_n_u16(vld1q_u16(arow + i), 3);

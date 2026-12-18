@@ -1193,7 +1193,8 @@ void av2_update_picked_ref_frames_mask(MACROBLOCK *const x, int ref_type,
 
 // Memset the mbmis at the current superblock to 0
 void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
-                    BLOCK_SIZE sb_size, int mi_row, int mi_col) {
+                    BLOCK_SIZE sb_size, int mi_row, int mi_col,
+                    int clear_cctx) {
   // size of sb in unit of mi (BLOCK_4X4)
   const int sb_size_mi = mi_size_wide[sb_size];
   const int mi_alloc_size_1d = mi_size_wide[mi_params->mi_alloc_bsize];
@@ -1216,8 +1217,10 @@ void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
            sb_size_mi * sizeof(*mi_params->tx_type_map));
     memset(&mi_params->submi_grid_base[mi_grid_idx], 0,
            sb_size_mi * sizeof(*mi_params->submi_grid_base));
-    memset(&mi_params->cctx_type_map[mi_grid_idx], 0,
-           sb_size_mi * sizeof(*mi_params->cctx_type_map));
+    if (clear_cctx) {
+      memset(&mi_params->cctx_type_map[mi_grid_idx], 0,
+             sb_size_mi * sizeof(*mi_params->cctx_type_map));
+    }
   }
   // Clear the allocation grid separately, striding by its own pitch.
   const int alloc_base_idx = get_alloc_mi_idx(mi_params, mi_row, mi_col);

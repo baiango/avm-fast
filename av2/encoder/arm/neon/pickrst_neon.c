@@ -24,6 +24,7 @@
 #define K2_MAX_FEAT 18
 #define K2_MAX_PAIRS (K2_MAX_FEAT * (K2_MAX_FEAT + 1) / 2)
 #define K2_MAX_CLASSES 16
+#define K2_MAX_CLASS_CELLS (RESTORATION_WIDTH_MAX / MI_SIZE_LOG2 + 2)
 
 typedef struct {
   int npos;
@@ -381,18 +382,34 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   int64_t real_sse = 0;
   int64_t fringe_sse = 0;
 
+  uint8_t cls_row[K2_MAX_CLASS_CELLS];
+  const int h_start = limits->h_start;
+  const int h_end = limits->h_end;
+  const int cell_base = h_start >> MI_SIZE_LOG2;
+  const int num_cells =
+      h_end > h_start ? ((h_end - 1) >> MI_SIZE_LOG2) - cell_base + 1 : 0;
+  int decoded_cell_row = -1;
+  if (num_classes == 1 && num_cells > 0) memset(cls_row, 0, num_cells);
+
   for (int i = limits->v_start; i < limits->v_end; ++i) {
     const uint16_t *dgd_row = dgd_hbd + (int64_t)i * dgd_stride;
     const uint16_t *src_row = src_hbd + (int64_t)i * src_stride;
     const uint16_t *luma_row = luma_hbd + (int64_t)i * rui->luma_stride;
-    const uint8_t *class_row = rui->wiener_class_id +
-                               (i >> MI_SIZE_LOG2) * rui->wiener_class_id_stride;
+    if (num_classes > 1) {
+      const int cell_row_idx = i >> MI_SIZE_LOG2;
+      if (cell_row_idx != decoded_cell_row) {
+        decoded_cell_row = cell_row_idx;
+        const uint8_t *class_row =
+            rui->wiener_class_id +
+            (int64_t)cell_row_idx * rui->wiener_class_id_stride;
+        for (int cell = 0; cell < num_cells; ++cell)
+          cls_row[cell] = pc_wiener_sub_classify[class_row[cell_base + cell]];
+      }
+    }
     int64x2_t sse_v = vdupq_n_s64(0);
-    int j = limits->h_start;
-    while (j < limits->h_end && (((j & 3) != 0) || j + 4 > limits->h_end)) {
-      int c_id = 0;
-      if (num_classes > 1)
-        c_id = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
+    int j = h_start;
+    while (j < h_end && (((j & 3) != 0) || j + 4 > h_end)) {
+      const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
       int16_t y;
       k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
@@ -401,12 +418,10 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       ++num_pixels_in_class[c_id];
       ++j;
     }
-    while (j + 8 <= limits->h_end) {
-      int c0 = 0, c1 = 0;
-      if (num_classes > 1) {
-        c0 = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
-        c1 = pc_wiener_sub_classify[class_row[(j + 4) >> MI_SIZE_LOG2]];
-      }
+    while (j + 8 <= h_end) {
+      const int cell = (j >> MI_SIZE_LOG2) - cell_base;
+      const int c0 = cls_row[cell];
+      const int c1 = cls_row[cell + 1];
       int16x8_t tv8[K2_MAX_POS];
       k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
 
@@ -437,10 +452,8 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       num_pixels_in_class[c1] += 4;
       j += 8;
     }
-    while (j + 4 <= limits->h_end) {
-      int c_id = 0;
-      if (num_classes > 1)
-        c_id = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
+    while (j + 4 <= h_end) {
+      const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
       k2_gather4(taps, dgd_row + j, luma_row + j, num_feat, tv);
 
       const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row + j));
@@ -454,10 +467,8 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       num_pixels_in_class[c_id] += 4;
       j += 4;
     }
-    while (j < limits->h_end) {
-      int c_id = 0;
-      if (num_classes > 1)
-        c_id = pc_wiener_sub_classify[class_row[j >> MI_SIZE_LOG2]];
+    while (j < h_end) {
+      const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
       int16_t y;
       k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);

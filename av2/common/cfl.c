@@ -603,6 +603,36 @@ void cfl_derive_block_implicit_scaling_factor(uint16_t *l, const uint16_t *c,
                                           shift);
 }
 
+void cfl_derive_block_implicit_scaling_factor_2(
+    const uint16_t *l, const uint16_t *c_u, const uint16_t *c_v,
+    const int width, const int height, const int stride,
+    const int chroma_stride, int *alpha_u, int *alpha_v) {
+  int count = 0;
+  int sum_x = 0, sum_xx = 0;
+  int sum_y_u = 0, sum_xy_u = 0;
+  int sum_y_v = 0, sum_xy_v = 0;
+  for (int j = 0; j < height; ++j) {
+    for (int i = 0; i < width; ++i) {
+      const int lv = l[i + j * stride] >> 3;
+      const int cu = c_u[i + j * chroma_stride];
+      const int cv = c_v[i + j * chroma_stride];
+      sum_x += lv;
+      sum_xx += lv * lv;
+      sum_y_u += cu;
+      sum_xy_u += lv * cu;
+      sum_y_v += cv;
+      sum_xy_v += lv * cv;
+    }
+    count += width;
+  }
+
+  const int shift = 3 + CFL_ADD_BITS_ALPHA;
+  *alpha_u = derive_linear_parameters_alpha(sum_x, sum_y_u, sum_xx, sum_xy_u,
+                                           count, shift);
+  *alpha_v = derive_linear_parameters_alpha(sum_x, sum_y_v, sum_xx, sum_xy_v,
+                                           count, shift);
+}
+
 void av2_cfl_predict_block(bool seq_enable_cfl_intra, bool seq_enable_mhccp,
                            MACROBLOCKD *const xd, uint16_t *dst, int dst_stride,
                            TX_SIZE tx_size, int plane, bool have_top,

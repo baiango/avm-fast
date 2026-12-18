@@ -236,6 +236,11 @@ void cfl_derive_block_implicit_scaling_factor(uint16_t *l, const uint16_t *c,
                                               const int stride,
                                               const int chroma_stride,
                                               int *alpha);
+// Derive implicit scaling factors for both chroma components in one pass.
+void cfl_derive_block_implicit_scaling_factor_2(
+    const uint16_t *l, const uint16_t *c_u, const uint16_t *c_v,
+    const int width, const int height, const int stride,
+    const int chroma_stride, int *alpha_u, int *alpha_v);
 // 121 subsample filter
 void cfl_luma_subsampling_420_hbd_121_c(const uint16_t *input, int input_stride,
                                         uint16_t *output_q3, int width,

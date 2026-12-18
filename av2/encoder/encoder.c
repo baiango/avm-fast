@@ -2365,12 +2365,10 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
                                          blk_h);
         }
         int alpha[2];
-        for (int comp = 0; comp < 2; comp++) {
-          cfl_derive_block_implicit_scaling_factor(
-              recon_buf_q3, this_src_chroma[comp], blk_w >> subsampling_x,
-              blk_h >> subsampling_y, CFL_BUF_LINE, chroma_stride,
-              &alpha[comp]);
-        }
+        cfl_derive_block_implicit_scaling_factor_2(
+            recon_buf_q3, this_src_chroma[0], this_src_chroma[1],
+            blk_w >> subsampling_x, blk_h >> subsampling_y, CFL_BUF_LINE,
+            chroma_stride, &alpha[0], &alpha[1]);
         subtract_average_c(
             recon_buf_q3, ac_buf_q3, blk_w >> subsampling_x,
             blk_h >> subsampling_y, 4,

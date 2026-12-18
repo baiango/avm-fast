@@ -31,6 +31,8 @@ typedef struct {
   uint32_t *bucket_count;
   uint32_t *occupied;
   uint32_t num_occupied;
+  uint32_t occupied_begin[1 << kBlockSizeBits];
+  uint32_t occupied_num[1 << kBlockSizeBits];
   int crc_pos_ready;
   uint32_t crc_pos[2][16][256];
   uint32_t crc_z4[2][3][256];
@@ -158,8 +160,21 @@ void av2_hash_table_clear_all(hash_table *p_hash_table) {
     avm_free(impl->size_records[i]);
     impl->size_records[i] = NULL;
   }
-  for (uint32_t i = 0; i < impl->num_occupied; i++) {
-    impl->bucket_count[impl->occupied[i]] = 0;
+  const uint32_t keys_per_size = 1u << kSrcBits;
+  for (int s = 0; s < (1 << kBlockSizeBits); s++) {
+    const uint32_t n = impl->occupied_num[s];
+    if (n == 0) continue;
+    if (n > keys_per_size / 2) {
+      memset(impl->bucket_count + ((uint32_t)s << kSrcBits), 0,
+             (size_t)keys_per_size * sizeof(impl->bucket_count[0]));
+    } else {
+      const uint32_t begin = impl->occupied_begin[s];
+      for (uint32_t i = 0; i < n; i++) {
+        impl->bucket_count[impl->occupied[begin + i]] = 0;
+      }
+    }
+    impl->occupied_num[s] = 0;
+    impl->occupied_begin[s] = 0;
   }
   impl->num_occupied = 0;
 }
@@ -411,6 +426,7 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
     }
   }
 
+  const uint32_t occupied_begin = impl->num_occupied;
   uint32_t call_total = 0;
   for (int i = 0; i < num_keys; i++) {
     const uint32_t c = counts[i];
@@ -422,6 +438,8 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
       call_total += c;
     }
   }
+  impl->occupied_begin[size_index] = occupied_begin;
+  impl->occupied_num[size_index] = impl->num_occupied - occupied_begin;
   avm_free(impl->size_records[size_index]);
   impl->size_records[size_index] = NULL;
   if (call_total == 0) return;

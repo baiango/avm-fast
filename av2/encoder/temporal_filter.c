@@ -994,11 +994,14 @@ void tf_apply_temporal_filter_self(const MACROBLOCKD *mbd,
   }
 }
 
-// Applies the center frame's contribution directly from source strides when
-// the frame is unscaled and its motion is zero. At zero MV and unit scale the
-// predictor is an exact copy of the source samples, including border padding,
-// so the prediction buffer and its copy can be bypassed.
-static void tf_apply_temporal_filter_self_direct(
+// Initializes the center frame's contribution directly from source strides
+// when the frame is unscaled and its motion is zero. At zero MV and unit scale
+// the predictor is an exact copy of the source samples, including border
+// padding, so the prediction buffer and its copy can be bypassed.
+// The accumulator cannot overflow: at most MAX_LAG_BUFFERS frames at the
+// maximum weight contribute 35 * 1000 * 65535 < 2^32, and its count is at
+// most 35 * 1000 < 2^16.
+static void tf_init_temporal_filter_self_direct(
     const YV12_BUFFER_CONFIG *frame_to_filter, const MACROBLOCKD *mbd,
     const BLOCK_SIZE block_size, const int mb_row, const int mb_col,
     const int num_planes, uint32_t *accum, uint16_t *count) {
@@ -1019,8 +1022,8 @@ static void tf_apply_temporal_filter_self_direct(
     int idx = plane_offset;
     for (int i = 0; i < h; ++i) {
       for (int j = 0; j < w; ++j) {
-        accum[idx] += TF_WEIGHT_SCALE * src[j];
-        count[idx] += TF_WEIGHT_SCALE;
+        accum[idx] = TF_WEIGHT_SCALE * src[j];
+        count[idx] = TF_WEIGHT_SCALE;
         ++idx;
       }
       src += frame_stride;
@@ -1530,6 +1533,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
                                   const double *noise_levels) {
   // Basic information.
   const YV12_BUFFER_CONFIG *const frame_to_filter = frames[filter_frame_idx];
+  const int unscaled = !av2_is_scaled(scale);
   const int frame_height = frame_to_filter->y_crop_height;
   const int frame_width = frame_to_filter->y_crop_width;
   const int mb_height = block_size_high[block_size];
@@ -1608,8 +1612,14 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
                             (mb_col << mi_w), (mb_width >> MI_SIZE_LOG2),
                             cpi->oxcf.border_in_pixels);
-      memset(accum, 0, num_planes * mb_pels * sizeof(accum[0]));
-      memset(count, 0, num_planes * mb_pels * sizeof(count[0]));
+      if (unscaled) {
+        tf_init_temporal_filter_self_direct(
+            frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+            accum, count);
+      } else {
+        memset(accum, 0, num_planes * mb_pels * sizeof(accum[0]));
+        memset(count, 0, num_planes * mb_pels * sizeof(count[0]));
+      }
       MV ref_mv = kZeroMv;  // Reference motion vector passed down along frames.
       // Perform temporal filtering frame by frame.
       for (int frame = 0; frame < num_frames; frame++) {
@@ -1645,15 +1655,12 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
           prev_frame_block_mv[frame] = ref_mv;
           prev_frame_block_mv_valid[frame] = 1;
         }
+        // For an unscaled center frame the accumulators were initialized
+        // directly from the source above; only the sign flip is still needed.
+        if (frame == filter_frame_idx && unscaled) continue;
         // With an unscaled frame and zero motion (the self contribution), the
         // source samples can be accumulated directly without building a
         // predictor copy.
-        if (frame == filter_frame_idx && !av2_is_scaled(scale)) {
-          tf_apply_temporal_filter_self_direct(frame_to_filter, mbd,
-                                               block_size, mb_row, mb_col,
-                                               num_planes, accum, count);
-          continue;
-        }
         tf_build_predictor(frames[frame], mbd, block_size, mb_row, mb_col,
                            num_planes, scale, subblock_mvs, pred);
 

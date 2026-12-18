@@ -1117,16 +1117,6 @@ void av2_build_intra_predictors_high(
   const int is_multi_line_mrls_allowed_blk_sz = (tx_size == TX_4X4) ? 0 : 1;
   const int need_2nd_line =
       mbmi->multi_line_mrl && mrl_index && is_multi_line_mrls_allowed_blk_sz;
-  // The left_data, above_data buffers must be zeroed to fix some intermittent
-  // valgrind errors. Uninitialized reads in intra pred modules (e.g. width =
-  // 4 path in av2_highbd_dr_prediction_z2_avx2()) from left_data, above_data
-  // are seen to be the potential reason for this issue.
-  avm_memset16(left_data_1st, base + 1, NUM_INTRA_NEIGHBOUR_PIXELS);
-  avm_memset16(above_data_1st, base - 1, NUM_INTRA_NEIGHBOUR_PIXELS);
-  if (need_2nd_line) {
-    avm_memset16(left_data_2nd, base + 1, NUM_INTRA_NEIGHBOUR_PIXELS);
-    avm_memset16(above_data_2nd, base - 1, NUM_INTRA_NEIGHBOUR_PIXELS);
-  }
 
   // The default values if ref pixels are not available:
   // base   base-1 base-1 .. base-1 base-1 base-1 base-1 base-1 base-1
@@ -1173,26 +1163,79 @@ void av2_build_intra_predictors_high(
     return;
   }
 
-  // NEED_LEFT
+  // The reference buffers are only filled over the spans the predictor reads.
+  // Initialize the corner prefix and the backend overread suffix with the
+  // original default values; filled spans below overwrite these defaults where
+  // a reference is available, and unreferenced spans keep the exact values
+  // the previous full-buffer fill supplied.
+  const int prefix_px = mrl_index + 2;
+  const int overread_px = 9;
+  avm_memset16(above_row_1st - prefix_px, base - 1, prefix_px);
+  avm_memset16(left_col_1st - prefix_px, base + 1, prefix_px);
+  if (need_2nd_line) {
+    avm_memset16(above_row_2nd - prefix_px, base - 1, prefix_px);
+    avm_memset16(left_col_2nd - prefix_px, base + 1, prefix_px);
+  }
+
+  int need_bottom_init = extend_modes[mode] & NEED_BOTTOMLEFT;
+  if (use_intra_dip) need_bottom_init = 1;
+  if (is_dr_mode)
+    need_bottom_init =
+        apply_ibp ? (p_angle < 90) || (p_angle > 180) : p_angle > 180;
+  int num_left_pixels_needed = 0;
   if (need_left) {
-    int need_bottom = extend_modes[mode] & NEED_BOTTOMLEFT;
-    if (use_intra_dip) need_bottom = 1;
-    if (is_dr_mode)
-      need_bottom =
-          apply_ibp ? (p_angle < 90) || (p_angle > 180) : p_angle > 180;
-    int num_left_pixels_needed =
-        txhpx + (need_bottom ? txwpx : 3) + (mrl_index << 1);
+    num_left_pixels_needed =
+        txhpx + (need_bottom_init ? txwpx : 3) + (mrl_index << 1);
     if (use_intra_dip) {
       // DIP mode requires left edge + 1/4 tx height for overhang feature.
       num_left_pixels_needed = txhpx + (txhpx >> 2);
     }
+    if (n_left_px == 0 && n_top_px == 0) {
+      avm_memset16(left_col_1st, base + 1, num_left_pixels_needed);
+      if (need_2nd_line)
+        avm_memset16(left_col_2nd, base + 1, num_left_pixels_needed);
+    }
+    avm_memset16(&left_col_1st[num_left_pixels_needed], base + 1,
+                 overread_px);
+    if (need_2nd_line)
+      avm_memset16(&left_col_2nd[num_left_pixels_needed], base + 1,
+                   overread_px);
+  }
+
+  int need_right_init = extend_modes[mode] & NEED_ABOVERIGHT;
+  if (use_intra_dip) need_right_init = 1;
+  if (is_dr_mode)
+    need_right_init =
+        apply_ibp ? (p_angle < 90) || (p_angle > 180) : p_angle < 90;
+  int num_top_pixels_needed = 0;
+  if (need_above) {
+    num_top_pixels_needed =
+        txwpx + (need_right_init ? txhpx : 0) + (mrl_index << 1);
+    if (use_intra_dip) {
+      // DIP mode requires above line + 1/4 tx width for overhang feature.
+      num_top_pixels_needed = txwpx + (txwpx >> 2);
+    }
+    if (n_top_px == 0 && n_left_px == 0) {
+      avm_memset16(above_row_1st, base - 1, num_top_pixels_needed);
+      if (need_2nd_line)
+        avm_memset16(above_row_2nd, base - 1, num_top_pixels_needed);
+    }
+    avm_memset16(&above_row_1st[num_top_pixels_needed], base - 1,
+                 overread_px);
+    if (need_2nd_line)
+      avm_memset16(&above_row_2nd[num_top_pixels_needed], base - 1,
+                   overread_px);
+  }
+
+  // NEED_LEFT
+  if (need_left) {
     i = 0;
     if (n_left_px > 0) {
       for (; i < n_left_px; i++) {
         left_col_1st[i] = left_ref_1st[i * ref_stride];
         if (need_2nd_line) left_col_2nd[i] = left_ref_2nd[i * ref_stride];
       }
-      if (need_bottom && n_bottomleft_px > 0) {
+      if (need_bottom_init && n_bottomleft_px > 0) {
         assert(i == txhpx);
         for (; i < txhpx + n_bottomleft_px; i++) {
           left_col_1st[i] = left_ref_1st[i * ref_stride];
@@ -1215,23 +1258,13 @@ void av2_build_intra_predictors_high(
 
   // NEED_ABOVE
   if (need_above) {
-    int need_right = extend_modes[mode] & NEED_ABOVERIGHT;
-    if (use_intra_dip) need_right = 1;
-    if (is_dr_mode)
-      need_right = apply_ibp ? (p_angle < 90) || (p_angle > 180) : p_angle < 90;
-    int num_top_pixels_needed =
-        txwpx + (need_right ? txhpx : 0) + (mrl_index << 1);
-    if (use_intra_dip) {
-      // DIP mode requires above line + 1/4 tx width for overhang feature.
-      num_top_pixels_needed = txwpx + (txwpx >> 2);
-    }
     if (n_top_px > 0) {
       memcpy(above_row_1st, above_ref_1st, n_top_px * sizeof(above_ref_1st[0]));
       if (need_2nd_line)
         memcpy(above_row_2nd, above_ref_2nd,
                n_top_px * sizeof(above_ref_2nd[0]));
       i = n_top_px;
-      if (need_right && n_topright_px > 0) {
+      if (need_right_init && n_topright_px > 0) {
         assert(n_top_px == txwpx);
         memcpy(above_row_1st + txwpx, above_ref_1st + txwpx,
                n_topright_px * sizeof(above_ref_1st[0]));

@@ -412,8 +412,6 @@ void av2_flush_pending_mi_fill(void);
 void av2_drop_covered_pending_mi_fill(const CommonModeInfoParams *mi_params,
                                       int mi_row, int mi_col, int mi_width,
                                       int mi_height);
-void av2_journal_rd_thresh_rows(int (*factor_buf)[MB_MODE_COUNT],
-                                int min_size, int max_size);
 
 void av2_backup_sb_state(SB_FIRST_PASS_STATS *sb_fp_stats, const AV2_COMP *cpi,
                          ThreadData *td, const TileDataEnc *tile_data,

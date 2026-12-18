@@ -835,39 +835,6 @@ Error:
 #define LANCZOS_A_ENC_NONNORMATIVE_VER_C \
   5  // Non-normative ver Lanczos a Chroma
 
-static int chroma_plane_is_smooth(const YV12_BUFFER_CONFIG *src, int plane,
-                                  int bd) {
-  const int w = src->crop_widths[1];
-  const int h = src->crop_heights[1];
-  if (w < 8 || h < 8) return 0;
-  const uint16_t *buf = src->buffers[plane];
-  const int stride = src->strides[1];
-  const int edge_thresh = 1 << (bd - 5);
-  const int strong_thresh = 1 << (bd - 3);
-  int samples = 0;
-  int edges = 0;
-  int strong = 0;
-  for (int y = 0; y < h; y += 2) {
-    const uint16_t *row = buf + (size_t)y * stride;
-    const uint16_t *below = (y + 1 < h) ? row + stride : row;
-    for (int x = 0; x < w - 1; x += 2) {
-      const int v = row[x];
-      int d = (int)row[x + 1] - v;
-      if (d < 0) d = -d;
-      edges += d > edge_thresh;
-      strong += d > strong_thresh;
-      d = (int)below[x] - v;
-      if (d < 0) d = -d;
-      edges += d > edge_thresh;
-      strong += d > strong_thresh;
-      samples += 2;
-    }
-  }
-  // Low edge density and no concentration of strong chroma transitions:
-  // keep full Lanczos support around actual chroma edges.
-  return edges * 64 <= samples && strong * 512 <= samples;
-}
-
 // Resize the frame using Lanczos filter
 void av2_resize_lanczos_and_extend_frame(const YV12_BUFFER_CONFIG *src,
                                          YV12_BUFFER_CONFIG *dst, int bd,
@@ -876,14 +843,10 @@ void av2_resize_lanczos_and_extend_frame(const YV12_BUFFER_CONFIG *src,
                                          const int num) {
   for (int i = 0; i < AVMMIN(num_planes, MAX_MB_PLANE); ++i) {
     const int is_uv = i > 0;
-    int lanczos_a_hor = is_uv ? LANCZOS_A_ENC_NONNORMATIVE_HOR_C
-                              : LANCZOS_A_ENC_NONNORMATIVE_HOR_Y;
-    int lanczos_a_ver = is_uv ? LANCZOS_A_ENC_NONNORMATIVE_VER_C
-                              : LANCZOS_A_ENC_NONNORMATIVE_VER_Y;
-    if (is_uv && chroma_plane_is_smooth(src, i, bd)) {
-      if (lanczos_a_hor > 1) --lanczos_a_hor;
-      if (lanczos_a_ver > 1) --lanczos_a_ver;
-    }
+    const int lanczos_a_hor = is_uv ? LANCZOS_A_ENC_NONNORMATIVE_HOR_C
+                                    : LANCZOS_A_ENC_NONNORMATIVE_HOR_Y;
+    const int lanczos_a_ver = is_uv ? LANCZOS_A_ENC_NONNORMATIVE_VER_C
+                                    : LANCZOS_A_ENC_NONNORMATIVE_VER_Y;
     av2_resample_plane_2d_lanczos(
         src->buffers[i], src->crop_heights[is_uv], src->crop_widths[is_uv],
         src->strides[is_uv], dst->buffers[i], dst->crop_heights[is_uv],

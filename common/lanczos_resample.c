@@ -414,14 +414,12 @@ static inline int16_t round_clip_s16(int64_t sum, int downshift,
   }
 }
 
-#if !defined(__aarch64__) && !defined(__ARM_NEON)
 static inline int64_t lanczos_dot_s16_scalar(const int16_t *x,
                                              const int16_t *f, int len) {
   int64_t sum = 0;
   for (int j = 0; j < len; ++j) sum += (int)f[j] * (int)x[j];
   return sum;
 }
-#endif
 
 static inline int64_t lanczos_dot_s16(const int16_t *x, const int16_t *f,
                                       int len) {
@@ -626,7 +624,6 @@ void resample_1d(const int16_t *x, int inlen, RationalResampleFilter *rf,
 static inline int32x4_t round_shift_signed_s32(int32x4_t v, int n,
                                                int32x4_t half,
                                                int32x4_t negshift) {
-  (void)n;
   const uint32x4_t neg = vcltzq_s32(v);
   const int32x4_t absv = vabsq_s32(v);
   const int32x4_t r = vshlq_s32(vaddq_s32(absv, half), negshift);

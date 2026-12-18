@@ -31,6 +31,28 @@ typedef struct {
   ENTROPY_CONTEXT l[MAX_MIB_SIZE * MAX_MB_PLANE];
   PARTITION_CONTEXT sa[MAX_MIB_SIZE * MAX_MB_PLANE];
   PARTITION_CONTEXT sl[MAX_MIB_SIZE * MAX_MB_PLANE];
+  // Restoration descriptor filled by av2_save_context() and reused by sibling
+  // av2_restore_context() calls for the same block layout.
+  const void *restore_xd;
+  void *restore_a_dst[MAX_MB_PLANE];
+  void *restore_l_dst[MAX_MB_PLANE];
+  void *restore_sa_dst[MAX_MB_PLANE];
+  void *restore_sl_dst[MAX_MB_PLANE];
+  int restore_a_off[MAX_MB_PLANE];
+  int restore_l_off[MAX_MB_PLANE];
+  int restore_sa_off[MAX_MB_PLANE];
+  int restore_sl_off[MAX_MB_PLANE];
+  int restore_a_len[MAX_MB_PLANE];
+  int restore_l_len[MAX_MB_PLANE];
+  int restore_sa_len[MAX_MB_PLANE];
+  int restore_sl_len[MAX_MB_PLANE];
+  int restore_mi_row;
+  int restore_mi_col;
+  int restore_bsize;
+  int restore_tree_type;
+  int restore_num_planes;
+  int restore_start_plane;
+  int restore_valid;
 } RD_SEARCH_MACROBLOCK_CONTEXT;
 
 // This struct is used to store the statistics used by sb-level multi-pass

@@ -768,13 +768,34 @@ void av2_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
   (void)cm;
   MACROBLOCKD *xd = &x->e_mbd;
   int p;
+  const int start_plane = (xd->tree_type == CHROMA_PART);
+  if (ctx->restore_valid && ctx->restore_xd == (const void *)xd &&
+      ctx->restore_mi_row == mi_row && ctx->restore_mi_col == mi_col &&
+      ctx->restore_bsize == (int)bsize &&
+      ctx->restore_tree_type == (int)xd->tree_type &&
+      ctx->restore_num_planes == num_planes &&
+      ctx->restore_start_plane == start_plane) {
+    for (p = start_plane; p < num_planes; p++) {
+      copy_context_bytes(ctx->restore_a_dst[p], ctx->a + ctx->restore_a_off[p],
+                         ctx->restore_a_len[p]);
+      copy_context_bytes(ctx->restore_l_dst[p], ctx->l + ctx->restore_l_off[p],
+                         ctx->restore_l_len[p]);
+      copy_context_bytes(ctx->restore_sa_dst[p],
+                         ctx->sa + ctx->restore_sa_off[p],
+                         ctx->restore_sa_len[p]);
+      copy_context_bytes(ctx->restore_sl_dst[p],
+                         ctx->sl + ctx->restore_sl_off[p],
+                         ctx->restore_sl_len[p]);
+    }
+    av2_mark_block_as_not_coded(xd, mi_row, mi_col, bsize, cm->sb_size);
+    return;
+  }
   const int num_4x4_blocks_wide = mi_size_wide[bsize];
   const int num_4x4_blocks_high = mi_size_high[bsize];
   int mi_width = mi_size_wide[bsize];
   int mi_height = mi_size_high[bsize];
   int a_offset = 0;
   int l_offset = 0;
-  const int start_plane = (xd->tree_type == CHROMA_PART);
   for (p = 0; p < start_plane; ++p) {
     a_offset +=
         (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_wide) >>
@@ -790,18 +811,21 @@ void av2_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
                       xd->plane[p].subsampling_x;
     const int l_len = (sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_high) >>
                       xd->plane[p].subsampling_y;
-    memcpy(
+    copy_context_bytes(
         xd->above_entropy_context[p] + (tx_col >> xd->plane[p].subsampling_x),
         ctx->a + a_offset, a_len);
     a_offset += a_len;
-    memcpy(xd->left_entropy_context[p] + (tx_row >> xd->plane[p].subsampling_y),
-           ctx->l + l_offset, l_len);
+    copy_context_bytes(
+        xd->left_entropy_context[p] + (tx_row >> xd->plane[p].subsampling_y),
+        ctx->l + l_offset, l_len);
     l_offset += l_len;
-    memcpy(xd->above_partition_context[p] + mi_col, ctx->sa + mi_width * p,
-           sizeof(*xd->above_partition_context[p]) * mi_width);
-    memcpy(xd->left_partition_context[p] + (mi_row & MAX_MIB_MASK),
-           ctx->sl + mi_height * p,
-           sizeof(xd->left_partition_context[p][0]) * mi_height);
+    copy_context_bytes(xd->above_partition_context[p] + mi_col,
+                       ctx->sa + mi_width * p,
+                       (int)(sizeof(*xd->above_partition_context[p]) * mi_width));
+    copy_context_bytes(xd->left_partition_context[p] + (mi_row & MAX_MIB_MASK),
+                       ctx->sl + mi_height * p,
+                       (int)(sizeof(xd->left_partition_context[p][0]) *
+                             mi_height));
   }
   av2_mark_block_as_not_coded(xd, mi_row, mi_col, bsize, cm->sb_size);
 }
@@ -829,28 +853,48 @@ void av2_save_context(const MACROBLOCK *x, RD_SEARCH_MACROBLOCK_CONTEXT *ctx,
   for (p = start_plane; p < num_planes; ++p) {
     int tx_col = mi_col;
     int tx_row = mi_row & MAX_MIB_MASK;
-    const int a_len =
-        (sizeof(ENTROPY_CONTEXT) * mi_width) >> xd->plane[p].subsampling_x;
-    const int l_len =
-        (sizeof(ENTROPY_CONTEXT) * mi_height) >> xd->plane[p].subsampling_y;
-    copy_context_bytes(ctx->a + a_offset,
-                       xd->above_entropy_context[p] +
-                           (tx_col >> xd->plane[p].subsampling_x),
-                       a_len);
+    const int ss_x = xd->plane[p].subsampling_x;
+    const int ss_y = xd->plane[p].subsampling_y;
+    const int a_len = (sizeof(ENTROPY_CONTEXT) * mi_width) >> ss_x;
+    const int l_len = (sizeof(ENTROPY_CONTEXT) * mi_height) >> ss_y;
+    ENTROPY_CONTEXT *const a_dst =
+        (ENTROPY_CONTEXT *)(xd->above_entropy_context[p] + (tx_col >> ss_x));
+    ENTROPY_CONTEXT *const l_dst =
+        (ENTROPY_CONTEXT *)(xd->left_entropy_context[p] + (tx_row >> ss_y));
+    PARTITION_CONTEXT *const sa_dst =
+        (PARTITION_CONTEXT *)(xd->above_partition_context[p] + mi_col);
+    PARTITION_CONTEXT *const sl_dst =
+        (PARTITION_CONTEXT *)(xd->left_partition_context[p] +
+                              (mi_row & MAX_MIB_MASK));
+    const int sa_len = (int)(sizeof(*sa_dst) * mi_width);
+    const int sl_len = (int)(sizeof(*sl_dst) * mi_height);
+    ctx->restore_a_dst[p] = a_dst;
+    ctx->restore_l_dst[p] = l_dst;
+    ctx->restore_sa_dst[p] = sa_dst;
+    ctx->restore_sl_dst[p] = sl_dst;
+    ctx->restore_a_off[p] = a_offset;
+    ctx->restore_l_off[p] = l_offset;
+    ctx->restore_sa_off[p] = mi_width * p;
+    ctx->restore_sl_off[p] = mi_height * p;
+    ctx->restore_a_len[p] = a_len;
+    ctx->restore_l_len[p] = l_len;
+    ctx->restore_sa_len[p] = sa_len;
+    ctx->restore_sl_len[p] = sl_len;
+    copy_context_bytes(ctx->a + a_offset, a_dst, a_len);
     a_offset += a_len;
-    copy_context_bytes(ctx->l + l_offset,
-                       xd->left_entropy_context[p] +
-                           (tx_row >> xd->plane[p].subsampling_y),
-                       l_len);
+    copy_context_bytes(ctx->l + l_offset, l_dst, l_len);
     l_offset += l_len;
-    copy_context_bytes(ctx->sa + mi_width * p,
-                       xd->above_partition_context[p] + mi_col,
-                       (int)(sizeof(*xd->above_partition_context[p]) * mi_width));
-    copy_context_bytes(ctx->sl + mi_height * p,
-                       xd->left_partition_context[p] + (mi_row & MAX_MIB_MASK),
-                       (int)(sizeof(xd->left_partition_context[p][0]) *
-                             mi_height));
+    copy_context_bytes(ctx->sa + mi_width * p, sa_dst, sa_len);
+    copy_context_bytes(ctx->sl + mi_height * p, sl_dst, sl_len);
   }
+  ctx->restore_xd = xd;
+  ctx->restore_mi_row = mi_row;
+  ctx->restore_mi_col = mi_col;
+  ctx->restore_bsize = (int)bsize;
+  ctx->restore_tree_type = (int)xd->tree_type;
+  ctx->restore_num_planes = num_planes;
+  ctx->restore_start_plane = start_plane;
+  ctx->restore_valid = 1;
 }
 
 static void set_partial_sb_partition(const AV2_COMMON *const cm,

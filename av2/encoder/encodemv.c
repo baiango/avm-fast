@@ -430,13 +430,6 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
 
   int start_lsb = (MV_PRECISION_ONE_EIGHTH_PEL - precision);
 
-  for (int i = 0; i < NUM_CTX_COL_MV_INDEX; i++) {
-    av2_cost_tokens_from_cdf(is_ibc
-                                 ? dv_costs->dv_col_mv_index_cost[precision][i]
-                                 : mv_costs->col_mv_index_cost[precision][i],
-                             ctx->col_mv_index_cdf[i], 2, NULL);
-  }
-
   if (is_ibc) {
     for (int i = 0; i < 2; i++) {
       dv_costs->dv_sign_cost[precision][i][0] = av2_cost_literal(1);
@@ -461,6 +454,15 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
       is_ibc ? &dv_costs->shell_cost_valid[precision]
              : &mv_costs->shell_cost_valid[precision];
   if (*shell_cost_valid && !memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
+
+  // The cached table already owns the column-index prices for this precision;
+  // only convert them when a miss actually rebuilds the table.
+  for (int i = 0; i < NUM_CTX_COL_MV_INDEX; i++) {
+    av2_cost_tokens_from_cdf(is_ibc
+                                 ? dv_costs->dv_col_mv_index_cost[precision][i]
+                                 : mv_costs->col_mv_index_cost[precision][i],
+                             ctx->col_mv_index_cdf[i], 2, NULL);
+  }
 
   // Local CDF conversions are only needed when the cached table is invalid.
   int joint_shell_set_cost[2];

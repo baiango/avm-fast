@@ -21,6 +21,14 @@ set(AVM_HIDE_ENCODER_SYMBOLS
     CACHE BOOL
           "Mark non-exported encoder objects hidden (-fvisibility=hidden).")
 
+# Compile mcomp.c and motion_search_facade.c as one translation unit
+# (measurement knob; off by default).
+set(AVM_UNITY_MOTION_SEARCH
+    OFF
+    CACHE BOOL
+          "Compile mcomp and motion_search_facade as one unity translation unit."
+)
+
 list(
   APPEND
   AVM_AV2_COMMON_SOURCES
@@ -523,6 +531,17 @@ function(setup_av2_targets)
   endif()
 
   if(CONFIG_AV2_ENCODER)
+    if(AVM_UNITY_MOTION_SEARCH)
+      list(REMOVE_ITEM AVM_AV2_ENCODER_SOURCES
+           "${AVM_ROOT}/av2/encoder/mcomp.c"
+           "${AVM_ROOT}/av2/encoder/motion_search_facade.c")
+      set(avm_motion_search_unity
+          "${AVM_GEN_SRC_DIR}/av2_motion_search_unity.c")
+      file(WRITE "${avm_motion_search_unity}"
+           "#include \"av2/encoder/mcomp.c\"\n#include \"av2/encoder/motion_search_facade.c\"\n"
+      )
+      list(APPEND AVM_AV2_ENCODER_SOURCES "${avm_motion_search_unity}")
+    endif()
     add_library(avm_av2_encoder OBJECT ${AVM_AV2_ENCODER_SOURCES})
     set(AVM_LIB_TARGETS ${AVM_LIB_TARGETS} avm_av2_encoder)
     target_sources(avm PRIVATE $<TARGET_OBJECTS:avm_av2_encoder>)

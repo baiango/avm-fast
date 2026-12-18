@@ -670,35 +670,16 @@ static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
   if (!is_equal_mv(&best_mv, last_mv)) ++stats->new_mv_count;
   *last_mv = best_mv;
 
-  // Does the row vector point inwards or outwards?
-  if (mb_row < mb_rows / 2) {
-    if (mv.row > 0) {
-      --stats->sum_in_vectors;
-    } else if (mv.row < 0) {
-      ++stats->sum_in_vectors;
-    }
-  } else if (mb_row > mb_rows / 2) {
-    if (mv.row > 0) {
-      ++stats->sum_in_vectors;
-    } else if (mv.row < 0) {
-      --stats->sum_in_vectors;
-    }
-  }
-
-  // Does the col vector point inwards or outwards?
-  if (mb_col < mb_cols / 2) {
-    if (mv.col > 0) {
-      --stats->sum_in_vectors;
-    } else if (mv.col < 0) {
-      ++stats->sum_in_vectors;
-    }
-  } else if (mb_col > mb_cols / 2) {
-    if (mv.col > 0) {
-      ++stats->sum_in_vectors;
-    } else if (mv.col < 0) {
-      --stats->sum_in_vectors;
-    }
-  }
+  // Does each vector component point inwards or outwards? The middle row and
+  // column are excluded exactly as the half-frame branch did.
+  const int row_side =
+      (mb_row > mb_rows / 2) - (mb_row < mb_rows / 2);
+  const int col_side =
+      (mb_col > mb_cols / 2) - (mb_col < mb_cols / 2);
+  const int mv_row_sign = (mv.row > 0) - (mv.row < 0);
+  const int mv_col_sign = (mv.col > 0) - (mv.col < 0);
+  stats->sum_in_vectors +=
+      row_side * mv_row_sign + col_side * mv_col_sign;
 }
 
 #define LOW_MOTION_ERROR_THRESH 25

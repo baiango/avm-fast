@@ -505,9 +505,49 @@ void av2_set_offsets_without_segment_id(
 
   set_entropy_context(xd, mi_row, mi_col, num_planes, chroma_ref_info);
 
-  // Set up destination pointers.
-  av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, mi_row, mi_col, 0,
-                       num_planes, chroma_ref_info);
+  // Set up destination and source plane views. The source and destination
+  // descriptors share the same pixel coordinates within a frame, so form them
+  // together with the plane strides preloaded instead of calling the generic
+  // plane setup helpers twice.
+  {
+    const YV12_BUFFER_CONFIG *const dst_frame = &cm->cur_frame->buf;
+    const YV12_BUFFER_CONFIG *const src_frame = cpi->source;
+    const int planes = AVMMIN(num_planes, MAX_MB_PLANE);
+    for (int i = 0; i < planes; i++) {
+      const int is_uv = i > 0;
+      const int ss_x = xd->plane[i].subsampling_x;
+      const int ss_y = xd->plane[i].subsampling_y;
+      int row = mi_row;
+      int col = mi_col;
+      if (chroma_ref_info && (ss_x || ss_y)) {
+        row = chroma_ref_info->mi_row_chroma_base;
+        col = chroma_ref_info->mi_col_chroma_base;
+      }
+      const int px = (MI_SIZE * col) >> ss_x;
+      const int py = (MI_SIZE * row) >> ss_y;
+
+      const int dst_stride = dst_frame->strides[is_uv];
+      struct buf_2d *const pdst = &xd->plane[i].dst;
+      pdst->buf = dst_frame->buffers[i] + (int64_t)py * dst_stride + px;
+      pdst->buf0 = dst_frame->buffers[i];
+      pdst->width = dst_frame->widths[is_uv];
+      pdst->height = dst_frame->heights[is_uv];
+      pdst->crop_width = dst_frame->crop_widths[is_uv];
+      pdst->crop_height = dst_frame->crop_heights[is_uv];
+      pdst->stride = dst_stride;
+
+      const int src_stride = src_frame->strides[is_uv];
+      struct buf_2d *const psrc = &x->plane[i].src;
+      psrc->buf = src_frame->buffers[i] + (int64_t)py * src_stride + px;
+      psrc->buf0 = src_frame->buffers[i];
+      psrc->width = src_frame->crop_widths[is_uv];
+      psrc->height = src_frame->crop_heights[is_uv];
+      psrc->crop_width = src_frame->crop_widths[is_uv];
+      psrc->crop_height = src_frame->crop_heights[is_uv];
+      psrc->stride = src_stride;
+    }
+    x->e_mbd.cur_buf = src_frame;
+  }
 
   // Set up limit values for MV components.
   // Mv beyond the range do not produce new/different prediction block.
@@ -521,10 +561,6 @@ void av2_set_offsets_without_segment_id(
                  cm->mi_params.mi_rows, cm->mi_params.mi_cols, chroma_ref_info);
   xd->mi[0]->chroma_mi_row_start = mi_row;
   xd->mi[0]->chroma_mi_col_start = mi_col;
-
-  // Set up source buffers.
-  av2_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes,
-                       chroma_ref_info);
 
   xd->tile = *tile;
 }

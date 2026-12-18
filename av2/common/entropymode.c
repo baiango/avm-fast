@@ -1944,6 +1944,67 @@ static void avg_nmv(nmv_context *nmv_left, nmv_context *nmv_tr, int wt_left,
 // the left SB's CDFs and use the same for current SB's encoding to
 // improve the performance. This function facilitates the averaging
 // of CDF and used only when row-mt is enabled in encoder.
+static INLINE int model_cdf_close(const avm_cdf_prob *a,
+                                    const avm_cdf_prob *b, int n) {
+  for (int i = 0; i < n; ++i) {
+    const int d = (int)a[i] - (int)b[i];
+    if (d > 31 || d < -31) return 0;
+  }
+  return 1;
+}
+
+unsigned int av2_model_price_reuse_mask(const FRAME_CONTEXT *ctx_left,
+                                         const FRAME_CONTEXT *ctx_tr) {
+  unsigned int mask = 0;
+  if (model_cdf_close(ctx_left->palette_y_size_cdf,
+                      ctx_tr->palette_y_size_cdf, PALETTE_SIZES) &&
+      model_cdf_close(ctx_left->palette_uv_size_cdf,
+                      ctx_tr->palette_uv_size_cdf, PALETTE_SIZES) &&
+      model_cdf_close(ctx_left->palette_y_mode_cdf,
+                      ctx_tr->palette_y_mode_cdf, 2) &&
+      model_cdf_close(ctx_left->palette_uv_mode_cdf,
+                      ctx_tr->palette_uv_mode_cdf, 2) &&
+      model_cdf_close(ctx_left->identity_row_cdf_y[0],
+                      ctx_tr->identity_row_cdf_y[0], 3) &&
+      model_cdf_close(ctx_left->identity_row_cdf_uv[0],
+                      ctx_tr->identity_row_cdf_uv[0], 3))
+    mask |= 1u;
+  if (model_cdf_close(ctx_left->intrabc_cdf[0], ctx_tr->intrabc_cdf[0], 2) &&
+      model_cdf_close(ctx_left->intrabc_mode_cdf,
+                      ctx_tr->intrabc_mode_cdf, 2) &&
+      model_cdf_close(ctx_left->intrabc_bv_precision_cdf[0],
+                      ctx_tr->intrabc_bv_precision_cdf[0],
+                      NUM_ALLOWED_BV_PRECISIONS))
+    mask |= 2u;
+  if (model_cdf_close(ctx_left->inter_warp_mode_cdf[0],
+                      ctx_tr->inter_warp_mode_cdf[0], 2) &&
+      model_cdf_close(ctx_left->is_warpmv_or_warp_newmv_cdf,
+                      ctx_tr->is_warpmv_or_warp_newmv_cdf, 2) &&
+      model_cdf_close(ctx_left->warp_causal_cdf[0],
+                      ctx_tr->warp_causal_cdf[0], 2) &&
+      model_cdf_close(ctx_left->warpmv_with_mvd_flag_cdf,
+                      ctx_tr->warpmv_with_mvd_flag_cdf, 2) &&
+      model_cdf_close(ctx_left->warp_extend_cdf[0],
+                      ctx_tr->warp_extend_cdf[0], 2))
+    mask |= 4u;
+  if (model_cdf_close(ctx_left->morph_pred_cdf[0],
+                      ctx_tr->morph_pred_cdf[0], 2) &&
+      model_cdf_close(ctx_left->stx_cdf[0][0], ctx_tr->stx_cdf[0][0],
+                      STX_TYPES) &&
+      model_cdf_close(ctx_left->filter_dir_cdf[0], ctx_tr->filter_dir_cdf[0],
+                      MHCCP_MODE_NUM) &&
+      model_cdf_close(ctx_left->cfl_mhccp_cdf, ctx_tr->cfl_mhccp_cdf,
+                      CFL_MHCCP_SWITCH_NUM) &&
+      model_cdf_close(ctx_left->cctx_type_cdf, ctx_tr->cctx_type_cdf,
+                      CCTX_TYPES) &&
+      model_cdf_close(ctx_left->intra_dip_cdf[0], ctx_tr->intra_dip_cdf[0],
+                      2) &&
+      model_cdf_close(ctx_left->intra_dip_mode_n6_cdf,
+                      ctx_tr->intra_dip_mode_n6_cdf, 6))
+    mask |= 8u;
+  return mask;
+}
+
 void av2_avg_cdf_symbols(FRAME_CONTEXT *ctx_left, FRAME_CONTEXT *ctx_tr,
                          int wt_left, int wt_tr) {
   unsigned int shift = compute_log2(wt_left + wt_tr);

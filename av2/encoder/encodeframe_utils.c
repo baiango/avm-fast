@@ -1292,7 +1292,7 @@ void av2_restore_sb_state(const SB_FIRST_PASS_STATS *sb_fp_stats, AV2_COMP *cpi,
 // by speed features
 void av2_set_cost_upd_freq(AV2_COMP *cpi, ThreadData *td,
                            const TileInfo *const tile_info, const int mi_row,
-                           const int mi_col) {
+                           const int mi_col, unsigned int model_reuse_mask) {
   AV2_COMMON *const cm = &cpi->common;
   const int num_planes = av2_num_planes(cm);
   MACROBLOCK *const x = &td->mb;
@@ -1322,7 +1322,7 @@ void av2_set_cost_upd_freq(AV2_COMP *cpi, ThreadData *td,
       if (mi_col != tile_info->mi_col_start) break;
       AVM_FALLTHROUGH_INTENDED;
     case COST_UPD_SB:  // SB level
-      av2_fill_mode_rates(cm, &x->mode_costs, xd->tile_ctx);
+      av2_fill_mode_rates(cm, &x->mode_costs, xd->tile_ctx, model_reuse_mask);
       break;
     default: assert(0);
   }

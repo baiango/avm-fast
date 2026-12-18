@@ -1341,14 +1341,15 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
 
   // Local struct array for stored stats.
   CompTypeRdStats comp_stats[COMPOUND_TYPES];
-  init_comp_type_rd_stats(comp_stats);
   int match_index = 0;
+  int match_found = 0;
 
   const int reuse_compound_type_data = inter_sf->reuse_compound_type_data;
-  const int match_found =
-      reuse_compound_type_data
-          ? find_comp_rd_in_stats(cpi, x, mbmi, comp_stats, &match_index)
-          : 0;
+  if (reuse_compound_type_data) {
+    init_comp_type_rd_stats(comp_stats);
+    match_found =
+        find_comp_rd_in_stats(cpi, x, mbmi, comp_stats, &match_index);
+  }
 
   const bool is_refinemv_mode =
       this_mode >= NEAR_NEARMV_OPTFLOW ||
@@ -1375,6 +1376,53 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
   int comp_type_cost[COMPOUND_TYPES] = { 0 };
   calc_comp_type_cost(cpi, x, bsize, masked_compound_used, is_refinemv_mode,
                       comp_type_cost);
+
+  if (!reuse_compound_type_data && valid_type_count == 1 &&
+      valid_comp_types[0] == COMPOUND_AVERAGE) {
+    update_mbmi_for_compound_type(mbmi, COMPOUND_AVERAGE);
+    const int comp_type_rate = comp_type_cost[COMPOUND_AVERAGE];
+    const int64_t mode_rd =
+        RDCOST(x->rdmult, comp_type_rate + rd_stats->rate, 0);
+    *rd = INT64_MAX;
+    if (mode_rd < ref_best_rd) {
+      av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst,
+                                    bsize, AVM_PLANE_Y, AVM_PLANE_Y);
+      *is_luma_interp_done = 1;
+      RD_STATS est_rd_stats;
+      const int64_t tmp_rd_thresh = AVMMIN(*rd, rd_thresh) - mode_rd;
+      int64_t est_rd = INT64_MAX;
+      int eval_txfm = 1;
+      if (inter_sf->txfm_rd_gate_level) {
+        int64_t sse_y = compute_sse_plane(x, xd, PLANE_TYPE_Y, bsize);
+        int64_t skip_rd =
+            RDCOST(x->rdmult, comp_type_rate + *rate_mv, (sse_y << 4));
+        eval_txfm = check_txfm_eval(x, bsize, ref_skip_rd, skip_rd,
+                                    inter_sf->txfm_rd_gate_level, 1);
+      }
+      if (eval_txfm) {
+        est_rd =
+            estimate_yrd_for_sb(cpi, bsize, x, tmp_rd_thresh, &est_rd_stats);
+      }
+      if (est_rd != INT64_MAX) {
+        const int64_t best_rd_cur =
+            RDCOST(x->rdmult, comp_type_rate + *rate_mv + est_rd_stats.rate,
+                   est_rd_stats.dist);
+        int rate_sum, tmp_skip_txfm_sb;
+        int64_t dist_sum, tmp_skip_sse_sb;
+        model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
+            cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum, &tmp_skip_txfm_sb,
+            &tmp_skip_sse_sb, NULL, NULL, NULL);
+        if (best_rd_cur < *rd) {
+          *rd = best_rd_cur;
+          restore_dst_buf(xd, *orig_dst, 1);
+          return comp_type_rate;
+        }
+      }
+    }
+    restore_dst_buf(xd, *orig_dst, 1);
+    return 0;
+  }
+  if (!reuse_compound_type_data) init_comp_type_rd_stats(comp_stats);
 
   const int prune_idx = inter_sf->prune_comp_type_by_comp_avg;
   // Factors to control gating of masked compound type selection based on best

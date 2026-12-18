@@ -378,8 +378,8 @@ static void subblock_motion_search(
     int mb_col, BLOCK_SIZE subblock_size, int idx, int subblock_ofst_i,
     int subblock_ofst_j, FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
     SUBPEL_MOTION_SEARCH_PARAMS *ms_params, const MV *ref_mv,
-    FULLPEL_MV start_mv, int step_param, MV *subblock_mvs,
-    int *subblock_mses) {
+    FULLPEL_MV start_mv, int step_param, SUBPEL_FORCE_STOP forced_stop,
+    MV *subblock_mvs, int *subblock_mses) {
   MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
 
@@ -429,6 +429,7 @@ static void subblock_motion_search(
   av2_set_subpel_mv_search_range(&ms_params->mv_limits, &mb->mv_limits, ref_mv,
                                  pb_mv_precision);
   ms_params->cost_list = cond_cost_list_const(cpi, cost_list);
+  ms_params->forced_stop = forced_stop;
 
   MV subpel_start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
   error = cpi->mv_search_params.find_fractional_mv_step(
@@ -477,7 +478,8 @@ static void tf_motion_search(AV2_COMP *cpi,
                              const YV12_BUFFER_CONFIG *ref_frame,
                              const BLOCK_SIZE block_size, const int mb_row,
                              const int mb_col, MV *ref_mv, MV *subblock_mvs,
-                             int *subblock_mses) {
+                             int *subblock_mses,
+                             SUBPEL_FORCE_STOP child_forced_stop) {
   // Frame information
   const int min_frame_size = AVMMIN(cpi->common.width, cpi->common.height);
 
@@ -613,8 +615,8 @@ static void tf_motion_search(AV2_COMP *cpi,
           subblock_motion_search(cpi, frame_to_filter, ref_frame, block_size,
                                  mb_row, mb_col, midblock_size, midblock_idx, i,
                                  j, &full_ms_mid, &ms_mid, &baseline_mv,
-                                 start_mv, step_param, midblock_mvs,
-                                 midblock_mses);
+                                 start_mv, step_param, child_forced_stop,
+                                 midblock_mvs, midblock_mses);
 
           // On 4 sub-blocks in 1 mid-block.
           {
@@ -630,8 +632,8 @@ static void tf_motion_search(AV2_COMP *cpi,
                 subblock_motion_search(
                     cpi, frame_to_filter, ref_frame, block_size, mb_row, mb_col,
                     subblock_size, bidx, (i + bi), (j + bj), &full_ms_sub,
-                    &ms_sub, &baseline_mv, start_mv, step_param, subblock_mvs,
-                    subblock_mses);
+                    &ms_sub, &baseline_mv, start_mv, step_param,
+                    child_forced_stop, subblock_mvs, subblock_mses);
                 ++bidx;
               }
             }
@@ -1458,6 +1460,9 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   const int q_factor = get_q(cpi);
   // Factor to control the filering strength.
   const int filter_strength = cpi->oxcf.algo_cfg.arnr_strength;
+  // Distant references on high-noise sources only need quarter-pel subblock
+  // precision; keep eighth-pel for nearby and low-noise references.
+  const int high_noise_source = noise_levels[0] >= 2.0;
 
   // Save input state.
   MACROBLOCK *const mb = &cpi->td.mb;
@@ -1535,9 +1540,14 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
           ref_mv.row *= -1;
           ref_mv.col *= -1;
         } else {  // Other reference frames.
+          const int temporal_distance = abs(frame - filter_frame_idx);
+          const SUBPEL_FORCE_STOP child_forced_stop =
+              (high_noise_source && temporal_distance > 2)
+                  ? QUARTER_PEL
+                  : EIGHTH_PEL;
           tf_motion_search(cpi, frame_to_filter, frames[frame], block_size,
-                           mb_row, mb_col, &ref_mv, subblock_mvs,
-                           subblock_mses);
+                           mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
+                           child_forced_stop);
         }
         // With an unscaled frame and zero motion (the self contribution), the
         // source samples can be accumulated directly without building a

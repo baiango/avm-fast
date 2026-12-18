@@ -142,6 +142,8 @@ static INLINE int32x4_t sqrt2_scale_vec(int32x4_t v) {
     for (int k = 0; k < 16; k++) {                                     \
       LOAD_BFLY(k);                                                    \
     }                                                                  \
+    int32x4_t b_any = b[0];                                            \
+    for (int k = 1; k < 16; k++) b_any = vorrq_s32(b_any, b[k]);       \
     for (int k = 0; k < 8; k++) {                                      \
       c[k] = vaddq_s32(a[k], a[15 - k]);                               \
       d[k] = vsubq_s32(a[k], a[15 - k]);                               \
@@ -164,8 +166,13 @@ static INLINE int32x4_t sqrt2_scale_vec(int32x4_t v) {
     for (int k = 2; k < 32; k += 4) {                                  \
       out[k] = dot8(d, tx_mat + k * 32, addv, neg_shift);              \
     }                                                                  \
-    for (int k = 1; k < 32; k += 2) {                                  \
-      out[k] = dot16(b, tx_mat + k * 32, addv, neg_shift);             \
+    if (vmaxvq_u32(vreinterpretq_u32_s32(b_any)) == 0) {               \
+      const int32x4_t zero_ = vdupq_n_s32(0);                          \
+      for (int k = 1; k < 32; k += 2) out[k] = zero_;                  \
+    } else {                                                           \
+      for (int k = 1; k < 32; k += 2) {                                \
+        out[k] = dot16(b, tx_mat + k * 32, addv, neg_shift);           \
+      }                                                                \
     }                                                                  \
     for (int k = 0; k < 32; k += 4) {                                  \
       int32x4_t r0 = SCALE_OUT(out[k + 0]);                            \

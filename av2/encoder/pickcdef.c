@@ -786,6 +786,13 @@ typedef struct {
 } CdefSbUnit;
 
 typedef struct {
+  int valid;
+  int row;
+  int col;
+  int width;
+} CdefHaloKey;
+
+typedef struct {
   AV2_COMMON *cm;
   const YV12_BUFFER_CONFIG *frame;
   const YV12_BUFFER_CONFIG *ref;
@@ -816,6 +823,9 @@ typedef struct {
   int ydec[3];
   int mi_wide_l2[3];
   int mi_high_l2[3];
+  CdefHaloKey *halo_keys;
+  uint16_t *halo_rows;
+  int halo_entries;
   uint64_t unfiltered_sum;
 } CdefCtx;
 
@@ -1008,17 +1018,55 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
                           : CDEF_SEC_STRENGTHS;
   const int total_pri = ctx->total_strengths / tot_sec;
   for (int pli = 0; pli < ctx->num_planes; pli++) {
-    const int ysize = (nvb << ctx->mi_high_l2[pli]) +
-                      CDEF_VBORDER * (fbr + vb_step < ctx->nvfb) + yoff;
+    const int block_h = nvb << ctx->mi_high_l2[pli];
+    const int ysize = block_h + CDEF_VBORDER * (fbr + vb_step < ctx->nvfb) +
+                      yoff;
     const int xsize = (nhb << ctx->mi_wide_l2[pli]) +
                       CDEF_HBORDER * (fbc + hb_step < ctx->nhfb) + xoff;
     const int row = fbr * MI_SIZE_64X64 << ctx->mi_high_l2[pli];
     const int col = fbc * MI_SIZE_64X64 << ctx->mi_wide_l2[pli];
     fill_cdef_halo(inbuf, CDEF_VBORDER - yoff, CDEF_HBORDER - xoff, ysize,
                    xsize);
-    copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
-            xd->plane[pli].dst.buf, row - yoff, col - xoff,
-            xd->plane[pli].dst.stride, ysize, xsize);
+    const int c0 = CDEF_HBORDER - xoff;
+    int halo_idx = -1;
+    uint16_t *hrows = NULL;
+    if (ctx->halo_keys != NULL && ctx->halo_rows != NULL) {
+      halo_idx = fbc * ctx->num_planes + pli;
+      const CdefHaloKey *const k = &ctx->halo_keys[halo_idx];
+      if (yoff == CDEF_VBORDER && block_h >= CDEF_VBORDER && k->valid &&
+          k->row == row - yoff && k->col == col - xoff &&
+          k->width == xsize) {
+        hrows = ctx->halo_rows + (size_t)halo_idx * CDEF_VBORDER * CDEF_BSTRIDE;
+      }
+    }
+    if (hrows != NULL) {
+      const int r0 = CDEF_VBORDER - yoff;
+      for (int rr = 0; rr < yoff; ++rr) {
+        memcpy(inbuf + (r0 + rr) * CDEF_BSTRIDE + c0,
+               hrows + rr * CDEF_BSTRIDE + c0,
+               (size_t)xsize * sizeof(uint16_t));
+      }
+      copy_fn(&in[-xoff], CDEF_BSTRIDE, xd->plane[pli].dst.buf, row,
+              col - xoff, xd->plane[pli].dst.stride, ysize - yoff, xsize);
+    } else {
+      copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
+              xd->plane[pli].dst.buf, row - yoff, col - xoff,
+              xd->plane[pli].dst.stride, ysize, xsize);
+    }
+    if (halo_idx >= 0 && block_h >= CDEF_VBORDER) {
+      CdefHaloKey *const k = &ctx->halo_keys[halo_idx];
+      uint16_t *const dst =
+          ctx->halo_rows + (size_t)halo_idx * CDEF_VBORDER * CDEF_BSTRIDE;
+      for (int rr = 0; rr < CDEF_VBORDER; ++rr) {
+        memcpy(dst + rr * CDEF_BSTRIDE + c0,
+               inbuf + (block_h + rr) * CDEF_BSTRIDE + c0,
+               (size_t)xsize * sizeof(uint16_t));
+      }
+      k->valid = 1;
+      k->row = row + block_h - CDEF_VBORDER;
+      k->col = col - xoff;
+      k->width = xsize;
+    }
     uint64_t neutral_weak_mse = 0;
     for (int gi = 0; gi < ctx->total_strengths; gi++) {
       int pri_strength, sec_strength;
@@ -1267,6 +1315,12 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         c->mi_wide_l2[p] = mi_wide_l2[p];
         c->mi_high_l2[p] = mi_high_l2[p];
       }
+      c->halo_entries = nhfb * num_planes;
+      c->halo_keys = (CdefHaloKey *)avm_calloc(
+          (size_t)c->halo_entries, sizeof(*c->halo_keys));
+      c->halo_rows = (uint16_t *)avm_malloc(
+          (size_t)c->halo_entries * CDEF_VBORDER * CDEF_BSTRIDE *
+          sizeof(*c->halo_rows));
     }
     AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
     const AVxWorkerInterface *const winterface = avm_get_worker_interface();
@@ -1292,6 +1346,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     unfiltered_mse = 0;
     for (int t = 0; t < lfmt_threads; ++t) {
       unfiltered_mse += ctxs[t].unfiltered_sum;
+      if (ctxs[t].halo_keys != NULL) avm_free(ctxs[t].halo_keys);
+      if (ctxs[t].halo_rows != NULL) avm_free(ctxs[t].halo_rows);
     }
     avm_free(unit_prefix);
     avm_free(units);

@@ -965,7 +965,38 @@ static INLINE void tf_row_window_sums(const uint32_t *src, const int width,
     sum += src[CLIP(wj - half_window, 0, width - 1)];
   }
   dst[0] = sum;
-  for (int x = 1; x < width; ++x) {
+  int x = 1;
+#if defined(__ARM_NEON)
+  if (half_window == 2 && width >= 8) {
+    for (; x < half_window; ++x) {
+      sum -= src[CLIP(x - 1 - half_window, 0, width - 1)];
+      sum += src[CLIP(x + half_window, 0, width - 1)];
+      dst[x] = sum;
+    }
+    for (; x + 3 <= width - 1 - half_window; x += 4) {
+      const uint32_t *const p = src + x - half_window;
+      const uint32x4_t lo = vld1q_u32(p);
+      const uint32x4_t hi = vld1q_u32(p + 4);
+      const uint32x4_t s0 = lo;
+      const uint32x4_t s1 = vextq_u32(lo, hi, 1);
+      const uint32x4_t s2 = vextq_u32(lo, hi, 2);
+      const uint32x4_t s3 = vextq_u32(lo, hi, 3);
+      const uint32x4_t s4 = hi;
+      uint64x2_t sum_lo = vaddl_u32(vget_low_u32(s0), vget_low_u32(s1));
+      sum_lo = vaddw_u32(sum_lo, vget_low_u32(s2));
+      sum_lo = vaddw_u32(sum_lo, vget_low_u32(s3));
+      sum_lo = vaddw_u32(sum_lo, vget_low_u32(s4));
+      uint64x2_t sum_hi = vaddl_u32(vget_high_u32(s0), vget_high_u32(s1));
+      sum_hi = vaddw_u32(sum_hi, vget_high_u32(s2));
+      sum_hi = vaddw_u32(sum_hi, vget_high_u32(s3));
+      sum_hi = vaddw_u32(sum_hi, vget_high_u32(s4));
+      vst1q_u64(dst + x, sum_lo);
+      vst1q_u64(dst + x + 2, sum_hi);
+    }
+    sum = dst[x - 1];
+  }
+#endif
+  for (; x < width; ++x) {
     sum -= src[CLIP(x - 1 - half_window, 0, width - 1)];
     sum += src[CLIP(x + half_window, 0, width - 1)];
     dst[x] = sum;

@@ -28,6 +28,7 @@
 #include "avm/internal/avm_image_internal.h"
 
 #include "av2/av2_iface_common.h"
+#include "av2/common/annexA.h"
 #include "av2/common/quant_common.h"
 #include "av2/encoder/bitstream.h"
 #include "av2/encoder/encoder.h"
@@ -3614,6 +3615,293 @@ static void report_stats(AV2_COMP *cpi, size_t frame_size, uint64_t cx_time) {
 
 // TODO(Mufaddal): Check feasibility of abstracting functions related to LAP
 // into a separate function.
+static void iface_repeat_border_rows(uint16_t *dst, int dst_pitch, int rows,
+                                     int linesize, const uint16_t *src) {
+  if (rows <= 0) return;
+  const size_t line_bytes = (size_t)linesize * sizeof(*src);
+  if (linesize != dst_pitch) {
+    for (int i = 0; i < rows; i++) {
+      memcpy(dst, src, line_bytes);
+      dst += dst_pitch;
+    }
+    return;
+  }
+  memcpy(dst, src, line_bytes);
+  int done = 1;
+  while (done < rows) {
+    const int n = (rows - done < done) ? rows - done : done;
+    memcpy(dst + (size_t)done * dst_pitch, dst,
+           (size_t)n * dst_pitch * sizeof(*src));
+    done += n;
+  }
+}
+
+static inline void iface_fill_extend_uint16(uint16_t *dst, uint16_t val,
+                                            int count) {
+  const uint64_t v64 = (uint64_t)val * 0x0001000100010001ULL;
+  while (count >= 32) {
+    for (int k = 0; k < 8; k++) memcpy(dst + 4 * k, &v64, sizeof(v64));
+    dst += 32;
+    count -= 32;
+  }
+  while (count >= 4) {
+    memcpy(dst, &v64, sizeof(v64));
+    dst += 4;
+    count -= 4;
+  }
+  if (count >= 2) {
+    memcpy(dst, &v64, 4);
+    dst += 2;
+    count -= 2;
+  }
+  if (count) *dst = val;
+}
+
+// Widen one 8-bit plane directly into the destination lookahead plane and
+// complete its borders. The copy geometry matches the buffer config that the
+// previous temporary high-depth image produced.
+static void iface_upshift_and_extend_plane(const uint8_t *src, int src_pitch,
+                                           uint16_t *dst, int dst_pitch,
+                                           int copy_w, int copy_h, int actual_w,
+                                           int actual_h, int extend_top,
+                                           int extend_left, int extend_bottom,
+                                           int extend_right) {
+  for (int i = 0; i < copy_h; i++) {
+    uint16_t *const row = dst + (size_t)i * dst_pitch;
+    if (i < actual_h) {
+      const uint8_t *const srow = src + (size_t)i * src_pitch;
+      for (int x = 0; x < actual_w; x++) row[x] = (uint16_t)srow[x];
+      for (int x = actual_w; x < copy_w; x++) row[x] = 0;
+    } else {
+      memset(row, 0, (size_t)copy_w * sizeof(*row));
+    }
+    iface_fill_extend_uint16(row - extend_left, row[0], extend_left);
+    iface_fill_extend_uint16(row + copy_w, row[copy_w - 1], extend_right);
+  }
+
+  const uint16_t *const top_src = dst - extend_left;
+  const uint16_t *const bottom_src =
+      dst + (size_t)dst_pitch * (copy_h - 1) - extend_left;
+  uint16_t *const top_dst =
+      dst - (size_t)dst_pitch * extend_top - extend_left;
+  uint16_t *const bottom_dst =
+      dst + (size_t)dst_pitch * copy_h - extend_left;
+  const int linesize = extend_left + extend_right + copy_w;
+  assert(linesize <= dst_pitch);
+  iface_repeat_border_rows(top_dst, dst_pitch, extend_top, linesize, top_src);
+  iface_repeat_border_rows(bottom_dst, dst_pitch, extend_bottom, linesize,
+                           bottom_src);
+}
+
+static void iface_upshift_and_extend_frame(const avm_image_t *img,
+                                           bool force_monochrome,
+                                           const YV12_BUFFER_CONFIG *src_geom,
+                                           YV12_BUFFER_CONFIG *dst) {
+  const int et_y = dst->border;
+  const int el_y = dst->border;
+  const int er_y =
+      AVMMAX(src_geom->y_width + dst->border,
+             ALIGN_POWER_OF_TWO(src_geom->y_width, 6)) -
+      src_geom->y_crop_width;
+  const int eb_y =
+      AVMMAX(src_geom->y_height + dst->border,
+             ALIGN_POWER_OF_TWO(src_geom->y_height, 6)) -
+      src_geom->y_crop_height;
+  const int uv_width_subsampling = img->x_chroma_shift;
+  const int uv_height_subsampling = img->y_chroma_shift;
+  const int et_uv = et_y >> uv_height_subsampling;
+  const int el_uv = el_y >> uv_width_subsampling;
+  const int eb_uv = eb_y >> uv_height_subsampling;
+  const int er_uv = er_y >> uv_width_subsampling;
+
+  iface_upshift_and_extend_plane(
+      img->planes[AVM_PLANE_Y], img->stride[AVM_PLANE_Y], dst->y_buffer,
+      dst->y_stride, img->d_w, img->d_h, img->d_w, img->d_h, et_y, el_y, eb_y,
+      er_y);
+  const bool monochrome = img->monochrome || force_monochrome;
+  if (!monochrome) {
+    const int uv_actual_w = uv_width_subsampling == 1
+                                ? (img->d_w + 1) >> 1
+                                : img->d_w;
+    const int uv_actual_h = uv_height_subsampling == 1
+                                ? (img->d_h + 1) >> 1
+                                : img->d_h;
+    iface_upshift_and_extend_plane(
+        img->planes[AVM_PLANE_U], img->stride[AVM_PLANE_U], dst->u_buffer,
+        dst->uv_stride, src_geom->uv_crop_width, src_geom->uv_crop_height,
+        uv_actual_w, uv_actual_h, et_uv, el_uv, eb_uv, er_uv);
+    iface_upshift_and_extend_plane(
+        img->planes[AVM_PLANE_V], img->stride[AVM_PLANE_V], dst->v_buffer,
+        dst->uv_stride, src_geom->uv_crop_width, src_geom->uv_crop_height,
+        uv_actual_w, uv_actual_h, et_uv, el_uv, eb_uv, er_uv);
+  }
+}
+
+static bool iface_lookahead_push_fills_whole_buffer(
+    const YV12_BUFFER_CONFIG *src, int width, int height, int ss_x, int ss_y,
+    int border, int byte_alignment) {
+  if (byte_alignment != 0 || src->monochrome) return false;
+  if (src->subsampling_x != ss_x || src->subsampling_y != ss_y) return false;
+  const int aligned_width = (width + 7) & ~7;
+  const int aligned_height = (height + 7) & ~7;
+  const int y_stride = ((aligned_width + 2 * border) + 31) & ~31;
+  const int uv_stride = y_stride >> ss_x;
+  const int uv_height = aligned_height >> ss_y;
+  const int uv_border_h = border >> ss_y;
+  const int et_y = border;
+  const int el_y = border;
+  const int er_y =
+      AVMMAX(src->y_width + border, ALIGN_POWER_OF_TWO(src->y_width, 6)) -
+      src->y_crop_width;
+  const int eb_y =
+      AVMMAX(src->y_height + border, ALIGN_POWER_OF_TWO(src->y_height, 6)) -
+      src->y_crop_height;
+  const int linesize_y = el_y + src->y_crop_width + er_y;
+  const int rows_y = et_y + src->y_crop_height + eb_y;
+  if (linesize_y != y_stride || rows_y != aligned_height + 2 * border)
+    return false;
+  const int et_uv = et_y >> ss_y;
+  const int el_uv = el_y >> ss_x;
+  const int eb_uv = eb_y >> ss_y;
+  const int er_uv = er_y >> ss_x;
+  const int linesize_uv = el_uv + src->uv_crop_width + er_uv;
+  const int rows_uv = et_uv + src->uv_crop_height + eb_uv;
+  if (linesize_uv != uv_stride ||
+      rows_uv != uv_height + 2 * uv_border_h)
+    return false;
+  return true;
+}
+
+// Push an 8-bit image directly into the lookahead queue, widening rows into
+// the reserved destination. Returns non-zero without publishing on failure.
+static int iface_lookahead_push_upshift(struct lookahead_ctx *ctx,
+                                        const avm_image_t *img,
+                                        bool force_monochrome,
+                                        int64_t ts_start, int64_t ts_end,
+                                        int disp_order_hint,
+                                        avm_enc_frame_flags_t flags,
+                                        bool alloc_pyramid) {
+  switch (img->fmt) {
+    case AVM_IMG_FMT_YV12:
+    case AVM_IMG_FMT_I420:
+    case AVM_IMG_FMT_I422:
+    case AVM_IMG_FMT_I444: break;
+    default: return 1;
+  }
+  if (img->d_w <= 0 || img->d_h <= 0) return 1;
+  const int subsampling_x = img->x_chroma_shift;
+  const int subsampling_y = img->y_chroma_shift;
+  const unsigned int aligned_w = (img->d_w + 31u) & ~31u;
+  const unsigned int aligned_h = (img->d_h + 31u) & ~31u;
+  const int width = img->d_w;
+  const int height = img->d_h;
+  const int uv_width = subsampling_x == 1 ? (int)((1 + aligned_w) / 2)
+                                          : (int)aligned_w;
+  const int uv_height = subsampling_y == 1 ? (int)((1 + aligned_h) / 2)
+                                           : (int)aligned_h;
+  YV12_BUFFER_CONFIG geom;
+  memset(&geom, 0, sizeof(geom));
+  geom.y_crop_width = width;
+  geom.y_crop_height = height;
+  geom.y_width = (int)aligned_w;
+  geom.y_height = (int)aligned_h;
+  geom.uv_crop_width = uv_width;
+  geom.uv_crop_height = uv_height;
+  geom.uv_width = uv_width;
+  geom.uv_height = uv_height;
+  geom.y_stride = (int)aligned_w;
+  geom.uv_stride = (int)(aligned_w >> subsampling_x);
+  geom.subsampling_x = subsampling_x;
+  geom.subsampling_y = subsampling_y;
+  geom.monochrome = img->monochrome || force_monochrome;
+  geom.metadata = img->metadata;
+
+  struct lookahead_entry *buf;
+  assert(ctx->read_ctxs[ENCODE_STAGE].valid == 1);
+  if (ctx->read_ctxs[ENCODE_STAGE].sz + 1 + MAX_PRE_FRAMES > ctx->max_sz)
+    return 1;
+  const int old_write_idx = ctx->write_idx;
+  const int old_updated_idx = ctx->updated_idx;
+  const int old_encode_sz = ctx->read_ctxs[ENCODE_STAGE].sz;
+  const int old_lap_sz = ctx->read_ctxs[LAP_STAGE].sz;
+  ctx->read_ctxs[ENCODE_STAGE].sz++;
+  if (ctx->read_ctxs[LAP_STAGE].valid) {
+    ctx->read_ctxs[LAP_STAGE].sz++;
+  }
+  buf = ctx->buf + ctx->write_idx;
+  if (++ctx->write_idx >= ctx->max_sz) ctx->write_idx -= ctx->max_sz;
+  if (++ctx->updated_idx >= ctx->max_sz) ctx->updated_idx -= ctx->max_sz;
+  assert(ctx->updated_idx < ctx->max_sz);
+  const int new_dimensions = width != buf->img.y_crop_width ||
+                             height != buf->img.y_crop_height ||
+                             uv_width != buf->img.uv_crop_width ||
+                             uv_height != buf->img.uv_crop_height;
+  const int larger_dimensions =
+      width > buf->img.y_width || height > buf->img.y_height ||
+      uv_width > buf->img.uv_width || uv_height > buf->img.uv_height;
+  assert(!larger_dimensions || new_dimensions);
+
+  if (buf->img.buffer_alloc == NULL) {
+    YV12_BUFFER_CONFIG new_img;
+    memset(&new_img, 0, sizeof(new_img));
+    const bool defer_clear = iface_lookahead_push_fills_whole_buffer(
+        &geom, ctx->init_width, ctx->init_height, ctx->init_subsampling_x,
+        ctx->init_subsampling_y, ctx->border_in_pixels, ctx->byte_alignment);
+    const int alloc_error =
+        defer_clear ? avm_alloc_frame_buffer_uncleared(
+                          &new_img, ctx->init_width, ctx->init_height,
+                          ctx->init_subsampling_x, ctx->init_subsampling_y,
+                          ctx->border_in_pixels, ctx->byte_alignment,
+                          ctx->alloc_pyramid)
+                    : avm_alloc_frame_buffer(
+                          &new_img, ctx->init_width, ctx->init_height,
+                          ctx->init_subsampling_x, ctx->init_subsampling_y,
+                          ctx->border_in_pixels, ctx->byte_alignment,
+                          ctx->alloc_pyramid);
+    if (alloc_error) {
+      ctx->write_idx = old_write_idx;
+      ctx->updated_idx = old_updated_idx;
+      ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;
+      ctx->read_ctxs[LAP_STAGE].sz = old_lap_sz;
+      return 1;
+    }
+    buf->img = new_img;
+  }
+  if (larger_dimensions) {
+    YV12_BUFFER_CONFIG new_img;
+    memset(&new_img, 0, sizeof(new_img));
+    if (avm_alloc_frame_buffer(&new_img, width, height, subsampling_x,
+                               subsampling_y, AVM_BORDER_IN_PIXELS, 0,
+                               alloc_pyramid)) {
+      ctx->write_idx = old_write_idx;
+      ctx->updated_idx = old_updated_idx;
+      ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;
+      ctx->read_ctxs[LAP_STAGE].sz = old_lap_sz;
+      return 1;
+    }
+    avm_free_frame_buffer(&buf->img);
+    buf->img = new_img;
+  } else if (new_dimensions) {
+    buf->img.y_crop_width = width;
+    buf->img.y_crop_height = height;
+    buf->img.uv_crop_width = uv_width;
+    buf->img.uv_crop_height = uv_height;
+    buf->img.subsampling_x = subsampling_x;
+    buf->img.subsampling_y = subsampling_y;
+  }
+
+  iface_upshift_and_extend_frame(img, force_monochrome, &geom, &buf->img);
+  buf->ts_start = ts_start;
+  buf->ts_end = ts_end;
+  buf->flags = flags;
+  if (buf->img.metadata != NULL || geom.metadata != NULL) {
+    avm_remove_metadata_from_frame_buffer(&buf->img);
+    avm_copy_metadata_to_frame_buffer(&buf->img, geom.metadata);
+  }
+  buf->disp_order_hint = disp_order_hint;
+  return 0;
+}
+
 static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
                                       const avm_image_t *img,
                                       avm_codec_pts_t pts,
@@ -3737,45 +4025,61 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       }
 
       YV12_BUFFER_CONFIG sd;
+      int direct_upshift = 0;
       // May need to allocate larger buffer to use hbd internal.
       if (!(img->fmt & AVM_IMG_FMT_HIGHBITDEPTH)) {
-        const avm_img_fmt_t hbd_fmt = img->fmt | AVM_IMG_FMT_HIGHBITDEPTH;
-        if (ctx->hbd_img == NULL || ctx->hbd_img_w != img->d_w ||
-            ctx->hbd_img_h != img->d_h ||
-            ctx->hbd_img_bit_depth != img->bit_depth ||
-            ctx->hbd_img_fmt != hbd_fmt) {
-          avm_image_t *const new_hbd_img =
-              avm_img_alloc(NULL, hbd_fmt, img->d_w, img->d_h, 32);
-          if (!new_hbd_img) {
-            cpi->common.error.setjmp = 0;
-            if (cpi_lap != NULL) {
-              cpi_lap->common.error.setjmp = 0;
-            }
-            return AVM_CODEC_MEM_ERROR;
-          }
-          avm_img_free(ctx->hbd_img);
-          ctx->hbd_img = new_hbd_img;
-          ctx->hbd_img_w = img->d_w;
-          ctx->hbd_img_h = img->d_h;
-          ctx->hbd_img_bit_depth = img->bit_depth;
-          ctx->hbd_img_fmt = hbd_fmt;
+        bool can_direct = cpi->oxcf.noise_level == 0;
+#if CONFIG_TUNE_VMAF
+        if (!is_stat_generation_stage(cpi) &&
+            (cpi->oxcf.tune_cfg.tuning ==
+                 AVM_TUNE_VMAF_WITH_PREPROCESSING ||
+             cpi->oxcf.tune_cfg.tuning == AVM_TUNE_VMAF_MAX_GAIN)) {
+          can_direct = false;
         }
-        avm_image_t *const hbd_img = ctx->hbd_img;
-        // Restore per-call state that the upshift path leaves behind.
-        hbd_img->monochrome = 0;
-        avm_img_remove_metadata(hbd_img);
-        image2yuvconfig_upshift(hbd_img, img, &sd);
+#endif
+        if (can_direct) {
+          direct_upshift = 1;
+        } else {
+          const avm_img_fmt_t hbd_fmt = img->fmt | AVM_IMG_FMT_HIGHBITDEPTH;
+          if (ctx->hbd_img == NULL || ctx->hbd_img_w != img->d_w ||
+              ctx->hbd_img_h != img->d_h ||
+              ctx->hbd_img_bit_depth != img->bit_depth ||
+              ctx->hbd_img_fmt != hbd_fmt) {
+            avm_image_t *const new_hbd_img =
+                avm_img_alloc(NULL, hbd_fmt, img->d_w, img->d_h, 32);
+            if (!new_hbd_img) {
+              cpi->common.error.setjmp = 0;
+              if (cpi_lap != NULL) {
+                cpi_lap->common.error.setjmp = 0;
+              }
+              return AVM_CODEC_MEM_ERROR;
+            }
+            avm_img_free(ctx->hbd_img);
+            ctx->hbd_img = new_hbd_img;
+            ctx->hbd_img_w = img->d_w;
+            ctx->hbd_img_h = img->d_h;
+            ctx->hbd_img_bit_depth = img->bit_depth;
+            ctx->hbd_img_fmt = hbd_fmt;
+          }
+          avm_image_t *const hbd_img = ctx->hbd_img;
+          // Restore per-call state that the upshift path leaves behind.
+          hbd_img->monochrome = 0;
+          avm_img_remove_metadata(hbd_img);
+          image2yuvconfig_upshift(hbd_img, img, &sd);
+        }
       } else {
         res = image2yuvconfig(img, &sd);
       }
       // When generating a monochrome stream, make |sd| a monochrome image.
-      if (ctx->cfg.monochrome) {
+      if (!direct_upshift && ctx->cfg.monochrome) {
         sd.u_buffer = sd.v_buffer = NULL;
         sd.uv_stride = 0;
         sd.monochrome = 1;
       }
-      int subsampling_x = sd.subsampling_x;
-      int subsampling_y = sd.subsampling_y;
+      int subsampling_x =
+          direct_upshift ? (int)img->x_chroma_shift : sd.subsampling_x;
+      int subsampling_y =
+          direct_upshift ? (int)img->y_chroma_shift : sd.subsampling_y;
 
       if (!cpi->lookahead) {
         int lag_in_frames = cpi_lap != NULL ? cpi_lap->oxcf.gf_cfg.lag_in_frames
@@ -3808,8 +4112,27 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
 
       // Store the original flags in to the frame buffer. Will extract the
       // key frame flag when we actually encode this frame.
-      if (av2_receive_raw_frame(cpi, flags | ctx->next_frame_flags, &sd,
-                                src_time_stamp, src_end_time_stamp)) {
+      if (direct_upshift) {
+        if (!av2_check_profile_interop_conformance(&cpi->common.seq_params,
+                                                   &cpi->common.error, 0)) {
+          avm_internal_error(&cpi->common.error, AVM_CODEC_INVALID_PARAM,
+                             "Non-4:2:0 color format requires profile 4 or 5");
+        }
+        const int order_offset =
+            cpi->gf_group.arf_src_offset[cpi->gf_group.index];
+        const int disp_order_hint =
+            (cpi->common.current_frame.frame_number + order_offset) /
+            (cpi->oxcf.unit_test_cfg.multi_layers_lag_test
+                 ? cpi->common.number_mlayers
+                 : 1);
+        if (iface_lookahead_push_upshift(
+                cpi->lookahead, img, ctx->cfg.monochrome != 0, src_time_stamp,
+                src_end_time_stamp, disp_order_hint,
+                flags | ctx->next_frame_flags, cpi->alloc_pyramid)) {
+          res = update_error_state(ctx, &cpi->common.error);
+        }
+      } else if (av2_receive_raw_frame(cpi, flags | ctx->next_frame_flags, &sd,
+                                       src_time_stamp, src_end_time_stamp)) {
         res = update_error_state(ctx, &cpi->common.error);
       }
       ctx->next_frame_flags = 0;

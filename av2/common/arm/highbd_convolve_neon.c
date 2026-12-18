@@ -20,6 +20,81 @@
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_dsp/avm_filter.h"
 
+typedef struct HighbdFilterPhaseInfo {
+  const int16_t *filter;
+  uint8_t tap_class[SUBPEL_SHIFTS];
+  uint8_t sym[SUBPEL_SHIFTS];
+  uint16_t pos_sum[SUBPEL_SHIFTS];
+  uint16_t neg_sum[SUBPEL_SHIFTS];
+} HighbdFilterPhaseInfo;
+
+// Immutable phase properties for the built-in interpolation tables. Unknown
+// filters fall back to the tap scans and worst-case range proof at dispatch.
+static const HighbdFilterPhaseInfo highbd_filter_phase_info[6] = {
+  { (const int16_t *)av2_sub_pel_filters_8,
+    { 2, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 128, 136, 142, 148, 152, 154, 156, 154, 156, 154, 156, 154, 152, 148, 142, 136 },
+    { 0, 8, 14, 20, 24, 26, 28, 26, 28, 26, 28, 26, 24, 20, 14, 8 } },
+  { (const int16_t *)av2_sub_pel_filters_4,
+    { 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 128, 134, 140, 144, 148, 150, 152, 150, 152, 150, 152, 150, 148, 144, 140, 134 },
+    { 0, 6, 12, 16, 20, 22, 24, 22, 24, 22, 24, 22, 20, 16, 12, 6 } },
+  { (const int16_t *)av2_sub_pel_filters_8smooth,
+    { 2, 6, 4, 4, 4, 4, 4, 6, 6, 6, 4, 4, 4, 4, 4, 6 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 128, 128, 128, 128, 128, 128, 128, 130, 132, 130, 128, 128, 128, 128, 128, 128 },
+    { 0, 0, 0, 0, 0, 0, 0, 2, 4, 2, 0, 0, 0, 0, 0, 0 } },
+  { (const int16_t *)av2_sub_pel_filters_8sharp,
+    { 2, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 128, 138, 150, 160, 170, 174, 178, 180, 184, 180, 178, 174, 170, 160, 150, 138 },
+    { 0, 10, 22, 32, 42, 46, 50, 52, 56, 52, 50, 46, 42, 32, 22, 10 } },
+  { (const int16_t *)av2_bilinear_filters,
+    { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+  { (const int16_t *)av2_sub_pel_filters_4smooth,
+    { 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+    { 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }
+};
+
+static INLINE const HighbdFilterPhaseInfo *highbd_find_filter_phase_info(
+    const InterpFilterParams *filter_params) {
+  if (filter_params->taps != SUBPEL_TAPS) return NULL;
+  const int16_t *const filter = filter_params->filter_ptr;
+  switch (filter_params->interp_filter) {
+    case EIGHTTAP_REGULAR:
+      if (filter == (const int16_t *)av2_sub_pel_filters_8)
+        return &highbd_filter_phase_info[0];
+      if (filter == (const int16_t *)av2_sub_pel_filters_4)
+        return &highbd_filter_phase_info[1];
+      break;
+    case EIGHTTAP_SMOOTH:
+      if (filter == (const int16_t *)av2_sub_pel_filters_8smooth)
+        return &highbd_filter_phase_info[2];
+      if (filter == (const int16_t *)av2_sub_pel_filters_4smooth)
+        return &highbd_filter_phase_info[5];
+      break;
+    case MULTITAP_SHARP:
+      if (filter == (const int16_t *)av2_sub_pel_filters_8sharp)
+        return &highbd_filter_phase_info[3];
+      if (filter == (const int16_t *)av2_sub_pel_filters_4)
+        return &highbd_filter_phase_info[1];
+      break;
+    case BILINEAR:
+      if (filter == (const int16_t *)av2_bilinear_filters)
+        return &highbd_filter_phase_info[4];
+      break;
+    default: break;
+  }
+  return NULL;
+}
+
 static INLINE int32x4_t x_sr_round_r3b4(int32x4_t v) {
   // Two rounding shifts by 3 then 4 equal (v + 68) >> 7.  Callers seed
   // each accumulator with 4, so a single rounding shift by 7 is exact.
@@ -3616,27 +3691,37 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
   const int16x8_t x_filter = vld1q_s16(x_filter_ptr);
   const int16x8_t y_filter = vld1q_s16(y_filter_ptr);
 
-  int x_tap_class = 8;
-  if (x_filter_ptr[0] == 0 && x_filter_ptr[1] == 0 &&
-      x_filter_ptr[6] == 0 && x_filter_ptr[7] == 0) {
-    if (x_filter_ptr[2] == 0 && x_filter_ptr[5] == 0) {
-      x_tap_class = 2;
-    } else {
-      x_tap_class = 4;
+  const int x_phase = subpel_x_qn & SUBPEL_MASK;
+  const int y_phase = subpel_y_qn & SUBPEL_MASK;
+  const HighbdFilterPhaseInfo *const x_info =
+      highbd_find_filter_phase_info(filter_params_x);
+  const HighbdFilterPhaseInfo *const y_info =
+      highbd_find_filter_phase_info(filter_params_y);
+  int x_tap_class = x_info ? x_info->tap_class[x_phase] : 8;
+  if (!x_info) {
+    if (x_filter_ptr[0] == 0 && x_filter_ptr[1] == 0 &&
+        x_filter_ptr[6] == 0 && x_filter_ptr[7] == 0) {
+      if (x_filter_ptr[2] == 0 && x_filter_ptr[5] == 0) {
+        x_tap_class = 2;
+      } else {
+        x_tap_class = 4;
+      }
+    } else if (x_filter_ptr[0] == 0 && x_filter_ptr[7] == 0) {
+      x_tap_class = 6;
     }
-  } else if (x_filter_ptr[0] == 0 && x_filter_ptr[7] == 0) {
-    x_tap_class = 6;
   }
-  int y_tap_class = 8;
-  if (y_filter_ptr[0] == 0 && y_filter_ptr[1] == 0 &&
-      y_filter_ptr[6] == 0 && y_filter_ptr[7] == 0) {
-    if (y_filter_ptr[2] == 0 && y_filter_ptr[5] == 0) {
-      y_tap_class = 2;
-    } else {
-      y_tap_class = 4;
+  int y_tap_class = y_info ? y_info->tap_class[y_phase] : 8;
+  if (!y_info) {
+    if (y_filter_ptr[0] == 0 && y_filter_ptr[1] == 0 &&
+        y_filter_ptr[6] == 0 && y_filter_ptr[7] == 0) {
+      if (y_filter_ptr[2] == 0 && y_filter_ptr[5] == 0) {
+        y_tap_class = 2;
+      } else {
+        y_tap_class = 4;
+      }
+    } else if (y_filter_ptr[0] == 0 && y_filter_ptr[7] == 0) {
+      y_tap_class = 6;
     }
-  } else if (y_filter_ptr[0] == 0 && y_filter_ptr[7] == 0) {
-    y_tap_class = 6;
   }
   const int y_taps = y_tap_class == 2 ? 2
                     : y_tap_class == 4 ? 4
@@ -3651,29 +3736,47 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
       src + (y_first_row - fo_vert) * src_stride - fo_horiz;
 
   const bool y_sym_phase =
-      y_tap_class == 4
-          ? (y_filter_ptr[2] == y_filter_ptr[5] &&
-             y_filter_ptr[3] == y_filter_ptr[4])
-          : y_tap_class == 6
-                ? (y_filter_ptr[1] == y_filter_ptr[6] &&
-                   y_filter_ptr[2] == y_filter_ptr[5] &&
-                   y_filter_ptr[3] == y_filter_ptr[4])
-                : y_tap_class == 8
-                      ? (y_filter_ptr[0] == y_filter_ptr[7] &&
-                         y_filter_ptr[1] == y_filter_ptr[6] &&
-                         y_filter_ptr[2] == y_filter_ptr[5] &&
-                         y_filter_ptr[3] == y_filter_ptr[4])
-                      : false;
+      y_info ? y_info->sym[y_phase]
+             : y_tap_class == 4
+                   ? (y_filter_ptr[2] == y_filter_ptr[5] &&
+                      y_filter_ptr[3] == y_filter_ptr[4])
+                   : y_tap_class == 6
+                         ? (y_filter_ptr[1] == y_filter_ptr[6] &&
+                            y_filter_ptr[2] == y_filter_ptr[5] &&
+                            y_filter_ptr[3] == y_filter_ptr[4])
+                         : y_tap_class == 8
+                               ? (y_filter_ptr[0] == y_filter_ptr[7] &&
+                                  y_filter_ptr[1] == y_filter_ptr[6] &&
+                                  y_filter_ptr[2] == y_filter_ptr[5] &&
+                                  y_filter_ptr[3] == y_filter_ptr[4])
+                               : false;
   // Paired intermediates are only added in 16-bit lanes when the full
-  // intermediate range provably fits: max_im <= 16383 (2 * max_im <= 32767).
+  // intermediate range provably fits. For built-in filters use the exact
+  // positive/negative coefficient sums of the immutable x phase; unknown
+  // filters keep the conservative worst-case bound.
   bool y_sym = false;
   if (y_sym_phase && conv_params->round_0 > 0 && conv_params->round_0 < 16) {
-    const long long max_sum =
-        (1LL << (bd + FILTER_BITS + 1)) - 1;
-    const long long max_im =
-        (max_sum + (1LL << (conv_params->round_0 - 1))) >>
-        conv_params->round_0;
-    y_sym = 2 * max_im <= 32767;
+    if (x_info) {
+      const long long max_val = (1LL << bd) - 1;
+      const long long bias = 1LL << (bd + FILTER_BITS - 1);
+      const long long rnd = 1LL << (conv_params->round_0 - 1);
+      const long long max_sum =
+          bias + max_val * x_info->pos_sum[x_phase];
+      const long long min_sum =
+          bias - max_val * x_info->neg_sum[x_phase];
+      const long long max_im =
+          (max_sum + rnd) >> conv_params->round_0;
+      const long long min_im =
+          (min_sum + rnd) >> conv_params->round_0;
+      y_sym = max_im <= 16383 && min_im >= -16384;
+    } else {
+      const long long max_sum =
+          (1LL << (bd + FILTER_BITS + 1)) - 1;
+      const long long max_im =
+          (max_sum + (1LL << (conv_params->round_0 - 1))) >>
+          conv_params->round_0;
+      y_sym = 2 * max_im <= 32767;
+    }
   }
 
   const int16x4_t xf_lo = vget_low_s16(x_filter);

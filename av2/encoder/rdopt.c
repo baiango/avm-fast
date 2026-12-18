@@ -159,6 +159,12 @@ typedef struct InterModeSearchState {
   int64_t dist_refs[REF_FRAMES];
   int dist_order_refs[REF_FRAMES];
   int64_t mode_threshold[MB_MODE_COUNT];
+  // Lazily computed base thresholds: only modes whose threshold is actually
+  // queried pay for the widened multiply/shift. Frequency factors are
+  // snapshotted at pick initialization so later updates cannot change it.
+  uint64_t mode_threshold_valid;
+  int mode_threshold_factors[MB_MODE_COUNT];
+  const int *mode_threshold_rd;
   int64_t best_intra_rd;
   int64_t best_pred_diff[REFERENCE_MODES];
 
@@ -8251,11 +8257,11 @@ static AVM_INLINE void init_inter_mode_search_state(
   memset(search_state->dist_order_refs, -1,
          sizeof(search_state->dist_order_refs));
 
-  const int *const rd_threshes = cpi->rd.threshes[segment_id][bsize];
-  for (int i = 0; i < MB_MODE_COUNT; ++i)
-    search_state->mode_threshold[i] =
-        ((int64_t)rd_threshes[i] * x->thresh_freq_fact[bsize][i]) >>
-        RD_THRESH_FAC_FRAC_BITS;
+  search_state->mode_threshold_rd = cpi->rd.threshes[segment_id][bsize];
+  memcpy(search_state->mode_threshold_factors,
+         x->thresh_freq_fact[bsize],
+         sizeof(search_state->mode_threshold_factors));
+  search_state->mode_threshold_valid = 0;
 
   search_state->best_intra_rd = INT64_MAX;
 
@@ -9048,12 +9054,22 @@ static int skip_inter_mode(AV2_COMP *cpi, MACROBLOCK *x,
   }
 
   // Prune aggressively when best mode is skippable.
+  const uint64_t threshold_bit = (uint64_t)1 << this_mode;
+  int64_t base_mode_threshold;
+  if (args->search_state->mode_threshold_valid & threshold_bit) {
+    base_mode_threshold = args->search_state->mode_threshold[this_mode];
+  } else {
+    base_mode_threshold = ((int64_t)args->search_state->mode_threshold_rd[this_mode] *
+                           args->search_state->mode_threshold_factors[this_mode]) >>
+                          RD_THRESH_FAC_FRAC_BITS;
+    args->search_state->mode_threshold[this_mode] = base_mode_threshold;
+    args->search_state->mode_threshold_valid |= threshold_bit;
+  }
   int mul_fact = args->search_state->best_mode_skippable
                      ? args->mode_thresh_mul_fact
                      : (1 << MODE_THRESH_QBITS);
   int64_t mode_threshold =
-      (args->search_state->mode_threshold[this_mode] * mul_fact) >>
-      MODE_THRESH_QBITS;
+      (base_mode_threshold * mul_fact) >> MODE_THRESH_QBITS;
 
   if (args->search_state->best_rd < mode_threshold) return 1;
 

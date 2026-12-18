@@ -24,6 +24,25 @@
 #include "av2/common/pred_sse_cache.h"
 #include "config/avm_dsp_rtcd.h"
 
+#if HAVE_NEON
+int64_t avm_highbd_sse_neon_bd(const uint16_t *a, int a_stride,
+                               const uint16_t *b, int b_stride, int width,
+                               int height, int bd);
+#endif
+
+static AVM_INLINE int64_t highbd_sse_est(const MACROBLOCKD *xd,
+                                         const uint16_t *a, int a_stride,
+                                         const uint16_t *b, int b_stride,
+                                         int width, int height) {
+#if HAVE_NEON
+  if (xd->bd >= 8 && xd->bd <= 12) {
+    return avm_highbd_sse_neon_bd(a, a_stride, b, b_stride, width, height,
+                                  xd->bd);
+  }
+#endif
+  return avm_highbd_sse(a, a_stride, b, b_stride, width, height);
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,8 +73,8 @@ static int64_t calculate_sse_ex(MACROBLOCKD *const xd,
                                 struct macroblockd_plane *pd, const int bw,
                                 const int bh, uint64_t *raw_sse) {
   const int shift = xd->bd - 8;
-  uint64_t sse = avm_highbd_sse(p->src.buf, p->src.stride, pd->dst.buf,
-                                pd->dst.stride, bw, bh);
+  uint64_t sse = (uint64_t)highbd_sse_est(
+      xd, p->src.buf, p->src.stride, pd->dst.buf, pd->dst.stride, bw, bh);
   if (raw_sse != NULL) *raw_sse = sse;
   sse = ROUND_POWER_OF_TWO(sse, shift * 2);
   return (int64_t)sse;
@@ -501,8 +520,8 @@ static AVM_INLINE void model_rd_for_sb_with_curvfit(
     const int shift = xd->bd - 8;
     uint64_t raw_sse;
     if (!is_border_block)
-      raw_sse = avm_highbd_sse(p->src.buf, p->src.stride, pd->dst.buf,
-                               pd->dst.stride, bw, bh);
+      raw_sse = (uint64_t)highbd_sse_est(xd, p->src.buf, p->src.stride,
+                                         pd->dst.buf, pd->dst.stride, bw, bh);
     else
       raw_sse = avm_highbd_sse_c(p->src.buf, p->src.stride, pd->dst.buf,
                                  pd->dst.stride, bw, bh);

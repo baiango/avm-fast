@@ -17,6 +17,15 @@ static INLINE uint64x2_t sse_widen_add_u32(uint64x2_t acc, uint32x4_t v) {
   return vaddq_u64(acc, vaddl_u32(vget_low_u32(v), vget_high_u32(v)));
 }
 
+/* Maximum number of squares of `max_diff`-bounded differences that keep a
+ * signed 32-bit lane accumulator in range (the accumulators are widened with
+ * unsigned adds, but staying below 2^31 leaves a safe margin and reproduces
+ * the existing 128-product interval for 12-bit samples). */
+static INLINE int highbd_sse_max_products(int max_diff) {
+  return (int)(0x7FFFFFFFULL /
+               ((uint64_t)max_diff * (uint64_t)max_diff));
+}
+
 /* Fixed-width row chunk using four independent 32-bit accumulator pairs.  Each
  * lane of each pair receives at most 128 products (128 * 4095^2 < 2^32) before
  * widening into the 64-bit accumulator.  Multiple pairs keep enough
@@ -25,7 +34,7 @@ static INLINE uint64x2_t sse_widen_add_u32(uint64x2_t acc, uint32x4_t v) {
 #define HIGHBD_SSE_FIXED4(W)                                                   \
   do {                                                                         \
     const int ppr = (W) / 32;                                                  \
-    const int rchunk = 128 / ppr;                                              \
+    const int rchunk = max_products / ppr;                                     \
     int y = 0;                                                                 \
     while (y < height) {                                                       \
       const int r = (height - y) < rchunk ? (height - y) : rchunk;             \
@@ -94,9 +103,11 @@ static INLINE uint32_t highbd_sse_W8x1_neon(uint16x8_t q2, uint16x8_t q3) {
  * products (128 * 4095^2 < 2^32) before widening into the 64-bit sum. */
 static INLINE uint64x2_t highbd_sse_wide_chunk_neon(
     const uint16_t *a, int a_stride, const uint16_t *b, int b_stride,
-    int width, int height, uint64x2_t acc) {
+    int width, int height, uint64x2_t acc, int max_diff) {
   const int chunks = width >> 5;
-  const int rchunk = 128 / chunks;
+  const int max_products = highbd_sse_max_products(max_diff);
+  int rchunk = max_products / chunks;
+  if (rchunk < 1) rchunk = 1;
   int y = 0;
   while (y < height) {
     const int r = (height - y) < rchunk ? (height - y) : rchunk;
@@ -137,12 +148,14 @@ static INLINE uint64x2_t highbd_sse_wide_chunk_neon(
   return acc;
 }
 
-int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
-                            int b_stride, int width, int height) {
+static int64_t highbd_sse_neon_impl(const uint16_t *a, int a_stride,
+                                    const uint16_t *b, int b_stride, int width,
+                                    int height, int max_diff) {
   uint64x2_t acc = vdupq_n_u64(0);
   uint32x4_t lo = vdupq_n_u32(0);
   uint32x4_t hi = lo;
   uint64_t scalar_sse = 0;
+  const int max_products = highbd_sse_max_products(max_diff);
 
   switch (width) {
     case 4: {
@@ -166,8 +179,9 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
     }
     case 8: {
       int y = 0;
+      const int max_rows = 2 * max_products;
       while (y < height) {
-        const int r = (height - y) < 256 ? (height - y) : 256;
+        const int r = (height - y) < max_rows ? (height - y) : max_rows;
         uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
         uint32x4_t lo1 = lo0, hi1 = lo0;
         int ri = 0;
@@ -204,7 +218,7 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
     case 16: {
       int y = 0;
       while (y < height) {
-        const int r = (height - y) < 128 ? (height - y) : 128;
+        const int r = (height - y) < max_products ? (height - y) : max_products;
         uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
         uint32x4_t lo1 = lo0, hi1 = lo0;
         for (int ri = 0; ri < r; ++ri) {
@@ -240,26 +254,27 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
       if ((width & 31) == 0) {
         if (width <= 4096) {
           acc = highbd_sse_wide_chunk_neon(a, a_stride, b, b_stride, width,
-                                           height, acc);
+                                           height, acc, max_diff);
         } else {
           /* Split wide rows into at most 4096-pixel aligned chunks and add
            * each chunk total in 64 bits. */
           for (int x = 0; x < width; x += 4096) {
             const int cw = (width - x) < 4096 ? (width - x) : 4096;
             acc = highbd_sse_wide_chunk_neon(a + x, a_stride, b + x, b_stride,
-                                             cw, height, acc);
+                                             cw, height, acc, max_diff);
           }
         }
         break;
       }
       const uint16_t *pa = a;
       const uint16_t *pb = b;
+      const int pending_limit = max_diff > 1023 ? 32 : max_products;
       int pending = 0;
       for (int y = 0; y < height; ++y) {
         int x = 0;
         while (x + 8 <= width) {
           int nvec = (width - x) >> 3;
-          const int room = 32 - pending;
+          const int room = pending_limit - pending;
           if (nvec > room) nvec = room;
           const int x_end = x + (nvec << 3);
           for (; x < x_end; x += 8) {
@@ -271,7 +286,7 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
             hi = vmlal_u16(hi, dh, dh);
           }
           pending += nvec;
-          if (pending == 32) {
+          if (pending == pending_limit) {
             acc = sse_widen_add_u32(acc, lo);
             acc = sse_widen_add_u32(acc, hi);
             lo = vdupq_n_u32(0);
@@ -302,4 +317,28 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
 
   const uint64x1_t sum = vadd_u64(vget_low_u64(acc), vget_high_u64(acc));
   return (int64_t)(vget_lane_u64(sum, 0) + scalar_sse);
+}
+
+int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
+                            int b_stride, int width, int height) {
+  return highbd_sse_neon_impl(a, a_stride, b, b_stride, width, height, 4095);
+}
+
+/* Encoder entry for callers that can certify the sample bit depth: pixels
+ * are in [0, (1 << bd) - 1], so 32-bit accumulators can hold more products
+ * before widening.  Unknown depths keep the full 12-bit intervals. */
+int64_t avm_highbd_sse_neon_bd(const uint16_t *a, int a_stride,
+                               const uint16_t *b, int b_stride, int width,
+                               int height, int bd) {
+  int max_diff;
+  switch (bd) {
+    case 8: max_diff = 255; break;
+    case 10: max_diff = 1023; break;
+    case 12: max_diff = 4095; break;
+    default:
+      return highbd_sse_neon_impl(a, a_stride, b, b_stride, width, height,
+                                  4095);
+  }
+  return highbd_sse_neon_impl(a, a_stride, b, b_stride, width, height,
+                              max_diff);
 }

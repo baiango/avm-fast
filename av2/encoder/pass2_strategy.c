@@ -2071,17 +2071,9 @@ static int test_candidate_kf(TWO_PASS *twopass,
       get_second_ref_usage_thresh(frame_count_so_far);
   int total_frames_to_test = SCENE_CUT_KEY_TEST_INTERVAL;
   int count_for_tolerable_prediction = 3;
-  int num_future_frames = 0;
-  FIRSTPASS_STATS curr_frame;
 
   if (scenecut_mode == ENABLE_SCENECUT_MODE_1) {
-    curr_frame = *this_frame;
-    const FIRSTPASS_STATS *const start_position = twopass->stats_in;
-    for (num_future_frames = 0; num_future_frames < SCENE_CUT_KEY_TEST_INTERVAL;
-         num_future_frames++)
-      if (EOF == input_stats(twopass, &curr_frame)) break;
-    reset_fpf_position(twopass, start_position);
-    if (num_future_frames < 3) {
+    if (twopass->stats_buf_ctx->stats_in_end - twopass->stats_in < 3) {
       return 0;
     } else {
       total_frames_to_test = 3;

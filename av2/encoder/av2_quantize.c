@@ -304,9 +304,6 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
           const int32x4_t coeff_v = vld1q_s32(coeff_ptr + rc);
           const int32x4_t sign_v = vshrq_n_s32(coeff_v, 31);
           const int32x4_t abs32_v = vabsq_s32(coeff_v);
-          const uint32x4_t wt32_u = quant_load_qm4(qm_ptr + rc);
-          const uint32x4_t iwt32_u = quant_load_qm4(iqm_ptr + rc);
-          const int32x4_t wt32 = vreinterpretq_s32_u32(wt32_u);
           const uint32x4_t thr_v = vld1q_u32(ac_dz_thr + rc);
           const uint32x4_t keep = vcgeq_u32(
               vreinterpretq_u32_s32(abs32_v), thr_v);
@@ -315,6 +312,9 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
             vst1q_s32(dqcoeff_ptr + rc, zero_v);
             continue;
           }
+          const uint32x4_t wt32_u = quant_load_qm4(qm_ptr + rc);
+          const uint32x4_t iwt32_u = quant_load_qm4(iqm_ptr + rc);
+          const int32x4_t wt32 = vreinterpretq_s32_u32(wt32_u);
           const int32x4_t mt = vmulq_s32(ac_quant_v, wt32);
           const int64x2_t prod_lo = vaddq_s64(
               vmull_s32(vget_low_s32(abs32_v), vget_low_s32(mt)),

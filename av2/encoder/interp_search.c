@@ -216,10 +216,6 @@ static INLINE int64_t interpolation_filter_rd(
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   RD_STATS this_rd_stats_luma, this_rd_stats;
-
-  // Initialize rd_stats structures to default values.
-  av2_init_rd_stats(&this_rd_stats_luma);
-  this_rd_stats = *rd_stats_luma;
   const InterpFilter last_best = mbmi->interp_fltr;
   mbmi->interp_fltr = filter_idx;
   const int tmp_rs =
@@ -232,6 +228,25 @@ static INLINE int64_t interpolation_filter_rd(
     mbmi->interp_fltr = last_best;
     return 0;
   }
+
+  // When the skip masks cover every evaluated plane, alternate filters leave
+  // the predictor and model statistics unchanged. Compare syntax prices
+  // directly without touching destination buffers or RD_STATS.
+  if (skip_pred == interp_search_flags->default_interp_skip_flags) {
+    const int64_t tmp_rd =
+        RDCOST(x->rdmult, tmp_rs + rd_stats->rate, rd_stats->dist);
+    if (tmp_rd < *rd) {
+      *rd = tmp_rd;
+      *switchable_rate = tmp_rs;
+      return 1;
+    }
+    mbmi->interp_fltr = last_best;
+    return 0;
+  }
+
+  // Initialize rd_stats structures to default values.
+  av2_init_rd_stats(&this_rd_stats_luma);
+  this_rd_stats = *rd_stats_luma;
 
   (void)tile_data;
 
@@ -588,7 +603,10 @@ int64_t av2_interpolation_filter_search(
   // do interp_filter search
   const int skip_pred = skip_hor & skip_ver;
   const int split_luma_uv = is_split_luma_uv(mbmi, num_planes, skip_pred);
-  if (split_luma_uv) {
+  if (skip_pred == interp_search_flags->default_interp_skip_flags) {
+    // No alternate filter can change the predictor; keep destinations as-is
+    // and let interpolation_filter_rd() compare syntax prices only.
+  } else if (split_luma_uv) {
     // Keep the valid luma destination in orig_dst; only UV alternates.
     restore_dst_buf(xd, *orig_dst, 1);
     for (int plane = 1; plane < num_planes; ++plane) {
@@ -603,21 +621,25 @@ int64_t av2_interpolation_filter_search(
       x, cpi, tile_data, bsize, orig_dst, rd, &rd_stats_luma, &rd_stats,
       switchable_rate, dst_bufs, switchable_ctx, skip_ver, skip_hor,
       zero_switchable_rate);
-  if (split_luma_uv) {
-    swap_dst_buf_range(xd, dst_bufs, 1, num_planes);
+  if (skip_pred == interp_search_flags->default_interp_skip_flags) {
+    // Destinations were never switched.
   } else {
-    swap_dst_buf(xd, dst_bufs, num_planes);
-  }
-  // Recompute final MC data if required
-  if (x->recalc_luma_mc_data == 1) {
-    // Recomputing final luma MC data is required only if the same was skipped
-    // in either of the directions  Condition below is necessary, but not
-    // sufficient
-    assert((skip_hor == 1) || (skip_ver == 1));
-    const int mi_row = xd->mi_row;
-    const int mi_col = xd->mi_col;
-    av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                  AVM_PLANE_Y, AVM_PLANE_Y);
+    if (split_luma_uv) {
+      swap_dst_buf_range(xd, dst_bufs, 1, num_planes);
+    } else {
+      swap_dst_buf(xd, dst_bufs, num_planes);
+    }
+    // Recompute final MC data if required
+    if (x->recalc_luma_mc_data == 1) {
+      // Recomputing final luma MC data is required only if the same was skipped
+      // in either of the directions  Condition below is necessary, but not
+      // sufficient
+      assert((skip_hor == 1) || (skip_ver == 1));
+      const int mi_row = xd->mi_row;
+      const int mi_col = xd->mi_col;
+      av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
+                                    AVM_PLANE_Y, AVM_PLANE_Y);
+    }
   }
   x->pred_sse[ref_frame] = (unsigned int)(rd_stats_luma.sse >> 4);
 

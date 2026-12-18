@@ -1178,88 +1178,25 @@ static int collocated_block_matches(const uint16_t *cur, const uint16_t *ref,
 int av2_is_integer_mv(const YV12_BUFFER_CONFIG *cur_picture,
                       const YV12_BUFFER_CONFIG *last_picture,
                       ForceIntegerMVInfo *const force_intpel_info) {
+  (void)force_intpel_info;
   avm_clear_system_state();
-  // check use hash ME
-  int k;
-
   const int block_size = FORCE_INT_MV_DECISION_BLOCK_SIZE;
-  const double threshold_current = 0.8;
-  const double threshold_average = 0.95;
-  const int max_history_size = 32;
-  int T = 0;  // total block
-  int C = 0;  // match with collocated block
-  int S = 0;  // smooth region but not match with collocated block
-
   const int pic_width = cur_picture->y_width;
   const int pic_height = cur_picture->y_height;
+  const uint16_t *const cur_y = cur_picture->y_buffer;
+  const uint16_t *const ref_y = last_picture->y_buffer;
+  const int stride_cur = cur_picture->y_stride;
+  const int stride_ref = last_picture->y_stride;
   for (int i = 0; i + block_size <= pic_height; i += block_size) {
     for (int j = 0; j + block_size <= pic_width; j += block_size) {
-      const int x_pos = j;
-      const int y_pos = i;
-      T++;
-
-      // check whether collocated block match with current
-      uint16_t *p_cur = cur_picture->y_buffer;
-      uint16_t *p_ref = last_picture->y_buffer;
-      int stride_cur = cur_picture->y_stride;
-      int stride_ref = last_picture->y_stride;
-      p_cur += (y_pos * stride_cur + x_pos);
-      p_ref += (y_pos * stride_ref + x_pos);
-
-      if (collocated_block_matches(p_cur, p_ref, block_size, stride_cur,
-                                   stride_ref)) {
-        C++;
-        continue;
-      }
-
-      if (av2_hash_is_horizontal_perfect(cur_picture, block_size, x_pos,
-                                         y_pos) ||
-          av2_hash_is_vertical_perfect(cur_picture, block_size, x_pos, y_pos)) {
-        S++;
-        continue;
+      if (!collocated_block_matches(cur_y + i * stride_cur + j,
+                                    ref_y + i * stride_ref + j, block_size,
+                                    stride_cur, stride_ref)) {
+        return 0;
       }
     }
   }
-
-  assert(T > 0);
-  double cs_rate = ((double)(C + S)) / ((double)(T));
-
-  force_intpel_info->cs_rate_array[force_intpel_info->rate_index] = cs_rate;
-
-  force_intpel_info->rate_index =
-      (force_intpel_info->rate_index + 1) % max_history_size;
-  force_intpel_info->rate_size++;
-  force_intpel_info->rate_size =
-      AVMMIN(force_intpel_info->rate_size, max_history_size);
-
-  if (cs_rate < threshold_current) {
-    return 0;
-  }
-
-  if (C == T) {
-    return 1;
-  }
-
-  double cs_average = 0.0;
-
-  for (k = 0; k < force_intpel_info->rate_size; k++) {
-    cs_average += force_intpel_info->cs_rate_array[k];
-  }
-  cs_average /= force_intpel_info->rate_size;
-
-  if (cs_average < threshold_average) {
-    return 0;
-  }
-
-  if ((T - C - S) < 0) {
-    return 1;
-  }
-
-  if (cs_average > 1.01) {
-    return 1;
-  }
-
-  return 0;
+  return 1;
 }
 
 void av2_set_mb_ssim_rdmult_scaling(AV2_COMP *cpi) {

@@ -1852,7 +1852,7 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
   const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type.primary_tx);
   const int16_t *const scan = scan_order->scan;
   uint8_t levels_buf[TX_PAD_2D];
-  uint8_t *const levels = set_levels(levels_buf, width);
+  uint8_t *levels = NULL;
   DECLARE_ALIGNED(16, int8_t, coeff_contexts[MAX_TX_SQUARE]);
   const int eob_multi_size = txsize_log2_minus4[tx_size];
   const LV_MAP_EOB_COST *const eob_costs =
@@ -1938,9 +1938,53 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
     return cost;
   }
 
-  av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
-  av2_get_nz_map_contexts(levels, scan, eob, tx_size, tx_class, coeff_contexts,
-                          plane);
+  bool use_short_levels = false;
+  if (eob <= 4) {
+    const int stride = width + TX_PAD_HOR;
+    bool fits = true;
+    for (int i = 0; i < eob; ++i) {
+      const int pos = scan[i];
+      if ((pos >> bwl) >= 4 || (pos & ((1 << bwl) - 1)) >= 4) {
+        fits = false;
+        break;
+      }
+    }
+    if (fits) {
+      // The scan prefix of a short block lives in the top-left 4x4. Context
+      // neighbors reach at most four rows/columns beyond a position, so an
+      // 8-row zeroed window with the normal stride is sufficient.
+      use_short_levels = true;
+      levels = levels_buf;
+      memset(levels_buf, 0, (size_t)(8 * stride));
+      for (int i = 0; i < eob; ++i) {
+        const int pos = scan[i];
+        const int row = pos >> bwl;
+        const int col = pos - (row << bwl);
+        const tran_low_t v = qcoeff[pos];
+        const int a = v < 0 ? -v : v;
+        levels[row * stride + col] =
+            (uint8_t)(a > INT8_MAX ? INT8_MAX : a);
+      }
+      for (int i = 0; i < eob - 1; ++i) {
+        const int pos = scan[i];
+        if (plane > 0) {
+          coeff_contexts[pos] = get_nz_map_ctx_chroma(
+              levels, pos, bwl, height, i, 0, tx_class, plane);
+        } else {
+          coeff_contexts[pos] =
+              get_nz_map_ctx(levels, pos, bwl, height, i, 0, tx_class, plane);
+        }
+      }
+      coeff_contexts[scan[eob - 1]] =
+          (int8_t)get_lower_levels_ctx_eob(bwl, height, eob - 1);
+    }
+  }
+  if (!use_short_levels) {
+    levels = set_levels(levels_buf, width);
+    av2_txb_init_levels_txb(qcoeff, width, height, levels, scan, eob);
+    av2_get_nz_map_contexts(levels, scan, eob, tx_size, tx_class,
+                            coeff_contexts, plane);
+  }
 
   const int(*lps_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
       coeff_costs->lps_cost;

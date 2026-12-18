@@ -55,7 +55,6 @@
 #define INTRA_MODE_PENALTY 1024
 #define NEW_MV_MODE_PENALTY 32
 #define DARK_THRESH 64
-#define LOW_MOTION_ERROR_THRESH 25
 
 #define NCOUNT_INTRA_THRESH 8192
 #define NCOUNT_INTRA_FACTOR 3
@@ -464,9 +463,8 @@ static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride) {
 static int firstpass_intra_prediction(
     AV2_COMP *cpi, ThreadData *td, YV12_BUFFER_CONFIG *const this_frame,
     const TileInfo *const tile, const int mb_row, const int mb_col,
-    const int y_offset, const int uv_offset, const int src_yoffset,
-    const BLOCK_SIZE fp_block_size, const int qindex,
-    FRAME_STATS *const stats) {
+    const int y_offset, const int uv_offset, const BLOCK_SIZE fp_block_size,
+    const int qindex, FRAME_STATS *const stats) {
   const AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
   const SequenceHeader *const seq_params = &cm->seq_params;
@@ -502,100 +500,17 @@ static int firstpass_intra_prediction(
   xd->mi[0]->tx_size =
       use_dc_pred ? (bsize >= fp_block_size ? TX_16X16 : TX_8X8) : TX_4X4;
 
-  int this_intra_error;
-  int use_intra_estimate = 0;
-  int estimated_intra_error = 0;
-  if (!frame_is_intra_only(cm) && cpi->unscaled_last_source != NULL) {
-    const int bw = mi_width << MI_SIZE_LOG2;
-    const int bh = mi_height << MI_SIZE_LOG2;
-    const int src_stride = x->plane[0].src.stride;
-    const uint16_t *const src_buf = x->plane[0].src.buf;
-    const uint16_t *const prev_buf =
-        cpi->unscaled_last_source->y_buffer + src_yoffset;
-    const int prev_stride = cpi->unscaled_last_source->y_stride;
-    uint64_t sse = 0;
-    for (int yy = 0; yy < bh; ++yy) {
-      const uint16_t *sr = src_buf + yy * src_stride;
-      const uint16_t *pr = prev_buf + yy * prev_stride;
-      for (int xx = 0; xx < bw; ++xx) {
-        const int d = (int)sr[xx] - (int)pr[xx];
-        sse += (uint64_t)(d * d);
-      }
-    }
-    int raw_err = INT_MAX;
-    switch (seq_params->bit_depth) {
-      case AVM_BITS_8: raw_err = (int)(uint32_t)sse; break;
-      case AVM_BITS_10:
-        raw_err = (int)(uint32_t)ROUND_POWER_OF_TWO(sse, 4);
-        break;
-      case AVM_BITS_12:
-        raw_err = (int)(uint32_t)ROUND_POWER_OF_TWO(sse, 8);
-        break;
-      default: break;
-    }
-    if (raw_err <= LOW_MOTION_ERROR_THRESH) {
-      int bsum = 0;
-      int bcount = 0;
-      if (mb_row > 0) {
-        const uint16_t *top = src_buf - src_stride;
-        for (int xx = 0; xx < bw; ++xx) {
-          bsum += top[xx];
-          ++bcount;
-        }
-      }
-      if (mb_col > 0) {
-        for (int yy = 0; yy < bh; ++yy) {
-          bsum += src_buf[yy * src_stride - 1];
-          ++bcount;
-        }
-      }
-      int bmean = 0;
-      if (bcount > 0) {
-        bmean = (bsum + bcount / 2) / bcount;
-      } else {
-        int64_t ssum = 0;
-        for (int yy = 0; yy < bh; ++yy) {
-          const uint16_t *sr = src_buf + yy * src_stride;
-          for (int xx = 0; xx < bw; ++xx) ssum += sr[xx];
-        }
-        bmean = (int)((ssum + (bw * bh) / 2) / (bw * bh));
-      }
-      int64_t dc_err = 0;
-      for (int yy = 0; yy < bh; ++yy) {
-        const uint16_t *sr = src_buf + yy * src_stride;
-        for (int xx = 0; xx < bw; ++xx) {
-          const int d = (int)sr[xx] - bmean;
-          dc_err += (int64_t)d * d;
-        }
-      }
-      int est = 0;
-      switch (seq_params->bit_depth) {
-        case AVM_BITS_8: est = (int)dc_err; break;
-        case AVM_BITS_10: est = (int)(dc_err >> 4); break;
-        case AVM_BITS_12: est = (int)(dc_err >> 8); break;
-        default: break;
-      }
-      if (est >= raw_err * 4 + 32) {
-        estimated_intra_error = est;
-        use_intra_estimate = 1;
-      }
-    }
-  }
-  if (use_intra_estimate) {
-    this_intra_error = estimated_intra_error;
-  } else {
-    av2_encode_intra_block_plane(cpi, x, bsize, 0, DRY_RUN_NORMAL, 0);
-    this_intra_error = avm_get_mb_ss(x->plane[0].src_diff);
-    switch (seq_params->bit_depth) {
-      case AVM_BITS_8: break;
-      case AVM_BITS_10: this_intra_error >>= 4; break;
-      case AVM_BITS_12: this_intra_error >>= 8; break;
-      default:
-        assert(0 &&
-               "seq_params->bit_depth should be AVM_BITS_8, "
-               "AVM_BITS_10 or AVM_BITS_12");
-        return -1;
-    }
+  av2_encode_intra_block_plane(cpi, x, bsize, 0, DRY_RUN_NORMAL, 0);
+  int this_intra_error = avm_get_mb_ss(x->plane[0].src_diff);
+  switch (seq_params->bit_depth) {
+    case AVM_BITS_8: break;
+    case AVM_BITS_10: this_intra_error >>= 4; break;
+    case AVM_BITS_12: this_intra_error >>= 8; break;
+    default:
+      assert(0 &&
+             "seq_params->bit_depth should be AVM_BITS_8, "
+             "AVM_BITS_10 or AVM_BITS_12");
+      return -1;
   }
 
   if (this_intra_error < UL_INTRA_THRESH) {
@@ -774,6 +689,7 @@ static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
       row_side * mv_row_sign + col_side * mv_col_sign;
 }
 
+#define LOW_MOTION_ERROR_THRESH 25
 #define NOISE_MOTION_ERROR_CAP 65536
 #define NOISE_SAMPLE_COLS 8
 #define NOISE_SAMPLE_ROWS 4
@@ -1729,7 +1645,7 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     mb_stats->image_data_start_row = INVALID_ROW;
     int this_intra_error = firstpass_intra_prediction(
         cpi, td, this_frame, tile, mb_row, mb_col, recon_yoffset,
-        recon_uvoffset, src_yoffset, fp_block_size, qindex, mb_stats);
+        recon_uvoffset, fp_block_size, qindex, mb_stats);
 
     if (!frame_is_intra_only(cm)) {
       const int this_inter_error = firstpass_inter_prediction(

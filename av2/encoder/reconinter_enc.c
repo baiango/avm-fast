@@ -295,88 +295,6 @@ void av2_enc_calc_subpel_params(const MV *const src_mv,
   *src_stride = pre_buf->stride;
 }
 
-
-static int screen_compound_luma_large(const AV2_COMMON *cm, MACROBLOCKD *xd,
-                                      MB_MODE_INFO *mbmi, int mi_row, int mi_col,
-                                      BLOCK_SIZE bsize, const BUFFER_SET *ctx) {
-  if (!ctx || !ctx->plane[AVM_PLANE_Y] || !has_second_ref(mbmi)) return 0;
-  if (is_tip_ref_frame(mbmi->ref_frame[0]) ||
-      is_intrabc_block(mbmi, xd->tree_type))
-    return 0;
-  if (mbmi->bawp_flag[0] || mbmi->bawp_flag[1] || mbmi->refinemv_flag)
-    return 0;
-  if (mbmi->interinter_comp.type != COMPOUND_AVERAGE ||
-      mbmi->motion_mode != SIMPLE_TRANSLATION)
-    return 0;
-  if (get_cwp_idx(mbmi) != CWP_EQUAL) return 0;
-  if (is_global_mv_block(mbmi, xd->global_motion[mbmi->ref_frame[0]].wmtype) ||
-      is_global_mv_block(mbmi, xd->global_motion[mbmi->ref_frame[1]].wmtype))
-    return 0;
-  if (av2_is_scaled(xd->block_ref_scale_factors[0]) ||
-      av2_is_scaled(xd->block_ref_scale_factors[1]))
-    return 0;
-  if (is_optflow_refinement_enabled(cm, xd, mbmi, AVM_PLANE_Y, 0)) return 0;
-  if (use_border_aware_compound(cm, xd, mbmi) &&
-      cm->features.enable_imp_msk_bld && mbmi->cwp_idx == CWP_EQUAL)
-    return 0;
-  const int bw = block_size_wide[bsize];
-  const int bh = block_size_high[bsize];
-  if (bw < 32 || bh < 32) return 0;
-  if (cm->current_frame.pyramid_level < 2) return 0;
-  const PredictionSseCache *const cache = &av2_pred_sse_cache;
-  if (!cache->valid || !cache->src_buf || cache->width != bw ||
-      cache->height != bh || cache->bd != xd->bd)
-    return 0;
-  const int strip_h = bh >= 64 ? 16 : 8;
-  const int band_y[2] = { strip_h, bh - 2 * strip_h };
-  if (band_y[1] <= band_y[0]) return 0;
-  uint16_t band_pred[16 * MAX_SB_SIZE];
-  const struct macroblockd_plane *const pd = &xd->plane[AVM_PLANE_Y];
-  const int mi_x = mi_col * MI_SIZE;
-  const int mi_y = mi_row * MI_SIZE;
-  InterPredParams ip[2];
-  for (int ref = 0; ref < 2; ++ref) {
-    av2_init_inter_params(&ip[ref], bw, strip_h, mi_y, mi_x, 0, 0, xd->bd, 0,
-                          xd->block_ref_scale_factors[ref], &pd->pre[ref],
-                          mbmi->interp_fltr);
-    ip[ref].original_pu_width = bw;
-    ip[ref].original_pu_height = bh;
-    av2_init_comp_mode(&ip[ref]);
-    ip[ref].conv_params = get_conv_params_no_round(
-        ref, AVM_PLANE_Y, xd->tmp_conv_dst, MAX_SB_SIZE, 1, xd->bd);
-  }
-  uint64_t sse_sum = 0;
-  for (int b = 0; b < 2; ++b) {
-    const int y = band_y[b];
-    for (int ref = 0; ref < 2; ++ref) {
-      ip[ref].pix_row = mi_y + y;
-      ip[ref].pix_col = mi_x;
-      const MV mv = mbmi->mv[ref].as_mv;
-      const MV mv_1_16th = convert_mv_to_1_16th_pel(&mv);
-      av2_build_one_inter_predictor(band_pred, bw, &mv_1_16th, &ip[ref], xd,
-                                    mi_x, mi_y + y, ref, NULL,
-                                    av2_enc_calc_subpel_params);
-    }
-    const uint16_t *srcp = cache->src_buf + y * cache->src_stride;
-    for (int yy = 0; yy < strip_h; ++yy) {
-      for (int xx = 0; xx < bw; ++xx) {
-        const int diff =
-            (int)band_pred[yy * bw + xx] - (int)srcp[yy * cache->src_stride + xx];
-        sse_sum += (uint64_t)(diff * diff);
-      }
-    }
-  }
-  const int shift = 2 * (xd->bd - 8);
-  const uint64_t band_norm =
-      shift > 0 ? (sse_sum + (1ULL << (shift - 1))) >> shift : sse_sum;
-  const uint64_t band_pix = (uint64_t)2 * bw * strip_h;
-  const uint64_t block_pix = (uint64_t)bw * bh;
-  if (band_norm * block_pix > 3ULL * (uint64_t)cache->sse_norm * band_pix) {
-    return 1;
-  }
-  return 0;
-}
-
 void av2_enc_build_one_inter_predictor(uint16_t *dst, int dst_stride,
                                        const MV *src_mv,
                                        InterPredParams *inter_pred_params) {
@@ -402,11 +320,6 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                    const BUFFER_SET *ctx, BLOCK_SIZE bsize,
                                    int plane_from, int plane_to) {
   MB_MODE_INFO *mbmi = xd->mi[0];
-  if (plane_from == AVM_PLANE_Y && plane_to == AVM_PLANE_Y &&
-      screen_compound_luma_large(cm, xd, mbmi, mi_row, mi_col, bsize, ctx)) {
-    av2_pred_sse_cache.valid = 0;
-    return;
-  }
   InterpFilter saved_fltr = mbmi->interp_fltr;
   int approx_bilinear = 0;
   if (plane_from == AVM_PLANE_Y && plane_to == AVM_PLANE_Y &&

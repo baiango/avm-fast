@@ -112,11 +112,23 @@ static void get_tmvp_mv_accum(const AV2_COMMON *cm, int mi_row, int mi_col,
   }
 }
 
+static AVM_INLINE int tmvp_div_pow2(int value, int shift) {
+  if (value >= 0) return value >> shift;
+  return -((int)((unsigned int)(-(value + 1)) + 1u) >> shift);
+}
+
 static MV tmvp_mv_from_accum(const TmvpAccum *acc) {
   MV avg = { 0, 0 };
   if (acc->count > 0) {
-    avg.row = acc->sum_row / acc->count;
-    avg.col = acc->sum_col / acc->count;
+    const unsigned int count = (unsigned int)acc->count;
+    if ((count & (count - 1)) == 0) {
+      const int shift = __builtin_ctz(count);
+      avg.row = tmvp_div_pow2(acc->sum_row, shift);
+      avg.col = tmvp_div_pow2(acc->sum_col, shift);
+    } else {
+      avg.row = acc->sum_row / acc->count;
+      avg.col = acc->sum_col / acc->count;
+    }
   }
   return avg;
 }

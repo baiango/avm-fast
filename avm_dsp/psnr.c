@@ -86,51 +86,74 @@ static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
   uint64x2_t tail64 = vdupq_n_u64(0);
   for (int y = 0; y < height; ++y) {
     int x = 0;
-    while (x + 16 <= width) {
-      const int16x8_t d0 = vsubq_s16(
-          vreinterpretq_s16_u16(vld1q_u16(a + x)),
-          vreinterpretq_s16_u16(vld1q_u16(b + x)));
-      const int16x8_t d1 = vsubq_s16(
-          vreinterpretq_s16_u16(vld1q_u16(a + x + 8)),
-          vreinterpretq_s16_u16(vld1q_u16(b + x + 8)));
-      const int16x4_t d0l = vget_low_s16(d0);
-      const int16x4_t d1l = vget_low_s16(d1);
-      q0 = vmlal_s16(q0, d0l, d0l);
-      q1 = vmlal_high_s16(q1, d0, d0);
-      q2 = vmlal_s16(q2, d1l, d1l);
-      q3 = vmlal_high_s16(q3, d1, d1);
-      x += 16;
-      pending += 2;
-      if (pending >= 32) {
+    while (x + 8 <= width) {
+      if (pending == 0 && width - x >= 256) {
+        // Consume complete 32-vector groups with a fixed trip count.
+        for (int i = 0; i < 16; ++i) {
+          const int16x8_t d0 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(a + x)),
+              vreinterpretq_s16_u16(vld1q_u16(b + x)));
+          const int16x8_t d1 = vsubq_s16(
+              vreinterpretq_s16_u16(vld1q_u16(a + x + 8)),
+              vreinterpretq_s16_u16(vld1q_u16(b + x + 8)));
+          const int16x4_t d0l = vget_low_s16(d0);
+          const int16x4_t d1l = vget_low_s16(d1);
+          q0 = vmlal_s16(q0, d0l, d0l);
+          q1 = vmlal_high_s16(q1, d0, d0);
+          q2 = vmlal_s16(q2, d1l, d1l);
+          q3 = vmlal_high_s16(q3, d1, d1);
+          x += 16;
+        }
         sse64 = highbd_sse_flush(sse64, q0, q1, q2, q3);
         q0 = vdupq_n_s32(0);
         q1 = vdupq_n_s32(0);
         q2 = vdupq_n_s32(0);
         q3 = vdupq_n_s32(0);
-        pending = 0;
-      }
-    }
-    if (x + 8 <= width) {
-      const int16x8_t d = vsubq_s16(
-          vreinterpretq_s16_u16(vld1q_u16(a + x)),
-          vreinterpretq_s16_u16(vld1q_u16(b + x)));
-      const int16x4_t dl = vget_low_s16(d);
-      if (pending & 1) {
-        q2 = vmlal_s16(q2, dl, dl);
-        q3 = vmlal_high_s16(q3, d, d);
+      } else if (x + 16 <= width) {
+        const int16x8_t d0 = vsubq_s16(
+            vreinterpretq_s16_u16(vld1q_u16(a + x)),
+            vreinterpretq_s16_u16(vld1q_u16(b + x)));
+        const int16x8_t d1 = vsubq_s16(
+            vreinterpretq_s16_u16(vld1q_u16(a + x + 8)),
+            vreinterpretq_s16_u16(vld1q_u16(b + x + 8)));
+        const int16x4_t d0l = vget_low_s16(d0);
+        const int16x4_t d1l = vget_low_s16(d1);
+        q0 = vmlal_s16(q0, d0l, d0l);
+        q1 = vmlal_high_s16(q1, d0, d0);
+        q2 = vmlal_s16(q2, d1l, d1l);
+        q3 = vmlal_high_s16(q3, d1, d1);
+        x += 16;
+        pending += 2;
+        if (pending >= 32) {
+          sse64 = highbd_sse_flush(sse64, q0, q1, q2, q3);
+          q0 = vdupq_n_s32(0);
+          q1 = vdupq_n_s32(0);
+          q2 = vdupq_n_s32(0);
+          q3 = vdupq_n_s32(0);
+          pending = 0;
+        }
       } else {
-        q0 = vmlal_s16(q0, dl, dl);
-        q1 = vmlal_high_s16(q1, d, d);
-      }
-      x += 8;
-      ++pending;
-      if (pending >= 32) {
-        sse64 = highbd_sse_flush(sse64, q0, q1, q2, q3);
-        q0 = vdupq_n_s32(0);
-        q1 = vdupq_n_s32(0);
-        q2 = vdupq_n_s32(0);
-        q3 = vdupq_n_s32(0);
-        pending = 0;
+        const int16x8_t d = vsubq_s16(
+            vreinterpretq_s16_u16(vld1q_u16(a + x)),
+            vreinterpretq_s16_u16(vld1q_u16(b + x)));
+        const int16x4_t dl = vget_low_s16(d);
+        if (pending & 1) {
+          q2 = vmlal_s16(q2, dl, dl);
+          q3 = vmlal_high_s16(q3, d, d);
+        } else {
+          q0 = vmlal_s16(q0, dl, dl);
+          q1 = vmlal_high_s16(q1, d, d);
+        }
+        x += 8;
+        ++pending;
+        if (pending >= 32) {
+          sse64 = highbd_sse_flush(sse64, q0, q1, q2, q3);
+          q0 = vdupq_n_s32(0);
+          q1 = vdupq_n_s32(0);
+          q2 = vdupq_n_s32(0);
+          q3 = vdupq_n_s32(0);
+          pending = 0;
+        }
       }
     }
     if (x + 4 <= width) {

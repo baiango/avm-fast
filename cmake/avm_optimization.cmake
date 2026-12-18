@@ -24,6 +24,13 @@ set(AVM_NEON_INTRIN_MTUNE
     CACHE STRING
           "Optional -mtune=<cpu> for NEON intrinsic objects (empty=off, auto=probe).")
 
+# Opt-in: compile the large NEON high-bit-depth convolution object natively
+# instead of through ThinLTO, leaving the rest of the library in ThinLTO.
+set(AVM_NATIVE_NEON_CONVOLVE
+    OFF
+    CACHE BOOL
+          "Compile av2/common/arm/highbd_convolve_neon.c outside ThinLTO.")
+
 function(avm_resolve_apple_mtune out requested)
   set(${out}
       ""
@@ -109,6 +116,15 @@ function(add_intrinsics_object_library flag opt_name target_to_update sources)
   set(target_name ${target_to_update}_${opt_name}_intrinsics)
   add_library(${target_name} OBJECT ${${sources}})
   set_property(TARGET ${target_name} PROPERTY FOLDER ${AVM_TARGET_CPU})
+
+  if(AVM_NATIVE_NEON_CONVOLVE
+     AND NOT MSVC
+     AND "${opt_name}" STREQUAL "neon"
+     AND "${target_to_update}" STREQUAL "avm_av2_common")
+    set_source_files_properties(
+      "${AVM_ROOT}/av2/common/arm/highbd_convolve_neon.c"
+      PROPERTIES COMPILE_OPTIONS "-fno-lto")
+  endif()
 
   # Clang/CL requires the -mXXX flag. The MSVC version is not granular enough.
   if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")

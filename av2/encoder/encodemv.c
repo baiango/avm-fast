@@ -420,6 +420,59 @@ static INLINE int pack_shell_cost(int price, int context_index) {
   return price | (context_index << MV_SHELL_CTX_SHIFT);
 }
 
+// Highest class uses at most 2^(MAX_NUM_SHELL_CLASS/2) entries per half.
+#define MV_SHELL_HALF_MAX (1 << (MAX_NUM_SHELL_CLASS / 2))
+
+// Fill one shell class from two half tables: compute the subset sums of the
+// low and high offset bits independently into tiny stack tables, then write
+// each destination entry once by broadcasting each high sum over the low
+// vector.  This replaces the in-place doubling recurrence, which rewrote the
+// whole prefix on every bit level.
+static void fill_shell_class_range(int *dst, int valid_count, int shell_class,
+                                   int cls_cost, const int (*bit_cost)[2],
+                                   int context_index) {
+  assert(shell_class >= 2);
+  assert(valid_count >= 2);
+  int low_cost[MV_SHELL_HALF_MAX];
+  int high_cost[MV_SHELL_HALF_MAX];
+  const int low_bits = shell_class / 2;
+  const int high_bits = shell_class - low_bits;
+  const int low_count = 1 << low_bits;
+  const int high_count = 1 << high_bits;
+  int base_cost = cls_cost;
+  int delta[SHELL_INT_OFFSET_BIT];
+  for (int bit = 0; bit < shell_class; ++bit) {
+    const int cost0 = bit_cost[bit][0];
+    base_cost += cost0;
+    delta[bit] = bit_cost[bit][1] - cost0;
+  }
+  low_cost[0] = 0;
+  int size = 1;
+  for (int bit = 0; bit < low_bits; ++bit) {
+    const int d = delta[bit];
+    for (int off = 0; off < size; ++off) low_cost[off + size] = low_cost[off] + d;
+    size <<= 1;
+  }
+  high_cost[0] = 0;
+  size = 1;
+  for (int bit = low_bits; bit < shell_class; ++bit) {
+    const int d = delta[bit];
+    for (int off = 0; off < size; ++off)
+      high_cost[off + size] = high_cost[off] + d;
+    size <<= 1;
+  }
+  const int base_packed =
+      base_cost + (context_index << MV_SHELL_CTX_SHIFT);
+  int written = 0;
+  for (int hj = 0; hj < high_count && written < valid_count; ++hj) {
+    const int high_base = base_packed + high_cost[hj];
+    int n = valid_count - written;
+    if (n > low_count) n = low_count;
+    for (int li = 0; li < n; ++li) dst[written + li] = high_base + low_cost[li];
+    written += n;
+  }
+}
+
 void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                                  MvSubpelPrecision precision,
                                  IntraBCMvCosts *dv_costs, int is_ibc) {
@@ -654,8 +707,8 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
   }
 
   // Higher classes code the offset as one binary bit per level, with a
-  // context per bit position.  Build each class range by doubling the solved
-  // prefix and adding the next zero or one bit cost.
+  // context per bit position.  Build each class range from independent low
+  // and high half tables, then write each shell entry once.
   for (int shell_class = 3; shell_class < check_num_mv_class; ++shell_class) {
     const int base = 1 << shell_class;
     const int count = 1 << shell_class;
@@ -663,60 +716,25 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
     const int context_index = shell_class < NUM_CTX_COL_MV_INDEX
                                   ? shell_class
                                   : NUM_CTX_COL_MV_INDEX - 1;
-    if (base + count - 1 <= max_shell_idx) {
-      int *const dst = shell_cost + base;
-      const int cls_cost = shell_class_cost[shell_class];
-      dst[0] = pack_shell_cost(
-          cls_cost + shell_offset_other_class_cost[0][0][0], context_index);
-      dst[1] = pack_shell_cost(
-          cls_cost + shell_offset_other_class_cost[0][0][1], context_index);
-      int size = 2;
-      for (int bit = 1; bit < shell_class; ++bit) {
-        const int cost0 = shell_offset_other_class_cost[0][bit][0];
-        const int cost1 = shell_offset_other_class_cost[0][bit][1];
-        for (int off = 0; off < size; ++off) {
-          const int prefix = dst[off];
-          dst[off] = prefix + cost0;
-          dst[off + size] = prefix + cost1;
-        }
-        size <<= 1;
-      }
+    const int valid_count = AVMMIN(count, max_shell_idx - base + 1);
+    int *const dst = shell_cost + base;
+    const int cls_cost = shell_class_cost[shell_class];
+    if (valid_count >= 2) {
+      fill_shell_class_range(dst, valid_count, shell_class, cls_cost,
+                             shell_offset_other_class_cost[0], context_index);
     } else {
-      // The finest precision's last class is truncated by one entry; build
-      // the valid prefix with the same doubling recurrence, omitting the
-      // out-of-range upper tail.
-      const int valid_count = max_shell_idx - base + 1;
-      int *const dst = shell_cost + base;
-      const int cls_cost = shell_class_cost[shell_class];
-      if (valid_count >= 2) {
-        dst[0] = pack_shell_cost(
-            cls_cost + shell_offset_other_class_cost[0][0][0], context_index);
-        dst[1] = pack_shell_cost(
-            cls_cost + shell_offset_other_class_cost[0][0][1], context_index);
-        int size = 2;
-        for (int bit = 1; bit < shell_class; ++bit) {
-          const int cost0 = shell_offset_other_class_cost[0][bit][0];
-          const int cost1 = shell_offset_other_class_cost[0][bit][1];
-          int upper = valid_count - size;
-          if (upper > size) upper = size;
-          for (int off = 0; off < size; ++off) {
-            const int prefix = dst[off];
-            dst[off] = prefix + cost0;
-            if (off < upper) dst[off + size] = prefix + cost1;
-          }
-          size <<= 1;
+      // Only the first offset of a class can remain when the table ends
+      // inside the class (finest precision's last class is truncated by one
+      // entry; retain the direct path for any smaller valid prefix).
+      for (int shell_index = base; shell_index <= max_shell_idx;
+           ++shell_index) {
+        int cost = cls_cost;
+        int shell_cls_offset = shell_index - base;
+        for (int i = 0; i < shell_class; ++i) {
+          cost += shell_offset_other_class_cost[0][i]
+                                              [(shell_cls_offset >> i) & 1];
         }
-      } else {
-        for (int shell_index = base; shell_index <= max_shell_idx;
-             ++shell_index) {
-          int cost = cls_cost;
-          int shell_cls_offset = shell_index - base;
-          for (int i = 0; i < shell_class; ++i) {
-            cost += shell_offset_other_class_cost[0][i]
-                                                [(shell_cls_offset >> i) & 1];
-          }
-          shell_cost[shell_index] = pack_shell_cost(cost, context_index);
-        }
+        shell_cost[shell_index] = pack_shell_cost(cost, context_index);
       }
     }
   }

@@ -996,26 +996,6 @@ static AVM_INLINE void tpl_model_store(TplDepStats *tpl_stats_ptr, int mi_row,
   }
 }
 
-static AVM_INLINE int tpl_frame_has_low_dependency(
-    const TplDepFrame *tpl_frame, const TplParams *tpl_data) {
-  const TplDepStats *const stats = tpl_frame->tpl_stats_ptr;
-  if (stats == NULL) return 0;
-  const int shift = tpl_data->tpl_stats_block_mis_log2;
-  const int cell_step = 1 << shift;
-  const int rows = (tpl_frame->mi_rows + cell_step - 1) >> shift;
-  const int cols = (tpl_frame->mi_cols + cell_step - 1) >> shift;
-  int64_t sum_intra = 0;
-  int64_t sum_inter = 0;
-  for (int row = 0; row < rows; ++row) {
-    const TplDepStats *const row_stats = &stats[row * tpl_frame->stride];
-    for (int col = 0; col < cols; ++col) {
-      sum_intra += row_stats[col].intra_cost;
-      sum_inter += row_stats[col].inter_cost;
-    }
-  }
-  return sum_intra > 0 && sum_inter * 8 < sum_intra;
-}
-
 // Reset the ref and source frame pointers of tpl_data.
 static AVM_INLINE void tpl_reset_src_ref_frames(TplParams *tpl_data) {
   for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
@@ -1494,25 +1474,12 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
                     cm->features.fr_mv_precision, &cpi->td.mb.mv_costs);
 
   // Backward propagation from tpl_group_frames to 1.
-  const int gop_length = get_gop_length(gf_group);
-  int analysis_end = tpl_gf_group_frames;
-  int low_dep_streak = 0;
   for (int frame_idx = gf_group->index; frame_idx < tpl_gf_group_frames;
        ++frame_idx) {
     if (gf_group->update_type[frame_idx] == INTNL_OVERLAY_UPDATE ||
         gf_group->update_type[frame_idx] == KFFLT_OVERLAY_UPDATE ||
         gf_group->update_type[frame_idx] == OVERLAY_UPDATE)
       continue;
-
-    // Distant lookahead frames beyond the current group are only useful when
-    // they carry dependency back to the group. On a stable shot where two
-    // consecutive extension frames are already well predicted from their
-    // references, stop adding farther analysis frames. Direct group frames
-    // and every direct reference of analyzed frames are kept.
-    if (frame_idx >= gop_length && low_dep_streak >= 2) {
-      analysis_end = frame_idx;
-      break;
-    }
 
     init_mc_flow_dispenser(cpi, frame_idx, pframe_qindex);
     if (mt_info->num_workers > 1) {
@@ -1525,16 +1492,9 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
 
     avm_extend_frame_borders(tpl_data->tpl_frame[frame_idx].rec_picture,
                              av2_num_planes(cm), 0);
-    if (frame_idx >= gop_length) {
-      if (tpl_frame_has_low_dependency(&tpl_data->tpl_frame[frame_idx],
-                                       tpl_data))
-        ++low_dep_streak;
-      else
-        low_dep_streak = 0;
-    }
   }
 
-  for (int frame_idx = analysis_end - 1; frame_idx >= gf_group->index;
+  for (int frame_idx = tpl_gf_group_frames - 1; frame_idx >= gf_group->index;
        --frame_idx) {
     if (gf_group->update_type[frame_idx] == INTNL_OVERLAY_UPDATE ||
         gf_group->update_type[frame_idx] == KFFLT_OVERLAY_UPDATE ||

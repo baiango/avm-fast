@@ -152,9 +152,6 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
       tmp_wm_params.wmtype = get_wmtype(&tmp_wm_params);
       tmp_wm_params.invalid = 0;
 
-      av2_get_shear_params(&tmp_wm_params,
-                           get_ref_scale_factors_const(cm, frame));
-
       // Skip models that we won't use (IDENTITY or TRANSLATION)
       //
       // For IDENTITY type models, we don't need to evaluate anything because
@@ -171,6 +168,9 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
                                          src_height)) {
         continue;
       }
+
+      av2_get_shear_params(&tmp_wm_params,
+                           get_ref_scale_factors_const(cm, frame));
 
       av2_compute_feature_segmentation_map(
           segment_map, segment_map_w, segment_map_h, src_width, src_height,

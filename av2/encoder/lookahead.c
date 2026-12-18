@@ -14,6 +14,7 @@
 
 #include "config/avm_config.h"
 
+#include "avm_ports/mem.h"
 #include "avm_scale/yv12config.h"
 #include "av2/common/common.h"
 #include "av2/encoder/encoder.h"
@@ -52,6 +53,60 @@ static void init_lookahead_image_geometry(YV12_BUFFER_CONFIG *img, int width,
   img->border = border;
   img->subsampling_x = subsampling_x;
   img->subsampling_y = subsampling_y;
+}
+
+// Returns true when av2_copy_and_extend_frame(src, dst) writes every sample of
+// a buffer allocated with the given geometry: the guaranteed copy-and-extend
+// footprint covers each plane's full stride and row count, and there is no
+// alignment shift or unwritten chroma plane. In that case the allocation does
+// not need to be zeroed first.
+static bool lookahead_plane_fully_covered(int plane_stride, int plane_rows,
+                                          int crop_width, int crop_height,
+                                          int extend_left, int extend_top,
+                                          int extend_right, int extend_bottom) {
+  if (crop_width <= 0 || crop_height <= 0) return false;
+  if (extend_left < 0 || extend_top < 0 || extend_right < 0 ||
+      extend_bottom < 0)
+    return false;
+  const int linesize = extend_left + crop_width + extend_right;
+  const int rows = extend_top + crop_height + extend_bottom;
+  return linesize == plane_stride && rows == plane_rows;
+}
+
+static bool lookahead_push_fills_whole_buffer(const YV12_BUFFER_CONFIG *src,
+                                              int width, int height, int ss_x,
+                                              int ss_y, int border,
+                                              int byte_alignment) {
+  if (byte_alignment != 0 || src->monochrome) return false;
+  if (src->subsampling_x != ss_x || src->subsampling_y != ss_y) return false;
+  const int aligned_width = (width + 7) & ~7;
+  const int aligned_height = (height + 7) & ~7;
+  const int y_stride = ((aligned_width + 2 * border) + 31) & ~31;
+  const int uv_stride = y_stride >> ss_x;
+  const int uv_height = aligned_height >> ss_y;
+  const int uv_border_h = border >> ss_y;
+  const int et_y = border;
+  const int el_y = border;
+  const int er_y =
+      AVMMAX(src->y_width + border, ALIGN_POWER_OF_TWO(src->y_width, 6)) -
+      src->y_crop_width;
+  const int eb_y =
+      AVMMAX(src->y_height + border, ALIGN_POWER_OF_TWO(src->y_height, 6)) -
+      src->y_crop_height;
+  if (!lookahead_plane_fully_covered(y_stride, aligned_height + 2 * border,
+                                     src->y_crop_width, src->y_crop_height,
+                                     el_y, et_y, er_y, eb_y))
+    return false;
+  const int et_uv = et_y >> ss_y;
+  const int el_uv = el_y >> ss_x;
+  const int eb_uv = eb_y >> ss_y;
+  const int er_uv = er_y >> ss_x;
+  // Both chroma planes share the same geometry and extent.
+  if (!lookahead_plane_fully_covered(uv_stride, uv_height + 2 * uv_border_h,
+                                     src->uv_crop_width, src->uv_crop_height,
+                                     el_uv, et_uv, er_uv, eb_uv))
+    return false;
+  return true;
 }
 
 void av2_lookahead_destroy(struct lookahead_ctx *ctx) {
@@ -152,10 +207,25 @@ int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
   if (buf->img.buffer_alloc == NULL) {
     YV12_BUFFER_CONFIG new_img;
     memset(&new_img, 0, sizeof(new_img));
-    if (avm_alloc_frame_buffer(&new_img, ctx->init_width, ctx->init_height,
-                               ctx->init_subsampling_x,
-                               ctx->init_subsampling_y, ctx->border_in_pixels,
-                               ctx->byte_alignment, ctx->alloc_pyramid)) {
+    // When the first push is known to overwrite the complete buffer, allocate
+    // without the full-plane clearing pass; all other cases keep it.
+    const bool defer_clear =
+        lookahead_push_fills_whole_buffer(
+            src, ctx->init_width, ctx->init_height, ctx->init_subsampling_x,
+            ctx->init_subsampling_y, ctx->border_in_pixels,
+            ctx->byte_alignment);
+    const int alloc_error =
+        defer_clear ? avm_alloc_frame_buffer_uncleared(
+                          &new_img, ctx->init_width, ctx->init_height,
+                          ctx->init_subsampling_x, ctx->init_subsampling_y,
+                          ctx->border_in_pixels, ctx->byte_alignment,
+                          ctx->alloc_pyramid)
+                    : avm_alloc_frame_buffer(
+                          &new_img, ctx->init_width, ctx->init_height,
+                          ctx->init_subsampling_x, ctx->init_subsampling_y,
+                          ctx->border_in_pixels, ctx->byte_alignment,
+                          ctx->alloc_pyramid);
+    if (alloc_error) {
       ctx->write_idx = old_write_idx;
       ctx->updated_idx = old_updated_idx;
       ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;

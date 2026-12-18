@@ -60,7 +60,7 @@ static int realloc_frame_buffer_aligned(
     const uint64_t yplane_size, const uint64_t uvplane_size,
     const int aligned_width, const int aligned_height, const int uv_width,
     const int uv_height, const int uv_stride, const int uv_border_w,
-    const int uv_border_h, bool alloc_pyramid) {
+    const int uv_border_h, bool alloc_pyramid, bool clear_buffer) {
   if (ybf) {
     const int avm_byte_align = (byte_alignment == 0) ? 1 : byte_alignment;
     const uint64_t frame_size = 2 * (yplane_size + 2 * uvplane_size);
@@ -133,7 +133,7 @@ static int realloc_frame_buffer_aligned(
       // This memset is needed for fixing valgrind error from C loop filter
       // due to access uninitialized memory in frame border. It could be
       // removed if border is totally removed.
-      memset(ybf->buffer_alloc, 0, ybf->buffer_alloc_sz);
+      if (clear_buffer) memset(ybf->buffer_alloc, 0, ybf->buffer_alloc_sz);
     }
 
     ybf->y_crop_width = width;
@@ -214,11 +214,11 @@ static int calc_stride_and_planesize(const int ss_x, const int ss_y,
   return 0;
 }
 
-int avm_realloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
-                             int ss_x, int ss_y, int border, int byte_alignment,
-                             avm_codec_frame_buffer_t *fb,
-                             avm_get_frame_buffer_cb_fn_t cb, void *cb_priv,
-                             bool alloc_pyramid) {
+static int realloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
+                                int ss_x, int ss_y, int border,
+                                int byte_alignment, avm_codec_frame_buffer_t *fb,
+                                avm_get_frame_buffer_cb_fn_t cb, void *cb_priv,
+                                bool alloc_pyramid, bool clear_buffer) {
 #if CONFIG_SIZE_LIMIT
   if (width > DECODE_WIDTH_LIMIT || height > DECODE_HEIGHT_LIMIT)
     return AVM_CODEC_MEM_ERROR;
@@ -244,9 +244,19 @@ int avm_realloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
         ybf, width, height, ss_x, ss_y, border, byte_alignment, fb, cb, cb_priv,
         y_stride, yplane_size, uvplane_size, aligned_width, aligned_height,
         uv_width, uv_height, uv_stride, uv_border_w, uv_border_h,
-        alloc_pyramid);
+        alloc_pyramid, clear_buffer);
   }
   return AVM_CODEC_MEM_ERROR;
+}
+
+int avm_realloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
+                             int ss_x, int ss_y, int border, int byte_alignment,
+                             avm_codec_frame_buffer_t *fb,
+                             avm_get_frame_buffer_cb_fn_t cb, void *cb_priv,
+                             bool alloc_pyramid) {
+  return realloc_frame_buffer(ybf, width, height, ss_x, ss_y, border,
+                              byte_alignment, fb, cb, cb_priv, alloc_pyramid,
+                              true);
 }
 
 int avm_alloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
@@ -254,12 +264,28 @@ int avm_alloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
                            bool alloc_pyramid) {
   if (ybf) {
     avm_free_frame_buffer(ybf);
-    return avm_realloc_frame_buffer(ybf, width, height, ss_x, ss_y, border,
-                                    byte_alignment, NULL, NULL, NULL,
-                                    alloc_pyramid);
+    return realloc_frame_buffer(ybf, width, height, ss_x, ss_y, border,
+                                byte_alignment, NULL, NULL, NULL,
+                                alloc_pyramid, true);
   }
   return AVM_CODEC_MEM_ERROR;
 }
+
+#if CONFIG_AV2_ENCODER
+// Allocate a fresh frame buffer without clearing its interior. Callers must
+// fill every byte of the frame buffer before publishing it.
+int avm_alloc_frame_buffer_uncleared(YV12_BUFFER_CONFIG *ybf, int width,
+                                     int height, int ss_x, int ss_y, int border,
+                                     int byte_alignment, bool alloc_pyramid) {
+  if (ybf) {
+    avm_free_frame_buffer(ybf);
+    return realloc_frame_buffer(ybf, width, height, ss_x, ss_y, border,
+                                byte_alignment, NULL, NULL, NULL,
+                                alloc_pyramid, false);
+  }
+  return AVM_CODEC_MEM_ERROR;
+}
+#endif  // CONFIG_AV2_ENCODER
 
 void avm_remove_metadata_from_frame_buffer(YV12_BUFFER_CONFIG *ybf) {
   if (ybf && ybf->metadata) {

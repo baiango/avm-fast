@@ -155,6 +155,14 @@ int avm_alloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width, int height,
                            int ss_x, int ss_y, int border, int byte_alignment,
                            bool alloc_pyramid);
 
+#if CONFIG_AV2_ENCODER
+// Allocates a frame buffer whose pixel storage is left uninitialized. The
+// caller must overwrite every byte before making the buffer visible.
+int avm_alloc_frame_buffer_uncleared(YV12_BUFFER_CONFIG *ybf, int width,
+                                     int height, int ss_x, int ss_y, int border,
+                                     int byte_alignment, bool alloc_pyramid);
+#endif  // CONFIG_AV2_ENCODER
+
 // Updates the yv12 buffer config with the frame buffer. |byte_alignment| must
 // be a power of 2, from 32 to 1024. 0 sets legacy alignment. If cb is not
 // NULL, then libavm is using the frame buffer callbacks to handle memory.

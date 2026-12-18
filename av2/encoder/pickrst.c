@@ -45,6 +45,13 @@
 
 #include "third_party/vector/vector.h"
 
+// Clear a Vector's element count without releasing its reserved storage, so
+// per-pass resets do not drop capacity back to the minimum.
+static AVM_INLINE void rst_vector_clear(Vector *vector) {
+  assert(vector != NULL);
+  vector->size = 0;
+}
+
 // Search level 0 - search all drl candidates
 // Search level 1 - search drl candidates 0 and the best one for the current RU
 // Search level 2 - search only the best drl candidate for the current RU
@@ -456,9 +463,9 @@ static AVM_INLINE void rsc_on_tile(void *priv, int idx_base, int tile_row,
 static AVM_INLINE void reset_rsc(RestSearchCtxt *rsc) {
   rsc->sse = 0;
   rsc->bits = 0;
-  avm_vector_clear(rsc->unit_stack);
-  avm_vector_clear(rsc->unit_indices);
-  avm_vector_clear(rsc->unit_offsets);
+  rst_vector_clear(rsc->unit_stack);
+  rst_vector_clear(rsc->unit_indices);
+  rst_vector_clear(rsc->unit_offsets);
 }
 
 static AVM_INLINE void init_rsc(RestSearchCtxt *rsc, int plane) {
@@ -2500,8 +2507,8 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
       // filter.
       Vector *current_unit_indices = rsc->unit_indices;
       Vector *current_unit_offsets = rsc->unit_offsets;
-      avm_vector_clear(current_unit_indices);
-      avm_vector_clear(current_unit_offsets);
+      rst_vector_clear(current_unit_indices);
+      rst_vector_clear(current_unit_offsets);
       populate_current_unit_indices(
           rsc, nsfilter_params, &token_wienerns_info_cand, begin_idx_cand,
           current_unit_stack, current_unit_indices, current_unit_offsets,
@@ -2592,8 +2599,8 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
         reset_unit_stack_dst_buffers(rsc, NULL, &rsc->tile_rect,
                                      &rui_merge_best);
       }
-      avm_vector_clear(current_unit_indices);
-      avm_vector_clear(current_unit_offsets);
+      rst_vector_clear(current_unit_indices);
+      rst_vector_clear(current_unit_offsets);
     }
     // Trial end
 
@@ -2680,7 +2687,7 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
         // We may be merging some c_ids but not this one.
         av2_add_to_wienerns_bank(&rsc->wienerns_bank, &rusi->wienerns_info,
                                  c_id);
-        // avm_vector_clear(current_unit_stack);
+        // rst_vector_clear(current_unit_stack);
         // avm_vector_push_back(current_unit_stack, &unit_snapshot);
       }
     }
@@ -3298,7 +3305,7 @@ static void gather_stats_rest_type(RestSearchCtxt *rsc, RestorationType rtype) {
   static const rest_unit_visitor_t funs[RESTORE_TYPES] = {
     NULL, NULL, gather_stats_wienerns, NULL
   };
-  if (rtype == RESTORE_WIENER_NONSEP) avm_vector_clear(rsc->wienerns_stats);
+  if (rtype == RESTORE_WIENER_NONSEP) rst_vector_clear(rsc->wienerns_stats);
 
   if (!funs[rtype]) return;
   if (rtype == RESTORE_WIENER_NONSEP && rsc->lfmt_nthreads > 1) {
@@ -4122,8 +4129,8 @@ static double optimize_frame_filters_with_rounding(
 
   Vector *current_unit_stack = rsc->unit_stack;
   Vector *current_unit_indices = rsc->unit_indices;
-  avm_vector_clear(current_unit_indices);
-  avm_vector_clear(current_unit_stack);
+  rst_vector_clear(current_unit_indices);
+  rst_vector_clear(current_unit_stack);
 
   WienerNonsepInfoBank tmp_bank = { 0 };
   initialize_bank_with_best_frame_filter_match(rsc, best_filter, &tmp_bank, 1);
@@ -4491,7 +4498,7 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
   RestorationInfo *rsi = &cm->rst_info[rsc->plane];
 
   assert(rsc->adjust_switchable_for_frame_filters == 0);
-  avm_vector_clear(rsc->wienerns_stats);
+  rst_vector_clear(rsc->wienerns_stats);
   rsi->restoration_unit_size = ru_size;
   av2_reset_restoration_struct(cm, rsi, rsc->plane != AVM_PLANE_Y);
 
@@ -4624,23 +4631,29 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   // Valgrind's warnings we initialise the array below.
   CHECK_MEM_ERROR(cm, rusi, avm_calloc(max_ru_count, sizeof(*rusi)));
 
+  // Bound every per-RU vector by the largest possible unit count for this
+  // frame so searches do not repeatedly reallocate and copy their storage.
+  // Snapshot entries are large (each embeds a filter bank), so reserve only
+  // a bounded prefix for them; ordinary growth checks remain in place.
+  const size_t ru_capacity = max_ru_count > 0 ? (size_t)max_ru_count : 1;
+  const size_t snapshot_capacity = AVMMIN(ru_capacity, (size_t)64);
   Vector *unit_stack;
   CHECK_MEM_ERROR(cm, unit_stack, avm_memalign(16, sizeof(*unit_stack)));
-  avm_vector_setup(unit_stack, /*capacity=*/1,
+  avm_vector_setup(unit_stack, snapshot_capacity,
                    /*element_size=*/sizeof(struct RstUnitSnapshot));
 
   Vector *unit_indices;
   CHECK_MEM_ERROR(cm, unit_indices, avm_memalign(16, sizeof(*unit_indices)));
-  avm_vector_setup(unit_indices, /*capacity=*/1, /*element_size=*/sizeof(int));
+  avm_vector_setup(unit_indices, ru_capacity, /*element_size=*/sizeof(int));
 
   Vector *unit_offsets;
   CHECK_MEM_ERROR(cm, unit_offsets, avm_memalign(16, sizeof(*unit_offsets)));
-  avm_vector_setup(unit_offsets, /*capacity=*/1, /*element_size=*/sizeof(int));
+  avm_vector_setup(unit_offsets, ru_capacity, /*element_size=*/sizeof(int));
 
   Vector *wienerns_stats;
   CHECK_MEM_ERROR(cm, wienerns_stats,
                   avm_memalign(16, sizeof(*wienerns_stats)));
-  avm_vector_setup(wienerns_stats, /*capacity=*/1,
+  avm_vector_setup(wienerns_stats, ru_capacity,
                    /*element_size=*/sizeof(struct RstUnitStats));
 
   RestorationLineBuffers *rlbs = NULL;

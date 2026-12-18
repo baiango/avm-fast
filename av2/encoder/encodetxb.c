@@ -122,8 +122,13 @@ static void write_exp_golomb(avm_writer *w, int level, int k) {
   length = get_msb(x) + 1;
   assert(length > k);
 
-  avm_write_literal(w, 0, length - 1 - k);
-  avm_write_literal(w, x, length);
+  const int total_bits = (length - 1 - k) + length;
+  if (total_bits <= 31) {
+    avm_write_literal(w, x, total_bits);
+  } else {
+    avm_write_literal(w, 0, length - 1 - k);
+    avm_write_literal(w, x, length);
+  }
 }
 
 /*!\brief Encode an input integer value using Truncated-Rice coding and write

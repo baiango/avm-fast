@@ -1761,6 +1761,52 @@ static AVM_FORCE_INLINE void tcq_gather_prequant4(
   vst1q_s32((int32_t *)abs_tc, va);
   vst1q_s32((int32_t *)orig_q, vcombine_s32(q_lo, q_hi));
 }
+
+// Gather the shared full 4-row groups of four neighboring top-left diagonals
+// with four contiguous row loads and a 4x4 transpose.  Lane j holds the
+// diagonal (diag_idx - 3 + j), preserving the scan order along each diagonal.
+static AVM_FORCE_INLINE void tcq_prefetch_tile(const tran_low_t *tcoeff,
+                                               int width, int diag_idx,
+                                               int quant_ac, int shift,
+                                               int ng,
+                                               int32_t abs_buf[4][16][4],
+                                               int32_t orig_buf[4][16][4]) {
+  const int base_col = diag_idx - 3;
+  const int32x4_t vq = vdupq_n_s32(quant_ac);
+  const int64x2_t sh = vdupq_n_s64(-shift);
+  for (int g = 0; g < ng; g++) {
+    const int r0 = g << 2;
+    int32x4_t rv[4];
+    for (int i = 0; i < 4; i++) {
+      const int r = r0 + i;
+      const int col = base_col - r;
+      rv[i] = vld1q_s32((const int32_t *)&tcoeff[r * width + col]);
+    }
+    const int32x4_t t0 = vtrn1q_s32(rv[0], rv[1]);
+    const int32x4_t t1 = vtrn2q_s32(rv[0], rv[1]);
+    const int32x4_t t2 = vtrn1q_s32(rv[2], rv[3]);
+    const int32x4_t t3 = vtrn2q_s32(rv[2], rv[3]);
+    int32x4_t cols[4];
+    cols[0] = vreinterpretq_s32_s64(
+        vtrn1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    cols[1] = vreinterpretq_s32_s64(
+        vtrn1q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+    cols[2] = vreinterpretq_s32_s64(
+        vtrn2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    cols[3] = vreinterpretq_s32_s64(
+        vtrn2q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+    for (int j = 0; j < 4; j++) {
+      const int32x4_t va = vabsq_s32(cols[j]);
+      int64x2_t prod_lo = vmull_s32(vget_low_s32(va), vget_low_s32(vq));
+      int64x2_t prod_hi = vmull_s32(vget_high_s32(va), vget_high_s32(vq));
+      prod_lo = vshlq_s64(prod_lo, sh);
+      prod_hi = vshlq_s64(prod_hi, sh);
+      vst1q_s32(abs_buf[j][g], va);
+      vst1q_s32(orig_buf[j][g],
+                vcombine_s32(vmovn_s64(prod_lo), vmovn_s64(prod_hi)));
+    }
+  }
+}
 #endif
 
 // TCQ 8-state for a 2D luma block. Dispatch this whole loop once per block so
@@ -1799,6 +1845,13 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
   const tcq_diag_table_t *const diag_tab =
       tcq_get_diag_table(p->tx_size, 1 << bwl, height);
   int diag_idx = scan_hi >= 0 ? diag_tab->diag_of_pos[scan_hi] : 0;
+#if HAVE_NEON
+  int batch_base = -1;
+  int batch_ng = 0;
+  const int width = 1 << bwl;
+  int32_t batch_abs[4][16][4] __attribute__((aligned(16)));
+  int32_t batch_orig[4][16][4] __attribute__((aligned(16)));
+#endif
 
   // Handle default region.
   while (scan_hi >= 10) {
@@ -1811,6 +1864,16 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
     int lf = 0;
     int diag_ctx = dd->ctx_def;
     assert(scan_lo >= 0);
+#if HAVE_NEON
+    if (batch_base >= 0 && diag_idx < batch_base - 3) batch_base = -1;
+    if (batch_base < 0 && delta == 0 && diag_idx >= 6 && diag_idx < width &&
+        diag_idx < height) {
+      batch_base = diag_idx;
+      batch_ng = (diag_idx - 2) >> 2;
+      tcq_prefetch_tile(tcoeff, width, diag_idx, quant[1], shift, batch_ng,
+                        batch_abs, batch_orig);
+    }
+#endif
 
     for (int scan_pos = scan_hi; scan_pos >= scan_lo;) {
       const int n = AVMMIN(4, scan_pos - scan_lo + 1);
@@ -1818,7 +1881,20 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       tran_low_t orig_q[4];
       int dqv_v[4];
 #if HAVE_NEON
-      if (n == 4) {
+      if (batch_base >= 0 && n == 4 && (row & 3) == 0 &&
+          (row >> 2) < batch_ng && diag_idx <= batch_base &&
+          diag_idx >= batch_base - 3) {
+        const int slot = diag_idx - (batch_base - 3);
+        const int g = row >> 2;
+        vst1q_s32((int32_t *)abs_tc, vld1q_s32(batch_abs[slot][g]));
+        vst1q_s32((int32_t *)orig_q, vld1q_s32(batch_orig[slot][g]));
+        if (!plain_dequant) {
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+          }
+        }
+      } else if (n == 4) {
         tcq_gather_prequant4(tcoeff, blk_pos, blk_pos_inc, quant[1], shift,
                              abs_tc, orig_q);
         if (!plain_dequant) {
@@ -1932,6 +2008,16 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
     int lf = 1;
     int diag_ctx = dd->ctx_lf;
     assert(scan_lo >= 0);
+#if HAVE_NEON
+    if (batch_base >= 0 && diag_idx < batch_base - 3) batch_base = -1;
+    if (batch_base < 0 && delta == 0 && diag_idx >= 6 && diag_idx < width &&
+        diag_idx < height) {
+      batch_base = diag_idx;
+      batch_ng = (diag_idx - 2) >> 2;
+      tcq_prefetch_tile(tcoeff, width, diag_idx, quant[1], shift, batch_ng,
+                        batch_abs, batch_orig);
+    }
+#endif
 
     for (int scan_pos = scan_hi; scan_pos >= scan_lo;) {
       const int n = AVMMIN(4, scan_pos - scan_lo + 1);
@@ -1939,7 +2025,20 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       tran_low_t orig_q[4];
       int dqv_v[4];
 #if HAVE_NEON
-      if (n == 4) {
+      if (batch_base >= 0 && n == 4 && (row & 3) == 0 &&
+          (row >> 2) < batch_ng && diag_idx <= batch_base &&
+          diag_idx >= batch_base - 3) {
+        const int slot = diag_idx - (batch_base - 3);
+        const int g = row >> 2;
+        vst1q_s32((int32_t *)abs_tc, vld1q_s32(batch_abs[slot][g]));
+        vst1q_s32((int32_t *)orig_q, vld1q_s32(batch_orig[slot][g]));
+        if (!plain_dequant) {
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+          }
+        }
+      } else if (n == 4) {
         tcq_gather_prequant4(tcoeff, blk_pos, blk_pos_inc, quant[1], shift,
                              abs_tc, orig_q);
         if (!plain_dequant) {

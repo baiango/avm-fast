@@ -325,8 +325,8 @@ static int find_fp_qindex(avm_bit_depth_t bit_depth) {
                                                     : QINDEX_RANGE_12_BITS - 1);
 }
 
-static double raw_motion_error_stdev_full(int *raw_motion_err_list,
-                                          int raw_motion_err_counts) {
+static double raw_motion_error_stdev(int *raw_motion_err_list,
+                                     int raw_motion_err_counts) {
   int64_t sum_raw_err = 0;
   double raw_err_avg = 0;
   double raw_err_stdev = 0;
@@ -346,45 +346,6 @@ static double raw_motion_error_stdev_full(int *raw_motion_err_list,
   // frame as the reference.
   raw_err_stdev = sqrt(raw_err_stdev / raw_motion_err_counts);
   return raw_err_stdev;
-}
-
-static double raw_motion_error_stdev(int *raw_motion_err_list,
-                                     int raw_motion_err_counts, int mb_rows,
-                                     int mb_cols) {
-  if (raw_motion_err_counts == 0) return 0;
-  if (mb_rows <= 0 || mb_cols <= 0 ||
-      mb_rows * mb_cols != raw_motion_err_counts) {
-    return raw_motion_error_stdev_full(raw_motion_err_list,
-                                       raw_motion_err_counts);
-  }
-  int64_t sum_sample = 0;
-  int sample_count = 0;
-  for (int r = 0; r < mb_rows; r += 2) {
-    for (int c = 0; c < mb_cols; c += 2) {
-      sum_sample += raw_motion_err_list[r * mb_cols + c];
-      ++sample_count;
-    }
-  }
-  if (sample_count < 8 || sample_count * 8 < raw_motion_err_counts) {
-    return raw_motion_error_stdev_full(raw_motion_err_list,
-                                       raw_motion_err_counts);
-  }
-  const double avg = (double)sum_sample / sample_count;
-  double var = 0;
-  for (int r = 0; r < mb_rows; r += 2) {
-    for (int c = 0; c < mb_cols; c += 2) {
-      const double d = raw_motion_err_list[r * mb_cols + c] - avg;
-      var += d * d;
-    }
-  }
-  const double stdev = sqrt(var / sample_count);
-  // The only consumer compares dispersion with MAX_RAW_ERR_VAR; fall back to
-  // the full pass anywhere near that decision threshold or near zero.
-  if (stdev <= 1.0 || stdev <= 2.0 * MAX_RAW_ERR_VAR) {
-    return raw_motion_error_stdev_full(raw_motion_err_list,
-                                       raw_motion_err_counts);
-  }
-  return stdev;
 }
 
 // Computes the first-level Haar high-pass terms for an 8-wide row. The deeper
@@ -1913,8 +1874,7 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
   int total_raw_motion_err_count =
       frame_is_intra_only(cm) ? 0 : mi_params->mb_rows * mi_params->mb_cols;
   const double raw_err_stdev =
-      raw_motion_error_stdev(raw_motion_err_list, total_raw_motion_err_count,
-                             mi_params->mb_rows, mi_params->mb_cols);
+      raw_motion_error_stdev(raw_motion_err_list, total_raw_motion_err_count);
 
   // Clamp the image start to rows/2. This number of rows is discarded top
   // and bottom as dead data so rows / 2 means the frame is blank.

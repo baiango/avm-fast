@@ -13,6 +13,15 @@ if(AVM_AVM_DSP_AVM_DSP_CMAKE_)
 endif() # AVM_AVM_DSP_AVM_DSP_CMAKE_
 set(AVM_AVM_DSP_AVM_DSP_CMAKE_ 1)
 
+# Opt-in two-way loop interleave hint for scalar residual/pixel-statistics
+# objects (measurement knob; off by default). Compiled outside ThinLTO so the
+# llvm option reaches backend codegen for these two TUs only.
+set(AVM_DSP_INTERLEAVE2
+    OFF
+    CACHE BOOL
+          "Compile avm_dsp subtract/avg objects natively with two-way vector interleave."
+)
+
 list(
   APPEND
   AVM_DSP_COMMON_SOURCES
@@ -308,6 +317,17 @@ endif()
 # Creates avm_dsp build targets. Must not be called until after libavm target
 # has been created.
 function(setup_avm_dsp_targets)
+  if(AVM_DSP_INTERLEAVE2)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+      set_source_files_properties(
+        "${AVM_ROOT}/avm_dsp/subtract.c" "${AVM_ROOT}/avm_dsp/avg.c"
+        PROPERTIES COMPILE_OPTIONS
+                   "-fno-lto;-mllvm;-force-vector-interleave=2")
+    else()
+      message(
+        WARNING "AVM_DSP_INTERLEAVE2 requires Clang; option ignored.")
+    endif()
+  endif()
   add_library(avm_dsp_common OBJECT ${AVM_DSP_COMMON_SOURCES})
   list(APPEND AVM_LIB_TARGETS avm_dsp_common)
   create_dummy_source_file("avm_av2" "c" "dummy_source_file")

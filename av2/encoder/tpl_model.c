@@ -684,43 +684,9 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   }
 }
 
-static int round_floor(int ref_pos, int bsize_pix) {
-  int round;
-  if (ref_pos < 0)
-    round = -(1 + (-ref_pos - 1) / bsize_pix);
-  else
-    round = ref_pos / bsize_pix;
-
-  return round;
-}
-
-static int get_overlap_area(int grid_pos_row, int grid_pos_col, int ref_pos_row,
-                            int ref_pos_col, int block, BLOCK_SIZE bsize) {
-  int width = 0, height = 0;
-  int bw = 4 << mi_size_wide_log2[bsize];
-  int bh = 4 << mi_size_high_log2[bsize];
-
-  switch (block) {
-    case 0:
-      width = grid_pos_col + bw - ref_pos_col;
-      height = grid_pos_row + bh - ref_pos_row;
-      break;
-    case 1:
-      width = ref_pos_col + bw - grid_pos_col;
-      height = grid_pos_row + bh - ref_pos_row;
-      break;
-    case 2:
-      width = grid_pos_col + bw - ref_pos_col;
-      height = ref_pos_row + bh - grid_pos_row;
-      break;
-    case 3:
-      width = ref_pos_col + bw - grid_pos_col;
-      height = ref_pos_row + bh - grid_pos_row;
-      break;
-    default: assert(0);
-  }
-
-  return width * height;
+static AVM_INLINE int round_floor_log2(int ref_pos, int log2) {
+  if (ref_pos < 0) return -(((-ref_pos - 1) >> log2) + 1);
+  return ref_pos >> log2;
 }
 
 int av2_tpl_ptr_pos(int mi_row, int mi_col, int stride, uint8_t right_shift) {
@@ -779,15 +745,21 @@ static AVM_INLINE void tpl_model_update_b(TplParams *const tpl_data, int mi_row,
   const int ref_pos_row = mi_row * MI_SIZE + full_mv.row;
   const int ref_pos_col = mi_col * MI_SIZE + full_mv.col;
 
-  const int bw = 4 << mi_size_wide_log2[bsize];
-  const int bh = 4 << mi_size_high_log2[bsize];
+  const int bw_log2 = mi_size_wide_log2[bsize] + 2;
+  const int bh_log2 = mi_size_high_log2[bsize] + 2;
+  const int bw = 1 << bw_log2;
+  const int bh = 1 << bh_log2;
   const int mi_height = mi_size_high[bsize];
   const int mi_width = mi_size_wide[bsize];
   const int pix_num = bw * bh;
 
   // top-left on grid block location in pixel
-  int grid_pos_row_base = round_floor(ref_pos_row, bh) * bh;
-  int grid_pos_col_base = round_floor(ref_pos_col, bw) * bw;
+  const int grid_mi_row_base = round_floor_log2(ref_pos_row, bh_log2);
+  const int grid_mi_col_base = round_floor_log2(ref_pos_col, bw_log2);
+  const int grid_pos_row_base = grid_mi_row_base << bh_log2;
+  const int grid_pos_col_base = grid_mi_col_base << bw_log2;
+  const int dx = ref_pos_col - grid_pos_col_base;
+  const int dy = ref_pos_row - grid_pos_row_base;
   int block;
 
   int64_t cur_dep_dist = tpl_stats_ptr->recrf_dist - tpl_stats_ptr->srcrf_dist;
@@ -800,16 +772,15 @@ static AVM_INLINE void tpl_model_update_b(TplParams *const tpl_data, int mi_row,
       delta_rate_cost(tpl_stats_ptr->mc_dep_rate, tpl_stats_ptr->recrf_dist,
                       tpl_stats_ptr->srcrf_dist, pix_num);
 
-  if (grid_pos_row_base == ref_pos_row &&
-      grid_pos_col_base == ref_pos_col) {
+  if (dx == 0 && dy == 0) {
     // Both reference offsets are cell-aligned: only the first grid cell has
     // a non-zero overlap (the full pix_num); the other three have zero area.
     if (grid_pos_row_base >= 0 &&
         grid_pos_row_base < ref_tpl_frame->mi_rows * MI_SIZE &&
         grid_pos_col_base >= 0 &&
         grid_pos_col_base < ref_tpl_frame->mi_cols * MI_SIZE) {
-      const int ref_mi_row = round_floor(grid_pos_row_base, bh) * mi_height;
-      const int ref_mi_col = round_floor(grid_pos_col_base, bw) * mi_width;
+      const int ref_mi_row = grid_mi_row_base * mi_height;
+      const int ref_mi_col = grid_mi_col_base * mi_width;
       const int step = 1 << block_mis_log2;
       const int overlap_area = bw * bh;
       for (int idy = 0; idy < mi_height; idy += step) {
@@ -827,16 +798,19 @@ static AVM_INLINE void tpl_model_update_b(TplParams *const tpl_data, int mi_row,
     return;
   }
 
+  const int overlap_col[2] = { bw - dx, dx };
+  const int overlap_row[2] = { bh - dy, dy };
+
   for (block = 0; block < 4; ++block) {
-    int grid_pos_row = grid_pos_row_base + bh * (block >> 1);
-    int grid_pos_col = grid_pos_col_base + bw * (block & 0x01);
+    const int grid_pos_row = grid_pos_row_base + bh * (block >> 1);
+    const int grid_pos_col = grid_pos_col_base + bw * (block & 0x01);
 
     if (grid_pos_row >= 0 && grid_pos_row < ref_tpl_frame->mi_rows * MI_SIZE &&
         grid_pos_col >= 0 && grid_pos_col < ref_tpl_frame->mi_cols * MI_SIZE) {
-      int overlap_area = get_overlap_area(
-          grid_pos_row, grid_pos_col, ref_pos_row, ref_pos_col, block, bsize);
-      int ref_mi_row = round_floor(grid_pos_row, bh) * mi_height;
-      int ref_mi_col = round_floor(grid_pos_col, bw) * mi_width;
+      const int overlap_area =
+          overlap_col[block & 0x01] * overlap_row[block >> 1];
+      const int ref_mi_row = (grid_mi_row_base + (block >> 1)) * mi_height;
+      const int ref_mi_col = (grid_mi_col_base + (block & 0x01)) * mi_width;
       const int step = 1 << block_mis_log2;
 
       for (int idy = 0; idy < mi_height; idy += step) {

@@ -517,6 +517,27 @@ void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
 #endif
 }
 
+// Dense rough weighted trials: all first eight ACs exceed four quantizer
+// steps. Those trials are routed through FP quantization and the selected
+// finalist is re-quantized normally.
+static INLINE int quant_weighted_b_dense(const tran_low_t *coeff_ptr,
+                                         intptr_t n_coeffs,
+                                         const int32_t *dequant_ptr,
+                                         const int16_t *scan,
+                                         const qm_val_t *qm_ptr) {
+  if (n_coeffs <= 8) return 0;
+  const tran_high_t step =
+      (tran_high_t)dequant_ptr[1] << (AVM_QM_BITS - QUANT_TABLE_BITS + 2);
+  for (int i = 1; i <= 8; ++i) {
+    const int rc = scan[i];
+    const int coeff = coeff_ptr[rc];
+    const int sign = AVMSIGN(coeff);
+    const int64_t abs_coeff = (coeff ^ sign) - sign;
+    if ((tran_high_t)abs_coeff * qm_ptr[rc] <= step) return 0;
+  }
+  return 1;
+}
+
 void av2_highbd_quantize_b_facade(const int use_tcq_deadzone_boost,
                                   const tran_low_t *coeff_ptr,
                                   intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
@@ -558,6 +579,13 @@ void av2_highbd_quantize_b_facade(const int use_tcq_deadzone_boost,
     }
   } else {
     if (qm_ptr != NULL && iqm_ptr != NULL) {
+      if (quant_weighted_b_dense(coeff_ptr, n_coeffs, p->dequant_QTX,
+                                 sc->scan, qm_ptr)) {
+        av2_highbd_quantize_fp_facade(use_tcq_deadzone_boost, coeff_ptr,
+                                      n_coeffs, p, qcoeff_ptr, dqcoeff_ptr,
+                                      eob_ptr, sc, qparam);
+        return;
+      }
       avm_highbd_quantize_b_helper_c(
           coeff_ptr, n_coeffs, p->zbin_QTX, p->round_QTX, p->quant_QTX,
           p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr, p->dequant_QTX, eob_ptr,

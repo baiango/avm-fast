@@ -5162,6 +5162,9 @@ typedef struct {
   inter_mode_info (
       *mode_info)[BAWP_OPTION_CNT][NUM_MV_PRECISIONS][MAX_REF_MV_SQUARE];
   int_mv (*save_mv)[NUM_MV_PRECISIONS][MAX_REF_MV_SQUARE][2];
+  int64_t prec_best_rd;
+  int_mv prec_best_mv[2];
+  int prec_best_valid;
 } PredictorSearchState;
 /*!\endcond */
 
@@ -5193,6 +5196,10 @@ static AVM_INLINE void init_predictor_search_state(
   search_state->best_ref_mv_idx = best_ref_mv_idx;
   search_state->mode_info = mode_info;
   search_state->save_mv = save_mv;
+  search_state->prec_best_rd = INT64_MAX;
+  search_state->prec_best_mv[0].as_int = INVALID_MV;
+  search_state->prec_best_mv[1].as_int = INVALID_MV;
+  search_state->prec_best_valid = 0;
 }
 
 // Updates the best search state if the current RD cost is better than the
@@ -5475,6 +5482,12 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
 
   if (ret_val != INT64_MAX) {
     int64_t tmp_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
+    if (tmp_rd < search_state->prec_best_rd) {
+      search_state->prec_best_rd = tmp_rd;
+      search_state->prec_best_mv[0] = mbmi->mv[0];
+      search_state->prec_best_mv[1] = mbmi->mv[1];
+      search_state->prec_best_valid = 1;
+    }
 
     if (is_pb_mv_prec_active && tmp_rd < *best_precision_rd_so_far) {
       *best_precision_so_far = mbmi->pb_mv_precision;
@@ -6480,6 +6493,11 @@ static int64_t handle_inter_mode(
   MvSubpelPrecision best_precision_so_far = mbmi->max_mv_precision;
   int64_t best_precision_rd_so_far = INT64_MAX;
   int best_precision_dx_so_far = precision_def->num_precisions;
+  int ws_prev_valid = 0;
+  int64_t ws_prev_rd = INT64_MAX;
+  int_mv ws_prev_mv[2];
+  ws_prev_mv[0].as_int = INVALID_MV;
+  ws_prev_mv[1].as_int = INVALID_MV;
 
   for (int precision_dx = precision_def->num_precisions - 1; precision_dx >= 0;
        precision_dx--) {
@@ -6505,6 +6523,8 @@ static int64_t handle_inter_mode(
         continue;
     }
 
+    search_state.prec_best_rd = INT64_MAX;
+    search_state.prec_best_valid = 0;
     int cur_ref_set[2] = { ref_set[0], ref_set[1] };
     if (is_pb_mv_prec_active) {
       if ((cpi->sf.flexmv_sf.do_not_search_8_pel_precision &&
@@ -6544,6 +6564,17 @@ static int64_t handle_inter_mode(
           &best_precision_dx_so_far, &best_precision_rd_so_far, mode_ctx, args,
           flex_mv_cost, idx_mask, jmvd_scaling_factor_num, best_ref_mode);
     }
+    if (search_state.prec_best_valid && ws_prev_valid &&
+        ws_prev_rd > search_state.prec_best_rd &&
+        search_state.prec_best_mv[0].as_int == ws_prev_mv[0].as_int &&
+        search_state.prec_best_mv[1].as_int == ws_prev_mv[1].as_int &&
+        !is_comp_pred && !frame_is_kf_gf_arf(cpi) && precision_dx > 0) {
+      break;
+    }
+    ws_prev_valid = search_state.prec_best_valid;
+    ws_prev_rd = search_state.prec_best_rd;
+    ws_prev_mv[0] = search_state.prec_best_mv[0];
+    ws_prev_mv[1] = search_state.prec_best_mv[1];
   }
 
   if (best_rd == INT64_MAX) return INT64_MAX;

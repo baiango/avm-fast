@@ -341,6 +341,54 @@ static INLINE int64_t interpolation_filter_rd(
   return 0;
 }
 
+static INLINE int filter_axis_taps_equal(InterpFilter f0, InterpFilter f1,
+                                         int axis_size, int phase) {
+  if (f0 == f1) return 1;
+  const InterpFilterParams *p0 =
+      av2_get_interp_filter_params_with_block_size(f0, axis_size);
+  const InterpFilterParams *p1 =
+      av2_get_interp_filter_params_with_block_size(f1, axis_size);
+  if (p0->filter_ptr == p1->filter_ptr && p0->taps == p1->taps) return 1;
+  const int taps = AVMMIN(p0->taps, p1->taps);
+  const int16_t *k0 = p0->filter_ptr + p0->taps * phase;
+  const int16_t *k1 = p1->filter_ptr + p1->taps * phase;
+  for (int i = 0; i < taps; ++i) {
+    if (k0[i] != k1[i]) return 0;
+  }
+  return 1;
+}
+
+// Return 1 when two filter labels generate identical predictors for every
+// reference and evaluated plane at the current block size and MV phases.
+static INLINE int interp_filter_maps_equal(const AV2_COMMON *cm,
+                                           const MACROBLOCKD *xd,
+                                           const MB_MODE_INFO *mbmi,
+                                           InterpFilter f0, InterpFilter f1,
+                                           int check_chroma) {
+  if (f0 == f1) return 1;
+  const int is_comp = has_second_ref(mbmi);
+  for (int ref = 0; ref < 1 + is_comp; ++ref) {
+    const struct scale_factors *const sf =
+        get_ref_scale_factors_const(cm, mbmi->ref_frame[ref]);
+    if (av2_is_scaled(sf)) return 0;
+  }
+  const int num_planes = check_chroma ? av2_num_planes(cm) : 1;
+  for (int ref = 0; ref < 1 + is_comp; ++ref) {
+    for (int plane = 0; plane < num_planes; ++plane) {
+      const struct macroblockd_plane *const pd = &xd->plane[plane];
+      const MV mv_q4 = clamp_mv_to_umv_border_sb(
+          xd, &mbmi->mv[ref].as_mv, pd->width, pd->height, 0,
+          pd->subsampling_x, pd->subsampling_y);
+      if (!filter_axis_taps_equal(f0, f1, pd->width,
+                                  mv_q4.col & SUBPEL_MASK) ||
+          !filter_axis_taps_equal(f0, f1, pd->height,
+                                  mv_q4.row & SUBPEL_MASK))
+        return 0;
+    }
+  }
+  return 1;
+}
+
 // Find the best interp filter if dual_interp_filter = 0
 static INLINE void find_best_non_dual_interp_filter(
     MACROBLOCK *const x, const AV2_COMP *const cpi,
@@ -349,11 +397,50 @@ static INLINE void find_best_non_dual_interp_filter(
     RD_STATS *rd_stats, int *const switchable_rate,
     const BUFFER_SET *dst_bufs[2], const int switchable_ctx, const int skip_ver,
     const int skip_hor, const int zero_switchable_rate) {
+  const AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  const int num_planes = av2_num_planes(cm);
   const int skip_pred = (skip_hor & skip_ver);
+  const int default_skip_flags =
+      cpi->interp_search_flags.default_interp_skip_flags;
+  const InterpFilter def_filter = mbmi->interp_fltr;
+  const RD_STATS def_rd_stats_luma = *rd_stats_y;
+  int default_slot = 1;
   for (int i = EIGHTTAP_REGULAR + 1; i < SWITCHABLE_FILTERS; ++i) {
-    interpolation_filter_rd(x, cpi, tile_data, bsize, orig_dst, rd, rd_stats_y,
-                            rd_stats, switchable_rate, dst_bufs, i,
-                            switchable_ctx, skip_pred, zero_switchable_rate);
+    if (skip_pred == INTERP_EVAL_LUMA_SKIP_CHROMA &&
+        interp_filter_maps_equal(cm, xd, mbmi, def_filter, (InterpFilter)i,
+                                 !cpi->sf.interp_sf.skip_model_rd_uv)) {
+      const int tmp_rs =
+          zero_switchable_rate
+              ? 0
+              : get_switchable_rate(x, (InterpFilter)i, switchable_ctx);
+      const int64_t min_rd = RDCOST(x->rdmult, tmp_rs, 0);
+      if (min_rd > *rd) continue;
+      const int64_t tmp_rd = RDCOST(x->rdmult,
+                                    tmp_rs + def_rd_stats_luma.rate,
+                                    def_rd_stats_luma.dist);
+      if (tmp_rd < *rd) {
+        *rd = tmp_rd;
+        *switchable_rate = tmp_rs;
+        mbmi->interp_fltr = (InterpFilter)i;
+        // The reused predictor bytes are the default filter's buffer. Keep
+        // that buffer as the winner and only swap when it is the current
+        // destination slot.
+        if (default_slot == 0) {
+          swap_dst_buf(xd, dst_bufs, num_planes);
+          default_slot = 1;
+        }
+      }
+      continue;
+    }
+    if (interpolation_filter_rd(x, cpi, tile_data, bsize, orig_dst, rd,
+                                rd_stats_y, rd_stats, switchable_rate,
+                                dst_bufs, i, switchable_ctx, skip_pred,
+                                zero_switchable_rate) &&
+        skip_pred != default_skip_flags) {
+      default_slot ^= 1;
+    }
   }
 }
 

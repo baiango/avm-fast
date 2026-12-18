@@ -711,6 +711,14 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
   return filt_err;
 }
 
+static AVM_INLINE int offset_err_is_set(const uint64_t seen[2], int idx) {
+  return (int)((seen[idx >> 6] >> (idx & 63)) & 1);
+}
+
+static AVM_INLINE void mark_offset_err(uint64_t seen[2], int idx) {
+  seen[idx >> 6] |= (uint64_t)1 << (idx & 63);
+}
+
 static int search_filter_offsets(
     const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi, int partial_frame,
     const int last_frame_q_offsets[MAX_MB_PLANE][NUM_EDGE_DIRS],
@@ -756,12 +764,14 @@ static int search_filter_offsets(
 
   // Sum squared error at each filter level
   int64_t ss_err[MAX_DF_OFFSETS + 1];
-  memset(ss_err, 0xFF, sizeof(ss_err));  // Set each entry to -1
+  uint64_t ss_err_seen[2] = { 0, 0 };
+  const int mid_idx = offset_mid + ZERO_DF_OFFSET;
 
   start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
                                           partial_frame, plane, dir, cache, -1,
                                           NULL);
-  ss_err[offset_mid + ZERO_DF_OFFSET] = best_err;
+  ss_err[mid_idx] = best_err;
+  mark_offset_err(ss_err_seen, mid_idx);
   offset_best = offset_mid;
 
   while (filter_step > 0) {
@@ -775,19 +785,21 @@ static int search_filter_offsets(
 
     if (filt_direction <= 0 && offset_low != offset_mid) {
       // Get Low filter error score
-      if (ss_err[offset_low + ZERO_DF_OFFSET] < 0) {
+      const int low_idx = offset_low + ZERO_DF_OFFSET;
+      if (!offset_err_is_set(ss_err_seen, low_idx)) {
         int64_t bound = best_err + bias;
         if (bound < 0) bound = -1;
-        ss_err[offset_low + ZERO_DF_OFFSET] = try_filter_frame(
+        ss_err[low_idx] = try_filter_frame(
             sd, cpi, offset_low, offset_low, partial_frame, plane, dir, cache,
             bound, NULL);
+        mark_offset_err(ss_err_seen, low_idx);
       }
       // If value is close to the best so far then bias towards a lower loop
       // filter value.
-      if (ss_err[offset_low + ZERO_DF_OFFSET] < (best_err + bias)) {
+      if (ss_err[low_idx] < (best_err + bias)) {
         // Was it actually better than the previous best?
-        if (ss_err[offset_low + ZERO_DF_OFFSET] < best_err) {
-          best_err = ss_err[offset_low + ZERO_DF_OFFSET];
+        if (ss_err[low_idx] < best_err) {
+          best_err = ss_err[low_idx];
         }
         offset_best = offset_low;
       }
@@ -795,17 +807,19 @@ static int search_filter_offsets(
 
     // Now look at filt_high
     if (filt_direction >= 0 && offset_high != offset_mid) {
-      if (ss_err[offset_high + ZERO_DF_OFFSET] < 0) {
+      const int high_idx = offset_high + ZERO_DF_OFFSET;
+      if (!offset_err_is_set(ss_err_seen, high_idx)) {
         int64_t bound = best_err - bias;
         if (bound < 0) bound = -1;
-        ss_err[offset_high + ZERO_DF_OFFSET] = try_filter_frame(
+        ss_err[high_idx] = try_filter_frame(
             sd, cpi, offset_high, offset_high, partial_frame, plane, dir, cache,
             bound, NULL);
+        mark_offset_err(ss_err_seen, high_idx);
       }
       // If value is significantly better than previous best, bias added against
       // raising filter value
-      if (ss_err[offset_high + ZERO_DF_OFFSET] < (best_err - bias)) {
-        best_err = ss_err[offset_high + ZERO_DF_OFFSET];
+      if (ss_err[high_idx] < (best_err - bias)) {
+        best_err = ss_err[high_idx];
         offset_best = offset_high;
       }
     }

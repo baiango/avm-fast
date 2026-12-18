@@ -805,10 +805,165 @@ void av2_highbd_dr_prediction_z3_idif_c(uint16_t *dst, ptrdiff_t stride, int bw,
   }
 }
 
+#if HAVE_NEON
+void av2_highbd_dr_prediction_z1_idif_model_neon(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index,
+    int trunc_base, uint16_t fill);
+void av2_highbd_dr_prediction_z2_idif_model_neon(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index,
+    int trunc_above, int trunc_left, uint16_t fill_above,
+    uint16_t fill_left);
+void av2_highbd_dr_prediction_z3_idif_model_neon(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index,
+    int trunc_base, uint16_t fill);
+#define av2_highbd_dr_prediction_z1_idif_model \
+  av2_highbd_dr_prediction_z1_idif_model_neon
+#define av2_highbd_dr_prediction_z2_idif_model \
+  av2_highbd_dr_prediction_z2_idif_model_neon
+#define av2_highbd_dr_prediction_z3_idif_model \
+  av2_highbd_dr_prediction_z3_idif_model_neon
+#else
+static void highbd_dr_prediction_z1_idif_model_c(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index,
+    int trunc_base, uint16_t fill) {
+  (void)left;
+  (void)dy;
+  int x = dx * (1 + mrl_index);
+  uint16_t ref[4] = { 0 };
+  for (int r = 0; r < bh; ++r, dst += stride, x += dx) {
+    const int base0 = x >> 6;
+    const int shift = (x & 0x3F) >> 1;
+    int n = trunc_base - base0;
+    if (n > bw) n = bw;
+    if (n < 0) n = 0;
+    for (int c = 0; c < n; ++c) {
+      const int base = base0 + c;
+      ref[0] = above[base - 1];
+      ref[1] = above[base];
+      ref[2] = above[base + 1];
+      ref[3] = above[base + 2];
+      const int v = av2_dr_interp_filter[shift][0] * ref[0] +
+                    av2_dr_interp_filter[shift][1] * ref[1] +
+                    av2_dr_interp_filter[shift][2] * ref[2] +
+                    av2_dr_interp_filter[shift][3] * ref[3];
+      dst[c] = clip_pixel_highbd(
+          ROUND_POWER_OF_TWO(v, POWER_DR_INTERP_FILTER), bd);
+    }
+    for (int c = n; c < bw; ++c) dst[c] = fill;
+  }
+}
+
+static void highbd_dr_prediction_z2_idif_model_c(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index,
+    int trunc_above, int trunc_left, uint16_t fill_above,
+    uint16_t fill_left) {
+  const int min_base_x = -1 - mrl_index;
+  const int min_base_y = -1 - mrl_index;
+  (void)min_base_y;
+  uint16_t ref[4] = { 0 };
+  for (int r = 0; r < bh; ++r) {
+    for (int c = 0; c < bw; ++c) {
+      int val;
+      int y = r + 1;
+      int x = (c << 6) - (y + mrl_index) * dx;
+      const int base_x = x >> 6;
+      if (base_x >= min_base_x) {
+        if (base_x >= trunc_above) {
+          val = fill_above;
+        } else {
+          const int shift = (x & 0x3F) >> 1;
+          ref[0] = above[base_x - 1];
+          ref[1] = above[base_x];
+          ref[2] = above[base_x + 1];
+          ref[3] = above[base_x + 2];
+          val = av2_dr_interp_filter[shift][0] * ref[0] +
+                av2_dr_interp_filter[shift][1] * ref[1] +
+                av2_dr_interp_filter[shift][2] * ref[2] +
+                av2_dr_interp_filter[shift][3] * ref[3];
+          val = clip_pixel_highbd(
+              ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER), bd);
+        }
+      } else {
+        x = c + 1;
+        y = (r << 6) - (x + mrl_index) * dy;
+        const int base_y = y >> 6;
+        assert(base_y >= min_base_y);
+        if (base_y >= trunc_left) {
+          val = fill_left;
+        } else {
+          const int shift = (y & 0x3F) >> 1;
+          ref[0] = left[base_y - 1];
+          ref[1] = left[base_y];
+          ref[2] = left[base_y + 1];
+          ref[3] = left[base_y + 2];
+          val = av2_dr_interp_filter[shift][0] * ref[0] +
+                av2_dr_interp_filter[shift][1] * ref[1] +
+                av2_dr_interp_filter[shift][2] * ref[2] +
+                av2_dr_interp_filter[shift][3] * ref[3];
+          val = clip_pixel_highbd(
+              ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER), bd);
+        }
+      }
+      dst[c] = val;
+    }
+    dst += stride;
+  }
+}
+
+static void highbd_dr_prediction_z3_idif_model_c(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index,
+    int trunc_base, uint16_t fill) {
+  (void)above;
+  (void)dx;
+  int y = dy * (1 + mrl_index);
+  uint16_t ref[4] = { 0 };
+  for (int c = 0; c < bw; ++c, y += dy) {
+    const int base0 = y >> 6;
+    const int shift = (y & 0x3F) >> 1;
+    int n = trunc_base - base0;
+    if (n > bh) n = bh;
+    if (n < 0) n = 0;
+    for (int r = 0; r < n; ++r) {
+      const int base = base0 + r;
+      ref[0] = left[base - 1];
+      ref[1] = left[base];
+      ref[2] = left[base + 1];
+      ref[3] = left[base + 2];
+      const int val = av2_dr_interp_filter[shift][0] * ref[0] +
+                      av2_dr_interp_filter[shift][1] * ref[1] +
+                      av2_dr_interp_filter[shift][2] * ref[2] +
+                      av2_dr_interp_filter[shift][3] * ref[3];
+      dst[r * stride + c] = clip_pixel_highbd(
+          ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER), bd);
+    }
+    for (int r = n; r < bh; ++r) dst[r * stride + c] = fill;
+  }
+}
+
+#define av2_highbd_dr_prediction_z1_idif_model_neon \
+  highbd_dr_prediction_z1_idif_model_c
+#define av2_highbd_dr_prediction_z2_idif_model_neon \
+  highbd_dr_prediction_z2_idif_model_c
+#define av2_highbd_dr_prediction_z3_idif_model_neon \
+  highbd_dr_prediction_z3_idif_model_c
+#define av2_highbd_dr_prediction_z1_idif_model \
+  highbd_dr_prediction_z1_idif_model_c
+#define av2_highbd_dr_prediction_z2_idif_model \
+  highbd_dr_prediction_z2_idif_model_c
+#define av2_highbd_dr_prediction_z3_idif_model \
+  highbd_dr_prediction_z3_idif_model_c
+#endif
+
 static void highbd_dr_predictor_idif(uint16_t *dst, ptrdiff_t stride,
                                      TX_SIZE tx_size, uint16_t *above,
                                      uint16_t *left, int angle, int bd,
-                                     int mrl_index) {
+                                     int mrl_index, int is_model) {
   const int dx = av2_get_dx(angle);
   const int dy = av2_get_dy(angle);
   const int bw = tx_size_wide[tx_size];
@@ -823,8 +978,16 @@ static void highbd_dr_predictor_idif(uint16_t *dst, ptrdiff_t stride,
   if (angle > 0 && angle < 90) {
     above[max_base_z1_z3 + 1] = above[max_base_z1_z3];
     above[max_base_z1_z3 + 2] = above[max_base_z1_z3];
-    av2_highbd_dr_prediction_z1_idif(dst, stride, bw, bh, above, left, dx, dy,
-                                     bd, mrl_index);
+    if (is_model) {
+      const uint16_t fill = above[max_base_z1_z3];
+      int trunc = max_base_z1_z3;
+      while (trunc > 0 && above[trunc - 1] == fill) --trunc;
+      av2_highbd_dr_prediction_z1_idif_model(
+          dst, stride, bw, bh, above, left, dx, dy, bd, mrl_index, trunc, fill);
+    } else {
+      av2_highbd_dr_prediction_z1_idif(dst, stride, bw, bh, above, left, dx, dy,
+                                       bd, mrl_index);
+    }
 
   } else if (angle > 90 && angle < 180) {
     above[min_base_z2 - 1] = above[min_base_z2];
@@ -833,14 +996,37 @@ static void highbd_dr_predictor_idif(uint16_t *dst, ptrdiff_t stride,
       above[max_base_z2_above + 1] = above[max_base_z2_above];
       left[max_base_z2_left + 1] = left[max_base_z2_left];
     }
-    av2_highbd_dr_prediction_z2_idif(dst, stride, bw, bh, above, left, dx, dy,
-                                     bd, mrl_index);
+    if (is_model) {
+      const int above_len = bw + 2 * mrl_index;
+      const int left_len = bh + 3 + 2 * mrl_index;
+      const uint16_t fill_above = above[above_len - 1];
+      int trunc_above = above_len - 1;
+      while (trunc_above > 0 && above[trunc_above - 1] == fill_above)
+        --trunc_above;
+      const uint16_t fill_left = left[left_len - 1];
+      int trunc_left = left_len - 1;
+      while (trunc_left > 0 && left[trunc_left - 1] == fill_left) --trunc_left;
+      av2_highbd_dr_prediction_z2_idif_model(
+          dst, stride, bw, bh, above, left, dx, dy, bd, mrl_index, trunc_above,
+          trunc_left, fill_above, fill_left);
+    } else {
+      av2_highbd_dr_prediction_z2_idif(dst, stride, bw, bh, above, left, dx, dy,
+                                       bd, mrl_index);
+    }
 
   } else if (angle > 180 && angle < 270) {
     left[max_base_z1_z3 + 1] = left[max_base_z1_z3];
     left[max_base_z1_z3 + 2] = left[max_base_z1_z3];
-    av2_highbd_dr_prediction_z3_idif(dst, stride, bw, bh, above, left, dx, dy,
-                                     bd, mrl_index);
+    if (is_model) {
+      const uint16_t fill = left[max_base_z1_z3];
+      int trunc = max_base_z1_z3;
+      while (trunc > 0 && left[trunc - 1] == fill) --trunc;
+      av2_highbd_dr_prediction_z3_idif_model(
+          dst, stride, bw, bh, above, left, dx, dy, bd, mrl_index, trunc, fill);
+    } else {
+      av2_highbd_dr_prediction_z3_idif(dst, stride, bw, bh, above, left, dx, dy,
+                                       bd, mrl_index);
+    }
 
   } else if (angle == 90) {
     pred_high[V_PRED][tx_size](dst, stride, above, left, bd);
@@ -1778,7 +1964,8 @@ static void build_intra_predictors_high_impl(
     }
     if (plane == AVM_PLANE_Y) {
       highbd_dr_predictor_idif(dst, dst_stride, tx_size, above_row_1st,
-                               left_col_1st, p_angle, xd->bd, mrl_index);
+                               left_col_1st, p_angle, xd->bd, mrl_index,
+                               is_model);
 
       if (need_2nd_line) {
         highbd_dr_predictor_idif_blend(dst, dst_stride, tx_size, above_row_2nd,
@@ -2105,7 +2292,7 @@ static void build_intra_predictors_high_default_impl(
     if (plane == AVM_PLANE_Y) {
       highbd_dr_predictor_idif(dst, dst_stride, tx_size, above_row_1st,
                                left_col_1st, p_angle, xd->bd,
-                               0 /* mrl_index */);
+                               0 /* mrl_index */, is_model);
     } else {
       highbd_dr_predictor(dst, dst_stride, tx_size, above_row_1st, left_col_1st,
                           p_angle, xd->bd, 0 /* mrl_index */);

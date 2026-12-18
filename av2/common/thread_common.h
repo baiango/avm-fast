@@ -154,6 +154,9 @@ typedef struct AV2LrSyncData {
 
   AV2LrMTInfo *job_queue;
   int jobs_enqueued;
+  // Encoder-private atomic claim cursor; padding keeps it on a separate
+  // cache line from the immutable queue length and pointer fields.
+  char claim_pad[128];
   int jobs_dequeued;
 } AV2LrSync;
 

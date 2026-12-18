@@ -1260,7 +1260,6 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
   AV2LrMTInfo *lr_job_queue = lr_sync->job_queue;
   int32_t job_counter = 0;
   lr_sync->jobs_enqueued = 0;
-  lr_sync->jobs_dequeued = 0;
 
   const int num_tile_rows = cm->tiles.rows;
   const int num_tile_cols = cm->tiles.cols;
@@ -1384,6 +1383,9 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
 
   qsort(lr_sync->job_queue, lr_sync->jobs_enqueued,
         sizeof(lr_sync->job_queue[0]), compare_lr_work_proc);
+#if CONFIG_MULTITHREAD
+  __atomic_store_n(&lr_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
+#endif
   return 1;
 }
 
@@ -1391,14 +1393,10 @@ static AV2LrMTInfo *get_lr_job_info_enc(AV2LrSync *lr_sync) {
   AV2LrMTInfo *cur_job_info = NULL;
 
 #if CONFIG_MULTITHREAD
-  pthread_mutex_lock(lr_sync->job_mutex);
-
-  if (lr_sync->jobs_dequeued < lr_sync->jobs_enqueued) {
-    cur_job_info = lr_sync->job_queue + lr_sync->jobs_dequeued;
-    lr_sync->jobs_dequeued++;
-  }
-
-  pthread_mutex_unlock(lr_sync->job_mutex);
+  const int idx =
+      __atomic_fetch_add(&lr_sync->jobs_dequeued, 1, __ATOMIC_RELAXED);
+  if (idx < lr_sync->jobs_enqueued)
+    cur_job_info = lr_sync->job_queue + idx;
 #else
   (void)lr_sync;
 #endif
@@ -1476,13 +1474,14 @@ static int loop_restoration_row_worker_enc(void *arg1, void *arg2) {
     const int start_height = cur_job_info->start_height;
     const int proc_height = cur_job_info->proc_height;
     const int plane = cur_job_info->plane;
+    RestorationTileLimits limits = cur_job_info->limits;
+    RestorationTileLimits remaining_stripes = cur_job_info->remaining_stripes;
 
     av2_foreach_rest_unit_in_tile_row(
-        &cur_job_info->limits, &cur_job_info->remaining_stripes,
-        &cur_job_info->tile_rect, lr_unit_row, start_height, proc_height,
-        cur_job_info->unit_size, cur_job_info->unit_idx0,
-        cur_job_info->hunits_per_tile, cur_job_info->unit_stride,
-        cur_job_info->tile_stripe0, &ctxt[plane],
+        &limits, &remaining_stripes, &cur_job_info->tile_rect, lr_unit_row,
+        start_height, proc_height, cur_job_info->unit_size,
+        cur_job_info->unit_idx0, cur_job_info->hunits_per_tile,
+        cur_job_info->unit_stride, cur_job_info->tile_stripe0, &ctxt[plane],
         lrworkerdata->scratch_buf);
   }
   (void)cm;

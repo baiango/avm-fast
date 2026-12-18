@@ -159,6 +159,20 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                    int plane_from, int plane_to) {
   MB_MODE_INFO *mbmi = xd->mi[0];
 
+  if (mbmi->bawp_flag[0] == 0 && mbmi->bawp_flag[1] == 0 &&
+      !mbmi->refinemv_flag && !is_tip_ref_frame(mbmi->ref_frame[0]) &&
+      !is_interintra_pred(mbmi) && !mbmi->morph_pred) {
+    for (int plane = plane_from; plane <= plane_to; ++plane) {
+      if (plane && !xd->is_chroma_ref) break;
+      const int mi_x = mi_col * MI_SIZE;
+      const int mi_y = mi_row * MI_SIZE;
+      enc_build_inter_predictors(cm, xd, plane, mbmi, ctx, 0,
+                                 xd->plane[plane].width,
+                                 xd->plane[plane].height, mi_x, mi_y);
+    }
+    return;
+  }
+
   const int mi_luma_x = mi_col * MI_SIZE;
   const int mi_luma_y = mi_row * MI_SIZE;
   for (int plane = plane_from; plane <= plane_to; ++plane) {

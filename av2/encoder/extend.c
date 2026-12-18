@@ -19,6 +19,30 @@
 #include "av2/common/common.h"
 #include "av2/encoder/extend.h"
 
+// Copy one row into a run of border rows. When the rows are fully contiguous
+// (linesize == dst_pitch), seed the first row and double the initialized span
+// with log2(rows) large copies instead of rows short ones.
+static void repeat_border_rows(uint16_t *dst, int dst_pitch, int rows,
+                               int linesize, const uint16_t *src) {
+  if (rows <= 0) return;
+  const size_t line_bytes = (size_t)linesize * sizeof(*src);
+  if (linesize != dst_pitch) {
+    for (int i = 0; i < rows; i++) {
+      memcpy(dst, src, line_bytes);
+      dst += dst_pitch;
+    }
+    return;
+  }
+  memcpy(dst, src, line_bytes);
+  int done = 1;
+  while (done < rows) {
+    const int n = (rows - done < done) ? rows - done : done;
+    memcpy(dst + (size_t)done * dst_pitch, dst,
+           (size_t)n * dst_pitch * sizeof(*src));
+    done += n;
+  }
+}
+
 static void highbd_copy_and_extend_plane(const uint16_t *src, int src_pitch,
                                          uint16_t *dst, int dst_pitch, int w,
                                          int h, int extend_top, int extend_left,
@@ -43,22 +67,16 @@ static void highbd_copy_and_extend_plane(const uint16_t *src, int src_pitch,
 
   // Now copy the top and bottom lines into each line of the respective
   // borders
-  src_ptr1 = dst - extend_left;
-  src_ptr2 = dst + dst_pitch * (h - 1) - extend_left;
-  dst_ptr1 = dst + dst_pitch * (-extend_top) - extend_left;
-  dst_ptr2 = dst + dst_pitch * (h)-extend_left;
+  const uint16_t *top_src = dst - extend_left;
+  const uint16_t *bottom_src = dst + dst_pitch * (h - 1) - extend_left;
+  uint16_t *top_dst = dst + dst_pitch * (-extend_top) - extend_left;
+  uint16_t *bottom_dst = dst + dst_pitch * (h)-extend_left;
   linesize = extend_left + extend_right + w;
   assert(linesize <= dst_pitch);
 
-  for (i = 0; i < extend_top; i++) {
-    memcpy(dst_ptr1, src_ptr1, linesize * sizeof(src_ptr1[0]));
-    dst_ptr1 += dst_pitch;
-  }
-
-  for (i = 0; i < extend_bottom; i++) {
-    memcpy(dst_ptr2, src_ptr2, linesize * sizeof(src_ptr2[0]));
-    dst_ptr2 += dst_pitch;
-  }
+  repeat_border_rows(top_dst, dst_pitch, extend_top, linesize, top_src);
+  repeat_border_rows(bottom_dst, dst_pitch, extend_bottom, linesize,
+                     bottom_src);
 }
 
 void av2_copy_and_extend_frame(const YV12_BUFFER_CONFIG *src,

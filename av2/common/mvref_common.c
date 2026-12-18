@@ -3716,11 +3716,21 @@ void av2_fill_tpl_mvs_sample_gap(AV2_COMMON *cm) {
   const int sb_tmvp_size = (mf_sb_size >> TMVP_MI_SZ_LOG2);
   const int sb_tmvp_size_log2 = mf_sb_size_log2 - TMVP_MI_SZ_LOG2;
 
-  for (int r = 0; r < mvs_rows; r += cm->tmvp_sample_step) {
-    for (int c = 0; c < mvs_cols; c += cm->tmvp_sample_step) {
-      if (cm->tpl_mvs_rows[r][c].mfmv0.as_int == INVALID_MV) continue;
+  for (int r = 0; r < mvs_rows; r += 2) {
+    for (int c0 = 0; c0 < mvs_cols; c0 += 128) {
+      const int chunk_cols = AVMMIN(64, (mvs_cols - c0 + 1) >> 1);
+      const TPL_MV_REF *const row = cm->tpl_mvs_rows[r];
+      uint64_t mask = 0;
+      for (int i = 0; i < chunk_cols; ++i) {
+        if (row[c0 + 2 * i].mfmv0.as_int != INVALID_MV)
+          mask |= (uint64_t)1 << i;
+      }
+      while (mask) {
+        const int bit = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        const int c = c0 + 2 * bit;
 
-      int count[3] = { 0 };   // [hor, ver, diag]
+        int count[3] = { 0 };   // [hor, ver, diag]
       int avg[3][2] = { 0 };  // [hor, ver, diag][row, col]
       int norm_ref_offset = -1;
 
@@ -3846,6 +3856,7 @@ void av2_fill_tpl_mvs_sample_gap(AV2_COMMON *cm) {
         cm->tpl_mvs_rows[r_lower][c_right].mfmv0.as_mv.col =
             calc_avg(avg[2][1], count[2]);
         cm->tpl_mvs_rows[r_lower][c_right].ref_frame_offset = norm_ref_offset;
+      }
       }
     }
   }

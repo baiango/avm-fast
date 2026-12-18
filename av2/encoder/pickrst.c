@@ -4517,6 +4517,26 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
   rsc->rst_ref_pic_idx = best->temp_ref_idx;
 }
 
+// Materializes the downsampled luma guides used by chroma restoration. Only
+// chroma search reads these (luma statistics and filtering are independent of
+// the cross-component luma guide), so non-monochrome pictures defer the two
+// full-plane copies until a chroma plane actually reaches restoration search.
+static void materialize_chroma_guides(AV2_COMMON *cm, RestSearchCtxt *rsc) {
+  if (cm->seq_params.monochrome || rsc->luma_stat_buf != NULL) return;
+  const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
+  const int ns_luma_stride = dgd->widths[AVM_PLANE_U] + 2 * WIENERNS_UV_BRD;
+  uint16_t *luma = NULL;
+  uint16_t *luma_virtual = NULL;
+  rsc->luma_stat_buf = wienerns_copy_luma_highbd(
+      cm, dgd->buffers[AVM_PLANE_Y], dgd->strides[AVM_PLANE_Y], &luma,
+      dgd->heights[AVM_PLANE_U], dgd->widths[AVM_PLANE_U], WIENERNS_UV_BRD,
+      ns_luma_stride);
+  rsc->luma_stat = luma;
+  rsc->luma_buf = wienerns_copy_luma_with_virtual_lines(cm, &luma_virtual);
+  rsc->luma = luma_virtual;
+  rsc->luma_stride = ns_luma_stride;
+}
+
 static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
                                      int plane) {
   AV2_COMMON *const cm = &cpi->common;
@@ -4533,6 +4553,8 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
     finalize_frame_and_unit_info(RESTORE_NONE, rsi, rsc);
     return;
   }
+
+  if (plane != AVM_PLANE_Y) materialize_chroma_guides(&cpi->common, rsc);
 
   av2_extend_frame(rsc->dgd_buffer, rsc->plane_width, rsc->plane_height,
                    rsc->dgd_stride, RESTORATION_BORDER_HORZ,
@@ -4594,8 +4616,6 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
                                                 int max_ru_count) {
   AV2_COMMON *const cm = &cpi->common;
   MACROBLOCK *const x = &cpi->td.mb;
-  const bool is_mono = cm->seq_params.monochrome;
-
   RestUnitSearchInfo *rusi;
   // If the restoration unit dimensions are not multiples of
   // rsi->restoration_unit_size then some elements of the rusi array may be
@@ -4623,23 +4643,6 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   avm_vector_setup(wienerns_stats, /*capacity=*/1,
                    /*element_size=*/sizeof(struct RstUnitStats));
 
-  uint16_t *luma = NULL;
-  uint16_t *luma_buf = NULL;
-  uint16_t *luma_virtual = NULL;
-  uint16_t *luma_virtual_buf = NULL;
-  int ns_luma_stride = 0;
-  if (!is_mono) {
-    const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
-
-    ns_luma_stride = dgd->widths[AVM_PLANE_U] + 2 * WIENERNS_UV_BRD;
-    luma_buf = wienerns_copy_luma_highbd(
-        cm, dgd->buffers[AVM_PLANE_Y], dgd->strides[AVM_PLANE_Y], &luma,
-        dgd->heights[AVM_PLANE_U], dgd->widths[AVM_PLANE_U], WIENERNS_UV_BRD,
-        ns_luma_stride);
-
-    luma_virtual_buf = wienerns_copy_luma_with_virtual_lines(cm, &luma_virtual);
-  }
-
   RestorationLineBuffers *rlbs = NULL;
   av2_alloc_restoration_line_buffers(cm, &rlbs);
 
@@ -4657,11 +4660,11 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lpf_sf = &cpi->sf.lpf_sf;
   rsc->lc_sf = &cpi->sf.lc_sf;
   rsc->wienerns_stats = wienerns_stats;
-  rsc->luma = luma_virtual;
-  rsc->luma_buf = luma_virtual_buf;
-  rsc->luma_stat = luma;
-  rsc->luma_stat_buf = luma_buf;
-  rsc->luma_stride = ns_luma_stride;
+  rsc->luma = NULL;
+  rsc->luma_buf = NULL;
+  rsc->luma_stat = NULL;
+  rsc->luma_stat_buf = NULL;
+  rsc->luma_stride = 0;
   rsc->rlbs = rlbs;
   rsc->wienerns_tmpbuf = wienerns_tmpbuf;
   rsc->unit_stack = unit_stack;

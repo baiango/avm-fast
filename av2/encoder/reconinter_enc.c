@@ -103,32 +103,81 @@ void av2_enc_calc_subpel_params(const MV *const src_mv,
     *pre = pre_buf->buf0 + (pos_y >> SCALE_SUBPEL_BITS) * pre_buf->stride +
            (pos_x >> SCALE_SUBPEL_BITS);
   } else {
-    int pos_x = inter_pred_params->pix_col << SUBPEL_BITS;
-    int pos_y = inter_pred_params->pix_row << SUBPEL_BITS;
-
     const int bw = inter_pred_params->original_pu_width;
     const int bh = inter_pred_params->original_pu_height;
-    const MV mv_q4 = clamp_mv_to_umv_border_sb(
-        xd, src_mv, bw, bh, use_optflow_refinement,
-        inter_pred_params->subsampling_x, inter_pred_params->subsampling_y);
-
-    subpel_params->xs = subpel_params->ys = SCALE_SUBPEL_SHIFTS;
-    subpel_params->subpel_x = (mv_q4.col & SUBPEL_MASK) << SCALE_EXTRA_BITS;
-    subpel_params->subpel_y = (mv_q4.row & SUBPEL_MASK) << SCALE_EXTRA_BITS;
-    pos_x += mv_q4.col;
-    pos_y += mv_q4.row;
-    if (inter_pred_params->border_data.enable_bacp) {
-      subpel_params->x0 = pos_x >> SUBPEL_BITS;
-      subpel_params->y0 = pos_y >> SUBPEL_BITS;
-
-      // Get reference block bottom right coordinate.
-      subpel_params->x1 =
-          (pos_x >> SUBPEL_BITS) + (inter_pred_params->block_width - 1) + 1;
-      subpel_params->y1 =
-          (pos_y >> SUBPEL_BITS) + (inter_pred_params->block_height - 1) + 1;
+    const int ssx = inter_pred_params->subsampling_x;
+    const int ssy = inter_pred_params->subsampling_y;
+    int fast_luma = 0;
+    int fast_row = 0;
+    int fast_col = 0;
+    if (ssx == 0 && ssy == 0) {
+      if (use_optflow_refinement) {
+        if ((src_mv->row & SUBPEL_MASK) == 0 &&
+            (src_mv->col & SUBPEL_MASK) == 0) {
+          fast_luma = 1;
+          fast_row = src_mv->row;
+          fast_col = src_mv->col;
+        }
+      } else if ((src_mv->row & (SUBPEL_MASK >> 1)) == 0 &&
+                 (src_mv->col & (SUBPEL_MASK >> 1)) == 0) {
+        fast_luma = 1;
+        fast_row = src_mv->row * 2;
+        fast_col = src_mv->col * 2;
+      }
     }
-    *pre = pre_buf->buf0 + (pos_y >> SUBPEL_BITS) * pre_buf->stride +
-           (pos_x >> SUBPEL_BITS);
+    if (fast_luma) {
+      const int spel_left = (AVM_INTERP_EXTEND + bw) << SUBPEL_BITS;
+      const int spel_right = spel_left - SUBPEL_SHIFTS;
+      const int spel_top = (AVM_INTERP_EXTEND + bh) << SUBPEL_BITS;
+      const int spel_bottom = spel_top - SUBPEL_SHIFTS;
+      const int col_min = xd->mb_to_left_edge * 2 - spel_left;
+      const int col_max = xd->mb_to_right_edge * 2 + spel_right;
+      const int row_min = xd->mb_to_top_edge * 2 - spel_top;
+      const int row_max = xd->mb_to_bottom_edge * 2 + spel_bottom;
+      if (fast_col < col_min || fast_col > col_max || fast_row < row_min ||
+          fast_row > row_max) {
+        fast_luma = 0;
+      }
+    }
+    if (fast_luma) {
+      const int pix_row =
+          inter_pred_params->pix_row + (fast_row >> SUBPEL_BITS);
+      const int pix_col =
+          inter_pred_params->pix_col + (fast_col >> SUBPEL_BITS);
+      subpel_params->xs = subpel_params->ys = SCALE_SUBPEL_SHIFTS;
+      subpel_params->subpel_x = 0;
+      subpel_params->subpel_y = 0;
+      if (inter_pred_params->border_data.enable_bacp) {
+        subpel_params->x0 = pix_col;
+        subpel_params->y0 = pix_row;
+        subpel_params->x1 = pix_col + (inter_pred_params->block_width - 1) + 1;
+        subpel_params->y1 = pix_row + (inter_pred_params->block_height - 1) + 1;
+      }
+      *pre = pre_buf->buf0 + pix_row * pre_buf->stride + pix_col;
+    } else {
+      int pos_x = inter_pred_params->pix_col << SUBPEL_BITS;
+      int pos_y = inter_pred_params->pix_row << SUBPEL_BITS;
+      const MV mv_q4 = clamp_mv_to_umv_border_sb(
+          xd, src_mv, bw, bh, use_optflow_refinement, ssx, ssy);
+
+      subpel_params->xs = subpel_params->ys = SCALE_SUBPEL_SHIFTS;
+      subpel_params->subpel_x = (mv_q4.col & SUBPEL_MASK) << SCALE_EXTRA_BITS;
+      subpel_params->subpel_y = (mv_q4.row & SUBPEL_MASK) << SCALE_EXTRA_BITS;
+      pos_x += mv_q4.col;
+      pos_y += mv_q4.row;
+      if (inter_pred_params->border_data.enable_bacp) {
+        subpel_params->x0 = pos_x >> SUBPEL_BITS;
+        subpel_params->y0 = pos_y >> SUBPEL_BITS;
+
+        // Get reference block bottom right coordinate.
+        subpel_params->x1 =
+            (pos_x >> SUBPEL_BITS) + (inter_pred_params->block_width - 1) + 1;
+        subpel_params->y1 =
+            (pos_y >> SUBPEL_BITS) + (inter_pred_params->block_height - 1) + 1;
+      }
+      *pre = pre_buf->buf0 + (pos_y >> SUBPEL_BITS) * pre_buf->stride +
+             (pos_x >> SUBPEL_BITS);
+    }
   }
   *src_stride = pre_buf->stride;
 }

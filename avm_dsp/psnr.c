@@ -163,6 +163,15 @@ static int64_t highbd_get_sse(const uint16_t *a, int a_stride,
   int64_t total_sse = 0;
   const int dw = width % 16;
   const int dh = height % 16;
+  // For 12-bit input an edge strip of at most 256 samples contributes at most
+  // 256 * 4095^2 = 4292870400, so its uint32 conversion below cannot
+  // truncate. When every edge strip is that small, score the whole rectangle
+  // directly with the same exact 64-bit sum.
+  if ((dw == 0 || (uint64_t)dw * (uint64_t)height <= 256) &&
+      (dh == 0 || (uint64_t)(width - dw) * (uint64_t)dh <= 256)) {
+    return (int64_t)highbd_get_sse_batch(a, a_stride, b, b_stride, width,
+                                         height);
+  }
   if (dw > 0) {
     // Keep the per-strip uint32 conversion of the old variance helper.
     total_sse +=

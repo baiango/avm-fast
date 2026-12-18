@@ -983,6 +983,20 @@ static void set_block_thresholds(const AV2_COMMON *cm, RD_OPT *rd) {
     }
 
     for (bsize = 0; bsize < BLOCK_SIZES_ALL; ++bsize) {
+      int same_factor = -1;
+      for (int prev = 0; prev < bsize; ++prev) {
+        if (rd_thresh_block_size_factor[prev] ==
+            rd_thresh_block_size_factor[bsize]) {
+          same_factor = prev;
+          break;
+        }
+      }
+      if (same_factor >= 0) {
+        memcpy(rd->threshes[segment_id][bsize],
+               rd->threshes[segment_id][same_factor],
+               MB_MODE_COUNT * sizeof(rd->threshes[0][0][0]));
+        continue;
+      }
       // Threshold here seems unnecessarily harsh but fine given actual
       // range of values used for cpi->sf.thresh_mult[].
       const int t = q * rd_thresh_block_size_factor[bsize];

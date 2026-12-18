@@ -1661,22 +1661,35 @@ static int compute_wienerns_filter_select(
     int n, const int *select, const double *A, int stride, const double *b,
     double *tmpbuf, int16_t *nsfilter,
     const WienernsFilterParameters *nsfilter_params) {
-  double sel_A[WIENERNS_A_SIZE] = { 0 };
-  double sel_b[WIENERNS_b_SIZE] = { 0 };
-  int stridep = n;
-  int ip = 0;
-  for (int i = 0; i < n; ++i) {
-    if (!select[i]) continue;
-    int jp = 0;
-    for (int j = 0; j < n; ++j) {
-      if (!select[j]) continue;
-      sel_A[ip * stridep + jp] = A[i * stride + j];
-      jp++;
+  int np = 0;
+  for (int i = 0; i < n; ++i) np += select[i] != 0;
+  const double *solve_A = A;
+  const double *solve_b = b;
+  int solve_stride = stride;
+  double sel_A[WIENERNS_A_SIZE];
+  double sel_b[WIENERNS_b_SIZE];
+  int ip;
+  if (np != n || stride != n) {
+    memset(sel_A, 0, sizeof(sel_A));
+    memset(sel_b, 0, sizeof(sel_b));
+    const int stridep = n;
+    ip = 0;
+    for (int i = 0; i < n; ++i) {
+      if (!select[i]) continue;
+      int jp = 0;
+      for (int j = 0; j < n; ++j) {
+        if (!select[j]) continue;
+        sel_A[ip * stridep + jp] = A[i * stride + j];
+        jp++;
+      }
+      sel_b[ip] = b[i];
+      ip++;
     }
-    sel_b[ip] = b[i];
-    ip++;
+    np = ip;
+    solve_A = sel_A;
+    solve_b = sel_b;
+    solve_stride = stridep;
   }
-  int np = ip;
 
   // Use temporary storage to avoid modifying A and b
   double *R = tmpbuf;
@@ -1703,8 +1716,8 @@ static int compute_wienerns_filter_select(
   }
   // Solve problem
   int32_t sel_x[WIENERNS_TAPS_MAX] = { 0 };
-  int ret = linsolve_spd_quantize(np, sel_A, R, stridep, sel_b, tmp, sel_x,
-                                  prec, min, max, scale);
+  int ret = linsolve_spd_quantize(np, solve_A, R, solve_stride, solve_b, tmp,
+                                  sel_x, prec, min, max, scale);
   if (!ret) return ret;
   ip = 0;
   for (int i = 0; i < n; i++) {

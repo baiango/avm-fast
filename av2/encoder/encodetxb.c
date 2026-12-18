@@ -46,6 +46,42 @@ static AVM_FORCE_INLINE void av2_txb_init_levels_txb(
 #endif
 }
 
+static AVM_FORCE_INLINE void av2_txb_copy_and_init_levels(
+    const tran_low_t *const src, tran_low_t *const dst, const int width,
+    const int height, uint8_t *const levels, const int16_t *const scan,
+    const uint16_t eob) {
+  const int area = width * height;
+  if ((int)eob * 16 <= area) {
+    // Write the complete coefficient layout as zeros, then fill the scan
+    // prefix while deriving the padded levels grid in one traversal.
+    memset(dst, 0, sizeof(*dst) * (size_t)area);
+    const int stride = width + TX_PAD_HOR;
+    memset(levels - TX_PAD_TOP * stride, 0,
+           sizeof(*levels) *
+               ((size_t)(height + TX_PAD_TOP + TX_PAD_BOTTOM) * stride +
+                TX_PAD_END));
+    const int bwl = __builtin_ctz((unsigned)width);
+    for (int i = 0; i < (int)eob; ++i) {
+      const int pos = scan[i];
+      const int row = pos >> bwl;
+      const int col = pos - (row << bwl);
+      const tran_low_t v = src[pos];
+      dst[pos] = v;
+      const int a = v < 0 ? -v : v;
+      levels[row * stride + col] = (uint8_t)(a > INT8_MAX ? INT8_MAX : a);
+    }
+  } else {
+    memcpy(dst, src, sizeof(*dst) * (size_t)area);
+#if HAVE_NEON
+    av2_txb_init_levels_neon_eob(src, width, height, levels, scan, eob);
+#else
+    (void)scan;
+    (void)eob;
+    av2_txb_init_levels(src, width, height, levels);
+#endif
+  }
+}
+
 // set rd related information for the coefficient at current position.
 void set_coeff_info(tran_low_t qc_low, tran_low_t dqc_low, tran_low_t qc_up,
                     tran_low_t dqc_up, int64_t cost_low, int64_t cost_up,
@@ -4605,17 +4641,14 @@ void av2_update_and_record_txb_context(int plane, int block, int blk_row,
                                blk_row);
       return;
     }
-    const int segment_id = mbmi->segment_id;
-    const int seg_eob = av2_get_tx_eob(&cpi->common.seg, segment_id, tx_size);
     tran_low_t *tcoeff_txb =
         cb_coef_buff->tcoeff[plane] + x->mbmi_ext_frame->cb_offset[plane];
     tcoeff = tcoeff_txb + block_offset;
-    memcpy(tcoeff, qcoeff, sizeof(*tcoeff) * seg_eob);
 
     uint8_t levels_buf[TX_PAD_2D];
     uint8_t *const levels = set_levels(levels_buf, width);
-    av2_txb_init_levels_txb(tcoeff, width, height, levels, scan_order->scan,
-                            eob);
+    av2_txb_copy_and_init_levels(qcoeff, tcoeff, width, height, levels,
+                                 scan_order->scan, eob);
     update_tx_type_count(cpi, cm, xd, blk_row, blk_col, plane, tx_size,
                          td->counts, allow_update_cdf, eob, bob_code,
                          0 /* is_fsc */);

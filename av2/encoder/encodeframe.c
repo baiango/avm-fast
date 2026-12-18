@@ -2301,7 +2301,7 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
       av2_generate_block_hash_value(
           intrabc_hash_info, cpi->source, size, block_hash_values[src_idx],
           block_hash_values[dst_idx], is_block_same[src_idx],
-          is_block_same[dst_idx]);
+          is_block_same[dst_idx], size >= min_alloc_size);
       if (size >= min_alloc_size) {
         av2_add_to_hash_map_by_row_with_precal_data(
             &intrabc_hash_info->intrabc_hash_table, block_hash_values[dst_idx],

@@ -323,7 +323,8 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
                                    uint32_t *src_pic_block_hash[2],
                                    uint32_t *dst_pic_block_hash[2],
                                    int8_t *src_pic_block_same_info[3],
-                                   int8_t *dst_pic_block_same_info[3]) {
+                                   int8_t *dst_pic_block_same_info[3],
+                                   int count_keys) {
   CRC_CALCULATOR *calc_1 = &intrabc_hash_info->crc_calculator1;
   CRC_CALCULATOR *calc_2 = &intrabc_hash_info->crc_calculator2;
   hash_table_impl *impl =
@@ -337,6 +338,15 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
 
   const int src_size = block_size >> 1;
   const int quad_size = block_size >> 2;
+  const int crc_mask = (1 << kSrcBits) - 1;
+  uint32_t *key_counts = NULL;
+  if (count_keys) {
+    const int add_value = hash_block_size_to_index(block_size);
+    assert(add_value >= 0);
+    assert(impl != NULL);
+    key_counts = impl->bucket_count + (add_value << kSrcBits);
+    memset(key_counts, 0, (size_t)(1 << kSrcBits) * sizeof(key_counts[0]));
+  }
 
   uint32_t p[4];
   const int length = sizeof(p);
@@ -348,10 +358,11 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
       p[1] = src_pic_block_hash[0][pos + src_size];
       p[2] = src_pic_block_hash[0][pos + src_size * pic_width];
       p[3] = src_pic_block_hash[0][pos + src_size * pic_width + src_size];
-      dst_pic_block_hash[0][pos] =
+      const uint32_t hash0 =
           use_pos_tables
               ? crc_fold_16(impl->crc_pos[0], (const uint8_t *)p)
               : av2_get_crc_value(calc_1, (uint8_t *)p, length);
+      dst_pic_block_hash[0][pos] = hash0;
 
       p[0] = src_pic_block_hash[1][pos];
       p[1] = src_pic_block_hash[1][pos + src_size];
@@ -383,6 +394,9 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
             (!dst_pic_block_same_info[0][pos] &&
              !dst_pic_block_same_info[1][pos]) ||
             (((x_pos & size_minus_1) == 0) && ((y_pos & size_minus_1) == 0));
+        if (key_counts != NULL && dst_pic_block_same_info[2][pos]) {
+          key_counts[hash0 & crc_mask]++;
+        }
       }
       pos++;
     }
@@ -411,20 +425,11 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   const int num_keys = 1 << kSrcBits;
   const uint32_t reject_mask = 0x80000000u;
 
-  // Count keys per size range, then prefix-sum them into one contiguous
-  // record span per primary hash. The scatter below keeps the original
-  // x-major, y-inner insertion order, so bucket hit order is unchanged.
+  // The per-key histogram was filled while generating this size's parent
+  // hashes; prefix-sum it into one contiguous record span per primary hash.
+  // The scatter below keeps the original x-major, y-inner insertion order,
+  // so bucket hit order is unchanged.
   uint32_t *const counts = impl->bucket_count + add_base;
-  memset(counts, 0, (size_t)num_keys * sizeof(counts[0]));
-
-  for (int y_pos = 0; y_pos < y_end; y_pos++) {
-    const int row = y_pos * pic_width;
-    for (int x_pos = 0; x_pos < x_end; x_pos++) {
-      if (src_is_added[row + x_pos]) {
-        counts[src_hash[0][row + x_pos] & crc_mask]++;
-      }
-    }
-  }
 
   const uint32_t occupied_begin = impl->num_occupied;
   uint32_t call_total = 0;

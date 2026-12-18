@@ -3503,8 +3503,9 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
     return;
   }
 
-  int16_t im_block[(MAX_SB_SIZE + MAX_FILTER_TAP) * MAX_SB_SIZE];
-  const int im_stride = w;
+  enum { SLAB_W = 32 };
+  int16_t im_block[(MAX_SB_SIZE + MAX_FILTER_TAP) * SLAB_W];
+  const int im_stride = (w <= SLAB_W) ? w : SLAB_W;
   assert(w <= MAX_SB_SIZE && h <= MAX_SB_SIZE);
   assert((w % 4) == 0);
   assert(h % 4 == 0);
@@ -3596,76 +3597,82 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
 
   const int16x4_t xf_lo = vget_low_s16(x_filter);
   const int16x4_t xf_hi = vget_high_s16(x_filter);
-  if (w == 4) {
-    if (x_tap_class == 2) {
-      highbd_convolve_2d_sr_horiz_4wide_2tap_neon(
-          src_horiz, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
-          horiz_offset_v, horiz_round_shift);
-    } else if (x_tap_class == 4) {
-      highbd_convolve_2d_sr_horiz_4wide_4tap_neon(
-          src_horiz, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
-          horiz_offset_v, horiz_round_shift);
-    } else if (x_tap_class == 6) {
-      highbd_convolve_2d_sr_horiz_4wide_6tap_neon(
-          src_horiz, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
-          horiz_offset_v, horiz_round_shift);
-    } else {
-      highbd_convolve_2d_sr_horiz_4wide_neon(src_horiz, src_stride, im_block,
-                                             im_stride, im_h, xf_lo, xf_hi,
-                                             horiz_offset_v,
-                                             horiz_round_shift);
-    }
-    highbd_convolve_2d_sr_vert_4wide_neon(im_block, im_stride, dst, dst_stride,
-                                          h, y_filter, vert_offset_v,
-                                          round_shift, bd, y_tap_class,
-                                          y_sym);
-  } else {
-    // Process the largest multiple-of-8 prefix with the 8-wide kernels, then
-    // handle a trailing 4-column group (w % 8 == 4) with the 4-wide ones.
-    const int w8 = w & ~7;
-    if (x_tap_class == 2) {
-      highbd_convolve_2d_sr_horiz_8wide_2tap_neon(
-          src_horiz, src_stride, im_block, im_stride, w8, im_h, x_filter,
-          horiz_offset_v, horiz_round_shift);
-    } else if (x_tap_class == 4) {
-      highbd_convolve_2d_sr_horiz_8wide_4tap_neon(
-          src_horiz, src_stride, im_block, im_stride, w8, im_h, x_filter,
-          horiz_offset_v, horiz_round_shift);
-    } else if (x_tap_class == 6) {
-      highbd_convolve_2d_sr_horiz_8wide_6tap_neon(
-          src_horiz, src_stride, im_block, im_stride, w8, im_h, x_filter,
-          horiz_offset_v, horiz_round_shift);
-    } else {
-      highbd_convolve_2d_sr_horiz_8wide_neon(src_horiz, src_stride, im_block,
-                                             im_stride, w8, im_h, x_filter,
-                                             horiz_offset_v,
-                                             horiz_round_shift);
-    }
-    highbd_convolve_2d_sr_vert_8wide_neon(im_block, im_stride, dst, dst_stride,
-                                          w8, h, y_filter, vert_offset_v,
-                                          round_shift, bd, y_tap_class,
-                                          y_sym);
-    if (w8 != w) {
+  for (int x0 = 0; x0 < w; x0 += SLAB_W) {
+    const int slab_w = (w - x0 < SLAB_W) ? (w - x0) : SLAB_W;
+    const uint16_t *src_slab = src_horiz + x0;
+    int slab_w8 = 0;
+    if (slab_w == 4) {
       if (x_tap_class == 2) {
         highbd_convolve_2d_sr_horiz_4wide_2tap_neon(
-            src_horiz + w8, src_stride, im_block + w8, im_stride, im_h, xf_lo,
-            xf_hi, horiz_offset_v, horiz_round_shift);
+            src_slab, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
+            horiz_offset_v, horiz_round_shift);
       } else if (x_tap_class == 4) {
         highbd_convolve_2d_sr_horiz_4wide_4tap_neon(
-            src_horiz + w8, src_stride, im_block + w8, im_stride, im_h, xf_lo,
-            xf_hi, horiz_offset_v, horiz_round_shift);
+            src_slab, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
+            horiz_offset_v, horiz_round_shift);
       } else if (x_tap_class == 6) {
         highbd_convolve_2d_sr_horiz_4wide_6tap_neon(
-            src_horiz + w8, src_stride, im_block + w8, im_stride, im_h, xf_lo,
-            xf_hi, horiz_offset_v, horiz_round_shift);
+            src_slab, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
+            horiz_offset_v, horiz_round_shift);
       } else {
         highbd_convolve_2d_sr_horiz_4wide_neon(
-            src_horiz + w8, src_stride, im_block + w8, im_stride, im_h, xf_lo,
-            xf_hi, horiz_offset_v, horiz_round_shift);
+            src_slab, src_stride, im_block, im_stride, im_h, xf_lo, xf_hi,
+            horiz_offset_v, horiz_round_shift);
       }
-      highbd_convolve_2d_sr_vert_4wide_neon(im_block + w8, im_stride, dst + w8,
-                                            dst_stride, h, y_filter,
-                                            vert_offset_v, round_shift, bd, y_tap_class, y_sym);
+    } else {
+      slab_w8 = slab_w & ~7;
+      if (x_tap_class == 2) {
+        highbd_convolve_2d_sr_horiz_8wide_2tap_neon(
+            src_slab, src_stride, im_block, im_stride, slab_w8, im_h,
+            x_filter, horiz_offset_v, horiz_round_shift);
+      } else if (x_tap_class == 4) {
+        highbd_convolve_2d_sr_horiz_8wide_4tap_neon(
+            src_slab, src_stride, im_block, im_stride, slab_w8, im_h,
+            x_filter, horiz_offset_v, horiz_round_shift);
+      } else if (x_tap_class == 6) {
+        highbd_convolve_2d_sr_horiz_8wide_6tap_neon(
+            src_slab, src_stride, im_block, im_stride, slab_w8, im_h,
+            x_filter, horiz_offset_v, horiz_round_shift);
+      } else {
+        highbd_convolve_2d_sr_horiz_8wide_neon(src_slab, src_stride, im_block,
+                                               im_stride, slab_w8, im_h,
+                                               x_filter, horiz_offset_v,
+                                               horiz_round_shift);
+      }
+      if (slab_w8 != slab_w) {
+        if (x_tap_class == 2) {
+          highbd_convolve_2d_sr_horiz_4wide_2tap_neon(
+              src_slab + slab_w8, src_stride, im_block + slab_w8, im_stride,
+              im_h, xf_lo, xf_hi, horiz_offset_v, horiz_round_shift);
+        } else if (x_tap_class == 4) {
+          highbd_convolve_2d_sr_horiz_4wide_4tap_neon(
+              src_slab + slab_w8, src_stride, im_block + slab_w8, im_stride,
+              im_h, xf_lo, xf_hi, horiz_offset_v, horiz_round_shift);
+        } else if (x_tap_class == 6) {
+          highbd_convolve_2d_sr_horiz_4wide_6tap_neon(
+              src_slab + slab_w8, src_stride, im_block + slab_w8, im_stride,
+              im_h, xf_lo, xf_hi, horiz_offset_v, horiz_round_shift);
+        } else {
+          highbd_convolve_2d_sr_horiz_4wide_neon(
+              src_slab + slab_w8, src_stride, im_block + slab_w8, im_stride,
+              im_h, xf_lo, xf_hi, horiz_offset_v, horiz_round_shift);
+        }
+      }
+    }
+    if (slab_w == 4) {
+      highbd_convolve_2d_sr_vert_4wide_neon(
+          im_block, im_stride, dst + x0, dst_stride, h, y_filter,
+          vert_offset_v, round_shift, bd, y_tap_class, y_sym);
+    } else {
+      highbd_convolve_2d_sr_vert_8wide_neon(
+          im_block, im_stride, dst + x0, dst_stride, slab_w8, h, y_filter,
+          vert_offset_v, round_shift, bd, y_tap_class, y_sym);
+      if (slab_w8 != slab_w) {
+        highbd_convolve_2d_sr_vert_4wide_neon(
+            im_block + slab_w8, im_stride, dst + x0 + slab_w8, dst_stride, h,
+            y_filter, vert_offset_v, round_shift, bd, y_tap_class,
+            y_sym);
+      }
     }
   }
 }

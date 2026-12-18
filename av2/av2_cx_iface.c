@@ -3891,14 +3891,32 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       }
     }
     int ready_for_next_tu = 1;
+    // Reserve the temporal delimiter bytes up front so frame payloads can be
+    // written directly in place instead of being shifted by a frame-size
+    // memmove when a temporal unit starts.
+    uint8_t delim_header[2];
+    const uint32_t delim_header_size = av2_write_obu_header(
+        OBU_TEMPORAL_DELIMITER, 0, GLOBAL_XLAYER_ID, delim_header);
+    const uint32_t delim_payload_size = 0;
+    const size_t delim_length_field_size =
+        avm_uleb_size_in_bytes(delim_payload_size);
+    const size_t delim_size = delim_header_size + delim_length_field_size;
 
     while (cx_data_sz - index_size >= ctx->cx_data_sz / 2 &&
            !is_frame_visible) {
       uint64_t cx_time = 0;
       avm_usec_timer_start(&timer);
 
+      const int next_mlayer_id = cpi->common.next_mlayer_id >= 0
+                                     ? cpi->common.next_mlayer_id
+                                     : cpi->common.mlayer_id;
+      const int reserve_delim =
+          ready_for_next_tu != 0 && next_mlayer_id == 0;
+      uint8_t *const frame_dest =
+          reserve_delim ? cx_data + delim_size : cx_data;
+
       const int status = av2_get_compressed_data(
-          cpi, &lib_flags, &frame_size, cx_data, &dst_time_stamp,
+          cpi, &lib_flags, &frame_size, frame_dest, &dst_time_stamp,
           &dst_end_time_stamp, !img, timestamp_ratio, ready_for_next_tu != 0);
       avm_usec_timer_mark(&timer);
       cx_time += avm_usec_timer_elapsed(&timer);
@@ -3931,23 +3949,19 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       if (frame_size) {
         if (ctx->pending_cx_data == 0) ctx->pending_cx_data = cx_data;
         if (cpi->dm_starts_temporal_unit) {
-          const uint32_t obu_payload_size = 0;
-          const size_t length_field_size =
-              avm_uleb_size_in_bytes(obu_payload_size);
-
-          uint8_t obu_header[2];
-          const uint32_t obu_header_size = av2_write_obu_header(
-              OBU_TEMPORAL_DELIMITER, 0, GLOBAL_XLAYER_ID, obu_header);
-          const size_t move_offset = obu_header_size + length_field_size;
-          memmove(cx_data + move_offset, cx_data, frame_size);
-          memcpy(cx_data, obu_header, obu_header_size);
-          if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size,
+          if (!reserve_delim) {
+            memmove(cx_data + delim_size, cx_data, frame_size);
+          }
+          memcpy(cx_data, delim_header, delim_header_size);
+          if (av2_write_uleb_obu_size(delim_header_size, delim_payload_size,
                                       cx_data) != AVM_CODEC_OK) {
             avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR, NULL);
           }
           // OBUs are preceded/succeeded by an unsigned leb128 coded integer.
-          frame_size += obu_header_size + obu_payload_size + length_field_size;
+          frame_size += delim_size;
           ready_for_next_tu = 0;
+        } else if (reserve_delim) {
+          memmove(cx_data, cx_data + delim_size, frame_size);
         }
 
         if (mlayer_id == 0 && (cpi->common.immediate_output_picture ||

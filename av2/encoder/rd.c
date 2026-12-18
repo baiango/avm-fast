@@ -1983,6 +1983,73 @@ static const double interp_dgrid_curv[3][65] = {
   },
 };
 
+#define CURVFIT_CACHE_BITS 10
+#define CURVFIT_CACHE_SIZE (1 << CURVFIT_CACHE_BITS)
+#define CURVFIT_CACHE_MASK (CURVFIT_CACHE_SIZE - 1)
+#define CURVFIT_WORKER_SLOTS 16
+
+typedef struct {
+  uint64_t xqr_bits;
+  uint16_t tag;
+  uint8_t valid;
+  double rate_dist[2];
+} CurvfitCacheEntry;
+
+typedef struct {
+  uintptr_t owner;
+  CurvfitCacheEntry entries[CURVFIT_CACHE_SIZE];
+} CurvfitWorkerCache;
+
+static CurvfitWorkerCache curvfit_worker_caches[CURVFIT_WORKER_SLOTS];
+
+// Returns the calling worker's curve cache, or NULL when the thread cannot be
+// identified without a TLS call.  Slots are claimed atomically on first use;
+// a colliding worker simply bypasses the cache.
+static INLINE CurvfitCacheEntry *curvfit_get_worker_cache(void) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_thread_pointer)
+  const uintptr_t tp = (uintptr_t)__builtin_thread_pointer();
+  const uintptr_t owner_tag = tp + 1;
+  const uintptr_t slot = ((tp >> 3) ^ tp) * 5u;
+  CurvfitWorkerCache *const wc =
+      &curvfit_worker_caches[slot & (CURVFIT_WORKER_SLOTS - 1)];
+  uintptr_t owner = __atomic_load_n(&wc->owner, __ATOMIC_ACQUIRE);
+  if (owner != owner_tag) {
+    if (owner != 0) return NULL;
+    uintptr_t expected = 0;
+    if (!__atomic_compare_exchange_n(&wc->owner, &expected, owner_tag, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return expected == owner_tag ? wc->entries : NULL;
+  }
+  return wc->entries;
+#endif
+#endif
+  return NULL;
+}
+
+static __attribute__((noinline)) void curvfit_interp(
+    int rcat, int dcat, double xqr, double rate_dist_f[2],
+    CurvfitCacheEntry *entry, uint64_t bits, uint16_t tag) {
+  const double x_start = -15.5;
+  const double x_step = 0.5;
+  const double x = (xqr - x_start) / x_step;
+  const int xi = (int)floor(x);
+  const double xo = x - xi;
+
+  assert(xi > 0);
+
+  const double *prate = &interp_rgrid_curv[rcat][(xi - 1)];
+  const double *pdist = &interp_dgrid_curv[dcat][(xi - 1)];
+  av2_interp_cubic_rate_dist(prate, pdist, xo, rate_dist_f);
+  if (entry != NULL) {
+    entry->xqr_bits = bits;
+    entry->tag = tag;
+    entry->valid = 1;
+    entry->rate_dist[0] = rate_dist_f[0];
+    entry->rate_dist[1] = rate_dist_f[1];
+  }
+}
+
 void av2_model_rd_curvfit(BLOCK_SIZE bsize, double sse_norm, double xqr,
                           double rate_dist_f[2]) {
   const double x_start = -15.5;
@@ -1993,17 +2060,30 @@ void av2_model_rd_curvfit(BLOCK_SIZE bsize, double sse_norm, double xqr,
   const int dcat = sse_norm_curvfit_model_cat_lookup(sse_norm);
   (void)x_end;
 
+  const int cacheable = isfinite(xqr);
   xqr = AVMMAX(xqr, x_start + x_step + epsilon);
   xqr = AVMMIN(xqr, x_end - x_step - epsilon);
-  const double x = (xqr - x_start) / x_step;
-  const int xi = (int)floor(x);
-  const double xo = x - xi;
 
-  assert(xi > 0);
+  CurvfitCacheEntry *entry = NULL;
+  uint64_t bits = 0;
+  uint16_t tag = 0;
+  if (cacheable) {
+    CurvfitCacheEntry *const entries = curvfit_get_worker_cache();
+    if (entries != NULL) {
+      memcpy(&bits, &xqr, sizeof(bits));
+      tag = (uint16_t)(rcat | (dcat << 2));
+      entry = &entries[(uint32_t)((bits ^ (bits >> 32) ^
+                                   ((uint64_t)tag << 4)) &
+                                  CURVFIT_CACHE_MASK)];
+      if (entry->valid && entry->xqr_bits == bits && entry->tag == tag) {
+        rate_dist_f[0] = entry->rate_dist[0];
+        rate_dist_f[1] = entry->rate_dist[1];
+        return;
+      }
+    }
+  }
 
-  const double *prate = &interp_rgrid_curv[rcat][(xi - 1)];
-  const double *pdist = &interp_dgrid_curv[dcat][(xi - 1)];
-  av2_interp_cubic_rate_dist(prate, pdist, xo, rate_dist_f);
+  curvfit_interp(rcat, dcat, xqr, rate_dist_f, entry, bits, tag);
 }
 
 static INLINE void copy_entropy_context(ENTROPY_CONTEXT *dst,

@@ -182,14 +182,18 @@ const avm_codec_cx_pkt_t *avm_codec_get_cx_data(avm_codec_ctx_t *ctx,
     avm_codec_priv_t *const priv = ctx->priv;
     char *const dst_buf = (char *)priv->enc.cx_data_dst_buf.buf;
 
-    if (dst_buf && pkt->data.raw.buf != dst_buf &&
-        pkt->data.raw.sz + priv->enc.cx_data_pad_before +
-                priv->enc.cx_data_pad_after <=
-            priv->enc.cx_data_dst_buf.sz) {
+    if (dst_buf && pkt->data.raw.sz + priv->enc.cx_data_pad_before +
+                        priv->enc.cx_data_pad_after <=
+                    priv->enc.cx_data_dst_buf.sz) {
       avm_codec_cx_pkt_t *modified_pkt = &priv->enc.cx_data_pkt;
+      char *const dst =
+          dst_buf + priv->enc.cx_data_pad_before;
 
-      memcpy(dst_buf + priv->enc.cx_data_pad_before, pkt->data.raw.buf,
-             pkt->data.raw.sz);
+      // The encoder may already have written this payload into the registered
+      // padded span; skip the copy in that case.
+      if (pkt->data.raw.buf != dst) {
+        memcpy(dst, pkt->data.raw.buf, pkt->data.raw.sz);
+      }
       *modified_pkt = *pkt;
       modified_pkt->data.raw.buf = dst_buf;
       modified_pkt->data.raw.sz +=

@@ -4140,8 +4140,26 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
 
     unsigned char *cx_data = ctx->cx_data;
     size_t cx_data_sz = ctx->cx_data_sz;
+    const unsigned char *custom_dst_base = NULL;
+    const size_t custom_pad_before = ctx->base.enc.cx_data_pad_before;
+    const size_t custom_pad_after = ctx->base.enc.cx_data_pad_after;
 
     assert(!(cx_data == NULL && cx_data_sz != 0));
+
+    // If the application supplied a padded output span large enough for the
+    // worst-case packet, let the encoder write directly into it for this call.
+    if (ctx->pending_cx_data == NULL && ctx->cx_data != NULL &&
+        cx_data_sz >= kMinCompressedSize &&
+        ctx->base.enc.cx_data_dst_buf.buf != NULL) {
+      const size_t span_sz = ctx->base.enc.cx_data_dst_buf.sz;
+      if (custom_pad_before <= span_sz &&
+          custom_pad_after <= span_sz - custom_pad_before &&
+          span_sz - custom_pad_before - custom_pad_after >= cx_data_sz) {
+        custom_dst_base =
+            (const unsigned char *)ctx->base.enc.cx_data_dst_buf.buf;
+        cx_data = (unsigned char *)custom_dst_base + custom_pad_before;
+      }
+    }
 
     /* Any pending invisible frames? */
     if (ctx->pending_cx_data) {
@@ -4423,6 +4441,18 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       ctx->pending_cx_data = NULL;
       ctx->pending_cx_data_sz = 0;
       ctx->pending_frame_count = 0;
+    }
+
+    // If no visible packet was delivered from the borrowed custom span, move
+    // any pending payload back to encoder-owned storage before returning.
+    if (custom_dst_base != NULL && ctx->pending_cx_data != NULL &&
+        ctx->pending_cx_data != ctx->cx_data) {
+      const size_t pending_sz = ctx->pending_cx_data_sz;
+      if (ctx->cx_data == NULL || ctx->cx_data_sz < pending_sz) {
+        avm_internal_error(&cpi->common.error, AVM_CODEC_MEM_ERROR, NULL);
+      }
+      memmove(ctx->cx_data, ctx->pending_cx_data, pending_sz);
+      ctx->pending_cx_data = ctx->cx_data;
     }
   }
 

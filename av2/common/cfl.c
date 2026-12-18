@@ -714,6 +714,75 @@ void cfl_implicit_fetch_neighbor_chroma(const AV2_COMMON *cm,
   }
 }
 
+// Precomputed boundary sample indices for each transform dimension and sample
+// count allocated to one side. Replaces the runtime division and stepped loop
+// in cfl_derive_implicit_scaling_factor() without changing which samples are
+// read.
+static const uint8_t cfl_ref_idx[5][9][8] = {
+  {
+      { 0, 0, 0, 0, 0, 0, 0, 0 },
+      { 2, 0, 0, 0, 0, 0, 0, 0 },
+      { 1, 3, 0, 0, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 0, 0, 0, 0 },
+  },
+  {
+      { 0, 0, 0, 0, 0, 0, 0, 0 },
+      { 4, 0, 0, 0, 0, 0, 0, 0 },
+      { 2, 6, 0, 0, 0, 0, 0, 0 },
+      { 1, 3, 5, 7, 0, 0, 0, 0 },
+      { 1, 3, 5, 7, 0, 0, 0, 0 },
+      { 0, 1, 2, 3, 4, 5, 6, 7 },
+      { 0, 1, 2, 3, 4, 5, 6, 7 },
+      { 0, 1, 2, 3, 4, 5, 6, 7 },
+      { 0, 1, 2, 3, 4, 5, 6, 7 },
+  },
+  {
+      { 0, 0, 0, 0, 0, 0, 0, 0 },
+      { 8, 0, 0, 0, 0, 0, 0, 0 },
+      { 4, 12, 0, 0, 0, 0, 0, 0 },
+      { 2, 7, 12, 0, 0, 0, 0, 0 },
+      { 2, 6, 10, 14, 0, 0, 0, 0 },
+      { 1, 4, 7, 10, 13, 0, 0, 0 },
+      { 1, 3, 5, 7, 9, 11, 13, 15 },
+      { 1, 3, 5, 7, 9, 11, 13, 15 },
+      { 1, 3, 5, 7, 9, 11, 13, 15 },
+  },
+  {
+      { 0, 0, 0, 0, 0, 0, 0, 0 },
+      { 16, 0, 0, 0, 0, 0, 0, 0 },
+      { 8, 24, 0, 0, 0, 0, 0, 0 },
+      { 5, 15, 25, 0, 0, 0, 0, 0 },
+      { 4, 12, 20, 28, 0, 0, 0, 0 },
+      { 3, 9, 15, 21, 27, 0, 0, 0 },
+      { 2, 7, 12, 17, 22, 27, 0, 0 },
+      { 2, 6, 10, 14, 18, 22, 26, 30 },
+      { 2, 6, 10, 14, 18, 22, 26, 30 },
+  },
+  {
+      { 0, 0, 0, 0, 0, 0, 0, 0 },
+      { 32, 0, 0, 0, 0, 0, 0, 0 },
+      { 16, 48, 0, 0, 0, 0, 0, 0 },
+      { 10, 31, 52, 0, 0, 0, 0, 0 },
+      { 8, 24, 40, 56, 0, 0, 0, 0 },
+      { 6, 18, 30, 42, 54, 0, 0, 0 },
+      { 5, 15, 25, 35, 45, 55, 0, 0 },
+      { 4, 13, 22, 31, 40, 49, 58, 0 },
+      { 4, 12, 20, 28, 36, 44, 52, 60 },
+  },
+};
+static const uint8_t cfl_ref_count[5][9] = {
+  { 0, 1, 2, 4, 4, 4, 4, 4, 4 },
+  { 0, 1, 2, 4, 4, 8, 8, 8, 8 },
+  { 0, 1, 2, 3, 4, 5, 8, 8, 8 },
+  { 0, 1, 2, 3, 4, 5, 6, 8, 8 },
+  { 0, 1, 2, 3, 4, 5, 6, 7, 8 },
+};
+
 void cfl_derive_implicit_scaling_factor(MACROBLOCKD *const xd, int plane,
                                         int row, int col, TX_SIZE tx_size) {
   CFL_CTX *const cfl = &xd->cfl;
@@ -761,10 +830,14 @@ void cfl_derive_implicit_scaling_factor(MACROBLOCKD *const xd, int plane,
     l = cfl->recon_yuv_buf_above[0];
     c = cfl->recon_yuv_buf_above[plane];
 
-    const int step_up = AVMMAX((int)width / numb_up, 1);
-    const int start_up = (step_up == 1) ? 0 : (step_up >> 1);
+    const int dim_idx = ilog2_32((uint32_t)width) - 2;
+    assert(dim_idx >= 0 && dim_idx < 5);
+    assert(numb_up > 0 && numb_up <= 8);
+    const uint8_t *const idx = cfl_ref_idx[dim_idx][numb_up];
+    const int n = cfl_ref_count[dim_idx][numb_up];
 
-    for (int i = start_up; i < width; i += step_up) {
+    for (int k = 0; k < n; ++k) {
+      const int i = idx[k];
       sum_x += l[i] >> 3;
       sum_y += c[i];
       sum_xy += (l[i] >> 3) * c[i];
@@ -777,10 +850,14 @@ void cfl_derive_implicit_scaling_factor(MACROBLOCKD *const xd, int plane,
     l = cfl->recon_yuv_buf_left[0];
     c = cfl->recon_yuv_buf_left[plane];
 
-    const int step_left = AVMMAX((int)height / numb_left, 1);
-    const int start_left = (step_left == 1) ? 0 : (step_left >> 1);
+    const int dim_idx = ilog2_32((uint32_t)height) - 2;
+    assert(dim_idx >= 0 && dim_idx < 5);
+    assert(numb_left > 0 && numb_left <= 8);
+    const uint8_t *const idx = cfl_ref_idx[dim_idx][numb_left];
+    const int n = cfl_ref_count[dim_idx][numb_left];
 
-    for (int i = start_left; i < height; i += step_left) {
+    for (int k = 0; k < n; ++k) {
+      const int i = idx[k];
       sum_x += l[i] >> 3;
       sum_y += c[i];
       sum_xy += (l[i] >> 3) * c[i];

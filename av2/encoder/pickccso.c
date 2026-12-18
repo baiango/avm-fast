@@ -45,7 +45,7 @@ typedef struct {
   double training_us, class_lut_us, copy_us, filter_us, dist_us, blk_us, cost_us;
   double param_search_us;
   unsigned long plane_frames, candidates, candidates_bo, candidates_filter;
-  unsigned long edge_clf_iter, edge_clf1_skipped;
+  unsigned long edge_clf_iter, edge_clf1_skipped, quant_skips;
   unsigned long edge_clf0_skipped_sparse;
   unsigned long training_calls, training_iters, training_skip_filter;
   unsigned long class_lut_calls, copy_calls, filter_calls, dist_calls, blk_calls;
@@ -90,10 +90,11 @@ static void ccso_prof_report(void) {
   if (!p->plane_frames) return;
   fprintf(stderr,
           "CCSO_PROF plane_frames %lu candidates %lu (bo %lu, filter %lu) "
-          "edge_clf_iters %lu (edge_clf1_skipped %lu sparse_skip %lu)\n",
+          "edge_clf_iters %lu (edge_clf1_skipped %lu sparse_skip %lu "
+          "quant_skips %lu)\n",
           p->plane_frames, p->candidates, p->candidates_bo,
           p->candidates_filter, p->edge_clf_iter, p->edge_clf1_skipped,
-          p->edge_clf0_skipped_sparse);
+          p->edge_clf0_skipped_sparse, p->quant_skips);
   fprintf(stderr,
           "CCSO_PROF candidates by scale %lu/%lu/%lu/%lu filter %lu/%lu/%lu/%lu/"
           "%lu/%lu/%lu quant %lu/%lu/%lu/%lu | bo scale %lu/%lu/%lu/%lu\n",
@@ -2242,6 +2243,31 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   }
 }
 
+// Counts samples in the extreme edge_clf0 classes (either guide difference
+// outside [-qstep, qstep]) and total samples from the current finest-band
+// reusable statistics. The caller copies both the primary and paired
+// secondary statistics there before measuring.
+static void ccso_measure_extreme_classes(CcsoCtx *ctx, int max_edge_interval,
+                                         int max_band) {
+  const int sb_count = ctx->ccso_cm.sb_count;
+  int64_t total = 0;
+  int64_t extreme = 0;
+  for (int d0 = 0; d0 < max_edge_interval; ++d0) {
+    for (int d1 = 0; d1 < max_edge_interval; ++d1) {
+      const bool is_extreme = d0 != 1 || d1 != 1;
+      for (int band = 0; band < max_band; ++band) {
+        const int *row = ctx->reuse_total_class_cnt[d0][d1][band];
+        int64_t row_total = 0;
+        for (int fb = 0; fb < sb_count; ++fb) row_total += row[fb];
+        total += row_total;
+        if (is_extreme) extreme += row_total;
+      }
+    }
+  }
+  ctx->last_total_samples = total;
+  ctx->last_extreme_samples = extreme;
+}
+
 // Returns true when the extra edge_clf0 category (class 2 on either guide
 // neighbour) covers under 1% of samples and has negligible signed mean error,
 // so the single-threshold edge_clf1 classifier can stand in for it.
@@ -2776,6 +2802,8 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
   const int total_band_log2 = total_band_log2_plus1 - 1;
 
   ctx->num_band_iter = total_band_log2_plus1;
+  ctx->last_total_samples = 0;
+  ctx->last_extreme_samples = 0;
   for (int edge_clf = 0; edge_clf < num_edge_clf_iter; edge_clf++) {
     g_ccso_prof.edge_clf_iter++;
     ctx->edge_clf = edge_clf;
@@ -2820,6 +2848,7 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
           ccso_derive_src_info_and_class_err(
               cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd), -1);
         }
+        ccso_measure_extreme_classes(ctx, ctx->max_edge_interval, max_band);
         if (quant_sz[ctx->scale_idx][ctx->quant_idx] != 0 &&
             ccso_extra_edge_sparse(ctx, ctx->max_edge_interval, max_band)) {
           g_ccso_prof.edge_clf0_skipped_sparse++;
@@ -3160,6 +3189,9 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
       for (uint8_t ext_filter_support = 0; ext_filter_support < num_filter_iter;
            ++ext_filter_support) {
         const uint8_t num_quant_iter = ccso_bo_only ? 1 : total_quant_idx;
+        uint16_t prev_qsteps[4];
+        bool prev_sparse[4];
+        int prev_quant_count = 0;
         ctx->precomputed_class_valid = false;
         ctx->alt_pending = false;
         for (uint8_t quant_idx = 0; quant_idx < num_quant_iter; ++quant_idx) {
@@ -3167,6 +3199,25 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
           ctx->ccso_bo_only = ccso_bo_only;
           ctx->ext_filter_support = ext_filter_support;
           ctx->quant_idx = quant_idx;
+          const uint16_t qstep = quant_sz[scale_idx][quant_idx];
+          if (!ccso_bo_only) {
+            bool redundant = false;
+            for (int p = 0; p < prev_quant_count; ++p) {
+              if (prev_qsteps[p] < qstep && prev_sparse[p]) {
+                redundant = true;
+                break;
+              }
+            }
+            if (redundant) {
+              if (ctx->precomputed_class_valid &&
+                  ctx->precomputed_quant_idx == quant_idx) {
+                ctx->precomputed_class_valid = false;
+                ctx->precomputed_class_from_alt = false;
+              }
+              g_ccso_prof.quant_skips++;
+              continue;
+            }
+          }
           g_ccso_prof.candidates++;
           if (ccso_bo_only) {
             g_ccso_prof.candidates_bo++;
@@ -3186,16 +3237,26 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
             const int total_band_log2 = 3;
             const uint16_t qstep_b =
                 quant_sz[scale_idx][quant_idx + 1];
-            ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
-            ctx->shift_bits = ctx->init_shift_bits;
-            g_ccso_prof.dual_fused_calls++;
-            ccso_derive_src_info_and_class_err(cm, ctx, xd, false,
-                                               (int)qstep_b);
-            ctx->precomputed_class_valid = true;
-            ctx->precomputed_quant_idx = quant_idx;
-            ctx->precomputed_class_from_alt = false;
-            ctx->alt_pending = true;
-            ctx->alt_quant_idx = quant_idx + 1;
+            bool predicted_skip_b = false;
+            for (int p = 0; p < prev_quant_count; ++p) {
+              if (prev_qsteps[p] < qstep_b && prev_sparse[p]) {
+                predicted_skip_b = true;
+                break;
+              }
+            }
+            if (!predicted_skip_b) {
+              ctx->init_shift_bits =
+                  cm->seq_params.bit_depth - total_band_log2;
+              ctx->shift_bits = ctx->init_shift_bits;
+              g_ccso_prof.dual_fused_calls++;
+              ccso_derive_src_info_and_class_err(cm, ctx, xd, false,
+                                                 (int)qstep_b);
+              ctx->precomputed_class_valid = true;
+              ctx->precomputed_quant_idx = quant_idx;
+              ctx->precomputed_class_from_alt = false;
+              ctx->alt_pending = true;
+              ctx->alt_quant_idx = quant_idx + 1;
+            }
           }
           CCSO_PROF_START(ps);
           const bool ccso_stop = av2_ccso_param_search(cm, ctx, xd);
@@ -3206,6 +3267,16 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
             ctx->precomputed_quant_idx = ctx->alt_quant_idx;
             ctx->precomputed_class_from_alt = true;
             ctx->alt_pending = false;
+          }
+          if (!ccso_bo_only && ctx->last_total_samples > 0 &&
+              prev_quant_count <
+                  (int)(sizeof(prev_qsteps) / sizeof(prev_qsteps[0]))) {
+            prev_qsteps[prev_quant_count] = qstep;
+            // Fewer than 0.5% of samples in an extreme edge class: a higher
+            // quantizer threshold would switch fewer than 0.5% of samples.
+            prev_sparse[prev_quant_count] =
+                ctx->last_extreme_samples * 200 < ctx->last_total_samples;
+            prev_quant_count++;
           }
         }
       }

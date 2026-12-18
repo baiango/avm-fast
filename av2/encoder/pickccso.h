@@ -118,6 +118,10 @@ typedef struct {
   int ccso_stride_ext;
   // Padded per-filter-unit stride of the class statistics and distortion rows.
   int stats_stride;
+  // Guide-difference sparsity of the most recent fused edge_clf0 pass, used to
+  // predict redundant higher quantizer thresholds.
+  int64_t last_total_samples;
+  int64_t last_extreme_samples;
   int *reuse_total_class_err[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL]
                             [CCSO_BAND_NUM];
   int *reuse_total_class_cnt[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL]

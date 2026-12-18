@@ -827,6 +827,8 @@ struct avm_codec_alg_priv {
   unsigned int hbd_img_h;
   unsigned int hbd_img_bit_depth;
   avm_img_fmt_t hbd_img_fmt;
+  char *vmaf_model_path_owned;
+  char *film_grain_table_filename_owned;
   avm_codec_pts_t ts_cache_end_pts;
   int64_t ts_cache_end_tick;
   int64_t ts_cache_ratio_num;
@@ -3348,6 +3350,8 @@ static avm_codec_err_t encoder_destroy(avm_codec_alg_priv_t *ctx) {
     destroy_context_and_bufferpool(ctx->cpi_lap, ctx->buffer_pool_lap);
   }
   destroy_stats_buffer(&ctx->stats_buf_context, ctx->frame_stats_buffer);
+  avm_free(ctx->vmaf_model_path_owned);
+  avm_free(ctx->film_grain_table_filename_owned);
   avm_free(ctx);
   return AVM_CODEC_OK;
 }
@@ -4390,14 +4394,23 @@ static avm_codec_err_t ctrl_set_chroma_subsampling_y(avm_codec_alg_priv_t *ctx,
   return update_extra_cfg(ctx, &extra_cfg);
 }
 
+static char *dup_option_string(const char *value) {
+  const size_t copy_sz = strlen(value) + 1;
+  char *const copy = (char *)avm_malloc(copy_sz * sizeof(*copy));
+  if (copy != NULL) memcpy(copy, value, copy_sz);
+  return copy;
+}
+
 static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
                                           const char *name, const char *value) {
   if (ctx == NULL || name == NULL || value == NULL)
     return AVM_CODEC_INVALID_PARAM;
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
   // Used to mock the argv with just one string "--{name}={value}"
-  char *argv[2] = { NULL, "" };
-  size_t len = strlen(name) + strlen(value) + 4;
+  char local_argv0[128];
+  char *argv0_alloc = NULL;
+  char *argv0 = local_argv0;
+  const size_t len = strlen(name) + strlen(value) + 4;
   char *err_string = ctx->cpi->common.error.detail;
 
   static_assert(
@@ -4405,11 +4418,17 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
       "The size of the err_msg buffer for avm_arg_match_helper must be "
       "at least ARG_ERR_MSG_MAX_LEN");
 
-  argv[0] = avm_malloc(len * sizeof(argv[1][0]));
-  snprintf(argv[0], len, "--%s=%s", name, value);
+  if (len > sizeof(local_argv0)) {
+    argv0_alloc = (char *)avm_malloc(len * sizeof(*argv0_alloc));
+    if (argv0_alloc == NULL) return AVM_CODEC_MEM_ERROR;
+    argv0 = argv0_alloc;
+  }
+  char *argv[2] = { argv0, "" };
+  snprintf(argv0, len, "--%s=%s", name, value);
   struct arg arg;
 
   int match = 1;
+  int retained_option = 0;
   if (avm_arg_match_helper(&arg,
                            &g_av2_codec_arg_defs.enable_keyframe_filtering,
                            argv, err_string)) {
@@ -4467,6 +4486,7 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.vmaf_model_path,
                                   argv, err_string)) {
     extra_cfg.vmaf_model_path = value;
+    retained_option = 1;
 #endif
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.qp_level, argv,
                                   err_string)) {
@@ -4608,6 +4628,7 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.film_grain_table,
                                   argv, err_string)) {
     extra_cfg.film_grain_table_filename = value;
+    retained_option = 2;
   } else if (avm_arg_match_helper(&arg,
                                   &g_av2_codec_arg_defs.film_grain_block_size,
                                   argv, err_string)) {
@@ -5071,7 +5092,7 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
     snprintf(err_string, ARG_ERR_MSG_MAX_LEN, "Cannot find avm option %s",
              name);
   }
-  avm_free(argv[0]);
+  if (argv0_alloc != NULL) avm_free(argv0_alloc);
 
   if (strlen(err_string) != 0) {
     ctx->base.err_detail = err_string;
@@ -5083,7 +5104,33 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   if (!match) {
     return AVM_CODEC_INVALID_PARAM;
   }
-  return update_extra_cfg(ctx, &extra_cfg);
+
+  char *retained_copy = NULL;
+  char **owned_slot = NULL;
+  if (retained_option == 1) {
+#if CONFIG_TUNE_VMAF
+    owned_slot = &ctx->vmaf_model_path_owned;
+    retained_copy = dup_option_string(value);
+    extra_cfg.vmaf_model_path = retained_copy;
+#endif
+  } else if (retained_option == 2) {
+    owned_slot = &ctx->film_grain_table_filename_owned;
+    retained_copy = dup_option_string(value);
+    extra_cfg.film_grain_table_filename = retained_copy;
+  }
+  if (owned_slot != NULL && retained_copy == NULL) {
+    return AVM_CODEC_MEM_ERROR;
+  }
+  const avm_codec_err_t res = update_extra_cfg(ctx, &extra_cfg);
+  if (owned_slot != NULL) {
+    if (res == AVM_CODEC_OK) {
+      avm_free(*owned_slot);
+      *owned_slot = retained_copy;
+    } else {
+      avm_free(retained_copy);
+    }
+  }
+  return res;
 }
 
 static avm_codec_err_t ctrl_get_seq_level_idx(avm_codec_alg_priv_t *ctx,

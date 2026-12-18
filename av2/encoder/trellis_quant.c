@@ -2022,9 +2022,11 @@ static const uint16_t *tcq_get_block_eob_rate(struct macroblock *x, int plane,
     out[1] = tbl_eob_cost[1];
     scan_pos = 2;
     n_offset_bits = 0;
-  } else {
+  } else if (scan_pos == 2) {
     n_offset_bits = 0;
-    for (int s = scan_pos; s > 2; s >>= 1) n_offset_bits++;
+  } else {
+    // The filled endpoint is always a power of two >= 4.
+    n_offset_bits = get_msb((unsigned int)scan_pos) - 1;
   }
 
   while (scan_pos < eob) {

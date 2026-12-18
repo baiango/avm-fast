@@ -17,6 +17,7 @@
 #include "av2/encoder/block.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/rdopt_utils.h"
+#include "avm_ports/bitops.h"
 #include "avm_ports/system_state.h"
 #include "av2/common/pred_sse_cache.h"
 #include "config/avm_dsp_rtcd.h"
@@ -133,6 +134,43 @@ static AVM_INLINE void model_rd_from_sse(const AV2_COMP *const cpi,
   *dist <<= 4;
 }
 
+// Small direct-mapped cache of log2(sse_norm / qstep^2) for the frequent
+// low-SSE values.  The table is filled with the same expression and libm call
+// as the fallback so lookups are bit-exact with the uncached path.
+#define MODEL_RD_LOG2_TABLE_SLOTS 16
+#define MODEL_RD_LOG2_TABLE_MAX_SSE 128
+
+typedef struct ModelRdLog2Table {
+  int qstep;
+  int num_samples;
+  double log2_val[MODEL_RD_LOG2_TABLE_MAX_SSE + 1];
+} ModelRdLog2Table;
+
+static AVM_INLINE double model_rd_log2_norm(int qstep, int num_samples,
+                                            int64_t sse, double sse_norm) {
+  if (sse <= MODEL_RD_LOG2_TABLE_MAX_SSE && num_samples > 0) {
+    static _Thread_local ModelRdLog2Table
+        tables[MODEL_RD_LOG2_TABLE_SLOTS];
+    const int log2_samples = get_msb((unsigned int)num_samples);
+    ModelRdLog2Table *const table =
+        &tables[(qstep * 131 + log2_samples * 17) &
+                (MODEL_RD_LOG2_TABLE_SLOTS - 1)];
+    if (table->qstep != qstep || table->num_samples != num_samples) {
+      const double qstepsqr = (double)qstep * qstep;
+      table->qstep = qstep;
+      table->num_samples = num_samples;
+      table->log2_val[0] = 0.0;
+      for (int i = 1; i <= MODEL_RD_LOG2_TABLE_MAX_SSE; ++i) {
+        const double norm = (double)i / num_samples;
+        table->log2_val[i] = log2(norm / qstepsqr);
+      }
+    }
+    return table->log2_val[(int)sse];
+  }
+  const double qstepsqr = (double)qstep * qstep;
+  return log2(sse_norm / qstepsqr);
+}
+
 // Fits a curve for rate and distortion using as feature:
 // log2(sse_norm/qstep^2)
 static AVM_INLINE void model_rd_with_curvfit(const AV2_COMP *const cpi,
@@ -156,8 +194,7 @@ static AVM_INLINE void model_rd_with_curvfit(const AV2_COMP *const cpi,
   }
   avm_clear_system_state();
   const double sse_norm = (double)sse / num_samples;
-  const double qstepsqr = (double)qstep * qstep;
-  const double xqr = log2(sse_norm / qstepsqr);
+  const double xqr = model_rd_log2_norm(qstep, num_samples, sse, sse_norm);
   double rate_dist_f[2];
   av2_model_rd_curvfit(plane_bsize, sse_norm, xqr, rate_dist_f);
 

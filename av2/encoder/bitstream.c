@@ -5938,9 +5938,25 @@ static void av2_write_mlayer_dependency_info(struct avm_write_bit_buffer *wb,
   }
 }
 
+#define SEQ_HEADER_CACHE_CAPACITY 2048
+
+typedef struct {
+  int valid;
+  SequenceHeader params;
+  uint32_t size;
+  uint8_t bytes[SEQ_HEADER_CACHE_CAPACITY];
+} SequenceHeaderCache;
+
+static _Thread_local SequenceHeaderCache seq_header_cache;
+
 uint32_t av2_write_sequence_header_obu(
     const SequenceHeader *seq_params, uint8_t *const dst,
     struct avm_internal_error_info *error_info) {
+  if (seq_header_cache.valid &&
+      memcmp(&seq_header_cache.params, seq_params, sizeof(*seq_params)) == 0) {
+    memcpy(dst, seq_header_cache.bytes, seq_header_cache.size);
+    return seq_header_cache.size;
+  }
   struct avm_write_bit_buffer wb = { dst, 0 };
   uint32_t size = 0;
 
@@ -6025,6 +6041,14 @@ uint32_t av2_write_sequence_header_obu(
   av2_add_trailing_bits(&wb);
 
   size = avm_wb_bytes_written(&wb);
+  if (size <= SEQ_HEADER_CACHE_CAPACITY &&
+      (error_info == NULL ||
+       error_info->error_code == AVM_CODEC_OK)) {
+    seq_header_cache.params = *seq_params;
+    seq_header_cache.size = size;
+    memcpy(seq_header_cache.bytes, dst, size);
+    seq_header_cache.valid = 1;
+  }
   return size;
 }
 

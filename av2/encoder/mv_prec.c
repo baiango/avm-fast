@@ -67,8 +67,26 @@ static AVM_INLINE int get_symbol_cost(const avm_cdf_prob *cdf, int symbol) {
 }
 
 // MVCost for quasi-uniform code
+static const uint8_t quniform_short_base_bits[65] = {
+  0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  6
+};
+static const uint8_t quniform_short_thresh[65] = {
+  0, 0, 2, 1, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1,
+  16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+  32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+  16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+  64
+};
 static INLINE int get_quniform_costs(uint16_t n, uint16_t v) {
   if (n <= 1) return 0;
+  if (n <= 64) {
+    return av2_cost_literal(quniform_short_base_bits[n] +
+                            (v >= quniform_short_thresh[n]));
+  }
   int total_bits = 0;
   const int l = get_msb(n) + 1;
   const int m = (1 << l) - n;

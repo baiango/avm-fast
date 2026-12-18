@@ -1068,13 +1068,127 @@ void apply_pc_wiener_highbd(
                           width, buffers);
     }
 #if PC_WIENER_BLOCK_SIZE > 1
-    if (!skip_row_compute)
-    for (int j = PC_WIENER_BLOCK_COL_OFFSET; j < width;
-         j += PC_WIENER_BLOCK_SIZE) {
+    if (!skip_row_compute) {
+      const int block_row_begin = i - PC_WIENER_BLOCK_ROW_OFFSET;
+      int block_row_end =
+          AVMMIN(block_row_begin + PC_WIENER_BLOCK_SIZE, height);
+      if (i + PC_WIENER_BLOCK_SIZE >= height) block_row_end = height;
+      const bool check_lossless =
+          !skip_filtering && mbmi_ptr_procunit &&
+          cm->features.has_lossless_segment;
+      if (skip_filtering) {
+        for (int j = PC_WIENER_BLOCK_COL_OFFSET; j < width;
+             j += PC_WIENER_BLOCK_SIZE) {
+          int32_t multiplier = 0;
+          const uint8_t class_index =
+              get_pcwiener_index(bit_depth, &multiplier, j, buffers);
+          // Store classification.
+          wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
+                          (j >> MI_SIZE_LOG2)] = class_index;
+        }
+      } else {
+        uint8_t block_key[(RESTORATION_PROC_UNIT_SIZE /
+                           PC_WIENER_BLOCK_SIZE) +
+                          2];
+        int num_blocks = 0;
+        for (int j = PC_WIENER_BLOCK_COL_OFFSET; j < width;
+             j += PC_WIENER_BLOCK_SIZE) {
+          assert(num_blocks <
+                 (int)(sizeof(block_key) / sizeof(block_key[0])));
+          int32_t multiplier = 0;
+          const uint8_t class_index =
+              get_pcwiener_index(bit_depth, &multiplier, j, buffers);
+          // Store classification.
+          wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
+                          (j >> MI_SIZE_LOG2)] = class_index;
+          uint8_t key = filter_selector[class_index];
+          if (check_lossless) {
+            const int block_col_begin = j - PC_WIENER_BLOCK_COL_OFFSET;
+            assert(!classify_only);
+            const int start_mi_x =
+                block_col_begin >> (MI_SIZE_LOG2 - ss_x);
+            const int start_mi_y = block_row_begin >> (MI_SIZE_LOG2 - ss_y);
+            MB_MODE_INFO **this_mbmi_ptr =
+                mbmi_ptr_procunit + start_mi_y * mi_stride + start_mi_x;
+            MB_MODE_INFO **this_mbmi =
+                get_mi_location_from_collocated_mi(cm, this_mbmi_ptr, is_uv);
+            if (lossless_segment[this_mbmi[0]->segment_id]) key = 0xFF;
+          }
+          block_key[num_blocks++] = key;
+        }
+        int b = 0;
+        while (b < num_blocks) {
+          const int block_col_begin = b * PC_WIENER_BLOCK_SIZE;
+          const uint8_t key = block_key[b];
+          if (key == 0xFF) {
+            const int j =
+                PC_WIENER_BLOCK_COL_OFFSET + b * PC_WIENER_BLOCK_SIZE;
+            int block_col_end =
+                AVMMIN(block_col_begin + PC_WIENER_BLOCK_SIZE, width);
+            if (j + PC_WIENER_BLOCK_SIZE >= width) block_col_end = width;
+            for (int r = block_row_begin; r < block_row_end; ++r) {
+              for (int c = block_col_begin; c < block_col_end; ++c) {
+                dst[r * dst_stride + c] = dgd[r * stride + c];
+              }
+            }
+            ++b;
+            continue;
+          }
+          // Coalesce horizontal runs of blocks selecting the same filter.
+          int b_end = b + 1;
+          while (b_end < num_blocks && block_key[b_end] == key) ++b_end;
+          const int last_j =
+              PC_WIENER_BLOCK_COL_OFFSET + (b_end - 1) * PC_WIENER_BLOCK_SIZE;
+          int block_col_end =
+              AVMMIN(block_col_begin + (b_end - b) * PC_WIENER_BLOCK_SIZE,
+                     width);
+          if (last_j + PC_WIENER_BLOCK_SIZE >= width)
+            block_col_end = width;
+          const int16_t *filter = pcwiener_filters_luma[key];
+#if USE_CONVOLVE_SYM
+          av2_convolve_symmetric_highbd(
+              dgd, stride, filter_config, filter, dst, dst_stride, bit_depth,
+              block_row_begin, block_row_end, block_col_begin, block_col_end);
+#else
+          const int16_t singleton_tap =
+              filter[singleton_tap_index] + (1 << filter_config->prec_bits);
+          for (int r = block_row_begin; r < block_row_end; ++r) {
+            for (int c = block_col_begin; c < block_col_end; ++c) {
+              int dgd_id = r * stride + c;
+
+              // Two loops for a potential data cache miss.
+              for (int k = 0; k < num_sym_taps; ++k) {
+                const int diff = pixel_offset_diffs[k];
+                const int16_t tmp_sum = dgd[dgd_id - diff];
+                compute_buffer[k] = tmp_sum;
+              }
+              for (int k = 0; k < num_sym_taps; ++k) {
+                const int diff = pixel_offset_diffs[k];
+                const int16_t tmp_sum = dgd[dgd_id + diff];
+                compute_buffer[k] += tmp_sum;
+              }
+
+              // Handle singleton tap.
+              int32_t tmp = singleton_tap * dgd[dgd_id];
+              for (int k = 0; k < num_sym_taps; ++k) {
+                const int pos = filter_pos[k];
+                tmp += filter[pos] * compute_buffer[k];
+              }
+
+              tmp = ROUND_POWER_OF_TWO_SIGNED(tmp, filter_config->prec_bits);
+              int dst_id = r * dst_stride + c;
+              dst[dst_id] = (tmp > max_pixel_value) ? max_pixel_value
+                            : (tmp < 0)             ? 0
+                                                    : tmp;
+            }
+          }
+#endif  // USE_CONVOLVE_SYM
+          b = b_end;
+        }
+      }
+    }
 #else
     for (int j = 0; j < width; ++j) {
-#endif  // PC_WIENER_BLOCK_SIZE > 1
-
       int32_t multiplier = 0;
       const uint8_t class_index =
           get_pcwiener_index(bit_depth, &multiplier, j, buffers);
@@ -1089,23 +1203,10 @@ void apply_pc_wiener_highbd(
 
       const int16_t *filter = pcwiener_filters_luma[filter_index];
 
-#if PC_WIENER_BLOCK_SIZE > 1
-      const int block_row_begin = i - PC_WIENER_BLOCK_ROW_OFFSET;
-      int block_row_end =
-          AVMMIN(block_row_begin + PC_WIENER_BLOCK_SIZE, height);
-      if (i + PC_WIENER_BLOCK_SIZE >= height) block_row_end = height;
-      const int block_col_begin = j - PC_WIENER_BLOCK_COL_OFFSET;
-      int block_col_end = AVMMIN(block_col_begin + PC_WIENER_BLOCK_SIZE, width);
-
-      // Extend block if the next time we will calculate classification will be
-      // out of bounds.
-      if (j + PC_WIENER_BLOCK_SIZE >= width) block_col_end = width;
-#else
       const int block_row_begin = i;
       const int block_row_end = i + 1;
       const int block_col_begin = j;
       const int block_col_end = j + 1;
-#endif  // PC_WIENER_BLOCK_SIZE > 1
 
       if (mbmi_ptr_procunit && cm->features.has_lossless_segment) {
         assert(!classify_only);
@@ -1166,6 +1267,7 @@ void apply_pc_wiener_highbd(
       }
 #endif  // USE_CONVOLVE_SYM
     }
+#endif  // PC_WIENER_BLOCK_SIZE > 1
 
     rotate_feature_line_buffers(feature_length, buffers);
   }

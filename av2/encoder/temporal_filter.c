@@ -1246,6 +1246,8 @@ static void tf_apply_temporal_filter_c_impl(
     // zero filter weight for every window energy. The saturated weight
     // computation below yields an integer weight of zero.
     uint8_t zero_weight_subblock[16];
+    uint64_t cached_sum[16];
+    int cached_weight[16];
     for (int subblock_idx = 0; subblock_idx < 16; ++subblock_idx) {
       const double block_error = (double)subblock_mses[subblock_idx];
       const double min_combined_error =
@@ -1254,6 +1256,10 @@ static void tf_apply_temporal_filter_c_impl(
                                       d_factor[subblock_idx] *
                                       decay_factor[plane];
       zero_weight_subblock[subblock_idx] = min_scaled_error >= 7.0;
+      // The weight depends only on the shifted window error for a fixed
+      // subblock, so remember the last result for exact repeated sums.
+      cached_sum[subblock_idx] = UINT64_MAX;
+      cached_weight[subblock_idx] = 0;
     }
 
     // Rolling horizontal window sums for the TF_WINDOW_LENGTH rows of the
@@ -1319,27 +1325,34 @@ static void tf_apply_temporal_filter_c_impl(
           // Scale down the difference for high bit depth input.
           if (mbd->bd > 8) sum_square_diff >>= ((mbd->bd - 8) * 2);
 
-          // Combine window error and block error, and normalize it.
-          const double window_error =
-              (double)sum_square_diff / num_ref_pixels;
-          const double combined_error =
-              weight_factor * window_error + block_error * inv_factor;
+          int weight;
+          if (sum_square_diff == cached_sum[subblock_idx]) {
+            weight = cached_weight[subblock_idx];
+          } else {
+            // Combine window error and block error, and normalize it.
+            const double window_error =
+                (double)sum_square_diff / num_ref_pixels;
+            const double combined_error =
+                weight_factor * window_error + block_error * inv_factor;
 
-          // Compute filter weight.
-          const double scaled_error = AVMMIN(
-              combined_error * span_d_factor * decay_factor[plane], 7);
-          const double pos = scaled_error * (1024.0 / 7.0);
-          int table_idx = (int)pos;
-          if (table_idx > 1023) table_idx = 1023;
-          const double frac = pos - table_idx;
-          const double interp = tf_exp_table[table_idx] +
-                                frac * (tf_exp_table[table_idx + 1] -
-                                        tf_exp_table[table_idx]);
-          const double weight_f = interp * TF_WEIGHT_SCALE;
-          int weight = (int)weight_f;
-          const double weight_frac = weight_f - (double)weight;
-          if (weight_frac < 0.01 || weight_frac > 0.99) {
-            weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
+            // Compute filter weight.
+            const double scaled_error = AVMMIN(
+                combined_error * span_d_factor * decay_factor[plane], 7);
+            const double pos = scaled_error * (1024.0 / 7.0);
+            int table_idx = (int)pos;
+            if (table_idx > 1023) table_idx = 1023;
+            const double frac = pos - table_idx;
+            const double interp = tf_exp_table[table_idx] +
+                                  frac * (tf_exp_table[table_idx + 1] -
+                                          tf_exp_table[table_idx]);
+            const double weight_f = interp * TF_WEIGHT_SCALE;
+            weight = (int)weight_f;
+            const double weight_frac = weight_f - (double)weight;
+            if (weight_frac < 0.01 || weight_frac > 0.99) {
+              weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
+            }
+            cached_sum[subblock_idx] = sum_square_diff;
+            cached_weight[subblock_idx] = weight;
           }
 
           const int idx = plane_offset + pred_idx;  // Index with plane shift.

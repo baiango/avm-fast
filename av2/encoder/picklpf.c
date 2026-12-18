@@ -1045,6 +1045,8 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
         no_deblocking_cost[plane] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
             cpi->td.mb.rdmult * CHROMA_LAMBDA_MULT, 0, no_deblocking_sse,
             bit_depth);
+        const int seed_q = last_frame_delta_q[plane][0];
+        const int seed_side = last_frame_delta_side[plane][0];
         for (int pass = 0; pass < 2; ++pass) {
           offset = search_filter_offsets(
               sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
@@ -1054,6 +1056,20 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
           *delta_side[plane] = offset;
           last_frame_delta_q[plane][0] = offset;
           *delta_q[plane] = offset;
+          if (pass == 0 && offset == seed_q && offset == seed_side &&
+              !frame_is_kf_gf_arf(cpi)) {
+            const double pct_improvement_sse =
+                zero_filter_sse[plane] > 0
+                    ? ((zero_filter_sse[plane] - best_filter_sse[plane]) *
+                       100.0) /
+                          zero_filter_sse[plane]
+                    : 0.0;
+            if (pct_improvement_sse < 0.1) {
+              // A second pass from the same seed and parameter state would
+              // repeat the first search exactly; finish this plane here.
+              break;
+            }
+          }
         }
         int chroma_offset =
             (plane == AVM_PLANE_U ? cm->quant_params.u_ac_delta_q

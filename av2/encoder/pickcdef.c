@@ -45,6 +45,7 @@
 #define REDUCED_TOTAL_STRENGTHS_LVL3 \
   (REDUCED_PRI_STRENGTHS_LVL2 * REDUCED_SEC_STRENGTHS_LVL3)
 #define TOTAL_STRENGTHS (CDEF_PRI_STRENGTHS * CDEF_SEC_STRENGTHS)
+#define CDEF_UNAVAILABLE ((uint64_t)1 << 50)
 
 typedef struct {
   const uint64_t *y;
@@ -862,6 +863,18 @@ static int cdef_unit_weight_cmp(const void *a, const void *b) {
   return 0;
 }
 
+static int cdef_has_clear_direction(const int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
+                                    const cdef_list *dlist, int cdef_count) {
+  if (cdef_count <= 0) return 0;
+  int high = 0;
+  for (int bi = 0; bi < cdef_count; ++bi) {
+    const int by = dlist[bi].by;
+    const int bx = dlist[bi].bx;
+    if (var[by][bx] >= 16384) high++;
+  }
+  return high * 2 >= cdef_count;
+}
+
 static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
                          uint64_t *unfiltered_out) {
   const int fbr = sb->fbr;
@@ -913,6 +926,7 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
   const int yoff = CDEF_VBORDER * (fbr != 0);
   const int xoff = CDEF_HBORDER * (fbc != 0);
   int dirinit = 0;
+  int prune_secondary = 0;
   for (int pli = 0; pli < ctx->num_planes; pli++) {
     const int ysize = (nvb << ctx->mi_high_l2[pli]) +
                       CDEF_VBORDER * (fbr + vb_step < ctx->nvfb) + yoff;
@@ -930,7 +944,9 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
                                 gi);
       uint64_t curr_mse;
-      if (pri_strength == 0 && sec_strength == 0) {
+      if (pli == 0 && prune_secondary && sec_strength >= 2) {
+        curr_mse = CDEF_UNAVAILABLE;
+      } else if (pri_strength == 0 && sec_strength == 0) {
         /* Leaving dirinit/var untouched here keeps the direction
            initialization for later strengths identical to the copy-through
            path of av2_cdef_filter_fb. */
@@ -946,6 +962,9 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
         curr_mse = compute_cdef_dist_fn(
             ctx->ref_buffer[pli], ctx->ref_stride[pli], tmp_dst, dlist,
             cdef_count, ctx->bsize[pli], ctx->coeff_shift, row, col);
+      }
+      if (pli == 0 && gi == 1) {
+        prune_secondary = cdef_has_clear_direction(var, dlist, cdef_count);
       }
       if (gi == 0) *unfiltered_out += curr_mse;
       if (pli == 0)
@@ -1222,6 +1241,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       const int yoff = CDEF_VBORDER * (fbr != 0);
       const int xoff = CDEF_HBORDER * (fbc != 0);
       int dirinit = 0;
+      int prune_secondary = 0;
       for (int pli = 0; pli < num_planes; pli++) {
         /* We avoid filtering the pixels for which some of the pixels to
            average are outside the frame. We could change the filter instead,
@@ -1242,7 +1262,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength,
                                     gi);
           uint64_t curr_mse;
-          if (pri_strength == 0 && sec_strength == 0) {
+          if (pli == 0 && prune_secondary && sec_strength >= 2) {
+            curr_mse = CDEF_UNAVAILABLE;
+          } else if (pri_strength == 0 && sec_strength == 0) {
             curr_mse = compute_cdef_dist_staged_highbd(
                 ref_buffer[pli], ref_stride[pli], in, CDEF_BSTRIDE, dlist,
                 cdef_count, bsize[pli], coeff_shift, row, col);
@@ -1254,6 +1276,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
             curr_mse = compute_cdef_dist_fn(
                 ref_buffer[pli], ref_stride[pli], tmp_dst, dlist, cdef_count,
                 bsize[pli], coeff_shift, row, col);
+          }
+          if (pli == 0 && gi == 1) {
+            prune_secondary = cdef_has_clear_direction(var, dlist, cdef_count);
           }
           if (gi == 0) {
             unfiltered_mse += curr_mse;

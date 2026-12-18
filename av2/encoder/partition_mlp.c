@@ -17,13 +17,13 @@
 #include "av2/encoder/partition_mlp.h"
 #include "av2/encoder/partition_mlp_hog_table.h"
 #include "av2/encoder/partition_mlp_packed_weights.h"
-#include "av2/encoder/partition_mlp_fp16_weights.h"
 #include "av2/encoder/partition_mlp_w0_16_weights.h"
+#include "av2/encoder/partition_mlp_h2_24_weights.h"
 #include "av2/encoder/partition_mlp_stack_fp16_weights.h"
+#include "avm_ports/avm_once.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-#include "avm_ports/avm_once.h"
 
 #define PART_MLP_VAR_LUT_SIZE 4096
 static float part_mlp_var_lut[PART_MLP_VAR_LUT_SIZE];
@@ -39,7 +39,7 @@ static void part_mlp_init_var_lut(void) {
 /* ------------------------------------------------------------------ */
 #define PART_MLP_IN_DIM 22
 #define PART_MLP_H1_DIM 64
-#define PART_MLP_H2_DIM 32
+#define PART_MLP_H2_DIM 24
 #define PART_MLP_OUT_DIM 4
 #define PART_MLP_HOG_BINS 32
 
@@ -386,45 +386,6 @@ static void fc(const float *w, const float *b, const float *in, float *out,
   }
 }
 
-/* ------------------------------------------------------------------ */
-/* Forward pass                                                         */
-/* ------------------------------------------------------------------ */
-static int forward(const float *w0, const float *b0, const float *w2,
-                   const float *b2, const float *w4, const float *b4,
-                   const float *input, float *logits_out) {
-  float h1[PART_MLP_H1_DIM];
-  float h2[PART_MLP_H2_DIM];
-
-  fc_relu(w0, b0, input, h1, PART_MLP_IN_DIM, PART_MLP_H1_DIM);
-  fc_relu(w2, b2, h1, h2, PART_MLP_H1_DIM, PART_MLP_H2_DIM);
-  fc(w4, b4, h2, logits_out, PART_MLP_H2_DIM, PART_MLP_OUT_DIM);
-
-  int best = 0;
-  for (int i = 1; i < PART_MLP_OUT_DIM; i++)
-    if (logits_out[i] > logits_out[best]) best = i;
-  return best;
-}
-
-/* Shallow confidence tree trained on scalar features only.  A leaf is
- * accepted only when it is pure across the calibration set; pure no-prune
- * leaves skip HOG and inference, and every other leaf runs the full model. */
-static int part_mlp_tree_skip(int bsize, int qindex, int above_part,
-                              int left_part, int is_intra,
-                              unsigned int source_var, int64_t none_rd_val,
-                              int bw, int bh) {
-  (void)qindex;
-  (void)above_part;
-  (void)left_part;
-  (void)is_intra;
-  (void)bw;
-  (void)bh;
-  if (none_rd_val <= 62341680LL) return 1;
-  if (source_var > 122U &&
-      (none_rd_val > 1672856324LL || bsize > 10))
-    return 1;
-  return 0;
-}
-
 static void fc_relu_fp16(const _Float16 *w, const float *b, const float *in,
                          float *out, int in_dim, int out_dim) {
   for (int i = 0; i < out_dim; i += 4) {
@@ -442,26 +403,81 @@ static void fc_relu_fp16(const _Float16 *w, const float *b, const float *in,
     float a0 = b[i], a1 = b[i + 1], a2 = b[i + 2], a3 = b[i + 3];
     for (int j = 0; j < in_dim; j++) {
       const float x = in[j];
-      a0 = fmaf(x, (float)wp[0], a0); a1 = fmaf(x, (float)wp[1], a1);
-      a2 = fmaf(x, (float)wp[2], a2); a3 = fmaf(x, (float)wp[3], a3);
+      a0 = fmaf(x, (float)wp[0], a0);
+      a1 = fmaf(x, (float)wp[1], a1);
+      a2 = fmaf(x, (float)wp[2], a2);
+      a3 = fmaf(x, (float)wp[3], a3);
       wp += 4;
     }
-    out[i]=a0>0?a0:0; out[i+1]=a1>0?a1:0; out[i+2]=a2>0?a2:0; out[i+3]=a3>0?a3:0;
+    out[i] = a0 > 0.0f ? a0 : 0.0f;
+    out[i + 1] = a1 > 0.0f ? a1 : 0.0f;
+    out[i + 2] = a2 > 0.0f ? a2 : 0.0f;
+    out[i + 3] = a3 > 0.0f ? a3 : 0.0f;
 #endif
   }
 }
 
-static int forward_fp16(const _Float16 *w0, const float *b0, const _Float16 *w1,
-                        const float *b1, const float *w2, const float *b2,
-                        const float *input, float *logits_out) {
-  float h1[PART_MLP_H1_DIM], h2[PART_MLP_H2_DIM];
-  fc_relu_fp16(w0, b0, input, h1, PART_MLP_IN_DIM, PART_MLP_H1_DIM);
-  fc_relu_fp16(w1, b1, h1, h2, PART_MLP_H1_DIM, PART_MLP_H2_DIM);
-  fc(w2, b2, h2, logits_out, PART_MLP_H2_DIM, PART_MLP_OUT_DIM);
+static int argmax4(const float *logits) {
   int best = 0;
   for (int i = 1; i < PART_MLP_OUT_DIM; i++)
-    if (logits_out[i] > logits_out[best]) best = i;
+    if (logits[i] > logits[best]) best = i;
   return best;
+}
+
+static int forward_stack_fp16(int is_intra, const float *input,
+                              float *logits_out) {
+  float h1[PART_MLP_H1_DIM];
+  float h2[PART_MLP_H2_DIM];
+  if (is_intra) {
+    fc_relu_fp16(kf_w0_16_f16, kf_b0, input, h1, PART_MLP_IN_DIM,
+                 PART_MLP_H1_DIM);
+    fc_relu_fp16(kf_w1_24_f16, kf_b1_24, h1, h2, PART_MLP_H1_DIM,
+                 PART_MLP_H2_DIM);
+    fc(kf_w2_24_p4, kf_b2, h2, logits_out, PART_MLP_H2_DIM, PART_MLP_OUT_DIM);
+  } else {
+    fc_relu_fp16(inter_w0_16_f16, inter_b0, input, h1, PART_MLP_IN_DIM,
+                 PART_MLP_H1_DIM);
+    fc_relu_fp16(inter_w1_24_f16, inter_b1_24, h1, h2, PART_MLP_H1_DIM,
+                 PART_MLP_H2_DIM);
+    fc(inter_w2_24_p4, inter_b2, h2, logits_out, PART_MLP_H2_DIM,
+       PART_MLP_OUT_DIM);
+  }
+  return argmax4(logits_out);
+}
+
+static int forward_stack_fp32(int is_intra, const float *input,
+                              float *logits_out) {
+  float h1[PART_MLP_H1_DIM];
+  float h2[PART_MLP_H2_DIM];
+  if (is_intra) {
+    fc_relu(kf_w0_16_p4, kf_b0, input, h1, PART_MLP_IN_DIM, PART_MLP_H1_DIM);
+    fc_relu(kf_w1_24_p4, kf_b1_24, h1, h2, PART_MLP_H1_DIM, PART_MLP_H2_DIM);
+    fc(kf_w2_24_p4, kf_b2, h2, logits_out, PART_MLP_H2_DIM, PART_MLP_OUT_DIM);
+  } else {
+    fc_relu(inter_w0_16_p4, inter_b0, input, h1, PART_MLP_IN_DIM,
+            PART_MLP_H1_DIM);
+    fc_relu(inter_w1_24_p4, inter_b1_24, h1, h2, PART_MLP_H1_DIM,
+            PART_MLP_H2_DIM);
+    fc(inter_w2_24_p4, inter_b2, h2, logits_out, PART_MLP_H2_DIM,
+       PART_MLP_OUT_DIM);
+  }
+  return argmax4(logits_out);
+}
+
+static int part_mlp_tree_skip(int bsize, int qindex, int above_part,
+                              int left_part, int is_intra,
+                              unsigned int source_var, int64_t none_rd_val,
+                              int bw, int bh) {
+  (void)qindex;
+  (void)above_part;
+  (void)left_part;
+  (void)is_intra;
+  (void)bw;
+  (void)bh;
+  if (none_rd_val <= 62341680LL) return 1;
+  if (source_var > 122U && (none_rd_val > 1672856324LL || bsize > 10))
+    return 1;
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -481,7 +497,6 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
     return PART_MLP_SPLIT;
   }
 
-  /* HOG (32 bins merged into 16 adjacent pairs). */
   float hog32[PART_MLP_HOG_BINS];
   compute_hog32(src, stride, bw, bh, frame_id, hog32);
   hog_merge16(hog32, input);
@@ -495,49 +510,36 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
   }
   input[17] = (float)bsize / 18.0f;
   input[18] = (float)qindex / 255.0f;
-  input[19] =
-      logf(1.0f + (float)(none_rd > 0 && none_rd < INT64_MAX ? none_rd : 0)) /
-      30.0f;
+  input[19] = logf(1.0f + (float)(none_rd_val)) / 30.0f;
   input[20] = ((float)above_part + 1.0f) / 10.0f;
   input[21] = ((float)left_part + 1.0f) / 10.0f;
 
-  int pred;
-  if (is_intra) {
-    pred = forward_fp16(kf_w0_16_f16, kf_b0, kf_w1_f16, kf_b1, kf_w2_p4, kf_b2,
-                        input, logits_out);
-  } else {
-    pred = forward_fp16(inter_w0_16_f16, inter_b0, inter_w1_f16, inter_b1,
-                        inter_w2_p4, inter_b2, input, logits_out);
-  }
-  float top1 = logits_out[0], top2 = -1e9f;
+  int pred = forward_stack_fp16(is_intra, input, logits_out);
+  float top1 = logits_out[0], top2 = -1e9f, best_other = -1e9f;
   for (int i = 1; i < PART_MLP_OUT_DIM; i++) {
     const float v = logits_out[i];
-    if (v > top1) { top2 = top1; top1 = v; } else if (v > top2) { top2 = v; }
-  }
-  if (top1 - top2 < 1.0f) {
-    if (is_intra) {
-      pred = forward(kf_w0_16_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
-                     logits_out);
-    } else {
-      pred = forward(inter_w0_16_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
-                     inter_b2, input, logits_out);
+    if (v > top1) {
+      top2 = top1;
+      top1 = v;
+    } else if (v > top2) {
+      top2 = v;
     }
+    if (v > best_other) best_other = v;
+  }
+  const float none_margin = logits_out[0] - best_other;
+  if (top1 - top2 < 1.0f ||
+      (pred == PART_MLP_NONE && none_margin < 4.0f)) {
+    pred = forward_stack_fp32(is_intra, input, logits_out);
   }
   if (pred == PART_MLP_NONE) {
-    float best = -1e9f;
-    for (int ci = 1; ci < PART_MLP_OUT_DIM; ci++)
-      if (logits_out[ci] > best) best = logits_out[ci];
-    const float margin = logits_out[0] - best;
+    best_other = -1e9f;
+    for (int i = 1; i < PART_MLP_OUT_DIM; i++)
+      if (logits_out[i] > best_other) best_other = logits_out[i];
+    const float margin = logits_out[0] - best_other;
     if (margin > 1.5f && margin < 3.5f) {
       compute_hog32_exact(src, stride, bw, bh, hog32);
       hog_merge16(hog32, input);
-      if (is_intra) {
-        pred = forward(kf_w0_16_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
-                       logits_out);
-      } else {
-        pred = forward(inter_w0_16_p4, inter_b0, inter_w1_p4, inter_b1,
-                       inter_w2_p4, inter_b2, input, logits_out);
-      }
+      pred = forward_stack_fp32(is_intra, input, logits_out);
     }
   }
   return pred;

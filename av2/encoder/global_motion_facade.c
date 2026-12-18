@@ -80,6 +80,7 @@ static int gm_inliers_have_broad_support(const MotionModel *model, int width,
                                          int height) {
   if (width < 4 * WARP_ERROR_BLOCK || height < 4 * WARP_ERROR_BLOCK) return 1;
   uint32_t occupied = 0;
+  int cells = 0;
   for (int k = 0; k < model->num_inliers; ++k) {
     int cx = (model->inliers[2 * k] * 4) / width;
     int cy = (model->inliers[2 * k + 1] * 4) / height;
@@ -87,11 +88,13 @@ static int gm_inliers_have_broad_support(const MotionModel *model, int width,
     if (cx > 3) cx = 3;
     if (cy < 0) cy = 0;
     if (cy > 3) cy = 3;
-    occupied |= 1u << (cy * 4 + cx);
+    const uint32_t bit = 1u << (cy * 4 + cx);
+    if (!(occupied & bit)) {
+      occupied |= bit;
+      if (++cells >= 3) return 1;
+    }
   }
-  int cells = 0;
-  for (int i = 0; i < 16; ++i) cells += (occupied >> i) & 1u;
-  return cells >= 3;
+  return 0;
 }
 
 // For the given reference frame, computes the global motion parameters for

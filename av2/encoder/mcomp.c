@@ -6513,12 +6513,6 @@ int av2_find_best_sub_pixel_tree_pruned_more(
   // If forced_stop is FULL_PEL, return.
   if (forced_stop == FULL_PEL) return besterr;
 
-  const int area = var_params->w * var_params->h;
-  if (!var_params->is_boosted_frame && area >= 1024 &&
-      *distortion < area) {
-    return besterr;
-  }
-
   const int descent_margin =
       INIT_SUBPEL_STEP_SIZE +
       (forced_stop < HALF_PEL ? INIT_SUBPEL_STEP_SIZE / 2 : 0) +

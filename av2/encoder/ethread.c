@@ -1304,8 +1304,6 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->mb.e_mbd.opfl_dst_bufs =
           thread_data->td->mb.opfl_dst_bufs;
     }
-    reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
-                       &thread_data->td->mb.e_mbd.warp_param_bank);
   }
 }
 

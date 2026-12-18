@@ -1464,6 +1464,20 @@ static bool adjust_filter_to_non_subtract_center(
 }
 #endif  // ADD_CENTER_TAP_TO_WIENERNS
 
+static AVM_INLINE int wienerns_filter_is_identity(
+    const NonsepFilterConfig *filter_config, const int16_t *filter) {
+  if (filter_config->subtract_center) return 0;
+  for (int k = 0; k < filter_config->num_pixels; ++k) {
+    if (filter[filter_config->config[k][NONSEP_BUF_POS]] != 0) return 0;
+  }
+  if (filter_config->config2) {
+    for (int k = 0; k < filter_config->num_pixels2; ++k) {
+      if (filter[filter_config->config2[k][NONSEP_BUF_POS]] != 0) return 0;
+    }
+  }
+  return 1;
+}
+
 // The function applies Non-separable Wiener filter at 8x8 level for the given
 // LR unit when number of class used is 1.
 static AVM_INLINE void apply_wienerns_single_class_highbd(
@@ -1473,6 +1487,10 @@ static AVM_INLINE void apply_wienerns_single_class_highbd(
     int bit_depth) {
   const int block_size = 8;
   const int16_t *block_filter = const_nsfilter_taps(wienerns_info, 0);
+  if (wienerns_filter_is_identity(filter_config, block_filter)) {
+    copy_tile(width, height, dgd, stride, dst, dst_stride);
+    return;
+  }
 
   for (int r = 0; r < height; r += block_size) {
     const int h = AVMMIN(block_size, height - r);
@@ -1535,6 +1553,11 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
   const int has_lossless = cm->features.has_lossless_segment;
   const int allow_quad = !nsfilter_config->strict_bounds;
   const int multi_class = num_classes > 1;
+  int class_identity[WIENERNS_MAX_CLASSES];
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    class_identity[c_id] = wienerns_filter_is_identity(
+        nsfilter_config, const_nsfilter_taps(wienerns_info, c_id));
+  }
 
   for (int r = 0; r < height; r += quad_size) {
     const int band_h = AVMMIN(quad_size, height - r);
@@ -1567,11 +1590,16 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
                                         ss_y, plane))) {
           if (!multi_class || class_id_restrict < 0 ||
               sub_class_id == class_id_restrict) {
-            const int16_t *block_filter =
-                const_nsfilter_taps(wienerns_info, sub_class_id);
-            av2_convolve_nonsep_blk8x8_highbd(
-                dgd_row + c, quad_size, quad_size, stride, nsfilter_config,
-                block_filter, dst_row + c, dst_stride, bit_depth);
+            if (class_identity[sub_class_id]) {
+              copy_tile(quad_size, quad_size, dgd_row + c, stride,
+                        dst_row + c, dst_stride);
+            } else {
+              const int16_t *block_filter =
+                  const_nsfilter_taps(wienerns_info, sub_class_id);
+              av2_convolve_nonsep_blk8x8_highbd(
+                  dgd_row + c, quad_size, quad_size, stride, nsfilter_config,
+                  block_filter, dst_row + c, dst_stride, bit_depth);
+            }
           }
           c += quad_size;
           continue;
@@ -1598,6 +1626,10 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
           if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
             continue;
           }
+        }
+        if (class_identity[sub_class_id]) {
+          copy_tile(w, h, cell_dgd + c, stride, cell_dst + c, dst_stride);
+          continue;
         }
         const int16_t *block_filter =
             const_nsfilter_taps(wienerns_info, sub_class_id);
@@ -1654,6 +1686,11 @@ void apply_wienerns_class_id_highbd(
     const int has_lossless = cm->features.has_lossless_segment;
     const int allow_quad = !nsfilter_config->strict_bounds;
     const int multi_class = num_classes > 1;
+    int class_identity[WIENERNS_MAX_CLASSES];
+    for (int c_id = 0; c_id < num_classes; ++c_id) {
+      class_identity[c_id] = wienerns_filter_is_identity(
+          nsfilter_config, const_nsfilter_taps(wienerns_info, c_id));
+    }
     for (int r = 0; r < height; r += quad_size) {
       const int band_h = AVMMIN(quad_size, height - r);
       const uint16_t *dgd_row = dgd + r * stride;
@@ -1686,12 +1723,17 @@ void apply_wienerns_class_id_highbd(
                                           ss_x, ss_y, plane))) {
             if (!multi_class || class_id_restrict < 0 ||
                 sub_class_id == class_id_restrict) {
-              const int16_t *block_filter =
-                  const_nsfilter_taps(wienerns_info, sub_class_id);
-              av2_convolve_nonsep_dual_highbd(
-                  dgd_row + c, quad_size, quad_size, stride, luma_row + c,
-                  luma_stride, nsfilter_config, block_filter, dst_row + c,
-                  dst_stride, bit_depth);
+              if (class_identity[sub_class_id]) {
+                copy_tile(quad_size, quad_size, dgd_row + c, stride,
+                          dst_row + c, dst_stride);
+              } else {
+                const int16_t *block_filter =
+                    const_nsfilter_taps(wienerns_info, sub_class_id);
+                av2_convolve_nonsep_dual_highbd(
+                    dgd_row + c, quad_size, quad_size, stride, luma_row + c,
+                    luma_stride, nsfilter_config, block_filter, dst_row + c,
+                    dst_stride, bit_depth);
+              }
             }
             c += quad_size;
             continue;
@@ -1719,6 +1761,10 @@ void apply_wienerns_class_id_highbd(
             if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
               continue;
             }
+          }
+          if (class_identity[sub_class_id]) {
+            copy_tile(w, h, cell_dgd + c, stride, cell_dst + c, dst_stride);
+            continue;
           }
           const int16_t *block_filter =
               const_nsfilter_taps(wienerns_info, sub_class_id);

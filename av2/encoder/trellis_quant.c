@@ -1695,6 +1695,31 @@ static const tcq_diag_table_t *tcq_get_diag_table(TX_SIZE tx_size, int width,
   return &g_tcq_diag_tables[tx_size];
 }
 
+#if HAVE_NEON
+// Gather four diagonal magnitudes, form the 64-bit product with the AC quant
+// step and shift them together.  Only complete groups reach this path, so all
+// four scan positions use quant[1] and the DC lane is never included.
+static AVM_FORCE_INLINE void tcq_gather_prequant4(
+    const tran_low_t *tcoeff, int blk_pos, int blk_pos_inc, int q_ac, int shift,
+    tran_low_t *abs_tc, tran_low_t *orig_q) {
+  int32x4_t vt = vdupq_n_s32(0);
+  vt = vsetq_lane_s32(tcoeff[blk_pos], vt, 0);
+  vt = vsetq_lane_s32(tcoeff[blk_pos + blk_pos_inc], vt, 1);
+  vt = vsetq_lane_s32(tcoeff[blk_pos + 2 * blk_pos_inc], vt, 2);
+  vt = vsetq_lane_s32(tcoeff[blk_pos + 3 * blk_pos_inc], vt, 3);
+  const int32x4_t va = vabsq_s32(vt);
+  const int32x4_t vq = vdupq_n_s32(q_ac);
+  const int64x2_t sh = vdupq_n_s64(-shift);
+  int64x2_t prod_lo = vmull_s32(vget_low_s32(va), vget_low_s32(vq));
+  int64x2_t prod_hi = vmull_s32(vget_high_s32(va), vget_high_s32(vq));
+  prod_lo = vshlq_s64(prod_lo, sh);
+  prod_hi = vshlq_s64(prod_hi, sh);
+  const int32x2_t q_lo = vmovn_s64(prod_lo);
+  const int32x2_t q_hi = vmovn_s64(prod_hi);
+  vst1q_s32((int32_t *)abs_tc, va);
+  vst1q_s32((int32_t *)orig_q, vcombine_s32(q_lo, q_hi));
+}
+#endif
 
 // TCQ 8-state for a 2D luma block. Dispatch this whole loop once per block so
 // SIMD implementations do not pay indirect-call overhead for every kernel at
@@ -1750,13 +1775,27 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       tran_low_t abs_tc[4];
       tran_low_t orig_q[4];
       int dqv_v[4];
-      for (int k = 0; k < n; k++) {
-        const int sp = scan_pos - k;
-        const int bp = blk_pos + k * blk_pos_inc;
-        abs_tc[k] = abs(tcoeff[bp]);
-        orig_q[k] =
-            (tran_low_t)(((int64_t)abs_tc[k] * quant[sp != 0]) >> shift);
-        if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+#if HAVE_NEON
+      if (n == 4) {
+        tcq_gather_prequant4(tcoeff, blk_pos, blk_pos_inc, quant[1], shift,
+                             abs_tc, orig_q);
+        if (!plain_dequant) {
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+          }
+        }
+      } else
+#endif
+      {
+        for (int k = 0; k < n; k++) {
+          const int sp = scan_pos - k;
+          const int bp = blk_pos + k * blk_pos_inc;
+          abs_tc[k] = abs(tcoeff[bp]);
+          orig_q[k] =
+              (tran_low_t)(((int64_t)abs_tc[k] * quant[sp != 0]) >> shift);
+          if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+        }
       }
       for (int k = 0; k < n; k++) {
         const int sp = scan_pos - k;
@@ -1826,13 +1865,27 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       tran_low_t abs_tc[4];
       tran_low_t orig_q[4];
       int dqv_v[4];
-      for (int k = 0; k < n; k++) {
-        const int sp = scan_pos - k;
-        const int bp = blk_pos + k * blk_pos_inc;
-        abs_tc[k] = abs(tcoeff[bp]);
-        orig_q[k] =
-            (tran_low_t)(((int64_t)abs_tc[k] * quant[sp != 0]) >> shift);
-        if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+#if HAVE_NEON
+      if (n == 4) {
+        tcq_gather_prequant4(tcoeff, blk_pos, blk_pos_inc, quant[1], shift,
+                             abs_tc, orig_q);
+        if (!plain_dequant) {
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+          }
+        }
+      } else
+#endif
+      {
+        for (int k = 0; k < n; k++) {
+          const int sp = scan_pos - k;
+          const int bp = blk_pos + k * blk_pos_inc;
+          abs_tc[k] = abs(tcoeff[bp]);
+          orig_q[k] =
+              (tran_low_t)(((int64_t)abs_tc[k] * quant[sp != 0]) >> shift);
+          if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+        }
       }
       for (int k = 0; k < n; k++) {
         const int sp = scan_pos - k;

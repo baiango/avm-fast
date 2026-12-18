@@ -683,102 +683,6 @@ static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
 }
 
 #define LOW_MOTION_ERROR_THRESH 25
-#define NOISE_MOTION_ERROR_CAP 65536
-#define NOISE_SAMPLE_COLS 8
-#define NOISE_SAMPLE_ROWS 4
-
-// Estimates a raw-motion-error gate from the spatial sensor-noise level of the
-// current source frame. The contribution is only applied when exposure and
-// the sampled block means are stable between the current and previous source.
-static int estimate_low_motion_error_thresh(const AV2_COMP *cpi) {
-  const AV2_COMMON *const cm = &cpi->common;
-  const YV12_BUFFER_CONFIG *const src = cpi->source;
-  const YV12_BUFFER_CONFIG *const last = cpi->unscaled_last_source;
-  if (frame_is_intra_only(cm) || src == NULL || last == NULL) {
-    return LOW_MOTION_ERROR_THRESH;
-  }
-  const int w = src->y_crop_width;
-  const int h = src->y_crop_height;
-  if (w < 16 || h < 16 || last->y_crop_width != w ||
-      last->y_crop_height != h) {
-    return LOW_MOTION_ERROR_THRESH;
-  }
-  const int src_stride = src->y_stride;
-  const int last_stride = last->y_stride;
-  int shift = 0;
-  switch (cm->seq_params.bit_depth) {
-    case AVM_BITS_10: shift = 2; break;
-    case AVM_BITS_12: shift = 4; break;
-    default: break;
-  }
-  enum {
-    NUM_SAMPLES = NOISE_SAMPLE_COLS * NOISE_SAMPLE_ROWS,
-    BLOCK_PIXELS = 256
-  };
-  int block_noise[NUM_SAMPLES];
-  int64_t sum_abs_diff = 0;
-  int64_t total_src = 0;
-  int64_t total_last = 0;
-  int n = 0;
-  for (int r = 0; r < NOISE_SAMPLE_ROWS; ++r) {
-    const int y = r * (h - 16) / (NOISE_SAMPLE_ROWS - 1);
-    for (int c = 0; c < NOISE_SAMPLE_COLS; ++c) {
-      const int x = c * (w - 16) / (NOISE_SAMPLE_COLS - 1);
-      const uint16_t *const base = src->y_buffer + y * src_stride + x;
-      const uint16_t *const last_base = last->y_buffer + y * last_stride + x;
-      int ssum = 0;
-      int lsum = 0;
-      for (int yy = 0; yy < 16; ++yy) {
-        const uint16_t *const srow = base + yy * src_stride;
-        const uint16_t *const lrow = last_base + yy * last_stride;
-        for (int xx = 0; xx < 16; ++xx) {
-          ssum += (int)(srow[xx] >> shift);
-          lsum += (int)(lrow[xx] >> shift);
-        }
-      }
-      total_src += ssum;
-      total_last += lsum;
-      sum_abs_diff += abs(ssum - lsum);
-      int lap_sum = 0;
-      for (int yy = 1; yy < 15; ++yy) {
-        const uint16_t *const row = base + yy * src_stride;
-        const uint16_t *const up = row - src_stride;
-        const uint16_t *const dn = row + src_stride;
-        for (int xx = 1; xx < 15; ++xx) {
-          const int p = (int)(row[xx] >> shift);
-          const int u = (int)(up[xx] >> shift);
-          const int d = (int)(dn[xx] >> shift);
-          const int l = (int)(row[xx - 1] >> shift);
-          const int ri = (int)(row[xx + 1] >> shift);
-          lap_sum += abs(4 * p - u - d - l - ri);
-        }
-      }
-      block_noise[n++] = lap_sum / (14 * 14);
-    }
-  }
-  const int pixels_total = NUM_SAMPLES * BLOCK_PIXELS;
-  int64_t diff_total = total_src - total_last;
-  if (diff_total < 0) diff_total = -diff_total;
-  if (diff_total > pixels_total ||
-      sum_abs_diff > (int64_t)pixels_total * 3 / 2) {
-    return LOW_MOTION_ERROR_THRESH;
-  }
-  for (int i = 1; i < NUM_SAMPLES; ++i) {
-    const int v = block_noise[i];
-    int j = i - 1;
-    while (j >= 0 && block_noise[j] > v) {
-      block_noise[j + 1] = block_noise[j];
-      --j;
-    }
-    block_noise[j + 1] = v;
-  }
-  const int lap_med = (block_noise[NUM_SAMPLES / 2 - 1] +
-                       block_noise[NUM_SAMPLES / 2]) / 2;
-  int64_t noise_err = (int64_t)lap_med * lap_med * 34;
-  if (noise_err > NOISE_MOTION_ERROR_CAP) noise_err = NOISE_MOTION_ERROR_CAP;
-  return LOW_MOTION_ERROR_THRESH + (int)noise_err;
-}
-
 // Computes and returns the inter prediction error from the last frame.
 // Computes inter prediction errors from the golden and alt ref frams and
 // Updates stats accordingly.
@@ -854,7 +758,7 @@ static int firstpass_inter_prediction(
   raw_motion_err_list[raw_motion_err_counts] = raw_motion_error;
 
   // TODO(pengchong): Replace the hard-coded threshold
-  if (raw_motion_error > cpi->firstpass_data.low_motion_error_thresh) {
+  if (raw_motion_error > LOW_MOTION_ERROR_THRESH) {
     // Test last reference frame using the previous best mv as the
     // starting point (best reference) for the search.
     first_pass_motion_search(cpi, x, best_ref_mv, &mv, &motion_error,
@@ -1386,8 +1290,6 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
   const BLOCK_SIZE fp_block_size = BLOCK_16X16;
 
   setup_firstpass_data(cm, &cpi->firstpass_data);
-  cpi->firstpass_data.low_motion_error_thresh =
-      estimate_low_motion_error_thresh(cpi);
   int *raw_motion_err_list = cpi->firstpass_data.raw_motion_err_list;
   FRAME_STATS *mb_stats = cpi->firstpass_data.mb_stats;
 

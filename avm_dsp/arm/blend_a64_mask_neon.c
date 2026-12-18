@@ -855,21 +855,18 @@ void avm_highbd_blend_a64_mask_neon(uint16_t *dst, uint32_t dst_stride,
     for (int i = 0; i < h; ++i) {
       int j = 0;
       for (; j + 8 <= w; j += 8) {
-        uint16x8_t e0, o0, e1, o1;
-        load_mask_pair_u8x8_to_u16x8(mask + 2 * j, &e0, &o0);
-        load_mask_pair_u8x8_to_u16x8(mask + mask_stride + 2 * j, &e1, &o1);
-        const uint16x8_t m = vrshrq_n_u16(
-            vaddq_u16(vaddq_u16(e0, o0), vaddq_u16(e1, o1)), 2);
+        const uint16x8_t m0 = vpaddlq_u8(vld1q_u8(mask + 2 * j));
+        const uint16x8_t m1 =
+            vpaddlq_u8(vld1q_u8(mask + mask_stride + 2 * j));
+        const uint16x8_t m = vrshrq_n_u16(vaddq_u16(m0, m1), 2);
         const uint16x8_t s0 = vld1q_u16(src0 + j);
         const uint16x8_t s1 = vld1q_u16(src1 + j);
         vst1q_u16(dst + j, alpha_blend_a64_u16x8(m, s0, s1));
       }
       if (j + 4 <= w) {
-        uint16x4_t e0, o0, e1, o1;
-        load_mask_pair_u8x4_to_u16x4(mask + 2 * j, &e0, &o0);
-        load_mask_pair_u8x4_to_u16x4(mask + mask_stride + 2 * j, &e1, &o1);
-        const uint16x4_t m =
-            vrshr_n_u16(vadd_u16(vadd_u16(e0, o0), vadd_u16(e1, o1)), 2);
+        const uint16x4_t m0 = vpaddl_u8(vld1_u8(mask + 2 * j));
+        const uint16x4_t m1 = vpaddl_u8(vld1_u8(mask + mask_stride + 2 * j));
+        const uint16x4_t m = vrshr_n_u16(vadd_u16(m0, m1), 2);
         const uint16x4_t s0 = vld1_u16(src0 + j);
         const uint16x4_t s1 = vld1_u16(src1 + j);
         vst1_u16(dst + j, alpha_blend_a64_u16x4(m, s0, s1));

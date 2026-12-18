@@ -692,8 +692,7 @@ static AVM_INLINE void perform_two_partition_passes(
   RD_STATS dummy_rdc;
   init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row, mi_col, 0,
                     0);
-  av2_reset_mbmi(&cm->mi_params, sb_size, mi_row, mi_col,
-                 cm->seq_params.enable_cctx);
+  av2_reset_mbmi(&cm->mi_params, sb_size, mi_row, mi_col);
   av2_reset_simple_motion_tree_partition(sms_root, sb_size);
 
   av2_restore_sb_state(&sb_fp_stats, cpi, td, tile_data, mi_row, mi_col);
@@ -844,8 +843,7 @@ static AVM_INLINE void perform_two_pass_partition_search(
   RD_STATS dummy_rdc;
   init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row, mi_col, 0,
                     fast_two_pass);
-  av2_reset_mbmi(&cm->mi_params, sb_size, mi_row, mi_col,
-                 cm->seq_params.enable_cctx);
+  av2_reset_mbmi(&cm->mi_params, sb_size, mi_row, mi_col);
   av2_reset_simple_motion_tree_partition(sms_root, sb_size);
 
   SbMultiPassParams multi_pass_params = { part_ref };

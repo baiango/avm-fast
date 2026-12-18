@@ -383,8 +383,7 @@ void av2_update_picked_ref_frames_mask(MACROBLOCK *const x, int ref_type,
                                        BLOCK_SIZE bsize, int mib_size,
                                        int mi_row, int mi_col);
 void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
-                    BLOCK_SIZE sb_size, int mi_row, int mi_col,
-                    int clear_cctx);
+                    BLOCK_SIZE sb_size, int mi_row, int mi_col);
 
 void av2_backup_sb_state(SB_FIRST_PASS_STATS *sb_fp_stats, const AV2_COMP *cpi,
                          ThreadData *td, const TileDataEnc *tile_data,

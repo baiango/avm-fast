@@ -195,6 +195,35 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
     if (two_pass) {
       int64_t partial_sum = 0;
       int sampled = 0;
+      // Lower-resolution pilot screen: evaluate a half-size centered patch and
+      // scale its error by the covered area ratio.
+      for (int b = 0; b < num_active_blocks; b += 4) {
+        const int j = active_blocks[b].x;
+        const int i = active_blocks[b].y;
+        const int warp_w = AVMMIN(active_blocks[b].w, ref_width - j);
+        const int warp_h = AVMMIN(active_blocks[b].h, ref_height - i);
+        const int pilot_w = AVMMAX(1, warp_w >> 1);
+        const int pilot_h = AVMMAX(1, warp_h >> 1);
+        const int pj = j + ((warp_w - pilot_w) >> 1);
+        const int pi = i + ((warp_h - pilot_h) >> 1);
+        const int64_t half_error = highbd_warp_block_error(
+            wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, pj, pi,
+            pilot_w, pilot_h, subsampling_x, subsampling_y, bd, tmp,
+            &conv_params);
+        const int64_t block_error =
+            half_error * (int64_t)(warp_w * warp_h) /
+            (int64_t)(pilot_w * pilot_h);
+        partial_sum += block_error;
+        sampled++;
+        if (partial_sum > best_error) return INT64_MAX;
+      }
+      if (best_error < INT64_MAX / 6 &&
+          partial_sum <= INT64_MAX / num_active_blocks) {
+        const int64_t estimated = partial_sum * num_active_blocks / sampled;
+        if (estimated > best_error + best_error / 5) return INT64_MAX;
+      }
+      // Recompute full pilot errors for survivors.
+      partial_sum = 0;
       for (int b = 0; b < num_active_blocks; b += 4) {
         const int j = active_blocks[b].x;
         const int i = active_blocks[b].y;
@@ -204,13 +233,7 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
             wm, ref, ref_width, ref_height, ref_stride, dst, dst_stride, j, i,
             warp_w, warp_h, subsampling_x, subsampling_y, bd, tmp, &conv_params);
         partial_sum += block_error;
-        sampled++;
         if (partial_sum > best_error) return INT64_MAX;
-      }
-      if (best_error < INT64_MAX / 6 &&
-          partial_sum <= INT64_MAX / num_active_blocks) {
-        const int64_t estimated = partial_sum * num_active_blocks / sampled;
-        if (estimated > best_error + best_error / 5) return INT64_MAX;
       }
       gm_sumerr = partial_sum;
       for (int b = 0; b < num_active_blocks; b += 4) {

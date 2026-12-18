@@ -807,10 +807,40 @@ void av2_init_quantizer(SequenceHeader *seq_params,
                       seq_params->base_uv_ac_delta_q, quants, dequants);
 }
 
+static INLINE int plane_qmatrices_bound(const MACROBLOCKD_PLANE *const pd,
+                                        int segment_id, int plane,
+                                        const CommonQuantParams *quant_params,
+                                        int use_qmatrix, int qm_index) {
+  if (!use_qmatrix) {
+    return pd->seg_qmatrix[segment_id][TX_4X4] == NULL &&
+           pd->seg_qmatrix[segment_id][TX_16X16] == NULL &&
+           pd->seg_iqmatrix[segment_id][TX_4X4] == NULL &&
+           pd->seg_iqmatrix[segment_id][TX_16X16] == NULL;
+  }
+  const int qm_values = plane == 0   ? quant_params->qm_y[qm_index]
+                        : plane == 1 ? quant_params->qm_u[qm_index]
+                                     : quant_params->qm_v[qm_index];
+  const int qm_values0 = plane == 0   ? quant_params->qm_y[0]
+                         : plane == 1 ? quant_params->qm_u[0]
+                                      : quant_params->qm_v[0];
+  return pd->seg_qmatrix[segment_id][TX_4X4] ==
+             quant_params->gqmatrix[qm_values][plane][TX_4X4] &&
+         pd->seg_qmatrix[segment_id][TX_16X16] ==
+             quant_params->gqmatrix[qm_values0][plane][TX_16X16] &&
+         pd->seg_iqmatrix[segment_id][TX_4X4] ==
+             quant_params->giqmatrix[qm_values][plane][TX_4X4] &&
+         pd->seg_iqmatrix[segment_id][TX_16X16] ==
+             quant_params->giqmatrix[qm_values0][plane][TX_16X16];
+}
+
 static INLINE void bind_plane_qmatrices(MACROBLOCKD_PLANE *const pd,
                                         int segment_id, int plane,
                                         const CommonQuantParams *quant_params,
                                         int use_qmatrix, int qm_index) {
+  if (plane_qmatrices_bound(pd, segment_id, plane, quant_params, use_qmatrix,
+                            qm_index)) {
+    return;
+  }
   if (!use_qmatrix) {
     // Inactive quantization matrices bind the default neutral view (NULL) for
     // every transform size without consulting the matrix level tables.

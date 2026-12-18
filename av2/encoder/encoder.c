@@ -5460,7 +5460,53 @@ static INLINE int compute_tip_direct_output_mode_RD(
     while (search_step > 0) {
       const uint64_t prev_best_mv_as_int = best_mv.as_int;
       int64_t best_neighbor_sse = INT64_MAX;
+      int step8_candidates[2] = { -1, -1 };
+      if (search_step == 8) {
+        // Rank the widest ring with a cheap two-tap bilinear proxy, then
+        // rescore the two strongest candidates with the sharp filter whose
+        // SSE is retained for the final selection.
+        int64_t proxy_sse[8];
+        int proxy_valid[8] = { 0 };
+        cm->tip_interp_filter = BILINEAR;
+        for (int idx = 0; idx < 8; ++idx) {
+          ref_mv.as_mv.row =
+              best_center[0] + search_dir[idx][0] * search_step;
+          ref_mv.as_mv.col =
+              best_center[1] + search_dir[idx][1] * search_step;
+          if (abs(ref_mv.as_mv.row) > 15 || abs(ref_mv.as_mv.col) > 15)
+            continue;
+          cm->tip_global_motion.as_int = ref_mv.as_int;
+          av2_setup_tip_frame_plane_range(
+              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+              av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 0, 1,
+              0 /* extend_borders */);
+          if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
+            loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, 1);
+          }
+          proxy_sse[idx] = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
+          proxy_valid[idx] = 1;
+        }
+        cm->tip_interp_filter = MULTITAP_SHARP;
+        for (int k = 0; k < 2; ++k) {
+          int best_idx = -1;
+          int64_t best_proxy = INT64_MAX;
+          for (int idx = 0; idx < 8; ++idx) {
+            if (proxy_valid[idx] && proxy_sse[idx] < best_proxy) {
+              best_proxy = proxy_sse[idx];
+              best_idx = idx;
+            }
+          }
+          if (best_idx < 0) break;
+          step8_candidates[k] = best_idx;
+          proxy_valid[best_idx] = 0;
+        }
+      }
+      const int have_step8_candidates =
+          search_step != 8 || step8_candidates[0] >= 0;
       for (int idx = 0; idx < 8; ++idx) {
+        if (have_step8_candidates && search_step == 8 &&
+            idx != step8_candidates[0] && idx != step8_candidates[1])
+          continue;
         ref_mv.as_mv.row = best_center[0] + search_dir[idx][0] * search_step;
         ref_mv.as_mv.col = best_center[1] + search_dir[idx][1] * search_step;
 

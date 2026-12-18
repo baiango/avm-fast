@@ -205,18 +205,6 @@ static AVM_INLINE void copy_mi_for_chroma_part(MB_MODE_INFO *dst,
         src->palette_mode_info.palette_colors[i];
 }
 
-static AVM_INLINE void copy_mi_pointer_row(MB_MODE_INFO **dst,
-                                           MB_MODE_INFO **src, int width) {
-  switch (width) {
-    case 4: memcpy(dst, src, 4 * sizeof(*dst)); break;
-    case 8: memcpy(dst, src, 8 * sizeof(*dst)); break;
-    case 16: memcpy(dst, src, 16 * sizeof(*dst)); break;
-    case 32: memcpy(dst, src, 32 * sizeof(*dst)); break;
-    case 64: memcpy(dst, src, 64 * sizeof(*dst)); break;
-    default: memcpy(dst, src, (size_t)width * sizeof(*dst)); break;
-  }
-}
-
 void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
                       const PICK_MODE_CONTEXT *const ctx, int mi_row,
                       int mi_col, BLOCK_SIZE bsize, RUN_TYPE dry_run) {
@@ -371,17 +359,10 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
   if (write_width > 0 && write_height > 0) {
     if (xd->tree_type == SHARED_PART) {
       // Every cell in the block points at the same mode-info record.
-      MB_MODE_INFO **const row0 = xd->mi;
-      if (write_width >= 4 && write_height > 1) {
-        for (x_idx = 0; x_idx < write_width; x_idx++) row0[x_idx] = mi_addr;
-        for (y = 1; y < write_height; y++)
-          copy_mi_pointer_row(row0 + y * mis, row0, write_width);
-      } else {
-        for (y = 0; y < write_height; y++) {
-          MB_MODE_INFO **const row_mi = row0 + y * mis;
-          for (x_idx = 0; x_idx < write_width; x_idx++)
-            row_mi[x_idx] = mi_addr;
-        }
+      for (y = 0; y < write_height; y++) {
+        MB_MODE_INFO **const row_mi = xd->mi + y * mis;
+        for (x_idx = 0; x_idx < write_width; x_idx++)
+          row_mi[x_idx] = mi_addr;
       }
     } else {
       // The mode-info allocation may be coarser than 4x4 MI. Emit each

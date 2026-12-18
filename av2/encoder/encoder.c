@@ -3846,6 +3846,51 @@ static void gdf_worker_info_init(GdfInfo *gi, const AV2_COMMON *cm) {
   alloc_gdf_buffers(gi, cm->cur_frame->buf.y_width);
 }
 
+static int gdf_price_block_flags_trial(
+    const AV2_COMMON *cm, const int *block_ids, const int *bru_skip_blk,
+    const int64_t *rec_pic_error, const int64_t *flg_blk,
+    avm_cdf_prob *gdf_cdf, int *block_flags, int *slice_rate,
+    int64_t *slice_error, const double abort_cost, const int64_t rdmult,
+    const int bit_depth, const int freeze_rows) {
+  const int block_num = cm->gdf_info.gdf_block_num;
+  const int block_num_w = cm->gdf_info.gdf_block_num_w;
+  int cost_from_cdf[2] = { 0, 0 };
+  int cur_row = -1;
+  for (int ci = 0; ci < block_num; ci++) {
+    const int blk_idx = block_ids[ci];
+    if (!freeze_rows || blk_idx / block_num_w != cur_row) {
+      av2_cost_tokens_from_cdf(cost_from_cdf, gdf_cdf, 2, NULL);
+      cur_row = blk_idx / block_num_w;
+    }
+    double best_block_cost = DBL_MAX;
+    int best_block_rate = 0;
+    int64_t best_block_error = 0;
+    for (int block_flag = 0; block_flag < 2 - bru_skip_blk[blk_idx];
+         block_flag++) {
+      const int block_rate = cost_from_cdf[block_flag];
+      const int64_t block_error =
+          (block_flag == 0) ? rec_pic_error[blk_idx] : flg_blk[blk_idx];
+      const double block_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          rdmult, (double)block_rate / 16, block_error, bit_depth);
+      if (block_cost < best_block_cost) {
+        block_flags[blk_idx] = block_flag;
+        best_block_rate = block_rate;
+        best_block_error = block_error;
+        best_block_cost = block_cost;
+      }
+    }
+    *slice_rate += best_block_rate;
+    *slice_error += best_block_error;
+    update_cdf(gdf_cdf, block_flags[blk_idx], 2);
+    if (((ci + 1) & 7) == 0 && ci + 1 < block_num) {
+      const double partial_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          rdmult, (double)*slice_rate / 16, *slice_error, bit_depth);
+      if (partial_cost >= abort_cost) return 1;
+    }
+  }
+  return 0;
+}
+
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   uint16_t *org_pnt = cpi->source->y_buffer;
   const int org_stride = cpi->source->y_stride;
@@ -4082,46 +4127,35 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
         if (gdf_mode == 1) {
           slice_error = total_flg_error[scale_idx][qp_idx];
         } else {
-          for (int ci = 0; ci < cm->gdf_info.gdf_block_num; ci++) {
-            blk_idx = block_ids[ci];
-            double best_block_cost = DBL_MAX;
-            int best_block_rate = 0;
-            int64_t best_block_error = 0;
-            int cost_from_cdf[2];
-            av2_cost_tokens_from_cdf(cost_from_cdf, gdf_cdf, 2, NULL);
-            // if bru_skip_blk[blk_idx] is set to 1, no need to check filter on
-            // case.
-            for (int block_flag = 0; block_flag < 2 - bru_skip_blk[blk_idx];
-                 block_flag++) {
-              int block_rate = cost_from_cdf[block_flag];
-              int64_t block_error = 0;
-              block_error += (block_flag == 0)
-                                 ? rec_pic_error[blk_idx]
-                                 : flg_pic_error[scale_idx][qp_idx][blk_idx];
-              double block_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-                  rdmult, (double)block_rate / 16, block_error, bit_depth);
-              if (block_cost < best_block_cost) {
-                block_flags[blk_idx] = block_flag;
-                best_block_rate = block_rate;
-                best_block_error = block_error;
-                best_block_cost = block_cost;
-              }
-            }
-            slice_rate += best_block_rate;
-            slice_error += best_block_error;
-            update_cdf(gdf_cdf, block_flags[blk_idx], 2);
-            // Rate and distortion both only grow from here, so a partial cost
-            // at or above the best finished trial can never win later.
-            if (((ci + 1) & 7) == 0 &&
-                ci + 1 < cm->gdf_info.gdf_block_num) {
-              const double partial_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-                  rdmult, (double)slice_rate / 16, slice_error, bit_depth);
-              if (partial_cost >= best_cost) {
-                abandoned = 1;
-                break;
-              }
+          avm_cdf_prob prelim_cdf[CDF_SIZE(2)];
+          av2_copy(prelim_cdf, cm->fc->gdf_cdf);
+          const int base_rate = slice_rate;
+          int64_t prelim_error = 0;
+          const int prelim_rate = base_rate;
+          int prelim_rate_acc = base_rate;
+          const int prelim_abandoned = gdf_price_block_flags_trial(
+              cm, block_ids, bru_skip_blk, rec_pic_error,
+              flg_pic_error[scale_idx][qp_idx], prelim_cdf, block_flags,
+              &prelim_rate_acc, &prelim_error, best_cost * 1.01, rdmult,
+              bit_depth, 1);
+          if (prelim_abandoned) {
+            abandoned = 1;
+          } else {
+            const double prelim_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+                rdmult, (double)prelim_rate_acc / 16, prelim_error, bit_depth);
+            if (prelim_cost >= best_cost * 1.01) {
+              abandoned = 1;
+            } else {
+              slice_error = 0;
+              slice_rate = base_rate;
+              av2_copy(gdf_cdf, cm->fc->gdf_cdf);
+              abandoned = gdf_price_block_flags_trial(
+                  cm, block_ids, bru_skip_blk, rec_pic_error,
+                  flg_pic_error[scale_idx][qp_idx], gdf_cdf, block_flags,
+                  &slice_rate, &slice_error, best_cost, rdmult, bit_depth, 0);
             }
           }
+          (void)prelim_rate;
         }
         if (abandoned) continue;
         double slice_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(

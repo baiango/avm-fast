@@ -1067,11 +1067,12 @@ void apply_pc_wiener_highbd(
       update_accumulators(feature_lead, feature_lag, tskip_lead, tskip_lag,
                           width, buffers);
     }
-    for (int j = 0; j < width; ++j) {
 #if PC_WIENER_BLOCK_SIZE > 1
-      if (skip_row_compute ||
-          j % PC_WIENER_BLOCK_SIZE != PC_WIENER_BLOCK_COL_OFFSET)
-        continue;
+    if (!skip_row_compute)
+    for (int j = PC_WIENER_BLOCK_COL_OFFSET; j < width;
+         j += PC_WIENER_BLOCK_SIZE) {
+#else
+    for (int j = 0; j < width; ++j) {
 #endif  // PC_WIENER_BLOCK_SIZE > 1
 
       int32_t multiplier = 0;

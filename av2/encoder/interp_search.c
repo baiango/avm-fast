@@ -722,6 +722,37 @@ int64_t av2_interpolation_filter_search(
     }
   }
 
+  // On unboosted low-gradient single-reference blocks with a near-integer
+  // one-axis phase, the alternate filters rarely change the prediction. Keep
+  // the default regular filter when it already has the lowest syntax price.
+  if (!has_second_ref(mbmi) && !frame_is_kf_gf_arf(cpi) &&
+      x->source_variance < 128) {
+    const struct scale_factors *const sf =
+        get_ref_scale_factors_const(cm, mbmi->ref_frame[0]);
+    if (!av2_is_scaled(sf)) {
+      const int pc = mbmi->mv[0].as_mv.col & 7;
+      const int pr = mbmi->mv[0].as_mv.row & 7;
+      const int near_c = (pc == 1 || pc == 7);
+      const int near_r = (pr == 1 || pr == 7);
+      if ((near_c && pr == 0) || (near_r && pc == 0) ||
+          (near_c && near_r)) {
+        int regular_lowest = 1;
+        if (!zero_switchable_rate) {
+          const int reg_cost =
+              x->mode_costs
+                  .switchable_interp_costs[switchable_ctx][EIGHTTAP_REGULAR];
+          for (int f = EIGHTTAP_REGULAR + 1; f < SWITCHABLE_FILTERS; ++f) {
+            if (x->mode_costs.switchable_interp_costs[switchable_ctx][f] <
+                reg_cost) {
+              regular_lowest = 0;
+              break;
+            }
+          }
+        }
+        if (regular_lowest) return 0;
+      }
+    }
+  }
   x->recalc_luma_mc_data = 0;
   // skip_flag=xx (in binary form)
   // Setting 0th flag corresonds to skipping luma MC and setting 1st bt

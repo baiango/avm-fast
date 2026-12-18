@@ -28,6 +28,11 @@ void av2_resample_plane_2d_lanczos(const uint16_t *const input, int height,
                                    int subx, int suby, int bd, int denom,
                                    int num, int lanczos_a_hor,
                                    int lanczos_a_ver);
+void av2_resample_plane_2d_lanczos_bits(
+    const uint16_t *const input, int height, int width, int in_stride,
+    uint16_t *output, int height2, int width2, int out_stride, int subx,
+    int suby, int bd, int denom, int num, int lanczos_a_hor,
+    int lanczos_a_ver, int coeff_prec_bits);
 void av2_resample_plane_2d_8b_lanczos(const uint8_t *const input, int height,
                                       int width, int in_stride, uint8_t *output,
                                       int height2, int width2, int out_stride,
@@ -61,6 +66,7 @@ typedef struct {
   int steps[MAX_RATIONAL_FACTOR];
   int16_t filter[MAX_RATIONAL_FACTOR][MAX_FILTER_LEN];
   double phases[MAX_RATIONAL_FACTOR];
+  int dot_fits_int32;
 } RationalResampleFilter;
 
 typedef struct {

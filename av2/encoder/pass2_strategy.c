@@ -600,6 +600,9 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
                                             frame_info->bit_depth);
   const double boost_q_correction = AVMMIN((0.5 + (lq * 0.030)), 1.5);
   const double err_per_mb_floor = baseline_err_per_mb(frame_info);
+  double recent_contrib[4] = { 0.0, 0.0, 0.0, 0.0 };
+  int recent_count = 0;
+  int recent_pos = 0;
 
   // Search forward from the proposed arf/next gf position.
   int have_cached_flash = 0;
@@ -630,12 +633,56 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
                                        : gf_stats.decay_accumulator;
     }
 
-    boost_score +=
+    const double contribution =
         gf_stats.decay_accumulator *
         calc_frame_boost(frame_info, this_frame,
                          gf_stats.this_frame_mv_in_out, GF_MAX_BOOST,
                          boost_q_correction, err_per_mb_floor);
+    boost_score += contribution;
     if (num_fpstats_used) (*num_fpstats_used)++;
+
+    if (!flash_detected) {
+      if (gf_stats.decay_accumulator <= MIN_DECAY_FACTOR + 1e-12) {
+        recent_contrib[recent_pos] = contribution;
+        recent_pos = (recent_pos + 1) & 3;
+        if (recent_count < 4) recent_count++;
+        if (recent_count == 4) {
+          double c_min = recent_contrib[0];
+          double c_max = recent_contrib[0];
+          double c_sum = 0.0;
+          for (int k = 0; k < 4; ++k) {
+            c_min = AVMMIN(c_min, recent_contrib[k]);
+            c_max = AVMMAX(c_max, recent_contrib[k]);
+            c_sum += recent_contrib[k];
+          }
+          const double c_mean = c_sum * 0.25;
+          if (c_mean > 0.0 && c_max - c_min <= 0.02 * c_mean) {
+            int remaining = 0;
+            for (int j = i + 1; j < f_frames; ++j) {
+              const FIRSTPASS_STATS *next =
+                  read_frame_stats(twopass, j + offset);
+              if (next == NULL) break;
+              if (detect_flash(twopass, j + offset) ||
+                  detect_flash(twopass, j + offset + 1))
+                break;
+              remaining++;
+            }
+            if (remaining > 0) {
+              boost_score += c_mean * remaining;
+              if (num_fpstats_used) *num_fpstats_used += remaining;
+              i += remaining;
+              cached_flash = detect_flash(twopass, i + offset + 1);
+              have_cached_flash = 1;
+              recent_count = 0;
+              recent_pos = 0;
+            }
+          }
+        }
+      }
+    } else {
+      recent_count = 0;
+      recent_pos = 0;
+    }
   }
 
   arf_boost = (int)boost_score;
@@ -645,6 +692,8 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
   init_gf_stats(&gf_stats);
   have_cached_flash = 0;
   cached_flash = 0;
+  recent_count = 0;
+  recent_pos = 0;
   // Search backward towards last gf position.
   for (i = -1; i >= -b_frames; --i) {
     const FIRSTPASS_STATS *this_frame = read_frame_stats(twopass, i + offset);
@@ -675,12 +724,56 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
                                        : gf_stats.decay_accumulator;
     }
 
-    boost_score +=
+    const double contribution =
         gf_stats.decay_accumulator *
         calc_frame_boost(frame_info, this_frame,
                          gf_stats.this_frame_mv_in_out, GF_MAX_BOOST,
                          boost_q_correction, err_per_mb_floor);
+    boost_score += contribution;
     if (num_fpstats_used) (*num_fpstats_used)++;
+
+    if (!flash_detected) {
+      if (gf_stats.decay_accumulator <= MIN_DECAY_FACTOR + 1e-12) {
+        recent_contrib[recent_pos] = contribution;
+        recent_pos = (recent_pos + 1) & 3;
+        if (recent_count < 4) recent_count++;
+        if (recent_count == 4) {
+          double c_min = recent_contrib[0];
+          double c_max = recent_contrib[0];
+          double c_sum = 0.0;
+          for (int k = 0; k < 4; ++k) {
+            c_min = AVMMIN(c_min, recent_contrib[k]);
+            c_max = AVMMAX(c_max, recent_contrib[k]);
+            c_sum += recent_contrib[k];
+          }
+          const double c_mean = c_sum * 0.25;
+          if (c_mean > 0.0 && c_max - c_min <= 0.02 * c_mean) {
+            int remaining = 0;
+            for (int j = i - 1; j >= -b_frames; --j) {
+              const FIRSTPASS_STATS *next =
+                  read_frame_stats(twopass, j + offset);
+              if (next == NULL) break;
+              if (detect_flash(twopass, j + offset) ||
+                  detect_flash(twopass, j + offset + 1))
+                break;
+              remaining++;
+            }
+            if (remaining > 0) {
+              boost_score += c_mean * remaining;
+              if (num_fpstats_used) *num_fpstats_used += remaining;
+              i -= remaining;
+              cached_flash = detect_flash(twopass, i + offset);
+              have_cached_flash = 1;
+              recent_count = 0;
+              recent_pos = 0;
+            }
+          }
+        }
+      }
+    } else {
+      recent_count = 0;
+      recent_pos = 0;
+    }
   }
   arf_boost += (int)boost_score;
 

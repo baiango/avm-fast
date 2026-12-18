@@ -748,6 +748,20 @@ void av2_sum_intra_stats(const AV2_COMMON *const cm, FRAME_COUNTS *counts,
   }
 }
 
+static AVM_INLINE void copy_context_bytes(void *dst, const void *src, int len) {
+  switch (len) {
+    case 0: break;
+    case 1: memcpy(dst, src, 1); break;
+    case 2: memcpy(dst, src, 2); break;
+    case 4: memcpy(dst, src, 4); break;
+    case 8: memcpy(dst, src, 8); break;
+    case 16: memcpy(dst, src, 16); break;
+    case 32: memcpy(dst, src, 32); break;
+    case 64: memcpy(dst, src, 64); break;
+    default: memcpy(dst, src, (size_t)len); break;
+  }
+}
+
 void av2_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
                          const RD_SEARCH_MACROBLOCK_CONTEXT *ctx, int mi_row,
                          int mi_col, BLOCK_SIZE bsize, const int num_planes) {
@@ -819,21 +833,23 @@ void av2_save_context(const MACROBLOCK *x, RD_SEARCH_MACROBLOCK_CONTEXT *ctx,
         (sizeof(ENTROPY_CONTEXT) * mi_width) >> xd->plane[p].subsampling_x;
     const int l_len =
         (sizeof(ENTROPY_CONTEXT) * mi_height) >> xd->plane[p].subsampling_y;
-    memcpy(ctx->a + a_offset,
-           xd->above_entropy_context[p] +
-               (tx_col >> xd->plane[p].subsampling_x),
-           a_len);
+    copy_context_bytes(ctx->a + a_offset,
+                       xd->above_entropy_context[p] +
+                           (tx_col >> xd->plane[p].subsampling_x),
+                       a_len);
     a_offset += a_len;
-    memcpy(ctx->l + l_offset,
-           xd->left_entropy_context[p] +
-               (tx_row >> xd->plane[p].subsampling_y),
-           l_len);
+    copy_context_bytes(ctx->l + l_offset,
+                       xd->left_entropy_context[p] +
+                           (tx_row >> xd->plane[p].subsampling_y),
+                       l_len);
     l_offset += l_len;
-    memcpy(ctx->sa + mi_width * p, xd->above_partition_context[p] + mi_col,
-           sizeof(*xd->above_partition_context[p]) * mi_width);
-    memcpy(ctx->sl + mi_height * p,
-           xd->left_partition_context[p] + (mi_row & MAX_MIB_MASK),
-           sizeof(xd->left_partition_context[p][0]) * mi_height);
+    copy_context_bytes(ctx->sa + mi_width * p,
+                       xd->above_partition_context[p] + mi_col,
+                       (int)(sizeof(*xd->above_partition_context[p]) * mi_width));
+    copy_context_bytes(ctx->sl + mi_height * p,
+                       xd->left_partition_context[p] + (mi_row & MAX_MIB_MASK),
+                       (int)(sizeof(xd->left_partition_context[p][0]) *
+                             mi_height));
   }
 }
 

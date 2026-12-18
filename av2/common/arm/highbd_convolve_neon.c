@@ -2810,27 +2810,319 @@ static inline void highbd_convolve_2d_sr_vert_8wide_8tap_neon(
   } while (w > 0);
 }
 
+static inline uint16x8_t highbd_convolve8_8_2d_v_sym_4tap(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3,
+    const int16x4_t f_lo, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v,
+    const int16x8_t max_val) {
+  const int16x8_t p0 = vaddq_s16(s0, s3);
+  const int16x8_t p1 = vaddq_s16(s1, s2);
+  int32x4_t sum0 = vmlal_lane_s16(offset, vget_low_s16(p0), f_lo, 2);
+  int32x4_t sum1 = vmlal_lane_s16(offset, vget_high_s16(p0), f_lo, 2);
+  sum0 = vmlal_lane_s16(sum0, vget_low_s16(p1), f_lo, 3);
+  sum1 = vmlal_lane_s16(sum1, vget_high_s16(p1), f_lo, 3);
+  sum0 = vrshlq_s32(sum0, round_shift);
+  sum1 = vrshlq_s32(sum1, round_shift);
+  sum0 = vsubq_s32(sum0, sub_v);
+  sum1 = vsubq_s32(sum1, sub_v);
+  int16x8_t res = vcombine_s16(vqmovn_s32(sum0), vqmovn_s32(sum1));
+  res = vmaxq_s16(res, vdupq_n_s16(0));
+  res = vminq_s16(res, max_val);
+  return vreinterpretq_u16_s16(res);
+}
+static inline uint16x4_t highbd_convolve8_4_2d_v_sym_4tap(
+    const int16x4_t s0, const int16x4_t s1, const int16x4_t s2, const int16x4_t s3,
+    const int16x4_t f_lo, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v,
+    const int16x4_t max_val) {
+  const int16x4_t p0 = vadd_s16(s0, s3);
+  const int16x4_t p1 = vadd_s16(s1, s2);
+  int32x4_t sum = vmlal_lane_s16(offset, p0, f_lo, 2);
+  sum = vmlal_lane_s16(sum, p1, f_lo, 3);
+  sum = vrshlq_s32(sum, round_shift);
+  sum = vsubq_s32(sum, sub_v);
+  int16x4_t res = vqmovn_s32(sum);
+  res = vmax_s16(res, vdup_n_s16(0));
+  res = vmin_s16(res, max_val);
+  return vreinterpret_u16_s16(res);
+}
+static inline uint16x8_t highbd_convolve8_8_2d_v_sym_6tap(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3, const int16x8_t s4, const int16x8_t s5,
+    const int16x4_t f_lo, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v,
+    const int16x8_t max_val) {
+  const int16x8_t p0 = vaddq_s16(s0, s5);
+  const int16x8_t p1 = vaddq_s16(s1, s4);
+  const int16x8_t p2 = vaddq_s16(s2, s3);
+  int32x4_t sum0 = vmlal_lane_s16(offset, vget_low_s16(p0), f_lo, 1);
+  int32x4_t sum1 = vmlal_lane_s16(offset, vget_high_s16(p0), f_lo, 1);
+  sum0 = vmlal_lane_s16(sum0, vget_low_s16(p1), f_lo, 2);
+  sum1 = vmlal_lane_s16(sum1, vget_high_s16(p1), f_lo, 2);
+  sum0 = vmlal_lane_s16(sum0, vget_low_s16(p2), f_lo, 3);
+  sum1 = vmlal_lane_s16(sum1, vget_high_s16(p2), f_lo, 3);
+  sum0 = vrshlq_s32(sum0, round_shift);
+  sum1 = vrshlq_s32(sum1, round_shift);
+  sum0 = vsubq_s32(sum0, sub_v);
+  sum1 = vsubq_s32(sum1, sub_v);
+  int16x8_t res = vcombine_s16(vqmovn_s32(sum0), vqmovn_s32(sum1));
+  res = vmaxq_s16(res, vdupq_n_s16(0));
+  res = vminq_s16(res, max_val);
+  return vreinterpretq_u16_s16(res);
+}
+static inline uint16x4_t highbd_convolve8_4_2d_v_sym_6tap(
+    const int16x4_t s0, const int16x4_t s1, const int16x4_t s2, const int16x4_t s3, const int16x4_t s4, const int16x4_t s5,
+    const int16x4_t f_lo, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v,
+    const int16x4_t max_val) {
+  const int16x4_t p0 = vadd_s16(s0, s5);
+  const int16x4_t p1 = vadd_s16(s1, s4);
+  const int16x4_t p2 = vadd_s16(s2, s3);
+  int32x4_t sum = vmlal_lane_s16(offset, p0, f_lo, 1);
+  sum = vmlal_lane_s16(sum, p1, f_lo, 2);
+  sum = vmlal_lane_s16(sum, p2, f_lo, 3);
+  sum = vrshlq_s32(sum, round_shift);
+  sum = vsubq_s32(sum, sub_v);
+  int16x4_t res = vqmovn_s32(sum);
+  res = vmax_s16(res, vdup_n_s16(0));
+  res = vmin_s16(res, max_val);
+  return vreinterpret_u16_s16(res);
+}
+static inline uint16x8_t highbd_convolve8_8_2d_v_sym_8tap(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t s2, const int16x8_t s3, const int16x8_t s4, const int16x8_t s5, const int16x8_t s6, const int16x8_t s7,
+    const int16x4_t f_lo, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v,
+    const int16x8_t max_val) {
+  const int16x8_t p0 = vaddq_s16(s0, s7);
+  const int16x8_t p1 = vaddq_s16(s1, s6);
+  const int16x8_t p2 = vaddq_s16(s2, s5);
+  const int16x8_t p3 = vaddq_s16(s3, s4);
+  int32x4_t sum0 = vmlal_lane_s16(offset, vget_low_s16(p0), f_lo, 0);
+  int32x4_t sum1 = vmlal_lane_s16(offset, vget_high_s16(p0), f_lo, 0);
+  sum0 = vmlal_lane_s16(sum0, vget_low_s16(p1), f_lo, 1);
+  sum1 = vmlal_lane_s16(sum1, vget_high_s16(p1), f_lo, 1);
+  sum0 = vmlal_lane_s16(sum0, vget_low_s16(p2), f_lo, 2);
+  sum1 = vmlal_lane_s16(sum1, vget_high_s16(p2), f_lo, 2);
+  sum0 = vmlal_lane_s16(sum0, vget_low_s16(p3), f_lo, 3);
+  sum1 = vmlal_lane_s16(sum1, vget_high_s16(p3), f_lo, 3);
+  sum0 = vrshlq_s32(sum0, round_shift);
+  sum1 = vrshlq_s32(sum1, round_shift);
+  sum0 = vsubq_s32(sum0, sub_v);
+  sum1 = vsubq_s32(sum1, sub_v);
+  int16x8_t res = vcombine_s16(vqmovn_s32(sum0), vqmovn_s32(sum1));
+  res = vmaxq_s16(res, vdupq_n_s16(0));
+  res = vminq_s16(res, max_val);
+  return vreinterpretq_u16_s16(res);
+}
+static inline uint16x4_t highbd_convolve8_4_2d_v_sym_8tap(
+    const int16x4_t s0, const int16x4_t s1, const int16x4_t s2, const int16x4_t s3, const int16x4_t s4, const int16x4_t s5, const int16x4_t s6, const int16x4_t s7,
+    const int16x4_t f_lo, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v,
+    const int16x4_t max_val) {
+  const int16x4_t p0 = vadd_s16(s0, s7);
+  const int16x4_t p1 = vadd_s16(s1, s6);
+  const int16x4_t p2 = vadd_s16(s2, s5);
+  const int16x4_t p3 = vadd_s16(s3, s4);
+  int32x4_t sum = vmlal_lane_s16(offset, p0, f_lo, 0);
+  sum = vmlal_lane_s16(sum, p1, f_lo, 1);
+  sum = vmlal_lane_s16(sum, p2, f_lo, 2);
+  sum = vmlal_lane_s16(sum, p3, f_lo, 3);
+  sum = vrshlq_s32(sum, round_shift);
+  sum = vsubq_s32(sum, sub_v);
+  int16x4_t res = vqmovn_s32(sum);
+  res = vmax_s16(res, vdup_n_s16(0));
+  res = vmin_s16(res, max_val);
+  return vreinterpret_u16_s16(res);
+}
+
+static inline void highbd_convolve_2d_sr_vert_8wide_4tap_sym_neon(
+    const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const int16x8_t y_filter, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v, int bd) {
+  const int16x8_t max_val = vdupq_n_s16((1 << bd) - 1);
+  const int16x4_t f_lo = vget_low_s16(y_filter);
+  do {
+    int height = h;
+    const int16_t *s = src;
+    uint16_t *d = dst;
+    int16x8_t s0 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s1 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s2 = vld1q_s16(s);
+    s += src_stride;
+    do {
+      int16x8_t s3 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s4 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s5 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s6 = vld1q_s16(s);
+      s += src_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_4tap(s0, s1, s2, s3, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_4tap(s1, s2, s3, s4, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_4tap(s2, s3, s4, s5, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_4tap(s3, s4, s5, s6, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      s0 = s4;
+      s1 = s5;
+      s2 = s6;
+      height -= 4;
+    } while (height > 0);
+    src += 8;
+    dst += 8;
+    w -= 8;
+  } while (w > 0);
+}
+
+static inline void highbd_convolve_2d_sr_vert_8wide_6tap_sym_neon(
+    const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const int16x8_t y_filter, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v, int bd) {
+  const int16x8_t max_val = vdupq_n_s16((1 << bd) - 1);
+  const int16x4_t f_lo = vget_low_s16(y_filter);
+  do {
+    int height = h;
+    const int16_t *s = src;
+    uint16_t *d = dst;
+    int16x8_t s0 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s1 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s2 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s3 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s4 = vld1q_s16(s);
+    s += src_stride;
+    do {
+      int16x8_t s5 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s6 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s7 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s8 = vld1q_s16(s);
+      s += src_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_6tap(s0, s1, s2, s3, s4, s5, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_6tap(s1, s2, s3, s4, s5, s6, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_6tap(s2, s3, s4, s5, s6, s7, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_6tap(s3, s4, s5, s6, s7, s8, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      s0 = s4;
+      s1 = s5;
+      s2 = s6;
+      s3 = s7;
+      s4 = s8;
+      height -= 4;
+    } while (height > 0);
+    src += 8;
+    dst += 8;
+    w -= 8;
+  } while (w > 0);
+}
+
+static inline void highbd_convolve_2d_sr_vert_8wide_8tap_sym_neon(
+    const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const int16x8_t y_filter, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v, int bd) {
+  const int16x8_t max_val = vdupq_n_s16((1 << bd) - 1);
+  const int16x4_t f_lo = vget_low_s16(y_filter);
+  do {
+    int height = h;
+    const int16_t *s = src;
+    uint16_t *d = dst;
+    int16x8_t s0 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s1 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s2 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s3 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s4 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s5 = vld1q_s16(s);
+    s += src_stride;
+    int16x8_t s6 = vld1q_s16(s);
+    s += src_stride;
+    do {
+      int16x8_t s7 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s8 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s9 = vld1q_s16(s);
+      s += src_stride;
+      int16x8_t s10 = vld1q_s16(s);
+      s += src_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_8tap(s0, s1, s2, s3, s4, s5, s6, s7, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_8tap(s1, s2, s3, s4, s5, s6, s7, s8, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_8tap(s2, s3, s4, s5, s6, s7, s8, s9, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1q_u16(d, highbd_convolve8_8_2d_v_sym_8tap(s3, s4, s5, s6, s7, s8, s9, s10, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      s0 = s4;
+      s1 = s5;
+      s2 = s6;
+      s3 = s7;
+      s4 = s8;
+      s5 = s9;
+      s6 = s10;
+      height -= 4;
+    } while (height > 0);
+    src += 8;
+    dst += 8;
+    w -= 8;
+  } while (w > 0);
+}
+
 static inline void highbd_convolve_2d_sr_vert_8wide_neon(
     const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
     int h, const int16x8_t y_filter, const int32x4_t offset,
     const int32x4_t round_shift, const int32x4_t sub_v, int bd,
-    int y_tap_class) {
+    int y_tap_class, int y_sym) {
   if (y_tap_class == 2) {
     highbd_convolve_2d_sr_vert_8wide_2tap_neon(
         src, src_stride, dst, dst_stride, w, h, y_filter, offset, round_shift,
         sub_v, bd);
   } else if (y_tap_class == 4) {
-    highbd_convolve_2d_sr_vert_8wide_4tap_neon(
-        src, src_stride, dst, dst_stride, w, h, y_filter, offset, round_shift,
-        sub_v, bd);
+    if (y_sym) {
+      highbd_convolve_2d_sr_vert_8wide_4tap_sym_neon(
+          src, src_stride, dst, dst_stride, w, h, y_filter, offset,
+          round_shift, sub_v, bd);
+    } else {
+      highbd_convolve_2d_sr_vert_8wide_4tap_neon(
+          src, src_stride, dst, dst_stride, w, h, y_filter, offset,
+          round_shift, sub_v, bd);
+    }
   } else if (y_tap_class == 6) {
-    highbd_convolve_2d_sr_vert_8wide_6tap_neon(
-        src, src_stride, dst, dst_stride, w, h, y_filter, offset, round_shift,
-        sub_v, bd);
+    if (y_sym) {
+      highbd_convolve_2d_sr_vert_8wide_6tap_sym_neon(
+          src, src_stride, dst, dst_stride, w, h, y_filter, offset,
+          round_shift, sub_v, bd);
+    } else {
+      highbd_convolve_2d_sr_vert_8wide_6tap_neon(
+          src, src_stride, dst, dst_stride, w, h, y_filter, offset,
+          round_shift, sub_v, bd);
+    }
   } else {
-    highbd_convolve_2d_sr_vert_8wide_8tap_neon(
-        src, src_stride, dst, dst_stride, w, h, y_filter, offset, round_shift,
-        sub_v, bd);
+    if (y_sym) {
+      highbd_convolve_2d_sr_vert_8wide_8tap_sym_neon(
+          src, src_stride, dst, dst_stride, w, h, y_filter, offset,
+          round_shift, sub_v, bd);
+    } else {
+      highbd_convolve_2d_sr_vert_8wide_8tap_neon(
+          src, src_stride, dst, dst_stride, w, h, y_filter, offset,
+          round_shift, sub_v, bd);
+    }
   }
 }
 
@@ -3035,27 +3327,186 @@ static inline void highbd_convolve_2d_sr_vert_4wide_8tap_neon(
   } while (h > 0);
 }
 
+static inline void highbd_convolve_2d_sr_vert_4wide_4tap_sym_neon(
+    const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int h,
+    const int16x8_t y_filter, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v, int bd) {
+  const int16x4_t max_val = vdup_n_s16((1 << bd) - 1);
+  const int16x4_t f_lo = vget_low_s16(y_filter);
+  do {
+    int height = h;
+    const int16_t *s = src;
+    uint16_t *d = dst;
+    int16x4_t s0 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s1 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s2 = vld1_s16(s);
+    s += src_stride;
+    do {
+      int16x4_t s3 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s4 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s5 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s6 = vld1_s16(s);
+      s += src_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_4tap(s0, s1, s2, s3, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_4tap(s1, s2, s3, s4, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_4tap(s2, s3, s4, s5, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_4tap(s3, s4, s5, s6, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      s0 = s4;
+      s1 = s5;
+      s2 = s6;
+      height -= 4;
+    } while (height > 0);
+  } while (0);
+}
+
+static inline void highbd_convolve_2d_sr_vert_4wide_6tap_sym_neon(
+    const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int h,
+    const int16x8_t y_filter, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v, int bd) {
+  const int16x4_t max_val = vdup_n_s16((1 << bd) - 1);
+  const int16x4_t f_lo = vget_low_s16(y_filter);
+  do {
+    int height = h;
+    const int16_t *s = src;
+    uint16_t *d = dst;
+    int16x4_t s0 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s1 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s2 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s3 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s4 = vld1_s16(s);
+    s += src_stride;
+    do {
+      int16x4_t s5 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s6 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s7 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s8 = vld1_s16(s);
+      s += src_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_6tap(s0, s1, s2, s3, s4, s5, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_6tap(s1, s2, s3, s4, s5, s6, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_6tap(s2, s3, s4, s5, s6, s7, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_6tap(s3, s4, s5, s6, s7, s8, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      s0 = s4;
+      s1 = s5;
+      s2 = s6;
+      s3 = s7;
+      s4 = s8;
+      height -= 4;
+    } while (height > 0);
+  } while (0);
+}
+
+static inline void highbd_convolve_2d_sr_vert_4wide_8tap_sym_neon(
+    const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int h,
+    const int16x8_t y_filter, const int32x4_t offset,
+    const int32x4_t round_shift, const int32x4_t sub_v, int bd) {
+  const int16x4_t max_val = vdup_n_s16((1 << bd) - 1);
+  const int16x4_t f_lo = vget_low_s16(y_filter);
+  do {
+    int height = h;
+    const int16_t *s = src;
+    uint16_t *d = dst;
+    int16x4_t s0 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s1 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s2 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s3 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s4 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s5 = vld1_s16(s);
+    s += src_stride;
+    int16x4_t s6 = vld1_s16(s);
+    s += src_stride;
+    do {
+      int16x4_t s7 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s8 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s9 = vld1_s16(s);
+      s += src_stride;
+      int16x4_t s10 = vld1_s16(s);
+      s += src_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_8tap(s0, s1, s2, s3, s4, s5, s6, s7, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_8tap(s1, s2, s3, s4, s5, s6, s7, s8, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_8tap(s2, s3, s4, s5, s6, s7, s8, s9, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      vst1_u16(d, highbd_convolve8_4_2d_v_sym_8tap(s3, s4, s5, s6, s7, s8, s9, s10, f_lo, offset, round_shift, sub_v, max_val));
+      d += dst_stride;
+      s0 = s4;
+      s1 = s5;
+      s2 = s6;
+      s3 = s7;
+      s4 = s8;
+      s5 = s9;
+      s6 = s10;
+      height -= 4;
+    } while (height > 0);
+  } while (0);
+}
+
 static inline void highbd_convolve_2d_sr_vert_4wide_neon(
     const int16_t *src, int src_stride, uint16_t *dst, int dst_stride, int h,
     const int16x8_t y_filter, const int32x4_t offset,
     const int32x4_t round_shift, const int32x4_t sub_v, int bd,
-    int y_tap_class) {
+    int y_tap_class, int y_sym) {
   if (y_tap_class == 2) {
     highbd_convolve_2d_sr_vert_4wide_2tap_neon(
         src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
         sub_v, bd);
   } else if (y_tap_class == 4) {
-    highbd_convolve_2d_sr_vert_4wide_4tap_neon(
-        src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
-        sub_v, bd);
+    if (y_sym) {
+      highbd_convolve_2d_sr_vert_4wide_4tap_sym_neon(
+          src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
+          sub_v, bd);
+    } else {
+      highbd_convolve_2d_sr_vert_4wide_4tap_neon(
+          src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
+          sub_v, bd);
+    }
   } else if (y_tap_class == 6) {
-    highbd_convolve_2d_sr_vert_4wide_6tap_neon(
-        src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
-        sub_v, bd);
+    if (y_sym) {
+      highbd_convolve_2d_sr_vert_4wide_6tap_sym_neon(
+          src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
+          sub_v, bd);
+    } else {
+      highbd_convolve_2d_sr_vert_4wide_6tap_neon(
+          src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
+          sub_v, bd);
+    }
   } else {
-    highbd_convolve_2d_sr_vert_4wide_8tap_neon(
-        src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
-        sub_v, bd);
+    if (y_sym) {
+      highbd_convolve_2d_sr_vert_4wide_8tap_sym_neon(
+          src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
+          sub_v, bd);
+    } else {
+      highbd_convolve_2d_sr_vert_4wide_8tap_neon(
+          src, src_stride, dst, dst_stride, h, y_filter, offset, round_shift,
+          sub_v, bd);
+    }
   }
 }
 
@@ -3137,6 +3588,32 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
   const uint16_t *src_horiz =
       src + (y_first_row - fo_vert) * src_stride - fo_horiz;
 
+  const bool y_sym_phase =
+      y_tap_class == 4
+          ? (y_filter_ptr[2] == y_filter_ptr[5] &&
+             y_filter_ptr[3] == y_filter_ptr[4])
+          : y_tap_class == 6
+                ? (y_filter_ptr[1] == y_filter_ptr[6] &&
+                   y_filter_ptr[2] == y_filter_ptr[5] &&
+                   y_filter_ptr[3] == y_filter_ptr[4])
+                : y_tap_class == 8
+                      ? (y_filter_ptr[0] == y_filter_ptr[7] &&
+                         y_filter_ptr[1] == y_filter_ptr[6] &&
+                         y_filter_ptr[2] == y_filter_ptr[5] &&
+                         y_filter_ptr[3] == y_filter_ptr[4])
+                      : false;
+  // Paired intermediates are only added in 16-bit lanes when the full
+  // intermediate range provably fits: max_im <= 16383 (2 * max_im <= 32767).
+  bool y_sym = false;
+  if (y_sym_phase && conv_params->round_0 > 0 && conv_params->round_0 < 16) {
+    const long long max_sum =
+        (1LL << (bd + FILTER_BITS + 1)) - 1;
+    const long long max_im =
+        (max_sum + (1LL << (conv_params->round_0 - 1))) >>
+        conv_params->round_0;
+    y_sym = 2 * max_im <= 32767;
+  }
+
   const int16x4_t xf_lo = vget_low_s16(x_filter);
   const int16x4_t xf_hi = vget_high_s16(x_filter);
   if (w == 4) {
@@ -3160,7 +3637,8 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
     }
     highbd_convolve_2d_sr_vert_4wide_neon(im_block, im_stride, dst, dst_stride,
                                           h, y_filter, vert_offset_v,
-                                          round_shift, sub_v, bd, y_tap_class);
+                                          round_shift, sub_v, bd, y_tap_class,
+                                          y_sym);
   } else {
     // Process the largest multiple-of-8 prefix with the 8-wide kernels, then
     // handle a trailing 4-column group (w % 8 == 4) with the 4-wide ones.
@@ -3185,7 +3663,8 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
     }
     highbd_convolve_2d_sr_vert_8wide_neon(im_block, im_stride, dst, dst_stride,
                                           w8, h, y_filter, vert_offset_v,
-                                          round_shift, sub_v, bd, y_tap_class);
+                                          round_shift, sub_v, bd, y_tap_class,
+                                          y_sym);
     if (w8 != w) {
       if (x_tap_class == 2) {
         highbd_convolve_2d_sr_horiz_4wide_2tap_neon(
@@ -3207,7 +3686,7 @@ void av2_highbd_convolve_2d_sr_neon(const uint16_t *src, int src_stride,
       highbd_convolve_2d_sr_vert_4wide_neon(im_block + w8, im_stride, dst + w8,
                                             dst_stride, h, y_filter,
                                             vert_offset_v, round_shift, sub_v,
-                                            bd, y_tap_class);
+                                            bd, y_tap_class, y_sym);
     }
   }
 }

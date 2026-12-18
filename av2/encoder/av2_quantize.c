@@ -11,6 +11,8 @@
  */
 
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "config/avm_dsp_rtcd.h"
 
@@ -47,10 +49,70 @@ static int scan_order_is_full_inverse(const int16_t *scan, const int16_t *iscan,
   return 1;
 }
 
+typedef struct ScanFullInverseCache {
+  const int16_t *scan;
+  const int16_t *iscan;
+  intptr_t count;
+} ScanFullInverseCache;
+
+// Static scan tables are immutable full permutations. Match a pointer pair and
+// count against the initialized static scan tables once, then remember the hit
+// in a small per-thread direct-mapped cache. Dynamic scan arrays never enter
+// the cache and keep the full inverse check.
+static int scan_order_is_static_permutation(const int16_t *scan,
+                                            const int16_t *iscan,
+                                            intptr_t count) {
+  for (int tx_size = 0; tx_size < TX_SIZES_ALL; ++tx_size) {
+    if (av2_get_max_eob((TX_SIZE)tx_size) != count) continue;
+    for (int pt = 0; pt < PRIMARY_TX_TYPES; ++pt) {
+      const SCAN_ORDER *const order = &av2_scan_orders[tx_size][pt];
+      if (order->scan == scan && order->iscan == iscan) return 1;
+    }
+  }
+  for (int tx_size = 0; tx_size < TX_SIZES; ++tx_size) {
+    if (av2_get_max_eob((TX_SIZE)tx_size) != count) continue;
+    const SCAN_ORDER *const order = &av2_default_scan_orders[tx_size];
+    if (order->scan == scan && order->iscan == iscan) return 1;
+  }
+  return 0;
+}
+
+static int scan_order_is_full_inverse_cached(const int16_t *scan,
+                                             const int16_t *iscan,
+                                             intptr_t count) {
+  if (count <= 0 || count > 4096) return 0;
+  enum { SCAN_CACHE_SIZE = 128 };
+  static _Thread_local ScanFullInverseCache cache[SCAN_CACHE_SIZE];
+  uintptr_t h = ((uintptr_t)scan >> 4) ^ ((uintptr_t)iscan >> 5) ^
+                ((uintptr_t)count * (uintptr_t)0x9e3779b1u);
+  h ^= h >> 9;
+  ScanFullInverseCache *const entry = &cache[h & (SCAN_CACHE_SIZE - 1)];
+  if (entry->scan == scan && entry->iscan == iscan && entry->count == count) {
+    return 1;
+  }
+  if (scan_order_is_static_permutation(scan, iscan, count)) {
+    entry->scan = scan;
+    entry->iscan = iscan;
+    entry->count = count;
+    return 1;
+  }
+  return scan_order_is_full_inverse(scan, iscan, count);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define QUANT_NOINLINE __attribute__((noinline))
 #else
 #define QUANT_NOINLINE
+#endif
+
+#if QUANT_WEIGHTED_NEON
+// Load four quantizer matrix weights into 32-bit lanes (values are <= 255).
+static INLINE uint32x4_t quant_load_qm4(const qm_val_t *p) {
+  uint32_t packed;
+  memcpy(&packed, p, sizeof(packed));
+  const uint8x8_t bytes = vcreate_u8((uint64_t)packed);
+  return vmovl_u16(vget_low_u16(vmovl_u8(bytes)));
+}
 #endif
 
 static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
@@ -76,7 +138,7 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
   }
   if (qm_ptr || iqm_ptr) {
     if (qm_ptr != NULL && iqm_ptr != NULL &&
-        scan_order_is_full_inverse(scan, iscan, count)) {
+        scan_order_is_full_inverse_cached(scan, iscan, count)) {
       // The inverse scan is a full permutation, so visit coefficients in
       // storage order for sequential coefficient/matrix loads and derive the
       // end-of-block index from the maximum iscan of the nonzero outputs.

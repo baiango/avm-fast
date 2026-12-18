@@ -4091,15 +4091,21 @@ void av2_setup_motion_field(AV2_COMMON *cm) {
 
   if (order_hint_info->order_hint_bits_minus_1 < 0) return;
 
-  TPL_MV_REF *tpl_mvs_base = cm->tpl_mvs;
   const int mvs_rows =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int mvs_cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
-  int size = mvs_rows * mvs_cols;
-  for (int idx = 0; idx < size; ++idx) {
-    tpl_mvs_base[idx].mfmv0.as_int = INVALID_MV;
-    tpl_mvs_base[idx].ref_frame_offset = 0;
+  if (mvs_rows > 0 && mvs_cols > 0) {
+    TPL_MV_REF row_init;
+    memset(&row_init, 0, sizeof(row_init));
+    row_init.mfmv0.as_int = INVALID_MV;
+    row_init.ref_frame_offset = 0;
+    TPL_MV_REF *const row0 = cm->tpl_mvs_rows[0];
+    for (int c = 0; c < mvs_cols; ++c) row0[c] = row_init;
+    const size_t row_bytes = (size_t)mvs_cols * sizeof(TPL_MV_REF);
+    for (int r = 1; r < mvs_rows; ++r) {
+      memcpy(cm->tpl_mvs_rows[r], row0, row_bytes);
+    }
   }
 
   cm->has_both_sides_refs = (cm->ref_frames_info.num_future_refs > 0) &&

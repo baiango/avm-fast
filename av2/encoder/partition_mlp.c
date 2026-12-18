@@ -59,20 +59,40 @@ static int hog_bin(int dx, int dy) {
   return high ? 31 - (int)j : (int)j;
 }
 
+/* Computes the horizontal difference h[c] = s[c+1] - s[c-1] and the
+ * vertical sum v[c] = s[c-1] + 2*s[c] + s[c+1] for one row. */
+static inline void hog_row_terms(const uint16_t *row, int bw, int *h, int *v) {
+  int left = row[0];
+  int mid = row[1];
+  for (int c = 1; c < bw - 1; c++) {
+    const int right = row[c + 1];
+    h[c] = right - left;
+    v[c] = left + 2 * mid + right;
+    left = mid;
+    mid = right;
+  }
+}
+
 static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
                         float *hog) {
   float hog_total = 0.1f;
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = 0.0f;
+  if (bw <= 2 || bh <= 2) return;
+
+  int h0[256], h1[256], h2[256];
+  int v0[256], v1[256], v2[256];
+  int *hp = h0, *hc = h1, *hn = h2;
+  int *vp = v0, *vc = v1, *vn = v2;
+  const uint16_t *row = src;
+  hog_row_terms(row, bw, hp, vp);
+  hog_row_terms(row + stride, bw, hc, vc);
 
   for (int r = 1; r < bh - 1; r++) {
+    row += stride;
+    hog_row_terms(row + stride, bw, hn, vn);
     for (int c = 1; c < bw - 1; c++) {
-      const int idx = r * stride + c;
-      const int dx = (int)src[idx + 1 - stride] + 2 * (int)src[idx + 1] +
-                     (int)src[idx + 1 + stride] - (int)src[idx - 1 - stride] -
-                     2 * (int)src[idx - 1] - (int)src[idx - 1 + stride];
-      const int dy = (int)src[idx + stride - 1] + 2 * (int)src[idx + stride] +
-                     (int)src[idx + stride + 1] - (int)src[idx - stride - 1] -
-                     2 * (int)src[idx - stride] - (int)src[idx - stride + 1];
+      const int dx = hp[c] + 2 * hc[c] + hn[c];
+      const int dy = vn[c] - vp[c];
       if (dx == 0 && dy == 0) continue;
       const int mag = abs(dx) + abs(dy);
       hog_total += mag;
@@ -83,6 +103,14 @@ static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
         hog[hog_bin(dx, dy)] += mag;
       }
     }
+    int *th = hp;
+    hp = hc;
+    hc = hn;
+    hn = th;
+    int *tv = vp;
+    vp = vc;
+    vc = vn;
+    vn = tv;
   }
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] /= hog_total;
 }

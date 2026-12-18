@@ -6905,6 +6905,14 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
   mbmi->warp_precision_idx = 0;
   mbmi->warp_inter_intra = 0;
   mbmi->use_amvd = 0;
+  const int allow_morph_pred = av2_allow_intrabc_morph_pred(cm);
+  const int intrabc_ctx = get_intrabc_ctx(xd);
+  int morph_pred_price[2] = { 0, 0 };
+  if (allow_morph_pred) {
+    const int morph_pred_ctx = get_morph_pred_ctx(xd);
+    morph_pred_price[0] = x->mode_costs.morph_pred_cost[morph_pred_ctx][0];
+    morph_pred_price[1] = x->mode_costs.morph_pred_cost[morph_pred_ctx][1];
+  }
   const int ibc_loop_start =
       (frame_is_intra_only(cm) && cm->features.allow_global_intrabc) ? 0 : 1;
   const int ibc_loop_end = (cm->features.allow_local_intrabc) ? 2 : 1;
@@ -7159,6 +7167,12 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
 
       MV dv = best_bv.as_mv;
       dv_ref.as_mv = best_ref_bv.as_mv;
+      const int base_rate_mode =
+          x->mode_costs.intrabc_cost[intrabc_ctx][1] +
+          skip_interintra_cost +
+          x->mode_costs.intrabc_mode_cost[mbmi->intrabc_mode] +
+          av2_get_intrabc_drl_idx_cost(cm->features.max_bvp_drl_bits + 1,
+                                       mbmi->intrabc_drl_idx);
 
       is_this_mv_precision_compliant(dv, mbmi->pb_mv_precision);
       memset(&mbmi->palette_mode_info, 0, sizeof(mbmi->palette_mode_info));
@@ -7270,14 +7284,8 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
           rate_mv += x->mode_costs.intrabc_bv_precision_cost[0][index];
         }
 
-        const int intrabc_ctx = get_intrabc_ctx(xd);
-        int rate_mode = x->mode_costs.intrabc_cost[intrabc_ctx][1];
-        rate_mode += skip_interintra_cost;
-        rate_mode += x->mode_costs.intrabc_mode_cost[mbmi->intrabc_mode];
-        rate_mode += av2_get_intrabc_drl_idx_cost(
-            cm->features.max_bvp_drl_bits + 1, mbmi->intrabc_drl_idx);
+        const int rate_mode = base_rate_mode;
 
-        int allow_morph_pred = av2_allow_intrabc_morph_pred(cm);
         int num_modes_to_search = 1 + allow_morph_pred;
 
         if (num_modes_to_search > 1 &&
@@ -7288,11 +7296,8 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
         for (int morph_idx = 0; morph_idx < num_modes_to_search; ++morph_idx) {
           if (morph_idx && !allow_morph_pred) continue;
           mbmi->morph_pred = morph_idx;
-          const int morph_pred_ctx = get_morph_pred_ctx(xd);
           const int morph_pred_cost =
-              !allow_morph_pred
-                  ? 0
-                  : x->mode_costs.morph_pred_cost[morph_pred_ctx][morph_idx];
+              !allow_morph_pred ? 0 : morph_pred_price[morph_idx];
           if (morph_idx == 0) {
             // Build intra bc predictor for yuv planes as baseline.
             av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,

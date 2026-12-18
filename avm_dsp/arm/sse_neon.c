@@ -11,6 +11,14 @@
 #include <arm_neon.h>
 #include <stdint.h>
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#endif
+
 #include "config/avm_dsp_rtcd.h"
 
 static INLINE uint64x2_t sse_widen_add_u32(uint64x2_t acc, uint32x4_t v) {
@@ -319,6 +327,118 @@ static int64_t highbd_sse_neon_impl(const uint16_t *a, int a_stride,
   return (int64_t)(vget_lane_u64(sum, 0) + scalar_sse);
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+static int highbd_sse_dotprod_cached(void) {
+  static int cached = -1;
+  int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (v >= 0) return v;
+#if defined(__APPLE__)
+  int feat = 0;
+  size_t len = sizeof(feat);
+  v = (sysctlbyname("hw.optional.arm.FEAT_DotProd", &feat, &len, NULL, 0) ==
+           0 &&
+       feat != 0);
+#elif defined(__linux__)
+  v = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#else
+  v = 0;
+#endif
+  __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+  return v;
+}
+
+int avm_highbd_sse_neon_have_dotprod(void) {
+  return highbd_sse_dotprod_cached();
+}
+
+static INLINE uint8x16_t highbd_sse_diff16_u8(const uint16_t *pa,
+                                              const uint16_t *pb) {
+  const uint16x8_t d0 = vabdq_u16(vld1q_u16(pa), vld1q_u16(pb));
+  const uint16x8_t d1 = vabdq_u16(vld1q_u16(pa + 8), vld1q_u16(pb + 8));
+  return vcombine_u8(vmovn_u16(d0), vmovn_u16(d1));
+}
+
+/* Leaf kernels for certified eight-bit planes: every absolute difference fits
+ * in a byte, so narrow losslessly and accumulate 16 products per UDOT.  Each
+ * epoch is bounded to at most 16384 pixels (<= 4096 products per 32-bit lane,
+ * far below 2^31).  Width classes are separate noinline functions so the
+ * hot loops avoid callee-saved register spills. */
+#define AVM_NOINLINE __attribute__((noinline))
+#define SSE8_ARGS                                                              \
+  const uint16_t *a, int a_stride, const uint16_t *b, int b_stride, int width, \
+      int height
+
+static AVM_NOINLINE int64_t highbd_sse_bits8_wmult16(SSE8_ARGS) {
+  uint64x2_t acc64 = vdupq_n_u64(0);
+  int max_rows = 16384 / width;
+  if (max_rows < 1) max_rows = 1;
+  int y = 0;
+  while (y < height) {
+    int rows = height - y;
+    if (rows > max_rows) rows = max_rows;
+    uint32x4_t acc0 = vdupq_n_u32(0), acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const uint16_t *pa = a + (size_t)y * a_stride;
+    const uint16_t *pb = b + (size_t)y * b_stride;
+    for (int ri = 0; ri < rows; ++ri) {
+      int x = 0;
+      for (; x + 64 <= width; x += 64) {
+        const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
+        const uint8x16_t d1 = highbd_sse_diff16_u8(pa + x + 16, pb + x + 16);
+        const uint8x16_t d2 = highbd_sse_diff16_u8(pa + x + 32, pb + x + 32);
+        const uint8x16_t d3 = highbd_sse_diff16_u8(pa + x + 48, pb + x + 48);
+        acc0 = vdotq_u32(acc0, d0, d0);
+        acc1 = vdotq_u32(acc1, d1, d1);
+        acc2 = vdotq_u32(acc2, d2, d2);
+        acc3 = vdotq_u32(acc3, d3, d3);
+      }
+      for (; x + 32 <= width; x += 32) {
+        const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
+        const uint8x16_t d1 = highbd_sse_diff16_u8(pa + x + 16, pb + x + 16);
+        acc0 = vdotq_u32(acc0, d0, d0);
+        acc1 = vdotq_u32(acc1, d1, d1);
+      }
+      if (x < width) {
+        const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
+        acc0 = vdotq_u32(acc0, d0, d0);
+      }
+      pa += a_stride;
+      pb += b_stride;
+    }
+    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc0));
+    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc1));
+    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc2));
+    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc3));
+    y += rows;
+  }
+#if defined(__aarch64__)
+  return (int64_t)vaddvq_u64(acc64);
+#else
+  return (int64_t)(vgetq_lane_u64(acc64, 0) + vgetq_lane_u64(acc64, 1));
+#endif
+}
+
+static AVM_NOINLINE int64_t highbd_sse_bits8_scalar(SSE8_ARGS) {
+  uint64_t scalar = 0;
+  for (int y = 0; y < height; ++y) {
+    const uint16_t *pa = a + (size_t)y * a_stride;
+    const uint16_t *pb = b + (size_t)y * b_stride;
+    for (int x = 0; x < width; ++x) {
+      const int diff = (int)pa[x] - (int)pb[x];
+      scalar += (uint64_t)(diff * diff);
+    }
+  }
+  return (int64_t)scalar;
+}
+
+int64_t avm_highbd_sse_neon_bits8_dotprod(const uint16_t *a, int a_stride,
+                                          const uint16_t *b, int b_stride,
+                                          int width, int height) {
+  if (width >= 32 && (width & 15) == 0)
+    return highbd_sse_bits8_wmult16(a, a_stride, b, b_stride, width, height);
+  return highbd_sse_bits8_scalar(a, a_stride, b, b_stride, width, height);
+}
+#endif
+
 int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
                             int b_stride, int width, int height) {
   return highbd_sse_neon_impl(a, a_stride, b, b_stride, width, height, 4095);
@@ -332,7 +452,15 @@ int64_t avm_highbd_sse_neon_bd(const uint16_t *a, int a_stride,
                                int height, int bd) {
   int max_diff;
   switch (bd) {
-    case 8: max_diff = 255; break;
+    case 8:
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+      if (width >= 32 && (width & 15) == 0 && highbd_sse_dotprod_cached()) {
+        return avm_highbd_sse_neon_bits8_dotprod(a, a_stride, b, b_stride,
+                                                 width, height);
+      }
+#endif
+      max_diff = 255;
+      break;
     case 10: max_diff = 1023; break;
     case 12: max_diff = 4095; break;
     default:
@@ -341,4 +469,16 @@ int64_t avm_highbd_sse_neon_bd(const uint16_t *a, int a_stride,
   }
   return highbd_sse_neon_impl(a, a_stride, b, b_stride, width, height,
                               max_diff);
+}
+
+int64_t avm_highbd_sse_neon_bits8(const uint16_t *a, int a_stride,
+                                  const uint16_t *b, int b_stride, int width,
+                                  int height) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  if (width >= 32 && (width & 15) == 0 && highbd_sse_dotprod_cached()) {
+    return avm_highbd_sse_neon_bits8_dotprod(a, a_stride, b, b_stride, width,
+                                             height);
+  }
+#endif
+  return highbd_sse_neon_impl(a, a_stride, b, b_stride, width, height, 255);
 }

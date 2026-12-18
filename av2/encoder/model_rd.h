@@ -28,6 +28,12 @@
 int64_t avm_highbd_sse_neon_bd(const uint16_t *a, int a_stride,
                                const uint16_t *b, int b_stride, int width,
                                int height, int bd);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+int avm_highbd_sse_neon_have_dotprod(void);
+int64_t avm_highbd_sse_neon_bits8_dotprod(const uint16_t *a, int a_stride,
+                                          const uint16_t *b, int b_stride,
+                                          int width, int height);
+#endif
 #endif
 
 static AVM_INLINE int64_t highbd_sse_est(const MACROBLOCKD *xd,
@@ -35,6 +41,20 @@ static AVM_INLINE int64_t highbd_sse_est(const MACROBLOCKD *xd,
                                          const uint16_t *b, int b_stride,
                                          int width, int height) {
 #if HAVE_NEON
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+  if (xd->bd == 8) {
+    static int dotprod8 = -1;
+    int avail = __atomic_load_n(&dotprod8, __ATOMIC_RELAXED);
+    if (avail < 0) {
+      avail = avm_highbd_sse_neon_have_dotprod();
+      __atomic_store_n(&dotprod8, avail, __ATOMIC_RELAXED);
+    }
+    if (avail && width >= 32 && (width & 15) == 0) {
+      return avm_highbd_sse_neon_bits8_dotprod(a, a_stride, b, b_stride, width,
+                                               height);
+    }
+  }
+#endif
   if (xd->bd >= 8 && xd->bd <= 12) {
     return avm_highbd_sse_neon_bd(a, a_stride, b, b_stride, width, height,
                                   xd->bd);

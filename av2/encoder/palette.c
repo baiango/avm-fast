@@ -284,8 +284,32 @@ static AVM_INLINE void palette_rd_y(
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *blk_skip,
     TX_TYPE *tx_type_map, int *beat_best_palette_rd,
     const PaletteLevelData *level_data, PaletteRdCache *cache) {
-  optimize_palette_colors(color_cache, n_cache, n, 1, centroids,
-                          cpi->common.seq_params.bit_depth);
+  int bypass_cache_snap = 0;
+  if (n == 2 && level_data->levels != NULL && level_data->weights != NULL) {
+    const int bit_depth = cpi->common.seq_params.bit_depth;
+    const int lo = AVMMIN(centroids[0], centroids[1]);
+    const int hi = AVMMAX(centroids[0], centroids[1]);
+    if (hi - lo >= (1 << (bit_depth - 1))) {
+      int64_t count_lo = 0;
+      int64_t count_hi = 0;
+      const int mid_sum = lo + hi;
+      for (int li = 0; li < level_data->num_levels; ++li) {
+        const int64_t weight = level_data->weights[li];
+        if (2 * level_data->levels[li] <= mid_sum) {
+          count_lo += weight;
+        } else {
+          count_hi += weight;
+        }
+      }
+      const int64_t least = AVMMIN(count_lo, count_hi);
+      const int64_t total = count_lo + count_hi;
+      if (total > 0 && least * 20 < total) bypass_cache_snap = 1;
+    }
+  }
+  if (!bypass_cache_snap) {
+    optimize_palette_colors(color_cache, n_cache, n, 1, centroids,
+                            cpi->common.seq_params.bit_depth);
+  }
   const int num_unique_colors = av2_remove_duplicates(centroids, n);
   if (num_unique_colors < PALETTE_MIN_SIZE) {
     // Too few unique colors to create a palette. And DC_PRED will work

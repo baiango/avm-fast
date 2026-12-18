@@ -493,14 +493,12 @@ static double baseline_err_per_mb(const FRAME_INFO *frame_info) {
   }
 }
 
-static double calc_frame_boost(const RATE_CONTROL *rc,
-                               const FRAME_INFO *frame_info,
+static double calc_frame_boost(const FRAME_INFO *frame_info,
                                const FIRSTPASS_STATS *this_frame,
-                               double this_frame_mv_in_out, double max_boost) {
+                               double this_frame_mv_in_out, double max_boost,
+                               double boost_q_correction,
+                               double err_per_mb_floor) {
   double frame_boost;
-  const double lq = av2_convert_qindex_to_q(rc->avg_frame_qindex[INTER_FRAME],
-                                            frame_info->bit_depth);
-  const double boost_q_correction = AVMMIN((0.5 + (lq * 0.030)), 1.5);
   const double active_area = calculate_active_area(frame_info, this_frame);
   int num_mbs = frame_info->num_mbs;
 
@@ -508,7 +506,7 @@ static double calc_frame_boost(const RATE_CONTROL *rc,
   num_mbs = (int)AVMMAX(1, num_mbs * active_area);
 
   // Underlying boost factor is based on inter error ratio.
-  frame_boost = AVMMAX(baseline_err_per_mb(frame_info) * num_mbs,
+  frame_boost = AVMMAX(err_per_mb_floor * num_mbs,
                        this_frame->intra_error * active_area) /
                 DOUBLE_DIVIDE_CHECK(this_frame->coded_error);
   frame_boost = frame_boost * BOOST_FACTOR * boost_q_correction;
@@ -597,6 +595,12 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
   int flash_detected = 0;
   if (num_fpstats_used) *num_fpstats_used = 0;
 
+  // These RC quantities stay fixed across both directional walks.
+  const double lq = av2_convert_qindex_to_q(rc->avg_frame_qindex[INTER_FRAME],
+                                            frame_info->bit_depth);
+  const double boost_q_correction = AVMMIN((0.5 + (lq * 0.030)), 1.5);
+  const double err_per_mb_floor = baseline_err_per_mb(frame_info);
+
   // Search forward from the proposed arf/next gf position.
   int have_cached_flash = 0;
   int cached_flash = 0;
@@ -628,8 +632,9 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
 
     boost_score +=
         gf_stats.decay_accumulator *
-        calc_frame_boost(rc, frame_info, this_frame,
-                         gf_stats.this_frame_mv_in_out, GF_MAX_BOOST);
+        calc_frame_boost(frame_info, this_frame,
+                         gf_stats.this_frame_mv_in_out, GF_MAX_BOOST,
+                         boost_q_correction, err_per_mb_floor);
     if (num_fpstats_used) (*num_fpstats_used)++;
   }
 
@@ -672,8 +677,9 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
 
     boost_score +=
         gf_stats.decay_accumulator *
-        calc_frame_boost(rc, frame_info, this_frame,
-                         gf_stats.this_frame_mv_in_out, GF_MAX_BOOST);
+        calc_frame_boost(frame_info, this_frame,
+                         gf_stats.this_frame_mv_in_out, GF_MAX_BOOST,
+                         boost_q_correction, err_per_mb_floor);
     if (num_fpstats_used) (*num_fpstats_used)++;
   }
   arf_boost += (int)boost_score;

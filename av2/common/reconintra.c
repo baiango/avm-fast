@@ -1603,28 +1603,6 @@ static void ws42_filter_intra_edge_model(uint16_t *p, int sz, int strength,
   }
 }
 
-// Count output pixels whose projection lands in the replicated corner of
-// the left/top reference boundary for a zone-2 IDIF direction.
-static int ws42_projected_corner_support(int bw, int bh, int angle) {
-  const int dx = av2_get_dx(angle);
-  const int dy = av2_get_dy(angle);
-  int count = 0;
-  for (int r = 0; r < bh; ++r) {
-    const int v = (r + 1) * dx;
-    const int c = (v - 1) >> 6;
-    if (c >= 0 && c < bw) ++count;
-  }
-  for (int c = 0; c < bw; ++c) {
-    const int w = (c + 1) * dy;
-    const int r = (w - 1) >> 6;
-    if (r >= 0 && r < bh) {
-      const int bx = ((c << 6) - (r + 1) * dx) >> 6;
-      if (bx < -1) ++count;
-    }
-  }
-  return count;
-}
-
 static void filter_intra_edge_corner_high(uint16_t *p_above, uint16_t *p_left) {
   const int kernel[3] = { 5, 6, 5 };
 
@@ -2322,13 +2300,7 @@ static void build_intra_predictors_high_default_impl(
             ws42_corner_range_norm(above_row_1st, left_col_1st,
                                    need_above_left, xd->bd) <=
                 WS42_WEAK_CORNER_RANGE;
-        const int bypass_corner =
-            is_model && need_above && need_left && p_angle > 90 &&
-            p_angle < 180 &&
-            ws42_projected_corner_support(txwpx, txhpx, p_angle) * 50 <
-                txwpx * txhpx;
-        if (need_above && need_left && (txwpx + txhpx >= 24) &&
-            !bypass_corner) {
+        if (need_above && need_left && (txwpx + txhpx >= 24)) {
           filter_intra_edge_corner_high(above_row_1st, left_col_1st);
         }
         if (need_above && n_top_px > 0) {

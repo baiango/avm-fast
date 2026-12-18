@@ -313,6 +313,7 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
   int rate;
   int64_t dist;
   int64_t rd, best_rd = INT64_MAX;
+  int best_wedge_cost = 0;
   const int8_t wedge_types = get_wedge_types_lookup(bsize);
   const int bd_round = (xd->bd - 8) * 2;
 
@@ -332,6 +333,9 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
   const int k = get_wedge_boundary_type(bsize);
   const int both_signs = sign_start != sign_end;
   for (int8_t wedge_index = 0; wedge_index < wedge_types; ++wedge_index) {
+    const int wedge_cost = get_wedge_cost(wedge_index, x);
+    // The distortion is nonnegative, so this index cannot strictly beat best_rd.
+    if (RDCOST(x->rdmult, wedge_cost, 0) >= best_rd) continue;
     uint64_t pair_sse[2] = { 0, 0 };
     if (both_signs) {
       const uint8_t *mask =
@@ -375,7 +379,7 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
           sse_cache_next = (sse_cache_next + 1) & 3;
       }
 
-      rate += get_wedge_cost(wedge_index, x);
+      rate += wedge_cost;
       rd = RDCOST(x->rdmult, rate, dist);
 
       if (rd < best_rd) {
@@ -383,12 +387,13 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
         *best_wedge_sign = wedge_sign;
         *best_boundary_index = k;
         best_rd = rd;
+        best_wedge_cost = wedge_cost;
         *best_sse = sse;
       }
     }
   }
 
-  return best_rd - RDCOST(x->rdmult, get_wedge_cost(*best_wedge_index, x), 0);
+  return best_rd - RDCOST(x->rdmult, best_wedge_cost, 0);
 }
 
 static int64_t pick_interinter_wedge(

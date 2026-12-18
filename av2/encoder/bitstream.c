@@ -5752,15 +5752,24 @@ uint32_t av2_write_obu_header(OBU_TYPE obu_type, int obu_temporal,
 int av2_write_uleb_obu_size(size_t obu_header_size, size_t obu_payload_size,
                             uint8_t *dest) {
   const size_t offset = obu_header_size;
-  size_t coded_obu_size = 0;
   const uint32_t obu_size = (uint32_t)obu_payload_size;
   assert(obu_size == obu_payload_size);
-
-  if (avm_uleb_encode(obu_size, sizeof(obu_size), dest + offset,
-                      &coded_obu_size) != 0) {
+  if (dest == NULL) return AVM_CODEC_ERROR;
+  uint8_t *const coded = dest + offset;
+  if (obu_size < 0x80) {
+    coded[0] = (uint8_t)obu_size;
+    return AVM_CODEC_OK;
+  }
+  if (obu_size < 0x4000) {
+    coded[0] = (uint8_t)((obu_size & 0x7f) | 0x80);
+    coded[1] = (uint8_t)(obu_size >> 7);
+    return AVM_CODEC_OK;
+  }
+  size_t coded_obu_size = 0;
+  if (avm_uleb_encode(obu_size, sizeof(obu_size), coded, &coded_obu_size) !=
+      0) {
     return AVM_CODEC_ERROR;
   }
-
   return AVM_CODEC_OK;
 }
 

@@ -104,7 +104,6 @@ typedef struct tcq_param_t {
   const qm_val_t *iqmatrix;
   const uint16_t *block_eob_rate;
   const LV_MAP_COEFF_COST *txb_costs;
-  int leaf;
 } tcq_param_t;
 
 // Extract mid/base magnitude context.

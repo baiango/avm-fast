@@ -136,6 +136,41 @@ static AVM_INLINE void model_rd_from_sse(const AV2_COMP *const cpi,
   *dist <<= 4;
 }
 
+// Cache the rounded quantizer step and its squared double form for the
+// current plane.  The dequant table pointer and bit depth identify the
+// binding; the original division and zero branch are kept unchanged.
+#define MODEL_RD_QSTEP_CACHE_SLOTS 4
+typedef struct ModelRdQstepCache {
+  const int32_t *dequant;
+  int bd;
+  int qstep;
+  double qstepsqr;
+} ModelRdQstepCache;
+
+static AVM_INLINE int model_rd_qstep(const MACROBLOCKD *xd,
+                                     const struct macroblock_plane *p,
+                                     double *qstepsqr) {
+  static _Thread_local ModelRdQstepCache cache[MODEL_RD_QSTEP_CACHE_SLOTS];
+  const int32_t *const dequant = p->dequant_QTX;
+  const uint32_t hash =
+      (uint32_t)((uintptr_t)dequant >> 5) * 2654435761u;
+  ModelRdQstepCache *const entry =
+      &cache[(hash >> 30) & (MODEL_RD_QSTEP_CACHE_SLOTS - 1)];
+  if (entry->dequant == dequant && entry->bd == xd->bd) {
+    *qstepsqr = entry->qstepsqr;
+    return entry->qstep;
+  }
+  const int dequant_shift = xd->bd - 5;
+  const int qstep = AVMMAX(
+      ROUND_POWER_OF_TWO(dequant[1], QUANT_TABLE_BITS) >> dequant_shift, 1);
+  entry->dequant = dequant;
+  entry->bd = xd->bd;
+  entry->qstep = qstep;
+  entry->qstepsqr = (double)qstep * qstep;
+  *qstepsqr = entry->qstepsqr;
+  return qstep;
+}
+
 // Fast log2 for positive normal doubles: split the exponent and a 256-entry
 // mantissa table, then finish the remainder with a Taylor series in 1/m0.
 // Accuracy is ~1e-12, which is far below the model's integer rounding step.
@@ -298,7 +333,8 @@ typedef struct ModelRdLog2Table {
 } ModelRdLog2Table;
 
 static AVM_INLINE double model_rd_log2_norm(int qstep, int num_samples,
-                                            int64_t sse, double sse_norm) {
+                                            int64_t sse, double sse_norm,
+                                            double qstepsqr) {
   if (sse <= MODEL_RD_LOG2_TABLE_MAX_SSE && num_samples > 0) {
     static _Thread_local ModelRdLog2Table
         tables[MODEL_RD_LOG2_TABLE_SLOTS];
@@ -307,7 +343,6 @@ static AVM_INLINE double model_rd_log2_norm(int qstep, int num_samples,
         &tables[(qstep * 131 + log2_samples * 17) &
                 (MODEL_RD_LOG2_TABLE_SLOTS - 1)];
     if (table->qstep != qstep || table->num_samples != num_samples) {
-      const double qstepsqr = (double)qstep * qstep;
       table->qstep = qstep;
       table->num_samples = num_samples;
       table->log2_val[0] = 0.0;
@@ -318,7 +353,6 @@ static AVM_INLINE double model_rd_log2_norm(int qstep, int num_samples,
     }
     return table->log2_val[(int)sse];
   }
-  const double qstepsqr = (double)qstep * qstep;
   return model_rd_fast_log2(sse_norm / qstepsqr);
 }
 
@@ -333,19 +367,17 @@ static AVM_INLINE void model_rd_with_curvfit(const AV2_COMP *const cpi,
   (void)plane_bsize;
   const MACROBLOCKD *const xd = &x->e_mbd;
   const struct macroblock_plane *const p = &x->plane[plane];
-  const int dequant_shift = xd->bd - 5;
-  const int qstep = AVMMAX(
-      ROUND_POWER_OF_TWO(p->dequant_QTX[1], QUANT_TABLE_BITS) >> dequant_shift,
-      1);
-
   if (sse == 0) {
     if (rate) *rate = 0;
     if (dist) *dist = 0;
     return;
   }
+  double qstepsqr;
+  const int qstep = model_rd_qstep(xd, p, &qstepsqr);
   avm_clear_system_state();
   const double sse_norm = (double)sse / num_samples;
-  const double xqr = model_rd_log2_norm(qstep, num_samples, sse, sse_norm);
+  const double xqr =
+      model_rd_log2_norm(qstep, num_samples, sse, sse_norm, qstepsqr);
   double rate_dist_f[2];
   av2_model_rd_curvfit(plane_bsize, sse_norm, xqr, rate_dist_f);
 

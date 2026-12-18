@@ -273,9 +273,26 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
       const int grid_idx = get_mi_grid_idx(mi_params, mi_row, mi_col);
       TX_TYPE *const tx_type_map = mi_params->tx_type_map + grid_idx;
       const int mi_stride = mi_params->mi_stride;
-      for (int blk_row = 0; blk_row < bh; ++blk_row) {
-        av2_copy_array(tx_type_map + blk_row * mi_stride,
-                       xd->tx_type_map + blk_row * xd->tx_type_map_stride, bw);
+      const TX_TYPE *const src_map = xd->tx_type_map;
+      const int src_stride = xd->tx_type_map_stride;
+      if (bw == 1) {
+        for (int blk_row = 0; blk_row < bh; ++blk_row)
+          tx_type_map[blk_row * mi_stride] = src_map[blk_row * src_stride];
+      } else if (bw == 2) {
+        for (int blk_row = 0; blk_row < bh; ++blk_row) {
+          memcpy(tx_type_map + blk_row * mi_stride,
+                 src_map + blk_row * src_stride, 2 * sizeof(TX_TYPE));
+        }
+      } else if (bw == 4) {
+        for (int blk_row = 0; blk_row < bh; ++blk_row) {
+          memcpy(tx_type_map + blk_row * mi_stride,
+                 src_map + blk_row * src_stride, 4 * sizeof(TX_TYPE));
+        }
+      } else {
+        for (int blk_row = 0; blk_row < bh; ++blk_row) {
+          av2_copy_array(tx_type_map + blk_row * mi_stride,
+                         src_map + blk_row * src_stride, bw);
+        }
       }
       xd->tx_type_map = tx_type_map;
       xd->tx_type_map_stride = mi_stride;

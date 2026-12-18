@@ -471,6 +471,7 @@ typedef struct {
   DeblockTrialEntry entries[DEBLOCK_TRIAL_CACHE_SIZE];
   int reject_count;
   uint16_t reject_slots[DEBLOCK_HASH_SLOTS];
+  uint16_t reject_next[DEBLOCK_REJECT_CACHE_SIZE];
   DeblockRejectEntry rejects[DEBLOCK_REJECT_CACHE_SIZE];
 } DeblockTrialCache;
 
@@ -532,17 +533,9 @@ static void record_deblock_reject(DeblockTrialCache *cache,
                                   int64_t lower_bound) {
   if (cache == NULL) return;
   const unsigned int slot = deblock_key_slot(key);
-  const uint16_t ref = cache->reject_slots[slot];
-  if (ref != 0) {
+  for (uint16_t ref = cache->reject_slots[slot]; ref != 0;
+       ref = cache->reject_next[ref - 1]) {
     DeblockRejectEntry *const e = &cache->rejects[ref - 1];
-    if (e->key.packed == key->packed &&
-        memcmp(&e->key, key, sizeof(*key)) == 0) {
-      if (lower_bound > e->lower_bound) e->lower_bound = lower_bound;
-      return;
-    }
-  }
-  for (int i = 0; i < cache->reject_count; ++i) {
-    DeblockRejectEntry *const e = &cache->rejects[i];
     if (e->key.packed == key->packed &&
         memcmp(&e->key, key, sizeof(*key)) == 0) {
       if (lower_bound > e->lower_bound) e->lower_bound = lower_bound;
@@ -553,9 +546,8 @@ static void record_deblock_reject(DeblockTrialCache *cache,
     const int idx = cache->reject_count++;
     cache->rejects[idx].key = *key;
     cache->rejects[idx].lower_bound = lower_bound;
-    if (cache->reject_slots[slot] == 0) {
-      cache->reject_slots[slot] = (uint16_t)(idx + 1);
-    }
+    cache->reject_next[idx] = cache->reject_slots[slot];
+    cache->reject_slots[slot] = (uint16_t)(idx + 1);
   }
 }
 
@@ -564,16 +556,9 @@ static int lookup_deblock_reject(const DeblockTrialCache *cache,
                                  int64_t abort_bound) {
   if (cache == NULL || abort_bound < 0) return 0;
   const unsigned int slot = deblock_key_slot(key);
-  const uint16_t ref = cache->reject_slots[slot];
-  if (ref != 0) {
+  for (uint16_t ref = cache->reject_slots[slot]; ref != 0;
+       ref = cache->reject_next[ref - 1]) {
     const DeblockRejectEntry *const e = &cache->rejects[ref - 1];
-    if (e->key.packed == key->packed &&
-        memcmp(&e->key, key, sizeof(*key)) == 0) {
-      return abort_bound <= e->lower_bound;
-    }
-  }
-  for (int i = 0; i < cache->reject_count; ++i) {
-    const DeblockRejectEntry *const e = &cache->rejects[i];
     if (e->key.packed == key->packed &&
         memcmp(&e->key, key, sizeof(*key)) == 0) {
       return abort_bound <= e->lower_bound;

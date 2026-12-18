@@ -1203,12 +1203,12 @@ void avm_highbd_lpf_vertical_generic_neon(
   if (use_vec_neg) {
     v_neg_mul_lo = vld1q_s32(k_hbd_neg_mul[width_neg]);
     v_neg_mul_hi = vld1q_s32(k_hbd_neg_mul[width_neg] + 4);
-    v_neg_mask = vld1q_u16(k_hbd_neg_mask[width_neg]);
+    if (width_neg < 8) v_neg_mask = vld1q_u16(k_hbd_neg_mask[width_neg]);
   }
   if (use_vec_pos) {
     v_pos_mul_lo = vld1q_s32(k_hbd_pos_mul[width_pos]);
     v_pos_mul_hi = vld1q_s32(k_hbd_pos_mul[width_pos] + 4);
-    v_pos_mask = vld1q_u16(k_hbd_pos_mask[width_pos]);
+    if (width_pos < 8) v_pos_mask = vld1q_u16(k_hbd_pos_mask[width_pos]);
   }
 
   for (int r = 0; r < 4; r++) {
@@ -1230,7 +1230,11 @@ void avm_highbd_lpf_vertical_generic_neon(
         const uint16x8_t res = vcombine_u16(
             hbd_lpf_clip_u16(vaddq_s32(p_lo, adj_lo), v_max),
             hbd_lpf_clip_u16(vaddq_s32(p_hi, adj_hi), v_max));
-        vst1q_u16(base - 8, vbslq_u16(v_neg_mask, res, px));
+        if (width_neg == 8) {
+          vst1q_u16(base - 8, res);
+        } else {
+          vst1q_u16(base - 8, vbslq_u16(v_neg_mask, res, px));
+        }
       } else {
         for (int i = 0; i < width_neg; i++) {
           uint16_t *p = base + (-(i + 1));
@@ -1256,7 +1260,11 @@ void avm_highbd_lpf_vertical_generic_neon(
         const uint16x8_t res = vcombine_u16(
             hbd_lpf_clip_u16(vsubq_s32(p_lo, adj_lo), v_max),
             hbd_lpf_clip_u16(vsubq_s32(p_hi, adj_hi), v_max));
-        vst1q_u16(base, vbslq_u16(v_pos_mask, res, px));
+        if (width_pos == 8) {
+          vst1q_u16(base, res);
+        } else {
+          vst1q_u16(base, vbslq_u16(v_pos_mask, res, px));
+        }
       } else {
         for (int i = 0; i < width_pos; i++) {
           uint16_t *p = base + i;

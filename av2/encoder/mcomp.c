@@ -19,6 +19,7 @@
 
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"
+#include "avm_ports/bitops.h"
 #include "avm_ports/mem.h"
 
 #include "av2/common/av2_common_int.h"
@@ -610,8 +611,10 @@ static INLINE int get_vq_col_mvd_cost(const MvCostView *cost_view,
       length = (int)(split & 0xff) - (remainder < (int)(split >> 8));
     } else {
       const int remainder_max_value = max_coded_value - max_trunc_unary_value;
-      length =
-          avm_count_primitive_quniform(remainder_max_value + 1, remainder);
+      const int qn = remainder_max_value + 1;
+      const int l = get_msb(qn) + 1;
+      const int m = (1 << l) - qn;
+      length = l - (remainder < m);
     }
     cost += av2_cost_literal(length);
   }

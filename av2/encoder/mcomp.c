@@ -4009,10 +4009,134 @@ static INLINE void estimated_pref_error_halfpel_ud(
   store_subpel_bilinear_variance(bd, sse_u_long, sum_u, area, sse_u, var_u);
 }
 
+// Computes the two-axis bilinear variance in one streaming pass. Two rows of
+// horizontally rounded samples are carried between vertical steps, so the
+// block-sized temporary arrays of the generic sub-pixel variance path are not
+// needed. The rounding and variance normalisation match
+// avm_highbd_{8,10,12}_sub_pixel_variance*_c exactly.
+static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
+    const uint16_t *src, int src_stride, const uint16_t *ref, int ref_stride,
+    int xoff, int yoff, int w, int h, int bd, unsigned int *sse) {
+  const int fx0 = 128 - 16 * xoff;
+  const int fx1 = 16 * xoff;
+  const int fy0 = 128 - 16 * yoff;
+  const int fy1 = 16 * yoff;
+  uint16_t rows[2][MAX_SB_SIZE];
+  int64_t sum = 0;
+  uint64_t sse_long = 0;
+  int var;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  SubpelMomentAcc acc;
+  subpel_moment_acc_init(&acc);
+  int64_t tail_sum = 0;
+  uint64_t tail_sse = 0;
+  for (int i = 0; i <= h; ++i) {
+    const uint16_t *r = ref + i * ref_stride;
+    uint16_t *dst = rows[i & 1];
+    int j = 0;
+    for (; j + 8 <= w; j += 8) {
+      const uint16x8_t p0 = vld1q_u16(r + j);
+      const uint16x8_t p1 = vld1q_u16(r + j + 1);
+      uint32x4_t lo = vmull_n_u16(vget_low_u16(p0), (uint16_t)fx0);
+      lo = vmlal_n_u16(lo, vget_low_u16(p1), (uint16_t)fx1);
+      uint32x4_t hi = vmull_high_n_u16(p0, (uint16_t)fx0);
+      hi = vmlal_high_n_u16(hi, p1, (uint16_t)fx1);
+      const uint32x4_t rl =
+          vshrq_n_u32(vaddq_u32(lo, vdupq_n_u32(64)), 7);
+      const uint32x4_t rh =
+          vshrq_n_u32(vaddq_u32(hi, vdupq_n_u32(64)), 7);
+      vst1q_u16(dst + j, vcombine_u16(vmovn_u32(rl), vmovn_u32(rh)));
+    }
+    if (j + 4 <= w) {
+      const uint16x4_t p0 = vld1_u16(r + j);
+      const uint16x4_t p1 = vld1_u16(r + j + 1);
+      uint32x4_t lo = vmull_n_u16(p0, (uint16_t)fx0);
+      lo = vmlal_n_u16(lo, p1, (uint16_t)fx1);
+      const uint32x4_t rl =
+          vshrq_n_u32(vaddq_u32(lo, vdupq_n_u32(64)), 7);
+      vst1_u16(dst + j, vmovn_u32(rl));
+      j += 4;
+    }
+    for (; j < w; ++j) {
+      dst[j] = (uint16_t)(((int)r[j] * fx0 + (int)r[j + 1] * fx1 + 64) >> 7);
+    }
+    if (i >= 1) {
+      const uint16_t *u = rows[(i - 1) & 1];
+      const uint16_t *vrow = rows[i & 1];
+      const uint16_t *s = src + (i - 1) * src_stride;
+      int jj = 0;
+      for (; jj + 8 <= w; jj += 8) {
+        const uint16x8_t uu = vld1q_u16(u + jj);
+        const uint16x8_t vv = vld1q_u16(vrow + jj);
+        uint32x4_t lo = vmull_n_u16(vget_low_u16(uu), (uint16_t)fy0);
+        lo = vmlal_n_u16(lo, vget_low_u16(vv), (uint16_t)fy1);
+        uint32x4_t hi = vmull_high_n_u16(uu, (uint16_t)fy0);
+        hi = vmlal_high_n_u16(hi, vv, (uint16_t)fy1);
+        const uint32x4_t rl =
+            vshrq_n_u32(vaddq_u32(lo, vdupq_n_u32(64)), 7);
+        const uint32x4_t rh =
+            vshrq_n_u32(vaddq_u32(hi, vdupq_n_u32(64)), 7);
+        const uint16x8_t pr = vcombine_u16(vmovn_u32(rl), vmovn_u32(rh));
+        const int16x8_t d =
+            vsubq_s16(vreinterpretq_s16_u16(pr),
+                      vreinterpretq_s16_u16(vld1q_u16(s + jj)));
+        subpel_moment_acc_add8(&acc, d);
+      }
+      if (jj + 4 <= w) {
+        const uint16x4_t uu = vld1_u16(u + jj);
+        const uint16x4_t vv = vld1_u16(vrow + jj);
+        uint32x4_t lo = vmull_n_u16(uu, (uint16_t)fy0);
+        lo = vmlal_n_u16(lo, vv, (uint16_t)fy1);
+        const uint32x4_t rl =
+            vshrq_n_u32(vaddq_u32(lo, vdupq_n_u32(64)), 7);
+        const uint16x4_t pr = vmovn_u32(rl);
+        const int16x4_t d =
+            vsub_s16(vreinterpret_s16_u16(pr),
+                     vreinterpret_s16_u16(vld1_u16(s + jj)));
+        subpel_moment_acc_add4(&acc, d);
+        jj += 4;
+      }
+      for (; jj < w; ++jj) {
+        const int pr =
+            ((int)u[jj] * fy0 + (int)vrow[jj] * fy1 + 64) >> 7;
+        const int d = pr - (int)s[jj];
+        tail_sum += d;
+        tail_sse += (uint64_t)((int64_t)d * d);
+      }
+    }
+  }
+  subpel_moment_acc_flush(&acc);
+  sum = subpel_moment_acc_sum(&acc) + tail_sum;
+  sse_long = subpel_moment_acc_sse(&acc) + tail_sse;
+#else
+  for (int i = 0; i <= h; ++i) {
+    const uint16_t *r = ref + i * ref_stride;
+    uint16_t *dst = rows[i & 1];
+    for (int j = 0; j < w; ++j) {
+      dst[j] = (uint16_t)(((int)r[j] * fx0 + (int)r[j + 1] * fx1 + 64) >> 7);
+    }
+    if (i >= 1) {
+      const uint16_t *u = rows[(i - 1) & 1];
+      const uint16_t *vrow = rows[i & 1];
+      const uint16_t *s = src + (i - 1) * src_stride;
+      for (int j = 0; j < w; ++j) {
+        const int pr =
+            ((int)u[j] * fy0 + (int)vrow[j] * fy1 + 64) >> 7;
+        const int d = pr - (int)s[j];
+        sum += d;
+        sse_long += (uint64_t)((int64_t)d * d);
+      }
+    }
+  }
+#endif
+  store_subpel_bilinear_variance(bd, sse_long, sum, w * h, sse, &var);
+  return var;
+}
+
 // Estimates the variance of prediction residue using bilinear filter for fast
 // search.
 static INLINE int estimated_pref_error(
-    const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params,
+    const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params, int bd,
     unsigned int *sse) {
   const avm_variance_fn_ptr_t *vfp = var_params->vfp;
 
@@ -4030,6 +4154,12 @@ static INLINE int estimated_pref_error(
   const int subpel_y_q3 = get_subpel_part(this_mv->row);
 
   if (second_pred == NULL) {
+    if (subpel_x_q3 && subpel_y_q3) {
+      return estimated_pref_error_bilinear2d(src, src_stride, ref, ref_stride,
+                                             subpel_x_q3, subpel_y_q3,
+                                             var_params->w, var_params->h, bd,
+                                             sse);
+    }
     return vfp->svf(ref, ref_stride, subpel_x_q3, subpel_y_q3, src, src_stride,
                     sse);
   } else if (mask) {
@@ -4130,7 +4260,7 @@ static INLINE unsigned int check_better_fast_unchecked(
   if (is_scaled) {
     thismse = upsampled_pref_error(xd, cm, this_mv, var_params, &sse);
   } else {
-    thismse = estimated_pref_error(this_mv, var_params, &sse);
+    thismse = estimated_pref_error(this_mv, var_params, xd->bd, &sse);
   }
   unsigned int cost = mv_err_cost(*this_mv, mv_cost_params);
   cost += thismse;

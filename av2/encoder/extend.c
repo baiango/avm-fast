@@ -43,6 +43,29 @@ static void repeat_border_rows(uint16_t *dst, int dst_pitch, int rows,
   }
 }
 
+// Replicate one sample across a lateral border. Common border lengths are
+// multiples of 32 samples; emit unrolled 64-bit duplicate stores for those and
+// a bounded scalar tail for odd crops and padded right edges.
+static inline void fill_extend_uint16(uint16_t *dst, uint16_t val, int count) {
+  const uint64_t v64 = (uint64_t)val * 0x0001000100010001ULL;
+  while (count >= 32) {
+    for (int k = 0; k < 8; k++) memcpy(dst + 4 * k, &v64, sizeof(v64));
+    dst += 32;
+    count -= 32;
+  }
+  while (count >= 4) {
+    memcpy(dst, &v64, sizeof(v64));
+    dst += 4;
+    count -= 4;
+  }
+  if (count >= 2) {
+    memcpy(dst, &v64, 4);
+    dst += 2;
+    count -= 2;
+  }
+  if (count) *dst = val;
+}
+
 static void highbd_copy_and_extend_plane(const uint16_t *src, int src_pitch,
                                          uint16_t *dst, int dst_pitch, int w,
                                          int h, int extend_top, int extend_left,
@@ -56,9 +79,9 @@ static void highbd_copy_and_extend_plane(const uint16_t *src, int src_pitch,
   uint16_t *dst_ptr2 = dst + w;
 
   for (i = 0; i < h; i++) {
-    avm_memset16(dst_ptr1, src_ptr1[0], extend_left);
+    fill_extend_uint16(dst_ptr1, src_ptr1[0], extend_left);
     memcpy(dst_ptr1 + extend_left, src_ptr1, w * sizeof(src_ptr1[0]));
-    avm_memset16(dst_ptr2, src_ptr2[0], extend_right);
+    fill_extend_uint16(dst_ptr2, src_ptr2[0], extend_right);
     src_ptr1 += src_pitch;
     src_ptr2 += src_pitch;
     dst_ptr1 += dst_pitch;

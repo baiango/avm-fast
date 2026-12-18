@@ -227,14 +227,63 @@ static void subtract_average_neighbor(const uint16_t *src, int16_t *dst,
   }
 }
 
+// Encoder-only cache for the luma store and AC materialization while explicit
+// CfL alpha candidates are scored. The block's reconstructed luma is fixed for
+// the duration of cfl_rd_pick_alpha(), so the luma subsampling, padding and AC
+// subtraction only need to run once per distinct (luma block, alpha-search
+// epoch) pair. The cache is reset at the beginning and end of every alpha
+// search, so stale data from a previous block, mode or rollback can never be
+// observed.
+typedef struct cfl_search_cache {
+  const CFL_CTX *cfl;
+  int active;
+  int valid;
+  const uint16_t *input;
+  int input_stride;
+  int row;
+  int col;
+  int width;
+  int height;
+  int filter_type;
+  int tx_size;
+  uint16_t avg_l;
+} CFL_SEARCH_CACHE;
+
+static _Thread_local CFL_SEARCH_CACHE cfl_search_cache;
+
+void av2_cfl_search_cache_begin(CFL_CTX *cfl) {
+  cfl_search_cache.cfl = cfl;
+  cfl_search_cache.active = 1;
+  cfl_search_cache.valid = 0;
+}
+
+void av2_cfl_search_cache_end(CFL_CTX *cfl) {
+  if (cfl_search_cache.cfl == cfl) {
+    cfl_search_cache.active = 0;
+    cfl_search_cache.valid = 0;
+  }
+}
+
 // Calculate luma AC values with neighbor DC
 static void cfl_compute_parameters_alt(CFL_CTX *const cfl, TX_SIZE tx_size) {
+  if (cfl_search_cache.active && cfl_search_cache.cfl == cfl &&
+      cfl_search_cache.valid && cfl->use_dc_pred_cache &&
+      cfl->are_parameters_computed &&
+      cfl_search_cache.tx_size == (int)tx_size &&
+      cfl_search_cache.avg_l == cfl->avg_l) {
+    return;
+  }
+
   cfl_pad(cfl, tx_size_wide[tx_size], tx_size_high[tx_size]);
 
   subtract_average_neighbor(cfl->recon_buf_q3, cfl->ac_buf_q3,
                             tx_size_wide[tx_size], tx_size_high[tx_size],
                             cfl->avg_l);
   cfl->are_parameters_computed = 1;
+  if (cfl_search_cache.active && cfl_search_cache.cfl == cfl) {
+    cfl_search_cache.tx_size = (int)tx_size;
+    cfl_search_cache.avg_l = cfl->avg_l;
+  }
 }
 
 static void get_top_bottom_offsets(int is_top_sb_boundary, int *top_offset,
@@ -819,6 +868,16 @@ void cfl_store(MACROBLOCKD *const xd, CFL_CTX *cfl, const uint16_t *input,
   const int store_height = height >> sub_y;
   const int store_width = width >> sub_x;
 
+  if (cfl_search_cache.active && cfl_search_cache.cfl == cfl &&
+      cfl_search_cache.valid && cfl->use_dc_pred_cache &&
+      cfl_search_cache.input == input &&
+      cfl_search_cache.input_stride == input_stride &&
+      cfl_search_cache.row == row && cfl_search_cache.col == col &&
+      cfl_search_cache.width == width && cfl_search_cache.height == height &&
+      cfl_search_cache.filter_type == filter_type) {
+    return;
+  }
+
   // Invalidate current parameters
   cfl->are_parameters_computed = 0;
 
@@ -904,6 +963,22 @@ void cfl_store(MACROBLOCKD *const xd, CFL_CTX *cfl, const uint16_t *input,
     } else {
       cfl_subsampling_hbd(tx_size, sub_x, sub_y)(input, input_stride,
                                                  recon_buf_q3);
+    }
+  }
+
+  if (cfl_search_cache.active && cfl_search_cache.cfl == cfl) {
+    if (cfl->use_dc_pred_cache) {
+      cfl_search_cache.valid = 1;
+      cfl_search_cache.input = input;
+      cfl_search_cache.input_stride = input_stride;
+      cfl_search_cache.row = row;
+      cfl_search_cache.col = col;
+      cfl_search_cache.width = width;
+      cfl_search_cache.height = height;
+      cfl_search_cache.filter_type = filter_type;
+      cfl_search_cache.tx_size = -1;
+    } else {
+      cfl_search_cache.valid = 0;
     }
   }
 }

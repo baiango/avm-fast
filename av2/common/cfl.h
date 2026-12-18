@@ -199,6 +199,8 @@ void av2_cfl_predict_block(bool seq_enable_cfl_intra, bool seq_enable_mhccp,
                            MACROBLOCKD *const xd, uint16_t *dst, int dst_stride,
                            TX_SIZE tx_size, int plane, bool have_top,
                            bool have_left, int above_lines, int left_lines);
+void av2_cfl_search_cache_begin(CFL_CTX *cfl);
+void av2_cfl_search_cache_end(CFL_CTX *cfl);
 
 void av2_cfl_store_block(MACROBLOCKD *const xd, BLOCK_SIZE bsize,
                          TX_SIZE tx_size, int filter_type);

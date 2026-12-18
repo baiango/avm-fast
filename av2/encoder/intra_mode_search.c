@@ -506,6 +506,7 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
 
   assert(plane_bsize < BLOCK_SIZES_ALL);
   xd->cfl.use_dc_pred_cache = 1;
+  av2_cfl_search_cache_begin(&xd->cfl);
   xd->cfl.dc_pred_is_cached[0] = 0;
   xd->cfl.dc_pred_is_cached[1] = 0;
   const int cfl_ctx = get_cfl_ctx(xd);
@@ -654,6 +655,7 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
 
   mbmi->cfl_alpha_idx = ind;
   mbmi->cfl_alpha_signs = best_joint_sign;
+  av2_cfl_search_cache_end(&xd->cfl);
   xd->cfl.use_dc_pred_cache = 0;
   xd->cfl.dc_pred_is_cached[0] = 0;
   xd->cfl.dc_pred_is_cached[1] = 0;

@@ -3361,6 +3361,10 @@ static AVM_FORCE_INLINE void motion_field_projection_side_scan(
   int run_has_end_mv = 0;
 
   const int sample_step = cm->tmvp_sample_step;
+  const int do_prefetch =
+      cm->width >= 1280 && cm->height >= 720 &&
+      ((cm->mi_params.mi_cols % cm->mib_size) != 0 ||
+       (cm->mi_params.mi_rows % cm->mib_size) != 0);
   assert(sample_step > 0);
   for (int blk_row = 0; blk_row < start_mvs_rows; blk_row += sample_step) {
     for (int blk_col = 0; blk_col < start_mvs_cols; blk_col += sample_step) {
@@ -3421,6 +3425,26 @@ static AVM_FORCE_INLINE void motion_field_projection_side_scan(
             mi_c += run_dcol;
             if (mi_r < 0 || mi_r >= dst_rows || mi_c < 0 || mi_c >= dst_cols) {
               pos_valid = 0;
+            } else if (do_prefetch) {
+              const int ahead_col = blk_col + 6 * sample_step;
+              if (ahead_col < start_mvs_cols) {
+                const MV_REF *const ahead_ref =
+                    mv_ref_base + blk_row * start_mvs_cols + ahead_col;
+                if (ahead_ref->ref_frame[side_idx] == ref_frame &&
+                    ahead_ref->mv[side_idx].as_int == run_raw_mv) {
+                  int ahead_r = blk_row + run_drow;
+                  int ahead_c = ahead_col + run_dcol;
+                  if (ahead_r >= 0 && ahead_r < dst_rows && ahead_c >= 0 &&
+                      ahead_c < dst_cols) {
+                    ahead_r = (ahead_r >> sample_stepl2) << sample_stepl2;
+                    ahead_c = (ahead_c >> sample_stepl2) << sample_stepl2;
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(&cm->tpl_mvs_rows[ahead_r][ahead_c], 0,
+                                       1);
+#endif
+                  }
+                }
+              }
             }
           } else {
             this_mv.as_int = 0;

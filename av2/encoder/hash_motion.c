@@ -39,6 +39,7 @@ typedef struct {
   uint32_t occupied_num[1 << kBlockSizeBits];
   int crc_pos_ready;
   uint32_t crc_pos[2][16][256];
+  uint8_t crc_nib[2][16][6][16];
   uint32_t crc_z4[2][3][256];
 } hash_table_impl;
 
@@ -74,6 +75,18 @@ static int hash_table_ensure_crc_pos_tables(hash_table_impl *impl,
     }
   }
   for (int k = 0; k < 2; k++) {
+    for (int pos = 0; pos < 16; pos++) {
+      for (int v = 0; v < 16; v++) {
+        const uint32_t lo = impl->crc_pos[k][pos][v];
+        const uint32_t hi = impl->crc_pos[k][pos][v << 4];
+        for (int byte = 0; byte < 3; byte++) {
+          impl->crc_nib[k][pos][byte][v] = (uint8_t)(lo >> (8 * byte));
+          impl->crc_nib[k][pos][3 + byte][v] = (uint8_t)(hi >> (8 * byte));
+        }
+      }
+    }
+  }
+  for (int k = 0; k < 2; k++) {
     const uint32_t mask = calcs[k]->final_result_mask;
     for (int byte = 0; byte < 3; byte++) {
       for (int v = 0; v < 256; v++) {
@@ -102,6 +115,67 @@ static INLINE uint32_t crc_fold_16(const uint32_t (*tab)[256],
 static INLINE uint32_t crc_shift4(const uint32_t (*z4)[256], uint32_t r) {
   return z4[0][r & 0xff] ^ z4[1][(r >> 8) & 0xff] ^ z4[2][r >> 16];
 }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#define CRC_FOLD_BYTE_32(TAB, K, VA, VB)                                 \
+  do {                                                                   \
+    const uint8x16_t loa_ = vandq_u8((VA), mask0f);                      \
+    const uint8x16_t hia_ = vshrq_n_u8((VA), 4);                         \
+    const uint8x16_t lob_ = vandq_u8((VB), mask0f);                      \
+    const uint8x16_t hib_ = vshrq_n_u8((VB), 4);                         \
+    const uint8_t(*tk_)[16] = (TAB)[K];                                  \
+    uint8x16_t tv_ = vld1q_u8(tk_[0]);                                   \
+    r0a = veorq_u8(r0a, vqtbl1q_u8(tv_, loa_));                          \
+    r0b = veorq_u8(r0b, vqtbl1q_u8(tv_, lob_));                          \
+    tv_ = vld1q_u8(tk_[1]);                                              \
+    r1a = veorq_u8(r1a, vqtbl1q_u8(tv_, loa_));                          \
+    r1b = veorq_u8(r1b, vqtbl1q_u8(tv_, lob_));                          \
+    tv_ = vld1q_u8(tk_[2]);                                              \
+    r2a = veorq_u8(r2a, vqtbl1q_u8(tv_, loa_));                          \
+    r2b = veorq_u8(r2b, vqtbl1q_u8(tv_, lob_));                          \
+    tv_ = vld1q_u8(tk_[3]);                                              \
+    r0a = veorq_u8(r0a, vqtbl1q_u8(tv_, hia_));                          \
+    r0b = veorq_u8(r0b, vqtbl1q_u8(tv_, hib_));                          \
+    tv_ = vld1q_u8(tk_[4]);                                              \
+    r1a = veorq_u8(r1a, vqtbl1q_u8(tv_, hia_));                          \
+    r1b = veorq_u8(r1b, vqtbl1q_u8(tv_, hib_));                          \
+    tv_ = vld1q_u8(tk_[5]);                                              \
+    r2a = veorq_u8(r2a, vqtbl1q_u8(tv_, hia_));                          \
+    r2b = veorq_u8(r2b, vqtbl1q_u8(tv_, hib_));                          \
+  } while (0)
+
+#define CRC_FOLD_CHILD_32(PTR, K0)                                       \
+  do {                                                                   \
+    const uint8x16x4_t ca_ = vld4q_u8((const uint8_t *)(PTR));           \
+    const uint8x16x4_t cb_ = vld4q_u8((const uint8_t *)((PTR) + 16));    \
+    CRC_FOLD_BYTE_32(tab, (K0) + 0, ca_.val[0], cb_.val[0]);             \
+    CRC_FOLD_BYTE_32(tab, (K0) + 1, ca_.val[1], cb_.val[1]);             \
+    CRC_FOLD_BYTE_32(tab, (K0) + 2, ca_.val[2], cb_.val[2]);             \
+    CRC_FOLD_BYTE_32(tab, (K0) + 3, ca_.val[3], cb_.val[3]);             \
+  } while (0)
+
+static INLINE void crc_fold_16x32_neon(const uint8_t tab[16][6][16],
+                                       const uint32_t *p0,
+                                       const uint32_t *p1,
+                                       const uint32_t *p2,
+                                       const uint32_t *p3,
+                                       uint32_t *dst) {
+  const uint8x16_t mask0f = vdupq_n_u8(0x0f);
+  const uint8x16_t zero = vdupq_n_u8(0);
+  uint8x16_t r0a = zero, r1a = zero, r2a = zero;
+  uint8x16_t r0b = zero, r1b = zero, r2b = zero;
+  CRC_FOLD_CHILD_32(p0, 0);
+  CRC_FOLD_CHILD_32(p1, 4);
+  CRC_FOLD_CHILD_32(p2, 8);
+  CRC_FOLD_CHILD_32(p3, 12);
+  uint8x16x4_t out0 = { { r0a, r1a, r2a, zero } };
+  uint8x16x4_t out1 = { { r0b, r1b, r2b, zero } };
+  vst4q_u8((uint8_t *)dst, out0);
+  vst4q_u8((uint8_t *)(dst + 16), out1);
+}
+#undef CRC_FOLD_CHILD_32
+#undef CRC_FOLD_BYTE_32
+#endif
 
 static void get_pixels_in_1D_short_array_by_block_2x2(const uint16_t *y_src,
                                                       int stride,
@@ -423,7 +497,35 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
         out_same2[idx] = (int8_t)((((int)s0 | (int)s1) == 0) | aligned);
       }
     }
-    for (int x_pos = 0; x_pos < x_end; x_pos++) {
+    x_pos = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (use_pos_tables) {
+      const uint32_t *const src0 = src_pic_block_hash[0];
+      const uint32_t *const src1 = src_pic_block_hash[1];
+      uint32_t *const dst0 = dst_pic_block_hash[0];
+      uint32_t *const dst1 = dst_pic_block_hash[1];
+      for (; x_pos + 32 <= x_end; x_pos += 32) {
+        const int idx = pos + x_pos;
+        crc_fold_16x32_neon(impl->crc_nib[0], src0 + idx,
+                            src0 + idx + src_size,
+                            src0 + idx + src_size * pic_width,
+                            src0 + idx + src_size * pic_width + src_size,
+                            dst0 + idx);
+        crc_fold_16x32_neon(impl->crc_nib[1], src1 + idx,
+                            src1 + idx + src_size,
+                            src1 + idx + src_size * pic_width,
+                            src1 + idx + src_size * pic_width + src_size,
+                            dst1 + idx);
+        if (key_counts != NULL) {
+          for (int t = 0; t < 32; t++) {
+            const int pidx = idx + t;
+            if (out_same2[pidx]) key_counts[dst0[pidx] & crc_mask]++;
+          }
+        }
+      }
+    }
+#endif
+    for (; x_pos < x_end; x_pos++) {
       const int idx = pos + x_pos;
       p[0] = src_pic_block_hash[0][idx];
       p[1] = src_pic_block_hash[0][idx + src_size];

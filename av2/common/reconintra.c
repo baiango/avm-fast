@@ -1326,38 +1326,6 @@ static int intra_edge_filter_strength(int bs0, int bs1, int delta, int type) {
                                   [d];
 }
 
-#define WS42_WEAK_EDGE_RANGE 8
-#define WS42_WEAK_CORNER_RANGE 8
-
-static INLINE int ws42_edge_range_norm(const uint16_t *p, int sz, int bd) {
-  uint16_t lo = p[0];
-  uint16_t hi = p[0];
-  for (int i = 1; i < sz; ++i) {
-    const uint16_t v = p[i];
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  }
-  const int shift = bd > 8 ? bd - 8 : 0;
-  return (hi - lo) >> shift;
-}
-
-static INLINE int ws42_corner_range_norm(const uint16_t *above,
-                                         const uint16_t *left,
-                                         int need_above_left, int bd) {
-  uint16_t lo = above[0];
-  uint16_t hi = above[0];
-  const uint16_t l0 = left[0];
-  if (l0 < lo) lo = l0;
-  if (l0 > hi) hi = l0;
-  if (need_above_left) {
-    const uint16_t al = above[-1];
-    if (al < lo) lo = al;
-    if (al > hi) hi = al;
-  }
-  const int shift = bd > 8 ? bd - 8 : 0;
-  return (hi - lo) >> shift;
-}
-
 void av2_filter_intra_edge_high_c(uint16_t *p, int sz, int strength) {
   if (!strength) return;
 
@@ -2072,11 +2040,6 @@ static void build_intra_predictors_high_default_impl(
 
       if (p_angle != 90 && p_angle != 180) {
         const int ab_le = need_above_left ? 1 : 0;
-        const int no_strong_corner =
-            !is_model || !need_above || !need_left ||
-            ws42_corner_range_norm(above_row_1st, left_col_1st,
-                                   need_above_left, xd->bd) <=
-                WS42_WEAK_CORNER_RANGE;
         if (need_above && need_left && (txwpx + txhpx >= 24)) {
           filter_intra_edge_corner_high(above_row_1st, left_col_1st);
         }
@@ -2084,21 +2047,13 @@ static void build_intra_predictors_high_default_impl(
           const int strength = intra_edge_filter_strength(
               txwpx, txhpx, angle_above, filt_type_above);
           const int n_px = n_top_px + ab_le + (need_right ? txhpx : 0);
-          if (!(is_model && no_strong_corner && strength == 1 &&
-                ws42_edge_range_norm(above_row_1st - ab_le, n_px, xd->bd) <=
-                    WS42_WEAK_EDGE_RANGE)) {
-            av2_filter_intra_edge_high(above_row_1st - ab_le, n_px, strength);
-          }
+          av2_filter_intra_edge_high(above_row_1st - ab_le, n_px, strength);
         }
         if (need_left && n_left_px > 0) {
           const int strength = intra_edge_filter_strength(
               txhpx, txwpx, angle_left, filt_type_left);
           const int n_px = n_left_px + ab_le + (need_bottom ? txwpx : 0);
-          if (!(is_model && no_strong_corner && strength == 1 &&
-                ws42_edge_range_norm(left_col_1st - ab_le, n_px, xd->bd) <=
-                    WS42_WEAK_EDGE_RANGE)) {
-            av2_filter_intra_edge_high(left_col_1st - ab_le, n_px, strength);
-          }
+          av2_filter_intra_edge_high(left_col_1st - ab_le, n_px, strength);
         }
       }
     }

@@ -35,7 +35,66 @@
 #if HAVE_NEON
 uint64_t avm_sum_sse_2d_i16_neon_bounded(const int16_t *src, int src_stride,
                                          int width, int height, int *sum);
+uint64_t avm_sum_sse_subtract_2d_i16_neon(const uint16_t *src, int src_stride,
+                                          const uint16_t *pred, int pred_stride,
+                                          int16_t *diff, int diff_stride,
+                                          int width, int height, int *sum);
 #endif
+
+typedef struct TxResidualStats {
+  uint64_t sse;
+  int sum;
+  int valid;
+} TxResidualStats;
+
+static INLINE void subtract_txb_with_stats(
+    MACROBLOCK *x, int plane, BLOCK_SIZE plane_bsize, int blk_col, int blk_row,
+    TX_SIZE tx_size, int frame_width, int frame_height,
+    PRIMARY_TX_TYPE primary_tx_type, TxResidualStats *rs) {
+  rs->valid = 0;
+#if HAVE_NEON
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const int txw = tx_size_wide[tx_size];
+  const int txh = tx_size_high[tx_size];
+  if (x->txfm_search_params.predict_dc_level && txw != 64 && txh != 64 &&
+      !xd->lossless[xd->mi[0]->segment_id]) {
+    int vc = 0, vr = 0;
+    get_txb_dimensions(xd, plane, plane_bsize, blk_row, blk_col, txw, txh,
+                       NULL, NULL, &vc, &vr);
+    int border_c = 0, border_r = 0;
+    const int is_border = get_visible_dimensions(
+        xd, plane, blk_col, blk_row, txw, txh, frame_width, frame_height,
+        &border_c, &border_r);
+    if (!is_border && vc == txw && vr == txh) {
+      const int diff_stride = block_size_wide[plane_bsize];
+      const struct macroblock_plane *const p = &x->plane[plane];
+      const struct macroblockd_plane *const pd = &xd->plane[plane];
+      const int src_stride = p->src.stride;
+      const int dst_stride = pd->dst.stride;
+      const uint16_t *src =
+          &p->src.buf[(blk_row * src_stride + blk_col) << MI_SIZE_LOG2];
+      const uint16_t *pred =
+          &pd->dst.buf[(blk_row * dst_stride + blk_col) << MI_SIZE_LOG2];
+      int16_t *diff = &p->src_diff[(blk_row * diff_stride + blk_col)
+                                   << MI_SIZE_LOG2];
+      int sum = 0;
+      rs->sse = avm_sum_sse_subtract_2d_i16_neon(
+          src, src_stride, pred, dst_stride, diff, diff_stride, txw, txh,
+          &sum);
+      rs->sum = sum;
+      rs->valid = 1;
+      return;
+    }
+  }
+#else
+  (void)plane_bsize;
+  (void)blk_col;
+  (void)blk_row;
+  (void)tx_size;
+#endif
+  av2_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
+                   frame_width, frame_height, primary_tx_type);
+}
 
 struct rdcost_block_args {
   const AV2_COMP *cpi;
@@ -210,7 +269,8 @@ static INLINE int64_t pixel_diff_dist(const AV2_COMMON *cm, const MACROBLOCK *x,
 static INLINE int64_t pixel_diff_stats(
     MACROBLOCK *x, int plane, int blk_row, int blk_col,
     const BLOCK_SIZE plane_bsize, const TX_SIZE tx_size,
-    unsigned int *block_mse_q8, int64_t *per_px_mean, uint64_t *block_var) {
+    unsigned int *block_mse_q8, int64_t *per_px_mean, uint64_t *block_var,
+    const TxResidualStats *pre_stats) {
   int visible_rows, visible_cols;
   const MACROBLOCKD *xd = &x->e_mbd;
   get_txb_dimensions(xd, plane, plane_bsize, blk_row, blk_col,
@@ -222,17 +282,23 @@ static INLINE int64_t pixel_diff_stats(
   diff += ((blk_row * diff_stride + blk_col) << MI_SIZE_LOG2);
   uint64_t sse = 0;
   int sum = 0;
-#if HAVE_NEON
-  if (visible_cols >= 32) {
-    sse = avm_sum_sse_2d_i16_neon_bounded(diff, diff_stride, visible_cols,
-                                          visible_rows, &sum);
+  if (pre_stats != NULL && pre_stats->valid) {
+    sse = pre_stats->sse;
+    sum = pre_stats->sum;
   } else {
+#if HAVE_NEON
+    if (visible_cols >= 32) {
+      sse = avm_sum_sse_2d_i16_neon_bounded(diff, diff_stride, visible_cols,
+                                            visible_rows, &sum);
+    } else {
+      sse = avm_sum_sse_2d_i16(diff, diff_stride, visible_cols, visible_rows,
+                               &sum);
+    }
+#else
     sse = avm_sum_sse_2d_i16(diff, diff_stride, visible_cols, visible_rows,
                              &sum);
-  }
-#else
-  sse = avm_sum_sse_2d_i16(diff, diff_stride, visible_cols, visible_rows, &sum);
 #endif
+  }
   if (visible_cols > 0 && visible_rows > 0) {
     avm_clear_system_state();
     double norm_factor = 1.0 / (visible_cols * visible_rows);
@@ -2116,7 +2182,8 @@ static INLINE void predict_dc_only_block(
     MACROBLOCK *x, int plane, BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
     int block, int blk_row, int blk_col, RD_STATS *best_rd_stats,
     int64_t *block_sse, unsigned int *block_mse_q8, int64_t *per_px_mean,
-    int *dc_only_blk, const AV2_COMMON *cm) {
+    int *dc_only_blk, const AV2_COMMON *cm,
+    const TxResidualStats *pre_stats) {
   MACROBLOCKD *xd = &x->e_mbd;
   MB_MODE_INFO *mbmi = xd->mi[0];
   const int dequant_shift = xd->bd - 5;
@@ -2130,7 +2197,8 @@ static INLINE void predict_dc_only_block(
 
   uint64_t block_var = UINT64_MAX;
   *block_sse = pixel_diff_stats(x, plane, blk_row, blk_col, plane_bsize,
-                                tx_size, block_mse_q8, per_px_mean, &block_var);
+                                tx_size, block_mse_q8, per_px_mean, &block_var,
+                                pre_stats);
   assert((*block_mse_q8) != UINT_MAX);
   uint64_t var_threshold = (uint64_t)(1.8 * qstep * qstep);
   block_var = ROUND_POWER_OF_TWO(block_var, (xd->bd - 8) * 2);
@@ -2850,7 +2918,8 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
                            BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
                            int *coeffs_available, const TXB_CTX *const txb_ctx,
                            FAST_TX_SEARCH_MODE ftxs_mode, int skip_trellis,
-                           int64_t ref_best_rd, RD_STATS *best_rd_stats) {
+                           int64_t ref_best_rd, RD_STATS *best_rd_stats,
+                           const TxResidualStats *pre_stats) {
   const AV2_COMMON *cm = &cpi->common;
   const TX_SPEED_FEATURES *const tx_sf = &cpi->sf.tx_sf;
   MACROBLOCKD *xd = &x->e_mbd;
@@ -2925,7 +2994,7 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   if (predict_dc_block) {
     predict_dc_only_block(x, plane, plane_bsize, tx_size, block, blk_row,
                           blk_col, best_rd_stats, &block_sse, &block_mse_q8,
-                          &per_px_mean, &dc_only_blk, cm);
+                          &per_px_mean, &dc_only_blk, cm, pre_stats);
     if (best_rd_stats->skip_txfm == 1) {
       // Ensure that xd->tx_type_map is initialized.
       if (plane == AVM_PLANE_Y)
@@ -3560,14 +3629,16 @@ static AVM_INLINE void tx_type_rd(const AV2_COMP *cpi, MACROBLOCK *x,
                                   RD_STATS *rd_stats,
                                   FAST_TX_SEARCH_MODE ftxs_mode,
                                   int64_t ref_rdcost) {
-  av2_subtract_txb(x, AVM_PLANE_Y, plane_bsize, blk_col, blk_row, tx_size,
-                   cpi->common.width, cpi->common.height, DCT_DCT);
+  TxResidualStats pre_stats;
+  subtract_txb_with_stats(x, AVM_PLANE_Y, plane_bsize, blk_col, blk_row,
+                          tx_size, cpi->common.width, cpi->common.height,
+                          DCT_DCT, &pre_stats);
   RD_STATS this_rd_stats;
   const int skip_trellis = 0;
   int dummy = 0;
   search_tx_type(cpi, x, 0, block, blk_row, blk_col, plane_bsize, tx_size,
                  &dummy, txb_ctx, ftxs_mode, skip_trellis, ref_rdcost,
-                 &this_rd_stats);
+                 &this_rd_stats, &pre_stats);
 
   if (this_rd_stats.dist == INT64_MAX || this_rd_stats.rate == INT_MAX) {
     return;
@@ -4359,8 +4430,9 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
   if (!is_inter) {
     av2_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
   }
-  av2_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size, cm->width,
-                   cm->height, DCT_DCT);
+  TxResidualStats pre_stats;
+  subtract_txb_with_stats(x, plane, plane_bsize, blk_col, blk_row, tx_size,
+                          cm->width, cm->height, DCT_DCT, &pre_stats);
 
   TXB_CTX txb_ctx;
   get_txb_ctx(plane_bsize, tx_size, plane, a, l, &txb_ctx,
@@ -4369,7 +4441,7 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
   int dummy = 0;
   search_tx_type(cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
                  &dummy, &txb_ctx, args->ftxs_mode, args->skip_trellis,
-                 args->best_rd - args->current_rd, &this_rd_stats);
+                 args->best_rd - args->current_rd, &this_rd_stats, &pre_stats);
 
   if (this_rd_stats.dist == INT64_MAX || this_rd_stats.rate == INT_MAX) {
     args->exit_early = 1;
@@ -4525,8 +4597,9 @@ static AVM_INLINE void block_rd_txfm_joint_uv(int dummy_plane, int block,
     if (!is_inter) {
       av2_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
     }
-    av2_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
-                     cm->width, cm->height, DCT_DCT);
+    TxResidualStats pre_stats;
+    subtract_txb_with_stats(x, plane, plane_bsize, blk_col, blk_row, tx_size,
+                            cm->width, cm->height, DCT_DCT, &pre_stats);
 
     const struct macroblockd_plane *const pd = &xd->plane[plane];
     av2_get_entropy_contexts(plane_bsize, pd, args->t_above, args->t_left);
@@ -4542,7 +4615,8 @@ static AVM_INLINE void block_rd_txfm_joint_uv(int dummy_plane, int block,
     search_tx_type(cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
                    &uv_coeffs_available[plane - AVM_PLANE_U], txb_ctx,
                    args->ftxs_mode, args->skip_trellis,
-                   args->best_rd - args->current_rd, this_rd_stats);
+                   args->best_rd - args->current_rd, this_rd_stats,
+                   &pre_stats);
     if (this_rd_stats->dist == INT64_MAX || this_rd_stats->rate == INT_MAX) {
       args->exit_early = 1;
       args->incomplete_exit = 1;

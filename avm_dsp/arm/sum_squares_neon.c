@@ -350,3 +350,104 @@ uint64_t avm_sum_sse_2d_i16_neon_bounded(const int16_t *src, int src_stride,
   *sum = (int32_t)((uint32_t)*sum + total_sum);
   return ss;
 }
+
+/* Encoder fused variant: consume two pixel planes, write their int16 residual
+ * and return exact signed sum and SSE without rereading the residual. */
+uint64_t avm_sum_sse_subtract_2d_i16_neon(const uint16_t *src, int src_stride,
+                                          const uint16_t *pred, int pred_stride,
+                                          int16_t *diff, int diff_stride,
+                                          int width, int height, int *sum) {
+  assert(width > 0 && height > 0);
+  uint64x2_t v_ss0 = vdupq_n_u64(0);
+  uint64x2_t v_ss1 = vdupq_n_u64(0);
+  uint32_t sum_tail = 0;
+  uint64_t ss_tail = 0;
+  const int chunks = (width + 7) >> 3;
+  const int rchunk = chunks > 0 ? (128 / chunks > 0 ? 128 / chunks : 1) : 1;
+
+  if (width == 4) {
+    int y = 0;
+    int32x4_t sum_v = vdupq_n_s32(0);
+    while (y < height) {
+      int r = height - y;
+      if (r > 128) r = 128;
+      uint32x4_t sq = vdupq_n_u32(0);
+      for (int ri = 0; ri < r; ++ri) {
+        const uint16x4_t va = vld1_u16(src);
+        const uint16x4_t vb = vld1_u16(pred);
+        const int16x4_t d = vreinterpret_s16_u16(vsub_u16(va, vb));
+        vst1_s16(diff, d);
+        sq = vaddq_u32(sq, vreinterpretq_u32_s32(vmull_s16(d, d)));
+        sum_v = vaddq_s32(sum_v, vmovl_s16(d));
+        src += src_stride;
+        pred += pred_stride;
+        diff += diff_stride;
+      }
+      v_ss0 = vaddq_u64(v_ss0, vpaddlq_u32(sq));
+      y += r;
+    }
+    const uint64x2_t v_ss = vaddq_u64(v_ss0, v_ss1);
+#if defined(__aarch64__)
+    const uint64_t ss = vaddvq_u64(v_ss);
+    const uint32_t total_sum = (uint32_t)vaddvq_s32(sum_v) + sum_tail;
+#else
+    const uint64_t ss = vgetq_lane_u64(v_ss, 0) + vgetq_lane_u64(v_ss, 1);
+    const uint32_t total_sum =
+        (uint32_t)(vgetq_lane_s32(sum_v, 0) + vgetq_lane_s32(sum_v, 1) +
+                   vgetq_lane_s32(sum_v, 2) + vgetq_lane_s32(sum_v, 3)) +
+        sum_tail;
+#endif
+    *sum = (int32_t)((uint32_t)*sum + total_sum);
+    return ss;
+  }
+
+  int y = 0;
+  int32x4_t sum_v = vdupq_n_s32(0);
+  while (y < height) {
+    int r = height - y;
+    if (r > rchunk) r = rchunk;
+    uint32x4_t sq_lo = vdupq_n_u32(0), sq_hi = vdupq_n_u32(0);
+    for (int ri = 0; ri < r; ++ri) {
+      int c = 0;
+      for (; c + 8 <= width; c += 8) {
+        const uint16x8_t va = vld1q_u16(src + c);
+        const uint16x8_t vb = vld1q_u16(pred + c);
+        const int16x8_t d = vreinterpretq_s16_u16(vsubq_u16(va, vb));
+        vst1q_s16(diff + c, d);
+        const int16x4_t dl = vget_low_s16(d);
+        const int16x4_t dh = vget_high_s16(d);
+        sq_lo = vaddq_u32(sq_lo,
+                          vreinterpretq_u32_s32(vmull_s16(dl, dl)));
+        sq_hi = vaddq_u32(sq_hi,
+                          vreinterpretq_u32_s32(vmull_s16(dh, dh)));
+        sum_v = vpadalq_s16(sum_v, d);
+      }
+      for (; c < width; ++c) {
+        const int16_t v = (int16_t)((int)src[c] - (int)pred[c]);
+        diff[c] = v;
+        const int32_t vi = v;
+        sum_tail += (uint32_t)vi;
+        ss_tail += (uint64_t)(vi * vi);
+      }
+      src += src_stride;
+      pred += pred_stride;
+      diff += diff_stride;
+    }
+    v_ss0 = vaddq_u64(v_ss0, vpaddlq_u32(sq_lo));
+    v_ss1 = vaddq_u64(v_ss1, vpaddlq_u32(sq_hi));
+    y += r;
+  }
+  const uint64x2_t v_ss = vaddq_u64(v_ss0, v_ss1);
+#if defined(__aarch64__)
+  uint64_t ss = vaddvq_u64(v_ss) + ss_tail;
+  uint32_t total_sum = (uint32_t)vaddvq_s32(sum_v) + sum_tail;
+#else
+  uint64_t ss = vgetq_lane_u64(v_ss, 0) + vgetq_lane_u64(v_ss, 1) + ss_tail;
+  uint32_t total_sum =
+      (uint32_t)(vgetq_lane_s32(sum_v, 0) + vgetq_lane_s32(sum_v, 1) +
+                 vgetq_lane_s32(sum_v, 2) + vgetq_lane_s32(sum_v, 3)) +
+      sum_tail;
+#endif
+  *sum = (int32_t)((uint32_t)*sum + total_sum);
+  return ss;
+}

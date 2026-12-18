@@ -24,8 +24,8 @@
 // Coefficients are processed in raster order; eob is accumulated with iscan,
 // which is equivalent to the scan-order loop in the C implementation.
 
-#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_MULT, V_DEQUANT, V_DEQ_APPROX,   \
-                           LOG_SCALE, CHECK_SUM)                           \
+#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_MULT, V_DEQUANT, LOG_SCALE,      \
+                           CHECK_SUM)                                      \
   do {                                                                     \
     const intptr_t idx_ = (IDX);                                           \
     const int32x4_t round_ = (V_ROUND);                                    \
@@ -60,20 +60,15 @@
       int32x4_t abs_q_ = vqdmulhq_s32(sum_, mult_);                        \
       abs_q_ = vreinterpretq_s32_u32(                                      \
           vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                \
-      int32x4_t dq_;                                                       \
-      if (approx_ok && vmaxvq_s32(abs_q_) <= aq_limit) {                   \
-        dq_ = vqrdmulhq_s32(vshlq_s32(abs_q_, a_shift_v_), (V_DEQ_APPROX));\
-      } else {                                                             \
-        const int32x2_t dq_narrow_lo_ = vrshrn_n_s64(                      \
-            vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_)),       \
-            QUANT_TABLE_BITS);                                             \
-        dq_ = vrshrn_high_n_s64(                                           \
-            dq_narrow_lo_,                                                 \
-            vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_)),     \
-            QUANT_TABLE_BITS);                                             \
-        if ((LOG_SCALE) > 0)                                               \
-          dq_ = vshlq_s32(dq_, vdupq_n_s32(-(LOG_SCALE)));                 \
-      }                                                                    \
+      const int32x2_t dq_narrow_lo_ = vrshrn_n_s64(                        \
+          vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_)),         \
+          QUANT_TABLE_BITS);                                               \
+      int32x4_t dq_ = vrshrn_high_n_s64(                                   \
+          dq_narrow_lo_,                                                   \
+          vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_)),       \
+          QUANT_TABLE_BITS);                                               \
+      if ((LOG_SCALE) > 0)                                                 \
+        dq_ = vshlq_s32(dq_, vdupq_n_s32(-(LOG_SCALE)));                   \
       const int32x4_t q_out_ = vsubq_s32(veorq_s32(abs_q_, sign_), sign_); \
       const int32x4_t dq_out_ = vsubq_s32(veorq_s32(dq_, sign_), sign_);   \
       vst1q_s32(qcoeff_ptr + idx_, q_out_);                                \
@@ -94,7 +89,7 @@ static void quantize_fp_neon_impl(
     const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
     tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
     uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
-    int log_scale, int max_abs_coeff, int approx_dq) {
+    int log_scale, int max_abs_coeff) {
   (void)zbin_ptr;
   (void)quant_shift_ptr;
   (void)scan;
@@ -138,33 +133,6 @@ static void quantize_fp_neon_impl(
     const int32x4_t ac_mult = vdupq_n_s32(                                  \
         (int32_t)((int64_t)quant_ptr[1] << mult_shift));                    \
     const int32x4_t ac_dequant = vdupq_n_s32(dequant_ptr[1]);               \
-    int approx_ok = 0;                                                      \
-    int deq_shift = 0;                                                      \
-    int aq_shift = 0;                                                       \
-    int32_t aq_limit = 0;                                                   \
-    int32x4_t a_shift_v_ = vdupq_n_s32(0);                                  \
-    int32x4_t ac_deq_approx = vdupq_n_s32(0);                               \
-    if (approx_dq && dequant_ptr[0] >= 0 && dequant_ptr[1] >= 0 &&         \
-        n_coeffs >= 256) {                                                  \
-      const int32_t dmax = dequant_ptr[0] > dequant_ptr[1]                   \
-                               ? dequant_ptr[0]                              \
-                               : dequant_ptr[1];                             \
-      if (dmax > 0) {                                                       \
-        const int bits = 32 - __builtin_clz((uint32_t)dmax);                \
-        deq_shift = 31 - bits;                                              \
-        const int ksum = 31 - (QUANT_TABLE_BITS + (LOG_SCALE));             \
-        if (ksum >= deq_shift) {                                            \
-          aq_shift = ksum - deq_shift;                                      \
-          if (aq_shift < 31) {                                              \
-            approx_ok = 1;                                                  \
-            aq_limit = INT32_MAX >> aq_shift;                               \
-            a_shift_v_ = vdupq_n_s32(aq_shift);                             \
-            ac_deq_approx = vdupq_n_s32((int32_t)(                          \
-                (uint32_t)dequant_ptr[1] << deq_shift));                    \
-          }                                                                 \
-        }                                                                   \
-      }                                                                     \
-    }                                                                       \
     intptr_t i = 0;                                                         \
     if (n_coeffs >= 4) {                                                    \
       const int32x4_t round = vsetq_lane_s32(log_round0, ac_round, 0);      \
@@ -172,15 +140,10 @@ static void quantize_fp_neon_impl(
           (int32_t)((int64_t)quant_ptr[0] << mult_shift), ac_mult, 0);      \
       const int32x4_t dequant =                                             \
           vsetq_lane_s32(dequant_ptr[0], ac_dequant, 0);                    \
-      const int32x4_t deq_approx = vsetq_lane_s32(                          \
-          approx_ok ? (int32_t)((uint32_t)dequant_ptr[0] << deq_shift) : 0, \
-          ac_deq_approx, 0);                                                \
-      QUANTIZE_FP_CHUNK4(0, round, mult, dequant, deq_approx, LOG_SCALE,    \
-                         CHECK_SUM);                                        \
+      QUANTIZE_FP_CHUNK4(0, round, mult, dequant, LOG_SCALE, CHECK_SUM);              \
       i = 4;                                                                \
       for (; i + 4 <= n_coeffs; i += 4) {                                   \
-        QUANTIZE_FP_CHUNK4(i, ac_round, ac_mult, ac_dequant, ac_deq_approx, \
-                           LOG_SCALE, CHECK_SUM);                           \
+        QUANTIZE_FP_CHUNK4(i, ac_round, ac_mult, ac_dequant, LOG_SCALE, CHECK_SUM);   \
       }                                                                     \
     }                                                                       \
     if (CHECK_SUM && vminvq_s32(min_sum_acc) < 0) {                         \
@@ -277,7 +240,7 @@ void av2_highbd_quantize_fp_neon(
   quantize_fp_neon_impl(use_tcq_deadzone_boost, coeff_ptr, n_coeffs, zbin_ptr,
                         round_ptr, quant_ptr, quant_shift_ptr, qcoeff_ptr,
                         dqcoeff_ptr, dequant_ptr, eob_ptr, scan, iscan,
-                        log_scale, -1, 0);
+                        log_scale, -1);
 }
 
 void av2_highbd_quantize_fp_neon_bounded(
@@ -290,18 +253,5 @@ void av2_highbd_quantize_fp_neon_bounded(
   quantize_fp_neon_impl(use_tcq_deadzone_boost, coeff_ptr, n_coeffs, zbin_ptr,
                         round_ptr, quant_ptr, quant_shift_ptr, qcoeff_ptr,
                         dqcoeff_ptr, dequant_ptr, eob_ptr, scan, iscan,
-                        log_scale, max_abs_coeff, 0);
-}
-
-void av2_highbd_quantize_fp_neon_trial(
-    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
-    intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
-    const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
-    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
-    uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
-    int log_scale, int max_abs_coeff) {
-  quantize_fp_neon_impl(use_tcq_deadzone_boost, coeff_ptr, n_coeffs, zbin_ptr,
-                        round_ptr, quant_ptr, quant_shift_ptr, qcoeff_ptr,
-                        dqcoeff_ptr, dequant_ptr, eob_ptr, scan, iscan,
-                        log_scale, max_abs_coeff, 1);
+                        log_scale, max_abs_coeff);
 }

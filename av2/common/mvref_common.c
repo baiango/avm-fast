@@ -4467,6 +4467,17 @@ static INLINE void update_ref_mv_bank(const AV2_COMMON *const cm,
   const int count = ref_mv_bank->rmb_count[rmb_list_index];
   int found = -1;
 
+  // The newest entry already sits at the tail, so matching it needs no move.
+  if (count > 0) {
+    const int newest = (start_idx + count - 1) % REF_MV_BANK_SIZE;
+    if ((rmb_list_index != REF_MV_BANK_LIST_FOR_ALL_OTHERS ||
+         rmb_ref_frame[newest] == ref_frame) &&
+        mbmi->mv[0].as_int == queue[newest].this_mv.as_int &&
+        (!is_comp || mbmi->mv[1].as_int == queue[newest].comp_mv.as_int)) {
+      return;
+    }
+  }
+
   // Check if current MV is already existing in the buffer.
   for (int i = 0; i < count; ++i) {
     const int idx = (start_idx + i) % REF_MV_BANK_SIZE;

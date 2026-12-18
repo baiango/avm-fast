@@ -4721,9 +4721,9 @@ static int encode_without_recode(AV2_COMP *cpi) {
   }
 
   if (cpi->unscaled_last_source != NULL) {
-    cpi->last_source = av2_scale_if_required(cm, cpi->unscaled_last_source,
-                                             &cpi->scaled_last_source,
-                                             filter_scaler, phase_scaler, true);
+    cpi->last_source = av2_scale_last_source_if_required(
+        cm, cpi->unscaled_last_source, &cpi->scaled_last_source, filter_scaler,
+        phase_scaler, true);
   }
 
   // The code below turns across scale references off, which seems unnecessary.
@@ -4908,9 +4908,9 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
                               EIGHTTAP_REGULAR, 0, false);
 
     if (cpi->unscaled_last_source != NULL) {
-      cpi->last_source = av2_scale_if_required(cm, cpi->unscaled_last_source,
-                                               &cpi->scaled_last_source,
-                                               EIGHTTAP_REGULAR, 0, false);
+      cpi->last_source = av2_scale_last_source_if_required(
+          cm, cpi->unscaled_last_source, &cpi->scaled_last_source,
+          EIGHTTAP_REGULAR, 0, false);
     }
 
     if (!frame_is_intra_only(cm)) {

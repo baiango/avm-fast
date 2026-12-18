@@ -1899,18 +1899,6 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
 
 /*!\cond */
 
-static double tf_estimate_noise_rect(const uint16_t *src16, int width,
-                                     int height, int stride, int bit_depth) {
-#if defined(__ARM_NEON)
-  if (bit_depth >= 8 && bit_depth <= 12) {
-    return tf_noise_estimate_plane_neon(src16, width, height, stride,
-                                        bit_depth);
-  }
-#endif
-  return tf_noise_estimate_plane_scalar(src16, width, height, stride,
-                                        bit_depth);
-}
-
 double av2_estimate_noise_from_single_plane(const YV12_BUFFER_CONFIG *frame,
                                             const int plane,
                                             const int bit_depth) {
@@ -1920,38 +1908,14 @@ double av2_estimate_noise_from_single_plane(const YV12_BUFFER_CONFIG *frame,
   const int stride = frame->strides[is_y_plane ? 0 : 1];
   const uint16_t *src16 = frame->buffers[plane];
 
-  // For large planes, estimate the noise from one 32x32 patch per 128x128
-  // cell. Fall back to the full-plane scan near the noise buckets that change
-  // the filter window or when patch estimates disagree strongly.
-  const int cell = 128;
-  const int patch = 32;
-  if (width >= 256 && height >= 256) {
-    double sum = 0.0;
-    double sum2 = 0.0;
-    int n = 0;
-    for (int y0 = 0; y0 + patch <= height; y0 += cell) {
-      for (int x0 = 0; x0 + patch <= width; x0 += cell) {
-        const double v = tf_estimate_noise_rect(
-            src16 + y0 * stride + x0, patch, patch, stride, bit_depth);
-        if (v >= 0.0) {
-          sum += v;
-          sum2 += v * v;
-          ++n;
-        }
-      }
-    }
-    if (n >= 4) {
-      const double mean = sum / n;
-      const double var = AVMMAX(0.0, sum2 / n - mean * mean);
-      const double std = sqrt(var);
-      const int near_bucket = fabs(mean - 0.5) < 0.1 ||
-                              fabs(mean - 1.0) < 0.2 ||
-                              fabs(mean - 2.0) < 0.4;
-      const int high_dispersion = std > 0.5 * AVMMAX(mean, 0.1);
-      if (!near_bucket && !high_dispersion && mean > 0.1) return mean;
-    }
+#if defined(__ARM_NEON)
+  if (bit_depth >= 8 && bit_depth <= 12) {
+    return tf_noise_estimate_plane_neon(src16, width, height, stride,
+                                        bit_depth);
   }
-  return tf_estimate_noise_rect(src16, width, height, stride, bit_depth);
+#endif
+  return tf_noise_estimate_plane_scalar(src16, width, height, stride,
+                                        bit_depth);
 }
 
 int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,

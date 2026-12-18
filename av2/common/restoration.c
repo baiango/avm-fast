@@ -1487,6 +1487,37 @@ static AVM_INLINE void apply_wienerns_single_class_highbd(
   }
 }
 
+static AVM_INLINE int wienerns_cell_is_lossless(
+    const struct AV2Common *cm, MB_MODE_INFO **mbmi_ptr_procunit,
+    const bool *lossless_segment, int c, int r, int mi_stride, int ss_x,
+    int ss_y, int plane) {
+  const int start_mi_x = c >> (MI_SIZE_LOG2 - ss_x);
+  const int start_mi_y = r >> (MI_SIZE_LOG2 - ss_y);
+  MB_MODE_INFO **this_mbmi_ptr =
+      mbmi_ptr_procunit + start_mi_y * mi_stride + start_mi_x;
+  MB_MODE_INFO **this_mbmi =
+      get_mi_location_from_collocated_mi(cm, this_mbmi_ptr, plane);
+  return lossless_segment[this_mbmi[0]->segment_id] != 0;
+}
+
+static AVM_INLINE int wienerns_quad_is_lossless(
+    const struct AV2Common *cm, MB_MODE_INFO **mbmi_ptr_procunit,
+    const bool *lossless_segment, int c, int r, int mi_stride, int ss_x,
+    int ss_y, int plane) {
+  const int block_size = 4;
+  return wienerns_cell_is_lossless(cm, mbmi_ptr_procunit, lossless_segment, c,
+                                   r, mi_stride, ss_x, ss_y, plane) ||
+         wienerns_cell_is_lossless(cm, mbmi_ptr_procunit, lossless_segment,
+                                   c + block_size, r, mi_stride, ss_x, ss_y,
+                                   plane) ||
+         wienerns_cell_is_lossless(cm, mbmi_ptr_procunit, lossless_segment, c,
+                                   r + block_size, mi_stride, ss_x, ss_y,
+                                   plane) ||
+         wienerns_cell_is_lossless(cm, mbmi_ptr_procunit, lossless_segment,
+                                   c + block_size, r + block_size, mi_stride,
+                                   ss_x, ss_y, plane);
+}
+
 // The function applies Non-separable Wiener filter at 4x4 level for the given
 // LR unit when multiple class is used.
 static AVM_INLINE void apply_wienerns_multi_class_highbd(
@@ -1498,43 +1529,83 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
     const struct AV2Common *cm, MB_MODE_INFO **mbmi_ptr_procunit, int mi_stride,
     int ss_x, int ss_y, const bool *lossless_segment, int plane) {
   const int block_size = 4;
+  const int quad_size = 2 * block_size;
   const uint8_t *pc_wiener_sub_classify =
       get_pc_wiener_sub_classifier(num_classes, set_index);
+  const int has_lossless = cm->features.has_lossless_segment;
+  const int allow_quad = !nsfilter_config->strict_bounds;
+  const int multi_class = num_classes > 1;
 
-  for (int r = 0; r < height; r += block_size) {
-    const int h = AVMMIN(block_size, height - r);
+  for (int r = 0; r < height; r += quad_size) {
+    const int band_h = AVMMIN(quad_size, height - r);
     const uint16_t *dgd_row = dgd + r * stride;
     uint16_t *dst_row = dst + r * dst_stride;
-    for (int c = 0; c < width; c += block_size) {
+    int c = 0;
+    while (c < width) {
       const int w = AVMMIN(block_size, width - c);
-      if (cm->features.has_lossless_segment) {
-        const int start_mi_x = c >> (MI_SIZE_LOG2 - ss_x);
-        const int start_mi_y = r >> (MI_SIZE_LOG2 - ss_y);
-        MB_MODE_INFO **this_mbmi_ptr =
-            mbmi_ptr_procunit + start_mi_y * mi_stride + start_mi_x;
-        MB_MODE_INFO **this_mbmi =
-            get_mi_location_from_collocated_mi(cm, this_mbmi_ptr, plane);
-        if (lossless_segment[this_mbmi[0]->segment_id]) {
-          copy_tile(w, h, dgd_row + c, stride, dst_row + c, dst_stride);
+      if (allow_quad && band_h == quad_size && c + quad_size <= width) {
+        int sub_class_id;
+        int uniform = 1;
+        if (multi_class) {
+          const uint8_t *class_id_row =
+              class_id + (r >> MI_SIZE_LOG2) * class_id_stride +
+              (c >> MI_SIZE_LOG2);
+          sub_class_id = pc_wiener_sub_classify[class_id_row[0]];
+          uniform = pc_wiener_sub_classify[class_id_row[1]] == sub_class_id &&
+                    pc_wiener_sub_classify[class_id_row[class_id_stride]] ==
+                        sub_class_id &&
+                    pc_wiener_sub_classify
+                            [class_id_row[class_id_stride + 1]] ==
+                        sub_class_id;
+        } else {
+          sub_class_id = 0;
+        }
+        if (uniform &&
+            (!has_lossless ||
+             !wienerns_quad_is_lossless(cm, mbmi_ptr_procunit,
+                                        lossless_segment, c, r, mi_stride, ss_x,
+                                        ss_y, plane))) {
+          if (!multi_class || class_id_restrict < 0 ||
+              sub_class_id == class_id_restrict) {
+            const int16_t *block_filter =
+                const_nsfilter_taps(wienerns_info, sub_class_id);
+            av2_convolve_nonsep_blk8x8_highbd(
+                dgd_row + c, quad_size, quad_size, stride, nsfilter_config,
+                block_filter, dst_row + c, dst_stride, bit_depth);
+          }
+          c += quad_size;
           continue;
         }
       }
-      int sub_class_id = 0;
-      if (num_classes > 1) {
-        const int full_class_id =
-            class_id[(r >> MI_SIZE_LOG2) * class_id_stride +
-                     (c >> MI_SIZE_LOG2)];
-        sub_class_id = pc_wiener_sub_classify[full_class_id];
-
-        if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
+      for (int rr = 0; rr < band_h; rr += block_size) {
+        const int h = AVMMIN(block_size, band_h - rr);
+        const int cell_r = r + rr;
+        const uint16_t *cell_dgd = dgd_row + rr * stride;
+        uint16_t *cell_dst = dst_row + rr * dst_stride;
+        if (has_lossless &&
+            wienerns_cell_is_lossless(cm, mbmi_ptr_procunit, lossless_segment,
+                                      c, cell_r, mi_stride, ss_x, ss_y,
+                                      plane)) {
+          copy_tile(w, h, cell_dgd + c, stride, cell_dst + c, dst_stride);
           continue;
         }
+        int sub_class_id = 0;
+        if (multi_class) {
+          const int full_class_id =
+              class_id[(cell_r >> MI_SIZE_LOG2) * class_id_stride +
+                       (c >> MI_SIZE_LOG2)];
+          sub_class_id = pc_wiener_sub_classify[full_class_id];
+          if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
+            continue;
+          }
+        }
+        const int16_t *block_filter =
+            const_nsfilter_taps(wienerns_info, sub_class_id);
+        av2_convolve_nonsep_blk4x4_highbd(
+            cell_dgd + c, w, h, stride, nsfilter_config, block_filter,
+            cell_dst + c, dst_stride, bit_depth);
       }
-      const int16_t *block_filter =
-          const_nsfilter_taps(wienerns_info, sub_class_id);
-      av2_convolve_nonsep_blk4x4_highbd(dgd_row + c, w, h, stride,
-                                        nsfilter_config, block_filter,
-                                        dst_row + c, dst_stride, bit_depth);
+      c += block_size;
     }
   }
 }
@@ -1577,45 +1648,87 @@ void apply_wienerns_class_id_highbd(
       get_pc_wiener_sub_classifier(num_classes, set_index);
 
   const int block_size = 4;
+  const int quad_size = 2 * block_size;
   int is_uv = (plane != AVM_PLANE_Y);
   if (is_uv && nsfilter_config->num_pixels2 != 0) {
-    for (int r = 0; r < height; r += block_size) {
-      const int h = AVMMIN(block_size, height - r);
+    const int has_lossless = cm->features.has_lossless_segment;
+    const int allow_quad = !nsfilter_config->strict_bounds;
+    const int multi_class = num_classes > 1;
+    for (int r = 0; r < height; r += quad_size) {
+      const int band_h = AVMMIN(quad_size, height - r);
       const uint16_t *dgd_row = dgd + r * stride;
       const uint16_t *luma_row = luma + r * luma_stride;
       uint16_t *dst_row = dst + r * dst_stride;
-
-      for (int c = 0; c < width; c += block_size) {
+      int c = 0;
+      while (c < width) {
         const int w = AVMMIN(block_size, width - c);
-        if (cm->features.has_lossless_segment) {
-          const int start_mi_x = c >> (MI_SIZE_LOG2 - ss_x);
-          const int start_mi_y = r >> (MI_SIZE_LOG2 - ss_y);
-          MB_MODE_INFO **this_mbmi_ptr =
-              mbmi_ptr_procunit + start_mi_y * mi_stride + start_mi_x;
-          MB_MODE_INFO **this_mbmi =
-              get_mi_location_from_collocated_mi(cm, this_mbmi_ptr, plane);
-          if (lossless_segment[this_mbmi[0]->segment_id]) {
-            copy_tile(w, h, dgd_row + c, stride, dst_row + c, dst_stride);
+        if (allow_quad && band_h == quad_size && c + quad_size <= width) {
+          int sub_class_id;
+          int uniform = 1;
+          if (multi_class) {
+            const uint8_t *class_id_row =
+                class_id + (r >> MI_SIZE_LOG2) * class_id_stride +
+                (c >> MI_SIZE_LOG2);
+            sub_class_id = pc_wiener_sub_classify[class_id_row[0]];
+            uniform =
+                pc_wiener_sub_classify[class_id_row[1]] == sub_class_id &&
+                pc_wiener_sub_classify[class_id_row[class_id_stride]] ==
+                    sub_class_id &&
+                pc_wiener_sub_classify[class_id_row[class_id_stride + 1]] ==
+                    sub_class_id;
+          } else {
+            sub_class_id = 0;
+          }
+          if (uniform &&
+              (!has_lossless ||
+               !wienerns_quad_is_lossless(cm, mbmi_ptr_procunit,
+                                          lossless_segment, c, r, mi_stride,
+                                          ss_x, ss_y, plane))) {
+            if (!multi_class || class_id_restrict < 0 ||
+                sub_class_id == class_id_restrict) {
+              const int16_t *block_filter =
+                  const_nsfilter_taps(wienerns_info, sub_class_id);
+              av2_convolve_nonsep_dual_highbd(
+                  dgd_row + c, quad_size, quad_size, stride, luma_row + c,
+                  luma_stride, nsfilter_config, block_filter, dst_row + c,
+                  dst_stride, bit_depth);
+            }
+            c += quad_size;
             continue;
           }
         }
-        int sub_class_id = 0;
-        if (num_classes > 1) {
-          const int full_class_id =
-              class_id[(r >> MI_SIZE_LOG2) * class_id_stride +
-                       (c >> MI_SIZE_LOG2)];
-          sub_class_id = pc_wiener_sub_classify[full_class_id];
-
-          if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
+        for (int rr = 0; rr < band_h; rr += block_size) {
+          const int h = AVMMIN(block_size, band_h - rr);
+          const int cell_r = r + rr;
+          const uint16_t *cell_dgd = dgd_row + rr * stride;
+          const uint16_t *cell_luma = luma_row + rr * luma_stride;
+          uint16_t *cell_dst = dst_row + rr * dst_stride;
+          if (has_lossless &&
+              wienerns_cell_is_lossless(cm, mbmi_ptr_procunit,
+                                        lossless_segment, c, cell_r, mi_stride,
+                                        ss_x, ss_y, plane)) {
+            copy_tile(w, h, cell_dgd + c, stride, cell_dst + c, dst_stride);
             continue;
           }
-        }
-        const int16_t *block_filter =
-            const_nsfilter_taps(wienerns_info, sub_class_id);
+          int sub_class_id = 0;
+          if (multi_class) {
+            const int full_class_id =
+                class_id[(cell_r >> MI_SIZE_LOG2) * class_id_stride +
+                         (c >> MI_SIZE_LOG2)];
+            sub_class_id = pc_wiener_sub_classify[full_class_id];
+            if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
+              continue;
+            }
+          }
+          const int16_t *block_filter =
+              const_nsfilter_taps(wienerns_info, sub_class_id);
 
-        av2_convolve_nonsep_dual_highbd(
-            dgd_row + c, w, h, stride, luma_row + c, luma_stride,
-            nsfilter_config, block_filter, dst_row + c, dst_stride, bit_depth);
+          av2_convolve_nonsep_dual_highbd(
+              cell_dgd + c, w, h, stride, cell_luma + c, luma_stride,
+              nsfilter_config, block_filter, cell_dst + c,
+              dst_stride, bit_depth);
+        }
+        c += block_size;
       }
     }
     return;

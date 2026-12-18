@@ -17,6 +17,10 @@
 #include "av2/encoder/partition_mlp.h"
 #include "av2/encoder/partition_mlp_hog_table.h"
 #include "av2/encoder/partition_mlp_packed_weights.h"
+#include "av2/encoder/partition_mlp_fp16_weights.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "avm_ports/avm_once.h"
 
 #define PART_MLP_VAR_LUT_SIZE 4096
@@ -305,6 +309,45 @@ static int part_mlp_tree_skip(int bsize, int qindex, int above_part,
   return 0;
 }
 
+static void fc_relu_fp16(const _Float16 *w, const float *b, const float *in,
+                         float *out, int in_dim, int out_dim) {
+  for (int i = 0; i < out_dim; i += 4) {
+    const _Float16 *wp = w + (size_t)(i >> 2) * (size_t)in_dim * 4;
+#if defined(__aarch64__)
+    float32x4_t a = vld1q_f32(&b[i]);
+    for (int j = 0; j < in_dim; j++) {
+      const float32x4_t wv =
+          vcvt_f32_f16(vld1_f16((const float16_t *)(const void *)wp));
+      a = vfmaq_n_f32(a, wv, in[j]);
+      wp += 4;
+    }
+    vst1q_f32(&out[i], vmaxq_f32(a, vdupq_n_f32(0.0f)));
+#else
+    float a0 = b[i], a1 = b[i + 1], a2 = b[i + 2], a3 = b[i + 3];
+    for (int j = 0; j < in_dim; j++) {
+      const float x = in[j];
+      a0 = fmaf(x, (float)wp[0], a0); a1 = fmaf(x, (float)wp[1], a1);
+      a2 = fmaf(x, (float)wp[2], a2); a3 = fmaf(x, (float)wp[3], a3);
+      wp += 4;
+    }
+    out[i]=a0>0?a0:0; out[i+1]=a1>0?a1:0; out[i+2]=a2>0?a2:0; out[i+3]=a3>0?a3:0;
+#endif
+  }
+}
+
+static int forward_fp16(const _Float16 *w0, const float *b0, const _Float16 *w1,
+                        const float *b1, const float *w2, const float *b2,
+                        const float *input, float *logits_out) {
+  float h1[PART_MLP_H1_DIM], h2[PART_MLP_H2_DIM];
+  fc_relu_fp16(w0, b0, input, h1, PART_MLP_IN_DIM, PART_MLP_H1_DIM);
+  fc_relu_fp16(w1, b1, h1, h2, PART_MLP_H1_DIM, PART_MLP_H2_DIM);
+  fc(w2, b2, h2, logits_out, PART_MLP_H2_DIM, PART_MLP_OUT_DIM);
+  int best = 0;
+  for (int i = 1; i < PART_MLP_OUT_DIM; i++)
+    if (logits_out[i] > logits_out[best]) best = i;
+  return best;
+}
+
 /* ------------------------------------------------------------------ */
 /* Public API                                                           */
 /* ------------------------------------------------------------------ */
@@ -341,11 +384,25 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
 
   int pred;
   if (is_intra) {
-    pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
-                   logits_out);
+    pred = forward_fp16(kf_w0_f16, kf_b0, kf_w1_f16, kf_b1, kf_w2_p4, kf_b2,
+                        input, logits_out);
   } else {
-    pred = forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
-                   inter_b2, input, logits_out);
+    pred = forward_fp16(inter_w0_f16, inter_b0, inter_w1_f16, inter_b1,
+                        inter_w2_p4, inter_b2, input, logits_out);
+  }
+  float top1 = logits_out[0], top2 = -1e9f;
+  for (int i = 1; i < PART_MLP_OUT_DIM; i++) {
+    const float v = logits_out[i];
+    if (v > top1) { top2 = top1; top1 = v; } else if (v > top2) { top2 = v; }
+  }
+  if (top1 - top2 < 1.0f) {
+    if (is_intra) {
+      pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
+                     logits_out);
+    } else {
+      pred = forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
+                     inter_b2, input, logits_out);
+    }
   }
   if (pred == PART_MLP_NONE) {
     float best = -1e9f;

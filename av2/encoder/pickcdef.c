@@ -1252,47 +1252,39 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     dual_cols.best = p;
     p += stride;
     dual_cols.suffix = p;
-    for (int jp = 0; jp < n0; jp++) {
-      const int j = dual_cols.idx0[jp];
-      uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
-      for (int s = 0; s < sb_count; s++) row[s] = mse[0][s][j];
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      const int j = dual_cols.idx1[kp];
-      uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
-      for (int s = 0; s < sb_count; s++) row[s] = mse[1][s][j];
-    }
     uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
     uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
     for (int s = 0; s < sb_count; s++) {
-      uint64_t my = dual_cols.y[s];
-      uint64_t mu = dual_cols.uv[s];
-      for (int jp = 1; jp < n0; jp++) {
-        const uint64_t v = dual_cols.y[(size_t)jp * stride + s];
-        if (v < my) my = v;
-      }
-      for (int kp = 1; kp < n1; kp++) {
-        const uint64_t v = dual_cols.uv[(size_t)kp * stride + s];
-        if (v < mu) mu = v;
-      }
-      min_y[s] = my;
-      min_uv[s] = mu;
+      min_y[s] = UINT64_MAX;
+      min_uv[s] = UINT64_MAX;
     }
     uint64_t best_sum_y = UINT64_MAX;
     uint64_t best_sum_uv = UINT64_MAX;
     for (int jp = 0; jp < n0; jp++) {
+      const int j = dual_cols.idx0[jp];
+      uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
       uint64_t sum = 0;
-      const uint64_t *const row = dual_cols.y + (size_t)jp * stride;
-      for (int s = 0; s < sb_count; s++) sum += row[s];
+      for (int s = 0; s < sb_count; s++) {
+        const uint64_t v = mse[0][s][j];
+        row[s] = v;
+        sum += v;
+        if (v < min_y[s]) min_y[s] = v;
+      }
       if (sum < best_sum_y) {
         best_sum_y = sum;
         dual_cols.seed_y = jp;
       }
     }
     for (int kp = 0; kp < n1; kp++) {
+      const int j = dual_cols.idx1[kp];
+      uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
       uint64_t sum = 0;
-      const uint64_t *const row = dual_cols.uv + (size_t)kp * stride;
-      for (int s = 0; s < sb_count; s++) sum += row[s];
+      for (int s = 0; s < sb_count; s++) {
+        const uint64_t v = mse[1][s][j];
+        row[s] = v;
+        sum += v;
+        if (v < min_uv[s]) min_uv[s] = v;
+      }
       if (sum < best_sum_uv) {
         best_sum_uv = sum;
         dual_cols.seed_uv = kp;

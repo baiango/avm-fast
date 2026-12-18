@@ -800,6 +800,9 @@ void av2_make_default_subpel_ms_params(SUBPEL_MOTION_SEARCH_PARAMS *ms_params,
 
   ms_params->var_params.w = block_size_wide[bsize];
   ms_params->var_params.h = block_size_high[bsize];
+  ms_params->var_params.is_leaf_frame =
+      get_frame_update_type(&cpi->gf_group) == LF_UPDATE;
+  ms_params->var_params.is_boosted_frame = frame_is_kf_gf_arf(cpi);
 
   // Ref and src buffers
   MSBuffers *ms_buffers = &ms_params->var_params.ms_buffers;
@@ -5232,6 +5235,7 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                       (this_mv.row & 7) == 0 && (this_mv.col & 7) == 0 &&
                       av2_is_subpelmv_in_range(mv_limits, left_mv) &&
                       av2_is_subpelmv_in_range(mv_limits, right_mv);
+  const unsigned int center_cost = *besterr;
   if (fuse_lr) {
     unsigned int var_l, sse_l, var_r, sse_r;
     estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
@@ -5394,6 +5398,17 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
     }
   }
 
+  const unsigned int axis_best_h = left < right ? left : right;
+  const unsigned int axis_best_v = up < down ? up : down;
+  const int64_t center4 = (int64_t)center_cost * 4;
+  const uint64_t center2 = (uint64_t)center_cost * 2;
+  const int isolated_leaf_axis =
+      var_params->is_leaf_frame &&
+      ((((int64_t)axis_best_h * 5 < center4) &&
+        ((uint64_t)up > center2 && (uint64_t)down > center2)) ||
+       (((int64_t)axis_best_v * 5 < center4) &&
+        ((uint64_t)left > center2 && (uint64_t)right > center2)));
+
   const MV diag_step = get_best_diag_step(hstep, left, right, up, down);
   const MV diag_mv = { this_mv.row + diag_step.row,
                        this_mv.col + diag_step.col };
@@ -5403,9 +5418,10 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
   // a diagonal whose MV price already reaches the incumbent cannot win. Keep
   // the short-circuit to block areas whose variance fits in a positive int.
   const int skip_diag =
-      iters == 1 && var_params->w * var_params->h <= 32768 &&
-      av2_is_subpelmv_in_range(mv_limits, diag_mv) &&
-      (unsigned int)mv_err_cost(diag_mv, mv_cost_params) >= *besterr;
+      isolated_leaf_axis ||
+      (iters == 1 && var_params->w * var_params->h <= 32768 &&
+       av2_is_subpelmv_in_range(mv_limits, diag_mv) &&
+       (unsigned int)mv_err_cost(diag_mv, mv_cost_params) >= *besterr);
   if (!skip_diag) {
     if (interior) {
       check_better_fast_unchecked(xd, cm, &diag_mv, best_mv, var_params,

@@ -400,6 +400,9 @@ typedef struct {
   // Source and reference buffers
   MSBuffers ms_buffers;
   int w, h;
+  // Frame-level flags for search pruning.
+  int is_leaf_frame;
+  int is_boosted_frame;
 } SUBPEL_SEARCH_VAR_PARAMS;
 
 // This struct holds subpixel motion search parameters that should be constant

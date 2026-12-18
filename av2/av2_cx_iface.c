@@ -830,6 +830,23 @@ struct avm_codec_alg_priv {
   avm_img_fmt_t hbd_img_fmt;
   char *vmaf_model_path_owned;
   char *film_grain_table_filename_owned;
+  // Configuration generation and cached crop-alignment validation.
+  unsigned int config_generation;
+  struct {
+    int valid;
+    unsigned int generation;
+    int width;
+    int height;
+    int subsampling_x;
+    int subsampling_y;
+    int monochrome;
+    int max_frame_width;
+    int max_frame_height;
+    int crop_left;
+    int crop_right;
+    int crop_top;
+    int crop_bottom;
+  } crop_align_cache;
   avm_codec_pts_t ts_cache_end_pts;
   int64_t ts_cache_end_tick;
   int64_t ts_cache_ratio_num;
@@ -2212,6 +2229,7 @@ static avm_codec_err_t encoder_set_config(avm_codec_alg_priv_t *ctx,
       av2_change_config(ctx->cpi_lap, &ctx->oxcf);
     }
     apply_init_reporting_flags(ctx);
+    ctx->config_generation++;
   }
 
   if (force_key) ctx->next_frame_flags |= AVM_EFLAG_FORCE_KF;
@@ -2320,6 +2338,7 @@ static avm_codec_err_t update_extra_cfg(avm_codec_alg_priv_t *ctx,
       av2_change_config(ctx->cpi_lap, &ctx->oxcf);
     }
     apply_init_reporting_flags(ctx);
+    ctx->config_generation++;
   }
   return res;
 }
@@ -4107,8 +4126,43 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       // The coded subsampling is only settled by av2_check_initial_width()
       // above, so the cropping window's chroma alignment can only be checked
       // from here on.
-      av2_validate_crop_window_chroma_alignment(cpi, cpi->common.width,
-                                                cpi->common.height);
+      const SequenceHeader *const seq_params = &cpi->common.seq_params;
+      const struct CropWindow *const crop_conf = &seq_params->conf;
+      if (crop_conf->conf_win_enabled_flag) {
+        if (!ctx->crop_align_cache.valid ||
+            ctx->crop_align_cache.generation != ctx->config_generation ||
+            ctx->crop_align_cache.width != cpi->common.width ||
+            ctx->crop_align_cache.height != cpi->common.height ||
+            ctx->crop_align_cache.subsampling_x != seq_params->subsampling_x ||
+            ctx->crop_align_cache.subsampling_y != seq_params->subsampling_y ||
+            ctx->crop_align_cache.monochrome != seq_params->monochrome ||
+            ctx->crop_align_cache.max_frame_width !=
+                seq_params->max_frame_width ||
+            ctx->crop_align_cache.max_frame_height !=
+                seq_params->max_frame_height ||
+            ctx->crop_align_cache.crop_left != crop_conf->conf_win_left_offset ||
+            ctx->crop_align_cache.crop_right !=
+                crop_conf->conf_win_right_offset ||
+            ctx->crop_align_cache.crop_top != crop_conf->conf_win_top_offset ||
+            ctx->crop_align_cache.crop_bottom !=
+                crop_conf->conf_win_bottom_offset) {
+          av2_validate_crop_window_chroma_alignment(cpi, cpi->common.width,
+                                                    cpi->common.height);
+          ctx->crop_align_cache.valid = 1;
+          ctx->crop_align_cache.generation = ctx->config_generation;
+          ctx->crop_align_cache.width = cpi->common.width;
+          ctx->crop_align_cache.height = cpi->common.height;
+          ctx->crop_align_cache.subsampling_x = seq_params->subsampling_x;
+          ctx->crop_align_cache.subsampling_y = seq_params->subsampling_y;
+          ctx->crop_align_cache.monochrome = seq_params->monochrome;
+          ctx->crop_align_cache.max_frame_width = seq_params->max_frame_width;
+          ctx->crop_align_cache.max_frame_height = seq_params->max_frame_height;
+          ctx->crop_align_cache.crop_left = crop_conf->conf_win_left_offset;
+          ctx->crop_align_cache.crop_right = crop_conf->conf_win_right_offset;
+          ctx->crop_align_cache.crop_top = crop_conf->conf_win_top_offset;
+          ctx->crop_align_cache.crop_bottom = crop_conf->conf_win_bottom_offset;
+        }
+      }
 
       // Store the original flags in to the frame buffer. Will extract the
       // key frame flag when we actually encode this frame.

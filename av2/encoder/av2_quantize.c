@@ -668,10 +668,8 @@ void av2_highbd_quantize_fp_c(const int use_tcq_deadzone_boost,
 }
 
 static void invert_quant(int32_t *quant, int32_t *shift, int d) {
-  uint32_t t;
-  int l;
-  t = d;
-  for (l = 0; t > 1; l++) t >>= 1;
+  const uint32_t t = (uint32_t)d;
+  const int l = 31 - __builtin_clz(t | 1u);
   // Alternative with uint64_t:
   // const int m2 = (int)(1 + ((uint64_t)1 << (16 + l)) / d);
   const int lcap = AVMMIN(l, 15);

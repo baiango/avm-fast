@@ -1306,38 +1306,6 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
            sizeof(int32_t) * (MHCCP_NUM_PARAMS) * (MHCCP_NUM_PARAMS));
     memset(Ty, 0x00, sizeof(int32_t) * (MHCCP_NUM_PARAMS));
     memset(C, 0x00, sizeof(C));
-    int used_count = count;
-    int sample_step = 1;
-    if (av2_mhccp_trial_approx && xd->bd <= 10 && count >= 16) {
-      // In encoder trials, when the training band is stationary (matching
-      // mean and variance between its two halves), fit the model from the
-      // nearest two lines' worth of samples only.
-      const int c0 = count / 2;
-      const int c1 = count - c0;
-      int64_t sy0 = 0, sy1 = 0, syy0 = 0, syy1 = 0;
-      for (int r = 0; r < c0; ++r) {
-        const int64_t y = YCb[r];
-        sy0 += y;
-        syy0 += y * y;
-      }
-      for (int r = c0; r < count; ++r) {
-        const int64_t y = YCb[r];
-        sy1 += y;
-        syy1 += y * y;
-      }
-      const int64_t m0 = sy0 / c0;
-      const int64_t m1 = sy1 / c1;
-      const int64_t v0 = syy0 * c0 - sy0 * sy0;
-      const int64_t v1 = syy1 * c1 - sy1 * sy1;
-      const int64_t v0s = v0 * c1 * c1;
-      const int64_t v1s = v1 * c0 * c0;
-      const int64_t vdiff = v0s > v1s ? v0s - v1s : v1s - v0s;
-      if ((m0 > m1 ? m0 - m1 : m1 - m0) <= 4 &&
-          vdiff * 4 <= v0s + v1s) {
-        sample_step = 2;
-        used_count = (count + 1) / 2;
-      }
-    }
     int used_bins = 0;
     if (av2_mhccp_trial_approx && xd->bd <= 10) {
       // Screen encoder trials by grouping nearby (linear, nonlinear) luma
@@ -1353,7 +1321,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
       memset(bsy, 0, sizeof(bsy));
       const int shift = xd->bd - 4;
       int occupied = 0;
-      for (int r = 0; r < count; r += sample_step) {
+      for (int r = 0; r < count; ++r) {
         const int a0 = A[0][r] >> shift;
         const int a1 = A[1][r] >> shift;
         const int idx = (a0 << 4) + a1;
@@ -1363,7 +1331,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
         bsn[idx] += A[1][r];
         bsy[idx] += YCb[r];
       }
-      if (occupied <= 64 && used_count >= occupied * 3) {
+      if (occupied <= 64 && count >= occupied * 3) {
         used_bins = 1;
         for (int idx = 0; idx < MH_BIN_NUM; ++idx) {
           const int c = bcnt[idx];
@@ -1389,7 +1357,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
           int16_t *col0 = A[coli0];
           int16_t *col1 = A[coli1];
 
-          for (int rowi = 0; rowi < count; rowi += sample_step) {
+          for (int rowi = 0; rowi < count; ++rowi) {
             ATA[coli0][coli1] += col0[rowi] * col1[rowi];
           }
         }
@@ -1398,7 +1366,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
       for (int coli = 0; coli < (MHCCP_NUM_PARAMS); ++coli) {
         int16_t *col = A[coli];
 
-        for (int rowi = 0; rowi < count; rowi += sample_step) {
+        for (int rowi = 0; rowi < count; ++rowi) {
           Ty[coli] += col[rowi] * YCb[rowi];
         }
       }
@@ -1406,7 +1374,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
 
     // Scale the matrix and vector to selected dynamic range
     int matrixShift =
-        (MHCCP_DECIM_BITS + 6) - 2 * xd->bd - avm_ceil_log2(used_count);
+        (MHCCP_DECIM_BITS + 6) - 2 * xd->bd - avm_ceil_log2(count);
 
     if (matrixShift > 0) {
       for (int coli0 = 0; coli0 < MHCCP_NUM_PARAMS; coli0++)

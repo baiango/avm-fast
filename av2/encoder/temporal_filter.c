@@ -1799,6 +1799,60 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   return diff;
 }
 
+// Per-encoder-context cache of the last temporal-filter noise estimate. A
+// single encoder is active in the serial profile; the pointer and geometry
+// checks prevent reusing an estimate from a different context or format.
+typedef struct {
+  const AV2_COMP *cpi;
+  int valid;
+  int num_planes;
+  int bit_depth;
+  int width;
+  int height;
+  double hp[MAX_MB_PLANE];
+  double mean[MAX_MB_PLANE];
+  double noise[MAX_MB_PLANE];
+} TFNoiseCache;
+
+static TFNoiseCache tf_noise_cache = { NULL, 0, 0, 0, 0, 0, { 0 }, { 0 },
+                                       { 0 } };
+
+static void tf_plane_highpass_stats(const YV12_BUFFER_CONFIG *frame,
+                                    int plane, double *hp, double *mean) {
+  const int is_y_plane = (plane == 0);
+  const int height = frame->crop_heights[is_y_plane ? 0 : 1];
+  const int width = frame->crop_widths[is_y_plane ? 0 : 1];
+  const int stride = frame->strides[is_y_plane ? 0 : 1];
+  const uint16_t *const src = frame->buffers[plane];
+  int64_t hp_sum = 0;
+  int64_t mean_sum = 0;
+  int count = 0;
+  const int step = 16;
+  for (int y = step; y + step <= height; y += step) {
+    const uint16_t *const row = src + y * stride;
+    const uint16_t *const top = row - stride;
+    const uint16_t *const bot = row + stride;
+    for (int x = step; x + step <= width; x += step) {
+      const int c = row[x];
+      hp_sum += abs(4 * c - row[x - 1] - row[x + 1] - top[x] - bot[x]);
+      mean_sum += c;
+      ++count;
+    }
+  }
+  if (count > 0) {
+    *hp = (double)hp_sum / count;
+    *mean = (double)mean_sum / count;
+  } else {
+    *hp = 0.0;
+    *mean = 0.0;
+  }
+}
+
+static int tf_stats_within_two_percent(double cur, double prev) {
+  const double denom = AVMMAX(AVMMAX(fabs(cur), fabs(prev)), 1.0);
+  return fabs(cur - prev) <= 0.02 * denom;
+}
+
 /*!\brief Setups the frame buffer for temporal filtering. This fuction
  * determines how many frames will be used for temporal filtering and then
  * groups them into a buffer. This function will also estimate the noise level
@@ -1869,9 +1923,38 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
   assert(to_filter_buf != NULL);
   const YV12_BUFFER_CONFIG *to_filter_frame = &to_filter_buf->img;
   const int num_planes = av2_num_planes(&cpi->common);
+  const int bit_depth = cpi->common.seq_params.bit_depth;
+  const int cache_match =
+      tf_noise_cache.valid && tf_noise_cache.cpi == cpi &&
+      tf_noise_cache.num_planes == num_planes &&
+      tf_noise_cache.bit_depth == bit_depth &&
+      tf_noise_cache.width == cpi->common.width &&
+      tf_noise_cache.height == cpi->common.height;
+  double hp_cur[MAX_MB_PLANE];
+  double mean_cur[MAX_MB_PLANE];
   for (int plane = 0; plane < num_planes; ++plane) {
-    noise_levels[plane] = av2_estimate_noise_from_single_plane(
-        to_filter_frame, plane, cpi->common.seq_params.bit_depth);
+    tf_plane_highpass_stats(to_filter_frame, plane, &hp_cur[plane],
+                            &mean_cur[plane]);
+    if (cache_match &&
+        tf_stats_within_two_percent(hp_cur[plane], tf_noise_cache.hp[plane]) &&
+        tf_stats_within_two_percent(mean_cur[plane],
+                                    tf_noise_cache.mean[plane])) {
+      noise_levels[plane] = tf_noise_cache.noise[plane];
+    } else {
+      noise_levels[plane] = av2_estimate_noise_from_single_plane(
+          to_filter_frame, plane, bit_depth);
+    }
+  }
+  tf_noise_cache.cpi = cpi;
+  tf_noise_cache.valid = 1;
+  tf_noise_cache.num_planes = num_planes;
+  tf_noise_cache.bit_depth = bit_depth;
+  tf_noise_cache.width = cpi->common.width;
+  tf_noise_cache.height = cpi->common.height;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    tf_noise_cache.hp[plane] = hp_cur[plane];
+    tf_noise_cache.mean[plane] = mean_cur[plane];
+    tf_noise_cache.noise[plane] = noise_levels[plane];
   }
   // Get quantization factor.
   const int q = get_q(cpi);

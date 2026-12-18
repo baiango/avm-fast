@@ -520,46 +520,10 @@ static AVM_INLINE void collect_mv_stats_tile(MV_STATS *mv_stats,
   const int mi_col_start = tile_info->mi_col_start;
   const int mi_col_end = tile_info->mi_col_end;
   const int sb_size_mi = cm->mib_size;
-  const int sb_rows_total =
-      (mi_row_end - mi_row_start + sb_size_mi - 1) / sb_size_mi;
-  const int sb_cols_total =
-      (mi_col_end - mi_col_start + sb_size_mi - 1) / sb_size_mi;
-  int sb_r = 0;
-  for (int mi_row = mi_row_start; mi_row < mi_row_end;
-       mi_row += sb_size_mi, ++sb_r) {
-    int sb_c = 0;
-    for (int mi_col = mi_col_start; mi_col < mi_col_end;
-         mi_col += sb_size_mi, ++sb_c) {
-      const int edge_group =
-          (sb_r | 3) >= sb_rows_total || (sb_c | 3) >= sb_cols_total;
-      int weight = 1;
-      if (!edge_group) {
-        if ((sb_r & 1) != 0 || (sb_c & 1) != 0) continue;
-        weight = 4;
-      }
+  for (int mi_row = mi_row_start; mi_row < mi_row_end; mi_row += sb_size_mi) {
+    for (int mi_col = mi_col_start; mi_col < mi_col_end; mi_col += sb_size_mi) {
       const SB_INFO *sb_info = av2_get_sb_info(cm, mi_row, mi_col);
-      if (weight == 1) {
-        collect_mv_stats_sb(mv_stats, cpi, sb_info->ptree_root[0]);
-      } else {
-        MV_STATS sb_stats;
-        av2_zero(sb_stats);
-        collect_mv_stats_sb(&sb_stats, cpi, sb_info->ptree_root[0]);
-        mv_stats->inter_count += sb_stats.inter_count * weight;
-        mv_stats->intra_count += sb_stats.intra_count * weight;
-        mv_stats->default_mvs += sb_stats.default_mvs * weight;
-        for (int i = 0; i < 4; ++i)
-          mv_stats->mv_joint_count[i] += sb_stats.mv_joint_count[i] * weight;
-        mv_stats->last_bit_zero += sb_stats.last_bit_zero * weight;
-        mv_stats->last_bit_nonzero += sb_stats.last_bit_nonzero * weight;
-        mv_stats->total_mv_rate += sb_stats.total_mv_rate * weight;
-        mv_stats->hp_total_mv_rate += sb_stats.hp_total_mv_rate * weight;
-        mv_stats->lp_total_mv_rate += sb_stats.lp_total_mv_rate * weight;
-        mv_stats->horz_text += sb_stats.horz_text * weight;
-        mv_stats->vert_text += sb_stats.vert_text * weight;
-        mv_stats->diag_text += sb_stats.diag_text * weight;
-        for (int i = 0; i < NUM_MV_PRECISIONS; ++i)
-          mv_stats->precision_count[i] += sb_stats.precision_count[i] * weight;
-      }
+      collect_mv_stats_sb(mv_stats, cpi, sb_info->ptree_root[0]);
     }
   }
 }

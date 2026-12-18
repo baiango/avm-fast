@@ -2415,6 +2415,50 @@ static int count_colors_detector(const uint16_t *src, int stride, int rows,
   const int shift = bit_depth - 8;
   uint8_t colors[4];
   int num_colors = 0;
+#if defined(__aarch64__)
+  const uint16x8_t limit = vdupq_n_u16(256);
+  for (int r = 0; r < rows; ++r) {
+    const uint16_t *const row = src + r * stride;
+    int c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      uint16x8_t v = vld1q_u16(row + c);
+      if (shift == 2) {
+        v = vshrq_n_u16(v, 2);
+      } else if (shift == 4) {
+        v = vshrq_n_u16(v, 4);
+      } else if (shift != 0) {
+        v = vshlq_u16(v, vdupq_n_s16((int16_t)-shift));
+      }
+      // Lanes at or above 256 are skipped as in the scalar path.
+      uint16x8_t handled = vcgeq_u16(v, limit);
+      for (int k = 0; k < num_colors; ++k) {
+        handled = vorrq_u16(handled, vceqq_u16(v, vdupq_n_u16(colors[k])));
+      }
+      uint16x8_t pending_mask = vmvnq_u16(handled);
+      uint64_t pending =
+          vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(pending_mask, 8)), 0);
+      while (pending) {
+        // Visit the first unseen lane in row order.
+        const int lane = __builtin_ctzll(pending) >> 3;
+        const uint8_t this_val = (uint8_t)(row[c + lane] >> shift);
+        if (num_colors == 4) return 5;
+        colors[num_colors++] = this_val;
+        const uint16x8_t eq = vceqq_u16(v, vdupq_n_u16(this_val));
+        pending &= ~vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(eq, 8)), 0);
+      }
+    }
+    for (; c < cols; ++c) {
+      const int this_val = row[c] >> shift;
+      if (this_val >= 256) continue;
+      int k = 0;
+      while (k < num_colors && colors[k] != this_val) ++k;
+      if (k == num_colors) {
+        if (num_colors == 4) return 5;
+        colors[num_colors++] = (uint8_t)this_val;
+      }
+    }
+  }
+#else
   for (int r = 0; r < rows; ++r) {
     const uint16_t *const row = src + r * stride;
     for (int c = 0; c < cols; ++c) {
@@ -2428,6 +2472,7 @@ static int count_colors_detector(const uint16_t *src, int stride, int rows,
       }
     }
   }
+#endif
   return num_colors;
 }
 

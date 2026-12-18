@@ -568,6 +568,8 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
   // Collect RD stats for alpha values other than zero in CFL_PRED_U.
   for (int pn_sign = CFL_SIGN_NEG; pn_sign < CFL_SIGNS; pn_sign++) {
     int progress = 0;
+    int clip_losses = 0;
+    int clip_sat_ref = 0;
     for (int c = 0; c < CFL_ALPHABET_SIZE; c++) {
       int flag = 0;
       if (c > 2 && progress < c) break;
@@ -616,6 +618,20 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
         best_rd = this_rd;
         best_joint_sign = joint_sign;
       }
+      if (av2_cfl_rd_trial_active()) {
+        const int alpha_u_q3 =
+            (pn_sign == CFL_SIGN_NEG ? -1 : 1) * (c + 1) *
+            (1 << CFL_ADD_BITS_ALPHA);
+        const int sat =
+            av2_cfl_clip_saturation(&xd->cfl, AVM_PLANE_U, alpha_u_q3, xd->bd);
+        if (flag == 0) {
+          if (clip_losses == 0) clip_sat_ref = sat;
+          ++clip_losses;
+          if (clip_losses >= 2 && sat > clip_sat_ref) break;
+        } else {
+          clip_losses = 0;
+        }
+      }
       progress += flag;
     }
   }
@@ -627,6 +643,8 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
   // the best_joint_sign.
   for (int joint_sign = 0; joint_sign < CFL_JOINT_SIGNS; joint_sign++) {
     int progress = 0;
+    int clip_losses = 0;
+    int clip_sat_ref = 0;
     for (int c = 0; c < CFL_ALPHABET_SIZE; c++) {
       int flag = 0;
       if (c > 2 && progress < c) break;
@@ -671,10 +689,25 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
       const int alpha_rate = mode_costs->cfl_cost[joint_sign][CFL_PRED_V][c];
       int64_t this_rd =
           RDCOST(x->rdmult, rd_stats.rate + alpha_rate, rd_stats.dist);
-      if (this_rd >= best_rd_uv[joint_sign][CFL_PRED_V]) continue;
+      const int alpha_v_q3 =
+          (v_sign == CFL_SIGN_ZERO
+               ? 0
+               : (v_sign == CFL_SIGN_NEG ? -1 : 1) * (c + 1) *
+                     (1 << CFL_ADD_BITS_ALPHA));
+      const int sat_v = av2_cfl_clip_saturation(&xd->cfl, AVM_PLANE_V,
+                                                alpha_v_q3, xd->bd);
+      if (this_rd >= best_rd_uv[joint_sign][CFL_PRED_V]) {
+        if (av2_cfl_rd_trial_active()) {
+          if (clip_losses == 0) clip_sat_ref = sat_v;
+          ++clip_losses;
+          if (clip_losses >= 2 && sat_v > clip_sat_ref) break;
+        }
+        continue;
+      }
       best_rd_uv[joint_sign][CFL_PRED_V] = this_rd;
       best_c[joint_sign][CFL_PRED_V] = c;
       flag = 2;
+      if (av2_cfl_rd_trial_active()) clip_losses = 0;
       if (best_rd_uv[joint_sign][CFL_PRED_U] == INT64_MAX) continue;
       this_rd += mode_rd + best_rd_uv[joint_sign][CFL_PRED_U];
       if (this_rd >= best_rd) continue;

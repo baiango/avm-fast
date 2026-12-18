@@ -17,7 +17,6 @@
 
 #include "av2/common/av2_common_int.h"
 #include "av2/common/intra_dip.h"
-#include "av2/common/intra_matrix.h"
 #include "av2/common/reconintra.h"
 
 /* AV2_INTRA_PROF=1: where intra mode RD spends its time. Two calls carry a
@@ -166,7 +165,6 @@ static void rd_pick_intra_dip_sby_modelrd(
     intra_model_rds[i].modelrd = INT64_MAX;
   }
 
-  av2_intra_dip_screen_set(1);
   for (int transpose = 0; transpose < num_transpose; ++transpose) {
     for (int ml_mode = 0; ml_mode < num_modes; ++ml_mode) {
       int mode = get_intra_dip_mode(transpose, ml_mode);
@@ -190,7 +188,6 @@ static void rd_pick_intra_dip_sby_modelrd(
       }
     }
   }
-  av2_intra_dip_screen_set(0);
 }
 #endif  // CONFIG_DIP_EXT_PRUNING
 

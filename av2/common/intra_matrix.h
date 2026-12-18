@@ -28,10 +28,6 @@ extern const uint16_t av2_intra_matrix_weights[][DIP_ROWS][DIP_COLS];
 void av2_intra_matrix_pred(const uint16_t *input, int mode, uint16_t *output,
                            int bd);
 
-// Encoder-only screening approximation (item 77): treated as enabled on the
-// calling thread around DIP coarse-mode ranking only.
-void av2_intra_dip_screen_set(int enable);
-
 #ifdef __cplusplus
 }  // extern "C"
 #endif

@@ -447,6 +447,66 @@ void av2_intra_dip_screen_set(int enable) {
   g_av2_dip_screen_enabled = enable;
 }
 
+typedef struct {
+  int active;
+  int single_tx;
+  int weak;
+  int stride;
+  const uint16_t *src;
+  int64_t best_error;
+} DipAnchorScreenState;
+
+static _Thread_local DipAnchorScreenState g_dip_anchor_state = { 0 };
+
+void av2_intra_dip_anchor_begin(const uint16_t *src, int stride, int bw,
+                                int bh, int single_tx) {
+  g_dip_anchor_state.active = 1;
+  g_dip_anchor_state.single_tx = single_tx;
+  g_dip_anchor_state.weak = 0;
+  g_dip_anchor_state.stride = stride;
+  g_dip_anchor_state.src = src;
+  g_dip_anchor_state.best_error = INT64_MAX;
+  (void)bw;
+  (void)bh;
+}
+
+void av2_intra_dip_anchor_end(void) {
+  g_dip_anchor_state.active = 0;
+  g_dip_anchor_state.weak = 0;
+  g_dip_anchor_state.best_error = INT64_MAX;
+}
+
+int av2_intra_dip_anchor_active(void) {
+  return g_dip_anchor_state.active && g_dip_anchor_state.single_tx;
+}
+
+const uint16_t *av2_intra_dip_anchor_src(void) {
+  return g_dip_anchor_state.src;
+}
+
+int av2_intra_dip_anchor_stride(void) {
+  return g_dip_anchor_state.stride;
+}
+
+int av2_intra_dip_anchor_check(int64_t error) {
+  if (!av2_intra_dip_anchor_active()) return 0;
+  if (g_dip_anchor_state.best_error != INT64_MAX &&
+      error > 2 * g_dip_anchor_state.best_error) {
+    g_dip_anchor_state.weak = 1;
+    return 1;
+  }
+  if (error < g_dip_anchor_state.best_error) {
+    g_dip_anchor_state.best_error = error;
+  }
+  return 0;
+}
+
+int av2_intra_dip_anchor_take_weak(void) {
+  const int weak = g_dip_anchor_state.weak;
+  g_dip_anchor_state.weak = 0;
+  return weak;
+}
+
 #if !defined(__aarch64__)
 static void av2_intra_matrix_pred_screen_c(const uint16_t *A,
                                            const uint16_t *B, uint16_t *C,

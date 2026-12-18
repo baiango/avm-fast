@@ -12,6 +12,8 @@
 #ifndef AVM_AV2_COMMON_INTRA_MATRIX_H_
 #define AVM_AV2_COMMON_INTRA_MATRIX_H_
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,9 +30,17 @@ extern const uint16_t av2_intra_matrix_weights[][DIP_ROWS][DIP_COLS];
 void av2_intra_matrix_pred(const uint16_t *input, int mode, uint16_t *output,
                            int bd);
 
-// Encoder-only screening approximation (item 77): treated as enabled on the
+// Encoder-only screening approximations (items 77 and 73): enabled on the
 // calling thread around DIP coarse-mode ranking only.
 void av2_intra_dip_screen_set(int enable);
+void av2_intra_dip_anchor_begin(const uint16_t *src, int stride, int bw,
+                                int bh, int single_tx);
+void av2_intra_dip_anchor_end(void);
+int av2_intra_dip_anchor_active(void);
+const uint16_t *av2_intra_dip_anchor_src(void);
+int av2_intra_dip_anchor_stride(void);
+int av2_intra_dip_anchor_check(int64_t error);
+int av2_intra_dip_anchor_take_weak(void);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -21,6 +21,7 @@
 #include "av2/common/pred_common.h"
 #include "av2/common/reconintra.h"
 #include "av2/common/intra_dip.h"
+#include "av2/common/intra_matrix.h"
 
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/model_rd.h"
@@ -420,6 +421,9 @@ static int64_t intra_model_yrd(const AV2_COMP *const cpi, MACROBLOCK *const x,
           }
         }
       }
+    }
+    if (av2_intra_dip_anchor_take_weak()) {
+      return INT64_MAX;
     }
     // RD estimation.
     model_rd_sb_fn[MODELRD_TYPE_INTRA](

@@ -14,10 +14,87 @@
 #include "config/avm_scale_rtcd.h"
 #include "config/avm_dsp_rtcd.h"
 #include "av2/common/reconinter.h"
+#include "avm_mem/avm_mem.h"
+#include <stdint.h>
 
 // Percentage threshold of number of blocks with available motion
 // projection in a frame to allow TIP mode
 #define TIP_ENABLE_COUNT_THRESHOLD 60
+
+typedef struct TipProjCache {
+  int valid;
+  const AV2_COMMON *cm;
+  const TPL_MV_REF *tpl_mvs;
+  int rows;
+  int cols;
+  int stride;
+  int sf[2];
+  unsigned int revision;
+  MV *mv;
+  size_t mv_capacity;
+} TipProjCache;
+
+static TipProjCache tip_proj_cache;
+static unsigned int tip_motion_field_revision = 0;
+
+static int tip_proj_cache_prepare(const AV2_COMMON *cm, int mvs_stride) {
+  if (cm->decoding || cm->tpl_mvs == NULL) return 0;
+  const TIP *tip_ref = &cm->tip_ref;
+  const int rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  if (mvs_stride < cols) return 0;
+  TipProjCache *const cache = &tip_proj_cache;
+  if (cache->valid && cache->cm == cm && cache->tpl_mvs == cm->tpl_mvs &&
+      cache->rows == rows && cache->cols == cols &&
+      cache->stride == mvs_stride &&
+      cache->sf[0] == tip_ref->ref_frames_offset_sf[0] &&
+      cache->sf[1] == tip_ref->ref_frames_offset_sf[1] &&
+      cache->revision == tip_motion_field_revision) {
+    return 1;
+  }
+  const size_t cells = (size_t)rows * (size_t)mvs_stride;
+  const size_t need = cells * 2;
+  if (need > cache->mv_capacity) {
+    avm_free(cache->mv);
+    cache->mv = NULL;
+    cache->mv_capacity = 0;
+    cache->valid = 0;
+    cache->mv = (MV *)avm_malloc(need * sizeof(*cache->mv));
+    if (cache->mv == NULL) return 0;
+    cache->mv_capacity = need;
+  }
+  const TPL_MV_REF *const tpl_base = cm->tpl_mvs;
+  for (int row = 0; row < rows; ++row) {
+    for (int col = 0; col < cols; ++col) {
+      const TPL_MV_REF *const tpl = tpl_base + (size_t)row * mvs_stride + col;
+      MV *const proj = cache->mv +
+                       ((size_t)row * mvs_stride + col) * 2;
+      if (tpl->mfmv0.as_int != 0 && tpl->mfmv0.as_int != INVALID_MV) {
+        tip_get_mv_projection(&proj[0], tpl->mfmv0.as_mv,
+                              tip_ref->ref_frames_offset_sf[0]);
+        tip_get_mv_projection(&proj[1], tpl->mfmv0.as_mv,
+                              tip_ref->ref_frames_offset_sf[1]);
+      } else {
+        proj[0].row = INT32_MIN;
+        proj[0].col = 0;
+        proj[1].row = INT32_MIN;
+        proj[1].col = 0;
+      }
+    }
+  }
+  cache->cm = cm;
+  cache->tpl_mvs = tpl_base;
+  cache->rows = rows;
+  cache->cols = cols;
+  cache->stride = mvs_stride;
+  cache->sf[0] = tip_ref->ref_frames_offset_sf[0];
+  cache->sf[1] = tip_ref->ref_frames_offset_sf[1];
+  cache->revision = tip_motion_field_revision;
+  cache->valid = 1;
+  return 1;
+}
 
 static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
                                             const int ref_frames_offset) {
@@ -242,6 +319,7 @@ static void tip_config_tip_parameter(AV2_COMMON *cm) {
 
 void av2_setup_tip_motion_field(AV2_COMMON *cm) {
   if (cm->features.tip_frame_mode) {
+    ++tip_motion_field_revision;
     tip_config_tip_parameter(cm);
     tip_temporal_scale_motion_field(cm, cm->tip_ref.ref_frames_offset);
     if (cm->features.allow_tip_hole_fill) {
@@ -814,6 +892,7 @@ static void tip_setup_tip_frame_row_planes(
   memset(zero_mv, 0, sizeof(zero_mv));
 
   const int step = (unit_blk_size >> TMVP_MI_SZ_LOG2);
+  const int use_proj_cache = tip_proj_cache_prepare(cm, mvs_stride);
   for (int blk_col = blk_col_start; blk_col < blk_col_end; blk_col += step) {
     const int tpl_offset = blk_row * mvs_stride;
     const TPL_MV_REF *tpl_mvs = tpl_mvs_base + tpl_offset;
@@ -830,7 +909,32 @@ static void tip_setup_tip_frame_row_planes(
 
     tpl_mvs = tpl_mvs + blk_col;
     MV mv[2];
-    if (tpl_mvs->mfmv0.as_int != 0 && tpl_mvs->mfmv0.as_int != INVALID_MV) {
+    const MV *proj = NULL;
+    if (use_proj_cache) {
+      proj = tip_proj_cache.mv +
+             ((size_t)blk_row * tip_proj_cache.stride + blk_col) * 2;
+      if (proj[0].row == INT32_MIN) proj = NULL;
+    }
+    if (use_proj_cache) {
+      if (proj != NULL) {
+        mv[0].row = (MV_COMP_DATA_TYPE)clamp(
+            proj[0].row + cm->tip_global_motion.as_mv.row, MV_LOW + 1,
+            MV_UPP - 1);
+        mv[0].col = (MV_COMP_DATA_TYPE)clamp(
+            proj[0].col + cm->tip_global_motion.as_mv.col, MV_LOW + 1,
+            MV_UPP - 1);
+        mv[1].row = (MV_COMP_DATA_TYPE)clamp(
+            proj[1].row + cm->tip_global_motion.as_mv.row, MV_LOW + 1,
+            MV_UPP - 1);
+        mv[1].col = (MV_COMP_DATA_TYPE)clamp(
+            proj[1].col + cm->tip_global_motion.as_mv.col, MV_LOW + 1,
+            MV_UPP - 1);
+      } else {
+        mv[0] = cm->tip_global_motion.as_mv;
+        mv[1] = cm->tip_global_motion.as_mv;
+      }
+    } else if (tpl_mvs->mfmv0.as_int != 0 &&
+               tpl_mvs->mfmv0.as_int != INVALID_MV) {
       tip_get_mv_projection(&mv[0], tpl_mvs->mfmv0.as_mv,
                             tip_ref->ref_frames_offset_sf[0]);
       tip_get_mv_projection(&mv[1], tpl_mvs->mfmv0.as_mv,

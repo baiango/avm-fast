@@ -1245,6 +1245,48 @@ static void tf_apply_temporal_filter_c_impl(
         share_luma_2x2 && plane != 0 && ss_y_shift == 1 && ss_x_shift == 1;
     const uint32_t *const plane_square_diff = square_diff + plane_offset;
 
+    // On chroma planes, skip the luma guide for subblocks where the local
+    // luma and chroma squared errors have negligible correlation. Saturated
+    // high-error luma edges keep the guide to avoid color bleed.
+    uint8_t skip_luma_subblock[16] = { 0 };
+    if (use_luma_2x2) {
+      const int cw = w >> 2;
+      const int ch = h >> 2;
+      for (int subblock_idx = 0; subblock_idx < 16; ++subblock_idx) {
+        const int y32 = subblock_idx >> 3;
+        const int rem = subblock_idx & 7;
+        const int y16 = (rem >> 1) & 1;
+        const int x16 = rem & 1;
+        const int xhalf = (rem >> 2) & 1;
+        const int r0 = y32 * (h >> 1) + y16 * ch;
+        const int c0 = xhalf * (w >> 1) + x16 * cw;
+        double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+        const int n = cw * ch;
+        for (int yy = 0; yy < ch; ++yy) {
+          const int row = (r0 + yy) * w + c0;
+          for (int xx = 0; xx < cw; ++xx) {
+            const double gx = (double)luma_2x2_sum[row + xx];
+            const double cy = (double)plane_square_diff[row + xx];
+            sx += gx;
+            sy += cy;
+            sxx += gx * gx;
+            syy += cy * cy;
+            sxy += gx * cy;
+          }
+        }
+        const double vx = n * sxx - sx * sx;
+        const double vy = n * syy - sy * sy;
+        const double cov = n * sxy - sx * sy;
+        if (vx > 0.0 && vy > 0.0) {
+          const double corr2 = (cov * cov) / (vx * vy);
+          const double luma_std = sqrt(vx / ((double)n * n));
+          if (corr2 < 0.04 && luma_std < 200.0) {
+            skip_luma_subblock[subblock_idx] = 1;
+          }
+        }
+      }
+    }
+
     // Spans whose block error alone saturates the scaled error at seven have
     // zero filter weight for every window energy. The saturated weight
     // computation below yields an integer weight of zero.
@@ -1304,6 +1346,10 @@ static void tf_apply_temporal_filter_c_impl(
         }
         const double block_error = (double)subblock_mses[subblock_idx];
         const double span_d_factor = d_factor[subblock_idx];
+        const int skip_luma_here =
+            use_luma_2x2 && skip_luma_subblock[subblock_idx];
+        const int chroma_only_norm_pixels =
+            TF_WINDOW_LENGTH * TF_WINDOW_LENGTH;
         for (int j = j_begin; j < j_end; ++j) {
           // non-local mean approach
           uint64_t sum_square_diff = vsum[j];
@@ -1313,7 +1359,9 @@ static void tf_apply_temporal_filter_c_impl(
           // will be more accurate.
           if (plane != 0) {
             if (use_luma_2x2) {
-              sum_square_diff += luma_2x2_sum[i * w + j];
+              if (!skip_luma_here) {
+                sum_square_diff += luma_2x2_sum[i * w + j];
+              }
             } else {
               for (int ii = 0; ii < (1 << ss_y_shift); ++ii) {
                 for (int jj = 0; jj < (1 << ss_x_shift); ++jj) {
@@ -1337,7 +1385,8 @@ static void tf_apply_temporal_filter_c_impl(
           } else {
             // Combine window error and block error, and normalize it.
             const double window_error =
-                (double)sum_square_diff / num_ref_pixels;
+                (double)sum_square_diff /
+                (skip_luma_here ? chroma_only_norm_pixels : num_ref_pixels);
             const double combined_error =
                 weight_factor * window_error + block_error * inv_factor;
 

@@ -3085,6 +3085,7 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   // restricting the mask cannot change any earlier decision.
   TxCache *tx_cache = NULL;
   uint64_t tx_cache_key = 0;
+  TxCacheTicket tx_cache_ticket = { .slot = -1 };
   int tx_cache_hit = 0;
   TX_TYPE tx_cache_winner = MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(DCT_DCT);
   if (tx_sf->use_tx_result_cache && plane == AVM_PLANE_Y && !dc_only_blk) {
@@ -3104,7 +3105,8 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
                                 cm->features.reduced_tx_set_used),
         av2_use_qmatrix(&cm->quant_params, xd, mbmi->segment_id), x->rdmult,
         x->apply_dry_pass_shortcuts);
-    const int cached = av2_tx_cache_lookup(tx_cache, tx_cache_key);
+    const int cached = av2_tx_cache_lookup(tx_cache, tx_cache_key,
+                                           &tx_cache_ticket);
     if (cached >= 0) {
       tx_cache_hit = 1;
       tx_cache_winner.packed_tx_type = (uint16_t)cached;
@@ -3281,7 +3283,8 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
 
   if (tx_cache != NULL && best_rd != INT64_MAX &&
       !(best_eob == 1 && best_tx_type.primary_tx != DCT_DCT && !is_inter)) {
-    av2_tx_cache_store(tx_cache, tx_cache_key, best_tx_type.packed_tx_type);
+    av2_tx_cache_store(tx_cache, tx_cache_key, best_tx_type.packed_tx_type,
+                       &tx_cache_ticket);
   }
 
   best_rd_stats->skip_txfm = best_eob == 0;

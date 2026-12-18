@@ -59,6 +59,15 @@ typedef struct {
   uint32_t scope;  // current scope; bumped by av2_tx_cache_new_scope()
 } TxCache;
 
+/*! Checked lookup token for the immediate caller's following store. */
+typedef struct {
+  const TxCache *cache;
+  uint64_t key;
+  uint64_t mutation;
+  uint32_t scope;
+  int slot;
+} TxCacheTicket;
+
 /*! Folds the remaining state that can flip which candidate wins into the seed
  *  \c h and returns the final, never-zero cache key. \c is_dry_pass keeps the
  *  fast two-pass dry pass, which searches fewer tx types, apart from the rest.
@@ -74,10 +83,12 @@ void av2_tx_cache_new_scope(TxCache *cache);
 /*! Returns the winning tx_type cached for \c key in the current scope, or -1
  *  on a miss.
  */
-int av2_tx_cache_lookup(const TxCache *cache, uint64_t key);
+int av2_tx_cache_lookup(const TxCache *cache, uint64_t key,
+                        TxCacheTicket *ticket);
 
 /*! Stores \c winner as the result for \c key in the current scope. */
-void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner);
+void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner,
+                        const TxCacheTicket *ticket);
 
 #ifdef __cplusplus
 }  // extern "C"

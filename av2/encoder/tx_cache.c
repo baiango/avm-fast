@@ -152,30 +152,21 @@ AVM_NO_UNSIGNED_OVERFLOW_CHECK uint64_t av2_tx_cache_mix(
 
 #undef AVM_NO_UNSIGNED_OVERFLOW_CHECK
 
-typedef struct {
-  const TxCache *cache;
-  uint64_t key;
-  uint32_t scope;
-  uint64_t mutation;
-  int slot;
-} TxCachePendingStore;
-
-static _Thread_local TxCachePendingStore tx_cache_pending;
 static _Thread_local uint64_t tx_cache_mutation;
 
 static AVM_INLINE void tx_cache_set_pending_miss(const TxCache *cache,
-                                                 uint64_t key, int slot) {
-  tx_cache_pending.cache = cache;
-  tx_cache_pending.key = key;
-  tx_cache_pending.scope = cache->scope;
-  tx_cache_pending.mutation = tx_cache_mutation;
-  tx_cache_pending.slot = slot;
+                                                 uint64_t key, int slot,
+                                                 TxCacheTicket *ticket) {
+  ticket->cache = cache;
+  ticket->key = key;
+  ticket->scope = cache->scope;
+  ticket->mutation = tx_cache_mutation;
+  ticket->slot = slot;
 }
 
 void av2_tx_cache_new_scope(TxCache *cache) {
   ++cache->scope;
   ++tx_cache_mutation;
-  tx_cache_pending.slot = -1;
   if (cache->scope >= TX_CACHE_TAG_EPOCH_MASK) {
     // The epoch would wrap, which would also start reusing old tags: clear
     // the table and start over. Cleared tags are virgin (0), not stale.
@@ -205,17 +196,18 @@ static AVM_INLINE uint32_t tx_cache_cmp_masks(uint32x4_t epoch_cmp,
 // Cached winning tx_type for the current scope, or -1 on a miss. A
 // never-written slot (tag 0) ends the probe: no store for this scope can have
 // walked past it.
-int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
+int av2_tx_cache_lookup(const TxCache *cache, uint64_t key,
+                        TxCacheTicket *ticket) {
   const uint32_t epoch = cache->scope + 1;
   const uint32_t fp = (uint32_t)(key >> (64 - TX_CACHE_TAG_FP_BITS));
   const uint32_t tag = (epoch << TX_CACHE_TAG_FP_BITS) | fp;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
-  tx_cache_pending.slot = -1;
+  ticket->slot = -1;
   // The home slot dominates both hits and virgin misses: handle it directly
   // before probing the rest of the window.
   const uint32_t home_tag = cache->tags[idx];
   if (home_tag == 0) {
-    tx_cache_set_pending_miss(cache, key, (int)idx);
+    tx_cache_set_pending_miss(cache, key, (int)idx, ticket);
     return -1;
   }
   if (home_tag == tag && cache->keys[idx] == key) return cache->winners[idx];
@@ -253,12 +245,12 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
       if (empty) {
         if (first_free < 0)
           first_free = (int)idx + base + __builtin_ctz(empty);
-        tx_cache_set_pending_miss(cache, key, first_free);
+        tx_cache_set_pending_miss(cache, key, first_free, ticket);
         return -1;
       }
     }
     tx_cache_set_pending_miss(cache, key,
-                              first_free >= 0 ? first_free : (int)idx);
+                              first_free >= 0 ? first_free : (int)idx, ticket);
     return -1;
   }
 #endif
@@ -268,7 +260,8 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
     const uint32_t slot_tag = cache->tags[slot];
     if (slot_tag == 0) {
       tx_cache_set_pending_miss(cache, key,
-                                first_free >= 0 ? first_free : (int)slot);
+                                first_free >= 0 ? first_free : (int)slot,
+                                ticket);
       return -1;
     }
     if (slot_tag == tag && cache->keys[slot] == key)
@@ -278,28 +271,27 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
       first_free = (int)slot;
   }
   tx_cache_set_pending_miss(cache, key,
-                            first_free >= 0 ? first_free : (int)idx);
+                            first_free >= 0 ? first_free : (int)idx, ticket);
   return -1;
 }
 
 // Takes the first slot in the window that is free, stale, or already this key.
-void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner) {
+void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner,
+                        const TxCacheTicket *ticket) {
   const uint32_t epoch = cache->scope + 1;
   const uint32_t fp = (uint32_t)(key >> (64 - TX_CACHE_TAG_FP_BITS));
   const uint32_t tag = (epoch << TX_CACHE_TAG_FP_BITS) | fp;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
-  if (tx_cache_pending.slot >= 0 && tx_cache_pending.cache == cache &&
-      tx_cache_pending.key == key && tx_cache_pending.scope == cache->scope &&
-      tx_cache_pending.mutation == tx_cache_mutation) {
-    const int slot = tx_cache_pending.slot;
+  if (ticket->slot >= 0 && ticket->cache == cache &&
+      ticket->key == key && ticket->scope == cache->scope &&
+      ticket->mutation == tx_cache_mutation) {
+    const int slot = ticket->slot;
     cache->keys[slot] = key;
     cache->winners[slot] = winner;
     cache->tags[slot] = tag;
-    tx_cache_pending.slot = -1;
     ++tx_cache_mutation;
     return;
   }
-  tx_cache_pending.slot = -1;
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
     const uint32_t slot = (idx + p) & TX_CACHE_MASK;
     if ((cache->tags[slot] >> TX_CACHE_TAG_FP_BITS) != epoch ||

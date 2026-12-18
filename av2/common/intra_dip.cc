@@ -165,33 +165,6 @@ extern "C" void av2_highbd_intra_dip_predictor(int mode, uint16_t *dst,
 
   av2_intra_matrix_pred(ml_input, iml_mode, ml_output, bd);
 
-  if (av2_intra_dip_anchor_active()) {
-    const int screen_bw_log2 = bw_log2;
-    const int screen_bh_log2 = bh_log2;
-    if (screen_bw_log2 >= 3 && screen_bh_log2 >= 3) {
-      const int mx = 1 << (screen_bw_log2 - 3);
-      const int my = 1 << (screen_bh_log2 - 3);
-      const uint16_t *const src = av2_intra_dip_anchor_src();
-      const int stride = av2_intra_dip_anchor_stride();
-      int64_t err = 0;
-      for (int i = 0; i < 8; ++i) {
-        const int sy = (i + 1) * my - 1;
-        for (int j = 0; j < 8; ++j) {
-          const int sx = (j + 1) * mx - 1;
-          const int anchor = transpose ? ml_output[j * 8 + i]
-                                       : ml_output[i * 8 + j];
-          const int d = anchor - (int)src[sy * stride + sx];
-          err += (int64_t)d * d;
-        }
-      }
-      if (av2_intra_dip_anchor_check(err)) {
-        // Weak candidate: omit full interpolation; the caller drops its
-        // coarse model RD and finalists are re-evaluated with full paths.
-        return;
-      }
-    }
-  }
-
 #if CONFIG_DIP_EXT_PRUNING
   // Collect DIP input features for ML pruning.
   if (mode == 0) {

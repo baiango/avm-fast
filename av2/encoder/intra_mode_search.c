@@ -166,14 +166,6 @@ static void rd_pick_intra_dip_sby_modelrd(
     intra_model_rds[i].modelrd = INT64_MAX;
   }
 
-  const TX_SIZE screen_tx_size =
-      tx_size_from_tx_mode(bsize, x->txfm_search_params.tx_mode_search_type);
-  const int screen_single_tx =
-      block_size_wide[bsize] == tx_size_wide[screen_tx_size] &&
-      block_size_high[bsize] == tx_size_high[screen_tx_size];
-  av2_intra_dip_anchor_begin(x->plane[0].src.buf, x->plane[0].src.stride,
-                             block_size_wide[bsize], block_size_high[bsize],
-                             screen_single_tx);
   av2_intra_dip_screen_set(1);
   for (int transpose = 0; transpose < num_transpose; ++transpose) {
     for (int ml_mode = 0; ml_mode < num_modes; ++ml_mode) {
@@ -199,7 +191,6 @@ static void rd_pick_intra_dip_sby_modelrd(
     }
   }
   av2_intra_dip_screen_set(0);
-  av2_intra_dip_anchor_end();
 }
 #endif  // CONFIG_DIP_EXT_PRUNING
 

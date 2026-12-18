@@ -447,8 +447,8 @@ static AVM_INLINE int perform_k_means_palette_search(
       centroids[i] = lb + (2 * i + 1) * (ub - lb) / n / 2;
     }
     if (num_levels < data_points) {
-      av2_k_means_weighted(data, centroids, color_map, levels, weights,
-                           num_levels, data_points, n, 1, max_itr);
+      av2_k_means_weighted(data, pixel_level_ids, centroids, color_map, levels,
+                           weights, num_levels, data_points, n, 1, max_itr);
     } else {
       av2_k_means(data, centroids, color_map, data_points, n, 1, max_itr);
     }
@@ -534,18 +534,6 @@ void av2_rd_pick_palette_intra_sby(
     int *const data = x->palette_buffer->kmeans_data_buf;
     int centroids[PALETTE_MAX_SIZE];
     int lb, ub;
-    int *data_pt = data;
-    lb = ub = src[0];
-    for (int r = 0; r < rows; ++r) {
-      for (int c = 0; c < cols; ++c) {
-        const int val = src[c];
-        data_pt[c] = val;
-        lb = AVMMIN(lb, val);
-        ub = AVMMAX(ub, val);
-      }
-      src += src_stride;
-      data_pt += cols;
-    }
 
     mbmi->mode = DC_PRED;
     mbmi->joint_y_mode_delta_angle = DC_PRED;
@@ -595,6 +583,9 @@ void av2_rd_pick_palette_intra_sby(
     }
     assert(num_top == num_top_max);
 
+    lb = palette_levels[0];
+    ub = palette_levels[num_palette_levels - 1];
+    const int n_pix = rows * cols;
     uint8_t pixel_level_ids[64 * 64];
     uint8_t level_value_to_id[1 << 12];
     const uint8_t *pixel_ids = NULL;
@@ -602,11 +593,26 @@ void av2_rd_pick_palette_intra_sby(
       for (int i = 0; i < num_palette_levels; ++i) {
         level_value_to_id[palette_levels[i]] = (uint8_t)i;
       }
-      const int n_pix = rows * cols;
-      for (int i = 0; i < n_pix; ++i) {
-        pixel_level_ids[i] = level_value_to_id[data[i]];
+      const uint16_t *src_row = src;
+      for (int r = 0; r < rows; ++r) {
+        uint8_t *const ids = pixel_level_ids + r * cols;
+        for (int c = 0; c < cols; ++c) {
+          ids[c] = level_value_to_id[src_row[c]];
+        }
+        src_row += src_stride;
       }
       pixel_ids = pixel_level_ids;
+    }
+    // Only the unweighted k-means path (every point distinct) and blocks with
+    // more than 256 distinct levels consume the flattened int raster.
+    if (num_palette_levels > 256 || num_palette_levels >= n_pix) {
+      int *data_pt = data;
+      const uint16_t *src_row = src;
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) data_pt[c] = src_row[c];
+        src_row += src_stride;
+        data_pt += cols;
+      }
     }
 
     // TODO(huisu@google.com): Try to avoid duplicate computation in cases

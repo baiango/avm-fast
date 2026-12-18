@@ -135,13 +135,17 @@ static int64_t RENAME(calc_indices_weighted)(const int *levels,
 }
 
 static void RENAME(calc_centroids_weighted)(const int *data,
+                                            const uint8_t *pixel_level_ids,
                                             const int *levels,
                                             const int *weights, int n_levels,
                                             int n, int *centroids,
                                             const uint8_t *indices, int k) {
   int i, j;
   int count[PALETTE_MAX_SIZE] = { 0 };
-  unsigned int rand_state = (unsigned int)data[0];
+  unsigned int rand_state =
+      (unsigned int)(pixel_level_ids
+                         ? levels[pixel_level_ids[0] * AV2_K_MEANS_DIM]
+                         : data[0]);
   assert(n <= 32768);
   memset(centroids, 0, sizeof(centroids[0]) * k * AV2_K_MEANS_DIM);
 
@@ -157,8 +161,11 @@ static void RENAME(calc_centroids_weighted)(const int *data,
 
   for (i = 0; i < k; ++i) {
     if (count[i] == 0) {
+      const int rand_idx = lcg_rand16(&rand_state) % n;
       memcpy(centroids + i * AV2_K_MEANS_DIM,
-             data + (lcg_rand16(&rand_state) % n) * AV2_K_MEANS_DIM,
+             (pixel_level_ids
+                  ? levels + pixel_level_ids[rand_idx] * AV2_K_MEANS_DIM
+                  : data + rand_idx * AV2_K_MEANS_DIM),
              sizeof(centroids[0]) * AV2_K_MEANS_DIM);
     } else {
       for (j = 0; j < AV2_K_MEANS_DIM; ++j) {
@@ -194,10 +201,11 @@ static int RENAME(find_level)(const int *levels, int n_levels,
 #endif
 }
 
-void RENAME(av2_k_means_weighted)(const int *data, int *centroids,
-                                  uint8_t *indices, const int *levels,
-                                  const int *weights, int n_levels, int n,
-                                  int k, int max_itr) {
+void RENAME(av2_k_means_weighted)(const int *data,
+                                  const uint8_t *pixel_level_ids,
+                                  int *centroids, uint8_t *indices,
+                                  const int *levels, const int *weights,
+                                  int n_levels, int n, int k, int max_itr) {
   int pre_centroids[2 * PALETTE_MAX_SIZE];
   uint8_t level_indices[MAX_SB_SQUARE];
   assert(n_levels > 0);
@@ -211,8 +219,8 @@ void RENAME(av2_k_means_weighted)(const int *data, int *centroids,
     memcpy(pre_centroids, centroids,
            sizeof(pre_centroids[0]) * k * AV2_K_MEANS_DIM);
 
-    RENAME(calc_centroids_weighted)(data, levels, weights, n_levels, n,
-                                    centroids, level_indices, k);
+    RENAME(calc_centroids_weighted)(data, pixel_level_ids, levels, weights,
+                                    n_levels, n, centroids, level_indices, k);
     if (!memcmp(centroids, pre_centroids,
                 sizeof(pre_centroids[0]) * k * AV2_K_MEANS_DIM))
       break;
@@ -228,10 +236,16 @@ void RENAME(av2_k_means_weighted)(const int *data, int *centroids,
     }
   }
 
-  for (int i = 0; i < n; ++i) {
-    const int level = RENAME(find_level)(levels, n_levels,
-                                         data + i * AV2_K_MEANS_DIM);
-    indices[i] = level_indices[level];
+  if (pixel_level_ids) {
+    for (int i = 0; i < n; ++i) {
+      indices[i] = level_indices[pixel_level_ids[i]];
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      const int level = RENAME(find_level)(levels, n_levels,
+                                           data + i * AV2_K_MEANS_DIM);
+      indices[i] = level_indices[level];
+    }
   }
 }
 #undef RENAME_

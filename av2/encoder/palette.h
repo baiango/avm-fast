@@ -42,11 +42,13 @@ void AV2_K_MEANS_RENAME(av2_k_means, 2)(const int *data, int *centroids,
                                         uint8_t *indices, int n, int k,
                                         int max_itr);
 void AV2_K_MEANS_RENAME(av2_k_means_weighted, 1)(
-    const int *data, int *centroids, uint8_t *indices, const int *levels,
-    const int *weights, int n_levels, int n, int k, int max_itr);
+    const int *data, const uint8_t *pixel_level_ids, int *centroids,
+    uint8_t *indices, const int *levels, const int *weights, int n_levels,
+    int n, int k, int max_itr);
 void AV2_K_MEANS_RENAME(av2_k_means_weighted, 2)(
-    const int *data, int *centroids, uint8_t *indices, const int *levels,
-    const int *weights, int n_levels, int n, int k, int max_itr);
+    const int *data, const uint8_t *pixel_level_ids, int *centroids,
+    uint8_t *indices, const int *levels, const int *weights, int n_levels,
+    int n, int k, int max_itr);
 /*!\endcond */
 
 /*!\brief Calculates the cluster to which each data point belong.
@@ -130,18 +132,22 @@ static INLINE void av2_k_means(const int *data, int *centroids,
  * \param[in]    dim      Data dimension.
  * \param[in]    max_itr  Maximum number of iterations to run.
  */
-static INLINE void av2_k_means_weighted(const int *data, int *centroids,
-                                        uint8_t *indices, const int *levels,
-                                        const int *weights, int n_levels, int n,
-                                        int k, int dim, int max_itr) {
+static INLINE void av2_k_means_weighted(const int *data,
+                                        const uint8_t *pixel_level_ids,
+                                        int *centroids, uint8_t *indices,
+                                        const int *levels, const int *weights,
+                                        int n_levels, int n, int k, int dim,
+                                        int max_itr) {
   assert(n > 0);
   assert(k > 0);
   if (dim == 1) {
     AV2_K_MEANS_RENAME(av2_k_means_weighted, 1)(
-        data, centroids, indices, levels, weights, n_levels, n, k, max_itr);
+        data, pixel_level_ids, centroids, indices, levels, weights, n_levels, n,
+        k, max_itr);
   } else if (dim == 2) {
     AV2_K_MEANS_RENAME(av2_k_means_weighted, 2)(
-        data, centroids, indices, levels, weights, n_levels, n, k, max_itr);
+        data, pixel_level_ids, centroids, indices, levels, weights, n_levels, n,
+        k, max_itr);
   } else {
     assert(0 && "Untemplated k means dimension");
   }

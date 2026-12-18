@@ -366,6 +366,33 @@ static INLINE void calc_interp_skip_pred_flag(MACROBLOCK *const x,
   const int num_planes = av2_num_planes(cm);
   const int is_compound = has_second_ref(mbmi);
   assert(is_intrabc_block(mbmi, xd->tree_type) == 0);
+  // For unscaled 4:2:0, luma and chroma clamp limits can be intersected once
+  // in 1/8-pel units. A vector inside both intervals keeps its subpel phase in
+  // the original Q3 components, so integrality is just a pair of bit masks.
+  const int fast_420 =
+      num_planes > 2 && xd->plane[0].subsampling_x == 0 &&
+      xd->plane[0].subsampling_y == 0 && xd->plane[1].subsampling_x == 1 &&
+      xd->plane[1].subsampling_y == 1;
+  int mv_col_min = 0, mv_col_max = -1;
+  int mv_row_min = 0, mv_row_max = -1;
+  if (fast_420) {
+    const int luma_w = (AVM_INTERP_EXTEND + xd->plane[0].width)
+                       << (SUBPEL_BITS - 1);
+    const int luma_h = (AVM_INTERP_EXTEND + xd->plane[0].height)
+                       << (SUBPEL_BITS - 1);
+    const int chroma_w =
+        (AVM_INTERP_EXTEND + xd->plane[1].width) << SUBPEL_BITS;
+    const int chroma_h =
+        (AVM_INTERP_EXTEND + xd->plane[1].height) << SUBPEL_BITS;
+    mv_col_min = AVMMAX(xd->mb_to_left_edge - luma_w,
+                        xd->mb_to_left_edge - chroma_w);
+    mv_col_max = AVMMIN(xd->mb_to_right_edge + luma_w - (SUBPEL_SHIFTS >> 1),
+                        xd->mb_to_right_edge + chroma_w - SUBPEL_SHIFTS);
+    mv_row_min = AVMMAX(xd->mb_to_top_edge - luma_h,
+                        xd->mb_to_top_edge - chroma_h);
+    mv_row_max = AVMMIN(xd->mb_to_bottom_edge + luma_h - (SUBPEL_SHIFTS >> 1),
+                        xd->mb_to_bottom_edge + chroma_h - SUBPEL_SHIFTS);
+  }
   for (int ref = 0; ref < 1 + is_compound; ++ref) {
     const struct scale_factors *const sf =
         get_ref_scale_factors_const(cm, mbmi->ref_frame[ref]);
@@ -376,22 +403,34 @@ static INLINE void calc_interp_skip_pred_flag(MACROBLOCK *const x,
       break;
     }
     const MV mv = mbmi->mv[ref].as_mv;
-    int skip_hor_plane = 0;
-    int skip_ver_plane = 0;
-    for (int plane_idx = 0; plane_idx < AVMMAX(1, (num_planes - 1));
-         ++plane_idx) {
-      struct macroblockd_plane *const pd = &xd->plane[plane_idx];
-      const int bw = pd->width;
-      const int bh = pd->height;
-      const MV mv_q4 = clamp_mv_to_umv_border_sb(
-          xd, &mv, bw, bh, 0, pd->subsampling_x, pd->subsampling_y);
-      const int sub_x = (mv_q4.col & SUBPEL_MASK) << SCALE_EXTRA_BITS;
-      const int sub_y = (mv_q4.row & SUBPEL_MASK) << SCALE_EXTRA_BITS;
-      skip_hor_plane |= ((sub_x == 0) << plane_idx);
-      skip_ver_plane |= ((sub_y == 0) << plane_idx);
+    if (fast_420 && mv.col >= mv_col_min && mv.col <= mv_col_max &&
+        mv.row >= mv_row_min && mv.row <= mv_row_max) {
+      const int skip_hor_plane =
+          (((unsigned int)mv.col & 7u) == 0) |
+          ((((unsigned int)mv.col & 15u) == 0) << 1);
+      const int skip_ver_plane =
+          (((unsigned int)mv.row & 7u) == 0) |
+          ((((unsigned int)mv.row & 15u) == 0) << 1);
+      *skip_hor &= skip_hor_plane;
+      *skip_ver &= skip_ver_plane;
+    } else {
+      int skip_hor_plane = 0;
+      int skip_ver_plane = 0;
+      for (int plane_idx = 0; plane_idx < AVMMAX(1, (num_planes - 1));
+           ++plane_idx) {
+        struct macroblockd_plane *const pd = &xd->plane[plane_idx];
+        const int bw = pd->width;
+        const int bh = pd->height;
+        const MV mv_q4 = clamp_mv_to_umv_border_sb(
+            xd, &mv, bw, bh, 0, pd->subsampling_x, pd->subsampling_y);
+        const int sub_x = (mv_q4.col & SUBPEL_MASK) << SCALE_EXTRA_BITS;
+        const int sub_y = (mv_q4.row & SUBPEL_MASK) << SCALE_EXTRA_BITS;
+        skip_hor_plane |= ((sub_x == 0) << plane_idx);
+        skip_ver_plane |= ((sub_y == 0) << plane_idx);
+      }
+      *skip_hor &= skip_hor_plane;
+      *skip_ver &= skip_ver_plane;
     }
-    *skip_hor &= skip_hor_plane;
-    *skip_ver &= skip_ver_plane;
     // It is not valid that "luma MV is sub-pel, whereas chroma MV is not"
     assert(*skip_hor != 2);
     assert(*skip_ver != 2);

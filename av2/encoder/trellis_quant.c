@@ -2238,16 +2238,20 @@ static const uint16_t *tcq_get_block_eob_rate(struct macroblock *x, int plane,
   const int *const tbl_eob_cost = txb_eob_costs->eob_cost[is_inter];
   EobRateCache *const cache = &coeff_costs->eob_rate_cache;
 
-  if (cache->filled_generation != cache->generation) {
+  if (cache->generation == 0) {
     memset(cache->filled, 0, sizeof(cache->filled));
-    cache->filled_generation = cache->generation;
+    cache->generation = 1;
+  }
+  EobRateSlice *const slice =
+      &cache->filled[txs_ctx][plane_type][is_inter][eob_multi_size];
+  if (slice->generation != cache->generation) {
+    slice->generation = cache->generation;
+    slice->filled = 0;
   }
 
-  uint16_t *const filled =
-      &cache->filled[txs_ctx][plane_type][is_inter][eob_multi_size];
   const int offset = ((1 << eob_multi_size) - 1) << 4;
   uint16_t *const out = &cache->rate[txs_ctx][plane_type][is_inter][offset];
-  int scan_pos = *filled;
+  int scan_pos = slice->filled;
   if (scan_pos >= eob) return out;
 
   int n_offset_bits;
@@ -2294,7 +2298,7 @@ static const uint16_t *tcq_get_block_eob_rate(struct macroblock *x, int plane,
     }
     n_offset_bits++;
   }
-  *filled = (uint16_t)scan_pos;
+  slice->filled = (uint16_t)scan_pos;
   return out;
 }
 

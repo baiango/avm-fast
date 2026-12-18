@@ -1314,14 +1314,20 @@ typedef struct {
                                 [CDF_SIZE(NUM_BASE_LEVELS + 2)];
 } CoeffCostSnapshot;
 
+/*! \brief One EOB-rate fill descriptor, tagged with its generation. */
+typedef struct {
+  /*! Generation for which filled holds a valid length. */
+  uint32_t generation;
+  /*! Number of generated slots (scan positions) for this key. */
+  uint16_t filled;
+} EobRateSlice;
+
 /*! \brief Cache of generated EOB rate runs per coefficient cost refresh. */
 typedef struct {
   /*! Generation of the coefficient cost tables; bumped on refresh. */
   uint32_t generation;
-  /*! Generation for which filled[] holds valid lengths. */
-  uint32_t filled_generation;
-  /*! Number of generated slots (scan positions) per key. */
-  uint16_t filled[TX_SIZES][PLANE_TYPES][2][7];
+  /*! Per-key generation and filled lengths. */
+  EobRateSlice filled[TX_SIZES][PLANE_TYPES][2][7];
   /*! Generated block_eob_rate arrays.  The last dimension packs the seven
    *  eob_multi_size ranges: 16 + 32 + 64 + 128 + 256 + 512 + 1024 = 2032. */
   uint16_t rate[TX_SIZES][PLANE_TYPES][2][2032];

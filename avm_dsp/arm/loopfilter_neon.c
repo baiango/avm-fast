@@ -1299,35 +1299,50 @@ void avm_highbd_lpf_vertical_generic_neon(
     delta = vmaxq_s32(vminq_s32(delta, v_clamp), vnegq_s32(v_clamp));
     if (vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(delta))) == 0) return;
 
-    if (!is_lossless_neg) {
-      const int32x4_t delta_neg = vmulq_n_s32(delta, delta_neg_mult);
-      for (int i = 0; i < width_neg; i++) {
-        const int32x4_t adj =
-            hbd_lpf_round_shift11(vmulq_n_s32(delta_neg, width_neg - i));
-        if (i == 0) {
-          m1 = hbd_lpf_apply_u16x4(m1, adj, 1, v_max);
-        } else if (i == 1) {
-          m2 = hbd_lpf_apply_u16x4(m2, adj, 1, v_max);
-        } else {
-          const uint16x4_t m3 = hbd_lpf_apply_u16x4(
-              hbd_gather_u16_4rows(s - 3, pitch), adj, 1, v_max);
-          hbd_scatter_u16_4rows(s - 3, pitch, m3);
+    if (width_neg == 2 && width_pos == 2) {
+      const int32x4_t delta_side = vmulq_n_s32(delta, w_mult[1]);
+      const int32x4_t adj0 =
+          hbd_lpf_round_shift11(vmulq_n_s32(delta_side, 2));
+      const int32x4_t adj1 = hbd_lpf_round_shift11(delta_side);
+      if (!is_lossless_neg) {
+        m1 = hbd_lpf_apply_u16x4(m1, adj0, 1, v_max);
+        m2 = hbd_lpf_apply_u16x4(m2, adj1, 1, v_max);
+      }
+      if (!is_lossless_pos) {
+        p0 = hbd_lpf_apply_u16x4(p0, adj0, 0, v_max);
+        p1 = hbd_lpf_apply_u16x4(p1, adj1, 0, v_max);
+      }
+    } else {
+      if (!is_lossless_neg) {
+        const int32x4_t delta_neg = vmulq_n_s32(delta, delta_neg_mult);
+        for (int i = 0; i < width_neg; i++) {
+          const int32x4_t adj =
+              hbd_lpf_round_shift11(vmulq_n_s32(delta_neg, width_neg - i));
+          if (i == 0) {
+            m1 = hbd_lpf_apply_u16x4(m1, adj, 1, v_max);
+          } else if (i == 1) {
+            m2 = hbd_lpf_apply_u16x4(m2, adj, 1, v_max);
+          } else {
+            const uint16x4_t m3 = hbd_lpf_apply_u16x4(
+                hbd_gather_u16_4rows(s - 3, pitch), adj, 1, v_max);
+            hbd_scatter_u16_4rows(s - 3, pitch, m3);
+          }
         }
       }
-    }
-    if (!is_lossless_pos) {
-      const int32x4_t delta_pos = vmulq_n_s32(delta, delta_pos_mult);
-      for (int i = 0; i < width_pos; i++) {
-        const int32x4_t adj =
-            hbd_lpf_round_shift11(vmulq_n_s32(delta_pos, width_pos - i));
-        if (i == 0) {
-          p0 = hbd_lpf_apply_u16x4(p0, adj, 0, v_max);
-        } else if (i == 1) {
-          p1 = hbd_lpf_apply_u16x4(p1, adj, 0, v_max);
-        } else {
-          const uint16x4_t p2 = hbd_lpf_apply_u16x4(
-              hbd_gather_u16_4rows(s + 2, pitch), adj, 0, v_max);
-          hbd_scatter_u16_4rows(s + 2, pitch, p2);
+      if (!is_lossless_pos) {
+        const int32x4_t delta_pos = vmulq_n_s32(delta, delta_pos_mult);
+        for (int i = 0; i < width_pos; i++) {
+          const int32x4_t adj =
+              hbd_lpf_round_shift11(vmulq_n_s32(delta_pos, width_pos - i));
+          if (i == 0) {
+            p0 = hbd_lpf_apply_u16x4(p0, adj, 0, v_max);
+          } else if (i == 1) {
+            p1 = hbd_lpf_apply_u16x4(p1, adj, 0, v_max);
+          } else {
+            const uint16x4_t p2 = hbd_lpf_apply_u16x4(
+                hbd_gather_u16_4rows(s + 2, pitch), adj, 0, v_max);
+            hbd_scatter_u16_4rows(s + 2, pitch, p2);
+          }
         }
       }
     }

@@ -4984,6 +4984,34 @@ static INLINE int tip_normal_sse_cache_valid(const AV2_COMP *cpi,
          cache->bit_depth == cm->seq_params.bit_depth;
 }
 
+// Accumulate luma SSE in 16-row stripes with a lower-bound early stop.
+// The stripe size is a multiple of 16 so the partial sums match the whole-frame
+// SSE (for widths that are a multiple of 16); odd widths use the full scan.
+static int64_t tip_luma_sse_bounded(const YV12_BUFFER_CONFIG *src,
+                                    const YV12_BUFFER_CONFIG *dst,
+                                    int64_t rdmult, int64_t rate_cost,
+                                    int bit_depth, int64_t incumbent_cost,
+                                    int64_t neighbor_cost, int *stopped) {
+  *stopped = 0;
+  const int width = src->y_crop_width;
+  const int height = src->y_crop_height;
+  if ((width & 15) != 0) return avm_highbd_get_y_sse(src, dst);
+  int64_t sse = 0;
+  for (int row = 0; row < height; row += 16) {
+    const int stripe_h = AVMMIN(16, height - row);
+    sse += avm_highbd_get_y_sse_part(src, dst, 0, width, row, stripe_h);
+    if (neighbor_cost != INT64_MAX) {
+      const int64_t cost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          rdmult, rate_cost, sse, bit_depth);
+      if (cost >= incumbent_cost && cost >= neighbor_cost) {
+        *stopped = 1;
+        return sse;
+      }
+    }
+  }
+  return sse;
+}
+
 static INLINE int compute_tip_direct_output_mode_RD(
     AV2_COMP *cpi, uint8_t *dest, size_t *size, int64_t *sse, int64_t *rate,
     int *largest_tile_id, TipNormalSseCache *normal_sse_cache) {
@@ -5153,12 +5181,17 @@ static INLINE int compute_tip_direct_output_mode_RD(
           }
         }
 
-        int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
         sym_rate_cost = 13;
+        const int64_t luma_rate_cost = (int64_t)(sym_rate_cost << 5);
+        int luma_stopped = 0;
+        int64_t this_sse =
+            tip_luma_sse_bounded(cpi->source, tip_frame_buf, rdmult,
+                                 luma_rate_cost, cm->seq_params.bit_depth,
+                                 best_sse, best_neighbor_sse, &luma_stopped);
+        if (luma_stopped) continue;
         const int64_t luma_rdcost =
             (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
-                rdmult, (sym_rate_cost << 5), this_sse,
-                cm->seq_params.bit_depth);
+                rdmult, luma_rate_cost, this_sse, cm->seq_params.bit_depth);
         if (luma_rdcost < best_neighbor_sse) best_neighbor_sse = luma_rdcost;
         // Chroma distortion is non-negative, so once the luma-only RD cost
         // already reaches the incumbent this offset cannot improve it. Skip

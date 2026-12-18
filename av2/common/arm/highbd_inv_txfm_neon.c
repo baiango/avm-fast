@@ -1022,8 +1022,10 @@ static __attribute__((noinline)) void inv_txfm_neon_block(
   const int log2height = tx_size_high_log2[tx_size];
   const int do_sqrt2 = ((log2width + log2height) & 1) ? 1 : 0;
 
-  int block[MAX_TX_SQUARE];
-  int tmp[MAX_TX_SQUARE];
+  // Core transforms are capped at 32x32 (larger sizes duplicate the core
+  // result on output), so the scratch only needs 1024 entries.
+  int block[(MAX_TX_SIZE >> 1) * (MAX_TX_SIZE >> 1)];
+  int tmp[(MAX_TX_SIZE >> 1) * (MAX_TX_SIZE >> 1)];
   const int n = AVMMIN(1024, width * height);
 
   // Load input with optional sqrt2 scaling, then clamp to intermediate
@@ -1069,60 +1071,127 @@ static __attribute__((noinline)) void inv_txfm_neon_block(
   inv_transform_1d_neon(tmp, block, shift_2nd, width, 0, 0, col_rng_min,
                         col_rng_max, tx_type_col, tx_high_index, 0);
 
-  // Width expansion (32->64).
-  if (width < tx_size_wide[tx_size]) {
-    memcpy(tmp, block, width * height * sizeof(*block));
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        block[y * 2 * width + 2 * x] = tmp[y * width + x];
-        block[y * 2 * width + 2 * x + 1] = tmp[y * width + x];
-      }
-    }
-    width = tx_size_wide[tx_size];
-  }
-
-  // Height expansion (32->64).
-  if (height < tx_size_high[tx_size]) {
-    memcpy(tmp, block, width * height * sizeof(*block));
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        block[2 * y * width + x] = tmp[y * width + x];
-        block[(2 * y + 1) * width + x] = tmp[y * width + x];
-      }
-    }
-    height = tx_size_high[tx_size];
-  }
-
-  // Write output with NEON: vaddw_s16 + vqmovun_s32 (saturating narrow clamps
-  // negatives to 0 for free, then vmin handles the bd_max upper bound).
+  const int w_expand = width < tx_size_wide[tx_size];
+  const int h_expand = height < tx_size_high[tx_size];
   const uint16x8_t bd_max_u16 = vdupq_n_u16((1 << txfm_param->bd) - 1);
+
+  if (!w_expand && !h_expand) {
+    // Write output with NEON: vaddw_s16 + vqmovun_s32 (saturating narrow
+    // clamps negatives to 0 for free, then vmin handles the bd_max upper
+    // bound).
+    for (int y = 0; y < height; y++) {
+      int x = 0;
+      for (; x + 7 < width; x += 8) {
+        uint16x8_t dw = vld1q_u16(dest + y * stride + x);
+        int32x4_t coeff_lo = vld1q_s32(block + y * width + x);
+        int32x4_t coeff_hi = vld1q_s32(block + y * width + x + 4);
+        int16x8_t dest_s16 = vreinterpretq_s16_u16(dw);
+        int32x4_t sum_lo = vaddw_s16(coeff_lo, vget_low_s16(dest_s16));
+        int32x4_t sum_hi = vaddw_s16(coeff_hi, vget_high_s16(dest_s16));
+        uint16x4_t out_lo = vqmovun_s32(sum_lo);
+        uint16x4_t out_hi = vqmovun_s32(sum_hi);
+        uint16x8_t result =
+            vminq_u16(vcombine_u16(out_lo, out_hi), bd_max_u16);
+        vst1q_u16(dest + y * stride + x, result);
+      }
+      for (; x + 3 < width; x += 4) {
+        uint16x4_t d = vld1_u16(dest + y * stride + x);
+        int32x4_t coeff = vld1q_s32(block + y * width + x);
+        int32x4_t sum = vaddw_s16(coeff, vreinterpret_s16_u16(d));
+        uint16x4_t out = vqmovun_s32(sum);
+        vst1_u16(dest + y * stride + x,
+                 vmin_u16(out, vget_low_u16(bd_max_u16)));
+      }
+      for (; x < width; x++) {
+        dest[y * stride + x] = highbd_clip_pixel_add(
+            dest[y * stride + x], block[y * width + x], txfm_param->bd);
+      }
+    }
+    return;
+  }
+
+  // Fuse the 32->64 width/height duplication into the destination add.
+  const int bd = txfm_param->bd;
+  const uint16x4_t bd_max4 = vget_low_u16(bd_max_u16);
   for (int y = 0; y < height; y++) {
-    int x = 0;
-    for (; x + 7 < width; x += 8) {
-      uint16x8_t dw = vld1q_u16(dest + y * stride + x);
-      int32x4_t coeff_lo = vld1q_s32(block + y * width + x);
-      int32x4_t coeff_hi = vld1q_s32(block + y * width + x + 4);
-      int16x8_t dest_s16 = vreinterpretq_s16_u16(dw);
-      int32x4_t sum_lo = vaddw_s16(coeff_lo, vget_low_s16(dest_s16));
-      int32x4_t sum_hi = vaddw_s16(coeff_hi, vget_high_s16(dest_s16));
-      uint16x4_t out_lo = vqmovun_s32(sum_lo);
-      uint16x4_t out_hi = vqmovun_s32(sum_hi);
-      uint16x8_t result = vminq_u16(vcombine_u16(out_lo, out_hi), bd_max_u16);
-      vst1q_u16(dest + y * stride + x, result);
-    }
-    for (; x + 3 < width; x += 4) {
-      uint16x4_t d = vld1_u16(dest + y * stride + x);
-      int32x4_t coeff = vld1q_s32(block + y * width + x);
-      int32x4_t sum = vaddw_s16(coeff, vreinterpret_s16_u16(d));
-      uint16x4_t out = vqmovun_s32(sum);
-      vst1_u16(dest + y * stride + x, vmin_u16(out, vget_low_u16(bd_max_u16)));
-    }
-    for (; x < width; x++) {
-      dest[y * stride + x] = highbd_clip_pixel_add(
-          dest[y * stride + x], block[y * width + x], txfm_param->bd);
+    const int *row = block + y * width;
+    uint16_t *dst0 = dest + (h_expand ? 2 * y : y) * stride;
+    uint16_t *dst1 = dest + (2 * y + 1) * stride;
+    if (w_expand) {
+      for (int x = 0; x < width; x += 4) {
+        const int32x4_t c = vld1q_s32(row + x);
+        const int32x4_t lo = vzip1q_s32(c, c);
+        const int32x4_t hi = vzip2q_s32(c, c);
+        const int dx = 2 * x;
+        {
+          uint16x8_t dw = vld1q_u16(dst0 + dx);
+          int16x8_t ds = vreinterpretq_s16_u16(dw);
+          int32x4_t s0 = vaddw_s16(lo, vget_low_s16(ds));
+          int32x4_t s1 = vaddw_s16(hi, vget_high_s16(ds));
+          vst1q_u16(dst0 + dx, vminq_u16(
+                                    vcombine_u16(vqmovun_s32(s0),
+                                                 vqmovun_s32(s1)),
+                                    bd_max_u16));
+        }
+        if (h_expand) {
+          uint16x8_t dw = vld1q_u16(dst1 + dx);
+          int16x8_t ds = vreinterpretq_s16_u16(dw);
+          int32x4_t s0 = vaddw_s16(lo, vget_low_s16(ds));
+          int32x4_t s1 = vaddw_s16(hi, vget_high_s16(ds));
+          vst1q_u16(dst1 + dx, vminq_u16(
+                                    vcombine_u16(vqmovun_s32(s0),
+                                                 vqmovun_s32(s1)),
+                                    bd_max_u16));
+        }
+      }
+    } else {
+      int x = 0;
+      for (; x + 7 < width; x += 8) {
+        const int32x4_t lo = vld1q_s32(row + x);
+        const int32x4_t hi = vld1q_s32(row + x + 4);
+        {
+          uint16x8_t dw = vld1q_u16(dst0 + x);
+          int16x8_t ds = vreinterpretq_s16_u16(dw);
+          int32x4_t s0 = vaddw_s16(lo, vget_low_s16(ds));
+          int32x4_t s1 = vaddw_s16(hi, vget_high_s16(ds));
+          vst1q_u16(dst0 + x, vminq_u16(
+                                   vcombine_u16(vqmovun_s32(s0),
+                                                vqmovun_s32(s1)),
+                                   bd_max_u16));
+        }
+        if (h_expand) {
+          uint16x8_t dw = vld1q_u16(dst1 + x);
+          int16x8_t ds = vreinterpretq_s16_u16(dw);
+          int32x4_t s0 = vaddw_s16(lo, vget_low_s16(ds));
+          int32x4_t s1 = vaddw_s16(hi, vget_high_s16(ds));
+          vst1q_u16(dst1 + x, vminq_u16(
+                                   vcombine_u16(vqmovun_s32(s0),
+                                                vqmovun_s32(s1)),
+                                   bd_max_u16));
+        }
+      }
+      for (; x + 3 < width; x += 4) {
+        const int32x4_t c = vld1q_s32(row + x);
+        {
+          uint16x4_t d = vld1_u16(dst0 + x);
+          int32x4_t s = vaddw_s16(c, vreinterpret_s16_u16(d));
+          vst1_u16(dst0 + x, vmin_u16(vqmovun_s32(s), bd_max4));
+        }
+        if (h_expand) {
+          uint16x4_t d = vld1_u16(dst1 + x);
+          int32x4_t s = vaddw_s16(c, vreinterpret_s16_u16(d));
+          vst1_u16(dst1 + x, vmin_u16(vqmovun_s32(s), bd_max4));
+        }
+      }
+      for (; x < width; x++) {
+        const int res = row[x];
+        dst0[x] = highbd_clip_pixel_add(dst0[x], res, bd);
+        if (h_expand) dst1[x] = highbd_clip_pixel_add(dst1[x], res, bd);
+      }
     }
   }
 }
+
 
 void inv_txfm_neon(const tran_low_t *input, uint16_t *dest, int stride,
                    const TxfmParam *txfm_param) {

@@ -58,10 +58,15 @@ void calc_wienerns_ds_luma_420_neon(const uint16_t *src, int src_stride,
       uint16_t *dst_row = dst + r * dst_stride;
       int c = col_start;
       for (; c + 8 <= width_uv; c += 8) {
-        uint16x8x2_t a = vld2q_u16(row0 + 2 * c);
-        uint16x8x2_t b = vld2q_u16(row1 + 2 * c);
-        uint16x8_t sum = vaddq_u16(vaddq_u16(a.val[0], a.val[1]),
-                                   vaddq_u16(b.val[0], b.val[1]));
+        // Four samples are summed per output; for <= 12-bit input the
+        // halfword pairwise sums stay below 2^16.
+        const uint16x8_t r0a = vld1q_u16(row0 + 2 * c);
+        const uint16x8_t r0b = vld1q_u16(row0 + 2 * c + 8);
+        const uint16x8_t r1a = vld1q_u16(row1 + 2 * c);
+        const uint16x8_t r1b = vld1q_u16(row1 + 2 * c + 8);
+        const uint16x8_t p0 = vpaddq_u16(r0a, r0b);
+        const uint16x8_t p1 = vpaddq_u16(r1a, r1b);
+        const uint16x8_t sum = vaddq_u16(p0, p1);
         vst1q_u16(dst_row + c, vshrq_n_u16(sum, 2));
       }
       for (; c < width_uv; ++c) {

@@ -489,7 +489,119 @@ typedef struct {
   uint16_t reject_slots[DEBLOCK_HASH_SLOTS];
   uint16_t reject_next[DEBLOCK_REJECT_CACHE_SIZE];
   DeblockRejectEntry rejects[DEBLOCK_REJECT_CACHE_SIZE];
+  int64_t *imm_suffix;
+  int imm_height;
 } DeblockTrialCache;
+
+static void mark_reach_rect(uint8_t *reach, int w, int h, int x0, int x1,
+                            int y0, int y1) {
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > w) x1 = w;
+  if (y1 > h) y1 = h;
+  if (x0 >= x1 || y0 >= y1) return;
+  for (int y = y0; y < y1; ++y) {
+    memset(reach + (size_t)y * w + x0, 1, (size_t)(x1 - x0));
+  }
+}
+
+// Pixels outside every possible transform-edge reach are never modified by a
+// deblocking trial for this frame. Precompute their unfiltered error suffix
+// per row so bounded trials can certify rejection before scoring all rows.
+static int64_t *compute_immutable_luma_suffix(const AV2_COMP *cpi,
+                                              const YV12_BUFFER_CONFIG *sd,
+                                              int *height_ret) {
+  *height_ret = 0;
+  const AV2_COMMON *const cm = &cpi->common;
+  const int w = sd->y_crop_width;
+  const int h = sd->y_crop_height;
+  if (w <= 0 || h <= 0) return NULL;
+  uint8_t *reach = (uint8_t *)avm_calloc((size_t)w * h, sizeof(uint8_t));
+  if (reach == NULL) return NULL;
+  if (cm->seq_params.enable_sdp || cm->bru.enabled) {
+    mark_reach_rect(reach, w, h, 0, w, 0, h);
+  } else {
+    const int mi_rows = cm->mi_params.mi_rows;
+    const int mi_cols = cm->mi_params.mi_cols;
+    const int mi_stride = cm->mi_params.mi_stride;
+    MB_MODE_INFO **const mi_grid = cm->mi_params.mi_grid_base;
+    const MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
+    for (int mi_row = 0; mi_row < mi_rows; ++mi_row) {
+      for (int mi_col = 0; mi_col < mi_cols; ++mi_col) {
+        const MB_MODE_INFO *const mbmi =
+            mi_grid[mi_row * mi_stride + mi_col];
+        if (mbmi == NULL || mi_row != mbmi->mi_row_start ||
+            mi_col != mbmi->mi_col_start) {
+          continue;
+        }
+        const BLOCK_SIZE bsize = mbmi->sb_type[AVM_PLANE_Y];
+        if (bsize >= BLOCK_SIZES_ALL) continue;
+        const int bw = block_size_wide[bsize];
+        const int bh = block_size_high[bsize];
+        const int left = mi_col * MI_SIZE;
+        const int top = mi_row * MI_SIZE;
+        const int right = AVMMIN(left + bw, w);
+        const int bottom = AVMMIN(top + bh, h);
+        if (left >= w || top >= h) continue;
+        const int opfl_edge =
+            cm->features.allow_lf_sub_pu &&
+            (cm->features.opfl_refine_type == REFINE_SWITCHABLE ||
+             cm->features.opfl_refine_type == REFINE_ALL) &&
+            opfl_allowed_cur_pred_mode(cm, xd, mbmi);
+        const int simple_skip =
+            mbmi->skip_txfm[SHARED_PART] &&
+            !xd->lossless[mbmi->segment_id] &&
+            !is_tip_ref_frame(mbmi->ref_frame[0]) && !mbmi->refinemv_flag &&
+            !(cm->features.allow_lf_sub_pu && opfl_edge);
+        if (!simple_skip) {
+          mark_reach_rect(reach, w, h, left, right, top, bottom);
+          continue;
+        }
+        const int reach_px = 16;
+        int spacing = AVMMIN(64, AVMMIN(bw, bh));
+        if (spacing < 4) spacing = 4;
+        for (int x = left; x <= left + bw; x += spacing) {
+          mark_reach_rect(reach, w, h, x - reach_px, x + reach_px, top,
+                          bottom);
+        }
+        for (int y = top; y <= top + bh; y += spacing) {
+          mark_reach_rect(reach, w, h, left, right, y - reach_px,
+                          y + reach_px);
+        }
+      }
+    }
+  }
+  const int sstride = sd->y_stride;
+  const int bstride = cpi->last_frame_uf.y_stride;
+  const uint16_t *const src = sd->y_buffer;
+  const uint16_t *const bkp = cpi->last_frame_uf.y_buffer;
+  int64_t *const suffix =
+      (int64_t *)avm_calloc((size_t)h + 1, sizeof(int64_t));
+  if (suffix == NULL) {
+    avm_free(reach);
+    return NULL;
+  }
+  for (int y = h - 1; y >= 0; --y) {
+    const uint8_t *const r = reach + (size_t)y * w;
+    const uint16_t *const s = src + y * sstride;
+    const uint16_t *const b = bkp + y * bstride;
+    int64_t row_sse = 0;
+    for (int x = 0; x < w; ++x) {
+      if (!r[x]) {
+        const int d = (int)s[x] - (int)b[x];
+        row_sse += (int64_t)d * d;
+      }
+    }
+    suffix[y] = suffix[y + 1] + row_sse;
+  }
+  avm_free(reach);
+  if (suffix[0] == 0) {
+    avm_free(suffix);
+    return NULL;
+  }
+  *height_ret = h;
+  return suffix;
+}
 
 // Pack the effective, plane-local filter parameters into a single word. The
 // search keeps delta offsets within the signed df_par bit range (at most
@@ -650,6 +762,17 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     if (scored_y > v.crop_h) scored_y = v.crop_h;
     int restored_y = score_head ? v.crop_h : 0;
     int64_t partial_sse = 0;
+    const int use_immutable =
+        !score_head && plane == AVM_PLANE_Y && cache != NULL &&
+        cache->imm_suffix != NULL && cache->imm_height > 0;
+    if (use_immutable && abort_bound >= 0 &&
+        scored_y < cache->imm_height &&
+        cache->imm_suffix[scored_y] >= abort_bound) {
+      const int64_t lower = cache->imm_suffix[scored_y];
+      record_deblock_reject(cache, &key, lower);
+      if (aborted != NULL) *aborted = 1;
+      return abort_bound;
+    }
     for (int mi_row = start_mi_row; mi_row < end_mi_row;
          mi_row += mib_size) {
       const int stop_mi_row = AVMMIN(mi_row + mib_size, end_mi_row);
@@ -673,8 +796,13 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
         }
         scored_y = final_y;
       }
-      // Remaining rows can only add nonnegative squared error.
-      if (partial_sse >= abort_bound) {
+      // Immutable pixels below the frontier contribute their precomputed
+      // unfiltered error; all other remaining pixels contribute >= 0.
+      int64_t immutable_credit = 0;
+      if (use_immutable && scored_y < cache->imm_height) {
+        immutable_credit = cache->imm_suffix[scored_y];
+      }
+      if (partial_sse + immutable_credit >= abort_bound) {
         const int restore_h = AVMMIN(v.copy_h, end_y + 16);
         if (score_head) {
           restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
@@ -684,7 +812,7 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                              v.backup + restored_y * v.backup_stride,
                              v.backup_stride, v.copy_w, restore_h - restored_y);
         }
-        record_deblock_reject(cache, &key, partial_sse);
+        record_deblock_reject(cache, &key, partial_sse + immutable_credit);
         if (aborted != NULL) *aborted = 1;
         return abort_bound;
       }
@@ -1002,8 +1130,12 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     DeblockTrialCache trial_cache;
     trial_cache.count = 0;
     trial_cache.reject_count = 0;
+    trial_cache.imm_suffix = NULL;
+    trial_cache.imm_height = 0;
     memset(trial_cache.trial_slots, 0, sizeof(trial_cache.trial_slots));
     memset(trial_cache.reject_slots, 0, sizeof(trial_cache.reject_slots));
+    trial_cache.imm_suffix =
+        compute_immutable_luma_suffix(cpi, sd, &trial_cache.imm_height);
 
     // luma
     // The unfiltered luma plane was snapshotted with its no-deblocking SSE.
@@ -1172,6 +1304,9 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
         cm->lf.delta_q_v = 0;
         cm->lf.delta_side_v = 0;
       }
+    }
+    if (trial_cache.imm_suffix != NULL) {
+      avm_free(trial_cache.imm_suffix);
     }
   }
 }

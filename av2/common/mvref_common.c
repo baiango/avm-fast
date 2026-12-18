@@ -1505,14 +1505,15 @@ static AVM_INLINE void scan_blk_mbmi(
     WARP_CANDIDATE warp_param_stack[MAX_WARP_REF_CANDIDATES],
     int max_num_of_warp_candidates, uint8_t *valid_num_warp_candidates,
     MV_REFERENCE_FRAME ref_frame, uint8_t *refmv_count, int *drl_pr_count,
-    int *drl_dr_pr_count, int *drl_dr_single_pr_count) {
+    int *drl_dr_pr_count, int *drl_dr_single_pr_count,
+    const int spatial_inside) {
   const TileInfo *const tile = &xd->tile;
   POSITION mi_pos;
 
   mi_pos.row = row_offset;
   mi_pos.col = col_offset;
 
-  if (is_inside(tile, mi_col, mi_row, &mi_pos)) {
+  if (spatial_inside || is_inside(tile, mi_col, mi_row, &mi_pos)) {
     const MB_MODE_INFO *const candidate =
         xd->mi[mi_pos.row * xd->mi_stride + mi_pos.col];
     const SUBMB_INFO *const submi =
@@ -2250,6 +2251,11 @@ static AVM_INLINE void setup_ref_mv_list(
   MV_REFERENCE_FRAME rf[2];
 
   const TileInfo *const tile = &xd->tile;
+  const int spatial_inside =
+      (mi_row - 1 >= tile->mi_row_start) &&
+      (mi_col - 4 >= tile->mi_col_start) &&
+      (mi_row + xd->height < tile->mi_row_end) &&
+      (mi_col + xd->width < tile->mi_col_end);
   int max_col_offset = 0;
   const int col_adj = (xd->width < mi_size_wide[BLOCK_8X8]) && (mi_col & 0x01);
 
@@ -2367,7 +2373,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_stack, derived_mv_weight, &derived_mv_count,
                   warp_param_stack, max_num_of_warp_candidates,
                   valid_num_warp_candidates, ref_frame, refmv_count,
-                  &drl_pr_count, &drl_dr_pr_count, &drl_dr_single_pr_count);
+                  &drl_pr_count, &drl_dr_pr_count, &drl_dr_single_pr_count, spatial_inside);
   }
 
   if (row_smvp_state[0].is_available) {
@@ -2378,7 +2384,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_weight, &derived_mv_count, warp_param_stack,
                   max_num_of_warp_candidates, valid_num_warp_candidates,
                   ref_frame, refmv_count, &drl_pr_count, &drl_dr_pr_count,
-                  &drl_dr_single_pr_count);
+                  &drl_dr_single_pr_count, spatial_inside);
   }
 
   if (height_at_least_two) {
@@ -2388,7 +2394,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_stack, derived_mv_weight, &derived_mv_count,
                   warp_param_stack, max_num_of_warp_candidates,
                   valid_num_warp_candidates, ref_frame, refmv_count,
-                  &drl_pr_count, &drl_dr_pr_count, &drl_dr_single_pr_count);
+                  &drl_pr_count, &drl_dr_pr_count, &drl_dr_single_pr_count, spatial_inside);
   }
 
   if (row_smvp_state[1].is_available) {
@@ -2399,7 +2405,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_weight, &derived_mv_count, warp_param_stack,
                   max_num_of_warp_candidates, valid_num_warp_candidates,
                   ref_frame, refmv_count, &drl_pr_count, &drl_dr_pr_count,
-                  &drl_dr_single_pr_count);
+                  &drl_dr_single_pr_count, spatial_inside);
   }
   if (has_bl) {
     scan_blk_mbmi(cm, xd, mi_row, mi_col, rf, xd->height, -1, ref_mv_stack,
@@ -2408,7 +2414,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_stack, derived_mv_weight, &derived_mv_count,
                   warp_param_stack, max_num_of_warp_candidates,
                   valid_num_warp_candidates, ref_frame, refmv_count,
-                  &drl_pr_count, &drl_dr_pr_count, &drl_dr_single_pr_count);
+                  &drl_pr_count, &drl_dr_pr_count, &drl_dr_single_pr_count, spatial_inside);
   }
 
   if (row_smvp_state[2].is_available) {
@@ -2419,7 +2425,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_weight, &derived_mv_count, warp_param_stack,
                   max_num_of_warp_candidates, valid_num_warp_candidates,
                   ref_frame, refmv_count, &drl_pr_count, &drl_dr_pr_count,
-                  &drl_dr_single_pr_count);
+                  &drl_dr_single_pr_count, spatial_inside);
   }
 
   if (!is_tmvp_high_priority) {
@@ -2437,7 +2443,7 @@ static AVM_INLINE void setup_ref_mv_list(
                   derived_mv_weight, &derived_mv_count, warp_param_stack,
                   max_num_of_warp_candidates, valid_num_warp_candidates,
                   ref_frame, refmv_count, &drl_pr_count, &drl_dr_pr_count,
-                  &drl_dr_single_pr_count);
+                  &drl_dr_single_pr_count, spatial_inside);
   }
 
   const uint8_t nearest_refmv_count = *refmv_count;
@@ -2464,7 +2470,7 @@ static AVM_INLINE void setup_ref_mv_list(
                           &derived_mv_count, warp_param_stack,
                           max_num_of_warp_candidates, valid_num_warp_candidates,
                           ref_frame, refmv_count, &drl_pr_count,
-                          &drl_dr_pr_count, &drl_dr_single_pr_count);
+                          &drl_dr_pr_count, &drl_dr_single_pr_count, spatial_inside);
           }
         }
       }

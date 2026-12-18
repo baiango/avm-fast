@@ -360,10 +360,10 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   assert(tpl_block_pels <= 256 && bw * bh <= 256);
   uint16_t *const predictor = td->tpl_predictor;
   int16_t *const src_diff = td->tpl_src_diff;
-  tran_low_t *const coeff = td->tpl_coeff;
+  tran_low_t *coeff = td->tpl_coeff;
   tran_low_t *const qcoeff = td->tpl_qcoeff;
   tran_low_t *const dqcoeff = td->tpl_dqcoeff;
-  tran_low_t *const best_coeff = td->tpl_best_coeff;
+  tran_low_t *best_coeff = td->tpl_best_coeff;
   int64_t recon_error = 1, sse = 1;
 
   memset(tpl_stats, 0, sizeof(*tpl_stats));
@@ -571,7 +571,11 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     tpl_stats->pred_error[rf_idx] = AVMMAX(1, inter_cost);
 
     if (inter_cost < best_inter_cost) {
-      memcpy(best_coeff, coeff, tpl_block_pels * sizeof(best_coeff[0]));
+      // Rotate the coefficient buffers so the winning transform result stays in
+      // best_coeff without copying it.
+      tran_low_t *const tmp = best_coeff;
+      best_coeff = coeff;
+      coeff = tmp;
       best_rf_idx = rf_idx;
 
       best_inter_cost = inter_cost;

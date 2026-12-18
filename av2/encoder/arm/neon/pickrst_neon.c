@@ -76,18 +76,39 @@ static int k2_build_taps(const WienernsFilterParameters *nsfilter_params,
   return 1;
 }
 
-// Statistics accumulated for one class. Each int32 lane holds four pixels.
-// Flushing every K2_GROUPS_PER_FLUSH groups keeps every lane below 2^31: the
-// largest |buf| is 2 * (2^12 - 1) = 8190, so one product is below 2^27 and
-// 24 pixels are below 1.61e9. The flush converts the exact integer sums to
-// double, which is bit-identical to the C reference's per-pixel double
-// accumulation because every partial sum is an integer below 2^53.
+// Statistics accumulated for one class. Each int32 vector holds four pixels.
+// The flush interval is chosen from the actual tap multiplicity and bit depth
+// so that the worst-case combined sum across the four lanes stays below 2^31:
+// the largest |buf| is 2 * (2^bd - 1), so at 12 bits six groups is the
+// fallback, while 8/10-bit runs can go much longer between flushes. The flush
+// converts the exact integer sums to double, which is bit-identical to the C
+// reference's per-pixel double accumulation because every partial sum is an
+// integer below 2^53.
 #define K2_GROUPS_PER_FLUSH 6
+
+// The int32 accumulator lanes hold one pixel each per group; the four lanes are
+// reduced together. Bound the group count so four lanes of worst-case products
+// remain below INT32_MAX.
+static int k2_compute_flush_groups(const K2Taps *t, int num_feat,
+                                   int bit_depth) {
+  if (bit_depth > 10) return K2_GROUPS_PER_FLUSH;
+  const int range = (1 << bit_depth) - 1;
+  int max_abs = range;
+  for (int pos = 0; pos < t->npos && pos < num_feat; ++pos) {
+    const int v = t->nc[pos] + t->nt[pos] * range;
+    if (v > max_abs) max_abs = v;
+  }
+  const uint64_t denom = 4ULL * (uint64_t)max_abs * (uint64_t)max_abs;
+  const uint64_t groups = denom ? 0x7fffffffULL / denom : 0;
+  return groups > (uint64_t)K2_GROUPS_PER_FLUSH ? (int)groups
+                                                : K2_GROUPS_PER_FLUSH;
+}
 
 typedef struct {
   int32_t A[K2_MAX_CLASSES][K2_MAX_PAIRS][4];
   int32_t b[K2_MAX_CLASSES][K2_MAX_FEAT][4];
   uint32_t seen;
+  int flush_groups;
   int cnt[K2_MAX_CLASSES];
 } K2Acc;
 
@@ -136,7 +157,7 @@ static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
       vst1q_s32(aa + 4 * (base + l), vmlal_s16(a, vk, tv[l]));
     }
   }
-  if (++s->cnt[c] == K2_GROUPS_PER_FLUSH) {
+  if (++s->cnt[c] == s->flush_groups) {
     s->cnt[c] = 0;
     k2_flush_class(s, c, num_feat, A_cls, b_cls);
   }
@@ -172,7 +193,7 @@ static inline void k2_acc_group_pair(K2Acc *s, int c, const int16x4_t *tv_lo,
     }
   }
   s->cnt[c] += 2;
-  if (s->cnt[c] == K2_GROUPS_PER_FLUSH) {
+  if (s->cnt[c] == s->flush_groups) {
     s->cnt[c] = 0;
     k2_flush_class(s, c, num_feat, A_cls, b_cls);
   }
@@ -187,6 +208,8 @@ typedef struct {
   int dgd_stride;
   int luma_stride;
   int num_feat;
+  int bit_depth;
+  int flush_groups;
   int valid;
   K2Taps taps;
 } K2TapsCache;
@@ -323,7 +346,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   if (cache->valid && cache->params == nsfilter_params &&
       cache->is_uv == is_uv && cache->dgd_stride == dgd_stride &&
       cache->luma_stride == rui->luma_stride &&
-      cache->num_feat == num_feat) {
+      cache->num_feat == num_feat && cache->bit_depth == bit_depth) {
     taps = &cache->taps;
   } else {
     cache->valid = 0;
@@ -337,6 +360,9 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
     cache->dgd_stride = dgd_stride;
     cache->luma_stride = rui->luma_stride;
     cache->num_feat = num_feat;
+    cache->bit_depth = bit_depth;
+    cache->flush_groups =
+        k2_compute_flush_groups(&cache->taps, num_feat, bit_depth);
     cache->valid = 1;
     taps = &cache->taps;
   }
@@ -345,6 +371,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   int16x4_t tv[K2_MAX_POS];
   K2Acc acc;
   acc.seen = 0;
+  acc.flush_groups = cache->flush_groups;
   memset(acc.cnt, 0, sizeof(acc.cnt));
   memset(A, 0, sizeof(*A) * total_dim_A);
   memset(b, 0, sizeof(*b) * total_dim_b);
@@ -394,7 +421,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         lo[pos] = vget_low_s16(tv8[pos]);
         hi[pos] = vget_high_s16(tv8[pos]);
       }
-      if (c0 == c1 && acc.cnt[c0] <= K2_GROUPS_PER_FLUSH - 2) {
+      if (c0 == c1 && acc.cnt[c0] <= acc.flush_groups - 2) {
         k2_acc_group_pair(&acc, c0, lo, hi, vget_low_s16(yv8),
                           vget_high_s16(yv8), num_feat, A + c0 * stride_A,
                           b + c0 * stride_b);

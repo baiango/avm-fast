@@ -240,6 +240,19 @@ static AVM_INLINE void palette_rd_cache_add(PaletteRdCache *cache,
   entry->complete = 0;
 }
 
+// Occupied luma levels for one palette search block. Pixel level IDs are
+// provisional (assigned in first-occurrence order during the histogram scan)
+// and sorted_to_provisional maps ascending level order back to those IDs.
+typedef struct PaletteLevelData {
+  const int *levels;
+  const int *weights;
+  const int *provisional_levels;
+  const int *provisional_weights;
+  const uint8_t *pixel_level_ids;
+  const uint8_t *sorted_to_provisional;
+  int num_levels;
+} PaletteLevelData;
+
 /*!\brief Calculate the luma palette cost from a given color palette
  *
  * \ingroup palette_mode_search
@@ -254,8 +267,8 @@ static AVM_INLINE void palette_rd_y(
     uint8_t *best_palette_color_map, int64_t *best_rd, int64_t *best_model_rd,
     int *rate, int *rate_tokenonly, int64_t *distortion, int *skippable,
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *blk_skip,
-    TX_TYPE *tx_type_map, int *beat_best_palette_rd, const int *levels,
-    int num_levels, const uint8_t *pixel_level_ids, PaletteRdCache *cache) {
+    TX_TYPE *tx_type_map, int *beat_best_palette_rd,
+    const PaletteLevelData *level_data, PaletteRdCache *cache) {
   optimize_palette_colors(color_cache, n_cache, n, 1, centroids,
                           cpi->common.seq_params.bit_depth);
   const int num_unique_colors = av2_remove_duplicates(centroids, n);
@@ -302,29 +315,35 @@ static AVM_INLINE void palette_rd_y(
   int block_width, block_height, rows, cols;
   av2_get_block_dimensions(bsize, 0, xd, &block_width, &block_height, &rows,
                            &cols);
-  if (pixel_level_ids != NULL) {
+  if (level_data->pixel_level_ids != NULL) {
     // Assign each distinct level to its nearest sorted centroid once, then
     // expand pixel assignments through a byte lookup. Both the levels (built
     // by an ascending histogram scan) and the deduplicated centroids are in
     // ascending order, so the nearest centroid moves monotonically and can be
     // found with a single midpoint sweep. Advancing only on a strict majority
     // keeps the lower centroid index on equal distance, matching
-    // av2_calc_indices()'s strict '<' comparison.
+    // av2_calc_indices()'s strict '<' comparison. The lookup is stored under
+    // the provisional level ID carried by the pixels, remapping sorted levels
+    // through the permutation built with the histogram.
     uint8_t level_to_centroid[256];
     int centroid_idx = 0;
-    for (int li = 0; li < num_levels; ++li) {
-      const int value = levels[li];
+    for (int li = 0; li < level_data->num_levels; ++li) {
+      const int value = level_data->levels[li];
       while (centroid_idx + 1 < num_unique_colors &&
              2 * value >
                  centroids[centroid_idx] + centroids[centroid_idx + 1]) {
         ++centroid_idx;
       }
-      level_to_centroid[li] = (uint8_t)centroid_idx;
+      const int provisional_id =
+          level_data->sorted_to_provisional != NULL
+              ? level_data->sorted_to_provisional[li]
+              : li;
+      level_to_centroid[provisional_id] = (uint8_t)centroid_idx;
     }
     // Scatter labels directly at the final block pitch and fill the right
     // padding as each row is completed, avoiding a backward in-place expansion.
     for (int r = 0; r < rows; ++r) {
-      const uint8_t *const ids = pixel_level_ids + r * cols;
+      const uint8_t *const ids = level_data->pixel_level_ids + r * cols;
       uint8_t *const dst = color_map + r * block_width;
       for (int c = 0; c < cols; ++c) dst[c] = level_to_centroid[ids[c]];
       if (block_width > cols) {
@@ -426,8 +445,8 @@ static AVM_INLINE int perform_top_color_palette_search(
     uint8_t *best_palette_color_map, int64_t *best_rd, int64_t *best_model_rd,
     int *rate, int *rate_tokenonly, int64_t *distortion, int *skippable,
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *best_blk_skip,
-    TX_TYPE *tx_type_map, const int *levels, int num_levels,
-    const uint8_t *pixel_level_ids, PaletteRdCache *cache) {
+    TX_TYPE *tx_type_map, const PaletteLevelData *level_data,
+    PaletteRdCache *cache) {
   int centroids[PALETTE_MAX_SIZE];
   int n = start_n;
   int top_color_winner = end_n;
@@ -442,8 +461,7 @@ static AVM_INLINE int perform_top_color_palette_search(
                  color_cache, n_cache, best_mbmi, best_palette_color_map,
                  best_rd, best_model_rd, rate, rate_tokenonly, distortion,
                  skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-                 &beat_best_palette_rd, levels, num_levels, pixel_level_ids,
-                 cache);
+                 &beat_best_palette_rd, level_data, cache);
     *last_n_searched = n;
     if (beat_best_palette_rd) {
       top_color_winner = n;
@@ -469,8 +487,7 @@ static AVM_INLINE int perform_k_means_palette_search(
     int *rate, int *rate_tokenonly, int64_t *distortion, int *skippable,
     int *beat_best_rd, PICK_MODE_CONTEXT *ctx, uint8_t *best_blk_skip,
     TX_TYPE *tx_type_map, uint8_t *color_map, int data_points,
-    const int *levels, const int *weights, int num_levels,
-    const uint8_t *pixel_level_ids, PaletteRdCache *cache) {
+    const PaletteLevelData *level_data, PaletteRdCache *cache) {
   int centroids[PALETTE_MAX_SIZE];
   const int max_itr = 50;
   int n = start_n;
@@ -479,14 +496,26 @@ static AVM_INLINE int perform_k_means_palette_search(
   assert(IMPLIES(step_size < 0, start_n > end_n));
   /* clang-format on */
   assert(IMPLIES(step_size > 0, start_n < end_n));
+  const int num_levels = level_data->num_levels;
   while (!is_iter_over(n, end_n, step_size)) {
     int beat_best_palette_rd = 0;
     for (int i = 0; i < n; ++i) {
       centroids[i] = lb + (2 * i + 1) * (ub - lb) / n / 2;
     }
     if (num_levels < data_points) {
-      av2_k_means_weighted(data, pixel_level_ids, centroids, color_map, levels,
-                           weights, num_levels, data_points, n, 1, max_itr);
+      const int *const kmeans_levels =
+          level_data->pixel_level_ids != NULL &&
+                  level_data->provisional_levels != NULL
+              ? level_data->provisional_levels
+              : level_data->levels;
+      const int *const kmeans_weights =
+          level_data->pixel_level_ids != NULL &&
+                  level_data->provisional_weights != NULL
+              ? level_data->provisional_weights
+              : level_data->weights;
+      av2_k_means_weighted(data, level_data->pixel_level_ids, centroids,
+                           color_map, kmeans_levels, kmeans_weights, num_levels,
+                           data_points, n, 1, max_itr);
     } else {
       av2_k_means(data, centroids, color_map, data_points, n, 1, max_itr);
     }
@@ -494,8 +523,7 @@ static AVM_INLINE int perform_k_means_palette_search(
                  color_cache, n_cache, best_mbmi, best_palette_color_map,
                  best_rd, best_model_rd, rate, rate_tokenonly, distortion,
                  skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-                 &beat_best_palette_rd, levels, num_levels, pixel_level_ids,
-                 cache);
+                 &beat_best_palette_rd, level_data, cache);
     *last_n_searched = n;
     if (beat_best_palette_rd) {
       top_color_winner = n;
@@ -561,9 +589,52 @@ void av2_rd_pick_palette_intra_sby(
 
   int count_buf[1 << 12];      // Maximum (1 << 12) color levels.
   int count_buf_8bit[1 << 8];  // Maximum (1 << 8) bins for hbd path.
-  int colors, colors_threshold = 0;
-  av2_count_colors_highbd(src, src_stride, rows, cols, bit_depth, count_buf,
-                          count_buf_8bit, &colors_threshold, &colors);
+  int colors = 0, colors_threshold = 0;
+  uint8_t pixel_level_ids[64 * 64];
+  uint8_t level_value_to_id[1 << 12];
+  int provisional_levels[256];
+  int provisional_weights[256];
+  uint8_t sorted_to_provisional[256];
+  int provisional_ids_valid = 1;
+  {
+    const int max_bin_val = 1 << 8;
+    const int max_pix_val = 1 << bit_depth;
+    memset(count_buf_8bit, 0, max_bin_val * sizeof(count_buf_8bit[0]));
+    memset(count_buf, 0, max_pix_val * sizeof(count_buf[0]));
+    int num_bins = 0;
+    int num_vals = 0;
+    for (int r = 0; r < rows; ++r) {
+      const uint16_t *const src_row = src + r * src_stride;
+      uint8_t *const ids_row = pixel_level_ids + r * cols;
+      for (int c = 0; c < cols; ++c) {
+        const int pix_val = src_row[c];
+        /*
+         * Down-convert the pixels to 8-bit domain before counting.
+         * This provides consistency of behavior for palette search
+         * between lbd and hbd encodes. These down-converted pixels
+         * are only used for calculating the threshold (n).
+         */
+        const int this_val = pix_val >> (bit_depth - 8);
+        assert(this_val < max_bin_val);
+        if (this_val >= max_bin_val) continue;
+        if (count_buf_8bit[this_val]++ == 0) ++num_bins;
+        if (count_buf[pix_val]++ == 0) {
+          if (num_vals < 256) {
+            level_value_to_id[pix_val] = (uint8_t)num_vals;
+            provisional_levels[num_vals] = pix_val;
+          } else {
+            provisional_ids_valid = 0;
+          }
+          ++num_vals;
+        }
+        if (provisional_ids_valid) {
+          ids_row[c] = level_value_to_id[pix_val];
+        }
+      }
+    }
+    colors_threshold = num_bins;
+    colors = num_vals;
+  }
 
   uint8_t *color_map = xd->plane[0].color_index_map;
   if (colors_threshold > 1 && colors_threshold <= 64) {
@@ -604,8 +675,14 @@ void av2_rd_pick_palette_intra_sby(
       if (count <= 0) continue;
       assert(num_palette_levels < (int)(sizeof(palette_levels) /
                                         sizeof(palette_levels[0])));
-      palette_levels[num_palette_levels] = j;
-      palette_weights[num_palette_levels] = count;
+      const int li = num_palette_levels;
+      palette_levels[li] = j;
+      palette_weights[li] = count;
+      if (provisional_ids_valid) {
+        const int provisional_id = level_value_to_id[j];
+        provisional_weights[provisional_id] = count;
+        sorted_to_provisional[li] = (uint8_t)provisional_id;
+      }
       ++num_palette_levels;
       int pos = num_top;
       while (pos > 0 && top_counts[pos - 1] < count) --pos;
@@ -624,23 +701,19 @@ void av2_rd_pick_palette_intra_sby(
     lb = palette_levels[0];
     ub = palette_levels[num_palette_levels - 1];
     const int n_pix = rows * cols;
-    uint8_t pixel_level_ids[64 * 64];
-    uint8_t level_value_to_id[1 << 12];
-    const uint8_t *pixel_ids = NULL;
-    if (num_palette_levels <= 256) {
-      for (int i = 0; i < num_palette_levels; ++i) {
-        level_value_to_id[palette_levels[i]] = (uint8_t)i;
-      }
-      const uint16_t *src_row = src;
-      for (int r = 0; r < rows; ++r) {
-        uint8_t *const ids = pixel_level_ids + r * cols;
-        for (int c = 0; c < cols; ++c) {
-          ids[c] = level_value_to_id[src_row[c]];
-        }
-        src_row += src_stride;
-      }
-      pixel_ids = pixel_level_ids;
-    }
+    const uint8_t *pixel_ids =
+        provisional_ids_valid ? pixel_level_ids : NULL;
+    PaletteLevelData level_data;
+    level_data.levels = palette_levels;
+    level_data.weights = palette_weights;
+    level_data.provisional_levels =
+        provisional_ids_valid ? provisional_levels : NULL;
+    level_data.provisional_weights =
+        provisional_ids_valid ? provisional_weights : NULL;
+    level_data.pixel_level_ids = pixel_ids;
+    level_data.sorted_to_provisional =
+        provisional_ids_valid ? sorted_to_provisional : NULL;
+    level_data.num_levels = num_palette_levels;
     // Only the unweighted k-means path (every point distinct) and blocks with
     // more than 256 distinct levels consume the flattened int raster.
     if (num_palette_levels > 256 || num_palette_levels >= n_pix) {
@@ -693,7 +766,7 @@ void av2_rd_pick_palette_intra_sby(
           step_size, &unused, color_cache, n_cache, best_mbmi,
           best_palette_color_map, best_rd, best_model_rd, rate, rate_tokenonly,
           distortion, skippable, beat_best_rd, ctx, best_blk_skip,
-          tx_type_map, palette_levels, num_palette_levels, pixel_ids, &cache);
+          tx_type_map, &level_data, &cache);
       // Evaluate neighbors for the winner color (if winner is found) in the
       // above coarse search for dominant colors
       if (top_color_winner <= max_n) {
@@ -706,8 +779,7 @@ void av2_rd_pick_palette_intra_sby(
             stage2_max_n + 1, stage2_step_size, &unused, color_cache, n_cache,
             best_mbmi, best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-            best_blk_skip, tx_type_map, palette_levels, num_palette_levels,
-            pixel_ids, &cache);
+            best_blk_skip, tx_type_map, &level_data, &cache);
       }
       // K-means clustering.
       // Perform k-means coarse palette search to find the winner candidate
@@ -716,8 +788,7 @@ void av2_rd_pick_palette_intra_sby(
           step_size, &unused, color_cache, n_cache, best_mbmi,
           best_palette_color_map, best_rd, best_model_rd, rate, rate_tokenonly,
           distortion, skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-          color_map, rows * cols, palette_levels, palette_weights,
-          num_palette_levels, pixel_ids, &cache);
+          color_map, rows * cols, &level_data, &cache);
       // Evaluate neighbors for the winner color (if winner is found) in the
       // above coarse search for k-means
       if (k_means_winner <= max_n) {
@@ -731,8 +802,7 @@ void av2_rd_pick_palette_intra_sby(
             best_mbmi, best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
             best_blk_skip, tx_type_map, color_map, rows * cols,
-            palette_levels, palette_weights, num_palette_levels, pixel_ids,
-            &cache);
+            &level_data, &cache);
       }
     } else {
       const int max_n = AVMMIN(colors, PALETTE_MAX_SIZE),
@@ -744,7 +814,7 @@ void av2_rd_pick_palette_intra_sby(
           -1, &last_n_searched, color_cache, n_cache, best_mbmi,
           best_palette_color_map, best_rd, best_model_rd, rate, rate_tokenonly,
           distortion, skippable, beat_best_rd, ctx, best_blk_skip,
-          tx_type_map, palette_levels, num_palette_levels, pixel_ids, &cache);
+          tx_type_map, &level_data, &cache);
 
       if (last_n_searched > min_n) {
         // Search in ascending order until we get to the previous best
@@ -753,8 +823,7 @@ void av2_rd_pick_palette_intra_sby(
             last_n_searched, 1, &unused, color_cache, n_cache, best_mbmi,
             best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
-            best_blk_skip, tx_type_map, palette_levels, num_palette_levels,
-            pixel_ids, &cache);
+            best_blk_skip, tx_type_map, &level_data, &cache);
       }
       // K-means clustering.
       if (colors == PALETTE_MIN_SIZE) {
@@ -766,8 +835,7 @@ void av2_rd_pick_palette_intra_sby(
                      color_cache, n_cache, best_mbmi, best_palette_color_map,
                      best_rd, best_model_rd, rate, rate_tokenonly, distortion,
                      skippable, beat_best_rd, ctx, best_blk_skip, tx_type_map,
-                     NULL, palette_levels, num_palette_levels, pixel_ids,
-                     &cache);
+                     NULL, &level_data, &cache);
       } else {
         // Perform k-means palette search in descending order
         last_n_searched = max_n;
@@ -777,8 +845,7 @@ void av2_rd_pick_palette_intra_sby(
             best_palette_color_map, best_rd, best_model_rd, rate,
             rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
             best_blk_skip, tx_type_map, color_map, rows * cols,
-            palette_levels, palette_weights, num_palette_levels, pixel_ids,
-            &cache);
+            &level_data, &cache);
         if (last_n_searched > min_n) {
           // Search in ascending order until we get to the previous best
           perform_k_means_palette_search(
@@ -787,8 +854,7 @@ void av2_rd_pick_palette_intra_sby(
               best_palette_color_map, best_rd, best_model_rd, rate,
               rate_tokenonly, distortion, skippable, beat_best_rd, ctx,
               best_blk_skip, tx_type_map, color_map, rows * cols,
-              palette_levels, palette_weights, num_palette_levels, pixel_ids,
-              &cache);
+              &level_data, &cache);
         }
       }
     }

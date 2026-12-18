@@ -2733,82 +2733,55 @@ static uint16_t *prepare_lru_stripe_buf(
   uint16_t *stripe_buf_tl = stripe_buf +
                             RESTORATION_BORDER_VERT * new_data_stride +
                             RESTORATION_BORDER_HORZ;
-  for (int i = -border; i < stripe_h + border; ++i)
-    memcpy(stripe_buf_tl + new_data_stride * i - border,
-           data_tl + data_stride * i - border, new_data_w * sizeof(*data_tl));
 
-  // Replace RESTORATION_BORDER_VERT pixels above the top of the stripe
-  // We expand RESTORATION_CTX_VERT=2 lines from rsb->stripe_boundary_above
-  // to fill RESTORATION_BORDER_VERT=4 lines of above pixels. This is done by
-  // duplicating the topmost of the 2 lines (see the AVMMAX call when
-  // calculating src_row, which gets the values 0, 0, 1 for i = -3, -2, -1).
-  // (the values 0, 0, 0, 1 for i = -4, -3, -2, -1 in the case of
-  // cross-component wienerns).
-  //
-  // Special case: If we're at the top of a tile, which isn't on the topmost
-  // tile row, and we're allowed to loop filter across tiles, then we have a
-  // logical 64-pixel-high stripe which has been split into an 8-pixel high
-  // stripe and a 56-pixel high stripe (the current one). So, in this case,
-  // we want to leave the boundary alone!
-  if (!opt) {
-    if (copy_above) {
-      uint16_t *data_ab = stripe_buf_tl + data_x0;
-
-      for (int i = -loop_offset; i < 0; ++i) {
-        const int buf_row = rsb_row + AVMMAX(i + RESTORATION_CTX_VERT, 0);
-        const int buf_off = buf_x0_off + buf_row * buf_stride;
-        const uint16_t *buf = rsb->stripe_boundary_above + buf_off;
-        uint16_t *dst = data_ab + i * new_data_stride;
-        memcpy(dst, buf, line_size);
-      }
-    }
-
-    // Replace RESTORATION_BORDER_VERT pixels below the bottom of the stripe.
-    // The second buffer row is repeated, so src_row gets the values 0, 1, 1
-    // for i = 0, 1, 2.
-    // (the values 0, 1, 1, 1 for i = 0,1,2,3 in the case of
-    // cross-component wienerns).
-    if (copy_below) {
-      const int stripe_end = stripe_h;
-      uint16_t *data_bl =
-          stripe_buf_tl + data_x0 + stripe_end * new_data_stride;
-
-      for (int i = 0; i < loop_offset; ++i) {
+  // Plan every destination row once: rows above/below the stripe come either
+  // from the saved boundary buffers or from a saved context row, and the
+  // remaining active rows come straight from the source; do not copy rows
+  // that a later step would replace.
+  for (int k = -loop_offset; k < stripe_h + loop_offset; ++k) {
+    const int in_initial = (k >= -border && k < stripe_h + border);
+    const uint16_t *src_row = NULL;
+    int dst_col = 0;
+    int row_bytes = 0;
+    if (!opt) {
+      if (copy_above && k < 0) {
+        const int buf_row = rsb_row + AVMMAX(k + RESTORATION_CTX_VERT, 0);
+        src_row =
+            rsb->stripe_boundary_above + buf_x0_off + buf_row * buf_stride;
+        dst_col = data_x0;
+        row_bytes = line_size;
+      } else if (copy_below && k >= stripe_h) {
+        const int i = k - stripe_h;
         const int buf_row = rsb_row + AVMMIN(i, RESTORATION_CTX_VERT - 1);
-        const int buf_off = buf_x0_off + buf_row * buf_stride;
-        const uint16_t *src = rsb->stripe_boundary_below + buf_off;
-
-        uint16_t *dst = data_bl + i * new_data_stride;
-        memcpy(dst, src, line_size);
+        src_row =
+            rsb->stripe_boundary_below + buf_x0_off + buf_row * buf_stride;
+        dst_col = data_x0;
+        row_bytes = line_size;
+      }
+    } else {
+      if (copy_above && (k == -loop_offset || k == -loop_offset + 1)) {
+        src_row = data_tl +
+                  (-loop_offset + RESTORATION_CTX_VERT) * data_stride +
+                  data_x0;
+        dst_col = data_x0;
+        row_bytes = line_size;
+      } else if (copy_below && (k == stripe_h + 2 || k == stripe_h + 3)) {
+        src_row = data_tl +
+                  (stripe_h + RESTORATION_CTX_VERT - 1) * data_stride +
+                  data_x0;
+        dst_col = data_x0;
+        row_bytes = line_size;
       }
     }
-  } else {
-    if (copy_above) {
-      uint16_t *data_ab = stripe_buf_tl + data_x0;
-
-      // Only save and overwrite i=-RESTORATION_BORDER_VERT line.
-      uint16_t *dst = data_ab + (-loop_offset) * new_data_stride;
-      memcpy(dst,
-             data_ab + (-loop_offset + RESTORATION_CTX_VERT) * new_data_stride,
-             line_size);
-      memcpy(dst + new_data_stride,
-             data_ab + (-loop_offset + RESTORATION_CTX_VERT) * new_data_stride,
-             line_size);
+    if (src_row == NULL) {
+      if (!in_initial) continue;
+      src_row = data_tl + k * data_stride - border;
+      dst_col = -border;
+      row_bytes = new_data_w * (int)sizeof(uint16_t);
     }
-
-    if (copy_below) {
-      const int stripe_end = stripe_h;
-      uint16_t *data_bl =
-          stripe_buf_tl + data_x0 + stripe_end * new_data_stride;
-
-      // Only save and overwrite i=2 line.
-      uint16_t *dst = data_bl + 2 * new_data_stride;
-      memcpy(dst, data_bl + (RESTORATION_CTX_VERT - 1) * new_data_stride,
-             line_size);
-      memcpy(dst + new_data_stride,
-             data_bl + (RESTORATION_CTX_VERT - 1) * new_data_stride, line_size);
-    }
+    memcpy(stripe_buf_tl + k * new_data_stride + dst_col, src_row, row_bytes);
   }
+
   if (!tile_boundary_left && !tile_boundary_right) return stripe_buf_tl;
 
   if (tile_boundary_left) {

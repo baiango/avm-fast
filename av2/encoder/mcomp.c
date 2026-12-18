@@ -5219,22 +5219,26 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
     int hstep, const SubpelMvLimits *mv_limits,
     const SUBPEL_SEARCH_VAR_PARAMS *var_params,
     const MV_COST_PARAMS *mv_cost_params, unsigned int *besterr,
-    unsigned int *sse1, int *distortion, int is_scaled, int iters) {
+    unsigned int *sse1, int *distortion, int is_scaled, int iters,
+    int bounds_checked) {
   const MV left_mv = { this_mv.row, this_mv.col - hstep };
   const MV right_mv = { this_mv.row, this_mv.col + hstep };
   const MV top_mv = { this_mv.row - hstep, this_mv.col };
   const MV bottom_mv = { this_mv.row + hstep, this_mv.col };
-  const int interior = (this_mv.row - hstep) >= mv_limits->row_min &&
-                       (this_mv.row + hstep) <= mv_limits->row_max &&
-                       (this_mv.col - hstep) >= mv_limits->col_min &&
-                       (this_mv.col + hstep) <= mv_limits->col_max;
+  const int interior =
+      bounds_checked ||
+      ((this_mv.row - hstep) >= mv_limits->row_min &&
+       (this_mv.row + hstep) <= mv_limits->row_max &&
+       (this_mv.col - hstep) >= mv_limits->col_min &&
+       (this_mv.col + hstep) <= mv_limits->col_max);
   int dummy = 0;
   unsigned int left, right, up, down;
   const int fuse_lr = hstep == INIT_SUBPEL_STEP_SIZE && !is_scaled &&
                       var_params->ms_buffers.second_pred == NULL &&
                       (this_mv.row & 7) == 0 && (this_mv.col & 7) == 0 &&
-                      av2_is_subpelmv_in_range(mv_limits, left_mv) &&
-                      av2_is_subpelmv_in_range(mv_limits, right_mv);
+                      (bounds_checked ||
+                       (av2_is_subpelmv_in_range(mv_limits, left_mv) &&
+                        av2_is_subpelmv_in_range(mv_limits, right_mv)));
   const unsigned int center_cost = *besterr;
   const int center_distortion = *distortion;
   const int low_texture_leaf =
@@ -5470,7 +5474,7 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
   const int skip_diag =
       isolated_leaf_axis ||
       (iters == 1 && var_params->w * var_params->h <= 32768 &&
-       av2_is_subpelmv_in_range(mv_limits, diag_mv) &&
+       (bounds_checked || av2_is_subpelmv_in_range(mv_limits, diag_mv)) &&
        (unsigned int)mv_err_cost(diag_mv, mv_cost_params) >= *besterr);
   if (!skip_diag) {
     if (interior) {
@@ -5559,10 +5563,11 @@ static AVM_FORCE_INLINE void two_level_checks_fast(
     int hstep, const SubpelMvLimits *mv_limits,
     const SUBPEL_SEARCH_VAR_PARAMS *var_params,
     const MV_COST_PARAMS *mv_cost_params, unsigned int *besterr,
-    unsigned int *sse1, int *distortion, int iters, int is_scaled) {
+    unsigned int *sse1, int *distortion, int iters, int is_scaled,
+    int bounds_checked) {
   const MV diag_step = first_level_check_fast(
       xd, cm, this_mv, best_mv, hstep, mv_limits, var_params, mv_cost_params,
-      besterr, sse1, distortion, is_scaled, iters);
+      besterr, sse1, distortion, is_scaled, iters, bounds_checked);
   if (iters > 1) {
     second_level_check_fast(xd, cm, this_mv, diag_step, best_mv, hstep,
                             mv_limits, var_params, mv_cost_params, besterr,
@@ -6475,7 +6480,7 @@ int av2_find_best_sub_pixel_tree_pruned_evenmore(
   } else {
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
 
     // Each subsequent iteration checks at least one point in common with
     // the last iteration could be 2 ( if diag selected) 1/4 pel
@@ -6489,7 +6494,7 @@ int av2_find_best_sub_pixel_tree_pruned_evenmore(
       start_mv = *bestmv;
       two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                             var_params, mv_cost_params, &besterr, sse1,
-                            distortion, iters_per_step, is_scaled);
+                            distortion, iters_per_step, is_scaled, 0);
     }
   }
 
@@ -6503,7 +6508,7 @@ int av2_find_best_sub_pixel_tree_pruned_evenmore(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
 
   return besterr;
@@ -6561,7 +6566,7 @@ find_best_sub_pixel_tree_pruned_more_cold(
   } else {
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
 
   // Each subsequent iteration checks at least one point in common with
@@ -6576,7 +6581,7 @@ find_best_sub_pixel_tree_pruned_more_cold(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
   if (forced_stop == EIGHTH_PEL) {
     if (check_repeated_mv_and_update(last_mv_search_list, *bestmv, iter)) {
@@ -6588,7 +6593,7 @@ find_best_sub_pixel_tree_pruned_more_cold(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
 
   return besterr;
@@ -6638,6 +6643,16 @@ int av2_find_best_sub_pixel_tree_pruned_more(
     return besterr;
   }
 
+  const int descent_margin =
+      INIT_SUBPEL_STEP_SIZE +
+      (forced_stop < HALF_PEL ? INIT_SUBPEL_STEP_SIZE / 2 : 0) +
+      (forced_stop == EIGHTH_PEL ? INIT_SUBPEL_STEP_SIZE / 4 : 0);
+  const int bounds_checked =
+      start_mv.row - mv_limits->row_min >= descent_margin &&
+      mv_limits->row_max - start_mv.row >= descent_margin &&
+      start_mv.col - mv_limits->col_min >= descent_margin &&
+      mv_limits->col_max - start_mv.col >= descent_margin;
+
   if (check_repeated_mv_and_update(last_mv_search_list, *bestmv, iter)) {
     return INT_MAX;
   }
@@ -6645,7 +6660,7 @@ int av2_find_best_sub_pixel_tree_pruned_more(
 
   two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                         var_params, mv_cost_params, &besterr, sse1,
-                        distortion, 1, 0);
+                        distortion, 1, 0, bounds_checked);
 
   // Each subsequent iteration checks at least one point in common with
   // the last iteration could be 2 ( if diag selected) 1/4 pel
@@ -6659,7 +6674,7 @@ int av2_find_best_sub_pixel_tree_pruned_more(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, 1, 0);
+                          distortion, 1, 0, bounds_checked);
   }
   if (forced_stop == EIGHTH_PEL) {
     if (check_repeated_mv_and_update(last_mv_search_list, *bestmv, iter)) {
@@ -6671,7 +6686,7 @@ int av2_find_best_sub_pixel_tree_pruned_more(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, 1, 0);
+                          distortion, 1, 0, bounds_checked);
   }
 
   return besterr;
@@ -6783,7 +6798,7 @@ int av2_find_best_sub_pixel_tree_pruned(
   } else {
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
 
   // Each subsequent iteration checks at least one point in common with
@@ -6798,7 +6813,7 @@ int av2_find_best_sub_pixel_tree_pruned(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
 
   if (forced_stop == EIGHTH_PEL) {
@@ -6811,7 +6826,7 @@ int av2_find_best_sub_pixel_tree_pruned(
     start_mv = *bestmv;
     two_level_checks_fast(xd, cm, start_mv, bestmv, hstep, mv_limits,
                           var_params, mv_cost_params, &besterr, sse1,
-                          distortion, iters_per_step, is_scaled);
+                          distortion, iters_per_step, is_scaled, 0);
   }
 
   return besterr;

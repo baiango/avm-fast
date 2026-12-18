@@ -55,10 +55,6 @@ typedef struct {
   uint64_t *best;
   uint64_t *suffix;
   int *active;
-  uint64_t sum_y[TOTAL_STRENGTHS];
-  uint64_t sum_uv[TOTAL_STRENGTHS];
-  uint8_t skip_y[TOTAL_STRENGTHS];
-  uint8_t skip_uv[TOTAL_STRENGTHS];
   int idx0[TOTAL_STRENGTHS];
   int idx1[TOTAL_STRENGTHS];
   int pos0[TOTAL_STRENGTHS];
@@ -366,7 +362,6 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       const int pos = jp * ncols + kp;
       if (pos == seed_pos) continue;
       const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
-      if (cols->skip_y[jp] && cols->skip_uv[kp]) continue;
       uint64_t total = fixed_sum;
       int ai;
       for (ai = 0; ai < active_n; ai++) {
@@ -399,25 +394,6 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
   lev0[nb_strengths] = best_id0;
   lev1[nb_strengths] = best_id1;
   return best_tot_mse;
-}
-
-static void mark_bottom_half(const uint64_t *sum, int n, uint8_t *bottom) {
-  if (n <= 0) return;
-  uint64_t sorted[TOTAL_STRENGTHS];
-  memcpy(sorted, sum, (size_t)n * sizeof(sorted[0]));
-  for (int i = 1; i < n; ++i) {
-    const uint64_t v = sorted[i];
-    int j = i - 1;
-    while (j >= 0 && sorted[j] > v) {
-      sorted[j + 1] = sorted[j];
-      j--;
-    }
-    sorted[j + 1] = v;
-  }
-  const int bottom_count = n / 2;
-  if (bottom_count <= 0) return;
-  const uint64_t threshold = sorted[n - bottom_count];
-  for (int j = 0; j < n; ++j) bottom[j] = sum[j] >= threshold;
 }
 
 /* Search for the set of strengths that minimizes mse. */
@@ -1580,7 +1556,6 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         sum += v;
         if (v < min_y[s]) min_y[s] = v;
       }
-      dual_cols.sum_y[jp] = sum;
       if (sum < best_sum_y) {
         best_sum_y = sum;
         dual_cols.seed_y = jp;
@@ -1596,41 +1571,10 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         sum += v;
         if (v < min_uv[s]) min_uv[s] = v;
       }
-      dual_cols.sum_uv[kp] = sum;
       if (sum < best_sum_uv) {
         best_sum_uv = sum;
         dual_cols.seed_uv = kp;
       }
-    }
-    uint8_t help_y[TOTAL_STRENGTHS] = { 0 };
-    uint8_t help_uv[TOTAL_STRENGTHS] = { 0 };
-    for (int jp = 0; jp < n0; jp++) {
-      const uint64_t *const row = dual_cols.y + (size_t)jp * stride;
-      for (int s = 0; s < sb_count; s++) {
-        if (row[s] == min_y[s]) {
-          help_y[jp] = 1;
-          break;
-        }
-      }
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      const uint64_t *const row = dual_cols.uv + (size_t)kp * stride;
-      for (int s = 0; s < sb_count; s++) {
-        if (row[s] == min_uv[s]) {
-          help_uv[kp] = 1;
-          break;
-        }
-      }
-    }
-    uint8_t bottom_y[TOTAL_STRENGTHS] = { 0 };
-    uint8_t bottom_uv[TOTAL_STRENGTHS] = { 0 };
-    mark_bottom_half(dual_cols.sum_y, n0, bottom_y);
-    mark_bottom_half(dual_cols.sum_uv, n1, bottom_uv);
-    for (int jp = 0; jp < n0; jp++) {
-      dual_cols.skip_y[jp] = bottom_y[jp] && !help_y[jp];
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      dual_cols.skip_uv[kp] = bottom_uv[kp] && !help_uv[kp];
     }
   }
 

@@ -248,6 +248,12 @@ typedef struct PaletteColorMapState {
   int valid;
 } PaletteColorMapState;
 
+typedef struct PaletteRunState {
+  int best_runs;
+  int64_t best_error;
+  int valid;
+} PaletteRunState;
+
 typedef struct PaletteLevelData {
   const int *levels;
   const int *weights;
@@ -258,6 +264,7 @@ typedef struct PaletteLevelData {
   const uint16_t *level_positions;
   const uint16_t *level_offsets;
   PaletteColorMapState *map_state;
+  PaletteRunState *run_state;
   int num_levels;
 } PaletteLevelData;
 
@@ -323,6 +330,8 @@ static AVM_INLINE void palette_rd_y(
   int block_width, block_height, rows, cols;
   av2_get_block_dimensions(bsize, 0, xd, &block_width, &block_height, &rows,
                            &cols);
+  int64_t quant_error = 0;
+  int candidate_runs = 0;
   if (level_data->pixel_level_ids != NULL) {
     // Assign each distinct level to its nearest sorted centroid once, then
     // expand pixel assignments through a byte lookup. Both the levels (built
@@ -347,6 +356,10 @@ static AVM_INLINE void palette_rd_y(
               ? level_data->sorted_to_provisional[li]
               : li;
       level_to_centroid[provisional_id] = (uint8_t)centroid_idx;
+      if (level_data->run_state != NULL && level_data->weights != NULL) {
+        const int64_t diff = value - centroids[centroid_idx];
+        quant_error += (int64_t)level_data->weights[li] * diff * diff;
+      }
     }
     PaletteColorMapState *const map_state = level_data->map_state;
     if (map_state != NULL && map_state->valid &&
@@ -415,6 +428,21 @@ static AVM_INLINE void palette_rd_y(
     memcpy(color_map + r * block_width,
            color_map + (rows - 1) * block_width, block_width);
   }
+  if (level_data->run_state != NULL && level_data->pixel_level_ids != NULL) {
+    for (int i = 0; i < 4; ++i) {
+      const int r = (i * rows) / 4;
+      const uint8_t *const row = color_map + r * block_width;
+      for (int c = 1; c < cols; ++c) {
+        if (row[c] != row[c - 1]) ++candidate_runs;
+      }
+    }
+    const PaletteRunState *const rs = level_data->run_state;
+    if (rs->valid && rs->best_runs > 0 &&
+        candidate_runs >= 2 * rs->best_runs && rs->best_error > 0 &&
+        quant_error * 50 > rs->best_error * 49) {
+      return;
+    }
+  }
 
   const int palette_mode_cost =
       intra_mode_info_cost_y(cpi, x, mbmi, bsize, dc_mode_cost);
@@ -446,6 +474,11 @@ static AVM_INLINE void palette_rd_y(
       &cpi->common, x, mbmi, NULL, NULL, NULL, refs, DC_PRED, color_map, bsize,
       this_rd, cpi->sf.winner_mode_sf.multi_winner_mode_type, txfm_search_done);
   if (this_rd < *best_rd) {
+    if (level_data->run_state != NULL) {
+      level_data->run_state->best_runs = candidate_runs;
+      level_data->run_state->best_error = quant_error;
+      level_data->run_state->valid = 1;
+    }
     *best_rd = this_rd;
     // Setting beat_best_rd flag because current mode rd is better than best_rd.
     // This flag need to be updated only for palette evaluation in key frames
@@ -744,6 +777,8 @@ void av2_rd_pick_palette_intra_sby(
     uint16_t level_offsets[257];
     PaletteColorMapState map_state;
     map_state.valid = 0;
+    PaletteRunState run_state;
+    run_state.valid = 0;
     if (pixel_ids != NULL) {
       int counts[256];
       memset(counts, 0, num_palette_levels * sizeof(counts[0]));
@@ -776,6 +811,7 @@ void av2_rd_pick_palette_intra_sby(
     level_data.level_positions = pixel_ids != NULL ? level_positions : NULL;
     level_data.level_offsets = pixel_ids != NULL ? level_offsets : NULL;
     level_data.map_state = pixel_ids != NULL ? &map_state : NULL;
+    level_data.run_state = pixel_ids != NULL ? &run_state : NULL;
     level_data.num_levels = num_palette_levels;
     // Only the unweighted k-means path (every point distinct) and blocks with
     // more than 256 distinct levels consume the flattened int raster.

@@ -1299,6 +1299,29 @@ void avm_highbd_lpf_vertical_generic_neon(
     delta = vmaxq_s32(vminq_s32(delta, v_clamp), vnegq_s32(v_clamp));
     if (vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(delta))) == 0) return;
 
+    if (width_neg == 1 && width_pos == 1) {
+      const int32x4_t delta_side = vmulq_n_s32(delta, w_mult[0]);
+      const int32x4_t adj0 = hbd_lpf_round_shift11(delta_side);
+      if (!is_lossless_neg) {
+        m1 = hbd_lpf_apply_u16x4(m1, adj0, 1, v_max);
+      }
+      if (!is_lossless_pos) {
+        p0 = hbd_lpf_apply_u16x4(p0, adj0, 0, v_max);
+      }
+      const uint16x4x2_t z = vzip_u16(m1, p0);
+      const uint32x2_t lo = vreinterpret_u32_u16(z.val[0]);
+      const uint32x2_t hi = vreinterpret_u32_u16(z.val[1]);
+      const uint32_t w0 = vget_lane_u32(lo, 0);
+      const uint32_t w1 = vget_lane_u32(lo, 1);
+      const uint32_t w2 = vget_lane_u32(hi, 0);
+      const uint32_t w3 = vget_lane_u32(hi, 1);
+      memcpy(s + 0 * pitch - 1, &w0, sizeof(w0));
+      memcpy(s + 1 * pitch - 1, &w1, sizeof(w1));
+      memcpy(s + 2 * pitch - 1, &w2, sizeof(w2));
+      memcpy(s + 3 * pitch - 1, &w3, sizeof(w3));
+      return;
+    }
+
     if (width_neg == 2 && width_pos == 2) {
       const int32x4_t delta_side = vmulq_n_s32(delta, w_mult[1]);
       const int32x4_t adj0 =

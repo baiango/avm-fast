@@ -194,6 +194,191 @@ static INLINE void diamond_sad_x4_bounded_neon(
     }
   }
 }
+
+static INLINE void diamond_sad_x2_bounded_neon(
+    const uint16_t *src, int src_stride, const uint16_t *const refs[2],
+    int ref_stride, int width, int height, int skip, unsigned int limit,
+    unsigned int sads[2]) {
+  if (limit == 0) {
+    sads[0] = sads[1] = 0;
+    return;
+  }
+  const int row_step = skip ? 2 : 1;
+  const int rows = skip ? height / 2 : height;
+  const int sstride = src_stride * row_step;
+  const int rstride = ref_stride * row_step;
+  uint32x4_t l0 = vdupq_n_u32(0), h0 = l0, l1 = l0, h1 = l0;
+  int active = 3;
+  const uint16_t *sp = src;
+  const uint16_t *p0 = refs[0];
+  const uint16_t *p1 = refs[1];
+  int y = 0;
+  int tight = 0;
+
+  while (y < rows) {
+    const int max_chunk = tight ? 2 : 8;
+    const int chunk = rows - y < max_chunk ? rows - y : max_chunk;
+    if (active == 3) {
+      for (int r = 0; r < chunk; ++r) {
+        int x = 0;
+        for (; x + 16 <= width; x += 16) {
+          uint16x8_t sv = vld1q_u16(sp + x);
+          l0 = vpadalq_u16(l0, vabdq_u16(sv, vld1q_u16(p0 + x)));
+          l1 = vpadalq_u16(l1, vabdq_u16(sv, vld1q_u16(p1 + x)));
+          sv = vld1q_u16(sp + x + 8);
+          h0 = vpadalq_u16(h0, vabdq_u16(sv, vld1q_u16(p0 + x + 8)));
+          h1 = vpadalq_u16(h1, vabdq_u16(sv, vld1q_u16(p1 + x + 8)));
+        }
+        for (; x + 8 <= width; x += 8) {
+          const uint16x8_t sv = vld1q_u16(sp + x);
+          l0 = vpadalq_u16(l0, vabdq_u16(sv, vld1q_u16(p0 + x)));
+          l1 = vpadalq_u16(l1, vabdq_u16(sv, vld1q_u16(p1 + x)));
+        }
+        if (x < width) {
+          const uint16x4_t sv = vld1_u16(sp + x);
+          l0 = vaddw_u16(l0, vabd_u16(sv, vld1_u16(p0 + x)));
+          l1 = vaddw_u16(l1, vabd_u16(sv, vld1_u16(p1 + x)));
+        }
+        sp += sstride;
+        p0 += rstride;
+        p1 += rstride;
+      }
+    } else {
+      for (int r = 0; r < chunk; ++r) {
+        if (active & 1)
+          diamond_sad_x4_accumulate_row(&l0, &h0, sp, p0, width);
+        if (active & 2)
+          diamond_sad_x4_accumulate_row(&l1, &h1, sp, p1, width);
+        sp += sstride;
+        p0 += rstride;
+        p1 += rstride;
+      }
+    }
+    y += chunk;
+    unsigned int v;
+    unsigned int min_v = UINT_MAX;
+    if (active & 1) {
+      v = diamond_sad_hsum_u32x4(vaddq_u32(l0, h0));
+      if (skip) v *= 2;
+      sads[0] = v;
+      if (v < min_v) min_v = v;
+      if (v >= limit) active &= ~1;
+    }
+    if (active & 2) {
+      v = diamond_sad_hsum_u32x4(vaddq_u32(l1, h1));
+      if (skip) v *= 2;
+      sads[1] = v;
+      if (v < min_v) min_v = v;
+      if (v >= limit) active &= ~2;
+    }
+    if (active == 0) return;
+    if (!tight && (unsigned long long)min_v * 4ULL >
+                      (unsigned long long)limit * 3ULL) {
+      tight = 1;
+    }
+  }
+}
+
+static INLINE void diamond_sad_x3_bounded_neon(
+    const uint16_t *src, int src_stride, const uint16_t *const refs[3],
+    int ref_stride, int width, int height, int skip, unsigned int limit,
+    unsigned int sads[3]) {
+  if (limit == 0) {
+    sads[0] = sads[1] = sads[2] = 0;
+    return;
+  }
+  const int row_step = skip ? 2 : 1;
+  const int rows = skip ? height / 2 : height;
+  const int sstride = src_stride * row_step;
+  const int rstride = ref_stride * row_step;
+  uint32x4_t l0 = vdupq_n_u32(0), h0 = l0, l1 = l0, h1 = l0;
+  uint32x4_t l2 = l0, h2 = l0;
+  int active = 7;
+  const uint16_t *sp = src;
+  const uint16_t *p0 = refs[0];
+  const uint16_t *p1 = refs[1];
+  const uint16_t *p2 = refs[2];
+  int y = 0;
+  int tight = 0;
+
+  while (y < rows) {
+    const int max_chunk = tight ? 2 : 8;
+    const int chunk = rows - y < max_chunk ? rows - y : max_chunk;
+    if (active == 7) {
+      for (int r = 0; r < chunk; ++r) {
+        int x = 0;
+        for (; x + 16 <= width; x += 16) {
+          uint16x8_t sv = vld1q_u16(sp + x);
+          l0 = vpadalq_u16(l0, vabdq_u16(sv, vld1q_u16(p0 + x)));
+          l1 = vpadalq_u16(l1, vabdq_u16(sv, vld1q_u16(p1 + x)));
+          l2 = vpadalq_u16(l2, vabdq_u16(sv, vld1q_u16(p2 + x)));
+          sv = vld1q_u16(sp + x + 8);
+          h0 = vpadalq_u16(h0, vabdq_u16(sv, vld1q_u16(p0 + x + 8)));
+          h1 = vpadalq_u16(h1, vabdq_u16(sv, vld1q_u16(p1 + x + 8)));
+          h2 = vpadalq_u16(h2, vabdq_u16(sv, vld1q_u16(p2 + x + 8)));
+        }
+        for (; x + 8 <= width; x += 8) {
+          const uint16x8_t sv = vld1q_u16(sp + x);
+          l0 = vpadalq_u16(l0, vabdq_u16(sv, vld1q_u16(p0 + x)));
+          l1 = vpadalq_u16(l1, vabdq_u16(sv, vld1q_u16(p1 + x)));
+          l2 = vpadalq_u16(l2, vabdq_u16(sv, vld1q_u16(p2 + x)));
+        }
+        if (x < width) {
+          const uint16x4_t sv = vld1_u16(sp + x);
+          l0 = vaddw_u16(l0, vabd_u16(sv, vld1_u16(p0 + x)));
+          l1 = vaddw_u16(l1, vabd_u16(sv, vld1_u16(p1 + x)));
+          l2 = vaddw_u16(l2, vabd_u16(sv, vld1_u16(p2 + x)));
+        }
+        sp += sstride;
+        p0 += rstride;
+        p1 += rstride;
+        p2 += rstride;
+      }
+    } else {
+      for (int r = 0; r < chunk; ++r) {
+        if (active & 1)
+          diamond_sad_x4_accumulate_row(&l0, &h0, sp, p0, width);
+        if (active & 2)
+          diamond_sad_x4_accumulate_row(&l1, &h1, sp, p1, width);
+        if (active & 4)
+          diamond_sad_x4_accumulate_row(&l2, &h2, sp, p2, width);
+        sp += sstride;
+        p0 += rstride;
+        p1 += rstride;
+        p2 += rstride;
+      }
+    }
+    y += chunk;
+    unsigned int v;
+    unsigned int min_v = UINT_MAX;
+    if (active & 1) {
+      v = diamond_sad_hsum_u32x4(vaddq_u32(l0, h0));
+      if (skip) v *= 2;
+      sads[0] = v;
+      if (v < min_v) min_v = v;
+      if (v >= limit) active &= ~1;
+    }
+    if (active & 2) {
+      v = diamond_sad_hsum_u32x4(vaddq_u32(l1, h1));
+      if (skip) v *= 2;
+      sads[1] = v;
+      if (v < min_v) min_v = v;
+      if (v >= limit) active &= ~2;
+    }
+    if (active & 4) {
+      v = diamond_sad_hsum_u32x4(vaddq_u32(l2, h2));
+      if (skip) v *= 2;
+      sads[2] = v;
+      if (v < min_v) min_v = v;
+      if (v >= limit) active &= ~4;
+    }
+    if (active == 0) return;
+    if (!tight && (unsigned long long)min_v * 4ULL >
+                      (unsigned long long)limit * 3ULL) {
+      tight = 1;
+    }
+  }
+}
 #endif
 
 static INLINE void diamond_sad_x4(
@@ -301,6 +486,18 @@ static INLINE void diamond_sad_x4_cached(
     const int j = miss[0];
     msads[0] = ms_params->sdf(src, src_stride, refs[j], ref_stride);
   } else {
+#ifdef DIAMOND_SAD_X4_BOUNDED_NEON
+    const uint16_t *mrefs[3];
+    for (int k = 0; k < nmiss; k++) mrefs[k] = refs[miss[k]];
+    const unsigned int miss_limit = use_bounded ? limit : UINT_MAX;
+    if (nmiss == 2) {
+      diamond_sad_x2_bounded_neon(src, src_stride, mrefs, ref_stride, width,
+                                  height, skip, miss_limit, msads);
+    } else {
+      diamond_sad_x3_bounded_neon(src, src_stride, mrefs, ref_stride, width,
+                                  height, skip, miss_limit, msads);
+    }
+#else
     const uint16_t *mrefs[4];
     for (int k = 0; k < nmiss; k++) mrefs[k] = refs[miss[k]];
     for (int k = nmiss; k < 4; k++) mrefs[k] = mrefs[nmiss - 1];
@@ -308,6 +505,7 @@ static INLINE void diamond_sad_x4_cached(
     diamond_sad_x4(ms_params, src, src_stride, mrefs, ref_stride, allsads,
                    limit, use_bounded, skip, width, height);
     for (int k = 0; k < nmiss; k++) msads[k] = allsads[k];
+#endif
   }
   for (int k = 0; k < nmiss; k++) {
     const int j = miss[k];

@@ -1692,28 +1692,31 @@ void av2_opfl_rebuild_inter_predictor(
                          &subpel_params, mi, pu_height, mi_mv, use_sub_pad);
 }
 
-void av2_build_one_inter_predictor(
-    uint16_t *dst, int dst_stride, const MV *const src_mv,
-    InterPredParams *inter_pred_params, MACROBLOCKD *xd, int mi_x, int mi_y,
-    int ref, uint16_t **mc_buf, CalcSubpelParamsFunc calc_subpel_params_func) {
-  SubpelParams subpel_params;
-  uint16_t *src;
-  int src_stride;
-  calc_subpel_params_func(src_mv, inter_pred_params, xd, mi_x, mi_y, ref,
-                          1 /* is_mv_1_16th_pel  */, mc_buf, &src,
-                          &subpel_params, &src_stride);
+// Forward declaration of the encoder's coordinate callback. It is used only
+// to bind the callback statically on the ordinary translational encoder path;
+// decoders always take the generic indirect path.
+void av2_enc_calc_subpel_params(const MV *const src_mv,
+                                InterPredParams *const inter_pred_params,
+                                MACROBLOCKD *xd, int mi_x, int mi_y, int ref,
+                                int use_optflow_refinement, uint16_t **mc_buf,
+                                uint16_t **pre, SubpelParams *subpel_params,
+                                int *src_stride);
 
+static INLINE void finish_one_inter_predictor(
+    uint16_t *dst, int dst_stride, const uint16_t *src, int src_stride,
+    InterPredParams *inter_pred_params, SubpelParams *subpel_params,
+    MACROBLOCKD *xd, int ref) {
   int use_bacp = 0;
   int sub_block_id = 0;
   if (inter_pred_params->border_data.enable_bacp) {
     inter_pred_params->border_data.bacp_block_data[2 * sub_block_id + ref].x0 =
-        subpel_params.x0;
+        subpel_params->x0;
     inter_pred_params->border_data.bacp_block_data[2 * sub_block_id + ref].x1 =
-        subpel_params.x1;
+        subpel_params->x1;
     inter_pred_params->border_data.bacp_block_data[2 * sub_block_id + ref].y0 =
-        subpel_params.y0;
+        subpel_params->y0;
     inter_pred_params->border_data.bacp_block_data[2 * sub_block_id + ref].y1 =
-        subpel_params.y1;
+        subpel_params->y1;
     if (ref == 1) {
       use_bacp = is_out_of_frame_block(
           inter_pred_params, inter_pred_params->ref_frame_buf.width,
@@ -1731,14 +1734,42 @@ void av2_build_one_inter_predictor(
   if (inter_pred_params->comp_mode == UNIFORM_SINGLE ||
       inter_pred_params->comp_mode == UNIFORM_COMP) {
     av2_make_inter_predictor(src, src_stride, dst, dst_stride,
-                             inter_pred_params, &subpel_params);
+                             inter_pred_params, subpel_params);
     assert(IMPLIES(use_bacp, ref == 0));
     assert(use_bacp == 0);
   } else {
     make_masked_inter_predictor(src, src_stride, dst, dst_stride,
-                                inter_pred_params, &subpel_params, use_bacp, 0);
+                                inter_pred_params, subpel_params, use_bacp, 0);
     assert(IMPLIES(inter_pred_params->border_data.enable_bacp, ref == 1));
   }
+}
+
+void av2_build_one_inter_predictor(
+    uint16_t *dst, int dst_stride, const MV *const src_mv,
+    InterPredParams *inter_pred_params, MACROBLOCKD *xd, int mi_x, int mi_y,
+    int ref, uint16_t **mc_buf, CalcSubpelParamsFunc calc_subpel_params_func) {
+  SubpelParams subpel_params;
+  uint16_t *src;
+  int src_stride;
+  calc_subpel_params_func(src_mv, inter_pred_params, xd, mi_x, mi_y, ref,
+                          1 /* is_mv_1_16th_pel  */, mc_buf, &src,
+                          &subpel_params, &src_stride);
+  finish_one_inter_predictor(dst, dst_stride, src, src_stride,
+                             inter_pred_params, &subpel_params, xd, ref);
+}
+
+static INLINE void build_one_inter_predictor_enc(
+    uint16_t *dst, int dst_stride, const MV *const src_mv,
+    InterPredParams *inter_pred_params, MACROBLOCKD *xd, int mi_x, int mi_y,
+    int ref, uint16_t **mc_buf) {
+  SubpelParams subpel_params;
+  uint16_t *src;
+  int src_stride;
+  av2_enc_calc_subpel_params(src_mv, inter_pred_params, xd, mi_x, mi_y, ref,
+                             1 /* is_mv_1_16th_pel  */, mc_buf, &src,
+                             &subpel_params, &src_stride);
+  finish_one_inter_predictor(dst, dst_stride, src, src_stride,
+                             inter_pred_params, &subpel_params, xd, ref);
 }
 
 // The bellow arrays are used to map the
@@ -3230,8 +3261,8 @@ static void build_inter_predictors_8x8_and_bigger_refinemv(
         &bacp_block_data[0];  // Always point
                               // to the first
                               // ref
-    inter_pred_params.conv_params = shared_conv;
-    inter_pred_params.conv_params.do_average = ref;
+    inter_pred_params.conv_params = get_conv_params_no_round(
+        ref, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
 
     av2_init_warp_params(&inter_pred_params, &warp_types, ref, xd, mi);
     assert(inter_pred_params.mode != WARP_PRED);
@@ -3506,6 +3537,21 @@ static void build_inter_predictors_8x8_and_bigger(
           : use_border_aware_compound(cm, xd, mi) && mi->cwp_idx == CWP_EQUAL &&
                 cm->features.enable_imp_msk_bld;
 
+  const int shared_comp_bw = tip_ref_frame ? (bw >> ss_x) : bw;
+  const int shared_comp_bh = tip_ref_frame ? (bh >> ss_y) : bh;
+  const InterpFilterParams *const shared_filter_x =
+      is_intrabc
+          ? &av2_intrabc_filter_params
+          : av2_get_interp_filter_params_with_block_size(mi->interp_fltr,
+                                                         shared_comp_bw);
+  const InterpFilterParams *const shared_filter_y =
+      is_intrabc
+          ? &av2_intrabc_filter_params
+          : av2_get_interp_filter_params_with_block_size(mi->interp_fltr,
+                                                         shared_comp_bh);
+  ConvolveParams shared_conv = get_conv_params_no_round(
+      0, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
+
   if (is_compound && !tip_ref_frame && !is_intrabc &&
       !use_optflow_refinement && !use_bacp && xd->bd <= 12 &&
       mi->interinter_comp.type == COMPOUND_AVERAGE &&
@@ -3551,21 +3597,6 @@ static void build_inter_predictors_8x8_and_bigger(
       return;
     }
   }
-  const int shared_comp_bw = tip_ref_frame ? (bw >> ss_x) : bw;
-  const int shared_comp_bh = tip_ref_frame ? (bh >> ss_y) : bh;
-  const InterpFilterParams *const shared_filter_x =
-      is_intrabc
-          ? &av2_intrabc_filter_params
-          : av2_get_interp_filter_params_with_block_size(mi->interp_fltr,
-                                                         shared_comp_bw);
-  const InterpFilterParams *const shared_filter_y =
-      is_intrabc
-          ? &av2_intrabc_filter_params
-          : av2_get_interp_filter_params_with_block_size(mi->interp_fltr,
-                                                         shared_comp_bh);
-  ConvolveParams shared_conv = get_conv_params_no_round(
-      0, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
-
   PadBlock warp_bd_box_mem[MAX_WARP_BD_SQ];
   assert(IMPLIES(singleref_for_compound, !is_compound));
   for (int ref = 0; ref < 1 + is_compound; ++ref) {
@@ -3579,11 +3610,12 @@ static void build_inter_predictors_8x8_and_bigger(
                                           is_warp_mode(mi->motion_mode) };
 
     InterPredParams inter_pred_params;
-    const int comp_bw = tip_ref_frame ? (bw >> ss_x) : bw;
-    const int comp_bh = tip_ref_frame ? (bh >> ss_y) : bh;
-    init_inter_params_with_filters(&inter_pred_params, comp_bw, comp_bh, pre_y,
-                                   pre_x, pd->subsampling_x, pd->subsampling_y,
-                                   xd->bd, mi->use_intrabc[0], sf, pre_buf,
+    const int comp_bw = shared_comp_bw;
+    const int comp_bh = shared_comp_bh;
+    init_inter_params_with_filters(&inter_pred_params, shared_comp_bw,
+                                   shared_comp_bh, pre_y, pre_x,
+                                   pd->subsampling_x, pd->subsampling_y, xd->bd,
+                                   mi->use_intrabc[0], sf, pre_buf,
                                    shared_filter_x, shared_filter_y);
     inter_pred_params.original_pu_width = pu_width;
     inter_pred_params.original_pu_height = pu_height;
@@ -3595,8 +3627,8 @@ static void build_inter_predictors_8x8_and_bigger(
                               // to the first
                               // ref
 
-    inter_pred_params.conv_params = get_conv_params_no_round(
-        ref, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
+    inter_pred_params.conv_params = shared_conv;
+    inter_pred_params.conv_params.do_average = ref;
 
     av2_init_warp_params(&inter_pred_params, &warp_types, ref, xd, mi);
     assert(IMPLIES(inter_pred_params.mode == WARP_PRED &&
@@ -3720,9 +3752,17 @@ static void build_inter_predictors_8x8_and_bigger(
     const MV mv_1_16th_pel = (tip_ref_frame && plane)
                                  ? mv_refined[ref].as_mv
                                  : convert_mv_to_1_16th_pel(&mv);
-    av2_build_one_inter_predictor(dst, dst_stride, &mv_1_16th_pel,
-                                  &inter_pred_params, xd, mi_x, mi_y, ref,
-                                  mc_buf, calc_subpel_params_func);
+    if (calc_subpel_params_func == av2_enc_calc_subpel_params &&
+        inter_pred_params.mode == TRANSLATION_PRED && !tip_ref_frame &&
+        !is_intrabc) {
+      build_one_inter_predictor_enc(dst, dst_stride, &mv_1_16th_pel,
+                                    &inter_pred_params, xd, mi_x, mi_y, ref,
+                                    mc_buf);
+    } else {
+      av2_build_one_inter_predictor(dst, dst_stride, &mv_1_16th_pel,
+                                    &inter_pred_params, xd, mi_x, mi_y, ref,
+                                    mc_buf, calc_subpel_params_func);
+    }
   }
 }
 

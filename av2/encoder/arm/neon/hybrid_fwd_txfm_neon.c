@@ -445,6 +445,7 @@ void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
     for (; i + 4 <= ncoeffs; i += 4) {
       const int32x4_t c1 = vld1q_s32(src_c1 + i);
       const int32x4_t c2 = vld1q_s32(src_c2 + i);
+      if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0) continue;
       vst1q_s32(src_c1 + i, cctx_2x4_s32(c1, c2, m0, m1, min_v4, max_v4));
       vst1q_s32(src_c2 + i, cctx_2x4_s32(c1, c2, -m1, m0, min_v4, max_v4));
     }
@@ -452,11 +453,13 @@ void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
     for (; i + 4 <= ncoeffs; i += 4) {
       const int32x4_t c1 = vld1q_s32(src_c1 + i);
       const int32x4_t c2 = vld1q_s32(src_c2 + i);
+      if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0) continue;
       vst1q_s32(src_c1 + i, cctx_2x4(c1, c2, m0, m1, min_v, max_v));
       vst1q_s32(src_c2 + i, cctx_2x4(c1, c2, -m1, m0, min_v, max_v));
     }
   }
   for (; i < ncoeffs; i++) {
+    if (src_c1[i] == 0 && src_c2[i] == 0) continue;
     const int64_t tmp0 = (int64_t)m0 * (int64_t)src_c1[i] +
                          (int64_t)m1 * (int64_t)src_c2[i];
     const int64_t tmp1 = (int64_t)-m1 * (int64_t)src_c1[i] +

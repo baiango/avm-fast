@@ -290,6 +290,11 @@ void av2_loop_restoration_filter_frame_mt_enc(
     AVxWorker *workers, int num_workers, AV2LrSync *lr_sync, void *lr_ctxt);
 void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers);
 
+// Tracks encoder coding workers currently executing concurrent phases so the
+// nested loop-filter teams only borrow genuinely idle slots.
+void av2_lfmt_track_runnable_workers(int delta);
+int av2_lfmt_runnable_workers(void);
+
 // Apply LR for each restoration unit in a tile row.
 void av2_foreach_rest_unit_in_tile_row(
     RestorationTileLimits *limits, RestorationTileLimits *remaining_stripes,

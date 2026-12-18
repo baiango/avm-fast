@@ -17,6 +17,7 @@
 #include <stdlib.h>
 
 #include "av2/encoder/encoder.h"
+#include "av2/common/thread_common.h"
 #include "avm_mem/avm_mem.h"
 #include "avm_util/avm_thread.h"
 
@@ -125,7 +126,10 @@ static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
   } else {
     const int cores = avm_num_cores();
     if (cores <= 2) return 0;
-    n = tiles_active ? cores - 2 : cores - 1;
+    // Lend only the slots not occupied by workers already executing concurrent
+    // coding phases, keeping one slot for the OS and the fixed cap of eight.
+    const int busy_workers = av2_lfmt_runnable_workers();
+    n = cores - 1 - busy_workers;
     if (n > 8) n = 8;
   }
   if (n <= 1) return 0;

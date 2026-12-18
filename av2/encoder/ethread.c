@@ -20,6 +20,7 @@
 #include "av2/encoder/firstpass.h"
 #include "av2/encoder/global_motion.h"
 #include "av2/encoder/global_motion_facade.h"
+#include "av2/encoder/lfmt.h"
 #include "av2/encoder/rd.h"
 #include "av2/encoder/rdopt.h"
 #include "avm_dsp/avm_dsp_common.h"
@@ -884,6 +885,7 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
 static AVM_INLINE void launch_enc_workers(MultiThreadInfo *const mt_info,
                                           int num_workers) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  av2_lfmt_track_runnable_workers(num_workers);
   // Encode a frame
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
@@ -921,6 +923,7 @@ static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
       error_info = ((EncWorkerData *)worker->data1)->error_info;
     }
   }
+  av2_lfmt_track_runnable_workers(-num_workers);
 
   if (had_error)
     avm_internal_error(&cm->error, error_info.error_code, "%s",

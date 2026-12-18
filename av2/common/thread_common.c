@@ -27,6 +27,24 @@
 #include "av2/common/ccso.h"
 #include "av2/common/tip.h"
 
+static int g_lfmt_runnable_workers = 0;
+
+void av2_lfmt_track_runnable_workers(int delta) {
+#if CONFIG_MULTITHREAD
+  (void)__atomic_add_fetch(&g_lfmt_runnable_workers, delta, __ATOMIC_RELAXED);
+#else
+  (void)delta;
+#endif
+}
+
+int av2_lfmt_runnable_workers(void) {
+#if CONFIG_MULTITHREAD
+  return __atomic_load_n(&g_lfmt_runnable_workers, __ATOMIC_RELAXED);
+#else
+  return 0;
+#endif
+}
+
 // Set up nsync by width.
 static INLINE int get_sync_range(int width) {
   // nsync numbers are picked by testing. For example, for 4k

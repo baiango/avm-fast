@@ -70,6 +70,30 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
 
+// Mutexes and condition variables used by adjacent rows are contended by
+// different workers. Give each row's object its own cache-line slot instead of
+// packing opaque pthread objects back-to-back. 128 bytes is the measured line
+// size on Apple arm64 (hw.cachelinesize); 64 elsewhere.
+#if defined(__APPLE__) && defined(__aarch64__)
+#define ROW_MT_SYNC_OBJ_STRIDE_BYTES 128
+#else
+#define ROW_MT_SYNC_OBJ_STRIDE_BYTES 64
+#endif
+
+#if CONFIG_MULTITHREAD
+static AVM_INLINE pthread_mutex_t *row_mt_sync_mutex(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return (pthread_mutex_t *)((char *)row_mt_sync->mutex_ +
+                             (size_t)row * ROW_MT_SYNC_OBJ_STRIDE_BYTES);
+}
+
+static AVM_INLINE pthread_cond_t *row_mt_sync_cond(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return (pthread_cond_t *)((char *)row_mt_sync->cond_ +
+                            (size_t)row * ROW_MT_SYNC_OBJ_STRIDE_BYTES);
+}
+#endif
+
 static AVM_INLINE int *row_mt_sync_finished_cols(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
   return &row_mt_sync->num_finished_cols[row * ROW_MT_SYNC_STRIDE_INTS];
@@ -101,7 +125,7 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     int safe = finished - nsync;
     *cached_safe_cols = safe;
     if (c <= safe) return;
-    pthread_mutex_t *const mutex = &row_mt_sync->mutex_[r - 1];
+    pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r - 1);
     pthread_mutex_lock(mutex);
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r - 1);
     // Register the threshold before rechecking progress. Together with the
@@ -113,7 +137,7 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     while (c > (finished = __atomic_load_n(num_finished_cols,
                                            __ATOMIC_SEQ_CST)) -
                    nsync) {
-      pthread_cond_wait(&row_mt_sync->cond_[r - 1], mutex);
+      pthread_cond_wait(row_mt_sync_cond(row_mt_sync, r - 1), mutex);
     }
     __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
     *cached_safe_cols = finished - nsync;
@@ -154,9 +178,10 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
     const int threshold =
         __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
     if (threshold != 0 && cur >= threshold) {
-      pthread_mutex_lock(&row_mt_sync->mutex_[r]);
-      pthread_cond_signal(&row_mt_sync->cond_[r]);
-      pthread_mutex_unlock(&row_mt_sync->mutex_[r]);
+      pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
+      pthread_mutex_lock(mutex);
+      pthread_cond_signal(row_mt_sync_cond(row_mt_sync, r));
+      pthread_mutex_unlock(mutex);
     }
   }
 #else
@@ -174,18 +199,20 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
   int i;
 
   CHECK_MEM_ERROR(cm, row_mt_sync->mutex_,
-                  avm_malloc(sizeof(*row_mt_sync->mutex_) * rows));
+                  avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                               ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
   if (row_mt_sync->mutex_) {
     for (i = 0; i < rows; ++i) {
-      pthread_mutex_init(&row_mt_sync->mutex_[i], NULL);
+      pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
     }
   }
 
   CHECK_MEM_ERROR(cm, row_mt_sync->cond_,
-                  avm_malloc(sizeof(*row_mt_sync->cond_) * rows));
+                  avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                               ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
   if (row_mt_sync->cond_) {
     for (i = 0; i < rows; ++i) {
-      pthread_cond_init(&row_mt_sync->cond_[i], NULL);
+      pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
     }
   }
 #endif  // CONFIG_MULTITHREAD
@@ -209,13 +236,13 @@ static void row_mt_sync_mem_dealloc(AV2EncRowMultiThreadSync *row_mt_sync) {
 
     if (row_mt_sync->mutex_ != NULL) {
       for (i = 0; i < row_mt_sync->rows; ++i) {
-        pthread_mutex_destroy(&row_mt_sync->mutex_[i]);
+        pthread_mutex_destroy(row_mt_sync_mutex(row_mt_sync, i));
       }
       avm_free(row_mt_sync->mutex_);
     }
     if (row_mt_sync->cond_ != NULL) {
       for (i = 0; i < row_mt_sync->rows; ++i) {
-        pthread_cond_destroy(&row_mt_sync->cond_[i]);
+        pthread_cond_destroy(row_mt_sync_cond(row_mt_sync, i));
       }
       avm_free(row_mt_sync->cond_);
     }

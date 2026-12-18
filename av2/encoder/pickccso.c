@@ -2452,52 +2452,8 @@ static AVM_INLINE void search_ref_idx(AV2_COMMON *cm, CcsoCtx *ctx,
   const uint8_t reuse_ccso_idx = ctx->reuse_ccso_idx;
   RefCntBuffer *ref_frame = NULL;
   CcsoInfo *ccso_info = NULL;
-  int ref_order[8];
-  int ref_overlap[8];
-  int ref_order_count = 0;
-  const int sb_count = s->sb_count;
-  const bool *anchor_control = NULL;
 
-  if (reuse_ccso_idx > 0 && s->num_ref_frames > 1) {
-    for (int ref_idx = 1; ref_idx <= s->num_ref_frames; ++ref_idx) {
-      if (ref_idx == cm->bru.update_ref_idx) continue;
-      RefCntBuffer *frame = get_ref_frame_buf(cm, ref_idx - 1);
-      if (frame == NULL || frame->is_restricted) continue;
-      CcsoInfo *info = &frame->ccso_info;
-      if (!info->ccso_enable[plane]) continue;
-      if (anchor_control == NULL) anchor_control = info->sb_filter_control[plane];
-      int overlap = 0;
-      const bool *control = info->sb_filter_control[plane];
-      for (int fb = 0; fb < sb_count; ++fb) {
-        overlap += control[fb] == anchor_control[fb];
-      }
-      ref_order[ref_order_count] = ref_idx;
-      ref_overlap[ref_order_count] = overlap;
-      ref_order_count++;
-    }
-    for (int i = 1; i < ref_order_count; ++i) {
-      const int o = ref_order[i];
-      const int ov = ref_overlap[i];
-      int j = i - 1;
-      while (j >= 0 && ref_overlap[j] < ov) {
-        ref_order[j + 1] = ref_order[j];
-        ref_overlap[j + 1] = ref_overlap[j];
-        j--;
-      }
-      ref_order[j + 1] = o;
-      ref_overlap[j + 1] = ov;
-    }
-  }
-  const CcsoInfo *strong_reuse_info = NULL;
-
-  for (int order_idx = 0; order_idx <= s->num_ref_frames; order_idx++) {
-    int ref_idx;
-    if (ref_order_count > 0) {
-      if (order_idx >= ref_order_count) break;
-      ref_idx = ref_order[order_idx];
-    } else {
-      ref_idx = order_idx;
-    }
+  for (int ref_idx = 0; ref_idx <= s->num_ref_frames; ref_idx++) {
     ctx->ref_frame_ccso_info = NULL;
 
     if (reuse_ccso_idx > 0 && ref_idx == 0) continue;
@@ -2510,15 +2466,6 @@ static AVM_INLINE void search_ref_idx(AV2_COMMON *cm, CcsoCtx *ctx,
 
       ccso_info = &ref_frame->ccso_info;
       if (!ccso_info->ccso_enable[plane]) continue;
-      if (strong_reuse_info != NULL) {
-        const bool *control = ccso_info->sb_filter_control[plane];
-        const bool *strong_control = strong_reuse_info->sb_filter_control[plane];
-        int agree = 0;
-        for (int fb = 0; fb < sb_count; ++fb) {
-          agree += control[fb] == strong_control[fb];
-        }
-        if (agree * 2 < sb_count) continue;
-      }
 
       ctx->ref_frame_ccso_info = ccso_info;
 
@@ -2563,11 +2510,6 @@ static AVM_INLINE void search_ref_idx(AV2_COMMON *cm, CcsoCtx *ctx,
 
     search_sb_reuse_idx(cm, ctx, xd);
 
-    if (reuse_ccso_idx && ctx->best.filtered_cost != UINT64_MAX &&
-        ctx->best.reuse_ccso == reuse_ccso_idx &&
-        ctx->best.sb_reuse_ccso == 1 && ctx->best.ref_idx == ref_idx - 1) {
-      strong_reuse_info = ccso_info;
-    }
     if (reuse_ccso_idx == 0) ctx->skip_filter_calculation = true;
   }
 }

@@ -2049,7 +2049,79 @@ static int compute_quantized_wienerns_filter(
   double best_cost = DBL_MAX;
 
   assert((num_feat & 1) == 0);
-  for (int s = nsfilter_params->nsubsets - 1; s >= 0; --s) {
+  const int nsubsets = nsfilter_params->nsubsets;
+  assert(nsubsets <= WIENERNS_TAPS_MAX);
+  const int is_uv = (rui->plane != AVM_PLANE_Y);
+  const int bit_depth = rsc->cm->seq_params.bit_depth;
+  const ModeCosts *mode_costs = &rsc->x->mode_costs;
+  const int(*coeffs)[WIENERNS_COEFCFG_LEN] = nsfilter_params->coeffs;
+  const int(*cost_4part)[4] = mode_costs->wienerns_4part_cost;
+  const int *uv_sym_cost = mode_costs->wienerns_uv_sym_cost;
+  int ncoeffs1, ncoeffs2;
+  config2ncoeffs(&nsfilter_params->nsfilter_config, &ncoeffs1, &ncoeffs2);
+  (void)ncoeffs2;
+  int order[WIENERNS_TAPS_MAX];
+  double est_cost[WIENERNS_TAPS_MAX];
+  for (int s = 0; s < nsubsets; ++s) {
+    double explained = 0.0;
+    for (int c_id = 0; c_id < num_classes; ++c_id) {
+      const double *Ac = A + c_id * stride_A;
+      const double *bc = b + c_id * stride_b;
+      for (int i = 0; i < num_feat; ++i) {
+        if (!nsfilter_params->subset_config[s][i]) continue;
+        const double diag = Ac[i * num_feat + i];
+        if (diag > 0.0) {
+          const double corr = bc[i];
+          explained += corr * corr / diag;
+        }
+      }
+    }
+    int64_t min_bits = 0;
+    int s_ = s;
+    for (int i = 0; i < nsubsets - 1; ++i) {
+      const int filter_length_bit = (s_ > 0);
+      min_bits += mode_costs->wienerns_length_cost[is_uv][filter_length_bit];
+      if (!filter_length_bit) break;
+      s_--;
+    }
+    if (!skip_sym_bit(nsfilter_params, s)) {
+      min_bits += uv_sym_cost[0] < uv_sym_cost[1] ? uv_sym_cost[0]
+                                                  : uv_sym_cost[1];
+    }
+    for (int i = 0; i < num_feat; ++i) {
+      if (!nsfilter_params->subset_config[s][i]) continue;
+      const int is_asym_coeff =
+          (i < nsfilter_params->nsfilter_config.asymmetric ||
+           (i >= ncoeffs1 &&
+            i - ncoeffs1 < nsfilter_params->nsfilter_config.asymmetric2));
+      min_bits += avm_count_4part(
+          0, cost_4part[coeffs[i][WIENERNS_PAR_ID]],
+          coeffs[i][WIENERNS_BIT_ID], AV2_PROB_COST_SHIFT);
+      if (is_asym_coeff) i++;
+    }
+    double sse_est = (double)real_sse - explained;
+    if (sse_est < 0.0) sse_est = 0.0;
+    est_cost[s] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        rsc->x->rdmult, min_bits >> 4, (int64_t)sse_est, bit_depth);
+    order[s] = s;
+  }
+  for (int i = 1; i < nsubsets; ++i) {
+    const int cur = order[i];
+    int j = i - 1;
+    while (j >= 0 && est_cost[order[j]] > est_cost[cur]) {
+      order[j + 1] = order[j];
+      --j;
+    }
+    order[j + 1] = cur;
+  }
+  int evaluated = 0;
+  for (int oi = 0; oi < nsubsets; ++oi) {
+    const int s = order[oi];
+    if (evaluated >= 2 && best_cost < DBL_MAX &&
+        est_cost[s] > best_cost * 1.25) {
+      continue;
+    }
+    ++evaluated;
     memset(solver_x, 0, sizeof(*solver_x) * total_dim_b);
     config2ncoeffs_select(&nsfilter_params->nsfilter_config,
                           nsfilter_params->subset_config[s], NULL, NULL);

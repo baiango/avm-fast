@@ -248,6 +248,14 @@ static INLINE int64_t pixel_diff_stats(
   return sse;
 }
 
+// |coef| scaled by 7 in 32 bits, matching ((uint32_t)abs(coef)) << 7 while
+// defining INT_MIN explicitly instead of relying on abs() overflow.
+static AVM_INLINE uint32_t skip_pred_scaled_abs(int32_t coef) {
+  const uint32_t mag =
+      coef < 0 ? (uint32_t)(-(int64_t)coef) : (uint32_t)coef;
+  return mag << 7;
+}
+
 // Uses simple features on top of DCT coefficients to quickly predict
 // whether optimal RD decision is to skip encoding the residual.
 // The sse value is stored in dist.
@@ -326,12 +334,26 @@ static int predict_skip_txfm(const AV2_COMMON *cm, MACROBLOCK *x,
     for (int col = 0; col < bw; col += tx_w) {
       av2_fwd_txfm(src_diff + col, coefs, bw, &param);
       // Operating on TX domain, not pixels; we want the QTX quantizers
-      const uint32_t dc_coef = (((uint32_t)abs(coefs[0])) << 7);
-      if (dc_coef >= dc_thresh) return 0;
-      for (int i = 1; i < n_coeff; ++i) {
-        const uint32_t ac_coef = (((uint32_t)abs(coefs[i])) << 7);
-        if (ac_coef >= ac_thresh) return 0;
+      if (skip_pred_scaled_abs(coefs[0]) >= dc_thresh) return 0;
+#if defined(__ARM_NEON)
+      int i = 1;
+      for (; i < 4 && i < n_coeff; ++i) {
+        if (skip_pred_scaled_abs(coefs[i]) >= ac_thresh) return 0;
       }
+      for (; i + 4 <= n_coeff; i += 4) {
+        const int32x4_t c = vld1q_s32(coefs + i);
+        const uint32x4_t mag = vreinterpretq_u32_s32(vabsq_s32(c));
+        const uint32x4_t scaled = vshlq_n_u32(mag, 7);
+        if (vmaxvq_u32(scaled) >= ac_thresh) return 0;
+      }
+      for (; i < n_coeff; ++i) {
+        if (skip_pred_scaled_abs(coefs[i]) >= ac_thresh) return 0;
+      }
+#else
+      for (int i = 1; i < n_coeff; ++i) {
+        if (skip_pred_scaled_abs(coefs[i]) >= ac_thresh) return 0;
+      }
+#endif
     }
     src_diff += tx_h * bw;
   }

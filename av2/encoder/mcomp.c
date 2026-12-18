@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "config/avm_config.h"
 #include "config/avm_dsp_rtcd.h"
@@ -216,6 +217,100 @@ static INLINE void diamond_sad_x4(
   ms_params->sdx4df(src, src_stride, refs, ref_stride, sads);
 }
 
+
+
+#define DIAMOND_SAD_CACHE_ENTRIES 16
+typedef struct {
+  FULLPEL_MV mv;
+  unsigned int sad;
+  int valid;
+} DIAMOND_SAD_CACHE_ENTRY;
+typedef struct {
+  DIAMOND_SAD_CACHE_ENTRY entries[DIAMOND_SAD_CACHE_ENTRIES];
+} DIAMOND_SAD_CACHE;
+
+static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
+  return (((unsigned int)row * 73856093u) ^
+          ((unsigned int)col * 19349663u)) &
+         (DIAMOND_SAD_CACHE_ENTRIES - 1);
+}
+
+static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
+                                        const FULLPEL_MV *mv,
+                                        unsigned int *sad) {
+  const DIAMOND_SAD_CACHE_ENTRY *entry =
+      &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
+  if (entry->valid && entry->mv.row == mv->row && entry->mv.col == mv->col) {
+    *sad = entry->sad;
+    return 1;
+  }
+  return 0;
+}
+
+static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
+                                         const FULLPEL_MV *mv,
+                                         unsigned int sad) {
+  DIAMOND_SAD_CACHE_ENTRY *entry =
+      &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
+  entry->mv = *mv;
+  entry->sad = sad;
+  entry->valid = 1;
+}
+
+// Evaluates four unmasked probe MVs, replaying complete raw SADs cached from
+// earlier diamond-search restarts. Truncated bounded-SAD results are never
+// cached. Returned values for each lane preserve the original comparison
+// semantics against limit.
+static INLINE void diamond_sad_x4_cached(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const uint16_t *src,
+    int src_stride, const uint16_t *const refs[4], int ref_stride,
+    const FULLPEL_MV mvs[4], unsigned int sads[4], unsigned int limit,
+    int use_bounded, int skip, int width, int height,
+    DIAMOND_SAD_CACHE *cache) {
+  int hit[4];
+  int hits = 0;
+  for (int j = 0; j < 4; j++) {
+    hit[j] = diamond_sad_cache_get(cache, &mvs[j], &sads[j]);
+    hits += hit[j];
+  }
+  if (hits == 4) return;
+  if (hits == 0) {
+    diamond_sad_x4(ms_params, src, src_stride, refs, ref_stride, sads, limit,
+                   use_bounded, skip, width, height);
+    if (!use_bounded) {
+      for (int j = 0; j < 4; j++)
+        diamond_sad_cache_put(cache, &mvs[j], sads[j]);
+    } else {
+      for (int j = 0; j < 4; j++)
+        if (sads[j] < limit)
+          diamond_sad_cache_put(cache, &mvs[j], sads[j]);
+    }
+    return;
+  }
+  int miss[4];
+  int nmiss = 0;
+  for (int j = 0; j < 4; j++)
+    if (!hit[j]) miss[nmiss++] = j;
+  unsigned int msads[4];
+  if (nmiss == 1) {
+    const int j = miss[0];
+    msads[0] = ms_params->sdf(src, src_stride, refs[j], ref_stride);
+  } else {
+    const uint16_t *mrefs[4];
+    for (int k = 0; k < nmiss; k++) mrefs[k] = refs[miss[k]];
+    for (int k = nmiss; k < 4; k++) mrefs[k] = mrefs[nmiss - 1];
+    unsigned int allsads[4];
+    diamond_sad_x4(ms_params, src, src_stride, mrefs, ref_stride, allsads,
+                   limit, use_bounded, skip, width, height);
+    for (int k = 0; k < nmiss; k++) msads[k] = allsads[k];
+  }
+  for (int k = 0; k < nmiss; k++) {
+    const int j = miss[k];
+    sads[j] = msads[k];
+    if (!use_bounded || sads[j] < limit)
+      diamond_sad_cache_put(cache, &mvs[j], sads[j]);
+  }
+}
 
 static INLINE void init_ms_buffers(MSBuffers *ms_buffers, const MACROBLOCK *x) {
   ms_buffers->ref = &x->e_mbd.plane[0].pre[0];
@@ -2030,7 +2125,8 @@ static INLINE void init_diamond_search_start(
 static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                               const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                               const int search_step, int *num00,
-                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv,
+                              DIAMOND_SAD_CACHE *sad_cache) {
   const struct buf_2d *const src = ms_params->ms_buffers.src;
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
 
@@ -2053,6 +2149,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                            ms_params->cm->features.allow_local_intrabc;
   const int fast_unit_inter =
       !mask && !second_pred && use_site_offsets && !is_local_ibc;
+  const int cacheable = !mask && !second_pred && sad_cache != NULL;
 
   unsigned int bestsad = start->sad;
   int best_site = 0;
@@ -2140,15 +2237,25 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
       const int src_stride = src->stride;
       for (int idx = 1; idx <= cfg->searches_per_step[step]; idx += 4) {
         uint16_t const *block_offset[4];
+        FULLPEL_MV group_mv[4];
         unsigned int sads[4];
 
         for (j = 0; j < 4; j++) {
           block_offset[j] = best_address + site[idx + j].offset;
+          group_mv[j].row = best_mv->row + site[idx + j].mv.row;
+          group_mv[j].col = best_mv->col + site[idx + j].mv.col;
         }
 
-        diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
-                       ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
-                       sad_bw, sad_bh);
+        if (cacheable) {
+          diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
+                                ref_stride, group_mv, sads, bestsad,
+                                sad_use_bounded, sad_skip, sad_bw, sad_bh,
+                                sad_cache);
+        } else {
+          diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
+                         ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
+                         sad_bw, sad_bh);
+        }
         unsigned int min_sad = sads[0];
         if (sads[1] < min_sad) min_sad = sads[1];
         if (sads[2] < min_sad) min_sad = sads[2];
@@ -2199,13 +2306,23 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           }
           if (!valid) continue;
 
+          FULLPEL_MV group_mv[4];
           for (j = 0; j < 4; j++) {
             block_offset[j] = best_address + site[idx + j].offset;
+            group_mv[j].row = best_mv->row + site[idx + j].mv.row;
+            group_mv[j].col = best_mv->col + site[idx + j].mv.col;
           }
 
-          diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
-                         ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
-                         sad_bw, sad_bh);
+          if (cacheable) {
+            diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
+                                  ref_stride, group_mv, sads, bestsad,
+                                  sad_use_bounded, sad_skip, sad_bw, sad_bh,
+                                  sad_cache);
+          } else {
+            diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
+                           ref_stride, sads, bestsad, sad_use_bounded,
+                           sad_skip, sad_bw, sad_bh);
+          }
           unsigned int min_sad = sads[0];
           if (sads[1] < min_sad) min_sad = sads[1];
           if (sads[2] < min_sad) min_sad = sads[2];
@@ -2253,15 +2370,25 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           }
           if (!valid) continue;
 
+          FULLPEL_MV group_mv[4];
           for (j = 0; j < 4; j++) {
             int row = (site[idx + j].mv.row * prec_multiplier);
             int col = (site[idx + j].mv.col * prec_multiplier);
             block_offset[j] = (row * ref_stride + col) + best_address;
+            group_mv[j].row = best_mv->row + row;
+            group_mv[j].col = best_mv->col + col;
           }
 
-          diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
-                         ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
-                         sad_bw, sad_bh);
+          if (cacheable) {
+            diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
+                                  ref_stride, group_mv, sads, bestsad,
+                                  sad_use_bounded, sad_skip, sad_bw, sad_bh,
+                                  sad_cache);
+          } else {
+            diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
+                           ref_stride, sads, bestsad, sad_use_bounded,
+                           sad_skip, sad_bw, sad_bh);
+          }
           unsigned int min_sad = sads[0];
           if (sads[1] < min_sad) min_sad = sads[1];
           if (sads[2] < min_sad) min_sad = sads[2];
@@ -2328,9 +2455,16 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           batch_count++;
           if (batch_count == 4) {
             unsigned int sads[4];
-            diamond_sad_x4(ms_params, src->buf, src->stride, batch_addr,
-                           ref_stride, sads, bestsad, sad_use_bounded,
-                           sad_skip, sad_bw, sad_bh);
+            if (cacheable) {
+              diamond_sad_x4_cached(ms_params, src->buf, src->stride,
+                                    batch_addr, ref_stride, batch_mv, sads,
+                                    bestsad, sad_use_bounded, sad_skip,
+                                    sad_bw, sad_bh, sad_cache);
+            } else {
+              diamond_sad_x4(ms_params, src->buf, src->stride, batch_addr,
+                             ref_stride, sads, bestsad, sad_use_bounded,
+                             sad_skip, sad_bw, sad_bh);
+            }
             unsigned int min_sad = sads[0];
             if (sads[1] < min_sad) min_sad = sads[1];
             if (sads[2] < min_sad) min_sad = sads[2];
@@ -2357,8 +2491,14 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         }
         unsigned int thissad;
 
-        thissad =
-            get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
+        if (cacheable &&
+            diamond_sad_cache_get(sad_cache, &this_mv, &thissad)) {
+          // Replayed complete raw SAD.
+        } else {
+          thissad =
+              get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
+          if (cacheable) diamond_sad_cache_put(sad_cache, &this_mv, thissad);
+        }
 
         assert(is_this_mv_precision_compliant(
             get_mv_from_fullmv(&this_mv),
@@ -2375,8 +2515,14 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
       if (can_batch) {
         for (int k = 0; k < batch_count; k++) {
           const FULLPEL_MV mv = batch_mv[k];
-          unsigned int thissad = get_mvpred_compound_sad(
-              ms_params, src, batch_addr[k], ref_stride);
+          unsigned int thissad;
+          if (cacheable && diamond_sad_cache_get(sad_cache, &mv, &thissad)) {
+            // Replayed complete raw SAD.
+          } else {
+            thissad = get_mvpred_compound_sad(ms_params, src, batch_addr[k],
+                                              ref_stride);
+            if (cacheable) diamond_sad_cache_put(sad_cache, &mv, thissad);
+          }
           assert(is_this_mv_precision_compliant(
               get_mv_from_fullmv(&mv),
               ms_params->mv_cost_params.pb_mv_precision));
@@ -2435,8 +2581,11 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
   int thissme, n, num00 = 0;
   DIAMOND_SEARCH_START start;
   init_diamond_search_start(start_mv, ms_params, &start);
-  int bestsme = diamond_search_sad(&start, ms_params, step_param, &n, best_mv,
-                                   second_best_mv);
+  DIAMOND_SAD_CACHE sad_cache;
+  memset(&sad_cache, 0, sizeof(sad_cache));
+  int bestsme =
+      diamond_search_sad(&start, ms_params, step_param, &n, best_mv,
+                         second_best_mv, &sad_cache);
 
   FULLPEL_MV cached_mv[2];
   int cached_cost[2];
@@ -2461,7 +2610,7 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
       // best mv gets incorrectly overwritten. Fix it later.
       FULLPEL_MV tmp_best_mv;
       thissme = diamond_search_sad(&start, ms_params, step_param + n, &num00,
-                                   &tmp_best_mv, second_best_mv);
+                                   &tmp_best_mv, second_best_mv, &sad_cache);
 
       if (thissme < INT_MAX) {
         int cached_idx = -1;

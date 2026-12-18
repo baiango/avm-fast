@@ -388,17 +388,18 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   const int8_t *src_is_added = pic_is_same;
   const uint32_t *src_hash[2] = { pic_hash[0], pic_hash[1] };
 
-  int add_value = hash_block_size_to_index(block_size);
+  const int add_value = hash_block_size_to_index(block_size);
   assert(add_value >= 0);
   const int size_index = add_value;
-  add_value <<= kSrcBits;
+  const int add_base = add_value << kSrcBits;
   const int crc_mask = (1 << kSrcBits) - 1;
   const int num_keys = 1 << kSrcBits;
+  const uint32_t reject_mask = 0x80000000u;
 
   // Count keys per size range, then prefix-sum them into one contiguous
   // record span per primary hash. The scatter below keeps the original
   // x-major, y-inner insertion order, so bucket hit order is unchanged.
-  uint32_t *const counts = impl->bucket_count + add_value;
+  uint32_t *const counts = impl->bucket_count + add_base;
   memset(counts, 0, (size_t)num_keys * sizeof(counts[0]));
 
   for (int y_pos = 0; y_pos < y_end; y_pos++) {
@@ -414,7 +415,7 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   for (int i = 0; i < num_keys; i++) {
     const uint32_t c = counts[i];
     if (c != 0) {
-      const uint32_t key = (uint32_t)add_value + (uint32_t)i;
+      const uint32_t key = (uint32_t)add_base + (uint32_t)i;
       impl->bucket_offset[key] = call_total;
       assert(impl->num_occupied < kMaxAddr);
       impl->occupied[impl->num_occupied++] = key;
@@ -436,30 +437,29 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   const int strip_cols = 32;
   const size_t strip_elems = (size_t)strip_cols * (size_t)y_end;
   uint32_t *strip_hash0 =
-      (uint32_t *)avm_malloc(strip_elems * 2 * sizeof(uint32_t) +
-                             strip_elems * sizeof(uint8_t));
+      (uint32_t *)avm_malloc(strip_elems * 2 * sizeof(uint32_t));
   uint32_t *strip_hash1 = strip_hash0 + strip_elems;
-  uint8_t *strip_same = (uint8_t *)(strip_hash1 + strip_elems);
 
   for (int x0 = 0; x0 < x_end; x0 += strip_cols) {
     const int sw = x_end - x0 < strip_cols ? x_end - x0 : strip_cols;
     for (int y_pos = 0; y_pos < y_end; y_pos++) {
       const int row = y_pos * pic_width + x0;
       for (int dx = 0; dx < sw; dx++) {
+        const int src_pos = row + dx;
         const size_t dst = (size_t)dx * y_end + y_pos;
-        strip_hash0[dst] = src_hash[0][row + dx];
-        strip_hash1[dst] = src_hash[1][row + dx];
-        strip_same[dst] = (uint8_t)src_is_added[row + dx];
+        strip_hash0[dst] = src_hash[0][src_pos] |
+                           (src_is_added[src_pos] ? 0u : reject_mask);
+        strip_hash1[dst] = src_hash[1][src_pos];
       }
     }
     for (int dx = 0; dx < sw; dx++) {
       const int x_pos = x0 + dx;
       const uint32_t *hash0 = strip_hash0 + (size_t)dx * y_end;
       const uint32_t *hash1 = strip_hash1 + (size_t)dx * y_end;
-      const uint8_t *is_added = strip_same + (size_t)dx * y_end;
       for (int y_pos = 0; y_pos < y_end; y_pos++) {
-        if (is_added[y_pos]) {
-          const uint32_t hash_value1 = (hash0[y_pos] & crc_mask) + add_value;
+        const uint32_t h0 = hash0[y_pos];
+        if (!(h0 & reject_mask)) {
+          const uint32_t hash_value1 = (h0 & crc_mask) + add_base;
           block_hash *const curr =
               &records[impl->bucket_offset[hash_value1]++];
           curr->x = (int16_t)x_pos;

@@ -1602,7 +1602,7 @@ void av2_build_intra_predictors_high_default(
   DECLARE_ALIGNED(16, uint16_t, left_data_1st[NUM_INTRA_NEIGHBOUR_PIXELS]);
   DECLARE_ALIGNED(16, uint16_t, above_data_1st[NUM_INTRA_NEIGHBOUR_PIXELS]);
   DECLARE_ALIGNED(16, uint16_t, second_pred_data[MAX_TX_SQUARE + 32]);
-  uint16_t *const above_row_1st = above_data_1st + 32;
+  uint16_t *above_row_1st = above_data_1st + 32;
   uint16_t *const left_col_1st = left_data_1st + 32;
   uint16_t *const second_pred = second_pred_data + 16;
 
@@ -1614,6 +1614,7 @@ void av2_build_intra_predictors_high_default(
   const int is_dr_mode = av2_is_directional_mode(mode);
   const int use_intra_dip = mbmi->use_intra_dip && plane == PLANE_TYPE_Y;
   int base = 128 << (xd->bd - 8);
+  int borrow_above = 0;
   assert(!mrl_index);
 
   // The default values if ref pixels are not available:
@@ -1701,7 +1702,24 @@ void av2_build_intra_predictors_high_default(
       // DIP mode requires above line + 1/4 tx width for overhang feature.
       num_top_pixels_needed = txwpx + (txwpx >> 2);
     }
-    if (n_top_px > 0) {
+    if (!use_intra_dip && !apply_ibp &&
+        (p_angle == 90 || !is_dr_mode) && n_top_px == txwpx &&
+        (!need_above_left || (n_left_px > 0 && n_top_px > 0)) &&
+        num_top_pixels_needed <= txwpx + AVMMAX(n_topright_px, 0)) {
+      const uintptr_t dst_begin = (uintptr_t)dst;
+      const uintptr_t dst_end =
+          (uintptr_t)(dst + (ptrdiff_t)(txhpx - 1) * dst_stride + txwpx);
+      const uintptr_t ref_begin = (uintptr_t)above_ref_1st;
+      const uintptr_t ref_end =
+          (uintptr_t)(above_ref_1st + num_top_pixels_needed);
+      if (ref_end <= dst_begin || dst_end <= ref_begin) {
+        borrow_above = 1;
+        above_row_1st = (uint16_t *)(uintptr_t)above_ref_1st;
+      }
+    }
+    if (borrow_above) {
+      // The contiguous, unmodified top reference is read directly.
+    } else if (n_top_px > 0) {
       memcpy(above_row_1st, above_ref_1st, n_top_px * sizeof(above_ref_1st[0]));
       i = n_top_px;
       if (n_topright_px > 0) {
@@ -1723,7 +1741,7 @@ void av2_build_intra_predictors_high_default(
 
   if (need_above_left) {
     if (n_top_px > 0 && n_left_px > 0) {
-      above_row_1st[-1] = above_ref_1st[-1];
+      if (!borrow_above) above_row_1st[-1] = above_ref_1st[-1];
       left_col_1st[-1] = left_ref_1st[-ref_stride];
     } else if (n_top_px > 0) {
       above_row_1st[-1] = left_col_1st[-1] = above_ref_1st[0];

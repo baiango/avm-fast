@@ -449,8 +449,9 @@ typedef struct {
 } DIAMOND_SAD_CACHE;
 
 static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
-  return (((unsigned int)row * 73856093u) ^
-          ((unsigned int)col * 19349663u)) &
+  const unsigned int h = ((unsigned int)row * 73856093u) ^
+                         ((unsigned int)col * 19349663u);
+  return (h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) &
          (DIAMOND_SAD_CACHE_ENTRIES - 1);
 }
 

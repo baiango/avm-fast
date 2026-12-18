@@ -379,6 +379,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
 
   const uint16_t *luma_hbd = rui->luma;
   int64_t real_sse = 0;
+  int64_t fringe_sse = 0;
 
   for (int i = limits->v_start; i < limits->v_end; ++i) {
     const uint16_t *dgd_row = dgd_hbd + (int64_t)i * dgd_stride;
@@ -386,6 +387,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
     const uint16_t *luma_row = luma_hbd + (int64_t)i * rui->luma_stride;
     const uint8_t *class_row = rui->wiener_class_id +
                                (i >> MI_SIZE_LOG2) * rui->wiener_class_id_stride;
+    int64x2_t sse_v = vdupq_n_s64(0);
     int j = limits->h_start;
     while (j < limits->h_end && (((j & 3) != 0) || j + 4 > limits->h_end)) {
       int c_id = 0;
@@ -395,7 +397,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
       k2_accumulate(A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
-      real_sse += (int64_t)y * (int64_t)y;
+      fringe_sse += (int64_t)y * (int64_t)y;
       ++num_pixels_in_class[c_id];
       ++j;
     }
@@ -414,7 +416,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       const int32x4_t y2 = vaddq_s32(
           vmull_s16(vget_low_s16(yv8), vget_low_s16(yv8)),
           vmull_high_s16(yv8, yv8));
-      real_sse += (int64_t)vaddvq_s32(y2);
+      sse_v = vpadalq_s32(sse_v, y2);
 
       int16x4_t lo[K2_MAX_POS], hi[K2_MAX_POS];
       for (int pos = 0; pos < num_feat; ++pos) {
@@ -445,7 +447,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       const int16x4_t src_v = vreinterpret_s16_u16(vld1_u16(src_row + j));
       const int16x4_t yv = vsub_s16(src_v, dgd_ctr);
       const int32x4_t y2 = vmull_s16(yv, yv);
-      real_sse += (int64_t)vaddvq_s32(y2);
+      sse_v = vpadalq_s32(sse_v, y2);
 
       k2_acc_group(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
                    b + c_id * stride_b);
@@ -460,11 +462,13 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
                      buf, &y);
       k2_accumulate(A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
-      real_sse += (int64_t)y * (int64_t)y;
+      fringe_sse += (int64_t)y * (int64_t)y;
       ++num_pixels_in_class[c_id];
       ++j;
     }
+    real_sse += vaddvq_s64(sse_v);
   }
+  real_sse += fringe_sse;
 
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     if (acc.seen & (1u << c_id))

@@ -390,6 +390,22 @@ static AVM_INLINE void collect_mv_texture_stats(MV_STATS *mv_stats,
   }
 }
 
+static AVM_INLINE void collect_new_mv_stats(MV_STATS *mv_stats,
+                                            const AV2_COMP *cpi,
+                                            const MV *ref_mv, const MV *cur_mv,
+                                            const MB_MODE_INFO *mbmi) {
+  const AV2_COMMON *cm = &cpi->common;
+  const MvSubpelPrecision max_mv_precision = mbmi->max_mv_precision;
+  const int allow_pb_mv_precision =
+      is_pb_mv_precision_active(cm, mbmi, mbmi->sb_type[PLANE_TYPE_Y]);
+  const MvSubpelPrecision pb_mv_precision = mbmi->pb_mv_precision;
+  const int most_probable_pb_mv_precision =
+      mbmi->most_probable_pb_mv_precision;
+  keep_vq_one_mv_stat(mv_stats, ref_mv, cur_mv, cpi, max_mv_precision,
+                      allow_pb_mv_precision, pb_mv_precision,
+                      most_probable_pb_mv_precision, mbmi);
+}
+
 static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
                                           const AV2_COMP *cpi, int mi_row,
                                           int mi_col) {
@@ -417,12 +433,6 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
   const PREDICTION_MODE mode = mbmi->mode;
   const int is_compound = has_second_ref(mbmi);
 
-  const MvSubpelPrecision max_mv_precision = mbmi->max_mv_precision;
-  const int allow_pb_mv_precision =
-      is_pb_mv_precision_active(cm, mbmi, mbmi->sb_type[PLANE_TYPE_Y]);
-  MvSubpelPrecision pb_mv_precision = mbmi->pb_mv_precision;
-  const int most_probable_pb_mv_precision = mbmi->most_probable_pb_mv_precision;
-
   if (mode == NEWMV || mode == WARP_NEWMV || mode == NEW_NEWMV_OPTFLOW ||
       mode == NEW_NEWMV) {
     // All mvs are new
@@ -430,9 +440,7 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
       const MV ref_mv =
           get_ref_mv_for_mv_stats(mbmi, mbmi_ext_frame, ref_idx).as_mv;
       const MV cur_mv = mbmi->mv[ref_idx].as_mv;
-      keep_vq_one_mv_stat(mv_stats, &ref_mv, &cur_mv, cpi, max_mv_precision,
-                          allow_pb_mv_precision, pb_mv_precision,
-                          most_probable_pb_mv_precision, mbmi);
+      collect_new_mv_stats(mv_stats, cpi, &ref_mv, &cur_mv, mbmi);
     }
   } else if (have_nearmv_newmv_in_inter_mode(mode)) {
     // has exactly one new_mv
@@ -444,9 +452,7 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
     const MV ref_mv =
         get_ref_mv_for_mv_stats(mbmi, mbmi_ext_frame, ref_idx).as_mv;
     const MV cur_mv = mbmi->mv[ref_idx].as_mv;
-    keep_vq_one_mv_stat(mv_stats, &ref_mv, &cur_mv, cpi, max_mv_precision,
-                        allow_pb_mv_precision, pb_mv_precision,
-                        most_probable_pb_mv_precision, mbmi);
+    collect_new_mv_stats(mv_stats, cpi, &ref_mv, &cur_mv, mbmi);
   } else {
     // No new_mv
     mv_stats->default_mvs += 1 + is_compound;

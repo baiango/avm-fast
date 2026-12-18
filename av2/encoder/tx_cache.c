@@ -191,6 +191,46 @@ static AVM_INLINE uint32_t tx_cache_cmp_masks(uint32x4_t epoch_cmp,
   const uint32x4_t t = vandq_u32(tag_cmp, vld1q_u32(tag_bits));
   return vaddvq_u32(vorrq_u32(vorrq_u32(e, z), t));
 }
+
+// Probes one contiguous group of up to four slots. Returns 1 on a key hit
+// (with *winner set), -1 when a virgin slot ends the probe, or 0 to continue.
+// first_free and the within-group lane order match the scalar probe exactly.
+static AVM_INLINE int tx_cache_probe_group4(const TxCache *cache, uint64_t key,
+                                            uint32_t tag, uint32_t epoch,
+                                            uint32_t slot_base, int nlanes,
+                                            int *first_free, int *winner) {
+  const uint32_t active = nlanes >= 4 ? 0xfu : ((1u << nlanes) - 1u);
+  const uint32x4_t tags = vld1q_u32(cache->tags + slot_base);
+  const uint32x4_t epoch_cmp =
+      vceqq_u32(vshrq_n_u32(tags, TX_CACHE_TAG_FP_BITS),
+                vdupq_n_u32(epoch));
+  const uint32x4_t tag_cmp = vceqq_u32(tags, vdupq_n_u32(tag));
+  const uint32x4_t zero_cmp = vceqq_u32(tags, vdupq_n_u32(0));
+  const uint32_t masks = tx_cache_cmp_masks(epoch_cmp, zero_cmp, tag_cmp);
+  const uint32_t match_epoch = masks & 0xfu & active;
+  const uint32_t empty = (masks >> 4) & 0xfu & active;
+  const uint32_t match = (masks >> 8) & 0xfu & active;
+  if (*first_free < 0) {
+    const uint32_t free_lanes = (~match_epoch) & active;
+    if (free_lanes) *first_free = (int)slot_base + __builtin_ctz(free_lanes);
+  }
+  const int first_empty = empty ? __builtin_ctz(empty) : 4;
+  uint32_t lanes = match & ((1u << first_empty) - 1u);
+  while (lanes) {
+    const int p = __builtin_ctz(lanes);
+    lanes &= lanes - 1;
+    const uint32_t slot = slot_base + p;
+    if (cache->keys[slot] == key) {
+      *winner = cache->winners[slot];
+      return 1;
+    }
+  }
+  if (empty) {
+    if (*first_free < 0) *first_free = (int)slot_base + __builtin_ctz(empty);
+    return -1;
+  }
+  return 0;
+}
 #endif
 
 // Cached winning tx_type for the current scope, or -1 on a miss. A
@@ -245,6 +285,52 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key,
       if (empty) {
         if (first_free < 0)
           first_free = (int)idx + base + __builtin_ctz(empty);
+        tx_cache_set_pending_miss(cache, key, first_free, ticket);
+        return -1;
+      }
+    }
+    tx_cache_set_pending_miss(cache, key,
+                              first_free >= 0 ? first_free : (int)idx, ticket);
+    return -1;
+  } else {
+    // Wrapping probe window: split the circular tail at the capacity boundary
+    // and probe both spans in circular order. Span 2 starts at slot 0 so its
+    // masked final group never reads past the array.
+    int first_free = -1;
+    int winner = -1;
+    const int span1 = TX_CACHE_SIZE - (int)idx;
+    int p = 0;
+    while (p + 4 <= span1) {
+      const int r = tx_cache_probe_group4(cache, key, tag, epoch, idx + p, 4,
+                                          &first_free, &winner);
+      if (r != 0) {
+        if (r > 0) return winner;
+        tx_cache_set_pending_miss(cache, key, first_free, ticket);
+        return -1;
+      }
+      p += 4;
+    }
+    for (; p < span1; ++p) {
+      const uint32_t slot = idx + p;
+      const uint32_t slot_tag = cache->tags[slot];
+      if (slot_tag == 0) {
+        if (first_free < 0) first_free = (int)slot;
+        tx_cache_set_pending_miss(cache, key, first_free, ticket);
+        return -1;
+      }
+      if (slot_tag == tag && cache->keys[slot] == key)
+        return cache->winners[slot];
+      if (first_free < 0 &&
+          (slot_tag >> TX_CACHE_TAG_FP_BITS) != epoch)
+        first_free = (int)slot;
+    }
+    const int span2 = TX_CACHE_PROBE - span1;
+    for (p = 0; p < span2; p += 4) {
+      const int n = span2 - p < 4 ? span2 - p : 4;
+      const int r = tx_cache_probe_group4(cache, key, tag, epoch, (uint32_t)p,
+                                          n, &first_free, &winner);
+      if (r != 0) {
+        if (r > 0) return winner;
         tx_cache_set_pending_miss(cache, key, first_free, ticket);
         return -1;
       }

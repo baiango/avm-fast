@@ -6007,17 +6007,18 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
 // 2) For one tile coding, directly use that tile's CDFs as the frame's CDFs
 void encoder_avg_tiles_cdfs(AV2_COMP *const cpi) {
   AV2_COMMON *const cm = &cpi->common;
+  FRAME_CONTEXT *const dst = &cm->cur_frame->frame_context;
   const CommonTileParams *const tiles = &cm->tiles;
   const int total_tiles = tiles->rows * tiles->cols;
   if (total_tiles == 1) {
-    *cm->fc = cpi->tile_data[0].tctx;
+    *dst = cpi->tile_data[0].tctx;
   } else {
     const unsigned int total_tiles_log2 = av2_compute_allowed_tiles_log2(cm);
     const unsigned int used_tiles = (1 << total_tiles_log2);
-    *cm->fc = cpi->tile_data[0].tctx;
-    av2_shift_cdf_symbols(cm->fc, total_tiles_log2);
+    *dst = cpi->tile_data[0].tctx;
+    av2_shift_cdf_symbols(dst, total_tiles_log2);
     for (unsigned int tile_idx = 1; tile_idx < used_tiles; ++tile_idx) {
-      av2_cumulative_avg_cdf_symbols(cm->fc, &cpi->tile_data[tile_idx].tctx,
+      av2_cumulative_avg_cdf_symbols(dst, &cpi->tile_data[tile_idx].tctx,
                                      total_tiles_log2);
     }
   }
@@ -6532,12 +6533,13 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
         cm->tiles.rows * cm->tiles.cols > 1) {
       encoder_avg_tiles_cdfs(cpi);
     } else {
-      *cm->fc = cpi->tile_data[largest_tile_id].tctx;
+      cm->cur_frame->frame_context =
+          cpi->tile_data[largest_tile_id].tctx;
     }
-    av2_reset_cdf_symbol_counters(cm->fc);
+    av2_reset_cdf_symbol_counters(&cm->cur_frame->frame_context);
+  } else {
+    cm->cur_frame->frame_context = *cm->fc;
   }
-
-  cm->cur_frame->frame_context = *cm->fc;
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, encode_frame_to_data_rate_time);

@@ -9677,17 +9677,18 @@ static AVM_INLINE void setup_frame_info(AV2Decoder *pbi) {
 // 2) For one tile coding, directly use that tile's CDFs as the frame's CDFs
 void decoder_avg_tiles_cdfs(AV2Decoder *const pbi) {
   AV2_COMMON *const cm = &pbi->common;
+  FRAME_CONTEXT *const dst = &cm->cur_frame->frame_context;
   const CommonTileParams *const tiles = &cm->tiles;
   const int total_tiles = tiles->rows * tiles->cols;
   if (total_tiles == 1) {
-    *cm->fc = pbi->tile_data[0].tctx;
+    *dst = pbi->tile_data[0].tctx;
   } else {
     const unsigned int total_tiles_log2 = av2_compute_allowed_tiles_log2(cm);
     const unsigned int used_tiles = (1 << total_tiles_log2);
-    *cm->fc = pbi->tile_data[0].tctx;
-    av2_shift_cdf_symbols(cm->fc, total_tiles_log2);
+    *dst = pbi->tile_data[0].tctx;
+    av2_shift_cdf_symbols(dst, total_tiles_log2);
     for (unsigned int tile_idx = 1; tile_idx < used_tiles; ++tile_idx) {
-      av2_cumulative_avg_cdf_symbols(cm->fc, &pbi->tile_data[tile_idx].tctx,
+      av2_cumulative_avg_cdf_symbols(dst, &pbi->tile_data[tile_idx].tctx,
                                      total_tiles_log2);
     }
   }
@@ -9961,9 +9962,12 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
           decoder_avg_tiles_cdfs(pbi);
         } else {
           assert(pbi->context_update_tile_id < pbi->allocated_tiles);
-          *cm->fc = pbi->tile_data[pbi->context_update_tile_id].tctx;
+          cm->cur_frame->frame_context =
+              pbi->tile_data[pbi->context_update_tile_id].tctx;
         }
-        av2_reset_cdf_symbol_counters(cm->fc);
+        av2_reset_cdf_symbol_counters(&cm->cur_frame->frame_context);
+      } else {
+        cm->cur_frame->frame_context = *cm->fc;
       }
     } else {
       avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
@@ -9978,7 +9982,6 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
 #endif  // CONFIG_INSPECTION
 
   // Non frame parallel update frame context here.
-  cm->cur_frame->frame_context = *cm->fc;
 #if CONFIG_PARAKIT_COLLECT_DATA
   for (int i = 0; i < MAX_NUM_CTX_GROUPS; i++)
     for (int j = 0; j < MAX_DIMS_CONTEXT3; j++)

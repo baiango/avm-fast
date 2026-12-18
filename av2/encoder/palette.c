@@ -243,6 +243,11 @@ static AVM_INLINE void palette_rd_cache_add(PaletteRdCache *cache,
 // Occupied luma levels for one palette search block. Pixel level IDs are
 // provisional (assigned in first-occurrence order during the histogram scan)
 // and sorted_to_provisional maps ascending level order back to those IDs.
+typedef struct PaletteColorMapState {
+  uint8_t level_to_centroid[256];
+  int valid;
+} PaletteColorMapState;
+
 typedef struct PaletteLevelData {
   const int *levels;
   const int *weights;
@@ -250,6 +255,9 @@ typedef struct PaletteLevelData {
   const int *provisional_weights;
   const uint8_t *pixel_level_ids;
   const uint8_t *sorted_to_provisional;
+  const uint16_t *level_positions;
+  const uint16_t *level_offsets;
+  PaletteColorMapState *map_state;
   int num_levels;
 } PaletteLevelData;
 
@@ -340,14 +348,43 @@ static AVM_INLINE void palette_rd_y(
               : li;
       level_to_centroid[provisional_id] = (uint8_t)centroid_idx;
     }
-    // Scatter labels directly at the final block pitch and fill the right
-    // padding as each row is completed, avoiding a backward in-place expansion.
-    for (int r = 0; r < rows; ++r) {
-      const uint8_t *const ids = level_data->pixel_level_ids + r * cols;
-      uint8_t *const dst = color_map + r * block_width;
-      for (int c = 0; c < cols; ++c) dst[c] = level_to_centroid[ids[c]];
-      if (block_width > cols) {
-        memset(dst + cols, dst[cols - 1], block_width - cols);
+    PaletteColorMapState *const map_state = level_data->map_state;
+    if (map_state != NULL && map_state->valid &&
+        level_data->level_positions != NULL) {
+      // Patch only levels whose centroid assignment changed relative to the
+      // map already in color_map, then regenerate the right padding.
+      int changed = 0;
+      for (int id = 0; id < level_data->num_levels; ++id) {
+        if (level_to_centroid[id] == map_state->level_to_centroid[id]) continue;
+        changed = 1;
+        const int start = level_data->level_offsets[id];
+        const int end = level_data->level_offsets[id + 1];
+        for (int k = start; k < end; ++k) {
+          color_map[level_data->level_positions[k]] = level_to_centroid[id];
+        }
+        map_state->level_to_centroid[id] = level_to_centroid[id];
+      }
+      if (changed && block_width > cols) {
+        for (int r = 0; r < rows; ++r) {
+          uint8_t *const row = color_map + r * block_width;
+          memset(row + cols, row[cols - 1], block_width - cols);
+        }
+      }
+    } else {
+      // Scatter labels directly at the final block pitch and fill the right
+      // padding as each row is completed, avoiding a backward in-place move.
+      for (int r = 0; r < rows; ++r) {
+        const uint8_t *const ids = level_data->pixel_level_ids + r * cols;
+        uint8_t *const dst = color_map + r * block_width;
+        for (int c = 0; c < cols; ++c) dst[c] = level_to_centroid[ids[c]];
+        if (block_width > cols) {
+          memset(dst + cols, dst[cols - 1], block_width - cols);
+        }
+      }
+      if (map_state != NULL) {
+        memcpy(map_state->level_to_centroid, level_to_centroid,
+               level_data->num_levels * sizeof(level_to_centroid[0]));
+        map_state->valid = 1;
       }
     }
   } else {
@@ -703,6 +740,29 @@ void av2_rd_pick_palette_intra_sby(
     const int n_pix = rows * cols;
     const uint8_t *pixel_ids =
         provisional_ids_valid ? pixel_level_ids : NULL;
+    uint16_t level_positions[64 * 64];
+    uint16_t level_offsets[257];
+    PaletteColorMapState map_state;
+    map_state.valid = 0;
+    if (pixel_ids != NULL) {
+      int counts[256];
+      memset(counts, 0, num_palette_levels * sizeof(counts[0]));
+      for (int i = 0; i < n_pix; ++i) ++counts[pixel_ids[i]];
+      level_offsets[0] = 0;
+      for (int id = 0; id < num_palette_levels; ++id) {
+        level_offsets[id + 1] = (uint16_t)(level_offsets[id] + counts[id]);
+      }
+      int cursor[256];
+      for (int id = 0; id < num_palette_levels; ++id) {
+        cursor[id] = level_offsets[id];
+      }
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          const int id = pixel_level_ids[r * cols + c];
+          level_positions[cursor[id]++] = (uint16_t)(r * block_width + c);
+        }
+      }
+    }
     PaletteLevelData level_data;
     level_data.levels = palette_levels;
     level_data.weights = palette_weights;
@@ -713,6 +773,9 @@ void av2_rd_pick_palette_intra_sby(
     level_data.pixel_level_ids = pixel_ids;
     level_data.sorted_to_provisional =
         provisional_ids_valid ? sorted_to_provisional : NULL;
+    level_data.level_positions = pixel_ids != NULL ? level_positions : NULL;
+    level_data.level_offsets = pixel_ids != NULL ? level_offsets : NULL;
+    level_data.map_state = pixel_ids != NULL ? &map_state : NULL;
     level_data.num_levels = num_palette_levels;
     // Only the unweighted k-means path (every point distinct) and blocks with
     // more than 256 distinct levels consume the flattened int raster.

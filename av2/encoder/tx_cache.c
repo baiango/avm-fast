@@ -199,6 +199,14 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
   const uint32_t tag = cache->scope + 1;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
   tx_cache_pending.slot = -1;
+  // The home slot dominates both hits and virgin misses: handle it directly
+  // before probing the rest of the window.
+  const uint32_t home_tag = cache->tags[idx];
+  if (home_tag == 0) {
+    tx_cache_set_pending_miss(cache, key, (int)idx);
+    return -1;
+  }
+  if (home_tag == tag && cache->keys[idx] == key) return cache->winners[idx];
 #if defined(__ARM_NEON)
   if (idx <= TX_CACHE_SIZE - TX_CACHE_PROBE) {
     const uint32x4_t cur = vdupq_n_u32(tag);

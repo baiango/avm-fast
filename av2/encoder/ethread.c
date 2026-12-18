@@ -26,6 +26,15 @@
 #include "avm_dsp/avm_dsp_common.h"
 #include "av2/encoder/tpl_model.h"
 
+#include <errno.h>
+
+#if defined(__APPLE__) && defined(__has_include)
+#if __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#define ROW_MT_HAS_OS_SYNC_WAIT 1
+#endif
+#endif
+
 static AVM_INLINE void accumulate_rd_opt(ThreadData *td, ThreadData *td_t) {
   for (int i = 0; i < REFERENCE_MODES; i++)
     td->rd_counts.comp_pred_diff[i] += td_t->rd_counts.comp_pred_diff[i];
@@ -125,6 +134,39 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     int safe = finished - nsync;
     *cached_safe_cols = safe;
     if (c <= safe) return;
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+    if (__builtin_available(macOS 14.4, *)) {
+      int *const wait_threshold =
+          row_mt_sync_wait_threshold(row_mt_sync, r - 1);
+      const int needed = c + nsync;
+      // Register the wait threshold before rechecking progress. Together with
+      // the sequential-consistency store of progress and load of the threshold
+      // in the writer, this handshake guarantees the writer either observes the
+      // registered threshold after publication or the reader observes progress.
+      __atomic_store_n(wait_threshold, needed, __ATOMIC_SEQ_CST);
+      int fell_back = 0;
+      for (;;) {
+        finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
+        if (finished >= needed) break;
+        // Park atomically on the observed progress word: if the producer
+        // publishes a newer value before this thread sleeps, the kernel
+        // compare-and-wait returns immediately instead of blocking.
+        if (os_sync_wait_on_address((void *)num_finished_cols,
+                                    (uint64_t)(uint32_t)finished,
+                                    sizeof(*num_finished_cols),
+                                    OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+            (errno == EINVAL || errno == ENOSYS)) {
+          fell_back = 1;
+          break;
+        }
+      }
+      __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
+      if (!fell_back) {
+        *cached_safe_cols = finished - nsync;
+        return;
+      }
+    }
+#endif
     pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r - 1);
     pthread_mutex_lock(mutex);
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r - 1);
@@ -178,10 +220,22 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
     const int threshold =
         __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
     if (threshold != 0 && cur >= threshold) {
-      pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
-      pthread_mutex_lock(mutex);
-      pthread_cond_signal(row_mt_sync_cond(row_mt_sync, r));
-      pthread_mutex_unlock(mutex);
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+      if (__builtin_available(macOS 14.4, *)) {
+        // Notify waiters parked on the progress word after publication. A
+        // reader that has not entered the kernel wait yet will observe either
+        // the threshold handshake or the changed word and retry immediately.
+        (void)os_sync_wake_by_address_all(num_finished_cols,
+                                          sizeof(*num_finished_cols),
+                                          OS_SYNC_WAKE_BY_ADDRESS_NONE);
+      } else
+#endif
+      {
+        pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
+        pthread_mutex_lock(mutex);
+        pthread_cond_signal(row_mt_sync_cond(row_mt_sync, r));
+        pthread_mutex_unlock(mutex);
+      }
     }
   }
 #else

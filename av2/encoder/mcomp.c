@@ -4632,7 +4632,6 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
   const int fx1 = xoff;
   const int fy0 = 8 - yoff;
   const int fy1 = yoff;
-  uint16_t rows[2][MAX_SB_SIZE];
   int64_t sum = 0;
   uint64_t sse_long = 0;
   int var;
@@ -4641,86 +4640,79 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
   subpel_moment_acc_init(&acc);
   int64_t tail_sum = 0;
   uint64_t tail_sse = 0;
-  for (int i = 0; i <= h; ++i) {
-    const uint16_t *r = ref + i * ref_stride;
-    uint16_t *dst = rows[i & 1];
-    int j = 0;
-    for (; j + 8 <= w; j += 8) {
-      const uint16x8_t p0 = vld1q_u16(r + j);
-      const uint16x8_t p1 = vld1q_u16(r + j + 1);
-      const uint16x8_t p0w = vmulq_n_u16(p0, (uint16_t)fx0);
-      const uint16x8_t p = vmlaq_n_u16(p0w, p1, (uint16_t)fx1);
-      vst1q_u16(dst + j, vrshrq_n_u16(p, 3));
+  int j = 0;
+  for (; j + 8 <= w; j += 8) {
+    const uint16_t *r0 = ref + j;
+    const uint16x8_t p00 = vld1q_u16(r0);
+    const uint16x8_t p01 = vld1q_u16(r0 + 1);
+    uint16x8_t prev = vrshrq_n_u16(
+        vmlaq_n_u16(vmulq_n_u16(p00, (uint16_t)fx0), p01, (uint16_t)fx1), 3);
+    for (int i = 1; i <= h; ++i) {
+      const uint16_t *r = ref + i * ref_stride + j;
+      const uint16x8_t p0 = vld1q_u16(r);
+      const uint16x8_t p1 = vld1q_u16(r + 1);
+      const uint16x8_t cur = vrshrq_n_u16(
+          vmlaq_n_u16(vmulq_n_u16(p0, (uint16_t)fx0), p1, (uint16_t)fx1), 3);
+      const uint16x8_t pr = vrshrq_n_u16(
+          vmlaq_n_u16(vmulq_n_u16(prev, (uint16_t)fy0), cur, (uint16_t)fy1),
+          3);
+      const int16x8_t d = vsubq_s16(
+          vreinterpretq_s16_u16(pr),
+          vreinterpretq_s16_u16(vld1q_u16(src + (i - 1) * src_stride + j)));
+      subpel_moment_acc_add8(&acc, d);
+      prev = cur;
     }
-    if (j + 4 <= w) {
-      const uint16x4_t p0 = vld1_u16(r + j);
-      const uint16x4_t p1 = vld1_u16(r + j + 1);
-      const uint16x4_t p0w = vmul_n_u16(p0, (uint16_t)fx0);
-      const uint16x4_t p = vmla_n_u16(p0w, p1, (uint16_t)fx1);
-      vst1_u16(dst + j, vrshr_n_u16(p, 3));
-      j += 4;
+  }
+  if (j + 4 <= w) {
+    const uint16_t *r0 = ref + j;
+    const uint16x4_t p00 = vld1_u16(r0);
+    const uint16x4_t p01 = vld1_u16(r0 + 1);
+    uint16x4_t prev = vrshr_n_u16(
+        vmla_n_u16(vmul_n_u16(p00, (uint16_t)fx0), p01, (uint16_t)fx1), 3);
+    for (int i = 1; i <= h; ++i) {
+      const uint16_t *r = ref + i * ref_stride + j;
+      const uint16x4_t p0 = vld1_u16(r);
+      const uint16x4_t p1 = vld1_u16(r + 1);
+      const uint16x4_t cur = vrshr_n_u16(
+          vmla_n_u16(vmul_n_u16(p0, (uint16_t)fx0), p1, (uint16_t)fx1), 3);
+      const uint16x4_t pr = vrshr_n_u16(
+          vmla_n_u16(vmul_n_u16(prev, (uint16_t)fy0), cur, (uint16_t)fy1), 3);
+      const int16x4_t d = vsub_s16(
+          vreinterpret_s16_u16(pr),
+          vreinterpret_s16_u16(vld1_u16(src + (i - 1) * src_stride + j)));
+      subpel_moment_acc_add4(&acc, d);
+      prev = cur;
     }
-    for (; j < w; ++j) {
-      dst[j] = (uint16_t)(((int)r[j] * fx0 + (int)r[j + 1] * fx1 + 4) >> 3);
-    }
-    if (i >= 1) {
-      const uint16_t *u = rows[(i - 1) & 1];
-      const uint16_t *vrow = rows[i & 1];
-      const uint16_t *s = src + (i - 1) * src_stride;
-      int jj = 0;
-      for (; jj + 8 <= w; jj += 8) {
-        const uint16x8_t uu = vld1q_u16(u + jj);
-        const uint16x8_t vv = vld1q_u16(vrow + jj);
-        const uint16x8_t uw = vmulq_n_u16(uu, (uint16_t)fy0);
-        const uint16x8_t p = vmlaq_n_u16(uw, vv, (uint16_t)fy1);
-        const uint16x8_t pr = vrshrq_n_u16(p, 3);
-        const int16x8_t d =
-            vsubq_s16(vreinterpretq_s16_u16(pr),
-                      vreinterpretq_s16_u16(vld1q_u16(s + jj)));
-        subpel_moment_acc_add8(&acc, d);
-      }
-      if (jj + 4 <= w) {
-        const uint16x4_t uu = vld1_u16(u + jj);
-        const uint16x4_t vv = vld1_u16(vrow + jj);
-        const uint16x4_t uw = vmul_n_u16(uu, (uint16_t)fy0);
-        const uint16x4_t p = vmla_n_u16(uw, vv, (uint16_t)fy1);
-        const uint16x4_t pr = vrshr_n_u16(p, 3);
-        const int16x4_t d =
-            vsub_s16(vreinterpret_s16_u16(pr),
-                     vreinterpret_s16_u16(vld1_u16(s + jj)));
-        subpel_moment_acc_add4(&acc, d);
-        jj += 4;
-      }
-      for (; jj < w; ++jj) {
-        const int pr =
-            ((int)u[jj] * fy0 + (int)vrow[jj] * fy1 + 4) >> 3;
-        const int d = pr - (int)s[jj];
-        tail_sum += d;
-        tail_sse += (uint64_t)((int64_t)d * d);
-      }
+    j += 4;
+  }
+  for (; j < w; ++j) {
+    const uint16_t *r0 = ref + j;
+    int prev = ((int)r0[0] * fx0 + (int)r0[1] * fx1 + 4) >> 3;
+    for (int i = 1; i <= h; ++i) {
+      const uint16_t *r = ref + i * ref_stride + j;
+      const int cur = ((int)r[0] * fx0 + (int)r[1] * fx1 + 4) >> 3;
+      const int pr = (prev * fy0 + cur * fy1 + 4) >> 3;
+      const int d = pr - (int)src[(i - 1) * src_stride + j];
+      tail_sum += d;
+      tail_sse += (uint64_t)((int64_t)d * d);
+      prev = cur;
     }
   }
   subpel_moment_acc_flush(&acc);
   sum = subpel_moment_acc_sum(&acc) + tail_sum;
   sse_long = subpel_moment_acc_sse(&acc) + tail_sse;
 #else
-  for (int i = 0; i <= h; ++i) {
-    const uint16_t *r = ref + i * ref_stride;
-    uint16_t *dst = rows[i & 1];
-    for (int j = 0; j < w; ++j) {
-      dst[j] = (uint16_t)(((int)r[j] * fx0 + (int)r[j + 1] * fx1 + 4) >> 3);
-    }
-    if (i >= 1) {
-      const uint16_t *u = rows[(i - 1) & 1];
-      const uint16_t *vrow = rows[i & 1];
-      const uint16_t *s = src + (i - 1) * src_stride;
-      for (int j = 0; j < w; ++j) {
-        const int pr =
-            ((int)u[j] * fy0 + (int)vrow[j] * fy1 + 4) >> 3;
-        const int d = pr - (int)s[j];
-        sum += d;
-        sse_long += (uint64_t)((int64_t)d * d);
-      }
+  for (int j = 0; j < w; ++j) {
+    const uint16_t *r0 = ref + j;
+    int prev = ((int)r0[0] * fx0 + (int)r0[1] * fx1 + 4) >> 3;
+    for (int i = 1; i <= h; ++i) {
+      const uint16_t *r = ref + i * ref_stride + j;
+      const int cur = ((int)r[0] * fx0 + (int)r[1] * fx1 + 4) >> 3;
+      const int pr = (prev * fy0 + cur * fy1 + 4) >> 3;
+      const int d = pr - (int)src[(i - 1) * src_stride + j];
+      sum += d;
+      sse_long += (uint64_t)((int64_t)d * d);
+      prev = cur;
     }
   }
 #endif

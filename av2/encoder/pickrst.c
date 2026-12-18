@@ -922,6 +922,64 @@ static int get_subset_from_nsfilter(
   return -1;
 }
 
+#define WNS_EVAL_CACHE_CAP 64
+typedef struct {
+  int num_classes;
+  int class_restrict;
+  uint32_t hash;
+  int64_t err;
+  int16_t taps[WIENERNS_MAX_CLASSES * WIENERNS_TAPS_MAX];
+} WnsEvalCacheEntry;
+
+typedef struct {
+  int count;
+  WnsEvalCacheEntry entries[WNS_EVAL_CACHE_CAP];
+} WnsEvalCache;
+
+static AVM_INLINE uint32_t wns_hash_filter(const WienerNonsepInfo *info,
+                                           int class_restrict) {
+  const uint16_t *taps = (const uint16_t *)info->allfiltertaps;
+  const int ntaps = info->num_classes * WIENERNS_TAPS_MAX;
+  uint32_t h = 2166136261u;
+  h = (h ^ (uint32_t)info->num_classes) * 16777619u;
+  h = (h ^ (uint32_t)class_restrict) * 16777619u;
+  for (int i = 0; i < ntaps; ++i) {
+    h = (h ^ taps[i]) * 16777619u;
+  }
+  return h;
+}
+
+static int wns_eval_cache_lookup(const WnsEvalCache *cache,
+                                 const WienerNonsepInfo *info, int class_restrict,
+                                 uint32_t hash, int64_t *err) {
+  const size_t tap_bytes = (size_t)info->num_classes * WIENERNS_TAPS_MAX *
+                           sizeof(int16_t);
+  for (int i = 0; i < cache->count; ++i) {
+    const WnsEvalCacheEntry *entry = &cache->entries[i];
+    if (entry->hash != hash || entry->num_classes != info->num_classes ||
+        entry->class_restrict != class_restrict)
+      continue;
+    if (memcmp(entry->taps, info->allfiltertaps, tap_bytes) == 0) {
+      *err = entry->err;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void wns_eval_cache_insert(WnsEvalCache *cache,
+                                  const WienerNonsepInfo *info, int class_restrict,
+                                  uint32_t hash, int64_t err) {
+  if (cache->count >= WNS_EVAL_CACHE_CAP) return;
+  WnsEvalCacheEntry *entry = &cache->entries[cache->count++];
+  entry->num_classes = info->num_classes;
+  entry->class_restrict = class_restrict;
+  entry->hash = hash;
+  entry->err = err;
+  memcpy(entry->taps, info->allfiltertaps,
+         (size_t)info->num_classes * WIENERNS_TAPS_MAX * sizeof(int16_t));
+}
+
 typedef struct {
   int64_t *best_err;
   double *best_cost;
@@ -930,6 +988,7 @@ typedef struct {
   WienerNonsepInfoBank **cur_bank_ptr;
   int *reset_dict;
   const RstUnitStats *unit_stats;
+  WnsEvalCache *eval_cache;
 } FinerSearchState;
 
 static int eval_wienerns_candidate(
@@ -961,7 +1020,22 @@ static int eval_wienerns_candidate(
           *st->best_cost)) {
     return 0;
   }
-  const int64_t err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
+  const uint32_t cache_hash = wns_hash_filter(
+      &rui->wienerns_info, rui->wiener_class_id_restrict);
+  int64_t err;
+  if (wns_eval_cache_lookup(st->eval_cache, &rui->wienerns_info,
+                            rui->wiener_class_id_restrict, cache_hash,
+                            &err)) {
+    const double cached_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        x->rdmult, bits >> 4, err, bit_depth);
+    if (cached_cost >= *st->best_cost) return 0;
+    // The cached proposal wins: regenerate dst before committing it.
+    err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
+  } else {
+    err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
+    wns_eval_cache_insert(st->eval_cache, &rui->wienerns_info,
+                          rui->wiener_class_id_restrict, cache_hash, err);
+  }
   const double cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
       x->rdmult, bits >> 4, err, bit_depth);
   if (cost >= *st->best_cost) return 0;
@@ -1032,6 +1106,12 @@ static int64_t finer_tile_search_wienerns(
     rui->wiener_class_id_restrict = -1;
   }
   int64_t best_err = calc_finer_tile_search_error(rsc, limits, tile_rect, rui);
+  WnsEvalCache eval_cache;
+  eval_cache.count = 0;
+  wns_eval_cache_insert(
+      &eval_cache, &rui->wienerns_info, rui->wiener_class_id_restrict,
+      wns_hash_filter(&rui->wienerns_info, rui->wiener_class_id_restrict),
+      best_err);
   // When wiener_class_id != ALL_WIENERNS_CLASSES we are calculating bits for
   // wiener_class_id only since that is the filter we are changing. Should be OK
   // since bits for classes outside wiener_class_id are not needed for decisions
@@ -1050,9 +1130,9 @@ static int64_t finer_tile_search_wienerns(
   (void)ncoeffs;
 
   int reset_dict = 1;
-  FinerSearchState st = { &best_err,     &best_cost,    &best,
-                          &ref_bank_ptr, &cur_bank_ptr, &reset_dict,
-                          unit_stats };
+  FinerSearchState st = { &best_err,      &best_cost, &best,
+                          &ref_bank_ptr,  &cur_bank_ptr, &reset_dict,
+                          unit_stats,     &eval_cache };
   if (rsc->frame_filters_on) {
     assert(wiener_class_id == ALL_WIENERNS_CLASSES);
     copy_nsfilter_taps(&rui->wienerns_info, &best);

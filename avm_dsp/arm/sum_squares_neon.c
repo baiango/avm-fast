@@ -66,8 +66,7 @@ uint64_t avm_sum_squares_2d_i16_4xn_neon(const int16_t *src, int stride,
 }
 
 static INLINE uint32x4_t sum_squares_i16_4x8_neon(const int16_t *b,
-                                                  int stride,
-                                                  uint32x4_t acc) {
+                                                  int stride) {
   const int16x8_t v_val_0 = vld1q_s16(b + 0 * stride);
   const int16x8_t v_val_1 = vld1q_s16(b + 1 * stride);
   const int16x8_t v_val_2 = vld1q_s16(b + 2 * stride);
@@ -99,7 +98,7 @@ static INLINE uint32x4_t sum_squares_i16_4x8_neon(const int16_t *b,
       vcombine_s32(vqmovn_s64(vpaddlq_s32(v_sum_01)),
                    vqmovn_s64(vpaddlq_s32(v_sum_23)));
 #endif
-  return vaddq_u32(acc, vreinterpretq_u32_s32(v_sum));
+  return vreinterpretq_u32_s32(v_sum);
 }
 
 uint64_t avm_sum_squares_2d_i16_nxn_neon(const int16_t *src, int stride,
@@ -108,17 +107,24 @@ uint64_t avm_sum_squares_2d_i16_nxn_neon(const int16_t *src, int stride,
   const int32x4_t zero = vdupq_n_s32(0);
   uint64x2_t v_acc_q = vreinterpretq_u64_s32(zero);
   do {
-    uint32x4_t v_sum_even = vreinterpretq_u32_s32(zero);
-    uint32x4_t v_sum_odd = vreinterpretq_u32_s32(zero);
+    uint32x4_t v_sum;
     int c = 0;
-    for (; c + 16 <= width; c += 16) {
-      v_sum_even = sum_squares_i16_4x8_neon(src + c, stride, v_sum_even);
-      v_sum_odd = sum_squares_i16_4x8_neon(src + c + 8, stride, v_sum_odd);
+    if (width >= 16) {
+      uint32x4_t v_sum_even = sum_squares_i16_4x8_neon(src, stride);
+      uint32x4_t v_sum_odd = sum_squares_i16_4x8_neon(src + 8, stride);
+      for (c = 16; c + 16 <= width; c += 16) {
+        v_sum_even = vaddq_u32(
+            v_sum_even, sum_squares_i16_4x8_neon(src + c, stride));
+        v_sum_odd = vaddq_u32(
+            v_sum_odd, sum_squares_i16_4x8_neon(src + c + 8, stride));
+      }
+      if (c < width)
+        v_sum_even = vaddq_u32(
+            v_sum_even, sum_squares_i16_4x8_neon(src + c, stride));
+      v_sum = vaddq_u32(v_sum_even, v_sum_odd);
+    } else {
+      v_sum = sum_squares_i16_4x8_neon(src, stride);
     }
-    if (c < width)
-      v_sum_even = sum_squares_i16_4x8_neon(src + c, stride, v_sum_even);
-
-    const uint32x4_t v_sum = vaddq_u32(v_sum_even, v_sum_odd);
     v_acc_q = vpadalq_u32(v_acc_q, v_sum);
 
     src += 4 * stride;

@@ -2336,12 +2336,22 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   uint16_t dc_buf_q3[CFL_BUF_SQUARE];
   // Q3 AC contributions (reconstructed luma pixels - tx block avg)
   int16_t ac_buf_q3[CFL_BUF_SQUARE];
+  const int n_blk_cols = width > 4 ? (width - 4) / blk_w : 0;
+  const int n_blk_rows = height > 4 ? (height - 4) / blk_h : 0;
+  int *dc_cache = NULL;
+  if (subsampling_x == 1 && subsampling_y == 1 && n_blk_cols > 0 &&
+      n_blk_rows > 0) {
+    dc_cache = (int *)avm_malloc((size_t)n_blk_cols * n_blk_rows * 2 *
+                                 sizeof(*dc_cache));
+  }
   int64_t cost[3] = { 0, 0, 0 };
   int64_t best_cost = INT64_MAX;
   for (int filter_type = 0; filter_type < 3; ++filter_type) {
     bool prune = false;
-    for (int r = 2; r + blk_h <= height - 2; r += blk_h) {
-      for (int c = 2; c + blk_w <= width - 2; c += blk_w) {
+    for (int r = 2, ri = 0; r + blk_h <= height - 2;
+         r += blk_h, ++ri) {
+      for (int c = 2, ci = 0; c + blk_w <= width - 2;
+           c += blk_w, ++ci) {
         const uint16_t *const this_src = src + r * stride + c;
         uint16_t *const this_src_chroma[2] = {
           src_chroma_u + (r >> subsampling_y) * chroma_stride +
@@ -2379,9 +2389,17 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
           uint16_t *const this_chroma = this_src_chroma[comp];
           int64_t filter_cost;
           if (subsampling_x == 1 && subsampling_y == 1) {
-            const int dc_val = cfl_block_dc_value(
-                this_chroma - chroma_stride, chroma_stride, blk_w >> 1,
-                blk_h >> 1);
+            int dc_val;
+            int *const cache =
+                dc_cache ? dc_cache + (ri * n_blk_cols + ci) * 2 + comp : NULL;
+            if (cache != NULL && filter_type != 0) {
+              dc_val = *cache;
+            } else {
+              dc_val = cfl_block_dc_value(this_chroma - chroma_stride,
+                                          chroma_stride, blk_w >> 1,
+                                          blk_h >> 1);
+              if (cache != NULL) *cache = dc_val;
+            }
             filter_cost = av2_cfl_predict_hbd_sad(
                 ac_buf_q3, this_chroma, chroma_stride, dc_val, alpha[comp], bd,
                 blk_w >> 1, blk_h >> 1);
@@ -2417,6 +2435,7 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
       cm->seq_params.cfl_ds_filter_index = i;
     }
   }
+  if (dc_cache != NULL) avm_free(dc_cache);
 }
 
 static int count_colors_detector(const uint16_t *src, int stride, int rows,

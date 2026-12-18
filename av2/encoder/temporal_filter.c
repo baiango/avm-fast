@@ -312,6 +312,32 @@ static void tf_determine_block_partition(const MV block_mv, const int block_mse,
                                          MV *subblock_mvs, int *subblock_mses);
 
 /*!\endcond */
+// Returns true when two motion vectors agree within one full pixel per axis.
+static INLINE int tf_mv_agree(const MV *a, const MV *b) {
+  const FULLPEL_MV fa = get_fullmv_from_mv(a);
+  const FULLPEL_MV fb = get_fullmv_from_mv(b);
+  return abs(fa.row - fb.row) <= 1 && abs(fa.col - fb.col) <= 1;
+}
+
+// Returns true when a reduced-radius search ended at its search frontier or
+// hit the MV limits, in which case the normal search extent must be restored.
+static INLINE int tf_fullpel_hit_boundary(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const FULLPEL_MV start_mv,
+    const FULLPEL_MV best_mv, int step_param) {
+  const search_site_config *cfg = ms_params->search_sites;
+  const int tot_steps = cfg->num_search_steps - step_param;
+  if (tot_steps > 0) {
+    const int outer_radius = cfg->radius[tot_steps - 1];
+    if (abs(best_mv.row - start_mv.row) >= outer_radius ||
+        abs(best_mv.col - start_mv.col) >= outer_radius)
+      return 1;
+  }
+  return best_mv.row <= ms_params->mv_limits.row_min ||
+         best_mv.row >= ms_params->mv_limits.row_max ||
+         best_mv.col <= ms_params->mv_limits.col_min ||
+         best_mv.col >= ms_params->mv_limits.col_max;
+}
+
 // Prebind the size-dependent full-pixel and sub-pixel search parameters for
 // TF child blocks. Only the per-position MV limits and per-call cost list
 // pointer change between invocations.
@@ -378,8 +404,8 @@ static void subblock_motion_search(
     int mb_col, BLOCK_SIZE subblock_size, int idx, int subblock_ofst_i,
     int subblock_ofst_j, FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
     SUBPEL_MOTION_SEARCH_PARAMS *ms_params, const MV *ref_mv,
-    FULLPEL_MV start_mv, int step_param, SUBPEL_FORCE_STOP forced_stop,
-    MV *subblock_mvs, int *subblock_mses) {
+    FULLPEL_MV start_mv, int step_param, int normal_step_param,
+    SUBPEL_FORCE_STOP forced_stop, MV *subblock_mvs, int *subblock_mses) {
   MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
 
@@ -425,6 +451,13 @@ static void subblock_motion_search(
   av2_full_pixel_search(start_mv, full_ms_params, step_param,
                         cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
                         NULL);
+  if (step_param != normal_step_param &&
+      tf_fullpel_hit_boundary(full_ms_params, start_mv, best_mv.as_fullmv,
+                              step_param)) {
+    av2_full_pixel_search(start_mv, full_ms_params, normal_step_param,
+                          cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
+                          NULL);
+  }
 
   av2_set_subpel_mv_search_range(&ms_params->mv_limits, &mb->mv_limits, ref_mv,
                                  pb_mv_precision);
@@ -479,7 +512,8 @@ static void tf_motion_search(AV2_COMP *cpi,
                              const BLOCK_SIZE block_size, const int mb_row,
                              const int mb_col, MV *ref_mv, MV *subblock_mvs,
                              int *subblock_mses,
-                             SUBPEL_FORCE_STOP child_forced_stop) {
+                             SUBPEL_FORCE_STOP child_forced_stop,
+                             int reduce_radius) {
   // Frame information
   const int min_frame_size = AVMMIN(cpi->common.width, cpi->common.height);
 
@@ -509,6 +543,10 @@ static void tf_motion_search(AV2_COMP *cpi,
   const int step_param = av2_init_search_range(
       AVMMAX(frame_to_filter->y_crop_width, frame_to_filter->y_crop_height),
       cpi->oxcf.tool_cfg.enable_high_motion);
+  const int search_step_param =
+      reduce_radius
+          ? AVMMIN(step_param + 2, search_site_cfg->num_search_steps - 1)
+          : step_param;
   const SUBPEL_SEARCH_TYPE subpel_search_type = USE_8_TAPS;
   const int force_integer_mv = cpi->common.features.cur_frame_force_integer_mv;
   const MV_COST_TYPE mv_cost_type =
@@ -552,9 +590,16 @@ static void tf_motion_search(AV2_COMP *cpi,
   full_ms_params.run_mesh_search = 1;
   full_ms_params.mv_cost_params.mv_cost_type = mv_cost_type;
 
-  av2_full_pixel_search(start_mv, &full_ms_params, step_param,
+  av2_full_pixel_search(start_mv, &full_ms_params, search_step_param,
                         cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
                         NULL);
+  if (search_step_param != step_param &&
+      tf_fullpel_hit_boundary(&full_ms_params, start_mv, best_mv.as_fullmv,
+                              search_step_param)) {
+    av2_full_pixel_search(start_mv, &full_ms_params, step_param,
+                          cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
+                          NULL);
+  }
 
   if (force_integer_mv == 1) {  // Only do full search on the entire block.
     const int mv_row = best_mv.as_mv.row;
@@ -615,8 +660,9 @@ static void tf_motion_search(AV2_COMP *cpi,
           subblock_motion_search(cpi, frame_to_filter, ref_frame, block_size,
                                  mb_row, mb_col, midblock_size, midblock_idx, i,
                                  j, &full_ms_mid, &ms_mid, &baseline_mv,
-                                 start_mv, step_param, child_forced_stop,
-                                 midblock_mvs, midblock_mses);
+                                 start_mv, search_step_param, step_param,
+                                 child_forced_stop, midblock_mvs,
+                                 midblock_mses);
 
           // On 4 sub-blocks in 1 mid-block.
           {
@@ -632,8 +678,9 @@ static void tf_motion_search(AV2_COMP *cpi,
                 subblock_motion_search(
                     cpi, frame_to_filter, ref_frame, block_size, mb_row, mb_col,
                     subblock_size, bidx, (i + bi), (j + bj), &full_ms_sub,
-                    &ms_sub, &baseline_mv, start_mv, step_param,
-                    child_forced_stop, subblock_mvs, subblock_mses);
+                    &ms_sub, &baseline_mv, start_mv, search_step_param,
+                    step_param, child_forced_stop, subblock_mvs,
+                    subblock_mses);
                 ++bidx;
               }
             }
@@ -1509,11 +1556,15 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
 
   // Do filtering.
   FRAME_DIFF diff = { 0, 0 };
+  // Motion of the preceding block in raster order, per reference frame.
+  MV prev_frame_block_mv[MAX_LAG_BUFFERS];
+  int prev_frame_block_mv_valid[MAX_LAG_BUFFERS] = { 0 };
   // Perform temporal filtering block by block.
   for (int mb_row = 0; mb_row < mb_rows; mb_row++) {
     av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
                           (mb_row << mi_h), (mb_height >> MI_SIZE_LOG2),
                           cpi->oxcf.border_in_pixels);
+    for (int i = 0; i < num_frames; ++i) prev_frame_block_mv_valid[i] = 0;
     for (int mb_col = 0; mb_col < mb_cols; mb_col++) {
       av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
                             (mb_col << mi_w), (mb_width >> MI_SIZE_LOG2),
@@ -1545,9 +1596,15 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
               (high_noise_source && temporal_distance > 2)
                   ? QUARTER_PEL
                   : EIGHTH_PEL;
+          const MV seed_mv = ref_mv;
+          const int reduce_radius =
+              temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
+              tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
           tf_motion_search(cpi, frame_to_filter, frames[frame], block_size,
                            mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
-                           child_forced_stop);
+                           child_forced_stop, reduce_radius);
+          prev_frame_block_mv[frame] = ref_mv;
+          prev_frame_block_mv_valid[frame] = 1;
         }
         // With an unscaled frame and zero motion (the self contribution), the
         // source samples can be accumulated directly without building a

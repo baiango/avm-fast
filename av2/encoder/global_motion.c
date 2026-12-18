@@ -466,6 +466,7 @@ void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
 
   const int emit_blocks = active_blocks != NULL && num_active_blocks != NULL;
   int count = 0;
+  int quadrants = 0;
   for (int i = 0; i < height; i++) {
     for (int j = 0; j < width; j++) {
       uint8_t feat_count = segment_map[i * width + j];
@@ -473,6 +474,9 @@ void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
       segment_map[i * width + j] = active;
       if (!active) continue;
       seg_count++;
+      const int qx = (j * 2 >= width) ? 1 : 0;
+      const int qy = (i * 2 >= height) ? 1 : 0;
+      quadrants |= 1 << ((qy << 1) | qx);
       if (emit_blocks) {
         const int x = j << WARP_ERROR_BLOCK_LOG;
         const int y = i << WARP_ERROR_BLOCK_LOG;
@@ -488,16 +492,36 @@ void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
   }
 
   // If this motion does not make up a large enough portion of the frame,
-  // use the unsegmented version of the error metric
+  // use the unsegmented version of the error metric. When the supported cells
+  // span several quadrants, dilate them by one ring instead of scoring the
+  // entire frame; fall back to full support on sparse evidence.
   if (seg_count < SEG_COUNT_TR) {
-    memset(segment_map, 1, width * height * sizeof(*segment_map));
-    if (emit_blocks) {
+    int quad_count = 0;
+    for (int q = 0; q < 4; ++q) quad_count += (quadrants >> q) & 1;
+    const int dilate =
+        emit_blocks && seg_count > 0 && quad_count >= 2 && width > 1 && height > 1;
+    if (dilate) {
+      const int prev_count = count;
+      for (int b = 0; b < prev_count; ++b) {
+        const int ci = active_blocks[b].y >> WARP_ERROR_BLOCK_LOG;
+        const int cj = active_blocks[b].x >> WARP_ERROR_BLOCK_LOG;
+        for (int di = -1; di <= 1; ++di) {
+          const int ni = ci + di;
+          if (ni < 0 || ni >= height) continue;
+          for (int dj = -1; dj <= 1; ++dj) {
+            const int nj = cj + dj;
+            if (nj < 0 || nj >= width) continue;
+            segment_map[ni * width + nj] = 1;
+          }
+        }
+      }
       count = 0;
       for (int i = 0; i < height; i++) {
         const int y = i << WARP_ERROR_BLOCK_LOG;
         const uint8_t h =
             (uint8_t)AVMMIN(WARP_ERROR_BLOCK, frame_height - y);
         for (int j = 0; j < width; j++) {
+          if (!segment_map[i * width + j]) continue;
           const int x = j << WARP_ERROR_BLOCK_LOG;
           active_blocks[count].x = (uint16_t)x;
           active_blocks[count].y = (uint16_t)y;
@@ -505,6 +529,25 @@ void av2_compute_feature_segmentation_map(uint8_t *segment_map, int width,
               (uint8_t)AVMMIN(WARP_ERROR_BLOCK, frame_width - x);
           active_blocks[count].h = h;
           count++;
+        }
+      }
+    } else {
+      memset(segment_map, 1, width * height * sizeof(*segment_map));
+      if (emit_blocks) {
+        count = 0;
+        for (int i = 0; i < height; i++) {
+          const int y = i << WARP_ERROR_BLOCK_LOG;
+          const uint8_t h =
+              (uint8_t)AVMMIN(WARP_ERROR_BLOCK, frame_height - y);
+          for (int j = 0; j < width; j++) {
+            const int x = j << WARP_ERROR_BLOCK_LOG;
+            active_blocks[count].x = (uint16_t)x;
+            active_blocks[count].y = (uint16_t)y;
+            active_blocks[count].w =
+                (uint8_t)AVMMIN(WARP_ERROR_BLOCK, frame_width - x);
+            active_blocks[count].h = h;
+            count++;
+          }
         }
       }
     }

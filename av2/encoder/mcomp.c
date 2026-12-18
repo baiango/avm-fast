@@ -224,6 +224,9 @@ typedef struct {
   FULLPEL_MV mv;
   unsigned int sad;
   int valid;
+  // sad is only a lower bound on the true SAD when bounded is set. Such an
+  // entry may only reject probes whose cutoff is at most sad.
+  int bounded;
 } DIAMOND_SAD_CACHE_ENTRY;
 typedef struct {
   DIAMOND_SAD_CACHE_ENTRY entries[DIAMOND_SAD_CACHE_ENTRIES];
@@ -237,10 +240,14 @@ static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
 
 static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
                                         const FULLPEL_MV *mv,
+                                        unsigned int limit,
                                         unsigned int *sad) {
   const DIAMOND_SAD_CACHE_ENTRY *entry =
       &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
   if (entry->valid && entry->mv.row == mv->row && entry->mv.col == mv->col) {
+    // A truncated partial sum can only prove that the true SAD is at least
+    // entry->sad, so it answers cutoffs at or below that lower bound.
+    if (entry->bounded && limit > entry->sad) return 0;
     *sad = entry->sad;
     return 1;
   }
@@ -249,17 +256,19 @@ static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
 
 static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
                                          const FULLPEL_MV *mv,
-                                         unsigned int sad) {
+                                         unsigned int sad, int bounded) {
   DIAMOND_SAD_CACHE_ENTRY *entry =
       &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
   entry->mv = *mv;
   entry->sad = sad;
   entry->valid = 1;
+  entry->bounded = bounded;
 }
 
-// Evaluates four unmasked probe MVs, replaying complete raw SADs cached from
-// earlier diamond-search restarts. Truncated bounded-SAD results are never
-// cached. Returned values for each lane preserve the original comparison
+// Evaluates four unmasked probe MVs, replaying raw SADs cached from earlier
+// diamond-search restarts. Truncated bounded-SAD results are cached with a
+// lower-bound tag so they can still reject probes with an equal or smaller
+// cutoff. Returned values for each lane preserve the original comparison
 // semantics against limit.
 static INLINE void diamond_sad_x4_cached(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const uint16_t *src,
@@ -270,20 +279,16 @@ static INLINE void diamond_sad_x4_cached(
   int hit[4];
   int hits = 0;
   for (int j = 0; j < 4; j++) {
-    hit[j] = diamond_sad_cache_get(cache, &mvs[j], &sads[j]);
+    hit[j] = diamond_sad_cache_get(cache, &mvs[j], limit, &sads[j]);
     hits += hit[j];
   }
   if (hits == 4) return;
   if (hits == 0) {
     diamond_sad_x4(ms_params, src, src_stride, refs, ref_stride, sads, limit,
                    use_bounded, skip, width, height);
-    if (!use_bounded) {
-      for (int j = 0; j < 4; j++)
-        diamond_sad_cache_put(cache, &mvs[j], sads[j]);
-    } else {
-      for (int j = 0; j < 4; j++)
-        if (sads[j] < limit)
-          diamond_sad_cache_put(cache, &mvs[j], sads[j]);
+    for (int j = 0; j < 4; j++) {
+      const int bounded = use_bounded && sads[j] >= limit;
+      diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
     }
     return;
   }
@@ -307,8 +312,10 @@ static INLINE void diamond_sad_x4_cached(
   for (int k = 0; k < nmiss; k++) {
     const int j = miss[k];
     sads[j] = msads[k];
-    if (!use_bounded || sads[j] < limit)
-      diamond_sad_cache_put(cache, &mvs[j], sads[j]);
+    // The single-miss scalar path always returns a complete raw SAD.
+    const int bounded =
+        use_bounded && nmiss != 1 && sads[j] >= limit;
+    diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
   }
 }
 
@@ -2492,12 +2499,13 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         unsigned int thissad;
 
         if (cacheable &&
-            diamond_sad_cache_get(sad_cache, &this_mv, &thissad)) {
-          // Replayed complete raw SAD.
+            diamond_sad_cache_get(sad_cache, &this_mv, bestsad, &thissad)) {
+          // Replayed complete or bounding raw SAD.
         } else {
           thissad =
               get_mvpred_compound_sad(ms_params, src, check_here, ref_stride);
-          if (cacheable) diamond_sad_cache_put(sad_cache, &this_mv, thissad);
+          if (cacheable)
+            diamond_sad_cache_put(sad_cache, &this_mv, thissad, 0);
         }
 
         assert(is_this_mv_precision_compliant(
@@ -2516,12 +2524,14 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         for (int k = 0; k < batch_count; k++) {
           const FULLPEL_MV mv = batch_mv[k];
           unsigned int thissad;
-          if (cacheable && diamond_sad_cache_get(sad_cache, &mv, &thissad)) {
-            // Replayed complete raw SAD.
+          if (cacheable && diamond_sad_cache_get(sad_cache, &mv, bestsad,
+                                                 &thissad)) {
+            // Replayed complete or bounding raw SAD.
           } else {
             thissad = get_mvpred_compound_sad(ms_params, src, batch_addr[k],
                                               ref_stride);
-            if (cacheable) diamond_sad_cache_put(sad_cache, &mv, thissad);
+            if (cacheable)
+              diamond_sad_cache_put(sad_cache, &mv, thissad, 0);
           }
           assert(is_this_mv_precision_compliant(
               get_mv_from_fullmv(&mv),

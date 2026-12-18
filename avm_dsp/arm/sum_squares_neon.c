@@ -65,50 +65,61 @@ uint64_t avm_sum_squares_2d_i16_4xn_neon(const int16_t *src, int stride,
 #endif
 }
 
+static INLINE uint32x4_t sum_squares_i16_4x8_neon(const int16_t *b,
+                                                  int stride,
+                                                  uint32x4_t acc) {
+  const int16x8_t v_val_0 = vld1q_s16(b + 0 * stride);
+  const int16x8_t v_val_1 = vld1q_s16(b + 1 * stride);
+  const int16x8_t v_val_2 = vld1q_s16(b + 2 * stride);
+  const int16x8_t v_val_3 = vld1q_s16(b + 3 * stride);
+  const int16x4_t v_val_0_lo = vget_low_s16(v_val_0);
+  const int16x4_t v_val_1_lo = vget_low_s16(v_val_1);
+  const int16x4_t v_val_2_lo = vget_low_s16(v_val_2);
+  const int16x4_t v_val_3_lo = vget_low_s16(v_val_3);
+  int32x4_t v_sum_01 = vmull_s16(v_val_0_lo, v_val_0_lo);
+  v_sum_01 = vmlal_s16(v_sum_01, v_val_1_lo, v_val_1_lo);
+  int32x4_t v_sum_23 = vmull_s16(v_val_2_lo, v_val_2_lo);
+  v_sum_23 = vmlal_s16(v_sum_23, v_val_3_lo, v_val_3_lo);
+#if defined(__aarch64__)
+  v_sum_01 = vmlal_high_s16(v_sum_01, v_val_0, v_val_0);
+  v_sum_01 = vmlal_high_s16(v_sum_01, v_val_1, v_val_1);
+  v_sum_23 = vmlal_high_s16(v_sum_23, v_val_2, v_val_2);
+  v_sum_23 = vmlal_high_s16(v_sum_23, v_val_3, v_val_3);
+  const int32x4_t v_sum = vpaddq_s32(v_sum_01, v_sum_23);
+#else
+  const int16x4_t v_val_0_hi = vget_high_s16(v_val_0);
+  const int16x4_t v_val_1_hi = vget_high_s16(v_val_1);
+  const int16x4_t v_val_2_hi = vget_high_s16(v_val_2);
+  const int16x4_t v_val_3_hi = vget_high_s16(v_val_3);
+  v_sum_01 = vmlal_s16(v_sum_01, v_val_0_hi, v_val_0_hi);
+  v_sum_01 = vmlal_s16(v_sum_01, v_val_1_hi, v_val_1_hi);
+  v_sum_23 = vmlal_s16(v_sum_23, v_val_2_hi, v_val_2_hi);
+  v_sum_23 = vmlal_s16(v_sum_23, v_val_3_hi, v_val_3_hi);
+  const int32x4_t v_sum =
+      vcombine_s32(vqmovn_s64(vpaddlq_s32(v_sum_01)),
+                   vqmovn_s64(vpaddlq_s32(v_sum_23)));
+#endif
+  return vaddq_u32(acc, vreinterpretq_u32_s32(v_sum));
+}
+
 uint64_t avm_sum_squares_2d_i16_nxn_neon(const int16_t *src, int stride,
                                          int width, int height) {
   int r = 0;
   const int32x4_t zero = vdupq_n_s32(0);
   uint64x2_t v_acc_q = vreinterpretq_u64_s32(zero);
   do {
-    int32x4_t v_sum = zero;
+    uint32x4_t v_sum_even = vreinterpretq_u32_s32(zero);
+    uint32x4_t v_sum_odd = vreinterpretq_u32_s32(zero);
     int c = 0;
-    do {
-      const int16_t *b = src + c;
-      const int16x8_t v_val_0 = vld1q_s16(b + 0 * stride);
-      const int16x8_t v_val_1 = vld1q_s16(b + 1 * stride);
-      const int16x8_t v_val_2 = vld1q_s16(b + 2 * stride);
-      const int16x8_t v_val_3 = vld1q_s16(b + 3 * stride);
-      const int16x4_t v_val_0_lo = vget_low_s16(v_val_0);
-      const int16x4_t v_val_1_lo = vget_low_s16(v_val_1);
-      const int16x4_t v_val_2_lo = vget_low_s16(v_val_2);
-      const int16x4_t v_val_3_lo = vget_low_s16(v_val_3);
-      int32x4_t v_sum_01 = vmull_s16(v_val_0_lo, v_val_0_lo);
-      v_sum_01 = vmlal_s16(v_sum_01, v_val_1_lo, v_val_1_lo);
-      int32x4_t v_sum_23 = vmull_s16(v_val_2_lo, v_val_2_lo);
-      v_sum_23 = vmlal_s16(v_sum_23, v_val_3_lo, v_val_3_lo);
-#if defined(__aarch64__)
-      v_sum_01 = vmlal_high_s16(v_sum_01, v_val_0, v_val_0);
-      v_sum_01 = vmlal_high_s16(v_sum_01, v_val_1, v_val_1);
-      v_sum_23 = vmlal_high_s16(v_sum_23, v_val_2, v_val_2);
-      v_sum_23 = vmlal_high_s16(v_sum_23, v_val_3, v_val_3);
-      v_sum = vaddq_s32(v_sum, vpaddq_s32(v_sum_01, v_sum_23));
-#else
-      const int16x4_t v_val_0_hi = vget_high_s16(v_val_0);
-      const int16x4_t v_val_1_hi = vget_high_s16(v_val_1);
-      const int16x4_t v_val_2_hi = vget_high_s16(v_val_2);
-      const int16x4_t v_val_3_hi = vget_high_s16(v_val_3);
-      v_sum_01 = vmlal_s16(v_sum_01, v_val_0_hi, v_val_0_hi);
-      v_sum_01 = vmlal_s16(v_sum_01, v_val_1_hi, v_val_1_hi);
-      v_sum_23 = vmlal_s16(v_sum_23, v_val_2_hi, v_val_2_hi);
-      v_sum_23 = vmlal_s16(v_sum_23, v_val_3_hi, v_val_3_hi);
-      v_sum = vaddq_s32(v_sum, vcombine_s32(vqmovn_s64(vpaddlq_s32(v_sum_01)),
-                                            vqmovn_s64(vpaddlq_s32(v_sum_23))));
-#endif
-      c += 8;
-    } while (c < width);
+    for (; c + 16 <= width; c += 16) {
+      v_sum_even = sum_squares_i16_4x8_neon(src + c, stride, v_sum_even);
+      v_sum_odd = sum_squares_i16_4x8_neon(src + c + 8, stride, v_sum_odd);
+    }
+    if (c < width)
+      v_sum_even = sum_squares_i16_4x8_neon(src + c, stride, v_sum_even);
 
-    v_acc_q = vpadalq_u32(v_acc_q, vreinterpretq_u32_s32(v_sum));
+    const uint32x4_t v_sum = vaddq_u32(v_sum_even, v_sum_odd);
+    v_acc_q = vpadalq_u32(v_acc_q, v_sum);
 
     src += 4 * stride;
     r += 4;

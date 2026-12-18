@@ -655,7 +655,8 @@ static void inv_txfm_dct2_size16_neon(const int *src, int *dst, int shift,
 // ---------------------------------------------------------------------------
 static void inv_txfm_dct2_size32_neon(const int *src, int *dst, int shift,
                                       int line, int skip_line,
-                                      const int coef_min, const int coef_max) {
+                                      const int coef_min, const int coef_max,
+                                      int sparse_ok) {
   const int nz_line = line - skip_line;
   const int *tx_mat = tx_kernel_dct2_size32[INV_TXFM][0];
 
@@ -665,122 +666,202 @@ static void inv_txfm_dct2_size32_neon(const int *src, int *dst, int shift,
 
   int j = 0;
   for (; j + 3 < nz_line; j += 4) {
-    // Transpose 4 rows of 32 values into 32 column vectors on stack.
-    int32x4_t col[32];
-    for (int g = 0; g < 8; g++) {
-      int32x4_t t0 = vld1q_s32(src + 0 * 32 + g * 4);
-      int32x4_t t1 = vld1q_s32(src + 1 * 32 + g * 4);
-      int32x4_t t2 = vld1q_s32(src + 2 * 32 + g * 4);
-      int32x4_t t3 = vld1q_s32(src + 3 * 32 + g * 4);
-      transpose_elems_inplace_s32_4x4(&t0, &t1, &t2, &t3);
-      col[g * 4 + 0] = t0;
-      col[g * 4 + 1] = t1;
-      col[g * 4 + 2] = t2;
-      col[g * 4 + 3] = t3;
-    }
-
-    // Level 1: b[k] from 16 odd columns.
-    // Iterate over input columns for better data reuse (each column loaded
-    // once).
     int32x4_t b[16];
-    for (int k = 0; k < 16; k++) b[k] = vmulq_n_s32(col[1], tx_mat[1 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[3], tx_mat[3 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[5], tx_mat[5 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[7], tx_mat[7 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[9], tx_mat[9 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[11], tx_mat[11 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[13], tx_mat[13 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[15], tx_mat[15 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[17], tx_mat[17 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[19], tx_mat[19 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[21], tx_mat[21 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[23], tx_mat[23 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[25], tx_mat[25 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[27], tx_mat[27 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[29], tx_mat[29 * 32 + k]);
-    for (int k = 0; k < 16; k++)
-      b[k] = vmlaq_n_s32(b[k], col[31], tx_mat[31 * 32 + k]);
-
-    // Level 2: d[k] from 8 even-odd columns (2,6,10,14,18,22,26,30).
     int32x4_t d[8];
-    for (int k = 0; k < 8; k++) d[k] = vmulq_n_s32(col[2], tx_mat[2 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[6], tx_mat[6 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[10], tx_mat[10 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[14], tx_mat[14 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[18], tx_mat[18 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[22], tx_mat[22 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[26], tx_mat[26 * 32 + k]);
-    for (int k = 0; k < 8; k++)
-      d[k] = vmlaq_n_s32(d[k], col[30], tx_mat[30 * 32 + k]);
-
-    // Level 3: f[k] from columns 4,12,20,28.
     int32x4_t f[4];
-    for (int k = 0; k < 4; k++) {
-      f[k] = vmulq_n_s32(col[4], tx_mat[4 * 32 + k]);
-      f[k] = vmlaq_n_s32(f[k], col[12], tx_mat[12 * 32 + k]);
-      f[k] = vmlaq_n_s32(f[k], col[20], tx_mat[20 * 32 + k]);
-      f[k] = vmlaq_n_s32(f[k], col[28], tx_mat[28 * 32 + k]);
+    int32x4_t g0, g1, h0, h1;
+    int sparse = 0;
+    if (sparse_ok) {
+      // Support proof: any nonzero coefficient in columns 8..31 forces the
+      // dense path. Test one input row at a time so dense tiles exit early.
+      sparse = 1;
+      for (int r = 0; r < 4; r++) {
+        const int *row = src + r * 32;
+        uint32x4_t a0 = vreinterpretq_u32_s32(vld1q_s32(row + 8));
+        uint32x4_t a1 = vreinterpretq_u32_s32(vld1q_s32(row + 12));
+        uint32x4_t a2 = vreinterpretq_u32_s32(vld1q_s32(row + 16));
+        uint32x4_t a3 = vreinterpretq_u32_s32(vld1q_s32(row + 20));
+        a0 = vorrq_u32(a0, vreinterpretq_u32_s32(vld1q_s32(row + 24)));
+        a1 = vorrq_u32(a1, vreinterpretq_u32_s32(vld1q_s32(row + 28)));
+        const uint32x4_t acc =
+            vorrq_u32(vorrq_u32(a0, a1), vorrq_u32(a2, a3));
+        if (vmaxvq_u32(acc) != 0) {
+          sparse = 0;
+          break;
+        }
+      }
+    }
+    int zero_group = 0;
+    if (sparse) {
+      // Only columns 0..7 can be nonzero; the odd/even butterfly terms for
+      // columns 8..31 are identically zero.
+      int32x4_t col[8];
+      for (int g = 0; g < 2; g++) {
+        int32x4_t t0 = vld1q_s32(src + 0 * 32 + g * 4);
+        int32x4_t t1 = vld1q_s32(src + 1 * 32 + g * 4);
+        int32x4_t t2 = vld1q_s32(src + 2 * 32 + g * 4);
+        int32x4_t t3 = vld1q_s32(src + 3 * 32 + g * 4);
+        transpose_elems_inplace_s32_4x4(&t0, &t1, &t2, &t3);
+        col[g * 4 + 0] = t0;
+        col[g * 4 + 1] = t1;
+        col[g * 4 + 2] = t2;
+        col[g * 4 + 3] = t3;
+      }
+      uint32x4_t lo0 = vorrq_u32(vreinterpretq_u32_s32(col[0]),
+                                 vreinterpretq_u32_s32(col[1]));
+      uint32x4_t lo1 = vorrq_u32(vreinterpretq_u32_s32(col[2]),
+                                 vreinterpretq_u32_s32(col[3]));
+      uint32x4_t lo2 = vorrq_u32(vreinterpretq_u32_s32(col[4]),
+                                 vreinterpretq_u32_s32(col[5]));
+      uint32x4_t lo3 = vorrq_u32(vreinterpretq_u32_s32(col[6]),
+                                 vreinterpretq_u32_s32(col[7]));
+      const uint32x4_t lo =
+          vorrq_u32(vorrq_u32(lo0, lo1), vorrq_u32(lo2, lo3));
+      zero_group = (vmaxvq_u32(lo) == 0);
+      if (zero_group) {
+        const int32x4_t zero_v = vdupq_n_s32(0);
+        for (int k = 0; k < 32; k++)
+          vst1q_s32(dst + k * line + j, zero_v);
+      } else {
+        for (int k = 0; k < 16; k++)
+          b[k] = vmulq_n_s32(col[1], tx_mat[1 * 32 + k]);
+        for (int k = 0; k < 16; k++)
+          b[k] = vmlaq_n_s32(b[k], col[3], tx_mat[3 * 32 + k]);
+        for (int k = 0; k < 16; k++)
+          b[k] = vmlaq_n_s32(b[k], col[5], tx_mat[5 * 32 + k]);
+        for (int k = 0; k < 16; k++)
+          b[k] = vmlaq_n_s32(b[k], col[7], tx_mat[7 * 32 + k]);
+        for (int k = 0; k < 8; k++)
+          d[k] = vmulq_n_s32(col[2], tx_mat[2 * 32 + k]);
+        for (int k = 0; k < 8; k++)
+          d[k] = vmlaq_n_s32(d[k], col[6], tx_mat[6 * 32 + k]);
+        for (int k = 0; k < 4; k++)
+          f[k] = vmulq_n_s32(col[4], tx_mat[4 * 32 + k]);
+        h0 = vdupq_n_s32(0);
+        h1 = vdupq_n_s32(0);
+        g0 = vmulq_n_s32(col[0], tx_mat[0 * 32 + 0]);
+        g1 = vmulq_n_s32(col[0], tx_mat[0 * 32 + 1]);
+      }
+    } else {
+        // Dense row tile: transpose all 32 columns.
+        int32x4_t col[32];
+      for (int g = 0; g < 8; g++) {
+        int32x4_t t0 = vld1q_s32(src + 0 * 32 + g * 4);
+        int32x4_t t1 = vld1q_s32(src + 1 * 32 + g * 4);
+        int32x4_t t2 = vld1q_s32(src + 2 * 32 + g * 4);
+        int32x4_t t3 = vld1q_s32(src + 3 * 32 + g * 4);
+        transpose_elems_inplace_s32_4x4(&t0, &t1, &t2, &t3);
+        col[g * 4 + 0] = t0;
+        col[g * 4 + 1] = t1;
+        col[g * 4 + 2] = t2;
+        col[g * 4 + 3] = t3;
+      }
+
+      // Level 1: b[k] from 16 odd columns.
+      // Iterate over input columns for better data reuse (each column loaded
+      // once).
+      for (int k = 0; k < 16; k++)
+        b[k] = vmulq_n_s32(col[1], tx_mat[1 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[3], tx_mat[3 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[5], tx_mat[5 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[7], tx_mat[7 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[9], tx_mat[9 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[11], tx_mat[11 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[13], tx_mat[13 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[15], tx_mat[15 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[17], tx_mat[17 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[19], tx_mat[19 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[21], tx_mat[21 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[23], tx_mat[23 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[25], tx_mat[25 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[27], tx_mat[27 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[29], tx_mat[29 * 32 + k]);
+      for (int k = 0; k < 16; k++)
+        b[k] = vmlaq_n_s32(b[k], col[31], tx_mat[31 * 32 + k]);
+
+      // Level 2: d[k] from 8 even-odd columns (2,6,10,14,18,22,26,30).
+      for (int k = 0; k < 8; k++)
+        d[k] = vmulq_n_s32(col[2], tx_mat[2 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[6], tx_mat[6 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[10], tx_mat[10 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[14], tx_mat[14 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[18], tx_mat[18 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[22], tx_mat[22 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[26], tx_mat[26 * 32 + k]);
+      for (int k = 0; k < 8; k++)
+        d[k] = vmlaq_n_s32(d[k], col[30], tx_mat[30 * 32 + k]);
+
+      // Level 3: f[k] from columns 4,12,20,28.
+      for (int k = 0; k < 4; k++) {
+        f[k] = vmulq_n_s32(col[4], tx_mat[4 * 32 + k]);
+        f[k] = vmlaq_n_s32(f[k], col[12], tx_mat[12 * 32 + k]);
+        f[k] = vmlaq_n_s32(f[k], col[20], tx_mat[20 * 32 + k]);
+        f[k] = vmlaq_n_s32(f[k], col[28], tx_mat[28 * 32 + k]);
+      }
+
+      // Level 4: g/h from columns 0,8,16,24.
+      h0 = vaddq_s32(vmulq_n_s32(col[8], tx_mat[8 * 32 + 0]),
+                               vmulq_n_s32(col[24], tx_mat[24 * 32 + 0]));
+      h1 = vaddq_s32(vmulq_n_s32(col[8], tx_mat[8 * 32 + 1]),
+                               vmulq_n_s32(col[24], tx_mat[24 * 32 + 1]));
+      g0 = vaddq_s32(vmulq_n_s32(col[0], tx_mat[0 * 32 + 0]),
+                               vmulq_n_s32(col[16], tx_mat[16 * 32 + 0]));
+      g1 = vaddq_s32(vmulq_n_s32(col[0], tx_mat[0 * 32 + 1]),
+                               vmulq_n_s32(col[16], tx_mat[16 * 32 + 1]));
+
     }
 
-    // Level 4: g/h from columns 0,8,16,24.
-    int32x4_t h0 = vaddq_s32(vmulq_n_s32(col[8], tx_mat[8 * 32 + 0]),
-                             vmulq_n_s32(col[24], tx_mat[24 * 32 + 0]));
-    int32x4_t h1 = vaddq_s32(vmulq_n_s32(col[8], tx_mat[8 * 32 + 1]),
-                             vmulq_n_s32(col[24], tx_mat[24 * 32 + 1]));
-    int32x4_t g0 = vaddq_s32(vmulq_n_s32(col[0], tx_mat[0 * 32 + 0]),
-                             vmulq_n_s32(col[16], tx_mat[16 * 32 + 0]));
-    int32x4_t g1 = vaddq_s32(vmulq_n_s32(col[0], tx_mat[0 * 32 + 1]),
-                             vmulq_n_s32(col[16], tx_mat[16 * 32 + 1]));
+    if (!zero_group) {
+      // Level 5: combine butterfly.
+      int32x4_t e[4];
+      e[0] = vaddq_s32(g0, h0);
+      e[1] = vaddq_s32(g1, h1);
+      e[2] = vsubq_s32(g1, h1);
+      e[3] = vsubq_s32(g0, h0);
 
-    // Level 5: combine butterfly.
-    int32x4_t e[4];
-    e[0] = vaddq_s32(g0, h0);
-    e[1] = vaddq_s32(g1, h1);
-    e[2] = vsubq_s32(g1, h1);
-    e[3] = vsubq_s32(g0, h0);
+      int32x4_t c[8];
+      for (int k = 0; k < 4; k++) {
+        c[k] = vaddq_s32(e[k], f[k]);
+        c[k + 4] = vsubq_s32(e[3 - k], f[3 - k]);
+      }
 
-    int32x4_t c[8];
-    for (int k = 0; k < 4; k++) {
-      c[k] = vaddq_s32(e[k], f[k]);
-      c[k + 4] = vsubq_s32(e[3 - k], f[3 - k]);
-    }
+      int32x4_t a[16];
+      for (int k = 0; k < 8; k++) {
+        a[k] = vaddq_s32(c[k], d[k]);
+        a[k + 8] = vsubq_s32(c[7 - k], d[7 - k]);
+      }
 
-    int32x4_t a[16];
-    for (int k = 0; k < 8; k++) {
-      a[k] = vaddq_s32(c[k], d[k]);
-      a[k + 8] = vsubq_s32(c[7 - k], d[7 - k]);
-    }
-
-    // Output: out[k] = a[k]+b[k], out[k+16] = a[15-k]-b[15-k].
-    for (int k = 0; k < 16; k++) {
-      int32x4_t ok =
-          round_shift_clamp(vaddq_s32(a[k], b[k]), neg_shift_v, min_v, max_v);
-      vst1q_s32(dst + k * line + j, ok);
-    }
-    for (int k = 0; k < 16; k++) {
-      int32x4_t ok = round_shift_clamp(vsubq_s32(a[15 - k], b[15 - k]),
-                                       neg_shift_v, min_v, max_v);
-      vst1q_s32(dst + (k + 16) * line + j, ok);
+      // Output: out[k] = a[k]+b[k], out[k+16] = a[15-k]-b[15-k].
+      for (int k = 0; k < 16; k++) {
+        int32x4_t ok =
+            round_shift_clamp(vaddq_s32(a[k], b[k]), neg_shift_v, min_v, max_v);
+        vst1q_s32(dst + k * line + j, ok);
+      }
+      for (int k = 0; k < 16; k++) {
+        int32x4_t ok = round_shift_clamp(vsubq_s32(a[15 - k], b[15 - k]),
+                                         neg_shift_v, min_v, max_v);
+        vst1q_s32(dst + (k + 16) * line + j, ok);
+      }
     }
     src += 128;
   }
@@ -836,8 +917,8 @@ static void inv_txfm_dct2_size32_neon(const int *src, int *dst, int shift,
 static void inv_transform_1d_neon(const int *src, int *dst, int shift, int line,
                                   int skip_line, int zero_line,
                                   const int coef_min, const int coef_max,
-                                  const int tx_type_index,
-                                  const int size_index) {
+                                  const int tx_type_index, const int size_index,
+                                  int sparse_ok) {
   (void)zero_line;
   switch (tx_type_index) {
     case DCT2:
@@ -852,7 +933,7 @@ static void inv_transform_1d_neon(const int *src, int *dst, int shift, int line,
                                   coef_max);
       else
         inv_txfm_dct2_size32_neon(src, dst, shift, line, skip_line, coef_min,
-                                  coef_max);
+                                  coef_max, sparse_ok);
       break;
     case IDT:
       inv_txfm_idtx_neon(src, dst, shift, line, skip_line, coef_min, coef_max,
@@ -982,11 +1063,11 @@ static __attribute__((noinline)) void inv_txfm_neon_block(
 
   // Row pass (horizontal 1D transform).
   inv_transform_1d_neon(block, tmp, shift_1st, height, 0, 0, rng_min, rng_max,
-                        tx_type_row, tx_wide_index);
+                        tx_type_row, tx_wide_index, 1);
 
   // Column pass (vertical 1D transform).
   inv_transform_1d_neon(tmp, block, shift_2nd, width, 0, 0, col_rng_min,
-                        col_rng_max, tx_type_col, tx_high_index);
+                        col_rng_max, tx_type_col, tx_high_index, 0);
 
   // Width expansion (32->64).
   if (width < tx_size_wide[tx_size]) {

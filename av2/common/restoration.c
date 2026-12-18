@@ -1331,8 +1331,12 @@ static void pc_wiener_stripe_highbd(const RestorationUnitInfo *rui,
                                     int stripe_width, int stripe_height,
                                     int procunit_width, const uint16_t *src,
                                     int src_stride, uint16_t *dst,
-                                    int dst_stride, int bit_depth) {
+                                    int dst_stride, int bit_depth,
+                                    const NonsepFilterConfig *pre_config,
+                                    const WienerNonsepInfo *pre_info) {
   (void)bit_depth;
+  (void)pre_config;
+  (void)pre_info;
   const int set_index =
       get_filter_set_index(rui->base_qindex, rui->qindex_offset);
   const int16_t(*pcwiener_filters_luma)[NUM_PC_WIENER_TAPS_LUMA] =
@@ -1410,7 +1414,10 @@ static bool adjust_filter_to_non_subtract_center(
   assert(IMPLIES(!is_uv, nsfilter_config->config2 == NULL));
   (void)is_uv;
   *adjusted_config = *nsfilter_config;
-  *adjusted_info = *wienerns_info;
+  adjusted_info->num_classes = wienerns_info->num_classes;
+  memcpy(adjusted_info->allfiltertaps, wienerns_info->allfiltertaps,
+         (size_t)wienerns_info->num_classes * WIENERNS_TAPS_MAX *
+             sizeof(adjusted_info->allfiltertaps[0]));
   if (nsfilter_config->subtract_center == 0) return true;
 
   adjusted_config->subtract_center = 0;
@@ -1821,7 +1828,9 @@ static void wiener_nsfilter_stripe_highbd(const RestorationUnitInfo *rui,
                                           int procunit_width,
                                           const uint16_t *src, int src_stride,
                                           uint16_t *dst, int dst_stride,
-                                          int bit_depth) {
+                                          int bit_depth,
+                                          const NonsepFilterConfig *pre_config,
+                                          const WienerNonsepInfo *pre_info) {
   (void)bit_depth;
   const int set_index =
       get_filter_set_index(rui->base_qindex, rui->qindex_offset);
@@ -1864,9 +1873,14 @@ static void wiener_nsfilter_stripe_highbd(const RestorationUnitInfo *rui,
     count2++;
   }
   */
-  if (adjust_filter_to_non_subtract_center(nsfilter_config, &rui->wienerns_info,
-                                           is_uv, &adjusted_config,
-                                           &adjusted_info)) {
+  if (pre_config != NULL) {
+    assert(pre_info != NULL);
+    nsfilter_config = pre_config;
+    nsfilter_info = pre_info;
+    assert(nsfilter_config->subtract_center == 0);
+  } else if (adjust_filter_to_non_subtract_center(
+                 nsfilter_config, &rui->wienerns_info, is_uv,
+                 &adjusted_config, &adjusted_info)) {
     nsfilter_config = &adjusted_config;
     nsfilter_info = &adjusted_info;
     assert(nsfilter_config->subtract_center == 0);
@@ -2070,7 +2084,9 @@ typedef void (*stripe_filter_fun)(const RestorationUnitInfo *rui,
                                   int stripe_width, int stripe_height,
                                   int procunit_width, const uint16_t *src,
                                   int src_stride, uint16_t *dst, int dst_stride,
-                                  int bit_depth);
+                                  int bit_depth,
+                                  const NonsepFilterConfig *pre_config,
+                                  const WienerNonsepInfo *pre_info);
 #define NUM_STRIPE_FILTERS 2
 
 static const stripe_filter_fun stripe_filters[NUM_STRIPE_FILTERS] = {
@@ -2131,6 +2147,24 @@ void av2_loop_restoration_filter_unit(
         (limits->h_start >> MI_SIZE_LOG2);
     allocate_pcwiener_line_buffers(procunit_width, tmp_rui->pcwiener_buffers);
   }
+
+#if ADD_CENTER_TAP_TO_WIENERNS
+  NonsepFilterConfig adjusted_config;
+  WienerNonsepInfo adjusted_info;
+  const NonsepFilterConfig *pre_config = NULL;
+  const WienerNonsepInfo *pre_info = NULL;
+  if (unit_rtype == RESTORE_WIENER_NONSEP) {
+    const int is_uv = rui->plane != AVM_PLANE_Y;
+    const WienernsFilterParameters *nsfilter_params =
+        get_wienerns_parameters(rui->base_qindex, is_uv);
+    if (adjust_filter_to_non_subtract_center(
+            &nsfilter_params->nsfilter_config, &rui->wienerns_info, is_uv,
+            &adjusted_config, &adjusted_info)) {
+      pre_config = &adjusted_config;
+      pre_info = &adjusted_info;
+    }
+  }
+#endif
 
   // Convolve the whole RU one stripe at a time
   RestorationTileLimits remaining_stripes = *limits;
@@ -2230,7 +2264,7 @@ void av2_loop_restoration_filter_unit(
             : NULL;
 
     stripe_filter(tmp_rui, unit_w, h, procunit_width, data_stripe_tl, stride,
-                  dst_stripe_tl, dst_stride, bit_depth);
+                  dst_stripe_tl, dst_stride, bit_depth, pre_config, pre_info);
 
     if (tile_boundary_left || tile_boundary_right) {
       // Deallocate the allocated tmp buffers and reassign from backup
@@ -2777,7 +2811,7 @@ static void for_each_restoration_unit(RestorationTileLimits *limits,
       rsi->optimized_lr, stripe_buf, &new_stride);
 
   stripe_filter(&tmp_rui, lru_width, stripe_height, procunit_width, data_buf,
-                new_stride, dst_tl, dst_stride, ctxt->bit_depth);
+                new_stride, dst_tl, dst_stride, ctxt->bit_depth, NULL, NULL);
 
   if (tile_boundary_left || tile_boundary_right) {
     // Deallocate the allocated tmp buffers and reassign from backup

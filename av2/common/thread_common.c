@@ -1082,6 +1082,10 @@ static void loop_restoration_alloc(AV2LrSync *lr_sync, AV2_COMMON *cm,
   lr_sync->num_workers = num_workers;
   CHECK_MEM_ERROR(cm, lr_sync->job_queue,
                   avm_malloc(sizeof(*lr_sync->job_queue) * num_rows_lr));
+  CHECK_MEM_ERROR(cm, lr_sync->job_sort_tmp,
+                  avm_malloc(sizeof(*lr_sync->job_sort_tmp) * num_rows_lr));
+  CHECK_MEM_ERROR(cm, lr_sync->job_sort_keys,
+                  avm_malloc(sizeof(*lr_sync->job_sort_keys) * num_rows_lr));
 }
 
 // Deallocate loop restoration worker data and scratch buffer
@@ -1094,6 +1098,8 @@ void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers) {
     }
 #endif  // CONFIG_MULTITHREAD
 
+    avm_free(lr_sync->job_sort_tmp);
+    avm_free(lr_sync->job_sort_keys);
     avm_free(lr_sync->job_queue);
 
     if (lr_sync->lrworkerdata) {
@@ -1140,11 +1146,11 @@ static INLINE int lr_unit_cost(RestorationType rtype, int is_uv) {
   return cost;
 }
 
-// Orders encoder restoration jobs by descending estimated work; equal work
+// Orders encoder restoration job keys by descending estimated work; equal work
 // keeps raster enqueue order so job assignment stays deterministic.
 static int compare_lr_work_proc(const void *a, const void *b) {
-  const AV2LrMTInfo *structA = (const AV2LrMTInfo *)a;
-  const AV2LrMTInfo *structB = (const AV2LrMTInfo *)b;
+  const AV2LrSortKey *structA = (const AV2LrSortKey *)a;
+  const AV2LrSortKey *structB = (const AV2LrSortKey *)b;
 
   if (structA->work_estimate != structB->work_estimate)
     return structA->work_estimate < structB->work_estimate ? 1 : -1;
@@ -1444,8 +1450,20 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
     }
   }
 
-  qsort(lr_sync->job_queue, lr_sync->jobs_enqueued,
-        sizeof(lr_sync->job_queue[0]), compare_lr_work_proc);
+  const int num_jobs = lr_sync->jobs_enqueued;
+  if (num_jobs > 1) {
+    AV2LrSortKey *const keys = lr_sync->job_sort_keys;
+    AV2LrMTInfo *const tmp = lr_sync->job_sort_tmp;
+    for (int i = 0; i < num_jobs; ++i) {
+      keys[i].work_estimate = lr_job_queue[i].work_estimate;
+      keys[i].order = lr_job_queue[i].order;
+      keys[i].index = i;
+    }
+    qsort(keys, num_jobs, sizeof(keys[0]), compare_lr_work_proc);
+    for (int i = 0; i < num_jobs; ++i) tmp[i] = lr_job_queue[keys[i].index];
+    lr_sync->job_queue = tmp;
+    lr_sync->job_sort_tmp = lr_job_queue;
+  }
 #if CONFIG_MULTITHREAD
   __atomic_store_n(&lr_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
 #endif

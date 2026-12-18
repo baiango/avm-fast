@@ -139,6 +139,12 @@ typedef struct AV2LrMTInfo {
   int hunit_end;
 } AV2LrMTInfo;
 
+typedef struct AV2LrSortKey {
+  int work_estimate;
+  int order;
+  int index;
+} AV2LrSortKey;
+
 typedef struct LoopRestorationWorkerData {
   void *lr_ctxt;
   AV2_COMMON *cm;
@@ -156,6 +162,8 @@ typedef struct AV2LrSyncData {
   LRWorkerData *lrworkerdata;
 
   AV2LrMTInfo *job_queue;
+  AV2LrMTInfo *job_sort_tmp;
+  AV2LrSortKey *job_sort_keys;
   int jobs_enqueued;
   // Encoder-private atomic claim cursor; padding keeps it on a separate
   // cache line from the immutable queue length and pointer fields.

@@ -320,6 +320,36 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                    const BUFFER_SET *ctx, BLOCK_SIZE bsize,
                                    int plane_from, int plane_to) {
   MB_MODE_INFO *mbmi = xd->mi[0];
+  InterpFilter saved_fltr = mbmi->interp_fltr;
+  int approx_bilinear = 0;
+  if (plane_from == AVM_PLANE_Y && plane_to == AVM_PLANE_Y &&
+      has_second_ref(mbmi) && ctx && ctx->plane[AVM_PLANE_Y] &&
+      mbmi->interp_fltr != BILINEAR) {
+    const int i0 = (mbmi->mv[0].as_mv.row & 7) == 0 &&
+                   (mbmi->mv[0].as_mv.col & 7) == 0;
+    const int i1 = (mbmi->mv[1].as_mv.row & 7) == 0 &&
+                   (mbmi->mv[1].as_mv.col & 7) == 0;
+    if (i0 != i1) {
+      const int bw = block_size_wide[bsize];
+      const int bh = block_size_high[bsize];
+      const uint16_t *p = ctx->plane[AVM_PLANE_Y];
+      const int stride = ctx->stride[AVM_PLANE_Y];
+      int edge = 0;
+      for (int y = 0; y + 1 < bh; ++y) {
+        for (int x = 0; x + 1 < bw; ++x) {
+          const int a = p[x];
+          edge += abs(a - p[x + 1]) + abs(a - p[x + stride]);
+        }
+        p += stride;
+      }
+      const int cnt = AVMMAX(1, (bw - 1) * (bh - 1));
+      const int thr = (8 << (xd->bd - 8)) * cnt;
+      if (edge < thr) {
+        approx_bilinear = 1;
+        mbmi->interp_fltr = BILINEAR;
+      }
+    }
+  }
 
   if (mbmi->bawp_flag[0] == 0 && mbmi->bawp_flag[1] == 0 &&
       !mbmi->refinemv_flag && !is_tip_ref_frame(mbmi->ref_frame[0]) &&
@@ -332,6 +362,7 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                  xd->plane[plane].width,
                                  xd->plane[plane].height, mi_x, mi_y);
     }
+    if (approx_bilinear) mbmi->interp_fltr = saved_fltr;
     return;
   }
 
@@ -453,6 +484,7 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
     assert(is_intrabc_block(mbmi, xd->tree_type));
     av2_build_morph_pred(cm, xd, bsize, mi_row, mi_col);
   }
+  if (approx_bilinear) mbmi->interp_fltr = saved_fltr;
 }
 
 void av2_build_inter_predictor_single_buf_y(MACROBLOCKD *xd, BLOCK_SIZE bsize,

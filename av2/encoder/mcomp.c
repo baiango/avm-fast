@@ -104,6 +104,51 @@ static INLINE void diamond_sad_x4_bounded_neon(
   const uint32x4_t dead_weights = { 1, 2, 4, 8 };
 
   while (y < rows) {
+    if (active != 0xF && (active & (active - 1)) == 0) {
+      uint32x4_t l, h;
+      const uint16_t *p;
+      int lane;
+      if (active == 1) {
+        l = l0;
+        h = h0;
+        p = p0;
+        lane = 0;
+      } else if (active == 2) {
+        l = l1;
+        h = h1;
+        p = p1;
+        lane = 1;
+      } else if (active == 4) {
+        l = l2;
+        h = h2;
+        p = p2;
+        lane = 2;
+      } else {
+        l = l3;
+        h = h3;
+        p = p3;
+        lane = 3;
+      }
+      while (y < rows) {
+        const int max_chunk = tight ? 2 : 8;
+        const int chunk = rows - y < max_chunk ? rows - y : max_chunk;
+        for (int r = 0; r < chunk; ++r) {
+          diamond_sad_x4_accumulate_row(&l, &h, sp, p, width);
+          sp += sstride;
+          p += rstride;
+        }
+        y += chunk;
+        unsigned int v = diamond_sad_hsum_u32x4(vaddq_u32(l, h));
+        if (skip) v *= 2;
+        sads[lane] = v;
+        if (v >= limit) return;
+        if (!tight && (unsigned long long)v * 4ULL >
+                          (unsigned long long)limit * 3ULL) {
+          tight = 1;
+        }
+      }
+      return;
+    }
     const int max_chunk = tight ? 2 : 8;
     const int chunk = rows - y < max_chunk ? rows - y : max_chunk;
     if (active == 0xF) {

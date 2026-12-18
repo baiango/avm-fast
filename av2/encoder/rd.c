@@ -945,6 +945,8 @@ void av2_set_sad_per_bit(const AV2_COMP *cpi, MvCosts *mv_costs, int qindex) {
 
 static void set_block_thresholds(const AV2_COMMON *cm, RD_OPT *rd) {
   int i, bsize, segment_id;
+  int seg_qindex[MAX_SEGMENTS];
+  int seg_q[MAX_SEGMENTS];
 
   for (segment_id = 0; segment_id < MAX_SEGMENTS; ++segment_id) {
     const int qindex =
@@ -953,8 +955,32 @@ static void set_block_thresholds(const AV2_COMMON *cm, RD_OPT *rd) {
                   cm->quant_params.y_dc_delta_q,
               0, MAXQ_FOR_GIVEN_BIT_DEPTH(cm->seq_params.bit_depth));
 
-    const int q = compute_rd_thresh_factor(
-        qindex, cm->seq_params.base_y_dc_delta_q, cm->seq_params.bit_depth);
+    int q = -1;
+    for (int prev = 0; prev < segment_id; ++prev) {
+      if (seg_qindex[prev] == qindex) {
+        q = seg_q[prev];
+        break;
+      }
+    }
+    if (q < 0) {
+      q = compute_rd_thresh_factor(qindex, cm->seq_params.base_y_dc_delta_q,
+                                   cm->seq_params.bit_depth);
+    }
+    seg_qindex[segment_id] = qindex;
+    seg_q[segment_id] = q;
+
+    int same_q = -1;
+    for (int prev = 0; prev < segment_id; ++prev) {
+      if (seg_q[prev] == q) {
+        same_q = prev;
+        break;
+      }
+    }
+    if (same_q >= 0) {
+      memcpy(rd->threshes[segment_id], rd->threshes[same_q],
+             sizeof(rd->threshes[0]));
+      continue;
+    }
 
     for (bsize = 0; bsize < BLOCK_SIZES_ALL; ++bsize) {
       // Threshold here seems unnecessarily harsh but fine given actual

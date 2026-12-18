@@ -18,9 +18,77 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 // Percentage threshold of number of blocks with available motion
 // projection in a frame to allow TIP mode
 #define TIP_ENABLE_COUNT_THRESHOLD 60
+
+#if defined(__ARM_NEON)
+static AVM_INLINE int tip_mv_vec_load_valid(const TPL_MV_REF *p,
+                                            int32x4_t *rows, int32x4_t *cols) {
+  const int32x4x4_t v = vld4q_s32((const int32_t *)p);
+  *rows = v.val[0];
+  *cols = v.val[1];
+  const int32x4_t invalid_row =
+      vdupq_n_s32((int32_t)(uint32_t)(INVALID_MV & 0xffffffffULL));
+  const int32x4_t invalid_col =
+      vdupq_n_s32((int32_t)(uint32_t)(INVALID_MV >> 32));
+  const uint32x4_t invalid =
+      vandq_u32(vceqq_s32(*rows, invalid_row), vceqq_s32(*cols, invalid_col));
+  return vmaxvq_u32(invalid) == 0;
+}
+
+static AVM_INLINE int64x2_t tip_round_power_of_two_signed_64_vec(int64x2_t v) {
+  const int64x2_t sign = vshrq_n_s64(v, 63);
+  const int64x2_t abs_v = vabsq_s64(v);
+  const int64x2_t rounded =
+      vshrq_n_s64(vaddq_s64(abs_v, vdupq_n_s64((int64_t)1 << 15)), 16);
+  return vsubq_s64(veorq_s64(rounded, sign), sign);
+}
+
+static AVM_INLINE int32x4_t tip_round_scale_five_vec(int32x4_t sum) {
+  const int32x2_t scale = vdup_n_s32(13107);
+  int64x2_t lo = vmull_s32(vget_low_s32(sum), scale);
+  int64x2_t hi = vmull_s32(vget_high_s32(sum), scale);
+  lo = tip_round_power_of_two_signed_64_vec(lo);
+  hi = tip_round_power_of_two_signed_64_vec(hi);
+  return vcombine_s32(vmovn_s64(lo), vmovn_s64(hi));
+}
+
+static AVM_INLINE int tip_filter_five_neighbor_vec(const AV2_COMMON *cm,
+                                                   int row, int i0, int i1,
+                                                   int col,
+                                                   int_mv *out,
+                                                   int col_offset) {
+  int32x4_t left_r, left_c, center_r, center_c, right_r, right_c;
+  int32x4_t up_r, up_c, down_r, down_c;
+  if (!tip_mv_vec_load_valid(cm->tpl_mvs_rows[row] + col - 1, &left_r,
+                             &left_c) ||
+      !tip_mv_vec_load_valid(cm->tpl_mvs_rows[row] + col, &center_r,
+                             &center_c) ||
+      !tip_mv_vec_load_valid(cm->tpl_mvs_rows[row] + col + 1, &right_r,
+                             &right_c) ||
+      !tip_mv_vec_load_valid(cm->tpl_mvs_rows[i0] + col, &up_r, &up_c) ||
+      !tip_mv_vec_load_valid(cm->tpl_mvs_rows[i1] + col, &down_r, &down_c)) {
+    return 0;
+  }
+  const int32x4_t sum_r =
+      vaddq_s32(vaddq_s32(center_r, up_r),
+                vaddq_s32(down_r, vaddq_s32(left_r, right_r)));
+  const int32x4_t sum_c =
+      vaddq_s32(vaddq_s32(center_c, up_c),
+                vaddq_s32(down_c, vaddq_s32(left_c, right_c)));
+  const int32x4_t res_r = tip_round_scale_five_vec(sum_r);
+  const int32x4_t res_c = tip_round_scale_five_vec(sum_c);
+  const int32x4x2_t zipped = vzipq_s32(res_r, res_c);
+  vst1q_s32((int32_t *)&out[col_offset], zipped.val[0]);
+  vst1q_s32((int32_t *)&out[col_offset + 2], zipped.val[1]);
+  return 1;
+}
+#endif
 
 typedef struct TipProjCache {
   int valid;
@@ -280,7 +348,17 @@ static void tip_blk_average_filter_mv(AV2_COMMON *cm) {
         const int i0 = row - sample;
         const int i1 = row + sample;
         int_mv *const out = row_out[cur_out];
-        for (int col = start_col; col < end_col; col += sample) {
+        for (int col = start_col; col < end_col;) {
+#if defined(__ARM_NEON)
+          if (sample == 1 && col > start_col && col + 4 < end_col &&
+              i0 >= start_row && i1 < end_row) {
+            if (tip_filter_five_neighbor_vec(cm, row, i0, i1, col, out,
+                                             col - sb_col)) {
+              col += 4;
+              continue;
+            }
+          }
+#endif
           const int j0 = col - sample;
           const int j1 = col + sample;
           int weights = 0;
@@ -338,6 +416,7 @@ static void tip_blk_average_filter_mv(AV2_COMMON *cm) {
           } else {
             out[col_offset].as_int = INVALID_MV;
           }
+          col += sample;
         }
         if (prev_out >= 0) {
           const int_mv *const prev = row_out[prev_out];

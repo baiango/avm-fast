@@ -343,9 +343,9 @@ static AVM_INLINE void switch_tile_and_get_next_job(
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
 
-  int tile_id = -1;  // Stores the tile ID with minimum proc done
-  int max_mis_to_encode = 0;
-  int min_num_threads_working = INT_MAX;
+  int tile_id = -1;  // Stores the tile ID with the most immediately runnable row
+  int best_runnable_lead = INT_MIN;
+  const int row_shift = is_firstpass ? FP_MIB_SIZE_LOG2 : cm->mib_size_log2;
 
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
     for (int tile_col = 0; tile_col < tile_cols; tile_col++) {
@@ -369,20 +369,25 @@ static AVM_INLINE void switch_tile_and_get_next_job(
 
         // Tile to be processed by this thread is selected on the basis of
         // availability of jobs:
-        // 1) If jobs are available, tile to be processed is chosen on the
-        // basis of minimum number of threads working for that tile. If two or
-        // more tiles have same number of threads working for them, then the
-        // tile with maximum number of jobs available will be chosen.
+        // 1) If jobs are available, prefer the tile whose next row has the
+        //    largest prefix already unlocked by its predecessor row. The first
+        //    row of a tile has no predecessor and is always immediately
+        //    runnable. Ties keep the stable tile scan order.
         // 2) If no jobs are available, then end_of_frame is reached.
         if (num_mis_to_encode > 0) {
-          if (num_threads_working < min_num_threads_working) {
-            min_num_threads_working = num_threads_working;
-            max_mis_to_encode = 0;
+          const int next_row_in_tile =
+              (row_mt_sync->next_mi_row - this_tile->tile_info.mi_row_start) >>
+              row_shift;
+          int runnable_lead = INT_MAX;
+          if (next_row_in_tile > 0) {
+            const int prev_finished = __atomic_load_n(
+                row_mt_sync_finished_cols(row_mt_sync, next_row_in_tile - 1),
+                __ATOMIC_ACQUIRE);
+            runnable_lead = prev_finished - row_mt_sync->sync_range;
           }
-          if (num_threads_working == min_num_threads_working &&
-              num_mis_to_encode > max_mis_to_encode) {
+          if (runnable_lead > best_runnable_lead) {
+            best_runnable_lead = runnable_lead;
             tile_id = tile_index;
-            max_mis_to_encode = num_mis_to_encode;
           }
         }
       }

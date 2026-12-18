@@ -4123,15 +4123,24 @@ static void rectangular_partition_search(
           part_search_state->region_type_cost[MIXED_INTER_INTRA_REGION];
     sum_rdc->rdcost = RDCOST(x->rdmult, sum_rdc->rate, 0);
 
-    int num_sub_parts = 0;
-    PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
-        pc_tree, partition_type, pc_tree->region_type, &num_sub_parts);
-    assert(num_sub_parts == 2);
-
-    int mi_rows[4], mi_cols[4];
-    BLOCK_SIZE subblock_sizes[4];
-    get_partition_subblock_layout(partition_type, bsize, mi_row, mi_col,
-                                  subblock_sizes, mi_rows, mi_cols);
+    // Ordinary horizontal/vertical partitions always have two children on the
+    // axis; derive their descriptors directly instead of decoding the generic
+    // partition layout.
+    const int num_sub_parts = 2;
+    PC_TREE **child_nodes =
+        (rect_type == HORZ) ? pc_tree->horizontal[pc_tree->region_type]
+                            : pc_tree->vertical[pc_tree->region_type];
+    const BLOCK_SIZE subblock_size =
+        get_partition_subsize(bsize, partition_type);
+    int mi_rows[2], mi_cols[2];
+    BLOCK_SIZE subblock_sizes[2];
+    const int mi_row_step = (rect_type == HORZ) ? blk_params->mi_step_h : 0;
+    const int mi_col_step = (rect_type == VERT) ? blk_params->mi_step_w : 0;
+    for (int sub_idx = 0; sub_idx < num_sub_parts; ++sub_idx) {
+      mi_rows[sub_idx] = mi_row + sub_idx * mi_row_step;
+      mi_cols[sub_idx] = mi_col + sub_idx * mi_col_step;
+      subblock_sizes[sub_idx] = subblock_size;
+    }
 
     CFL_ALLOWED_FOR_SDP_TYPE is_cfl_allowed_for_this_chroma_partition =
         is_cfl_allowed_for_sdp(cm, xd, ptree_luma, partition_type, bsize);

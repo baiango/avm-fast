@@ -105,69 +105,80 @@ static INLINE void transpose4x4_s32(int32x4_t *r0, int32x4_t *r1,
   *r3 = o3;
 }
 
+#define LOAD_BFLY_32_I32(K)                                            \
+  do {                                                                 \
+    const int32x4_t s0_ = vld1q_s32(src + (K) * line + j);             \
+    const int32x4_t s1_ = vld1q_s32(src + (31 - (K)) * line + j);      \
+    a[K] = vaddq_s32(s0_, s1_);                                        \
+    b[K] = vsubq_s32(s0_, s1_);                                        \
+  } while (0)
+
+#define LOAD_BFLY_32_I16(K)                                            \
+  do {                                                                 \
+    const int16x4_t s0_ = vld1_s16(src + (K) * stride + j);            \
+    const int16x4_t s1_ = vld1_s16(src + (31 - (K)) * stride + j);     \
+    a[K] = vaddl_s16(s0_, s1_);                                        \
+    b[K] = vsubl_s16(s0_, s1_);                                        \
+  } while (0)
+
+#define DCT32_LOOP(LOAD_BFLY)                                          \
+  for (; j + 4 <= nz_line; j += 4) {                                   \
+    int32x4_t a[16], b[16];                                            \
+    int32x4_t c[8], d[8];                                              \
+    int32x4_t e[4], f[4];                                              \
+    int32x4_t g[2], h[2];                                              \
+    int32x4_t out[32];                                                 \
+    for (int k = 0; k < 16; k++) {                                     \
+      LOAD_BFLY(k);                                                    \
+    }                                                                  \
+    for (int k = 0; k < 8; k++) {                                      \
+      c[k] = vaddq_s32(a[k], a[15 - k]);                               \
+      d[k] = vsubq_s32(a[k], a[15 - k]);                               \
+    }                                                                  \
+    for (int k = 0; k < 4; k++) {                                      \
+      e[k] = vaddq_s32(c[k], c[7 - k]);                                \
+      f[k] = vsubq_s32(c[k], c[7 - k]);                                \
+    }                                                                  \
+    g[0] = vaddq_s32(e[0], e[3]);                                      \
+    h[0] = vsubq_s32(e[0], e[3]);                                      \
+    g[1] = vaddq_s32(e[1], e[2]);                                      \
+    h[1] = vsubq_s32(e[1], e[2]);                                      \
+    out[0] = dot2(g, tx_mat + 0 * 32, addv, neg_shift);                \
+    out[16] = dot2(g, tx_mat + 16 * 32, addv, neg_shift);              \
+    out[8] = dot2(h, tx_mat + 8 * 32, addv, neg_shift);                \
+    out[24] = dot2(h, tx_mat + 24 * 32, addv, neg_shift);              \
+    for (int k = 4; k < 32; k += 8) {                                  \
+      out[k] = dot4(f, tx_mat + k * 32, addv, neg_shift);              \
+    }                                                                  \
+    for (int k = 2; k < 32; k += 4) {                                  \
+      out[k] = dot8(d, tx_mat + k * 32, addv, neg_shift);              \
+    }                                                                  \
+    for (int k = 1; k < 32; k += 2) {                                  \
+      out[k] = dot16(b, tx_mat + k * 32, addv, neg_shift);             \
+    }                                                                  \
+    for (int k = 0; k < 32; k += 4) {                                  \
+      int32x4_t r0 = out[k + 0];                                       \
+      int32x4_t r1 = out[k + 1];                                       \
+      int32x4_t r2 = out[k + 2];                                       \
+      int32x4_t r3 = out[k + 3];                                       \
+      transpose4x4_s32(&r0, &r1, &r2, &r3);                            \
+      vst1q_s32(dst + (j + 0) * 32 + k, r0);                           \
+      vst1q_s32(dst + (j + 1) * 32 + k, r1);                           \
+      vst1q_s32(dst + (j + 2) * 32 + k, r2);                           \
+      vst1q_s32(dst + (j + 3) * 32 + k, r3);                           \
+    }                                                                  \
+  }
+
 void fwd_txfm_dct2_size32_neon(const int *src, int *dst, int shift, int line,
                                int skip_line, int zero_line) {
   (void)zero_line;
   const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
   const int nz_line = line - skip_line;
   const int *tx_mat = tx_kernel_dct2_size32[FWD_TXFM][0];
-
   const int32x4_t addv = vdupq_n_s32(add);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
-
   int j = 0;
-  for (; j + 4 <= nz_line; j += 4) {
-    int32x4_t a[16], b[16];
-    int32x4_t c[8], d[8];
-    int32x4_t e[4], f[4];
-    int32x4_t g[2], h[2];
-    int32x4_t out[32];
-
-    for (int k = 0; k < 16; k++) {
-      const int32x4_t s0 = vld1q_s32(src + k * line + j);
-      const int32x4_t s1 = vld1q_s32(src + (31 - k) * line + j);
-      a[k] = vaddq_s32(s0, s1);
-      b[k] = vsubq_s32(s0, s1);
-    }
-    for (int k = 0; k < 8; k++) {
-      c[k] = vaddq_s32(a[k], a[15 - k]);
-      d[k] = vsubq_s32(a[k], a[15 - k]);
-    }
-    for (int k = 0; k < 4; k++) {
-      e[k] = vaddq_s32(c[k], c[7 - k]);
-      f[k] = vsubq_s32(c[k], c[7 - k]);
-    }
-    g[0] = vaddq_s32(e[0], e[3]);
-    h[0] = vsubq_s32(e[0], e[3]);
-    g[1] = vaddq_s32(e[1], e[2]);
-    h[1] = vsubq_s32(e[1], e[2]);
-
-    out[0] = dot2(g, tx_mat + 0 * 32, addv, neg_shift);
-    out[16] = dot2(g, tx_mat + 16 * 32, addv, neg_shift);
-    out[8] = dot2(h, tx_mat + 8 * 32, addv, neg_shift);
-    out[24] = dot2(h, tx_mat + 24 * 32, addv, neg_shift);
-    for (int k = 4; k < 32; k += 8) {
-      out[k] = dot4(f, tx_mat + k * 32, addv, neg_shift);
-    }
-    for (int k = 2; k < 32; k += 4) {
-      out[k] = dot8(d, tx_mat + k * 32, addv, neg_shift);
-    }
-    for (int k = 1; k < 32; k += 2) {
-      out[k] = dot16(b, tx_mat + k * 32, addv, neg_shift);
-    }
-
-    for (int k = 0; k < 32; k += 4) {
-      int32x4_t r0 = out[k + 0];
-      int32x4_t r1 = out[k + 1];
-      int32x4_t r2 = out[k + 2];
-      int32x4_t r3 = out[k + 3];
-      transpose4x4_s32(&r0, &r1, &r2, &r3);
-      vst1q_s32(dst + (j + 0) * 32 + k, r0);
-      vst1q_s32(dst + (j + 1) * 32 + k, r1);
-      vst1q_s32(dst + (j + 2) * 32 + k, r2);
-      vst1q_s32(dst + (j + 3) * 32 + k, r3);
-    }
-  }
+  DCT32_LOOP(LOAD_BFLY_32_I32);
 
   // Leftover lines (and the skip_line tail) are handled by the scalar kernel.
   if (j < nz_line) {
@@ -179,65 +190,88 @@ void fwd_txfm_dct2_size32_neon(const int *src, int *dst, int shift, int line,
   }
 }
 
+// Full-line kernel fed directly from strided int16 residual rows.
+void fwd_txfm_dct2_size32_neon_i16(const int16_t *src, int *dst,
+                                          int shift, int line, int stride) {
+  const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
+  const int nz_line = line;
+  const int *tx_mat = tx_kernel_dct2_size32[FWD_TXFM][0];
+  const int32x4_t addv = vdupq_n_s32(add);
+  const int32x4_t neg_shift = vdupq_n_s32(-shift);
+  int j = 0;
+  DCT32_LOOP(LOAD_BFLY_32_I16);
+}
+
 // ---------------------------------------------------------------------------
 // 16-point forward DCT-II, same structure as the 32-point kernel above:
 // butterfly stages feed 2/4/8-term matrix rows, vectorised across four lines.
 // ---------------------------------------------------------------------------
+#define LOAD_BFLY_16_I32(K)                                            \
+  do {                                                                 \
+    const int32x4_t s0_ = vld1q_s32(src + (K) * line + j);             \
+    const int32x4_t s1_ = vld1q_s32(src + (15 - (K)) * line + j);      \
+    a[K] = vaddq_s32(s0_, s1_);                                        \
+    b[K] = vsubq_s32(s0_, s1_);                                        \
+  } while (0)
+
+#define LOAD_BFLY_16_I16(K)                                            \
+  do {                                                                 \
+    const int16x4_t s0_ = vld1_s16(src + (K) * stride + j);            \
+    const int16x4_t s1_ = vld1_s16(src + (15 - (K)) * stride + j);     \
+    a[K] = vaddl_s16(s0_, s1_);                                        \
+    b[K] = vsubl_s16(s0_, s1_);                                        \
+  } while (0)
+
+#define DCT16_LOOP(LOAD_BFLY)                                          \
+  for (; j + 4 <= nz_line; j += 4) {                                   \
+    int32x4_t a[8], b[8];                                              \
+    int32x4_t c[4], d[4];                                              \
+    int32x4_t e[2], f[2];                                              \
+    int32x4_t out[16];                                                 \
+    for (int k = 0; k < 8; k++) {                                      \
+      LOAD_BFLY(k);                                                    \
+    }                                                                  \
+    for (int k = 0; k < 4; k++) {                                      \
+      c[k] = vaddq_s32(a[k], a[7 - k]);                                \
+      d[k] = vsubq_s32(a[k], a[7 - k]);                                \
+    }                                                                  \
+    e[0] = vaddq_s32(c[0], c[3]);                                      \
+    f[0] = vsubq_s32(c[0], c[3]);                                      \
+    e[1] = vaddq_s32(c[1], c[2]);                                      \
+    f[1] = vsubq_s32(c[1], c[2]);                                      \
+    out[0] = dot2(e, tx_mat + 0 * 16, addv, neg_shift);                \
+    out[8] = dot2(e, tx_mat + 8 * 16, addv, neg_shift);                \
+    out[4] = dot2(f, tx_mat + 4 * 16, addv, neg_shift);                \
+    out[12] = dot2(f, tx_mat + 12 * 16, addv, neg_shift);              \
+    for (int k = 2; k < 16; k += 4) {                                  \
+      out[k] = dot4(d, tx_mat + k * 16, addv, neg_shift);              \
+    }                                                                  \
+    for (int k = 1; k < 16; k += 2) {                                  \
+      out[k] = dot8(b, tx_mat + k * 16, addv, neg_shift);              \
+    }                                                                  \
+    for (int k = 0; k < 16; k += 4) {                                  \
+      int32x4_t r0 = out[k + 0];                                       \
+      int32x4_t r1 = out[k + 1];                                       \
+      int32x4_t r2 = out[k + 2];                                       \
+      int32x4_t r3 = out[k + 3];                                       \
+      transpose4x4_s32(&r0, &r1, &r2, &r3);                            \
+      vst1q_s32(dst + (j + 0) * 16 + k, r0);                           \
+      vst1q_s32(dst + (j + 1) * 16 + k, r1);                           \
+      vst1q_s32(dst + (j + 2) * 16 + k, r2);                           \
+      vst1q_s32(dst + (j + 3) * 16 + k, r3);                           \
+    }                                                                  \
+  }
+
 void fwd_txfm_dct2_size16_neon(const int *src, int *dst, int shift, int line,
                                int skip_line, int zero_line) {
   (void)zero_line;
   const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
   const int nz_line = line - skip_line;
   const int *tx_mat = tx_kernel_dct2_size16[FWD_TXFM][0];
-
   const int32x4_t addv = vdupq_n_s32(add);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
-
   int j = 0;
-  for (; j + 4 <= nz_line; j += 4) {
-    int32x4_t a[8], b[8];
-    int32x4_t c[4], d[4];
-    int32x4_t e[2], f[2];
-    int32x4_t out[16];
-
-    for (int k = 0; k < 8; k++) {
-      const int32x4_t s0 = vld1q_s32(src + k * line + j);
-      const int32x4_t s1 = vld1q_s32(src + (15 - k) * line + j);
-      a[k] = vaddq_s32(s0, s1);
-      b[k] = vsubq_s32(s0, s1);
-    }
-    for (int k = 0; k < 4; k++) {
-      c[k] = vaddq_s32(a[k], a[7 - k]);
-      d[k] = vsubq_s32(a[k], a[7 - k]);
-    }
-    e[0] = vaddq_s32(c[0], c[3]);
-    f[0] = vsubq_s32(c[0], c[3]);
-    e[1] = vaddq_s32(c[1], c[2]);
-    f[1] = vsubq_s32(c[1], c[2]);
-
-    out[0] = dot2(e, tx_mat + 0 * 16, addv, neg_shift);
-    out[8] = dot2(e, tx_mat + 8 * 16, addv, neg_shift);
-    out[4] = dot2(f, tx_mat + 4 * 16, addv, neg_shift);
-    out[12] = dot2(f, tx_mat + 12 * 16, addv, neg_shift);
-    for (int k = 2; k < 16; k += 4) {
-      out[k] = dot4(d, tx_mat + k * 16, addv, neg_shift);
-    }
-    for (int k = 1; k < 16; k += 2) {
-      out[k] = dot8(b, tx_mat + k * 16, addv, neg_shift);
-    }
-
-    for (int k = 0; k < 16; k += 4) {
-      int32x4_t r0 = out[k + 0];
-      int32x4_t r1 = out[k + 1];
-      int32x4_t r2 = out[k + 2];
-      int32x4_t r3 = out[k + 3];
-      transpose4x4_s32(&r0, &r1, &r2, &r3);
-      vst1q_s32(dst + (j + 0) * 16 + k, r0);
-      vst1q_s32(dst + (j + 1) * 16 + k, r1);
-      vst1q_s32(dst + (j + 2) * 16 + k, r2);
-      vst1q_s32(dst + (j + 3) * 16 + k, r3);
-    }
-  }
+  DCT16_LOOP(LOAD_BFLY_16_I32);
 
   if (j < nz_line) {
     fwd_txfm_dct2_size16_c(src + j, dst + j * 16, shift, line, skip_line + j,
@@ -246,6 +280,17 @@ void fwd_txfm_dct2_size16_neon(const int *src, int *dst, int shift, int line,
   if (skip_line) {
     memset(dst + nz_line * 16, 0, sizeof(int) * 16 * skip_line);
   }
+}
+
+void fwd_txfm_dct2_size16_neon_i16(const int16_t *src, int *dst,
+                                          int shift, int line, int stride) {
+  const int add = (shift > 0) ? (1 << (shift - 1)) : 0;
+  const int nz_line = line;
+  const int *tx_mat = tx_kernel_dct2_size16[FWD_TXFM][0];
+  const int32x4_t addv = vdupq_n_s32(add);
+  const int32x4_t neg_shift = vdupq_n_s32(-shift);
+  int j = 0;
+  DCT16_LOOP(LOAD_BFLY_16_I16);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,9 +411,19 @@ void fwd_txfm_neon(const int16_t *resi, tran_low_t *coeff, int diff_stride,
   assert(width >= 4 && height >= 4);
 
   // For 64-length dimensions, downsample the residual by 2 along such
-  // dimensions, then apply 32-point kernels.
+  // dimensions, then apply 32-point kernels. Otherwise a full-resolution
+  // DCT16/32 first stage reads the int16 residual directly.
   int w, h;
-  av2_fwd_txfm_downsample_input(resi, diff_stride, tx_size, coeff, &w, &h);
+  const int direct_input =
+      (width <= 32 && height <= 32 && tx_type_col == DCT_DCT &&
+       (height == 16 || height == 32) &&
+       (width < 32 || tx_type_row == DCT_DCT || tx_type_row == IDTX));
+  if (direct_input) {
+    w = width;
+    h = height;
+  } else {
+    av2_fwd_txfm_downsample_input(resi, diff_stride, tx_size, coeff, &w, &h);
+  }
   const uint32_t tx_wide_index =
       AVMMIN(MAX_TX_SIZE_LOG2 - 1, tx_size_wide_log2[tx_size]) - 2;
   const uint32_t tx_high_index =
@@ -377,8 +432,16 @@ void fwd_txfm_neon(const int16_t *resi, tran_low_t *coeff, int diff_stride,
   const int shift_1st = fwd_tx_shift[tx_size][0];
   const int shift_2nd = fwd_tx_shift[tx_size][1];
 
-  fwd_transform_1d_neon(coeff, buf, shift_1st, w, 0, 0, tx_type_col,
-                        tx_high_index);
+  if (direct_input) {
+    if (height == 32) {
+      fwd_txfm_dct2_size32_neon_i16(resi, buf, shift_1st, width, diff_stride);
+    } else {
+      fwd_txfm_dct2_size16_neon_i16(resi, buf, shift_1st, width, diff_stride);
+    }
+  } else {
+    fwd_transform_1d_neon(coeff, buf, shift_1st, w, 0, 0, tx_type_col,
+                          tx_high_index);
+  }
   fwd_transform_1d_neon(buf, coeff, shift_2nd, h, 0, 0, tx_type_row,
                         tx_wide_index);
 

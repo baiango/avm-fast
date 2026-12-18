@@ -220,84 +220,6 @@ static AVM_INLINE void copy_mi_pointer_row(MB_MODE_INFO **dst,
   }
 }
 
-typedef struct {
-  const CommonModeInfoParams *mi_params;
-  MB_MODE_INFO **base;
-  MB_MODE_INFO *value;
-  int stride;
-  int width;
-  int height;
-  int mi_row;
-  int mi_col;
-  int valid;
-} PendingMiFill;
-
-static _Thread_local PendingMiFill g_pending_mi_fill;
-
-static void materialize_pending_mi_fill(void) {
-  PendingMiFill *const pending = &g_pending_mi_fill;
-  if (!pending->valid) return;
-  MB_MODE_INFO **const base = pending->base;
-  const int width = pending->width;
-  const int height = pending->height;
-  const int stride = pending->stride;
-  MB_MODE_INFO *const value = pending->value;
-  if (width >= 4 && height > 1) {
-    for (int x = 0; x < width; ++x) base[x] = value;
-    for (int y = 1; y < height; ++y)
-      copy_mi_pointer_row(base + y * stride, base, width);
-  } else {
-    for (int y = 0; y < height; ++y) {
-      MB_MODE_INFO **const row = base + y * stride;
-      for (int x = 0; x < width; ++x) row[x] = value;
-    }
-  }
-  pending->valid = 0;
-}
-
-void av2_flush_pending_mi_fill(void) { materialize_pending_mi_fill(); }
-
-void av2_drop_covered_pending_mi_fill(const CommonModeInfoParams *mi_params,
-                                      int mi_row, int mi_col, int mi_width,
-                                      int mi_height) {
-  PendingMiFill *const pending = &g_pending_mi_fill;
-  if (!pending->valid) return;
-  if (pending->mi_params == mi_params && pending->mi_row >= mi_row &&
-      pending->mi_col >= mi_col &&
-      pending->mi_row + pending->height <= mi_row + mi_height &&
-      pending->mi_col + pending->width <= mi_col + mi_width) {
-    pending->valid = 0;
-    return;
-  }
-  materialize_pending_mi_fill();
-}
-
-static void record_pending_mi_fill(const CommonModeInfoParams *mi_params,
-                                   MB_MODE_INFO **base, int stride, int width,
-                                   int height, int mi_row, int mi_col,
-                                   MB_MODE_INFO *value) {
-  PendingMiFill *const pending = &g_pending_mi_fill;
-  if (pending->valid) {
-    if (pending->mi_params == mi_params && pending->mi_row >= mi_row &&
-        pending->mi_col >= mi_col &&
-        pending->mi_row + pending->height <= mi_row + height &&
-        pending->mi_col + pending->width <= mi_col + width) {
-      pending->valid = 0;
-    } else {
-      materialize_pending_mi_fill();
-    }
-  }
-  pending->mi_params = mi_params;
-  pending->base = base;
-  pending->value = value;
-  pending->stride = stride;
-  pending->width = width;
-  pending->height = height;
-  pending->mi_row = mi_row;
-  pending->mi_col = mi_col;
-  pending->valid = 1;
-}
-
 void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
                       const PICK_MODE_CONTEXT *const ctx, int mi_row,
                       int mi_col, BLOCK_SIZE bsize, RUN_TYPE dry_run) {
@@ -467,57 +389,49 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
   const int write_height =
       bottom_limit <= 0 ? 0 : AVMMIN(mi_height, bottom_limit);
   if (write_width > 0 && write_height > 0) {
-    if (xd->tree_type == SHARED_PART && dry_run) {
-      // Defer the uniform pointer fill; it can be coalesced with a covering
-      // dry-run write and must only be committed before a read or reset.
-      record_pending_mi_fill(mi_params, xd->mi, mis, write_width, write_height,
-                             mi_row, mi_col, mi_addr);
-    } else {
-      materialize_pending_mi_fill();
-      if (xd->tree_type == SHARED_PART) {
-        // Every cell in the block points at the same mode-info record.
-        MB_MODE_INFO **const row0 = xd->mi;
-        if (write_width >= 4 && write_height > 1) {
-          for (x_idx = 0; x_idx < write_width; x_idx++) row0[x_idx] = mi_addr;
-          for (y = 1; y < write_height; y++)
-            copy_mi_pointer_row(row0 + y * mis, row0, write_width);
-        } else {
-          for (y = 0; y < write_height; y++) {
-            MB_MODE_INFO **const row_mi = row0 + y * mis;
-            for (x_idx = 0; x_idx < write_width; x_idx++)
-              row_mi[x_idx] = mi_addr;
-          }
-        }
+    if (xd->tree_type == SHARED_PART) {
+      // Every cell in the block points at the same mode-info record.
+      MB_MODE_INFO **const row0 = xd->mi;
+      if (write_width >= 4 && write_height > 1) {
+        for (x_idx = 0; x_idx < write_width; x_idx++) row0[x_idx] = mi_addr;
+        for (y = 1; y < write_height; y++)
+          copy_mi_pointer_row(row0 + y * mis, row0, write_width);
       } else {
-        // The mode-info allocation may be coarser than 4x4 MI. Emit each
-        // committed metadata write once per distinct allocation cell while
-        // filling every covered grid pointer, including partial edge cells.
-        const int alloc_mi = mi_size_wide[mi_params->mi_alloc_bsize];
-        const int alloc_mask = alloc_mi - 1;
-        for (y = 0; y < write_height;) {
-          const int rows_left = alloc_mi - ((mi_row + y) & alloc_mask);
-          const int y_end = AVMMIN(write_height, y + rows_left);
-          for (x_idx = 0; x_idx < write_width;) {
-            const int cols_left = alloc_mi - ((mi_col + x_idx) & alloc_mask);
-            const int x_end = AVMMIN(write_width, x_idx + cols_left);
-            const int mi_idx =
-                get_alloc_mi_idx(mi_params, mi_row + y, mi_col + x_idx);
-            MB_MODE_INFO *const dst_mi = &mi_params->mi_alloc[mi_idx];
-            for (int yy = y; yy < y_end; ++yy) {
-              MB_MODE_INFO **const row_mi = xd->mi + yy * mis;
-              for (int xx = x_idx; xx < x_end; ++xx) row_mi[xx] = dst_mi;
-            }
-            if (dst_mi != mi_addr) {
-              if (xd->tree_type == LUMA_PART) {
-                *dst_mi = *mi_addr;
-              } else {
-                copy_mi_for_chroma_part(dst_mi, mi_addr);
-              }
-            }
-            x_idx = x_end;
-          }
-          y = y_end;
+        for (y = 0; y < write_height; y++) {
+          MB_MODE_INFO **const row_mi = row0 + y * mis;
+          for (x_idx = 0; x_idx < write_width; x_idx++)
+            row_mi[x_idx] = mi_addr;
         }
+      }
+    } else {
+      // The mode-info allocation may be coarser than 4x4 MI. Emit each
+      // committed metadata write once per distinct allocation cell while
+      // filling every covered grid pointer, including partial edge cells.
+      const int alloc_mi = mi_size_wide[mi_params->mi_alloc_bsize];
+      const int alloc_mask = alloc_mi - 1;
+      for (y = 0; y < write_height;) {
+        const int rows_left = alloc_mi - ((mi_row + y) & alloc_mask);
+        const int y_end = AVMMIN(write_height, y + rows_left);
+        for (x_idx = 0; x_idx < write_width;) {
+          const int cols_left = alloc_mi - ((mi_col + x_idx) & alloc_mask);
+          const int x_end = AVMMIN(write_width, x_idx + cols_left);
+          const int mi_idx =
+              get_alloc_mi_idx(mi_params, mi_row + y, mi_col + x_idx);
+          MB_MODE_INFO *const dst_mi = &mi_params->mi_alloc[mi_idx];
+          for (int yy = y; yy < y_end; ++yy) {
+            MB_MODE_INFO **const row_mi = xd->mi + yy * mis;
+            for (int xx = x_idx; xx < x_end; ++xx) row_mi[xx] = dst_mi;
+          }
+          if (dst_mi != mi_addr) {
+            if (xd->tree_type == LUMA_PART) {
+              *dst_mi = *mi_addr;
+            } else {
+              copy_mi_for_chroma_part(dst_mi, mi_addr);
+            }
+          }
+          x_idx = x_end;
+        }
+        y = y_end;
       }
     }
   }
@@ -891,7 +805,6 @@ void av2_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
                          const RD_SEARCH_MACROBLOCK_CONTEXT *ctx, int mi_row,
                          int mi_col, BLOCK_SIZE bsize, const int num_planes) {
   (void)cm;
-  materialize_pending_mi_fill();
   MACROBLOCKD *xd = &x->e_mbd;
   int p;
   const int start_plane = (xd->tree_type == CHROMA_PART);
@@ -959,7 +872,6 @@ void av2_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
 void av2_save_context(const MACROBLOCK *x, RD_SEARCH_MACROBLOCK_CONTEXT *ctx,
                       int mi_row, int mi_col, BLOCK_SIZE bsize,
                       const int num_planes) {
-  materialize_pending_mi_fill();
   const MACROBLOCKD *xd = &x->e_mbd;
   int p;
   int mi_width = mi_size_wide[bsize];
@@ -1393,17 +1305,6 @@ void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
          "mi_grid_base is not allocated as a multiple of sb!");
 
   const int mi_rows = mi_size_high[sb_size];
-  if (g_pending_mi_fill.valid) {
-    PendingMiFill *const pending = &g_pending_mi_fill;
-    if (pending->mi_params == mi_params && pending->mi_row >= mi_row &&
-        pending->mi_col >= mi_col &&
-        pending->mi_row + pending->height <= mi_row + mi_rows &&
-        pending->mi_col + pending->width <= mi_col + sb_size_mi) {
-      pending->valid = 0;
-    } else {
-      materialize_pending_mi_fill();
-    }
-  }
   for (int cur_mi_row = 0; cur_mi_row < mi_rows; cur_mi_row++) {
     assert(get_mi_grid_idx(mi_params, 0, mi_col + mi_alloc_size_1d) <
            mi_params->mi_stride);

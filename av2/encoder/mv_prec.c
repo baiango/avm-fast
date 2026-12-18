@@ -306,21 +306,12 @@ static AVM_INLINE void keep_vq_one_mv_stat(
     mv_stats->precision_count[pb_mv_precision]++;
   }
 
-  if (((diff.row | diff.col) & 1) == 0 &&
-      cpi->common.quant_params.base_qindex >= 190) {
-    const int actual_rate =
-        flex_mv_rate + get_vq_mvd_rate(nmvc, diff, pb_mv_precision);
-    mv_stats->total_mv_rate += actual_rate;
-    mv_stats->hp_total_mv_rate += actual_rate;
-    mv_stats->lp_total_mv_rate += actual_rate;
-  } else {
-    mv_stats->total_mv_rate +=
-        flex_mv_rate + get_vq_mvd_rate(nmvc, diff, pb_mv_precision);
-    mv_stats->hp_total_mv_rate +=
-        flex_mv_rate + get_vq_mvd_rate(nmvc, hp_diff, pb_mv_precision);
-    mv_stats->lp_total_mv_rate +=
-        flex_mv_rate + get_vq_mvd_rate(nmvc, lp_diff, pb_mv_precision);
-  }
+  mv_stats->total_mv_rate +=
+      flex_mv_rate + get_vq_mvd_rate(nmvc, diff, pb_mv_precision);
+  mv_stats->hp_total_mv_rate +=
+      flex_mv_rate + get_vq_mvd_rate(nmvc, hp_diff, pb_mv_precision);
+  mv_stats->lp_total_mv_rate +=
+      flex_mv_rate + get_vq_mvd_rate(nmvc, lp_diff, pb_mv_precision);
   mv_stats->mv_joint_count[mv_joint]++;
 
   for (int comp_idx = 0; comp_idx < 2; comp_idx++) {

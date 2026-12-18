@@ -266,17 +266,20 @@ static void tip_blk_average_filter_mv(AV2_COMMON *cm) {
   // The value of weight_div_mult[i] is to implement 1/i without division with
   // the shift of (weight_div_mult[i] >> 16)
   const int weight_div_mult[6] = { 0, 65536, 32768, 21845, 16384, 13107 };
-  const int sb_stride = MAX_SB_TMVP_SIZE;
-  int_mv tpl_mfs[MAX_SB_TMVP_SIZE * MAX_SB_TMVP_SIZE];
   for (int sb_row = 0; sb_row < mvs_rows; sb_row += sb_tmvp_size) {
     const int start_row = sb_row;
     const int end_row = AVMMIN(sb_row + sb_tmvp_size, mvs_rows);
     for (int sb_col = 0; sb_col < mvs_cols; sb_col += sb_tmvp_size) {
       const int start_col = sb_col;
       const int end_col = AVMMIN(sb_col + sb_tmvp_size, mvs_cols);
+      int_mv row_out[2][MAX_SB_TMVP_SIZE];
+      int cur_out = 0;
+      int prev_out = -1;
+      int prev_row = -1;
       for (int row = start_row; row < end_row; row += sample) {
         const int i0 = row - sample;
         const int i1 = row + sample;
+        int_mv *const out = row_out[cur_out];
         for (int col = start_col; col < end_col; col += sample) {
           const int j0 = col - sample;
           const int j1 = col + sample;
@@ -321,28 +324,37 @@ static void tip_blk_average_filter_mv(AV2_COMMON *cm) {
             }
           }
 
-          const int blk_pos_in_sb = (row - sb_row) * sb_stride + (col - sb_col);
+          const int col_offset = col - sb_col;
           if (weights) {
             const int scale_factor = weight_div_mult[weights];
             const int64_t scale_mv_row = (int64_t)sum_mv_row * scale_factor;
             const int64_t scale_mv_col = (int64_t)sum_mv_col * scale_factor;
-            tpl_mfs[blk_pos_in_sb].as_mv.row =
+            out[col_offset].as_mv.row =
                 (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_row,
                                                                 DIV_SHIFT_BITS);
-            tpl_mfs[blk_pos_in_sb].as_mv.col =
+            out[col_offset].as_mv.col =
                 (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_col,
                                                                 DIV_SHIFT_BITS);
           } else {
-            tpl_mfs[blk_pos_in_sb].as_int = INVALID_MV;
+            out[col_offset].as_int = INVALID_MV;
           }
         }
+        if (prev_out >= 0) {
+          const int_mv *const prev = row_out[prev_out];
+          for (int col = start_col; col < end_col; col += sample) {
+            cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
+                prev[col - sb_col].as_int;
+          }
+        }
+        prev_out = cur_out;
+        prev_row = row;
+        cur_out ^= 1;
       }
-
-      for (int row = start_row; row < end_row; row += sample) {
+      if (prev_out >= 0) {
+        const int_mv *const prev = row_out[prev_out];
         for (int col = start_col; col < end_col; col += sample) {
-          const int blk_pos_in_sb = (row - sb_row) * sb_stride + (col - sb_col);
-          cm->tpl_mvs_rows[row][col].mfmv0.as_int =
-              tpl_mfs[blk_pos_in_sb].as_int;
+          cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
+              prev[col - sb_col].as_int;
         }
       }
     }

@@ -7293,28 +7293,11 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
                                    bsize)) {
           num_modes_to_search = 1;
         }
-        const int min_morph_cost =
-            num_modes_to_search > 1
-                ? AVMMIN(morph_pred_price[0], morph_pred_price[1])
-                : (allow_morph_pred ? morph_pred_price[0] : 0);
-        if (RDCOST(x->rdmult, rate_mode + rate_mv + min_morph_cost, 0) >=
-            best_rd) {
-          continue;
-        }
         for (int morph_idx = 0; morph_idx < num_modes_to_search; ++morph_idx) {
           if (morph_idx && !allow_morph_pred) continue;
           mbmi->morph_pred = morph_idx;
           const int morph_pred_cost =
               !allow_morph_pred ? 0 : morph_pred_price[morph_idx];
-          const int mode_rate = rate_mode + rate_mv + morph_pred_cost;
-          if (RDCOST(x->rdmult, mode_rate, 0) >= best_rd) {
-            if (morph_idx == 0 && num_modes_to_search > 1) {
-              // The morph trial still needs the baseline predictor.
-              av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
-                                            0, av2_num_planes(cm) - 1);
-            }
-            continue;
-          }
           if (morph_idx == 0) {
             // Build intra bc predictor for yuv planes as baseline.
             av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
@@ -7326,8 +7309,9 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
             if (!valid) break;
           }
           RD_STATS rd_stats_yuv, rd_stats_y, rd_stats_uv;
-          if (!av2_txfm_search(cpi, x, bsize, &rd_stats_yuv, &rd_stats_y,
-                               &rd_stats_uv, mode_rate, 1, INT64_MAX))
+          if (!av2_txfm_search(
+                  cpi, x, bsize, &rd_stats_yuv, &rd_stats_y, &rd_stats_uv,
+                  rate_mode + rate_mv + morph_pred_cost, 1, INT64_MAX))
             continue;
           rd_stats_yuv.rdcost =
               RDCOST(x->rdmult, rd_stats_yuv.rate, rd_stats_yuv.dist);

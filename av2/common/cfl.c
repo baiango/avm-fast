@@ -659,19 +659,6 @@ void cfl_calc_luma_dc(MACROBLOCKD *const xd, int row, int col,
   }
 }
 
-typedef struct cfl_chroma_summary {
-  int valid;
-  int plane;
-  int row_start;
-  int col_start;
-  int width;
-  int height;
-  int mean;
-  int spread;
-} CFL_CHROMA_SUMMARY;
-
-static _Thread_local CFL_CHROMA_SUMMARY cfl_chroma_summary[2];
-
 void cfl_implicit_fetch_neighbor_chroma(const AV2_COMMON *cm,
                                         MACROBLOCKD *const xd, int plane,
                                         int row, int col, TX_SIZE tx_size) {
@@ -707,34 +694,8 @@ void cfl_implicit_fetch_neighbor_chroma(const AV2_COMMON *cm,
   uint16_t *output_q3 = cfl->recon_yuv_buf_above[plane];
   if (have_top) {
     uint16_t *input = dst - input_stride;
-    int reused = 0;
-    int sum = 0, mn = 65535, mx = 0;
-    if (cfl_trial.active && col_start < pic_width_c &&
-        col_start + width <= pic_width_c) {
-      CFL_CHROMA_SUMMARY *const cs = &cfl_chroma_summary[plane - 1];
-      if (cs->valid && cs->plane == plane && cs->width == width &&
-          cs->height == height && cs->row_start == row_start &&
-          cs->col_start + width == col_start) {
-        const int a = input[0];
-        const int b = input[width - 1];
-        const int tol = cs->spread + (8 << (xd->bd - 8));
-        if (abs(a - cs->mean) <= tol && abs(b - cs->mean) <= tol) {
-          for (int i = 0; i < width; ++i)
-            output_q3[i] = (uint16_t)cs->mean;
-          reused = 1;
-        }
-      }
-    }
-    if (!reused) {
-      for (int i = 0; i < width; ++i) {
-        const uint16_t v = input[i];
-        output_q3[i] = v;
-        if (cfl_trial.active) {
-          sum += v;
-          if (v < mn) mn = v;
-          if (v > mx) mx = v;
-        }
-      }
+    for (int i = 0; i < width; ++i) {
+      output_q3[i] = input[i];
     }
     if (col_start >= pic_width_c) {
       const uint16_t mid = (1 << xd->bd) >> 1;
@@ -748,30 +709,6 @@ void cfl_implicit_fetch_neighbor_chroma(const AV2_COMMON *cm,
         output_q3[i] = output_q3[i - 1];
       }
     }
-    if (cfl_trial.active) {
-      if (col_start < pic_width_c && col_start + width <= pic_width_c) {
-        CFL_CHROMA_SUMMARY *const cs = &cfl_chroma_summary[plane - 1];
-        if (reused) {
-          cs->col_start = col_start;
-        } else if (width > 0) {
-          const int mean = sum / width;
-          cs->valid = 1;
-          cs->plane = plane;
-          cs->row_start = row_start;
-          cs->col_start = col_start;
-          cs->width = width;
-          cs->height = height;
-          cs->mean = mean;
-          cs->spread = AVMMAX(mean - mn, mx - mean) > 0
-                           ? AVMMAX(mean - mn, mx - mean)
-                           : 0;
-        }
-      } else {
-        cfl_chroma_summary[plane - 1].valid = 0;
-      }
-    }
-  } else if (cfl_trial.active) {
-    cfl_chroma_summary[plane - 1].valid = 0;
   }
 
   // left boundary

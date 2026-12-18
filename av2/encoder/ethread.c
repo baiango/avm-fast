@@ -447,6 +447,28 @@ static void set_encoding_done(AV2_COMP *cpi) {
   }
 }
 
+// Invalidate every row bank slot through its occupancy state. Entries are only
+// read through their counts and cursors, and all fields that can be observed
+// after insertion are written on insertion; the optional compound MV is also
+// cleared because single-reference insertions do not write it.
+static AVM_INLINE void reset_row_mv_banks(REF_MV_BANK *ref_mv_bank,
+                                          WARP_PARAM_BANK *warp_param_bank) {
+  for (int i = 0; i < REF_MV_BANK_LIST_NUM; ++i) {
+    ref_mv_bank->rmb_count[i] = 0;
+    ref_mv_bank->rmb_start_idx[i] = 0;
+    for (int j = 0; j < REF_MV_BANK_SIZE; ++j)
+      ref_mv_bank->rmb_buffer[i][j].comp_mv.as_int = 0;
+  }
+  ref_mv_bank->rmb_sb_hits = 0;
+  ref_mv_bank->remain_hits = 0;
+  ref_mv_bank->rmb_unit_hits = 0;
+  for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
+    warp_param_bank->wpb_count[i] = 0;
+    warp_param_bank->wpb_start_idx[i] = 0;
+  }
+  warp_param_bank->wpb_sb_hits = 0;
+}
+
 static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
                                          TileDataEnc *this_tile,
                                          int current_mi_row) {
@@ -471,9 +493,8 @@ static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
                          &td->mb.e_mbd);
 
   av2_cfl_init(&td->mb.e_mbd.cfl, &cm->seq_params);
-  av2_zero(td->mb.e_mbd.ref_mv_bank);
-
-  av2_zero(td->mb.e_mbd.warp_param_bank);
+  reset_row_mv_banks(&td->mb.e_mbd.ref_mv_bank,
+                     &td->mb.e_mbd.warp_param_bank);
 
   av2_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);
 }
@@ -776,6 +797,10 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
     // running value in a local, so per-row initialization is unnecessary.
     av2_crc32c_calculator_init(
         &thread_data->td->mb.txfm_search_info.mb_rd_record.crc_calculator);
+    // Bank slots that are never written keep these zero values for the life
+    // of the worker; per-row resets only need to clear occupancy state.
+    av2_zero(thread_data->td->mb.e_mbd.ref_mv_bank);
+    av2_zero(thread_data->td->mb.e_mbd.warp_param_bank);
     winterface->sync(worker);
   }
 }
@@ -1205,8 +1230,8 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->mb.e_mbd.opfl_dst_bufs =
           thread_data->td->mb.opfl_dst_bufs;
     }
-    av2_zero(thread_data->td->mb.e_mbd.ref_mv_bank);
-    av2_zero(thread_data->td->mb.e_mbd.warp_param_bank);
+    reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
+                       &thread_data->td->mb.e_mbd.warp_param_bank);
   }
 }
 

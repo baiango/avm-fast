@@ -4612,10 +4612,10 @@ static int skip_repeated_newmv(
       i = av2_ref_mv_idx_type(mbmi, temp_mv_idx);
 
       // Check if the motion search result same as previous results
-      if (cur_mv[0].as_int ==
+      if (args->single_newmv_valid[pb_mv_precision][temp_mv_idx[0]][refs[0]] &&
+          cur_mv[0].as_int ==
               args->single_newmv[pb_mv_precision][temp_mv_idx[0]][refs[0]]
-                  .as_int &&
-          args->single_newmv_valid[pb_mv_precision][temp_mv_idx[0]][refs[0]]) {
+                  .as_int) {
         // If the compared mode has no valid rd, it is unlikely this
         // mode will be the best mode
         if (mode_info[i].rd == INT64_MAX) {
@@ -8259,8 +8259,9 @@ static AVM_INLINE void init_inter_mode_search_state(
 
   search_state->best_intra_rd = INT64_MAX;
 
-  av2_zero(search_state->single_newmv);
-  av2_zero(search_state->single_newmv_rate);
+  // Only the validity flags need to be cleared: readers check the flag before
+  // touching single_newmv or single_newmv_rate, so their stale contents are
+  // immaterial for invalid entries.
   av2_zero(search_state->single_newmv_valid);
 
   search_state->modelled_rd_valid = 0;

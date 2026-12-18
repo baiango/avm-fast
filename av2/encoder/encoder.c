@@ -3112,10 +3112,30 @@ static inline int16x8_t gdf_round_scaled_s16(const int16x8_t mag,
 static inline void gdf_score_err_vec_s16(const int16x8_t e16,
                                          const int16x8_t r16,
                                          const int16x8_t o16,
+                                         const int16x8_t drec,
                                          int32x4_t flg_row_acc[GDF_RDO_SCALE_NUM],
                                          const GdfScoreVecConsts *c) {
   const int16x8_t neg = vcltzq_s16(e16);
   const int16x8_t abse = vabsq_s16(e16);
+  // The scale-4 correction has the largest magnitude. If every lane rounds to
+  // zero there, every scale has zero correction; clipping is then the identity
+  // for reconstructed pixels in [0, pxl_max] and all scales share one residual.
+  int16x8_t rnd3;
+  if (c->fold4) {
+    rnd3 = gdf_round_scaled_s16(abse, c->half4_16, c->shift4_16, neg);
+  } else {
+    const int16x8_t abse2 = vaddq_s16(abse, abse);
+    rnd3 = gdf_round_scaled_s16(vaddq_s16(abse2, abse2), c->half16,
+                                c->neg_shift16, neg);
+  }
+  if (vmaxvq_s16(vabsq_s16(rnd3)) == 0) {
+    const int32x4_t d2 =
+        vaddq_s32(vmull_s16(vget_low_s16(drec), vget_low_s16(drec)),
+                  vmull_high_s16(drec, drec));
+    for (int s = 0; s < GDF_RDO_SCALE_NUM; s++)
+      flg_row_acc[s] = vaddq_s32(flg_row_acc[s], d2);
+    return;
+  }
   const int16x8_t abse2 = vaddq_s16(abse, abse);
   const int16x8_t rnd0 =
       gdf_round_scaled_s16(abse, c->half16, c->neg_shift16, neg);
@@ -3127,13 +3147,6 @@ static inline void gdf_score_err_vec_s16(const int16x8_t e16,
   }
   const int16x8_t rnd2 = gdf_round_scaled_s16(vaddq_s16(abse2, abse),
                                               c->half16, c->neg_shift16, neg);
-  int16x8_t rnd3;
-  if (c->fold4) {
-    rnd3 = gdf_round_scaled_s16(abse, c->half4_16, c->shift4_16, neg);
-  } else {
-    rnd3 = gdf_round_scaled_s16(vaddq_s16(abse2, abse2), c->half16,
-                                c->neg_shift16, neg);
-  }
   const int16x8_t rnd[GDF_RDO_SCALE_NUM] = { rnd0, rnd1, rnd2, rnd3 };
   for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
     const int16x8_t clipped =
@@ -3188,13 +3201,13 @@ static void gdf_score_unit_local(
           vreinterpretq_s16_u16(vld1q_u16(rec_row + j));
       const int16x8_t o16 =
           vreinterpretq_s16_u16(vld1q_u16(org_row + j));
+      const int16x8_t drec = vsubq_s16(r16, o16);
       if (qp_idx == 0) {
-        const int16x8_t drec = vsubq_s16(r16, o16);
         rec_row_acc = vmlal_s16(rec_row_acc, vget_low_s16(drec),
                                 vget_low_s16(drec));
         rec_row_acc = vmlal_high_s16(rec_row_acc, drec, drec);
       }
-      gdf_score_err_vec_s16(e16, r16, o16, flg_row_acc, &c);
+      gdf_score_err_vec_s16(e16, r16, o16, drec, flg_row_acc, &c);
     }
     if (qp_idx == 0) {
       rec_acc = vaddq_s64(rec_acc, vpaddlq_s32(rec_row_acc));

@@ -1210,6 +1210,8 @@ void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
            mi_params->mi_stride);
     const int mi_grid_idx =
         get_mi_grid_idx(mi_params, mi_row + cur_mi_row, mi_col);
+    const int alloc_mi_idx =
+        get_alloc_mi_idx(mi_params, mi_row + cur_mi_row, mi_col);
     memset(&mi_params->mi_grid_base[mi_grid_idx], 0,
            sb_size_mi * sizeof(*mi_params->mi_grid_base));
     memset(&mi_params->tx_type_map[mi_grid_idx], 0,
@@ -1218,17 +1220,12 @@ void av2_reset_mbmi(const CommonModeInfoParams *const mi_params,
            sb_size_mi * sizeof(*mi_params->submi_grid_base));
     memset(&mi_params->cctx_type_map[mi_grid_idx], 0,
            sb_size_mi * sizeof(*mi_params->cctx_type_map));
-  }
-  // Clear the allocation grid separately, striding by its own pitch.
-  const int alloc_base_idx = get_alloc_mi_idx(mi_params, mi_row, mi_col);
-  for (int cur_alloc_row = 0; cur_alloc_row < sb_size_alloc_mi;
-       cur_alloc_row++) {
-    const int alloc_mi_idx =
-        alloc_base_idx + cur_alloc_row * mi_params->mi_alloc_stride;
-    memset(&mi_params->mi_alloc[alloc_mi_idx], 0,
-           sb_size_alloc_mi * sizeof(*mi_params->mi_alloc));
-    memset(&mi_params->mi_alloc_sub[alloc_mi_idx], 0,
-           sb_size_alloc_mi * sizeof(*mi_params->mi_alloc_sub));
+    if (cur_mi_row % mi_alloc_size_1d == 0) {
+      memset(&mi_params->mi_alloc[alloc_mi_idx], 0,
+             sb_size_alloc_mi * sizeof(*mi_params->mi_alloc));
+      memset(&mi_params->mi_alloc_sub[alloc_mi_idx], 0,
+             sb_size_alloc_mi * sizeof(*mi_params->mi_alloc_sub));
+    }
   }
 }
 

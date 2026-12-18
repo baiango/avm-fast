@@ -46,8 +46,20 @@ static AVM_INLINE void av2_lfmt_gdf_scratch_release(AV2_COMP *cpi) {
 static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {
   if (cpi == NULL || cpi->lfmt_pool_workers == NULL) return;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  for (int i = 0; i < cpi->lfmt_pool_nthreads - 1; ++i) {
-    winterface->end(&cpi->lfmt_pool_workers[i]);
+  const int naux = cpi->lfmt_pool_nthreads > 1
+                       ? cpi->lfmt_pool_nthreads - 1
+                       : 0;
+  if (winterface->request_end != NULL && winterface->join != NULL) {
+    for (int i = 0; i < naux; ++i) {
+      winterface->request_end(&cpi->lfmt_pool_workers[i]);
+    }
+    for (int i = 0; i < naux; ++i) {
+      winterface->join(&cpi->lfmt_pool_workers[i]);
+    }
+  } else {
+    for (int i = 0; i < naux; ++i) {
+      winterface->end(&cpi->lfmt_pool_workers[i]);
+    }
   }
   avm_free(cpi->lfmt_pool_workers);
   cpi->lfmt_pool_workers = NULL;

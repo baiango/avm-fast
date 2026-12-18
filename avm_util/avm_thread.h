@@ -364,6 +364,11 @@ typedef struct {
   // Kill the thread and terminate the object. To use the object again, one
   // must call reset() again.
   void (*end)(AVxWorker *const worker);
+  // Optional two-phase shutdown. request_end() wakes an idle worker and marks
+  // it to exit without waiting; join() waits for the thread and releases its
+  // private state. Callers fall back to end() when either entry is NULL.
+  void (*request_end)(AVxWorker *const worker);
+  void (*join)(AVxWorker *const worker);
 } AVxWorkerInterface;
 
 // Install a new set of threading functions, overriding the defaults. This

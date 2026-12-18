@@ -192,10 +192,19 @@ static void launch(AVxWorker *const worker) {
 #endif
 }
 
-static void end(AVxWorker *const worker) {
+static void request_end(AVxWorker *const worker) {
 #if CONFIG_MULTITHREAD
   if (worker->impl_ != NULL) {
     change_state(worker, NOT_OK);
+  }
+#else
+  worker->status_ = NOT_OK;
+#endif
+}
+
+static void join(AVxWorker *const worker) {
+#if CONFIG_MULTITHREAD
+  if (worker->impl_ != NULL) {
     pthread_join(worker->impl_->thread_, NULL);
     pthread_mutex_destroy(&worker->impl_->mutex_);
     pthread_cond_destroy(&worker->impl_->condition_);
@@ -203,16 +212,28 @@ static void end(AVxWorker *const worker) {
     worker->impl_ = NULL;
   }
 #else
-  worker->status_ = NOT_OK;
   assert(worker->impl_ == NULL);
+#endif
+  assert(worker->status_ == NOT_OK);
+}
+
+static void end(AVxWorker *const worker) {
+#if CONFIG_MULTITHREAD
+  if (worker->impl_ != NULL) {
+    change_state(worker, NOT_OK);
+    join(worker);
+  }
+#else
+  request_end(worker);
 #endif
   assert(worker->status_ == NOT_OK);
 }
 
 //------------------------------------------------------------------------------
 
-static AVxWorkerInterface g_worker_interface = { init,   reset,   worker_sync,
-                                                 launch, execute, end };
+static AVxWorkerInterface g_worker_interface = {
+  init, reset, worker_sync, launch, execute, end, request_end, join
+};
 
 int avm_set_worker_interface(const AVxWorkerInterface *const winterface) {
   if (winterface == NULL || winterface->init == NULL ||

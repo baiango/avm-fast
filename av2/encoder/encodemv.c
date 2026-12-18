@@ -551,11 +551,10 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
   int (*short_col_cost)[MV_SHORT_COL_COST_MAX + 1] =
       is_ibc ? dv_costs->short_col_mv_cost[precision]
              : mv_costs->short_col_mv_cost[precision];
-  for (int max_pair = 0; max_pair <= MV_SHORT_COL_COST_MAX; ++max_pair) {
-    for (int coded_col = 0; coded_col <= MV_SHORT_COL_COST_MAX;
-         ++coded_col) {
-      short_col_cost[max_pair][coded_col] = 0;
-    }
+  // Row 0 is the only non-triangle row; the legal triangle below overwrites
+  // every entry it can return.
+  for (int coded_col = 0; coded_col <= MV_SHORT_COL_COST_MAX; ++coded_col) {
+    short_col_cost[0][coded_col] = 0;
   }
   for (int max_pair = 1; max_pair <= MV_SHORT_COL_COST_MAX; ++max_pair) {
     const int max_idx_bits = AVMMIN(max_pair, max_trunc_unary_value);

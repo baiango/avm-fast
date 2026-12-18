@@ -1610,6 +1610,37 @@ static AVM_FORCE_INLINE void tcq_rate_dist_lf_luma(
 #endif
 }
 
+static AVM_FORCE_INLINE void tcq_diag_q1_step(
+    const tcq_param_t *p, tcq_ctx_t *tcq_ctx, tcq_node_t *trellis, int sp,
+    int bp, int cur_col, int lf, int diag_ctx, int eob_rate, int coeff_sign,
+    int try_eob, int64_t rdmult, tran_low_t abs_tc, tran_low_t orig_q,
+    int use_cache, const tcq_q1_dq_t *q1_dq, int dqv) {
+  tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
+  tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
+  prequant_t pqData;
+  pqData.orig_qIdx = orig_q;
+  tcq_coeff_ctx_t coeff_ctx;
+  tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
+  coeff_ctx.coef_eob = get_lower_levels_ctx_eob(p->bwl, p->txb_height, sp);
+  tcq_rate_t rd;
+  if (use_cache) {
+    tcq_pre_quant_q1_cached(abs_tc, &pqData, q1_dq);
+  } else {
+    av2_pre_quant_q1_c(p->tcoeff[bp], &pqData, p->quant, dqv, p->log_scale,
+                       sp);
+  }
+  if (lf) {
+    tcq_rate_dist_lf_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx, eob_rate,
+                             coeff_sign, &rd);
+  } else {
+    tcq_rate_dist_def_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx, eob_rate,
+                              &rd);
+  }
+  tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                       decision);
+  tcq_update_states(decision, cur_col, tcq_ctx);
+}
+
 // Immutable scan-to-diagonal descriptors.  Each 2D transform diagonal is a
 // contiguous run of scan positions; storing the geometry and contexts once per
 // (tx_size) removes the per-diagonal scan lookup, shifts and context math.
@@ -1802,47 +1833,78 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
         }
       }
-      for (int k = 0; k < n; k++) {
-        const int sp = scan_pos - k;
-        const int bp = blk_pos + k * blk_pos_inc;
-        const int cur_col = col - k;
-        tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
-        tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
-
-        prequant_t pqData;
-        pqData.orig_qIdx = orig_q[k];
-
-        // Get coeff contexts
-        tcq_coeff_ctx_t coeff_ctx;
-        tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
-        coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, sp);
-        int eob_rate = block_eob_rate[sp];
-        tcq_rate_t rd;
-
-        if (orig_q[k] < 2) {
-          if (plain_dequant) {
-            // The default region never contains DC (sp == 0).
-            tcq_pre_quant_q1_cached(abs_tc[k], &pqData, &q1_ac);
-          } else {
-            av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
-                               log_scale, sp);
+      int all_q1;
+#if HAVE_NEON
+      if (n == 4) {
+        const int32x4_t vq = vld1q_s32((const int32_t *)orig_q);
+        all_q1 = vmaxvq_s32(vq) < 2;
+      } else
+#endif
+      {
+        all_q1 = 1;
+        for (int k = 0; k < n; k++) all_q1 &= orig_q[k] < 2;
+      }
+      if (all_q1) {
+        if (plain_dequant) {
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            const int bp = blk_pos + k * blk_pos_inc;
+            tcq_diag_q1_step(p, tcq_ctx, trellis, sp, bp, col - k, 0,
+                             diag_ctx, block_eob_rate[sp], 0, try_eob, rdmult,
+                             abs_tc[k], orig_q[k], 1, &q1_ac, 0);
           }
-          tcq_rate_dist_def_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx,
-                                    eob_rate, &rd);
-          tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,
-                               rdmult, decision);
         } else {
-          av2_pre_quant_c(tcoeff[bp], &pqData, quant,
-                          plain_dequant ? dequant[1] : dqv_v[k], log_scale,
-                          sp);
-          tcq_rate_dist_def_luma(p, &pqData, &coeff_ctx, bp, diag_ctx,
-                                 eob_rate, &rd);
-
-          tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
-                            decision);
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            const int bp = blk_pos + k * blk_pos_inc;
+            tcq_diag_q1_step(p, tcq_ctx, trellis, sp, bp, col - k, 0,
+                             diag_ctx, block_eob_rate[sp], 0, try_eob, rdmult,
+                             abs_tc[k], orig_q[k], 0, NULL, dqv_v[k]);
+          }
         }
+      } else {
+        for (int k = 0; k < n; k++) {
+          const int sp = scan_pos - k;
+          const int bp = blk_pos + k * blk_pos_inc;
+          const int cur_col = col - k;
+          tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
+          tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
 
-        tcq_update_states(decision, cur_col, tcq_ctx);
+          prequant_t pqData;
+          pqData.orig_qIdx = orig_q[k];
+
+          // Get coeff contexts
+          tcq_coeff_ctx_t coeff_ctx;
+          tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
+          coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, sp);
+          int eob_rate = block_eob_rate[sp];
+          tcq_rate_t rd;
+
+          if (orig_q[k] < 2) {
+            if (plain_dequant) {
+              // The default region never contains DC (sp == 0).
+              tcq_pre_quant_q1_cached(abs_tc[k], &pqData, &q1_ac);
+            } else {
+              av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
+                                 log_scale, sp);
+            }
+            tcq_rate_dist_def_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx,
+                                      eob_rate, &rd);
+            tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,
+                                 rdmult, decision);
+          } else {
+            av2_pre_quant_c(tcoeff[bp], &pqData, quant,
+                            plain_dequant ? dequant[1] : dqv_v[k], log_scale,
+                            sp);
+            tcq_rate_dist_def_luma(p, &pqData, &coeff_ctx, bp, diag_ctx,
+                                   eob_rate, &rd);
+
+            tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                              decision);
+          }
+
+          tcq_update_states(decision, cur_col, tcq_ctx);
+        }
       }
       scan_pos -= n;
       blk_pos += n * blk_pos_inc;
@@ -1892,48 +1954,81 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
         }
       }
-      for (int k = 0; k < n; k++) {
-        const int sp = scan_pos - k;
-        const int bp = blk_pos + k * blk_pos_inc;
-        const int cur_col = col - k;
-        tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
-        tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
-
-        prequant_t pqData;
-        pqData.orig_qIdx = orig_q[k];
-
-        // Get coeff contexts
-        tcq_coeff_ctx_t coeff_ctx;
-        tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
-        coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, sp);
-        int eob_rate = block_eob_rate[sp];
-        tcq_rate_t rd;
-
-        if (orig_q[k] < 2) {
-          if (plain_dequant) {
-            tcq_pre_quant_q1_cached(abs_tc[k], &pqData,
-                                    sp == 0 ? &q1_dc : &q1_ac);
-          } else {
-            av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
-                               log_scale, sp);
+      int all_q1;
+#if HAVE_NEON
+      if (n == 4) {
+        const int32x4_t vq = vld1q_s32((const int32_t *)orig_q);
+        all_q1 = vmaxvq_s32(vq) < 2;
+      } else
+#endif
+      {
+        all_q1 = 1;
+        for (int k = 0; k < n; k++) all_q1 &= orig_q[k] < 2;
+      }
+      if (all_q1) {
+        if (plain_dequant) {
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            const int bp = blk_pos + k * blk_pos_inc;
+            tcq_diag_q1_step(p, tcq_ctx, trellis, sp, bp, col - k, 1,
+                             diag_ctx, block_eob_rate[sp], dc_coeff_sign,
+                             try_eob, rdmult, abs_tc[k], orig_q[k], 1,
+                             sp == 0 ? &q1_dc : &q1_ac, 0);
           }
-          tcq_rate_dist_lf_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx,
-                                   eob_rate, dc_coeff_sign, &rd);
-          tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,
-                               rdmult, decision);
         } else {
-          // Calculate rate and distortion.
-          av2_pre_quant_c(tcoeff[bp], &pqData, quant,
-                          plain_dequant ? (sp == 0 ? dequant[0] : dequant[1])
-                                        : dqv_v[k],
-                          log_scale, sp);
-          tcq_rate_dist_lf_luma(p, &pqData, &coeff_ctx, bp, diag_ctx, eob_rate,
-                                dc_coeff_sign, &rd);
-          tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
-                            decision);
+          for (int k = 0; k < n; k++) {
+            const int sp = scan_pos - k;
+            const int bp = blk_pos + k * blk_pos_inc;
+            tcq_diag_q1_step(p, tcq_ctx, trellis, sp, bp, col - k, 1,
+                             diag_ctx, block_eob_rate[sp], dc_coeff_sign,
+                             try_eob, rdmult, abs_tc[k], orig_q[k], 0, NULL,
+                             dqv_v[k]);
+          }
         }
+      } else {
+        for (int k = 0; k < n; k++) {
+          const int sp = scan_pos - k;
+          const int bp = blk_pos + k * blk_pos_inc;
+          const int cur_col = col - k;
+          tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
+          tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
 
-        tcq_update_states(decision, cur_col, tcq_ctx);
+          prequant_t pqData;
+          pqData.orig_qIdx = orig_q[k];
+
+          // Get coeff contexts
+          tcq_coeff_ctx_t coeff_ctx;
+          tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
+          coeff_ctx.coef_eob = get_lower_levels_ctx_eob(bwl, height, sp);
+          int eob_rate = block_eob_rate[sp];
+          tcq_rate_t rd;
+
+          if (orig_q[k] < 2) {
+            if (plain_dequant) {
+              tcq_pre_quant_q1_cached(abs_tc[k], &pqData,
+                                      sp == 0 ? &q1_dc : &q1_ac);
+            } else {
+              av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
+                                 log_scale, sp);
+            }
+            tcq_rate_dist_lf_luma_q1(p, &pqData, &coeff_ctx, bp, diag_ctx,
+                                     eob_rate, dc_coeff_sign, &rd);
+            tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,
+                                 rdmult, decision);
+          } else {
+            // Calculate rate and distortion.
+            av2_pre_quant_c(tcoeff[bp], &pqData, quant,
+                            plain_dequant ? (sp == 0 ? dequant[0] : dequant[1])
+                                          : dqv_v[k],
+                            log_scale, sp);
+            tcq_rate_dist_lf_luma(p, &pqData, &coeff_ctx, bp, diag_ctx,
+                                  eob_rate, dc_coeff_sign, &rd);
+            tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,
+                              decision);
+          }
+
+          tcq_update_states(decision, cur_col, tcq_ctx);
+        }
       }
       scan_pos -= n;
       blk_pos += n * blk_pos_inc;

@@ -3251,85 +3251,20 @@ static INLINE void check_traj_intersect(AV2_COMMON *cm,
 
 // Calculate the projected motion field from the TMVP mvs that points from
 // start_frame to one side.
-#ifdef __GNUC__
-// This prevents inlining this function into av2_setup_motion_field(), which
-// avoids an instruction count increase on GCC. Impact on Clang is neutral.
-__attribute__((noinline))
-#endif
-static int
-motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
-                             MV_REFERENCE_FRAME target_frame, int side_idx) {
-  int ref_offset[INTER_REFS_PER_FRAME] = { 0 };
+typedef struct projection_ref_param {
+  int offset;
+  int abs_offset;
+  int scale;
+  int end_scale;
+  int target;
+} PROJECTION_REF_PARAM;
 
-  const RefCntBuffer *const start_frame_buf =
-      get_ref_frame_buf(cm, start_frame);
-  const int start_frame_order_hint = start_frame_buf->display_order_hint;
-  const int cur_order_hint = cm->cur_frame->display_order_hint;
-  int start_to_current_frame_offset = get_relative_dist(
-      &cm->seq_params.order_hint_info, start_frame_order_hint, cur_order_hint);
-
-  int temporal_scale_factor[REF_FRAMES] = { 0 };
-  int ref_temporal_scale_factor[REF_FRAMES] = { 0 };
-  int ref_abs_offset[REF_FRAMES] = { 0 };
-
-  assert(start_frame_buf->width == cm->width &&
-         start_frame_buf->height == cm->height);
-
-  const int *const ref_order_hints =
-      &start_frame_buf->ref_display_order_hint[0];
-  for (MV_REFERENCE_FRAME rf = 0; rf < INTER_REFS_PER_FRAME; ++rf) {
-    if (start_frame_buf->refs_restricted_status[rf] == 1) continue;
-    if (ref_order_hints[rf] != -1) {
-      ref_offset[rf] =
-          get_relative_dist(&cm->seq_params.order_hint_info,
-                            start_frame_order_hint, ref_order_hints[rf]);
-      ref_abs_offset[rf] = abs(ref_offset[rf]);
-      temporal_scale_factor[rf] = tip_derive_scale_factor(
-          start_to_current_frame_offset, ref_offset[rf]);
-      int ref_to_current_frame_offset =
-          -ref_offset[rf] + start_to_current_frame_offset;
-      ref_temporal_scale_factor[rf] =
-          tip_derive_scale_factor(ref_to_current_frame_offset, -ref_offset[rf]);
-    }
-  }
-
-  int start_ref_map[INTER_REFS_PER_FRAME];
-  for (int k = 0; k < INTER_REFS_PER_FRAME; k++) {
-    start_ref_map[k] = NONE_FRAME;
-
-    const int ref_k_hint = start_frame_buf->ref_display_order_hint[k];
-    if (ref_k_hint < 0) continue;
-    if (get_relative_dist(&cm->seq_params.order_hint_info,
-                          start_frame_order_hint, ref_k_hint) == 0) {
-      continue;
-    }
-    for (int rf = 0; rf < cm->ref_frames_info.num_total_refs; rf++) {
-      const int rf_hint = get_ref_frame_buf(cm, rf)->display_order_hint;
-      if (rf_hint >= 0 && ref_k_hint >= 0 &&
-          get_relative_dist(&cm->seq_params.order_hint_info, rf_hint,
-                            ref_k_hint) == 0) {
-        start_ref_map[k] = rf;
-        break;
-      }
-    }
-  }
-
-  MV_REF *mv_ref_base = start_frame_buf->mvs;
-  const int mvs_rows =
-      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
-  const int mvs_cols =
-      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
-  const int start_mvs_rows =
-      ROUND_POWER_OF_TWO(start_frame_buf->mi_rows, TMVP_SHIFT_BITS);
-  const int start_mvs_cols =
-      ROUND_POWER_OF_TWO(start_frame_buf->mi_cols, TMVP_SHIFT_BITS);
-  (void)mvs_rows;
-
-  const int dst_rows = cm->mi_params.mi_rows >> TMVP_SHIFT_BITS;
-  const int dst_cols = cm->mi_params.mi_cols >> TMVP_SHIFT_BITS;
-  const int sample_stepl2 = cm->tmvp_sample_stepl2;
-  const int proj_shift = 3 + TMVP_MI_SZ_LOG2;
-
+static AVM_FORCE_INLINE void motion_field_projection_side_scan(
+    AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
+    MV_REFERENCE_FRAME target_frame, int side_idx,
+    const PROJECTION_REF_PARAM *proj, MV_REF *mv_ref_base,
+    int start_mvs_rows, int start_mvs_cols, int mvs_cols, int dst_rows,
+    int dst_cols, int sample_stepl2, int proj_shift, int enable_mv_traj) {
   // Cache the projected destination delta across cells with identical
   // source reference and displacement.
   MV_REFERENCE_FRAME run_ref_frame = NONE_FRAME;
@@ -3344,11 +3279,10 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
   int run_has_proj = 0;
   int run_has_end_mv = 0;
 
-  assert(cm->tmvp_sample_step > 0);
-  for (int blk_row = 0; blk_row < start_mvs_rows;
-       blk_row += cm->tmvp_sample_step) {
-    for (int blk_col = 0; blk_col < start_mvs_cols;
-         blk_col += cm->tmvp_sample_step) {
+  const int sample_step = cm->tmvp_sample_step;
+  assert(sample_step > 0);
+  for (int blk_row = 0; blk_row < start_mvs_rows; blk_row += sample_step) {
+    for (int blk_col = 0; blk_col < start_mvs_cols; blk_col += sample_step) {
       MV_REF *mv_ref = &mv_ref_base[blk_row * start_mvs_cols + blk_col];
       const MV_REFERENCE_FRAME ref_frame = mv_ref->ref_frame[side_idx];
       if (is_inter_ref_frame(ref_frame)) {
@@ -3371,16 +3305,17 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
         int scaled_blk_col = blk_col;
         int scaled_blk_row = blk_row;
 
-        MV_REFERENCE_FRAME end_frame = start_ref_map[ref_frame];
+        const PROJECTION_REF_PARAM *const pr = &proj[ref_frame];
+        MV_REFERENCE_FRAME end_frame = pr->target;
         if (end_frame == start_frame) continue;
 
-        if (cm->seq_params.enable_mv_traj) {
+        if (enable_mv_traj && end_frame != NONE_FRAME) {
           check_traj_intersect(cm, start_frame, end_frame, &ref_mv,
                                scaled_blk_row, scaled_blk_col, mvs_cols);
         }
 
-        int ref_frame_offset = ref_offset[ref_frame];
-        int pos_valid = ref_abs_offset[ref_frame] <= MAX_FRAME_DISTANCE;
+        int ref_frame_offset = pr->offset;
+        int pos_valid = pr->abs_offset <= MAX_FRAME_DISTANCE;
         if ((side_idx == 0 && ref_frame_offset < 0) ||
             (side_idx == 1 && ref_frame_offset > 0)) {
           pos_valid = 0;
@@ -3391,8 +3326,7 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
           int mi_c = scaled_blk_col;
           if (!(ref_mv.row == 0 && ref_mv.col == 0)) {
             if (!run_has_proj) {
-              tip_get_mv_projection(&run_this_mv, run_ref_mv,
-                                    temporal_scale_factor[ref_frame]);
+              tip_get_mv_projection(&run_this_mv, run_ref_mv, pr->scale);
               run_drow = (run_this_mv.row >= 0)
                              ? (run_this_mv.row >> proj_shift)
                              : -((-run_this_mv.row) >> proj_shift);
@@ -3420,8 +3354,8 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
             if (cm->tpl_mvs_rows[mi_r][mi_c].mfmv0.as_int == INVALID_MV ||
                 (target_frame != -1 && end_frame == target_frame &&
                  cm->tpl_mvs_rows[mi_r][mi_c].ref_frame_offset !=
-                     ref_abs_offset[ref_frame])) {
-              if (cm->seq_params.enable_mv_traj) {
+                     pr->abs_offset)) {
+              if (enable_mv_traj) {
                 int blk_id_k = get_blk_id_k(mi_c, cm->tmvp_proc_sizel2);
                 int_mv ***blk_id_map_rows = cm->blk_id_map_rows[blk_id_k];
 
@@ -3438,7 +3372,7 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
                   MV end_frame_mv;
                   if (!run_has_end_mv) {
                     tip_get_mv_projection(&run_end_mv, run_ref_mv,
-                                          ref_temporal_scale_factor[ref_frame]);
+                                          pr->end_scale);
                     run_has_end_mv = 1;
                   }
                   end_frame_mv = run_end_mv;
@@ -3477,7 +3411,7 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
               if (side_idx == 1) {
                 ref_mv.row = -ref_mv.row;
                 ref_mv.col = -ref_mv.col;
-                ref_frame_offset = ref_abs_offset[ref_frame];
+                ref_frame_offset = pr->abs_offset;
               }
               cm->tpl_mvs_rows[mi_r][mi_c].mfmv0.as_mv.row = ref_mv.row;
               cm->tpl_mvs_rows[mi_r][mi_c].mfmv0.as_mv.col = ref_mv.col;
@@ -3487,6 +3421,101 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
         }
       }
     }
+  }
+}
+
+#ifdef __GNUC__
+// This prevents inlining this function into av2_setup_motion_field(), which
+// avoids an instruction count increase on GCC. Impact on Clang is neutral.
+__attribute__((noinline))
+#endif
+static int
+motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
+                             MV_REFERENCE_FRAME target_frame, int side_idx,
+                             const int *active_hints,
+                             const MV_REFERENCE_FRAME *active_frames,
+                             int active_count) {
+  PROJECTION_REF_PARAM proj[INTER_REFS_PER_FRAME];
+  for (int rf = 0; rf < INTER_REFS_PER_FRAME; ++rf) {
+    proj[rf].offset = 0;
+    proj[rf].abs_offset = 0;
+    proj[rf].scale = 0;
+    proj[rf].end_scale = 0;
+    proj[rf].target = NONE_FRAME;
+  }
+
+  const RefCntBuffer *const start_frame_buf =
+      get_ref_frame_buf(cm, start_frame);
+  const int start_frame_order_hint = start_frame_buf->display_order_hint;
+  const int cur_order_hint = cm->cur_frame->display_order_hint;
+  int start_to_current_frame_offset = get_relative_dist(
+      &cm->seq_params.order_hint_info, start_frame_order_hint, cur_order_hint);
+
+  assert(start_frame_buf->width == cm->width &&
+         start_frame_buf->height == cm->height);
+
+  const int *const ref_order_hints =
+      &start_frame_buf->ref_display_order_hint[0];
+  for (MV_REFERENCE_FRAME rf = 0; rf < INTER_REFS_PER_FRAME; ++rf) {
+    if (start_frame_buf->refs_restricted_status[rf] == 1) continue;
+    if (ref_order_hints[rf] != -1) {
+      const int offset =
+          get_relative_dist(&cm->seq_params.order_hint_info,
+                            start_frame_order_hint, ref_order_hints[rf]);
+      proj[rf].offset = offset;
+      proj[rf].abs_offset = abs(offset);
+      proj[rf].scale =
+          tip_derive_scale_factor(start_to_current_frame_offset, offset);
+      int ref_to_current_frame_offset = -offset + start_to_current_frame_offset;
+      proj[rf].end_scale =
+          tip_derive_scale_factor(ref_to_current_frame_offset, -offset);
+    }
+  }
+
+  for (int k = 0; k < INTER_REFS_PER_FRAME; k++) {
+    proj[k].target = NONE_FRAME;
+
+    const int ref_k_hint = start_frame_buf->ref_display_order_hint[k];
+    if (ref_k_hint < 0) continue;
+    if (get_relative_dist(&cm->seq_params.order_hint_info,
+                          start_frame_order_hint, ref_k_hint) == 0) {
+      continue;
+    }
+    for (int i = 0; i < active_count; i++) {
+      if (get_relative_dist(&cm->seq_params.order_hint_info, active_hints[i],
+                            ref_k_hint) == 0) {
+        proj[k].target = active_frames[i];
+        break;
+      }
+    }
+  }
+
+  MV_REF *mv_ref_base = start_frame_buf->mvs;
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int mvs_cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  const int start_mvs_rows =
+      ROUND_POWER_OF_TWO(start_frame_buf->mi_rows, TMVP_SHIFT_BITS);
+  const int start_mvs_cols =
+      ROUND_POWER_OF_TWO(start_frame_buf->mi_cols, TMVP_SHIFT_BITS);
+  (void)mvs_rows;
+
+  const int dst_rows = cm->mi_params.mi_rows >> TMVP_SHIFT_BITS;
+  const int dst_cols = cm->mi_params.mi_cols >> TMVP_SHIFT_BITS;
+  const int sample_stepl2 = cm->tmvp_sample_stepl2;
+  const int proj_shift = 3 + TMVP_MI_SZ_LOG2;
+
+  if (cm->seq_params.enable_mv_traj) {
+    motion_field_projection_side_scan(
+        cm, start_frame, target_frame, side_idx, proj, mv_ref_base,
+        start_mvs_rows, start_mvs_cols, mvs_cols, dst_rows, dst_cols,
+        sample_stepl2, proj_shift, 1);
+  } else {
+    motion_field_projection_side_scan(
+        cm, start_frame, target_frame, side_idx, proj, mv_ref_base,
+        start_mvs_rows, start_mvs_cols, mvs_cols, dst_rows, dst_cols,
+        sample_stepl2, proj_shift, 0);
   }
   return 1;
 }
@@ -4167,10 +4196,24 @@ void av2_setup_motion_field(AV2_COMMON *cm) {
     // Cap the reference frame combination to 1 for reduced_ref_frame_mvs_mode.
     process_count = AVMMIN(1, process_count);
   }
-  for (int pi = 0; pi < process_count; ++pi) {
-    motion_field_projection_side(cm, process_ref[pi].start_frame,
-                                 process_ref[pi].target_frame,
-                                 process_ref[pi].side);
+  if (process_count > 0) {
+    int active_hints[INTER_REFS_PER_FRAME];
+    MV_REFERENCE_FRAME active_frames[INTER_REFS_PER_FRAME];
+    int active_count = 0;
+    for (int rf = 0; rf < cm->ref_frames_info.num_total_refs; rf++) {
+      const int rf_hint = get_ref_frame_buf(cm, rf)->display_order_hint;
+      if (rf_hint >= 0) {
+        active_hints[active_count] = rf_hint;
+        active_frames[active_count] = (MV_REFERENCE_FRAME)rf;
+        active_count++;
+      }
+    }
+    for (int pi = 0; pi < process_count; ++pi) {
+      motion_field_projection_side(cm, process_ref[pi].start_frame,
+                                   process_ref[pi].target_frame,
+                                   process_ref[pi].side, active_hints,
+                                   active_frames, active_count);
+    }
   }
 
   if (cm->seq_params.enable_mv_traj) {

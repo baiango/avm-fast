@@ -777,32 +777,45 @@ void avm_highbd_blend_a64_mask_neon(uint16_t *dst, uint32_t dst_stride,
   assert(bd == 8 || bd == 10 || bd == 12);
 
   if (subw == 0 && subh == 0) {
-    // Long opaque spans can copy the selected source without blending.
+    // Long opaque or equal-weight spans avoid the blend products.
     if (w >= 32) {
+      const uint8x16_t half_mask =
+          vdupq_n_u8(AVM_BLEND_A64_MAX_ALPHA / 2);
       for (int i = 0; i < h; ++i) {
         int j = 0;
         for (; j + 16 <= w; j += 16) {
           const uint8x16_t mp = vld1q_u8(mask + j);
-          const uint16_t sum = vaddlvq_u8(mp);
-          if (sum == 0) {
-            const uint16x8_t c0 = vld1q_u16(src1 + j);
-            const uint16x8_t c1 = vld1q_u16(src1 + j + 8);
-            vst1q_u16(dst + j, c0);
-            vst1q_u16(dst + j + 8, c1);
-          } else if (sum == 16 * AVM_BLEND_A64_MAX_ALPHA) {
-            const uint16x8_t c0 = vld1q_u16(src0 + j);
-            const uint16x8_t c1 = vld1q_u16(src0 + j + 8);
-            vst1q_u16(dst + j, c0);
-            vst1q_u16(dst + j + 8, c1);
+          if (vminvq_u8(vceqq_u8(mp, half_mask)) == 0xff) {
+            // Equal weights need only a rounded halving add. Load both
+            // source halves before storing so in-place aliasing stays safe.
+            const uint16x8_t a0 = vld1q_u16(src0 + j);
+            const uint16x8_t a1 = vld1q_u16(src0 + j + 8);
+            const uint16x8_t b0 = vld1q_u16(src1 + j);
+            const uint16x8_t b1 = vld1q_u16(src1 + j + 8);
+            vst1q_u16(dst + j, vrhaddq_u16(a0, b0));
+            vst1q_u16(dst + j + 8, vrhaddq_u16(a1, b1));
           } else {
-            const uint16x8_t m0 = vmovl_u8(vget_low_u8(mp));
-            const uint16x8_t m1 = vmovl_u8(vget_high_u8(mp));
-            vst1q_u16(dst + j,
-                      alpha_blend_a64_u16x8(m0, vld1q_u16(src0 + j),
-                                            vld1q_u16(src1 + j)));
-            vst1q_u16(dst + j + 8,
-                      alpha_blend_a64_u16x8(m1, vld1q_u16(src0 + j + 8),
-                                            vld1q_u16(src1 + j + 8)));
+            const uint16_t sum = vaddlvq_u8(mp);
+            if (sum == 0) {
+              const uint16x8_t c0 = vld1q_u16(src1 + j);
+              const uint16x8_t c1 = vld1q_u16(src1 + j + 8);
+              vst1q_u16(dst + j, c0);
+              vst1q_u16(dst + j + 8, c1);
+            } else if (sum == 16 * AVM_BLEND_A64_MAX_ALPHA) {
+              const uint16x8_t c0 = vld1q_u16(src0 + j);
+              const uint16x8_t c1 = vld1q_u16(src0 + j + 8);
+              vst1q_u16(dst + j, c0);
+              vst1q_u16(dst + j + 8, c1);
+            } else {
+              const uint16x8_t m0 = vmovl_u8(vget_low_u8(mp));
+              const uint16x8_t m1 = vmovl_u8(vget_high_u8(mp));
+              vst1q_u16(dst + j,
+                        alpha_blend_a64_u16x8(m0, vld1q_u16(src0 + j),
+                                              vld1q_u16(src1 + j)));
+              vst1q_u16(dst + j + 8,
+                        alpha_blend_a64_u16x8(m1, vld1q_u16(src0 + j + 8),
+                                              vld1q_u16(src1 + j + 8)));
+            }
           }
         }
         for (; j + 8 <= w; j += 8) {

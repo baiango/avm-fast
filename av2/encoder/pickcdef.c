@@ -437,10 +437,23 @@ static int sb_all_skip(const CommonModeInfoParams *const mi_params, int mi_row,
   const int maxr = AVMMIN(mi_params->mi_rows - mi_row, MI_SIZE_64X64);
   const int maxc = AVMMIN(mi_params->mi_cols - mi_col, MI_SIZE_64X64);
   const int stride = mi_params->mi_stride;
-  MB_MODE_INFO **mbmi = mi_params->mi_grid_base + mi_row * stride + mi_col;
-  for (int r = 0; r < maxr; ++r, mbmi += stride) {
+  MB_MODE_INFO **grid = mi_params->mi_grid_base + mi_row * stride + mi_col;
+  /* Every MI cell covered by a coded block owns the same mode-info record, so
+     only the first cell of each horizontal ownership run, and the first row
+     where a run differs from the row above, needs its skip flag read. */
+  const MB_MODE_INFO *owner[MI_SIZE_64X64];
+  for (int c = 0; c < maxc; ++c) owner[c] = NULL;
+  for (int r = 0; r < maxr; ++r, grid += stride) {
+    const MB_MODE_INFO *left = NULL;
     for (int c = 0; c < maxc; ++c) {
-      if (!mbmi[c]->skip_txfm[PLANE_TYPE_Y]) return 0;
+      const MB_MODE_INFO *const mbmi = grid[c];
+      if (mbmi == left || mbmi == owner[c]) {
+        left = mbmi;
+        continue;
+      }
+      if (!mbmi->skip_txfm[PLANE_TYPE_Y]) return 0;
+      left = mbmi;
+      owner[c] = mbmi;
     }
   }
   return 1;

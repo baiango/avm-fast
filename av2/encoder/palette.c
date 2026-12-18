@@ -294,24 +294,23 @@ static AVM_INLINE void palette_rd_y(
   av2_get_block_dimensions(bsize, 0, xd, &block_width, &block_height, &rows,
                            &cols);
   if (pixel_level_ids != NULL) {
-    // Map each distinct level in the block to its nearest sorted centroid once,
-    // then expand pixel assignments through a byte lookup. Strict '<' keeps the
-    // first centroid on equal distance, matching av2_calc_indices().
+    // Assign each distinct level to its nearest sorted centroid once, then
+    // expand pixel assignments through a byte lookup. Both the levels (built
+    // by an ascending histogram scan) and the deduplicated centroids are in
+    // ascending order, so the nearest centroid moves monotonically and can be
+    // found with a single midpoint sweep. Advancing only on a strict majority
+    // keeps the lower centroid index on equal distance, matching
+    // av2_calc_indices()'s strict '<' comparison.
     uint8_t level_to_centroid[256];
+    int centroid_idx = 0;
     for (int li = 0; li < num_levels; ++li) {
       const int value = levels[li];
-      const int first = value - centroids[0];
-      int min_dist = first * first;
-      int best = 0;
-      for (int j = 1; j < num_unique_colors; ++j) {
-        const int diff = value - centroids[j];
-        const int dist = diff * diff;
-        if (dist < min_dist) {
-          min_dist = dist;
-          best = j;
-        }
+      while (centroid_idx + 1 < num_unique_colors &&
+             2 * value >
+                 centroids[centroid_idx] + centroids[centroid_idx + 1]) {
+        ++centroid_idx;
       }
-      level_to_centroid[li] = (uint8_t)best;
+      level_to_centroid[li] = (uint8_t)centroid_idx;
     }
     const int n_pix = rows * cols;
     for (int i = 0; i < n_pix; ++i) {

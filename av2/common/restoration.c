@@ -1712,6 +1712,47 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
     class_identity[c_id] = wienerns_filter_is_identity(
         nsfilter_config, const_nsfilter_taps(wienerns_info, c_id));
   }
+  int shared_id[WIENERNS_MAX_CLASSES];
+  for (int c_id = 0; c_id < num_classes; ++c_id) shared_id[c_id] = c_id;
+  const int use_shared = encoder_trial && multi_class &&
+                         class_id_restrict < 0 && !has_lossless;
+  if (use_shared) {
+    int used_pos[WIENERNS_TAPS_MAX] = { 0 };
+    for (int k = 0; k < nsfilter_config->num_pixels; ++k) {
+      used_pos[nsfilter_config->config[k][NONSEP_BUF_POS]] = 1;
+    }
+    if (nsfilter_config->config2) {
+      for (int k = 0; k < nsfilter_config->num_pixels2; ++k) {
+        used_pos[nsfilter_config->config2[k][NONSEP_BUF_POS]] = 1;
+      }
+    }
+    int assigned[WIENERNS_MAX_CLASSES] = { 0 };
+    for (int c1 = 0; c1 < num_classes; ++c1) {
+      if (assigned[c1]) continue;
+      const int16_t *f1 = const_nsfilter_taps(wienerns_info, c1);
+      assigned[c1] = 1;
+      for (int c2 = c1 + 1; c2 < num_classes; ++c2) {
+        if (assigned[c2]) continue;
+        const int16_t *f2 = const_nsfilter_taps(wienerns_info, c2);
+        int ndiff = 0;
+        int diff_abs = 0;
+        for (int p = 0; p < WIENERNS_TAPS_MAX; ++p) {
+          if (!used_pos[p]) continue;
+          const int d = (int)f2[p] - (int)f1[p];
+          if (d) {
+            ndiff++;
+            diff_abs = d < 0 ? -d : d;
+            if (ndiff > 1) break;
+          }
+        }
+        if (ndiff == 1 && diff_abs == 1) {
+          shared_id[c2] = c1;
+          assigned[c2] = 1;
+          break;
+        }
+      }
+    }
+  }
 
   if (multi_class && class_id_restrict >= 0 && !has_lossless && width > 0 &&
       height > 0 && width <= 64 && height <= 64 &&
@@ -1788,11 +1829,12 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
           const uint8_t *class_id_row =
               class_id + (r >> MI_SIZE_LOG2) * class_id_stride +
               (c >> MI_SIZE_LOG2);
-          sub_ids[0] = pc_wiener_sub_classify[class_id_row[0]];
-          sub_ids[1] = pc_wiener_sub_classify[class_id_row[1]];
-          sub_ids[2] = pc_wiener_sub_classify[class_id_row[class_id_stride]];
-          sub_ids[3] =
-              pc_wiener_sub_classify[class_id_row[class_id_stride + 1]];
+          sub_ids[0] = shared_id[pc_wiener_sub_classify[class_id_row[0]]];
+          sub_ids[1] = shared_id[pc_wiener_sub_classify[class_id_row[1]]];
+          sub_ids[2] =
+              shared_id[pc_wiener_sub_classify[class_id_row[class_id_stride]]];
+          sub_ids[3] = shared_id
+              [pc_wiener_sub_classify[class_id_row[class_id_stride + 1]]];
           sub_class_id = sub_ids[0];
           uniform = sub_ids[1] == sub_class_id &&
                     sub_ids[2] == sub_class_id &&
@@ -1887,7 +1929,8 @@ static AVM_INLINE void apply_wienerns_multi_class_highbd(
           const int full_class_id =
               class_id[(cell_r >> MI_SIZE_LOG2) * class_id_stride +
                        (c >> MI_SIZE_LOG2)];
-          sub_class_id = pc_wiener_sub_classify[full_class_id];
+          sub_class_id =
+              shared_id[pc_wiener_sub_classify[full_class_id]];
           if (class_id_restrict >= 0 && sub_class_id != class_id_restrict) {
             continue;
           }

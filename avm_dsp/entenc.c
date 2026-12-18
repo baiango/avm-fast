@@ -229,7 +229,13 @@ void od_ec_encode_literal_bypass(od_ec_enc *enc, int val, int n_bits) {
   assert((r & 1) == 0);
   l <<= n_bits;
   l += r * val;
-  od_ec_enc_normalize(enc, l, r, n_bits);
+  if (enc->cnt + n_bits < 0) {
+    /* No renormalization needed: the window still has room for these bits. */
+    enc->low = l;
+    enc->cnt = (int16_t)(enc->cnt + n_bits);
+  } else {
+    od_ec_enc_normalize(enc, l, r, n_bits);
+  }
 #if OD_MEASURE_EC_OVERHEAD
   enc->entropy -= OD_LOG2((double)16384) * n_bits;
   enc->nb_symbols += n_bits;

@@ -16,6 +16,7 @@
 #include "av2/common/reconinter.h"
 #include "avm_mem/avm_mem.h"
 #include <stdint.h>
+#include <string.h>
 
 // Percentage threshold of number of blocks with available motion
 // projection in a frame to allow TIP mode
@@ -36,6 +37,67 @@ typedef struct TipProjCache {
 
 static TipProjCache tip_proj_cache;
 static unsigned int tip_motion_field_revision = 0;
+
+typedef struct TipWidthCache {
+  int valid;
+  const AV2_COMMON *cm;
+  const TPL_MV_REF *tpl_mvs;
+  int rows;
+  int cols;
+  int stride;
+  int blk_col_end;
+  int unit_blk_size;
+  int max_allow_blk_size;
+  unsigned int revision;
+  uint8_t *width;
+  size_t capacity;
+} TipWidthCache;
+
+static TipWidthCache tip_width_cache;
+
+static int tip_width_cache_prepare(const AV2_COMMON *cm, int mvs_stride,
+                                   int blk_col_end, int unit_blk_size,
+                                   int max_allow_blk_size) {
+  if (cm->decoding || cm->tpl_mvs == NULL) return 0;
+  const int rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  if (blk_col_end <= 0 || blk_col_end > cols || mvs_stride < blk_col_end) {
+    return 0;
+  }
+  TipWidthCache *const cache = &tip_width_cache;
+  if (cache->valid && cache->cm == cm && cache->tpl_mvs == cm->tpl_mvs &&
+      cache->rows == rows && cache->cols == cols &&
+      cache->stride == mvs_stride && cache->blk_col_end == blk_col_end &&
+      cache->unit_blk_size == unit_blk_size &&
+      cache->max_allow_blk_size == max_allow_blk_size &&
+      cache->revision == tip_motion_field_revision) {
+    return 1;
+  }
+  const size_t cells = (size_t)rows * (size_t)mvs_stride;
+  if (cells > cache->capacity) {
+    avm_free(cache->width);
+    cache->width = NULL;
+    cache->capacity = 0;
+    cache->valid = 0;
+    cache->width = (uint8_t *)avm_malloc(cells);
+    if (cache->width == NULL) return 0;
+    cache->capacity = cells;
+  }
+  memset(cache->width, 0, cells);
+  cache->cm = cm;
+  cache->tpl_mvs = cm->tpl_mvs;
+  cache->rows = rows;
+  cache->cols = cols;
+  cache->stride = mvs_stride;
+  cache->blk_col_end = blk_col_end;
+  cache->unit_blk_size = unit_blk_size;
+  cache->max_allow_blk_size = max_allow_blk_size;
+  cache->revision = tip_motion_field_revision;
+  cache->valid = 1;
+  return 1;
+}
 
 static int tip_proj_cache_prepare(const AV2_COMMON *cm, int mvs_stride) {
   if (cm->decoding || cm->tpl_mvs == NULL) return 0;
@@ -893,6 +955,12 @@ static void tip_setup_tip_frame_row_planes(
 
   const int step = (unit_blk_size >> TMVP_MI_SZ_LOG2);
   const int use_proj_cache = tip_proj_cache_prepare(cm, mvs_stride);
+  const int use_same_mv = is_tip_mv_refinement_disabled_for_unit_size_16x16(
+      unit_blk_size, enable_tip_refinemv, cm->features.tip_frame_mode);
+  const int use_width_cache =
+      use_same_mv &&
+      tip_width_cache_prepare(cm, mvs_stride, blk_col_end, unit_blk_size,
+                              max_allow_blk_size);
   for (int blk_col = blk_col_start; blk_col < blk_col_end; blk_col += step) {
     const int tpl_offset = blk_row * mvs_stride;
     const TPL_MV_REF *tpl_mvs = tpl_mvs_base + tpl_offset;
@@ -901,10 +969,22 @@ static void tip_setup_tip_frame_row_planes(
 
     int blk_width = unit_blk_size;
     int blk_height = unit_blk_size;
-    if (is_tip_mv_refinement_disabled_for_unit_size_16x16(
-            unit_blk_size, enable_tip_refinemv, cm->features.tip_frame_mode)) {
-      blk_width = get_tip_block_width_with_same_mv(
-          cm, tpl_mvs, unit_blk_size, blk_col, blk_col_end, max_allow_blk_size);
+    if (use_same_mv) {
+      if (use_width_cache) {
+        uint8_t *const cached_width =
+            tip_width_cache.width +
+            (size_t)blk_row * tip_width_cache.stride + blk_col;
+        if (*cached_width == 0) {
+          *cached_width = (uint8_t)get_tip_block_width_with_same_mv(
+              cm, tpl_mvs, unit_blk_size, blk_col, blk_col_end,
+              max_allow_blk_size);
+        }
+        blk_width = *cached_width;
+      } else {
+        blk_width = get_tip_block_width_with_same_mv(
+            cm, tpl_mvs, unit_blk_size, blk_col, blk_col_end,
+            max_allow_blk_size);
+      }
     }
 
     tpl_mvs = tpl_mvs + blk_col;

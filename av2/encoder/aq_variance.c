@@ -12,6 +12,10 @@
 
 #include <math.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "avm_ports/mem.h"
 #include "avm_ports/avm_once.h"
 
@@ -44,9 +48,6 @@ static const double deltaq_rate_ratio[MAX_SEGMENTS] = { 2.5,  2.0, 1.5, 1.0,
 #define ENERGY_SPAN (ENERGY_MAX - ENERGY_MIN + 1)
 #define ENERGY_IN_BOUNDS(energy) \
   assert((energy) >= ENERGY_MIN && (energy) <= ENERGY_MAX)
-
-DECLARE_ALIGNED(16, static const uint16_t,
-                av2_highbd_all_zeros[MAX_SB_SIZE]) = { 0 };
 
 static const int segment_id[ENERGY_SPAN] = { 0, 1, 1, 2, 3, 4 };
 
@@ -138,6 +139,75 @@ void av2_vaq_frame_setup(AV2_COMP *cpi) {
   }
 }
 
+static AVM_INLINE unsigned int variance_4x4_from_sum_sse(
+    uint64_t sum, uint64_t sse, avm_bit_depth_t bit_depth) {
+  if (bit_depth == AVM_BITS_10) {
+    const uint32_t s = (uint32_t)ROUND_POWER_OF_TWO(sse, 4);
+    const uint32_t sm = (uint32_t)ROUND_POWER_OF_TWO(sum, 2);
+    const int64_t var = (int64_t)s - (((int64_t)sm * sm) / 16);
+    return var > 0 ? (uint32_t)var : 0;
+  }
+  if (bit_depth == AVM_BITS_12) {
+    const uint32_t s = (uint32_t)ROUND_POWER_OF_TWO(sse, 8);
+    const uint32_t sm = (uint32_t)ROUND_POWER_OF_TWO(sum, 4);
+    const int64_t var = (int64_t)s - (((int64_t)sm * sm) / 16);
+    return var > 0 ? (uint32_t)var : 0;
+  }
+  const uint32_t s = (uint32_t)sse;
+  const uint32_t sm = (uint32_t)sum;
+  return s - (uint32_t)(((int64_t)sm * sm) / 16);
+}
+
+static AVM_INLINE void sum_sse_4x4(const uint16_t *p, int stride,
+                                   uint32_t *sum_out, uint32_t *sse_out) {
+  uint32_t sum = 0;
+  uint32_t sse = 0;
+  for (int r = 0; r < 4; ++r) {
+    const uint16_t *row = p + r * stride;
+    for (int c = 0; c < 4; ++c) {
+      const uint32_t v = row[c];
+      sum += v;
+      sse += v * v;
+    }
+  }
+  *sum_out = sum;
+  *sse_out = sse;
+}
+
+#if defined(__ARM_NEON)
+static AVM_INLINE void sum_sse_16x4_neon(const uint16_t *p, int stride,
+                                         uint32_t sum_out[4],
+                                         uint32_t sse_out[4]) {
+  uint32x4_t s0 = vdupq_n_u32(0);
+  uint32x4_t s1 = s0, s2 = s0, s3 = s0;
+  uint32x4_t q0 = s0, q1 = s0, q2 = s0, q3 = s0;
+  for (int r = 0; r < 4; ++r, p += stride) {
+    const uint16x8_t a = vld1q_u16(p);
+    const uint16x8_t b = vld1q_u16(p + 8);
+    const uint16x4_t c0 = vget_low_u16(a);
+    const uint16x4_t c1 = vget_high_u16(a);
+    const uint16x4_t c2 = vget_low_u16(b);
+    const uint16x4_t c3 = vget_high_u16(b);
+    s0 = vaddw_u16(s0, c0);
+    s1 = vaddw_u16(s1, c1);
+    s2 = vaddw_u16(s2, c2);
+    s3 = vaddw_u16(s3, c3);
+    q0 = vmlal_u16(q0, c0, c0);
+    q1 = vmlal_u16(q1, c1, c1);
+    q2 = vmlal_u16(q2, c2, c2);
+    q3 = vmlal_u16(q3, c3, c3);
+  }
+  sum_out[0] = vaddvq_u32(s0);
+  sum_out[1] = vaddvq_u32(s1);
+  sum_out[2] = vaddvq_u32(s2);
+  sum_out[3] = vaddvq_u32(s3);
+  sse_out[0] = vaddvq_u32(q0);
+  sse_out[1] = vaddvq_u32(q1);
+  sse_out[2] = vaddvq_u32(q2);
+  sse_out[3] = vaddvq_u32(q3);
+}
+#endif
+
 int av2_log_block_var(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bs
 #if CONFIG_MIXED_LOSSLESS_ENCODE
                       ,
@@ -155,7 +225,6 @@ int av2_log_block_var(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bs
 
   MACROBLOCKD *xd = &x->e_mbd;
   double var = 0;
-  unsigned int sse;
   int i, j;
 
 #if CONFIG_MIXED_LOSSLESS_ENCODE
@@ -188,14 +257,29 @@ int av2_log_block_var(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bs
   avm_clear_system_state();
   avm_once(init_log_block_var_lut);
 
+  const uint16_t *src = x->plane[0].src.buf;
+  const int stride = x->plane[0].src.stride;
+  const avm_bit_depth_t bit_depth = cpi->common.seq_params.bit_depth;
   for (i = 0; i < bh; i += 4) {
-    for (j = 0; j < bw; j += 4) {
-      const unsigned int v = cpi->fn_ptr[BLOCK_4X4].vf(
-                                 x->plane[0].src.buf +
-                                     i * x->plane[0].src.stride + j,
-                                 x->plane[0].src.stride,
-                                 av2_highbd_all_zeros, 0, &sse) /
-                             16;
+    const uint16_t *row = src + i * stride;
+    j = 0;
+#if defined(__ARM_NEON)
+    for (; j + 16 <= bw; j += 16) {
+      uint32_t sum[4], sse[4];
+      sum_sse_16x4_neon(row + j, stride, sum, sse);
+      for (int k = 0; k < 4; ++k) {
+        const unsigned int v =
+            variance_4x4_from_sum_sse(sum[k], sse[k], bit_depth) / 16;
+        var += v < LOG_BLOCK_VAR_LUT_SIZE ? log_block_var_lut[v]
+                                          : log(1.0 + v);
+      }
+    }
+#endif
+    for (; j < bw; j += 4) {
+      uint32_t sum, sse;
+      sum_sse_4x4(row + j, stride, &sum, &sse);
+      const unsigned int v =
+          variance_4x4_from_sum_sse(sum, sse, bit_depth) / 16;
       var += v < LOG_BLOCK_VAR_LUT_SIZE ? log_block_var_lut[v] : log(1.0 + v);
     }
   }

@@ -3818,10 +3818,20 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
 
     /* Any pending invisible frames? */
     if (ctx->pending_cx_data) {
-      memmove(cx_data, ctx->pending_cx_data, ctx->pending_cx_data_sz);
-      ctx->pending_cx_data = cx_data;
-      cx_data += ctx->pending_cx_data_sz;
-      cx_data_sz -= ctx->pending_cx_data_sz;
+      const size_t pending_offset =
+          (size_t)(ctx->pending_cx_data - cx_data);
+      const size_t pending_end = pending_offset + ctx->pending_cx_data_sz;
+      if (pending_offset != 0 ||
+          cx_data_sz - pending_end < ctx->cx_data_sz / 2) {
+        memmove(cx_data, ctx->pending_cx_data, ctx->pending_cx_data_sz);
+        ctx->pending_cx_data = cx_data;
+        cx_data += ctx->pending_cx_data_sz;
+        cx_data_sz = ctx->cx_data_sz - ctx->pending_cx_data_sz;
+      } else {
+        // Keep the pending range at its existing offset and append after it.
+        cx_data += pending_end;
+        cx_data_sz = ctx->cx_data_sz - pending_end;
+      }
 
       /* TODO: this is a minimal check, the underlying codec doesn't respect
        * the buffer size anyway.

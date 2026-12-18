@@ -830,6 +830,12 @@ struct avm_codec_alg_priv {
   avm_img_fmt_t hbd_img_fmt;
   char *vmaf_model_path_owned;
   char *film_grain_table_filename_owned;
+  // Cached compressed-data capacity requirement for the current input format.
+  int cx_data_req_valid;
+  size_t cx_data_req_sz;
+  avm_img_fmt_t cx_data_fmt;
+  unsigned int cx_data_w;
+  unsigned int cx_data_h;
   // Configuration generation and cached crop-alignment validation.
   unsigned int config_generation;
   struct {
@@ -3943,11 +3949,21 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
     // TODO(jzern) the checks related to cpi's validity should be treated as a
     // failure condition, encoder setup is done fully in init() currently.
     if (res == AVM_CODEC_OK) {
-      size_t data_sz = ALIGN_POWER_OF_TWO(ctx->cfg.g_w, 5) *
-                       ALIGN_POWER_OF_TWO(ctx->cfg.g_h, 5) * get_image_bps(img);
-      if (data_sz < kMinCompressedSize) data_sz = kMinCompressedSize;
-      if (ctx->cx_data == NULL || ctx->cx_data_sz < data_sz) {
-        ctx->cx_data_sz = data_sz;
+      if (!ctx->cx_data_req_valid || ctx->cx_data_fmt != img->fmt ||
+          ctx->cx_data_w != ctx->cfg.g_w ||
+          ctx->cx_data_h != ctx->cfg.g_h) {
+        size_t data_sz = ALIGN_POWER_OF_TWO(ctx->cfg.g_w, 5) *
+                         ALIGN_POWER_OF_TWO(ctx->cfg.g_h, 5) *
+                         get_image_bps(img);
+        if (data_sz < kMinCompressedSize) data_sz = kMinCompressedSize;
+        ctx->cx_data_req_sz = data_sz;
+        ctx->cx_data_fmt = img->fmt;
+        ctx->cx_data_w = ctx->cfg.g_w;
+        ctx->cx_data_h = ctx->cfg.g_h;
+        ctx->cx_data_req_valid = 1;
+      }
+      if (ctx->cx_data == NULL || ctx->cx_data_sz < ctx->cx_data_req_sz) {
+        ctx->cx_data_sz = ctx->cx_data_req_sz;
         free(ctx->cx_data);
         ctx->cx_data = (unsigned char *)malloc(ctx->cx_data_sz);
         if (ctx->cx_data == NULL) {

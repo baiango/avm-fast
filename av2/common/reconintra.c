@@ -1567,6 +1567,42 @@ void av2_filter_intra_edge_high_c(uint16_t *p, int sz, int strength) {
   }
 }
 
+static void ws42_filter_intra_edge_model(uint16_t *p, int sz, int strength,
+                                         int bd) {
+  if (!strength) return;
+  const int kernel[INTRA_EDGE_FILT][INTRA_EDGE_TAPS] = { { 0, 4, 8, 4, 0 },
+                                                         { 0, 5, 6, 5, 0 },
+                                                         { 2, 4, 4, 4, 2 } };
+  const int filt = strength - 1;
+  uint16_t edge[129];
+  memcpy(edge, p, sz * sizeof(*p));
+  const int shift = bd > 8 ? bd - 8 : 0;
+  const int thresh = 4 << shift;
+  uint8_t sharp[129];
+  for (int i = 0; i < sz; ++i) {
+    const int l = i > 0 ? edge[i - 1] : edge[0];
+    const int c = edge[i];
+    const int r = i + 1 < sz ? edge[i + 1] : edge[sz - 1];
+    sharp[i] = abs(l - 2 * c + r) > thresh;
+  }
+  int prefix[130];
+  prefix[0] = 0;
+  for (int i = 0; i < sz; ++i) prefix[i + 1] = prefix[i] + sharp[i];
+  for (int i = 1; i < sz; ++i) {
+    const int lo = i - 2 < 0 ? 0 : i - 2;
+    const int hi = i + 3 > sz ? sz : i + 3;
+    if (prefix[hi] == prefix[lo]) continue;
+    int acc = 0;
+    for (int j = 0; j < INTRA_EDGE_TAPS; j++) {
+      int k = i - 2 + j;
+      k = (k < 0) ? 0 : k;
+      k = (k > sz - 1) ? sz - 1 : k;
+      acc += edge[k] * kernel[filt][j];
+    }
+    p[i] = (acc + 8) >> 4;
+  }
+}
+
 static void filter_intra_edge_corner_high(uint16_t *p_above, uint16_t *p_left) {
   const int kernel[3] = { 5, 6, 5 };
 
@@ -2274,7 +2310,12 @@ static void build_intra_predictors_high_default_impl(
           if (!(is_model && no_strong_corner && strength == 1 &&
                 ws42_edge_range_norm(above_row_1st - ab_le, n_px, xd->bd) <=
                     WS42_WEAK_EDGE_RANGE)) {
-            av2_filter_intra_edge_high(above_row_1st - ab_le, n_px, strength);
+            if (is_model) {
+              ws42_filter_intra_edge_model(above_row_1st - ab_le, n_px, strength,
+                                           xd->bd);
+            } else {
+              av2_filter_intra_edge_high(above_row_1st - ab_le, n_px, strength);
+            }
           }
         }
         if (need_left && n_left_px > 0) {
@@ -2284,7 +2325,12 @@ static void build_intra_predictors_high_default_impl(
           if (!(is_model && no_strong_corner && strength == 1 &&
                 ws42_edge_range_norm(left_col_1st - ab_le, n_px, xd->bd) <=
                     WS42_WEAK_EDGE_RANGE)) {
-            av2_filter_intra_edge_high(left_col_1st - ab_le, n_px, strength);
+            if (is_model) {
+              ws42_filter_intra_edge_model(left_col_1st - ab_le, n_px, strength,
+                                           xd->bd);
+            } else {
+              av2_filter_intra_edge_high(left_col_1st - ab_le, n_px, strength);
+            }
           }
         }
       }

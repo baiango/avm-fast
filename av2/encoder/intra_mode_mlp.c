@@ -11,6 +11,7 @@
  */
 
 #include <math.h>
+#include <stdint.h>
 
 #include "avm_dsp/avm_dsp_common.h"
 
@@ -18,6 +19,61 @@
 #include "av2/encoder/intra_mode_mlp_weights.h"
 
 #include "config/av2_rtcd.h"
+
+// Reference 32-bin HOG angle classification (matches the original atan2f
+// formulation, including its floating-point rounding at bin transitions).
+static int intra_mlp_hog_bin_ref(int dx, int dy) {
+  float angle = atan2f((float)dy, (float)dx);
+  if (angle < 0) angle += 3.14159265f;
+  int bin = (int)(angle * 32.0f / 3.14159265f);
+  if (bin >= 32) bin = 31;
+  if (bin < 0) bin = 0;
+  return bin;
+}
+
+// Certified slope boundaries tan(k*pi/32) (k=1..15) for the 32-bin HOG
+// convention, with low/high margin arrays covering atan2f rounding near a
+// transition.  Integer slopes within the margin use the reference path.
+static const float intra_mlp_hog_slope[16] = {
+  0x0p+0, 0x1.936bb8p-4, 0x1.975f5ep-3, 0x1.36a084p-2,
+  0x1.a8279ap-2, 0x1.11ab72p-1, 0x1.561b82p-1, 0x1.a43002p-1,
+  0x1p+0, 0x1.37efd8p+0, 0x1.7f218ep+0, 0x1.def13cp+0,
+  0x1.3504f4p+1, 0x1.a5f59ep+1, 0x1.41bfeep+2, 0x1.44e6c6p+3
+};
+static const float intra_mlp_hog_low[17] = {
+  0x0p+0, 0x1.936dd6p-4, 0x1.976076p-3, 0x1.36a116p-2,
+  0x1.a82838p-2, 0x1.11abc8p-1, 0x1.561be4p-1, 0x1.a43072p-1,
+  0x1.000044p+0, 0x1.37f02cp+0, 0x1.7f21fap+0, 0x1.def1d2p+0,
+  0x1.350566p+1, 0x1.a5f666p+1, 0x1.41c0cap+2, 0x1.44e87ap+3,
+  0x0p+0
+};
+static const float intra_mlp_hog_high[17] = {
+  -0x1.0c6f7ap-19, 0x1.93699ap-4, 0x1.975e46p-3, 0x1.369ff2p-2,
+  0x1.a826fcp-2, 0x1.11ab1cp-1, 0x1.561b2p-1, 0x1.a42f92p-1,
+  0x1.ffff7ap-1, 0x1.37ef84p+0, 0x1.7f2122p+0, 0x1.def0a6p+0,
+  0x1.350482p+1, 0x1.a5f4d6p+1, 0x1.41bf12p+2, 0x1.44e512p+3,
+  1.0f / 0.0f
+};
+
+static inline int intra_mlp_hog_bin(int dx, int dy) {
+  if (dy == 0) return dx > 0 ? 0 : 31;
+  const int ax = dx < 0 ? -dx : dx;
+  const int ay = dy < 0 ? -dy : dy;
+  // Legal AV2 bit depths (<=12) bound Sobel outputs to +/-16380.
+  if (ax > 16380 || ay > 16380) return intra_mlp_hog_bin_ref(dx, dy);
+  const int obtuse = (dx < 0) != (dy < 0);
+  // tan(8*pi/32) == 1 exactly, which is a common diagonal-edge ratio.
+  if (ax == ay) return obtuse ? 24 : 8;
+  const float q = (float)ay / (float)ax;
+  int k = 0;
+  k = (q >= intra_mlp_hog_slope[8]) ? 8 : k;
+  k += (q >= intra_mlp_hog_slope[k + 4]) ? 4 : 0;
+  k += (q >= intra_mlp_hog_slope[k + 2]) ? 2 : 0;
+  k += (q >= intra_mlp_hog_slope[k + 1]) ? 1 : 0;
+  if (q >= intra_mlp_hog_low[k] && q < intra_mlp_hog_high[k + 1])
+    return obtuse ? 31 - k : k;
+  return intra_mlp_hog_bin_ref(dx, dy);
+}
 
 void intra_mode_mlp_prepare_features(
     const uint16_t *src, int src_stride, int bd, int bw, int bh, int qp,
@@ -80,11 +136,7 @@ void intra_mode_mlp_prepare_features(
         hog[0] += mag / 2;
         hog[31] += mag / 2;
       } else {
-        float angle = atan2f((float)dy, (float)dx);
-        if (angle < 0) angle += 3.14159265f;
-        int bin = (int)(angle * 32.0f / 3.14159265f);
-        if (bin >= 32) bin = 31;
-        if (bin < 0) bin = 0;
+        const int bin = intra_mlp_hog_bin(dx, dy);
         hog[bin] += mag;
       }
     }

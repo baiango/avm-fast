@@ -83,6 +83,7 @@ static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
   int32x4_t q3 = vdupq_n_s32(0);
   int pending = 0;
   uint64_t tail_sse = 0;
+  uint64x2_t tail64 = vdupq_n_u64(0);
   for (int y = 0; y < height; ++y) {
     int x = 0;
     while (x + 16 <= width) {
@@ -132,6 +133,16 @@ static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
         pending = 0;
       }
     }
+    if (x + 4 <= width) {
+      const int32x4_t d = vsubq_s32(
+          vreinterpretq_s32_u32(vmovl_u16(vld1_u16(a + x))),
+          vreinterpretq_s32_u32(vmovl_u16(vld1_u16(b + x))));
+      const int64x2_t slo = vmull_s32(vget_low_s32(d), vget_low_s32(d));
+      const int64x2_t shi = vmull_s32(vget_high_s32(d), vget_high_s32(d));
+      tail64 = vaddq_u64(tail64, vreinterpretq_u64_s64(slo));
+      tail64 = vaddq_u64(tail64, vreinterpretq_u64_s64(shi));
+      x += 4;
+    }
     for (; x < width; ++x) {
       const int diff = (int)a[x] - (int)b[x];
       tail_sse += (uint64_t)((int64_t)diff * diff);
@@ -142,7 +153,8 @@ static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
   if (pending > 0) {
     sse64 = highbd_sse_flush(sse64, q0, q1, q2, q3);
   }
-  return tail_sse + vgetq_lane_u64(sse64, 0) + vgetq_lane_u64(sse64, 1);
+  return tail_sse + vgetq_lane_u64(tail64, 0) + vgetq_lane_u64(tail64, 1) +
+         vgetq_lane_u64(sse64, 0) + vgetq_lane_u64(sse64, 1);
 #else
   uint64_t sse = 0;
   for (int y = 0; y < height; ++y) {
@@ -163,15 +175,6 @@ static int64_t highbd_get_sse(const uint16_t *a, int a_stride,
   int64_t total_sse = 0;
   const int dw = width % 16;
   const int dh = height % 16;
-  // For 12-bit input an edge strip of at most 256 samples contributes at most
-  // 256 * 4095^2 = 4292870400, so its uint32 conversion below cannot
-  // truncate. When every edge strip is that small, score the whole rectangle
-  // directly with the same exact 64-bit sum.
-  if ((dw == 0 || (uint64_t)dw * (uint64_t)height <= 256) &&
-      (dh == 0 || (uint64_t)(width - dw) * (uint64_t)dh <= 256)) {
-    return (int64_t)highbd_get_sse_batch(a, a_stride, b, b_stride, width,
-                                         height);
-  }
   if (dw > 0) {
     // Keep the per-strip uint32 conversion of the old variance helper.
     total_sse +=

@@ -24,6 +24,8 @@
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/tokenize.h"
 
+#include <stdatomic.h>
+
 #if HAVE_NEON
 #include <arm_neon.h>
 #endif
@@ -1603,19 +1605,96 @@ static AVM_FORCE_INLINE void tcq_rate_dist_lf_luma(
 #endif
 }
 
-// Get diagonal context for 2D luma block
-static AVM_INLINE int get_diag_ctx(int lf, int blk_pos, int scan_pos, int bwl) {
-  int diag_ctx;
-  if (lf) {
-    diag_ctx = get_nz_map_ctx_from_stats_lf(0, blk_pos, bwl, TX_CLASS_2D);
-    if (scan_pos > 0) {
-      diag_ctx += 7 << 8;
+// Immutable scan-to-diagonal descriptors.  Each 2D transform diagonal is a
+// contiguous run of scan positions; storing the geometry and contexts once per
+// (tx_size) removes the per-diagonal scan lookup, shifts and context math.
+typedef struct {
+  uint16_t lo;
+  uint16_t hi;
+  uint16_t blk_pos;
+  uint16_t ctx_def;
+  uint16_t ctx_lf;
+  uint8_t row;
+  uint8_t col;
+  uint8_t count;
+  uint8_t lf;
+} tcq_diag_desc_t;
+
+#define TCQ_MAX_DIAGS 128
+typedef struct {
+  tcq_diag_desc_t desc[TCQ_MAX_DIAGS];
+  uint8_t diag_of_pos[MAX_TRELLIS];
+  int n_diags;
+} tcq_diag_table_t;
+
+static tcq_diag_table_t g_tcq_diag_tables[TX_SIZES_ALL];
+static _Atomic int g_tcq_diag_ready[TX_SIZES_ALL];
+
+static const tcq_diag_table_t *tcq_get_diag_table(TX_SIZE tx_size, int width,
+                                                  int height) {
+  if (atomic_load_explicit(&g_tcq_diag_ready[tx_size], memory_order_acquire) !=
+      2) {
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_tcq_diag_ready[tx_size], &expected, 1, memory_order_acq_rel,
+            memory_order_acquire)) {
+      tcq_diag_table_t *const table = &g_tcq_diag_tables[tx_size];
+      int lo = 0;
+      int d = 0;
+      for (int diag = 0; diag < width + height - 1; diag++) {
+        const int rmin = AVMMAX(0, diag - (width - 1));
+        const int rmax = AVMMIN(height - 1, diag);
+        const int count = rmax - rmin + 1;
+        const int hi = lo + count - 1;
+        const int c = diag - rmin;
+        const int blk_pos = rmin * width + c;
+        tcq_diag_desc_t *const ds = &table->desc[d];
+        ds->lo = (uint16_t)lo;
+        ds->hi = (uint16_t)hi;
+        ds->blk_pos = (uint16_t)blk_pos;
+        ds->row = (uint8_t)rmin;
+        ds->col = (uint8_t)c;
+        ds->count = (uint8_t)count;
+        ds->lf = (uint8_t)(hi >= 10);
+        int ctx_def;
+        if (blk_pos == 0) {
+          ctx_def = 0;
+        } else if (diag < 6) {
+          ctx_def = 0;
+        } else if (diag < 8) {
+          ctx_def = 5;
+        } else {
+          ctx_def = 10;
+        }
+        int ctx_lf;
+        if (blk_pos == 0) {
+          ctx_lf = 0;
+        } else if (diag < 2) {
+          ctx_lf = 9;
+        } else {
+          ctx_lf = 16;
+        }
+        if (lo > 0) ctx_lf += 7 << 8;
+        ds->ctx_def = (uint16_t)ctx_def;
+        ds->ctx_lf = (uint16_t)ctx_lf;
+        for (int pos = lo; pos <= hi && pos < MAX_TRELLIS; pos++) {
+          table->diag_of_pos[pos] = (uint8_t)d;
+        }
+        lo = hi + 1;
+        d++;
+      }
+      table->n_diags = d;
+      atomic_store_explicit(&g_tcq_diag_ready[tx_size], 2,
+                            memory_order_release);
+    } else {
+      while (atomic_load_explicit(&g_tcq_diag_ready[tx_size],
+                                  memory_order_acquire) != 2) {
+      }
     }
-  } else {
-    diag_ctx = get_nz_map_ctx_from_stats(0, blk_pos, bwl, TX_CLASS_2D, 0);
   }
-  return diag_ctx;
+  return &g_tcq_diag_tables[tx_size];
 }
+
 
 // TCQ 8-state for a 2D luma block. Dispatch this whole loop once per block so
 // SIMD implementations do not pay indirect-call overhead for every kernel at
@@ -1650,16 +1729,20 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
     tcq_q1_get_cached(dequant[0], log_scale, &tcq_q1_dc_cache, &q1_dc);
     tcq_q1_get_cached(dequant[1], log_scale, &tcq_q1_ac_cache, &q1_ac);
   }
+  const tcq_diag_table_t *const diag_tab =
+      tcq_get_diag_table(p->tx_size, 1 << bwl, height);
+  int diag_idx = scan_hi >= 0 ? diag_tab->diag_of_pos[scan_hi] : 0;
 
   // Handle default region.
   while (scan_hi >= 10) {
-    blk_pos = scan[scan_hi];
-    row = blk_pos >> bwl;
-    col = blk_pos - (row << bwl);
-    int inc = AVMMIN(height - 1 - row, col);
-    scan_lo = scan_hi - inc;
+    const tcq_diag_desc_t *const dd = &diag_tab->desc[diag_idx];
+    const int delta = dd->hi - scan_hi;
+    blk_pos = dd->blk_pos + delta * blk_pos_inc;
+    row = dd->row + delta;
+    col = dd->col - delta;
+    scan_lo = dd->lo;
     int lf = 0;
-    int diag_ctx = get_diag_ctx(lf, blk_pos, scan_lo, bwl);
+    int diag_ctx = dd->ctx_def;
     assert(scan_lo >= 0);
 
     for (int scan_pos = scan_hi; scan_pos >= scan_lo;) {
@@ -1724,16 +1807,18 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
     }
     av2_update_nbr_diagonal(tcq_ctx, row - 1, col + 1, bwl);
     scan_hi = scan_lo - 1;
+    diag_idx--;
   }
   // Handle LF region.
   while (scan_hi >= 0) {
-    blk_pos = scan[scan_hi];
-    row = blk_pos >> bwl;
-    col = blk_pos - (row << bwl);
-    int inc = AVMMIN(height - 1 - row, col);
-    scan_lo = scan_hi - inc;
+    const tcq_diag_desc_t *const dd = &diag_tab->desc[diag_idx];
+    const int delta = dd->hi - scan_hi;
+    blk_pos = dd->blk_pos + delta * blk_pos_inc;
+    row = dd->row + delta;
+    col = dd->col - delta;
+    scan_lo = dd->lo;
     int lf = 1;
-    int diag_ctx = get_diag_ctx(lf, blk_pos, scan_lo, bwl);
+    int diag_ctx = dd->ctx_lf;
     assert(scan_lo >= 0);
 
     for (int scan_pos = scan_hi; scan_pos >= scan_lo;) {
@@ -1801,6 +1886,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
       av2_update_nbr_diagonal(tcq_ctx, row - 1, col + 1, bwl);
     }
     scan_hi = scan_lo - 1;
+    diag_idx--;
   }
 }
 

@@ -904,6 +904,137 @@ void av2_filter_block_plane_vert(AV2_COMMON *const cm,
     }
   }
 }
+typedef struct {
+  uint16_t *p;
+  uint32_t filter_length_neg;
+  uint32_t filter_length_pos;
+  uint16_t q_threshold;
+  uint16_t side_threshold;
+  uint8_t is_lossless_neg;
+  uint8_t is_lossless_pos;
+  uint8_t use_c;
+} HorizLpfTask;
+
+#if HAVE_NEON
+void avm_highbd_lpf_horizontal_generic_pair_neon(
+    uint16_t *s0, uint16_t *s1, int pitch, int filt_width_neg,
+    int filt_width_pos, const uint16_t *q_thresh,
+    const uint16_t *side_thresh, int bd, int is_lossless_neg,
+    int is_lossless_pos);
+#endif
+
+static int collect_filter_block_plane_horz_tasks(
+    AV2_COMMON *const cm, const MACROBLOCKD *const xd, const int plane,
+    const MACROBLOCKD_PLANE *const plane_ptr, const uint32_t mi_row,
+    const uint32_t mi_col, const int dlk_rd_flag, const int x,
+    uint16_t *const dst_ptr, const int dst_stride, const int scale_horz,
+    const int scale_vert, const int y_range, HorizLpfTask *tasks) {
+  const int mib_size = cm->mib_size;
+  AV2_DEBLOCKING_PARAMETERS params_buf[MAX_MIB_SIZE];
+  TX_SIZE tx_size_buf[MAX_MIB_SIZE] = { 0 };
+  int mi_size_min_width_buf[MAX_MIB_SIZE] = { 0 };
+  uint16_t *p = dst_ptr + x * MI_SIZE;
+  uint32_t prev_y =
+      (mi_row == 0) ? 0 : ((mi_row - 1) * MI_SIZE) >> scale_vert;
+  AV2_DEBLOCKING_PARAMETERS *params = params_buf;
+  TX_SIZE *tx_size = tx_size_buf;
+  int *mi_size_min_width = mi_size_min_width_buf;
+  int count = 0;
+
+  for (int y = 0; y < y_range;) {
+    const uint32_t curr_x = ((mi_col * MI_SIZE) >> scale_horz) + x * MI_SIZE;
+    const uint32_t curr_y = ((mi_row * MI_SIZE) >> scale_vert) + y * MI_SIZE;
+    uint32_t advance_units;
+    TX_SIZE cur_tx_size = TX_4X4;
+
+    cur_tx_size = set_lpf_parameters(
+        params, curr_x, prev_y, cm, xd, HORZ_EDGE, curr_x, curr_y, plane,
+        plane_ptr, tx_size, mi_size_min_width, dlk_rd_flag);
+    if (cur_tx_size == TX_INVALID) {
+      params->filter_length_neg = 0;
+      params->filter_length_pos = 0;
+      cur_tx_size = TX_4X4;
+    }
+
+    if (!dlk_rd_flag ||
+        !is_horz_tile_boundary(&cm->tiles, mi_row + (y << scale_vert))) {
+      bool is_lossless_current_block = get_lossless_flag(
+          cm, curr_x, curr_y, scale_horz, scale_vert, plane, plane_ptr);
+      bool is_lossless_prev_block = get_lossless_flag(
+          cm, curr_x, prev_y, scale_horz, scale_vert, plane, plane_ptr);
+      bool skip_deblock_lossless =
+          is_lossless_current_block && is_lossless_prev_block;
+
+      int do_filter = 1;
+      if (cm->seq_params.disable_loopfilters_across_tiles) {
+        if (is_horz_tile_boundary(&cm->tiles, mi_row + (y << scale_vert)))
+          do_filter = 0;
+      }
+      if (do_filter && !skip_deblock_lossless &&
+          (params->filter_length_neg || params->filter_length_pos)) {
+        HorizLpfTask *const t = &tasks[count++];
+        t->p = p;
+        t->filter_length_neg = params->filter_length_neg;
+        t->filter_length_pos = params->filter_length_pos;
+        t->q_threshold = params->q_threshold;
+        t->side_threshold = params->side_threshold;
+        t->is_lossless_neg = (uint8_t)is_lossless_prev_block;
+        t->is_lossless_pos = (uint8_t)is_lossless_current_block;
+        t->use_c = (uint8_t)(is_lossless_current_block ||
+                             is_lossless_prev_block);
+      }
+    }
+
+    prev_y = curr_y;
+    *tx_size = cur_tx_size;
+    advance_units = tx_size_high_unit[cur_tx_size];
+    y += advance_units;
+    p += advance_units * dst_stride * MI_SIZE;
+    params += advance_units;
+    tx_size += advance_units;
+    mi_size_min_width += advance_units;
+  }
+  (void)mib_size;
+  return count;
+}
+
+static void run_horiz_task(const HorizLpfTask *t, int dst_stride, int bd) {
+  if (t->use_c) {
+    avm_highbd_lpf_horizontal_generic_c(
+        t->p, dst_stride, t->filter_length_neg, t->filter_length_pos,
+        &t->q_threshold, &t->side_threshold, bd, t->is_lossless_neg,
+        t->is_lossless_pos);
+  } else {
+    avm_highbd_lpf_horizontal_generic(
+        t->p, dst_stride, t->filter_length_neg, t->filter_length_pos,
+        &t->q_threshold, &t->side_threshold, bd, t->is_lossless_neg,
+        t->is_lossless_pos);
+  }
+}
+
+static void run_horiz_task_pair(const HorizLpfTask *a, const HorizLpfTask *b,
+                                int dst_stride, int bd) {
+  const int params_equal =
+      !a->use_c && !b->use_c &&
+      a->filter_length_neg == b->filter_length_neg &&
+      a->filter_length_pos == b->filter_length_pos &&
+      a->q_threshold == b->q_threshold &&
+      a->side_threshold == b->side_threshold &&
+      a->is_lossless_neg == b->is_lossless_neg &&
+      a->is_lossless_pos == b->is_lossless_pos;
+  if (params_equal) {
+#if HAVE_NEON
+    avm_highbd_lpf_horizontal_generic_pair_neon(
+        a->p, b->p, dst_stride, a->filter_length_neg,
+        a->filter_length_pos, &a->q_threshold, &a->side_threshold, bd,
+        a->is_lossless_neg, a->is_lossless_pos);
+    return;
+#endif
+  }
+  run_horiz_task(a, dst_stride, bd);
+  run_horiz_task(b, dst_stride, bd);
+}
+
 void av2_filter_block_plane_horz(AV2_COMMON *const cm,
                                  const MACROBLOCKD *const xd, const int plane,
                                  const MACROBLOCKD_PLANE *const plane_ptr,
@@ -931,84 +1062,33 @@ void av2_filter_block_plane_horz(AV2_COMMON *const cm,
     y_range = (mib_size >> scale_vert);
     x_range = (mib_size >> scale_horz);
   }
+  const int bit_depth = cm->seq_params.bit_depth;
+  HorizLpfTask tasks0[MAX_MIB_SIZE + 1];
+  HorizLpfTask tasks1[MAX_MIB_SIZE + 1];
 
-  AV2_DEBLOCKING_PARAMETERS params_buf[MAX_MIB_SIZE];
-  TX_SIZE tx_size_buf[MAX_MIB_SIZE] = { 0 };
-  int mi_size_min_width_buf[MAX_MIB_SIZE] = { 0 };
-
-  for (int x = 0; x < x_range; x++) {
-    uint16_t *p = dst_ptr + x * MI_SIZE;
-    uint32_t prev_y =
-        (mi_row == 0) ? 0 : ((mi_row - 1) * MI_SIZE) >> scale_vert;
-
-    AV2_DEBLOCKING_PARAMETERS *params = params_buf;
-    TX_SIZE *tx_size = tx_size_buf;
-    int *mi_size_min_width = mi_size_min_width_buf;
-
-    for (int y = 0; y < y_range;) {
-      // inner loop always filter vertical edges in a MI block. If MI size
-      // is 8x8, it will first filter the vertical edge aligned with a 8x8
-      // block. If 4x4 transform is used, it will then filter the internal
-      // edge aligned with a 4x4 block
-      const uint32_t curr_x = ((mi_col * MI_SIZE) >> scale_horz) + x * MI_SIZE;
-      const uint32_t curr_y = ((mi_row * MI_SIZE) >> scale_vert) + y * MI_SIZE;
-      uint32_t advance_units;
-      TX_SIZE cur_tx_size = TX_4X4;
-
-      cur_tx_size = set_lpf_parameters(
-          params, curr_x, prev_y, cm, xd, HORZ_EDGE, curr_x, curr_y, plane,
-          plane_ptr, tx_size, mi_size_min_width, dlk_rd_flag);
-      if (cur_tx_size == TX_INVALID) {
-        params->filter_length_neg = 0;
-        params->filter_length_pos = 0;
-
-        cur_tx_size = TX_4X4;
+  for (int x = 0; x < x_range;) {
+    if (x + 1 < x_range) {
+      int n0 = collect_filter_block_plane_horz_tasks(
+          cm, xd, plane, plane_ptr, mi_row, mi_col, dlk_rd_flag, x, dst_ptr,
+          dst_stride, scale_horz, scale_vert, y_range, tasks0);
+      int n1 = collect_filter_block_plane_horz_tasks(
+          cm, xd, plane, plane_ptr, mi_row, mi_col, dlk_rd_flag, x + 1,
+          dst_ptr, dst_stride, scale_horz, scale_vert, y_range, tasks1);
+      int i = 0, j = 0;
+      while (i < n0 && j < n1) {
+        run_horiz_task_pair(&tasks0[i++], &tasks1[j++], dst_stride, bit_depth);
       }
-
-      if (!dlk_rd_flag ||
-          !is_horz_tile_boundary(&cm->tiles, mi_row + (y << scale_vert))) {
-        bool is_lossless_current_block = get_lossless_flag(
-            cm, curr_x, curr_y, scale_horz, scale_vert, plane, plane_ptr);
-        bool is_lossless_prev_block = get_lossless_flag(
-            cm, curr_x, prev_y, scale_horz, scale_vert, plane, plane_ptr);
-        bool skip_deblock_lossless =
-            is_lossless_current_block && is_lossless_prev_block;
-
-        int do_filter = 1;
-        if (cm->seq_params.disable_loopfilters_across_tiles) {
-          if (is_horz_tile_boundary(&cm->tiles, mi_row + (y << scale_vert)))
-            do_filter = 0;
-        }
-        if (do_filter) {
-          const avm_bit_depth_t bit_depth = cm->seq_params.bit_depth;
-          if (!skip_deblock_lossless &&
-              (params->filter_length_neg || params->filter_length_pos)) {
-            if (!(is_lossless_current_block || is_lossless_prev_block)) {
-              avm_highbd_lpf_horizontal_generic(
-                  p, dst_stride, params->filter_length_neg,
-                  params->filter_length_pos, &params->q_threshold,
-                  &params->side_threshold, bit_depth, is_lossless_prev_block,
-                  is_lossless_current_block);
-            } else {
-              avm_highbd_lpf_horizontal_generic_c(
-                  p, dst_stride, params->filter_length_neg,
-                  params->filter_length_pos, &params->q_threshold,
-                  &params->side_threshold, bit_depth, is_lossless_prev_block,
-                  is_lossless_current_block);
-            }
-          }
-        }
+      while (i < n0) run_horiz_task(&tasks0[i++], dst_stride, bit_depth);
+      while (j < n1) run_horiz_task(&tasks1[j++], dst_stride, bit_depth);
+      x += 2;
+    } else {
+      int n0 = collect_filter_block_plane_horz_tasks(
+          cm, xd, plane, plane_ptr, mi_row, mi_col, dlk_rd_flag, x, dst_ptr,
+          dst_stride, scale_horz, scale_vert, y_range, tasks0);
+      for (int i = 0; i < n0; i++) {
+        run_horiz_task(&tasks0[i], dst_stride, bit_depth);
       }
-
-      // advance the destination pointer
-      prev_y = curr_y;
-      *tx_size = cur_tx_size;
-      advance_units = tx_size_high_unit[cur_tx_size];
-      y += advance_units;
-      p += advance_units * dst_stride * MI_SIZE;
-      params += advance_units;
-      tx_size += advance_units;
-      mi_size_min_width += advance_units;
+      x += 1;
     }
   }
 }

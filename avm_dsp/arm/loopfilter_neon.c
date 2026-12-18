@@ -976,14 +976,38 @@ static INLINE int hbd_lpf_active_taps(int32x4_t delta_side, int width) {
   return active > 0 ? active : 0;
 }
 
-static INLINE void hbd_lpf_asym_horizontal_4cols(
-    int q_threshold, int width_neg, int width_pos, uint16_t *s, int pitch,
-    int bd, int is_lossless_neg, int is_lossless_pos) {
-  if (width_neg < 1 || width_pos < 1) return;
-  const int width = AVMMAX(width_neg, width_pos);
-  const int q_thresh_clamp = q_threshold * q_thresh_mults[width - 1];
-  const int32x4_t v_clamp = vdupq_n_s32(q_thresh_clamp);
-  const int32x4_t v_max = vdupq_n_s32(hbd_lpf_maxval(bd));
+typedef struct {
+  int width;
+  int width_neg;
+  int width_pos;
+  int q_thresh_clamp;
+  int delta_neg_mult;
+  int delta_pos_mult;
+  int32x4_t v_clamp;
+  int32x4_t v_max;
+} HbdHorizParams;
+
+static INLINE void hbd_lpf_horiz_prepare(int q_threshold, int width_neg,
+                                         int width_pos, int bd,
+                                         HbdHorizParams *p) {
+  p->width = AVMMAX(width_neg, width_pos);
+  p->width_neg = width_neg;
+  p->width_pos = width_pos;
+  p->q_thresh_clamp = q_threshold * q_thresh_mults[p->width - 1];
+  p->delta_neg_mult = w_mult[width_neg - 1];
+  p->delta_pos_mult = w_mult[width_pos - 1];
+  p->v_clamp = vdupq_n_s32(p->q_thresh_clamp);
+  p->v_max = vdupq_n_s32(hbd_lpf_maxval(bd));
+}
+
+static INLINE void hbd_lpf_asym_horizontal_4cols_prepared(
+    const HbdHorizParams *p, uint16_t *s, int pitch, int is_lossless_neg,
+    int is_lossless_pos) {
+  const int width_neg = p->width_neg;
+  const int width_pos = p->width_pos;
+  const int width = p->width;
+  const int32x4_t v_clamp = p->v_clamp;
+  const int32x4_t v_max = p->v_max;
 
   const int32x4_t c0 = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(s)));
   const int32x4_t cm1 =
@@ -1001,7 +1025,7 @@ static INLINE void hbd_lpf_asym_horizontal_4cols(
 
   if (width_neg == width_pos && !is_lossless_neg && !is_lossless_pos) {
     const int w = width_neg;
-    const int32x4_t delta_side = vmulq_n_s32(delta, w_mult[w - 1]);
+    const int32x4_t delta_side = vmulq_n_s32(delta, p->delta_neg_mult);
     const int active = hbd_lpf_active_taps(delta_side, w);
     if (active > 0) {
       const int32x4_t adj0 = hbd_lpf_round_shift11(vmulq_n_s32(delta_side, w));
@@ -1031,7 +1055,7 @@ static INLINE void hbd_lpf_asym_horizontal_4cols(
   }
 
   if (!is_lossless_neg) {
-    const int32x4_t delta_neg = vmulq_n_s32(delta, w_mult[width_neg - 1]);
+    const int32x4_t delta_neg = vmulq_n_s32(delta, p->delta_neg_mult);
     const int active = hbd_lpf_active_taps(delta_neg, width_neg);
     if (active > 0) {
       const int32x4_t adj0 =
@@ -1043,18 +1067,18 @@ static INLINE void hbd_lpf_asym_horizontal_4cols(
         vst1_u16(s - 2 * pitch,
                  hbd_lpf_clip_u16(vaddq_s32(cm2, adj1), v_max));
         for (int i = 2; i < active; i++) {
-          uint16_t *p = s + (-(i + 1)) * pitch;
+          uint16_t *p_row = s + (-(i + 1)) * pitch;
           const int32x4_t cur =
-              vreinterpretq_s32_u32(vmovl_u16(vld1_u16(p)));
+              vreinterpretq_s32_u32(vmovl_u16(vld1_u16(p_row)));
           const int32x4_t adj =
               hbd_lpf_round_shift11(vmulq_n_s32(delta_neg, width_neg - i));
-          vst1_u16(p, hbd_lpf_clip_u16(vaddq_s32(cur, adj), v_max));
+          vst1_u16(p_row, hbd_lpf_clip_u16(vaddq_s32(cur, adj), v_max));
         }
       }
     }
   }
   if (!is_lossless_pos) {
-    const int32x4_t delta_pos = vmulq_n_s32(delta, w_mult[width_pos - 1]);
+    const int32x4_t delta_pos = vmulq_n_s32(delta, p->delta_pos_mult);
     const int active = hbd_lpf_active_taps(delta_pos, width_pos);
     if (active > 0) {
       const int32x4_t adj0 =
@@ -1065,16 +1089,74 @@ static INLINE void hbd_lpf_asym_horizontal_4cols(
             hbd_lpf_round_shift11(vmulq_n_s32(delta_pos, width_pos - 1));
         vst1_u16(s + pitch, hbd_lpf_clip_u16(vsubq_s32(cp1, adj1), v_max));
         for (int i = 2; i < active; i++) {
-          uint16_t *p = s + i * pitch;
+          uint16_t *p_row = s + i * pitch;
           const int32x4_t cur =
-              vreinterpretq_s32_u32(vmovl_u16(vld1_u16(p)));
+              vreinterpretq_s32_u32(vmovl_u16(vld1_u16(p_row)));
           const int32x4_t adj =
               hbd_lpf_round_shift11(vmulq_n_s32(delta_pos, width_pos - i));
-          vst1_u16(p, hbd_lpf_clip_u16(vsubq_s32(cur, adj), v_max));
+          vst1_u16(p_row, hbd_lpf_clip_u16(vsubq_s32(cur, adj), v_max));
         }
       }
     }
   }
+  (void)width;
+}
+
+static INLINE void hbd_lpf_asym_horizontal_4cols(
+    int q_threshold, int width_neg, int width_pos, uint16_t *s, int pitch,
+    int bd, int is_lossless_neg, int is_lossless_pos) {
+  if (width_neg < 1 || width_pos < 1) return;
+  HbdHorizParams params;
+  hbd_lpf_horiz_prepare(q_threshold, width_neg, width_pos, bd, &params);
+  hbd_lpf_asym_horizontal_4cols_prepared(&params, s, pitch, is_lossless_neg,
+                                         is_lossless_pos);
+}
+
+void avm_highbd_lpf_horizontal_generic_pair_neon(
+    uint16_t *s0, uint16_t *s1, int pitch, int filt_width_neg,
+    int filt_width_pos, const uint16_t *q_thresh,
+    const uint16_t *side_thresh, int bd, int is_lossless_neg,
+    int is_lossless_pos) {
+  const int filt_neg = (filt_width_neg >> 1) - 1;
+  const int filter0 = filt_choice_highbd(s0, pitch, filt_width_neg,
+                                         filt_width_pos, *q_thresh,
+                                         *side_thresh, s0 + 4 - 1);
+  const int width_neg0 = AVMMIN(filter0, filt_neg);
+  const int valid0 = filter0 >= 1 && width_neg0 >= 1;
+  const int filter1 = filt_choice_highbd(s1, pitch, filt_width_neg,
+                                         filt_width_pos, *q_thresh,
+                                         *side_thresh, s1 + 4 - 1);
+  const int width_neg1 = AVMMIN(filter1, filt_neg);
+  const int valid1 = filter1 >= 1 && width_neg1 >= 1;
+  if (!valid0 && !valid1) return;
+
+  HbdHorizParams p0, p1;
+  if (!valid0) {
+    hbd_lpf_horiz_prepare(*q_thresh, width_neg1, filter1, bd, &p1);
+    hbd_lpf_asym_horizontal_4cols_prepared(&p1, s1, pitch, is_lossless_neg,
+                                           is_lossless_pos);
+    return;
+  }
+  if (!valid1) {
+    hbd_lpf_horiz_prepare(*q_thresh, width_neg0, filter0, bd, &p0);
+    hbd_lpf_asym_horizontal_4cols_prepared(&p0, s0, pitch, is_lossless_neg,
+                                           is_lossless_pos);
+    return;
+  }
+  if (filter0 == filter1 && width_neg0 == width_neg1) {
+    hbd_lpf_horiz_prepare(*q_thresh, width_neg0, filter0, bd, &p0);
+    hbd_lpf_asym_horizontal_4cols_prepared(&p0, s0, pitch, is_lossless_neg,
+                                           is_lossless_pos);
+    hbd_lpf_asym_horizontal_4cols_prepared(&p0, s1, pitch, is_lossless_neg,
+                                           is_lossless_pos);
+    return;
+  }
+  hbd_lpf_horiz_prepare(*q_thresh, width_neg0, filter0, bd, &p0);
+  hbd_lpf_asym_horizontal_4cols_prepared(&p0, s0, pitch, is_lossless_neg,
+                                         is_lossless_pos);
+  hbd_lpf_horiz_prepare(*q_thresh, width_neg1, filter1, bd, &p1);
+  hbd_lpf_asym_horizontal_4cols_prepared(&p1, s1, pitch, is_lossless_neg,
+                                         is_lossless_pos);
 }
 
 void avm_highbd_lpf_horizontal_generic_neon(

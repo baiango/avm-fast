@@ -46,6 +46,25 @@
   (REDUCED_PRI_STRENGTHS_LVL2 * REDUCED_SEC_STRENGTHS_LVL3)
 #define TOTAL_STRENGTHS (CDEF_PRI_STRENGTHS * CDEF_SEC_STRENGTHS)
 
+typedef struct {
+  const uint64_t *y;
+  const uint64_t *uv;
+  const uint64_t *min_y;
+  const uint64_t *min_uv;
+  uint64_t *best;
+  uint64_t *suffix;
+  int idx0[TOTAL_STRENGTHS];
+  int idx1[TOTAL_STRENGTHS];
+  int pos0[TOTAL_STRENGTHS];
+  int pos1[TOTAL_STRENGTHS];
+  int n0;
+  int n1;
+  int sb_count;
+  int stride;
+  int seed_y;
+  int seed_uv;
+} CdefDualCols;
+
 static const int priconv_lvl1[REDUCED_PRI_STRENGTHS_LVL1] = { 0, 1, 2,  3,
                                                               5, 7, 10, 13 };
 static const int priconv_lvl2[REDUCED_PRI_STRENGTHS_LVL2] = { 0, 2, 4, 8, 14 };
@@ -164,35 +183,36 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
 /* Search for the best luma+chroma strength to add as an option, knowing we
    already selected nb_strengths options. */
 static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
-                                uint64_t (**mse)[TOTAL_STRENGTHS], int sb_count,
-                                CDEF_PICK_METHOD pick_method,
-                                const uint64_t *best_sb,
-                                const uint8_t *keep0, const uint8_t *keep1) {
-  uint64_t tot_mse[TOTAL_STRENGTHS][TOTAL_STRENGTHS];
-  DECLARE_ALIGNED(32, uint64_t, uv_packed[TOTAL_STRENGTHS]);
-  int idx0[TOTAL_STRENGTHS];
-  int idx1[TOTAL_STRENGTHS];
-  int n0 = 0;
-  int n1 = 0;
+                                const CdefDualCols *cols,
+                                const uint64_t *best_sb) {
+  const int sb_count = cols->sb_count;
+  const int stride = cols->stride;
+  const int n0 = cols->n0;
+  const int n1 = cols->n1;
+  const int *const idx0 = cols->idx0;
+  const int *const idx1 = cols->idx1;
+  const uint64_t *const ycols = cols->y;
+  const uint64_t *const uvcols = cols->uv;
   int i, j;
   uint64_t best_tot_mse = (uint64_t)1 << 63;
   int best_id0 = 0;
   int best_id1 = 0;
-  const int total_strengths = nb_cdef_strengths[pick_method];
-  for (j = 0; j < total_strengths; j++) {
-    if (keep0[j]) idx0[n0++] = j;
-    if (keep1[j]) idx1[n1++] = j;
-  }
   if (nb_strengths == 0) {
     uint64_t tot_y[TOTAL_STRENGTHS];
     uint64_t tot_uv[TOTAL_STRENGTHS];
     memset(tot_y, 0, sizeof(tot_y));
     memset(tot_uv, 0, sizeof(tot_uv));
-    for (i = 0; i < sb_count; i++) {
-      const uint64_t *const row0 = mse[0][i];
-      const uint64_t *const row1 = mse[1][i];
-      for (j = 0; j < n0; j++) tot_y[j] += row0[idx0[j]];
-      for (j = 0; j < n1; j++) tot_uv[j] += row1[idx1[j]];
+    for (j = 0; j < n0; j++) {
+      const uint64_t *const row = ycols + (size_t)j * stride;
+      uint64_t sum = 0;
+      for (i = 0; i < sb_count; i++) sum += row[i];
+      tot_y[j] = sum;
+    }
+    for (j = 0; j < n1; j++) {
+      const uint64_t *const row = uvcols + (size_t)j * stride;
+      uint64_t sum = 0;
+      for (i = 0; i < sb_count; i++) sum += row[i];
+      tot_uv[j] = sum;
     }
     int best_y = 0;
     int best_uv = 0;
@@ -206,70 +226,104 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
     lev1[0] = idx1[best_uv];
     return tot_y[best_y] + tot_uv[best_uv];
   }
-  uint64_t baseline = 0;
-  for (j = 0; j < n0; j++) memset(tot_mse[j], 0, n1 * sizeof(tot_mse[0][0]));
+  /* Per-block minimum error of the already selected options.  The greedy
+     caller updates it as pairs are appended; any other caller (such as the
+     refinement loop after shifting the prefix) passes NULL so the selected
+     set is rescanned exactly. */
+  uint64_t *const best_mse = cols->best;
   for (i = 0; i < sb_count; i++) {
-    int gi;
-    uint64_t best_mse;
-    /* Find best mse among already selected options.  The greedy caller
-       updates this minimum as pairs are appended; any other caller (such as
-       the refinement loop after shifting the prefix) passes NULL so the
-       selected set is rescanned exactly. */
+    uint64_t bm;
     if (best_sb != NULL) {
-      best_mse = best_sb[i];
+      bm = best_sb[i];
     } else {
-      best_mse = (uint64_t)1 << 63;
-      for (gi = 0; gi < nb_strengths; gi++) {
-        uint64_t curr = mse[0][i][lev0[gi]];
-        curr += mse[1][i][lev1[gi]];
-        if (curr < best_mse) {
-          best_mse = curr;
-        }
+      bm = (uint64_t)1 << 63;
+      for (int gi = 0; gi < nb_strengths; gi++) {
+        const uint64_t curr =
+            ycols[(size_t)cols->pos0[lev0[gi]] * stride + i] +
+            uvcols[(size_t)cols->pos1[lev1[gi]] * stride + i];
+        if (curr < bm) bm = curr;
       }
     }
-    baseline += best_mse;
-    /* Accumulate only UV savings that can beat best_mse for each Y row.
-       Savings are accumulated as wrapping subtractions from zero and the
-       baseline is added afterwards, exactly as before.  On AArch64 the
-       saturating subtraction produces the per-lane "max(limit - uv, 0)"
-       value branchlessly in two 64-bit lanes. */
-    const uint64_t *uv_row;
-    if (n1 == total_strengths) {
-      uv_row = mse[1][i];
-    } else {
-      const uint64_t *const src_row = mse[1][i];
-      for (j = 0; j < n1; j++) uv_packed[j] = src_row[idx1[j]];
-      uv_row = uv_packed;
-    }
-    for (int jp = 0; jp < n0; jp++) {
-      const uint64_t y = mse[0][i][idx0[jp]];
-      if (y >= best_mse) continue;
-      const uint64_t limit = best_mse - y;
-      uint64_t *const row = tot_mse[jp];
-      int k = 0;
-#if defined(__aarch64__)
-      const uint64x2_t vlimit = vdupq_n_u64(limit);
-      for (; k + 2 <= n1; k += 2) {
-        const uint64x2_t vuv = vld1q_u64(uv_row + k);
-        const uint64x2_t vrow = vld1q_u64(row + k);
-        const uint64x2_t saving = vqsubq_u64(vlimit, vuv);
-        vst1q_u64(row + k, vsubq_u64(vrow, saving));
+    best_mse[i] = bm;
+  }
+  /* Suffix lower bounds: for any remaining block the filter cannot beat the
+     zero-cost sum of independent minimum luma and chroma errors.  A candidate
+     pair whose accumulated total plus this suffix floor already reaches the
+     incumbent cannot win, including ties (the earlier pair wins). */
+  uint64_t *const suffix = cols->suffix;
+  const uint64_t *const min_y = cols->min_y;
+  const uint64_t *const min_uv = cols->min_uv;
+  suffix[sb_count] = 0;
+  uint64_t acc = 0;
+  for (i = sb_count - 1; i >= 0; i--) {
+    const uint64_t bm = best_mse[i];
+    const uint64_t my = min_y[i];
+    const uint64_t mu = min_uv[i];
+    uint64_t max_saving = 0;
+    if (my < bm && mu < bm - my) max_saving = bm - my - mu;
+    acc += bm - max_saving;
+    suffix[i] = acc;
+  }
+  /* Seed the incumbent with the pair of independently best-summed columns so
+     the suffix bound prunes from the start while preserving row-major tie
+     preference. */
+  const int ncols = n1;
+  const int seed_j = cols->seed_y;
+  const int seed_k = cols->seed_uv;
+  const int seed_pos = seed_j * ncols + seed_k;
+  uint64_t seed_total = 0;
+  {
+    const uint64_t *const sy = ycols + (size_t)seed_j * stride;
+    const uint64_t *const su = uvcols + (size_t)seed_k * stride;
+    for (i = 0; i < sb_count; i++) {
+      const uint64_t bm = best_mse[i];
+      const uint64_t y = sy[i];
+      uint64_t saving = 0;
+      if (y < bm) {
+        const uint64_t limit = bm - y;
+        const uint64_t uv = su[i];
+        if (uv < limit) saving = limit - uv;
       }
-#endif
-      for (; k < n1; k++) {
-        const uint64_t uv = uv_row[k];
-        if (uv < limit) row[k] -= (limit - uv);
-      }
+      seed_total += bm - saving;
     }
   }
+  int best_pos = -1;
+  if (seed_total < best_tot_mse) {
+    best_tot_mse = seed_total;
+    best_id0 = idx0[seed_j];
+    best_id1 = idx1[seed_k];
+    best_pos = seed_pos;
+  }
   for (int jp = 0; jp < n0; jp++) {
-    uint64_t *const row = tot_mse[jp];
+    const uint64_t *const yrow = ycols + (size_t)jp * stride;
     for (int kp = 0; kp < n1; kp++) {
-      row[kp] += baseline;
-      if (row[kp] < best_tot_mse) {
-        best_tot_mse = row[kp];
+      const int pos = jp * ncols + kp;
+      if (pos == seed_pos) continue;
+      const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
+      uint64_t total = 0;
+      for (i = 0; i < sb_count; i++) {
+        const uint64_t bm = best_mse[i];
+        const uint64_t y = yrow[i];
+        uint64_t saving = 0;
+        if (y < bm) {
+          const uint64_t limit = bm - y;
+          const uint64_t uv = uvrow[i];
+          if (uv < limit) saving = limit - uv;
+        }
+        total += bm - saving;
+        const uint64_t lb = total + suffix[i + 1];
+        if (lb > best_tot_mse ||
+            (lb == best_tot_mse && (best_pos < 0 || pos > best_pos))) {
+          break;
+        }
+      }
+      if (i == sb_count &&
+          (total < best_tot_mse ||
+           (total == best_tot_mse && best_pos >= 0 && pos < best_pos))) {
+        best_tot_mse = total;
         best_id0 = idx0[jp];
         best_id1 = idx1[kp];
+        best_pos = pos;
       }
     }
   }
@@ -308,14 +362,10 @@ static uint64_t joint_strength_search(int *best_lev, int nb_strengths,
 /* Search for the set of luma+chroma strengths that minimizes mse. */
 static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
                                            int nb_strengths,
-                                           uint64_t (**mse)[TOTAL_STRENGTHS],
-                                           int sb_count,
-                                           CDEF_PICK_METHOD pick_method,
+                                           const CdefDualCols *cols,
                                            const int *greedy_lev0,
                                            const int *greedy_lev1,
-                                           const uint64_t *greedy_cost,
-                                           const uint8_t *keep0,
-                                           const uint8_t *keep1) {
+                                           const uint64_t *greedy_cost) {
   uint64_t best_tot_mse = greedy_cost[nb_strengths - 1];
   int i;
   memcpy(best_lev0, greedy_lev0, nb_strengths * sizeof(best_lev0[0]));
@@ -357,8 +407,8 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
       best_lev0[j] = best_lev0[j + 1];
       best_lev1[j] = best_lev1[j + 1];
     }
-    best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1, mse,
-                                   sb_count, pick_method, NULL, keep0, keep1);
+    best_tot_mse =
+        search_one_dual(best_lev0, best_lev1, nb_strengths - 1, cols, NULL);
     memcpy(lev0_hist[i + 1], best_lev0, nb_strengths * sizeof(best_lev0[0]));
     memcpy(lev1_hist[i + 1], best_lev1, nb_strengths * sizeof(best_lev1[0]));
     cost_hist[i + 1] = best_tot_mse;
@@ -1090,9 +1140,91 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     keep0[j] = 1;
     keep1[j] = 1;
   }
+  CdefDualCols dual_cols;
+  memset(&dual_cols, 0, sizeof(dual_cols));
+  uint64_t *dual_buf = NULL;
   if (num_planes > 1) {
     prune_dominated_strengths(mse[0], sb_count, total_strengths, keep0);
     prune_dominated_strengths(mse[1], sb_count, total_strengths, keep1);
+    for (int j = 0; j < TOTAL_STRENGTHS; j++) {
+      dual_cols.pos0[j] = -1;
+      dual_cols.pos1[j] = -1;
+    }
+    for (int j = 0; j < total_strengths; j++) {
+      if (keep0[j]) {
+        dual_cols.pos0[j] = dual_cols.n0;
+        dual_cols.idx0[dual_cols.n0++] = j;
+      }
+      if (keep1[j]) {
+        dual_cols.pos1[j] = dual_cols.n1;
+        dual_cols.idx1[dual_cols.n1++] = j;
+      }
+    }
+    const int stride = sb_count > 0 ? sb_count : 1;
+    dual_cols.stride = stride;
+    dual_cols.sb_count = sb_count;
+    const int n0 = dual_cols.n0;
+    const int n1 = dual_cols.n1;
+    dual_buf = avm_malloc(((size_t)(n0 + n1 + 4) * stride + 1) *
+                          sizeof(*dual_buf));
+    uint64_t *p = dual_buf;
+    dual_cols.y = p;
+    p += (size_t)n0 * stride;
+    dual_cols.uv = p;
+    p += (size_t)n1 * stride;
+    dual_cols.min_y = p;
+    p += stride;
+    dual_cols.min_uv = p;
+    p += stride;
+    dual_cols.best = p;
+    p += stride;
+    dual_cols.suffix = p;
+    for (int jp = 0; jp < n0; jp++) {
+      const int j = dual_cols.idx0[jp];
+      uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
+      for (int s = 0; s < sb_count; s++) row[s] = mse[0][s][j];
+    }
+    for (int kp = 0; kp < n1; kp++) {
+      const int j = dual_cols.idx1[kp];
+      uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
+      for (int s = 0; s < sb_count; s++) row[s] = mse[1][s][j];
+    }
+    uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
+    uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
+    for (int s = 0; s < sb_count; s++) {
+      uint64_t my = dual_cols.y[s];
+      uint64_t mu = dual_cols.uv[s];
+      for (int jp = 1; jp < n0; jp++) {
+        const uint64_t v = dual_cols.y[(size_t)jp * stride + s];
+        if (v < my) my = v;
+      }
+      for (int kp = 1; kp < n1; kp++) {
+        const uint64_t v = dual_cols.uv[(size_t)kp * stride + s];
+        if (v < mu) mu = v;
+      }
+      min_y[s] = my;
+      min_uv[s] = mu;
+    }
+    uint64_t best_sum_y = UINT64_MAX;
+    uint64_t best_sum_uv = UINT64_MAX;
+    for (int jp = 0; jp < n0; jp++) {
+      uint64_t sum = 0;
+      const uint64_t *const row = dual_cols.y + (size_t)jp * stride;
+      for (int s = 0; s < sb_count; s++) sum += row[s];
+      if (sum < best_sum_y) {
+        best_sum_y = sum;
+        dual_cols.seed_y = jp;
+      }
+    }
+    for (int kp = 0; kp < n1; kp++) {
+      uint64_t sum = 0;
+      const uint64_t *const row = dual_cols.uv + (size_t)kp * stride;
+      for (int s = 0; s < sb_count; s++) sum += row[s];
+      if (sum < best_sum_uv) {
+        best_sum_uv = sum;
+        dual_cols.seed_uv = kp;
+      }
+    }
   }
 
   /* The greedy additions are prefixes of one sequence shared by all strength
@@ -1104,9 +1236,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     uint64_t *best_sb =
         avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*best_sb));
     for (int i = 0; i < 8; i++) {
-      greedy_cost[i] =
-          search_one_dual(greedy_lev0, greedy_lev1, i, mse, sb_count,
-                          pick_method, i == 0 ? NULL : best_sb, keep0, keep1);
+      greedy_cost[i] = search_one_dual(greedy_lev0, greedy_lev1, i,
+                                       &dual_cols, i == 0 ? NULL : best_sb);
       if (i == 0) {
         for (int s = 0; s < sb_count; s++) {
           best_sb[s] = mse[0][s][greedy_lev0[0]] + mse[1][s][greedy_lev1[0]];
@@ -1156,8 +1287,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     uint64_t tot_mse;
     if (num_planes > 1) {
       tot_mse = joint_strength_search_dual(
-          best_lev0, best_lev1, nb_strengths, mse, sb_count, pick_method,
-          greedy_lev0, greedy_lev1, greedy_cost, keep0, keep1);
+          best_lev0, best_lev1, nb_strengths, &dual_cols, greedy_lev0,
+          greedy_lev1, greedy_cost);
     } else {
       tot_mse = joint_strength_search(best_lev0, nb_strengths, mse[0], sb_count,
                                       pick_method, greedy_lev0, greedy_cost);
@@ -1416,6 +1547,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       (cdef_info->nb_cdef_strengths > 1 || cdef_info->cdef_strengths[0] ||
        cdef_info->cdef_uv_strengths[0]);
 
+  if (dual_buf) avm_free(dual_buf);
   avm_free(mse[0]);
   avm_free(mse[1]);
   avm_free(sim_gi);

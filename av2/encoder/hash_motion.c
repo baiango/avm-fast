@@ -31,6 +31,7 @@
 // need to know the table layout.
 typedef struct {
   block_hash *size_records[1 << kBlockSizeBits];
+  size_t size_capacity[1 << kBlockSizeBits];
   uint32_t *bucket_offset;
   uint32_t *bucket_count;
   uint32_t *occupied;
@@ -227,18 +228,14 @@ void av2_hash_table_init(IntraBCHashInfo *intrabc_hash_info) {
     av2_crc_calculator_init(&intrabc_hash_info->crc_calculator1, 24, 0x5D6DCB);
     av2_crc_calculator_init(&intrabc_hash_info->crc_calculator2, 24, 0x864CFB);
     intrabc_hash_info->g_crc_initialized = 1;
+    intrabc_hash_info->intrabc_hash_table.p_lookup_table = NULL;
   }
-  intrabc_hash_info->intrabc_hash_table.p_lookup_table = NULL;
 }
 
 void av2_hash_table_clear_all(hash_table *p_hash_table) {
   hash_table_impl *impl = hash_table_get_impl(p_hash_table);
   if (impl == NULL) {
     return;
-  }
-  for (int i = 0; i < (1 << kBlockSizeBits); i++) {
-    avm_free(impl->size_records[i]);
-    impl->size_records[i] = NULL;
   }
   const uint32_t keys_per_size = 1u << kSrcBits;
   for (int s = 0; s < (1 << kBlockSizeBits); s++) {
@@ -265,6 +262,11 @@ void av2_hash_table_destroy(hash_table *p_hash_table) {
     return;
   }
   av2_hash_table_clear_all(p_hash_table);
+  for (int i = 0; i < (1 << kBlockSizeBits); i++) {
+    avm_free(impl->size_records[i]);
+    impl->size_records[i] = NULL;
+    impl->size_capacity[i] = 0;
+  }
   avm_free(impl->alt_counts);
   avm_free(impl->bucket_offset);
   avm_free(impl->bucket_count);
@@ -734,12 +736,19 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   }
   impl->occupied_begin[size_index] = occupied_begin;
   impl->occupied_num[size_index] = impl->num_occupied - occupied_begin;
-  avm_free(impl->size_records[size_index]);
-  impl->size_records[size_index] = NULL;
   if (call_total == 0) return;
-  block_hash *const records = (block_hash *)avm_malloc(
-      (size_t)call_total * sizeof(block_hash));
-  impl->size_records[size_index] = records;
+  if ((size_t)call_total > impl->size_capacity[size_index]) {
+    size_t new_capacity = impl->size_capacity[size_index]
+                              ? impl->size_capacity[size_index]
+                              : 1024;
+    while (new_capacity < (size_t)call_total) new_capacity *= 2;
+    block_hash *const grown =
+        (block_hash *)avm_malloc(new_capacity * sizeof(block_hash));
+    avm_free(impl->size_records[size_index]);
+    impl->size_records[size_index] = grown;
+    impl->size_capacity[size_index] = new_capacity;
+  }
+  block_hash *const records = impl->size_records[size_index];
 
   // The map is filled column-major (x outer, y inner) while the hash planes
   // are stored row-major. Read 32 adjacent columns at a time into a

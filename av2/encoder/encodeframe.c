@@ -2503,10 +2503,7 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
         (frame_probs->warped_probs[update_type] + new_prob) >> 1;
   }
 
-  if ((!is_stat_generation_stage(cpi) && av2_use_hash_me(cpi)) ||
-      hash_table_created) {
-    av2_hash_table_destroy(&intrabc_hash_info->intrabc_hash_table);
-  }
+  (void)hash_table_created;
 }
 
 /*!\brief Setup reference frame buffers and encode a frame

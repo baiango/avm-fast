@@ -2544,12 +2544,18 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           ? 0
           : (MV_PRECISION_ONE_PEL - ms_params->mv_cost_params.pb_mv_precision);
   const int prec_multiplier = (1 << prec_shift);
+  const int max_radius =
+      cfg->num_search_steps > 0 ? cfg->radius[cfg->num_search_steps - 1] : 0;
+  const long long max_site_delta =
+      (long long)max_radius *
+      ((ref_stride > 0 ? ref_stride : -ref_stride) + 1) * prec_multiplier;
   const int use_site_offsets =
-      (prec_multiplier == 1) && (cfg->stride == ref_stride);
+      (cfg->stride == ref_stride) && max_site_delta <= INT_MAX;
   const int is_local_ibc = ms_params->is_intra_mode &&
                            ms_params->cm->features.allow_local_intrabc;
   const int fast_unit_inter =
-      !mask && !second_pred && use_site_offsets && !is_local_ibc;
+      !mask && !second_pred && use_site_offsets && prec_multiplier == 1 &&
+      !is_local_ibc;
   const int cacheable = !mask && !second_pred && sad_cache != NULL;
   static int thin_diag_enabled_cache = -1;
   if (thin_diag_enabled_cache < 0) {
@@ -2696,8 +2702,9 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         const int row = s->mv.row * prec_multiplier;
         const int col = s->mv.col * prec_multiplier;
         block_offset[pending] =
-            use_site_offsets ? best_address + s->offset
-                             : best_address + row * ref_stride + col;
+            use_site_offsets
+                ? best_address + s->offset * prec_multiplier
+                : best_address + row * ref_stride + col;
         group_mv[pending].row = best_mv->row + row;
         group_mv[pending].col = best_mv->col + col;
         group_idx[pending] = idx;
@@ -2791,9 +2798,12 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
 
           FULLPEL_MV group_mv[4];
           for (j = 0; j < 4; j++) {
-            block_offset[j] = best_address + site[idx + j].offset;
-            group_mv[j].row = best_mv->row + site[idx + j].mv.row;
-            group_mv[j].col = best_mv->col + site[idx + j].mv.col;
+            block_offset[j] =
+                best_address + site[idx + j].offset * prec_multiplier;
+            group_mv[j].row =
+                best_mv->row + site[idx + j].mv.row * prec_multiplier;
+            group_mv[j].col =
+                best_mv->col + site[idx + j].mv.col * prec_multiplier;
           }
 
           if (cacheable) {
@@ -2817,8 +2827,8 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           for (j = 0; j < 4; j++) {
             if (sads[j] < bestsad) {
               const FULLPEL_MV this_mv = {
-                best_mv->row + site[idx + j].mv.row,
-                best_mv->col + site[idx + j].mv.col
+                best_mv->row + site[idx + j].mv.row * prec_multiplier,
+                best_mv->col + site[idx + j].mv.col * prec_multiplier
               };
               diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
                                    &best_site, idx + j, &second_best);
@@ -2927,7 +2937,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
 
         const uint16_t *const check_here =
             use_site_offsets
-                ? best_address + site[idx].offset
+                ? best_address + site[idx].offset * prec_multiplier
                 : best_address +
                       ((site[idx].mv.row * prec_multiplier) * ref_stride +
                        (site[idx].mv.col * prec_multiplier));
@@ -3067,9 +3077,9 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         *second_best_mv = *best_mv;
       }
       if (use_site_offsets) {
-        best_mv->row += site[best_site].mv.row;
-        best_mv->col += site[best_site].mv.col;
-        best_address += site[best_site].offset;
+        best_mv->row += site[best_site].mv.row * prec_multiplier;
+        best_mv->col += site[best_site].mv.col * prec_multiplier;
+        best_address += site[best_site].offset * prec_multiplier;
       } else {
         best_mv->row += (site[best_site].mv.row * prec_multiplier);
         best_mv->col += (site[best_site].mv.col * prec_multiplier);

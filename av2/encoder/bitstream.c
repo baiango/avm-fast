@@ -2511,6 +2511,17 @@ static AVM_INLINE void write_mbmi_b(AV2_COMP *cpi, avm_writer *w) {
   }
 }
 
+static AVM_INLINE void prefetch_txb_coeffs(const MACROBLOCK *const x,
+                                           int plane, int block) {
+  const CB_COEFF_BUFFER *const cb = x->cb_coef_buff;
+  const int cb_offset = x->mbmi_ext_frame->cb_offset[plane];
+  const int txb_offset = cb_offset / (TX_SIZE_W_MIN * TX_SIZE_H_MIN);
+  __builtin_prefetch(cb->eobs[plane] + txb_offset + block, 0, 1);
+  __builtin_prefetch(cb->bobs[plane] + txb_offset + block, 0, 1);
+  __builtin_prefetch(cb->entropy_ctx[plane] + txb_offset + block, 0, 1);
+  __builtin_prefetch(cb->tcoeff[plane] + cb_offset + BLOCK_OFFSET(block), 0, 1);
+}
+
 static AVM_INLINE void write_inter_txb_coeff(
     AV2_COMMON *const cm, MACROBLOCK *const x, MB_MODE_INFO *const mbmi,
     avm_writer *w, const TokenExtra **tok, const TokenExtra *const tok_end,
@@ -2539,6 +2550,19 @@ static AVM_INLINE void write_inter_txb_coeff(
 
   for (int blk_row = row >> ss_y; blk_row < unit_height; blk_row += bkh) {
     for (int blk_col = col >> ss_x; blk_col < unit_width; blk_col += bkw) {
+      const int next_col = blk_col + bkw;
+      if (next_col < unit_width || blk_row + bkh < unit_height) {
+        const int next_row = next_col < unit_width ? blk_row : blk_row + bkh;
+        const int next_col_in_plane =
+            next_col < unit_width ? next_col : (col >> ss_x);
+        prefetch_txb_coeffs(x, plane, block[plane] + step);
+        if (plane == AVM_PLANE_V && is_cctx_allowed(cm, xd)) {
+          prefetch_txb_coeffs(x, AVM_PLANE_U, block[AVM_PLANE_U] + step);
+        }
+        const int next_index = av2_get_txb_size_index(
+            plane_bsize, next_row, next_col_in_plane);
+        __builtin_prefetch(&mbmi->tx_partition_type[next_index], 0, 1);
+      }
       if (plane == AVM_PLANE_V && is_cctx_allowed(cm, xd)) {
         pack_txb_tokens(w, cm, x, tok, tok_end, xd, mbmi, AVM_PLANE_U,
                         plane_bsize, cm->seq_params.bit_depth,

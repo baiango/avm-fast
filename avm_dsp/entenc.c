@@ -16,6 +16,9 @@
 #include <assert.h>
 #include "avm_dsp/entenc.h"
 #include "avm_dsp/prob.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #if OD_MEASURE_EC_OVERHEAD
 #if !defined(M_LOG2E)
@@ -412,6 +415,16 @@ static unsigned char *od_ec_enc_done_impl(od_ec_enc *enc, unsigned char *dst,
   /*Perform carry propagation.*/
   c = 0;
   while (offs > 0) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (c == 0 && offs >= 8) {
+      const uint16x8_t v = vld1q_u16(buf + offs - 8);
+      if (vmaxvq_u16(v) <= 255) {
+        vst1_u8(out + offs - 8, vmovn_u16(v));
+        offs -= 8;
+        continue;
+      }
+    }
+#endif
     offs--;
     c = buf[offs] + c;
     out[offs] = (unsigned char)c;

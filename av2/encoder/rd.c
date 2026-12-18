@@ -2200,10 +2200,10 @@ void av2_mv_pred(const AV2_COMP *cpi, MACROBLOCK *x, uint16_t *ref_y_buffer,
   const MV_REFERENCE_FRAME ref_frames[2] = { ref_frame, NONE_FRAME };
 
   const MB_MODE_INFO *mbmi = x->e_mbd.mi[0];
-  const int_mv ref_mv =
-      av2_get_ref_mv_from_stack(0, ref_frames, 0, x->mbmi_ext, mbmi);
-  const int_mv ref_mv1 =
-      av2_get_ref_mv_from_stack(0, ref_frames, 1, x->mbmi_ext, mbmi);
+  RefMvStackView stack_view;
+  av2_bind_ref_mv_stack(&stack_view, 0, ref_frames, x->mbmi_ext, mbmi);
+  const int_mv ref_mv = av2_get_ref_mv_from_view(&stack_view, 0);
+  const int_mv ref_mv1 = av2_get_ref_mv_from_view(&stack_view, 1);
   MV pred_mv[MAX_MV_REF_CANDIDATES + 1];
   int num_mv_refs = 0;
   pred_mv[num_mv_refs++] = ref_mv.as_mv;

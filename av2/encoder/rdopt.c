@@ -1591,13 +1591,14 @@ static int64_t handle_newmv(const AV2_COMP *const cpi, MACROBLOCK *const x,
         const MV ref_mv = av2_get_ref_mv(x, ref_idx).as_mv;
         int near_diff = INT_MAX;
         int near_idx = -1;
+        RefMvStackView stack_view;
+        av2_bind_ref_mv_stack(&stack_view, ref_idx, mbmi->ref_frame,
+                              x->mbmi_ext, mbmi);
         for (int idx = 0; idx < mbmi->ref_mv_idx[ref_idx]; ++idx) {
           if (!args->single_newmv_valid[pb_mv_precision][idx][refs[0]])
             continue;
           const MV prev_ref_mv =
-              av2_get_ref_mv_from_stack(ref_idx, mbmi->ref_frame, idx,
-                                        x->mbmi_ext, mbmi)
-                  .as_mv;
+              av2_get_ref_mv_from_view(&stack_view, idx).as_mv;
           const int ref_mv_diff = AVMMAX(abs(ref_mv.row - prev_ref_mv.row),
                                          abs(ref_mv.col - prev_ref_mv.col));
           if (ref_mv_diff < near_diff) {
@@ -1650,10 +1651,12 @@ static int64_t handle_newmv(const AV2_COMP *const cpi, MACROBLOCK *const x,
         int best_match = -1;
         MV best_mv1 = { 0 };
         assert(ref_idx == 0);
+        RefMvStackView stack_view;
+        av2_bind_ref_mv_stack(&stack_view, ref_idx, mbmi->ref_frame,
+                              x->mbmi_ext, mbmi);
         for (int idx = 0; idx < mbmi->ref_mv_idx[ref_idx]; ++idx) {
-          MV prev_ref_mv = av2_get_ref_mv_from_stack(ref_idx, mbmi->ref_frame,
-                                                     idx, x->mbmi_ext, mbmi)
-                               .as_mv;
+          MV prev_ref_mv =
+              av2_get_ref_mv_from_view(&stack_view, idx).as_mv;
           const int ref_mv_diff = AVMMAX(abs(ref_mv.row - prev_ref_mv.row),
                                          abs(ref_mv.col - prev_ref_mv.col));
 

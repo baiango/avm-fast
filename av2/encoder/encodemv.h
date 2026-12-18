@@ -53,6 +53,55 @@ int_mv av2_get_ref_mv_from_stack(int ref_idx,
                                  const MB_MODE_INFO_EXT *mbmi_ext,
                                  const MB_MODE_INFO *mbmi);
 
+// A bound reference-MV stack slice for repeated DRL queries with one fixed
+// reference type.  TIP and out-of-range resolution still consult the context.
+typedef struct RefMvStackView {
+  const CANDIDATE_MV *stack;
+  const MB_MODE_INFO_EXT *mbmi_ext;
+  int ref_mv_count;
+  int8_t ref_frame_type;
+  int8_t ref_idx;
+  uint8_t is_inter_pair;
+  uint8_t use_comp_mv;
+  uint8_t is_tip;
+} RefMvStackView;
+
+static INLINE void av2_bind_ref_mv_stack(RefMvStackView *view, int ref_idx,
+                                         const MV_REFERENCE_FRAME *ref_frame,
+                                         const MB_MODE_INFO_EXT *mbmi_ext,
+                                         const MB_MODE_INFO *mbmi) {
+  const int8_t ref_frame_type = av2_ref_frame_type(ref_frame);
+  const int has_second = has_second_drl(mbmi);
+  view->mbmi_ext = mbmi_ext;
+  view->ref_frame_type = ref_frame_type;
+  view->ref_idx = (int8_t)ref_idx;
+  view->stack = has_second ? mbmi_ext->ref_mv_stack[ref_frame[ref_idx]]
+                           : mbmi_ext->ref_mv_stack[ref_frame_type];
+  view->is_inter_pair = (uint8_t)is_inter_ref_frame(ref_frame[1]);
+  view->use_comp_mv = (uint8_t)(ref_idx && !has_second);
+  view->is_tip = (uint8_t)is_tip_ref_frame(ref_frame_type);
+  view->ref_mv_count = mbmi_ext->ref_mv_count[ref_frame_type];
+}
+
+static INLINE int_mv av2_get_ref_mv_from_view(const RefMvStackView *view,
+                                              int ref_mv_idx) {
+  if (view->is_inter_pair) {
+    assert(view->ref_idx == 0 || view->ref_idx == 1);
+    return view->use_comp_mv ? view->stack[ref_mv_idx].comp_mv
+                             : view->stack[ref_mv_idx].this_mv;
+  }
+  assert(view->ref_idx == 0);
+  if (ref_mv_idx < view->ref_mv_count) {
+    return view->stack[ref_mv_idx].this_mv;
+  } else if (view->is_tip) {
+    int_mv zero_mv;
+    zero_mv.as_int = 0;
+    return zero_mv;
+  } else {
+    return view->mbmi_ext->global_mvs[view->ref_frame_type];
+  }
+}
+
 int_mv av2_find_best_ref_mv_from_stack(const MB_MODE_INFO_EXT *mbmi_ext,
                                        const MB_MODE_INFO *mbmi,
                                        MV_REFERENCE_FRAME ref_frame,

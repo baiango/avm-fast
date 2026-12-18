@@ -851,28 +851,9 @@ int_mv av2_get_ref_mv_from_stack(int ref_idx,
                                  int ref_mv_idx,
                                  const MB_MODE_INFO_EXT *mbmi_ext,
                                  const MB_MODE_INFO *mbmi) {
-  const int8_t ref_frame_type = av2_ref_frame_type(ref_frame);
-  const CANDIDATE_MV *curr_ref_mv_stack =
-      has_second_drl(mbmi) ? mbmi_ext->ref_mv_stack[ref_frame[ref_idx]]
-                           : mbmi_ext->ref_mv_stack[ref_frame_type];
-
-  if (is_inter_ref_frame(ref_frame[1])) {
-    assert(ref_idx == 0 || ref_idx == 1);
-    return ref_idx && !has_second_drl(mbmi)
-               ? curr_ref_mv_stack[ref_mv_idx].comp_mv
-               : curr_ref_mv_stack[ref_mv_idx].this_mv;
-  }
-
-  assert(ref_idx == 0);
-  if (ref_mv_idx < mbmi_ext->ref_mv_count[ref_frame_type]) {
-    return curr_ref_mv_stack[ref_mv_idx].this_mv;
-  } else if (is_tip_ref_frame(ref_frame_type)) {
-    int_mv zero_mv;
-    zero_mv.as_int = 0;
-    return zero_mv;
-  } else {
-    return mbmi_ext->global_mvs[ref_frame_type];
-  }
+  RefMvStackView view;
+  av2_bind_ref_mv_stack(&view, ref_idx, ref_frame, mbmi_ext, mbmi);
+  return av2_get_ref_mv_from_view(&view, ref_mv_idx);
 }
 
 int_mv av2_get_ref_mv(const MACROBLOCK *x, int ref_idx) {
@@ -906,8 +887,10 @@ int_mv av2_find_best_ref_mv_from_stack(const MB_MODE_INFO_EXT *mbmi_ext,
   bool found_ref_mv = false;
   MV_REFERENCE_FRAME ref_frames[2] = { ref_frame, NONE_FRAME };
   int range = AVMMIN(mbmi_ext->ref_mv_count[ref_frame], MAX_REF_MV_STACK_SIZE);
+  RefMvStackView view;
+  av2_bind_ref_mv_stack(&view, 0, ref_frames, mbmi_ext, mbmi);
   for (int i = 0; i < range; i++) {
-    mv = av2_get_ref_mv_from_stack(0, ref_frames, i, mbmi_ext, mbmi);
+    mv = av2_get_ref_mv_from_view(&view, i);
     if (mv.as_int != 0 && mv.as_int != INVALID_MV) {
       found_ref_mv = true;
       break;

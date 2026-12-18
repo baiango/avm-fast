@@ -179,14 +179,14 @@ static AVM_FORCE_INLINE int get_br_lf_cost_tcq_uv(tran_low_t level) {
 
 // Calculate the cost of low range of a coeff in low-freq region
 static AVM_FORCE_INLINE int get_br_lf_cost_tcq(tran_low_t level,
-                                               const int *coeff_lps) {
+                                               const int16_t *coeff_lps) {
   const int base_range = get_low_range(level, 1);
   if (base_range < COEFF_BASE_RANGE - 1) return coeff_lps[base_range];
   return coeff_lps[base_range] + get_golomb_cost_tcq(level, 1);
 }
 
 // Calculate the cost of low range of a coeff in non-low-freq region
-static INLINE int get_br_cost_tcq(tran_low_t level, const int *coeff_lps) {
+static INLINE int get_br_cost_tcq(tran_low_t level, const int16_t *coeff_lps) {
   const int base_range = get_low_range(level, 0);
   if (base_range < COEFF_BASE_RANGE - 1) return coeff_lps[base_range];
   return coeff_lps[base_range] + get_golomb_cost_tcq(level, 0);

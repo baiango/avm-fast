@@ -1037,7 +1037,7 @@ static INLINE void store_u16x4(uint16_t *dst, uint16_t v0, uint16_t v1,
   memcpy(dst, tmp, sizeof(tmp));
 }
 
-static INLINE void fill_br_cost_row(int *lps_cost, const avm_cdf_prob *cdf) {
+static INLINE void fill_br_cost_row(int16_t *lps_cost, const avm_cdf_prob *cdf) {
   int br_rate[BR_CDF_SIZE];
   int prev_cost = 0;
   int i, j;
@@ -1050,7 +1050,7 @@ static INLINE void fill_br_cost_row(int *lps_cost, const avm_cdf_prob *cdf) {
   lps_cost[i] = prev_cost;
 }
 
-static INLINE void fill_br_cost_row_derived(int *lps_cost) {
+static INLINE void fill_br_cost_row_derived(int16_t *lps_cost) {
   lps_cost[0 + COEFF_BASE_RANGE + 1] = lps_cost[0];
   for (int i = 1; i <= COEFF_BASE_RANGE; ++i)
     lps_cost[i + COEFF_BASE_RANGE + 1] = lps_cost[i] - lps_cost[i - 1];

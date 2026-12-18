@@ -526,7 +526,7 @@ static AVM_FORCE_INLINE int get_br_ph_cost(tran_low_t level, int hr_ctx,
   return cost;
 }
 
-static AVM_FORCE_INLINE int get_br_cost(tran_low_t level, const int *coeff_lps,
+static AVM_FORCE_INLINE int get_br_cost(tran_low_t level, const int16_t *coeff_lps,
                                         int hr_ctx, int *hr_level) {
   const int base_range = AVMMIN(level - 1 - NUM_BASE_LEVELS, COEFF_BASE_RANGE);
   int cost = coeff_lps[base_range];
@@ -553,7 +553,7 @@ static AVM_FORCE_INLINE int get_br_lf_cost_uv(tran_low_t level, int hr_ctx,
 }
 
 static AVM_FORCE_INLINE int get_br_lf_cost(tran_low_t level,
-                                           const int *coeff_lps, int hr_ctx,
+                                           const int16_t *coeff_lps, int hr_ctx,
                                            int *hr_level) {
   const int base_range =
       AVMMIN(level - 1 - LF_NUM_BASE_LEVELS, COEFF_BASE_RANGE);
@@ -569,7 +569,7 @@ static AVM_FORCE_INLINE int get_br_lf_cost(tran_low_t level,
 }
 
 static AVM_FORCE_INLINE int get_br_cost_with_diff(tran_low_t level,
-                                                  const int *coeff_lps,
+                                                  const int16_t *coeff_lps,
                                                   int *diff, int hr_ctx,
                                                   int *hr_level) {
   const int base_range = AVMMIN(level - 1 - NUM_BASE_LEVELS, COEFF_BASE_RANGE);
@@ -609,7 +609,7 @@ static AVM_FORCE_INLINE int get_br_lf_cost_with_diff_uv(tran_low_t level,
 }
 
 static AVM_FORCE_INLINE int get_br_lf_cost_with_diff(tran_low_t level,
-                                                     const int *coeff_lps,
+                                                     const int16_t *coeff_lps,
                                                      int *diff, int hr_ctx,
                                                      int *hr_level) {
   const int base_range =
@@ -1921,7 +1921,7 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb_skip(
   DECLARE_ALIGNED(16, int8_t, coeff_contexts[MAX_TX_SQUARE]);
   av2_get_nz_map_contexts_skip_c(levels, scan, bob, eob, tx_size,
                                  coeff_contexts);
-  const int(*lps_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
+  const int16_t(*lps_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
       coeff_costs->lps_cost_skip;
   const int(*base_cost)[8] = coeff_costs->idtx_base_cost;
 
@@ -2112,11 +2112,11 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
                             coeff_contexts, plane);
   }
 
-  const int(*lps_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
+  const int16_t(*lps_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
       coeff_costs->lps_cost;
-  const int(*lps_lf_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
+  const int16_t(*lps_lf_cost)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
       coeff_costs->lps_lf_cost;
-  const int(*lps_cost_uv)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
+  const int16_t(*lps_cost_uv)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
       coeff_costs->lps_cost_uv;
   int hr_level = 0;
   int c = eob - 1;

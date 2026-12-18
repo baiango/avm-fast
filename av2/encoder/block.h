@@ -206,8 +206,8 @@ typedef struct LV_MAP_COEFF_COST {
    */
   int base_cost_uv[SIG_COEF_CONTEXTS_UV][8];
   //! Cost for encoding an increment to the chroma coefficient
-  int lps_cost_uv[LEVEL_CONTEXTS_UV]
-                 [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
+  int16_t lps_cost_uv[LEVEL_CONTEXTS_UV]
+                     [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
   /*! \brief Cost for encoding the base_eob of a level in the low frequency
    * region.
    *
@@ -217,8 +217,8 @@ typedef struct LV_MAP_COEFF_COST {
   //! Cost for encoding the base level of a low-frequency coefficient
   int base_lf_cost[LF_SIG_COEF_CONTEXTS][TCQ_CTXS][LF_BASE_SYMBOLS * 2];
   //! Cost for encoding an increment to the low-frequency coefficient
-  int lps_lf_cost[LF_LEVEL_CONTEXTS]
-                 [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
+  int16_t lps_lf_cost[LF_LEVEL_CONTEXTS]
+                     [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
   //! Cost for encoding the base level of a parity-hidden coefficient
   int base_ph_cost[COEFF_BASE_PH_CONTEXTS][4];
   /*! \brief Cost for encoding the base_eob of a level.
@@ -257,15 +257,18 @@ typedef struct LV_MAP_COEFF_COST {
   int dc_sign_cost[DC_SIGN_GROUPS][DC_SIGN_CONTEXTS][2];
   //! Cost for encoding the AVM_PLANE_V txfm coefficient dc_sign
   int v_dc_sign_cost[CROSS_COMPONENT_CONTEXTS][DC_SIGN_CONTEXTS][2];
-  //! Cost for encoding an increment to the coefficient
-  int lps_cost[LEVEL_CONTEXTS][COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
+  //! Cost for encoding an increment to the coefficient.
+  //! Base-range entries are symbol costs and derived entries are adjacent
+  //! differences; both fit in int16_t (|value| <= max symbol cost 7680).
+  int16_t lps_cost[LEVEL_CONTEXTS]
+                  [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
   //! Cost for encoding the base level of a coefficient for IDTX blocks
   int idtx_base_cost[IDTX_SIG_COEF_CONTEXTS][8];
   //! Cost for encoding the sign of a coefficient for IDTX blocks
   int idtx_sign_cost[IDTX_SIGN_CONTEXTS][2];
   //! Cost for encoding an increment to the coefficient for IDTX blocks
-  int lps_cost_skip[IDTX_LEVEL_CONTEXTS]
-                   [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
+  int16_t lps_cost_skip[IDTX_LEVEL_CONTEXTS]
+                       [COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1];
   /*! \brief Cost for encoding the base_bob of a level for IDTX blocks.
    *
    * Decoder uses base_bob to derive the base_level as base_bob := base_bob+1.

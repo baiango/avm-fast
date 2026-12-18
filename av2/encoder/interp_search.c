@@ -472,10 +472,6 @@ int64_t av2_interpolation_filter_search(
 
   if (mbmi->mode == WARPMV) return 0;
 
-  // Initialization of rd_stats structures with default values
-  av2_init_rd_stats(&rd_stats_luma);
-  av2_init_rd_stats(&rd_stats);
-
   int match_found_idx = -1;
   const InterpFilter assign_filter = cm->features.interp_filter;
 
@@ -488,6 +484,16 @@ int64_t av2_interpolation_filter_search(
         args->interp_filter_stats[match_found_idx].pred_sse;
     *skip_build_pred = INTERP_EVAL_LUMA_EVAL_CHROMA;
     return 0;
+  }
+
+  // Direct luma model evaluation overwrites every live statistic; only the
+  // bytes not read by this search are cleared here.
+  if (skip_model_rd_uv) {
+    rd_stats_luma.rdcost = 0;
+    rd_stats_luma.zero_rate = 0;
+  } else {
+    av2_init_rd_stats(&rd_stats_luma);
+    if (num_planes > 1) av2_init_rd_stats(&rd_stats);
   }
 
   const int zero_switchable_rate =

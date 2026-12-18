@@ -207,13 +207,14 @@ set_avm_option_var(
 set_avm_option_var(
   ENABLE_PGO_USE
   "Optimize the AVM targets with a merged Clang IR PGO profile." OFF)
-set_avm_config_var(
-  AVM_PGO_DIR
-  "Directory for raw/generated PGO profiles (default: build/pgo)." "")
-set_avm_config_var(
-  AVM_PGO_PROFILE
-  "Merged .profdata file read by ENABLE_PGO_USE (default: <AVM_PGO_DIR>/default.profdata)."
-  "")
+set(AVM_PGO_DIR
+    ""
+    CACHE STRING
+          "Directory for raw/generated PGO profiles (default: build/pgo).")
+set(AVM_PGO_PROFILE
+    ""
+    CACHE STRING
+          "Merged .profdata file read by ENABLE_PGO_USE (default: <AVM_PGO_DIR>/default.profdata).")
 
 # ARM assembly / intrinsics flags.
 set_avm_option_var(ENABLE_NEON "Enables NEON optimizations on ARM targets." ON)

@@ -195,6 +195,26 @@ set_avm_option_var(
   ${_avm_thin_lto_default})
 unset(_avm_thin_lto_default)
 
+# Clang IR PGO (profile-guided optimization) for the AVM targets only.
+# Training is a two-step build: configure with ENABLE_PGO_GENERATE=1, run the
+# instrumented encoder on representative clips, merge the raw profiles with
+# llvm-profdata using --weighted-input=<measured user CPU>, then reconfigure
+# with ENABLE_PGO_USE=1 and AVM_PGO_PROFILE=<merged.profdata>. Defaults are
+# unchanged (OFF); FP flags are untouched.
+set_avm_option_var(
+  ENABLE_PGO_GENERATE
+  "Instrument the AVM targets with Clang IR PGO (-fprofile-generate)." OFF)
+set_avm_option_var(
+  ENABLE_PGO_USE
+  "Optimize the AVM targets with a merged Clang IR PGO profile." OFF)
+set_avm_config_var(
+  AVM_PGO_DIR
+  "Directory for raw/generated PGO profiles (default: build/pgo)." "")
+set_avm_config_var(
+  AVM_PGO_PROFILE
+  "Merged .profdata file read by ENABLE_PGO_USE (default: <AVM_PGO_DIR>/default.profdata)."
+  "")
+
 # ARM assembly / intrinsics flags.
 set_avm_option_var(ENABLE_NEON "Enables NEON optimizations on ARM targets." ON)
 

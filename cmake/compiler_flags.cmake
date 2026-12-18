@@ -363,35 +363,112 @@ endfunction()
 # probed before enabling; FP flags are untouched so the bitstream is
 # unchanged.
 function(configure_avm_target_options)
-  if(NOT ENABLE_THIN_LTO)
-    return()
+  if(ENABLE_THIN_LTO)
+    if(MSVC)
+      message(FATAL_ERROR "ENABLE_THIN_LTO is not supported with MSVC.")
+    endif()
+    check_c_compiler_flag("-flto=thin" AVM_HAVE_C_FLTO_THIN)
+    check_cxx_compiler_flag("-flto=thin" AVM_HAVE_CXX_FLTO_THIN)
+    if(NOT AVM_HAVE_C_FLTO_THIN OR NOT AVM_HAVE_CXX_FLTO_THIN)
+      message(
+        FATAL_ERROR
+          "ENABLE_THIN_LTO=1 requires C and C++ compilers supporting -flto=thin."
+      )
+    endif()
+
+    foreach(tgt IN LISTS AVM_LIB_TARGETS)
+      if(TARGET ${tgt})
+        target_compile_options(
+          ${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
+      endif()
+    endforeach()
+
+    # PUBLIC propagates the LTO link flag to avmenc, avmdec, tests and examples
+    # that link avm/avm_static.
+    foreach(tgt avm avm_static)
+      if(TARGET ${tgt})
+        target_link_options(${tgt} PUBLIC "-flto=thin")
+      endif()
+    endforeach()
   endif()
 
-  if(MSVC)
-    message(FATAL_ERROR "ENABLE_THIN_LTO is not supported with MSVC.")
-  endif()
-  check_c_compiler_flag("-flto=thin" AVM_HAVE_C_FLTO_THIN)
-  check_cxx_compiler_flag("-flto=thin" AVM_HAVE_CXX_FLTO_THIN)
-  if(NOT AVM_HAVE_C_FLTO_THIN OR NOT AVM_HAVE_CXX_FLTO_THIN)
+  if(ENABLE_PGO_GENERATE AND ENABLE_PGO_USE)
     message(
       FATAL_ERROR
-        "ENABLE_THIN_LTO=1 requires C and C++ compilers supporting -flto=thin.")
+        "ENABLE_PGO_GENERATE and ENABLE_PGO_USE are mutually exclusive.")
   endif()
-
-  foreach(tgt IN LISTS AVM_LIB_TARGETS)
-    if(TARGET ${tgt})
-      target_compile_options(
-        ${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
+  if(ENABLE_PGO_GENERATE OR ENABLE_PGO_USE)
+    if(MSVC OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+      message(
+        FATAL_ERROR
+          "ENABLE_PGO_GENERATE/ENABLE_PGO_USE require Clang with IR PGO.")
     endif()
-  endforeach()
-
-  # PUBLIC propagates the LTO link flag to avmenc, avmdec, tests and examples
-  # that link avm/avm_static.
-  foreach(tgt avm avm_static)
-    if(TARGET ${tgt})
-      target_link_options(${tgt} PUBLIC "-flto=thin")
+    unset(AVM_HAVE_C_PGO CACHE)
+    unset(AVM_HAVE_CXX_PGO CACHE)
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-fprofile-generate")
+    check_c_compiler_flag("-fprofile-generate" AVM_HAVE_C_PGO)
+    check_cxx_compiler_flag("-fprofile-generate" AVM_HAVE_CXX_PGO)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(NOT AVM_HAVE_C_PGO OR NOT AVM_HAVE_CXX_PGO)
+      message(
+        FATAL_ERROR
+          "ENABLE_PGO_GENERATE/ENABLE_PGO_USE require -fprofile-generate.")
     endif()
-  endforeach()
+
+    if(ENABLE_PGO_GENERATE)
+      if("${AVM_PGO_DIR}" STREQUAL "")
+        set(avm_pgo_dir "${CMAKE_BINARY_DIR}/pgo")
+      else()
+        set(avm_pgo_dir "${AVM_PGO_DIR}")
+      endif()
+      file(MAKE_DIRECTORY "${avm_pgo_dir}")
+      set(avm_pgo_compile_flag "-fprofile-generate=${avm_pgo_dir}")
+      set(avm_pgo_link_flag "-fprofile-generate=${avm_pgo_dir}")
+      message(STATUS "AVM PGO generate profile directory: ${avm_pgo_dir}")
+    else()
+      if("${AVM_PGO_PROFILE}" STREQUAL "")
+        if("${AVM_PGO_DIR}" STREQUAL "")
+          set(avm_pgo_profile "${CMAKE_BINARY_DIR}/pgo/default.profdata")
+        else()
+          set(avm_pgo_profile "${AVM_PGO_DIR}/default.profdata")
+        endif()
+      else()
+        set(avm_pgo_profile "${AVM_PGO_PROFILE}")
+      endif()
+      if(NOT EXISTS "${avm_pgo_profile}" OR IS_DIRECTORY
+                                                   "${avm_pgo_profile}")
+        message(
+          FATAL_ERROR
+            "ENABLE_PGO_USE=1 requires a merged llvm-profdata profile at "
+            "AVM_PGO_PROFILE (${avm_pgo_profile}).")
+      endif()
+      set(avm_pgo_compile_flag "-fprofile-use=${avm_pgo_profile}")
+      set(avm_pgo_link_flag "")
+      message(STATUS "AVM PGO use profile: ${avm_pgo_profile}")
+    endif()
+
+    foreach(tgt IN LISTS AVM_LIB_TARGETS)
+      if(TARGET ${tgt})
+        target_compile_options(
+          ${tgt} PRIVATE
+          "$<$<COMPILE_LANGUAGE:C,CXX>:${avm_pgo_compile_flag}>")
+        if(ENABLE_PGO_USE)
+          # Reject profiles whose control-flow hashes no longer match the
+          # sources (emitted by the IR PGO frontend on changed hot functions).
+          target_compile_options(
+            ${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:-Werror=backend-plugin>"
+          )
+        endif()
+      endif()
+    endforeach()
+
+    # PUBLIC propagates the profile runtime link flag to avmenc/avmdec/tests.
+    foreach(tgt avm avm_static)
+      if(TARGET ${tgt} AND NOT "${avm_pgo_link_flag}" STREQUAL "")
+        target_link_options(${tgt} PUBLIC "${avm_pgo_link_flag}")
+      endif()
+    endforeach()
+  endif()
 endfunction()
 
 # Appends flags in $AVM_EXTRA_<TYPE>_FLAGS variables to the flags used at build

@@ -228,6 +228,8 @@ typedef struct {
   int fine_search_interval;
 
   int is_intra_mode;
+  // Current frame is a boosted key/golden/alt-ref frame.
+  int is_boosted;
 
   // For calculating mv cost
   MV_COST_PARAMS mv_cost_params;

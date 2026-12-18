@@ -13,6 +13,10 @@
 #include <math.h>
 #include <stdint.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "avm_dsp/avm_dsp_common.h"
 
 #include "av2/encoder/intra_mode_mlp.h"
@@ -75,6 +79,41 @@ static inline int intra_mlp_hog_bin(int dx, int dy) {
   return intra_mlp_hog_bin_ref(dx, dy);
 }
 
+#if defined(__ARM_NEON)
+static inline void intra_mlp_sobel8(const uint16_t *top, const uint16_t *mid,
+                                    const uint16_t *bot, int c, int16_t *dxs,
+                                    int16_t *dys) {
+  const int16x8_t tl = vreinterpretq_s16_u16(vld1q_u16(top + c - 1));
+  const int16x8_t tm = vreinterpretq_s16_u16(vld1q_u16(top + c));
+  const int16x8_t tr = vreinterpretq_s16_u16(vld1q_u16(top + c + 1));
+  const int16x8_t ml = vreinterpretq_s16_u16(vld1q_u16(mid + c - 1));
+  const int16x8_t mr = vreinterpretq_s16_u16(vld1q_u16(mid + c + 1));
+  const int16x8_t bl = vreinterpretq_s16_u16(vld1q_u16(bot + c - 1));
+  const int16x8_t bm = vreinterpretq_s16_u16(vld1q_u16(bot + c));
+  const int16x8_t br = vreinterpretq_s16_u16(vld1q_u16(bot + c + 1));
+  const int16x8_t right = vaddq_s16(vaddq_s16(tr, vshlq_n_s16(mr, 1)), br);
+  const int16x8_t left = vaddq_s16(vaddq_s16(tl, vshlq_n_s16(ml, 1)), bl);
+  const int16x8_t bottom = vaddq_s16(vaddq_s16(bl, vshlq_n_s16(bm, 1)), br);
+  const int16x8_t topw = vaddq_s16(vaddq_s16(tl, vshlq_n_s16(tm, 1)), tr);
+  vst1q_s16(dxs, vsubq_s16(right, left));
+  vst1q_s16(dys, vsubq_s16(bottom, topw));
+}
+#endif
+
+static inline void intra_mlp_hog_add(float *hog, float *hog_total, int dx,
+                                     int dy) {
+  if (dx == 0 && dy == 0) return;
+  const int mag = abs(dx) + abs(dy);
+  *hog_total += mag;
+  if (dx == 0) {
+    hog[0] += mag / 2;
+    hog[31] += mag / 2;
+  } else {
+    const int bin = intra_mlp_hog_bin(dx, dy);
+    hog[bin] += mag;
+  }
+}
+
 void intra_mode_mlp_prepare_features(
     const uint16_t *src, int src_stride, int bd, int bw, int bh, int qp,
     int neighbor_above_mode, int neighbor_above_delta, int neighbor_left_mode,
@@ -116,29 +155,35 @@ void intra_mode_mlp_prepare_features(
   for (int i = 0; i < 32; i++) hog[i] = 0.0f;
   float hog_total = 0.1f;
   for (int r = 1; r < bh - 1; r++) {
-    for (int c = 1; c < bw - 1; c++) {
-      const int idx_center = r * src_stride + c;
-      const int dx =
-          (int)src[idx_center + 1 - src_stride] + 2 * (int)src[idx_center + 1] +
-          (int)src[idx_center + 1 + src_stride] -
-          (int)src[idx_center - 1 - src_stride] - 2 * (int)src[idx_center - 1] -
-          (int)src[idx_center - 1 + src_stride];
-      const int dy = (int)src[idx_center + src_stride - 1] +
-                     2 * (int)src[idx_center + src_stride] +
-                     (int)src[idx_center + src_stride + 1] -
-                     (int)src[idx_center - src_stride - 1] -
-                     2 * (int)src[idx_center - src_stride] -
-                     (int)src[idx_center - src_stride + 1];
-      if (dx == 0 && dy == 0) continue;
-      const int mag = abs(dx) + abs(dy);
-      hog_total += mag;
-      if (dx == 0) {
-        hog[0] += mag / 2;
-        hog[31] += mag / 2;
-      } else {
-        const int bin = intra_mlp_hog_bin(dx, dy);
-        hog[bin] += mag;
+    const uint16_t *const top = src + (r - 1) * src_stride;
+    const uint16_t *const mid = src + r * src_stride;
+    const uint16_t *const bot = src + (r + 1) * src_stride;
+    int c = 1;
+#if defined(__ARM_NEON)
+    if (bd <= 12) {
+      const int rem_base = bw - 9;
+      for (; c + 7 <= bw - 2; c += 8) {
+        int16_t dxs[8], dys[8];
+        intra_mlp_sobel8(top, mid, bot, c, dxs, dys);
+        for (int k = 0; k < 8; k++)
+          intra_mlp_hog_add(hog, &hog_total, dxs[k], dys[k]);
       }
+      const int rem = (bw - 1) - c;
+      if (rem > 0 && bw >= 16) {
+        int16_t dxs[8], dys[8];
+        intra_mlp_sobel8(top, mid, bot, rem_base, dxs, dys);
+        for (int k = 8 - rem; k < 8; k++)
+          intra_mlp_hog_add(hog, &hog_total, dxs[k], dys[k]);
+        c = bw - 1;
+      }
+    }
+#endif
+    for (; c < bw - 1; c++) {
+      const int dx = (int)top[c + 1] + 2 * (int)mid[c + 1] + (int)bot[c + 1] -
+                     (int)top[c - 1] - 2 * (int)mid[c - 1] - (int)bot[c - 1];
+      const int dy = (int)bot[c - 1] + 2 * (int)bot[c] + (int)bot[c + 1] -
+                     (int)top[c - 1] - 2 * (int)top[c] - (int)top[c + 1];
+      intra_mlp_hog_add(hog, &hog_total, dx, dy);
     }
   }
   for (int i = 0; i < 32; i++) hog[i] /= hog_total;

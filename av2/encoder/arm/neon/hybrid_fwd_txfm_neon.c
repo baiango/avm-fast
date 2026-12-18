@@ -43,51 +43,47 @@ void fwd_txfm_dct2_size16_c(const int *src, int *dst, int shift, int line,
 
 static INLINE int32x4_t dot2(const int32x4_t *x, const int *m,
                              int32x4_t addv, int32x4_t neg_shift) {
-  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
-  acc = vmlaq_n_s32(acc, x[1], m[1]);
+  const int32x4_t w = vld1q_s32(m);
+  int32x4_t acc = vmlaq_laneq_s32(addv, x[0], w, 0);
+  acc = vmlaq_laneq_s32(acc, x[1], w, 1);
   return vshlq_s32(acc, neg_shift);
 }
 
 static INLINE int32x4_t dot4(const int32x4_t *x, const int *m,
                              int32x4_t addv, int32x4_t neg_shift) {
-  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
-  acc = vmlaq_n_s32(acc, x[1], m[1]);
-  acc = vmlaq_n_s32(acc, x[2], m[2]);
-  acc = vmlaq_n_s32(acc, x[3], m[3]);
+  const int32x4_t w = vld1q_s32(m);
+  int32x4_t acc = vmlaq_laneq_s32(addv, x[0], w, 0);
+  acc = vmlaq_laneq_s32(acc, x[1], w, 1);
+  acc = vmlaq_laneq_s32(acc, x[2], w, 2);
+  acc = vmlaq_laneq_s32(acc, x[3], w, 3);
   return vshlq_s32(acc, neg_shift);
 }
 
 static INLINE int32x4_t dot8(const int32x4_t *x, const int *m,
                              int32x4_t addv, int32x4_t neg_shift) {
-  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
-  acc = vmlaq_n_s32(acc, x[1], m[1]);
-  acc = vmlaq_n_s32(acc, x[2], m[2]);
-  acc = vmlaq_n_s32(acc, x[3], m[3]);
-  acc = vmlaq_n_s32(acc, x[4], m[4]);
-  acc = vmlaq_n_s32(acc, x[5], m[5]);
-  acc = vmlaq_n_s32(acc, x[6], m[6]);
-  acc = vmlaq_n_s32(acc, x[7], m[7]);
+  const int32x4_t w0 = vld1q_s32(m);
+  const int32x4_t w1 = vld1q_s32(m + 4);
+  int32x4_t acc = vmlaq_laneq_s32(addv, x[0], w0, 0);
+  acc = vmlaq_laneq_s32(acc, x[1], w0, 1);
+  acc = vmlaq_laneq_s32(acc, x[2], w0, 2);
+  acc = vmlaq_laneq_s32(acc, x[3], w0, 3);
+  acc = vmlaq_laneq_s32(acc, x[4], w1, 0);
+  acc = vmlaq_laneq_s32(acc, x[5], w1, 1);
+  acc = vmlaq_laneq_s32(acc, x[6], w1, 2);
+  acc = vmlaq_laneq_s32(acc, x[7], w1, 3);
   return vshlq_s32(acc, neg_shift);
 }
 
 static INLINE int32x4_t dot16(const int32x4_t *x, const int *m,
                               int32x4_t addv, int32x4_t neg_shift) {
-  int32x4_t acc = vmlaq_n_s32(addv, x[0], m[0]);
-  acc = vmlaq_n_s32(acc, x[1], m[1]);
-  acc = vmlaq_n_s32(acc, x[2], m[2]);
-  acc = vmlaq_n_s32(acc, x[3], m[3]);
-  acc = vmlaq_n_s32(acc, x[4], m[4]);
-  acc = vmlaq_n_s32(acc, x[5], m[5]);
-  acc = vmlaq_n_s32(acc, x[6], m[6]);
-  acc = vmlaq_n_s32(acc, x[7], m[7]);
-  acc = vmlaq_n_s32(acc, x[8], m[8]);
-  acc = vmlaq_n_s32(acc, x[9], m[9]);
-  acc = vmlaq_n_s32(acc, x[10], m[10]);
-  acc = vmlaq_n_s32(acc, x[11], m[11]);
-  acc = vmlaq_n_s32(acc, x[12], m[12]);
-  acc = vmlaq_n_s32(acc, x[13], m[13]);
-  acc = vmlaq_n_s32(acc, x[14], m[14]);
-  acc = vmlaq_n_s32(acc, x[15], m[15]);
+  int32x4_t acc = addv;
+  for (int i = 0; i < 16; i += 4) {
+    const int32x4_t w = vld1q_s32(m + i);
+    acc = vmlaq_laneq_s32(acc, x[i + 0], w, 0);
+    acc = vmlaq_laneq_s32(acc, x[i + 1], w, 1);
+    acc = vmlaq_laneq_s32(acc, x[i + 2], w, 2);
+    acc = vmlaq_laneq_s32(acc, x[i + 3], w, 3);
+  }
   return vshlq_s32(acc, neg_shift);
 }
 

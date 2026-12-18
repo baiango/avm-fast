@@ -4223,6 +4223,13 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   // Only search indices if they have some chance of being good.
   uint64_t good_indices = 0;
 
+  // Compact list of the DRL tuples that survived the early breakout, in the
+  // original Cartesian order. The two later passes walk this list instead of
+  // revisiting the whole ref_mv_idx square and testing mask bits.
+  int live_ref_mv_idx[MAX_REF_MV_SQUARE][2];
+  int live_idx[MAX_REF_MV_SQUARE];
+  int live_count = 0;
+
   int ref_mv_idx[2];
   for (ref_mv_idx[1] = 0; ref_mv_idx[1] < ref_set[1]; ++ref_mv_idx[1]) {
     for (ref_mv_idx[0] = 0; ref_mv_idx[0] < ref_set[0]; ++ref_mv_idx[0]) {
@@ -4232,6 +4239,11 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
         continue;
       }
       mask_set_bit(&good_indices, i);
+      assert(live_count < MAX_REF_MV_SQUARE);
+      live_ref_mv_idx[live_count][0] = ref_mv_idx[0];
+      live_ref_mv_idx[live_count][1] = ref_mv_idx[1];
+      live_idx[live_count] = i;
+      ++live_count;
     }
   }
 
@@ -4243,6 +4255,19 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
     if (has_second_ref(mbmi) && mbmi->ref_frame[0] == mbmi->ref_frame[1] &&
         mbmi->mode == NEAR_NEARMV)
       good_indices = MAX_REF_MV_STACK_SIZE;
+    // Populate the compact tuple list for this forced fallback mask exactly as
+    // the Cartesian walk below would visit it.
+    for (ref_mv_idx[1] = 0; ref_mv_idx[1] < ref_set[1]; ++ref_mv_idx[1]) {
+      for (ref_mv_idx[0] = 0; ref_mv_idx[0] < ref_set[0]; ++ref_mv_idx[0]) {
+        int i = av2_ref_mv_idx_type(mbmi, ref_mv_idx);
+        if (!mask_check_bit(good_indices, i)) continue;
+        assert(live_count < MAX_REF_MV_SQUARE);
+        live_ref_mv_idx[live_count][0] = ref_mv_idx[0];
+        live_ref_mv_idx[live_count][1] = ref_mv_idx[1];
+        live_idx[live_count] = i;
+        ++live_count;
+      }
+    }
   }
 
   // Only prune in NEARMV mode, if the speed feature is set, and the block
@@ -4264,18 +4289,16 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   int64_t idx_rdcost[MAX_REF_MV_SQUARE];
   for (int i = 0; i < MAX_REF_MV_SQUARE; i++) idx_rdcost[i] = INT64_MAX;
 
-  for (ref_mv_idx[1] = 0; ref_mv_idx[1] < ref_set[1]; ++ref_mv_idx[1]) {
-    for (ref_mv_idx[0] = 0; ref_mv_idx[0] < ref_set[0]; ++ref_mv_idx[0]) {
-      int i = av2_ref_mv_idx_type(mbmi, ref_mv_idx);
+  for (int k = 0; k < live_count; ++k) {
+    const int i = live_idx[k];
 
-      // If this index is bad, ignore it.
-      if (!mask_check_bit(good_indices, i)) {
-        continue;
-      }
-      idx_rdcost[i] = simple_translation_pred_rd(
-          cpi, x, rd_stats, args, ref_mv_idx, mode_info, ref_best_rd, bsize,
-          flex_mv_cost, pred_cache);
+    // If this index is bad, ignore it.
+    if (!mask_check_bit(good_indices, i)) {
+      continue;
     }
+    idx_rdcost[i] = simple_translation_pred_rd(
+        cpi, x, rd_stats, args, live_ref_mv_idx[k], mode_info, ref_best_rd,
+        bsize, flex_mv_cost, pred_cache);
   }
 
   // Find the index with the best RD cost.
@@ -4305,14 +4328,12 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   const double ref_dth = 5;
   uint64_t result = 0;
 
-  for (ref_mv_idx[1] = 0; ref_mv_idx[1] < ref_set[1]; ++ref_mv_idx[1]) {
-    for (ref_mv_idx[0] = 0; ref_mv_idx[0] < ref_set[0]; ++ref_mv_idx[0]) {
-      int i = av2_ref_mv_idx_type(mbmi, ref_mv_idx);
-      if (mask_check_bit(good_indices, i) &&
-          (1.0 * idx_rdcost[i]) < idx_rdcost[best_idx] * dth &&
-          (1.0 * idx_rdcost[i]) < ref_best_rd * ref_dth) {
-        mask_set_bit(&result, i);
-      }
+  for (int k = 0; k < live_count; ++k) {
+    const int i = live_idx[k];
+    if (mask_check_bit(good_indices, i) &&
+        (1.0 * idx_rdcost[i]) < idx_rdcost[best_idx] * dth &&
+        (1.0 * idx_rdcost[i]) < ref_best_rd * ref_dth) {
+      mask_set_bit(&result, i);
     }
   }
 

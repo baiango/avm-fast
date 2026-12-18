@@ -228,18 +228,26 @@ static INLINE void diamond_sad_x4_bounded_neon(
 
 static INLINE void diamond_sad_x2_bounded_neon(
     const uint16_t *src, int src_stride, const uint16_t *const refs[2],
-    int ref_stride, int width, int height, int skip, unsigned int limit,
-    unsigned int sads[2]) {
-  if (limit == 0) {
-    sads[0] = sads[1] = 0;
-    return;
-  }
+    int ref_stride, int width, int height, int skip,
+    const unsigned int limits[4], unsigned int sads[2]) {
+  int active = 0;
+  if (limits[0] == 0)
+    sads[0] = 0;
+  else
+    active |= 1;
+  if (limits[1] == 0)
+    sads[1] = 0;
+  else
+    active |= 2;
+  if (active == 0) return;
+  unsigned int min_limit = limits[0] != 0 ? limits[0] : limits[1];
+  if ((active & 2) && limits[1] != 0 && limits[1] < min_limit)
+    min_limit = limits[1];
   const int row_step = skip ? 2 : 1;
   const int rows = skip ? height / 2 : height;
   const int sstride = src_stride * row_step;
   const int rstride = ref_stride * row_step;
   uint32x4_t l0 = vdupq_n_u32(0), h0 = l0, l1 = l0, h1 = l0;
-  int active = 3;
   const uint16_t *sp = src;
   const uint16_t *p0 = refs[0];
   const uint16_t *p1 = refs[1];
@@ -293,18 +301,18 @@ static INLINE void diamond_sad_x2_bounded_neon(
       if (skip) v *= 2;
       sads[0] = v;
       if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~1;
+      if (v >= limits[0]) active &= ~1;
     }
     if (active & 2) {
       v = diamond_sad_hsum_u32x4(vaddq_u32(l1, h1));
       if (skip) v *= 2;
       sads[1] = v;
       if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~2;
+      if (v >= limits[1]) active &= ~2;
     }
     if (active == 0) return;
     if (!tight && (unsigned long long)min_v * 4ULL >
-                      (unsigned long long)limit * 3ULL) {
+                      (unsigned long long)min_limit * 3ULL) {
       tight = 1;
     }
   }
@@ -312,19 +320,25 @@ static INLINE void diamond_sad_x2_bounded_neon(
 
 static INLINE void diamond_sad_x3_bounded_neon(
     const uint16_t *src, int src_stride, const uint16_t *const refs[3],
-    int ref_stride, int width, int height, int skip, unsigned int limit,
-    unsigned int sads[3]) {
-  if (limit == 0) {
-    sads[0] = sads[1] = sads[2] = 0;
-    return;
+    int ref_stride, int width, int height, int skip,
+    const unsigned int limits[4], unsigned int sads[3]) {
+  int active = 0;
+  for (int k = 0; k < 3; k++) {
+    if (limits[k] == 0)
+      sads[k] = 0;
+    else
+      active |= 1 << k;
   }
+  if (active == 0) return;
+  unsigned int min_limit = UINT_MAX;
+  for (int k = 0; k < 3; k++)
+    if (limits[k] != 0 && limits[k] < min_limit) min_limit = limits[k];
   const int row_step = skip ? 2 : 1;
   const int rows = skip ? height / 2 : height;
   const int sstride = src_stride * row_step;
   const int rstride = ref_stride * row_step;
   uint32x4_t l0 = vdupq_n_u32(0), h0 = l0, l1 = l0, h1 = l0;
   uint32x4_t l2 = l0, h2 = l0;
-  int active = 7;
   const uint16_t *sp = src;
   const uint16_t *p0 = refs[0];
   const uint16_t *p1 = refs[1];
@@ -387,28 +401,62 @@ static INLINE void diamond_sad_x3_bounded_neon(
       if (skip) v *= 2;
       sads[0] = v;
       if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~1;
+      if (v >= limits[0]) active &= ~1;
     }
     if (active & 2) {
       v = diamond_sad_hsum_u32x4(vaddq_u32(l1, h1));
       if (skip) v *= 2;
       sads[1] = v;
       if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~2;
+      if (v >= limits[1]) active &= ~2;
     }
     if (active & 4) {
       v = diamond_sad_hsum_u32x4(vaddq_u32(l2, h2));
       if (skip) v *= 2;
       sads[2] = v;
       if (v < min_v) min_v = v;
-      if (v >= limit) active &= ~4;
+      if (v >= limits[2]) active &= ~4;
     }
     if (active == 0) return;
     if (!tight && (unsigned long long)min_v * 4ULL >
+                      (unsigned long long)min_limit * 3ULL) {
+      tight = 1;
+    }
+  }
+}
+
+static INLINE unsigned int diamond_sad_x1_bounded_neon(
+    const uint16_t *src, int src_stride, const uint16_t *ref, int ref_stride,
+    int width, int height, int skip, unsigned int limit) {
+  if (limit == 0) return 0;
+  const int row_step = skip ? 2 : 1;
+  const int rows = skip ? height / 2 : height;
+  const int sstride = src_stride * row_step;
+  const int rstride = ref_stride * row_step;
+  uint32x4_t l = vdupq_n_u32(0), h = l;
+  const uint16_t *sp = src;
+  const uint16_t *p = ref;
+  int y = 0;
+  int tight = 0;
+  unsigned int v = 0;
+  while (y < rows) {
+    const int max_chunk = tight ? 2 : 8;
+    const int chunk = rows - y < max_chunk ? rows - y : max_chunk;
+    for (int r = 0; r < chunk; ++r) {
+      diamond_sad_x4_accumulate_row(&l, &h, sp, p, width);
+      sp += sstride;
+      p += rstride;
+    }
+    y += chunk;
+    v = diamond_sad_hsum_u32x4(vaddq_u32(l, h));
+    if (skip) v *= 2;
+    if (v >= limit) return v;
+    if (!tight && (unsigned long long)v * 4ULL >
                       (unsigned long long)limit * 3ULL) {
       tight = 1;
     }
   }
+  return v;
 }
 #endif
 
@@ -448,6 +496,9 @@ typedef struct {
   DIAMOND_SAD_CACHE_ENTRY entries[DIAMOND_SAD_CACHE_ENTRIES];
 } DIAMOND_SAD_CACHE;
 
+static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
+                                 const MV_COST_PARAMS *mv_cost_params);
+
 static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
   const unsigned int h = ((unsigned int)row * 73856093u) ^
                          ((unsigned int)col * 19349663u);
@@ -458,7 +509,7 @@ static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
 static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
                                         const FULLPEL_MV *mv,
                                         unsigned int limit,
-                                        unsigned int *sad) {
+                                        unsigned int *sad, int *exact) {
   const DIAMOND_SAD_CACHE_ENTRY *entry =
       &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
   if (entry->valid && entry->mv.row == mv->row && entry->mv.col == mv->col) {
@@ -466,6 +517,7 @@ static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
     // entry->sad, so it answers cutoffs at or below that lower bound.
     if (entry->bounded && limit > entry->sad) return 0;
     *sad = entry->sad;
+    if (exact) *exact = !entry->bounded;
     return 1;
   }
   return 0;
@@ -494,10 +546,22 @@ static INLINE void diamond_sad_cached_group(
     int use_bounded, int skip, int width, int height,
     DIAMOND_SAD_CACHE *cache, int n) {
   int hit[4];
+  int exact_hit[4];
+  unsigned int lane_limits[4];
   int hits = 0;
+  unsigned int cut = limit;
   for (int j = 0; j < n; j++) {
-    hit[j] = diamond_sad_cache_get(cache, &mvs[j], limit, &sads[j]);
-    hits += hit[j];
+    lane_limits[j] = cut;
+    int exact = 0;
+    hit[j] = diamond_sad_cache_get(cache, &mvs[j], cut, &sads[j], &exact);
+    exact_hit[j] = hit[j] && (exact || sads[j] < cut);
+    if (hit[j]) hits++;
+    if (exact_hit[j] && sads[j] < cut) {
+      const unsigned int total =
+          sads[j] +
+          (unsigned int)mvsad_err_cost(mvs[j], &ms_params->mv_cost_params);
+      if (total < cut) cut = total;
+    }
   }
   if (hits == n) return;
   if (hits == 0) {
@@ -506,13 +570,14 @@ static INLINE void diamond_sad_cached_group(
       diamond_sad_x4(ms_params, src, src_stride, refs, ref_stride, sads, limit,
                      use_bounded, skip, width, height);
     } else if (n >= 2) {
-      const unsigned int group_limit = use_bounded ? limit : UINT_MAX;
+      const unsigned int gl = use_bounded ? limit : UINT_MAX;
+      const unsigned int group_limits[4] = { gl, gl, gl, gl };
       if (n == 2) {
         diamond_sad_x2_bounded_neon(src, src_stride, refs, ref_stride, width,
-                                    height, skip, group_limit, sads);
+                                    height, skip, group_limits, sads);
       } else {
         diamond_sad_x3_bounded_neon(src, src_stride, refs, ref_stride, width,
-                                    height, skip, group_limit, sads);
+                                    height, skip, group_limits, sads);
       }
     } else {
       sads[0] = ms_params->sdf(src, src_stride, refs[0], ref_stride);
@@ -528,24 +593,39 @@ static INLINE void diamond_sad_cached_group(
     return;
   }
   int miss[4];
+  unsigned int miss_limits[4];
   int nmiss = 0;
-  for (int j = 0; j < n; j++)
-    if (!hit[j]) miss[nmiss++] = j;
+  for (int j = 0; j < n; j++) {
+    if (!hit[j]) {
+      miss[nmiss] = j;
+      miss_limits[nmiss] = lane_limits[j];
+      nmiss++;
+    }
+  }
   unsigned int msads[4];
   if (nmiss == 1) {
     const int j = miss[0];
-    msads[0] = ms_params->sdf(src, src_stride, refs[j], ref_stride);
+    if (use_bounded) {
+      msads[0] = diamond_sad_x1_bounded_neon(src, src_stride, refs[j],
+                                             ref_stride, width, height, skip,
+                                             miss_limits[0]);
+    } else {
+      msads[0] = ms_params->sdf(src, src_stride, refs[j], ref_stride);
+    }
   } else {
 #ifdef DIAMOND_SAD_X4_BOUNDED_NEON
     const uint16_t *mrefs[4];
     for (int k = 0; k < nmiss; k++) mrefs[k] = refs[miss[k]];
-    const unsigned int miss_limit = use_bounded ? limit : UINT_MAX;
+    unsigned int group_limits[4] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };
+    if (use_bounded) {
+      for (int k = 0; k < nmiss; k++) group_limits[k] = miss_limits[k];
+    }
     if (nmiss == 2) {
       diamond_sad_x2_bounded_neon(src, src_stride, mrefs, ref_stride, width,
-                                  height, skip, miss_limit, msads);
+                                  height, skip, group_limits, msads);
     } else if (nmiss == 3) {
       diamond_sad_x3_bounded_neon(src, src_stride, mrefs, ref_stride, width,
-                                  height, skip, miss_limit, msads);
+                                  height, skip, group_limits, msads);
     } else {
       unsigned int allsads[4];
       diamond_sad_x4(ms_params, src, src_stride, mrefs, ref_stride, allsads,
@@ -565,9 +645,7 @@ static INLINE void diamond_sad_cached_group(
   for (int k = 0; k < nmiss; k++) {
     const int j = miss[k];
     sads[j] = msads[k];
-    // The single-miss scalar path always returns a complete raw SAD.
-    const int bounded =
-        use_bounded && nmiss != 1 && sads[j] >= limit;
+    const int bounded = use_bounded && sads[j] >= miss_limits[k];
     diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
   }
 }
@@ -2897,7 +2975,8 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         unsigned int thissad;
 
         if (cacheable &&
-            diamond_sad_cache_get(sad_cache, &this_mv, bestsad, &thissad)) {
+            diamond_sad_cache_get(sad_cache, &this_mv, bestsad, &thissad,
+                                  NULL)) {
           // Replayed complete or bounding raw SAD.
         } else {
           thissad =
@@ -2922,7 +3001,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           const FULLPEL_MV mv = batch_mv[k];
           unsigned int thissad;
           if (cacheable && diamond_sad_cache_get(sad_cache, &mv, bestsad,
-                                                 &thissad)) {
+                                                 &thissad, NULL)) {
             // Replayed complete or bounding raw SAD.
           } else {
             thissad = get_mvpred_compound_sad(ms_params, src, batch_addr[k],

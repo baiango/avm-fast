@@ -29,12 +29,97 @@
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/common/pred_sse_cache.h"
 
+typedef struct {
+  int valid;
+  const struct scale_factors *sf;
+  const MACROBLOCKD *xd;
+  MV mv;
+  int pix_row, pix_col, optflow;
+  int pu_w, pu_h, block_w, block_h;
+  int ssx, ssy, enable_bacp;
+  int pre_w, pre_h, scaled;
+  int edge_l, edge_r, edge_t, edge_b;
+  int x_scale_fp, y_scale_fp, x_step_q4, y_step_q4;
+  int xs, ys, subpel_x, subpel_y;
+  int x0, y0, x1, y1;
+  int off_row, off_col;
+} ChromaSubpelCache;
+static _Thread_local ChromaSubpelCache ws_cc[2];
+static INLINE int ws_cache_match(const ChromaSubpelCache *c, const MV *mv,
+                                 const InterPredParams *ip,
+                                 const struct scale_factors *sf, int scaled,
+                                 const struct buf_2d *pb,
+                                 const MACROBLOCKD *xd, int optflow) {
+  return c->valid && c->sf == sf && c->xd == xd && c->mv.row == mv->row &&
+         c->mv.col == mv->col && c->pix_row == ip->pix_row &&
+         c->pix_col == ip->pix_col && c->optflow == optflow &&
+         c->pu_w == ip->original_pu_width &&
+         c->pu_h == ip->original_pu_height && c->block_w == ip->block_width &&
+         c->block_h == ip->block_height && c->ssx == ip->subsampling_x &&
+         c->ssy == ip->subsampling_y &&
+         c->enable_bacp == ip->border_data.enable_bacp &&
+         c->pre_w == pb->width && c->pre_h == pb->height &&
+         c->scaled == scaled && c->x_scale_fp == sf->x_scale_fp &&
+         c->y_scale_fp == sf->y_scale_fp && c->x_step_q4 == sf->x_step_q4 &&
+         c->y_step_q4 == sf->y_step_q4 &&
+         c->edge_l == (xd ? xd->mb_to_left_edge : 0) &&
+         c->edge_r == (xd ? xd->mb_to_right_edge : 0) &&
+         c->edge_t == (xd ? xd->mb_to_top_edge : 0) &&
+         c->edge_b == (xd ? xd->mb_to_bottom_edge : 0);
+}
+static INLINE void ws_cache_store(ChromaSubpelCache *c, const MV *mv,
+                                  const InterPredParams *ip,
+                                  const struct scale_factors *sf, int scaled,
+                                  const struct buf_2d *pb,
+                                  const MACROBLOCKD *xd, int optflow,
+                                  const SubpelParams *sp, int off_row,
+                                  int off_col) {
+  c->valid = 1;
+  c->sf = sf;
+  c->xd = xd;
+  c->mv = *mv;
+  c->pix_row = ip->pix_row;
+  c->pix_col = ip->pix_col;
+  c->optflow = optflow;
+  c->pu_w = ip->original_pu_width;
+  c->pu_h = ip->original_pu_height;
+  c->block_w = ip->block_width;
+  c->block_h = ip->block_height;
+  c->ssx = ip->subsampling_x;
+  c->ssy = ip->subsampling_y;
+  c->enable_bacp = ip->border_data.enable_bacp;
+  c->pre_w = pb->width;
+  c->pre_h = pb->height;
+  c->scaled = scaled;
+  c->edge_l = xd ? xd->mb_to_left_edge : 0;
+  c->edge_r = xd ? xd->mb_to_right_edge : 0;
+  c->edge_t = xd ? xd->mb_to_top_edge : 0;
+  c->edge_b = xd ? xd->mb_to_bottom_edge : 0;
+  c->x_scale_fp = sf->x_scale_fp;
+  c->y_scale_fp = sf->y_scale_fp;
+  c->x_step_q4 = sf->x_step_q4;
+  c->y_step_q4 = sf->y_step_q4;
+  c->xs = sp->xs;
+  c->ys = sp->ys;
+  c->subpel_x = sp->subpel_x;
+  c->subpel_y = sp->subpel_y;
+  if (ip->border_data.enable_bacp) {
+    c->x0 = sp->x0;
+    c->y0 = sp->y0;
+    c->x1 = sp->x1;
+    c->y1 = sp->y1;
+  }
+  c->off_row = off_row;
+  c->off_col = off_col;
+}
+
 void av2_enc_calc_subpel_params(const MV *const src_mv,
                                 InterPredParams *const inter_pred_params,
                                 MACROBLOCKD *xd, int mi_x, int mi_y, int ref,
                                 int use_optflow_refinement, uint16_t **mc_buf,
                                 uint16_t **pre, SubpelParams *subpel_params,
                                 int *src_stride) {
+  const int ws_plane = inter_pred_params->conv_params.plane;
   if (inter_pred_params->use_ref_padding) {
     common_calc_subpel_params_and_extend(
         src_mv, inter_pred_params, xd, mi_x, mi_y, ref, use_optflow_refinement,
@@ -53,6 +138,27 @@ void av2_enc_calc_subpel_params(const MV *const src_mv,
   const struct scale_factors *sf = inter_pred_params->scale_factors;
   struct buf_2d *pre_buf = &inter_pred_params->ref_frame_buf;
   const int is_scaled = av2_is_scaled(sf);
+  if (ws_plane == AVM_PLANE_V && ref >= 0 && ref < 2) {
+    const ChromaSubpelCache *c = &ws_cc[ref];
+    if (ws_cache_match(c, src_mv, inter_pred_params, sf, is_scaled, pre_buf,
+                       xd, use_optflow_refinement)) {
+      subpel_params->xs = c->xs;
+      subpel_params->ys = c->ys;
+      subpel_params->subpel_x = c->subpel_x;
+      subpel_params->subpel_y = c->subpel_y;
+      if (inter_pred_params->border_data.enable_bacp) {
+        subpel_params->x0 = c->x0;
+        subpel_params->y0 = c->y0;
+        subpel_params->x1 = c->x1;
+        subpel_params->y1 = c->y1;
+      }
+      *pre = pre_buf->buf0 + c->off_row * pre_buf->stride + c->off_col;
+      *src_stride = pre_buf->stride;
+      return;
+    }
+  }
+  int ws_off_row = 0;
+  int ws_off_col = 0;
   if (is_scaled || !xd) {
     int ssx = inter_pred_params->subsampling_x;
     int ssy = inter_pred_params->subsampling_y;
@@ -100,8 +206,9 @@ void av2_enc_calc_subpel_params(const MV *const src_mv,
                           1;
     }
 
-    *pre = pre_buf->buf0 + (pos_y >> SCALE_SUBPEL_BITS) * pre_buf->stride +
-           (pos_x >> SCALE_SUBPEL_BITS);
+    ws_off_row = pos_y >> SCALE_SUBPEL_BITS;
+    ws_off_col = pos_x >> SCALE_SUBPEL_BITS;
+    *pre = pre_buf->buf0 + ws_off_row * pre_buf->stride + ws_off_col;
   } else {
     const int bw = inter_pred_params->original_pu_width;
     const int bh = inter_pred_params->original_pu_height;
@@ -140,20 +247,20 @@ void av2_enc_calc_subpel_params(const MV *const src_mv,
       }
     }
     if (fast_luma) {
-      const int pix_row =
-          inter_pred_params->pix_row + (fast_row >> SUBPEL_BITS);
-      const int pix_col =
-          inter_pred_params->pix_col + (fast_col >> SUBPEL_BITS);
+      ws_off_row = inter_pred_params->pix_row + (fast_row >> SUBPEL_BITS);
+      ws_off_col = inter_pred_params->pix_col + (fast_col >> SUBPEL_BITS);
       subpel_params->xs = subpel_params->ys = SCALE_SUBPEL_SHIFTS;
       subpel_params->subpel_x = 0;
       subpel_params->subpel_y = 0;
       if (inter_pred_params->border_data.enable_bacp) {
-        subpel_params->x0 = pix_col;
-        subpel_params->y0 = pix_row;
-        subpel_params->x1 = pix_col + (inter_pred_params->block_width - 1) + 1;
-        subpel_params->y1 = pix_row + (inter_pred_params->block_height - 1) + 1;
+        subpel_params->x0 = ws_off_col;
+        subpel_params->y0 = ws_off_row;
+        subpel_params->x1 =
+            ws_off_col + (inter_pred_params->block_width - 1) + 1;
+        subpel_params->y1 =
+            ws_off_row + (inter_pred_params->block_height - 1) + 1;
       }
-      *pre = pre_buf->buf0 + pix_row * pre_buf->stride + pix_col;
+      *pre = pre_buf->buf0 + ws_off_row * pre_buf->stride + ws_off_col;
     } else {
       int pos_x = inter_pred_params->pix_col << SUBPEL_BITS;
       int pos_y = inter_pred_params->pix_row << SUBPEL_BITS;
@@ -175,9 +282,15 @@ void av2_enc_calc_subpel_params(const MV *const src_mv,
         subpel_params->y1 =
             (pos_y >> SUBPEL_BITS) + (inter_pred_params->block_height - 1) + 1;
       }
-      *pre = pre_buf->buf0 + (pos_y >> SUBPEL_BITS) * pre_buf->stride +
-             (pos_x >> SUBPEL_BITS);
+      ws_off_row = pos_y >> SUBPEL_BITS;
+      ws_off_col = pos_x >> SUBPEL_BITS;
+      *pre = pre_buf->buf0 + ws_off_row * pre_buf->stride + ws_off_col;
     }
+  }
+  if (ws_plane == AVM_PLANE_U && ref >= 0 && ref < 2) {
+    ws_cache_store(&ws_cc[ref], src_mv, inter_pred_params, sf, is_scaled,
+                   pre_buf, xd, use_optflow_refinement, subpel_params,
+                   ws_off_row, ws_off_col);
   }
   *src_stride = pre_buf->stride;
 }

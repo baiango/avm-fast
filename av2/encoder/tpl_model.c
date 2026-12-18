@@ -183,14 +183,35 @@ static AVM_INLINE int64_t tpl_get_satd_cost(const MACROBLOCK *x,
 
 static int rate_estimator(const tran_low_t *qcoeff, int eob, TX_SIZE tx_size) {
   const SCAN_ORDER *const scan_order = &av2_default_scan_orders[tx_size];
+  const int pix_num = tx_size_2d[tx_size];
 
-  assert(tx_size_2d[tx_size] >= eob);
+  assert(pix_num >= eob);
   avm_clear_system_state();
   int rate_cost = 1;
 
-  for (int idx = 0; idx < eob; ++idx) {
-    const int abs_level = abs(qcoeff[scan_order->scan[idx]]);
-    rate_cost += get_msb((unsigned int)abs_level + 1u) + 1;
+  if (eob * 2 > pix_num) {
+    // Dense block: collect nonzero count and absolute sum in raster order
+    // instead of visiting coefficients through the scan permutation.
+    const int16_t *const iscan = scan_order->iscan;
+    unsigned int sum_abs = 0;
+    int nz = 0;
+    for (int idx = 0; idx < pix_num; ++idx) {
+      if (iscan[idx] >= eob) continue;
+      const unsigned int abs_level = (unsigned int)abs(qcoeff[idx]);
+      if (abs_level != 0) {
+        sum_abs += abs_level;
+        ++nz;
+      }
+    }
+    const unsigned int mean_level =
+        nz > 0 ? (sum_abs + (unsigned int)nz - 1u) / (unsigned int)nz : 0u;
+    const int mean_msb = (mean_level > 0) ? get_msb(mean_level + 1u) : 0;
+    rate_cost += eob + nz * mean_msb;
+  } else {
+    for (int idx = 0; idx < eob; ++idx) {
+      const int abs_level = abs(qcoeff[scan_order->scan[idx]]);
+      rate_cost += get_msb((unsigned int)abs_level + 1u) + 1;
+    }
   }
 
   return (rate_cost << AV2_PROB_COST_SHIFT);

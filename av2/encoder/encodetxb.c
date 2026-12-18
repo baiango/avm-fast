@@ -1193,12 +1193,24 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
       ph_allowed_tx_types[tx_type.primary_tx] && (eob > PHTHRESH);
 
   int state = tcq_init_state(tcq_mode);
+  uint64_t nz_bits[(1024 + 63) / 64];
+  const int nz_words = ((int)eob + 63) >> 6;
+  assert(nz_words <= (int)(sizeof(nz_bits) / sizeof(nz_bits[0])));
+  nz_bits[0] = 0;
+  if (nz_words > 1)
+    memset(nz_bits + 1, 0, sizeof(nz_bits[0]) * (size_t)(nz_words - 1));
+  int num_nz = 0;
+
   // Loop to code AC coefficient magnitudes
   for (int c = eob - 1; c > 0; --c) {
     const int pos = scan[c];
     const int coeff_ctx = coeff_contexts[pos];
     const tran_low_t v = tcoeff[pos];
     const tran_low_t level = abs(v);
+    if (level) {
+      nz_bits[c >> 6] |= (uint64_t)1 << (c & 63);
+      num_nz += enable_parity_hiding;
+    }
     int q_i = tcq_quant(state);
 
     if (c == eob - 1) {
@@ -1279,19 +1291,12 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
   }
 
   // Code DC coefficient magnitude
-  int num_nz = 0;
-  bool is_hidden = false;
-  if (enable_parity_hiding) {
-    for (int c = eob - 1; c > 0; --c) {
-      const int pos = scan[c];
-      num_nz += !!tcoeff[pos];
-    }
-    is_hidden = num_nz >= PHTHRESH;
-  }
+  bool is_hidden = enable_parity_hiding && num_nz >= PHTHRESH;
   if (is_hidden) {
     const int pos = scan[0];
     const tran_low_t v = tcoeff[pos];
     const tran_low_t level = abs(v);
+    if (level) nz_bits[0] |= 1;
     write_coeff_hidden(w, tx_class, scan, bwl, levels, level,
                        ec_ctx->coeff_base_ph_cdf);
   } else {
@@ -1300,6 +1305,7 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
     const int coeff_ctx = coeff_contexts[pos];
     const tran_low_t v = tcoeff[pos];
     const tran_low_t level = abs(v);
+    if (level) nz_bits[0] |= 1;
     int q_i = tcq_quant(state);
 
     if (plane > 0) {
@@ -1387,12 +1393,17 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
   int hr_level_avg = 0;
   // Loop to code all signs in the transform block,
   // starting with the sign of DC (if applicable)
-  for (int c = eob - 1; c >= 0; --c) {
-    const tran_low_t v = tcoeff[scan[c]];
-    const tran_low_t level = abs(v);
-    const int sign = (v < 0) ? 1 : 0;
-    if (level) {
+  for (int word = ((int)eob - 1) >> 6; word >= 0; --word) {
+    uint64_t bits = nz_bits[word];
+    while (bits) {
+      const int bit = 63 - __builtin_clzll(bits);
+      const int c = (word << 6) + bit;
+      bits ^= (uint64_t)1 << bit;
       const int pos = scan[c];
+      const tran_low_t v = tcoeff[pos];
+      const tran_low_t level = abs(v);
+      assert(level != 0);
+      const int sign = (v < 0) ? 1 : 0;
       const int row = pos >> bwl;
       const int col = pos - (row << bwl);
       const bool dc_2dtx = (c == 0);

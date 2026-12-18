@@ -553,6 +553,12 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
   const int row_stride_y = ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale);
   const int row_stride_c = ctx->ccso_stride << (blk_log2_y + y_uv_vscale);
   const int max_band = 1 << (cm->seq_params.bit_depth - shift_bits);
+  const int num_bins = max_band * 9;
+  const int num_chunks = (num_bins + 7) >> 3;
+  const uint16_t all_chunks = (uint16_t)((1u << num_chunks) - 1);
+  uint16_t touched[4] = { all_chunks, all_chunks, all_chunks, all_chunks };
+  int local_err[4][CCSO_BAND_NUM * 9];
+  int local_cnt[4][CCSO_BAND_NUM * 9];
   int src_loc[2];
 
   derive_ccso_sample_pos(src_loc, ctx->ccso_stride_ext,
@@ -573,12 +579,26 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
     for (int x = 0; x < pic_width; x += blk_size_x) {
       fb_idx++;
       const int fb = fb_idx - 1;
-      int local_err[4][CCSO_BAND_NUM * 9];
-      int local_cnt[4][CCSO_BAND_NUM * 9];
-      const int num_bins = max_band * 9;
+      // Only the chunks of eight histogram cells touched by the previous
+      // filter unit can hold stale values in this worker's stack arrays.
       for (int bank = 0; bank < 4; ++bank) {
-        memset(local_err[bank], 0, num_bins * sizeof(*local_err[bank]));
-        memset(local_cnt[bank], 0, num_bins * sizeof(*local_cnt[bank]));
+        const uint16_t m = touched[bank];
+        touched[bank] = 0;
+        if (!m) continue;
+        if (__builtin_popcount((unsigned)m) * 2 >= num_chunks) {
+          memset(local_err[bank], 0, num_bins * sizeof(*local_err[bank]));
+          memset(local_cnt[bank], 0, num_bins * sizeof(*local_cnt[bank]));
+        } else {
+          uint16_t bits = m;
+          while (bits) {
+            const int chunk = __builtin_ctz((unsigned)bits);
+            bits = (uint16_t)(bits & (bits - 1));
+            const int first = chunk << 3;
+            const int n = AVMMIN(8, num_bins - first);
+            memset(&local_err[bank][first], 0, n * sizeof(int));
+            memset(&local_cnt[bank][first], 0, n * sizeof(int));
+          }
+        }
       }
       const int y_end = AVMMIN(pic_height - y, blk_size_y);
       const int x_end = AVMMIN(pic_width - x, blk_size_x);
@@ -713,9 +733,17 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
         for (int c0 = 0; c0 < 3; ++c0) {
           for (int c1 = 0; c1 < 3; ++c1) {
             const int bin = band * 9 + c0 * 3 + c1;
-            const int cnt = local_cnt[0][bin] + local_cnt[1][bin] +
-                            local_cnt[2][bin] + local_cnt[3][bin];
+            const int n0 = local_cnt[0][bin];
+            const int n1 = local_cnt[1][bin];
+            const int n2 = local_cnt[2][bin];
+            const int n3 = local_cnt[3][bin];
+            const int cnt = n0 + n1 + n2 + n3;
             if (!cnt) continue;
+            const uint16_t chunk_bit = (uint16_t)(1u << (bin >> 3));
+            if (n0) touched[0] |= chunk_bit;
+            if (n1) touched[1] |= chunk_bit;
+            if (n2) touched[2] |= chunk_bit;
+            if (n3) touched[3] |= chunk_bit;
             const int err = local_err[0][bin] + local_err[1][bin] +
                             local_err[2][bin] + local_err[3][bin];
             ctx->total_class_err[c0][c1][band][fb] += err;

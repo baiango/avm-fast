@@ -10,6 +10,10 @@
  * aomedia.org/license/patent-license/.
  */
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "av2/common/pred_common.h"
 #include "avm_dsp/blend.h"
 #include "av2/encoder/compound_type.h"
@@ -221,6 +225,74 @@ static int get_wedge_cost(const int8_t wedge_index, const MACROBLOCK *const x) {
   return wedge_cost;
 }
 
+#if defined(__ARM_NEON)
+static AVM_INLINE void wedge_sse_pair_vec8(const int16_t *r1, const int16_t *d,
+                                           const uint8_t *m, uint64x2_t *acc0,
+                                           uint64x2_t *acc1) {
+  const int16x8_t r1_v = vld1q_s16(r1);
+  const int16x8_t d_v = vld1q_s16(d);
+  const int16x8_t m_v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(m)));
+  const int16x8_t m1_v = vsubq_s16(vdupq_n_s16(1 << WEDGE_WEIGHT_BITS), m_v);
+  int32x4_t t0_lo = vshll_n_s16(vget_low_s16(r1_v), WEDGE_WEIGHT_BITS);
+  int32x4_t t0_hi = vshll_n_s16(vget_high_s16(r1_v), WEDGE_WEIGHT_BITS);
+  int32x4_t t1_lo = vshll_n_s16(vget_low_s16(r1_v), WEDGE_WEIGHT_BITS);
+  int32x4_t t1_hi = vshll_n_s16(vget_high_s16(r1_v), WEDGE_WEIGHT_BITS);
+  t0_lo = vmlal_s16(t0_lo, vget_low_s16(m_v), vget_low_s16(d_v));
+  t0_hi = vmlal_s16(t0_hi, vget_high_s16(m_v), vget_high_s16(d_v));
+  t1_lo = vmlal_s16(t1_lo, vget_low_s16(m1_v), vget_low_s16(d_v));
+  t1_hi = vmlal_s16(t1_hi, vget_high_s16(m1_v), vget_high_s16(d_v));
+  const int16x8_t t0 = vcombine_s16(vqmovn_s32(t0_lo), vqmovn_s32(t0_hi));
+  const int16x8_t t1 = vcombine_s16(vqmovn_s32(t1_lo), vqmovn_s32(t1_hi));
+  const int32x4_t sq0_lo = vmull_s16(vget_low_s16(t0), vget_low_s16(t0));
+  const int32x4_t sq0_hi = vmull_s16(vget_high_s16(t0), vget_high_s16(t0));
+  const int32x4_t sq1_lo = vmull_s16(vget_low_s16(t1), vget_low_s16(t1));
+  const int32x4_t sq1_hi = vmull_s16(vget_high_s16(t1), vget_high_s16(t1));
+  *acc0 =
+      vaddq_u64(*acc0, vaddq_u64(vpaddlq_u32(vreinterpretq_u32_s32(sq0_lo)),
+                                 vpaddlq_u32(vreinterpretq_u32_s32(sq0_hi))));
+  *acc1 =
+      vaddq_u64(*acc1, vaddq_u64(vpaddlq_u32(vreinterpretq_u32_s32(sq1_lo)),
+                                 vpaddlq_u32(vreinterpretq_u32_s32(sq1_hi))));
+}
+#endif
+
+// Computes the wedge SSE for sign zero and sign one together. The sign-one
+// mask is the exact complement of the sign-zero mask for every block size.
+static AVM_INLINE void wedge_sse_pair_from_residuals(
+    const int16_t *r1, const int16_t *d, const uint8_t *m, int N,
+    uint64_t *sse0, uint64_t *sse1) {
+  uint64_t csse0 = 0;
+  uint64_t csse1 = 0;
+  int i = 0;
+#if defined(__ARM_NEON)
+  if (N >= 8) {
+    uint64x2_t acc0 = vdupq_n_u64(0);
+    uint64x2_t acc1 = vdupq_n_u64(0);
+    for (; i + 16 <= N; i += 16) {
+      wedge_sse_pair_vec8(r1 + i, d + i, m + i, &acc0, &acc1);
+      wedge_sse_pair_vec8(r1 + i + 8, d + i + 8, m + i + 8, &acc0, &acc1);
+    }
+    if (i + 8 <= N) {
+      wedge_sse_pair_vec8(r1 + i, d + i, m + i, &acc0, &acc1);
+      i += 8;
+    }
+    csse0 = vaddvq_u64(acc0);
+    csse1 = vaddvq_u64(acc1);
+  }
+#endif
+  for (; i < N; i++) {
+    int32_t t0 = (1 << WEDGE_WEIGHT_BITS) * r1[i] + m[i] * d[i];
+    int32_t t1 =
+        (1 << WEDGE_WEIGHT_BITS) * r1[i] + (64 - m[i]) * d[i];
+    t0 = clamp(t0, INT16_MIN, INT16_MAX);
+    t1 = clamp(t1, INT16_MIN, INT16_MAX);
+    csse0 += (uint64_t)((int64_t)t0 * t0);
+    csse1 += (uint64_t)((int64_t)t1 * t1);
+  }
+  *sse0 = ROUND_POWER_OF_TWO(csse0, 2 * WEDGE_WEIGHT_BITS);
+  *sse1 = ROUND_POWER_OF_TWO(csse1, 2 * WEDGE_WEIGHT_BITS);
+}
+
 // Choose the best wedge index and sign.
 // If use_fixed_wedge_sign is true, only best_wedge_sign is evaluated else both
 // signs (0 and 1) are evaluated.
@@ -257,14 +329,27 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
   int sse_cache_count = 0;
   int sse_cache_next = 0;
 
+  const int k = get_wedge_boundary_type(bsize);
+  const int both_signs = sign_start != sign_end;
   for (int8_t wedge_index = 0; wedge_index < wedge_types; ++wedge_index) {
-    const int k = get_wedge_boundary_type(bsize);
+    uint64_t pair_sse[2] = { 0, 0 };
+    if (both_signs) {
+      const uint8_t *mask =
+          av2_get_all_contiguous_soft_mask(wedge_index, 0, bsize, k);
+      wedge_sse_pair_from_residuals(residual1, diff10, mask, N, &pair_sse[0],
+                                    &pair_sse[1]);
+    }
 
     for (int8_t wedge_sign = sign_start; wedge_sign <= sign_end; ++wedge_sign) {
-      const uint8_t *mask =
-          av2_get_all_contiguous_soft_mask(wedge_index, wedge_sign, bsize, k);
-      uint64_t sse = av2_wedge_sse_from_residuals(residual1, diff10, mask, N);
-      sse = ROUND_POWER_OF_TWO(sse, bd_round);
+      uint64_t sse;
+      if (both_signs) {
+        sse = ROUND_POWER_OF_TWO(pair_sse[wedge_sign], bd_round);
+      } else {
+        const uint8_t *mask =
+            av2_get_all_contiguous_soft_mask(wedge_index, wedge_sign, bsize, k);
+        sse = av2_wedge_sse_from_residuals(residual1, diff10, mask, N);
+        sse = ROUND_POWER_OF_TWO(sse, bd_round);
+      }
 
       int hit = -1;
       for (int i = 0; i < sse_cache_count; ++i) {

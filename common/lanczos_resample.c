@@ -327,6 +327,68 @@ int get_resample_filter(int p, int q, int a, double x0, EXT_TYPE ext_type,
   return 1;
 }
 
+#if defined(_MSC_VER)
+#define LANCZOS_THREAD_LOCAL __declspec(thread)
+#else
+#define LANCZOS_THREAD_LOCAL __thread
+#endif
+
+typedef struct {
+  int valid;
+  int p;
+  int q;
+  int a;
+  int ext_type;
+  int win_type;
+  int subsampled;
+  int bits;
+  double x0;
+  RationalResampleFilter rf;
+} ResampleFilterCacheEntry;
+
+#define RESAMPLE_FILTER_CACHE_SIZE 4
+static LANCZOS_THREAD_LOCAL ResampleFilterCacheEntry
+    g_resample_filter_cache[RESAMPLE_FILTER_CACHE_SIZE];
+static LANCZOS_THREAD_LOCAL int g_resample_filter_cache_next = 0;
+
+// Return an immutable filter descriptor for the given parameters, reusing a
+// previously generated descriptor for identical reduced ratios and settings.
+static const RationalResampleFilter *get_cached_resample_filter(
+    int p, int q, int a, double x0, EXT_TYPE ext_type, WIN_TYPE win_type,
+    int subsampled, int bits) {
+  const int g = gcd(p, q);
+  if (g <= 0) return NULL;
+  const int rp = p / g;
+  const int rq = q / g;
+  ResampleFilterCacheEntry *cache = g_resample_filter_cache;
+  for (int i = 0; i < RESAMPLE_FILTER_CACHE_SIZE; ++i) {
+    ResampleFilterCacheEntry *e = &cache[i];
+    if (e->valid && e->p == rp && e->q == rq && e->a == a &&
+        e->ext_type == (int)ext_type && e->win_type == (int)win_type &&
+        e->subsampled == subsampled && e->bits == bits && e->x0 == x0) {
+      return &e->rf;
+    }
+  }
+  int slot = g_resample_filter_cache_next;
+  ResampleFilterCacheEntry *e = &cache[slot];
+  if (!get_resample_filter(p, q, a, x0, ext_type, win_type, subsampled, bits,
+                           &e->rf)) {
+    e->valid = 0;
+    return NULL;
+  }
+  e->p = rp;
+  e->q = rq;
+  e->a = a;
+  e->x0 = x0;
+  e->ext_type = (int)ext_type;
+  e->win_type = (int)win_type;
+  e->subsampled = subsampled;
+  e->bits = bits;
+  e->valid = 1;
+  g_resample_filter_cache_next = (slot + 1) % RESAMPLE_FILTER_CACHE_SIZE;
+  return &e->rf;
+}
+
 int is_resampler_noop(RationalResampleFilter *rf) {
   return (rf->p == 1 && rf->q == 1 && rf->phases[0] == 0.0);
 }
@@ -1127,23 +1189,23 @@ void av2_resample_plane_2d_lanczos(const uint16_t *const input, int height,
   // Vertically use centered for luma and chroma
   double vert_x0 = (double)('c');
 
-  RationalResampleFilter horz_rf;
-  RationalResampleFilter vert_rf;
-
-  if (!get_resample_filter(num, denom, horz_a, horz_x0, ext, win, subx,
-                           coeff_prec_bits, &horz_rf)) {
+  const RationalResampleFilter *horz_rf = get_cached_resample_filter(
+      num, denom, horz_a, horz_x0, ext, win, subx, coeff_prec_bits);
+  if (horz_rf == NULL) {
     fprintf(stderr, "Cannot generate filter, exiting!\n");
     exit(1);
   }
-  if (!get_resample_filter(num, denom, vert_a, vert_x0, ext, win, suby,
-                           coeff_prec_bits, &vert_rf)) {
+  const RationalResampleFilter *vert_rf = get_cached_resample_filter(
+      num, denom, vert_a, vert_x0, ext, win, suby, coeff_prec_bits);
+  if (vert_rf == NULL) {
     fprintf(stderr, "Cannot generate filter, exiting!\n");
     exit(1);
   }
 
-  av2_resample_2d((const int16_t *)input, width, height, in_stride, &horz_rf,
-                  &vert_rf, extra_prec_bits, &clip, (int16_t *)output, width2,
-                  height2, out_stride);
+  av2_resample_2d((const int16_t *)input, width, height, in_stride,
+                  (RationalResampleFilter *)horz_rf,
+                  (RationalResampleFilter *)vert_rf, extra_prec_bits, &clip,
+                  (int16_t *)output, width2, height2, out_stride);
 }
 
 void av2_resample_plane_2d_8b_lanczos(const uint8_t *const input, int height,
@@ -1164,21 +1226,21 @@ void av2_resample_plane_2d_8b_lanczos(const uint8_t *const input, int height,
   // Vertically use centered for luma and chroma
   double vert_x0 = (double)('c');
 
-  RationalResampleFilter horz_rf;
-  RationalResampleFilter vert_rf;
-
-  if (!get_resample_filter(num, denom, horz_a, horz_x0, ext, win, subx,
-                           coeff_prec_bits, &horz_rf)) {
+  const RationalResampleFilter *horz_rf = get_cached_resample_filter(
+      num, denom, horz_a, horz_x0, ext, win, subx, coeff_prec_bits);
+  if (horz_rf == NULL) {
     fprintf(stderr, "Cannot generate filter, exiting!\n");
     exit(1);
   }
-  if (!get_resample_filter(num, denom, vert_a, vert_x0, ext, win, suby,
-                           coeff_prec_bits, &vert_rf)) {
+  const RationalResampleFilter *vert_rf = get_cached_resample_filter(
+      num, denom, vert_a, vert_x0, ext, win, suby, coeff_prec_bits);
+  if (vert_rf == NULL) {
     fprintf(stderr, "Cannot generate filter, exiting!\n");
     exit(1);
   }
 
-  av2_resample_2d_8b(input, width, height, in_stride, &horz_rf, &vert_rf,
-                     extra_prec_bits, &clip, output, width2, height2,
-                     out_stride);
+  av2_resample_2d_8b(input, width, height, in_stride,
+                     (RationalResampleFilter *)horz_rf,
+                     (RationalResampleFilter *)vert_rf, extra_prec_bits, &clip,
+                     output, width2, height2, out_stride);
 }

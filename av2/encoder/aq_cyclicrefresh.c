@@ -307,6 +307,34 @@ static int cyclic_refresh_update_map_row_neon(int8_t *map,
   }
   return sum;
 }
+// Specialized fast path for qindex_thresh == 0: all last_coded_q_map entries
+// are initialized to a positive maximum Q value and are never lowered, so
+// every map entry equal to zero is eligible and the Q map need not be read.
+static int cyclic_refresh_update_map_row_q0_neon(int8_t *map, int count) {
+  const int8x16_t zero = vdupq_n_s8(0);
+  const int8x16_t one = vdupq_n_s8(1);
+  const uint8x16_t mask = vdupq_n_u8(1);
+  uint16x8_t matches = vdupq_n_u16(0);
+  int x = 0;
+  for (; x + 16 <= count; x += 16) {
+    const int8x16_t m = vld1q_s8(map + x);
+    const uint8x16_t is_zero = vceqq_s8(m, zero);
+    const uint8x16_t is_neg = vcltq_s8(m, zero);
+    const int8x16_t aged = vaddq_s8(m, one);
+    vst1q_s8(map + x, vbslq_s8(is_neg, aged, m));
+    matches = vpadalq_u8(matches, vandq_u8(is_zero, mask));
+  }
+  int sum = (int)vaddvq_u16(matches);
+  for (; x < count; ++x) {
+    const int8_t m = map[x];
+    if (m == 0) {
+      sum++;
+    } else if (m < 0) {
+      map[x] = (int8_t)(m + 1);
+    }
+  }
+  return sum;
+}
 #endif
 
 // Update the segmentation map, and related quantities: cyclic refresh map,
@@ -336,6 +364,14 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
   assert(cr->sb_index < sbs_in_frame);
   i = cr->sb_index;
   cr->target_num_seg_blocks = 0;
+  // TODO(any): Ensure the population of
+  // cpi->common.features.allow_screen_content_tools and use the same instead
+  // of cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN
+  const int qindex_thresh = cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN
+                                ? av2_get_qindex(&cm->seg, CR_SEGMENT_ID_BOOST2,
+                                                 cm->quant_params.base_qindex,
+                                                 cm->seq_params.bit_depth)
+                                : 0;
   do {
     int sum_map = 0;
     // Get the mi_row/mi_col corresponding to superblock index i.
@@ -343,15 +379,6 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
     int sb_col_index = i - sb_row_index * sb_cols;
     int mi_row = sb_row_index * cm->mib_size;
     int mi_col = sb_col_index * cm->mib_size;
-    // TODO(any): Ensure the population of
-    // cpi->common.features.allow_screen_content_tools and use the same instead
-    // of cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN
-    int qindex_thresh = cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN
-                            ? av2_get_qindex(&cm->seg, CR_SEGMENT_ID_BOOST2,
-                                             cm->quant_params.base_qindex,
-                                             cm->seq_params.bit_depth)
-
-                            : 0;
     assert(mi_row >= 0 && mi_row < mi_params->mi_rows);
     assert(mi_col >= 0 && mi_col < mi_params->mi_cols);
     bl_index = mi_row * mi_params->mi_cols + mi_col;
@@ -363,9 +390,14 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
 #if defined(__ARM_NEON)
       const int vector_cells = (xmis / 16) * 16;
       if (vector_cells > 0) {
-        sum_map += cyclic_refresh_update_map_row_neon(
-            cr->map + row_index, cr->last_coded_q_map + row_index,
-            vector_cells, qindex_thresh);
+        if (qindex_thresh == 0) {
+          sum_map += cyclic_refresh_update_map_row_q0_neon(
+              cr->map + row_index, vector_cells);
+        } else {
+          sum_map += cyclic_refresh_update_map_row_neon(
+              cr->map + row_index, cr->last_coded_q_map + row_index,
+              vector_cells, qindex_thresh);
+        }
       }
       for (x = vector_cells; x < xmis; x++) {
 #else
@@ -376,7 +408,9 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
         // for possible boost/refresh (segment 1). The segment id may get
         // reset to 0 later if block gets coded anything other than GLOBALMV.
         if (cr->map[bl_index2] == 0) {
-          if (cr->last_coded_q_map[bl_index2] > qindex_thresh) sum_map++;
+          if (qindex_thresh == 0 ||
+              cr->last_coded_q_map[bl_index2] > qindex_thresh)
+            sum_map++;
         } else if (cr->map[bl_index2] < 0) {
           cr->map[bl_index2]++;
         }
@@ -385,10 +419,10 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
     // Enforce constant segment over superblock.
     // If segment is at least half of superblock, set to 1.
     if (sum_map >= xmis * ymis / 2) {
-      for (y = 0; y < ymis; y++)
-        for (x = 0; x < xmis; x++) {
-          seg_map[bl_index + y * mi_params->mi_cols + x] = CR_SEGMENT_ID_BOOST1;
-        }
+      for (y = 0; y < ymis; y++) {
+        memset(seg_map + bl_index + y * mi_params->mi_cols,
+               CR_SEGMENT_ID_BOOST1, (size_t)xmis);
+      }
       cr->target_num_seg_blocks += xmis * ymis;
     }
     i++;

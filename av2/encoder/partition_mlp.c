@@ -81,8 +81,8 @@ static inline void hog_row_terms(const uint16_t *row, int bw, int *h, int *v) {
   }
 }
 
-static void compute_hog_full(const uint16_t *src, int stride, int bw, int bh,
-                           float *hog) {
+static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
+                        float *hog) {
   float hog_total = 0.1f;
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = 0.0f;
   if (bw <= 2 || bh <= 2) return;
@@ -132,60 +132,6 @@ static void compute_hog_full(const uint16_t *src, int stride, int bw, int bh,
     vp = vc;
     vc = vn;
     vn = tv;
-  }
-  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] /= hog_total;
-}
-
-/* Subsamples one interior pixel per 2x2 cell with a rotating phase and
- * compensates the magnitude by four. */
-static void compute_hog_subsample(const uint16_t *src, int stride, int bw,
-                                  int bh, float *hog) {
-  float hog_total = 0.1f;
-  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = 0.0f;
-  if (bw <= 2 || bh <= 2) return;
-
-  const uint16_t first = src[0];
-  int flat = 1;
-  for (int r = 0; r < bh && flat; r++) {
-    const uint16_t *row = src + r * stride;
-    for (int c = 0; c < bw; c++) {
-      if (row[c] != first) {
-        flat = 0;
-        break;
-      }
-    }
-  }
-  if (flat) return;
-
-  int cr = 0;
-  for (int r0 = 1; r0 < bh - 1; r0 += 2, cr++) {
-    int cc = 0;
-    for (int c0 = 1; c0 < bw - 1; c0 += 2, cc++) {
-      const int phase = (cr * 2 + cc) & 3;
-      int r = r0 + (phase >> 1);
-      int c = c0 + (phase & 1);
-      if (r >= bh - 1) r = r0;
-      if (c >= bw - 1) c = c0;
-      const int idx = r * stride + c;
-      const int dx = (int)src[idx + 1 - stride] + 2 * (int)src[idx + 1] +
-                     (int)src[idx + 1 + stride] -
-                     (int)src[idx - 1 - stride] - 2 * (int)src[idx - 1] -
-                     (int)src[idx - 1 + stride];
-      const int dy = (int)src[idx + stride - 1] + 2 * (int)src[idx + stride] +
-                     (int)src[idx + stride + 1] -
-                     (int)src[idx - stride - 1] -
-                     2 * (int)src[idx - stride] -
-                     (int)src[idx - stride + 1];
-      if (dx == 0 && dy == 0) continue;
-      const int mag = 4 * (abs(dx) + abs(dy));
-      hog_total += mag;
-      if (dx == 0) {
-        hog[0] += mag / 2.0f;
-        hog[31] += mag / 2.0f;
-      } else {
-        hog[hog_bin(dx, dy)] += mag;
-      }
-    }
   }
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] /= hog_total;
 }
@@ -321,8 +267,8 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
     return PART_MLP_SPLIT;
   }
 
-  /* HOG (32 bins), subsampled; refined below when near the pruning margin. */
-  compute_hog_subsample(src, stride, bw, bh, input);
+  /* HOG (32 bins) */
+  compute_hog(src, stride, bw, bh, input);
 
   /* Scalar features — normalisation must match training */
   if (source_var < PART_MLP_VAR_LUT_SIZE) {
@@ -339,29 +285,11 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
   input[36] = ((float)above_part + 1.0f) / 10.0f;
   input[37] = ((float)left_part + 1.0f) / 10.0f;
 
-  int pred;
   if (is_intra) {
-    pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
+    return forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
                    logits_out);
   } else {
-    pred = forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
+    return forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
                    inter_b2, input, logits_out);
   }
-  if (pred == PART_MLP_NONE) {
-    float best = -1e9f;
-    for (int ci = 1; ci < PART_MLP_OUT_DIM; ci++)
-      if (logits_out[ci] > best) best = logits_out[ci];
-    const float margin = logits_out[0] - best;
-    if (margin > 1.5f && margin < 3.5f) {
-      compute_hog_full(src, stride, bw, bh, input);
-      if (is_intra) {
-        pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
-                       logits_out);
-      } else {
-        pred = forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1,
-                       inter_w2_p4, inter_b2, input, logits_out);
-      }
-    }
-  }
-  return pred;
 }

@@ -574,8 +574,6 @@ void av2_cumulative_avg_cdf_symbols(FRAME_CONTEXT *ctx_left,
 void av2_shift_cdf_symbols(FRAME_CONTEXT *ctx_ptr,
                            unsigned int total_tiles_log2);
 
-unsigned int av2_model_price_reuse_mask(const FRAME_CONTEXT *ctx_left,
-                                         const FRAME_CONTEXT *ctx_tr);
 void av2_avg_cdf_symbols(FRAME_CONTEXT *ctx_left, FRAME_CONTEXT *ctx_tr,
                          int wt_left, int wt_tr);
 

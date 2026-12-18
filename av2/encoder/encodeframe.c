@@ -1481,7 +1481,6 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
     // use for lpf only, use causal restriction only
     av2_set_sb_info(cm, xd, mi_row, mi_col, sb_active_mode);
 
-    unsigned int model_reuse_mask = 0;
     if (tile_data->allow_update_cdf && row_mt_enabled &&
         (tile_info->mi_row_start != mi_row)) {
       if ((tile_info->mi_col_start == mi_col)) {
@@ -1491,18 +1490,17 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
         // update context
         int wt_left = AVG_CDF_WEIGHT_LEFT;
         int wt_tr = AVG_CDF_WEIGHT_TOP_RIGHT;
-        FRAME_CONTEXT *tr_ctx =
-            (tile_info->mi_col_end > (mi_col + mib_size))
-                ? (x->row_ctx + sb_col_in_tile)
-                : (x->row_ctx + sb_col_in_tile - 1);
-        model_reuse_mask = av2_model_price_reuse_mask(xd->tile_ctx, tr_ctx);
-        av2_avg_cdf_symbols(xd->tile_ctx, tr_ctx, wt_left, wt_tr);
+        if (tile_info->mi_col_end > (mi_col + mib_size))
+          av2_avg_cdf_symbols(xd->tile_ctx, x->row_ctx + sb_col_in_tile,
+                              wt_left, wt_tr);
+        else
+          av2_avg_cdf_symbols(xd->tile_ctx, x->row_ctx + sb_col_in_tile - 1,
+                              wt_left, wt_tr);
       }
     }
 
     // Update the rate cost tables for some symbols
-    av2_set_cost_upd_freq(cpi, td, tile_info, mi_row, mi_col,
-                          model_reuse_mask);
+    av2_set_cost_upd_freq(cpi, td, tile_info, mi_row, mi_col);
 
     xd->cur_frame_force_integer_mv = cm->features.cur_frame_force_integer_mv;
     x->source_variance = UINT_MAX;

@@ -98,7 +98,7 @@ static const int av2_ext_tx_set_idx_to_type[2][AVMMAX(EXT_TX_SETS_INTRA,
 };
 
 void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
-                         FRAME_CONTEXT *fc, unsigned int model_reuse_mask) {
+                         FRAME_CONTEXT *fc) {
   int i, j;
   for (i = 0; i < INTER_SDP_BSIZE_GROUP; ++i) {
     av2_cost_tokens_from_cdf(mode_costs->region_type_cost[i],
@@ -200,46 +200,42 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
   for (i = 0; i < CFL_CONTEXTS; ++i)
     av2_cost_tokens_from_cdf(mode_costs->cfl_mode_cost[i], fc->cfl_cdf[i], 2,
                              NULL);
-  if (!(model_reuse_mask & 8u)) {
-    for (i = 0; i < DIP_CTXS; i++) {
-      av2_cost_tokens_from_cdf(mode_costs->intra_dip_cost[i],
-                               fc->intra_dip_cdf[i], 2, NULL);
-    }
-    av2_cost_tokens_from_cdf(mode_costs->intra_dip_mode_cost,
-                             fc->intra_dip_mode_n6_cdf, 6, NULL);
+  for (i = 0; i < DIP_CTXS; i++) {
+    av2_cost_tokens_from_cdf(mode_costs->intra_dip_cost[i],
+                             fc->intra_dip_cdf[i], 2, NULL);
   }
+  av2_cost_tokens_from_cdf(mode_costs->intra_dip_mode_cost,
+                           fc->intra_dip_mode_n6_cdf, 6, NULL);
 
   for (i = 0; i < SWITCHABLE_FILTER_CONTEXTS; ++i)
     av2_cost_tokens_from_cdf(mode_costs->switchable_interp_costs[i],
                              fc->switchable_interp_cdf[i], SWITCHABLE_FILTERS,
                              NULL);
 
-  if (!(model_reuse_mask & 1u)) {
-    av2_cost_tokens_from_cdf(mode_costs->palette_y_size_cost,
-                             fc->palette_y_size_cdf, PALETTE_SIZES, NULL);
-    av2_cost_tokens_from_cdf(mode_costs->palette_uv_size_cost,
-                             fc->palette_uv_size_cdf, PALETTE_SIZES, NULL);
-    av2_cost_tokens_from_cdf(mode_costs->palette_y_mode_cost,
-                             fc->palette_y_mode_cdf, 2, NULL);
-    av2_cost_tokens_from_cdf(mode_costs->palette_uv_mode_cost,
-                             fc->palette_uv_mode_cdf, 2, NULL);
+  av2_cost_tokens_from_cdf(mode_costs->palette_y_size_cost,
+                           fc->palette_y_size_cdf, PALETTE_SIZES, NULL);
+  av2_cost_tokens_from_cdf(mode_costs->palette_uv_size_cost,
+                           fc->palette_uv_size_cdf, PALETTE_SIZES, NULL);
+  av2_cost_tokens_from_cdf(mode_costs->palette_y_mode_cost,
+                           fc->palette_y_mode_cdf, 2, NULL);
+  av2_cost_tokens_from_cdf(mode_costs->palette_uv_mode_cost,
+                           fc->palette_uv_mode_cdf, 2, NULL);
 
-    for (i = 0; i < PALETTE_SIZES; ++i) {
-      for (j = 0; j < PALETTE_COLOR_INDEX_CONTEXTS; ++j) {
-        memcpy(mode_costs->palette_cdf_snapshot[i][j],
-               fc->palette_y_color_index_cdf[i][j],
-               PALETTE_COLORS * sizeof(avm_cdf_prob));
-      }
+  for (i = 0; i < PALETTE_SIZES; ++i) {
+    for (j = 0; j < PALETTE_COLOR_INDEX_CONTEXTS; ++j) {
+      memcpy(mode_costs->palette_cdf_snapshot[i][j],
+             fc->palette_y_color_index_cdf[i][j],
+             PALETTE_COLORS * sizeof(avm_cdf_prob));
     }
-
-    for (i = 0; i < PALETTE_ROW_FLAG_CONTEXTS; ++i) {
-      memcpy(mode_costs->palette_y_row_snapshot[i], fc->identity_row_cdf_y[i],
-             3 * sizeof(avm_cdf_prob));
-      memcpy(mode_costs->palette_uv_row_snapshot[i],
-             fc->identity_row_cdf_uv[i], 3 * sizeof(avm_cdf_prob));
-    }
-    mode_costs->palette_costs_valid = 0;
   }
+
+  for (i = 0; i < PALETTE_ROW_FLAG_CONTEXTS; ++i) {
+    memcpy(mode_costs->palette_y_row_snapshot[i], fc->identity_row_cdf_y[i],
+           3 * sizeof(avm_cdf_prob));
+    memcpy(mode_costs->palette_uv_row_snapshot[i], fc->identity_row_cdf_uv[i],
+           3 * sizeof(avm_cdf_prob));
+  }
+  mode_costs->palette_costs_valid = 0;
   int sign_cost[CFL_JOINT_SIGNS];
   av2_cost_tokens_from_cdf(sign_cost, fc->cfl_sign_cdf, CFL_JOINT_SIGNS, NULL);
   for (int joint_sign = 0; joint_sign < CFL_JOINT_SIGNS; joint_sign++) {
@@ -260,11 +256,9 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
     for (int u = 0; u < CFL_ALPHABET_SIZE; u++)
       cost_u[u] += sign_cost[joint_sign];
   }
-  if (!(model_reuse_mask & 8u)) {
-    for (int dir = 0; dir < MHCCP_CONTEXT_GROUP_SIZE; dir++) {
-      av2_cost_tokens_from_cdf(mode_costs->filter_dir_cost[dir],
-                               fc->filter_dir_cdf[dir], MHCCP_MODE_NUM, NULL);
-    }
+  for (int dir = 0; dir < MHCCP_CONTEXT_GROUP_SIZE; dir++) {
+    av2_cost_tokens_from_cdf(mode_costs->filter_dir_cost[dir],
+                             fc->filter_dir_cdf[dir], MHCCP_MODE_NUM, NULL);
   }
 
   for (int k = 0; k < 2; ++k) {
@@ -363,41 +357,36 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
       }
     }
   }
-  if (!(model_reuse_mask & 2u)) {
-    for (i = 0; i < INTRABC_CONTEXTS; ++i) {
-      av2_cost_tokens_from_cdf(mode_costs->intrabc_cost[i], fc->intrabc_cdf[i],
-                               2, NULL);
-    }
-    av2_cost_tokens_from_cdf(mode_costs->intrabc_mode_cost,
-                             fc->intrabc_mode_cdf, 2, NULL);
-    for (i = 0; i < NUM_BV_PRECISION_CONTEXTS; ++i) {
-      av2_cost_tokens_from_cdf(mode_costs->intrabc_bv_precision_cost[i],
-                               fc->intrabc_bv_precision_cdf[i],
-                               NUM_ALLOWED_BV_PRECISIONS, NULL);
-    }
-  }
-
-  if (!(model_reuse_mask & 8u)) {
-    for (i = 0; i < 3; ++i) {
-      av2_cost_tokens_from_cdf(mode_costs->morph_pred_cost[i],
-                               fc->morph_pred_cdf[i], 2, NULL);
-    }
-    for (j = 0; j < 2; ++j) {
-      for (i = 0; i < TX_SIZES; ++i) {
-        av2_cost_tokens_from_cdf(mode_costs->stx_flag_cost[j][i],
-                                 fc->stx_cdf[j][i], STX_TYPES, NULL);
-      }
-    }
-    av2_cost_tokens_from_cdf(mode_costs->most_probable_stx_set_flag_cost,
-                             fc->most_probable_stx_set_cdf, IST_SET_SIZE,
+  for (i = 0; i < INTRABC_CONTEXTS; ++i) {
+    av2_cost_tokens_from_cdf(mode_costs->intrabc_cost[i], fc->intrabc_cdf[i], 2,
                              NULL);
-    av2_cost_tokens_from_cdf(
-        mode_costs->most_probable_stx_set_flag_cost_ADST_ADST,
-        fc->most_probable_stx_set_cdf_ADST_ADST, IST_REDUCED_SET_SIZE, NULL);
-
-    av2_cost_tokens_from_cdf(mode_costs->cctx_type_cost, fc->cctx_type_cdf,
-                             CCTX_TYPES, NULL);
   }
+  av2_cost_tokens_from_cdf(mode_costs->intrabc_mode_cost, fc->intrabc_mode_cdf,
+                           2, NULL);
+  for (i = 0; i < NUM_BV_PRECISION_CONTEXTS; ++i) {
+    av2_cost_tokens_from_cdf(mode_costs->intrabc_bv_precision_cost[i],
+                             fc->intrabc_bv_precision_cdf[i],
+                             NUM_ALLOWED_BV_PRECISIONS, NULL);
+  }
+
+  for (i = 0; i < 3; ++i) {
+    av2_cost_tokens_from_cdf(mode_costs->morph_pred_cost[i],
+                             fc->morph_pred_cdf[i], 2, NULL);
+  }
+  for (j = 0; j < 2; ++j) {
+    for (i = 0; i < TX_SIZES; ++i) {
+      av2_cost_tokens_from_cdf(mode_costs->stx_flag_cost[j][i],
+                               fc->stx_cdf[j][i], STX_TYPES, NULL);
+    }
+  }
+  av2_cost_tokens_from_cdf(mode_costs->most_probable_stx_set_flag_cost,
+                           fc->most_probable_stx_set_cdf, IST_SET_SIZE, NULL);
+  av2_cost_tokens_from_cdf(
+      mode_costs->most_probable_stx_set_flag_cost_ADST_ADST,
+      fc->most_probable_stx_set_cdf_ADST_ADST, IST_REDUCED_SET_SIZE, NULL);
+
+  av2_cost_tokens_from_cdf(mode_costs->cctx_type_cost, fc->cctx_type_cdf,
+                           CCTX_TYPES, NULL);
 
   if (!frame_is_intra_only(cm)) {
     for (i = 0; i < COMP_INTER_CONTEXTS; ++i) {
@@ -453,14 +442,13 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
       }
     }
 
-    if (!(model_reuse_mask & 4u)) {
-      for (i = 0; i < WARPMV_MODE_CONTEXT; ++i) {
-        av2_cost_tokens_from_cdf(mode_costs->inter_warp_mode_cost[i],
-                                 fc->inter_warp_mode_cdf[i], 2, NULL);
-      }
-      av2_cost_tokens_from_cdf(mode_costs->is_warpmv_or_warp_newmv_cost,
-                               fc->is_warpmv_or_warp_newmv_cdf, 2, NULL);
+    for (i = 0; i < WARPMV_MODE_CONTEXT; ++i) {
+      av2_cost_tokens_from_cdf(mode_costs->inter_warp_mode_cost[i],
+                               fc->inter_warp_mode_cdf[i], 2, NULL);
     }
+
+    av2_cost_tokens_from_cdf(mode_costs->is_warpmv_or_warp_newmv_cost,
+                             fc->is_warpmv_or_warp_newmv_cdf, 2, NULL);
 
     for (i = 0; i < DRL_MODE_CONTEXTS; ++i) {
       av2_cost_tokens_from_cdf(mode_costs->drl_mode_cost[0][i],
@@ -556,14 +544,13 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
                                NULL);
     }
 
-    if (!(model_reuse_mask & 4u)) {
-      for (i = 0; i < WARP_CAUSAL_MODE_CTX; i++) {
-        av2_cost_tokens_from_cdf(mode_costs->warp_causal_cost[i],
-                                 fc->warp_causal_cdf[i], 2, NULL);
-      }
-      av2_cost_tokens_from_cdf(mode_costs->warpmv_with_mvd_flag_cost,
-                               fc->warpmv_with_mvd_flag_cdf, 2, NULL);
+    for (i = 0; i < WARP_CAUSAL_MODE_CTX; i++) {
+      av2_cost_tokens_from_cdf(mode_costs->warp_causal_cost[i],
+                               fc->warp_causal_cdf[i], 2, NULL);
     }
+
+    av2_cost_tokens_from_cdf(mode_costs->warpmv_with_mvd_flag_cost,
+                             fc->warpmv_with_mvd_flag_cdf, 2, NULL);
 
     const int warp_delta_enabled =
         (cm->features.enabled_motion_modes & (1 << WARP_DELTA)) != 0;
@@ -599,11 +586,9 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
       }
     }
 
-    if (!(model_reuse_mask & 4u)) {
-      for (i = 0; i < WARP_EXTEND_CTX; i++) {
-        av2_cost_tokens_from_cdf(mode_costs->warp_extend_cost[i],
-                                 fc->warp_extend_cdf[i], 2, NULL);
-      }
+    for (i = 0; i < WARP_EXTEND_CTX; i++) {
+      av2_cost_tokens_from_cdf(mode_costs->warp_extend_cost[i],
+                               fc->warp_extend_cdf[i], 2, NULL);
     }
 
     av2_cost_tokens_from_cdf(mode_costs->bawp_flg_cost[0], fc->bawp_cdf[0], 2,

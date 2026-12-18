@@ -980,6 +980,22 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
            sizeof(int32_t) * (MHCCP_NUM_PARAMS) * (MHCCP_NUM_PARAMS));
     memset(Ty, 0x00, sizeof(int32_t) * (MHCCP_NUM_PARAMS));
     memset(C, 0x00, sizeof(C));
+    int drop_nl = 0;
+    if (av2_mhccp_trial_approx && xd->bd <= 10) {
+      // For nearly linear training data (very small nonlinear-column range),
+      // drop the quadratic column from the trial fit; the regularized
+      // two-variable system leaves its coefficient at zero.
+      int min_nl = A[1][0];
+      int max_nl = A[1][0];
+      for (int rowi = 1; rowi < count; ++rowi) {
+        if (A[1][rowi] < min_nl) min_nl = A[1][rowi];
+        if (A[1][rowi] > max_nl) max_nl = A[1][rowi];
+      }
+      if (max_nl - min_nl <= (mid >> 2)) {
+        drop_nl = 1;
+        for (int rowi = 0; rowi < count; ++rowi) A[1][rowi] = 0;
+      }
+    }
     int used_count = count;
     int sample_step = 1;
     if (av2_mhccp_trial_approx && xd->bd <= 10 && count >= 16) {
@@ -1060,6 +1076,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
     if (!used_bins) {
       for (int coli0 = 0; coli0 < (MHCCP_NUM_PARAMS); ++coli0) {
         for (int coli1 = coli0; coli1 < (MHCCP_NUM_PARAMS); ++coli1) {
+          if (drop_nl && (coli0 == 1 || coli1 == 1)) continue;
           int16_t *col0 = A[coli0];
           int16_t *col1 = A[coli1];
 
@@ -1070,6 +1087,7 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
       }
 
       for (int coli = 0; coli < (MHCCP_NUM_PARAMS); ++coli) {
+        if (drop_nl && coli == 1) continue;
         int16_t *col = A[coli];
 
         for (int rowi = 0; rowi < count; rowi += sample_step) {

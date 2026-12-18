@@ -1790,6 +1790,49 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
   const int is_compound = has_second_ref(mbmi);
   int ref;
 
+  // Small per-block mask of shared reference, precision and motion
+  // predicates reused by the inter syntax writer below. Context-dependent
+  // decisions are still evaluated only in place.
+  enum {
+    INTER_SYNTAX_INTER = 1 << 0,
+    INTER_SYNTAX_COMPOUND = 1 << 1,
+    INTER_SYNTAX_INTRABC = 1 << 2,
+    INTER_SYNTAX_TIP = 1 << 3,
+    INTER_SYNTAX_COMPOUND_MODE = 1 << 4,
+    INTER_SYNTAX_SINGLE_MODE = 1 << 5,
+    INTER_SYNTAX_HAVE_DRL = 1 << 6,
+    INTER_SYNTAX_JOINT_MVD = 1 << 7,
+    INTER_SYNTAX_AMVD = 1 << 8,
+    INTER_SYNTAX_WARP_INTER_INTRA = 1 << 9,
+    INTER_SYNTAX_PRECISION_ACTIVE = 1 << 10,
+    INTER_SYNTAX_WARPMV_MVD = 1 << 11,
+    INTER_SYNTAX_MOTION_VARIATION = 1 << 12,
+  };
+  unsigned int syntax_mask = is_intrabc ? INTER_SYNTAX_INTRABC : 0;
+  if (is_inter) {
+    syntax_mask |= INTER_SYNTAX_INTER;
+    if (is_compound) syntax_mask |= INTER_SYNTAX_COMPOUND;
+    if (is_tip_ref_frame(mbmi->ref_frame[0]))
+      syntax_mask |= INTER_SYNTAX_TIP;
+    if (is_inter_compound_mode(mode))
+      syntax_mask |= INTER_SYNTAX_COMPOUND_MODE;
+    if (is_inter_singleref_mode(mode))
+      syntax_mask |= INTER_SYNTAX_SINGLE_MODE;
+    if (have_drl_index(mode)) syntax_mask |= INTER_SYNTAX_HAVE_DRL;
+    if (is_joint_mvd_coding_mode(mode))
+      syntax_mask |= INTER_SYNTAX_JOINT_MVD;
+    if (allow_amvd_mode(mode)) syntax_mask |= INTER_SYNTAX_AMVD;
+    if (allow_warp_inter_intra(mbmi))
+      syntax_mask |= INTER_SYNTAX_WARP_INTER_INTRA;
+    if (is_pb_mv_precision_active(cm, mbmi, bsize))
+      syntax_mask |= INTER_SYNTAX_PRECISION_ACTIVE;
+    if (allow_warpmv_with_mvd_coding(cm, mbmi))
+      syntax_mask |= INTER_SYNTAX_WARPMV_MVD;
+    if (is_motion_variation_allowed_bsize(mbmi->sb_type[PLANE_TYPE_Y],
+                                          xd->mi_row, xd->mi_col))
+      syntax_mask |= INTER_SYNTAX_MOTION_VARIATION;
+  }
+
   assert(IMPLIES(bsize == BLOCK_4X4, !is_inter && !mbmi->skip_mode));
   if (xd->tree_type != CHROMA_PART)
     write_inter_segment_id(cpi, w, seg, segp, 0, 1);
@@ -1801,7 +1844,7 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
 
     if (!is_inter && av2_allow_intrabc(cm, xd, bsize) &&
         xd->tree_type != CHROMA_PART) {
-      const int use_intrabc = is_intrabc_block(mbmi, xd->tree_type);
+      const int use_intrabc = (syntax_mask & INTER_SYNTAX_INTRABC) != 0;
       if (xd->tree_type == CHROMA_PART) assert(use_intrabc == 0);
       const int intrabc_ctx = get_intrabc_ctx(xd);
       avm_write_symbol(w, use_intrabc, ec_ctx->intrabc_cdf[intrabc_ctx], 2);
@@ -1809,7 +1852,7 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
   }
 
   int skip = 0;
-  if (is_inter || (!is_inter && is_intrabc_block(mbmi, xd->tree_type))) {
+  if (is_inter || (syntax_mask & INTER_SYNTAX_INTRABC)) {
     skip = write_skip(cm, xd, segment_id, mbmi, w);
     if (!skip && !bru_is_sb_active(cm, xd->mi_col, xd->mi_row)) {
       avm_internal_error(&cm->error, AVM_CODEC_ERROR,
@@ -1907,7 +1950,7 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
       xd->tree_type != CHROMA_PART) {
     write_intrabc_info(cm->features.max_bvp_drl_bits, cm, xd, mbmi_ext_frame,
                        w);
-    if (is_intrabc_block(mbmi, xd->tree_type)) return;
+    if (syntax_mask & INTER_SYNTAX_INTRABC) return;
   }
 
   if (mbmi->skip_mode) {
@@ -1925,11 +1968,11 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
 
     if (is_tip_allowed(cm, xd)) {
       const int tip_ctx = get_tip_ctx(xd);
-      avm_write_symbol(w, is_tip_ref_frame(mbmi->ref_frame[0]),
+      avm_write_symbol(w, (syntax_mask & INTER_SYNTAX_TIP) != 0,
                        ec_ctx->tip_cdf[tip_ctx], 2);
     }
 
-    if (!is_tip_ref_frame(mbmi->ref_frame[0])) write_ref_frames(cm, xd, w);
+    if (!(syntax_mask & INTER_SYNTAX_TIP)) write_ref_frames(cm, xd, w);
 
     mode_ctx =
         mode_context_analyzer(mbmi_ext_frame->mode_context, mbmi->ref_frame);
@@ -1938,12 +1981,13 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
 
     // If segment skip is not enabled code the mode.
     if (!segfeature_active(seg, segment_id, SEG_LVL_SKIP)) {
-      if (is_inter_compound_mode(mode))
+      if (syntax_mask & INTER_SYNTAX_COMPOUND_MODE)
         write_inter_compound_mode(xd, w, mode, cm, mbmi, mode_ctx);
-      else if (is_inter_singleref_mode(mode))
+      else if (syntax_mask & INTER_SYNTAX_SINGLE_MODE)
         write_inter_mode(w, mode, ec_ctx, mode_ctx, cm, xd, mbmi, bsize);
 
-      if (cm->seq_params.enable_adaptive_mvd && allow_amvd_mode(mode)) {
+      if (cm->seq_params.enable_adaptive_mvd &&
+          (syntax_mask & INTER_SYNTAX_AMVD)) {
         int amvd_index = amvd_mode_to_index(mbmi->mode);
         assert(amvd_index >= 0);
         int amvd_ctx = get_amvd_context(xd);
@@ -1977,22 +2021,21 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
         assert(mbmi->bawp_flag[1] == 0);
       }
 
-      if (is_motion_variation_allowed_bsize(mbmi->sb_type[PLANE_TYPE_Y],
-                                            xd->mi_row, xd->mi_col) &&
-          !is_tip_ref_frame(mbmi->ref_frame[0]) && !mbmi->skip_mode &&
-          (!has_second_ref(mbmi) ||
+      if ((syntax_mask & INTER_SYNTAX_MOTION_VARIATION) &&
+          !(syntax_mask & INTER_SYNTAX_TIP) && !mbmi->skip_mode &&
+          (!(syntax_mask & INTER_SYNTAX_COMPOUND) ||
            is_compound_warp_causal_allowed(cm, xd, mbmi))) {
         int pts[SAMPLES_ARRAY_SIZE], pts_inref[SAMPLES_ARRAY_SIZE];
         mbmi->num_proj_ref[0] = mbmi->num_proj_ref[1] = 0;
         mbmi->num_proj_ref[0] = av2_findSamples(cm, xd, pts, pts_inref, 0);
-        if (has_second_ref(mbmi))
+        if (syntax_mask & INTER_SYNTAX_COMPOUND)
           mbmi->num_proj_ref[1] = av2_findSamples(cm, xd, pts, pts_inref, 1);
       }
       write_motion_mode(cm, xd, mbmi, mbmi_ext_frame, w);
       if (mbmi->motion_mode == WARP_DELTA)
         write_warp_ref_idx(xd->tile_ctx, mbmi, w);
 
-      if (allow_warpmv_with_mvd_coding(cm, mbmi)) {
+      if (syntax_mask & INTER_SYNTAX_WARPMV_MVD) {
         write_warpmv_with_mvd_flag(xd->tile_ctx, mbmi, w);
       } else {
         assert(mbmi->warpmv_with_mvd_flag == 0);
@@ -2000,14 +2043,14 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
 
       write_jmvd_scale_mode(xd, w, mbmi);
       int max_drl_bits = cm->features.max_drl_bits;
-      if (have_drl_index(mode)) {
+      if (syntax_mask & INTER_SYNTAX_HAVE_DRL) {
         write_drl_idx(max_drl_bits, mbmi_ext_frame->mode_context, ec_ctx, mbmi,
                       mbmi_ext_frame, w);
       } else {
         assert(get_ref_mv_idx(mbmi, 0) == 0);
         assert(get_ref_mv_idx(mbmi, 1) == 0);
       }
-      if (is_pb_mv_precision_active(cm, mbmi, bsize)) {
+      if (syntax_mask & INTER_SYNTAX_PRECISION_ACTIVE) {
         write_pb_mv_precision(cm, xd, w);
       }
     }
@@ -2044,7 +2087,8 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
                         pb_mv_precision, is_adaptive_mvd);
         }
       } else if (mode == NEAR_NEWMV || mode == NEAR_NEWMV_OPTFLOW ||
-                 (is_joint_mvd_coding_mode(mode) && jmvd_base_ref_list == 1)) {
+                 ((syntax_mask & INTER_SYNTAX_JOINT_MVD) &&
+                  jmvd_base_ref_list == 1)) {
         nmv_context *nmvc = &ec_ctx->nmvc;
         int_mv ref_mv = get_ref_mv(x, 1);
 
@@ -2056,7 +2100,8 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
                       pb_mv_precision, is_adaptive_mvd);
 
       } else if (mode == NEW_NEARMV || mode == NEW_NEARMV_OPTFLOW ||
-                 (is_joint_mvd_coding_mode(mode) && jmvd_base_ref_list == 0)) {
+                 ((syntax_mask & INTER_SYNTAX_JOINT_MVD) &&
+                  jmvd_base_ref_list == 0)) {
         nmv_context *nmvc = &ec_ctx->nmvc;
         int_mv ref_mv = get_ref_mv(x, 0);
         num_signaled_mvd = 1;
@@ -2115,7 +2160,7 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
       write_warp_delta(cm, xd, mbmi, mbmi_ext_frame, w);
     }
 
-    if (allow_warp_inter_intra(mbmi)) {
+    if (syntax_mask & INTER_SYNTAX_WARP_INTER_INTRA) {
       const int bsize_group = size_group_lookup[bsize];
       avm_write_symbol(w, mbmi->warp_inter_intra,
                        xd->tile_ctx->warp_interintra_cdf[bsize_group], 2);
@@ -2142,7 +2187,8 @@ static AVM_INLINE void pack_inter_mode_mvs(AV2_COMP *cpi, avm_writer *w) {
     // First write idx to indicate current compound inter prediction mode
     // group Group A (0): compound_average Group B (1): interintra,
     // compound_diffwtd, wedge.
-    if (has_second_ref(mbmi) && mbmi->mode < NEAR_NEARMV_OPTFLOW &&
+    if ((syntax_mask & INTER_SYNTAX_COMPOUND) &&
+        mbmi->mode < NEAR_NEARMV_OPTFLOW &&
         (!mbmi->refinemv_flag || !switchable_refinemv_flag(cm, mbmi)) &&
         !is_joint_amvd_coding_mode(mbmi->mode, mbmi->use_amvd)) {
       const int masked_compound_used = is_any_masked_compound_used(bsize) &&

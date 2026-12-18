@@ -1266,20 +1266,23 @@ static void tf_apply_temporal_filter_c_impl(
     }
 
     // Rolling horizontal window sums for the TF_WINDOW_LENGTH rows of the
-    // vertical window, indexed by original row modulo the window size.
-    uint64_t hrows[TF_WINDOW_LENGTH][BW];
+    // vertical window, indexed by original row modulo one extra ring slot so
+    // the entering and outgoing rows never share a slot. That lets a single
+    // traversal update vsum with both rows.
+    const int ring_rows = TF_WINDOW_LENGTH + 1;
+    uint64_t hrows[TF_WINDOW_LENGTH + 1][BW];
     uint64_t vsum[BW];
     int last_row = -1;
     const int max_initial_row = AVMMIN(h - 1, half_window);
     for (int r = 0; r <= max_initial_row; ++r) {
       tf_row_window_sums(plane_square_diff + r * w, w, half_window,
-                         hrows[r % TF_WINDOW_LENGTH]);
+                         hrows[r % ring_rows]);
       last_row = r;
     }
     for (int x = 0; x < w; ++x) vsum[x] = 0;
     for (int wi = 0; wi < TF_WINDOW_LENGTH; ++wi) {
       const int r = CLIP(wi - half_window, 0, h - 1);
-      const uint64_t *const hs = hrows[r % TF_WINDOW_LENGTH];
+      const uint64_t *const hs = hrows[r % ring_rows];
       for (int x = 0; x < w; ++x) vsum[x] += hs[x];
     }
 
@@ -1370,15 +1373,14 @@ static void tf_apply_temporal_filter_c_impl(
       if (i + 1 < h) {
         const int r_out = CLIP(i - half_window, 0, h - 1);
         const int r_in = CLIP(i + half_window + 1, 0, h - 1);
-        const uint64_t *const out_row = hrows[r_out % TF_WINDOW_LENGTH];
-        for (int x = 0; x < w; ++x) vsum[x] -= out_row[x];
         if (r_in > last_row) {
           tf_row_window_sums(plane_square_diff + r_in * w, w, half_window,
-                             hrows[r_in % TF_WINDOW_LENGTH]);
+                             hrows[r_in % ring_rows]);
           last_row = r_in;
         }
-        const uint64_t *const in_row = hrows[r_in % TF_WINDOW_LENGTH];
-        for (int x = 0; x < w; ++x) vsum[x] += in_row[x];
+        const uint64_t *const out_row = hrows[r_out % ring_rows];
+        const uint64_t *const in_row = hrows[r_in % ring_rows];
+        for (int x = 0; x < w; ++x) vsum[x] += in_row[x] - out_row[x];
       }
     }
     plane_offset += mb_pels;

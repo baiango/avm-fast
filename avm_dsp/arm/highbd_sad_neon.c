@@ -199,6 +199,16 @@ static INLINE uint32_t highbd_sad_neon(const uint16_t *src, int src_stride,
 #define SAD_X4_ACC8(A, S, R) (A) = vpadalq_u16((A), vabdq_u16((S), (R)))
 #define SAD_X4_ACC4(A, S, R) (A) = vaddw_u16((A), vabd_u16((S), (R)))
 
+static INLINE void sad_x4_accum_u16(uint16x8_t s, uint16x8_t r0, uint16x8_t r1,
+                                    uint16x8_t r2, uint16x8_t r3,
+                                    uint16x8_t *u0, uint16x8_t *u1,
+                                    uint16x8_t *u2, uint16x8_t *u3) {
+  *u0 = vabaq_u16(*u0, s, r0);
+  *u1 = vabaq_u16(*u1, s, r1);
+  *u2 = vabaq_u16(*u2, s, r2);
+  *u3 = vabaq_u16(*u3, s, r3);
+}
+
 static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
                                       const uint16_t *const refs[4],
                                       int ref_stride, int width, int height,
@@ -212,7 +222,142 @@ static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
   const uint16_t *p3 = refs[3];
   const int rs = ref_stride;
 
+  if (width >= 8) {
+    const uintptr_t base = (uintptr_t)refs[0];
+    const uintptr_t d = (uintptr_t)refs[1] - base;
+    if ((d == 2 || d == 8) && (uintptr_t)refs[2] - base == 2 * d &&
+        (uintptr_t)refs[3] - base == 3 * d) {
+      uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
+      uint16x8_t u0 = vdupq_n_u16(0), u1 = u0, u2 = u0, u3 = u0;
+      int pending = 0;
+      const uint16_t *sp = src;
+      const uint16_t *rp = refs[0];
+      if (d == 2) {
+        for (int y = 0; y < height; ++y) {
+          uint16x8_t A = vld1q_u16(rp);
+          for (int x = 0; x + 16 <= width; x += 8) {
+            const uint16x8_t B = vld1q_u16(rp + x + 8);
+            const uint16x8_t S = vld1q_u16(sp + x);
+            sad_x4_accum_u16(S, A, vextq_u16(A, B, 1), vextq_u16(A, B, 2),
+                             vextq_u16(A, B, 3), &u0, &u1, &u2, &u3);
+            if (__builtin_expect(++pending == 16, 0)) {
+              a0 = vpadalq_u16(a0, u0);
+              a1 = vpadalq_u16(a1, u1);
+              a2 = vpadalq_u16(a2, u2);
+              a3 = vpadalq_u16(a3, u3);
+              u0 = u1 = u2 = u3 = vdupq_n_u16(0);
+              pending = 0;
+            }
+            A = B;
+          }
+          {
+            const int x = width - 8;
+            /* Only three pixels beyond A are required; use a bounded load. */
+            const uint16x8_t B =
+                vcombine_u16(vld1_u16(rp + x + 8), vdup_n_u16(0));
+            const uint16x8_t S = vld1q_u16(sp + x);
+            sad_x4_accum_u16(S, A, vextq_u16(A, B, 1), vextq_u16(A, B, 2),
+                             vextq_u16(A, B, 3), &u0, &u1, &u2, &u3);
+            if (__builtin_expect(++pending == 16, 0)) {
+              a0 = vpadalq_u16(a0, u0);
+              a1 = vpadalq_u16(a1, u1);
+              a2 = vpadalq_u16(a2, u2);
+              a3 = vpadalq_u16(a3, u3);
+              u0 = u1 = u2 = u3 = vdupq_n_u16(0);
+              pending = 0;
+            }
+          }
+          sp += src_stride;
+          rp += rs;
+        }
+      } else {
+        for (int y = 0; y < height; ++y) {
+          uint16x8_t A = vld1q_u16(rp);
+          uint16x8_t B = vld1q_u16(rp + 8);
+          for (int x = 0; x + 16 <= width; x += 8) {
+            const uint16x8_t C = vld1q_u16(rp + x + 16);
+            const uint16x8_t S = vld1q_u16(sp + x);
+            sad_x4_accum_u16(S, A, vextq_u16(A, B, 4), B,
+                             vextq_u16(B, C, 4), &u0, &u1, &u2, &u3);
+            if (__builtin_expect(++pending == 16, 0)) {
+              a0 = vpadalq_u16(a0, u0);
+              a1 = vpadalq_u16(a1, u1);
+              a2 = vpadalq_u16(a2, u2);
+              a3 = vpadalq_u16(a3, u3);
+              u0 = u1 = u2 = u3 = vdupq_n_u16(0);
+              pending = 0;
+            }
+            A = B;
+            B = C;
+          }
+          {
+            const int x = width - 8;
+            const uint16x8_t C =
+                vcombine_u16(vld1_u16(rp + x + 16), vdup_n_u16(0));
+            const uint16x8_t S = vld1q_u16(sp + x);
+            sad_x4_accum_u16(S, A, vextq_u16(A, B, 4), B,
+                             vextq_u16(B, C, 4), &u0, &u1, &u2, &u3);
+            if (__builtin_expect(++pending == 16, 0)) {
+              a0 = vpadalq_u16(a0, u0);
+              a1 = vpadalq_u16(a1, u1);
+              a2 = vpadalq_u16(a2, u2);
+              a3 = vpadalq_u16(a3, u3);
+              u0 = u1 = u2 = u3 = vdupq_n_u16(0);
+              pending = 0;
+            }
+          }
+          sp += src_stride;
+          rp += rs;
+        }
+      }
+      a0 = vpadalq_u16(a0, u0);
+      a1 = vpadalq_u16(a1, u1);
+      a2 = vpadalq_u16(a2, u2);
+      a3 = vpadalq_u16(a3, u3);
+      out[0] = horizontal_add_u32x4(a0);
+      out[1] = horizontal_add_u32x4(a1);
+      out[2] = horizontal_add_u32x4(a2);
+      out[3] = horizontal_add_u32x4(a3);
+      return;
+    }
+  }
   if (width == 4) {
+    const uintptr_t base = (uintptr_t)refs[0];
+    if ((uintptr_t)refs[1] - base == 2 && (uintptr_t)refs[2] - base == 4 &&
+        (uintptr_t)refs[3] - base == 6) {
+      uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
+      uint16x4_t u0 = vdup_n_u16(0), u1 = u0, u2 = u0, u3 = u0;
+      int pending = 0;
+      const uint16_t *sp = src;
+      const uint16_t *rp = refs[0];
+      for (int y = 0; y < height; ++y) {
+        const uint16x4_t sv = vld1_u16(sp);
+        const uint16x8_t r = vld1q_u16(rp);
+        u0 = vaba_u16(u0, sv, vget_low_u16(r));
+        u1 = vaba_u16(u1, sv, vget_low_u16(vextq_u16(r, r, 1)));
+        u2 = vaba_u16(u2, sv, vget_low_u16(vextq_u16(r, r, 2)));
+        u3 = vaba_u16(u3, sv, vget_low_u16(vextq_u16(r, r, 3)));
+        if (__builtin_expect(++pending == 16, 0)) {
+          a0 = vaddw_u16(a0, u0);
+          a1 = vaddw_u16(a1, u1);
+          a2 = vaddw_u16(a2, u2);
+          a3 = vaddw_u16(a3, u3);
+          u0 = u1 = u2 = u3 = vdup_n_u16(0);
+          pending = 0;
+        }
+        sp += src_stride;
+        rp += rs;
+      }
+      a0 = vaddw_u16(a0, u0);
+      a1 = vaddw_u16(a1, u1);
+      a2 = vaddw_u16(a2, u2);
+      a3 = vaddw_u16(a3, u3);
+      out[0] = horizontal_add_u32x4(a0);
+      out[1] = horizontal_add_u32x4(a1);
+      out[2] = horizontal_add_u32x4(a2);
+      out[3] = horizontal_add_u32x4(a3);
+      return;
+    }
     uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
     int y = 0;
     while (y + 2 <= height) {

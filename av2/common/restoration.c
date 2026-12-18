@@ -22,6 +22,7 @@
 #include "av2/common/bru.h"
 #include "av2/common/resize.h"
 #include "av2/common/restoration.h"
+#include "av2/common/thread_common.h"
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"
 
@@ -2632,14 +2633,17 @@ static void for_each_restoration_unit(RestorationTileLimits *limits,
 
 // Loop over tile width in steps of LRU size. Further, pass the LRU width to
 // for_each_restoration_unit() for LR filtering.
-void av2_foreach_rest_unit_in_tile_row(
+void av2_foreach_rest_unit_in_tile_row_range(
     RestorationTileLimits *limits, RestorationTileLimits *remaining_stripes,
     const AV2PixelRect *tile_rect, int row_number, int start_height,
     int proc_height, int unit_size, int unit_idx0, int hunits_per_tile,
-    int unit_stride, int tile_stripe0, void *priv, uint16_t *stripe_buf) {
+    int unit_stride, int tile_stripe0, void *priv, uint16_t *stripe_buf,
+    int hunit_start, int hunit_end) {
   const int tile_w = tile_rect->right - tile_rect->left;
-  int x0 = 0, j = 0;
-  while (x0 < tile_w) {
+  assert(hunit_start >= 0 && hunit_end <= hunits_per_tile);
+  assert(hunit_start <= hunit_end);
+  int x0 = hunit_start * unit_size;
+  for (int j = hunit_start; j < hunit_end; ++j) {
     const int remaining_w = tile_w - x0;
     const int w = (j == hunits_per_tile - 1) ? remaining_w : unit_size;
 
@@ -2651,8 +2655,18 @@ void av2_foreach_rest_unit_in_tile_row(
                               start_height, proc_height, tile_stripe0, priv,
                               stripe_buf);
     x0 += w;
-    ++j;
   }
+}
+
+void av2_foreach_rest_unit_in_tile_row(
+    RestorationTileLimits *limits, RestorationTileLimits *remaining_stripes,
+    const AV2PixelRect *tile_rect, int row_number, int start_height,
+    int proc_height, int unit_size, int unit_idx0, int hunits_per_tile,
+    int unit_stride, int tile_stripe0, void *priv, uint16_t *stripe_buf) {
+  av2_foreach_rest_unit_in_tile_row_range(
+      limits, remaining_stripes, tile_rect, row_number, start_height,
+      proc_height, unit_size, unit_idx0, hunits_per_tile, unit_stride,
+      tile_stripe0, priv, stripe_buf, 0, hunits_per_tile);
 }
 
 // This is meant to be called when the RUs in an entire coded tile are to

@@ -134,6 +134,9 @@ typedef struct AV2LrMTInfo {
   int hunits_per_tile;
   int unit_stride;
   int unit_size;
+  // Horizontal restoration-unit slice claimed by this job.
+  int hunit_start;
+  int hunit_end;
 } AV2LrMTInfo;
 
 typedef struct LoopRestorationWorkerData {
@@ -259,6 +262,15 @@ void av2_foreach_rest_unit_in_tile_row(
     const AV2PixelRect *tile_rect, int row_number, int start_height,
     int proc_height, int unit_size, int unit_idx0, int hunits_per_tile,
     int unit_stride, int tile_stripe0, void *priv, uint16_t *stripe_buf);
+
+// Apply LR for the half-open horizontal unit range [hunit_start, hunit_end)
+// of a tile row, preserving the stripe geometry and full-width halo context.
+void av2_foreach_rest_unit_in_tile_row_range(
+    RestorationTileLimits *limits, RestorationTileLimits *remaining_stripes,
+    const AV2PixelRect *tile_rect, int row_number, int start_height,
+    int proc_height, int unit_size, int unit_idx0, int hunits_per_tile,
+    int unit_stride, int tile_stripe0, void *priv, uint16_t *stripe_buf,
+    int hunit_start, int hunit_end);
 
 // Deallocate ccsofilter synchronization related mutex and data.
 void av2_ccso_filter_dealloc(AV2CcsoSync *ccso_sync);

@@ -1292,6 +1292,7 @@ static int count_lr_jobs_upper(AV2_COMMON *cm, int num_planes) {
   int capacity = 0;
 
   for (int plane = 0; plane < num_planes; plane++) {
+    if (cm->rst_info[plane].frame_restoration_type == RESTORE_NONE) continue;
     const int is_uv = plane > 0;
     const int ss_y = is_uv && cm->seq_params.subsampling_y;
     const int full_stripe_height = RESTORATION_PROC_UNIT_SIZE >> ss_y;
@@ -1303,8 +1304,11 @@ static int count_lr_jobs_upper(AV2_COMMON *cm, int num_planes) {
         const AV2PixelRect tile_rect =
             av2_get_tile_rect(&tile_info, cm, is_uv);
         const int tile_h = tile_rect.bottom - tile_rect.top;
-        capacity += (tile_h + runit_offset + full_stripe_height - 1) /
-                    full_stripe_height;
+        const int stripes = (tile_h + runit_offset + full_stripe_height - 1) /
+                            full_stripe_height;
+        int hunits = cm->rst_info[plane].horz_units_per_tile[tile_col];
+        if (hunits < 1) hunits = 1;
+        capacity += stripes * hunits;
       }
     }
   }
@@ -1369,32 +1373,6 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
           int unit_row = 0;
           int unit_h = limits.v_end - limits.v_start;
           const int tile_w = tile_rect.right - tile_rect.left;
-          int lru_none_count = 0;
-          int lru_row_work = 0;
-
-          // Summarise the horizontal units of this LRU row once; every stripe
-          // slice of the row shares the same unit descriptors.
-          {
-            int x0 = 0, stripe_col = 0;
-            while (x0 < tile_w) {
-              const int remaining_w = tile_w - x0;
-              const int lru_width =
-                  (stripe_col == hunits_per_tile - 1) ? remaining_w : unit_size;
-
-              limits.h_start = tile_rect.left + x0;
-              limits.h_end = tile_rect.left + x0 + lru_width;
-              assert(limits.h_end <= tile_rect.right);
-              const int unit_idx =
-                  unit_idx0 + lr_unit_row * unit_stride + stripe_col;
-              const RestorationUnitInfo *lr_unit_info =
-                  &ctxt[plane].rsi->unit_info[unit_idx];
-              const RestorationType unit_rtype = lr_unit_info->restoration_type;
-              if (unit_rtype == RESTORE_NONE) lru_none_count++;
-              lru_row_work += lru_width * lr_unit_cost(unit_rtype, is_uv);
-              x0 += lru_width;
-              ++stripe_col;
-            }
-          }
 
           while (unit_row < unit_h) {
             remaining_stripes.v_start = limits.v_start + unit_row;
@@ -1410,27 +1388,53 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
                 AVMMIN(nominal_stripe_height,
                        remaining_stripes.v_end - remaining_stripes.v_start);
 
-            if (job_counter >= lr_sync->rows) return 0;
-            lr_job_queue[job_counter].lr_unit_row = lr_unit_row;
-            lr_job_queue[job_counter].plane = plane;
-            lr_job_queue[job_counter].limits = limits;
-            lr_job_queue[job_counter].remaining_stripes = remaining_stripes;
-            lr_job_queue[job_counter].tile_rect = tile_rect;
-            lr_job_queue[job_counter].tile_row = tile_row;
-            lr_job_queue[job_counter].tile_col = tile_col;
-            lr_job_queue[job_counter].proc_height = proc_height;
-            lr_job_queue[job_counter].start_height = unit_row;
-            lr_job_queue[job_counter].none_type_count = lru_none_count;
-            lr_job_queue[job_counter].work_estimate =
-                lru_row_work * proc_height;
-            lr_job_queue[job_counter].order = job_counter;
-            lr_job_queue[job_counter].unit_idx0 = unit_idx0;
-            lr_job_queue[job_counter].tile_stripe0 = tile_stripe0;
-            lr_job_queue[job_counter].hunits_per_tile = hunits_per_tile;
-            lr_job_queue[job_counter].unit_stride = unit_stride;
-            lr_job_queue[job_counter].unit_size = unit_size;
-            job_counter++;
-            lr_sync->jobs_enqueued++;
+            // Emit one independent job per horizontal restoration unit so
+            // long stripes balance across workers. Each job keeps the full
+            // stripe coordinates and uses the immutable input halo.
+            int x0 = 0;
+            for (int stripe_col = 0; stripe_col < hunits_per_tile;
+                 ++stripe_col) {
+              const int remaining_w = tile_w - x0;
+              const int lru_width =
+                  (stripe_col == hunits_per_tile - 1) ? remaining_w : unit_size;
+              assert(lru_width > 0);
+              limits.h_start = tile_rect.left + x0;
+              limits.h_end = limits.h_start + lru_width;
+              assert(limits.h_end <= tile_rect.right);
+              remaining_stripes.h_start = limits.h_start;
+              remaining_stripes.h_end = limits.h_end;
+              const int unit_idx =
+                  unit_idx0 + lr_unit_row * unit_stride + stripe_col;
+              const RestorationUnitInfo *lr_unit_info =
+                  &ctxt[plane].rsi->unit_info[unit_idx];
+              const RestorationType unit_rtype = lr_unit_info->restoration_type;
+
+              if (job_counter >= lr_sync->rows) return 0;
+              lr_job_queue[job_counter].lr_unit_row = lr_unit_row;
+              lr_job_queue[job_counter].plane = plane;
+              lr_job_queue[job_counter].limits = limits;
+              lr_job_queue[job_counter].remaining_stripes = remaining_stripes;
+              lr_job_queue[job_counter].tile_rect = tile_rect;
+              lr_job_queue[job_counter].tile_row = tile_row;
+              lr_job_queue[job_counter].tile_col = tile_col;
+              lr_job_queue[job_counter].proc_height = proc_height;
+              lr_job_queue[job_counter].start_height = unit_row;
+              lr_job_queue[job_counter].none_type_count =
+                  unit_rtype == RESTORE_NONE ? 1 : 0;
+              lr_job_queue[job_counter].work_estimate =
+                  lru_width * lr_unit_cost(unit_rtype, is_uv) * proc_height;
+              lr_job_queue[job_counter].order = job_counter;
+              lr_job_queue[job_counter].unit_idx0 = unit_idx0;
+              lr_job_queue[job_counter].tile_stripe0 = tile_stripe0;
+              lr_job_queue[job_counter].hunits_per_tile = hunits_per_tile;
+              lr_job_queue[job_counter].unit_stride = unit_stride;
+              lr_job_queue[job_counter].unit_size = unit_size;
+              lr_job_queue[job_counter].hunit_start = stripe_col;
+              lr_job_queue[job_counter].hunit_end = stripe_col + 1;
+              job_counter++;
+              lr_sync->jobs_enqueued++;
+              x0 += lru_width;
+            }
             unit_row += proc_height;
           }
           y0 += lru_height;
@@ -1536,12 +1540,13 @@ static int loop_restoration_row_worker_enc(void *arg1, void *arg2) {
     RestorationTileLimits limits = cur_job_info->limits;
     RestorationTileLimits remaining_stripes = cur_job_info->remaining_stripes;
 
-    av2_foreach_rest_unit_in_tile_row(
+    av2_foreach_rest_unit_in_tile_row_range(
         &limits, &remaining_stripes, &cur_job_info->tile_rect, lr_unit_row,
         start_height, proc_height, cur_job_info->unit_size,
         cur_job_info->unit_idx0, cur_job_info->hunits_per_tile,
         cur_job_info->unit_stride, cur_job_info->tile_stripe0, &ctxt[plane],
-        lrworkerdata->scratch_buf);
+        lrworkerdata->scratch_buf, cur_job_info->hunit_start,
+        cur_job_info->hunit_end);
   }
   (void)cm;
   return 1;

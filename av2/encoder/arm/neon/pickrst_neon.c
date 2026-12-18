@@ -232,6 +232,9 @@ typedef struct {
   uint32_t written;
   int centroid;
   int skip_guide;
+  int byte_mode;
+  int32_t Ab[K2_MAX_CLASSES][K2_MAX_FEAT][20];
+  int32_t bb[K2_MAX_CLASSES][20];
   int64_t cs_sum[K2_MAX_CLASSES][K2_MAX_FEAT];
   int64_t cs_ysum[K2_MAX_CLASSES];
   int64_t cs_cnt[K2_MAX_CLASSES];
@@ -367,6 +370,115 @@ static inline void k2_acc_smooth(K2Acc *s, int c, const int16x4_t *tv,
   for (int k = 0; k < num_feat; ++k) sx[k] += (int64_t)vaddlv_s16(tv[k]);
   s->cs_ysum[c] += (int64_t)vaddlv_s16(yv);
   s->cs_cnt[c] += 4;
+}
+
+#define K2_BROW 20
+
+static inline void k2_byte_prepare(const int16x4_t *tv, int16x4_t yv,
+                                   int num_feat, uint32_t *sb,
+                                   uint32_t *yw) {
+  const int16x4_t zero = vdup_n_s16(0);
+  for (int k = 0; k < num_feat; ++k) {
+    const int8x8_t n =
+        vshrn_n_s16(vcombine_s16(tv[k], vdup_n_s16(0)), 2);
+    sb[k] = vget_lane_u32(vreinterpret_u32_s8(n), 0);
+  }
+  for (int k = num_feat; k < 20; ++k) sb[k] = 0;
+  const int8x8_t yn = vshrn_n_s16(vcombine_s16(yv, zero), 1);
+  *yw = vget_lane_u32(vreinterpret_u32_s8(yn), 0);
+}
+
+static void k2_flush_class_byte(K2Acc *s, int c, int num_feat, double *A,
+                                double *b) {
+  const uint32_t bit = 1u << c;
+  if (!(s->written & bit)) {
+    memset(A, 0, sizeof(*A) * WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX);
+    memset(b, 0, sizeof(*b) * WIENERNS_TAPS_MAX);
+    s->written |= bit;
+  }
+  const int32_t *const ab = s->Ab[c];
+  const int32_t *const bb = s->bb[c];
+  for (int k = 0; k < num_feat; ++k) {
+    const int32_t *const row = ab + k * K2_BROW;
+    for (int l = 0; l <= k; ++l) {
+      if (row[l]) A[k * num_feat + l] += (double)row[l] * 16.0;
+    }
+    if (bb[k]) b[k] += (double)bb[k] * 8.0;
+  }
+  memset(s->Ab[c], 0, sizeof(s->Ab[c]));
+  memset(s->bb[c], 0, sizeof(s->bb[c]));
+  s->cnt[c] = 0;
+}
+
+static inline void k2_acc_group_byte(K2Acc *s, int c, const int16x4_t *tv,
+                                     int16x4_t yv, int num_feat,
+                                     double *A_cls, double *b_cls) {
+  if (!(s->seen & (1u << c))) {
+    s->seen |= 1u << c;
+    memset(s->Ab[c], 0, sizeof(s->Ab[c]));
+    memset(s->bb[c], 0, sizeof(s->bb[c]));
+  }
+  uint32_t sb[20], yw;
+  k2_byte_prepare(tv, yv, num_feat, sb, &yw);
+  const int8x16_t yrep = vreinterpretq_s8_u32(vdupq_n_u32(yw));
+  int32_t *const bb = s->bb[c];
+  for (int k = 0; k < num_feat; k += 4) {
+    int32x4_t bacc = vld1q_s32(bb + k);
+    bacc = vdotq_s32(bacc, vld1q_s8((const int8_t *)(sb + k)), yrep);
+    vst1q_s32(bb + k, bacc);
+  }
+  int32_t *const ab = s->Ab[c];
+  for (int k = 0; k < num_feat; ++k) {
+    const int8x16_t krep = vreinterpretq_s8_u32(vdupq_n_u32(sb[k]));
+    int32_t *const row = ab + k * K2_BROW;
+    for (int l = 0; l <= k; l += 4) {
+      int32x4_t acc = vld1q_s32(row + l);
+      acc = vdotq_s32(acc, krep, vld1q_s8((const int8_t *)(sb + l)));
+      vst1q_s32(row + l, acc);
+    }
+  }
+  if (++s->cnt[c] == s->flush_groups) {
+    k2_flush_class_byte(s, c, num_feat, A_cls, b_cls);
+  }
+}
+
+static inline void k2_acc_group_pair_byte(
+    K2Acc *s, int c, const int16x4_t *tv_lo, const int16x4_t *tv_hi,
+    int16x4_t y_lo, int16x4_t y_hi, int num_feat, double *A_cls,
+    double *b_cls) {
+  if (!(s->seen & (1u << c))) {
+    s->seen |= 1u << c;
+    memset(s->Ab[c], 0, sizeof(s->Ab[c]));
+    memset(s->bb[c], 0, sizeof(s->bb[c]));
+  }
+  uint32_t sbl[20], sbh[20], ywl, ywh;
+  k2_byte_prepare(tv_lo, y_lo, num_feat, sbl, &ywl);
+  k2_byte_prepare(tv_hi, y_hi, num_feat, sbh, &ywh);
+  const int8x16_t yrepl = vreinterpretq_s8_u32(vdupq_n_u32(ywl));
+  const int8x16_t yreph = vreinterpretq_s8_u32(vdupq_n_u32(ywh));
+  int32_t *const bb = s->bb[c];
+  for (int k = 0; k < num_feat; k += 4) {
+    int32x4_t bacc = vld1q_s32(bb + k);
+    bacc = vdotq_s32(bacc, vld1q_s8((const int8_t *)(sbl + k)), yrepl);
+    bacc = vdotq_s32(bacc, vld1q_s8((const int8_t *)(sbh + k)), yreph);
+    vst1q_s32(bb + k, bacc);
+  }
+  int32_t *const ab = s->Ab[c];
+  for (int k = 0; k < num_feat; ++k) {
+    const int8x16_t krepl = vreinterpretq_s8_u32(vdupq_n_u32(sbl[k]));
+    const int8x16_t kreph = vreinterpretq_s8_u32(vdupq_n_u32(sbh[k]));
+    int32_t *const row = ab + k * K2_BROW;
+    for (int l = 0; l <= k; l += 4) {
+      int32x4_t acc = vld1q_s32(row + l);
+      acc = vdotq_s32(acc, krepl, vld1q_s8((const int8_t *)(sbl + l)));
+      acc = vdotq_s32(acc, kreph, vld1q_s8((const int8_t *)(sbh + l)));
+      vst1q_s32(row + l, acc);
+    }
+  }
+  s->cnt[c] += 2;
+  if (s->cnt[c] == s->flush_groups) {
+    k2_flush_class_byte(s, c, num_feat, A_cls, b_cls);
+  }
 }
 
 static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
@@ -902,7 +1014,9 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   acc.seen = 0;
   acc.written = 0;
   acc.skip_guide = guide_reuse;
-  acc.centroid = (k2_approx & 2) != 0;
+  acc.byte_mode = ((k2_approx & 8) != 0) && bit_depth == 8;
+  acc.centroid = ((k2_approx & 2) != 0) && !acc.byte_mode;
+  if (acc.byte_mode) acc.skip_guide = 0;
   if (acc.centroid) {
     memset(acc.cs_sum, 0, sizeof(acc.cs_sum));
     memset(acc.cs_ysum, 0, sizeof(acc.cs_ysum));
@@ -967,7 +1081,16 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int16x4_t ylo = vget_low_s16(yv8);
         const int16x4_t yhi = vget_high_s16(yv8);
         int done = 0;
-        if (acc.centroid) {
+        if (acc.byte_mode) {
+          if (acc.cnt[0] <= acc.flush_groups - 2) {
+            k2_acc_group_pair_byte(&acc, 0, lo, hi, ylo, yhi, num_feat, A, b);
+          } else {
+            k2_acc_group_byte(&acc, 0, lo, ylo, num_feat, A, b);
+            k2_acc_group_byte(&acc, 0, hi, yhi, num_feat, A, b);
+          }
+          done = 1;
+        }
+        if (!done && acc.centroid) {
           const int sl = k2_smooth4(lo, num_feat);
           const int sh = k2_smooth4(hi, num_feat);
           if (sl || sh) {
@@ -998,7 +1121,9 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int32x4_t y2 = vmull_s16(yv, yv);
         sse_v = vpadalq_s32(sse_v, y2);
 
-        if (acc.centroid && k2_smooth4(tv, num_feat))
+        if (acc.byte_mode)
+          k2_acc_group_byte(&acc, 0, tv, yv, num_feat, A, b);
+        else if (acc.centroid && k2_smooth4(tv, num_feat))
           k2_acc_smooth(&acc, 0, tv, yv, num_feat);
         else
           k2_acc_group_c0(&acc, tv, yv, num_feat, A, b);
@@ -1060,7 +1185,19 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int16x4_t ylo = vget_low_s16(yv8);
         const int16x4_t yhi = vget_high_s16(yv8);
         int done = 0;
-        if (acc.centroid) {
+        if (acc.byte_mode) {
+          if (c0 == c1 && acc.cnt[c0] <= acc.flush_groups - 2) {
+            k2_acc_group_pair_byte(&acc, c0, lo, hi, ylo, yhi, num_feat,
+                                   A + c0 * stride_A, b + c0 * stride_b);
+          } else {
+            k2_acc_group_byte(&acc, c0, lo, ylo, num_feat, A + c0 * stride_A,
+                              b + c0 * stride_b);
+            k2_acc_group_byte(&acc, c1, hi, yhi, num_feat, A + c1 * stride_A,
+                              b + c1 * stride_b);
+          }
+          done = 1;
+        }
+        if (!done && acc.centroid) {
           const int sl = k2_smooth4(lo, num_feat);
           const int sh = k2_smooth4(hi, num_feat);
           if (sl || sh) {
@@ -1098,7 +1235,10 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int32x4_t y2 = vmull_s16(yv, yv);
         sse_v = vpadalq_s32(sse_v, y2);
 
-        if (acc.centroid && k2_smooth4(tv, num_feat))
+        if (acc.byte_mode)
+          k2_acc_group_byte(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
+                            b + c_id * stride_b);
+        else if (acc.centroid && k2_smooth4(tv, num_feat))
           k2_acc_smooth(&acc, c_id, tv, yv, num_feat);
         else
           k2_acc_group(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
@@ -1124,8 +1264,12 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
 
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     if ((acc.seen & (1u << c_id)) && acc.cnt[c_id] != 0) {
-      k2_flush_class_auto(&acc, c_id, num_feat, A + c_id * stride_A,
-                          b + c_id * stride_b);
+      if (acc.byte_mode)
+        k2_flush_class_byte(&acc, c_id, num_feat, A + c_id * stride_A,
+                            b + c_id * stride_b);
+      else
+        k2_flush_class_auto(&acc, c_id, num_feat, A + c_id * stride_A,
+                            b + c_id * stride_b);
     }
   }
   for (int c_id = 0; c_id < num_classes; ++c_id) {

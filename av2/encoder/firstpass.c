@@ -200,11 +200,42 @@ static int get_search_range(const InitialDimensions *initial_dimensions,
   return sr;
 }
 
-static AVM_INLINE void first_pass_motion_search(AV2_COMP *cpi, MACROBLOCK *x,
-                                                const MV *ref_mv,
-                                                FULLPEL_MV *best_mv,
-                                                int *best_motion_err) {
-  const AV2_COMMON *cm = &cpi->common;
+typedef struct {
+  const search_site_config *search_sites;
+  int step_param;
+  int fine_search_interval;
+  MvSubpelPrecision pb_mv_precision;
+  int shape_valid[4];
+  FULLPEL_MOTION_SEARCH_PARAMS shape_params[4];
+} FirstPassMotionSearchCache;
+
+static AVM_INLINE int firstpass_motion_search_shape(BLOCK_SIZE bsize) {
+  switch (bsize) {
+    case BLOCK_16X16: return 0;
+    case BLOCK_16X8: return 1;
+    case BLOCK_8X16: return 2;
+    default:
+      assert(bsize == BLOCK_8X8);
+      return 3;
+  }
+}
+
+static AVM_INLINE void init_firstpass_motion_search_cache(
+    AV2_COMP *cpi, FirstPassMotionSearchCache *cache) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const int sr = get_search_range(&cpi->initial_dimensions,
+                                  cpi->oxcf.tool_cfg.enable_high_motion);
+  cache->search_sites = cpi->mv_search_params.search_site_cfg[SS_CFG_FPF];
+  cache->step_param = 3 + sr;
+  cache->fine_search_interval =
+      cpi->is_screen_content_type && cm->features.allow_intrabc;
+  cache->pb_mv_precision = cm->features.fr_mv_precision;
+  for (int i = 0; i < 4; ++i) cache->shape_valid[i] = 0;
+}
+
+static AVM_INLINE void first_pass_motion_search(
+    AV2_COMP *cpi, MACROBLOCK *x, const MV *ref_mv, FULLPEL_MV *best_mv,
+    int *best_motion_err, FirstPassMotionSearchCache *search_cache) {
   MACROBLOCKD *const xd = &x->e_mbd;
   const int new_mv_mode_penalty = NEW_MV_MODE_PENALTY;
   // Any completed search adds the mandatory new-vector penalty to a
@@ -217,38 +248,42 @@ static AVM_INLINE void first_pass_motion_search(AV2_COMP *cpi, MACROBLOCK *x,
   FULLPEL_MV start_mv = get_fullmv_from_mv(ref_mv);
   int tmp_err;
   const BLOCK_SIZE bsize = xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART];
-  const int sr = get_search_range(&cpi->initial_dimensions,
-                                  cpi->oxcf.tool_cfg.enable_high_motion);
-  const int step_param = 3 + sr;
+  const int shape = firstpass_motion_search_shape(bsize);
+  FULLPEL_MOTION_SEARCH_PARAMS *ms_params =
+      &search_cache->shape_params[shape];
+  if (!search_cache->shape_valid[shape]) {
+    av2_make_default_fullpel_ms_params(
+        ms_params, cpi, x, bsize, ref_mv, search_cache->pb_mv_precision,
+        /*is_ibc_cost=*/0, search_cache->search_sites,
+        search_cache->fine_search_interval);
+    av2_set_mv_search_method(ms_params, search_cache->search_sites, NSTEP);
+    search_cache->shape_valid[shape] = 1;
+  }
 
-  const search_site_config *first_pass_search_sites =
-      cpi->mv_search_params.search_site_cfg[SS_CFG_FPF];
-  const int fine_search_interval =
-      cpi->is_screen_content_type && cm->features.allow_intrabc;
-  const MvSubpelPrecision pb_mv_precision = cm->features.fr_mv_precision;
-  const int is_ibc_cost = 0;
-
-  FULLPEL_MOTION_SEARCH_PARAMS ms_params;
-  av2_make_default_fullpel_ms_params(
-      &ms_params, cpi, x, bsize, ref_mv, pb_mv_precision, is_ibc_cost,
-      first_pass_search_sites, fine_search_interval);
-
-  av2_set_mv_search_method(&ms_params, first_pass_search_sites, NSTEP);
+  // Patch only the per-block state; the source and reference buffer structs
+  // stay at the same addresses for the whole row.
+  const MvSubpelPrecision pb_mv_precision = search_cache->pb_mv_precision;
+  ms_params->fine_search_interval = search_cache->fine_search_interval;
+  ms_params->mv_limits = x->mv_limits;
+  av2_set_mv_search_range(&ms_params->mv_limits, ref_mv, pb_mv_precision);
+  ms_params->mv_cost_params.ref_mv = ref_mv;
+  ms_params->mv_cost_params.full_ref_mv = get_fullmv_from_mv(ref_mv);
 
   full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
 
   FULLPEL_MV this_best_mv;
-  tmp_err = av2_full_pixel_search(start_mv, &ms_params, step_param, NULL,
+  tmp_err = av2_full_pixel_search(start_mv, ms_params,
+                                  search_cache->step_param, NULL,
                                   &this_best_mv, NULL);
   assert(IMPLIES(!enable_adaptive_mvd_resolution(&cpi->common, xd->mi[0]),
                  is_this_mv_precision_compliant(
                      get_mv_from_fullmv(&this_best_mv), pb_mv_precision)));
 
   if (tmp_err < INT_MAX) {
-    avm_variance_fn_ptr_t v_fn_ptr = cpi->fn_ptr[bsize];
-    const MSBuffers *ms_buffers = &ms_params.ms_buffers;
-    tmp_err = av2_get_mvpred_sse(&ms_params.mv_cost_params, this_best_mv,
-                                 &v_fn_ptr, ms_buffers->src, ms_buffers->ref) +
+    const MSBuffers *ms_buffers = &ms_params->ms_buffers;
+    tmp_err = av2_get_mvpred_sse(&ms_params->mv_cost_params, this_best_mv,
+                                 ms_params->vfp, ms_buffers->src,
+                                 ms_buffers->ref) +
               new_mv_mode_penalty;
   }
 
@@ -622,7 +657,8 @@ static int firstpass_inter_prediction(
     const int src_yoffset, const int alt_ref_frame_yoffset,
     const BLOCK_SIZE fp_block_size, const int this_intra_error,
     const int raw_motion_err_counts, int *raw_motion_err_list, MV *best_ref_mv,
-    MV *last_mv, FRAME_STATS *stats) {
+    MV *last_mv, FRAME_STATS *stats,
+    FirstPassMotionSearchCache *search_cache) {
   int this_inter_error = this_intra_error;
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -661,13 +697,15 @@ static int firstpass_inter_prediction(
   if (raw_motion_error > LOW_MOTION_ERROR_THRESH) {
     // Test last reference frame using the previous best mv as the
     // starting point (best reference) for the search.
-    first_pass_motion_search(cpi, x, best_ref_mv, &mv, &motion_error);
+    first_pass_motion_search(cpi, x, best_ref_mv, &mv, &motion_error,
+                             search_cache);
 
     // If the current best reference mv is not centered on 0,0 then do a
     // 0,0 based search as well.
     if (!is_zero_mv(best_ref_mv)) {
       int tmp_err = INT_MAX;
-      first_pass_motion_search(cpi, x, &kZeroMv, &tmp_mv, &tmp_err);
+      first_pass_motion_search(cpi, x, &kZeroMv, &tmp_mv, &tmp_err,
+                               search_cache);
 
       if (tmp_err < motion_error) {
         motion_error = tmp_err;
@@ -683,7 +721,8 @@ static int firstpass_inter_prediction(
       xd->plane[0].pre[0].stride = golden_frame->y_stride;
       gf_motion_error = get_prediction_error_bitdepth(
           bitdepth, bsize, &x->plane[0].src, &xd->plane[0].pre[0]);
-      first_pass_motion_search(cpi, x, &kZeroMv, &tmp_mv, &gf_motion_error);
+      first_pass_motion_search(cpi, x, &kZeroMv, &tmp_mv, &gf_motion_error,
+                               search_cache);
     }
     if (gf_motion_error < motion_error && gf_motion_error < this_intra_error) {
       ++stats->second_ref_count;
@@ -707,7 +746,8 @@ static int firstpass_inter_prediction(
       xd->plane[0].pre[0].stride = alt_ref_frame->y_stride;
       alt_motion_error = get_prediction_error_bitdepth(
           bitdepth, bsize, &x->plane[0].src, &xd->plane[0].pre[0]);
-      first_pass_motion_search(cpi, x, &kZeroMv, &tmp_mv, &alt_motion_error);
+      first_pass_motion_search(cpi, x, &kZeroMv, &tmp_mv, &alt_motion_error,
+                               search_cache);
     }
     if (alt_motion_error < motion_error && alt_motion_error < gf_motion_error &&
         alt_motion_error < this_intra_error) {
@@ -1072,6 +1112,8 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
 
   MV best_ref_mv = kZeroMv;
   MV last_mv = { 0, 0 };
+  FirstPassMotionSearchCache fp_search_cache;
+  init_firstpass_motion_search_cache(cpi, &fp_search_cache);
 
   // Reset above block coeffs.
   xd->up_available = (mb_row_in_tile != 0);
@@ -1119,7 +1161,8 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
           cpi, td, last_frame, golden_frame, alt_ref_frame, mb_row, mb_col,
           recon_yoffset, recon_uvoffset, src_yoffset, alt_ref_frame_yoffset,
           fp_block_size, this_intra_error, raw_motion_err_counts,
-          raw_motion_err_list, &best_ref_mv, &last_mv, mb_stats);
+          raw_motion_err_list, &best_ref_mv, &last_mv, mb_stats,
+          &fp_search_cache);
       if (mb_col_in_tile == 0) {
         *first_top_mv = last_mv;
       }

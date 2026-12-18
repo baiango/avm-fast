@@ -11,6 +11,8 @@
  */
 
 #include <arm_neon.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config/av2_rtcd.h"
@@ -37,6 +39,48 @@ typedef struct {
   int off[K2_MAX_POS][2]; // r * stride + c for each tap
   int pl[K2_MAX_POS][2];  // 0: dgd plane, 1: luma plane
 } K2Taps;
+
+// Opt-in approximation selector: bit 2 runs the chroma guide-correlation
+// reuse experiment (item 274); zero (default) keeps the exact independent
+// chroma path.
+static int k2_approx_level(void) {
+  static int level = -1;
+  if (level < 0) {
+    const char *const e = getenv("AV2_WNS_APPROX");
+    level = e ? atoi(e) : 0;
+  }
+  return level;
+}
+
+#define K2_GUIDE_CACHE_SLOTS 8192
+#define K2_GUIDE_NFEAT 12
+#define K2_GUIDE_VALUES (K2_GUIDE_NFEAT * (K2_GUIDE_NFEAT + 1) / 2)
+typedef struct {
+  int valid;
+  const uint16_t *luma;
+  int luma_stride;
+  int h_start, v_start, h_end, v_end;
+  int bit_depth;
+  int layout;
+  int num_feat;
+  double values[K2_GUIDE_VALUES];
+} K2GuideCacheEntry;
+static K2GuideCacheEntry g_k2_guide_cache[K2_GUIDE_CACHE_SLOTS];
+static pthread_mutex_t g_k2_guide_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t k2_guide_slot(const uint16_t *luma, int luma_stride,
+                                     const RestorationTileLimits *limits,
+                                     int bit_depth, int layout, int num_feat) {
+  uint64_t h = (uint64_t)(uintptr_t)luma;
+  h = (h * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uint32_t)luma_stride;
+  h = (h * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uint32_t)limits->h_start;
+  h = (h * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uint32_t)limits->v_start;
+  h = (h * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uint32_t)limits->h_end;
+  h = (h * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uint32_t)limits->v_end;
+  h = (h * 0x9e3779b97f4a7c15ULL) ^
+      (uint64_t)(uint32_t)((bit_depth << 16) | (layout << 8) | num_feat);
+  return (uint32_t)(h ^ (h >> 32));
+}
 
 #define K2_LAYOUT_DYNAMIC 0
 #define K2_LAYOUT_LUMA 1
@@ -184,6 +228,7 @@ typedef struct {
   int32_t b[K2_MAX_CLASSES][K2_MAX_FEAT][4];
   uint32_t seen;
   uint32_t written;
+  int skip_guide;
   int flush_groups;
   int cnt[K2_MAX_CLASSES];
 } K2Acc;
@@ -316,7 +361,8 @@ static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
     int32x4_t bv = vld1q_s32(ba + 4 * k);
     vst1q_s32(ba + 4 * k, vmlal_s16(bv, vk, yv));
     const int base = k * (k + 1) / 2;
-    for (int l = 0; l <= k; ++l) {
+    const int lmax = (s->skip_guide && k >= 6) ? 5 : k;
+    for (int l = 0; l <= lmax; ++l) {
       int32x4_t a = vld1q_s32(aa + 4 * (base + l));
       vst1q_s32(aa + 4 * (base + l), vmlal_s16(a, vk, tv[l]));
     }
@@ -349,7 +395,8 @@ static inline void k2_acc_group_pair(K2Acc *s, int c, const int16x4_t *tv_lo,
     bv = vmlal_s16(bv, vk_hi, y_hi);
     vst1q_s32(ba + 4 * k, bv);
     const int base = k * (k + 1) / 2;
-    for (int l = 0; l <= k; ++l) {
+    const int lmax = (s->skip_guide && k >= 6) ? 5 : k;
+    for (int l = 0; l <= lmax; ++l) {
       int32x4_t a = vld1q_s32(aa + 4 * (base + l));
       a = vmlal_s16(a, vk_lo, tv_lo[l]);
       a = vmlal_s16(a, vk_hi, tv_hi[l]);
@@ -376,7 +423,8 @@ static inline void k2_acc_group_c0(K2Acc *s, const int16x4_t *tv,
     int32x4_t bv = vld1q_s32(ba + 4 * k);
     vst1q_s32(ba + 4 * k, vmlal_s16(bv, vk, yv));
     const int base = k * (k + 1) / 2;
-    for (int l = 0; l <= k; ++l) {
+    const int lmax = (s->skip_guide && k >= 6) ? 5 : k;
+    for (int l = 0; l <= lmax; ++l) {
       int32x4_t a = vld1q_s32(aa + 4 * (base + l));
       vst1q_s32(aa + 4 * (base + l), vmlal_s16(a, vk, tv[l]));
     }
@@ -402,7 +450,8 @@ static inline void k2_acc_group_pair_c0(K2Acc *s, const int16x4_t *tv_lo,
     bv = vmlal_s16(bv, vk_hi, y_hi);
     vst1q_s32(ba + 4 * k, bv);
     const int base = k * (k + 1) / 2;
-    for (int l = 0; l <= k; ++l) {
+    const int lmax = (s->skip_guide && k >= 6) ? 5 : k;
+    for (int l = 0; l <= lmax; ++l) {
       int32x4_t a = vld1q_s32(aa + 4 * (base + l));
       a = vmlal_s16(a, vk_lo, tv_lo[l]);
       a = vmlal_s16(a, vk_hi, tv_hi[l]);
@@ -439,7 +488,7 @@ static _Thread_local K2TapsCache k2_taps_cache;
 // stays below 2^53, so the fused multiply-add is bit-identical to the C
 // expression.
 static inline void k2_accumulate(double *A, double *b, const int16_t *buf,
-                                 int16_t y, int num_feat) {
+                                 int16_t y, int num_feat, int skip_guide) {
   double buf_d[K2_MAX_FEAT];
   for (int k = 0; k < num_feat; ++k) buf_d[k] = (double)buf[k];
   const float64x2_t vyd = vdupq_n_f64((double)y);
@@ -456,13 +505,17 @@ static inline void k2_accumulate(double *A, double *b, const int16_t *buf,
     double *A_row = A + i * num_feat;
     const float64x2_t vbi = vdupq_n_f64(buf_d[i]);
     const double bi = buf_d[i];
-    int j = 0;
-    for (; j + 1 <= i; j += 2) {
-      float64x2_t vA = vld1q_f64(A_row + j);
-      float64x2_t vbj = vld1q_f64(buf_d + j);
-      vst1q_f64(A_row + j, vfmaq_f64(vA, vbi, vbj));
+    if (!skip_guide || i < 6) {
+      int j = 0;
+      for (; j + 1 <= i; j += 2) {
+        float64x2_t vA = vld1q_f64(A_row + j);
+        float64x2_t vbj = vld1q_f64(buf_d + j);
+        vst1q_f64(A_row + j, vfmaq_f64(vA, vbi, vbj));
+      }
+      for (; j <= i; ++j) A_row[j] += bi * buf_d[j];
+    } else {
+      for (int j = 0; j <= 5; ++j) A_row[j] += bi * buf_d[j];
     }
-    for (; j <= i; ++j) A_row[j] += bi * buf_d[j];
   }
 }
 
@@ -477,7 +530,7 @@ static inline void k2_accumulate_fringe(K2Acc *s, int c, int num_feat,
     memset(b, 0, sizeof(*b) * WIENERNS_TAPS_MAX);
     s->written |= bit;
   }
-  k2_accumulate(A, b, buf, y, num_feat);
+  k2_accumulate(A, b, buf, y, num_feat, s->skip_guide);
 }
 
 // One pixel of statistics, used for the pixels that do not fall in a
@@ -781,11 +834,50 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
     taps = &cache->taps;
   }
 
+  const int k2_approx = k2_approx_level();
+  int guide_reuse = 0;
+  double guide_vals[K2_GUIDE_VALUES];
+  K2GuideCacheEntry guide_key;
+  const int try_guide_reuse =
+      ((k2_approx & 4) != 0) && is_uv && num_classes == 1 &&
+      num_feat == 18 && taps->layout == K2_LAYOUT_CHROMA;
+  if (try_guide_reuse) {
+    guide_key.valid = 1;
+    guide_key.luma = rui->luma;
+    guide_key.luma_stride = rui->luma_stride;
+    guide_key.h_start = limits->h_start;
+    guide_key.v_start = limits->v_start;
+    guide_key.h_end = limits->h_end;
+    guide_key.v_end = limits->v_end;
+    guide_key.bit_depth = bit_depth;
+    guide_key.layout = taps->layout;
+    guide_key.num_feat = num_feat;
+    if (rui->plane == AVM_PLANE_V) {
+      const uint32_t slot =
+          k2_guide_slot(rui->luma, rui->luma_stride, limits, bit_depth,
+                        taps->layout, num_feat) &
+          (K2_GUIDE_CACHE_SLOTS - 1);
+      pthread_mutex_lock(&g_k2_guide_mutex);
+      const K2GuideCacheEntry *const e = &g_k2_guide_cache[slot];
+      if (e->valid && e->luma == guide_key.luma &&
+          e->luma_stride == guide_key.luma_stride &&
+          e->h_start == guide_key.h_start &&
+          e->v_start == guide_key.v_start && e->h_end == guide_key.h_end &&
+          e->v_end == guide_key.v_end &&
+          e->bit_depth == guide_key.bit_depth &&
+          e->layout == guide_key.layout && e->num_feat == guide_key.num_feat) {
+        memcpy(guide_vals, e->values, sizeof(guide_vals));
+        guide_reuse = 1;
+      }
+      pthread_mutex_unlock(&g_k2_guide_mutex);
+    }
+  }
   int16_t buf[K2_MAX_FEAT];
   int16x4_t tv[K2_MAX_POS];
   K2Acc acc;
   acc.seen = 0;
   acc.written = 0;
+  acc.skip_guide = guide_reuse;
   acc.flush_groups = cache->flush_groups;
   memset(acc.cnt, 0, sizeof(acc.cnt));
   memset(num_pixels_in_class, 0, sizeof(*num_pixels_in_class) * num_classes);
@@ -974,6 +1066,12 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
     }
   }
 
+  if (guide_reuse) {
+    int gi = 0;
+    for (int k = 6; k < 18; ++k) {
+      for (int l = 6; l <= k; ++l) A[k * num_feat + l] = guide_vals[gi++];
+    }
+  }
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     for (int k = 0; k < num_feat; ++k) {
       for (int l = k + 1; l < num_feat; ++l) {
@@ -981,6 +1079,20 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
             A[l * num_feat + k + c_id * stride_A];
       }
     }
+  }
+  if (try_guide_reuse && rui->plane == AVM_PLANE_U) {
+    const uint32_t slot =
+        k2_guide_slot(rui->luma, rui->luma_stride, limits, bit_depth,
+                      taps->layout, num_feat) &
+        (K2_GUIDE_CACHE_SLOTS - 1);
+    K2GuideCacheEntry entry = guide_key;
+    int gi = 0;
+    for (int k = 6; k < 18; ++k) {
+      for (int l = 6; l <= k; ++l) entry.values[gi++] = A[k * num_feat + l];
+    }
+    pthread_mutex_lock(&g_k2_guide_mutex);
+    g_k2_guide_cache[slot] = entry;
+    pthread_mutex_unlock(&g_k2_guide_mutex);
   }
   return real_sse;
 }

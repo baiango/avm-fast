@@ -666,16 +666,17 @@ static const uint16_t av2_dip_weights_t[6][DIP_ROWS / 8][DIP_FEATURES][8] = {
 
 void av2_dip_matrix_multiplication_neon(const uint16_t *A, const uint16_t *B,
                                         uint16_t *C, int bd) {
-  // B has DIP_FEATURES (11) live entries; the matrix rows use DIP_COLS (16)
-  // columns, the last five of which are zero.  Read B through a zero-padded
-  // local copy so the 16-wide loads never leave the caller's array, and so a
-  // non-zero tail of B can never leak into the dot product.
-  uint16_t b_pad[DIP_COLS] = { 0 };
-  int sum = 0;
-  for (int j = 0; j < DIP_FEATURES; ++j) {
-    b_pad[j] = B[j];
-    sum += B[j];
-  }
+  // B has DIP_FEATURES (11) live entries.  Load features 0..7 directly, take
+  // features 8..10 from a safe four-lane load at B+7 shifted down by one lane
+  // (element 11 is zeroed), and sum with widening pairwise adds.
+  const uint16x8_t b0 = vld1q_u16(B);
+  const uint16x4_t b7_10 = vld1_u16(B + 7);
+  const uint16x4_t btail = vext_u16(b7_10, vdup_n_u16(0), 1);
+  const uint16x8_t b1 = vcombine_u16(btail, vdup_n_u16(0));
+  uint32x4_t vsum = vpaddlq_u16(vaddq_u16(b0, b1));
+  vsum = vpaddq_u32(vsum, vsum);
+  vsum = vpaddq_u32(vsum, vsum);
+  const int sum = (int)vgetq_lane_u32(vsum, 0);
 
   const int32x4_t scale = vdupq_n_s32(DIP_SCALE);
   const int32x4_t neg_sum = vdupq_n_s32(-sum);
@@ -692,8 +693,6 @@ void av2_dip_matrix_multiplication_neon(const uint16_t *A, const uint16_t *B,
       (addr - table_base) % table_step == 0) {
     const int mode = (int)((addr - table_base) / table_step);
     const uint16_t (*wt)[DIP_FEATURES][8] = av2_dip_weights_t[mode];
-    const uint16x8_t b0 = vld1q_u16(b_pad);
-    const uint16x8_t b1 = vld1q_u16(b_pad + 8);
     const uint16_t f0 = vgetq_lane_u16(b0, 0);
     const uint16_t f1 = vgetq_lane_u16(b0, 1);
     const uint16_t f2 = vgetq_lane_u16(b0, 2);
@@ -741,8 +740,6 @@ void av2_dip_matrix_multiplication_neon(const uint16_t *A, const uint16_t *B,
     return;
   }
 
-  const uint16x8_t b0 = vld1q_u16(b_pad);
-  const uint16x8_t b1 = vld1q_u16(b_pad + 8);
   for (int i = 0; i < DIP_ROWS; i += 4) {
     // Four independent 32-bit accumulators, one per matrix row.
     uint32x4_t acc[4];

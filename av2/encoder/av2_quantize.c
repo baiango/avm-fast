@@ -889,35 +889,44 @@ void av2_init_plane_quantizers(const AV2_COMP *cpi, MACROBLOCK *x,
       av2_compute_rd_mult(cpi, qindex + quant_params->y_dc_delta_q);
   const int use_qmatrix = av2_use_qmatrix(quant_params, xd, segment_id);
 
-  // Y
-  x->plane[0].quant_QTX = quants->y_quant[qindex];
-  x->plane[0].quant_fp_QTX = quants->y_quant_fp[qindex];
-  x->plane[0].round_fp_QTX = quants->y_round_fp[qindex];
-  x->plane[0].quant_shift_QTX = quants->y_quant_shift[qindex];
-  x->plane[0].zbin_QTX = quants->y_zbin[qindex];
-  x->plane[0].round_QTX = quants->y_round[qindex];
-  x->plane[0].dequant_QTX = dequants->y_dequant_QTX[qindex];
   const int qm_index = quant_params->qm_index[segment_id];
+  const int quant_ptrs_bound =
+      x->plane[0].quant_fp_QTX == quants->y_quant_fp[qindex] &&
+      x->plane[1].quant_fp_QTX == quants->u_quant_fp[qindex] &&
+      x->plane[2].quant_fp_QTX == quants->v_quant_fp[qindex] &&
+      x->plane[0].dequant_QTX == dequants->y_dequant_QTX[qindex] &&
+      x->plane[1].dequant_QTX == dequants->u_dequant_QTX[qindex] &&
+      x->plane[2].dequant_QTX == dequants->v_dequant_QTX[qindex];
+  if (!quant_ptrs_bound) {
+    // Y
+    x->plane[0].quant_QTX = quants->y_quant[qindex];
+    x->plane[0].quant_fp_QTX = quants->y_quant_fp[qindex];
+    x->plane[0].round_fp_QTX = quants->y_round_fp[qindex];
+    x->plane[0].quant_shift_QTX = quants->y_quant_shift[qindex];
+    x->plane[0].zbin_QTX = quants->y_zbin[qindex];
+    x->plane[0].round_QTX = quants->y_round[qindex];
+    x->plane[0].dequant_QTX = dequants->y_dequant_QTX[qindex];
+    // U
+    x->plane[1].quant_QTX = quants->u_quant[qindex];
+    x->plane[1].quant_fp_QTX = quants->u_quant_fp[qindex];
+    x->plane[1].round_fp_QTX = quants->u_round_fp[qindex];
+    x->plane[1].quant_shift_QTX = quants->u_quant_shift[qindex];
+    x->plane[1].zbin_QTX = quants->u_zbin[qindex];
+    x->plane[1].round_QTX = quants->u_round[qindex];
+    x->plane[1].dequant_QTX = dequants->u_dequant_QTX[qindex];
+    // V
+    x->plane[2].quant_QTX = quants->v_quant[qindex];
+    x->plane[2].quant_fp_QTX = quants->v_quant_fp[qindex];
+    x->plane[2].round_fp_QTX = quants->v_round_fp[qindex];
+    x->plane[2].quant_shift_QTX = quants->v_quant_shift[qindex];
+    x->plane[2].zbin_QTX = quants->v_zbin[qindex];
+    x->plane[2].round_QTX = quants->v_round[qindex];
+    x->plane[2].dequant_QTX = dequants->v_dequant_QTX[qindex];
+  }
   bind_plane_qmatrices(&xd->plane[0], segment_id, 0, quant_params, use_qmatrix,
                        qm_index);
-  // U
-  x->plane[1].quant_QTX = quants->u_quant[qindex];
-  x->plane[1].quant_fp_QTX = quants->u_quant_fp[qindex];
-  x->plane[1].round_fp_QTX = quants->u_round_fp[qindex];
-  x->plane[1].quant_shift_QTX = quants->u_quant_shift[qindex];
-  x->plane[1].zbin_QTX = quants->u_zbin[qindex];
-  x->plane[1].round_QTX = quants->u_round[qindex];
-  x->plane[1].dequant_QTX = dequants->u_dequant_QTX[qindex];
   bind_plane_qmatrices(&xd->plane[1], segment_id, 1, quant_params, use_qmatrix,
                        qm_index);
-  // V
-  x->plane[2].quant_QTX = quants->v_quant[qindex];
-  x->plane[2].quant_fp_QTX = quants->v_quant_fp[qindex];
-  x->plane[2].round_fp_QTX = quants->v_round_fp[qindex];
-  x->plane[2].quant_shift_QTX = quants->v_quant_shift[qindex];
-  x->plane[2].zbin_QTX = quants->v_zbin[qindex];
-  x->plane[2].round_QTX = quants->v_round[qindex];
-  x->plane[2].dequant_QTX = dequants->v_dequant_QTX[qindex];
   bind_plane_qmatrices(&xd->plane[2], segment_id, 2, quant_params, use_qmatrix,
                        qm_index);
   x->seg_skip_block = segfeature_active(&cm->seg, segment_id, SEG_LVL_SKIP);

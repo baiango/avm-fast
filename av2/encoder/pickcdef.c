@@ -693,6 +693,8 @@ typedef struct {
   int fbr;
   int fbc;
   int idx;
+  // Estimated evaluation cost: block area, active strengths and planes.
+  int64_t weight;
 } CdefSbUnit;
 
 typedef struct {
@@ -704,6 +706,10 @@ typedef struct {
   int num_units;
   int nthreads;
   int worker;
+  // Work-stealing cursor and cumulative weight of the sorted unit list.
+  int *next_unit;
+  const int64_t *unit_prefix;
+  int64_t total_weight;
   int pick_method;
   int total_strengths;
   int damping;
@@ -735,7 +741,8 @@ static void cdef_lfmt_qos(void) {
 // order, and records the index of each block in the MSE arrays. BRU-inactive
 // blocks are marked in the mode info exactly as the serial loop does.
 static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_params,
-                            int nvfb, int nhfb, CdefSbUnit **out) {
+                            int nvfb, int nhfb, int total_strengths,
+                            int num_planes, CdefSbUnit **out) {
   const int max_sbs = nvfb * nhfb;
   CdefSbUnit *units = (CdefSbUnit *)avm_malloc(max_sbs * sizeof(*units));
   int count = 0;
@@ -758,15 +765,38 @@ static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_param
         const int bh = block_size_high[bs];
         if ((bw == 256 && (fbc & 3)) || (bh == 256 && (fbr & 3))) continue;
         if ((bw == 128 && (fbc & 1)) || (bh == 128 && (fbr & 1))) continue;
+      } else {
+        bs = BLOCK_64X64;
       }
+      const int unit_w = block_size_wide[bs];
+      const int unit_h = block_size_high[bs];
+      const int clip_w =
+          AVMMIN(unit_w, (mi_params->mi_cols - MI_SIZE_64X64 * fbc) * MI_SIZE);
+      const int clip_h =
+          AVMMIN(unit_h, (mi_params->mi_rows - MI_SIZE_64X64 * fbr) * MI_SIZE);
+      const int64_t blocks_8x8 =
+          (int64_t)(AVMMAX(clip_w, 0) >> 3) * AVMMAX(clip_h >> 3, 0);
+      const int64_t filter_cost =
+          blocks_8x8 * total_strengths * num_planes;
       units[count].fbr = fbr;
       units[count].fbc = fbc;
       units[count].idx = count;
+      units[count].weight = AVMMAX(blocks_8x8 + filter_cost, (int64_t)1);
       count++;
     }
   }
   *out = units;
   return count;
+}
+
+// Orders units by descending estimated work, keeping original raster order
+// for ties; results are stored by each unit's original index.
+static int cdef_unit_weight_cmp(const void *a, const void *b) {
+  const CdefSbUnit *ua = (const CdefSbUnit *)a;
+  const CdefSbUnit *ub = (const CdefSbUnit *)b;
+  if (ua->weight != ub->weight) return ua->weight < ub->weight ? 1 : -1;
+  if (ua->idx != ub->idx) return ua->idx < ub->idx ? -1 : 1;
+  return 0;
 }
 
 static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
@@ -872,8 +902,35 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
   cdef_lfmt_qos();
   CdefCtx *ctx = (CdefCtx *)arg1;
   uint64_t unfiltered = 0;
-  for (int i = ctx->worker; i < ctx->num_units; i += ctx->nthreads) {
-    cdef_eval_sb(ctx, &ctx->units[i], &unfiltered);
+  const int num_units = ctx->num_units;
+  const int active = ctx->nthreads;
+  const int64_t *prefix = ctx->unit_prefix;
+  int *const next_unit = ctx->next_unit;
+  for (;;) {
+    int begin = __atomic_load_n(next_unit, __ATOMIC_RELAXED);
+    if (begin >= num_units) break;
+    const int remaining_units = num_units - begin;
+    int end;
+    if (remaining_units <= 2 * active) {
+      end = begin + 1;
+    } else {
+      int64_t target = (ctx->total_weight - prefix[begin]) / (2 * active);
+      if (target < 1) target = 1;
+      int64_t acc = 0;
+      end = begin;
+      while (end < num_units && acc < target) {
+        acc += prefix[end + 1] - prefix[end];
+        ++end;
+      }
+      if (end <= begin) end = begin + 1;
+    }
+    if (!__atomic_compare_exchange_n(next_unit, &begin, end, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      continue;
+    }
+    for (int i = begin; i < end; ++i) {
+      cdef_eval_sb(ctx, &ctx->units[i], &unfiltered);
+    }
   }
   ctx->unfiltered_sum = unfiltered;
   return 1;
@@ -962,7 +1019,19 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads > 1) {
     CdefSbUnit *units = NULL;
-    sb_count = cdef_collect_sbs(cm, mi_params, nvfb, nhfb, &units);
+    sb_count = cdef_collect_sbs(cm, mi_params, nvfb, nhfb, total_strengths,
+                                num_planes, &units);
+    if (sb_count > 1) {
+      qsort(units, sb_count, sizeof(*units), cdef_unit_weight_cmp);
+    }
+    int64_t *unit_prefix =
+        (int64_t *)avm_malloc((size_t)(sb_count + 1) * sizeof(*unit_prefix));
+    unit_prefix[0] = 0;
+    for (int i = 0; i < sb_count; ++i) {
+      unit_prefix[i + 1] = unit_prefix[i] + units[i].weight;
+    }
+    DECLARE_ALIGNED(128, int, next_unit);
+    next_unit = 0;
     CdefCtx ctxs[MAX_NUM_THREADS];
     for (int t = 0; t < lfmt_threads; ++t) {
       CdefCtx *c = &ctxs[t];
@@ -975,6 +1044,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->num_units = sb_count;
       c->nthreads = lfmt_threads;
       c->worker = t;
+      c->next_unit = &next_unit;
+      c->unit_prefix = unit_prefix;
+      c->total_weight = unit_prefix[sb_count];
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
       c->damping = damping;
@@ -1021,6 +1093,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     for (int t = 0; t < lfmt_threads; ++t) {
       unfiltered_mse += ctxs[t].unfiltered_sum;
     }
+    avm_free(unit_prefix);
     avm_free(units);
   } else {
   for (int fbr = 0; fbr < nvfb; ++fbr) {

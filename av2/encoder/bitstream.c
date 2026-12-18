@@ -6547,21 +6547,33 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
   if (!cpi->source) return 0;
   AV2_COMMON *const cm = &cpi->common;
   avm_metadata_array_t *arr = cpi->source->metadata;
-  if (!arr) return 0;
+  if (!arr || arr->sz == 0) return 0;
   size_t obu_header_size = 0;
   size_t obu_payload_size = 0;
   size_t total_bytes_written = 0;
   size_t length_field_size = 0;
   if (!is_short_metadata) {
-    // category is a set of medata sharing the same `application_id` and
-    // `necessity_id`
-    int *categories = (int *)avm_malloc(arr->sz * sizeof(int));
+    // Category is a set of metadata sharing the same `application_id` and
+    // `necessity_idc`. Build first-seen category runs with stable per-category
+    // links so payload order matches the insertion array order.
+    typedef struct {
+      int application_id;
+      int necessity_idc;
+      int head;
+      int tail;
+      int count;
+    } MetadataCategory;
+    MetadataCategory *categories =
+        (MetadataCategory *)avm_malloc(arr->sz * sizeof(*categories));
+    int *next = (int *)avm_malloc(arr->sz * sizeof(*next));
+    int key_to_category[32 * 4];
+    for (int i = 0; i < 32 * 4; i++) key_to_category[i] = -1;
     int num_categories = 0;
 
     int count = 0;
     for (size_t i = 0; i < arr->sz; i++) {
       avm_metadata_t *current_metadata = arr->metadata_array[i];
-      int category = -1;
+      next[i] = -1;
       if (current_metadata && current_metadata->payload &&
           current_metadata->is_suffix == is_suffix) {
         if ((cm->current_frame.frame_type == KEY_FRAME &&
@@ -6570,25 +6582,31 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
              current_metadata->insert_flag == AVM_MIF_NON_KEY_FRAME) ||
             current_metadata->insert_flag == AVM_MIF_ANY_FRAME) {
           count++;
-          size_t j;
-          for (j = 0; j < i; j++) {
-            avm_metadata_t *prev_metadata = arr->metadata_array[j];
-            if (categories[j] >= 0 &&
-                current_metadata->application_id ==
-                    prev_metadata->application_id &&
-                current_metadata->necessity_idc == prev_metadata->necessity_idc)
-              break;
-          }
-          if (j < i)
-            category = categories[j];
-          else
+          const int application_id = current_metadata->application_id;
+          const int necessity_idc = current_metadata->necessity_idc;
+          assert((application_id & 31) == application_id);
+          assert((necessity_idc & 3) == necessity_idc);
+          const int key = (application_id & 31) * 4 + (necessity_idc & 3);
+          int category = key_to_category[key];
+          if (category < 0) {
             category = num_categories++;
+            key_to_category[key] = category;
+            categories[category].application_id = application_id;
+            categories[category].necessity_idc = necessity_idc;
+            categories[category].head = (int)i;
+            categories[category].tail = (int)i;
+            categories[category].count = 0;
+          } else {
+            next[categories[category].tail] = (int)i;
+            categories[category].tail = (int)i;
+          }
+          categories[category].count++;
         }
       }
-      categories[i] = category;
     }
 
     if (!count) {
+      avm_free(next);
       avm_free(categories);
       return 0;
     }
@@ -6600,14 +6618,9 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
     obu_header.obu_xlayer_id = 0;
 
     for (int c = 0; c < num_categories; c++) {
-      count = 0;
-      avm_metadata_t *metadata = NULL;
-      for (size_t i = 0; i < arr->sz; i++) {
-        if (categories[i] == c) {
-          count++;
-          metadata = arr->metadata_array[i];
-        }
-      }
+      const MetadataCategory *const category = &categories[c];
+      count = category->count;
+      avm_metadata_t *metadata = arr->metadata_array[category->tail];
 
       const size_t reserved_length =
           obu_reserve_length(obu_header.type);
@@ -6617,17 +6630,15 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
           av2_write_metadata_group_header(payload, count, metadata);
       total_bytes_written += obu_header_size + obu_payload_size;
 
-      for (size_t i = 0; i < arr->sz; i++) {
+      for (int i = category->head; i >= 0; i = next[i]) {
         avm_metadata_t *current_metadata = arr->metadata_array[i];
-        if (categories[i] == c) {
-          const size_t mu_header_size = av2_write_metadata_unit_header(
-              current_metadata, payload + obu_payload_size, &obu_header);
-          obu_payload_size += mu_header_size;
-          const size_t mu_payload_size = av2_write_metadata_unit(
-              current_metadata, payload + obu_payload_size);
-          obu_payload_size += mu_payload_size;
-          total_bytes_written += mu_header_size + mu_payload_size;
-        }
+        const size_t mu_header_size = av2_write_metadata_unit_header(
+            current_metadata, payload + obu_payload_size, &obu_header);
+        obu_payload_size += mu_header_size;
+        const size_t mu_payload_size = av2_write_metadata_unit(
+            current_metadata, payload + obu_payload_size);
+        obu_payload_size += mu_payload_size;
+        total_bytes_written += mu_header_size + mu_payload_size;
       }
 
       // trailing bits
@@ -6647,6 +6658,7 @@ static size_t av2_write_metadata_array(AV2_COMP *const cpi, uint8_t *dst,
                            "Error writing metadata OBU size");
       }
     }
+    avm_free(next);
     avm_free(categories);
   } else {
     for (size_t i = 0; i < arr->sz; i++) {

@@ -74,6 +74,9 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intra_bc_hash_info,
                                    int8_t *src_pic_block_same_info[3],
                                    int8_t *dst_pic_block_same_info[3],
                                    int count_keys);
+void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
+                               const YV12_BUFFER_CONFIG *picture,
+                               int min_alloc_size, int max_sb_size);
 void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
                                                  uint32_t *pic_hash[2],
                                                  int8_t *pic_is_same,

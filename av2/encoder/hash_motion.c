@@ -772,8 +772,10 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
       for (int dx = 0; dx < sw; dx++) {
         const int src_pos = row + dx;
         const size_t dst = (size_t)dx * y_end + y_pos;
-        const uint32_t h0 = src_hash[0][src_pos] |
-                            (src_is_added[src_pos] ? 0u : reject_mask);
+        uint32_t h0 = src_hash[0][src_pos];
+        if (src_is_added != NULL) {
+          h0 |= src_is_added[src_pos] ? 0u : reject_mask;
+        }
         strip_hash0[dst] = h0;
         strip_hash1[dst] = src_hash[1][src_pos];
         if (!(h0 & reject_mask)) {
@@ -819,6 +821,277 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   }
   avm_free(staged);
   avm_free(strip_hash0);
+}
+
+
+typedef struct {
+  int size;
+  int x_end;
+  int y_end;
+  int ring_rows;
+  int size_index;
+  uint32_t *h0;
+  uint32_t *h1;
+  int8_t *s0;
+  int8_t *s1;
+  uint32_t *rec0;
+  uint32_t *rec1;
+  uint32_t *key_counts;
+  uint32_t *alt;
+  uint32_t pilot[64];
+  int pilot_n;
+  int decided;
+  int use_alt;
+  int parity;
+} HashStreamLevel;
+
+static void hash_stream_finish_pilot(HashStreamLevel *lv) {
+  const int n = lv->pilot_n;
+  for (int i = 1; i < n; i++) {
+    const uint32_t v = lv->pilot[i];
+    int j = i - 1;
+    while (j >= 0 && lv->pilot[j] > v) {
+      lv->pilot[j + 1] = lv->pilot[j];
+      j--;
+    }
+    lv->pilot[j + 1] = v;
+  }
+  int max_run = 1, run = 1;
+  for (int i = 1; i < n; i++) {
+    run = (lv->pilot[i] == lv->pilot[i - 1]) ? run + 1 : 1;
+    if (run > max_run) max_run = run;
+  }
+  if (max_run >= 8 && max_run * 4 >= n) {
+    lv->alt = (uint32_t *)avm_malloc((size_t)(1 << kSrcBits) *
+                                     sizeof(lv->alt[0]));
+    if (lv->alt != NULL) {
+      memset(lv->alt, 0,
+             (size_t)(1 << kSrcBits) * sizeof(lv->alt[0]));
+      lv->use_alt = 1;
+    }
+  }
+  lv->decided = 1;
+}
+
+static INLINE void hash_stream_count_key(HashStreamLevel *lv, uint32_t key) {
+  if (!lv->decided) {
+    lv->pilot[lv->pilot_n++] = key;
+    lv->key_counts[key]++;
+    if (lv->pilot_n == 64) hash_stream_finish_pilot(lv);
+    return;
+  }
+  if (lv->use_alt && (lv->parity++ & 1)) {
+    lv->alt[key]++;
+  } else {
+    lv->key_counts[key]++;
+  }
+}
+
+void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
+                               const YV12_BUFFER_CONFIG *picture,
+                               int min_alloc_size, int max_sb_size) {
+  const int pic_width = picture->y_crop_width;
+  const int pic_height = picture->y_crop_height;
+  if (pic_width < 2 || pic_height < 2 || max_sb_size < 4) return;
+  hash_table_impl *impl =
+      hash_table_get_impl(&intrabc_hash_info->intrabc_hash_table);
+  CRC_CALCULATOR *calc_1 = &intrabc_hash_info->crc_calculator1;
+  CRC_CALCULATOR *calc_2 = &intrabc_hash_info->crc_calculator2;
+  const int use_pos_tables =
+      hash_table_ensure_crc_pos_tables(impl, calc_1, calc_2);
+  const uint32_t crc_mask = (1u << kSrcBits) - 1;
+  const uint32_t reject_mask = 0x80000000u;
+  const size_t pixels = (size_t)pic_width * (size_t)pic_height;
+
+  uint32_t *base_hash[2];
+  int8_t *base_same[3];
+  for (int i = 0; i < 2; i++)
+    base_hash[i] = (uint32_t *)avm_malloc(pixels * sizeof(uint32_t));
+  for (int i = 0; i < 3; i++)
+    base_same[i] = (int8_t *)avm_malloc(pixels * sizeof(int8_t));
+  av2_generate_block_2x2_hash_value(intrabc_hash_info, picture, base_hash,
+                                    base_same);
+
+  int num_levels = 0;
+  for (int size = 4; size <= max_sb_size; size *= 2) num_levels++;
+  HashStreamLevel *levels = (HashStreamLevel *)avm_malloc(
+      (size_t)num_levels * sizeof(levels[0]));
+  memset(levels, 0, (size_t)num_levels * sizeof(levels[0]));
+  int size = 4;
+  for (int li = 0; li < num_levels; li++, size *= 2) {
+    HashStreamLevel *lv = &levels[li];
+    lv->size = size;
+    lv->x_end = pic_width - size + 1;
+    lv->y_end = pic_height - size + 1;
+    lv->size_index = hash_block_size_to_index(size);
+    lv->ring_rows = (size < max_sb_size) ? size + 1 : 1;
+    if (lv->x_end <= 0 || lv->y_end <= 0) {
+      lv->x_end = 0;
+      lv->y_end = 0;
+      lv->ring_rows = 1;
+      continue;
+    }
+    const size_t ring_elems =
+        (size_t)lv->ring_rows * (size_t)lv->x_end;
+    lv->h0 = (uint32_t *)avm_malloc(ring_elems * sizeof(uint32_t));
+    lv->h1 = (uint32_t *)avm_malloc(ring_elems * sizeof(uint32_t));
+    lv->s0 = (int8_t *)avm_malloc(ring_elems * sizeof(int8_t));
+    lv->s1 = (int8_t *)avm_malloc(ring_elems * sizeof(int8_t));
+    if (size >= min_alloc_size) {
+      const size_t rec_elems = (size_t)pic_width * (size_t)lv->y_end;
+      lv->rec0 = (uint32_t *)avm_malloc(rec_elems * sizeof(uint32_t));
+      lv->rec1 = (uint32_t *)avm_malloc(rec_elems * sizeof(uint32_t));
+      lv->key_counts =
+          impl->bucket_count + (lv->size_index << kSrcBits);
+      memset(lv->key_counts, 0,
+             (size_t)(1 << kSrcBits) * sizeof(lv->key_counts[0]));
+    }
+  }
+
+  for (int r = 0; r < pic_height - 1; r++) {
+    for (int li = 0; li < num_levels; li++) {
+      HashStreamLevel *lv = &levels[li];
+      const int S = lv->size;
+      if (lv->x_end <= 0 || r < S - 2) break;
+      const int y = r - (S - 2);
+      if (y >= lv->y_end) continue;
+      const int L = S >> 1;
+      const int quad = S >> 2;
+      const uint32_t *ch_h0_y, *ch_h0_yL, *ch_h1_y, *ch_h1_yL;
+      const int8_t *ch_s0_y, *ch_s0_yL, *ch_s1_y, *ch_s1_q, *ch_s1_yL;
+      if (li == 0) {
+        const size_t stride = (size_t)pic_width;
+        ch_h0_y = base_hash[0] + (size_t)y * stride;
+        ch_h0_yL = base_hash[0] + (size_t)(y + L) * stride;
+        ch_h1_y = base_hash[1] + (size_t)y * stride;
+        ch_h1_yL = base_hash[1] + (size_t)(y + L) * stride;
+        ch_s0_y = base_same[0] + (size_t)y * stride;
+        ch_s0_yL = base_same[0] + (size_t)(y + L) * stride;
+        ch_s1_y = base_same[1] + (size_t)y * stride;
+        ch_s1_q = base_same[1] + (size_t)(y + quad) * stride;
+        ch_s1_yL = base_same[1] + (size_t)(y + L) * stride;
+      } else {
+        HashStreamLevel *ch = &levels[li - 1];
+        const size_t stride = (size_t)ch->x_end;
+        const int cr = ch->ring_rows;
+        const int sy = y % cr;
+        const int syL = (y + L) % cr;
+        const int sq = (y + quad) % cr;
+        ch_h0_y = ch->h0 + (size_t)sy * stride;
+        ch_h0_yL = ch->h0 + (size_t)syL * stride;
+        ch_h1_y = ch->h1 + (size_t)sy * stride;
+        ch_h1_yL = ch->h1 + (size_t)syL * stride;
+        ch_s0_y = ch->s0 + (size_t)sy * stride;
+        ch_s0_yL = ch->s0 + (size_t)syL * stride;
+        ch_s1_y = ch->s1 + (size_t)sy * stride;
+        ch_s1_q = ch->s1 + (size_t)sq * stride;
+        ch_s1_yL = ch->s1 + (size_t)syL * stride;
+      }
+      const size_t out_stride = (size_t)lv->x_end;
+      const int slot = y % lv->ring_rows;
+      uint32_t *dst_h0 = lv->h0 + (size_t)slot * out_stride;
+      uint32_t *dst_h1 = lv->h1 + (size_t)slot * out_stride;
+      int8_t *dst_s0 = lv->s0 + (size_t)slot * out_stride;
+      int8_t *dst_s1 = lv->s1 + (size_t)slot * out_stride;
+      const int x_end = lv->x_end;
+      int x0 = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+      if (use_pos_tables) {
+        for (; x0 + 32 <= x_end; x0 += 32) {
+          crc_fold_16x32_neon(impl->crc_nib[0], ch_h0_y + x0,
+                              ch_h0_y + x0 + L, ch_h0_yL + x0,
+                              ch_h0_yL + x0 + L, dst_h0 + x0);
+          crc_fold_16x32_neon(impl->crc_nib[1], ch_h1_y + x0,
+                              ch_h1_y + x0 + L, ch_h1_yL + x0,
+                              ch_h1_yL + x0 + L, dst_h1 + x0);
+        }
+      }
+#endif
+      for (; x0 < x_end; x0++) {
+        uint32_t msg[4];
+        msg[0] = ch_h0_y[x0];
+        msg[1] = ch_h0_y[x0 + L];
+        msg[2] = ch_h0_yL[x0];
+        msg[3] = ch_h0_yL[x0 + L];
+        dst_h0[x0] =
+            use_pos_tables
+                ? crc_fold_16(impl->crc_pos[0], (const uint8_t *)msg)
+                : av2_get_crc_value(calc_1, (uint8_t *)msg, sizeof(msg));
+        msg[0] = ch_h1_y[x0];
+        msg[1] = ch_h1_y[x0 + L];
+        msg[2] = ch_h1_yL[x0];
+        msg[3] = ch_h1_yL[x0 + L];
+        dst_h1[x0] =
+            use_pos_tables
+                ? crc_fold_16(impl->crc_pos[1], (const uint8_t *)msg)
+                : av2_get_crc_value(calc_2, (uint8_t *)msg, sizeof(msg));
+      }
+      if (lv->rec0 == NULL) {
+        for (int x = 0; x < x_end; x++) {
+          const int8_t s0 = ch_s0_y[x] & ch_s0_y[x + quad] &
+                            ch_s0_y[x + L] & ch_s0_yL[x] &
+                            ch_s0_yL[x + quad] & ch_s0_yL[x + L];
+          const int8_t s1 = ch_s1_y[x] & ch_s1_y[x + L] &
+                            ch_s1_q[x] & ch_s1_q[x + L] &
+                            ch_s1_yL[x] & ch_s1_yL[x + L];
+          dst_s0[x] = s0;
+          dst_s1[x] = s1;
+        }
+      } else {
+        const int size_minus_1 = S - 1;
+        const int y_aligned = ((y & size_minus_1) == 0);
+        const size_t rec_row = (size_t)y * (size_t)pic_width;
+        for (int x = 0; x < x_end; x++) {
+          const int8_t s0 = ch_s0_y[x] & ch_s0_y[x + quad] &
+                            ch_s0_y[x + L] & ch_s0_yL[x] &
+                            ch_s0_yL[x + quad] & ch_s0_yL[x + L];
+          const int8_t s1 = ch_s1_y[x] & ch_s1_y[x + L] &
+                            ch_s1_q[x] & ch_s1_q[x + L] &
+                            ch_s1_yL[x] & ch_s1_yL[x + L];
+          dst_s0[x] = s0;
+          dst_s1[x] = s1;
+          const int aligned =
+              y_aligned && ((x & size_minus_1) == 0);
+          const int eligible = ((((int)s0 | (int)s1) == 0) | aligned);
+          const uint32_t h0 = dst_h0[x];
+          lv->rec0[rec_row + (size_t)x] =
+              h0 | (eligible ? 0u : reject_mask);
+          lv->rec1[rec_row + (size_t)x] = dst_h1[x];
+          if (eligible) hash_stream_count_key(lv, h0 & crc_mask);
+        }
+      }
+    }
+  }
+
+  for (int li = 0; li < num_levels; li++) {
+    HashStreamLevel *lv = &levels[li];
+    if (lv->rec0 != NULL) {
+      uint32_t *rec_hash[2] = { lv->rec0, lv->rec1 };
+      if (lv->use_alt && lv->alt != NULL) {
+        impl->alt_counts = lv->alt;
+        impl->alt_active = 1;
+      } else {
+        impl->alt_counts = NULL;
+        impl->alt_active = 0;
+      }
+      av2_add_to_hash_map_by_row_with_precal_data(
+          &intrabc_hash_info->intrabc_hash_table, rec_hash, NULL,
+          pic_width, pic_height, lv->size);
+      impl->alt_active = 0;
+      impl->alt_counts = NULL;
+      avm_free(lv->alt);
+      lv->alt = NULL;
+      avm_free(lv->rec0);
+      avm_free(lv->rec1);
+    }
+    avm_free(lv->h0);
+    avm_free(lv->h1);
+    avm_free(lv->s0);
+    avm_free(lv->s1);
+  }
+  avm_free(levels);
+  for (int i = 0; i < 2; i++) avm_free(base_hash[i]);
+  for (int i = 0; i < 3; i++) avm_free(base_same[i]);
 }
 
 int av2_hash_is_horizontal_perfect(const YV12_BUFFER_CONFIG *picture,

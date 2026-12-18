@@ -35,20 +35,31 @@
 
 int av2_remove_duplicates(int *centroids, int num_centroids) {
   if (num_centroids <= 1) return 1;
-  // Sort the palette-sized list in place in ascending order.
+  // Center refinement normally leaves the palette in ascending order; compact
+  // those lists in one pass without touching the insertion sort.
+  int sorted = 1;
   for (int i = 1; i < num_centroids; ++i) {
-    const int value = centroids[i];
-    int j = i;
-    while (j > 0 && centroids[j - 1] > value) {
-      centroids[j] = centroids[j - 1];
-      --j;
+    if (centroids[i] < centroids[i - 1]) {
+      sorted = 0;
+      break;
     }
-    centroids[j] = value;
+  }
+  if (!sorted) {
+    // Sort the palette-sized list in place in ascending order.
+    for (int i = 1; i < num_centroids; ++i) {
+      const int value = centroids[i];
+      int j = i;
+      while (j > 0 && centroids[j - 1] > value) {
+        centroids[j] = centroids[j - 1];
+        --j;
+      }
+      centroids[j] = value;
+    }
   }
   // Remove duplicates.
   int num_unique = 1;
   for (int i = 1; i < num_centroids; ++i) {
-    if (centroids[i] != centroids[i - 1]) {  // found a new unique centroid
+    if (centroids[i] != centroids[num_unique - 1]) {  // found a new unique
       centroids[num_unique++] = centroids[i];
     }
   }

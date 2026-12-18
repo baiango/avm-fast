@@ -621,11 +621,34 @@ static INLINE int get_vq_col_mvd_cost(const MvCostView *cost_view,
   return cost;
 }
 
+// Signed AMVD magnitude index for each absolute component in [0, 128], or -1
+// for values that are not legal AMVD magnitudes.
+static const int8_t amvd_abs_mvd_to_index[129] = {
+     0, -1,  1, -1,  2, -1,  3, -1,  4, -1, -1, -1, -1, -1, -1, -1,
+     5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     8,
+};
+
+static INLINE int get_amvd_component_index(int mvd) {
+  const int abs_mvd = abs(mvd);
+  if (abs_mvd <= 128) {
+    const int index = amvd_abs_mvd_to_index[abs_mvd];
+    if (index >= 0) return mvd < 0 ? -index : index;
+  }
+  return get_index_from_amvd_mvd(mvd);
+}
+
 static INLINE int get_vq_amvd_cost(const MV mv_diff,
                                    const MvCostView *cost_view) {
   int total_cost = 0;
-  const MV mv_diff_index = { get_index_from_amvd_mvd(mv_diff.row),
-                             get_index_from_amvd_mvd(mv_diff.col) };
+  const MV mv_diff_index = { get_amvd_component_index(mv_diff.row),
+                             get_amvd_component_index(mv_diff.col) };
   assert(abs(mv_diff_index.row) <= MAX_AMVD_INDEX);
   assert(abs(mv_diff_index.col) <= MAX_AMVD_INDEX);
   total_cost +=

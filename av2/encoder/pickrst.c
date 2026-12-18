@@ -299,8 +299,7 @@ typedef struct LfmtJob {
   int64_t cost_total_weight;
   LfmtUnitCost *cost_unit_results;
   // Statistics-gather work stealing: units are immutable and each writes its
-  // own stats slot, so workers pull chunks from this cursor in any order.
-  int chunk_units;
+  // own stats slot, so workers pull batches from this cursor in any order.
   DECLARE_ALIGNED(128, int, next_unit);
 } LfmtJob;
 
@@ -3212,12 +3211,20 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
       job->base->wienerns_bank.filter[0].num_classes;
 
   const int num_units = job->num_units;
-  const int chunk = job->chunk_units;
+  const int active = job->nthreads;
   for (;;) {
-    const int begin = __atomic_fetch_add(&job->next_unit, chunk,
-                                         __ATOMIC_RELAXED);
+    const int pos = __atomic_load_n(&job->next_unit, __ATOMIC_RELAXED);
+    if (pos >= num_units) break;
+    const int remaining = num_units - pos;
+    // Claim a batch proportional to the remaining units per worker while the
+    // picture is still large, then shrink to single units so the tail is
+    // balanced at one-unit granularity.
+    const int batch =
+        remaining > 2 * active ? (remaining + 2 * active - 1) / (2 * active) : 1;
+    const int begin =
+        __atomic_fetch_add(&job->next_unit, batch, __ATOMIC_RELAXED);
     if (begin >= num_units) break;
-    const int end = AVMMIN(begin + chunk, num_units);
+    const int end = AVMMIN(begin + batch, num_units);
     for (int i = begin; i < end; ++i) {
       const LfmtUnit *unit = &job->units[i];
       scratch->tile_rect = unit->tile_rect;
@@ -3363,9 +3370,6 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   const int active = AVMMIN(nthreads, job.num_units);
   assert(active >= 1);
   job.nthreads = active;
-  // Split into roughly thirds of a worker's share so fast workers absorb
-  // stragglers while each atomic cursor update is amortised over a chunk.
-  job.chunk_units = AVMMAX(1, job.num_units / (3 * active));
   job.next_unit = 0;
 
   // Pre-size the stats vector: each worker writes the slot belonging to its

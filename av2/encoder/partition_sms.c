@@ -16,23 +16,34 @@
 #include "avm_ports/system_state.h"
 
 #include <assert.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* Per-bsize HORZ threshold LUT: [bsize_slot]
  * bsize_slot: 0=128x128, 1=64x64, 2=32x32, 3=16x16, 4=8x8 */
 #define SMS_N_BSIZE_SLOTS 5
 #define SMS_N_SPLIT_PARTS 4
 #define SMS_LOG_TABLE_SIZE 1024
+#define SMS_NN_OUT_PAD 16
+
+#if defined(__ARM_NEON)
+static float sms_w1_t[SMS_N_BSIZE_SLOTS][SMS_UNIFIED_IN_DIM]
+                     [SMS_UNIFIED_H1_DIM] __attribute__((aligned(16)));
+static float sms_w2_t[SMS_N_BSIZE_SLOTS][SMS_UNIFIED_H1_DIM]
+                     [SMS_UNIFIED_H2_DIM] __attribute__((aligned(16)));
+static float sms_w3_t[SMS_N_BSIZE_SLOTS][SMS_UNIFIED_H2_DIM][SMS_NN_OUT_PAD]
+    __attribute__((aligned(16)));
+static float sms_b3_t[SMS_N_BSIZE_SLOTS][SMS_NN_OUT_PAD]
+    __attribute__((aligned(16)));
+#endif
 
 /* Exact log1pf table for the small nonnegative integer SMS inputs.  Filled
  * from libm at runtime in the normal FP environment so results match a direct
  * log1pf call bit for bit; larger or non-integer inputs fall back to libm. */
 static float sms_log1pf_table[SMS_LOG_TABLE_SIZE];
 
-static void init_sms_log1pf_table(void) {
-  avm_clear_system_state();
-  for (int i = 0; i < SMS_LOG_TABLE_SIZE; ++i)
-    sms_log1pf_table[i] = log1pf((float)i);
-}
+static void init_sms_tables(void);
 
 static AVM_INLINE float sms_log1pf_u32(unsigned int v) {
   if (v < SMS_LOG_TABLE_SIZE) return sms_log1pf_table[v];
@@ -165,7 +176,7 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
                                  float *feat) {
   const AV2_COMMON *const cm = &cpi->common;
   const MACROBLOCKD *const xd = &x->e_mbd;
-  avm_once(init_sms_log1pf_table);
+  avm_once(init_sms_tables);
   int f = 0;
 
   /* Gather sub-block pointers */
@@ -173,30 +184,30 @@ static void extract_sms_features(const AV2_COMP *cpi, const MACROBLOCK *x,
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i) q[i] = sms_tree->split[i];
 
   /* Gather rect SSE/var (h0,h1,v0,v1) */
-  float rect_sse[SMS_N_SPLIT_PARTS] = { 0 },
-        rect_var[SMS_N_SPLIT_PARTS] = { 0 };
+  unsigned int rect_sse[SMS_N_SPLIT_PARTS] = { 0 };
+  unsigned int rect_var[SMS_N_SPLIT_PARTS] = { 0 };
   if (sms_tree->sms_rect_valid) {
     for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i) {
-      rect_sse[i] = (float)sms_tree->sms_rect_feat[2 * i];
-      rect_var[i] = (float)sms_tree->sms_rect_feat[2 * i + 1];
+      rect_sse[i] = sms_tree->sms_rect_feat[2 * i];
+      rect_var[i] = sms_tree->sms_rect_feat[2 * i + 1];
     }
   }
 
   feat[f++] = sms_log1pf_none_feat(sms_tree, 0);
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
     feat[f++] = q[i] ? sms_log1pf_none_feat(q[i], 0) : 0.0f;
-  feat[f++] = sms_log1pf_float(rect_sse[0]);
-  feat[f++] = sms_log1pf_float(rect_sse[1]);
-  feat[f++] = sms_log1pf_float(rect_sse[2]);
-  feat[f++] = sms_log1pf_float(rect_sse[3]);
+  feat[f++] = sms_log1pf_u32(rect_sse[0]);
+  feat[f++] = sms_log1pf_u32(rect_sse[1]);
+  feat[f++] = sms_log1pf_u32(rect_sse[2]);
+  feat[f++] = sms_log1pf_u32(rect_sse[3]);
 
   feat[f++] = sms_log1pf_none_feat(sms_tree, 1);
   for (int i = 0; i < SMS_N_SPLIT_PARTS; ++i)
     feat[f++] = q[i] ? sms_log1pf_none_feat(q[i], 1) : 0.0f;
-  feat[f++] = sms_log1pf_float(rect_var[0]);
-  feat[f++] = sms_log1pf_float(rect_var[1]);
-  feat[f++] = sms_log1pf_float(rect_var[2]);
-  feat[f++] = sms_log1pf_float(rect_var[3]);
+  feat[f++] = sms_log1pf_u32(rect_var[0]);
+  feat[f++] = sms_log1pf_u32(rect_var[1]);
+  feat[f++] = sms_log1pf_u32(rect_var[2]);
+  feat[f++] = sms_log1pf_u32(rect_var[3]);
 
   const int blk_h = mi_size_high[bsize];
   const int blk_w = mi_size_wide[bsize];
@@ -361,6 +372,90 @@ static const NN_CONFIG sms_nn_configs[SMS_N_BSIZE_SLOTS] = {
     { sms_b1_8, sms_b2_8, sms_b3_8 } },
 };
 
+static void init_sms_tables(void) {
+  avm_clear_system_state();
+  for (int i = 0; i < SMS_LOG_TABLE_SIZE; ++i)
+    sms_log1pf_table[i] = log1pf((float)i);
+#if defined(__ARM_NEON)
+  for (int slot = 0; slot < SMS_N_BSIZE_SLOTS; ++slot) {
+    const NN_CONFIG *const cfg = &sms_nn_configs[slot];
+    const float *const w1 = cfg->weights[0];
+    const float *const w2 = cfg->weights[1];
+    const float *const w3 = cfg->weights[2];
+    const float *const b3 = cfg->bias[2];
+    for (int i = 0; i < SMS_UNIFIED_IN_DIM; ++i)
+      for (int o = 0; o < SMS_UNIFIED_H1_DIM; ++o)
+        sms_w1_t[slot][i][o] = w1[o * SMS_UNIFIED_IN_DIM + i];
+    for (int i = 0; i < SMS_UNIFIED_H1_DIM; ++i)
+      for (int o = 0; o < SMS_UNIFIED_H2_DIM; ++o)
+        sms_w2_t[slot][i][o] = w2[o * SMS_UNIFIED_H1_DIM + i];
+    for (int i = 0; i < SMS_UNIFIED_H2_DIM; ++i)
+      for (int o = 0; o < SMS_NN_OUT_PAD; ++o)
+        sms_w3_t[slot][i][o] =
+            o < SMS_UNIFIED_N_CLASSES ? w3[o * SMS_UNIFIED_H2_DIM + i] : 0.0f;
+    for (int o = 0; o < SMS_NN_OUT_PAD; ++o)
+      sms_b3_t[slot][o] = o < SMS_UNIFIED_N_CLASSES ? b3[o] : 0.0f;
+  }
+#endif
+}
+
+#if defined(__ARM_NEON)
+static AVM_INLINE void sms_nn_layer_neon(const float *const in, int in_dim,
+                                         const float *const w_t,
+                                         const float *const bias, int out_dim,
+                                         float *const out, int apply_relu,
+                                         int fma_from) {
+  for (int o = 0; o < out_dim; o += 16) {
+    float32x4_t s0 = vld1q_f32(bias + o);
+    float32x4_t s1 = vld1q_f32(bias + o + 4);
+    float32x4_t s2 = vld1q_f32(bias + o + 8);
+    float32x4_t s3 = vld1q_f32(bias + o + 12);
+    for (int i = 0; i < fma_from; ++i) {
+      const float *const wp = w_t + i * out_dim + o;
+      const float32x4_t x = vdupq_n_f32(in[i]);
+      s0 = vaddq_f32(s0, vmulq_f32(x, vld1q_f32(wp)));
+      s1 = vaddq_f32(s1, vmulq_f32(x, vld1q_f32(wp + 4)));
+      s2 = vaddq_f32(s2, vmulq_f32(x, vld1q_f32(wp + 8)));
+      s3 = vaddq_f32(s3, vmulq_f32(x, vld1q_f32(wp + 12)));
+    }
+    for (int i = fma_from; i < in_dim; ++i) {
+      const float *const wp = w_t + i * out_dim + o;
+      const float32x4_t x = vdupq_n_f32(in[i]);
+      s0 = vfmaq_f32(s0, x, vld1q_f32(wp));
+      s1 = vfmaq_f32(s1, x, vld1q_f32(wp + 4));
+      s2 = vfmaq_f32(s2, x, vld1q_f32(wp + 8));
+      s3 = vfmaq_f32(s3, x, vld1q_f32(wp + 12));
+    }
+    if (apply_relu) {
+      const float32x4_t zero = vdupq_n_f32(0.0f);
+      s0 = vbslq_f32(vcgtq_f32(s0, zero), s0, zero);
+      s1 = vbslq_f32(vcgtq_f32(s1, zero), s1, zero);
+      s2 = vbslq_f32(vcgtq_f32(s2, zero), s2, zero);
+      s3 = vbslq_f32(vcgtq_f32(s3, zero), s3, zero);
+    }
+    vst1q_f32(out + o, s0);
+    vst1q_f32(out + o + 4, s1);
+    vst1q_f32(out + o + 8, s2);
+    vst1q_f32(out + o + 12, s3);
+  }
+}
+
+static void sms_nn_predict_unified(const float *const feat, int slot,
+                                   float *const probs) {
+  float h1[SMS_UNIFIED_H1_DIM] __attribute__((aligned(16)));
+  float h2[SMS_UNIFIED_H2_DIM] __attribute__((aligned(16)));
+  float out_pad[SMS_NN_OUT_PAD] __attribute__((aligned(16)));
+  const NN_CONFIG *const cfg = &sms_nn_configs[slot];
+  sms_nn_layer_neon(feat, SMS_UNIFIED_IN_DIM, sms_w1_t[slot][0], cfg->bias[0],
+                    SMS_UNIFIED_H1_DIM, h1, 1, SMS_UNIFIED_IN_DIM - 2);
+  sms_nn_layer_neon(h1, SMS_UNIFIED_H1_DIM, sms_w2_t[slot][0], cfg->bias[1],
+                    SMS_UNIFIED_H2_DIM, h2, 1, SMS_UNIFIED_H1_DIM);
+  sms_nn_layer_neon(h2, SMS_UNIFIED_H2_DIM, sms_w3_t[slot][0], sms_b3_t[slot],
+                    SMS_NN_OUT_PAD, out_pad, 0, SMS_UNIFIED_H2_DIM);
+  for (int i = 0; i < SMS_UNIFIED_N_CLASSES; ++i) probs[i] = out_pad[i];
+}
+#endif
+
 static int sms_active_thresholds_safe(const AV2_COMP *cpi, const MACROBLOCK *x,
                                       int slot);
 
@@ -379,13 +474,18 @@ void av2_sms_unified_compute(AV2_COMP *const cpi, MACROBLOCK *x,
 
   const int slot = sms_bsize_slot(bsize);
   if (slot < 0) return;
-  const NN_CONFIG *nn_config = &sms_nn_configs[slot];
 
   float feat[SMS_UNIFIED_IN_DIM];
   extract_sms_features(cpi, x, sms_tree, mi_row, mi_col, bsize, feat);
 
   float *const probs = sms_tree->sms_unified_probs;
+#if defined(__ARM_NEON)
+  sms_nn_predict_unified(feat, slot, probs);
+  av2_nn_output_prec_reduce(probs, SMS_UNIFIED_N_CLASSES);
+#else
+  const NN_CONFIG *nn_config = &sms_nn_configs[slot];
   av2_nn_predict(feat, nn_config, 1, probs);
+#endif
   float top1 = probs[0], top2 = -1e30f;
   int top_idx = 0;
   for (int i = 1; i < SMS_UNIFIED_N_CLASSES; ++i) {

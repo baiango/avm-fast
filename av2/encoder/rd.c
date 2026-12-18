@@ -1741,9 +1741,11 @@ void av2_bind_dv_costs(MvCosts *mv_costs, IntraBCMvCosts *dv_costs) {
 
 void fill_dv_costs(IntraBCMvCosts *dv_costs, const FRAME_CONTEXT *fc,
                    MvCosts *mv_costs) {
+  VqNmvCommonCosts common = { 0 };
   for (MvSubpelPrecision pb_mv_precision = 0;
        pb_mv_precision < NUM_MV_PRECISIONS; pb_mv_precision++) {
-    av2_build_vq_nmv_cost_table(NULL, &fc->ndvc, pb_mv_precision, dv_costs, 1);
+    av2_build_vq_nmv_cost_table(NULL, &fc->ndvc, pb_mv_precision, dv_costs, 1,
+                                &common);
   }
   av2_bind_dv_costs(mv_costs, dv_costs);
 }
@@ -1754,11 +1756,13 @@ void av2_fill_mv_costs(const FRAME_CONTEXT *fc, int integer_mv,
                              ? 0
                              : MV_PRECISION_ONE_EIGHTH_PEL - fr_mv_precision;
   const PRECISION_SET *precision_def = &av2_mv_precision_sets[mb_precision_set];
+  VqNmvCommonCosts common = { 0 };
   for (int precision_dx = precision_def->num_precisions - 1; precision_dx >= 0;
        precision_dx--) {
     MvSubpelPrecision pb_mv_prec = precision_def->precision[precision_dx];
 
-    av2_build_vq_nmv_cost_table(mv_costs, &fc->nmvc, pb_mv_prec, NULL, 0);
+    av2_build_vq_nmv_cost_table(mv_costs, &fc->nmvc, pb_mv_prec, NULL, 0,
+                                &common);
     (void)integer_mv;
   }
   av2_build_vq_amvd_nmv_cost_table(mv_costs, &fc->nmvc);

@@ -475,8 +475,10 @@ static void fill_shell_class_range(int *dst, int valid_count, int shell_class,
 
 void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                                  MvSubpelPrecision precision,
-                                 IntraBCMvCosts *dv_costs, int is_ibc) {
+                                 IntraBCMvCosts *dv_costs, int is_ibc,
+                                 VqNmvCommonCosts *common) {
   assert(IMPLIES(is_ibc, dv_costs != NULL));
+  assert(common != NULL);
 
   int *shell_cost = is_ibc ? dv_costs->dv_joint_shell_cost[precision]
                            : mv_costs->nmv_joint_shell_cost[precision];
@@ -509,28 +511,55 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
     }
   }
 
-  // The cached table already owns the column-index prices for this precision;
-  // only convert them when a miss actually rebuilds the table.
-  for (int i = 0; i < NUM_CTX_COL_MV_INDEX; i++) {
-    av2_cost_tokens_from_cdf(is_ibc
-                                 ? dv_costs->dv_col_mv_index_cost[precision][i]
-                                 : mv_costs->col_mv_index_cost[precision][i],
-                             ctx->col_mv_index_cdf[i], 2, NULL);
+  // The common binary prices depend only on the exact context, so the
+  // precision loop derives them once and shares them across rebuilds.
+  if (!common->valid) {
+    av2_cost_tokens_from_cdf(common->joint_shell_set_cost,
+                             ctx->joint_shell_set_cdf, 2, NULL);
+    for (int i = 0; i < 2; i++) {
+      av2_cost_tokens_from_cdf(common->shell_offset_low_class_cost[i],
+                               ctx->shell_offset_low_class_cdf[i], 2, NULL);
+    }
+    av2_cost_tokens_from_cdf(common->shell_offset_class2_cost,
+                             ctx->shell_offset_class2_cdf, 2, NULL);
+    for (int j = 0; j < NUM_CTX_CLASS_OFFSETS; j++) {
+      for (int i = 0; i < SHELL_INT_OFFSET_BIT; i++) {
+        av2_cost_tokens_from_cdf(common->shell_offset_other_class_cost[j][i],
+                                 ctx->shell_offset_other_class_cdf[j][i], 2,
+                                 NULL);
+      }
+    }
+    for (int i = 0; i < NUM_CTX_COL_MV_GTX; i++) {
+      av2_cost_tokens_from_cdf(common->col_mv_greater_flags_cost[i],
+                               ctx->col_mv_greater_flags_cdf[i], 2, NULL);
+    }
+    for (int i = 0; i < NUM_CTX_COL_MV_INDEX; i++) {
+      av2_cost_tokens_from_cdf(common->col_mv_index_cost[i],
+                               ctx->col_mv_index_cdf[i], 2, NULL);
+    }
+    common->valid = 1;
   }
 
-  // Local CDF conversions are only needed when the cached table is invalid.
-  int joint_shell_set_cost[2];
+  // The cached table already owns the column-index prices for this precision;
+  // only copy them when a miss actually rebuilds the table.
+  memcpy(is_ibc ? dv_costs->dv_col_mv_index_cost[precision]
+                : mv_costs->col_mv_index_cost[precision],
+         common->col_mv_index_cost, sizeof(common->col_mv_index_cost));
+
+  const int *const joint_shell_set_cost = common->joint_shell_set_cost;
+  const int (*const shell_offset_low_class_cost)[2] =
+      common->shell_offset_low_class_cost;
+  const int *const shell_offset_class2_cost = common->shell_offset_class2_cost;
+  const int (*const shell_offset_other_class_cost)[SHELL_INT_OFFSET_BIT][2] =
+      common->shell_offset_other_class_cost;
+  const int (*const col_mv_greater_flags_cost)[2] =
+      common->col_mv_greater_flags_cost;
+
+  // Local per-precision CDF conversions are only needed on a table rebuild.
   int joint_shell_class_cost_0[FIRST_SHELL_CLASS];
   int joint_shell_class_cost_1[SECOND_SHELL_CLASS];
   int joint_shell_last_two_classes_cost[2];
-  int shell_offset_low_class_cost[2][2];
-  int shell_offset_class2_cost[2];
-  int shell_offset_other_class_cost[NUM_CTX_CLASS_OFFSETS][SHELL_INT_OFFSET_BIT]
-                                   [2];
-  int col_mv_greater_flags_cost[NUM_CTX_COL_MV_GTX][2];
 
-  av2_cost_tokens_from_cdf(joint_shell_set_cost, ctx->joint_shell_set_cdf, 2,
-                           NULL);
   av2_cost_tokens_from_cdf(joint_shell_class_cost_0,
                            ctx->joint_shell_class_cdf_0[precision],
                            FIRST_SHELL_CLASS, NULL);
@@ -541,24 +570,6 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
   if (precision == MV_PRECISION_ONE_EIGHTH_PEL) {
     av2_cost_tokens_from_cdf(joint_shell_last_two_classes_cost,
                              ctx->joint_shell_last_two_classes_cdf, 2, NULL);
-  }
-
-  for (int i = 0; i < 2; i++) {
-    av2_cost_tokens_from_cdf(shell_offset_low_class_cost[i],
-                             ctx->shell_offset_low_class_cdf[i], 2, NULL);
-  }
-  av2_cost_tokens_from_cdf(shell_offset_class2_cost,
-                           ctx->shell_offset_class2_cdf, 2, NULL);
-  for (int j = 0; j < NUM_CTX_CLASS_OFFSETS; j++) {
-    for (int i = 0; i < SHELL_INT_OFFSET_BIT; i++) {
-      av2_cost_tokens_from_cdf(shell_offset_other_class_cost[j][i],
-                               ctx->shell_offset_other_class_cdf[j][i], 2,
-                               NULL);
-    }
-  }
-  for (int i = 0; i < NUM_CTX_COL_MV_GTX; i++) {
-    av2_cost_tokens_from_cdf(col_mv_greater_flags_cost[i],
-                             ctx->col_mv_greater_flags_cdf[i], 2, NULL);
   }
 
   uint32_t *small_cost_gen =

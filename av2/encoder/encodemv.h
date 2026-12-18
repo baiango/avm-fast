@@ -25,11 +25,25 @@ void av2_encode_mv(AV2_COMP *cpi, MV mv, avm_writer *w, nmv_context *mvctx,
 void av2_update_mv_stats(nmv_context *mvctx, const MV mv_diff,
                          MvSubpelPrecision pb_mv_precision,
                          int is_adaptive_mvd);
+// Precision-independent binary prices derived from one exact nmv_context.
+// The precision loop fills this once and passes it to every table rebuild.
+typedef struct VqNmvCommonCosts {
+  uint8_t valid;
+  int joint_shell_set_cost[2];
+  int shell_offset_low_class_cost[2][2];
+  int shell_offset_class2_cost[2];
+  int shell_offset_other_class_cost[NUM_CTX_CLASS_OFFSETS]
+                                   [SHELL_INT_OFFSET_BIT][2];
+  int col_mv_greater_flags_cost[NUM_CTX_COL_MV_GTX][2];
+  int col_mv_index_cost[NUM_CTX_COL_MV_INDEX][2];
+} VqNmvCommonCosts;
+
 void av2_build_vq_amvd_nmv_cost_table(MvCosts *mv_costs,
                                       const nmv_context *ctx);
 void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                                  MvSubpelPrecision precision,
-                                 IntraBCMvCosts *dv_costs, int is_ibc);
+                                 IntraBCMvCosts *dv_costs, int is_ibc,
+                                 VqNmvCommonCosts *common);
 void av2_encode_dv(avm_writer *w, const MV *mv, const MV *ref,
                    nmv_context *mvctx, MvSubpelPrecision pb_mv_precision);
 int_mv av2_get_ref_mv(const MACROBLOCK *x, int ref_idx);

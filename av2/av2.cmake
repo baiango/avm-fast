@@ -21,6 +21,15 @@ set(AVM_HIDE_ENCODER_SYMBOLS
     CACHE BOOL
           "Mark non-exported encoder objects hidden (-fvisibility=hidden).")
 
+# Optional fixed deployment CPU for the scalar encoder object library
+# (measurement knob; empty=off, "auto" probes apple-m4..apple-m1). Intended
+# for a build pinned to one Apple Silicon machine; default builds stay
+# portable.
+set(AVM_ENCODER_MCPU
+    ""
+    CACHE STRING
+          "Optional -mcpu for scalar encoder objects (empty=off, auto=probe).")
+
 # Compile mcomp.c and motion_search_facade.c as one translation unit
 # (measurement knob; off by default).
 set(AVM_UNITY_MOTION_SEARCH
@@ -556,6 +565,44 @@ function(setup_av2_targets)
       set_source_files_properties(
         "${AVM_ROOT}/av2/av2_cx_iface.c"
         PROPERTIES COMPILE_OPTIONS "-fvisibility=default")
+    endif()
+    if(NOT "${AVM_ENCODER_MCPU}" STREQUAL "")
+      if(APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang"
+         AND "${AVM_TARGET_CPU}" STREQUAL "arm64")
+        if("${AVM_ENCODER_MCPU}" STREQUAL "auto")
+          set(avm_mcpu_candidates apple-m4 apple-m3 apple-m2 apple-m1)
+        else()
+          set(avm_mcpu_candidates "${AVM_ENCODER_MCPU}")
+        endif()
+        set(avm_encoder_mcpu_resolved "")
+        foreach(mcpu IN LISTS avm_mcpu_candidates)
+          string(MAKE_C_IDENTIFIER "${mcpu}" mcpu_id)
+          if(NOT DEFINED AVM_HAVE_MCPU_${mcpu_id})
+            check_c_compiler_flag("-mcpu=${mcpu}"
+                                  AVM_HAVE_MCPU_${mcpu_id})
+          endif()
+          if(AVM_HAVE_MCPU_${mcpu_id})
+            set(avm_encoder_mcpu_resolved "${mcpu}")
+            break()
+          endif()
+        endforeach()
+        if("${avm_encoder_mcpu_resolved}" STREQUAL "")
+          message(
+            FATAL_ERROR
+              "Requested AVM_ENCODER_MCPU=${AVM_ENCODER_MCPU} is not supported."
+          )
+        endif()
+        target_compile_options(
+          avm_av2_encoder PRIVATE
+          "$<$<COMPILE_LANGUAGE:C,CXX>:-mcpu=${avm_encoder_mcpu_resolved}>")
+        message(
+          STATUS
+            "AVM scalar encoder deployment CPU: ${avm_encoder_mcpu_resolved}")
+      else()
+        message(
+          WARNING
+            "AVM_ENCODER_MCPU requires Apple arm64 Clang; option ignored.")
+      endif()
     endif()
   endif()
 

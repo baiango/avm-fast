@@ -11,6 +11,8 @@
  */
 
 #include <math.h>
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "av2/common/common.h"
@@ -488,6 +490,38 @@ static void fill_shell_class_range(int *dst, int valid_count, int shell_class,
   }
 }
 
+static INLINE int ws17_item168_enabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *const e = getenv("AV2_APPROX_168");
+    enabled = e ? (atoi(e) != 0) : 1;
+  }
+  return enabled;
+}
+
+// True when the cached context differs from the current one only by small
+// (< 16 count) drift in the high-class offset boundary CDFs.
+static int ws17_small_offset_drift(const nmv_context *cached,
+                                   const nmv_context *cur) {
+  const size_t off = offsetof(nmv_context, shell_offset_other_class_cdf);
+  const size_t len = sizeof(cached->shell_offset_other_class_cdf);
+  if (memcmp(cached, cur, off) != 0) return 0;
+  if (memcmp((const char *)cached + off + len,
+             (const char *)cur + off + len, sizeof(*cached) - off - len) !=
+      0)
+    return 0;
+  for (int j = 0; j < NUM_CTX_CLASS_OFFSETS; ++j) {
+    for (int i = 0; i < SHELL_INT_OFFSET_BIT; ++i) {
+      for (int k = 0; k < CDF_SIZE(2); ++k) {
+        const int diff = (int)cached->shell_offset_other_class_cdf[j][i][k] -
+                         (int)cur->shell_offset_other_class_cdf[j][i][k];
+        if (diff <= -16 || diff >= 16) return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
                                  MvSubpelPrecision precision,
                                  IntraBCMvCosts *dv_costs, int is_ibc,
@@ -509,7 +543,12 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
   uint8_t *shell_cost_valid =
       is_ibc ? &dv_costs->shell_cost_valid[precision]
              : &mv_costs->shell_cost_valid[precision];
-  if (*shell_cost_valid && !memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
+  if (*shell_cost_valid) {
+    if (!memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
+    if (ws17_item168_enabled() &&
+        ws17_small_offset_drift(shell_cost_ctx, ctx))
+      return;
+  }
 
   // Literal sign prices are constant; populate them only when this cache slot
   // is (re)built. Cloned workers copy the sign arrays with the context cache.

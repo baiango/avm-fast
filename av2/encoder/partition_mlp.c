@@ -18,6 +18,8 @@
 #include "av2/encoder/partition_mlp_hog_table.h"
 #include "av2/encoder/partition_mlp_packed_weights.h"
 #include "av2/encoder/partition_mlp_fp16_weights.h"
+#include "av2/encoder/partition_mlp_w0_16_weights.h"
+#include "av2/encoder/partition_mlp_stack_fp16_weights.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -35,7 +37,7 @@ static void part_mlp_init_var_lut(void) {
 /* ------------------------------------------------------------------ */
 /* Feature dimensions                                                  */
 /* ------------------------------------------------------------------ */
-#define PART_MLP_IN_DIM 38
+#define PART_MLP_IN_DIM 22
 #define PART_MLP_H1_DIM 64
 #define PART_MLP_H2_DIM 32
 #define PART_MLP_OUT_DIM 4
@@ -479,30 +481,32 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
     return PART_MLP_SPLIT;
   }
 
-  /* HOG (32 bins) from cached child histograms or subsampled leaves. */
-  compute_hog32(src, stride, bw, bh, frame_id, input);
+  /* HOG (32 bins merged into 16 adjacent pairs). */
+  float hog32[PART_MLP_HOG_BINS];
+  compute_hog32(src, stride, bw, bh, frame_id, hog32);
+  hog_merge16(hog32, input);
 
   /* Scalar features — normalisation must match training */
   if (source_var < PART_MLP_VAR_LUT_SIZE) {
     avm_once(part_mlp_init_var_lut);
-    input[32] = part_mlp_var_lut[source_var];
+    input[16] = part_mlp_var_lut[source_var];
   } else {
-    input[32] = logf(1.0f + (float)source_var) / 12.0f;
+    input[16] = logf(1.0f + (float)source_var) / 12.0f;
   }
-  input[33] = (float)bsize / 18.0f;
-  input[34] = (float)qindex / 255.0f;
-  input[35] =
+  input[17] = (float)bsize / 18.0f;
+  input[18] = (float)qindex / 255.0f;
+  input[19] =
       logf(1.0f + (float)(none_rd > 0 && none_rd < INT64_MAX ? none_rd : 0)) /
       30.0f;
-  input[36] = ((float)above_part + 1.0f) / 10.0f;
-  input[37] = ((float)left_part + 1.0f) / 10.0f;
+  input[20] = ((float)above_part + 1.0f) / 10.0f;
+  input[21] = ((float)left_part + 1.0f) / 10.0f;
 
   int pred;
   if (is_intra) {
-    pred = forward_fp16(kf_w0_f16, kf_b0, kf_w1_f16, kf_b1, kf_w2_p4, kf_b2,
+    pred = forward_fp16(kf_w0_16_f16, kf_b0, kf_w1_f16, kf_b1, kf_w2_p4, kf_b2,
                         input, logits_out);
   } else {
-    pred = forward_fp16(inter_w0_f16, inter_b0, inter_w1_f16, inter_b1,
+    pred = forward_fp16(inter_w0_16_f16, inter_b0, inter_w1_f16, inter_b1,
                         inter_w2_p4, inter_b2, input, logits_out);
   }
   float top1 = logits_out[0], top2 = -1e9f;
@@ -512,10 +516,10 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
   }
   if (top1 - top2 < 1.0f) {
     if (is_intra) {
-      pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
+      pred = forward(kf_w0_16_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
                      logits_out);
     } else {
-      pred = forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
+      pred = forward(inter_w0_16_p4, inter_b0, inter_w1_p4, inter_b1, inter_w2_p4,
                      inter_b2, input, logits_out);
     }
   }
@@ -525,12 +529,13 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
       if (logits_out[ci] > best) best = logits_out[ci];
     const float margin = logits_out[0] - best;
     if (margin > 1.5f && margin < 3.5f) {
-      compute_hog32_exact(src, stride, bw, bh, input);
+      compute_hog32_exact(src, stride, bw, bh, hog32);
+      hog_merge16(hog32, input);
       if (is_intra) {
-        pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
+        pred = forward(kf_w0_16_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
                        logits_out);
       } else {
-        pred = forward(inter_w0_p4, inter_b0, inter_w1_p4, inter_b1,
+        pred = forward(inter_w0_16_p4, inter_b0, inter_w1_p4, inter_b1,
                        inter_w2_p4, inter_b2, input, logits_out);
       }
     }

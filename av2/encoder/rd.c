@@ -635,75 +635,21 @@ void av2_fill_mode_rates(AV2_COMMON *const cm, ModeCosts *mode_costs,
   }
 }
 
-static INLINE int palette_prices_close(const avm_cdf_prob *a,
-                                       const avm_cdf_prob *b, int nsym) {
-  int pa0 = CDF_PROB_TOP;
-  int pb0 = CDF_PROB_TOP;
-  for (int i = 0; i < nsym; ++i) {
-    const int pa1 = a[i];
-    const int pb1 = b[i];
-    const int pa = pa0 - pa1;
-    const int pb = pb0 - pb1;
-    const int d = pa > pb ? pa - pb : pb - pa;
-    if (d * 32 > AVMMAX(pa, pb)) return 0;
-    pa0 = pa1;
-    pb0 = pb1;
-  }
-  return 1;
-}
-
 void av2_fill_palette_costs(const ModeCosts *mode_costs_const) {
   ModeCosts *const mode_costs = (ModeCosts *)mode_costs_const;
   if (mode_costs->palette_costs_valid) return;
   for (int i = 0; i < PALETTE_SIZES; ++i) {
     for (int j = 0; j < PALETTE_COLOR_INDEX_CONTEXTS; ++j) {
-      int pooled = 0;
-      if (i > 0 &&
-          palette_prices_close(mode_costs->palette_cdf_snapshot[i][j],
-                               mode_costs->palette_cdf_snapshot[i - 1][j],
-                               PALETTE_COLORS)) {
-        memcpy(mode_costs->palette_y_color_cost[i][j],
-               mode_costs->palette_y_color_cost[i - 1][j],
-               sizeof(mode_costs->palette_y_color_cost[i][j]));
-        pooled = 1;
-      } else if (j > 0 &&
-                 palette_prices_close(
-                     mode_costs->palette_cdf_snapshot[i][j],
-                     mode_costs->palette_cdf_snapshot[i][j - 1],
-                     PALETTE_COLORS)) {
-        memcpy(mode_costs->palette_y_color_cost[i][j],
-               mode_costs->palette_y_color_cost[i][j - 1],
-               sizeof(mode_costs->palette_y_color_cost[i][j]));
-        pooled = 1;
-      }
-      if (!pooled) {
-        av2_cost_tokens_from_cdf(mode_costs->palette_y_color_cost[i][j],
-                                 mode_costs->palette_cdf_snapshot[i][j],
-                                 PALETTE_COLORS, NULL);
-      }
+      av2_cost_tokens_from_cdf(mode_costs->palette_y_color_cost[i][j],
+                               mode_costs->palette_cdf_snapshot[i][j],
+                               PALETTE_COLORS, NULL);
     }
   }
   for (int i = 0; i < PALETTE_ROW_FLAG_CONTEXTS; ++i) {
-    if (i > 0 &&
-        palette_prices_close(mode_costs->palette_y_row_snapshot[i],
-                             mode_costs->palette_y_row_snapshot[i - 1], 3)) {
-      memcpy(mode_costs->palette_y_row_flag_cost[i],
-             mode_costs->palette_y_row_flag_cost[i - 1],
-             sizeof(mode_costs->palette_y_row_flag_cost[i]));
-    } else {
-      av2_cost_tokens_from_cdf(mode_costs->palette_y_row_flag_cost[i],
-                               mode_costs->palette_y_row_snapshot[i], 3, NULL);
-    }
-    if (i > 0 &&
-        palette_prices_close(mode_costs->palette_uv_row_snapshot[i],
-                             mode_costs->palette_uv_row_snapshot[i - 1], 3)) {
-      memcpy(mode_costs->palette_uv_row_flag_cost[i],
-             mode_costs->palette_uv_row_flag_cost[i - 1],
-             sizeof(mode_costs->palette_uv_row_flag_cost[i]));
-    } else {
-      av2_cost_tokens_from_cdf(mode_costs->palette_uv_row_flag_cost[i],
-                               mode_costs->palette_uv_row_snapshot[i], 3, NULL);
-    }
+    av2_cost_tokens_from_cdf(mode_costs->palette_y_row_flag_cost[i],
+                             mode_costs->palette_y_row_snapshot[i], 3, NULL);
+    av2_cost_tokens_from_cdf(mode_costs->palette_uv_row_flag_cost[i],
+                             mode_costs->palette_uv_row_snapshot[i], 3, NULL);
   }
   mode_costs->palette_costs_valid = 1;
 }

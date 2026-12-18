@@ -1126,6 +1126,12 @@ typedef struct {
 #define MV_SMALL_COST_RADIUS 8
 #define MV_SMALL_COST_DIM (2 * MV_SMALL_COST_RADIUS + 1)
 #define MV_SHORT_COL_COST_MAX 15
+#define MV_SHORT_COL_COST_ENTRIES \
+  ((MV_SHORT_COL_COST_MAX + 1) * (MV_SHORT_COL_COST_MAX + 2) / 2)
+static INLINE int mv_short_col_cost_index(int max_pair, int col) {
+  assert(col >= 0 && col <= max_pair);
+  return (max_pair * (max_pair + 1)) / 2 + col;
+}
 #define MV_SHELL_CTX_SHIFT 24
 #define MV_SHELL_COST_MASK ((1 << MV_SHELL_CTX_SHIFT) - 1)
 
@@ -1207,9 +1213,8 @@ typedef struct {
   uint32_t *dv_small_cost_gen[NUM_MV_PRECISIONS];
 
   /*! Precomputed column-index cost triangles for pair index <= 15. */
-  int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_MAX + 1]
-                       [MV_SHORT_COL_COST_MAX + 1];
-  int (*dv_short_col_mv_cost[NUM_MV_PRECISIONS])[MV_SHORT_COL_COST_MAX + 1];
+  int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_ENTRIES];
+  int *dv_short_col_mv_cost[NUM_MV_PRECISIONS];
 
   /**@}*/
 } MvCosts;
@@ -1246,8 +1251,7 @@ typedef struct {
   uint32_t small_cost_gen[NUM_MV_PRECISIONS];
 
   /*! Precomputed column-index cost triangles for pair index <= 15. */
-  int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_MAX + 1]
-                       [MV_SHORT_COL_COST_MAX + 1];
+  int short_col_mv_cost[NUM_MV_PRECISIONS][MV_SHORT_COL_COST_ENTRIES];
 
 } IntraBCMvCosts;
 

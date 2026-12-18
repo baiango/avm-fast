@@ -1051,7 +1051,8 @@ static INLINE int get_vq_col_mvd_cost(const MvCostView *cost_view,
   assert(max_coded_value > 0);
   if (max_coded_value <= MV_SHORT_COL_COST_MAX) {
     assert(col >= 0 && col <= max_coded_value);
-    return cost_view->short_col_mv_cost[max_coded_value][col];
+    return cost_view->short_col_mv_cost[
+        mv_short_col_cost_index(max_coded_value, col)];
   }
   int cost = 0;
   int max_idx_bits = AVMMIN(max_coded_value, max_trunc_unary_value);

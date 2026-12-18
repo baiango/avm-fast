@@ -78,7 +78,7 @@ typedef struct {
   const int *joint_shell_cost;
   const int (*col_mv_greater_flags_costs)[MAX_COL_TRUNCATED_UNARY_VAL + 1];
   const int (*col_mv_index_cost)[2];
-  const int (*short_col_mv_cost)[MV_SHORT_COL_COST_MAX + 1];
+  const int *short_col_mv_cost;
   const int *sign_cost_grid;
   const int (*amvd_index_mag_cost)[MAX_AMVD_INDEX + 1];
   const int (*amvd_index_sign_cost)[2];
@@ -708,8 +708,7 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
       cost_view->col_mv_index_cost =
           dv_costs->dv_col_mv_index_cost[pb_mv_precision];
       cost_view->short_col_mv_cost =
-          (const int (*)[MV_SHORT_COL_COST_MAX + 1])
-              dv_costs->short_col_mv_cost[pb_mv_precision];
+          dv_costs->short_col_mv_cost[pb_mv_precision];
       cost_view->sign_cost_grid =
           dv_costs->dv_sign_cost_grid[pb_mv_precision];
       cost_view->small_cost_cache =
@@ -739,8 +738,7 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
     cost_view->col_mv_index_cost =
         mv_costs->col_mv_index_cost[pb_mv_precision];
     cost_view->short_col_mv_cost =
-        (const int (*)[MV_SHORT_COL_COST_MAX + 1])
-            mv_costs->short_col_mv_cost[pb_mv_precision];
+        mv_costs->short_col_mv_cost[pb_mv_precision];
     cost_view->sign_cost_grid = mv_costs->nmv_sign_cost_grid;
     cost_view->small_cost_cache =
         mv_costs->small_cost_cache[pb_mv_precision];

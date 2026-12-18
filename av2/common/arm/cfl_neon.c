@@ -505,28 +505,14 @@ void mhccp_predict_hv_hbd_neon(const uint16_t *input, uint16_t *dst,
                              a[2] < 0 ? 0u - (uint32_t)a[2] : (uint32_t)a[2] };
   const int Aneg[3] = { a[0] < 0, a[1] < 0, a[2] < 0 };
 
-  // Largest luma sample read anywhere in the block bounds bits_b.
-  uint32_t vmax = 0;
-  const int i0 = have_left ? -1 : 0;
-  for (int j = 0; j < height; ++j) {
-    const uint16_t *r = input + j * CFL_BUF_LINE * 2;
-    for (int i = i0; i < width; ++i) {
-      const uint32_t x = r[i];
-      if (x > vmax) vmax = x;
-    }
-    if (j == 0 && have_top) {
-      const uint16_t *ra = r - CFL_BUF_LINE * 2;
-      for (int i = i0; i < width; ++i) {
-        const uint32_t x = ra[i];
-        if (x > vmax) vmax = x;
-      }
-    }
-  }
-  const uint32_t vs = vmax >> 3;
-  const uint32_t nlmax = (vs * vs + mid) >> bit_depth;
-  int bits_b = bitlen32(mid);
-  if (bitlen32(vs) > bits_b) bits_b = bitlen32(vs);
-  if (bitlen32(nlmax) > bits_b) bits_b = bitlen32(nlmax);
+  // Proven Q3 luma input range: every fetch path produces a weighted sum of
+  // reconstructed samples with nonnegative weights summing to 8, and
+  // reconstructed samples are clipped to [0, (1 << bd) - 1], so input >> 3 is
+  // at most (1 << bd) - 1.  mid = 1 << (bd - 1) has bit length bd, and both
+  // vs and NON_LINEAR(vs) also have bit length at most bd, so the call-wide
+  // bits_b is exactly bd and no input scan is needed.  The shortcut is exact
+  // only when bits_a + bits_b <= 29; otherwise fall back to the scalar path.
+  const int bits_b = bit_depth;
   int bits_a = 0;
   for (int k = 0; k < 3; ++k)
     if (bitlen32(Amag[k]) > bits_a) bits_a = bitlen32(Amag[k]);

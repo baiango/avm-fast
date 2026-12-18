@@ -40,9 +40,11 @@ typedef struct {
   int pl[K2_MAX_POS][2];  // 0: dgd plane, 1: luma plane
 } K2Taps;
 
-// Opt-in approximation selector: bit 2 runs the chroma guide-correlation
-// reuse experiment (item 274); zero (default) keeps the exact independent
-// chroma path.
+// Opt-in approximation selector for workstream 28 experiments (bit mask):
+//   bit 0 sketch same-class pair observations (item 271)
+//   bit 1 class-centroid features for smooth groups (item 272)
+//   bit 2 reuse chroma guide correlations (item 274)
+//   bit 3 signed-byte dot products (item 276)
 static int k2_approx_level(void) {
   static int level = -1;
   if (level < 0) {
@@ -228,7 +230,11 @@ typedef struct {
   int32_t b[K2_MAX_CLASSES][K2_MAX_FEAT][4];
   uint32_t seen;
   uint32_t written;
+  int centroid;
   int skip_guide;
+  int64_t cs_sum[K2_MAX_CLASSES][K2_MAX_FEAT];
+  int64_t cs_ysum[K2_MAX_CLASSES];
+  int64_t cs_cnt[K2_MAX_CLASSES];
   int flush_groups;
   int cnt[K2_MAX_CLASSES];
 } K2Acc;
@@ -344,6 +350,23 @@ static inline void k2_flush_class_auto(K2Acc *s, int c, int num_feat,
   } else {
     k2_flush_class(s, c, num_feat, A, b);
   }
+}
+
+static inline int k2_smooth4(const int16x4_t *tv, int num_feat) {
+  int16x4_t md = vdup_n_s16(0);
+  for (int k = 0; k < num_feat; ++k) {
+    const int16x4_t v = tv[k];
+    md = vmax_s16(md, vabd_s16(v, vext_s16(v, v, 1)));
+  }
+  return vmaxv_s16(md) <= 1;
+}
+
+static inline void k2_acc_smooth(K2Acc *s, int c, const int16x4_t *tv,
+                                 int16x4_t yv, int num_feat) {
+  int64_t *const sx = s->cs_sum[c];
+  for (int k = 0; k < num_feat; ++k) sx[k] += (int64_t)vaddlv_s16(tv[k]);
+  s->cs_ysum[c] += (int64_t)vaddlv_s16(yv);
+  s->cs_cnt[c] += 4;
 }
 
 static inline void k2_acc_group(K2Acc *s, int c, const int16x4_t *tv,
@@ -839,8 +862,9 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   double guide_vals[K2_GUIDE_VALUES];
   K2GuideCacheEntry guide_key;
   const int try_guide_reuse =
-      ((k2_approx & 4) != 0) && is_uv && num_classes == 1 &&
-      num_feat == 18 && taps->layout == K2_LAYOUT_CHROMA;
+      ((k2_approx & 4) != 0) && ((k2_approx & (1 | 2 | 8)) == 0) && is_uv &&
+      num_classes == 1 && num_feat == 18 &&
+      taps->layout == K2_LAYOUT_CHROMA;
   if (try_guide_reuse) {
     guide_key.valid = 1;
     guide_key.luma = rui->luma;
@@ -878,6 +902,12 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   acc.seen = 0;
   acc.written = 0;
   acc.skip_guide = guide_reuse;
+  acc.centroid = (k2_approx & 2) != 0;
+  if (acc.centroid) {
+    memset(acc.cs_sum, 0, sizeof(acc.cs_sum));
+    memset(acc.cs_ysum, 0, sizeof(acc.cs_ysum));
+    memset(acc.cs_cnt, 0, sizeof(acc.cs_cnt));
+  }
   acc.flush_groups = cache->flush_groups;
   memset(acc.cnt, 0, sizeof(acc.cnt));
   memset(num_pixels_in_class, 0, sizeof(*num_pixels_in_class) * num_classes);
@@ -934,12 +964,27 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
           lo[pos] = vget_low_s16(tv8[pos]);
           hi[pos] = vget_high_s16(tv8[pos]);
         }
-        if (acc.cnt[0] <= acc.flush_groups - 2) {
-          k2_acc_group_pair_c0(&acc, lo, hi, vget_low_s16(yv8),
-                               vget_high_s16(yv8), num_feat, A, b);
-        } else {
-          k2_acc_group_c0(&acc, lo, vget_low_s16(yv8), num_feat, A, b);
-          k2_acc_group_c0(&acc, hi, vget_high_s16(yv8), num_feat, A, b);
+        const int16x4_t ylo = vget_low_s16(yv8);
+        const int16x4_t yhi = vget_high_s16(yv8);
+        int done = 0;
+        if (acc.centroid) {
+          const int sl = k2_smooth4(lo, num_feat);
+          const int sh = k2_smooth4(hi, num_feat);
+          if (sl || sh) {
+            if (sl) k2_acc_smooth(&acc, 0, lo, ylo, num_feat);
+            else k2_acc_group_c0(&acc, lo, ylo, num_feat, A, b);
+            if (sh) k2_acc_smooth(&acc, 0, hi, yhi, num_feat);
+            else k2_acc_group_c0(&acc, hi, yhi, num_feat, A, b);
+            done = 1;
+          }
+        }
+        if (!done) {
+          if (acc.cnt[0] <= acc.flush_groups - 2) {
+            k2_acc_group_pair_c0(&acc, lo, hi, ylo, yhi, num_feat, A, b);
+          } else {
+            k2_acc_group_c0(&acc, lo, ylo, num_feat, A, b);
+            k2_acc_group_c0(&acc, hi, yhi, num_feat, A, b);
+          }
         }
         num_pixels_in_class[0] += 8;
         j += 8;
@@ -953,7 +998,10 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int32x4_t y2 = vmull_s16(yv, yv);
         sse_v = vpadalq_s32(sse_v, y2);
 
-        k2_acc_group_c0(&acc, tv, yv, num_feat, A, b);
+        if (acc.centroid && k2_smooth4(tv, num_feat))
+          k2_acc_smooth(&acc, 0, tv, yv, num_feat);
+        else
+          k2_acc_group_c0(&acc, tv, yv, num_feat, A, b);
         num_pixels_in_class[0] += 4;
         j += 4;
       }
@@ -1009,15 +1057,32 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
           lo[pos] = vget_low_s16(tv8[pos]);
           hi[pos] = vget_high_s16(tv8[pos]);
         }
-        if (c0 == c1 && acc.cnt[c0] <= acc.flush_groups - 2) {
-          k2_acc_group_pair(&acc, c0, lo, hi, vget_low_s16(yv8),
-                            vget_high_s16(yv8), num_feat, A + c0 * stride_A,
-                            b + c0 * stride_b);
-        } else {
-          k2_acc_group(&acc, c0, lo, vget_low_s16(yv8), num_feat,
-                       A + c0 * stride_A, b + c0 * stride_b);
-          k2_acc_group(&acc, c1, hi, vget_high_s16(yv8), num_feat,
-                       A + c1 * stride_A, b + c1 * stride_b);
+        const int16x4_t ylo = vget_low_s16(yv8);
+        const int16x4_t yhi = vget_high_s16(yv8);
+        int done = 0;
+        if (acc.centroid) {
+          const int sl = k2_smooth4(lo, num_feat);
+          const int sh = k2_smooth4(hi, num_feat);
+          if (sl || sh) {
+            if (sl) k2_acc_smooth(&acc, c0, lo, ylo, num_feat);
+            else k2_acc_group(&acc, c0, lo, ylo, num_feat, A + c0 * stride_A,
+                              b + c0 * stride_b);
+            if (sh) k2_acc_smooth(&acc, c1, hi, yhi, num_feat);
+            else k2_acc_group(&acc, c1, hi, yhi, num_feat, A + c1 * stride_A,
+                              b + c1 * stride_b);
+            done = 1;
+          }
+        }
+        if (!done) {
+          if (c0 == c1 && acc.cnt[c0] <= acc.flush_groups - 2) {
+            k2_acc_group_pair(&acc, c0, lo, hi, ylo, yhi, num_feat,
+                              A + c0 * stride_A, b + c0 * stride_b);
+          } else {
+            k2_acc_group(&acc, c0, lo, ylo, num_feat, A + c0 * stride_A,
+                         b + c0 * stride_b);
+            k2_acc_group(&acc, c1, hi, yhi, num_feat, A + c1 * stride_A,
+                         b + c1 * stride_b);
+          }
         }
         num_pixels_in_class[c0] += 4;
         num_pixels_in_class[c1] += 4;
@@ -1033,8 +1098,11 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int32x4_t y2 = vmull_s16(yv, yv);
         sse_v = vpadalq_s32(sse_v, y2);
 
-        k2_acc_group(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
-                     b + c_id * stride_b);
+        if (acc.centroid && k2_smooth4(tv, num_feat))
+          k2_acc_smooth(&acc, c_id, tv, yv, num_feat);
+        else
+          k2_acc_group(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
+                       b + c_id * stride_b);
         num_pixels_in_class[c_id] += 4;
         j += 4;
       }
@@ -1055,9 +1123,10 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   real_sse += fringe_sse;
 
   for (int c_id = 0; c_id < num_classes; ++c_id) {
-    if ((acc.seen & (1u << c_id)) && acc.cnt[c_id] != 0)
+    if ((acc.seen & (1u << c_id)) && acc.cnt[c_id] != 0) {
       k2_flush_class_auto(&acc, c_id, num_feat, A + c_id * stride_A,
                           b + c_id * stride_b);
+    }
   }
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     if (!(acc.written & (1u << c_id))) {
@@ -1066,6 +1135,25 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
     }
   }
 
+  if (acc.centroid) {
+    for (int c_id = 0; c_id < num_classes; ++c_id) {
+      const int64_t cnt = acc.cs_cnt[c_id];
+      if (cnt == 0) continue;
+      double *const Ac = A + c_id * stride_A;
+      double *const bc = b + c_id * stride_b;
+      const double inv = 1.0 / (double)cnt;
+      double mean[K2_MAX_FEAT];
+      for (int k = 0; k < num_feat; ++k)
+        mean[k] = (double)acc.cs_sum[c_id][k] * inv;
+      const double my = (double)acc.cs_ysum[c_id] * inv;
+      const double cw = (double)cnt;
+      for (int k = 0; k < num_feat; ++k) bc[k] += cw * mean[k] * my;
+      for (int k = 0; k < num_feat; ++k) {
+        for (int l = 0; l <= k; ++l)
+          Ac[k * num_feat + l] += cw * mean[k] * mean[l];
+      }
+    }
+  }
   if (guide_reuse) {
     int gi = 0;
     for (int k = 6; k < 18; ++k) {

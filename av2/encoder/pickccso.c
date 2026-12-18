@@ -1928,16 +1928,32 @@ static void ccso_stats_distortion(CcsoCtx *ctx, uint64_t *dist) {
       }
     }
   }
-  for (int fb = 0; fb < sb_count; ++fb) dist[fb] = unf[fb];
-  for (int d = 0; d < num_desc; ++d) {
-    const int *err = descs[d].err;
-    const int *cnt = descs[d].cnt;
-    const int off = descs[d].off;
-    const int64_t c1 = (int64_t)-2 * off;
-    const int64_t c2 = (int64_t)off * off;
-    for (int fb = 0; fb < sb_count; ++fb) {
-      dist[fb] += c1 * err[fb] + c2 * cnt[fb];
+  // Keep a strip of eight filter units in registers while all nonzero LUT
+  // entries are applied, then store the finished distortions once.
+  int fb = 0;
+  for (; fb + 8 <= sb_count; fb += 8) {
+    uint64_t d[8];
+    for (int i = 0; i < 8; ++i) d[i] = unf[fb + i];
+    for (int k = 0; k < num_desc; ++k) {
+      const int *err = descs[k].err + fb;
+      const int *cnt = descs[k].cnt + fb;
+      const int off = descs[k].off;
+      const int64_t c1 = (int64_t)-2 * off;
+      const int64_t c2 = (int64_t)off * off;
+      for (int i = 0; i < 8; ++i) {
+        d[i] += c1 * err[i] + c2 * cnt[i];
+      }
     }
+    for (int i = 0; i < 8; ++i) dist[fb + i] = d[i];
+  }
+  for (; fb < sb_count; ++fb) {
+    uint64_t val = unf[fb];
+    for (int k = 0; k < num_desc; ++k) {
+      const int64_t c1 = (int64_t)-2 * descs[k].off;
+      const int64_t c2 = (int64_t)descs[k].off * descs[k].off;
+      val += c1 * descs[k].err[fb] + c2 * descs[k].cnt[fb];
+    }
+    dist[fb] = val;
   }
 }
 

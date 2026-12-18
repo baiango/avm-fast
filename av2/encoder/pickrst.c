@@ -211,10 +211,11 @@ typedef struct {
   // share that buffer.
   uint16_t **lfmt_dgd;
   uint16_t **lfmt_dgd_alloc;
-  // Per-worker initialized row interval of the private plane, in image rows.
-  // Empty when lo >= hi. Rows outside the interval have not been populated.
-  int *lfmt_dgd_init_lo;
-  int *lfmt_dgd_init_hi;
+  // Per-worker disjoint initialized row intervals of the private plane, in
+  // image rows. Intervals are non-overlapping, sorted and stored as [lo, hi)
+  // pairs; rows outside them have not been populated.
+  int *lfmt_dgd_iv;
+  int *lfmt_dgd_niv;
   size_t lfmt_dgd_alloc_size;
   int lfmt_dgd_plane;
   // Filter input override used by per-worker scratch contexts (NULL => the
@@ -3281,9 +3282,12 @@ static void lfmt_copy_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
 // Populates only the rows of worker `idx`'s private plane needed to filter
 // the restoration units assigned to it: the unit row band plus the vertical
 // stripe halo on both sides. Called by the owning worker before its first
-// filter pass of this plane; extending the interval on reassignment copies
-// just the newly exposed rows. The restoration filters restore every halo row
-// they overwrite in place, so populated rows stay valid across passes.
+// filter pass of this plane; extending or changing the band copies just the
+// missing row spans, keeping disjoint resident intervals so out-of-order
+// reassignment never copies the gap between bands. The restoration filters
+// restore every halo row they overwrite in place, so populated rows stay valid
+// across passes.
+#define LFMT_DGD_MAX_INTERVALS 64
 static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
                                  int y_hi) {
   const int margin = RESTORATION_BORDER_HORZ;
@@ -3291,26 +3295,51 @@ static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
   if (y_lo < -margin) y_lo = -margin;
   if (y_hi > rsc->plane_height + margin) y_hi = rsc->plane_height + margin;
   if (y_lo >= y_hi) return;
-  int old_lo = rsc->lfmt_dgd_init_lo[idx];
-  int old_hi = rsc->lfmt_dgd_init_hi[idx];
-  if (old_lo >= old_hi) {
-    lfmt_copy_dgd_rows(rsc, idx, y_lo, y_hi);
-    rsc->lfmt_dgd_init_lo[idx] = y_lo;
-    rsc->lfmt_dgd_init_hi[idx] = y_hi;
-    return;
+  int (*iv)[2] = &rsc->lfmt_dgd_iv[(size_t)idx * LFMT_DGD_MAX_INTERVALS];
+  int n = rsc->lfmt_dgd_niv[idx];
+  assert(n >= 0 && n <= LFMT_DGD_MAX_INTERVALS);
+  int cur = y_lo;
+  int k = 0;
+  while (cur < y_hi) {
+    while (k < n && iv[k][1] <= cur) ++k;
+    if (k < n && iv[k][0] <= cur) {
+      cur = iv[k][1];
+      continue;
+    }
+    int seg_end = y_hi;
+    if (k < n && iv[k][0] < seg_end) seg_end = iv[k][0];
+    lfmt_copy_dgd_rows(rsc, idx, cur, seg_end);
+    cur = seg_end;
   }
-  if (y_lo < old_lo) {
-    lfmt_copy_dgd_rows(rsc, idx, y_lo, old_lo);
-    old_lo = y_lo;
+  // Merge [y_lo, y_hi) into the sorted non-overlapping interval list.
+  int tmp[LFMT_DGD_MAX_INTERVALS + 1][2];
+  int out_n = 0;
+  int i = 0;
+  while (i < n && iv[i][1] < y_lo) {
+    tmp[out_n][0] = iv[i][0];
+    tmp[out_n][1] = iv[i][1];
+    ++out_n;
+    ++i;
   }
-  if (y_hi > old_hi) {
-    // Extend upward from the old high-water mark; if the new band sits above
-    // the old interval this also fills the gap, keeping the hull initialized.
-    lfmt_copy_dgd_rows(rsc, idx, old_hi, y_hi);
-    old_hi = y_hi;
+  int new_lo = y_lo;
+  int new_hi = y_hi;
+  while (i < n && iv[i][0] <= new_hi) {
+    if (iv[i][0] < new_lo) new_lo = iv[i][0];
+    if (iv[i][1] > new_hi) new_hi = iv[i][1];
+    ++i;
   }
-  rsc->lfmt_dgd_init_lo[idx] = old_lo;
-  rsc->lfmt_dgd_init_hi[idx] = old_hi;
+  tmp[out_n][0] = new_lo;
+  tmp[out_n][1] = new_hi;
+  ++out_n;
+  while (i < n) {
+    tmp[out_n][0] = iv[i][0];
+    tmp[out_n][1] = iv[i][1];
+    ++out_n;
+    ++i;
+  }
+  assert(out_n <= LFMT_DGD_MAX_INTERVALS);
+  memcpy(iv, tmp, (size_t)out_n * sizeof(*iv));
+  rsc->lfmt_dgd_niv[idx] = out_n;
 }
 
 // Allocates per-worker copies of the current plane of the reconstructed frame.
@@ -3340,8 +3369,7 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
   }
   for (int i = 0; i < nthreads; ++i) {
     rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
-    rsc->lfmt_dgd_init_lo[i] = 0;
-    rsc->lfmt_dgd_init_hi[i] = 0;
+    rsc->lfmt_dgd_niv[i] = 0;
   }
   rsc->lfmt_dgd_plane = rsc->plane;
 }
@@ -4832,8 +4860,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_cost_results_cap = 0;
   rsc->lfmt_dgd = NULL;
   rsc->lfmt_dgd_alloc = NULL;
-  rsc->lfmt_dgd_init_lo = NULL;
-  rsc->lfmt_dgd_init_hi = NULL;
+  rsc->lfmt_dgd_iv = NULL;
+  rsc->lfmt_dgd_niv = NULL;
   rsc->lfmt_dgd_alloc_size = 0;
   rsc->lfmt_dgd_plane = -1;
   rsc->filter_src = NULL;
@@ -4855,10 +4883,12 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_alloc,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_alloc)));
-    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_init_lo,
-                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_init_lo)));
-    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_init_hi,
-                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_init_hi)));
+    CHECK_MEM_ERROR(
+        cm, rsc->lfmt_dgd_iv,
+        avm_calloc((size_t)lfmt_nthreads * LFMT_DGD_MAX_INTERVALS * 2,
+                   sizeof(*rsc->lfmt_dgd_iv)));
+    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_niv,
+                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_niv)));
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
@@ -4878,8 +4908,8 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_rlbs);
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
-    avm_free(rsc->lfmt_dgd_init_lo);
-    avm_free(rsc->lfmt_dgd_init_hi);
+    avm_free(rsc->lfmt_dgd_iv);
+    avm_free(rsc->lfmt_dgd_niv);
     avm_free(rsc->lfmt_scratch);
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }

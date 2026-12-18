@@ -760,36 +760,64 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   uint32_t *strip_hash0 =
       (uint32_t *)avm_malloc(strip_elems * 2 * sizeof(uint32_t));
   uint32_t *strip_hash1 = strip_hash0 + strip_elems;
+  const int group_bits = 4;
+  const int num_groups = 1 << group_bits;
+  uint64_t *staged = (uint64_t *)avm_malloc(strip_elems * sizeof(uint64_t));
 
   for (int x0 = 0; x0 < x_end; x0 += strip_cols) {
     const int sw = x_end - x0 < strip_cols ? x_end - x0 : strip_cols;
+    uint32_t group_count[1 << 4] = { 0 };
     for (int y_pos = 0; y_pos < y_end; y_pos++) {
       const int row = y_pos * pic_width + x0;
       for (int dx = 0; dx < sw; dx++) {
         const int src_pos = row + dx;
         const size_t dst = (size_t)dx * y_end + y_pos;
-        strip_hash0[dst] = src_hash[0][src_pos] |
-                           (src_is_added[src_pos] ? 0u : reject_mask);
+        const uint32_t h0 = src_hash[0][src_pos] |
+                            (src_is_added[src_pos] ? 0u : reject_mask);
+        strip_hash0[dst] = h0;
         strip_hash1[dst] = src_hash[1][src_pos];
-      }
-    }
-    for (int dx = 0; dx < sw; dx++) {
-      const int x_pos = x0 + dx;
-      const uint32_t *hash0 = strip_hash0 + (size_t)dx * y_end;
-      const uint32_t *hash1 = strip_hash1 + (size_t)dx * y_end;
-      for (int y_pos = 0; y_pos < y_end; y_pos++) {
-        const uint32_t h0 = hash0[y_pos];
         if (!(h0 & reject_mask)) {
-          const uint32_t hash_value1 = (h0 & crc_mask) + add_base;
-          block_hash *const curr =
-              &records[impl->bucket_offset[hash_value1]++];
-          curr->x = (int16_t)x_pos;
-          curr->y = (int16_t)y_pos;
-          curr->hash_value2 = hash1[y_pos];
+          group_count[(h0 & crc_mask) >> (kSrcBits - group_bits)]++;
         }
       }
     }
+    uint32_t group_start[1 << 4];
+    uint32_t group_cursor[1 << 4];
+    uint32_t group_total = 0;
+    for (int g = 0; g < num_groups; g++) {
+      group_start[g] = group_total;
+      group_cursor[g] = group_total;
+      group_total += group_count[g];
+    }
+    for (int dx = 0; dx < sw; dx++) {
+      const uint32_t *hash0 = strip_hash0 + (size_t)dx * y_end;
+      for (int y_pos = 0; y_pos < y_end; y_pos++) {
+        const uint32_t h0 = hash0[y_pos];
+        if (!(h0 & reject_mask)) {
+          const uint32_t key = h0 & crc_mask;
+          const int g = (int)(key >> (kSrcBits - group_bits));
+          const uint64_t entry = (uint64_t)key | ((uint64_t)dx << 16) |
+                                 ((uint64_t)y_pos << 21);
+          staged[group_cursor[g]++] = entry;
+        }
+      }
+    }
+    for (int g = 0; g < num_groups; g++) {
+      for (uint32_t si = group_start[g]; si < group_cursor[g]; si++) {
+        const uint64_t entry = staged[si];
+        const uint32_t key = (uint32_t)(entry & 0xffffu);
+        const int dx = (int)((entry >> 16) & 31u);
+        const int y_pos = (int)(entry >> 21);
+        const uint32_t hash_value1 = key + add_base;
+        block_hash *const curr =
+            &records[impl->bucket_offset[hash_value1]++];
+        curr->x = (int16_t)(x0 + dx);
+        curr->y = (int16_t)y_pos;
+        curr->hash_value2 = strip_hash1[(size_t)dx * y_end + y_pos];
+      }
+    }
   }
+  avm_free(staged);
   avm_free(strip_hash0);
 }
 

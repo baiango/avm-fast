@@ -2983,7 +2983,12 @@ static void predict_intra_block_facade_internal(const AV2_COMMON *cm,
         cfl->dc_pred_is_cached[pred_plane] = 1;
       }
     } else {
+#if HAVE_NEON
+      if (!(cfl->use_dc_pred_cache && mbmi->cfl_idx != CFL_MULTI_PARAM))
+        av2_cfl_load_dc_pred(xd, dst, dst_stride, tx_size, pred_plane);
+#else
       av2_cfl_load_dc_pred(xd, dst, dst_stride, tx_size, pred_plane);
+#endif
     }
     const int sub_x = cfl->subsampling_x;
     const int sub_y = cfl->subsampling_y;

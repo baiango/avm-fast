@@ -444,7 +444,107 @@ static INLINE void av2_cfl_predict_hbd_neon(const int16_t *pred_buf_q3,
   }
 }
 
+static INLINE int16x8x2_t predict_w16_dc(const int16_t *pred_buf_q3,
+                                         int16x8_t alpha_sign,
+                                         int abs_alpha_q12,
+                                         int16x8x2_t dc) {
+  const int16x8x2_t ac_q3 = vld2q_s16(pred_buf_q3);
+  const int16x8_t ac_sign_0 = veorq_s16(alpha_sign, ac_q3.val[0]);
+  const int16x8_t ac_sign_1 = veorq_s16(alpha_sign, ac_q3.val[1]);
+  const int16x8_t scaled_luma_0 =
+      vqrdmulhq_n_s16(vabsq_s16(ac_q3.val[0]), abs_alpha_q12);
+  const int16x8_t scaled_luma_1 =
+      vqrdmulhq_n_s16(vabsq_s16(ac_q3.val[1]), abs_alpha_q12);
+  int16x8x2_t result;
+  result.val[0] = vaddq_s16(vsignq_s16(scaled_luma_0, ac_sign_0), dc.val[0]);
+  result.val[1] = vaddq_s16(vsignq_s16(scaled_luma_1, ac_sign_1), dc.val[1]);
+  return result;
+}
+
+static INLINE int16x8x4_t predict_w32_dc(const int16_t *pred_buf_q3,
+                                         int16x8_t alpha_sign,
+                                         int abs_alpha_q12,
+                                         int16x8x4_t dc) {
+  const int16x8x4_t ac_q3 = vld4q_s16(pred_buf_q3);
+  const int16x8_t ac_sign_0 = veorq_s16(alpha_sign, ac_q3.val[0]);
+  const int16x8_t ac_sign_1 = veorq_s16(alpha_sign, ac_q3.val[1]);
+  const int16x8_t ac_sign_2 = veorq_s16(alpha_sign, ac_q3.val[2]);
+  const int16x8_t ac_sign_3 = veorq_s16(alpha_sign, ac_q3.val[3]);
+  const int16x8_t scaled_luma_0 =
+      vqrdmulhq_n_s16(vabsq_s16(ac_q3.val[0]), abs_alpha_q12);
+  const int16x8_t scaled_luma_1 =
+      vqrdmulhq_n_s16(vabsq_s16(ac_q3.val[1]), abs_alpha_q12);
+  const int16x8_t scaled_luma_2 =
+      vqrdmulhq_n_s16(vabsq_s16(ac_q3.val[2]), abs_alpha_q12);
+  const int16x8_t scaled_luma_3 =
+      vqrdmulhq_n_s16(vabsq_s16(ac_q3.val[3]), abs_alpha_q12);
+  int16x8x4_t result;
+  result.val[0] = vaddq_s16(vsignq_s16(scaled_luma_0, ac_sign_0), dc.val[0]);
+  result.val[1] = vaddq_s16(vsignq_s16(scaled_luma_1, ac_sign_1), dc.val[1]);
+  result.val[2] = vaddq_s16(vsignq_s16(scaled_luma_2, ac_sign_2), dc.val[2]);
+  result.val[3] = vaddq_s16(vsignq_s16(scaled_luma_3, ac_sign_3), dc.val[3]);
+  return result;
+}
+
 CFL_PREDICT_FN(neon, hbd)
+
+void av2_cfl_predict_hbd_dc_neon(const int16_t *pred_buf_q3,
+                                 const uint16_t *dc_base, uint16_t *dst,
+                                 int dst_stride, int alpha_q3, int bd,
+                                 int width, int height) {
+  const int max = (1 << bd) - 1;
+  const int16_t abs_alpha_q12 = abs(alpha_q3) << (9 - CFL_ADD_BITS_ALPHA);
+  const int16_t *const end = pred_buf_q3 + height * CFL_BUF_LINE;
+  if (width == 4) {
+    const int16x4_t alpha_sign = vdup_n_s16(alpha_q3);
+    const int16x4_t dc = vreinterpret_s16_u16(vld1_u16(dc_base));
+    const int16x4_t max_16x4 = vdup_n_s16(max);
+    do {
+      const int16x4_t scaled_luma =
+          predict_w4(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
+      vst1_u16(dst, clamp_s16(scaled_luma, max_16x4));
+      dst += dst_stride;
+    } while ((pred_buf_q3 += CFL_BUF_LINE) < end);
+  } else if (width == 8) {
+    const int16x8_t alpha_sign = vdupq_n_s16(alpha_q3);
+    const int16x8_t dc = vreinterpretq_s16_u16(vld1q_u16(dc_base));
+    const int16x8_t max_16x8 = vdupq_n_s16(max);
+    do {
+      const int16x8_t pred =
+          predict_w8(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
+      vst1q_u16(dst, clampq_s16(pred, max_16x8));
+      dst += dst_stride;
+    } while ((pred_buf_q3 += CFL_BUF_LINE) < end);
+  } else if (width == 16) {
+    const int16x8_t alpha_sign = vdupq_n_s16(alpha_q3);
+    const uint16x8x2_t dc_u = vld2q_u16(dc_base);
+    int16x8x2_t dc;
+    dc.val[0] = vreinterpretq_s16_u16(dc_u.val[0]);
+    dc.val[1] = vreinterpretq_s16_u16(dc_u.val[1]);
+    const int16x8_t max_16x8 = vdupq_n_s16(max);
+    do {
+      const int16x8x2_t pred =
+          predict_w16_dc(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
+      vst2q_u16(dst, clamp2q_s16(pred, max_16x8));
+      dst += dst_stride;
+    } while ((pred_buf_q3 += CFL_BUF_LINE) < end);
+  } else {
+    const int16x8_t alpha_sign = vdupq_n_s16(alpha_q3);
+    const uint16x8x4_t dc_u = vld4q_u16(dc_base);
+    int16x8x4_t dc;
+    dc.val[0] = vreinterpretq_s16_u16(dc_u.val[0]);
+    dc.val[1] = vreinterpretq_s16_u16(dc_u.val[1]);
+    dc.val[2] = vreinterpretq_s16_u16(dc_u.val[2]);
+    dc.val[3] = vreinterpretq_s16_u16(dc_u.val[3]);
+    const int16x8_t max_16x8 = vdupq_n_s16(max);
+    do {
+      const int16x8x4_t pred =
+          predict_w32_dc(pred_buf_q3, alpha_sign, abs_alpha_q12, dc);
+      vst4q_u16(dst, clamp4q_s16(pred, max_16x8));
+      dst += dst_stride;
+    } while ((pred_buf_q3 += CFL_BUF_LINE) < end);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // MHCCP luma->chroma prediction: a 3-parameter model evaluated per pixel.

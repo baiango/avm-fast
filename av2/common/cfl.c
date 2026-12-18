@@ -215,6 +215,27 @@ void av2_cfl_predict_hbd_c(const int16_t *ac_buf_q3, uint16_t *dst,
 
 CFL_PREDICT_FN(c, hbd)
 
+#if HAVE_NEON
+void av2_cfl_predict_hbd_dc_neon(const int16_t *pred_buf_q3,
+                                 const uint16_t *dc_base, uint16_t *dst,
+                                 int dst_stride, int alpha_q3, int bd,
+                                 int width, int height);
+#endif
+
+static void av2_cfl_predict_hbd_dc_c(const int16_t *ac_buf_q3,
+                                     const uint16_t *dc_base, uint16_t *dst,
+                                     int dst_stride, int alpha_q3,
+                                     int bit_depth, int width, int height) {
+  for (int j = 0; j < height; j++) {
+    for (int i = 0; i < width; i++) {
+      dst[i] = clip_pixel_highbd(
+          get_scaled_luma_q0(alpha_q3, ac_buf_q3[i]) + dc_base[i], bit_depth);
+    }
+    dst += dst_stride;
+    ac_buf_q3 += CFL_BUF_LINE;
+  }
+}
+
 // Subtract the average from neighoring pixels
 static void subtract_average_neighbor(const uint16_t *src, int16_t *dst,
                                       int width, int height, int avg) {
@@ -1011,6 +1032,25 @@ void av2_cfl_predict_block(bool seq_enable_cfl_intra, bool seq_enable_mhccp,
     alpha_q3 =
         cfl_idx_to_alpha(mbmi->cfl_alpha_idx, mbmi->cfl_alpha_signs, plane - 1);
     alpha_q3 *= (1 << CFL_ADD_BITS_ALPHA);
+  }
+
+  // Encoder alpha-search cache hits keep the DC predictor in
+  // cfl->dc_pred_cache instead of replicating it into dst. Apply the scaled AC
+  // directly on top of that row and write the final pixels once.
+  if (cfl->use_dc_pred_cache) {
+    const int width = tx_size_wide[tx_size];
+    const int height = tx_size_high[tx_size];
+    const uint16_t *const dc_base = cfl->dc_pred_cache[plane - 1];
+#if HAVE_NEON
+    if (AVMMAX(width, height) <= 32) {
+      av2_cfl_predict_hbd_dc_neon(cfl->ac_buf_q3, dc_base, dst, dst_stride,
+                                  alpha_q3, xd->bd, width, height);
+      return;
+    }
+#endif
+    av2_cfl_predict_hbd_dc_c(cfl->ac_buf_q3, dc_base, dst, dst_stride,
+                             alpha_q3, xd->bd, width, height);
+    return;
   }
 
   // With a zero slope the predictor already holds the clipped DC prediction.

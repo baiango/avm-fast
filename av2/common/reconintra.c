@@ -1403,14 +1403,14 @@ void av2_highbd_ibp_dr_prediction_z3_c(
   }
 }
 
-static void build_intra_predictors_high_impl(
+void av2_build_intra_predictors_high(
     const MACROBLOCKD *xd, const uint16_t *ref, int ref_stride, uint16_t *dst,
     int dst_stride, PREDICTION_MODE mode, int p_angle, int angle_delta,
     TX_SIZE tx_size, int disable_edge_filter, int n_top_px, int n_topright_px,
     int n_left_px, int n_bottomleft_px, int plane, int is_sb_boundary,
     const int seq_ibp_flag,
     const IbpWeightsType ibp_weights[][IBP_WEIGHT_SIZE][DIR_MODES_0_90],
-    uint8_t mrl_index, int is_model) {
+    uint8_t mrl_index) {
   MB_MODE_INFO *const mbmi = xd->mi[0];
   int i;
   DECLARE_ALIGNED(16, uint16_t, left_data_1st[NUM_INTRA_NEIGHBOUR_PIXELS]);
@@ -1640,59 +1640,6 @@ static void build_intra_predictors_high_impl(
     }
   }
 
-  if (is_model && is_dr_mode && !use_intra_dip && !apply_ibp) {
-    // Rough ranking for MRL lines: when the required directional boundary
-    // contains at most two normalized levels, a constant rounded-mean
-    // predictor is an adequate proxy; surviving modes are re-evaluated with
-    // the exact predictor later.
-    const int nrm_shift = xd->bd > 8 ? xd->bd - 8 : 0;
-    int lvl0 = -1;
-    int lvl1 = -1;
-    int sum_v = 0;
-    int cnt_v = 0;
-    int bail = 0;
-    const int neg = need_above_left ? (mrl_index + 1) : 0;
-    if (need_above) {
-      for (int j = -neg; j < num_top_pixels_needed; ++j) {
-        const int v = above_row_1st[j];
-        const int nv = v >> nrm_shift;
-        if (lvl0 < 0) {
-          lvl0 = nv;
-        } else if (nv != lvl0 && lvl1 < 0) {
-          lvl1 = nv;
-        } else if (nv != lvl0 && nv != lvl1) {
-          bail = 1;
-          break;
-        }
-        sum_v += v;
-        ++cnt_v;
-      }
-    }
-    if (!bail && need_left) {
-      for (int j = -neg; j < num_left_pixels_needed; ++j) {
-        const int v = left_col_1st[j];
-        const int nv = v >> nrm_shift;
-        if (lvl0 < 0) {
-          lvl0 = nv;
-        } else if (nv != lvl0 && lvl1 < 0) {
-          lvl1 = nv;
-        } else if (nv != lvl0 && nv != lvl1) {
-          bail = 1;
-          break;
-        }
-        sum_v += v;
-        ++cnt_v;
-      }
-    }
-    if (!bail && cnt_v > 0) {
-      const int mean_v = (sum_v + (cnt_v >> 1)) / cnt_v;
-      for (int r = 0; r < txhpx; ++r) {
-        avm_memset16(dst + r * dst_stride, mean_v, txwpx);
-      }
-      return;
-    }
-  }
-
   if (use_intra_dip) {
     av2_highbd_intra_dip_predictor(mbmi->intra_dip_mode, dst, dst_stride,
                                    above_row_1st, left_col_1st, tx_size, xd->bd
@@ -1821,36 +1768,20 @@ static void build_intra_predictors_high_impl(
   }
 }
 
-void av2_build_intra_predictors_high(
-    const MACROBLOCKD *xd, const uint16_t *ref, int ref_stride, uint16_t *dst,
-    int dst_stride, PREDICTION_MODE mode, int p_angle, int angle_delta,
-    TX_SIZE tx_size, int disable_edge_filter, int n_top_px, int n_topright_px,
-    int n_left_px, int n_bottomleft_px, int plane, int is_sb_boundary,
-    const int seq_ibp_flag,
-    const IbpWeightsType ibp_weights[][IBP_WEIGHT_SIZE][DIR_MODES_0_90],
-    uint8_t mrl_index) {
-  build_intra_predictors_high_impl(
-      xd, ref, ref_stride, dst, dst_stride, mode, p_angle, angle_delta,
-      tx_size, disable_edge_filter, n_top_px, n_topright_px, n_left_px,
-      n_bottomleft_px, plane, is_sb_boundary, seq_ibp_flag, ibp_weights,
-      mrl_index, 0);
-}
-
 // This function avoided the below operations in the original
 // function av2_build_intra_predictors_high().
 // - Avoided redundant calls to has_top_right() and has_bottom_left()
 //   when top-right and bottom-left pixels are not required.
 // - Removed the second reference line sample preparation for left and
 //   above neighbors and relevant buffers
-static void build_intra_predictors_high_default_impl(
+void av2_build_intra_predictors_high_default(
     const MACROBLOCKD *xd, const uint16_t *ref, int ref_stride, uint16_t *dst,
     int dst_stride, PREDICTION_MODE mode, int p_angle, int angle_delta,
     TX_SIZE tx_size, int disable_edge_filter, int n_top_px, int n_topright_px,
     int n_left_px, int n_bottomleft_px, int plane, int apply_ibp,
     const IbpWeightsType ibp_weights[][IBP_WEIGHT_SIZE][DIR_MODES_0_90],
-    uint8_t mrl_index, int is_model) {
+    uint8_t mrl_index) {
   (void)mrl_index;
-  (void)is_model;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   int i;
   DECLARE_ALIGNED(16, uint16_t, left_data_1st[NUM_INTRA_NEIGHBOUR_PIXELS]);
@@ -2125,27 +2056,15 @@ static void build_intra_predictors_high_default_impl(
   }
 }
 
-void av2_build_intra_predictors_high_default(
-    const MACROBLOCKD *xd, const uint16_t *ref, int ref_stride, uint16_t *dst,
-    int dst_stride, PREDICTION_MODE mode, int p_angle, int angle_delta,
-    TX_SIZE tx_size, int disable_edge_filter, int n_top_px, int n_topright_px,
-    int n_left_px, int n_bottomleft_px, int plane, int apply_ibp,
-    const IbpWeightsType ibp_weights[][IBP_WEIGHT_SIZE][DIR_MODES_0_90],
-    uint8_t mrl_index) {
-  build_intra_predictors_high_default_impl(
-      xd, ref, ref_stride, dst, dst_stride, mode, p_angle, angle_delta,
-      tx_size, disable_edge_filter, n_top_px, n_topright_px, n_left_px,
-      n_bottomleft_px, plane, apply_ibp, ibp_weights, mrl_index, 0);
-}
-
 #define ARITHMETIC_LEFT_SHIFT(x, shift) \
   (((x) >= 0) ? ((x) << (shift)) : (-((-(x)) << (shift))))
 
-static void predict_intra_block_internal(
-    const AV2_COMMON *cm, const MACROBLOCKD *xd, int wpx, int hpx,
-    TX_SIZE tx_size, PREDICTION_MODE mode, int angle_delta, int use_palette,
-    const uint16_t *ref, int ref_stride, uint16_t *dst, int dst_stride,
-    int col_off, int row_off, int plane, int is_model) {
+void av2_predict_intra_block(const AV2_COMMON *cm, const MACROBLOCKD *xd,
+                             int wpx, int hpx, TX_SIZE tx_size,
+                             PREDICTION_MODE mode, int angle_delta,
+                             int use_palette, const uint16_t *ref,
+                             int ref_stride, uint16_t *dst, int dst_stride,
+                             int col_off, int row_off, int plane) {
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   const int txwpx = tx_size_wide[tx_size];
   const int txhpx = tx_size_high[tx_size];
@@ -2262,35 +2181,24 @@ static void predict_intra_block_internal(
   if (mrl_index) {
     const int n_topright_px = have_top_right ? px_top_right : 0;
     const int n_bottomleft_px = have_bottom_left ? px_bottom_left : 0;
-    build_intra_predictors_high_impl(
+    av2_build_intra_predictors_high(
         xd, ref, ref_stride, dst, dst_stride, mode, p_angle, angle_delta,
         tx_size, disable_edge_filter, have_top ? AVMMIN(txwpx, xr + txwpx) : 0,
         n_topright_px, have_left ? AVMMIN(txhpx, yd + txhpx) : 0,
         n_bottomleft_px, plane, is_sb_boundary, cm->seq_params.enable_ibp,
-        cm->ibp_directional_weights, mrl_index, is_model);
+        cm->ibp_directional_weights, mrl_index);
   } else {
     const int n_topright_px =
         have_top_right > 0 ? px_top_right : have_top_right;
     const int n_bottomleft_px =
         have_bottom_left > 0 ? px_bottom_left : have_bottom_left;
-    build_intra_predictors_high_default_impl(
+    av2_build_intra_predictors_high_default(
         xd, ref, ref_stride, dst, dst_stride, mode, p_angle, angle_delta,
         tx_size, disable_edge_filter, have_top ? AVMMIN(txwpx, xr + txwpx) : 0,
         n_topright_px, have_left ? AVMMIN(txhpx, yd + txhpx) : 0,
         n_bottomleft_px, plane, apply_ibp, cm->ibp_directional_weights,
-        0 /* mrl_index */, is_model);
+        0 /* mrl_index */);
   }
-}
-
-void av2_predict_intra_block(const AV2_COMMON *cm, const MACROBLOCKD *xd,
-                             int wpx, int hpx, TX_SIZE tx_size,
-                             PREDICTION_MODE mode, int angle_delta,
-                             int use_palette, const uint16_t *ref,
-                             int ref_stride, uint16_t *dst, int dst_stride,
-                             int col_off, int row_off, int plane) {
-  predict_intra_block_internal(cm, xd, wpx, hpx, tx_size, mode, angle_delta,
-                               use_palette, ref, ref_stride, dst, dst_stride,
-                               col_off, row_off, plane, 0);
 }
 
 // Fetch neighboring luma samples for multi hypothesis cross component
@@ -2611,10 +2519,9 @@ void av2_mhccp_implicit_fetch_neighbor_chroma_c(
 }
 #undef ARITHMETIC_LEFT_SHIFT
 
-static void predict_intra_block_facade_internal(const AV2_COMMON *cm,
-                                                MACROBLOCKD *xd, int plane,
-                                                int blk_col, int blk_row,
-                                                TX_SIZE tx_size, int is_model) {
+void av2_predict_intra_block_facade(const AV2_COMMON *cm, MACROBLOCKD *xd,
+                                    int plane, int blk_col, int blk_row,
+                                    TX_SIZE tx_size) {
   MB_MODE_INFO *const mbmi = xd->mi[0];
   struct macroblockd_plane *const pd = &xd->plane[plane];
   const int dst_stride = pd->dst.stride;
@@ -2668,10 +2575,9 @@ static void predict_intra_block_facade_internal(const AV2_COMMON *cm,
       cfl->use_dc_pred_cache = 0;
     }
     if (cfl->dc_pred_is_cached[pred_plane] == 0) {
-      predict_intra_block_internal(cm, xd, pd->width, pd->height, tx_size,
-                                   mode, angle_delta, use_palette, dst,
-                                   dst_stride, dst, dst_stride, blk_col, blk_row,
-                                   plane, is_model);
+      av2_predict_intra_block(cm, xd, pd->width, pd->height, tx_size, mode,
+                              angle_delta, use_palette, dst, dst_stride, dst,
+                              dst_stride, blk_col, blk_row, plane);
       if (cfl->use_dc_pred_cache) {
         av2_cfl_store_dc_pred(xd, dst, pred_plane, tx_size_wide[tx_size]);
         cfl->dc_pred_is_cached[pred_plane] = 1;
@@ -2735,24 +2641,9 @@ static void predict_intra_block_facade_internal(const AV2_COMMON *cm,
     return;
   }
 
-  predict_intra_block_internal(cm, xd, pd->width, pd->height, tx_size, mode,
-                               angle_delta, use_palette, dst, dst_stride, dst,
-                               dst_stride, blk_col, blk_row, plane, is_model);
-}
-
-void av2_predict_intra_block_facade(const AV2_COMMON *cm, MACROBLOCKD *xd,
-                                    int plane, int blk_col, int blk_row,
-                                    TX_SIZE tx_size) {
-  predict_intra_block_facade_internal(cm, xd, plane, blk_col, blk_row, tx_size,
-                                      0);
-}
-
-void av2_predict_intra_block_facade_model(const AV2_COMMON *cm,
-                                          MACROBLOCKD *xd, int plane,
-                                          int blk_col, int blk_row,
-                                          TX_SIZE tx_size) {
-  predict_intra_block_facade_internal(cm, xd, plane, blk_col, blk_row, tx_size,
-                                      1);
+  av2_predict_intra_block(cm, xd, pd->width, pd->height, tx_size, mode,
+                          angle_delta, use_palette, dst, dst_stride, dst,
+                          dst_stride, blk_col, blk_row, plane);
 }
 
 void av2_init_intra_predictors(void) {

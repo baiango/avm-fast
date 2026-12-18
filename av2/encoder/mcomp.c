@@ -5151,6 +5151,63 @@ static INLINE MV get_best_diag_step(int step_size, unsigned int left_cost,
   return diag_step;
 }
 
+typedef struct {
+  MV mv;
+  unsigned int cost;
+  int mse;
+  unsigned int sse;
+} FastProbeResult;
+
+static INLINE unsigned int eval_fast_probe_unchecked(
+    MACROBLOCKD *xd, const AV2_COMMON *cm, const MV *this_mv,
+    const SUBPEL_SEARCH_VAR_PARAMS *var_params,
+    const MV_COST_PARAMS *mv_cost_params, int *mse, unsigned int *sse,
+    int is_scaled) {
+  if (is_scaled) {
+    *mse = upsampled_pref_error(xd, cm, this_mv, var_params, sse);
+  } else {
+    *mse = estimated_pref_error(this_mv, var_params, xd->bd, sse);
+  }
+  unsigned int cost = mv_err_cost(*this_mv, mv_cost_params);
+  cost += *mse;
+  return cost;
+}
+
+static INLINE void commit_fast_probes(const FastProbeResult probes[4],
+                                      unsigned int *besterr, MV *best_mv,
+                                      int *distortion, unsigned int *sse1,
+                                      int *has_better_mv) {
+  unsigned int best_cost = *besterr;
+  int best_idx = -1;
+  for (int i = 0; i < 4; ++i) {
+    if (probes[i].cost < best_cost) {
+      best_cost = probes[i].cost;
+      best_idx = i;
+    }
+  }
+  if (best_idx >= 0) {
+    *besterr = best_cost;
+    *best_mv = probes[best_idx].mv;
+    *distortion = probes[best_idx].mse;
+    *sse1 = probes[best_idx].sse;
+    *has_better_mv |= 1;
+  }
+}
+
+static INLINE void commit_fast_probes_sequential(
+    const FastProbeResult probes[4], unsigned int *besterr, MV *best_mv,
+    int *distortion, unsigned int *sse1, int *has_better_mv) {
+  for (int i = 0; i < 4; ++i) {
+    if (probes[i].cost < *besterr) {
+      *besterr = probes[i].cost;
+      *best_mv = probes[i].mv;
+      *distortion = probes[i].mse;
+      *sse1 = probes[i].sse;
+      *has_better_mv |= 1;
+    }
+  }
+}
+
 // Searches the four cardinal direction for a better mv, then follows up with a
 // search in the best quadrant. This uses bilinear filter to speed up the
 // calculation.
@@ -5182,23 +5239,9 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
     const int thismse_l = (int)var_l;
     left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
     left += thismse_l;
-    if (left < *besterr) {
-      *besterr = left;
-      *best_mv = left_mv;
-      *distortion = thismse_l;
-      *sse1 = sse_l;
-      dummy |= 1;
-    }
     const int thismse_r = (int)var_r;
     right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
     right += thismse_r;
-    if (right < *besterr) {
-      *besterr = right;
-      *best_mv = right_mv;
-      *distortion = thismse_r;
-      *sse1 = sse_r;
-      dummy |= 1;
-    }
     if (interior) {
       unsigned int var_t, sse_t, var_u, sse_u;
       estimated_pref_error_halfpel_ud(&this_mv, var_params, xd->bd, &var_t,
@@ -5206,24 +5249,36 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
       const int thismse_t = (int)var_t;
       up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
       up += thismse_t;
-      if (up < *besterr) {
-        *besterr = up;
-        *best_mv = top_mv;
-        *distortion = thismse_t;
-        *sse1 = sse_t;
-        dummy |= 1;
-      }
       const int thismse_u = (int)var_u;
       down = (unsigned int)mv_err_cost(bottom_mv, mv_cost_params);
       down += thismse_u;
-      if (down < *besterr) {
-        *besterr = down;
-        *best_mv = bottom_mv;
-        *distortion = thismse_u;
-        *sse1 = sse_u;
-        dummy |= 1;
+      const FastProbeResult probes[4] = {
+        { left_mv, left, thismse_l, sse_l },
+        { right_mv, right, thismse_r, sse_r },
+        { top_mv, up, thismse_t, sse_t },
+        { bottom_mv, down, thismse_u, sse_u },
+      };
+      if (iters == 1) {
+        commit_fast_probes(probes, besterr, best_mv, distortion, sse1, &dummy);
+      } else {
+        commit_fast_probes_sequential(probes, besterr, best_mv, distortion,
+                                      sse1, &dummy);
       }
     } else {
+      if (left < *besterr) {
+        *besterr = left;
+        *best_mv = left_mv;
+        *distortion = thismse_l;
+        *sse1 = sse_l;
+        dummy |= 1;
+      }
+      if (right < *besterr) {
+        *besterr = right;
+        *best_mv = right_mv;
+        *distortion = thismse_r;
+        *sse1 = sse_r;
+        dummy |= 1;
+      }
       up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
                              mv_cost_params, besterr, sse1, distortion, &dummy,
                              is_scaled);
@@ -5244,12 +5299,55 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                       av2_is_subpelmv_in_range(mv_limits, bottom_mv)));
     if (interior) {
       // Every cardinal and diagonal probe lies inside the enclosing box.
-      left = check_better_fast_unchecked(xd, cm, &left_mv, best_mv, var_params,
-                                         mv_cost_params, besterr, sse1,
-                                         distortion, &dummy, is_scaled);
-      right = check_better_fast_unchecked(xd, cm, &right_mv, best_mv,
-                                          var_params, mv_cost_params, besterr,
-                                          sse1, distortion, &dummy, is_scaled);
+      FastProbeResult probes[4];
+      probes[0].mv = left_mv;
+      probes[0].cost = eval_fast_probe_unchecked(
+          xd, cm, &left_mv, var_params, mv_cost_params, &probes[0].mse,
+          &probes[0].sse, is_scaled);
+      probes[1].mv = right_mv;
+      probes[1].cost = eval_fast_probe_unchecked(
+          xd, cm, &right_mv, var_params, mv_cost_params, &probes[1].mse,
+          &probes[1].sse, is_scaled);
+      if (can_fuse_ud) {
+        const MSBuffers *ms_buffers = &var_params->ms_buffers;
+        const uint16_t *src = ms_buffers->src->buf;
+        const uint16_t *ref_t = get_buf_from_mv(ms_buffers->ref, top_mv);
+        unsigned int sse_t, sse_b;
+        int var_t, var_b;
+        estimated_pref_error_bilinear2d_ud(
+            src, ms_buffers->src->stride, ref_t, ms_buffers->ref->stride, xoff,
+            yoff_t, yoff_b, row_shift, var_params->w, var_params->h, xd->bd,
+            &sse_t, &var_t, &sse_b, &var_b);
+        probes[2].mv = top_mv;
+        probes[2].mse = var_t;
+        probes[2].sse = sse_t;
+        probes[2].cost = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
+        probes[2].cost += var_t;
+        probes[3].mv = bottom_mv;
+        probes[3].mse = var_b;
+        probes[3].sse = sse_b;
+        probes[3].cost = (unsigned int)mv_err_cost(bottom_mv, mv_cost_params);
+        probes[3].cost += var_b;
+      } else {
+        probes[2].mv = top_mv;
+        probes[2].cost = eval_fast_probe_unchecked(
+            xd, cm, &top_mv, var_params, mv_cost_params, &probes[2].mse,
+            &probes[2].sse, is_scaled);
+        probes[3].mv = bottom_mv;
+        probes[3].cost = eval_fast_probe_unchecked(
+            xd, cm, &bottom_mv, var_params, mv_cost_params, &probes[3].mse,
+            &probes[3].sse, is_scaled);
+      }
+      left = probes[0].cost;
+      right = probes[1].cost;
+      up = probes[2].cost;
+      down = probes[3].cost;
+      if (iters == 1) {
+        commit_fast_probes(probes, besterr, best_mv, distortion, sse1, &dummy);
+      } else {
+        commit_fast_probes_sequential(probes, besterr, best_mv, distortion,
+                                      sse1, &dummy);
+      }
     } else {
       left = check_better_fast(xd, cm, &left_mv, best_mv, mv_limits,
                                var_params, mv_cost_params, besterr, sse1,
@@ -5257,49 +5355,42 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
       right = check_better_fast(xd, cm, &right_mv, best_mv, mv_limits,
                                 var_params, mv_cost_params, besterr, sse1,
                                 distortion, &dummy, is_scaled);
-    }
-    if (can_fuse_ud) {
-      const MSBuffers *ms_buffers = &var_params->ms_buffers;
-      const uint16_t *src = ms_buffers->src->buf;
-      const uint16_t *ref_t = get_buf_from_mv(ms_buffers->ref, top_mv);
-      unsigned int sse_t, sse_b;
-      int var_t, var_b;
-      estimated_pref_error_bilinear2d_ud(
-          src, ms_buffers->src->stride, ref_t, ms_buffers->ref->stride, xoff,
-          yoff_t, yoff_b, row_shift, var_params->w, var_params->h, xd->bd,
-          &sse_t, &var_t, &sse_b, &var_b);
-      up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
-      up += var_t;
-      if (up < *besterr) {
-        *besterr = up;
-        *best_mv = top_mv;
-        *distortion = var_t;
-        *sse1 = sse_t;
-        dummy |= 1;
-      }
-      down = (unsigned int)mv_err_cost(bottom_mv, mv_cost_params);
-      down += var_b;
-      if (down < *besterr) {
-        *besterr = down;
-        *best_mv = bottom_mv;
-        *distortion = var_b;
-        *sse1 = sse_b;
-        dummy |= 1;
-      }
-    } else if (interior) {
-      up = check_better_fast_unchecked(xd, cm, &top_mv, best_mv, var_params,
-                                       mv_cost_params, besterr, sse1,
-                                       distortion, &dummy, is_scaled);
-      down = check_better_fast_unchecked(xd, cm, &bottom_mv, best_mv,
-                                         var_params, mv_cost_params, besterr,
-                                         sse1, distortion, &dummy, is_scaled);
-    } else {
-      up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits, var_params,
-                             mv_cost_params, besterr, sse1, distortion, &dummy,
-                             is_scaled);
-      down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
+      if (can_fuse_ud) {
+        const MSBuffers *ms_buffers = &var_params->ms_buffers;
+        const uint16_t *src = ms_buffers->src->buf;
+        const uint16_t *ref_t = get_buf_from_mv(ms_buffers->ref, top_mv);
+        unsigned int sse_t, sse_b;
+        int var_t, var_b;
+        estimated_pref_error_bilinear2d_ud(
+            src, ms_buffers->src->stride, ref_t, ms_buffers->ref->stride, xoff,
+            yoff_t, yoff_b, row_shift, var_params->w, var_params->h, xd->bd,
+            &sse_t, &var_t, &sse_b, &var_b);
+        up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
+        up += var_t;
+        if (up < *besterr) {
+          *besterr = up;
+          *best_mv = top_mv;
+          *distortion = var_t;
+          *sse1 = sse_t;
+          dummy |= 1;
+        }
+        down = (unsigned int)mv_err_cost(bottom_mv, mv_cost_params);
+        down += var_b;
+        if (down < *besterr) {
+          *besterr = down;
+          *best_mv = bottom_mv;
+          *distortion = var_b;
+          *sse1 = sse_b;
+          dummy |= 1;
+        }
+      } else {
+        up = check_better_fast(xd, cm, &top_mv, best_mv, mv_limits,
                                var_params, mv_cost_params, besterr, sse1,
                                distortion, &dummy, is_scaled);
+        down = check_better_fast(xd, cm, &bottom_mv, best_mv, mv_limits,
+                                 var_params, mv_cost_params, besterr, sse1,
+                                 distortion, &dummy, is_scaled);
+      }
     }
   }
 

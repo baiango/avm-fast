@@ -34,6 +34,36 @@ void av2_txb_init_levels_neon_eob(const tran_low_t *const coeff,
                                   const uint16_t eob);
 #endif
 
+typedef struct {
+  const MACROBLOCKD *owner;
+  unsigned int frame_number;
+  uint16_t touched[64];
+  uint8_t touched_count;
+  uint8_t width;
+  uint8_t height;
+} TmpSignTracker;
+
+static _Thread_local TmpSignTracker tmp_sign_tracker = { 0 };
+
+static AVM_FORCE_INLINE void reset_tmp_sign(MACROBLOCKD *xd,
+                                            const AV2_COMMON *cm, int width,
+                                            int height) {
+  TmpSignTracker *const tr = &tmp_sign_tracker;
+  if (tr->owner != xd || tr->width != width || tr->height != height ||
+      tr->frame_number != cm->current_frame.frame_number) {
+    memset(xd->tmp_sign, 0, (size_t)width * height * sizeof(int32_t));
+    tr->owner = xd;
+    tr->width = (uint8_t)width;
+    tr->height = (uint8_t)height;
+    tr->frame_number = cm->current_frame.frame_number;
+    tr->touched_count = 0;
+    return;
+  }
+  const int n = tr->touched_count;
+  for (int i = 0; i < n; ++i) xd->tmp_sign[tr->touched[i]] = 0;
+  tr->touched_count = 0;
+}
+
 static AVM_FORCE_INLINE void av2_txb_init_levels_txb(
     const tran_low_t *const coeff, const int width, const int height,
     uint8_t *const levels, const int16_t *const scan, const uint16_t eob) {
@@ -969,8 +999,7 @@ int av2_write_sig_txtype(const AV2_COMMON *const cm, MACROBLOCK *const x,
 
   const int width = get_txb_wide(tx_size);
   const int height = get_txb_high(tx_size);
-  if (plane == AVM_PLANE_U)
-    memset(xd->tmp_sign, 0, width * height * sizeof(int32_t));
+  if (plane == AVM_PLANE_U) reset_tmp_sign(xd, cm, width, height);
 
   const uint16_t *eob_txb = cb_coef_buff->eobs[plane] + txb_offset;
   const uint16_t eob = eob_txb[block];
@@ -1171,8 +1200,7 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
   const CB_COEFF_BUFFER *cb_coef_buff = x->cb_coef_buff;
   const int width = get_txb_wide(tx_size);
   const int height = get_txb_high(tx_size);
-  if (plane == AVM_PLANE_U)
-    memset(xd->tmp_sign, 0, width * height * sizeof(int32_t));
+  if (plane == AVM_PLANE_U) reset_tmp_sign(xd, cm, width, height);
   const int txb_offset =
       x->mbmi_ext_frame->cb_offset[plane] / (TX_SIZE_W_MIN * TX_SIZE_H_MIN);
   const uint16_t *eob_txb = cb_coef_buff->eobs[plane] + txb_offset;
@@ -1451,7 +1479,12 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
                 ? (entropy_ctx[block] >> DC_SIGN_CTX_SHIFT) & DC_SIGN_CTX_MASK
                 : 0;
         const int tmp_sign_idx = pos;
-        if (plane == AVM_PLANE_U) xd->tmp_sign[tmp_sign_idx] = (sign ? 2 : 1);
+        if (plane == AVM_PLANE_U) {
+          xd->tmp_sign[tmp_sign_idx] = (sign ? 2 : 1);
+          assert(tmp_sign_tracker.touched_count < 64);
+          tmp_sign_tracker.touched[tmp_sign_tracker.touched_count++] =
+              (uint16_t)tmp_sign_idx;
+        }
         if (plane == AVM_PLANE_V) {
           avm_write_literal(w, sign, 1);
         } else {

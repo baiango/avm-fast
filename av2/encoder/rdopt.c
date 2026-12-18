@@ -8635,7 +8635,7 @@ static AVM_INLINE void analyze_single_states(
     const AV2_COMP *cpi, InterModeSearchState *search_state) {
   const int prune_level = cpi->sf.inter_sf.prune_comp_search_by_single_result;
   assert(prune_level >= 1);
-  int i, j, dir, mode;
+  int i, dir, mode;
 
   for (dir = 0; dir < 2; ++dir) {
     int64_t best_rd;
@@ -8680,13 +8680,29 @@ static AVM_INLINE void analyze_single_states(
       SingleInterModeState *state_s = search_state->single_state[dir][mode];
       SingleInterModeState *state_m =
           search_state->single_state_modelled[dir][mode];
+      // Track which reference frames were present in the simple list and
+      // whether the first occurrence was rejected there, plus the frames
+      // already emitted in the merged order.
+      uint32_t simple_seen = 0;
+      uint32_t simple_rejected = 0;
+      uint32_t emitted = 0;
+      for (i = 0; i < state_cnt_s; ++i) {
+        const int ref_frame = state_s[i].ref_frame;
+        assert(ref_frame >= 0 && ref_frame < 32);
+        const uint32_t bit = (uint32_t)1 << ref_frame;
+        if (!(simple_seen & bit)) {
+          simple_seen |= bit;
+          if (!state_s[i].valid) simple_rejected |= bit;
+        }
+      }
       int count = 0;
       const int max_candidates = AVMMAX(state_cnt_s, state_cnt_m);
       for (i = 0; i < state_cnt_s; ++i) {
         if (state_s[i].rd == INT64_MAX) break;
         if (state_s[i].valid) {
-          search_state->single_rd_order[dir][mode][count++] =
-              state_s[i].ref_frame;
+          const int ref_frame = state_s[i].ref_frame;
+          search_state->single_rd_order[dir][mode][count++] = ref_frame;
+          emitted |= (uint32_t)1 << ref_frame;
         }
       }
       if (count >= max_candidates) continue;
@@ -8695,26 +8711,12 @@ static AVM_INLINE void analyze_single_states(
         if (state_m[i].rd == INT64_MAX) break;
         if (!state_m[i].valid) continue;
         const int ref_frame = state_m[i].ref_frame;
-        int match = 0;
-        // Check if existing already
-        for (j = 0; j < count; ++j) {
-          if (search_state->single_rd_order[dir][mode][j] == ref_frame) {
-            match = 1;
-            break;
-          }
-        }
-        if (match) continue;
-        // Check if this ref_frame is removed in simple rd
-        int valid = 1;
-        for (j = 0; j < state_cnt_s; ++j) {
-          if (ref_frame == state_s[j].ref_frame) {
-            valid = state_s[j].valid;
-            break;
-          }
-        }
-        if (valid) {
-          search_state->single_rd_order[dir][mode][count++] = ref_frame;
-        }
+        assert(ref_frame >= 0 && ref_frame < 32);
+        const uint32_t bit = (uint32_t)1 << ref_frame;
+        // Skip frames already emitted and frames rejected in the simple list.
+        if ((emitted | simple_rejected) & bit) continue;
+        search_state->single_rd_order[dir][mode][count++] = ref_frame;
+        emitted |= bit;
       }
     }
   }

@@ -240,7 +240,8 @@ static uint32_t motion_estimation(AV2_COMP *cpi, MACROBLOCK *x,
                                   uint16_t *cur_frame_buf,
                                   uint16_t *ref_frame_buf, int stride,
                                   int stride_ref, BLOCK_SIZE bsize,
-                                  MV center_mv, int_mv *best_mv) {
+                                  MV center_mv, int_mv *best_mv,
+                                  int corridor_axis) {
   AV2_COMMON *cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
   TPL_SPEED_FEATURES *tpl_sf = &cpi->sf.tpl_sf;
@@ -292,9 +293,40 @@ static uint32_t motion_estimation(AV2_COMP *cpi, MACROBLOCK *x,
 
   av2_set_mv_search_method(&full_ms_params, search_site_cfg, search_method);
 
+  const FullMvLimits saved_limits = full_ms_params.mv_limits;
+  int corridor_limited = 0;
+  if (corridor_axis == 1) {
+    const int row_min = AVMMAX(saved_limits.row_min, start_mv.row - 2);
+    const int row_max = AVMMIN(saved_limits.row_max, start_mv.row + 2);
+    if (row_min > saved_limits.row_min || row_max < saved_limits.row_max) {
+      full_ms_params.mv_limits.row_min = row_min;
+      full_ms_params.mv_limits.row_max = row_max;
+      corridor_limited = 1;
+    }
+  } else if (corridor_axis == 2) {
+    const int col_min = AVMMAX(saved_limits.col_min, start_mv.col - 2);
+    const int col_max = AVMMIN(saved_limits.col_max, start_mv.col + 2);
+    if (col_min > saved_limits.col_min || col_max < saved_limits.col_max) {
+      full_ms_params.mv_limits.col_min = col_min;
+      full_ms_params.mv_limits.col_max = col_max;
+      corridor_limited = 1;
+    }
+  }
   av2_full_pixel_search(start_mv, &full_ms_params, step_param,
                         cond_cost_list(cpi, cost_list), &best_mv->as_fullmv,
                         NULL);
+  if (corridor_limited &&
+      ((corridor_axis == 1 &&
+        (best_mv->as_fullmv.row == full_ms_params.mv_limits.row_min ||
+         best_mv->as_fullmv.row == full_ms_params.mv_limits.row_max)) ||
+       (corridor_axis == 2 &&
+        (best_mv->as_fullmv.col == full_ms_params.mv_limits.col_min ||
+         best_mv->as_fullmv.col == full_ms_params.mv_limits.col_max)))) {
+    full_ms_params.mv_limits = saved_limits;
+    av2_full_pixel_search(start_mv, &full_ms_params, step_param,
+                          cond_cost_list(cpi, cost_list), &best_mv->as_fullmv,
+                          NULL);
+  }
 
   SUBPEL_MOTION_SEARCH_PARAMS ms_params;
   av2_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &center_mv,
@@ -604,14 +636,30 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
       }
     }
 
+    int corridor_axis = 0;
+    if (up_tpl_stats != NULL && left_tpl_stats != NULL &&
+        up_right_tpl_stats != NULL) {
+      const int_mv nmv = up_tpl_stats->mv[rf_idx];
+      if (nmv.as_int != 0 && nmv.as_int != INVALID_MV &&
+          nmv.as_int == left_tpl_stats->mv[rf_idx].as_int &&
+          nmv.as_int == up_right_tpl_stats->mv[rf_idx].as_int) {
+        const int abs_col = abs(nmv.as_mv.col);
+        const int abs_row = abs(nmv.as_mv.row);
+        if (abs_col > 2 * abs_row)
+          corridor_axis = 1;
+        else if (abs_row > 2 * abs_col)
+          corridor_axis = 2;
+      }
+    }
+
     if (keep_zero_center && refmv_count == 1) {
       best_rfidx_mv = center_mvs[0].mv;
     } else {
       for (idx = 0; idx < refmv_count; ++idx) {
         int_mv this_mv;
-        uint32_t thissme = motion_estimation(cpi, x, src_mb_buffer, ref_mb,
-                                             src_stride, ref_stride, bsize,
-                                             center_mvs[idx].mv.as_mv, &this_mv);
+        uint32_t thissme = motion_estimation(
+            cpi, x, src_mb_buffer, ref_mb, src_stride, ref_stride, bsize,
+            center_mvs[idx].mv.as_mv, &this_mv, corridor_axis);
 
         if (thissme < bestsme) {
           bestsme = thissme;

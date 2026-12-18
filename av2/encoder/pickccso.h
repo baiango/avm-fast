@@ -94,6 +94,13 @@ typedef struct {
   // LUT cannot clamp and may therefore be scored from the class statistics.
   int rec_min;
   int rec_max;
+  // Paired-threshold class derivation state shared between the primary and
+  // secondary quantizer-threshold candidates of one filter support.
+  int precomputed_quant_idx;
+  int alt_quant_idx;
+  bool precomputed_class_valid;
+  bool precomputed_class_from_alt;
+  bool alt_pending;
   uint64_t last_best_cost;
   unsigned int checked_reuse_ref[2][7];
   int checked_reuse_ref_idx[2];

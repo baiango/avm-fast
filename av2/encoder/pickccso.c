@@ -50,7 +50,7 @@ typedef struct {
   unsigned long class_lut_calls, copy_calls, filter_calls, dist_calls, blk_calls;
   unsigned long luma_filter_calls, chroma_filter_calls;
   unsigned long band_iters, early_exits, early_exit_band[8];
-  unsigned long fused_calls, plain_calls;
+  unsigned long fused_calls, plain_calls, dual_fused_calls;
   unsigned long class_err_calls, class_err_bo_calls, fold_calls;
   unsigned long filter_by_reuse[2][8], filter_by_ref[8];
   unsigned long cand_by_scale[4], cand_by_filter[7], cand_by_quant[4];
@@ -103,12 +103,12 @@ static void ccso_prof_report(void) {
           p->cand_bo_by_scale[0], p->cand_bo_by_scale[1],
           p->cand_bo_by_scale[2], p->cand_bo_by_scale[3]);
   fprintf(stderr,
-          "CCSO_PROF class work: derive %.1f ms (%lu fused %.1f + plain %.1f), "
-          "class_err %.1f (%lu), bo %.1f (%lu), fold %.1f (%lu)\n",
+          "CCSO_PROF class work: derive %.1f ms (%lu fused %.1f + plain %.1f, "
+          "%lu dual), class_err %.1f (%lu), bo %.1f (%lu), fold %.1f (%lu)\n",
           (p->derive_fused_us + p->derive_plain_us) / 1000.0,
           p->fused_calls + p->plain_calls,
           p->derive_fused_us / 1000.0, p->derive_plain_us / 1000.0,
-          p->class_err_us / 1000.0, p->class_err_calls,
+          p->dual_fused_calls, p->class_err_us / 1000.0, p->class_err_calls,
           p->class_err_bo_us / 1000.0, p->class_err_bo_calls,
           p->fold_us / 1000.0, p->fold_calls);
   fprintf(stderr,
@@ -518,6 +518,8 @@ typedef struct {
   CcsoCtx *ctx;
   MACROBLOCKD *xd;
   bool store_classes;
+  int dual_qstep;       // second quantizer threshold, or -1 for single
+  int alt_band_offset;  // band offset of the secondary statistics rows
 } CcsoFusedArg;
 
 // Fused class derivation/statistics for a stripe of filter-unit block rows.
@@ -529,10 +531,15 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
   CcsoCtx *ctx = arg->ctx;
   MACROBLOCKD *xd = arg->xd;
   const bool store_classes = arg->store_classes;
+  const bool dual = arg->dual_qstep >= 0;
   CcsoCtxCommon *s = &ctx->ccso_cm;
   const uint8_t shift_bits = ctx->shift_bits;
   const uint16_t qstep = quant_sz[ctx->scale_idx][ctx->quant_idx];
   const int neg_qstep = -(int)qstep;
+  const int qstep_b = arg->dual_qstep;
+  const int neg_qstep_b = -qstep_b;
+  const int alt_band_offset = arg->alt_band_offset;
+  const int num_banks = dual ? 8 : 4;
   const int pic_height = xd->plane[s->plane].dst.height;
   const int pic_width = xd->plane[s->plane].dst.width;
   const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
@@ -556,9 +563,10 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
   const int num_bins = max_band * 9;
   const int num_chunks = (num_bins + 7) >> 3;
   const uint16_t all_chunks = (uint16_t)((1u << num_chunks) - 1);
-  uint16_t touched[4] = { all_chunks, all_chunks, all_chunks, all_chunks };
-  int local_err[4][CCSO_BAND_NUM * 9];
-  int local_cnt[4][CCSO_BAND_NUM * 9];
+  uint16_t touched[8] = { all_chunks, all_chunks, all_chunks, all_chunks,
+                          all_chunks, all_chunks, all_chunks, all_chunks };
+  int local_err[8][CCSO_BAND_NUM * 9];
+  int local_cnt[8][CCSO_BAND_NUM * 9];
   int src_loc[2];
 
   derive_ccso_sample_pos(src_loc, ctx->ccso_stride_ext,
@@ -581,7 +589,7 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
       const int fb = fb_idx - 1;
       // Only the chunks of eight histogram cells touched by the previous
       // filter unit can hold stale values in this worker's stack arrays.
-      for (int bank = 0; bank < 4; ++bank) {
+      for (int bank = 0; bank < num_banks; ++bank) {
         const uint16_t m = touched[bank];
         touched[bank] = 0;
         if (!m) continue;
@@ -613,6 +621,7 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
           const int x_end_unit = AVMMIN(pic_width - x - unit_x, unit_size_x);
           for (int y_start = 0; y_start < y_end_unit; y_start++) {
             if (store_classes) {
+              assert(!dual);
               for (int x_start = 0; x_start < x_end_unit; x_start++) {
                 const int idx = (x + unit_x + x_start) << y_uv_hscale;
                 const uint16_t *px = src_y_unit + idx;
@@ -636,6 +645,8 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
 #if defined(__aarch64__)
               const int16x8_t vqstep = vdupq_n_s16((int16_t)qstep);
               const int16x8_t vneg_qstep = vdupq_n_s16((int16_t)neg_qstep);
+              const int16x8_t vqstep_b = vdupq_n_s16((int16_t)qstep_b);
+              const int16x8_t vneg_qstep_b = vdupq_n_s16((int16_t)neg_qstep_b);
               const int16x8_t vshift = vdupq_n_s16((int16_t)-shift_bits);
               const uint16x8_t vcls0 = vdupq_n_u16(0);
               const uint16x8_t vcls1 = vdupq_n_u16(1);
@@ -670,24 +681,58 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 uint16x8_t binv = vmulq_n_u16(band, 9);
                 binv = vmlaq_n_u16(binv, cls0v, 3);
                 binv = vaddq_u16(binv, cls1v);
+                uint16x8_t binv_b = binv;
+                if (dual) {
+                  const uint16x8_t gt0b = vcgtq_s16(d0, vqstep_b);
+                  const uint16x8_t lt0b = vcltq_s16(d0, vneg_qstep_b);
+                  const uint16x8_t gt1b = vcgtq_s16(d1, vqstep_b);
+                  const uint16x8_t lt1b = vcltq_s16(d1, vneg_qstep_b);
+                  uint16x8_t cls0bv = vbslq_u16(gt0b, vcls2, vcls1);
+                  cls0bv = vbslq_u16(lt0b, vcls0, cls0bv);
+                  uint16x8_t cls1bv = vbslq_u16(gt1b, vcls2, vcls1);
+                  cls1bv = vbslq_u16(lt1b, vcls0, cls1bv);
+                  binv_b = vmulq_n_u16(band, 9);
+                  binv_b = vmlaq_n_u16(binv_b, cls0bv, 3);
+                  binv_b = vaddq_u16(binv_b, cls1bv);
+                }
                 const int16x8_t vdiff = vsubq_s16(
                     vreinterpretq_s16_u16(vld1q_u16(ref_unit + x_off)),
                     vreinterpretq_s16_u16(vld1q_u16(dst_unit + x_off)));
-                if (vminvq_u16(binv) == vmaxvq_u16(binv)) {
+                const bool same_a = vminvq_u16(binv) == vmaxvq_u16(binv);
+                const bool same_b =
+                    !dual || vminvq_u16(binv_b) == vmaxvq_u16(binv_b);
+                uint16_t bins[8];
+                uint16_t bins_b[8];
+                int16_t diffs[8];
+                if (!same_a || (dual && !same_b)) vst1q_s16(diffs, vdiff);
+                if (same_a) {
                   const int bin = vgetq_lane_u16(binv, 0);
                   const int bank = (x_start >> 3) & 3;
                   local_err[bank][bin] += vaddlvq_s16(vdiff);
                   local_cnt[bank][bin] += 8;
                 } else {
-                  uint16_t bins[8];
                   vst1q_u16(bins, binv);
-                  int16_t diffs[8];
-                  vst1q_s16(diffs, vdiff);
                   for (int k = 0; k < 8; ++k) {
                     const int bin = bins[k];
                     const int bank = (x_start + k) & 3;
                     local_err[bank][bin] += diffs[k];
                     local_cnt[bank][bin]++;
+                  }
+                }
+                if (dual) {
+                  if (same_b) {
+                    const int bin = vgetq_lane_u16(binv_b, 0);
+                    const int bank = 4 + ((x_start >> 3) & 3);
+                    local_err[bank][bin] += vaddlvq_s16(vdiff);
+                    local_cnt[bank][bin] += 8;
+                  } else {
+                    vst1q_u16(bins_b, binv_b);
+                    for (int k = 0; k < 8; ++k) {
+                      const int bin = bins_b[k];
+                      const int bank = 4 + ((x_start + k) & 3);
+                      local_err[bank][bin] += diffs[k];
+                      local_cnt[bank][bin]++;
+                    }
                   }
                 }
               }
@@ -705,8 +750,18 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                 const int bin = band_num * 9 + cls0 * 3 + cls1;
                 const int x_off = x + unit_x + x_start;
                 const int bank = x_start & 3;
-                local_err[bank][bin] += ref_unit[x_off] - dst_unit[x_off];
+                const int res = ref_unit[x_off] - dst_unit[x_off];
+                local_err[bank][bin] += res;
                 local_cnt[bank][bin]++;
+                if (dual) {
+                  const int cls0_b =
+                      diff0 > qstep_b ? 2 : (diff0 < neg_qstep_b ? 0 : 1);
+                  const int cls1_b =
+                      diff1 > qstep_b ? 2 : (diff1 < neg_qstep_b ? 0 : 1);
+                  const int bin_b = band_num * 9 + cls0_b * 3 + cls1_b;
+                  local_err[bank + 4][bin_b] += res;
+                  local_cnt[bank + 4][bin_b]++;
+                }
               }
             }
             ref_unit += ctx->ccso_stride;
@@ -733,21 +788,42 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
         for (int c0 = 0; c0 < 3; ++c0) {
           for (int c1 = 0; c1 < 3; ++c1) {
             const int bin = band * 9 + c0 * 3 + c1;
-            const int n0 = local_cnt[0][bin];
-            const int n1 = local_cnt[1][bin];
-            const int n2 = local_cnt[2][bin];
-            const int n3 = local_cnt[3][bin];
-            const int cnt = n0 + n1 + n2 + n3;
-            if (!cnt) continue;
             const uint16_t chunk_bit = (uint16_t)(1u << (bin >> 3));
-            if (n0) touched[0] |= chunk_bit;
-            if (n1) touched[1] |= chunk_bit;
-            if (n2) touched[2] |= chunk_bit;
-            if (n3) touched[3] |= chunk_bit;
-            const int err = local_err[0][bin] + local_err[1][bin] +
-                            local_err[2][bin] + local_err[3][bin];
-            ctx->total_class_err[c0][c1][band][fb] += err;
-            ctx->total_class_cnt[c0][c1][band][fb] += cnt;
+            {
+              const int n0 = local_cnt[0][bin];
+              const int n1 = local_cnt[1][bin];
+              const int n2 = local_cnt[2][bin];
+              const int n3 = local_cnt[3][bin];
+              const int cnt = n0 + n1 + n2 + n3;
+              if (cnt) {
+                if (n0) touched[0] |= chunk_bit;
+                if (n1) touched[1] |= chunk_bit;
+                if (n2) touched[2] |= chunk_bit;
+                if (n3) touched[3] |= chunk_bit;
+                const int err = local_err[0][bin] + local_err[1][bin] +
+                                local_err[2][bin] + local_err[3][bin];
+                ctx->total_class_err[c0][c1][band][fb] += err;
+                ctx->total_class_cnt[c0][c1][band][fb] += cnt;
+              }
+            }
+            if (dual) {
+              const int n0 = local_cnt[4][bin];
+              const int n1 = local_cnt[5][bin];
+              const int n2 = local_cnt[6][bin];
+              const int n3 = local_cnt[7][bin];
+              const int cnt = n0 + n1 + n2 + n3;
+              if (cnt) {
+                if (n0) touched[4] |= chunk_bit;
+                if (n1) touched[5] |= chunk_bit;
+                if (n2) touched[6] |= chunk_bit;
+                if (n3) touched[7] |= chunk_bit;
+                const int err = local_err[4][bin] + local_err[5][bin] +
+                                local_err[6][bin] + local_err[7][bin];
+                const int alt_band = band + alt_band_offset;
+                ctx->total_class_err[c0][c1][alt_band][fb] += err;
+                ctx->total_class_cnt[c0][c1][alt_band][fb] += cnt;
+              }
+            }
           }
         }
       }
@@ -757,12 +833,13 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
 
 static void ccso_derive_src_info_and_class_err(AV2_COMMON *cm, CcsoCtx *ctx,
                                                MACROBLOCKD *xd,
-                                               bool store_classes) {
+                                               bool store_classes, int dual_qstep) {
   CCSO_PROF_START(pt);
   g_ccso_prof.fused_calls++;
   CcsoCtxCommon *s = &ctx->ccso_cm;
   assert(!cm->bru.enabled);
   assert(ctx->edge_clf == 0);
+  assert(!(store_classes && dual_qstep >= 0));
   const int sb_count = s->sb_count;
   const int max_band = 1 << (cm->seq_params.bit_depth - ctx->shift_bits);
 
@@ -770,11 +847,18 @@ static void ccso_derive_src_info_and_class_err(AV2_COMMON *cm, CcsoCtx *ctx,
     for (int d1 = 0; d1 < ctx->max_edge_interval; d1++) {
       av2_zero_array(ctx->total_class_err[d0][d1][0], max_band * sb_count);
       av2_zero_array(ctx->total_class_cnt[d0][d1][0], max_band * sb_count);
+      if (dual_qstep >= 0) {
+        av2_zero_array(ctx->total_class_err[d0][d1][max_band],
+                       max_band * sb_count);
+        av2_zero_array(ctx->total_class_cnt[d0][d1][max_band],
+                       max_band * sb_count);
+      }
     }
   }
 
   ccso_lfmt_init(ctx);
-  CcsoFusedArg arg = { cm, ctx, xd, store_classes };
+  CcsoFusedArg arg = { cm, ctx,       xd,       store_classes,
+                       dual_qstep, max_band };
   ccso_lfmt_run(ctx, ccso_derive_fused_rows, &arg);
 
   for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
@@ -2587,10 +2671,29 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
         // compute the total_class_err for minimum shift_bits possible before
         // the below loop starts, later use the same in the
         // ccso_pre_compute_class_err calls.
+        const int max_band = 1 << total_band_log2;
         ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
         ctx->shift_bits = ctx->init_shift_bits;
-        ccso_derive_src_info_and_class_err(
-            cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd));
+        if (ctx->precomputed_class_valid &&
+            ctx->precomputed_quant_idx == ctx->quant_idx) {
+          if (ctx->precomputed_class_from_alt) {
+            for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+              for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+                av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
+                               ctx->total_class_err[d0][d1][max_band],
+                               max_band * ctx->ccso_cm.sb_count);
+                av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
+                               ctx->total_class_cnt[d0][d1][max_band],
+                               max_band * ctx->ccso_cm.sb_count);
+              }
+            }
+          }
+          ctx->precomputed_class_valid = false;
+          ctx->precomputed_class_from_alt = false;
+        } else {
+          ccso_derive_src_info_and_class_err(
+              cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd), -1);
+        }
       } else {
         if (!fold_edge_clf1) ccso_derive_src_info(cm, ctx, xd);
 
@@ -2921,6 +3024,8 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
       for (uint8_t ext_filter_support = 0; ext_filter_support < num_filter_iter;
            ++ext_filter_support) {
         const uint8_t num_quant_iter = ccso_bo_only ? 1 : total_quant_idx;
+        ctx->precomputed_class_valid = false;
+        ctx->alt_pending = false;
         for (uint8_t quant_idx = 0; quant_idx < num_quant_iter; ++quant_idx) {
           ctx->scale_idx = scale_idx;
           ctx->ccso_bo_only = ccso_bo_only;
@@ -2936,10 +3041,36 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
             g_ccso_prof.cand_by_filter[ext_filter_support]++;
             g_ccso_prof.cand_by_quant[quant_idx]++;
           }
+          const bool precomputed_now = ctx->precomputed_class_valid &&
+                                       ctx->precomputed_quant_idx == quant_idx;
+          if (!precomputed_now && !ccso_bo_only && !cm->bru.enabled &&
+              ccso_stats_dist_usable(cm, ctx, xd) &&
+              !ctx->precomputed_class_valid &&
+              quant_idx + 1 < num_quant_iter) {
+            const int total_band_log2 = 3;
+            const uint16_t qstep_b =
+                quant_sz[scale_idx][quant_idx + 1];
+            ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
+            ctx->shift_bits = ctx->init_shift_bits;
+            g_ccso_prof.dual_fused_calls++;
+            ccso_derive_src_info_and_class_err(cm, ctx, xd, false,
+                                               (int)qstep_b);
+            ctx->precomputed_class_valid = true;
+            ctx->precomputed_quant_idx = quant_idx;
+            ctx->precomputed_class_from_alt = false;
+            ctx->alt_pending = true;
+            ctx->alt_quant_idx = quant_idx + 1;
+          }
           CCSO_PROF_START(ps);
           const bool ccso_stop = av2_ccso_param_search(cm, ctx, xd);
           CCSO_PROF_END(ps, param_search_us);
           if (ccso_stop) goto exit_loops;
+          if (ctx->alt_pending) {
+            ctx->precomputed_class_valid = true;
+            ctx->precomputed_quant_idx = ctx->alt_quant_idx;
+            ctx->precomputed_class_from_alt = true;
+            ctx->alt_pending = false;
+          }
         }
       }
     }

@@ -160,9 +160,14 @@ static void write_truncated_rice(avm_writer *w, int level, int m, int k,
     write_exp_golomb(w, level - (cmax << m), k);
   } else {
     const int mask = (1 << m) - 1;
-    avm_write_literal(w, 0, q);
-    avm_write_literal(w, 1, 1);
-    avm_write_literal(w, level & mask, m);
+    const int total_bits = q + 1 + m;
+    if (m < 31 && total_bits <= 31) {
+      avm_write_literal(w, (1 << m) | (level & mask), total_bits);
+    } else {
+      avm_write_literal(w, 0, q);
+      avm_write_literal(w, 1, 1);
+      avm_write_literal(w, level & mask, m);
+    }
   }
 }
 

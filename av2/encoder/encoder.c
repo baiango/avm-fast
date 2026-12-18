@@ -5419,7 +5419,11 @@ static INLINE int compute_tip_direct_output_mode_RD(
 
     cm->tip_global_motion = best_mv;
 
-    best_sse = INT64_MAX;
+    // The sharp-filter motion result is one candidate of the final filter
+    // search. Seed the incumbent with it so non-sharp filters can stop scoring
+    // as soon as their partial SSE strictly exceeds a bound they cannot beat.
+    // Ties keep the lower filter index, matching the original evaluation order.
+    best_sse = best_motion_sse;
     InterpFilter best_interp_filter = MULTITAP_SHARP;
 
     for (InterpFilter interp_filter = EIGHTTAP_REGULAR;
@@ -5440,18 +5444,22 @@ static INLINE int compute_tip_direct_output_mode_RD(
         }
 
         this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
-        this_sse +=
-            avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
-                           tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
-                           cpi->source->uv_width, cpi->source->uv_height);
-
-        this_sse +=
-            avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
-                           tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
-                           cpi->source->uv_width, cpi->source->uv_height);
+        if (this_sse <= best_sse) {
+          this_sse += avm_highbd_sse(
+              cpi->source->u_buffer, cpi->source->uv_stride,
+              tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
+              cpi->source->uv_width, cpi->source->uv_height);
+          if (this_sse <= best_sse) {
+            this_sse += avm_highbd_sse(
+                cpi->source->v_buffer, cpi->source->uv_stride,
+                tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
+                cpi->source->uv_width, cpi->source->uv_height);
+          }
+        }
       }
 
-      if (this_sse < best_sse) {
+      if (this_sse < best_sse ||
+          (this_sse == best_sse && interp_filter < best_interp_filter)) {
         best_interp_filter = interp_filter;
         best_sse = this_sse;
       }

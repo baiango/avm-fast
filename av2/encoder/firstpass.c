@@ -205,8 +205,8 @@ typedef struct {
   int step_param;
   int fine_search_interval;
   MvSubpelPrecision pb_mv_precision;
-  int shape_valid[4];
-  FULLPEL_MOTION_SEARCH_PARAMS shape_params[4];
+  int shape_valid[5];
+  FULLPEL_MOTION_SEARCH_PARAMS shape_params[5];
 } FirstPassMotionSearchCache;
 
 static AVM_INLINE int firstpass_motion_search_shape(BLOCK_SIZE bsize) {
@@ -214,6 +214,7 @@ static AVM_INLINE int firstpass_motion_search_shape(BLOCK_SIZE bsize) {
     case BLOCK_16X16: return 0;
     case BLOCK_16X8: return 1;
     case BLOCK_8X16: return 2;
+    case BLOCK_32X32: return 4;
     default:
       assert(bsize == BLOCK_8X8);
       return 3;
@@ -230,13 +231,36 @@ static AVM_INLINE void init_firstpass_motion_search_cache(
   cache->fine_search_interval =
       cpi->is_screen_content_type && cm->features.allow_intrabc;
   cache->pb_mv_precision = cm->features.fr_mv_precision;
-  for (int i = 0; i < 4; ++i) cache->shape_valid[i] = 0;
+  for (int i = 0; i < 5; ++i) cache->shape_valid[i] = 0;
+}
+
+static AVM_INLINE FULLPEL_MOTION_SEARCH_PARAMS *firstpass_get_ms_params(
+    AV2_COMP *cpi, MACROBLOCK *x, const MV *ref_mv,
+    FirstPassMotionSearchCache *search_cache) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const BLOCK_SIZE bsize = xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART];
+  const int shape = firstpass_motion_search_shape(bsize);
+  FULLPEL_MOTION_SEARCH_PARAMS *ms_params = &search_cache->shape_params[shape];
+  if (!search_cache->shape_valid[shape]) {
+    av2_make_default_fullpel_ms_params(
+        ms_params, cpi, x, bsize, ref_mv, search_cache->pb_mv_precision,
+        /*is_ibc_cost=*/0, search_cache->search_sites,
+        search_cache->fine_search_interval);
+    av2_set_mv_search_method(ms_params, search_cache->search_sites, NSTEP);
+    search_cache->shape_valid[shape] = 1;
+  }
+  const MvSubpelPrecision pb_mv_precision = search_cache->pb_mv_precision;
+  ms_params->fine_search_interval = search_cache->fine_search_interval;
+  ms_params->mv_limits = x->mv_limits;
+  av2_set_mv_search_range(&ms_params->mv_limits, ref_mv, pb_mv_precision);
+  ms_params->mv_cost_params.ref_mv = ref_mv;
+  ms_params->mv_cost_params.full_ref_mv = get_fullmv_from_mv(ref_mv);
+  return ms_params;
 }
 
 static AVM_INLINE void first_pass_motion_search(
     AV2_COMP *cpi, MACROBLOCK *x, const MV *ref_mv, FULLPEL_MV *best_mv,
     int *best_motion_err, FirstPassMotionSearchCache *search_cache) {
-  MACROBLOCKD *const xd = &x->e_mbd;
   const int new_mv_mode_penalty = NEW_MV_MODE_PENALTY;
   // Any completed search adds the mandatory new-vector penalty to a
   // nonnegative error, so it cannot strictly beat a collocated incumbent that
@@ -247,27 +271,9 @@ static AVM_INLINE void first_pass_motion_search(
   }
   FULLPEL_MV start_mv = get_fullmv_from_mv(ref_mv);
   int tmp_err;
-  const BLOCK_SIZE bsize = xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART];
-  const int shape = firstpass_motion_search_shape(bsize);
   FULLPEL_MOTION_SEARCH_PARAMS *ms_params =
-      &search_cache->shape_params[shape];
-  if (!search_cache->shape_valid[shape]) {
-    av2_make_default_fullpel_ms_params(
-        ms_params, cpi, x, bsize, ref_mv, search_cache->pb_mv_precision,
-        /*is_ibc_cost=*/0, search_cache->search_sites,
-        search_cache->fine_search_interval);
-    av2_set_mv_search_method(ms_params, search_cache->search_sites, NSTEP);
-    search_cache->shape_valid[shape] = 1;
-  }
-
-  // Patch only the per-block state; the source and reference buffer structs
-  // stay at the same addresses for the whole row.
+      firstpass_get_ms_params(cpi, x, ref_mv, search_cache);
   const MvSubpelPrecision pb_mv_precision = search_cache->pb_mv_precision;
-  ms_params->fine_search_interval = search_cache->fine_search_interval;
-  ms_params->mv_limits = x->mv_limits;
-  av2_set_mv_search_range(&ms_params->mv_limits, ref_mv, pb_mv_precision);
-  ms_params->mv_cost_params.ref_mv = ref_mv;
-  ms_params->mv_cost_params.full_ref_mv = get_fullmv_from_mv(ref_mv);
 
   full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
 
@@ -275,9 +281,10 @@ static AVM_INLINE void first_pass_motion_search(
   tmp_err = av2_full_pixel_search(start_mv, ms_params,
                                   search_cache->step_param, NULL,
                                   &this_best_mv, NULL);
-  assert(IMPLIES(!enable_adaptive_mvd_resolution(&cpi->common, xd->mi[0]),
-                 is_this_mv_precision_compliant(
-                     get_mv_from_fullmv(&this_best_mv), pb_mv_precision)));
+  assert(IMPLIES(
+      !enable_adaptive_mvd_resolution(&cpi->common, x->e_mbd.mi[0]),
+      is_this_mv_precision_compliant(get_mv_from_fullmv(&this_best_mv),
+                                     pb_mv_precision)));
 
   if (tmp_err < INT_MAX) {
     const MSBuffers *ms_buffers = &ms_params->ms_buffers;
@@ -779,6 +786,109 @@ static int estimate_low_motion_error_thresh(const AV2_COMP *cpi) {
   return LOW_MOTION_ERROR_THRESH + (int)noise_err;
 }
 
+#define SHARED_GROUP_FLAT_THRESH 5
+static AVM_INLINE int firstpass_block_is_flat(const uint16_t *buf, int stride,
+                                              int shift) {
+  int sum = 0;
+  for (int y = 0; y < 16; ++y) {
+    const uint16_t *row = buf + y * stride;
+    for (int x = 0; x < 15; ++x) {
+      sum += abs((int)(row[x] >> shift) - (int)(row[x + 1] >> shift));
+    }
+  }
+  for (int y = 0; y < 15; ++y) {
+    const uint16_t *row = buf + y * stride;
+    const uint16_t *next = row + stride;
+    for (int x = 0; x < 16; ++x) {
+      sum += abs((int)(row[x] >> shift) - (int)(next[x] >> shift));
+    }
+  }
+  return sum <= SHARED_GROUP_FLAT_THRESH * (16 * 15 + 15 * 16);
+}
+
+static AVM_INLINE int firstpass_block_raw_error(const struct buf_2d *src,
+                                                const struct buf_2d *raw_ref,
+                                                int bitdepth) {
+  return get_prediction_error_bitdepth(bitdepth, BLOCK_16X16, src, raw_ref);
+}
+
+static int firstpass_try_shared_32x32(AV2_COMP *cpi, MACROBLOCK *x,
+                                      const MV *ref_mv, const int mb_row,
+                                      const int mb_col, const int mb_rows,
+                                      const int mb_cols, const int src_yoffset,
+                                      FirstPassMotionSearchCache *cache) {
+  if ((mb_row & 1) || (mb_col & 1) || mb_col + 1 >= mb_cols ||
+      mb_row + 1 >= mb_rows) {
+    return 0;
+  }
+  const YV12_BUFFER_CONFIG *const src_frame = cpi->source;
+  const YV12_BUFFER_CONFIG *const last_src = cpi->unscaled_last_source;
+  if (src_frame == NULL || last_src == NULL) return 0;
+  if ((mb_col + 2) * 16 > src_frame->y_crop_width ||
+      (mb_row + 2) * 16 > src_frame->y_crop_height) {
+    return 0;
+  }
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const int bitdepth = xd->bd;
+  int shift = 0;
+  if (bitdepth == AVM_BITS_10) shift = 2;
+  else if (bitdepth == AVM_BITS_12) shift = 4;
+  const int src_stride = x->plane[0].src.stride;
+  const int raw_stride = last_src->y_stride;
+  int raw_err[4];
+  int min_raw = INT_MAX, max_raw = 0;
+  for (int gy = 0; gy < 2; ++gy) {
+    for (int gx = 0; gx < 2; ++gx) {
+      const int off = gx * 16 + gy * 16 * src_stride;
+      const int roff = gx * 16 + gy * 16 * raw_stride;
+      uint16_t *b = x->plane[0].src.buf + off;
+      if (!firstpass_block_is_flat(b, src_stride, shift)) return 0;
+      struct buf_2d sb, rb;
+      sb.buf = b;
+      sb.stride = src_stride;
+      rb.buf = last_src->y_buffer + src_yoffset + roff;
+      rb.stride = raw_stride;
+      const int e = firstpass_block_raw_error(&sb, &rb, bitdepth);
+      if (e <= LOW_MOTION_ERROR_THRESH) return 0;
+      raw_err[gy * 2 + gx] = e;
+      if (e < min_raw) min_raw = e;
+      if (e > max_raw) max_raw = e;
+    }
+  }
+  if (max_raw * 2 > min_raw * 3) return 0;
+  const BLOCK_SIZE saved_bsize = xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART];
+  xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART] = BLOCK_32X32;
+  FULLPEL_MV group_mv = kZeroFullMv;
+  int group_err = INT_MAX;
+  first_pass_motion_search(cpi, x, ref_mv, &group_mv, &group_err, cache);
+  xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART] = saved_bsize;
+  if (group_err >= INT_MAX) return 0;
+  const int mb_idx = mb_row * mb_cols + mb_col;
+  for (int gy = 0; gy < 2; ++gy) {
+    for (int gx = 0; gx < 2; ++gx) {
+      const int idx = mb_idx + gy * mb_cols + gx;
+      cpi->firstpass_data.shared_mv_row[idx] = group_mv.row;
+      cpi->firstpass_data.shared_mv_col[idx] = group_mv.col;
+      cpi->firstpass_data.shared_mv_valid[idx] = 1;
+    }
+  }
+  return 1;
+}
+
+// Computes the individual prediction error at a shared displacement.
+static AVM_INLINE int firstpass_error_at_mv(AV2_COMP *cpi, MACROBLOCK *x,
+                                            const MV *ref_mv,
+                                            const FULLPEL_MV cand_mv,
+                                            FirstPassMotionSearchCache *cache) {
+  FULLPEL_MOTION_SEARCH_PARAMS *ms_params =
+      firstpass_get_ms_params(cpi, x, ref_mv, cache);
+  const MSBuffers *ms_buffers = &ms_params->ms_buffers;
+  return av2_get_mvpred_sse(&ms_params->mv_cost_params, cand_mv,
+                            ms_params->vfp, ms_buffers->src,
+                            ms_buffers->ref) +
+         NEW_MV_MODE_PENALTY;
+}
+
 // Computes and returns the inter prediction error from the last frame.
 // Computes inter prediction errors from the golden and alt ref frams and
 // Updates stats accordingly.
@@ -855,10 +965,31 @@ static int firstpass_inter_prediction(
 
   // TODO(pengchong): Replace the hard-coded threshold
   if (raw_motion_error > cpi->firstpass_data.low_motion_error_thresh) {
+    int used_shared = 0;
+    if ((mb_row & 1) == 0 && (mb_col & 1) == 0) {
+      firstpass_try_shared_32x32(cpi, x, best_ref_mv, mb_row, mb_col,
+                                 mi_params->mb_rows, mi_params->mb_cols,
+                                 src_yoffset, search_cache);
+    }
+    const int mb_idx = mb_row * mi_params->mb_cols + mb_col;
+    if (cpi->firstpass_data.shared_mv_valid[mb_idx]) {
+      FULLPEL_MV shared_mv;
+      shared_mv.row = cpi->firstpass_data.shared_mv_row[mb_idx];
+      shared_mv.col = cpi->firstpass_data.shared_mv_col[mb_idx];
+      const int shared_err =
+          firstpass_error_at_mv(cpi, x, best_ref_mv, shared_mv, search_cache);
+      if (shared_err < motion_error) {
+        motion_error = shared_err;
+        mv = shared_mv;
+        used_shared = 1;
+      }
+    }
     // Test last reference frame using the previous best mv as the
     // starting point (best reference) for the search.
-    first_pass_motion_search(cpi, x, best_ref_mv, &mv, &motion_error,
-                             search_cache);
+    if (!used_shared) {
+      first_pass_motion_search(cpi, x, best_ref_mv, &mv, &motion_error,
+                               search_cache);
+    }
 
     // If the current best reference mv is not centered on 0,0 then do a
     // 0,0 based search as well.
@@ -1148,12 +1279,24 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
     firstpass_data->raw_motion_err_list = NULL;
     avm_free(firstpass_data->mb_stats);
     firstpass_data->mb_stats = NULL;
+    avm_free(firstpass_data->shared_mv_row);
+    firstpass_data->shared_mv_row = NULL;
+    avm_free(firstpass_data->shared_mv_col);
+    firstpass_data->shared_mv_col = NULL;
+    avm_free(firstpass_data->shared_mv_valid);
+    firstpass_data->shared_mv_valid = NULL;
     firstpass_data->mb_count_capacity = 0;
     CHECK_MEM_ERROR(cm, firstpass_data->raw_motion_err_list,
                     avm_calloc(mb_count,
                                sizeof(*firstpass_data->raw_motion_err_list)));
     CHECK_MEM_ERROR(cm, firstpass_data->mb_stats,
                     avm_calloc(mb_count, sizeof(*firstpass_data->mb_stats)));
+    CHECK_MEM_ERROR(cm, firstpass_data->shared_mv_row,
+                    avm_malloc(mb_count * sizeof(*firstpass_data->shared_mv_row)));
+    CHECK_MEM_ERROR(cm, firstpass_data->shared_mv_col,
+                    avm_malloc(mb_count * sizeof(*firstpass_data->shared_mv_col)));
+    CHECK_MEM_ERROR(cm, firstpass_data->shared_mv_valid,
+                    avm_malloc(mb_count * sizeof(*firstpass_data->shared_mv_valid)));
     firstpass_data->mb_count_capacity = mb_count;
   } else {
     memset(firstpass_data->raw_motion_err_list, 0,
@@ -1161,6 +1304,8 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
     memset(firstpass_data->mb_stats, 0,
            mb_count * sizeof(*firstpass_data->mb_stats));
   }
+  memset(firstpass_data->shared_mv_valid, 0,
+         mb_count * sizeof(*firstpass_data->shared_mv_valid));
 }
 
 void av2_free_firstpass_data(FirstPassData *firstpass_data) {
@@ -1168,6 +1313,12 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   firstpass_data->raw_motion_err_list = NULL;
   avm_free(firstpass_data->mb_stats);
   firstpass_data->mb_stats = NULL;
+  avm_free(firstpass_data->shared_mv_row);
+  firstpass_data->shared_mv_row = NULL;
+  avm_free(firstpass_data->shared_mv_col);
+  firstpass_data->shared_mv_col = NULL;
+  avm_free(firstpass_data->shared_mv_valid);
+  firstpass_data->shared_mv_valid = NULL;
   firstpass_data->mb_count_capacity = 0;
 }
 

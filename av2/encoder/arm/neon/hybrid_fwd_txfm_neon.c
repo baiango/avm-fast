@@ -386,10 +386,8 @@ static INLINE int32x4_t cctx_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
   return vcombine_s32(r_lo, r_hi);
 }
 
-static INLINE int32x4_t cctx_2x4_s32(int32x4_t a, int32x4_t b, int m0, int m1,
-                                     int32x4_t min_v, int32x4_t max_v) {
-  int32x4_t v = vmulq_n_s32(a, m0);
-  v = vmlaq_n_s32(v, b, m1);
+static INLINE int32x4_t cctx_round_clamp_s32(int32x4_t v, int32x4_t min_v,
+                                             int32x4_t max_v) {
   const int32x4_t sign = vshrq_n_s32(v, 31);
   const int32x4_t abs_v = vsubq_s32(veorq_s32(v, sign), sign);
   const int32x4_t r = vshrq_n_s32(
@@ -397,6 +395,32 @@ static INLINE int32x4_t cctx_2x4_s32(int32x4_t a, int32x4_t b, int m0, int m1,
       CCTX_PREC_BITS);
   const int32x4_t sr = vsubq_s32(veorq_s32(r, sign), sign);
   return vminq_s32(vmaxq_s32(sr, min_v), max_v);
+}
+
+static INLINE int32x4_t cctx_2x4_s32(int32x4_t a, int32x4_t b, int m0, int m1,
+                                     int32x4_t min_v, int32x4_t max_v) {
+  int32x4_t v = vmulq_n_s32(a, m0);
+  v = vmlaq_n_s32(v, b, m1);
+  return cctx_round_clamp_s32(v, min_v, max_v);
+}
+
+static INLINE int32x4_t cctx_2x4_s32_eq(int32x4_t a, int32x4_t b, int m0,
+                                        int s, int32x4_t min_v,
+                                        int32x4_t max_v) {
+  const int32x4_t u = s > 0 ? vaddq_s32(a, b) : vsubq_s32(a, b);
+  return cctx_round_clamp_s32(vmulq_n_s32(u, m0), min_v, max_v);
+}
+
+static INLINE int32x4_t cctx_2x4_eq(int32x4_t a, int32x4_t b, int m0, int s,
+                                    int32x2_t min_v, int32x2_t max_v) {
+  const int32x4_t u = s > 0 ? vaddq_s32(a, b) : vsubq_s32(a, b);
+  int32x2_t r_lo =
+      vmovn_s64(round_pow2_signed_64(vmull_n_s32(vget_low_s32(u), m0)));
+  int32x2_t r_hi =
+      vmovn_s64(round_pow2_signed_64(vmull_n_s32(vget_high_s32(u), m0)));
+  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
+  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
+  return vcombine_s32(r_lo, r_hi);
 }
 
 void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
@@ -437,25 +461,56 @@ void av2_fwd_cross_chroma_tx_block_neon(tran_low_t *coeff_c1,
   const uint64_t bias = (uint64_t)1 << (CCTX_PREC_BITS - 1);
   const int use_s32 =
       row_abs_sum * max_abs + bias <= (uint64_t)INT32_MAX;
+  const int equal_abs = (m0 < 0 ? -m0 : m0) == (m1 < 0 ? -m1 : m1);
+  const int eq_s0 = (m0 == m1) ? 1 : -1;
+  const int eq_wide = equal_abs && max_abs <= (uint64_t)(INT32_MAX / 2);
 
   i = 0;
   if (use_s32) {
     const int32x4_t min_v4 = vdupq_n_s32(-(1 << (7 + bd)));
     const int32x4_t max_v4 = vdupq_n_s32((1 << (7 + bd)) - 1);
-    for (; i + 4 <= ncoeffs; i += 4) {
-      const int32x4_t c1 = vld1q_s32(src_c1 + i);
-      const int32x4_t c2 = vld1q_s32(src_c2 + i);
-      if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0) continue;
-      vst1q_s32(src_c1 + i, cctx_2x4_s32(c1, c2, m0, m1, min_v4, max_v4));
-      vst1q_s32(src_c2 + i, cctx_2x4_s32(c1, c2, -m1, m0, min_v4, max_v4));
+    if (equal_abs) {
+      for (; i + 4 <= ncoeffs; i += 4) {
+        const int32x4_t c1 = vld1q_s32(src_c1 + i);
+        const int32x4_t c2 = vld1q_s32(src_c2 + i);
+        if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0)
+          continue;
+        vst1q_s32(src_c1 + i,
+                  cctx_2x4_s32_eq(c1, c2, m0, eq_s0, min_v4, max_v4));
+        vst1q_s32(src_c2 + i,
+                  cctx_2x4_s32_eq(c1, c2, -m1, -eq_s0, min_v4, max_v4));
+      }
+    } else {
+      for (; i + 4 <= ncoeffs; i += 4) {
+        const int32x4_t c1 = vld1q_s32(src_c1 + i);
+        const int32x4_t c2 = vld1q_s32(src_c2 + i);
+        if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0)
+          continue;
+        vst1q_s32(src_c1 + i, cctx_2x4_s32(c1, c2, m0, m1, min_v4, max_v4));
+        vst1q_s32(src_c2 + i, cctx_2x4_s32(c1, c2, -m1, m0, min_v4, max_v4));
+      }
     }
   } else {
-    for (; i + 4 <= ncoeffs; i += 4) {
-      const int32x4_t c1 = vld1q_s32(src_c1 + i);
-      const int32x4_t c2 = vld1q_s32(src_c2 + i);
-      if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0) continue;
-      vst1q_s32(src_c1 + i, cctx_2x4(c1, c2, m0, m1, min_v, max_v));
-      vst1q_s32(src_c2 + i, cctx_2x4(c1, c2, -m1, m0, min_v, max_v));
+    if (eq_wide) {
+      for (; i + 4 <= ncoeffs; i += 4) {
+        const int32x4_t c1 = vld1q_s32(src_c1 + i);
+        const int32x4_t c2 = vld1q_s32(src_c2 + i);
+        if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0)
+          continue;
+        vst1q_s32(src_c1 + i,
+                  cctx_2x4_eq(c1, c2, m0, eq_s0, min_v, max_v));
+        vst1q_s32(src_c2 + i,
+                  cctx_2x4_eq(c1, c2, -m1, -eq_s0, min_v, max_v));
+      }
+    } else {
+      for (; i + 4 <= ncoeffs; i += 4) {
+        const int32x4_t c1 = vld1q_s32(src_c1 + i);
+        const int32x4_t c2 = vld1q_s32(src_c2 + i);
+        if (vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(c1, c2))) == 0)
+          continue;
+        vst1q_s32(src_c1 + i, cctx_2x4(c1, c2, m0, m1, min_v, max_v));
+        vst1q_s32(src_c2 + i, cctx_2x4(c1, c2, -m1, m0, min_v, max_v));
+      }
     }
   }
   for (; i < ncoeffs; i++) {

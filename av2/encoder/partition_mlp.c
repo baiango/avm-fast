@@ -125,7 +125,35 @@ static void compute_hog(const uint16_t *src, int stride, int bw, int bh,
 /* ------------------------------------------------------------------ */
 static void fc_relu(const float *w, const float *b, const float *in, float *out,
                     int in_dim, int out_dim) {
-  for (int i = 0; i < out_dim; i += 4) {
+  int i = 0;
+  for (; i + 8 <= out_dim; i += 8) {
+    const float *wp0 = w + (size_t)(i >> 2) * (size_t)in_dim * 4;
+    const float *wp1 = wp0 + (size_t)in_dim * 4;
+    float a0 = b[i], a1 = b[i + 1], a2 = b[i + 2], a3 = b[i + 3];
+    float c0 = b[i + 4], c1 = b[i + 5], c2 = b[i + 6], c3 = b[i + 7];
+    for (int j = 0; j < in_dim; j++) {
+      const float x = in[j];
+      a0 = fmaf(x, wp0[0], a0);
+      a1 = fmaf(x, wp0[1], a1);
+      a2 = fmaf(x, wp0[2], a2);
+      a3 = fmaf(x, wp0[3], a3);
+      c0 = fmaf(x, wp1[0], c0);
+      c1 = fmaf(x, wp1[1], c1);
+      c2 = fmaf(x, wp1[2], c2);
+      c3 = fmaf(x, wp1[3], c3);
+      wp0 += 4;
+      wp1 += 4;
+    }
+    out[i] = a0 > 0.0f ? a0 : 0.0f;
+    out[i + 1] = a1 > 0.0f ? a1 : 0.0f;
+    out[i + 2] = a2 > 0.0f ? a2 : 0.0f;
+    out[i + 3] = a3 > 0.0f ? a3 : 0.0f;
+    out[i + 4] = c0 > 0.0f ? c0 : 0.0f;
+    out[i + 5] = c1 > 0.0f ? c1 : 0.0f;
+    out[i + 6] = c2 > 0.0f ? c2 : 0.0f;
+    out[i + 7] = c3 > 0.0f ? c3 : 0.0f;
+  }
+  for (; i < out_dim; i += 4) {
     const float *wp = w + (size_t)(i >> 2) * (size_t)in_dim * 4;
     float a0 = b[i], a1 = b[i + 1], a2 = b[i + 2], a3 = b[i + 3];
     for (int j = 0; j < in_dim; j++) {

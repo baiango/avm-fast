@@ -6776,133 +6776,6 @@ static int av2_pick_ref_bv_subpel(
   return INT_MAX;
 }
 
-// Fit the luma linear morph model from the boundary samples around the
-// current block. This mirrors derive_bawp_parameters() for plane 0 with the
-// default intraBC BAWP flag used by morph prediction.
-static int get_intrabc_morph_luma_model(const MACROBLOCKD *xd,
-                                        const MB_MODE_INFO *mbmi,
-                                        BLOCK_SIZE bsize, int mi_row, int mi_col,
-                                        int16_t *alpha_out, int32_t *beta_out) {
-  static const uint8_t blk_size_log2_bawp[BAWP_MAX_REF_NUMB + 1] = {
-    0, 0, 0, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4
-  };
-  static const uint8_t log_to_blk_size[5] = { 0, 2, 4, 8, 16 };
-  const struct macroblockd_plane *const pd = &xd->plane[AVM_PLANE_Y];
-  const int cur_x = mi_col * MI_SIZE;
-  const int cur_y = mi_row * MI_SIZE;
-  if (cur_x >= pd->dst.width || cur_y >= pd->dst.height) {
-    *alpha_out = 1 << 8;
-    *beta_out = -(1 << 7);
-    return 0;
-  }
-  int ref_w = block_size_wide[bsize];
-  int ref_h = block_size_high[bsize];
-  if (cur_x + ref_w >= pd->dst.width) ref_w = pd->dst.width - cur_x;
-  if (cur_y + ref_h >= pd->dst.height) ref_h = pd->dst.height - cur_y;
-  if (ref_w <= 0 || ref_h <= 0) {
-    *alpha_out = 1 << 8;
-    *beta_out = -(1 << 7);
-    return 0;
-  }
-  const int dst_stride = pd->dst.stride;
-  const uint16_t *const dst = pd->dst.buf;
-  const FULLPEL_MV dv = get_fullmv_from_mv(&mbmi->mv[0].as_mv);
-  const uint16_t *const recon_top = dst - BAWP_REF_LINES * dst_stride;
-  const uint16_t *const recon_left = dst - BAWP_REF_LINES;
-  const uint16_t *const ref_buf = dst + dv.row * dst_stride + dv.col;
-  const uint16_t *const ref_top = ref_buf - BAWP_REF_LINES * dst_stride;
-  const uint16_t *const ref_left = ref_buf - BAWP_REF_LINES;
-  const int bw = AVMMIN(ref_w, BAWP_MAX_REF_NUMB);
-  const int bh = AVMMIN(ref_h, BAWP_MAX_REF_NUMB);
-  const int width = log_to_blk_size[blk_size_log2_bawp[bw]];
-  const int height = log_to_blk_size[blk_size_log2_bawp[bh]];
-  const int above_available = width ? xd->up_available : 0;
-  const int left_available = height ? xd->left_available : 0;
-  int numb_up = 0, numb_left = 0;
-  if (above_available && left_available) {
-    if (width == 16 && height == 16) {
-      numb_up = 16;
-      numb_left = 16;
-    } else if (width > 4 && height > 4) {
-      numb_up = 8;
-      numb_left = 8;
-    } else if (width < 16 && height < 16) {
-      numb_up = 4;
-      numb_left = 4;
-    } else if (width == 16) {
-      numb_up = 16;
-      numb_left = 0;
-    } else {
-      numb_up = 0;
-      numb_left = 16;
-    }
-  } else if (above_available) {
-    numb_up = width;
-  } else if (left_available) {
-    numb_left = height;
-  }
-  int count = 0, sum_x = 0, sum_y = 0, sum_xy = 0, sum_xx = 0;
-  if (numb_up) {
-    const int step = width / numb_up;
-    const int start = step == 1 ? 0 : step >> 1;
-    const int delta_w = width - bw;
-    uint16_t ref_pad[BAWP_MAX_REF_NUMB] = { 0 };
-    uint16_t recon_pad[BAWP_MAX_REF_NUMB] = { 0 };
-    for (int i = 0; i < bw; ++i) {
-      ref_pad[i] = ref_top[i];
-      recon_pad[i] = recon_top[i];
-    }
-    for (int i = 0; i < delta_w; ++i) {
-      ref_pad[i + bw] = ref_pad[i];
-      recon_pad[i + bw] = recon_pad[i];
-    }
-    for (int i = start; i < width; i += step) {
-      sum_x += ref_pad[i];
-      sum_y += recon_pad[i];
-      sum_xy += ref_pad[i] * recon_pad[i];
-      sum_xx += ref_pad[i] * ref_pad[i];
-    }
-    count += numb_up;
-  }
-  if (numb_left) {
-    const int step_left = height / numb_left;
-    const int start_left = step_left == 1 ? 0 : step_left >> 1;
-    const int delta = height - bh;
-    uint16_t ref_pad[BAWP_MAX_REF_NUMB] = { 0 };
-    uint16_t recon_pad[BAWP_MAX_REF_NUMB] = { 0 };
-    const uint16_t *recon_p = recon_left;
-    const uint16_t *ref_p = ref_left;
-    for (int i = 0; i < bh; ++i) {
-      ref_pad[i] = *ref_p;
-      recon_pad[i] = *recon_p;
-      recon_p += dst_stride;
-      ref_p += dst_stride;
-    }
-    for (int i = 0; i < delta; ++i) {
-      ref_pad[i + bh] = ref_pad[i];
-      recon_pad[i + bh] = recon_pad[i];
-    }
-    for (int i = start_left; i < height; i += step_left) {
-      sum_x += ref_pad[i];
-      sum_y += recon_pad[i];
-      sum_xy += ref_pad[i] * recon_pad[i];
-      sum_xx += ref_pad[i] * ref_pad[i];
-    }
-    count += numb_left;
-  }
-  if (count > 0) {
-    int16_t alpha = derive_linear_parameters_alpha(
-        sum_x, sum_y, sum_xx, sum_xy, count, 8);
-    if (alpha == 0) alpha = 1 << 8;
-    *alpha_out = alpha;
-    *beta_out = derive_linear_parameters_beta(sum_x, sum_y, count, 8, alpha);
-  } else {
-    *alpha_out = 1 << 8;
-    *beta_out = -(1 << 7);
-  }
-  return 1;
-}
-
 /*!\brief Search for the best intrabc predictor
  *
  * \ingroup intra_mode_search
@@ -7428,7 +7301,6 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
             best_rd) {
           continue;
         }
-        int64_t baseline_luma_sse = INT64_MAX;
         for (int morph_idx = 0; morph_idx < num_modes_to_search; ++morph_idx) {
           if (morph_idx && !allow_morph_pred) continue;
           mbmi->morph_pred = morph_idx;
@@ -7442,16 +7314,6 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
                                             0, av2_num_planes(cm) - 1);
             }
             continue;
-          }
-          if (morph_idx == 1) {
-            int16_t morph_alpha;
-            int32_t morph_beta;
-            if (get_intrabc_morph_luma_model(xd, mbmi, bsize, mi_row, mi_col,
-                                             &morph_alpha, &morph_beta) &&
-                abs(morph_alpha - (1 << 8)) <= 4 && abs(morph_beta) <= 2 &&
-                baseline_luma_sse <= (int64_t)w * h * 16) {
-              continue;
-            }
           }
           if (morph_idx == 0) {
             // Build intra bc predictor for yuv planes as baseline.
@@ -7467,7 +7329,6 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
           if (!av2_txfm_search(cpi, x, bsize, &rd_stats_yuv, &rd_stats_y,
                                &rd_stats_uv, mode_rate, 1, INT64_MAX))
             continue;
-          if (morph_idx == 0) baseline_luma_sse = rd_stats_y.sse;
           rd_stats_yuv.rdcost =
               RDCOST(x->rdmult, rd_stats_yuv.rate, rd_stats_yuv.dist);
           if (rd_stats_yuv.rdcost < best_rd) {

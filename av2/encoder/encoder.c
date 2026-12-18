@@ -3216,6 +3216,11 @@ static inline int32x4_t gdf_pair_combine_idx(int32x4_t q0, int32x4_t q1,
   return vmlaq_n_s32(vmlaq_n_s32(q2, q1, off1), q0, off0);
 }
 
+static inline int16x8_t gdf_pair_pick_s16(const int16_t *tab, uint8x16_t idx,
+                                          int uniform, int cls) {
+  if (uniform) return vdupq_n_s16(tab[cls]);
+  return gdf_pair_lookup_s16(tab, idx);
+}
 #endif  // defined(__aarch64__)
 
 static void gdf_inference_pair_unit(
@@ -3321,6 +3326,10 @@ static void gdf_inference_pair_unit(
         const uint16x8_t cls_pairs =
             vcombine_u16(vzip1_u16(cls_n, cls_n), vzip2_u16(cls_n, cls_n));
         const uint8x8_t cls8 = vmovn_u16(cls_pairs);
+        const uint16x4_t cls_eq = vceq_u16(cls_n, vdup_lane_u16(cls_n, 0));
+        const int uniform_cls =
+            vget_lane_u64(vreinterpret_u64_u16(cls_eq), 0) == ~UINT64_C(0);
+        const int uni_cls = (int)vget_lane_u16(cls_n, 0);
         const uint8x8_t idx_lo = vshl_n_u8(cls8, 1);
         const uint8x8_t idx_hi = vadd_u8(idx_lo, vdup_n_u8(1));
         const uint8x16_t idx16 =
@@ -3356,8 +3365,8 @@ static void gdf_inference_pair_unit(
                                     rec16),
                           shift16);
 
-            const int16x8_t clip0_0 =
-                gdf_pair_lookup_s16(alpha0 + k * GDF_TRAIN_CLS_NUM, idx16);
+            const int16x8_t clip0_0 = gdf_pair_pick_s16(
+                alpha0 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
             const int16x8_t df0 = vminq_s16(vmaxq_s16(df, vnegq_s16(clip0_0)),
                                             clip0_0);
             const int16x8_t db0 = vminq_s16(vmaxq_s16(db, vnegq_s16(clip0_0)),
@@ -3365,8 +3374,8 @@ static void gdf_inference_pair_unit(
             inp0 = vminq_s16(
                 vmaxq_s16(vaddq_s16(df0, db0), min_inp), max_inp);
 
-            const int16x8_t clip1_0 =
-                gdf_pair_lookup_s16(alpha1 + k * GDF_TRAIN_CLS_NUM, idx16);
+            const int16x8_t clip1_0 = gdf_pair_pick_s16(
+                alpha1 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
             const int16x8_t df1 = vminq_s16(vmaxq_s16(df, vnegq_s16(clip1_0)),
                                             clip1_0);
             const int16x8_t db1 = vminq_s16(vmaxq_s16(db, vnegq_s16(clip1_0)),
@@ -3383,8 +3392,8 @@ static void gdf_inference_pair_unit(
             const int16x8_t s16 = vreinterpretq_s16_u16(
                 vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)));
 
-            const int16x8_t clip0_0 =
-                gdf_pair_lookup_s16(alpha0 + k * GDF_TRAIN_CLS_NUM, idx16);
+            const int16x8_t clip0_0 = gdf_pair_pick_s16(
+                alpha0 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
             inp0 = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip0_0)), clip0_0);
 
             const int16x8_t clip1_0 = gdf_pair_pick_s16(
@@ -3395,12 +3404,14 @@ static void gdf_inference_pair_unit(
           {
             const int16x4_t in_lo = vget_low_s16(inp0);
             const int16_t *w0 = weight0 + k * GDF_TRAIN_CLS_NUM;
-            const int16x8_t w0v = gdf_pair_lookup_s16(w0, idx16);
-            const int16x8_t w1v =
-                gdf_pair_lookup_s16(w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM,
-                                    idx16);
-            const int16x8_t w2v = gdf_pair_lookup_s16(
-                w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16);
+            const int16x8_t w0v = gdf_pair_pick_s16(w0, idx16, uniform_cls,
+                                                    uni_cls);
+            const int16x8_t w1v = gdf_pair_pick_s16(
+                w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16, uniform_cls,
+                uni_cls);
+            const int16x8_t w2v = gdf_pair_pick_s16(
+                w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
+                uniform_cls, uni_cls);
             a0_0_lo = vmlal_s16(a0_0_lo, in_lo, vget_low_s16(w0v));
             a0_0_hi = vmlal_high_s16(a0_0_hi, inp0, w0v);
             a0_1_lo = vmlal_s16(a0_1_lo, in_lo, vget_low_s16(w1v));
@@ -3411,12 +3422,14 @@ static void gdf_inference_pair_unit(
           {
             const int16x4_t in_lo = vget_low_s16(inp1);
             const int16_t *w0 = weight1 + k * GDF_TRAIN_CLS_NUM;
-            const int16x8_t w0v = gdf_pair_lookup_s16(w0, idx16);
-            const int16x8_t w1v =
-                gdf_pair_lookup_s16(w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM,
-                                    idx16);
-            const int16x8_t w2v = gdf_pair_lookup_s16(
-                w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16);
+            const int16x8_t w0v = gdf_pair_pick_s16(w0, idx16, uniform_cls,
+                                                    uni_cls);
+            const int16x8_t w1v = gdf_pair_pick_s16(
+                w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16, uniform_cls,
+                uni_cls);
+            const int16x8_t w2v = gdf_pair_pick_s16(
+                w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
+                uniform_cls, uni_cls);
             a1_0_lo = vmlal_s16(a1_0_lo, in_lo, vget_low_s16(w0v));
             a1_0_hi = vmlal_high_s16(a1_0_hi, inp1, w0v);
             a1_1_lo = vmlal_s16(a1_1_lo, in_lo, vget_low_s16(w1v));

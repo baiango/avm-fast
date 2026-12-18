@@ -39,20 +39,15 @@ extern "C" {
 #define TX_CACHE_MASK (TX_CACHE_SIZE - 1u)
 #define TX_CACHE_PROBE 8  // linear probe depth
 
-/*! Cache slot: a fully mixed key, the transform type that won for it, and the
- *  scope it belongs to.
- */
-typedef struct {
-  uint64_t key;     // hash of the residual and all state that picks the winner
-  uint16_t winner;  // full tx_type: primary | secondary | secondary set
-  uint32_t tag;     // scope + 1; 0 means never written, stale = recycled
-} TxCacheEntry;
-
 /*! Transform search result cache. Entries are scoped to the scope they were
  *  produced in, so the table is never cleared (except on scope wrap-around).
+ *  Tags, keys and the rarely read winner payload live in separate arrays so a
+ *  probe only touches the tag array until a tag matches.
  */
 typedef struct {
-  TxCacheEntry entries[TX_CACHE_SIZE];
+  uint32_t tags[TX_CACHE_SIZE];  // scope + 1; 0 means never written, stale = recycled
+  uint64_t keys[TX_CACHE_SIZE];  // hash of the residual and all state that picks the winner
+  uint16_t winners[TX_CACHE_SIZE];  // full tx_type: primary | secondary | secondary set
   uint32_t scope;  // current scope; bumped by av2_tx_cache_new_scope()
 } TxCache;
 

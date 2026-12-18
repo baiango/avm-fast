@@ -19,11 +19,7 @@
 #endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
-#include <stddef.h>
 #include "av2/encoder/tx_cache.h"
-_Static_assert(sizeof(TxCacheEntry) == 16 &&
-                   offsetof(TxCacheEntry, tag) == 12,
-               "NEON tag probe expects four 32-bit words per entry");
 #else
 #include "av2/encoder/tx_cache.h"
 #endif
@@ -183,7 +179,7 @@ void av2_tx_cache_new_scope(TxCache *cache) {
   if (cache->scope + 1 == 0) {
     // The tag (scope + 1) would wrap to 0, which means "never written", and
     // would also start reusing old tags: clear the table and start over.
-    memset(cache->entries, 0, sizeof(cache->entries));
+    memset(cache->tags, 0, sizeof(cache->tags));
     cache->scope = 0;
   }
 }
@@ -207,13 +203,9 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
   if (idx <= TX_CACHE_SIZE - TX_CACHE_PROBE) {
     const uint32x4_t cur = vdupq_n_u32(tag);
     const uint32x4_t zero = vdupq_n_u32(0);
-    const uint32x4_t key_lo = vdupq_n_u32((uint32_t)key);
-    const uint32x4_t key_hi = vdupq_n_u32((uint32_t)(key >> 32));
     int first_free = -1;
     for (int base = 0; base < TX_CACHE_PROBE; base += 4) {
-      const uint32x4x4_t q = vld4q_u32(
-          (const uint32_t *)(cache->entries + idx + base));
-      const uint32x4_t tags = q.val[3];
+      const uint32x4_t tags = vld1q_u32(cache->tags + idx + base);
       const uint32_t match = tx_cache_cmp_mask(vceqq_u32(tags, cur));
       const uint32_t empty = tx_cache_cmp_mask(vceqq_u32(tags, zero));
       if (first_free < 0) {
@@ -224,17 +216,11 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
       const int first_empty =
           empty ? __builtin_ctz(empty) : TX_CACHE_PROBE;
       uint32_t lanes = match & ((1u << first_empty) - 1u);
-      if (lanes) {
-        const uint32_t key_eq =
-            tx_cache_cmp_mask(vandq_u32(vceqq_u32(q.val[0], key_lo),
-                                        vceqq_u32(q.val[1], key_hi)));
-        lanes &= key_eq;
-        if (lanes) {
-          const int p = __builtin_ctz(lanes);
-          uint32_t words[4];
-          vst1q_u32(words, q.val[2]);
-          return words[p] & 0xffffu;
-        }
+      while (lanes) {
+        const int p = __builtin_ctz(lanes);
+        lanes &= lanes - 1;
+        const uint32_t slot = idx + base + p;
+        if (cache->keys[slot] == key) return cache->winners[slot];
       }
       if (empty) {
         if (first_free < 0)
@@ -251,14 +237,15 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
   int first_free = -1;
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
     const uint32_t slot = (idx + p) & TX_CACHE_MASK;
-    const TxCacheEntry *e = &cache->entries[slot];
-    if (e->tag == 0) {
+    const uint32_t slot_tag = cache->tags[slot];
+    if (slot_tag == 0) {
       tx_cache_set_pending_miss(cache, key,
                                 first_free >= 0 ? first_free : (int)slot);
       return -1;
     }
-    if (e->tag == tag && e->key == key) return e->winner;
-    if (first_free < 0 && e->tag != tag) first_free = (int)slot;
+    if (slot_tag == tag && cache->keys[slot] == key)
+      return cache->winners[slot];
+    if (first_free < 0 && slot_tag != tag) first_free = (int)slot;
   }
   tx_cache_set_pending_miss(cache, key,
                             first_free >= 0 ? first_free : (int)idx);
@@ -272,30 +259,29 @@ void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner) {
   if (tx_cache_pending.slot >= 0 && tx_cache_pending.cache == cache &&
       tx_cache_pending.key == key && tx_cache_pending.scope == cache->scope &&
       tx_cache_pending.mutation == tx_cache_mutation) {
-    TxCacheEntry *e = &cache->entries[tx_cache_pending.slot];
-    e->key = key;
-    e->winner = winner;
-    e->tag = tag;
+    const int slot = tx_cache_pending.slot;
+    cache->keys[slot] = key;
+    cache->winners[slot] = winner;
+    cache->tags[slot] = tag;
     tx_cache_pending.slot = -1;
     ++tx_cache_mutation;
     return;
   }
   tx_cache_pending.slot = -1;
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
-    TxCacheEntry *e = &cache->entries[(idx + p) & TX_CACHE_MASK];
-    if (e->tag != tag || e->key == key) {
-      e->key = key;
-      e->winner = winner;
-      e->tag = tag;
+    const uint32_t slot = (idx + p) & TX_CACHE_MASK;
+    if (cache->tags[slot] != tag || cache->keys[slot] == key) {
+      cache->keys[slot] = key;
+      cache->winners[slot] = winner;
+      cache->tags[slot] = tag;
       ++tx_cache_mutation;
       return;
     }
   }
   // Window full of this scope's entries: overwrite the first so it never
   // stalls.
-  TxCacheEntry *e = &cache->entries[idx];
-  e->key = key;
-  e->winner = winner;
-  e->tag = tag;
+  cache->keys[idx] = key;
+  cache->winners[idx] = winner;
+  cache->tags[idx] = tag;
   ++tx_cache_mutation;
 }

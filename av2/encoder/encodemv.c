@@ -750,6 +750,46 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
 
   *shell_cost_ctx = *ctx;
   *shell_cost_valid = 1;
+
+  if (!is_ibc) {
+    // Fit a Manhattan rate proxy from the current shell-cost quartiles.  The
+    // canonical balanced pair supplies the average column-index and sign
+    // contribution that the proxy folds into its line.
+    const int q1 = max_shell_idx / 4;
+    const int q3 = (3 * max_shell_idx) / 4;
+    int prices[2];
+    const int samples[2] = { q1, q3 };
+    int sign_sum = 0;
+    for (int i = 0; i < 9; ++i) sign_sum += sign_cost_grid[i];
+    const int sign_avg = sign_sum / 9;
+    for (int k = 0; k < 2; ++k) {
+      const int shell_index = samples[k];
+      const int max_pair = shell_index >> 1;
+      const int context_index = shell_cost[shell_index] >> MV_SHELL_CTX_SHIFT;
+      int price = shell_cost[shell_index] & MV_SHELL_COST_MASK;
+      if (max_pair > MV_SHORT_COL_COST_MAX) {
+        const int qn = max_pair - 1;
+        const int length = get_msb(qn - 1) + 1;
+        price += col_mv_greater_flags_cost[MAX_COL_TRUNCATED_UNARY_VAL]
+                                         [MAX_COL_TRUNCATED_UNARY_VAL];
+        price += av2_cost_literal(length);
+      } else if (max_pair > 0) {
+        price += short_col_cost[mv_short_col_cost_index(max_pair, max_pair)];
+      }
+      price += (mv_costs->col_mv_index_cost[precision][context_index][0] +
+                mv_costs->col_mv_index_cost[precision][context_index][1]) /
+               2;
+      price += sign_avg;
+      prices[k] = price;
+    }
+    const int dq = q3 - q1;
+    int slope = 0;
+    if (dq > 0 && prices[1] > prices[0])
+      slope = ((prices[1] - prices[0]) << 16) / dq;
+    mv_costs->sad_proxy_q1[precision] = q1;
+    mv_costs->sad_proxy_p1[precision] = prices[0];
+    mv_costs->sad_proxy_slope_q16[precision] = slope;
+  }
 }
 
 int_mv av2_get_ref_mv_from_stack(int ref_idx,

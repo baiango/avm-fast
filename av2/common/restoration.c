@@ -2134,51 +2134,13 @@ void calc_wienerns_ds_luma_420_c(const uint16_t *src, int src_stride,
   }
 }
 
-static void calc_wienerns_ds_luma_420_smooth_fit(const uint16_t *src,
-                                                int src_stride, uint16_t *dst,
-                                                int dst_stride, int height_uv,
-                                                int width_uv) {
-  const int max_x = 2 * width_uv;
-  for (int r = 0; r < height_uv; ++r) {
-    const uint16_t *row0 = src + 2 * r * src_stride;
-    const uint16_t *row1 = src + (2 * r + 1) * src_stride;
-    uint16_t *dst_row = dst + r * dst_stride;
-    int grad_sum = 0;
-    int samples = 0;
-    for (int x = 8; x < max_x; x += 8) {
-      const int d0 = (int)row0[x] - (int)row0[x - 8];
-      const int d1 = (int)row1[x] - (int)row1[x - 8];
-      grad_sum += d0 < 0 ? -d0 : d0;
-      grad_sum += d1 < 0 ? -d1 : d1;
-      samples += 2;
-    }
-    if (samples > 0 && grad_sum < 8 * samples) {
-      for (int c = 0; c < width_uv; ++c) {
-        dst_row[c] = (row0[2 * c] + row1[2 * c]) >> 1;
-      }
-    } else {
-      for (int c = 0; c < width_uv; ++c) {
-        dst_row[c] = (row0[2 * c] + row0[2 * c + 1] + row1[2 * c] +
-                      row1[2 * c + 1]) >>
-                     2;
-      }
-    }
-  }
-}
-
 static INLINE void make_wienerns_ds_luma(const uint16_t *src, int src_stride,
                                          uint16_t *const dst, int dst_stride,
                                          int ds_type, int height_uv,
-                                         int width_uv, int ss_x, int ss_y,
-                                         int simplify_smooth_fit) {
+                                         int width_uv, int ss_x, int ss_y) {
   if (ss_x && ss_y) {
-    if (simplify_smooth_fit && ds_type != 1 && ds_type != 2) {
-      calc_wienerns_ds_luma_420_smooth_fit(src, src_stride, dst, dst_stride,
-                                           height_uv, width_uv);
-    } else {
-      calc_wienerns_ds_luma_420(src, src_stride, dst, dst_stride, ds_type,
-                                height_uv, width_uv, ss_x, ss_y, 0);
-    }
+    calc_wienerns_ds_luma_420(src, src_stride, dst, dst_stride, ds_type,
+                              height_uv, width_uv, ss_x, ss_y, 0);
   } else {
     for (int r = 0; r < height_uv; ++r) {
       for (int c = 0; c < width_uv; ++c) {
@@ -2260,7 +2222,7 @@ uint16_t *wienerns_copy_luma_with_virtual_lines(struct AV2Common *cm,
       make_wienerns_ds_luma(curr_dgd, in_stride, curr_luma, resized_luma_stride,
                             cm->seq_params.cfl_ds_filter_index, h_uv, width_uv,
                             cm->seq_params.subsampling_x,
-                            cm->seq_params.subsampling_y, 0);
+                            cm->seq_params.subsampling_y);
 
       restore_processing_stripe_boundary(&remaining_stripes, cm->rlbs, h, dgd,
                                          in_stride, copy_above, copy_below,
@@ -2292,7 +2254,7 @@ uint16_t *wienerns_copy_luma_highbd(struct AV2Common *cm, const uint16_t *dgd,
   make_wienerns_ds_luma(dgd, in_stride, *luma_hbd, out_stride,
                         cm->seq_params.cfl_ds_filter_index, height_uv, width_uv,
                         cm->seq_params.subsampling_x,
-                        cm->seq_params.subsampling_y, 1);
+                        cm->seq_params.subsampling_y);
   av2_extend_frame(*luma_hbd, width_uv, height_uv, out_stride, border, border);
 
   return ext_luma;

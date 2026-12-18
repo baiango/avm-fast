@@ -1459,24 +1459,23 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     int rate_cost = av2_cost_literal(total_bits);
     if (is_cdef_on) {
       tot_mse = 0;
+      int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
+      int cost_from_cdf[CDEF_STRENGTHS_NUM];
+      if (nb_strengths >= 2) {
+        for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
+          av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
+                                   cdef_strength_index0_cdf[ctx], 2, NULL);
+        }
+        if (nb_strengths > 2) {
+          av2_cost_tokens_from_cdf(cost_from_cdf, cdef_cdf[nb_strengths - 3],
+                                   CDEF_STRENGTHS_NUM, NULL);
+        }
+      }
       for (int count_idx = 0; count_idx < sb_count; count_idx++) {
         uint64_t best_mse = UINT64_MAX;
         uint64_t best_rdo = UINT64_MAX;
         int best_sb_rate_cost = 0;
         int best_gi = 0;
-        int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
-        int cost_from_cdf[CDEF_STRENGTHS_NUM - 1][CDEF_STRENGTHS_NUM];
-        if (nb_strengths >= 2) {
-          for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
-            av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
-                                     cdef_strength_index0_cdf[ctx], 2, NULL);
-          }
-          if (nb_strengths > 2) {
-            av2_cost_tokens_from_cdf(cost_from_cdf[nb_strengths - 3],
-                                     cdef_cdf[nb_strengths - 3],
-                                     CDEF_STRENGTHS_NUM, NULL);
-          }
-        }
         const int strength_index0_ctx =
             get_cdef_context(cm, sb_index[count_idx]);
         for (int gi = 0; gi < nb_strengths; gi++) {
@@ -1493,7 +1492,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
             } else {
               sb_rate_cost =
                   strength_index0_cost_from_cdf[strength_index0_ctx][0] +
-                  cost_from_cdf[nb_strengths - 3][gi - 1];
+                  cost_from_cdf[gi - 1];
             }
           }
 
@@ -1514,6 +1513,16 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           if (nb_strengths > 2 && best_gi >= 1) {
             update_cdf(cdef_cdf[nb_strengths - 3], best_gi - 1,
                        nb_strengths - 1);
+          }
+          if (count_idx + 1 < sb_count) {
+            av2_cost_tokens_from_cdf(
+                strength_index0_cost_from_cdf[strength_index0_ctx],
+                cdef_strength_index0_cdf[strength_index0_ctx], 2, NULL);
+            if (nb_strengths > 2 && best_gi >= 1) {
+              av2_cost_tokens_from_cdf(cost_from_cdf,
+                                       cdef_cdf[nb_strengths - 3],
+                                       CDEF_STRENGTHS_NUM, NULL);
+            }
           }
         }
 
@@ -1580,22 +1589,22 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   av2_copy(cdef_strength_index0_cdf, cm->fc->cdef_strength_index0_cdf);
   av2_copy(cdef_cdf, cm->fc->cdef_cdf);
   cdef_info->nb_cdef_strengths = best_nb_strength;
+  int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
+  int cost_from_cdf[CDEF_STRENGTHS_NUM];
+  if (best_nb_strength >= 2 && !replay_ok) {
+    for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
+      av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
+                               cdef_strength_index0_cdf[ctx], 2, NULL);
+    }
+    if (best_nb_strength > 2) {
+      av2_cost_tokens_from_cdf(cost_from_cdf,
+                               cdef_cdf[best_nb_strength - 3],
+                               CDEF_STRENGTHS_NUM, NULL);
+    }
+  }
   for (int i = 0; i < sb_count; i++) {
     uint64_t best_mse = UINT64_MAX;
     int best_gi = 0;
-    int strength_index0_cost_from_cdf[CDEF_STRENGTH_INDEX0_CTX][2];
-    int cost_from_cdf[CDEF_STRENGTHS_NUM - 1][CDEF_STRENGTHS_NUM];
-    if (best_nb_strength >= 2 && !replay_ok) {
-      for (int ctx = 0; ctx < CDEF_STRENGTH_INDEX0_CTX; ++ctx) {
-        av2_cost_tokens_from_cdf(strength_index0_cost_from_cdf[ctx],
-                                 cdef_strength_index0_cdf[ctx], 2, NULL);
-      }
-      if (best_nb_strength > 2) {
-        av2_cost_tokens_from_cdf(cost_from_cdf[best_nb_strength - 3],
-                                 cdef_cdf[best_nb_strength - 3],
-                                 CDEF_STRENGTHS_NUM, NULL);
-      }
-    }
     const int strength_index0_ctx = get_cdef_context(cm, sb_index[i]);
     if (best_nb_strength >= 2) {
       if (replay_ok) {
@@ -1615,7 +1624,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           } else {
             sb_rate_cost =
                 strength_index0_cost_from_cdf[strength_index0_ctx][0] +
-                cost_from_cdf[best_nb_strength - 3][gi - 1];
+                cost_from_cdf[gi - 1];
           }
 
           curr = RDCOST(rdmult, sb_rate_cost, curr * 16);
@@ -1639,6 +1648,16 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       if (best_nb_strength > 2 && best_gi >= 1) {
         update_cdf(cdef_cdf[best_nb_strength - 3], best_gi - 1,
                    best_nb_strength - 1);
+      }
+      if (!replay_ok && i + 1 < sb_count) {
+        av2_cost_tokens_from_cdf(
+            strength_index0_cost_from_cdf[strength_index0_ctx],
+            cdef_strength_index0_cdf[strength_index0_ctx], 2, NULL);
+        if (best_nb_strength > 2 && best_gi >= 1) {
+          av2_cost_tokens_from_cdf(cost_from_cdf,
+                                   cdef_cdf[best_nb_strength - 3],
+                                   CDEF_STRENGTHS_NUM, NULL);
+        }
       }
     }
 

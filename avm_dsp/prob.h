@@ -274,18 +274,28 @@ static INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val, int nsymbs) {
       const uint16x8_t top = vdupq_n_u16(CDF_PROB_TOP);
       const int16x8_t vneg_rate = vdupq_n_s16((int16_t)-rate);
       const uint16x8_t vval = vdupq_n_u16((uint16_t)val);
-      while (i + 8 <= nlive) {
-        const uint16x8_t pr = vld1q_u16(cdf + i);
+      const int tail = nlive > 8 ? nlive - 8 : 0;
+      const uint16x8_t pr0 = vld1q_u16(cdf);
+      const uint16x8_t pr1 = nlive > 8 ? vld1q_u16(cdf + tail) : pr0;
+      const uint16x8_t mask0 = vcltq_u16(lane, vval);
+      const uint16x8_t dist0 = vbslq_u16(mask0, vsubq_u16(top, pr0), pr0);
+      const uint16x8_t step0 = vshlq_u16(dist0, vneg_rate);
+      const uint16x8_t res0 =
+          vbslq_u16(mask0, vaddq_u16(pr0, step0), vsubq_u16(pr0, step0));
+      if (nlive > 8) {
         const uint16x8_t lane_idx =
-            vaddq_u16(lane, vdupq_n_u16((uint16_t)i));
-        const uint16x8_t mask = vcltq_u16(lane_idx, vval);
-        const uint16x8_t dist = vbslq_u16(mask, vsubq_u16(top, pr), pr);
-        const uint16x8_t step = vshlq_u16(dist, vneg_rate);
-        const uint16x8_t res =
-            vbslq_u16(mask, vaddq_u16(pr, step), vsubq_u16(pr, step));
-        vst1q_u16(cdf + i, res);
-        i += 8;
+            vaddq_u16(lane, vdupq_n_u16((uint16_t)tail));
+        const uint16x8_t mask1 = vcltq_u16(lane_idx, vval);
+        const uint16x8_t dist1 = vbslq_u16(mask1, vsubq_u16(top, pr1), pr1);
+        const uint16x8_t step1 = vshlq_u16(dist1, vneg_rate);
+        const uint16x8_t res1 =
+            vbslq_u16(mask1, vaddq_u16(pr1, step1), vsubq_u16(pr1, step1));
+        vst1q_u16(cdf, res0);
+        vst1q_u16(cdf + tail, res1);
+      } else {
+        vst1q_u16(cdf, res0);
       }
+      i = nlive;
     }
 #endif
     for (; i < val && i < nlive; ++i) {

@@ -185,10 +185,16 @@ void av2_tx_cache_new_scope(TxCache *cache) {
 }
 
 #if defined(__ARM_NEON)
-// Converts four all-zero/all-one comparison lanes into a four-bit mask.
-static AVM_INLINE uint32_t tx_cache_cmp_mask(uint32x4_t cmp) {
-  static const uint32_t lane_bits[4] = { 1u, 2u, 4u, 8u };
-  return vaddvq_u32(vandq_u32(cmp, vld1q_u32(lane_bits)));
+// Combines the current-tag and virgin-tag comparison masks into one byte:
+// low nibble = current lanes (bits 0..3), high nibble = virgin lanes
+// (bits 4..7). Uses a single horizontal reduction instead of two.
+static AVM_INLINE uint32_t tx_cache_cmp_masks(uint32x4_t cur_cmp,
+                                              uint32x4_t zero_cmp) {
+  static const uint32_t cur_bits[4] = { 1u, 2u, 4u, 8u };
+  static const uint32_t zero_bits[4] = { 16u, 32u, 64u, 128u };
+  const uint32x4_t cur = vandq_u32(cur_cmp, vld1q_u32(cur_bits));
+  const uint32x4_t zero = vandq_u32(zero_cmp, vld1q_u32(zero_bits));
+  return vaddvq_u32(vorrq_u32(cur, zero));
 }
 #endif
 
@@ -214,8 +220,10 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
     int first_free = -1;
     for (int base = 0; base < TX_CACHE_PROBE; base += 4) {
       const uint32x4_t tags = vld1q_u32(cache->tags + idx + base);
-      const uint32_t match = tx_cache_cmp_mask(vceqq_u32(tags, cur));
-      const uint32_t empty = tx_cache_cmp_mask(vceqq_u32(tags, zero));
+      const uint32_t masks = tx_cache_cmp_masks(vceqq_u32(tags, cur),
+                                                vceqq_u32(tags, zero));
+      const uint32_t match = masks & 0xfu;
+      const uint32_t empty = masks >> 4;
       if (first_free < 0) {
         const uint32_t free_lanes = (~match) & 0xfu;
         if (free_lanes)

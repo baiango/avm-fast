@@ -1109,6 +1109,20 @@ static void tf_apply_temporal_filter_c_impl(
         share_luma_2x2 && plane != 0 && ss_y_shift == 1 && ss_x_shift == 1;
     const uint32_t *const plane_square_diff = square_diff + plane_offset;
 
+    // Spans whose block error alone saturates the scaled error at seven have
+    // zero filter weight for every window energy. The saturated weight
+    // computation below yields an integer weight of zero.
+    uint8_t zero_weight_subblock[16];
+    for (int subblock_idx = 0; subblock_idx < 16; ++subblock_idx) {
+      const double block_error = (double)subblock_mses[subblock_idx];
+      const double min_combined_error =
+          weight_factor * 0.0 + block_error * inv_factor;
+      const double min_scaled_error = min_combined_error *
+                                      d_factor[subblock_idx] *
+                                      decay_factor[plane];
+      zero_weight_subblock[subblock_idx] = min_scaled_error >= 7.0;
+    }
+
     // Rolling horizontal window sums for the TF_WINDOW_LENGTH rows of the
     // vertical window, indexed by original row modulo the window size.
     uint64_t hrows[TF_WINDOW_LENGTH][BW];
@@ -1137,10 +1151,14 @@ static void tf_apply_temporal_filter_c_impl(
       for (int span = 0; span < 4; ++span) {
         const int x_part = (span < 2 ? 0 : 4) + (span & 1);
         const int subblock_idx = row_subblock_base + x_part;
-        const double block_error = (double)subblock_mses[subblock_idx];
-        const double span_d_factor = d_factor[subblock_idx];
         const int j_begin = span * span_w;
         const int j_end = j_begin + span_w;
+        if (zero_weight_subblock[subblock_idx]) {
+          pred_idx += span_w;
+          continue;
+        }
+        const double block_error = (double)subblock_mses[subblock_idx];
+        const double span_d_factor = d_factor[subblock_idx];
         for (int j = j_begin; j < j_end; ++j) {
           // non-local mean approach
           uint64_t sum_square_diff = vsum[j];

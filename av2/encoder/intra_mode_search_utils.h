@@ -295,8 +295,12 @@ static int64_t intra_model_yrd(const AV2_COMP *const cpi, MACROBLOCK *const x,
   }
 
   mbmi->tx_partition_type[0] = TX_PARTITION_NONE;
-  get_tx_partition_sizes(mbmi->tx_partition_type[0], tx_size, &mbmi->txb_pos,
-                         mbmi->sub_txs, xd->error_info);
+  // TX_PARTITION_NONE always yields a single transform block covering the whole
+  // tx_size at offset zero; avoid rebuilding that layout on every model trial.
+  mbmi->txb_pos.n_partitions = 1;
+  mbmi->txb_pos.row_offset[0] = 0;
+  mbmi->txb_pos.col_offset[0] = 0;
+  mbmi->sub_txs[0] = tx_size;
   mbmi->txb_idx = 0;
 
   // Prediction.

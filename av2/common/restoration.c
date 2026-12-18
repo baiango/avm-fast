@@ -829,6 +829,27 @@ static void initialize_feature_accumulators(int feature_lead, int feature_lag,
 static void update_accumulators(int feature_lead, int feature_lag,
                                 int tskip_lead, int tskip_lag, int width,
                                 PcwienerBuffers *buffers) {
+  if (PC_WIENER_BLOCK_SIZE > 1 && PC_WIENER_BLOCK_COL_OFFSET == 0 &&
+      width > 0) {
+    const int feature_length = feature_lead + feature_lag + 1;
+    const int tskip_length = tskip_lead + tskip_lag + 1;
+    const int last_idx = (width - 1) / PC_WIENER_BLOCK_SIZE;
+    for (int idx = 0; idx <= last_idx; ++idx) {
+      const int col = idx * PC_WIENER_BLOCK_SIZE;
+      // Feature 0 is the horizontal direction and is identically zero.
+      for (int k = 1; k < NUM_PC_WIENER_FEATURES; ++k) {
+        int sum = 0;
+        for (int c = 0; c < feature_length; ++c)
+          sum += buffers->feature_sum_buffers[k][col + c];
+        buffers->directional_feature_accumulator[k][idx] = sum;
+      }
+      int tskip_sum = 0;
+      for (int c = 0; c < tskip_length; ++c)
+        tskip_sum += buffers->tskip_sum_buffer[col + c];
+      buffers->tskip_feature_accumulator[idx] = (int16_t)tskip_sum;
+    }
+    return;
+  }
   av2_fill_directional_feature_accumulators(
       buffers->directional_feature_accumulator, buffers->feature_sum_buffers,
       width, feature_lag, feature_lead, feature_lag);

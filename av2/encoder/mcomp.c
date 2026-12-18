@@ -2505,6 +2505,116 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
 
 // Exhaustive motion search around a given centre position with a given
 // step size.
+
+// Lower bound on the dense-grid mesh SAD from sampled block sums. The SAD
+// kernels either use every row or every other row and scale by a bit-depth
+// shift, and sum_abs >= |sum_src - sum_ref| for the exactly sampled rows.
+#define MESH_SUM_MAX_SPAN (2 * 256 + 256)
+typedef struct {
+  int enabled;
+  int width;
+  int rows;
+  int row_step;
+  int shift;
+  int64_t src_sum;
+  int span;
+  int cmin;
+  int cmax;
+  int last_r[2];
+  int32_t colsum[2][MESH_SUM_MAX_SPAN];
+  int32_t prefix[MESH_SUM_MAX_SPAN + 1];
+} MESH_SUM_BOUND;
+
+static INLINE int mesh_sum_bound_init(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, MESH_SUM_BOUND *b) {
+  b->enabled = 0;
+  if (ms_params->ms_buffers.mask || ms_params->ms_buffers.second_pred)
+    return 0;
+  const avm_variance_fn_ptr_t *vfp = ms_params->vfp;
+  const int sad_normal = ms_params->sdx4df == vfp->sdx4df;
+  const int sad_skip = !sad_normal && ms_params->sdx4df == vfp->sdsx4df;
+  if (!sad_normal && !sad_skip) return 0;
+  if (sad_normal && ms_params->sdf != vfp->sdf) return 0;
+  if (sad_skip && ms_params->sdf != vfp->sdsf) return 0;
+  const int width = block_size_wide[ms_params->bsize];
+  const int height = block_size_high[ms_params->bsize];
+  const int row_step = sad_skip ? 2 : 1;
+  const int rows = height / row_step;
+  if (width < 8 || rows < 4 || width * rows < 64) return 0;
+  const int bd = ms_params->xd != NULL ? ms_params->xd->bd : 8;
+  const int shift = bd == 8 ? 0 : (bd == 10 ? 2 : (bd == 12 ? 4 : -1));
+  if (shift < 0) return 0;
+  const struct buf_2d *src = ms_params->ms_buffers.src;
+  int64_t sum = 0;
+  for (int y = 0; y < rows; ++y) {
+    const uint16_t *row = src->buf + (ptrdiff_t)y * row_step * src->stride;
+    for (int x = 0; x < width; ++x) sum += row[x];
+  }
+  b->enabled = 1;
+  b->width = width;
+  b->rows = rows;
+  b->row_step = row_step;
+  b->shift = shift;
+  b->src_sum = sum;
+  b->span = 0;
+  b->cmin = 0;
+  b->cmax = -1;
+  b->last_r[0] = b->last_r[1] = INT_MIN;
+  return 1;
+}
+
+// Returns prefix sums of sampled reference column sums for candidate row r
+// and columns [cmin, cmax] plus the block width. Column sums are advanced
+// from the matching parity row by add/subtract as r moves across the grid.
+static INLINE const int32_t *mesh_sum_bound_row_prefix(
+    MESH_SUM_BOUND *b, const struct buf_2d *ref, int ref_stride, int base_row0,
+    int base_col0, int r, int cmin, int cmax) {
+  const int span = cmax - cmin + b->width;
+  if (span <= 0 || span > MESH_SUM_MAX_SPAN) return NULL;
+  if (span != b->span || cmin != b->cmin || cmax != b->cmax) {
+    b->span = span;
+    b->cmin = cmin;
+    b->cmax = cmax;
+    b->last_r[0] = b->last_r[1] = INT_MIN;
+  }
+  const int row_step = b->row_step;
+  const int p = row_step == 1 ? 0 : ((unsigned int)r & 1U);
+  int32_t *colsum = b->colsum[p];
+  const int new_r = base_row0 + r;
+  if (b->last_r[p] != INT_MIN && r == b->last_r[p] + row_step) {
+    const uint16_t *remove_row = ref->buf +
+                                 (ptrdiff_t)(new_r - row_step) * ref_stride +
+                                 base_col0 + cmin;
+    const uint16_t *add_row =
+        ref->buf +
+        (ptrdiff_t)(new_r + (b->rows - 1) * row_step) * ref_stride +
+        base_col0 + cmin;
+    for (int x = 0; x < span; ++x)
+      colsum[x] += (int32_t)add_row[x] - (int32_t)remove_row[x];
+  } else {
+    const uint16_t *first =
+        ref->buf + (ptrdiff_t)new_r * ref_stride + base_col0 + cmin;
+    const int rstride = ref_stride * row_step;
+    for (int x = 0; x < span; ++x) colsum[x] = 0;
+    for (int y = 0; y < b->rows; ++y) {
+      const uint16_t *row = first + (ptrdiff_t)y * rstride;
+      for (int x = 0; x < span; ++x) colsum[x] += row[x];
+    }
+  }
+  b->last_r[p] = r;
+  int32_t *prefix = b->prefix;
+  prefix[0] = 0;
+  for (int x = 0; x < span; ++x) prefix[x + 1] = prefix[x] + colsum[x];
+  return prefix;
+}
+
+static INLINE unsigned int mesh_sum_bound_cost(const MESH_SUM_BOUND *b,
+                                               int64_t ref_sum) {
+  int64_t diff = b->src_sum - ref_sum;
+  if (diff < 0) diff = -diff;
+  return (unsigned int)(((uint64_t)diff * (uint64_t)b->row_step) >> b->shift);
+}
+
 static int exhaustive_mesh_search(FULLPEL_MV start_mv,
                                   const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                                   const int range, const int step,
@@ -2546,6 +2656,10 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
   start_col = AVMMAX(-range, ms_params->mv_limits.col_min - start_mv.col);
   end_row = AVMMIN(range, ms_params->mv_limits.row_max - start_mv.row);
   end_col = AVMMIN(range, ms_params->mv_limits.col_max - start_mv.col);
+
+  MESH_SUM_BOUND sum_bound;
+  const int use_sum_bound =
+      (step == 1) && mesh_sum_bound_init(ms_params, &sum_bound);
 
   if (ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc) {
     int part_size = 65;
@@ -2599,31 +2713,69 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
               }
             }
           } else {
+            const int32_t *sum_prefix =
+                use_sum_bound
+                    ? mesh_sum_bound_row_prefix(
+                          &sum_bound, ref, ref_stride, start_mv.row,
+                          start_mv.col, r, part_start_col, part_end_col)
+                    : NULL;
+            const int has_sum_prefix = sum_prefix != NULL;
             for (c = part_start_col; c <= part_end_col; c += col_step) {
               // 4 sads in a single call if we are checking every location
               if (c + 3 <= part_end_col) {
-                unsigned int sads[4];
-                const uint16_t *addrs[4];
-                for (i = 0; i < 4; ++i) {
-                  const FULLPEL_MV mv = { start_mv.row + r,
-                                          start_mv.col + c + i };
-                  addrs[i] = get_buf_from_fullmv(ref, &mv);
+                int viable[4], nv = 0;
+                if (has_sum_prefix) {
+                  for (i = 0; i < 4; ++i) {
+                    const int idx = c + i - part_start_col;
+                    const int64_t ref_sum =
+                        sum_prefix[idx + sum_bound.width] - sum_prefix[idx];
+                    if (mesh_sum_bound_cost(&sum_bound, ref_sum) < best_sad)
+                      viable[nv++] = i;
+                  }
+                } else {
+                  for (i = 0; i < 4; ++i) viable[nv++] = i;
                 }
-
-                ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride,
-                                  sads);
-
-                for (i = 0; i < 4; ++i) {
-                  if (sads[i] < best_sad) {
-                    const FULLPEL_MV mv = { start_mv.row + r,
-                                            start_mv.col + c + i };
-                    update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+                if (nv == 1) {
+                  const FULLPEL_MV mv = { start_mv.row + r,
+                                          start_mv.col + c + viable[0] };
+                  const unsigned int sad =
+                      get_mvpred_sad(ms_params, src,
+                                     get_buf_from_fullmv(ref, &mv), ref_stride);
+                  if (sad < best_sad) {
+                    update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
                                        /*raw_best_sad=*/NULL, best_mv,
                                        second_best_mv);
+                  }
+                } else if (nv > 1) {
+                  unsigned int sads[4];
+                  const uint16_t *addrs[4];
+                  for (i = 0; i < nv; ++i) {
+                    const FULLPEL_MV mv = { start_mv.row + r,
+                                            start_mv.col + c + viable[i] };
+                    addrs[i] = get_buf_from_fullmv(ref, &mv);
+                  }
+                  for (i = nv; i < 4; ++i) addrs[i] = addrs[nv - 1];
+                  ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride,
+                                    sads);
+                  for (i = 0; i < nv; ++i) {
+                    if (sads[i] < best_sad) {
+                      const FULLPEL_MV mv = { start_mv.row + r,
+                                              start_mv.col + c + viable[i] };
+                      update_mvs_and_sad(sads[i], &mv, mv_cost_params,
+                                         &best_sad, /*raw_best_sad=*/NULL,
+                                         best_mv, second_best_mv);
+                    }
                   }
                 }
               } else {
                 for (i = 0; i < part_end_col - c; ++i) {
+                  if (has_sum_prefix) {
+                    const int idx = c + i - part_start_col;
+                    const int64_t ref_sum =
+                        sum_prefix[idx + sum_bound.width] - sum_prefix[idx];
+                    if (mesh_sum_bound_cost(&sum_bound, ref_sum) >= best_sad)
+                      continue;
+                  }
                   const FULLPEL_MV mv = { start_mv.row + r,
                                           start_mv.col + c + i };
                   unsigned int sad =
@@ -2692,28 +2844,68 @@ static int exhaustive_mesh_search(FULLPEL_MV start_mv,
         }
       }
     } else {
+      const int32_t *sum_prefix =
+          use_sum_bound
+              ? mesh_sum_bound_row_prefix(&sum_bound, ref, ref_stride,
+                                          start_mv.row, start_mv.col, r,
+                                          start_col, end_col)
+              : NULL;
+      const int has_sum_prefix = sum_prefix != NULL;
       for (c = start_col; c <= end_col; c += col_step) {
         // 4 sads in a single call if we are checking every location
         if (c + 3 <= end_col) {
-          unsigned int sads[4];
-          const uint16_t *addrs[4];
-          for (i = 0; i < 4; ++i) {
-            const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c + i };
-            addrs[i] = get_buf_from_fullmv(ref, &mv);
+          int viable[4], nv = 0;
+          if (has_sum_prefix) {
+            for (i = 0; i < 4; ++i) {
+              const int idx = c + i - start_col;
+              const int64_t ref_sum =
+                  sum_prefix[idx + sum_bound.width] - sum_prefix[idx];
+              if (mesh_sum_bound_cost(&sum_bound, ref_sum) < best_sad)
+                viable[nv++] = i;
+            }
+          } else {
+            for (i = 0; i < 4; ++i) viable[nv++] = i;
           }
-
-          ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride, sads);
-
-          for (i = 0; i < 4; ++i) {
-            if (sads[i] < best_sad) {
-              const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c + i };
-              update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+          if (nv == 1) {
+            const FULLPEL_MV mv = { start_mv.row + r,
+                                    start_mv.col + c + viable[0] };
+            const unsigned int sad =
+                get_mvpred_sad(ms_params, src,
+                               get_buf_from_fullmv(ref, &mv), ref_stride);
+            if (sad < best_sad) {
+              update_mvs_and_sad(sad, &mv, mv_cost_params, &best_sad,
                                  /*raw_best_sad=*/NULL, best_mv,
                                  second_best_mv);
+            }
+          } else if (nv > 1) {
+            unsigned int sads[4];
+            const uint16_t *addrs[4];
+            for (i = 0; i < nv; ++i) {
+              const FULLPEL_MV mv = { start_mv.row + r,
+                                      start_mv.col + c + viable[i] };
+              addrs[i] = get_buf_from_fullmv(ref, &mv);
+            }
+            for (i = nv; i < 4; ++i) addrs[i] = addrs[nv - 1];
+            ms_params->sdx4df(src->buf, src->stride, addrs, ref_stride, sads);
+            for (i = 0; i < nv; ++i) {
+              if (sads[i] < best_sad) {
+                const FULLPEL_MV mv = { start_mv.row + r,
+                                        start_mv.col + c + viable[i] };
+                update_mvs_and_sad(sads[i], &mv, mv_cost_params, &best_sad,
+                                   /*raw_best_sad=*/NULL, best_mv,
+                                   second_best_mv);
+              }
             }
           }
         } else {
           for (i = 0; i < end_col - c; ++i) {
+            if (has_sum_prefix) {
+              const int idx = c + i - start_col;
+              const int64_t ref_sum =
+                  sum_prefix[idx + sum_bound.width] - sum_prefix[idx];
+              if (mesh_sum_bound_cost(&sum_bound, ref_sum) >= best_sad)
+                continue;
+            }
             const FULLPEL_MV mv = { start_mv.row + r, start_mv.col + c + i };
             unsigned int sad = get_mvpred_sad(
                 ms_params, src, get_buf_from_fullmv(ref, &mv), ref_stride);

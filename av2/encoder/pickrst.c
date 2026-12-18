@@ -1670,25 +1670,46 @@ static int compute_wienerns_filter_select(
   double sel_b[WIENERNS_b_SIZE];
   int ip;
   if (np != n || stride != n) {
-    memset(sel_A, 0, sizeof(sel_A));
-    memset(sel_b, 0, sizeof(sel_b));
-    const int stridep = n;
-    ip = 0;
-    for (int i = 0; i < n; ++i) {
-      if (!select[i]) continue;
-      int jp = 0;
-      for (int j = 0; j < n; ++j) {
-        if (!select[j]) continue;
-        sel_A[ip * stridep + jp] = A[i * stride + j];
-        jp++;
+    struct {
+      int start;
+      int len;
+      int out;
+    } runs[WIENERNS_TAPS_MAX];
+    int nruns = 0;
+    int out_pos = 0;
+    for (int i = 0; i < n;) {
+      if (!select[i]) {
+        ++i;
+        continue;
       }
-      sel_b[ip] = b[i];
-      ip++;
+      int j = i + 1;
+      while (j < n && select[j]) ++j;
+      runs[nruns].start = i;
+      runs[nruns].len = j - i;
+      runs[nruns].out = out_pos;
+      ++nruns;
+      out_pos += j - i;
+      i = j;
     }
-    np = ip;
+    np = out_pos;
+    ip = 0;
+    for (int r = 0; r < nruns; ++r) {
+      const int row_start = runs[r].start;
+      for (int ri = 0; ri < runs[r].len; ++ri) {
+        const int row = row_start + ri;
+        const double *src_row = A + row * stride;
+        double *dst_row = sel_A + ip * n;
+        for (int cr = 0; cr < nruns; ++cr) {
+          memcpy(dst_row + runs[cr].out, src_row + runs[cr].start,
+                 (size_t)runs[cr].len * sizeof(*dst_row));
+        }
+        sel_b[ip] = b[row];
+        ip++;
+      }
+    }
     solve_A = sel_A;
     solve_b = sel_b;
-    solve_stride = stridep;
+    solve_stride = n;
   }
 
   // Use temporary storage to avoid modifying A and b

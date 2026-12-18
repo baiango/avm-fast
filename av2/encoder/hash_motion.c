@@ -26,7 +26,9 @@
 // keeps the field as an opaque pointer so unrelated translation units do not
 // need to know the table layout.
 typedef struct {
-  Vector **buckets;
+  block_hash *size_records[1 << kBlockSizeBits];
+  uint32_t *bucket_offset;
+  uint32_t *bucket_count;
   uint32_t *occupied;
   uint32_t num_occupied;
   int crc_pos_ready;
@@ -152,14 +154,12 @@ void av2_hash_table_clear_all(hash_table *p_hash_table) {
   if (impl == NULL) {
     return;
   }
+  for (int i = 0; i < (1 << kBlockSizeBits); i++) {
+    avm_free(impl->size_records[i]);
+    impl->size_records[i] = NULL;
+  }
   for (uint32_t i = 0; i < impl->num_occupied; i++) {
-    const uint32_t hash_value = impl->occupied[i];
-    Vector *bucket = impl->buckets[hash_value];
-    if (bucket != NULL) {
-      avm_vector_destroy(bucket);
-      avm_free(bucket);
-      impl->buckets[hash_value] = NULL;
-    }
+    impl->bucket_count[impl->occupied[i]] = 0;
   }
   impl->num_occupied = 0;
 }
@@ -170,7 +170,8 @@ void av2_hash_table_destroy(hash_table *p_hash_table) {
     return;
   }
   av2_hash_table_clear_all(p_hash_table);
-  avm_free(impl->buckets);
+  avm_free(impl->bucket_offset);
+  avm_free(impl->bucket_count);
   avm_free(impl->occupied);
   avm_free(impl);
   hash_table_set_impl(p_hash_table, NULL);
@@ -184,44 +185,35 @@ void av2_hash_table_create(hash_table *p_hash_table) {
   }
   impl = (hash_table_impl *)avm_malloc(sizeof(*impl));
   memset(impl, 0, sizeof(*impl));
-  impl->buckets =
-      (Vector **)avm_malloc(sizeof(impl->buckets[0]) * kMaxAddr);
-  memset(impl->buckets, 0, sizeof(impl->buckets[0]) * kMaxAddr);
-  impl->occupied = (uint32_t *)avm_malloc(sizeof(impl->occupied[0]) * kMaxAddr);
+  impl->bucket_offset = (uint32_t *)avm_malloc(sizeof(uint32_t) * kMaxAddr);
+  impl->bucket_count = (uint32_t *)avm_malloc(sizeof(uint32_t) * kMaxAddr);
+  memset(impl->bucket_count, 0, sizeof(uint32_t) * kMaxAddr);
+  impl->occupied = (uint32_t *)avm_malloc(sizeof(uint32_t) * kMaxAddr);
   hash_table_set_impl(p_hash_table, impl);
-}
-
-static void hash_table_add_to_table(hash_table_impl *impl,
-                                    uint32_t hash_value,
-                                    block_hash *curr_block_hash) {
-  Vector *bucket = impl->buckets[hash_value];
-  if (bucket == NULL) {
-    assert(impl->num_occupied < kMaxAddr);
-    impl->occupied[impl->num_occupied++] = hash_value;
-    bucket = (Vector *)avm_malloc(sizeof(Vector));
-    impl->buckets[hash_value] = bucket;
-    avm_vector_setup(bucket, 10, sizeof(curr_block_hash[0]));
-    avm_vector_push_back(bucket, curr_block_hash);
-  } else {
-    avm_vector_push_back(bucket, curr_block_hash);
-  }
 }
 
 int32_t av2_hash_table_count(const hash_table *p_hash_table,
                              uint32_t hash_value) {
   const hash_table_impl *impl = hash_table_get_impl(p_hash_table);
-  if (impl == NULL || impl->buckets[hash_value] == NULL) {
+  if (impl == NULL) {
     return 0;
-  } else {
-    return (int32_t)(impl->buckets[hash_value]->size);
   }
+  return (int32_t)impl->bucket_count[hash_value];
 }
 
 Iterator av2_hash_get_first_iterator(hash_table *p_hash_table,
                                      uint32_t hash_value) {
   hash_table_impl *impl = hash_table_get_impl(p_hash_table);
-  assert(av2_hash_table_count(p_hash_table, hash_value) > 0);
-  return avm_vector_begin(impl->buckets[hash_value]);
+  assert(impl != NULL);
+  const uint32_t count = impl->bucket_count[hash_value];
+  assert(count > 0);
+  const uint32_t size_idx = hash_value >> kSrcBits;
+  assert(size_idx < (uint32_t)(1 << kBlockSizeBits));
+  Iterator iterator;
+  iterator.pointer = impl->size_records[size_idx] +
+                     (impl->bucket_offset[hash_value] - count);
+  iterator.element_size = sizeof(block_hash);
+  return iterator;
 }
 
 void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
@@ -398,8 +390,43 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
 
   int add_value = hash_block_size_to_index(block_size);
   assert(add_value >= 0);
+  const int size_index = add_value;
   add_value <<= kSrcBits;
   const int crc_mask = (1 << kSrcBits) - 1;
+  const int num_keys = 1 << kSrcBits;
+
+  // Count keys per size range, then prefix-sum them into one contiguous
+  // record span per primary hash. The scatter below keeps the original
+  // x-major, y-inner insertion order, so bucket hit order is unchanged.
+  uint32_t *const counts = impl->bucket_count + add_value;
+  memset(counts, 0, (size_t)num_keys * sizeof(counts[0]));
+
+  for (int y_pos = 0; y_pos < y_end; y_pos++) {
+    const int row = y_pos * pic_width;
+    for (int x_pos = 0; x_pos < x_end; x_pos++) {
+      if (src_is_added[row + x_pos]) {
+        counts[src_hash[0][row + x_pos] & crc_mask]++;
+      }
+    }
+  }
+
+  uint32_t call_total = 0;
+  for (int i = 0; i < num_keys; i++) {
+    const uint32_t c = counts[i];
+    if (c != 0) {
+      const uint32_t key = (uint32_t)add_value + (uint32_t)i;
+      impl->bucket_offset[key] = call_total;
+      assert(impl->num_occupied < kMaxAddr);
+      impl->occupied[impl->num_occupied++] = key;
+      call_total += c;
+    }
+  }
+  avm_free(impl->size_records[size_index]);
+  impl->size_records[size_index] = NULL;
+  if (call_total == 0) return;
+  block_hash *const records = (block_hash *)avm_malloc(
+      (size_t)call_total * sizeof(block_hash));
+  impl->size_records[size_index] = records;
 
   // The map is filled column-major (x outer, y inner) while the hash planes
   // are stored row-major. Read 32 adjacent columns at a time into a
@@ -432,14 +459,12 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
       const uint8_t *is_added = strip_same + (size_t)dx * y_end;
       for (int y_pos = 0; y_pos < y_end; y_pos++) {
         if (is_added[y_pos]) {
-          block_hash curr_block_hash;
-          curr_block_hash.x = (int16_t)x_pos;
-          curr_block_hash.y = (int16_t)y_pos;
-
           const uint32_t hash_value1 = (hash0[y_pos] & crc_mask) + add_value;
-          curr_block_hash.hash_value2 = hash1[y_pos];
-
-          hash_table_add_to_table(impl, hash_value1, &curr_block_hash);
+          block_hash *const curr =
+              &records[impl->bucket_offset[hash_value1]++];
+          curr->x = (int16_t)x_pos;
+          curr->y = (int16_t)y_pos;
+          curr->hash_value2 = hash1[y_pos];
         }
       }
     }

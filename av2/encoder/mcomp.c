@@ -1126,19 +1126,10 @@ static INLINE int get_vq_amvd_cost(const MV mv_diff,
   return total_cost;
 }
 
-static INLINE int ws17_item162_enabled(void) {
-  static int enabled = -1;
-  if (enabled < 0) {
-    const char *const e = getenv("AV2_APPROX_162");
-    enabled = e ? (atoi(e) != 0) : 1;
-  }
-  return enabled;
-}
-
 static INLINE int get_vq_mvd_cost(const MV mv_diff,
                                   const MvSubpelPrecision pb_mv_precision,
                                   const MvCostView *cost_view,
-                                  int is_adaptive_mvd, int preliminary) {
+                                  int is_adaptive_mvd) {
   if (is_adaptive_mvd) {
     return get_vq_amvd_cost(mv_diff, cost_view);
   }
@@ -1208,44 +1199,18 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
     const int maximum_pair_index = shell_index >> 1;
     const int this_pair_index = AVMMIN(row_mvd, col_mvd);
     assert(this_pair_index <= maximum_pair_index);
+    // Encode the pair index
+    if (maximum_pair_index > 0) {
+      col_cost += get_vq_col_mvd_cost(cost_view, maximum_pair_index,
+                                      this_pair_index, max_trunc_unary_value);
+    }
     const int col_side = col_mvd > row_mvd;
     const int skip_coding_col_bit = col_mvd == row_mvd;
     assert(IMPLIES(skip_coding_col_bit, col_mvd == maximum_pair_index));
-    const int near_balanced =
-        preliminary && shell_index > MV_SMALL_COST_RADIUS &&
-        row_mvd - col_mvd >= -1 && row_mvd - col_mvd <= 1;
-    // Encode the pair index
-    if (maximum_pair_index > 0) {
-      if (near_balanced && maximum_pair_index > MV_SHORT_COL_COST_MAX) {
-        // When |row - col| <= 1 the minimum pair index equals the maximum one.
-        // Price the boundary directly instead of taking the generic helper's
-        // truncated-unary and quniform branching for every coarse candidate.
-        const int qn = maximum_pair_index - 1;
-        const int length = get_msb(qn - 1) + 1;
-        col_cost += cost_view->col_mv_greater_flags_costs
-                        [MAX_COL_TRUNCATED_UNARY_VAL]
-                        [MAX_COL_TRUNCATED_UNARY_VAL] +
-                    av2_cost_literal(length);
-      } else {
-        col_cost += get_vq_col_mvd_cost(cost_view, maximum_pair_index,
-                                        this_pair_index, max_trunc_unary_value);
-      }
-    }
     if (!skip_coding_col_bit) {
       const int context_index = shell_entry >> MV_SHELL_CTX_SHIFT;
       assert(context_index >= 0 && context_index < NUM_CTX_COL_MV_INDEX);
-      if (near_balanced && ws17_item162_enabled()) {
-        const int side_cost0 = cost_view->col_mv_index_cost[context_index][0];
-        const int side_cost1 = cost_view->col_mv_index_cost[context_index][1];
-        if (side_cost0 - side_cost1 <= 256 &&
-            side_cost1 - side_cost0 <= 256) {
-          col_cost += AVMMIN(side_cost0, side_cost1);
-        } else {
-          col_cost += cost_view->col_mv_index_cost[context_index][col_side];
-        }
-      } else {
-        col_cost += cost_view->col_mv_index_cost[context_index][col_side];
-      }
+      col_cost += cost_view->col_mv_index_cost[context_index][col_side];
     }
   }
   total_cost += col_cost;
@@ -1280,7 +1245,7 @@ static INLINE int get_mv_cost_with_view(const MV mv, const MV ref_mv,
 
   return (int)ROUND_POWER_OF_TWO_64(
       (int64_t)get_vq_mvd_cost(diff, pb_mv_precision, cost_view,
-                               is_adaptive_mvd, 0) *
+                               is_adaptive_mvd) *
           weight,
       round_bits);
 }
@@ -1292,7 +1257,7 @@ static INLINE int get_intrabc_mv_cost_with_precision(
     MvCostView cost_view;
     bind_mv_cost_view(&cost_view, NULL, precision, 1, dv_costs);
     return (int)ROUND_POWER_OF_TWO_64(
-        (int64_t)get_vq_mvd_cost(diff, precision, &cost_view, 0, 0) * weight,
+        (int64_t)get_vq_mvd_cost(diff, precision, &cost_view, 0) * weight,
         round_bits);
   }
   return 0;
@@ -1403,7 +1368,7 @@ static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
       return ROUND_POWER_OF_TWO(
           (unsigned)get_vq_mvd_cost(diff, pb_mv_precision,
                                     &mv_cost_params->mv_cost_view,
-                                    mv_cost_params->is_adaptive_mvd, 1) *
+                                    mv_cost_params->is_adaptive_mvd) *
               sad_per_bit,
           AV2_PROB_COST_SHIFT);
     case MV_COST_L1_LOWRES:

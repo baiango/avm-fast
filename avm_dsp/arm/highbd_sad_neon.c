@@ -46,6 +46,41 @@ static INLINE uint32_t highbd_sad_neon(const uint16_t *src, int src_stride,
   uint32x4_t t0 = s0, t1 = s0, t2 = s0, t3 = s0;
   int y = 0;
 
+  if (width == 4) {
+    uint32x4_t acc = vdupq_n_u32(0);
+    int yy = 0;
+    while (yy + 4 <= height) {
+      int slabs = (height - yy) >> 2;
+      if (slabs > 16) slabs = 16;
+      /* 16 contributions of at most 4095 fit in an unsigned 16-bit lane. */
+      uint16x8_t u0 = vdupq_n_u16(0), u1 = u0;
+      for (int sl = 0; sl < slabs; ++sl) {
+        const uint16x8_t s01 = vcombine_u16(vld1_u16(src),
+                                            vld1_u16(src + src_stride));
+        const uint16x8_t s23 = vcombine_u16(vld1_u16(src + 2 * src_stride),
+                                            vld1_u16(src + 3 * src_stride));
+        const uint16x8_t r01 = vcombine_u16(vld1_u16(ref),
+                                            vld1_u16(ref + ref_stride));
+        const uint16x8_t r23 = vcombine_u16(vld1_u16(ref + 2 * ref_stride),
+                                            vld1_u16(ref + 3 * ref_stride));
+        u0 = vabaq_u16(u0, s01, r01);
+        u1 = vabaq_u16(u1, s23, r23);
+        src += 4 * src_stride;
+        ref += 4 * ref_stride;
+      }
+      acc = vpadalq_u16(acc, u0);
+      acc = vpadalq_u16(acc, u1);
+      yy += slabs << 2;
+    }
+    for (; yy < height; ++yy) {
+      const uint16x4_t d = vabd_u16(vld1_u16(src), vld1_u16(ref));
+      acc = vaddw_u16(acc, d);
+      src += src_stride;
+      ref += ref_stride;
+    }
+    return horizontal_add_u32x4(acc);
+  }
+
   const int full_x = width & ~15;
   const int rem = width - full_x;
   const int has8 = rem >= 8;
@@ -54,25 +89,7 @@ static INLINE uint32_t highbd_sad_neon(const uint16_t *src, int src_stride,
   const int wide = width >> 4;
   const int low_c = wide + (has8 ? 1 : 0);
   const int maxc = wide > low_c ? wide : low_c;
-  if (maxc == 0) {
-    /* width < 8: only the four-pixel tail is present. */
-    for (; y + 4 <= height; y += 4) {
-      const uint16_t *r0 = src;
-      const uint16_t *r1 = src + src_stride;
-      const uint16_t *r2 = src + 2 * src_stride;
-      const uint16_t *r3 = src + 3 * src_stride;
-      const uint16_t *q0 = ref;
-      const uint16_t *q1 = ref + ref_stride;
-      const uint16_t *q2 = ref + 2 * ref_stride;
-      const uint16_t *q3 = ref + 3 * ref_stride;
-      s0 = vaddw_u16(s0, vabd_u16(vld1_u16(r0), vld1_u16(q0)));
-      s1 = vaddw_u16(s1, vabd_u16(vld1_u16(r1), vld1_u16(q1)));
-      s2 = vaddw_u16(s2, vabd_u16(vld1_u16(r2), vld1_u16(q2)));
-      s3 = vaddw_u16(s3, vabd_u16(vld1_u16(r3), vld1_u16(q3)));
-      src += 4 * src_stride;
-      ref += 4 * ref_stride;
-    }
-  } else {
+  {
     const int slabs_per_epoch = 16 / maxc;
     while (y + 4 <= height) {
       int slabs = (height - y) / 4;

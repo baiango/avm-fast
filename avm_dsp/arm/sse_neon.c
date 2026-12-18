@@ -89,6 +89,54 @@ static INLINE uint32_t highbd_sse_W8x1_neon(uint16x8_t q2, uint16x8_t q3) {
   return sse;
 }
 
+/* Fixed-width aligned row chunk: `width` is a multiple of 32 and at most
+ * 4096.  Each lane of each 32-bit accumulator pair receives at most 128
+ * products (128 * 4095^2 < 2^32) before widening into the 64-bit sum. */
+static INLINE uint64x2_t highbd_sse_wide_chunk_neon(
+    const uint16_t *a, int a_stride, const uint16_t *b, int b_stride,
+    int width, int height, uint64x2_t acc) {
+  const int chunks = width >> 5;
+  const int rchunk = 128 / chunks;
+  int y = 0;
+  while (y < height) {
+    const int r = (height - y) < rchunk ? (height - y) : rchunk;
+    uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
+    uint32x4_t lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0;
+    uint32x4_t lo3 = lo0, hi3 = lo0;
+    for (int ri = 0; ri < r; ++ri) {
+      const uint16_t *pa = a + (size_t)(y + ri) * a_stride;
+      const uint16_t *pb = b + (size_t)(y + ri) * b_stride;
+      for (int x = 0; x < width; x += 32) {
+        const uint16x8_t d0 = vabdq_u16(vld1q_u16(pa + x), vld1q_u16(pb + x));
+        const uint16x8_t d1 =
+            vabdq_u16(vld1q_u16(pa + x + 8), vld1q_u16(pb + x + 8));
+        const uint16x8_t d2 =
+            vabdq_u16(vld1q_u16(pa + x + 16), vld1q_u16(pb + x + 16));
+        const uint16x8_t d3 =
+            vabdq_u16(vld1q_u16(pa + x + 24), vld1q_u16(pb + x + 24));
+        lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));
+        hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));
+        lo1 = vmlal_u16(lo1, vget_low_u16(d1), vget_low_u16(d1));
+        hi1 = vmlal_u16(hi1, vget_high_u16(d1), vget_high_u16(d1));
+        lo2 = vmlal_u16(lo2, vget_low_u16(d2), vget_low_u16(d2));
+        hi2 = vmlal_u16(hi2, vget_high_u16(d2), vget_high_u16(d2));
+        lo3 = vmlal_u16(lo3, vget_low_u16(d3), vget_low_u16(d3));
+        hi3 = vmlal_u16(hi3, vget_high_u16(d3), vget_high_u16(d3));
+      }
+    }
+    acc = sse_widen_add_u32(acc, lo0);
+    acc = sse_widen_add_u32(acc, hi0);
+    acc = sse_widen_add_u32(acc, lo1);
+    acc = sse_widen_add_u32(acc, hi1);
+    acc = sse_widen_add_u32(acc, lo2);
+    acc = sse_widen_add_u32(acc, hi2);
+    acc = sse_widen_add_u32(acc, lo3);
+    acc = sse_widen_add_u32(acc, hi3);
+    y += r;
+  }
+  return acc;
+}
+
 int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
                             int b_stride, int width, int height) {
   uint64x2_t acc = vdupq_n_u64(0);
@@ -189,46 +237,18 @@ int64_t avm_highbd_sse_neon(const uint16_t *a, int a_stride, const uint16_t *b,
       HIGHBD_SSE_FIXED4(128);
       break;
     default: {
-      if ((width & 31) == 0 && width <= 4096) {
-        const int chunks = width >> 5;
-        const int rchunk = 128 / chunks;
-        int y = 0;
-        while (y < height) {
-          const int r = (height - y) < rchunk ? (height - y) : rchunk;
-          uint32x4_t lo0 = vdupq_n_u32(0), hi0 = lo0;
-          uint32x4_t lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0;
-          uint32x4_t lo3 = lo0, hi3 = lo0;
-          for (int ri = 0; ri < r; ++ri) {
-            const uint16_t *pa = a + (size_t)(y + ri) * a_stride;
-            const uint16_t *pb = b + (size_t)(y + ri) * b_stride;
-            for (int x = 0; x < width; x += 32) {
-              const uint16x8_t d0 =
-                  vabdq_u16(vld1q_u16(pa + x), vld1q_u16(pb + x));
-              const uint16x8_t d1 =
-                  vabdq_u16(vld1q_u16(pa + x + 8), vld1q_u16(pb + x + 8));
-              const uint16x8_t d2 =
-                  vabdq_u16(vld1q_u16(pa + x + 16), vld1q_u16(pb + x + 16));
-              const uint16x8_t d3 =
-                  vabdq_u16(vld1q_u16(pa + x + 24), vld1q_u16(pb + x + 24));
-              lo0 = vmlal_u16(lo0, vget_low_u16(d0), vget_low_u16(d0));
-              hi0 = vmlal_u16(hi0, vget_high_u16(d0), vget_high_u16(d0));
-              lo1 = vmlal_u16(lo1, vget_low_u16(d1), vget_low_u16(d1));
-              hi1 = vmlal_u16(hi1, vget_high_u16(d1), vget_high_u16(d1));
-              lo2 = vmlal_u16(lo2, vget_low_u16(d2), vget_low_u16(d2));
-              hi2 = vmlal_u16(hi2, vget_high_u16(d2), vget_high_u16(d2));
-              lo3 = vmlal_u16(lo3, vget_low_u16(d3), vget_low_u16(d3));
-              hi3 = vmlal_u16(hi3, vget_high_u16(d3), vget_high_u16(d3));
-            }
+      if ((width & 31) == 0) {
+        if (width <= 4096) {
+          acc = highbd_sse_wide_chunk_neon(a, a_stride, b, b_stride, width,
+                                           height, acc);
+        } else {
+          /* Split wide rows into at most 4096-pixel aligned chunks and add
+           * each chunk total in 64 bits. */
+          for (int x = 0; x < width; x += 4096) {
+            const int cw = (width - x) < 4096 ? (width - x) : 4096;
+            acc = highbd_sse_wide_chunk_neon(a + x, a_stride, b + x, b_stride,
+                                             cw, height, acc);
           }
-          acc = sse_widen_add_u32(acc, lo0);
-          acc = sse_widen_add_u32(acc, hi0);
-          acc = sse_widen_add_u32(acc, lo1);
-          acc = sse_widen_add_u32(acc, hi1);
-          acc = sse_widen_add_u32(acc, lo2);
-          acc = sse_widen_add_u32(acc, hi2);
-          acc = sse_widen_add_u32(acc, lo3);
-          acc = sse_widen_add_u32(acc, hi3);
-          y += r;
         }
         break;
       }

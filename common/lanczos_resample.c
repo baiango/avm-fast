@@ -469,14 +469,62 @@ static void resample_1d_xt(int16_t *x, int inlen, RationalResampleFilter *rf,
   resample_1d_core(x, inlen, rf, downshift, clip, y, outlen);
 }
 
+static inline int16_t resample_ext_sample(const int16_t *x, int inlen,
+                                          EXT_TYPE ext_type, int idx) {
+  switch (ext_type) {
+    case EXT_REPEAT:
+      if (idx < 0) idx = 0;
+      else if (idx >= inlen) idx = inlen - 1;
+      return x[idx];
+    case EXT_SYMMETRIC:
+      if (idx < 0) idx = -idx - 1;
+      else if (idx >= inlen) idx = 2 * inlen - 1 - idx;
+      return x[idx];
+    case EXT_REFLECT:
+      if (idx < 0) idx = -idx;
+      else if (idx >= inlen) idx = 2 * inlen - 2 - idx;
+      return x[idx];
+    case EXT_GRADIENT:
+      if (idx < 0) {
+        return (int16_t)(2 * (int)x[0] - (int)x[-idx]);
+      } else if (idx >= inlen) {
+        return (int16_t)(2 * (int)x[inlen - 1] - (int)x[2 * inlen - 2 - idx]);
+      }
+      return x[idx];
+  }
+  return 0;
+}
+
 // Assume a scratch buffer xext of size inlen + rf->length is provided
 static void resample_1d_xc(const int16_t *x, int inlen,
                            RationalResampleFilter *rf, int downshift,
                            ClipProfile *clip, int16_t *y, int outlen,
                            int16_t *xext) {
-  memcpy(xext, x, sizeof(*x) * inlen);
-
-  resample_1d_xt(xext, inlen, rf, downshift, clip, y, outlen);
+  const int tapsby2 = rf->length / 2;
+  if (inlen <= rf->length + 1) {
+    memcpy(xext, x, sizeof(*x) * inlen);
+    resample_1d_xt(xext, inlen, rf, downshift, clip, y, outlen);
+    return;
+  }
+  const int p = rf->p;
+  int16_t *mini = xext;
+  int pos = rf->start - tapsby2 + 1;
+  int ph = 0;
+  for (int i = 0; i < outlen; ++i) {
+    if (pos >= 0 && pos + rf->length <= inlen) {
+      const int64_t s =
+          lanczos_dot_s16(x + pos, rf->filter[ph], rf->length);
+      y[i] = round_clip_s16(s, downshift, clip);
+    } else {
+      for (int k = 0; k < rf->length; ++k) {
+        mini[k] = resample_ext_sample(x, inlen, rf->ext_type, pos + k);
+      }
+      const int64_t s = lanczos_dot_s16(mini, rf->filter[ph], rf->length);
+      y[i] = round_clip_s16(s, downshift, clip);
+    }
+    pos += rf->steps[ph];
+    if (++ph == p) ph = 0;
+  }
 }
 
 static void fill_col_to_arr(const int16_t *img, int stride, int len,

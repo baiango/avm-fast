@@ -30,6 +30,17 @@
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/rd.h"
 
+#if HAVE_NEON
+#include <arm_neon.h>
+#endif
+
+#if HAVE_NEON && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__)
+#define QUANT_WEIGHTED_NEON 1
+#else
+#define QUANT_WEIGHTED_NEON 0
+#endif
+
 void av2_quantize_skip(uint16_t *eob_ptr) { *eob_ptr = 0; }
 
 // Returns 1 when iscan is the inverse of scan over [0, count): every storage
@@ -182,7 +193,107 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
       const tran_high_t ac_dz_rhs =
           dequant_ptr_scale *
           ((tran_high_t)ac_dequant_base << dq_shift_exp);
-      for (intptr_t rc = 1; rc < count; ++rc) {
+      int ac_eob = eob + 1;
+      intptr_t rc = 1;
+#if QUANT_WEIGHTED_NEON
+      // The vector loop uses 64-bit intermediates for the weighted threshold
+      // and quantization product. Fall back to scalar when those could
+      // overflow.
+      int neon_safe = log_scale >= 0 && log_scale <= 2 &&
+                      round_ptr[0] >= 0 && round_ptr[1] >= 0 &&
+                      ac_quant >= 0 && ac_quant <= 8421504 &&
+                      ac_dequant_base >= 0 && ac_dequant_base <= 8421504;
+      if (neon_safe) {
+        const int64_t max_tmp = 2147483648LL + (int64_t)ac_round;
+        neon_safe = ac_quant <= 9223372036854775807LL / (255LL * max_tmp);
+      }
+      if (neon_safe) {
+        const int use_tcq = (use_tcq_deadzone_boost == 1);
+        const int32x4_t zero_v = vdupq_n_s32(0);
+        const int32x4_t ac_quant_v = vdupq_n_s32(ac_quant);
+        const int32x4_t ac_round_v = vdupq_n_s32(ac_round);
+        const int32x4_t ac_dequant_v = vdupq_n_s32(ac_dequant_base);
+        const int64x2_t dz_rhs_v = vdupq_n_s64((int64_t)ac_dz_rhs);
+        const int64x2_t dq_round_v =
+            vdupq_n_s64((int64_t)1 << (QUANT_TABLE_BITS - 1));
+        const int32x4_t one_v = vdupq_n_s32(1);
+        const int64_t shift_right = (int64_t)q_shift;
+        int32x4_t eob_acc = vdupq_n_s32(ac_eob);
+        for (; rc + 4 <= count; rc += 4) {
+          const int32x4_t coeff_v = vld1q_s32(coeff_ptr + rc);
+          const int32x4_t sign_v = vshrq_n_s32(coeff_v, 31);
+          const int32x4_t abs32_v = vabsq_s32(coeff_v);
+          const uint32x4_t wt32_u = quant_load_qm4(qm_ptr + rc);
+          const uint32x4_t iwt32_u = quant_load_qm4(iqm_ptr + rc);
+          const int32x4_t wt32 = vreinterpretq_s32_u32(wt32_u);
+          int64x2_t lhs_lo = vshlq_n_s64(
+              vmull_s32(vget_low_s32(abs32_v), vget_low_s32(wt32)),
+              QUANT_TABLE_BITS);
+          int64x2_t lhs_hi = vshlq_n_s64(
+              vmull_s32(vget_high_s32(abs32_v), vget_high_s32(wt32)),
+              QUANT_TABLE_BITS);
+          if (use_tcq) {
+            lhs_lo = vaddq_s64(vshlq_n_s64(lhs_lo, 3), lhs_lo);
+            lhs_hi = vaddq_s64(vshlq_n_s64(lhs_hi, 3), lhs_hi);
+          }
+          const uint32x4_t keep =
+              vcombine_u32(vmovn_u64(vcgeq_s64(lhs_lo, dz_rhs_v)),
+                           vmovn_u64(vcgeq_s64(lhs_hi, dz_rhs_v)));
+          if (vmaxvq_u32(keep) == 0) {
+            vst1q_s32(qcoeff_ptr + rc, zero_v);
+            vst1q_s32(dqcoeff_ptr + rc, zero_v);
+            continue;
+          }
+          const int32x4_t mt = vmulq_s32(ac_quant_v, wt32);
+          const int64x2_t prod_lo = vaddq_s64(
+              vmull_s32(vget_low_s32(abs32_v), vget_low_s32(mt)),
+              vmull_s32(vget_low_s32(ac_round_v), vget_low_s32(mt)));
+          const int64x2_t prod_hi = vaddq_s64(
+              vmull_s32(vget_high_s32(abs32_v), vget_high_s32(mt)),
+              vmull_s32(vget_high_s32(ac_round_v), vget_high_s32(mt)));
+          const int64x2_t q_lo =
+              vshlq_s64(prod_lo, vdupq_n_s64(-shift_right));
+          const int64x2_t q_hi =
+              vshlq_s64(prod_hi, vdupq_n_s64(-shift_right));
+          int32x4_t abs_q = vcombine_s32(vmovn_s64(q_lo), vmovn_s64(q_hi));
+          abs_q = vreinterpretq_s32_u32(
+              vandq_u32(vreinterpretq_u32_s32(abs_q), keep));
+          const int32x4_t dequant_v = vshrq_n_s32(
+              vaddq_s32(vmulq_s32(ac_dequant_v,
+                                  vreinterpretq_s32_u32(iwt32_u)),
+                        vdupq_n_s32(1 << (AVM_QM_BITS - 1))),
+              AVM_QM_BITS);
+          const int64x2_t dp_lo =
+              vmull_s32(vget_low_s32(abs_q), vget_low_s32(dequant_v));
+          const int64x2_t dp_hi =
+              vmull_s32(vget_high_s32(abs_q), vget_high_s32(dequant_v));
+          const int64x2_t dr_lo = vshrq_n_s64(vaddq_s64(dp_lo, dq_round_v),
+                                              QUANT_TABLE_BITS);
+          const int64x2_t dr_hi = vshrq_n_s64(vaddq_s64(dp_hi, dq_round_v),
+                                              QUANT_TABLE_BITS);
+          int32x4_t abs_dq =
+              vcombine_s32(vmovn_s64(dr_lo), vmovn_s64(dr_hi));
+          if (log_scale > 0) {
+            abs_dq = vshlq_s32(abs_dq, vdupq_n_s32(-log_scale));
+          }
+          const int32x4_t q_out =
+              vsubq_s32(veorq_s32(abs_q, sign_v), sign_v);
+          const int32x4_t dq_out =
+              vsubq_s32(veorq_s32(abs_dq, sign_v), sign_v);
+          vst1q_s32(qcoeff_ptr + rc, q_out);
+          vst1q_s32(dqcoeff_ptr + rc, dq_out);
+          const int16x4_t iscan16 = vld1_s16(iscan + rc);
+          const int32x4_t iscan32 = vmovl_s16(iscan16);
+          const uint32x4_t abs_q_u = vreinterpretq_u32_s32(abs_q);
+          const uint32x4_t nz = vtstq_u32(abs_q_u, abs_q_u);
+          const int32x4_t cand = vandq_s32(
+              vaddq_s32(iscan32, one_v), vreinterpretq_s32_u32(nz));
+          eob_acc = vmaxq_s32(eob_acc, cand);
+        }
+        ac_eob = vmaxvq_s32(eob_acc);
+      }
+#endif
+      for (; rc < count; ++rc) {
         const int coeff = coeff_ptr[rc];
         const qm_val_t wt = qm_ptr[rc];
         const qm_val_t iwt = iqm_ptr[rc];
@@ -206,15 +317,15 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
           dqcoeff_ptr[rc] =
               (tran_low_t)((abs_dqcoeff ^ coeff_sign) - coeff_sign);
           if (abs_qcoeff) {
-            const int pos = iscan[rc];
-            if (pos > eob) eob = pos;
+            const int pos = iscan[rc] + 1;
+            if (pos > ac_eob) ac_eob = pos;
           }
         } else {
           qcoeff_ptr[rc] = 0;
           dqcoeff_ptr[rc] = 0;
         }
       }
-      *eob_ptr = eob + 1;
+      *eob_ptr = ac_eob;
       return;
     }
     // Quantization pass: All coefficients with index >= zero_flag are

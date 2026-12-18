@@ -17,6 +17,14 @@
 #include "av2/encoder/partition_mlp.h"
 #include "av2/encoder/partition_mlp_hog_table.h"
 #include "av2/encoder/partition_mlp_packed_weights.h"
+#include "avm_ports/avm_once.h"
+
+#define PART_MLP_VAR_LUT_SIZE 4096
+static float part_mlp_var_lut[PART_MLP_VAR_LUT_SIZE];
+static void part_mlp_init_var_lut(void) {
+  for (int v = 0; v < PART_MLP_VAR_LUT_SIZE; v++)
+    part_mlp_var_lut[v] = logf(1.0f + (float)v) / 12.0f;
+}
 
 #define PART_MLP_PI 3.14159265f
 
@@ -223,7 +231,12 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
   compute_hog(src, stride, bw, bh, input);
 
   /* Scalar features — normalisation must match training */
-  input[32] = logf(1.0f + (float)source_var) / 12.0f;
+  if (source_var < PART_MLP_VAR_LUT_SIZE) {
+    avm_once(part_mlp_init_var_lut);
+    input[32] = part_mlp_var_lut[source_var];
+  } else {
+    input[32] = logf(1.0f + (float)source_var) / 12.0f;
+  }
   input[33] = (float)bsize / 18.0f;
   input[34] = (float)qindex / 255.0f;
   input[35] =

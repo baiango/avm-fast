@@ -112,9 +112,20 @@ static bool lookahead_push_fills_whole_buffer(const YV12_BUFFER_CONFIG *src,
 void av2_lookahead_destroy(struct lookahead_ctx *ctx) {
   if (ctx) {
     if (ctx->buf) {
-      int i;
-
-      for (i = 0; i < ctx->max_sz; i++) avm_free_frame_buffer(&ctx->buf[i].img);
+      for (int i = 0; i < ctx->max_sz; i++) {
+        struct lookahead_entry *entry = &ctx->buf[i];
+        if (entry->has_storage) {
+          avm_free_frame_buffer(&entry->img);
+          entry->has_storage = false;
+        } else if (entry->img.metadata != NULL) {
+          // Metadata may be attached independently of backing storage.
+          avm_remove_metadata_from_frame_buffer(&entry->img);
+        }
+        assert(entry->img.buffer_alloc == NULL &&
+               entry->img.buffer_alloc_sz == 0 &&
+               entry->img.y_pyramid == NULL && entry->img.corners == NULL &&
+               entry->img.metadata == NULL);
+      }
       free(ctx->buf);
     }
     free(ctx);
@@ -233,6 +244,7 @@ int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
       return 1;
     }
     buf->img = new_img;
+    buf->has_storage = true;
   }
 
   if (larger_dimensions) {
@@ -249,6 +261,7 @@ int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
     }
     avm_free_frame_buffer(&buf->img);
     buf->img = new_img;
+    buf->has_storage = true;
   } else if (new_dimensions) {
     buf->img.y_crop_width = src->y_crop_width;
     buf->img.y_crop_height = src->y_crop_height;

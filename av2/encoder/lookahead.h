@@ -35,6 +35,7 @@ struct lookahead_entry {
   int64_t ts_end;
   avm_enc_frame_flags_t flags;
   int disp_order_hint;  // display order hint of this source frame
+  bool has_storage;     // true once img owns backing storage
 };
 
 // The max of past frames we want to keep in the queue.

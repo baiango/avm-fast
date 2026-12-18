@@ -32,6 +32,12 @@ extern "C" {
  * \brief The stucture of CYCLIC_REFRESH.
  * \ingroup cyclic_refresh
  */
+typedef struct CyclicRefreshSpan {
+  int offset;
+  int xmis;
+  int ymis;
+} CyclicRefreshSpan;
+
 struct CYCLIC_REFRESH {
   /*!
    * Percentage of blocks per frame that are targeted as candidates
@@ -109,6 +115,14 @@ struct CYCLIC_REFRESH {
   int apply_cyclic_refresh;
   int cnt_zeromv;
   double avg_frame_low_motion;
+  // Spans of non-base segment ids written since the last map clear.
+  CyclicRefreshSpan *spans;
+  int span_count;
+  int span_cap;
+  int map_initialized;
+  int map_rows;
+  int map_cols;
+  int force_full_clear;
   /*!\endcond */
 };
 

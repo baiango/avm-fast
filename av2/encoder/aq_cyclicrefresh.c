@@ -58,8 +58,39 @@ void av2_cyclic_refresh_free(CYCLIC_REFRESH *cr) {
   if (cr != NULL) {
     avm_free(cr->map);
     avm_free(cr->last_coded_q_map);
+    avm_free(cr->spans);
     avm_free(cr);
   }
+}
+
+static void record_map_span(CYCLIC_REFRESH *cr, int offset, int xmis,
+                            int ymis) {
+  if (xmis <= 0 || ymis <= 0) return;
+  if (cr->span_count == cr->span_cap) {
+    const int new_cap = cr->span_cap ? cr->span_cap * 2 : 1024;
+    if (new_cap > (1 << 22)) {
+      cr->span_count = 0;
+      cr->force_full_clear = 1;
+      return;
+    }
+    CyclicRefreshSpan *const ns =
+        (CyclicRefreshSpan *)avm_malloc((size_t)new_cap * sizeof(*ns));
+    if (ns == NULL) {
+      cr->span_count = 0;
+      cr->force_full_clear = 1;
+      return;
+    }
+    if (cr->spans != NULL) {
+      memcpy(ns, cr->spans, (size_t)cr->span_count * sizeof(*cr->spans));
+      avm_free(cr->spans);
+    }
+    cr->spans = ns;
+    cr->span_cap = new_cap;
+  }
+  cr->spans[cr->span_count].offset = offset;
+  cr->spans[cr->span_count].xmis = xmis;
+  cr->spans[cr->span_count].ymis = ymis;
+  ++cr->span_count;
 }
 
 // Check if this coding block, of size bsize, should be considered for refresh
@@ -205,6 +236,9 @@ void av2_cyclic_refresh_update_segment(const AV2_COMP *cpi,
 
   // Update entries in the cyclic refresh map with new_map_value, and
   // copy mbmi->segment_id into global segmentation map.
+  if (mbmi->segment_id != CR_SEGMENT_ID_BASE) {
+    record_map_span(cr, block_index, xmis, ymis);
+  }
   for (int y = 0; y < ymis; y++)
     for (int x = 0; x < xmis; x++) {
       int map_offset = block_index + y * cm->mi_params.mi_cols + x;
@@ -375,7 +409,28 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
   unsigned char *const seg_map = cpi->enc_seg.map;
   int i, block_count, bl_index, sb_rows, sb_cols, sbs_in_frame;
   int xmis, ymis, x, y;
-  memset(seg_map, CR_SEGMENT_ID_BASE, mi_params->mi_rows * mi_params->mi_cols);
+  const int map_cells = mi_params->mi_rows * mi_params->mi_cols;
+  const int active_now = cpi->active_map.enabled || cpi->active_map.update;
+  const int full_clear = active_now || cr->force_full_clear ||
+                         !cr->map_initialized ||
+                         cr->map_rows != mi_params->mi_rows ||
+                         cr->map_cols != mi_params->mi_cols;
+  if (full_clear) {
+    memset(seg_map, CR_SEGMENT_ID_BASE, map_cells);
+  } else {
+    for (int k = 0; k < cr->span_count; ++k) {
+      const CyclicRefreshSpan *const sp = &cr->spans[k];
+      for (int yy = 0; yy < sp->ymis; ++yy) {
+        memset(seg_map + sp->offset + yy * mi_params->mi_cols,
+               CR_SEGMENT_ID_BASE, sp->xmis);
+      }
+    }
+  }
+  cr->span_count = 0;
+  cr->map_initialized = 1;
+  cr->map_rows = mi_params->mi_rows;
+  cr->map_cols = mi_params->mi_cols;
+  cr->force_full_clear = active_now;
   sb_cols = (mi_params->mi_cols + cm->mib_size - 1) / cm->mib_size;
   sb_rows = (mi_params->mi_rows + cm->mib_size - 1) / cm->mib_size;
   sbs_in_frame = sb_cols * sb_rows;
@@ -444,6 +499,7 @@ static void cyclic_refresh_update_map(AV2_COMP *const cpi) {
     // Enforce constant segment over superblock.
     // If segment is at least half of superblock, set to 1.
     if (sum_map >= xmis * ymis / 2) {
+      record_map_span(cr, bl_index, xmis, ymis);
       for (y = 0; y < ymis; y++) {
         memset(seg_map + bl_index + y * mi_params->mi_cols,
                CR_SEGMENT_ID_BOOST1, (size_t)xmis);
@@ -544,6 +600,11 @@ void av2_cyclic_refresh_setup(AV2_COMP *const cpi) {
     // Set segmentation map to 0 and disable.
     unsigned char *const seg_map = cpi->enc_seg.map;
     memset(seg_map, 0, cm->mi_params.mi_rows * cm->mi_params.mi_cols);
+    cr->span_count = 0;
+    cr->map_initialized = 1;
+    cr->map_rows = cm->mi_params.mi_rows;
+    cr->map_cols = cm->mi_params.mi_cols;
+    cr->force_full_clear = cpi->active_map.enabled || cpi->active_map.update;
     av2_disable_segmentation(&cm->seg);
     if (cm->current_frame.frame_type == KEY_FRAME) {
       for (int i = 0; i <= (cm->mi_params.mi_rows * cm->mi_params.mi_cols); i++)
@@ -614,6 +675,11 @@ void av2_cyclic_refresh_reset_resize(AV2_COMP *const cpi) {
   const AV2_COMMON *const cm = &cpi->common;
   CYCLIC_REFRESH *const cr = cpi->cyclic_refresh;
   memset(cr->map, 0, cm->mi_params.mi_rows * cm->mi_params.mi_cols);
+  cr->span_count = 0;
+  cr->map_initialized = 0;
+  cr->map_rows = 0;
+  cr->map_cols = 0;
+  cr->force_full_clear = 0;
   cr->sb_index = 0;
   cr->apply_cyclic_refresh = 0;
 }

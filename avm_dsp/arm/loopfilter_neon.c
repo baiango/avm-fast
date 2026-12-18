@@ -988,6 +988,34 @@ static INLINE void hbd_lpf_asym_horizontal_4cols(
   delta = vshlq_n_s32(delta, 2);
   delta = vmaxq_s32(vminq_s32(delta, v_clamp), vnegq_s32(v_clamp));
   if (vmaxvq_u32(vreinterpretq_u32_s32(vabsq_s32(delta))) == 0) return;
+  if (width_neg == width_pos && !is_lossless_neg && !is_lossless_pos) {
+    const int w = width_neg;
+    const int32x4_t delta_side = vmulq_n_s32(delta, w_mult[w - 1]);
+    const int32x4_t adj0 = hbd_lpf_round_shift11(vmulq_n_s32(delta_side, w));
+    vst1_u16(s - pitch, hbd_lpf_clip_u16(vaddq_s32(cm1, adj0), v_max));
+    vst1_u16(s, hbd_lpf_clip_u16(vsubq_s32(c0, adj0), v_max));
+    if (w > 1) {
+      const int32x4_t adj1 =
+          hbd_lpf_round_shift11(vmulq_n_s32(delta_side, w - 1));
+      vst1_u16(s - 2 * pitch,
+               hbd_lpf_clip_u16(vaddq_s32(cm2, adj1), v_max));
+      vst1_u16(s + pitch, hbd_lpf_clip_u16(vsubq_s32(cp1, adj1), v_max));
+      for (int i = 2; i < w; i++) {
+        uint16_t *pn = s + (-(i + 1)) * pitch;
+        uint16_t *pp = s + i * pitch;
+        const int32x4_t cur_n =
+            vreinterpretq_s32_u32(vmovl_u16(vld1_u16(pn)));
+        const int32x4_t cur_p =
+            vreinterpretq_s32_u32(vmovl_u16(vld1_u16(pp)));
+        const int32x4_t adj =
+            hbd_lpf_round_shift11(vmulq_n_s32(delta_side, w - i));
+        vst1_u16(pn, hbd_lpf_clip_u16(vaddq_s32(cur_n, adj), v_max));
+        vst1_u16(pp, hbd_lpf_clip_u16(vsubq_s32(cur_p, adj), v_max));
+      }
+    }
+    return;
+  }
+
   if (!is_lossless_neg) {
     const int32x4_t delta_neg = vmulq_n_s32(delta, w_mult[width_neg - 1]);
     const int32x4_t adj0 =

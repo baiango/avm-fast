@@ -1354,7 +1354,11 @@ static void tf_apply_temporal_filter_c_impl(
             const double weight_f = interp * TF_WEIGHT_SCALE;
             weight = (int)weight_f;
             const double weight_frac = weight_f - (double)weight;
-            if (weight_frac < 0.01 || weight_frac > 0.99) {
+            // In smooth low-error spans the dense table interpolation is
+            // accurate enough at near-integer weight boundaries; keep the
+            // exact exponential fallback for higher-error spans.
+            if ((weight_frac < 0.01 || weight_frac > 0.99) &&
+                scaled_error >= 1.0) {
               weight = (int)(exp(-scaled_error) * TF_WEIGHT_SCALE);
             }
             cached_sum[subblock_idx] = sum_square_diff;

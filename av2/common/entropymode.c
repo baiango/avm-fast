@@ -1439,9 +1439,10 @@ static const uint16_t avg_cdf_mask_s7[7][8] = {
 static INLINE void avg_cdf_row8(avm_cdf_prob *left, const avm_cdf_prob *tr,
                                 uint16x4_t wt_left, uint16x4_t wt_tr,
                                 uint32x4_t offset, int32x4_t neg_shift,
-                                uint16x8_t mask, int use_mask) {
+                                uint16x8_t mask, int use_mask, int skip_equal) {
   const uint16x8_t vl = vld1q_u16(left);
   const uint16x8_t vt = vld1q_u16(tr);
+  if (skip_equal && vmaxvq_u16(veorq_u16(vl, vt)) == 0) return;
   uint32x4_t lo = vmull_u16(vget_low_u16(vl), wt_left);
   lo = vmlal_u16(lo, vget_low_u16(vt), wt_tr);
   uint32x4_t hi = vmull_u16(vget_high_u16(vl), wt_left);
@@ -1460,6 +1461,9 @@ static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
                            unsigned int shift) {
 #if defined(__ARM_NEON)
   const int active = nsymbs + 1;
+  const int skip_equal =
+      shift > 0 && (wt_left + wt_tr) == (1 << shift) &&
+      offset == (1u << (shift - 1));
   const uint16x4_t vwt_left = vdup_n_u16((uint16_t)wt_left);
   const uint16x4_t vwt_tr = vdup_n_u16((uint16_t)wt_tr);
   const uint32x4_t voffset = vdupq_n_u32(offset);
@@ -1478,7 +1482,7 @@ static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
     for (int c = 0; c < chunks; c++) {
       const uint16x8_t mask = vld1q_u16(masks[phase]);
       avg_cdf_row8(cdf_ptr_left + pos, cdf_ptr_tr + pos, vwt_left, vwt_tr,
-                   voffset, vneg_shift, mask, 1);
+                   voffset, vneg_shift, mask, 1, skip_equal);
       pos += 8;
       phase++;
       if (phase == period) phase = 0;
@@ -1500,7 +1504,7 @@ static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
     for (; si < num_cdfs; si++) {
       avg_cdf_row8(cdf_ptr_left + si * cdf_stride,
                    cdf_ptr_tr + si * cdf_stride, vwt_left, vwt_tr, voffset,
-                   vneg_shift, mask, 1);
+                   vneg_shift, mask, 1, skip_equal);
     }
   } else if (cdf_stride >= 16) {
     const uint16x8_t all = vdupq_n_u16(0xFFFF);
@@ -1509,9 +1513,10 @@ static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
     for (; si < num_cdfs; si++) {
       avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;
       const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;
-      avg_cdf_row8(left, tr, vwt_left, vwt_tr, voffset, vneg_shift, all, 0);
+      avg_cdf_row8(left, tr, vwt_left, vwt_tr, voffset, vneg_shift, all, 0,
+                   skip_equal);
       avg_cdf_row8(left + 8, tr + 8, vwt_left, vwt_tr, voffset, vneg_shift,
-                   mask1, 1);
+                   mask1, 1, skip_equal);
       for (int j = 16; j < active; j++) {
         left[j] = (avm_cdf_prob)(((int)left[j] * wt_left +
                                   (int)tr[j] * wt_tr + offset) >>
@@ -1525,7 +1530,8 @@ static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
     for (; si < num_cdfs; si++) {
       avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;
       const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;
-      avg_cdf_row8(left, tr, vwt_left, vwt_tr, voffset, vneg_shift, all, 0);
+      avg_cdf_row8(left, tr, vwt_left, vwt_tr, voffset, vneg_shift, all, 0,
+                   skip_equal);
       for (int j = 8; j < active; j++) {
         left[j] = (avm_cdf_prob)(((int)left[j] * wt_left +
                                   (int)tr[j] * wt_tr + offset) >>

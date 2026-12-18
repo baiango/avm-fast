@@ -2433,6 +2433,68 @@ static PARTITION_TYPE get_preset_partition(const AV2_COMMON *cm,
   return PARTITION_NONE;
 }
 
+typedef struct {
+  uint32_t fields0;
+  uint32_t fields1;
+  uint32_t fields2;
+  int32_t chroma[6];
+  uint32_t mode_cost_tag;
+} PartitionCostKey;
+
+#define PARTITION_COST_CACHE_SIZE 64
+typedef struct {
+  uint32_t generation;
+  PartitionCostKey key;
+  int cost[ALL_PARTITION_TYPES];
+} PartitionCostCacheEntry;
+
+typedef struct {
+  const AV2_COMMON *cm;
+  const MACROBLOCK *x;
+  unsigned int frame_number;
+  int sb_row;
+  int sb_col;
+  uint32_t generation;
+  PartitionCostCacheEntry entries[PARTITION_COST_CACHE_SIZE];
+} PartitionCostCache;
+
+static _Thread_local PartitionCostCache partition_cost_cache;
+
+static AVM_INLINE uint32_t partition_cost_mode_tag(const MACROBLOCK *x,
+                                                   int plane_index) {
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  uint32_t tag = 2166136261u;
+  const uint32_t values[5] = {
+    (uint32_t)mode_costs->do_split_cost[plane_index][0][0],
+    (uint32_t)mode_costs->do_square_split_cost[plane_index][0][0],
+    (uint32_t)mode_costs->rect_type_cost[plane_index][0][0],
+    (uint32_t)mode_costs->do_ext_partition_cost[plane_index][0][0][0],
+    (uint32_t)mode_costs
+        ->do_uneven_4way_partition_cost[plane_index][0][0][0],
+  };
+  for (int i = 0; i < 5; ++i) {
+    tag ^= values[i];
+    tag *= 16777619u;
+  }
+  return tag;
+}
+
+static AVM_INLINE uint32_t partition_cost_key_hash(const PartitionCostKey *key) {
+  uint32_t h = 2166136261u;
+  const uint32_t words[3] = { key->fields0, key->fields1, key->fields2 };
+  for (int i = 0; i < 3; ++i) {
+    h ^= words[i];
+    h *= 16777619u;
+  }
+  for (int i = 0; i < 6; ++i) {
+    h ^= (uint32_t)key->chroma[i];
+    h *= 16777619u;
+  }
+  h ^= key->mode_cost_tag;
+  h *= 16777619u;
+  return h;
+}
+
 static void init_partition_costs(const AV2_COMMON *const cm,
                                  const MACROBLOCK *const x, TREE_TYPE tree_type,
                                  REGION_TYPE parent_region_type, int mi_row,
@@ -2440,10 +2502,86 @@ static void init_partition_costs(const AV2_COMMON *const cm,
                                  const PARTITION_TREE *ptree_luma,
                                  const CHROMA_REF_INFO *chroma_ref_info,
                                  int *partition_cost) {
-  memset(partition_cost, 0, ALL_PARTITION_TYPES * sizeof(*partition_cost));
-
   PARTITION_TYPE derived_partition = av2_get_normative_forced_partition_type(
       &cm->mi_params, tree_type, ssx, ssy, mi_row, mi_col, bsize, ptree_luma);
+
+  // Forced cases keep their original early-out path and are not memoized.
+  PartitionCostKey key;
+  PartitionCostCacheEntry *cache_entry = NULL;
+  uint32_t key_hash = 0;
+  if (derived_partition == PARTITION_INVALID) {
+    const MACROBLOCKD *const xd = &x->e_mbd;
+    const int plane_index = (tree_type == CHROMA_PART);
+    const int plane = (xd->tree_type == CHROMA_PART);
+    memset(&key, 0, sizeof(key));
+    key.fields0 = (uint32_t)bsize | ((uint32_t)tree_type << 8) |
+                  ((uint32_t)xd->tree_type << 16) |
+                  ((uint32_t)parent_region_type << 24);
+    const int bw_mi = mi_size_wide[bsize];
+    const int bh_mi = mi_size_high[bsize];
+    int dist_bottom = cm->mi_params.mi_rows - mi_row;
+    int dist_right = cm->mi_params.mi_cols - mi_col;
+    if (dist_bottom < 0) dist_bottom = 0;
+    if (dist_bottom > 64) dist_bottom = 64;
+    if (dist_right < 0) dist_right = 0;
+    if (dist_right > 64) dist_right = 64;
+    const PARTITION_CONTEXT *const above_ctx =
+        xd->above_partition_context[plane] + mi_col;
+    const PARTITION_CONTEXT *const left_ctx =
+        xd->left_partition_context[plane] + (mi_row & MAX_MIB_MASK);
+    const uint8_t above0 = (uint8_t)above_ctx[0];
+    const uint8_t left0 = (uint8_t)left_ctx[0];
+    uint8_t above_mid = 0;
+    uint8_t left_mid = 0;
+    if (bw_mi > 1 && mi_col + bw_mi / 2 < cm->mi_params.mi_cols)
+      above_mid = (uint8_t)above_ctx[bw_mi / 2];
+    if (bh_mi > 1 && (mi_row & MAX_MIB_MASK) + bh_mi / 2 < MAX_MIB_SIZE)
+      left_mid = (uint8_t)left_ctx[bh_mi / 2];
+    key.fields1 = (uint32_t)(ssx & 1) | ((uint32_t)(ssy & 1) << 1) |
+                  ((uint32_t)dist_bottom << 8) |
+                  ((uint32_t)dist_right << 16) |
+                  ((uint32_t)above0 << 24);
+    key.fields2 = (uint32_t)left0 | ((uint32_t)above_mid << 8) |
+                  ((uint32_t)left_mid << 16) |
+                  (chroma_ref_info ? 1u << 24 : 0u);
+    if (chroma_ref_info) {
+      key.chroma[0] = chroma_ref_info->is_chroma_ref;
+      key.chroma[1] = chroma_ref_info->offset_started;
+      key.chroma[2] = chroma_ref_info->mi_row_chroma_base;
+      key.chroma[3] = chroma_ref_info->mi_col_chroma_base;
+      key.chroma[4] = chroma_ref_info->bsize;
+      key.chroma[5] = chroma_ref_info->bsize_base;
+    }
+    key.mode_cost_tag = partition_cost_mode_tag(x, plane_index);
+
+    const int mib_size = cm->mib_size;
+    const int sb_row = mi_row / mib_size;
+    const int sb_col = mi_col / mib_size;
+    const unsigned int frame_number = cm->current_frame.frame_number;
+    PartitionCostCache *const cache = &partition_cost_cache;
+    if (cache->cm != cm || cache->x != x ||
+        cache->frame_number != frame_number || cache->sb_row != sb_row ||
+        cache->sb_col != sb_col) {
+      cache->cm = cm;
+      cache->x = x;
+      cache->frame_number = frame_number;
+      cache->sb_row = sb_row;
+      cache->sb_col = sb_col;
+      if (++cache->generation == 0) {
+        memset(cache->entries, 0, sizeof(cache->entries));
+        cache->generation = 1;
+      }
+    }
+    key_hash = partition_cost_key_hash(&key);
+    cache_entry = &cache->entries[key_hash & (PARTITION_COST_CACHE_SIZE - 1)];
+    if (cache_entry->generation == cache->generation &&
+        memcmp(&cache_entry->key, &key, sizeof(key)) == 0) {
+      memcpy(partition_cost, cache_entry->cost, sizeof(cache_entry->cost));
+      return;
+    }
+  }
+
+  memset(partition_cost, 0, ALL_PARTITION_TYPES * sizeof(*partition_cost));
 
   bool partition_allowed[ALL_PARTITION_TYPES];
   init_allowed_partitions_for_signaling(partition_allowed, cm, tree_type,
@@ -2571,6 +2709,12 @@ static void init_partition_costs(const AV2_COMMON *const cm,
       }
     }
   }
+  if (cache_entry != NULL) {
+    cache_entry->generation = partition_cost_cache.generation;
+    cache_entry->key = key;
+    memcpy(cache_entry->cost, partition_cost, sizeof(cache_entry->cost));
+  }
+  (void)key_hash;
 }
 /*!\brief Fast non-RD block partition encoding.
  *

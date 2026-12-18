@@ -4465,6 +4465,7 @@ typedef struct motion_mode_candidate {
 /*!\cond */
 typedef struct motion_mode_best_st_candidate {
   motion_mode_candidate motion_mode_cand[MAX_WINNER_MOTION_MODES];
+  uint8_t cand_order[MAX_WINNER_MOTION_MODES];
   int num_motion_mode_cand;
 } motion_mode_best_st_candidate;
 
@@ -9175,12 +9176,13 @@ static AVM_INLINE void evaluate_motion_mode_for_winner_candidates(
     av2_init_rd_stats(&rd_stats_uv);
     int rate_mv;
 
-    rate_mv = best_motion_mode_cands->motion_mode_cand[cand].rate_mv;
-    args->skip_motion_mode =
-        best_motion_mode_cands->motion_mode_cand[cand].skip_motion_mode;
-    *mbmi = best_motion_mode_cands->motion_mode_cand[cand].mbmi;
-    rd_stats.rate =
-        best_motion_mode_cands->motion_mode_cand[cand].rate2_nocoeff;
+    const motion_mode_candidate *const cand_info =
+        &best_motion_mode_cands->motion_mode_cand[
+            best_motion_mode_cands->cand_order[cand]];
+    rate_mv = cand_info->rate_mv;
+    args->skip_motion_mode = cand_info->skip_motion_mode;
+    *mbmi = cand_info->mbmi;
+    rd_stats.rate = cand_info->rate2_nocoeff;
 
     // Continue if the best candidate is compound.
     if (!is_inter_singleref_mode(mbmi->mode)) continue;
@@ -9504,31 +9506,44 @@ static void handle_winner_cand(
 
   // find the best location to insert new motion mode candidate
   for (int j = 0; j < num_motion_mode_cand; j++) {
-    if (this_rd < best_motion_mode_cands->motion_mode_cand[j].rd_cost) {
+    if (this_rd <
+        best_motion_mode_cands
+            ->motion_mode_cand[best_motion_mode_cands->cand_order[j]]
+            .rd_cost) {
       valid_motion_mode_cand_loc = j;
       break;
     }
   }
 
-  // Insert motion mode if location is found
+  // Insert motion mode if location is found. Only byte-sized slot IDs move;
+  // the full candidate record is written once into a free or evicted slot.
   if (valid_motion_mode_cand_loc < max_winner_motion_mode_cand) {
+    const int new_count = AVMMIN(max_winner_motion_mode_cand,
+                                 num_motion_mode_cand + 1);
+    const int slot =
+        num_motion_mode_cand < max_winner_motion_mode_cand
+            ? num_motion_mode_cand
+            : best_motion_mode_cands
+                  ->cand_order[max_winner_motion_mode_cand - 1];
     if (num_motion_mode_cand > 0 &&
-        valid_motion_mode_cand_loc < max_winner_motion_mode_cand - 1)
-      memmove(
-          &best_motion_mode_cands
-               ->motion_mode_cand[valid_motion_mode_cand_loc + 1],
-          &best_motion_mode_cands->motion_mode_cand[valid_motion_mode_cand_loc],
-          (AVMMIN(num_motion_mode_cand, max_winner_motion_mode_cand - 1) -
-           valid_motion_mode_cand_loc) *
-              sizeof(best_motion_mode_cands->motion_mode_cand[0]));
+        valid_motion_mode_cand_loc < max_winner_motion_mode_cand - 1) {
+      const int move_count =
+          AVMMIN(num_motion_mode_cand, max_winner_motion_mode_cand - 1) -
+          valid_motion_mode_cand_loc;
+      if (move_count > 0)
+        memmove(
+            &best_motion_mode_cands
+                 ->cand_order[valid_motion_mode_cand_loc + 1],
+            &best_motion_mode_cands->cand_order[valid_motion_mode_cand_loc],
+            (size_t)move_count * sizeof(best_motion_mode_cands->cand_order[0]));
+    }
+    best_motion_mode_cands->cand_order[valid_motion_mode_cand_loc] =
+        (uint8_t)slot;
     motion_mode_cand->mbmi = *mbmi;
     motion_mode_cand->rd_cost = this_rd;
     motion_mode_cand->skip_motion_mode = skip_motion_mode;
-    best_motion_mode_cands->motion_mode_cand[valid_motion_mode_cand_loc] =
-        *motion_mode_cand;
-    best_motion_mode_cands->num_motion_mode_cand =
-        AVMMIN(max_winner_motion_mode_cand,
-               best_motion_mode_cands->num_motion_mode_cand + 1);
+    best_motion_mode_cands->motion_mode_cand[slot] = *motion_mode_cand;
+    best_motion_mode_cands->num_motion_mode_cand = new_count;
   }
 }
 
@@ -10186,8 +10201,10 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   motion_mode_best_st_candidate best_motion_mode_cands;
   // Initializing the number of motion mode candidates to zero.
   best_motion_mode_cands.num_motion_mode_cand = 0;
-  for (int i = 0; i < MAX_WINNER_MOTION_MODES; ++i)
+  for (int i = 0; i < MAX_WINNER_MOTION_MODES; ++i) {
     best_motion_mode_cands.motion_mode_cand[i].rd_cost = INT64_MAX;
+    best_motion_mode_cands.cand_order[i] = (uint8_t)i;
+  }
 
   for (int i = 0; i < SINGLE_REF_FRAMES; ++i) x->pred_sse[i] = INT_MAX;
 

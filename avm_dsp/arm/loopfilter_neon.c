@@ -1245,7 +1245,16 @@ static INLINE uint16x4_t hbd_lpf_apply_u16x4(uint16x4_t col, int32x4_t adj,
 static INLINE uint16x8_t hbd_lpf_wide_apply_u16x8(uint16x8_t px,
                                                   int32x4_t adj_lo,
                                                   int32x4_t adj_hi, int add,
-                                                  int32x4_t v_max) {
+                                                  int32x4_t v_max, int maxval,
+                                                  int safe16) {
+  if (safe16) {
+    const int16x8_t adj = vcombine_s16(vmovn_s32(adj_lo), vmovn_s32(adj_hi));
+    const int16x8_t cur = vreinterpretq_s16_u16(px);
+    const int16x8_t res = add ? vaddq_s16(cur, adj) : vsubq_s16(cur, adj);
+    const uint16x8_t clamped =
+        vreinterpretq_u16_s16(vmaxq_s16(res, vdupq_n_s16(0)));
+    return vminq_u16(clamped, vdupq_n_u16((uint16_t)maxval));
+  }
   const int32x4_t lo =
       vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(px)));
   const int32x4_t hi =
@@ -1273,6 +1282,10 @@ void avm_highbd_lpf_vertical_generic_neon(
   const int q_thresh_clamp = *q_thresh * q_thresh_mults[width - 1];
   const int maxval = hbd_lpf_maxval(bd);
   const int32x4_t v_max = vdupq_n_s32(maxval);
+  // |delta| <= q_thresh_clamp, and wide-side multipliers are at most 120 in
+  // magnitude, so |adj| <= floor((q_thresh_clamp * 120 + 1024) / 2048) <=
+  // 28652 for q_thresh_clamp <= 489000. Pixel + adj then fits in int16.
+  const int wide_safe16 = q_thresh_clamp <= 489000;
   const int delta_neg_mult = w_mult[width_neg - 1];
   const int delta_pos_mult = w_mult[width_pos - 1];
 
@@ -1438,8 +1451,8 @@ void avm_highbd_lpf_vertical_generic_neon(
         vmulq_laneq_s32(v_neg_mul_lo, v_delta_neg, lane));                   \
     const int32x4_t adj_hi = hbd_lpf_round_shift11(                          \
         vmulq_laneq_s32(v_neg_mul_hi, v_delta_neg, lane));                   \
-    vst1q_u16(base - 8,                                                      \
-              hbd_lpf_wide_apply_u16x8(px, adj_lo, adj_hi, 1, v_max));       \
+    vst1q_u16(base - 8, hbd_lpf_wide_apply_u16x8(                            \
+              px, adj_lo, adj_hi, 1, v_max, maxval, wide_safe16));           \
   } while (0)
       HBD_LPF_VERTICAL_NEG_FULL(0, 0);
       HBD_LPF_VERTICAL_NEG_FULL(1, 1);
@@ -1456,8 +1469,8 @@ void avm_highbd_lpf_vertical_generic_neon(
         vmulq_laneq_s32(v_neg_mul_lo, v_delta_neg, lane));                   \
     const int32x4_t adj_hi = hbd_lpf_round_shift11(                          \
         vmulq_laneq_s32(v_neg_mul_hi, v_delta_neg, lane));                   \
-    const uint16x8_t res =                                                   \
-        hbd_lpf_wide_apply_u16x8(px, adj_lo, adj_hi, 1, v_max);              \
+    const uint16x8_t res = hbd_lpf_wide_apply_u16x8(                         \
+        px, adj_lo, adj_hi, 1, v_max, maxval, wide_safe16);                  \
     vst1q_u16(base - 8, vbslq_u16(v_neg_mask, res, px));                     \
   } while (0)
       HBD_LPF_VERTICAL_NEG_MASKED(0, 0);
@@ -1481,8 +1494,8 @@ void avm_highbd_lpf_vertical_generic_neon(
         vmulq_laneq_s32(v_pos_mul_lo, v_delta_pos, lane));                   \
     const int32x4_t adj_hi = hbd_lpf_round_shift11(                          \
         vmulq_laneq_s32(v_pos_mul_hi, v_delta_pos, lane));                   \
-    vst1q_u16(base,                                                          \
-              hbd_lpf_wide_apply_u16x8(px, adj_lo, adj_hi, 0, v_max));       \
+    vst1q_u16(base, hbd_lpf_wide_apply_u16x8(                                \
+              px, adj_lo, adj_hi, 0, v_max, maxval, wide_safe16));           \
   } while (0)
       HBD_LPF_VERTICAL_POS_FULL(0, 0);
       HBD_LPF_VERTICAL_POS_FULL(1, 1);
@@ -1499,8 +1512,8 @@ void avm_highbd_lpf_vertical_generic_neon(
         vmulq_laneq_s32(v_pos_mul_lo, v_delta_pos, lane));                   \
     const int32x4_t adj_hi = hbd_lpf_round_shift11(                          \
         vmulq_laneq_s32(v_pos_mul_hi, v_delta_pos, lane));                   \
-    const uint16x8_t res =                                                   \
-        hbd_lpf_wide_apply_u16x8(px, adj_lo, adj_hi, 0, v_max);              \
+    const uint16x8_t res = hbd_lpf_wide_apply_u16x8(                         \
+        px, adj_lo, adj_hi, 0, v_max, maxval, wide_safe16);                  \
     vst1q_u16(base, vbslq_u16(v_pos_mask, res, px));                         \
   } while (0)
       HBD_LPF_VERTICAL_POS_MASKED(0, 0);

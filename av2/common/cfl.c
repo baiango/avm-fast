@@ -450,9 +450,22 @@ void cfl_implicit_fetch_neighbor_luma(const AV2_COMMON *cm,
 
     if (sub_x && sub_y) {
       uint16_t *input = dst - top_offset * input_stride;
+      const int filter_type = cm->seq_params.cfl_ds_filter_index;
+      const int tol = 16 << (xd->bd - 8);
       for (int i = 0; i < width; i += 2) {
         const int bot = i + bottom_offset * input_stride;
-        const int filter_type = cm->seq_params.cfl_ds_filter_index;
+        if (cfl_trial.active && filter_type != 0) {
+          const int a = input[i];
+          const int b = input[i + 1];
+          const int c = input[bot];
+          const int d = input[bot + 1];
+          const int mn = AVMMIN(AVMMIN(a, b), AVMMIN(c, d));
+          const int mx = AVMMAX(AVMMAX(a, b), AVMMAX(c, d));
+          if (mx - mn <= tol) {
+            output_q3[i >> 1] = (a + b + c + d) << 1;
+            continue;
+          }
+        }
         if (filter_type == 1) {
           output_q3[i >> 1] = input[AVMMAX(0, i - 1)] + 2 * input[i] +
                               input[i + 1] + input[bot + AVMMAX(-1, -i)] +
@@ -511,9 +524,23 @@ void cfl_implicit_fetch_neighbor_luma(const AV2_COMMON *cm,
   if (have_left) {
     if (sub_x && sub_y) {
       uint16_t *input = dst - 2;
+      const int filter_type = cm->seq_params.cfl_ds_filter_index;
+      const int tol = 16 << (xd->bd - 8);
       for (int j = 0; j < height; j += 2) {
         const int bot = input_stride;
-        const int filter_type = cm->seq_params.cfl_ds_filter_index;
+        if (cfl_trial.active && filter_type != 0) {
+          const int a = input[0];
+          const int b = input[1];
+          const int c = input[bot];
+          const int d = input[bot + 1];
+          const int mn = AVMMIN(AVMMIN(a, b), AVMMIN(c, d));
+          const int mx = AVMMAX(AVMMAX(a, b), AVMMAX(c, d));
+          if (mx - mn <= tol) {
+            output_q3[j >> 1] = (a + b + c + d) << 1;
+            input += input_stride * 2;
+            continue;
+          }
+        }
         if (filter_type == 1) {
           output_q3[j >> 1] = input[-1] + 2 * input[0] + input[1] +
                               input[bot - 1] + 2 * input[bot] + input[bot + 1];

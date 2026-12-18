@@ -2466,8 +2466,24 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
   // Counts of blocks with no more than color_thresh colors and variance larger
   // than var_thresh.
   int counts_2 = 0;
+  const int col_factor = 11;
+  const int var_factor = 12;
+  const int blk_cols = width / blk_w;
+  const int blk_rows = height / blk_h;
+  const int total_blocks = blk_cols * blk_rows;
+  // Both thresholds only compare against a constant bound.  Stop as soon as
+  // the remaining blocks cannot change either comparison; skip this when the
+  // integer threshold arithmetic could overflow so the original evaluation is
+  // kept for extreme frame sizes.  counts_1/counts_2 are not consumed by any
+  // other decision (set_hole_fill_decision ignores them).
+  const long long max_term =
+      (long long)total_blocks * blk_h * blk_w * var_factor;
+  const int can_stop_early =
+      (long long)width * height <= INT_MAX && max_term <= INT_MAX;
+  int processed_blocks = 0;
+  int stop_scan = 0;
 
-  for (int r = 0; r + blk_h <= height; r += blk_h) {
+  for (int r = 0; r + blk_h <= height && !stop_scan; r += blk_h) {
     for (int c = 0; c + blk_w <= width; c += blk_w) {
       const uint16_t *const this_src = src + r * stride + c;
       const int n_colors =
@@ -2481,11 +2497,32 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
             av2_high_get_sby_perpixel_variance(cpi, &buf, BLOCK_16X16, bd);
         if (var > var_thresh) ++counts_2;
       }
+      ++processed_blocks;
+      if (can_stop_early) {
+        const int remaining = total_blocks - processed_blocks;
+        const int sct_now =
+            counts_1 * blk_h * blk_w * col_factor > width * height;
+        const int sct_possible =
+            (counts_1 + remaining) * blk_h * blk_w * col_factor >
+            width * height;
+        if (!sct_possible) {
+          stop_scan = 1;
+          break;
+        }
+        if (sct_now) {
+          const int ibc_now =
+              counts_2 * blk_h * blk_w * var_factor > width * height;
+          const int ibc_possible =
+              (counts_2 + remaining) * blk_h * blk_w * var_factor >
+              width * height;
+          if (ibc_now || !ibc_possible) {
+            stop_scan = 1;
+            break;
+          }
+        }
+      }
     }
   }
-
-  const int col_factor = 11;
-  const int var_factor = 12;
 
   // The threshold values are selected experimentally.
   features->allow_screen_content_tools =

@@ -3159,16 +3159,21 @@ static inline void gdf_score_err_vec_s16(const int16x8_t e16,
 }
 #endif  // defined(__aarch64__)
 
-static void gdf_score_unit_local(
+// Scores two paired QP-model error buffers in one walk over reconstructed and
+// original pixels. The sums, per-QP bookkeeping and scalar tail remain exactly
+// those of the former separate single-buffer calls.
+static void gdf_score_unit_pair_local(
     const uint16_t *rec_pnt, const uint16_t *org_pnt,
-    const int rec_stride, const int org_stride, const int16_t *err_pnt,
-    const int err_stride, const int i_min, const int i_max, const int j_min,
-    const int j_max, const int pxl_max, const int err_shift,
-    const int err_half, int64_t *rec_pic_error,
-    int64_t *const flg_pic_error[GDF_RDO_SCALE_NUM], const int qp_idx,
-    int64_t *total_flg, const int total_flg_mult) {
+    const int rec_stride, const int org_stride, const int16_t *err_pnt0,
+    const int16_t *err_pnt1, const int err_stride, const int i_min,
+    const int i_max, const int j_min, const int j_max, const int pxl_max,
+    const int err_shift, const int err_half, int64_t *rec_pic_error,
+    int64_t *flg_pic_error0[GDF_RDO_SCALE_NUM],
+    int64_t *flg_pic_error1[GDF_RDO_SCALE_NUM], const int qp_idx0,
+    const int qp_idx1, int64_t *total_flg, const int total_flg_mult) {
   int64_t local_rec = 0;
-  int64_t local_flg[GDF_RDO_SCALE_NUM] = { 0 };
+  int64_t local_flg0[GDF_RDO_SCALE_NUM] = { 0 };
+  int64_t local_flg1[GDF_RDO_SCALE_NUM] = { 0 };
 #if defined(__aarch64__)
   GdfScoreVecConsts c;
   c.zero16 = vdupq_n_s16(0);
@@ -3182,69 +3187,95 @@ static void gdf_score_unit_local(
   c.fold2 = err_shift >= 1;
   c.fold4 = err_shift >= 2;
   int64x2_t rec_acc = vdupq_n_s64(0);
-  int64x2_t flg_acc[GDF_RDO_SCALE_NUM];
-  for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) flg_acc[s] = vdupq_n_s64(0);
+  int64x2_t flg_acc0[GDF_RDO_SCALE_NUM];
+  int64x2_t flg_acc1[GDF_RDO_SCALE_NUM];
+  for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+    flg_acc0[s] = vdupq_n_s64(0);
+    flg_acc1[s] = vdupq_n_s64(0);
+  }
 #endif
   for (int i = i_min; i < i_max; i++) {
     const uint16_t *rec_row = rec_pnt + i * rec_stride;
     const uint16_t *org_row = org_pnt + i * org_stride;
-    const int16_t *err_row = err_pnt + (i - i_min) * err_stride;
+    const int16_t *err_row0 = err_pnt0 + (i - i_min) * err_stride;
+    const int16_t *err_row1 = err_pnt1 + (i - i_min) * err_stride;
     int j = j_min;
 #if defined(__aarch64__)
     int32x4_t rec_row_acc = vdupq_n_s32(0);
-    int32x4_t flg_row_acc[GDF_RDO_SCALE_NUM];
-    for (int s = 0; s < GDF_RDO_SCALE_NUM; s++)
-      flg_row_acc[s] = vdupq_n_s32(0);
+    int32x4_t flg_row_acc0[GDF_RDO_SCALE_NUM];
+    int32x4_t flg_row_acc1[GDF_RDO_SCALE_NUM];
+    for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+      flg_row_acc0[s] = vdupq_n_s32(0);
+      flg_row_acc1[s] = vdupq_n_s32(0);
+    }
     for (; j + 8 <= j_max; j += 8) {
-      const int16x8_t e16 = vld1q_s16(err_row + (j - j_min));
+      const int16x8_t e16_0 = vld1q_s16(err_row0 + (j - j_min));
+      const int16x8_t e16_1 = vld1q_s16(err_row1 + (j - j_min));
       const int16x8_t r16 =
           vreinterpretq_s16_u16(vld1q_u16(rec_row + j));
       const int16x8_t o16 =
           vreinterpretq_s16_u16(vld1q_u16(org_row + j));
       const int16x8_t drec = vsubq_s16(r16, o16);
-      if (qp_idx == 0) {
+      if (qp_idx0 == 0) {
         rec_row_acc = vmlal_s16(rec_row_acc, vget_low_s16(drec),
                                 vget_low_s16(drec));
         rec_row_acc = vmlal_high_s16(rec_row_acc, drec, drec);
       }
-      gdf_score_err_vec_s16(e16, r16, o16, drec, flg_row_acc, &c);
+      gdf_score_err_vec_s16(e16_0, r16, o16, drec, flg_row_acc0, &c);
+      gdf_score_err_vec_s16(e16_1, r16, o16, drec, flg_row_acc1, &c);
     }
-    if (qp_idx == 0) {
+    if (qp_idx0 == 0) {
       rec_acc = vaddq_s64(rec_acc, vpaddlq_s32(rec_row_acc));
     }
     for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
-      flg_acc[s] = vaddq_s64(flg_acc[s], vpaddlq_s32(flg_row_acc[s]));
+      flg_acc0[s] = vaddq_s64(flg_acc0[s], vpaddlq_s32(flg_row_acc0[s]));
+      flg_acc1[s] = vaddq_s64(flg_acc1[s], vpaddlq_s32(flg_row_acc1[s]));
     }
 #endif
     for (; j < j_max; j++) {
       const int err_idx = j - j_min;
-      if (qp_idx == 0) {
+      if (qp_idx0 == 0) {
         const int64_t tmp_err = (int64_t)rec_row[j] - org_row[j];
         local_rec += tmp_err * tmp_err;
       }
       for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
-        int32_t tmp_val = (s + 1) * err_row[err_idx];
-        if (tmp_val > 0) {
-          tmp_val = (tmp_val + err_half) >> err_shift;
+        int32_t tmp_val0 = (s + 1) * err_row0[err_idx];
+        if (tmp_val0 > 0) {
+          tmp_val0 = (tmp_val0 + err_half) >> err_shift;
         } else {
-          tmp_val = -(((-tmp_val) + err_half) >> err_shift);
+          tmp_val0 = -(((-tmp_val0) + err_half) >> err_shift);
         }
-        tmp_val = CLIP(tmp_val + (int)rec_row[j], 0, pxl_max) - (int)org_row[j];
-        local_flg[s] += (int64_t)tmp_val * tmp_val;
+        tmp_val0 =
+            CLIP(tmp_val0 + (int)rec_row[j], 0, pxl_max) - (int)org_row[j];
+        local_flg0[s] += (int64_t)tmp_val0 * tmp_val0;
+        int32_t tmp_val1 = (s + 1) * err_row1[err_idx];
+        if (tmp_val1 > 0) {
+          tmp_val1 = (tmp_val1 + err_half) >> err_shift;
+        } else {
+          tmp_val1 = -(((-tmp_val1) + err_half) >> err_shift);
+        }
+        tmp_val1 =
+            CLIP(tmp_val1 + (int)rec_row[j], 0, pxl_max) - (int)org_row[j];
+        local_flg1[s] += (int64_t)tmp_val1 * tmp_val1;
       }
     }
   }
 #if defined(__aarch64__)
-  if (qp_idx == 0) local_rec += vaddvq_s64(rec_acc);
-  for (int s = 0; s < GDF_RDO_SCALE_NUM; s++)
-    local_flg[s] += vaddvq_s64(flg_acc[s]);
-#endif
-  if (qp_idx == 0) *rec_pic_error += local_rec;
+  if (qp_idx0 == 0) local_rec += vaddvq_s64(rec_acc);
   for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
-    *flg_pic_error[s] += local_flg[s];
+    local_flg0[s] += vaddvq_s64(flg_acc0[s]);
+    local_flg1[s] += vaddvq_s64(flg_acc1[s]);
+  }
+#endif
+  if (qp_idx0 == 0) *rec_pic_error += local_rec;
+  for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+    *flg_pic_error0[s] += local_flg0[s];
+    *flg_pic_error1[s] += local_flg1[s];
     if (total_flg != NULL && total_flg_mult != 0) {
-      total_flg[s * GDF_RDO_QP_NUM + qp_idx] +=
-          (int64_t)total_flg_mult * local_flg[s];
+      total_flg[s * GDF_RDO_QP_NUM + qp_idx0] +=
+          (int64_t)total_flg_mult * local_flg0[s];
+      total_flg[s * GDF_RDO_QP_NUM + qp_idx1] +=
+          (int64_t)total_flg_mult * local_flg1[s];
     }
   }
 }
@@ -3669,22 +3700,21 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
               gi->lap_stride, gi->cls_ptr, gi->cls_stride, gi->err_ptr,
               ctx->err_pic_alt, gi->err_stride, ctx->pxl_shift,
               ctx->ref_dst_idx);
-          int16_t *err_bufs[2] = { gi->err_ptr, ctx->err_pic_alt };
-          for (int p = 0; p < 2; p++) {
-            const int qp_idx = qp_pair + p;
-            int64_t *flg_ptrs[GDF_RDO_SCALE_NUM];
-            for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
-                 scale_idx++) {
-              flg_ptrs[scale_idx] =
-                  &ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx];
-            }
-            gdf_score_unit_local(
-                ctx->rec_pnt, ctx->org_pnt, ctx->rec_stride, ctx->org_stride,
-                err_bufs[p], gi->err_stride, i_min, i_max, j_min, j_max,
-                ctx->pxl_max, ctx->err_shift, ctx->err_shift_half_pow2,
-                &ctx->rec_pic_error[b->blk_idx], flg_ptrs, qp_idx,
-                ctx->total_flg, blk_mult);
+          int64_t *flg_ptrs0[GDF_RDO_SCALE_NUM];
+          int64_t *flg_ptrs1[GDF_RDO_SCALE_NUM];
+          for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
+               scale_idx++) {
+            flg_ptrs0[scale_idx] =
+                &ctx->flg_pic_error[scale_idx][qp0][b->blk_idx];
+            flg_ptrs1[scale_idx] =
+                &ctx->flg_pic_error[scale_idx][qp1][b->blk_idx];
           }
+          gdf_score_unit_pair_local(
+              ctx->rec_pnt, ctx->org_pnt, ctx->rec_stride, ctx->org_stride,
+              gi->err_ptr, ctx->err_pic_alt, gi->err_stride, i_min, i_max,
+              j_min, j_max, ctx->pxl_max, ctx->err_shift,
+              ctx->err_shift_half_pow2, &ctx->rec_pic_error[b->blk_idx],
+              flg_ptrs0, flg_ptrs1, qp0, qp1, ctx->total_flg, blk_mult);
         }
       } else {
         for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
@@ -4062,23 +4092,22 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
                       cm->gdf_info.cls_stride, cm->gdf_info.err_ptr,
                       serial_err_alt, cm->gdf_info.err_stride, pxl_shift,
                       ref_dst_idx);
-                  int16_t *err_bufs[2] = { cm->gdf_info.err_ptr,
-                                           serial_err_alt };
-                  for (int p = 0; p < 2; p++) {
-                    const int qp_idx = qp_pair + p;
-                    int64_t *flg_ptrs[GDF_RDO_SCALE_NUM];
-                    for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
-                         scale_idx++) {
-                      flg_ptrs[scale_idx] =
-                          &flg_pic_error[scale_idx][qp_idx][blk_idx];
-                    }
-                    gdf_score_unit_local(
-                        rec_pnt, org_pnt, rec_stride, org_stride,
-                        err_bufs[p], cm->gdf_info.err_stride, i_min, i_max,
-                        j_min, j_max, pxl_max, err_shift,
-                        err_shift_half_pow2, &rec_pic_error[blk_idx], flg_ptrs,
-                        qp_idx, &total_flg_error[0][0], blk_mult);
+                  int64_t *flg_ptrs0[GDF_RDO_SCALE_NUM];
+                  int64_t *flg_ptrs1[GDF_RDO_SCALE_NUM];
+                  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
+                       scale_idx++) {
+                    flg_ptrs0[scale_idx] =
+                        &flg_pic_error[scale_idx][qp0][blk_idx];
+                    flg_ptrs1[scale_idx] =
+                        &flg_pic_error[scale_idx][qp1][blk_idx];
                   }
+                  gdf_score_unit_pair_local(
+                      rec_pnt, org_pnt, rec_stride, org_stride,
+                      cm->gdf_info.err_ptr, serial_err_alt,
+                      cm->gdf_info.err_stride, i_min, i_max, j_min, j_max,
+                      pxl_max, err_shift, err_shift_half_pow2,
+                      &rec_pic_error[blk_idx], flg_ptrs0, flg_ptrs1, qp0, qp1,
+                      &total_flg_error[0][0], blk_mult);
                 }
               } else {
                 for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {

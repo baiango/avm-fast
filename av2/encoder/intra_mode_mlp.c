@@ -238,22 +238,36 @@ void intra_mode_mlp_predict(const float *features, float *logits) {
 }
 
 void intra_mode_mlp_get_topk(const float *logits, int k, int *modes) {
-  uint8_t used[MLP_OUTPUT_DIM] = { 0 };
-  for (int t = 0; t < k; t++) {
-    float best_val = -1e30f;
-    int best_idx = -1;
-    for (int i = 0; i < MLP_OUTPUT_DIM; i++) {
-      if (used[i]) continue;
-      // First unused index is a NaN-safe fallback: logits[i] > best_val is
-      // always false when logits[i] is NaN, so without this best_idx could
-      // otherwise stay unset (or, previously, default to an already-used 0).
-      if (best_idx < 0) best_idx = i;
-      if (logits[i] > best_val) {
-        best_val = logits[i];
-        best_idx = i;
+  if (k <= 0) return;
+  // One pass maintains up to k qualified entries (logit > -1e30f) in
+  // descending score order with smaller-index tie breaking; logits that are
+  // NaN, infinite-negative or <= -1e30f are collected in index order to
+  // reproduce the original repeated-scan fallback exactly.
+  float top_val[MLP_OUTPUT_DIM];
+  int top_idx[MLP_OUTPUT_DIM];
+  int unq_idx[MLP_OUTPUT_DIM];
+  int n_top = 0, n_unq = 0;
+  for (int i = 0; i < MLP_OUTPUT_DIM; i++) {
+    const float v = logits[i];
+    if (v > -1e30f) {
+      if (n_top == k) {
+        if (!(v > top_val[k - 1])) continue;
+        n_top--;
       }
+      int pos = n_top;
+      while (pos > 0 && v > top_val[pos - 1]) {
+        top_val[pos] = top_val[pos - 1];
+        top_idx[pos] = top_idx[pos - 1];
+        pos--;
+      }
+      top_val[pos] = v;
+      top_idx[pos] = i;
+      n_top++;
+    } else {
+      unq_idx[n_unq++] = i;
     }
-    modes[t] = best_idx;
-    used[best_idx] = 1;
   }
+  int n = 0;
+  for (int i = 0; i < n_top && n < k; i++) modes[n++] = top_idx[i];
+  for (int i = 0; i < n_unq && n < k; i++) modes[n++] = unq_idx[i];
 }

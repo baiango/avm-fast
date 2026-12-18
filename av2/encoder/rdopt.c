@@ -4006,12 +4006,22 @@ static AVM_INLINE unsigned simple_trans_pred_cache_hash(
   return h & (SIMPLE_TRANS_PRED_CACHE_SIZE - 1);
 }
 
+typedef struct Ws06PredSig {
+  int ref_idx;
+  int64_t price;
+  FULLPEL_MV fmv;
+  uint16_t samples[5];
+  int est_rate;
+  int64_t est_dist;
+} Ws06PredSig;
+
 // Compute the estimated RD cost for the motion vector with simple translation.
 static int64_t simple_translation_pred_rd(
     AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
     HandleInterModeArgs *args, int *ref_mv_idx, inter_mode_info *mode_info,
     int64_t ref_best_rd, BLOCK_SIZE bsize, const int flex_mv_cost,
-    SimpleTransPredCache *pred_cache) {
+    SimpleTransPredCache *pred_cache, Ws06PredSig *ws_sigs,
+    int *ws_num_sigs) {
   MACROBLOCKD *xd = &x->e_mbd;
   MB_MODE_INFO *mbmi = xd->mi[0];
   MB_MODE_INFO_EXT *const mbmi_ext = x->mbmi_ext;
@@ -4119,8 +4129,61 @@ static int64_t simple_translation_pred_rd(
                                 AVM_PLANE_Y, AVM_PLANE_Y);
   int est_rate;
   int64_t est_dist;
-  model_rd_sb_fn[MODELRD_CURVFIT](cpi, bsize, x, xd, 0, 0, &est_rate, &est_dist,
-                                  NULL, NULL, NULL, NULL, NULL);
+  int ws_skip_model = 0;
+  Ws06PredSig cur_sig;
+  if (!is_comp_pred) {
+    const int bw = block_size_wide[bsize];
+    const int bh = block_size_high[bsize];
+    const int stride = p[0].dst.stride;
+    const uint16_t *const pred = p[0].dst.buf;
+    cur_sig.ref_idx = pred_ref_idx;
+    cur_sig.price = rd_stats->rate;
+    cur_sig.fmv = get_fullmv_from_mv(&mbmi->mv[0].as_mv);
+    cur_sig.samples[0] = pred[0];
+    cur_sig.samples[1] = pred[bw - 1];
+    cur_sig.samples[2] = pred[(bh - 1) * stride];
+    cur_sig.samples[3] = pred[(bh - 1) * stride + bw - 1];
+    cur_sig.samples[4] = pred[(bh / 2) * stride + bw / 2];
+    uint16_t mn = cur_sig.samples[0], mx = cur_sig.samples[0];
+    for (int i = 1; i < 5; ++i) {
+      mn = AVMMIN(mn, cur_sig.samples[i]);
+      mx = AVMMAX(mx, cur_sig.samples[i]);
+    }
+    const uint16_t smooth_limit = (uint16_t)(8 << (xd->bd - 8));
+    if ((uint16_t)(mx - mn) <= smooth_limit) {
+      for (int q = 0; q < *ws_num_sigs; ++q) {
+        const Ws06PredSig *const ps = &ws_sigs[q];
+        if (ps->ref_idx != cur_sig.ref_idx) continue;
+        if (abs(ps->fmv.row - cur_sig.fmv.row) +
+                abs(ps->fmv.col - cur_sig.fmv.col) >
+            4)
+          continue;
+        int match = 1;
+        for (int i = 0; i < 5; ++i) {
+          if (ps->samples[i] != cur_sig.samples[i]) {
+            match = 0;
+            break;
+          }
+        }
+        if (match && cur_sig.price >= ps->price) {
+          est_rate = ps->est_rate;
+          est_dist = ps->est_dist;
+          ws_skip_model = 1;
+          break;
+        }
+      }
+    }
+  }
+  if (!ws_skip_model) {
+    model_rd_sb_fn[MODELRD_CURVFIT](cpi, bsize, x, xd, 0, 0, &est_rate,
+                                    &est_dist, NULL, NULL, NULL, NULL, NULL);
+    if (!is_comp_pred &&
+        *ws_num_sigs < MAX_REF_MV_SQUARE) {
+      cur_sig.est_rate = est_rate;
+      cur_sig.est_dist = est_dist;
+      ws_sigs[(*ws_num_sigs)++] = cur_sig;
+    }
+  }
   if (pred_entry) {
     pred_entry->est_rate = est_rate;
     pred_entry->est_dist = est_dist;
@@ -4297,6 +4360,25 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   // Calculate the RD cost for the motion vectors using simple translation.
   int64_t idx_rdcost[MAX_REF_MV_SQUARE];
   for (int i = 0; i < MAX_REF_MV_SQUARE; i++) idx_rdcost[i] = INT64_MAX;
+  Ws06PredSig ws_sigs[MAX_REF_MV_SQUARE];
+  int ws_num_sigs = 0;
+  if (live_count > 1) {
+    for (int a = 1; a < live_count; ++a) {
+      const int key = live_idx[a];
+      const int k0 = live_ref_mv_idx[a][0];
+      const int k1 = live_ref_mv_idx[a][1];
+      int b = a - 1;
+      while (b >= 0 && live_idx[b] > key) {
+        live_idx[b + 1] = live_idx[b];
+        live_ref_mv_idx[b + 1][0] = live_ref_mv_idx[b][0];
+        live_ref_mv_idx[b + 1][1] = live_ref_mv_idx[b][1];
+        --b;
+      }
+      live_idx[b + 1] = key;
+      live_ref_mv_idx[b + 1][0] = k0;
+      live_ref_mv_idx[b + 1][1] = k1;
+    }
+  }
 
   for (int k = 0; k < live_count; ++k) {
     const int i = live_idx[k];
@@ -4307,7 +4389,7 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
     }
     idx_rdcost[i] = simple_translation_pred_rd(
         cpi, x, rd_stats, args, live_ref_mv_idx[k], mode_info, ref_best_rd,
-        bsize, flex_mv_cost, pred_cache);
+        bsize, flex_mv_cost, pred_cache, ws_sigs, &ws_num_sigs);
   }
 
   // Find the index with the best RD cost.

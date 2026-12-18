@@ -487,13 +487,13 @@ static INLINE void diamond_sad_x4(
 typedef struct {
   FULLPEL_MV mv;
   unsigned int sad;
-  int valid;
   // sad is only a lower bound on the true SAD when bounded is set. Such an
   // entry may only reject probes whose cutoff is at most sad.
   int bounded;
 } DIAMOND_SAD_CACHE_ENTRY;
 typedef struct {
   DIAMOND_SAD_CACHE_ENTRY entries[DIAMOND_SAD_CACHE_ENTRIES];
+  unsigned int valid_bits;
 } DIAMOND_SAD_CACHE;
 
 static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
@@ -510,9 +510,10 @@ static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
                                         const FULLPEL_MV *mv,
                                         unsigned int limit,
                                         unsigned int *sad, int *exact) {
-  const DIAMOND_SAD_CACHE_ENTRY *entry =
-      &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
-  if (entry->valid && entry->mv.row == mv->row && entry->mv.col == mv->col) {
+  const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+  if ((cache->valid_bits & (1u << slot)) == 0) return 0;
+  const DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
+  if (entry->mv.row == mv->row && entry->mv.col == mv->col) {
     // A truncated partial sum can only prove that the true SAD is at least
     // entry->sad, so it answers cutoffs at or below that lower bound.
     if (entry->bounded && limit > entry->sad) return 0;
@@ -526,12 +527,12 @@ static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
 static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
                                          const FULLPEL_MV *mv,
                                          unsigned int sad, int bounded) {
-  DIAMOND_SAD_CACHE_ENTRY *entry =
-      &cache->entries[diamond_sad_cache_hash(mv->row, mv->col)];
+  const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+  DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
   entry->mv = *mv;
   entry->sad = sad;
-  entry->valid = 1;
   entry->bounded = bounded;
+  cache->valid_bits |= 1u << slot;
 }
 
 // Evaluates n (1..4) unmasked probe MVs, replaying raw SADs cached from
@@ -3117,7 +3118,7 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
   DIAMOND_SEARCH_START start;
   init_diamond_search_start(start_mv, ms_params, &start);
   DIAMOND_SAD_CACHE sad_cache;
-  memset(&sad_cache, 0, sizeof(sad_cache));
+  sad_cache.valid_bits = 0;
   int bestsme =
       diamond_search_sad(&start, ms_params, step_param, &n, best_mv,
                          second_best_mv, &sad_cache);

@@ -849,6 +849,212 @@ static void highbd_dr_predictor_idif(uint16_t *dst, ptrdiff_t stride,
   }
 }
 
+static INLINE void blend_pred_sample(uint16_t *p, int v) {
+  *p = (uint16_t)((*p + v + 1) >> 1);
+}
+
+#if HAVE_NEON
+void av2_highbd_dr_prediction_z1_idif_neon_blend(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index);
+void av2_highbd_dr_prediction_z2_idif_neon_blend(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index);
+void av2_highbd_dr_prediction_z3_idif_neon_blend(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index);
+#else
+static void highbd_dr_prediction_z1_idif_blend_c(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index) {
+  (void)left;
+  (void)dy;
+  assert(dy == 1);
+  assert(dx > 0);
+  const int max_base_x = (bw + bh) - 1 + (mrl_index << 1);
+  const int frac_bits = 6;
+  const int base_inc = 1;
+  int x = dx * (1 + mrl_index);
+  uint16_t ref[4] = { 0 };
+  for (int r = 0; r < bh; ++r, dst += stride, x += dx) {
+    int base = x >> frac_bits;
+    const int shift = (x & 0x3F) >> 1;
+    if (base > max_base_x) {
+      for (int i = r; i < bh; ++i) {
+        for (int c = 0; c < bw; ++c)
+          blend_pred_sample(dst + c, above[max_base_x]);
+        dst += stride;
+      }
+      return;
+    }
+    for (int c = 0; c < bw; ++c, base += base_inc) {
+      if (base <= max_base_x) {
+        ref[0] = above[base - 1];
+        ref[1] = above[base];
+        ref[2] = above[base + 1];
+        ref[3] = above[base + 2];
+        const int val = av2_dr_interp_filter[shift][0] * ref[0] +
+                        av2_dr_interp_filter[shift][1] * ref[1] +
+                        av2_dr_interp_filter[shift][2] * ref[2] +
+                        av2_dr_interp_filter[shift][3] * ref[3];
+        blend_pred_sample(
+            dst + c,
+            clip_pixel_highbd(ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER),
+                              bd));
+      } else {
+        blend_pred_sample(dst + c, above[max_base_x]);
+      }
+    }
+  }
+}
+
+static void highbd_dr_prediction_z2_idif_blend_c(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index) {
+  (void)bd;
+  assert(dx > 0);
+  assert(dy > 0);
+  const int min_base_x = -1 - mrl_index;
+  const int min_base_y = -1 - mrl_index;
+  (void)min_base_y;
+  const int frac_bits_x = 6;
+  const int frac_bits_y = 6;
+  uint16_t ref[4] = { 0 };
+  for (int r = 0; r < bh; ++r) {
+    for (int c = 0; c < bw; ++c) {
+      int val;
+      int y = r + 1;
+      int x = (c << 6) - (y + mrl_index) * dx;
+      const int base_x = x >> frac_bits_x;
+      if (base_x >= min_base_x) {
+        const int shift = (x & 0x3F) >> 1;
+        ref[0] = above[base_x - 1];
+        ref[1] = above[base_x];
+        ref[2] = above[base_x + 1];
+        ref[3] = above[base_x + 2];
+        val = av2_dr_interp_filter[shift][0] * ref[0] +
+              av2_dr_interp_filter[shift][1] * ref[1] +
+              av2_dr_interp_filter[shift][2] * ref[2] +
+              av2_dr_interp_filter[shift][3] * ref[3];
+        val = clip_pixel_highbd(ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER),
+                                bd);
+      } else {
+        x = c + 1;
+        y = (r << 6) - (x + mrl_index) * dy;
+        const int base_y = y >> frac_bits_y;
+        assert(base_y >= min_base_y);
+        const int shift = (y & 0x3F) >> 1;
+        ref[0] = left[base_y - 1];
+        ref[1] = left[base_y];
+        ref[2] = left[base_y + 1];
+        ref[3] = left[base_y + 2];
+        val = av2_dr_interp_filter[shift][0] * ref[0] +
+              av2_dr_interp_filter[shift][1] * ref[1] +
+              av2_dr_interp_filter[shift][2] * ref[2] +
+              av2_dr_interp_filter[shift][3] * ref[3];
+        val = clip_pixel_highbd(ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER),
+                                bd);
+      }
+      blend_pred_sample(dst + c, val);
+    }
+    dst += stride;
+  }
+}
+
+static void highbd_dr_prediction_z3_idif_blend_c(
+    uint16_t *dst, ptrdiff_t stride, int bw, int bh, const uint16_t *above,
+    const uint16_t *left, int dx, int dy, int bd, int mrl_index) {
+  (void)above;
+  (void)dx;
+  (void)bd;
+  assert(dx == 1);
+  assert(dy > 0);
+  uint16_t ref[4] = { 0 };
+  const int max_base_y = (bw + bh) - 1 + (mrl_index << 1);
+  const int frac_bits = 6;
+  const int base_inc = 1;
+  int y = dy * (1 + mrl_index);
+  for (int c = 0; c < bw; ++c, y += dy) {
+    int base = y >> frac_bits;
+    const int shift = (y & 0x3F) >> 1;
+    for (int r = 0; r < bh; ++r, base += base_inc) {
+      if (base <= max_base_y) {
+        ref[0] = left[base - 1];
+        ref[1] = left[base];
+        ref[2] = left[base + 1];
+        ref[3] = left[base + 2];
+        const int val = av2_dr_interp_filter[shift][0] * ref[0] +
+                        av2_dr_interp_filter[shift][1] * ref[1] +
+                        av2_dr_interp_filter[shift][2] * ref[2] +
+                        av2_dr_interp_filter[shift][3] * ref[3];
+        blend_pred_sample(
+            dst + r * stride + c,
+            clip_pixel_highbd(ROUND_POWER_OF_TWO(val, POWER_DR_INTERP_FILTER),
+                              bd));
+      } else {
+        for (; r < bh; ++r)
+          blend_pred_sample(dst + r * stride + c, left[max_base_y]);
+        break;
+      }
+    }
+  }
+}
+
+#define av2_highbd_dr_prediction_z1_idif_neon_blend \
+  highbd_dr_prediction_z1_idif_blend_c
+#define av2_highbd_dr_prediction_z2_idif_neon_blend \
+  highbd_dr_prediction_z2_idif_blend_c
+#define av2_highbd_dr_prediction_z3_idif_neon_blend \
+  highbd_dr_prediction_z3_idif_blend_c
+#endif
+
+static void highbd_dr_predictor_idif_blend(uint16_t *dst, ptrdiff_t stride,
+                                           TX_SIZE tx_size, uint16_t *above,
+                                           uint16_t *left, int angle, int bd,
+                                           int mrl_index) {
+  const int dx = av2_get_dx(angle);
+  const int dy = av2_get_dy(angle);
+  const int bw = tx_size_wide[tx_size];
+  const int bh = tx_size_high[tx_size];
+  assert(angle > 0 && angle < 270);
+
+  const int max_base_z1_z3 = (bw + bh) - 1 + (mrl_index << 1);
+  const int max_base_z2_above = bw - 1;
+  const int max_base_z2_left = bh - 1;
+  const int min_base_z2 = -(1 + mrl_index);
+
+  if (angle > 0 && angle < 90) {
+    above[max_base_z1_z3 + 1] = above[max_base_z1_z3];
+    above[max_base_z1_z3 + 2] = above[max_base_z1_z3];
+    av2_highbd_dr_prediction_z1_idif_neon_blend(
+        dst, stride, bw, bh, above, left, dx, dy, bd, mrl_index);
+  } else if (angle > 90 && angle < 180) {
+    above[min_base_z2 - 1] = above[min_base_z2];
+    left[min_base_z2 - 1] = left[min_base_z2];
+    if (mrl_index == 0) {
+      above[max_base_z2_above + 1] = above[max_base_z2_above];
+      left[max_base_z2_left + 1] = left[max_base_z2_left];
+    }
+    av2_highbd_dr_prediction_z2_idif_neon_blend(
+        dst, stride, bw, bh, above, left, dx, dy, bd, mrl_index);
+  } else if (angle > 180 && angle < 270) {
+    left[max_base_z1_z3 + 1] = left[max_base_z1_z3];
+    left[max_base_z1_z3 + 2] = left[max_base_z1_z3];
+    av2_highbd_dr_prediction_z3_idif_neon_blend(
+        dst, stride, bw, bh, above, left, dx, dy, bd, mrl_index);
+  } else if (angle == 90) {
+    for (int r = 0; r < bh; ++r) {
+      for (int c = 0; c < bw; ++c)
+        blend_pred_sample(dst + r * stride + c, above[c]);
+    }
+  } else if (angle == 180) {
+    for (int r = 0; r < bh; ++r) {
+      for (int c = 0; c < bw; ++c)
+        blend_pred_sample(dst + r * stride + c, left[r]);
+    }
+  }
+}
+
 static void highbd_dr_predictor(uint16_t *dst, ptrdiff_t stride,
                                 TX_SIZE tx_size, const uint16_t *above,
                                 const uint16_t *left, int angle, int bd,
@@ -1212,14 +1418,12 @@ void av2_build_intra_predictors_high(
   DECLARE_ALIGNED(16, uint16_t, left_data_2nd[NUM_INTRA_NEIGHBOUR_PIXELS]);
   DECLARE_ALIGNED(16, uint16_t, above_data_2nd[NUM_INTRA_NEIGHBOUR_PIXELS]);
   DECLARE_ALIGNED(16, uint16_t, second_pred_data[MAX_TX_SQUARE + 32]);
-  DECLARE_ALIGNED(16, uint16_t, mrl_line_0_data[MAX_TX_SQUARE + 32]);
   uint16_t *const above_row_1st = above_data_1st + 32;
   uint16_t *const left_col_1st = left_data_1st + 32;
   uint16_t *const above_row_2nd = above_data_2nd + 32;
   uint16_t *const left_col_2nd = left_data_2nd + 32;
 
   uint16_t *const second_pred = second_pred_data + 16;
-  uint16_t *dst_mrl_line_0 = mrl_line_0_data + 16;
   const int txwpx = tx_size_wide[tx_size];
   const int txhpx = tx_size_high[tx_size];
   int need_left = extend_modes[mode] & NEED_LEFT;
@@ -1492,33 +1696,14 @@ void av2_build_intra_predictors_high(
                                left_col_1st, p_angle, xd->bd, mrl_index);
 
       if (need_2nd_line) {
-        highbd_dr_predictor_idif(dst_mrl_line_0, txwpx, tx_size, above_row_2nd,
-                                 left_col_2nd, p_angle, xd->bd, 0);
-
-        int r, c;
-        for (r = 0; r < txhpx; ++r) {
-          for (c = 0; c < txwpx; ++c) {
-            dst[r * dst_stride + c] =
-                (dst[r * dst_stride + c] + dst_mrl_line_0[r * txwpx + c] + 1) /
-                2;
-          }
-        }
+        highbd_dr_predictor_idif_blend(dst, dst_stride, tx_size, above_row_2nd,
+                                       left_col_2nd, p_angle, xd->bd, 0);
       }
     } else {
       highbd_dr_predictor(dst, dst_stride, tx_size, above_row_1st, left_col_1st,
                           p_angle, xd->bd, mrl_index);
       if (need_2nd_line) {
-        highbd_dr_predictor(dst_mrl_line_0, txwpx, tx_size, above_row_2nd,
-                            left_col_2nd, p_angle, xd->bd, 0);
-
-        int r, c;
-        for (r = 0; r < txhpx; ++r) {
-          for (c = 0; c < txwpx; ++c) {
-            dst[r * dst_stride + c] =
-                (dst[r * dst_stride + c] + dst_mrl_line_0[r * txwpx + c] + 1) /
-                2;
-          }
-        }
+        assert(0 && "MRL second line requires the luma IDIF path");
       }
     }
     if (apply_ibp) {

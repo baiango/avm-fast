@@ -202,19 +202,6 @@ void av2_cfl_predict_block(bool seq_enable_cfl_intra, bool seq_enable_mhccp,
 void av2_cfl_search_cache_begin(CFL_CTX *cfl);
 void av2_cfl_search_cache_end(CFL_CTX *cfl);
 
-// Encoder-only RD scoring approximation hooks. The trial flag is set only
-// around encoder mode search; normative reconstruction and decoding always run
-// with the exact paths.
-void av2_cfl_set_rd_trial(int enable);
-int av2_cfl_rd_trial_active(void);
-void av2_cfl_moment_prepare(MACROBLOCKD *xd, const uint16_t *src,
-                            int src_stride, int plane, int width, int height);
-int64_t av2_cfl_moment_proxy_sse(const CFL_CTX *cfl, int plane,
-                                 int alpha_q3);
-int av2_cfl_take_derived_deferred(void);
-int av2_cfl_clip_saturation(const CFL_CTX *cfl, int plane, int alpha_q3,
-                            int bd);
-
 void av2_cfl_store_block(MACROBLOCKD *const xd, BLOCK_SIZE bsize,
                          TX_SIZE tx_size, int filter_type);
 

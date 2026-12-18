@@ -503,8 +503,6 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
   assert(((is_cfl_allowed(cpi->oxcf.intra_mode_cfg.enable_cfl_intra, xd) &&
            cpi->oxcf.intra_mode_cfg.enable_cfl_intra) ||
           is_mhccp_allowed(&cpi->common, xd)));
-  const int cfl_w = block_size_wide[plane_bsize];
-  const int cfl_h = block_size_high[plane_bsize];
 
   assert(plane_bsize < BLOCK_SIZES_ALL);
   xd->cfl.use_dc_pred_cache = 1;
@@ -553,11 +551,6 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
       cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 1, plane_bsize,
                                   skip_trellis, cfl_cache_stats, cfl_cache_rd,
                                   cfl_cache_valid);
-      if (xd->cfl.dc_pred_is_cached[0]) {
-        av2_cfl_moment_prepare(xd, x->plane[AVM_PLANE_U].src.buf,
-                               x->plane[AVM_PLANE_U].src.stride,
-                               AVM_PLANE_U, cfl_w, cfl_h);
-      }
       cfl_u_key = 0;
     }
     if (rd_stats.rate == INT_MAX) break;
@@ -578,28 +571,10 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
         mbmi->cfl_alpha_idx = (c << CFL_ALPHABET_SIZE_LOG2) + c;
         mbmi->cfl_alpha_signs = joint_sign;
         if (i == 0) {
-          if (c > 0 && av2_cfl_rd_trial_active()) {
-            const int64_t best_u = best_rd_uv[joint_sign][CFL_PRED_U];
-            const int alpha_u_q3 =
-                (pn_sign == CFL_SIGN_NEG ? -1 : 1) * (c + 1) *
-                (1 << CFL_ADD_BITS_ALPHA);
-            const int64_t proxy_sse = av2_cfl_moment_proxy_sse(
-                &xd->cfl, AVM_PLANE_U, alpha_u_q3);
-            if (proxy_sse >= 0 && best_u < INT64_MAX / 4 &&
-                RDCOST(x->rdmult, 0, proxy_sse) > best_u * 4) {
-              rd_stats.rate = INT_MAX;
-              break;
-            }
-          }
           cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 1,
                                       plane_bsize, skip_trellis,
                                       cfl_cache_stats, cfl_cache_rd,
                                       cfl_cache_valid);
-          if (xd->cfl.dc_pred_is_cached[0]) {
-            av2_cfl_moment_prepare(xd, x->plane[AVM_PLANE_U].src.buf,
-                                   x->plane[AVM_PLANE_U].src.stride,
-                                   AVM_PLANE_U, cfl_w, cfl_h);
-          }
           cfl_u_key = 1 + (pn_sign - 1) * CFL_ALPHABET_SIZE + c;
         }
         if (rd_stats.rate == INT_MAX) break;
@@ -636,7 +611,6 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
           (best_c[joint_sign][CFL_PRED_U] << CFL_ALPHABET_SIZE_LOG2) + c;
       mbmi->cfl_alpha_signs = joint_sign;
       const int u_sign = CFL_SIGN_U(joint_sign);
-      const int v_sign = CFL_SIGN_V(joint_sign);
       const int u_key = u_sign == CFL_SIGN_ZERO
                             ? 0
                             : 1 + (u_sign - 1) * CFL_ALPHABET_SIZE +
@@ -647,26 +621,9 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
                                     cfl_cache_valid);
         cfl_u_key = u_key;
       }
-      if (c > 0 && v_sign != CFL_SIGN_ZERO && av2_cfl_rd_trial_active()) {
-        const int64_t best_v = best_rd_uv[joint_sign][CFL_PRED_V];
-        const int alpha_v_q3 =
-            (v_sign == CFL_SIGN_NEG ? -1 : 1) * (c + 1) *
-            (1 << CFL_ADD_BITS_ALPHA);
-        const int64_t proxy_sse =
-            av2_cfl_moment_proxy_sse(&xd->cfl, AVM_PLANE_V, alpha_v_q3);
-        if (proxy_sse >= 0 && best_v < INT64_MAX / 4 &&
-            RDCOST(x->rdmult, 0, proxy_sse) > best_v * 4) {
-          break;
-        }
-      }
       cfl_txfm_rd_in_plane_cached(x, cpi, &rd_stats, best_rd, 2, plane_bsize,
                                   skip_trellis, cfl_cache_stats, cfl_cache_rd,
                                   cfl_cache_valid);
-      if (xd->cfl.dc_pred_is_cached[1]) {
-        av2_cfl_moment_prepare(xd, x->plane[AVM_PLANE_V].src.buf,
-                               x->plane[AVM_PLANE_V].src.stride,
-                               AVM_PLANE_V, cfl_w, cfl_h);
-      }
       if (rd_stats.rate == INT_MAX) break;
       const int alpha_rate = mode_costs->cfl_cost[joint_sign][CFL_PRED_V][c];
       int64_t this_rd =
@@ -813,7 +770,6 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
   }
 
   // Search through all non-palette modes.
-  av2_cfl_set_rd_trial(1);
   // Checks if the best mode chosen needs to be re-evaluated, applicable only
   // when the sf 'reuse_uv_mode_rd_info' is enabled.
   const int is_reeval_best_mode =
@@ -1001,7 +957,6 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
     }
   }
 
-  av2_cfl_set_rd_trial(0);
   *mbmi = best_mbmi;
   // Copy back the best cross-chroma txfm type (tmp_cctx_type_map)
   // to xd->cctx_type_map.

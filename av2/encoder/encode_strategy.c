@@ -424,17 +424,22 @@ int get_forced_keyframe_position(struct lookahead_ctx *lookahead,
    * forced kf, then return -1. Else return the position of the
    * forced kf.
    */
-  for (int i = 0; i <= up_to_index; i++) {
-    const struct lookahead_entry *e =
-        av2_lookahead_peek(lookahead, i, compressor_stage);
-    if (e == NULL) {
-      // We have reached the end of the lookahead buffer and not early-returned
-      // so there isn't a forced key-frame pending.
-      return -1;
-    } else if (e->flags == AVM_EFLAG_FORCE_KF) {
-      return (i > 0) ? i : -1;
-    } else {
-      continue;
+  struct lookahead_entry *spans[2];
+  int counts[2];
+  const int count = av2_lookahead_peek_range(lookahead, 0, up_to_index + 1,
+                                             compressor_stage, spans, counts);
+  if (count <= 0) {
+    // We have reached the end of the lookahead buffer and not early-returned
+    // so there isn't a forced key-frame pending.
+    return -1;
+  }
+  int index = 0;
+  for (int s = 0; s < 2; ++s) {
+    for (int k = 0; k < counts[s]; ++k) {
+      if (spans[s][k].flags == AVM_EFLAG_FORCE_KF) {
+        return (index > 0) ? index : -1;
+      }
+      ++index;
     }
   }
   return -1;  // Never reached

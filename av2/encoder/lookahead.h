@@ -126,6 +126,24 @@ struct lookahead_entry *av2_lookahead_pop(struct lookahead_ctx *ctx, int drain,
 struct lookahead_entry *av2_lookahead_peek(struct lookahead_ctx *ctx, int index,
                                            COMPRESSOR_STAGE stage);
 
+/**\brief Get a run of consecutive lookahead entries
+ *
+ * Validates |stage| and the available index range once, then returns up to two
+ * contiguous spans covering the requested entries. The entries remain valid
+ * only until the lookahead queue is mutated.
+ *
+ * \param[in] ctx       Pointer to the lookahead context
+ * \param[in] index     Relative index of the first entry (0 == next frame)
+ * \param[in] max_count Maximum number of entries to return
+ * \param[in] stage     Encoder stage
+ * \param[out] spans    Receives the start of each contiguous span (may be NULL)
+ * \param[out] counts   Receives the length of each contiguous span
+ * \retval Number of consecutive available entries from |index|
+ */
+int av2_lookahead_peek_range(struct lookahead_ctx *ctx, int index, int max_count,
+                             COMPRESSOR_STAGE stage,
+                             struct lookahead_entry *spans[2], int counts[2]);
+
 /**\brief One entry leave the queue
  *
  * \param[in] ctx               Pointer to the lookahead context

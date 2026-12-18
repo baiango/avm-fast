@@ -1838,12 +1838,28 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
   num_frames = num_before + 1 + num_after;
 
   // Setup the frame buffer.
-  for (int frame = 0; frame < num_frames; ++frame) {
-    const int lookahead_idx = frame - num_before + filter_frame_offset;
-    struct lookahead_entry *buf = av2_lookahead_peek(
-        cpi->lookahead, lookahead_idx, cpi->compressor_stage);
-    assert(buf != NULL);
-    frames[frame] = &buf->img;
+  const int first_lookahead_idx = filter_frame_offset - num_before;
+  struct lookahead_entry *spans[2];
+  int span_counts[2];
+  const int span_entries = av2_lookahead_peek_range(
+      cpi->lookahead, first_lookahead_idx, num_frames, cpi->compressor_stage,
+      spans, span_counts);
+  assert(span_entries == num_frames);
+  if (span_entries == num_frames) {
+    int frame = 0;
+    for (int s = 0; s < 2; ++s) {
+      for (int k = 0; k < span_counts[s]; ++k) {
+        frames[frame++] = &spans[s][k].img;
+      }
+    }
+  } else {
+    for (int frame = 0; frame < num_frames; ++frame) {
+      const int lookahead_idx = frame - num_before + filter_frame_offset;
+      struct lookahead_entry *buf = av2_lookahead_peek(
+          cpi->lookahead, lookahead_idx, cpi->compressor_stage);
+      assert(buf != NULL);
+      frames[frame] = &buf->img;
+    }
   }
   *num_frames_for_filtering = num_frames;
   *filter_frame_idx = num_before;

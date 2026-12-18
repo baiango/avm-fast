@@ -379,6 +379,42 @@ struct lookahead_entry *av2_lookahead_peek(struct lookahead_ctx *ctx, int index,
   return buf;
 }
 
+int av2_lookahead_peek_range(struct lookahead_ctx *ctx, int index, int max_count,
+                             COMPRESSOR_STAGE stage,
+                             struct lookahead_entry *spans[2], int counts[2]) {
+  if (spans) spans[0] = spans[1] = NULL;
+  if (counts) counts[0] = counts[1] = 0;
+  if (ctx == NULL || max_count <= 0) return 0;
+
+  const struct read_ctx *read_ctx = &ctx->read_ctxs[stage];
+  assert(read_ctx->valid == 1);
+  const int forward_limit = read_ctx->sz + ctx->extra_sz;
+  int available;
+  if (index >= 0) {
+    available = index < forward_limit ? forward_limit - index : 0;
+  } else {
+    const int history_limit = MAX_PRE_FRAMES + ctx->extra_sz;
+    if (index < -history_limit) return 0;
+    available = -index + forward_limit;
+  }
+  if (available > max_count) available = max_count;
+  if (available > ctx->max_sz) available = ctx->max_sz;
+  if (available <= 0) return 0;
+
+  int start = (read_ctx->read_idx + index) % ctx->max_sz;
+  if (start < 0) start += ctx->max_sz;
+  int first = ctx->max_sz - start;
+  if (first > available) first = available;
+  if (spans) spans[0] = ctx->buf + start;
+  if (counts) counts[0] = first;
+  const int second = available - first;
+  if (second > 0) {
+    if (spans) spans[1] = ctx->buf;
+    if (counts) counts[1] = second;
+  }
+  return available;
+}
+
 int av2_lookahead_depth(struct lookahead_ctx *ctx, COMPRESSOR_STAGE stage) {
   struct read_ctx *read_ctx = NULL;
   assert(ctx != NULL);

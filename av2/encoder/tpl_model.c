@@ -1079,6 +1079,15 @@ static void mc_flow_synthesizer(AV2_COMP *cpi, int frame_idx) {
   }
 }
 
+static AVM_INLINE void init_tpl_stats_slot(TplParams *const tpl_data,
+                                           int slot) {
+  TplDepStats *const stats = tpl_data->tpl_stats_pool[slot];
+  if (stats == NULL) return;
+  const TplDepFrame *const frame = &tpl_data->tpl_stats_buffer[slot];
+  memset(stats, 0,
+         frame->height * frame->width * sizeof(*frame->tpl_stats_ptr));
+}
+
 static AVM_INLINE void init_gop_frames_for_tpl(
     AV2_COMP *cpi, const EncodeFrameParams *const init_frame_params,
     GF_GROUP *gf_group, int gop_eval, int *tpl_group_frames,
@@ -1165,6 +1174,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
         frame_update_type != INTNL_OVERLAY_UPDATE) {
       tpl_frame->rec_picture = &tpl_data->tpl_rec_pool[process_frame_count];
       tpl_frame->tpl_stats_ptr = tpl_data->tpl_stats_pool[process_frame_count];
+      init_tpl_stats_slot(tpl_data, process_frame_count);
       ++process_frame_count;
     }
 
@@ -1244,6 +1254,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
     tpl_frame->gf_picture = &buf->img;
     tpl_frame->rec_picture = &tpl_data->tpl_rec_pool[process_frame_count];
     tpl_frame->tpl_stats_ptr = tpl_data->tpl_stats_pool[process_frame_count];
+    init_tpl_stats_slot(tpl_data, process_frame_count);
     // 'cm->current_frame.frame_number' is the display number
     // of the current frame.
     // 'anc_frame_offset' is the number of frames displayed so
@@ -1319,9 +1330,6 @@ void av2_init_tpl_stats(TplParams *const tpl_data) {
   for (int frame_idx = 0; frame_idx < MAX_LAG_BUFFERS; ++frame_idx) {
     TplDepFrame *tpl_frame = &tpl_data->tpl_stats_buffer[frame_idx];
     if (tpl_data->tpl_stats_pool[frame_idx] == NULL) continue;
-    memset(tpl_data->tpl_stats_pool[frame_idx], 0,
-           tpl_frame->height * tpl_frame->width *
-               sizeof(*tpl_frame->tpl_stats_ptr));
     tpl_frame->is_valid = 0;
   }
 }

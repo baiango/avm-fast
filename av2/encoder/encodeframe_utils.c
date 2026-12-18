@@ -159,14 +159,11 @@ static INLINE void copy_mbmi_ext_frame_to_mbmi_ext(
   MV_REFERENCE_FRAME rf[2];
   av2_set_ref_frame(rf, ref_frame_type);
   if (has_second_drl_by_mode(this_mode, rf)) {
-    if (rf[0] != rf[1] ||
-        (const void *)mbmi_ext == (const void *)mbmi_ext_best) {
-      memcpy(mbmi_ext->ref_mv_stack[rf[0]], mbmi_ext_best->ref_mv_stack[0],
-             sizeof(mbmi_ext->ref_mv_stack[0]));
-      memcpy(mbmi_ext->weight[rf[0]], mbmi_ext_best->weight[0],
-             sizeof(mbmi_ext->weight[0]));
-      mbmi_ext->ref_mv_count[rf[0]] = mbmi_ext_best->ref_mv_count[0];
-    }
+    memcpy(mbmi_ext->ref_mv_stack[rf[0]], mbmi_ext_best->ref_mv_stack[0],
+           sizeof(mbmi_ext->ref_mv_stack[0]));
+    memcpy(mbmi_ext->weight[rf[0]], mbmi_ext_best->weight[0],
+           sizeof(mbmi_ext->weight[0]));
+    mbmi_ext->ref_mv_count[rf[0]] = mbmi_ext_best->ref_mv_count[0];
     memcpy(mbmi_ext->ref_mv_stack[rf[1]], mbmi_ext_best->ref_mv_stack[1],
            sizeof(mbmi_ext->ref_mv_stack[0]));
     memcpy(mbmi_ext->weight[rf[1]], mbmi_ext_best->weight[1],

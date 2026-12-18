@@ -53,6 +53,20 @@ static const int segment_id[ENERGY_SPAN] = { 0, 1, 1, 2, 3, 4 };
 
 #define SEGMENT_ID(i) segment_id[(i) - ENERGY_MIN]
 
+typedef struct VaqDeltaCache {
+  int frame_type;
+  int base_qindex;
+  int bit_depth;
+  int is_screen_content_type;
+  int best_quality;
+  int worst_quality;
+  int avg_energy;
+  unsigned int valid_mask;
+  int qindex_delta[MAX_SEGMENTS_8];
+} VaqDeltaCache;
+
+static _Thread_local VaqDeltaCache vaq_delta_cache;
+
 void av2_vaq_frame_setup(AV2_COMP *cpi) {
   AV2_COMMON *cm = &cpi->common;
   const int base_qindex = cm->quant_params.base_qindex;
@@ -102,16 +116,42 @@ void av2_vaq_frame_setup(AV2_COMP *cpi) {
       }
 
 #else
-      int qindex_delta = av2_compute_qdelta_by_rate(
-          &cpi->rc, cm->current_frame.frame_type, base_qindex,
-          rate_ratio[i] / avg_ratio, cpi->is_screen_content_type,
-          cm->seq_params.bit_depth);
-      // We don't allow qindex 0 in a segment if the base value is not 0.
-      // Q index 0 (lossless) implies 4x4 encoding only and in AQ mode a segment
-      // Q delta is sometimes applied without going back around the rd loop.
-      // This could lead to an illegal combination of partition size and q.
-      if ((base_qindex != 0) && ((base_qindex + qindex_delta) == 0)) {
-        qindex_delta = -base_qindex + 1;
+      VaqDeltaCache *const cache = &vaq_delta_cache;
+      const int frame_type = cm->current_frame.frame_type;
+      const int bit_depth = cm->seq_params.bit_depth;
+      const int screen = cpi->is_screen_content_type;
+      if (cache->frame_type != frame_type ||
+          cache->base_qindex != base_qindex || cache->bit_depth != bit_depth ||
+          cache->is_screen_content_type != screen ||
+          cache->best_quality != cpi->rc.best_quality ||
+          cache->worst_quality != cpi->rc.worst_quality ||
+          cache->avg_energy != avg_energy) {
+        cache->frame_type = frame_type;
+        cache->base_qindex = base_qindex;
+        cache->bit_depth = bit_depth;
+        cache->is_screen_content_type = screen;
+        cache->best_quality = cpi->rc.best_quality;
+        cache->worst_quality = cpi->rc.worst_quality;
+        cache->avg_energy = avg_energy;
+        cache->valid_mask = 0;
+      }
+      int qindex_delta;
+      if (cache->valid_mask & (1u << i)) {
+        qindex_delta = cache->qindex_delta[i];
+      } else {
+        qindex_delta = av2_compute_qdelta_by_rate(
+            &cpi->rc, frame_type, base_qindex, rate_ratio[i] / avg_ratio,
+            screen, bit_depth);
+        // We don't allow qindex 0 in a segment if the base value is not 0.
+        // Q index 0 (lossless) implies 4x4 encoding only and in AQ mode a
+        // segment Q delta is sometimes applied without going back around the
+        // rd loop. This could lead to an illegal combination of partition size
+        // and q.
+        if ((base_qindex != 0) && ((base_qindex + qindex_delta) == 0)) {
+          qindex_delta = -base_qindex + 1;
+        }
+        cache->qindex_delta[i] = qindex_delta;
+        cache->valid_mask |= 1u << i;
       }
 #endif  // CONFIG_MIXED_LOSSLESS_ENCODE
 

@@ -607,13 +607,17 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
         av2_loop_filter_frame_init(cm, plane, plane + 1);
         return e->sse;
       }
-    }
-    for (int i = 0; i < cache->count; ++i) {
-      const DeblockTrialEntry *const e = &cache->entries[i];
-      if (e->key.packed == key.packed &&
-          memcmp(&e->key, &key, sizeof(key)) == 0) {
-        av2_loop_filter_frame_init(cm, plane, plane + 1);
-        return e->sse;
+      // The trial cache is append-only for the frame. A key can only be
+      // present if some entry hashed to this slot, so an occupied slot with a
+      // mismatching front entry needs the fallback walk for collisions. If
+      // the slot was never populated, no entry can match.
+      for (int i = 0; i < cache->count; ++i) {
+        const DeblockTrialEntry *const e = &cache->entries[i];
+        if (e->key.packed == key.packed &&
+            memcmp(&e->key, &key, sizeof(key)) == 0) {
+          av2_loop_filter_frame_init(cm, plane, plane + 1);
+          return e->sse;
+        }
       }
     }
   }

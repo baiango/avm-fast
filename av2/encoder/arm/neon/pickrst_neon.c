@@ -363,6 +363,59 @@ static inline void k2_acc_group_pair(K2Acc *s, int c, const int16x4_t *tv_lo,
   }
 }
 
+// Single-class accumulators skip the per-class seen/bit-mask bookkeeping and
+// the class-row metadata entirely; the class-zero accumulator is cleared once
+// per unit by the caller.
+static inline void k2_acc_group_c0(K2Acc *s, const int16x4_t *tv,
+                                   int16x4_t yv, int num_feat, double *A_cls,
+                                   double *b_cls) {
+  int32_t *aa = s->A[0];
+  int32_t *ba = s->b[0];
+  for (int k = 0; k < num_feat; ++k) {
+    const int16x4_t vk = tv[k];
+    int32x4_t bv = vld1q_s32(ba + 4 * k);
+    vst1q_s32(ba + 4 * k, vmlal_s16(bv, vk, yv));
+    const int base = k * (k + 1) / 2;
+    for (int l = 0; l <= k; ++l) {
+      int32x4_t a = vld1q_s32(aa + 4 * (base + l));
+      vst1q_s32(aa + 4 * (base + l), vmlal_s16(a, vk, tv[l]));
+    }
+  }
+  if (++s->cnt[0] == s->flush_groups) {
+    s->cnt[0] = 0;
+    k2_flush_class_auto(s, 0, num_feat, A_cls, b_cls);
+  }
+}
+
+static inline void k2_acc_group_pair_c0(K2Acc *s, const int16x4_t *tv_lo,
+                                        const int16x4_t *tv_hi,
+                                        int16x4_t y_lo, int16x4_t y_hi,
+                                        int num_feat, double *A_cls,
+                                        double *b_cls) {
+  int32_t *aa = s->A[0];
+  int32_t *ba = s->b[0];
+  for (int k = 0; k < num_feat; ++k) {
+    const int16x4_t vk_lo = tv_lo[k];
+    const int16x4_t vk_hi = tv_hi[k];
+    int32x4_t bv = vld1q_s32(ba + 4 * k);
+    bv = vmlal_s16(bv, vk_lo, y_lo);
+    bv = vmlal_s16(bv, vk_hi, y_hi);
+    vst1q_s32(ba + 4 * k, bv);
+    const int base = k * (k + 1) / 2;
+    for (int l = 0; l <= k; ++l) {
+      int32x4_t a = vld1q_s32(aa + 4 * (base + l));
+      a = vmlal_s16(a, vk_lo, tv_lo[l]);
+      a = vmlal_s16(a, vk_hi, tv_hi[l]);
+      vst1q_s32(aa + 4 * (base + l), a);
+    }
+  }
+  s->cnt[0] += 2;
+  if (s->cnt[0] == s->flush_groups) {
+    s->cnt[0] = 0;
+    k2_flush_class_auto(s, 0, num_feat, A_cls, b_cls);
+  }
+}
+
 // Per-thread cache of the validated tap table. The filter parameters, plane
 // type and strides are constant across the RUs of a worker's batch, so the
 // offset construction only runs when one of them changes.
@@ -721,13 +774,80 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
   const int num_cells =
       h_end > h_start ? ((h_end - 1) >> MI_SIZE_LOG2) - cell_base + 1 : 0;
   int decoded_cell_row = -1;
-  if (num_classes == 1 && num_cells > 0) memset(cls_row, 0, num_cells);
+  if (num_classes == 1 && limits->v_end > limits->v_start &&
+      h_end > h_start) {
+    memset(acc.A[0], 0, sizeof(acc.A[0]));
+    memset(acc.b[0], 0, sizeof(acc.b[0]));
+    acc.seen = 1u;
+  }
 
   for (int i = limits->v_start; i < limits->v_end; ++i) {
     const uint16_t *dgd_row = dgd_hbd + (int64_t)i * dgd_stride;
     const uint16_t *src_row = src_hbd + (int64_t)i * src_stride;
     const uint16_t *luma_row = luma_hbd + (int64_t)i * rui->luma_stride;
-    if (num_classes > 1) {
+    int64x2_t sse_v = vdupq_n_s64(0);
+    if (num_classes == 1) {
+      int j = h_start;
+      while (j < h_end && (((j & 3) != 0) || j + 4 > h_end)) {
+        int16_t y;
+        k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
+                       buf, &y);
+        k2_accumulate_fringe(&acc, 0, num_feat, A, b, buf, y);
+        fringe_sse += (int64_t)y * (int64_t)y;
+        ++num_pixels_in_class[0];
+        ++j;
+      }
+      while (j + 8 <= h_end) {
+        int16x8_t tv8[K2_MAX_POS];
+        k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
+
+        const int16x8_t dgd_ctr =
+            vreinterpretq_s16_u16(vld1q_u16(dgd_row + j));
+        const int16x8_t src_v = vreinterpretq_s16_u16(vld1q_u16(src_row + j));
+        const int16x8_t yv8 = vsubq_s16(src_v, dgd_ctr);
+        const int32x4_t y2 = vaddq_s32(
+            vmull_s16(vget_low_s16(yv8), vget_low_s16(yv8)),
+            vmull_high_s16(yv8, yv8));
+        sse_v = vpadalq_s32(sse_v, y2);
+
+        int16x4_t lo[K2_MAX_POS], hi[K2_MAX_POS];
+        for (int pos = 0; pos < num_feat; ++pos) {
+          lo[pos] = vget_low_s16(tv8[pos]);
+          hi[pos] = vget_high_s16(tv8[pos]);
+        }
+        if (acc.cnt[0] <= acc.flush_groups - 2) {
+          k2_acc_group_pair_c0(&acc, lo, hi, vget_low_s16(yv8),
+                               vget_high_s16(yv8), num_feat, A, b);
+        } else {
+          k2_acc_group_c0(&acc, lo, vget_low_s16(yv8), num_feat, A, b);
+          k2_acc_group_c0(&acc, hi, vget_high_s16(yv8), num_feat, A, b);
+        }
+        num_pixels_in_class[0] += 8;
+        j += 8;
+      }
+      while (j + 4 <= h_end) {
+        k2_gather4(taps, dgd_row + j, luma_row + j, num_feat, tv);
+
+        const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row + j));
+        const int16x4_t src_v = vreinterpret_s16_u16(vld1_u16(src_row + j));
+        const int16x4_t yv = vsub_s16(src_v, dgd_ctr);
+        const int32x4_t y2 = vmull_s16(yv, yv);
+        sse_v = vpadalq_s32(sse_v, y2);
+
+        k2_acc_group_c0(&acc, tv, yv, num_feat, A, b);
+        num_pixels_in_class[0] += 4;
+        j += 4;
+      }
+      while (j < h_end) {
+        int16_t y;
+        k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
+                       buf, &y);
+        k2_accumulate_fringe(&acc, 0, num_feat, A, b, buf, y);
+        fringe_sse += (int64_t)y * (int64_t)y;
+        ++num_pixels_in_class[0];
+        ++j;
+      }
+    } else {
       const int cell_row_idx = i >> MI_SIZE_LOG2;
       if (cell_row_idx != decoded_cell_row) {
         decoded_cell_row = cell_row_idx;
@@ -737,79 +857,79 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         for (int cell = 0; cell < num_cells; ++cell)
           cls_row[cell] = pc_wiener_sub_classify[class_row[cell_base + cell]];
       }
-    }
-    int64x2_t sse_v = vdupq_n_s64(0);
-    int j = h_start;
-    while (j < h_end && (((j & 3) != 0) || j + 4 > h_end)) {
-      const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
-      int16_t y;
-      k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
-                     buf, &y);
-      k2_accumulate_fringe(&acc, c_id, num_feat, A + c_id * stride_A,
-                           b + c_id * stride_b, buf, y);
-      fringe_sse += (int64_t)y * (int64_t)y;
-      ++num_pixels_in_class[c_id];
-      ++j;
-    }
-    while (j + 8 <= h_end) {
-      const int cell = (j >> MI_SIZE_LOG2) - cell_base;
-      const int c0 = cls_row[cell];
-      const int c1 = cls_row[cell + 1];
-      int16x8_t tv8[K2_MAX_POS];
-      k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
-
-      const int16x8_t dgd_ctr = vreinterpretq_s16_u16(vld1q_u16(dgd_row + j));
-      const int16x8_t src_v = vreinterpretq_s16_u16(vld1q_u16(src_row + j));
-      const int16x8_t yv8 = vsubq_s16(src_v, dgd_ctr);
-      const int32x4_t y2 = vaddq_s32(
-          vmull_s16(vget_low_s16(yv8), vget_low_s16(yv8)),
-          vmull_high_s16(yv8, yv8));
-      sse_v = vpadalq_s32(sse_v, y2);
-
-      int16x4_t lo[K2_MAX_POS], hi[K2_MAX_POS];
-      for (int pos = 0; pos < num_feat; ++pos) {
-        lo[pos] = vget_low_s16(tv8[pos]);
-        hi[pos] = vget_high_s16(tv8[pos]);
+      int j = h_start;
+      while (j < h_end && (((j & 3) != 0) || j + 4 > h_end)) {
+        const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
+        int16_t y;
+        k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
+                       buf, &y);
+        k2_accumulate_fringe(&acc, c_id, num_feat, A + c_id * stride_A,
+                             b + c_id * stride_b, buf, y);
+        fringe_sse += (int64_t)y * (int64_t)y;
+        ++num_pixels_in_class[c_id];
+        ++j;
       }
-      if (c0 == c1 && acc.cnt[c0] <= acc.flush_groups - 2) {
-        k2_acc_group_pair(&acc, c0, lo, hi, vget_low_s16(yv8),
-                          vget_high_s16(yv8), num_feat, A + c0 * stride_A,
-                          b + c0 * stride_b);
-      } else {
-        k2_acc_group(&acc, c0, lo, vget_low_s16(yv8), num_feat,
-                     A + c0 * stride_A, b + c0 * stride_b);
-        k2_acc_group(&acc, c1, hi, vget_high_s16(yv8), num_feat,
-                     A + c1 * stride_A, b + c1 * stride_b);
+      while (j + 8 <= h_end) {
+        const int cell = (j >> MI_SIZE_LOG2) - cell_base;
+        const int c0 = cls_row[cell];
+        const int c1 = cls_row[cell + 1];
+        int16x8_t tv8[K2_MAX_POS];
+        k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
+
+        const int16x8_t dgd_ctr =
+            vreinterpretq_s16_u16(vld1q_u16(dgd_row + j));
+        const int16x8_t src_v = vreinterpretq_s16_u16(vld1q_u16(src_row + j));
+        const int16x8_t yv8 = vsubq_s16(src_v, dgd_ctr);
+        const int32x4_t y2 = vaddq_s32(
+            vmull_s16(vget_low_s16(yv8), vget_low_s16(yv8)),
+            vmull_high_s16(yv8, yv8));
+        sse_v = vpadalq_s32(sse_v, y2);
+
+        int16x4_t lo[K2_MAX_POS], hi[K2_MAX_POS];
+        for (int pos = 0; pos < num_feat; ++pos) {
+          lo[pos] = vget_low_s16(tv8[pos]);
+          hi[pos] = vget_high_s16(tv8[pos]);
+        }
+        if (c0 == c1 && acc.cnt[c0] <= acc.flush_groups - 2) {
+          k2_acc_group_pair(&acc, c0, lo, hi, vget_low_s16(yv8),
+                            vget_high_s16(yv8), num_feat, A + c0 * stride_A,
+                            b + c0 * stride_b);
+        } else {
+          k2_acc_group(&acc, c0, lo, vget_low_s16(yv8), num_feat,
+                       A + c0 * stride_A, b + c0 * stride_b);
+          k2_acc_group(&acc, c1, hi, vget_high_s16(yv8), num_feat,
+                       A + c1 * stride_A, b + c1 * stride_b);
+        }
+        num_pixels_in_class[c0] += 4;
+        num_pixels_in_class[c1] += 4;
+        j += 8;
       }
-      num_pixels_in_class[c0] += 4;
-      num_pixels_in_class[c1] += 4;
-      j += 8;
-    }
-    while (j + 4 <= h_end) {
-      const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
-      k2_gather4(taps, dgd_row + j, luma_row + j, num_feat, tv);
+      while (j + 4 <= h_end) {
+        const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
+        k2_gather4(taps, dgd_row + j, luma_row + j, num_feat, tv);
 
-      const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row + j));
-      const int16x4_t src_v = vreinterpret_s16_u16(vld1_u16(src_row + j));
-      const int16x4_t yv = vsub_s16(src_v, dgd_ctr);
-      const int32x4_t y2 = vmull_s16(yv, yv);
-      sse_v = vpadalq_s32(sse_v, y2);
+        const int16x4_t dgd_ctr = vreinterpret_s16_u16(vld1_u16(dgd_row + j));
+        const int16x4_t src_v = vreinterpret_s16_u16(vld1_u16(src_row + j));
+        const int16x4_t yv = vsub_s16(src_v, dgd_ctr);
+        const int32x4_t y2 = vmull_s16(yv, yv);
+        sse_v = vpadalq_s32(sse_v, y2);
 
-      k2_acc_group(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
-                   b + c_id * stride_b);
-      num_pixels_in_class[c_id] += 4;
-      j += 4;
-    }
-    while (j < h_end) {
-      const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
-      int16_t y;
-      k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
-                     buf, &y);
-      k2_accumulate_fringe(&acc, c_id, num_feat, A + c_id * stride_A,
-                           b + c_id * stride_b, buf, y);
-      fringe_sse += (int64_t)y * (int64_t)y;
-      ++num_pixels_in_class[c_id];
-      ++j;
+        k2_acc_group(&acc, c_id, tv, yv, num_feat, A + c_id * stride_A,
+                     b + c_id * stride_b);
+        num_pixels_in_class[c_id] += 4;
+        j += 4;
+      }
+      while (j < h_end) {
+        const int c_id = cls_row[(j >> MI_SIZE_LOG2) - cell_base];
+        int16_t y;
+        k2_stats_pixel(taps, dgd_row + j, luma_row + j, src_row + j, num_feat,
+                       buf, &y);
+        k2_accumulate_fringe(&acc, c_id, num_feat, A + c_id * stride_A,
+                             b + c_id * stride_b, buf, y);
+        fringe_sse += (int64_t)y * (int64_t)y;
+        ++num_pixels_in_class[c_id];
+        ++j;
+      }
     }
     real_sse += vaddvq_s64(sse_v);
   }

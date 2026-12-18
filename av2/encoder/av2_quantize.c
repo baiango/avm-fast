@@ -402,6 +402,16 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
   *eob_ptr = eob + 1;
 }
 
+#if HAVE_NEON && defined(__aarch64__)
+void av2_highbd_quantize_fp_neon_bounded(
+    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
+    intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
+    uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
+    int log_scale, int max_abs_coeff);
+#endif
+
 void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
                                    const tran_low_t *coeff_ptr,
                                    intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
@@ -419,11 +429,22 @@ void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
                                 qm_ptr, iqm_ptr, qparam->log_scale);
     return;
   }
+#if HAVE_NEON && defined(__aarch64__)
+  // Forward transforms of legal <=12-bit residuals keep coefficients within
+  // 2^19 (primary/WHT <= 524160, IST/CCTX clamps <= 2^(7+bd)); 2^20 proves
+  // that adding either log-scaled rounding cannot overflow.
+  av2_highbd_quantize_fp_neon_bounded(
+      use_tcq_deadzone_boost, coeff_ptr, n_coeffs, p->zbin_QTX,
+      p->round_fp_QTX, p->quant_fp_QTX, p->quant_shift_QTX, qcoeff_ptr,
+      dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
+      qparam->log_scale, 1 << 20);
+#else
   av2_highbd_quantize_fp(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
                          p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
                          p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
                          p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
                          qparam->log_scale);
+#endif
 }
 
 void av2_highbd_quantize_b_facade(const int use_tcq_deadzone_boost,

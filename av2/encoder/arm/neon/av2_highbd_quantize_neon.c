@@ -24,7 +24,8 @@
 // Coefficients are processed in raster order; eob is accumulated with iscan,
 // which is equivalent to the scan-order loop in the C implementation.
 
-#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_MULT, V_DEQUANT, LOG_SCALE)     \
+#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_MULT, V_DEQUANT, LOG_SCALE,      \
+                           CHECK_SUM)                                      \
   do {                                                                     \
     const intptr_t idx_ = (IDX);                                           \
     const int32x4_t round_ = (V_ROUND);                                    \
@@ -55,7 +56,7 @@
       vst1q_s32(dqcoeff_ptr + idx_, zero_);                                \
     } else {                                                               \
       const int32x4_t sum_ = vaddq_s32(abs_coeff_, round_);                \
-      min_sum_acc = vminq_s32(min_sum_acc, sum_);                          \
+      if (CHECK_SUM) min_sum_acc = vminq_s32(min_sum_acc, sum_);           \
       int32x4_t abs_q_ = vqdmulhq_s32(sum_, mult_);                        \
       abs_q_ = vreinterpretq_s32_u32(                                      \
           vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                \
@@ -82,18 +83,18 @@
     }                                                                      \
   } while (0)
 
-void av2_highbd_quantize_fp_neon(
+static void quantize_fp_neon_impl(
     const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
     intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
     const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
     tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
     uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
-    int log_scale) {
+    int log_scale, int max_abs_coeff) {
   (void)zbin_ptr;
   (void)quant_shift_ptr;
   (void)scan;
 
-#define QUANTIZE_FP_SCALE(LOG_SCALE)                                        \
+#define QUANTIZE_FP_SCALE(LOG_SCALE, CHECK_SUM)                             \
   do {                                                                      \
     const int shift = 16 - (LOG_SCALE) + QUANT_FP_BITS;                     \
     const int abs_shift = 1 + (LOG_SCALE) + QUANT_TABLE_BITS;               \
@@ -139,13 +140,13 @@ void av2_highbd_quantize_fp_neon(
           (int32_t)((int64_t)quant_ptr[0] << mult_shift), ac_mult, 0);      \
       const int32x4_t dequant =                                             \
           vsetq_lane_s32(dequant_ptr[0], ac_dequant, 0);                    \
-      QUANTIZE_FP_CHUNK4(0, round, mult, dequant, LOG_SCALE);              \
+      QUANTIZE_FP_CHUNK4(0, round, mult, dequant, LOG_SCALE, CHECK_SUM);              \
       i = 4;                                                                \
       for (; i + 4 <= n_coeffs; i += 4) {                                   \
-        QUANTIZE_FP_CHUNK4(i, ac_round, ac_mult, ac_dequant, LOG_SCALE);   \
+        QUANTIZE_FP_CHUNK4(i, ac_round, ac_mult, ac_dequant, LOG_SCALE, CHECK_SUM);   \
       }                                                                     \
     }                                                                       \
-    if (vminvq_s32(min_sum_acc) < 0) {                                      \
+    if (CHECK_SUM && vminvq_s32(min_sum_acc) < 0) {                         \
       av2_highbd_quantize_fp_c(use_tcq_deadzone_boost, coeff_ptr, n_coeffs, \
                                zbin_ptr, round_ptr, quant_ptr,              \
                                quant_shift_ptr, qcoeff_ptr, dqcoeff_ptr,    \
@@ -187,10 +188,37 @@ void av2_highbd_quantize_fp_neon(
     *eob_ptr = eob;                                                         \
   } while (0)
 
+  int certified = 0;
+  if (max_abs_coeff >= 0 && log_scale >= 0 && log_scale <= 2 &&
+      round_ptr[0] >= 0 && round_ptr[1] >= 0) {
+    const int round_half = log_scale > 0 ? (1 << (log_scale - 1)) : 0;
+    const int64_t r0 = ((int64_t)round_ptr[0] + round_half) >> log_scale;
+    const int64_t r1 = ((int64_t)round_ptr[1] + round_half) >> log_scale;
+    const int64_t limit = (int64_t)INT32_MAX - max_abs_coeff;
+    certified = (r0 <= limit && r1 <= limit);
+  }
   switch (log_scale) {
-    case 0: QUANTIZE_FP_SCALE(0); break;
-    case 1: QUANTIZE_FP_SCALE(1); break;
-    case 2: QUANTIZE_FP_SCALE(2); break;
+    case 0:
+      if (certified) {
+        QUANTIZE_FP_SCALE(0, 0);
+      } else {
+        QUANTIZE_FP_SCALE(0, 1);
+      }
+      break;
+    case 1:
+      if (certified) {
+        QUANTIZE_FP_SCALE(1, 0);
+      } else {
+        QUANTIZE_FP_SCALE(1, 1);
+      }
+      break;
+    case 2:
+      if (certified) {
+        QUANTIZE_FP_SCALE(2, 0);
+      } else {
+        QUANTIZE_FP_SCALE(2, 1);
+      }
+      break;
     default:
       av2_highbd_quantize_fp_c(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
                                zbin_ptr, round_ptr, quant_ptr, quant_shift_ptr,
@@ -201,3 +229,29 @@ void av2_highbd_quantize_fp_neon(
 #undef QUANTIZE_FP_SCALE
 }
 #undef QUANTIZE_FP_CHUNK4
+
+void av2_highbd_quantize_fp_neon(
+    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
+    intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
+    uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
+    int log_scale) {
+  quantize_fp_neon_impl(use_tcq_deadzone_boost, coeff_ptr, n_coeffs, zbin_ptr,
+                        round_ptr, quant_ptr, quant_shift_ptr, qcoeff_ptr,
+                        dqcoeff_ptr, dequant_ptr, eob_ptr, scan, iscan,
+                        log_scale, -1);
+}
+
+void av2_highbd_quantize_fp_neon_bounded(
+    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
+    intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
+    uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
+    int log_scale, int max_abs_coeff) {
+  quantize_fp_neon_impl(use_tcq_deadzone_boost, coeff_ptr, n_coeffs, zbin_ptr,
+                        round_ptr, quant_ptr, quant_shift_ptr, qcoeff_ptr,
+                        dqcoeff_ptr, dequant_ptr, eob_ptr, scan, iscan,
+                        log_scale, max_abs_coeff);
+}

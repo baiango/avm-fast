@@ -21,9 +21,9 @@
 #include "avm_dsp/avm_filter.h"
 
 static INLINE int32x4_t x_sr_round_r3b4(int32x4_t v) {
-  v = vrshrq_n_s32(v, 3);
-  v = vrshrq_n_s32(v, 4);
-  return v;
+  // Two rounding shifts by 3 then 4 equal (v + 68) >> 7.  Callers seed
+  // each accumulator with 4, so a single rounding shift by 7 is exact.
+  return vrshrq_n_s32(v, 7);
 }
 
 static INLINE int32x4_t x_sr_round_r5b2(int32x4_t v) {
@@ -59,8 +59,8 @@ static INLINE uint16x8_t x_sr_8_2tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x8_t zero, const int16x8_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   const int16x8_t s3 = vld1q_s16(s + 3);
   const int16x8_t s4 = vld1q_s16(s + 4);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(s3), f_lo, 3);
@@ -73,7 +73,7 @@ static INLINE uint16x4_t x_sr_4_2tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x4_t zero, const int16x4_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum = vdupq_n_s32(0);
+  int32x4_t sum = vdupq_n_s32(4);
   const int16x4_t s3 = vld1_s16(s + 3);
   const int16x4_t s4 = vld1_s16(s + 4);
   sum = vmlal_lane_s16(sum, s3, f_lo, 3);
@@ -85,8 +85,8 @@ static INLINE uint16x8_t x_sr_8_4tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x8_t zero, const int16x8_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   const int16x8_t s2 = vld1q_s16(s + 2);
   const int16x8_t s3 = vld1q_s16(s + 3);
   const int16x8_t s4 = vld1q_s16(s + 4);
@@ -105,7 +105,7 @@ static INLINE uint16x4_t x_sr_4_4tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x4_t zero, const int16x4_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum = vdupq_n_s32(0);
+  int32x4_t sum = vdupq_n_s32(4);
   const int16x4_t s2 = vld1_s16(s + 2);
   const int16x4_t s3 = vld1_s16(s + 3);
   const int16x4_t s4 = vld1_s16(s + 4);
@@ -121,8 +121,8 @@ static INLINE uint16x8_t x_sr_8_6tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x8_t zero, const int16x8_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   const int16x8_t s1 = vld1q_s16(s + 1);
   const int16x8_t s2 = vld1q_s16(s + 2);
   const int16x8_t s3 = vld1q_s16(s + 3);
@@ -147,7 +147,7 @@ static INLINE uint16x4_t x_sr_4_6tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x4_t zero, const int16x4_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum = vdupq_n_s32(0);
+  int32x4_t sum = vdupq_n_s32(4);
   const int16x4_t s1 = vld1_s16(s + 1);
   const int16x4_t s2 = vld1_s16(s + 2);
   const int16x4_t s3 = vld1_s16(s + 3);
@@ -167,8 +167,8 @@ static INLINE uint16x8_t x_sr_8_8tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x8_t zero, const int16x8_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   const int16x8_t s0 = vld1q_s16(s + 0);
   const int16x8_t s1 = vld1q_s16(s + 1);
   const int16x8_t s2 = vld1q_s16(s + 2);
@@ -199,7 +199,7 @@ static INLINE uint16x4_t x_sr_4_8tap_r3b4(const int16_t *s,
     const int16x8_t x_filter, const int16x4_t zero, const int16x4_t max_val) {
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t f_hi = vget_high_s16(x_filter);
-  int32x4_t sum = vdupq_n_s32(0);
+  int32x4_t sum = vdupq_n_s32(4);
   const int16x4_t s0 = vld1_s16(s + 0);
   const int16x4_t s1 = vld1_s16(s + 1);
   const int16x4_t s2 = vld1_s16(s + 2);
@@ -604,8 +604,8 @@ static INLINE uint16x8_t x_sr_8_sym_4tap_r3b4(
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x8_t p0 = vaddq_s16(vld1q_s16(s + 2), vld1q_s16(s + 5));
   const int16x8_t p1 = vaddq_s16(vld1q_s16(s + 3), vld1q_s16(s + 4));
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(p0), f_lo, 2);
   sum_hi = vmlal_lane_s16(sum_hi, vget_high_s16(p0), f_lo, 2);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(p1), f_lo, 3);
@@ -621,7 +621,7 @@ static INLINE uint16x4_t x_sr_4_sym_4tap_r3b4(
   const int16x4_t f_lo = vget_low_s16(x_filter);
   const int16x4_t p0 = vadd_s16(vld1_s16(s + 2), vld1_s16(s + 5));
   const int16x4_t p1 = vadd_s16(vld1_s16(s + 3), vld1_s16(s + 4));
-  int32x4_t sum = vmlal_lane_s16(vdupq_n_s32(0), p0, f_lo, 2);
+  int32x4_t sum = vmlal_lane_s16(vdupq_n_s32(4), p0, f_lo, 2);
   sum = vmlal_lane_s16(sum, p1, f_lo, 3);
   return x_sr_finish_4_r3b4(sum, zero, max_val);
 }
@@ -692,8 +692,8 @@ static INLINE uint16x8_t x_sr_8_sym_6tap_r3b4(
   const int16x8_t p0 = vaddq_s16(vld1q_s16(s + 1), vld1q_s16(s + 6));
   const int16x8_t p1 = vaddq_s16(vld1q_s16(s + 2), vld1q_s16(s + 5));
   const int16x8_t p2 = vaddq_s16(vld1q_s16(s + 3), vld1q_s16(s + 4));
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(p0), f_lo, 1);
   sum_hi = vmlal_lane_s16(sum_hi, vget_high_s16(p0), f_lo, 1);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(p1), f_lo, 2);
@@ -712,7 +712,7 @@ static INLINE uint16x4_t x_sr_4_sym_6tap_r3b4(
   const int16x4_t p0 = vadd_s16(vld1_s16(s + 1), vld1_s16(s + 6));
   const int16x4_t p1 = vadd_s16(vld1_s16(s + 2), vld1_s16(s + 5));
   const int16x4_t p2 = vadd_s16(vld1_s16(s + 3), vld1_s16(s + 4));
-  int32x4_t sum = vmlal_lane_s16(vdupq_n_s32(0), p0, f_lo, 1);
+  int32x4_t sum = vmlal_lane_s16(vdupq_n_s32(4), p0, f_lo, 1);
   sum = vmlal_lane_s16(sum, p1, f_lo, 2);
   sum = vmlal_lane_s16(sum, p2, f_lo, 3);
   return x_sr_finish_4_r3b4(sum, zero, max_val);
@@ -795,8 +795,8 @@ static INLINE uint16x8_t x_sr_8_sym_8tap_r3b4(
   const int16x8_t p1 = vaddq_s16(vld1q_s16(s + 1), vld1q_s16(s + 6));
   const int16x8_t p2 = vaddq_s16(vld1q_s16(s + 2), vld1q_s16(s + 5));
   const int16x8_t p3 = vaddq_s16(vld1q_s16(s + 3), vld1q_s16(s + 4));
-  int32x4_t sum_lo = vdupq_n_s32(0);
-  int32x4_t sum_hi = vdupq_n_s32(0);
+  int32x4_t sum_lo = vdupq_n_s32(4);
+  int32x4_t sum_hi = vdupq_n_s32(4);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(p0), f_lo, 0);
   sum_hi = vmlal_lane_s16(sum_hi, vget_high_s16(p0), f_lo, 0);
   sum_lo = vmlal_lane_s16(sum_lo, vget_low_s16(p1), f_lo, 1);
@@ -818,7 +818,7 @@ static INLINE uint16x4_t x_sr_4_sym_8tap_r3b4(
   const int16x4_t p1 = vadd_s16(vld1_s16(s + 1), vld1_s16(s + 6));
   const int16x4_t p2 = vadd_s16(vld1_s16(s + 2), vld1_s16(s + 5));
   const int16x4_t p3 = vadd_s16(vld1_s16(s + 3), vld1_s16(s + 4));
-  int32x4_t sum = vmlal_lane_s16(vdupq_n_s32(0), p0, f_lo, 0);
+  int32x4_t sum = vmlal_lane_s16(vdupq_n_s32(4), p0, f_lo, 0);
   sum = vmlal_lane_s16(sum, p1, f_lo, 1);
   sum = vmlal_lane_s16(sum, p2, f_lo, 2);
   sum = vmlal_lane_s16(sum, p3, f_lo, 3);

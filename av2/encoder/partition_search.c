@@ -2684,6 +2684,7 @@ typedef struct {
 #define PARTITION_COST_CACHE_SIZE 64
 typedef struct {
   uint32_t generation;
+  int pin_count;
   PartitionCostKey key;
   int cost[ALL_PARTITION_TYPES];
 } PartitionCostCacheEntry;
@@ -2735,13 +2736,14 @@ static AVM_INLINE uint32_t partition_cost_key_hash(const PartitionCostKey *key) 
   return h;
 }
 
-static void init_partition_costs(const AV2_COMMON *const cm,
-                                 const MACROBLOCK *const x, TREE_TYPE tree_type,
-                                 REGION_TYPE parent_region_type, int mi_row,
-                                 int mi_col, int ssx, int ssy, BLOCK_SIZE bsize,
-                                 const PARTITION_TREE *ptree_luma,
-                                 const CHROMA_REF_INFO *chroma_ref_info,
-                                 int *partition_cost) {
+static const int *init_partition_costs(
+    const AV2_COMMON *const cm, const MACROBLOCK *const x, TREE_TYPE tree_type,
+    REGION_TYPE parent_region_type, int mi_row, int mi_col, int ssx, int ssy,
+    BLOCK_SIZE bsize, const PARTITION_TREE *ptree_luma,
+    const CHROMA_REF_INFO *chroma_ref_info, int *partition_cost_storage,
+    PartitionCostCacheEntry **borrow_entry) {
+  int *const partition_cost = partition_cost_storage;
+  if (borrow_entry) *borrow_entry = NULL;
   PARTITION_TYPE derived_partition = av2_get_normative_forced_partition_type(
       &cm->mi_params, tree_type, ssx, ssy, mi_row, mi_col, bsize, ptree_luma);
 
@@ -2810,15 +2812,22 @@ static void init_partition_costs(const AV2_COMMON *const cm,
       if (++cache->generation == 0) {
         memset(cache->entries, 0, sizeof(cache->entries));
         cache->generation = 1;
+      } else {
+        for (int i = 0; i < PARTITION_COST_CACHE_SIZE; ++i)
+          cache->entries[i].pin_count = 0;
       }
     }
     key_hash = partition_cost_key_hash(&key);
     cache_entry = &cache->entries[key_hash & (PARTITION_COST_CACHE_SIZE - 1)];
     if (cache_entry->generation == cache->generation &&
         memcmp(&cache_entry->key, &key, sizeof(key)) == 0) {
-      memcpy(partition_cost, cache_entry->cost, sizeof(cache_entry->cost));
-      return;
+      if (borrow_entry) {
+        cache_entry->pin_count++;
+        *borrow_entry = cache_entry;
+      }
+      return cache_entry->cost;
     }
+    if (cache_entry->pin_count > 0) cache_entry = NULL;
   }
 
   memset(partition_cost, 0, ALL_PARTITION_TYPES * sizeof(*partition_cost));
@@ -2829,11 +2838,11 @@ static void init_partition_costs(const AV2_COMMON *const cm,
                                         ssy, bsize, chroma_ref_info);
   if (derived_partition != PARTITION_INVALID &&
       partition_allowed[derived_partition]) {
-    return;  // keep signaling costs zero.
+    return partition_cost;  // keep signaling costs zero.
   }
   derived_partition = only_allowed_partition(partition_allowed);
   if (derived_partition != PARTITION_INVALID) {
-    return;  // keep signaling costs zero.
+    return partition_cost;  // keep signaling costs zero.
   }
 
   // Partitioning is allowed: compute costs for each partition type.
@@ -2955,6 +2964,17 @@ static void init_partition_costs(const AV2_COMMON *const cm,
     memcpy(cache_entry->cost, partition_cost, sizeof(cache_entry->cost));
   }
   (void)key_hash;
+  return partition_cost;
+}
+
+static AVM_INLINE void release_partition_cost_pin(PartitionSearchState *state) {
+  if (state->partition_cost_pin) {
+    PartitionCostCacheEntry *const entry =
+        (PartitionCostCacheEntry *)state->partition_cost_pin;
+    assert(entry->pin_count > 0);
+    entry->pin_count--;
+    state->partition_cost_pin = NULL;
+  }
 }
 /*!\brief Fast non-RD block partition encoding.
  *
@@ -3431,12 +3451,12 @@ void av2_rd_use_partition(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   }
 
   if (last_part_rdc.rate < INT_MAX) {
-    int partition_cost[ALL_PARTITION_TYPES];
-    init_partition_costs(
+    int partition_cost_storage[ALL_PARTITION_TYPES];
+    const int *const partition_cost = init_partition_costs(
         cm, x, xd->tree_type,
         (pc_tree->parent ? pc_tree->parent->region_type : INTRA_REGION), mi_row,
         mi_col, ss_x, ss_y, bsize, NULL, &pc_tree->chroma_ref_info,
-        partition_cost);
+        partition_cost_storage, NULL);
     last_part_rdc.rate += partition_cost[partition];
     last_part_rdc.rdcost =
         RDCOST(x->rdmult, last_part_rdc.rate, last_part_rdc.dist);
@@ -3867,11 +3887,14 @@ static void init_partition_search_state_params(
   part_search_state->ss_y = xd->plane[AVM_PLANE_U].subsampling_y;
 
   // Partition cost buffer update
-  init_partition_costs(
+  PartitionCostCacheEntry *cost_pin = NULL;
+  part_search_state->partition_cost = init_partition_costs(
       cm, x, tree_type,
       (pc_tree->parent ? pc_tree->parent->region_type : INTRA_REGION), mi_row,
       mi_col, part_search_state->ss_x, part_search_state->ss_y, bsize,
-      ptree_luma, &pc_tree->chroma_ref_info, part_search_state->partition_cost);
+      ptree_luma, &pc_tree->chroma_ref_info,
+      part_search_state->partition_cost_storage, &cost_pin);
+  part_search_state->partition_cost_pin = cost_pin;
 
   if (tree_type != CHROMA_PART) {
     const int ctx = get_intra_region_context(bsize);
@@ -6477,6 +6500,7 @@ bool av2_rd_pick_partition(
 
   if (best_rdc.rdcost < 0) {
     av2_invalid_rd_stats(rd_cost);
+    release_partition_cost_pin(&part_search_state);
     return part_search_state.found_best_partition;
   }
   // Check whether there is a counterpart pc_tree node with the same size
@@ -6507,9 +6531,11 @@ bool av2_rd_pick_partition(
                     bsize, pc_tree, NULL,
                     (xd->tree_type == CHROMA_PART) ? ptree_luma : NULL, NULL);
         }
+        release_partition_cost_pin(&part_search_state);
         return true;
       } else {
         av2_invalid_rd_stats(rd_cost);
+        release_partition_cost_pin(&part_search_state);
         return false;
       }
     }
@@ -6699,6 +6725,7 @@ BEGIN_PARTITION_SEARCH:
                                 part_search_state.found_best_partition);
     *rd_cost = best_rdc;
     x->rdmult = orig_rdmult;
+    release_partition_cost_pin(&part_search_state);
     return part_search_state.found_best_partition;
   }
 
@@ -6970,5 +6997,6 @@ BEGIN_PARTITION_SEARCH:
 
   // Restore the rd multiplier.
   x->rdmult = orig_rdmult;
+  release_partition_cost_pin(&part_search_state);
   return part_search_state.found_best_partition;
 }

@@ -138,8 +138,11 @@ typedef struct PartitionSearchState {
   // RD cost summed across all blocks of partition type.
   RD_STATS sum_rdc;
 
-  // Partition costs for each type of partition.
-  int partition_cost[ALL_PARTITION_TYPES];
+  // Partition costs for each type of partition. Reads go through this pointer,
+  // which may borrow a pinned cache row; storage is used on uncached misses.
+  int partition_cost_storage[ALL_PARTITION_TYPES];
+  const int *partition_cost;
+  void *partition_cost_pin;
 
   // Pointer to region type cost buffer
   int *region_type_cost;

@@ -3325,6 +3325,25 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
       ROUND_POWER_OF_TWO(start_frame_buf->mi_cols, TMVP_SHIFT_BITS);
   (void)mvs_rows;
 
+  const int dst_rows = cm->mi_params.mi_rows >> TMVP_SHIFT_BITS;
+  const int dst_cols = cm->mi_params.mi_cols >> TMVP_SHIFT_BITS;
+  const int sample_stepl2 = cm->tmvp_sample_stepl2;
+  const int proj_shift = 3 + TMVP_MI_SZ_LOG2;
+
+  // Cache the projected destination delta across cells with identical
+  // source reference and displacement.
+  MV_REFERENCE_FRAME run_ref_frame = NONE_FRAME;
+  MV_DATA_TYPE run_raw_mv = 0;
+  MV run_ref_mv = { 0, 0 };
+  MV run_this_mv = { 0, 0 };
+  MV run_end_mv = { 0, 0 };
+  int run_drow = 0;
+  int run_dcol = 0;
+  int run_ref_drow = 0;
+  int run_ref_dcol = 0;
+  int run_has_proj = 0;
+  int run_has_end_mv = 0;
+
   assert(cm->tmvp_sample_step > 0);
   for (int blk_row = 0; blk_row < start_mvs_rows;
        blk_row += cm->tmvp_sample_step) {
@@ -3333,8 +3352,22 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
       MV_REF *mv_ref = &mv_ref_base[blk_row * start_mvs_cols + blk_col];
       const MV_REFERENCE_FRAME ref_frame = mv_ref->ref_frame[side_idx];
       if (is_inter_ref_frame(ref_frame)) {
-        MV ref_mv = mv_ref->mv[side_idx].as_mv;
-        fetch_mv_from_tmvp(&ref_mv);
+        const int_mv raw_mv = mv_ref->mv[side_idx];
+        if (ref_frame != run_ref_frame || raw_mv.as_int != run_raw_mv) {
+          run_ref_frame = ref_frame;
+          run_raw_mv = raw_mv.as_int;
+          run_ref_mv = raw_mv.as_mv;
+          fetch_mv_from_tmvp(&run_ref_mv);
+          run_has_proj = 0;
+          run_has_end_mv = 0;
+          run_ref_drow =
+              (run_ref_mv.row >= 0) ? (run_ref_mv.row >> proj_shift)
+                                    : -((-run_ref_mv.row) >> proj_shift);
+          run_ref_dcol =
+              (run_ref_mv.col >= 0) ? (run_ref_mv.col >> proj_shift)
+                                    : -((-run_ref_mv.col) >> proj_shift);
+        }
+        MV ref_mv = run_ref_mv;
         int scaled_blk_col = blk_col;
         int scaled_blk_row = blk_row;
 
@@ -3357,16 +3390,28 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
           int mi_r = scaled_blk_row;
           int mi_c = scaled_blk_col;
           if (!(ref_mv.row == 0 && ref_mv.col == 0)) {
-            tip_get_mv_projection(&this_mv.as_mv, ref_mv,
-                                  temporal_scale_factor[ref_frame]);
-            pos_valid = get_block_position_no_constraint(
-                cm, &mi_r, &mi_c, scaled_blk_row, scaled_blk_col, this_mv.as_mv,
-                0);
+            if (!run_has_proj) {
+              tip_get_mv_projection(&run_this_mv, run_ref_mv,
+                                    temporal_scale_factor[ref_frame]);
+              run_drow = (run_this_mv.row >= 0)
+                             ? (run_this_mv.row >> proj_shift)
+                             : -((-run_this_mv.row) >> proj_shift);
+              run_dcol = (run_this_mv.col >= 0)
+                             ? (run_this_mv.col >> proj_shift)
+                             : -((-run_this_mv.col) >> proj_shift);
+              run_has_proj = 1;
+            }
+            this_mv.as_mv = run_this_mv;
+            mi_r += run_drow;
+            mi_c += run_dcol;
+            if (mi_r < 0 || mi_r >= dst_rows || mi_c < 0 || mi_c >= dst_cols) {
+              pos_valid = 0;
+            }
           } else {
             this_mv.as_int = 0;
           }
-          mi_r = (mi_r >> cm->tmvp_sample_stepl2) << cm->tmvp_sample_stepl2;
-          mi_c = (mi_c >> cm->tmvp_sample_stepl2) << cm->tmvp_sample_stepl2;
+          mi_r = (mi_r >> sample_stepl2) << sample_stepl2;
+          mi_c = (mi_c >> sample_stepl2) << sample_stepl2;
 
           if (pos_valid)
             pos_valid = check_block_position(cm, scaled_blk_row, scaled_blk_col,
@@ -3391,8 +3436,12 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
 
                 if (end_frame != NONE_FRAME) {
                   MV end_frame_mv;
-                  tip_get_mv_projection(&end_frame_mv, ref_mv,
-                                        ref_temporal_scale_factor[ref_frame]);
+                  if (!run_has_end_mv) {
+                    tip_get_mv_projection(&run_end_mv, run_ref_mv,
+                                          ref_temporal_scale_factor[ref_frame]);
+                    run_has_end_mv = 1;
+                  }
+                  end_frame_mv = run_end_mv;
                   cm->id_offset_map_rows[end_frame][mi_r][mi_c].as_mv.row =
                       clamp(end_frame_mv.row, -REFMVS_LIMIT, REFMVS_LIMIT);
                   cm->id_offset_map_rows[end_frame][mi_r][mi_c].as_mv.col =
@@ -3404,14 +3453,13 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
                     end_row = scaled_blk_row;
                     end_col = scaled_blk_col;
                   } else {
-                    end_pos_valid = get_block_position_no_constraint(
-                        cm, &end_row, &end_col, scaled_blk_row, scaled_blk_col,
-                        ref_mv, 0);
+                    end_row = scaled_blk_row + run_ref_drow;
+                    end_col = scaled_blk_col + run_ref_dcol;
+                    end_pos_valid = (end_row >= 0 && end_row < dst_rows &&
+                                     end_col >= 0 && end_col < dst_cols);
                   }
-                  end_row = (end_row >> cm->tmvp_sample_stepl2)
-                            << cm->tmvp_sample_stepl2;
-                  end_col = (end_col >> cm->tmvp_sample_stepl2)
-                            << cm->tmvp_sample_stepl2;
+                  end_row = (end_row >> sample_stepl2) << sample_stepl2;
+                  end_col = (end_col >> sample_stepl2) << sample_stepl2;
 
                   if (end_pos_valid)
                     end_pos_valid =

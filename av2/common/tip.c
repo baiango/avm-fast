@@ -215,6 +215,17 @@ static void tip_fill_motion_field_holes(AV2_COMMON *cm) {
     for (int sb_col = 0; sb_col < mvs_cols; sb_col += sb_tmvp_size) {
       const int start_col = sb_col;
       const int end_col = AVMMIN(sb_col + sb_tmvp_size, mvs_cols);
+      int fill_sb_all_valid = 1;
+      for (int row = start_row; row < end_row && fill_sb_all_valid;
+           row += sample) {
+        for (int col = start_col; col < end_col; col += sample) {
+          if (cm->tpl_mvs_rows[row][col].mfmv0.as_int == INVALID_MV) {
+            fill_sb_all_valid = 0;
+            break;
+          }
+        }
+      }
+      if (fill_sb_all_valid) continue;
       for (int row = start_row; row < end_row; row += sample) {
         for (int col = start_col; col < end_col; col += sample) {
           const TPL_MV_REF *cur_tpl_mvs = cm->tpl_mvs_rows[row] + col;

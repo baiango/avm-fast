@@ -2507,48 +2507,6 @@ int av2_trellis_quant(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
   param.block_eob_rate = block_eob_rate;
   param.txb_costs = txb_costs;
 
-  const int txb_skip_ctx = txb_ctx->txb_skip_ctx;
-  const int pred_mode_ctx =
-      (is_inter || mbmi->fsc_mode[xd->tree_type == CHROMA_PART]) ? 1 : 0;
-  const int non_skip_cost =
-      txb_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][0];
-  const int skip_cost =
-      txb_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][1];
-
-  // On non-reference frames, screen out blocks whose provisional FP
-  // reconstruction is already far from beating the skip flag + EOB price.
-  if (get_frame_update_type(&cpi->gf_group) == LF_UPDATE && sharpness == 0 &&
-      plane == 0) {
-    int64_t dist_gain = 0;
-    for (int scan_idx = 0; scan_idx < eob; scan_idx++) {
-      const int ci = scan[scan_idx];
-      if (dqcoeff[ci] != 0) {
-        dist_gain += get_coeff_dist(tcoeff[ci], 0, log_scale - 1) -
-                     get_coeff_dist(tcoeff[ci], dqcoeff[ci], log_scale - 1);
-      }
-    }
-    const int64_t est_rate = (int64_t)non_skip_cost + block_eob_rate[si];
-    const int64_t rd_cost_skip = RDCOST(rdmult, skip_cost, 0);
-    const int64_t rd_cost_prov = RDCOST(rdmult, est_rate, 0);
-    const int64_t net_margin =
-        rd_cost_prov - rd_cost_skip - dist_gain * (1 << RDDIV_BITS);
-    const int64_t deficit =
-        RDCOST(rdmult, (int64_t)2 << AV2_PROB_COST_SHIFT, 0);
-    if (net_margin > deficit) {
-      set_bob(x, plane, block, tx_size, tx_type.primary_tx);
-      for (int scan_idx = 0; scan_idx <= si; scan_idx++) {
-        const int blk_idx = scan[scan_idx];
-        qcoeff[blk_idx] = 0;
-        dqcoeff[blk_idx] = 0;
-      }
-      p->eobs[block] = 0;
-      p->txb_entropy_ctx[block] =
-          av2_get_txb_entropy_context(qcoeff, scan_order, 0);
-      *rate_cost = skip_cost;
-      return 0;
-    }
-  }
-
   // Start of TCQ
   int first_scan_pos = si;
   int scan_hi = first_scan_pos - 1;
@@ -2576,6 +2534,15 @@ int av2_trellis_quant(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
   eob = av2_find_best_path(trellis, scan, dequant, iqmatrix, tcoeff,
                            first_scan_pos, log_scale, qcoeff, dqcoeff,
                            &min_rate, &min_path_cost);
+
+  int txb_skip_ctx = txb_ctx->txb_skip_ctx;
+  int non_skip_cost = 0;
+  int skip_cost = 0;
+
+  const int pred_mode_ctx =
+      (is_inter || mbmi->fsc_mode[xd->tree_type == CHROMA_PART]) ? 1 : 0;
+  non_skip_cost = txb_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][0];
+  skip_cost = txb_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][1];
 
   int accu_rate = 0;
   set_bob(x, plane, block, tx_size, tx_type.primary_tx);

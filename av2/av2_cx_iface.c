@@ -853,6 +853,12 @@ struct avm_codec_alg_priv {
     int crop_top;
     int crop_bottom;
   } crop_align_cache;
+  // Snapshot of the last applied config for idempotent reconfiguration checks.
+  int cfg_repeat_valid;
+  unsigned char *cfg_firstpass_stats_copy;
+  size_t cfg_firstpass_stats_sz;
+  unsigned char *cfg_icc_copy;
+  size_t cfg_icc_sz;
   avm_codec_pts_t ts_cache_end_pts;
   int64_t ts_cache_end_tick;
   int64_t ts_cache_ratio_num;
@@ -2194,11 +2200,145 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   return AVM_CODEC_OK;
 }
 
+static int enc_cfg_effective_equal(const avm_codec_enc_cfg_t *a,
+                                   const avm_codec_enc_cfg_t *b) {
+  if (a->g_usage != b->g_usage || a->g_threads != b->g_threads ||
+      a->g_profile != b->g_profile || a->g_w != b->g_w ||
+      a->g_h != b->g_h || a->g_limit != b->g_limit ||
+      a->g_forced_max_frame_width != b->g_forced_max_frame_width ||
+      a->g_forced_max_frame_height != b->g_forced_max_frame_height ||
+      a->g_bit_depth != b->g_bit_depth ||
+      a->g_input_bit_depth != b->g_input_bit_depth ||
+      a->g_timebase.num != b->g_timebase.num ||
+      a->g_timebase.den != b->g_timebase.den ||
+      a->g_error_resilient != b->g_error_resilient ||
+      a->g_pass != b->g_pass || a->g_lag_in_frames != b->g_lag_in_frames ||
+      a->rc_dropframe_thresh != b->rc_dropframe_thresh ||
+      a->rc_resize_mode != b->rc_resize_mode ||
+      a->rc_resize_denominator != b->rc_resize_denominator ||
+      a->rc_resize_kf_denominator != b->rc_resize_kf_denominator ||
+      a->rc_end_usage != b->rc_end_usage ||
+      a->rc_target_bitrate != b->rc_target_bitrate ||
+      a->rc_min_quantizer != b->rc_min_quantizer ||
+      a->rc_max_quantizer != b->rc_max_quantizer ||
+      a->rc_undershoot_pct != b->rc_undershoot_pct ||
+      a->rc_overshoot_pct != b->rc_overshoot_pct ||
+      a->rc_buf_sz != b->rc_buf_sz ||
+      a->rc_buf_initial_sz != b->rc_buf_initial_sz ||
+      a->rc_buf_optimal_sz != b->rc_buf_optimal_sz ||
+      a->rc_2pass_vbr_minsection_pct != b->rc_2pass_vbr_minsection_pct ||
+      a->rc_2pass_vbr_maxsection_pct != b->rc_2pass_vbr_maxsection_pct ||
+      a->fwd_kf_enabled != b->fwd_kf_enabled || a->kf_mode != b->kf_mode ||
+      a->kf_min_dist != b->kf_min_dist || a->kf_max_dist != b->kf_max_dist ||
+      a->enable_sframe != b->enable_sframe ||
+      a->sframe_dist != b->sframe_dist || a->sframe_mode != b->sframe_mode ||
+      a->sframe_type != b->sframe_type ||
+      a->sframe_conformance_option != b->sframe_conformance_option ||
+      a->monochrome != b->monochrome ||
+      a->full_still_picture_hdr != b->full_still_picture_hdr ||
+      a->enable_tcq != b->enable_tcq || a->enable_lcr != b->enable_lcr ||
+      a->enable_ops != b->enable_ops || a->num_ops != b->num_ops ||
+      a->enable_atlas != b->enable_atlas ||
+      a->tile_width_count != b->tile_width_count ||
+      a->tile_height_count != b->tile_height_count ||
+      a->use_fixed_qp_offsets != b->use_fixed_qp_offsets ||
+      a->frame_hash_metadata != b->frame_hash_metadata ||
+      a->frame_hash_per_plane != b->frame_hash_per_plane ||
+      a->use_short_metadata != b->use_short_metadata) {
+    return 0;
+  }
+  for (int i = 0; i < a->tile_width_count; i++) {
+    if (a->tile_widths[i] != b->tile_widths[i]) return 0;
+  }
+  for (int i = 0; i < a->tile_height_count; i++) {
+    if (a->tile_heights[i] != b->tile_heights[i]) return 0;
+  }
+  for (int i = 0; i < FIXED_QP_OFFSET_COUNT; i++) {
+    if (a->fixed_qp_offsets[i] != b->fixed_qp_offsets[i]) return 0;
+  }
+  // encoder_cfg is derived from extra controls except for these two fields,
+  // which set_encoder_config() reads directly when update_config is zero.
+  if (a->encoder_cfg.init_by_cfg_file || b->encoder_cfg.init_by_cfg_file)
+    return 0;
+  if (a->encoder_cfg.enable_trellis_quant !=
+      b->encoder_cfg.enable_trellis_quant) {
+    return 0;
+  }
+  return 1;
+}
+
+static int cfg_pointed_values_equal(const avm_codec_alg_priv_t *ctx,
+                                    const avm_codec_enc_cfg_t *cfg) {
+  const size_t fp_sz = cfg->rc_firstpass_mb_stats_in.sz;
+  if (fp_sz != ctx->cfg_firstpass_stats_sz) return 0;
+  if (fp_sz > 0) {
+    if (cfg->rc_firstpass_mb_stats_in.buf == NULL ||
+        ctx->cfg_firstpass_stats_copy == NULL ||
+        memcmp(cfg->rc_firstpass_mb_stats_in.buf,
+               ctx->cfg_firstpass_stats_copy, fp_sz) != 0) {
+      return 0;
+    }
+  }
+  const size_t icc_sz = cfg->encoder_cfg.icc_size;
+  if (icc_sz != ctx->cfg_icc_sz) return 0;
+  if (icc_sz > 0) {
+    if (cfg->encoder_cfg.icc_data == NULL || ctx->cfg_icc_copy == NULL ||
+        memcmp(cfg->encoder_cfg.icc_data, ctx->cfg_icc_copy, icc_sz) != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int capture_cfg_pointed_values(avm_codec_alg_priv_t *ctx,
+                                      const avm_codec_enc_cfg_t *cfg) {
+  const size_t fp_sz = cfg->rc_firstpass_mb_stats_in.sz;
+  const unsigned char *const fp_src =
+      (const unsigned char *)cfg->rc_firstpass_mb_stats_in.buf;
+  const size_t icc_sz = cfg->encoder_cfg.icc_size;
+  const unsigned char *const icc_src = cfg->encoder_cfg.icc_data;
+  if ((fp_sz > 0 && fp_src == NULL) || (icc_sz > 0 && icc_src == NULL))
+    return 1;
+  unsigned char *fp_copy = NULL;
+  unsigned char *icc_copy = NULL;
+  if (fp_sz > 0) {
+    fp_copy = (unsigned char *)avm_malloc(fp_sz);
+    if (fp_copy == NULL) goto fail;
+    memcpy(fp_copy, fp_src, fp_sz);
+  }
+  if (icc_sz > 0) {
+    icc_copy = (unsigned char *)avm_malloc(icc_sz);
+    if (icc_copy == NULL) goto fail;
+    memcpy(icc_copy, icc_src, icc_sz);
+  }
+  avm_free(ctx->cfg_firstpass_stats_copy);
+  avm_free(ctx->cfg_icc_copy);
+  ctx->cfg_firstpass_stats_copy = fp_copy;
+  ctx->cfg_firstpass_stats_sz = fp_sz;
+  ctx->cfg_icc_copy = icc_copy;
+  ctx->cfg_icc_sz = icc_sz;
+  return 0;
+fail:
+  avm_free(fp_copy);
+  avm_free(icc_copy);
+  return 1;
+}
+
 static avm_codec_err_t encoder_set_config(avm_codec_alg_priv_t *ctx,
                                           const avm_codec_enc_cfg_t *cfg) {
   InitialDimensions *const initial_dimensions = &ctx->cpi->initial_dimensions;
   avm_codec_err_t res;
   int force_key = 0;
+
+  if (ctx->cfg_repeat_valid && enc_cfg_effective_equal(cfg, &ctx->cfg) &&
+      cfg_pointed_values_equal(ctx, cfg) &&
+      !(ctx->extra_cfg.lossless != 0 && cfg->rc_min_quantizer == 0 &&
+        cfg->rc_max_quantizer == 0 && cfg->g_bit_depth == AVM_BITS_8)) {
+    ctx->cfg.rc_firstpass_mb_stats_in = cfg->rc_firstpass_mb_stats_in;
+    ctx->cfg.encoder_cfg.icc_data = cfg->encoder_cfg.icc_data;
+    ctx->cfg.encoder_cfg.icc_size = cfg->encoder_cfg.icc_size;
+    return AVM_CODEC_OK;
+  }
 
   if (cfg->g_w != ctx->cfg.g_w || cfg->g_h != ctx->cfg.g_h) {
     if (cfg->g_lag_in_frames > 1)
@@ -2236,6 +2376,10 @@ static avm_codec_err_t encoder_set_config(avm_codec_alg_priv_t *ctx,
     }
     apply_init_reporting_flags(ctx);
     ctx->config_generation++;
+    ctx->cfg_repeat_valid =
+        capture_cfg_pointed_values(ctx, &ctx->cfg) ? 0 : 1;
+  } else {
+    ctx->cfg_repeat_valid = 0;
   }
 
   if (force_key) ctx->next_frame_flags |= AVM_EFLAG_FORCE_KF;
@@ -3378,6 +3522,8 @@ static avm_codec_err_t encoder_destroy(avm_codec_alg_priv_t *ctx) {
   destroy_stats_buffer(&ctx->stats_buf_context, ctx->frame_stats_buffer);
   avm_free(ctx->vmaf_model_path_owned);
   avm_free(ctx->film_grain_table_filename_owned);
+  avm_free(ctx->cfg_firstpass_stats_copy);
+  avm_free(ctx->cfg_icc_copy);
   avm_free(ctx);
   return AVM_CODEC_OK;
 }

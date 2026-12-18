@@ -2064,6 +2064,9 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
       (sad_normal || sad_skip) && sad_bw >= 16 && sad_rows >= 16;
 
   int next_step_size = tot_steps > 2 ? cfg->radius[tot_steps - 2] : 1;
+  FULLPEL_MV prev_center = start->mv;
+  int have_prev_center = 0;
+  int prev_range_in = 0;
   for (int step = tot_steps - 1; step >= 0; --step) {
     const search_site *site = cfg->site[step];
     best_site = 0;
@@ -2079,16 +2082,26 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
     }
 
     int all_in = 1, j;
-    // Trap illegal vectors
-
-    all_in = best_mv->row + (site[1].mv.row * prec_multiplier) >=
-                 ms_params->mv_limits.row_min &&
-             best_mv->row + (site[2].mv.row * prec_multiplier) <=
-                 ms_params->mv_limits.row_max &&
-             best_mv->col + (site[3].mv.col * prec_multiplier) >=
-                 ms_params->mv_limits.col_min &&
-             best_mv->col + (site[4].mv.col * prec_multiplier) <=
-                 ms_params->mv_limits.col_max;
+    // Trap illegal vectors. The radii shrink monotonically with step, so a
+    // containment proof for an unchanged center remains valid for the smaller
+    // extents. DV validity is still checked separately below.
+    const int center_unchanged =
+        have_prev_center && prev_center.row == best_mv->row &&
+        prev_center.col == best_mv->col;
+    const int range_in =
+        (center_unchanged && prev_range_in) ||
+        (best_mv->row + (site[1].mv.row * prec_multiplier) >=
+             ms_params->mv_limits.row_min &&
+         best_mv->row + (site[2].mv.row * prec_multiplier) <=
+             ms_params->mv_limits.row_max &&
+         best_mv->col + (site[3].mv.col * prec_multiplier) >=
+             ms_params->mv_limits.col_min &&
+         best_mv->col + (site[4].mv.col * prec_multiplier) <=
+             ms_params->mv_limits.col_max);
+    all_in = range_in;
+    have_prev_center = 1;
+    prev_center = *best_mv;
+    prev_range_in = range_in;
 
     int dv_valid_bits = 0, dv_tested_bits = 0;
     if (all_in && !mask && !second_pred && ms_params->is_intra_mode &&

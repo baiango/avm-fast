@@ -3196,21 +3196,26 @@ static inline int16x8_t gdf_pair_lookup_s16(const int16_t *tab, uint8x16_t idx) 
   return vreinterpretq_s16_u8(vqtbl2q_u8(tbl, idx));
 }
 
-static inline int32_t gdf_pair_norm_idx(int32_t v, int32_t scale,
-                                        int32_t shift, int32_t half,
-                                        int32_t idx_min) {
-  int32_t t;
-  if (v > 0) {
-    t = (scale * v + half) >> shift;
-  } else {
-    t = -((scale * (-v) + half) >> shift);
-  }
-  return t - idx_min;
+#define GDF_PAIR_NORM_SHIFT \
+  (GDF_TEST_INP_PREC - GDF_TRAIN_INP_PREC + GDF_TRAIN_PAR_SCALE_LOG2)
+static inline int32x4_t gdf_pair_norm_clip_i32(
+    int32x4_t acc, int32x4_t bias, int32x4_t scale, int32x4_t half,
+    int32x4_t idx_min, int32x4_t zero, int32x4_t max_idx) {
+  const int32x4_t v = vaddq_s32(acc, bias);
+  const uint32x4_t neg = vcltzq_s32(v);
+  int32x4_t t = vshlq_s32(vaddq_s32(vmulq_s32(vabsq_s32(v), scale), half),
+                          vdupq_n_s32(-GDF_PAIR_NORM_SHIFT));
+  t = vbslq_s32(neg, vnegq_s32(t), t);
+  const int32x4_t q = vsubq_s32(t, idx_min);
+  return vminq_s32(vmaxq_s32(q, zero), max_idx);
 }
 
-static inline int32_t gdf_pair_clip_i32(int32_t v, int32_t lo, int32_t hi) {
-  return v < lo ? lo : (v > hi ? hi : v);
+static inline int32x4_t gdf_pair_combine_idx(int32x4_t q0, int32x4_t q1,
+                                             int32x4_t q2, int32_t off0,
+                                             int32_t off1) {
+  return vmlaq_n_s32(vmlaq_n_s32(q2, q1, off1), q0, off0);
 }
+
 #endif  // defined(__aarch64__)
 
 static void gdf_inference_pair_unit(
@@ -3230,9 +3235,7 @@ static void gdf_inference_pair_unit(
     const int gdf_idx_min = -(gdf_frm_max >> 1);
     const int gdf_idx_max = gdf_frm_max - 1 + gdf_idx_min;
     const int gdf_idx_scale = AVMMAX(-gdf_idx_min, gdf_idx_max);
-    const int32_t gdf_shift =
-        GDF_TEST_INP_PREC - GDF_TRAIN_INP_PREC + GDF_TRAIN_PAR_SCALE_LOG2;
-    const int32_t gdf_shift_half = 1 << (gdf_shift - 1);
+    const int32_t gdf_shift_half = 1 << (GDF_PAIR_NORM_SHIFT - 1);
 
     const int16_t *alpha0;
     const int16_t *weight0;
@@ -3276,6 +3279,31 @@ static void gdf_inference_pair_unit(
         vdupq_n_s16((1 << (GDF_TEST_INP_PREC - 1)) - 1);
     const int16x8_t shift16 = vdupq_n_s16((int16_t)pxl_shift);
     const uint32x4_t shift32 = vdupq_n_u32((uint32_t)pxl_shift);
+
+    // Expand the eight per-pixel classes into the byte offsets used to gather
+    // each lane's 32-bit bias from the 16-byte per-index table.
+    static const uint8_t cls_expand_lo[16] = { 0, 0, 0, 0, 1, 1, 1, 1,
+                                               2, 2, 2, 2, 3, 3, 3, 3 };
+    static const uint8_t cls_expand_hi[16] = { 4, 4, 4, 4, 5, 5, 5, 5,
+                                               6, 6, 6, 6, 7, 7, 7, 7 };
+    static const uint8_t bias_byte_pat[16] = { 0, 1, 2, 3, 0, 1, 2, 3,
+                                               0, 1, 2, 3, 0, 1, 2, 3 };
+    const uint8x16_t v_expand_lo = vld1q_u8(cls_expand_lo);
+    const uint8x16_t v_expand_hi = vld1q_u8(cls_expand_hi);
+    const uint8x16_t v_byte_pat = vld1q_u8(bias_byte_pat);
+    const uint8x16_t bias0_v0 = vld1q_u8((const uint8_t *)bias0);
+    const uint8x16_t bias0_v1 = vld1q_u8((const uint8_t *)(bias0 + 4));
+    const uint8x16_t bias0_v2 = vld1q_u8((const uint8_t *)(bias0 + 8));
+    const uint8x16_t bias1_v0 = vld1q_u8((const uint8_t *)bias1);
+    const uint8x16_t bias1_v1 = vld1q_u8((const uint8_t *)(bias1 + 4));
+    const uint8x16_t bias1_v2 = vld1q_u8((const uint8_t *)(bias1 + 8));
+    const int32x4_t v_scale = vdupq_n_s32(gdf_idx_scale);
+    const int32x4_t v_half = vdupq_n_s32(gdf_shift_half);
+    const int32x4_t v_idx_min = vdupq_n_s32(gdf_idx_min);
+    const int32x4_t v_zero = vdupq_n_s32(0);
+    const int32x4_t v_max_idx = vdupq_n_s32(gdf_frm_max - 1);
+    const int32_t idx_off0 = gdf_idx_offset[0];
+    const int32_t idx_off1 = gdf_idx_offset[1];
 
     for (int i = 0; i < blk_height; i++) {
       const uint16_t *rec_row = rec_pnt + i * rec_stride;
@@ -3359,8 +3387,8 @@ static void gdf_inference_pair_unit(
                 gdf_pair_lookup_s16(alpha0 + k * GDF_TRAIN_CLS_NUM, idx16);
             inp0 = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip0_0)), clip0_0);
 
-            const int16x8_t clip1_0 =
-                gdf_pair_lookup_s16(alpha1 + k * GDF_TRAIN_CLS_NUM, idx16);
+            const int16x8_t clip1_0 = gdf_pair_pick_s16(
+                alpha1 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
             inp1 = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip1_0)), clip1_0);
           }
 
@@ -3398,44 +3426,67 @@ static void gdf_inference_pair_unit(
           }
         }
 
-        int32_t acc_buf0[GDF_NET_LUT_IDX_NUM][8];
-        int32_t acc_buf1[GDF_NET_LUT_IDX_NUM][8];
-        vst1q_s32(acc_buf0[0], a0_0_lo);
-        vst1q_s32(acc_buf0[0] + 4, a0_0_hi);
-        vst1q_s32(acc_buf0[1], a0_1_lo);
-        vst1q_s32(acc_buf0[1] + 4, a0_1_hi);
-        vst1q_s32(acc_buf0[2], a0_2_lo);
-        vst1q_s32(acc_buf0[2] + 4, a0_2_hi);
-        vst1q_s32(acc_buf1[0], a1_0_lo);
-        vst1q_s32(acc_buf1[0] + 4, a1_0_hi);
-        vst1q_s32(acc_buf1[1], a1_1_lo);
-        vst1q_s32(acc_buf1[1] + 4, a1_1_hi);
-        vst1q_s32(acc_buf1[2], a1_2_lo);
-        vst1q_s32(acc_buf1[2] + 4, a1_2_hi);
+        const uint8x8_t cls2 = vshl_n_u8(cls8, 2);
+        const uint8x16_t cls2_16 = vcombine_u8(cls2, cls2);
+        const uint8x16_t cls_idx_lo =
+            vaddq_u8(vqtbl1q_u8(cls2_16, v_expand_lo), v_byte_pat);
+        const uint8x16_t cls_idx_hi =
+            vaddq_u8(vqtbl1q_u8(cls2_16, v_expand_hi), v_byte_pat);
 
-        uint8_t cls_out[8];
-        vst1_u8(cls_out, cls8);
+        const int32x4_t tb0_lo = gdf_pair_combine_idx(
+            gdf_pair_norm_clip_i32(
+                a0_0_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v0, cls_idx_lo)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a0_1_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v1, cls_idx_lo)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a0_2_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v2, cls_idx_lo)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            idx_off0, idx_off1);
+        const int32x4_t tb0_hi = gdf_pair_combine_idx(
+            gdf_pair_norm_clip_i32(
+                a0_0_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v0, cls_idx_hi)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a0_1_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v1, cls_idx_hi)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a0_2_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v2, cls_idx_hi)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            idx_off0, idx_off1);
+        const int32x4_t tb1_lo = gdf_pair_combine_idx(
+            gdf_pair_norm_clip_i32(
+                a1_0_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v0, cls_idx_lo)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a1_1_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v1, cls_idx_lo)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a1_2_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v2, cls_idx_lo)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            idx_off0, idx_off1);
+        const int32x4_t tb1_hi = gdf_pair_combine_idx(
+            gdf_pair_norm_clip_i32(
+                a1_0_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v0, cls_idx_hi)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a1_1_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v1, cls_idx_hi)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            gdf_pair_norm_clip_i32(
+                a1_2_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v2, cls_idx_hi)),
+                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+            idx_off0, idx_off1);
+
+        int32_t tb_idx0[8];
+        int32_t tb_idx1[8];
+        vst1q_s32(tb_idx0, tb0_lo);
+        vst1q_s32(tb_idx0 + 4, tb0_hi);
+        vst1q_s32(tb_idx1, tb1_lo);
+        vst1q_s32(tb_idx1 + 4, tb1_hi);
         for (int t = 0; t < 8; t++) {
-          const int cls_idx = cls_out[t];
-          int tb_idx0 = 0;
-          int tb_idx1 = 0;
-          for (int idx = 0; idx < GDF_NET_LUT_IDX_NUM; idx++) {
-            const int32_t v0 =
-                acc_buf0[idx][t] + bias0[cls_idx + GDF_TRAIN_CLS_NUM * idx];
-            const int32_t q0 = gdf_pair_norm_idx(
-                v0, gdf_idx_scale, gdf_shift, gdf_shift_half, gdf_idx_min);
-            const int32_t qc0 = gdf_pair_clip_i32(q0, 0, gdf_frm_max - 1);
-            tb_idx0 += qc0 * gdf_idx_offset[idx];
-
-            const int32_t v1 =
-                acc_buf1[idx][t] + bias1[cls_idx + GDF_TRAIN_CLS_NUM * idx];
-            const int32_t q1 = gdf_pair_norm_idx(
-                v1, gdf_idx_scale, gdf_shift, gdf_shift_half, gdf_idx_min);
-            const int32_t qc1 = gdf_pair_clip_i32(q1, 0, gdf_frm_max - 1);
-            tb_idx1 += qc1 * gdf_idx_offset[idx];
-          }
-          err_row0[j + t] = (int16_t)gdftable0[tb_idx0];
-          err_row1[j + t] = (int16_t)gdftable1[tb_idx1];
+          err_row0[j + t] = (int16_t)gdftable0[tb_idx0[t]];
+          err_row1[j + t] = (int16_t)gdftable1[tb_idx1[t]];
         }
       }
     }

@@ -664,6 +664,136 @@ static const uint16_t av2_dip_weights_t[6][DIP_ROWS / 8][DIP_FEATURES][8] = {
   },
 };
 
+// Per-mode row sums of the eleven live weight columns (DC baseline).
+static const uint16_t av2_dip_row_sum[6][DIP_ROWS] = {
+  {
+    12290, 12289, 12288, 12289, 12287, 12287, 12290, 12287,
+    12285, 12286, 12284, 12287, 12287, 12291, 12289, 12287,
+    12289, 12289, 12286, 12290, 12288, 12290, 12286, 12286,
+    12290, 12287, 12290, 12289, 12291, 12289, 12284, 12286,
+    12289, 12291, 12289, 12289, 12290, 12291, 12289, 12289,
+    12285, 12293, 12290, 12286, 12293, 12289, 12288, 12285,
+    12288, 12291, 12290, 12289, 12287, 12285, 12289, 12284,
+    12290, 12289, 12284, 12290, 12287, 12286, 12283, 12282,
+  },
+  {
+    12287, 12289, 12287, 12289, 12286, 12289, 12289, 12288,
+    12290, 12290, 12286, 12289, 12288, 12288, 12289, 12288,
+    12284, 12284, 12289, 12287, 12288, 12288, 12284, 12288,
+    12287, 12288, 12289, 12287, 12286, 12288, 12287, 12286,
+    12290, 12286, 12290, 12289, 12285, 12288, 12284, 12286,
+    12293, 12287, 12289, 12287, 12286, 12286, 12285, 12288,
+    12289, 12289, 12287, 12286, 12286, 12285, 12284, 12284,
+    12286, 12285, 12287, 12289, 12287, 12287, 12286, 12284,
+  },
+  {
+    12289, 12288, 12289, 12289, 12287, 12286, 12292, 12288,
+    12291, 12287, 12286, 12288, 12288, 12289, 12286, 12287,
+    12288, 12288, 12293, 12286, 12289, 12285, 12288, 12290,
+    12290, 12288, 12289, 12291, 12292, 12289, 12286, 12289,
+    12291, 12285, 12291, 12286, 12286, 12287, 12288, 12285,
+    12289, 12288, 12288, 12287, 12290, 12289, 12289, 12286,
+    12288, 12290, 12285, 12291, 12289, 12287, 12287, 12286,
+    12290, 12287, 12289, 12286, 12288, 12285, 12287, 12287,
+  },
+  {
+    12287, 12289, 12288, 12288, 12288, 12287, 12286, 12291,
+    12291, 12289, 12290, 12288, 12286, 12290, 12286, 12287,
+    12287, 12289, 12288, 12291, 12289, 12285, 12289, 12291,
+    12289, 12289, 12287, 12290, 12284, 12288, 12286, 12289,
+    12287, 12287, 12290, 12287, 12285, 12286, 12291, 12293,
+    12288, 12290, 12287, 12289, 12291, 12291, 12289, 12289,
+    12289, 12286, 12287, 12289, 12287, 12290, 12285, 12285,
+    12288, 12287, 12288, 12287, 12291, 12295, 12290, 12291,
+  },
+  {
+    12290, 12284, 12287, 12289, 12289, 12287, 12289, 12290,
+    12287, 12288, 12286, 12285, 12286, 12288, 12289, 12288,
+    12286, 12287, 12287, 12290, 12289, 12287, 12287, 12288,
+    12289, 12286, 12287, 12289, 12288, 12288, 12289, 12286,
+    12287, 12290, 12287, 12288, 12287, 12285, 12288, 12287,
+    12290, 12288, 12288, 12285, 12285, 12287, 12284, 12287,
+    12285, 12283, 12286, 12286, 12286, 12284, 12286, 12285,
+    12287, 12285, 12286, 12284, 12284, 12283, 12283, 12281,
+  },
+  {
+    12292, 12290, 12289, 12289, 12289, 12288, 12286, 12289,
+    12288, 12287, 12289, 12288, 12290, 12288, 12291, 12286,
+    12286, 12288, 12287, 12288, 12287, 12287, 12287, 12289,
+    12288, 12288, 12288, 12288, 12290, 12286, 12289, 12286,
+    12285, 12289, 12289, 12288, 12288, 12288, 12290, 12292,
+    12288, 12287, 12287, 12290, 12287, 12289, 12292, 12288,
+    12289, 12288, 12290, 12287, 12288, 12290, 12289, 12288,
+    12290, 12289, 12289, 12289, 12288, 12287, 12289, 12286,
+  },
+};
+
+void av2_dip_matrix_multiplication_screen_neon(const uint16_t *A,
+                                               const uint16_t *B, uint16_t *C,
+                                               int bd) {
+  const uintptr_t table_base = (uintptr_t)&av2_intra_matrix_weights[0][0][0];
+  const uintptr_t table_step = sizeof(av2_intra_matrix_weights[0]);
+  const uintptr_t addr = (uintptr_t)A;
+  if (!(addr >= table_base && addr < table_base + 6 * table_step &&
+        (addr - table_base) % table_step == 0)) {
+    av2_dip_matrix_multiplication_neon(A, B, C, bd);
+    return;
+  }
+  const int mode = (int)((addr - table_base) / table_step);
+
+  int sum = 0;
+  int boundary_sum = 0;
+  for (int j = 0; j < DIP_FEATURES; ++j) {
+    const int bj = B[j];
+    sum += bj;
+    if (j >= 1 && j <= 8) boundary_sum += bj;
+  }
+  const int mean = (boundary_sum + 4) >> 3;
+  int active[DIP_FEATURES];
+  int16_t delta[DIP_FEATURES];
+  int n_active = 0;
+  for (int j = 0; j < DIP_FEATURES; ++j) {
+    const int diff = (int)B[j] - mean;
+    if (diff < -1 || diff > 1) {
+      active[n_active] = j;
+      delta[n_active] = (int16_t)diff;
+      ++n_active;
+    }
+  }
+
+  const int32x4_t scale = vdupq_n_s32(DIP_SCALE);
+  const int32x4_t neg_sum = vdupq_n_s32(-sum);
+  const int32x4_t zero = vdupq_n_s32(0);
+  const int32x4_t maxval = vdupq_n_s32((1 << bd) - 1);
+  const uint16_t mean_u16 = (uint16_t)mean;
+
+  for (int i = 0; i < DIP_ROWS; i += 8) {
+    const uint16x8_t rs = vld1q_u16(&av2_dip_row_sum[mode][i]);
+    int32x4_t acc0 =
+        vreinterpretq_s32_u32(vmull_n_u16(vget_low_u16(rs), mean_u16));
+    int32x4_t acc1 =
+        vreinterpretq_s32_u32(vmull_n_u16(vget_high_u16(rs), mean_u16));
+    const uint16_t (*w)[8] = av2_dip_weights_t[mode][i >> 3];
+    for (int k = 0; k < n_active; ++k) {
+      const uint16x8_t col = vld1q_u16(w[active[k]]);
+      const int16x8_t cs = vreinterpretq_s16_u16(col);
+      acc0 = vmlal_n_s16(acc0, vget_low_s16(cs), delta[k]);
+      acc1 = vmlal_n_s16(acc1, vget_high_s16(cs), delta[k]);
+    }
+    int32x4_t v0 = vmulq_s32(acc0, scale);
+    int32x4_t v1 = vmulq_s32(acc1, scale);
+    v0 = vrshrq_n_s32(v0, DIP_BITS);
+    v1 = vrshrq_n_s32(v1, DIP_BITS);
+    v0 = vaddq_s32(v0, neg_sum);
+    v1 = vaddq_s32(v1, neg_sum);
+    v0 = vmaxq_s32(v0, zero);
+    v1 = vmaxq_s32(v1, zero);
+    v0 = vminq_s32(v0, maxval);
+    v1 = vminq_s32(v1, maxval);
+    vst1q_u16(&C[i], vcombine_u16(vmovn_s32(v0), vmovn_s32(v1)));
+  }
+}
+
 void av2_dip_matrix_multiplication_neon(const uint16_t *A, const uint16_t *B,
                                         uint16_t *C, int bd) {
   // B has DIP_FEATURES (11) live entries.  Load features 0..7 directly, take

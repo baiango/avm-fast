@@ -435,10 +435,64 @@ void av2_dip_matrix_multiplication_c(const uint16_t *A, const uint16_t *B,
   }
 }
 
+#if defined(__aarch64__)
+void av2_dip_matrix_multiplication_screen_neon(const uint16_t *A,
+                                               const uint16_t *B, uint16_t *C,
+                                               int bd);
+#endif
+
+static _Thread_local int g_av2_dip_screen_enabled = 0;
+
+void av2_intra_dip_screen_set(int enable) {
+  g_av2_dip_screen_enabled = enable;
+}
+
+#if !defined(__aarch64__)
+static void av2_intra_matrix_pred_screen_c(const uint16_t *A,
+                                           const uint16_t *B, uint16_t *C,
+                                           int bd) {
+  int sum = 0;
+  int boundary_sum = 0;
+  for (int j = 0; j < DIP_FEATURES; ++j) {
+    sum += B[j];
+    if (j >= 1 && j <= 8) boundary_sum += B[j];
+  }
+  const int mean = (boundary_sum + 4) >> 3;
+  for (int i = 0; i < DIP_ROWS; ++i) {
+    int c = 0;
+    for (int j = 0; j < DIP_FEATURES; ++j) {
+      const int diff = (int)B[j] - mean;
+      const int bj = (diff >= -1 && diff <= 1) ? mean : (int)B[j];
+      c += DIP_SCALE * A[i * DIP_COLS + j] * bj;
+    }
+    c = ((c + DIP_OFFSET) >> DIP_BITS) - sum;
+    C[i] = clip_pixel_highbd(c, bd);
+  }
+}
+#endif
+
+// Screening-only DIP prediction (item 77): features within one level of the
+// boundary mean are replaced by that mean; the DC contribution is evaluated
+// from precomputed per-mode weight row sums so skipped columns cost no
+// products.  Finalists and normative reconstruction use the exact routine.
+static void av2_intra_matrix_pred_screen(const uint16_t *input, int mode,
+                                         uint16_t *output, int bd) {
+  const uint16_t *A = &av2_intra_matrix_weights[mode][0][0];
+#if defined(__aarch64__)
+  av2_dip_matrix_multiplication_screen_neon(A, input, output, bd);
+#else
+  av2_intra_matrix_pred_screen_c(A, input, output, bd);
+#endif
+}
+
 // Create one 8x8 DIP prediction from feature vector.
 void av2_intra_matrix_pred(const uint16_t *input, int mode, uint16_t *output,
                            int bd) {
   assert(mode >= 0 && mode < INTRA_DIP_MODE_CNT);
+  if (g_av2_dip_screen_enabled) {
+    av2_intra_matrix_pred_screen(input, mode, output, bd);
+    return;
+  }
   const uint16_t *A = &av2_intra_matrix_weights[mode][0][0];
 
   av2_dip_matrix_multiplication(A, input, output, bd);

@@ -195,6 +195,49 @@ static INLINE void highbd_sad_x4_neon(const uint16_t *src, int src_stride,
   const uint16_t *p3 = refs[3];
   const int rs = ref_stride;
 
+  if (width == 4) {
+    uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
+    int y = 0;
+    while (y + 2 <= height) {
+      int pairs = (height - y) >> 1;
+      if (pairs > 16) pairs = 16;
+      uint16x8_t u0 = vdupq_n_u16(0), u1 = u0, u2 = u0, u3 = u0;
+      for (int i = 0; i < pairs; ++i) {
+        const uint16x8_t sv = vcombine_u16(vld1_u16(src),
+                                           vld1_u16(src + src_stride));
+        u0 = vabaq_u16(u0, sv,
+                       vcombine_u16(vld1_u16(p0), vld1_u16(p0 + rs)));
+        u1 = vabaq_u16(u1, sv,
+                       vcombine_u16(vld1_u16(p1), vld1_u16(p1 + rs)));
+        u2 = vabaq_u16(u2, sv,
+                       vcombine_u16(vld1_u16(p2), vld1_u16(p2 + rs)));
+        u3 = vabaq_u16(u3, sv,
+                       vcombine_u16(vld1_u16(p3), vld1_u16(p3 + rs)));
+        src += 2 * src_stride;
+        p0 += 2 * rs;
+        p1 += 2 * rs;
+        p2 += 2 * rs;
+        p3 += 2 * rs;
+      }
+      a0 = vpadalq_u16(a0, u0);
+      a1 = vpadalq_u16(a1, u1);
+      a2 = vpadalq_u16(a2, u2);
+      a3 = vpadalq_u16(a3, u3);
+      y += pairs << 1;
+    }
+    if (y < height) {
+      const uint16x4_t sv = vld1_u16(src);
+      a0 = vaddw_u16(a0, vabd_u16(sv, vld1_u16(p0)));
+      a1 = vaddw_u16(a1, vabd_u16(sv, vld1_u16(p1)));
+      a2 = vaddw_u16(a2, vabd_u16(sv, vld1_u16(p2)));
+      a3 = vaddw_u16(a3, vabd_u16(sv, vld1_u16(p3)));
+    }
+    out[0] = horizontal_add_u32x4(a0);
+    out[1] = horizontal_add_u32x4(a1);
+    out[2] = horizontal_add_u32x4(a2);
+    out[3] = horizontal_add_u32x4(a3);
+    return;
+  }
   if (width == 8) {
     uint32x4_t a0 = vdupq_n_u32(0), a1 = a0, a2 = a0, a3 = a0;
     int y = 0;

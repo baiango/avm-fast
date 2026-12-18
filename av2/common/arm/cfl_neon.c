@@ -473,6 +473,11 @@ static inline int32_t mhccp_param_term(int32_t a, int32_t b) {
   return a < 0 ? -r : r;
 }
 
+static inline int32_t mhccp_param_term_half(int16_t ah, int32_t b) {
+  const int32_t p = (int32_t)ah * b;
+  return (p + 16384) >> 15;
+}
+
 static inline uint32x4_t mhccp_term4(uint16x4_t b, uint32_t A, int neg,
                                      uint32x4_t rnd) {
   uint32x4_t t =
@@ -520,6 +525,93 @@ void mhccp_predict_hv_hbd_neon(const uint16_t *input, uint16_t *dst,
   if (bits_a + bits_b > 29) {
     mhccp_predict_hv_hbd_c(input, dst, have_top, have_left, dst_stride, alpha_q3,
                            bit_depth, width, height, dir);
+    return;
+  }
+
+  // Encoder-only screening: round the model coefficients to half scale so the
+  // three terms fit signed 16-bit halves and can be evaluated with wider
+  // vector multiply-high batches.  Only for low-dynamic-range 8/10-bit trial
+  // blocks whose three coefficients fit [-65534, 65534].
+  if (av2_mhccp_trial_approx && bit_depth <= 10 && Amag[0] <= 65534u &&
+      Amag[1] <= 65534u && Amag[2] <= 65534u) {
+    int16_t ah[3];
+    for (int k = 0; k < 3; ++k) {
+      const int32_t h = (int32_t)((Amag[k] + 1u) >> 1);
+      ah[k] = (int16_t)(a[k] < 0 ? -h : h);
+    }
+    const int32_t c2h = mhccp_param_term_half(ah[2], (int32_t)mid);
+    const int16x8_t acc = vdupq_n_s16((int16_t)c2h);
+    const int16x8_t ah0 = vdupq_n_s16(ah[0]);
+    const int16x8_t ah1 = vdupq_n_s16(ah[1]);
+    const int16x8_t vmax16 = vdupq_n_s16((int16_t)((1 << bit_depth) - 1));
+    const int16x8_t vzero16 = vdupq_n_s16(0);
+    for (int j = 0; j < height; ++j) {
+      const uint16_t *const row = input + j * CFL_BUF_LINE * 2;
+      const uint16_t *const arow =
+          (j == 0 && !have_top) ? row : row - CFL_BUF_LINE * 2;
+      uint16_t *d = dst;
+      int i = 0;
+      for (; i + 8 <= width; i += 8) {
+        const uint16x8_t v = vshrq_n_u16(vld1q_u16(row + i), 3);
+        uint16x8_t nl;
+#if defined(__aarch64__)
+        if (av2_mhccp_trial_approx) {
+          const uint16_t vmin = vminvq_u16(v);
+          const uint16_t vmax = vmaxvq_u16(v);
+          if ((uint16_t)(vmax - vmin) <= 1) {
+            const uint32_t vsum = vaddvq_u16(v);
+            const uint32_t vmean = (vsum + 4u) >> 3;
+            const uint32_t nlm = (vmean * vmean + mid) >> bit_depth;
+            nl = vdupq_n_u16((uint16_t)nlm);
+          } else {
+            nl = mhccp_nonlinear8(v, mid, bit_depth);
+          }
+        } else
+#endif
+        {
+          nl = mhccp_nonlinear8(v, mid, bit_depth);
+        }
+        uint16x8_t v0;
+        if (dir == 1) {
+          v0 = vshrq_n_u16(vld1q_u16(arow + i), 3);
+        } else if (dir == 2) {
+          if (i == 0 && !have_left) {
+            v0 = vextq_u16(vdupq_n_u16(0), v, 7);
+            v0 = vsetq_lane_u16(vgetq_lane_u16(v, 0), v0, 0);
+          } else {
+            v0 = vshrq_n_u16(vld1q_u16(row + i - 1), 3);
+          }
+        } else {
+          v0 = v;
+        }
+        const int16x8_t t0 =
+            vqrdmulhq_s16(ah0, vreinterpretq_s16_u16(v0));
+        const int16x8_t t1 =
+            vqrdmulhq_s16(ah1, vreinterpretq_s16_u16(nl));
+        int16x8_t s = vaddq_s16(vaddq_s16(acc, t0), t1);
+        s = vmaxq_s16(vminq_s16(s, vmax16), vzero16);
+        vst1q_u16(d + i, vreinterpretq_u16_s16(s));
+      }
+      for (; i < width; ++i) {
+        const uint32_t v = row[i] >> 3;
+        int32_t v0;
+        if (dir == 1) {
+          v0 = (int32_t)(arow[i] >> 3);
+        } else if (dir == 2) {
+          v0 = (i == 0 && !have_left) ? (int32_t)v
+                                      : (int32_t)(row[i - 1] >> 3);
+        } else {
+          v0 = (int32_t)v;
+        }
+        const int32_t nl = (int32_t)((v * v + mid) >> bit_depth);
+        int32_t s = c2h + mhccp_param_term_half(ah[0], v0) +
+                    mhccp_param_term_half(ah[1], nl);
+        if (s < 0) s = 0;
+        if (s > (1 << bit_depth) - 1) s = (1 << bit_depth) - 1;
+        d[i] = (uint16_t)s;
+      }
+      dst += dst_stride;
+    }
     return;
   }
 

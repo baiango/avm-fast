@@ -59,15 +59,13 @@
       int32x4_t abs_q_ = vqdmulhq_s32(sum_, mult_);                        \
       abs_q_ = vreinterpretq_s32_u32(                                      \
           vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                \
-      const int64x2_t dp_lo_ =                                             \
-          vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_));         \
-      const int64x2_t dp_hi_ =                                             \
-          vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_));       \
-      const int64x2_t dq2_lo_ =                                            \
-          vshrq_n_s64(vaddq_s64(dp_lo_, dq_round_), QUANT_TABLE_BITS);     \
-      const int64x2_t dq2_hi_ =                                            \
-          vshrq_n_s64(vaddq_s64(dp_hi_, dq_round_), QUANT_TABLE_BITS);     \
-      int32x4_t dq_ = vcombine_s32(vmovn_s64(dq2_lo_), vmovn_s64(dq2_hi_));\
+      const int32x2_t dq_narrow_lo_ = vrshrn_n_s64(                        \
+          vmull_s32(vget_low_s32(abs_q_), vget_low_s32(dequant_)),         \
+          QUANT_TABLE_BITS);                                               \
+      int32x4_t dq_ = vrshrn_high_n_s64(                                   \
+          dq_narrow_lo_,                                                   \
+          vmull_s32(vget_high_s32(abs_q_), vget_high_s32(dequant_)),       \
+          QUANT_TABLE_BITS);                                               \
       if ((LOG_SCALE) > 0)                                                 \
         dq_ = vshlq_s32(dq_, vdupq_n_s32(-(LOG_SCALE)));                   \
       const int32x4_t q_out_ = vsubq_s32(veorq_s32(abs_q_, sign_), sign_); \
@@ -121,7 +119,6 @@ void av2_highbd_quantize_fp_neon(
       break;                                                                \
     }                                                                       \
     int32x4_t min_sum_acc = vdupq_n_s32(INT32_MAX);                         \
-    const int64x2_t dq_round_ = vdupq_n_s64(1 << (QUANT_TABLE_BITS - 1));   \
     const int32x4_t one_ = vdupq_n_s32(1);                                  \
     const int32x4_t zero_ = vdupq_n_s32(0);                                 \
     int32x4_t eob_acc = vdupq_n_s32(0);                                     \

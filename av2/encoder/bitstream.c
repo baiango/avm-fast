@@ -6082,7 +6082,16 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
 
   *largest_tile_id = 0;
 
-  uint8_t *tile_data_start = dst + total_size;
+  int separate_tile_spans =
+      tile_cols * tile_rows > 1 && num_tgs == 1 &&
+      cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT;
+  uint8_t *tile_scratch = NULL;
+  if (separate_tile_spans) {
+    tile_scratch = (uint8_t *)avm_malloc(dst_capacity);
+    if (!tile_scratch) separate_tile_spans = 0;
+  }
+  uint8_t *const tile_dst = separate_tile_spans ? tile_scratch : dst;
+  uint8_t *const tile_data_start = tile_dst;
   int tile_idx = 0;
   for (tile_row = 0; tile_row < tile_rows; tile_row++) {
     TileInfo tile_info;
@@ -6098,7 +6107,7 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
       TileDataEnc *this_tile = &cpi->tile_data[tile_idx];
 
       av2_tile_set_col(&tile_info, cm, tile_col);
-      buf->data = dst + total_size;
+      buf->data = tile_dst + total_size;
       if (tile_idx < end_tile_idx) total_size += 4;
 
       cpi->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
@@ -6106,7 +6115,7 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
       av2_reset_loop_restoration(&cpi->td.mb.e_mbd, 0, num_planes,
                                  num_filter_classes);
       tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
-      tile_encode_start(&mode_bc, dst + total_size);
+      tile_encode_start(&mode_bc, tile_dst + total_size);
       if (!cm->bru.frame_inactive_flag &&
           !cm->bridge_frame_info.is_bridge_frame)
         write_modes(cpi, &tile_info, &mode_bc, tile_row, tile_col);
@@ -6152,19 +6161,41 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
     // section below.
     if (num_tgs == 1) {
       int tile_size_bytes = 4, unused;
-      const uint32_t tile_data_offset = (uint32_t)(tile_data_start - dst);
-      const uint32_t tile_data_size = total_size - tile_data_offset;
+      if (separate_tile_spans) {
+        tile_size_bytes = choose_size_bytes(max_tile_size, 0);
+        const int n_tiles = tile_cols * tile_rows;
+        uint32_t wpos = 0;
+        for (int n = 0; n < n_tiles; ++n) {
+          const int tr = n / tile_cols;
+          const int tc = n % tile_cols;
+          const TileBufferEnc *const buf = &tile_buffers[tr][tc];
+          if (n < n_tiles - 1) {
+            mem_put_varsize(dst + wpos, tile_size_bytes,
+                            (int)(buf->size - AV2_MIN_TILE_SIZE_BYTES));
+            wpos += (uint32_t)tile_size_bytes;
+          }
+          const uint8_t *const src = buf->data + (n < n_tiles - 1 ? 4 : 0);
+          memcpy(dst + wpos, src, buf->size);
+          wpos += buf->size;
+        }
+        total_size = wpos;
+        assert(total_size <= dst_capacity);
+      } else {
+        const uint32_t tile_data_offset = (uint32_t)(tile_data_start - dst);
+        const uint32_t tile_data_size = total_size - tile_data_offset;
 
-      total_size =
-          remux_tiles(tiles, tile_data_start, tile_data_size, max_tile_size,
-                      max_tile_col_size, &tile_size_bytes, &unused);
-      total_size += tile_data_offset;
+        total_size =
+            remux_tiles(tiles, tile_data_start, tile_data_size, max_tile_size,
+                        max_tile_col_size, &tile_size_bytes, &unused);
+        total_size += tile_data_offset;
+      }
       assert(tile_size_bytes >= 1 && tile_size_bytes <= 4);
 
       avm_wb_overwrite_literal(saved_wb, tile_size_bytes - 1, 2);
     }
   }
 
+  avm_free(tile_scratch);
   avm_od_ec_enc_clear(&mode_bc.ec);
   return total_size;
 }

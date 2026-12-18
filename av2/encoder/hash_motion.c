@@ -12,6 +12,10 @@
 
 #include <assert.h>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #include "config/av2_rtcd.h"
 
 #include "av2/encoder/block.h"
@@ -433,7 +437,43 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
 
   const uint32_t occupied_begin = impl->num_occupied;
   uint32_t call_total = 0;
-  for (int i = 0; i < num_keys; i++) {
+  int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  {
+    const uint32x4_t zero4 = vdupq_n_u32(0);
+    const uint32_t lane_offsets[4] = { 0, 1, 2, 3 };
+    const uint32x4_t lane_vec = vld1q_u32(lane_offsets);
+    for (; i + 4 <= num_keys; i += 4) {
+      const uint32x4_t c = vld1q_u32(counts + i);
+      if (vminvq_u32(c) != 0) {
+        const uint32x4_t s1 = vaddq_u32(c, vextq_u32(zero4, c, 3));
+        const uint32x4_t incl = vaddq_u32(s1, vextq_u32(zero4, s1, 2));
+        const uint32x4_t excl = vsubq_u32(incl, c);
+        const uint32x4_t offsets =
+            vaddq_u32(excl, vdupq_n_u32(call_total));
+        const uint32_t key = (uint32_t)add_base + (uint32_t)i;
+        vst1q_u32(impl->bucket_offset + key, offsets);
+        const uint32x4_t keys = vaddq_u32(vdupq_n_u32(key), lane_vec);
+        assert(impl->num_occupied + 4 <= kMaxAddr);
+        vst1q_u32(impl->occupied + impl->num_occupied, keys);
+        impl->num_occupied += 4;
+        call_total += vgetq_lane_u32(incl, 3);
+      } else {
+        for (int j = 0; j < 4; j++) {
+          const uint32_t cv = counts[i + j];
+          if (cv != 0) {
+            const uint32_t key = (uint32_t)add_base + (uint32_t)(i + j);
+            impl->bucket_offset[key] = call_total;
+            assert(impl->num_occupied < kMaxAddr);
+            impl->occupied[impl->num_occupied++] = key;
+            call_total += cv;
+          }
+        }
+      }
+    }
+  }
+#endif
+  for (; i < num_keys; i++) {
     const uint32_t c = counts[i];
     if (c != 0) {
       const uint32_t key = (uint32_t)add_base + (uint32_t)i;

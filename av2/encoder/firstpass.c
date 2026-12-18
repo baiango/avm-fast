@@ -1052,12 +1052,6 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
   CHECK_MEM_ERROR(cm, firstpass_data->mb_stats,
                   avm_calloc(mi_params->mb_rows * mi_params->mb_cols,
                              sizeof(*firstpass_data->mb_stats)));
-  for (int j = 0; j < mi_params->mb_rows; j++) {
-    for (int i = 0; i < mi_params->mb_cols; i++) {
-      firstpass_data->mb_stats[j * mi_params->mb_cols + i]
-          .image_data_start_row = INVALID_ROW;
-    }
-  }
 }
 
 static void free_firstpass_data(FirstPassData *firstpass_data) {
@@ -1215,6 +1209,7 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     if (mb_col_in_tile == 0) {
       last_mv = *first_top_mv;
     }
+    mb_stats->image_data_start_row = INVALID_ROW;
     int this_intra_error = firstpass_intra_prediction(
         cpi, td, this_frame, tile, mb_row, mb_col, recon_yoffset,
         recon_uvoffset, fp_block_size, qindex, mb_stats);

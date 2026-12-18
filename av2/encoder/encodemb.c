@@ -31,6 +31,16 @@
 
 #include "av2/encoder/av2_quantize.h"
 #include "av2/encoder/encodemb.h"
+
+#if HAVE_NEON && defined(__aarch64__)
+void av2_highbd_quantize_fp_neon_trial(
+    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
+    intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
+    tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
+    uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan,
+    int log_scale, int max_abs_coeff);
+#endif
 #include "av2/encoder/encodetxb.h"
 #include "av2/encoder/hybrid_fwd_txfm.h"
 #include "av2/encoder/rd.h"
@@ -728,9 +738,22 @@ void av2_quant(const int use_tcq_deadzone_boost, MACROBLOCK *x, int plane,
   if (qparam->xform_quant_idx != AV2_XFORM_QUANT_SKIP_QUANT) {
     const int n_coeffs = av2_get_max_eob(txfm_param->tx_size);
     if (LIKELY(!x->seg_skip_block)) {
-      quant_func_list[qparam->xform_quant_idx](use_tcq_deadzone_boost, coeff,
-                                               n_coeffs, p, qcoeff, dqcoeff,
-                                               eob, scan_order, qparam);
+#if HAVE_NEON && defined(__aarch64__)
+      if (x->apply_dry_pass_shortcuts &&
+          qparam->xform_quant_idx == AV2_XFORM_QUANT_FP &&
+          (qparam->qmatrix == NULL || qparam->iqmatrix == NULL)) {
+        av2_highbd_quantize_fp_neon_trial(
+            use_tcq_deadzone_boost, coeff, n_coeffs, p->zbin_QTX,
+            p->round_fp_QTX, p->quant_fp_QTX, p->quant_shift_QTX, qcoeff,
+            dqcoeff, p->dequant_QTX, eob, scan_order->scan, scan_order->iscan,
+            qparam->log_scale, 1 << 22);
+      } else
+#endif
+      {
+        quant_func_list[qparam->xform_quant_idx](use_tcq_deadzone_boost, coeff,
+                                                 n_coeffs, p, qcoeff, dqcoeff,
+                                                 eob, scan_order, qparam);
+      }
     } else {
       av2_quantize_skip(eob);
     }

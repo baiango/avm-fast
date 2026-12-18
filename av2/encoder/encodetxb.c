@@ -966,6 +966,10 @@ static void write_low_range(avm_writer *w, avm_cdf_prob *cdf, int level, int lf,
                             int enable_tcq) {
   if (enable_tcq) {
     int br = get_low_range(level, lf);
+    if (br < BR_CDF_SIZE - 1) {
+      avm_write_symbol(w, br, cdf, BR_CDF_SIZE);
+      return;
+    }
     for (int idx = 0; idx < COEFF_BASE_RANGE; idx += BR_CDF_SIZE - 1) {
       const int k = AVMMIN(br, BR_CDF_SIZE - 1);
       br -= k;
@@ -975,6 +979,10 @@ static void write_low_range(avm_writer *w, avm_cdf_prob *cdf, int level, int lf,
   } else {
     const int base_range =
         level - 1 - (lf ? LF_NUM_BASE_LEVELS : NUM_BASE_LEVELS);
+    if (base_range < BR_CDF_SIZE - 1) {
+      avm_write_symbol(w, base_range, cdf, BR_CDF_SIZE);
+      return;
+    }
     for (int idx = 0; idx < COEFF_BASE_RANGE; idx += BR_CDF_SIZE - 1) {
       const int k = AVMMIN(base_range - idx, BR_CDF_SIZE - 1);
       avm_write_symbol(w, k, cdf, BR_CDF_SIZE);

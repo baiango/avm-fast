@@ -176,25 +176,29 @@ void av2_tx_cache_new_scope(TxCache *cache) {
   ++cache->scope;
   ++tx_cache_mutation;
   tx_cache_pending.slot = -1;
-  if (cache->scope + 1 == 0) {
-    // The tag (scope + 1) would wrap to 0, which means "never written", and
-    // would also start reusing old tags: clear the table and start over.
+  if (cache->scope >= TX_CACHE_TAG_EPOCH_MASK) {
+    // The epoch would wrap, which would also start reusing old tags: clear
+    // the table and start over. Cleared tags are virgin (0), not stale.
     memset(cache->tags, 0, sizeof(cache->tags));
     cache->scope = 0;
   }
 }
 
 #if defined(__ARM_NEON)
-// Combines the current-tag and virgin-tag comparison masks into one byte:
-// low nibble = current lanes (bits 0..3), high nibble = virgin lanes
-// (bits 4..7). Uses a single horizontal reduction instead of two.
-static AVM_INLINE uint32_t tx_cache_cmp_masks(uint32x4_t cur_cmp,
-                                              uint32x4_t zero_cmp) {
-  static const uint32_t cur_bits[4] = { 1u, 2u, 4u, 8u };
+// Converts three sets of four all-zero/all-one comparison lanes into one
+// packed value using a single horizontal reduction:
+// bits 0..3 = current epoch lanes, bits 4..7 = virgin lanes, bits 8..11 =
+// full-tag (epoch + fingerprint) lanes.
+static AVM_INLINE uint32_t tx_cache_cmp_masks(uint32x4_t epoch_cmp,
+                                              uint32x4_t zero_cmp,
+                                              uint32x4_t tag_cmp) {
+  static const uint32_t epoch_bits[4] = { 1u, 2u, 4u, 8u };
   static const uint32_t zero_bits[4] = { 16u, 32u, 64u, 128u };
-  const uint32x4_t cur = vandq_u32(cur_cmp, vld1q_u32(cur_bits));
-  const uint32x4_t zero = vandq_u32(zero_cmp, vld1q_u32(zero_bits));
-  return vaddvq_u32(vorrq_u32(cur, zero));
+  static const uint32_t tag_bits[4] = { 256u, 512u, 1024u, 2048u };
+  const uint32x4_t e = vandq_u32(epoch_cmp, vld1q_u32(epoch_bits));
+  const uint32x4_t z = vandq_u32(zero_cmp, vld1q_u32(zero_bits));
+  const uint32x4_t t = vandq_u32(tag_cmp, vld1q_u32(tag_bits));
+  return vaddvq_u32(vorrq_u32(vorrq_u32(e, z), t));
 }
 #endif
 
@@ -202,7 +206,9 @@ static AVM_INLINE uint32_t tx_cache_cmp_masks(uint32x4_t cur_cmp,
 // never-written slot (tag 0) ends the probe: no store for this scope can have
 // walked past it.
 int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
-  const uint32_t tag = cache->scope + 1;
+  const uint32_t epoch = cache->scope + 1;
+  const uint32_t fp = (uint32_t)(key >> (64 - TX_CACHE_TAG_FP_BITS));
+  const uint32_t tag = (epoch << TX_CACHE_TAG_FP_BITS) | fp;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
   tx_cache_pending.slot = -1;
   // The home slot dominates both hits and virgin misses: handle it directly
@@ -216,16 +222,22 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
 #if defined(__ARM_NEON)
   if (idx <= TX_CACHE_SIZE - TX_CACHE_PROBE) {
     const uint32x4_t cur = vdupq_n_u32(tag);
+    const uint32x4_t cur_epoch = vdupq_n_u32(epoch);
     const uint32x4_t zero = vdupq_n_u32(0);
     int first_free = -1;
     for (int base = 0; base < TX_CACHE_PROBE; base += 4) {
       const uint32x4_t tags = vld1q_u32(cache->tags + idx + base);
-      const uint32_t masks = tx_cache_cmp_masks(vceqq_u32(tags, cur),
-                                                vceqq_u32(tags, zero));
-      const uint32_t match = masks & 0xfu;
-      const uint32_t empty = masks >> 4;
+      const uint32x4_t epoch_cmp =
+          vceqq_u32(vshrq_n_u32(tags, TX_CACHE_TAG_FP_BITS), cur_epoch);
+      const uint32x4_t tag_cmp = vceqq_u32(tags, cur);
+      const uint32x4_t zero_cmp = vceqq_u32(tags, zero);
+      const uint32_t masks =
+          tx_cache_cmp_masks(epoch_cmp, zero_cmp, tag_cmp);
+      const uint32_t match_epoch = masks & 0xfu;
+      const uint32_t empty = (masks >> 4) & 0xfu;
+      const uint32_t match = (masks >> 8) & 0xfu;
       if (first_free < 0) {
-        const uint32_t free_lanes = (~match) & 0xfu;
+        const uint32_t free_lanes = (~match_epoch) & 0xfu;
         if (free_lanes)
           first_free = (int)idx + base + __builtin_ctz(free_lanes);
       }
@@ -261,7 +273,9 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
     }
     if (slot_tag == tag && cache->keys[slot] == key)
       return cache->winners[slot];
-    if (first_free < 0 && slot_tag != tag) first_free = (int)slot;
+    if (first_free < 0 &&
+        (slot_tag >> TX_CACHE_TAG_FP_BITS) != epoch)
+      first_free = (int)slot;
   }
   tx_cache_set_pending_miss(cache, key,
                             first_free >= 0 ? first_free : (int)idx);
@@ -270,7 +284,9 @@ int av2_tx_cache_lookup(const TxCache *cache, uint64_t key) {
 
 // Takes the first slot in the window that is free, stale, or already this key.
 void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner) {
-  const uint32_t tag = cache->scope + 1;
+  const uint32_t epoch = cache->scope + 1;
+  const uint32_t fp = (uint32_t)(key >> (64 - TX_CACHE_TAG_FP_BITS));
+  const uint32_t tag = (epoch << TX_CACHE_TAG_FP_BITS) | fp;
   const uint32_t idx = (uint32_t)key & TX_CACHE_MASK;
   if (tx_cache_pending.slot >= 0 && tx_cache_pending.cache == cache &&
       tx_cache_pending.key == key && tx_cache_pending.scope == cache->scope &&
@@ -286,7 +302,8 @@ void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner) {
   tx_cache_pending.slot = -1;
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
     const uint32_t slot = (idx + p) & TX_CACHE_MASK;
-    if (cache->tags[slot] != tag || cache->keys[slot] == key) {
+    if ((cache->tags[slot] >> TX_CACHE_TAG_FP_BITS) != epoch ||
+        cache->keys[slot] == key) {
       cache->keys[slot] = key;
       cache->winners[slot] = winner;
       cache->tags[slot] = tag;

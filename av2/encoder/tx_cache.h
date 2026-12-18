@@ -39,13 +39,21 @@ extern "C" {
 #define TX_CACHE_MASK (TX_CACHE_SIZE - 1u)
 #define TX_CACHE_PROBE 8  // linear probe depth
 
+// A tag packs a key fingerprint beside a shortened scope epoch. The epoch is
+// compared to tell virgin/stale slots from entries of the current scope; the
+// fingerprint rejects same-scope entries before touching the key array.
+#define TX_CACHE_TAG_FP_BITS 16
+#define TX_CACHE_TAG_FP_MASK ((1u << TX_CACHE_TAG_FP_BITS) - 1u)
+#define TX_CACHE_TAG_EPOCH_BITS (32 - TX_CACHE_TAG_FP_BITS)
+#define TX_CACHE_TAG_EPOCH_MASK ((1u << TX_CACHE_TAG_EPOCH_BITS) - 1u)
+
 /*! Transform search result cache. Entries are scoped to the scope they were
  *  produced in, so the table is never cleared (except on scope wrap-around).
  *  Tags, keys and the rarely read winner payload live in separate arrays so a
  *  probe only touches the tag array until a tag matches.
  */
 typedef struct {
-  uint32_t tags[TX_CACHE_SIZE];  // scope + 1; 0 means never written, stale = recycled
+  uint32_t tags[TX_CACHE_SIZE];  // epoch + key fingerprint; 0 means never written
   uint64_t keys[TX_CACHE_SIZE];  // hash of the residual and all state that picks the winner
   uint16_t winners[TX_CACHE_SIZE];  // full tx_type: primary | secondary | secondary set
   uint32_t scope;  // current scope; bumped by av2_tx_cache_new_scope()

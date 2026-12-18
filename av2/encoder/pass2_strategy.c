@@ -598,6 +598,8 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
   if (num_fpstats_used) *num_fpstats_used = 0;
 
   // Search forward from the proposed arf/next gf position.
+  int have_cached_flash = 0;
+  int cached_flash = 0;
   for (i = 0; i < f_frames; ++i) {
     const FIRSTPASS_STATS *this_frame = read_frame_stats(twopass, i + offset);
     if (this_frame == NULL) break;
@@ -607,8 +609,13 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
 
     // We want to discount the flash frame itself and the recovery
     // frame that follows as both will have poor scores.
-    flash_detected = detect_flash(twopass, i + offset) ||
-                     detect_flash(twopass, i + offset + 1);
+    if (!have_cached_flash) {
+      cached_flash = detect_flash(twopass, i + offset);
+      have_cached_flash = 1;
+    }
+    const int next_flash = detect_flash(twopass, i + offset + 1);
+    flash_detected = cached_flash || next_flash;
+    cached_flash = next_flash;
 
     // Accumulate the effect of prediction quality decay.
     if (!flash_detected) {
@@ -631,6 +638,8 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
   // Reset for backward looking loop.
   boost_score = 0.0;
   init_gf_stats(&gf_stats);
+  have_cached_flash = 0;
+  cached_flash = 0;
   // Search backward towards last gf position.
   for (i = -1; i >= -b_frames; --i) {
     const FIRSTPASS_STATS *this_frame = read_frame_stats(twopass, i + offset);
@@ -641,8 +650,16 @@ int av2_calc_arf_boost(const TWO_PASS *twopass, const RATE_CONTROL *rc,
 
     // We want to discount the the flash frame itself and the recovery
     // frame that follows as both will have poor scores.
-    flash_detected = detect_flash(twopass, i + offset) ||
-                     detect_flash(twopass, i + offset + 1);
+    const int flash_a = detect_flash(twopass, i + offset);
+    int flash_b;
+    if (!have_cached_flash) {
+      flash_b = detect_flash(twopass, i + offset + 1);
+      have_cached_flash = 1;
+    } else {
+      flash_b = cached_flash;
+    }
+    cached_flash = flash_a;
+    flash_detected = flash_a || flash_b;
 
     // Cumulative effect of prediction quality decay.
     if (!flash_detected) {

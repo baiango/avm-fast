@@ -312,6 +312,35 @@ static void tf_determine_block_partition(const MV block_mv, const int block_mse,
                                          MV *subblock_mvs, int *subblock_mses);
 
 /*!\endcond */
+// Prebind the size-dependent full-pixel and sub-pixel search parameters for
+// TF child blocks. Only the per-position MV limits and per-call cost list
+// pointer change between invocations.
+static void tf_init_child_ms_params(
+    AV2_COMP *cpi, MACROBLOCK *mb, BLOCK_SIZE subblock_size,
+    FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
+    SUBPEL_MOTION_SEARCH_PARAMS *ms_params, const MV *baseline_mv,
+    const search_site_config *search_site_cfg, SEARCH_METHODS search_method,
+    MV_COST_TYPE mv_cost_type, SUBPEL_SEARCH_TYPE subpel_ms_type) {
+  const int is_ibc_cost = 0;
+  const MvSubpelPrecision pb_mv_precision = MV_PRECISION_ONE_EIGHTH_PEL;
+
+  av2_make_default_fullpel_ms_params(full_ms_params, cpi, mb, subblock_size,
+                                     baseline_mv, pb_mv_precision, is_ibc_cost,
+                                     search_site_cfg,
+                                     /*fine_search_interval=*/0);
+  av2_set_mv_search_method(full_ms_params, search_site_cfg, search_method);
+  full_ms_params->run_mesh_search = 1;
+  full_ms_params->mv_cost_params.mv_cost_type = mv_cost_type;
+
+  av2_make_default_subpel_ms_params(ms_params, cpi, mb, subblock_size,
+                                    baseline_mv, pb_mv_precision, 0, NULL);
+  ms_params->forced_stop = EIGHTH_PEL;
+  ms_params->var_params.subpel_search_type = subpel_ms_type;
+  // Since we are merely refining the result from full pixel
+  // search, we don't need regularization for subpel search
+  ms_params->mv_cost_params.mv_cost_type = MV_COST_NONE;
+}
+
 /*!\brief Do motion search for 1 subblock. The block size can be 32x32 or 16x16.
  * Given a frame to be filtered and another frame as reference, this function
  * searches the reference frame to find out the most similar block as that from
@@ -349,9 +378,8 @@ static void subblock_motion_search(
     int mb_col, BLOCK_SIZE subblock_size, int idx, int subblock_ofst_i,
     int subblock_ofst_j, FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
     SUBPEL_MOTION_SEARCH_PARAMS *ms_params, const MV *ref_mv,
-    FULLPEL_MV start_mv, const search_site_config *search_site_cfg,
-    SEARCH_METHODS search_method, MV_COST_TYPE mv_cost_type, int step_param,
-    SUBPEL_SEARCH_TYPE subpel_ms_type, MV *subblock_mvs, int *subblock_mses) {
+    FULLPEL_MV start_mv, int step_param, MV *subblock_mvs,
+    int *subblock_mses) {
   MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
 
@@ -374,7 +402,6 @@ static void subblock_motion_search(
   int cost_list[5];
 
   const AV2_COMMON *cm = &cpi->common;
-  const int is_ibc_cost = 0;
   assert(cm->features.fr_mv_precision == MV_PRECISION_ONE_EIGHTH_PEL);
   const MvSubpelPrecision pb_mv_precision = MV_PRECISION_ONE_EIGHTH_PEL;
 
@@ -389,26 +416,19 @@ static void subblock_motion_search(
   const int boffset = subblock_ofst_i * y_stride + subblock_ofst_j;
   mb->plane[0].src.buf = frame_to_filter->y_buffer + y_offset + boffset;
   mbd->plane[0].pre[0].buf = ref_frame->y_buffer + y_offset + boffset;
-  av2_make_default_fullpel_ms_params(full_ms_params, cpi, mb, subblock_size,
-                                     ref_mv, pb_mv_precision, is_ibc_cost,
-
-                                     search_site_cfg,
-                                     /*fine_search_interval=*/0);
-  av2_set_mv_search_method(full_ms_params, search_site_cfg, search_method);
-  full_ms_params->run_mesh_search = 1;
-  full_ms_params->mv_cost_params.mv_cost_type = mv_cost_type;
+  // Search parameters are prebound per subblock size. Only the MV limits,
+  // which depend on the subblock position, and the cost list, which lives in
+  // this stack frame, are refreshed for each invocation.
+  full_ms_params->mv_limits = mb->mv_limits;
+  av2_set_mv_search_range(&full_ms_params->mv_limits, ref_mv, pb_mv_precision);
 
   av2_full_pixel_search(start_mv, full_ms_params, step_param,
                         cond_cost_list(cpi, cost_list), &best_mv.as_fullmv,
                         NULL);
 
-  av2_make_default_subpel_ms_params(ms_params, cpi, mb, subblock_size, ref_mv,
-                                    pb_mv_precision, 0, cost_list);
-  ms_params->forced_stop = EIGHTH_PEL;
-  ms_params->var_params.subpel_search_type = subpel_ms_type;
-  // Since we are merely refining the result from full pixel
-  // search, we don't need regularization for subpel search
-  ms_params->mv_cost_params.mv_cost_type = MV_COST_NONE;
+  av2_set_subpel_mv_search_range(&ms_params->mv_limits, &mb->mv_limits, ref_mv,
+                                 pb_mv_precision);
+  ms_params->cost_list = cond_cost_list_const(cpi, cost_list);
 
   MV subpel_start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
   error = cpi->mv_search_params.find_fractional_mv_step(
@@ -571,8 +591,19 @@ static void tf_motion_search(AV2_COMP *cpi,
       // midblock_size is 32x32, which corresponds to each 32x32 block in the
       // 64x64 block.
       const BLOCK_SIZE midblock_size = ss_size_lookup[block_size][1][1];
+      const BLOCK_SIZE subblock_size = ss_size_lookup[midblock_size][1][1];
       const int midblock_height = block_size_high[midblock_size];
       const int midblock_width = block_size_wide[midblock_size];
+      FULLPEL_MOTION_SEARCH_PARAMS full_ms_mid;
+      FULLPEL_MOTION_SEARCH_PARAMS full_ms_sub;
+      SUBPEL_MOTION_SEARCH_PARAMS ms_mid;
+      SUBPEL_MOTION_SEARCH_PARAMS ms_sub;
+      tf_init_child_ms_params(cpi, mb, midblock_size, &full_ms_mid, &ms_mid,
+                              &baseline_mv, search_site_cfg, search_method,
+                              mv_cost_type, subpel_search_type);
+      tf_init_child_ms_params(cpi, mb, subblock_size, &full_ms_sub, &ms_sub,
+                              &baseline_mv, search_site_cfg, search_method,
+                              mv_cost_type, subpel_search_type);
       int midblock_idx = 0;
       for (int i = 0; i < mb_height; i += midblock_height) {
         for (int j = 0; j < mb_width; j += midblock_width) {
@@ -581,15 +612,12 @@ static void tf_motion_search(AV2_COMP *cpi,
 
           subblock_motion_search(cpi, frame_to_filter, ref_frame, block_size,
                                  mb_row, mb_col, midblock_size, midblock_idx, i,
-                                 j, &full_ms_params, &ms_params, &baseline_mv,
-                                 start_mv, search_site_cfg, search_method,
-                                 mv_cost_type, step_param, subpel_search_type,
-                                 midblock_mvs, midblock_mses);
+                                 j, &full_ms_mid, &ms_mid, &baseline_mv,
+                                 start_mv, step_param, midblock_mvs,
+                                 midblock_mses);
 
           // On 4 sub-blocks in 1 mid-block.
           {
-            const BLOCK_SIZE subblock_size =
-                ss_size_lookup[midblock_size][1][1];
             const int subblock_height = block_size_high[subblock_size];
             const int subblock_width = block_size_wide[subblock_size];
 
@@ -601,10 +629,9 @@ static void tf_motion_search(AV2_COMP *cpi,
               for (int bj = 0; bj < midblock_width; bj += subblock_width) {
                 subblock_motion_search(
                     cpi, frame_to_filter, ref_frame, block_size, mb_row, mb_col,
-                    subblock_size, bidx, (i + bi), (j + bj), &full_ms_params,
-                    &ms_params, &baseline_mv, start_mv, search_site_cfg,
-                    search_method, mv_cost_type, step_param, subpel_search_type,
-                    subblock_mvs, subblock_mses);
+                    subblock_size, bidx, (i + bi), (j + bj), &full_ms_sub,
+                    &ms_sub, &baseline_mv, start_mv, step_param, subblock_mvs,
+                    subblock_mses);
                 ++bidx;
               }
             }

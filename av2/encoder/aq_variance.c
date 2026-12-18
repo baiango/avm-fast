@@ -418,12 +418,15 @@ double av2_log_block_wavelet_energy(MACROBLOCK *x, BLOCK_SIZE bs) {
 
 int av2_block_wavelet_energy_level(const AV2_COMP *cpi, MACROBLOCK *x,
                                    BLOCK_SIZE bs) {
-  double energy, energy_midpoint;
-  avm_clear_system_state();
   (void)cpi;
-  energy_midpoint = DEFAULT_E_MIDPOINT;
-  energy = av2_log_block_wavelet_energy(x, bs) - energy_midpoint;
-  return clamp((int)round(energy), ENERGY_MIN, ENERGY_MAX);
+  avm_clear_system_state();
+  const unsigned int haar_sad = haar_ac_energy(x, bs);
+  if (haar_sad < 665) return -4;
+  if (haar_sad < 1808) return -3;
+  if (haar_sad < 4914) return -2;
+  if (haar_sad < 13359) return -1;
+  if (haar_sad < 36315) return 0;
+  return 1;
 }
 
 typedef struct PerceptualQLadderCache {

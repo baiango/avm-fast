@@ -1955,14 +1955,30 @@ static void derive_lut_offset(CcsoCtx *ctx, int8_t *filter_offset) {
   int num_edge_offset_intervals =
       ctx->ccso_bo_only ? 1 : ctx->max_edge_interval;
 
+  int total_count = 0;
+  for (int d0 = 0; d0 < num_edge_offset_intervals; d0++) {
+    for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
+      for (int band_num = 0; band_num < (1 << ctx->max_band_log2); band_num++) {
+        total_count +=
+            chroma_count[(band_num << 4) + (d0 << 2) + d1];
+      }
+    }
+  }
+
   av2_zero_array(filter_offset, (1 << ctx->max_band_log2) * 16);
   for (int d0 = 0; d0 < num_edge_offset_intervals; d0++) {
     for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
       for (int band_num = 0; band_num < (1 << ctx->max_band_log2); band_num++) {
         const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
         if (chroma_count[lut_idx_ext]) {
-          const float temp_offset =
-              (float)ctx->chroma_error[lut_idx_ext] / chroma_count[lut_idx_ext];
+          const int count = chroma_count[lut_idx_ext];
+          const int err = ctx->chroma_error[lut_idx_ext];
+          const int abs_err = err < 0 ? -err : err;
+          // Tiny classes (under 0.4% of samples) with a weak mean residual
+          // below two signal levels have too little evidence to justify a
+          // nonzero offset; shrinking them to zero saves LUT traffic.
+          if (count * 256 < total_count && abs_err < 8 * count) continue;
+          const float temp_offset = (float)err / count;
           int offset_idx;
           if (temp_offset < offsets[0]) {
             offset_idx = 0;

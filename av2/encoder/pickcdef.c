@@ -53,6 +53,7 @@ typedef struct {
   const uint64_t *min_uv;
   uint64_t *best;
   uint64_t *suffix;
+  int *active;
   int idx0[TOTAL_STRENGTHS];
   int idx1[TOTAL_STRENGTHS];
   int pos0[TOTAL_STRENGTHS];
@@ -231,6 +232,11 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
      refinement loop after shifting the prefix) passes NULL so the selected
      set is rescanned exactly. */
   uint64_t *const best_mse = cols->best;
+  int *const active = cols->active;
+  const uint64_t *const min_y = cols->min_y;
+  const uint64_t *const min_uv = cols->min_uv;
+  int active_n = 0;
+  uint64_t fixed_sum = 0;
   for (i = 0; i < sb_count; i++) {
     uint64_t bm;
     if (best_sb != NULL) {
@@ -245,23 +251,25 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       }
     }
     best_mse[i] = bm;
-  }
-  /* Suffix lower bounds: for any remaining block the filter cannot beat the
-     zero-cost sum of independent minimum luma and chroma errors.  A candidate
-     pair whose accumulated total plus this suffix floor already reaches the
-     incumbent cannot win, including ties (the earlier pair wins). */
-  uint64_t *const suffix = cols->suffix;
-  const uint64_t *const min_y = cols->min_y;
-  const uint64_t *const min_uv = cols->min_uv;
-  suffix[sb_count] = 0;
-  uint64_t acc = 0;
-  for (i = sb_count - 1; i >= 0; i--) {
-    const uint64_t bm = best_mse[i];
     const uint64_t my = min_y[i];
     const uint64_t mu = min_uv[i];
-    uint64_t max_saving = 0;
-    if (my < bm && mu < bm - my) max_saving = bm - my - mu;
-    acc += bm - max_saving;
+    if (my < bm && mu < bm - my) {
+      active[active_n++] = i;
+    } else {
+      fixed_sum += bm;
+    }
+  }
+  /* Suffix lower bounds over active blocks: for these blocks the filter can
+     beat the selected options; fixed blocks always contribute their current
+     minimum.  A candidate pair whose accumulated total plus this suffix floor
+     already reaches the incumbent cannot win, including ties (the earlier
+     pair wins). */
+  uint64_t *const suffix = cols->suffix;
+  suffix[active_n] = 0;
+  uint64_t acc = 0;
+  for (i = active_n - 1; i >= 0; i--) {
+    const int s = active[i];
+    acc += min_y[s] + min_uv[s];
     suffix[i] = acc;
   }
   /* Seed the incumbent with the pair of independently best-summed columns so
@@ -271,17 +279,18 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
   const int seed_j = cols->seed_y;
   const int seed_k = cols->seed_uv;
   const int seed_pos = seed_j * ncols + seed_k;
-  uint64_t seed_total = 0;
+  uint64_t seed_total = fixed_sum;
   {
     const uint64_t *const sy = ycols + (size_t)seed_j * stride;
     const uint64_t *const su = uvcols + (size_t)seed_k * stride;
-    for (i = 0; i < sb_count; i++) {
-      const uint64_t bm = best_mse[i];
-      const uint64_t y = sy[i];
+    for (i = 0; i < active_n; i++) {
+      const int s = active[i];
+      const uint64_t bm = best_mse[s];
+      const uint64_t y = sy[s];
       uint64_t saving = 0;
       if (y < bm) {
         const uint64_t limit = bm - y;
-        const uint64_t uv = su[i];
+        const uint64_t uv = su[s];
         if (uv < limit) saving = limit - uv;
       }
       seed_total += bm - saving;
@@ -300,24 +309,26 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       const int pos = jp * ncols + kp;
       if (pos == seed_pos) continue;
       const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
-      uint64_t total = 0;
-      for (i = 0; i < sb_count; i++) {
-        const uint64_t bm = best_mse[i];
-        const uint64_t y = yrow[i];
+      uint64_t total = fixed_sum;
+      int ai;
+      for (ai = 0; ai < active_n; ai++) {
+        const int s = active[ai];
+        const uint64_t bm = best_mse[s];
+        const uint64_t y = yrow[s];
         uint64_t saving = 0;
         if (y < bm) {
           const uint64_t limit = bm - y;
-          const uint64_t uv = uvrow[i];
+          const uint64_t uv = uvrow[s];
           if (uv < limit) saving = limit - uv;
         }
         total += bm - saving;
-        const uint64_t lb = total + suffix[i + 1];
+        const uint64_t lb = total + suffix[ai + 1];
         if (lb > best_tot_mse ||
             (lb == best_tot_mse && (best_pos < 0 || pos > best_pos))) {
           break;
         }
       }
-      if (i == sb_count &&
+      if (ai == active_n &&
           (total < best_tot_mse ||
            (total == best_tot_mse && best_pos >= 0 && pos < best_pos))) {
         best_tot_mse = total;
@@ -1238,7 +1249,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     dual_cols.sb_count = sb_count;
     const int n0 = dual_cols.n0;
     const int n1 = dual_cols.n1;
-    dual_buf = avm_malloc(((size_t)(n0 + n1 + 4) * stride + 1) *
+    dual_buf = avm_malloc(((size_t)(n0 + n1 + 5) * stride + 1) *
                           sizeof(*dual_buf));
     uint64_t *p = dual_buf;
     dual_cols.y = p;
@@ -1252,6 +1263,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     dual_cols.best = p;
     p += stride;
     dual_cols.suffix = p;
+    p += stride;
+    dual_cols.active = (int *)p;
     uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
     uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
     for (int s = 0; s < sb_count; s++) {

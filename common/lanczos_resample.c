@@ -19,6 +19,10 @@
 
 #include "common/lanczos_resample.h"
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 /* Shift down with rounding for use when n >= 0, value >= 0 */
 #define ROUND_POWER_OF_TWO(value, n) (((value) + (((1 << (n)) >> 1))) >> (n))
 
@@ -457,6 +461,129 @@ void resample_1d(const int16_t *x, int inlen, RationalResampleFilter *rf,
   free(xext_);
 }
 
+static inline int16_t round_clip_s16(int64_t sum, int downshift,
+                                      const ClipProfile *clip) {
+  sum = ROUND_POWER_OF_TWO_SIGNED(sum, downshift);
+  if (clip) {
+    return (int16_t)(clip->issigned
+                         ? doclip((int)sum, -(1 << (clip->bits - 1)),
+                                  (1 << (clip->bits - 1)) - 1)
+                         : doclip((int)sum, 0, (1 << clip->bits) - 1));
+  } else {
+    return (int16_t)doclip((int)sum, -(1 << 15), (1 << 15) - 1);
+  }
+}
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+static inline int32x4_t round_shift_signed_s32(int32x4_t v, int n,
+                                               int32x4_t half,
+                                               int32x4_t negshift) {
+  const uint32x4_t neg = vcltzq_s32(v);
+  const int32x4_t absv = vabsq_s32(v);
+  const int32x4_t r = vshlq_s32(vaddq_s32(absv, half), negshift);
+  const int32x4_t nr = vnegq_s32(r);
+  return vbslq_s32(neg, nr, r);
+}
+#endif
+
+static int vert_repeat_params_ok(const RationalResampleFilter *rfv,
+                                 int downshiftv, const ClipProfile *clip) {
+  if (clip && clip->bits > 15) return 0;
+  if (downshiftv < 1 || downshiftv > 30) return 0;
+  int64_t max_abs_sum = 0;
+  for (int ph = 0; ph < rfv->p; ++ph) {
+    int64_t s = 0;
+    for (int k = 0; k < rfv->length; ++k) {
+      const int c = rfv->filter[ph][k];
+      s += c < 0 ? -(int64_t)c : (int64_t)c;
+    }
+    if (s > max_abs_sum) max_abs_sum = s;
+  }
+  const int64_t half_round = (int64_t)1 << (downshiftv - 1);
+  if (max_abs_sum * 32768 + half_round > INT32_MAX) return 0;
+  return 1;
+}
+
+static void resample_vert_row_repeat(const int16_t *const *rows,
+                                     const int16_t *f, int len, int outwidth,
+                                     int downshiftv, const ClipProfile *clip,
+                                     int16_t *dst) {
+  int32_t clip_lo = 0, clip_hi = 0;
+  const int use_clip = clip != NULL;
+  if (use_clip) {
+    if (clip->issigned) {
+      clip_lo = -(1 << (clip->bits - 1));
+      clip_hi = (1 << (clip->bits - 1)) - 1;
+    } else {
+      clip_lo = 0;
+      clip_hi = (1 << clip->bits) - 1;
+    }
+  }
+#if defined(__aarch64__) || defined(__ARM_NEON)
+  const int32_t half_round = (int32_t)(1 << (downshiftv - 1));
+  const int32x4_t half = vdupq_n_s32(half_round);
+  const int32x4_t negshift = vdupq_n_s32(-downshiftv);
+  const int32x4_t vlo = vdupq_n_s32(clip_lo);
+  const int32x4_t vhi = vdupq_n_s32(clip_hi);
+  int c = 0;
+  for (; c + 8 <= outwidth; c += 8) {
+    int32x4_t a0 = vdupq_n_s32(0);
+    int32x4_t a1 = vdupq_n_s32(0);
+    for (int k = 0; k < len; ++k) {
+      const int16x8_t pv = vld1q_s16(rows[k] + c);
+      const int16_t cc = f[k];
+      a0 = vmlal_n_s16(a0, vget_low_s16(pv), cc);
+      a1 = vmlal_n_s16(a1, vget_high_s16(pv), cc);
+    }
+    int32x4_t r0 = round_shift_signed_s32(a0, downshiftv, half, negshift);
+    int32x4_t r1 = round_shift_signed_s32(a1, downshiftv, half, negshift);
+    if (use_clip) {
+      r0 = vminq_s32(vmaxq_s32(r0, vlo), vhi);
+      r1 = vminq_s32(vmaxq_s32(r1, vlo), vhi);
+    }
+    const int16x8_t outv = vcombine_s16(vqmovn_s32(r0), vqmovn_s32(r1));
+    vst1q_s16(dst + c, outv);
+  }
+  for (; c < outwidth; ++c) {
+    int64_t sum = 0;
+    for (int k = 0; k < len; ++k) sum += (int)f[k] * (int)rows[k][c];
+    dst[c] = round_clip_s16(sum, downshiftv, clip);
+  }
+#else
+  (void)use_clip; (void)clip_lo; (void)clip_hi;
+  for (int c = 0; c < outwidth; ++c) {
+    int64_t sum = 0;
+    for (int k = 0; k < len; ++k) sum += (int)f[k] * (int)rows[k][c];
+    dst[c] = round_clip_s16(sum, downshiftv, clip);
+  }
+#endif
+}
+
+static int resample_vert_repeat_band(const int16_t *tmpbuf, int outwidth,
+                                     int inheight, RationalResampleFilter *rfv,
+                                     int downshiftv, ClipProfile *clip,
+                                     int16_t *y, int outheight, int outstride) {
+  if (!vert_repeat_params_ok(rfv, downshiftv, clip)) return 0;
+  const int tapsby2 = rfv->length / 2;
+  const int len = rfv->length;
+  const int16_t *rows[MAX_FILTER_LEN];
+  int pos = rfv->start;
+  int ph = 0;
+  for (int row = 0; row < outheight; ++row) {
+    for (int k = 0; k < len; ++k) {
+      int srow = pos + (k - tapsby2 + 1);
+      if (srow < 0) srow = 0;
+      else if (srow >= inheight) srow = inheight - 1;
+      rows[k] = tmpbuf + (size_t)srow * outwidth;
+    }
+    resample_vert_row_repeat(rows, rfv->filter[ph], len, outwidth, downshiftv,
+                             clip, y + (size_t)row * outstride);
+    pos += rfv->steps[ph];
+    if (++ph == rfv->p) ph = 0;
+  }
+  return 1;
+}
+
 void av2_resample_2d(const int16_t *x, int inwidth, int inheight, int instride,
                      RationalResampleFilter *rfh, RationalResampleFilter *rfv,
                      int int_extra_bits, ClipProfile *clip, int16_t *y,
@@ -488,6 +615,14 @@ void av2_resample_2d(const int16_t *x, int inwidth, int inheight, int instride,
   for (int i = 0; i < inheight; ++i) {
     resample_1d_xc(x + instride * i, inwidth, rfh, downshifth, NULL,
                    tmpbuf + i * tmpstride, outwidth, tmparrh);
+  }
+  if (rfv->ext_type == EXT_REPEAT) {
+    if (resample_vert_repeat_band(tmpbuf, outwidth, inheight, rfv, downshiftv,
+                                  clip, y, outheight, outstride)) {
+      free(tmpbuf);
+      free(tmparr_);
+      return;
+    }
   }
   for (int i = 0; i < outwidth; ++i) {
     fill_col_to_arr(tmpbuf + i, outwidth, inheight, tmparrv);

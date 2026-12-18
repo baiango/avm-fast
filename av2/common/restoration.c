@@ -743,35 +743,54 @@ static void rotate_feature_line_buffers(int feature_len,
   }
 }
 
+static size_t pcwiener_align_size(size_t size, size_t align) {
+  return (size + align - 1) & ~(align - 1);
+}
+
 static void allocate_pcwiener_line_buffers(int procunit_width,
                                            PcwienerBuffers *buffers) {
   buffers->buffer_width = procunit_width + MAX_FEATURE_LENGTH - 1;
+  const size_t align = 32;
+  const size_t line_row_size = pcwiener_align_size(
+      (size_t)buffers->buffer_width * sizeof(int16_t), align);
+  const size_t sum_row_size = pcwiener_align_size(
+      (size_t)buffers->buffer_width * sizeof(int), align);
+  const size_t tskip_size = pcwiener_align_size(
+      (size_t)buffers->buffer_width * sizeof(int8_t), align);
+  const size_t line_total_size =
+      (size_t)NUM_FEATURE_LINE_BUFFERS * line_row_size;
+  const size_t sum_total_size =
+      (size_t)NUM_PC_WIENER_FEATURES * sum_row_size;
+  uint8_t *base = (uint8_t *)avm_memalign(
+      align, line_total_size + sum_total_size + tskip_size);
+  if (base == NULL) return;
   for (int j = 0; j < NUM_FEATURE_LINE_BUFFERS; ++j) {
-    // This should be done only once.
-    buffers->feature_line_buffers[j] = (int16_t *)(avm_malloc(
-        buffers->buffer_width * sizeof(*buffers->feature_line_buffers[j])));
+    buffers->feature_line_buffers[j] =
+        (int16_t *)(base + (size_t)j * line_row_size);
   }
+  uint8_t *sum_base = base + line_total_size;
   for (int j = 0; j < NUM_PC_WIENER_FEATURES; ++j) {
-    // This should be done only once.
-    buffers->feature_sum_buffers[j] = (int *)(avm_malloc(
-        buffers->buffer_width * sizeof(*buffers->feature_sum_buffers[j])));
+    buffers->feature_sum_buffers[j] =
+        (int *)(sum_base + (size_t)j * sum_row_size);
   }
-  buffers->tskip_sum_buffer = (int8_t *)(avm_malloc(
-      buffers->buffer_width * sizeof(*buffers->tskip_sum_buffer)));
+  buffers->tskip_sum_buffer = (int8_t *)(sum_base + sum_total_size);
 }
 
 static void free_pcwiener_line_buffers(PcwienerBuffers *buffers) {
+  // Row pointers are rotated within each feature group during filtering, so
+  // recover the start of the single allocation as the lowest row pointer.
+  int16_t *base = NULL;
   for (int j = 0; j < NUM_FEATURE_LINE_BUFFERS; ++j) {
-    avm_free(buffers->feature_line_buffers[j]);
+    int16_t *row = buffers->feature_line_buffers[j];
+    if (row != NULL && (base == NULL || row < base)) base = row;
     buffers->feature_line_buffers[j] = NULL;
   }
   for (int j = 0; j < NUM_PC_WIENER_FEATURES; ++j) {
-    avm_free(buffers->feature_sum_buffers[j]);
     buffers->feature_sum_buffers[j] = NULL;
   }
-  avm_free(buffers->tskip_sum_buffer);
   buffers->tskip_sum_buffer = NULL;
   buffers->buffer_width = 0;
+  avm_free(base);
 }
 
 static void clear_line_buffers(PcwienerBuffers *buffers) {

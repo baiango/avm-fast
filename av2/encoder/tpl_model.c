@@ -469,6 +469,26 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   best_mv.as_int = INVALID_MV;
 
+  const int up_available = xd->up_available;
+  const int left_available = xd->left_available;
+  const int up_right_available =
+      up_available && mi_col + mi_width < xd->tile.mi_col_end;
+  const TplDepStats *const up_tpl_stats =
+      up_available ? &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
+                         mi_row - mi_height, mi_col, tpl_frame->stride,
+                         block_mis_log2)]
+                   : NULL;
+  const TplDepStats *const left_tpl_stats =
+      left_available ? &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
+                           mi_row, mi_col - mi_width, tpl_frame->stride,
+                           block_mis_log2)]
+                     : NULL;
+  const TplDepStats *const up_right_tpl_stats =
+      up_right_available ? &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
+                               mi_row - mi_height, mi_col + mi_width,
+                               tpl_frame->stride, block_mis_log2)]
+                         : NULL;
+
   for (rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
     if (tpl_data->ref_frame[rf_idx] == NULL ||
         tpl_data->src_ref_frame[rf_idx] == NULL) {
@@ -493,33 +513,27 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     int idx;
     int keep_zero_center = 0;
 
-    if (xd->up_available) {
-      TplDepStats *ref_tpl_stats = &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
-          mi_row - mi_height, mi_col, tpl_frame->stride, block_mis_log2)];
-      if (!is_alike_mv(ref_tpl_stats->mv[rf_idx], center_mvs, refmv_count,
+    if (up_tpl_stats != NULL) {
+      if (!is_alike_mv(up_tpl_stats->mv[rf_idx], center_mvs, refmv_count,
                        cpi->sf.tpl_sf.skip_alike_starting_mv)) {
-        center_mvs[refmv_count].mv.as_int = ref_tpl_stats->mv[rf_idx].as_int;
+        center_mvs[refmv_count].mv.as_int = up_tpl_stats->mv[rf_idx].as_int;
         ++refmv_count;
       }
     }
 
-    if (xd->left_available) {
-      TplDepStats *ref_tpl_stats = &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
-          mi_row, mi_col - mi_width, tpl_frame->stride, block_mis_log2)];
-      if (!is_alike_mv(ref_tpl_stats->mv[rf_idx], center_mvs, refmv_count,
+    if (left_tpl_stats != NULL) {
+      if (!is_alike_mv(left_tpl_stats->mv[rf_idx], center_mvs, refmv_count,
                        cpi->sf.tpl_sf.skip_alike_starting_mv)) {
-        center_mvs[refmv_count].mv.as_int = ref_tpl_stats->mv[rf_idx].as_int;
+        center_mvs[refmv_count].mv.as_int = left_tpl_stats->mv[rf_idx].as_int;
         ++refmv_count;
       }
     }
 
-    if (xd->up_available && mi_col + mi_width < xd->tile.mi_col_end) {
-      TplDepStats *ref_tpl_stats = &tpl_frame->tpl_stats_ptr[av2_tpl_ptr_pos(
-          mi_row - mi_height, mi_col + mi_width, tpl_frame->stride,
-          block_mis_log2)];
-      if (!is_alike_mv(ref_tpl_stats->mv[rf_idx], center_mvs, refmv_count,
+    if (up_right_tpl_stats != NULL) {
+      if (!is_alike_mv(up_right_tpl_stats->mv[rf_idx], center_mvs, refmv_count,
                        cpi->sf.tpl_sf.skip_alike_starting_mv)) {
-        center_mvs[refmv_count].mv.as_int = ref_tpl_stats->mv[rf_idx].as_int;
+        center_mvs[refmv_count].mv.as_int =
+            up_right_tpl_stats->mv[rf_idx].as_int;
         ++refmv_count;
       }
     }

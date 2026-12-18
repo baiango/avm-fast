@@ -304,6 +304,31 @@ static int compare_sad(const void *a, const void *b) {
   return 0;
 }
 
+static AVM_INLINE void sort_center_mvs(center_mv_t *center_mvs, int count) {
+  int has_tie = 0;
+  for (int i = 0; i < count && !has_tie; ++i) {
+    for (int j = i + 1; j < count; ++j) {
+      if (center_mvs[i].sad == center_mvs[j].sad) {
+        has_tie = 1;
+        break;
+      }
+    }
+  }
+  if (has_tie) {
+    qsort(center_mvs, count, sizeof(center_mvs[0]), compare_sad);
+    return;
+  }
+  for (int i = 1; i < count; ++i) {
+    const center_mv_t key = center_mvs[i];
+    int j = i - 1;
+    while (j >= 0 && center_mvs[j].sad > key.sad) {
+      center_mvs[j + 1] = center_mvs[j];
+      --j;
+    }
+    center_mvs[j + 1] = key;
+  }
+}
+
 static int is_alike_mv(int_mv candidate_mv, center_mv_t *center_mvs,
                        int center_mvs_count, int skip_alike_starting_mv) {
   // MV difference threshold is in 1/8 precision.
@@ -519,7 +544,7 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
       }
       // Rank center_mv using sad.
       if (refmv_count > 1) {
-        qsort(center_mvs, refmv_count, sizeof(center_mvs[0]), compare_sad);
+        sort_center_mvs(center_mvs, refmv_count);
       }
       refmv_count = AVMMIN(4 - cpi->sf.tpl_sf.prune_starting_mv, refmv_count);
       // Further reduce number of refmv based on sad difference.

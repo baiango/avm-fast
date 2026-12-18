@@ -1540,6 +1540,23 @@ static INLINE uint16x4_t highbd_convolve_y_4wide_6tap_sym(
   return vreinterpret_u16_s16(res);
 }
 
+static INLINE uint16x8_t highbd_convolve_y_8wide_2tap_dyadic(
+    const int16x8_t s0, const int16x8_t s1, const int16x8_t zero,
+    const int16x8_t max_val) {
+  int16x8_t res = vrshrq_n_s16(vaddq_s16(s0, s1), 1);
+  res = vmaxq_s16(res, zero);
+  res = vminq_s16(res, max_val);
+  return vreinterpretq_u16_s16(res);
+}
+
+static INLINE uint16x4_t highbd_convolve_y_4wide_2tap_dyadic(
+    const int16x4_t s0, const int16x4_t s1, const int16x4_t max_val) {
+  int16x4_t res = vrshr_n_s16(vadd_s16(s0, s1), 1);
+  res = vmax_s16(res, vdup_n_s16(0));
+  res = vmin_s16(res, max_val);
+  return vreinterpret_u16_s16(res);
+}
+
 void av2_highbd_convolve_y_sr_neon(const uint16_t *src, int src_stride,
                                    uint16_t *dst, int dst_stride, int w, int h,
                                    const InterpFilterParams *filter_params_y,
@@ -1591,7 +1608,71 @@ void av2_highbd_convolve_y_sr_neon(const uint16_t *src, int src_stride,
       (const int16_t *)src + (first_row - fo_vert) * src_stride;
   int col = 0;
 
-  if (tap_class == 4) {
+  // A short filter with two nonzero power-of-two taps that sum to the
+  // normalization (64/64 here) reduces to an exact rounding average.
+  const bool y_dyadic_2tap =
+      tap_class == 4 && y_filter_ptr[2] == 0 && y_filter_ptr[5] == 0 &&
+      y_filter_ptr[3] == 64 && y_filter_ptr[4] == 64;
+  if (y_dyadic_2tap) {
+    for (; col + 8 <= w; col += 8) {
+      const int16_t *s = src_col + col + src_stride;
+      uint16_t *d = dst + col;
+      int16x8_t s0 = vld1q_s16(s);
+      s += src_stride;
+      int height = h;
+      do {
+        int16x8_t s1 = vld1q_s16(s);
+        s += src_stride;
+        int16x8_t s2 = vld1q_s16(s);
+        s += src_stride;
+        int16x8_t s3 = vld1q_s16(s);
+        s += src_stride;
+        int16x8_t s4 = vld1q_s16(s);
+        s += src_stride;
+        vst1q_u16(d, highbd_convolve_y_8wide_2tap_dyadic(s0, s1, zero_q,
+                                                         max_val_q));
+        d += dst_stride;
+        vst1q_u16(d, highbd_convolve_y_8wide_2tap_dyadic(s1, s2, zero_q,
+                                                         max_val_q));
+        d += dst_stride;
+        vst1q_u16(d, highbd_convolve_y_8wide_2tap_dyadic(s2, s3, zero_q,
+                                                         max_val_q));
+        d += dst_stride;
+        vst1q_u16(d, highbd_convolve_y_8wide_2tap_dyadic(s3, s4, zero_q,
+                                                         max_val_q));
+        d += dst_stride;
+        s0 = s4;
+        height -= 4;
+      } while (height > 0);
+    }
+    for (; col + 4 <= w; col += 4) {
+      const int16_t *s = src_col + col + src_stride;
+      uint16_t *d = dst + col;
+      int16x4_t s0 = vld1_s16(s);
+      s += src_stride;
+      int height = h;
+      do {
+        int16x4_t s1 = vld1_s16(s);
+        s += src_stride;
+        int16x4_t s2 = vld1_s16(s);
+        s += src_stride;
+        int16x4_t s3 = vld1_s16(s);
+        s += src_stride;
+        int16x4_t s4 = vld1_s16(s);
+        s += src_stride;
+        vst1_u16(d, highbd_convolve_y_4wide_2tap_dyadic(s0, s1, max_val_d));
+        d += dst_stride;
+        vst1_u16(d, highbd_convolve_y_4wide_2tap_dyadic(s1, s2, max_val_d));
+        d += dst_stride;
+        vst1_u16(d, highbd_convolve_y_4wide_2tap_dyadic(s2, s3, max_val_d));
+        d += dst_stride;
+        vst1_u16(d, highbd_convolve_y_4wide_2tap_dyadic(s3, s4, max_val_d));
+        d += dst_stride;
+        s0 = s4;
+        height -= 4;
+      } while (height > 0);
+    }
+  } else if (tap_class == 4) {
     if (y_filter_ptr[2] == y_filter_ptr[5] &&
         y_filter_ptr[3] == y_filter_ptr[4]) {
       for (; col + 8 <= w; col += 8) {

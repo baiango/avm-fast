@@ -28,6 +28,10 @@
 
 #include <errno.h>
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
 #if defined(__APPLE__) && defined(__has_include)
 #if __has_include(<os/os_sync_wait_on_address.h>)
 #include <os/os_sync_wait_on_address.h>
@@ -117,6 +121,68 @@ static AVM_INLINE int *row_mt_sync_wait_threshold(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
   return row_mt_sync_finished_cols(row_mt_sync, row) + 2;
 }
+
+#if defined(__APPLE__)
+typedef struct RowMtQosState {
+  int active;
+  int promoted;
+  qos_class_t saved_class;
+  int saved_relqos;
+} RowMtQosState;
+
+static _Thread_local RowMtQosState row_mt_qos;
+
+static AVM_INLINE void row_mt_qos_begin_row(void) {
+  row_mt_qos.active = 1;
+  row_mt_qos.promoted = 0;
+}
+
+static AVM_INLINE void row_mt_qos_finish_row(void) {
+  if (row_mt_qos.promoted) {
+    (void)pthread_set_qos_class_self_np(row_mt_qos.saved_class,
+                                        row_mt_qos.saved_relqos);
+    row_mt_qos.promoted = 0;
+  }
+  row_mt_qos.active = 0;
+}
+
+// When row r is still behind the threshold registered by row r+1 and at least
+// one further successor row is queued behind it, temporarily promote the
+// producer thread off an efficiency core. The previous class is restored when
+// the row exits or aborts.
+static AVM_INLINE void row_mt_qos_promote_if_blocked(
+    AV2EncRowMultiThreadSync *row_mt_sync, int r) {
+  if (!row_mt_qos.active || row_mt_qos.promoted) return;
+  const int rows = row_mt_sync->rows;
+  int blocked_successors = 0;
+  for (int row = r; row < rows; ++row) {
+    const int threshold = __atomic_load_n(
+        row_mt_sync_wait_threshold(row_mt_sync, row), __ATOMIC_ACQUIRE);
+    if (threshold == 0) break;
+    const int finished = __atomic_load_n(
+        row_mt_sync_finished_cols(row_mt_sync, row), __ATOMIC_RELAXED);
+    if (finished >= threshold) break;
+    if (++blocked_successors >= 2) break;
+  }
+  if (blocked_successors < 2) return;
+  qos_class_t saved_class;
+  int saved_relqos;
+  if (pthread_get_qos_class_np(pthread_self(), &saved_class, &saved_relqos) !=
+      0)
+    return;
+  if (saved_class == QOS_CLASS_UNSPECIFIED ||
+      (unsigned)saved_class >= (unsigned)QOS_CLASS_USER_INTERACTIVE)
+    return;
+  if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0) {
+    row_mt_qos.saved_class = saved_class;
+    row_mt_qos.saved_relqos = saved_relqos;
+    row_mt_qos.promoted = 1;
+  }
+}
+#else
+static AVM_INLINE void row_mt_qos_begin_row(void) {}
+static AVM_INLINE void row_mt_qos_finish_row(void) {}
+#endif
 
 void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #if CONFIG_MULTITHREAD
@@ -219,6 +285,11 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
     const int threshold =
         __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
+#if defined(__APPLE__)
+    if (threshold != 0 && cur < threshold) {
+      row_mt_qos_promote_if_blocked(row_mt_sync, r);
+    }
+#endif
     if (threshold != 0 && cur >= threshold) {
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
       if (__builtin_available(macOS 14.4, *)) {
@@ -571,6 +642,7 @@ static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
 
   assert(current_mi_row != -1 && current_mi_row <= tile_info->mi_row_end);
 
+  row_mt_qos_begin_row();
   td->mb.e_mbd.tile_ctx = td->tctx;
 
   if (this_tile->allow_update_cdf) {
@@ -589,6 +661,7 @@ static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
                      &td->mb.e_mbd.warp_param_bank);
 
   av2_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);
+  row_mt_qos_finish_row();
 }
 
 // Encode a single tile on a single coding worker without the job mutex,
@@ -607,6 +680,7 @@ static int enc_row_mt_single_tile_worker(AV2_COMP *cpi,
   // before it returns.
   if (setjmp(error_info->jmp)) {
     error_info->setjmp = 0;
+    row_mt_qos_finish_row();
 #if CONFIG_MULTITHREAD
     __atomic_store_n(&enc_row_mt->row_mt_exit, true, __ATOMIC_RELEASE);
 #endif
@@ -661,6 +735,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   // before it returns.
   if (setjmp(error_info->jmp)) {
     error_info->setjmp = 0;
+    row_mt_qos_finish_row();
 #if CONFIG_MULTITHREAD
     __atomic_store_n(&enc_row_mt->row_mt_exit, true, __ATOMIC_RELEASE);
 #endif

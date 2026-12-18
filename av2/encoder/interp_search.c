@@ -439,25 +439,16 @@ static INLINE void find_best_non_dual_interp_filter(
       cpi->interp_search_flags.default_interp_skip_flags;
   const InterpFilter def_filter = mbmi->interp_fltr;
   const RD_STATS def_rd_stats_luma = *rd_stats_y;
-  const int default_rs = *switchable_rate;
-  const int64_t default_residual =
-      RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
-  const int high_qp = cm->quant_params.base_qindex >= 180;
   int default_slot = 1;
   for (int i = EIGHTTAP_REGULAR + 1; i < SWITCHABLE_FILTERS; ++i) {
     if (skip_filter_mask & (1 << i)) continue;
-    const int tmp_rs =
-        zero_switchable_rate
-            ? 0
-            : get_switchable_rate(x, (InterpFilter)i, switchable_ctx);
-    if (high_qp) {
-      const int64_t added =
-          RDCOST(x->rdmult, tmp_rs, 0) - RDCOST(x->rdmult, default_rs, 0);
-      if (added * 4 > default_residual * 3) continue;
-    }
     if (skip_pred == INTERP_EVAL_LUMA_SKIP_CHROMA &&
         interp_filter_maps_equal(cm, xd, mbmi, def_filter, (InterpFilter)i,
                                  !cpi->sf.interp_sf.skip_model_rd_uv)) {
+      const int tmp_rs =
+          zero_switchable_rate
+              ? 0
+              : get_switchable_rate(x, (InterpFilter)i, switchable_ctx);
       const int64_t min_rd = RDCOST(x->rdmult, tmp_rs, 0);
       if (min_rd > *rd) continue;
       const int64_t tmp_rd = RDCOST(x->rdmult,

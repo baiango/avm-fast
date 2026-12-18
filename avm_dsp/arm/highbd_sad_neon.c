@@ -46,54 +46,122 @@ static INLINE uint32_t highbd_sad_neon(const uint16_t *src, int src_stride,
   uint32x4_t t0 = s0, t1 = s0, t2 = s0, t3 = s0;
   int y = 0;
 
-  for (; y + 4 <= height; y += 4) {
-    const uint16_t *r0 = src;
-    const uint16_t *r1 = src + src_stride;
-    const uint16_t *r2 = src + 2 * src_stride;
-    const uint16_t *r3 = src + 3 * src_stride;
-    const uint16_t *q0 = ref;
-    const uint16_t *q1 = ref + ref_stride;
-    const uint16_t *q2 = ref + 2 * ref_stride;
-    const uint16_t *q3 = ref + 3 * ref_stride;
-    int x = 0;
-    for (; x + 16 <= width; x += 16) {
-      s0 = vpadalq_u16(s0, vabdq_u16(vld1q_u16(r0 + x), vld1q_u16(q0 + x)));
-      s1 = vpadalq_u16(s1, vabdq_u16(vld1q_u16(r1 + x), vld1q_u16(q1 + x)));
-      s2 = vpadalq_u16(s2, vabdq_u16(vld1q_u16(r2 + x), vld1q_u16(q2 + x)));
-      s3 = vpadalq_u16(s3, vabdq_u16(vld1q_u16(r3 + x), vld1q_u16(q3 + x)));
-      t0 = vpadalq_u16(t0,
-                       vabdq_u16(vld1q_u16(r0 + x + 8), vld1q_u16(q0 + x + 8)));
-      t1 = vpadalq_u16(t1,
-                       vabdq_u16(vld1q_u16(r1 + x + 8), vld1q_u16(q1 + x + 8)));
-      t2 = vpadalq_u16(t2,
-                       vabdq_u16(vld1q_u16(r2 + x + 8), vld1q_u16(q2 + x + 8)));
-      t3 = vpadalq_u16(t3,
-                       vabdq_u16(vld1q_u16(r3 + x + 8), vld1q_u16(q3 + x + 8)));
+  const int full_x = width & ~15;
+  const int rem = width - full_x;
+  const int has8 = rem >= 8;
+  const int tail4 = rem > 8 || rem == 4;
+  const int tail_x = full_x + (has8 ? 8 : 0);
+  const int wide = width >> 4;
+  const int low_c = wide + (has8 ? 1 : 0);
+  const int maxc = wide > low_c ? wide : low_c;
+  if (maxc == 0) {
+    /* width < 8: only the four-pixel tail is present. */
+    for (; y + 4 <= height; y += 4) {
+      const uint16_t *r0 = src;
+      const uint16_t *r1 = src + src_stride;
+      const uint16_t *r2 = src + 2 * src_stride;
+      const uint16_t *r3 = src + 3 * src_stride;
+      const uint16_t *q0 = ref;
+      const uint16_t *q1 = ref + ref_stride;
+      const uint16_t *q2 = ref + 2 * ref_stride;
+      const uint16_t *q3 = ref + 3 * ref_stride;
+      s0 = vaddw_u16(s0, vabd_u16(vld1_u16(r0), vld1_u16(q0)));
+      s1 = vaddw_u16(s1, vabd_u16(vld1_u16(r1), vld1_u16(q1)));
+      s2 = vaddw_u16(s2, vabd_u16(vld1_u16(r2), vld1_u16(q2)));
+      s3 = vaddw_u16(s3, vabd_u16(vld1_u16(r3), vld1_u16(q3)));
+      src += 4 * src_stride;
+      ref += 4 * ref_stride;
     }
-    for (; x + 8 <= width; x += 8) {
-      s0 = vpadalq_u16(s0, vabdq_u16(vld1q_u16(r0 + x), vld1q_u16(q0 + x)));
-      s1 = vpadalq_u16(s1, vabdq_u16(vld1q_u16(r1 + x), vld1q_u16(q1 + x)));
-      s2 = vpadalq_u16(s2, vabdq_u16(vld1q_u16(r2 + x), vld1q_u16(q2 + x)));
-      s3 = vpadalq_u16(s3, vabdq_u16(vld1q_u16(r3 + x), vld1q_u16(q3 + x)));
+  } else {
+    const int slabs_per_epoch = 16 / maxc;
+    while (y + 4 <= height) {
+      int slabs = (height - y) / 4;
+      if (slabs > slabs_per_epoch) slabs = slabs_per_epoch;
+      /* Up to 16 contributions of at most 4095 fit in an unsigned 16-bit
+       * lane before widening. */
+      uint16x8_t u0l = vdupq_n_u16(0), u0h = u0l;
+      uint16x8_t u1l = u0l, u1h = u0l, u2l = u0l, u2h = u0l;
+      uint16x8_t u3l = u0l, u3h = u0l;
+      for (int sl = 0; sl < slabs; ++sl) {
+        const uint16_t *r0 = src;
+        const uint16_t *r1 = src + src_stride;
+        const uint16_t *r2 = src + 2 * src_stride;
+        const uint16_t *r3 = src + 3 * src_stride;
+        const uint16_t *q0 = ref;
+        const uint16_t *q1 = ref + ref_stride;
+        const uint16_t *q2 = ref + 2 * ref_stride;
+        const uint16_t *q3 = ref + 3 * ref_stride;
+        for (int x = 0; x < full_x; x += 16) {
+          u0l = vabaq_u16(u0l, vld1q_u16(r0 + x), vld1q_u16(q0 + x));
+          u0h =
+              vabaq_u16(u0h, vld1q_u16(r0 + x + 8), vld1q_u16(q0 + x + 8));
+          u1l = vabaq_u16(u1l, vld1q_u16(r1 + x), vld1q_u16(q1 + x));
+          u1h =
+              vabaq_u16(u1h, vld1q_u16(r1 + x + 8), vld1q_u16(q1 + x + 8));
+          u2l = vabaq_u16(u2l, vld1q_u16(r2 + x), vld1q_u16(q2 + x));
+          u2h =
+              vabaq_u16(u2h, vld1q_u16(r2 + x + 8), vld1q_u16(q2 + x + 8));
+          u3l = vabaq_u16(u3l, vld1q_u16(r3 + x), vld1q_u16(q3 + x));
+          u3h =
+              vabaq_u16(u3h, vld1q_u16(r3 + x + 8), vld1q_u16(q3 + x + 8));
+        }
+        if (has8) {
+          u0l = vabaq_u16(u0l, vld1q_u16(r0 + full_x),
+                          vld1q_u16(q0 + full_x));
+          u1l = vabaq_u16(u1l, vld1q_u16(r1 + full_x),
+                          vld1q_u16(q1 + full_x));
+          u2l = vabaq_u16(u2l, vld1q_u16(r2 + full_x),
+                          vld1q_u16(q2 + full_x));
+          u3l = vabaq_u16(u3l, vld1q_u16(r3 + full_x),
+                          vld1q_u16(q3 + full_x));
+        }
+        if (tail4) {
+          s0 = vaddw_u16(s0, vabd_u16(vld1_u16(r0 + tail_x),
+                                      vld1_u16(q0 + tail_x)));
+          s1 = vaddw_u16(s1, vabd_u16(vld1_u16(r1 + tail_x),
+                                      vld1_u16(q1 + tail_x)));
+          s2 = vaddw_u16(s2, vabd_u16(vld1_u16(r2 + tail_x),
+                                      vld1_u16(q2 + tail_x)));
+          s3 = vaddw_u16(s3, vabd_u16(vld1_u16(r3 + tail_x),
+                                      vld1_u16(q3 + tail_x)));
+        }
+        src += 4 * src_stride;
+        ref += 4 * ref_stride;
+      }
+      s0 = vpadalq_u16(s0, u0l);
+      s1 = vpadalq_u16(s1, u1l);
+      s2 = vpadalq_u16(s2, u2l);
+      s3 = vpadalq_u16(s3, u3l);
+      if (wide > 0) {
+        t0 = vpadalq_u16(t0, u0h);
+        t1 = vpadalq_u16(t1, u1h);
+        t2 = vpadalq_u16(t2, u2h);
+        t3 = vpadalq_u16(t3, u3h);
+      }
+      y += slabs * 4;
     }
-    if (x < width) { /* width % 8 == 4 */
-      s0 = vaddw_u16(s0, vabd_u16(vld1_u16(r0 + x), vld1_u16(q0 + x)));
-      s1 = vaddw_u16(s1, vabd_u16(vld1_u16(r1 + x), vld1_u16(q1 + x)));
-      s2 = vaddw_u16(s2, vabd_u16(vld1_u16(r2 + x), vld1_u16(q2 + x)));
-      s3 = vaddw_u16(s3, vabd_u16(vld1_u16(r3 + x), vld1_u16(q3 + x)));
-    }
-    src += 4 * src_stride;
-    ref += 4 * ref_stride;
   }
   for (; y < height; ++y) {
     int x = 0;
-    for (; x + 16 <= width; x += 16) {
-      s0 = vpadalq_u16(s0, vabdq_u16(vld1q_u16(src + x), vld1q_u16(ref + x)));
-      t0 = vpadalq_u16(t0, vabdq_u16(vld1q_u16(src + x + 8),
-                                     vld1q_u16(ref + x + 8)));
+    while (x + 16 <= width) {
+      int steps = (width - x) >> 4;
+      if (steps > 16) steps = 16;
+      uint16x8_t ul = vdupq_n_u16(0), uh = ul;
+      for (int i = 0; i < steps; ++i) {
+        const int xx = x + (i << 4);
+        ul = vabaq_u16(ul, vld1q_u16(src + xx), vld1q_u16(ref + xx));
+        uh = vabaq_u16(uh, vld1q_u16(src + xx + 8), vld1q_u16(ref + xx + 8));
+      }
+      s0 = vpadalq_u16(s0, ul);
+      t0 = vpadalq_u16(t0, uh);
+      x += steps << 4;
     }
-    for (; x + 8 <= width; x += 8)
-      s0 = vpadalq_u16(s0, vabdq_u16(vld1q_u16(src + x), vld1q_u16(ref + x)));
+    if (x + 8 <= width) {
+      const uint16x8_t u =
+          vabaq_u16(vdupq_n_u16(0), vld1q_u16(src + x), vld1q_u16(ref + x));
+      s0 = vpadalq_u16(s0, u);
+      x += 8;
+    }
     if (x < width)
       s0 = vaddw_u16(s0, vabd_u16(vld1_u16(src + x), vld1_u16(ref + x)));
     src += src_stride;

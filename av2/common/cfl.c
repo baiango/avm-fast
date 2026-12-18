@@ -927,12 +927,143 @@ void av2_cfl_store_block(MACROBLOCKD *const xd, BLOCK_SIZE bsize,
 }
 
 #define NON_LINEAR(V, M, BD) ((V * V + M) >> BD)
+// Baseline 12-bit fit path, left bit-identical (including its wrapped int32
+// accumulation) to the unmodified implementation.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void mhccp_derive_legacy(MACROBLOCKD *const xd, int plane,
+                                       int above_lines, int left_lines,
+                                       int ref_width, int ref_height, int dir,
+                                       int is_top_sb_boundary) {
+  CFL_CTX *const cfl = &xd->cfl;
+  MB_MODE_INFO *mbmi = xd->mi[0];
+
+  int count = 0;
+
+  // Collect reference data to input matrix A and target vector Y
+  int16_t A[MHCCP_NUM_PARAMS][MHCCP_MAX_REF_SAMPLES];
+  uint16_t YCb[MHCCP_MAX_REF_SAMPLES];
+  const int16_t mid = (1 << (xd->bd - 1));
+
+  if (above_lines || left_lines) {
+    uint16_t *l = cfl->mhccp_ref_buf_q3[0];
+    uint16_t *c = cfl->mhccp_ref_buf_q3[plane];
+
+    int ref_stride = CFL_BUF_LINE * 2;
+    assert(dir >= 0 && dir <= 2);
+    // Visit the L-shaped training area directly: full-width rows above the
+    // block, then only the left-band columns for the remaining rows.  This is
+    // the same sample order as skipping the interior in the nested loop, but
+    // avoids every skipped interior iteration and computes the top-SB row
+    // replication offset once per row.
+    for (int j = 1; j < ref_height - 1; ++j) {
+      const int i_end =
+          j < above_lines ? ref_width - 1 : AVMMIN(ref_width - 1, left_lines);
+      if (i_end <= 1) continue;
+      int ref_h_offset = 0;
+      if (is_top_sb_boundary && above_lines == (LINE_NUM + 1) &&
+          j < above_lines) {
+        ref_h_offset = above_lines - 1 - j;
+      }
+      for (int i = 1; i < i_end; ++i) {
+        // 3-tap cross
+        if (dir == 0) {
+          A[0][count] = (l[i + (j + ref_h_offset) * ref_stride] >> 3);  // C
+          A[1][count] = NON_LINEAR(
+              (l[i + (j + ref_h_offset) * ref_stride] >> 3), mid, xd->bd);
+
+        } else if (dir == 1) {
+          A[0][count] =
+              (l[i + (j + ref_h_offset - 1) * ref_stride] >> 3);  // T
+          A[1][count] = NON_LINEAR(
+              (l[i + (j + ref_h_offset) * ref_stride] >> 3), mid, xd->bd);
+        } else if (dir == 2) {
+          A[0][count] =
+              (l[(i - 1) + (j + ref_h_offset) * ref_stride] >> 3);  // L
+          A[1][count] = NON_LINEAR(
+              (l[i + (j + ref_h_offset) * ref_stride] >> 3), mid, xd->bd);
+        }
+        A[2][count] = mid;
+        YCb[count] = c[i + (j + ref_h_offset) * ref_stride];
+        ++count;
+      }
+    }
+  }
+
+  if (count > 0) {
+    int32_t ATA[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS];
+    // One more column is added to store the derived parameters
+    int32_t C[MHCCP_NUM_PARAMS][MHCCP_NUM_PARAMS + 1];
+    int32_t Ty[MHCCP_NUM_PARAMS];
+    memset(ATA, 0x00,
+           sizeof(int32_t) * (MHCCP_NUM_PARAMS) * (MHCCP_NUM_PARAMS));
+    memset(Ty, 0x00, sizeof(int32_t) * (MHCCP_NUM_PARAMS));
+    memset(C, 0x00, sizeof(C));
+    for (int coli0 = 0; coli0 < (MHCCP_NUM_PARAMS); ++coli0) {
+      for (int coli1 = coli0; coli1 < (MHCCP_NUM_PARAMS); ++coli1) {
+        int16_t *col0 = A[coli0];
+        int16_t *col1 = A[coli1];
+
+        for (int rowi = 0; rowi < count; ++rowi) {
+          ATA[coli0][coli1] += col0[rowi] * col1[rowi];
+        }
+      }
+    }
+
+    for (int coli = 0; coli < (MHCCP_NUM_PARAMS); ++coli) {
+      int16_t *col = A[coli];
+
+      for (int rowi = 0; rowi < count; ++rowi) {
+        Ty[coli] += col[rowi] * YCb[rowi];
+      }
+    }
+
+    // Scale the matrix and vector to selected dynamic range
+    int matrixShift =
+        (MHCCP_DECIM_BITS + 6) - 2 * xd->bd - avm_ceil_log2(count);
+
+    if (matrixShift > 0) {
+      for (int coli0 = 0; coli0 < MHCCP_NUM_PARAMS; coli0++)
+        for (int coli1 = coli0; coli1 < MHCCP_NUM_PARAMS; coli1++)
+          ATA[coli0][coli1] <<= matrixShift;
+
+      for (int coli = 0; coli < MHCCP_NUM_PARAMS; coli++)
+        Ty[coli] <<= matrixShift;
+    } else if (matrixShift < 0) {
+      matrixShift = -matrixShift;
+
+      for (int coli0 = 0; coli0 < MHCCP_NUM_PARAMS; coli0++)
+        for (int coli1 = coli0; coli1 < MHCCP_NUM_PARAMS; coli1++)
+          ATA[coli0][coli1] >>= matrixShift;
+
+      for (int coli = 0; coli < MHCCP_NUM_PARAMS; coli++)
+        Ty[coli] >>= matrixShift;
+    }
+    gauss_elimination_mhccp(ATA, C, Ty, mbmi->mhccp_implicit_param[plane - 1],
+                            MHCCP_NUM_PARAMS, xd->bd);
+  } else {
+    for (int i = 0; i < MHCCP_NUM_PARAMS - 1; ++i) {
+      mbmi->mhccp_implicit_param[plane - 1][i] = 0;
+    }
+    mbmi->mhccp_implicit_param[plane - 1][MHCCP_NUM_PARAMS - 1] =
+        1 << MHCCP_DECIM_BITS;
+  }
+}
+
 // Derives multi-parameter chroma prediction coefficients from neighboring luma
 // and chroma reference samples.
 void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
                                        int above_lines, int left_lines,
                                        int ref_width, int ref_height, int dir,
                                        int is_top_sb_boundary) {
+  if (xd->bd > 10) {
+    mhccp_derive_legacy(xd, plane, above_lines, left_lines, ref_width,
+                        ref_height, dir, is_top_sb_boundary);
+    return;
+  }
   CFL_CTX *const cfl = &xd->cfl;
   MB_MODE_INFO *mbmi = xd->mi[0];
 

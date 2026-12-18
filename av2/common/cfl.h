@@ -192,9 +192,6 @@ static INLINE CFL_PRED_TYPE get_cfl_pred_type(PLANE_TYPE plane) {
   return (CFL_PRED_TYPE)(plane - 1);
 }
 
-// Encoder-only trial approximation flag for MHCCP (zero in decoder and final recon).
-extern _Thread_local int av2_mhccp_trial_approx;
-
 void av2_cfl_predict_block(bool seq_enable_cfl_intra, bool seq_enable_mhccp,
                            MACROBLOCKD *const xd, uint16_t *dst, int dst_stride,
                            TX_SIZE tx_size, int plane, bool have_top,

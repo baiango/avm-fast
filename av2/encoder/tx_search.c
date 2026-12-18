@@ -4431,10 +4431,7 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
   av2_init_rd_stats(&this_rd_stats);
 
   if (!is_inter) {
-    const int mhccp_trial_prev = av2_mhccp_trial_approx;
-    av2_mhccp_trial_approx = 1;
     av2_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
-    av2_mhccp_trial_approx = mhccp_trial_prev;
   }
   TxResidualStats pre_stats;
   subtract_txb_with_stats(x, plane, plane_bsize, blk_col, blk_row, tx_size,
@@ -4601,10 +4598,7 @@ static AVM_INLINE void block_rd_txfm_joint_uv(int dummy_plane, int block,
     if (args->exit_early) args->incomplete_exit = 1;
 
     if (!is_inter) {
-      const int mhccp_trial_prev = av2_mhccp_trial_approx;
-      av2_mhccp_trial_approx = 1;
       av2_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
-      av2_mhccp_trial_approx = mhccp_trial_prev;
     }
     TxResidualStats pre_stats;
     subtract_txb_with_stats(x, plane, plane_bsize, blk_col, blk_row, tx_size,

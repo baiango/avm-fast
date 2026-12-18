@@ -19,8 +19,6 @@
 #include "av2/common/reconinter.h"
 #include "av2/common/warped_motion.h"
 
-_Thread_local int av2_mhccp_trial_approx;
-
 /*
  * Approximate ((a * b) + round) >> shift using only 32-bit intermediates.
  * Strategy:
@@ -1306,69 +1304,22 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
            sizeof(int32_t) * (MHCCP_NUM_PARAMS) * (MHCCP_NUM_PARAMS));
     memset(Ty, 0x00, sizeof(int32_t) * (MHCCP_NUM_PARAMS));
     memset(C, 0x00, sizeof(C));
-    int used_bins = 0;
-    if (av2_mhccp_trial_approx && xd->bd <= 10) {
-      // Screen encoder trials by grouping nearby (linear, nonlinear) luma
-      // training pairs into a bounded 16x16 histogram of representatives.
-      enum { MH_BIN_SIDE = 16, MH_BIN_NUM = MH_BIN_SIDE * MH_BIN_SIDE };
-      int32_t bcnt[MH_BIN_NUM];
-      int32_t bsx[MH_BIN_NUM];
-      int32_t bsn[MH_BIN_NUM];
-      int32_t bsy[MH_BIN_NUM];
-      memset(bcnt, 0, sizeof(bcnt));
-      memset(bsx, 0, sizeof(bsx));
-      memset(bsn, 0, sizeof(bsn));
-      memset(bsy, 0, sizeof(bsy));
-      const int shift = xd->bd - 4;
-      int occupied = 0;
-      for (int r = 0; r < count; ++r) {
-        const int a0 = A[0][r] >> shift;
-        const int a1 = A[1][r] >> shift;
-        const int idx = (a0 << 4) + a1;
-        if (bcnt[idx] == 0) ++occupied;
-        bcnt[idx]++;
-        bsx[idx] += A[0][r];
-        bsn[idx] += A[1][r];
-        bsy[idx] += YCb[r];
-      }
-      if (occupied <= 64 && count >= occupied * 3) {
-        used_bins = 1;
-        for (int idx = 0; idx < MH_BIN_NUM; ++idx) {
-          const int c = bcnt[idx];
-          if (!c) continue;
-          const int32_t sx = bsx[idx], sn = bsn[idx], sy = bsy[idx];
-          const int32_t r0 = (sx + c / 2) / c;
-          const int32_t r1 = (sn + c / 2) / c;
-          ATA[0][0] += (int32_t)((int64_t)r0 * r0 * c);
-          ATA[0][1] += (int32_t)((int64_t)r0 * r1 * c);
-          ATA[0][2] += (int32_t)((int64_t)r0 * mid * c);
-          ATA[1][1] += (int32_t)((int64_t)r1 * r1 * c);
-          ATA[1][2] += (int32_t)((int64_t)r1 * mid * c);
-          ATA[2][2] += (int32_t)((int64_t)mid * mid * c);
-          Ty[0] += (int32_t)((int64_t)r0 * sy);
-          Ty[1] += (int32_t)((int64_t)r1 * sy);
-          Ty[2] += (int32_t)((int64_t)mid * sy);
+    for (int coli0 = 0; coli0 < (MHCCP_NUM_PARAMS); ++coli0) {
+      for (int coli1 = coli0; coli1 < (MHCCP_NUM_PARAMS); ++coli1) {
+        int16_t *col0 = A[coli0];
+        int16_t *col1 = A[coli1];
+
+        for (int rowi = 0; rowi < count; ++rowi) {
+          ATA[coli0][coli1] += col0[rowi] * col1[rowi];
         }
       }
     }
-    if (!used_bins) {
-      for (int coli0 = 0; coli0 < (MHCCP_NUM_PARAMS); ++coli0) {
-        for (int coli1 = coli0; coli1 < (MHCCP_NUM_PARAMS); ++coli1) {
-          int16_t *col0 = A[coli0];
-          int16_t *col1 = A[coli1];
 
-          for (int rowi = 0; rowi < count; ++rowi) {
-            ATA[coli0][coli1] += col0[rowi] * col1[rowi];
-          }
-        }
-      }
+    for (int coli = 0; coli < (MHCCP_NUM_PARAMS); ++coli) {
+      int16_t *col = A[coli];
 
-      for (int coli = 0; coli < (MHCCP_NUM_PARAMS); ++coli) {
-        int16_t *col = A[coli];
-
-        for (int rowi = 0; rowi < count; ++rowi) {
-          Ty[coli] += col[rowi] * YCb[rowi];
-        }
+      for (int rowi = 0; rowi < count; ++rowi) {
+        Ty[coli] += col[rowi] * YCb[rowi];
       }
     }
 

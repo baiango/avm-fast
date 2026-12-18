@@ -209,7 +209,7 @@ static INLINE int64_t interpolation_filter_rd(
     const BUFFER_SET *const orig_dst, int64_t *const rd,
     RD_STATS *rd_stats_luma, RD_STATS *rd_stats, int *const switchable_rate,
     const BUFFER_SET *dst_bufs[2], int filter_idx, const int switchable_ctx,
-    const int skip_pred) {
+    const int skip_pred, const int zero_switchable_rate) {
   const AV2_COMMON *cm = &cpi->common;
   const InterpSearchFlags *interp_search_flags = &cpi->interp_search_flags;
   const int num_planes = av2_num_planes(cm);
@@ -223,8 +223,7 @@ static INLINE int64_t interpolation_filter_rd(
   const InterpFilter last_best = mbmi->interp_fltr;
   mbmi->interp_fltr = filter_idx;
   const int tmp_rs =
-      (opfl_allowed_cur_pred_mode(cm, xd, mbmi) || mbmi->refinemv_flag ||
-       is_tip_ref_frame(mbmi->ref_frame[0]))
+      zero_switchable_rate
           ? 0
           : get_switchable_rate(x, mbmi->interp_fltr, switchable_ctx);
 
@@ -334,12 +333,12 @@ static INLINE void find_best_non_dual_interp_filter(
     const BUFFER_SET *const orig_dst, int64_t *const rd, RD_STATS *rd_stats_y,
     RD_STATS *rd_stats, int *const switchable_rate,
     const BUFFER_SET *dst_bufs[2], const int switchable_ctx, const int skip_ver,
-    const int skip_hor) {
+    const int skip_hor, const int zero_switchable_rate) {
   const int skip_pred = (skip_hor & skip_ver);
   for (int i = EIGHTTAP_REGULAR + 1; i < SWITCHABLE_FILTERS; ++i) {
     interpolation_filter_rd(x, cpi, tile_data, bsize, orig_dst, rd, rd_stats_y,
                             rd_stats, switchable_rate, dst_bufs, i,
-                            switchable_ctx, skip_pred);
+                            switchable_ctx, skip_pred, zero_switchable_rate);
   }
 }
 
@@ -602,7 +601,8 @@ int64_t av2_interpolation_filter_search(
   const BUFFER_SET *dst_bufs[2] = { tmp_dst, orig_dst };
   find_best_non_dual_interp_filter(
       x, cpi, tile_data, bsize, orig_dst, rd, &rd_stats_luma, &rd_stats,
-      switchable_rate, dst_bufs, switchable_ctx, skip_ver, skip_hor);
+      switchable_rate, dst_bufs, switchable_ctx, skip_ver, skip_hor,
+      zero_switchable_rate);
   if (split_luma_uv) {
     swap_dst_buf_range(xd, dst_bufs, 1, num_planes);
   } else {

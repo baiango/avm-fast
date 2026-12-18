@@ -533,67 +533,73 @@ static AVM_FORCE_INLINE void decide_states_q1_neon_impl(
   int64_t odd_dist_src[8] __attribute__((aligned(16))) = {
     dt2, dt2, dt1, dt1, dt2, dt2, dt1, dt1
   };
-  int32_t zero_rate_tot[8], odd_rate_tot[8];
-  int64_t zero_cost[8] __attribute__((aligned(16)));
-  int64_t odd_cost[8] __attribute__((aligned(16)));
+  const int32_t a1 = pq->absLevel[1];
+  const int32_t a2 = pq->absLevel[2];
+  const int64_t sent = TCQ_SENTINEL_RD;
+  const int64x2_t vsent = vdupq_n_s64(sent);
+  const uint64x2_t vsent_meta = vdupq_n_u64(0xFEFFFFFF00000000ULL);
+  int64_t out_cost[8] __attribute__((aligned(16)));
+  uint64_t out_meta[8] __attribute__((aligned(16)));
   for (int j = 0; j < 4; j++) {
     const int k = 2 * j;
-    zero_rate_tot[k] = prev[k].rate + rd->rate_zero[k];
-    zero_rate_tot[k + 1] = prev[k + 1].rate + rd->rate_zero[k + 1];
-    odd_rate_tot[k] = prev[k].rate + odd_rate_src[k];
-    odd_rate_tot[k + 1] = prev[k + 1].rate + odd_rate_src[k + 1];
-    const int64_t pk0 = prev[k].rdCost;
-    const int64_t pk1 = prev[k + 1].rdCost;
+    const int32_t zr0 = prev[k].rate + rd->rate_zero[k];
+    const int32_t zr1 = prev[k + 1].rate + rd->rate_zero[k + 1];
+    const int32_t or0 = prev[k].rate + odd_rate_src[k];
+    const int32_t or1 = prev[k + 1].rate + odd_rate_src[k + 1];
     const int64x2_t prev_rd =
-        vcombine_s64(vdup_n_s64(pk0), vdup_n_s64(pk1));
+        vcombine_s64(vdup_n_s64(prev[k].rdCost),
+                     vdup_n_s64(prev[k + 1].rdCost));
     int64x2_t zc =
         tcq_rdcost_zero_pair(vld1_s32(&rd->rate_zero[k]), rm);
     zc = vaddq_s64(zc, prev_rd);
-    vst1q_s64(&zero_cost[k], zc);
     int64x2_t oc =
         tcq_rdcost_zero_pair(vld1_s32(&odd_rate_src[k]), rm);
-    int64x2_t od = vld1q_s64(&odd_dist_src[k]);
+    const int64x2_t od = vld1q_s64(&odd_dist_src[k]);
     oc = vaddq_s64(oc, vshlq_n_s64(od, RDDIV_BITS));
     oc = vaddq_s64(oc, prev_rd);
-    vst1q_s64(&odd_cost[k], oc);
+    // Destination pair for sources k and k+1: lane 0 gets zero from k and odd
+    // from k+1, lane 1 gets zero from k+1 and odd from k.
+    const int64x2_t oc_sw = vextq_s64(oc, oc, 1);
+    const uint64x2_t mz =
+        vandq_u64(vcleq_s64(zc, vsent), vcleq_s64(zc, oc_sw));
+    const uint64x2_t mo = vbicq_u64(vcltq_s64(oc_sw, vsent), mz);
+    const int64x2_t sel_cost =
+        vbslq_s64(mz, zc, vbslq_s64(mo, oc_sw, vsent));
+    const int32_t a_pair = (j & 1) ? a1 : a2;
+    const uint32_t a_pack = (uint32_t)a_pair & 0xFFFFFFu;
+    const uint64_t zmeta0 =
+        (uint32_t)zr0 | ((uint64_t)(uint32_t)((k & 0xFF) << 24) << 32);
+    const uint64_t zmeta1 =
+        (uint32_t)zr1 |
+        ((uint64_t)(uint32_t)(((k + 1) & 0xFF) << 24) << 32);
+    const uint64_t ometa0 =
+        (uint32_t)or1 |
+        ((uint64_t)(a_pack | (uint32_t)(((k + 1) & 0xFF) << 24)) << 32);
+    const uint64_t ometa1 =
+        (uint32_t)or0 |
+        ((uint64_t)(a_pack | (uint32_t)((k & 0xFF) << 24)) << 32);
+    const uint64x2_t zmeta =
+        vcombine_u64(vdup_n_u64(zmeta0), vdup_n_u64(zmeta1));
+    const uint64x2_t ometa =
+        vcombine_u64(vdup_n_u64(ometa0), vdup_n_u64(ometa1));
+    vst1q_s64(&out_cost[2 * j], sel_cost);
+    const uint64x2_t sel_meta =
+        vbslq_u64(mz, zmeta, vbslq_u64(mo, ometa, vsent_meta));
+    vst1q_u64(&out_meta[2 * j], sel_meta);
   }
 
-  const int32_t a1 = pq->absLevel[1];
-  const int32_t a2 = pq->absLevel[2];
-  const int32_t odd_abs_src[8] = { a2, a2, a1, a1, a2, a2, a1, a1 };
-  // (zero source, odd source) for destination states 0..7.
-  static const int8_t zsrc[8] = { 0, 2, 5, 7, 1, 3, 4, 6 };
-  static const int8_t osrc[8] = { 1, 3, 4, 6, 0, 2, 5, 7 };
-  const int64_t sent = TCQ_SENTINEL_RD;
-  for (int st = 0; st < 8; st++) {
-    const int zs = zsrc[st];
-    const int os = osrc[st];
-    const int64_t zc = zero_cost[zs];
-    const int64_t oc = odd_cost[os];
-    const int use_zero = (zc <= sent) && (zc <= oc);
-    const int use_odd = !use_zero && (oc < sent);
-    int64_t rd_cost;
-    int rate, abs_level, prev_id;
-    if (use_zero) {
-      rd_cost = zc;
-      rate = zero_rate_tot[zs];
-      abs_level = 0;
-      prev_id = zs;
-    } else if (use_odd) {
-      rd_cost = oc;
-      rate = odd_rate_tot[os];
-      abs_level = odd_abs_src[os];
-      prev_id = os;
-    } else {
-      rd_cost = sent;
-      rate = 0;
-      abs_level = -1;
-      prev_id = -2;
+  static const int8_t dests[4][2] = { { 0, 4 }, { 1, 5 }, { 6, 2 }, { 7, 3 } };
+  for (int j = 0; j < 4; j++) {
+    for (int l = 0; l < 2; l++) {
+      const int st = dests[j][l];
+      const int64_t rd_cost = out_cost[2 * j + l];
+      const uint64_t meta = out_meta[2 * j + l];
+      const uint32_t hi = (uint32_t)(meta >> 32);
+      decision[st].rdCost = rd_cost;
+      decision[st].rate = (int32_t)(uint32_t)meta;
+      decision[st].absLevel = (int32_t)(hi << 8) >> 8;
+      decision[st].prevId = (int32_t)hi >> 24;
     }
-    decision[st].rdCost = rd_cost;
-    decision[st].rate = rate;
-    decision[st].absLevel = abs_level;
-    decision[st].prevId = prev_id;
   }
 
   if (try_eob) {

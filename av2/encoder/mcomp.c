@@ -3737,55 +3737,6 @@ static INLINE void store_subpel_bilinear_variance(int bd, uint64_t sse_long,
   }
 }
 
-// Computes both opposite half-pixel horizontal probes at an integer center in
-// one pass. Left predicts (ref[j - 1] + ref[j] + 1) >> 1 and right predicts
-// (ref[j] + ref[j + 1] + 1) >> 1, exactly the two-stage bilinear roundings of
-// the scalar sub-pixel variance path for xoffset 4, yoffset 0.
-static INLINE void estimated_pref_error_halfpel_lr(
-    const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params, int bd,
-    unsigned int *var_l, unsigned int *sse_l, unsigned int *var_r,
-    unsigned int *sse_r) {
-  const MSBuffers *ms_buffers = &var_params->ms_buffers;
-  const uint16_t *src = ms_buffers->src->buf;
-  const uint16_t *ref = get_buf_from_mv(ms_buffers->ref, *this_mv);
-  const int src_stride = ms_buffers->src->stride;
-  const int ref_stride = ms_buffers->ref->stride;
-  const int w = var_params->w;
-  const int h = var_params->h;
-  uint64_t sse_l_long = 0;
-  uint64_t sse_r_long = 0;
-  int64_t sum_l = 0;
-  int64_t sum_r = 0;
-
-  for (int i = 0; i < h; ++i) {
-    const uint16_t *s = src + i * src_stride;
-    const uint16_t *r = ref + i * ref_stride;
-    unsigned int row_sse_l = 0;
-    unsigned int row_sse_r = 0;
-    int row_sum_l = 0;
-    int row_sum_r = 0;
-    for (int j = 0; j < w; ++j) {
-      const int a = r[j - 1];
-      const int b = r[j];
-      const int c = r[j + 1];
-      const int sv = s[j];
-      const int dl = ((a + b + 1) >> 1) - sv;
-      const int dr = ((b + c + 1) >> 1) - sv;
-      row_sum_l += dl;
-      row_sum_r += dr;
-      row_sse_l += (unsigned int)(dl * dl);
-      row_sse_r += (unsigned int)(dr * dr);
-    }
-    sum_l += row_sum_l;
-    sum_r += row_sum_r;
-    sse_l_long += row_sse_l;
-    sse_r_long += row_sse_r;
-  }
-  const int area = w * h;
-  store_subpel_bilinear_variance(bd, sse_l_long, sum_l, area, sse_l, var_l);
-  store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
-}
-
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 // Accumulates signed residual sums in int32 lanes and squared residuals in two
 // int32 vectors, widening to 64 bits before 12-bit squares can overflow.
@@ -3844,6 +3795,115 @@ static INLINE uint64_t subpel_moment_acc_sse(const SubpelMomentAcc *a) {
   return vgetq_lane_u64(v, 0) + vgetq_lane_u64(v, 1);
 }
 #endif
+
+// Computes both opposite half-pixel horizontal probes at an integer center in
+// one pass. Left predicts (ref[j - 1] + ref[j] + 1) >> 1 and right predicts
+// (ref[j] + ref[j + 1] + 1) >> 1, exactly the two-stage bilinear roundings of
+// the scalar sub-pixel variance path for xoffset 4, yoffset 0.
+static INLINE void estimated_pref_error_halfpel_lr(
+    const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params, int bd,
+    unsigned int *var_l, unsigned int *sse_l, unsigned int *var_r,
+    unsigned int *sse_r) {
+  const MSBuffers *ms_buffers = &var_params->ms_buffers;
+  const uint16_t *src = ms_buffers->src->buf;
+  const uint16_t *ref = get_buf_from_mv(ms_buffers->ref, *this_mv);
+  const int src_stride = ms_buffers->src->stride;
+  const int ref_stride = ms_buffers->ref->stride;
+  const int w = var_params->w;
+  const int h = var_params->h;
+  uint64_t sse_l_long = 0;
+  uint64_t sse_r_long = 0;
+  int64_t sum_l = 0;
+  int64_t sum_r = 0;
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  SubpelMomentAcc acc_l;
+  SubpelMomentAcc acc_r;
+  subpel_moment_acc_init(&acc_l);
+  subpel_moment_acc_init(&acc_r);
+  int64_t tail_sum_l = 0;
+  int64_t tail_sum_r = 0;
+  uint64_t tail_sse_l = 0;
+  uint64_t tail_sse_r = 0;
+  const int w8 = w & ~7;
+  for (int i = 0; i < h; ++i) {
+    const uint16_t *s = src + i * src_stride;
+    const uint16_t *r = ref + i * ref_stride;
+    int j = 0;
+    for (; j < w8; j += 8) {
+      const uint16x8_t b = vld1q_u16(r + j);
+      const uint16x8_t sv = vld1q_u16(s + j);
+      const int16x8_t dl = vsubq_s16(
+          vreinterpretq_s16_u16(vrhaddq_u16(vld1q_u16(r + j - 1), b)),
+          vreinterpretq_s16_u16(sv));
+      const int16x8_t dr = vsubq_s16(
+          vreinterpretq_s16_u16(vrhaddq_u16(b, vld1q_u16(r + j + 1))),
+          vreinterpretq_s16_u16(sv));
+      subpel_moment_acc_add8(&acc_l, dl);
+      subpel_moment_acc_add8(&acc_r, dr);
+    }
+    if (w & 4) {
+      const uint16x4_t b = vld1_u16(r + j);
+      const uint16x4_t sv = vld1_u16(s + j);
+      const int16x4_t dl = vsub_s16(
+          vreinterpret_s16_u16(vrhadd_u16(vld1_u16(r + j - 1), b)),
+          vreinterpret_s16_u16(sv));
+      const int16x4_t dr = vsub_s16(
+          vreinterpret_s16_u16(vrhadd_u16(b, vld1_u16(r + j + 1))),
+          vreinterpret_s16_u16(sv));
+      subpel_moment_acc_add4(&acc_l, dl);
+      subpel_moment_acc_add4(&acc_r, dr);
+      j += 4;
+    }
+    for (; j < w; ++j) {
+      const int a = r[j - 1];
+      const int b = r[j];
+      const int c = r[j + 1];
+      const int sv = s[j];
+      const int dl = ((a + b + 1) >> 1) - sv;
+      const int dr = ((b + c + 1) >> 1) - sv;
+      tail_sum_l += dl;
+      tail_sum_r += dr;
+      tail_sse_l += (uint64_t)((int64_t)dl * dl);
+      tail_sse_r += (uint64_t)((int64_t)dr * dr);
+    }
+  }
+  subpel_moment_acc_flush(&acc_l);
+  subpel_moment_acc_flush(&acc_r);
+  sum_l = subpel_moment_acc_sum(&acc_l) + tail_sum_l;
+  sum_r = subpel_moment_acc_sum(&acc_r) + tail_sum_r;
+  sse_l_long = subpel_moment_acc_sse(&acc_l) + tail_sse_l;
+  sse_r_long = subpel_moment_acc_sse(&acc_r) + tail_sse_r;
+#else
+  for (int i = 0; i < h; ++i) {
+    const uint16_t *s = src + i * src_stride;
+    const uint16_t *r = ref + i * ref_stride;
+    unsigned int row_sse_l = 0;
+    unsigned int row_sse_r = 0;
+    int row_sum_l = 0;
+    int row_sum_r = 0;
+    for (int j = 0; j < w; ++j) {
+      const int a = r[j - 1];
+      const int b = r[j];
+      const int c = r[j + 1];
+      const int sv = s[j];
+      const int dl = ((a + b + 1) >> 1) - sv;
+      const int dr = ((b + c + 1) >> 1) - sv;
+      row_sum_l += dl;
+      row_sum_r += dr;
+      row_sse_l += (unsigned int)(dl * dl);
+      row_sse_r += (unsigned int)(dr * dr);
+    }
+    sum_l += row_sum_l;
+    sum_r += row_sum_r;
+    sse_l_long += row_sse_l;
+    sse_r_long += row_sse_r;
+  }
+#endif
+  const int area = w * h;
+  store_subpel_bilinear_variance(bd, sse_l_long, sum_l, area, sse_l, var_l);
+  store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
+}
 
 // Computes both opposite half-pixel vertical probes at an integer center in
 // one pass over the reference rows: top predicts

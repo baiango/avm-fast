@@ -324,16 +324,6 @@ int get_resample_filter(int p, int q, int a, double x0, EXT_TYPE ext_type,
                             rf->win_type, rf->filter[i]);
     }
   }
-  int dot_fits_int32 = (rf->filter_bits <= 10);
-  for (int ph = 0; ph < rf->p && dot_fits_int32; ++ph) {
-    int64_t abs_sum = 0;
-    for (int k = 0; k < rf->length; ++k) {
-      const int c = rf->filter[ph][k];
-      abs_sum += c < 0 ? -(int64_t)c : (int64_t)c;
-    }
-    if (abs_sum * 32768 > INT32_MAX) dot_fits_int32 = 0;
-  }
-  rf->dot_fits_int32 = dot_fits_int32;
   return 1;
 }
 
@@ -455,32 +445,6 @@ static inline int64_t lanczos_dot_s16(const int16_t *x, const int16_t *f,
 #endif
 }
 
-static inline int64_t lanczos_dot_s16_i32(const int16_t *x,
-                                          const int16_t *f, int len) {
-#if defined(__aarch64__) || defined(__ARM_NEON)
-  int32x4_t acc = vdupq_n_s32(0);
-  int j = 0;
-  for (; j + 8 <= len; j += 8) {
-    const int16x8_t xv = vld1q_s16(x + j);
-    const int16x8_t fv = vld1q_s16(f + j);
-    const int32x4_t lo = vmull_s16(vget_low_s16(xv), vget_low_s16(fv));
-    const int32x4_t hi = vmull_s16(vget_high_s16(xv), vget_high_s16(fv));
-    acc = vaddq_s32(acc, vaddq_s32(lo, hi));
-  }
-  if (j + 4 <= len) {
-    const int16x4_t xv = vld1_s16(x + j);
-    const int16x4_t fv = vld1_s16(f + j);
-    acc = vaddq_s32(acc, vmull_s16(xv, fv));
-    j += 4;
-  }
-  int64_t sum = vaddvq_s32(acc);
-  for (; j < len; ++j) sum += (int)f[j] * (int)x[j];
-  return sum;
-#else
-  return lanczos_dot_s16_scalar(x, f, len);
-#endif
-}
-
 // Assume x buffer is already extended on both sides with x pointing to the
 // leftmost pixel, and the extension values are already filled up.
 static void resample_1d_core(const int16_t *x, int inlen,
@@ -502,21 +466,15 @@ static void resample_1d_core(const int16_t *x, int inlen,
   for (int per = 0; per < full; ++per) {
     for (int ph = 0; ph < p; ++ph) {
       const int16_t *window = xbase + prefix[ph] - tapsby2 + 1;
-      const int16_t *f = rf->filter[ph];
       const int64_t sum =
-          rf->dot_fits_int32
-              ? lanczos_dot_s16_i32(window, f, rf->length)
-              : lanczos_dot_s16(window, f, rf->length);
+          lanczos_dot_s16(window, rf->filter[ph], rf->length);
       y[outi++] = round_clip_s16(sum, downshift, clip);
     }
     xbase += advance;
   }
   for (int ph = 0; ph < rem; ++ph) {
     const int16_t *window = xbase + prefix[ph] - tapsby2 + 1;
-    const int16_t *f = rf->filter[ph];
-    const int64_t sum =
-        rf->dot_fits_int32 ? lanczos_dot_s16_i32(window, f, rf->length)
-                           : lanczos_dot_s16(window, f, rf->length);
+    const int64_t sum = lanczos_dot_s16(window, rf->filter[ph], rf->length);
     y[outi++] = round_clip_s16(sum, downshift, clip);
   }
 }
@@ -618,20 +576,14 @@ static void resample_1d_xc(const int16_t *x, int inlen,
   int ph = 0;
   for (int i = 0; i < outlen; ++i) {
     if (pos >= 0 && pos + rf->length <= inlen) {
-      const int16_t *f = rf->filter[ph];
       const int64_t s =
-          rf->dot_fits_int32
-              ? lanczos_dot_s16_i32(x + pos, f, rf->length)
-              : lanczos_dot_s16(x + pos, f, rf->length);
+          lanczos_dot_s16(x + pos, rf->filter[ph], rf->length);
       y[i] = round_clip_s16(s, downshift, clip);
     } else {
       for (int k = 0; k < rf->length; ++k) {
         mini[k] = resample_ext_sample(x, inlen, rf->ext_type, pos + k);
       }
-      const int16_t *f = rf->filter[ph];
-      const int64_t s =
-          rf->dot_fits_int32 ? lanczos_dot_s16_i32(mini, f, rf->length)
-                             : lanczos_dot_s16(mini, f, rf->length);
+      const int64_t s = lanczos_dot_s16(mini, rf->filter[ph], rf->length);
       y[i] = round_clip_s16(s, downshift, clip);
     }
     pos += rf->steps[ph];
@@ -1222,11 +1174,13 @@ void av2_derive_scale_factor(int width_scaled, int width, int *p, int *q) {
   return;
 }
 
-static void resample_plane_2d_lanczos_impl(
-    const uint16_t *const input, int height, int width, int in_stride,
-    uint16_t *output, int height2, int width2, int out_stride, int subx,
-    int suby, int bd, int denom, int num, int lanczos_a_hor,
-    int lanczos_a_ver, int coeff_prec_bits) {
+void av2_resample_plane_2d_lanczos(const uint16_t *const input, int height,
+                                   int width, int in_stride, uint16_t *output,
+                                   int height2, int width2, int out_stride,
+                                   int subx, int suby, int bd, int denom,
+                                   int num, int lanczos_a_hor,
+                                   int lanczos_a_ver) {
+  int coeff_prec_bits = 14;
   int extra_prec_bits = 6;
   WIN_TYPE win = WIN_LANCZOS;
   EXT_TYPE ext = EXT_REPEAT;
@@ -1255,29 +1209,6 @@ static void resample_plane_2d_lanczos_impl(
                   (RationalResampleFilter *)horz_rf,
                   (RationalResampleFilter *)vert_rf, extra_prec_bits, &clip,
                   (int16_t *)output, width2, height2, out_stride);
-}
-
-
-void av2_resample_plane_2d_lanczos(const uint16_t *const input, int height,
-                                   int width, int in_stride, uint16_t *output,
-                                   int height2, int width2, int out_stride,
-                                   int subx, int suby, int bd, int denom,
-                                   int num, int lanczos_a_hor,
-                                   int lanczos_a_ver) {
-  resample_plane_2d_lanczos_impl(input, height, width, in_stride, output,
-                                 height2, width2, out_stride, subx, suby, bd,
-                                 denom, num, lanczos_a_hor, lanczos_a_ver, 14);
-}
-
-void av2_resample_plane_2d_lanczos_bits(
-    const uint16_t *const input, int height, int width, int in_stride,
-    uint16_t *output, int height2, int width2, int out_stride, int subx,
-    int suby, int bd, int denom, int num, int lanczos_a_hor,
-    int lanczos_a_ver, int coeff_prec_bits) {
-  resample_plane_2d_lanczos_impl(input, height, width, in_stride, output,
-                                 height2, width2, out_stride, subx, suby, bd,
-                                 denom, num, lanczos_a_hor, lanczos_a_ver,
-                                 coeff_prec_bits);
 }
 
 void av2_resample_plane_2d_8b_lanczos(const uint8_t *const input, int height,

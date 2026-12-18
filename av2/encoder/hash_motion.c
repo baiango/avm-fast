@@ -31,6 +31,7 @@ typedef struct {
   uint32_t num_occupied;
   int crc_pos_ready;
   uint32_t crc_pos[2][16][256];
+  uint32_t crc_z4[2][3][256];
 } hash_table_impl;
 
 static INLINE hash_table_impl *hash_table_get_impl(const hash_table *table) {
@@ -64,6 +65,18 @@ static int hash_table_ensure_crc_pos_tables(hash_table_impl *impl,
       }
     }
   }
+  for (int k = 0; k < 2; k++) {
+    const uint32_t mask = calcs[k]->final_result_mask;
+    for (int byte = 0; byte < 3; byte++) {
+      for (int v = 0; v < 256; v++) {
+        uint32_t r = ((uint32_t)v << (8 * byte)) & mask;
+        for (int j = 0; j < 4; j++) {
+          r = ((r << 8) ^ (calcs[k]->table[r >> 16] & mask)) & mask;
+        }
+        impl->crc_z4[k][byte][v] = r;
+      }
+    }
+  }
   impl->crc_pos_ready = 1;
   return 1;
 }
@@ -76,6 +89,10 @@ static INLINE uint32_t crc_fold_16(const uint32_t (*tab)[256],
          tab[9][bytes[9]] ^ tab[10][bytes[10]] ^ tab[11][bytes[11]] ^
          tab[12][bytes[12]] ^ tab[13][bytes[13]] ^ tab[14][bytes[14]] ^
          tab[15][bytes[15]];
+}
+
+static INLINE uint32_t crc_shift4(const uint32_t (*z4)[256], uint32_t r) {
+  return z4[0][r & 0xff] ^ z4[1][(r >> 8) & 0xff] ^ z4[2][r >> 16];
 }
 
 static void get_pixels_in_1D_short_array_by_block_2x2(const uint16_t *y_src,
@@ -217,6 +234,60 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
   const int y_end = picture->y_crop_height - height + 1;
   CRC_CALCULATOR *calc_1 = &intrabc_hash_info->crc_calculator1;
   CRC_CALCULATOR *calc_2 = &intrabc_hash_info->crc_calculator2;
+  hash_table_impl *impl =
+      hash_table_get_impl(&intrabc_hash_info->intrabc_hash_table);
+
+  if (x_end > 0 && y_end > 0 &&
+      hash_table_ensure_crc_pos_tables(impl, calc_1, calc_2)) {
+    const int stride = picture->y_stride;
+    const int pic_width = picture->y_crop_width;
+    const uint16_t *const y_src = picture->y_buffer;
+    const uint32_t(*t0)[256] = impl->crc_pos[0];
+    const uint32_t(*t1)[256] = impl->crc_pos[1];
+    const uint32_t(*z0)[256] = impl->crc_z4[0];
+    const uint32_t(*z1)[256] = impl->crc_z4[1];
+    uint32_t *row_buf = (uint32_t *)avm_malloc(sizeof(uint32_t) * 2 * x_end);
+    uint32_t *prev0 = row_buf;
+    uint32_t *prev1 = row_buf + x_end;
+
+    // A row pair feeds the bottom half of the window above it and the top
+    // half of the window below it. Keep each row's contribution once and
+    // shift it by the exact four-byte CRC offset.
+    for (int x = 0; x < x_end; x++) {
+      const uint16_t p0 = y_src[x];
+      const uint16_t p1 = y_src[x + 1];
+      prev0[x] = t0[12][p0 & 0xff] ^ t0[13][p0 >> 8] ^ t0[14][p1 & 0xff] ^
+                 t0[15][p1 >> 8];
+      prev1[x] = t1[12][p0 & 0xff] ^ t1[13][p0 >> 8] ^ t1[14][p1 & 0xff] ^
+                 t1[15][p1 >> 8];
+    }
+
+    int out_pos = 0;
+    for (int y_pos = 1; y_pos <= y_end; y_pos++) {
+      const uint16_t *const row = y_src + y_pos * stride;
+      const uint16_t *const prev_row = y_src + (y_pos - 1) * stride;
+      for (int x = 0; x < x_end; x++) {
+        const uint16_t p0 = row[x];
+        const uint16_t p1 = row[x + 1];
+        const uint32_t cur0 = t0[12][p0 & 0xff] ^ t0[13][p0 >> 8] ^
+                              t0[14][p1 & 0xff] ^ t0[15][p1 >> 8];
+        const uint32_t cur1 = t1[12][p0 & 0xff] ^ t1[13][p0 >> 8] ^
+                              t1[14][p1 & 0xff] ^ t1[15][p1 >> 8];
+        const int pos = out_pos + x;
+        pic_block_hash[0][pos] = crc_shift4(z0, prev0[x]) ^ cur0;
+        pic_block_hash[1][pos] = crc_shift4(z1, prev1[x]) ^ cur1;
+        const uint16_t tl = prev_row[x];
+        const uint16_t tr = prev_row[x + 1];
+        pic_block_same_info[0][pos] = (tl == tr && p0 == p1) ? 1 : 0;
+        pic_block_same_info[1][pos] = (tl == p0 && tr == p1) ? 1 : 0;
+        prev0[x] = cur0;
+        prev1[x] = cur1;
+      }
+      out_pos += pic_width;
+    }
+    avm_free(row_buf);
+    return;
+  }
 
   const int length = width * 2;
   uint16_t p[4];

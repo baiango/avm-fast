@@ -2039,9 +2039,22 @@ static const uint16_t *tcq_get_block_eob_rate(struct macroblock *x, int plane,
       int extra_bit_rate = txb_costs->eob_extra_cost[eob_ctx][bit];
       int eob_rate =
           eob_pt_rate + extra_bit_rate + av2_cost_literal(n_offset_bits);
-      for (int i = 0; i < (1 << n_offset_bits); i++) {
-        out[scan_pos++] = eob_rate;
+      const int run = 1 << n_offset_bits;
+#if HAVE_NEON
+      int i = 0;
+      if (run >= 8) {
+        const uint16x8_t eob_rate_vec = vdupq_n_u16((uint16_t)eob_rate);
+        for (; i + 8 <= run; i += 8) {
+          vst1q_u16(&out[scan_pos + i], eob_rate_vec);
+        }
       }
+      for (; i < run; i++) out[scan_pos + i] = (uint16_t)eob_rate;
+      scan_pos += run;
+#else
+      for (int i = 0; i < run; i++) {
+        out[scan_pos++] = (uint16_t)eob_rate;
+      }
+#endif
     }
     n_offset_bits++;
   }

@@ -3999,6 +3999,76 @@ static AVM_INLINE int rd_try_subblock_partition(
   return sum_rdc->rdcost < best_rdcost.rdcost;
 }
 
+static AVM_INLINE int rd_try_subblock_partition_split(
+    AV2_COMP *const cpi, ThreadData *td, TileDataEnc *tile_data,
+    TokenExtra **tp, RDO_PICK_SB_ARGS *rdo_args, RD_STATS *this_rdc,
+    int *sum_rate, int64_t *sum_dist, int64_t *sum_rdcost,
+    RD_STATS best_rdcost, int64_t *none_rd, int max_recursion_depth,
+    SB_MULTI_PASS_MODE multi_pass_mode, bool *skippable
+#if CONFIG_ML_PART_SPLIT
+    ,
+    int force_prune_flags[MAX_PRUNE_TYPES]
+#endif  // CONFIG_ML_PART_SPLIT
+) {
+  MACROBLOCK *const x = &td->mb;
+  const int mi_row = rdo_args->mi_row;
+  const int mi_col = rdo_args->mi_col;
+  const BLOCK_SIZE bsize = rdo_args->bsize;
+
+  const int orig_mult = x->rdmult;
+  setup_block_rdmult(cpi, x, mi_row, mi_col, bsize, NO_AQ, NULL);
+  av2_rd_cost_update(x->rdmult, &best_rdcost);
+
+  RD_STATS rdcost_remaining;
+  if (best_rdcost.rate == INT_MAX || *sum_rate == INT_MAX ||
+      best_rdcost.dist == INT64_MAX || *sum_dist == INT64_MAX ||
+      best_rdcost.rdcost == INT64_MAX || *sum_rdcost == INT64_MAX) {
+    av2_invalid_rd_stats(&rdcost_remaining);
+  } else {
+    rdcost_remaining.rate = best_rdcost.rate - *sum_rate;
+    rdcost_remaining.dist = best_rdcost.dist - *sum_dist;
+    rdcost_remaining.rdcost = av2_calculate_rd_cost(
+        x->rdmult, rdcost_remaining.rate, rdcost_remaining.dist);
+  }
+
+  av2_init_rd_stats(this_rdc);
+  if (!av2_rd_pick_partition(cpi, td, tile_data, tp, mi_row, mi_col, bsize,
+                             rdo_args->parent_partition, this_rdc,
+                             rdcost_remaining, rdo_args->pc_tree,
+                             rdo_args->ptree_luma, rdo_args->template_tree,
+                             max_recursion_depth, NULL, none_rd, multi_pass_mode
+#if CONFIG_ML_PART_SPLIT
+                             ,
+                             force_prune_flags
+#endif  // CONFIG_ML_PART_SPLIT
+                             )) {
+    av2_invalid_rd_stats(this_rdc);
+    *sum_rate = INT_MAX;
+    *sum_dist = INT64_MAX;
+    *sum_rdcost = INT64_MAX;
+    x->rdmult = orig_mult;
+    return 0;
+  }
+  if (this_rdc->rate == INT_MAX) {
+    *skippable = false;
+    *sum_rdcost = INT64_MAX;
+  } else {
+    *skippable &= rdo_args->pc_tree->skippable;
+    *sum_rate += this_rdc->rate;
+    *sum_dist += this_rdc->dist;
+    if (*sum_rate < INT_MAX && *sum_dist < INT64_MAX &&
+        *sum_rdcost < INT64_MAX) {
+      *sum_rdcost = av2_calculate_rd_cost(x->rdmult, *sum_rate, *sum_dist);
+    } else {
+      *sum_rate = INT_MAX;
+      *sum_dist = INT64_MAX;
+      *sum_rdcost = INT64_MAX;
+    }
+  }
+  x->rdmult = orig_mult;
+  return *sum_rdcost < best_rdcost.rdcost;
+}
+
 static const int rect_partition_type[NUM_RECT_PARTS] = { PARTITION_HORZ,
                                                          PARTITION_VERT };
 
@@ -4994,18 +5064,17 @@ static void split_partition_search(
   start_partition_block_timer(part_timing_stats, PARTITION_SPLIT);
 #endif  // CONFIG_COLLECT_PARTITION_STATS
 
-  // Initialization of this partition RD stats.
-  RD_STATS sum_rdc;
-  av2_init_rd_stats(&sum_rdc);
-  sum_rdc.rate = part_search_state->partition_cost[PARTITION_SPLIT];
+  // Running child sums stay in locals until the recursive boundaries.
+  int sum_rate = part_search_state->partition_cost[PARTITION_SPLIT];
   if (pc_tree->region_type == MIXED_INTER_INTRA_REGION && pc_tree->parent &&
       is_extended_sdp_allowed(cpi->common.seq_params.enable_extended_sdp,
                               pc_tree->parent->block_size,
                               pc_tree->parent->partitioning) &&
       is_bsize_allowed_for_extended_sdp(bsize, PARTITION_SPLIT))
-    sum_rdc.rate +=
+    sum_rate +=
         part_search_state->region_type_cost[MIXED_INTER_INTRA_REGION];
-  sum_rdc.rdcost = RDCOST(x->rdmult, sum_rdc.rate, 0);
+  int64_t sum_dist = 0;
+  int64_t sum_rdcost = RDCOST(x->rdmult, sum_rate, 0);
 
   PC_TREE **child_nodes = pc_tree->split[pc_tree->region_type];
   assert(child_nodes);
@@ -5058,16 +5127,16 @@ static void split_partition_search(
       PARTITION_SPLIT
     };
 
-    if (!rd_try_subblock_partition(
+    if (!rd_try_subblock_partition_split(
             cpi, td, tile_data, tp, &rdo_args, &part_search_state->this_rdc,
-            &sum_rdc, *best_rdc, &part_search_state->split_rd[sub_idx],
-            max_recursion_depth, multi_pass_mode, &skippable
+            &sum_rate, &sum_dist, &sum_rdcost, *best_rdc,
+            &part_search_state->split_rd[sub_idx], max_recursion_depth,
+            multi_pass_mode, &skippable
 #if CONFIG_ML_PART_SPLIT
             ,
             force_prune_flags
 #endif
             )) {
-      av2_invalid_rd_stats(&sum_rdc);
       break;
     }
 
@@ -5092,19 +5161,30 @@ static void split_partition_search(
         !x->must_find_valid_partition && !allow_partition_size_bias(cpi) &&
         blk_params->mi_row + mi_size_high[bsize] <= cm->mi_params.mi_rows &&
         blk_params->mi_col + mi_size_wide[bsize] <= cm->mi_params.mi_cols &&
-        best_rdc->rdcost < INT64_MAX && sum_rdc.rdcost < INT64_MAX) {
+        best_rdc->rdcost < INT64_MAX && sum_rdcost < INT64_MAX) {
       const int64_t spent =
-          av2_calculate_rd_cost(x->rdmult, sum_rdc.rate, sum_rdc.dist);
+          av2_calculate_rd_cost(x->rdmult, sum_rate, sum_dist);
       const int64_t projected = spent + spent / 2;
       const int64_t incumbent = best_rdc->rdcost;
       if (projected > incumbent + (incumbent / 20) * 3) {
-        av2_invalid_rd_stats(&sum_rdc);
+        sum_rate = INT_MAX;
+        sum_dist = INT64_MAX;
+        sum_rdcost = INT64_MAX;
         break;
       }
     }
   }
 
-  // Calculate the total cost and update the best partition.
+  // Materialize the child sums at the function boundary.
+  RD_STATS sum_rdc;
+  if (sum_rate < INT_MAX && sum_dist < INT64_MAX && sum_rdcost < INT64_MAX) {
+    av2_init_rd_stats(&sum_rdc);
+    sum_rdc.rate = sum_rate;
+    sum_rdc.dist = sum_dist;
+    sum_rdc.rdcost = sum_rdcost;
+  } else {
+    av2_invalid_rd_stats(&sum_rdc);
+  }
   av2_rd_cost_update(x->rdmult, &sum_rdc);
   *part_split_rd = sum_rdc.rdcost;
   if (sum_rdc.rdcost < best_rdc->rdcost) {

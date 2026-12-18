@@ -11,6 +11,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "av2/common/mv.h"
 #include "av2/common/mvref_common.h"
@@ -4465,13 +4466,14 @@ static INLINE void update_ref_mv_bank(const AV2_COMMON *const cm,
   const int is_comp = has_second_ref(mbmi);
   const int start_idx = ref_mv_bank->rmb_start_idx[rmb_list_index];
   const int count = ref_mv_bank->rmb_count[rmb_list_index];
+  const int move_ref = rmb_list_index == REF_MV_BANK_LIST_FOR_ALL_OTHERS;
   int found = -1;
 
   // The newest entry already sits at the tail, so matching it needs no move.
   if (count > 0) {
-    const int newest = (start_idx + count - 1) % REF_MV_BANK_SIZE;
-    if ((rmb_list_index != REF_MV_BANK_LIST_FOR_ALL_OTHERS ||
-         rmb_ref_frame[newest] == ref_frame) &&
+    const int newest = (int)(((unsigned)start_idx + (unsigned)count - 1) &
+                             (REF_MV_BANK_SIZE - 1));
+    if ((!move_ref || rmb_ref_frame[newest] == ref_frame) &&
         mbmi->mv[0].as_int == queue[newest].this_mv.as_int &&
         (!is_comp || mbmi->mv[1].as_int == queue[newest].comp_mv.as_int)) {
       return;
@@ -4479,46 +4481,67 @@ static INLINE void update_ref_mv_bank(const AV2_COMMON *const cm,
   }
 
   // Check if current MV is already existing in the buffer.
+  int idx = (int)((unsigned)start_idx & (REF_MV_BANK_SIZE - 1));
   for (int i = 0; i < count; ++i) {
-    const int idx = (start_idx + i) % REF_MV_BANK_SIZE;
-    if ((rmb_list_index != REF_MV_BANK_LIST_FOR_ALL_OTHERS ||
-         rmb_ref_frame[idx] == ref_frame) &&
+    if ((!move_ref || rmb_ref_frame[idx] == ref_frame) &&
         mbmi->mv[0].as_int == queue[idx].this_mv.as_int &&
         (!is_comp || mbmi->mv[1].as_int == queue[idx].comp_mv.as_int)) {
       found = i;
       break;
     }
+    idx = (idx + 1) & (REF_MV_BANK_SIZE - 1);
   }
 
   // If current MV is found in the buffer, move it to the end of the buffer.
   if (found >= 0) {
-    const int idx = (start_idx + found) % REF_MV_BANK_SIZE;
-    const CANDIDATE_MV cand = queue[idx];
-    for (int i = found; i < count - 1; ++i) {
-      const int idx0 = (start_idx + i) % REF_MV_BANK_SIZE;
-      const int idx1 = (start_idx + i + 1) % REF_MV_BANK_SIZE;
-      queue[idx0] = queue[idx1];
-      if (rmb_list_index == REF_MV_BANK_LIST_FOR_ALL_OTHERS) {
-        rmb_ref_frame[idx0] = rmb_ref_frame[idx1];
+    const int moved = (int)(((unsigned)start_idx + (unsigned)found) &
+                            (REF_MV_BANK_SIZE - 1));
+    const CANDIDATE_MV cand = queue[moved];
+    const int len = count - 1 - found;
+    if (len > 0) {
+      if (moved + len <= REF_MV_BANK_SIZE - 1) {
+        memmove(&queue[moved], &queue[moved + 1], len * sizeof(*queue));
+        if (move_ref)
+          memmove(&rmb_ref_frame[moved], &rmb_ref_frame[moved + 1],
+                  len * sizeof(*rmb_ref_frame));
+      } else {
+        const int first = REF_MV_BANK_SIZE - 1 - moved;
+        if (first > 0) {
+          memmove(&queue[moved], &queue[moved + 1],
+                  first * sizeof(*queue));
+          if (move_ref)
+            memmove(&rmb_ref_frame[moved], &rmb_ref_frame[moved + 1],
+                    first * sizeof(*rmb_ref_frame));
+        }
+        const int remaining = len - first;
+        const CANDIDATE_MV saved0 = queue[0];
+        MV_REFERENCE_FRAME saved_ref0 = NONE_FRAME;
+        if (move_ref) saved_ref0 = rmb_ref_frame[0];
+        if (remaining > 1) {
+          memmove(&queue[0], &queue[1], (remaining - 1) * sizeof(*queue));
+          if (move_ref)
+            memmove(&rmb_ref_frame[0], &rmb_ref_frame[1],
+                    (remaining - 1) * sizeof(*rmb_ref_frame));
+        }
+        queue[REF_MV_BANK_SIZE - 1] = saved0;
+        if (move_ref) rmb_ref_frame[REF_MV_BANK_SIZE - 1] = saved_ref0;
       }
     }
-    const int tail = (start_idx + count - 1) % REF_MV_BANK_SIZE;
+    const int tail = (int)(((unsigned)start_idx + (unsigned)count - 1) &
+                           (REF_MV_BANK_SIZE - 1));
     queue[tail] = cand;
-    if (rmb_list_index == REF_MV_BANK_LIST_FOR_ALL_OTHERS) {
-      rmb_ref_frame[tail] = ref_frame;
-    }
+    if (move_ref) rmb_ref_frame[tail] = ref_frame;
     return;
   }
 
   // If current MV is not found in the buffer, append it to the end of the
   // buffer, and update the count and start_idx accordingly.
-  const int idx = (start_idx + count) % REF_MV_BANK_SIZE;
-  queue[idx].this_mv = mbmi->mv[0];
-  if (is_comp) queue[idx].comp_mv = mbmi->mv[1];
-  if (rmb_list_index == REF_MV_BANK_LIST_FOR_ALL_OTHERS) {
-    rmb_ref_frame[idx] = ref_frame;
-  }
-  queue[idx].cwp_idx = mbmi->cwp_idx;
+  const int append_idx = (int)(((unsigned)start_idx + (unsigned)count) &
+                               (REF_MV_BANK_SIZE - 1));
+  queue[append_idx].this_mv = mbmi->mv[0];
+  if (is_comp) queue[append_idx].comp_mv = mbmi->mv[1];
+  if (move_ref) rmb_ref_frame[append_idx] = ref_frame;
+  queue[append_idx].cwp_idx = mbmi->cwp_idx;
   if (count < REF_MV_BANK_SIZE) {
     ++ref_mv_bank->rmb_count[rmb_list_index];
   } else {

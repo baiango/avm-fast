@@ -761,7 +761,8 @@ static AVM_INLINE void search_norestore_visitor(
 static int64_t count_wienerns_bits(
     int plane, const ModeCosts *mode_costs,
     const WienerNonsepInfo *wienerns_info, const WienerNonsepInfoBank *bank,
-    const WienernsFilterParameters *nsfilter_params, int wiener_class_id) {
+    const WienernsFilterParameters *nsfilter_params, int wiener_class_id,
+    int64_t bit_limit) {
   (void)mode_costs;
   int is_uv = (plane != AVM_PLANE_Y);
   int64_t bits = 0;
@@ -786,6 +787,7 @@ static int64_t count_wienerns_bits(
       if (match) break;
     }
     bits += mode_costs->merged_param_cost[equal_ref];
+    if (bits > bit_limit) return bits;
     skip_filter_write_for_class[c_id] = equal_ref;
     ref_for_class[c_id] = ref;
   }
@@ -837,6 +839,7 @@ static int64_t count_wienerns_bits(
     for (int i = 0; i < nsfilter_params->nsubsets - 1; ++i) {
       const int filter_length_bit = (s_ > 0);
       bits += length_cost[is_uv][filter_length_bit];
+      if (bits > bit_limit) return bits;
       if (!filter_length_bit) break;
       s_--;
     }
@@ -859,6 +862,7 @@ static int64_t count_wienerns_bits(
       }
       assert(is_uv);
       bits += uv_sym_cost[sym];
+      if (bits > bit_limit) return bits;
     }
 
     for (int i = beg_feat; i < end_feat; ++i) {
@@ -874,6 +878,7 @@ static int64_t count_wienerns_bits(
               wienerns_coeffs[i - beg_feat][WIENERNS_MIN_ID],
           cost_4part[wienerns_coeffs[i - beg_feat][WIENERNS_PAR_ID]],
           wienerns_coeffs[i - beg_feat][WIENERNS_BIT_ID], AV2_PROB_COST_SHIFT);
+      if (bits > bit_limit) return bits;
       if (sym && is_asym_coeff) {
         // Don't code symmetrical taps
         assert(wienerns_info_nsfilter[i + 1] == wienerns_info_nsfilter[i]);
@@ -884,10 +889,11 @@ static int64_t count_wienerns_bits(
   return bits;
 }
 
-static int64_t count_wienerns_bits_set(
+static int64_t count_wienerns_bits_set_limit(
     int plane, const ModeCosts *mode_costs, WienerNonsepInfo *info,
     const WienerNonsepInfoBank *bank,
-    const WienernsFilterParameters *nsfilter_params, int wiener_class_id) {
+    const WienernsFilterParameters *nsfilter_params, int wiener_class_id,
+    int64_t bit_limit) {
   // TODO: Add match_indices bits when needed.
   int64_t total_bits = 0;
   int c_id_begin = 0;
@@ -902,17 +908,35 @@ static int64_t count_wienerns_bits_set(
     for (int ref = 0;
          ref < AVMMAX(1, bank ? bank->bank_size_for_class[c_id] : 0); ++ref) {
       info->bank_ref_for_class[c_id] = ref;
-      const int64_t bits = count_wienerns_bits(plane, mode_costs, info, bank,
-                                               nsfilter_params, c_id);
+      int64_t ceiling = best_bits;
+      if (bit_limit != INT64_MAX) {
+        const int64_t remaining = bit_limit - total_bits;
+        if (remaining < ceiling) ceiling = remaining;
+      }
+      const int64_t bits = count_wienerns_bits(
+          plane, mode_costs, info, bank, nsfilter_params, c_id, ceiling);
       if (bits < best_bits) {
         best_bits = bits;
         best_ref = ref;
       }
     }
+    if (best_bits > bit_limit - total_bits) {
+      info->bank_ref_for_class[c_id] = AVMMAX(0, best_ref);
+      return best_bits;
+    }
     total_bits += best_bits;
     info->bank_ref_for_class[c_id] = AVMMAX(0, best_ref);
   }
   return total_bits;
+}
+
+static int64_t count_wienerns_bits_set(
+    int plane, const ModeCosts *mode_costs, WienerNonsepInfo *info,
+    const WienerNonsepInfoBank *bank,
+    const WienernsFilterParameters *nsfilter_params, int wiener_class_id) {
+  return count_wienerns_bits_set_limit(plane, mode_costs, info, bank,
+                                       nsfilter_params, wiener_class_id,
+                                       INT64_MAX);
 }
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
@@ -1454,9 +1478,9 @@ static BestMatchResults find_best_match_for_class(
                            nopcw);
     av2_upd_to_wienerns_bank(bank, bank_ref, &tmp_filter, class_id);
     bank->bank_size_for_class[class_id] = 1;
-    const int64_t score =
-        count_wienerns_bits_set(rsc->plane, &rsc->x->mode_costs, filter, bank,
-                                nsfilter_params, class_id);
+    const int64_t score = count_wienerns_bits_set_limit(
+        rsc->plane, &rsc->x->mode_costs, filter, bank, nsfilter_params,
+        class_id, best_scr);
     if (score < best_scr) {
       best_scr = score;
       best_filter_index = filter_index;
@@ -2155,7 +2179,8 @@ double set_cand_merge_sse_and_bits(
       assert(is_equal >= 0);  // Must exist in bank
       const int merge_bits = (int)count_wienerns_bits(
           is_uv, &x->mode_costs, &old_rusi->wienerns_info,
-          &old_unit->ref_wienerns_bank, nsfilter_params, ALL_WIENERNS_CLASSES);
+          &old_unit->ref_wienerns_bank, nsfilter_params, ALL_WIENERNS_CLASSES,
+          INT64_MAX);
       assert(merge_bits == count_wienerns_bits_set(
                                is_uv, &x->mode_costs, &old_rusi->wienerns_info,
                                &old_unit->ref_wienerns_bank, nsfilter_params,

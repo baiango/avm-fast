@@ -3492,6 +3492,51 @@ static void build_inter_predictors_8x8_and_bigger(
           : use_border_aware_compound(cm, xd, mi) && mi->cwp_idx == CWP_EQUAL &&
                 cm->features.enable_imp_msk_bld;
 
+  if (is_compound && !tip_ref_frame && !is_intrabc &&
+      !use_optflow_refinement && !use_bacp && xd->bd <= 12 &&
+      mi->interinter_comp.type == COMPOUND_AVERAGE &&
+      get_cwp_idx(mi) == CWP_EQUAL && !mi->refinemv_flag &&
+      !mi->bawp_flag[0] && !mi->bawp_flag[1] &&
+      mi->motion_mode == SIMPLE_TRANSLATION && !is_global[0] &&
+      !is_global[1] && !av2_is_scaled(xd->block_ref_scale_factors[0]) &&
+      !av2_is_scaled(xd->block_ref_scale_factors[1])) {
+    InterPredParams ip[2];
+    SubpelParams sp[2];
+    uint16_t *src[2];
+    int src_stride[2];
+    int ok = 1;
+    for (int ref = 0; ref < 2; ++ref) {
+      const struct scale_factors *const sf = xd->block_ref_scale_factors[ref];
+      struct buf_2d *const pre_buf = &pd->pre[ref];
+      av2_init_inter_params(&ip[ref], bw, bh, pre_y, pre_x, pd->subsampling_x,
+                            pd->subsampling_y, xd->bd, mi->use_intrabc[0], sf,
+                            pre_buf, mi->interp_fltr);
+      ip[ref].original_pu_width = pu_width;
+      ip[ref].original_pu_height = pu_height;
+      av2_init_comp_mode(&ip[ref]);
+      ip[ref].conv_params = get_conv_params_no_round(
+          ref, plane, xd->tmp_conv_dst, MAX_SB_SIZE, 1, xd->bd);
+      const MV mv = mi_mv[ref];
+      const MV mv_1_16th_pel = convert_mv_to_1_16th_pel(&mv);
+      calc_subpel_params_func(&mv_1_16th_pel, &ip[ref], xd, mi_x, mi_y, ref, 1,
+                              mc_buf, &src[ref], &sp[ref], &src_stride[ref]);
+      if (has_scale(sp[ref].xs, sp[ref].ys) || sp[ref].subpel_x != 0 ||
+          sp[ref].subpel_y != 0) {
+        ok = 0;
+      }
+    }
+    if (ok) {
+      for (int y = 0; y < bh; ++y) {
+        const uint16_t *s0 = src[0] + y * src_stride[0];
+        const uint16_t *s1 = src[1] + y * src_stride[1];
+        uint16_t *d = dst + y * dst_stride;
+        for (int x = 0; x < bw; ++x) {
+          d[x] = (uint16_t)((s0[x] + s1[x] + 1) >> 1);
+        }
+      }
+      return;
+    }
+  }
   PadBlock warp_bd_box_mem[MAX_WARP_BD_SQ];
   assert(IMPLIES(singleref_for_compound, !is_compound));
   for (int ref = 0; ref < 1 + is_compound; ++ref) {

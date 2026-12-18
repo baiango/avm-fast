@@ -134,6 +134,153 @@ static int64_t sse_plane_rows(const uint16_t *src, int src_stride,
   return total;
 }
 
+// Copy one row of the unfiltered plane into the backup while scoring the
+// source error over the same samples. The accumulation schedule matches
+// sse_row so the resulting SSE is identical.
+static uint64_t sse_and_copy_row(const uint16_t *src, const uint16_t *cur,
+                                 uint16_t *backup, int width) {
+  uint64_t row_sse = 0;
+  int x = 0;
+#if defined(__aarch64__)
+  while (x + 16 <= width) {
+    const int x_end = AVMMIN(width, x + 1024);
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    while (x + 32 <= x_end) {
+      const uint16x8_t c0 = vld1q_u16(cur + x);
+      const uint16x8_t c1 = vld1q_u16(cur + x + 8);
+      const uint16x8_t c2 = vld1q_u16(cur + x + 16);
+      const uint16x8_t c3 = vld1q_u16(cur + x + 24);
+      vst1q_u16(backup + x, c0);
+      vst1q_u16(backup + x + 8, c1);
+      vst1q_u16(backup + x + 16, c2);
+      vst1q_u16(backup + x + 24, c3);
+      const int16x8_t ds0 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(src + x)),
+          vreinterpretq_s16_u16(c0));
+      const int16x8_t ds1 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(src + x + 8)),
+          vreinterpretq_s16_u16(c1));
+      const int16x8_t ds2 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(src + x + 16)),
+          vreinterpretq_s16_u16(c2));
+      const int16x8_t ds3 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(src + x + 24)),
+          vreinterpretq_s16_u16(c3));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds2), vget_low_s16(ds2));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds2), vget_high_s16(ds2));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds3), vget_low_s16(ds3));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds3), vget_high_s16(ds3));
+      x += 32;
+    }
+    if (x + 16 <= x_end) {
+      const uint16x8_t c0 = vld1q_u16(cur + x);
+      const uint16x8_t c1 = vld1q_u16(cur + x + 8);
+      vst1q_u16(backup + x, c0);
+      vst1q_u16(backup + x + 8, c1);
+      const int16x8_t ds0 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(src + x)),
+          vreinterpretq_s16_u16(c0));
+      const int16x8_t ds1 = vsubq_s16(
+          vreinterpretq_s16_u16(vld1q_u16(src + x + 8)),
+          vreinterpretq_s16_u16(c1));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds0), vget_low_s16(ds0));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds0), vget_high_s16(ds0));
+      acc0 = vmlal_s16(acc0, vget_low_s16(ds1), vget_low_s16(ds1));
+      acc1 = vmlal_s16(acc1, vget_high_s16(ds1), vget_high_s16(ds1));
+      x += 16;
+    }
+    row_sse += (uint64_t)vaddlvq_s32(acc0) + (uint64_t)vaddlvq_s32(acc1);
+  }
+#endif
+  for (; x < width; x++) {
+    const uint16_t c = cur[x];
+    backup[x] = c;
+    const int diff = (int)src[x] - (int)c;
+    row_sse += (uint64_t)(diff * diff);
+  }
+  return row_sse;
+}
+
+// Snapshot an unfiltered plane into backup while accumulating its active-region
+// SSE against sd in the same pass.
+static int64_t snapshot_and_sse_plane(const YV12_BUFFER_CONFIG *sd,
+                                      const YV12_BUFFER_CONFIG *buf,
+                                      YV12_BUFFER_CONFIG *backup, int plane) {
+  const uint16_t *src;
+  int src_stride, crop_w, crop_h;
+  const uint16_t *cur;
+  int cur_stride;
+  uint16_t *bkp;
+  int bkp_stride;
+  int copy_w, copy_h;
+  switch (plane) {
+    case AVM_PLANE_Y:
+      src = sd->y_buffer;
+      src_stride = sd->y_stride;
+      crop_w = sd->y_crop_width;
+      crop_h = sd->y_crop_height;
+      cur = buf->y_buffer;
+      cur_stride = buf->y_stride;
+      bkp = backup->y_buffer;
+      bkp_stride = backup->y_stride;
+      copy_w = buf->y_width;
+      copy_h = buf->y_height;
+      break;
+    case AVM_PLANE_U:
+      src = sd->u_buffer;
+      src_stride = sd->uv_stride;
+      crop_w = sd->uv_crop_width;
+      crop_h = sd->uv_crop_height;
+      cur = buf->u_buffer;
+      cur_stride = buf->uv_stride;
+      bkp = backup->u_buffer;
+      bkp_stride = backup->uv_stride;
+      copy_w = buf->uv_width;
+      copy_h = buf->uv_height;
+      break;
+    case AVM_PLANE_V:
+      src = sd->v_buffer;
+      src_stride = sd->uv_stride;
+      crop_w = sd->uv_crop_width;
+      crop_h = sd->uv_crop_height;
+      cur = buf->v_buffer;
+      cur_stride = buf->uv_stride;
+      bkp = backup->v_buffer;
+      bkp_stride = backup->uv_stride;
+      copy_w = buf->uv_width;
+      copy_h = buf->uv_height;
+      break;
+    default:
+      assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
+      return 0;
+  }
+  int64_t total = 0;
+  const int shared = AVMMIN(crop_w, copy_w);
+  for (int y = 0; y < copy_h; y++) {
+    const uint16_t *srow = src + y * src_stride;
+    const uint16_t *crow = cur + y * cur_stride;
+    uint16_t *brow = bkp + y * bkp_stride;
+    if (y < crop_h) {
+      total += (int64_t)sse_and_copy_row(srow, crow, brow, shared);
+      if (crop_w > shared) {
+        total += (int64_t)sse_row(srow + shared, crow + shared, crop_w - shared);
+      }
+      if (copy_w > shared) {
+        memcpy(brow + shared, crow + shared,
+               (size_t)(copy_w - shared) * sizeof(*brow));
+      }
+    } else {
+      memcpy(brow, crow, (size_t)copy_w * sizeof(*brow));
+    }
+  }
+  return total;
+}
+
 static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
                                      int crop_w, int crop_h, uint16_t *dst,
                                      int dst_stride, const uint16_t *backup,
@@ -686,8 +833,15 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     int64_t zero_filter_sse[MAX_MB_PLANE] = { 0 };
     int64_t best_filter_sse[MAX_MB_PLANE] = { 0 };
 
-    int64_t no_deblocking_sse =
-        get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, AVM_PLANE_Y);
+    int64_t no_deblocking_sse;
+    if (!cm->bru.enabled) {
+      no_deblocking_sse = snapshot_and_sse_plane(
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y);
+    } else {
+      yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y);
+      no_deblocking_sse = get_sse_plane_active_region(
+          cm, sd, &cm->cur_frame->buf, AVM_PLANE_Y);
+    }
     zero_filter_sse[AVM_PLANE_Y] = no_deblocking_sse;
     no_deblocking_cost[AVM_PLANE_Y] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
         cpi->td.mb.rdmult, 0, no_deblocking_sse, bit_depth);
@@ -727,8 +881,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     trial_cache.reject_count = 0;
 
     // luma
-    // Snapshot the unfiltered luma plane once; every trial restores it.
-    yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y);
+    // The unfiltered luma plane was snapshotted with its no-deblocking SSE.
     // both directions same offset
     int offset = search_filter_offsets(
         sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
@@ -803,9 +956,14 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
 
       for (int plane = AVM_PLANE_U; plane < num_planes; ++plane) {
         // Snapshot the unfiltered chroma plane once for both passes.
-        yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, plane);
-        no_deblocking_sse =
-            get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
+        if (!cm->bru.enabled) {
+          no_deblocking_sse = snapshot_and_sse_plane(
+              sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+        } else {
+          yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+          no_deblocking_sse =
+              get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
+        }
         zero_filter_sse[plane] = no_deblocking_sse;
         no_deblocking_cost[plane] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
             cpi->td.mb.rdmult * CHROMA_LAMBDA_MULT, 0, no_deblocking_sse,

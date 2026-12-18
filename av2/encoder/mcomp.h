@@ -82,7 +82,6 @@ typedef struct {
   const int *sign_cost_grid;
   const int (*amvd_index_mag_cost)[MAX_AMVD_INDEX + 1];
   const int (*amvd_index_sign_cost)[2];
-  const int *amvd_last_upper;
   MvSmallCostEntry *small_cost_cache;
   const uint32_t *small_cost_gen;
   int sad_proxy_q1;
@@ -754,11 +753,9 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
   if (mv_costs) {
     cost_view->amvd_index_mag_cost = mv_costs->amvd_index_mag_cost;
     cost_view->amvd_index_sign_cost = mv_costs->amvd_index_sign_cost;
-    cost_view->amvd_last_upper = mv_costs->amvd_last_upper;
   } else {
     cost_view->amvd_index_mag_cost = NULL;
     cost_view->amvd_index_sign_cost = NULL;
-    cost_view->amvd_last_upper = NULL;
   }
   if (!is_ibc_cost && mv_costs) {
     cost_view->sad_proxy_q1 = mv_costs->sad_proxy_q1[pb_mv_precision];

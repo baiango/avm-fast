@@ -1175,8 +1175,6 @@ typedef struct {
   int amvd_index_mag_cost[MAX_AMVD_INDEX + 1][MAX_AMVD_INDEX + 1];
   /*! costs to code amvd mvd sign. */
   int amvd_index_sign_cost[2][2];
-  /*! Collapsed upper-envelope prices for the rare last AMVD axis index. */
-  int amvd_last_upper[2];
 
   /*! Costs for coding the sign components. */
   int nmv_sign_cost[2][2];

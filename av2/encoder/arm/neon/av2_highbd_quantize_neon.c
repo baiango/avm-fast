@@ -24,11 +24,11 @@
 // Coefficients are processed in raster order; eob is accumulated with iscan,
 // which is equivalent to the scan-order loop in the C implementation.
 
-#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_QUANT, V_DEQUANT, LOG_SCALE)    \
+#define QUANTIZE_FP_CHUNK4(IDX, V_ROUND, V_MULT, V_DEQUANT, LOG_SCALE)     \
   do {                                                                     \
     const intptr_t idx_ = (IDX);                                           \
     const int32x4_t round_ = (V_ROUND);                                    \
-    const int32x4_t quant_ = (V_QUANT);                                    \
+    const int32x4_t mult_ = (V_MULT);                                      \
     const int32x4_t dequant_ = (V_DEQUANT);                                \
     const int32x4_t coeff_ = vld1q_s32(coeff_ptr + idx_);                  \
     const int32x4_t sign_ = vshrq_n_s32(coeff_, 31);                       \
@@ -56,13 +56,7 @@
     } else {                                                               \
       const int32x4_t sum_ = vaddq_s32(abs_coeff_, round_);                \
       min_sum_acc = vminq_s32(min_sum_acc, sum_);                          \
-      const int64x2_t q_lo_ = vshrq_n_s64(                                 \
-          vmull_s32(vget_low_s32(sum_), vget_low_s32(quant_)),             \
-          16 - (LOG_SCALE) + QUANT_FP_BITS);                               \
-      const int64x2_t q_hi_ = vshrq_n_s64(                                 \
-          vmull_s32(vget_high_s32(sum_), vget_high_s32(quant_)),           \
-          16 - (LOG_SCALE) + QUANT_FP_BITS);                               \
-      int32x4_t abs_q_ = vcombine_s32(vmovn_s64(q_lo_), vmovn_s64(q_hi_)); \
+      int32x4_t abs_q_ = vqdmulhq_s32(sum_, mult_);                        \
       abs_q_ = vreinterpretq_s32_u32(                                      \
           vandq_u32(vreinterpretq_u32_s32(abs_q_), keep_));                \
       const int64x2_t dp_lo_ =                                             \
@@ -111,7 +105,11 @@ void av2_highbd_quantize_fp_neon(
        in int32. External/odd parameter ranges fall back to C. */           \
     const int32_t round_half =                                             \
         (LOG_SCALE) > 0 ? (1 << ((LOG_SCALE) - 1)) : 0;                     \
+    const int mult_shift = 31 - shift;                                      \
     if ((LOG_SCALE) < 0 || round_ptr[0] < 0 || round_ptr[1] < 0 ||          \
+        quant_ptr[0] < 0 || quant_ptr[1] < 0 ||                             \
+        (((int64_t)quant_ptr[0] << mult_shift) > INT32_MAX) ||              \
+        (((int64_t)quant_ptr[1] << mult_shift) > INT32_MAX) ||              \
         ((LOG_SCALE) > 0 &&                                                \
          (round_ptr[0] > INT32_MAX - round_half ||                          \
           round_ptr[1] > INT32_MAX - round_half))) {                        \
@@ -134,18 +132,20 @@ void av2_highbd_quantize_fp_neon(
     const int32_t log_round1 =                                              \
         ROUND_POWER_OF_TWO(round_ptr[1], (LOG_SCALE));                      \
     const int32x4_t ac_round = vdupq_n_s32(log_round1);                     \
-    const int32x4_t ac_quant = vdupq_n_s32(quant_ptr[1]);                   \
+    const int32x4_t ac_mult = vdupq_n_s32(                                  \
+        (int32_t)((int64_t)quant_ptr[1] << mult_shift));                    \
     const int32x4_t ac_dequant = vdupq_n_s32(dequant_ptr[1]);               \
     intptr_t i = 0;                                                         \
     if (n_coeffs >= 4) {                                                    \
       const int32x4_t round = vsetq_lane_s32(log_round0, ac_round, 0);      \
-      const int32x4_t quant = vsetq_lane_s32(quant_ptr[0], ac_quant, 0);    \
+      const int32x4_t mult = vsetq_lane_s32(                                  \
+          (int32_t)((int64_t)quant_ptr[0] << mult_shift), ac_mult, 0);      \
       const int32x4_t dequant =                                             \
           vsetq_lane_s32(dequant_ptr[0], ac_dequant, 0);                    \
-      QUANTIZE_FP_CHUNK4(0, round, quant, dequant, LOG_SCALE);              \
+      QUANTIZE_FP_CHUNK4(0, round, mult, dequant, LOG_SCALE);              \
       i = 4;                                                                \
       for (; i + 4 <= n_coeffs; i += 4) {                                   \
-        QUANTIZE_FP_CHUNK4(i, ac_round, ac_quant, ac_dequant, LOG_SCALE);   \
+        QUANTIZE_FP_CHUNK4(i, ac_round, ac_mult, ac_dequant, LOG_SCALE);   \
       }                                                                     \
     }                                                                       \
     if (vminvq_s32(min_sum_acc) < 0) {                                      \

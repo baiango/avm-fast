@@ -141,6 +141,7 @@ typedef struct {
   uint16_t blk_skip_off[MAX_MB_PLANE];
   uint16_t tx_type_off;
   uint16_t cctx_type_off;
+  uint16_t maps_buf_size;
   uint16_t coeff_meta_size;
   uint16_t eobs_off[MAX_MB_PLANE];
   uint16_t bobs_off[MAX_MB_PLANE];
@@ -163,25 +164,25 @@ static void init_pmc_layouts(void) {
         const bool inline_small_maps =
             num_blk <= 16 && num_blk_chroma <= 16;
         layout->inline_small_maps = (uint8_t)inline_small_maps;
+        size_t offset =
+            inline_small_maps ? align_map_offset(sizeof(PICK_MODE_CONTEXT)) : 0;
+        for (int i = 0; i < num_planes; ++i) {
+          const int n = (i == 0) ? num_blk : num_blk_chroma;
+          layout->blk_skip_off[i] = (uint16_t)offset;
+          offset += (size_t)n;
+        }
+        offset = align_map_offset(offset);
+        layout->tx_type_off = (uint16_t)offset;
+        offset += (size_t)num_blk * sizeof(TX_TYPE);
+        offset = align_map_offset(offset);
+        layout->cctx_type_off = (uint16_t)offset;
+        offset += (size_t)num_blk_chroma * sizeof(CctxType);
         if (inline_small_maps) {
-          size_t offset = align_map_offset(sizeof(PICK_MODE_CONTEXT));
-          for (int i = 0; i < num_planes; ++i) {
-            const int n = (i == 0) ? num_blk : num_blk_chroma;
-            layout->blk_skip_off[i] = (uint16_t)offset;
-            offset += (size_t)n;
-          }
-          offset = align_map_offset(offset);
-          layout->tx_type_off = (uint16_t)offset;
-          offset += (size_t)num_blk * sizeof(TX_TYPE);
-          offset = align_map_offset(offset);
-          layout->cctx_type_off = (uint16_t)offset;
-          offset += (size_t)num_blk_chroma * sizeof(CctxType);
           layout->ctx_alloc_size = (uint16_t)offset;
+          layout->maps_buf_size = 0;
         } else {
           layout->ctx_alloc_size = (uint16_t)sizeof(PICK_MODE_CONTEXT);
-          layout->tx_type_off = 0;
-          layout->cctx_type_off = 0;
-          for (int i = 0; i < num_planes; ++i) layout->blk_skip_off[i] = 0;
+          layout->maps_buf_size = (uint16_t)offset;
         }
         size_t coeff_meta_size = 0;
         for (int i = 0; i < num_planes; ++i) {
@@ -296,19 +297,17 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   ctx->num_4x4_blk = num_blk;
   ctx->num_4x4_blk_chroma = num_blk_chroma;
 
-  if (inline_small_maps) {
-    uint8_t *const ctx_base = (uint8_t *)ctx;
-    for (int i = 0; i < num_planes; ++i)
-      ctx->blk_skip[i] = ctx_base + layout->blk_skip_off[i];
-    ctx->tx_type_map = (TX_TYPE *)(ctx_base + layout->tx_type_off);
-    ctx->cctx_type_map = (CctxType *)(ctx_base + layout->cctx_type_off);
-  } else {
-    AVM_CHECK_MEM_ERROR(&error, ctx->tx_type_map,
-                        avm_calloc(num_blk, sizeof(*ctx->tx_type_map)));
-    AVM_CHECK_MEM_ERROR(
-        &error, ctx->cctx_type_map,
-        avm_calloc(num_blk_chroma, sizeof(*ctx->cctx_type_map)));
+  uint8_t *maps_base = (uint8_t *)ctx;
+  if (!inline_small_maps) {
+    AVM_CHECK_MEM_ERROR(&error, ctx->maps_buf,
+                        avm_memalign(32, layout->maps_buf_size));
+    memset(ctx->maps_buf, 0, layout->maps_buf_size);
+    maps_base = ctx->maps_buf;
   }
+  for (int i = 0; i < num_planes; ++i)
+    ctx->blk_skip[i] = maps_base + layout->blk_skip_off[i];
+  ctx->tx_type_map = (TX_TYPE *)(maps_base + layout->tx_type_off);
+  ctx->cctx_type_map = (CctxType *)(maps_base + layout->cctx_type_off);
 
   // Coallocate all per-plane coefficient metadata so node churn performs one
   // large aligned allocation instead of 3 * num_planes small ones.
@@ -322,12 +321,6 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
     ctx->eobs[i] = (uint16_t *)(coeff_meta + layout->eobs_off[i]);
     ctx->bobs[i] = (uint16_t *)(coeff_meta + layout->bobs_off[i]);
     ctx->txb_entropy_ctx[i] = coeff_meta + layout->txb_entropy_off[i];
-    if (!inline_small_maps) {
-      const int num_blk_plane = (i == 0) ? num_blk : num_blk_chroma;
-      AVM_CHECK_MEM_ERROR(&error, ctx->blk_skip[i],
-                          avm_calloc(num_blk_plane,
-                                     sizeof(*ctx->blk_skip[i])));
-    }
   }
 
   // Palette index maps are allocated lazily by av2_pmc_ensure_palette_maps()
@@ -381,9 +374,8 @@ void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   const bool maps_inline =
       ctx->num_4x4_blk <= 16 && ctx->num_4x4_blk_chroma <= 16;
   if (!maps_inline) {
-    for (int i = 0; i < MAX_MB_PLANE; ++i) avm_free(ctx->blk_skip[i]);
-    avm_free(ctx->tx_type_map);
-    avm_free(ctx->cctx_type_map);
+    avm_free(ctx->maps_buf);
+    ctx->maps_buf = NULL;
   }
   for (int i = 0; i < MAX_MB_PLANE; ++i) ctx->blk_skip[i] = NULL;
   ctx->tx_type_map = NULL;

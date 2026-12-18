@@ -430,20 +430,6 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
 
   int start_lsb = (MV_PRECISION_ONE_EIGHTH_PEL - precision);
 
-  if (is_ibc) {
-    for (int i = 0; i < 2; i++) {
-      dv_costs->dv_sign_cost[precision][i][0] = av2_cost_literal(1);
-      dv_costs->dv_sign_cost[precision][i][1] = av2_cost_literal(1);
-    }
-  }
-
-  if (!is_ibc) {
-    for (int i = 0; i < 2; i++) {
-      mv_costs->nmv_sign_cost[i][0] = av2_cost_literal(1);
-      mv_costs->nmv_sign_cost[i][1] = av2_cost_literal(1);
-    }
-  }
-
   // The shell-cost table is a pure function of the nmv_context and the
   // precision.  The per-SB/frame refresh calls it again even though the
   // context often has not changed since the last build, so reuse the table
@@ -454,6 +440,21 @@ void av2_build_vq_nmv_cost_table(MvCosts *mv_costs, const nmv_context *ctx,
       is_ibc ? &dv_costs->shell_cost_valid[precision]
              : &mv_costs->shell_cost_valid[precision];
   if (*shell_cost_valid && !memcmp(shell_cost_ctx, ctx, sizeof(*ctx))) return;
+
+  // Literal sign prices are constant; populate them only when this cache slot
+  // is (re)built. Cloned workers copy the sign arrays with the context cache.
+  if (is_ibc) {
+    for (int i = 0; i < 2; i++) {
+      dv_costs->dv_sign_cost[precision][i][0] = av2_cost_literal(1);
+      dv_costs->dv_sign_cost[precision][i][1] = av2_cost_literal(1);
+    }
+  }
+  if (!is_ibc) {
+    for (int i = 0; i < 2; i++) {
+      mv_costs->nmv_sign_cost[i][0] = av2_cost_literal(1);
+      mv_costs->nmv_sign_cost[i][1] = av2_cost_literal(1);
+    }
+  }
 
   // The cached table already owns the column-index prices for this precision;
   // only convert them when a miss actually rebuilds the table.

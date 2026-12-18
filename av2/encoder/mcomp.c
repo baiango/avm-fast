@@ -1377,15 +1377,6 @@ static INLINE int mv_err_cost(const MV mv,
 // Returns the cost of using the current mv during the motion search. This is
 // only used during full pixel motion search when sad is used as the error
 // metric
-static INLINE int ws17_item165_enabled(void) {
-  static int enabled = -1;
-  if (enabled < 0) {
-    const char *const e = getenv("AV2_APPROX_165");
-    enabled = e ? (atoi(e) != 0) : 1;
-  }
-  return enabled;
-}
-
 static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
                                  const MV_COST_PARAMS *mv_cost_params) {
   MV this_mv = { GET_MV_SUBPEL(mv.row), GET_MV_SUBPEL(mv.col) };
@@ -1408,26 +1399,13 @@ static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
   const MV_COST_TYPE mv_cost_type = mv_cost_params->mv_cost_type;
 
   switch (mv_cost_type) {
-    case MV_COST_ENTROPY: {
-      const MvCostView *const view = &mv_cost_params->mv_cost_view;
-      const int start_lsb =
-          (MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision);
-      const int shell_index = (abs_diff.row + abs_diff.col) >> start_lsb;
-      if (ws17_item165_enabled() && view->sad_proxy_slope_q16 > 0 &&
-          shell_index > 2 * MV_SHORT_COL_COST_MAX) {
-        int proxy = view->sad_proxy_p1;
-        const int delta = shell_index - view->sad_proxy_q1;
-        proxy += (int)(((int64_t)delta * view->sad_proxy_slope_q16) >> 16);
-        if (proxy < 0) proxy = 0;
-        return ROUND_POWER_OF_TWO((unsigned)proxy * sad_per_bit,
-                                  AV2_PROB_COST_SHIFT);
-      }
+    case MV_COST_ENTROPY:
       return ROUND_POWER_OF_TWO(
-          (unsigned)get_vq_mvd_cost(diff, pb_mv_precision, view,
+          (unsigned)get_vq_mvd_cost(diff, pb_mv_precision,
+                                    &mv_cost_params->mv_cost_view,
                                     mv_cost_params->is_adaptive_mvd, 1) *
               sad_per_bit,
           AV2_PROB_COST_SHIFT);
-    }
     case MV_COST_L1_LOWRES:
       return (SAD_LAMBDA_LOWRES * (abs_diff.row + abs_diff.col)) >> 3;
     case MV_COST_L1_MIDRES:

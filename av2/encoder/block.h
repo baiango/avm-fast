@@ -1179,12 +1179,6 @@ typedef struct {
   /*! Costs for coding the sign components. */
   int nmv_sign_cost[2][2];
 
-  /*! Manhattan rate proxy for coarse SAD motion search, fitted per
-   * precision from shell-cost quartiles. */
-  int sad_proxy_q1[NUM_MV_PRECISIONS];
-  int sad_proxy_p1[NUM_MV_PRECISIONS];
-  int sad_proxy_slope_q16[NUM_MV_PRECISIONS];
-
   /*! Sum of component sign costs indexed by row then column sign category
    * (0 = negative, 1 = zero, 2 = positive). */
   int nmv_sign_cost_grid[9];

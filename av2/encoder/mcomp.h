@@ -84,9 +84,6 @@ typedef struct {
   const int (*amvd_index_sign_cost)[2];
   MvSmallCostEntry *small_cost_cache;
   const uint32_t *small_cost_gen;
-  int sad_proxy_q1;
-  int sad_proxy_p1;
-  int sad_proxy_slope_q16;
 } MvCostView;
 
 typedef struct {
@@ -756,16 +753,6 @@ static INLINE void bind_mv_cost_view(MvCostView *cost_view,
   } else {
     cost_view->amvd_index_mag_cost = NULL;
     cost_view->amvd_index_sign_cost = NULL;
-  }
-  if (!is_ibc_cost && mv_costs) {
-    cost_view->sad_proxy_q1 = mv_costs->sad_proxy_q1[pb_mv_precision];
-    cost_view->sad_proxy_p1 = mv_costs->sad_proxy_p1[pb_mv_precision];
-    cost_view->sad_proxy_slope_q16 =
-        mv_costs->sad_proxy_slope_q16[pb_mv_precision];
-  } else {
-    cost_view->sad_proxy_q1 = 0;
-    cost_view->sad_proxy_p1 = 0;
-    cost_view->sad_proxy_slope_q16 = 0;
   }
 }
 

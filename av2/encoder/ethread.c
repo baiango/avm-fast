@@ -1205,10 +1205,6 @@ static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
   memcpy(dst->nmv_sign_cost, src->nmv_sign_cost, sizeof(dst->nmv_sign_cost));
   memcpy(dst->nmv_sign_cost_grid, src->nmv_sign_cost_grid,
          sizeof(dst->nmv_sign_cost_grid));
-  memcpy(dst->sad_proxy_q1, src->sad_proxy_q1, sizeof(dst->sad_proxy_q1));
-  memcpy(dst->sad_proxy_p1, src->sad_proxy_p1, sizeof(dst->sad_proxy_p1));
-  memcpy(dst->sad_proxy_slope_q16, src->sad_proxy_slope_q16,
-         sizeof(dst->sad_proxy_slope_q16));
   memcpy(dst->shell_cost_ctx, src->shell_cost_ctx,
          sizeof(dst->shell_cost_ctx));
   memcpy(dst->shell_cost_valid, src->shell_cost_valid,
@@ -1948,10 +1944,6 @@ static AVM_INLINE void copy_tpl_worker_mv_costs(MvCosts *dst,
   memcpy(dst->nmv_sign_cost, src->nmv_sign_cost, sizeof(dst->nmv_sign_cost));
   memcpy(dst->nmv_sign_cost_grid, src->nmv_sign_cost_grid,
          sizeof(dst->nmv_sign_cost_grid));
-  memcpy(dst->sad_proxy_q1, src->sad_proxy_q1, sizeof(dst->sad_proxy_q1));
-  memcpy(dst->sad_proxy_p1, src->sad_proxy_p1, sizeof(dst->sad_proxy_p1));
-  memcpy(dst->sad_proxy_slope_q16, src->sad_proxy_slope_q16,
-         sizeof(dst->sad_proxy_slope_q16));
   memcpy(dst->shell_cost_ctx, src->shell_cost_ctx,
          sizeof(dst->shell_cost_ctx));
   memcpy(dst->shell_cost_valid, src->shell_cost_valid,

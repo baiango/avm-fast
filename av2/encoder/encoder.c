@@ -2996,6 +2996,7 @@ typedef struct {
   const int *blk_id_mult;
   int64_t *total_flg;
   int16_t *err_qp[GDF_RDO_QP_NUM];
+  int nonboosted;
   int *next_block;
   int worker;
 } GdfEvalCtx;
@@ -3326,7 +3327,8 @@ static void gdf_inference_pair_unit(
     const int rec_stride, uint16_t *const *gdf_lap_pnt,
     const int gdf_lap_stride, const uint32_t *gdf_cls_pnt,
     const int gdf_cls_stride, int16_t *err_pnt0, int16_t *err_pnt1,
-    const int err_stride, const int pxl_shift, const int ref_dst_idx) {
+    const int err_stride, const int pxl_shift, const int ref_dst_idx,
+    const int k_limit) {
   const int blk_height = i_max - i_min;
   const int blk_width = j_max - j_min;
 #if defined(__aarch64__)
@@ -3442,7 +3444,7 @@ static void gdf_inference_pair_unit(
         int32x4_t a1_1_lo = vdupq_n_s32(0), a1_1_hi = vdupq_n_s32(0);
         int32x4_t a1_2_lo = vdupq_n_s32(0), a1_2_hi = vdupq_n_s32(0);
 
-        for (int k = 0; k < GDF_OPTS_INP_TOT; k++) {
+        for (int k = 0; k < k_limit; k++) {
           int16x8_t inp0, inp1;
           if (k < GDF_NET_INP_REC_NUM) {
             const uint16_t *s_fwd =
@@ -3706,12 +3708,21 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
         uint64_t sig = 1469598103934665603ULL;
         const int u_h = i_max - i_min;
         const int u_w = j_max - j_min;
+        int rec_min = 65535, rec_max = 0;
         for (int r = 0; r < u_h; r += 2) {
           const uint16_t *row = win_inf + r * ws;
           for (int c = 0; c < u_w; c += 2) {
-            sig = (sig ^ (uint64_t)(row[c] >> 2)) * 1099511628211ULL;
+            const uint16_t v = row[c];
+            if (v < rec_min) rec_min = v;
+            if (v > rec_max) rec_max = v;
+            sig = (sig ^ (uint64_t)(v >> 2)) * 1099511628211ULL;
           }
         }
+        const int bd_shift = AVMMAX(AVMMIN(ctx->bit_depth, 10) - 8, 0);
+        const int low_contrast =
+            ctx->nonboosted && (rec_max - rec_min <= (16 << bd_shift));
+        const int k_limit =
+            low_contrast ? GDF_NET_INP_REC_NUM : GDF_OPTS_INP_TOT;
         const int adjacent =
             have_prev && prev_i_max - prev_i_min == u_h &&
             prev_j_max - prev_j_min == u_w &&
@@ -3729,7 +3740,7 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
                 qp1 + ctx->qp_idx_base, win_inf, ws, gi->lap_ptr,
                 gi->lap_stride, gi->cls_ptr, gi->cls_stride, ctx->err_qp[qp0],
                 ctx->err_qp[qp1], gi->err_stride, ctx->pxl_shift,
-                ctx->ref_dst_idx);
+                ctx->ref_dst_idx, k_limit);
           }
           int64_t *flg_ptrs0[GDF_RDO_SCALE_NUM];
           int64_t *flg_ptrs1[GDF_RDO_SCALE_NUM];
@@ -3956,6 +3967,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
         c->err_qp[q] = worker_err_qp +
                        ((size_t)t * GDF_RDO_QP_NUM + q) * gdf_err_elems;
       }
+      c->nonboosted = !frame_is_kf_gf_arf(cpi);
       c->next_block = &next_block;
       c->worker = t;
     }
@@ -4034,6 +4046,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     for (int q = 0; q < GDF_RDO_QP_NUM; q++) {
       ctx.err_qp[q] = serial_err_qp + (size_t)q * gdf_err_elems;
     }
+    ctx.nonboosted = !frame_is_kf_gf_arf(cpi);
     for (int i = 0; i < num_blocks; i++) {
       gdf_eval_block(&ctx, &blocks[i]);
     }

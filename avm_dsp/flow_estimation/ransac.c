@@ -458,15 +458,8 @@ static bool is_better_motion(const RANSAC_MOTION *motion_a,
 static const double identity_model_params[MAX_PARAMDIM] = { 0.0, 0.0, 1.0,
                                                             0.0, 0.0, 1.0 };
 
-static int compare_double_asc(const void *a, const void *b) {
-  const double da = *(const double *)a;
-  const double db = *(const double *)b;
-  return (da > db) - (da < db);
-}
-
 // Returns true on success, false on error
 static bool ransac_internal(const Correspondence *matched_points, int npoints,
-                            int frame_width, int frame_height,
                             MotionModel *motion_models, int num_desired_motions,
                             const RansacModelInfo *model_info,
                             bool *mem_alloc_failed) {
@@ -494,10 +487,6 @@ static bool ransac_internal(const Correspondence *matched_points, int npoints,
     memcpy(motion_models[i].params, identity_model_params,
            MAX_PARAMDIM * sizeof(*(motion_models[i].params)));
     motion_models[i].num_inliers = 0;
-    for (int q = 0; q < 4; ++q) {
-      motion_models[i].quadrant_error[q] = 0.0;
-      motion_models[i].quadrant_count[q] = 0;
-    }
   }
 
   if (npoints < minpts * MINPTS_MULTIPLIER || npoints == 0) {
@@ -657,50 +646,6 @@ static bool ransac_internal(const Correspondence *matched_points, int npoints,
       motion_models[i].inliers[2 * j + 1] = (int)rint(corr->y);
     }
     motion_models[i].num_inliers = motions[i].num_inliers;
-
-    // Measure the spatial dispersion of the reprojection error across the
-    // four frame quadrants, using the final quantized model.
-    if (motions[i].num_inliers > 0) {
-      double *quad_err =
-          (double *)avm_malloc(sizeof(*quad_err) * motions[i].num_inliers);
-      if (quad_err != NULL) {
-        const double prec_inv = 1.0 / (double)(1 << WARPEDMODEL_PREC_BITS);
-        const double tx = motion_models[i].params[0] * prec_inv;
-        const double ty = motion_models[i].params[1] * prec_inv;
-        const double ma = motion_models[i].params[2] * prec_inv;
-        const double mb = motion_models[i].params[3] * prec_inv;
-        const double mc = motion_models[i].params[4] * prec_inv;
-        const double md = motion_models[i].params[5] * prec_inv;
-        const int half_w = frame_width >> 1;
-        const int half_h = frame_height >> 1;
-        for (int q = 0; q < 4; ++q) {
-          int cnt = 0;
-          for (int j = 0; j < motions[i].num_inliers; ++j) {
-            const int index = motions[i].inlier_indices[j];
-            const Correspondence *corr = &matched_points[index];
-            const int qx = corr->x >= half_w ? 1 : 0;
-            const int qy = corr->y >= half_h ? 1 : 0;
-            if (((qy << 1) | qx) != q) continue;
-            const double proj_x = ma * corr->x + mb * corr->y + tx;
-            const double proj_y = mc * corr->x + md * corr->y + ty;
-            const double dx = proj_x - corr->rx;
-            const double dy = proj_y - corr->ry;
-            quad_err[cnt++] = sqrt(dx * dx + dy * dy);
-          }
-          motion_models[i].quadrant_count[q] = cnt;
-          if (cnt > 0) {
-            qsort(quad_err, cnt, sizeof(*quad_err), compare_double_asc);
-            motion_models[i].quadrant_error[q] =
-                (cnt & 1)
-                    ? quad_err[cnt >> 1]
-                    : 0.5 * (quad_err[(cnt >> 1) - 1] + quad_err[cnt >> 1]);
-          } else {
-            motion_models[i].quadrant_error[q] = 0.0;
-          }
-        }
-        avm_free(quad_err);
-      }
-    }
   }
 
 finish_ransac:
@@ -727,16 +672,15 @@ static const RansacModelInfo ransac_model_info[TRANS_TYPES] = {
 
 // Returns true on success, false on error
 bool avm_ransac(const Correspondence *matched_points, int npoints,
-                int frame_width, int frame_height, TransformationType type,
-                MotionModel *motion_models, int num_desired_motions,
-                bool *mem_alloc_failed) {
+                TransformationType type, MotionModel *motion_models,
+                int num_desired_motions, bool *mem_alloc_failed) {
 #if ALLOW_TRANSLATION_MODELS
   assert(type > IDENTITY && type < TRANS_TYPES);
 #else
   assert(type > TRANSLATION && type < TRANS_TYPES);
 #endif  // ALLOW_TRANSLATION_MODELS
 
-  return ransac_internal(matched_points, npoints, frame_width, frame_height,
-                         motion_models, num_desired_motions,
-                         &ransac_model_info[type], mem_alloc_failed);
+  return ransac_internal(matched_points, npoints, motion_models,
+                         num_desired_motions, &ransac_model_info[type],
+                         mem_alloc_failed);
 }

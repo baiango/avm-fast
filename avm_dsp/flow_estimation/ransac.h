@@ -25,9 +25,8 @@ extern "C" {
 #endif
 
 bool avm_ransac(const Correspondence *matched_points, int npoints,
-                int frame_width, int frame_height, TransformationType type,
-                MotionModel *motion_models, int num_desired_motions,
-                bool *mem_alloc_failed);
+                TransformationType type, MotionModel *motion_models,
+                int num_desired_motions, bool *mem_alloc_failed);
 
 #ifdef __cplusplus
 }

@@ -169,17 +169,6 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
         continue;
       }
 
-      if (!frame_is_kf_gf_arf(cpi)) {
-        int high_quadrants = 0;
-        for (int q = 0; q < 4; ++q) {
-          if (motion_models[i].quadrant_count[q] > 0 &&
-              motion_models[i].quadrant_error[q] > 0.75) {
-            high_quadrants++;
-          }
-        }
-        if (high_quadrants >= 3) continue;
-      }
-
       av2_get_shear_params(&tmp_wm_params,
                            get_ref_scale_factors_const(cm, frame));
 

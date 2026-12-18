@@ -49,10 +49,6 @@ typedef struct {
   int32_t params[MAX_PARAMDIM];
   int *inliers;
   int num_inliers;
-  // Median reprojection error (in pixels) of inliers in each frame quadrant,
-  // and the number of inliers in that quadrant.
-  double quadrant_error[4];
-  int quadrant_count[4];
 } MotionModel;
 
 // Data structure to store a single correspondence point during global

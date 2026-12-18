@@ -2033,7 +2033,9 @@ static __attribute__((noinline)) void curvfit_interp(
   const double x_start = -15.5;
   const double x_step = 0.5;
   const double x = (xqr - x_start) / x_step;
-  const int xi = (int)floor(x);
+  // xqr has been clamped to [-14.999999, 15.999999], so x is finite, positive
+  // and well below INT_MAX; truncation matches floor without a rounding op.
+  const int xi = (int)x;
   const double xo = x - xi;
 
   assert(xi > 0);

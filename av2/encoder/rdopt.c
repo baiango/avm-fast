@@ -7584,8 +7584,17 @@ static AVM_INLINE void rd_pick_skip_mode(
   assert(!has_second_drl(mbmi));
   int ref_set = get_drl_refmv_count(cm->features.max_drl_bits, x,
                                     mbmi->ref_frame, this_mode, 0);
+  BUFFER_SET orig_dst;
+  for (int i = 0; i < num_planes; i++) {
+    orig_dst.plane[i] = xd->plane[i].dst.buf;
+    orig_dst.stride[i] = xd->plane[i].dst.stride;
+  }
 
   for (int ref_mv_idx = 0; ref_mv_idx < ref_set; ref_mv_idx++) {
+    for (int i = 0; i < num_planes; i++) {
+      assert(xd->plane[i].dst.buf == orig_dst.plane[i]);
+      assert(xd->plane[i].dst.stride == orig_dst.stride[i]);
+    }
     mbmi->ref_mv_idx[0] = ref_mv_idx;
 
     if (cm->bru.enabled) {
@@ -7638,14 +7647,12 @@ static AVM_INLINE void rd_pick_skip_mode(
       xd->plane[i].pre[1] = yv12_mb[COMPACT_INDEX0_NRS(mbmi->ref_frame[1])][i];
     }
 
-    BUFFER_SET orig_dst;
-    for (int i = 0; i < num_planes; i++) {
-      orig_dst.plane[i] = xd->plane[i].dst.buf;
-      orig_dst.stride[i] = xd->plane[i].dst.stride;
-    }
-
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize, 0,
                                   av2_num_planes(cm) - 1);
+    for (int i = 0; i < num_planes; i++) {
+      assert(xd->plane[i].dst.buf == orig_dst.plane[i]);
+      assert(xd->plane[i].dst.stride == orig_dst.stride[i]);
+    }
 
     RD_STATS skip_mode_rd_stats, skip_mode_rd_stats_y, skip_mode_rd_stats_uv;
     av2_invalid_rd_stats(&skip_mode_rd_stats);
@@ -7664,6 +7671,11 @@ static AVM_INLINE void rd_pick_skip_mode(
       av2_invalid_rd_stats(&skip_mode_rd_stats);
       av2_invalid_rd_stats(&skip_mode_rd_stats_y);
       av2_invalid_rd_stats(&skip_mode_rd_stats_uv);
+    }
+
+    for (int i = 0; i < num_planes; i++) {
+      assert(xd->plane[i].dst.buf == orig_dst.plane[i]);
+      assert(xd->plane[i].dst.stride == orig_dst.stride[i]);
     }
 
     if (skip_mode_rd_stats.rdcost < search_state->best_rd &&
@@ -7685,7 +7697,12 @@ static AVM_INLINE void rd_pick_skip_mode(
         search_state->best_rate_y =
             x->mode_costs.skip_txfm_cost[av2_get_skip_txfm_context(xd)][1];
 
-        restore_dst_buf(xd, orig_dst, num_planes);
+        for (int i = 0; i < num_planes; i++) {
+          if (xd->plane[i].dst.buf != orig_dst.plane[i])
+            xd->plane[i].dst.buf = orig_dst.plane[i];
+          if (xd->plane[i].dst.stride != orig_dst.stride[i])
+            xd->plane[i].dst.stride = orig_dst.stride[i];
+        }
       } else {
         x->txfm_search_info.skip_txfm = 0;
         for (int i = 0; i < num_planes; ++i) {

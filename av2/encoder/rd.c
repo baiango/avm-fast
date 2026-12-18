@@ -1163,6 +1163,25 @@ static INLINE void fill_br_cost_row_derived(int16_t *lps_cost) {
     lps_cost[i + COEFF_BASE_RANGE + 1] = lps_cost[i] - lps_cost[i - 1];
 }
 
+// True when symbol probabilities in two chroma CDF rows differ by less than
+// 1/32 relative (conservatively under 1/16 bit per symbol in price).
+static INLINE int chroma_prices_close(const avm_cdf_prob *a,
+                                      const avm_cdf_prob *b, int nsym) {
+  int pa0 = CDF_PROB_TOP;
+  int pb0 = CDF_PROB_TOP;
+  for (int i = 0; i < nsym; ++i) {
+    const int pa1 = a[i];
+    const int pb1 = b[i];
+    const int pa = pa0 - pa1;
+    const int pb = pb0 - pb1;
+    const int d = pa > pb ? pa - pb : pb - pa;
+    if (d * 32 > AVMMAX(pa, pb)) return 0;
+    pa0 = pa1;
+    pb0 = pb1;
+  }
+  return 1;
+}
+
 void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
                           const int num_planes) {
   const int nplanes = AVMMIN(num_planes, PLANE_TYPES);
@@ -1392,15 +1411,34 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
                                    fc->v_txb_skip_cdf[ctx], 2, NULL);
       }
       for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
-        if (dirty_lf_eob_uv[ctx])
-          av2_cost_tokens_from_cdf(pcost->base_lf_eob_cost_uv[ctx],
-                                   fc->coeff_base_lf_eob_uv_cdf[ctx],
-                                   LF_BASE_SYMBOLS - 1, NULL);
+        if (dirty_lf_eob_uv[ctx]) {
+          if (ctx > 0 && chroma_prices_close(
+                             fc->coeff_base_lf_eob_uv_cdf[ctx],
+                             fc->coeff_base_lf_eob_uv_cdf[ctx - 1],
+                             LF_BASE_SYMBOLS - 1)) {
+            memcpy(pcost->base_lf_eob_cost_uv[ctx],
+                   pcost->base_lf_eob_cost_uv[ctx - 1],
+                   sizeof(pcost->base_lf_eob_cost_uv[ctx]));
+          } else {
+            av2_cost_tokens_from_cdf(pcost->base_lf_eob_cost_uv[ctx],
+                                     fc->coeff_base_lf_eob_uv_cdf[ctx],
+                                     LF_BASE_SYMBOLS - 1, NULL);
+          }
+        }
       }
       for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
-        if (dirty_eob_uv[ctx])
-          av2_cost_tokens_from_cdf(pcost->base_eob_cost_uv[ctx],
-                                   fc->coeff_base_eob_uv_cdf[ctx], 3, NULL);
+        if (dirty_eob_uv[ctx]) {
+          if (ctx > 0 &&
+              chroma_prices_close(fc->coeff_base_eob_uv_cdf[ctx],
+                                  fc->coeff_base_eob_uv_cdf[ctx - 1], 3)) {
+            memcpy(pcost->base_eob_cost_uv[ctx],
+                   pcost->base_eob_cost_uv[ctx - 1],
+                   sizeof(pcost->base_eob_cost_uv[ctx]));
+          } else {
+            av2_cost_tokens_from_cdf(pcost->base_eob_cost_uv[ctx],
+                                     fc->coeff_base_eob_uv_cdf[ctx], 3, NULL);
+          }
+        }
       }
       for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
         if (dirty_base_eob[tx_size][ctx])
@@ -1447,10 +1485,20 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
         }
       }
       for (int ctx = 0; ctx < LF_SIG_COEF_CONTEXTS_UV; ++ctx) {
-        if (dirty_lf_uv[ctx])
-          av2_cost_tokens_from_cdf(pcost->base_lf_cost_uv[ctx],
-                                   fc->coeff_base_lf_uv_cdf[ctx],
-                                   LF_BASE_SYMBOLS, NULL);
+        if (dirty_lf_uv[ctx]) {
+          if (ctx > 0 &&
+              chroma_prices_close(fc->coeff_base_lf_uv_cdf[ctx],
+                                  fc->coeff_base_lf_uv_cdf[ctx - 1],
+                                  LF_BASE_SYMBOLS)) {
+            memcpy(pcost->base_lf_cost_uv[ctx],
+                   pcost->base_lf_cost_uv[ctx - 1],
+                   sizeof(pcost->base_lf_cost_uv[ctx]));
+          } else {
+            av2_cost_tokens_from_cdf(pcost->base_lf_cost_uv[ctx],
+                                     fc->coeff_base_lf_uv_cdf[ctx],
+                                     LF_BASE_SYMBOLS, NULL);
+          }
+        }
       }
       for (int ctx = 0; ctx < SIG_COEF_CONTEXTS; ++ctx) {
         int ctx_changed = 0;
@@ -1482,9 +1530,17 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
         }
       }
       for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_UV; ++ctx) {
-        if (dirty_uv[ctx])
-          av2_cost_tokens_from_cdf(pcost->base_cost_uv[ctx],
-                                   fc->coeff_base_uv_cdf[ctx], 4, NULL);
+        if (dirty_uv[ctx]) {
+          if (ctx > 0 &&
+              chroma_prices_close(fc->coeff_base_uv_cdf[ctx],
+                                  fc->coeff_base_uv_cdf[ctx - 1], 4)) {
+            memcpy(pcost->base_cost_uv[ctx], pcost->base_cost_uv[ctx - 1],
+                   sizeof(pcost->base_cost_uv[ctx]));
+          } else {
+            av2_cost_tokens_from_cdf(pcost->base_cost_uv[ctx],
+                                     fc->coeff_base_uv_cdf[ctx], 4, NULL);
+          }
+        }
       }
       for (int ctx = 0; ctx < SIG_COEF_CONTEXTS_EOB; ++ctx) {
         if (dirty_base_eob[tx_size][ctx]) {
@@ -1559,8 +1615,16 @@ void av2_fill_coeff_costs(CoeffCosts *coeff_costs, FRAME_CONTEXT *fc,
       }
       for (int ctx = 0; ctx < LEVEL_CONTEXTS_UV; ++ctx) {
         if (dirty_br_uv[ctx]) {
-          fill_br_cost_row(pcost->lps_cost_uv[ctx], fc->coeff_br_uv_cdf[ctx]);
-          fill_br_cost_row_derived(pcost->lps_cost_uv[ctx]);
+          if (ctx > 0 &&
+              chroma_prices_close(fc->coeff_br_uv_cdf[ctx],
+                                  fc->coeff_br_uv_cdf[ctx - 1], BR_CDF_SIZE)) {
+            memcpy(pcost->lps_cost_uv[ctx], pcost->lps_cost_uv[ctx - 1],
+                   sizeof(pcost->lps_cost_uv[ctx]));
+          } else {
+            fill_br_cost_row(pcost->lps_cost_uv[ctx],
+                             fc->coeff_br_uv_cdf[ctx]);
+            fill_br_cost_row_derived(pcost->lps_cost_uv[ctx]);
+          }
         }
       }
       for (int ctx = 0; ctx < LF_LEVEL_CONTEXTS; ++ctx) {

@@ -339,6 +339,48 @@ int get_resample_filter_inv(int p, int q, int a, double x0, EXT_TYPE ext_type,
                              rf);
 }
 
+static inline int16_t round_clip_s16(int64_t sum, int downshift,
+                                      const ClipProfile *clip) {
+  sum = ROUND_POWER_OF_TWO_SIGNED(sum, downshift);
+  if (clip) {
+    return (int16_t)(clip->issigned
+                         ? doclip((int)sum, -(1 << (clip->bits - 1)),
+                                  (1 << (clip->bits - 1)) - 1)
+                         : doclip((int)sum, 0, (1 << clip->bits) - 1));
+  } else {
+    return (int16_t)doclip((int)sum, -(1 << 15), (1 << 15) - 1);
+  }
+}
+
+static inline int64_t lanczos_dot_s16_scalar(const int16_t *x,
+                                             const int16_t *f, int len) {
+  int64_t sum = 0;
+  for (int j = 0; j < len; ++j) sum += (int)f[j] * (int)x[j];
+  return sum;
+}
+
+static inline int64_t lanczos_dot_s16(const int16_t *x, const int16_t *f,
+                                      int len) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+  int64x2_t acc = vdupq_n_s64(0);
+  int j = 0;
+  for (; j + 8 <= len; j += 8) {
+    const int16x8_t xv = vld1q_s16(x + j);
+    const int16x8_t fv = vld1q_s16(f + j);
+    const int32x4_t lo = vmull_s16(vget_low_s16(xv), vget_low_s16(fv));
+    const int32x4_t hi = vmull_s16(vget_high_s16(xv), vget_high_s16(fv));
+    const int64x2_t sl = vpaddlq_s32(lo);
+    const int64x2_t sh = vpaddlq_s32(hi);
+    acc = vaddq_s64(acc, vaddq_s64(sl, sh));
+  }
+  int64_t sum = vgetq_lane_s64(acc, 0) + vgetq_lane_s64(acc, 1);
+  for (; j < len; ++j) sum += (int)f[j] * (int)x[j];
+  return sum;
+#else
+  return lanczos_dot_s16_scalar(x, f, len);
+#endif
+}
+
 // Assume x buffer is already extended on both sides with x pointing to the
 // leftmost pixel, and the extension values are already filled up.
 static void resample_1d_core(const int16_t *x, int inlen,
@@ -349,19 +391,9 @@ static void resample_1d_core(const int16_t *x, int inlen,
   const int16_t *xext = x;
   xext += rf->start;
   for (int i = 0, p = 0; i < outlen; ++i, p = (p + 1) % rf->p) {
-    int64_t sum = 0;
-    for (int j = -tapsby2 + 1; j <= tapsby2; ++j) {
-      sum += (int)rf->filter[p][j + tapsby2 - 1] * (int)xext[j];
-    }
-    sum = ROUND_POWER_OF_TWO_SIGNED(sum, downshift);
-    if (clip) {
-      y[i] = (int16_t)(clip->issigned
-                           ? doclip((int)sum, -(1 << (clip->bits - 1)),
-                                    (1 << (clip->bits - 1)) - 1)
-                           : doclip((int)sum, 0, (1 << clip->bits) - 1));
-    } else {
-      y[i] = (int16_t)doclip((int)sum, -(1 << 15), (1 << 15) - 1);
-    }
+    const int64_t sum =
+        lanczos_dot_s16(xext - tapsby2 + 1, rf->filter[p], rf->length);
+    y[i] = round_clip_s16(sum, downshift, clip);
     xext += rf->steps[p];
   }
 }
@@ -459,19 +491,6 @@ void resample_1d(const int16_t *x, int inlen, RationalResampleFilter *rf,
   resample_1d_xc(x, inlen, rf, downshift, clip, y, outlen, xext);
 
   free(xext_);
-}
-
-static inline int16_t round_clip_s16(int64_t sum, int downshift,
-                                      const ClipProfile *clip) {
-  sum = ROUND_POWER_OF_TWO_SIGNED(sum, downshift);
-  if (clip) {
-    return (int16_t)(clip->issigned
-                         ? doclip((int)sum, -(1 << (clip->bits - 1)),
-                                  (1 << (clip->bits - 1)) - 1)
-                         : doclip((int)sum, 0, (1 << clip->bits) - 1));
-  } else {
-    return (int16_t)doclip((int)sum, -(1 << 15), (1 << 15) - 1);
-  }
 }
 
 #if defined(__aarch64__) || defined(__ARM_NEON)

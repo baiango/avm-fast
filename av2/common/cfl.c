@@ -929,24 +929,31 @@ void av2_mhccp_derive_multi_param_hv_c(MACROBLOCKD *const xd, int plane,
     uint16_t *c = cfl->mhccp_ref_buf_q3[plane];
 
     int ref_stride = CFL_BUF_LINE * 2;
+    assert(dir >= 0 && dir <= 2);
+    // Visit the L-shaped training area directly: full-width rows above the
+    // block, then only the left-band columns for the remaining rows.  This is
+    // the same sample order as skipping the interior in the nested loop, but
+    // avoids every skipped interior iteration and computes the top-SB row
+    // replication offset once per row.
     for (int j = 1; j < ref_height - 1; ++j) {
-      for (int i = 1; i < ref_width - 1; ++i) {
-        if ((i >= left_lines && j >= above_lines)) continue;
-        int ref_h_offset = 0;
-        if (is_top_sb_boundary && above_lines == (LINE_NUM + 1)) {
-          if (j < above_lines) {
-            ref_h_offset = above_lines - 1 - j;
-          }
-        }
+      const int i_end =
+          j < above_lines ? ref_width - 1 : AVMMIN(ref_width - 1, left_lines);
+      if (i_end <= 1) continue;
+      int ref_h_offset = 0;
+      if (is_top_sb_boundary && above_lines == (LINE_NUM + 1) &&
+          j < above_lines) {
+        ref_h_offset = above_lines - 1 - j;
+      }
+      for (int i = 1; i < i_end; ++i) {
         // 3-tap cross
-        assert(dir >= 0 && dir <= 2);
         if (dir == 0) {
           A[0][count] = (l[i + (j + ref_h_offset) * ref_stride] >> 3);  // C
           A[1][count] = NON_LINEAR(
               (l[i + (j + ref_h_offset) * ref_stride] >> 3), mid, xd->bd);
 
         } else if (dir == 1) {
-          A[0][count] = (l[i + (j + ref_h_offset - 1) * ref_stride] >> 3);  // T
+          A[0][count] =
+              (l[i + (j + ref_h_offset - 1) * ref_stride] >> 3);  // T
           A[1][count] = NON_LINEAR(
               (l[i + (j + ref_h_offset) * ref_stride] >> 3), mid, xd->bd);
         } else if (dir == 2) {

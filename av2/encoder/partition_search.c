@@ -4191,7 +4191,7 @@ static void prune_rect_with_mlp(const AV2_COMP *cpi, MACROBLOCK *x,
       x->plane[AVM_PLANE_Y].src.buf, x->plane[AVM_PLANE_Y].src.stride, bw, bh,
       (int)bsize, cm->quant_params.base_qindex - MAXQ_OFFSET * (xd->bd - 8),
       *pb_source_variance, part_search_state->none_rd, above_part, left_part,
-      is_intra, cm->current_frame.frame_number, logits);
+      is_intra, logits);
 
   if (pred == PART_MLP_NONE) {
     const float none_thresh =

@@ -85,101 +85,24 @@ static inline void hog_row_terms(const uint16_t *row, int bw, int *h, int *v) {
   }
 }
 
-#define PART_MLP_HIST_CACHE_SIZE 1024
-typedef struct {
-  const uint16_t *src;
-  int stride, bw, bh;
-  unsigned int frame;
-  float hist[PART_MLP_HOG_BINS];
-  float total;
-} PartMlpHistEntry;
-
-static _Thread_local PartMlpHistEntry
-    g_mlp_hist_cache[PART_MLP_HIST_CACHE_SIZE];
-
-static inline unsigned int mlp_hist_hash(const uint16_t *src, int stride,
-                                         int bw, int bh, unsigned int frame) {
-  uint64_t x = (uint64_t)(uintptr_t)src;
-  x ^= x >> 33;
-  x *= 0xff51afd7ed558ccdULL;
-  x ^= x >> 33;
-  x ^= (uint64_t)(unsigned)stride * 0x9e3779b97f4a7c15ULL;
-  x ^= (uint64_t)((unsigned)bw << 16 ^ (unsigned)bh) * 0xc2b2ae3d27d4eb4fULL;
-  x ^= (uint64_t)frame * 0x165667b19e3779f9ULL;
-  x ^= x >> 29;
-  x *= 0x94d049bb133111ebULL;
-  x ^= x >> 32;
-  return (unsigned int)x & (PART_MLP_HIST_CACHE_SIZE - 1);
-}
-
-static int mlp_hist_lookup(const uint16_t *src, int stride, int bw, int bh,
-                           unsigned int frame, float *hist, float *total) {
-  const unsigned int h = mlp_hist_hash(src, stride, bw, bh, frame);
-  const PartMlpHistEntry *e = &g_mlp_hist_cache[h];
-  if (e->src != src || e->stride != stride || e->bw != bw || e->bh != bh ||
-      e->frame != frame)
-    return 0;
-  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hist[i] = e->hist[i];
-  *total = e->total;
-  return 1;
-}
-
-static void mlp_hist_store(const uint16_t *src, int stride, int bw, int bh,
-                           unsigned int frame, const float *hist,
-                           float total) {
-  const unsigned int h = mlp_hist_hash(src, stride, bw, bh, frame);
-  PartMlpHistEntry *e = &g_mlp_hist_cache[h];
-  e->src = src;
-  e->stride = stride;
-  e->bw = bw;
-  e->bh = bh;
-  e->frame = frame;
-  for (int i = 0; i < PART_MLP_HOG_BINS; i++) e->hist[i] = hist[i];
-  e->total = total;
-}
-
-static inline int block_is_flat(const uint16_t *src, int stride, int bw,
-                                int bh) {
-  const uint16_t first = src[0];
-  for (int r = 0; r < bh; r++) {
-    const uint16_t *row = src + r * stride;
-    for (int c = 0; c < bw; c++)
-      if (row[c] != first) return 0;
-  }
-  return 1;
-}
-
-static inline void hog_add_grad(int dx, int dy, float *hog, float *total) {
-  if (dx == 0 && dy == 0) return;
-  const int mag = abs(dx) + abs(dy);
-  *total += mag;
-  if (dx == 0) {
-    hog[0] += mag / 2.0f;
-    hog[31] += mag / 2.0f;
-  } else {
-    hog[hog_bin(dx, dy)] += mag;
-  }
-}
-
-static inline void hog_add_pixel(const uint16_t *src, int stride, int r, int c,
-                                 float *hog, float *total) {
-  const int idx = r * stride + c;
-  const int dx = (int)src[idx + 1 - stride] + 2 * (int)src[idx + 1] +
-                 (int)src[idx + 1 + stride] - (int)src[idx - 1 - stride] -
-                 2 * (int)src[idx - 1] - (int)src[idx - 1 + stride];
-  const int dy = (int)src[idx + stride - 1] + 2 * (int)src[idx + stride] +
-                 (int)src[idx + stride + 1] - (int)src[idx - stride - 1] -
-                 2 * (int)src[idx - stride] - (int)src[idx - stride + 1];
-  hog_add_grad(dx, dy, hog, total);
-}
-
-/* Full rolling-row HOG accumulation (used for refinement and strips). */
-static float compute_hog_raw_full(const uint16_t *src, int stride, int bw,
-                                  int bh, float *hog) {
+static void compute_hog_full(const uint16_t *src, int stride, int bw, int bh,
+                           float *hog) {
   float hog_total = 0.1f;
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = 0.0f;
-  if (bw <= 2 || bh <= 2) return hog_total;
-  if (block_is_flat(src, stride, bw, bh)) return hog_total;
+  if (bw <= 2 || bh <= 2) return;
+
+  const uint16_t first = src[0];
+  int flat = 1;
+  for (int r = 0; r < bh && flat; r++) {
+    const uint16_t *row_flat = src + r * stride;
+    for (int c = 0; c < bw; c++) {
+      if (row_flat[c] != first) {
+        flat = 0;
+        break;
+      }
+    }
+  }
+  if (flat) return;
 
   int h0[256], h1[256], h2[256];
   int v0[256], v1[256], v2[256];
@@ -188,6 +111,7 @@ static float compute_hog_raw_full(const uint16_t *src, int stride, int bw,
   const uint16_t *row = src;
   hog_row_terms(row, bw, hp, vp);
   hog_row_terms(row + stride, bw, hc, vc);
+
   for (int r = 1; r < bh - 1; r++) {
     row += stride;
     hog_row_terms(row + stride, bw, hn, vn);
@@ -213,16 +137,30 @@ static float compute_hog_raw_full(const uint16_t *src, int stride, int bw,
     vc = vn;
     vn = tv;
   }
-  return hog_total;
+  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] /= hog_total;
 }
 
-/* Subsampled HOG for leaf blocks: one pixel per 2x2 cell, magnitude x4. */
-static float compute_hog_raw_subsample(const uint16_t *src, int stride, int bw,
-                                       int bh, float *hog) {
+/* Subsamples one interior pixel per 2x2 cell with a rotating phase and
+ * compensates the magnitude by four. */
+static void compute_hog_subsample(const uint16_t *src, int stride, int bw,
+                                  int bh, float *hog) {
   float hog_total = 0.1f;
   for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = 0.0f;
-  if (bw <= 2 || bh <= 2) return hog_total;
-  if (block_is_flat(src, stride, bw, bh)) return hog_total;
+  if (bw <= 2 || bh <= 2) return;
+
+  const uint16_t first = src[0];
+  int flat = 1;
+  for (int r = 0; r < bh && flat; r++) {
+    const uint16_t *row = src + r * stride;
+    for (int c = 0; c < bw; c++) {
+      if (row[c] != first) {
+        flat = 0;
+        break;
+      }
+    }
+  }
+  if (flat) return;
+
   int cr = 0;
   for (int r0 = 1; r0 < bh - 1; r0 += 2, cr++) {
     int cc = 0;
@@ -253,59 +191,7 @@ static float compute_hog_raw_subsample(const uint16_t *src, int stride, int bw,
       }
     }
   }
-  return hog_total;
-}
-
-static void hog_merge16(const float *hog32, float *input) {
-  for (int i = 0; i < 16; i++) input[i] = hog32[2 * i] + hog32[2 * i + 1];
-}
-
-static void compute_hog32_exact(const uint16_t *src, int stride, int bw, int bh,
-                                float *hog) {
-  const float total = compute_hog_raw_full(src, stride, bw, bh, hog);
-  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] /= total;
-}
-
-static void compute_hog32(const uint16_t *src, int stride, int bw, int bh,
-                          unsigned int frame, float *hog) {
-  float raw[PART_MLP_HOG_BINS];
-  float total;
-  int combined = 0;
-  if (bw >= 64 && bh >= 64 && (bw & 1) == 0 && (bh & 1) == 0) {
-    const int cw = bw >> 1;
-    const int ch = bh >> 1;
-    const uint16_t *s0 = src;
-    const uint16_t *s1 = src + cw;
-    const uint16_t *s2 = src + ch * stride;
-    const uint16_t *s3 = s2 + cw;
-    float h0[PART_MLP_HOG_BINS], h1[PART_MLP_HOG_BINS];
-    float h2[PART_MLP_HOG_BINS], h3[PART_MLP_HOG_BINS];
-    float t0, t1, t2, t3;
-    if (mlp_hist_lookup(s0, stride, cw, ch, frame, h0, &t0) &&
-        mlp_hist_lookup(s1, stride, cw, ch, frame, h1, &t1) &&
-        mlp_hist_lookup(s2, stride, cw, ch, frame, h2, &t2) &&
-        mlp_hist_lookup(s3, stride, cw, ch, frame, h3, &t3)) {
-      total = 0.1f + (t0 - 0.1f) + (t1 - 0.1f) + (t2 - 0.1f) + (t3 - 0.1f);
-      for (int i = 0; i < PART_MLP_HOG_BINS; i++)
-        raw[i] = h0[i] + h1[i] + h2[i] + h3[i];
-      for (int r = ch - 1; r <= ch; r++) {
-        if (r < 1 || r > bh - 2) continue;
-        for (int c = 1; c < bw - 1; c++)
-          hog_add_pixel(src, stride, r, c, raw, &total);
-      }
-      for (int c = cw - 1; c <= cw; c++) {
-        if (c < 1 || c > bw - 2) continue;
-        for (int r = 1; r < bh - 1; r++) {
-          if (r == ch - 1 || r == ch) continue;
-          hog_add_pixel(src, stride, r, c, raw, &total);
-        }
-      }
-      combined = 1;
-    }
-  }
-  if (!combined) total = compute_hog_raw_subsample(src, stride, bw, bh, raw);
-  mlp_hist_store(src, stride, bw, bh, frame, raw, total);
-  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] = raw[i] / total;
+  for (int i = 0; i < PART_MLP_HOG_BINS; i++) hog[i] /= hog_total;
 }
 
 /* ------------------------------------------------------------------ */
@@ -468,8 +354,7 @@ static int forward_fp16(const _Float16 *w0, const float *b0, const _Float16 *w1,
 int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
                               int bsize, int qindex, unsigned int source_var,
                               int64_t none_rd, int above_part, int left_part,
-                              int is_intra, unsigned int frame_id,
-                              float *logits_out) {
+                              int is_intra, float *logits_out) {
   float input[PART_MLP_IN_DIM];
   const int64_t none_rd_val =
       (none_rd > 0 && none_rd < INT64_MAX) ? none_rd : 0;
@@ -479,8 +364,8 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
     return PART_MLP_SPLIT;
   }
 
-  /* HOG (32 bins) from cached child histograms or subsampled leaves. */
-  compute_hog32(src, stride, bw, bh, frame_id, input);
+  /* HOG (32 bins), subsampled; refined below when near the pruning margin. */
+  compute_hog_subsample(src, stride, bw, bh, input);
 
   /* Scalar features — normalisation must match training */
   if (source_var < PART_MLP_VAR_LUT_SIZE) {
@@ -525,7 +410,7 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
       if (logits_out[ci] > best) best = logits_out[ci];
     const float margin = logits_out[0] - best;
     if (margin > 1.5f && margin < 3.5f) {
-      compute_hog32_exact(src, stride, bw, bh, input);
+      compute_hog_full(src, stride, bw, bh, input);
       if (is_intra) {
         pred = forward(kf_w0_p4, kf_b0, kf_w1_p4, kf_b1, kf_w2_p4, kf_b2, input,
                        logits_out);

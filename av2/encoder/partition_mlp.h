@@ -49,8 +49,7 @@ extern "C" {
 int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
                               int bsize, int qindex, unsigned int source_var,
                               int64_t none_rd, int above_part, int left_part,
-                              int is_intra, unsigned int frame_id,
-                              float *logits_out);
+                              int is_intra, float *logits_out);
 
 #ifdef __cplusplus
 }

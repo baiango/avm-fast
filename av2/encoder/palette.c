@@ -129,38 +129,6 @@ int av2_palette_color_cost_y(const PALETTE_MODE_INFO *const pmi,
   return av2_cost_literal(total_bits);
 }
 
-// Extends 'color_map' array from 'orig_width x orig_height' to 'new_width x
-// new_height'. Extra rows and columns are filled in by copying last valid
-// row/column.
-static AVM_INLINE void extend_palette_color_map(uint8_t *const color_map,
-                                                int orig_width, int orig_height,
-                                                int new_width, int new_height) {
-  int j;
-  assert(new_width >= orig_width);
-  assert(new_height >= orig_height);
-  if (new_width == orig_width && new_height == orig_height) return;
-  if (new_width == orig_width) {
-    // Only missing rows need to be filled from the last valid row.
-    for (j = orig_height; j < new_height; ++j) {
-      memcpy(color_map + j * new_width,
-             color_map + (orig_height - 1) * new_width, new_width);
-    }
-    return;
-  }
-
-  for (j = orig_height - 1; j >= 0; --j) {
-    memmove(color_map + j * new_width, color_map + j * orig_width, orig_width);
-    // Copy last column to extra columns.
-    memset(color_map + j * new_width + orig_width,
-           color_map[j * new_width + orig_width - 1], new_width - orig_width);
-  }
-  // Copy last row to extra rows.
-  for (j = orig_height; j < new_height; ++j) {
-    memcpy(color_map + j * new_width, color_map + (orig_height - 1) * new_width,
-           new_width);
-  }
-}
-
 // Bias toward using colors in the cache.
 // TODO(huisu): Try other schemes to improve compression.
 #define PALETTE_CACHE_BIAS_THRESH 4
@@ -342,15 +310,44 @@ static AVM_INLINE void palette_rd_y(
       }
       level_to_centroid[li] = (uint8_t)centroid_idx;
     }
-    const int n_pix = rows * cols;
-    for (int i = 0; i < n_pix; ++i) {
-      color_map[i] = level_to_centroid[pixel_level_ids[i]];
+    // Scatter labels directly at the final block pitch and fill the right
+    // padding as each row is completed, avoiding a backward in-place expansion.
+    for (int r = 0; r < rows; ++r) {
+      const uint8_t *const ids = pixel_level_ids + r * cols;
+      uint8_t *const dst = color_map + r * block_width;
+      for (int c = 0; c < cols; ++c) dst[c] = level_to_centroid[ids[c]];
+      if (block_width > cols) {
+        memset(dst + cols, dst[cols - 1], block_width - cols);
+      }
     }
   } else {
-    av2_calc_indices(data, centroids, color_map, rows * cols, num_unique_colors,
-                     1);
+    for (int r = 0; r < rows; ++r) {
+      const int *const src_row = data + r * cols;
+      uint8_t *const dst = color_map + r * block_width;
+      for (int c = 0; c < cols; ++c) {
+        const int value = src_row[c];
+        int min_dist = value - centroids[0];
+        min_dist *= min_dist;
+        uint8_t idx = 0;
+        for (int j = 1; j < num_unique_colors; ++j) {
+          const int this_dist = value - centroids[j];
+          if (this_dist * this_dist < min_dist) {
+            min_dist = this_dist * this_dist;
+            idx = (uint8_t)j;
+          }
+        }
+        dst[c] = idx;
+      }
+      if (block_width > cols) {
+        memset(dst + cols, dst[cols - 1], block_width - cols);
+      }
+    }
   }
-  extend_palette_color_map(color_map, cols, rows, block_width, block_height);
+  // Copy the last valid row to the extra rows.
+  for (int r = rows; r < block_height; ++r) {
+    memcpy(color_map + r * block_width,
+           color_map + (rows - 1) * block_width, block_width);
+  }
 
   const int palette_mode_cost =
       intra_mode_info_cost_y(cpi, x, mbmi, bsize, dc_mode_cost);

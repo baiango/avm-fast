@@ -16,38 +16,6 @@
 #include "av2/encoder/rdopt_utils.h"
 #include "av2/encoder/reconinter_enc.h"
 
-#include <string.h>
-
-#define INTERP_BUDGET_TILES 16
-#define INTERP_BUDGET_REFS SINGLE_REF_FRAMES
-typedef struct {
-  uint32_t win_hist[SWITCHABLE_FILTERS - 1];
-  uint8_t window_count[SWITCHABLE_FILTERS - 1];
-  uint8_t cooldown[SWITCHABLE_FILTERS - 1];
-} InterpRefBudget;
-typedef struct {
-  const void *tile_key;
-  unsigned int frame_number;
-  int valid;
-  InterpRefBudget refs[INTERP_BUDGET_REFS];
-} InterpTileBudget;
-static InterpTileBudget g_interp_tile_budgets[INTERP_BUDGET_TILES];
-
-static InterpTileBudget *get_interp_tile_budget(const TileDataEnc *tile_data,
-                                                unsigned int frame_number) {
-  const size_t slot = ((size_t)(uintptr_t)tile_data >> 5) &
-                      (INTERP_BUDGET_TILES - 1);
-  InterpTileBudget *budget = &g_interp_tile_budgets[slot];
-  if (!budget->valid || budget->tile_key != (const void *)tile_data ||
-      budget->frame_number != frame_number) {
-    memset(budget, 0, sizeof(*budget));
-    budget->tile_key = tile_data;
-    budget->frame_number = frame_number;
-    budget->valid = 1;
-  }
-  return budget;
-}
-
 // return mv_diff
 static INLINE int is_interp_filter_good_match(
     const INTERPOLATION_FILTER_STATS *st, MB_MODE_INFO *const mi,
@@ -428,8 +396,7 @@ static INLINE void find_best_non_dual_interp_filter(
     const BUFFER_SET *const orig_dst, int64_t *const rd, RD_STATS *rd_stats_y,
     RD_STATS *rd_stats, int *const switchable_rate,
     const BUFFER_SET *dst_bufs[2], const int switchable_ctx, const int skip_ver,
-    const int skip_hor, const int zero_switchable_rate,
-    const int skip_filter_mask) {
+    const int skip_hor, const int zero_switchable_rate) {
   const AV2_COMMON *const cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
@@ -441,7 +408,6 @@ static INLINE void find_best_non_dual_interp_filter(
   const RD_STATS def_rd_stats_luma = *rd_stats_y;
   int default_slot = 1;
   for (int i = EIGHTTAP_REGULAR + 1; i < SWITCHABLE_FILTERS; ++i) {
-    if (skip_filter_mask & (1 << i)) continue;
     if (skip_pred == INTERP_EVAL_LUMA_SKIP_CHROMA &&
         interp_filter_maps_equal(cm, xd, mbmi, def_filter, (InterpFilter)i,
                                  !cpi->sf.interp_sf.skip_model_rd_uv)) {
@@ -787,21 +753,6 @@ int64_t av2_interpolation_filter_search(
       }
     }
   }
-  int skip_filter_mask = 0;
-  InterpRefBudget *ref_budget = NULL;
-  if (ref_frame >= 0 && ref_frame < SINGLE_REF_FRAMES) {
-    InterpTileBudget *tile_budget = get_interp_tile_budget(
-        tile_data, cm->current_frame.frame_number);
-    ref_budget = &tile_budget->refs[ref_frame];
-    for (int f = EIGHTTAP_REGULAR + 1; f < SWITCHABLE_FILTERS; ++f) {
-      const int k = f - 1;
-      if (ref_budget->window_count[k] >= 32 &&
-          ref_budget->win_hist[k] == 0 && ref_budget->cooldown[k] > 0) {
-        skip_filter_mask |= 1 << f;
-        ref_budget->cooldown[k]--;
-      }
-    }
-  }
   x->recalc_luma_mc_data = 0;
   // skip_flag=xx (in binary form)
   // Setting 0th flag corresonds to skipping luma MC and setting 1st bt
@@ -833,7 +784,7 @@ int64_t av2_interpolation_filter_search(
   find_best_non_dual_interp_filter(
       x, cpi, tile_data, bsize, orig_dst, rd, &rd_stats_luma, &rd_stats,
       switchable_rate, dst_bufs, switchable_ctx, skip_ver, skip_hor,
-      zero_switchable_rate, skip_filter_mask);
+      zero_switchable_rate);
   if (skip_pred == interp_search_flags->default_interp_skip_flags) {
     // Destinations were never switched.
   } else {
@@ -852,22 +803,6 @@ int64_t av2_interpolation_filter_search(
       const int mi_col = xd->mi_col;
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
                                     AVM_PLANE_Y, AVM_PLANE_Y);
-    }
-  }
-  if (ref_budget) {
-    for (int f = EIGHTTAP_REGULAR + 1; f < SWITCHABLE_FILTERS; ++f) {
-      const int k = f - 1;
-      if (skip_filter_mask & (1 << f)) continue;
-      const int won = (mbmi->interp_fltr == f);
-      if (ref_budget->window_count[k] < 32) ref_budget->window_count[k]++;
-      ref_budget->win_hist[k] =
-          (ref_budget->win_hist[k] << 1) | (won ? 1u : 0u);
-      if (ref_budget->window_count[k] >= 32 &&
-          ref_budget->win_hist[k] == 0) {
-        if (ref_budget->cooldown[k] == 0) ref_budget->cooldown[k] = 8;
-      } else if (won) {
-        ref_budget->cooldown[k] = 0;
-      }
     }
   }
   x->pred_sse[ref_frame] = (unsigned int)(rd_stats_luma.sse >> 4);

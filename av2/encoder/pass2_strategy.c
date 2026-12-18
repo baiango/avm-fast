@@ -1374,26 +1374,47 @@ static void calculate_gf_length(AV2_COMP *cpi, int max_gop_length,
           errs[n + before_pad - cur_start] = (start_pos + n - 1)->coded_error;
         }
         const int len = before_pad + after_pad + cur_last - cur_start + 1;
-        const int reset = determine_high_err_gf(
-            errs, is_high, si, len, &ratio, cur_start, cur_last, before_pad);
-
-        // if the current frame may have high error, try shrinking
-        if (is_high[cur_last - cur_start + before_pad] == 1 ||
-            (!reset && si[cur_last - cur_start + before_pad] < SI_LOW)) {
-          // try not to cut in high err area
-          set_last_prev_low_err(&cur_start, &cur_last, cut_pos, count_cuts,
-                                before_pad, ratio, is_high, si, prev_lows,
-                                min_shrink_int);
+        double err_sum = 0.0;
+        double err_min = 1e30;
+        double err_max = -1e30;
+        for (n = 0; n < len; n++) {
+          err_sum += errs[n];
+          err_min = AVMMIN(err_min, errs[n]);
+          err_max = AVMMAX(err_max, errs[n]);
         }
-        // count how many trailing lower error frames we have in this decided
-        // gf group
-        prev_lows = 0;
-        for (n = cur_last - 1; n > cur_start + min_shrink_int; n--) {
-          if (is_high[n - cur_start + before_pad] == 0 &&
-              (si[n - cur_start + before_pad] > SI_HIGH || reset)) {
-            prev_lows++;
-          } else {
-            break;
+        const double err_mean = err_sum / AVMMAX(1, len);
+        const double err_spread =
+            (err_max - err_min) / (err_mean + 0.00001);
+        const int fade_visible =
+            gf_stats.decay_accumulator < 0.98 ||
+            gf_stats.loop_decay_rate < 0.99 ||
+            gf_stats.last_loop_decay_rate < 0.99;
+        if (err_spread < 0.20 && !fade_visible) {
+          // Uniform shot: retain the original interval and skip the expensive
+          // high-error classification and shrink analysis.
+          prev_lows = 0;
+        } else {
+          const int reset = determine_high_err_gf(
+              errs, is_high, si, len, &ratio, cur_start, cur_last, before_pad);
+
+          // if the current frame may have high error, try shrinking
+          if (is_high[cur_last - cur_start + before_pad] == 1 ||
+              (!reset && si[cur_last - cur_start + before_pad] < SI_LOW)) {
+            // try not to cut in high err area
+            set_last_prev_low_err(&cur_start, &cur_last, cut_pos, count_cuts,
+                                  before_pad, ratio, is_high, si, prev_lows,
+                                  min_shrink_int);
+          }
+          // count how many trailing lower error frames we have in this decided
+          // gf group
+          prev_lows = 0;
+          for (n = cur_last - 1; n > cur_start + min_shrink_int; n--) {
+            if (is_high[n - cur_start + before_pad] == 0 &&
+                (si[n - cur_start + before_pad] > SI_HIGH || reset)) {
+              prev_lows++;
+            } else {
+              break;
+            }
           }
         }
       }

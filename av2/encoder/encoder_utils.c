@@ -998,7 +998,7 @@ void av2_determine_sc_tools_with_encoding(AV2_COMP *cpi, const int q_orig) {
       av2_scale_if_required(cm, cpi->unscaled_source, &cpi->scaled_source,
                             cm->features.interp_filter, 0, false);
   if (cpi->unscaled_last_source != NULL) {
-    cpi->last_source = av2_scale_last_source_if_required(
+    cpi->last_source = av2_scale_if_required(
         cm, cpi->unscaled_last_source, &cpi->scaled_last_source,
         cm->features.interp_filter, 0, false);
   }

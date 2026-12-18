@@ -1070,35 +1070,6 @@ YV12_BUFFER_CONFIG *av2_scale_if_required(AV2_COMMON *cm,
   }
 }
 
-// Scale the previous source surface used only by analysis (luma-only noise
-// estimate and source activity features). A short separable low-pass filter at
-// the same sample origins is enough; the current source keeps the full scaler.
-YV12_BUFFER_CONFIG *av2_scale_last_source_if_required(
-    AV2_COMMON *cm, YV12_BUFFER_CONFIG *unscaled, YV12_BUFFER_CONFIG *scaled,
-    const InterpFilter filter, const int phase,
-    const bool use_optimized_scaler) {
-  const bool scaling_required = (cm->width != unscaled->y_crop_width ||
-                                 cm->height != unscaled->y_crop_height);
-  if (!scaling_required) return unscaled;
-#if CONFIG_LANCZOS_RESAMPLE
-  int scale_denom = -1;
-  int scale_num = -1;
-  av2_derive_scale_factor(scaled->y_crop_width, unscaled->y_crop_width,
-                          &scale_num, &scale_denom);
-  if (scale_denom > 0 && scale_num > 0) {
-    av2_resample_plane_2d_lanczos(
-        unscaled->buffers[0], unscaled->crop_heights[0],
-        unscaled->crop_widths[0], unscaled->strides[0], scaled->buffers[0],
-        scaled->crop_heights[0], scaled->crop_widths[0], scaled->strides[0],
-        0, 0, (int)cm->seq_params.bit_depth, scale_denom, scale_num, 2, 2);
-    avm_extend_frame_borders(scaled, 1, 1);
-    return scaled;
-  }
-#endif
-  return av2_scale_if_required(cm, unscaled, scaled, filter, phase,
-                               use_optimized_scaler);
-}
-
 // Calculates the scaled dimension given the original dimension and the scale
 // denominator.
 static void calculate_scaled_size_helper(int *dim, int denom) {

@@ -72,11 +72,6 @@ YV12_BUFFER_CONFIG *av2_scale_if_required(AV2_COMMON *cm,
                                           const int phase,
                                           const bool use_optimized_scaler);
 
-YV12_BUFFER_CONFIG *av2_scale_last_source_if_required(
-    AV2_COMMON *cm, YV12_BUFFER_CONFIG *unscaled, YV12_BUFFER_CONFIG *scaled,
-    const InterpFilter filter, const int phase,
-    const bool use_optimized_scaler);
-
 void av2_resize_and_extend_frame_nonnormative(const YV12_BUFFER_CONFIG *src,
                                               YV12_BUFFER_CONFIG *dst, int bd,
                                               const int num_planes);

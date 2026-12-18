@@ -1028,6 +1028,10 @@ typedef struct {
   int *reset_dict;
   const RstUnitStats *unit_stats;
   WnsEvalCache *eval_cache;
+  int class_bits_valid;
+  int last_c_id;
+  int64_t cached_bits;
+  int64_t class_bits[WIENERNS_MAX_CLASSES];
 } FinerSearchState;
 
 static int eval_wienerns_candidate(
@@ -1041,11 +1045,32 @@ static int eval_wienerns_candidate(
         rsc, &rui->wienerns_info, *st->cur_bank_ptr, *st->reset_dict);
     *st->reset_dict = 0;
   }
-  const int c_id_for_bits =
-      wiener_class_id == ALL_WIENERNS_CLASSES ? ALL_WIENERNS_CLASSES : c_id;
-  const int64_t bits = count_wienerns_bits_set(
-      rsc->plane, &x->mode_costs, &rui->wienerns_info, *st->cur_bank_ptr,
-      nsfilter_params, c_id_for_bits);
+  int64_t bits;
+  if (!rsc->frame_filters_on &&
+      wiener_class_id == ALL_WIENERNS_CLASSES && st->class_bits_valid) {
+    if (st->last_c_id != c_id) {
+      if (st->last_c_id >= 0) {
+        const int64_t prev_bits = count_wienerns_bits_set(
+            rsc->plane, &x->mode_costs, &rui->wienerns_info,
+            *st->cur_bank_ptr, nsfilter_params, st->last_c_id);
+        st->cached_bits += prev_bits - st->class_bits[st->last_c_id];
+        st->class_bits[st->last_c_id] = prev_bits;
+      }
+      st->last_c_id = c_id;
+    }
+    const int64_t c_bits = count_wienerns_bits_set(
+        rsc->plane, &x->mode_costs, &rui->wienerns_info, *st->cur_bank_ptr,
+        nsfilter_params, c_id);
+    bits = st->cached_bits - st->class_bits[c_id] + c_bits;
+    st->class_bits[c_id] = c_bits;
+    st->cached_bits = bits;
+  } else {
+    const int c_id_for_bits =
+        wiener_class_id == ALL_WIENERNS_CLASSES ? ALL_WIENERNS_CLASSES : c_id;
+    bits = count_wienerns_bits_set(
+        rsc->plane, &x->mode_costs, &rui->wienerns_info, *st->cur_bank_ptr,
+        nsfilter_params, c_id_for_bits);
+  }
   const int bit_depth = rsc->cm->seq_params.bit_depth;
   // Distortion is nonnegative, so a candidate whose rate alone already
   // reaches the best cost can never win; skip filtering it.
@@ -1172,6 +1197,21 @@ static int64_t finer_tile_search_wienerns(
   FinerSearchState st = { &best_err,      &best_cost, &best,
                           &ref_bank_ptr,  &cur_bank_ptr, &reset_dict,
                           unit_stats,     &eval_cache };
+  if (!rsc->frame_filters_on &&
+      wiener_class_id == ALL_WIENERNS_CLASSES) {
+    int64_t sum = 0;
+    for (int cid = 0; cid < rui->wienerns_info.num_classes; ++cid) {
+      const int64_t cbits = count_wienerns_bits_set(
+          rsc->plane, &x->mode_costs, &rui->wienerns_info, cur_bank_ptr,
+          nsfilter_params, cid);
+      st.class_bits[cid] = cbits;
+      sum += cbits;
+    }
+    assert(sum == best_bits);
+    st.cached_bits = best_bits;
+    st.class_bits_valid = 1;
+    st.last_c_id = -1;
+  }
   if (rsc->frame_filters_on) {
     assert(wiener_class_id == ALL_WIENERNS_CLASSES);
     copy_nsfilter_taps(&rui->wienerns_info, &best);

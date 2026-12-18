@@ -907,10 +907,11 @@ void resample_output_neon(uint16_t *dst, int dst_stride,
 
   // Interpolate vertically.  For each eight-column group the two endpoint
   // rows are loaded once and every intervening destination row is emitted
-  // before advancing.
+  // before advancing; the midpoint row uses a halving add.
   if (my > 1) {
     const int16x8_t neg_shift8 = vdupq_n_s16((int16_t)-upy_log2);
     const int16x4_t neg_shift4 = vdup_n_s16((int16_t)-upy_log2);
+    const int mid = (my >> 1) - 1;
     for (int i = 0; i < by; i++) {
       const int y = i * my;
       const uint16_t *p0_row =
@@ -921,7 +922,15 @@ void resample_output_neon(uint16_t *dst, int dst_stride,
         for (int x = 0; x < bw; x += 8) {
           const uint16x8_t v0 = vld1q_u16(p0_row + x);
           const uint16x8_t v1 = vld1q_u16(p1_row + x);
-          for (int k = 0; k < my - 1; k++) {
+          for (int k = 0; k < mid; k++) {
+            const int k1 = k + 1;
+            uint16x8_t out = vmulq_n_u16(v0, (uint16_t)(my - k1));
+            out = vmlaq_n_u16(out, v1, (uint16_t)k1);
+            vst1q_u16(out_row + k * dst_stride + x,
+                      vshlq_u16(out, neg_shift8));
+          }
+          vst1q_u16(out_row + mid * dst_stride + x, vhaddq_u16(v0, v1));
+          for (int k = mid + 1; k < my - 1; k++) {
             const int k1 = k + 1;
             uint16x8_t out = vmulq_n_u16(v0, (uint16_t)(my - k1));
             out = vmlaq_n_u16(out, v1, (uint16_t)k1);
@@ -932,7 +941,14 @@ void resample_output_neon(uint16_t *dst, int dst_stride,
       } else if (bw == 4) {
         const uint16x4_t v0 = vld1_u16(p0_row);
         const uint16x4_t v1 = vld1_u16(p1_row);
-        for (int k = 0; k < my - 1; k++) {
+        for (int k = 0; k < mid; k++) {
+          const int k1 = k + 1;
+          uint16x4_t out = vmul_n_u16(v0, (uint16_t)(my - k1));
+          out = vmla_n_u16(out, v1, (uint16_t)k1);
+          vst1_u16(out_row + k * dst_stride, vshl_u16(out, neg_shift4));
+        }
+        vst1_u16(out_row + mid * dst_stride, vhadd_u16(v0, v1));
+        for (int k = mid + 1; k < my - 1; k++) {
           const int k1 = k + 1;
           uint16x4_t out = vmul_n_u16(v0, (uint16_t)(my - k1));
           out = vmla_n_u16(out, v1, (uint16_t)k1);

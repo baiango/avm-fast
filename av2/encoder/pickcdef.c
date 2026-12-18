@@ -162,15 +162,66 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
                                       int sb_count, int total_strengths,
                                       uint8_t *keep) {
   for (int j = 0; j < total_strengths; ++j) keep[j] = 1;
+  int witness[4] = { -1, -1, -1, -1 };
+  uint64_t witness_score[4] = { 0, 0, 0, 0 };
+  for (int s = 0; s < sb_count; ++s) {
+    uint64_t lo = mse[s][0];
+    uint64_t hi = lo;
+    for (int j = 1; j < total_strengths; ++j) {
+      const uint64_t v = mse[s][j];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    const uint64_t score = hi - lo;
+    for (int w = 0; w < 4; ++w) {
+      if (score > witness_score[w]) {
+        for (int u = 3; u > w; --u) {
+          witness[u] = witness[u - 1];
+          witness_score[u] = witness_score[u - 1];
+        }
+        witness[w] = s;
+        witness_score[w] = score;
+        break;
+      }
+    }
+  }
+  int *order =
+      sb_count > 0 ? avm_malloc((size_t)sb_count * sizeof(*order)) : NULL;
+  if (order != NULL) {
+    int n = 0;
+    for (int w = 0; w < 4; ++w) {
+      if (witness[w] >= 0) order[n++] = witness[w];
+    }
+    for (int s = 0; s < sb_count; ++s) {
+      int is_witness = 0;
+      for (int w = 0; w < 4; ++w) {
+        if (witness[w] == s) {
+          is_witness = 1;
+          break;
+        }
+      }
+      if (!is_witness) order[n++] = s;
+    }
+  }
   for (int j2 = 1; j2 < total_strengths; ++j2) {
     const int class2 = j2 < 4;
     for (int j1 = 0; j1 < j2; ++j1) {
       if (!keep[j1] || ((j1 < 4) != class2)) continue;
       int dominated = 1;
-      for (int s = 0; s < sb_count; ++s) {
-        if (mse[s][j1] > mse[s][j2]) {
-          dominated = 0;
-          break;
+      if (order != NULL) {
+        for (int k = 0; k < sb_count; ++k) {
+          const int s = order[k];
+          if (mse[s][j1] > mse[s][j2]) {
+            dominated = 0;
+            break;
+          }
+        }
+      } else {
+        for (int s = 0; s < sb_count; ++s) {
+          if (mse[s][j1] > mse[s][j2]) {
+            dominated = 0;
+            break;
+          }
         }
       }
       if (dominated) {
@@ -179,6 +230,7 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
       }
     }
   }
+  if (order != NULL) avm_free(order);
 }
 
 /* Search for the best luma+chroma strength to add as an option, knowing we

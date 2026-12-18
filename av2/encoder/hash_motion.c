@@ -355,56 +355,100 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
   uint32_t p[4];
   const int length = sizeof(p);
 
+  const int8_t *const same0 = src_pic_block_same_info[0];
+  const int8_t *const same1 = src_pic_block_same_info[1];
+  int8_t *const out_same0 = dst_pic_block_same_info[0];
+  int8_t *const out_same1 = dst_pic_block_same_info[1];
+  int8_t *const out_same2 = dst_pic_block_same_info[2];
+  const int size_minus_1 = block_size - 1;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  int8_t align_lanes[16];
+  for (int i = 0; i < 16; i++) {
+    align_lanes[i] = ((i & size_minus_1) == 0) ? 1 : 0;
+  }
+  const int8x16_t align_vec = vld1q_s8(align_lanes);
+  const int8x16_t one_vec = vdupq_n_s8(1);
+#endif
+
   int pos = 0;
   for (int y_pos = 0; y_pos < y_end; y_pos++) {
+    const int y_aligned = ((y_pos & size_minus_1) == 0);
+    int x_pos = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    for (; x_pos + 16 <= x_end; x_pos += 16) {
+      const int base = pos + x_pos;
+      int8x16_t s0 = vld1q_s8(same0 + base);
+      s0 = vandq_s8(s0, vld1q_s8(same0 + base + quad_size));
+      s0 = vandq_s8(s0, vld1q_s8(same0 + base + src_size));
+      s0 = vandq_s8(s0, vld1q_s8(same0 + base + src_size * pic_width));
+      s0 = vandq_s8(
+          s0, vld1q_s8(same0 + base + src_size * pic_width + quad_size));
+      s0 = vandq_s8(
+          s0, vld1q_s8(same0 + base + src_size * pic_width + src_size));
+      int8x16_t s1 = vld1q_s8(same1 + base);
+      s1 = vandq_s8(s1, vld1q_s8(same1 + base + src_size));
+      s1 = vandq_s8(s1, vld1q_s8(same1 + base + quad_size * pic_width));
+      s1 = vandq_s8(
+          s1, vld1q_s8(same1 + base + quad_size * pic_width + src_size));
+      s1 = vandq_s8(s1, vld1q_s8(same1 + base + src_size * pic_width));
+      s1 = vandq_s8(
+          s1, vld1q_s8(same1 + base + src_size * pic_width + src_size));
+      vst1q_s8(out_same0 + base, s0);
+      vst1q_s8(out_same1 + base, s1);
+      if (block_size >= 4) {
+        int8x16_t s2 = veorq_s8(vorrq_s8(s0, s1), one_vec);
+        if (y_aligned && (block_size <= 16 || (x_pos & size_minus_1) == 0)) {
+          s2 = vorrq_s8(s2, align_vec);
+        }
+        vst1q_s8(out_same2 + base, s2);
+      }
+    }
+#endif
+    for (; x_pos < x_end; x_pos++) {
+      const int idx = pos + x_pos;
+      const int8_t s0 = same0[idx] & same0[idx + quad_size] &
+                        same0[idx + src_size] &
+                        same0[idx + src_size * pic_width] &
+                        same0[idx + src_size * pic_width + quad_size] &
+                        same0[idx + src_size * pic_width + src_size];
+      const int8_t s1 = same1[idx] & same1[idx + src_size] &
+                        same1[idx + quad_size * pic_width] &
+                        same1[idx + quad_size * pic_width + src_size] &
+                        same1[idx + src_size * pic_width] &
+                        same1[idx + src_size * pic_width + src_size];
+      out_same0[idx] = s0;
+      out_same1[idx] = s1;
+      if (block_size >= 4) {
+        const int aligned = y_aligned && ((x_pos & size_minus_1) == 0);
+        out_same2[idx] = (int8_t)((((int)s0 | (int)s1) == 0) | aligned);
+      }
+    }
     for (int x_pos = 0; x_pos < x_end; x_pos++) {
-      p[0] = src_pic_block_hash[0][pos];
-      p[1] = src_pic_block_hash[0][pos + src_size];
-      p[2] = src_pic_block_hash[0][pos + src_size * pic_width];
-      p[3] = src_pic_block_hash[0][pos + src_size * pic_width + src_size];
+      const int idx = pos + x_pos;
+      p[0] = src_pic_block_hash[0][idx];
+      p[1] = src_pic_block_hash[0][idx + src_size];
+      p[2] = src_pic_block_hash[0][idx + src_size * pic_width];
+      p[3] = src_pic_block_hash[0][idx + src_size * pic_width + src_size];
       const uint32_t hash0 =
           use_pos_tables
               ? crc_fold_16(impl->crc_pos[0], (const uint8_t *)p)
               : av2_get_crc_value(calc_1, (uint8_t *)p, length);
-      dst_pic_block_hash[0][pos] = hash0;
+      dst_pic_block_hash[0][idx] = hash0;
 
-      p[0] = src_pic_block_hash[1][pos];
-      p[1] = src_pic_block_hash[1][pos + src_size];
-      p[2] = src_pic_block_hash[1][pos + src_size * pic_width];
-      p[3] = src_pic_block_hash[1][pos + src_size * pic_width + src_size];
-      dst_pic_block_hash[1][pos] =
+      p[0] = src_pic_block_hash[1][idx];
+      p[1] = src_pic_block_hash[1][idx + src_size];
+      p[2] = src_pic_block_hash[1][idx + src_size * pic_width];
+      p[3] = src_pic_block_hash[1][idx + src_size * pic_width + src_size];
+      dst_pic_block_hash[1][idx] =
           use_pos_tables
               ? crc_fold_16(impl->crc_pos[1], (const uint8_t *)p)
               : av2_get_crc_value(calc_2, (uint8_t *)p, length);
 
-      dst_pic_block_same_info[0][pos] =
-          src_pic_block_same_info[0][pos] &&
-          src_pic_block_same_info[0][pos + quad_size] &&
-          src_pic_block_same_info[0][pos + src_size] &&
-          src_pic_block_same_info[0][pos + src_size * pic_width] &&
-          src_pic_block_same_info[0][pos + src_size * pic_width + quad_size] &&
-          src_pic_block_same_info[0][pos + src_size * pic_width + src_size];
-
-      dst_pic_block_same_info[1][pos] =
-          src_pic_block_same_info[1][pos] &&
-          src_pic_block_same_info[1][pos + src_size] &&
-          src_pic_block_same_info[1][pos + quad_size * pic_width] &&
-          src_pic_block_same_info[1][pos + quad_size * pic_width + src_size] &&
-          src_pic_block_same_info[1][pos + src_size * pic_width] &&
-          src_pic_block_same_info[1][pos + src_size * pic_width + src_size];
-      if (block_size >= 4) {
-        const int size_minus_1 = block_size - 1;
-        dst_pic_block_same_info[2][pos] =
-            (!dst_pic_block_same_info[0][pos] &&
-             !dst_pic_block_same_info[1][pos]) ||
-            (((x_pos & size_minus_1) == 0) && ((y_pos & size_minus_1) == 0));
-        if (key_counts != NULL && dst_pic_block_same_info[2][pos]) {
-          key_counts[hash0 & crc_mask]++;
-        }
+      if (key_counts != NULL && out_same2[idx]) {
+        key_counts[hash0 & crc_mask]++;
       }
-      pos++;
     }
-    pos += block_size - 1;
+    pos += pic_width;
   }
 }
 

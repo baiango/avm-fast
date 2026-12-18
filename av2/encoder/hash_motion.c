@@ -29,6 +29,8 @@ typedef struct {
   Vector **buckets;
   uint32_t *occupied;
   uint32_t num_occupied;
+  int crc_pos_ready;
+  uint32_t crc_pos[2][16][256];
 } hash_table_impl;
 
 static INLINE hash_table_impl *hash_table_get_impl(const hash_table *table) {
@@ -38,6 +40,42 @@ static INLINE hash_table_impl *hash_table_get_impl(const hash_table *table) {
 static INLINE void hash_table_set_impl(hash_table *table,
                                        hash_table_impl *impl) {
   table->p_lookup_table = (Vector **)(void *)impl;
+}
+
+// The 24-bit hash CRC is linear over GF(2), so the remainder of a 16-byte
+// message is the XOR of one contribution per byte position and value. Build
+// those position-specific tables from the configured calculators; returns 0
+// (keep the serial calculators) if the layout is not the expected one.
+static int hash_table_ensure_crc_pos_tables(hash_table_impl *impl,
+                                            CRC_CALCULATOR *calc_1,
+                                            CRC_CALCULATOR *calc_2) {
+  if (impl == NULL) return 0;
+  if (impl->crc_pos_ready) return 1;
+  if (calc_1->bits != 24 || calc_2->bits != 24) return 0;
+  CRC_CALCULATOR *calcs[2] = { calc_1, calc_2 };
+  for (int k = 0; k < 2; k++) {
+    const uint32_t mask = calcs[k]->final_result_mask;
+    uint32_t(*tab)[256] = impl->crc_pos[k];
+    for (int v = 0; v < 256; v++) tab[15][v] = calcs[k]->table[v] & mask;
+    for (int pos = 14; pos >= 0; pos--) {
+      for (int v = 0; v < 256; v++) {
+        const uint32_t r = tab[pos + 1][v];
+        tab[pos][v] = ((r << 8) ^ (calcs[k]->table[r >> 16] & mask)) & mask;
+      }
+    }
+  }
+  impl->crc_pos_ready = 1;
+  return 1;
+}
+
+static INLINE uint32_t crc_fold_16(const uint32_t (*tab)[256],
+                                   const uint8_t *bytes) {
+  return tab[0][bytes[0]] ^ tab[1][bytes[1]] ^ tab[2][bytes[2]] ^
+         tab[3][bytes[3]] ^ tab[4][bytes[4]] ^ tab[5][bytes[5]] ^
+         tab[6][bytes[6]] ^ tab[7][bytes[7]] ^ tab[8][bytes[8]] ^
+         tab[9][bytes[9]] ^ tab[10][bytes[10]] ^ tab[11][bytes[11]] ^
+         tab[12][bytes[12]] ^ tab[13][bytes[13]] ^ tab[14][bytes[14]] ^
+         tab[15][bytes[15]];
 }
 
 static void get_pixels_in_1D_short_array_by_block_2x2(const uint16_t *y_src,
@@ -210,6 +248,10 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
                                    int8_t *dst_pic_block_same_info[3]) {
   CRC_CALCULATOR *calc_1 = &intrabc_hash_info->crc_calculator1;
   CRC_CALCULATOR *calc_2 = &intrabc_hash_info->crc_calculator2;
+  hash_table_impl *impl =
+      hash_table_get_impl(&intrabc_hash_info->intrabc_hash_table);
+  const int use_pos_tables =
+      hash_table_ensure_crc_pos_tables(impl, calc_1, calc_2);
 
   const int pic_width = picture->y_crop_width;
   const int x_end = picture->y_crop_width - block_size + 1;
@@ -229,14 +271,18 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
       p[2] = src_pic_block_hash[0][pos + src_size * pic_width];
       p[3] = src_pic_block_hash[0][pos + src_size * pic_width + src_size];
       dst_pic_block_hash[0][pos] =
-          av2_get_crc_value(calc_1, (uint8_t *)p, length);
+          use_pos_tables
+              ? crc_fold_16(impl->crc_pos[0], (const uint8_t *)p)
+              : av2_get_crc_value(calc_1, (uint8_t *)p, length);
 
       p[0] = src_pic_block_hash[1][pos];
       p[1] = src_pic_block_hash[1][pos + src_size];
       p[2] = src_pic_block_hash[1][pos + src_size * pic_width];
       p[3] = src_pic_block_hash[1][pos + src_size * pic_width + src_size];
       dst_pic_block_hash[1][pos] =
-          av2_get_crc_value(calc_2, (uint8_t *)p, length);
+          use_pos_tables
+              ? crc_fold_16(impl->crc_pos[1], (const uint8_t *)p)
+              : av2_get_crc_value(calc_2, (uint8_t *)p, length);
 
       dst_pic_block_same_info[0][pos] =
           src_pic_block_same_info[0][pos] &&

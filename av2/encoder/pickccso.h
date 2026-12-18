@@ -116,6 +116,8 @@ typedef struct {
   int bo_fine_valid;
   int ccso_stride;
   int ccso_stride_ext;
+  // Padded per-filter-unit stride of the class statistics and distortion rows.
+  int stats_stride;
   int *reuse_total_class_err[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL]
                             [CCSO_BAND_NUM];
   int *reuse_total_class_cnt[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL]

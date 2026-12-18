@@ -49,12 +49,47 @@ uint64_t avm_sum_squares_2d_i16_4xn_neon(const int16_t *src, int stride,
                                          int height) {
   int r = 0;
   uint32x4_t v_acc_q = vdupq_n_u32(0);
-  do {
-    const uint32x4_t v_acc_d = sum_squares_i16_4x4_neon(src, stride);
-    v_acc_q = vaddq_u32(v_acc_q, v_acc_d);
-    src += stride << 2;
-    r += 4;
-  } while (r < height);
+  if (stride == 4) {
+    /* Rows are contiguous: load two rows per vector and keep four independent
+     * 32-bit lane accumulators (one per row class) to avoid serial chains. */
+    int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+    for (; r + 4 <= height; r += 4) {
+      const int16x8_t v01 = vld1q_s16(src);
+      const int16x8_t v23 = vld1q_s16(src + 8);
+      const int16x4_t r0 = vget_low_s16(v01);
+      const int16x4_t r1 = vget_high_s16(v01);
+      const int16x4_t r2 = vget_low_s16(v23);
+      const int16x4_t r3 = vget_high_s16(v23);
+      a0 = vmlal_s16(a0, r0, r0);
+      a1 = vmlal_s16(a1, r1, r1);
+      a2 = vmlal_s16(a2, r2, r2);
+      a3 = vmlal_s16(a3, r3, r3);
+      src += 16;
+    }
+    if (r + 2 <= height) {
+      const int16x8_t v01 = vld1q_s16(src);
+      const int16x4_t r0 = vget_low_s16(v01);
+      const int16x4_t r1 = vget_high_s16(v01);
+      a0 = vmlal_s16(a0, r0, r0);
+      a1 = vmlal_s16(a1, r1, r1);
+      src += 8;
+      r += 2;
+    }
+    if (r < height) {
+      const int16x4_t r0 = vld1_s16(src);
+      a0 = vmlal_s16(a0, r0, r0);
+    }
+    v_acc_q = vaddq_u32(
+        vreinterpretq_u32_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3))),
+        v_acc_q);
+  } else {
+    do {
+      const uint32x4_t v_acc_d = sum_squares_i16_4x4_neon(src, stride);
+      v_acc_q = vaddq_u32(v_acc_q, v_acc_d);
+      src += stride << 2;
+      r += 4;
+    } while (r < height);
+  }
 
   uint64x2_t v_acc_64 = vpaddlq_u32(v_acc_q);
 #if defined(__aarch64__)

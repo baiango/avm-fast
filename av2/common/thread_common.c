@@ -349,15 +349,35 @@ static AV2LfMTInfo *get_lf_job_info(AV2LfSync *lf_sync) {
 }
 
 // Encoder-private ticket dispatch: jobs are immutable once published, so
-// workers claim unique indices with a relaxed fetch-add and a bounds check.
-static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync) {
+// workers claim unique indices with relaxed atomics and a bounds check. Two
+// consecutive vertical jobs may be claimed together while enough unclaimed
+// vertical work remains to keep other workers producing rows; horizontal jobs
+// are always claimed alone.
+static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync,
+                                        AV2LfMTInfo **second_job) {
   AV2LfMTInfo *cur_job_info = NULL;
+  *second_job = NULL;
 
 #if CONFIG_MULTITHREAD
-  const int idx =
-      __atomic_fetch_add(&lf_sync->jobs_dequeued, 1, __ATOMIC_RELAXED);
-  if (idx < lf_sync->jobs_enqueued)
-    cur_job_info = lf_sync->job_queue + idx;
+  for (;;) {
+    int idx = __atomic_load_n(&lf_sync->jobs_dequeued, __ATOMIC_RELAXED);
+    if (idx >= lf_sync->jobs_enqueued) break;
+    int batch = 1;
+    const int num_workers = AVMMAX(lf_sync->num_workers, 1);
+    if (idx + 1 < lf_sync->jobs_vertical &&
+        lf_sync->jobs_vertical - idx >= 2 * num_workers &&
+        lf_sync->job_queue[idx].dir == 0 &&
+        lf_sync->job_queue[idx + 1].dir == 0) {
+      batch = 2;
+    }
+    if (__atomic_compare_exchange_n(&lf_sync->jobs_dequeued, &idx,
+                                    idx + batch, 0, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED)) {
+      cur_job_info = lf_sync->job_queue + idx;
+      if (batch == 2) *second_job = lf_sync->job_queue + idx + 1;
+      break;
+    }
+  }
 #else
   (void)lf_sync;
 #endif
@@ -443,12 +463,17 @@ static INLINE void thread_loop_filter_rows_enc(
   safe_cache.next = 0;
 
   while (1) {
-    AV2LfMTInfo *cur_job_info = get_lf_job_info_enc(lf_sync);
+    AV2LfMTInfo *second_job = NULL;
+    AV2LfMTInfo *cur_job_info = get_lf_job_info_enc(lf_sync, &second_job);
+    if (cur_job_info == NULL) break;
 
-    if (cur_job_info != NULL) {
-      mi_row = cur_job_info->mi_row;
-      plane = cur_job_info->plane;
-      dir = cur_job_info->dir;
+    for (int job_slot = 0; job_slot < 2; ++job_slot) {
+      AV2LfMTInfo *const job =
+          job_slot == 0 ? cur_job_info : second_job;
+      if (job == NULL) break;
+      mi_row = job->mi_row;
+      plane = job->plane;
+      dir = job->dir;
       r = mi_row >> mib_size_log2;
       struct macroblockd_plane *const pd = &planes[plane];
       const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
@@ -486,8 +511,6 @@ static INLINE void thread_loop_filter_rows_enc(
           dst_row += x_step;
         }
       }
-    } else {
-      break;
     }
   }
 }

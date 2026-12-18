@@ -54,6 +54,7 @@ typedef struct AV2LfSyncData {
 #endif
   AV2LfMTInfo *job_queue;
   int jobs_enqueued;
+  int jobs_vertical;
   int jobs_dequeued;
 } AV2LfSync;
 

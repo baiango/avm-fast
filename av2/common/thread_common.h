@@ -145,6 +145,27 @@ typedef struct AV2LrSortKey {
   int index;
 } AV2LrSortKey;
 
+typedef struct AV2LrGeomKey {
+  int width;
+  int height;
+  int mi_rows;
+  int mi_cols;
+  int tile_rows;
+  int tile_cols;
+  int tile_mi_rows;
+  int tile_mi_cols;
+  int mib_size_log2;
+  int tile_mib_size_log2;
+  int scale_sb;
+  int subsampling_x;
+  int subsampling_y;
+  int num_planes;
+  int active_mask;
+  int unit_size[MAX_MB_PLANE];
+  int col_start_sb[MAX_TILE_COLS + 1];
+  int row_start_sb[MAX_TILE_ROWS + 1];
+} AV2LrGeomKey;
+
 typedef struct LoopRestorationWorkerData {
   void *lr_ctxt;
   AV2_COMMON *cm;
@@ -164,7 +185,11 @@ typedef struct AV2LrSyncData {
   AV2LrMTInfo *job_queue;
   AV2LrMTInfo *job_sort_tmp;
   AV2LrSortKey *job_sort_keys;
+  AV2LrMTInfo *job_template;
+  AV2LrGeomKey geom_key;
   int jobs_enqueued;
+  int job_template_count;
+  int geom_key_valid;
   // Encoder-private atomic claim cursor; padding keeps it on a separate
   // cache line from the immutable queue length and pointer fields.
   char claim_pad[128];

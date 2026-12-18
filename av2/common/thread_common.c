@@ -1086,6 +1086,8 @@ static void loop_restoration_alloc(AV2LrSync *lr_sync, AV2_COMMON *cm,
                   avm_malloc(sizeof(*lr_sync->job_sort_tmp) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_sort_keys,
                   avm_malloc(sizeof(*lr_sync->job_sort_keys) * num_rows_lr));
+  CHECK_MEM_ERROR(cm, lr_sync->job_template,
+                  avm_malloc(sizeof(*lr_sync->job_template) * num_rows_lr));
 }
 
 // Deallocate loop restoration worker data and scratch buffer
@@ -1100,6 +1102,7 @@ void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers) {
 
     avm_free(lr_sync->job_sort_tmp);
     avm_free(lr_sync->job_sort_keys);
+    avm_free(lr_sync->job_template);
     avm_free(lr_sync->job_queue);
 
     if (lr_sync->lrworkerdata) {
@@ -1321,14 +1324,46 @@ static int count_lr_jobs_upper(AV2_COMMON *cm, int num_planes) {
   return capacity;
 }
 
-static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
-                               AV2_COMMON *cm) {
+static void fill_lr_geom_key(const AV2_COMMON *cm, int num_planes,
+                             AV2LrGeomKey *key) {
+  memset(key, 0, sizeof(*key));
+  key->width = cm->width;
+  key->height = cm->height;
+  key->mi_rows = cm->mi_params.mi_rows;
+  key->mi_cols = cm->mi_params.mi_cols;
+  key->tile_rows = cm->tiles.rows;
+  key->tile_cols = cm->tiles.cols;
+  key->tile_mi_rows = cm->tiles.mi_rows;
+  key->tile_mi_cols = cm->tiles.mi_cols;
+  key->mib_size_log2 = cm->mib_size_log2;
+  key->tile_mib_size_log2 = cm->tiles.mib_size_log2;
+  key->scale_sb = cm->tiles.scale_sb;
+  key->subsampling_x = cm->seq_params.subsampling_x;
+  key->subsampling_y = cm->seq_params.subsampling_y;
+  key->num_planes = num_planes;
+  int active_mask = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    if (cm->rst_info[plane].frame_restoration_type != RESTORE_NONE)
+      active_mask |= 1 << plane;
+    key->unit_size[plane] = cm->rst_info[plane].restoration_unit_size;
+  }
+  key->active_mask = active_mask;
+  for (int i = 0; i <= key->tile_cols; ++i)
+    key->col_start_sb[i] = cm->tiles.col_start_sb[i];
+  for (int i = 0; i <= key->tile_rows; ++i)
+    key->row_start_sb[i] = cm->tiles.row_start_sb[i];
+}
+
+// Caches the immutable per-job tile/stripe geometry and first-unit indices so
+// later frames with the same frame geometry and restoration sizes only need to
+// refresh work estimates from the current unit types.
+static int build_lr_job_template(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
+                                 AV2_COMMON *cm) {
   FilterFrameCtxt *ctxt = lr_ctxt->ctxt;
 
   const int num_planes = av2_num_planes(cm);
-  AV2LrMTInfo *lr_job_queue = lr_sync->job_queue;
+  AV2LrMTInfo *const job_template = lr_sync->job_template;
   int32_t job_counter = 0;
-  lr_sync->jobs_enqueued = 0;
 
   const int num_tile_rows = cm->tiles.rows;
   const int num_tile_cols = cm->tiles.cols;
@@ -1358,7 +1393,6 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
         const int tile_h = tile_rect.bottom - tile_rect.top;
         int y0 = 0, lr_unit_row = 0;
 
-        // Loop over tile height in steps of LR unit size.
         while (y0 < tile_h) {
           int remaining_h = tile_h - y0;
           int lru_height = (lr_unit_row ==
@@ -1368,6 +1402,8 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
           RestorationTileLimits limits;
           limits.v_start = tile_rect.top + y0;
           limits.v_end = tile_rect.top + y0 + lru_height;
+          limits.h_start = 0;
+          limits.h_end = 0;
           assert(limits.v_end <= tile_rect.bottom);
           if (limits.v_start == tile_rect.top) {
             const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
@@ -1394,9 +1430,6 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
                 AVMMIN(nominal_stripe_height,
                        remaining_stripes.v_end - remaining_stripes.v_start);
 
-            // Emit one independent job per horizontal restoration unit so
-            // long stripes balance across workers. Each job keeps the full
-            // stripe coordinates and uses the immutable input halo.
             int x0 = 0;
             for (int stripe_col = 0; stripe_col < hunits_per_tile;
                  ++stripe_col) {
@@ -1409,36 +1442,29 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
               assert(limits.h_end <= tile_rect.right);
               remaining_stripes.h_start = limits.h_start;
               remaining_stripes.h_end = limits.h_end;
-              const int unit_idx =
-                  unit_idx0 + lr_unit_row * unit_stride + stripe_col;
-              const RestorationUnitInfo *lr_unit_info =
-                  &ctxt[plane].rsi->unit_info[unit_idx];
-              const RestorationType unit_rtype = lr_unit_info->restoration_type;
 
               if (job_counter >= lr_sync->rows) return 0;
-              lr_job_queue[job_counter].lr_unit_row = lr_unit_row;
-              lr_job_queue[job_counter].plane = plane;
-              lr_job_queue[job_counter].limits = limits;
-              lr_job_queue[job_counter].remaining_stripes = remaining_stripes;
-              lr_job_queue[job_counter].tile_rect = tile_rect;
-              lr_job_queue[job_counter].tile_row = tile_row;
-              lr_job_queue[job_counter].tile_col = tile_col;
-              lr_job_queue[job_counter].proc_height = proc_height;
-              lr_job_queue[job_counter].start_height = unit_row;
-              lr_job_queue[job_counter].none_type_count =
-                  unit_rtype == RESTORE_NONE ? 1 : 0;
-              lr_job_queue[job_counter].work_estimate =
-                  lru_width * lr_unit_cost(unit_rtype, is_uv) * proc_height;
-              lr_job_queue[job_counter].order = job_counter;
-              lr_job_queue[job_counter].unit_idx0 = unit_idx0;
-              lr_job_queue[job_counter].tile_stripe0 = tile_stripe0;
-              lr_job_queue[job_counter].hunits_per_tile = hunits_per_tile;
-              lr_job_queue[job_counter].unit_stride = unit_stride;
-              lr_job_queue[job_counter].unit_size = unit_size;
-              lr_job_queue[job_counter].hunit_start = stripe_col;
-              lr_job_queue[job_counter].hunit_end = stripe_col + 1;
+              AV2LrMTInfo *const job = &job_template[job_counter];
+              job->lr_unit_row = lr_unit_row;
+              job->plane = plane;
+              job->limits = limits;
+              job->remaining_stripes = remaining_stripes;
+              job->tile_rect = tile_rect;
+              job->tile_row = tile_row;
+              job->tile_col = tile_col;
+              job->proc_height = proc_height;
+              job->start_height = unit_row;
+              job->none_type_count = 0;
+              job->work_estimate = 0;
+              job->order = 0;
+              job->unit_idx0 = unit_idx0;
+              job->tile_stripe0 = tile_stripe0;
+              job->hunits_per_tile = hunits_per_tile;
+              job->unit_stride = unit_stride;
+              job->unit_size = unit_size;
+              job->hunit_start = stripe_col;
+              job->hunit_end = stripe_col + 1;
               job_counter++;
-              lr_sync->jobs_enqueued++;
               x0 += lru_width;
             }
             unit_row += proc_height;
@@ -1450,7 +1476,50 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
     }
   }
 
-  const int num_jobs = lr_sync->jobs_enqueued;
+  lr_sync->job_template_count = job_counter;
+  return 1;
+}
+
+static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
+                               AV2_COMMON *cm) {
+  FilterFrameCtxt *ctxt = lr_ctxt->ctxt;
+
+  const int num_planes = av2_num_planes(cm);
+  lr_sync->jobs_enqueued = 0;
+
+  AV2LrGeomKey key;
+  fill_lr_geom_key(cm, num_planes, &key);
+  if (!lr_sync->geom_key_valid ||
+      memcmp(&key, &lr_sync->geom_key, sizeof(key)) != 0) {
+    lr_sync->geom_key_valid = 0;
+    if (!build_lr_job_template(lr_sync, lr_ctxt, cm)) return 0;
+    lr_sync->geom_key = key;
+    lr_sync->geom_key_valid = 1;
+  }
+
+  const int num_jobs = lr_sync->job_template_count;
+  if (num_jobs > lr_sync->rows) return 0;
+  AV2LrMTInfo *const lr_job_queue = lr_sync->job_queue;
+  for (int i = 0; i < num_jobs; ++i) {
+    lr_job_queue[i] = lr_sync->job_template[i];
+    const int plane = lr_job_queue[i].plane;
+    const int is_uv = plane > 0;
+    const int unit_idx =
+        lr_job_queue[i].unit_idx0 +
+        lr_job_queue[i].lr_unit_row * lr_job_queue[i].unit_stride +
+        lr_job_queue[i].hunit_start;
+    const RestorationType unit_rtype =
+        ctxt[plane].rsi->unit_info[unit_idx].restoration_type;
+    const int lru_width =
+        lr_job_queue[i].limits.h_end - lr_job_queue[i].limits.h_start;
+    lr_job_queue[i].none_type_count = unit_rtype == RESTORE_NONE ? 1 : 0;
+    lr_job_queue[i].work_estimate =
+        lru_width * lr_unit_cost(unit_rtype, is_uv) *
+        lr_job_queue[i].proc_height;
+    lr_job_queue[i].order = i;
+    lr_sync->jobs_enqueued = i + 1;
+  }
+
   if (num_jobs > 1) {
     AV2LrSortKey *const keys = lr_sync->job_sort_keys;
     AV2LrMTInfo *const tmp = lr_sync->job_sort_tmp;
@@ -1674,7 +1743,9 @@ static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
   static_assert(MAX_MB_PLANE == 3, "");
 
   if (enc_mode) {
-    int capacity = count_lr_jobs_upper(cm, num_planes);
+    int capacity = lr_sync->geom_key_valid
+                       ? lr_sync->job_template_count
+                       : count_lr_jobs_upper(cm, num_planes);
     if (capacity <= 0) capacity = 1;
     for (int attempt = 0;; ++attempt) {
       if (capacity > lr_sync->rows || num_workers > lr_sync->num_workers) {

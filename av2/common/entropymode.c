@@ -792,9 +792,148 @@ static void init_mode_probs(FRAME_CONTEXT *fc,
   av2_copy(fc->intra_dip_mode_n6_cdf, default_intra_dip_mode_n6_cdf);
 }
 
+#if defined(__ARM_NEON)
+static const uint16_t avg_cdf_mask_s6[3][8] = {
+  { 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0 },
+  { 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0 },
+};
+static const uint16_t avg_cdf_mask_s7[7][8] = {
+  { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0 },
+  { 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0 },
+  { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0 },
+};
+// Active-lane masks for cumulative tile averaging (stride 7, four symbols).
+static const uint16_t cum_avg_mask_s7[7][8] = {
+  { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF },
+  { 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF },
+  { 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF },
+  { 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0 },
+  { 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0 },
+  { 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0 },
+};
+
+#define DEFINE_CUM_AVG_ROW(NAME, SHIFT)                                    \
+  static INLINE void NAME(avm_cdf_prob *left, const avm_cdf_prob *tr,      \
+                          uint16x8_t mask, int use_mask) {                 \
+    const uint16x8_t vl = vld1q_u16(left);                                 \
+    const uint16x8_t vt = vld1q_u16(tr);                                   \
+    uint16x8_t res = vaddq_u16(vl, vshrq_n_u16(vt, SHIFT));                \
+    if (use_mask) res = vbslq_u16(mask, res, vl);                          \
+    vst1q_u16(left, res);                                                  \
+  }
+
+DEFINE_CUM_AVG_ROW(cumulative_avg_row8_s1, 1)
+DEFINE_CUM_AVG_ROW(cumulative_avg_row8_s2, 2)
+
+#define DEFINE_CUMULATIVE_AVG_SHIFT(FN, ROW8, SHIFT)                        \
+  static AVM_INLINE void FN(avm_cdf_prob *cdf_ptr_left,                     \
+                            const avm_cdf_prob *cdf_ptr_tr, int num_cdfs,   \
+                            int cdf_stride, int nsymbs) {                   \
+    const int active = nsymbs + 1;                                          \
+    const uint16x8_t lane = { 0, 1, 2, 3, 4, 5, 6, 7 };                     \
+    int si = 0;                                                             \
+    if ((cdf_stride == 6 && nsymbs == 2) ||                                 \
+        (cdf_stride == 7 && nsymbs == 3)) {                                 \
+      const int total = num_cdfs * cdf_stride;                              \
+      const int chunks = total / 8;                                         \
+      const uint16_t (*masks)[8] =                                          \
+          cdf_stride == 6 ? avg_cdf_mask_s6 : cum_avg_mask_s7;              \
+      const int period = cdf_stride == 6 ? 3 : 7;                           \
+      int phase = 0;                                                        \
+      int pos = 0;                                                          \
+      for (int c = 0; c < chunks; c++) {                                    \
+        const uint16x8_t mask = vld1q_u16(masks[phase]);                    \
+        ROW8(cdf_ptr_left + pos, cdf_ptr_tr + pos, mask, 1);               \
+        pos += 8;                                                           \
+        phase++;                                                            \
+        if (phase == period) phase = 0;                                     \
+      }                                                                     \
+      for (; pos < total; pos++) {                                          \
+        if (pos % cdf_stride < active) {                                    \
+          cdf_ptr_left[pos] =                                               \
+              cdf_ptr_left[pos] + (cdf_ptr_tr[pos] >> SHIFT);              \
+          assert(cdf_ptr_left[pos] >= 0 &&                                  \
+                 cdf_ptr_left[pos] < CDF_PROB_TOP);                         \
+        }                                                                   \
+      }                                                                     \
+      return;                                                               \
+    }                                                                       \
+    if (cdf_stride >= 8 && active <= 8) {                                   \
+      const uint16x8_t mask =                                               \
+          vcltq_u16(lane, vdupq_n_u16((uint16_t)active));                   \
+      for (; si < num_cdfs; si++) {                                         \
+        ROW8(cdf_ptr_left + si * cdf_stride, cdf_ptr_tr + si * cdf_stride,  \
+             mask, 1);                                                      \
+      }                                                                     \
+      return;                                                               \
+    }                                                                       \
+    if (cdf_stride >= 16) {                                                 \
+      const uint16x8_t all = vdupq_n_u16(0xFFFF);                           \
+      const uint16x8_t mask1 =                                              \
+          vcltq_u16(lane, vdupq_n_u16((uint16_t)(active - 8)));             \
+      for (; si < num_cdfs; si++) {                                         \
+        avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;                \
+        const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;              \
+        ROW8(left, tr, all, 0);                                             \
+        ROW8(left + 8, tr + 8, mask1, 1);                                   \
+        for (int j = 16; j < active; j++) {                                 \
+          left[j] = left[j] + (tr[j] >> SHIFT);                             \
+          assert(left[j] >= 0 && left[j] < CDF_PROB_TOP);                   \
+        }                                                                   \
+      }                                                                     \
+      return;                                                               \
+    }                                                                       \
+    if (cdf_stride >= 8) {                                                  \
+      const uint16x8_t all = vdupq_n_u16(0xFFFF);                           \
+      for (; si < num_cdfs; si++) {                                         \
+        avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;                \
+        const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;              \
+        ROW8(left, tr, all, 0);                                             \
+        for (int j = 8; j < active; j++) {                                  \
+          left[j] = left[j] + (tr[j] >> SHIFT);                             \
+          assert(left[j] >= 0 && left[j] < CDF_PROB_TOP);                   \
+        }                                                                   \
+      }                                                                     \
+      return;                                                               \
+    }                                                                       \
+    for (int i = 0; i < num_cdfs; i++) {                                    \
+      for (int j = 0; j <= nsymbs; j++) {                                   \
+        const int index = i * cdf_stride + j;                               \
+        cdf_ptr_left[index] =                                               \
+            cdf_ptr_left[index] + (cdf_ptr_tr[index] >> SHIFT);             \
+        assert(cdf_ptr_left[index] >= 0 &&                                  \
+               cdf_ptr_left[index] < CDF_PROB_TOP);                         \
+      }                                                                     \
+    }                                                                       \
+  }
+
+DEFINE_CUMULATIVE_AVG_SHIFT(cumulative_avg_cdf_symbol_s1,
+                            cumulative_avg_row8_s1, 1)
+DEFINE_CUMULATIVE_AVG_SHIFT(cumulative_avg_cdf_symbol_s2,
+                            cumulative_avg_row8_s2, 2)
+#endif
+
 static AVM_INLINE void cumulative_avg_cdf_symbol(
     avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr, int num_cdfs,
     int cdf_stride, int nsymbs, unsigned int total_tiles_log2) {
+#if defined(__ARM_NEON)
+  if (total_tiles_log2 == 1) {
+    cumulative_avg_cdf_symbol_s1(cdf_ptr_left, cdf_ptr_tr, num_cdfs,
+                                 cdf_stride, nsymbs);
+    return;
+  }
+  if (total_tiles_log2 == 2) {
+    cumulative_avg_cdf_symbol_s2(cdf_ptr_left, cdf_ptr_tr, num_cdfs,
+                                 cdf_stride, nsymbs);
+    return;
+  }
+#endif
   for (int i = 0; i < num_cdfs; i++) {
     for (int j = 0; j <= nsymbs; j++) {
       const int index = i * cdf_stride + j;
@@ -1422,20 +1561,6 @@ void av2_shift_cdf_symbols(FRAME_CONTEXT *ctx_ptr,
 }
 
 #if defined(__ARM_NEON)
-static const uint16_t avg_cdf_mask_s6[3][8] = {
-  { 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF },
-  { 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0 },
-  { 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0 },
-};
-static const uint16_t avg_cdf_mask_s7[7][8] = {
-  { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0xFFFF, 0xFFFF },
-  { 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF },
-  { 0xFFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF },
-  { 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF },
-  { 0xFFFF, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0 },
-  { 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0 },
-  { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0 },
-};
 static INLINE void avg_cdf_row8(avm_cdf_prob *left, const avm_cdf_prob *tr,
                                 uint16x4_t wt_left, uint16x4_t wt_tr,
                                 uint32x4_t offset, int32x4_t neg_shift,
@@ -1453,6 +1578,198 @@ static INLINE void avg_cdf_row8(avm_cdf_prob *left, const avm_cdf_prob *tr,
   if (use_mask) res = vbslq_u16(mask, res, vl);
   vst1q_u16(left, res);
 }
+static INLINE void avg_cdf_row8_3to1_loaded(avm_cdf_prob *left,
+                                            uint16x8_t vl, uint16x8_t vt,
+                                            uint16x8_t mask, int use_mask,
+                                            int skip_equal) {
+  if (skip_equal && vmaxvq_u16(veorq_u16(vl, vt)) == 0) return;
+  const int32x4_t dlo = vrshrq_n_s32(
+      vreinterpretq_s32_u32(vsubl_u16(vget_low_u16(vt), vget_low_u16(vl))), 2);
+  const int32x4_t dhi = vrshrq_n_s32(
+      vreinterpretq_s32_u32(vsubl_u16(vget_high_u16(vt), vget_high_u16(vl))),
+      2);
+  const uint32x4_t rlo =
+      vaddw_u16(vreinterpretq_u32_s32(dlo), vget_low_u16(vl));
+  const uint32x4_t rhi =
+      vaddw_u16(vreinterpretq_u32_s32(dhi), vget_high_u16(vl));
+  uint16x8_t res = vcombine_u16(vmovn_u32(rlo), vmovn_u32(rhi));
+  if (use_mask) res = vbslq_u16(mask, res, vl);
+  vst1q_u16(left, res);
+}
+static INLINE void avg_cdf_row8_3to1(avm_cdf_prob *left,
+                                     const avm_cdf_prob *tr, uint16x8_t mask,
+                                     int use_mask, int skip_equal) {
+  const uint16x8_t vl = vld1q_u16(left);
+  const uint16x8_t vt = vld1q_u16(tr);
+  avg_cdf_row8_3to1_loaded(left, vl, vt, mask, use_mask, skip_equal);
+}
+static INLINE int avg_cdf_spans_overlap(const avm_cdf_prob *left,
+                                        const avm_cdf_prob *tr, int num_cdfs,
+                                        int cdf_stride) {
+  const uintptr_t l0 = (uintptr_t)left;
+  const uintptr_t t0 = (uintptr_t)tr;
+  const size_t span = (size_t)num_cdfs * cdf_stride * sizeof(avm_cdf_prob);
+  return l0 < t0 + span && t0 < l0 + span;
+}
+static void avg_cdf_symbol_3to1(avm_cdf_prob *cdf_ptr_left,
+                                const avm_cdf_prob *cdf_ptr_tr, int num_cdfs,
+                                int cdf_stride, int nsymbs, int skip_equal) {
+  const int active = nsymbs + 1;
+  const uint16x8_t lane = { 0, 1, 2, 3, 4, 5, 6, 7 };
+  const int no_overlap =
+      !avg_cdf_spans_overlap(cdf_ptr_left, cdf_ptr_tr, num_cdfs, cdf_stride);
+  int si = 0;
+  if ((cdf_stride == 6 && nsymbs == 2) ||
+      (cdf_stride == 7 && nsymbs == 3)) {
+    const int total = num_cdfs * cdf_stride;
+    const int chunks = total / 8;
+    const uint16_t (*masks)[8] =
+        cdf_stride == 6 ? avg_cdf_mask_s6 : avg_cdf_mask_s7;
+    const int period = cdf_stride == 6 ? 3 : 7;
+    int phase = 0;
+    int pos = 0;
+    int c = 0;
+    if (no_overlap && chunks > 0) {
+      uint16x8_t vl = vld1q_u16(cdf_ptr_left);
+      uint16x8_t vt = vld1q_u16(cdf_ptr_tr);
+      uint16x8_t mask = vld1q_u16(masks[0]);
+      for (; c + 1 < chunks; c++) {
+        pos += 8;
+        phase++;
+        if (phase == period) phase = 0;
+        const uint16x8_t nvl = vld1q_u16(cdf_ptr_left + pos);
+        const uint16x8_t nvt = vld1q_u16(cdf_ptr_tr + pos);
+        const uint16x8_t nmask = vld1q_u16(masks[phase]);
+        avg_cdf_row8_3to1_loaded(cdf_ptr_left + pos - 8, vl, vt, mask, 1,
+                                 skip_equal);
+        vl = nvl;
+        vt = nvt;
+        mask = nmask;
+      }
+      avg_cdf_row8_3to1_loaded(cdf_ptr_left + pos, vl, vt, mask, 1,
+                               skip_equal);
+      pos += 8;
+    } else {
+      for (; c < chunks; c++) {
+        const uint16x8_t mask = vld1q_u16(masks[phase]);
+        avg_cdf_row8_3to1(cdf_ptr_left + pos, cdf_ptr_tr + pos, mask, 1,
+                          skip_equal);
+        pos += 8;
+        phase++;
+        if (phase == period) phase = 0;
+      }
+    }
+    for (; pos < total; pos++) {
+      if (pos % cdf_stride < active) {
+        cdf_ptr_left[pos] = (avm_cdf_prob)((3 * (int)cdf_ptr_left[pos] +
+                                            (int)cdf_ptr_tr[pos] + 2) >>
+                                           2);
+        assert(cdf_ptr_left[pos] >= 0 && cdf_ptr_left[pos] < CDF_PROB_TOP);
+      }
+    }
+    return;
+  }
+  if (cdf_stride >= 8 && active <= 8) {
+    const uint16x8_t mask = vcltq_u16(lane, vdupq_n_u16((uint16_t)active));
+    if (no_overlap && num_cdfs > 0) {
+      uint16x8_t vl = vld1q_u16(cdf_ptr_left);
+      uint16x8_t vt = vld1q_u16(cdf_ptr_tr);
+      for (; si + 1 < num_cdfs; si++) {
+        const avm_cdf_prob *nl = cdf_ptr_left + (si + 1) * cdf_stride;
+        const avm_cdf_prob *nt = cdf_ptr_tr + (si + 1) * cdf_stride;
+        const uint16x8_t nvl = vld1q_u16(nl);
+        const uint16x8_t nvt = vld1q_u16(nt);
+        avg_cdf_row8_3to1_loaded(cdf_ptr_left + si * cdf_stride, vl, vt, mask,
+                                 1, skip_equal);
+        vl = nvl;
+        vt = nvt;
+      }
+      avg_cdf_row8_3to1_loaded(cdf_ptr_left + si * cdf_stride, vl, vt, mask,
+                               1, skip_equal);
+    } else {
+      for (; si < num_cdfs; si++) {
+        avg_cdf_row8_3to1(cdf_ptr_left + si * cdf_stride,
+                          cdf_ptr_tr + si * cdf_stride, mask, 1, skip_equal);
+      }
+    }
+    return;
+  }
+  if (cdf_stride >= 16) {
+    const uint16x8_t all = vdupq_n_u16(0xFFFF);
+    const uint16x8_t mask1 =
+        vcltq_u16(lane, vdupq_n_u16((uint16_t)(active - 8)));
+    for (; si < num_cdfs; si++) {
+      avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;
+      const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;
+      if (no_overlap) {
+        const uint16x8_t vl0 = vld1q_u16(left);
+        const uint16x8_t vt0 = vld1q_u16(tr);
+        const uint16x8_t vl1 = vld1q_u16(left + 8);
+        const uint16x8_t vt1 = vld1q_u16(tr + 8);
+        avg_cdf_row8_3to1_loaded(left, vl0, vt0, all, 0, skip_equal);
+        avg_cdf_row8_3to1_loaded(left + 8, vl1, vt1, mask1, 1, skip_equal);
+      } else {
+        avg_cdf_row8_3to1(left, tr, all, 0, skip_equal);
+        avg_cdf_row8_3to1(left + 8, tr + 8, mask1, 1, skip_equal);
+      }
+      for (int j = 16; j < active; j++) {
+        left[j] = (avm_cdf_prob)((3 * (int)left[j] + (int)tr[j] + 2) >> 2);
+        assert(left[j] >= 0 && left[j] < CDF_PROB_TOP);
+      }
+    }
+    return;
+  }
+  if (cdf_stride >= 8) {
+    const uint16x8_t all = vdupq_n_u16(0xFFFF);
+    if (no_overlap && num_cdfs > 0) {
+      uint16x8_t vl = vld1q_u16(cdf_ptr_left);
+      uint16x8_t vt = vld1q_u16(cdf_ptr_tr);
+      for (; si + 1 < num_cdfs; si++) {
+        const avm_cdf_prob *nl = cdf_ptr_left + (si + 1) * cdf_stride;
+        const avm_cdf_prob *nt = cdf_ptr_tr + (si + 1) * cdf_stride;
+        const uint16x8_t nvl = vld1q_u16(nl);
+        const uint16x8_t nvt = vld1q_u16(nt);
+        avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;
+        const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;
+        avg_cdf_row8_3to1_loaded(left, vl, vt, all, 0, skip_equal);
+        vl = nvl;
+        vt = nvt;
+        for (int j = 8; j < active; j++) {
+          left[j] = (avm_cdf_prob)((3 * (int)left[j] + (int)tr[j] + 2) >> 2);
+          assert(left[j] >= 0 && left[j] < CDF_PROB_TOP);
+        }
+      }
+      const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;
+      avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;
+      avg_cdf_row8_3to1_loaded(left, vl, vt, all, 0, skip_equal);
+      for (int j = 8; j < active; j++) {
+        left[j] = (avm_cdf_prob)((3 * (int)left[j] + (int)tr[j] + 2) >> 2);
+        assert(left[j] >= 0 && left[j] < CDF_PROB_TOP);
+      }
+    } else {
+      for (; si < num_cdfs; si++) {
+        avm_cdf_prob *left = cdf_ptr_left + si * cdf_stride;
+        const avm_cdf_prob *tr = cdf_ptr_tr + si * cdf_stride;
+        avg_cdf_row8_3to1(left, tr, all, 0, skip_equal);
+        for (int j = 8; j < active; j++) {
+          left[j] = (avm_cdf_prob)((3 * (int)left[j] + (int)tr[j] + 2) >> 2);
+          assert(left[j] >= 0 && left[j] < CDF_PROB_TOP);
+        }
+      }
+    }
+    return;
+  }
+  for (int i = 0; i < num_cdfs; i++) {
+    for (int j = 0; j <= nsymbs; j++) {
+      const int idx = i * cdf_stride + j;
+      cdf_ptr_left[idx] =
+          (avm_cdf_prob)((3 * (int)cdf_ptr_left[idx] +
+                          (int)cdf_ptr_tr[idx] + 2) >>
+                         2);
+      assert(cdf_ptr_left[idx] >= 0 && cdf_ptr_left[idx] < CDF_PROB_TOP);
+    }
+  }
+}
 #endif
 
 static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
@@ -1464,6 +1781,11 @@ static void avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left, avm_cdf_prob *cdf_ptr_tr,
   const int skip_equal =
       shift > 0 && (wt_left + wt_tr) == (1 << shift) &&
       offset == (1u << (shift - 1));
+  if (wt_left == 3 && wt_tr == 1 && shift == 2 && offset == 2) {
+    avg_cdf_symbol_3to1(cdf_ptr_left, cdf_ptr_tr, num_cdfs, cdf_stride, nsymbs,
+                        skip_equal);
+    return;
+  }
   const uint16x4_t vwt_left = vdup_n_u16((uint16_t)wt_left);
   const uint16x4_t vwt_tr = vdup_n_u16((uint16_t)wt_tr);
   const uint32x4_t voffset = vdupq_n_u32(offset);

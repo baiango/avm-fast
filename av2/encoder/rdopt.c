@@ -160,10 +160,11 @@ typedef struct InterModeSearchState {
   int dist_order_refs[REF_FRAMES];
   int64_t mode_threshold[MB_MODE_COUNT];
   // Lazily computed base thresholds: only modes whose threshold is actually
-  // queried pay for the widened multiply/shift. Frequency factors are
-  // snapshotted at pick initialization so later updates cannot change it.
+  // queried pay for the widened multiply/shift. The frequency-factor row in
+  // x->thresh_freq_fact[bsize] is unchanged for the duration of this pick;
+  // adaptive updates happen only after mode search has finished.
   uint64_t mode_threshold_valid;
-  int mode_threshold_factors[MB_MODE_COUNT];
+  const int *mode_threshold_factors;
   const int *mode_threshold_rd;
   int64_t best_intra_rd;
   int64_t best_pred_diff[REFERENCE_MODES];
@@ -8476,9 +8477,7 @@ static AVM_INLINE void init_inter_mode_search_state(
          sizeof(search_state->dist_order_refs));
 
   search_state->mode_threshold_rd = cpi->rd.threshes[segment_id][bsize];
-  memcpy(search_state->mode_threshold_factors,
-         x->thresh_freq_fact[bsize],
-         sizeof(search_state->mode_threshold_factors));
+  search_state->mode_threshold_factors = x->thresh_freq_fact[bsize];
   search_state->mode_threshold_valid = 0;
 
   search_state->best_intra_rd = INT64_MAX;

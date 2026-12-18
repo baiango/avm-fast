@@ -176,6 +176,30 @@ static void write_truncated_rice(avm_writer *w, int level, int m, int k,
   }
 }
 
+// Packed (m, Exp-Golomb order k, escape cutoff cmax) for each bounded HR
+// context: ctx 0-3, 4-7, 8-15, 16-31, 32-63, and >=64 (index 64).
+#define HR_DESC(m, k, cmax) ((uint16_t)((m) | ((k) << 4) | ((cmax) << 8)))
+static const uint16_t adaptive_hr_desc[65] = {
+  HR_DESC(1, 2, 5), HR_DESC(1, 2, 5), HR_DESC(1, 2, 5), HR_DESC(1, 2, 5),
+  HR_DESC(2, 3, 6), HR_DESC(2, 3, 6), HR_DESC(2, 3, 6), HR_DESC(2, 3, 6),
+  HR_DESC(3, 4, 6), HR_DESC(3, 4, 6), HR_DESC(3, 4, 6), HR_DESC(3, 4, 6),
+  HR_DESC(3, 4, 6), HR_DESC(3, 4, 6), HR_DESC(3, 4, 6), HR_DESC(3, 4, 6),
+  HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6),
+  HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6),
+  HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6),
+  HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6), HR_DESC(4, 5, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6), HR_DESC(5, 6, 6),
+  HR_DESC(6, 7, 6),
+};
+#undef HR_DESC
+
 /*!\brief Encode and write to bitstream the input high range (HR) value of the
  * coefficient level using adaptive Truncated-Rice coding .
  *
@@ -196,8 +220,12 @@ static void write_truncated_rice(avm_writer *w, int level, int m, int k,
  *
  */
 static void write_adaptive_hr(avm_writer *w, int level, int ctx) {
-  int m = get_adaptive_param(ctx);
-  write_truncated_rice(w, level, m, m + 1, AVMMIN(m + 4, 6));
+  const int ctx_idx = ctx < 0 ? 0 : AVMMIN(ctx, 64);
+  const uint16_t desc = adaptive_hr_desc[ctx_idx];
+  const int m = desc & 0xF;
+  const int k = (desc >> 4) & 0xF;
+  const int cmax = desc >> 8;
+  write_truncated_rice(w, level, m, k, cmax);
 }
 
 static AVM_FORCE_INLINE int64_t get_coeff_dist(tran_low_t tcoeff,

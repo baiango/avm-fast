@@ -52,6 +52,203 @@
 #include "av2/encoder/partition_ml.h"
 #endif
 
+// Small-span checkpoint copy/restore helpers. The search saves and restores
+// per-plane entropy and partition contexts for every partition node; the spans
+// are tiny powers of two, so inline fixed-width moves avoid the call overhead
+// of a variable-length memcpy while preserving exactly the same bytes.
+static AVM_INLINE void ps_copy_ctx(char *dst, const char *src, int len) {
+  switch (len) {
+    case 0: return;
+    case 1: dst[0] = src[0]; return;
+    case 2: {
+      uint16_t v;
+      memcpy(&v, src, sizeof(v));
+      memcpy(dst, &v, sizeof(v));
+      return;
+    }
+    case 4: {
+      uint32_t v;
+      memcpy(&v, src, sizeof(v));
+      memcpy(dst, &v, sizeof(v));
+      return;
+    }
+    case 8: {
+      uint64_t v;
+      memcpy(&v, src, sizeof(v));
+      memcpy(dst, &v, sizeof(v));
+      return;
+    }
+    case 16: {
+      uint64_t v0, v1;
+      memcpy(&v0, src, sizeof(v0));
+      memcpy(&v1, src + 8, sizeof(v1));
+      memcpy(dst, &v0, sizeof(v0));
+      memcpy(dst + 8, &v1, sizeof(v1));
+      return;
+    }
+    case 32: {
+      uint64_t v[4];
+      memcpy(v, src, sizeof(v));
+      memcpy(dst, v, sizeof(v));
+      return;
+    }
+    default: memcpy(dst, src, (size_t)len); return;
+  }
+}
+
+static AVM_INLINE void ps_zero_ctx(char *dst, int len) {
+  switch (len) {
+    case 0: return;
+    case 1: dst[0] = 0; return;
+    case 2: {
+      const uint16_t v = 0;
+      memcpy(dst, &v, sizeof(v));
+      return;
+    }
+    case 4: {
+      const uint32_t v = 0;
+      memcpy(dst, &v, sizeof(v));
+      return;
+    }
+    case 8: {
+      const uint64_t v = 0;
+      memcpy(dst, &v, sizeof(v));
+      return;
+    }
+    case 16: {
+      const uint64_t v = 0;
+      memcpy(dst, &v, sizeof(v));
+      memcpy(dst + 8, &v, sizeof(v));
+      return;
+    }
+    case 32: {
+      uint64_t v[4] = { 0, 0, 0, 0 };
+      memcpy(dst, v, sizeof(v));
+      return;
+    }
+    default: memset(dst, 0, (size_t)len); return;
+  }
+}
+
+static AVM_INLINE void ps_mark_block_as_not_coded(MACROBLOCKD *xd, int mi_row,
+                                                  int mi_col, BLOCK_SIZE bsize,
+                                                  BLOCK_SIZE sb_size) {
+  const int sb_mi_size = mi_size_wide[sb_size];
+  const int mi_row_offset = mi_row & (sb_mi_size - 1);
+  const int mi_col_offset = mi_col & (sb_mi_size - 1);
+  const int width = mi_size_wide[bsize];
+  for (int r = 0; r < mi_size_high[bsize]; ++r) {
+    const int pos =
+        (mi_row_offset + r) * xd->is_mi_coded_stride + mi_col_offset;
+    switch (xd->tree_type) {
+      case SHARED_PART:
+        ps_zero_ctx((char *)&xd->is_mi_coded[0][pos], width);
+        ps_zero_ctx((char *)&xd->is_mi_coded[1][pos], width);
+        break;
+      case LUMA_PART:
+        ps_zero_ctx((char *)&xd->is_mi_coded[0][pos], width);
+        break;
+      case CHROMA_PART:
+        ps_zero_ctx((char *)&xd->is_mi_coded[1][pos], width);
+        break;
+      default: assert(0 && "Invalid tree type");
+    }
+  }
+}
+
+static void ps_restore_context(const AV2_COMMON *cm, MACROBLOCK *x,
+                               const RD_SEARCH_MACROBLOCK_CONTEXT *ctx,
+                               int mi_row, int mi_col, BLOCK_SIZE bsize,
+                               const int num_planes) {
+  MACROBLOCKD *xd = &x->e_mbd;
+  const int num_4x4_blocks_wide = mi_size_wide[bsize];
+  const int num_4x4_blocks_high = mi_size_high[bsize];
+  const int mi_width = mi_size_wide[bsize];
+  const int mi_height = mi_size_high[bsize];
+  int a_offset = 0;
+  int l_offset = 0;
+  const int start_plane = (xd->tree_type == CHROMA_PART);
+  for (int p = 0; p < start_plane; ++p) {
+    a_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_wide) >>
+              xd->plane[p].subsampling_x);
+    l_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_high) >>
+              xd->plane[p].subsampling_y);
+  }
+  for (int p = start_plane; p < num_planes; p++) {
+    const int tx_col = mi_col;
+    const int tx_row = mi_row & MAX_MIB_MASK;
+    const int a_len = (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_wide) >>
+                            xd->plane[p].subsampling_x);
+    const int l_len = (int)((sizeof(ENTROPY_CONTEXT) * num_4x4_blocks_high) >>
+                            xd->plane[p].subsampling_y);
+    ps_copy_ctx((char *)xd->above_entropy_context[p] +
+                    (tx_col >> xd->plane[p].subsampling_x),
+                (const char *)ctx->a + a_offset, a_len);
+    a_offset += a_len;
+    ps_copy_ctx((char *)xd->left_entropy_context[p] +
+                    (tx_row >> xd->plane[p].subsampling_y),
+                (const char *)ctx->l + l_offset, l_len);
+    l_offset += l_len;
+    ps_copy_ctx((char *)xd->above_partition_context[p] + mi_col,
+                (const char *)ctx->sa + mi_width * p,
+                (int)(sizeof(*xd->above_partition_context[p]) * mi_width));
+    ps_copy_ctx((char *)xd->left_partition_context[p] +
+                    (mi_row & MAX_MIB_MASK),
+                (const char *)ctx->sl + mi_height * p,
+                (int)(sizeof(xd->left_partition_context[p][0]) * mi_height));
+  }
+  ps_mark_block_as_not_coded(xd, mi_row, mi_col, bsize, cm->sb_size);
+}
+
+static void ps_save_context(const MACROBLOCK *x,
+                            RD_SEARCH_MACROBLOCK_CONTEXT *ctx, int mi_row,
+                            int mi_col, BLOCK_SIZE bsize,
+                            const int num_planes) {
+  const MACROBLOCKD *xd = &x->e_mbd;
+  const int mi_width = mi_size_wide[bsize];
+  const int mi_height = mi_size_high[bsize];
+  int a_offset = 0;
+  int l_offset = 0;
+  const int start_plane = (xd->tree_type == CHROMA_PART);
+  for (int p = 0; p < start_plane; ++p) {
+    a_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * mi_width) >>
+              xd->plane[p].subsampling_x);
+    l_offset +=
+        (int)((sizeof(ENTROPY_CONTEXT) * mi_height) >>
+              xd->plane[p].subsampling_y);
+  }
+  for (int p = start_plane; p < num_planes; p++) {
+    const int tx_col = mi_col;
+    const int tx_row = mi_row & MAX_MIB_MASK;
+    const int a_len =
+        (int)((sizeof(ENTROPY_CONTEXT) * mi_width) >>
+              xd->plane[p].subsampling_x);
+    const int l_len =
+        (int)((sizeof(ENTROPY_CONTEXT) * mi_height) >>
+              xd->plane[p].subsampling_y);
+    ps_copy_ctx((char *)ctx->a + a_offset,
+                (const char *)xd->above_entropy_context[p] +
+                    (tx_col >> xd->plane[p].subsampling_x),
+                a_len);
+    a_offset += a_len;
+    ps_copy_ctx((char *)ctx->l + l_offset,
+                (const char *)xd->left_entropy_context[p] +
+                    (tx_row >> xd->plane[p].subsampling_y),
+                l_len);
+    l_offset += l_len;
+    ps_copy_ctx((char *)ctx->sa + mi_width * p,
+                (const char *)xd->above_partition_context[p] + mi_col,
+                (int)(sizeof(*xd->above_partition_context[p]) * mi_width));
+    ps_copy_ctx((char *)ctx->sl + mi_height * p,
+                (const char *)xd->left_partition_context[p] +
+                    (mi_row & MAX_MIB_MASK),
+                (int)(sizeof(xd->left_partition_context[p][0]) * mi_height));
+  }
+}
+
 static double get_partition_size_multiplier(BLOCK_SIZE bsize) {
   switch (bsize) {
     case BLOCK_128X128:
@@ -3080,7 +3277,7 @@ void av2_rd_use_partition(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
 
   pc_tree->partitioning = partition;
 
-  av2_save_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_save_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
 
   if (bsize == BLOCK_16X16 && cpi->vaq_refresh) {
     av2_set_offsets(cpi, tile_info, x, mi_row, mi_col, bsize,
@@ -3256,7 +3453,7 @@ void av2_rd_use_partition(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     }
   }
 
-  av2_restore_context(cm, x, &x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_restore_context(cm, x, &x_ctx, mi_row, mi_col, bsize, num_planes);
 
   // We must have chosen a partitioning and encoding or we'll fail later on.
   // No other opportunities for success.
@@ -4301,7 +4498,7 @@ static void rectangular_partition_search(
     end_partition_block_timer(part_timing_stats, partition_type,
                               sum_rdc->rdcost);
 #endif  // CONFIG_COLLECT_PARTITION_STATS
-    av2_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
+    ps_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
     restore_level_banks(&x->e_mbd, level_banks);
 
     // force early terminate after successful rect if found
@@ -4727,7 +4924,7 @@ static void none_partition_search(
       best_rdc->rdcost < INT64_MAX) {
     part_search_state->terminate_partition_search = true;
   }
-  av2_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
   restore_level_banks(&x->e_mbd, level_banks);
 }
 
@@ -4921,7 +5118,7 @@ static void split_partition_search(
   end_partition_block_timer(part_timing_stats, PARTITION_SPLIT, sum_rdc.rdcost);
 #endif  // CONFIG_COLLECT_PARTITION_STATS
 
-  av2_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
   restore_level_banks(&x->e_mbd, level_banks);
 
   //  force early terminate after successful split if found
@@ -5353,7 +5550,7 @@ static INLINE void search_intra_region_partitioning(
     pc_tree->partitioning = cur_best_partitioning;
   }
 
-  av2_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
   restore_level_banks(&x->e_mbd, level_banks);
 }
 
@@ -5752,7 +5949,7 @@ static void search_extended_partition(
 #if CONFIG_COLLECT_PARTITION_STATS
   end_partition_block_timer(part_timing_stats, partition_type, sum_rdc.rdcost);
 #endif  // CONFIG_COLLECT_PARTITION_STATS
-  av2_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
   restore_level_banks(&x->e_mbd, level_banks);
 }
 
@@ -6293,7 +6490,7 @@ bool av2_rd_pick_partition(
 #endif  // CONFIG_MIXED_LOSSLESS_ENCODE
     );
 
-  av2_save_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
+  ps_save_context(x, &x_ctx, mi_row, mi_col, bsize, num_planes);
 
   // Non ext partitions search order.
   bool search_none_after_split = false;

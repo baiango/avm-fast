@@ -670,8 +670,11 @@ void av2_joint_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
     av2_get_scaled_ref_frame(cpi, refs[1])
   };
 
-  // Prediction buffer from second frame.
-  DECLARE_ALIGNED(16, uint16_t, second_pred[MAX_SB_SQUARE]);
+  // Prediction buffers from the second frame, one slot per reference so an
+  // unchanged opposite vector can reuse its prediction on later iterations.
+  DECLARE_ALIGNED(16, uint16_t, second_pred_buf[2][MAX_SB_SQUARE]);
+  int_mv cached_pred_mv[2] = { { 0 }, { 0 } };
+  int cached_pred_valid[2] = { 0, 0 };
   int_mv best_mv;
 
   // Allow joint search multiple times iteratively for each reference frame
@@ -723,18 +726,24 @@ void av2_joint_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
     ref_yv12[0] = xd->plane[plane].pre[0];
     ref_yv12[1] = xd->plane[plane].pre[1];
 
-    InterPredParams inter_pred_params;
-    const InterpFilter interp_filters = EIGHTTAP_REGULAR;
+    uint16_t *const second_pred = second_pred_buf[!id];
+    if (!cached_pred_valid[!id] ||
+        cached_pred_mv[!id].as_int != cur_mv[!id].as_int) {
+      InterPredParams inter_pred_params;
+      const InterpFilter interp_filters = EIGHTTAP_REGULAR;
 
-    av2_init_inter_params(&inter_pred_params, pw, ph, mi_row * MI_SIZE,
-                          mi_col * MI_SIZE, 0, 0, xd->bd, 0, &cm->sf_identity,
-                          &ref_yv12[!id], interp_filters);
-    inter_pred_params.conv_params = get_conv_params(0, 0, xd->bd);
+      av2_init_inter_params(&inter_pred_params, pw, ph, mi_row * MI_SIZE,
+                            mi_col * MI_SIZE, 0, 0, xd->bd, 0,
+                            &cm->sf_identity, &ref_yv12[!id], interp_filters);
+      inter_pred_params.conv_params = get_conv_params(0, 0, xd->bd);
 
-    // Since we have scaled the reference frames to match the size of the
-    // current frame we must use a unit scaling factor during mode selection.
-    av2_enc_build_one_inter_predictor(second_pred, pw, &cur_mv[!id].as_mv,
-                                      &inter_pred_params);
+      // Since we have scaled the reference frames to match the size of the
+      // current frame we must use a unit scaling factor during mode selection.
+      av2_enc_build_one_inter_predictor(second_pred, pw, &cur_mv[!id].as_mv,
+                                        &inter_pred_params);
+      cached_pred_mv[!id] = cur_mv[!id];
+      cached_pred_valid[!id] = 1;
+    }
     // Do full-pixel compound motion search on the current reference frame.
     if (id) {
       xd->plane[plane].pre[0] = ref_yv12[id];

@@ -296,6 +296,47 @@ void av2_copy_frame_mvs_tip_frame_mode(const AV2_COMMON *const cm,
 
   const int is_tip_16_16 = is_tip_coded_as_16x16_block(cm, mi);
 
+  if (is_tip_16_16) {
+    for (int h = 0; h < y_inside_boundary; h += 2) {
+      MV_REF *mv = frame_mvs;
+      const int has_lower = h + 1 < y_inside_boundary;
+      for (int w = 0; w < x_inside_boundary; w += 2) {
+        MV_REF rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.ref_frame[0] = NONE_FRAME;
+        rec.ref_frame[1] = NONE_FRAME;
+        int_mv this_mv[2] = { { 0 } };
+        const MV *blk_mv = &mi->mv[0].as_mv;
+        get_tip_mv(cm, blk_mv, cur_tpl_col + w, cur_tpl_row + h, this_mv);
+        if ((abs(this_mv[0].as_mv.row) <= REFMVS_LIMIT) &&
+            (abs(this_mv[0].as_mv.col) <= REFMVS_LIMIT)) {
+          rec.ref_frame[0] = tip_ref->ref_frame[0];
+          rec.mv[0].as_int = this_mv[0].as_int;
+          process_mv_for_tmvp(&rec.mv[0].as_mv);
+        }
+        if (is_tip_two_refs) {
+          if ((abs(this_mv[1].as_mv.row) <= REFMVS_LIMIT) &&
+              (abs(this_mv[1].as_mv.col) <= REFMVS_LIMIT)) {
+            rec.ref_frame[1] = tip_ref->ref_frame[1];
+            rec.mv[1].as_int = this_mv[1].as_int;
+            process_mv_for_tmvp(&rec.mv[1].as_mv);
+          }
+        }
+        check_frame_mv_slot(cm, &rec);
+        const int has_right = w + 1 < x_inside_boundary;
+        mv[0] = rec;
+        if (has_right) mv[1] = rec;
+        if (has_lower) {
+          mv[frame_mvs_stride] = rec;
+          if (has_right) mv[frame_mvs_stride + 1] = rec;
+        }
+        mv += 2;
+      }
+      if (has_lower) frame_mvs += 2 * frame_mvs_stride;
+    }
+    return;
+  }
+
   for (int h = 0; h < y_inside_boundary; h++) {
     MV_REF *mv = frame_mvs;
     for (int w = 0; w < x_inside_boundary; w++) {

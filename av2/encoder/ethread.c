@@ -447,6 +447,90 @@ static void set_encoding_done(AV2_COMP *cpi) {
   }
 }
 
+static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
+                                         TileDataEnc *this_tile,
+                                         int current_mi_row) {
+  AV2_COMMON *const cm = &cpi->common;
+  const TileInfo *const tile_info = &this_tile->tile_info;
+  const int tile_row = tile_info->tile_row;
+  const int tile_col = tile_info->tile_col;
+
+  assert(current_mi_row != -1 && current_mi_row <= tile_info->mi_row_end);
+
+  td->mb.e_mbd.tile_ctx = td->tctx;
+
+  if (this_tile->allow_update_cdf) {
+    td->mb.row_ctx = this_tile->row_ctx;
+    if (current_mi_row == tile_info->mi_row_start)
+      memcpy(td->mb.e_mbd.tile_ctx, &this_tile->tctx, sizeof(FRAME_CONTEXT));
+  } else {
+    memcpy(td->mb.e_mbd.tile_ctx, &this_tile->tctx, sizeof(FRAME_CONTEXT));
+  }
+
+  av2_init_above_context(&cm->above_contexts, av2_num_planes(cm), tile_row,
+                         &td->mb.e_mbd);
+
+  av2_cfl_init(&td->mb.e_mbd.cfl, &cm->seq_params);
+  av2_crc32c_calculator_init(
+      &td->mb.txfm_search_info.mb_rd_record.crc_calculator);
+  av2_zero(td->mb.e_mbd.ref_mv_bank);
+
+  av2_zero(td->mb.e_mbd.warp_param_bank);
+
+  av2_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);
+}
+
+// Encode a single tile on a single coding worker without the job mutex,
+// condition objects or row ticket. Rows are visited in order, so the row-CDF
+// handoff and averaging in encode_sb_row stay exactly as in the worker hook.
+static int enc_row_mt_single_tile_worker(AV2_COMP *cpi,
+                                         EncWorkerData *thread_data) {
+  AV2_COMMON *const cm = &cpi->common;
+  AV2EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
+  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
+  xd->error_info = error_info;
+
+  // The jmp_buf is valid only for the duration of the function that calls
+  // setjmp(). Therefore, this function must reset the 'setjmp' field to 0
+  // before it returns.
+  if (setjmp(error_info->jmp)) {
+    error_info->setjmp = 0;
+#if CONFIG_MULTITHREAD
+    __atomic_store_n(&enc_row_mt->row_mt_exit, true, __ATOMIC_RELEASE);
+#endif
+    set_encoding_done(cpi);
+    av2_free_pc_tree_recursive(thread_data->td->pc_root,
+                               av2_num_planes(&cpi->common), 0, 0);
+    thread_data->td->pc_root = NULL;
+    return 0;
+  }
+  error_info->setjmp = 1;
+
+  if (cpi->sf.rt_sf.use_nonrd_partition) {
+    thread_data->td->pc_root = av2_alloc_pc_tree_node(
+        SHARED_PART, 0, 0, cm->sb_size, cm->sb_size, NULL, PARTITION_NONE, 0, 1,
+        cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
+  }
+
+  TileDataEnc *const this_tile = &cpi->tile_data[0];
+  const TileInfo *const tile_info = &this_tile->tile_info;
+  ThreadData *const td = thread_data->td;
+  for (int current_mi_row = tile_info->mi_row_start;
+       current_mi_row < tile_info->mi_row_end;
+       current_mi_row += cm->mib_size) {
+    encode_row_mt_row(cpi, td, this_tile, current_mi_row);
+  }
+  this_tile->row_mt_sync.next_mi_row = tile_info->mi_row_end;
+  this_tile->row_mt_sync.num_threads_working = 0;
+
+  av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,
+                             0);
+  thread_data->td->pc_root = NULL;
+  error_info->setjmp = 0;
+  return 1;
+}
+
 static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
   AV2_COMP *const cpi = thread_data->cpi;
@@ -522,34 +606,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     if (end_of_frame == 1) break;
 
     TileDataEnc *const this_tile = &cpi->tile_data[cur_tile_id];
-    const TileInfo *const tile_info = &this_tile->tile_info;
-    const int tile_row = tile_info->tile_row;
-    const int tile_col = tile_info->tile_col;
-    ThreadData *td = thread_data->td;
-
-    assert(current_mi_row != -1 && current_mi_row <= tile_info->mi_row_end);
-
-    td->mb.e_mbd.tile_ctx = td->tctx;
-
-    if (this_tile->allow_update_cdf) {
-      td->mb.row_ctx = this_tile->row_ctx;
-      if (current_mi_row == tile_info->mi_row_start)
-        memcpy(td->mb.e_mbd.tile_ctx, &this_tile->tctx, sizeof(FRAME_CONTEXT));
-    } else {
-      memcpy(td->mb.e_mbd.tile_ctx, &this_tile->tctx, sizeof(FRAME_CONTEXT));
-    }
-
-    av2_init_above_context(&cm->above_contexts, av2_num_planes(cm), tile_row,
-                           &td->mb.e_mbd);
-
-    av2_cfl_init(&td->mb.e_mbd.cfl, &cm->seq_params);
-    av2_crc32c_calculator_init(
-        &td->mb.txfm_search_info.mb_rd_record.crc_calculator);
-    av2_zero(td->mb.e_mbd.ref_mv_bank);
-
-    av2_zero(td->mb.e_mbd.warp_param_bank);
-
-    av2_encode_sb_row(cpi, td, tile_row, tile_col, current_mi_row);
+    encode_row_mt_row(cpi, thread_data->td, this_tile, current_mi_row);
     completed_tile_id = cur_tile_id;
   }
 
@@ -1384,11 +1441,18 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
     create_enc_workers(cpi, mt_info->num_workers);
   }
   num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
-  memset(thread_id_to_tile_id, -1, sizeof(*thread_id_to_tile_id) * num_workers);
-  assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
-                        num_workers);
   prepare_enc_workers(cpi, enc_row_mt_worker_hook, num_workers);
-  launch_enc_workers(&cpi->mt_info, num_workers);
+  if (num_workers == 1 && tile_cols * tile_rows == 1) {
+    EncWorkerData *const thread_data = &mt_info->tile_thr_data[0];
+    const int ok = enc_row_mt_single_tile_worker(cpi, thread_data);
+    mt_info->workers[0].had_error |= !ok;
+  } else {
+    memset(thread_id_to_tile_id, -1,
+           sizeof(*thread_id_to_tile_id) * num_workers);
+    assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
+                          num_workers);
+    launch_enc_workers(&cpi->mt_info, num_workers);
+  }
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
   accumulate_counters_enc_workers(cpi, num_workers);
 }

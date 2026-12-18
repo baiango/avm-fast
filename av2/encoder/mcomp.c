@@ -2480,10 +2480,33 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
   }
   const int thin_ok = thin_diag_enabled_cache && !ms_params->is_intra_mode &&
                       !ms_params->is_boosted && !mask && !second_pred;
+  static int osc_jump_enabled_cache = -1;
+  if (osc_jump_enabled_cache < 0) {
+    const char *const e = getenv("AV2_MV_OSC_JUMP");
+    osc_jump_enabled_cache = e != NULL && e[0] != '0';
+  }
+  const int osc_ok = osc_jump_enabled_cache && !ms_params->is_intra_mode &&
+                     !ms_params->is_boosted && !mask && !second_pred;
   int thin_axis = -1;
   int thin_sign = 0;
   int prev_win_axis = -1;
   int prev_win_sign = 0;
+  int prev_move_axis = -1;
+  int prev_move_sign = 0;
+  int jump_step = 0;
+  if (cfg->num_search_steps > 1) {
+    jump_step = 1;
+    int best_dist = cfg->radius[1] - 2;
+    if (best_dist < 0) best_dist = -best_dist;
+    for (int s = 2; s < cfg->num_search_steps; ++s) {
+      int dist = cfg->radius[s] - 2;
+      if (dist < 0) dist = -dist;
+      if (dist < best_dist) {
+        best_dist = dist;
+        jump_step = s;
+      }
+    }
+  }
 
   unsigned int bestsad = start->sad;
   int best_site = 0;
@@ -2523,9 +2546,12 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
       thin_axis = -1;
       prev_win_axis = -1;
       prev_win_sign = 0;
+      prev_move_axis = -1;
+      prev_move_sign = 0;
       continue;
     }
 
+    const unsigned int step_start_sad = bestsad;
     int all_in = 1, j;
     // Trap illegal vectors. The radii shrink monotonically with step, so a
     // containment proof for an unchanged center remains valid for the smaller
@@ -2932,6 +2958,29 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
     } else {
       prev_win_axis = -1;
       prev_win_sign = 0;
+    }
+
+    if (osc_ok && step > 2 && best_site >= 1 && best_site <= 4) {
+      const int cur_axis = best_site <= 2 ? 0 : 1;
+      const int cur_sign = (best_site == 1 || best_site == 3) ? -1 : 1;
+      if (cur_axis == prev_move_axis && cur_sign == -prev_move_sign &&
+          bestsad < step_start_sad &&
+          (unsigned long long)bestsad * 100ULL >
+              (unsigned long long)step_start_sad * 99ULL) {
+        if (step > jump_step + 1) {
+          step = jump_step + 1;
+          thin_axis = -1;
+          thin_sign = 0;
+        }
+        prev_move_axis = -1;
+        prev_move_sign = 0;
+      } else {
+        prev_move_axis = cur_axis;
+        prev_move_sign = cur_sign;
+      }
+    } else {
+      prev_move_axis = -1;
+      prev_move_sign = 0;
     }
 
     if (best_site != 0) {

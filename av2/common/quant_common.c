@@ -19,6 +19,10 @@
 #include "av2/common/quant_common.h"
 #include "av2/common/seg_common.h"
 
+// Bumped whenever the quantization matrices are (re)generated. Positional
+// weighted-quantizer caches compare this counter to detect stale matrices.
+uint32_t av2_qm_generation = 0;
+
 // clang-format off
 //      64,                                              q_index = 0
 // Q =  2^((q_index + 127)/24)                           q_index in [1, 24]
@@ -320,6 +324,7 @@ void av2_qm_frame_update(struct CommonQuantParams *quant_params, int num_planes,
                          int qm_id, qm_val_t ***matrix_set) {
   // matrix_set[tx_size(3)][color(3)][64,32,32]
   assert(qm_id != (NUM_QM_LEVELS - 1));
+  __atomic_add_fetch(&av2_qm_generation, 1, __ATOMIC_RELEASE);
   for (int c = 0; c < num_planes; ++c) {
     // Generate matrices for each tx size
     int current = 0;
@@ -359,6 +364,7 @@ void av2_qm_frame_update(struct CommonQuantParams *quant_params, int num_planes,
 }
 
 void av2_qm_init(CommonQuantParams *quant_params, int num_planes) {
+  __atomic_add_fetch(&av2_qm_generation, 1, __ATOMIC_RELEASE);
   for (int q = 0; q < NUM_QM_LEVELS; ++q) {
     for (int c = 0; c < num_planes; ++c) {
       // Generate matrices for each tx size

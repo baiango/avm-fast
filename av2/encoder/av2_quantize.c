@@ -126,6 +126,86 @@ static INLINE uint32x4_t quant_load_qm4(const qm_val_t *p) {
 }
 #endif
 
+// Defined in av2/common/quant_common.c and bumped when quantization matrices
+// are regenerated, so positional weighted-quantizer tables can invalidate.
+extern uint32_t av2_qm_generation;
+
+typedef struct QuantWeightedDzEntry {
+  const qm_val_t *qm;
+  uint32_t *thr;
+  int64_t rhs;
+  int32_t abs_scale;
+  int32_t count;
+} QuantWeightedDzEntry;
+
+enum { QUANT_DZ_CACHE_SIZE = 512 };
+
+// Ceiling thresholds for the weighted deadzone test
+//   abs_coeff_scale * ((abs_coeff * wt) << QUANT_TABLE_BITS) >= rhs
+// i.e. abs_coeff >= ceil(rhs / (abs_coeff_scale * wt << QUANT_TABLE_BITS)),
+// cached per matrix position for the active quantizer tuple.
+static const uint32_t *quant_weighted_dz_thresholds(
+    const qm_val_t *qm, intptr_t count, int64_t rhs, int abs_scale) {
+  static _Thread_local QuantWeightedDzEntry cache[QUANT_DZ_CACHE_SIZE];
+  static _Thread_local uint32_t cache_gen;
+  static _Thread_local int used;
+  const uint32_t gen = __atomic_load_n(&av2_qm_generation, __ATOMIC_ACQUIRE);
+  if (cache_gen != gen || used >= (QUANT_DZ_CACHE_SIZE * 3) / 4) {
+    for (int i = 0; i < QUANT_DZ_CACHE_SIZE; ++i) {
+      if (cache[i].qm != NULL) {
+        avm_free(cache[i].thr);
+        cache[i].qm = NULL;
+      }
+    }
+    used = 0;
+    cache_gen = gen;
+  }
+  if (count <= 0 || count > 4096) return NULL;
+  uint64_t h = (uint64_t)(uintptr_t)qm;
+  h ^= (uint64_t)count * 0x9e3779b97f4a7c15ULL;
+  h ^= (uint64_t)rhs * 0xbf58476d1ce4e5b9ULL;
+  h ^= (uint64_t)(uint32_t)abs_scale * 0x94d049bb133111ebULL;
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  int idx = (int)(h & (QUANT_DZ_CACHE_SIZE - 1));
+  for (;;) {
+    QuantWeightedDzEntry *const e = &cache[idx];
+    if (e->qm == NULL) break;
+    if (e->qm == qm && e->count == (int32_t)count && e->rhs == rhs &&
+        e->abs_scale == abs_scale) {
+      return e->thr;
+    }
+    idx = (idx + 1) & (QUANT_DZ_CACHE_SIZE - 1);
+  }
+  uint32_t *const thr = (uint32_t *)avm_malloc((size_t)count * sizeof(*thr));
+  if (thr == NULL) return NULL;
+  if (rhs <= 0) {
+    for (intptr_t i = 0; i < count; ++i) thr[i] = 0;
+  } else {
+    const uint64_t rhs_u = (uint64_t)rhs;
+    const uint64_t unit = (uint64_t)abs_scale << QUANT_TABLE_BITS;
+    for (intptr_t i = 0; i < count; ++i) {
+      const uint32_t wt = qm[i];
+      if (wt == 0) {
+        thr[i] = UINT32_MAX;
+      } else {
+        const uint64_t denom = unit * wt;
+        const uint64_t qv = rhs_u / denom + (rhs_u % denom != 0);
+        thr[i] = qv > UINT32_MAX ? UINT32_MAX : (uint32_t)qv;
+      }
+    }
+  }
+  QuantWeightedDzEntry *const e = &cache[idx];
+  e->qm = qm;
+  e->thr = thr;
+  e->rhs = rhs;
+  e->abs_scale = abs_scale;
+  e->count = (int32_t)count;
+  ++used;
+  return thr;
+}
+
 static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
     const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
     intptr_t count, const int32_t *zbin_ptr, const int32_t *round_ptr,
@@ -155,6 +235,15 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
       // end-of-block index from the maximum iscan of the nonzero outputs.
       const int q_shift = shift + AVM_QM_BITS;
       const int dq_shift_exp = AVM_QM_BITS - (1 + log_scale);
+      const int32_t ac_quant = quant_ptr[1];
+      const int32_t ac_round = ROUND_POWER_OF_TWO(round_ptr[1], log_scale);
+      const int32_t ac_dequant_base = dequant_ptr[1];
+      const tran_high_t ac_dz_rhs =
+          dequant_ptr_scale *
+          ((tran_high_t)ac_dequant_base << dq_shift_exp);
+      const uint32_t *const ac_dz_thr = quant_weighted_dz_thresholds(
+          qm_ptr, count, ac_dz_rhs, abs_coeff_scale);
+      if (ac_dz_thr != NULL) {
       // DC coefficient (position 0).
       {
         const int coeff = coeff_ptr[0];
@@ -187,12 +276,6 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
       }
       // AC coefficients (positions 1..count-1) all share the AC quantizer
       // parameters.
-      const int32_t ac_quant = quant_ptr[1];
-      const int32_t ac_round = ROUND_POWER_OF_TWO(round_ptr[1], log_scale);
-      const int32_t ac_dequant_base = dequant_ptr[1];
-      const tran_high_t ac_dz_rhs =
-          dequant_ptr_scale *
-          ((tran_high_t)ac_dequant_base << dq_shift_exp);
       int ac_eob = eob + 1;
       intptr_t rc = 1;
 #if QUANT_WEIGHTED_NEON
@@ -208,12 +291,10 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
         neon_safe = ac_quant <= 9223372036854775807LL / (255LL * max_tmp);
       }
       if (neon_safe) {
-        const int use_tcq = (use_tcq_deadzone_boost == 1);
         const int32x4_t zero_v = vdupq_n_s32(0);
         const int32x4_t ac_quant_v = vdupq_n_s32(ac_quant);
         const int32x4_t ac_round_v = vdupq_n_s32(ac_round);
         const int32x4_t ac_dequant_v = vdupq_n_s32(ac_dequant_base);
-        const int64x2_t dz_rhs_v = vdupq_n_s64((int64_t)ac_dz_rhs);
         const int64x2_t dq_round_v =
             vdupq_n_s64((int64_t)1 << (QUANT_TABLE_BITS - 1));
         const int32x4_t one_v = vdupq_n_s32(1);
@@ -226,19 +307,9 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
           const uint32x4_t wt32_u = quant_load_qm4(qm_ptr + rc);
           const uint32x4_t iwt32_u = quant_load_qm4(iqm_ptr + rc);
           const int32x4_t wt32 = vreinterpretq_s32_u32(wt32_u);
-          int64x2_t lhs_lo = vshlq_n_s64(
-              vmull_s32(vget_low_s32(abs32_v), vget_low_s32(wt32)),
-              QUANT_TABLE_BITS);
-          int64x2_t lhs_hi = vshlq_n_s64(
-              vmull_s32(vget_high_s32(abs32_v), vget_high_s32(wt32)),
-              QUANT_TABLE_BITS);
-          if (use_tcq) {
-            lhs_lo = vaddq_s64(vshlq_n_s64(lhs_lo, 3), lhs_lo);
-            lhs_hi = vaddq_s64(vshlq_n_s64(lhs_hi, 3), lhs_hi);
-          }
-          const uint32x4_t keep =
-              vcombine_u32(vmovn_u64(vcgeq_s64(lhs_lo, dz_rhs_v)),
-                           vmovn_u64(vcgeq_s64(lhs_hi, dz_rhs_v)));
+          const uint32x4_t thr_v = vld1q_u32(ac_dz_thr + rc);
+          const uint32x4_t keep = vcgeq_u32(
+              vreinterpretq_u32_s32(abs32_v), thr_v);
           if (vmaxvq_u32(keep) == 0) {
             vst1q_s32(qcoeff_ptr + rc, zero_v);
             vst1q_s32(dqcoeff_ptr + rc, zero_v);
@@ -299,9 +370,7 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
         const qm_val_t iwt = iqm_ptr[rc];
         const int coeff_sign = AVMSIGN(coeff);
         const int64_t abs_coeff = (coeff ^ coeff_sign) - coeff_sign;
-        if (abs_coeff_scale *
-                (((tran_high_t)abs_coeff * wt) << QUANT_TABLE_BITS) >=
-            ac_dz_rhs) {
+        if ((uint64_t)abs_coeff >= (uint64_t)ac_dz_thr[rc]) {
           const int dequant =
               (ac_dequant_base * iwt + (1 << (AVM_QM_BITS - 1))) >>
               AVM_QM_BITS;
@@ -327,6 +396,7 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
       }
       *eob_ptr = ac_eob;
       return;
+      }
     }
     // Quantization pass: All coefficients with index >= zero_flag are
     // skippable. Note: zero_flag can be zero.

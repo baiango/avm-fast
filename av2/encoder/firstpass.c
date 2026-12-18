@@ -206,10 +206,17 @@ static AVM_INLINE void first_pass_motion_search(AV2_COMP *cpi, MACROBLOCK *x,
                                                 int *best_motion_err) {
   const AV2_COMMON *cm = &cpi->common;
   MACROBLOCKD *const xd = &x->e_mbd;
+  const int new_mv_mode_penalty = NEW_MV_MODE_PENALTY;
+  // Any completed search adds the mandatory new-vector penalty to a
+  // nonnegative error, so it cannot strictly beat a collocated incumbent that
+  // is already at or below that penalty. Golden and alternate reference
+  // searches start from zero with exactly that collocated error.
+  if (is_zero_mv(ref_mv) && *best_motion_err <= new_mv_mode_penalty) {
+    return;
+  }
   FULLPEL_MV start_mv = get_fullmv_from_mv(ref_mv);
   int tmp_err;
   const BLOCK_SIZE bsize = xd->mi[0]->sb_type[xd->tree_type == CHROMA_PART];
-  const int new_mv_mode_penalty = NEW_MV_MODE_PENALTY;
   const int sr = get_search_range(&cpi->initial_dimensions,
                                   cpi->oxcf.tool_cfg.enable_high_motion);
   const int step_param = 3 + sr;

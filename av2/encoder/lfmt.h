@@ -55,29 +55,36 @@ static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {
 
 // Returns (creating lazily) the shared pool for `nthreads` total workers
 // (including the calling thread). Returns NULL when serial or on failure.
+// Worker storage is kept at the high-water capacity across stages: growing the
+// pool starts only the newly requested suffix, while smaller requests reuse the
+// existing prefix. Unwind only the newly started workers on allocation/thread
+// failure so the previously active prefix stays intact.
 static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
-  if (cpi == NULL || nthreads <= 1) return NULL;
-  if (cpi->lfmt_pool_nthreads == nthreads && cpi->lfmt_pool_workers != NULL) {
-    return cpi->lfmt_pool_workers;
-  }
-  av2_lfmt_pool_release(cpi);
+  if (cpi == NULL || nthreads <= 1 || nthreads > MAX_NUM_THREADS) return NULL;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  AVxWorker *workers =
-      (AVxWorker *)avm_calloc(nthreads - 1, sizeof(*workers));
-  if (workers == NULL) return NULL;
-  for (int i = 0; i < nthreads - 1; ++i) {
-    AVxWorker *const worker = &workers[i];
+  if (cpi->lfmt_pool_workers == NULL) {
+    cpi->lfmt_pool_workers = (AVxWorker *)avm_calloc(
+        MAX_NUM_THREADS - 1, sizeof(*cpi->lfmt_pool_workers));
+    if (cpi->lfmt_pool_workers == NULL) return NULL;
+    cpi->lfmt_pool_nthreads = 1;
+  }
+  if (cpi->lfmt_pool_nthreads >= nthreads) return cpi->lfmt_pool_workers;
+  const int first_new = cpi->lfmt_pool_nthreads - 1;
+  for (int i = first_new; i < nthreads - 1; ++i) {
+    AVxWorker *const worker = &cpi->lfmt_pool_workers[i];
     winterface->init(worker);
     worker->thread_name = "avm lfmt wrk";
     if (!winterface->reset(worker)) {
-      for (int j = 0; j < i; ++j) winterface->end(&workers[j]);
-      avm_free(workers);
+      for (int j = first_new; j < i; ++j) {
+        winterface->end(&cpi->lfmt_pool_workers[j]);
+        winterface->init(&cpi->lfmt_pool_workers[j]);
+      }
+      winterface->init(worker);
       return NULL;
     }
   }
-  cpi->lfmt_pool_workers = workers;
   cpi->lfmt_pool_nthreads = nthreads;
-  return workers;
+  return cpi->lfmt_pool_workers;
 }
 
 // Single source of truth for the AV2_LFMT worker count used by the

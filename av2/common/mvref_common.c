@@ -583,6 +583,46 @@ void av2_copy_frame_mvs(const AV2_COMMON *const cm, const MACROBLOCKD *const xd,
     is_warp[idx] = is_warp_affine_block(xd, mi, idx, &warp_params[idx]);
   }
 
+  if (x_inside_boundary * y_inside_boundary > 1 && !is_warp[0] && !is_warp[1] &&
+      !is_wedge) {
+    MV_REF tmpl;
+    memset(&tmpl, 0, sizeof(tmpl));
+    tmpl.ref_frame[0] = NONE_FRAME;
+    tmpl.ref_frame[1] = NONE_FRAME;
+    if (is_inter_ref_frame(mi->ref_frame[0]) &&
+        mi->ref_frame[1] == NONE_FRAME) {
+      if ((abs(mi->mv[0].as_mv.row) <= REFMVS_LIMIT) &&
+          (abs(mi->mv[0].as_mv.col) <= REFMVS_LIMIT)) {
+        tmpl.ref_frame[0] = mi->ref_frame[0];
+        tmpl.mv[0].as_mv = mi->mv[0].as_mv;
+        process_mv_for_tmvp(&tmpl.mv[0].as_mv);
+      }
+    } else {
+      for (int idx = 0; idx < 2; ++idx) {
+        MV_REFERENCE_FRAME ref_frame = mi->ref_frame[idx];
+        if (is_inter_ref_frame(ref_frame)) {
+          const int_mv sub_block_mv = mi->mv[idx];
+          if ((abs(sub_block_mv.as_mv.row) > REFMVS_LIMIT) ||
+              (abs(sub_block_mv.as_mv.col) > REFMVS_LIMIT))
+            continue;
+          tmpl.ref_frame[idx] = ref_frame;
+          tmpl.mv[idx].as_int = sub_block_mv.as_int;
+          process_mv_for_tmvp(&tmpl.mv[idx].as_mv);
+        }
+      }
+    }
+    check_frame_mv_slot(cm, &tmpl);
+    for (h = 0; h < y_inside_boundary; h++) {
+      MV_REF *mv = frame_mvs;
+      for (w = 0; w < x_inside_boundary; w++) {
+        *mv = tmpl;
+        mv++;
+      }
+      frame_mvs += frame_mvs_stride;
+    }
+    return;
+  }
+
   for (h = 0; h < y_inside_boundary; h++) {
     MV_REF *mv = frame_mvs;
     for (w = 0; w < x_inside_boundary; w++) {

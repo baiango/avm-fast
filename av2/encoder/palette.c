@@ -140,6 +140,54 @@ int av2_palette_color_cost_y(const PALETTE_MODE_INFO *const pmi,
   return av2_cost_literal(total_bits);
 }
 
+static int delta_encode_cost_span_screen(const int *colors, int num,
+                                         int bit_depth, int min_val) {
+  if (num <= 0) return 0;
+  int bits_cost = bit_depth;
+  if (num == 1) return bits_cost;
+  bits_cost += 2;
+  const int n_deltas = num - 1;
+  const int span = colors[num - 1] - colors[0];
+  const int max_delta = (span + n_deltas - 1) / n_deltas;
+  int bits_per_delta =
+      AVMMAX(avm_ceil_log2(max_delta + 1 - min_val), bit_depth - 3);
+  if (bits_per_delta > bit_depth) bits_per_delta = bit_depth;
+  int range = (1 << bit_depth) - colors[0] - min_val;
+  int remaining = span;
+  const int base_delta = span / n_deltas;
+  for (int i = 0; i < n_deltas; ++i) {
+    bits_cost += bits_per_delta;
+    int delta;
+    if (i == n_deltas - 1) {
+      delta = remaining;
+    } else {
+      delta = base_delta;
+      remaining -= delta;
+    }
+    range -= delta;
+    if (range > 0) {
+      bits_per_delta = AVMMIN(bits_per_delta, avm_ceil_log2(range));
+    }
+  }
+  return bits_cost;
+}
+
+static int palette_color_cost_y_screen(const PALETTE_MODE_INFO *const pmi,
+                                       const uint16_t *color_cache, int n_cache,
+                                       int bit_depth) {
+  const int n = pmi->palette_size[0];
+  int out_cache_colors[PALETTE_MAX_SIZE];
+  uint8_t cache_color_found[2 * PALETTE_MAX_SIZE];
+  const int n_out_cache =
+      av2_index_color_cache(color_cache, n_cache, pmi->palette_colors, n,
+                            cache_color_found, out_cache_colors);
+  const int total_bits =
+      n_cache +
+      delta_encode_cost_span_screen(out_cache_colors, n_out_cache, bit_depth,
+                                    1);
+  return av2_cost_literal(total_bits);
+}
+
 // Bias toward using colors in the cache.
 // TODO(huisu): Try other schemes to improve compression.
 #define PALETTE_CACHE_BIAS_THRESH 4
@@ -338,15 +386,24 @@ static AVM_INLINE void palette_rd_y(
   // running the model-RD pass. Skipping is only safe when the model history
   // cannot change and winner-mode stats are disabled.
   if (cpi->sf.winner_mode_sf.multi_winner_mode_type == MULTI_WINNER_MODE_OFF) {
-    const int header_lb =
+    const int mode_header_lb =
         dc_mode_cost + x->mode_costs.palette_y_mode_cost[1] +
         x->mode_costs.palette_y_size_cost[num_unique_colors -
-                                          PALETTE_MIN_SIZE] +
-        av2_palette_color_cost_y(pmi, color_cache, n_cache,
-                                 cpi->common.seq_params.bit_depth);
-    const int64_t header_rd = RDCOST(x->rdmult, header_lb, 0);
-    if (header_rd >= *best_rd && header_rd >= *best_model_rd) {
-      return;
+                                          PALETTE_MIN_SIZE];
+    const int screen_lb =
+        mode_header_lb +
+        palette_color_cost_y_screen(pmi, color_cache, n_cache,
+                                    cpi->common.seq_params.bit_depth);
+    const int64_t screen_rd = RDCOST(x->rdmult, screen_lb, 0);
+    if (screen_rd >= *best_rd && screen_rd >= *best_model_rd) {
+      const int header_lb =
+          mode_header_lb + av2_palette_color_cost_y(pmi, color_cache, n_cache,
+                                                    cpi->common.seq_params
+                                                        .bit_depth);
+      const int64_t header_rd = RDCOST(x->rdmult, header_lb, 0);
+      if (header_rd >= *best_rd && header_rd >= *best_model_rd) {
+        return;
+      }
     }
   }
   MACROBLOCKD *const xd = &x->e_mbd;

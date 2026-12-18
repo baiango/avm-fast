@@ -46,6 +46,7 @@ typedef struct {
   double param_search_us;
   unsigned long plane_frames, candidates, candidates_bo, candidates_filter;
   unsigned long edge_clf_iter, edge_clf1_skipped;
+  unsigned long edge_clf0_skipped_sparse;
   unsigned long training_calls, training_iters, training_skip_filter;
   unsigned long class_lut_calls, copy_calls, filter_calls, dist_calls, blk_calls;
   unsigned long luma_filter_calls, chroma_filter_calls;
@@ -89,9 +90,10 @@ static void ccso_prof_report(void) {
   if (!p->plane_frames) return;
   fprintf(stderr,
           "CCSO_PROF plane_frames %lu candidates %lu (bo %lu, filter %lu) "
-          "edge_clf_iters %lu (edge_clf1_skipped %lu)\n",
+          "edge_clf_iters %lu (edge_clf1_skipped %lu sparse_skip %lu)\n",
           p->plane_frames, p->candidates, p->candidates_bo,
-          p->candidates_filter, p->edge_clf_iter, p->edge_clf1_skipped);
+          p->candidates_filter, p->edge_clf_iter, p->edge_clf1_skipped,
+          p->edge_clf0_skipped_sparse);
   fprintf(stderr,
           "CCSO_PROF candidates by scale %lu/%lu/%lu/%lu filter %lu/%lu/%lu/%lu/"
           "%lu/%lu/%lu quant %lu/%lu/%lu/%lu | bo scale %lu/%lu/%lu/%lu\n",
@@ -2224,6 +2226,37 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   }
 }
 
+// Returns true when the extra edge_clf0 category (class 2 on either guide
+// neighbour) covers under 1% of samples and has negligible signed mean error,
+// so the single-threshold edge_clf1 classifier can stand in for it.
+static bool ccso_extra_edge_sparse(const CcsoCtx *ctx, int max_edge_interval,
+                                   int max_band) {
+  const int sb_count = ctx->ccso_cm.sb_count;
+  int64_t total = 0;
+  int64_t extra_cnt = 0;
+  int64_t extra_err = 0;
+  for (int d0 = 0; d0 < max_edge_interval; ++d0) {
+    for (int d1 = 0; d1 < max_edge_interval; ++d1) {
+      const bool extra = d0 == 2 || d1 == 2;
+      for (int band = 0; band < max_band; ++band) {
+        const int *cnt = ctx->reuse_total_class_cnt[d0][d1][band];
+        const int *err = ctx->reuse_total_class_err[d0][d1][band];
+        for (int fb = 0; fb < sb_count; ++fb) {
+          const int c = cnt[fb];
+          total += c;
+          if (extra) {
+            extra_cnt += c;
+            extra_err += err[fb];
+          }
+        }
+      }
+    }
+  }
+  if (!extra_cnt) return true;
+  const int64_t abs_err = extra_err < 0 ? -extra_err : extra_err;
+  return extra_cnt * 100 < total && abs_err < extra_cnt;
+}
+
 // Edge classifier 1 folds class 2 into class 1 (both are "d >= -qstep"). When
 // the edge_clf 1 statistics are derived from the edge_clf 0 statistics the
 // stored sample classes are still the edge_clf 0 classes (0/1/2), so the LUT
@@ -2732,6 +2765,7 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
     ctx->edge_clf = edge_clf;
     ctx->max_edge_interval = edge_clf_to_edge_interval[edge_clf];
     ctx->last_best_cost = ctx->final.filtered_cost;
+    bool skip_edge_clf = false;
 
     if (quant_sz[ctx->scale_idx][ctx->quant_idx] == 0 && edge_clf == 1) {
       g_ccso_prof.edge_clf1_skipped++;
@@ -2770,6 +2804,11 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
           ccso_derive_src_info_and_class_err(
               cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd), -1);
         }
+        if (quant_sz[ctx->scale_idx][ctx->quant_idx] != 0 &&
+            ccso_extra_edge_sparse(ctx, ctx->max_edge_interval, max_band)) {
+          g_ccso_prof.edge_clf0_skipped_sparse++;
+          skip_edge_clf = true;
+        }
       } else {
         if (!fold_edge_clf1) ccso_derive_src_info(cm, ctx, xd);
 
@@ -2786,7 +2825,7 @@ static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
       }
     }
 
-    if (search_max_band_log2(cm, ctx, xd)) return true;
+    if (!skip_edge_clf && search_max_band_log2(cm, ctx, xd)) return true;
   }
   return false;
 }

@@ -21,6 +21,7 @@
 
 #include "av2/encoder/intra_mode_mlp.h"
 #include "av2/encoder/intra_mode_mlp_weights.h"
+#include "avm_ports/avm_once.h"
 
 #include "config/av2_rtcd.h"
 
@@ -114,18 +115,43 @@ static inline void intra_mlp_hog_add(float *hog, float *hog_total, int dx,
   }
 }
 
+static float intra_mlp_norm_lut[3][4096];
+static void intra_mlp_init_norm_lut(void) {
+  for (int d = 0; d < 3; d++) {
+    const int bd = 8 + 2 * d;
+    const int maxv = (1 << bd) - 1;
+    const float denom = (float)maxv;
+    for (int v = 0; v <= maxv; v++)
+      intra_mlp_norm_lut[d][v] = (float)v / denom;
+  }
+}
+
 void intra_mode_mlp_prepare_features(
     const uint16_t *src, int src_stride, int bd, int bw, int bh, int qp,
     int neighbor_above_mode, int neighbor_above_delta, int neighbor_left_mode,
     int neighbor_left_delta, int is_inter_frame, float *features) {
+  // Nearest-neighbor downsample to 8x8.  Legal bit depths (8/10/12) use a
+  // table built with the original float division for exact results.
+  const int lut_idx = (bd == 8) ? 0 : (bd == 10) ? 1 : (bd == 12) ? 2 : -1;
   const float pixel_norm = (float)((1 << bd) - 1);
-
-  // Nearest-neighbor downsample to 8x8
-  for (int r = 0; r < 8; r++) {
-    const int src_r = (r * bh) >> 3;
-    for (int c = 0; c < 8; c++) {
-      const int src_c = (c * bw) >> 3;
-      features[r * 8 + c] = (float)src[src_r * src_stride + src_c] / pixel_norm;
+  if (lut_idx >= 0) {
+    avm_once(intra_mlp_init_norm_lut);
+    for (int r = 0; r < 8; r++) {
+      const int src_r = (r * bh) >> 3;
+      for (int c = 0; c < 8; c++) {
+        const int src_c = (c * bw) >> 3;
+        features[r * 8 + c] =
+            intra_mlp_norm_lut[lut_idx][src[src_r * src_stride + src_c]];
+      }
+    }
+  } else {
+    for (int r = 0; r < 8; r++) {
+      const int src_r = (r * bh) >> 3;
+      for (int c = 0; c < 8; c++) {
+        const int src_c = (c * bw) >> 3;
+        features[r * 8 + c] =
+            (float)src[src_r * src_stride + src_c] / pixel_norm;
+      }
     }
   }
 

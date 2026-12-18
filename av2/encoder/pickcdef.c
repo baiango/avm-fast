@@ -914,6 +914,39 @@ static int cdef_is_smooth(const int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
   return sum <= (int64_t)cdef_count * 512 && max_var <= 2048;
 }
 
+static int cdef_chroma_is_neutral(const MACROBLOCKD *xd,
+                                  const cdef_list *dlist, int cdef_count,
+                                  int fbr, int fbc, int num_planes,
+                                  const int *xdec, const int *ydec,
+                                  const int *mi_wide_l2, const int *mi_high_l2,
+                                  int coeff_shift) {
+  if (num_planes <= 1 || cdef_count <= 0) return 0;
+  for (int p = 1; p < num_planes && p < 3; ++p) {
+    const int bw = 8 >> xdec[p];
+    const int bh = 8 >> ydec[p];
+    const int row = fbr * MI_SIZE_64X64 << mi_high_l2[p];
+    const int col = fbc * MI_SIZE_64X64 << mi_wide_l2[p];
+    const int stride = xd->plane[p].dst.stride;
+    const uint16_t *base = xd->plane[p].dst.buf + row * stride + col;
+    int lo = 1 << 30;
+    int hi = -1;
+    for (int bi = 0; bi < cdef_count; ++bi) {
+      const int y0 = dlist[bi].by * bh;
+      const int x0 = dlist[bi].bx * bw;
+      for (int iy = 0; iy < bh; ++iy) {
+        const uint16_t *src = base + (y0 + iy) * stride + x0;
+        for (int ix = 0; ix < bw; ++ix) {
+          const int v = src[ix] >> coeff_shift;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+          if (hi - lo > 1) return 0;
+        }
+      }
+    }
+  }
+  return 1;
+}
+
 static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
                          uint64_t *unfiltered_out) {
   const int fbr = sb->fbr;
@@ -964,6 +997,9 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       ctx->num_planes);
   const int yoff = CDEF_VBORDER * (fbr != 0);
   const int xoff = CDEF_HBORDER * (fbc != 0);
+  const int neutral_chroma = cdef_chroma_is_neutral(
+      xd, dlist, cdef_count, fbr, fbc, ctx->num_planes, ctx->xdec, ctx->ydec,
+      ctx->mi_wide_l2, ctx->mi_high_l2, ctx->coeff_shift);
   int dirinit = 0;
   int prune_secondary = 0;
   int smooth_luma = 0;
@@ -983,6 +1019,7 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
     copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
             xd->plane[pli].dst.buf, row - yoff, col - xoff,
             xd->plane[pli].dst.stride, ysize, xsize);
+    uint64_t neutral_weak_mse = 0;
     for (int gi = 0; gi < ctx->total_strengths; gi++) {
       int pri_strength, sec_strength;
       get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
@@ -993,7 +1030,9 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
         continue;
       }
       uint64_t curr_mse;
-      if (pli == 0 && prune_secondary && sec_strength >= 2) {
+      if (pli > 0 && neutral_chroma && gi > 1) {
+        curr_mse = neutral_weak_mse;
+      } else if (pli == 0 && prune_secondary && sec_strength >= 2) {
         curr_mse = CDEF_UNAVAILABLE;
       } else if (pri_strength == 0 && sec_strength == 0) {
         /* Leaving dirinit/var untouched here keeps the direction
@@ -1015,6 +1054,9 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       if (pli == 0 && gi == 1) {
         prune_secondary = cdef_has_clear_direction(var, dlist, cdef_count);
         smooth_luma = cdef_is_smooth(var, dlist, cdef_count);
+      }
+      if (pli > 0 && neutral_chroma && gi == 1) {
+        neutral_weak_mse = curr_mse;
       }
       if (gi == 0) *unfiltered_out += curr_mse;
       if (pli == 0)
@@ -1316,6 +1358,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
 
       const int yoff = CDEF_VBORDER * (fbr != 0);
       const int xoff = CDEF_HBORDER * (fbc != 0);
+      const int neutral_chroma = cdef_chroma_is_neutral(
+          xd, dlist, cdef_count, fbr, fbc, num_planes, xdec, ydec, mi_wide_l2,
+          mi_high_l2, coeff_shift);
       int dirinit = 0;
       int prune_secondary = 0;
       int smooth_luma = 0;
@@ -1338,6 +1383,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
                 xd->plane[pli].dst.buf, row - yoff, col - xoff,
                 xd->plane[pli].dst.stride, ysize, xsize);
+        uint64_t neutral_weak_mse = 0;
         for (int gi = 0; gi < total_strengths; gi++) {
           int pri_strength, sec_strength;
           get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength,
@@ -1348,7 +1394,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
             continue;
           }
           uint64_t curr_mse;
-          if (pli == 0 && prune_secondary && sec_strength >= 2) {
+          if (pli > 0 && neutral_chroma && gi > 1) {
+            curr_mse = neutral_weak_mse;
+          } else if (pli == 0 && prune_secondary && sec_strength >= 2) {
             curr_mse = CDEF_UNAVAILABLE;
           } else if (pri_strength == 0 && sec_strength == 0) {
             curr_mse = compute_cdef_dist_staged_highbd(
@@ -1366,6 +1414,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           if (pli == 0 && gi == 1) {
             prune_secondary = cdef_has_clear_direction(var, dlist, cdef_count);
             smooth_luma = cdef_is_smooth(var, dlist, cdef_count);
+          }
+          if (pli > 0 && neutral_chroma && gi == 1) {
+            neutral_weak_mse = curr_mse;
           }
           if (gi == 0) {
             unfiltered_mse += curr_mse;

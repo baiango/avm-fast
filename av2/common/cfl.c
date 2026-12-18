@@ -227,6 +227,120 @@ static void subtract_average_neighbor(const uint16_t *src, int16_t *dst,
   }
 }
 
+// Encoder-only RD scoring approximation state. Only the encoder mode-search
+// path toggles this flag; normative reconstruction and the decoder always run
+// the exact paths.
+typedef struct cfl_trial_state {
+  int active;
+  int derived_deferred;
+} CFL_TRIAL_STATE;
+
+typedef struct cfl_moment_state {
+  const CFL_CTX *cfl;
+  const uint16_t *src;
+  int src_stride;
+  int width;
+  int height;
+  int valid;
+  int dc;
+  int min_ac;
+  int max_ac;
+  double es;
+  double ea;
+  double cross;
+} CFL_MOMENT_STATE;
+
+static _Thread_local CFL_TRIAL_STATE cfl_trial;
+static _Thread_local CFL_MOMENT_STATE cfl_moments[2];
+
+void av2_cfl_set_rd_trial(int enable) {
+  cfl_trial.active = enable;
+  cfl_trial.derived_deferred = 0;
+  if (!enable) {
+    cfl_moments[0].valid = 0;
+    cfl_moments[1].valid = 0;
+  }
+}
+
+int av2_cfl_rd_trial_active(void) { return cfl_trial.active; }
+
+int av2_cfl_take_derived_deferred(void) {
+  const int v = cfl_trial.derived_deferred;
+  cfl_trial.derived_deferred = 0;
+  return v;
+}
+
+void av2_cfl_moment_prepare(MACROBLOCKD *xd, const uint16_t *src,
+                            int src_stride, int plane, int width, int height) {
+  if (plane < AVM_PLANE_U || plane > AVM_PLANE_V) return;
+  CFL_CTX *const cfl = &xd->cfl;
+  CFL_MOMENT_STATE *const m = &cfl_moments[plane - 1];
+  if (m->valid && m->cfl == cfl && m->src == src &&
+      m->src_stride == src_stride && m->width == width &&
+      m->height == height) {
+    return;
+  }
+  if (!cfl->dc_pred_is_cached[plane - 1]) return;
+  const int dc = cfl->dc_pred_cache[plane - 1][0];
+  double es = 0.0, ea = 0.0, cross = 0.0;
+  int min_ac = 32767;
+  int max_ac = -32768;
+  for (int j = 0; j < height; ++j) {
+    const int16_t *const ac = cfl->ac_buf_q3 + j * CFL_BUF_LINE;
+    const uint16_t *const s = src + j * src_stride;
+    for (int i = 0; i < width; ++i) {
+      const int a = ac[i];
+      const int d = (int)s[i] - dc;
+      es += (double)d * d;
+      ea += (double)a * a;
+      cross += (double)d * a;
+      if (a < min_ac) min_ac = a;
+      if (a > max_ac) max_ac = a;
+    }
+  }
+  m->cfl = cfl;
+  m->src = src;
+  m->src_stride = src_stride;
+  m->width = width;
+  m->height = height;
+  m->dc = dc;
+  m->min_ac = min_ac;
+  m->max_ac = max_ac;
+  m->es = es;
+  m->ea = ea;
+  m->cross = cross;
+  m->valid = 1;
+}
+
+int64_t av2_cfl_moment_proxy_sse(const CFL_CTX *cfl, int plane,
+                                 int alpha_q3) {
+  if (!cfl_trial.active || plane < AVM_PLANE_U || plane > AVM_PLANE_V)
+    return -1;
+  const CFL_MOMENT_STATE *const m = &cfl_moments[plane - 1];
+  if (!m->valid || m->cfl != cfl) return -1;
+  const double q = (double)alpha_q3 / 2048.0;
+  double sse = m->es - 2.0 * q * m->cross + q * q * m->ea;
+  if (sse < 0.0) sse = 0.0;
+  return (int64_t)sse;
+}
+
+int av2_cfl_clip_saturation(const CFL_CTX *cfl, int plane, int alpha_q3,
+                            int bd) {
+  if (!cfl_trial.active || plane < AVM_PLANE_U || plane > AVM_PLANE_V)
+    return -1;
+  const CFL_MOMENT_STATE *const m = &cfl_moments[plane - 1];
+  if (!m->valid || m->cfl != cfl) return 0;
+  const int max_v = (1 << bd) - 1;
+  const int pred_max =
+      m->dc + get_scaled_luma_q0(alpha_q3, (int16_t)m->max_ac);
+  const int pred_min =
+      m->dc + get_scaled_luma_q0(alpha_q3, (int16_t)m->min_ac);
+  int sat = 0;
+  if (pred_max > max_v) sat += pred_max - max_v;
+  if (pred_min < 0) sat += -pred_min;
+  return sat;
+}
+
 // Encoder-only cache for the luma store and AC materialization while explicit
 // CfL alpha candidates are scored. The block's reconstructed luma is fixed for
 // the duration of cfl_rd_pick_alpha(), so the luma subsampling, padding and AC
@@ -255,6 +369,8 @@ void av2_cfl_search_cache_begin(CFL_CTX *cfl) {
   cfl_search_cache.cfl = cfl;
   cfl_search_cache.active = 1;
   cfl_search_cache.valid = 0;
+  cfl_moments[0].valid = 0;
+  cfl_moments[1].valid = 0;
 }
 
 void av2_cfl_search_cache_end(CFL_CTX *cfl) {
@@ -262,6 +378,8 @@ void av2_cfl_search_cache_end(CFL_CTX *cfl) {
     cfl_search_cache.active = 0;
     cfl_search_cache.valid = 0;
   }
+  cfl_moments[0].valid = 0;
+  cfl_moments[1].valid = 0;
 }
 
 // Calculate luma AC values with neighbor DC

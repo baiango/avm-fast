@@ -231,6 +231,26 @@ static int forward(const float *w0, const float *b0, const float *w2,
   return best;
 }
 
+/* Shallow confidence tree trained on scalar features only.  A leaf is
+ * accepted only when it is pure across the calibration set; pure no-prune
+ * leaves skip HOG and inference, and every other leaf runs the full model. */
+static int part_mlp_tree_skip(int bsize, int qindex, int above_part,
+                              int left_part, int is_intra,
+                              unsigned int source_var, int64_t none_rd_val,
+                              int bw, int bh) {
+  (void)qindex;
+  (void)above_part;
+  (void)left_part;
+  (void)is_intra;
+  (void)bw;
+  (void)bh;
+  if (none_rd_val <= 62341680LL) return 1;
+  if (source_var > 122U &&
+      (none_rd_val > 1672856324LL || bsize > 10))
+    return 1;
+  return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Public API                                                           */
 /* ------------------------------------------------------------------ */
@@ -239,6 +259,13 @@ int av2_partition_mlp_predict(const uint16_t *src, int stride, int bw, int bh,
                               int64_t none_rd, int above_part, int left_part,
                               int is_intra, float *logits_out) {
   float input[PART_MLP_IN_DIM];
+  const int64_t none_rd_val =
+      (none_rd > 0 && none_rd < INT64_MAX) ? none_rd : 0;
+  if (part_mlp_tree_skip(bsize, qindex, above_part, left_part, is_intra,
+                         source_var, none_rd_val, bw, bh)) {
+    for (int i = 0; i < PART_MLP_OUT_DIM; i++) logits_out[i] = 0.0f;
+    return PART_MLP_SPLIT;
+  }
 
   /* HOG (32 bins) */
   compute_hog(src, stride, bw, bh, input);

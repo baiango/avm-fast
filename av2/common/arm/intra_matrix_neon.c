@@ -773,46 +773,6 @@ void av2_dip_matrix_multiplication_neon(const uint16_t *A, const uint16_t *B,
 // block size, horizontally then vertically.
 // ---------------------------------------------------------------------------
 
-// dst[x] = (p0[x] * w0 + p1[x] * w1) >> upy_log2 for a full row.
-// w0 + w1 <= 8 and the samples are <= 12 bits, so the intermediate is at most
-// 4095 * 8 = 32760 and stays inside 16 bits.
-static inline void resample_vert_blend_4(uint16_t *dst, const uint16_t *p0,
-                                         const uint16_t *p1, uint16_t w0,
-                                         uint16_t w1, int16x4_t neg_shift) {
-  uint16x4_t s = vmul_n_u16(vld1_u16(p0), w0);
-  s = vmla_n_u16(s, vld1_u16(p1), w1);
-  vst1_u16(dst, vshl_u16(s, neg_shift));
-}
-
-static inline void resample_vert_blend_8(uint16_t *dst, const uint16_t *p0,
-                                         const uint16_t *p1, uint16_t w0,
-                                         uint16_t w1, int16x8_t neg_shift) {
-  uint16x8_t s = vmulq_n_u16(vld1q_u16(p0), w0);
-  s = vmlaq_n_u16(s, vld1q_u16(p1), w1);
-  vst1q_u16(dst, vshlq_u16(s, neg_shift));
-}
-
-static inline void resample_vert_blend(uint16_t *dst, const uint16_t *p0,
-                                       const uint16_t *p1, int w, uint16_t w0,
-                                       uint16_t w1, int upy_log2) {
-  const int16x8_t neg_shift8 = vdupq_n_s16((int16_t)-upy_log2);
-  if (w == 4) {
-    resample_vert_blend_4(dst, p0, p1, w0, w1,
-                          vdup_n_s16((int16_t)-upy_log2));
-    return;
-  }
-  int x = 0;
-  for (; x + 8 <= w; x += 8) {
-    resample_vert_blend_8(dst + x, p0 + x, p1 + x, w0, w1, neg_shift8);
-  }
-  if (x < w) {
-    // Widths used by the encoder are 4/8/16/32/64, so this is defensive only.
-    for (; x < w; ++x) {
-      dst[x] = (uint16_t)((p0[x] * w0 + p1[x] * w1) >> upy_log2);
-    }
-  }
-}
-
 // Broadcast each up-sampling group's rightmost sample across the group, so the
 // horizontal blend can be evaluated eight lanes at a time.  Groups are 8, 4 or
 // 2 samples wide, and a chunk is always eight samples.
@@ -912,12 +872,10 @@ void resample_output_neon(uint16_t *dst, int dst_stride,
     const int16x8_t neg_shift8 = vdupq_n_s16((int16_t)-upy_log2);
     const int16x4_t neg_shift4 = vdup_n_s16((int16_t)-upy_log2);
     const int mid = (my >> 1) - 1;
+    const uint16_t *p0_row = above_row;
+    const uint16_t *p1_row = &dst[(my - 1) * dst_stride];
+    uint16_t *out_row = dst;
     for (int i = 0; i < by; i++) {
-      const int y = i * my;
-      const uint16_t *p0_row =
-          (y == 0) ? above_row : &dst[(y - 1) * dst_stride];
-      const uint16_t *p1_row = &dst[(y + my - 1) * dst_stride];
-      uint16_t *out_row = &dst[y * dst_stride];
       if (bw >= 8) {
         for (int x = 0; x < bw; x += 8) {
           const uint16x8_t v0 = vld1q_u16(p0_row + x);
@@ -963,6 +921,11 @@ void resample_output_neon(uint16_t *dst, int dst_stride,
                            upy_log2);
           }
         }
+      }
+      if (i + 1 < by) {
+        p0_row = p1_row;
+        p1_row += my * dst_stride;
+        out_row += my * dst_stride;
       }
     }
   }

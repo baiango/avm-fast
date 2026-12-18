@@ -4064,31 +4064,34 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       }
     }
     if (is_frame_visible) {
-      // Add the frame packet to the list of returned packets.
-      avm_codec_cx_pkt_t pkt;
+      // Populate the live frame packet slot directly and commit on success.
+      avm_codec_cx_pkt_t *const pkt =
+          avm_codec_pkt_list_reserve(&ctx->pkt_list.head);
 
       // decrement frames_left counter
       cpi->frames_left = AVMMAX(0, cpi->frames_left - 1);
-      pkt.kind = is_frame_visible_null ? AVM_CODEC_CX_FRAME_NULL_PKT
-                                       : AVM_CODEC_CX_FRAME_PKT;
-      pkt.data.frame.buf = ctx->pending_cx_data;
-      pkt.data.frame.sz = ctx->pending_cx_data_sz;
-      pkt.data.frame.partition_id = -1;
-      pkt.data.frame.vis_frame_size = frame_size;
+      if (pkt != NULL) {
+        pkt->kind = is_frame_visible_null ? AVM_CODEC_CX_FRAME_NULL_PKT
+                                          : AVM_CODEC_CX_FRAME_PKT;
+        pkt->data.frame.buf = ctx->pending_cx_data;
+        pkt->data.frame.sz = ctx->pending_cx_data_sz;
+        pkt->data.frame.partition_id = -1;
+        pkt->data.frame.vis_frame_size = frame_size;
 
-      pkt.data.frame.pts =
-          ticks_to_timebase_units(timestamp_ratio, dst_time_stamp) +
-          ctx->pts_offset;
-      pkt.data.frame.flags = get_frame_pkt_flags(cpi, lib_flags);
-      if (has_no_show_keyframe) {
-        // If one of the invisible frames in the packet is a keyframe, set
-        // the delayed random access point flag.
-        pkt.data.frame.flags |= AVM_FRAME_IS_DELAYED_RANDOM_ACCESS_POINT;
+        pkt->data.frame.pts =
+            ticks_to_timebase_units(timestamp_ratio, dst_time_stamp) +
+            ctx->pts_offset;
+        pkt->data.frame.flags = get_frame_pkt_flags(cpi, lib_flags);
+        if (has_no_show_keyframe) {
+          // If one of the invisible frames in the packet is a keyframe, set
+          // the delayed random access point flag.
+          pkt->data.frame.flags |=
+              AVM_FRAME_IS_DELAYED_RANDOM_ACCESS_POINT;
+        }
+        pkt->data.frame.duration = (uint32_t)ticks_to_timebase_units(
+            timestamp_ratio, dst_end_time_stamp - dst_time_stamp);
+        avm_codec_pkt_list_commit(&ctx->pkt_list.head);
       }
-      pkt.data.frame.duration = (uint32_t)ticks_to_timebase_units(
-          timestamp_ratio, dst_end_time_stamp - dst_time_stamp);
-
-      avm_codec_pkt_list_add(&ctx->pkt_list.head, &pkt);
 
       ctx->pending_cx_data = NULL;
       ctx->pending_cx_data_sz = 0;

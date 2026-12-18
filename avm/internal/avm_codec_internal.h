@@ -382,6 +382,9 @@ struct avm_codec_pkt_list {
 
 int avm_codec_pkt_list_add(struct avm_codec_pkt_list *,
                            const struct avm_codec_cx_pkt *);
+struct avm_codec_cx_pkt *avm_codec_pkt_list_reserve(
+    struct avm_codec_pkt_list *);
+void avm_codec_pkt_list_commit(struct avm_codec_pkt_list *);
 
 const avm_codec_cx_pkt_t *avm_codec_pkt_list_get(
     struct avm_codec_pkt_list *list, avm_codec_iter_t *iter);

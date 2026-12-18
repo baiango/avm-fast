@@ -374,6 +374,17 @@ static AVM_INLINE void model_rd_with_curvfit(const AV2_COMP *const cpi,
   }
   double qstepsqr;
   const int qstep = model_rd_qstep(xd, p, &qstepsqr);
+  // The rate grid is identically zero for xqr <= -10.5 (grid intervals xi <= 9
+  // for every bsize/SSE category); the cubic for xi = 9 is non-positive in the
+  // same FP contraction order.  Thus rate_i rounds to 0 and the model returns
+  // the exact skip cost.  The margin covers FP rounding of the comparison and
+  // log2, so skip the logarithm and the curve evaluation.
+  if ((double)sse <= (double)num_samples * qstepsqr *
+                          (0.0006905339660024879 * (1.0 - 1e-12))) {
+    if (rate) *rate = 0;
+    if (dist) *dist = sse << 4;
+    return;
+  }
   avm_clear_system_state();
   const double sse_norm = (double)sse / num_samples;
   const double xqr =

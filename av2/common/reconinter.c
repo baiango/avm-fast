@@ -3553,7 +3553,7 @@ static void build_inter_predictors_8x8_and_bigger(
       0, plane, xd->tmp_conv_dst, MAX_SB_SIZE, is_compound, xd->bd);
 
   if (is_compound && !tip_ref_frame && !is_intrabc &&
-      !use_optflow_refinement && !use_bacp && xd->bd <= 12 &&
+      !use_optflow_refinement && !use_bacp &&
       mi->interinter_comp.type == COMPOUND_AVERAGE &&
       get_cwp_idx(mi) == CWP_EQUAL && !mi->refinemv_flag &&
       !mi->bawp_flag[0] && !mi->bawp_flag[1] &&
@@ -3564,28 +3564,29 @@ static void build_inter_predictors_8x8_and_bigger(
     SubpelParams sp[2];
     uint16_t *src[2];
     int src_stride[2];
-    int ok = 1;
     for (int ref = 0; ref < 2; ++ref) {
       const struct scale_factors *const sf = xd->block_ref_scale_factors[ref];
       struct buf_2d *const pre_buf = &pd->pre[ref];
-      av2_init_inter_params(&ip[ref], bw, bh, pre_y, pre_x, pd->subsampling_x,
-                            pd->subsampling_y, xd->bd, mi->use_intrabc[0], sf,
-                            pre_buf, mi->interp_fltr);
+      init_inter_params_with_filters(&ip[ref], shared_comp_bw, shared_comp_bh,
+                                     pre_y, pre_x, pd->subsampling_x,
+                                     pd->subsampling_y, xd->bd,
+                                     mi->use_intrabc[0], sf, pre_buf,
+                                     shared_filter_x, shared_filter_y);
       ip[ref].original_pu_width = pu_width;
       ip[ref].original_pu_height = pu_height;
       av2_init_comp_mode(&ip[ref]);
-      ip[ref].conv_params = get_conv_params_no_round(
-          ref, plane, xd->tmp_conv_dst, MAX_SB_SIZE, 1, xd->bd);
+      ip[ref].conv_params = shared_conv;
+      ip[ref].conv_params.do_average = ref;
       const MV mv = mi_mv[ref];
       const MV mv_1_16th_pel = convert_mv_to_1_16th_pel(&mv);
       calc_subpel_params_func(&mv_1_16th_pel, &ip[ref], xd, mi_x, mi_y, ref, 1,
                               mc_buf, &src[ref], &sp[ref], &src_stride[ref]);
-      if (has_scale(sp[ref].xs, sp[ref].ys) || sp[ref].subpel_x != 0 ||
-          sp[ref].subpel_y != 0) {
-        ok = 0;
-      }
     }
-    if (ok) {
+    const int is_int_avg =
+        xd->bd <= 12 && !has_scale(sp[0].xs, sp[0].ys) &&
+        !has_scale(sp[1].xs, sp[1].ys) && sp[0].subpel_x == 0 &&
+        sp[0].subpel_y == 0 && sp[1].subpel_x == 0 && sp[1].subpel_y == 0;
+    if (is_int_avg) {
       for (int y = 0; y < bh; ++y) {
         const uint16_t *s0 = src[0] + y * src_stride[0];
         const uint16_t *s1 = src[1] + y * src_stride[1];
@@ -3596,6 +3597,17 @@ static void build_inter_predictors_8x8_and_bigger(
       }
       return;
     }
+    for (int y = 0; y < bh; y += 16) {
+      const int band_h = AVMMIN(16, bh - y);
+      for (int ref = 0; ref < 2; ++ref) {
+        ip[ref].block_height = band_h;
+        ip[ref].conv_params.dst = xd->tmp_conv_dst + y * MAX_SB_SIZE;
+        av2_make_inter_predictor(src[ref] + y * src_stride[ref],
+                                 src_stride[ref], dst + y * dst_stride,
+                                 dst_stride, &ip[ref], &sp[ref]);
+      }
+    }
+    return;
   }
   PadBlock warp_bd_box_mem[MAX_WARP_BD_SQ];
   assert(IMPLIES(singleref_for_compound, !is_compound));

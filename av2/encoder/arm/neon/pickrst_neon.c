@@ -608,7 +608,7 @@ static inline void k2_gather8_luma(const K2Taps *t, const uint16_t *dgd_row,
 }
 
 static inline void k2_gather8_chroma(const K2Taps *t, const uint16_t *dgd_row,
-                                     const uint16_t *luma_row,
+                                     const uint16_t *luma_row, int luma_col,
                                      int16x8_t tv[K2_MAX_POS]) {
   const int dstride = t->dgd_stride;
   const int lstride = t->luma_stride;
@@ -620,15 +620,43 @@ static inline void k2_gather8_chroma(const K2Taps *t, const uint16_t *dgd_row,
       vaddq_s16(k2_load8(dgd_row + (r0) * dstride + (c0)),        \
                 k2_load8(dgd_row + (r1) * dstride + (c1))),       \
       dctr2)
-#define K2_G8_CHROMA_LUMA(pos, r, c)                              \
-  tv[pos] =                                                       \
-      vsubq_s16(k2_load8(luma_row + (r) * lstride + (c)), lctr)
   K2_G8_CHROMA_PAIR(0, 1, 0, -1, 0);
   K2_G8_CHROMA_PAIR(1, 0, 1, 0, -1);
   K2_G8_CHROMA_PAIR(2, 1, 1, -1, -1);
   K2_G8_CHROMA_PAIR(3, -1, 1, 1, -1);
   K2_G8_CHROMA_PAIR(4, 2, 0, -2, 0);
   K2_G8_CHROMA_PAIR(5, 0, 2, 0, -2);
+#undef K2_G8_CHROMA_PAIR
+  /* The luma guide buffer has a two-column border.  Two contiguous
+     eight-pixel loads cover the -2..+2 offsets of a row when the extra
+     tail columns stay inside that border; derive the left/right taps of
+     the three same-row groups with EXT instead of six separate loads. */
+  if (lstride >= 17 && luma_col <= lstride - 17) {
+    const uint16_t *const lr_p1 = luma_row + lstride;
+    const uint16_t *const lr_m1 = luma_row - lstride;
+    const int16x8_t p1a = k2_load8(lr_p1 - 1);
+    const int16x8_t p1b = k2_load8(lr_p1 + 7);
+    tv[13] = vsubq_s16(p1a, lctr);
+    tv[6] = vsubq_s16(vextq_s16(p1a, p1b, 1), lctr);
+    tv[10] = vsubq_s16(vextq_s16(p1a, p1b, 2), lctr);
+    const int16x8_t m1a = k2_load8(lr_m1 - 1);
+    const int16x8_t m1b = k2_load8(lr_m1 + 7);
+    tv[11] = vsubq_s16(m1a, lctr);
+    tv[7] = vsubq_s16(vextq_s16(m1a, m1b, 1), lctr);
+    tv[12] = vsubq_s16(vextq_s16(m1a, m1b, 2), lctr);
+    const int16x8_t r0a = k2_load8(luma_row - 2);
+    const int16x8_t r0b = k2_load8(luma_row + 6);
+    tv[17] = vsubq_s16(r0a, lctr);
+    tv[9] = vsubq_s16(vextq_s16(r0a, r0b, 1), lctr);
+    tv[8] = vsubq_s16(vextq_s16(r0a, r0b, 3), lctr);
+    tv[16] = vsubq_s16(vextq_s16(r0a, r0b, 4), lctr);
+    tv[14] = vsubq_s16(k2_load8(luma_row + 2 * lstride), lctr);
+    tv[15] = vsubq_s16(k2_load8(luma_row - 2 * lstride), lctr);
+    return;
+  }
+#define K2_G8_CHROMA_LUMA(pos, r, c)                              \
+  tv[pos] =                                                       \
+      vsubq_s16(k2_load8(luma_row + (r) * lstride + (c)), lctr)
   K2_G8_CHROMA_LUMA(6, 1, 0);
   K2_G8_CHROMA_LUMA(7, -1, 0);
   K2_G8_CHROMA_LUMA(8, 0, 1);
@@ -641,7 +669,6 @@ static inline void k2_gather8_chroma(const K2Taps *t, const uint16_t *dgd_row,
   K2_G8_CHROMA_LUMA(15, -2, 0);
   K2_G8_CHROMA_LUMA(16, 0, 2);
   K2_G8_CHROMA_LUMA(17, 0, -2);
-#undef K2_G8_CHROMA_PAIR
 #undef K2_G8_CHROMA_LUMA
 }
 
@@ -674,14 +701,14 @@ static inline void k2_gather4(const K2Taps *t, const uint16_t *dgd_row,
 }
 
 static inline void k2_gather8(const K2Taps *t, const uint16_t *dgd_row,
-                              const uint16_t *luma_row, int num_feat,
-                              int16x8_t tv[K2_MAX_POS]) {
+                              const uint16_t *luma_row, int luma_col,
+                              int num_feat, int16x8_t tv[K2_MAX_POS]) {
   if (t->layout == K2_LAYOUT_LUMA) {
     k2_gather8_luma(t, dgd_row, tv);
     return;
   }
   if (t->layout == K2_LAYOUT_CHROMA) {
-    k2_gather8_chroma(t, dgd_row, luma_row, tv);
+    k2_gather8_chroma(t, dgd_row, luma_row, luma_col, tv);
     return;
   }
   const int16x8_t dgd_ctr = vreinterpretq_s16_u16(vld1q_u16(dgd_row));
@@ -799,7 +826,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
       }
       while (j + 8 <= h_end) {
         int16x8_t tv8[K2_MAX_POS];
-        k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
+        k2_gather8(taps, dgd_row + j, luma_row + j, j, num_feat, tv8);
 
         const int16x8_t dgd_ctr =
             vreinterpretq_s16_u16(vld1q_u16(dgd_row + j));
@@ -874,7 +901,7 @@ int64_t av2_compute_stats_for_wienerns_filter_neon(
         const int c0 = cls_row[cell];
         const int c1 = cls_row[cell + 1];
         int16x8_t tv8[K2_MAX_POS];
-        k2_gather8(taps, dgd_row + j, luma_row + j, num_feat, tv8);
+        k2_gather8(taps, dgd_row + j, luma_row + j, j, num_feat, tv8);
 
         const int16x8_t dgd_ctr =
             vreinterpretq_s16_u16(vld1q_u16(dgd_row + j));

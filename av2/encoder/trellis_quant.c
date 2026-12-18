@@ -1649,7 +1649,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
         abs_tc[k] = abs(tcoeff[bp]);
         orig_q[k] =
             (tran_low_t)(((int64_t)abs_tc[k] * quant[sp != 0]) >> shift);
-        dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+        if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
       }
       for (int k = 0; k < n; k++) {
         const int sp = scan_pos - k;
@@ -1670,8 +1670,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
 
         if (orig_q[k] < 2) {
           if (plain_dequant) {
-            tcq_pre_quant_q1_cached(abs_tc[k], &pqData,
-                                    sp == 0 ? &q1_dc : &q1_ac);
+            // The default region never contains DC (sp == 0).
+            tcq_pre_quant_q1_cached(abs_tc[k], &pqData, &q1_ac);
           } else {
             av2_pre_quant_q1_c(tcoeff[bp], &pqData, quant, dqv_v[k],
                                log_scale, sp);
@@ -1681,7 +1681,8 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           tcq_decide_states_q1(prev_decision, &rd, &pqData, lf, try_eob,
                                rdmult, decision);
         } else {
-          av2_pre_quant_c(tcoeff[bp], &pqData, quant, dqv_v[k], log_scale,
+          av2_pre_quant_c(tcoeff[bp], &pqData, quant,
+                          plain_dequant ? dequant[1] : dqv_v[k], log_scale,
                           sp);
           tcq_rate_dist_def_luma(p, &pqData, &coeff_ctx, bp, diag_ctx,
                                  eob_rate, &rd);
@@ -1722,7 +1723,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
         abs_tc[k] = abs(tcoeff[bp]);
         orig_q[k] =
             (tran_low_t)(((int64_t)abs_tc[k] * quant[sp != 0]) >> shift);
-        dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
+        if (!plain_dequant) dqv_v[k] = get_dqv(dequant, scan[sp], iqmatrix);
       }
       for (int k = 0; k < n; k++) {
         const int sp = scan_pos - k;
@@ -1755,8 +1756,10 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
                                rdmult, decision);
         } else {
           // Calculate rate and distortion.
-          av2_pre_quant_c(tcoeff[bp], &pqData, quant, dqv_v[k], log_scale,
-                          sp);
+          av2_pre_quant_c(tcoeff[bp], &pqData, quant,
+                          plain_dequant ? (sp == 0 ? dequant[0] : dequant[1])
+                                        : dqv_v[k],
+                          log_scale, sp);
           tcq_rate_dist_lf_luma(p, &pqData, &coeff_ctx, bp, diag_ctx, eob_rate,
                                 dc_coeff_sign, &rd);
           tcq_decide_states(prev_decision, &rd, &pqData, lf, try_eob, rdmult,

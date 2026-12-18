@@ -134,7 +134,12 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
   // Only signal when there are enough encoded blocks for next row to run.
   int sig = 1;
 
-  if (c < cols - 1) {
+  // The encoder always configures unit synchronization distance; specialize
+  // the common publication path to avoid the dynamic modulus while keeping
+  // the sequential-consistency handshake unchanged.
+  if (nsync == 1) {
+    cur = (c < cols - 1) ? c : cols + 1;
+  } else if (c < cols - 1) {
     cur = c;
     if (c % nsync) sig = 0;
   } else {

@@ -375,6 +375,22 @@ static void restore_plane_rows(uint16_t *dst, int dst_stride,
   }
 }
 
+// Score a finalized row band and release its backup rows in the same pass.
+// The destination row is consumed by sse_row before the backup overwrites it.
+static int64_t sse_and_restore_plane_rows(
+    const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride,
+    const uint16_t *backup, int backup_stride, int crop_w, int copy_w, int y0,
+    int y1) {
+  int64_t total = 0;
+  for (int y = y0; y < y1; ++y) {
+    total += (int64_t)sse_row(src + y * src_stride, dst + y * dst_stride,
+                              crop_w);
+    memcpy(dst + y * dst_stride, backup + y * backup_stride,
+           copy_w * sizeof(*dst));
+  }
+  return total;
+}
+
 // Compute SSE over the active plane and restore the unfiltered pixels from
 // backup in one row-wise pass.
 static int64_t get_sse_and_restore_plane_active(
@@ -628,8 +644,11 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
     const int end_mi_row = start_mi_row + mi_rows_to_filter;
     const int mib_size = cm->mib_size;
     av2_loop_filter_frame_init(cm, plane, plane + 1);
+    const int start_y = (start_mi_row * MI_SIZE) >> v.scale_vert;
+    const int score_head = start_y > 0;
     int scored_y = (start_mi_row * MI_SIZE) >> v.scale_vert;
     if (scored_y > v.crop_h) scored_y = v.crop_h;
+    int restored_y = score_head ? v.crop_h : 0;
     int64_t partial_sse = 0;
     for (int mi_row = start_mi_row; mi_row < end_mi_row;
          mi_row += mib_size) {
@@ -642,32 +661,58 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
       int final_y = end_y - 16;
       if (final_y > v.crop_h) final_y = v.crop_h;
       if (final_y > scored_y) {
-        partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
-                                      v.crop_w, scored_y, final_y);
+        if (score_head) {
+          partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst,
+                                        v.dst_stride, v.crop_w, scored_y,
+                                        final_y);
+        } else {
+          partial_sse += sse_and_restore_plane_rows(
+              v.src, v.src_stride, v.dst, v.dst_stride, v.backup,
+              v.backup_stride, v.crop_w, v.copy_w, scored_y, final_y);
+          restored_y = final_y;
+        }
         scored_y = final_y;
       }
       // Remaining rows can only add nonnegative squared error.
       if (partial_sse >= abort_bound) {
         const int restore_h = AVMMIN(v.copy_h, end_y + 16);
-        restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
-                           v.copy_w, restore_h);
+        if (score_head) {
+          restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
+                             v.copy_w, restore_h);
+        } else if (restore_h > restored_y) {
+          restore_plane_rows(v.dst + restored_y * v.dst_stride, v.dst_stride,
+                             v.backup + restored_y * v.backup_stride,
+                             v.backup_stride, v.copy_w, restore_h - restored_y);
+        }
         record_deblock_reject(cache, &key, partial_sse);
         if (aborted != NULL) *aborted = 1;
         return abort_bound;
       }
     }
-    const int start_y = (start_mi_row * MI_SIZE) >> v.scale_vert;
-    if (start_y > 0) {
+    if (score_head) {
       const int head = AVMMIN(start_y, v.crop_h);
       partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
                                     v.crop_w, 0, head);
     }
     if (scored_y < v.crop_h) {
-      partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
-                                    v.crop_w, scored_y, v.crop_h);
+      if (score_head) {
+        partial_sse += sse_plane_rows(v.src, v.src_stride, v.dst, v.dst_stride,
+                                      v.crop_w, scored_y, v.crop_h);
+      } else {
+        partial_sse += sse_and_restore_plane_rows(
+            v.src, v.src_stride, v.dst, v.dst_stride, v.backup,
+            v.backup_stride, v.crop_w, v.copy_w, scored_y, v.crop_h);
+        restored_y = v.crop_h;
+      }
     }
-    restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
-                       v.copy_w, v.copy_h);
+    if (score_head) {
+      restore_plane_rows(v.dst, v.dst_stride, v.backup, v.backup_stride,
+                         v.copy_w, v.copy_h);
+    } else if (restored_y < v.copy_h) {
+      restore_plane_rows(v.dst + restored_y * v.dst_stride, v.dst_stride,
+                         v.backup + restored_y * v.backup_stride,
+                         v.backup_stride, v.copy_w, v.copy_h - restored_y);
+    }
     filt_err = partial_sse;
   } else if (num_workers > 1) {
     av2_loop_filter_frame_mt_enc(&cm->cur_frame->buf, cm, &cpi->td.mb.e_mbd, plane,

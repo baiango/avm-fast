@@ -600,12 +600,14 @@ static INLINE void diamond_sad_cached_group(
     int src_stride, const uint16_t *const refs[4], int ref_stride,
     const FULLPEL_MV mvs[4], unsigned int sads[4], unsigned int limit,
     int use_bounded, int skip, int width, int height,
-    DIAMOND_SAD_CACHE *cache, int n) {
+    DIAMOND_SAD_CACHE *cache, int n, unsigned int *priced_mask,
+    unsigned int priced_cost[4]) {
   int hit[4];
   int exact_hit[4];
   unsigned int lane_limits[4];
   int hits = 0;
   unsigned int cut = limit;
+  *priced_mask = 0;
   for (int j = 0; j < n; j++) {
     lane_limits[j] = cut;
     int exact = 0;
@@ -616,6 +618,8 @@ static INLINE void diamond_sad_cached_group(
       const unsigned int total =
           sads[j] +
           (unsigned int)mvsad_err_cost(mvs[j], &ms_params->mv_cost_params);
+      priced_cost[j] = total;
+      *priced_mask |= 1u << j;
       if (total < cut) cut = total;
     }
   }
@@ -711,10 +715,11 @@ static INLINE void diamond_sad_x4_cached(
     int src_stride, const uint16_t *const refs[4], int ref_stride,
     const FULLPEL_MV mvs[4], unsigned int sads[4], unsigned int limit,
     int use_bounded, int skip, int width, int height,
-    DIAMOND_SAD_CACHE *cache) {
+    DIAMOND_SAD_CACHE *cache, unsigned int *priced_mask,
+    unsigned int priced_cost[4]) {
   diamond_sad_cached_group(ms_params, src, src_stride, refs, ref_stride, mvs,
                            sads, limit, use_bounded, skip, width, height,
-                           cache, 4);
+                           cache, 4, priced_mask, priced_cost);
 }
 
 static INLINE void init_ms_buffers(MSBuffers *ms_buffers, const MACROBLOCK *x) {
@@ -2529,14 +2534,15 @@ static INLINE void init_diamond_search_start(
   }
 }
 
-static INLINE void diamond_sad_consider(unsigned int raw, const FULLPEL_MV *mv,
-                                        const MV_COST_PARAMS *mv_cost_params,
-                                        unsigned int *bestsad, int *best_site,
-                                        int site_idx,
-                                        unsigned int *second_best) {
+static INLINE void diamond_sad_consider_priced(
+    unsigned int raw, const FULLPEL_MV *mv,
+    const MV_COST_PARAMS *mv_cost_params, unsigned int *bestsad,
+    int *best_site, int site_idx, unsigned int *second_best, int priced,
+    unsigned int priced_cost) {
   if (raw < *bestsad) {
     const unsigned int thissad =
-        raw + (unsigned int)mvsad_err_cost(*mv, mv_cost_params);
+        priced ? priced_cost
+               : raw + (unsigned int)mvsad_err_cost(*mv, mv_cost_params);
     if (thissad < *bestsad) {
       *second_best = *bestsad;
       *bestsad = thissad;
@@ -2549,6 +2555,15 @@ static INLINE void diamond_sad_consider(unsigned int raw, const FULLPEL_MV *mv,
   }
 }
 
+static INLINE void diamond_sad_consider(unsigned int raw, const FULLPEL_MV *mv,
+                                        const MV_COST_PARAMS *mv_cost_params,
+                                        unsigned int *bestsad, int *best_site,
+                                        int site_idx,
+                                        unsigned int *second_best) {
+  diamond_sad_consider_priced(raw, mv, mv_cost_params, bestsad, best_site,
+                              site_idx, second_best, 0, 0);
+}
+
 static INLINE void diamond_sad_apply_group(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const uint16_t *src,
     int src_stride, const uint16_t *const refs[4], int ref_stride,
@@ -2556,10 +2571,12 @@ static INLINE void diamond_sad_apply_group(
     int *best_site, unsigned int *second_best, int use_bounded, int skip,
     int width, int height, DIAMOND_SAD_CACHE *cache) {
   unsigned int sads[4];
+  unsigned int priced_mask = 0;
+  unsigned int priced_cost[4];
   if (cache) {
     diamond_sad_cached_group(ms_params, src, src_stride, refs, ref_stride, mvs,
                              sads, *bestsad, use_bounded, skip, width, height,
-                             cache, n);
+                             cache, n, &priced_mask, priced_cost);
   } else if (n == 4) {
     diamond_sad_x4(ms_params, src, src_stride, refs, ref_stride, sads,
                    *bestsad, use_bounded, skip, width, height);
@@ -2575,8 +2592,9 @@ static INLINE void diamond_sad_apply_group(
     return;
   }
   for (int k = 0; k < n; k++) {
-    diamond_sad_consider(sads[k], &mvs[k], &ms_params->mv_cost_params, bestsad,
-                         best_site, idxs[k], second_best);
+    diamond_sad_consider_priced(sads[k], &mvs[k], &ms_params->mv_cost_params,
+                                bestsad, best_site, idxs[k], second_best,
+                                (priced_mask >> k) & 1, priced_cost[k]);
   }
 }
 
@@ -2786,6 +2804,8 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         uint16_t const *block_offset[4];
         FULLPEL_MV group_mv[4];
         unsigned int sads[4];
+        unsigned int priced_mask = 0;
+        unsigned int priced_cost[4];
 
         for (j = 0; j < 4; j++) {
           block_offset[j] = best_address + site[idx + j].offset;
@@ -2797,7 +2817,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
                                 ref_stride, group_mv, sads, bestsad,
                                 sad_use_bounded, sad_skip, sad_bw, sad_bh,
-                                sad_cache);
+                                sad_cache, &priced_mask, priced_cost);
         } else {
           diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
                          ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
@@ -2817,8 +2837,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
               best_mv->row + site[idx + j].mv.row,
               best_mv->col + site[idx + j].mv.col
             };
-            diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
-                                 &best_site, idx + j, &second_best);
+            diamond_sad_consider_priced(sads[j], &this_mv, mv_cost_params,
+                                        &bestsad, &best_site, idx + j,
+                                        &second_best, (priced_mask >> j) & 1,
+                                        priced_cost[j]);
           } else if (sads[j] < second_best) {
             second_best = sads[j];
           }
@@ -2863,11 +2885,13 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                 best_mv->col + site[idx + j].mv.col * prec_multiplier;
           }
 
+          unsigned int priced_mask = 0;
+          unsigned int priced_cost[4];
           if (cacheable) {
             diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
                                   ref_stride, group_mv, sads, bestsad,
                                   sad_use_bounded, sad_skip, sad_bw, sad_bh,
-                                  sad_cache);
+                                  sad_cache, &priced_mask, priced_cost);
           } else {
             diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
                            ref_stride, sads, bestsad, sad_use_bounded,
@@ -2887,8 +2911,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                 best_mv->row + site[idx + j].mv.row * prec_multiplier,
                 best_mv->col + site[idx + j].mv.col * prec_multiplier
               };
-              diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
-                                   &best_site, idx + j, &second_best);
+              diamond_sad_consider_priced(sads[j], &this_mv, mv_cost_params,
+                                          &bestsad, &best_site, idx + j,
+                                          &second_best, (priced_mask >> j) & 1,
+                                          priced_cost[j]);
             } else if (sads[j] < second_best) {
               second_best = sads[j];
             }
@@ -2929,11 +2955,13 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
             group_mv[j].col = best_mv->col + col;
           }
 
+          unsigned int priced_mask = 0;
+          unsigned int priced_cost[4];
           if (cacheable) {
             diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
                                   ref_stride, group_mv, sads, bestsad,
                                   sad_use_bounded, sad_skip, sad_bw, sad_bh,
-                                  sad_cache);
+                                  sad_cache, &priced_mask, priced_cost);
           } else {
             diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
                            ref_stride, sads, bestsad, sad_use_bounded,
@@ -2953,8 +2981,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                 best_mv->row + (site[idx + j].mv.row * prec_multiplier),
                 best_mv->col + (site[idx + j].mv.col * prec_multiplier)
               };
-              diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
-                                   &best_site, idx + j, &second_best);
+              diamond_sad_consider_priced(sads[j], &this_mv, mv_cost_params,
+                                          &bestsad, &best_site, idx + j,
+                                          &second_best, (priced_mask >> j) & 1,
+                                          priced_cost[j]);
             } else if (sads[j] < second_best) {
               second_best = sads[j];
             }
@@ -3005,11 +3035,14 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           batch_count++;
           if (batch_count == 4) {
             unsigned int sads[4];
+            unsigned int priced_mask = 0;
+            unsigned int priced_cost[4];
             if (cacheable) {
               diamond_sad_x4_cached(ms_params, src->buf, src->stride,
                                     batch_addr, ref_stride, batch_mv, sads,
                                     bestsad, sad_use_bounded, sad_skip,
-                                    sad_bw, sad_bh, sad_cache);
+                                    sad_bw, sad_bh, sad_cache, &priced_mask,
+                                    priced_cost);
             } else {
               diamond_sad_x4(ms_params, src->buf, src->stride, batch_addr,
                              ref_stride, sads, bestsad, sad_use_bounded,
@@ -3026,8 +3059,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                     get_mv_from_fullmv(&mv),
                     ms_params->mv_cost_params.pb_mv_precision));
                 if (sads[k] < bestsad) {
-                  diamond_sad_consider(sads[k], &mv, mv_cost_params, &bestsad,
-                                       &best_site, batch_idx[k], &second_best);
+                  diamond_sad_consider_priced(
+                      sads[k], &mv, mv_cost_params, &bestsad, &best_site,
+                      batch_idx[k], &second_best, (priced_mask >> k) & 1,
+                      priced_cost[k]);
                 } else if (sads[k] < second_best) {
                   second_best = sads[k];
                 }

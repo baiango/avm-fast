@@ -3884,12 +3884,14 @@ static AVM_INLINE int ccso_offset_to_idx(int scale_idx, int filter_offset) {
 }
 
 // write CCSO offset idx using truncated unary coding
+static const uint8_t ccso_offset_idx_code[8] = { 0,  2,  6,  14,
+                                                 30, 62, 126, 127 };
+static const uint8_t ccso_offset_idx_len[8] = { 1, 2, 3, 4, 5, 6, 7, 7 };
 static AVM_INLINE void write_ccso_offset_idx(struct avm_write_bit_buffer *wb,
                                              int offset_idx) {
-  for (int idx = 0; idx < 7; ++idx) {
-    avm_wb_write_bit(wb, offset_idx != idx);
-    if (offset_idx == idx) break;
-  }
+  if ((unsigned)offset_idx >= 8) offset_idx = 7;
+  avm_wb_write_literal(wb, ccso_offset_idx_code[offset_idx],
+                       ccso_offset_idx_len[offset_idx]);
 }
 static AVM_INLINE void encode_ccso(const AV2_COMMON *cm,
                                    struct avm_write_bit_buffer *wb) {

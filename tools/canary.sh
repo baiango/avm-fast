@@ -10,11 +10,16 @@
 #                                exposed both the intraBC 4.7 dB regression and
 #                                the MLP HOG stack overflow
 #   tools/canary.sh --enc PATH   use a different encoder binary
+#   tools/canary.sh --ignore-thread-diff
+#                                still run every thread count and fail on
+#                                encode crashes, but accept differing streams
+#                                across thread counts (exit 0 with a warning)
 #
 # When /tmp/avm-encode-slot.sh exists, encodes are routed through it (the
 # shared encode-slot semaphore); set CANARY_SLOT=0 to disable.
 #
-# Exit status: 0 identical, 1 streams differ, 2 setup/encode failure.
+# Exit status: 0 identical (or differing when --ignore-thread-diff),
+# 1 streams differ, 2 setup/encode failure.
 #
 # Note: this checks bit-exactness across thread counts, not rate or quality.
 # The full gate (tools/approx/multiclip.sh) stays a batch-milestone check.
@@ -23,13 +28,14 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ENC=${ENC:-$ROOT/build-cpu/avmenc}
 DEEP=0
+IGNORE_THREAD_DIFF=0
 CLIP=${CLIP:-}
 LIMIT=${LIMIT:-}
 QP=${QP:-}
 THREADS=${THREADS:-"1 8"}
 
 usage() {
-  sed -n '2,16p' "$0"
+  awk 'NR > 1 && /^set -u/ { exit } NR > 1 { print }' "$0"
   exit 2
 }
 
@@ -40,6 +46,7 @@ while [ $# -gt 0 ]; do
     --clip) CLIP=$2; shift 2 ;;
     --limit) LIMIT=$2; shift 2 ;;
     --qp) QP=$2; shift 2 ;;
+    --ignore-thread-diff|--allow-thread-diff) IGNORE_THREAD_DIFF=1; shift ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -133,6 +140,11 @@ for t in $THREADS; do
   fi
 done
 
+if [ "$fail" -ne 0 ] && [ "$IGNORE_THREAD_DIFF" = 1 ]; then
+  echo "WARN: bitstream depends on thread count (ignored by --ignore-thread-diff)"
+  echo "PASS: all thread counts encoded without failure"
+  exit 0
+fi
 if [ "$fail" -ne 0 ]; then
   echo "FAIL: bitstream depends on thread count"
   echo "      (bisect with: git bisect start <bad> <good>; this script as the run predicate)"

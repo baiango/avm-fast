@@ -60,6 +60,11 @@ integration gate also run the deep canary; a thread-dependent stream or encode
 crash fails the gate. When `/tmp/avm-encode-slot.sh` exists the script routes
 its encodes through that semaphore.
 
+Add `--ignore-thread-diff` when cross-thread bit-exactness is outside the
+gate policy: every thread count is still encoded and any crash or failed
+encode still fails (exit 2), while differing streams across thread counts are
+reported as a warning and accepted (exit 0).
+
 ## Reference reproduction (default behaviour)
 
 `AV2_APPROX=0` (the default) must reproduce HEAD byte for byte:

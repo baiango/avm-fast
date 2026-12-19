@@ -1194,20 +1194,25 @@ static INLINE int64_t dist_block_px_domain(const AV2_COMP *cpi, MACROBLOCK *x,
   assert(tx_size_wide_log2[0] == tx_size_high_log2[0]);
 
   DECLARE_ALIGNED(16, uint16_t, recon[MAX_TX_SQUARE]);
+  // Compact reconstruction pitch: 16-byte aligned rows (8 pixels), never less
+  // than the transform width. Fall back to the fixed MAX_TX_SIZE pitch for
+  // layouts the copy/inverse/metric kernels do not accept.
+  const int recon_stride =
+      (bsw >= 4 && (bsw & 3) == 0) ? AVMMAX(8, bsw) : MAX_TX_SIZE;
 
-  avm_highbd_convolve_copy(dst, dst_stride, recon, MAX_TX_SIZE, bsw, bsh);
+  avm_highbd_convolve_copy(dst, dst_stride, recon, recon_stride, bsw, bsh);
 
   const PLANE_TYPE plane_type = get_plane_type(plane);
   TX_TYPE tx_type =
       av2_get_tx_type(xd, plane_type, blk_row, blk_col, tx_size,
                       is_reduced_tx_set_used(&cpi->common, plane_type));
   av2_inverse_transform_block(
-      xd, dqcoeff, plane, tx_type, tx_size, recon, MAX_TX_SIZE, eob,
+      xd, dqcoeff, plane, tx_type, tx_size, recon, recon_stride, eob,
       replace_adst_by_ddt(cpi->common.seq_params.enable_inter_ddt,
                           cpi->common.features.allow_screen_content_tools, xd),
       cpi->common.features.reduced_tx_set_used);
 
-  return 16 * pixel_dist(cpi, x, plane, src, src_stride, recon, MAX_TX_SIZE,
+  return 16 * pixel_dist(cpi, x, plane, src, src_stride, recon, recon_stride,
                          blk_row, blk_col, tx_size);
 }
 

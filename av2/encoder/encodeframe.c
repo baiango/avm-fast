@@ -52,6 +52,7 @@
 #include "av2/encoder/aq_cyclicrefresh.h"
 #include "av2/encoder/aq_variance.h"
 #include "av2/encoder/global_motion_facade.h"
+#include "av2/encoder/lfmt.h"
 #include "av2/encoder/encodeframe.h"
 #include "av2/encoder/encodeframe_utils.h"
 #include "av2/encoder/encodemb.h"
@@ -70,6 +71,9 @@
 #include "av2/encoder/tokenize.h"
 #include "av2/encoder/tpl_model.h"
 #include "av2/encoder/var_based_part.h"
+
+void av2_setup_motion_field_with_workers(AV2_COMMON *cm, AVxWorker *workers,
+                                         int nthreads);
 
 #if CONFIG_TUNE_VMAF
 #include "av2/encoder/tune_vmaf.h"
@@ -2342,7 +2346,18 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   av2_setup_ref_frame_sides(cm);
   if (features->allow_ref_frame_mvs) {
     cm->tmvp_sample_step = -1;
-    av2_setup_motion_field(cm);
+    AVxWorker *mf_workers = NULL;
+    int mf_nthreads = 0;
+    const int lfmt_threads = av2_lfmt_num_workers(cpi);
+    if (lfmt_threads > 1 && !cm->seq_params.enable_mv_traj) {
+      mf_workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+      if (mf_workers != NULL) mf_nthreads = lfmt_threads;
+    }
+    if (mf_workers != NULL) {
+      av2_setup_motion_field_with_workers(cm, mf_workers, mf_nthreads);
+    } else {
+      av2_setup_motion_field(cm);
+    }
     if (cm->tmvp_sample_step < 0) {
       cm->tmvp_sample_step = 1;
       cm->tmvp_sample_stepl2 = 0;

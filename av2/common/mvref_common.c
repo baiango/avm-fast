@@ -18,6 +18,7 @@
 #include "av2/common/reconintra.h"
 #include "av2/common/tip.h"
 #include "av2/common/warped_motion.h"
+#include "avm_util/avm_thread.h"
 
 typedef struct single_mv_candidate {
   int_mv mv;
@@ -3340,6 +3341,321 @@ typedef struct projection_ref_param {
   int target;
 } PROJECTION_REF_PARAM;
 
+typedef struct R5ProjectionCandidate {
+  int16_t dst_row;
+  int16_t dst_col;
+  int16_t mv_row;
+  int16_t mv_col;
+  int16_t compare_offset;
+  int16_t store_offset;
+  int8_t end_frame;
+  int8_t pad;
+} R5ProjectionCandidate;
+
+typedef struct R5ProjectionBand {
+  R5ProjectionCandidate *flat;
+  R5ProjectionCandidate *bucket;
+  int *row_start;
+  int *cursor;
+  int row_begin;
+  int row_end;
+  int num_candidates;
+} R5ProjectionBand;
+
+typedef struct R5ProjectionParallelCtx {
+  AV2_COMMON *cm;
+  MV_REFERENCE_FRAME start_frame;
+  MV_REFERENCE_FRAME target_frame;
+  int side_idx;
+  const PROJECTION_REF_PARAM *proj;
+  MV_REF *mv_ref_base;
+  int start_mvs_rows;
+  int start_mvs_cols;
+  int dst_rows;
+  int dst_cols;
+  int sample_stepl2;
+  int proj_shift;
+  int sample_step;
+  int sample_rows;
+  int sample_cols;
+  int num_bands;
+  int num_workers;
+  int *band_row_begin;
+  int *band_row_end;
+  R5ProjectionBand *bands;
+} R5ProjectionParallelCtx;
+
+static int r5_motion_field_projection_scan_band(void *data1, void *data2) {
+  R5ProjectionParallelCtx *const ctx = (R5ProjectionParallelCtx *)data1;
+  AV2_COMMON *const cm = ctx->cm;
+  const int band_idx = (int)(intptr_t)data2;
+  if (band_idx >= ctx->num_bands) return 1;
+  R5ProjectionBand *const band = &ctx->bands[band_idx];
+  const int sample_step = ctx->sample_step;
+  const int sample_cols = ctx->sample_cols;
+  const int dst_rows = ctx->dst_rows;
+  const int dst_cols = ctx->dst_cols;
+  const int sample_stepl2 = ctx->sample_stepl2;
+  const int proj_shift = ctx->proj_shift;
+  const int start_mvs_cols = ctx->start_mvs_cols;
+
+  MV_REFERENCE_FRAME run_ref_frame = NONE_FRAME;
+  MV_DATA_TYPE run_raw_mv = 0;
+  MV run_ref_mv = { 0, 0 };
+  MV run_this_mv = { 0, 0 };
+  int run_drow = 0;
+  int run_dcol = 0;
+  int run_has_proj = 0;
+  int count = 0;
+  R5ProjectionCandidate *const flat = band->flat;
+
+  for (int r_iter = band->row_begin; r_iter < band->row_end; ++r_iter) {
+    const int blk_row = r_iter * sample_step;
+    for (int c_iter = 0; c_iter < sample_cols; ++c_iter) {
+      const int blk_col = c_iter * sample_step;
+      MV_REF *mv_ref = &ctx->mv_ref_base[blk_row * start_mvs_cols + blk_col];
+      const MV_REFERENCE_FRAME ref_frame = mv_ref->ref_frame[ctx->side_idx];
+      if (!is_inter_ref_frame(ref_frame)) continue;
+      const int_mv raw_mv = mv_ref->mv[ctx->side_idx];
+      if (ref_frame != run_ref_frame || raw_mv.as_int != run_raw_mv) {
+        run_ref_frame = ref_frame;
+        run_raw_mv = raw_mv.as_int;
+        run_ref_mv = raw_mv.as_mv;
+        fetch_mv_from_tmvp(&run_ref_mv);
+        run_has_proj = 0;
+        run_drow = (run_ref_mv.row >= 0) ? (run_ref_mv.row >> proj_shift)
+                                         : -((-run_ref_mv.row) >> proj_shift);
+        run_dcol = (run_ref_mv.col >= 0) ? (run_ref_mv.col >> proj_shift)
+                                         : -((-run_ref_mv.col) >> proj_shift);
+      }
+      MV ref_mv = run_ref_mv;
+      int scaled_blk_col = blk_col;
+      int scaled_blk_row = blk_row;
+
+      const PROJECTION_REF_PARAM *const pr = &ctx->proj[ref_frame];
+      const MV_REFERENCE_FRAME end_frame = pr->target;
+      if (end_frame == ctx->start_frame) continue;
+
+      int ref_frame_offset = pr->offset;
+      int pos_valid = pr->abs_offset <= MAX_FRAME_DISTANCE;
+      if ((ctx->side_idx == 0 && ref_frame_offset < 0) ||
+          (ctx->side_idx == 1 && ref_frame_offset > 0)) {
+        pos_valid = 0;
+      }
+      if (!pos_valid) continue;
+
+      int mi_r = scaled_blk_row;
+      int mi_c = scaled_blk_col;
+      if (!(ref_mv.row == 0 && ref_mv.col == 0)) {
+        if (!run_has_proj) {
+          tip_get_mv_projection(&run_this_mv, run_ref_mv, pr->scale);
+          run_drow = (run_this_mv.row >= 0) ? (run_this_mv.row >> proj_shift)
+                                            : -((-run_this_mv.row) >> proj_shift);
+          run_dcol = (run_this_mv.col >= 0) ? (run_this_mv.col >> proj_shift)
+                                            : -((-run_this_mv.col) >> proj_shift);
+          run_has_proj = 1;
+        }
+        mi_r += run_drow;
+        mi_c += run_dcol;
+        if (mi_r < 0 || mi_r >= dst_rows || mi_c < 0 || mi_c >= dst_cols) {
+          continue;
+        }
+      }
+      mi_r = (mi_r >> sample_stepl2) << sample_stepl2;
+      mi_c = (mi_c >> sample_stepl2) << sample_stepl2;
+      if (!check_block_position(cm, scaled_blk_row, scaled_blk_col, mi_r,
+                                mi_c)) {
+        continue;
+      }
+      R5ProjectionCandidate *const cand = &flat[count++];
+      cand->dst_row = (int16_t)mi_r;
+      cand->dst_col = (int16_t)mi_c;
+      MV store_mv = ref_mv;
+      int store_offset = ref_frame_offset;
+      const int compare_offset = pr->abs_offset;
+      if (ctx->side_idx == 1) {
+        store_mv.row = -store_mv.row;
+        store_mv.col = -store_mv.col;
+        store_offset = pr->abs_offset;
+      }
+      cand->mv_row = store_mv.row;
+      cand->mv_col = store_mv.col;
+      cand->compare_offset = (int16_t)compare_offset;
+      cand->store_offset = (int16_t)store_offset;
+      cand->end_frame = (int8_t)end_frame;
+      cand->pad = 0;
+    }
+  }
+  band->num_candidates = count;
+
+  int *const row_start = band->row_start;
+  int *const cursor = band->cursor;
+  memset(row_start, 0, (size_t)(dst_rows + 1) * sizeof(row_start[0]));
+  for (int i = 0; i < count; ++i) row_start[flat[i].dst_row + 1]++;
+  for (int r = 0; r < dst_rows; ++r) row_start[r + 1] += row_start[r];
+  memcpy(cursor, row_start, (size_t)dst_rows * sizeof(cursor[0]));
+  R5ProjectionCandidate *const bucket = band->bucket;
+  for (int i = 0; i < count; ++i) {
+    const int r = flat[i].dst_row;
+    bucket[cursor[r]++] = flat[i];
+  }
+  return 1;
+}
+
+static int r5_motion_field_projection_replay_band(void *data1, void *data2) {
+  R5ProjectionParallelCtx *const ctx = (R5ProjectionParallelCtx *)data1;
+  AV2_COMMON *const cm = ctx->cm;
+  const int worker_idx = (int)(intptr_t)data2;
+  if (worker_idx >= ctx->num_workers) return 1;
+  const int dst_rows = ctx->dst_rows;
+  const int row_begin = (dst_rows * worker_idx) / ctx->num_workers;
+  const int row_end = (dst_rows * (worker_idx + 1)) / ctx->num_workers;
+  const int target_frame = ctx->target_frame;
+  for (int r = row_begin; r < row_end; ++r) {
+    TPL_MV_REF *const dst_row = cm->tpl_mvs_rows[r];
+    for (int b = 0; b < ctx->num_bands; ++b) {
+      const R5ProjectionBand *const band = &ctx->bands[b];
+      const R5ProjectionCandidate *const bucket = band->bucket;
+      for (int i = band->row_start[r]; i < band->row_start[r + 1]; ++i) {
+        const R5ProjectionCandidate *const cand = &bucket[i];
+        TPL_MV_REF *const dst = &dst_row[cand->dst_col];
+        if (dst->mfmv0.as_int == INVALID_MV ||
+            (target_frame != -1 && (int)cand->end_frame == target_frame &&
+             dst->ref_frame_offset != cand->compare_offset)) {
+          dst->mfmv0.as_mv.row = cand->mv_row;
+          dst->mfmv0.as_mv.col = cand->mv_col;
+          dst->ref_frame_offset = cand->store_offset;
+        }
+      }
+    }
+  }
+  return 1;
+}
+
+static int r5_run_worker_tasks(AVxWorker *workers, int nthreads,
+                               AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) {
+    return hook(ctx, (void *)(intptr_t)0);
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < nthreads; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  int ok = hook(ctx, (void *)(intptr_t)0);
+  for (int i = 1; i < nthreads; ++i) {
+    if (!winterface->sync(&workers[i - 1])) ok = 0;
+  }
+  return ok;
+}
+
+static int motion_field_projection_side_scan_parallel(
+    AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
+    MV_REFERENCE_FRAME target_frame, int side_idx,
+    const PROJECTION_REF_PARAM *proj, MV_REF *mv_ref_base,
+    int start_mvs_rows, int start_mvs_cols, int dst_rows, int dst_cols,
+    int sample_stepl2, int proj_shift, AVxWorker *workers, int nthreads) {
+  const int sample_step = cm->tmvp_sample_step;
+  assert(sample_step > 0);
+  if (workers == NULL || nthreads <= 1 || start_mvs_rows <= 0 ||
+      start_mvs_cols <= 0) {
+    return 0;
+  }
+  const int sample_rows = (start_mvs_rows + sample_step - 1) / sample_step;
+  const int sample_cols = (start_mvs_cols + sample_step - 1) / sample_step;
+  if (sample_rows <= 0 || sample_cols <= 0) return 0;
+  const int64_t cells = (int64_t)sample_rows * sample_cols;
+  if (cells < 64) return 0;
+  if (dst_rows <= 0 || dst_cols <= 0 || dst_rows > 32767 ||
+      dst_cols > 32767) {
+    return 0;
+  }
+  int num_bands = nthreads;
+  if (num_bands > sample_rows) num_bands = sample_rows;
+  if (num_bands > MAX_NUM_THREADS) num_bands = MAX_NUM_THREADS;
+  if (num_bands <= 1) return 0;
+
+  R5ProjectionParallelCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.cm = cm;
+  ctx.start_frame = start_frame;
+  ctx.target_frame = target_frame;
+  ctx.side_idx = side_idx;
+  ctx.proj = proj;
+  ctx.mv_ref_base = mv_ref_base;
+  ctx.start_mvs_rows = start_mvs_rows;
+  ctx.start_mvs_cols = start_mvs_cols;
+  ctx.dst_rows = dst_rows;
+  ctx.dst_cols = dst_cols;
+  ctx.sample_stepl2 = sample_stepl2;
+  ctx.proj_shift = proj_shift;
+  ctx.sample_step = sample_step;
+  ctx.sample_rows = sample_rows;
+  ctx.sample_cols = sample_cols;
+  ctx.num_bands = num_bands;
+  ctx.num_workers = nthreads;
+  ctx.band_row_begin =
+      (int *)avm_malloc((size_t)num_bands * sizeof(ctx.band_row_begin[0]));
+  ctx.band_row_end =
+      (int *)avm_malloc((size_t)num_bands * sizeof(ctx.band_row_end[0]));
+  ctx.bands = (R5ProjectionBand *)avm_calloc((size_t)num_bands,
+                                            sizeof(ctx.bands[0]));
+  if (ctx.band_row_begin == NULL || ctx.band_row_end == NULL ||
+      ctx.bands == NULL) {
+    avm_free(ctx.band_row_begin);
+    avm_free(ctx.band_row_end);
+    avm_free(ctx.bands);
+    return 0;
+  }
+  int alloc_ok = 1;
+  for (int b = 0; b < num_bands; ++b) {
+    const int rb = (sample_rows * b) / num_bands;
+    const int re = (sample_rows * (b + 1)) / num_bands;
+    ctx.band_row_begin[b] = rb;
+    ctx.band_row_end[b] = re;
+    R5ProjectionBand *const band = &ctx.bands[b];
+    band->row_begin = rb;
+    band->row_end = re;
+    const size_t cap = (size_t)(re - rb) * (size_t)sample_cols;
+    band->flat = (R5ProjectionCandidate *)avm_malloc(
+        (cap ? cap : 1) * sizeof(R5ProjectionCandidate));
+    band->bucket = (R5ProjectionCandidate *)avm_malloc(
+        (cap ? cap : 1) * sizeof(R5ProjectionCandidate));
+    band->row_start =
+        (int *)avm_malloc((size_t)(dst_rows + 1) * sizeof(band->row_start[0]));
+    band->cursor =
+        (int *)avm_malloc((size_t)dst_rows * sizeof(band->cursor[0]));
+    if (band->flat == NULL || band->bucket == NULL ||
+        band->row_start == NULL || band->cursor == NULL) {
+      alloc_ok = 0;
+      break;
+    }
+  }
+  int ok = 0;
+  if (alloc_ok) {
+    ok = r5_run_worker_tasks(workers, num_bands,
+                             r5_motion_field_projection_scan_band, &ctx);
+    if (ok) {
+      ok = r5_run_worker_tasks(workers, num_bands,
+                               r5_motion_field_projection_replay_band, &ctx);
+    }
+  }
+  for (int b = 0; b < num_bands; ++b) {
+    avm_free(ctx.bands[b].flat);
+    avm_free(ctx.bands[b].bucket);
+    avm_free(ctx.bands[b].row_start);
+    avm_free(ctx.bands[b].cursor);
+  }
+  avm_free(ctx.bands);
+  avm_free(ctx.band_row_begin);
+  avm_free(ctx.band_row_end);
+  return ok;
+}
+
 static AVM_FORCE_INLINE void motion_field_projection_side_scan(
     AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
     MV_REFERENCE_FRAME target_frame, int side_idx,
@@ -3539,7 +3855,8 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
                              MV_REFERENCE_FRAME target_frame, int side_idx,
                              const int *active_hints,
                              const MV_REFERENCE_FRAME *active_frames,
-                             int active_count) {
+                             int active_count, AVxWorker *workers,
+                             int nthreads) {
   PROJECTION_REF_PARAM proj[INTER_REFS_PER_FRAME];
   for (int rf = 0; rf < INTER_REFS_PER_FRAME; ++rf) {
     proj[rf].offset = 0;
@@ -3616,7 +3933,10 @@ motion_field_projection_side(AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
         cm, start_frame, target_frame, side_idx, proj, mv_ref_base,
         start_mvs_rows, start_mvs_cols, mvs_cols, dst_rows, dst_cols,
         sample_stepl2, proj_shift, 1);
-  } else {
+  } else if (!motion_field_projection_side_scan_parallel(
+                 cm, start_frame, target_frame, side_idx, proj, mv_ref_base,
+                 start_mvs_rows, start_mvs_cols, dst_rows, dst_cols,
+                 sample_stepl2, proj_shift, workers, nthreads)) {
     motion_field_projection_side_scan(
         cm, start_frame, target_frame, side_idx, proj, mv_ref_base,
         start_mvs_rows, start_mvs_cols, mvs_cols, dst_rows, dst_cols,
@@ -4201,7 +4521,8 @@ static int sort_and_update_ref_idx(
   return 1;
 }
 
-void av2_setup_motion_field(AV2_COMMON *cm) {
+static void setup_motion_field_impl(AV2_COMMON *cm, AVxWorker *workers,
+                                    int nthreads) {
   const OrderHintInfo *const order_hint_info = &cm->seq_params.order_hint_info;
   const int8_t *const ref_frame_side = cm->ref_frame_side;
 
@@ -4334,13 +4655,23 @@ void av2_setup_motion_field(AV2_COMMON *cm) {
       motion_field_projection_side(cm, process_ref[pi].start_frame,
                                    process_ref[pi].target_frame,
                                    process_ref[pi].side, active_hints,
-                                   active_frames, active_count);
+                                   active_frames, active_count, workers,
+                                   nthreads);
     }
   }
 
   if (cm->seq_params.enable_mv_traj) {
     fill_id_offset_sample_gap(cm);
   }
+}
+
+void av2_setup_motion_field(AV2_COMMON *cm) {
+  setup_motion_field_impl(cm, NULL, 0);
+}
+
+void av2_setup_motion_field_with_workers(AV2_COMMON *cm, AVxWorker *workers,
+                                         int nthreads) {
+  setup_motion_field_impl(cm, workers, nthreads);
 }
 
 void av2_setup_ref_frame_sides(AV2_COMMON *cm) {

@@ -3476,6 +3476,95 @@ static void finalize_ccso_plane(AV2_COMMON *cm, CcsoCtx *ctx, ThreadData *td,
   }
 }
 
+typedef struct {
+  CcsoCtx *ctx;
+  const uint16_t *rec_uv;
+  int ccso_stride;
+  int ccso_nhfb;
+  int blk_log2_x;
+  int blk_log2_y;
+  int blk_size_x;
+  int blk_size_y;
+  int h;
+  int w;
+  int num_rows;
+  int num_cols;
+  int max_val;
+} CcsoRecExtremaArg;
+
+static void ccso_rec_extrema_rows(void *argp, int worker, int nthreads) {
+  const CcsoRecExtremaArg *arg = (const CcsoRecExtremaArg *)argp;
+  CcsoCtx *ctx = arg->ctx;
+  const int r0 = (int)(((int64_t)arg->num_rows * worker) / nthreads);
+  const int r1 = (int)(((int64_t)arg->num_rows * (worker + 1)) / nthreads);
+  for (int r = r0; r < r1; ++r) {
+    const int y0 = r * arg->blk_size_y;
+    const int y1 = AVMMIN(arg->h, y0 + arg->blk_size_y);
+    for (int c = 0; c < arg->num_cols; ++c) {
+      const int x0 = c * arg->blk_size_x;
+      const int x1 = AVMMIN(arg->w, x0 + arg->blk_size_x);
+      uint16_t mn = (uint16_t)arg->max_val;
+      uint16_t mx = 0;
+      for (int yy = y0; yy < y1; ++yy) {
+        const uint16_t *row =
+            arg->rec_uv + (int64_t)yy * arg->ccso_stride;
+        for (int xx = x0; xx < x1; ++xx) {
+          const uint16_t v = row[xx];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+      }
+      const int fb = r * arg->ccso_nhfb + c;
+      ctx->rec_fu_min[fb] = mn;
+      ctx->rec_fu_max[fb] = mx;
+    }
+  }
+}
+
+static void ccso_compute_rec_extrema_lfmt(
+    AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd, const uint16_t *rec_uv,
+    int ccso_stride, int ccso_nhfb, int blk_log2_x, int blk_log2_y,
+    int stats_stride, int sb_count, int plane) {
+  const int h = xd->plane[plane].dst.height;
+  const int w = xd->plane[plane].dst.width;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int blk_size_y = 1 << blk_log2_y;
+  const int max_val = (1 << cm->seq_params.bit_depth) - 1;
+  for (int fb = 0; fb < stats_stride; ++fb) {
+    ctx->rec_fu_min[fb] = (uint16_t)max_val;
+    ctx->rec_fu_max[fb] = 0;
+  }
+  int lo = 0;
+  int hi = 0;
+  if (h > 0 && w > 0) {
+    CcsoRecExtremaArg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.ctx = ctx;
+    arg.rec_uv = rec_uv;
+    arg.ccso_stride = ccso_stride;
+    arg.ccso_nhfb = ccso_nhfb;
+    arg.blk_log2_x = blk_log2_x;
+    arg.blk_log2_y = blk_log2_y;
+    arg.blk_size_x = blk_size_x;
+    arg.blk_size_y = blk_size_y;
+    arg.h = h;
+    arg.w = w;
+    arg.num_rows = (h + blk_size_y - 1) >> blk_log2_y;
+    arg.num_cols = (w + blk_size_x - 1) >> blk_log2_x;
+    arg.max_val = max_val;
+    ccso_lfmt_init(ctx);
+    ccso_lfmt_run(ctx, ccso_rec_extrema_rows, &arg);
+    lo = max_val;
+    hi = 0;
+    for (int fb = 0; fb < sb_count; ++fb) {
+      if (ctx->rec_fu_min[fb] < lo) lo = ctx->rec_fu_min[fb];
+      if (ctx->rec_fu_max[fb] > hi) hi = ctx->rec_fu_max[fb];
+    }
+  }
+  ctx->rec_min = lo;
+  ctx->rec_max = hi;
+}
+
 /* Derive the look-up table for a color component */
 static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
                                const uint16_t *org_uv,
@@ -3583,48 +3672,10 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
   // Range of the reconstructed plane and per-filter-unit extrema. If an FU
   // cannot reach the interval where any effective CCSO offset can clamp, its
   // statistics distortion is exact and can replace the pixel filter.
-  {
-    const int h = xd->plane[plane].dst.height;
-    const int w = xd->plane[plane].dst.width;
-    const int blk_log2_x = log2_filter_unit_size_x;
-    const int blk_log2_y = log2_filter_unit_size_y;
-    const int blk_size_x = 1 << blk_log2_x;
-    const int blk_size_y = 1 << blk_log2_y;
-    const int max_val = (1 << cm->seq_params.bit_depth) - 1;
-    for (int fb = 0; fb < stats_stride; ++fb) {
-      ctx->rec_fu_min[fb] = (uint16_t)max_val;
-      ctx->rec_fu_max[fb] = 0;
-    }
-    int lo = 0;
-    int hi = 0;
-    if (h > 0 && w > 0) {
-      lo = max_val;
-      for (int y = 0; y < h; ++y) {
-        const uint16_t *row = rec_uv + (size_t)y * ccso_stride;
-        const int fb_row = (y >> blk_log2_y) * ccso_nhfb;
-        int bi = 0;
-        for (int x = 0; x < w; x += blk_size_x, ++bi) {
-          const int x_end = AVMMIN(w, x + blk_size_x);
-          const int fb = fb_row + bi;
-          uint16_t mn = ctx->rec_fu_min[fb];
-          uint16_t mx = ctx->rec_fu_max[fb];
-          for (int xx = x; xx < x_end; ++xx) {
-            const uint16_t v = row[xx];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-          }
-          ctx->rec_fu_min[fb] = mn;
-          ctx->rec_fu_max[fb] = mx;
-        }
-      }
-      for (int fb = 0; fb < sb_count; ++fb) {
-        if (ctx->rec_fu_min[fb] < lo) lo = ctx->rec_fu_min[fb];
-        if (ctx->rec_fu_max[fb] > hi) hi = ctx->rec_fu_max[fb];
-      }
-    }
-    ctx->rec_min = lo;
-    ctx->rec_max = hi;
-  }
+  ccso_compute_rec_extrema_lfmt(cm, ctx, xd, rec_uv, ccso_stride, ccso_nhfb,
+                                log2_filter_unit_size_x,
+                                log2_filter_unit_size_y, stats_stride,
+                                sb_count, plane);
   g_ccso_prof.plane_frames++;
 
   uint64_t unfiltered_dist_frame;

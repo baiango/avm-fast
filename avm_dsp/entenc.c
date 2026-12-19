@@ -433,12 +433,19 @@ static unsigned char *od_ec_enc_done_impl(od_ec_enc *enc, unsigned char *dst,
   c = 0;
   while (offs > 0) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    if (c == 0 && offs >= 8) {
+    if (offs >= 8) {
       const uint16x8_t v = vld1q_u16(buf + offs - 8);
-      if (vmaxvq_u16(v) <= 255) {
-        vst1_u8(out + offs - 8, vmovn_u16(v));
-        offs -= 8;
-        continue;
+      if (vmaxvq_u16(v) <= 511) {
+        const uint16x8_t ov = vshrq_n_u16(v, 8);
+        const uint16x8_t carry = vextq_u16(ov, vdupq_n_u16((uint16_t)c), 1);
+        const uint16x8_t sum =
+            vaddq_u16(vandq_u16(v, vdupq_n_u16(0xff)), carry);
+        if (vmaxvq_u16(sum) <= 255) {
+          vst1_u8(out + offs - 8, vmovn_u16(sum));
+          c = (int)vgetq_lane_u16(ov, 0);
+          offs -= 8;
+          continue;
+        }
       }
     }
 #endif

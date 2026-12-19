@@ -29,6 +29,8 @@
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/temporal_filter.h"
+#include "av2/encoder/lfmt.h"
+#include "avm_util/avm_thread.h"
 #include "av2/encoder/temporal_filter_kernels.h"
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"
@@ -418,7 +420,7 @@ static void tf_init_child_ms_params(
  * Nothing returned. Results are saved in subblock_mvs and subblock_mses.
  */
 static void subblock_motion_search(
-    AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame_to_filter,
+    AV2_COMP *cpi, MACROBLOCK *mb, const YV12_BUFFER_CONFIG *frame_to_filter,
     const YV12_BUFFER_CONFIG *ref_frame, BLOCK_SIZE tf_block_size, int mb_row,
     int mb_col, BLOCK_SIZE subblock_size, int idx, int subblock_ofst_i,
     int subblock_ofst_j, FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
@@ -426,7 +428,6 @@ static void subblock_motion_search(
     FULLPEL_MV start_mv, int step_param, int normal_step_param,
     SUBPEL_FORCE_STOP forced_stop, int high_noise_source, MV *subblock_mvs,
     int *subblock_mses) {
-  MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
 
   const int mb_height = block_size_high[tf_block_size];
@@ -532,7 +533,7 @@ static void subblock_motion_search(
  *
  * Nothing returned. Results are saved in subblock_mvs and subblock_mses.
  */
-static void tf_motion_search(AV2_COMP *cpi,
+static void tf_motion_search(AV2_COMP *cpi, MACROBLOCK *mb,
                              const YV12_BUFFER_CONFIG *frame_to_filter,
                              const YV12_BUFFER_CONFIG *ref_frame,
                              const BLOCK_SIZE block_size, const int mb_row,
@@ -555,7 +556,6 @@ static void tf_motion_search(AV2_COMP *cpi,
   const AV2_COMMON *cm = &cpi->common;
   const int is_ibc_cost = 0;
 
-  MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
   const struct buf_2d ori_src_buf = mb->plane[0].src;
   const struct buf_2d ori_pre_buf = mbd->plane[0].pre[0];
@@ -683,12 +683,12 @@ static void tf_motion_search(AV2_COMP *cpi,
           start_mv = get_fullmv_from_mv(ref_mv);
           full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
 
-          subblock_motion_search(cpi, frame_to_filter, ref_frame, block_size,
-                                 mb_row, mb_col, midblock_size, midblock_idx, i,
-                                 j, &full_ms_mid, &ms_mid, &baseline_mv,
-                                 start_mv, search_step_param, step_param,
-                                 child_forced_stop, high_noise_source,
-                                 midblock_mvs, midblock_mses);
+          subblock_motion_search(cpi, mb, frame_to_filter, ref_frame,
+                                 block_size, mb_row, mb_col, midblock_size,
+                                 midblock_idx, i, j, &full_ms_mid, &ms_mid,
+                                 &baseline_mv, start_mv, search_step_param,
+                                 step_param, child_forced_stop,
+                                 high_noise_source, midblock_mvs, midblock_mses);
 
           // On 4 sub-blocks in 1 mid-block.
           {
@@ -702,11 +702,11 @@ static void tf_motion_search(AV2_COMP *cpi,
             for (int bi = 0; bi < midblock_height; bi += subblock_height) {
               for (int bj = 0; bj < midblock_width; bj += subblock_width) {
                 subblock_motion_search(
-                    cpi, frame_to_filter, ref_frame, block_size, mb_row, mb_col,
-                    subblock_size, bidx, (i + bi), (j + bj), &full_ms_sub,
-                    &ms_sub, &baseline_mv, start_mv, search_step_param,
-                    step_param, child_forced_stop, high_noise_source,
-                    subblock_mvs, subblock_mses);
+                    cpi, mb, frame_to_filter, ref_frame, block_size, mb_row,
+                    mb_col, subblock_size, bidx, (i + bi), (j + bj),
+                    &full_ms_sub, &ms_sub, &baseline_mv, start_mv,
+                    search_step_param, step_param, child_forced_stop,
+                    high_noise_source, subblock_mvs, subblock_mses);
                 ++bidx;
               }
             }
@@ -1555,6 +1555,306 @@ typedef struct {
  * \return Difference between filtered frame and the original frame
  *         (sum and sse)
  */
+typedef struct {
+  AV2_COMP *cpi;
+  YV12_BUFFER_CONFIG **frames;
+  const YV12_BUFFER_CONFIG *frame_to_filter;
+  const struct scale_factors *scale;
+  const double *noise_levels;
+  FRAME_DIFF *row_diff;
+  int num_frames;
+  int filter_frame_idx;
+  int is_key_frame;
+  int unscaled;
+  int mb_height;
+  int mb_width;
+  int mb_pels;
+  int mb_rows;
+  int mb_cols;
+  int num_planes;
+  int mi_h;
+  int mi_w;
+  int q_factor;
+  int filter_strength;
+  int high_noise_source;
+#if !defined(__ARM_NEON)
+  int is_yuv422_format;
+#endif
+#if defined(__ARM_NEON)
+  double decay_factor[MAX_MB_PLANE];
+#endif
+} TfFilterCtx;
+
+typedef struct {
+  TfFilterCtx *ctx;
+  MACROBLOCK *mb;
+  MB_MODE_INFO *tmp_mb_mode_info;
+  uint16_t *pred;
+  uint32_t *accum;
+  uint16_t *count;
+#if defined(__ARM_NEON)
+  uint32_t *square_diff;
+#endif
+  int row_begin;
+  int row_end;
+  int owns_mb;
+} TfLane;
+
+static int tf_lane_alloc_scratch(TfLane *lane, const int num_planes,
+                                 const int mb_pels) {
+  const size_t total_pels = (size_t)num_planes * (size_t)mb_pels;
+  lane->pred =
+      (uint16_t *)avm_memalign(32, total_pels * sizeof(*lane->pred));
+  lane->accum =
+      (uint32_t *)avm_memalign(16, total_pels * sizeof(*lane->accum));
+  lane->count =
+      (uint16_t *)avm_memalign(16, total_pels * sizeof(*lane->count));
+#if defined(__ARM_NEON)
+  lane->square_diff =
+      (uint32_t *)avm_memalign(16, total_pels * sizeof(*lane->square_diff));
+#endif
+  if (lane->pred == NULL || lane->accum == NULL || lane->count == NULL
+#if defined(__ARM_NEON)
+      || lane->square_diff == NULL
+#endif
+  ) {
+    return 0;
+  }
+  return 1;
+}
+
+static void tf_lane_free(TfLane *lane) {
+  avm_free(lane->pred);
+  avm_free(lane->accum);
+  avm_free(lane->count);
+#if defined(__ARM_NEON)
+  avm_free(lane->square_diff);
+#endif
+  if (lane->tmp_mb_mode_info != NULL) {
+    avm_free(lane->tmp_mb_mode_info);
+    lane->tmp_mb_mode_info = NULL;
+  }
+  if (lane->owns_mb && lane->mb != NULL) {
+    avm_free(lane->mb);
+    lane->mb = NULL;
+  }
+  lane->pred = NULL;
+  lane->accum = NULL;
+  lane->count = NULL;
+#if defined(__ARM_NEON)
+  lane->square_diff = NULL;
+#endif
+}
+
+static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx) {
+  memset(lane, 0, sizeof(*lane));
+  lane->ctx = ctx;
+  lane->mb = (MACROBLOCK *)avm_malloc(sizeof(*lane->mb));
+  if (lane->mb == NULL) return 0;
+  *lane->mb = cpi->td.mb;
+  lane->owns_mb = 1;
+  lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
+  if (lane->tmp_mb_mode_info == NULL) {
+    tf_lane_free(lane);
+    return 0;
+  }
+  memset(lane->tmp_mb_mode_info, 0, sizeof(MB_MODE_INFO));
+  lane->tmp_mb_mode_info->motion_mode = SIMPLE_TRANSLATION;
+  lane->mb->e_mbd.mi = &lane->tmp_mb_mode_info;
+  if (!tf_lane_alloc_scratch(lane, ctx->num_planes, ctx->mb_pels)) {
+    tf_lane_free(lane);
+    return 0;
+  }
+  return 1;
+}
+
+static FRAME_DIFF tf_process_row(TfLane *lane, const int mb_row) {
+  TfFilterCtx *const ctx = lane->ctx;
+  AV2_COMP *const cpi = ctx->cpi;
+  MACROBLOCK *const mb = lane->mb;
+  MACROBLOCKD *const mbd = &mb->e_mbd;
+  const YV12_BUFFER_CONFIG *const frame_to_filter = ctx->frame_to_filter;
+  YV12_BUFFER_CONFIG **const frames = ctx->frames;
+  const BLOCK_SIZE block_size = TF_BLOCK_SIZE;
+  const int num_frames = ctx->num_frames;
+  const int filter_frame_idx = ctx->filter_frame_idx;
+  const int is_key_frame = ctx->is_key_frame;
+  const int unscaled = ctx->unscaled;
+  const int mb_height = ctx->mb_height;
+  const int mb_width = ctx->mb_width;
+  const int mb_cols = ctx->mb_cols;
+  const int num_planes = ctx->num_planes;
+  const int mi_h = ctx->mi_h;
+  const int mi_w = ctx->mi_w;
+  const int high_noise_source = ctx->high_noise_source;
+#if defined(__ARM_NEON)
+  uint32_t *const square_diff = lane->square_diff;
+  const double *const decay_factor = ctx->decay_factor;
+#endif
+  FRAME_DIFF diff = { 0, 0 };
+
+  av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
+                        (mb_row << mi_h), (mb_height >> MI_SIZE_LOG2),
+                        cpi->oxcf.border_in_pixels);
+  // Motion of the preceding block in raster order, per reference frame.
+  MV prev_frame_block_mv[MAX_LAG_BUFFERS];
+  int prev_frame_block_mv_valid[MAX_LAG_BUFFERS] = { 0 };
+  for (int i = 0; i < num_frames; ++i) prev_frame_block_mv_valid[i] = 0;
+  for (int mb_col = 0; mb_col < mb_cols; mb_col++) {
+    av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
+                          (mb_col << mi_w), (mb_width >> MI_SIZE_LOG2),
+                          cpi->oxcf.border_in_pixels);
+    if (unscaled) {
+      tf_init_temporal_filter_self_direct(frame_to_filter, mbd, block_size,
+                                          mb_row, mb_col, num_planes,
+                                          lane->accum, lane->count);
+    } else {
+      int plane_offset = 0;
+      for (int plane = 0; plane < num_planes; ++plane) {
+        const int plane_h = mb_height >> mbd->plane[plane].subsampling_y;
+        const int plane_w = mb_width >> mbd->plane[plane].subsampling_x;
+        memset(lane->accum + plane_offset, 0,
+               plane_h * plane_w * sizeof(lane->accum[0]));
+        memset(lane->count + plane_offset, 0,
+               plane_h * plane_w * sizeof(lane->count[0]));
+        plane_offset += ctx->mb_pels;
+      }
+    }
+    MV ref_mv = kZeroMv;  // Reference motion vector passed down along frames.
+    // Perform temporal filtering frame by frame.
+    for (int frame = 0; frame < num_frames; frame++) {
+      if (frames[frame] == NULL) continue;
+      // Motion search.
+      // block size is 64x64. 16 16x16 in 1 64x64.
+      // Store motion search results in 16x16 units.
+      MV subblock_mvs[16] = { kZeroMv, kZeroMv, kZeroMv, kZeroMv,
+                              kZeroMv, kZeroMv, kZeroMv, kZeroMv,
+                              kZeroMv, kZeroMv, kZeroMv, kZeroMv,
+                              kZeroMv, kZeroMv, kZeroMv, kZeroMv };
+      int subblock_mses[16] = { INT_MAX, INT_MAX, INT_MAX, INT_MAX,
+                                INT_MAX, INT_MAX, INT_MAX, INT_MAX,
+                                INT_MAX, INT_MAX, INT_MAX, INT_MAX,
+                                INT_MAX, INT_MAX, INT_MAX, INT_MAX };
+      if (frame == filter_frame_idx) {  // Frame to be filtered.
+        // Change ref_mv sign for following frames.
+        ref_mv.row *= -1;
+        ref_mv.col *= -1;
+      } else {  // Other reference frames.
+        const int temporal_distance = abs(frame - filter_frame_idx);
+        const SUBPEL_FORCE_STOP child_forced_stop =
+            (high_noise_source && temporal_distance > 2) ? QUARTER_PEL
+                                                         : EIGHTH_PEL;
+        const MV seed_mv = ref_mv;
+        const int reduce_radius =
+            temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
+            tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
+        tf_motion_search(cpi, mb, frame_to_filter, frames[frame], block_size,
+                         mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
+                         child_forced_stop, reduce_radius, high_noise_source);
+        prev_frame_block_mv[frame] = ref_mv;
+        prev_frame_block_mv_valid[frame] = 1;
+      }
+      // For an unscaled center frame the accumulators were initialized
+      // directly from the source above; only the sign flip is still needed.
+      if (frame == filter_frame_idx && unscaled) continue;
+      // With an unscaled frame and zero motion (the self contribution), the
+      // source samples can be accumulated directly without building a
+      // predictor copy.
+      tf_build_predictor(frames[frame], mbd, block_size, mb_row, mb_col,
+                         num_planes, ctx->scale, subblock_mvs, lane->pred);
+
+      // Perform weighted averaging.
+      if (frame == filter_frame_idx) {  // Frame to be filtered.
+        tf_apply_temporal_filter_self(mbd, block_size, num_planes, lane->pred,
+                                      lane->accum, lane->count);
+      } else {  // Other reference frames.
+#if defined(__ARM_NEON)
+        tf_apply_temporal_filter_c_impl(
+            frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+            decay_factor, subblock_mvs, subblock_mses, square_diff,
+            lane->pred, lane->accum, lane->count);
+#else
+        if (!ctx->is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
+            TF_WINDOW_LENGTH == 5) {
+          av2_highbd_apply_temporal_filter(
+              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+              ctx->noise_levels, subblock_mvs, subblock_mses, ctx->q_factor,
+              ctx->filter_strength, lane->pred, lane->accum, lane->count);
+        } else {
+          av2_highbd_apply_temporal_filter_c(
+              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+              ctx->noise_levels, subblock_mvs, subblock_mses, ctx->q_factor,
+              ctx->filter_strength, lane->pred, lane->accum, lane->count);
+        }
+#endif
+      }
+    }
+    tf_normalize_filtered_frame(mbd, block_size, mb_row, mb_col, num_planes,
+                                lane->accum, lane->count,
+                                &cpi->alt_ref_buffer);
+
+    if (!is_key_frame) {
+      const int y_height = mb_height >> mbd->plane[0].subsampling_y;
+      const int y_width = mb_width >> mbd->plane[0].subsampling_x;
+      const int source_y_stride = frame_to_filter->y_stride;
+      const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
+      const int source_offset =
+          mb_row * y_height * source_y_stride + mb_col * y_width;
+      const int filter_offset =
+          mb_row * y_height * filter_y_stride + mb_col * y_width;
+      unsigned int sse = 0;
+      cpi->fn_ptr[block_size].vf(frame_to_filter->y_buffer + source_offset,
+                                 source_y_stride,
+                                 cpi->alt_ref_buffer.y_buffer + filter_offset,
+                                 filter_y_stride, &sse);
+      diff.sum += sse;
+      diff.sse += (int64_t)sse * sse;
+    }
+  }
+  return diff;
+}
+
+static int tf_row_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  TfLane *const lane = (TfLane *)data1;
+  TfFilterCtx *const ctx = lane->ctx;
+  for (int mb_row = lane->row_begin; mb_row < lane->row_end; ++mb_row) {
+    ctx->row_diff[mb_row] = tf_process_row(lane, mb_row);
+  }
+  return 1;
+}
+
+static int tf_num_workers(const AV2_COMP *cpi, const int mb_rows) {
+#if CONFIG_MULTITHREAD
+  int n = cpi->oxcf.max_threads;
+  if (n < 1) n = 1;
+  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
+  if (n > mb_rows) n = mb_rows;
+  return n < 1 ? 1 : n;
+#else
+  (void)cpi;
+  (void)mb_rows;
+  return 1;
+#endif
+}
+
+/*!\brief Does temporal filter for a given frame.
+ *
+ * \ingroup src_frame_proc
+ *
+ * \param[in]   cpi              Top level encoder instance structure
+ * \param[in]   frames           Frame buffers used for temporal filtering
+ * \param[in]   num_frames       Number of frames in the frame buffer
+ * \param[in]   filter_frame_idx Index of the frame to be filtered
+ * \param[in]   is_key_frame     Is the to-filter is a key frame
+ * \param[in]   block_size       Block size used for temporal filtering
+ * \param[in]   scale            Frame scaling factor
+ * \param[in]   noise_levels     Estimated noise levels for each plane
+ *                               in the frame (Y,U,V)
+ *
+ * \return Difference between filtered frame and the original frame
+ *         (sum and sse)
+ */
 static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
                                   const int num_frames,
                                   const int filter_frame_idx,
@@ -1594,14 +1894,36 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   }
   MB_MODE_INFO **input_mb_mode_info = mbd->mi;
 
-  // Determine whether the video is with `YUV 4:2:2` format, since the avx2/sse2
-  // function only supports square block size. We will use C function instead
-  // for videos with `YUV 4:2:2` format.
-#if !defined(__ARM_NEON)
-  int is_yuv422_format = 0;
+  TfFilterCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.cpi = cpi;
+  ctx.frames = frames;
+  ctx.frame_to_filter = frame_to_filter;
+  ctx.scale = scale;
+  ctx.noise_levels = noise_levels;
+  ctx.num_frames = num_frames;
+  ctx.filter_frame_idx = filter_frame_idx;
+  ctx.is_key_frame = is_key_frame;
+  ctx.unscaled = unscaled;
+  ctx.mb_height = mb_height;
+  ctx.mb_width = mb_width;
+  ctx.mb_pels = mb_pels;
+  ctx.mb_rows = mb_rows;
+  ctx.mb_cols = mb_cols;
+  ctx.num_planes = num_planes;
+  ctx.mi_h = mi_h;
+  ctx.mi_w = mi_w;
+  ctx.q_factor = q_factor;
+  ctx.filter_strength = filter_strength;
+  ctx.high_noise_source = high_noise_source;
+#if defined(__ARM_NEON)
+  memset(ctx.decay_factor, 0, sizeof(ctx.decay_factor));
+  tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
+                           ctx.decay_factor);
+#else
   for (int plane = 1; plane < num_planes; ++plane) {
     if (mbd->plane[plane].subsampling_x != mbd->plane[plane].subsampling_y) {
-      is_yuv422_format = 1;
+      ctx.is_yuv422_format = 1;
       break;
     }
   }
@@ -1615,146 +1937,84 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   memset(tmp_mb_mode_info, 0, sizeof(MB_MODE_INFO));
   mbd->mi = &tmp_mb_mode_info;
   mbd->mi[0]->motion_mode = SIMPLE_TRANSLATION;
-  // Allocate memory for predictor, accumulator and count.
-  uint16_t *pred = avm_memalign(32, num_planes * mb_pels * sizeof(uint16_t));
-  uint32_t *accum = avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
-  uint16_t *count = avm_memalign(16, num_planes * mb_pels * sizeof(uint16_t));
-  // pred is fully written for each active plane rectangle before it is read;
-  // the unused chroma gaps between plane strides are never accessed.
-#if defined(__ARM_NEON)
-  uint32_t *square_diff =
-      avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
-  double decay_factor[MAX_MB_PLANE] = { 0 };
-  tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
-                           decay_factor);
-#endif
 
-  // Do filtering.
   FRAME_DIFF diff = { 0, 0 };
-  // Motion of the preceding block in raster order, per reference frame.
-  MV prev_frame_block_mv[MAX_LAG_BUFFERS];
-  int prev_frame_block_mv_valid[MAX_LAG_BUFFERS] = { 0 };
-  // Perform temporal filtering block by block.
-  for (int mb_row = 0; mb_row < mb_rows; mb_row++) {
-    av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
-                          (mb_row << mi_h), (mb_height >> MI_SIZE_LOG2),
-                          cpi->oxcf.border_in_pixels);
-    for (int i = 0; i < num_frames; ++i) prev_frame_block_mv_valid[i] = 0;
-    for (int mb_col = 0; mb_col < mb_cols; mb_col++) {
-      av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
-                            (mb_col << mi_w), (mb_width >> MI_SIZE_LOG2),
-                            cpi->oxcf.border_in_pixels);
-      if (unscaled) {
-        tf_init_temporal_filter_self_direct(
-            frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-            accum, count);
-      } else {
-        int plane_offset = 0;
-        for (int plane = 0; plane < num_planes; ++plane) {
-          const int plane_h = mb_height >> mbd->plane[plane].subsampling_y;
-          const int plane_w = mb_width >> mbd->plane[plane].subsampling_x;
-          memset(accum + plane_offset, 0,
-                 plane_h * plane_w * sizeof(accum[0]));
-          memset(count + plane_offset, 0,
-                 plane_h * plane_w * sizeof(count[0]));
-          plane_offset += mb_pels;
-        }
-      }
-      MV ref_mv = kZeroMv;  // Reference motion vector passed down along frames.
-      // Perform temporal filtering frame by frame.
-      for (int frame = 0; frame < num_frames; frame++) {
-        if (frames[frame] == NULL) continue;
-        // Motion search.
-        // block size is 64x64. 16 16x16 in 1 64x64.
-        // Store motion search results in 16x16 units.
-        MV subblock_mvs[16] = { kZeroMv, kZeroMv, kZeroMv, kZeroMv,
-                                kZeroMv, kZeroMv, kZeroMv, kZeroMv,
-                                kZeroMv, kZeroMv, kZeroMv, kZeroMv,
-                                kZeroMv, kZeroMv, kZeroMv, kZeroMv };
-        int subblock_mses[16] = { INT_MAX, INT_MAX, INT_MAX, INT_MAX,
-                                  INT_MAX, INT_MAX, INT_MAX, INT_MAX,
-                                  INT_MAX, INT_MAX, INT_MAX, INT_MAX,
-                                  INT_MAX, INT_MAX, INT_MAX, INT_MAX };
-        if (frame == filter_frame_idx) {  // Frame to be filtered.
-          // Change ref_mv sign for following frames.
-          ref_mv.row *= -1;
-          ref_mv.col *= -1;
-        } else {  // Other reference frames.
-          const int temporal_distance = abs(frame - filter_frame_idx);
-          const SUBPEL_FORCE_STOP child_forced_stop =
-              (high_noise_source && temporal_distance > 2)
-                  ? QUARTER_PEL
-                  : EIGHTH_PEL;
-          const MV seed_mv = ref_mv;
-          const int reduce_radius =
-              temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
-              tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
-          tf_motion_search(cpi, frame_to_filter, frames[frame], block_size,
-                           mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
-                           child_forced_stop, reduce_radius, high_noise_source);
-          prev_frame_block_mv[frame] = ref_mv;
-          prev_frame_block_mv_valid[frame] = 1;
-        }
-        // For an unscaled center frame the accumulators were initialized
-        // directly from the source above; only the sign flip is still needed.
-        if (frame == filter_frame_idx && unscaled) continue;
-        // With an unscaled frame and zero motion (the self contribution), the
-        // source samples can be accumulated directly without building a
-        // predictor copy.
-        tf_build_predictor(frames[frame], mbd, block_size, mb_row, mb_col,
-                           num_planes, scale, subblock_mvs, pred);
-
-        // Perform weighted averaging.
-        if (frame == filter_frame_idx) {  // Frame to be filtered.
-          tf_apply_temporal_filter_self(mbd, block_size, num_planes, pred,
-                                        accum, count);
-        } else {  // Other reference frames.
-          // TODO(any): avx2/sse2 version should be changed to align with C
-          // function before using. In particular, current avx2/sse2 function
-          // only supports 32x32 block size, 5x5 filtering window, 8-bit
-          // encoding, and the case when the video is not with `YUV 4:2:2`
-          // format.
-#if defined(__ARM_NEON)
-          tf_apply_temporal_filter_c_impl(
-              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-              decay_factor, subblock_mvs, subblock_mses, square_diff, pred,
-              accum, count);
-#else
-          if (!is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
-              TF_WINDOW_LENGTH == 5) {
-            av2_highbd_apply_temporal_filter(
-                frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-                noise_levels, subblock_mvs, subblock_mses, q_factor,
-                filter_strength, pred, accum, count);
-          } else {
-            av2_highbd_apply_temporal_filter_c(
-                frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-                noise_levels, subblock_mvs, subblock_mses, q_factor,
-                filter_strength, pred, accum, count);
+  int nthreads = tf_num_workers(cpi, mb_rows);
+  TfLane *lanes = NULL;
+  FRAME_DIFF *row_diff = NULL;
+  AVxWorker *workers = NULL;
+  int use_parallel = 0;
+  if (nthreads > 1) {
+    lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
+    row_diff = (FRAME_DIFF *)avm_calloc((size_t)mb_rows, sizeof(*row_diff));
+    if (lanes != NULL && row_diff != NULL) {
+      workers = av2_lfmt_pool_get(cpi, nthreads);
+      if (workers != NULL) {
+        int inited = 0;
+        int ok = 1;
+        for (int i = 0; i < nthreads; ++i) {
+          if (!tf_lane_init_owned(&lanes[i], cpi, &ctx)) {
+            ok = 0;
+            break;
           }
-#endif
+          ++inited;
+        }
+        if (ok) {
+          for (int i = 0; i < nthreads; ++i) {
+            lanes[i].row_begin = (mb_rows * i) / nthreads;
+            lanes[i].row_end = (mb_rows * (i + 1)) / nthreads;
+          }
+          ctx.row_diff = row_diff;
+          use_parallel = 1;
+        } else {
+          for (int i = 0; i < inited; ++i) tf_lane_free(&lanes[i]);
         }
       }
-      tf_normalize_filtered_frame(mbd, block_size, mb_row, mb_col, num_planes,
-                                  accum, count, &cpi->alt_ref_buffer);
+    }
+    if (!use_parallel) {
+      avm_free(lanes);
+      avm_free(row_diff);
+      lanes = NULL;
+      row_diff = NULL;
+      workers = NULL;
+      nthreads = 1;
+    }
+  }
 
-      if (!is_key_frame) {
-        const int y_height = mb_height >> mbd->plane[0].subsampling_y;
-        const int y_width = mb_width >> mbd->plane[0].subsampling_x;
-        const int source_y_stride = frame_to_filter->y_stride;
-        const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
-        const int source_offset =
-            mb_row * y_height * source_y_stride + mb_col * y_width;
-        const int filter_offset =
-            mb_row * y_height * filter_y_stride + mb_col * y_width;
-        unsigned int sse = 0;
-        cpi->fn_ptr[block_size].vf(frame_to_filter->y_buffer + source_offset,
-                                   source_y_stride,
-                                   cpi->alt_ref_buffer.y_buffer + filter_offset,
-                                   filter_y_stride, &sse);
-        diff.sum += sse;
-        diff.sse += (int64_t)sse * sse;
+  if (use_parallel) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < nthreads; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = tf_row_worker_hook;
+      worker->data1 = &lanes[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    tf_row_worker_hook(&lanes[0], NULL);
+    for (int i = 1; i < nthreads; ++i) {
+      if (!winterface->sync(&workers[i - 1])) {
+        assert(0 && "TF row worker failed");
       }
+    }
+    for (int row = 0; row < mb_rows; ++row) {
+      diff.sum += row_diff[row].sum;
+      diff.sse += row_diff[row].sse;
+    }
+    for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
+    avm_free(lanes);
+    avm_free(row_diff);
+  } else {
+    TfLane serial_lane;
+    memset(&serial_lane, 0, sizeof(serial_lane));
+    serial_lane.ctx = &ctx;
+    serial_lane.mb = mb;
+    if (tf_lane_alloc_scratch(&serial_lane, num_planes, mb_pels)) {
+      for (int mb_row = 0; mb_row < mb_rows; mb_row++) {
+        const FRAME_DIFF row_d = tf_process_row(&serial_lane, mb_row);
+        diff.sum += row_d.sum;
+        diff.sse += row_d.sse;
+      }
+      tf_lane_free(&serial_lane);
     }
   }
 
@@ -1765,12 +2025,6 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   mbd->mi = input_mb_mode_info;
 
   free(tmp_mb_mode_info);
-  avm_free(pred);
-  avm_free(accum);
-  avm_free(count);
-#if defined(__ARM_NEON)
-  avm_free(square_diff);
-#endif
 
   return diff;
 }

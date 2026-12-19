@@ -3733,9 +3733,10 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
   rsc->lfmt_dgd_plane = rsc->plane;
 }
 
-// Runs the WienerNS statistics gathering pass over the collected units. Each
-// worker writes the stats slot of its own RU (bitstream order), so the result
-// is identical to the serial pass.
+// Budget gather launches by non-skipped work: a sparse BRU picture should not
+// wake a full team for a handful of units. Skipped slots are still populated
+// by the single caller lane when the total useful weight is zero.
+#define LFMT_GATHER_MIN_PIXELS_PER_WORKER (8 * 1024)
 static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   const int nthreads = rsc->lfmt_nthreads;
@@ -3752,9 +3753,21 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   job.scratch = rsc->lfmt_scratch;
   job.rlbs = rsc->lfmt_rlbs;
 
-  // Each unit writes its own stats slot; an empty partition adds nothing, so
-  // skip workers that would receive no units (and their rendezvous).
-  const int active = AVMMIN(nthreads, job.num_units);
+  // Each unit writes its own stats slot. Budget active lanes from the summed
+  // non-skipped work weight and a minimum useful grain; the caller still runs
+  // the hook when no worker is launched so every skipped slot is initialized.
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  const int64_t grain =
+      (int64_t)LFMT_GATHER_MIN_PIXELS_PER_WORKER * nsfilter_params->ncoeffs;
+  int64_t total_work = 0;
+  for (int i = 0; i < job.num_units; ++i) {
+    if (job.units[i].work_weight > 0) total_work += job.units[i].work_weight;
+  }
+  int active = total_work > 0 ? (int)((total_work + grain - 1) / grain) : 1;
+  if (active < 1) active = 1;
+  if (active > nthreads) active = nthreads;
+  if (active > job.num_units) active = job.num_units;
   assert(active >= 1);
   job.nthreads = active;
   job.next_unit = 0;

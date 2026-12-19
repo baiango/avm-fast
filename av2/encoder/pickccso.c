@@ -766,11 +766,15 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
   derive_ccso_sample_pos(src_loc, ctx->ccso_stride_ext,
                          ctx->ext_filter_support);
 
-  const int r0 = (int)(((int64_t)num_rows * worker) / nthreads);
-  const int r1 = (int)(((int64_t)num_rows * (worker + 1)) / nthreads);
-  for (int r = r0; r < r1; ++r) {
+  const int num_fus = num_rows * num_fb_h;
+  const int f0 = (int)(((int64_t)num_fus * worker) / nthreads);
+  const int f1 = (int)(((int64_t)num_fus * (worker + 1)) / nthreads);
+  for (int fu = f0; fu < f1; ++fu) {
+    const int r = fu / num_fb_h;
+    const int c = fu - r * num_fb_h;
     const int y = r * blk_size_y;
-    int fb_idx = r * num_fb_h;
+    const int x = c * blk_size_x;
+    const int fb = fu;
     const uint16_t *ref = s->org_uv + (int64_t)r * row_stride;
     const uint16_t *dst = s->rec_uv + (int64_t)r * row_stride;
     const uint16_t *src_y = s->ext_rec_y +
@@ -778,9 +782,7 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                             CCSO_PADDING_SIZE + (int64_t)r * row_stride_y;
     uint8_t *src_cls0 = ctx->src_cls0 + (int64_t)r * row_stride_c;
     uint8_t *src_cls1 = ctx->src_cls1 + (int64_t)r * row_stride_c;
-    for (int x = 0; x < pic_width; x += blk_size_x) {
-      fb_idx++;
-      const int fb = fb_idx - 1;
+    {
       // Only the chunks of eight histogram cells touched by the previous
       // filter unit can hold stale values in this worker's stack arrays.
       for (int bank = 0; bank < num_banks; ++bank) {

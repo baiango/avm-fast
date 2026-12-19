@@ -842,10 +842,36 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
     uint32_t group_start[1 << 4];
     uint32_t group_cursor[1 << 4];
     uint32_t group_total = 0;
+    int nonzero_groups = 0;
+    int only_group = 0;
     for (int g = 0; g < num_groups; g++) {
       group_start[g] = group_total;
       group_cursor[g] = group_total;
+      if (group_count[g] != 0) {
+        nonzero_groups++;
+        only_group = g;
+      }
       group_total += group_count[g];
+    }
+    if (nonzero_groups == 1) {
+      (void)only_group;
+      for (int dx = 0; dx < sw; dx++) {
+        const uint32_t *const hash0 = strip_hash0 + (size_t)dx * y_end;
+        const uint32_t *const hash1 = strip_hash1 + (size_t)dx * y_end;
+        for (int y_pos = 0; y_pos < y_end; y_pos++) {
+          const uint32_t h0 = hash0[y_pos];
+          if (!(h0 & reject_mask)) {
+            const uint32_t key = h0 & crc_mask;
+            const uint32_t hash_value1 = key + add_base;
+            block_hash *const curr =
+                &records[impl->bucket_offset[hash_value1]++];
+            curr->x = (int16_t)(x0 + dx);
+            curr->y = (int16_t)y_pos;
+            curr->hash_value2 = hash1[y_pos];
+          }
+        }
+      }
+      continue;
     }
     for (int dx = 0; dx < sw; dx++) {
       const uint32_t *hash0 = strip_hash0 + (size_t)dx * y_end;

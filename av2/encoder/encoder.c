@@ -6165,6 +6165,34 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
   return AVM_CODEC_OK;
 }
 
+void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride);
+void av2_tip_enc_search_ctx_destroy(void *search_ctx);
+void av2_tip_enc_search_ctx_prepare_width(void *search_ctx, int blk_col_end,
+                                          int unit_blk_size,
+                                          int max_allow_blk_size);
+void av2_tip_setup_tip_frame_row_ctx(
+    void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
+    int blk_col_start, int blk_row_end, int blk_col_end, int mvs_stride,
+    int unit_blk_size, int max_allow_blk_size, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst, CalcSubpelParamsFunc calc_subpel_params_func,
+    int copy_refined_mvs, int plane_start, int plane_end);
+void av2_setup_tip_frame_plane_range_ctx(
+    void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end, int extend_borders);
+void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm,
+                             MACROBLOCKD *xd, uint16_t **mc_buf,
+                             CONV_BUF_TYPE *tmp_conv_dst,
+                             CalcSubpelParamsFunc calc_subpel_params_func,
+                             int copy_refined_mvs);
+int av2_tip_enc_plan_row_bands(const AV2_COMMON *cm, int unit_blk_size,
+                               int max_allow_blk_size, int num_rows, int step,
+                               int mvs_cols, int num_workers, int *band_start,
+                               int *band_end, int max_bands);
+
+#define TIP_MAX_ROW_BANDS 1024
+
 static INLINE bool allow_tip_direct_output(AV2_COMMON *const cm) {
   if (!frame_is_intra_only(cm) && cm->seq_params.enable_tip == 1 &&
       cm->features.tip_frame_mode && !cm->bru.enabled) {
@@ -6172,6 +6200,232 @@ static INLINE bool allow_tip_direct_output(AV2_COMMON *const cm) {
   }
 
   return false;
+}
+
+typedef struct TipEncWorker {
+  DECLARE_ALIGNED(32, TIPWorkerData, wd);
+  int *opfl_vxy_bufs;
+  int16_t *opfl_gxy_bufs;
+  uint16_t *opfl_dst_bufs;
+} TipEncWorker;
+
+typedef struct TipEncTeam {
+  int num_aux;
+  int xd_initialized;
+  AVxWorker *aux_workers;
+  TipEncWorker *workers;
+} TipEncTeam;
+
+typedef struct TipRowWorkerArg {
+  struct TipRowJob *job;
+  int index;
+} TipRowWorkerArg;
+
+typedef struct TipRowJob {
+  AV2_COMMON *cm;
+  void *search_ctx;
+  CalcSubpelParamsFunc calc_subpel_params_func;
+  int copy_refined_mvs;
+  int plane_start;
+  int plane_end;
+  int mvs_rows;
+  int mvs_cols;
+  int unit_blk_size;
+  int step;
+  int num_rows;
+  TipEncWorker *workers;
+  const int *band_start;
+  const int *band_end;
+  int num_bands;
+  int next_band;
+} TipRowJob;
+
+static void tip_enc_lfmt_qos(void) {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+static int tip_enc_unit_blk_size(const AV2_COMMON *cm) {
+  return (get_unit_bsize_for_tip_frame(
+              cm->features.tip_frame_mode, cm->tip_interp_filter,
+              cm->seq_params.enable_tip_refinemv) == BLOCK_16X16)
+             ? 16
+             : 8;
+}
+
+static void tip_enc_team_destroy(TipEncTeam *team) {
+  if (team == NULL) return;
+  if (team->workers != NULL) {
+    for (int i = 0; i < team->num_aux; ++i) {
+      TipEncWorker *const tw = &team->workers[i];
+      avm_free(tw->wd.tmp_conv_dst);
+      avm_free(tw->opfl_vxy_bufs);
+      avm_free(tw->opfl_gxy_bufs);
+      avm_free(tw->opfl_dst_bufs);
+    }
+    avm_free(team->workers);
+  }
+  avm_free(team);
+}
+
+static TipEncTeam *tip_enc_team_create(AV2_COMP *cpi) {
+  if (cpi == NULL) return NULL;
+  const int nthreads = av2_lfmt_num_workers(cpi);
+  if (nthreads <= 1) return NULL;
+  AVxWorker *const aux_workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (aux_workers == NULL) return NULL;
+  const int num_aux = AVMMIN(nthreads - 1, MAX_NUM_THREADS - 1);
+  if (num_aux <= 0) return NULL;
+  TipEncTeam *const team = (TipEncTeam *)avm_calloc(1, sizeof(*team));
+  if (team == NULL) return NULL;
+  team->num_aux = num_aux;
+  team->aux_workers = aux_workers;
+  team->workers = (TipEncWorker *)avm_memalign(
+      32, (size_t)num_aux * sizeof(*team->workers));
+  if (team->workers == NULL) {
+    avm_free(team);
+    return NULL;
+  }
+  memset(team->workers, 0, (size_t)num_aux * sizeof(*team->workers));
+  for (int i = 0; i < num_aux; ++i) {
+    TipEncWorker *const tw = &team->workers[i];
+    tw->wd.tmp_conv_dst = (CONV_BUF_TYPE *)avm_memalign(
+        32, MAX_SB_SIZE * MAX_SB_SIZE * sizeof(*tw->wd.tmp_conv_dst));
+    tw->opfl_vxy_bufs = (int *)avm_memalign(
+        32, N_OF_OFFSETS * 4 * sizeof(*tw->opfl_vxy_bufs));
+    tw->opfl_gxy_bufs = (int16_t *)avm_memalign(
+        32, MAX_SB_SQUARE * 4 * sizeof(*tw->opfl_gxy_bufs));
+    tw->opfl_dst_bufs = (uint16_t *)avm_memalign(
+        32, MAX_SB_SQUARE * 2 * sizeof(*tw->opfl_dst_bufs));
+    if (tw->wd.tmp_conv_dst == NULL || tw->opfl_vxy_bufs == NULL ||
+        tw->opfl_gxy_bufs == NULL || tw->opfl_dst_bufs == NULL) {
+      tip_enc_team_destroy(team);
+      return NULL;
+    }
+  }
+  return team;
+}
+
+static int tip_row_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_enc_lfmt_qos();
+  TipRowWorkerArg *const wa = (TipRowWorkerArg *)arg1;
+  TipRowJob *const job = wa->job;
+  TipEncWorker *const tw = &job->workers[wa->index];
+  TIPWorkerData *const wd = &tw->wd;
+  const int band_limit = job->num_bands - 1;
+  for (;;) {
+    const int band =
+        __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (band >= band_limit) break;
+    for (int r = job->band_start[band]; r < job->band_end[band]; ++r) {
+      const int blk_row = r * job->step;
+      av2_tip_setup_tip_frame_row_ctx(
+          job->search_ctx, job->cm, &wd->xd, blk_row, 0, job->mvs_rows,
+          job->mvs_cols, job->mvs_cols, job->unit_blk_size,
+          MAX_BLOCK_SIZE_WITH_SAME_MV, NULL, wd->tmp_conv_dst,
+          job->calc_subpel_params_func, job->copy_refined_mvs,
+          job->plane_start, job->plane_end);
+    }
+  }
+  return 1;
+}
+
+static void tip_enc_setup_frame_mt(
+    TipEncTeam *team, AV2_COMP *cpi, MACROBLOCKD *xd, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end, int extend_borders, void *search_ctx) {
+  AV2_COMMON *const cm = &cpi->common;
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int mvs_cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  const int unit_blk_size = tip_enc_unit_blk_size(cm);
+  const int step = unit_blk_size >> TMVP_MI_SZ_LOG2;
+  const int num_rows = (mvs_rows + step - 1) / step;
+  if (team == NULL || team->num_aux <= 0 || num_rows <= 1) {
+    av2_setup_tip_frame_plane_range_ctx(
+        search_ctx, cm, xd, mc_buf, tmp_conv_dst, calc_subpel_params_func,
+        copy_refined_mvs, plane_start, plane_end, extend_borders);
+    return;
+  }
+  if (search_ctx != NULL) {
+    av2_tip_enc_search_ctx_prepare_width(search_ctx, mvs_cols, unit_blk_size,
+                                         MAX_BLOCK_SIZE_WITH_SAME_MV);
+  }
+  if (!team->xd_initialized) {
+    for (int i = 0; i < team->num_aux; ++i) {
+      TipEncWorker *const tw = &team->workers[i];
+      tw->wd.xd = *xd;
+      tw->wd.xd.tmp_conv_dst = tw->wd.tmp_conv_dst;
+      tw->wd.xd.opfl_vxy_bufs = tw->opfl_vxy_bufs;
+      tw->wd.xd.opfl_gxy_bufs = tw->opfl_gxy_bufs;
+      tw->wd.xd.opfl_dst_bufs = tw->opfl_dst_bufs;
+    }
+    team->xd_initialized = 1;
+  }
+  int band_start[TIP_MAX_ROW_BANDS];
+  int band_end[TIP_MAX_ROW_BANDS];
+  const int num_bands = av2_tip_enc_plan_row_bands(
+      cm, unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, num_rows, step,
+      mvs_cols, team->num_aux + 1, band_start, band_end,
+      TIP_MAX_ROW_BANDS);
+  if (num_bands <= 0) {
+    av2_setup_tip_frame_plane_range_ctx(
+        search_ctx, cm, xd, mc_buf, tmp_conv_dst, calc_subpel_params_func,
+        copy_refined_mvs, plane_start, plane_end, extend_borders);
+    return;
+  }
+  TipRowJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.search_ctx = search_ctx;
+  job.calc_subpel_params_func = calc_subpel_params_func;
+  job.copy_refined_mvs = copy_refined_mvs;
+  job.plane_start = plane_start;
+  job.plane_end = plane_end;
+  job.mvs_rows = mvs_rows;
+  job.mvs_cols = mvs_cols;
+  job.unit_blk_size = unit_blk_size;
+  job.step = step;
+  job.num_rows = num_rows;
+  job.workers = team->workers;
+  job.band_start = band_start;
+  job.band_end = band_end;
+  job.num_bands = num_bands;
+  job.next_band = 0;
+
+  const int n_launch = AVMMIN(team->num_aux, num_bands - 1);
+  TipRowWorkerArg args[MAX_NUM_THREADS];
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_launch; ++i) {
+    args[i].job = &job;
+    args[i].index = i;
+    AVxWorker *const worker = &team->aux_workers[i];
+    worker->hook = tip_row_worker_hook;
+    worker->data1 = &args[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  const int last_band = num_bands - 1;
+  for (int r = band_start[last_band]; r < band_end[last_band]; ++r) {
+    const int blk_row = r * step;
+    av2_tip_setup_tip_frame_row_ctx(
+        search_ctx, cm, xd, blk_row, 0, mvs_rows, mvs_cols, mvs_cols,
+        unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, mc_buf, tmp_conv_dst,
+        calc_subpel_params_func, copy_refined_mvs, plane_start, plane_end);
+  }
+  for (int i = 0; i < n_launch; ++i) {
+    if (!winterface->sync(&team->aux_workers[i])) {
+      assert(0 && "TIP synthesis worker failed");
+    }
+  }
+  if (extend_borders) {
+    avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf, av2_num_planes(cm),
+                             cm->decoding);
+  }
 }
 
 // Early termination of the TIP direct output search
@@ -6257,11 +6511,26 @@ static INLINE int tip_normal_sse_cache_valid(const AV2_COMP *cpi,
 // Accumulate luma SSE in 16-row stripes with a lower-bound early stop.
 // The stripe size is a multiple of 16 so the partial sums match the whole-frame
 // SSE (for widths that are a multiple of 16); odd widths use the full scan.
-static int64_t tip_luma_sse_bounded(const YV12_BUFFER_CONFIG *src,
-                                    const YV12_BUFFER_CONFIG *dst,
-                                    int64_t rdmult, int64_t rate_cost,
-                                    int bit_depth, int64_t incumbent_cost,
-                                    int64_t neighbor_cost, int *stopped) {
+#define TIP_SSE_MAX_STRIPES 1024
+
+typedef struct TipSseJob {
+  const YV12_BUFFER_CONFIG *src;
+  const YV12_BUFFER_CONFIG *dst;
+  int width;
+  int height;
+  int nstripes;
+  int lookahead;
+  int next_issue;
+  int retire_index;
+  int stop;
+  int64_t stripe_sse[TIP_SSE_MAX_STRIPES];
+  int stripe_ready[TIP_SSE_MAX_STRIPES];
+} TipSseJob;
+
+static INLINE int64_t tip_luma_sse_bounded_serial(
+    const YV12_BUFFER_CONFIG *src, const YV12_BUFFER_CONFIG *dst,
+    int64_t rdmult, int64_t rate_cost, int bit_depth, int64_t incumbent_cost,
+    int64_t neighbor_cost, int *stopped) {
   *stopped = 0;
   const int width = src->y_crop_width;
   const int height = src->y_crop_height;
@@ -6277,6 +6546,134 @@ static int64_t tip_luma_sse_bounded(const YV12_BUFFER_CONFIG *src,
         *stopped = 1;
         return sse;
       }
+    }
+  }
+  return sse;
+}
+
+static INLINE void tip_sse_pause(void) {
+#if defined(__aarch64__)
+  __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+static INLINE int tip_sse_try_claim(TipSseJob *job) {
+  if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) return -1;
+  const int retire = __atomic_load_n(&job->retire_index, __ATOMIC_RELAXED);
+  const int limit = AVMMIN(job->nstripes, retire + job->lookahead);
+  int idx = __atomic_load_n(&job->next_issue, __ATOMIC_RELAXED);
+  while (idx < limit) {
+    if (__atomic_compare_exchange_n(&job->next_issue, &idx, idx + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return idx;
+    }
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) return -1;
+  }
+  return -1;
+}
+
+static INLINE void tip_sse_compute_stripe(TipSseJob *job, int idx) {
+  const int row = idx * 16;
+  const int stripe_h = AVMMIN(16, job->height - row);
+  job->stripe_sse[idx] =
+      avm_highbd_get_y_sse_part(job->src, job->dst, 0, job->width, row,
+                                stripe_h);
+  __atomic_store_n(&job->stripe_ready[idx], 1, __ATOMIC_RELEASE);
+}
+
+static int tip_sse_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_enc_lfmt_qos();
+  TipSseJob *const job = (TipSseJob *)arg1;
+  for (;;) {
+    const int idx = tip_sse_try_claim(job);
+    if (idx >= 0) {
+      tip_sse_compute_stripe(job, idx);
+      continue;
+    }
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) break;
+    if (__atomic_load_n(&job->next_issue, __ATOMIC_RELAXED) >=
+        job->nstripes) {
+      break;
+    }
+    tip_sse_pause();
+  }
+  return 1;
+}
+
+static int64_t tip_luma_sse_bounded_mt(
+    AV2_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+    const YV12_BUFFER_CONFIG *dst, int64_t rdmult, int64_t rate_cost,
+    int bit_depth, int64_t incumbent_cost, int64_t neighbor_cost,
+    int *stopped) {
+  const int width = src->y_crop_width;
+  const int height = src->y_crop_height;
+  if ((width & 15) != 0) {
+    *stopped = 0;
+    return avm_highbd_get_y_sse(src, dst);
+  }
+  const int nstripes = (height + 15) / 16;
+  int nthreads = 0;
+  AVxWorker *workers = NULL;
+  if (nstripes > 1 && nstripes <= TIP_SSE_MAX_STRIPES && cpi != NULL) {
+    nthreads = av2_lfmt_num_workers(cpi);
+    if (nthreads > 1) workers = av2_lfmt_pool_get(cpi, nthreads);
+  }
+  if (workers == NULL || nthreads <= 1 || nstripes <= 1 ||
+      nstripes > TIP_SSE_MAX_STRIPES) {
+    return tip_luma_sse_bounded_serial(src, dst, rdmult, rate_cost, bit_depth,
+                                       incumbent_cost, neighbor_cost, stopped);
+  }
+  *stopped = 0;
+  TipSseJob job;
+  job.src = src;
+  job.dst = dst;
+  job.width = width;
+  job.height = height;
+  job.nstripes = nstripes;
+  job.lookahead = AVMMIN(nthreads, nstripes);
+  job.next_issue = 0;
+  job.retire_index = 0;
+  job.stop = 0;
+  for (int i = 0; i < nstripes; ++i) job.stripe_ready[i] = 0;
+  const int n_aux = AVMMIN(nthreads - 1, nstripes - 1);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_sse_worker_hook;
+    worker->data1 = &job;
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  int64_t sse = 0;
+  int retire = 0;
+  while (retire < nstripes) {
+    while (__atomic_load_n(&job.stripe_ready[retire], __ATOMIC_ACQUIRE) ==
+           0) {
+      const int idx = tip_sse_try_claim(&job);
+      if (idx >= 0) {
+        tip_sse_compute_stripe(&job, idx);
+      } else if (__atomic_load_n(&job.stripe_ready[retire],
+                                 __ATOMIC_ACQUIRE) == 0) {
+        tip_sse_pause();
+      }
+    }
+    sse += job.stripe_sse[retire];
+    if (neighbor_cost != INT64_MAX) {
+      const int64_t cost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          rdmult, rate_cost, sse, bit_depth);
+      if (cost >= incumbent_cost && cost >= neighbor_cost) {
+        *stopped = 1;
+        break;
+      }
+    }
+    ++retire;
+    __atomic_store_n(&job.retire_index, retire, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&job.stop, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP luma SSE worker failed");
     }
   }
   return sse;
@@ -6311,6 +6708,9 @@ static INLINE int compute_tip_direct_output_mode_RD(
       tip_cache_normal_sse(cpi, normal_sse_cache, coded_sse);
     }
 
+    void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
+        cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
+    TipEncTeam *const tip_team = tip_enc_team_create(cpi);
     cm->features.tip_frame_mode = TIP_FRAME_AS_OUTPUT;
 
     // These two variables must be false when using TIP_FRAME_AS_OUTPUT.
@@ -6322,9 +6722,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
     cm->features.all_lossless = 0;
 
     ThreadData *const td = &cpi->td;
-    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                        av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-    );
+    tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
+                           td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                           0 /* copy_refined_mvs */, 0, av2_num_planes(cm), 1,
+                           tip_search_ctx);
 
     const int64_t rdmult =
         av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
@@ -6399,6 +6800,8 @@ static INLINE int compute_tip_direct_output_mode_RD(
         cm->features.coded_lossless = backup_coded_lossless;
         cm->features.all_lossless = backup_all_lossless;
         cm->features.tip_frame_mode = TIP_FRAME_AS_REF;
+        tip_enc_team_destroy(tip_team);
+        av2_tip_enc_search_ctx_destroy(tip_search_ctx);
         return AVM_CODEC_OK;
       }
     }
@@ -6434,14 +6837,16 @@ static INLINE int compute_tip_direct_output_mode_RD(
 
         cm->tip_global_motion.as_int = ref_mv.as_int;
         if (defer_chroma) {
-          av2_setup_tip_frame_plane_range(
-              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+          tip_enc_setup_frame_mt(
+              tip_team, cpi, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
               av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 0, 1,
-              0 /* extend_borders */);
+              0 /* extend_borders */, tip_search_ctx);
         } else {
-          av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                              av2_enc_calc_subpel_params,
-                              0 /* copy_refined_mvs */);
+          tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
+                                 td->mb.tmp_conv_dst,
+                                 av2_enc_calc_subpel_params,
+                                 0 /* copy_refined_mvs */, 0, num_planes,
+                                 1 /* extend_borders */, tip_search_ctx);
         }
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
           if (defer_chroma) {
@@ -6455,9 +6860,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
         const int64_t luma_rate_cost = (int64_t)(sym_rate_cost << 5);
         int luma_stopped = 0;
         int64_t this_sse =
-            tip_luma_sse_bounded(cpi->source, tip_frame_buf, rdmult,
-                                 luma_rate_cost, cm->seq_params.bit_depth,
-                                 best_sse, best_neighbor_sse, &luma_stopped);
+            tip_luma_sse_bounded_mt(cpi, cpi->source, tip_frame_buf, rdmult,
+                                    luma_rate_cost, cm->seq_params.bit_depth,
+                                    best_sse, best_neighbor_sse,
+                                    &luma_stopped);
         if (luma_stopped) continue;
         const int64_t luma_rdcost =
             (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
@@ -6468,10 +6874,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
         // both chroma planes and their synthesis in that case.
         if (luma_rdcost >= best_sse) continue;
         if (defer_chroma) {
-          av2_setup_tip_frame_plane_range(
-              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+          tip_enc_setup_frame_mt(
+              tip_team, cpi, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
               av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 1,
-              num_planes, 1 /* extend_borders */);
+              num_planes, 1 /* extend_borders */, tip_search_ctx);
           if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
             loop_filter_tip_frame(cm, &td->mb.e_mbd, 1, num_planes);
           }
@@ -6531,9 +6937,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
         // unpriced SSE instead of synthesizing and scoring the frame again.
         this_sse = best_motion_sse;
       } else {
-        av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                            av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-        );
+        av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                                td->mb.tmp_conv_dst,
+                                av2_enc_calc_subpel_params,
+                                0 /* copy_refined_mvs */);
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
           loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
         }
@@ -6561,8 +6968,11 @@ static INLINE int compute_tip_direct_output_mode_RD(
     }
     cm->tip_interp_filter = best_interp_filter;
     av2_finalize_encoded_frame(cpi);
-    if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK)
+    if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK) {
+      tip_enc_team_destroy(tip_team);
+      av2_tip_enc_search_ctx_destroy(tip_search_ctx);
       return AVM_CODEC_ERROR;
+    }
 
     *sse = best_sse;
 
@@ -6573,6 +6983,8 @@ static INLINE int compute_tip_direct_output_mode_RD(
     cm->features.coded_lossless = backup_coded_lossless;
     cm->features.all_lossless = backup_all_lossless;
     cm->features.tip_frame_mode = TIP_FRAME_AS_REF;
+    tip_enc_team_destroy(tip_team);
+    av2_tip_enc_search_ctx_destroy(tip_search_ctx);
   }
 
   return AVM_CODEC_OK;
@@ -6666,9 +7078,15 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
     cm->cur_frame->frame_context = *cm->fc;
     const int num_planes = av2_num_planes(cm);
     ThreadData *const td = &cpi->td;
-    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                        av2_enc_calc_subpel_params, 1 /* copy_refined_mvs */
-    );
+    void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
+        cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
+    TipEncTeam *const tip_team = tip_enc_team_create(cpi);
+    tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
+                           td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                           1 /* copy_refined_mvs */, 0, av2_num_planes(cm), 1,
+                           tip_search_ctx);
+    tip_enc_team_destroy(tip_team);
+    av2_tip_enc_search_ctx_destroy(tip_search_ctx);
     if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
       init_tip_lf_parameter(cm, 0, av2_num_planes(cm));
       loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));

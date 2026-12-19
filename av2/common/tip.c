@@ -111,148 +111,172 @@ static AVM_INLINE int tip_filter_five_neighbor_vec(const AV2_COMMON *cm,
 }
 #endif
 
-typedef struct TipProjCache {
-  int valid;
-  const AV2_COMMON *cm;
+typedef struct TipSearchCtx {
   const TPL_MV_REF *tpl_mvs;
   int rows;
   int cols;
   int stride;
   int sf[2];
-  unsigned int revision;
+  unsigned int generation;
   MV *mv;
-  size_t mv_capacity;
-} TipProjCache;
-
-static TipProjCache tip_proj_cache;
-static unsigned int tip_motion_field_revision = 0;
-
-typedef struct TipWidthCache {
-  int valid;
-  const AV2_COMMON *cm;
-  const TPL_MV_REF *tpl_mvs;
-  int rows;
-  int cols;
-  int stride;
-  int blk_col_end;
-  int unit_blk_size;
-  int max_allow_blk_size;
-  unsigned int revision;
+  uint8_t *row_ready;
+  int width_valid;
+  int width_blk_col_end;
+  int width_unit_blk_size;
+  int width_max_allow_blk_size;
   uint8_t *width;
-  size_t capacity;
-} TipWidthCache;
+} TipSearchCtx;
 
-static TipWidthCache tip_width_cache;
+static unsigned int tip_search_field_generation(const AV2_COMMON *cm) {
+  const unsigned int frame = (unsigned int)cm->current_frame.frame_number;
+  const unsigned int order = (unsigned int)cm->current_frame.display_order_hint;
+  const unsigned int off = (unsigned int)cm->tip_ref.ref_frames_offset;
+  const unsigned int sf0 = (unsigned int)cm->tip_ref.ref_frames_offset_sf[0];
+  const unsigned int sf1 = (unsigned int)cm->tip_ref.ref_frames_offset_sf[1];
+  unsigned int g = frame * 16777619u ^ order;
+  g = g * 16777619u ^ off;
+  g = g * 16777619u ^ sf0;
+  g = g * 16777619u ^ sf1;
+  return g;
+}
 
-static int tip_width_cache_prepare(const AV2_COMMON *cm, int mvs_stride,
-                                   int blk_col_end, int unit_blk_size,
-                                   int max_allow_blk_size) {
-  if (cm->decoding || cm->tpl_mvs == NULL) return 0;
+static int tip_search_ctx_validate(const TipSearchCtx *ctx,
+                                   const AV2_COMMON *cm, int mvs_stride) {
+  if (ctx == NULL || cm->decoding || cm->tpl_mvs == NULL) return 0;
   const int rows =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
-  if (blk_col_end <= 0 || blk_col_end > cols || mvs_stride < blk_col_end) {
+  if (ctx->tpl_mvs != cm->tpl_mvs || ctx->rows != rows || ctx->cols != cols ||
+      ctx->stride != mvs_stride || mvs_stride < cols) {
     return 0;
   }
-  TipWidthCache *const cache = &tip_width_cache;
-  if (cache->valid && cache->cm == cm && cache->tpl_mvs == cm->tpl_mvs &&
-      cache->rows == rows && cache->cols == cols &&
-      cache->stride == mvs_stride && cache->blk_col_end == blk_col_end &&
-      cache->unit_blk_size == unit_blk_size &&
-      cache->max_allow_blk_size == max_allow_blk_size &&
-      cache->revision == tip_motion_field_revision) {
-    return 1;
+  if (ctx->sf[0] != cm->tip_ref.ref_frames_offset_sf[0] ||
+      ctx->sf[1] != cm->tip_ref.ref_frames_offset_sf[1]) {
+    return 0;
   }
-  const size_t cells = (size_t)rows * (size_t)mvs_stride;
-  if (cells > cache->capacity) {
-    avm_free(cache->width);
-    cache->width = NULL;
-    cache->capacity = 0;
-    cache->valid = 0;
-    cache->width = (uint8_t *)avm_malloc(cells);
-    if (cache->width == NULL) return 0;
-    cache->capacity = cells;
-  }
-  memset(cache->width, 0, cells);
-  cache->cm = cm;
-  cache->tpl_mvs = cm->tpl_mvs;
-  cache->rows = rows;
-  cache->cols = cols;
-  cache->stride = mvs_stride;
-  cache->blk_col_end = blk_col_end;
-  cache->unit_blk_size = unit_blk_size;
-  cache->max_allow_blk_size = max_allow_blk_size;
-  cache->revision = tip_motion_field_revision;
-  cache->valid = 1;
+  if (ctx->generation != tip_search_field_generation(cm)) return 0;
   return 1;
 }
 
-static int tip_proj_cache_prepare(const AV2_COMMON *cm, int mvs_stride) {
-  if (cm->decoding || cm->tpl_mvs == NULL) return 0;
-  const TIP *tip_ref = &cm->tip_ref;
+static int tip_search_ctx_prepare_width(TipSearchCtx *ctx,
+                                        int blk_col_end, int unit_blk_size,
+                                        int max_allow_blk_size) {
+  if (ctx == NULL || blk_col_end <= 0 || blk_col_end > ctx->cols ||
+      blk_col_end > ctx->stride || unit_blk_size <= 0 ||
+      max_allow_blk_size < unit_blk_size) {
+    return 0;
+  }
+  if (ctx->width != NULL && ctx->width_valid &&
+      ctx->width_blk_col_end == blk_col_end &&
+      ctx->width_unit_blk_size == unit_blk_size &&
+      ctx->width_max_allow_blk_size == max_allow_blk_size) {
+    return 1;
+  }
+  const size_t cells = (size_t)ctx->rows * (size_t)ctx->stride;
+  if (ctx->width == NULL) {
+    ctx->width = (uint8_t *)avm_malloc(cells);
+    if (ctx->width == NULL) {
+      ctx->width_valid = 0;
+      return 0;
+    }
+  }
+  memset(ctx->width, 0, cells);
+  ctx->width_blk_col_end = blk_col_end;
+  ctx->width_unit_blk_size = unit_blk_size;
+  ctx->width_max_allow_blk_size = max_allow_blk_size;
+  ctx->width_valid = 1;
+  return 1;
+}
+
+static void tip_search_ctx_free(TipSearchCtx *ctx) {
+  if (ctx == NULL) return;
+  avm_free(ctx->mv);
+  avm_free(ctx->row_ready);
+  avm_free(ctx->width);
+  avm_free(ctx);
+}
+
+static void tip_search_ctx_build_proj_row(TipSearchCtx *ctx, int row) {
+  const TPL_MV_REF *const tpl_base =
+      ctx->tpl_mvs + (size_t)row * (size_t)ctx->stride;
+  MV *const proj_row =
+      ctx->mv + (size_t)row * (size_t)ctx->stride * 2;
+  const int sf0 = ctx->sf[0];
+  const int sf1 = ctx->sf[1];
+  for (int col = 0; col < ctx->cols; ++col) {
+    const TPL_MV_REF *const tpl = tpl_base + col;
+    MV *const proj = proj_row + (size_t)col * 2;
+    if (tpl->mfmv0.as_int != 0 && tpl->mfmv0.as_int != INVALID_MV) {
+      tip_get_mv_projection(&proj[0], tpl->mfmv0.as_mv, sf0);
+      tip_get_mv_projection(&proj[1], tpl->mfmv0.as_mv, sf1);
+    } else {
+      proj[0].row = INT32_MIN;
+      proj[0].col = 0;
+      proj[1].row = INT32_MIN;
+      proj[1].col = 0;
+    }
+  }
+  __atomic_store_n(&ctx->row_ready[row], (uint8_t)1, __ATOMIC_RELEASE);
+}
+
+// Allocate a scoped encoder/decoder TIP search context. Projection rows are
+// reserved here and built lazily by the first synthesis pass before their use.
+// Returns NULL on invalid parameters or allocation failure so callers can fall
+// back to the uncached per-cell path.
+void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride) {
+  if (cm == NULL || cm->decoding || cm->tpl_mvs == NULL) return NULL;
   const int rows =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
-  if (mvs_stride < cols) return 0;
-  TipProjCache *const cache = &tip_proj_cache;
-  if (cache->valid && cache->cm == cm && cache->tpl_mvs == cm->tpl_mvs &&
-      cache->rows == rows && cache->cols == cols &&
-      cache->stride == mvs_stride &&
-      cache->sf[0] == tip_ref->ref_frames_offset_sf[0] &&
-      cache->sf[1] == tip_ref->ref_frames_offset_sf[1] &&
-      cache->revision == tip_motion_field_revision) {
-    return 1;
-  }
+  if (rows <= 0 || cols <= 0 || mvs_stride < cols) return NULL;
   const size_t cells = (size_t)rows * (size_t)mvs_stride;
+  if (cells > SIZE_MAX / (2 * sizeof(MV))) return NULL;
+  TipSearchCtx *const ctx = (TipSearchCtx *)avm_malloc(sizeof(*ctx));
+  if (ctx == NULL) return NULL;
+  memset(ctx, 0, sizeof(*ctx));
   const size_t need = cells * 2;
-  if (need > cache->mv_capacity) {
-    avm_free(cache->mv);
-    cache->mv = NULL;
-    cache->mv_capacity = 0;
-    cache->valid = 0;
-    cache->mv = (MV *)avm_malloc(need * sizeof(*cache->mv));
-    if (cache->mv == NULL) return 0;
-    cache->mv_capacity = need;
+  ctx->mv = (MV *)avm_malloc(need * sizeof(*ctx->mv));
+  ctx->row_ready = (uint8_t *)avm_malloc((size_t)rows);
+  if (ctx->mv == NULL || ctx->row_ready == NULL) {
+    avm_free(ctx->mv);
+    avm_free(ctx->row_ready);
+    avm_free(ctx);
+    return NULL;
   }
-  const TPL_MV_REF *const tpl_base = cm->tpl_mvs;
-  for (int row = 0; row < rows; ++row) {
-    for (int col = 0; col < cols; ++col) {
-      const TPL_MV_REF *const tpl = tpl_base + (size_t)row * mvs_stride + col;
-      MV *const proj = cache->mv +
-                       ((size_t)row * mvs_stride + col) * 2;
-      if (tpl->mfmv0.as_int != 0 && tpl->mfmv0.as_int != INVALID_MV) {
-        tip_get_mv_projection(&proj[0], tpl->mfmv0.as_mv,
-                              tip_ref->ref_frames_offset_sf[0]);
-        tip_get_mv_projection(&proj[1], tpl->mfmv0.as_mv,
-                              tip_ref->ref_frames_offset_sf[1]);
-      } else {
-        proj[0].row = INT32_MIN;
-        proj[0].col = 0;
-        proj[1].row = INT32_MIN;
-        proj[1].col = 0;
-      }
-    }
-  }
-  cache->cm = cm;
-  cache->tpl_mvs = tpl_base;
-  cache->rows = rows;
-  cache->cols = cols;
-  cache->stride = mvs_stride;
-  cache->sf[0] = tip_ref->ref_frames_offset_sf[0];
-  cache->sf[1] = tip_ref->ref_frames_offset_sf[1];
-  cache->revision = tip_motion_field_revision;
-  cache->valid = 1;
-  return 1;
+  memset(ctx->row_ready, 0, (size_t)rows);
+  const TIP *const tip_ref = &cm->tip_ref;
+  ctx->tpl_mvs = cm->tpl_mvs;
+  ctx->rows = rows;
+  ctx->cols = cols;
+  ctx->stride = mvs_stride;
+  ctx->sf[0] = tip_ref->ref_frames_offset_sf[0];
+  ctx->sf[1] = tip_ref->ref_frames_offset_sf[1];
+  ctx->generation = tip_search_field_generation(cm);
+  return ctx;
 }
 
-static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
-                                            const int ref_frames_offset) {
+void av2_tip_enc_search_ctx_destroy(void *search_ctx) {
+  tip_search_ctx_free((TipSearchCtx *)search_ctx);
+}
+
+void av2_tip_enc_search_ctx_prepare_width(void *search_ctx, int blk_col_end,
+                                          int unit_blk_size,
+                                          int max_allow_blk_size) {
+  (void)tip_search_ctx_prepare_width((TipSearchCtx *)search_ctx, blk_col_end,
+                                     unit_blk_size, max_allow_blk_size);
+}
+
+static void tip_temporal_scale_motion_field_rows(
+    AV2_COMMON *cm, int blk_row_start, int blk_row_end,
+    const int ref_frames_offset) {
   const int mvs_rows =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int mvs_cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  const int row_start = AVMMAX(0, blk_row_start);
+  const int row_end = AVMMIN(mvs_rows, blk_row_end);
 #if defined(__ARM_NEON)
   const int num_clamped =
       ref_frames_offset > 0
@@ -263,7 +287,7 @@ static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
   const int32x4_t voff = vdupq_n_s32(ref_frames_offset);
   const int32x4_t vzero = vdupq_n_s32(0);
 #endif
-  for (int blk_row = 0; blk_row < mvs_rows; ++blk_row) {
+  for (int blk_row = row_start; blk_row < row_end; ++blk_row) {
     TPL_MV_REF *const row = cm->tpl_mvs_rows[blk_row];
     int blk_col = 0;
     while (blk_col < mvs_cols) {
@@ -329,6 +353,20 @@ static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
   }
 }
 
+void av2_tip_scale_motion_field_rows(AV2_COMMON *cm, int blk_row_start,
+                                     int blk_row_end,
+                                     int ref_frames_offset) {
+  tip_temporal_scale_motion_field_rows(cm, blk_row_start, blk_row_end,
+                                       ref_frames_offset);
+}
+
+static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
+                                            const int ref_frames_offset) {
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  tip_temporal_scale_motion_field_rows(cm, 0, mvs_rows, ref_frames_offset);
+}
+
 // Compute number of rows/columns/stride in TMVP unit (8x8)
 static void compute_tmvp_mi_info(const AV2_COMMON *cm, int *mvs_rows,
                                  int *mvs_cols, int *mvs_stride,
@@ -346,54 +384,167 @@ static void compute_tmvp_mi_info(const AV2_COMMON *cm, int *mvs_rows,
   *sb_tmvp_size = (mf_sb_size >> TMVP_MI_SZ_LOG2);
 }
 
+#define DIV_SHIFT_BITS 16
+static void tip_fill_motion_field_holes_sb(
+    AV2_COMMON *cm, int sample, int start_row, int end_row, int start_col,
+    int end_col) {
+  const int dirs[4][2] = { { -1, 0 }, { 0, -1 }, { 1, 0 }, { 0, 1 } };
+  int fill_sb_all_valid = 1;
+  for (int row = start_row; row < end_row && fill_sb_all_valid;
+       row += sample) {
+    for (int col = start_col; col < end_col; col += sample) {
+      if (cm->tpl_mvs_rows[row][col].mfmv0.as_int == INVALID_MV) {
+        fill_sb_all_valid = 0;
+        break;
+      }
+    }
+  }
+  if (fill_sb_all_valid) return;
+  for (int row = start_row; row < end_row; row += sample) {
+    for (int col = start_col; col < end_col; col += sample) {
+      const TPL_MV_REF *cur_tpl_mvs = cm->tpl_mvs_rows[row] + col;
+      if (cur_tpl_mvs->mfmv0.as_int != INVALID_MV) {
+        for (int dir = 0; dir < 4; ++dir) {
+          const int neighbor_row = row + dirs[dir][0] * sample;
+          const int neighbor_col = col + dirs[dir][1] * sample;
+          if (neighbor_row >= start_row && neighbor_row < end_row &&
+              neighbor_col >= start_col && neighbor_col < end_col &&
+              cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int ==
+                  INVALID_MV) {
+            cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int =
+                cur_tpl_mvs->mfmv0.as_int;
+            cm->tpl_mvs_rows[neighbor_row][neighbor_col].ref_frame_offset =
+                cur_tpl_mvs->ref_frame_offset;
+          }
+        }
+      }
+    }
+  }
+}
+
 static void tip_fill_motion_field_holes(AV2_COMMON *cm) {
   int mvs_rows = 0;
   int mvs_cols = 0;
   int mvs_stride = 0;
   int sb_tmvp_size = 0;
   assert(cm->tmvp_sample_step > 0);
-  int sample = cm->tmvp_sample_step;
+  const int sample = cm->tmvp_sample_step;
 
   compute_tmvp_mi_info(cm, &mvs_rows, &mvs_cols, &mvs_stride, &sb_tmvp_size);
-
-  const int dirs[4][2] = { { -1, 0 }, { 0, -1 }, { 1, 0 }, { 0, 1 } };
   for (int sb_row = 0; sb_row < mvs_rows; sb_row += sb_tmvp_size) {
     const int start_row = sb_row;
     const int end_row = AVMMIN(sb_row + sb_tmvp_size, mvs_rows);
     for (int sb_col = 0; sb_col < mvs_cols; sb_col += sb_tmvp_size) {
       const int start_col = sb_col;
       const int end_col = AVMMIN(sb_col + sb_tmvp_size, mvs_cols);
-      int fill_sb_all_valid = 1;
-      for (int row = start_row; row < end_row && fill_sb_all_valid;
-           row += sample) {
-        for (int col = start_col; col < end_col; col += sample) {
-          if (cm->tpl_mvs_rows[row][col].mfmv0.as_int == INVALID_MV) {
-            fill_sb_all_valid = 0;
-            break;
-          }
+      tip_fill_motion_field_holes_sb(cm, sample, start_row, end_row, start_col,
+                                     end_col);
+    }
+  }
+}
+
+static void tip_blk_average_filter_mv_sb(AV2_COMMON *cm, int sample,
+                                         int start_row, int end_row,
+                                         int start_col, int end_col) {
+  // Avoid the division operation. Maximum 5 MVs would be used for MV smoothing.
+  // weight_div_mult[i] where i is the number of MVs are available.
+  // The value of weight_div_mult[i] is to implement 1/i without division with
+  // the shift of (weight_div_mult[i] >> 16)
+  const int weight_div_mult[6] = { 0, 65536, 32768, 21845, 16384, 13107 };
+  int_mv row_out[2][MAX_SB_TMVP_SIZE];
+  int cur_out = 0;
+  int prev_out = -1;
+  int prev_row = -1;
+  for (int row = start_row; row < end_row; row += sample) {
+    const int i0 = row - sample;
+    const int i1 = row + sample;
+    int_mv *const out = row_out[cur_out];
+    for (int col = start_col; col < end_col;) {
+#if defined(__ARM_NEON)
+      if (sample == 1 && col > start_col && col + 4 < end_col &&
+          i0 >= start_row && i1 < end_row) {
+        if (tip_filter_five_neighbor_vec(cm, row, i0, i1, col, out,
+                                         col - start_col)) {
+          col += 4;
+          continue;
         }
       }
-      if (fill_sb_all_valid) continue;
-      for (int row = start_row; row < end_row; row += sample) {
-        for (int col = start_col; col < end_col; col += sample) {
-          const TPL_MV_REF *cur_tpl_mvs = cm->tpl_mvs_rows[row] + col;
-          if (cur_tpl_mvs->mfmv0.as_int != INVALID_MV) {
-            for (int dir = 0; dir < 4; ++dir) {
-              const int neighbor_row = row + dirs[dir][0] * sample;
-              const int neighbor_col = col + dirs[dir][1] * sample;
-              if (neighbor_row >= start_row && neighbor_row < end_row &&
-                  neighbor_col >= start_col && neighbor_col < end_col &&
-                  cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int ==
-                      INVALID_MV) {
-                cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int =
-                    cur_tpl_mvs->mfmv0.as_int;
-                cm->tpl_mvs_rows[neighbor_row][neighbor_col].ref_frame_offset =
-                    cur_tpl_mvs->ref_frame_offset;
-              }
-            }
-          }
+#endif
+      const int j0 = col - sample;
+      const int j1 = col + sample;
+      int weights = 0;
+      int sum_mv_row = 0;
+      int sum_mv_col = 0;
+      if (cm->tpl_mvs_rows[row][col].mfmv0.as_int != INVALID_MV) {
+        weights++;
+        sum_mv_row += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.row;
+        sum_mv_col += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.col;
+      }
+
+      if (i0 >= start_row) {
+        if (cm->tpl_mvs_rows[i0][col].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.col;
         }
       }
+
+      if (i1 < end_row) {
+        if (cm->tpl_mvs_rows[i1][col].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.col;
+        }
+      }
+
+      if (j0 >= start_col) {
+        if (cm->tpl_mvs_rows[row][j0].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.col;
+        }
+      }
+
+      if (j1 < end_col) {
+        if (cm->tpl_mvs_rows[row][j1].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.col;
+        }
+      }
+
+      const int col_offset = col - start_col;
+      if (weights) {
+        const int scale_factor = weight_div_mult[weights];
+        const int64_t scale_mv_row = (int64_t)sum_mv_row * scale_factor;
+        const int64_t scale_mv_col = (int64_t)sum_mv_col * scale_factor;
+        out[col_offset].as_mv.row =
+            (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_row,
+                                                            DIV_SHIFT_BITS);
+        out[col_offset].as_mv.col =
+            (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_col,
+                                                            DIV_SHIFT_BITS);
+      } else {
+        out[col_offset].as_int = INVALID_MV;
+      }
+      col += sample;
+    }
+    if (prev_out >= 0) {
+      const int_mv *const prev = row_out[prev_out];
+      for (int col = start_col; col < end_col; col += sample) {
+        cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
+            prev[col - start_col].as_int;
+      }
+    }
+    prev_out = cur_out;
+    prev_row = row;
+    cur_out ^= 1;
+  }
+  if (prev_out >= 0) {
+    const int_mv *const prev = row_out[prev_out];
+    for (int col = start_col; col < end_col; col += sample) {
+      cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
+          prev[col - start_col].as_int;
     }
   }
 }
@@ -404,120 +555,41 @@ static void tip_blk_average_filter_mv(AV2_COMMON *cm) {
   int mvs_stride = 0;
   int sb_tmvp_size = 0;
   assert(cm->tmvp_sample_step > 0);
-  int sample = cm->tmvp_sample_step;
+  const int sample = cm->tmvp_sample_step;
 
   compute_tmvp_mi_info(cm, &mvs_rows, &mvs_cols, &mvs_stride, &sb_tmvp_size);
-
-#define DIV_SHIFT_BITS 16
-  // Avoid the division operation. Maximum 5 MVs would be used for MV smoothing.
-  // weight_div_mult[i] where i is the number of MVs are available.
-  // The value of weight_div_mult[i] is to implement 1/i without division with
-  // the shift of (weight_div_mult[i] >> 16)
-  const int weight_div_mult[6] = { 0, 65536, 32768, 21845, 16384, 13107 };
   for (int sb_row = 0; sb_row < mvs_rows; sb_row += sb_tmvp_size) {
     const int start_row = sb_row;
     const int end_row = AVMMIN(sb_row + sb_tmvp_size, mvs_rows);
     for (int sb_col = 0; sb_col < mvs_cols; sb_col += sb_tmvp_size) {
       const int start_col = sb_col;
       const int end_col = AVMMIN(sb_col + sb_tmvp_size, mvs_cols);
-      int_mv row_out[2][MAX_SB_TMVP_SIZE];
-      int cur_out = 0;
-      int prev_out = -1;
-      int prev_row = -1;
-      for (int row = start_row; row < end_row; row += sample) {
-        const int i0 = row - sample;
-        const int i1 = row + sample;
-        int_mv *const out = row_out[cur_out];
-        for (int col = start_col; col < end_col;) {
-#if defined(__ARM_NEON)
-          if (sample == 1 && col > start_col && col + 4 < end_col &&
-              i0 >= start_row && i1 < end_row) {
-            if (tip_filter_five_neighbor_vec(cm, row, i0, i1, col, out,
-                                             col - sb_col)) {
-              col += 4;
-              continue;
-            }
-          }
-#endif
-          const int j0 = col - sample;
-          const int j1 = col + sample;
-          int weights = 0;
-          int sum_mv_row = 0;
-          int sum_mv_col = 0;
-          if (cm->tpl_mvs_rows[row][col].mfmv0.as_int != INVALID_MV) {
-            weights++;
-            sum_mv_row += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.row;
-            sum_mv_col += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.col;
-          }
-
-          if (i0 >= start_row) {
-            if (cm->tpl_mvs_rows[i0][col].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.col;
-            }
-          }
-
-          if (i1 < end_row) {
-            if (cm->tpl_mvs_rows[i1][col].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.col;
-            }
-          }
-
-          if (j0 >= start_col) {
-            if (cm->tpl_mvs_rows[row][j0].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.col;
-            }
-          }
-
-          if (j1 < end_col) {
-            if (cm->tpl_mvs_rows[row][j1].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.col;
-            }
-          }
-
-          const int col_offset = col - sb_col;
-          if (weights) {
-            const int scale_factor = weight_div_mult[weights];
-            const int64_t scale_mv_row = (int64_t)sum_mv_row * scale_factor;
-            const int64_t scale_mv_col = (int64_t)sum_mv_col * scale_factor;
-            out[col_offset].as_mv.row =
-                (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_row,
-                                                                DIV_SHIFT_BITS);
-            out[col_offset].as_mv.col =
-                (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_col,
-                                                                DIV_SHIFT_BITS);
-          } else {
-            out[col_offset].as_int = INVALID_MV;
-          }
-          col += sample;
-        }
-        if (prev_out >= 0) {
-          const int_mv *const prev = row_out[prev_out];
-          for (int col = start_col; col < end_col; col += sample) {
-            cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
-                prev[col - sb_col].as_int;
-          }
-        }
-        prev_out = cur_out;
-        prev_row = row;
-        cur_out ^= 1;
-      }
-      if (prev_out >= 0) {
-        const int_mv *const prev = row_out[prev_out];
-        for (int col = start_col; col < end_col; col += sample) {
-          cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
-              prev[col - sb_col].as_int;
-        }
-      }
+      tip_blk_average_filter_mv_sb(cm, sample, start_row, end_row, start_col,
+                                   end_col);
     }
   }
+}
+
+int av2_tip_motion_field_sb_geom(const AV2_COMMON *cm, int *mvs_rows,
+                                 int *mvs_cols, int *sb_tmvp_size) {
+  if (cm == NULL || cm->tmvp_sample_step <= 0 || mvs_rows == NULL ||
+      mvs_cols == NULL || sb_tmvp_size == NULL) {
+    return 0;
+  }
+  int mvs_stride = 0;
+  compute_tmvp_mi_info(cm, mvs_rows, mvs_cols, &mvs_stride, sb_tmvp_size);
+  return *sb_tmvp_size > 0;
+}
+
+void av2_tip_process_motion_field_sb(AV2_COMMON *cm, int start_row,
+                                     int end_row, int start_col,
+                                     int end_col) {
+  const int sample = cm->tmvp_sample_step;
+  if (sample <= 0 || start_row >= end_row || start_col >= end_col) return;
+  tip_fill_motion_field_holes_sb(cm, sample, start_row, end_row, start_col,
+                                 end_col);
+  tip_blk_average_filter_mv_sb(cm, sample, start_row, end_row, start_col,
+                               end_col);
 }
 
 static void tip_config_tip_parameter(AV2_COMMON *cm) {
@@ -563,7 +635,6 @@ static void tip_config_tip_parameter(AV2_COMMON *cm) {
 
 void av2_setup_tip_motion_field(AV2_COMMON *cm) {
   if (cm->features.tip_frame_mode) {
-    ++tip_motion_field_revision;
     tip_config_tip_parameter(cm);
     tip_temporal_scale_motion_field(cm, cm->tip_ref.ref_frames_offset);
     if (cm->features.allow_tip_hole_fill) {
@@ -654,6 +725,26 @@ static void enc_decide_tip_mode(AV2_COMMON *cm) {
     tip_ref->ref_frame[0] = NONE_FRAME;
     tip_ref->ref_frame[1] = NONE_FRAME;
   }
+}
+
+int av2_enc_tip_prepare_motion_field(AV2_COMMON *cm) {
+  enc_decide_tip_mode(cm);
+  if (!cm->features.tip_frame_mode) return 0;
+  tip_config_tip_parameter(cm);
+  return 1;
+}
+
+void av2_enc_tip_fill_smooth_motion_field(AV2_COMMON *cm) {
+  if (cm->features.allow_tip_hole_fill) {
+    tip_fill_motion_field_holes(cm);
+    tip_blk_average_filter_mv(cm);
+  }
+}
+
+void av2_enc_tip_finish_motion_field(AV2_COMMON *cm) {
+  av2_fill_tpl_mvs_sample_gap(cm);
+  cm->features.use_optflow_tip =
+      cm->features.tip_frame_mode && cm->has_both_sides_refs;
 }
 
 void av2_enc_setup_tip_motion_field(AV2_COMMON *cm) {
@@ -1131,11 +1222,11 @@ static AVM_INLINE void tip_component_setup_dst_planes(
 }
 
 static void tip_setup_tip_frame_row_planes(
-    AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row, int blk_col_start,
-    int blk_row_end, int blk_col_end, int mvs_stride, int unit_blk_size,
-    int max_allow_blk_size, uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
-    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
-    int plane_start, int plane_end) {
+    TipSearchCtx *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
+    int blk_col_start, int blk_row_end, int blk_col_end, int mvs_stride,
+    int unit_blk_size, int max_allow_blk_size, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst, CalcSubpelParamsFunc calc_subpel_params_func,
+    int copy_refined_mvs, int plane_start, int plane_end) {
   TIP *tip_ref = &cm->tip_ref;
   const TPL_MV_REF *tpl_mvs_base = cm->tpl_mvs;
   int enable_tip_refinemv = cm->seq_params.enable_tip_refinemv;
@@ -1144,13 +1235,25 @@ static void tip_setup_tip_frame_row_planes(
   memset(zero_mv, 0, sizeof(zero_mv));
 
   const int step = (unit_blk_size >> TMVP_MI_SZ_LOG2);
-  const int use_proj_cache = tip_proj_cache_prepare(cm, mvs_stride);
+  const int ctx_valid = tip_search_ctx_validate(search_ctx, cm, mvs_stride);
+  int use_proj_cache = 0;
+  if (ctx_valid && search_ctx->mv != NULL &&
+      search_ctx->row_ready != NULL && blk_row >= 0 &&
+      blk_row < search_ctx->rows) {
+    if (__atomic_load_n(&search_ctx->row_ready[blk_row], __ATOMIC_ACQUIRE) ==
+        0) {
+      tip_search_ctx_build_proj_row(search_ctx, blk_row);
+    }
+    use_proj_cache = 1;
+  }
   const int use_same_mv = is_tip_mv_refinement_disabled_for_unit_size_16x16(
       unit_blk_size, enable_tip_refinemv, cm->features.tip_frame_mode);
   const int use_width_cache =
-      use_same_mv &&
-      tip_width_cache_prepare(cm, mvs_stride, blk_col_end, unit_blk_size,
-                              max_allow_blk_size);
+      use_same_mv && ctx_valid && search_ctx->width != NULL &&
+      search_ctx->width_valid &&
+      search_ctx->width_blk_col_end == blk_col_end &&
+      search_ctx->width_unit_blk_size == unit_blk_size &&
+      search_ctx->width_max_allow_blk_size == max_allow_blk_size;
   for (int blk_col = blk_col_start; blk_col < blk_col_end; blk_col += step) {
     const int tpl_offset = blk_row * mvs_stride;
     const TPL_MV_REF *tpl_mvs = tpl_mvs_base + tpl_offset;
@@ -1162,8 +1265,7 @@ static void tip_setup_tip_frame_row_planes(
     if (use_same_mv) {
       if (use_width_cache) {
         uint8_t *const cached_width =
-            tip_width_cache.width +
-            (size_t)blk_row * tip_width_cache.stride + blk_col;
+            search_ctx->width + (size_t)blk_row * search_ctx->stride + blk_col;
         if (*cached_width == 0) {
           *cached_width = (uint8_t)get_tip_block_width_with_same_mv(
               cm, tpl_mvs, unit_blk_size, blk_col, blk_col_end,
@@ -1181,8 +1283,8 @@ static void tip_setup_tip_frame_row_planes(
     MV mv[2];
     const MV *proj = NULL;
     if (use_proj_cache) {
-      proj = tip_proj_cache.mv +
-             ((size_t)blk_row * tip_proj_cache.stride + blk_col) * 2;
+      proj = search_ctx->mv +
+             ((size_t)blk_row * search_ctx->stride + blk_col) * 2;
       if (proj[0].row == INT32_MIN) proj = NULL;
     }
     if (use_proj_cache) {
@@ -1292,6 +1394,19 @@ static void tip_setup_tip_frame_row_planes(
   }
 }
 
+void av2_tip_setup_tip_frame_row_ctx(
+    void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
+    int blk_col_start, int blk_row_end, int blk_col_end, int mvs_stride,
+    int unit_blk_size, int max_allow_blk_size, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst, CalcSubpelParamsFunc calc_subpel_params_func,
+    int copy_refined_mvs, int plane_start, int plane_end) {
+  tip_setup_tip_frame_row_planes(
+      (TipSearchCtx *)search_ctx, cm, xd, blk_row, blk_col_start, blk_row_end,
+      blk_col_end, mvs_stride, unit_blk_size, max_allow_blk_size, mc_buf,
+      tmp_conv_dst, calc_subpel_params_func, copy_refined_mvs, plane_start,
+      plane_end);
+}
+
 void av2_tip_setup_tip_frame_row(AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
                                  int blk_col_start, int blk_row_end,
                                  int blk_col_end, int mvs_stride,
@@ -1300,29 +1415,38 @@ void av2_tip_setup_tip_frame_row(AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row,
                                  CalcSubpelParamsFunc calc_subpel_params_func,
                                  int copy_refined_mvs) {
   tip_setup_tip_frame_row_planes(
-      cm, xd, blk_row, blk_col_start, blk_row_end, blk_col_end, mvs_stride,
-      unit_blk_size, max_allow_blk_size, mc_buf, tmp_conv_dst,
+      NULL, cm, xd, blk_row, blk_col_start, blk_row_end, blk_col_end,
+      mvs_stride, unit_blk_size, max_allow_blk_size, mc_buf, tmp_conv_dst,
       calc_subpel_params_func, copy_refined_mvs, 0, av2_num_planes(cm));
 }
 
 // Frame processing for TIP
 static void tip_setup_tip_frame_plane(
-    AV2_COMMON *cm, MACROBLOCKD *xd, int blk_row_start, int blk_col_start,
-    int blk_row_end, int blk_col_end, int mvs_stride, int unit_blk_size,
-    int max_allow_blk_size, uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
+    TipSearchCtx *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd,
+    int blk_row_start, int blk_col_start, int blk_row_end, int blk_col_end,
+    int mvs_stride, int unit_blk_size, int max_allow_blk_size,
+    uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
     CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
     int plane_start, int plane_end) {
   const int step = (unit_blk_size >> TMVP_MI_SZ_LOG2);
   for (int blk_row = blk_row_start; blk_row < blk_row_end; blk_row += step) {
     tip_setup_tip_frame_row_planes(
-        cm, xd, blk_row, blk_col_start, blk_row_end, blk_col_end, mvs_stride,
-        unit_blk_size, max_allow_blk_size, mc_buf, tmp_conv_dst,
+        search_ctx, cm, xd, blk_row, blk_col_start, blk_row_end, blk_col_end,
+        mvs_stride, unit_blk_size, max_allow_blk_size, mc_buf, tmp_conv_dst,
         calc_subpel_params_func, copy_refined_mvs, plane_start, plane_end);
   }
 }
 
-void av2_setup_tip_frame_plane_range(
-    AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
+static int tip_unit_blk_size_for_frame(const AV2_COMMON *cm) {
+  return (get_unit_bsize_for_tip_frame(
+              cm->features.tip_frame_mode, cm->tip_interp_filter,
+              cm->seq_params.enable_tip_refinemv) == BLOCK_16X16)
+             ? 16
+             : 8;
+}
+
+void av2_setup_tip_frame_plane_range_ctx(
+    void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
     CONV_BUF_TYPE *tmp_conv_dst,
     CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
     int plane_start, int plane_end, int extend_borders) {
@@ -1330,12 +1454,13 @@ void av2_setup_tip_frame_plane_range(
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int mvs_cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
-  int unit_blk_size = (get_unit_bsize_for_tip_frame(
-                           cm->features.tip_frame_mode, cm->tip_interp_filter,
-                           cm->seq_params.enable_tip_refinemv) == BLOCK_16X16)
-                          ? 16
-                          : 8;
-  tip_setup_tip_frame_plane(cm, xd, 0, 0, mvs_rows, mvs_cols, mvs_cols,
+  const int unit_blk_size = tip_unit_blk_size_for_frame(cm);
+  TipSearchCtx *const ctx = (TipSearchCtx *)search_ctx;
+  if (tip_search_ctx_validate(ctx, cm, mvs_cols)) {
+    tip_search_ctx_prepare_width(ctx, mvs_cols, unit_blk_size,
+                                 MAX_BLOCK_SIZE_WITH_SAME_MV);
+  }
+  tip_setup_tip_frame_plane(ctx, cm, xd, 0, 0, mvs_rows, mvs_cols, mvs_cols,
                             unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, mc_buf,
                             tmp_conv_dst, calc_subpel_params_func,
                             copy_refined_mvs, plane_start, plane_end);
@@ -1344,6 +1469,30 @@ void av2_setup_tip_frame_plane_range(
     avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf, av2_num_planes(cm),
                              cm->decoding);
   }
+}
+
+void av2_setup_tip_frame_plane_range(
+    AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end, int extend_borders) {
+  const int mvs_cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  void *const search_ctx = av2_tip_enc_search_ctx_create(cm, mvs_cols);
+  av2_setup_tip_frame_plane_range_ctx(
+      search_ctx, cm, xd, mc_buf, tmp_conv_dst, calc_subpel_params_func,
+      copy_refined_mvs, plane_start, plane_end, extend_borders);
+  av2_tip_enc_search_ctx_destroy(search_ctx);
+}
+
+void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm,
+                             MACROBLOCKD *xd, uint16_t **mc_buf,
+                             CONV_BUF_TYPE *tmp_conv_dst,
+                             CalcSubpelParamsFunc calc_subpel_params_func,
+                             int copy_refined_mvs) {
+  av2_setup_tip_frame_plane_range_ctx(
+      search_ctx, cm, xd, mc_buf, tmp_conv_dst, calc_subpel_params_func,
+      copy_refined_mvs, 0, av2_num_planes(cm), 1);
 }
 
 void av2_setup_tip_frame(AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,

@@ -2268,32 +2268,246 @@ static AVM_INLINE int could_tip_mode_be_selected(AV2_COMP *const cpi) {
   return 0;
 }
 
+#include "av2/encoder/lfmt.h"
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
+void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride);
+void av2_tip_enc_search_ctx_destroy(void *search_ctx);
+void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd,
+                             uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
+                             CalcSubpelParamsFunc calc_subpel_params_func,
+                             int copy_refined_mvs);
+void av2_tip_scale_motion_field_rows(AV2_COMMON *cm, int blk_row_start,
+                                     int blk_row_end, int ref_frames_offset);
+int av2_enc_tip_prepare_motion_field(AV2_COMMON *cm);
+void av2_enc_tip_fill_smooth_motion_field(AV2_COMMON *cm);
+void av2_enc_tip_finish_motion_field(AV2_COMMON *cm);
+int av2_tip_motion_field_sb_geom(const AV2_COMMON *cm, int *mvs_rows,
+                                 int *mvs_cols, int *sb_tmvp_size);
+void av2_tip_process_motion_field_sb(AV2_COMMON *cm, int start_row,
+                                     int end_row, int start_col, int end_col);
+
+typedef struct TipWeightSlot {
+  AV2_COMMON *cm;
+  RefCntBuffer tip_ref_buf;
+  DECLARE_ALIGNED(32, MACROBLOCKD, xd);
+  CONV_BUF_TYPE *tmp_conv_dst;
+  int *opfl_vxy_bufs;
+  int16_t *opfl_gxy_bufs;
+  uint16_t *opfl_dst_bufs;
+  void *search_ctx;
+} TipWeightSlot;
+
+typedef struct TipWeightJob {
+  AV2_COMP *cpi;
+  const MACROBLOCKD *base_xd;
+  TipWeightSlot *slots;
+  int64_t sse[MAX_TIP_WTD_NUM];
+  int next_wtd;
+} TipWeightJob;
+
+typedef struct TipWeightArg {
+  TipWeightJob *job;
+  int slot;
+} TipWeightArg;
+
+static void tip_weight_lfmt_qos(void) {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+static int tip_weight_slot_init(TipWeightSlot *slot, AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  slot->cm = (AV2_COMMON *)avm_malloc(sizeof(*slot->cm));
+  if (slot->cm == NULL) return 0;
+  memcpy(slot->cm, cm, sizeof(*slot->cm));
+  memset(&slot->tip_ref_buf, 0, sizeof(slot->tip_ref_buf));
+  if (avm_alloc_frame_buffer_uncleared(
+          &slot->tip_ref_buf.buf, cm->width, cm->height,
+          cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
+          cpi->oxcf.border_in_pixels, cm->features.byte_alignment, false)) {
+    return 0;
+  }
+  slot->tip_ref_buf.frame_type = INTER_FRAME;
+  slot->cm->tip_ref.tip_frame = &slot->tip_ref_buf;
+  slot->tmp_conv_dst = (CONV_BUF_TYPE *)avm_memalign(
+      32, MAX_SB_SIZE * MAX_SB_SIZE * sizeof(*slot->tmp_conv_dst));
+  slot->opfl_vxy_bufs = (int *)avm_memalign(
+      32, N_OF_OFFSETS * 4 * sizeof(*slot->opfl_vxy_bufs));
+  slot->opfl_gxy_bufs = (int16_t *)avm_memalign(
+      32, MAX_SB_SQUARE * 4 * sizeof(*slot->opfl_gxy_bufs));
+  slot->opfl_dst_bufs = (uint16_t *)avm_memalign(
+      32, MAX_SB_SQUARE * 2 * sizeof(*slot->opfl_dst_bufs));
+  if (slot->tmp_conv_dst == NULL || slot->opfl_vxy_bufs == NULL ||
+      slot->opfl_gxy_bufs == NULL || slot->opfl_dst_bufs == NULL) {
+    return 0;
+  }
+  slot->search_ctx = av2_tip_enc_search_ctx_create(
+      slot->cm, ROUND_POWER_OF_TWO(slot->cm->mi_params.mi_cols,
+                                   TMVP_SHIFT_BITS));
+  return slot->search_ctx != NULL;
+}
+
+static void tip_weight_slot_destroy(TipWeightSlot *slot) {
+  if (slot == NULL) return;
+  av2_tip_enc_search_ctx_destroy(slot->search_ctx);
+  slot->search_ctx = NULL;
+  avm_free(slot->tmp_conv_dst);
+  avm_free(slot->opfl_vxy_bufs);
+  avm_free(slot->opfl_gxy_bufs);
+  avm_free(slot->opfl_dst_bufs);
+  slot->tmp_conv_dst = NULL;
+  slot->opfl_vxy_bufs = NULL;
+  slot->opfl_gxy_bufs = NULL;
+  slot->opfl_dst_bufs = NULL;
+  avm_free(slot->cm);
+  slot->cm = NULL;
+  avm_free_frame_buffer(&slot->tip_ref_buf.buf);
+  memset(&slot->tip_ref_buf, 0, sizeof(slot->tip_ref_buf));
+}
+
+static int tip_weight_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_weight_lfmt_qos();
+  TipWeightArg *const arg = (TipWeightArg *)arg1;
+  TipWeightJob *const job = arg->job;
+  TipWeightSlot *const slot = &job->slots[arg->slot];
+  AV2_COMMON *const cm = slot->cm;
+  const YV12_BUFFER_CONFIG *const source = job->cpi->source;
+  for (;;) {
+    const int idx =
+        __atomic_fetch_add(&job->next_wtd, 1, __ATOMIC_RELAXED);
+    if (idx >= MAX_TIP_WTD_NUM) break;
+    cm->tip_global_wtd_index = (int8_t)idx;
+    slot->xd = *job->base_xd;
+    slot->xd.tmp_conv_dst = slot->tmp_conv_dst;
+    slot->xd.opfl_vxy_bufs = slot->opfl_vxy_bufs;
+    slot->xd.opfl_gxy_bufs = slot->opfl_gxy_bufs;
+    slot->xd.opfl_dst_bufs = slot->opfl_dst_bufs;
+    av2_setup_tip_frame_ctx(slot->search_ctx, cm, &slot->xd, NULL,
+                            slot->tmp_conv_dst, av2_enc_calc_subpel_params,
+                            0 /* copy_refined_mvs */);
+    const YV12_BUFFER_CONFIG *const tip_buf = &slot->tip_ref_buf.buf;
+    int64_t this_sse = avm_highbd_get_y_sse(source, tip_buf);
+    this_sse += avm_highbd_sse(source->u_buffer, source->uv_stride,
+                               tip_buf->u_buffer, tip_buf->uv_stride,
+                               source->uv_width, source->uv_height);
+    this_sse += avm_highbd_sse(source->v_buffer, source->uv_stride,
+                               tip_buf->v_buffer, tip_buf->uv_stride,
+                               source->uv_width, source->uv_height);
+    job->sse[idx] = this_sse;
+  }
+  return 1;
+}
+
+static int tip_weighted_trial_parallel(AV2_COMP *cpi, int8_t *best_wtd_index) {
+  AV2_COMMON *const cm = &cpi->common;
+  const int nthreads = av2_lfmt_num_workers(cpi);
+  if (nthreads <= 1) return 0;
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (workers == NULL) return 0;
+  const size_t pixels = (size_t)cm->width * (size_t)cm->height;
+  const size_t frame_bytes = pixels * 3 * 2;
+  const size_t slot_bytes =
+      frame_bytes + sizeof(AV2_COMMON) + sizeof(TipWeightSlot);
+  const size_t budget = (size_t)64 << 20;
+  int max_slots = (int)(budget / (slot_bytes ? slot_bytes : 1));
+  if (max_slots < 2) return 0;
+  if (max_slots > MAX_TIP_WTD_NUM) max_slots = MAX_TIP_WTD_NUM;
+  int num_slots = AVMMIN(nthreads, max_slots);
+  if (num_slots < 2) return 0;
+  if (num_slots > MAX_NUM_THREADS) num_slots = MAX_NUM_THREADS;
+  TipWeightSlot *const slots = (TipWeightSlot *)avm_memalign(
+      32, (size_t)num_slots * sizeof(*slots));
+  if (slots == NULL) return 0;
+  memset(slots, 0, (size_t)num_slots * sizeof(*slots));
+  int ok = 1;
+  for (int i = 0; i < num_slots; ++i) {
+    if (!tip_weight_slot_init(&slots[i], cpi)) {
+      ok = 0;
+      break;
+    }
+  }
+  if (!ok) {
+    for (int i = 0; i < num_slots; ++i) tip_weight_slot_destroy(&slots[i]);
+    avm_free(slots);
+    return 0;
+  }
+  TipWeightJob job;
+  memset(&job, 0, sizeof(job));
+  job.cpi = cpi;
+  job.base_xd = &cpi->td.mb.e_mbd;
+  job.slots = slots;
+  for (int i = 0; i < MAX_TIP_WTD_NUM; ++i) job.sse[i] = INT64_MAX;
+  const int n_aux = num_slots - 1;
+  TipWeightArg args[MAX_NUM_THREADS];
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    args[i].job = &job;
+    args[i].slot = i + 1;
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_weight_worker_hook;
+    worker->data1 = &args[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  TipWeightArg main_arg;
+  main_arg.job = &job;
+  main_arg.slot = 0;
+  tip_weight_worker_hook(&main_arg, NULL);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP weight trial worker failed");
+    }
+  }
+  int64_t best_sse = INT64_MAX;
+  int8_t best_idx = 0;
+  for (int i = 0; i < MAX_TIP_WTD_NUM; ++i) {
+    if (job.sse[i] < best_sse) {
+      best_sse = job.sse[i];
+      best_idx = (int8_t)i;
+    }
+  }
+  *best_wtd_index = best_idx;
+  for (int i = 0; i < num_slots; ++i) tip_weight_slot_destroy(&slots[i]);
+  avm_free(slots);
+  return 1;
+}
+
 static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
   ThreadData *const td = &cpi->td;
   AV2_COMMON *const cm = &cpi->common;
   if (cm->features.tip_frame_mode) {
+    void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
+        cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
     if (is_unequal_weighted_tip_allowed(cm)) {
-      int64_t best_sse = INT64_MAX;
       int8_t best_wtd_index = 0;
-      YV12_BUFFER_CONFIG *tip_frame_buf = &cm->tip_ref.tip_frame->buf;
-      for (int8_t wtd_index = 0; wtd_index < MAX_TIP_WTD_NUM; wtd_index++) {
-        cm->tip_global_wtd_index = wtd_index;
-        av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                            av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-        );
+      if (!tip_weighted_trial_parallel(cpi, &best_wtd_index)) {
+        int64_t best_sse = INT64_MAX;
+        YV12_BUFFER_CONFIG *tip_frame_buf = &cm->tip_ref.tip_frame->buf;
+        for (int8_t wtd_index = 0; wtd_index < MAX_TIP_WTD_NUM; wtd_index++) {
+          cm->tip_global_wtd_index = wtd_index;
+          av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                                  td->mb.tmp_conv_dst,
+                                  av2_enc_calc_subpel_params,
+                                  0 /* copy_refined_mvs */);
 
-        int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
-        this_sse +=
-            avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
-                           tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
-                           cpi->source->uv_width, cpi->source->uv_height);
-        this_sse +=
-            avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
-                           tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
-                           cpi->source->uv_width, cpi->source->uv_height);
-        if (this_sse < best_sse) {
-          best_wtd_index = wtd_index;
-          best_sse = this_sse;
+          int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
+          this_sse +=
+              avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
+                             tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
+                             cpi->source->uv_width, cpi->source->uv_height);
+          this_sse +=
+              avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
+                             tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
+                             cpi->source->uv_width, cpi->source->uv_height);
+          if (this_sse < best_sse) {
+            best_wtd_index = wtd_index;
+            best_sse = this_sse;
+          }
         }
       }
       cm->tip_global_wtd_index = best_wtd_index;
@@ -2301,9 +2515,159 @@ static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
       cm->tip_global_wtd_index = 0;
     }
 
-    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                        av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-    );
+    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                            0 /* copy_refined_mvs */);
+    av2_tip_enc_search_ctx_destroy(tip_search_ctx);
+  }
+}
+
+typedef struct TipScaleJob {
+  AV2_COMMON *cm;
+  int ref_frames_offset;
+  int mvs_rows;
+  int band_rows;
+  int num_bands;
+  int next_band;
+} TipScaleJob;
+
+static int tip_scale_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_weight_lfmt_qos();
+  TipScaleJob *const job = (TipScaleJob *)arg1;
+  for (;;) {
+    const int band =
+        __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (band >= job->num_bands) break;
+    const int start = band * job->band_rows;
+    const int end = AVMMIN(start + job->band_rows, job->mvs_rows);
+    if (start < end) {
+      av2_tip_scale_motion_field_rows(job->cm, start, end,
+                                      job->ref_frames_offset);
+    }
+  }
+  return 1;
+}
+
+static void tip_scale_motion_field_parallel(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int ref_frames_offset = cm->tip_ref.ref_frames_offset;
+  if (mvs_rows <= 0) return;
+  const int nthreads = av2_lfmt_num_workers(cpi);
+  AVxWorker *workers = NULL;
+  if (nthreads > 1) workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (nthreads <= 1 || workers == NULL || mvs_rows == 1) {
+    av2_tip_scale_motion_field_rows(cm, 0, mvs_rows, ref_frames_offset);
+    return;
+  }
+  int band_rows = (mvs_rows + nthreads * 3 - 1) / (nthreads * 3);
+  if (band_rows < 1) band_rows = 1;
+  const int num_bands = (mvs_rows + band_rows - 1) / band_rows;
+  TipScaleJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.ref_frames_offset = ref_frames_offset;
+  job.mvs_rows = mvs_rows;
+  job.band_rows = band_rows;
+  job.num_bands = num_bands;
+  job.next_band = 0;
+  const int n_aux = AVMMIN(nthreads - 1, num_bands - 1);
+  if (n_aux < 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_scale_worker_hook;
+    worker->data1 = &job;
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  tip_scale_worker_hook(&job, NULL);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP motion-field scale worker failed");
+    }
+  }
+}
+
+typedef struct TipFillJob {
+  AV2_COMMON *cm;
+  int sb_rows;
+  int sb_cols;
+  int sb_tmvp_size;
+  int mvs_rows;
+  int mvs_cols;
+  int num_sbs;
+  int next_sb;
+} TipFillJob;
+
+static int tip_fill_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_weight_lfmt_qos();
+  TipFillJob *const job = (TipFillJob *)arg1;
+  for (;;) {
+    const int idx =
+        __atomic_fetch_add(&job->next_sb, 1, __ATOMIC_RELAXED);
+    if (idx >= job->num_sbs) break;
+    const int sb_row_idx = idx / job->sb_cols;
+    const int sb_col_idx = idx - sb_row_idx * job->sb_cols;
+    const int start_row = sb_row_idx * job->sb_tmvp_size;
+    const int end_row = AVMMIN(start_row + job->sb_tmvp_size, job->mvs_rows);
+    const int start_col = sb_col_idx * job->sb_tmvp_size;
+    const int end_col = AVMMIN(start_col + job->sb_tmvp_size, job->mvs_cols);
+    av2_tip_process_motion_field_sb(job->cm, start_row, end_row, start_col,
+                                    end_col);
+  }
+  return 1;
+}
+
+static void tip_fill_smooth_motion_field_parallel(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (!cm->features.allow_tip_hole_fill) return;
+  int mvs_rows = 0;
+  int mvs_cols = 0;
+  int sb_tmvp_size = 0;
+  if (!av2_tip_motion_field_sb_geom(cm, &mvs_rows, &mvs_cols,
+                                    &sb_tmvp_size)) {
+    av2_enc_tip_fill_smooth_motion_field(cm);
+    return;
+  }
+  const int sb_rows = (mvs_rows + sb_tmvp_size - 1) / sb_tmvp_size;
+  const int sb_cols = (mvs_cols + sb_tmvp_size - 1) / sb_tmvp_size;
+  const int num_sbs = sb_rows * sb_cols;
+  const int nthreads = av2_lfmt_num_workers(cpi);
+  AVxWorker *workers = NULL;
+  if (num_sbs > 1 && nthreads > 1) workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (num_sbs <= 1 || nthreads <= 1 || workers == NULL) {
+    av2_enc_tip_fill_smooth_motion_field(cm);
+    return;
+  }
+  TipFillJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.sb_rows = sb_rows;
+  job.sb_cols = sb_cols;
+  job.sb_tmvp_size = sb_tmvp_size;
+  job.mvs_rows = mvs_rows;
+  job.mvs_cols = mvs_cols;
+  job.num_sbs = num_sbs;
+  job.next_sb = 0;
+  const int n_aux = AVMMIN(nthreads - 1, num_sbs - 1);
+  if (n_aux < 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_fill_worker_hook;
+    worker->data1 = &job;
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  tip_fill_worker_hook(&job, NULL);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP motion-field fill worker failed");
+    }
   }
 }
 
@@ -2319,8 +2683,10 @@ static AVM_INLINE void av2_enc_setup_tip_frame(AV2_COMP *cpi) {
 #if CONFIG_COLLECT_COMPONENT_TIMING
       start_timing(cpi, av2_enc_setup_tip_frame_time);
 #endif
-      av2_enc_setup_tip_motion_field(cm);
-      if (cm->features.tip_frame_mode) {
+      if (av2_enc_tip_prepare_motion_field(cm)) {
+        tip_scale_motion_field_parallel(cpi);
+        tip_fill_smooth_motion_field_parallel(cpi);
+        av2_enc_tip_finish_motion_field(cm);
         decide_tip_setting_and_setup_tip_frame(cpi);
       }
 #if CONFIG_COLLECT_COMPONENT_TIMING

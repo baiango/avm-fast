@@ -236,6 +236,8 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
 #define CDEF_DUAL_PARALLEL_WORK (16 * 1024)
 #define CDEF_DUAL_LANE_GRAIN (4 * 1024)
 #define CDEF_EVAL_MIN_WORK (8 * 1024)
+#define CDEF_PRUNE_MIN_ROWS 64
+#define CDEF_PRUNE_MIN_STRENGTHS 16
 
 typedef struct {
   uint64_t best_tot_mse;
@@ -1599,6 +1601,125 @@ static int cdef_refine_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+typedef struct {
+  const uint64_t (*mse)[TOTAL_STRENGTHS];
+  int row_begin;
+  int row_end;
+  int total_strengths;
+  int slot;
+} CdefPruneTask;
+
+typedef struct {
+  const CdefPruneTask *tasks;
+  uint64_t *masks;
+  int num_tasks;
+  int next_task;
+} CdefPruneBatch;
+
+static int cdef_prune_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefPruneBatch *const batch = (CdefPruneBatch *)arg1;
+  for (;;) {
+    const int tid = __atomic_fetch_add(&batch->next_task, 1, __ATOMIC_RELAXED);
+    if (tid >= batch->num_tasks) break;
+    const CdefPruneTask *const task = &batch->tasks[tid];
+    uint64_t local[TOTAL_STRENGTHS];
+    memset(local, 0, sizeof(local));
+    const int total = task->total_strengths;
+    for (int j2 = 1; j2 < total; ++j2) {
+      const int class2 = j2 < 4;
+      uint64_t mask = 0;
+      for (int j1 = 0; j1 < j2; ++j1) {
+        if ((j1 < 4) == class2) mask |= (uint64_t)1 << j1;
+      }
+      local[j2] = mask;
+    }
+    const uint64_t (*const mse)[TOTAL_STRENGTHS] = task->mse;
+    for (int s = task->row_begin; s < task->row_end; ++s) {
+      const uint64_t *const row = mse[s];
+      int any_alive = 0;
+      for (int j2 = 1; j2 < total; ++j2) {
+        uint64_t m = local[j2];
+        if (!m) continue;
+        any_alive = 1;
+        const uint64_t v2 = row[j2];
+        uint64_t keep = 0;
+        while (m) {
+          const int j1 = __builtin_ctzll(m);
+          const uint64_t bit = (uint64_t)1 << j1;
+          if (row[j1] <= v2) keep |= bit;
+          m &= ~bit;
+        }
+        local[j2] = keep;
+      }
+      if (!any_alive) break;
+    }
+    memcpy(batch->masks + (size_t)tid * TOTAL_STRENGTHS, local,
+           (size_t)total * sizeof(uint64_t));
+  }
+  return 1;
+}
+
+static void prune_dominated_strengths_pair_mt(
+    AV2_COMP *cpi, const uint64_t (*mse0)[TOTAL_STRENGTHS],
+    const uint64_t (*mse1)[TOTAL_STRENGTHS], int sb_count,
+    int total_strengths, int lfmt_threads, uint8_t *keep0, uint8_t *keep1) {
+  int bands = lfmt_threads < sb_count ? lfmt_threads : sb_count;
+  if (bands < 1) bands = 1;
+  const int num_tasks = 2 * bands;
+  CdefPruneTask *tasks = (CdefPruneTask *)avm_malloc(
+      (size_t)num_tasks * sizeof(*tasks));
+  uint64_t *masks = (uint64_t *)avm_malloc(
+      (size_t)num_tasks * TOTAL_STRENGTHS * sizeof(*masks));
+  for (int plane = 0; plane < 2; ++plane) {
+    for (int b = 0; b < bands; ++b) {
+      CdefPruneTask *const t = &tasks[plane * bands + b];
+      t->mse = plane == 0 ? mse0 : mse1;
+      t->row_begin = (b * sb_count) / bands;
+      t->row_end = ((b + 1) * sb_count) / bands;
+      t->total_strengths = total_strengths;
+      t->slot = plane * bands + b;
+    }
+  }
+  CdefPruneBatch batch;
+  batch.tasks = tasks;
+  batch.masks = masks;
+  batch.num_tasks = num_tasks;
+  batch.next_task = 0;
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+  if (workers != NULL) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < lfmt_threads; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = cdef_prune_worker_hook;
+      worker->data1 = &batch;
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    cdef_prune_worker_hook(&batch, NULL);
+    for (int i = 1; i < lfmt_threads; ++i) {
+      if (!winterface->sync(&workers[i - 1])) {
+        assert(0 && "AV2_LFMT CDEF prune worker failed");
+      }
+    }
+  } else {
+    cdef_prune_worker_hook(&batch, NULL);
+  }
+  uint8_t *keeps[2] = { keep0, keep1 };
+  for (int plane = 0; plane < 2; ++plane) {
+    for (int j2 = 0; j2 < total_strengths; ++j2) {
+      uint64_t mask = ~(uint64_t)0;
+      for (int b = 0; b < bands; ++b) {
+        mask &= masks[((size_t)plane * bands + b) * TOTAL_STRENGTHS + j2];
+      }
+      keeps[plane][j2] = mask == 0 ? 1 : 0;
+    }
+  }
+  avm_free(masks);
+  avm_free(tasks);
+}
+
 void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                      const YV12_BUFFER_CONFIG *ref, AV2_COMMON *cm,
                      MACROBLOCKD *xd,
@@ -2006,8 +2127,15 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   memset(&dual_cols, 0, sizeof(dual_cols));
   uint64_t *dual_buf = NULL;
   if (num_planes > 1) {
-    prune_dominated_strengths(mse[0], sb_count, total_strengths, keep0);
-    prune_dominated_strengths(mse[1], sb_count, total_strengths, keep1);
+    if (lfmt_threads > 1 && sb_count >= CDEF_PRUNE_MIN_ROWS &&
+        total_strengths >= CDEF_PRUNE_MIN_STRENGTHS) {
+      prune_dominated_strengths_pair_mt(cpi, mse[0], mse[1], sb_count,
+                                        total_strengths, lfmt_threads, keep0,
+                                        keep1);
+    } else {
+      prune_dominated_strengths(mse[0], sb_count, total_strengths, keep0);
+      prune_dominated_strengths(mse[1], sb_count, total_strengths, keep1);
+    }
     for (int j = 0; j < TOTAL_STRENGTHS; j++) {
       dual_cols.pos0[j] = -1;
       dual_cols.pos1[j] = -1;

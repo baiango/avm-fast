@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdint.h>
 
 #include "avm_mem/avm_mem.h"
@@ -237,7 +238,7 @@ static void get_palette_params(const MACROBLOCK *const x, int plane,
 // each pixel's context price is computed once and added to whichever
 // direction(s) signal it explicitly.
 static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
-                                     int *cost1) {
+                                     int *cost1, int predict_single) {
   const uint8_t *const color_map = param->color_map;
   const ColorCost color_cost = param->color_cost;
   const IdentityRowCost identity_row_cost = param->identity_row_cost;
@@ -258,9 +259,32 @@ static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
   for (int i = 0; i < cols; ++i)
     col_ctx[i] = (uint8_t)(i == 0 ? 3 : col_flag[i - 1]);
 
+  int skip0 = 0, skip1 = 0;
+  if (predict_single) {
+    // Count explicit color symbols per axis; when one axis needs under half as
+    // many, price only that direction for preliminary ranking. The final
+    // tokenization re-prices both directions.
+    int n0 = 0, n1 = 0;
+    for (int r = 0; r < rows; ++r) {
+      const int f = row_flag[r];
+      if (f == 2) continue;
+      n0 += (f == 1) ? (r == 0 ? 0 : 1) : (r == 0 ? cols - 1 : cols);
+    }
+    for (int c = 0; c < cols; ++c) {
+      const int f = col_flag[c];
+      if (f == 2) continue;
+      n1 += (f == 1) ? (c == 0 ? 0 : 1) : (c == 0 ? rows - 1 : rows);
+    }
+    if (2 * n0 < n1) {
+      skip1 = 1;
+    } else if (2 * n1 < n0) {
+      skip0 = 1;
+    }
+  }
+
   // Origin: identity-row flag only, no color symbol price.
-  dir0 += (*identity_row_cost)[3][row_flag[0]];
-  dir1 += (*identity_row_cost)[3][col_flag[0]];
+  if (!skip0) dir0 += (*identity_row_cost)[3][row_flag[0]];
+  if (!skip1) dir1 += (*identity_row_cost)[3][col_flag[0]];
 
   for (int r = 0; r < rows; ++r) {
     const int hflag = row_flag[r];
@@ -268,11 +292,13 @@ static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
     const int h_not_copy = row_flag[r] != 2;
     for (int c = 0; c < cols; ++c) {
       if (r == 0 && c == 0) continue;
-      const int h_charge_id = (c == 0);
-      const int h_charge_color = h_not_copy && (hflag == 0 || c == 0);
-      const int v_charge_id = (r == 0);
+      const int h_charge_id = !skip0 && (c == 0);
+      const int h_charge_color =
+          !skip0 && h_not_copy && (hflag == 0 || c == 0);
+      const int v_charge_id = !skip1 && (r == 0);
       const int vflag = col_flag[c];
-      const int v_charge_color = (col_flag[c] != 2) && (vflag == 0 || r == 0);
+      const int v_charge_color =
+          !skip1 && (col_flag[c] != 2) && (vflag == 0 || r == 0);
       int color_ctx = 0;
       int color_new_idx = 0;
       if (h_charge_color || v_charge_color) {
@@ -289,6 +315,8 @@ static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
         dir1 += (*color_cost)[palette_size_idx][color_ctx][color_new_idx];
     }
   }
+  if (skip1) dir1 = dir0;
+  if (skip0) dir0 = dir1;
   *cost0 = dir0;
   *cost1 = dir1;
 }
@@ -314,7 +342,9 @@ int av2_cost_color_map(const MACROBLOCK *const x, int plane, BLOCK_SIZE bsize,
 
   if (color_map_params.plane_width < 64 && color_map_params.plane_height < 64) {
     int dir0, dir1;
-    cost_color_map_both_dirs(&color_map_params, &dir0, &dir1);
+    const char *const e = getenv("AV2_R4_36");
+    const int predict_single = e != NULL && e[0] == '1' && e[1] == '\0';
+    cost_color_map_both_dirs(&color_map_params, &dir0, &dir1, predict_single);
     return AVMMIN(dir0, dir1);
   }
   // At the 64-pixel boundary direction zero is forced, so price only it.
@@ -331,7 +361,7 @@ void av2_tokenize_color_map(const MACROBLOCK *const x, int plane,
   int direction;
   if (color_map_params.plane_width < 64 && color_map_params.plane_height < 64) {
     int cost_dir0, cost_dir1;
-    cost_color_map_both_dirs(&color_map_params, &cost_dir0, &cost_dir1);
+    cost_color_map_both_dirs(&color_map_params, &cost_dir0, &cost_dir1, 0);
     direction = (cost_dir0 < cost_dir1) ? 0 : 1;
   } else {
     // Direction trials are discarded at the 64-pixel boundary; tokenize

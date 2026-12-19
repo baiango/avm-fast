@@ -220,6 +220,9 @@ typedef struct {
   int *lfmt_dgd_niv;
   size_t lfmt_dgd_alloc_size;
   int lfmt_dgd_plane;
+  // Per-worker linear-solver temporary storage for fused frame-filter fits.
+  double *lfmt_solve_tmpbuf;
+  size_t lfmt_solve_tmpbuf_stride;
   // Filter input override used by per-worker scratch contexts (NULL => the
   // shared reconstructed frame).
   uint16_t *filter_src;
@@ -326,6 +329,11 @@ typedef struct LfmtJob {
   RstUnitStats *sum_out;
   int sum_num_classes;
   int sum_num_feat;
+  // Fused class solve on the accumulation team (NULL => accumulation only).
+  WienerNonsepInfo *solve_filter;
+  const WienerNonsepInfo *solve_seed;
+  double *solve_tmpbufs;
+  size_t solve_tmpbuf_stride;
   // Statistics-gather work stealing: units are immutable and each writes its
   // own stats slot, so workers pull batches from this cursor in any order.
   DECLARE_ALIGNED(128, int, next_unit);
@@ -4116,7 +4124,88 @@ static int lfmt_weighted_sum_worker_hook(void *arg1, void *arg2) {
       }
     }
   }
+  if (job->solve_filter != NULL) {
+    const RestSearchCtxt *base = job->base;
+    const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+        base->cm->quant_params.base_qindex, base->plane != AVM_PLANE_Y);
+    WienerNonsepInfo private_filter = *job->solve_seed;
+    double *tmpbuf =
+        job->solve_tmpbufs + (size_t)idx * job->solve_tmpbuf_stride;
+    // Each class uses only its own A/b slices and taps; classes in this
+    // worker's range solve in the same order as the serial loop.
+    for (int c_id = c_begin; c_id < c_end; ++c_id) {
+      const int linsolve_successful =
+          compute_wienerns_filter_select_master_basic(
+              base, &private_filter, c_id, num_feat,
+              nsfilter_params->nsubsets - 1, sum_stats->A + c_id * stride_A,
+              num_feat, sum_stats->b + c_id * stride_b, tmpbuf,
+              nsfilter_params, 0);
+      int16_t *dst = nsfilter_taps(job->solve_filter, c_id);
+      if (!linsolve_successful) {
+        memset(dst, 0, num_feat * sizeof(*job->solve_filter->allfiltertaps));
+      } else {
+        memcpy(dst, nsfilter_taps(&private_filter, c_id),
+               num_feat * sizeof(*job->solve_filter->allfiltertaps));
+      }
+    }
+  }
   return 1;
+}
+
+static int lfmt_weighted_sum_active(const RestSearchCtxt *rsc, int num_units,
+                                    int num_classes, int num_feat) {
+  if (rsc->lfmt_nthreads <= 1 || num_units <= 1 || num_classes <= 1) return 0;
+  const int64_t matrix_bytes = (int64_t)num_units * num_classes * num_feat *
+                               num_feat * (int64_t)sizeof(double);
+  if (matrix_bytes < LFMT_WEIGHTED_SUM_MIN_BYTES) return 0;
+  int active = rsc->lfmt_nthreads;
+  if (active > num_classes) active = num_classes;
+  if (active > num_units) active = num_units;
+  return active > 1 ? active : 0;
+}
+
+static void lfmt_weighted_sum_dispatch(RestSearchCtxt *rsc,
+                                       RstUnitStats *sum_stats, int num_feat,
+                                       const RstUnitStats *units,
+                                       int num_units, int active,
+                                       WienerNonsepInfo *solve_filter,
+                                       const WienerNonsepInfo *solve_seed,
+                                       double *solve_tmpbufs,
+                                       size_t solve_tmpbuf_stride) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  LfmtJob job;
+  memset(&job, 0, sizeof(job));
+  job.kind = LFMT_KIND_WEIGHTED_SUM;
+  job.base = rsc;
+  job.nthreads = active;
+  job.sum_units = units;
+  job.sum_num_units = num_units;
+  job.sum_out = sum_stats;
+  job.sum_num_classes = sum_stats->num_stats_classes;
+  job.sum_num_feat = num_feat;
+  job.solve_filter = solve_filter;
+  job.solve_seed = solve_seed;
+  job.solve_tmpbufs = solve_tmpbufs;
+  job.solve_tmpbuf_stride = solve_tmpbuf_stride;
+  LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+  for (int i = 0; i < active; ++i) {
+    wctx[i].job = &job;
+    wctx[i].worker_idx = i;
+  }
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    worker->hook = lfmt_weighted_sum_worker_hook;
+    worker->data1 = &wctx[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  lfmt_weighted_sum_worker_hook(&wctx[0], NULL);
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    if (!winterface->sync(worker)) {
+      assert(0 && "AV2_LFMT worker failed");
+    }
+  }
 }
 
 // Calculates the weighted sum of all frame-level statistics. Useful in deriving
@@ -4137,46 +4226,12 @@ static void weighted_sum_all_stats(RestSearchCtxt *rsc,
   const int num_classes = sum_stats->num_stats_classes;
   RstUnitStats *units = (RstUnitStats *)rsc->wienerns_stats->data;
   const int num_units = (int)rsc->wienerns_stats->size;
-  const int64_t matrix_bytes = (int64_t)num_units * num_classes * num_feat *
-                               num_feat * (int64_t)sizeof(double);
-  if (rsc->lfmt_nthreads > 1 && num_units > 1 && num_classes > 1 &&
-      matrix_bytes >= LFMT_WEIGHTED_SUM_MIN_BYTES) {
-    int active = rsc->lfmt_nthreads;
-    if (active > num_classes) active = num_classes;
-    if (active > num_units) active = num_units;
-    if (active > 1) {
-      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-      LfmtJob job;
-      memset(&job, 0, sizeof(job));
-      job.kind = LFMT_KIND_WEIGHTED_SUM;
-      job.base = rsc;
-      job.nthreads = active;
-      job.sum_units = units;
-      job.sum_num_units = num_units;
-      job.sum_out = sum_stats;
-      job.sum_num_classes = num_classes;
-      job.sum_num_feat = num_feat;
-      LfmtWorkerCtx wctx[MAX_NUM_THREADS];
-      for (int i = 0; i < active; ++i) {
-        wctx[i].job = &job;
-        wctx[i].worker_idx = i;
-      }
-      for (int i = 1; i < active; ++i) {
-        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
-        worker->hook = lfmt_weighted_sum_worker_hook;
-        worker->data1 = &wctx[i];
-        worker->data2 = NULL;
-        winterface->launch(worker);
-      }
-      lfmt_weighted_sum_worker_hook(&wctx[0], NULL);
-      for (int i = 1; i < active; ++i) {
-        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
-        if (!winterface->sync(worker)) {
-          assert(0 && "AV2_LFMT worker failed");
-        }
-      }
-      return;
-    }
+  const int active = lfmt_weighted_sum_active(rsc, num_units, num_classes,
+                                              num_feat);
+  if (active > 1) {
+    lfmt_weighted_sum_dispatch(rsc, sum_stats, num_feat, units, num_units,
+                               active, NULL, NULL, NULL, 0);
+    return;
   }
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     const RstUnitStats *unit_stat = (const RstUnitStats *)unit_stats.pointer;
@@ -4246,6 +4301,31 @@ static void weighted_sum_all_stats(RestSearchCtxt *rsc,
       }
     }
   }
+}
+
+// Accumulates weighted statistics and solves the frame filters for each
+// owner's class range on the same dispatch. Returns 1 when handled.
+static int lfmt_weighted_sum_and_solve(RestSearchCtxt *rsc,
+                                       RstUnitStats *sum_stats,
+                                       WienerNonsepInfo *filter, int num_feat) {
+  const RstUnitStats *sample_stat =
+      avm_vector_begin(rsc->wienerns_stats).pointer;
+  const int num_units = (int)rsc->wienerns_stats->size;
+  const int num_classes = sample_stat->num_stats_classes;
+  const int active =
+      lfmt_weighted_sum_active(rsc, num_units, num_classes, num_feat);
+  if (active <= 1) return 0;
+  assert(rsc->lfmt_solve_tmpbuf != NULL);
+  memset(sum_stats, 0, sizeof(*sum_stats));
+  sum_stats->ru_idx = sample_stat->ru_idx;
+  sum_stats->plane = sample_stat->plane;
+  sum_stats->num_stats_classes = num_classes;
+  WienerNonsepInfo seed = *filter;
+  RstUnitStats *units = (RstUnitStats *)rsc->wienerns_stats->data;
+  lfmt_weighted_sum_dispatch(rsc, sum_stats, num_feat, units, num_units, active,
+                             filter, &seed, rsc->lfmt_solve_tmpbuf,
+                             rsc->lfmt_solve_tmpbuf_stride);
+  return 1;
 }
 
 int count_match_indices_bits(int plane, int num_classes, int num_ref_frames,
@@ -4817,9 +4897,14 @@ static double optimize_frame_filters_for_target_classes(
     ++cnt;
     RdResults rd_results = { 0 };
     for (int n = 0; n < solve_iterations; ++n) {
-      weighted_sum_all_stats(rsc, &sum_stats, num_feat);
-      assert(sum_stats.num_stats_classes == num_target_classes);
-      solve_filters_from_stats_wienerns(rsc, &sum_stats, &tmp_filter);
+      if (!lfmt_weighted_sum_and_solve(rsc, &sum_stats, &tmp_filter,
+                                       num_feat)) {
+        weighted_sum_all_stats(rsc, &sum_stats, num_feat);
+        assert(sum_stats.num_stats_classes == num_target_classes);
+        solve_filters_from_stats_wienerns(rsc, &sum_stats, &tmp_filter);
+      } else {
+        assert(sum_stats.num_stats_classes == num_target_classes);
+      }
       rui.wienerns_info = tmp_filter;
       RdResults iter_rd_results =
           update_cost_and_weights_wienerns(rsc, &rui, work_cost_array, 1);
@@ -5500,6 +5585,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_dgd_niv = NULL;
   rsc->lfmt_dgd_alloc_size = 0;
   rsc->lfmt_dgd_plane = -1;
+  rsc->lfmt_solve_tmpbuf = NULL;
+  rsc->lfmt_solve_tmpbuf_stride = 0;
   rsc->filter_src = NULL;
   rsc->filter_src_stride = 0;
   for (int i = 0; i < 3; ++i) rsc->cost_buf[i] = NULL;
@@ -5528,6 +5615,12 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
+    const size_t solve_stride =
+        (size_t)ALIGN_POWER_OF_TWO(WIENERNS_TMPBUF_SIZE, 4);
+    CHECK_MEM_ERROR(cm, rsc->lfmt_solve_tmpbuf,
+                    avm_memalign(128, (size_t)lfmt_nthreads * solve_stride *
+                                          sizeof(*rsc->lfmt_solve_tmpbuf)));
+    rsc->lfmt_solve_tmpbuf_stride = solve_stride;
     rsc->lfmt_workers = lfmt_workers;
     rsc->lfmt_nthreads = lfmt_nthreads;
   }
@@ -5549,6 +5642,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_scratch);
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }
+  avm_free(rsc->lfmt_solve_tmpbuf);
   avm_free(rsc->lfmt_units);
   avm_free(rsc->lfmt_cost_prefix);
   avm_free(rsc->lfmt_cost_unit_results);

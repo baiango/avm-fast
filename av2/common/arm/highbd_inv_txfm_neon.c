@@ -67,17 +67,54 @@ static INLINE int idtx_output_in_range(int scale, int shift, int in_min,
 // column-major with stride height) are identical to column zero. Dense blocks
 // exit on the first differing vector; axis-only spectra scan once.
 static INLINE int neon_columns_equal(const int *tmp, int width, int height) {
-  for (int x = 1; x < width; x++) {
-    const int *c = tmp + x * height;
+  if (width <= 1) return 1;
+  // First four-value probe: dense blocks usually differ in the first vector.
+  if (height >= 4) {
+    uint32x4_t diff = veorq_u32(vreinterpretq_u32_s32(vld1q_s32(tmp + height)),
+                                vreinterpretq_u32_s32(vld1q_s32(tmp)));
+    if (vmaxvq_u32(diff) != 0) return 0;
+  } else {
+    for (int y = 0; y < height; y++) {
+      if (tmp[height + y] != tmp[y]) return 0;
+    }
+  }
+  // Surviving prefixes: OR XOR differences across four columns at a time,
+  // reusing the column-zero vector and reducing once per group.
+  for (int x = 1; x < width; x += 4) {
+    const int cols = width - x < 4 ? width - x : 4;
+    uint32x4_t acc = vdupq_n_u32(0);
     int y = 0;
     for (; y + 3 < height; y += 4) {
-      uint32x4_t diff = veorq_u32(vreinterpretq_u32_s32(vld1q_s32(c + y)),
-                                  vreinterpretq_u32_s32(vld1q_s32(tmp + y)));
-      if (vmaxvq_u32(diff) != 0) return 0;
+      const uint32x4_t c0 = vreinterpretq_u32_s32(vld1q_s32(tmp + y));
+      uint32x4_t diff = veorq_u32(
+          c0, vreinterpretq_u32_s32(vld1q_s32(tmp + x * height + y)));
+      if (cols > 1) {
+        diff = vorrq_u32(
+            diff, veorq_u32(
+                      c0, vreinterpretq_u32_s32(vld1q_s32(
+                              tmp + (x + 1) * height + y))));
+      }
+      if (cols > 2) {
+        diff = vorrq_u32(
+            diff, veorq_u32(
+                      c0, vreinterpretq_u32_s32(vld1q_s32(
+                              tmp + (x + 2) * height + y))));
+      }
+      if (cols > 3) {
+        diff = vorrq_u32(
+            diff, veorq_u32(
+                      c0, vreinterpretq_u32_s32(vld1q_s32(
+                              tmp + (x + 3) * height + y))));
+      }
+      acc = vorrq_u32(acc, diff);
     }
+    int tail_diff = 0;
     for (; y < height; y++) {
-      if (c[y] != tmp[y]) return 0;
+      for (int c = 0; c < cols; c++) {
+        if (tmp[(x + c) * height + y] != tmp[y]) tail_diff = 1;
+      }
     }
+    if (tail_diff || vmaxvq_u32(acc) != 0) return 0;
   }
   return 1;
 }

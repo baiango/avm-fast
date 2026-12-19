@@ -80,14 +80,18 @@ static __attribute__((noinline)) void od_ec_enc_normalize_flush_slow(
   c += 16;
   m = (1 << c) - 1;
   if (s >= 8) {
-    assert(offs < storage);
-    buf[offs++] = (uint16_t)(low >> c);
+    uint16_t pair[2];
+    pair[0] = (uint16_t)(low >> c);
     low &= m;
     c -= 8;
     m >>= 8;
+    pair[1] = (uint16_t)(low >> c);
+    memcpy(buf + offs, pair, sizeof(pair));
+    offs += 2;
+  } else {
+    assert(offs < storage);
+    buf[offs++] = (uint16_t)(low >> c);
   }
-  assert(offs < storage);
-  buf[offs++] = (uint16_t)(low >> c);
   s = c + d - 24;
   low &= m;
   enc->offs = offs;
@@ -201,9 +205,13 @@ static void od_ec_encode_q15(od_ec_enc *enc, unsigned fl, unsigned fh, int s,
   assert(7 - EC_PROB_SHIFT - CDF_SHIFT >= 0);
   if (fl < CDF_PROB_TOP) {
     u = od_ec_prob_scale(fl, r, s - 1, nsyms);
-    v = od_ec_prob_scale(fh, r, s, nsyms);
     l += r - u;
-    r = u - v;
+    if (s == nsyms - 1 && fh == 0) {
+      r = u;
+    } else {
+      v = od_ec_prob_scale(fh, r, s, nsyms);
+      r = u - v;
+    }
   } else {
     v = od_ec_prob_scale(fh, r, s, nsyms);
     r -= v;
@@ -284,7 +292,20 @@ void avm_od_ec_encode_cdf_q15(od_ec_enc *enc, int s, const uint16_t *icdf,
   assert(s >= 0);
   assert(s < nsyms);
   assert(icdf[nsyms - 1] == OD_ICDF(CDF_PROB_TOP));
-  od_ec_encode_q15(enc, s > 0 ? icdf[s - 1] : OD_ICDF(0), icdf[s], s, nsyms);
+  if (s > 0) {
+    uint32_t pair;
+    memcpy(&pair, icdf + s - 1, sizeof(pair));
+#if CONFIG_BIG_ENDIAN
+    const unsigned fl = pair >> 16;
+    const unsigned fh = pair & 0xffffu;
+#else
+    const unsigned fl = pair & 0xffffu;
+    const unsigned fh = pair >> 16;
+#endif
+    od_ec_encode_q15(enc, fl, fh, s, nsyms);
+  } else {
+    od_ec_encode_q15(enc, OD_ICDF(0), icdf[0], s, nsyms);
+  }
 }
 
 /*Overwrites a few bits at the very start of an existing stream, after they
@@ -416,12 +437,19 @@ static unsigned char *od_ec_enc_done_impl(od_ec_enc *enc, unsigned char *dst,
   c = 0;
   while (offs > 0) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    if (c == 0 && offs >= 8) {
+    if (offs >= 8) {
       const uint16x8_t v = vld1q_u16(buf + offs - 8);
-      if (vmaxvq_u16(v) <= 255) {
-        vst1_u8(out + offs - 8, vmovn_u16(v));
-        offs -= 8;
-        continue;
+      if (vmaxvq_u16(v) <= 511) {
+        const uint16x8_t ov = vshrq_n_u16(v, 8);
+        const uint16x8_t carry = vextq_u16(ov, vdupq_n_u16((uint16_t)c), 1);
+        const uint16x8_t sum =
+            vaddq_u16(vandq_u16(v, vdupq_n_u16(0xff)), carry);
+        if (vmaxvq_u16(sum) <= 255) {
+          vst1_u8(out + offs - 8, vmovn_u16(sum));
+          c = (int)vgetq_lane_u16(ov, 0);
+          offs -= 8;
+          continue;
+        }
       }
     }
 #endif

@@ -317,10 +317,11 @@ static UPDATE_CDF_INLINE void update_cdf(avm_cdf_prob *cdf, int8_t val,
 // Scale the CDF to match the range value stored in the entropy decoder.
 static INLINE unsigned od_ec_prob_scale(uint16_t p, unsigned r, int n,
                                         int nsym) {
+  assert(n >= 0 && n < nsym);
   int rr = r >> 8;
   int pp = p >> EC_PROB_SHIFT;
   pp <<= 4;
-  pp += av2_prob_inc_tbl[nsym - 2][n];
+  pp += (int)av2_prob_inc_live_tbl[nsym - 2][n];
   return ((rr * pp >> (7 - EC_PROB_SHIFT - CDF_SHIFT + 1 + 6)) << 3);
 }
 

@@ -36,6 +36,8 @@ typedef uint64_t od_ec_window;
 
 extern const uint16_t av2_prob_inc_tbl[15][16];
 extern const uint8_t av2_prob_inc_byte_tbl[15][16];
+// Unscaled live increments (0..15), zero beyond n = nsym - 1.
+extern const uint8_t av2_prob_inc_live_tbl[15][16];
 
 /*See entcode.c for further documentation.*/
 

@@ -829,6 +829,43 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
         cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
   }
 
+  if (cm->tiles.cols * cm->tiles.rows == 1) {
+    // A single tile needs no cross-tile selection: workers reserve SB rows
+    // with one relaxed fetch-add instead of serializing on the job mutex.
+    // Each worker stops after at most one claim past the end; the caller
+    // normalizes the cursor and active count after join.
+    TileDataEnc *const this_tile = &cpi->tile_data[0];
+    AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
+    const TileInfo *const tile_info = &this_tile->tile_info;
+    const int mi_row_end = tile_info->mi_row_end;
+    const int mib_size = cm->mib_size;
+    for (;;) {
+      if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) break;
+      if (__atomic_load_n(&row_mt_sync->next_mi_row, __ATOMIC_RELAXED) >=
+          mi_row_end)
+        break;
+      const int current_mi_row = __atomic_fetch_add(
+          &row_mt_sync->next_mi_row, mib_size, __ATOMIC_RELAXED);
+      if (current_mi_row >= mi_row_end) break;
+      assert(current_mi_row >= tile_info->mi_row_start);
+      __atomic_fetch_add(&row_mt_sync->num_threads_working, 1,
+                         __ATOMIC_RELAXED);
+      if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_sub(&row_mt_sync->num_threads_working, 1,
+                           __ATOMIC_RELAXED);
+        break;
+      }
+      encode_row_mt_row(cpi, thread_data->td, this_tile, current_mi_row);
+      __atomic_fetch_sub(&row_mt_sync->num_threads_working, 1,
+                         __ATOMIC_RELAXED);
+    }
+    av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,
+                               0);
+    thread_data->td->pc_root = NULL;
+    error_info->setjmp = 0;
+    return 1;
+  }
+
   int end_of_frame = 0;
   bool row_mt_exit = false;
   int completed_tile_id = -1;
@@ -1844,6 +1881,13 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
     launch_enc_workers(&cpi->mt_info, num_workers);
   }
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
+  if (tile_cols * tile_rows == 1 && num_workers > 1) {
+    TileDataEnc *const this_tile = &cpi->tile_data[0];
+    __atomic_store_n(&this_tile->row_mt_sync.next_mi_row,
+                     this_tile->tile_info.mi_row_end, __ATOMIC_RELAXED);
+    __atomic_store_n(&this_tile->row_mt_sync.num_threads_working, 0,
+                     __ATOMIC_RELAXED);
+  }
   accumulate_counters_enc_workers(cpi, num_workers);
 }
 

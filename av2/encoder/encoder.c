@@ -3325,10 +3325,14 @@ static inline int32x4_t gdf_pair_norm_clip_i32(
     int32x4_t acc, int32x4_t bias, int32x4_t scale, int32x4_t half,
     int32x4_t idx_min, int32x4_t zero, int32x4_t max_idx) {
   const int32x4_t v = vaddq_s32(acc, bias);
-  const uint32x4_t neg = vcltzq_s32(v);
-  int32x4_t t = vshlq_s32(vaddq_s32(vmulq_s32(vabsq_s32(v), scale), half),
-                          vdupq_n_s32(-GDF_PAIR_NORM_SHIFT));
-  t = vbslq_s32(neg, vnegq_s32(t), t);
+  // The GDF tables bound |inp| <= 512 and |weight| <= 512 over 22 inputs, so
+  // |acc| <= 5,767,168 and |v| <= 5,784,446. With nonnegative scale <= 8 the
+  // product and rounded sum (half = 16384) are representable in int32.
+  // For v < 0, (v * scale + half - 1) >> N equals the old signed-magnitude
+  // rounding, including negative half ties; v >= 0 subtracts nothing.
+  const int32x4_t neg = vreinterpretq_s32_u32(vcltzq_s32(v));
+  int32x4_t t = vaddq_s32(vaddq_s32(vmulq_s32(v, scale), half), neg);
+  t = vshlq_s32(t, vdupq_n_s32(-GDF_PAIR_NORM_SHIFT));
   const int32x4_t q = vsubq_s32(t, idx_min);
   return vminq_s32(vmaxq_s32(q, zero), max_idx);
 }

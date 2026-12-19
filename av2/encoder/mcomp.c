@@ -4404,6 +4404,27 @@ static INLINE void subpel_moment_acc_add8(SubpelMomentAcc *a, int16x8_t d) {
   if (++a->pending == 32) subpel_moment_acc_flush(a);
 }
 
+// Adds one vector of residuals without the per-vector flush check. The caller
+// widens at a column-strip boundary and guarantees at most 128 additions per
+// signed square lane (128 * 4095^2 < 2^31).
+static INLINE void subpel_moment_acc_add8_unchecked(SubpelMomentAcc *a,
+                                                    int16x8_t d) {
+  a->sum32 = vpadalq_s16(a->sum32, d);
+  a->sq0 = vmlal_s16(a->sq0, vget_low_s16(d), vget_low_s16(d));
+  a->sq1 = vmlal_high_s16(a->sq1, d, d);
+}
+
+static INLINE void subpel_moment_acc_merge(SubpelMomentAcc *dst,
+                                           const SubpelMomentAcc *src) {
+  dst->sum32 = vaddq_s32(dst->sum32, src->sum32);
+  dst->sq0 = vreinterpretq_s32_u32(
+      vaddq_u32(vreinterpretq_u32_s32(dst->sq0),
+                vreinterpretq_u32_s32(src->sq0)));
+  dst->sq1 = vreinterpretq_s32_u32(
+      vaddq_u32(vreinterpretq_u32_s32(dst->sq1),
+                vreinterpretq_u32_s32(src->sq1)));
+}
+
 static INLINE void subpel_moment_acc_add4(SubpelMomentAcc *a, int16x4_t d) {
   a->sum32 = vaddq_s32(a->sum32, vmovl_s16(d));
   a->sq0 = vmlal_s16(a->sq0, d, d);
@@ -4757,41 +4778,54 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
         a0, vextq_u16(a0, b0, 1), fx0, fx1, xhalf);
     uint16x8_t prev1 = bilinear_phase8_u16(
         b0, vld1q_u16(r0 + 9), fx0, fx1, xhalf);
-    for (int i = 1; i <= h; ++i) {
-      const uint16_t *r = ref + i * ref_stride + j;
-      const uint16x8_t a = vld1q_u16(r);
-      const uint16x8_t b = vld1q_u16(r + 8);
-      const uint16x8_t cur0 = bilinear_phase8_u16(
-          a, vextq_u16(a, b, 1), fx0, fx1, xhalf);
-      const uint16x8_t cur1 = bilinear_phase8_u16(
-          b, vld1q_u16(r + 9), fx0, fx1, xhalf);
-      const uint16x8_t pr0 = bilinear_phase8_u16(prev0, cur0, fy0, fy1, yhalf);
-      const uint16x8_t pr1 = bilinear_phase8_u16(prev1, cur1, fy0, fy1, yhalf);
-      const uint16_t *s = src + (i - 1) * src_stride + j;
-      const int16x8_t d0 = vsubq_s16(
-          vreinterpretq_s16_u16(pr0), vreinterpretq_s16_u16(vld1q_u16(s)));
-      const int16x8_t d1 = vsubq_s16(
-          vreinterpretq_s16_u16(pr1), vreinterpretq_s16_u16(vld1q_u16(s + 8)));
-      subpel_moment_acc_add8(&acc, d0);
-      subpel_moment_acc_add8(&acc, d1);
-      prev0 = cur0;
-      prev1 = cur1;
+    for (int i0 = 0; i0 < h; i0 += 128) {
+      SubpelMomentAcc acc1;
+      subpel_moment_acc_init(&acc1);
+      const int iend = AVMMIN(i0 + 128, h);
+      for (int i = i0 + 1; i <= iend; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const uint16x8_t a = vld1q_u16(r);
+        const uint16x8_t b = vld1q_u16(r + 8);
+        const uint16x8_t cur0 = bilinear_phase8_u16(
+            a, vextq_u16(a, b, 1), fx0, fx1, xhalf);
+        const uint16x8_t cur1 = bilinear_phase8_u16(
+            b, vld1q_u16(r + 9), fx0, fx1, xhalf);
+        const uint16x8_t pr0 =
+            bilinear_phase8_u16(prev0, cur0, fy0, fy1, yhalf);
+        const uint16x8_t pr1 =
+            bilinear_phase8_u16(prev1, cur1, fy0, fy1, yhalf);
+        const uint16_t *s = src + (i - 1) * src_stride + j;
+        const int16x8_t d0 = vsubq_s16(
+            vreinterpretq_s16_u16(pr0), vreinterpretq_s16_u16(vld1q_u16(s)));
+        const int16x8_t d1 = vsubq_s16(vreinterpretq_s16_u16(pr1),
+                                       vreinterpretq_s16_u16(vld1q_u16(s + 8)));
+        subpel_moment_acc_add8_unchecked(&acc, d0);
+        subpel_moment_acc_add8_unchecked(&acc1, d1);
+        prev0 = cur0;
+        prev1 = cur1;
+      }
+      subpel_moment_acc_merge(&acc, &acc1);
+      subpel_moment_acc_flush(&acc);
     }
   }
   if (j + 8 <= w) {
     const uint16_t *r0 = ref + j;
     uint16x8_t prev = bilinear_phase8_u16(
         vld1q_u16(r0), vld1q_u16(r0 + 1), fx0, fx1, xhalf);
-    for (int i = 1; i <= h; ++i) {
-      const uint16_t *r = ref + i * ref_stride + j;
-      const uint16x8_t cur = bilinear_phase8_u16(
-          vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
-      const uint16x8_t pr = bilinear_phase8_u16(prev, cur, fy0, fy1, yhalf);
-      const int16x8_t d = vsubq_s16(
-          vreinterpretq_s16_u16(pr),
-          vreinterpretq_s16_u16(vld1q_u16(src + (i - 1) * src_stride + j)));
-      subpel_moment_acc_add8(&acc, d);
-      prev = cur;
+    for (int i0 = 0; i0 < h; i0 += 128) {
+      const int iend = AVMMIN(i0 + 128, h);
+      for (int i = i0 + 1; i <= iend; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const uint16x8_t cur = bilinear_phase8_u16(
+            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+        const uint16x8_t pr = bilinear_phase8_u16(prev, cur, fy0, fy1, yhalf);
+        const int16x8_t d = vsubq_s16(
+            vreinterpretq_s16_u16(pr),
+            vreinterpretq_s16_u16(vld1q_u16(src + (i - 1) * src_stride + j)));
+        subpel_moment_acc_add8_unchecked(&acc, d);
+        prev = cur;
+      }
+      subpel_moment_acc_flush(&acc);
     }
     j += 8;
   }
@@ -4885,44 +4919,54 @@ static __attribute__((noinline)) void estimated_pref_error_bilinear2d_ud(
     uint16x8_t h_prev = bilinear_phase8_u16(
         vld1q_u16(ref + j), vld1q_u16(ref + j + 1), fx0, fx1, xhalf);
     if (row_shift == 0) {
-      for (int i = 1; i <= h; ++i) {
-        const uint16_t *r = ref + i * ref_stride + j;
-        const uint16x8_t h_cur = bilinear_phase8_u16(
-            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
-        const uint16x8_t pr_t =
-            bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
-        const uint16x8_t pr_b =
-            bilinear_phase8_u16(h_prev, h_cur, fy0_b, fy1_b, yhalf_b);
-        const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
-        const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
-                                       vreinterpretq_s16_u16(sv));
-        const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
-                                       vreinterpretq_s16_u16(sv));
-        subpel_moment_acc_add8(&acc_t, dt);
-        subpel_moment_acc_add8(&acc_b, db);
-        h_prev = h_cur;
+      for (int i0 = 0; i0 < h; i0 += 128) {
+        const int iend = AVMMIN(i0 + 128, h);
+        for (int i = i0 + 1; i <= iend; ++i) {
+          const uint16_t *r = ref + i * ref_stride + j;
+          const uint16x8_t h_cur = bilinear_phase8_u16(
+              vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+          const uint16x8_t pr_t =
+              bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+          const uint16x8_t pr_b =
+              bilinear_phase8_u16(h_prev, h_cur, fy0_b, fy1_b, yhalf_b);
+          const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
+          const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
+                                         vreinterpretq_s16_u16(sv));
+          const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
+                                         vreinterpretq_s16_u16(sv));
+          subpel_moment_acc_add8_unchecked(&acc_t, dt);
+          subpel_moment_acc_add8_unchecked(&acc_b, db);
+          h_prev = h_cur;
+        }
+        subpel_moment_acc_flush(&acc_t);
+        subpel_moment_acc_flush(&acc_b);
       }
     } else {
       uint16x8_t h_cur = bilinear_phase8_u16(
           vld1q_u16(ref + ref_stride + j),
           vld1q_u16(ref + ref_stride + j + 1), fx0, fx1, xhalf);
-      for (int i = 1; i <= h; ++i) {
-        const uint16_t *r = ref + (i + 1) * ref_stride + j;
-        const uint16x8_t h_next = bilinear_phase8_u16(
-            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
-        const uint16x8_t pr_t =
-            bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
-        const uint16x8_t pr_b =
-            bilinear_phase8_u16(h_cur, h_next, fy0_b, fy1_b, yhalf_b);
-        const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
-        const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
-                                       vreinterpretq_s16_u16(sv));
-        const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
-                                       vreinterpretq_s16_u16(sv));
-        subpel_moment_acc_add8(&acc_t, dt);
-        subpel_moment_acc_add8(&acc_b, db);
-        h_prev = h_cur;
-        h_cur = h_next;
+      for (int i0 = 0; i0 < h; i0 += 128) {
+        const int iend = AVMMIN(i0 + 128, h);
+        for (int i = i0 + 1; i <= iend; ++i) {
+          const uint16_t *r = ref + (i + 1) * ref_stride + j;
+          const uint16x8_t h_next = bilinear_phase8_u16(
+              vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+          const uint16x8_t pr_t =
+              bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+          const uint16x8_t pr_b =
+              bilinear_phase8_u16(h_cur, h_next, fy0_b, fy1_b, yhalf_b);
+          const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
+          const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
+                                         vreinterpretq_s16_u16(sv));
+          const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
+                                         vreinterpretq_s16_u16(sv));
+          subpel_moment_acc_add8_unchecked(&acc_t, dt);
+          subpel_moment_acc_add8_unchecked(&acc_b, db);
+          h_prev = h_cur;
+          h_cur = h_next;
+        }
+        subpel_moment_acc_flush(&acc_t);
+        subpel_moment_acc_flush(&acc_b);
       }
     }
   }

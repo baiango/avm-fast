@@ -42,6 +42,11 @@ void av2_tpl_run_aux_job(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
                          int num_workers);
 int av2_tpl_row_mt_sync_progress(AV2TplRowMultiThreadSync *tpl_row_mt_sync,
                                  int r);
+void *av2_tpl_group_begin(AV2_COMP *cpi);
+int av2_tpl_group_dispatch_dispenser(AV2_COMP *cpi, void *handle);
+int av2_tpl_group_dispatch_aux(AV2_COMP *cpi, void *handle, AVxWorkerHook hook,
+                               void *job);
+void av2_tpl_group_end(AV2_COMP *cpi, void *handle);
 
 static AVM_INLINE void get_quantize_error(const MACROBLOCK *x, int plane,
                                           const tran_low_t *coeff,
@@ -1824,8 +1829,8 @@ static int tpl_border_extend_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
-static void tpl_extend_frame_borders(AV2_COMP *cpi, YV12_BUFFER_CONFIG *ybf,
-                                     int num_planes) {
+static int tpl_extend_frame_borders(AV2_COMP *cpi, void *tpl_group,
+                                    YV12_BUFFER_CONFIG *ybf, int num_planes) {
   const MultiThreadInfo *const mt_info = &cpi->mt_info;
   const int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
   const char *const par_env = getenv("AV2_TPL_BORDER_PAR");
@@ -1837,12 +1842,17 @@ static void tpl_extend_frame_borders(AV2_COMP *cpi, YV12_BUFFER_CONFIG *ybf,
     tpl_build_border_job(ybf, num_planes, available, &job);
     const int num_workers = AVMMIN(available, job.num_tasks);
     if (num_workers > 1) {
+      if (tpl_group != NULL) {
+        return av2_tpl_group_dispatch_aux(
+            cpi, tpl_group, tpl_border_extend_worker_hook, &job);
+      }
       av2_tpl_run_aux_job(cpi, tpl_border_extend_worker_hook, &job,
                           num_workers);
-      return;
+      return 1;
     }
   }
   avm_extend_frame_borders(ybf, num_planes, 0);
+  return 1;
 }
 
 void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
@@ -1898,6 +1908,11 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
                     cm->features.fr_mv_precision, &cpi->td.mb.mv_costs);
 
   // Backward propagation from tpl_group_frames to 1.
+  void *tpl_group = NULL;
+  int tpl_group_failed = 0;
+  int group_attempted = 0;
+  const char *const group_env = getenv("AV2_TPL_GROUP");
+  const int group_enabled = group_env == NULL || atoi(group_env) != 0;
   for (int frame_idx = gf_group->index; frame_idx < tpl_gf_group_frames;
        ++frame_idx) {
     if (gf_group->update_type[frame_idx] == INTNL_OVERLAY_UPDATE ||
@@ -1909,13 +1924,35 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
     if (mt_info->num_workers > 1) {
       tpl_row_mt->sync_read_ptr = av2_tpl_row_mt_sync_read;
       tpl_row_mt->sync_write_ptr = av2_tpl_row_mt_sync_write;
-      av2_mc_flow_dispenser_mt(cpi);
+      if (group_enabled && !group_attempted) {
+        group_attempted = 1;
+        tpl_group = av2_tpl_group_begin(cpi);
+      }
+      if (tpl_group != NULL) {
+        if (!av2_tpl_group_dispatch_dispenser(cpi, tpl_group)) {
+          tpl_group_failed = 1;
+          break;
+        }
+      } else {
+        av2_mc_flow_dispenser_mt(cpi);
+      }
     } else {
       mc_flow_dispenser(cpi);
     }
 
-    tpl_extend_frame_borders(cpi, tpl_data->tpl_frame[frame_idx].rec_picture,
-                             av2_num_planes(cm));
+    if (!tpl_extend_frame_borders(cpi, tpl_group,
+                                  tpl_data->tpl_frame[frame_idx].rec_picture,
+                                  av2_num_planes(cm))) {
+      tpl_group_failed = 1;
+      break;
+    }
+  }
+  if (tpl_group != NULL) {
+    av2_tpl_group_end(cpi, tpl_group);
+    tpl_group = NULL;
+  }
+  if (tpl_group_failed) {
+    avm_internal_error(&cm->error, AVM_CODEC_ERROR, "TPL dispenser job failed");
   }
 
   for (int frame_idx = tpl_gf_group_frames - 1; frame_idx >= gf_group->index;

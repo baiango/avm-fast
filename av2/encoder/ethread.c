@@ -2120,10 +2120,9 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 #endif  // CONFIG_MULTITHREAD
 }
 
-// Each worker calls tpl_worker_hook() and computes the tpl data.
-static int tpl_worker_hook(void *arg1, void *unused) {
-  (void)unused;
-  EncWorkerData *thread_data = (EncWorkerData *)arg1;
+// Runs the ticket loop for one dispenser frame on the calling worker's thread
+// data. Used both for per-frame launches and for the persistent group job.
+static int tpl_worker_run_rows(EncWorkerData *thread_data) {
   AV2_COMP *cpi = thread_data->cpi;
   AV2_COMMON *cm = &cpi->common;
   MACROBLOCK *x = &thread_data->td->mb;
@@ -2147,6 +2146,12 @@ static int tpl_worker_hook(void *arg1, void *unused) {
     av2_mc_flow_dispenser_row(cpi, x, mi_row, bsize, tx_size);
   }
   return 1;
+}
+
+// Each worker calls tpl_worker_hook() and computes the tpl data.
+static int tpl_worker_hook(void *arg1, void *unused) {
+  (void)unused;
+  return tpl_worker_run_rows((EncWorkerData *)arg1);
 }
 
 // Deallocate tpl synchronization related mutex and data.
@@ -2254,19 +2259,11 @@ static AVM_INLINE void copy_tpl_worker_mb(MACROBLOCK *dst,
   dst->rdmult = src->rdmult;
 }
 
-// Each worker is prepared by assigning the hook function and individual thread
-// data.
-static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
-                                           int num_workers) {
-  MultiThreadInfo *mt_info = &cpi->mt_info;
+// Refresh the worker-local copies of the mutable per-frame TPL state.
+static AVM_INLINE void refresh_tpl_workers(AV2_COMP *cpi, int num_workers) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
   for (int i = num_workers - 1; i >= 0; i--) {
-    AVxWorker *worker = &mt_info->workers[i];
     EncWorkerData *thread_data = &mt_info->tile_thr_data[i];
-
-    worker->hook = hook;
-    worker->data1 = thread_data;
-    worker->data2 = NULL;
-
     thread_data->cpi = cpi;
     if (i == 0) {
       thread_data->td = &cpi->td;
@@ -2289,6 +2286,23 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
           thread_data->td->mb.upsample_pred;
     }
   }
+}
+
+// Each worker is prepared by assigning the hook function and individual thread
+// data.
+static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
+                                           int num_workers) {
+  MultiThreadInfo *mt_info = &cpi->mt_info;
+  for (int i = num_workers - 1; i >= 0; i--) {
+    AVxWorker *worker = &mt_info->workers[i];
+    EncWorkerData *thread_data = &mt_info->tile_thr_data[i];
+
+    worker->hook = hook;
+    worker->data1 = thread_data;
+    worker->data2 = NULL;
+    thread_data->cpi = cpi;
+  }
+  refresh_tpl_workers(cpi, num_workers);
 }
 
 // Computes num_workers for tpl multi-threading from the live 16x16 dependency
@@ -2393,6 +2407,222 @@ void av2_tpl_run_aux_job(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
   }
   launch_enc_workers(mt_info, num_workers);
   sync_enc_workers(mt_info, &cpi->common, num_workers);
+}
+
+#if CONFIG_MULTITHREAD
+// Persistent, bounded TPL worker group spanning all eligible dispenser frames
+// of one av2_tpl_setup_stats call. Workers park on a generation counter
+// between caller-only frame setup, extension and reference changes, and the
+// main thread participates as lane zero for every phase.
+enum { TPL_GROUP_PHASE_DISPENSE = 1, TPL_GROUP_PHASE_AUX = 2 };
+
+typedef struct TplGroupJob {
+  AV2_COMP *cpi;
+  int num_workers;
+  int num_waiters;
+  int phase;
+  int generation;
+  int completed;
+  int shutdown;
+  int had_error;
+  AVxWorkerHook aux_hook;
+  void *aux_job;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond_go;
+  pthread_cond_t cond_done;
+} TplGroupJob;
+
+static int tpl_group_worker_hook(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  TplGroupJob *const group = (TplGroupJob *)arg2;
+  int local_gen = 0;
+  for (;;) {
+    int phase;
+    AVxWorkerHook aux_hook;
+    void *aux_job;
+    pthread_mutex_lock(&group->mutex);
+    while (!group->shutdown && group->generation == local_gen)
+      pthread_cond_wait(&group->cond_go, &group->mutex);
+    if (group->shutdown) {
+      pthread_mutex_unlock(&group->mutex);
+      break;
+    }
+    local_gen = group->generation;
+    phase = group->phase;
+    aux_hook = group->aux_hook;
+    aux_job = group->aux_job;
+    pthread_mutex_unlock(&group->mutex);
+    if (phase == TPL_GROUP_PHASE_DISPENSE) {
+      tpl_worker_run_rows(thread_data);
+    } else if (phase == TPL_GROUP_PHASE_AUX && aux_hook != NULL) {
+      if (!aux_hook(thread_data, aux_job))
+        __atomic_store_n(&group->had_error, 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_lock(&group->mutex);
+    ++group->completed;
+    if (group->completed == group->num_waiters)
+      pthread_cond_signal(&group->cond_done);
+    pthread_mutex_unlock(&group->mutex);
+  }
+  return 1;
+}
+
+static void tpl_group_publish(TplGroupJob *group, int phase,
+                              AVxWorkerHook aux_hook, void *aux_job) {
+  pthread_mutex_lock(&group->mutex);
+  group->phase = phase;
+  group->aux_hook = aux_hook;
+  group->aux_job = aux_job;
+  group->completed = 0;
+  ++group->generation;
+  pthread_cond_broadcast(&group->cond_go);
+  pthread_mutex_unlock(&group->mutex);
+}
+
+static int tpl_group_quiesce(TplGroupJob *group) {
+  pthread_mutex_lock(&group->mutex);
+  while (group->completed < group->num_waiters)
+    pthread_cond_wait(&group->cond_done, &group->mutex);
+  const int had_error = __atomic_load_n(&group->had_error, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&group->mutex);
+  return !had_error;
+}
+#endif  // CONFIG_MULTITHREAD
+
+// Begin a persistent TPL group on the already-created coding worker team.
+// Returns NULL (after no state change that would block the per-frame path)
+// when disabled, when only one worker exists, or on allocation failure.
+void *av2_tpl_group_begin(AV2_COMP *cpi) {
+#if CONFIG_MULTITHREAD
+  const char *const env = getenv("AV2_TPL_GROUP");
+  if (env != NULL && atoi(env) == 0) return NULL;
+  AV2_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  if (mt_info->num_workers <= 1) return NULL;
+  if (mt_info->num_enc_workers == 0)
+    create_enc_workers(cpi, mt_info->num_workers);
+  int num_workers = compute_num_tpl_workers(cpi);
+  num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
+  if (num_workers <= 1) return NULL;
+  AV2TplRowMultiThreadSync *const tpl_sync = &cpi->tpl_data.tpl_mt_sync;
+  const int mb_rows = cm->mi_params.mb_rows;
+  if (mb_rows != tpl_sync->rows) {
+    av2_tpl_dealloc(tpl_sync);
+    av2_tpl_alloc(tpl_sync, cm, mb_rows);
+  }
+  TplGroupJob *const group = (TplGroupJob *)avm_malloc(sizeof(*group));
+  if (group == NULL) return NULL;
+  memset(group, 0, sizeof(*group));
+  group->cpi = cpi;
+  group->num_workers = num_workers;
+  group->num_waiters = num_workers - 1;
+  if (pthread_mutex_init(&group->mutex, NULL) != 0) {
+    avm_free(group);
+    return NULL;
+  }
+  if (pthread_cond_init(&group->cond_go, NULL) != 0) {
+    pthread_mutex_destroy(&group->mutex);
+    avm_free(group);
+    return NULL;
+  }
+  if (pthread_cond_init(&group->cond_done, NULL) != 0) {
+    pthread_cond_destroy(&group->cond_go);
+    pthread_mutex_destroy(&group->mutex);
+    avm_free(group);
+    return NULL;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = num_workers - 1; i >= 0; i--) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
+    worker->hook = tpl_group_worker_hook;
+    worker->data1 = thread_data;
+    worker->data2 = group;
+    worker->had_error = 0;
+    thread_data->cpi = cpi;
+    if (i == 0) thread_data->td = &cpi->td;
+    if (i > 0) winterface->launch(worker);
+  }
+  av2_lfmt_track_runnable_workers(num_workers);
+  return group;
+#else
+  (void)cpi;
+  return NULL;
+#endif
+}
+
+int av2_tpl_group_dispatch_dispenser(AV2_COMP *cpi, void *handle) {
+#if CONFIG_MULTITHREAD
+  TplGroupJob *const group = (TplGroupJob *)handle;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV2TplRowMultiThreadSync *const tpl_sync = &cpi->tpl_data.tpl_mt_sync;
+  refresh_tpl_workers(cpi, group->num_workers);
+  tpl_sync->num_threads_working = group->num_workers;
+  for (int row = 0; row < tpl_sync->rows; ++row) {
+    __atomic_store_n(tpl_row_progress(tpl_sync, row), -1, __ATOMIC_RELAXED);
+    __atomic_store_n(tpl_row_waiter_need(tpl_sync, row), INT_MAX,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(tpl_row_fallback_waiters(tpl_sync, row), 0,
+                     __ATOMIC_RELAXED);
+  }
+  __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);
+  tpl_group_publish(group, TPL_GROUP_PHASE_DISPENSE, NULL, NULL);
+  tpl_worker_run_rows(&mt_info->tile_thr_data[0]);
+  return tpl_group_quiesce(group);
+#else
+  (void)cpi;
+  (void)handle;
+  return 0;
+#endif
+}
+
+int av2_tpl_group_dispatch_aux(AV2_COMP *cpi, void *handle,
+                               AVxWorkerHook hook, void *job) {
+#if CONFIG_MULTITHREAD
+  TplGroupJob *const group = (TplGroupJob *)handle;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  tpl_group_publish(group, TPL_GROUP_PHASE_AUX, hook, job);
+  const int main_ok = hook(&mt_info->tile_thr_data[0], job);
+  if (!main_ok) __atomic_store_n(&group->had_error, 1, __ATOMIC_RELAXED);
+  return tpl_group_quiesce(group);
+#else
+  (void)cpi;
+  (void)handle;
+  (void)hook;
+  (void)job;
+  return 0;
+#endif
+}
+
+// Drain and join the persistent TPL group. Always stops and joins every
+// launched lane, including after an auxiliary job error.
+void av2_tpl_group_end(AV2_COMP *cpi, void *handle) {
+#if CONFIG_MULTITHREAD
+  TplGroupJob *const group = (TplGroupJob *)handle;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  pthread_mutex_lock(&group->mutex);
+  group->shutdown = 1;
+  pthread_cond_broadcast(&group->cond_go);
+  pthread_mutex_unlock(&group->mutex);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  int had_error = 0;
+  for (int i = group->num_workers - 1; i >= 1; i--) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    if (!winterface->sync(worker)) had_error = 1;
+  }
+  av2_lfmt_track_runnable_workers(-group->num_workers);
+  pthread_cond_destroy(&group->cond_done);
+  pthread_cond_destroy(&group->cond_go);
+  pthread_mutex_destroy(&group->mutex);
+  const int group_error = __atomic_load_n(&group->had_error, __ATOMIC_RELAXED);
+  avm_free(group);
+  if (had_error || group_error)
+    avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR,
+                       "TPL group worker failed");
+#else
+  (void)cpi;
+  (void)handle;
+#endif
 }
 
 // Checks if a job is available in the current direction. If a job is available,

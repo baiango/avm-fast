@@ -16,6 +16,9 @@
 #include <string.h>
 
 #include "config/avm_config.h"
+#if HAVE_NEON
+#include <arm_neon.h>
+#endif
 
 #include "avm/avm_image.h"
 #include "avm/avm_integer.h"
@@ -419,6 +422,18 @@ AVM_NO_RETURN static void fatal(const char *fmt, ...) {
   exit(EXIT_FAILURE);
 }
 
+static int highbd_plane_ranges_disjoint(const uint16_t *src, int src_stride,
+                                        const uint16_t *dst, int dst_stride,
+                                        int w, int h) {
+  const size_t row_bytes = (size_t)w * sizeof(uint16_t);
+  const size_t src_bytes = (size_t)(h - 1) * (size_t)src_stride + row_bytes;
+  const size_t dst_bytes = (size_t)(h - 1) * (size_t)dst_stride + row_bytes;
+  const uintptr_t s = (uintptr_t)src;
+  const uintptr_t d = (uintptr_t)dst;
+  if (s <= d) return d - s >= src_bytes;
+  return s - d >= dst_bytes;
+}
+
 static void highbd_img_upshift(avm_image_t *dst, const avm_image_t *src,
                                int input_shift) {
   const int offset = 0;
@@ -452,6 +467,31 @@ static void highbd_img_upshift(avm_image_t *dst, const avm_image_t *src,
         continue;
       }
     }
+#if HAVE_NEON
+    if (input_shift == 2 && w > 0 && h > 0 && src->stride[plane] > 0 &&
+        dst->stride[plane] > 0 &&
+        (size_t)src->stride[plane] >= (size_t)w * sizeof(uint16_t) &&
+        (size_t)dst->stride[plane] >= (size_t)w * sizeof(uint16_t) &&
+        highbd_plane_ranges_disjoint(
+            (const uint16_t *)src->planes[plane], src->stride[plane],
+            (const uint16_t *)dst->planes[plane], dst->stride[plane], w, h)) {
+      for (y = 0; y < h; y++) {
+        const uint16_t *p_src =
+            (const uint16_t *)(src->planes[plane] + y * src->stride[plane]);
+        uint16_t *p_dst =
+            (uint16_t *)(dst->planes[plane] + y * dst->stride[plane]);
+        int x = 0;
+        for (; x + 16 <= w; x += 16) {
+          const uint16x8_t lo = vld1q_u16(p_src + x);
+          const uint16x8_t hi = vld1q_u16(p_src + x + 8);
+          vst1q_u16(p_dst + x, vshlq_n_u16(lo, 2));
+          vst1q_u16(p_dst + x + 8, vshlq_n_u16(hi, 2));
+        }
+        for (; x < w; x++) p_dst[x] = (uint16_t)(p_src[x] << 2);
+      }
+      continue;
+    }
+#endif
     for (y = 0; y < h; y++) {
       const uint16_t *p_src =
           (const uint16_t *)(src->planes[plane] + y * src->stride[plane]);

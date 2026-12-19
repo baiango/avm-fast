@@ -3074,6 +3074,9 @@ typedef struct {
   int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM];
   const int *blk_id_mult;
   const int *blk_desc_count;
+  const int *block_order;
+  const int64_t *block_prefix;
+  int64_t total_work;
   int64_t *total_flg;
   int16_t *err_pic_alt;
   int *next_block;
@@ -3949,23 +3952,36 @@ static int gdf_eval_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   gdf_lfmt_qos();
   GdfEvalCtx *ctx = (GdfEvalCtx *)arg1;
+  const int num_blocks = ctx->num_blocks;
+  const int active = ctx->nthreads;
+  const int *const order = ctx->block_order;
+  const int64_t *const prefix = ctx->block_prefix;
+  const int64_t total_work = ctx->total_work;
   for (;;) {
-    int cur = __atomic_load_n(ctx->next_block, __ATOMIC_RELAXED);
-    for (;;) {
-      if (cur >= ctx->num_blocks) return 1;
-      // Claim neighboring block pairs to keep each worker's error slot writes
-      // adjacent, then switch to single blocks near the tail for balance.
-      const int chunk =
-          (ctx->num_blocks - cur > 2 * ctx->nthreads) ? 2 : 1;
-      const int next = cur + chunk;
-      if (__atomic_compare_exchange_n(ctx->next_block, &cur, next, 0,
-                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        const int end = AVMMIN(next, ctx->num_blocks);
-        for (int i = cur; i < end; ++i) {
-          gdf_eval_block(ctx, &ctx->blocks[i]);
-        }
-        break;
+    int begin = __atomic_load_n(ctx->next_block, __ATOMIC_RELAXED);
+    if (begin >= num_blocks) return 1;
+    int end;
+    const int remaining_tasks = num_blocks - begin;
+    if (remaining_tasks <= 2 * active) {
+      end = begin + 1;
+    } else {
+      const int64_t remaining_work = total_work - prefix[begin];
+      int64_t target = remaining_work / (2 * active);
+      if (target < 1) target = 1;
+      int64_t acc = 0;
+      end = begin;
+      while (end < num_blocks && acc < target) {
+        acc += prefix[end + 1] - prefix[end];
+        ++end;
       }
+      if (end <= begin) end = begin + 1;
+    }
+    if (!__atomic_compare_exchange_n(ctx->next_block, &begin, end, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      continue;
+    }
+    for (int i = begin; i < end; ++i) {
+      gdf_eval_block(ctx, &ctx->blocks[order[i]]);
     }
   }
   return 1;
@@ -3980,6 +3996,47 @@ static void gdf_worker_info_init(GdfInfo *gi, const AV2_COMMON *cm) {
   gi->gdf_block_num = cm->gdf_info.gdf_block_num;
   gi->inp_stride = cm->gdf_info.inp_stride;
   alloc_gdf_buffers(gi, cm->cur_frame->buf.y_width);
+}
+
+typedef struct {
+  int block_idx;
+  int64_t work;
+} GdfBlockRank;
+
+static int64_t gdf_block_work(const AV2_COMMON *cm, const GdfBlockUnit *b) {
+  const int block_size = cm->gdf_info.gdf_block_size;
+  const int unit_size = cm->gdf_info.gdf_unit_size;
+  const int x_end = AVMMIN(b->x_pos + block_size, b->tile_width);
+  const int clipped_w = x_end - b->x_pos;
+  if (clipped_w <= 0) return 0;
+  int64_t work = 0;
+  for (int visit = 0; visit < b->num_visits; ++visit) {
+    const int y_pos = b->y_pos[visit];
+    const int y_end = AVMMIN(y_pos + block_size, b->tile_height);
+    for (int v_pos = y_pos; v_pos < y_end; v_pos += unit_size) {
+      const int stripe_i_min =
+          AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
+      const int stripe_i_max =
+          AVMMIN(v_pos + unit_size,
+                 b->tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+          b->tile_top;
+      const int stripe_h = stripe_i_max - stripe_i_min;
+      if (stripe_h <= 0) continue;
+      work += (int64_t)(stripe_h + 2 * GDF_TEST_EXTRA_VER_BORDER) *
+              (clipped_w + 2 * GDF_TEST_EXTRA_HOR_BORDER);
+    }
+  }
+  return work > 0 ? work : 1;
+}
+
+static int gdf_block_rank_cmp(const void *pa, const void *pb) {
+  const GdfBlockRank *a = (const GdfBlockRank *)pa;
+  const GdfBlockRank *b = (const GdfBlockRank *)pb;
+  if (a->work < b->work) return 1;
+  if (a->work > b->work) return -1;
+  if (a->block_idx < b->block_idx) return -1;
+  if (a->block_idx > b->block_idx) return 1;
+  return 0;
 }
 
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
@@ -4057,6 +4114,27 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       const int id = blocks[i].blk_idx;
       if (id >= 0 && id < cm->gdf_info.gdf_block_num) blk_desc_count[id]++;
     }
+    const int rank_cap = AVMMAX(num_blocks, 1);
+    GdfBlockRank *block_rank =
+        (GdfBlockRank *)avm_malloc((size_t)rank_cap * sizeof(*block_rank));
+    int *block_order =
+        (int *)avm_malloc((size_t)rank_cap * sizeof(*block_order));
+    int64_t *block_prefix = (int64_t *)avm_malloc(
+        (size_t)(rank_cap + 1) * sizeof(*block_prefix));
+    for (int i = 0; i < num_blocks; ++i) {
+      block_rank[i].block_idx = i;
+      block_rank[i].work = gdf_block_work(cm, &blocks[i]);
+    }
+    if (num_blocks > 1) {
+      qsort(block_rank, num_blocks, sizeof(*block_rank), gdf_block_rank_cmp);
+    }
+    block_prefix[0] = 0;
+    for (int i = 0; i < num_blocks; ++i) {
+      block_order[i] = block_rank[i].block_idx;
+      block_prefix[i + 1] = block_prefix[i] + block_rank[i].work;
+    }
+    const int64_t total_block_work = block_prefix[num_blocks];
+    avm_free(block_rank);
     if (cpi->gdf_worker_info_num != lfmt_threads) {
       av2_lfmt_gdf_scratch_release(cpi);
       cpi->gdf_worker_info =
@@ -4105,6 +4183,9 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->flg_pic_error = flg_pic_error;
       c->blk_id_mult = blk_id_mult;
       c->blk_desc_count = blk_desc_count;
+      c->block_order = block_order;
+      c->block_prefix = block_prefix;
+      c->total_work = total_block_work;
       c->total_flg = worker_totals +
                      (size_t)t * GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
       c->err_pic_alt = worker_err_alt + (size_t)t * gdf_err_elems;
@@ -4146,6 +4227,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     avm_free(worker_err_alt);
     avm_free(worker_totals);
     avm_free(ctxs);
+    avm_free(block_prefix);
+    avm_free(block_order);
     avm_free(blk_desc_count);
     avm_free(blocks);
   } else {

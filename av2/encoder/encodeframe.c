@@ -1959,6 +1959,11 @@ void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd,
                              uint16_t **mc_buf, CONV_BUF_TYPE *tmp_conv_dst,
                              CalcSubpelParamsFunc calc_subpel_params_func,
                              int copy_refined_mvs);
+void av2_tip_scale_motion_field_rows(AV2_COMMON *cm, int blk_row_start,
+                                     int blk_row_end, int ref_frames_offset);
+int av2_enc_tip_prepare_motion_field(AV2_COMMON *cm);
+void av2_enc_tip_fill_smooth_motion_field(AV2_COMMON *cm);
+void av2_enc_tip_finish_motion_field(AV2_COMMON *cm);
 
 typedef struct TipWeightSlot {
   AV2_COMMON *cm;
@@ -2193,6 +2198,75 @@ static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
   }
 }
 
+typedef struct TipScaleJob {
+  AV2_COMMON *cm;
+  int ref_frames_offset;
+  int mvs_rows;
+  int band_rows;
+  int num_bands;
+  int next_band;
+} TipScaleJob;
+
+static int tip_scale_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_weight_lfmt_qos();
+  TipScaleJob *const job = (TipScaleJob *)arg1;
+  for (;;) {
+    const int band =
+        __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (band >= job->num_bands) break;
+    const int start = band * job->band_rows;
+    const int end = AVMMIN(start + job->band_rows, job->mvs_rows);
+    if (start < end) {
+      av2_tip_scale_motion_field_rows(job->cm, start, end,
+                                      job->ref_frames_offset);
+    }
+  }
+  return 1;
+}
+
+static void tip_scale_motion_field_parallel(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int ref_frames_offset = cm->tip_ref.ref_frames_offset;
+  if (mvs_rows <= 0) return;
+  const int nthreads = av2_lfmt_num_workers(cpi);
+  AVxWorker *workers = NULL;
+  if (nthreads > 1) workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (nthreads <= 1 || workers == NULL || mvs_rows == 1) {
+    av2_tip_scale_motion_field_rows(cm, 0, mvs_rows, ref_frames_offset);
+    return;
+  }
+  int band_rows = (mvs_rows + nthreads * 3 - 1) / (nthreads * 3);
+  if (band_rows < 1) band_rows = 1;
+  const int num_bands = (mvs_rows + band_rows - 1) / band_rows;
+  TipScaleJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.ref_frames_offset = ref_frames_offset;
+  job.mvs_rows = mvs_rows;
+  job.band_rows = band_rows;
+  job.num_bands = num_bands;
+  job.next_band = 0;
+  const int n_aux = AVMMIN(nthreads - 1, num_bands - 1);
+  if (n_aux < 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_scale_worker_hook;
+    worker->data1 = &job;
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  tip_scale_worker_hook(&job, NULL);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP motion-field scale worker failed");
+    }
+  }
+}
+
 static AVM_INLINE void av2_enc_setup_tip_frame(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   cm->tip_global_motion.as_int = 0;
@@ -2205,8 +2279,10 @@ static AVM_INLINE void av2_enc_setup_tip_frame(AV2_COMP *cpi) {
 #if CONFIG_COLLECT_COMPONENT_TIMING
       start_timing(cpi, av2_enc_setup_tip_frame_time);
 #endif
-      av2_enc_setup_tip_motion_field(cm);
-      if (cm->features.tip_frame_mode) {
+      if (av2_enc_tip_prepare_motion_field(cm)) {
+        tip_scale_motion_field_parallel(cpi);
+        av2_enc_tip_fill_smooth_motion_field(cm);
+        av2_enc_tip_finish_motion_field(cm);
         decide_tip_setting_and_setup_tip_frame(cpi);
       }
 #if CONFIG_COLLECT_COMPONENT_TIMING

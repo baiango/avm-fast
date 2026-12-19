@@ -258,12 +258,15 @@ void av2_tip_enc_search_ctx_prepare_width(void *search_ctx, int blk_col_end,
                                      unit_blk_size, max_allow_blk_size);
 }
 
-static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
-                                            const int ref_frames_offset) {
+static void tip_temporal_scale_motion_field_rows(
+    AV2_COMMON *cm, int blk_row_start, int blk_row_end,
+    const int ref_frames_offset) {
   const int mvs_rows =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int mvs_cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  const int row_start = AVMMAX(0, blk_row_start);
+  const int row_end = AVMMIN(mvs_rows, blk_row_end);
 #if defined(__ARM_NEON)
   const int num_clamped =
       ref_frames_offset > 0
@@ -274,7 +277,7 @@ static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
   const int32x4_t voff = vdupq_n_s32(ref_frames_offset);
   const int32x4_t vzero = vdupq_n_s32(0);
 #endif
-  for (int blk_row = 0; blk_row < mvs_rows; ++blk_row) {
+  for (int blk_row = row_start; blk_row < row_end; ++blk_row) {
     TPL_MV_REF *const row = cm->tpl_mvs_rows[blk_row];
     int blk_col = 0;
     while (blk_col < mvs_cols) {
@@ -338,6 +341,20 @@ static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
       ++blk_col;
     }
   }
+}
+
+void av2_tip_scale_motion_field_rows(AV2_COMMON *cm, int blk_row_start,
+                                     int blk_row_end,
+                                     int ref_frames_offset) {
+  tip_temporal_scale_motion_field_rows(cm, blk_row_start, blk_row_end,
+                                       ref_frames_offset);
+}
+
+static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
+                                            const int ref_frames_offset) {
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  tip_temporal_scale_motion_field_rows(cm, 0, mvs_rows, ref_frames_offset);
 }
 
 // Compute number of rows/columns/stride in TMVP unit (8x8)
@@ -664,6 +681,26 @@ static void enc_decide_tip_mode(AV2_COMMON *cm) {
     tip_ref->ref_frame[0] = NONE_FRAME;
     tip_ref->ref_frame[1] = NONE_FRAME;
   }
+}
+
+int av2_enc_tip_prepare_motion_field(AV2_COMMON *cm) {
+  enc_decide_tip_mode(cm);
+  if (!cm->features.tip_frame_mode) return 0;
+  tip_config_tip_parameter(cm);
+  return 1;
+}
+
+void av2_enc_tip_fill_smooth_motion_field(AV2_COMMON *cm) {
+  if (cm->features.allow_tip_hole_fill) {
+    tip_fill_motion_field_holes(cm);
+    tip_blk_average_filter_mv(cm);
+  }
+}
+
+void av2_enc_tip_finish_motion_field(AV2_COMMON *cm) {
+  av2_fill_tpl_mvs_sample_gap(cm);
+  cm->features.use_optflow_tip =
+      cm->features.tip_frame_mode && cm->has_both_sides_refs;
 }
 
 void av2_enc_setup_tip_motion_field(AV2_COMMON *cm) {

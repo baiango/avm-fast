@@ -139,6 +139,32 @@ static AVM_INLINE int av2_lfmt_nested_allowed(void) {
   return env != NULL && atoi(env) != 0;
 }
 
+// Conservative area-based break-even table for automatic LFMT team sizes.
+// Small frames do not provide enough filter work to amortize waking a large
+// team; explicit AV2_LFMT widths bypass this cap unchanged.
+static AVM_INLINE int av2_lfmt_auto_area_cap(const AV2_COMP *cpi, int n) {
+  if (cpi == NULL) return n;
+  const int w = cpi->common.width;
+  const int h = cpi->common.height;
+  if (w <= 0 || h <= 0) return n;
+  const long long area = (long long)w * (long long)h;
+  int cap;
+  if (area <= 160LL * 120) {
+    cap = 1;
+  } else if (area <= 320LL * 180) {
+    cap = 2;
+  } else if (area <= 480LL * 240) {
+    cap = 3;
+  } else if (area <= 640LL * 360) {
+    cap = 4;
+  } else if (area <= 960LL * 540) {
+    cap = 6;
+  } else {
+    cap = 8;
+  }
+  return n < cap ? n : cap;
+}
+
 static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
 #if CONFIG_MULTITHREAD
   // The loop-filter pool composes with tile threading: tiles finish before the
@@ -161,6 +187,7 @@ static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
     const int leased_aux = avm_worker_lfmt_active_leases();
     n = cores - 1 - busy_workers - leased_aux;
     if (n > 8) n = 8;
+    n = av2_lfmt_auto_area_cap(cpi, n);
   }
   if (n <= 1) return 0;
   if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;

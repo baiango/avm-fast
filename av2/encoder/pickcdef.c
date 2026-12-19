@@ -1012,6 +1012,8 @@ typedef struct {
   int idx;
   int dlist_offset;
   int dlist_count;
+  int step_r;
+  int xsize;
   // Estimated evaluation cost: block area, active strengths and planes.
   int64_t weight;
 } CdefSbUnit;
@@ -1024,17 +1026,24 @@ typedef struct {
 } CdefHaloKey;
 
 typedef struct {
+  int unit_begin;
+  int unit_count;
+  int64_t weight;
+} CdefEvalJob;
+
+typedef struct {
   AV2_COMMON *cm;
   const YV12_BUFFER_CONFIG *frame;
   const YV12_BUFFER_CONFIG *ref;
   MACROBLOCKD *xd;
   const CdefSbUnit *units;
-  int num_units;
+  const CdefEvalJob *jobs;
+  int num_jobs;
   int nthreads;
   int worker;
-  // Work-stealing cursor and cumulative weight of the sorted unit list.
-  int *next_unit;
-  const int64_t *unit_prefix;
+  // Work-stealing cursor and cumulative weight of the job list.
+  int *next_job;
+  const int64_t *job_prefix;
   int64_t total_weight;
   int pick_method;
   int total_strengths;
@@ -1144,6 +1153,28 @@ static void cdef_collect_band_scan(const CdefCollectTask *const task) {
           AVMMIN(unit_h, (mi_params->mi_rows - MI_SIZE_64X64 * fbr) * MI_SIZE);
       const int64_t blocks_8x8 =
           (int64_t)(AVMMAX(clip_w, 0) >> 3) * AVMMAX(clip_h >> 3, 0);
+      int step_r = 1;
+      int nhb = AVMMIN(MI_SIZE_64X64, mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+      int hb_step = 1;
+      if (bs > BLOCK_64X64 && bs <= BLOCK_256X256) {
+        if (unit_h == 256) {
+          step_r = 4;
+        } else if (unit_h == 128) {
+          step_r = 2;
+        }
+        if (unit_w == 256) {
+          nhb = AVMMIN(MI_SIZE_256X256,
+                       mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+          hb_step = 4;
+        } else if (unit_w == 128) {
+          nhb = AVMMIN(MI_SIZE_128X128,
+                       mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+          hb_step = 2;
+        }
+      }
+      const int xoff = CDEF_HBORDER * (fbc != 0);
+      const int xsize =
+          (nhb << MI_SIZE_LOG2) + CDEF_HBORDER * (fbc + hb_step < nhfb) + xoff;
       const int unit_offset = dlist_count;
       const int list_count = av2_cdef_compute_sb_list(
           cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64,
@@ -1157,6 +1188,8 @@ static void cdef_collect_band_scan(const CdefCollectTask *const task) {
       u->idx = count;
       u->dlist_offset = unit_offset;
       u->dlist_count = list_count;
+      u->step_r = step_r;
+      u->xsize = xsize;
       u->weight = AVMMAX(blocks_8x8 + filter_cost, (int64_t)1);
       count++;
     }
@@ -1480,34 +1513,38 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
   cdef_lfmt_qos();
   CdefCtx *ctx = (CdefCtx *)arg1;
   uint64_t unfiltered = 0;
-  const int num_units = ctx->num_units;
+  const int num_jobs = ctx->num_jobs;
   const int active = ctx->nthreads;
-  const int64_t *prefix = ctx->unit_prefix;
-  int *const next_unit = ctx->next_unit;
+  const int64_t *prefix = ctx->job_prefix;
+  int *const next_job = ctx->next_job;
   for (;;) {
-    int begin = __atomic_load_n(next_unit, __ATOMIC_RELAXED);
-    if (begin >= num_units) break;
-    const int remaining_units = num_units - begin;
+    int begin = __atomic_load_n(next_job, __ATOMIC_RELAXED);
+    if (begin >= num_jobs) break;
+    const int remaining_jobs = num_jobs - begin;
     int end;
-    if (remaining_units <= 2 * active) {
+    if (remaining_jobs <= 2 * active) {
       end = begin + 1;
     } else {
       int64_t target = (ctx->total_weight - prefix[begin]) / (2 * active);
       if (target < 1) target = 1;
       int64_t acc = 0;
       end = begin;
-      while (end < num_units && acc < target) {
+      while (end < num_jobs && acc < target) {
         acc += prefix[end + 1] - prefix[end];
         ++end;
       }
       if (end <= begin) end = begin + 1;
     }
-    if (!__atomic_compare_exchange_n(next_unit, &begin, end, 0,
+    if (!__atomic_compare_exchange_n(next_job, &begin, end, 0,
                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       continue;
     }
-    for (int i = begin; i < end; ++i) {
-      cdef_eval_sb(ctx, &ctx->units[i], &unfiltered);
+    for (int j = begin; j < end; ++j) {
+      const CdefEvalJob *const job = &ctx->jobs[j];
+      const int job_end = job->unit_begin + job->unit_count;
+      for (int k = job->unit_begin; k < job_end; ++k) {
+        cdef_eval_sb(ctx, &ctx->units[k], &unfiltered);
+      }
     }
   }
   ctx->unfiltered_sum = unfiltered;
@@ -1675,13 +1712,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     if (sb_count > 1) {
       qsort(units, sb_count, sizeof(*units), cdef_unit_weight_cmp);
     }
-    int64_t *unit_prefix =
-        (int64_t *)avm_malloc((size_t)(sb_count + 1) * sizeof(*unit_prefix));
-    unit_prefix[0] = 0;
-    for (int i = 0; i < sb_count; ++i) {
-      unit_prefix[i + 1] = unit_prefix[i] + units[i].weight;
-    }
-    const int64_t total_weight = unit_prefix[sb_count];
+    int64_t total_weight = 0;
+    for (int i = 0; i < sb_count; ++i) total_weight += units[i].weight;
     int active_threads = 0;
     if (sb_count > 0) {
       active_threads = lfmt_threads < sb_count ? lfmt_threads : sb_count;
@@ -1690,8 +1722,76 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       if (work_lanes < active_threads) active_threads = (int)work_lanes;
       if (active_threads < 1) active_threads = 1;
     }
-    DECLARE_ALIGNED(128, int, next_unit);
-    next_unit = 0;
+    CdefEvalJob *eval_jobs = NULL;
+    int num_jobs = 0;
+    int64_t *job_prefix = NULL;
+    if (sb_count > 0) {
+      const int tail_start =
+          sb_count > 2 * active_threads ? sb_count - 2 * active_threads : 0;
+      int64_t run_cap = units[0].weight * 2;
+      const int lane_div = active_threads > 0 ? 8 * active_threads : 1;
+      const int64_t avg_cap = total_weight / lane_div;
+      if (avg_cap > run_cap) run_cap = avg_cap;
+      int *grid_pos =
+          (int *)avm_malloc((size_t)nvfb * nhfb * sizeof(*grid_pos));
+      for (int i = 0; i < nvfb * nhfb; ++i) grid_pos[i] = -1;
+      for (int i = 0; i < sb_count; ++i) {
+        grid_pos[units[i].fbr * nhfb + units[i].fbc] = i;
+      }
+      uint8_t *used = (uint8_t *)avm_calloc((size_t)sb_count, 1);
+      CdefSbUnit *packed =
+          (CdefSbUnit *)avm_malloc((size_t)sb_count * sizeof(*packed));
+      eval_jobs =
+          (CdefEvalJob *)avm_malloc((size_t)sb_count * sizeof(*eval_jobs));
+      int packed_n = 0;
+      for (int i = 0; i < sb_count; ++i) {
+        if (used[i]) continue;
+        used[i] = 1;
+        const int begin = packed_n;
+        int count = 0;
+        int64_t wsum = 0;
+        if (i < tail_start) {
+          int cur = i;
+          while (cur >= 0 && count < 4) {
+            const CdefSbUnit *const u = &units[cur];
+            packed[packed_n++] = *u;
+            count++;
+            wsum += u->weight;
+            if (count >= 4 || cur >= tail_start) break;
+            const int next_fbr = u->fbr + u->step_r;
+            if (next_fbr >= nvfb) break;
+            const int nxt = grid_pos[next_fbr * nhfb + u->fbc];
+            if (nxt < 0 || used[nxt] || nxt >= tail_start) break;
+            const CdefSbUnit *const v = &units[nxt];
+            if (v->xsize != u->xsize) break;
+            if (wsum + v->weight > run_cap) break;
+            used[nxt] = 1;
+            cur = nxt;
+          }
+        } else {
+          packed[packed_n++] = units[i];
+          count = 1;
+          wsum = units[i].weight;
+        }
+        eval_jobs[num_jobs].unit_begin = begin;
+        eval_jobs[num_jobs].unit_count = count;
+        eval_jobs[num_jobs].weight = wsum;
+        num_jobs++;
+      }
+      avm_free(used);
+      avm_free(grid_pos);
+      avm_free(units);
+      units = packed;
+      job_prefix =
+          (int64_t *)avm_malloc((size_t)(num_jobs + 1) * sizeof(*job_prefix));
+      job_prefix[0] = 0;
+      for (int j = 0; j < num_jobs; ++j) {
+        job_prefix[j + 1] = job_prefix[j] + eval_jobs[j].weight;
+      }
+      total_weight = job_prefix[num_jobs];
+    }
+    DECLARE_ALIGNED(128, int, next_job);
+    next_job = 0;
     CdefCtx ctxs[MAX_NUM_THREADS];
     for (int t = 0; t < active_threads; ++t) {
       CdefCtx *c = &ctxs[t];
@@ -1701,11 +1801,12 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->ref = ref;
       c->xd = xd;
       c->units = units;
-      c->num_units = sb_count;
+      c->jobs = eval_jobs;
+      c->num_jobs = num_jobs;
       c->nthreads = active_threads;
       c->worker = t;
-      c->next_unit = &next_unit;
-      c->unit_prefix = unit_prefix;
+      c->next_job = &next_job;
+      c->job_prefix = job_prefix;
       c->total_weight = total_weight;
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
@@ -1766,7 +1867,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       if (ctxs[t].halo_keys != NULL) avm_free(ctxs[t].halo_keys);
       if (ctxs[t].halo_rows != NULL) avm_free(ctxs[t].halo_rows);
     }
-    avm_free(unit_prefix);
+    if (job_prefix != NULL) avm_free(job_prefix);
+    if (eval_jobs != NULL) avm_free(eval_jobs);
     avm_free(unit_dlists);
     avm_free(units);
   } else {

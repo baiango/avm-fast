@@ -235,6 +235,7 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
 
 #define CDEF_DUAL_PARALLEL_WORK (16 * 1024)
 #define CDEF_DUAL_LANE_GRAIN (4 * 1024)
+#define CDEF_EVAL_MIN_WORK (8 * 1024)
 
 typedef struct {
   uint64_t best_tot_mse;
@@ -1680,10 +1681,19 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     for (int i = 0; i < sb_count; ++i) {
       unit_prefix[i + 1] = unit_prefix[i] + units[i].weight;
     }
+    const int64_t total_weight = unit_prefix[sb_count];
+    int active_threads = 0;
+    if (sb_count > 0) {
+      active_threads = lfmt_threads < sb_count ? lfmt_threads : sb_count;
+      const int64_t work_lanes =
+          (total_weight + CDEF_EVAL_MIN_WORK - 1) / CDEF_EVAL_MIN_WORK;
+      if (work_lanes < active_threads) active_threads = (int)work_lanes;
+      if (active_threads < 1) active_threads = 1;
+    }
     DECLARE_ALIGNED(128, int, next_unit);
     next_unit = 0;
     CdefCtx ctxs[MAX_NUM_THREADS];
-    for (int t = 0; t < lfmt_threads; ++t) {
+    for (int t = 0; t < active_threads; ++t) {
       CdefCtx *c = &ctxs[t];
       memset(c, 0, sizeof(*c));
       c->cm = cm;
@@ -1692,11 +1702,11 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->xd = xd;
       c->units = units;
       c->num_units = sb_count;
-      c->nthreads = lfmt_threads;
+      c->nthreads = active_threads;
       c->worker = t;
       c->next_unit = &next_unit;
       c->unit_prefix = unit_prefix;
-      c->total_weight = unit_prefix[sb_count];
+      c->total_weight = total_weight;
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
       c->pri_strengths = pri_strength_tab;
@@ -1728,10 +1738,11 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           (size_t)c->halo_entries * CDEF_VBORDER * CDEF_BSTRIDE *
           sizeof(*c->halo_rows));
     }
-    AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+    AVxWorker *const workers =
+        active_threads > 1 ? av2_lfmt_pool_get(cpi, active_threads) : NULL;
     const AVxWorkerInterface *const winterface = avm_get_worker_interface();
     if (workers != NULL) {
-      for (int i = 1; i < lfmt_threads; ++i) {
+      for (int i = 1; i < active_threads; ++i) {
         AVxWorker *const worker = &workers[i - 1];
         worker->hook = cdef_eval_worker_hook;
         worker->data1 = &ctxs[i];
@@ -1739,18 +1750,18 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         winterface->launch(worker);
       }
       cdef_eval_worker_hook(&ctxs[0], NULL);
-      for (int i = 1; i < lfmt_threads; ++i) {
+      for (int i = 1; i < active_threads; ++i) {
         if (!winterface->sync(&workers[i - 1])) {
           assert(0 && "AV2_LFMT CDEF worker failed");
         }
       }
     } else {
-      for (int t = 0; t < lfmt_threads; ++t) {
+      for (int t = 0; t < active_threads; ++t) {
         cdef_eval_worker_hook(&ctxs[t], NULL);
       }
     }
     unfiltered_mse = 0;
-    for (int t = 0; t < lfmt_threads; ++t) {
+    for (int t = 0; t < active_threads; ++t) {
       unfiltered_mse += ctxs[t].unfiltered_sum;
       if (ctxs[t].halo_keys != NULL) avm_free(ctxs[t].halo_keys);
       if (ctxs[t].halo_rows != NULL) avm_free(ctxs[t].halo_rows);

@@ -1079,22 +1079,41 @@ static int cdef_dual_lane_hook(void *arg1, void *arg2) {
   return 1;
 }
 
-// Enumerates the filter blocks that the serial search would visit, in the same
-// order, and records the index of each block in the MSE arrays. BRU-inactive
-// blocks are marked in the mode info exactly as the serial loop does. The
-// exact filter-block lists are retained for evaluation and the dispatch weight
-// uses their lengths plus the halo area.
-static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_params,
-                            int nvfb, int nhfb, int total_strengths,
-                            int num_planes, CdefSbUnit **out,
-                            cdef_list **out_dlists) {
-  const int max_sbs = nvfb * nhfb;
-  CdefSbUnit *units = (CdefSbUnit *)avm_malloc(max_sbs * sizeof(*units));
-  cdef_list *dlists = (cdef_list *)avm_malloc(
-      ((size_t)max_sbs * 64 + 64) * sizeof(*dlists));
+typedef struct {
+  int fbr_begin;
+  int fbr_end;
+  CdefSbUnit *units;
+  int units_capacity;
+  int num_units;
+  cdef_list *dlists;
+  int dlists_capacity;
+  int num_dlists;
+  MB_MODE_INFO **bru_inactive;
+  int bru_capacity;
+  int num_bru;
+} CdefCollectBand;
+
+typedef struct {
+  AV2_COMMON *cm;
+  const CommonModeInfoParams *mi_params;
+  int nvfb;
+  int nhfb;
+  int total_strengths;
+  int num_planes;
+  CdefCollectBand *band;
+} CdefCollectTask;
+
+static void cdef_collect_band_scan(const CdefCollectTask *const task) {
+  AV2_COMMON *const cm = task->cm;
+  const CommonModeInfoParams *const mi_params = task->mi_params;
+  const int nhfb = task->nhfb;
+  const int total_strengths = task->total_strengths;
+  const int num_planes = task->num_planes;
+  CdefCollectBand *const band = task->band;
   int count = 0;
   int dlist_count = 0;
-  for (int fbr = 0; fbr < nvfb; ++fbr) {
+  int bru_count = 0;
+  for (int fbr = band->fbr_begin; fbr < band->fbr_end; ++fbr) {
     for (int fbc = 0; fbc < nhfb; ++fbc) {
       if (cm->cdef_info.cdef_on_skip_txfm_frame_enable == 0 &&
           sb_all_skip(mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64)) {
@@ -1104,7 +1123,7 @@ static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_param
           mi_params->mi_grid_base[MI_SIZE_64X64 * fbr * mi_params->mi_stride +
                                   MI_SIZE_64X64 * fbc];
       if (cm->bru.enabled && mbmi->sb_active_mode != BRU_ACTIVE_SB) {
-        mbmi->cdef_strength = -1;
+        band->bru_inactive[bru_count++] = mbmi;
         continue;
       }
       BLOCK_SIZE bs = mbmi->sb_type[PLANE_TYPE_Y];
@@ -1127,22 +1146,180 @@ static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_param
       const int unit_offset = dlist_count;
       const int list_count = av2_cdef_compute_sb_list(
           cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64,
-          dlists + unit_offset, bs, num_planes);
+          band->dlists + unit_offset, bs, num_planes);
       dlist_count += list_count;
       const int64_t filter_cost =
           (int64_t)list_count * total_strengths * num_planes;
-      units[count].fbr = fbr;
-      units[count].fbc = fbc;
-      units[count].idx = count;
-      units[count].dlist_offset = unit_offset;
-      units[count].dlist_count = list_count;
-      units[count].weight = AVMMAX(blocks_8x8 + filter_cost, (int64_t)1);
+      CdefSbUnit *const u = &band->units[count];
+      u->fbr = fbr;
+      u->fbc = fbc;
+      u->idx = count;
+      u->dlist_offset = unit_offset;
+      u->dlist_count = list_count;
+      u->weight = AVMMAX(blocks_8x8 + filter_cost, (int64_t)1);
       count++;
     }
   }
+  band->num_units = count;
+  band->num_dlists = dlist_count;
+  band->num_bru = bru_count;
+}
+
+static int cdef_collect_band_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  cdef_collect_band_scan((const CdefCollectTask *)arg1);
+  return 1;
+}
+
+// Enumerates the filter blocks that the serial search would visit, in the same
+// raster order, and records the index of each block in the MSE arrays. Bands
+// scan into private descriptors without mode-info writes; the caller prefixes
+// their lengths, compacts in raster order and commits BRU-inactive stores.
+// The exact filter-block lists are retained for evaluation and the dispatch
+// weight uses their lengths plus the halo area.
+static int cdef_collect_sbs(AV2_COMP *cpi, AV2_COMMON *cm,
+                            const CommonModeInfoParams *mi_params, int nvfb,
+                            int nhfb, int total_strengths, int num_planes,
+                            int lfmt_threads, CdefSbUnit **out,
+                            cdef_list **out_dlists) {
+  const int max_sbs = nvfb * nhfb;
+  int bands = lfmt_threads > 1 ? lfmt_threads : 1;
+  if (bands > nvfb) bands = nvfb;
+  if (bands < 1) bands = 1;
+  if (bands == 1) {
+    CdefSbUnit *units =
+        (CdefSbUnit *)avm_malloc((size_t)(max_sbs > 0 ? max_sbs : 1) *
+                                 sizeof(*units));
+    cdef_list *dlists =
+        (cdef_list *)avm_malloc(((size_t)max_sbs * 64 + 64) * sizeof(*dlists));
+    MB_MODE_INFO **bru = (MB_MODE_INFO **)avm_malloc(
+        (size_t)(max_sbs > 0 ? max_sbs : 1) * sizeof(*bru));
+    CdefCollectBand band;
+    memset(&band, 0, sizeof(band));
+    band.fbr_begin = 0;
+    band.fbr_end = nvfb;
+    band.units = units;
+    band.units_capacity = max_sbs;
+    band.dlists = dlists;
+    band.dlists_capacity = max_sbs * 64 + 64;
+    band.bru_inactive = bru;
+    band.bru_capacity = max_sbs;
+    CdefCollectTask task;
+    task.cm = cm;
+    task.mi_params = mi_params;
+    task.nvfb = nvfb;
+    task.nhfb = nhfb;
+    task.total_strengths = total_strengths;
+    task.num_planes = num_planes;
+    task.band = &band;
+    cdef_collect_band_scan(&task);
+    for (int k = 0; k < band.num_bru; ++k) {
+      band.bru_inactive[k]->cdef_strength = -1;
+    }
+    avm_free(bru);
+    *out = units;
+    *out_dlists = dlists;
+    return band.num_units;
+  }
+
+  CdefCollectBand *band_infos = (CdefCollectBand *)avm_calloc(
+      (size_t)bands, sizeof(*band_infos));
+  CdefCollectTask *tasks =
+      (CdefCollectTask *)avm_malloc((size_t)bands * sizeof(*tasks));
+  int total_units = 0;
+  int total_dlists = 0;
+  for (int b = 0; b < bands; ++b) {
+    CdefCollectBand *const bi = &band_infos[b];
+    bi->fbr_begin = (b * nvfb) / bands;
+    bi->fbr_end = ((b + 1) * nvfb) / bands;
+    const int rows = bi->fbr_end - bi->fbr_begin;
+    const int cells = rows * nhfb;
+    bi->units_capacity = cells > 0 ? cells : 1;
+    // A unit starting in this band can extend up to a 256x256 block, four
+    // filter-block rows, so reserve the extra rows in the list pool.
+    bi->dlists_capacity = (rows + 4) * nhfb * 64 + 64;
+    bi->bru_capacity = cells > 0 ? cells : 1;
+    bi->units = (CdefSbUnit *)avm_malloc(
+        (size_t)bi->units_capacity * sizeof(*bi->units));
+    bi->dlists = (cdef_list *)avm_malloc(
+        (size_t)bi->dlists_capacity * sizeof(*bi->dlists));
+    bi->bru_inactive = (MB_MODE_INFO **)avm_malloc(
+        (size_t)bi->bru_capacity * sizeof(*bi->bru_inactive));
+    tasks[b].cm = cm;
+    tasks[b].mi_params = mi_params;
+    tasks[b].nvfb = nvfb;
+    tasks[b].nhfb = nhfb;
+    tasks[b].total_strengths = total_strengths;
+    tasks[b].num_planes = num_planes;
+    tasks[b].band = bi;
+  }
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, bands);
+  int had_error = 0;
+  if (workers != NULL) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < bands; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = cdef_collect_band_hook;
+      worker->data1 = &tasks[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    cdef_collect_band_hook(&tasks[0], NULL);
+    for (int i = 1; i < bands; ++i) {
+      had_error |= !winterface->sync(&workers[i - 1]);
+    }
+  } else {
+    for (int b = 0; b < bands; ++b) {
+      cdef_collect_band_hook(&tasks[b], NULL);
+    }
+  }
+  for (int b = 0; b < bands; ++b) {
+    total_units += band_infos[b].num_units;
+    total_dlists += band_infos[b].num_dlists;
+  }
+  CdefSbUnit *units = (CdefSbUnit *)avm_malloc(
+      (size_t)(total_units > 0 ? total_units : 1) * sizeof(*units));
+  cdef_list *dlists = (cdef_list *)avm_malloc(
+      (size_t)(total_dlists > 0 ? total_dlists : 1) * sizeof(*dlists));
+  int out_unit_count = 0;
+  int out_dlist_count = 0;
+  for (int b = 0; b < bands; ++b) {
+    CdefCollectBand *const bi = &band_infos[b];
+    for (int k = 0; k < bi->num_units; ++k) {
+      CdefSbUnit u = bi->units[k];
+      const int old_offset = u.dlist_offset;
+      const int count = u.dlist_count;
+      u.idx = out_unit_count;
+      u.dlist_offset = out_dlist_count;
+      if (count > 0) {
+        memcpy(dlists + out_dlist_count, bi->dlists + old_offset,
+               (size_t)count * sizeof(*dlists));
+      }
+      out_dlist_count += count;
+      units[out_unit_count++] = u;
+    }
+  }
+  for (int b = 0; b < bands; ++b) {
+    CdefCollectBand *const bi = &band_infos[b];
+    for (int k = 0; k < bi->num_bru; ++k) {
+      bi->bru_inactive[k]->cdef_strength = -1;
+    }
+    avm_free(bi->bru_inactive);
+    avm_free(bi->dlists);
+    avm_free(bi->units);
+  }
+  avm_free(tasks);
+  avm_free(band_infos);
+  if (had_error) {
+    avm_free(dlists);
+    avm_free(units);
+    avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                       "AV2_LFMT CDEF collect worker failed");
+  }
   *out = units;
   *out_dlists = dlists;
-  return count;
+  return out_unit_count;
 }
 
 // Orders units by descending estimated work, keeping original raster order
@@ -1492,8 +1669,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   if (lfmt_threads > 1) {
     CdefSbUnit *units = NULL;
     cdef_list *unit_dlists = NULL;
-    sb_count = cdef_collect_sbs(cm, mi_params, nvfb, nhfb, total_strengths,
-                                num_planes, &units, &unit_dlists);
+    sb_count = cdef_collect_sbs(cpi, cm, mi_params, nvfb, nhfb, total_strengths,
+                                num_planes, lfmt_threads, &units, &unit_dlists);
     if (sb_count > 1) {
       qsort(units, sb_count, sizeof(*units), cdef_unit_weight_cmp);
     }

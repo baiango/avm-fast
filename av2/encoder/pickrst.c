@@ -281,7 +281,10 @@ typedef enum {
   LFMT_KIND_GATHER_STATS = 0,
   LFMT_KIND_FRAME_FILTER_COST = 1,
   LFMT_KIND_NONE_BASELINE = 2,
+  LFMT_KIND_CLASS_COLLAPSE = 3,
 } LfmtKind;
+
+typedef struct RstUnitStats RstUnitStats;
 
 typedef struct {
   int num_feat;
@@ -309,6 +312,13 @@ typedef struct LfmtJob {
   const int64_t *cost_prefix;
   int64_t cost_total_weight;
   LfmtUnitCost *cost_unit_results;
+  // Class-collapse pass.
+  RstUnitStats *collapse_stats;
+  int collapse_num_units;
+  int collapse_num_stats_classes;
+  int collapse_target_classes;
+  int collapse_num_feat;
+  const uint8_t *collapse_converter;
   // Statistics-gather work stealing: units are immutable and each writes its
   // own stats slot, so workers pull batches from this cursor in any order.
   DECLARE_ALIGNED(128, int, next_unit);
@@ -328,7 +338,7 @@ static AVM_INLINE RestSearchCtxt *lfmt_scratch_slot(const LfmtJob *job,
 }
 
 // RU statistics for solving Wiener filters.
-typedef struct RstUnitStats {
+struct RstUnitStats {
   double A[WIENERNS_R_SIZE];
   double b[WIENERNS_B_SIZE];
   double weight;  // Importance of this stat in the frame.
@@ -339,7 +349,7 @@ typedef struct RstUnitStats {
   int ru_idx;                                     // debug.
   int ru_idx_in_tile;                             // debug.
   int plane;                                      // debug.
-} RstUnitStats;
+};
 
 // Evaluates d = sse - 2 b^T f + f^T A f from the normal equations with the
 // candidate taps, normalized to pixel-squared units.
@@ -3911,6 +3921,29 @@ static void collapse_stats_to_target_classes(int target_classes,
   unit_stats->num_stats_classes = target_classes;
 }
 
+#define LFMT_COLLAPSE_MIN_BYTES_PER_WORKER (256 * 1024)
+
+static int lfmt_collapse_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  const int idx = wctx->worker_idx;
+  const int num_units = job->collapse_num_units;
+  const int active = job->nthreads;
+  const int begin = (int)(((int64_t)num_units * idx) / active);
+  const int end = (int)(((int64_t)num_units * (idx + 1)) / active);
+  for (int i = begin; i < end; ++i) {
+    assert(job->collapse_stats[i].num_stats_classes ==
+           job->collapse_num_stats_classes);
+    collapse_stats_to_target_classes(job->collapse_target_classes,
+                                     job->collapse_converter,
+                                     job->collapse_num_feat,
+                                     &job->collapse_stats[i]);
+  }
+  return 1;
+}
+
 // Initial set of stats are determined using num_stats_classes classes. This
 // routine collapses the initial set of stats to num_target_classes for
 // downstream use.
@@ -3921,11 +3954,59 @@ static void collapse_all_stats(RestSearchCtxt *rsc, int num_stats_classes,
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
   const int num_feat = nsfilter_params->ncoeffs;
-  VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
-    RstUnitStats *unit_stats_ptr = (RstUnitStats *)unit_stats.pointer;
-    assert(unit_stats_ptr->num_stats_classes == num_stats_classes);
+  RstUnitStats *stats = (RstUnitStats *)rsc->wienerns_stats->data;
+  const int num_units = (int)rsc->wienerns_stats->size;
+  // Matrix bytes rewritten by this transition: copy/zero of the target
+  // classes plus one addition pass per source class.
+  const int64_t matrix_bytes =
+      (int64_t)num_units *
+      (num_stats_classes + num_target_classes) * num_feat * num_feat *
+      (int64_t)sizeof(double);
+  if (rsc->lfmt_nthreads > 1 && num_units > 1) {
+    int active = (int)((matrix_bytes + LFMT_COLLAPSE_MIN_BYTES_PER_WORKER - 1) /
+                       LFMT_COLLAPSE_MIN_BYTES_PER_WORKER);
+    if (active < 1) active = 1;
+    if (active > rsc->lfmt_nthreads) active = rsc->lfmt_nthreads;
+    if (active > num_units) active = num_units;
+    if (active > 1) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      LfmtJob job;
+      memset(&job, 0, sizeof(job));
+      job.kind = LFMT_KIND_CLASS_COLLAPSE;
+      job.base = rsc;
+      job.nthreads = active;
+      job.collapse_stats = stats;
+      job.collapse_num_units = num_units;
+      job.collapse_num_stats_classes = num_stats_classes;
+      job.collapse_target_classes = num_target_classes;
+      job.collapse_num_feat = num_feat;
+      job.collapse_converter = class_converter;
+      LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+      for (int i = 0; i < active; ++i) {
+        wctx[i].job = &job;
+        wctx[i].worker_idx = i;
+      }
+      for (int i = 1; i < active; ++i) {
+        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+        worker->hook = lfmt_collapse_worker_hook;
+        worker->data1 = &wctx[i];
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      lfmt_collapse_worker_hook(&wctx[0], NULL);
+      for (int i = 1; i < active; ++i) {
+        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+        if (!winterface->sync(worker)) {
+          assert(0 && "AV2_LFMT worker failed");
+        }
+      }
+      return;
+    }
+  }
+  for (int i = 0; i < num_units; ++i) {
+    assert(stats[i].num_stats_classes == num_stats_classes);
     collapse_stats_to_target_classes(num_target_classes, class_converter,
-                                     num_feat, unit_stats_ptr);
+                                     num_feat, &stats[i]);
   }
 }
 

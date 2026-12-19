@@ -4046,6 +4046,119 @@ static int gdf_block_rank_cmp(const void *pa, const void *pb) {
   return 0;
 }
 
+typedef struct {
+  const AV2_COMMON *cm;
+  int sb_size;
+  int rec_height;
+  int rec_width;
+  int row_start;
+  int row_end;
+  int cap;
+  int *ids;
+  int count;
+  int overflow;
+} GdfRosterCtx;
+
+static int gdf_roster_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  gdf_lfmt_qos();
+  GdfRosterCtx *ctx = (GdfRosterCtx *)arg1;
+  const AV2_COMMON *const cm = ctx->cm;
+  const int sb_size = ctx->sb_size;
+  const int rec_height = ctx->rec_height;
+  const int rec_width = ctx->rec_width;
+  const int cap = ctx->cap;
+  int *const ids = ctx->ids;
+  int count = 0;
+  for (int sb_row = ctx->row_start; sb_row < ctx->row_end; ++sb_row) {
+    const int y_pos = sb_row * sb_size;
+    const int y_end = AVMMIN(y_pos + sb_size, rec_height);
+    for (int x_pos = 0; x_pos < rec_width; x_pos += sb_size) {
+      const int x_end = AVMMIN(x_pos + sb_size, rec_width);
+      for (int v_pos = y_pos; v_pos < y_end; v_pos += 4) {
+        for (int u_pos = x_pos; u_pos < x_end; u_pos += 4) {
+          const int this_blk_idx = gdf_get_block_idx(cm, v_pos, u_pos);
+          if (this_blk_idx >= 0) {
+            if (count < cap) {
+              ids[count] = this_blk_idx;
+            } else {
+              ctx->overflow = 1;
+            }
+            count++;
+          }
+        }
+      }
+    }
+  }
+  ctx->count = count;
+  return 1;
+}
+
+static int gdf_build_roster_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
+                                 int *block_ids, int lfmt_threads,
+                                 int *out_count) {
+  const int sb_size = cm->mib_size << MI_SIZE_LOG2;
+  const int rec_height = cm->cur_frame->buf.y_height;
+  const int rec_width = cm->cur_frame->buf.y_width;
+  const int num_sb_rows = (rec_height + sb_size - 1) / sb_size;
+  const int bands = AVMMIN(lfmt_threads, num_sb_rows);
+  const int cap = cm->gdf_info.gdf_block_num;
+  if (bands < 2 || cap <= 0) return 0;
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, bands);
+  if (workers == NULL) return 0;
+  int *band_ids =
+      (int *)avm_malloc((size_t)bands * (size_t)cap * sizeof(*band_ids));
+  if (band_ids == NULL) return 0;
+  GdfRosterCtx ctxs[MAX_NUM_THREADS];
+  for (int b = 0; b < bands; ++b) {
+    GdfRosterCtx *c = &ctxs[b];
+    c->cm = cm;
+    c->sb_size = sb_size;
+    c->rec_height = rec_height;
+    c->rec_width = rec_width;
+    c->row_start = (b * num_sb_rows) / bands;
+    c->row_end = ((b + 1) * num_sb_rows) / bands;
+    c->cap = cap;
+    c->ids = band_ids + (size_t)b * cap;
+    c->count = 0;
+    c->overflow = 0;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < bands; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = gdf_roster_worker_hook;
+    worker->data1 = &ctxs[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  gdf_roster_worker_hook(&ctxs[0], NULL);
+  for (int i = 1; i < bands; ++i) {
+    if (!winterface->sync(&workers[i - 1])) {
+      assert(0 && "AV2_LFMT GDF roster worker failed");
+    }
+  }
+  int total = 0;
+  int ok = 1;
+  for (int b = 0; b < bands; ++b) {
+    if (ctxs[b].overflow) ok = 0;
+    total += ctxs[b].count;
+  }
+  if (total > cap) ok = 0;
+  if (ok) {
+    int off = 0;
+    for (int b = 0; b < bands; ++b) {
+      const int n = ctxs[b].count;
+      if (n > 0) {
+        memcpy(block_ids + off, ctxs[b].ids, (size_t)n * sizeof(*block_ids));
+      }
+      off += n;
+    }
+    *out_count = total;
+  }
+  avm_free(band_ids);
+  return ok;
+}
+
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   uint16_t *org_pnt = cpi->source->y_buffer;
   const int org_stride = cpi->source->y_stride;
@@ -4084,20 +4197,31 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
 
   int *block_ids;
   block_ids = (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
+  int lfmt_threads = av2_lfmt_num_workers(cpi);
   int ctx_idx = 0, sb_size = cm->mib_size << MI_SIZE_LOG2;
-  for (int y_pos = 0; y_pos < rec_height; y_pos += sb_size) {
-    for (int x_pos = 0; x_pos < rec_width; x_pos += sb_size) {
-      for (int v_pos = y_pos; v_pos < y_pos + sb_size && v_pos < rec_height;
-           v_pos += 4) {
-        for (int u_pos = x_pos; u_pos < x_pos + sb_size && u_pos < rec_width;
-             u_pos += 4) {
-          int this_blk_idx = gdf_get_block_idx(cm, v_pos, u_pos);
-          if (this_blk_idx >= 0) {
-            block_ids[ctx_idx++] = this_blk_idx;
+  if (lfmt_threads > 1 &&
+      gdf_build_roster_lfmt(cpi, cm, block_ids, lfmt_threads, &ctx_idx)) {
+    // Ordered prefix filled from per-SB-row lists; the calloc suffix stays 0.
+  } else {
+    ctx_idx = 0;
+    for (int y_pos = 0; y_pos < rec_height; y_pos += sb_size) {
+      for (int x_pos = 0; x_pos < rec_width; x_pos += sb_size) {
+        for (int v_pos = y_pos; v_pos < y_pos + sb_size && v_pos < rec_height;
+             v_pos += 4) {
+          for (int u_pos = x_pos; u_pos < x_pos + sb_size && u_pos < rec_width;
+               u_pos += 4) {
+            int this_blk_idx = gdf_get_block_idx(cm, v_pos, u_pos);
+            if (this_blk_idx >= 0) {
+              block_ids[ctx_idx++] = this_blk_idx;
+            }
           }
         }
       }
     }
+  }
+  if (gdf_trace_level() > 0) {
+    fprintf(stderr, "GDF roster ids=%d blocks=%d sb_size=%d\n", ctx_idx,
+            cm->gdf_info.gdf_block_num, sb_size);
   }
   int *blk_id_mult =
       (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
@@ -4110,7 +4234,6 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int num_tile_cols = cm->tiles.cols;
   int blk_idx = 0;
   int tile_blk_stripe0 = 0;
-  int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads > 1) {
     const int alloc_before = cpi->gdf_worker_info_num;
     if (lfmt_threads > alloc_before) {

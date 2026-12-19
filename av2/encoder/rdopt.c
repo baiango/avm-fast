@@ -871,9 +871,6 @@ static AVM_INLINE void estimate_ref_frame_costs(
       ref_costs_single[TIP_FRAME_INDEX] = INT_MAX;
     }
 
-    for (int i = 0; i < INTER_REFS_PER_FRAME; ++i)
-      ref_costs_single[i] = base_cost;
-
     const int n_refs = cm->ref_frames_info.num_total_refs;
     avm_cdf_prob ref_pred_ctx[INTER_REFS_PER_FRAME];
     fill_ref_pred_contexts(xd, n_refs, ref_pred_ctx);

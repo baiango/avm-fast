@@ -34,6 +34,12 @@
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/tpl_model.h"
+#include "avm_mem/avm_mem.h"
+#include "avm_util/avm_thread.h"
+
+// Private adapter implemented in the TPL section of ethread.c.
+void av2_tpl_run_aux_job(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
+                         int num_workers);
 
 static AVM_INLINE void get_quantize_error(const MACROBLOCK *x, int plane,
                                           const tran_low_t *coeff,
@@ -1359,6 +1365,149 @@ void av2_init_tpl_stats(TplParams *const tpl_data) {
   }
 }
 
+#define TPL_BORDER_MAX_TASKS 512
+#define TPL_BORDER_PARALLEL_MIN_BYTES (64 * 1024)
+
+typedef struct TplBorderTask {
+  int plane;
+  int row_begin;
+  int row_end;
+  int do_top;
+  int do_bottom;
+} TplBorderTask;
+
+typedef struct TplBorderExtendJob {
+  const YV12_BUFFER_CONFIG *ybf;
+  int num_tasks;
+  int next_task;
+  TplBorderTask tasks[TPL_BORDER_MAX_TASKS];
+} TplBorderExtendJob;
+
+static size_t tpl_border_work_bytes(const YV12_BUFFER_CONFIG *ybf,
+                                    int num_planes) {
+  const int ss_x = ybf->subsampling_x;
+  const int ss_y = ybf->subsampling_y;
+  size_t bytes = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const int is_uv = plane > 0;
+    const int top = ybf->border >> (is_uv ? ss_y : 0);
+    const int left = ybf->border >> (is_uv ? ss_x : 0);
+    const int width = ybf->widths[is_uv];
+    const int height = ybf->heights[is_uv];
+    bytes += (size_t)height * (size_t)(left + left) * sizeof(uint16_t);
+    bytes += (size_t)(top + top) * (size_t)(left + left + width) *
+             sizeof(uint16_t);
+  }
+  return bytes;
+}
+
+static AVM_INLINE void tpl_border_extend_task(const YV12_BUFFER_CONFIG *ybf,
+                                              const TplBorderTask *task) {
+  const int plane = task->plane;
+  const int is_uv = plane > 0;
+  const int ss_x = ybf->subsampling_x;
+  const int ss_y = ybf->subsampling_y;
+  const int top = ybf->border >> (is_uv ? ss_y : 0);
+  const int left = ybf->border >> (is_uv ? ss_x : 0);
+  const int bottom = top;
+  const int right = left;
+  const int stride = ybf->strides[is_uv];
+  const int width = ybf->widths[is_uv];
+  const int height = ybf->heights[is_uv];
+  uint16_t *const base = ybf->buffers[plane];
+  const int linesize = left + right + width;
+  assert(linesize <= stride);
+  for (int row = task->row_begin; row < task->row_end; ++row) {
+    uint16_t *const src = base + (ptrdiff_t)row * stride;
+    avm_memset16(src - left, src[0], left);
+    avm_memset16(src + width, src[width - 1], right);
+  }
+  if (task->do_top) {
+    const uint16_t *const src_row = base - left;
+    uint16_t *dst = base - (ptrdiff_t)top * stride - left;
+    for (int i = 0; i < top; ++i) {
+      memcpy(dst, src_row, linesize * sizeof(uint16_t));
+      dst += stride;
+    }
+  }
+  if (task->do_bottom) {
+    const uint16_t *const src_row =
+        base + (ptrdiff_t)(height - 1) * stride - left;
+    uint16_t *dst = base + (ptrdiff_t)height * stride - left;
+    for (int i = 0; i < bottom; ++i) {
+      memcpy(dst, src_row, linesize * sizeof(uint16_t));
+      dst += stride;
+    }
+  }
+}
+
+static void tpl_build_border_job(const YV12_BUFFER_CONFIG *ybf,
+                                 int num_planes, int num_workers,
+                                 TplBorderExtendJob *job) {
+  const int ss_x = ybf->subsampling_x;
+  job->ybf = ybf;
+  job->next_task = 0;
+  int num_tasks = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const int is_uv = plane > 0;
+    const int left = ybf->border >> (is_uv ? ss_x : 0);
+    const int height = ybf->heights[is_uv];
+    if (left <= 0 || height <= 0) continue;
+    if (height == 1) {
+      job->tasks[num_tasks++] =
+          (TplBorderTask){ plane, 0, 1, 1, 1 };
+      continue;
+    }
+    job->tasks[num_tasks++] = (TplBorderTask){ plane, 0, 1, 1, 0 };
+    job->tasks[num_tasks++] =
+        (TplBorderTask){ plane, height - 1, height, 0, 1 };
+    const int interior = height - 2;
+    if (interior <= 0) continue;
+    int chunks = interior < 2 * num_workers ? interior : 2 * num_workers;
+    for (int k = 0; k < chunks; ++k) {
+      const int begin = 1 + (interior * k) / chunks;
+      const int end = 1 + (interior * (k + 1)) / chunks;
+      if (end > begin) {
+        job->tasks[num_tasks++] = (TplBorderTask){ plane, begin, end, 0, 0 };
+      }
+    }
+  }
+  job->num_tasks = num_tasks;
+}
+
+static int tpl_border_extend_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  TplBorderExtendJob *const job = (TplBorderExtendJob *)arg2;
+  for (;;) {
+    const int task_idx =
+        __atomic_fetch_add(&job->next_task, 1, __ATOMIC_RELAXED);
+    if (task_idx >= job->num_tasks) break;
+    tpl_border_extend_task(job->ybf, &job->tasks[task_idx]);
+  }
+  return 1;
+}
+
+static void tpl_extend_frame_borders(AV2_COMP *cpi, YV12_BUFFER_CONFIG *ybf,
+                                     int num_planes) {
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
+  const char *const par_env = getenv("AV2_TPL_BORDER_PAR");
+  const int par_enabled = par_env == NULL || atoi(par_env) != 0;
+  if (par_enabled && available > 1 &&
+      tpl_border_work_bytes(ybf, num_planes) >=
+          TPL_BORDER_PARALLEL_MIN_BYTES) {
+    TplBorderExtendJob job;
+    tpl_build_border_job(ybf, num_planes, available, &job);
+    const int num_workers = AVMMIN(available, job.num_tasks);
+    if (num_workers > 1) {
+      av2_tpl_run_aux_job(cpi, tpl_border_extend_worker_hook, &job,
+                          num_workers);
+      return;
+    }
+  }
+  avm_extend_frame_borders(ybf, num_planes, 0);
+}
+
 void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
                          const EncodeFrameParams *const frame_params,
                          const EncodeFrameInput *const frame_input) {
@@ -1421,8 +1570,8 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
       mc_flow_dispenser(cpi);
     }
 
-    avm_extend_frame_borders(tpl_data->tpl_frame[frame_idx].rec_picture,
-                             av2_num_planes(cm), 0);
+    tpl_extend_frame_borders(cpi, tpl_data->tpl_frame[frame_idx].rec_picture,
+                             av2_num_planes(cm));
   }
 
   for (int frame_idx = tpl_gf_group_frames - 1; frame_idx >= gf_group->index;

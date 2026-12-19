@@ -2230,6 +2230,31 @@ void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
 }
 
+// Run an auxiliary TPL job on the already-created coding worker team. The
+// caller's hook receives EncWorkerData as arg1 and job as arg2, and must
+// return 1. The caller is responsible for ensuring workers exist.
+void av2_tpl_run_aux_job(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
+                         int num_workers) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  if (num_workers <= 1) {
+    AVxWorker *const worker = &mt_info->workers[0];
+    worker->hook = hook;
+    worker->data1 = &mt_info->tile_thr_data[0];
+    worker->data2 = job;
+    launch_enc_workers(mt_info, 1);
+    sync_enc_workers(mt_info, &cpi->common, 1);
+    return;
+  }
+  for (int i = num_workers - 1; i >= 0; i--) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    worker->hook = hook;
+    worker->data1 = &mt_info->tile_thr_data[i];
+    worker->data2 = job;
+  }
+  launch_enc_workers(mt_info, num_workers);
+  sync_enc_workers(mt_info, &cpi->common, num_workers);
+}
+
 // Checks if a job is available in the current direction. If a job is available,
 // frame_idx will be populated and returns 1, else returns 0.
 static AVM_INLINE int get_next_gm_job(AV2_COMP *cpi, int *frame_idx,

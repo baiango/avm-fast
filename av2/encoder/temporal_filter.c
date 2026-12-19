@@ -1591,6 +1591,7 @@ typedef struct {
   int *row_order;
   int use_row_ticket;
   int next_row_ticket;
+  int team_cap;
 } TfFilterCtx;
 
 typedef struct TfPipeline TfPipeline;
@@ -2067,8 +2068,19 @@ static int tf_requested_threads(const AV2_COMP *cpi) {
 #endif
 }
 
-static int tf_num_workers(const AV2_COMP *cpi, const int mb_rows) {
+static int tf_effective_threads(const AV2_COMP *cpi,
+                                const TfFilterCtx *const ctx) {
   int n = tf_requested_threads(cpi);
+  if (ctx != NULL && ctx->team_cap > 0 && ctx->team_cap < n) {
+    n = ctx->team_cap;
+  }
+  return n < 1 ? 1 : n;
+}
+
+static int tf_num_workers(const AV2_COMP *cpi, const int mb_rows,
+                          const int team_cap) {
+  int n = tf_requested_threads(cpi);
+  if (team_cap > 0 && team_cap < n) n = team_cap;
   if (n > mb_rows) n = mb_rows;
   return n < 1 ? 1 : n;
 }
@@ -2997,7 +3009,8 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
                                   const int is_key_frame,
                                   const BLOCK_SIZE block_size,
                                   const struct scale_factors *scale,
-                                  const double *noise_levels) {
+                                  const double *noise_levels,
+                                  const int team_cap) {
   // Basic information.
   const YV12_BUFFER_CONFIG *const frame_to_filter = frames[filter_frame_idx];
   const int unscaled = !av2_is_scaled(scale);
@@ -3052,6 +3065,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   ctx.q_factor = q_factor;
   ctx.filter_strength = filter_strength;
   ctx.high_noise_source = high_noise_source;
+  ctx.team_cap = team_cap;
 #if defined(__ARM_NEON)
   memset(ctx.decay_factor, 0, sizeof(ctx.decay_factor));
   tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
@@ -3093,12 +3107,14 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   FRAME_DIFF diff = { 0, 0 };
   int handled_pipeline = 0;
 #if CONFIG_MULTITHREAD
-  if (tf_r5_item_enabled("AV2_R5_138")) {
-    const int req_threads = tf_requested_threads(cpi);
-    handled_pipeline = tf_split_ref_try_run(cpi, &ctx, req_threads, &diff);
+  const int effective_threads = tf_effective_threads(cpi, &ctx);
+  if (effective_threads > 1 && tf_r5_item_enabled("AV2_R5_138")) {
+    handled_pipeline =
+        tf_split_ref_try_run(cpi, &ctx, effective_threads, &diff);
   }
-  if (!handled_pipeline && tf_r5_item_enabled("AV2_R5_132") && mb_cols >= 2) {
-    const int req_threads = tf_requested_threads(cpi);
+  if (!handled_pipeline && effective_threads > 1 &&
+      tf_r5_item_enabled("AV2_R5_132") && mb_cols >= 2) {
+    const int req_threads = effective_threads;
     int max_threads = req_threads;
     const char *const we = getenv("AV2_R5_132_WORKERS");
     if (we != NULL && atoi(we) > 0) max_threads = AVMMIN(max_threads, atoi(we));
@@ -3115,7 +3131,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   }
 #endif
   if (!handled_pipeline) {
-  int nthreads = tf_num_workers(cpi, mb_rows);
+  int nthreads = tf_num_workers(cpi, mb_rows, ctx.team_cap);
   TfLane *lanes = NULL;
   FRAME_DIFF *row_diff = NULL;
   AVxWorker *workers = NULL;
@@ -3647,9 +3663,46 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
   av2_setup_scale_factors_for_frame(
       &sf, frames[0]->y_crop_width, frames[0]->y_crop_height,
       frames[0]->y_crop_width, frames[0]->y_crop_height);
-  const FRAME_DIFF diff =
-      tf_do_filtering(cpi, frames, num_frames_for_filtering, filter_frame_idx,
-                      is_key_frame, TF_BLOCK_SIZE, &sf, noise_levels);
+  int team_cap = 0;
+  if (tf_r5_item_enabled("AV2_R5_140")) {
+    const int req = tf_requested_threads(cpi);
+    const YV12_BUFFER_CONFIG *const center = frames[filter_frame_idx];
+    int live_refs = 0;
+    for (int i = 0; i < num_frames_for_filtering; ++i) {
+      if (i != filter_frame_idx && frames[i] != NULL) live_refs++;
+    }
+    const int mb_h = block_size_high[TF_BLOCK_SIZE];
+    const int mb_w = block_size_wide[TF_BLOCK_SIZE];
+    const int mb_rows = get_num_blocks(center->y_crop_height, mb_h);
+    const int mb_cols = get_num_blocks(center->y_crop_width, mb_w);
+    const int blocks = mb_rows * mb_cols;
+    const int64_t work =
+        (int64_t)blocks * (int64_t)(1 + live_refs);
+    int cap = req;
+    if (live_refs == 0) {
+      cap = 1;
+    } else {
+      // Keep enough sampled work per lane; tiny tails and short windows avoid
+      // waking a full search-sized team. This is the default crossover; the
+      // env override below is for gate measurements.
+      const int64_t min_work_per_lane = 24;
+      const int work_cap =
+          (int)AVMMAX((int64_t)1, (work + min_work_per_lane - 1) /
+                                     min_work_per_lane);
+      if (work_cap < cap) cap = work_cap;
+    }
+    const char *const cap_env = getenv("AV2_R5_140_CAP");
+    if (cap_env != NULL) {
+      const int forced = atoi(cap_env);
+      if (forced > 0) cap = AVMMIN(req, forced);
+    }
+    if (cap < 1) cap = 1;
+    if (cap > req) cap = req;
+    team_cap = cap;
+  }
+  const FRAME_DIFF diff = tf_do_filtering(
+      cpi, frames, num_frames_for_filtering, filter_frame_idx, is_key_frame,
+      TF_BLOCK_SIZE, &sf, noise_levels, team_cap);
 
   if (is_key_frame) {  // Key frame should always be filtered.
     assert(gf_group->update_type[gf_group->index] != KFFLT_UPDATE ||

@@ -2840,8 +2840,11 @@ static AVM_INLINE PARTITION_TYPE write_partition(
     return derived_partition;
   }
 
-  derived_partition = only_allowed_partition(partition_allowed);
-  if (derived_partition != PARTITION_INVALID) {
+  uint32_t allowed_mask = 0;
+  for (int i = PARTITION_NONE; i < ALL_PARTITION_TYPES; ++i)
+    allowed_mask |= (uint32_t)partition_allowed[i] << i;
+  if (__builtin_popcount(allowed_mask) == 1) {
+    derived_partition = (PARTITION_TYPE)__builtin_ctz(allowed_mask);
     assert(IMPLIES(bru_is_sb_active(cm, mi_col, mi_row) &&
                        !cm->bridge_frame_info.is_bridge_frame,
                    p == derived_partition));
@@ -2850,15 +2853,16 @@ static AVM_INLINE PARTITION_TYPE write_partition(
   FRAME_CONTEXT *ec_ctx = xd->tile_ctx;
 
   bool do_split = p != PARTITION_NONE;
-  bool implied_do_split;
-  if (is_do_split_implied(partition_allowed, &implied_do_split)) {
+  if (!(allowed_mask & (1u << PARTITION_NONE))) {
     // BRU inactive won't go futher implied partition
     if (!bru_is_sb_active(cm, mi_col, mi_row)) {
       do_split = false;
     } else
-      assert(do_split == implied_do_split);
+      assert(do_split);
   } else {
     // if not derived partition, based on inactive/support set do_split to false
+    assert(__builtin_popcount(allowed_mask) > 1);
+    assert(allowed_mask & ~1u);
     if (!bru_is_sb_active(cm, mi_col, mi_row)) {
       do_split = false;
     } else {
@@ -2884,7 +2888,25 @@ static AVM_INLINE PARTITION_TYPE write_partition(
 
   RECT_PART_TYPE rect_type = rect_type_implied_by_bsize(bsize, xd->tree_type);
   if (rect_type == RECT_INVALID) {
-    rect_type = only_allowed_rect_type(partition_allowed);
+    const uint32_t horz_allowed =
+        allowed_mask & ((1u << PARTITION_HORZ) | (1u << PARTITION_HORZ_3) |
+                        (1u << PARTITION_HORZ_4A) |
+                        (1u << PARTITION_HORZ_4B));
+    const uint32_t vert_allowed =
+        allowed_mask & ((1u << PARTITION_VERT) | (1u << PARTITION_VERT_3) |
+                        (1u << PARTITION_VERT_4A) |
+                        (1u << PARTITION_VERT_4B));
+    assert(horz_allowed || vert_allowed);
+    if (horz_allowed && vert_allowed) {
+      rect_type = RECT_INVALID;
+    } else if (horz_allowed) {
+      assert(!vert_allowed);
+      rect_type = HORZ;
+    } else {
+      assert(vert_allowed);
+      assert(!horz_allowed);
+      rect_type = VERT;
+    }
   }
   if (rect_type == RECT_INVALID) {
     rect_type = get_rect_part_type(p);
@@ -2897,10 +2919,19 @@ static AVM_INLINE PARTITION_TYPE write_partition(
   }
 
   bool do_ext_partition = (p >= PARTITION_HORZ_3);
-  bool implied_do_ext;
-  if (is_do_ext_partition_implied(partition_allowed, rect_type,
-                                  &implied_do_ext)) {
-    assert(do_ext_partition == implied_do_ext);
+  const bool non_ext_allowed =
+      (allowed_mask &
+       (1u << (rect_type == HORZ ? PARTITION_HORZ : PARTITION_VERT))) != 0;
+  const bool ext_allowed =
+      (allowed_mask &
+       (rect_type == HORZ
+            ? ((1u << PARTITION_HORZ_3) | (1u << PARTITION_HORZ_4A) |
+               (1u << PARTITION_HORZ_4B))
+            : ((1u << PARTITION_VERT_3) | (1u << PARTITION_VERT_4A) |
+               (1u << PARTITION_VERT_4B)))) != 0;
+  if (!(non_ext_allowed && ext_allowed)) {
+    assert(non_ext_allowed || ext_allowed);
+    assert(do_ext_partition == !non_ext_allowed);
   } else {
     const int ctx = partition_plane_context(xd, mi_row, mi_col, bsize,
                                             rect_type, EXT_PART_CTX_MODE);
@@ -2909,10 +2940,19 @@ static AVM_INLINE PARTITION_TYPE write_partition(
   }
   if (do_ext_partition) {
     const bool do_uneven_4way_partition = (p >= PARTITION_HORZ_4A);
-    bool implied_do_uneven_4way;
-    if (is_do_uneven_4way_partition_implied(partition_allowed, rect_type,
-                                            &implied_do_uneven_4way)) {
-      assert(do_uneven_4way_partition == implied_do_uneven_4way);
+    const bool part_3_allowed =
+        (allowed_mask &
+         (1u << (rect_type == HORZ ? PARTITION_HORZ_3 : PARTITION_VERT_3))) !=
+        0;
+    const bool uneven_allowed =
+        (allowed_mask &
+         (rect_type == HORZ
+              ? ((1u << PARTITION_HORZ_4A) | (1u << PARTITION_HORZ_4B))
+              : ((1u << PARTITION_VERT_4A) | (1u << PARTITION_VERT_4B)))) !=
+        0;
+    if (!(part_3_allowed && uneven_allowed)) {
+      assert(part_3_allowed || uneven_allowed);
+      assert(do_uneven_4way_partition == !part_3_allowed);
     } else {
       const int ctx = partition_plane_context(xd, mi_row, mi_col, bsize,
                                               rect_type, FOUR_WAY_CTX_MODE);

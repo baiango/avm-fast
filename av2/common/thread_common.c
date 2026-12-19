@@ -1948,20 +1948,49 @@ static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
   }
 
   // Set up looprestoration thread data.
+  LRWorkerData enc_lr_data[MAX_NUM_THREADS];
+  const int use_shared_scratch =
+      enc_mode && num_workers == lr_sync->num_workers;
   for (i = 0; i < num_workers; ++i) {
     AVxWorker *const worker = &workers[i];
-    lr_sync->lrworkerdata[i].lr_ctxt = (void *)lr_ctxt;
-    lr_sync->lrworkerdata[i].cm = cm;
+    LRWorkerData *worker_data = &lr_sync->lrworkerdata[i];
+    if (enc_mode) {
+      // Encoder slots run by actual worker index: slot 0 is the caller and
+      // takes the caller-owned stripe buffer when it is part of the active
+      // set; auxiliary slots keep the private scratch buffers.
+      uint16_t *scratch = use_shared_scratch
+                              ? (i == 0
+                                     ? lr_sync->lrworkerdata[num_workers - 1]
+                                           .scratch_buf
+                                     : lr_sync->lrworkerdata[i - 1].scratch_buf)
+                              : lr_sync->lrworkerdata[i].scratch_buf;
+      worker_data = &enc_lr_data[i];
+      worker_data->lr_ctxt = (void *)lr_ctxt;
+      worker_data->cm = cm;
+      worker_data->scratch_buf = scratch;
+    } else {
+      worker_data->lr_ctxt = (void *)lr_ctxt;
+      worker_data->cm = cm;
+    }
     worker->hook = enc_mode ? loop_restoration_row_worker_enc
                             : loop_restoration_row_worker;
     worker->data1 = lr_sync;
-    worker->data2 = &lr_sync->lrworkerdata[i];
+    worker->data2 = worker_data;
+  }
 
-    // Start loopfiltering
-    if (i == num_workers - 1) {
-      winterface->execute(worker);
-    } else {
-      winterface->launch(worker);
+  if (enc_mode) {
+    for (i = 1; i < num_workers; ++i) {
+      winterface->launch(&workers[i]);
+    }
+    winterface->execute(&workers[0]);
+  } else {
+    // Start loopfiltering (decoder convention: execute last slot inline)
+    for (i = 0; i < num_workers; ++i) {
+      if (i == num_workers - 1) {
+        winterface->execute(&workers[i]);
+      } else {
+        winterface->launch(&workers[i]);
+      }
     }
   }
 

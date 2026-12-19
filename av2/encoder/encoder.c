@@ -3079,6 +3079,7 @@ typedef struct {
   int64_t total_work;
   int64_t *total_flg;
   int16_t *err_pic_alt;
+  size_t err_alt_elems;
   int *next_block;
   int worker;
 } GdfEvalCtx;
@@ -3957,6 +3958,7 @@ static int gdf_eval_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   gdf_lfmt_qos();
   GdfEvalCtx *ctx = (GdfEvalCtx *)arg1;
+  memset(ctx->err_pic_alt, 0, ctx->err_alt_elems * sizeof(int16_t));
   const int num_blocks = ctx->num_blocks;
   const int active = ctx->nthreads;
   const int *const order = ctx->block_order;
@@ -4188,8 +4190,6 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
         (size_t)gdf_err_height * (size_t)gdf_err_stride;
     int16_t *worker_err_alt = (int16_t *)avm_memalign(
         32, (size_t)lfmt_threads * gdf_err_elems * sizeof(int16_t));
-    memset(worker_err_alt, 0,
-           (size_t)lfmt_threads * gdf_err_elems * sizeof(int16_t));
     int next_block = 0;
     for (int t = 0; t < lfmt_threads; ++t) {
       gdf_worker_info_init(&thread_gdf[t], cm);
@@ -4224,6 +4224,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->total_flg =
           worker_totals + (size_t)t * worker_total_stride_elems;
       c->err_pic_alt = worker_err_alt + (size_t)t * gdf_err_elems;
+      c->err_alt_elems = gdf_err_elems;
       c->next_block = &next_block;
       c->worker = t;
     }

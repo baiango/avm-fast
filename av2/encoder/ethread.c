@@ -964,20 +964,32 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     const TileInfo *const tile_info = &this_tile->tile_info;
     const int mi_row_end = tile_info->mi_row_end;
     const int mib_size = cm->mib_size;
+    int reserved_mi_row = -1;
+    if (dispatch != NULL && dispatch->has_first_job[thread_id])
+      reserved_mi_row = dispatch->first_mi_row[thread_id];
     for (;;) {
       if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) break;
-      if (__atomic_load_n(&row_mt_sync->next_mi_row, __ATOMIC_RELAXED) >=
-          mi_row_end)
-        break;
-      const int current_mi_row = __atomic_fetch_add(
-          &row_mt_sync->next_mi_row, mib_size, __ATOMIC_RELAXED);
-      if (current_mi_row >= mi_row_end) break;
-      assert(current_mi_row >= tile_info->mi_row_start);
-      __atomic_fetch_add(&row_mt_sync->num_threads_working, 1,
-                         __ATOMIC_RELAXED);
-      if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_sub(&row_mt_sync->num_threads_working, 1,
+      int current_mi_row;
+      int claimed_ticket = 0;
+      if (reserved_mi_row >= 0) {
+        current_mi_row = reserved_mi_row;
+        reserved_mi_row = -1;
+      } else {
+        if (__atomic_load_n(&row_mt_sync->next_mi_row, __ATOMIC_RELAXED) >=
+            mi_row_end)
+          break;
+        current_mi_row = __atomic_fetch_add(
+            &row_mt_sync->next_mi_row, mib_size, __ATOMIC_RELAXED);
+        if (current_mi_row >= mi_row_end) break;
+        assert(current_mi_row >= tile_info->mi_row_start);
+        __atomic_fetch_add(&row_mt_sync->num_threads_working, 1,
                            __ATOMIC_RELAXED);
+        claimed_ticket = 1;
+      }
+      if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
+        if (claimed_ticket)
+          __atomic_fetch_sub(&row_mt_sync->num_threads_working, 1,
+                             __ATOMIC_RELAXED);
         break;
       }
       encode_row_mt_row(cpi, thread_data->td, this_tile, current_mi_row);
@@ -2111,6 +2123,24 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
         dispatch.first_tile_id[i] = chosen_tile;
         dispatch.first_mi_row[i] = chosen_mi_row;
         thread_id_to_tile_id[i] = chosen_tile;
+      }
+    }
+    if (tile_cols * tile_rows == 1 && num_workers > 1) {
+      TileDataEnc *const this_tile = &cpi->tile_data[0];
+      const int sb_cols = av2_get_sb_cols_in_tile(cm, this_tile->tile_info);
+      if (sb_cols >= 2 &&
+          this_tile->tile_info.mi_row_start + cm->mib_size <=
+              this_tile->tile_info.mi_row_end) {
+        // Keep the synchronous caller on row zero: reserve it before any
+        // auxiliary worker can fetch-add the opening ticket.
+        __atomic_store_n(&this_tile->row_mt_sync.next_mi_row,
+                         this_tile->tile_info.mi_row_start + cm->mib_size,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&this_tile->row_mt_sync.num_threads_working, 1,
+                         __ATOMIC_RELAXED);
+        dispatch.has_first_job[0] = 1;
+        dispatch.first_tile_id[0] = 0;
+        dispatch.first_mi_row[0] = this_tile->tile_info.mi_row_start;
       }
     }
     for (int i = 0; i < num_workers; i++)

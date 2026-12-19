@@ -2008,6 +2008,35 @@ static int loop_restoration_row_worker_enc(void *arg1, void *arg2) {
   return 1;
 }
 
+// Grow only the immutable job storage arrays when the restoration geometry
+// needs more capacity. Worker scratch and the worker count are retained; the
+// geometry cache is invalidated so the template is rebuilt into the new arrays.
+static int grow_lr_job_storage(AV2LrSync *lr_sync, int new_capacity) {
+  AV2LrMTInfo *const new_queue =
+      avm_malloc(sizeof(*new_queue) * (size_t)new_capacity);
+  AV2LrSortKey *const new_keys =
+      avm_malloc(sizeof(*new_keys) * (size_t)new_capacity);
+  AV2LrMTInfo *const new_template =
+      avm_malloc(sizeof(*new_template) * (size_t)new_capacity);
+  if (new_queue == NULL || new_keys == NULL || new_template == NULL) {
+    avm_free(new_queue);
+    avm_free(new_keys);
+    avm_free(new_template);
+    return 0;
+  }
+  avm_free(lr_sync->job_sort_keys);
+  avm_free(lr_sync->job_template);
+  avm_free(lr_sync->job_queue);
+  lr_sync->job_queue = new_queue;
+  lr_sync->job_sort_keys = new_keys;
+  lr_sync->job_template = new_template;
+  lr_sync->rows = new_capacity;
+  lr_sync->job_template_count = 0;
+  lr_sync->geom_key_valid = 0;
+  lr_sync->jobs_enqueued = 0;
+  return 1;
+}
+
 static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
                                            AVxWorker *workers, int nworkers,
                                            AV2LrSync *lr_sync, AV2_COMMON *cm,
@@ -2117,13 +2146,17 @@ static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
                        : count_lr_jobs_upper(cm, num_planes);
     if (capacity <= 0) capacity = 1;
     for (int attempt = 0;; ++attempt) {
-      if (capacity > lr_sync->rows || num_workers > lr_sync->num_workers) {
+      if (num_workers > lr_sync->num_workers) {
         const int new_capacity =
             capacity > lr_sync->rows ? capacity : lr_sync->rows;
         const int old_workers = lr_sync->num_workers;
         av2_loop_restoration_dealloc(lr_sync,
                                      old_workers > 0 ? old_workers : num_workers);
         loop_restoration_alloc(lr_sync, cm, num_workers, new_capacity);
+      } else if (capacity > lr_sync->rows) {
+        if (!grow_lr_job_storage(lr_sync, capacity))
+          avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                             "Failed to grow restoration job storage");
       }
       if (enqueue_lr_jobs_enc(lr_sync, lr_ctxt, cm)) break;
       capacity = lr_sync->rows * 2 + 1;

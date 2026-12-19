@@ -39,6 +39,30 @@
 #endif
 #endif
 
+// Hot mutable coding-hook state lives in private 128-byte-padded side records.
+// The public EncWorkerData array stays contiguous at the front of one
+// 128-byte-aligned allocation, with side records placed after it.
+typedef struct {
+  struct avm_internal_error_info error_info;
+  int start;
+} EncWorkerSideState;
+
+#define ENC_WORKER_SIDE_ALIGN 128u
+#define ENC_WORKER_SIDE_STRIDE 640u
+_Static_assert(sizeof(EncWorkerSideState) <= (size_t)ENC_WORKER_SIDE_STRIDE,
+               "EncWorkerSideState must fit in its padded slot");
+
+static AVM_INLINE EncWorkerSideState *enc_worker_side_state(
+    MultiThreadInfo *const mt_info, int index) {
+  const size_t public_bytes =
+      (size_t)mt_info->num_workers * sizeof(EncWorkerData);
+  const size_t side_offset =
+      (public_bytes + ENC_WORKER_SIDE_ALIGN - 1) &
+      ~(size_t)(ENC_WORKER_SIDE_ALIGN - 1);
+  return (EncWorkerSideState *)((char *)mt_info->tile_thr_data + side_offset) +
+         index;
+}
+
 static AVM_INLINE void accumulate_rd_opt(ThreadData *td, ThreadData *td_t) {
   for (int i = 0; i < REFERENCE_MODES; i++)
     td->rd_counts.comp_pred_diff[i] += td_t->rd_counts.comp_pred_diff[i];
@@ -742,7 +766,9 @@ static int enc_row_mt_single_tile_worker(AV2_COMP *cpi,
                                          EncWorkerData *thread_data) {
   AV2_COMMON *const cm = &cpi->common;
   AV2EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
-  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  EncWorkerSideState *const worker_side =
+      enc_worker_side_state(&cpi->mt_info, thread_data->thread_id);
+  struct avm_internal_error_info *const error_info = &worker_side->error_info;
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   xd->error_info = error_info;
 
@@ -797,7 +823,9 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
 #endif
   (void)unused;
 
-  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  EncWorkerSideState *const worker_side =
+      enc_worker_side_state(&cpi->mt_info, thread_id);
+  struct avm_internal_error_info *const error_info = &worker_side->error_info;
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   xd->error_info = error_info;
 
@@ -878,8 +906,10 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
   const int num_workers = (int)(intptr_t)arg2;
   AV2_COMP *const cpi = thread_data->cpi;
+  EncWorkerSideState *const worker_side =
+      enc_worker_side_state(&cpi->mt_info, thread_data->thread_id);
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
-  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  struct avm_internal_error_info *const error_info = &worker_side->error_info;
   const AV2_COMMON *const cm = &cpi->common;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
@@ -911,7 +941,7 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
                      &thread_data->td->mb.e_mbd.warp_param_bank);
 
-  for (t = thread_data->start; t < tile_rows * tile_cols; t += num_workers) {
+  for (t = worker_side->start; t < tile_rows * tile_cols; t += num_workers) {
     int tile_row = t / tile_cols;
     int tile_col = t % tile_cols;
 
@@ -1084,8 +1114,19 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
   CHECK_MEM_ERROR(cm, mt_info->workers,
                   avm_malloc(num_workers * sizeof(*mt_info->workers)));
 
-  CHECK_MEM_ERROR(cm, mt_info->tile_thr_data,
-                  avm_calloc(num_workers, sizeof(*mt_info->tile_thr_data)));
+  {
+    const size_t public_bytes =
+        (size_t)num_workers * sizeof(*mt_info->tile_thr_data);
+    const size_t side_offset =
+        (public_bytes + ENC_WORKER_SIDE_ALIGN - 1) &
+        ~(size_t)(ENC_WORKER_SIDE_ALIGN - 1);
+    const size_t total_bytes =
+        side_offset + (size_t)num_workers * ENC_WORKER_SIDE_STRIDE;
+    CHECK_MEM_ERROR(cm, mt_info->tile_thr_data,
+                    (EncWorkerData *)avm_memalign(ENC_WORKER_SIDE_ALIGN,
+                                                  total_bytes));
+    memset(mt_info->tile_thr_data, 0, total_bytes);
+  }
 
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
@@ -1159,10 +1200,9 @@ static AVM_INLINE void launch_enc_workers(MultiThreadInfo *const mt_info,
   // Encode a frame
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
-    EncWorkerData *const thread_data = (EncWorkerData *)worker->data1;
 
-    // Set the starting tile for each thread.
-    thread_data->start = i;
+    // Set the starting tile for each thread in its private side record.
+    enc_worker_side_state(mt_info, i)->start = i;
 
     if (i == 0)
       winterface->execute(worker);
@@ -1183,14 +1223,14 @@ static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
     AVxWorker *const worker = &mt_info->workers[i];
     if (!winterface->sync(worker)) {
       had_error = 1;
-      error_info = ((EncWorkerData *)worker->data1)->error_info;
+      error_info = enc_worker_side_state(mt_info, i)->error_info;
     }
   }
   {
     AVxWorker *const worker = &mt_info->workers[0];
     if (worker->had_error) {
       had_error = 1;
-      error_info = ((EncWorkerData *)worker->data1)->error_info;
+      error_info = enc_worker_side_state(mt_info, 0)->error_info;
     }
   }
   av2_lfmt_track_runnable_workers(-num_workers);

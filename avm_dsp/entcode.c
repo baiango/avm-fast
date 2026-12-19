@@ -49,6 +49,27 @@ const uint8_t av2_prob_inc_byte_tbl[15][16] = {
   { 120, 112, 104, 96, 88, 80, 72, 64, 56, 48, 40, 32, 24, 16, 8, 0 }
 };
 
+// Unscaled live increments (0..15) indexed by nsym - 2 and symbol position,
+// generated after checking each live value fits 0..15. Unused positions are
+// zero so there are no -1 sentinels.
+const uint8_t av2_prob_inc_live_tbl[15][16] = {
+  { 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 10, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 12, 9, 6, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 13, 10, 8, 5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 13, 11, 9, 6, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 14, 12, 10, 8, 6, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 14, 12, 10, 8, 7, 5, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { 14, 12, 11, 9, 8, 6, 4, 3, 1, 0, 0, 0, 0, 0, 0, 0 },
+  { 14, 13, 11, 10, 8, 7, 5, 4, 2, 1, 0, 0, 0, 0, 0, 0 },
+  { 14, 13, 12, 10, 9, 8, 6, 5, 4, 2, 1, 0, 0, 0, 0, 0 },
+  { 14, 13, 12, 11, 9, 8, 7, 6, 4, 3, 2, 1, 0, 0, 0, 0 },
+  { 14, 13, 12, 11, 10, 9, 8, 6, 5, 4, 3, 2, 1, 0, 0, 0 },
+  { 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0 },
+  { 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 },
+};
+
 /*Given the current total integer number of bits used and the current value of
    rng, computes the fraction number of bits used to OD_BITRES precision.
   This is used by avm_od_ec_enc_tell_frac() and avm_od_ec_dec_tell_frac().

@@ -393,11 +393,35 @@ static AVM_INLINE void assert_lf_enc_col_ready(AV2LfSync *const lf_sync,
 
 static void enqueue_lf_jobs(AV2LfSync *lf_sync, AV2_COMMON *cm, int start,
                             int stop, int plane_start, int plane_end,
-                            int mib_size) {
+                            int mib_size, int enc_mode) {
   int mi_row, plane, dir;
   AV2LfMTInfo *lf_job_queue = lf_sync->job_queue;
   lf_sync->jobs_enqueued = 0;
+  lf_sync->jobs_vertical = 0;
   lf_sync->jobs_dequeued = 0;
+
+  if (enc_mode) {
+    // Build one active plane and row roster. Logical tickets map the first
+    // pass (vertical) and the second pass (horizontal) to this same roster.
+    for (plane = plane_start; plane < plane_end; plane++) {
+      if (plane == 0 && !(cm->lf.apply_deblocking_filter[0]) &&
+          !(cm->lf.apply_deblocking_filter[1]))
+        break;
+      else if (plane == 1 && !(cm->lf.apply_deblocking_filter_u))
+        continue;
+      else if (plane == 2 && !(cm->lf.apply_deblocking_filter_v))
+        continue;
+      for (mi_row = start; mi_row < stop; mi_row += mib_size) {
+        lf_job_queue->mi_row = mi_row;
+        lf_job_queue->plane = plane;
+        lf_job_queue++;
+        lf_sync->jobs_enqueued++;
+      }
+    }
+    lf_sync->jobs_vertical = lf_sync->jobs_enqueued;
+    lf_sync->jobs_enqueued *= 2;
+    return;
+  }
 
   for (dir = 0; dir < 2; dir++) {
     for (plane = plane_start; plane < plane_end; plane++) {
@@ -443,27 +467,27 @@ static AV2LfMTInfo *get_lf_job_info(AV2LfSync *lf_sync) {
 // consecutive vertical jobs may be claimed together while enough unclaimed
 // vertical work remains to keep other workers producing rows; horizontal jobs
 // are always claimed alone.
-static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync,
+static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync, int *job_dir,
                                         AV2LfMTInfo **second_job) {
   AV2LfMTInfo *cur_job_info = NULL;
   *second_job = NULL;
+  *job_dir = 0;
 
 #if CONFIG_MULTITHREAD
+  const int pass_len = lf_sync->jobs_vertical;
   for (;;) {
     int idx = __atomic_load_n(&lf_sync->jobs_dequeued, __ATOMIC_RELAXED);
     if (idx >= lf_sync->jobs_enqueued) break;
     int batch = 1;
     const int num_workers = AVMMAX(lf_sync->num_workers, 1);
-    if (idx + 1 < lf_sync->jobs_vertical &&
-        lf_sync->jobs_vertical - idx >= 2 * num_workers &&
-        lf_sync->job_queue[idx].dir == 0 &&
-        lf_sync->job_queue[idx + 1].dir == 0) {
-      batch = 2;
-    }
+    if (idx + 1 < pass_len && pass_len - idx >= 2 * num_workers) batch = 2;
     if (__atomic_compare_exchange_n(&lf_sync->jobs_dequeued, &idx,
                                     idx + batch, 0, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED)) {
-      cur_job_info = lf_sync->job_queue + idx;
+      const int dir = idx >= pass_len;
+      const int roster_idx = dir ? idx - pass_len : idx;
+      cur_job_info = lf_sync->job_queue + roster_idx;
+      *job_dir = dir;
       if (batch == 2) *second_job = lf_sync->job_queue + idx + 1;
       break;
     }
@@ -554,7 +578,9 @@ static INLINE void thread_loop_filter_rows_enc(
 
   while (1) {
     AV2LfMTInfo *second_job = NULL;
-    AV2LfMTInfo *cur_job_info = get_lf_job_info_enc(lf_sync, &second_job);
+    int job_dir = 0;
+    AV2LfMTInfo *cur_job_info =
+        get_lf_job_info_enc(lf_sync, &job_dir, &second_job);
     if (cur_job_info == NULL) break;
 
     for (int job_slot = 0; job_slot < 2; ++job_slot) {
@@ -563,7 +589,7 @@ static INLINE void thread_loop_filter_rows_enc(
       if (job == NULL) break;
       mi_row = job->mi_row;
       plane = job->plane;
-      dir = job->dir;
+      dir = job_dir;
       r = mi_row >> mib_size_log2;
       struct macroblockd_plane *const pd = &planes[plane];
       const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
@@ -702,7 +728,8 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
     }
   }
 
-  enqueue_lf_jobs(lf_sync, cm, start, stop, plane_start, plane_end, mib_size);
+  enqueue_lf_jobs(lf_sync, cm, start, stop, plane_start, plane_end, mib_size,
+                  enc_mode);
 #if CONFIG_MULTITHREAD
   if (enc_mode)
     __atomic_store_n(&lf_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);

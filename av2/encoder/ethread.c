@@ -521,6 +521,23 @@ static AVM_INLINE int row_mt_tile_row_capacity(AV2_COMMON *const cm,
   return AVMMIN((cols + 1) >> 1, rows);
 }
 
+// Whether the tile's next unissued row has its first superblock unlocked by
+// the predecessor row. Under the job lock the cursor and predecessor progress
+// are stable enough for this prediction.
+static AVM_INLINE int row_mt_tile_first_sb_ready(const AV2_COMMON *const cm,
+                                                 TileDataEnc *tile) {
+  const AV2EncRowMultiThreadSync *const row_mt_sync = &tile->row_mt_sync;
+  if (row_mt_sync->next_mi_row >= tile->tile_info.mi_row_end) return 0;
+  const int next_row_in_tile =
+      (row_mt_sync->next_mi_row - tile->tile_info.mi_row_start) >>
+      cm->mib_size_log2;
+  if (next_row_in_tile <= 0) return 1;
+  const int prev_finished = __atomic_load_n(
+      row_mt_sync_finished_cols(&tile->row_mt_sync, next_row_in_tile - 1),
+      __ATOMIC_ACQUIRE);
+  return prev_finished >= row_mt_sync->sync_range;
+}
+
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
                                              int num_tiles, int num_workers) {
   int tile_id = 0;
@@ -940,12 +957,33 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
       }
       row_mt_exit =
           __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
-      if (!row_mt_exit && !get_next_job(&cpi->tile_data[cur_tile_id],
-                                        &current_mi_row, cm->mib_size)) {
-        // No jobs are available for the current tile. Query for the status of
-        // other tiles and get the next job if available
-        switch_tile_and_get_next_job(cm, cpi->tile_data, &cur_tile_id,
-                                     &current_mi_row, &end_of_frame, 0);
+      if (!row_mt_exit) {
+        TileDataEnc *const home = &cpi->tile_data[cur_tile_id];
+        if (home->row_mt_sync.next_mi_row < home->tile_info.mi_row_end) {
+          if (row_mt_tile_first_sb_ready(cm, home)) {
+            get_next_job(home, &current_mi_row, cm->mib_size);
+          } else {
+            // The home row's first SB is still blocked. Consult the cross-tile
+            // runnable chooser before waiting on it, and allow a producer to
+            // run if no alternative row is immediately available.
+            int frame_done = 0;
+            int chosen_tile = cur_tile_id;
+            int chosen_mi_row = -1;
+            switch_tile_and_get_next_job(cm, cpi->tile_data, &chosen_tile,
+                                         &chosen_mi_row, &frame_done, 0);
+            if (frame_done) {
+              get_next_job(home, &current_mi_row, cm->mib_size);
+            } else {
+              cur_tile_id = chosen_tile;
+              current_mi_row = chosen_mi_row;
+            }
+          }
+        } else {
+          // No jobs are available for the current tile. Query for the status
+          // of other tiles and get the next job if available.
+          switch_tile_and_get_next_job(cm, cpi->tile_data, &cur_tile_id,
+                                       &current_mi_row, &end_of_frame, 0);
+        }
       }
 #if CONFIG_MULTITHREAD
       pthread_mutex_unlock(enc_row_mt_mutex_);

@@ -427,58 +427,58 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
   if (__builtin_available(macOS 14.4, *)) use_shared_emergency = 1;
 #endif
-  if (use_shared_emergency) {
-    // The address-wait path only needs the progress storage plus one shared
-    // emergency mutex/condition per tile.
-    row_mt_sync->mutex_ = NULL;
-    row_mt_sync->cond_ = NULL;
-    CHECK_MEM_ERROR(cm, row_mt_sync->emergency_mutex_,
-                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                                 sizeof(*row_mt_sync->emergency_mutex_)));
-    if (row_mt_sync->emergency_mutex_) {
-      pthread_mutex_init(row_mt_sync->emergency_mutex_, NULL);
-    }
-    CHECK_MEM_ERROR(cm, row_mt_sync->emergency_cond_,
-                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                                 sizeof(*row_mt_sync->emergency_cond_)));
-    if (row_mt_sync->emergency_cond_) {
-      pthread_cond_init(row_mt_sync->emergency_cond_, NULL);
-    }
-  } else {
-    row_mt_sync->emergency_mutex_ = NULL;
-    row_mt_sync->emergency_cond_ = NULL;
-    CHECK_MEM_ERROR(cm, row_mt_sync->mutex_,
-                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                                 ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
-    if (row_mt_sync->mutex_) {
-      for (i = 0; i < rows; ++i) {
-        pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
-      }
-    }
-
-    CHECK_MEM_ERROR(cm, row_mt_sync->cond_,
-                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                                 ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
-    if (row_mt_sync->cond_) {
-      for (i = 0; i < rows; ++i) {
-        pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
-      }
-    }
-  }
+  row_mt_sync->mutex_ = NULL;
+  row_mt_sync->cond_ = NULL;
+  row_mt_sync->emergency_mutex_ = NULL;
+  row_mt_sync->emergency_cond_ = NULL;
+#else
+  (void)cm;
 #endif  // CONFIG_MULTITHREAD
+  row_mt_sync->num_finished_cols = NULL;
 
-  CHECK_MEM_ERROR(
-      cm, row_mt_sync->num_finished_cols,
-      (int *)avm_memalign(
-          ROW_MT_SYNC_STRIDE_BYTES,
-          sizeof(*row_mt_sync->num_finished_cols) *
-              ((size_t)ROW_MT_SYNC_ROW_INTS * rows +
-               ROW_MT_SYNC_STRIDE_INTS)));
+  // One allocation per tile holds the progress/registration slab, the backend
+  // state line, and the aligned mutex/condition objects. The base pointer is
+  // num_finished_cols so dealloc destroys constructed objects individually and
+  // frees the slab once.
+  const size_t progress_bytes =
+      sizeof(*row_mt_sync->num_finished_cols) *
+      ((size_t)ROW_MT_SYNC_ROW_INTS * rows + ROW_MT_SYNC_STRIDE_INTS);
+  size_t total_bytes = progress_bytes;
+#if CONFIG_MULTITHREAD
+  const size_t obj_offset =
+      (progress_bytes + ROW_MT_SYNC_STRIDE_BYTES - 1) &
+      ~(size_t)(ROW_MT_SYNC_STRIDE_BYTES - 1);
+  const size_t obj_stride = ROW_MT_SYNC_OBJ_STRIDE_BYTES;
+  total_bytes = obj_offset +
+                (use_shared_emergency
+                     ? 2 * obj_stride
+                     : 2 * (size_t)rows * obj_stride);
+#endif
+  CHECK_MEM_ERROR(cm, row_mt_sync->num_finished_cols,
+                  (int *)avm_memalign(ROW_MT_SYNC_STRIDE_BYTES, total_bytes));
 
   row_mt_sync->rows = rows;
   if (row_mt_sync->num_finished_cols) {
     __atomic_store_n(row_mt_sync_backend_state(row_mt_sync), 0,
                      __ATOMIC_RELAXED);
+#if CONFIG_MULTITHREAD
+    char *const base = (char *)row_mt_sync->num_finished_cols;
+    if (use_shared_emergency) {
+      row_mt_sync->emergency_mutex_ = (pthread_mutex_t *)(base + obj_offset);
+      row_mt_sync->emergency_cond_ =
+          (pthread_cond_t *)(base + obj_offset + obj_stride);
+      pthread_mutex_init(row_mt_sync->emergency_mutex_, NULL);
+      pthread_cond_init(row_mt_sync->emergency_cond_, NULL);
+    } else {
+      row_mt_sync->mutex_ = (pthread_mutex_t *)(base + obj_offset);
+      row_mt_sync->cond_ =
+          (pthread_cond_t *)(base + obj_offset + (size_t)rows * obj_stride);
+      for (i = 0; i < rows; ++i) {
+        pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
+        pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
+      }
+    }
+#endif  // CONFIG_MULTITHREAD
   }
   // Set up nsync.
   row_mt_sync->sync_range = 1;
@@ -494,21 +494,17 @@ static void row_mt_sync_mem_dealloc(AV2EncRowMultiThreadSync *row_mt_sync) {
       for (i = 0; i < row_mt_sync->rows; ++i) {
         pthread_mutex_destroy(row_mt_sync_mutex(row_mt_sync, i));
       }
-      avm_free(row_mt_sync->mutex_);
     }
     if (row_mt_sync->cond_ != NULL) {
       for (i = 0; i < row_mt_sync->rows; ++i) {
         pthread_cond_destroy(row_mt_sync_cond(row_mt_sync, i));
       }
-      avm_free(row_mt_sync->cond_);
     }
     if (row_mt_sync->emergency_mutex_ != NULL) {
       pthread_mutex_destroy(row_mt_sync->emergency_mutex_);
-      avm_free(row_mt_sync->emergency_mutex_);
     }
     if (row_mt_sync->emergency_cond_ != NULL) {
       pthread_cond_destroy(row_mt_sync->emergency_cond_);
-      avm_free(row_mt_sync->emergency_cond_);
     }
 #endif  // CONFIG_MULTITHREAD
     avm_free(row_mt_sync->num_finished_cols);

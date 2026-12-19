@@ -210,6 +210,8 @@ typedef struct InterModeSearchState {
                                             [SINGLE_REF_FRAMES];
   MV_REFERENCE_FRAME single_rd_order[2][SINGLE_INTER_MODE_NUM]
                                     [SINGLE_REF_FRAMES];
+  uint8_t single_rd_order_cnt[2][SINGLE_INTER_MODE_NUM];
+  uint8_t single_rd_candidates[2][SINGLE_INTER_MODE_NUM];
   IntraModeSearchState intra_search_state;
 } InterModeSearchState;
 /*!\endcond */
@@ -8421,6 +8423,8 @@ static AVM_INLINE void init_inter_mode_search_state(
   }
   av2_zero(search_state->single_state_cnt);
   av2_zero(search_state->single_state_modelled_cnt);
+  av2_zero(search_state->single_rd_order_cnt);
+  av2_zero(search_state->single_rd_candidates);
   search_state->ref_match_mask_valid = 0;
   search_state->pruned_ref_type_known_mask = 0;
   search_state->pruned_ref_type_mask = 0;
@@ -8819,19 +8823,35 @@ static AVM_INLINE void analyze_single_states(
           emitted |= (uint32_t)1 << ref_frame;
         }
       }
-      if (count >= max_candidates) continue;
-
-      for (i = 0; i < state_cnt_m && count < max_candidates; ++i) {
-        if (state_m[i].rd == INT64_MAX) break;
-        if (!state_m[i].valid) continue;
-        const int ref_frame = state_m[i].ref_frame;
-        assert(ref_frame >= 0 && ref_frame < 32);
-        const uint32_t bit = (uint32_t)1 << ref_frame;
-        // Skip frames already emitted and frames rejected in the simple list.
-        if ((emitted | simple_rejected) & bit) continue;
-        search_state->single_rd_order[dir][mode][count++] = ref_frame;
-        emitted |= bit;
+      if (count < max_candidates) {
+        for (i = 0; i < state_cnt_m && count < max_candidates; ++i) {
+          if (state_m[i].rd == INT64_MAX) break;
+          if (!state_m[i].valid) continue;
+          const int ref_frame = state_m[i].ref_frame;
+          assert(ref_frame >= 0 && ref_frame < 32);
+          const uint32_t bit = (uint32_t)1 << ref_frame;
+          // Skip frames already emitted and frames rejected in the simple list.
+          if ((emitted | simple_rejected) & bit) continue;
+          search_state->single_rd_order[dir][mode][count++] = ref_frame;
+          emitted |= bit;
+        }
       }
+      search_state->single_rd_order_cnt[dir][mode] = (uint8_t)count;
+      int candidates = count;
+      if (prune_level >= 2) {
+        candidates = AVMMIN(2, candidates);
+      }
+      if (prune_level >= 3) {
+        if (state_s[0].rd != INT64_MAX && state_m[0].rd != INT64_MAX &&
+            state_s[0].ref_frame == state_m[0].ref_frame)
+          candidates = 1;
+        if (mode == INTER_OFFSET(NEARMV) || mode == INTER_OFFSET(GLOBALMV))
+          candidates = 1;
+      }
+      if (prune_level >= 4) {
+        candidates = AVMMIN(1, candidates);
+      }
+      search_state->single_rd_candidates[dir][mode] = (uint8_t)candidates;
     }
   }
 }
@@ -8839,35 +8859,8 @@ static AVM_INLINE void analyze_single_states(
 static int compound_skip_get_candidates(
     const AV2_COMP *cpi, const InterModeSearchState *search_state,
     const int dir, const PREDICTION_MODE mode) {
-  const int mode_offset = INTER_OFFSET(mode);
-  const SingleInterModeState *state =
-      search_state->single_state[dir][mode_offset];
-  const SingleInterModeState *state_modelled =
-      search_state->single_state_modelled[dir][mode_offset];
-
-  int max_candidates = 0;
-  for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
-    if (search_state->single_rd_order[dir][mode_offset][i] == NONE_FRAME) break;
-    max_candidates++;
-  }
-
-  int candidates = max_candidates;
-  if (cpi->sf.inter_sf.prune_comp_search_by_single_result >= 2) {
-    candidates = AVMMIN(2, max_candidates);
-  }
-  if (cpi->sf.inter_sf.prune_comp_search_by_single_result >= 3) {
-    if (state[0].rd != INT64_MAX && state_modelled[0].rd != INT64_MAX &&
-        state[0].ref_frame == state_modelled[0].ref_frame)
-      candidates = 1;
-    if (mode == NEARMV || mode == GLOBALMV) candidates = 1;
-  }
-
-  if (cpi->sf.inter_sf.prune_comp_search_by_single_result >= 4) {
-    // Limit the number of candidates to 1 in each direction for compound
-    // prediction
-    candidates = AVMMIN(1, candidates);
-  }
-  return candidates;
+  (void)cpi;
+  return search_state->single_rd_candidates[dir][INTER_OFFSET(mode)];
 }
 
 static int compound_skip_by_single_states(

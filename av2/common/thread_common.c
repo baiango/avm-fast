@@ -2445,3 +2445,129 @@ void av2_cdef_frame_mt(AV2_COMMON *const cm, MACROBLOCKD *const xd,
   launch_cdef_workers(workers, num_workers);
   sync_cdef_workers(workers, cm, num_workers);
 }
+
+// Encoder-private CDEF application on the shared LFMT worker pool. The caller
+// participates as worker 0; workers[0..num_threads-2] are launched by the pool.
+// Per-row line buffers and row sync are allocated for this stage; each worker
+// owns its column and source scratch. All rows write disjoint 64-pixel bands
+// of the frame and are joined before the caller returns.
+void av2_cdef_frame_apply_mt_enc(AV2_COMMON *const cm, MACROBLOCKD *const xd,
+                                 AVxWorker *const workers, int num_threads) {
+#if CONFIG_MULTITHREAD
+  const int num_planes = av2_num_planes(cm);
+  const int nvfb =
+      (cm->mi_params.mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  if (num_threads <= 1 || workers == NULL || nvfb <= 0) {
+    av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+    return;
+  }
+  if (num_threads > MAX_NUM_THREADS) num_threads = MAX_NUM_THREADS;
+  const int luma_stride =
+      ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols << MI_SIZE_LOG2, 4);
+
+  uint16_t *linebuf[MAX_MB_PLANE] = { NULL, NULL, NULL };
+  uint16_t *colbuf_base[MAX_MB_PLANE] = { NULL, NULL, NULL };
+  size_t colbuf_stride[MAX_MB_PLANE] = { 0, 0, 0 };
+  uint16_t *srcbuf_base = NULL;
+  size_t srcbuf_stride = 0;
+  AV2CdefRowSync *row_sync = NULL;
+  pthread_mutex_t *row_mutexes = NULL;
+  pthread_cond_t *row_conds = NULL;
+
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const int shift =
+        plane == AVM_PLANE_Y ? 0 : cm->seq_params.subsampling_x;
+    const size_t stride = (size_t)(luma_stride >> shift);
+    const size_t linebuf_elems =
+        (size_t)nvfb * (CDEF_VBORDER << 1) * stride;
+    CHECK_MEM_ERROR(cm, linebuf[plane],
+                    avm_malloc(linebuf_elems * sizeof(*linebuf[plane])));
+    const int block_height =
+        (CDEF_BLOCKSIZE << (MI_SIZE_LOG2 - shift)) * 2 * CDEF_VBORDER;
+    colbuf_stride[plane] =
+        ((size_t)block_height * CDEF_HBORDER + 7) & ~(size_t)7;
+    CHECK_MEM_ERROR(
+        cm, colbuf_base[plane],
+        avm_memalign(16, (size_t)num_threads * colbuf_stride[plane] *
+                             sizeof(*colbuf_base[plane])));
+  }
+  srcbuf_stride = ((size_t)CDEF_INBUF_SIZE + 7) & ~(size_t)7;
+  CHECK_MEM_ERROR(cm, srcbuf_base,
+                  avm_memalign(16, (size_t)num_threads * srcbuf_stride *
+                                       sizeof(*srcbuf_base)));
+
+  CHECK_MEM_ERROR(cm, row_sync, avm_calloc(nvfb, sizeof(*row_sync)));
+  CHECK_MEM_ERROR(cm, row_mutexes,
+                  avm_malloc((size_t)nvfb * sizeof(*row_mutexes)));
+  CHECK_MEM_ERROR(cm, row_conds,
+                  avm_malloc((size_t)nvfb * sizeof(*row_conds)));
+  for (int r = 0; r < nvfb; ++r) {
+    pthread_mutex_init(&row_mutexes[r], NULL);
+    pthread_cond_init(&row_conds[r], NULL);
+    row_sync[r].row_mutex_ = &row_mutexes[r];
+    row_sync[r].row_cond_ = &row_conds[r];
+    row_sync[r].is_row_done = 0;
+  }
+  pthread_mutex_t job_mutex;
+  pthread_mutex_init(&job_mutex, NULL);
+
+  AV2CdefSync cdef_sync = { 0 };
+  cdef_sync.mutex_ = &job_mutex;
+  cdef_sync.cdef_row_mt = row_sync;
+  cdef_sync.end_of_frame = 0;
+  cdef_sync.fbr = 0;
+  cdef_sync.fbc = 0;
+
+  AV2CdefWorkerData worker_data[MAX_NUM_THREADS];
+  memset(worker_data, 0, sizeof(worker_data));
+  for (int t = 0; t < num_threads; ++t) {
+    AV2CdefWorkerData *const wd = &worker_data[t];
+    wd->cm = cm;
+    wd->xd = xd;
+    wd->cdef_init_fb_row_fn = av2_cdef_init_fb_row_mt;
+    wd->srcbuf = srcbuf_base + (size_t)t * srcbuf_stride;
+    for (int plane = 0; plane < num_planes; ++plane) {
+      wd->linebuf[plane] = linebuf[plane];
+      wd->colbuf[plane] =
+          colbuf_base[plane] + (size_t)t * colbuf_stride[plane];
+    }
+  }
+
+  av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
+                       NULL);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < num_threads - 1; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = cdef_sb_row_worker_hook;
+    worker->data1 = &cdef_sync;
+    worker->data2 = &worker_data[i + 1];
+    winterface->launch(worker);
+  }
+  cdef_sb_row_worker_hook(&cdef_sync, &worker_data[0]);
+  int had_error = 0;
+  for (int i = 0; i < num_threads - 1; ++i) {
+    had_error |= !winterface->sync(&workers[i]);
+  }
+
+  pthread_mutex_destroy(&job_mutex);
+  for (int r = 0; r < nvfb; ++r) {
+    pthread_mutex_destroy(&row_mutexes[r]);
+    pthread_cond_destroy(&row_conds[r]);
+  }
+  avm_free(row_conds);
+  avm_free(row_mutexes);
+  avm_free(row_sync);
+  avm_free(srcbuf_base);
+  for (int plane = 0; plane < num_planes; ++plane) {
+    avm_free(colbuf_base[plane]);
+    avm_free(linebuf[plane]);
+  }
+  if (had_error)
+    avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                       "Failed to process cdef frame");
+#else
+  (void)workers;
+  (void)num_threads;
+  av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+#endif  // CONFIG_MULTITHREAD
+}

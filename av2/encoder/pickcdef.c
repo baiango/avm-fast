@@ -233,11 +233,124 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
   if (order != NULL) avm_free(order);
 }
 
+#define CDEF_DUAL_PARALLEL_WORK (16 * 1024)
+#define CDEF_DUAL_LANE_GRAIN (4 * 1024)
+#define CDEF_EVAL_MIN_WORK (8 * 1024)
+#define CDEF_PRUNE_MIN_ROWS 64
+#define CDEF_PRUNE_MIN_STRENGTHS 16
+#define CDEF_TRANSPOSE_MIN_WORK (4 * 1024)
+#define CDEF_TRANSPOSE_LANE_GRAIN (2 * 1024)
+
+typedef struct {
+  uint64_t best_tot_mse;
+  int best_id0;
+  int best_id1;
+  int best_pos;
+} CdefDualBest;
+
+typedef struct {
+  const CdefDualCols *cols;
+  const uint64_t *best_mse;
+  const int *active;
+  int active_n;
+  const uint64_t *suffix;
+  const uint64_t *min_uv;
+  uint64_t fixed_sum;
+  int seed_pos;
+  int jp_begin;
+  int jp_end;
+  CdefDualBest best;
+} CdefDualLaneTask;
+
+static int cdef_dual_lane_hook(void *arg1, void *arg2);
+
+static void cdef_dual_scan_rows(const CdefDualCols *cols,
+                                const uint64_t *best_mse, const int *active,
+                                int active_n, const uint64_t *suffix,
+                                const uint64_t *min_uv, uint64_t fixed_sum,
+                                int seed_pos, int jp_begin, int jp_end,
+                                CdefDualBest *best) {
+  const int stride = cols->stride;
+  const int ncols = cols->n1;
+  const uint64_t *const ycols = cols->y;
+  const uint64_t *const uvcols = cols->uv;
+  for (int jp = jp_begin; jp < jp_end; jp++) {
+    const uint64_t *const yrow = ycols + (size_t)jp * stride;
+    /* Every pair in this luma row contributes at least
+       min(best_mse, luma + minimum UV) on each active block.  Skip the whole
+       UV loop when that row floor cannot beat the incumbent, including its
+       earliest-position tie rule. */
+    uint64_t row_bound = fixed_sum;
+    for (int ai = 0; ai < active_n; ai++) {
+      const int s = active[ai];
+      const uint64_t bm = best_mse[s];
+      const uint64_t y = yrow[s];
+      const uint64_t mu = min_uv[s];
+      uint64_t contrib;
+      if (y >= bm) {
+        contrib = bm;
+      } else {
+        const uint64_t limit = bm - y;
+        contrib = mu < limit ? y + mu : bm;
+      }
+      if (contrib > UINT64_MAX - row_bound) {
+        row_bound = UINT64_MAX;
+        break;
+      }
+      row_bound += contrib;
+      if (row_bound > best->best_tot_mse) break;
+    }
+    if (row_bound > best->best_tot_mse ||
+        (row_bound == best->best_tot_mse && best->best_pos >= 0 &&
+         jp * ncols >= best->best_pos)) {
+      continue;
+    }
+    for (int kp = 0; kp < ncols; kp++) {
+      const int pos = jp * ncols + kp;
+      if (pos == seed_pos) continue;
+      const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
+      uint64_t total = fixed_sum;
+      int ai;
+      for (ai = 0; ai < active_n; ai++) {
+        const int s = active[ai];
+        const uint64_t bm = best_mse[s];
+        const uint64_t y = yrow[s];
+        uint64_t saving = 0;
+        if (y < bm) {
+          const uint64_t limit = bm - y;
+          const uint64_t uv = uvrow[s];
+          if (uv < limit) saving = limit - uv;
+        }
+        total += bm - saving;
+        const uint64_t lb = total + suffix[ai + 1];
+        if (lb > best->best_tot_mse ||
+            (lb == best->best_tot_mse &&
+             (best->best_pos < 0 || pos > best->best_pos))) {
+          break;
+        }
+      }
+      if (ai == active_n &&
+          (total < best->best_tot_mse ||
+           (total == best->best_tot_mse && best->best_pos >= 0 &&
+            pos < best->best_pos))) {
+        best->best_tot_mse = total;
+        best->best_id0 = cols->idx0[jp];
+        best->best_id1 = cols->idx1[kp];
+        best->best_pos = pos;
+      }
+    }
+  }
+}
+
 /* Search for the best luma+chroma strength to add as an option, knowing we
-   already selected nb_strengths options. */
+   already selected nb_strengths options.  When cpi/lfmt_threads are supplied
+   and the active-block x surviving-pair work clears the dispatch threshold,
+   contiguous jp ranges are scanned on the shared pool and merged by cost then
+   original pair position. */
 static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
                                 const CdefDualCols *cols,
-                                const uint64_t *best_sb) {
+                                const uint64_t *best_sb, AV2_COMP *cpi,
+                                int lfmt_threads) {
   const int sb_count = cols->sb_count;
   const int stride = cols->stride;
   const int n0 = cols->n0;
@@ -353,80 +466,84 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       seed_total += bm - saving;
     }
   }
-  int best_pos = -1;
-  if (seed_total < best_tot_mse) {
-    best_tot_mse = seed_total;
-    best_id0 = idx0[seed_j];
-    best_id1 = idx1[seed_k];
-    best_pos = seed_pos;
+  CdefDualBest best;
+  best.best_tot_mse = best_tot_mse;
+  best.best_id0 = best_id0;
+  best.best_id1 = best_id1;
+  best.best_pos = -1;
+  if (seed_total < best.best_tot_mse) {
+    best.best_tot_mse = seed_total;
+    best.best_id0 = idx0[seed_j];
+    best.best_id1 = idx1[seed_k];
+    best.best_pos = seed_pos;
   }
-  for (int jp = 0; jp < n0; jp++) {
-    const uint64_t *const yrow = ycols + (size_t)jp * stride;
-    /* Every pair in this luma row contributes at least
-       min(best_mse, luma + minimum UV) on each active block.  Skip the whole
-       UV loop when that row floor cannot beat the incumbent, including its
-       earliest-position tie rule. */
-    uint64_t row_bound = fixed_sum;
-    for (int ai = 0; ai < active_n; ai++) {
-      const int s = active[ai];
-      const uint64_t bm = best_mse[s];
-      const uint64_t y = yrow[s];
-      const uint64_t mu = min_uv[s];
-      uint64_t contrib;
-      if (y >= bm) {
-        contrib = bm;
-      } else {
-        const uint64_t limit = bm - y;
-        contrib = mu < limit ? y + mu : bm;
+  const int64_t pair_count = (int64_t)n0 * n1;
+  const int64_t work = pair_count * active_n;
+  int lanes = 0;
+  if (cpi != NULL && lfmt_threads > 1 && n0 > 1 && best.best_pos >= 0 &&
+      work >= CDEF_DUAL_PARALLEL_WORK) {
+    lanes = lfmt_threads < n0 ? lfmt_threads : n0;
+    const int cap = (int)(work / CDEF_DUAL_LANE_GRAIN);
+    if (cap < lanes) lanes = cap;
+    if (lanes < 2) lanes = 0;
+  }
+  if (lanes > 1) {
+    AVxWorker *const workers = av2_lfmt_pool_get(cpi, lanes);
+    if (workers != NULL) {
+      CdefDualLaneTask tasks[MAX_NUM_THREADS];
+      memset(tasks, 0, sizeof(tasks));
+      for (int lane = 0; lane < lanes; ++lane) {
+        CdefDualLaneTask *const t = &tasks[lane];
+        t->cols = cols;
+        t->best_mse = best_mse;
+        t->active = active;
+        t->active_n = active_n;
+        t->suffix = suffix;
+        t->min_uv = min_uv;
+        t->fixed_sum = fixed_sum;
+        t->seed_pos = seed_pos;
+        t->jp_begin = (lane * n0) / lanes;
+        t->jp_end = ((lane + 1) * n0) / lanes;
+        t->best = best;
       }
-      if (contrib > UINT64_MAX - row_bound) {
-        row_bound = UINT64_MAX;
-        break;
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i2 = 1; i2 < lanes; ++i2) {
+        AVxWorker *const worker = &workers[i2 - 1];
+        worker->hook = cdef_dual_lane_hook;
+        worker->data1 = &tasks[i2];
+        worker->data2 = NULL;
+        winterface->launch(worker);
       }
-      row_bound += contrib;
-      if (row_bound > best_tot_mse) break;
-    }
-    if (row_bound > best_tot_mse ||
-        (row_bound == best_tot_mse && best_pos >= 0 &&
-         jp * ncols >= best_pos)) {
-      continue;
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      const int pos = jp * ncols + kp;
-      if (pos == seed_pos) continue;
-      const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
-      uint64_t total = fixed_sum;
-      int ai;
-      for (ai = 0; ai < active_n; ai++) {
-        const int s = active[ai];
-        const uint64_t bm = best_mse[s];
-        const uint64_t y = yrow[s];
-        uint64_t saving = 0;
-        if (y < bm) {
-          const uint64_t limit = bm - y;
-          const uint64_t uv = uvrow[s];
-          if (uv < limit) saving = limit - uv;
+      cdef_dual_lane_hook(&tasks[0], NULL);
+      int had_error = 0;
+      for (int i2 = 1; i2 < lanes; ++i2) {
+        had_error |= !winterface->sync(&workers[i2 - 1]);
+      }
+      if (had_error) {
+        assert(0 && "AV2_LFMT CDEF dual strength worker failed");
+      }
+      CdefDualBest merged = best;
+      for (int lane = 0; lane < lanes; ++lane) {
+        const CdefDualBest *const lane_best = &tasks[lane].best;
+        if (lane_best->best_tot_mse < merged.best_tot_mse ||
+            (lane_best->best_tot_mse == merged.best_tot_mse &&
+             lane_best->best_pos >= 0 &&
+             (merged.best_pos < 0 ||
+              lane_best->best_pos < merged.best_pos))) {
+          merged = *lane_best;
         }
-        total += bm - saving;
-        const uint64_t lb = total + suffix[ai + 1];
-        if (lb > best_tot_mse ||
-            (lb == best_tot_mse && (best_pos < 0 || pos > best_pos))) {
-          break;
-        }
       }
-      if (ai == active_n &&
-          (total < best_tot_mse ||
-           (total == best_tot_mse && best_pos >= 0 && pos < best_pos))) {
-        best_tot_mse = total;
-        best_id0 = idx0[jp];
-        best_id1 = idx1[kp];
-        best_pos = pos;
-      }
+      best = merged;
+      lev0[nb_strengths] = best.best_id0;
+      lev1[nb_strengths] = best.best_id1;
+      return best.best_tot_mse;
     }
   }
-  lev0[nb_strengths] = best_id0;
-  lev1[nb_strengths] = best_id1;
-  return best_tot_mse;
+  cdef_dual_scan_rows(cols, best_mse, active, active_n, suffix, min_uv,
+                      fixed_sum, seed_pos, 0, n0, &best);
+  lev0[nb_strengths] = best.best_id0;
+  lev1[nb_strengths] = best.best_id1;
+  return best.best_tot_mse;
 }
 
 /* Search for the set of strengths that minimizes mse. */
@@ -592,7 +709,7 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
       }
     }
     best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1,
-                                   cols, use_maint ? best_sb : NULL);
+                                   cols, use_maint ? best_sb : NULL, NULL, 0);
     if (use_maint) {
       const int new_l0 = best_lev0[nb_strengths - 1];
       const int new_l1 = best_lev1[nb_strengths - 1];
@@ -897,6 +1014,10 @@ typedef struct {
   int fbr;
   int fbc;
   int idx;
+  int dlist_offset;
+  int dlist_count;
+  int step_r;
+  int xsize;
   // Estimated evaluation cost: block area, active strengths and planes.
   int64_t weight;
 } CdefSbUnit;
@@ -909,17 +1030,30 @@ typedef struct {
 } CdefHaloKey;
 
 typedef struct {
+  int unit_begin;
+  int unit_count;
+  int64_t weight;
+} CdefEvalJob;
+
+typedef struct {
+  int job_begin;
+  int job_end;
+} CdefRange;
+
+typedef struct {
   AV2_COMMON *cm;
   const YV12_BUFFER_CONFIG *frame;
   const YV12_BUFFER_CONFIG *ref;
   MACROBLOCKD *xd;
   const CdefSbUnit *units;
-  int num_units;
+  const CdefEvalJob *jobs;
+  int num_jobs;
   int nthreads;
   int worker;
-  // Work-stealing cursor and cumulative weight of the sorted unit list.
-  int *next_unit;
-  const int64_t *unit_prefix;
+  // Work-stealing range ticket and precomputed range list over the job list.
+  int *next_range;
+  const CdefRange *ranges;
+  int num_ranges;
   int64_t total_weight;
   int pick_method;
   int total_strengths;
@@ -935,6 +1069,7 @@ typedef struct {
   uint64_t (*mse0)[TOTAL_STRENGTHS];
   uint64_t (*mse1)[TOTAL_STRENGTHS];
   int *sb_index;
+  const cdef_list *unit_dlists;
   uint16_t *ref_buffer[3];
   int ref_stride[3];
   int bsize[3];
@@ -954,16 +1089,51 @@ static void cdef_lfmt_qos(void) {
 #endif
 }
 
-// Enumerates the filter blocks that the serial search would visit, in the same
-// order, and records the index of each block in the MSE arrays. BRU-inactive
-// blocks are marked in the mode info exactly as the serial loop does.
-static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_params,
-                            int nvfb, int nhfb, int total_strengths,
-                            int num_planes, CdefSbUnit **out) {
-  const int max_sbs = nvfb * nhfb;
-  CdefSbUnit *units = (CdefSbUnit *)avm_malloc(max_sbs * sizeof(*units));
+static int cdef_dual_lane_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefDualLaneTask *const t = (CdefDualLaneTask *)arg1;
+  cdef_dual_scan_rows(t->cols, t->best_mse, t->active, t->active_n, t->suffix,
+                      t->min_uv, t->fixed_sum, t->seed_pos, t->jp_begin,
+                      t->jp_end, &t->best);
+  return 1;
+}
+
+typedef struct {
+  int fbr_begin;
+  int fbr_end;
+  CdefSbUnit *units;
+  int units_capacity;
+  int num_units;
+  cdef_list *dlists;
+  int dlists_capacity;
+  int num_dlists;
+  MB_MODE_INFO **bru_inactive;
+  int bru_capacity;
+  int num_bru;
+} CdefCollectBand;
+
+typedef struct {
+  AV2_COMMON *cm;
+  const CommonModeInfoParams *mi_params;
+  int nvfb;
+  int nhfb;
+  int total_strengths;
+  int num_planes;
+  CdefCollectBand *band;
+} CdefCollectTask;
+
+static void cdef_collect_band_scan(const CdefCollectTask *const task) {
+  AV2_COMMON *const cm = task->cm;
+  const CommonModeInfoParams *const mi_params = task->mi_params;
+  const int nhfb = task->nhfb;
+  const int total_strengths = task->total_strengths;
+  const int num_planes = task->num_planes;
+  CdefCollectBand *const band = task->band;
   int count = 0;
-  for (int fbr = 0; fbr < nvfb; ++fbr) {
+  int dlist_count = 0;
+  int bru_count = 0;
+  for (int fbr = band->fbr_begin; fbr < band->fbr_end; ++fbr) {
     for (int fbc = 0; fbc < nhfb; ++fbc) {
       if (cm->cdef_info.cdef_on_skip_txfm_frame_enable == 0 &&
           sb_all_skip(mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64)) {
@@ -973,7 +1143,7 @@ static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_param
           mi_params->mi_grid_base[MI_SIZE_64X64 * fbr * mi_params->mi_stride +
                                   MI_SIZE_64X64 * fbc];
       if (cm->bru.enabled && mbmi->sb_active_mode != BRU_ACTIVE_SB) {
-        mbmi->cdef_strength = -1;
+        band->bru_inactive[bru_count++] = mbmi;
         continue;
       }
       BLOCK_SIZE bs = mbmi->sb_type[PLANE_TYPE_Y];
@@ -993,17 +1163,207 @@ static int cdef_collect_sbs(AV2_COMMON *cm, const CommonModeInfoParams *mi_param
           AVMMIN(unit_h, (mi_params->mi_rows - MI_SIZE_64X64 * fbr) * MI_SIZE);
       const int64_t blocks_8x8 =
           (int64_t)(AVMMAX(clip_w, 0) >> 3) * AVMMAX(clip_h >> 3, 0);
+      int step_r = 1;
+      int nhb = AVMMIN(MI_SIZE_64X64, mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+      int hb_step = 1;
+      if (bs > BLOCK_64X64 && bs <= BLOCK_256X256) {
+        if (unit_h == 256) {
+          step_r = 4;
+        } else if (unit_h == 128) {
+          step_r = 2;
+        }
+        if (unit_w == 256) {
+          nhb = AVMMIN(MI_SIZE_256X256,
+                       mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+          hb_step = 4;
+        } else if (unit_w == 128) {
+          nhb = AVMMIN(MI_SIZE_128X128,
+                       mi_params->mi_cols - MI_SIZE_64X64 * fbc);
+          hb_step = 2;
+        }
+      }
+      const int xoff = CDEF_HBORDER * (fbc != 0);
+      const int xsize =
+          (nhb << MI_SIZE_LOG2) + CDEF_HBORDER * (fbc + hb_step < nhfb) + xoff;
+      const int unit_offset = dlist_count;
+      const int list_count = av2_cdef_compute_sb_list(
+          cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64,
+          band->dlists + unit_offset, bs, num_planes);
+      dlist_count += list_count;
       const int64_t filter_cost =
-          blocks_8x8 * total_strengths * num_planes;
-      units[count].fbr = fbr;
-      units[count].fbc = fbc;
-      units[count].idx = count;
-      units[count].weight = AVMMAX(blocks_8x8 + filter_cost, (int64_t)1);
+          (int64_t)list_count * total_strengths * num_planes;
+      CdefSbUnit *const u = &band->units[count];
+      u->fbr = fbr;
+      u->fbc = fbc;
+      u->idx = count;
+      u->dlist_offset = unit_offset;
+      u->dlist_count = list_count;
+      u->step_r = step_r;
+      u->xsize = xsize;
+      u->weight = AVMMAX(blocks_8x8 + filter_cost, (int64_t)1);
       count++;
     }
   }
+  band->num_units = count;
+  band->num_dlists = dlist_count;
+  band->num_bru = bru_count;
+}
+
+static int cdef_collect_band_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  cdef_collect_band_scan((const CdefCollectTask *)arg1);
+  return 1;
+}
+
+// Enumerates the filter blocks that the serial search would visit, in the same
+// raster order, and records the index of each block in the MSE arrays. Bands
+// scan into private descriptors without mode-info writes; the caller prefixes
+// their lengths, compacts in raster order and commits BRU-inactive stores.
+// The exact filter-block lists are retained for evaluation and the dispatch
+// weight uses their lengths plus the halo area.
+static int cdef_collect_sbs(AV2_COMP *cpi, AV2_COMMON *cm,
+                            const CommonModeInfoParams *mi_params, int nvfb,
+                            int nhfb, int total_strengths, int num_planes,
+                            int lfmt_threads, CdefSbUnit **out,
+                            cdef_list **out_dlists) {
+  const int max_sbs = nvfb * nhfb;
+  int bands = lfmt_threads > 1 ? lfmt_threads : 1;
+  if (bands > nvfb) bands = nvfb;
+  if (bands < 1) bands = 1;
+  if (bands == 1) {
+    CdefSbUnit *units =
+        (CdefSbUnit *)avm_malloc((size_t)(max_sbs > 0 ? max_sbs : 1) *
+                                 sizeof(*units));
+    cdef_list *dlists =
+        (cdef_list *)avm_malloc(((size_t)max_sbs * 64 + 64) * sizeof(*dlists));
+    MB_MODE_INFO **bru = (MB_MODE_INFO **)avm_malloc(
+        (size_t)(max_sbs > 0 ? max_sbs : 1) * sizeof(*bru));
+    CdefCollectBand band;
+    memset(&band, 0, sizeof(band));
+    band.fbr_begin = 0;
+    band.fbr_end = nvfb;
+    band.units = units;
+    band.units_capacity = max_sbs;
+    band.dlists = dlists;
+    band.dlists_capacity = max_sbs * 64 + 64;
+    band.bru_inactive = bru;
+    band.bru_capacity = max_sbs;
+    CdefCollectTask task;
+    task.cm = cm;
+    task.mi_params = mi_params;
+    task.nvfb = nvfb;
+    task.nhfb = nhfb;
+    task.total_strengths = total_strengths;
+    task.num_planes = num_planes;
+    task.band = &band;
+    cdef_collect_band_scan(&task);
+    for (int k = 0; k < band.num_bru; ++k) {
+      band.bru_inactive[k]->cdef_strength = -1;
+    }
+    avm_free(bru);
+    *out = units;
+    *out_dlists = dlists;
+    return band.num_units;
+  }
+
+  CdefCollectBand *band_infos = (CdefCollectBand *)avm_calloc(
+      (size_t)bands, sizeof(*band_infos));
+  CdefCollectTask *tasks =
+      (CdefCollectTask *)avm_malloc((size_t)bands * sizeof(*tasks));
+  int total_units = 0;
+  int total_dlists = 0;
+  for (int b = 0; b < bands; ++b) {
+    CdefCollectBand *const bi = &band_infos[b];
+    bi->fbr_begin = (b * nvfb) / bands;
+    bi->fbr_end = ((b + 1) * nvfb) / bands;
+    const int rows = bi->fbr_end - bi->fbr_begin;
+    const int cells = rows * nhfb;
+    bi->units_capacity = cells > 0 ? cells : 1;
+    // A unit starting in this band can extend up to a 256x256 block, four
+    // filter-block rows, so reserve the extra rows in the list pool.
+    bi->dlists_capacity = (rows + 4) * nhfb * 64 + 64;
+    bi->bru_capacity = cells > 0 ? cells : 1;
+    bi->units = (CdefSbUnit *)avm_malloc(
+        (size_t)bi->units_capacity * sizeof(*bi->units));
+    bi->dlists = (cdef_list *)avm_malloc(
+        (size_t)bi->dlists_capacity * sizeof(*bi->dlists));
+    bi->bru_inactive = (MB_MODE_INFO **)avm_malloc(
+        (size_t)bi->bru_capacity * sizeof(*bi->bru_inactive));
+    tasks[b].cm = cm;
+    tasks[b].mi_params = mi_params;
+    tasks[b].nvfb = nvfb;
+    tasks[b].nhfb = nhfb;
+    tasks[b].total_strengths = total_strengths;
+    tasks[b].num_planes = num_planes;
+    tasks[b].band = bi;
+  }
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, bands);
+  int had_error = 0;
+  if (workers != NULL) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < bands; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = cdef_collect_band_hook;
+      worker->data1 = &tasks[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    cdef_collect_band_hook(&tasks[0], NULL);
+    for (int i = 1; i < bands; ++i) {
+      had_error |= !winterface->sync(&workers[i - 1]);
+    }
+  } else {
+    for (int b = 0; b < bands; ++b) {
+      cdef_collect_band_hook(&tasks[b], NULL);
+    }
+  }
+  for (int b = 0; b < bands; ++b) {
+    total_units += band_infos[b].num_units;
+    total_dlists += band_infos[b].num_dlists;
+  }
+  CdefSbUnit *units = (CdefSbUnit *)avm_malloc(
+      (size_t)(total_units > 0 ? total_units : 1) * sizeof(*units));
+  cdef_list *dlists = (cdef_list *)avm_malloc(
+      (size_t)(total_dlists > 0 ? total_dlists : 1) * sizeof(*dlists));
+  int out_unit_count = 0;
+  int out_dlist_count = 0;
+  for (int b = 0; b < bands; ++b) {
+    CdefCollectBand *const bi = &band_infos[b];
+    for (int k = 0; k < bi->num_units; ++k) {
+      CdefSbUnit u = bi->units[k];
+      const int old_offset = u.dlist_offset;
+      const int count = u.dlist_count;
+      u.idx = out_unit_count;
+      u.dlist_offset = out_dlist_count;
+      if (count > 0) {
+        memcpy(dlists + out_dlist_count, bi->dlists + old_offset,
+               (size_t)count * sizeof(*dlists));
+      }
+      out_dlist_count += count;
+      units[out_unit_count++] = u;
+    }
+  }
+  for (int b = 0; b < bands; ++b) {
+    CdefCollectBand *const bi = &band_infos[b];
+    for (int k = 0; k < bi->num_bru; ++k) {
+      bi->bru_inactive[k]->cdef_strength = -1;
+    }
+    avm_free(bi->bru_inactive);
+    avm_free(bi->dlists);
+    avm_free(bi->units);
+  }
+  avm_free(tasks);
+  avm_free(band_infos);
+  if (had_error) {
+    avm_free(dlists);
+    avm_free(units);
+    avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                       "AV2_LFMT CDEF collect worker failed");
+  }
   *out = units;
-  return count;
+  *out_dlists = dlists;
+  return out_unit_count;
 }
 
 // Orders units by descending estimated work, keeping original raster order
@@ -1029,7 +1389,6 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
   DECLARE_ALIGNED(32, uint16_t, tmp_dst[1 << (MAX_SB_SIZE_LOG2 * 2)]);
   DECLARE_ALIGNED(32, uint16_t, inbuf[CDEF_INBUF_SIZE]);
   uint16_t *const in = inbuf + CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER;
-  cdef_list dlist[MI_SIZE_256X256 * MI_SIZE_256X256];
   int dir[CDEF_NBLOCKS][CDEF_NBLOCKS] = { { 0 } };
   int var[CDEF_NBLOCKS][CDEF_NBLOCKS] = { { 0 } };
 
@@ -1062,9 +1421,17 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
     bs = BLOCK_64X64;
   }
 
-  const int cdef_count = av2_cdef_compute_sb_list(
-      ctx->cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64, dlist, bs,
-      ctx->num_planes);
+  cdef_list local_dlist[MI_SIZE_256X256 * MI_SIZE_256X256];
+  cdef_list *dlist = local_dlist;
+  int cdef_count;
+  if (ctx->unit_dlists != NULL) {
+    dlist = (cdef_list *)(ctx->unit_dlists + sb->dlist_offset);
+    cdef_count = sb->dlist_count;
+  } else {
+    cdef_count = av2_cdef_compute_sb_list(
+        ctx->cm, mi_params, fbr * MI_SIZE_64X64, fbc * MI_SIZE_64X64, dlist,
+        bs, ctx->num_planes);
+  }
   const int yoff = CDEF_VBORDER * (fbr != 0);
   const int xoff = CDEF_HBORDER * (fbc != 0);
   int dirinit = 0;
@@ -1156,37 +1523,318 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
   cdef_lfmt_qos();
   CdefCtx *ctx = (CdefCtx *)arg1;
   uint64_t unfiltered = 0;
-  const int num_units = ctx->num_units;
-  const int active = ctx->nthreads;
-  const int64_t *prefix = ctx->unit_prefix;
-  int *const next_unit = ctx->next_unit;
+  const int num_ranges = ctx->num_ranges;
+  int *const next_range = ctx->next_range;
   for (;;) {
-    int begin = __atomic_load_n(next_unit, __ATOMIC_RELAXED);
-    if (begin >= num_units) break;
-    const int remaining_units = num_units - begin;
-    int end;
-    if (remaining_units <= 2 * active) {
-      end = begin + 1;
-    } else {
-      int64_t target = (ctx->total_weight - prefix[begin]) / (2 * active);
-      if (target < 1) target = 1;
-      int64_t acc = 0;
-      end = begin;
-      while (end < num_units && acc < target) {
-        acc += prefix[end + 1] - prefix[end];
-        ++end;
+    const int r = __atomic_fetch_add(next_range, 1, __ATOMIC_RELAXED);
+    if (r >= num_ranges) break;
+    const CdefRange range = ctx->ranges[r];
+    for (int j = range.job_begin; j < range.job_end; ++j) {
+      const CdefEvalJob *const job = &ctx->jobs[j];
+      const int job_end = job->unit_begin + job->unit_count;
+      for (int k = job->unit_begin; k < job_end; ++k) {
+        cdef_eval_sb(ctx, &ctx->units[k], &unfiltered);
       }
-      if (end <= begin) end = begin + 1;
-    }
-    if (!__atomic_compare_exchange_n(next_unit, &begin, end, 0,
-                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-      continue;
-    }
-    for (int i = begin; i < end; ++i) {
-      cdef_eval_sb(ctx, &ctx->units[i], &unfiltered);
     }
   }
   ctx->unfiltered_sum = unfiltered;
+  return 1;
+}
+
+typedef struct {
+  const CdefDualCols *dual_cols;
+  uint64_t(*mse0)[TOTAL_STRENGTHS];
+  int nb_strengths;
+  int slot;
+  int dual;
+  const int *greedy_lev0;
+  const int *greedy_lev1;
+  const uint64_t *greedy_cost;
+  CDEF_PICK_METHOD pick_method;
+  int sb_count;
+} CdefRefineJob;
+
+typedef struct {
+  int best_lev0[CDEF_MAX_STRENGTHS];
+  int best_lev1[CDEF_MAX_STRENGTHS];
+  uint64_t tot_mse;
+} CdefRefineResult;
+
+typedef struct {
+  const CdefRefineJob *jobs;
+  CdefRefineResult *results;
+  uint64_t *best_buf;
+  uint64_t *suffix_buf;
+  int *active_buf;
+  int stride;
+  int num_jobs;
+  int next_job;
+} CdefRefineBatch;
+
+static void cdef_refine_run_job(const CdefRefineBatch *const batch,
+                                const CdefRefineJob *const job) {
+  CdefRefineResult *const res = &batch->results[job->slot];
+  memset(res, 0, sizeof(*res));
+  if (job->dual) {
+    CdefDualCols cols = *job->dual_cols;
+    cols.best = batch->best_buf + (size_t)job->slot * batch->stride;
+    cols.suffix =
+        batch->suffix_buf + (size_t)job->slot * 2 * batch->stride;
+    cols.active = (int *)(cols.suffix + batch->stride);
+    res->tot_mse = joint_strength_search_dual(
+        res->best_lev0, res->best_lev1, job->nb_strengths, &cols,
+        job->greedy_lev0, job->greedy_lev1, job->greedy_cost);
+  } else {
+    res->tot_mse = joint_strength_search(
+        res->best_lev0, job->nb_strengths, job->mse0, job->sb_count,
+        job->pick_method, job->greedy_lev0, job->greedy_cost);
+  }
+}
+
+static int cdef_refine_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefRefineBatch *const batch = (CdefRefineBatch *)arg1;
+  for (;;) {
+    const int idx = __atomic_fetch_add(&batch->next_job, 1, __ATOMIC_RELAXED);
+    if (idx >= batch->num_jobs) break;
+    cdef_refine_run_job(batch, &batch->jobs[idx]);
+  }
+  return 1;
+}
+
+typedef struct {
+  const uint64_t (*mse)[TOTAL_STRENGTHS];
+  int row_begin;
+  int row_end;
+  int total_strengths;
+  int slot;
+} CdefPruneTask;
+
+typedef struct {
+  const CdefPruneTask *tasks;
+  uint64_t *masks;
+  int num_tasks;
+  int next_task;
+} CdefPruneBatch;
+
+static int cdef_prune_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefPruneBatch *const batch = (CdefPruneBatch *)arg1;
+  for (;;) {
+    const int tid = __atomic_fetch_add(&batch->next_task, 1, __ATOMIC_RELAXED);
+    if (tid >= batch->num_tasks) break;
+    const CdefPruneTask *const task = &batch->tasks[tid];
+    uint64_t local[TOTAL_STRENGTHS];
+    memset(local, 0, sizeof(local));
+    const int total = task->total_strengths;
+    for (int j2 = 1; j2 < total; ++j2) {
+      const int class2 = j2 < 4;
+      uint64_t mask = 0;
+      for (int j1 = 0; j1 < j2; ++j1) {
+        if ((j1 < 4) == class2) mask |= (uint64_t)1 << j1;
+      }
+      local[j2] = mask;
+    }
+    const uint64_t (*const mse)[TOTAL_STRENGTHS] = task->mse;
+    for (int s = task->row_begin; s < task->row_end; ++s) {
+      const uint64_t *const row = mse[s];
+      int any_alive = 0;
+      for (int j2 = 1; j2 < total; ++j2) {
+        uint64_t m = local[j2];
+        if (!m) continue;
+        any_alive = 1;
+        const uint64_t v2 = row[j2];
+        uint64_t keep = 0;
+        while (m) {
+          const int j1 = __builtin_ctzll(m);
+          const uint64_t bit = (uint64_t)1 << j1;
+          if (row[j1] <= v2) keep |= bit;
+          m &= ~bit;
+        }
+        local[j2] = keep;
+      }
+      if (!any_alive) break;
+    }
+    memcpy(batch->masks + (size_t)tid * TOTAL_STRENGTHS, local,
+           (size_t)total * sizeof(uint64_t));
+  }
+  return 1;
+}
+
+static void prune_dominated_strengths_pair_mt(
+    AV2_COMP *cpi, const uint64_t (*mse0)[TOTAL_STRENGTHS],
+    const uint64_t (*mse1)[TOTAL_STRENGTHS], int sb_count,
+    int total_strengths, int lfmt_threads, uint8_t *keep0, uint8_t *keep1) {
+  int bands = lfmt_threads < sb_count ? lfmt_threads : sb_count;
+  if (bands < 1) bands = 1;
+  const int num_tasks = 2 * bands;
+  CdefPruneTask *tasks = (CdefPruneTask *)avm_malloc(
+      (size_t)num_tasks * sizeof(*tasks));
+  uint64_t *masks = (uint64_t *)avm_malloc(
+      (size_t)num_tasks * TOTAL_STRENGTHS * sizeof(*masks));
+  for (int plane = 0; plane < 2; ++plane) {
+    for (int b = 0; b < bands; ++b) {
+      CdefPruneTask *const t = &tasks[plane * bands + b];
+      t->mse = plane == 0 ? mse0 : mse1;
+      t->row_begin = (b * sb_count) / bands;
+      t->row_end = ((b + 1) * sb_count) / bands;
+      t->total_strengths = total_strengths;
+      t->slot = plane * bands + b;
+    }
+  }
+  CdefPruneBatch batch;
+  batch.tasks = tasks;
+  batch.masks = masks;
+  batch.num_tasks = num_tasks;
+  batch.next_task = 0;
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+  if (workers != NULL) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < lfmt_threads; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = cdef_prune_worker_hook;
+      worker->data1 = &batch;
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    cdef_prune_worker_hook(&batch, NULL);
+    for (int i = 1; i < lfmt_threads; ++i) {
+      if (!winterface->sync(&workers[i - 1])) {
+        assert(0 && "AV2_LFMT CDEF prune worker failed");
+      }
+    }
+  } else {
+    cdef_prune_worker_hook(&batch, NULL);
+  }
+  uint8_t *keeps[2] = { keep0, keep1 };
+  for (int plane = 0; plane < 2; ++plane) {
+    for (int j2 = 0; j2 < total_strengths; ++j2) {
+      uint64_t mask = ~(uint64_t)0;
+      for (int b = 0; b < bands; ++b) {
+        mask &= masks[((size_t)plane * bands + b) * TOTAL_STRENGTHS + j2];
+      }
+      keeps[plane][j2] = mask == 0 ? 1 : 0;
+    }
+  }
+  avm_free(masks);
+  avm_free(tasks);
+}
+
+typedef struct {
+  const CdefDualCols *cols;
+  const uint64_t (*mse0)[TOTAL_STRENGTHS];
+  const uint64_t (*mse1)[TOTAL_STRENGTHS];
+  int s_begin;
+  int s_end;
+  int slot;
+  uint64_t sum_y[TOTAL_STRENGTHS];
+  uint64_t sum_uv[TOTAL_STRENGTHS];
+} CdefTransposeLane;
+
+static int cdef_transpose_lane_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefTransposeLane *const t = (CdefTransposeLane *)arg1;
+  const CdefDualCols *const cols = t->cols;
+  const int stride = cols->stride;
+  const int s0 = t->s_begin;
+  const int s1 = t->s_end;
+  uint64_t *const min_y = (uint64_t *)cols->min_y;
+  uint64_t *const min_uv = (uint64_t *)cols->min_uv;
+  for (int s = s0; s < s1; ++s) {
+    min_y[s] = UINT64_MAX;
+    min_uv[s] = UINT64_MAX;
+  }
+  for (int jp = 0; jp < cols->n0; ++jp) {
+    const int j = cols->idx0[jp];
+    uint64_t *const row = (uint64_t *)cols->y + (size_t)jp * stride;
+    uint64_t sum = 0;
+    for (int s = s0; s < s1; ++s) {
+      const uint64_t v = t->mse0[s][j];
+      row[s] = v;
+      sum += v;
+      if (v < min_y[s]) min_y[s] = v;
+    }
+    t->sum_y[jp] = sum;
+  }
+  for (int kp = 0; kp < cols->n1; ++kp) {
+    const int j = cols->idx1[kp];
+    uint64_t *const row = (uint64_t *)cols->uv + (size_t)kp * stride;
+    uint64_t sum = 0;
+    for (int s = s0; s < s1; ++s) {
+      const uint64_t v = t->mse1[s][j];
+      row[s] = v;
+      sum += v;
+      if (v < min_uv[s]) min_uv[s] = v;
+    }
+    t->sum_uv[kp] = sum;
+  }
+  return 1;
+}
+
+static int cdef_transpose_lanes_parallel(
+    AV2_COMP *cpi, int lfmt_threads, CdefDualCols *cols,
+    const uint64_t (*mse0)[TOTAL_STRENGTHS],
+    const uint64_t (*mse1)[TOTAL_STRENGTHS], int sb_count) {
+  if (lfmt_threads <= 1 || sb_count <= 0) return 0;
+  const int64_t work = (int64_t)sb_count * (cols->n0 + cols->n1);
+  if (work < CDEF_TRANSPOSE_MIN_WORK) return 0;
+  int lanes = lfmt_threads;
+  const int cap = (int)(work / CDEF_TRANSPOSE_LANE_GRAIN);
+  if (cap < lanes) lanes = cap;
+  const int chunks = (sb_count + 7) / 8;
+  if (lanes > chunks) lanes = chunks;
+  if (lanes < 2) return 0;
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lanes);
+  if (workers == NULL) return 0;
+  CdefTransposeLane lane_data[MAX_NUM_THREADS];
+  memset(lane_data, 0, sizeof(lane_data));
+  for (int lane = 0; lane < lanes; ++lane) {
+    CdefTransposeLane *const t = &lane_data[lane];
+    t->cols = cols;
+    t->mse0 = mse0;
+    t->mse1 = mse1;
+    t->slot = lane;
+    const int c0 = (lane * chunks) / lanes;
+    const int c1 = ((lane + 1) * chunks) / lanes;
+    t->s_begin = c0 * 8;
+    t->s_end = c1 * 8;
+    if (t->s_end > sb_count) t->s_end = sb_count;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < lanes; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = cdef_transpose_lane_hook;
+    worker->data1 = &lane_data[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  cdef_transpose_lane_hook(&lane_data[0], NULL);
+  for (int i = 1; i < lanes; ++i) {
+    if (!winterface->sync(&workers[i - 1])) {
+      assert(0 && "AV2_LFMT CDEF transpose worker failed");
+    }
+  }
+  uint64_t best_sum_y = UINT64_MAX;
+  uint64_t best_sum_uv = UINT64_MAX;
+  for (int jp = 0; jp < cols->n0; ++jp) {
+    uint64_t sum = 0;
+    for (int lane = 0; lane < lanes; ++lane) sum += lane_data[lane].sum_y[jp];
+    if (sum < best_sum_y) {
+      best_sum_y = sum;
+      cols->seed_y = jp;
+    }
+  }
+  for (int kp = 0; kp < cols->n1; ++kp) {
+    uint64_t sum = 0;
+    for (int lane = 0; lane < lanes; ++lane) sum += lane_data[lane].sum_uv[kp];
+    if (sum < best_sum_uv) {
+      best_sum_uv = sum;
+      cols->seed_uv = kp;
+    }
+  }
   return 1;
 }
 
@@ -1283,21 +1931,120 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads > 1) {
     CdefSbUnit *units = NULL;
-    sb_count = cdef_collect_sbs(cm, mi_params, nvfb, nhfb, total_strengths,
-                                num_planes, &units);
+    cdef_list *unit_dlists = NULL;
+    sb_count = cdef_collect_sbs(cpi, cm, mi_params, nvfb, nhfb, total_strengths,
+                                num_planes, lfmt_threads, &units, &unit_dlists);
     if (sb_count > 1) {
       qsort(units, sb_count, sizeof(*units), cdef_unit_weight_cmp);
     }
-    int64_t *unit_prefix =
-        (int64_t *)avm_malloc((size_t)(sb_count + 1) * sizeof(*unit_prefix));
-    unit_prefix[0] = 0;
-    for (int i = 0; i < sb_count; ++i) {
-      unit_prefix[i + 1] = unit_prefix[i] + units[i].weight;
+    int64_t total_weight = 0;
+    for (int i = 0; i < sb_count; ++i) total_weight += units[i].weight;
+    int active_threads = 0;
+    if (sb_count > 0) {
+      active_threads = lfmt_threads < sb_count ? lfmt_threads : sb_count;
+      const int64_t work_lanes =
+          (total_weight + CDEF_EVAL_MIN_WORK - 1) / CDEF_EVAL_MIN_WORK;
+      if (work_lanes < active_threads) active_threads = (int)work_lanes;
+      if (active_threads < 1) active_threads = 1;
     }
-    DECLARE_ALIGNED(128, int, next_unit);
-    next_unit = 0;
+    CdefEvalJob *eval_jobs = NULL;
+    int num_jobs = 0;
+    int64_t *job_prefix = NULL;
+    CdefRange *ranges = NULL;
+    int num_ranges = 0;
+    if (sb_count > 0) {
+      const int tail_start =
+          sb_count > 2 * active_threads ? sb_count - 2 * active_threads : 0;
+      int64_t run_cap = units[0].weight * 2;
+      const int lane_div = active_threads > 0 ? 8 * active_threads : 1;
+      const int64_t avg_cap = total_weight / lane_div;
+      if (avg_cap > run_cap) run_cap = avg_cap;
+      int *grid_pos =
+          (int *)avm_malloc((size_t)nvfb * nhfb * sizeof(*grid_pos));
+      for (int i = 0; i < nvfb * nhfb; ++i) grid_pos[i] = -1;
+      for (int i = 0; i < sb_count; ++i) {
+        grid_pos[units[i].fbr * nhfb + units[i].fbc] = i;
+      }
+      uint8_t *used = (uint8_t *)avm_calloc((size_t)sb_count, 1);
+      CdefSbUnit *packed =
+          (CdefSbUnit *)avm_malloc((size_t)sb_count * sizeof(*packed));
+      eval_jobs =
+          (CdefEvalJob *)avm_malloc((size_t)sb_count * sizeof(*eval_jobs));
+      int packed_n = 0;
+      for (int i = 0; i < sb_count; ++i) {
+        if (used[i]) continue;
+        used[i] = 1;
+        const int begin = packed_n;
+        int count = 0;
+        int64_t wsum = 0;
+        if (i < tail_start) {
+          int cur = i;
+          while (cur >= 0 && count < 4) {
+            const CdefSbUnit *const u = &units[cur];
+            packed[packed_n++] = *u;
+            count++;
+            wsum += u->weight;
+            if (count >= 4 || cur >= tail_start) break;
+            const int next_fbr = u->fbr + u->step_r;
+            if (next_fbr >= nvfb) break;
+            const int nxt = grid_pos[next_fbr * nhfb + u->fbc];
+            if (nxt < 0 || used[nxt] || nxt >= tail_start) break;
+            const CdefSbUnit *const v = &units[nxt];
+            if (v->xsize != u->xsize) break;
+            if (wsum + v->weight > run_cap) break;
+            used[nxt] = 1;
+            cur = nxt;
+          }
+        } else {
+          packed[packed_n++] = units[i];
+          count = 1;
+          wsum = units[i].weight;
+        }
+        eval_jobs[num_jobs].unit_begin = begin;
+        eval_jobs[num_jobs].unit_count = count;
+        eval_jobs[num_jobs].weight = wsum;
+        num_jobs++;
+      }
+      avm_free(used);
+      avm_free(grid_pos);
+      avm_free(units);
+      units = packed;
+      job_prefix =
+          (int64_t *)avm_malloc((size_t)(num_jobs + 1) * sizeof(*job_prefix));
+      job_prefix[0] = 0;
+      for (int j = 0; j < num_jobs; ++j) {
+        job_prefix[j + 1] = job_prefix[j] + eval_jobs[j].weight;
+      }
+      total_weight = job_prefix[num_jobs];
+      ranges = (CdefRange *)avm_malloc((size_t)num_jobs * sizeof(*ranges));
+      int begin = 0;
+      while (begin < num_jobs) {
+        const int remaining_jobs = num_jobs - begin;
+        int end;
+        if (remaining_jobs <= 2 * active_threads) {
+          end = begin + 1;
+        } else {
+          int64_t target =
+              (total_weight - job_prefix[begin]) / (2 * active_threads);
+          if (target < 1) target = 1;
+          int64_t acc = 0;
+          end = begin;
+          while (end < num_jobs && acc < target) {
+            acc += job_prefix[end + 1] - job_prefix[end];
+            ++end;
+          }
+          if (end <= begin) end = begin + 1;
+        }
+        ranges[num_ranges].job_begin = begin;
+        ranges[num_ranges].job_end = end;
+        num_ranges++;
+        begin = end;
+      }
+    }
+    DECLARE_ALIGNED(128, int, next_range);
+    next_range = 0;
     CdefCtx ctxs[MAX_NUM_THREADS];
-    for (int t = 0; t < lfmt_threads; ++t) {
+    for (int t = 0; t < active_threads; ++t) {
       CdefCtx *c = &ctxs[t];
       memset(c, 0, sizeof(*c));
       c->cm = cm;
@@ -1305,12 +2052,14 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->ref = ref;
       c->xd = xd;
       c->units = units;
-      c->num_units = sb_count;
-      c->nthreads = lfmt_threads;
+      c->jobs = eval_jobs;
+      c->num_jobs = num_jobs;
+      c->nthreads = active_threads;
       c->worker = t;
-      c->next_unit = &next_unit;
-      c->unit_prefix = unit_prefix;
-      c->total_weight = unit_prefix[sb_count];
+      c->next_range = &next_range;
+      c->ranges = ranges;
+      c->num_ranges = num_ranges;
+      c->total_weight = total_weight;
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
       c->pri_strengths = pri_strength_tab;
@@ -1325,6 +2074,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->mse0 = mse[0];
       c->mse1 = mse[1];
       c->sb_index = sb_index;
+      c->unit_dlists = unit_dlists;
       for (int p = 0; p < 3; ++p) {
         c->ref_buffer[p] = ref_buffer[p];
         c->ref_stride[p] = ref_stride[p];
@@ -1341,10 +2091,11 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           (size_t)c->halo_entries * CDEF_VBORDER * CDEF_BSTRIDE *
           sizeof(*c->halo_rows));
     }
-    AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+    AVxWorker *const workers =
+        active_threads > 1 ? av2_lfmt_pool_get(cpi, active_threads) : NULL;
     const AVxWorkerInterface *const winterface = avm_get_worker_interface();
     if (workers != NULL) {
-      for (int i = 1; i < lfmt_threads; ++i) {
+      for (int i = 1; i < active_threads; ++i) {
         AVxWorker *const worker = &workers[i - 1];
         worker->hook = cdef_eval_worker_hook;
         worker->data1 = &ctxs[i];
@@ -1352,23 +2103,26 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         winterface->launch(worker);
       }
       cdef_eval_worker_hook(&ctxs[0], NULL);
-      for (int i = 1; i < lfmt_threads; ++i) {
+      for (int i = 1; i < active_threads; ++i) {
         if (!winterface->sync(&workers[i - 1])) {
           assert(0 && "AV2_LFMT CDEF worker failed");
         }
       }
     } else {
-      for (int t = 0; t < lfmt_threads; ++t) {
+      for (int t = 0; t < active_threads; ++t) {
         cdef_eval_worker_hook(&ctxs[t], NULL);
       }
     }
     unfiltered_mse = 0;
-    for (int t = 0; t < lfmt_threads; ++t) {
+    for (int t = 0; t < active_threads; ++t) {
       unfiltered_mse += ctxs[t].unfiltered_sum;
       if (ctxs[t].halo_keys != NULL) avm_free(ctxs[t].halo_keys);
       if (ctxs[t].halo_rows != NULL) avm_free(ctxs[t].halo_rows);
     }
-    avm_free(unit_prefix);
+    if (ranges != NULL) avm_free(ranges);
+    if (job_prefix != NULL) avm_free(job_prefix);
+    if (eval_jobs != NULL) avm_free(eval_jobs);
+    avm_free(unit_dlists);
     avm_free(units);
   } else {
   for (int fbr = 0; fbr < nvfb; ++fbr) {
@@ -1491,8 +2245,15 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   memset(&dual_cols, 0, sizeof(dual_cols));
   uint64_t *dual_buf = NULL;
   if (num_planes > 1) {
-    prune_dominated_strengths(mse[0], sb_count, total_strengths, keep0);
-    prune_dominated_strengths(mse[1], sb_count, total_strengths, keep1);
+    if (lfmt_threads > 1 && sb_count >= CDEF_PRUNE_MIN_ROWS &&
+        total_strengths >= CDEF_PRUNE_MIN_STRENGTHS) {
+      prune_dominated_strengths_pair_mt(cpi, mse[0], mse[1], sb_count,
+                                        total_strengths, lfmt_threads, keep0,
+                                        keep1);
+    } else {
+      prune_dominated_strengths(mse[0], sb_count, total_strengths, keep0);
+      prune_dominated_strengths(mse[1], sb_count, total_strengths, keep1);
+    }
     for (int j = 0; j < TOTAL_STRENGTHS; j++) {
       dual_cols.pos0[j] = -1;
       dual_cols.pos1[j] = -1;
@@ -1528,42 +2289,45 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     dual_cols.suffix = p;
     p += stride;
     dual_cols.active = (int *)p;
-    uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
-    uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
-    for (int s = 0; s < sb_count; s++) {
-      min_y[s] = UINT64_MAX;
-      min_uv[s] = UINT64_MAX;
-    }
-    uint64_t best_sum_y = UINT64_MAX;
-    uint64_t best_sum_uv = UINT64_MAX;
-    for (int jp = 0; jp < n0; jp++) {
-      const int j = dual_cols.idx0[jp];
-      uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
-      uint64_t sum = 0;
+    if (!cdef_transpose_lanes_parallel(cpi, lfmt_threads, &dual_cols, mse[0],
+                                       mse[1], sb_count)) {
+      uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
+      uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
       for (int s = 0; s < sb_count; s++) {
-        const uint64_t v = mse[0][s][j];
-        row[s] = v;
-        sum += v;
-        if (v < min_y[s]) min_y[s] = v;
+        min_y[s] = UINT64_MAX;
+        min_uv[s] = UINT64_MAX;
       }
-      if (sum < best_sum_y) {
-        best_sum_y = sum;
-        dual_cols.seed_y = jp;
+      uint64_t best_sum_y = UINT64_MAX;
+      uint64_t best_sum_uv = UINT64_MAX;
+      for (int jp = 0; jp < n0; jp++) {
+        const int j = dual_cols.idx0[jp];
+        uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
+        uint64_t sum = 0;
+        for (int s = 0; s < sb_count; s++) {
+          const uint64_t v = mse[0][s][j];
+          row[s] = v;
+          sum += v;
+          if (v < min_y[s]) min_y[s] = v;
+        }
+        if (sum < best_sum_y) {
+          best_sum_y = sum;
+          dual_cols.seed_y = jp;
+        }
       }
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      const int j = dual_cols.idx1[kp];
-      uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
-      uint64_t sum = 0;
-      for (int s = 0; s < sb_count; s++) {
-        const uint64_t v = mse[1][s][j];
-        row[s] = v;
-        sum += v;
-        if (v < min_uv[s]) min_uv[s] = v;
-      }
-      if (sum < best_sum_uv) {
-        best_sum_uv = sum;
-        dual_cols.seed_uv = kp;
+      for (int kp = 0; kp < n1; kp++) {
+        const int j = dual_cols.idx1[kp];
+        uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
+        uint64_t sum = 0;
+        for (int s = 0; s < sb_count; s++) {
+          const uint64_t v = mse[1][s][j];
+          row[s] = v;
+          sum += v;
+          if (v < min_uv[s]) min_uv[s] = v;
+        }
+        if (sum < best_sum_uv) {
+          best_sum_uv = sum;
+          dual_cols.seed_uv = kp;
+        }
       }
     }
   }
@@ -1578,7 +2342,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*best_sb));
     for (int i = 0; i < 8; i++) {
       greedy_cost[i] = search_one_dual(greedy_lev0, greedy_lev1, i,
-                                       &dual_cols, i == 0 ? NULL : best_sb);
+                                       &dual_cols, i == 0 ? NULL : best_sb,
+                                       cpi, lfmt_threads);
       if (i == 0) {
         for (int s = 0; s < sb_count; s++) {
           best_sb[s] = mse[0][s][greedy_lev0[0]] + mse[1][s][greedy_lev1[0]];
@@ -1614,6 +2379,79 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     avm_free(best_sb);
   }
 
+  /* The eight whole-frame refinements are independent given the frozen greedy
+     prefixes. Run them as one batch, largest first, each with private scratch;
+     the signalling simulation, MI updates and RD selection below replay in
+     count order exactly as the serial loop did. */
+  CdefRefineResult refine_results[8];
+  memset(refine_results, 0, sizeof(refine_results));
+  CdefRefineJob refine_jobs[8];
+  const int refine_stride = sb_count > 0 ? sb_count : 1;
+  uint64_t *refine_best = NULL;
+  uint64_t *refine_suffix = NULL;
+  int *refine_active = NULL;
+  if (num_planes > 1) {
+    refine_best =
+        (uint64_t *)avm_malloc((size_t)8 * refine_stride * sizeof(*refine_best));
+    // Keep suffix followed by active in each slot exactly like dual_buf: the
+    // suffix terminator at index stride shares storage with active[0..1] in
+    // the original layout, and active needs stride ints after that.
+    refine_suffix = (uint64_t *)avm_malloc((size_t)8 * 2 * refine_stride *
+                                           sizeof(*refine_suffix));
+    refine_active = NULL;
+  }
+  for (int i = 0; i < 8; ++i) {
+    const int slot = 7 - i;
+    CdefRefineJob *const job = &refine_jobs[i];
+    job->dual_cols = &dual_cols;
+    job->mse0 = mse[0];
+    job->nb_strengths = slot + 1;
+    job->slot = slot;
+    job->dual = num_planes > 1;
+    job->greedy_lev0 = greedy_lev0;
+    job->greedy_lev1 = greedy_lev1;
+    job->greedy_cost = greedy_cost;
+    job->pick_method = pick_method;
+    job->sb_count = sb_count;
+  }
+  CdefRefineBatch refine_batch;
+  memset(&refine_batch, 0, sizeof(refine_batch));
+  refine_batch.jobs = refine_jobs;
+  refine_batch.results = refine_results;
+  refine_batch.best_buf = refine_best;
+  refine_batch.suffix_buf = refine_suffix;
+  refine_batch.active_buf = refine_active;
+  refine_batch.stride = refine_stride;
+  refine_batch.num_jobs = 8;
+  refine_batch.next_job = 0;
+  const int refine_threads = lfmt_threads > 8 ? 8 : lfmt_threads;
+  int refine_dispatched = 0;
+  if (refine_threads > 1) {
+    AVxWorker *const refine_workers = av2_lfmt_pool_get(cpi, refine_threads);
+    if (refine_workers != NULL) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i = 1; i < refine_threads; ++i) {
+        AVxWorker *const worker = &refine_workers[i - 1];
+        worker->hook = cdef_refine_worker_hook;
+        worker->data1 = &refine_batch;
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      cdef_refine_worker_hook(&refine_batch, NULL);
+      for (int i = 1; i < refine_threads; ++i) {
+        if (!winterface->sync(&refine_workers[i - 1])) {
+          assert(0 && "AV2_LFMT CDEF refine worker failed");
+        }
+      }
+      refine_dispatched = 1;
+    }
+  }
+  if (!refine_dispatched) {
+    for (int i = 0; i < 8; ++i) {
+      cdef_refine_run_job(&refine_batch, &refine_jobs[i]);
+    }
+  }
+
   /* Search for different number of signalling bits. */
   int *sim_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*sim_gi));
   int *win_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*win_gi));
@@ -1625,15 +2463,15 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   for (int nb_strengths = 1; nb_strengths <= 8; nb_strengths++) {
     int best_lev0[CDEF_MAX_STRENGTHS];
     int best_lev1[CDEF_MAX_STRENGTHS] = { 0 };
-    uint64_t tot_mse;
+    const CdefRefineResult *const refine_res =
+        &refine_results[nb_strengths - 1];
+    memcpy(best_lev0, refine_res->best_lev0,
+           nb_strengths * sizeof(best_lev0[0]));
     if (num_planes > 1) {
-      tot_mse = joint_strength_search_dual(
-          best_lev0, best_lev1, nb_strengths, &dual_cols, greedy_lev0,
-          greedy_lev1, greedy_cost);
-    } else {
-      tot_mse = joint_strength_search(best_lev0, nb_strengths, mse[0], sb_count,
-                                      pick_method, greedy_lev0, greedy_cost);
+      memcpy(best_lev1, refine_res->best_lev1,
+             nb_strengths * sizeof(best_lev1[0]));
     }
+    uint64_t tot_mse = refine_res->tot_mse;
 
     int luma_strength_less_4_count = 0;
     int chroma_strength_less_4_count = 0;
@@ -1908,6 +2746,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
        cdef_info->cdef_uv_strengths[0]);
 
   if (dual_buf) avm_free(dual_buf);
+  if (refine_best) avm_free(refine_best);
+  if (refine_suffix) avm_free(refine_suffix);
+  if (refine_active) avm_free(refine_active);
   avm_free(mse[0]);
   avm_free(mse[1]);
   avm_free(sim_gi);

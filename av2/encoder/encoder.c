@@ -5596,11 +5596,26 @@ static INLINE int tip_normal_sse_cache_valid(const AV2_COMP *cpi,
 // Accumulate luma SSE in 16-row stripes with a lower-bound early stop.
 // The stripe size is a multiple of 16 so the partial sums match the whole-frame
 // SSE (for widths that are a multiple of 16); odd widths use the full scan.
-static int64_t tip_luma_sse_bounded(const YV12_BUFFER_CONFIG *src,
-                                    const YV12_BUFFER_CONFIG *dst,
-                                    int64_t rdmult, int64_t rate_cost,
-                                    int bit_depth, int64_t incumbent_cost,
-                                    int64_t neighbor_cost, int *stopped) {
+#define TIP_SSE_MAX_STRIPES 1024
+
+typedef struct TipSseJob {
+  const YV12_BUFFER_CONFIG *src;
+  const YV12_BUFFER_CONFIG *dst;
+  int width;
+  int height;
+  int nstripes;
+  int lookahead;
+  int next_issue;
+  int retire_index;
+  int stop;
+  int64_t stripe_sse[TIP_SSE_MAX_STRIPES];
+  int stripe_ready[TIP_SSE_MAX_STRIPES];
+} TipSseJob;
+
+static INLINE int64_t tip_luma_sse_bounded_serial(
+    const YV12_BUFFER_CONFIG *src, const YV12_BUFFER_CONFIG *dst,
+    int64_t rdmult, int64_t rate_cost, int bit_depth, int64_t incumbent_cost,
+    int64_t neighbor_cost, int *stopped) {
   *stopped = 0;
   const int width = src->y_crop_width;
   const int height = src->y_crop_height;
@@ -5616,6 +5631,134 @@ static int64_t tip_luma_sse_bounded(const YV12_BUFFER_CONFIG *src,
         *stopped = 1;
         return sse;
       }
+    }
+  }
+  return sse;
+}
+
+static INLINE void tip_sse_pause(void) {
+#if defined(__aarch64__)
+  __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+static INLINE int tip_sse_try_claim(TipSseJob *job) {
+  if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) return -1;
+  const int retire = __atomic_load_n(&job->retire_index, __ATOMIC_RELAXED);
+  const int limit = AVMMIN(job->nstripes, retire + job->lookahead);
+  int idx = __atomic_load_n(&job->next_issue, __ATOMIC_RELAXED);
+  while (idx < limit) {
+    if (__atomic_compare_exchange_n(&job->next_issue, &idx, idx + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return idx;
+    }
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) return -1;
+  }
+  return -1;
+}
+
+static INLINE void tip_sse_compute_stripe(TipSseJob *job, int idx) {
+  const int row = idx * 16;
+  const int stripe_h = AVMMIN(16, job->height - row);
+  job->stripe_sse[idx] =
+      avm_highbd_get_y_sse_part(job->src, job->dst, 0, job->width, row,
+                                stripe_h);
+  __atomic_store_n(&job->stripe_ready[idx], 1, __ATOMIC_RELEASE);
+}
+
+static int tip_sse_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_enc_lfmt_qos();
+  TipSseJob *const job = (TipSseJob *)arg1;
+  for (;;) {
+    const int idx = tip_sse_try_claim(job);
+    if (idx >= 0) {
+      tip_sse_compute_stripe(job, idx);
+      continue;
+    }
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) break;
+    if (__atomic_load_n(&job->next_issue, __ATOMIC_RELAXED) >=
+        job->nstripes) {
+      break;
+    }
+    tip_sse_pause();
+  }
+  return 1;
+}
+
+static int64_t tip_luma_sse_bounded_mt(
+    AV2_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+    const YV12_BUFFER_CONFIG *dst, int64_t rdmult, int64_t rate_cost,
+    int bit_depth, int64_t incumbent_cost, int64_t neighbor_cost,
+    int *stopped) {
+  const int width = src->y_crop_width;
+  const int height = src->y_crop_height;
+  if ((width & 15) != 0) {
+    *stopped = 0;
+    return avm_highbd_get_y_sse(src, dst);
+  }
+  const int nstripes = (height + 15) / 16;
+  int nthreads = 0;
+  AVxWorker *workers = NULL;
+  if (nstripes > 1 && nstripes <= TIP_SSE_MAX_STRIPES && cpi != NULL) {
+    nthreads = av2_lfmt_num_workers(cpi);
+    if (nthreads > 1) workers = av2_lfmt_pool_get(cpi, nthreads);
+  }
+  if (workers == NULL || nthreads <= 1 || nstripes <= 1 ||
+      nstripes > TIP_SSE_MAX_STRIPES) {
+    return tip_luma_sse_bounded_serial(src, dst, rdmult, rate_cost, bit_depth,
+                                       incumbent_cost, neighbor_cost, stopped);
+  }
+  *stopped = 0;
+  TipSseJob job;
+  job.src = src;
+  job.dst = dst;
+  job.width = width;
+  job.height = height;
+  job.nstripes = nstripes;
+  job.lookahead = AVMMIN(nthreads, nstripes);
+  job.next_issue = 0;
+  job.retire_index = 0;
+  job.stop = 0;
+  for (int i = 0; i < nstripes; ++i) job.stripe_ready[i] = 0;
+  const int n_aux = AVMMIN(nthreads - 1, nstripes - 1);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_sse_worker_hook;
+    worker->data1 = &job;
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  int64_t sse = 0;
+  int retire = 0;
+  while (retire < nstripes) {
+    while (__atomic_load_n(&job.stripe_ready[retire], __ATOMIC_ACQUIRE) ==
+           0) {
+      const int idx = tip_sse_try_claim(&job);
+      if (idx >= 0) {
+        tip_sse_compute_stripe(&job, idx);
+      } else if (__atomic_load_n(&job.stripe_ready[retire],
+                                 __ATOMIC_ACQUIRE) == 0) {
+        tip_sse_pause();
+      }
+    }
+    sse += job.stripe_sse[retire];
+    if (neighbor_cost != INT64_MAX) {
+      const int64_t cost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          rdmult, rate_cost, sse, bit_depth);
+      if (cost >= incumbent_cost && cost >= neighbor_cost) {
+        *stopped = 1;
+        break;
+      }
+    }
+    ++retire;
+    __atomic_store_n(&job.retire_index, retire, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&job.stop, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP luma SSE worker failed");
     }
   }
   return sse;
@@ -5802,9 +5945,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
         const int64_t luma_rate_cost = (int64_t)(sym_rate_cost << 5);
         int luma_stopped = 0;
         int64_t this_sse =
-            tip_luma_sse_bounded(cpi->source, tip_frame_buf, rdmult,
-                                 luma_rate_cost, cm->seq_params.bit_depth,
-                                 best_sse, best_neighbor_sse, &luma_stopped);
+            tip_luma_sse_bounded_mt(cpi, cpi->source, tip_frame_buf, rdmult,
+                                    luma_rate_cost, cm->seq_params.bit_depth,
+                                    best_sse, best_neighbor_sse,
+                                    &luma_stopped);
         if (luma_stopped) continue;
         const int64_t luma_rdcost =
             (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(

@@ -311,6 +311,11 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       fixed_sum += bm;
     }
   }
+  if (active_n == 0 && fixed_sum < ((uint64_t)1 << 63)) {
+    lev0[nb_strengths] = idx0[0];
+    lev1[nb_strengths] = idx1[0];
+    return fixed_sum;
+  }
   /* Suffix lower bounds over active blocks: for these blocks the filter can
      beat the selected options; fixed blocks always contribute their current
      minimum.  A candidate pair whose accumulated total plus this suffix floor

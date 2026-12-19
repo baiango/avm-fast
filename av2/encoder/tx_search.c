@@ -353,7 +353,6 @@ static int predict_skip_txfm(const AV2_COMMON *cm, MACROBLOCK *x,
     *dist = pixel_diff_dist(cm, x, 0, 0, 0, bsize, txb_cols, txb_rows, NULL);
   }
 
-  const int64_t mse = *dist / bw / bh;
   // Normalized quantizer takes the transform upscaling factor (8 for tx size
   // smaller than 32) into account.
   const int32_t normalized_dc_q =
@@ -362,14 +361,19 @@ static int predict_skip_txfm(const AV2_COMMON *cm, MACROBLOCK *x,
   const int64_t mse_thresh = (int64_t)normalized_dc_q * normalized_dc_q / 8;
   // For faster early skip decision, use dist to compare against threshold so
   // that quality risk is less for the skip=1 decision. Otherwise, use mse
-  // since the fwd_txfm coeff checks will take care of quality
+  // since the fwd_txfm coeff checks will take care of quality.
   // TODO(any): Use dist to return 0 when skip_txfm_level is 1
-  int64_t pred_err = (txfm_params->skip_txfm_level >= 2) ? *dist : mse;
-  // Predict not to skip when error is larger than threshold.
-  if (pred_err > mse_thresh) return 0;
-  // Return as skip otherwise for aggressive early skip
-  else if (txfm_params->skip_txfm_level >= 2)
+  if (txfm_params->skip_txfm_level >= 2) {
+    // Predict not to skip when error is larger than threshold.
+    if (*dist > mse_thresh) return 0;
+    // Return as skip otherwise for aggressive early skip
     return 1;
+  }
+  // Level one compares floored mse = dist / bw / bh against mse_thresh. For
+  // nonnegative dist and positive power-of-two area A = bw * bh,
+  // floor(dist / A) > T iff dist >= A * (T + 1), so avoid the two divisions.
+  const int64_t area = (int64_t)bw * bh;
+  if (*dist >= area * (mse_thresh + 1)) return 0;
 
   const int max_tx_size = max_predict_sf_tx_size[bsize];
   const int tx_h = tx_size_high[max_tx_size];

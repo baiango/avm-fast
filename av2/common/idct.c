@@ -1023,8 +1023,16 @@ void av2_inverse_transform_block(const MACROBLOCKD *xd,
   DECLARE_ALIGNED(32, tran_low_t, temp_dqcoeff[MAX_TX_SQUARE]);
   const tran_low_t *coeff = dqcoeff;
   if (txfm_param.sec_tx_type) {
-    memcpy(temp_dqcoeff, dqcoeff, sizeof(tran_low_t) * tx_size_2d[tx_size]);
-    av2_inv_stxfm(temp_dqcoeff, &txfm_param);
+    if (txfm_param.lossless) {
+      // Lossless consumers can read the full block (including any suffix
+      // outside the secondary transform rectangle); keep the full copy route.
+      memcpy(temp_dqcoeff, dqcoeff, sizeof(tran_low_t) * tx_size_2d[tx_size]);
+      av2_inv_stxfm(temp_dqcoeff, &txfm_param);
+    } else {
+      // The primary transform consumes only the cleared core rectangle, so
+      // read the secondary inputs straight from the immutable dequant data.
+      av2_inv_stxfm_out(dqcoeff, temp_dqcoeff, &txfm_param);
+    }
     coeff = temp_dqcoeff;
   }
 
@@ -1136,7 +1144,8 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
 #endif
 }
 
-void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
+static void inv_stxfm_split(const tran_low_t *coeff_in, tran_low_t *coeff_out,
+                            TxfmParam *txfm_param) {
   const SEC_TX_TYPE stx_type = txfm_param->sec_tx_type;
 
   const int width = tx_size_wide[txfm_param->tx_size] <= 32
@@ -1160,7 +1169,7 @@ void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
     const int16_t *const scan = scan_order_in->scan;
     tran_low_t buf0[64] = { 0 }, buf1[64] = { 0 };
     tran_low_t *tmp = buf0;
-    tran_low_t *src = coeff;
+    const tran_low_t *src = coeff_in;
 
     int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
     for (int r = 0; r < reduced_width; r++) {
@@ -1206,17 +1215,17 @@ void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
             : 0;
     inv_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class, txfm_param->bd);
     tmp = buf1;
-    src = coeff;
-    memset(src, 0, width * height * sizeof(tran_low_t));
+    tran_low_t *const dst_ptr = coeff_out;
+    memset(dst_ptr, 0, width * height * sizeof(tran_low_t));
     const int16_t *sup_reg_mapping =
         sb_size == 8
             ? &coeff8x8_mapping[txfm_param->sec_tx_set * 3 + stx_type - 1][0]
             : NULL;
     for (int r = 0; r < reduced_width; r++) {
       if (sb_size == 8)
-        src[scan_order_out[sup_reg_mapping[r]]] = *tmp;
+        dst_ptr[scan_order_out[sup_reg_mapping[r]]] = *tmp;
       else
-        src[scan_order_out[r]] = *tmp;
+        dst_ptr[scan_order_out[r]] = *tmp;
       tmp++;
     }
 #if STX_COEFF_DEBUG
@@ -1229,4 +1238,13 @@ void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
     }
 #endif  // STX_COEFF_DEBUG
   }
+}
+
+void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
+  inv_stxfm_split(coeff, coeff, txfm_param);
+}
+
+void av2_inv_stxfm_out(const tran_low_t *src, tran_low_t *dst,
+                       TxfmParam *txfm_param) {
+  inv_stxfm_split(src, dst, txfm_param);
 }

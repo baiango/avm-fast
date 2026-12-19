@@ -50,6 +50,8 @@ void av2_highbd_iwht4x4_vert_add(const tran_low_t *input, uint16_t *dest,
                                  int stride, int eob, int bd);
 
 void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param);
+void av2_inv_stxfm_out(const tran_low_t *src, tran_low_t *dst,
+                       TxfmParam *txfm_param);
 
 #ifdef __cplusplus
 }  // extern "C"

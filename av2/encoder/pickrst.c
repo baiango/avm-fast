@@ -349,6 +349,10 @@ static double estimate_wienerns_distortion(const double *A, const double *b,
     const double *b_c = b + c_id * stride_b;
     double del_d = 0;
     for (int i = 0; i < num_feat; ++i) {
+      // A zero outer tap contributes an exact zero (for the finite bounded
+      // normal-equation stats produced from integer pixels), so its row dot is
+      // unnecessary. Nonzero taps keep the original row order and contraction.
+      if (filter_taps[i] == 0) continue;
       double tmp_sum = 0;
       for (int j = 0; j < num_feat; ++j) {
         tmp_sum += A_c[i * num_feat + j] * (double)filter_taps[j];

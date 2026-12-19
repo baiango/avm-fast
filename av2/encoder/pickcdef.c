@@ -357,6 +357,35 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
   }
   for (int jp = 0; jp < n0; jp++) {
     const uint64_t *const yrow = ycols + (size_t)jp * stride;
+    /* Every pair in this luma row contributes at least
+       min(best_mse, luma + minimum UV) on each active block.  Skip the whole
+       UV loop when that row floor cannot beat the incumbent, including its
+       earliest-position tie rule. */
+    uint64_t row_bound = fixed_sum;
+    for (int ai = 0; ai < active_n; ai++) {
+      const int s = active[ai];
+      const uint64_t bm = best_mse[s];
+      const uint64_t y = yrow[s];
+      const uint64_t mu = min_uv[s];
+      uint64_t contrib;
+      if (y >= bm) {
+        contrib = bm;
+      } else {
+        const uint64_t limit = bm - y;
+        contrib = mu < limit ? y + mu : bm;
+      }
+      if (contrib > UINT64_MAX - row_bound) {
+        row_bound = UINT64_MAX;
+        break;
+      }
+      row_bound += contrib;
+      if (row_bound > best_tot_mse) break;
+    }
+    if (row_bound > best_tot_mse ||
+        (row_bound == best_tot_mse && best_pos >= 0 &&
+         jp * ncols >= best_pos)) {
+      continue;
+    }
     for (int kp = 0; kp < n1; kp++) {
       const int pos = jp * ncols + kp;
       if (pos == seed_pos) continue;

@@ -928,6 +928,22 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+// For a zero caller count seed, clear the auxiliary's own FRAME_COUNTS on
+// its owning thread before the original coding hook runs. This avoids the
+// caller writing every worker's copy of the table at launch while preserving
+// the exact zero seed the original memcpy produced.
+static int enc_worker_hook_deferred_counts(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  memset(thread_data->td->counts, 0, sizeof(*thread_data->td->counts));
+  return enc_worker_hook(arg1, arg2);
+}
+
+static int enc_row_mt_worker_hook_deferred_counts(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  memset(thread_data->td->counts, 0, sizeof(*thread_data->td->counts));
+  return enc_row_mt_worker_hook(arg1, arg2);
+}
+
 static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
   AV2_COMMON *const cm = &cpi->common;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
@@ -1413,10 +1429,26 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   dst->skip_inter_modes_by_none_part = src->skip_inter_modes_by_none_part;
 }
 
+static AVM_INLINE int frame_counts_are_zero(const FRAME_COUNTS *counts) {
+  const unsigned int *const p = (const unsigned int *)counts;
+  const size_t n = sizeof(*counts) / sizeof(unsigned int);
+  for (size_t i = 0; i < n; ++i)
+    if (p[i] != 0) return 0;
+  return 1;
+}
+
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                            int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2_COMMON *const cm = &cpi->common;
+  const int zero_counts = frame_counts_are_zero(&cpi->counts);
+  AVxWorkerHook deferred_hook = NULL;
+  if (zero_counts) {
+    if (hook == enc_worker_hook)
+      deferred_hook = enc_worker_hook_deferred_counts;
+    else if (hook == enc_row_mt_worker_hook)
+      deferred_hook = enc_row_mt_worker_hook_deferred_counts;
+  }
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
@@ -1468,7 +1500,11 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     if (thread_data->td->mb.inter_modes_info != NULL)
       thread_data->td->mb.inter_modes_info->num = 0;
     if (thread_data->td->counts != &cpi->counts) {
-      memcpy(thread_data->td->counts, &cpi->counts, sizeof(cpi->counts));
+      if (deferred_hook != NULL) {
+        worker->hook = deferred_hook;
+      } else {
+        memcpy(thread_data->td->counts, &cpi->counts, sizeof(cpi->counts));
+      }
     }
 
     if (thread_data->td->sb_size != cpi->common.sb_size) {

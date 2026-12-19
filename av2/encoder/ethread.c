@@ -532,6 +532,39 @@ static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
   }
 }
 
+// Coding row-MT seeds workers proportionally to each tile's concurrent row
+// capacity instead of casting a plain cyclic round robin. A narrow edge tile
+// with one legal concurrent row is skipped once its slot is reserved, while
+// wider tiles keep receiving workers up to their own capacity. The first-pass
+// entry keeps the original cyclic helper.
+static AVM_INLINE void assign_tile_to_thread_coding(
+    AV2_COMP *cpi, int *thread_id_to_tile_id, int num_workers) {
+  AV2_COMMON *const cm = &cpi->common;
+  const int num_tiles = cm->tiles.cols * cm->tiles.rows;
+  int tile_id = 0;
+
+  for (int i = 0; i < num_workers; i++) {
+    int chosen = -1;
+    for (int tries = 0; tries < num_tiles; tries++) {
+      const int candidate = tile_id;
+      tile_id++;
+      if (tile_id == num_tiles) tile_id = 0;
+      const TileInfo *const tile_info =
+          &cpi->tile_data[candidate].tile_info;
+      const int capacity = row_mt_tile_row_capacity(cm, tile_info);
+      int assigned = 0;
+      for (int j = 0; j < i; j++)
+        if (thread_id_to_tile_id[j] == candidate) assigned++;
+      if (assigned < capacity) {
+        chosen = candidate;
+        break;
+      }
+    }
+    assert(chosen >= 0);
+    thread_id_to_tile_id[i] = chosen;
+  }
+}
+
 static AVM_INLINE int get_next_job(TileDataEnc *const tile_data,
                                    int *current_mi_row, int mib_size) {
   AV2EncRowMultiThreadSync *const row_mt_sync = &tile_data->row_mt_sync;
@@ -1903,8 +1936,7 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
   } else {
     memset(thread_id_to_tile_id, -1,
            sizeof(*thread_id_to_tile_id) * num_workers);
-    assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
-                          num_workers);
+    assign_tile_to_thread_coding(cpi, thread_id_to_tile_id, num_workers);
     if (tile_cols * tile_rows > 1) {
       // Reserve one legal opening row per active worker before launch so the
       // first dispatch needs no job-mutex contention.

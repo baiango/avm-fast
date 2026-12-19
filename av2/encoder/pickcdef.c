@@ -918,6 +918,7 @@ typedef struct {
   int64_t total_weight;
   int pick_method;
   int total_strengths;
+  int group_luma_var;
   int damping;
   int coeff_shift;
   int num_planes;
@@ -1008,6 +1009,72 @@ static int cdef_unit_weight_cmp(const void *a, const void *b) {
   return 0;
 }
 
+
+// AV2_R4_66: share a lower-median variance across qualifying 2x2 groups of
+// active luma 8x8 blocks during strength search.  Directions remain the
+// per-block values, and final filtering is unaffected (var is search only).
+static void cdef_group_luma_var(const uint16_t *in, const cdef_list *dlist,
+                                int cdef_count,
+                                int dir[CDEF_NBLOCKS][CDEF_NBLOCKS],
+                                int var[CDEF_NBLOCKS][CDEF_NBLOCKS],
+                                int coeff_shift) {
+  int bi = 0;
+  for (; bi + 1 < cdef_count; bi += 2) {
+    const int by = dlist[bi].by;
+    const int bx = dlist[bi].bx;
+    const int by2 = dlist[bi + 1].by;
+    const int bx2 = dlist[bi + 1].bx;
+    const int pos1 = 8 * by * CDEF_BSTRIDE + 8 * bx;
+    const int pos2 = 8 * by2 * CDEF_BSTRIDE + 8 * bx2;
+    av2_cdef_find_dir_dual(&in[pos1], &in[pos2], CDEF_BSTRIDE, &var[by][bx],
+                           &var[by2][bx2], coeff_shift, &dir[by][bx],
+                           &dir[by2][bx2]);
+  }
+  if (bi < cdef_count) {
+    const int by = dlist[bi].by;
+    const int bx = dlist[bi].bx;
+    dir[by][bx] = av2_cdef_find_dir(&in[8 * by * CDEF_BSTRIDE + 8 * bx],
+                                    CDEF_BSTRIDE, &var[by][bx], coeff_shift);
+  }
+  uint8_t active[CDEF_NBLOCKS][CDEF_NBLOCKS] = { { 0 } };
+  for (bi = 0; bi < cdef_count; bi++) {
+    active[dlist[bi].by][dlist[bi].bx] = 1;
+  }
+  for (int by = 0; by < CDEF_NBLOCKS; by += 2) {
+    for (int bx = 0; bx < CDEF_NBLOCKS; bx += 2) {
+      if (!active[by][bx] || !active[by][bx + 1] || !active[by + 1][bx] ||
+          !active[by + 1][bx + 1])
+        continue;
+      const int d = dir[by][bx];
+      if (dir[by][bx + 1] != d || dir[by + 1][bx] != d ||
+          dir[by + 1][bx + 1] != d)
+        continue;
+      int v[4] = { var[by][bx], var[by][bx + 1], var[by + 1][bx],
+                   var[by + 1][bx + 1] };
+      int mn = v[0], mx = v[0];
+      for (int i = 1; i < 4; i++) {
+        if (v[i] < mn) mn = v[i];
+        if (v[i] > mx) mx = v[i];
+      }
+      if ((int64_t)mx * 8 > (int64_t)mn * 9) continue;
+      for (int i = 0; i < 4; i++) {
+        for (int j = i + 1; j < 4; j++) {
+          if (v[j] < v[i]) {
+            const int t = v[i];
+            v[i] = v[j];
+            v[j] = t;
+          }
+        }
+      }
+      const int med = v[1];
+      var[by][bx] = med;
+      var[by][bx + 1] = med;
+      var[by + 1][bx] = med;
+      var[by + 1][bx + 1] = med;
+    }
+  }
+}
+
 static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
                          uint64_t *unfiltered_out) {
   const int fbr = sb->fbr;
@@ -1094,6 +1161,10 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
               xd->plane[pli].dst.buf, row - yoff, col - xoff,
               xd->plane[pli].dst.stride, ysize, xsize);
+    }
+    if (pli == 0 && ctx->group_luma_var) {
+      cdef_group_luma_var(in, dlist, cdef_count, dir, var, ctx->coeff_shift);
+      dirinit = 1;
     }
     if (halo_idx >= 0 && block_h >= CDEF_VBORDER) {
       CdefHaloKey *const k = &ctx->halo_keys[halo_idx];
@@ -1228,6 +1299,10 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   const int fast = (pick_method >= CDEF_FAST_SEARCH_LVL1 &&
                     pick_method <= CDEF_FAST_SEARCH_LVL3);
   const int total_strengths = nb_cdef_strengths[pick_method];
+  const char *const env_r4_66 = getenv("AV2_R4_66");
+  const int group_luma_var = env_r4_66 != NULL && env_r4_66[0] != '\0' &&
+                             env_r4_66[0] != '0' &&
+                             !frame_is_kf_gf_arf(cpi);
   DECLARE_ALIGNED(32, uint16_t, tmp_dst[1 << (MAX_SB_SIZE_LOG2 * 2)]);
   const int num_planes = av2_num_planes(cm);
   av2_setup_dst_planes(xd->plane, frame, 0, 0, 0, num_planes, NULL);
@@ -1296,6 +1371,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->total_weight = unit_prefix[sb_count];
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
+      c->group_luma_var = group_luma_var;
       c->damping = damping;
       c->coeff_shift = coeff_shift;
       c->num_planes = num_planes;
@@ -1429,6 +1505,10 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         copy_fn(&in[(-yoff * CDEF_BSTRIDE - xoff)], CDEF_BSTRIDE,
                 xd->plane[pli].dst.buf, row - yoff, col - xoff,
                 xd->plane[pli].dst.stride, ysize, xsize);
+        if (pli == 0 && group_luma_var) {
+          cdef_group_luma_var(in, dlist, cdef_count, dir, var, coeff_shift);
+          dirinit = 1;
+        }
         for (int gi = 0; gi < total_strengths; gi++) {
           int pri_strength, sec_strength;
           get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength,

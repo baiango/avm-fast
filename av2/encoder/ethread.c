@@ -508,6 +508,19 @@ void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
   enc_row_mt->allocated_cdf_update_mode = -1;
 }
 
+typedef struct RowMtCodingDispatch {
+  int first_tile_id[MAX_NUM_THREADS];
+  int first_mi_row[MAX_NUM_THREADS];
+  uint8_t has_first_job[MAX_NUM_THREADS];
+} RowMtCodingDispatch;
+
+static AVM_INLINE int row_mt_tile_row_capacity(AV2_COMMON *const cm,
+                                               const TileInfo *tile_info) {
+  const int rows = av2_get_sb_rows_in_tile(cm, *tile_info);
+  const int cols = av2_get_sb_cols_in_tile(cm, *tile_info);
+  return AVMMIN((cols + 1) >> 1, rows);
+}
+
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
                                              int num_tiles, int num_workers) {
   int tile_id = 0;
@@ -795,7 +808,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
 #if CONFIG_MULTITHREAD
   pthread_mutex_t *enc_row_mt_mutex_ = enc_row_mt->mutex_;
 #endif
-  (void)unused;
+  RowMtCodingDispatch *const dispatch = (RowMtCodingDispatch *)unused;
 
   struct avm_internal_error_info *const error_info = &thread_data->error_info;
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
@@ -869,30 +882,42 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   int end_of_frame = 0;
   bool row_mt_exit = false;
   int completed_tile_id = -1;
+  int preassigned_pending =
+      dispatch != NULL && dispatch->has_first_job[thread_id] ? 1 : 0;
 
   while (1) {
     int current_mi_row = -1;
+    if (preassigned_pending) {
+      preassigned_pending = 0;
+      row_mt_exit =
+          __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
+      if (!row_mt_exit) {
+        cur_tile_id = dispatch->first_tile_id[thread_id];
+        current_mi_row = dispatch->first_mi_row[thread_id];
+      }
+    } else {
 #if CONFIG_MULTITHREAD
-    pthread_mutex_lock(enc_row_mt_mutex_);
+      pthread_mutex_lock(enc_row_mt_mutex_);
 #endif
-    // Retire the row just encoded and claim the next one in one critical
-    // section, preserving the same job-selection order and exit predicates.
-    if (completed_tile_id >= 0) {
-      cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
-      completed_tile_id = -1;
-    }
-    row_mt_exit =
-        __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
-    if (!row_mt_exit && !get_next_job(&cpi->tile_data[cur_tile_id],
-                                      &current_mi_row, cm->mib_size)) {
-      // No jobs are available for the current tile. Query for the status of
-      // other tiles and get the next job if available
-      switch_tile_and_get_next_job(cm, cpi->tile_data, &cur_tile_id,
-                                   &current_mi_row, &end_of_frame, 0);
-    }
+      // Retire the row just encoded and claim the next one in one critical
+      // section, preserving the same job-selection order and exit predicates.
+      if (completed_tile_id >= 0) {
+        cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
+        completed_tile_id = -1;
+      }
+      row_mt_exit =
+          __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
+      if (!row_mt_exit && !get_next_job(&cpi->tile_data[cur_tile_id],
+                                        &current_mi_row, cm->mib_size)) {
+        // No jobs are available for the current tile. Query for the status of
+        // other tiles and get the next job if available
+        switch_tile_and_get_next_job(cm, cpi->tile_data, &cur_tile_id,
+                                     &current_mi_row, &end_of_frame, 0);
+      }
 #if CONFIG_MULTITHREAD
-    pthread_mutex_unlock(enc_row_mt_mutex_);
+      pthread_mutex_unlock(enc_row_mt_mutex_);
 #endif
+    }
     // When row_mt_exit is set to true, other workers need not pursue any
     // further jobs.
     if (row_mt_exit) return 1;
@@ -1806,6 +1831,8 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
   const int tile_rows = cm->tiles.rows;
   int *thread_id_to_tile_id = enc_row_mt->thread_id_to_tile_id;
   int max_sb_rows = 0, max_sb_cols = 0;
+  RowMtCodingDispatch dispatch;
+  memset(&dispatch, 0, sizeof(dispatch));
 
   // TODO(ravi.chaudhary@ittiam.com): Currently the percentage of
   // post-processing stages in encoder is quiet low, so limiting the number of
@@ -1878,6 +1905,38 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
            sizeof(*thread_id_to_tile_id) * num_workers);
     assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
                           num_workers);
+    if (tile_cols * tile_rows > 1) {
+      // Reserve one legal opening row per active worker before launch so the
+      // first dispatch needs no job-mutex contention.
+      for (int i = 0; i < num_workers; i++) {
+        const int home_tile = thread_id_to_tile_id[i];
+        TileDataEnc *const home = &cpi->tile_data[home_tile];
+        AV2EncRowMultiThreadSync *const home_sync = &home->row_mt_sync;
+        const int capacity = row_mt_tile_row_capacity(cm, &home->tile_info);
+        int chosen_tile = home_tile;
+        int chosen_mi_row = -1;
+        if (!(home_sync->num_threads_working < capacity &&
+              home_sync->next_mi_row < home->tile_info.mi_row_end &&
+              get_next_job(home, &chosen_mi_row, cm->mib_size))) {
+          int frame_done = 0;
+          chosen_mi_row = -1;
+          switch_tile_and_get_next_job(cm, cpi->tile_data, &chosen_tile,
+                                       &chosen_mi_row, &frame_done, 0);
+          if (frame_done) {
+            chosen_tile = home_tile;
+            if (home_sync->next_mi_row < home->tile_info.mi_row_end)
+              get_next_job(home, &chosen_mi_row, cm->mib_size);
+          }
+        }
+        assert(chosen_mi_row >= 0);
+        dispatch.has_first_job[i] = 1;
+        dispatch.first_tile_id[i] = chosen_tile;
+        dispatch.first_mi_row[i] = chosen_mi_row;
+        thread_id_to_tile_id[i] = chosen_tile;
+      }
+    }
+    for (int i = 0; i < num_workers; i++)
+      mt_info->workers[i].data2 = &dispatch;
     launch_enc_workers(&cpi->mt_info, num_workers);
   }
   sync_enc_workers(&cpi->mt_info, cm, num_workers);

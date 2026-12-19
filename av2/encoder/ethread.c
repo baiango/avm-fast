@@ -2713,19 +2713,35 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
 }
 
-// The completion counters are followed by one wait-threshold slot per row and
-// then the next-row ticket.
-static AVM_INLINE int *tpl_row_waiter_need(
-    AV2TplRowMultiThreadSync *tpl_sync, int row) {
-  return &tpl_sync->num_finished_cols[tpl_sync->rows + row];
+// Per-edge publication records: each row owns a 128-byte aligned record
+// holding its completion counter and its wait threshold, so independent
+// producer/consumer pairs do not invalidate neighbouring rows' cache lines.
+// The shared next-row ticket lives in its own trailing 128-byte record.
+#define TPL_SYNC_RECORD_STRIDE_BYTES 128
+#define TPL_SYNC_RECORD_STRIDE_INTS \
+  (TPL_SYNC_RECORD_STRIDE_BYTES / (int)sizeof(int))
+static AVM_INLINE int *tpl_row_progress(AV2TplRowMultiThreadSync *tpl_sync,
+                                        int row) {
+  return &tpl_sync->num_finished_cols[row * TPL_SYNC_RECORD_STRIDE_INTS];
 }
 
-// Keep the shared next-row ticket off the last live progress cache line.
-#define TPL_SYNC_TICKET_PAD_INTS 32
+static AVM_INLINE int *tpl_row_waiter_need(
+    AV2TplRowMultiThreadSync *tpl_sync, int row) {
+  return tpl_row_progress(tpl_sync, row) + 1;
+}
+
+static AVM_INLINE int *tpl_row_fallback_waiters(
+    AV2TplRowMultiThreadSync *tpl_sync, int row) {
+  return tpl_row_progress(tpl_sync, row) + 2;
+}
+
+// Target amount of TPL block work for each launched worker lane; very short or
+// cheap frames keep fewer lanes instead of paying worker preparation cost.
+#define TPL_MIN_BLOCKS_PER_WORKER 8
 static AVM_INLINE int *tpl_next_row_ticket(
     AV2TplRowMultiThreadSync *tpl_sync) {
-  return &tpl_sync->num_finished_cols[2 * tpl_sync->rows +
-                                      TPL_SYNC_TICKET_PAD_INTS];
+  return &tpl_sync->num_finished_cols[tpl_sync->rows *
+                                      TPL_SYNC_RECORD_STRIDE_INTS];
 }
 
 void av2_tpl_row_mt_sync_read_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
@@ -2745,6 +2761,21 @@ void av2_tpl_row_mt_sync_write_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
   return;
 }
 
+// Last progress value published by row r-1, read after a blocking acquire so
+// the consumer can cache how far the predecessor is known to be complete.
+int av2_tpl_row_mt_sync_progress(AV2TplRowMultiThreadSync *tpl_row_mt_sync,
+                                 int r) {
+#if CONFIG_MULTITHREAD
+  if (r <= 0 || tpl_row_mt_sync->num_finished_cols == NULL) return INT_MAX;
+  return __atomic_load_n(tpl_row_progress(tpl_row_mt_sync, r - 1),
+                         __ATOMIC_ACQUIRE);
+#else
+  (void)tpl_row_mt_sync;
+  (void)r;
+  return INT_MAX;
+#endif
+}
+
 void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                               int c) {
 #if CONFIG_MULTITHREAD
@@ -2752,16 +2783,54 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 
   if (r) {
     const int need = c + nsync;
-    int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r - 1];
+    int *const num_finished_cols = tpl_row_progress(tpl_row_mt_sync, r - 1);
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r - 1);
     // Progress is published with a release store before the writer signals,
-    // so an acquire load can usually skip the mutex entirely.
+    // so an acquire load can usually skip both registration and sleeping.
     if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) return;
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+    if (__builtin_available(macOS 14.4, *)) {
+      // Register the need before rechecking progress. Together with the
+      // sequential-consistency store of progress and load of waiter_need in
+      // the writer, this handshake guarantees the writer either observes the
+      // registered threshold after publication or the reader observes progress.
+      const int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
+      if (need < cur_need)
+        __atomic_store_n(waiter_need, need, __ATOMIC_SEQ_CST);
+      int finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
+      if (finished >= need) {
+        __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+        return;
+      }
+      int fell_back = 0;
+      for (;;) {
+        if (finished >= need) break;
+        // Park atomically on the observed progress word: if the producer
+        // publishes a newer value before this thread sleeps, the kernel
+        // compare-and-wait returns immediately instead of blocking.
+        if (os_sync_wait_on_address((void *)num_finished_cols,
+                                    (uint64_t)(uint32_t)finished,
+                                    sizeof(*num_finished_cols),
+                                    OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+            (errno == EINVAL || errno == ENOSYS)) {
+          fell_back = 1;
+          break;
+        }
+        finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
+      }
+      if (!fell_back) {
+        __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+        return;
+      }
+    }
+#endif
     pthread_mutex_t *const mutex = &tpl_row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
-
+    int *const fallback_waiters =
+        tpl_row_fallback_waiters(tpl_row_mt_sync, r - 1);
+    __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     for (;;) {
-      if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) break;
+      if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
       int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
       if (need < cur_need)
         __atomic_store_n(waiter_need, need, __ATOMIC_SEQ_CST);
@@ -2770,6 +2839,8 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
       if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
       pthread_cond_wait(&tpl_row_mt_sync->cond_[r - 1], mutex);
     }
+    __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(mutex);
   }
 #else
@@ -2782,6 +2853,9 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                                int c, int cols) {
 #if CONFIG_MULTITHREAD
+  // The final actual block row has no successor consumer: every publication
+  // from it is unobserved.
+  if (r >= tpl_row_mt_sync->rows - 1) return;
   const int nsync = tpl_row_mt_sync->sync_range;
   int cur;
   // Only publish when there are enough encoded blocks for the next row.
@@ -2795,7 +2869,11 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   }
 
   if (sig) {
-    int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r];
+    // A nonterminal progress value below the smallest need any consumer can
+    // register (0 + nsync) cannot release a waiter. Terminal coverage still
+    // publishes above on every predecessor row, including one-column frames.
+    if (c < cols - 1 && cur < nsync) return;
+    int *const num_finished_cols = tpl_row_progress(tpl_row_mt_sync, r);
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
     const int need = __atomic_load_n(waiter_need, __ATOMIC_SEQ_CST);
@@ -2804,10 +2882,29 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
     // suffices on the last column as well. Only wake when a waiter is
     // actually registered and its need is covered.
     if (need <= cur) {
-      pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
-      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
-      pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
-      pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+      if (__builtin_available(macOS 14.4, *)) {
+        // Notify a successor parked on the progress word after publication.
+        // A reader that has not entered the kernel wait yet will observe either
+        // the threshold handshake or the changed word and retry immediately.
+        (void)os_sync_wake_by_address_all(num_finished_cols,
+                                          sizeof(*num_finished_cols),
+                                          OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        if (__atomic_load_n(tpl_row_fallback_waiters(tpl_row_mt_sync, r),
+                            __ATOMIC_SEQ_CST) != 0) {
+          pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
+          __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+          pthread_cond_broadcast(&tpl_row_mt_sync->cond_[r]);
+          pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+        }
+      } else
+#endif
+      {
+        pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
+        __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+        pthread_cond_broadcast(&tpl_row_mt_sync->cond_[r]);
+        pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+      }
     }
   }
 #else
@@ -2818,10 +2915,9 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 #endif  // CONFIG_MULTITHREAD
 }
 
-// Each worker calls tpl_worker_hook() and computes the tpl data.
-static int tpl_worker_hook(void *arg1, void *unused) {
-  (void)unused;
-  EncWorkerData *thread_data = (EncWorkerData *)arg1;
+// Runs the ticket loop for one dispenser frame on the calling worker's thread
+// data. Used both for per-frame launches and for the persistent group job.
+static int tpl_worker_run_rows(EncWorkerData *thread_data) {
   AV2_COMP *cpi = thread_data->cpi;
   AV2_COMMON *cm = &cpi->common;
   MACROBLOCK *x = &thread_data->td->mb;
@@ -2845,6 +2941,12 @@ static int tpl_worker_hook(void *arg1, void *unused) {
     av2_mc_flow_dispenser_row(cpi, x, mi_row, bsize, tx_size);
   }
   return 1;
+}
+
+// Each worker calls tpl_worker_hook() and computes the tpl data.
+static int tpl_worker_hook(void *arg1, void *unused) {
+  (void)unused;
+  return tpl_worker_run_rows((EncWorkerData *)arg1);
 }
 
 // Deallocate tpl synchronization related mutex and data.
@@ -2891,9 +2993,11 @@ void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
     }
   }
 #endif  // CONFIG_MULTITHREAD
-  CHECK_MEM_ERROR(cm, tpl_sync->num_finished_cols,
-                  avm_malloc(sizeof(*tpl_sync->num_finished_cols) *
-                             (2 * mb_rows + 1 + TPL_SYNC_TICKET_PAD_INTS)));
+  CHECK_MEM_ERROR(
+      cm, tpl_sync->num_finished_cols,
+      (int *)avm_memalign(TPL_SYNC_RECORD_STRIDE_BYTES,
+                          sizeof(*tpl_sync->num_finished_cols) *
+                              TPL_SYNC_RECORD_STRIDE_INTS * (mb_rows + 1)));
 
   // Set up nsync.
   tpl_sync->sync_range = 1;
@@ -2950,19 +3054,11 @@ static AVM_INLINE void copy_tpl_worker_mb(MACROBLOCK *dst,
   dst->rdmult = src->rdmult;
 }
 
-// Each worker is prepared by assigning the hook function and individual thread
-// data.
-static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
-                                           int num_workers) {
-  MultiThreadInfo *mt_info = &cpi->mt_info;
+// Refresh the worker-local copies of the mutable per-frame TPL state.
+static AVM_INLINE void refresh_tpl_workers(AV2_COMP *cpi, int num_workers) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
   for (int i = num_workers - 1; i >= 0; i--) {
-    AVxWorker *worker = &mt_info->workers[i];
     EncWorkerData *thread_data = &mt_info->tile_thr_data[i];
-
-    worker->hook = hook;
-    worker->data1 = thread_data;
-    worker->data2 = NULL;
-
     thread_data->cpi = cpi;
     if (i == 0) {
       thread_data->td = &cpi->td;
@@ -2987,9 +3083,64 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
   }
 }
 
-// Computes num_workers for tpl multi-threading.
+// Each worker is prepared by assigning the hook function and individual thread
+// data.
+static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
+                                           int num_workers) {
+  MultiThreadInfo *mt_info = &cpi->mt_info;
+  for (int i = num_workers - 1; i >= 0; i--) {
+    AVxWorker *worker = &mt_info->workers[i];
+    EncWorkerData *thread_data = &mt_info->tile_thr_data[i];
+
+    worker->hook = hook;
+    worker->data1 = thread_data;
+    worker->data2 = NULL;
+    thread_data->cpi = cpi;
+  }
+  refresh_tpl_workers(cpi, num_workers);
+}
+
+// Computes num_workers for tpl multi-threading from the live 16x16 dependency
+// grid rather than the tile/SB coding grid. Rows advance behind the
+// upper-right lead, so at most ceil(cols / (sync_range + 1)) rows can make
+// progress concurrently; short cheap frames also need a minimum amount of work
+// per launched lane. The result never exceeds the initialized worker slots or
+// the requested thread ceiling.
 static AVM_INLINE int compute_num_tpl_workers(AV2_COMP *cpi) {
-  return av2_compute_num_enc_workers(cpi, cpi->mt_info.num_workers);
+  const AV2_COMMON *const cm = &cpi->common;
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const BLOCK_SIZE bsize =
+      convert_length_to_bsize(cpi->tpl_data.tpl_bsize_1d);
+  const int mi_height = mi_size_high[bsize];
+  const int mi_width = mi_size_wide[bsize];
+  const int tpl_rows =
+      (mi_params->mi_rows + mi_height - 1) / mi_height;
+  const int tpl_cols =
+      (mi_params->mi_cols + mi_width - 1) / mi_width;
+  if (tpl_rows <= 1 || tpl_cols <= 0) return 1;
+
+  const int nsync = cpi->tpl_data.tpl_mt_sync.sync_range > 0
+                        ? cpi->tpl_data.tpl_mt_sync.sync_range
+                        : 1;
+  int useful = (tpl_cols + nsync) / (nsync + 1);
+  if (useful < 1) useful = 1;
+  if (tpl_rows < useful) useful = tpl_rows;
+
+  // Short/cheap frames do not amortize preparing and launching extra lanes.
+  const int total_blocks = tpl_rows * tpl_cols;
+  const int by_work = (total_blocks + TPL_MIN_BLOCKS_PER_WORKER - 1) /
+                      TPL_MIN_BLOCKS_PER_WORKER;
+  if (by_work < useful) useful = by_work;
+
+  int ceiling = cpi->oxcf.max_threads;
+  if (mt_info->num_workers > 0 && mt_info->num_workers < ceiling)
+    ceiling = mt_info->num_workers;
+  if (mt_info->num_enc_workers > 0 && mt_info->num_enc_workers < ceiling)
+    ceiling = mt_info->num_enc_workers;
+  if (ceiling < 1) ceiling = 1;
+  const int workers = AVMMIN(useful, ceiling);
+  return workers < 1 ? 1 : workers;
 }
 
 // Implements multi-threading for tpl.
@@ -3012,17 +3163,261 @@ void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   }
   tpl_sync->num_threads_working = num_workers;
 
-  // Initialize cur_mb_col to -1 for all MB rows.
-  memset(tpl_sync->num_finished_cols, -1,
-         sizeof(*tpl_sync->num_finished_cols) * mb_rows);
-  for (int row = 0; row < mb_rows; ++row)
+  // Initialize each row's progress counter to -1 and its wait threshold to
+  // INT_MAX; the ticket record follows the row records.
+  for (int row = 0; row < mb_rows; ++row) {
+    __atomic_store_n(tpl_row_progress(tpl_sync, row), -1, __ATOMIC_RELAXED);
     __atomic_store_n(tpl_row_waiter_need(tpl_sync, row), INT_MAX,
                      __ATOMIC_RELAXED);
+    __atomic_store_n(tpl_row_fallback_waiters(tpl_sync, row), 0,
+                     __ATOMIC_RELAXED);
+  }
   __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);
 
   prepare_tpl_workers(cpi, tpl_worker_hook, num_workers);
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
+}
+
+// Run an auxiliary TPL job on the already-created coding worker team. The
+// caller's hook receives EncWorkerData as arg1 and job as arg2, and must
+// return 1. The caller is responsible for ensuring workers exist.
+void av2_tpl_run_aux_job(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
+                         int num_workers) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  if (num_workers <= 1) {
+    AVxWorker *const worker = &mt_info->workers[0];
+    worker->hook = hook;
+    worker->data1 = &mt_info->tile_thr_data[0];
+    worker->data2 = job;
+    launch_enc_workers(mt_info, 1);
+    sync_enc_workers(mt_info, &cpi->common, 1);
+    return;
+  }
+  for (int i = num_workers - 1; i >= 0; i--) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    worker->hook = hook;
+    worker->data1 = &mt_info->tile_thr_data[i];
+    worker->data2 = job;
+  }
+  launch_enc_workers(mt_info, num_workers);
+  sync_enc_workers(mt_info, &cpi->common, num_workers);
+}
+
+#if CONFIG_MULTITHREAD
+// Persistent, bounded TPL worker group spanning all eligible dispenser frames
+// of one av2_tpl_setup_stats call. Workers park on a generation counter
+// between caller-only frame setup, extension and reference changes, and the
+// main thread participates as lane zero for every phase.
+enum { TPL_GROUP_PHASE_DISPENSE = 1, TPL_GROUP_PHASE_AUX = 2 };
+
+typedef struct TplGroupJob {
+  AV2_COMP *cpi;
+  int num_workers;
+  int num_waiters;
+  int phase;
+  int generation;
+  int completed;
+  int shutdown;
+  int had_error;
+  AVxWorkerHook aux_hook;
+  void *aux_job;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond_go;
+  pthread_cond_t cond_done;
+} TplGroupJob;
+
+static int tpl_group_worker_hook(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  TplGroupJob *const group = (TplGroupJob *)arg2;
+  int local_gen = 0;
+  for (;;) {
+    int phase;
+    AVxWorkerHook aux_hook;
+    void *aux_job;
+    pthread_mutex_lock(&group->mutex);
+    while (!group->shutdown && group->generation == local_gen)
+      pthread_cond_wait(&group->cond_go, &group->mutex);
+    if (group->shutdown) {
+      pthread_mutex_unlock(&group->mutex);
+      break;
+    }
+    local_gen = group->generation;
+    phase = group->phase;
+    aux_hook = group->aux_hook;
+    aux_job = group->aux_job;
+    pthread_mutex_unlock(&group->mutex);
+    if (phase == TPL_GROUP_PHASE_DISPENSE) {
+      tpl_worker_run_rows(thread_data);
+    } else if (phase == TPL_GROUP_PHASE_AUX && aux_hook != NULL) {
+      if (!aux_hook(thread_data, aux_job))
+        __atomic_store_n(&group->had_error, 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_lock(&group->mutex);
+    ++group->completed;
+    if (group->completed == group->num_waiters)
+      pthread_cond_signal(&group->cond_done);
+    pthread_mutex_unlock(&group->mutex);
+  }
+  return 1;
+}
+
+static void tpl_group_publish(TplGroupJob *group, int phase,
+                              AVxWorkerHook aux_hook, void *aux_job) {
+  pthread_mutex_lock(&group->mutex);
+  group->phase = phase;
+  group->aux_hook = aux_hook;
+  group->aux_job = aux_job;
+  group->completed = 0;
+  ++group->generation;
+  pthread_cond_broadcast(&group->cond_go);
+  pthread_mutex_unlock(&group->mutex);
+}
+
+static int tpl_group_quiesce(TplGroupJob *group) {
+  pthread_mutex_lock(&group->mutex);
+  while (group->completed < group->num_waiters)
+    pthread_cond_wait(&group->cond_done, &group->mutex);
+  const int had_error = __atomic_load_n(&group->had_error, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&group->mutex);
+  return !had_error;
+}
+#endif  // CONFIG_MULTITHREAD
+
+// Begin a persistent TPL group on the already-created coding worker team.
+// Returns NULL (after no state change that would block the per-frame path)
+// when disabled, when only one worker exists, or on allocation failure.
+void *av2_tpl_group_begin(AV2_COMP *cpi) {
+#if CONFIG_MULTITHREAD
+  const char *const env = getenv("AV2_TPL_GROUP");
+  if (env != NULL && atoi(env) == 0) return NULL;
+  AV2_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  if (mt_info->num_workers <= 1) return NULL;
+  if (mt_info->num_enc_workers == 0)
+    create_enc_workers(cpi, mt_info->num_workers);
+  int num_workers = compute_num_tpl_workers(cpi);
+  num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
+  if (num_workers <= 1) return NULL;
+  AV2TplRowMultiThreadSync *const tpl_sync = &cpi->tpl_data.tpl_mt_sync;
+  const int mb_rows = cm->mi_params.mb_rows;
+  if (mb_rows != tpl_sync->rows) {
+    av2_tpl_dealloc(tpl_sync);
+    av2_tpl_alloc(tpl_sync, cm, mb_rows);
+  }
+  TplGroupJob *const group = (TplGroupJob *)avm_malloc(sizeof(*group));
+  if (group == NULL) return NULL;
+  memset(group, 0, sizeof(*group));
+  group->cpi = cpi;
+  group->num_workers = num_workers;
+  group->num_waiters = num_workers - 1;
+  if (pthread_mutex_init(&group->mutex, NULL) != 0) {
+    avm_free(group);
+    return NULL;
+  }
+  if (pthread_cond_init(&group->cond_go, NULL) != 0) {
+    pthread_mutex_destroy(&group->mutex);
+    avm_free(group);
+    return NULL;
+  }
+  if (pthread_cond_init(&group->cond_done, NULL) != 0) {
+    pthread_cond_destroy(&group->cond_go);
+    pthread_mutex_destroy(&group->mutex);
+    avm_free(group);
+    return NULL;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = num_workers - 1; i >= 0; i--) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
+    worker->hook = tpl_group_worker_hook;
+    worker->data1 = thread_data;
+    worker->data2 = group;
+    worker->had_error = 0;
+    thread_data->cpi = cpi;
+    if (i == 0) thread_data->td = &cpi->td;
+    if (i > 0) winterface->launch(worker);
+  }
+  av2_lfmt_track_runnable_workers(num_workers);
+  return group;
+#else
+  (void)cpi;
+  return NULL;
+#endif
+}
+
+int av2_tpl_group_dispatch_dispenser(AV2_COMP *cpi, void *handle) {
+#if CONFIG_MULTITHREAD
+  TplGroupJob *const group = (TplGroupJob *)handle;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV2TplRowMultiThreadSync *const tpl_sync = &cpi->tpl_data.tpl_mt_sync;
+  refresh_tpl_workers(cpi, group->num_workers);
+  tpl_sync->num_threads_working = group->num_workers;
+  for (int row = 0; row < tpl_sync->rows; ++row) {
+    __atomic_store_n(tpl_row_progress(tpl_sync, row), -1, __ATOMIC_RELAXED);
+    __atomic_store_n(tpl_row_waiter_need(tpl_sync, row), INT_MAX,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(tpl_row_fallback_waiters(tpl_sync, row), 0,
+                     __ATOMIC_RELAXED);
+  }
+  __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);
+  tpl_group_publish(group, TPL_GROUP_PHASE_DISPENSE, NULL, NULL);
+  tpl_worker_run_rows(&mt_info->tile_thr_data[0]);
+  return tpl_group_quiesce(group);
+#else
+  (void)cpi;
+  (void)handle;
+  return 0;
+#endif
+}
+
+int av2_tpl_group_dispatch_aux(AV2_COMP *cpi, void *handle,
+                               AVxWorkerHook hook, void *job) {
+#if CONFIG_MULTITHREAD
+  TplGroupJob *const group = (TplGroupJob *)handle;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  tpl_group_publish(group, TPL_GROUP_PHASE_AUX, hook, job);
+  const int main_ok = hook(&mt_info->tile_thr_data[0], job);
+  if (!main_ok) __atomic_store_n(&group->had_error, 1, __ATOMIC_RELAXED);
+  return tpl_group_quiesce(group);
+#else
+  (void)cpi;
+  (void)handle;
+  (void)hook;
+  (void)job;
+  return 0;
+#endif
+}
+
+// Drain and join the persistent TPL group. Always stops and joins every
+// launched lane, including after an auxiliary job error.
+void av2_tpl_group_end(AV2_COMP *cpi, void *handle) {
+#if CONFIG_MULTITHREAD
+  TplGroupJob *const group = (TplGroupJob *)handle;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  pthread_mutex_lock(&group->mutex);
+  group->shutdown = 1;
+  pthread_cond_broadcast(&group->cond_go);
+  pthread_mutex_unlock(&group->mutex);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  int had_error = 0;
+  for (int i = group->num_workers - 1; i >= 1; i--) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    if (!winterface->sync(worker)) had_error = 1;
+  }
+  av2_lfmt_track_runnable_workers(-group->num_workers);
+  pthread_cond_destroy(&group->cond_done);
+  pthread_cond_destroy(&group->cond_go);
+  pthread_mutex_destroy(&group->mutex);
+  const int group_error = __atomic_load_n(&group->had_error, __ATOMIC_RELAXED);
+  avm_free(group);
+  if (had_error || group_error)
+    avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR,
+                       "TPL group worker failed");
+#else
+  (void)cpi;
+  (void)handle;
+#endif
 }
 
 // Checks if a job is available in the current direction. If a job is available,

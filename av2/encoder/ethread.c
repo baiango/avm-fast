@@ -1035,19 +1035,8 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
           cm, thread_data->td->coef_info,
           avm_malloc(MAX_TX_SQUARE * sizeof(*thread_data->td->coef_info)));
 
-      // Temporary buffers used during the SMVR and OPFL processing.
-      CHECK_MEM_ERROR(
-          cm, thread_data->td->opfl_vxy_bufs,
-          avm_memalign(
-              32, N_OF_OFFSETS * 4 * sizeof(*thread_data->td->opfl_vxy_bufs)));
-      CHECK_MEM_ERROR(
-          cm, thread_data->td->opfl_gxy_bufs,
-          avm_memalign(
-              32, MAX_SB_SQUARE * 4 * sizeof(*thread_data->td->opfl_gxy_bufs)));
-      CHECK_MEM_ERROR(
-          cm, thread_data->td->opfl_dst_bufs,
-          avm_memalign(
-              32, MAX_SB_SQUARE * 2 * sizeof(*thread_data->td->opfl_dst_bufs)));
+      // Temporary buffers used during the SMVR and OPFL processing are
+      // provisioned lazily before the first frame/dispatch that can read them.
 
       CHECK_MEM_ERROR(
           cm, thread_data->td->upsample_pred,
@@ -1509,11 +1498,40 @@ static AVM_INLINE int frame_counts_are_zero(const FRAME_COUNTS *counts) {
   return 1;
 }
 
+static AVM_INLINE int enc_worker_needs_opfl_scratch(const AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const int opfl_enabled =
+      cm->seq_params.enable_opfl_refine != AVM_OPFL_REFINE_NONE &&
+      cm->features.opfl_refine_type != REFINE_NONE;
+  return opfl_enabled || cm->seq_params.enable_refinemv != 0 ||
+         cm->features.tip_frame_mode != TIP_FRAME_DISABLED;
+}
+
+static AVM_INLINE void ensure_opfl_scratch(AV2_COMP *cpi, ThreadData *td) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (td->opfl_vxy_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, td->opfl_vxy_bufs,
+                    avm_memalign(32, N_OF_OFFSETS * 4 *
+                                         sizeof(*td->opfl_vxy_bufs)));
+  }
+  if (td->opfl_gxy_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, td->opfl_gxy_bufs,
+                    avm_memalign(32, MAX_SB_SQUARE * 4 *
+                                         sizeof(*td->opfl_gxy_bufs)));
+  }
+  if (td->opfl_dst_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, td->opfl_dst_bufs,
+                    avm_memalign(32, MAX_SB_SQUARE * 2 *
+                                         sizeof(*td->opfl_dst_bufs)));
+  }
+}
+
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                            int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2_COMMON *const cm = &cpi->common;
   const int zero_counts = frame_counts_are_zero(&cpi->counts);
+  const int need_opfl_scratch = enc_worker_needs_opfl_scratch(cpi);
   AVxWorkerHook deferred_hook = NULL;
   if (zero_counts) {
     if (hook == enc_worker_hook)
@@ -1585,6 +1603,7 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     }
 
     if (i > 0) {
+      if (need_opfl_scratch) ensure_opfl_scratch(cpi, thread_data->td);
       thread_data->td->mb.palette_buffer = thread_data->td->palette_buffer;
       thread_data->td->mb.comp_rd_buffer = thread_data->td->comp_rd_buffer;
       thread_data->td->mb.tmp_conv_dst = thread_data->td->tmp_conv_dst;

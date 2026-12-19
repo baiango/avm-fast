@@ -1843,9 +1843,7 @@ void fill_dv_costs(IntraBCMvCosts *dv_costs, const FRAME_CONTEXT *fc,
 
 void av2_fill_mv_costs(const FRAME_CONTEXT *fc, int integer_mv,
                        MvSubpelPrecision fr_mv_precision, MvCosts *mv_costs) {
-  int mb_precision_set = fr_mv_precision < MV_PRECISION_HALF_PEL
-                             ? 0
-                             : MV_PRECISION_ONE_EIGHTH_PEL - fr_mv_precision;
+  const int mb_precision_set = av2_get_mv_precision_set(fr_mv_precision);
   const PRECISION_SET *precision_def = &av2_mv_precision_sets[mb_precision_set];
   VqNmvCommonCosts common = { 0 };
   for (int precision_dx = precision_def->num_precisions - 1; precision_dx >= 0;
@@ -1881,6 +1879,7 @@ void av2_initialize_rd_consts(AV2_COMP *cpi) {
                       cm->features.fr_mv_precision, mv_costs);
 
   if (cm->features.allow_intrabc && !is_stat_generation_stage(cpi)) {
+    av2_alloc_dv_joint_shell_cost(cm, &cpi->td);
     fill_dv_costs(&x->dv_costs, cm->fc, mv_costs);
   }
 }

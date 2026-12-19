@@ -2014,7 +2014,7 @@ static void av2_get_model_rd(const AV2_COMP *const cpi, MACROBLOCKD *xd,
 
   // build the predictor
   av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst, bsize,
-                                plane_from, plane_to);
+                                plane_from, plane_to, x->tip_unit_hooks);
 
   // Compute the MVcosts for all signaled MVDs
   int this_mv_rate = av2_mv_bit_cost(
@@ -2679,7 +2679,8 @@ static AVM_INLINE int handle_simple_translation_mode(
 
       // Rebuild the predictor with updated MV
       av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst,
-                                    bsize, 0, av2_num_planes(cm) - 1);
+                                    bsize, 0, av2_num_planes(cm) - 1,
+                                    x->tip_unit_hooks);
 
     } else if (num_nonzero_mvd >= th_for_num_nonzero) {
       int last_sign_cost =
@@ -2811,7 +2812,7 @@ static AVM_INLINE int handle_warp_causal_mode(
 
     // Build the warped predictor
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize, 0,
-                                  av2_num_planes(cm) - 1);
+                                  av2_num_planes(cm) - 1, x->tip_unit_hooks);
   } else {
     return -1;
   }
@@ -2936,7 +2937,7 @@ static AVM_INLINE int handle_warp_delta_mode(
     if (ret < 0) return -1;
   }
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize, 0,
-                                av2_num_planes(cm) - 1);
+                                av2_num_planes(cm) - 1, x->tip_unit_hooks);
   return 0;
 }
 
@@ -3032,7 +3033,7 @@ static AVM_INLINE int handle_warp_extend_mode(
 
   // Build the warped predictor
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize, 0,
-                                av2_num_planes(cm) - 1);
+                                av2_num_planes(cm) - 1, x->tip_unit_hooks);
   return 0;
 }
 
@@ -4245,7 +4246,7 @@ static int64_t simple_translation_pred_rd(
   }
 
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
-                                AVM_PLANE_Y, AVM_PLANE_Y);
+                                AVM_PLANE_Y, AVM_PLANE_Y, x->tip_unit_hooks);
   int est_rate;
   int64_t est_dist;
   model_rd_sb_fn[MODELRD_CURVFIT](cpi, bsize, x, xd, 0, 0, &est_rate, &est_dist,
@@ -4476,6 +4477,18 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   }
 
   return result;
+}
+
+// Returns the refinemv_flag handle_compound_inter_prediction() sets for the
+// current precision (the default flag with SIMPLE_TRANSLATION). It does not
+// test idx_mask when this is 1.
+static INLINE int comp_refinemv_by_default(const AV2_COMMON *cm,
+                                           MB_MODE_INFO *mbmi) {
+  const MOTION_MODE motion_mode = mbmi->motion_mode;
+  mbmi->motion_mode = SIMPLE_TRANSLATION;
+  const int refinemv = get_default_refinemv_flag(cm, mbmi);
+  mbmi->motion_mode = motion_mode;
+  return refinemv;
 }
 
 /*!\brief Motion mode information for inter mode search speedup.
@@ -5022,7 +5035,8 @@ static int process_compound_inter_mode(
   if (mbmi->interinter_comp.type == COMPOUND_AVERAGE && is_luma_interp_done) {
     if (num_planes > 1) {
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                    AVM_PLANE_U, num_planes - 1);
+                                    AVM_PLANE_U, num_planes - 1,
+                                    x->tip_unit_hooks);
     }
     *skip_build_pred = INTERP_SKIP_LUMA_SKIP_CHROMA;
   }
@@ -5589,7 +5603,8 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
         mbmi->interinter_comp.type != COMPOUND_DIFFWTD;
     const int start_plane = skip_luma_plane ? AVM_PLANE_U : AVM_PLANE_Y;
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, env->orig_dst, bsize,
-                                  start_plane, av2_num_planes(cm) - 1);
+                                  start_plane, av2_num_planes(cm) - 1,
+                                  x->tip_unit_hooks);
   }
 
   // So far we did not make prediction for WARPMV mode
@@ -5854,6 +5869,9 @@ static void handle_single_inter_prediction(
     int_mv bawp_off_mv = cur_mv[0];
     int64_t bawp_off_newmv_ret_val = 0;
     int bawp_off_rate_mv = 0;
+    // The BAWP options below may reuse the filter search of their chroma twin;
+    // the twin's search records its entry from here on.
+    args->last_saved_interp_stats_idx = -1;
 
     for (int b_idx = 0; b_idx < total_bawp_iters; b_idx++) {
       int bawp_flag = (b_idx + 1) / 2;
@@ -6456,14 +6474,12 @@ static int64_t handle_inter_mode(
   for (int bawp = 0; bawp < BAWP_OPTION_CNT; bawp++) {
     for (int prec = MV_PRECISION_8_PEL; prec <= mbmi->max_mv_precision;
          ++prec) {
-      const int total_ref_mv_idx = ref_set[1] * ref_set[0];
-      for (int flat_idx = 0; flat_idx < total_ref_mv_idx; ++flat_idx) {
-        const int ref_mv_id_1 = flat_idx / ref_set[0];
-        const int ref_mv_id_0 = flat_idx % ref_set[0];
-        const int idx = has_two_drls
-                            ? ref_mv_id_1 * MAX_REF_MV_SEARCH + ref_mv_id_0
-                            : ref_mv_id_0;
-        reset_inter_mode_info(&mode_info[bawp][prec][idx], 0);
+      for (int ref_mv_id_1 = 0; ref_mv_id_1 < ref_set[1]; ++ref_mv_id_1) {
+        inter_mode_info *const info =
+            &mode_info[bawp][prec]
+                      [has_two_drls ? ref_mv_id_1 * MAX_REF_MV_SEARCH : 0];
+        for (int ref_mv_id_0 = 0; ref_mv_id_0 < ref_set[0]; ++ref_mv_id_0)
+          reset_inter_mode_info(&info[ref_mv_id_0], 0);
       }
     }
   }
@@ -6535,9 +6551,16 @@ static int64_t handle_inter_mode(
       mbmi->bawp_flag[0] = 0;
       mbmi->bawp_flag[1] = 0;
 
-      idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
-          cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
-          bsize, ref_set, flex_mv_cost[pb_mv_precision], &pred_cache);
+      // Compound NEAR modes that default to refinemv never read idx_mask[0]:
+      // the pre-search leaves nothing the evaluation loop reads, and
+      // is_cwp_allowed()/av2_is_interp_needed() are 0 under refinemv.
+      const int comp_nearmv =
+          has_second_ref(mbmi) && have_nearmv_in_inter_mode(mbmi->mode);
+      if (!comp_nearmv || !comp_refinemv_by_default(cm, mbmi)) {
+        idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
+            cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
+            bsize, ref_set, flex_mv_cost[pb_mv_precision], &pred_cache);
+      }
 
       if (cm->features.enable_bawp &&
           av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
@@ -6564,9 +6587,14 @@ static int64_t handle_inter_mode(
     mbmi->bawp_flag[0] = 0;
     mbmi->bawp_flag[1] = 0;
 
-    idx_mask[0][mbmi->max_mv_precision] = ref_mv_idx_to_search(
-        cpi, x, rd_stats, args, ref_best_rd,
-        mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0, &pred_cache);
+    const int comp_nearmv =
+        has_second_ref(mbmi) && have_nearmv_in_inter_mode(mbmi->mode);
+    if (!comp_nearmv || !comp_refinemv_by_default(cm, mbmi)) {
+      idx_mask[0][mbmi->max_mv_precision] = ref_mv_idx_to_search(
+          cpi, x, rd_stats, args, ref_best_rd,
+          mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0,
+          &pred_cache);
+    }
 
     if (cm->features.enable_bawp &&
         av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
@@ -6721,7 +6749,8 @@ static INLINE int is_bv_valid(const FULLPEL_MV *full_mv, const AV2_COMMON *cm,
   if (!av2_is_fullmv_in_range(&fullms_params.mv_limits, *full_mv,
                               fullms_params.mv_cost_params.pb_mv_precision))
     return 0;
-  if (!av2_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize, cm->mib_size_log2))
+  if (!av2_enc_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize,
+                           cm->mib_size_log2))
     return 0;
   return 1;
 }
@@ -7443,7 +7472,8 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
           if (morph_idx == 0) {
             // Build intra bc predictor for yuv planes as baseline.
             av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
-                                          0, av2_num_planes(cm) - 1);
+                                          0, av2_num_planes(cm) - 1,
+                                          x->tip_unit_hooks);
           } else {
             // Build the y predictor using a linear model.
             const bool valid =
@@ -7822,7 +7852,7 @@ static AVM_INLINE void rd_pick_skip_mode(
     }
 
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize, 0,
-                                  av2_num_planes(cm) - 1);
+                                  av2_num_planes(cm) - 1, x->tip_unit_hooks);
     for (int i = 0; i < num_planes; i++) {
       assert(xd->plane[i].dst.buf == orig_dst.plane[i]);
       assert(xd->plane[i].dst.stride == orig_dst.stride[i]);
@@ -8029,7 +8059,8 @@ static AVM_INLINE void refine_winner_mode_tx(
         const int mi_row = xd->mi_row;
         const int mi_col = xd->mi_col;
         av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
-                                      0, av2_num_planes(cm) - 1);
+                                      0, av2_num_planes(cm) - 1,
+                                      x->tip_unit_hooks);
 
         av2_subtract_plane(x, bsize, 0, cm->width, cm->height);
         if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
@@ -9339,7 +9370,7 @@ static void tx_search_best_inter_candidates(
       { p[0].dst.stride, p[1].dst.stride, p[2].dst.stride },
     };
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize, 0,
-                                  av2_num_planes(cm) - 1);
+                                  av2_num_planes(cm) - 1, x->tip_unit_hooks);
 
     // Initialize RD stats
     RD_STATS rd_stats;
@@ -10059,6 +10090,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   const ModeCosts *const mode_costs = &x->mode_costs;
   const int *const comp_inter_cost =
       mode_costs->comp_inter_cost[av2_get_reference_mode_context(cm, xd)];
+  // Frame buffers are recycled, so cached joint-search predictions must not
+  // outlive this search.
+  x->joint_mvd_pred.num_filled = 0;
   mbmi->use_intrabc[xd->tree_type == CHROMA_PART] = 0;
   mbmi->local_rest_type = 1;
   mbmi->local_ccso_blk_flag = 1;
@@ -10102,6 +10136,8 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     0,
     apply_dry_pass_shortcuts ? &dry_pass_cfg : NULL,
     { { 0 } },
+    { 0 },
+    -1,
     { 0 },
   };
 

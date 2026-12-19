@@ -58,6 +58,8 @@ static INLINE int save_interp_filter_search_stat(
                                         { mbmi->ref_frame[0],
                                           mbmi->ref_frame[1] },
                                         mbmi->interinter_comp.type,
+                                        { mbmi->bawp_flag[0],
+                                          mbmi->bawp_flag[1] },
                                         rd,
                                         pred_sse };
     interp_filter_stats[interp_filter_stats_idx] = stat;
@@ -70,6 +72,31 @@ static INLINE int save_interp_filter_search_stat(
     interp_filter_stats_idx++;
   }
   return interp_filter_stats_idx;
+}
+
+static INLINE INTERP_STATS_CAND interp_stats_cand(const MB_MODE_INFO *mbmi) {
+  INTERP_STATS_CAND c;
+  c.mode = mbmi->mode;
+  c.ref_mv_idx[0] = mbmi->ref_mv_idx[0];
+  c.ref_mv_idx[1] = mbmi->ref_mv_idx[1];
+  c.pb_mv_precision = mbmi->pb_mv_precision;
+  c.motion_mode = mbmi->motion_mode;
+  c.interintra = is_interintra_pred(mbmi);
+  c.use_amvd = mbmi->use_amvd;
+  c.refinemv_flag = mbmi->refinemv_flag;
+  c.cwp_idx = mbmi->cwp_idx;
+  c.skip_mode = mbmi->skip_mode;
+  return c;
+}
+
+static INLINE int same_interp_stats_cand(const INTERP_STATS_CAND *a,
+                                         const INTERP_STATS_CAND *b) {
+  return a->mode == b->mode && a->ref_mv_idx[0] == b->ref_mv_idx[0] &&
+         a->ref_mv_idx[1] == b->ref_mv_idx[1] &&
+         a->pb_mv_precision == b->pb_mv_precision &&
+         a->motion_mode == b->motion_mode && a->interintra == b->interintra &&
+         a->use_amvd == b->use_amvd && a->refinemv_flag == b->refinemv_flag &&
+         a->cwp_idx == b->cwp_idx && a->skip_mode == b->skip_mode;
 }
 
 static INLINE int find_interp_filter_in_stats(
@@ -184,7 +211,7 @@ static INLINE void interp_model_rd_eval(
     const int mi_row = xd->mi_row;
     const int mi_col = xd->mi_col;
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                  plane_from, plane_to);
+                                  plane_from, plane_to, x->tip_unit_hooks);
   }
 
   // The chroma can have different bsize than luma, so they need to taken care
@@ -604,12 +631,50 @@ int64_t av2_interpolation_filter_search(
   match_found_idx = av2_find_interp_filter_match(mbmi, cpi, assign_filter,
                                                  need_search, args, xd);
 
+  // The entry the previous search saved, if this option is its chroma BAWP
+  // twin (same everything but bawp_flag[1]). Read only for BAWP options, which
+  // handle_single_inter_prediction() starts with the record reset.
+  const int prev_saved_idx =
+      mbmi->bawp_flag[0] > 0 ? args->last_saved_interp_stats_idx : -1;
+  args->last_saved_interp_stats_idx = -1;
+
   if (match_found_idx != -1) {
     *rd = args->interp_filter_stats[match_found_idx].rd;
     x->pred_sse[ref_frame] =
         args->interp_filter_stats[match_found_idx].pred_sse;
     *skip_build_pred = INTERP_EVAL_LUMA_EVAL_CHROMA;
     return 0;
+  }
+
+  // The chroma BAWP flag changes only the chroma prediction, which the search
+  // does not read under skip_model_rd_uv. If the previous search was this
+  // option's twin with the other chroma flag (the same candidate otherwise),
+  // take its result and save it for this flag too, as the search would have.
+  if (need_search && cpi->sf.interp_sf.use_interp_filter && num_planes > 1 &&
+      skip_model_rd_uv && mbmi->bawp_flag[0] > 0 && prev_saved_idx >= 0) {
+    const INTERP_STATS_CAND cand = interp_stats_cand(mbmi);
+    const INTERPOLATION_FILTER_STATS *const twin =
+        &args->interp_filter_stats[prev_saved_idx];
+    if (same_interp_stats_cand(&args->last_saved_interp_cand, &cand) &&
+        twin->bawp_flag[0] == mbmi->bawp_flag[0] &&
+        twin->bawp_flag[1] != mbmi->bawp_flag[1] &&
+        is_interp_filter_good_match(twin, mbmi,
+                                    cpi->sf.interp_sf.use_interp_filter) == 0) {
+      mbmi->interp_fltr = twin->interp_fltr;
+      *rd = twin->rd;
+      x->pred_sse[ref_frame] = twin->pred_sse;
+      *skip_build_pred = INTERP_EVAL_LUMA_EVAL_CHROMA;
+      const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
+      assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
+      if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
+        args->interp_filter_stats_idx = save_interp_filter_search_stat(
+            mbmi, *rd, x->pred_sse[ref_frame], args->interp_filter_stats,
+            args->interp_filter_stats_idx,
+            args->interp_filter_stats_by_ref[ref_idx],
+            &args->interp_filter_stats_ref_count[ref_idx]);
+      }
+      return 0;
+    }
   }
 
   // Direct luma model evaluation overwrites every live statistic; only the
@@ -771,7 +836,7 @@ int64_t av2_interpolation_filter_search(
       const int mi_row = xd->mi_row;
       const int mi_col = xd->mi_col;
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                    AVM_PLANE_Y, AVM_PLANE_Y);
+                                    AVM_PLANE_Y, AVM_PLANE_Y, x->tip_unit_hooks);
     }
   }
   x->pred_sse[ref_frame] = (unsigned int)(rd_stats_luma.sse >> 4);
@@ -782,11 +847,16 @@ int64_t av2_interpolation_filter_search(
     const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
     assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
     if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
+      const int idx = args->interp_filter_stats_idx;
       args->interp_filter_stats_idx = save_interp_filter_search_stat(
           mbmi, *rd, x->pred_sse[ref_frame], args->interp_filter_stats,
           args->interp_filter_stats_idx,
           args->interp_filter_stats_by_ref[ref_idx],
           &args->interp_filter_stats_ref_count[ref_idx]);
+      if (args->interp_filter_stats_idx > idx) {
+        args->last_saved_interp_stats_idx = idx;
+        args->last_saved_interp_cand = interp_stats_cand(mbmi);
+      }
     }
   }
   return 0;

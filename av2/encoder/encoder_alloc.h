@@ -65,15 +65,13 @@ static AVM_INLINE void alloc_compressor_data(AV2_COMP *cpi) {
   TokenInfo *token_info = &cpi->token_info;
   cpi->alloc_width = cm->width;
   cpi->alloc_height = cm->height;
-  if (av2_alloc_context_buffers(cm, cm->width, cm->height, cpi->oxcf.speed)) {
-    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
-                       "Failed to allocate context buffers");
-  }
+  // Setup mi_params here; actual MI/SBI/mbmi_ext_info buffer allocation is
+  // deferred to the encode stage via alloc_mb_mode_info_buffers().
+  CommonModeInfoParams *const mi_params = &cm->mi_params;
+  mi_params->set_mb_mi(mi_params, cm->width, cm->height, cpi->oxcf.speed);
 
   if (!is_stat_generation_stage(cpi)) {
     av2_alloc_txb_buf(cpi);
-
-    alloc_context_buffers_ext(cm, &cpi->mbmi_ext_info);
   }
 
   free_token_info(token_info);
@@ -89,6 +87,20 @@ static AVM_INLINE void alloc_compressor_data(AV2_COMP *cpi) {
       av2_alloc_pmc(cm, SHARED_PART, 0, 0, BLOCK_16X16, NULL, PARTITION_NONE, 0,
                     cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
                     &cpi->td.shared_coeff_buf);
+}
+
+// Allocate mode-info, superblock-info, and extended mode-info buffers at the
+// encode stage so post-init controls (such as AVME_SET_CPUUSED) take effect
+// before the first allocation.
+static AVM_INLINE void alloc_mb_mode_info_buffers(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (av2_alloc_context_buffers(cm, cm->width, cm->height, cpi->oxcf.speed)) {
+    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                       "Failed to allocate context buffers");
+  }
+  if (!is_stat_generation_stage(cpi)) {
+    alloc_context_buffers_ext(cm, &cpi->mbmi_ext_info);
+  }
 }
 
 static AVM_INLINE void realloc_segmentation_maps(AV2_COMP *cpi) {
@@ -221,6 +233,8 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   avm_free_frame_buffer(&cpi->last_frame_uf);
   av2_free_restoration_buffers(cm);
   free_gdf_buffers(&cm->gdf_info);
+  gdf_free_guided_frame(cm);
+  av2_gdf_rdo_buffers_free(&cpi->gdf_rdo_bufs);
   const int use_cdef = cpi->oxcf.tool_cfg.enable_cdef;
   if (!is_stat_generation_stage(cpi) && use_cdef) {
     AV2CdefWorkerData *cdef_worker = NULL;
@@ -255,13 +269,48 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   release_compound_type_rd_buffers(&cpi->td.mb.comp_rd_buffer);
   avm_free(cpi->td.mb.tmp_conv_dst);
   avm_free(cpi->td.mb.upsample_pred);
+  avm_free(cpi->td.mb.joint_mvd_pred.buf);
+  cpi->td.mb.joint_mvd_pred.buf = NULL;
   avm_free(cpi->td.mb.coef_info);
+  avm_free(cpi->td.mb.dqcoeff_buf);
 
   // Temporary buffers used during the SMVR and OPFL processing.
   avm_free(cpi->td.mb.opfl_vxy_bufs);
   avm_free(cpi->td.mb.opfl_gxy_bufs);
   avm_free(cpi->td.mb.opfl_dst_bufs);
   avm_free(cpi->td.mb.tmp_pred_bufs);
+  avm_free(cpi->td.tip_memo);
+  cpi->td.tip_memo = NULL;
+  avm_free(cpi->td.mb.cctx_scratch);
+  cpi->td.mb.cctx_scratch = NULL;
+  avm_free(cpi->td.mb.cctx_recon);
+  cpi->td.mb.cctx_recon = NULL;
+  avm_free(cpi->td.mb.omvs_scratch);
+  cpi->td.mb.omvs_scratch = NULL;
+  avm_free(cpi->td.nmv_joint_shell_cost);
+  cpi->td.nmv_joint_shell_cost = NULL;
+  cpi->td.mb.mv_costs.nmv_joint_shell_cost = NULL;
+  avm_free(cpi->td.dv_joint_shell_cost);
+  cpi->td.dv_joint_shell_cost = NULL;
+  cpi->td.mb.dv_costs.dv_joint_shell_cost = NULL;
+  av2_zero(cpi->td.mb.mv_costs.dv_joint_shell_cost);
+  avm_free(cpi->td.tx_result_cache);
+  cpi->td.tx_result_cache = NULL;
+  cpi->td.mb.txfm_search_info.tx_result_cache = NULL;
+  avm_free(cpi->td.mb_rd_record);
+  cpi->td.mb_rd_record = NULL;
+  cpi->td.mb.txfm_search_info.mb_rd_record = NULL;
+  avm_free(cpi->td.winner_mode_stats);
+  cpi->td.winner_mode_stats = NULL;
+  cpi->td.mb.winner_mode_stats = NULL;
+  avm_free(cpi->td.src_diff_buf);
+  cpi->td.src_diff_buf = NULL;
+  avm_free(cpi->td.temp_coeff_buf);
+  cpi->td.temp_coeff_buf = NULL;
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    cpi->td.mb.plane[p].src_diff = NULL;
+    cpi->td.mb.plane[p].temp_coeff = NULL;
+  }
 
 #if CONFIG_DENOISE
   if (cpi->denoise_and_model) {

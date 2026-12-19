@@ -31,6 +31,77 @@ typedef struct {
   int weight;
 } cand_mv_t;
 
+// The hash below wraps around by design.
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(no_sanitize)
+#define AVM_NO_UNSIGNED_OVERFLOW_CHECK \
+  __attribute__((no_sanitize("unsigned-integer-overflow")))
+#endif
+#endif
+
+#ifndef AVM_NO_UNSIGNED_OVERFLOW_CHECK
+#define AVM_NO_UNSIGNED_OVERFLOW_CHECK
+#endif
+
+// Returns the entry of `key` in the motion search memo. *hit is set when it
+// holds a result of the current superblock; otherwise the entry is claimed for
+// the key and the caller fills it.
+AVM_NO_UNSIGNED_OVERFLOW_CHECK static MsMemoEntry *ms_memo_find(
+    MotionSearchMemo *memo, const MsMemoKey *key, int *hit) {
+  const uint8_t *bytes = (const uint8_t *)key;
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < sizeof(*key); i++) h = (h ^ bytes[i]) * 16777619u;
+  h ^= h >> 15;
+  MsMemoEntry *free_slot = NULL;
+  for (int i = 0; i < 8; i++) {
+    MsMemoEntry *e = &memo->slot[(h + i) & (MS_MEMO_SLOTS - 1)];
+    if (e->sb_id != memo->sb_id) {
+      if (!free_slot) free_slot = e;
+    } else if (!memcmp(&e->key, key, sizeof(*key))) {
+      *hit = 1;
+      return e;
+    }
+  }
+  *hit = 0;
+  MsMemoEntry *e = free_slot ? free_slot : &memo->slot[h & (MS_MEMO_SLOTS - 1)];
+  e->sb_id = memo->sb_id;
+  e->key = *key;
+  e->has_subpel = 0;
+  return e;
+}
+
+#undef AVM_NO_UNSIGNED_OVERFLOW_CHECK
+
+// Fills the memo key of a motion search. The full-pel and sub-pel searches read
+// these and state that does not change within a superblock (source, reference
+// buffers, MV cost tables, speed features).
+static_assert(sizeof(MsMemoKey) == 40, "MsMemoKey is compared with memcmp");
+static_assert((MS_MEMO_SLOTS & (MS_MEMO_SLOTS - 1)) == 0,
+              "MS_MEMO_SLOTS is a power of two");
+
+static void ms_memo_key(MsMemoKey *key, const MACROBLOCK *x, BLOCK_SIZE bsize,
+                        const MB_MODE_INFO *mbmi, int ref, const MV *ref_mv,
+                        FULLPEL_MV start, int step_param, int search_range,
+                        int refine_only, int opfl_its) {
+  memset(key, 0, sizeof(*key));
+  key->ref_mv_row = ref_mv->row;
+  key->ref_mv_col = ref_mv->col;
+  key->start_row = start.row;
+  key->start_col = start.col;
+  key->search_range = search_range;
+  key->errorperbit = x->mv_costs.errorperbit;
+  key->sadperbit = x->mv_costs.sadperbit;
+  key->mi_row = x->e_mbd.mi_row;
+  key->mi_col = x->e_mbd.mi_col;
+  key->bsize = bsize;
+  key->ref = ref;
+  key->precision = mbmi->pb_mv_precision;
+  key->step_param = step_param;
+  key->refine_only = refine_only;
+  key->warpmv = mbmi->mode == WARPMV;
+  key->opfl_its = opfl_its;
+}
+
 static int compare_weight(const void *a, const void *b) {
   const int diff = ((cand_mv_t *)a)->weight - ((cand_mv_t *)b)->weight;
   if (diff < 0)
@@ -227,8 +298,26 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
                                      pb_mv_precision, is_ibc_cost,
                                      src_search_sites, fine_search_interval);
 
+  // A search whose inputs repeat within the superblock, mostly the wet pass
+  // repeating a search of the dry pass, takes the stored result.
+  MsMemoEntry *memo = NULL;
+  int memo_hit = 0;
+  if (x->ms_memo && cnt == 1 && !scaled_ref_frame && !mbmi->use_amvd &&
+      mbmi->motion_mode == SIMPLE_TRANSLATION) {
+    MsMemoKey key;
+    ms_memo_key(&key, x, bsize, mbmi, ref, &ref_mv, start_mv, step_param,
+                search_range, 0, opfl_its);
+    memo = ms_memo_find(x->ms_memo, &key, &memo_hit);
+  }
   switch (mbmi->motion_mode) {
     case SIMPLE_TRANSLATION: {
+      if (memo_hit) {
+        bestsme = memo->bestsme;
+        best_mv->as_fullmv = memo->full_mv;
+        second_best_mv.as_fullmv = memo->second_mv;
+        memcpy(cost_list, memo->cost_list, sizeof(cost_list));
+        break;
+      }
       int sum_weight = 0;
 
       for (int m = 0; m < cnt; m++) {
@@ -244,7 +333,7 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
             FULLPEL_MV prev_smv = smv;
             MV prev_mv = get_mv_from_fullmv(&prev_smv);
             cur_mv.as_mv = prev_mv;
-            term = opfl_refine_fullpel_mv_one_sided(cm, xd, &full_ms_params,
+            term = opfl_refine_fullpel_mv_one_sided(cm, x, xd, &full_ms_params,
                                                     mbmi, &smv, &cur_mv, bsize);
             if (term) break;
 
@@ -293,6 +382,12 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
       }
     } break;
     default: assert(0 && "Invalid motion mode!\n");
+  }
+  if (memo && !memo_hit) {
+    memo->bestsme = bestsme;
+    memo->full_mv = best_mv->as_fullmv;
+    memo->second_mv = second_best_mv.as_fullmv;
+    memcpy(memo->cost_list, cost_list, sizeof(cost_list));
   }
 
   if (scaled_ref_frame) {
@@ -381,7 +476,10 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
 
     switch (mbmi->motion_mode) {
       case SIMPLE_TRANSLATION:
-        if (cpi->sf.mv_sf.subpel_search_type) {
+        if (memo_hit && memo->has_subpel) {
+          best_mv->as_mv = memo->subpel_mv;
+          x->pred_sse[ref_pred] = memo->pred_sse;
+        } else if (cpi->sf.mv_sf.subpel_search_type) {
           const int try_second = !cpi->sf.mv_sf.skip_second_best_subpel &&
                                  second_best_mv.as_int != INVALID_MV &&
                                  second_best_mv.as_int != best_mv->as_int;
@@ -411,6 +509,11 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
         }
         break;
       default: assert(0 && "Invalid motion mode!\n");
+    }
+    if (memo && !memo->has_subpel) {
+      memo->has_subpel = 1;
+      memo->subpel_mv = best_mv->as_mv;
+      memo->pred_sse = x->pred_sse[ref_pred];
     }
   }
   *rate_mv = av2_mv_bit_cost(&best_mv->as_mv, &ref_mv, pb_mv_precision,
@@ -482,14 +585,27 @@ void av2_single_motion_search_high_precision(const AV2_COMP *const cpi,
   FULLPEL_MV best_opfl_mv = start_fullmv;
   best_opfl_sme = INT_MAX;
   curr_best_mv = *start_mv;
+  MsMemoEntry *memo = NULL;
+  int memo_hit = 0;
+  if (x->ms_memo && !scaled_ref_frame) {
+    MsMemoKey key;
+    ms_memo_key(&key, x, bsize, mbmi, ref, &ref_mv, start_fullmv, 0, 0, 1,
+                opfl_its);
+    memo = ms_memo_find(x->ms_memo, &key, &memo_hit);
+  }
+  if (memo_hit) {
+    best_opfl_sme = memo->bestsme;
+    best_opfl_mv = memo->full_mv;
+  }
+  const int num_its = memo_hit ? 0 : 1 + opfl_its;
   int term = 0;
-  for (int it = 0; it < 1 + opfl_its; it++) {
+  for (int it = 0; it < num_its; it++) {
     if (it > 0) {
       start_fullmv = curr_best_mv.as_fullmv;
       FULLPEL_MV prev_fullmv = start_fullmv;
       MV prev_mv = get_mv_from_fullmv(&prev_fullmv);
       cur_mv.as_mv = prev_mv;
-      term = opfl_refine_fullpel_mv_one_sided(cm, xd, &full_ms_params, mbmi,
+      term = opfl_refine_fullpel_mv_one_sided(cm, x, xd, &full_ms_params, mbmi,
                                               &start_fullmv, &cur_mv, bsize);
       if (term) break;
 
@@ -525,6 +641,10 @@ void av2_single_motion_search_high_precision(const AV2_COMP *const cpi,
   }
   bestsme = best_opfl_sme;
   curr_best_mv.as_fullmv = best_opfl_mv;
+  if (memo && !memo_hit) {
+    memo->bestsme = bestsme;
+    memo->full_mv = best_opfl_mv;
+  }
 
   if (scaled_ref_frame) {
     // Swap back the original buffers for subpel motion search.
@@ -601,8 +721,18 @@ void av2_single_motion_search_high_precision(const AV2_COMP *const cpi,
       start_mv1.col += sub_mv_offset.col;
       start_mv1.row += sub_mv_offset.row;
     }
-    bestsme = cpi->mv_search_params.find_fractional_mv_step(
-        xd, cm, &ms_params, start_mv1, &curr_best_mv.as_mv, &dis, &sse, NULL);
+    if (memo_hit && memo->has_subpel) {
+      bestsme = memo->subpel_sme;
+      curr_best_mv.as_mv = memo->subpel_mv;
+    } else {
+      bestsme = cpi->mv_search_params.find_fractional_mv_step(
+          xd, cm, &ms_params, start_mv1, &curr_best_mv.as_mv, &dis, &sse, NULL);
+      if (memo && !memo->has_subpel) {
+        memo->has_subpel = 1;
+        memo->subpel_mv = curr_best_mv.as_mv;
+        memo->subpel_sme = bestsme;
+      }
+    }
   }
 
   if (bestsme < INT_MAX) *best_mv = curr_best_mv;
@@ -989,6 +1119,7 @@ void av2_compound_single_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
   }
 
   InterPredParams inter_pred_params;
+  JointMvdPredCache *const pred_cache = &x->joint_mvd_pred;
   if (is_joint_mvd_coding_mode(mbmi->mode)) {
     const int pw = block_size_wide[bsize];
     const int ph = block_size_high[bsize];
@@ -1002,6 +1133,24 @@ void av2_compound_single_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
                           mi_col * MI_SIZE, 0, 0, xd->bd, 0, &cm->sf_identity,
                           &ref_yv12, EIGHTTAP_REGULAR);
     inter_pred_params.conv_params = get_conv_params(0, PLANE_TYPE_Y, xd->bd);
+    // The cached predictions are valid for this block and this buffer only.
+    assert(bsize == mbmi->sb_type[PLANE_TYPE_Y]);
+    if (pred_cache->mi_row != mi_row || pred_cache->mi_col != mi_col ||
+        pred_cache->bsize != bsize || pred_cache->ref_buf != ref_yv12.buf ||
+        pred_cache->ref_stride != ref_yv12.stride) {
+      pred_cache->num_filled = 0;
+      pred_cache->mi_row = mi_row;
+      pred_cache->mi_col = mi_col;
+      pred_cache->bsize = bsize;
+      pred_cache->ref_buf = ref_yv12.buf;
+      pred_cache->ref_stride = ref_yv12.stride;
+    }
+    pred_cache->slot_pels = ALIGN_POWER_OF_TWO(pw * ph + 32, 4);
+    pred_cache->num_slots =
+        pred_cache->buf
+            ? AVMMIN(JOINT_MVD_PRED_SLOTS,
+                     JOINT_MVD_PRED_BUF_PELS / pred_cache->slot_pels)
+            : 0;
   }
 
   if (ref_idx) {
@@ -1055,12 +1204,12 @@ void av2_compound_single_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
       bestsme = low_precision_joint_mvd_search(
           cm, xd, &ms_params, ref_mv.as_mv, this_mv, &best_mv.as_mv, &dis, &sse,
           ref_idx, other_mv, &best_other_mv.as_mv, second_pred,
-          &inter_pred_params);
+          &inter_pred_params, pred_cache);
     } else {
       bestsme = joint_mvd_search(cm, xd, &ms_params, ref_mv.as_mv, this_mv,
                                  &best_mv.as_mv, &dis, &sse, ref_idx, other_mv,
                                  &best_other_mv.as_mv, second_pred,
-                                 &inter_pred_params, NULL);
+                                 &inter_pred_params, pred_cache, NULL);
     }
   } else if ((mbmi->mode == JOINT_NEWMV || mbmi->mode == JOINT_NEWMV_OPTFLOW) &&
              mbmi->use_amvd) {
@@ -1075,7 +1224,8 @@ void av2_compound_single_motion_search(const AV2_COMP *cpi, MACROBLOCK *x,
 
     bestsme = av2_joint_amvd_motion_search(
         cm, xd, &ms_params, &ref_mv.as_mv, &best_mv.as_mv, &dis, &sse, ref_idx,
-        other_mv, &best_other_mv.as_mv, second_pred, &inter_pred_params);
+        other_mv, &best_other_mv.as_mv, second_pred, &inter_pred_params,
+        pred_cache);
     if (bestsme == INT_MAX) {
       best_mv.as_int = INVALID_MV;
       best_other_mv.as_int = INVALID_MV;
@@ -1417,7 +1567,7 @@ int_mv av2_simple_motion_search(AV2_COMP *const cpi, MACROBLOCK *x, int mi_row,
 
   // Get a copy of the prediction output
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
-                                AVM_PLANE_Y, AVM_PLANE_Y);
+                                AVM_PLANE_Y, AVM_PLANE_Y, x->tip_unit_hooks);
 
   avm_clear_system_state();
 
@@ -1565,7 +1715,7 @@ int_mv av2_simple_motion_search_ext(AV2_COMP *const cpi,
 
   // Get a copy of the prediction output
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
-                                AVM_PLANE_Y, AVM_PLANE_Y);
+                                AVM_PLANE_Y, AVM_PLANE_Y, x->tip_unit_hooks);
 
   avm_clear_system_state();
 

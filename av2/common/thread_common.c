@@ -374,6 +374,23 @@ static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
+// Validate the original per-checkpoint dependency predicate for both vertical
+// producers at every SB column processed inside a horizontal stretch.
+static AVM_INLINE void assert_lf_enc_col_ready(AV2LfSync *const lf_sync,
+                                               int plane, int r, int c) {
+  const int nsync = lf_sync->sync_range;
+  const int lower = __atomic_load_n(&lf_sync->enc_sync[plane][r].progress,
+                                    __ATOMIC_RELAXED);
+  assert(lower > c);
+  assert((c & (nsync - 1)) || c <= lower - nsync);
+  if (r > 0) {
+    const int upper = __atomic_load_n(
+        &lf_sync->enc_sync[plane][r - 1].progress, __ATOMIC_RELAXED);
+    assert(upper > c);
+    assert((c & (nsync - 1)) || c <= upper - nsync);
+  }
+}
+
 static void enqueue_lf_jobs(AV2LfSync *lf_sync, AV2_COMMON *cm, int start,
                             int stop, int plane_start, int plane_end,
                             int mib_size) {
@@ -567,7 +584,8 @@ static INLINE void thread_loop_filter_rows_enc(
         av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane,
                              plane + 1, NULL);
         uint16_t *dst_row = pd->dst.buf;
-        for (mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mib_size) {
+        mi_col = 0;
+        while (mi_col < cm->mi_params.mi_cols) {
           c = mi_col >> mib_size_log2;
 
           // Wait for vertical edge filtering of the top-right block to be
@@ -578,10 +596,29 @@ static INLINE void thread_loop_filter_rows_enc(
           // completed
           sync_read_enc(lf_sync, r + 1, c, plane, &safe_cache);
 
-          pd->dst.buf = dst_row;
-          av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
-                                      BLOCK_INVALID);
-          dst_row += x_step;
+          // Compute the common safe span from the published progress of both
+          // producers; the absent upper producer is treated as complete. A
+          // producer publishing at multiple `nsync` covers columns through
+          // progress-1 before the next checkpoint requires validation.
+          int end_col = sb_cols - 1;
+          const int lower = __atomic_load_n(
+              &lf_sync->enc_sync[plane][r].progress, __ATOMIC_ACQUIRE);
+          if (lower - 1 < end_col) end_col = lower - 1;
+          if (r > 0) {
+            const int upper = __atomic_load_n(
+                &lf_sync->enc_sync[plane][r - 1].progress,
+                __ATOMIC_ACQUIRE);
+            if (upper - 1 < end_col) end_col = upper - 1;
+          }
+          assert(end_col >= c);
+
+          for (; c <= end_col; ++c, mi_col += mib_size) {
+            assert_lf_enc_col_ready(lf_sync, plane, r, c);
+            pd->dst.buf = dst_row;
+            av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
+                                        BLOCK_INVALID);
+            dst_row += x_step;
+          }
         }
       }
     }

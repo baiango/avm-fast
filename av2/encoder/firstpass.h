@@ -288,6 +288,9 @@ typedef struct {
   int mb_count_capacity;
   // Sum of the accepted raw motion errors for the current frame.
   int64_t raw_motion_err_sum;
+  // Live team size for fixed-cycle single-tile LAP dispatch; 0 selects the
+  // normal shared-queue dispatch.
+  int fp_cycle_team_size;
 } FirstPassData;
 
 struct AV2_COMP;

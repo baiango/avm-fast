@@ -3841,6 +3841,14 @@ static void iface_upshift_and_extend_plane(const uint8_t *src, int src_pitch,
     uint16_t *const row = dst + (size_t)i * dst_pitch;
     if (i < actual_h) {
       const uint8_t *const srow = src + (size_t)i * src_pitch;
+      if (actual_w > 0 && actual_w == copy_w) {
+        const uint16_t left = srow[0];
+        const uint16_t right = srow[actual_w - 1];
+        iface_fill_extend_uint16(row - extend_left, left, extend_left);
+        for (int x = 0; x < actual_w; x++) row[x] = (uint16_t)srow[x];
+        iface_fill_extend_uint16(row + copy_w, right, extend_right);
+        continue;
+      }
       for (int x = 0; x < actual_w; x++) row[x] = (uint16_t)srow[x];
       for (int x = actual_w; x < copy_w; x++) row[x] = 0;
     } else {

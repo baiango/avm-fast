@@ -924,6 +924,9 @@ typedef struct {
   int pick_method;
   int total_strengths;
   int group_luma_var;
+  const uint8_t *pri_strengths;
+  const uint8_t *sec_strengths;
+  const uint8_t *zero_strengths;
   int damping;
   int coeff_shift;
   int num_planes;
@@ -1186,11 +1189,10 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
       k->width = xsize;
     }
     for (int gi = 0; gi < ctx->total_strengths; gi++) {
-      int pri_strength, sec_strength;
-      get_cdef_filter_strengths(ctx->pick_method, &pri_strength, &sec_strength,
-                                gi);
+      const int pri_strength = ctx->pri_strengths[gi];
+      const int sec_strength = ctx->sec_strengths[gi];
       uint64_t curr_mse;
-      if (pri_strength == 0 && sec_strength == 0) {
+      if (ctx->zero_strengths[gi]) {
         /* Leaving dirinit/var untouched here keeps the direction
            initialization for later strengths identical to the copy-through
            path of av2_cdef_filter_fb. */
@@ -1201,8 +1203,7 @@ static void cdef_eval_sb(const CdefCtx *ctx, const CdefSbUnit *sb,
         av2_cdef_filter_fb(
             NULL, tmp_dst, CDEF_BSTRIDE, in, ctx->xdec[pli], ctx->ydec[pli],
             dir, &dirinit, var, pli, dlist, cdef_count, pri_strength,
-            sec_strength + (sec_strength == 3), ctx->damping,
-            ctx->coeff_shift);
+            sec_strength, ctx->damping, ctx->coeff_shift);
         curr_mse = compute_cdef_dist_fn(
             ctx->ref_buffer[pli], ctx->ref_stride[pli], tmp_dst, dlist,
             cdef_count, ctx->bsize[pli], ctx->coeff_shift, row, col);
@@ -1308,6 +1309,16 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   const int group_luma_var = env_r4_66 != NULL && env_r4_66[0] != '\0' &&
                              env_r4_66[0] != '0' &&
                              !frame_is_kf_gf_arf(cpi);
+  uint8_t pri_strength_tab[TOTAL_STRENGTHS];
+  uint8_t sec_strength_tab[TOTAL_STRENGTHS];
+  uint8_t zero_strength_tab[TOTAL_STRENGTHS];
+  for (int gi = 0; gi < total_strengths; gi++) {
+    int pri_strength, sec_strength;
+    get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength, gi);
+    pri_strength_tab[gi] = (uint8_t)pri_strength;
+    sec_strength_tab[gi] = (uint8_t)(sec_strength + (sec_strength == 3));
+    zero_strength_tab[gi] = (uint8_t)(pri_strength == 0 && sec_strength == 0);
+  }
   DECLARE_ALIGNED(32, uint16_t, tmp_dst[1 << (MAX_SB_SIZE_LOG2 * 2)]);
   const int num_planes = av2_num_planes(cm);
   av2_setup_dst_planes(xd->plane, frame, 0, 0, 0, num_planes, NULL);
@@ -1377,6 +1388,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
       c->group_luma_var = group_luma_var;
+      c->pri_strengths = pri_strength_tab;
+      c->sec_strengths = sec_strength_tab;
+      c->zero_strengths = zero_strength_tab;
       c->damping = damping;
       c->coeff_shift = coeff_shift;
       c->num_planes = num_planes;
@@ -1515,11 +1529,10 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
           dirinit = 1;
         }
         for (int gi = 0; gi < total_strengths; gi++) {
-          int pri_strength, sec_strength;
-          get_cdef_filter_strengths(pick_method, &pri_strength, &sec_strength,
-                                    gi);
+          const int pri_strength = pri_strength_tab[gi];
+          const int sec_strength = sec_strength_tab[gi];
           uint64_t curr_mse;
-          if (pri_strength == 0 && sec_strength == 0) {
+          if (zero_strength_tab[gi]) {
             curr_mse = compute_cdef_dist_staged_highbd(
                 ref_buffer[pli], ref_stride[pli], in, CDEF_BSTRIDE, dlist,
                 cdef_count, bsize[pli], coeff_shift, row, col);
@@ -1527,7 +1540,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
             av2_cdef_filter_fb(
                 NULL, tmp_dst, CDEF_BSTRIDE, in, xdec[pli], ydec[pli], dir,
                 &dirinit, var, pli, dlist, cdef_count, pri_strength,
-                sec_strength + (sec_strength == 3), damping, coeff_shift);
+                sec_strength, damping, coeff_shift);
             curr_mse = compute_cdef_dist_fn(
                 ref_buffer[pli], ref_stride[pli], tmp_dst, dlist, cdef_count,
                 bsize[pli], coeff_shift, row, col);

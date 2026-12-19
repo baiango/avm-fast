@@ -119,7 +119,7 @@ typedef struct TipSearchCtx {
   int sf[2];
   unsigned int generation;
   MV *mv;
-  int proj_ready;
+  uint8_t *row_ready;
   int width_valid;
   int width_blk_col_end;
   int width_unit_blk_size;
@@ -192,13 +192,38 @@ static int tip_search_ctx_prepare_width(TipSearchCtx *ctx,
 static void tip_search_ctx_free(TipSearchCtx *ctx) {
   if (ctx == NULL) return;
   avm_free(ctx->mv);
+  avm_free(ctx->row_ready);
   avm_free(ctx->width);
   avm_free(ctx);
 }
 
-// Allocate a scoped encoder/decoder TIP search context and build the read-only
-// projection pairs once. Returns NULL on invalid parameters or allocation
-// failure so callers can fall back to the uncached per-cell path.
+static void tip_search_ctx_build_proj_row(TipSearchCtx *ctx, int row) {
+  const TPL_MV_REF *const tpl_base =
+      ctx->tpl_mvs + (size_t)row * (size_t)ctx->stride;
+  MV *const proj_row =
+      ctx->mv + (size_t)row * (size_t)ctx->stride * 2;
+  const int sf0 = ctx->sf[0];
+  const int sf1 = ctx->sf[1];
+  for (int col = 0; col < ctx->cols; ++col) {
+    const TPL_MV_REF *const tpl = tpl_base + col;
+    MV *const proj = proj_row + (size_t)col * 2;
+    if (tpl->mfmv0.as_int != 0 && tpl->mfmv0.as_int != INVALID_MV) {
+      tip_get_mv_projection(&proj[0], tpl->mfmv0.as_mv, sf0);
+      tip_get_mv_projection(&proj[1], tpl->mfmv0.as_mv, sf1);
+    } else {
+      proj[0].row = INT32_MIN;
+      proj[0].col = 0;
+      proj[1].row = INT32_MIN;
+      proj[1].col = 0;
+    }
+  }
+  __atomic_store_n(&ctx->row_ready[row], (uint8_t)1, __ATOMIC_RELEASE);
+}
+
+// Allocate a scoped encoder/decoder TIP search context. Projection rows are
+// reserved here and built lazily by the first synthesis pass before their use.
+// Returns NULL on invalid parameters or allocation failure so callers can fall
+// back to the uncached per-cell path.
 void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride) {
   if (cm == NULL || cm->decoding || cm->tpl_mvs == NULL) return NULL;
   const int rows =
@@ -213,37 +238,22 @@ void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride) {
   memset(ctx, 0, sizeof(*ctx));
   const size_t need = cells * 2;
   ctx->mv = (MV *)avm_malloc(need * sizeof(*ctx->mv));
-  if (ctx->mv == NULL) {
+  ctx->row_ready = (uint8_t *)avm_malloc((size_t)rows);
+  if (ctx->mv == NULL || ctx->row_ready == NULL) {
+    avm_free(ctx->mv);
+    avm_free(ctx->row_ready);
     avm_free(ctx);
     return NULL;
   }
+  memset(ctx->row_ready, 0, (size_t)rows);
   const TIP *const tip_ref = &cm->tip_ref;
-  const TPL_MV_REF *const tpl_base = cm->tpl_mvs;
-  for (int row = 0; row < rows; ++row) {
-    for (int col = 0; col < cols; ++col) {
-      const TPL_MV_REF *const tpl = tpl_base + (size_t)row * mvs_stride + col;
-      MV *const proj = ctx->mv + ((size_t)row * mvs_stride + col) * 2;
-      if (tpl->mfmv0.as_int != 0 && tpl->mfmv0.as_int != INVALID_MV) {
-        tip_get_mv_projection(&proj[0], tpl->mfmv0.as_mv,
-                              tip_ref->ref_frames_offset_sf[0]);
-        tip_get_mv_projection(&proj[1], tpl->mfmv0.as_mv,
-                              tip_ref->ref_frames_offset_sf[1]);
-      } else {
-        proj[0].row = INT32_MIN;
-        proj[0].col = 0;
-        proj[1].row = INT32_MIN;
-        proj[1].col = 0;
-      }
-    }
-  }
-  ctx->tpl_mvs = tpl_base;
+  ctx->tpl_mvs = cm->tpl_mvs;
   ctx->rows = rows;
   ctx->cols = cols;
   ctx->stride = mvs_stride;
   ctx->sf[0] = tip_ref->ref_frames_offset_sf[0];
   ctx->sf[1] = tip_ref->ref_frames_offset_sf[1];
   ctx->generation = tip_search_field_generation(cm);
-  ctx->proj_ready = 1;
   return ctx;
 }
 
@@ -1226,8 +1236,16 @@ static void tip_setup_tip_frame_row_planes(
 
   const int step = (unit_blk_size >> TMVP_MI_SZ_LOG2);
   const int ctx_valid = tip_search_ctx_validate(search_ctx, cm, mvs_stride);
-  const int use_proj_cache =
-      ctx_valid && search_ctx->proj_ready && search_ctx->mv != NULL;
+  int use_proj_cache = 0;
+  if (ctx_valid && search_ctx->mv != NULL &&
+      search_ctx->row_ready != NULL && blk_row >= 0 &&
+      blk_row < search_ctx->rows) {
+    if (__atomic_load_n(&search_ctx->row_ready[blk_row], __ATOMIC_ACQUIRE) ==
+        0) {
+      tip_search_ctx_build_proj_row(search_ctx, blk_row);
+    }
+    use_proj_cache = 1;
+  }
   const int use_same_mv = is_tip_mv_refinement_disabled_for_unit_size_16x16(
       unit_blk_size, enable_tip_refinemv, cm->features.tip_frame_mode);
   const int use_width_cache =

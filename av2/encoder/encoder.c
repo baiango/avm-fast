@@ -5664,9 +5664,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
     cm->features.all_lossless = 0;
 
     ThreadData *const td = &cpi->td;
-    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
-                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
-                            0 /* copy_refined_mvs */);
+    tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
+                           td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                           0 /* copy_refined_mvs */, 0, av2_num_planes(cm), 1,
+                           tip_search_ctx);
 
     const int64_t rdmult =
         av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);

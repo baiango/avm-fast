@@ -168,10 +168,15 @@ static int reset(AVxWorker *const worker) {
   worker->had_error = 0;
   if (worker->status_ < OK) {
 #if CONFIG_MULTITHREAD
-    worker->impl_ = (AVxWorkerImpl *)avm_calloc(1, sizeof(*worker->impl_));
+    // Give each worker's private pthread state its own 128-byte-aligned span
+    // so unrelated pool workers cannot invalidate neighbouring runtime locks.
+    const size_t impl_size = (sizeof(AVxWorkerImpl) + 127u) & ~(size_t)127u;
+    worker->impl_ = (AVxWorkerImpl *)avm_memalign(128, impl_size);
     if (worker->impl_ == NULL) {
       return 0;
     }
+    memset(worker->impl_, 0, impl_size);
+    assert(((size_t)worker->impl_ & 127u) == 0);
     if (pthread_mutex_init(&worker->impl_->mutex_, NULL)) {
       goto Error;
     }

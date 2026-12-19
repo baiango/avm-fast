@@ -12,6 +12,8 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -101,6 +103,61 @@ static inline void intra_mlp_sobel8(const uint16_t *top, const uint16_t *mid,
 }
 #endif
 
+#if defined(__ARM_NEON)
+// Classify four regular gradients at once with a vector FP32 divide and
+// independent comparisons against the ordered slope cuts. Special axes,
+// diagonals and margin checks stay scalar and votes are committed in raster
+// order so floating-point accumulation is unchanged.
+static inline void intra_mlp_hog_add4(float *hog, float *hog_total,
+                                      const int *dxs, const int *dys) {
+  const int32x4_t vdx = vld1q_s32(dxs);
+  const int32x4_t vdy = vld1q_s32(dys);
+  const uint32x4_t ax = vabsq_s32(vdx);
+  const uint32x4_t ay = vabsq_s32(vdy);
+  const float32x4_t fax = vcvtq_f32_s32(vreinterpretq_s32_u32(ax));
+  const float32x4_t fay = vcvtq_f32_s32(vreinterpretq_s32_u32(ay));
+  const float32x4_t qv = vdivq_f32(fay, fax);
+  int32x4_t kv = vdupq_n_s32(0);
+  for (int i = 1; i < 16; i++) {
+    const uint32x4_t m = vcgeq_f32(qv, vdupq_n_f32(intra_mlp_hog_slope[i]));
+    kv = vsubq_s32(kv, vreinterpretq_s32_u32(m));
+  }
+  float qs[4];
+  int ks[4];
+  vst1q_f32(qs, qv);
+  vst1q_s32(ks, kv);
+  for (int i = 0; i < 4; i++) {
+    const int dx = dxs[i];
+    const int dy = dys[i];
+    if (dx == 0 && dy == 0) continue;
+    const int mag = abs(dx) + abs(dy);
+    *hog_total += mag;
+    if (dx == 0) {
+      hog[0] += mag / 2;
+      hog[31] += mag / 2;
+    } else {
+      const int axv = dx < 0 ? -dx : dx;
+      const int ayv = dy < 0 ? -dy : dy;
+      const int obtuse = (dx < 0) != (dy < 0);
+      int bin;
+      if (dy == 0) {
+        bin = dx > 0 ? 0 : 31;
+      } else if (axv == ayv) {
+        bin = obtuse ? 24 : 8;
+      } else if (axv > 16380 || ayv > 16380) {
+        bin = intra_mlp_hog_bin_ref(dx, dy);
+      } else if (qs[i] >= intra_mlp_hog_low[ks[i]] &&
+                 qs[i] < intra_mlp_hog_high[ks[i] + 1]) {
+        bin = obtuse ? 31 - ks[i] : ks[i];
+      } else {
+        bin = intra_mlp_hog_bin_ref(dx, dy);
+      }
+      hog[bin] += mag;
+    }
+  }
+}
+#endif
+
 static inline void intra_mlp_hog_add(float *hog, float *hog_total, int dx,
                                      int dy) {
   if (dx == 0 && dy == 0) return;
@@ -136,12 +193,48 @@ void intra_mode_mlp_prepare_features(
   const float pixel_norm = (float)((1 << bd) - 1);
   if (lut_idx >= 0) {
     avm_once(intra_mlp_init_norm_lut);
-    for (int r = 0; r < 8; r++) {
-      const int src_r = (r * bh) >> 3;
-      for (int c = 0; c < 8; c++) {
-        const int src_c = (c * bw) >> 3;
-        features[r * 8 + c] =
-            intra_mlp_norm_lut[lut_idx][src[src_r * src_stride + src_c]];
+    const float *const norm_lut = intra_mlp_norm_lut[lut_idx];
+    const int area = bw * bh;
+    if (bw == 4 && area > 32) {
+      // Four unique columns are each repeated twice by the nearest-neighbor
+      // mapping (c * 4) >> 3.
+      for (int r = 0; r < 8; r++) {
+        const int src_r = (r * bh) >> 3;
+        const uint16_t *const row = src + src_r * src_stride;
+        const float f0 = norm_lut[row[0]];
+        const float f1 = norm_lut[row[1]];
+        const float f2 = norm_lut[row[2]];
+        const float f3 = norm_lut[row[3]];
+        float *const dst = features + r * 8;
+        dst[0] = f0;
+        dst[1] = f0;
+        dst[2] = f1;
+        dst[3] = f1;
+        dst[4] = f2;
+        dst[5] = f2;
+        dst[6] = f3;
+        dst[7] = f3;
+      }
+    } else if (bh == 4 && area > 32) {
+      // Four unique rows are each repeated twice by (r * 4) >> 3.
+      for (int r = 0; r < 4; r++) {
+        const uint16_t *const row = src + r * src_stride;
+        float *const dst0 = features + (2 * r) * 8;
+        float *const dst1 = features + (2 * r + 1) * 8;
+        for (int c = 0; c < 8; c++) {
+          const int src_c = (c * bw) >> 3;
+          const float v = norm_lut[row[src_c]];
+          dst0[c] = v;
+          dst1[c] = v;
+        }
+      }
+    } else {
+      for (int r = 0; r < 8; r++) {
+        const int src_r = (r * bh) >> 3;
+        for (int c = 0; c < 8; c++) {
+          const int src_c = (c * bw) >> 3;
+          features[r * 8 + c] = norm_lut[src[src_r * src_stride + src_c]];
+        }
       }
     }
   } else {
@@ -180,6 +273,9 @@ void intra_mode_mlp_prepare_features(
   float *hog = &features[72];
   for (int i = 0; i < 32; i++) hog[i] = 0.0f;
   float hog_total = 0.1f;
+#if defined(__ARM_NEON)
+  int dxrow[128], dyrow[128];
+#endif
   for (int r = 1; r < bh - 1; r++) {
     const uint16_t *const top = src + (r - 1) * src_stride;
     const uint16_t *const mid = src + r * src_stride;
@@ -187,21 +283,43 @@ void intra_mode_mlp_prepare_features(
     int c = 1;
 #if defined(__ARM_NEON)
     if (bd <= 12) {
+      int n = 0;
       const int rem_base = bw - 9;
       for (; c + 7 <= bw - 2; c += 8) {
         int16_t dxs[8], dys[8];
         intra_mlp_sobel8(top, mid, bot, c, dxs, dys);
-        for (int k = 0; k < 8; k++)
-          intra_mlp_hog_add(hog, &hog_total, dxs[k], dys[k]);
+        for (int k = 0; k < 8; k++) {
+          dxrow[n] = dxs[k];
+          dyrow[n] = dys[k];
+          n++;
+        }
       }
       const int rem = (bw - 1) - c;
       if (rem > 0 && bw >= 16) {
         int16_t dxs[8], dys[8];
         intra_mlp_sobel8(top, mid, bot, rem_base, dxs, dys);
-        for (int k = 8 - rem; k < 8; k++)
-          intra_mlp_hog_add(hog, &hog_total, dxs[k], dys[k]);
+        for (int k = 8 - rem; k < 8; k++) {
+          dxrow[n] = dxs[k];
+          dyrow[n] = dys[k];
+          n++;
+        }
         c = bw - 1;
       }
+      for (; c < bw - 1; c++) {
+        const int dx = (int)top[c + 1] + 2 * (int)mid[c + 1] + (int)bot[c + 1] -
+                       (int)top[c - 1] - 2 * (int)mid[c - 1] - (int)bot[c - 1];
+        const int dy = (int)bot[c - 1] + 2 * (int)bot[c] + (int)bot[c + 1] -
+                       (int)top[c - 1] - 2 * (int)top[c] - (int)top[c + 1];
+        dxrow[n] = dx;
+        dyrow[n] = dy;
+        n++;
+      }
+      int k = 0;
+      for (; k + 4 <= n; k += 4)
+        intra_mlp_hog_add4(hog, &hog_total, dxrow + k, dyrow + k);
+      for (; k < n; k++)
+        intra_mlp_hog_add(hog, &hog_total, dxrow[k], dyrow[k]);
+      continue;
     }
 #endif
     for (; c < bw - 1; c++) {

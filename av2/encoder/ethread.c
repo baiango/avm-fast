@@ -343,6 +343,19 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
                                    int cancel_fanout) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
+  // With unit distance and multiple columns, every reader requires progress
+  // >= 1, so progress 0 cannot release any waiter. Omit that publication but
+  // keep the blocked-producer QoS check. Width 1 c==0 is terminal below.
+  if (!cancel_fanout && nsync == 1 && cols > 1 && c == 0) {
+#if defined(__APPLE__)
+    int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
+    const int threshold = __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
+    if (threshold != 0) {
+      row_mt_qos_promote_if_blocked(row_mt_sync, r);
+    }
+#endif
+    return;
+  }
   int cur;
   // Only signal when there are enough encoded blocks for next row to run.
   int sig = 1;

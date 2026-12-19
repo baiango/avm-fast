@@ -282,6 +282,12 @@ typedef enum {
   LFMT_KIND_FRAME_FILTER_COST = 1,
 } LfmtKind;
 
+typedef struct {
+  int num_feat;
+  int tap_shift;
+  int tap_qstep;
+} LfmtDistortionParams;
+
 typedef struct LfmtJob {
   const LfmtUnit *units;
   int num_units;
@@ -294,6 +300,7 @@ typedef struct LfmtJob {
   const RestorationUnitInfo *cost_rui;
   double *cost_array;
   int cost_fill_stat_distortion;
+  LfmtDistortionParams cost_dist_params;
   int64_t cost_bits_none;
   int64_t cost_bits_wienerns;
   // Frame-filter cost pass: prefix sum of predicted per-unit work and the
@@ -4049,7 +4056,8 @@ static double get_scaled_filter_distortion(const RstUnitStats *stats,
 static AVM_INLINE void update_cost_one_unit(
     RestSearchCtxt *rsc, RestorationUnitInfo *rui, RstUnitStats *unit_stats_ptr,
     int stat_slot, int64_t bits_none, int64_t bits_wienerns,
-    int fill_stat_distortion, double *work_cost_array, LfmtUnitCost *out) {
+    int fill_stat_distortion, const LfmtDistortionParams *dist_params,
+    double *work_cost_array, LfmtUnitCost *out) {
   int64_t distortion = INT64_MAX;
   int64_t distortion_none = 0;
   if (!rsc->rusi[unit_stats_ptr->ru_idx].bru_unit_skipped) {
@@ -4079,11 +4087,9 @@ static AVM_INLINE void update_cost_one_unit(
     unit_stats_ptr->weight = RU_ON_WEIGHT;
 
     if (fill_stat_distortion) {
-      const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
-          rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
-      const int num_feat = nsfilter_params->ncoeffs;
-      const int tap_shift = nsfilter_params->nsfilter_config.prec_bits;
-      const int tap_qstep = 1 << tap_shift;
+      const int num_feat = dist_params->num_feat;
+      const int tap_shift = dist_params->tap_shift;
+      const int tap_qstep = dist_params->tap_qstep;
       const double scaled_distortion = get_scaled_filter_distortion(
           unit_stats_ptr, &rui->wienerns_info, num_feat, tap_qstep);
       out->stat_distortion =
@@ -4188,19 +4194,16 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
         (RstUnitStats *)job->base->wienerns_stats->data + slot;
     update_cost_one_unit(scratch, &rui, unit_stats_ptr, slot,
                          job->cost_bits_none, job->cost_bits_wienerns,
-                         job->cost_fill_stat_distortion, job->cost_array,
-                         &job->cost_unit_results[slot]);
+                         job->cost_fill_stat_distortion, &job->cost_dist_params,
+                         job->cost_array, &job->cost_unit_results[slot]);
   }
   return 1;
 }
 
-static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
-                                              RestorationUnitInfo *rui,
-                                              double *work_cost_array,
-                                              int fill_stat_distortion,
-                                              int64_t bits_none,
-                                              int64_t bits_wienerns,
-                                              int active_threads) {
+static RdResults lfmt_update_cost_and_weights(
+    RestSearchCtxt *rsc, RestorationUnitInfo *rui, double *work_cost_array,
+    int fill_stat_distortion, int64_t bits_none, int64_t bits_wienerns,
+    int active_threads, const LfmtDistortionParams *dist_params) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   const int nthreads = active_threads;
   assert(nthreads >= 2 && nthreads <= MAX_NUM_THREADS);
@@ -4232,9 +4235,7 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   LfmtUnitCost *unit_results = rsc->lfmt_cost_unit_results;
   const RstUnitStats *stats =
       (const RstUnitStats *)rsc->wienerns_stats->data;
-  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
-      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
-  const int num_feat = nsfilter_params->ncoeffs;
+  const int num_feat = dist_params->num_feat;
   if (!rsc->lfmt_cost_prefix_valid ||
       rsc->lfmt_cost_prefix_plane != rsc->plane ||
       rsc->lfmt_cost_prefix_width != rsc->plane_width ||
@@ -4273,6 +4274,7 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   job.cost_rui = rui;
   job.cost_array = work_cost_array;
   job.cost_fill_stat_distortion = fill_stat_distortion;
+  job.cost_dist_params = *dist_params;
   job.cost_bits_none = bits_none;
   job.cost_bits_wienerns = bits_wienerns;
   job.cost_prefix = prefix;
@@ -4349,6 +4351,13 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
   const int64_t bits_wienerns =
       use_rate ? rsc->x->mode_costs.wienerns_restore_cost[1] : 0;
 
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  LfmtDistortionParams dist_params;
+  dist_params.num_feat = nsfilter_params->ncoeffs;
+  dist_params.tap_shift = nsfilter_params->nsfilter_config.prec_bits;
+  dist_params.tap_qstep = 1 << dist_params.tap_shift;
+
   RdResults results = { 0 };
   const int num_slots = (int)rsc->wienerns_stats->size;
   if (rsc->lfmt_nthreads > 1 && num_slots > 1) {
@@ -4356,7 +4365,7 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
     if (active > 1) {
       return lfmt_update_cost_and_weights(rsc, rui, work_cost_array,
                                           fill_stat_distortion, bits_none,
-                                          bits_wienerns, active);
+                                          bits_wienerns, active, &dist_params);
     }
   }
   int stat_slot = -1;
@@ -4365,8 +4374,8 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
     RstUnitStats *unit_stats_ptr = (RstUnitStats *)(unit_stats.pointer);
     LfmtUnitCost unit_cost;
     update_cost_one_unit(rsc, rui, unit_stats_ptr, stat_slot, bits_none,
-                         bits_wienerns, fill_stat_distortion, work_cost_array,
-                         &unit_cost);
+                         bits_wienerns, fill_stat_distortion, &dist_params,
+                         work_cost_array, &unit_cost);
     rd_results_add(&results, &unit_cost);
   }
   return results;

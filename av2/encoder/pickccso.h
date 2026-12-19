@@ -136,6 +136,8 @@ typedef struct {
   int *reuse_class_err_slab;  // backs reuse_total_class_err
   int *reuse_class_cnt_slab;  // backs reuse_total_class_cnt
   uint64_t *training_dist_block;
+  uint16_t *rec_fu_min;
+  uint16_t *rec_fu_max;
   bool *filter_control;
   bool *best_filter_control;
   bool *final_filter_control;

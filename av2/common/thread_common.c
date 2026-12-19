@@ -1118,6 +1118,95 @@ static int tip_row_worker(void *arg1, void *arg2) {
   return 1;
 }
 
+#define TIP_ENC_MAX_ROW_WEIGHTS 1024
+
+// Encoder-only row band planner. Plans contiguous full-row bands from exact
+// same-MV prediction-unit run counts so heavy rows stay singleton bands; falls
+// back to equal bands when counts are unavailable (e.g. MV refinement paths).
+int av2_tip_enc_plan_row_bands(const AV2_COMMON *cm, int unit_blk_size,
+                               int max_allow_blk_size, int num_rows, int step,
+                               int mvs_cols, int num_workers, int *band_start,
+                               int *band_end, int max_bands) {
+  if (cm == NULL || num_rows <= 0 || step <= 0 || mvs_cols <= 0 ||
+      band_start == NULL || band_end == NULL || max_bands <= 0) {
+    return 0;
+  }
+  if (max_bands > num_rows) max_bands = num_rows;
+  if (max_bands <= 0) return 0;
+  int use_counts = is_tip_mv_refinement_disabled_for_unit_size_16x16(
+                       unit_blk_size, cm->seq_params.enable_tip_refinemv,
+                       cm->features.tip_frame_mode) &&
+                   cm->tpl_mvs_rows != NULL &&
+                   num_rows <= TIP_ENC_MAX_ROW_WEIGHTS;
+  int weights[TIP_ENC_MAX_ROW_WEIGHTS];
+  int total_weight = 0;
+  if (use_counts) {
+    const int mvs_rows =
+        ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+    if (mvs_rows <= 0) {
+      use_counts = 0;
+    } else {
+      for (int i = 0; i < num_rows; ++i) {
+        const int blk_row = i * step;
+        if (blk_row >= mvs_rows) {
+          use_counts = 0;
+          break;
+        }
+        const TPL_MV_REF *const tpl_row = cm->tpl_mvs_rows[blk_row];
+        int col = 0;
+        int count = 0;
+        while (col < mvs_cols) {
+          const int w = get_tip_block_width_with_same_mv(
+              cm, tpl_row, unit_blk_size, col, mvs_cols,
+              max_allow_blk_size);
+          int adv = w >> TMVP_MI_SZ_LOG2;
+          if (adv <= 0) adv = step;
+          col += adv;
+          ++count;
+        }
+        weights[i] = count > 0 ? count : 1;
+        total_weight += weights[i];
+      }
+      if (total_weight <= 0) use_counts = 0;
+    }
+  }
+  if (!use_counts) {
+    int nbands = max_bands;
+    if (nbands > num_rows) nbands = num_rows;
+    const int target = AVMMAX(1, num_workers * 3);
+    if (nbands > target) nbands = target;
+    for (int b = 0; b < nbands; ++b) {
+      band_start[b] = (int)(((int64_t)b * num_rows) / nbands);
+      band_end[b] = (int)(((int64_t)(b + 1) * num_rows) / nbands);
+    }
+    return nbands;
+  }
+  int target_bands = AVMMAX(1, num_workers * 3);
+  if (target_bands > max_bands) target_bands = max_bands;
+  if (target_bands > num_rows) target_bands = num_rows;
+  const int target_weight =
+      AVMMAX(1, (total_weight + target_bands - 1) / target_bands);
+  int b = 0;
+  int i = 0;
+  while (i < num_rows) {
+    const int start = i;
+    int j = i + 1;
+    if (b < max_bands - 1 && weights[i] <= target_weight) {
+      int acc = weights[i];
+      while (j < num_rows && acc + weights[j] <= target_weight) {
+        acc += weights[j];
+        ++j;
+      }
+    }
+    if (b == max_bands - 1) j = num_rows;
+    band_start[b] = start;
+    band_end[b] = j;
+    ++b;
+    i = j;
+  }
+  return b;
+}
+
 // Generates TIP row job list
 static void enqueue_tip_jobs(AV2TipSync *const tip_sync, int mvs_rows,
                              int step) {

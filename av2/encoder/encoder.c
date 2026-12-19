@@ -5300,6 +5300,12 @@ void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm,
                              CONV_BUF_TYPE *tmp_conv_dst,
                              CalcSubpelParamsFunc calc_subpel_params_func,
                              int copy_refined_mvs);
+int av2_tip_enc_plan_row_bands(const AV2_COMMON *cm, int unit_blk_size,
+                               int max_allow_blk_size, int num_rows, int step,
+                               int mvs_cols, int num_workers, int *band_start,
+                               int *band_end, int max_bands);
+
+#define TIP_MAX_ROW_BANDS 1024
 
 static INLINE bool allow_tip_direct_output(AV2_COMMON *const cm) {
   if (!frame_is_intra_only(cm) && cm->seq_params.enable_tip == 1 &&
@@ -5342,7 +5348,10 @@ typedef struct TipRowJob {
   int step;
   int num_rows;
   TipEncWorker *workers;
-  int next_row_index;
+  const int *band_start;
+  const int *band_end;
+  int num_bands;
+  int next_band;
 } TipRowJob;
 
 static void tip_enc_lfmt_qos(void) {
@@ -5419,18 +5428,20 @@ static int tip_row_worker_hook(void *arg1, void *arg2) {
   TipRowJob *const job = wa->job;
   TipEncWorker *const tw = &job->workers[wa->index];
   TIPWorkerData *const wd = &tw->wd;
-  const int limit = job->num_rows - 1;
+  const int band_limit = job->num_bands - 1;
   for (;;) {
-    const int idx =
-        __atomic_fetch_add(&job->next_row_index, 1, __ATOMIC_RELAXED);
-    if (idx >= limit) break;
-    const int blk_row = idx * job->step;
-    av2_tip_setup_tip_frame_row_ctx(
-        job->search_ctx, job->cm, &wd->xd, blk_row, 0, job->mvs_rows,
-        job->mvs_cols, job->mvs_cols, job->unit_blk_size,
-        MAX_BLOCK_SIZE_WITH_SAME_MV, NULL, wd->tmp_conv_dst,
-        job->calc_subpel_params_func, job->copy_refined_mvs, job->plane_start,
-        job->plane_end);
+    const int band =
+        __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (band >= band_limit) break;
+    for (int r = job->band_start[band]; r < job->band_end[band]; ++r) {
+      const int blk_row = r * job->step;
+      av2_tip_setup_tip_frame_row_ctx(
+          job->search_ctx, job->cm, &wd->xd, blk_row, 0, job->mvs_rows,
+          job->mvs_cols, job->mvs_cols, job->unit_blk_size,
+          MAX_BLOCK_SIZE_WITH_SAME_MV, NULL, wd->tmp_conv_dst,
+          job->calc_subpel_params_func, job->copy_refined_mvs,
+          job->plane_start, job->plane_end);
+    }
   }
   return 1;
 }
@@ -5469,6 +5480,18 @@ static void tip_enc_setup_frame_mt(
     }
     team->xd_initialized = 1;
   }
+  int band_start[TIP_MAX_ROW_BANDS];
+  int band_end[TIP_MAX_ROW_BANDS];
+  const int num_bands = av2_tip_enc_plan_row_bands(
+      cm, unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, num_rows, step,
+      mvs_cols, team->num_aux + 1, band_start, band_end,
+      TIP_MAX_ROW_BANDS);
+  if (num_bands <= 0) {
+    av2_setup_tip_frame_plane_range_ctx(
+        search_ctx, cm, xd, mc_buf, tmp_conv_dst, calc_subpel_params_func,
+        copy_refined_mvs, plane_start, plane_end, extend_borders);
+    return;
+  }
   TipRowJob job;
   memset(&job, 0, sizeof(job));
   job.cm = cm;
@@ -5483,9 +5506,12 @@ static void tip_enc_setup_frame_mt(
   job.step = step;
   job.num_rows = num_rows;
   job.workers = team->workers;
-  job.next_row_index = 0;
+  job.band_start = band_start;
+  job.band_end = band_end;
+  job.num_bands = num_bands;
+  job.next_band = 0;
 
-  const int n_launch = AVMMIN(team->num_aux, num_rows - 1);
+  const int n_launch = AVMMIN(team->num_aux, num_bands - 1);
   TipRowWorkerArg args[MAX_NUM_THREADS];
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   for (int i = 0; i < n_launch; ++i) {
@@ -5497,11 +5523,14 @@ static void tip_enc_setup_frame_mt(
     worker->data2 = NULL;
     winterface->launch(worker);
   }
-  const int last_row = (num_rows - 1) * step;
-  av2_tip_setup_tip_frame_row_ctx(
-      search_ctx, cm, xd, last_row, 0, mvs_rows, mvs_cols, mvs_cols,
-      unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, mc_buf, tmp_conv_dst,
-      calc_subpel_params_func, copy_refined_mvs, plane_start, plane_end);
+  const int last_band = num_bands - 1;
+  for (int r = band_start[last_band]; r < band_end[last_band]; ++r) {
+    const int blk_row = r * step;
+    av2_tip_setup_tip_frame_row_ctx(
+        search_ctx, cm, xd, blk_row, 0, mvs_rows, mvs_cols, mvs_cols,
+        unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, mc_buf, tmp_conv_dst,
+        calc_subpel_params_func, copy_refined_mvs, plane_start, plane_end);
+  }
   for (int i = 0; i < n_launch; ++i) {
     if (!winterface->sync(&team->aux_workers[i])) {
       assert(0 && "TIP synthesis worker failed");

@@ -201,9 +201,13 @@ static void od_ec_encode_q15(od_ec_enc *enc, unsigned fl, unsigned fh, int s,
   assert(7 - EC_PROB_SHIFT - CDF_SHIFT >= 0);
   if (fl < CDF_PROB_TOP) {
     u = od_ec_prob_scale(fl, r, s - 1, nsyms);
-    v = od_ec_prob_scale(fh, r, s, nsyms);
     l += r - u;
-    r = u - v;
+    if (s == nsyms - 1 && fh == 0) {
+      r = u;
+    } else {
+      v = od_ec_prob_scale(fh, r, s, nsyms);
+      r = u - v;
+    }
   } else {
     v = od_ec_prob_scale(fh, r, s, nsyms);
     r -= v;

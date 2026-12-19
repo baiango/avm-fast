@@ -1203,8 +1203,26 @@ static void inv_stxfm_split(const tran_low_t *coeff_in, tran_low_t *coeff_out,
     tran_low_t *tmp = buf0;
     const tran_low_t *src = coeff_in;
 
-    int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
-    for (int r = 0; r < reduced_width; r++) {
+    const int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
+    const int st_size_class =
+        (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)
+            ? 1
+        : (width >= 8 && height >= 8)
+            ? (txfm_param->primary_tx_type == DCT_DCT ? 2 : 3)
+            : 0;
+    const int reduced_height =
+        (st_size_class == 0) ? IST_4x4_HEIGHT
+        : (st_size_class == 1)
+            ? IST_8x8_HEIGHT_RED
+            : ((st_size_class == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
+#if defined(__ARM_NEON)
+    // The Arm C kernel consumes only reduced_height inputs (8, 20 or 32).
+    const int gather_count = reduced_height;
+#else
+    // Keep the padded input semantics expected by other runtime targets.
+    const int gather_count = reduced_width;
+#endif
+    for (int r = 0; r < gather_count; r++) {
       // Align scan order of IST with primary transform scan order
       *tmp = src[scan[r]];
       tmp++;
@@ -1239,12 +1257,6 @@ static void inv_stxfm_split(const tran_low_t *coeff_in, tran_low_t *coeff_out,
       scan_order_out = (sb_size == 4) ? stx_scan_orders_4x4[log2width - 2]
                                       : stx_scan_orders_8x8[log2width - 2];
     }
-    const int st_size_class =
-        (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)
-            ? 1
-        : (width >= 8 && height >= 8)
-            ? (txfm_param->primary_tx_type == DCT_DCT ? 2 : 3)
-            : 0;
     inv_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class, txfm_param->bd);
     tmp = buf1;
     tran_low_t *const dst_ptr = coeff_out;

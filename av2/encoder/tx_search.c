@@ -5259,6 +5259,89 @@ void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
   }
 }
 
+static int r4_44_level(void) {
+  static int level = -1;
+  if (level < 0) {
+    const char *const e = getenv("AV2_R4_44");
+    level = e ? atoi(e) : 0;
+    if (level < 0) level = 0;
+  }
+  return level;
+}
+
+static unsigned long long r4_44_eliminated;
+static unsigned long long r4_44_stats_tested;
+static unsigned long long r4_44_false;
+static int r4_44_report_registered;
+static void r4_44_report(void) {
+  fprintf(stderr, "r4_44: eliminated=%llu stats=%llu false=%llu\n",
+          r4_44_eliminated, r4_44_stats_tested, r4_44_false);
+}
+
+static bool r4_44_chroma_proxy_rejects(const AV2_COMP *cpi, MACROBLOCK *x,
+                                       const MB_MODE_INFO *mbmi,
+                                       int64_t budget) {
+  const AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  if (xd->lossless[mbmi->segment_id]) return false;
+  int64_t proxy_dist = 0;
+  int sampled_planes = 0;
+  for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+    const struct macroblockd_plane *const pd = &xd->plane[plane];
+    const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
+        xd, mbmi, plane, pd->subsampling_x, pd->subsampling_y);
+    const int bw = block_size_wide[plane_bsize];
+    const int bh = block_size_high[plane_bsize];
+    int vw = 0, vh = 0;
+    get_visible_dimensions(xd, plane, 0, 0, bw, bh, cm->width, cm->height,
+                           &vw, &vh);
+    if (vw < 4 || vh < 4) continue;
+    const int qw = vw >> 1;
+    const int qh = vh >> 1;
+    if (qw < 4 || qh < 4) continue;
+    int vals[64];
+    int n = 0;
+    const int sstride = x->plane[plane].src.stride;
+    const int dstride = pd->dst.stride;
+    const uint16_t *const src_base = x->plane[plane].src.buf;
+    const uint16_t *const dst_base = pd->dst.buf;
+    for (int qy = 0; qy < 2; ++qy) {
+      for (int qx = 0; qx < 2; ++qx) {
+        const int sx = qx * qw + ((qw - 4) >> 1);
+        const int sy = qy * qh + ((qh - 4) >> 1);
+        if (sx + 4 > vw || sy + 4 > vh) continue;
+        for (int y = 0; y < 4; ++y) {
+          const uint16_t *const s = src_base + (size_t)(sy + y) * sstride + sx;
+          const uint16_t *const d = dst_base + (size_t)(sy + y) * dstride + sx;
+          for (int xx = 0; xx < 4; ++xx) {
+            const int diff = (int)s[xx] - (int)d[xx];
+            vals[n++] = diff < 0 ? -diff : diff;
+          }
+        }
+      }
+    }
+    if (n <= 0) continue;
+    for (int i = 1; i < n; ++i) {
+      const int v = vals[i];
+      int j = i - 1;
+      while (j >= 0 && vals[j] > v) {
+        vals[j + 1] = vals[j];
+        --j;
+      }
+      vals[j + 1] = v;
+    }
+    const int med = vals[(n - 1) >> 1];
+    const int64_t raw = (int64_t)med * med * (int64_t)vw * vh;
+    const int64_t dist8 = ROUND_POWER_OF_TWO(raw, (xd->bd - 8) * 2);
+    proxy_dist += dist8 << 4;
+    sampled_planes++;
+  }
+  if (sampled_planes == 0 || proxy_dist <= 0) return false;
+  if (budget > (INT64_MAX >> 1)) return false;
+  const int64_t proxy_rd = RDCOST(x->rdmult, 0, proxy_dist);
+  return proxy_rd > budget + budget;
+}
+
 int av2_txfm_search(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
                     RD_STATS *rd_stats, RD_STATS *rd_stats_y,
                     RD_STATS *rd_stats_uv, int mode_rate,
@@ -5342,8 +5425,37 @@ int av2_txfm_search(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
       ref_best_chroma_rd = (ref_best_chroma_rd -
                             AVMMIN(non_skip_txfm_rdcosty, skip_txfm_rdcosty));
     }
+    const int r4_level = r4_44_level();
+    bool r4_44_proxy_reject = false;
+    if (r4_level > 0 && !frame_is_kf_gf_arf(cpi) &&
+        is_inter_block(mbmi, xd->tree_type) &&
+        !xd->lossless[mbmi->segment_id] && ref_best_rd != INT64_MAX &&
+        ref_best_chroma_rd > 0 && ref_best_chroma_rd < ref_best_rd / 10) {
+      if (!r4_44_report_registered) {
+        r4_44_report_registered = 1;
+        atexit(r4_44_report);
+      }
+      r4_44_proxy_reject =
+          r4_44_chroma_proxy_rejects(cpi, x, mbmi, ref_best_chroma_rd);
+      if (r4_44_proxy_reject && r4_level == 1) {
+        r4_44_eliminated++;
+        av2_invalid_rd_stats(rd_stats_uv);
+        return 0;
+      }
+    }
     const int is_cost_valid_uv =
         av2_txfm_uvrd(cpi, x, rd_stats_uv, ref_best_chroma_rd);
+    if (r4_level >= 2 && r4_44_proxy_reject) {
+      r4_44_eliminated++;
+      r4_44_stats_tested++;
+      if (is_cost_valid_uv) {
+        const int64_t exact_rd =
+            RDCOST(x->rdmult, rd_stats_uv->rate, rd_stats_uv->dist);
+        const int64_t exact_skip = RDCOST(x->rdmult, 0, rd_stats_uv->sse);
+        if (AVMMIN(exact_rd, exact_skip) <= ref_best_chroma_rd)
+          r4_44_false++;
+      }
+    }
     if (!is_cost_valid_uv) return 0;
     av2_merge_rd_stats(rd_stats, rd_stats_uv);
   }

@@ -4003,6 +4003,100 @@ exit_loops:
                       best_unfiltered_cost < ctx->final.filtered_cost);
 }
 
+typedef struct {
+  const uint16_t *src_buf[MAX_MB_PLANE];
+  int src_stride[MAX_MB_PLANE];
+  const uint16_t *rec_buf[MAX_MB_PLANE];
+  int rec_stride[MAX_MB_PLANE];
+  uint16_t *org_dst[MAX_MB_PLANE];
+  uint16_t *rec_dst[MAX_MB_PLANE];
+  int width[MAX_MB_PLANE];
+  int height[MAX_MB_PLANE];
+  int plane_row_offset[MAX_MB_PLANE + 1];
+  int dst_stride;
+  int num_planes;
+  int total_rows;
+  int starts[MAX_NUM_THREADS + 1];
+} CcsoStageArg;
+
+static void ccso_stage_planes_rows(void *argp, int worker, int nthreads) {
+  (void)nthreads;
+  const CcsoStageArg *arg = (const CcsoStageArg *)argp;
+  const int g0 = arg->starts[worker];
+  const int g1 = arg->starts[worker + 1];
+  int plane = 0;
+  for (int g = g0; g < g1; ++g) {
+    while (plane + 1 < arg->num_planes &&
+           g >= arg->plane_row_offset[plane + 1]) {
+      plane++;
+    }
+    const int row = g - arg->plane_row_offset[plane];
+    const int width = arg->width[plane];
+    av2_copy_array(arg->org_dst[plane] + (int64_t)row * arg->dst_stride,
+                   arg->src_buf[plane] + (int64_t)row * arg->src_stride[plane],
+                   width);
+    av2_copy_array(arg->rec_dst[plane] + (int64_t)row * arg->dst_stride,
+                   arg->rec_buf[plane] + (int64_t)row * arg->rec_stride[plane],
+                   width);
+  }
+}
+
+void av2_ccso_stage_planes_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
+                                MACROBLOCKD *xd) {
+  CcsoStageArg arg;
+  memset(&arg, 0, sizeof(arg));
+  const int num_planes = av2_num_planes(cm);
+  arg.num_planes = num_planes;
+  arg.dst_stride = xd->plane[AVM_PLANE_Y].dst.width;
+  const YV12_BUFFER_CONFIG *const src = cpi->source;
+  int total_rows = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    arg.plane_row_offset[plane] = total_rows;
+    arg.src_buf[plane] = src->buffers[plane];
+    arg.src_stride[plane] = src->strides[plane == AVM_PLANE_Y ? 0 : 1];
+    arg.rec_buf[plane] = xd->plane[plane].dst.buf;
+    arg.rec_stride[plane] = xd->plane[plane].dst.stride;
+    arg.org_dst[plane] = cpi->ccso_org_uv[plane];
+    arg.rec_dst[plane] = cpi->ccso_rec_uv[plane];
+    arg.width[plane] = xd->plane[plane].dst.width;
+    arg.height[plane] = xd->plane[plane].dst.height;
+    total_rows += arg.height[plane];
+  }
+  arg.plane_row_offset[num_planes] = total_rows;
+  arg.total_rows = total_rows;
+  if (total_rows == 0) return;
+  CcsoCtx *const ctx = &cpi->ccso_ctx;
+  ctx->lfmt_threads_req = av2_lfmt_num_workers(cpi);
+  ctx->lfmt_workers = av2_lfmt_pool_get(cpi, ctx->lfmt_threads_req);
+  ccso_lfmt_init(ctx);
+  int nthreads = ctx->lfmt_nthreads;
+  if (nthreads > total_rows) nthreads = total_rows;
+  if (nthreads < 1) nthreads = 1;
+  int64_t total_cost = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    total_cost += (int64_t)arg.width[plane] * arg.height[plane];
+  }
+  arg.starts[0] = 0;
+  int next = 0;
+  int64_t cum = 0;
+  int g = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    for (int row = 0; row < arg.height[plane]; ++row, ++g) {
+      cum += arg.width[plane];
+      while (next + 1 < nthreads && total_cost > 0 &&
+             cum * nthreads >= total_cost * (next + 1)) {
+        next++;
+        arg.starts[next] = g + 1;
+      }
+    }
+  }
+  while (next < nthreads) {
+    next++;
+    arg.starts[next] = total_rows;
+  }
+  ccso_lfmt_run(ctx, ccso_stage_planes_rows, &arg, nthreads);
+}
+
 void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi, YV12_BUFFER_CONFIG *frame,
                                MACROBLOCKD *xd, const uint16_t *ext_rec_y) {
   AV2_COMMON *const cm = &cpi->common;

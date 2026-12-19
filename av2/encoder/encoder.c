@@ -4522,29 +4522,10 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
             avm_malloc(sizeof(*cpi->ccso_org_uv[plane]) * plane_size));
         cpi->ccso_uv_size[plane] = plane_size;
       }
-
-      // Copy original and reconstructed samples for this plane.
-      const YV12_BUFFER_CONFIG *src = cpi->source;
-      uint16_t *rec_buffer = xd->plane[plane].dst.buf;
-      uint16_t *src_cpy = cpi->ccso_org_uv[plane];
-      uint16_t *rec_cpy = cpi->ccso_rec_uv[plane];
-      const int pic_height = xd->plane[plane].dst.height;
-      const int pic_width = xd->plane[plane].dst.width;
-      const int rec_stride = xd->plane[plane].dst.stride;
-      uint16_t *src_buffer = src->buffers[plane];
-      int src_stride = src->strides[plane == AVM_PLANE_Y ? 0 : 1];
-
-      for (int r = 0; r < pic_height; ++r) {
-        av2_copy_array(src_cpy, src_buffer, pic_width);
-        src_buffer += src_stride;
-
-        av2_copy_array(rec_cpy, rec_buffer, pic_width);
-        rec_buffer += rec_stride;
-
-        rec_cpy += ccso_stride;
-        src_cpy += ccso_stride;
-      }
     }
+    extern void av2_ccso_stage_planes_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
+                                           MACROBLOCKD *xd);
+    av2_ccso_stage_planes_lfmt(cpi, cm, xd);
     av2_ccso_search(cpi, ext_rec_y, cpi->ccso_rec_uv, cpi->ccso_org_uv,
                     cpi->error_resilient_frame_seen,
                     cpi->sf.lpf_sf.early_terminate_ccso_search_by_cost,

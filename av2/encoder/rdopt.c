@@ -709,6 +709,123 @@ static AVM_INLINE void fill_ref_pred_contexts(
   }
 }
 
+typedef struct {
+  uint8_t i;
+  uint8_t self_same;
+  uint8_t ref0_bit;
+  uint8_t self_has_ref1;
+  uint8_t n_mid;
+  uint8_t mid_j[INTER_REFS_PER_FRAME];
+  uint8_t mid_bt[INTER_REFS_PER_FRAME];
+  int8_t last_j;
+  int8_t kill_j;
+} CompRefPlanRow;
+
+typedef struct {
+  const AV2_COMMON *cm;
+  unsigned int frame_number;
+  int reference_mode;
+  int bru_enabled;
+  int bru_update_ref_idx;
+  int num_total_refs;
+  int num_same_ref_compound;
+  uint32_t dist_sign_mask;
+  int valid;
+  uint8_t ref0_zero_active[INTER_REFS_PER_FRAME];
+  int num_rows;
+  CompRefPlanRow rows[RANKED_REF0_TO_PRUNE];
+} CompRefPlan;
+
+static _Thread_local CompRefPlan g_comp_ref_plan;
+
+static void build_comp_ref_plan(CompRefPlan *plan, const AV2_COMMON *cm) {
+  const RefFramesInfo *const rfi = &cm->ref_frames_info;
+  const int n_refs = rfi->num_total_refs;
+  const int num_same = rfi->num_same_ref_compound;
+  const int use_same = num_same > 0;
+  const int bru = cm->bru.enabled;
+  const int bru_ref = cm->bru.update_ref_idx;
+  uint32_t sign_mask = 0;
+  for (int j = 0; j < n_refs; j++) {
+    if (rfi->ref_frame_distance[j] >= 0) sign_mask |= (uint32_t)1 << j;
+  }
+  plan->cm = cm;
+  plan->frame_number = cm->current_frame.frame_number;
+  plan->reference_mode = (int)cm->current_frame.reference_mode;
+  plan->bru_enabled = bru;
+  plan->bru_update_ref_idx = bru_ref;
+  plan->num_total_refs = n_refs;
+  plan->num_same_ref_compound = num_same;
+  plan->dist_sign_mask = sign_mask;
+  for (int j = 0; j < n_refs; j++) {
+    const int implicit_ref0 = j >= RANKED_REF0_TO_PRUNE - 1 ||
+                              (j >= n_refs - 2 && j >= num_same);
+    plan->ref0_zero_active[j] =
+        (uint8_t)(!(bru && j == bru_ref) && !implicit_ref0);
+  }
+  int nrows = 0;
+  for (int i = 0; i < n_refs + use_same - 1; i++) {
+    if (i >= RANKED_REF0_TO_PRUNE) break;
+    if (bru && i == bru_ref) continue;
+    if (i == n_refs - 1 && i >= num_same) break;
+    if (nrows >= RANKED_REF0_TO_PRUNE) break;
+    CompRefPlanRow *const row = &plan->rows[nrows++];
+    row->i = (uint8_t)i;
+    const int self_same = i < num_same;
+    const int implicit_ref0_bit =
+        i >= RANKED_REF0_TO_PRUNE - 1 ||
+        (i < num_same && i + 1 >= num_same && i >= n_refs - 2);
+    const int implicit_ref0_ref1_bits = i >= n_refs - 2 && i >= num_same;
+    row->self_same = (uint8_t)self_same;
+    row->ref0_bit =
+        (uint8_t)(!implicit_ref0_bit && !implicit_ref0_ref1_bits);
+    row->self_has_ref1 = (uint8_t)(self_same && i < n_refs - 1);
+    int nmid = 0;
+    int8_t last_j = -1;
+    int8_t kill_j = -1;
+    const int di = rfi->ref_frame_distance[i] >= 0;
+    for (int j = i + 1; j < n_refs; j++) {
+      if (j < n_refs - 1) {
+        if (bru && j == bru_ref) {
+          kill_j = (int8_t)j;
+          continue;
+        }
+        row->mid_j[nmid] = (uint8_t)j;
+        row->mid_bt[nmid] = (uint8_t)(di ^ (rfi->ref_frame_distance[j] >= 0));
+        nmid++;
+      } else {
+        last_j = (int8_t)j;
+      }
+    }
+    row->n_mid = (uint8_t)nmid;
+    row->last_j = last_j;
+    row->kill_j = kill_j;
+  }
+  plan->num_rows = nrows;
+  plan->valid = 1;
+}
+
+static AVM_INLINE CompRefPlan *get_comp_ref_plan(const AV2_COMMON *cm,
+                                                 int n_refs) {
+  const RefFramesInfo *const rfi = &cm->ref_frames_info;
+  uint32_t sign_mask = 0;
+  for (int j = 0; j < n_refs; j++) {
+    if (rfi->ref_frame_distance[j] >= 0) sign_mask |= (uint32_t)1 << j;
+  }
+  CompRefPlan *const plan = &g_comp_ref_plan;
+  if (!plan->valid || plan->cm != cm ||
+      plan->frame_number != cm->current_frame.frame_number ||
+      plan->reference_mode != (int)cm->current_frame.reference_mode ||
+      plan->bru_enabled != (int)cm->bru.enabled ||
+      plan->bru_update_ref_idx != (int)cm->bru.update_ref_idx ||
+      plan->num_total_refs != n_refs ||
+      plan->num_same_ref_compound != rfi->num_same_ref_compound ||
+      plan->dist_sign_mask != sign_mask) {
+    build_comp_ref_plan(plan, cm);
+  }
+  return plan;
+}
+
 static AVM_INLINE void estimate_ref_frame_costs(
     const AV2_COMMON *cm, const MACROBLOCKD *xd, const ModeCosts *mode_costs,
     int segment_id, unsigned int *ref_costs_single,
@@ -788,72 +905,49 @@ static AVM_INLINE void estimate_ref_frame_costs(
           ref_costs_comp[i][j] = INT_MAX;
       }
 
-      int use_same_ref_comp = cm->ref_frames_info.num_same_ref_compound > 0;
+      CompRefPlan *const plan = get_comp_ref_plan(cm, n_refs);
       // Prefix costs of the zero bits for the first compound reference.
       // They are shared by all rows whose first reference index exceeds j.
       unsigned int comp_ref0_prefix[INTER_REFS_PER_FRAME];
       unsigned int ref0_prefix = 0;
       for (int j = 0; j < n_refs; j++) {
         comp_ref0_prefix[j] = ref0_prefix;
-        if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-          continue;
-        }
-        const int implicit_ref0 =
-            j >= RANKED_REF0_TO_PRUNE - 1 ||
-            (j >= n_refs - 2 && j >= cm->ref_frames_info.num_same_ref_compound);
-        if (!implicit_ref0) {
+        if (plan->ref0_zero_active[j]) {
           ref0_prefix += mode_costs->comp_ref0_cost[ref_pred_ctx[j]][j][0];
         }
       }
-      for (int i = 0; i < n_refs + use_same_ref_comp - 1; i++) {
-        if (i >= RANKED_REF0_TO_PRUNE) break;
-        if (cm->bru.enabled && i == cm->bru.update_ref_idx) {
-          continue;
-        }
-        if (i == n_refs - 1 && i >= cm->ref_frames_info.num_same_ref_compound)
-          break;
+      for (int r = 0; r < plan->num_rows; r++) {
+        const CompRefPlanRow *const row = &plan->rows[r];
+        const int i = row->i;
         unsigned int prev_cost = base_cost + comp_ref0_prefix[i];
-        for (int j = i; j < n_refs; j++) {
-          int implicit_ref0_bit =
-              j >= RANKED_REF0_TO_PRUNE - 1 ||
-              (i == j && i < cm->ref_frames_info.num_same_ref_compound &&
-               i + 1 >= cm->ref_frames_info.num_same_ref_compound &&
-               i >= n_refs - 2);
-          int implicit_ref0_ref1_bits =
-              j >= n_refs - 2 &&
-              j >= cm->ref_frames_info.num_same_ref_compound;
-          if (j == i) {
-            if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-              continue;
-            }
-            // Keep track of the cost to encode the first reference
-            if (!implicit_ref0_bit && !implicit_ref0_ref1_bits)
-              prev_cost +=
-                  mode_costs->comp_ref0_cost[ref_pred_ctx[j]][j][1];
+        if (row->ref0_bit) {
+          prev_cost += mode_costs->comp_ref0_cost[ref_pred_ctx[i]][i][1];
+        }
+        if (row->self_same) {
+          ref_costs_comp[i][i] = prev_cost;
+          if (row->self_has_ref1) {
+            ref_costs_comp[i][i] +=
+                mode_costs->comp_ref1_cost[ref_pred_ctx[i]][0][i][1];
+            prev_cost += mode_costs->comp_ref1_cost[ref_pred_ctx[i]][0][i][0];
           }
-          if (j > i ||
-              (j == i && i < cm->ref_frames_info.num_same_ref_compound)) {
-            // Assign the cost of signaling both references
-            ref_costs_comp[i][j] = prev_cost;
-            if (j < n_refs - 1) {
-              if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-                ref_costs_comp[i][j] = INT_MAX;
-                ref_costs_comp[j][i] = INT_MAX;
-                continue;
-              }
-              avm_cdf_prob ctx = ref_pred_ctx[j];
-              const int bit_type =
-                  av2_get_compound_ref_bit_type(&cm->ref_frames_info, i, j);
-              if (cm->bru.enabled &&
-                  (i == cm->bru.update_ref_idx || j == cm->bru.update_ref_idx))
-                continue;
-              ref_costs_comp[i][j] +=
-                  mode_costs->comp_ref1_cost[ctx][bit_type][j][1];
-              // Maintain the cost of sending a 0 bit for the 2nd reference to
-              // be used in the next iteration.
-              prev_cost += mode_costs->comp_ref1_cost[ctx][bit_type][j][0];
-            }
-          }
+        }
+        const int n_mid = row->n_mid;
+        for (int k = 0; k < n_mid; k++) {
+          const int j = row->mid_j[k];
+          const int bit_type = row->mid_bt[k];
+          ref_costs_comp[i][j] =
+              prev_cost +
+              mode_costs->comp_ref1_cost[ref_pred_ctx[j]][bit_type][j][1];
+          prev_cost +=
+              mode_costs->comp_ref1_cost[ref_pred_ctx[j]][bit_type][j][0];
+        }
+        if (row->last_j >= 0) {
+          ref_costs_comp[i][row->last_j] = prev_cost;
+        }
+        if (row->kill_j >= 0) {
+          const int j = row->kill_j;
+          ref_costs_comp[i][j] = INT_MAX;
+          ref_costs_comp[j][i] = INT_MAX;
         }
       }
 #ifndef NDEBUG

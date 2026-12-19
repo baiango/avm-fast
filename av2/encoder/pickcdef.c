@@ -462,6 +462,39 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
   int i;
   memcpy(best_lev0, greedy_lev0, nb_strengths * sizeof(best_lev0[0]));
   memcpy(best_lev1, greedy_lev1, nb_strengths * sizeof(best_lev1[0]));
+  const int sb_count = cols->sb_count;
+  const int stride = cols->stride;
+  const uint64_t *const ycols = cols->y;
+  const uint64_t *const uvcols = cols->uv;
+  uint64_t *const best_sb = cols->best;
+  uint8_t *state =
+      sb_count > 0 ? (uint8_t *)avm_malloc((size_t)sb_count * 2) : NULL;
+  uint8_t *min_count = state;
+  int8_t *win_slot = state ? (int8_t *)(state + sb_count) : NULL;
+  const int use_maint = state != NULL && sb_count > 0;
+  if (use_maint) {
+    for (int s = 0; s < sb_count; s++) {
+      uint64_t bc = (uint64_t)1 << 63;
+      int cnt = 0;
+      int slot = -1;
+      for (int gi = 0; gi < nb_strengths; gi++) {
+        const uint64_t c =
+            ycols[(size_t)cols->pos0[best_lev0[gi]] * stride + s] +
+            uvcols[(size_t)cols->pos1[best_lev1[gi]] * stride + s];
+        if (c < bc) {
+          bc = c;
+          cnt = 1;
+          slot = gi;
+        } else if (c == bc) {
+          cnt++;
+          if (slot < 0) slot = gi;
+        }
+      }
+      best_sb[s] = bc;
+      min_count[s] = (uint8_t)cnt;
+      win_slot[s] = (int8_t)slot;
+    }
+  }
   /* Trying to refine the greedy search by reconsidering each
      already-selected option. */
   int total_iters = 4 * nb_strengths;
@@ -489,22 +522,96 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
         const int rem = remaining % period;
         if (rem == 0) {
           best_tot_mse = cost_hist[i];
+          if (state) avm_free(state);
           return best_tot_mse;
         }
         total_iters = i + rem;
       }
       break;
     }
+    const int dropped_l0 = best_lev0[0];
+    const int dropped_l1 = best_lev1[0];
     for (j = 0; j < nb_strengths - 1; j++) {
       best_lev0[j] = best_lev0[j + 1];
       best_lev1[j] = best_lev1[j + 1];
     }
-    best_tot_mse =
-        search_one_dual(best_lev0, best_lev1, nb_strengths - 1, cols, NULL);
+    if (use_maint) {
+      const uint64_t *const dropped_y =
+          ycols + (size_t)cols->pos0[dropped_l0] * stride;
+      const uint64_t *const dropped_uv =
+          uvcols + (size_t)cols->pos1[dropped_l1] * stride;
+      for (int s = 0; s < sb_count; s++) {
+        const uint64_t dc = dropped_y[s] + dropped_uv[s];
+        const int was_min = (dc == best_sb[s]);
+        if (was_min) {
+          min_count[s]--;
+          if (win_slot[s] == 0) {
+            win_slot[s] = -1;
+          } else if (win_slot[s] > 0) {
+            win_slot[s]--;
+          }
+        } else if (win_slot[s] > 0) {
+          win_slot[s]--;
+        }
+        if (was_min && min_count[s] == 0) {
+          uint64_t bc = (uint64_t)1 << 63;
+          int cnt = 0;
+          int slot = -1;
+          for (int gi = 0; gi < nb_strengths - 1; gi++) {
+            const uint64_t c =
+                ycols[(size_t)cols->pos0[best_lev0[gi]] * stride + s] +
+                uvcols[(size_t)cols->pos1[best_lev1[gi]] * stride + s];
+            if (c < bc) {
+              bc = c;
+              cnt = 1;
+              slot = gi;
+            } else if (c == bc) {
+              cnt++;
+              if (slot < 0) slot = gi;
+            }
+          }
+          best_sb[s] = bc;
+          min_count[s] = (uint8_t)cnt;
+          win_slot[s] = (int8_t)slot;
+        } else if (win_slot[s] < 0) {
+          for (int gi = 0; gi < nb_strengths - 1; gi++) {
+            const uint64_t c =
+                ycols[(size_t)cols->pos0[best_lev0[gi]] * stride + s] +
+                uvcols[(size_t)cols->pos1[best_lev1[gi]] * stride + s];
+            if (c == best_sb[s]) {
+              win_slot[s] = (int8_t)gi;
+              break;
+            }
+          }
+        }
+      }
+    }
+    best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1,
+                                   cols, use_maint ? best_sb : NULL);
+    if (use_maint) {
+      const int new_l0 = best_lev0[nb_strengths - 1];
+      const int new_l1 = best_lev1[nb_strengths - 1];
+      const uint64_t *const new_y =
+          ycols + (size_t)cols->pos0[new_l0] * stride;
+      const uint64_t *const new_uv =
+          uvcols + (size_t)cols->pos1[new_l1] * stride;
+      for (int s = 0; s < sb_count; s++) {
+        const uint64_t nc = new_y[s] + new_uv[s];
+        if (nc < best_sb[s]) {
+          best_sb[s] = nc;
+          min_count[s] = 1;
+          win_slot[s] = (int8_t)(nb_strengths - 1);
+        } else if (nc == best_sb[s]) {
+          min_count[s]++;
+          if (win_slot[s] < 0) win_slot[s] = (int8_t)(nb_strengths - 1);
+        }
+      }
+    }
     memcpy(lev0_hist[i + 1], best_lev0, nb_strengths * sizeof(best_lev0[0]));
     memcpy(lev1_hist[i + 1], best_lev1, nb_strengths * sizeof(best_lev1[0]));
     cost_hist[i + 1] = best_tot_mse;
   }
+  if (state) avm_free(state);
   return best_tot_mse;
 }
 

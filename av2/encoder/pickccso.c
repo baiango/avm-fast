@@ -1999,19 +1999,23 @@ static const float ccso_offset_midpoint[4][7] = {
   { -34.0f, -20.0f, -8.0f, -2.0f, 2.0f, 8.0f, 20.0f },
 };
 
-/* Derive the offset value in the look-up table */
-static void derive_lut_offset(CcsoCtx *ctx, int8_t *filter_offset) {
+/* Derive the offset value in the look-up table and return the unary length of
+ * every active cell, including zero-count cells that keep the zero offset. */
+static int derive_lut_offset(CcsoCtx *ctx, int8_t *filter_offset) {
   const int *chroma_count = ctx->chroma_count;
   const int *const offsets = ccso_scaled_offset[ctx->scale_idx];
   const float *const midpoints = ccso_offset_midpoint[ctx->scale_idx];
+  const uint8_t *const bits = ccso_offset_unary_bits[ctx->scale_idx];
   int num_edge_offset_intervals =
       ctx->ccso_bo_only ? 1 : ctx->max_edge_interval;
+  int total_bits = 0;
 
   av2_zero_array(filter_offset, (1 << ctx->max_band_log2) * 16);
   for (int d0 = 0; d0 < num_edge_offset_intervals; d0++) {
     for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
       for (int band_num = 0; band_num < (1 << ctx->max_band_log2); band_num++) {
         const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
+        int off_val = 0;
         if (chroma_count[lut_idx_ext]) {
           const float temp_offset =
               (float)ctx->chroma_error[lut_idx_ext] / chroma_count[lut_idx_ext];
@@ -2033,11 +2037,15 @@ static void derive_lut_offset(CcsoCtx *ctx, int8_t *filter_offset) {
             }
             offset_idx = lo;
           }
-          filter_offset[lut_idx_ext] = (int8_t)offsets[offset_idx];
+          off_val = offsets[offset_idx];
+          filter_offset[lut_idx_ext] = (int8_t)off_val;
         }
+        const unsigned int off_idx = (unsigned int)(off_val + 40);
+        total_bits += off_idx < 69 ? bits[off_idx] : 7;
       }
     }
   }
+  return total_bits;
 }
 
 // Predicts the per-filter-unit distortion after applying the current LUT
@@ -2361,6 +2369,7 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
   bool improvement = false;
   uint64_t filtered_dist_frame;
   uint64_t prev_total_cost = UINT64_MAX;
+  int derived_lut_bits = -1;
 
   while (keep_training) {
     improvement = false;
@@ -2372,11 +2381,14 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
       if (ccso_enable) {
         if (!ctx->reuse_ccso_idx) {
           ccso_compute_class_err(ctx);
-          derive_lut_offset(ctx, filter_offset);
+          derived_lut_bits = derive_lut_offset(ctx, filter_offset);
           if (!ctx->ccso_bo_only && ctx->edge_clf == 1) {
+            // The fold only writes class-2 entries (d0 or d1 == 2), outside
+            // the priced edge interval of edge_clf 1.
             fold_lut_edge_clf1(filter_offset, 1 << ctx->max_band_log2);
           }
         } else {
+          derived_lut_bits = -1;
           const int max_band = 1 << ctx->max_band_log2;
           av2_copy_array(filter_offset,
                          ctx->ref_frame_ccso_info->filter_offset[plane],
@@ -2465,7 +2477,9 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
 
     if (ccso_enable) {
       CCSO_PROF_START(ct);
-      const int lut_bits = count_lut_bits(ctx, filter_offset);
+      const int lut_bits = derived_lut_bits >= 0
+                               ? derived_lut_bits
+                               : count_lut_bits(ctx, filter_offset);
       int cur_total_bits = lut_bits + (ctx->ccso_bo_only ? s->frame_bits_bo_only
                                                          : s->frame_bits);
 

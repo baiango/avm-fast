@@ -31,6 +31,8 @@ extern "C" {
 // size of firstpass macroblocks in terms of MIs.
 #define FP_MIB_SIZE 4
 #define FP_MIB_SIZE_LOG2 2
+// Cache-line padded stride (in int64_t words) for per-lane first-pass raw sum.
+#define FP_RAW_SUM_STRIDE 16
 
 /*!
  * \brief The stucture of acummulated frame stats in the first pass.
@@ -273,6 +275,37 @@ typedef struct {
   double brightness_factor;
 } FRAME_STATS;
 
+// Integer fields of a LAP tile-row slice, folded by the row owner.
+typedef struct {
+  int64_t intra_error;
+  int64_t frame_avg_wavelet_energy;
+  int64_t coded_error;
+  int64_t sr_coded_error;
+  int64_t tr_coded_error;
+  int64_t mv_count;
+  int64_t inter_count;
+  int64_t second_ref_count;
+  int64_t third_ref_count;
+  int64_t intra_skip_count;
+  int64_t new_mv_count;
+  int64_t sum_in_vectors;
+  int64_t sum_mvr;
+  int64_t sum_mvc;
+  int64_t sum_mvr_abs;
+  int64_t sum_mvc_abs;
+  int64_t sum_mvrs;
+  int64_t sum_mvcs;
+  int image_data_start_row;
+} FirstPassIntStats;
+
+// Compact floating contributions kept in global raster order for the caller's
+// final reduction.
+typedef struct {
+  double neutral_count;
+  double intra_factor;
+  double brightness_factor;
+} FirstPassFloatStats;
+
 // This structure contains first pass data.
 typedef struct {
   // Buffer holding frame stats for all MACROBLOCKs.
@@ -288,6 +321,30 @@ typedef struct {
   int mb_count_capacity;
   // Sum of the accepted raw motion errors for the current frame.
   int64_t raw_motion_err_sum;
+  // Live team size for fixed-cycle single-tile LAP dispatch; 0 selects the
+  // normal shared-queue dispatch.
+  int fp_cycle_team_size;
+  // Source-only Haar energies indexed by macroblock, plus the coarse strip
+  // work queue used by idle LAP row lanes. Retained across frames.
+  int *wavelet_energy;
+  int *wavelet_state;
+  int wavelet_capacity;
+  int wavelet_state_capacity;
+  int wavelet_mb_rows;
+  int wavelet_mb_cols;
+  int wavelet_strips_per_row;
+  int wavelet_total_strips;
+  int wavelet_mt_enabled;
+  int wavelet_next_strip;
+  // Per tile-row integer summaries and compact floating stream.
+  FirstPassIntStats *row_int_stats;
+  FirstPassFloatStats *mb_float_stats;
+  int row_int_stats_capacity;
+  int mb_float_stats_capacity;
+  // Per-LAP-lane raw motion error sums folded after the FP join.
+  int64_t *slot_raw_motion_err_sum;
+  // Number of live row-mt first-pass workers in the last frame (0 if serial).
+  int fp_live_workers;
 } FirstPassData;
 
 struct AV2_COMP;
@@ -302,6 +359,10 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data);
 
 void av2_first_pass_row(struct AV2_COMP *cpi, struct ThreadData *td,
                         struct TileDataEnc *tile_data, int mb_row);
+int64_t av2_first_pass_row_raw_sum(struct AV2_COMP *cpi,
+                                   struct ThreadData *td,
+                                   struct TileDataEnc *tile_data, int mb_row);
+int av2_fp_row_sync_ready(void *row_mt_sync, int r, int c);
 void av2_end_first_pass(struct AV2_COMP *cpi);
 
 void av2_twopass_zero_stats(FIRSTPASS_STATS *section);

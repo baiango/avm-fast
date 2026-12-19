@@ -969,6 +969,56 @@ static AVM_INLINE void switch_tile_and_get_next_job(
                                          is_firstpass, NULL);
 }
 
+// Non-blocking probe matching av2_row_mt_sync_read's readiness predicate for
+// the same (row, column) on the unit-distance progress line.
+int av2_fp_row_sync_ready(void *row_mt_sync_ptr, int r, int c) {
+#if CONFIG_MULTITHREAD
+  if (r <= 0) return 1;
+  AV2EncRowMultiThreadSync *const row_mt_sync =
+      (AV2EncRowMultiThreadSync *)row_mt_sync_ptr;
+  const int nsync = row_mt_sync->sync_range;
+  const int finished = __atomic_load_n(
+      row_mt_sync_finished_cols(row_mt_sync, r - 1), __ATOMIC_ACQUIRE);
+  return c <= finished - nsync;
+#else
+  (void)row_mt_sync_ptr;
+  (void)r;
+  (void)c;
+  return 1;
+#endif
+}
+
+// Single-tile LAP dispatch for uniform grids: lane i owns rows i, i+team, ...
+// in ascending order. Per-column waits still use the tile's row progress
+// lines, so row r blocks on row r-1 exactly as in the shared-queue hook while
+// avoiding a job-mutex visit for every row.
+static int fp_enc_row_mt_cycle_worker_hook(void *arg1, void *unused) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  AV2_COMP *const cpi = thread_data->cpi;
+  const int thread_id = thread_data->thread_id;
+  const int team_size = cpi->firstpass_data.fp_cycle_team_size;
+  TileDataEnc *const this_tile = &cpi->tile_data[0];
+  const TileInfo *const tile_info = &this_tile->tile_info;
+  const int row_step = team_size * FP_MIB_SIZE;
+  (void)unused;
+
+  assert(team_size > 0);
+  const int enable_qos = thread_id != 0;
+  int64_t raw_motion_err_sum = 0;
+  for (int mi_row = tile_info->mi_row_start + thread_id * FP_MIB_SIZE;
+       mi_row < tile_info->mi_row_end; mi_row += row_step) {
+    if (enable_qos) row_mt_qos_begin_row();
+    raw_motion_err_sum +=
+        av2_first_pass_row_raw_sum(cpi, thread_data->td, this_tile,
+                                   mi_row >> FP_MIB_SIZE_LOG2);
+    if (enable_qos) row_mt_qos_finish_row();
+  }
+  cpi->firstpass_data
+      .slot_raw_motion_err_sum[thread_id * FP_RAW_SUM_STRIDE] =
+      raw_motion_err_sum;
+  return 1;
+}
+
 static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
   AV2_COMP *const cpi = thread_data->cpi;
@@ -985,6 +1035,8 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
 
   int end_of_frame = 0;
   int completed_tile_id = -1;
+  int64_t raw_motion_err_sum = 0;
+  const int enable_qos = thread_id != 0;
   while (1) {
     int current_mi_row = -1;
 #if CONFIG_MULTITHREAD
@@ -1014,10 +1066,17 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
     assert(current_mi_row != -1 &&
            current_mi_row <= this_tile->tile_info.mi_row_end);
 
-    av2_first_pass_row(cpi, td, this_tile, current_mi_row >> FP_MIB_SIZE_LOG2);
+    if (enable_qos) row_mt_qos_begin_row();
+    raw_motion_err_sum +=
+        av2_first_pass_row_raw_sum(cpi, td, this_tile,
+                                   current_mi_row >> FP_MIB_SIZE_LOG2);
+    if (enable_qos) row_mt_qos_finish_row();
     completed_tile_id = cur_tile_id;
   }
 
+  cpi->firstpass_data
+      .slot_raw_motion_err_sum[thread_id * FP_RAW_SUM_STRIDE] =
+      raw_motion_err_sum;
   return 1;
 }
 
@@ -1613,23 +1672,27 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
   }
 #endif
 
-  for (int i = num_workers - 1; i >= 0; i--) {
+  const int first_worker = mt_info->num_fp_workers;
+  if (first_worker >= num_workers) return;
+  for (int i = first_worker; i < num_workers; i++) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
-
-    ++mt_info->num_fp_workers;
 
     thread_data->cpi = cpi;
     thread_data->thread_id = i;
 
     if (i > 0) {
-      // Set up firstpass PICK_MODE_CONTEXT.
-      thread_data->td->firstpass_ctx = av2_alloc_pmc(
-          cm, SHARED_PART, 0, 0, BLOCK_16X16, NULL, PARTITION_NONE, 0,
-          cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
-          &thread_data->td->shared_coeff_buf);
+      // Only missing first-pass contexts are allocated; slots already in the
+      // initialized prefix keep their resources across growth. Reset is
+      // idempotent for a worker thread created by an earlier coding phase.
+      if (thread_data->td->firstpass_ctx == NULL) {
+        thread_data->td->firstpass_ctx = av2_alloc_pmc(
+            cm, SHARED_PART, 0, 0, BLOCK_16X16, NULL, PARTITION_NONE, 0,
+            cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
+            &thread_data->td->shared_coeff_buf);
+      }
 
-      // Create threads
+      // Create the worker thread if this slot never had one.
       if (!winterface->reset(worker))
         avm_internal_error(&cm->error, AVM_CODEC_ERROR,
                            "Tile encoder thread creation failed");
@@ -1638,6 +1701,8 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
       thread_data->td = &cpi->td;
     }
     winterface->sync(worker);
+    // Publish only the contiguous prefix whose slots completed setup.
+    mt_info->num_fp_workers = i + 1;
   }
 }
 
@@ -2704,13 +2769,43 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
   }
 
   num_workers = AVMMIN(num_workers, mt_info->num_workers);
+  cpi->firstpass_data.fp_live_workers = num_workers;
   // Only run once to create threads and allocate thread data.
-  if (mt_info->num_fp_workers == 0) fp_create_enc_workers(cpi, num_workers);
-  assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
-                        num_workers);
-  fp_prepare_enc_workers(cpi, fp_enc_row_mt_worker_hook, num_workers);
+  if (mt_info->num_fp_workers < num_workers)
+    fp_create_enc_workers(cpi, num_workers);
+  const int cycle_dispatch =
+      tile_cols == 1 && tile_rows == 1 && num_workers > 1 &&
+      av2_get_mb_rows_in_tile(cpi->tile_data[0].tile_info) >=
+          2 * num_workers;
+  cpi->firstpass_data.fp_cycle_team_size =
+      cycle_dispatch ? num_workers : 0;
+  if (!cycle_dispatch) {
+    assign_tile_to_thread(thread_id_to_tile_id, tile_cols * tile_rows,
+                          num_workers);
+  }
+  fp_prepare_enc_workers(cpi,
+                         cycle_dispatch ? fp_enc_row_mt_cycle_worker_hook
+                                        : fp_enc_row_mt_worker_hook,
+                         num_workers);
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
+  {
+    const int64_t *const slot_sums =
+        cpi->firstpass_data.slot_raw_motion_err_sum;
+    int64_t raw_motion_err_sum = 0;
+    for (int i = 0; i < num_workers; ++i) {
+      raw_motion_err_sum += slot_sums[i * FP_RAW_SUM_STRIDE];
+    }
+    cpi->firstpass_data.raw_motion_err_sum = raw_motion_err_sum;
+  }
+  if (cycle_dispatch) {
+    // The fixed-cycle hooks do not touch the shared row queue; leave the same
+    // post-join cursor and occupancy as the shared-queue hook.
+    TileDataEnc *const this_tile = &cpi->tile_data[0];
+    this_tile->row_mt_sync.next_mi_row = this_tile->tile_info.mi_row_end;
+    this_tile->row_mt_sync.num_threads_working = 0;
+    cpi->firstpass_data.fp_cycle_team_size = 0;
+  }
 }
 
 // Per-edge publication records: each row owns a 128-byte aligned record

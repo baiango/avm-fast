@@ -337,6 +337,21 @@ static double raw_motion_error_stdev(const int *raw_motion_err_list,
   return raw_err_stdev;
 }
 
+typedef struct FirstPassStdevJob {
+  const int *raw_motion_err_list;
+  int count;
+  int64_t sum;
+  double stdev;
+} FirstPassStdevJob;
+
+static int firstpass_stdev_worker_hook(void *data1, void *unused) {
+  FirstPassStdevJob *const job = (FirstPassStdevJob *)data1;
+  (void)unused;
+  job->stdev =
+      raw_motion_error_stdev(job->raw_motion_err_list, job->count, job->sum);
+  return 1;
+}
+
 // Computes the first-level Haar high-pass terms for an 8-wide row. The deeper
 // levels of the dyadic transform only touch the top-left 4x4 block, which is
 // excluded by av2_haar_ac_sad(..., 8, 8, 8), so the returned AC sum depends
@@ -422,6 +437,66 @@ static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride) {
     total += firstpass_haar_8x8_lv0_ac(low_r, high_r);
   }
   return total;
+}
+
+// Coarse source wavelet strips: each strip is a contiguous run of macroblocks
+// inside one macroblock row. Idle row lanes can claim strips ahead of the
+// dependency wavefront; row owners claim or compute inline without blocking.
+#define FP_WAVELET_STRIP_MBS 8
+static AVM_INLINE int firstpass_wavelet_mb_energy(const AV2_COMP *cpi,
+                                                  int mb_row, int mb_col) {
+  const YV12_BUFFER_CONFIG *const src = cpi->source;
+  const uint16_t *buf = src->y_buffer +
+                        (size_t)mb_row * FP_MIB_SIZE * MI_SIZE * src->y_stride +
+                        (size_t)mb_col * FP_MIB_SIZE * MI_SIZE;
+  return firstpass_haar_ac_sad_16x16(buf, src->y_stride);
+}
+
+static void firstpass_wavelet_compute_strip(AV2_COMP *cpi, int strip) {
+  FirstPassData *const fd = &cpi->firstpass_data;
+  const int strips_per_row = fd->wavelet_strips_per_row;
+  const int mb_row = strip / strips_per_row;
+  const int strip_col = strip - mb_row * strips_per_row;
+  const int col0 = strip_col * FP_WAVELET_STRIP_MBS;
+  const int col1 = AVMMIN(col0 + FP_WAVELET_STRIP_MBS, fd->wavelet_mb_cols);
+  const int base = mb_row * fd->wavelet_mb_cols;
+  for (int col = col0; col < col1; ++col) {
+    fd->wavelet_energy[base + col] =
+        firstpass_wavelet_mb_energy(cpi, mb_row, col);
+  }
+}
+
+static int firstpass_wavelet_claim_and_compute(AV2_COMP *cpi, int strip) {
+  FirstPassData *const fd = &cpi->firstpass_data;
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&fd->wavelet_state[strip], &expected, 1,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return 0;
+  }
+  firstpass_wavelet_compute_strip(cpi, strip);
+  __atomic_store_n(&fd->wavelet_state[strip], 2, __ATOMIC_RELEASE);
+  return 1;
+}
+
+// Called only by a lane that would otherwise block on the top-row dependency.
+// Returns 1 after completing one strip, 0 when the queue has no unclaimed
+// strips left for this call.
+static int firstpass_wavelet_steal_one(AV2_COMP *cpi) {
+  FirstPassData *const fd = &cpi->firstpass_data;
+  if (!fd->wavelet_mt_enabled) return 0;
+  const int total_strips = fd->wavelet_total_strips;
+  for (;;) {
+    const int ticket =
+        __atomic_fetch_add(&fd->wavelet_next_strip, 1, __ATOMIC_RELAXED);
+    if (ticket >= total_strips) {
+      __atomic_store_n(&fd->wavelet_next_strip, total_strips, __ATOMIC_RELAXED);
+      return 0;
+    }
+    if (__atomic_load_n(&fd->wavelet_state[ticket], __ATOMIC_ACQUIRE) == 2) {
+      continue;
+    }
+    if (firstpass_wavelet_claim_and_compute(cpi, ticket)) return 1;
+  }
 }
 
 #define UL_INTRA_THRESH 50
@@ -558,8 +633,25 @@ static int firstpass_intra_prediction(
 
   const int stride = x->plane[0].src.stride;
   uint16_t *buf = x->plane[0].src.buf;
-  stats->frame_avg_wavelet_energy +=
-      firstpass_haar_ac_sad_16x16(buf, stride);
+  int wavelet_energy;
+  if (cpi->firstpass_data.wavelet_mt_enabled) {
+    FirstPassData *const fd = &cpi->firstpass_data;
+    const int mb_index = mb_row * mi_params->mb_cols + mb_col;
+    const int strip = mb_row * fd->wavelet_strips_per_row +
+                      mb_col / FP_WAVELET_STRIP_MBS;
+    if (__atomic_load_n(&fd->wavelet_state[strip], __ATOMIC_ACQUIRE) == 2) {
+      wavelet_energy = fd->wavelet_energy[mb_index];
+    } else if (firstpass_wavelet_claim_and_compute(cpi, strip)) {
+      wavelet_energy = fd->wavelet_energy[mb_index];
+    } else {
+      // Another lane already claimed this strip; compute the value for this
+      // macroblock locally instead of waiting for it.
+      wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride);
+    }
+  } else {
+    wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride);
+  }
+  stats->frame_avg_wavelet_energy += wavelet_energy;
 
   return this_intra_error;
 }
@@ -687,6 +779,35 @@ static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
       row_side * mv_row_sign + col_side * mv_col_sign;
 }
 
+#define FP_ZERO_MOTION_RUN 4
+typedef struct FirstPassZeroMotionErrors {
+  int motion_error;
+  int raw_motion_error;
+} FirstPassZeroMotionErrors;
+
+// Computes the two collocated zero-motion errors from immutable source,
+// reconstructed-last and unscaled-last-source views. Preparing a short run of
+// these before the row wait hides the source scan inside the top-row lag.
+static void firstpass_zero_motion_errors(
+    const AV2_COMP *cpi, const ThreadData *td, int mb_row, int mb_col,
+    uint16_t *src_buf, int src_stride, uint16_t *last_buf, int last_stride,
+    uint16_t *unscaled_buf, int unscaled_stride,
+    FirstPassZeroMotionErrors *out) {
+  const CommonModeInfoParams *const mi_params = &cpi->common.mi_params;
+  const BLOCK_SIZE bsize = get_bsize(mi_params, mb_row, mb_col);
+  struct buf_2d src = { 0 };
+  struct buf_2d last = { 0 };
+  struct buf_2d unscaled = { 0 };
+  src.buf = src_buf;
+  src.stride = src_stride;
+  last.buf = last_buf;
+  last.stride = last_stride;
+  unscaled.buf = unscaled_buf;
+  unscaled.stride = unscaled_stride;
+  fused_prediction_errors(td->mb.e_mbd.bd, bsize, &src, &last, &unscaled,
+                          &out->motion_error, &out->raw_motion_error);
+}
+
 #define LOW_MOTION_ERROR_THRESH 25
 // Computes and returns the inter prediction error from the last frame.
 // Computes inter prediction errors from the golden and alt ref frams and
@@ -723,10 +844,11 @@ static int firstpass_inter_prediction(
     const YV12_BUFFER_CONFIG *const golden_frame,
     const YV12_BUFFER_CONFIG *const alt_ref_frame, const int mb_row,
     const int mb_col, const int recon_yoffset, const int recon_uvoffset,
-    const int src_yoffset, const int alt_ref_frame_yoffset,
-    const BLOCK_SIZE fp_block_size, const int this_intra_error,
+    const int alt_ref_frame_yoffset, const BLOCK_SIZE fp_block_size,
+    const int this_intra_error,
     const int raw_motion_err_counts, int *raw_motion_err_list,
-    int64_t *raw_motion_err_sum, MV *best_ref_mv, MV *last_mv,
+    int64_t *raw_motion_err_sum, const int motion_error_in,
+    const int raw_motion_error_in, MV *best_ref_mv, MV *last_mv,
     FRAME_STATS *stats, FirstPassMotionSearchCache *search_cache) {
   int this_inter_error = this_intra_error;
   AV2_COMMON *const cm = &cpi->common;
@@ -748,18 +870,10 @@ static int firstpass_inter_prediction(
                         (fp_block_size_height >> MI_SIZE_LOG2),
                         cpi->oxcf.border_in_pixels);
 
-  // Compute the motion error of the 0,0 motion using the last source
-  // frame as the reference. Skip the further motion search on
-  // reconstructed frame if this error is small.
-  struct buf_2d unscaled_last_source_buf_2d;
-  unscaled_last_source_buf_2d.buf =
-      cpi->unscaled_last_source->y_buffer + src_yoffset;
-  unscaled_last_source_buf_2d.stride = cpi->unscaled_last_source->y_stride;
-  int motion_error;
-  int raw_motion_error;
-  fused_prediction_errors(bitdepth, bsize, &x->plane[0].src,
-                          &xd->plane[0].pre[0], &unscaled_last_source_buf_2d,
-                          &motion_error, &raw_motion_error);
+  // The 0,0 motion errors were computed ahead of the row wait from explicit
+  // immutable views; consume them here in macroblock order.
+  int motion_error = motion_error_in;
+  const int raw_motion_error = raw_motion_error_in;
   raw_motion_err_list[raw_motion_err_counts] = raw_motion_error;
   *raw_motion_err_sum += raw_motion_error;
 
@@ -1010,41 +1124,89 @@ static void print_reconstruction_frame(
   fclose(recon_file);
 }
 
-static FRAME_STATS accumulate_frame_stats(FRAME_STATS *mb_stats, int mb_rows,
-                                          int mb_cols) {
+static FRAME_STATS accumulate_frame_stats(const AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const FirstPassData *const fd = &cpi->firstpass_data;
+  const int mb_rows = mi_params->mb_rows;
+  const int mb_cols = mi_params->mb_cols;
+  const int tile_cols = cm->tiles.cols;
   FRAME_STATS stats = { 0 };
-  int i, j;
+  int64_t intra_error = 0;
+  int64_t frame_avg_wavelet_energy = 0;
+  int64_t coded_error = 0;
+  int64_t sr_coded_error = 0;
+  int64_t tr_coded_error = 0;
+  int64_t mv_count = 0;
+  int64_t inter_count = 0;
+  int64_t second_ref_count = 0;
+  int64_t third_ref_count = 0;
+  int64_t intra_skip_count = 0;
+  int64_t new_mv_count = 0;
+  int64_t sum_in_vectors = 0;
+  int64_t sum_mvr = 0;
+  int64_t sum_mvc = 0;
+  int64_t sum_mvr_abs = 0;
+  int64_t sum_mvc_abs = 0;
+  int64_t sum_mvrs = 0;
+  int64_t sum_mvcs = 0;
 
   stats.image_data_start_row = INVALID_ROW;
-  for (j = 0; j < mb_rows; j++) {
-    for (i = 0; i < mb_cols; i++) {
-      FRAME_STATS mb_stat = mb_stats[j * mb_cols + i];
-      stats.brightness_factor += mb_stat.brightness_factor;
-      stats.coded_error += mb_stat.coded_error;
-      stats.frame_avg_wavelet_energy += mb_stat.frame_avg_wavelet_energy;
+  for (int j = 0; j < mb_rows; j++) {
+    for (int tc = 0; tc < tile_cols; tc++) {
+      const FirstPassIntStats *const s =
+          &fd->row_int_stats[j * tile_cols + tc];
+      intra_error += s->intra_error;
+      frame_avg_wavelet_energy += s->frame_avg_wavelet_energy;
+      coded_error += s->coded_error;
+      sr_coded_error += s->sr_coded_error;
+      tr_coded_error += s->tr_coded_error;
+      mv_count += s->mv_count;
+      inter_count += s->inter_count;
+      second_ref_count += s->second_ref_count;
+      third_ref_count += s->third_ref_count;
+      intra_skip_count += s->intra_skip_count;
+      new_mv_count += s->new_mv_count;
+      sum_in_vectors += s->sum_in_vectors;
+      sum_mvr += s->sum_mvr;
+      sum_mvc += s->sum_mvc;
+      sum_mvr_abs += s->sum_mvr_abs;
+      sum_mvc_abs += s->sum_mvc_abs;
+      sum_mvrs += s->sum_mvrs;
+      sum_mvcs += s->sum_mvcs;
       if (stats.image_data_start_row == INVALID_ROW &&
-          mb_stat.image_data_start_row != INVALID_ROW) {
-        stats.image_data_start_row = mb_stat.image_data_start_row;
+          s->image_data_start_row != INVALID_ROW) {
+        stats.image_data_start_row = s->image_data_start_row;
       }
-      stats.inter_count += mb_stat.inter_count;
-      stats.intra_error += mb_stat.intra_error;
-      stats.intra_factor += mb_stat.intra_factor;
-      stats.intra_skip_count += mb_stat.intra_skip_count;
-      stats.mv_count += mb_stat.mv_count;
-      stats.neutral_count += mb_stat.neutral_count;
-      stats.new_mv_count += mb_stat.new_mv_count;
-      stats.second_ref_count += mb_stat.second_ref_count;
-      stats.sr_coded_error += mb_stat.sr_coded_error;
-      stats.sum_in_vectors += mb_stat.sum_in_vectors;
-      stats.sum_mvc += mb_stat.sum_mvc;
-      stats.sum_mvc_abs += mb_stat.sum_mvc_abs;
-      stats.sum_mvcs += mb_stat.sum_mvcs;
-      stats.sum_mvr += mb_stat.sum_mvr;
-      stats.sum_mvr_abs += mb_stat.sum_mvr_abs;
-      stats.sum_mvrs += mb_stat.sum_mvrs;
-      stats.third_ref_count += mb_stat.third_ref_count;
-      stats.tr_coded_error += mb_stat.tr_coded_error;
     }
+  }
+
+  stats.intra_error = intra_error;
+  stats.frame_avg_wavelet_energy = frame_avg_wavelet_energy;
+  stats.coded_error = coded_error;
+  stats.sr_coded_error = sr_coded_error;
+  stats.tr_coded_error = tr_coded_error;
+  stats.mv_count = (int)mv_count;
+  stats.inter_count = (int)inter_count;
+  stats.second_ref_count = (int)second_ref_count;
+  stats.third_ref_count = (int)third_ref_count;
+  stats.intra_skip_count = (int)intra_skip_count;
+  stats.new_mv_count = (int)new_mv_count;
+  stats.sum_in_vectors = (int)sum_in_vectors;
+  stats.sum_mvr = (int)sum_mvr;
+  stats.sum_mvc = (int)sum_mvc;
+  stats.sum_mvr_abs = (int)sum_mvr_abs;
+  stats.sum_mvc_abs = (int)sum_mvc_abs;
+  stats.sum_mvrs = sum_mvrs;
+  stats.sum_mvcs = sum_mvcs;
+
+  // Floating contributions are reduced in the original global raster order.
+  const int mb_count = mb_rows * mb_cols;
+  for (int i = 0; i < mb_count; i++) {
+    const FirstPassFloatStats *const f = &fd->mb_float_stats[i];
+    stats.neutral_count += f->neutral_count;
+    stats.intra_factor += f->intra_factor;
+    stats.brightness_factor += f->brightness_factor;
   }
   return stats;
 }
@@ -1066,12 +1228,70 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
     CHECK_MEM_ERROR(cm, firstpass_data->mb_stats,
                     avm_calloc(mb_count, sizeof(*firstpass_data->mb_stats)));
     firstpass_data->mb_count_capacity = mb_count;
-  } else {
-    memset(firstpass_data->raw_motion_err_list, 0,
-           mb_count * sizeof(*firstpass_data->raw_motion_err_list));
-    memset(firstpass_data->mb_stats, 0,
-           mb_count * sizeof(*firstpass_data->mb_stats));
   }
+  const int row_slice_count = mb_count / AVMMAX(1, mi_params->mb_cols) *
+                              AVMMAX(1, cm->tiles.cols);
+  if (firstpass_data->row_int_stats_capacity < row_slice_count) {
+    avm_free(firstpass_data->row_int_stats);
+    firstpass_data->row_int_stats = NULL;
+    firstpass_data->row_int_stats_capacity = 0;
+    CHECK_MEM_ERROR(
+        cm, firstpass_data->row_int_stats,
+        avm_malloc(row_slice_count * sizeof(*firstpass_data->row_int_stats)));
+    firstpass_data->row_int_stats_capacity = row_slice_count;
+  }
+  if (firstpass_data->mb_float_stats_capacity < mb_count) {
+    avm_free(firstpass_data->mb_float_stats);
+    firstpass_data->mb_float_stats = NULL;
+    firstpass_data->mb_float_stats_capacity = 0;
+    CHECK_MEM_ERROR(cm, firstpass_data->mb_float_stats,
+                    avm_malloc(mb_count *
+                               sizeof(*firstpass_data->mb_float_stats)));
+    firstpass_data->mb_float_stats_capacity = mb_count;
+  }
+  if (firstpass_data->slot_raw_motion_err_sum == NULL) {
+    CHECK_MEM_ERROR(
+        cm, firstpass_data->slot_raw_motion_err_sum,
+        avm_malloc(MAX_NUM_THREADS * FP_RAW_SUM_STRIDE *
+                   sizeof(*firstpass_data->slot_raw_motion_err_sum)));
+  }
+  // Retained buffers are cleared by each tile-row owner in av2_first_pass_row
+  // before its macroblocks are accumulated; the compact streams are fully
+  // written by those owners before the post-join reduction reads them.
+}
+
+static void setup_firstpass_wavelet(AV2_COMP *cpi, int mt_enabled) {
+  AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  FirstPassData *const fd = &cpi->firstpass_data;
+  fd->wavelet_mt_enabled = mt_enabled;
+  if (!mt_enabled) return;
+  const int mb_count = mi_params->mb_rows * mi_params->mb_cols;
+  const int strips_per_row =
+      (mi_params->mb_cols + FP_WAVELET_STRIP_MBS - 1) / FP_WAVELET_STRIP_MBS;
+  const int total_strips = mi_params->mb_rows * strips_per_row;
+  if (fd->wavelet_capacity < mb_count) {
+    avm_free(fd->wavelet_energy);
+    fd->wavelet_energy = NULL;
+    fd->wavelet_capacity = 0;
+    CHECK_MEM_ERROR(cm, fd->wavelet_energy,
+                    avm_malloc(mb_count * sizeof(*fd->wavelet_energy)));
+    fd->wavelet_capacity = mb_count;
+  }
+  if (fd->wavelet_state_capacity < total_strips) {
+    avm_free(fd->wavelet_state);
+    fd->wavelet_state = NULL;
+    fd->wavelet_state_capacity = 0;
+    CHECK_MEM_ERROR(cm, fd->wavelet_state,
+                    avm_malloc(total_strips * sizeof(*fd->wavelet_state)));
+    fd->wavelet_state_capacity = total_strips;
+  }
+  fd->wavelet_mb_rows = mi_params->mb_rows;
+  fd->wavelet_mb_cols = mi_params->mb_cols;
+  fd->wavelet_strips_per_row = strips_per_row;
+  fd->wavelet_total_strips = total_strips;
+  memset(fd->wavelet_state, 0, total_strips * sizeof(*fd->wavelet_state));
+  __atomic_store_n(&fd->wavelet_next_strip, 0, __ATOMIC_RELAXED);
 }
 
 void av2_free_firstpass_data(FirstPassData *firstpass_data) {
@@ -1080,6 +1300,21 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   avm_free(firstpass_data->mb_stats);
   firstpass_data->mb_stats = NULL;
   firstpass_data->mb_count_capacity = 0;
+  avm_free(firstpass_data->wavelet_energy);
+  firstpass_data->wavelet_energy = NULL;
+  avm_free(firstpass_data->wavelet_state);
+  firstpass_data->wavelet_state = NULL;
+  firstpass_data->wavelet_capacity = 0;
+  firstpass_data->wavelet_state_capacity = 0;
+  firstpass_data->wavelet_mt_enabled = 0;
+  avm_free(firstpass_data->row_int_stats);
+  firstpass_data->row_int_stats = NULL;
+  avm_free(firstpass_data->mb_float_stats);
+  firstpass_data->mb_float_stats = NULL;
+  firstpass_data->row_int_stats_capacity = 0;
+  firstpass_data->mb_float_stats_capacity = 0;
+  avm_free(firstpass_data->slot_raw_motion_err_sum);
+  firstpass_data->slot_raw_motion_err_sum = NULL;
 }
 
 int av2_get_mb_rows_in_tile(TileInfo tile) {
@@ -1127,8 +1362,21 @@ static void first_pass_tiles(AV2_COMP *cpi) {
 #define LAST_FRAME_PROXY 0
 #define GOLDEN_FRAME_PROXY 2  // Any proxy index will do
 
-void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
-                        int mb_row) {
+// Coarsen row progress publication: release column 0 promptly (the top-right
+// dependency prompt), then publish at a coarse cadence and at the terminal
+// column. Consumers acquire once for the furthest dependency of each run.
+#define FP_ROW_PUBLISH_RUN 4
+static AVM_INLINE int fp_row_publish_due(int mb_col_in_tile,
+                                         int mb_cols_in_tile) {
+  if (mb_col_in_tile == mb_cols_in_tile - 1) return 1;
+  if (mb_cols_in_tile <= 2) return 0;
+  if (mb_col_in_tile == 1) return 1;
+  return mb_col_in_tile > 1 &&
+         ((mb_col_in_tile - 1) % FP_ROW_PUBLISH_RUN) == 0;
+}
+
+static int64_t first_pass_row_impl(AV2_COMP *cpi, ThreadData *td,
+                                  TileDataEnc *tile_data, int mb_row) {
   MACROBLOCK *const x = &td->mb;
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -1176,6 +1424,12 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
                              mb_row * mi_params->mb_cols + mb_col_start;
   MV *first_top_mv = &tile_data->firstpass_top_mv;
 
+  // The row owner first-touches its tile-row slices before any increment.
+  memset(mb_stats, 0, (size_t)mb_cols_in_tile * sizeof(*mb_stats));
+  memset(raw_motion_err_list, 0,
+         (size_t)mb_cols_in_tile * sizeof(*raw_motion_err_list));
+  FRAME_STATS *const row_mb_stats = mb_stats;
+
   for (int i = 0; i < num_planes; ++i) {
     x->plane[i].coeff = ctx->coeff[i];
     x->plane[i].qcoeff = ctx->qcoeff[i];
@@ -1219,16 +1473,67 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   av2_setup_src_planes(x, cpi->source, mb_row << FP_MIB_SIZE_LOG2,
                        tile->mi_col_start, num_planes, NULL);
 
+  const int fp_inter_pass = !frame_is_intra_only(cm);
+  FirstPassZeroMotionErrors zero_motion_errors[FP_ZERO_MOTION_RUN];
+  int next_zero_motion_col = 0;
+  uint16_t *const src_row_buf = x->plane[0].src.buf;
+  const int src_row_stride = x->plane[0].src.stride;
+  uint16_t *const last_row_buf =
+      (fp_inter_pass && last_frame != NULL)
+          ? last_frame->y_buffer + recon_yoffset
+          : NULL;
+  const int last_row_stride = last_frame != NULL ? last_frame->y_stride : 0;
+  uint16_t *const unscaled_row_buf =
+      (fp_inter_pass && cpi->unscaled_last_source != NULL)
+          ? cpi->unscaled_last_source->y_buffer + src_yoffset
+          : NULL;
+  const int unscaled_row_stride =
+      cpi->unscaled_last_source != NULL
+          ? cpi->unscaled_last_source->y_stride
+          : 0;
+
   // Fix - zero the 16x16 block first. This ensures correct this_intra_error for
   // block sizes smaller than 16x16.
   av2_zero_array(x->plane[0].src_diff, 256);
 
+  int acquired_end_col = -1;
   for (int mi_col = tile->mi_col_start; mi_col < tile->mi_col_end;
        mi_col += FP_MIB_SIZE) {
     int mb_col = mi_col >> FP_MIB_SIZE_LOG2;
     int mb_col_in_tile = mb_col - mb_col_start;
 
-    (*(enc_row_mt->sync_read_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile);
+    if (fp_inter_pass) {
+      const int prefetch_end =
+          AVMMIN(mb_col_in_tile + FP_ZERO_MOTION_RUN, mb_cols_in_tile);
+      while (next_zero_motion_col < prefetch_end) {
+        const int pf_col_in_tile = next_zero_motion_col++;
+        const int pf_offset = pf_col_in_tile * fp_block_size_width;
+        firstpass_zero_motion_errors(
+            cpi, td, mb_row, mb_col_start + pf_col_in_tile,
+            src_row_buf + pf_offset, src_row_stride,
+            last_row_buf + pf_offset, last_row_stride,
+            unscaled_row_buf + pf_offset, unscaled_row_stride,
+            &zero_motion_errors[pf_col_in_tile % FP_ZERO_MOTION_RUN]);
+      }
+    }
+
+    if (mb_col_in_tile > acquired_end_col) {
+      const int run_end =
+          mb_col_in_tile == 0
+              ? 0
+              : AVMMIN(
+                    (((mb_col_in_tile - 1) / FP_ROW_PUBLISH_RUN) + 1) *
+                        FP_ROW_PUBLISH_RUN,
+                    mb_cols_in_tile - 1);
+      if (cpi->firstpass_data.wavelet_mt_enabled &&
+          !av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile, run_end)) {
+        while (!av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile, run_end) &&
+               firstpass_wavelet_steal_one(cpi)) {
+        }
+      }
+      (*(enc_row_mt->sync_read_ptr))(row_mt_sync, mb_row_in_tile, run_end);
+      acquired_end_col = run_end;
+    }
 
     if (mb_col_in_tile == 0) {
       last_mv = *first_top_mv;
@@ -1238,13 +1543,16 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         cpi, td, this_frame, tile, mb_row, mb_col, recon_yoffset,
         recon_uvoffset, fp_block_size, qindex, mb_stats);
 
-    if (!frame_is_intra_only(cm)) {
+    if (fp_inter_pass) {
+      const FirstPassZeroMotionErrors *const zm =
+          &zero_motion_errors[mb_col_in_tile % FP_ZERO_MOTION_RUN];
       const int this_inter_error = firstpass_inter_prediction(
           cpi, td, last_frame, golden_frame, alt_ref_frame, mb_row, mb_col,
-          recon_yoffset, recon_uvoffset, src_yoffset, alt_ref_frame_yoffset,
-          fp_block_size, this_intra_error, raw_motion_err_counts,
-          raw_motion_err_list, &raw_motion_err_sum, &best_ref_mv, &last_mv,
-          mb_stats, &fp_search_cache);
+          recon_yoffset, recon_uvoffset, alt_ref_frame_yoffset, fp_block_size,
+          this_intra_error, raw_motion_err_counts,
+          raw_motion_err_list, &raw_motion_err_sum, zm->motion_error,
+          zm->raw_motion_error, &best_ref_mv, &last_mv, mb_stats,
+          &fp_search_cache);
       if (mb_col_in_tile == 0) {
         *first_top_mv = last_mv;
       }
@@ -1267,13 +1575,67 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     alt_ref_frame_yoffset += fp_block_size_width;
     mb_stats++;
 
-    (*(enc_row_mt->sync_write_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile,
-                                    mb_cols_in_tile);
+    if (fp_row_publish_due(mb_col_in_tile, mb_cols_in_tile)) {
+      (*(enc_row_mt->sync_write_ptr))(row_mt_sync, mb_row_in_tile,
+                                      mb_col_in_tile, mb_cols_in_tile);
+    }
   }
+  // Fold this owner's integer fields into its tile-row summary and copy the
+  // floating fields into the compact raster-ordered stream.
+  FirstPassIntStats int_stats = { 0 };
+  int_stats.image_data_start_row = INVALID_ROW;
+  FirstPassFloatStats *const row_floats =
+      cpi->firstpass_data.mb_float_stats +
+      mb_row * mi_params->mb_cols + mb_col_start;
+  for (int k = 0; k < mb_cols_in_tile; ++k) {
+    const FRAME_STATS *const mb_stat = &row_mb_stats[k];
+    int_stats.intra_error += mb_stat->intra_error;
+    int_stats.frame_avg_wavelet_energy += mb_stat->frame_avg_wavelet_energy;
+    int_stats.coded_error += mb_stat->coded_error;
+    int_stats.sr_coded_error += mb_stat->sr_coded_error;
+    int_stats.tr_coded_error += mb_stat->tr_coded_error;
+    int_stats.mv_count += mb_stat->mv_count;
+    int_stats.inter_count += mb_stat->inter_count;
+    int_stats.second_ref_count += mb_stat->second_ref_count;
+    int_stats.third_ref_count += mb_stat->third_ref_count;
+    int_stats.intra_skip_count += mb_stat->intra_skip_count;
+    int_stats.new_mv_count += mb_stat->new_mv_count;
+    int_stats.sum_in_vectors += mb_stat->sum_in_vectors;
+    int_stats.sum_mvr += mb_stat->sum_mvr;
+    int_stats.sum_mvc += mb_stat->sum_mvc;
+    int_stats.sum_mvr_abs += mb_stat->sum_mvr_abs;
+    int_stats.sum_mvc_abs += mb_stat->sum_mvc_abs;
+    int_stats.sum_mvrs += mb_stat->sum_mvrs;
+    int_stats.sum_mvcs += mb_stat->sum_mvcs;
+    if (int_stats.image_data_start_row == INVALID_ROW &&
+        mb_stat->image_data_start_row != INVALID_ROW) {
+      int_stats.image_data_start_row = mb_stat->image_data_start_row;
+    }
+    row_floats[k].neutral_count = mb_stat->neutral_count;
+    row_floats[k].intra_factor = mb_stat->intra_factor;
+    row_floats[k].brightness_factor = mb_stat->brightness_factor;
+  }
+  const int tile_index = (int)(tile_data - cpi->tile_data);
+  const int tile_col = tile_index % cm->tiles.cols;
+  cpi->firstpass_data.row_int_stats[mb_row * cm->tiles.cols + tile_col] =
+      int_stats;
+
+  return raw_motion_err_sum;
+}
+
+void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
+                        int mb_row) {
+  const int64_t raw_motion_err_sum =
+      first_pass_row_impl(cpi, td, tile_data, mb_row);
   if (raw_motion_err_sum != 0) {
     __atomic_fetch_add(&cpi->firstpass_data.raw_motion_err_sum,
                        raw_motion_err_sum, __ATOMIC_RELAXED);
   }
+}
+
+int64_t av2_first_pass_row_raw_sum(AV2_COMP *cpi, ThreadData *td,
+                                   TileDataEnc *tile_data, int mb_row) {
+  return first_pass_row_impl(cpi, td, tile_data, mb_row);
 }
 
 void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
@@ -1302,8 +1664,8 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
   const BLOCK_SIZE fp_block_size = BLOCK_16X16;
 
   setup_firstpass_data(cm, &cpi->firstpass_data);
+  setup_firstpass_wavelet(cpi, cpi->mt_info.num_workers > 1);
   int *raw_motion_err_list = cpi->firstpass_data.raw_motion_err_list;
-  FRAME_STATS *mb_stats = cpi->firstpass_data.mb_stats;
 
   // multi threading info
   MultiThreadInfo *const mt_info = &cpi->mt_info;
@@ -1375,16 +1737,51 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
     enc_row_mt->sync_write_ptr = av2_row_mt_sync_write;
     av2_fp_encode_tiles_row_mt(cpi);
   } else {
+    cpi->firstpass_data.fp_live_workers = 0;
     first_pass_tiles(cpi);
   }
 
-  FRAME_STATS stats =
-      accumulate_frame_stats(mb_stats, mi_params->mb_rows, mi_params->mb_cols);
-  int total_raw_motion_err_count =
+  const int total_raw_motion_err_count =
       frame_is_intra_only(cm) ? 0 : mi_params->mb_rows * mi_params->mb_cols;
-  const double raw_err_stdev = raw_motion_error_stdev(
-      raw_motion_err_list, total_raw_motion_err_count,
-      cpi->firstpass_data.raw_motion_err_sum);
+  FirstPassStdevJob stdev_job = { raw_motion_err_list,
+                                  total_raw_motion_err_count,
+                                  cpi->firstpass_data.raw_motion_err_sum, 0.0 };
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *stdev_worker = NULL;
+  AVxWorkerHook saved_hook = NULL;
+  void *saved_data1 = NULL;
+  void *saved_data2 = NULL;
+  if (total_raw_motion_err_count >= 1024 &&
+      cpi->firstpass_data.fp_live_workers > 1 && mt_info->workers != NULL) {
+    AVxWorker *const worker = &mt_info->workers[1];
+    if (worker->impl_ != NULL && worker->status_ == OK) {
+      saved_hook = worker->hook;
+      saved_data1 = worker->data1;
+      saved_data2 = worker->data2;
+      worker->hook = firstpass_stdev_worker_hook;
+      worker->data1 = &stdev_job;
+      worker->data2 = NULL;
+      winterface->launch(worker);
+      stdev_worker = worker;
+    }
+  }
+  FRAME_STATS stats = accumulate_frame_stats(cpi);
+  double raw_err_stdev;
+  if (stdev_worker != NULL) {
+    const int ok = winterface->sync(stdev_worker);
+    stdev_worker->hook = saved_hook;
+    stdev_worker->data1 = saved_data1;
+    stdev_worker->data2 = saved_data2;
+    raw_err_stdev =
+        ok ? stdev_job.stdev
+           : raw_motion_error_stdev(raw_motion_err_list,
+                                    total_raw_motion_err_count,
+                                    cpi->firstpass_data.raw_motion_err_sum);
+  } else {
+    raw_err_stdev = raw_motion_error_stdev(
+        raw_motion_err_list, total_raw_motion_err_count,
+        cpi->firstpass_data.raw_motion_err_sum);
+  }
 
   // Clamp the image start to rows/2. This number of rows is discarded top
   // and bottom as dead data so rows / 2 means the frame is blank.

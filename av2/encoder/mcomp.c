@@ -4442,16 +4442,39 @@ static INLINE void estimated_pref_error_halfpel_lr(
   store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
 }
 
-// Computes both opposite half-pixel vertical probes at an integer center in
-// one pass over the reference rows: top predicts
+// Computes all four opposite half-pixel cardinal probes at an integer center
+// in one pass over the source rows. Left predicts (ref[j - 1] + ref[j] + 1) >>
+// 1 and right predicts (ref[j] + ref[j + 1] + 1) >> 1; top predicts
 // (ref[i - 1][j] + ref[i][j] + 1) >> 1 and bottom predicts
 // (ref[i][j] + ref[i + 1][j] + 1) >> 1. These are exactly the two-stage
-// bilinear roundings of the scalar sub-pixel variance path for xoffset 0,
-// yoffset 4. Moments are returned top-first.
-static INLINE void estimated_pref_error_halfpel_ud(
+// bilinear roundings of the scalar sub-pixel variance path for the four
+// cardinal half-pel offsets. Moments are returned left/right/top/bottom.
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+static INLINE void subpel_moment_acc_add_lrud8(
+    SubpelMomentAcc *acc_l, SubpelMomentAcc *acc_r, SubpelMomentAcc *acc_t,
+    SubpelMomentAcc *acc_u, uint16x8_t sv, uint16x8_t rc, uint16x8_t left,
+    uint16x8_t right, uint16x8_t rp, uint16x8_t rn) {
+  const int16x8_t dl = vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(left, rc)),
+                                 vreinterpretq_s16_u16(sv));
+  const int16x8_t dr =
+      vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(rc, right)),
+                vreinterpretq_s16_u16(sv));
+  const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(rp, rc)),
+                                 vreinterpretq_s16_u16(sv));
+  const int16x8_t du = vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(rc, rn)),
+                                 vreinterpretq_s16_u16(sv));
+  subpel_moment_acc_add8(acc_l, dl);
+  subpel_moment_acc_add8(acc_r, dr);
+  subpel_moment_acc_add8(acc_t, dt);
+  subpel_moment_acc_add8(acc_u, du);
+}
+#endif
+
+static INLINE void estimated_pref_error_halfpel_lrud(
     const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params, int bd,
-    unsigned int *var_t, unsigned int *sse_t, unsigned int *var_u,
-    unsigned int *sse_u) {
+    unsigned int *var_l, unsigned int *sse_l, unsigned int *var_r,
+    unsigned int *sse_r, unsigned int *var_t, unsigned int *sse_t,
+    unsigned int *var_u, unsigned int *sse_u) {
   const MSBuffers *ms_buffers = &var_params->ms_buffers;
   const uint16_t *src = ms_buffers->src->buf;
   const uint16_t *ref = get_buf_from_mv(ms_buffers->ref, *this_mv);
@@ -4460,18 +4483,30 @@ static INLINE void estimated_pref_error_halfpel_ud(
   const int w = var_params->w;
   const int h = var_params->h;
   const int area = w * h;
+  int64_t sum_l = 0;
+  int64_t sum_r = 0;
   int64_t sum_t = 0;
   int64_t sum_u = 0;
+  uint64_t sse_l_long = 0;
+  uint64_t sse_r_long = 0;
   uint64_t sse_t_long = 0;
   uint64_t sse_u_long = 0;
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  SubpelMomentAcc acc_l;
+  SubpelMomentAcc acc_r;
   SubpelMomentAcc acc_t;
   SubpelMomentAcc acc_u;
+  subpel_moment_acc_init(&acc_l);
+  subpel_moment_acc_init(&acc_r);
   subpel_moment_acc_init(&acc_t);
   subpel_moment_acc_init(&acc_u);
+  int64_t tail_sum_l = 0;
+  int64_t tail_sum_r = 0;
   int64_t tail_sum_t = 0;
   int64_t tail_sum_u = 0;
+  uint64_t tail_sse_l = 0;
+  uint64_t tail_sse_r = 0;
   uint64_t tail_sse_t = 0;
   uint64_t tail_sse_u = 0;
   const int w8 = w & ~7;
@@ -4482,27 +4517,46 @@ static INLINE void estimated_pref_error_halfpel_ud(
     const uint16_t *rc = ref + i * ref_stride;
     const uint16_t *rn = ref + (i + 1) * ref_stride;
     int j = 0;
-    for (; j < w8; j += 8) {
-      const uint16x8_t sv = vld1q_u16(s + j);
-      const uint16x8_t rcv = vld1q_u16(rc + j);
-      const int16x8_t dt = vsubq_s16(
-          vreinterpretq_s16_u16(vrhaddq_u16(vld1q_u16(rp + j), rcv)),
-          vreinterpretq_s16_u16(sv));
-      const int16x8_t du = vsubq_s16(
-          vreinterpretq_s16_u16(vrhaddq_u16(rcv, vld1q_u16(rn + j))),
-          vreinterpretq_s16_u16(sv));
-      subpel_moment_acc_add8(&acc_t, dt);
-      subpel_moment_acc_add8(&acc_u, du);
+    if (w8 > 0) {
+      uint16x8_t rc_prev = vld1q_u16(rc);
+      uint16x8_t rc_cur = rc_prev;
+      while (j + 16 <= w8) {
+        const uint16x8_t rc_next = vld1q_u16(rc + j + 8);
+        const uint16x8_t left =
+            (j == 0) ? vld1q_u16(rc - 1) : vextq_u16(rc_prev, rc_cur, 7);
+        const uint16x8_t right = vextq_u16(rc_cur, rc_next, 1);
+        subpel_moment_acc_add_lrud8(
+            &acc_l, &acc_r, &acc_t, &acc_u, vld1q_u16(s + j), rc_cur, left,
+            right, vld1q_u16(rp + j), vld1q_u16(rn + j));
+        rc_prev = rc_cur;
+        rc_cur = rc_next;
+        j += 8;
+      }
+      const uint16x8_t left =
+          (j == 0) ? vld1q_u16(rc - 1) : vextq_u16(rc_prev, rc_cur, 7);
+      const uint16x8_t right = vld1q_u16(rc + j + 1);
+      subpel_moment_acc_add_lrud8(
+          &acc_l, &acc_r, &acc_t, &acc_u, vld1q_u16(s + j), rc_cur, left,
+          right, vld1q_u16(rp + j), vld1q_u16(rn + j));
+      j += 8;
     }
     if (w & 4) {
       const uint16x4_t sv = vld1_u16(s + j);
       const uint16x4_t rcv = vld1_u16(rc + j);
+      const int16x4_t dl = vsub_s16(
+          vreinterpret_s16_u16(vrhadd_u16(vld1_u16(rc + j - 1), rcv)),
+          vreinterpret_s16_u16(sv));
+      const int16x4_t dr = vsub_s16(
+          vreinterpret_s16_u16(vrhadd_u16(rcv, vld1_u16(rc + j + 1))),
+          vreinterpret_s16_u16(sv));
       const int16x4_t dt = vsub_s16(
           vreinterpret_s16_u16(vrhadd_u16(vld1_u16(rp + j), rcv)),
           vreinterpret_s16_u16(sv));
       const int16x4_t du = vsub_s16(
           vreinterpret_s16_u16(vrhadd_u16(rcv, vld1_u16(rn + j))),
           vreinterpret_s16_u16(sv));
+      subpel_moment_acc_add4(&acc_l, dl);
+      subpel_moment_acc_add4(&acc_r, dr);
       subpel_moment_acc_add4(&acc_t, dt);
       subpel_moment_acc_add4(&acc_u, du);
       j += 4;
@@ -4510,18 +4564,30 @@ static INLINE void estimated_pref_error_halfpel_ud(
     for (; j < w; ++j) {
       const int sv = s[j];
       const int rcj = rc[j];
+      const int dl = ((rc[j - 1] + rcj + 1) >> 1) - sv;
+      const int dr = ((rcj + rc[j + 1] + 1) >> 1) - sv;
       const int dt = ((rp[j] + rcj + 1) >> 1) - sv;
       const int du = ((rcj + rn[j] + 1) >> 1) - sv;
+      tail_sum_l += dl;
+      tail_sum_r += dr;
       tail_sum_t += dt;
       tail_sum_u += du;
+      tail_sse_l += (uint64_t)((int64_t)dl * dl);
+      tail_sse_r += (uint64_t)((int64_t)dr * dr);
       tail_sse_t += (uint64_t)((int64_t)dt * dt);
       tail_sse_u += (uint64_t)((int64_t)du * du);
     }
   }
+  subpel_moment_acc_flush(&acc_l);
+  subpel_moment_acc_flush(&acc_r);
   subpel_moment_acc_flush(&acc_t);
   subpel_moment_acc_flush(&acc_u);
+  sum_l = subpel_moment_acc_sum(&acc_l) + tail_sum_l;
+  sum_r = subpel_moment_acc_sum(&acc_r) + tail_sum_r;
   sum_t = subpel_moment_acc_sum(&acc_t) + tail_sum_t;
   sum_u = subpel_moment_acc_sum(&acc_u) + tail_sum_u;
+  sse_l_long = subpel_moment_acc_sse(&acc_l) + tail_sse_l;
+  sse_r_long = subpel_moment_acc_sse(&acc_r) + tail_sse_r;
   sse_t_long = subpel_moment_acc_sse(&acc_t) + tail_sse_t;
   sse_u_long = subpel_moment_acc_sse(&acc_u) + tail_sse_u;
 #else
@@ -4533,15 +4599,23 @@ static INLINE void estimated_pref_error_halfpel_ud(
     for (int j = 0; j < w; ++j) {
       const int sv = s[j];
       const int rcj = rc[j];
+      const int dl = ((rc[j - 1] + rcj + 1) >> 1) - sv;
+      const int dr = ((rcj + rc[j + 1] + 1) >> 1) - sv;
       const int dt = ((rp[j] + rcj + 1) >> 1) - sv;
       const int du = ((rcj + rn[j] + 1) >> 1) - sv;
+      sum_l += dl;
+      sum_r += dr;
       sum_t += dt;
       sum_u += du;
+      sse_l_long += (uint64_t)((int64_t)dl * dl);
+      sse_r_long += (uint64_t)((int64_t)dr * dr);
       sse_t_long += (uint64_t)((int64_t)dt * dt);
       sse_u_long += (uint64_t)((int64_t)du * du);
     }
   }
 #endif
+  store_subpel_bilinear_variance(bd, sse_l_long, sum_l, area, sse_l, var_l);
+  store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
   store_subpel_bilinear_variance(bd, sse_t_long, sum_t, area, sse_t, var_t);
   store_subpel_bilinear_variance(bd, sse_u_long, sum_u, area, sse_u, var_u);
 }
@@ -5164,18 +5238,17 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                         av2_is_subpelmv_in_range(mv_limits, right_mv)));
   if (fuse_lr) {
     unsigned int var_l, sse_l, var_r, sse_r;
-    estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
-                                    &sse_l, &var_r, &sse_r);
-    const int thismse_l = (int)var_l;
-    left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
-    left += thismse_l;
-    const int thismse_r = (int)var_r;
-    right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
-    right += thismse_r;
     if (interior) {
       unsigned int var_t, sse_t, var_u, sse_u;
-      estimated_pref_error_halfpel_ud(&this_mv, var_params, xd->bd, &var_t,
-                                      &sse_t, &var_u, &sse_u);
+      estimated_pref_error_halfpel_lrud(
+          &this_mv, var_params, xd->bd, &var_l, &sse_l, &var_r, &sse_r,
+          &var_t, &sse_t, &var_u, &sse_u);
+      const int thismse_l = (int)var_l;
+      left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
+      left += thismse_l;
+      const int thismse_r = (int)var_r;
+      right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
+      right += thismse_r;
       const int thismse_t = (int)var_t;
       up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
       up += thismse_t;
@@ -5195,6 +5268,14 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                                       sse1, &dummy);
       }
     } else {
+      estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
+                                      &sse_l, &var_r, &sse_r);
+      const int thismse_l = (int)var_l;
+      left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
+      left += thismse_l;
+      const int thismse_r = (int)var_r;
+      right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
+      right += thismse_r;
       if (left < *besterr) {
         *besterr = left;
         *best_mv = left_mv;

@@ -1190,6 +1190,68 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+typedef struct {
+  const CdefDualCols *dual_cols;
+  uint64_t(*mse0)[TOTAL_STRENGTHS];
+  int nb_strengths;
+  int slot;
+  int dual;
+  const int *greedy_lev0;
+  const int *greedy_lev1;
+  const uint64_t *greedy_cost;
+  CDEF_PICK_METHOD pick_method;
+  int sb_count;
+} CdefRefineJob;
+
+typedef struct {
+  int best_lev0[CDEF_MAX_STRENGTHS];
+  int best_lev1[CDEF_MAX_STRENGTHS];
+  uint64_t tot_mse;
+} CdefRefineResult;
+
+typedef struct {
+  const CdefRefineJob *jobs;
+  CdefRefineResult *results;
+  uint64_t *best_buf;
+  uint64_t *suffix_buf;
+  int *active_buf;
+  int stride;
+  int num_jobs;
+  int next_job;
+} CdefRefineBatch;
+
+static void cdef_refine_run_job(const CdefRefineBatch *const batch,
+                                const CdefRefineJob *const job) {
+  CdefRefineResult *const res = &batch->results[job->slot];
+  memset(res, 0, sizeof(*res));
+  if (job->dual) {
+    CdefDualCols cols = *job->dual_cols;
+    cols.best = batch->best_buf + (size_t)job->slot * batch->stride;
+    cols.suffix =
+        batch->suffix_buf + (size_t)job->slot * 2 * batch->stride;
+    cols.active = (int *)(cols.suffix + batch->stride);
+    res->tot_mse = joint_strength_search_dual(
+        res->best_lev0, res->best_lev1, job->nb_strengths, &cols,
+        job->greedy_lev0, job->greedy_lev1, job->greedy_cost);
+  } else {
+    res->tot_mse = joint_strength_search(
+        res->best_lev0, job->nb_strengths, job->mse0, job->sb_count,
+        job->pick_method, job->greedy_lev0, job->greedy_cost);
+  }
+}
+
+static int cdef_refine_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefRefineBatch *const batch = (CdefRefineBatch *)arg1;
+  for (;;) {
+    const int idx = __atomic_fetch_add(&batch->next_job, 1, __ATOMIC_RELAXED);
+    if (idx >= batch->num_jobs) break;
+    cdef_refine_run_job(batch, &batch->jobs[idx]);
+  }
+  return 1;
+}
+
 void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                      const YV12_BUFFER_CONFIG *ref, AV2_COMMON *cm,
                      MACROBLOCKD *xd,
@@ -1614,6 +1676,79 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     avm_free(best_sb);
   }
 
+  /* The eight whole-frame refinements are independent given the frozen greedy
+     prefixes. Run them as one batch, largest first, each with private scratch;
+     the signalling simulation, MI updates and RD selection below replay in
+     count order exactly as the serial loop did. */
+  CdefRefineResult refine_results[8];
+  memset(refine_results, 0, sizeof(refine_results));
+  CdefRefineJob refine_jobs[8];
+  const int refine_stride = sb_count > 0 ? sb_count : 1;
+  uint64_t *refine_best = NULL;
+  uint64_t *refine_suffix = NULL;
+  int *refine_active = NULL;
+  if (num_planes > 1) {
+    refine_best =
+        (uint64_t *)avm_malloc((size_t)8 * refine_stride * sizeof(*refine_best));
+    // Keep suffix followed by active in each slot exactly like dual_buf: the
+    // suffix terminator at index stride shares storage with active[0..1] in
+    // the original layout, and active needs stride ints after that.
+    refine_suffix = (uint64_t *)avm_malloc((size_t)8 * 2 * refine_stride *
+                                           sizeof(*refine_suffix));
+    refine_active = NULL;
+  }
+  for (int i = 0; i < 8; ++i) {
+    const int slot = 7 - i;
+    CdefRefineJob *const job = &refine_jobs[i];
+    job->dual_cols = &dual_cols;
+    job->mse0 = mse[0];
+    job->nb_strengths = slot + 1;
+    job->slot = slot;
+    job->dual = num_planes > 1;
+    job->greedy_lev0 = greedy_lev0;
+    job->greedy_lev1 = greedy_lev1;
+    job->greedy_cost = greedy_cost;
+    job->pick_method = pick_method;
+    job->sb_count = sb_count;
+  }
+  CdefRefineBatch refine_batch;
+  memset(&refine_batch, 0, sizeof(refine_batch));
+  refine_batch.jobs = refine_jobs;
+  refine_batch.results = refine_results;
+  refine_batch.best_buf = refine_best;
+  refine_batch.suffix_buf = refine_suffix;
+  refine_batch.active_buf = refine_active;
+  refine_batch.stride = refine_stride;
+  refine_batch.num_jobs = 8;
+  refine_batch.next_job = 0;
+  const int refine_threads = lfmt_threads > 8 ? 8 : lfmt_threads;
+  int refine_dispatched = 0;
+  if (refine_threads > 1) {
+    AVxWorker *const refine_workers = av2_lfmt_pool_get(cpi, refine_threads);
+    if (refine_workers != NULL) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i = 1; i < refine_threads; ++i) {
+        AVxWorker *const worker = &refine_workers[i - 1];
+        worker->hook = cdef_refine_worker_hook;
+        worker->data1 = &refine_batch;
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      cdef_refine_worker_hook(&refine_batch, NULL);
+      for (int i = 1; i < refine_threads; ++i) {
+        if (!winterface->sync(&refine_workers[i - 1])) {
+          assert(0 && "AV2_LFMT CDEF refine worker failed");
+        }
+      }
+      refine_dispatched = 1;
+    }
+  }
+  if (!refine_dispatched) {
+    for (int i = 0; i < 8; ++i) {
+      cdef_refine_run_job(&refine_batch, &refine_jobs[i]);
+    }
+  }
+
   /* Search for different number of signalling bits. */
   int *sim_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*sim_gi));
   int *win_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*win_gi));
@@ -1625,15 +1760,15 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   for (int nb_strengths = 1; nb_strengths <= 8; nb_strengths++) {
     int best_lev0[CDEF_MAX_STRENGTHS];
     int best_lev1[CDEF_MAX_STRENGTHS] = { 0 };
-    uint64_t tot_mse;
+    const CdefRefineResult *const refine_res =
+        &refine_results[nb_strengths - 1];
+    memcpy(best_lev0, refine_res->best_lev0,
+           nb_strengths * sizeof(best_lev0[0]));
     if (num_planes > 1) {
-      tot_mse = joint_strength_search_dual(
-          best_lev0, best_lev1, nb_strengths, &dual_cols, greedy_lev0,
-          greedy_lev1, greedy_cost);
-    } else {
-      tot_mse = joint_strength_search(best_lev0, nb_strengths, mse[0], sb_count,
-                                      pick_method, greedy_lev0, greedy_cost);
+      memcpy(best_lev1, refine_res->best_lev1,
+             nb_strengths * sizeof(best_lev1[0]));
     }
+    uint64_t tot_mse = refine_res->tot_mse;
 
     int luma_strength_less_4_count = 0;
     int chroma_strength_less_4_count = 0;
@@ -1908,6 +2043,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
        cdef_info->cdef_uv_strengths[0]);
 
   if (dual_buf) avm_free(dual_buf);
+  if (refine_best) avm_free(refine_best);
+  if (refine_suffix) avm_free(refine_suffix);
+  if (refine_active) avm_free(refine_active);
   avm_free(mse[0]);
   avm_free(mse[1]);
   avm_free(sim_gi);

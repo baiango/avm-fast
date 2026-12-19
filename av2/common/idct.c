@@ -1086,31 +1086,63 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
   const int32x4_t vround = vdupq_n_s32(1 << (shift - 1));
   const int32x4_t vshift = vdupq_n_s32(-shift);
   const int32x4_t zero = vdupq_n_s32(0);
+  int16_t small_src[IST_8x8_HEIGHT_MAX];
+  int fits_int16 = 1;
+  for (int i = 0; i < reduced_height; i++) {
+    const int32_t s = src[i];
+    small_src[i] = (int16_t)s;
+    fits_int16 &= ((int32_t)small_src[i] == s);
+  }
   const int16_t *kernel_row = kernel;
   tran_low_t *out_ptr = dst;
-  for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
-    int32x4_t lo = vdupq_n_s32(0);
-    int32x4_t hi = vdupq_n_s32(0);
-    const int16_t *k = kernel_row;
-    const tran_low_t *sptr = src;
-    for (int i = 0; i < reduced_height; i++) {
-      const int32_t s = *sptr++;
-      const int16x8_t kw = vld1q_s16(k);
-      const int32x4_t sv = vdupq_n_s32(s);
-      lo = vmlaq_s32(lo, sv, vmovl_s16(vget_low_s16(kw)));
-      hi = vmlaq_s32(hi, sv, vmovl_s16(vget_high_s16(kw)));
-      k += reduced_width;
+  if (fits_int16) {
+    for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
+      int32x4_t lo = vdupq_n_s32(0);
+      int32x4_t hi = vdupq_n_s32(0);
+      const int16_t *k = kernel_row;
+      for (int i = 0; i < reduced_height; i++) {
+        const int16x8_t kw = vld1q_s16(k);
+        const int16x4_t sv = vdup_n_s16(small_src[i]);
+        lo = vmlal_s16(lo, vget_low_s16(kw), sv);
+        hi = vmlal_s16(hi, vget_high_s16(kw), sv);
+        k += reduced_width;
+      }
+      int32x4_t rlo =
+          vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
+      int32x4_t rhi =
+          vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
+      rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
+      rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
+      rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
+      rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
+      vst1q_s32(out_ptr, rlo);
+      vst1q_s32(out_ptr + 4, rhi);
     }
-    int32x4_t rlo =
-        vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
-    int32x4_t rhi =
-        vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
-    rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
-    rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
-    rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
-    rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
-    vst1q_s32(out_ptr, rlo);
-    vst1q_s32(out_ptr + 4, rhi);
+  } else {
+    for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
+      int32x4_t lo = vdupq_n_s32(0);
+      int32x4_t hi = vdupq_n_s32(0);
+      const int16_t *k = kernel_row;
+      const tran_low_t *sptr = src;
+      for (int i = 0; i < reduced_height; i++) {
+        const int32_t s = *sptr++;
+        const int16x8_t kw = vld1q_s16(k);
+        const int32x4_t sv = vdupq_n_s32(s);
+        lo = vmlaq_s32(lo, sv, vmovl_s16(vget_low_s16(kw)));
+        hi = vmlaq_s32(hi, sv, vmovl_s16(vget_high_s16(kw)));
+        k += reduced_width;
+      }
+      int32x4_t rlo =
+          vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
+      int32x4_t rhi =
+          vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
+      rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
+      rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
+      rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
+      rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
+      vst1q_s32(out_ptr, rlo);
+      vst1q_s32(out_ptr + 4, rhi);
+    }
   }
 #else
   const int16_t *kernel_row = kernel;

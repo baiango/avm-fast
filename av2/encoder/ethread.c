@@ -512,7 +512,22 @@ typedef struct RowMtCodingDispatch {
   int first_tile_id[MAX_NUM_THREADS];
   int first_mi_row[MAX_NUM_THREADS];
   uint8_t has_first_job[MAX_NUM_THREADS];
+  uint64_t unissued_tiles[(MAX_TILE_ROWS * MAX_TILE_COLS + 63) / 64];
 } RowMtCodingDispatch;
+
+static AVM_INLINE int row_mt_tile_is_unissued(
+    const RowMtCodingDispatch *dispatch, int tile_id) {
+  return (int)((dispatch->unissued_tiles[tile_id >> 6] >> (tile_id & 63)) & 1);
+}
+
+static AVM_INLINE void row_mt_retire_tile_if_exhausted(
+    RowMtCodingDispatch *dispatch, int tile_id, const TileDataEnc *tile) {
+  if (dispatch != NULL &&
+      tile->row_mt_sync.next_mi_row >= tile->tile_info.mi_row_end) {
+    dispatch->unissued_tiles[tile_id >> 6] &=
+        ~((uint64_t)1 << (tile_id & 63));
+  }
+}
 
 static AVM_INLINE int row_mt_tile_row_capacity(AV2_COMMON *const cm,
                                                const TileInfo *tile_info) {
@@ -596,9 +611,10 @@ static AVM_INLINE int get_next_job(TileDataEnc *const tile_data,
   return 0;
 }
 
-static AVM_INLINE void switch_tile_and_get_next_job(
+static AVM_INLINE void switch_tile_and_get_next_job_dispatch(
     AV2_COMMON *const cm, TileDataEnc *const tile_data, int *cur_tile_id,
-    int *current_mi_row, int *end_of_frame, int is_firstpass) {
+    int *current_mi_row, int *end_of_frame, int is_firstpass,
+    RowMtCodingDispatch *dispatch) {
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
 
@@ -610,6 +626,8 @@ static AVM_INLINE void switch_tile_and_get_next_job(
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
     for (int tile_col = 0; tile_col < tile_cols; tile_col++) {
       int tile_index = tile_row * tile_cols + tile_col;
+      if (dispatch != NULL && !row_mt_tile_is_unissued(dispatch, tile_index))
+        continue;
       TileDataEnc *const this_tile = &tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
@@ -671,7 +689,17 @@ static AVM_INLINE void switch_tile_and_get_next_job(
     *cur_tile_id = tile_id;
     get_next_job(&tile_data[tile_id], current_mi_row,
                  is_firstpass ? FP_MIB_SIZE : cm->mib_size);
+    if (dispatch != NULL && !is_firstpass)
+      row_mt_retire_tile_if_exhausted(dispatch, tile_id, &tile_data[tile_id]);
   }
+}
+
+static AVM_INLINE void switch_tile_and_get_next_job(
+    AV2_COMMON *const cm, TileDataEnc *const tile_data, int *cur_tile_id,
+    int *current_mi_row, int *end_of_frame, int is_firstpass) {
+  switch_tile_and_get_next_job_dispatch(cm, tile_data, cur_tile_id,
+                                         current_mi_row, end_of_frame,
+                                         is_firstpass, NULL);
 }
 
 static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
@@ -972,7 +1000,8 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
         TileDataEnc *const home = &cpi->tile_data[cur_tile_id];
         if (home->row_mt_sync.next_mi_row < home->tile_info.mi_row_end) {
           if (row_mt_tile_first_sb_ready(cm, home)) {
-            get_next_job(home, &current_mi_row, cm->mib_size);
+            if (get_next_job(home, &current_mi_row, cm->mib_size))
+              row_mt_retire_tile_if_exhausted(dispatch, cur_tile_id, home);
           } else {
             // The home row's first SB is still blocked. Consult the cross-tile
             // runnable chooser before waiting on it, and allow a producer to
@@ -980,10 +1009,12 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
             int frame_done = 0;
             int chosen_tile = cur_tile_id;
             int chosen_mi_row = -1;
-            switch_tile_and_get_next_job(cm, cpi->tile_data, &chosen_tile,
-                                         &chosen_mi_row, &frame_done, 0);
+            switch_tile_and_get_next_job_dispatch(
+                cm, cpi->tile_data, &chosen_tile, &chosen_mi_row, &frame_done,
+                0, dispatch);
             if (frame_done) {
-              get_next_job(home, &current_mi_row, cm->mib_size);
+              if (get_next_job(home, &current_mi_row, cm->mib_size))
+                row_mt_retire_tile_if_exhausted(dispatch, cur_tile_id, home);
             } else {
               cur_tile_id = chosen_tile;
               current_mi_row = chosen_mi_row;
@@ -992,8 +1023,9 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
         } else {
           // No jobs are available for the current tile. Query for the status
           // of other tiles and get the next job if available.
-          switch_tile_and_get_next_job(cm, cpi->tile_data, &cur_tile_id,
-                                       &current_mi_row, &end_of_frame, 0);
+          switch_tile_and_get_next_job_dispatch(
+              cm, cpi->tile_data, &cur_tile_id, &current_mi_row, &end_of_frame,
+              0, dispatch);
         }
       }
 #if CONFIG_MULTITHREAD
@@ -1964,6 +1996,9 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
+      if (this_tile->tile_info.mi_row_end > this_tile->tile_info.mi_row_start)
+        dispatch.unissued_tiles[tile_index >> 6] |=
+            (uint64_t)1 << (tile_index & 63);
 
       av2_inter_mode_data_init(this_tile);
       av2_zero_above_context(cm, &cpi->td.mb.e_mbd,
@@ -1996,17 +2031,23 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
         const int capacity = row_mt_tile_row_capacity(cm, &home->tile_info);
         int chosen_tile = home_tile;
         int chosen_mi_row = -1;
-        if (!(home_sync->num_threads_working < capacity &&
-              home_sync->next_mi_row < home->tile_info.mi_row_end &&
-              get_next_job(home, &chosen_mi_row, cm->mib_size))) {
+        const int got_home =
+            home_sync->num_threads_working < capacity &&
+            home_sync->next_mi_row < home->tile_info.mi_row_end &&
+            get_next_job(home, &chosen_mi_row, cm->mib_size);
+        if (got_home) {
+          row_mt_retire_tile_if_exhausted(&dispatch, home_tile, home);
+        } else {
           int frame_done = 0;
           chosen_mi_row = -1;
-          switch_tile_and_get_next_job(cm, cpi->tile_data, &chosen_tile,
-                                       &chosen_mi_row, &frame_done, 0);
+          switch_tile_and_get_next_job_dispatch(
+              cm, cpi->tile_data, &chosen_tile, &chosen_mi_row, &frame_done, 0,
+              &dispatch);
           if (frame_done) {
             chosen_tile = home_tile;
-            if (home_sync->next_mi_row < home->tile_info.mi_row_end)
-              get_next_job(home, &chosen_mi_row, cm->mib_size);
+            if (home_sync->next_mi_row < home->tile_info.mi_row_end &&
+                get_next_job(home, &chosen_mi_row, cm->mib_size))
+              row_mt_retire_tile_if_exhausted(&dispatch, home_tile, home);
           }
         }
         assert(chosen_mi_row >= 0);

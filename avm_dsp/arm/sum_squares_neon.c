@@ -397,8 +397,6 @@ uint64_t avm_sum_sse_subtract_2d_i16_neon(const uint16_t *src, int src_stride,
   uint64x2_t v_ss1 = vdupq_n_u64(0);
   uint32_t sum_tail = 0;
   uint64_t ss_tail = 0;
-  const int chunks = (width + 7) >> 3;
-  const int rchunk = chunks > 0 ? (128 / chunks > 0 ? 128 / chunks : 1) : 1;
 
   if (width == 4) {
     int y = 0;
@@ -506,6 +504,17 @@ uint64_t avm_sum_sse_subtract_2d_i16_neon(const uint16_t *src, int src_stride,
     return ss;
   }
 
+  int rchunk;
+  switch (width) {
+    case 8: rchunk = 128; break;
+    case 16: rchunk = 64; break;
+    case 32: rchunk = 32; break;
+    default: {
+      const int chunks = (width + 7) >> 3;
+      rchunk = chunks > 0 ? (128 / chunks > 0 ? 128 / chunks : 1) : 1;
+      break;
+    }
+  }
   int y = 0;
   int32x4_t sum_v = vdupq_n_s32(0);
   while (y < height) {

@@ -2778,7 +2778,14 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
  * in this function. Estimated noise levels for YUV planes will be
  * saved in `noise_levels`.
  */
-static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
+static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
+                                           const int plane,
+                                           const int bit_depth,
+                                           AVxWorker *const workers,
+                                           const int worker_base,
+                                           int max_lanes);
+
+static void tf_setup_filtering_buffer(AV2_COMP *cpi,
                                       const int filter_frame_lookahead_idx,
                                       const int is_second_arf,
                                       YV12_BUFFER_CONFIG **frames,
@@ -2822,9 +2829,27 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
   assert(to_filter_buf != NULL);
   const YV12_BUFFER_CONFIG *to_filter_frame = &to_filter_buf->img;
   const int num_planes = av2_num_planes(&cpi->common);
-  for (int plane = 0; plane < num_planes; ++plane) {
-    noise_levels[plane] = av2_estimate_noise_from_single_plane(
-        to_filter_frame, plane, cpi->common.seq_params.bit_depth);
+  const int bit_depth = cpi->common.seq_params.bit_depth;
+  if (tf_r5_item_enabled("AV2_R5_136")) {
+    const int max_threads = tf_requested_threads(cpi);
+    AVxWorker *noise_workers = NULL;
+    if (max_threads > 1) {
+      noise_workers = av2_lfmt_pool_get(cpi, max_threads);
+    }
+    for (int plane = 0; plane < num_planes; ++plane) {
+      if (noise_workers != NULL) {
+        noise_levels[plane] = tf_estimate_noise_plane_team(
+            to_filter_frame, plane, bit_depth, noise_workers, 0, max_threads);
+      } else {
+        noise_levels[plane] = av2_estimate_noise_from_single_plane(
+            to_filter_frame, plane, bit_depth);
+      }
+    }
+  } else {
+    for (int plane = 0; plane < num_planes; ++plane) {
+      noise_levels[plane] = av2_estimate_noise_from_single_plane(
+          to_filter_frame, plane, bit_depth);
+    }
   }
   // Get quantization factor.
   const int q = get_q(cpi);
@@ -2922,6 +2947,110 @@ double av2_estimate_noise_from_single_plane(const YV12_BUFFER_CONFIG *frame,
 #endif
   return tf_noise_estimate_plane_scalar(src16, width, height, stride,
                                         bit_depth);
+}
+
+typedef struct {
+  const uint16_t *src;
+  int width;
+  int height;
+  int stride;
+  int bit_depth;
+  int row_begin;
+  int row_end;
+  int64_t accum;
+  int count;
+} TfNoiseJob;
+
+static int tf_noise_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  TfNoiseJob *const job = (TfNoiseJob *)data1;
+  job->accum = 0;
+  job->count = 0;
+#if defined(__ARM_NEON)
+  if (job->bit_depth >= 8 && job->bit_depth <= 12) {
+    tf_noise_accumulate_plane_neon_range(
+        job->src, job->width, job->height, job->stride, job->bit_depth,
+        job->row_begin, job->row_end, &job->accum, &job->count);
+    return 1;
+  }
+#endif
+  tf_noise_accumulate_plane_scalar_range(
+      job->src, job->width, job->height, job->stride, job->bit_depth,
+      job->row_begin, job->row_end, &job->accum, &job->count);
+  return 1;
+}
+
+static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
+                                           const int plane,
+                                           const int bit_depth,
+                                           AVxWorker *const workers,
+                                           const int worker_base,
+                                           int max_lanes) {
+  const int is_y_plane = (plane == 0);
+  const int height = frame->crop_heights[is_y_plane ? 0 : 1];
+  const int width = frame->crop_widths[is_y_plane ? 0 : 1];
+  const int stride = frame->strides[is_y_plane ? 0 : 1];
+  const uint16_t *const src16 = frame->buffers[plane];
+  const int interior = height - 2;
+  if (interior <= 0) return -1.0;
+  if (max_lanes < 1) max_lanes = 1;
+  int lanes = AVMMIN(max_lanes, interior);
+#if CONFIG_MULTITHREAD
+  if (lanes > 1 && workers != NULL) {
+    TfNoiseJob jobs[MAX_NUM_THREADS];
+    const size_t job_count = (size_t)lanes;
+    assert(job_count <= MAX_NUM_THREADS);
+    for (int i = 0; i < lanes; ++i) {
+      TfNoiseJob *const job = &jobs[i];
+      job->src = src16;
+      job->width = width;
+      job->height = height;
+      job->stride = stride;
+      job->bit_depth = bit_depth;
+      job->row_begin = 1 + (interior * i) / lanes;
+      job->row_end = 1 + (interior * (i + 1)) / lanes;
+      job->accum = 0;
+      job->count = 0;
+    }
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < lanes; ++i) {
+      AVxWorker *const worker = &workers[worker_base + i - 1];
+      worker->hook = tf_noise_worker_hook;
+      worker->data1 = &jobs[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    tf_noise_worker_hook(&jobs[0], NULL);
+    for (int i = 1; i < lanes; ++i) {
+      if (!winterface->sync(&workers[worker_base + i - 1])) {
+        assert(0 && "TF noise worker failed");
+      }
+    }
+    int64_t accum = 0;
+    int count = 0;
+    for (int i = 0; i < lanes; ++i) {
+      accum += jobs[i].accum;
+      count += jobs[i].count;
+    }
+    return (count < 16) ? -1.0
+                        : (double)accum / (6 * count) * 1.25331413732;
+  }
+#else
+  (void)workers;
+  (void)worker_base;
+#endif
+  TfNoiseJob job;
+  job.src = src16;
+  job.width = width;
+  job.height = height;
+  job.stride = stride;
+  job.bit_depth = bit_depth;
+  job.row_begin = 1;
+  job.row_end = height - 1;
+  tf_noise_worker_hook(&job, NULL);
+  return (job.count < 16)
+             ? -1.0
+             : (double)job.accum / (6 * job.count) * 1.25331413732;
 }
 
 int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,

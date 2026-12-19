@@ -1537,30 +1537,40 @@ typedef struct BestMatchResults {
 // best matches WienerNonsepInfo *filter. This is useful when encoding filter
 // where the match index is first encoded and then the filter is encoded
 // conditioned on the relevant dictionary-filter.
+#define WNS_DICT_MAX_SLOTS 64
+
 static BestMatchResults find_best_match_for_class(
     const RestSearchCtxt *rsc, WienerNonsepInfo *filter, int class_id,
-    const int16_t *frame_filter_dictionary, int dict_stride,
+    const int16_t (*cached_taps)[WIENERNS_TAPS_MAX],
     const WienernsFilterParameters *nsfilter_params,
     WienerNonsepInfoBank *bank) {
   BestMatchResults best_match_results = { 0 };
   const int bank_ref = 0;
   assert(bank->bank_size_for_class[class_id] == 0);
-  WienerNonsepInfo tmp_filter;
-  tmp_filter.num_classes = filter->num_classes;
+  const int num_feat = nsfilter_params->ncoeffs;
 
   int64_t best_scr = INT_MAX;
   int best_filter_index = ILLEGAL_MATCH;
   const int nopcw =
       disable_pcwiener_filters_in_framefilters(&rsc->cm->seq_params);
   const int max_filter_index = num_dictionary_slots(filter->num_classes, nopcw);
+  assert(max_filter_index <= WNS_DICT_MAX_SLOTS);
+  int allowed[WNS_DICT_MAX_SLOTS];
+  int num_allowed = 0;
   for (int filter_index = 0; filter_index < max_filter_index; ++filter_index) {
-    if (!is_match_allowed(filter_index, class_id, filter->num_classes))
-      continue;
+    if (is_match_allowed(filter_index, class_id, filter->num_classes))
+      allowed[num_allowed++] = filter_index;
+  }
+  assert(num_allowed > 0);
+  // The bank was empty on entry, so every trial rewrites its one class slot.
+  int16_t *bank_taps =
+      nsfilter_taps(av2_ref_from_wienerns_bank(bank, bank_ref, class_id),
+                    class_id);
+  for (int k = 0; k < num_allowed; ++k) {
+    const int filter_index = allowed[k];
     filter->match_indices[class_id] = filter_index;
-    fill_filter_with_match(&tmp_filter, frame_filter_dictionary, dict_stride,
-                           filter->match_indices, nsfilter_params, class_id,
-                           nopcw);
-    av2_upd_to_wienerns_bank(bank, bank_ref, &tmp_filter, class_id);
+    memcpy(bank_taps, cached_taps[filter_index],
+           (size_t)num_feat * sizeof(*bank_taps));
     bank->bank_size_for_class[class_id] = 1;
     const int64_t score = count_wienerns_bits_set_limit(
         rsc->plane, &rsc->x->mode_costs, filter, bank, nsfilter_params,
@@ -1594,12 +1604,31 @@ static void find_best_match_for_filter(const RestSearchCtxt *rsc,
   WienerNonsepInfoBank tmp_bank;
   av2_reset_wienerns_bank(&tmp_bank, base_qindex, filter->num_classes, 0);
   BestMatchResults best_match_results[WIENERNS_MAX_CLASSES] = { 0 };
-  for (int c_id = 0; c_id < filter->num_classes; ++c_id) {
+  const int num_feat = nsfilter_params->ncoeffs;
+  const int num_classes = filter->num_classes;
+  const int max_filter_index = num_dictionary_slots(num_classes, nopcw);
+  assert(max_filter_index <= WNS_DICT_MAX_SLOTS);
+  int16_t cached_taps[WNS_DICT_MAX_SLOTS][WIENERNS_TAPS_MAX];
+  for (int idx = 0; idx < max_filter_index; ++idx) {
+    if (idx >= prev_filters_begin(num_classes) &&
+        idx < prev_filters_end(num_classes))
+      continue;
+    memcpy(cached_taps[idx],
+           frame_filter_dictionary + (size_t)idx * dict_stride,
+           (size_t)num_feat * sizeof(int16_t));
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
     best_match_results[c_id] =
-        find_best_match_for_class(rsc, filter, c_id, frame_filter_dictionary,
-                                  dict_stride, nsfilter_params, &tmp_bank);
+        find_best_match_for_class(rsc, filter, c_id, cached_taps,
+                                  nsfilter_params, &tmp_bank);
     add_filter_to_dictionary(filter, c_id, nsfilter_params,
                              frame_filter_dictionary, dict_stride, nopcw);
+    const int slot = prev_filters_begin(num_classes) + c_id;
+    if (slot < prev_filters_end(num_classes)) {
+      memcpy(cached_taps[slot],
+             frame_filter_dictionary + (size_t)slot * dict_stride,
+             (size_t)num_feat * sizeof(int16_t));
+    }
   }
 
   int use_one_match_indices[WIENERNS_MAX_CLASSES] = { 0 };

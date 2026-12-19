@@ -4480,8 +4480,20 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
                     cpi->sf.lc_sf.bias_against_cdef);
 
     // Apply the filter
-    if (cm->cdef_info.cdef_frame_enable)
-      av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+    if (cm->cdef_info.cdef_frame_enable) {
+      const int lfmt_threads = av2_lfmt_num_workers(cpi);
+      AVxWorker *const lfmt_workers =
+          lfmt_threads > 1 ? av2_lfmt_pool_get(cpi, lfmt_threads) : NULL;
+      if (lfmt_threads > 1 && lfmt_workers != NULL) {
+        extern void av2_cdef_frame_apply_mt_enc(AV2_COMMON * cm,
+                                                MACROBLOCKD * xd,
+                                                AVxWorker * workers,
+                                                int num_threads);
+        av2_cdef_frame_apply_mt_enc(cm, xd, lfmt_workers, lfmt_threads);
+      } else {
+        av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+      }
+    }
 
 #if CONFIG_MISMATCH_DEBUG
     mismatch_record_frame(&cm->cur_frame->buf, num_planes, 1);

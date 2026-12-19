@@ -83,29 +83,6 @@ static INLINE int highbd_sse_max_products(int max_diff) {
     }                                                                          \
   } while (0)
 
-static INLINE uint32_t highbd_sse_W8x1_neon(uint16x8_t q2, uint16x8_t q3) {
-  uint32_t sse;
-  const uint32_t sse1 = 0;
-  const uint32x4_t q1 = vld1q_dup_u32(&sse1);
-
-  uint16x8_t q4 = vabdq_u16(q2, q3);  // diff = abs(a[x] - b[x])
-  uint16x4_t d0 = vget_low_u16(q4);
-  uint16x4_t d1 = vget_high_u16(q4);
-
-  uint32x4_t q6 = vmlal_u16(q1, d0, d0);
-  uint32x4_t q7 = vmlal_u16(q1, d1, d1);
-
-  uint32x2_t d4 = vadd_u32(vget_low_u32(q6), vget_high_u32(q6));
-  uint32x2_t d5 = vadd_u32(vget_low_u32(q7), vget_high_u32(q7));
-
-  uint32x2_t d6 = vadd_u32(d4, d5);
-
-  sse = vget_lane_u32(d6, 0);
-  sse += vget_lane_u32(d6, 1);
-
-  return sse;
-}
-
 /* Fixed-width aligned row chunk: `width` is a multiple of 32 and at most
  * 4096.  Each lane of each 32-bit accumulator pair receives at most 128
  * products (128 * 4095^2 < 2^32) before widening into the 64-bit sum. */
@@ -167,22 +144,33 @@ static int64_t highbd_sse_neon_impl(const uint16_t *a, int a_stride,
 
   switch (width) {
     case 4: {
-      int64_t sse = 0;
       int y = 0;
-      for (; y + 2 <= height; y += 2) {
-        const uint16x8_t va =
-            vcombine_u16(vld1_u16(a), vld1_u16(a + a_stride));
-        const uint16x8_t vb =
-            vcombine_u16(vld1_u16(b), vld1_u16(b + b_stride));
-        sse += highbd_sse_W8x1_neon(va, vb);
-        a += 2 * a_stride;
-        b += 2 * b_stride;
+      const int rchunk = max_products > 0 ? max_products : 1;
+      while (y < height) {
+        const int r = (height - y) < rchunk ? (height - y) : rchunk;
+        uint32x4_t sq0 = vdupq_n_u32(0);
+        uint32x4_t sq1 = sq0;
+        int ri = 0;
+        for (; ri + 2 <= r; ri += 2) {
+          const uint16x4_t d0 = vabd_u16(
+              vld1_u16(a + (size_t)(y + ri) * a_stride),
+              vld1_u16(b + (size_t)(y + ri) * b_stride));
+          const uint16x4_t d1 = vabd_u16(
+              vld1_u16(a + (size_t)(y + ri + 1) * a_stride),
+              vld1_u16(b + (size_t)(y + ri + 1) * b_stride));
+          sq0 = vaddq_u32(sq0, vmull_u16(d0, d0));
+          sq1 = vaddq_u32(sq1, vmull_u16(d1, d1));
+        }
+        if (ri < r) {
+          const uint16x4_t d0 = vabd_u16(
+              vld1_u16(a + (size_t)(y + ri) * a_stride),
+              vld1_u16(b + (size_t)(y + ri) * b_stride));
+          sq0 = vaddq_u32(sq0, vmull_u16(d0, d0));
+        }
+        acc = sse_widen_add_u32(acc, sq0);
+        acc = sse_widen_add_u32(acc, sq1);
+        y += r;
       }
-      if (y < height) {
-        const uint16x4_t d = vabd_u16(vld1_u16(a), vld1_u16(b));
-        acc = sse_widen_add_u32(acc, vmull_u16(d, d));
-      }
-      scalar_sse += (uint64_t)sse;
       break;
     }
     case 8: {

@@ -1375,16 +1375,15 @@ static __attribute__((noinline)) void inv_txfm_neon_block(
   const int32x4_t cmin = vdupq_n_s32(rng_min);
   const int32x4_t cmax = vdupq_n_s32(rng_max);
   if (do_sqrt2) {
+    // (v * NewInvSqrt2 + (1 << (NewSqrt2Bits - 1))) >> NewSqrt2Bits via
+    // signed rounded doubling multiply-high. NewInvSqrt2 << (31 - NewSqrt2Bits)
+    // is positive and fits in int32_t, so saturation cannot occur.
+    const int32x4_t inv_sqrt2_mul =
+        vdupq_n_s32(NewInvSqrt2 << (31 - NewSqrt2Bits));
     int i = 0;
     for (; i + 3 < n; i += 4) {
       int32x4_t v = vld1q_s32(input + i);
-      int64x2_t lo = vmull_s32(vget_low_s32(v), vdup_n_s32(NewInvSqrt2));
-      int64x2_t hi = vmull_s32(vget_high_s32(v), vdup_n_s32(NewInvSqrt2));
-      int32x2_t lo_s =
-          vmovn_s64(vshrq_n_s64(vaddq_s64(lo, vdupq_n_s64(1 << 11)), 12));
-      int32x2_t hi_s =
-          vmovn_s64(vshrq_n_s64(vaddq_s64(hi, vdupq_n_s64(1 << 11)), 12));
-      v = vcombine_s32(lo_s, hi_s);
+      v = vqrdmulhq_s32(v, inv_sqrt2_mul);
       v = vmaxq_s32(vminq_s32(v, cmax), cmin);
       vst1q_s32(block + i, v);
     }

@@ -1355,8 +1355,10 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
          sizeof(dst->tpl_keep_ref_frame));
   // picked_ref_frames_mask is cleared at the start of every superblock.
   dst->must_find_valid_partition = src->must_find_valid_partition;
-  memcpy(dst->thresh_freq_fact, src->thresh_freq_fact,
-         sizeof(dst->thresh_freq_fact));
+  // thresh_freq_fact is reset by reset_thresh_freq_fact() at the start of
+  // every superblock row in av2_encode_sb_row() before any read on coding
+  // paths, so the caller-to-worker copy is dead for both row-MT and whole-tile
+  // dispatch. Alternate entry points do not use this helper.
   memcpy(dst->winner_mode_stats, src->winner_mode_stats,
          sizeof(dst->winner_mode_stats));
   dst->winner_mode_count = src->winner_mode_count;

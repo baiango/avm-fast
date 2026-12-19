@@ -1611,11 +1611,20 @@ void av2_intra_mlp_compute_mode_mask(
   intra_mode_mlp_predict(mlp_features, mlp_logits);
 
   // Use MLP top-K if confident, fall back to HOG if all logits negative.
-  float max_logit = mlp_logits[0];
-  for (int i = 1; i < MLP_OUTPUT_DIM; i++)
-    if (mlp_logits[i] > max_logit) max_logit = mlp_logits[i];
-
-  if (max_logit >= 0.0f) {
+  // A finite first logit decides the sign of the maximum as soon as any score
+  // is nonnegative; keep the first-NaN fallback outcome unchanged.
+  int mlp_confident = 0;
+  if (mlp_logits[0] >= 0.0f) {
+    mlp_confident = 1;
+  } else if (mlp_logits[0] == mlp_logits[0]) {
+    for (int i = 1; i < MLP_OUTPUT_DIM; i++) {
+      if (mlp_logits[i] >= 0.0f) {
+        mlp_confident = 1;
+        break;
+      }
+    }
+  }
+  if (mlp_confident) {
     intra_mode_mlp_get_topk(mlp_logits, MLP_TOP_K, mlp_topk_modes);
     for (int i = 0; i < MLP_TOP_K; i++) mlp_mode_mask[mlp_topk_modes[i]] = 1;
   } else {

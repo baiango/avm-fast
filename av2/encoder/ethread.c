@@ -1208,16 +1208,24 @@ typedef unsigned int row_mt_u32x4 __attribute__(
 // Merged FRAME_COUNTS reduction: keep a cache-sized destination chunk hot
 // while adding every worker's copy, in the same order as the old per-worker
 // reductions. FRAME_COUNTS consists solely of unsigned int members.
-static AVM_INLINE void accumulate_frame_counts_workers(
+enum {
+  ACCUM_STRIP_INTS = 16,
+  // Split destination ranges on 128-byte boundaries so adjacent owners do not
+  // write into each other's cache lines on Apple arm64.
+  ACCUM_RANGE_ALIGN_INTS = 32,
+  // Below this table size the launch/join rendezvous costs more than the
+  // reduction itself; the default build's FRAME_COUNTS is only 40 ints.
+  ACCUM_PARALLEL_MIN_INTS = 4096,
+};
+
+static AVM_INLINE void accumulate_frame_counts_range(
     FRAME_COUNTS *const acc_counts,
-    const FRAME_COUNTS *const *worker_counts, int num_worker_counts) {
-  if (num_worker_counts == 0) return;
+    const FRAME_COUNTS *const *worker_counts, int num_worker_counts,
+    size_t begin, size_t end) {
   unsigned int *const acc = (unsigned int *)acc_counts;
-  const size_t n_counts = sizeof(FRAME_COUNTS) / sizeof(unsigned int);
-  enum { ACCUM_STRIP_INTS = 16 };
-  size_t base = 0;
+  size_t base = begin;
 #if defined(__GNUC__) || defined(__clang__)
-  for (; base + ACCUM_STRIP_INTS <= n_counts; base += ACCUM_STRIP_INTS) {
+  for (; base + ACCUM_STRIP_INTS <= end; base += ACCUM_STRIP_INTS) {
     row_mt_u32x4 dst0 = *(const row_mt_u32x4 *)(acc + base + 0);
     row_mt_u32x4 dst1 = *(const row_mt_u32x4 *)(acc + base + 4);
     row_mt_u32x4 dst2 = *(const row_mt_u32x4 *)(acc + base + 8);
@@ -1236,13 +1244,95 @@ static AVM_INLINE void accumulate_frame_counts_workers(
     *(row_mt_u32x4 *)(acc + base + 12) = dst3;
   }
 #endif
-  for (; base < n_counts; ++base) {
+  for (; base < end; ++base) {
     unsigned int sum = acc[base];
     for (int w = 0; w < num_worker_counts; ++w) {
       const unsigned int *const cnt = (const unsigned int *)worker_counts[w];
       sum += cnt[base];
     }
     acc[base] = sum;
+  }
+}
+
+typedef struct {
+  FRAME_COUNTS *acc_counts;
+  const FRAME_COUNTS *const *worker_counts;
+  int num_worker_counts;
+  size_t begin;
+  size_t end;
+} FrameCountAccumTask;
+
+static int accumulate_frame_counts_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  const FrameCountAccumTask *const task = (const FrameCountAccumTask *)arg2;
+  accumulate_frame_counts_range(task->acc_counts, task->worker_counts,
+                                task->num_worker_counts, task->begin,
+                                task->end);
+  return 1;
+}
+
+static AVM_INLINE void accumulate_frame_counts_workers(
+    MultiThreadInfo *mt_info, FRAME_COUNTS *const acc_counts,
+    const FRAME_COUNTS *const *worker_counts, int num_worker_counts,
+    int num_workers) {
+  if (num_worker_counts == 0) return;
+  const size_t n_counts = sizeof(FRAME_COUNTS) / sizeof(unsigned int);
+  if (n_counts < ACCUM_PARALLEL_MIN_INTS || num_workers <= 1) {
+    accumulate_frame_counts_range(acc_counts, worker_counts, num_worker_counts,
+                                  0, n_counts);
+    return;
+  }
+  const size_t n_units =
+      (n_counts + ACCUM_RANGE_ALIGN_INTS - 1) / ACCUM_RANGE_ALIGN_INTS;
+  int participants = num_workers;
+  if ((size_t)participants > n_units) participants = (int)n_units;
+  if (participants <= 1) {
+    accumulate_frame_counts_range(acc_counts, worker_counts, num_worker_counts,
+                                  0, n_counts);
+    return;
+  }
+  AVxWorker *const workers = mt_info->workers;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  FrameCountAccumTask tasks[MAX_NUM_THREADS];
+  AVxWorkerHook saved_hooks[MAX_NUM_THREADS];
+  void *saved_data1[MAX_NUM_THREADS];
+  void *saved_data2[MAX_NUM_THREADS];
+  const int launched = participants - 1;
+  assert(launched < MAX_NUM_THREADS);
+  for (int p = 1; p < participants; ++p) {
+    const size_t unit_begin =
+        (size_t)p * n_units / (size_t)participants;
+    const size_t unit_end =
+        (size_t)(p + 1) * n_units / (size_t)participants;
+    FrameCountAccumTask *const task = &tasks[p];
+    task->acc_counts = acc_counts;
+    task->worker_counts = worker_counts;
+    task->num_worker_counts = num_worker_counts;
+    task->begin = unit_begin * ACCUM_RANGE_ALIGN_INTS;
+    task->end = unit_end * ACCUM_RANGE_ALIGN_INTS;
+    if (task->end > n_counts) task->end = n_counts;
+    AVxWorker *const worker = &workers[p];
+    saved_hooks[p] = worker->hook;
+    saved_data1[p] = worker->data1;
+    saved_data2[p] = worker->data2;
+    worker->hook = accumulate_frame_counts_worker_hook;
+    worker->data1 = &mt_info->tile_thr_data[p];
+    worker->data2 = task;
+    winterface->launch(worker);
+  }
+  {
+    const size_t unit_end = n_units / (size_t)participants;
+    size_t end = unit_end * ACCUM_RANGE_ALIGN_INTS;
+    if (end > n_counts) end = n_counts;
+    accumulate_frame_counts_range(acc_counts, worker_counts, num_worker_counts,
+                                  0, end);
+  }
+  for (int p = launched; p >= 1; --p) {
+    AVxWorker *const worker = &workers[p];
+    (void)winterface->sync(worker);
+    worker->hook = saved_hooks[p];
+    worker->data1 = saved_data1[p];
+    worker->data2 = saved_data2[p];
   }
 }
 
@@ -1271,8 +1361,8 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
 #endif  // CONFIG_SPEED_STATS
     }
   }
-  accumulate_frame_counts_workers(&cpi->counts, worker_counts,
-                                  num_worker_counts);
+  accumulate_frame_counts_workers(&cpi->mt_info, &cpi->counts, worker_counts,
+                                  num_worker_counts, num_workers);
 }
 
 static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,

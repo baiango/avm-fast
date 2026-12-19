@@ -2351,7 +2351,46 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
   // merge statistics accumulation.
   assert((int)current_unit_offsets->size == num_entries);
   assert(num_entries > 0);
-  for (int n = 0; n + 1 < num_entries; ++n) {
+  int n = 0;
+  for (; n + 2 < num_entries; n += 2) {
+    const int stack_pos0 =
+        *(const int *)avm_vector_const_get(current_unit_offsets, n);
+    RstUnitSnapshot *old_unit0 = (RstUnitSnapshot *)avm_vector_const_get(
+        current_unit_stack, stack_pos0);
+    assert(old_unit0->rest_unit_idx ==
+           *(const int *)avm_vector_const_get(current_unit_indices, n));
+    assert(old_unit0->rest_unit_idx != last_idx);
+    cost_nomerge_cand +=
+        RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, old_unit0->current_bits >> 4,
+                                       old_unit0->current_sse, bit_depth);
+
+    const int stack_pos1 =
+        *(const int *)avm_vector_const_get(current_unit_offsets, n + 1);
+    RstUnitSnapshot *old_unit1 = (RstUnitSnapshot *)avm_vector_const_get(
+        current_unit_stack, stack_pos1);
+    assert(old_unit1->rest_unit_idx ==
+           *(const int *)avm_vector_const_get(current_unit_indices, n + 1));
+    assert(old_unit1->rest_unit_idx != last_idx);
+    cost_nomerge_cand +=
+        RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, old_unit1->current_bits >> 4,
+                                       old_unit1->current_sse, bit_depth);
+
+    // Add both snapshots in original order before storing the tile once.
+    for (int index = 0; index < dim_A; ++index) {
+      double sum = solver_A_AVG[index];
+      sum += old_unit0->A[index + offset_A];
+      sum += old_unit1->A[index + offset_A];
+      solver_A_AVG[index] = sum;
+    }
+    for (int index = 0; index < dim_b; ++index) {
+      double sum = solver_b_AVG[index];
+      sum += old_unit0->b[index + offset_b];
+      sum += old_unit1->b[index + offset_b];
+      solver_b_AVG[index] = sum;
+    }
+    num_units += 2;
+  }
+  for (; n + 1 < num_entries; ++n) {
     const int stack_pos =
         *(const int *)avm_vector_const_get(current_unit_offsets, n);
     RstUnitSnapshot *old_unit = (RstUnitSnapshot *)avm_vector_const_get(

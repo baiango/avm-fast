@@ -553,6 +553,12 @@ static AVM_INLINE int row_mt_tile_first_sb_ready(const AV2_COMMON *const cm,
   return prev_finished >= row_mt_sync->sync_range;
 }
 
+typedef struct TileMtCodingDispatch {
+  int next_index;
+  int num_tiles;
+  int order[MAX_TILE_ROWS * MAX_TILE_COLS];
+} TileMtCodingDispatch;
+
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
                                              int num_tiles, int num_workers) {
   int tile_id = 0;
@@ -1052,14 +1058,12 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
 
 static int enc_worker_hook(void *arg1, void *arg2) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
-  const int num_workers = (int)(intptr_t)arg2;
+  TileMtCodingDispatch *const dispatch = (TileMtCodingDispatch *)arg2;
   AV2_COMP *const cpi = thread_data->cpi;
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   struct avm_internal_error_info *const error_info = &thread_data->error_info;
   const AV2_COMMON *const cm = &cpi->common;
   const int tile_cols = cm->tiles.cols;
-  const int tile_rows = cm->tiles.rows;
-  int t;
 
   xd->error_info = error_info;
 
@@ -1081,21 +1085,35 @@ static int enc_worker_hook(void *arg1, void *arg2) {
         cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
   }
 
-  // Reset the worker-private MV banks here rather than serially before launch
-  // so each owner thread clears its own pages. Row-MT also resets them per
-  // encoded row; this covers each whole tile for tile-MT.
-  reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
-                     &thread_data->td->mb.e_mbd.warp_param_bank);
+  int worker_intrabc_used = 0;
+  int worker_deltaq_used = 0;
+  int worker_palette_pixels = 0;
+  for (;;) {
+    const int ordinal =
+        __atomic_fetch_add(&dispatch->next_index, 1, __ATOMIC_RELAXED);
+    if (ordinal >= dispatch->num_tiles) break;
+    const int t = dispatch->order[ordinal];
+    const int tile_row = t / tile_cols;
+    const int tile_col = t % tile_cols;
+    TileDataEnc *const this_tile = &cpi->tile_data[t];
 
-  for (t = thread_data->start; t < tile_rows * tile_cols; t += num_workers) {
-    int tile_row = t / tile_cols;
-    int tile_col = t % tile_cols;
-
-    TileDataEnc *const this_tile =
-        &cpi->tile_data[tile_row * cm->tiles.cols + tile_col];
+    // Reset every live tile-entry seed to the serial per-tile state so a
+    // dynamically claimed tile never inherits another tile's counters or
+    // worker scratch state.
+    thread_data->td->intrabc_used = 0;
+    thread_data->td->deltaq_used = 0;
+    thread_data->td->mb.palette_pixels = 0;
+    reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
+                       &thread_data->td->mb.e_mbd.warp_param_bank);
     thread_data->td->mb.e_mbd.tile_ctx = &this_tile->tctx;
     av2_encode_tile(cpi, thread_data->td, tile_row, tile_col);
+    worker_intrabc_used |= thread_data->td->intrabc_used;
+    worker_deltaq_used |= thread_data->td->deltaq_used;
+    worker_palette_pixels += thread_data->td->mb.palette_pixels;
   }
+  thread_data->td->intrabc_used = worker_intrabc_used;
+  thread_data->td->deltaq_used = worker_deltaq_used;
+  thread_data->td->mb.palette_pixels = worker_palette_pixels;
 
   av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,
                              0);
@@ -1861,6 +1879,12 @@ void av2_encode_tiles_mt(AV2_COMP *cpi) {
   }
   num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
   prepare_enc_workers(cpi, enc_worker_hook, num_workers);
+  TileMtCodingDispatch dispatch;
+  dispatch.num_tiles = tile_cols * tile_rows;
+  __atomic_store_n(&dispatch.next_index, 0, __ATOMIC_RELAXED);
+  for (int t = 0; t < dispatch.num_tiles; t++) dispatch.order[t] = t;
+  for (int i = 0; i < num_workers; i++)
+    mt_info->workers[i].data2 = &dispatch;
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
   accumulate_counters_enc_workers(cpi, num_workers);

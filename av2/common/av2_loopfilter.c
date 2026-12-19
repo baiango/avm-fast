@@ -750,10 +750,18 @@ static TX_SIZE set_lpf_parameters(
                                                  mbmi, cm->seq_params.bit_depth);
         const uint32_t curr_side = av2_get_filter_side(
             &cm->lf_info, edge_dir, plane, mbmi, cm->seq_params.bit_depth);
-        const uint32_t pv_q = av2_get_filter_q(
-            &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
-        const uint32_t pv_side = av2_get_filter_side(
-            &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
+        const bool same_final_q =
+            mbmi->final_qindex_ac[plane] == mi_prev->final_qindex_ac[plane];
+        const uint32_t pv_q =
+            same_final_q
+                ? curr_q
+                : av2_get_filter_q(&cm->lf_info, edge_dir, plane, mi_prev,
+                                   cm->seq_params.bit_depth);
+        const uint32_t pv_side =
+            same_final_q
+                ? curr_side
+                : av2_get_filter_side(&cm->lf_info, edge_dir, plane, mi_prev,
+                                      cm->seq_params.bit_depth);
 
         if ((curr_q && curr_side) || (pv_q && pv_side)) {
           const BLOCK_SIZE block64_size = get_plane_block_size(

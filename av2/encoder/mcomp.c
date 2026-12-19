@@ -75,6 +75,31 @@ static INLINE void diamond_sad_x4_accumulate_row(uint32x4_t *al,
   }
 }
 
+static INLINE void diamond_sad_x4_accumulate_row2(
+    uint32x4_t *al, uint32x4_t *ah, uint32x4_t *bl, uint32x4_t *bh,
+    const uint16_t *src, const uint16_t *ref0, const uint16_t *ref1,
+    int width) {
+  int x = 0;
+  for (; x + 16 <= width; x += 16) {
+    uint16x8_t sv = vld1q_u16(src + x);
+    *al = vpadalq_u16(*al, vabdq_u16(sv, vld1q_u16(ref0 + x)));
+    *bl = vpadalq_u16(*bl, vabdq_u16(sv, vld1q_u16(ref1 + x)));
+    sv = vld1q_u16(src + x + 8);
+    *ah = vpadalq_u16(*ah, vabdq_u16(sv, vld1q_u16(ref0 + x + 8)));
+    *bh = vpadalq_u16(*bh, vabdq_u16(sv, vld1q_u16(ref1 + x + 8)));
+  }
+  for (; x + 8 <= width; x += 8) {
+    const uint16x8_t sv = vld1q_u16(src + x);
+    *al = vpadalq_u16(*al, vabdq_u16(sv, vld1q_u16(ref0 + x)));
+    *bl = vpadalq_u16(*bl, vabdq_u16(sv, vld1q_u16(ref1 + x)));
+  }
+  if (x < width) {
+    const uint16x4_t sv = vld1_u16(src + x);
+    *al = vaddw_u16(*al, vabd_u16(sv, vld1_u16(ref0 + x)));
+    *bl = vaddw_u16(*bl, vabd_u16(sv, vld1_u16(ref1 + x)));
+  }
+}
+
 // Computes four raw SADs, retiring a lane once its partial sum reaches limit.
 // Retired lanes return a partial sum >= limit, which the caller's strict
 // "sad < bestsad" test can never accept; active lanes return the exact SAD.
@@ -186,6 +211,36 @@ static INLINE void diamond_sad_x4_bounded_neon(
         p2 += rstride;
         p3 += rstride;
       }
+    } else if (active == 3 || active == 5 || active == 6 || active == 9 ||
+               active == 10 || active == 12) {
+      uint32x4_t *al, *ah, *bl, *bh;
+      const uint16_t *ra, *rb;
+      switch (active) {
+        case 3:
+          al = &l0; ah = &h0; bl = &l1; bh = &h1; ra = p0; rb = p1; break;
+        case 5:
+          al = &l0; ah = &h0; bl = &l2; bh = &h2; ra = p0; rb = p2; break;
+        case 6:
+          al = &l1; ah = &h1; bl = &l2; bh = &h2; ra = p1; rb = p2; break;
+        case 9:
+          al = &l0; ah = &h0; bl = &l3; bh = &h3; ra = p0; rb = p3; break;
+        case 10:
+          al = &l1; ah = &h1; bl = &l3; bh = &h3; ra = p1; rb = p3; break;
+        default:
+          al = &l2; ah = &h2; bl = &l3; bh = &h3; ra = p2; rb = p3; break;
+      }
+      const uint16_t *sp2 = sp;
+      for (int r = 0; r < chunk; ++r) {
+        diamond_sad_x4_accumulate_row2(al, ah, bl, bh, sp2, ra, rb, width);
+        sp2 += sstride;
+        ra += rstride;
+        rb += rstride;
+      }
+      sp = sp2;
+      p0 += chunk * rstride;
+      p1 += chunk * rstride;
+      p2 += chunk * rstride;
+      p3 += chunk * rstride;
     } else {
       for (int r = 0; r < chunk; ++r) {
         if (active & 1)

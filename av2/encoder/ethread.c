@@ -138,6 +138,22 @@ static AVM_INLINE int *row_mt_sync_fallback_waiters(
   return row_mt_sync_wait_threshold(row_mt_sync, row) + 1;
 }
 
+#if CONFIG_MULTITHREAD
+static AVM_INLINE void row_mt_sync_wake_cond(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row, int broadcast) {
+  pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, row);
+  pthread_cond_t *const cond = row_mt_sync_cond(row_mt_sync, row);
+  pthread_mutex_lock(mutex);
+  // Dedicated per-row conditions have one live reader and can use a signal.
+  // The shared emergency condition and cancellation fanout need a broadcast.
+  if (broadcast || row_mt_sync->emergency_cond_ != NULL)
+    pthread_cond_broadcast(cond);
+  else
+    pthread_cond_signal(cond);
+  pthread_mutex_unlock(mutex);
+}
+#endif
+
 #if defined(__APPLE__)
 typedef struct RowMtQosState {
   int active;
@@ -320,12 +336,7 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
                                           OS_SYNC_WAKE_BY_ADDRESS_NONE);
       }
 #endif
-      {
-        pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
-        pthread_mutex_lock(mutex);
-        pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
-        pthread_mutex_unlock(mutex);
-      }
+      row_mt_sync_wake_cond(row_mt_sync, r, 1);
       return;
     }
     const int threshold =
@@ -347,10 +358,7 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
       } else
 #endif
       {
-        pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
-        pthread_mutex_lock(mutex);
-        pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
-        pthread_mutex_unlock(mutex);
+        row_mt_sync_wake_cond(row_mt_sync, r, 0);
       }
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
       if (__builtin_available(macOS 14.4, *)) {

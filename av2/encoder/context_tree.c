@@ -492,12 +492,30 @@ void av2_pmc_ensure_palette_maps(PICK_MODE_CONTEXT *ctx, MACROBLOCKD *xd) {
     const int color_map_size[2] = { num_pix,
                                     num_pix_chroma > 0 ? num_pix_chroma : 1 };
     struct avm_internal_error_info error;
-    for (int i = 0; i < 2; ++i) {
-      if (ctx->color_index_map[i] == NULL) {
-        AVM_CHECK_MEM_ERROR(
-            &error, ctx->color_index_map[i],
-            avm_memalign(32,
-                         color_map_size[i] * sizeof(*ctx->color_index_map[i])));
+    if (ctx->color_index_map[0] == NULL && ctx->color_index_map[1] == NULL) {
+      const size_t plane0_size =
+          (size_t)color_map_size[0] * sizeof(*ctx->color_index_map[0]);
+      const size_t plane1_size =
+          (size_t)color_map_size[1] * sizeof(*ctx->color_index_map[1]);
+      const size_t plane1_off = (plane0_size + 31) & ~(size_t)31;
+      if (plane1_off < plane0_size ||
+          plane1_off + plane1_size < plane1_off) {
+        avm_internal_error(&error, AVM_CODEC_MEM_ERROR,
+                           "Palette map span size overflow");
+      }
+      uint8_t *const map_buf = (uint8_t *)avm_memalign(
+          32, plane1_off + plane1_size);
+      AVM_CHECK_MEM_ERROR(&error, ctx->color_index_map_owner, map_buf);
+      ctx->color_index_map[0] = ctx->color_index_map_owner;
+      ctx->color_index_map[1] = ctx->color_index_map_owner + plane1_off;
+    } else {
+      for (int i = 0; i < 2; ++i) {
+        if (ctx->color_index_map[i] == NULL) {
+          AVM_CHECK_MEM_ERROR(
+              &error, ctx->color_index_map[i],
+              avm_memalign(32, color_map_size[i] *
+                                   sizeof(*ctx->color_index_map[i])));
+        }
       }
     }
   }
@@ -533,8 +551,12 @@ void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   if (!maps_inline) avm_free(ctx->maps_buf);
   avm_free(ctx->coeff_meta_buf);
 
-  for (int i = 0; i < 2; ++i) {
-    if (ctx->color_index_map[i] != NULL) avm_free(ctx->color_index_map[i]);
+  if (ctx->color_index_map_owner != NULL) {
+    avm_free(ctx->color_index_map_owner);
+  } else {
+    for (int i = 0; i < 2; ++i) {
+      if (ctx->color_index_map[i] != NULL) avm_free(ctx->color_index_map[i]);
+    }
   }
 
   avm_free(ctx);

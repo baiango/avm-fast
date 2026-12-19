@@ -37,6 +37,8 @@ typedef struct PICK_MODE_CONTEXT {
   MB_MODE_INFO mic;
   MB_MODE_INFO_EXT_FRAME mbmi_ext_best;
   uint8_t *color_index_map[2];
+  // Single allocation backing both color_index_map entries when paired.
+  uint8_t *color_index_map_owner;
   uint8_t *blk_skip[MAX_MB_PLANE];
 
   tran_low_t *coeff[MAX_MB_PLANE];

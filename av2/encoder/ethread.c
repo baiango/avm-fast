@@ -604,6 +604,7 @@ static AVM_INLINE void switch_tile_and_get_next_job(
 
   int tile_id = -1;  // Stores the tile ID with the most immediately runnable row
   int best_runnable_lead = INT_MIN;
+  int64_t best_tie_score = -1;
   const int row_shift = is_firstpass ? FP_MIB_SIZE_LOG2 : cm->mib_size_log2;
 
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
@@ -644,8 +645,18 @@ static AVM_INLINE void switch_tile_and_get_next_job(
                 __ATOMIC_ACQUIRE);
             runnable_lead = prev_finished - row_mt_sync->sync_range;
           }
-          if (runnable_lead > best_runnable_lead) {
+          int64_t tie_score = 0;
+          if (!is_firstpass) {
+            const int remaining_rows =
+                (num_mis_to_encode + (1 << row_shift) - 1) >> row_shift;
+            tie_score = (int64_t)remaining_rows * num_b_cols_in_tile /
+                        (num_threads_working + 1);
+          }
+          if (runnable_lead > best_runnable_lead ||
+              (runnable_lead == best_runnable_lead && !is_firstpass &&
+               tie_score > best_tie_score)) {
             best_runnable_lead = runnable_lead;
+            best_tie_score = tie_score;
             tile_id = tile_index;
           }
         }

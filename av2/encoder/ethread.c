@@ -634,12 +634,15 @@ static int fp_enc_row_mt_cycle_worker_hook(void *arg1, void *unused) {
   (void)unused;
 
   assert(team_size > 0);
+  const int enable_qos = thread_id != 0;
   int64_t raw_motion_err_sum = 0;
   for (int mi_row = tile_info->mi_row_start + thread_id * FP_MIB_SIZE;
        mi_row < tile_info->mi_row_end; mi_row += row_step) {
+    if (enable_qos) row_mt_qos_begin_row();
     raw_motion_err_sum +=
         av2_first_pass_row_raw_sum(cpi, thread_data->td, this_tile,
                                    mi_row >> FP_MIB_SIZE_LOG2);
+    if (enable_qos) row_mt_qos_finish_row();
   }
   cpi->firstpass_data
       .slot_raw_motion_err_sum[thread_id * FP_RAW_SUM_STRIDE] =
@@ -664,6 +667,7 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
   int end_of_frame = 0;
   int completed_tile_id = -1;
   int64_t raw_motion_err_sum = 0;
+  const int enable_qos = thread_id != 0;
   while (1) {
     int current_mi_row = -1;
 #if CONFIG_MULTITHREAD
@@ -693,9 +697,11 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
     assert(current_mi_row != -1 &&
            current_mi_row <= this_tile->tile_info.mi_row_end);
 
+    if (enable_qos) row_mt_qos_begin_row();
     raw_motion_err_sum +=
         av2_first_pass_row_raw_sum(cpi, td, this_tile,
                                    current_mi_row >> FP_MIB_SIZE_LOG2);
+    if (enable_qos) row_mt_qos_finish_row();
     completed_tile_id = cur_tile_id;
   }
 

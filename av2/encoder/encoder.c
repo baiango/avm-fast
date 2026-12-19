@@ -3073,6 +3073,7 @@ typedef struct {
   int64_t *rec_pic_error;
   int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM];
   const int *blk_id_mult;
+  const int *blk_desc_count;
   int64_t *total_flg;
   int16_t *err_pic_alt;
   int *next_block;
@@ -3762,6 +3763,20 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
   const int unit_size = ctx->unit_size;
   const int num_tile_rows = ctx->num_tile_rows;
   const int blk_mult = ctx->blk_id_mult[b->blk_idx];
+  const int unique_owner =
+      b->blk_idx >= 0 && b->blk_idx < cm->gdf_info.gdf_block_num &&
+      ctx->blk_desc_count != NULL &&
+      ctx->blk_desc_count[b->blk_idx] == 1;
+  int64_t local_rec = 0;
+  int64_t local_flg[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM] = { { 0 } };
+  if (unique_owner) {
+    local_rec = ctx->rec_pic_error[b->blk_idx];
+    for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+      for (int q = 0; q < GDF_RDO_QP_NUM; q++) {
+        local_flg[s][q] = ctx->flg_pic_error[s][q][b->blk_idx];
+      }
+    }
+  }
   const int blk_x0 = b->tile_left + b->x_pos;
   const int blk_x1 =
       b->tile_left + AVMMIN(b->x_pos + block_size, b->tile_width);
@@ -3852,15 +3867,18 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
           for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
                scale_idx++) {
             flg_ptrs0[scale_idx] =
-                &ctx->flg_pic_error[scale_idx][qp0][b->blk_idx];
+                unique_owner ? &local_flg[scale_idx][qp0]
+                             : &ctx->flg_pic_error[scale_idx][qp0][b->blk_idx];
             flg_ptrs1[scale_idx] =
-                &ctx->flg_pic_error[scale_idx][qp1][b->blk_idx];
+                unique_owner ? &local_flg[scale_idx][qp1]
+                             : &ctx->flg_pic_error[scale_idx][qp1][b->blk_idx];
           }
           gdf_score_unit_pair_local(
               ctx->rec_pnt, ctx->org_pnt, ctx->rec_stride, ctx->org_stride,
               gi->err_ptr, ctx->err_pic_alt, gi->err_stride, i_min, i_max,
               j_min, j_max, ctx->pxl_max, ctx->err_shift,
-              ctx->err_shift_half_pow2, &ctx->rec_pic_error[b->blk_idx],
+              ctx->err_shift_half_pow2,
+              unique_owner ? &local_rec : &ctx->rec_pic_error[b->blk_idx],
               flg_ptrs0, flg_ptrs1, qp0, qp1, ctx->total_flg, blk_mult);
         }
       } else {
@@ -3869,7 +3887,9 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
             for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
                  scale_idx++) {
               old_flg[scale_idx] =
-                  ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx];
+                  unique_owner
+                      ? local_flg[scale_idx][qp_idx]
+                      : ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx];
             }
             for (int i = i_min; i < i_max; i++) {
               for (int j = j_min; j < j_max; j++) {
@@ -3879,23 +3899,33 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
                 if (qp_idx == 0) {
                   int64_t tmp_err =
                       ctx->rec_pnt[rec_loc] - ctx->org_pnt[org_loc];
-                  ctx->rec_pic_error[b->blk_idx] += tmp_err * tmp_err;
+                  if (unique_owner) {
+                    local_rec += tmp_err * tmp_err;
+                  } else {
+                    ctx->rec_pic_error[b->blk_idx] += tmp_err * tmp_err;
+                  }
                 }
 
                 for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
                      scale_idx++) {
-                  ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx] +=
-                      ctx->rec_pic_error[b->blk_idx];
+                  if (unique_owner) {
+                    local_flg[scale_idx][qp_idx] += local_rec;
+                  } else {
+                    ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx] +=
+                        ctx->rec_pic_error[b->blk_idx];
+                  }
                 }
               }
             }
             if (blk_mult != 0) {
               for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
                    scale_idx++) {
+                const int64_t cur_flg =
+                    unique_owner
+                        ? local_flg[scale_idx][qp_idx]
+                        : ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx];
                 ctx->total_flg[scale_idx * GDF_RDO_QP_NUM + qp_idx] +=
-                    (int64_t)blk_mult *
-                    (ctx->flg_pic_error[scale_idx][qp_idx][b->blk_idx] -
-                     old_flg[scale_idx]);
+                    (int64_t)blk_mult * (cur_flg - old_flg[scale_idx]);
               }
             }
         
@@ -3903,6 +3933,14 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
       }
     }
     blk_stripe++;
+    }
+  }
+  if (unique_owner) {
+    ctx->rec_pic_error[b->blk_idx] = local_rec;
+    for (int s = 0; s < GDF_RDO_SCALE_NUM; s++) {
+      for (int q = 0; q < GDF_RDO_QP_NUM; q++) {
+        ctx->flg_pic_error[s][q][b->blk_idx] = local_flg[s][q];
+      }
     }
   }
 }
@@ -4013,6 +4051,12 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     GdfBlockUnit *blocks = NULL;
     const int num_blocks =
         gdf_collect_blocks(cm, bru_skip_blk, 1, &blocks);
+    int *blk_desc_count = (int *)avm_calloc(
+        (size_t)AVMMAX(cm->gdf_info.gdf_block_num, 1), sizeof(int));
+    for (int i = 0; i < num_blocks; ++i) {
+      const int id = blocks[i].blk_idx;
+      if (id >= 0 && id < cm->gdf_info.gdf_block_num) blk_desc_count[id]++;
+    }
     if (cpi->gdf_worker_info_num != lfmt_threads) {
       av2_lfmt_gdf_scratch_release(cpi);
       cpi->gdf_worker_info =
@@ -4060,6 +4104,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->rec_pic_error = rec_pic_error;
       c->flg_pic_error = flg_pic_error;
       c->blk_id_mult = blk_id_mult;
+      c->blk_desc_count = blk_desc_count;
       c->total_flg = worker_totals +
                      (size_t)t * GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
       c->err_pic_alt = worker_err_alt + (size_t)t * gdf_err_elems;
@@ -4101,6 +4146,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     avm_free(worker_err_alt);
     avm_free(worker_totals);
     avm_free(ctxs);
+    avm_free(blk_desc_count);
     avm_free(blocks);
   } else {
     const int gdf_err_height = cm->gdf_info.err_height;

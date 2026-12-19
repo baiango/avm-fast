@@ -442,18 +442,27 @@ static AVM_INLINE void setup_delta_q(AV2_COMP *const cpi, ThreadData *td,
   td->deltaq_used |= (x->delta_qindex != 0);
 }
 
-static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
-                                 int mi_col) {
-  const AV2_COMMON *cm = &cpi->common;
+typedef struct R5TplMaskSlot {
+  const AV2_COMP *cpi;
+  int mi_row;
+  int mi_col;
+  int valid;
+  uint8_t mask[REF_FRAMES];
+} R5TplMaskSlot;
+
+static _Thread_local R5TplMaskSlot r5_tpl_mask_slots[2];
+
+static void r5_compute_tpl_keep_ref_mask(const AV2_COMP *cpi, int mi_row,
+                                         int mi_col, uint8_t *out) {
+  const AV2_COMMON *const cm = &cpi->common;
   const GF_GROUP *const gf_group = &cpi->gf_group;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
-  MACROBLOCK *x = &td->mb;
   const int frame_idx = cpi->gf_group.index;
   TplParams *const tpl_data = &cpi->tpl_data;
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[frame_idx];
   const uint8_t block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
 
-  av2_zero(x->tpl_keep_ref_frame);
+  memset(out, 0, REF_FRAMES);
 
   if (tpl_frame->is_valid == 0) return;
   if (!is_frame_tpl_eligible(gf_group, gf_group->index)) return;
@@ -464,11 +473,11 @@ static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
       cpi->gf_group.update_type[frame_idx] == OVERLAY_UPDATE ||
       cpi->gf_group.update_type[frame_idx] == KFFLT_OVERLAY_UPDATE;
   if (is_overlay) {
-    memset(x->tpl_keep_ref_frame, 1, sizeof(x->tpl_keep_ref_frame));
+    memset(out, 1, REF_FRAMES);
     return;
   }
 
-  TplDepStats *tpl_stats = tpl_frame->tpl_stats_ptr;
+  const TplDepStats *const tpl_stats = tpl_frame->tpl_stats_ptr;
   const int tpl_stride = tpl_frame->stride;
   int64_t inter_cost[INTER_REFS_PER_FRAME] = { 0 };
   const int step = 1 << block_mis_log2;
@@ -518,12 +527,12 @@ static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
     }
   }
 
-  x->tpl_keep_ref_frame[INTRA_FRAME_INDEX] = 1;
-  x->tpl_keep_ref_frame[0] = 1;
+  out[INTRA_FRAME_INDEX] = 1;
+  out[0] = 1;
 
   int cutoff_ref = 0;
   for (int idx = 0; idx < INTER_REFS_PER_FRAME - 1; ++idx) {
-    x->tpl_keep_ref_frame[rank_index[idx]] = 1;
+    out[rank_index[idx]] = 1;
     if (idx > 2) {
       if (!cutoff_ref) {
         // If the predictive coding gains are smaller than the previous more
@@ -535,9 +544,37 @@ static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
           cutoff_ref = 1;
       }
 
-      if (cutoff_ref) x->tpl_keep_ref_frame[rank_index[idx]] = 0;
+      if (cutoff_ref) out[rank_index[idx]] = 0;
     }
   }
+}
+
+static void r5_prepare_tpl_keep_ref_mask(const AV2_COMP *cpi, int mi_row,
+                                         int mi_col, int slot_idx) {
+  R5TplMaskSlot *const slot = &r5_tpl_mask_slots[slot_idx & 1];
+  slot->cpi = cpi;
+  slot->mi_row = mi_row;
+  slot->mi_col = mi_col;
+  r5_compute_tpl_keep_ref_mask(cpi, mi_row, mi_col, slot->mask);
+  slot->valid = 1;
+}
+
+static void r5_clear_tpl_mask_slots(void) {
+  for (int i = 0; i < 2; ++i) r5_tpl_mask_slots[i].valid = 0;
+}
+
+static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
+                                 int mi_col) {
+  MACROBLOCK *const x = &td->mb;
+  for (int i = 0; i < 2; ++i) {
+    const R5TplMaskSlot *const slot = &r5_tpl_mask_slots[i];
+    if (slot->valid && slot->cpi == cpi && slot->mi_row == mi_row &&
+        slot->mi_col == mi_col) {
+      memcpy(x->tpl_keep_ref_frame, slot->mask, REF_FRAMES);
+      return;
+    }
+  }
+  r5_compute_tpl_keep_ref_mask(cpi, mi_row, mi_col, x->tpl_keep_ref_frame);
 }
 
 static AVM_INLINE void adjust_rdmult_tpl_model(AV2_COMP *cpi, MACROBLOCK *x,
@@ -1550,9 +1587,18 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
 
   reset_thresh_freq_fact(x);
 
+  r5_clear_tpl_mask_slots();
+  if (sb_cols_in_tile > 0) {
+    r5_prepare_tpl_keep_ref_mask(cpi, mi_row, tile_info->mi_col_start, 0);
+  }
+
   // Code each SB in the row
   for (int mi_col = tile_info->mi_col_start, sb_col_in_tile = 0;
        mi_col < tile_info->mi_col_end; mi_col += mib_size, sb_col_in_tile++) {
+    if (sb_col_in_tile + 1 < sb_cols_in_tile) {
+      r5_prepare_tpl_keep_ref_mask(cpi, mi_row, mi_col + mib_size,
+                                   (sb_col_in_tile + 1) & 1);
+    }
     (*(enc_row_mt->sync_read_ptr))(row_mt_sync, sb_row, sb_col_in_tile);
 
 #if CONFIG_MULTITHREAD

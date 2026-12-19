@@ -2377,6 +2377,14 @@ static AVM_INLINE bool prune_tx_search_by_pre_rd_check(
   const int pre_rate =
       cost_coeffs(cm, x, plane, block, tx_size, tx_type, CCTX_NONE, txb_ctx,
                   cm->features.reduced_tx_set_used);
+  // The rounded seven-eighths inequality is monotone in the RD cost, and the
+  // distortion below is nonnegative, so testing the rate-only cost first
+  // rejects the same candidates without reading the coefficient arrays for
+  // distortion. Equality falls through to the normal full check.
+  if (pre_rate >= 0) {
+    const int64_t rate_rd = RDCOST(x->rdmult, pre_rate, 0);
+    if (rate_rd - (rate_rd >> 3) > best_rd) return true;
+  }
   int64_t pre_dist, pre_sse;
   dist_block_tx_domain(x, plane, block, tx_size, &pre_dist, &pre_sse);
   // When STX is active, dist_block_tx_domain() only sees the coded primary

@@ -4549,7 +4549,11 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
                     cpi->error_resilient_frame_seen,
                     cpi->sf.lpf_sf.early_terminate_ccso_search_by_cost,
                     cpi->sf.lpf_sf.ccso_chroma_dep);
-    ccso_frame(&cm->cur_frame->buf, cm, xd, ext_rec_y);
+    extern void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi,
+                                          YV12_BUFFER_CONFIG *frame,
+                                          MACROBLOCKD *xd,
+                                          const uint16_t *ext_rec_y);
+    av2_ccso_apply_frame_lfmt(cpi, &cm->cur_frame->buf, xd, ext_rec_y);
 #if CONFIG_MISMATCH_DEBUG
     mismatch_record_frame(&cm->cur_frame->buf, num_planes, 2);
 #endif

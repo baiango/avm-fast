@@ -280,6 +280,141 @@ static void ccso_lfmt_free(CcsoCtx *ctx) {
   ctx->lfmt_nthreads = 1;
 }
 
+// Apply the final CCSO filter across planes using the encoder LFMT pool. The
+// queue and worker descriptors are local to this invocation; the extended
+// reconstructed plane and destination views are snapshotted before launch and
+// remain fixed until all workers have joined.
+typedef struct {
+  AV2_COMMON *cm;
+  MACROBLOCKD *xd;
+  const uint16_t *ext_rec_y;
+  uint16_t *dst_buf[MAX_MB_PLANE];
+  int dst_stride[MAX_MB_PLANE];
+  int dst_width[MAX_MB_PLANE];
+  int dst_height[MAX_MB_PLANE];
+  AV2CCSOMTInfo *jobs;
+  int jobs_enqueued;
+  int next_job;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t job_mutex;
+#endif
+} CcsoApplyQueue;
+
+static int ccso_apply_cmp_blk_proc(const void *a, const void *b) {
+  const AV2CCSOMTInfo *const sa = (const AV2CCSOMTInfo *)a;
+  const AV2CCSOMTInfo *const sb = (const AV2CCSOMTInfo *)b;
+  if (sa->blk_proc < sb->blk_proc) return 1;
+  if (sa->blk_proc > sb->blk_proc) return -1;
+  return 0;
+}
+
+static int ccso_apply_enqueue(CcsoApplyQueue *q, AV2_COMMON *cm) {
+  const int num_planes = av2_num_planes(cm);
+  const int inc_row = 1 << CCSO_PROC_BLK_LOG2;
+  const int blk_size = 1 << get_ccso_unit_size_log2_adaptive_tile(cm);
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  int count = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    if (!cm->ccso_info.ccso_enable[plane]) continue;
+    const int pic_height = q->dst_height[plane];
+    const int pic_width = q->dst_width[plane];
+    const int blk_log2 = get_ccso_unit_size_log2_adaptive_tile(cm);
+    int blk_log2_x = blk_log2;
+    int blk_log2_y = blk_log2;
+    if (plane != 0) {
+      blk_log2_x -= q->xd->plane[plane].subsampling_x;
+      blk_log2_y -= q->xd->plane[plane].subsampling_y;
+    }
+    for (int row = 0; row < pic_height; row += inc_row) {
+      int blk_processed = 0;
+      const int ccso_blk_idx_y = (blk_size >> MI_SIZE_LOG2) *
+                                 (row >> blk_log2_y) * mi_params->mi_stride;
+      for (int col = 0; col < pic_width; col += inc_row) {
+        const int ccso_blk_idx =
+            ccso_blk_idx_y + (blk_size >> MI_SIZE_LOG2) * (col >> blk_log2_x);
+        const bool use_ccso =
+            (plane == 0) ? mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_y
+            : (plane == 1)
+                ? mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_u
+                : mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_v;
+        if (use_ccso) blk_processed++;
+      }
+      if (blk_processed == 0) continue;
+      AV2CCSOMTInfo *const job = &q->jobs[count++];
+      job->row = row;
+      job->plane = plane;
+      job->blk_proc = blk_processed;
+    }
+  }
+  if (count > 1) {
+    qsort(q->jobs, count, sizeof(q->jobs[0]), ccso_apply_cmp_blk_proc);
+  }
+  q->jobs_enqueued = count;
+  q->next_job = 0;
+  return count;
+}
+
+static void ccso_apply_rows_lfmt(void *argp, int worker, int nthreads) {
+  (void)worker;
+  (void)nthreads;
+  CcsoApplyQueue *q = (CcsoApplyQueue *)argp;
+  AV2_COMMON *const cm = q->cm;
+  const uint16_t *const ext_rec_y = q->ext_rec_y;
+  int src_cls[2];
+  int src_loc[2];
+  const int ccso_ext_stride =
+      q->dst_width[0] + (CCSO_PADDING_SIZE << 1);
+  const int blk_log2 = get_ccso_unit_size_log2_adaptive_tile(cm);
+  for (;;) {
+    int job_idx;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&q->job_mutex);
+    job_idx = q->next_job < q->jobs_enqueued ? q->next_job++ : -1;
+    pthread_mutex_unlock(&q->job_mutex);
+#else
+    job_idx = q->next_job < q->jobs_enqueued ? q->next_job++ : -1;
+#endif
+    if (job_idx < 0) break;
+    const AV2CCSOMTInfo *const job = &q->jobs[job_idx];
+    int blk_log2_x = blk_log2;
+    int blk_log2_y = blk_log2;
+    const int row = job->row;
+    const int plane = job->plane;
+    uint16_t *dst_yuv = q->dst_buf[plane];
+    const uint16_t thr = quant_sz[cm->ccso_info.scale_idx[plane]]
+                                 [cm->ccso_info.quant_idx[plane]];
+    const uint8_t filter_sup = cm->ccso_info.ext_filter_support[plane];
+    const int dst_stride = q->dst_stride[plane];
+    const int subsampling_x = q->xd->plane[plane].subsampling_x;
+    const int subsampling_y = q->xd->plane[plane].subsampling_y;
+    const int proc_unit_log2 =
+        cm->mib_size_log2 - AVMMAX(subsampling_x, subsampling_y) +
+        MI_SIZE_LOG2;
+    const int y_uv_vscale = subsampling_y;
+    derive_ccso_sample_pos(src_loc, ccso_ext_stride, filter_sup);
+    if (plane != 0) {
+      blk_log2_x -= subsampling_x;
+      blk_log2_y -= subsampling_y;
+    }
+    const int unit_log2_x = AVMMIN(proc_unit_log2, blk_log2_x);
+    const int unit_log2_y = AVMMIN(proc_unit_log2, blk_log2_y);
+    const int blk_size = 1 << blk_log2;
+    const int blk_log2_proc = CCSO_PROC_BLK_LOG2;
+    const int blk_size_proc = 1 << blk_log2_proc;
+    const uint16_t *src_y_temp =
+        ext_rec_y + (CCSO_PADDING_SIZE * ccso_ext_stride + CCSO_PADDING_SIZE) +
+        (row >> CCSO_PROC_BLK_LOG2) *
+            (ccso_ext_stride << (blk_log2_proc + y_uv_vscale));
+    uint16_t *dst_yuv_temp =
+        dst_yuv + (row >> CCSO_PROC_BLK_LOG2) * (dst_stride << blk_log2_proc);
+
+    av2_apply_ccso_filter_for_row(
+        (AV2_COMMON *)cm, q->xd, src_y_temp, dst_yuv_temp, src_loc, src_cls,
+        row, thr, blk_size, blk_size_proc, blk_log2_x, blk_log2_y,
+        unit_log2_x, unit_log2_y, plane);
+  }
+}
+
 
 // Resets per-frame state in a persistent CcsoCtx while preserving all
 // allocated buffer pointers and size-tracking fields.
@@ -3356,6 +3491,49 @@ exit_loops:
 
   finalize_ccso_plane(cm, ctx, td,
                       best_unfiltered_cost < ctx->final.filtered_cost);
+}
+
+void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi, YV12_BUFFER_CONFIG *frame,
+                               MACROBLOCKD *xd, const uint16_t *ext_rec_y) {
+  AV2_COMMON *const cm = &cpi->common;
+  CcsoCtx *const ctx = &cpi->ccso_ctx;
+  const int num_planes = av2_num_planes(cm);
+  av2_setup_dst_planes(xd->plane, frame, 0, 0, 0, num_planes, NULL);
+  int total_rows = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    if (!cm->ccso_info.ccso_enable[plane]) continue;
+    const int pic_height = xd->plane[plane].dst.height;
+    total_rows +=
+        (pic_height + (1 << CCSO_PROC_BLK_LOG2) - 1) >> CCSO_PROC_BLK_LOG2;
+  }
+  if (total_rows == 0) return;
+
+  CcsoApplyQueue q;
+  memset(&q, 0, sizeof(q));
+  q.cm = cm;
+  q.xd = xd;
+  q.ext_rec_y = ext_rec_y;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    q.dst_buf[plane] = xd->plane[plane].dst.buf;
+    q.dst_stride[plane] = xd->plane[plane].dst.stride;
+    q.dst_width[plane] = xd->plane[plane].dst.width;
+    q.dst_height[plane] = xd->plane[plane].dst.height;
+  }
+  CHECK_MEM_ERROR(cm, q.jobs,
+                  (AV2CCSOMTInfo *)avm_malloc(sizeof(*q.jobs) * total_rows));
+#if CONFIG_MULTITHREAD
+  pthread_mutex_init(&q.job_mutex, NULL);
+#endif
+  const int jobs = ccso_apply_enqueue(&q, cm);
+  if (jobs > 0) {
+    ccso_lfmt_init(ctx);
+    ccso_lfmt_run(ctx, ccso_apply_rows_lfmt, &q);
+  }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_destroy(&q.job_mutex);
+#endif
+  avm_free(q.jobs);
+  q.jobs = NULL;
 }
 
 /* Derive the look-up table for a frame */

@@ -1015,7 +1015,7 @@ static void apply_ccso_filter_mt(AVxWorker *workers, int nworkers,
     const int pic_height = xd->plane[plane].dst.height;
     if (cm->ccso_info.ccso_enable[plane])
       num_proc_blk_rows +=
-          (pic_height + round_offset) & ~round_offset >> CCSO_PROC_BLK_LOG2;
+          (pic_height + round_offset) >> CCSO_PROC_BLK_LOG2;
   }
 
   if (num_proc_blk_rows != ccso_sync->rows ||

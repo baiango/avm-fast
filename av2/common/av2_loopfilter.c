@@ -609,60 +609,59 @@ static TX_SIZE set_lpf_parameters(
                            "can be filtered");
       }
     }
+    const int curr_skipped =
+        mbmi->skip_txfm[plane_type] && is_inter_block(mbmi, tree_type);
     // prepare outer edge parameters. deblock the edge if it's an edge of a TU
-    {
-      const uint32_t curr_q = av2_get_filter_q(&cm->lf_info, edge_dir, plane,
-                                               mbmi, cm->seq_params.bit_depth);
-      const uint32_t curr_side = av2_get_filter_side(
-          &cm->lf_info, edge_dir, plane, mbmi, cm->seq_params.bit_depth);
+    if (coord) {
+      assert(prev_x <= x && prev_y <= y);
+      int pv_row;
+      int pv_col;
+      MB_MODE_INFO **mi_prev_ptr =
+          get_mi_location(cm, scale_horz, scale_vert, prev_x, prev_y, plane,
+                          &pv_row, &pv_col);
+      const MB_MODE_INFO *const mi_prev = mi_prev_ptr[0];
 
-      const int curr_skipped =
-          mbmi->skip_txfm[plane_type] && is_inter_block(mbmi, tree_type);
-      if (coord) {
-        {
-          assert(prev_x <= x && prev_y <= y);
-          int pv_row;
-          int pv_col;
-          MB_MODE_INFO **mi_prev_ptr =
-              get_mi_location(cm, scale_horz, scale_vert, prev_x, prev_y, plane,
-                              &pv_row, &pv_col);
-          const MB_MODE_INFO *const mi_prev = mi_prev_ptr[0];
+      TREE_TYPE prev_tree_type = SHARED_PART;
+      const bool is_prev_sdp_eligible =
+          cm->seq_params.enable_sdp && mi_prev->region_type == INTRA_REGION;
+      // With SDP in inter frames, the tree type of current block can be
+      // different with previous block, so we can't copy the tree type of
+      // current block to previous block, and we need to fetch the tree type
+      // of a previous block.
+      if (is_prev_sdp_eligible) {
+        prev_tree_type = (plane == AVM_PLANE_Y) ? LUMA_PART : CHROMA_PART;
+      }
+      bool prev_tu_edge;
+      tx_info_t prev_tx_info = { 0, 0, TX_PARTITION_NONE, TX_4X4 };
+      int pv_tx_m_partition_size = 0;
+      TX_SIZE pv_ts = get_transform_size(
+          xd, mi_prev, edge_dir, pv_row, pv_col, plane, prev_tree_type,
+          plane_ptr, &prev_tu_edge, &prev_tx_info, &pv_tx_m_partition_size);
 
-          TREE_TYPE prev_tree_type = SHARED_PART;
-          const bool is_prev_sdp_eligible =
-              cm->seq_params.enable_sdp && mi_prev->region_type == INTRA_REGION;
-          // With SDP in inter frames, the tree type of current block can be
-          // different with previous block, so we can't copy the tree type of
-          // current block to previous block, and we need to fetch the tree type
-          // of a previous block.
-          if (is_prev_sdp_eligible) {
-            prev_tree_type = (plane == AVM_PLANE_Y) ? LUMA_PART : CHROMA_PART;
-          }
-          bool prev_tu_edge;
-          tx_info_t prev_tx_info = { 0, 0, TX_PARTITION_NONE, TX_4X4 };
-          int pv_tx_m_partition_size = 0;
-          TX_SIZE pv_ts = get_transform_size(
-              xd, mi_prev, edge_dir, pv_row, pv_col, plane, prev_tree_type,
-              plane_ptr, &prev_tu_edge, &prev_tx_info, &pv_tx_m_partition_size);
+      mi_size_prev = get_remaining_mi_size(mi_prev, &prev_tx_info, edge_dir,
+                                           x, y, plane, prev_tree_type,
+                                           scale_horz, scale_vert);
+      int32_t pv_sub_pu_edge = 0;
+      check_sub_pu_edge(cm, xd, mi_prev, plane, prev_tree_type, scale_horz,
+                        scale_vert, edge_dir, 0, &pv_ts, &pv_sub_pu_edge,
+                        &pv_tx_m_partition_size);
 
-          mi_size_prev = get_remaining_mi_size(mi_prev, &prev_tx_info, edge_dir,
-                                               x, y, plane, prev_tree_type,
-                                               scale_horz, scale_vert);
-          int32_t pv_sub_pu_edge = 0;
-          check_sub_pu_edge(cm, xd, mi_prev, plane, prev_tree_type, scale_horz,
-                            scale_vert, edge_dir, 0, &pv_ts, &pv_sub_pu_edge,
-                            &pv_tx_m_partition_size);
-          const uint32_t pv_q = av2_get_filter_q(
-              &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
-          const uint32_t pv_side = av2_get_filter_side(
-              &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
+      const uint32_t pu_starting_coord = get_pu_starting_cooord(
+          mbmi, plane, tree_type, scale_horz, scale_vert, edge_dir);
+      const bool pu_edge = (coord == pu_starting_coord);
+      // if the current and the previous blocks are skipped,
+      // deblock the edge if the edge belongs to a PU's edge only.
+      if (!curr_skipped || sub_pu_edge || pu_edge) {
+        const uint32_t curr_q = av2_get_filter_q(&cm->lf_info, edge_dir, plane,
+                                                 mbmi, cm->seq_params.bit_depth);
+        const uint32_t curr_side = av2_get_filter_side(
+            &cm->lf_info, edge_dir, plane, mbmi, cm->seq_params.bit_depth);
+        const uint32_t pv_q = av2_get_filter_q(
+            &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
+        const uint32_t pv_side = av2_get_filter_side(
+            &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
 
-          const uint32_t pu_starting_coord = get_pu_starting_cooord(
-              mbmi, plane, tree_type, scale_horz, scale_vert, edge_dir);
-          const bool pu_edge = (coord == pu_starting_coord);
-          // if the current and the previous blocks are skipped,
-          // deblock the edge if the edge belongs to a PU's edge only.
-
+        if ((curr_q && curr_side) || (pv_q && pv_side)) {
           const BLOCK_SIZE block64_size = get_plane_block_size(
               BLOCK_64X64, plane_ptr->subsampling_x, plane_ptr->subsampling_y);
 
@@ -681,89 +680,86 @@ static TX_SIZE set_lpf_parameters(
             }
           }
 
-          if (((curr_q && curr_side) || (pv_q && pv_side)) &&
-              (!curr_skipped || sub_pu_edge || pu_edge)) {
-            TX_SIZE clipped_ts = ts;
-            if (!plane) {
-              if (((VERT_EDGE == edge_dir) && (width < x + 16)) ||
-                  ((HORZ_EDGE == edge_dir) && (height < y + 16))) {
-                // make sure filtering does not get outside the frame size
-                clipped_ts = AVMMIN(clipped_ts, TX_16X16);
-              }
-            } else {
-              if (((VERT_EDGE == edge_dir) && (width < x + 8)) ||
-                  ((HORZ_EDGE == edge_dir) && (height < y + 8))) {
-                // make sure filtering does not get outside the frame size
-                clipped_ts = AVMMIN(clipped_ts, TX_8X8);
-              }
+          TX_SIZE clipped_ts = ts;
+          if (!plane) {
+            if (((VERT_EDGE == edge_dir) && (width < x + 16)) ||
+                ((HORZ_EDGE == edge_dir) && (height < y + 16))) {
+              // make sure filtering does not get outside the frame size
+              clipped_ts = AVMMIN(clipped_ts, TX_16X16);
             }
-            const TX_SIZE min_ts = AVMMIN(clipped_ts, pv_ts);
-            if (TX_4X4 >= min_ts) {
-              params->filter_length_neg = 4;
-              params->filter_length_pos = 4;
-            } else if (TX_8X8 == min_ts) {
-              if (plane != 0) {
-                if (horz_superblock_edge || vert_tile_edge) {
-                  params->filter_length_neg = 6;
-                  params->filter_length_pos = 8;
-                } else {
-                  params->filter_length_neg = 8;
-                  params->filter_length_pos = 8;
-                }
+          } else {
+            if (((VERT_EDGE == edge_dir) && (width < x + 8)) ||
+                ((HORZ_EDGE == edge_dir) && (height < y + 8))) {
+              // make sure filtering does not get outside the frame size
+              clipped_ts = AVMMIN(clipped_ts, TX_8X8);
+            }
+          }
+          const TX_SIZE min_ts = AVMMIN(clipped_ts, pv_ts);
+          if (TX_4X4 >= min_ts) {
+            params->filter_length_neg = 4;
+            params->filter_length_pos = 4;
+          } else if (TX_8X8 == min_ts) {
+            if (plane != 0) {
+              if (horz_superblock_edge || vert_tile_edge) {
+                params->filter_length_neg = 6;
+                params->filter_length_pos = 8;
               } else {
                 params->filter_length_neg = 8;
                 params->filter_length_pos = 8;
               }
+            } else {
+              params->filter_length_neg = 8;
+              params->filter_length_pos = 8;
+            }
 
-            } else if (TX_16X16 == min_ts) {
-              params->filter_length_neg = 14;
-              params->filter_length_pos = 14;
+          } else if (TX_16X16 == min_ts) {
+            params->filter_length_neg = 14;
+            params->filter_length_pos = 14;
 
-              // No wide filtering for chroma plane
+            // No wide filtering for chroma plane
+            if (plane != 0) {
+              if (horz_superblock_edge || vert_tile_edge) {
+                params->filter_length_neg = 6;
+                params->filter_length_pos = 10;
+              } else {
+                params->filter_length_neg = 10;
+                params->filter_length_pos = 10;
+              }
+            }
+          } else {
+            if (horz_superblock_edge || vert_tile_edge) {
               if (plane != 0) {
-                if (horz_superblock_edge || vert_tile_edge) {
-                  params->filter_length_neg = 6;
-                  params->filter_length_pos = 10;
-                } else {
-                  params->filter_length_neg = 10;
-                  params->filter_length_pos = 10;
-                }
+                params->filter_length_neg = 6;
+                params->filter_length_pos = 10;
+              } else {
+                params->filter_length_neg = 14;
+                params->filter_length_pos = 18;
               }
             } else {
-              if (horz_superblock_edge || vert_tile_edge) {
-                if (plane != 0) {
-                  params->filter_length_neg = 6;
-                  params->filter_length_pos = 10;
-                } else {
-                  params->filter_length_neg = 14;
-                  params->filter_length_pos = 18;
-                }
-              } else {
-                params->filter_length_neg = 18;
-                params->filter_length_pos = 18;
+              params->filter_length_neg = 18;
+              params->filter_length_pos = 18;
 
-                // No wide filtering for chroma plane
+              // No wide filtering for chroma plane
 
-                if (plane != 0) {
-                  params->filter_length_neg = 10;
-                  params->filter_length_pos = 10;
-                }
+              if (plane != 0) {
+                params->filter_length_neg = 10;
+                params->filter_length_pos = 10;
               }
             }
+          }
 
-            // update the level if the current block is skipped,
-            // but the previous one is not
-            params->q_threshold = (curr_q && pv_q) ? (curr_q + pv_q + 1) >> 1
-                                  : (curr_q)       ? (curr_q)
-                                                   : (pv_q);
-            params->side_threshold = curr_side && pv_side
-                                         ? (curr_side + pv_side + 1) >> 1
-                                     : (curr_side) ? (curr_side)
-                                                   : (pv_side);
-            if (sub_pu_edge && !tu_edge) {
-              params->q_threshold >>= SUB_PU_THR_SHIFT;
-              params->side_threshold >>= SUB_PU_THR_SHIFT;
-            }
+          // update the level if the current block is skipped,
+          // but the previous one is not
+          params->q_threshold = (curr_q && pv_q) ? (curr_q + pv_q + 1) >> 1
+                                : (curr_q)       ? (curr_q)
+                                                 : (pv_q);
+          params->side_threshold = curr_side && pv_side
+                                       ? (curr_side + pv_side + 1) >> 1
+                                   : (curr_side) ? (curr_side)
+                                                 : (pv_side);
+          if (sub_pu_edge && !tu_edge) {
+            params->q_threshold >>= SUB_PU_THR_SHIFT;
+            params->side_threshold >>= SUB_PU_THR_SHIFT;
           }
         }
       }

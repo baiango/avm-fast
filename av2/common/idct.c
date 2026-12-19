@@ -1023,8 +1023,16 @@ void av2_inverse_transform_block(const MACROBLOCKD *xd,
   DECLARE_ALIGNED(32, tran_low_t, temp_dqcoeff[MAX_TX_SQUARE]);
   const tran_low_t *coeff = dqcoeff;
   if (txfm_param.sec_tx_type) {
-    memcpy(temp_dqcoeff, dqcoeff, sizeof(tran_low_t) * tx_size_2d[tx_size]);
-    av2_inv_stxfm(temp_dqcoeff, &txfm_param);
+    if (txfm_param.lossless) {
+      // Lossless consumers can read the full block (including any suffix
+      // outside the secondary transform rectangle); keep the full copy route.
+      memcpy(temp_dqcoeff, dqcoeff, sizeof(tran_low_t) * tx_size_2d[tx_size]);
+      av2_inv_stxfm(temp_dqcoeff, &txfm_param);
+    } else {
+      // The primary transform consumes only the cleared core rectangle, so
+      // read the secondary inputs straight from the immutable dequant data.
+      av2_inv_stxfm_out(dqcoeff, temp_dqcoeff, &txfm_param);
+    }
     coeff = temp_dqcoeff;
   }
 
@@ -1078,31 +1086,63 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
   const int32x4_t vround = vdupq_n_s32(1 << (shift - 1));
   const int32x4_t vshift = vdupq_n_s32(-shift);
   const int32x4_t zero = vdupq_n_s32(0);
+  int16_t small_src[IST_8x8_HEIGHT_MAX];
+  int fits_int16 = 1;
+  for (int i = 0; i < reduced_height; i++) {
+    const int32_t s = src[i];
+    small_src[i] = (int16_t)s;
+    fits_int16 &= ((int32_t)small_src[i] == s);
+  }
   const int16_t *kernel_row = kernel;
   tran_low_t *out_ptr = dst;
-  for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
-    int32x4_t lo = vdupq_n_s32(0);
-    int32x4_t hi = vdupq_n_s32(0);
-    const int16_t *k = kernel_row;
-    const tran_low_t *sptr = src;
-    for (int i = 0; i < reduced_height; i++) {
-      const int32_t s = *sptr++;
-      const int16x8_t kw = vld1q_s16(k);
-      const int32x4_t sv = vdupq_n_s32(s);
-      lo = vmlaq_s32(lo, sv, vmovl_s16(vget_low_s16(kw)));
-      hi = vmlaq_s32(hi, sv, vmovl_s16(vget_high_s16(kw)));
-      k += reduced_width;
+  if (fits_int16) {
+    for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
+      int32x4_t lo = vdupq_n_s32(0);
+      int32x4_t hi = vdupq_n_s32(0);
+      const int16_t *k = kernel_row;
+      for (int i = 0; i < reduced_height; i++) {
+        const int16x8_t kw = vld1q_s16(k);
+        const int16x4_t sv = vdup_n_s16(small_src[i]);
+        lo = vmlal_s16(lo, vget_low_s16(kw), sv);
+        hi = vmlal_s16(hi, vget_high_s16(kw), sv);
+        k += reduced_width;
+      }
+      int32x4_t rlo =
+          vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
+      int32x4_t rhi =
+          vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
+      rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
+      rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
+      rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
+      rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
+      vst1q_s32(out_ptr, rlo);
+      vst1q_s32(out_ptr + 4, rhi);
     }
-    int32x4_t rlo =
-        vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
-    int32x4_t rhi =
-        vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
-    rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
-    rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
-    rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
-    rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
-    vst1q_s32(out_ptr, rlo);
-    vst1q_s32(out_ptr + 4, rhi);
+  } else {
+    for (int j = 0; j < reduced_width; j += 8, kernel_row += 8, out_ptr += 8) {
+      int32x4_t lo = vdupq_n_s32(0);
+      int32x4_t hi = vdupq_n_s32(0);
+      const int16_t *k = kernel_row;
+      const tran_low_t *sptr = src;
+      for (int i = 0; i < reduced_height; i++) {
+        const int32_t s = *sptr++;
+        const int16x8_t kw = vld1q_s16(k);
+        const int32x4_t sv = vdupq_n_s32(s);
+        lo = vmlaq_s32(lo, sv, vmovl_s16(vget_low_s16(kw)));
+        hi = vmlaq_s32(hi, sv, vmovl_s16(vget_high_s16(kw)));
+        k += reduced_width;
+      }
+      int32x4_t rlo =
+          vshlq_s32(vaddq_s32(vabsq_s32(lo), vround), vshift);
+      int32x4_t rhi =
+          vshlq_s32(vaddq_s32(vabsq_s32(hi), vround), vshift);
+      rlo = vbslq_s32(vcltq_s32(lo, zero), vnegq_s32(rlo), rlo);
+      rhi = vbslq_s32(vcltq_s32(hi, zero), vnegq_s32(rhi), rhi);
+      rlo = vmaxq_s32(vminq_s32(rlo, vmax), vmin);
+      rhi = vmaxq_s32(vminq_s32(rhi, vmax), vmin);
+      vst1q_s32(out_ptr, rlo);
+      vst1q_s32(out_ptr + 4, rhi);
+    }
   }
 #else
   const int16_t *kernel_row = kernel;
@@ -1136,7 +1176,8 @@ void inv_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
 #endif
 }
 
-void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
+static void inv_stxfm_split(const tran_low_t *coeff_in, tran_low_t *coeff_out,
+                            TxfmParam *txfm_param) {
   const SEC_TX_TYPE stx_type = txfm_param->sec_tx_type;
 
   const int width = tx_size_wide[txfm_param->tx_size] <= 32
@@ -1160,10 +1201,28 @@ void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
     const int16_t *const scan = scan_order_in->scan;
     tran_low_t buf0[64] = { 0 }, buf1[64] = { 0 };
     tran_low_t *tmp = buf0;
-    tran_low_t *src = coeff;
+    const tran_low_t *src = coeff_in;
 
-    int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
-    for (int r = 0; r < reduced_width; r++) {
+    const int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
+    const int st_size_class =
+        (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)
+            ? 1
+        : (width >= 8 && height >= 8)
+            ? (txfm_param->primary_tx_type == DCT_DCT ? 2 : 3)
+            : 0;
+    const int reduced_height =
+        (st_size_class == 0) ? IST_4x4_HEIGHT
+        : (st_size_class == 1)
+            ? IST_8x8_HEIGHT_RED
+            : ((st_size_class == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
+#if defined(__ARM_NEON)
+    // The Arm C kernel consumes only reduced_height inputs (8, 20 or 32).
+    const int gather_count = reduced_height;
+#else
+    // Keep the padded input semantics expected by other runtime targets.
+    const int gather_count = reduced_width;
+#endif
+    for (int r = 0; r < gather_count; r++) {
       // Align scan order of IST with primary transform scan order
       *tmp = src[scan[r]];
       tmp++;
@@ -1198,25 +1257,19 @@ void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
       scan_order_out = (sb_size == 4) ? stx_scan_orders_4x4[log2width - 2]
                                       : stx_scan_orders_8x8[log2width - 2];
     }
-    const int st_size_class =
-        (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)
-            ? 1
-        : (width >= 8 && height >= 8)
-            ? (txfm_param->primary_tx_type == DCT_DCT ? 2 : 3)
-            : 0;
     inv_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class, txfm_param->bd);
     tmp = buf1;
-    src = coeff;
-    memset(src, 0, width * height * sizeof(tran_low_t));
+    tran_low_t *const dst_ptr = coeff_out;
+    memset(dst_ptr, 0, width * height * sizeof(tran_low_t));
     const int16_t *sup_reg_mapping =
         sb_size == 8
             ? &coeff8x8_mapping[txfm_param->sec_tx_set * 3 + stx_type - 1][0]
             : NULL;
     for (int r = 0; r < reduced_width; r++) {
       if (sb_size == 8)
-        src[scan_order_out[sup_reg_mapping[r]]] = *tmp;
+        dst_ptr[scan_order_out[sup_reg_mapping[r]]] = *tmp;
       else
-        src[scan_order_out[r]] = *tmp;
+        dst_ptr[scan_order_out[r]] = *tmp;
       tmp++;
     }
 #if STX_COEFF_DEBUG
@@ -1229,4 +1282,13 @@ void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
     }
 #endif  // STX_COEFF_DEBUG
   }
+}
+
+void av2_inv_stxfm(tran_low_t *coeff, TxfmParam *txfm_param) {
+  inv_stxfm_split(coeff, coeff, txfm_param);
+}
+
+void av2_inv_stxfm_out(const tran_low_t *src, tran_low_t *dst,
+                       TxfmParam *txfm_param) {
+  inv_stxfm_split(src, dst, txfm_param);
 }

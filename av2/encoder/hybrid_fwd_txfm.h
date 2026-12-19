@@ -80,6 +80,17 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
 // Precompute the IST gather/scatter offsets once at encoder initialization.
 void av2_init_stxfm_gather_maps(void);
 
+// Pack the forward secondary kernels in arm64 vector layout.
+void av2_init_stxfm_packed(void);
+
+#if defined(__ARM_NEON)
+// Arm variant that also returns the raw sum of squares of the rounded and
+// clamped live outputs (before the depth and transform shifts).
+uint64_t fwd_stxfm_c_energy(tran_low_t *src, tran_low_t *dst,
+                            const PREDICTION_MODE mode, const uint8_t stx_idx,
+                            const int size, const int bd);
+#endif
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

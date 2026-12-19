@@ -206,11 +206,66 @@ static uint64_t sse_and_copy_row(const uint16_t *src, const uint16_t *cur,
   return row_sse;
 }
 
+#define LPF_SNAPSHOT_PARALLEL_MIN_PIXELS (256 * 256)
+
+typedef struct {
+  const uint16_t *src;
+  const uint16_t *cur;
+  uint16_t *bkp;
+  int src_stride;
+  int cur_stride;
+  int bkp_stride;
+  int shared;
+  int crop_w;
+  int copy_w;
+  int copy_h;
+  int y0;
+  int y1;
+  int64_t sse;
+} SnapshotSseTask;
+
+static int64_t snapshot_and_sse_plane_rows(const uint16_t *src, int src_stride,
+                                           const uint16_t *cur, int cur_stride,
+                                           uint16_t *bkp, int bkp_stride,
+                                           int shared, int crop_w, int copy_w,
+                                           int crop_h, int y0, int y1) {
+  int64_t total = 0;
+  for (int y = y0; y < y1; y++) {
+    const uint16_t *srow = src + y * src_stride;
+    const uint16_t *crow = cur + y * cur_stride;
+    uint16_t *brow = bkp + y * bkp_stride;
+    if (y < crop_h) {
+      total += (int64_t)sse_and_copy_row(srow, crow, brow, shared);
+      if (crop_w > shared) {
+        total +=
+            (int64_t)sse_row(srow + shared, crow + shared, crop_w - shared);
+      }
+      if (copy_w > shared) {
+        memcpy(brow + shared, crow + shared,
+               (size_t)(copy_w - shared) * sizeof(*brow));
+      }
+    } else {
+      memcpy(brow, crow, (size_t)copy_w * sizeof(*brow));
+    }
+  }
+  return total;
+}
+
+static int snapshot_sse_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  SnapshotSseTask *const t = (SnapshotSseTask *)arg2;
+  t->sse = snapshot_and_sse_plane_rows(
+      t->src, t->src_stride, t->cur, t->cur_stride, t->bkp, t->bkp_stride,
+      t->shared, t->crop_w, t->copy_w, t->copy_h, t->y0, t->y1);
+  return 1;
+}
+
 // Snapshot an unfiltered plane into backup while accumulating its active-region
 // SSE against sd in the same pass.
 static int64_t snapshot_and_sse_plane(const YV12_BUFFER_CONFIG *sd,
                                       const YV12_BUFFER_CONFIG *buf,
-                                      YV12_BUFFER_CONFIG *backup, int plane) {
+                                      YV12_BUFFER_CONFIG *backup, int plane,
+                                      const AV2_COMP *cpi) {
   const uint16_t *src;
   int src_stride, crop_w, crop_h;
   const uint16_t *cur;
@@ -259,26 +314,51 @@ static int64_t snapshot_and_sse_plane(const YV12_BUFFER_CONFIG *sd,
       assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
       return 0;
   }
-  int64_t total = 0;
   const int shared = AVMMIN(crop_w, copy_w);
-  for (int y = 0; y < copy_h; y++) {
-    const uint16_t *srow = src + y * src_stride;
-    const uint16_t *crow = cur + y * cur_stride;
-    uint16_t *brow = bkp + y * bkp_stride;
-    if (y < crop_h) {
-      total += (int64_t)sse_and_copy_row(srow, crow, brow, shared);
-      if (crop_w > shared) {
-        total += (int64_t)sse_row(srow + shared, crow + shared, crop_w - shared);
+  const int num_workers = cpi != NULL ? cpi->mt_info.num_workers : 0;
+  if (cpi != NULL && num_workers > 1 && cpi->mt_info.workers != NULL &&
+      !cpi->common.bru.enabled &&
+      (int64_t)copy_w * copy_h >= LPF_SNAPSHOT_PARALLEL_MIN_PIXELS) {
+    int active = AVMMIN(num_workers, copy_h);
+    if (active > MAX_NUM_THREADS) active = MAX_NUM_THREADS;
+    if (active > 1) {
+      SnapshotSseTask tasks[MAX_NUM_THREADS];
+      AVxWorker *const workers = cpi->mt_info.workers;
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i = 0; i < active; ++i) {
+        SnapshotSseTask *const t = &tasks[i];
+        t->src = src;
+        t->cur = cur;
+        t->bkp = bkp;
+        t->src_stride = src_stride;
+        t->cur_stride = cur_stride;
+        t->bkp_stride = bkp_stride;
+        t->shared = shared;
+        t->crop_w = crop_w;
+        t->copy_w = copy_w;
+        t->copy_h = copy_h;
+        t->y0 = (i * copy_h) / active;
+        t->y1 = ((i + 1) * copy_h) / active;
+        t->sse = 0;
+        workers[i].hook = snapshot_sse_worker_hook;
+        workers[i].data1 = NULL;
+        workers[i].data2 = t;
       }
-      if (copy_w > shared) {
-        memcpy(brow + shared, crow + shared,
-               (size_t)(copy_w - shared) * sizeof(*brow));
+      for (int i = 1; i < active; ++i) {
+        winterface->launch(&workers[i]);
       }
-    } else {
-      memcpy(brow, crow, (size_t)copy_w * sizeof(*brow));
+      winterface->execute(&workers[0]);
+      for (int i = 0; i < active; ++i) {
+        winterface->sync(&workers[i]);
+      }
+      int64_t total = 0;
+      for (int i = 0; i < active; ++i) total += tasks[i].sse;
+      return total;
     }
   }
-  return total;
+  return snapshot_and_sse_plane_rows(src, src_stride, cur, cur_stride, bkp,
+                                     bkp_stride, shared, crop_w, copy_w,
+                                     copy_h, 0, copy_h);
 }
 
 static int64_t sse_and_restore_plane(const uint16_t *src, int src_stride,
@@ -1087,7 +1167,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     int64_t no_deblocking_sse;
     if (!cm->bru.enabled) {
       no_deblocking_sse = snapshot_and_sse_plane(
-          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y);
+          sd, &cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y, cpi);
     } else {
       yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, AVM_PLANE_Y);
       no_deblocking_sse = get_sse_plane_active_region(
@@ -1215,7 +1295,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
         // Snapshot the unfiltered chroma plane once for both passes.
         if (!cm->bru.enabled) {
           no_deblocking_sse = snapshot_and_sse_plane(
-              sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane);
+              sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, cpi);
         } else {
           yv12_copy_plane(&cm->cur_frame->buf, &cpi->last_frame_uf, plane);
           no_deblocking_sse =

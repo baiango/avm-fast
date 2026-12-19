@@ -39,6 +39,30 @@
 #endif
 #endif
 
+// Hot mutable coding-hook state lives in private 128-byte-padded side records.
+// The public EncWorkerData array stays contiguous at the front of one
+// 128-byte-aligned allocation, with side records placed after it.
+typedef struct {
+  struct avm_internal_error_info error_info;
+  int start;
+} EncWorkerSideState;
+
+#define ENC_WORKER_SIDE_ALIGN 128u
+#define ENC_WORKER_SIDE_STRIDE 640u
+_Static_assert(sizeof(EncWorkerSideState) <= (size_t)ENC_WORKER_SIDE_STRIDE,
+               "EncWorkerSideState must fit in its padded slot");
+
+static AVM_INLINE EncWorkerSideState *enc_worker_side_state(
+    MultiThreadInfo *const mt_info, int index) {
+  const size_t public_bytes =
+      (size_t)mt_info->num_workers * sizeof(EncWorkerData);
+  const size_t side_offset =
+      (public_bytes + ENC_WORKER_SIDE_ALIGN - 1) &
+      ~(size_t)(ENC_WORKER_SIDE_ALIGN - 1);
+  return (EncWorkerSideState *)((char *)mt_info->tile_thr_data + side_offset) +
+         index;
+}
+
 static AVM_INLINE void accumulate_rd_opt(ThreadData *td, ThreadData *td_t) {
   for (int i = 0; i < REFERENCE_MODES; i++)
     td->rd_counts.comp_pred_diff[i] += td_t->rd_counts.comp_pred_diff[i];
@@ -1092,7 +1116,9 @@ static int enc_row_mt_single_tile_worker(AV2_COMP *cpi,
                                          EncWorkerData *thread_data) {
   AV2_COMMON *const cm = &cpi->common;
   AV2EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
-  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  EncWorkerSideState *const worker_side =
+      enc_worker_side_state(&cpi->mt_info, thread_data->thread_id);
+  struct avm_internal_error_info *const error_info = &worker_side->error_info;
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   xd->error_info = error_info;
 
@@ -1147,7 +1173,9 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
 #endif
   RowMtCodingDispatch *const dispatch = (RowMtCodingDispatch *)unused;
 
-  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  EncWorkerSideState *const worker_side =
+      enc_worker_side_state(&cpi->mt_info, thread_id);
+  struct avm_internal_error_info *const error_info = &worker_side->error_info;
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   xd->error_info = error_info;
 
@@ -1314,8 +1342,10 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
   TileMtCodingDispatch *const dispatch = (TileMtCodingDispatch *)arg2;
   AV2_COMP *const cpi = thread_data->cpi;
+  EncWorkerSideState *const worker_side =
+      enc_worker_side_state(&cpi->mt_info, thread_data->thread_id);
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
-  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  struct avm_internal_error_info *const error_info = &worker_side->error_info;
   const AV2_COMMON *const cm = &cpi->common;
   const int tile_cols = cm->tiles.cols;
 
@@ -1376,6 +1406,22 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+// For a zero caller count seed, clear the auxiliary's own FRAME_COUNTS on
+// its owning thread before the original coding hook runs. This avoids the
+// caller writing every worker's copy of the table at launch while preserving
+// the exact zero seed the original memcpy produced.
+static int enc_worker_hook_deferred_counts(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  memset(thread_data->td->counts, 0, sizeof(*thread_data->td->counts));
+  return enc_worker_hook(arg1, arg2);
+}
+
+static int enc_row_mt_worker_hook_deferred_counts(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  memset(thread_data->td->counts, 0, sizeof(*thread_data->td->counts));
+  return enc_row_mt_worker_hook(arg1, arg2);
+}
+
 static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
   AV2_COMMON *const cm = &cpi->common;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
@@ -1417,13 +1463,35 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
       av2_setup_sms_tree(cpi, thread_data->td);
       av2_setup_sms_bufs(cm, thread_data->td);
 
-      for (int x = 0; x < 2; x++)
-        for (int y = 0; y < 2; y++)
-          CHECK_MEM_ERROR(
-              cm, thread_data->td->hash_value_buffer[x][y],
-              (uint32_t *)avm_malloc(
-                  AVM_BUFFER_SIZE_FOR_BLOCK_HASH *
-                  sizeof(*thread_data->td->hash_value_buffer[0][0])));
+      // The four equal-sized hash scratch planes live in one aligned slab
+      // with disjoint checked offsets; free_thread_data releases the base once.
+      {
+        enum { HASH_SLAB_COUNT = 4 };
+        const size_t hash_elems = AVM_BUFFER_SIZE_FOR_BLOCK_HASH;
+        const size_t hash_bytes =
+            hash_elems * sizeof(*thread_data->td->hash_value_buffer[0][0]);
+        uint32_t *hash_slab = NULL;
+        if (hash_elems == 0 ||
+            hash_bytes / sizeof(*hash_slab) != hash_elems ||
+            hash_bytes > (size_t)-1 / HASH_SLAB_COUNT) {
+          avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                             "Invalid hash scratch slab size");
+        }
+        CHECK_MEM_ERROR(
+            cm, hash_slab,
+            (uint32_t *)avm_memalign(32, hash_bytes * HASH_SLAB_COUNT));
+        assert(((uintptr_t)hash_slab & 31u) == 0);
+        for (int x = 0; x < 2; x++) {
+          for (int y = 0; y < 2; y++) {
+            const int slice = x * 2 + y;
+            assert(slice >= 0 && slice < HASH_SLAB_COUNT);
+            uint32_t *const ptr = hash_slab + (size_t)slice * hash_elems;
+            assert((size_t)(ptr - hash_slab) + hash_elems <=
+                   hash_elems * HASH_SLAB_COUNT);
+            thread_data->td->hash_value_buffer[x][y] = ptr;
+          }
+        }
+      }
 
       // Allocate frame counters in thread data.
       CHECK_MEM_ERROR(cm, thread_data->td->counts,
@@ -1445,19 +1513,8 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
           cm, thread_data->td->coef_info,
           avm_malloc(MAX_TX_SQUARE * sizeof(*thread_data->td->coef_info)));
 
-      // Temporary buffers used during the SMVR and OPFL processing.
-      CHECK_MEM_ERROR(
-          cm, thread_data->td->opfl_vxy_bufs,
-          avm_memalign(
-              32, N_OF_OFFSETS * 4 * sizeof(*thread_data->td->opfl_vxy_bufs)));
-      CHECK_MEM_ERROR(
-          cm, thread_data->td->opfl_gxy_bufs,
-          avm_memalign(
-              32, MAX_SB_SQUARE * 4 * sizeof(*thread_data->td->opfl_gxy_bufs)));
-      CHECK_MEM_ERROR(
-          cm, thread_data->td->opfl_dst_bufs,
-          avm_memalign(
-              32, MAX_SB_SQUARE * 2 * sizeof(*thread_data->td->opfl_dst_bufs)));
+      // Temporary buffers used during the SMVR and OPFL processing are
+      // provisioned lazily before the first frame/dispatch that can read them.
 
       CHECK_MEM_ERROR(
           cm, thread_data->td->upsample_pred,
@@ -1505,8 +1562,19 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
   CHECK_MEM_ERROR(cm, mt_info->workers,
                   avm_malloc(num_workers * sizeof(*mt_info->workers)));
 
-  CHECK_MEM_ERROR(cm, mt_info->tile_thr_data,
-                  avm_calloc(num_workers, sizeof(*mt_info->tile_thr_data)));
+  {
+    const size_t public_bytes =
+        (size_t)num_workers * sizeof(*mt_info->tile_thr_data);
+    const size_t side_offset =
+        (public_bytes + ENC_WORKER_SIDE_ALIGN - 1) &
+        ~(size_t)(ENC_WORKER_SIDE_ALIGN - 1);
+    const size_t total_bytes =
+        side_offset + (size_t)num_workers * ENC_WORKER_SIDE_STRIDE;
+    CHECK_MEM_ERROR(cm, mt_info->tile_thr_data,
+                    (EncWorkerData *)avm_memalign(ENC_WORKER_SIDE_ALIGN,
+                                                  total_bytes));
+    memset(mt_info->tile_thr_data, 0, total_bytes);
+  }
 
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
@@ -1580,10 +1648,9 @@ static AVM_INLINE void launch_enc_workers(MultiThreadInfo *const mt_info,
   // Encode a frame
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
-    EncWorkerData *const thread_data = (EncWorkerData *)worker->data1;
 
-    // Set the starting tile for each thread.
-    thread_data->start = i;
+    // Set the starting tile for each thread in its private side record.
+    enc_worker_side_state(mt_info, i)->start = i;
 
     if (i == 0)
       winterface->execute(worker);
@@ -1604,14 +1671,14 @@ static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
     AVxWorker *const worker = &mt_info->workers[i];
     if (!winterface->sync(worker)) {
       had_error = 1;
-      error_info = ((EncWorkerData *)worker->data1)->error_info;
+      error_info = enc_worker_side_state(mt_info, i)->error_info;
     }
   }
   {
     AVxWorker *const worker = &mt_info->workers[0];
     if (worker->had_error) {
       had_error = 1;
-      error_info = ((EncWorkerData *)worker->data1)->error_info;
+      error_info = enc_worker_side_state(mt_info, 0)->error_info;
     }
   }
   av2_lfmt_track_runnable_workers(-num_workers);
@@ -1629,16 +1696,24 @@ typedef unsigned int row_mt_u32x4 __attribute__(
 // Merged FRAME_COUNTS reduction: keep a cache-sized destination chunk hot
 // while adding every worker's copy, in the same order as the old per-worker
 // reductions. FRAME_COUNTS consists solely of unsigned int members.
-static AVM_INLINE void accumulate_frame_counts_workers(
+enum {
+  ACCUM_STRIP_INTS = 16,
+  // Split destination ranges on 128-byte boundaries so adjacent owners do not
+  // write into each other's cache lines on Apple arm64.
+  ACCUM_RANGE_ALIGN_INTS = 32,
+  // Below this table size the launch/join rendezvous costs more than the
+  // reduction itself; the default build's FRAME_COUNTS is only 40 ints.
+  ACCUM_PARALLEL_MIN_INTS = 4096,
+};
+
+static AVM_INLINE void accumulate_frame_counts_range(
     FRAME_COUNTS *const acc_counts,
-    const FRAME_COUNTS *const *worker_counts, int num_worker_counts) {
-  if (num_worker_counts == 0) return;
+    const FRAME_COUNTS *const *worker_counts, int num_worker_counts,
+    size_t begin, size_t end) {
   unsigned int *const acc = (unsigned int *)acc_counts;
-  const size_t n_counts = sizeof(FRAME_COUNTS) / sizeof(unsigned int);
-  enum { ACCUM_STRIP_INTS = 16 };
-  size_t base = 0;
+  size_t base = begin;
 #if defined(__GNUC__) || defined(__clang__)
-  for (; base + ACCUM_STRIP_INTS <= n_counts; base += ACCUM_STRIP_INTS) {
+  for (; base + ACCUM_STRIP_INTS <= end; base += ACCUM_STRIP_INTS) {
     row_mt_u32x4 dst0 = *(const row_mt_u32x4 *)(acc + base + 0);
     row_mt_u32x4 dst1 = *(const row_mt_u32x4 *)(acc + base + 4);
     row_mt_u32x4 dst2 = *(const row_mt_u32x4 *)(acc + base + 8);
@@ -1657,13 +1732,95 @@ static AVM_INLINE void accumulate_frame_counts_workers(
     *(row_mt_u32x4 *)(acc + base + 12) = dst3;
   }
 #endif
-  for (; base < n_counts; ++base) {
+  for (; base < end; ++base) {
     unsigned int sum = acc[base];
     for (int w = 0; w < num_worker_counts; ++w) {
       const unsigned int *const cnt = (const unsigned int *)worker_counts[w];
       sum += cnt[base];
     }
     acc[base] = sum;
+  }
+}
+
+typedef struct {
+  FRAME_COUNTS *acc_counts;
+  const FRAME_COUNTS *const *worker_counts;
+  int num_worker_counts;
+  size_t begin;
+  size_t end;
+} FrameCountAccumTask;
+
+static int accumulate_frame_counts_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  const FrameCountAccumTask *const task = (const FrameCountAccumTask *)arg2;
+  accumulate_frame_counts_range(task->acc_counts, task->worker_counts,
+                                task->num_worker_counts, task->begin,
+                                task->end);
+  return 1;
+}
+
+static AVM_INLINE void accumulate_frame_counts_workers(
+    MultiThreadInfo *mt_info, FRAME_COUNTS *const acc_counts,
+    const FRAME_COUNTS *const *worker_counts, int num_worker_counts,
+    int num_workers) {
+  if (num_worker_counts == 0) return;
+  const size_t n_counts = sizeof(FRAME_COUNTS) / sizeof(unsigned int);
+  if (n_counts < ACCUM_PARALLEL_MIN_INTS || num_workers <= 1) {
+    accumulate_frame_counts_range(acc_counts, worker_counts, num_worker_counts,
+                                  0, n_counts);
+    return;
+  }
+  const size_t n_units =
+      (n_counts + ACCUM_RANGE_ALIGN_INTS - 1) / ACCUM_RANGE_ALIGN_INTS;
+  int participants = num_workers;
+  if ((size_t)participants > n_units) participants = (int)n_units;
+  if (participants <= 1) {
+    accumulate_frame_counts_range(acc_counts, worker_counts, num_worker_counts,
+                                  0, n_counts);
+    return;
+  }
+  AVxWorker *const workers = mt_info->workers;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  FrameCountAccumTask tasks[MAX_NUM_THREADS];
+  AVxWorkerHook saved_hooks[MAX_NUM_THREADS];
+  void *saved_data1[MAX_NUM_THREADS];
+  void *saved_data2[MAX_NUM_THREADS];
+  const int launched = participants - 1;
+  assert(launched < MAX_NUM_THREADS);
+  for (int p = 1; p < participants; ++p) {
+    const size_t unit_begin =
+        (size_t)p * n_units / (size_t)participants;
+    const size_t unit_end =
+        (size_t)(p + 1) * n_units / (size_t)participants;
+    FrameCountAccumTask *const task = &tasks[p];
+    task->acc_counts = acc_counts;
+    task->worker_counts = worker_counts;
+    task->num_worker_counts = num_worker_counts;
+    task->begin = unit_begin * ACCUM_RANGE_ALIGN_INTS;
+    task->end = unit_end * ACCUM_RANGE_ALIGN_INTS;
+    if (task->end > n_counts) task->end = n_counts;
+    AVxWorker *const worker = &workers[p];
+    saved_hooks[p] = worker->hook;
+    saved_data1[p] = worker->data1;
+    saved_data2[p] = worker->data2;
+    worker->hook = accumulate_frame_counts_worker_hook;
+    worker->data1 = &mt_info->tile_thr_data[p];
+    worker->data2 = task;
+    winterface->launch(worker);
+  }
+  {
+    const size_t unit_end = n_units / (size_t)participants;
+    size_t end = unit_end * ACCUM_RANGE_ALIGN_INTS;
+    if (end > n_counts) end = n_counts;
+    accumulate_frame_counts_range(acc_counts, worker_counts, num_worker_counts,
+                                  0, end);
+  }
+  for (int p = launched; p >= 1; --p) {
+    AVxWorker *const worker = &workers[p];
+    (void)winterface->sync(worker);
+    worker->hook = saved_hooks[p];
+    worker->data1 = saved_data1[p];
+    worker->data2 = saved_data2[p];
   }
 }
 
@@ -1692,8 +1849,8 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
 #endif  // CONFIG_SPEED_STATS
     }
   }
-  accumulate_frame_counts_workers(&cpi->counts, worker_counts,
-                                  num_worker_counts);
+  accumulate_frame_counts_workers(&cpi->mt_info, &cpi->counts, worker_counts,
+                                  num_worker_counts, num_workers);
 }
 
 static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
@@ -1730,6 +1887,26 @@ static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
          sizeof(dst->shell_cost_valid));
 }
 
+// Copy MACROBLOCKD except the reference-MV and warp-parameter banks. Every
+// coding owner resets both banks before the first superblock row it encodes,
+// so the caller-to-worker migration of those large arrays is dead.
+static AVM_INLINE void copy_enc_worker_mbd(MACROBLOCKD *dst,
+                                           const MACROBLOCKD *src) {
+  const size_t rmb_off =
+      (size_t)((const char *)&src->ref_mv_bank - (const char *)src);
+  const size_t wpb_off =
+      (size_t)((const char *)&src->warp_param_bank - (const char *)src);
+  const size_t wpb_end = wpb_off + sizeof(src->warp_param_bank);
+  if (rmb_off + sizeof(src->ref_mv_bank) != wpb_off ||
+      wpb_end > sizeof(*src)) {
+    *dst = *src;
+    return;
+  }
+  memcpy(dst, src, rmb_off);
+  memcpy((char *)dst + wpb_end, (const char *)src + wpb_end,
+         sizeof(*src) - wpb_end);
+}
+
 // Inherit the frame-level MACROBLOCK state needed by a coding worker without
 // copying the whole 10 MB structure: the per-plane source-difference
 // scratch buffers and the per-thread transform result cache are private,
@@ -1754,7 +1931,7 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
     dst->plane[plane].zbin_QTX = src->plane[plane].zbin_QTX;
     dst->plane[plane].dequant_QTX = src->plane[plane].dequant_QTX;
   }
-  dst->e_mbd = src->e_mbd;
+  copy_enc_worker_mbd(&dst->e_mbd, &src->e_mbd);
   dst->mbmi_ext = src->mbmi_ext;
   dst->mbmi_ext_frame = src->mbmi_ext_frame;
   dst->row_ctx = src->row_ctx;
@@ -1787,28 +1964,58 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
          sizeof(dst->tpl_keep_ref_frame));
   // picked_ref_frames_mask is cleared at the start of every superblock.
   dst->must_find_valid_partition = src->must_find_valid_partition;
-  memcpy(dst->thresh_freq_fact, src->thresh_freq_fact,
-         sizeof(dst->thresh_freq_fact));
+  // thresh_freq_fact is reset by reset_thresh_freq_fact() at the start of
+  // every superblock row in av2_encode_sb_row() before any read on coding
+  // paths, so the caller-to-worker copy is dead for both row-MT and whole-tile
+  // dispatch. Alternate entry points do not use this helper.
   memcpy(dst->winner_mode_stats, src->winner_mode_stats,
          sizeof(dst->winner_mode_stats));
   dst->winner_mode_count = src->winner_mode_count;
   dst->rd_model = src->rd_model;
   dst->inter_modes_info = src->inter_modes_info;
   memcpy(dst->comp_rd_stats, src->comp_rd_stats, sizeof(dst->comp_rd_stats));
-  dst->comp_rd_stats_idx = src->comp_rd_stats_idx;
-  memcpy(dst->comp_rd_stats_buckets, src->comp_rd_stats_buckets,
-         sizeof(dst->comp_rd_stats_buckets));
-  memcpy(dst->interintra_luma_cache, src->interintra_luma_cache,
-         sizeof(dst->interintra_luma_cache));
+  // COMP_RD_STATS entries are only consulted through the live bucket links or
+  // indices below comp_rd_stats_idx. Copy that populated prefix and all bucket
+  // links; fall back to the full table if a link or index points outside it.
+  {
+    const int idx = src->comp_rd_stats_idx;
+    int prefix_ok = (idx >= 0 && idx <= MAX_COMP_RD_STATS);
+    if (prefix_ok) {
+      const uint64_t above =
+          (idx >= MAX_COMP_RD_STATS) ? 0 : (~(uint64_t)0 << idx);
+      for (int b = 0; b < COMP_RD_STATS_BUCKETS; ++b) {
+        if (src->comp_rd_stats_buckets[b] & above) {
+          prefix_ok = 0;
+          break;
+        }
+      }
+    }
+    dst->comp_rd_stats_idx = idx;
+    memcpy(dst->comp_rd_stats_buckets, src->comp_rd_stats_buckets,
+           sizeof(dst->comp_rd_stats_buckets));
+    const int copy_count = prefix_ok ? idx : MAX_COMP_RD_STATS;
+    if (copy_count > 0) {
+      memcpy(dst->comp_rd_stats, src->comp_rd_stats,
+             (size_t)copy_count * sizeof(*dst->comp_rd_stats));
+    }
+  }
+  // The inter-intra luma predictor cache is only consulted when its validity
+  // mask is nonzero, and build_interintra_intra_pred_cached() short-circuits on
+  // validity before reading the identity fields or pixels. When the seed is
+  // invalid, leave the worker's private payload and stale identity untouched.
   dst->interintra_luma_cache_valid = src->interintra_luma_cache_valid;
-  dst->interintra_cache_row = src->interintra_cache_row;
-  dst->interintra_cache_col = src->interintra_cache_col;
-  dst->interintra_cache_bsize = src->interintra_cache_bsize;
-  dst->interintra_cache_stride = src->interintra_cache_stride;
-  dst->interintra_cache_ctx = src->interintra_cache_ctx;
-  dst->interintra_cache_up = src->interintra_cache_up;
-  dst->interintra_cache_left = src->interintra_cache_left;
-  dst->interintra_cache_dip = src->interintra_cache_dip;
+  if (src->interintra_luma_cache_valid != 0) {
+    memcpy(dst->interintra_luma_cache, src->interintra_luma_cache,
+           sizeof(dst->interintra_luma_cache));
+    dst->interintra_cache_row = src->interintra_cache_row;
+    dst->interintra_cache_col = src->interintra_cache_col;
+    dst->interintra_cache_bsize = src->interintra_cache_bsize;
+    dst->interintra_cache_stride = src->interintra_cache_stride;
+    dst->interintra_cache_ctx = src->interintra_cache_ctx;
+    dst->interintra_cache_up = src->interintra_cache_up;
+    dst->interintra_cache_left = src->interintra_cache_left;
+    dst->interintra_cache_dip = src->interintra_cache_dip;
+  }
   dst->recalc_luma_mc_data = src->recalc_luma_mc_data;
   dst->intrabc_hash_info = src->intrabc_hash_info;
   memcpy(dst->max_mv_context, src->max_mv_context,
@@ -1861,10 +2068,55 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   dst->skip_inter_modes_by_none_part = src->skip_inter_modes_by_none_part;
 }
 
+static AVM_INLINE int frame_counts_are_zero(const FRAME_COUNTS *counts) {
+  const unsigned int *const p = (const unsigned int *)counts;
+  const size_t n = sizeof(*counts) / sizeof(unsigned int);
+  for (size_t i = 0; i < n; ++i)
+    if (p[i] != 0) return 0;
+  return 1;
+}
+
+static AVM_INLINE int enc_worker_needs_opfl_scratch(const AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const int opfl_enabled =
+      cm->seq_params.enable_opfl_refine != AVM_OPFL_REFINE_NONE &&
+      cm->features.opfl_refine_type != REFINE_NONE;
+  return opfl_enabled || cm->seq_params.enable_refinemv != 0 ||
+         cm->features.tip_frame_mode != TIP_FRAME_DISABLED;
+}
+
+static AVM_INLINE void ensure_opfl_scratch(AV2_COMP *cpi, ThreadData *td) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (td->opfl_vxy_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, td->opfl_vxy_bufs,
+                    avm_memalign(32, N_OF_OFFSETS * 4 *
+                                         sizeof(*td->opfl_vxy_bufs)));
+  }
+  if (td->opfl_gxy_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, td->opfl_gxy_bufs,
+                    avm_memalign(32, MAX_SB_SQUARE * 4 *
+                                         sizeof(*td->opfl_gxy_bufs)));
+  }
+  if (td->opfl_dst_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, td->opfl_dst_bufs,
+                    avm_memalign(32, MAX_SB_SQUARE * 2 *
+                                         sizeof(*td->opfl_dst_bufs)));
+  }
+}
+
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                            int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2_COMMON *const cm = &cpi->common;
+  const int zero_counts = frame_counts_are_zero(&cpi->counts);
+  const int need_opfl_scratch = enc_worker_needs_opfl_scratch(cpi);
+  AVxWorkerHook deferred_hook = NULL;
+  if (zero_counts) {
+    if (hook == enc_worker_hook)
+      deferred_hook = enc_worker_hook_deferred_counts;
+    else if (hook == enc_row_mt_worker_hook)
+      deferred_hook = enc_row_mt_worker_hook_deferred_counts;
+  }
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
@@ -1916,7 +2168,11 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     if (thread_data->td->mb.inter_modes_info != NULL)
       thread_data->td->mb.inter_modes_info->num = 0;
     if (thread_data->td->counts != &cpi->counts) {
-      memcpy(thread_data->td->counts, &cpi->counts, sizeof(cpi->counts));
+      if (deferred_hook != NULL) {
+        worker->hook = deferred_hook;
+      } else {
+        memcpy(thread_data->td->counts, &cpi->counts, sizeof(cpi->counts));
+      }
     }
 
     if (thread_data->td->sb_size != cpi->common.sb_size) {
@@ -1925,6 +2181,7 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     }
 
     if (i > 0) {
+      if (need_opfl_scratch) ensure_opfl_scratch(cpi, thread_data->td);
       thread_data->td->mb.palette_buffer = thread_data->td->palette_buffer;
       thread_data->td->mb.comp_rd_buffer = thread_data->td->comp_rd_buffer;
       thread_data->td->mb.tmp_conv_dst = thread_data->td->tmp_conv_dst;

@@ -1842,9 +1842,18 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
 // to reset() is made.
 static AVM_INLINE void terminate_worker_data(AV2_COMP *cpi) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
-  for (int t = mt_info->num_workers - 1; t >= 0; --t) {
-    AVxWorker *const worker = &mt_info->workers[t];
-    avm_get_worker_interface()->end(worker);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  if (winterface->request_end != NULL && winterface->join != NULL) {
+    for (int t = mt_info->num_workers - 1; t >= 0; --t) {
+      winterface->request_end(&mt_info->workers[t]);
+    }
+    for (int t = mt_info->num_workers - 1; t >= 0; --t) {
+      winterface->join(&mt_info->workers[t]);
+    }
+  } else {
+    for (int t = mt_info->num_workers - 1; t >= 0; --t) {
+      winterface->end(&mt_info->workers[t]);
+    }
   }
 }
 
@@ -1868,9 +1877,9 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     release_compound_type_rd_buffers(&thread_data->td->comp_rd_buffer);
     avm_free(thread_data->td->tmp_pred_bufs);
     avm_free(thread_data->td->mb.inter_modes_info);
+    avm_free(thread_data->td->hash_value_buffer[0][0]);
     for (int x = 0; x < 2; x++) {
       for (int y = 0; y < 2; y++) {
-        avm_free(thread_data->td->hash_value_buffer[x][y]);
         thread_data->td->hash_value_buffer[x][y] = NULL;
       }
     }

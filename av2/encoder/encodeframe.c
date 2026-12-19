@@ -1893,7 +1893,7 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
 
   get_start_tok(cpi, tile_row, tile_col, mi_row, &tok,
                 cm->mib_size_log2 + MI_SIZE_LOG2, num_planes);
-  tplist[sb_row_in_tile].start = tok;
+  TokenExtra *const start_tok = tok;
 
   /* tok chroma takes a pointer after one channel length assoicated with
     storage of palette information. tok parameter will be associated with luma
@@ -1903,10 +1903,20 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
    */
   const int intra_sdp_enabled = is_sdp_enabled_in_keyframe(cm);
   int temp_num_mb_rows_in_sb = num_mb_rows_in_sb;
-  TokenExtra *tok_chroma =
-      tok + get_token_alloc(temp_num_mb_rows_in_sb, tile_mb_cols,
-                            cm->mib_size_log2 + MI_SIZE_LOG2, 1);
-  tplist[sb_row_in_tile].start_chroma = tok_chroma;
+  const unsigned int chroma_offset =
+      get_token_alloc(temp_num_mb_rows_in_sb, tile_mb_cols,
+                      cm->mib_size_log2 + MI_SIZE_LOG2, 1);
+  TokenExtra *tok_chroma = tok + chroma_offset;
+  TokenExtra *const start_chroma = tok_chroma;
+  // In SDP keyframes luma and chroma tokens live in separate intervals; the
+  // chroma interval starts exactly after the single-plane luma allocation.
+  if (intra_sdp_enabled) {
+    const unsigned int luma_span = get_token_alloc(
+        temp_num_mb_rows_in_sb, tile_mb_cols, cm->mib_size_log2 + MI_SIZE_LOG2,
+        1);
+    assert(chroma_offset >= luma_span);
+    assert(start_chroma == start_tok + luma_span);
+  }
 
   // The transform search result cache is per-thread, so it must not carry
   // results across superblock rows: which rows a given thread encodes depends
@@ -1915,19 +1925,22 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
 
   encode_sb_row(cpi, td, this_tile, mi_row, &tok, &tok_chroma);
 
-  tplist[sb_row_in_tile].count =
-      (unsigned int)(tok - tplist[sb_row_in_tile].start);
-
-  tplist[sb_row_in_tile].count_chroma =
-      (unsigned int)(tok_chroma - tplist[sb_row_in_tile].start_chroma);
+  TokenList row_record;
+  row_record.start = start_tok;
+  row_record.count = (unsigned int)(tok - start_tok);
+  row_record.start_chroma = start_chroma;
+  row_record.count_chroma = (unsigned int)(tok_chroma - start_chroma);
   if (intra_sdp_enabled) {
-    assert((unsigned int)(tok_chroma - tplist[sb_row_in_tile].start) <=
+    assert((unsigned int)(tok_chroma - start_tok) <=
            get_token_alloc(temp_num_mb_rows_in_sb, tile_mb_cols,
                            cm->mib_size_log2 + MI_SIZE_LOG2, num_planes));
   } else
-    assert((unsigned int)(tok - tplist[sb_row_in_tile].start) <=
+    assert((unsigned int)(tok - start_tok) <=
            get_token_alloc(num_mb_rows_in_sb, tile_mb_cols,
                            cm->mib_size_log2 + MI_SIZE_LOG2, num_planes));
+  // Publish both pointers and counts together once the row is complete so
+  // adjacent workers do not repeatedly write the same row descriptor line.
+  tplist[sb_row_in_tile] = row_record;
   (void)tile_mb_cols;
   (void)num_mb_rows_in_sb;
 }

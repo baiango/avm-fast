@@ -392,10 +392,18 @@ static AVM_NOINLINE int64_t highbd_sse_bits8_wmult16(SSE8_ARGS) {
       pa += a_stride;
       pb += b_stride;
     }
-    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc0));
-    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc1));
-    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc2));
-    acc64 = vaddq_u64(acc64, vpaddlq_u32(acc3));
+    if (width <= 16384) {
+      /* An epoch holds at most 16384 pixels, so all four word chains total
+       * less than 16384 * 255^2 and can be merged before one widening. */
+      const uint32x4_t sum =
+          vaddq_u32(vaddq_u32(acc0, acc1), vaddq_u32(acc2, acc3));
+      acc64 = vaddq_u64(acc64, vpaddlq_u32(sum));
+    } else {
+      acc64 = vaddq_u64(acc64, vpaddlq_u32(acc0));
+      acc64 = vaddq_u64(acc64, vpaddlq_u32(acc1));
+      acc64 = vaddq_u64(acc64, vpaddlq_u32(acc2));
+      acc64 = vaddq_u64(acc64, vpaddlq_u32(acc3));
+    }
     y += rows;
   }
 #if defined(__aarch64__)

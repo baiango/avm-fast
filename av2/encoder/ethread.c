@@ -1918,22 +1918,30 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
 }
 
-// The completion counters are followed by one wait-threshold slot per row and
-// then the next-row ticket.
-static AVM_INLINE int *tpl_row_waiter_need(
-    AV2TplRowMultiThreadSync *tpl_sync, int row) {
-  return &tpl_sync->num_finished_cols[tpl_sync->rows + row];
+// Per-edge publication records: each row owns a 128-byte aligned record
+// holding its completion counter and its wait threshold, so independent
+// producer/consumer pairs do not invalidate neighbouring rows' cache lines.
+// The shared next-row ticket lives in its own trailing 128-byte record.
+#define TPL_SYNC_RECORD_STRIDE_BYTES 128
+#define TPL_SYNC_RECORD_STRIDE_INTS \
+  (TPL_SYNC_RECORD_STRIDE_BYTES / (int)sizeof(int))
+static AVM_INLINE int *tpl_row_progress(AV2TplRowMultiThreadSync *tpl_sync,
+                                        int row) {
+  return &tpl_sync->num_finished_cols[row * TPL_SYNC_RECORD_STRIDE_INTS];
 }
 
-// Keep the shared next-row ticket off the last live progress cache line.
-#define TPL_SYNC_TICKET_PAD_INTS 32
+static AVM_INLINE int *tpl_row_waiter_need(
+    AV2TplRowMultiThreadSync *tpl_sync, int row) {
+  return tpl_row_progress(tpl_sync, row) + 1;
+}
+
 // Target amount of TPL block work for each launched worker lane; very short or
 // cheap frames keep fewer lanes instead of paying worker preparation cost.
 #define TPL_MIN_BLOCKS_PER_WORKER 8
 static AVM_INLINE int *tpl_next_row_ticket(
     AV2TplRowMultiThreadSync *tpl_sync) {
-  return &tpl_sync->num_finished_cols[2 * tpl_sync->rows +
-                                      TPL_SYNC_TICKET_PAD_INTS];
+  return &tpl_sync->num_finished_cols[tpl_sync->rows *
+                                      TPL_SYNC_RECORD_STRIDE_INTS];
 }
 
 void av2_tpl_row_mt_sync_read_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
@@ -1959,7 +1967,7 @@ int av2_tpl_row_mt_sync_progress(AV2TplRowMultiThreadSync *tpl_row_mt_sync,
                                  int r) {
 #if CONFIG_MULTITHREAD
   if (r <= 0 || tpl_row_mt_sync->num_finished_cols == NULL) return INT_MAX;
-  return __atomic_load_n(&tpl_row_mt_sync->num_finished_cols[r - 1],
+  return __atomic_load_n(tpl_row_progress(tpl_row_mt_sync, r - 1),
                          __ATOMIC_ACQUIRE);
 #else
   (void)tpl_row_mt_sync;
@@ -1975,7 +1983,7 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 
   if (r) {
     const int need = c + nsync;
-    int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r - 1];
+    int *const num_finished_cols = tpl_row_progress(tpl_row_mt_sync, r - 1);
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r - 1);
     // Progress is published with a release store before the writer signals,
     // so an acquire load can usually skip the mutex entirely.
@@ -2025,7 +2033,7 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
     // register (0 + nsync) cannot release a waiter. Terminal coverage still
     // publishes above on every predecessor row, including one-column frames.
     if (c < cols - 1 && cur < nsync) return;
-    int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r];
+    int *const num_finished_cols = tpl_row_progress(tpl_row_mt_sync, r);
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
     const int need = __atomic_load_n(waiter_need, __ATOMIC_SEQ_CST);
@@ -2121,9 +2129,11 @@ void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
     }
   }
 #endif  // CONFIG_MULTITHREAD
-  CHECK_MEM_ERROR(cm, tpl_sync->num_finished_cols,
-                  avm_malloc(sizeof(*tpl_sync->num_finished_cols) *
-                             (2 * mb_rows + 1 + TPL_SYNC_TICKET_PAD_INTS)));
+  CHECK_MEM_ERROR(
+      cm, tpl_sync->num_finished_cols,
+      (int *)avm_memalign(TPL_SYNC_RECORD_STRIDE_BYTES,
+                          sizeof(*tpl_sync->num_finished_cols) *
+                              TPL_SYNC_RECORD_STRIDE_INTS * (mb_rows + 1)));
 
   // Set up nsync.
   tpl_sync->sync_range = 1;
@@ -2280,12 +2290,13 @@ void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   }
   tpl_sync->num_threads_working = num_workers;
 
-  // Initialize cur_mb_col to -1 for all MB rows.
-  memset(tpl_sync->num_finished_cols, -1,
-         sizeof(*tpl_sync->num_finished_cols) * mb_rows);
-  for (int row = 0; row < mb_rows; ++row)
+  // Initialize each row's progress counter to -1 and its wait threshold to
+  // INT_MAX; the ticket record follows the row records.
+  for (int row = 0; row < mb_rows; ++row) {
+    __atomic_store_n(tpl_row_progress(tpl_sync, row), -1, __ATOMIC_RELAXED);
     __atomic_store_n(tpl_row_waiter_need(tpl_sync, row), INT_MAX,
                      __ATOMIC_RELAXED);
+  }
   __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);
 
   prepare_tpl_workers(cpi, tpl_worker_hook, num_workers);

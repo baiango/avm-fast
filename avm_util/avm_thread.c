@@ -40,6 +40,12 @@ struct AVxWorkerImpl {
   // Controller waiting for WORK to finish. The worker only signals completion
   // when a controller is actually registered on the condition variable.
   int sync_waiters;
+  // Private submission/completion generations for the already-completed join
+  // fast path. Wrap is safe under the single-controller contract: a new
+  // submission is always previous + 1 and cannot equal the prior completion.
+  unsigned int submitted_gen;
+  unsigned int completed_gen;
+  unsigned int active_gen;
 };
 
 //------------------------------------------------------------------------------
@@ -82,12 +88,15 @@ static THREADFN thread_loop(void *ptr) {
       pthread_cond_wait(&worker->impl_->condition_, &worker->impl_->mutex_);
     }
     if (worker->status_ == WORK) {
+      const unsigned int active_gen = worker->impl_->active_gen;
       // Run the hook outside the mutex so a joining controller can acquire the
       // lock while the worker is still executing.
       pthread_mutex_unlock(&worker->impl_->mutex_);
       execute(worker);
       pthread_mutex_lock(&worker->impl_->mutex_);
       worker->status_ = OK;
+      __atomic_store_n(&worker->impl_->completed_gen, active_gen,
+                       __ATOMIC_RELEASE);
       // signal to the main thread only if it is waiting for completion
       if (worker->impl_->sync_waiters != 0) {
         pthread_cond_signal(&worker->impl_->condition_);
@@ -117,6 +126,12 @@ static void change_state(AVxWorker *const worker, AVxWorkerStatus new_status) {
     }
     // assign new status and release the working thread if needed
     if (new_status != OK) {
+      if (new_status == WORK) {
+        const unsigned int next = worker->impl_->submitted_gen + 1u;
+        worker->impl_->active_gen = next;
+        __atomic_store_n(&worker->impl_->submitted_gen, next,
+                         __ATOMIC_RELEASE);
+      }
       worker->status_ = new_status;
       pthread_cond_signal(&worker->impl_->condition_);
     }
@@ -135,7 +150,13 @@ static void init(AVxWorker *const worker) {
 
 static int worker_sync(AVxWorker *const worker) {
 #if CONFIG_MULTITHREAD
-  change_state(worker, OK);
+  if (worker->impl_ != NULL) {
+    const unsigned int submitted =
+        __atomic_load_n(&worker->impl_->submitted_gen, __ATOMIC_ACQUIRE);
+    const unsigned int completed =
+        __atomic_load_n(&worker->impl_->completed_gen, __ATOMIC_ACQUIRE);
+    if (submitted != completed) change_state(worker, OK);
+  }
 #endif
   assert(worker->status_ <= OK);
   return !worker->had_error;

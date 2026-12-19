@@ -746,12 +746,24 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
 
     // Loopfilter data
     loop_filter_data_reset(lf_data, frame, cm, xd);
+  }
 
-    // Start loopfiltering
-    if (i == num_workers - 1) {
-      winterface->execute(worker);
-    } else {
-      winterface->launch(worker);
+  if (enc_mode) {
+    // Encoder workers[0] is the calling thread slot (no private worker
+    // object), while slots 1..n-1 are initialized auxiliary threads. Launch
+    // every auxiliary and run slot 0 inline so all n lanes participate.
+    for (i = 1; i < num_workers; ++i) {
+      winterface->launch(&workers[i]);
+    }
+    winterface->execute(&workers[0]);
+  } else {
+    // Decoder convention: launch slots 0..n-2 and execute the last inline.
+    for (i = 0; i < num_workers; ++i) {
+      if (i == num_workers - 1) {
+        winterface->execute(&workers[i]);
+      } else {
+        winterface->launch(&workers[i]);
+      }
     }
   }
 

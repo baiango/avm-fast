@@ -4269,21 +4269,11 @@ static int lfmt_cost_span_boundary(const int64_t *prefix, int num_units,
   return lo;
 }
 
-static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
-  (void)arg2;
-  lfmt_boost_worker_qos();
-  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
-  LfmtJob *job = wctx->job;
-  const int idx = wctx->worker_idx;
-  const int begin = lfmt_cost_span_boundary(
-      job->cost_prefix, job->num_units, job->cost_total_weight, idx,
-      job->nthreads);
-  const int end = lfmt_cost_span_boundary(
-      job->cost_prefix, job->num_units, job->cost_total_weight, idx + 1,
-      job->nthreads);
-  if (begin >= end) return 1;
-  // Populate only the rows this worker's assigned units can touch: the RU row
-  // band plus the vertical stripe halo. Extends the interval on later passes.
+static void lfmt_cost_process_span(LfmtJob *job, int idx, RestSearchCtxt *scratch,
+                                   int begin, int end) {
+  if (begin >= end) return;
+  // Populate only the rows this span's units can touch: the RU row band plus
+  // the vertical stripe halo. Extends the interval on later spans.
   {
     const RstUnitStats *stats =
         (const RstUnitStats *)job->base->wienerns_stats->data;
@@ -4296,15 +4286,9 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
     lfmt_ensure_dgd_rows(job->base, idx, v_lo - RESTORATION_BORDER_VERT,
                          v_hi + RESTORATION_BORDER_VERT);
   }
-  RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
-  lfmt_copy_scratch_shared(scratch, job->base);
-  scratch->rlbs = job->rlbs[idx];
-  scratch->filter_src = job->base->lfmt_dgd[idx];
-  scratch->filter_src_stride = job->base->dgd_stride;
-  // calc_finer_tile_search_error() mutates the rui mode info, so each worker
-  // needs its own copy of the template.
+  // calc_finer_tile_search_error() mutates the rui mode info, so each span
+  // starts from a fresh copy of the template.
   RestorationUnitInfo rui = *job->cost_rui;
-
   for (int slot = begin; slot < end; ++slot) {
     RstUnitStats *unit_stats_ptr =
         (RstUnitStats *)job->base->wienerns_stats->data + slot;
@@ -4312,6 +4296,43 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
                          job->cost_bits_none, job->cost_bits_wienerns,
                          job->cost_fill_stat_distortion, &job->cost_dist_params,
                          job->cost_array, &job->cost_unit_results[slot]);
+  }
+}
+
+static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  const int idx = wctx->worker_idx;
+  const int num_units = job->num_units;
+  const int active = job->nthreads;
+  int num_spans = active * 3;
+  if (num_spans > num_units) num_spans = num_units;
+  if (num_spans < active) num_spans = active;
+  RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
+  lfmt_copy_scratch_shared(scratch, job->base);
+  scratch->rlbs = job->rlbs[idx];
+  scratch->filter_src = job->base->lfmt_dgd[idx];
+  scratch->filter_src_stride = job->base->dgd_stride;
+
+  // Every worker owns one local span first; then workers steal the untouched
+  // tail spans so faster cores absorb late work.
+  int span = idx;
+  for (;;) {
+    if (span < num_spans) {
+      const int begin = lfmt_cost_span_boundary(
+          job->cost_prefix, num_units, job->cost_total_weight, span,
+          num_spans);
+      const int end = lfmt_cost_span_boundary(
+          job->cost_prefix, num_units, job->cost_total_weight, span + 1,
+          num_spans);
+      lfmt_cost_process_span(job, idx, scratch, begin, end);
+    }
+    if (num_spans <= active) break;
+    const int next = __atomic_fetch_add(&job->next_unit, 1, __ATOMIC_RELAXED);
+    if (next >= num_spans) break;
+    span = next;
   }
   return 1;
 }
@@ -4396,6 +4417,7 @@ static RdResults lfmt_update_cost_and_weights(
   job.cost_prefix = prefix;
   job.cost_total_weight = prefix[num_units];
   job.cost_unit_results = unit_results;
+  job.next_unit = nthreads;
 
   LfmtWorkerCtx wctx[MAX_NUM_THREADS];
   for (int i = 0; i < nthreads; ++i) {

@@ -1019,30 +1019,26 @@ static int collect_filter_block_plane_horz_tasks(
     const uint32_t mi_col, const int dlk_rd_flag, const int x,
     uint16_t *const dst_ptr, const int dst_stride, const int scale_horz,
     const int scale_vert, const int y_range, HorizLpfTask *tasks) {
-  const int mib_size = cm->mib_size;
-  AV2_DEBLOCKING_PARAMETERS params_buf[MAX_MIB_SIZE];
-  TX_SIZE tx_size_buf[MAX_MIB_SIZE] = { 0 };
-  int mi_size_min_width_buf[MAX_MIB_SIZE] = { 0 };
   uint16_t *p = dst_ptr + x * MI_SIZE;
   uint32_t prev_y =
       (mi_row == 0) ? 0 : ((mi_row - 1) * MI_SIZE) >> scale_vert;
-  AV2_DEBLOCKING_PARAMETERS *params = params_buf;
-  TX_SIZE *tx_size = tx_size_buf;
-  int *mi_size_min_width = mi_size_min_width_buf;
   int count = 0;
 
   for (int y = 0; y < y_range;) {
     const uint32_t curr_x = ((mi_col * MI_SIZE) >> scale_horz) + x * MI_SIZE;
     const uint32_t curr_y = ((mi_row * MI_SIZE) >> scale_vert) + y * MI_SIZE;
+    AV2_DEBLOCKING_PARAMETERS params = { 0 };
+    TX_SIZE tx_size = TX_4X4;
+    int mi_size_min_width = 0;
     uint32_t advance_units;
     TX_SIZE cur_tx_size = TX_4X4;
 
     cur_tx_size = set_lpf_parameters(
-        params, curr_x, prev_y, cm, xd, HORZ_EDGE, curr_x, curr_y, plane,
-        plane_ptr, tx_size, mi_size_min_width, dlk_rd_flag);
+        &params, curr_x, prev_y, cm, xd, HORZ_EDGE, curr_x, curr_y, plane,
+        plane_ptr, &tx_size, &mi_size_min_width, dlk_rd_flag);
     if (cur_tx_size == TX_INVALID) {
-      params->filter_length_neg = 0;
-      params->filter_length_pos = 0;
+      params.filter_length_neg = 0;
+      params.filter_length_pos = 0;
       cur_tx_size = TX_4X4;
     }
 
@@ -1061,13 +1057,13 @@ static int collect_filter_block_plane_horz_tasks(
           do_filter = 0;
       }
       if (do_filter && !skip_deblock_lossless &&
-          (params->filter_length_neg || params->filter_length_pos)) {
+          (params.filter_length_neg || params.filter_length_pos)) {
         HorizLpfTask *const t = &tasks[count++];
         t->p = p;
-        t->filter_length_neg = params->filter_length_neg;
-        t->filter_length_pos = params->filter_length_pos;
-        t->q_threshold = params->q_threshold;
-        t->side_threshold = params->side_threshold;
+        t->filter_length_neg = params.filter_length_neg;
+        t->filter_length_pos = params.filter_length_pos;
+        t->q_threshold = params.q_threshold;
+        t->side_threshold = params.side_threshold;
         t->is_lossless_neg = (uint8_t)is_lossless_prev_block;
         t->is_lossless_pos = (uint8_t)is_lossless_current_block;
         t->use_c = (uint8_t)(is_lossless_current_block ||
@@ -1076,15 +1072,10 @@ static int collect_filter_block_plane_horz_tasks(
     }
 
     prev_y = curr_y;
-    *tx_size = cur_tx_size;
     advance_units = tx_size_high_unit[cur_tx_size];
     y += advance_units;
     p += advance_units * dst_stride * MI_SIZE;
-    params += advance_units;
-    tx_size += advance_units;
-    mi_size_min_width += advance_units;
   }
-  (void)mib_size;
   return count;
 }
 

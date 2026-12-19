@@ -66,6 +66,17 @@ static AVM_INLINE void rst_vector_clear(Vector *vector) {
 #define WIENERNS_B_SIZE (WIENERNS_MAX_CLASSES * WIENERNS_TAPS_MAX)
 #define WIENERNS_TMPBUF_SIZE (WIENERNS_R_SIZE + WIENERNS_B_SIZE + 1)
 
+// Per-worker private-plane halo interval metadata, placed on its own
+// 128-byte-strided record so first-touch interval updates from adjacent
+// workers do not share a cache line.
+#define LFMT_DGD_MAX_INTERVALS 64
+typedef struct LfmtDgdMeta {
+  int niv;
+  int iv[LFMT_DGD_MAX_INTERVALS][2];
+} LfmtDgdMeta;
+#define LFMT_DGD_META_STRIDE \
+  ((size_t)ALIGN_POWER_OF_TWO((int)sizeof(LfmtDgdMeta), 7))
+
 typedef int64_t (*sse_part_extractor_type)(const YV12_BUFFER_CONFIG *a,
                                            const YV12_BUFFER_CONFIG *b,
                                            int hstart, int width, int vstart,
@@ -217,9 +228,9 @@ typedef struct {
   uint16_t **lfmt_dgd_alloc;
   // Per-worker disjoint initialized row intervals of the private plane, in
   // image rows. Intervals are non-overlapping, sorted and stored as [lo, hi)
-  // pairs; rows outside them have not been populated.
-  int *lfmt_dgd_iv;
-  int *lfmt_dgd_niv;
+  // pairs; rows outside them have not been populated. Each worker's mutable
+  // metadata lives in its own 128-byte-strided record.
+  LfmtDgdMeta *lfmt_dgd_meta;
   size_t lfmt_dgd_alloc_size;
   int lfmt_dgd_alloc_slots;
   int *lfmt_dgd_slot_plane;
@@ -3644,7 +3655,12 @@ static void lfmt_copy_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
 // reassignment never copies the gap between bands. The restoration filters
 // restore every halo row they overwrite in place, so populated rows stay valid
 // across passes.
-#define LFMT_DGD_MAX_INTERVALS 64
+static AVM_INLINE LfmtDgdMeta *lfmt_dgd_meta_slot(const RestSearchCtxt *rsc,
+                                                  int idx) {
+  return (LfmtDgdMeta *)((uint8_t *)rsc->lfmt_dgd_meta +
+                         (size_t)idx * LFMT_DGD_META_STRIDE);
+}
+
 static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
                                  int y_hi) {
   const int margin = RESTORATION_BORDER_HORZ;
@@ -3652,8 +3668,9 @@ static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
   if (y_lo < -margin) y_lo = -margin;
   if (y_hi > rsc->plane_height + margin) y_hi = rsc->plane_height + margin;
   if (y_lo >= y_hi) return;
-  int (*iv)[2] = &rsc->lfmt_dgd_iv[(size_t)idx * LFMT_DGD_MAX_INTERVALS];
-  int n = rsc->lfmt_dgd_niv[idx];
+  LfmtDgdMeta *meta = lfmt_dgd_meta_slot(rsc, idx);
+  int(*iv)[2] = meta->iv;
+  int n = meta->niv;
   assert(n >= 0 && n <= LFMT_DGD_MAX_INTERVALS);
   int cur = y_lo;
   int k = 0;
@@ -3694,9 +3711,18 @@ static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
     ++out_n;
     ++i;
   }
-  assert(out_n <= LFMT_DGD_MAX_INTERVALS);
+  if (out_n > LFMT_DGD_MAX_INTERVALS) {
+    // Overflow fallback: replace the interval list with the whole plane.
+    const int full_lo = -margin;
+    const int full_hi = rsc->plane_height + margin;
+    lfmt_copy_dgd_rows(rsc, idx, full_lo, full_hi);
+    meta->niv = 1;
+    meta->iv[0][0] = full_lo;
+    meta->iv[0][1] = full_hi;
+    return;
+  }
   memcpy(iv, tmp, (size_t)out_n * sizeof(*iv));
-  rsc->lfmt_dgd_niv[idx] = out_n;
+  meta->niv = out_n;
 }
 
 // Allocates per-worker copies of the current plane of the reconstructed frame
@@ -3718,7 +3744,7 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc, int active) {
       avm_free(rsc->lfmt_dgd_alloc[i]);
       rsc->lfmt_dgd_alloc[i] = NULL;
       rsc->lfmt_dgd[i] = NULL;
-      rsc->lfmt_dgd_niv[i] = 0;
+      lfmt_dgd_meta_slot(rsc, i)->niv = 0;
       rsc->lfmt_dgd_slot_plane[i] = -1;
     }
     rsc->lfmt_dgd_alloc_slots = 0;
@@ -3729,7 +3755,7 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc, int active) {
     CHECK_MEM_ERROR(cm, alloc, avm_malloc(rsc->lfmt_dgd_alloc_size));
     rsc->lfmt_dgd_alloc[i] = alloc;
     rsc->lfmt_dgd[i] = NULL;
-    rsc->lfmt_dgd_niv[i] = 0;
+    lfmt_dgd_meta_slot(rsc, i)->niv = 0;
     rsc->lfmt_dgd_slot_plane[i] = -1;
     rsc->lfmt_dgd_alloc_slots = i + 1;
   }
@@ -3737,7 +3763,7 @@ static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc, int active) {
     if (rsc->lfmt_dgd_slot_plane[i] != rsc->plane) {
       assert(rsc->lfmt_dgd_alloc[i] != NULL);
       rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
-      rsc->lfmt_dgd_niv[i] = 0;
+      lfmt_dgd_meta_slot(rsc, i)->niv = 0;
       rsc->lfmt_dgd_slot_plane[i] = rsc->plane;
     }
   }
@@ -5662,8 +5688,7 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_cost_results_cap = 0;
   rsc->lfmt_dgd = NULL;
   rsc->lfmt_dgd_alloc = NULL;
-  rsc->lfmt_dgd_iv = NULL;
-  rsc->lfmt_dgd_niv = NULL;
+  rsc->lfmt_dgd_meta = NULL;
   rsc->lfmt_dgd_alloc_size = 0;
   rsc->lfmt_dgd_alloc_slots = 0;
   rsc->lfmt_dgd_slot_plane = NULL;
@@ -5694,12 +5719,11 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
     for (int i = 0; i < lfmt_nthreads; ++i) {
       rsc->lfmt_dgd_slot_plane[i] = -1;
     }
-    CHECK_MEM_ERROR(
-        cm, rsc->lfmt_dgd_iv,
-        avm_calloc((size_t)lfmt_nthreads * LFMT_DGD_MAX_INTERVALS * 2,
-                   sizeof(*rsc->lfmt_dgd_iv)));
-    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_niv,
-                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_niv)));
+    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_meta,
+                    avm_memalign(128, (size_t)lfmt_nthreads *
+                                          LFMT_DGD_META_STRIDE));
+    memset(rsc->lfmt_dgd_meta, 0,
+           (size_t)lfmt_nthreads * LFMT_DGD_META_STRIDE);
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
@@ -5726,8 +5750,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
     avm_free(rsc->lfmt_dgd_slot_plane);
-    avm_free(rsc->lfmt_dgd_iv);
-    avm_free(rsc->lfmt_dgd_niv);
+    avm_free(rsc->lfmt_dgd_meta);
     avm_free(rsc->lfmt_scratch);
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }

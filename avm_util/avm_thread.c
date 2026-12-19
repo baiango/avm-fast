@@ -376,11 +376,39 @@ const AVxWorkerInterface *avm_get_worker_interface(void) {
   return &g_worker_interface;
 }
 
+#if defined(__APPLE__) && CONFIG_MULTITHREAD
+static pthread_once_t g_apple_cores_once = PTHREAD_ONCE_INIT;
+static int g_apple_cores_cached = 1;
+
+static void init_apple_cores(void) {
+#if defined(_SC_NPROCESSORS_CONF)
+  const long hw = sysconf(_SC_NPROCESSORS_CONF);
+#else
+  const long hw = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  g_apple_cores_cached = hw > 0 ? (int)hw : 1;
+}
+#endif
+
 int avm_num_cores(void) {
 #if defined(_WIN32)
   SYSTEM_INFO info;
   GetSystemInfo(&info);
   return info.dwNumberOfProcessors > 0 ? (int)info.dwNumberOfProcessors : 1;
+#elif defined(__APPLE__)
+  // Apple hardware topology is fixed for the process; cache the configured
+  // hardware count once so repeated auto LFMT sizing does not re-probe sysconf.
+#if CONFIG_MULTITHREAD
+  (void)pthread_once(&g_apple_cores_once, init_apple_cores);
+  return g_apple_cores_cached;
+#else
+#if defined(_SC_NPROCESSORS_CONF)
+  const long hw = sysconf(_SC_NPROCESSORS_CONF);
+#else
+  const long hw = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  return hw > 0 ? (int)hw : 1;
+#endif
 #elif defined(_SC_NPROCESSORS_ONLN)
   const long n = sysconf(_SC_NPROCESSORS_ONLN);
   return n > 0 ? (int)n : 1;

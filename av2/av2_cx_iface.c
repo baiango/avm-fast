@@ -4420,6 +4420,18 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
     int num_workers = 0;
 
     num_workers = av2_compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
+    // Size the shared worker pool for the larger of the coding-stage demand
+    // and the eligible LAP (first-pass) demand.  A 16x16 LAP grid can feed
+    // more row-MT lanes than the larger coding SB grid.  The coding stages
+    // still cap their own launches with av2_compute_num_enc_workers().
+    if (cpi_lap != NULL) {
+      const int max_workers =
+          AVMMIN(cpi->oxcf.max_threads, (int)MAX_NUM_THREADS);
+      const int lap_workers = av2_fp_compute_num_enc_workers(cpi_lap);
+      if (lap_workers > num_workers) {
+        num_workers = AVMMIN(lap_workers, max_workers);
+      }
+    }
     // Row-MT is a coding path as well as a scheduling choice (it averages the
     // above/left CDFs at superblock-row starts), so -t 1 and -t N only agree if
     // both take that path. Create the single worker that the -t 1 case needs so

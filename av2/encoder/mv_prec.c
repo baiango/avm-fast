@@ -255,24 +255,49 @@ static AVM_INLINE int get_vq_mvd_rate(nmv_context *mvctx, const MV mv_diff,
   return total_rate;
 }
 
+static AVM_INLINE int mv_stats_pb_precision_down_ctx(
+    const MB_MODE_INFO *const *const neighbors) {
+  int ctx = 0;
+  for (int i = 0; i < MAX_NUM_NEIGHBORS; ++i) {
+    const MB_MODE_INFO *const neighbor = neighbors[i];
+    if (neighbor && is_inter_block(neighbor, SHARED_PART) &&
+        !is_intrabc_block(neighbor, SHARED_PART)) {
+      ctx += (neighbor->max_mv_precision - neighbor->pb_mv_precision);
+    }
+  }
+  return ctx > 0;
+}
+
+static AVM_INLINE int mv_stats_mpp_flag_ctx(
+    const MB_MODE_INFO *const *const neighbors) {
+  int ctx = 0;
+  for (int i = 0; i < MAX_NUM_NEIGHBORS; ++i) {
+    const MB_MODE_INFO *const neighbor = neighbors[i];
+    if (neighbor && is_inter_block(neighbor, SHARED_PART) &&
+        !is_intrabc_block(neighbor, SHARED_PART)) {
+      ctx += (neighbor->most_probable_pb_mv_precision ==
+              neighbor->pb_mv_precision);
+    }
+  }
+  return ctx;
+}
+
 static AVM_INLINE void keep_vq_one_mv_stat(
     MV_STATS *mv_stats, const MV *ref_mv, const MV *cur_mv, const AV2_COMP *cpi,
     const MvSubpelPrecision max_mv_precision, const int allow_pb_mv_precision,
     const MvSubpelPrecision pb_mv_precision,
-    const int most_probable_pb_mv_precision, const MB_MODE_INFO *mbmi) {
-  const MACROBLOCK *const x = &cpi->td.mb;
-  const MACROBLOCKD *const xd = &x->e_mbd;
-  FRAME_CONTEXT *ec_ctx = xd->tile_ctx;
+    const int most_probable_pb_mv_precision, const MB_MODE_INFO *mbmi,
+    FRAME_CONTEXT *const ec_ctx,
+    const MB_MODE_INFO *const *const neighbors) {
   nmv_context *nmvc = &ec_ctx->nmvc;
   const AV2_COMMON *cm = &cpi->common;
   const int use_hp = pb_mv_precision > MV_PRECISION_QTR_PEL;
   const int is_adaptive_mvd = enable_adaptive_mvd_resolution(cm, mbmi);
   const int pb_mv_precision_ctx =
-      av2_get_pb_mv_precision_down_context(&cpi->common, xd);
+      mv_stats_pb_precision_down_ctx(neighbors);
   avm_cdf_prob *pb_mv_precision_cdf =
-      xd->tile_ctx
-          ->pb_mv_precision_cdf[pb_mv_precision_ctx]
-                               [max_mv_precision - MV_PRECISION_HALF_PEL];
+      ec_ctx->pb_mv_precision_cdf[pb_mv_precision_ctx]
+                                 [max_mv_precision - MV_PRECISION_HALF_PEL];
 
   MV low_prec_ref_mv = *ref_mv;
   if (!is_adaptive_mvd && pb_mv_precision < MV_PRECISION_HALF_PEL)
@@ -290,9 +315,9 @@ static AVM_INLINE void keep_vq_one_mv_stat(
   int flex_mv_rate = 0;
   if (allow_pb_mv_precision) {
     const int mpp_flag = (pb_mv_precision == most_probable_pb_mv_precision);
-    const int mpp_flag_context = av2_get_mpp_flag_context(&cpi->common, xd);
+    const int mpp_flag_context = mv_stats_mpp_flag_ctx(neighbors);
     avm_cdf_prob *pb_mv_mpp_flag_cdf =
-        xd->tile_ctx->pb_mv_mpp_flag_cdf[mpp_flag_context];
+        ec_ctx->pb_mv_mpp_flag_cdf[mpp_flag_context];
     flex_mv_rate += get_symbol_cost(pb_mv_mpp_flag_cdf, mpp_flag);
     update_cdf(pb_mv_mpp_flag_cdf, mpp_flag, 2);
     if (!mpp_flag) {
@@ -399,10 +424,11 @@ static AVM_INLINE void collect_mv_texture_stats(MV_STATS *mv_stats,
   }
 }
 
-static AVM_INLINE void collect_new_mv_stats(MV_STATS *mv_stats,
-                                            const AV2_COMP *cpi,
-                                            const MV *ref_mv, const MV *cur_mv,
-                                            const MB_MODE_INFO *mbmi) {
+static AVM_INLINE void collect_new_mv_stats(
+    MV_STATS *mv_stats, const AV2_COMP *cpi, const MV *ref_mv,
+    const MV *cur_mv, const MB_MODE_INFO *mbmi,
+    FRAME_CONTEXT *const tile_ctx,
+    const MB_MODE_INFO *const *const neighbors) {
   const AV2_COMMON *cm = &cpi->common;
   const MvSubpelPrecision max_mv_precision = mbmi->max_mv_precision;
   const int allow_pb_mv_precision =
@@ -412,12 +438,14 @@ static AVM_INLINE void collect_new_mv_stats(MV_STATS *mv_stats,
       mbmi->most_probable_pb_mv_precision;
   keep_vq_one_mv_stat(mv_stats, ref_mv, cur_mv, cpi, max_mv_precision,
                       allow_pb_mv_precision, pb_mv_precision,
-                      most_probable_pb_mv_precision, mbmi);
+                      most_probable_pb_mv_precision, mbmi, tile_ctx,
+                      neighbors);
 }
 
-static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
-                                          const AV2_COMP *cpi, int mi_row,
-                                          int mi_col) {
+static AVM_INLINE void collect_mv_stats_b(
+    MV_STATS *mv_stats, const AV2_COMP *cpi, int mi_row, int mi_col,
+    FRAME_CONTEXT *const tile_ctx,
+    const MB_MODE_INFO *const *const neighbors) {
   const AV2_COMMON *cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
 
@@ -449,7 +477,8 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
       const MV ref_mv =
           get_ref_mv_for_mv_stats(mbmi, mbmi_ext_frame, ref_idx).as_mv;
       const MV cur_mv = mbmi->mv[ref_idx].as_mv;
-      collect_new_mv_stats(mv_stats, cpi, &ref_mv, &cur_mv, mbmi);
+      collect_new_mv_stats(mv_stats, cpi, &ref_mv, &cur_mv, mbmi,
+                             tile_ctx, neighbors);
     }
   } else if (have_nearmv_newmv_in_inter_mode(mode)) {
     // has exactly one new_mv
@@ -461,7 +490,8 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
     const MV ref_mv =
         get_ref_mv_for_mv_stats(mbmi, mbmi_ext_frame, ref_idx).as_mv;
     const MV cur_mv = mbmi->mv[ref_idx].as_mv;
-    collect_new_mv_stats(mv_stats, cpi, &ref_mv, &cur_mv, mbmi);
+    collect_new_mv_stats(mv_stats, cpi, &ref_mv, &cur_mv, mbmi,
+                             tile_ctx, neighbors);
   } else {
     // No new_mv
     mv_stats->default_mvs += 1 + is_compound;
@@ -481,9 +511,10 @@ static AVM_INLINE void collect_mv_stats_b(MV_STATS *mv_stats,
 }
 
 // Split block
-static AVM_INLINE void collect_mv_stats_sb(MV_STATS *mv_stats,
-                                           const AV2_COMP *cpi,
-                                           const PARTITION_TREE *ptree) {
+static AVM_INLINE void collect_mv_stats_sb(
+    MV_STATS *mv_stats, const AV2_COMP *cpi, const PARTITION_TREE *ptree,
+    FRAME_CONTEXT *const tile_ctx,
+    const MB_MODE_INFO *const *const neighbors) {
   const AV2_COMMON *cm = &cpi->common;
   const int mi_row = ptree->mi_row;
   const int mi_col = ptree->mi_col;
@@ -493,18 +524,21 @@ static AVM_INLINE void collect_mv_stats_sb(MV_STATS *mv_stats,
   const PARTITION_TYPE partition = ptree->partition;
 
   if (partition == PARTITION_NONE) {
-    collect_mv_stats_b(mv_stats, cpi, mi_row, mi_col);
+    collect_mv_stats_b(mv_stats, cpi, mi_row, mi_col, tile_ctx,
+                             neighbors);
   } else {
     const int num_subblocks = get_subblock_count(partition);
     for (int sub_idx = 0; sub_idx < num_subblocks; ++sub_idx) {
-      collect_mv_stats_sb(mv_stats, cpi, ptree->sub_tree[sub_idx]);
+      collect_mv_stats_sb(mv_stats, cpi, ptree->sub_tree[sub_idx],
+                                   tile_ctx, neighbors);
     }
   }
 }
 
-static AVM_INLINE void collect_mv_stats_tile(MV_STATS *mv_stats,
-                                             const AV2_COMP *cpi,
-                                             const TileInfo *tile_info) {
+static AVM_INLINE void collect_mv_stats_tile(
+    MV_STATS *mv_stats, const AV2_COMP *cpi, const TileInfo *tile_info,
+    FRAME_CONTEXT *const tile_ctx,
+    const MB_MODE_INFO *const *const neighbors) {
   const AV2_COMMON *cm = &cpi->common;
   const int mi_row_start = tile_info->mi_row_start;
   const int mi_row_end = tile_info->mi_row_end;
@@ -514,9 +548,65 @@ static AVM_INLINE void collect_mv_stats_tile(MV_STATS *mv_stats,
   for (int mi_row = mi_row_start; mi_row < mi_row_end; mi_row += sb_size_mi) {
     for (int mi_col = mi_col_start; mi_col < mi_col_end; mi_col += sb_size_mi) {
       const SB_INFO *sb_info = av2_get_sb_info(cm, mi_row, mi_col);
-      collect_mv_stats_sb(mv_stats, cpi, sb_info->ptree_root[0]);
+      collect_mv_stats_sb(mv_stats, cpi, sb_info->ptree_root[0], tile_ctx,
+                                neighbors);
     }
   }
+}
+
+typedef struct MvStatsTask {
+  const AV2_COMP *cpi;
+  int tile_cols;
+  int tile_rows;
+  int num_tiles;
+  const MB_MODE_INFO *neighbors[MAX_NUM_NEIGHBORS];
+  MV_STATS *tile_stats;
+  int next_tile;
+  int failed;
+} MvStatsTask;
+
+static int mv_stats_worker_hook(void *arg1, void *arg2) {
+  MvStatsTask *const task = (MvStatsTask *)arg1;
+  (void)arg2;
+  const AV2_COMP *const cpi = task->cpi;
+  const AV2_COMMON *const cm = &cpi->common;
+  FRAME_CONTEXT tctx;
+  for (;;) {
+    if (__atomic_load_n(&task->failed, __ATOMIC_ACQUIRE)) break;
+    const int tile_idx =
+        __atomic_fetch_add(&task->next_tile, 1, __ATOMIC_RELAXED);
+    if (tile_idx >= task->num_tiles) break;
+    const int tile_row = tile_idx / task->tile_cols;
+    const int tile_col = tile_idx % task->tile_cols;
+    TileInfo tile_info;
+    av2_tile_set_row(&tile_info, cm, tile_row);
+    av2_tile_set_col(&tile_info, cm, tile_col);
+    tctx = *cm->fc;
+    MV_STATS local_stats;
+    memset(&local_stats, 0, sizeof(local_stats));
+    collect_mv_stats_tile(&local_stats, cpi, &tile_info, &tctx,
+                          task->neighbors);
+    cpi->tile_data[tile_idx].tctx = tctx;
+    task->tile_stats[tile_idx] = local_stats;
+  }
+  return 1;
+}
+
+static void mv_stats_accumulate(MV_STATS *const dst, const MV_STATS *const src) {
+  dst->inter_count += src->inter_count;
+  dst->intra_count += src->intra_count;
+  dst->default_mvs += src->default_mvs;
+  for (int i = 0; i < 4; ++i) dst->mv_joint_count[i] += src->mv_joint_count[i];
+  dst->last_bit_zero += src->last_bit_zero;
+  dst->last_bit_nonzero += src->last_bit_nonzero;
+  dst->total_mv_rate += src->total_mv_rate;
+  dst->hp_total_mv_rate += src->hp_total_mv_rate;
+  dst->lp_total_mv_rate += src->lp_total_mv_rate;
+  dst->horz_text += src->horz_text;
+  dst->vert_text += src->vert_text;
+  dst->diag_text += src->diag_text;
+  for (int i = 0; i < NUM_MV_PRECISIONS; ++i)
+    dst->precision_count[i] += src->precision_count[i];
 }
 
 void av2_collect_mv_stats(AV2_COMP *cpi, int current_q) {
@@ -524,6 +614,69 @@ void av2_collect_mv_stats(AV2_COMP *cpi, int current_q) {
   const AV2_COMMON *cm = &cpi->common;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
+  const int num_tiles = tile_cols * tile_rows;
+  const MB_MODE_INFO *neighbors[MAX_NUM_NEIGHBORS];
+  for (int i = 0; i < MAX_NUM_NEIGHBORS; ++i)
+    neighbors[i] = cpi->td.mb.e_mbd.neighbors[i];
+
+  int nworkers = cpi->mt_info.num_workers;
+  if (cpi->mt_info.workers != NULL && nworkers > 1 && num_tiles > 1) {
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    if (nworkers > 1) {
+      MV_STATS *tile_stats =
+          (MV_STATS *)avm_calloc((size_t)num_tiles, sizeof(*tile_stats));
+      if (tile_stats != NULL) {
+        MvStatsTask task;
+        memset(&task, 0, sizeof(task));
+        task.cpi = cpi;
+        task.tile_cols = tile_cols;
+        task.tile_rows = tile_rows;
+        task.num_tiles = num_tiles;
+        for (int i = 0; i < MAX_NUM_NEIGHBORS; ++i)
+          task.neighbors[i] = neighbors[i];
+        task.tile_stats = tile_stats;
+        const AVxWorkerInterface *const winterface =
+            avm_get_worker_interface();
+        AVxWorker *const workers = cpi->mt_info.workers;
+        for (int i = 1; i < nworkers; ++i) {
+          AVxWorker *const worker = &workers[i];
+          worker->hook = mv_stats_worker_hook;
+          worker->data1 = &task;
+          worker->data2 = NULL;
+          worker->had_error = 0;
+          winterface->launch(worker);
+        }
+        {
+          AVxWorker *const worker = &workers[0];
+          worker->hook = mv_stats_worker_hook;
+          worker->data1 = &task;
+          worker->data2 = NULL;
+          worker->had_error = 0;
+          winterface->execute(worker);
+        }
+        int had_error = workers[0].had_error;
+        for (int i = 1; i < nworkers; ++i) {
+          if (!winterface->sync(&workers[i])) had_error = 1;
+        }
+        if (!had_error &&
+            !__atomic_load_n(&task.failed, __ATOMIC_ACQUIRE)) {
+          for (int tile_idx = 0; tile_idx < num_tiles; ++tile_idx)
+            mv_stats_accumulate(mv_stats, &tile_stats[tile_idx]);
+          cpi->td.mb.e_mbd.tile_ctx =
+              &cpi->tile_data[num_tiles - 1].tctx;
+          avm_free(tile_stats);
+          mv_stats->q = current_q;
+          mv_stats->order = cpi->common.current_frame.display_order_hint;
+          mv_stats->valid = 1;
+          return;
+        }
+        avm_free(tile_stats);
+      }
+    }
+  }
 
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
     TileInfo tile_info;
@@ -533,7 +686,8 @@ void av2_collect_mv_stats(AV2_COMP *cpi, int current_q) {
       av2_tile_set_col(&tile_info, cm, tile_col);
       cpi->tile_data[tile_idx].tctx = *cm->fc;
       cpi->td.mb.e_mbd.tile_ctx = &cpi->tile_data[tile_idx].tctx;
-      collect_mv_stats_tile(mv_stats, cpi, &tile_info);
+      collect_mv_stats_tile(mv_stats, cpi, &tile_info,
+                            &cpi->tile_data[tile_idx].tctx, neighbors);
     }
   }
 

@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <float.h>
 #include <math.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -238,6 +239,86 @@ static AVM_INLINE int mgrid_chunk_equal(MB_MODE_INFO *const *a,
   return 1;
 }
 
+static void update_segmentation_map_strip(AV2_COMP *cpi, int row_start,
+                                         int row_end) {
+  AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int mi_cols = mi_params->mi_cols;
+  const int mi_stride = mi_params->mi_stride;
+  const bool reuse_prev_rows = cpi->oxcf.q_cfg.aq_mode == VARIANCE_AQ;
+  MB_MODE_INFO **mi_4x4_ptr =
+      mi_params->mi_grid_base + (size_t)row_start * mi_stride;
+  uint8_t *cache_ptr =
+      cm->cur_frame->seg_map + (size_t)row_start * mi_cols;
+  MB_MODE_INFO **prev_mi_4x4 = NULL;
+  uint8_t *prev_cache = NULL;
+  enum { SEG_MAP_CHUNK_COLS = 8 };  // 64 bytes of row pointers.
+
+  for (int row = row_start; row < row_end; row++) {
+    MB_MODE_INFO **const mi_4x4 = mi_4x4_ptr;
+    uint8_t *const cache = cache_ptr;
+    if (reuse_prev_rows && row > row_start) {
+      for (int col = 0; col < mi_cols; col += SEG_MAP_CHUNK_COLS) {
+        const int chunk_end = AVMMIN(col + SEG_MAP_CHUNK_COLS, mi_cols);
+        const int n = chunk_end - col;
+        if (mgrid_chunk_equal(mi_4x4 + col, prev_mi_4x4 + col, n)) {
+          memcpy(cache + col, prev_cache + col, (size_t)n);
+          continue;
+        }
+        int c = col;
+        while (c < chunk_end) {
+          MB_MODE_INFO *const mi = mi_4x4[c];
+          const int start = c++;
+          while (c < chunk_end && mi_4x4[c] == mi) c++;
+          const int run = c - start;
+          if (run > 1) {
+            memset(cache + start, mi->segment_id, (size_t)run);
+          } else {
+            cache[start] = mi->segment_id;
+          }
+        }
+      }
+    } else {
+      int col = 0;
+      while (col < mi_cols) {
+        MB_MODE_INFO *const mi = mi_4x4[col];
+        const int start = col++;
+        while (col < mi_cols && mi_4x4[col] == mi) col++;
+        const int run = col - start;
+        if (run > 1) {
+          memset(cache + start, mi->segment_id, (size_t)run);
+        } else {
+          cache[start] = mi->segment_id;
+        }
+      }
+    }
+    prev_mi_4x4 = mi_4x4;
+    prev_cache = cache;
+    mi_4x4_ptr += mi_stride;
+    cache_ptr += mi_cols;
+  }
+}
+
+typedef struct SegMapStripTask {
+  AV2_COMP *cpi;
+  const int *starts;
+  int nstrips;
+  int next_strip;
+} SegMapStripTask;
+
+static int seg_map_strip_worker_hook(void *arg1, void *arg2) {
+  SegMapStripTask *const task = (SegMapStripTask *)arg1;
+  (void)arg2;
+  for (;;) {
+    const int strip =
+        __atomic_fetch_add(&task->next_strip, 1, __ATOMIC_RELAXED);
+    if (strip >= task->nstrips) break;
+    update_segmentation_map_strip(task->cpi, task->starts[strip],
+                                  task->starts[strip + 1]);
+  }
+  return 1;
+}
+
 static void update_reference_segmentation_map(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -245,6 +326,72 @@ static void update_reference_segmentation_map(AV2_COMP *cpi) {
   const int mi_rows = mi_params->mi_rows;
   const int mi_stride = mi_params->mi_stride;
   const bool reuse_prev_rows = cpi->oxcf.q_cfg.aq_mode == VARIANCE_AQ;
+  if (mi_rows > 1 && mi_cols > 0 && cpi->mt_info.workers != NULL &&
+      cpi->mt_info.num_workers > 1) {
+    int nworkers = cpi->mt_info.num_workers;
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    const int nstrips = AVMMIN(nworkers, mi_rows);
+    if (nstrips > 1) {
+      int *starts = (int *)avm_malloc((size_t)(nstrips + 1) * sizeof(*starts));
+      if (starts != NULL) {
+        starts[0] = 0;
+        starts[nstrips] = mi_rows;
+        const uint8_t *const cache_base = cm->cur_frame->seg_map;
+        for (int k = 1; k < nstrips; ++k) {
+          const int lo = starts[k - 1] + 1;
+          const int hi = mi_rows - (nstrips - k);
+          int target = (int)(((int64_t)k * mi_rows) / nstrips);
+          if (target < lo) target = lo;
+          if (target > hi) target = hi;
+          int best = target;
+          int best_diff = INT_MAX;
+          for (int row = lo; row <= hi; ++row) {
+            if ((((uintptr_t)cache_base + (size_t)row * mi_cols) & 63) == 0) {
+              const int diff = row > target ? row - target : target - row;
+              if (diff < best_diff) {
+                best_diff = diff;
+                best = row;
+              }
+            }
+          }
+          starts[k] = best;
+        }
+        SegMapStripTask task;
+        task.cpi = cpi;
+        task.starts = starts;
+        task.nstrips = nstrips;
+        task.next_strip = 0;
+        const AVxWorkerInterface *const winterface =
+            avm_get_worker_interface();
+        AVxWorker *const workers = cpi->mt_info.workers;
+        for (int i = 1; i < nworkers; ++i) {
+          AVxWorker *const worker = &workers[i];
+          worker->hook = seg_map_strip_worker_hook;
+          worker->data1 = &task;
+          worker->data2 = NULL;
+          worker->had_error = 0;
+          winterface->launch(worker);
+        }
+        {
+          AVxWorker *const worker = &workers[0];
+          worker->hook = seg_map_strip_worker_hook;
+          worker->data1 = &task;
+          worker->data2 = NULL;
+          worker->had_error = 0;
+          winterface->execute(worker);
+        }
+        int had_error = workers[0].had_error;
+        for (int i = 1; i < nworkers; ++i) {
+          if (!winterface->sync(&workers[i])) had_error = 1;
+        }
+        avm_free(starts);
+        if (!had_error) return;
+      }
+    }
+  }
   MB_MODE_INFO **mi_4x4_ptr = mi_params->mi_grid_base;
   uint8_t *cache_ptr = cm->cur_frame->seg_map;
   MB_MODE_INFO **prev_mi_4x4 = NULL;
@@ -2351,6 +2498,180 @@ static void cfl_luma_subsampling_420_hbd_c(const uint16_t *input,
   }
 }
 
+typedef struct CflDsTask {
+  const AV2_COMP *cpi;
+  const uint16_t *src;
+  const uint16_t *src_chroma[2];
+  int stride;
+  int width;
+  int height;
+  int bd;
+  int chroma_stride;
+  int subsampling_x;
+  int subsampling_y;
+  int n_cols;
+  int n_rows;
+  int filter_type;
+  int *dc_cache;
+  int64_t *comp_cost;
+  int *dc_vals;
+  uint8_t *row_done;
+  int next_row;
+  int stop;
+} CflDsTask;
+
+static void cfl_ds_compute_row(CflDsTask *const task, const int ri,
+                               uint16_t *const recon_buf_q3,
+                               uint16_t *const dc_buf_q3,
+                               int16_t *const ac_buf_q3) {
+  const int blk_w = 16;
+  const int blk_h = 16;
+  const int r = 2 + ri * blk_h;
+  const int ss_x = task->subsampling_x;
+  const int ss_y = task->subsampling_y;
+  const int filter_type = task->filter_type;
+  for (int ci = 0; ci < task->n_cols; ++ci) {
+    const int c = 2 + ci * blk_w;
+    const uint16_t *const this_src = task->src + r * task->stride + c;
+    const uint16_t *const this_src_chroma[2] = {
+      task->src_chroma[0] + (r >> ss_y) * task->chroma_stride + (c >> ss_x),
+      task->src_chroma[1] + (r >> ss_y) * task->chroma_stride + (c >> ss_x)
+    };
+    if (ss_x == 1 && ss_y == 0) {
+      cfl_adaptive_luma_subsampling_422_hbd_c(
+          this_src, task->stride, recon_buf_q3, blk_w, blk_h, filter_type);
+    } else if (ss_x == 0 && ss_y == 0) {
+      cfl_luma_subsampling_444_hbd_c(this_src, task->stride, recon_buf_q3,
+                                     blk_w, blk_h);
+    } else if (filter_type == 1) {
+      cfl_luma_subsampling_420_hbd_121_c(this_src, task->stride, recon_buf_q3,
+                                         blk_w, blk_h);
+    } else if (filter_type == 2) {
+      cfl_luma_subsampling_420_hbd_colocated_c(
+          this_src, task->stride, recon_buf_q3, blk_w, blk_h);
+    } else {
+      cfl_luma_subsampling_420_hbd_c(this_src, task->stride, recon_buf_q3,
+                                     blk_w, blk_h);
+    }
+    int alpha[2];
+    cfl_derive_block_implicit_scaling_factor_2(
+        recon_buf_q3, this_src_chroma[0], this_src_chroma[1], blk_w >> ss_x,
+        blk_h >> ss_y, CFL_BUF_LINE, task->chroma_stride, &alpha[0], &alpha[1]);
+    subtract_average_c(recon_buf_q3, ac_buf_q3, blk_w >> ss_x, blk_h >> ss_y,
+                       4, (blk_w >> ss_x) * (blk_h >> ss_y));
+    for (int comp = 0; comp < 2; ++comp) {
+      const int64_t idx =
+          ((int64_t)ri * task->n_cols + ci) * 2 + comp;
+      const uint16_t *const this_chroma = this_src_chroma[comp];
+      int64_t filter_cost;
+      if (ss_x == 1 && ss_y == 1) {
+        int dc_val;
+        if (task->dc_cache != NULL && filter_type != 0) {
+          dc_val = task->dc_cache[idx];
+        } else {
+          dc_val = cfl_block_dc_value(this_chroma - task->chroma_stride,
+                                      task->chroma_stride, blk_w >> 1,
+                                      blk_h >> 1);
+          if (filter_type == 0) task->dc_vals[idx] = dc_val;
+        }
+        filter_cost = av2_cfl_predict_hbd_sad(
+            ac_buf_q3, this_chroma, task->chroma_stride, dc_val, alpha[comp],
+            task->bd, blk_w >> 1, blk_h >> 1);
+      } else {
+        av2_cfl_predict_hbd_dc(this_chroma - task->chroma_stride, dc_buf_q3,
+                               task->chroma_stride, blk_w >> ss_x,
+                               blk_h >> ss_y);
+        av2_cfl_predict_hbd_pre_analysis(ac_buf_q3, dc_buf_q3, CFL_BUF_LINE,
+                                         alpha[comp], task->bd, blk_w >> ss_x,
+                                         blk_h >> ss_y);
+        filter_cost = compute_sad(dc_buf_q3, this_chroma, blk_w >> 1,
+                                  blk_h >> 1, 2, task->chroma_stride);
+      }
+      task->comp_cost[idx] = filter_cost;
+    }
+  }
+}
+
+static int cfl_ds_worker_hook(void *arg1, void *arg2) {
+  CflDsTask *const task = (CflDsTask *)arg1;
+  (void)arg2;
+  uint16_t recon_buf_q3[CFL_BUF_SQUARE];
+  uint16_t dc_buf_q3[CFL_BUF_SQUARE];
+  int16_t ac_buf_q3[CFL_BUF_SQUARE];
+  for (;;) {
+    if (__atomic_load_n(&task->stop, __ATOMIC_ACQUIRE)) break;
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri >= task->n_rows) break;
+    cfl_ds_compute_row(task, ri, recon_buf_q3, dc_buf_q3, ac_buf_q3);
+    __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+
+static int cfl_ds_run_filter(CflDsTask *const task, int64_t *const cost_out,
+                             const int64_t best_cost, const int nworkers,
+                             AVxWorker *const workers,
+                             uint16_t *const recon_buf_q3,
+                             uint16_t *const dc_buf_q3,
+                             int16_t *const ac_buf_q3) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  task->next_row = 0;
+  task->stop = 0;
+  memset(task->row_done, 0, (size_t)task->n_rows);
+  for (int i = 1; i < nworkers; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = cfl_ds_worker_hook;
+    worker->data1 = task;
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  int retire_ri = 0;
+  int64_t cost = 0;
+  int prune = 0;
+  while (retire_ri < task->n_rows) {
+    if (__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      for (int ci = 0; ci < task->n_cols; ++ci) {
+        for (int comp = 0; comp < 2; ++comp) {
+          const int64_t idx =
+              ((int64_t)retire_ri * task->n_cols + ci) * 2 + comp;
+          if (task->filter_type == 0 && task->dc_cache != NULL &&
+              task->subsampling_x == 1 && task->subsampling_y == 1) {
+            task->dc_cache[idx] = task->dc_vals[idx];
+          }
+          cost += task->comp_cost[idx];
+          if (cost >= best_cost) {
+            prune = 1;
+            break;
+          }
+        }
+        if (prune) break;
+      }
+      if (prune) break;
+      ++retire_ri;
+      continue;
+    }
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri < task->n_rows) {
+      cfl_ds_compute_row(task, ri, recon_buf_q3, dc_buf_q3, ac_buf_q3);
+      __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+      continue;
+    }
+    while (!__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      sched_yield();
+    }
+  }
+  __atomic_store_n(&task->stop, 1, __ATOMIC_RELEASE);
+  int had_error = 0;
+  for (int i = 1; i < nworkers; ++i) {
+    if (!winterface->sync(&workers[i])) had_error = 1;
+  }
+  *cost_out = cost;
+  return had_error ? -1 : prune;
+}
+
 void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   AV2_COMMON *cm = &cpi->common;
   const uint16_t *src = cpi->unfiltered_source->y_buffer;
@@ -2396,6 +2717,75 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   }
   int64_t cost[3] = { 0, 0, 0 };
   int64_t best_cost = INT64_MAX;
+  int nworkers = cpi->mt_info.num_workers;
+  if (cpi->mt_info.workers != NULL && nworkers > 1 &&
+      n_blk_cols > 0 && n_blk_rows > 0) {
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    if (nworkers > 1) {
+      const size_t n_blocks = (size_t)n_blk_cols * n_blk_rows;
+      int64_t *comp_cost =
+          (int64_t *)avm_malloc(n_blocks * 2 * sizeof(*comp_cost));
+      int *dc_vals = (int *)avm_malloc(n_blocks * 2 * sizeof(*dc_vals));
+      uint8_t *row_done = (uint8_t *)avm_malloc((size_t)n_blk_rows);
+      if (comp_cost != NULL && dc_vals != NULL && row_done != NULL) {
+        CflDsTask task;
+        memset(&task, 0, sizeof(task));
+        task.cpi = cpi;
+        task.src = src;
+        task.src_chroma[0] = src_chroma_u;
+        task.src_chroma[1] = src_chroma_v;
+        task.stride = stride;
+        task.width = width;
+        task.height = height;
+        task.bd = bd;
+        task.chroma_stride = chroma_stride;
+        task.subsampling_x = subsampling_x;
+        task.subsampling_y = subsampling_y;
+        task.n_cols = n_blk_cols;
+        task.n_rows = n_blk_rows;
+        task.dc_cache = dc_cache;
+        task.comp_cost = comp_cost;
+        task.dc_vals = dc_vals;
+        task.row_done = row_done;
+        int parallel_failed = 0;
+        for (int filter_type = 0; filter_type < 3; ++filter_type) {
+          task.filter_type = filter_type;
+          int64_t filter_cost = 0;
+          const int prune = cfl_ds_run_filter(
+              &task, &filter_cost, best_cost, nworkers,
+              cpi->mt_info.workers, recon_buf_q3, dc_buf_q3, ac_buf_q3);
+          if (prune < 0) {
+            parallel_failed = 1;
+            break;
+          }
+          cost[filter_type] = filter_cost;
+          if (!prune && cost[filter_type] < best_cost) {
+            best_cost = cost[filter_type];
+          }
+        }
+        if (!parallel_failed) {
+          int64_t min_cost = INT64_MAX;
+          for (int i = 0; i < 3; ++i) {
+            if (cost[i] < min_cost) {
+              min_cost = cost[i];
+              cm->seq_params.cfl_ds_filter_index = i;
+            }
+          }
+          avm_free(row_done);
+          avm_free(dc_vals);
+          avm_free(comp_cost);
+          if (dc_cache != NULL) avm_free(dc_cache);
+          return;
+        }
+      }
+      avm_free(row_done);
+      avm_free(dc_vals);
+      avm_free(comp_cost);
+    }
+  }
   for (int filter_type = 0; filter_type < 3; ++filter_type) {
     bool prune = false;
     for (int r = 2, ri = 0; r + blk_h <= height - 2;
@@ -2554,6 +2944,149 @@ static int count_colors_detector(const uint16_t *src, int stride, int rows,
   return num_colors;
 }
 
+typedef struct ScreenDetTask {
+  const AV2_COMP *cpi;
+  const uint16_t *src;
+  int stride;
+  int width;
+  int height;
+  int bd;
+  int blk_w;
+  int blk_h;
+  int blk_cols;
+  int blk_rows;
+  int color_thresh;
+  unsigned int var_thresh;
+  int col_factor;
+  int var_factor;
+  int can_stop_early;
+  uint8_t *n_colors;
+  unsigned int *var;
+  uint8_t *row_done;
+  int next_row;
+  int stop;
+} ScreenDetTask;
+
+static void screen_det_compute_row(ScreenDetTask *const task, const int ri) {
+  const int r = ri * task->blk_h;
+  for (int ci = 0; ci < task->blk_cols; ++ci) {
+    const int idx = ri * task->blk_cols + ci;
+    const uint16_t *const this_src =
+        task->src + r * task->stride + ci * task->blk_w;
+    const int n_colors = count_colors_detector(
+        this_src, task->stride, task->blk_h, task->blk_w, task->bd);
+    task->n_colors[idx] = (uint8_t)n_colors;
+    if (n_colors > 1 && n_colors <= task->color_thresh) {
+      struct buf_2d buf;
+      buf.stride = task->stride;
+      buf.buf = (uint16_t *)this_src;
+      task->var[idx] = av2_high_get_sby_perpixel_variance(
+          task->cpi, &buf, BLOCK_16X16, task->bd);
+    } else {
+      task->var[idx] = 0;
+    }
+  }
+}
+
+static int screen_det_worker_hook(void *arg1, void *arg2) {
+  ScreenDetTask *const task = (ScreenDetTask *)arg1;
+  (void)arg2;
+  for (;;) {
+    if (__atomic_load_n(&task->stop, __ATOMIC_ACQUIRE)) break;
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri >= task->blk_rows) break;
+    screen_det_compute_row(task, ri);
+    __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+
+static int screen_det_run_parallel(ScreenDetTask *const task,
+                                   const int nworkers,
+                                   AVxWorker *const workers,
+                                   int *const counts_1_out,
+                                   int *const counts_2_out) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  task->next_row = 0;
+  task->stop = 0;
+  memset(task->row_done, 0, (size_t)task->blk_rows);
+  for (int i = 1; i < nworkers; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = screen_det_worker_hook;
+    worker->data1 = task;
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  const int total_blocks = task->blk_cols * task->blk_rows;
+  int retire_ri = 0;
+  int retire_ci = 0;
+  int processed_blocks = 0;
+  int counts_1 = 0;
+  int counts_2 = 0;
+  int stop_scan = 0;
+  while (retire_ri < task->blk_rows) {
+    if (__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      const int idx = retire_ri * task->blk_cols + retire_ci;
+      const int n_colors = task->n_colors[idx];
+      if (n_colors > 1 && n_colors <= task->color_thresh) {
+        ++counts_1;
+        if (task->var[idx] > task->var_thresh) ++counts_2;
+      }
+      ++processed_blocks;
+      if (task->can_stop_early) {
+        const int remaining = total_blocks - processed_blocks;
+        const int sct_now = counts_1 * task->blk_h * task->blk_w *
+                                task->col_factor >
+                            task->width * task->height;
+        const int sct_possible =
+            (counts_1 + remaining) * task->blk_h * task->blk_w *
+                    task->col_factor >
+            task->width * task->height;
+        if (!sct_possible) {
+          stop_scan = 1;
+        } else if (sct_now) {
+          const int ibc_now = counts_2 * task->blk_h * task->blk_w *
+                                  task->var_factor >
+                              task->width * task->height;
+          const int ibc_possible =
+              (counts_2 + remaining) * task->blk_h * task->blk_w *
+                      task->var_factor >
+              task->width * task->height;
+          if (ibc_now || !ibc_possible) stop_scan = 1;
+        }
+      }
+      if (stop_scan) break;
+      ++retire_ci;
+      if (retire_ci == task->blk_cols) {
+        retire_ci = 0;
+        ++retire_ri;
+      }
+      continue;
+    }
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri < task->blk_rows) {
+      screen_det_compute_row(task, ri);
+      __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+      continue;
+    }
+    while (!__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      sched_yield();
+    }
+  }
+  __atomic_store_n(&task->stop, 1, __ATOMIC_RELEASE);
+  int had_error = 0;
+  for (int i = 1; i < nworkers; ++i) {
+    if (!winterface->sync(&workers[i])) had_error = 1;
+  }
+  if (had_error) return -1;
+  *counts_1_out = counts_1;
+  *counts_2_out = counts_2;
+  return 0;
+}
+
 void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
   const AV2_COMMON *const cm = &cpi->common;
   if (cpi->oxcf.mode == REALTIME) {
@@ -2605,8 +3138,57 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
       (long long)width * height <= INT_MAX && max_term <= INT_MAX;
   int processed_blocks = 0;
   int stop_scan = 0;
+  int parallel_done = 0;
+  if (cpi->mt_info.workers != NULL && cpi->mt_info.num_workers > 1 &&
+      blk_cols > 0 && blk_rows > 0) {
+    int nworkers = cpi->mt_info.num_workers;
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    if (nworkers > 1) {
+      const size_t n_blocks = (size_t)blk_cols * blk_rows;
+      uint8_t *block_colors = (uint8_t *)avm_malloc(n_blocks);
+      unsigned int *block_var =
+          (unsigned int *)avm_malloc(n_blocks * sizeof(*block_var));
+      uint8_t *row_done = (uint8_t *)avm_malloc((size_t)blk_rows);
+      if (block_colors != NULL && block_var != NULL && row_done != NULL) {
+        ScreenDetTask task;
+        memset(&task, 0, sizeof(task));
+        task.cpi = cpi;
+        task.src = src;
+        task.stride = stride;
+        task.width = width;
+        task.height = height;
+        task.bd = bd;
+        task.blk_w = blk_w;
+        task.blk_h = blk_h;
+        task.blk_cols = blk_cols;
+        task.blk_rows = blk_rows;
+        task.color_thresh = color_thresh;
+        task.var_thresh = var_thresh;
+        task.col_factor = col_factor;
+        task.var_factor = var_factor;
+        task.can_stop_early = can_stop_early;
+        task.n_colors = block_colors;
+        task.var = block_var;
+        task.row_done = row_done;
+        int p_counts_1 = 0, p_counts_2 = 0;
+        if (screen_det_run_parallel(&task, nworkers, cpi->mt_info.workers,
+                                    &p_counts_1, &p_counts_2) == 0) {
+          counts_1 = p_counts_1;
+          counts_2 = p_counts_2;
+          parallel_done = 1;
+        }
+      }
+      avm_free(row_done);
+      avm_free(block_var);
+      avm_free(block_colors);
+    }
+  }
 
-  for (int r = 0; r + blk_h <= height && !stop_scan; r += blk_h) {
+  for (int r = 0; r + blk_h <= height && !stop_scan && !parallel_done;
+       r += blk_h) {
     for (int c = 0; c + blk_w <= width; c += blk_w) {
       const uint16_t *const this_src = src + r * stride + c;
       const int n_colors =
@@ -7523,6 +8105,542 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   return AVM_CODEC_OK;
 }
 
+static AVM_INLINE void enc_avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left,
+                                          const avm_cdf_prob *cdf_ptr_tr,
+                                          int num_cdfs, int cdf_stride, int nsymbs,
+                                          unsigned int total_tiles_log2) {
+  for (int i = 0; i < num_cdfs; i++) {
+    for (int j = 0; j <= nsymbs; j++) {
+      const int index = i * cdf_stride + j;
+      cdf_ptr_left[index] =
+          cdf_ptr_left[index] + (cdf_ptr_tr[index] >> total_tiles_log2);
+      assert(cdf_ptr_left[index] >= 0 && cdf_ptr_left[index] < CDF_PROB_TOP);
+    }
+  }
+}
+#define ENC_CUMULATIVE_AVERAGE_CDF(fam, cname_left, cname_tr, nsymbs) \
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(fam, cname_left, cname_tr, nsymbs, \
+                                CDF_SIZE(nsymbs))
+#define ENC_CUMULATIVE_AVG_CDF_STRIDE(fam, cname_left, cname_tr, nsymbs, \
+                                      cdf_stride)                       \
+  do {                                                                  \
+    if ((family_mask & (1u << (fam))) != 0) {                           \
+      avm_cdf_prob *cdf_ptr_left = (avm_cdf_prob *)cname_left;          \
+      const avm_cdf_prob *cdf_ptr_tr = (const avm_cdf_prob *)cname_tr;  \
+      int array_size = (int)sizeof(cname_left) / sizeof(avm_cdf_prob);  \
+      int num_cdfs = array_size / cdf_stride;                           \
+      enc_avg_cdf_symbol(cdf_ptr_left, cdf_ptr_tr, num_cdfs, cdf_stride, \
+                         nsymbs, total_tiles_log2);                     \
+    }                                                                   \
+  } while (0)
+#define ENC_CUMULATIVE_AVG_NMV(fam, left, right, log2) \
+  do {                                                 \
+    if ((family_mask & (1u << (fam))) != 0)            \
+      enc_avg_nmv(left, right, log2);                  \
+  } while (0)
+#define CUMULATIVE_AVERAGE_CDF(cname_left, cname_tr, nsymbs) \
+  do { \
+    avm_cdf_prob *cdf_ptr_left = (avm_cdf_prob *)cname_left; \
+    const avm_cdf_prob *cdf_ptr_tr = (const avm_cdf_prob *)cname_tr; \
+    int array_size = (int)sizeof(cname_left) / sizeof(avm_cdf_prob); \
+    int num_cdfs = array_size / CDF_SIZE(nsymbs); \
+    enc_avg_cdf_symbol(cdf_ptr_left, cdf_ptr_tr, num_cdfs, CDF_SIZE(nsymbs), \
+                       nsymbs, total_tiles_log2); \
+  } while (0)
+static void enc_avg_nmv(nmv_context *nmv_left, nmv_context *nmv_tr,
+                               int total_tiles_log2) {
+  CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_set_cdf,
+                         nmv_tr->joint_shell_set_cdf, 2);
+  for (int prec = 0; prec < NUM_MV_PRECISIONS; prec++) {
+    const int num_mv_class = get_default_num_shell_class(prec);
+    int num_mv_class_0, num_mv_class_1;
+    split_num_shell_class(num_mv_class, &num_mv_class_0, &num_mv_class_1);
+    CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_class_cdf_0[prec],
+                           nmv_tr->joint_shell_class_cdf_0[prec],
+                           num_mv_class_0);
+    if (prec == MV_PRECISION_ONE_EIGHTH_PEL) {
+      CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_class_cdf_1[prec],
+                             nmv_tr->joint_shell_class_cdf_1[prec],
+                             num_mv_class_1 - 1);
+      CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_last_two_classes_cdf,
+                             nmv_tr->joint_shell_last_two_classes_cdf, 2);
+    } else {
+      CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_class_cdf_1[prec],
+                             nmv_tr->joint_shell_class_cdf_1[prec],
+                             num_mv_class_1);
+    }
+  }
+  CUMULATIVE_AVERAGE_CDF(nmv_left->shell_offset_low_class_cdf,
+                         nmv_tr->shell_offset_low_class_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->shell_offset_class2_cdf,
+                         nmv_tr->shell_offset_class2_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->shell_offset_other_class_cdf,
+                         nmv_tr->shell_offset_other_class_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->col_mv_greater_flags_cdf,
+                         nmv_tr->col_mv_greater_flags_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->col_mv_index_cdf, nmv_tr->col_mv_index_cdf,
+                         2);
+
+  CUMULATIVE_AVERAGE_CDF(nmv_left->amvd_joints_cdf, nmv_tr->amvd_joints_cdf,
+                         MV_JOINTS);
+  for (int i = 0; i < 2; i++) {
+    CUMULATIVE_AVERAGE_CDF(nmv_left->comps[i].amvd_indices_cdf,
+                           nmv_tr->comps[i].amvd_indices_cdf, MAX_AMVD_INDEX);
+  }
+}
+static void enc_cumulative_avg_cdf_symbols_family(
+    FRAME_CONTEXT *ctx_left, FRAME_CONTEXT *ctx_tr,
+    unsigned int total_tiles_log2, unsigned int family_mask) {
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->txb_skip_cdf, ctx_tr->txb_skip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->v_txb_skip_cdf, ctx_tr->v_txb_skip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_extra_cdf, ctx_tr->eob_extra_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->dc_sign_cdf, ctx_tr->dc_sign_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf16, ctx_tr->eob_flag_cdf16, EOB_MAX_SYMS - 6);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf32, ctx_tr->eob_flag_cdf32, EOB_MAX_SYMS - 5);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf64, ctx_tr->eob_flag_cdf64, EOB_MAX_SYMS - 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf128, ctx_tr->eob_flag_cdf128, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf256, ctx_tr->eob_flag_cdf256, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf512, ctx_tr->eob_flag_cdf512, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf1024, ctx_tr->eob_flag_cdf1024, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->coeff_base_eob_cdf, ctx_tr->coeff_base_eob_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->coeff_base_bob_cdf, ctx_tr->coeff_base_bob_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->intra_dip_cdf, ctx_tr->intra_dip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->intra_dip_mode_n6_cdf, ctx_tr->intra_dip_mode_n6_cdf, 6);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->coeff_base_lf_cdf, ctx_tr->coeff_base_lf_cdf, LF_BASE_SYMBOLS);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_lf_eob_cdf, ctx_tr->coeff_base_lf_eob_cdf, LF_BASE_SYMBOLS - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_lf_cdf, ctx_tr->coeff_br_lf_cdf, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_cdf, ctx_tr->coeff_base_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->idtx_sign_cdf, ctx_tr->idtx_sign_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_cdf_idtx, ctx_tr->coeff_base_cdf_idtx, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_cdf_idtx, ctx_tr->coeff_br_cdf_idtx, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_cdf, ctx_tr->coeff_br_cdf, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_single_mode_cdf, ctx_tr->inter_single_mode_cdf, INTER_SINGLE_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_uv_cdf, ctx_tr->coeff_base_uv_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_uv_cdf, ctx_tr->coeff_br_uv_cdf, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_eob_uv_cdf, ctx_tr->coeff_base_eob_uv_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_lf_uv_cdf, ctx_tr->coeff_base_lf_uv_cdf, LF_BASE_SYMBOLS);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_lf_eob_uv_cdf, ctx_tr->coeff_base_lf_eob_uv_cdf, LF_BASE_SYMBOLS - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_warp_mode_cdf, ctx_tr->inter_warp_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->is_warpmv_or_warp_newmv_cdf, ctx_tr->is_warpmv_or_warp_newmv_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->refinemv_flag_cdf, ctx_tr->refinemv_flag_cdf, REFINEMV_NUM_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->drl_cdf, ctx_tr->drl_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->skip_drl_cdf, ctx_tr->skip_drl_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->tip_drl_cdf, ctx_tr->tip_drl_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->use_optflow_cdf, ctx_tr->use_optflow_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_compound_mode_is_joint_cdf, ctx_tr->inter_compound_mode_is_joint_cdf, NUM_OPTIONS_IS_JOINT);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_compound_mode_non_joint_type_cdf, ctx_tr->inter_compound_mode_non_joint_type_cdf, NUM_OPTIONS_NON_JOINT_TYPE);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_compound_mode_same_refs_cdf, ctx_tr->inter_compound_mode_same_refs_cdf, INTER_COMPOUND_SAME_REFS_TYPES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->cwp_idx_cdf, ctx_tr->cwp_idx_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->amvd_mode_cdf, ctx_tr->amvd_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->jmvd_scale_mode_cdf, ctx_tr->jmvd_scale_mode_cdf, JOINT_NEWMV_SCALE_FACTOR_CNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->jmvd_amvd_scale_mode_cdf, ctx_tr->jmvd_amvd_scale_mode_cdf, JOINT_AMVD_SCALE_FACTOR_CNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->compound_type_cdf, ctx_tr->compound_type_cdf, MASKED_COMPOUND_TYPES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_quad_cdf, ctx_tr->wedge_quad_cdf, WEDGE_QUADS);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_angle_cdf, ctx_tr->wedge_angle_cdf, QUAD_WEDGE_ANGLES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_dist_cdf, ctx_tr->wedge_dist_cdf, NUM_WEDGE_DIST);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_dist_cdf2, ctx_tr->wedge_dist_cdf2, NUM_WEDGE_DIST - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_interintra_cdf, ctx_tr->warp_interintra_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->interintra_cdf, ctx_tr->interintra_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_interintra_cdf, ctx_tr->wedge_interintra_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->interintra_mode_cdf, ctx_tr->interintra_mode_cdf, INTERINTRA_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_causal_cdf, ctx_tr->warp_causal_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_delta_param_cdf, ctx_tr->warp_delta_param_cdf, WARP_DELTA_NUMSYMBOLS_LOW);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_precision_idx_cdf, ctx_tr->warp_precision_idx_cdf, NUM_WARP_PRECISION_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_delta_param_high_cdf, ctx_tr->warp_delta_param_high_cdf, WARP_DELTA_NUMSYMBOLS_HIGH);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_param_sign_cdf, ctx_tr->warp_param_sign_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_ref_idx_cdf, ctx_tr->warp_ref_idx_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warpmv_with_mvd_flag_cdf, ctx_tr->warpmv_with_mvd_flag_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_extend_cdf, ctx_tr->warp_extend_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->bawp_cdf, ctx_tr->bawp_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->explicit_bawp_cdf, ctx_tr->explicit_bawp_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->explicit_bawp_scale_cdf, ctx_tr->explicit_bawp_scale_cdf, EXPLICIT_BAWP_SCALE_CNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->tip_cdf, ctx_tr->tip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->tip_pred_mode_cdf, ctx_tr->tip_pred_mode_cdf, TIP_PRED_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->identity_row_cdf_y, ctx_tr->identity_row_cdf_y, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->identity_row_cdf_uv, ctx_tr->identity_row_cdf_uv, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cfl_cdf, ctx_tr->cfl_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_y_size_cdf, ctx_tr->palette_y_size_cdf, PALETTE_SIZES);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_uv_size_cdf, ctx_tr->palette_uv_size_cdf, PALETTE_SIZES);
+
+  for (int j = 0; j < PALETTE_SIZES; j++) {
+    int nsymbs = j + PALETTE_MIN_SIZE;
+    ENC_CUMULATIVE_AVG_CDF_STRIDE(2, ctx_left->palette_y_color_index_cdf[j], ctx_tr->palette_y_color_index_cdf[j], nsymbs, CDF_SIZE(PALETTE_COLORS));
+  }
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_y_mode_cdf, ctx_tr->palette_y_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_uv_mode_cdf, ctx_tr->palette_uv_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_inter_cdf, ctx_tr->comp_inter_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->single_ref_cdf, ctx_tr->single_ref_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_ref0_cdf, ctx_tr->comp_ref0_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_ref1_cdf, ctx_tr->comp_ref1_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->txfm_do_partition_cdf, ctx_tr->txfm_do_partition_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->txfm_4way_partition_type_cdf, ctx_tr->txfm_4way_partition_type_cdf, TX_PARTITION_TYPE_NUM);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->txfm_2or3_way_partition_type_cdf, ctx_tr->txfm_2or3_way_partition_type_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->lossless_tx_size_cdf, ctx_tr->lossless_tx_size_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->lossless_inter_tx_type_cdf, ctx_tr->lossless_inter_tx_type_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_group_idx_cdf, ctx_tr->comp_group_idx_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->bru_mode_cdf, ctx_tr->bru_mode_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->skip_mode_cdfs, ctx_tr->skip_mode_cdfs, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->skip_txfm_cdfs, ctx_tr->skip_txfm_cdfs, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intra_inter_cdf, ctx_tr->intra_inter_cdf, 2);
+  ENC_CUMULATIVE_AVG_NMV(2, &ctx_left->nmvc, &ctx_tr->nmvc, total_tiles_log2);
+  ENC_CUMULATIVE_AVG_NMV(2, &ctx_left->ndvc, &ctx_tr->ndvc, total_tiles_log2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intrabc_cdf, ctx_tr->intrabc_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intrabc_mode_cdf, ctx_tr->intrabc_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intrabc_bv_precision_cdf, ctx_tr->intrabc_bv_precision_cdf, NUM_ALLOWED_BV_PRECISIONS);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->morph_pred_cdf, ctx_tr->morph_pred_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.pred_cdf, ctx_tr->seg.pred_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.tree_cdf, ctx_tr->seg.tree_cdf, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.tree_cdf1, ctx_tr->seg.tree_cdf1, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.spatial_pred_seg_cdf, ctx_tr->seg.spatial_pred_seg_cdf, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.spatial_pred_seg_cdf1, ctx_tr->seg.spatial_pred_seg_cdf1, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.seg_id_ext_flag_cdf, ctx_tr->seg.seg_id_ext_flag_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->switchable_flex_restore_cdf, ctx_tr->switchable_flex_restore_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->ccso_cdf, ctx_tr->ccso_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cdef_strength_index0_cdf, ctx_tr->cdef_strength_index0_cdf, 2);
+  for (int j = 0; j < CDEF_STRENGTHS_NUM - 1; j++) {
+    ENC_CUMULATIVE_AVG_CDF_STRIDE(2, ctx_left->cdef_cdf[j], ctx_tr->cdef_cdf[j], j + 2, CDF_SIZE(CDEF_STRENGTHS_NUM));
+  }
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->gdf_cdf, ctx_tr->gdf_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_restore_cdf, ctx_tr->wienerns_restore_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_length_cdf, ctx_tr->wienerns_length_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_uv_sym_cdf, ctx_tr->wienerns_uv_sym_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_4part_cdf, ctx_tr->wienerns_4part_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->pc_wiener_restore_cdf, ctx_tr->pc_wiener_restore_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->fsc_mode_cdf, ctx_tr->fsc_mode_cdf, FSC_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->mrl_index_cdf, ctx_tr->mrl_index_cdf, MRL_LINE_NUMBER);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->multi_line_mrl_cdf, ctx_tr->multi_line_mrl_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_cdf, ctx_tr->dpcm_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_vert_horz_cdf, ctx_tr->dpcm_vert_horz_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_uv_cdf, ctx_tr->dpcm_uv_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_uv_vert_horz_cdf, ctx_tr->dpcm_uv_vert_horz_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->filter_dir_cdf, ctx_tr->filter_dir_cdf, MHCCP_MODE_NUM);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cfl_mhccp_cdf, ctx_tr->cfl_mhccp_cdf, CFL_MHCCP_SWITCH_NUM);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cfl_index_cdf, ctx_tr->cfl_index_cdf, CFL_TYPE_COUNT - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->y_mode_set_cdf, ctx_tr->y_mode_set_cdf, INTRA_MODE_SETS);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->y_mode_idx_cdf, ctx_tr->y_mode_idx_cdf, LUMA_INTRA_MODE_INDEX_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->y_mode_idx_offset_cdf, ctx_tr->y_mode_idx_offset_cdf, LUMA_INTRA_MODE_OFFSET_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->uv_mode_cdf, ctx_tr->uv_mode_cdf, CHROMA_INTRA_MODE_INDEX_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->region_type_cdf, ctx_tr->region_type_cdf, REGION_TYPES);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->do_split_cdf, ctx_tr->do_split_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->do_square_split_cdf, ctx_tr->do_square_split_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->rect_type_cdf, ctx_tr->rect_type_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->do_ext_partition_cdf, ctx_tr->do_ext_partition_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->do_uneven_4way_partition_cdf, ctx_tr->do_uneven_4way_partition_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->switchable_interp_cdf, ctx_tr->switchable_interp_cdf, SWITCHABLE_FILTERS);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->delta_q_cdf, ctx_tr->delta_q_cdf, DELTA_Q_PROBS + 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_ext_tx_short_side_cdf, ctx_tr->inter_ext_tx_short_side_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->intra_ext_tx_short_side_cdf, ctx_tr->intra_ext_tx_short_side_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->tx_ext_32_cdf, ctx_tr->tx_ext_32_cdf, 2);
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->intra_ext_tx_cdf[1], ctx_tr->intra_ext_tx_cdf[1], INTRA_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->intra_ext_tx_cdf[2], ctx_tr->intra_ext_tx_cdf[2], INTRA_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[1], ctx_tr->inter_ext_tx_cdf[1], INTER_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[2], ctx_tr->inter_ext_tx_cdf[2], INTER_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[3], ctx_tr->inter_ext_tx_cdf[3], INTER_TX_SET3, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[4], ctx_tr->inter_ext_tx_cdf[4], INTER_TX_SET4, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_set, ctx_tr->inter_tx_type_set, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_idx, ctx_tr->inter_tx_type_idx, INTER_TX_TYPE_INDEX_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_offset_1, ctx_tr->inter_tx_type_offset_1, INTER_TX_TYPE_OFFSET1_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_offset_2, ctx_tr->inter_tx_type_offset_2, INTER_TX_TYPE_OFFSET2_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->cfl_sign_cdf, ctx_tr->cfl_sign_cdf, CFL_JOINT_SIGNS);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->cfl_alpha_cdf, ctx_tr->cfl_alpha_cdf, CFL_ALPHABET_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->stx_cdf, ctx_tr->stx_cdf, STX_TYPES);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->most_probable_stx_set_cdf, ctx_tr->most_probable_stx_set_cdf, IST_SET_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->most_probable_stx_set_cdf_ADST_ADST, ctx_tr->most_probable_stx_set_cdf_ADST_ADST, IST_REDUCED_SET_SIZE);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->pb_mv_mpp_flag_cdf, ctx_tr->pb_mv_mpp_flag_cdf, 2);
+  for (int p = MV_PRECISION_HALF_PEL; p < NUM_MV_PRECISIONS; ++p) {
+    int mb_precision_set = (p == MV_PRECISION_QTR_PEL);
+    const PRECISION_SET *precision_def =
+        &av2_mv_precision_sets[mb_precision_set];
+    int num_precisions = precision_def->num_precisions;
+    for (int j = 0; j < MV_PREC_DOWN_CONTEXTS; ++j) {
+      ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->pb_mv_precision_cdf[j][p - MV_PRECISION_HALF_PEL], ctx_tr->pb_mv_precision_cdf[j][p - MV_PRECISION_HALF_PEL], num_precisions - 1, CDF_SIZE(FLEX_MV_COSTS_SIZE));
+    }
+  }
+
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->coeff_base_ph_cdf, ctx_tr->coeff_base_ph_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->cctx_type_cdf, ctx_tr->cctx_type_cdf, CCTX_TYPES);
+}
+
+static AVM_INLINE void enc_shift_cdf_symbol(avm_cdf_prob *cdf_ptr, int num_cdfs,
+                                        int cdf_stride, int nsymbs,
+                                        unsigned int total_tiles_log2) {
+  for (int i = 0; i < num_cdfs; i++) {
+    for (int j = 0; j <= nsymbs; j++) {
+      const int index = i * cdf_stride + j;
+      cdf_ptr[index] = (cdf_ptr[index] >> total_tiles_log2);
+      assert(cdf_ptr[index] >= 0 && cdf_ptr[index] < CDF_PROB_TOP);
+    }
+  }
+}
+#define ENC_SHIFT_CDF(fam, cname_cdf, nsymbs) \
+  ENC_SHIFT_CDF_STRIDE(fam, cname_cdf, nsymbs, CDF_SIZE(nsymbs))
+#define ENC_SHIFT_CDF_STRIDE(fam, cname_cdf, nsymbs, cdf_stride)        \
+  do {                                                                  \
+    if ((family_mask & (1u << (fam))) != 0) {                           \
+      avm_cdf_prob *cdf_ptr = (avm_cdf_prob *)cname_cdf;                \
+      int array_size = (int)sizeof(cname_cdf) / sizeof(avm_cdf_prob);   \
+      int num_cdfs = array_size / cdf_stride;                           \
+      enc_shift_cdf_symbol(cdf_ptr, num_cdfs, cdf_stride, nsymbs,       \
+                           total_tiles_log2);                           \
+    }                                                                   \
+  } while (0)
+#define ENC_SHIFT_NMV(fam, nmv_ptr, log2)          \
+  do {                                             \
+    if ((family_mask & (1u << (fam))) != 0)        \
+      enc_shift_nmv(nmv_ptr, log2);                \
+  } while (0)
+#define SHIFT_CDF(cname_cdf, nsymbs) \
+  do { \
+    avm_cdf_prob *cdf_ptr = (avm_cdf_prob *)cname_cdf; \
+    int array_size = (int)sizeof(cname_cdf) / sizeof(avm_cdf_prob); \
+    int num_cdfs = array_size / CDF_SIZE(nsymbs); \
+    enc_shift_cdf_symbol(cdf_ptr, num_cdfs, CDF_SIZE(nsymbs), nsymbs, \
+                         total_tiles_log2); \
+  } while (0)
+static void enc_shift_nmv(nmv_context *nmv_ptr, int total_tiles_log2) {
+  SHIFT_CDF(nmv_ptr->joint_shell_set_cdf, 2);
+  for (int prec = 0; prec < NUM_MV_PRECISIONS; prec++) {
+    const int num_mv_class = get_default_num_shell_class(prec);
+    int num_mv_class_0, num_mv_class_1;
+    split_num_shell_class(num_mv_class, &num_mv_class_0, &num_mv_class_1);
+    SHIFT_CDF(nmv_ptr->joint_shell_class_cdf_0[prec], num_mv_class_0);
+    if (prec == MV_PRECISION_ONE_EIGHTH_PEL) {
+      SHIFT_CDF(nmv_ptr->joint_shell_class_cdf_1[prec], num_mv_class_1 - 1);
+      SHIFT_CDF(nmv_ptr->joint_shell_last_two_classes_cdf, 2);
+    } else {
+      SHIFT_CDF(nmv_ptr->joint_shell_class_cdf_1[prec], num_mv_class_1);
+    }
+  }
+  SHIFT_CDF(nmv_ptr->shell_offset_low_class_cdf, 2);
+  SHIFT_CDF(nmv_ptr->shell_offset_class2_cdf, 2);
+  SHIFT_CDF(nmv_ptr->shell_offset_other_class_cdf, 2);
+  SHIFT_CDF(nmv_ptr->col_mv_greater_flags_cdf, 2);
+  SHIFT_CDF(nmv_ptr->col_mv_index_cdf, 2);
+  SHIFT_CDF(nmv_ptr->amvd_joints_cdf, MV_JOINTS);
+  for (int i = 0; i < 2; i++) {
+    SHIFT_CDF(nmv_ptr->comps[i].amvd_indices_cdf, MAX_AMVD_INDEX);
+  }
+}
+static void enc_shift_cdf_symbols_family(FRAME_CONTEXT *ctx_ptr,
+                                         unsigned int total_tiles_log2,
+                                         unsigned int family_mask) {
+  ENC_SHIFT_CDF(0, ctx_ptr->txb_skip_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->v_txb_skip_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_extra_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->dc_sign_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf16, EOB_MAX_SYMS - 6);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf32, EOB_MAX_SYMS - 5);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf64, EOB_MAX_SYMS - 4);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf128, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf256, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf512, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf1024, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->coeff_base_eob_cdf, 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->coeff_base_bob_cdf, 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->intra_dip_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->intra_dip_mode_n6_cdf, 6);
+  ENC_SHIFT_CDF(0, ctx_ptr->coeff_base_lf_cdf, LF_BASE_SYMBOLS);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_lf_eob_cdf, LF_BASE_SYMBOLS - 1);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_lf_cdf, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_cdf, 4);
+  ENC_SHIFT_CDF(1, ctx_ptr->idtx_sign_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_cdf_idtx, 4);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_cdf_idtx, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_cdf, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_single_mode_cdf, INTER_SINGLE_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_uv_cdf, 4);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_uv_cdf, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_eob_uv_cdf, 3);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_lf_uv_cdf, LF_BASE_SYMBOLS);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_lf_eob_uv_cdf, LF_BASE_SYMBOLS - 1);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_warp_mode_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->is_warpmv_or_warp_newmv_cdf, 2);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->refinemv_flag_cdf, REFINEMV_NUM_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->drl_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->skip_drl_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->tip_drl_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->use_optflow_cdf, 2);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_compound_mode_is_joint_cdf, NUM_OPTIONS_IS_JOINT);
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_compound_mode_non_joint_type_cdf, NUM_OPTIONS_NON_JOINT_TYPE);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_compound_mode_same_refs_cdf, INTER_COMPOUND_SAME_REFS_TYPES);
+  ENC_SHIFT_CDF(1, ctx_ptr->cwp_idx_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->amvd_mode_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->jmvd_scale_mode_cdf, JOINT_NEWMV_SCALE_FACTOR_CNT);
+  ENC_SHIFT_CDF(1, ctx_ptr->jmvd_amvd_scale_mode_cdf, JOINT_AMVD_SCALE_FACTOR_CNT);
+  ENC_SHIFT_CDF(1, ctx_ptr->compound_type_cdf, MASKED_COMPOUND_TYPES);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_quad_cdf, WEDGE_QUADS);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_angle_cdf, QUAD_WEDGE_ANGLES);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_dist_cdf, NUM_WEDGE_DIST);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_dist_cdf2, NUM_WEDGE_DIST - 1);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_interintra_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->interintra_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_interintra_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->interintra_mode_cdf, INTERINTRA_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_causal_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_delta_param_cdf, WARP_DELTA_NUMSYMBOLS_LOW);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_precision_idx_cdf, NUM_WARP_PRECISION_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_delta_param_high_cdf, WARP_DELTA_NUMSYMBOLS_HIGH);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_param_sign_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_ref_idx_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warpmv_with_mvd_flag_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_extend_cdf, 2);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->bawp_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->explicit_bawp_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->explicit_bawp_scale_cdf, EXPLICIT_BAWP_SCALE_CNT);
+
+  ENC_SHIFT_CDF(2, ctx_ptr->tip_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->tip_pred_mode_cdf, TIP_PRED_MODES);
+  ENC_SHIFT_CDF(2, ctx_ptr->identity_row_cdf_y, 3);
+  ENC_SHIFT_CDF(2, ctx_ptr->identity_row_cdf_uv, 3);
+  ENC_SHIFT_CDF(2, ctx_ptr->cfl_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_y_size_cdf, PALETTE_SIZES);
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_uv_size_cdf, PALETTE_SIZES);
+
+  for (int j = 0; j < PALETTE_SIZES; j++) {
+    int nsymbs = j + PALETTE_MIN_SIZE;
+    ENC_SHIFT_CDF_STRIDE(2, ctx_ptr->palette_y_color_index_cdf[j], nsymbs, CDF_SIZE(PALETTE_COLORS));
+  }
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_y_mode_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_uv_mode_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_inter_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->single_ref_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_ref0_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_ref1_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->txfm_do_partition_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->txfm_4way_partition_type_cdf, TX_PARTITION_TYPE_NUM);
+  ENC_SHIFT_CDF(2, ctx_ptr->txfm_2or3_way_partition_type_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->lossless_tx_size_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->lossless_inter_tx_type_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_group_idx_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->bru_mode_cdf, 3);
+  ENC_SHIFT_CDF(2, ctx_ptr->skip_mode_cdfs, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->skip_txfm_cdfs, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intra_inter_cdf, 2);
+  ENC_SHIFT_NMV(2, &ctx_ptr->nmvc, total_tiles_log2);
+  ENC_SHIFT_NMV(2, &ctx_ptr->ndvc, total_tiles_log2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intrabc_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intrabc_mode_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intrabc_bv_precision_cdf, NUM_ALLOWED_BV_PRECISIONS);
+  ENC_SHIFT_CDF(2, ctx_ptr->morph_pred_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.pred_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.tree_cdf, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.tree_cdf1, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.spatial_pred_seg_cdf, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.spatial_pred_seg_cdf1, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.seg_id_ext_flag_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->switchable_flex_restore_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->ccso_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->cdef_strength_index0_cdf, 2);
+  for (int j = 0; j < CDEF_STRENGTHS_NUM - 1; j++) {
+    ENC_SHIFT_CDF_STRIDE(2, ctx_ptr->cdef_cdf[j], j + 2, CDF_SIZE(CDEF_STRENGTHS_NUM));
+  }
+  ENC_SHIFT_CDF(2, ctx_ptr->gdf_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_restore_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_length_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_uv_sym_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_4part_cdf, 4);
+  ENC_SHIFT_CDF(2, ctx_ptr->pc_wiener_restore_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->fsc_mode_cdf, FSC_MODES);
+  ENC_SHIFT_CDF(2, ctx_ptr->mrl_index_cdf, MRL_LINE_NUMBER);
+  ENC_SHIFT_CDF(2, ctx_ptr->multi_line_mrl_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_vert_horz_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_uv_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_uv_vert_horz_cdf, 2);
+
+  ENC_SHIFT_CDF(2, ctx_ptr->filter_dir_cdf, MHCCP_MODE_NUM);
+  ENC_SHIFT_CDF(2, ctx_ptr->cfl_mhccp_cdf, CFL_MHCCP_SWITCH_NUM);
+  ENC_SHIFT_CDF(2, ctx_ptr->cfl_index_cdf, CFL_TYPE_COUNT - 1);
+  ENC_SHIFT_CDF(2, ctx_ptr->y_mode_set_cdf, INTRA_MODE_SETS);
+  ENC_SHIFT_CDF(2, ctx_ptr->y_mode_idx_cdf, LUMA_INTRA_MODE_INDEX_COUNT);
+  ENC_SHIFT_CDF(2, ctx_ptr->y_mode_idx_offset_cdf, LUMA_INTRA_MODE_OFFSET_COUNT);
+  ENC_SHIFT_CDF(2, ctx_ptr->uv_mode_cdf, CHROMA_INTRA_MODE_INDEX_COUNT);
+  ENC_SHIFT_CDF(2, ctx_ptr->region_type_cdf, REGION_TYPES);
+
+  ENC_SHIFT_CDF(2, ctx_ptr->do_split_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->do_square_split_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->rect_type_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->do_ext_partition_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->do_uneven_4way_partition_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->switchable_interp_cdf, SWITCHABLE_FILTERS);
+  ENC_SHIFT_CDF(3, ctx_ptr->delta_q_cdf, DELTA_Q_PROBS + 1);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_ext_tx_short_side_cdf, 4);
+  ENC_SHIFT_CDF(3, ctx_ptr->intra_ext_tx_short_side_cdf, 4);
+  ENC_SHIFT_CDF(3, ctx_ptr->tx_ext_32_cdf, 2);
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->intra_ext_tx_cdf[1], INTRA_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->intra_ext_tx_cdf[2], INTRA_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[1], INTER_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[2], INTER_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[3], INTER_TX_SET3, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[4], INTER_TX_SET4, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_set, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_idx, INTER_TX_TYPE_INDEX_COUNT);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_offset_1, INTER_TX_TYPE_OFFSET1_COUNT);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_offset_2, INTER_TX_TYPE_OFFSET2_COUNT);
+  ENC_SHIFT_CDF(3, ctx_ptr->cfl_sign_cdf, CFL_JOINT_SIGNS);
+  ENC_SHIFT_CDF(3, ctx_ptr->cfl_alpha_cdf, CFL_ALPHABET_SIZE);
+  ENC_SHIFT_CDF(3, ctx_ptr->stx_cdf, STX_TYPES);
+  ENC_SHIFT_CDF(3, ctx_ptr->most_probable_stx_set_cdf, IST_SET_SIZE);
+  ENC_SHIFT_CDF(3, ctx_ptr->most_probable_stx_set_cdf_ADST_ADST, IST_REDUCED_SET_SIZE);
+
+  ENC_SHIFT_CDF(3, ctx_ptr->pb_mv_mpp_flag_cdf, 2);
+  for (int p = MV_PRECISION_HALF_PEL; p < NUM_MV_PRECISIONS; ++p) {
+    int mb_precision_set = (p == MV_PRECISION_QTR_PEL);
+    const PRECISION_SET *precision_def =
+        &av2_mv_precision_sets[mb_precision_set];
+    int num_precisions = precision_def->num_precisions;
+    for (int j = 0; j < MV_PREC_DOWN_CONTEXTS; ++j) {
+      ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->pb_mv_precision_cdf[j][p - MV_PRECISION_HALF_PEL], num_precisions - 1, CDF_SIZE(FLEX_MV_COSTS_SIZE));
+    }
+  }
+
+  ENC_SHIFT_CDF(3, ctx_ptr->coeff_base_ph_cdf, 4);
+  ENC_SHIFT_CDF(3, ctx_ptr->cctx_type_cdf, CCTX_TYPES);
+}
+
+typedef struct AvgTilesCdfsTask {
+  FRAME_CONTEXT *dst;
+  const AV2_COMP *cpi;
+  unsigned int total_tiles_log2;
+  unsigned int used_tiles;
+  int next_family;
+} AvgTilesCdfsTask;
+
+static int avg_tiles_cdfs_worker_hook(void *arg1, void *arg2) {
+  AvgTilesCdfsTask *const task = (AvgTilesCdfsTask *)arg1;
+  (void)arg2;
+  for (;;) {
+    const int fam =
+        __atomic_fetch_add(&task->next_family, 1, __ATOMIC_RELAXED);
+    if (fam >= 4) break;
+    const unsigned int family_mask = 1u << fam;
+    enc_shift_cdf_symbols_family(task->dst, task->total_tiles_log2,
+                                 family_mask);
+    for (unsigned int tile_idx = 1; tile_idx < task->used_tiles; ++tile_idx) {
+      enc_cumulative_avg_cdf_symbols_family(
+          task->dst, &task->cpi->tile_data[tile_idx].tctx,
+          task->total_tiles_log2, family_mask);
+    }
+  }
+  return 1;
+}
+
 // 1) For multiple tiles-based coding, calculate the average CDFs from the
 // allowed tiles, and use the average CDFs of the tiles as the frame's CDFs
 // 2) For one tile coding, directly use that tile's CDFs as the frame's CDFs
@@ -7535,12 +8653,57 @@ void encoder_avg_tiles_cdfs(AV2_COMP *const cpi) {
     *dst = cpi->tile_data[0].tctx;
   } else {
     const unsigned int total_tiles_log2 = av2_compute_allowed_tiles_log2(cm);
-    const unsigned int used_tiles = (1 << total_tiles_log2);
+    const unsigned int used_tiles = (1u << total_tiles_log2);
     *dst = cpi->tile_data[0].tctx;
-    av2_shift_cdf_symbols(dst, total_tiles_log2);
-    for (unsigned int tile_idx = 1; tile_idx < used_tiles; ++tile_idx) {
-      av2_cumulative_avg_cdf_symbols(dst, &cpi->tile_data[tile_idx].tctx,
-                                     total_tiles_log2);
+    int nworkers = 0;
+    if (used_tiles >= 4 && cpi->mt_info.workers != NULL &&
+        cpi->mt_info.num_workers > 1) {
+      nworkers = cpi->mt_info.num_workers;
+      while (nworkers > 1 &&
+             cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+        --nworkers;
+      }
+      if (nworkers > 4) nworkers = 4;
+    }
+    if (nworkers > 1) {
+      AvgTilesCdfsTask task;
+      task.dst = dst;
+      task.cpi = cpi;
+      task.total_tiles_log2 = total_tiles_log2;
+      task.used_tiles = used_tiles;
+      task.next_family = 0;
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      AVxWorker *const workers = cpi->mt_info.workers;
+      for (int i = 1; i < nworkers; ++i) {
+        AVxWorker *const worker = &workers[i];
+        worker->hook = avg_tiles_cdfs_worker_hook;
+        worker->data1 = &task;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->launch(worker);
+      }
+      {
+        AVxWorker *const worker = &workers[0];
+        worker->hook = avg_tiles_cdfs_worker_hook;
+        worker->data1 = &task;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->execute(worker);
+      }
+      int had_error = workers[0].had_error;
+      for (int i = 1; i < nworkers; ++i) {
+        if (!winterface->sync(&workers[i])) had_error = 1;
+      }
+      if (had_error) {
+        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                           "Tile CDF averaging failed");
+      }
+    } else {
+      av2_shift_cdf_symbols(dst, total_tiles_log2);
+      for (unsigned int tile_idx = 1; tile_idx < used_tiles; ++tile_idx) {
+        av2_cumulative_avg_cdf_symbols(dst, &cpi->tile_data[tile_idx].tctx,
+                                       total_tiles_log2);
+      }
     }
   }
 }

@@ -287,26 +287,6 @@ void gdf_print_info(AV2_COMMON *cm, char *info, int poc) {
 }
 #undef GDF_PRINT_INT
 
-void gdf_extend_frame_highbd(uint16_t *data, int width, int height, int stride,
-                             int border_horz, int border_vert) {
-  uint16_t *data_p;
-  int i, j;
-  for (i = 0; i < height; ++i) {
-    data_p = data + i * stride;
-    for (j = -border_horz; j < 0; ++j) data_p[j] = data_p[0];
-    for (j = width; j < width + border_horz; ++j) data_p[j] = data_p[width - 1];
-  }
-  data_p = data - border_horz;
-  for (i = -border_vert; i < 0; ++i) {
-    memcpy(data_p + i * stride, data_p,
-           (width + 2 * border_horz) * sizeof(uint16_t));
-  }
-  for (i = height; i < height + border_vert; ++i) {
-    memcpy(data_p + i * stride, data_p + (height - 1) * stride,
-           (width + 2 * border_horz) * sizeof(uint16_t));
-  }
-}
-
 void gdf_copy_guided_frame(AV2_COMMON *cm) {
   int top_buf = GDF_TEST_EXTRA_VER_BORDER;
   int bot_buf = GDF_TEST_EXTRA_VER_BORDER;
@@ -319,10 +299,18 @@ void gdf_copy_guided_frame(AV2_COMMON *cm) {
                                 // 16: AVX2 vector length
   cm->gdf_info.inp_stride = input_stride;
 
-  uint16_t *const pad_ptr = (uint16_t *)avm_memalign(
-      32, (top_buf + rec_height + bot_buf + 4) * input_stride *
-              sizeof(uint16_t));
-  cm->gdf_info.inp_pad_ptr = pad_ptr;
+  const size_t inp_size =
+      (size_t)(top_buf + rec_height + bot_buf + 4) * input_stride;
+  if (cm->gdf_info.inp_pad_ptr == NULL ||
+      inp_size > cm->gdf_info.alloc_inp_size) {
+    avm_free(cm->gdf_info.inp_pad_ptr);
+    cm->gdf_info.inp_pad_ptr = NULL;
+    cm->gdf_info.alloc_inp_size = 0;
+    CHECK_MEM_ERROR(cm, cm->gdf_info.inp_pad_ptr,
+                    (uint16_t *)avm_memalign(32, inp_size * sizeof(uint16_t)));
+    cm->gdf_info.alloc_inp_size = inp_size;
+  }
+  uint16_t *const pad_ptr = cm->gdf_info.inp_pad_ptr;
   const uint16_t *const rec_ptr =
       cm->cur_frame->buf.buffers[AVM_PLANE_Y];
   const int bit_depth = cm->cur_frame->buf.bit_depth;
@@ -342,9 +330,10 @@ void gdf_copy_guided_frame(AV2_COMMON *cm) {
   }
   cm->gdf_info.inp_ptr = cm->gdf_info.inp_pad_ptr + top_buf * input_stride +
                          GDF_TEST_EXTRA_HOR_BORDER;
-  gdf_extend_frame_highbd(cm->gdf_info.inp_ptr, rec_width, rec_height,
-                          input_stride, GDF_TEST_EXTRA_HOR_BORDER,
-                          GDF_TEST_EXTRA_VER_BORDER);
+  avm_extend_plane_high(cm->gdf_info.inp_ptr, input_stride, rec_width,
+                        rec_height, GDF_TEST_EXTRA_VER_BORDER,
+                        GDF_TEST_EXTRA_HOR_BORDER, GDF_TEST_EXTRA_VER_BORDER,
+                        GDF_TEST_EXTRA_HOR_BORDER);
 }
 
 void gdf_setup_processing_stripe_leftright_boundary(GdfInfo *gdf, int i_min,
@@ -471,8 +460,9 @@ void gdf_setup_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
           cur_line[j] >>= diff_bit_depth;
         }
       }
-      gdf_extend_frame_highbd(dst, rec_width, 1, data_stride,
-                              GDF_TEST_EXTRA_HOR_BORDER, 0);
+      avm_extend_plane_high(dst, data_stride, rec_width, 1, 0,
+                            GDF_TEST_EXTRA_HOR_BORDER, 0,
+                            GDF_TEST_EXTRA_HOR_BORDER);
     }
   }
   if (copy_below) {
@@ -495,8 +485,9 @@ void gdf_setup_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
           cur_line[j] >>= diff_bit_depth;
         }
       }
-      gdf_extend_frame_highbd(dst, rec_width, 1, data_stride,
-                              GDF_TEST_EXTRA_HOR_BORDER, 0);
+      avm_extend_plane_high(dst, data_stride, rec_width, 1, 0,
+                            GDF_TEST_EXTRA_HOR_BORDER, 0,
+                            GDF_TEST_EXTRA_HOR_BORDER);
     }
   }
 }
@@ -530,6 +521,9 @@ void gdf_unset_reference_lines(AV2_COMMON *cm, GdfInfo *gi, int i_min,
 
 void gdf_free_guided_frame(AV2_COMMON *cm) {
   avm_free(cm->gdf_info.inp_pad_ptr);
+  cm->gdf_info.inp_pad_ptr = NULL;
+  cm->gdf_info.inp_ptr = NULL;
+  cm->gdf_info.alloc_inp_size = 0;
 }
 
 void gdf_stage_guided_window(const AV2_COMMON *cm, GdfInfo *gi, int i_min,

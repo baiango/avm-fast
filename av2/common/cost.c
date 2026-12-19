@@ -491,8 +491,9 @@ void av2_cost_tokens_from_cdf(int *costs, const avm_cdf_prob *cdf,
   avm_cdf_prob p0 = CDF_PROB_TOP;
   int i = 0;
 #if defined(__ARM_NEON)
-  if (nsym >= 8) {
+  if (nsym >= 5) {
     const uint16_t *const inc = av2_prob_inc_tbl[nsym - 2];
+    const uint8_t *const inc_b = av2_prob_inc_byte_tbl[nsym - 2];
     const uint16x8_t cdf_mask =
         vdupq_n_u16((uint16_t)~((1u << EC_PROB_SHIFT) - 1u));
     const uint16x8_t max_idx = vdupq_n_u16(4096);
@@ -513,6 +514,25 @@ void av2_cost_tokens_from_cdf(int *costs, const avm_cdf_prob *cdf,
         for (int k = 0; k < 8; ++k) dst[i + k] = av2_adjusted_prob_cost[idx[k]];
       }
       p0 = (avm_cdf_prob)vgetq_lane_u16(p1v, 7);
+    }
+    if (i + 4 <= nsym) {
+      const uint16x4_t c = vld1_u16(cdf + i);
+      const uint16x4_t inc4 =
+          vget_low_u16(vmovl_u8(vld1_u8(inc_b + i)));
+      const uint16x4_t p1v = vadd_u16(vand_u16(c, vget_low_u16(cdf_mask)), inc4);
+      const uint16x4_t p0v = vext_u16(vdup_n_u16(p0), p1v, 3);
+      const uint16x4_t idxv =
+          vmin_u16(vshr_n_u16(vsub_u16(p0v, p1v), 3), vget_low_u16(max_idx));
+      uint16_t idx[4];
+      vst1_u16(idx, idxv);
+      if (map) {
+        for (int k = 0; k < 4; ++k)
+          dst[map[i + k]] = av2_adjusted_prob_cost[idx[k]];
+      } else {
+        for (int k = 0; k < 4; ++k) dst[i + k] = av2_adjusted_prob_cost[idx[k]];
+      }
+      p0 = (avm_cdf_prob)vget_lane_u16(p1v, 3);
+      i += 4;
     }
   }
 #endif

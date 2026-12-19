@@ -352,15 +352,13 @@ int av2_cost_color_map(const MACROBLOCK *const x, int plane, BLOCK_SIZE bsize,
   Av2ColorMapParam color_map_params;
   get_color_map_params(x, plane, bsize, tx_size, type, &color_map_params);
 
-  int dir0, dir1;
   if (color_map_params.plane_width < 64 && color_map_params.plane_height < 64) {
+    int dir0, dir1;
     cost_color_map_both_dirs(&color_map_params, &dir0, &dir1);
-  } else {
-    dir0 = cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
-    dir1 = cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 1);
-    dir1 = dir0;
+    return AVMMIN(dir0, dir1);
   }
-  return AVMMIN(dir0, dir1);
+  // At the 64-pixel boundary direction zero is forced, so price only it.
+  return cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
 }
 
 void av2_tokenize_color_map(const MACROBLOCK *const x, int plane,
@@ -370,16 +368,14 @@ void av2_tokenize_color_map(const MACROBLOCK *const x, int plane,
   assert(plane == 0 || plane == 1);
   Av2ColorMapParam color_map_params;
   get_color_map_params(x, plane, bsize, tx_size, type, &color_map_params);
-  int cost_dir0, cost_dir1;
   int direction;
   if (color_map_params.plane_width < 64 && color_map_params.plane_height < 64) {
+    int cost_dir0, cost_dir1;
     cost_color_map_both_dirs(&color_map_params, &cost_dir0, &cost_dir1);
     direction = (cost_dir0 < cost_dir1) ? 0 : 1;
   } else {
-    cost_dir0 =
-        cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
-    cost_dir1 =
-        cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 1);
+    // Direction trials are discarded at the 64-pixel boundary; tokenize
+    // directly with the forced direction zero.
     direction = 0;
   }
   cost_and_tokenize_map(&color_map_params, t, plane, 0, allow_update_cdf,

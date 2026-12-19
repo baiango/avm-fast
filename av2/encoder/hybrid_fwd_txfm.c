@@ -952,6 +952,7 @@ void av2_init_stxfm_gather_maps(void) {
       }
     }
   }
+  av2_init_stxfm_packed();
 }
 
 void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,

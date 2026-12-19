@@ -12,12 +12,113 @@
 
 #include <assert.h>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "config/avm_dsp_rtcd.h"
 #include "config/av2_rtcd.h"
 
 #include "avm_dsp/txfm_common.h"
 #include "av2/common/enums.h"
 #include "av2/common/av2_txfm.h"
+#include "av2/encoder/hybrid_fwd_txfm.h"
+
+#if defined(__ARM_NEON)
+// Packed forward secondary kernels for arm64. For each panel of eight output
+// rows, entries are ordered by input coordinate and hold the eight int32
+// weights for that input contiguously. The height-20 class (IST_8x8_HEIGHT_RED
+// / IST_ADST_NZ_CNT) uses two eight-row panels plus a four-row final panel;
+// height 32 uses four eight-row panels.
+static int32_t stx_pack4[IST_4x4_SET_SIZE][STX_TYPES - 1][IST_4x4_WIDTH][8]
+    __attribute__((aligned(32)));
+static int32_t stx_pack8_20a[IST_8x8_SET_SIZE][STX_TYPES - 1][2][IST_8x8_WIDTH][8]
+    __attribute__((aligned(32)));
+static int32_t stx_pack8_20b[IST_8x8_SET_SIZE][STX_TYPES - 1][IST_8x8_WIDTH][4]
+    __attribute__((aligned(16)));
+static int32_t stx_pack8_32[IST_8x8_SET_SIZE][STX_TYPES - 1][4][IST_8x8_WIDTH][8]
+    __attribute__((aligned(32)));
+
+void av2_init_stxfm_packed(void) {
+  const int type_max = STX_TYPES - 1;
+  for (int set = 0; set < IST_4x4_SET_SIZE; set++) {
+    for (int type = 0; type < type_max; type++) {
+      const int16_t (*k)[IST_4x4_WIDTH] = ist_4x4_kernel[set][type];
+      for (int j = 0; j < IST_4x4_HEIGHT; j++) {
+        for (int i = 0; i < IST_4x4_WIDTH; i++) {
+          stx_pack4[set][type][i][j] = (int32_t)k[j][i];
+        }
+      }
+    }
+  }
+  for (int set = 0; set < IST_8x8_SET_SIZE; set++) {
+    for (int type = 0; type < type_max; type++) {
+      const int16_t (*k)[IST_8x8_WIDTH] = ist_8x8_kernel[set][type];
+      for (int j = 0; j < IST_8x8_HEIGHT_MAX; j++) {
+        const int panel = j >> 3;
+        const int lane = j & 7;
+        for (int i = 0; i < IST_8x8_WIDTH; i++) {
+          stx_pack8_32[set][type][panel][i][lane] = (int32_t)k[j][i];
+          if (j < 16) {
+            stx_pack8_20a[set][type][panel][i][lane] = (int32_t)k[j][i];
+          } else if (j < IST_8x8_HEIGHT_RED) {
+            stx_pack8_20b[set][type][i][j - 16] = (int32_t)k[j][i];
+          }
+        }
+      }
+    }
+  }
+}
+
+static INLINE int32x4_t stx_round_clamp(int32x4_t v, int32x4_t vround,
+                                        int32x4_t vshift, int32x4_t vmax,
+                                        int32x4_t vmin) {
+  int32x4_t r = vshlq_s32(vaddq_s32(vabsq_s32(v), vround), vshift);
+  r = vbslq_s32(vcltq_s32(v, vdupq_n_s32(0)), vnegq_s32(r), r);
+  return vmaxq_s32(vminq_s32(r, vmax), vmin);
+}
+
+static INLINE void stx_panel8_neon(const tran_low_t *src, const int32_t *pack,
+                                   tran_low_t *out, int width, int shift,
+                                   int bd) {
+  int32x4_t lo = vdupq_n_s32(0);
+  int32x4_t hi = vdupq_n_s32(0);
+  for (int i = 0; i < width; i++) {
+    const int32x4_t sv = vdupq_n_s32(src[i]);
+    lo = vmlaq_s32(lo, vld1q_s32(pack + i * 8), sv);
+    hi = vmlaq_s32(hi, vld1q_s32(pack + i * 8 + 4), sv);
+  }
+  const int max_value = (1 << (8 + bd - 1)) - 1;
+  const int min_value = -(1 << (8 + bd - 1));
+  const int32x4_t vmax = vdupq_n_s32(max_value);
+  const int32x4_t vmin = vdupq_n_s32(min_value);
+  const int32x4_t vround = vdupq_n_s32(1 << (shift - 1));
+  const int32x4_t vshift = vdupq_n_s32(-shift);
+  lo = stx_round_clamp(lo, vround, vshift, vmax, vmin);
+  hi = stx_round_clamp(hi, vround, vshift, vmax, vmin);
+  vst1q_s32(out, lo);
+  vst1q_s32(out + 4, hi);
+}
+
+static INLINE void stx_panel4_neon(const tran_low_t *src, const int32_t *pack,
+                                   tran_low_t *out, int width, int shift,
+                                   int bd) {
+  int32x4_t acc = vdupq_n_s32(0);
+  for (int i = 0; i < width; i++) {
+    acc = vmlaq_s32(acc, vld1q_s32(pack + i * 4), vdupq_n_s32(src[i]));
+  }
+  const int max_value = (1 << (8 + bd - 1)) - 1;
+  const int min_value = -(1 << (8 + bd - 1));
+  const int32x4_t vmax = vdupq_n_s32(max_value);
+  const int32x4_t vmin = vdupq_n_s32(min_value);
+  const int32x4_t vround = vdupq_n_s32(1 << (shift - 1));
+  const int32x4_t vshift = vdupq_n_s32(-shift);
+  acc = stx_round_clamp(acc, vround, vshift, vmax, vmin);
+  vst1q_s32(out, acc);
+}
+#else
+void av2_init_stxfm_packed(void) {}
+#endif
 
 void fwd_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
                  const uint8_t stx_idx, const int size, const int bd) {
@@ -37,6 +138,28 @@ void fwd_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
                          : ((size == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
     reduced_width = IST_8x8_WIDTH;
   }
+#if defined(__ARM_NEON)
+  (void)kernel;
+  (void)reduced_height;
+  if (size == 0) {
+    stx_panel8_neon(src, &stx_pack4[mode][stx_idx][0][0], dst, reduced_width,
+                    shift, bd);
+  } else if (size == 1 || size == 3) {
+    stx_panel8_neon(src, &stx_pack8_20a[mode][stx_idx][0][0][0], dst,
+                    reduced_width, shift, bd);
+    stx_panel8_neon(src, &stx_pack8_20a[mode][stx_idx][1][0][0], dst + 8,
+                    reduced_width, shift, bd);
+    stx_panel4_neon(src, &stx_pack8_20b[mode][stx_idx][0][0], dst + 16,
+                    reduced_width, shift, bd);
+  } else {
+    for (int panel = 0; panel < 4; panel++) {
+      stx_panel8_neon(src, &stx_pack8_32[mode][stx_idx][panel][0][0],
+                      dst + panel * 8, reduced_width, shift, bd);
+    }
+  }
+  return;
+#endif
+  // Each dot product keeps the original left-to-right accumulation order and
   // Each dot product keeps the original left-to-right accumulation order and
   // 32-bit accumulator width (the scalar and x86 SIMD kernels also accumulate
   // in 32 bits). Process eight kernel rows per source pass to share source

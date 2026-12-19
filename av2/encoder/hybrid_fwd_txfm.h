@@ -80,6 +80,9 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
 // Precompute the IST gather/scatter offsets once at encoder initialization.
 void av2_init_stxfm_gather_maps(void);
 
+// Pack the forward secondary kernels in arm64 vector layout.
+void av2_init_stxfm_packed(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

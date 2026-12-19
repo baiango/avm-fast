@@ -136,11 +136,14 @@ typedef struct {
   int *reuse_class_err_slab;  // backs reuse_total_class_err
   int *reuse_class_cnt_slab;  // backs reuse_total_class_cnt
   uint64_t *training_dist_block;
+  uint16_t *rec_fu_min;
+  uint16_t *rec_fu_max;
   bool *filter_control;
   bool *best_filter_control;
   bool *final_filter_control;
   // Incoming per-FU enable state saved to detect a training fixed point.
   bool *training_filter_control;
+  int *enabled_fu_idx;
   uint16_t *temp_rec_uv_buf;
   uint8_t *src_cls0;
   uint8_t *src_cls1;

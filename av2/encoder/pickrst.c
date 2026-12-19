@@ -282,6 +282,12 @@ typedef enum {
   LFMT_KIND_FRAME_FILTER_COST = 1,
 } LfmtKind;
 
+typedef struct {
+  int num_feat;
+  int tap_shift;
+  int tap_qstep;
+} LfmtDistortionParams;
+
 typedef struct LfmtJob {
   const LfmtUnit *units;
   int num_units;
@@ -294,6 +300,7 @@ typedef struct LfmtJob {
   const RestorationUnitInfo *cost_rui;
   double *cost_array;
   int cost_fill_stat_distortion;
+  LfmtDistortionParams cost_dist_params;
   int64_t cost_bits_none;
   int64_t cost_bits_wienerns;
   // Frame-filter cost pass: prefix sum of predicted per-unit work and the
@@ -349,6 +356,10 @@ static double estimate_wienerns_distortion(const double *A, const double *b,
     const double *b_c = b + c_id * stride_b;
     double del_d = 0;
     for (int i = 0; i < num_feat; ++i) {
+      // A zero outer tap contributes an exact zero (for the finite bounded
+      // normal-equation stats produced from integer pixels), so its row dot is
+      // unnecessary. Nonzero taps keep the original row order and contraction.
+      if (filter_taps[i] == 0) continue;
       double tmp_sum = 0;
       for (int j = 0; j < num_feat; ++j) {
         tmp_sum += A_c[i * num_feat + j] * (double)filter_taps[j];
@@ -965,13 +976,14 @@ static int get_subset_from_nsfilter(
 typedef struct {
   int num_classes;
   int class_restrict;
-  uint32_t hash;
   int64_t err;
   int16_t taps[WIENERNS_MAX_CLASSES * WIENERNS_TAPS_MAX];
 } WnsEvalCacheEntry;
 
 typedef struct {
   int count;
+  // Compact hash column checked before touching the tap payload records.
+  uint32_t hashes[WNS_EVAL_CACHE_CAP];
   WnsEvalCacheEntry entries[WNS_EVAL_CACHE_CAP];
 } WnsEvalCache;
 
@@ -979,12 +991,31 @@ static AVM_INLINE uint32_t wns_hash_filter(const WienerNonsepInfo *info,
                                            int class_restrict) {
   const uint16_t *taps = (const uint16_t *)info->allfiltertaps;
   const int ntaps = info->num_classes * WIENERNS_TAPS_MAX;
-  uint32_t h = 2166136261u;
+  // Four independent polynomial limbs break the serial multiply dependency.
+  uint32_t h0 = 2166136261u;
+  uint32_t h1 = 0x9e3779b9u;
+  uint32_t h2 = 0x85ebca6bu;
+  uint32_t h3 = 0xc2b2ae35u;
+  int i = 0;
+  for (; i + 3 < ntaps; i += 4) {
+    h0 = (h0 ^ taps[i + 0]) * 16777619u;
+    h1 = (h1 ^ taps[i + 1]) * 16777619u;
+    h2 = (h2 ^ taps[i + 2]) * 16777619u;
+    h3 = (h3 ^ taps[i + 3]) * 16777619u;
+  }
+  for (; i < ntaps; ++i) {
+    switch (i & 3) {
+      case 0: h0 = (h0 ^ taps[i]) * 16777619u; break;
+      case 1: h1 = (h1 ^ taps[i]) * 16777619u; break;
+      case 2: h2 = (h2 ^ taps[i]) * 16777619u; break;
+      default: h3 = (h3 ^ taps[i]) * 16777619u; break;
+    }
+  }
+  uint32_t h = (h0 ^ ((h1 << 7) | (h1 >> 25))) ^
+               ((h2 << 13) | (h2 >> 19)) ^
+               ((h3 << 21) | (h3 >> 11));
   h = (h ^ (uint32_t)info->num_classes) * 16777619u;
   h = (h ^ (uint32_t)class_restrict) * 16777619u;
-  for (int i = 0; i < ntaps; ++i) {
-    h = (h ^ taps[i]) * 16777619u;
-  }
   return h;
 }
 
@@ -993,9 +1024,28 @@ static int wns_eval_cache_lookup(const WnsEvalCache *cache,
                                  uint32_t hash, int64_t *err) {
   const size_t tap_bytes = (size_t)info->num_classes * WIENERNS_TAPS_MAX *
                            sizeof(int16_t);
-  for (int i = 0; i < cache->count; ++i) {
+  const int count = cache->count;
+  int i = 0;
+  for (; i + 4 <= count; i += 4) {
+    const uint32_t *h = cache->hashes + i;
+    if (!((h[0] == hash) | (h[1] == hash) | (h[2] == hash) | (h[3] == hash)))
+      continue;
+    for (int k = 0; k < 4; ++k) {
+      if (h[k] != hash) continue;
+      const WnsEvalCacheEntry *entry = &cache->entries[i + k];
+      if (entry->num_classes != info->num_classes ||
+          entry->class_restrict != class_restrict)
+        continue;
+      if (memcmp(entry->taps, info->allfiltertaps, tap_bytes) == 0) {
+        *err = entry->err;
+        return 1;
+      }
+    }
+  }
+  for (; i < count; ++i) {
+    if (cache->hashes[i] != hash) continue;
     const WnsEvalCacheEntry *entry = &cache->entries[i];
-    if (entry->hash != hash || entry->num_classes != info->num_classes ||
+    if (entry->num_classes != info->num_classes ||
         entry->class_restrict != class_restrict)
       continue;
     if (memcmp(entry->taps, info->allfiltertaps, tap_bytes) == 0) {
@@ -1010,10 +1060,11 @@ static void wns_eval_cache_insert(WnsEvalCache *cache,
                                   const WienerNonsepInfo *info, int class_restrict,
                                   uint32_t hash, int64_t err) {
   if (cache->count >= WNS_EVAL_CACHE_CAP) return;
-  WnsEvalCacheEntry *entry = &cache->entries[cache->count++];
+  const int idx = cache->count++;
+  cache->hashes[idx] = hash;
+  WnsEvalCacheEntry *entry = &cache->entries[idx];
   entry->num_classes = info->num_classes;
   entry->class_restrict = class_restrict;
-  entry->hash = hash;
   entry->err = err;
   memcpy(entry->taps, info->allfiltertaps,
          (size_t)info->num_classes * WIENERNS_TAPS_MAX * sizeof(int16_t));
@@ -1493,30 +1544,40 @@ typedef struct BestMatchResults {
 // best matches WienerNonsepInfo *filter. This is useful when encoding filter
 // where the match index is first encoded and then the filter is encoded
 // conditioned on the relevant dictionary-filter.
+#define WNS_DICT_MAX_SLOTS 64
+
 static BestMatchResults find_best_match_for_class(
     const RestSearchCtxt *rsc, WienerNonsepInfo *filter, int class_id,
-    const int16_t *frame_filter_dictionary, int dict_stride,
+    const int16_t (*cached_taps)[WIENERNS_TAPS_MAX],
     const WienernsFilterParameters *nsfilter_params,
     WienerNonsepInfoBank *bank) {
   BestMatchResults best_match_results = { 0 };
   const int bank_ref = 0;
   assert(bank->bank_size_for_class[class_id] == 0);
-  WienerNonsepInfo tmp_filter;
-  tmp_filter.num_classes = filter->num_classes;
+  const int num_feat = nsfilter_params->ncoeffs;
 
   int64_t best_scr = INT_MAX;
   int best_filter_index = ILLEGAL_MATCH;
   const int nopcw =
       disable_pcwiener_filters_in_framefilters(&rsc->cm->seq_params);
   const int max_filter_index = num_dictionary_slots(filter->num_classes, nopcw);
+  assert(max_filter_index <= WNS_DICT_MAX_SLOTS);
+  int allowed[WNS_DICT_MAX_SLOTS];
+  int num_allowed = 0;
   for (int filter_index = 0; filter_index < max_filter_index; ++filter_index) {
-    if (!is_match_allowed(filter_index, class_id, filter->num_classes))
-      continue;
+    if (is_match_allowed(filter_index, class_id, filter->num_classes))
+      allowed[num_allowed++] = filter_index;
+  }
+  assert(num_allowed > 0);
+  // The bank was empty on entry, so every trial rewrites its one class slot.
+  int16_t *bank_taps =
+      nsfilter_taps(av2_ref_from_wienerns_bank(bank, bank_ref, class_id),
+                    class_id);
+  for (int k = 0; k < num_allowed; ++k) {
+    const int filter_index = allowed[k];
     filter->match_indices[class_id] = filter_index;
-    fill_filter_with_match(&tmp_filter, frame_filter_dictionary, dict_stride,
-                           filter->match_indices, nsfilter_params, class_id,
-                           nopcw);
-    av2_upd_to_wienerns_bank(bank, bank_ref, &tmp_filter, class_id);
+    memcpy(bank_taps, cached_taps[filter_index],
+           (size_t)num_feat * sizeof(*bank_taps));
     bank->bank_size_for_class[class_id] = 1;
     const int64_t score = count_wienerns_bits_set_limit(
         rsc->plane, &rsc->x->mode_costs, filter, bank, nsfilter_params,
@@ -1550,12 +1611,31 @@ static void find_best_match_for_filter(const RestSearchCtxt *rsc,
   WienerNonsepInfoBank tmp_bank;
   av2_reset_wienerns_bank(&tmp_bank, base_qindex, filter->num_classes, 0);
   BestMatchResults best_match_results[WIENERNS_MAX_CLASSES] = { 0 };
-  for (int c_id = 0; c_id < filter->num_classes; ++c_id) {
+  const int num_feat = nsfilter_params->ncoeffs;
+  const int num_classes = filter->num_classes;
+  const int max_filter_index = num_dictionary_slots(num_classes, nopcw);
+  assert(max_filter_index <= WNS_DICT_MAX_SLOTS);
+  int16_t cached_taps[WNS_DICT_MAX_SLOTS][WIENERNS_TAPS_MAX];
+  for (int idx = 0; idx < max_filter_index; ++idx) {
+    if (idx >= prev_filters_begin(num_classes) &&
+        idx < prev_filters_end(num_classes))
+      continue;
+    memcpy(cached_taps[idx],
+           frame_filter_dictionary + (size_t)idx * dict_stride,
+           (size_t)num_feat * sizeof(int16_t));
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
     best_match_results[c_id] =
-        find_best_match_for_class(rsc, filter, c_id, frame_filter_dictionary,
-                                  dict_stride, nsfilter_params, &tmp_bank);
+        find_best_match_for_class(rsc, filter, c_id, cached_taps,
+                                  nsfilter_params, &tmp_bank);
     add_filter_to_dictionary(filter, c_id, nsfilter_params,
                              frame_filter_dictionary, dict_stride, nopcw);
+    const int slot = prev_filters_begin(num_classes) + c_id;
+    if (slot < prev_filters_end(num_classes)) {
+      memcpy(cached_taps[slot],
+             frame_filter_dictionary + (size_t)slot * dict_stride,
+             (size_t)num_feat * sizeof(int16_t));
+    }
   }
 
   int use_one_match_indices[WIENERNS_MAX_CLASSES] = { 0 };
@@ -2278,7 +2358,46 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
   // merge statistics accumulation.
   assert((int)current_unit_offsets->size == num_entries);
   assert(num_entries > 0);
-  for (int n = 0; n + 1 < num_entries; ++n) {
+  int n = 0;
+  for (; n + 2 < num_entries; n += 2) {
+    const int stack_pos0 =
+        *(const int *)avm_vector_const_get(current_unit_offsets, n);
+    RstUnitSnapshot *old_unit0 = (RstUnitSnapshot *)avm_vector_const_get(
+        current_unit_stack, stack_pos0);
+    assert(old_unit0->rest_unit_idx ==
+           *(const int *)avm_vector_const_get(current_unit_indices, n));
+    assert(old_unit0->rest_unit_idx != last_idx);
+    cost_nomerge_cand +=
+        RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, old_unit0->current_bits >> 4,
+                                       old_unit0->current_sse, bit_depth);
+
+    const int stack_pos1 =
+        *(const int *)avm_vector_const_get(current_unit_offsets, n + 1);
+    RstUnitSnapshot *old_unit1 = (RstUnitSnapshot *)avm_vector_const_get(
+        current_unit_stack, stack_pos1);
+    assert(old_unit1->rest_unit_idx ==
+           *(const int *)avm_vector_const_get(current_unit_indices, n + 1));
+    assert(old_unit1->rest_unit_idx != last_idx);
+    cost_nomerge_cand +=
+        RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult, old_unit1->current_bits >> 4,
+                                       old_unit1->current_sse, bit_depth);
+
+    // Add both snapshots in original order before storing the tile once.
+    for (int index = 0; index < dim_A; ++index) {
+      double sum = solver_A_AVG[index];
+      sum += old_unit0->A[index + offset_A];
+      sum += old_unit1->A[index + offset_A];
+      solver_A_AVG[index] = sum;
+    }
+    for (int index = 0; index < dim_b; ++index) {
+      double sum = solver_b_AVG[index];
+      sum += old_unit0->b[index + offset_b];
+      sum += old_unit1->b[index + offset_b];
+      solver_b_AVG[index] = sum;
+    }
+    num_units += 2;
+  }
+  for (; n + 1 < num_entries; ++n) {
     const int stack_pos =
         *(const int *)avm_vector_const_get(current_unit_offsets, n);
     RstUnitSnapshot *old_unit = (RstUnitSnapshot *)avm_vector_const_get(
@@ -3734,31 +3853,61 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     const RstUnitStats *unit_stat = (const RstUnitStats *)unit_stats.pointer;
     const double weight = unit_stat->weight;
+    // Unit weight 1 (RU_ON_WEIGHT) needs no multiplication. The per-unit
+    // sums are exact integers below 2^53 for supported pixel depths/sizes;
+    // any other weight, including RU_OFF_WEIGHT, keeps the original path.
+    if (weight == 1.0 && unit_stat->real_sse <= ((int64_t)1 << 53)) {
+      // Begin: not really needed.
+      sum_stats->real_sse += unit_stat->real_sse;
+      sum_stats->weight += 1.0;
+      // End: not really needed.
 
-    // Begin: not really needed.
-    sum_stats->real_sse += (int64_t)(weight * unit_stat->real_sse);
-    sum_stats->weight += weight;
-    // End: not really needed.
-
-    for (int c_id = 0; c_id < num_classes; ++c_id) {
-      const int count = unit_stat->num_pixels_in_class[c_id];
-      if (count == 0) continue;
-      const double *unit_A = unit_stat->A + c_id * stride_A;
-      double *sum_A = sum_stats->A + c_id * stride_A;
-      const double *unit_b = unit_stat->b + c_id * stride_b;
-      double *sum_b = sum_stats->b + c_id * stride_b;
-      // The per-unit statistics are symmetric, so accumulate only the lower
-      // triangle and mirror it once after all units have been added.
-      for (int k = 0; k < num_feat; ++k) {
-        const int row = k * num_feat;
-        for (int l = 0; l <= k; ++l) {
-          sum_A[row + l] += weight * unit_A[row + l];
+      for (int c_id = 0; c_id < num_classes; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        // The per-unit statistics are symmetric, so accumulate only the lower
+        // triangle and mirror it once after all units have been added.
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += unit_A[row + l];
+          }
         }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += count;
       }
-      for (int i = 0; i < num_feat; ++i) {
-        sum_b[i] += weight * unit_b[i];
+    } else {
+      // Begin: not really needed.
+      sum_stats->real_sse += (int64_t)(weight * unit_stat->real_sse);
+      sum_stats->weight += weight;
+      // End: not really needed.
+
+      for (int c_id = 0; c_id < num_classes; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        // The per-unit statistics are symmetric, so accumulate only the lower
+        // triangle and mirror it once after all units have been added.
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += weight * unit_A[row + l];
+          }
+        }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += weight * unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
       }
-      sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
     }
   }
   for (int c_id = 0; c_id < num_classes; ++c_id) {
@@ -3838,7 +3987,32 @@ static double calculate_distortion_improvement(const double *A, int stride,
                                                const int16_t *filter_taps,
                                                int tap_qstep) {
   double del_d = 0;
-  for (int i = 0; i < num_feat; ++i) {
+  int i = 0;
+  // Four independent row dot products share each tap broadcast. Every dot
+  // still accumulates its j terms in order, and row contributions are reduced
+  // into del_d in original i order.
+  for (; i + 4 <= num_feat; i += 4) {
+    const double *row0 = A + (size_t)i * stride;
+    const double *row1 = row0 + stride;
+    const double *row2 = row1 + stride;
+    const double *row3 = row2 + stride;
+    double sum0 = 0;
+    double sum1 = 0;
+    double sum2 = 0;
+    double sum3 = 0;
+    for (int j = 0; j < num_feat; ++j) {
+      const double fj = (double)filter_taps[j];
+      sum0 += row0[j] * fj;
+      sum1 += row1[j] * fj;
+      sum2 += row2[j] * fj;
+      sum3 += row3[j] * fj;
+    }
+    del_d += (sum0 - 2 * b[i] * tap_qstep) * filter_taps[i];
+    del_d += (sum1 - 2 * b[i + 1] * tap_qstep) * filter_taps[i + 1];
+    del_d += (sum2 - 2 * b[i + 2] * tap_qstep) * filter_taps[i + 2];
+    del_d += (sum3 - 2 * b[i + 3] * tap_qstep) * filter_taps[i + 3];
+  }
+  for (; i < num_feat; ++i) {
     // f^T A f.
     double tmp_sum = 0;
     for (int j = 0; j < num_feat; ++j) {
@@ -3882,7 +4056,8 @@ static double get_scaled_filter_distortion(const RstUnitStats *stats,
 static AVM_INLINE void update_cost_one_unit(
     RestSearchCtxt *rsc, RestorationUnitInfo *rui, RstUnitStats *unit_stats_ptr,
     int stat_slot, int64_t bits_none, int64_t bits_wienerns,
-    int fill_stat_distortion, double *work_cost_array, LfmtUnitCost *out) {
+    int fill_stat_distortion, const LfmtDistortionParams *dist_params,
+    double *work_cost_array, LfmtUnitCost *out) {
   int64_t distortion = INT64_MAX;
   int64_t distortion_none = 0;
   if (!rsc->rusi[unit_stats_ptr->ru_idx].bru_unit_skipped) {
@@ -3912,11 +4087,9 @@ static AVM_INLINE void update_cost_one_unit(
     unit_stats_ptr->weight = RU_ON_WEIGHT;
 
     if (fill_stat_distortion) {
-      const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
-          rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
-      const int num_feat = nsfilter_params->ncoeffs;
-      const int tap_shift = nsfilter_params->nsfilter_config.prec_bits;
-      const int tap_qstep = 1 << tap_shift;
+      const int num_feat = dist_params->num_feat;
+      const int tap_shift = dist_params->tap_shift;
+      const int tap_qstep = dist_params->tap_qstep;
       const double scaled_distortion = get_scaled_filter_distortion(
           unit_stats_ptr, &rui->wienerns_info, num_feat, tap_qstep);
       out->stat_distortion =
@@ -4021,19 +4194,16 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
         (RstUnitStats *)job->base->wienerns_stats->data + slot;
     update_cost_one_unit(scratch, &rui, unit_stats_ptr, slot,
                          job->cost_bits_none, job->cost_bits_wienerns,
-                         job->cost_fill_stat_distortion, job->cost_array,
-                         &job->cost_unit_results[slot]);
+                         job->cost_fill_stat_distortion, &job->cost_dist_params,
+                         job->cost_array, &job->cost_unit_results[slot]);
   }
   return 1;
 }
 
-static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
-                                              RestorationUnitInfo *rui,
-                                              double *work_cost_array,
-                                              int fill_stat_distortion,
-                                              int64_t bits_none,
-                                              int64_t bits_wienerns,
-                                              int active_threads) {
+static RdResults lfmt_update_cost_and_weights(
+    RestSearchCtxt *rsc, RestorationUnitInfo *rui, double *work_cost_array,
+    int fill_stat_distortion, int64_t bits_none, int64_t bits_wienerns,
+    int active_threads, const LfmtDistortionParams *dist_params) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   const int nthreads = active_threads;
   assert(nthreads >= 2 && nthreads <= MAX_NUM_THREADS);
@@ -4065,9 +4235,7 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   LfmtUnitCost *unit_results = rsc->lfmt_cost_unit_results;
   const RstUnitStats *stats =
       (const RstUnitStats *)rsc->wienerns_stats->data;
-  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
-      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
-  const int num_feat = nsfilter_params->ncoeffs;
+  const int num_feat = dist_params->num_feat;
   if (!rsc->lfmt_cost_prefix_valid ||
       rsc->lfmt_cost_prefix_plane != rsc->plane ||
       rsc->lfmt_cost_prefix_width != rsc->plane_width ||
@@ -4106,6 +4274,7 @@ static RdResults lfmt_update_cost_and_weights(RestSearchCtxt *rsc,
   job.cost_rui = rui;
   job.cost_array = work_cost_array;
   job.cost_fill_stat_distortion = fill_stat_distortion;
+  job.cost_dist_params = *dist_params;
   job.cost_bits_none = bits_none;
   job.cost_bits_wienerns = bits_wienerns;
   job.cost_prefix = prefix;
@@ -4182,6 +4351,13 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
   const int64_t bits_wienerns =
       use_rate ? rsc->x->mode_costs.wienerns_restore_cost[1] : 0;
 
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  LfmtDistortionParams dist_params;
+  dist_params.num_feat = nsfilter_params->ncoeffs;
+  dist_params.tap_shift = nsfilter_params->nsfilter_config.prec_bits;
+  dist_params.tap_qstep = 1 << dist_params.tap_shift;
+
   RdResults results = { 0 };
   const int num_slots = (int)rsc->wienerns_stats->size;
   if (rsc->lfmt_nthreads > 1 && num_slots > 1) {
@@ -4189,7 +4365,7 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
     if (active > 1) {
       return lfmt_update_cost_and_weights(rsc, rui, work_cost_array,
                                           fill_stat_distortion, bits_none,
-                                          bits_wienerns, active);
+                                          bits_wienerns, active, &dist_params);
     }
   }
   int stat_slot = -1;
@@ -4198,8 +4374,8 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
     RstUnitStats *unit_stats_ptr = (RstUnitStats *)(unit_stats.pointer);
     LfmtUnitCost unit_cost;
     update_cost_one_unit(rsc, rui, unit_stats_ptr, stat_slot, bits_none,
-                         bits_wienerns, fill_stat_distortion, work_cost_array,
-                         &unit_cost);
+                         bits_wienerns, fill_stat_distortion, &dist_params,
+                         work_cost_array, &unit_cost);
     rd_results_add(&results, &unit_cost);
   }
   return results;

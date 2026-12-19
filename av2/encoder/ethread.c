@@ -167,6 +167,7 @@ static AVM_INLINE void row_mt_sync_wake_cond(
 typedef struct RowMtQosState {
   int active;
   int promoted;
+  int ineligible;
   qos_class_t saved_class;
   int saved_relqos;
 } RowMtQosState;
@@ -176,6 +177,7 @@ static _Thread_local RowMtQosState row_mt_qos;
 static AVM_INLINE void row_mt_qos_begin_row(void) {
   row_mt_qos.active = 1;
   row_mt_qos.promoted = 0;
+  row_mt_qos.ineligible = 0;
 }
 
 static AVM_INLINE void row_mt_qos_finish_row(void) {
@@ -184,16 +186,20 @@ static AVM_INLINE void row_mt_qos_finish_row(void) {
                                         row_mt_qos.saved_relqos);
     row_mt_qos.promoted = 0;
   }
+  row_mt_qos.ineligible = 0;
   row_mt_qos.active = 0;
 }
 
 // When row r is still behind the threshold registered by row r+1 and at least
 // one further successor row is queued behind it, temporarily promote the
 // producer thread off an efficiency core. The previous class is restored when
-// the row exits or aborts.
+// the row exits or aborts. Already-interactive/unspecified classes are cached
+// in row-local TLS so blocked publications avoid repeating the class query;
+// transient failures are retried on the next eligible publication.
 static AVM_INLINE void row_mt_qos_promote_if_blocked(
     AV2EncRowMultiThreadSync *row_mt_sync, int r) {
-  if (!row_mt_qos.active || row_mt_qos.promoted) return;
+  if (!row_mt_qos.active || row_mt_qos.promoted || row_mt_qos.ineligible)
+    return;
   const int rows = row_mt_sync->rows;
   int blocked_successors = 0;
   for (int row = r; row < rows; ++row) {
@@ -212,8 +218,10 @@ static AVM_INLINE void row_mt_qos_promote_if_blocked(
       0)
     return;
   if (saved_class == QOS_CLASS_UNSPECIFIED ||
-      (unsigned)saved_class >= (unsigned)QOS_CLASS_USER_INTERACTIVE)
+      (unsigned)saved_class >= (unsigned)QOS_CLASS_USER_INTERACTIVE) {
+    row_mt_qos.ineligible = 1;
     return;
+  }
   if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0) {
     row_mt_qos.saved_class = saved_class;
     row_mt_qos.saved_relqos = saved_relqos;

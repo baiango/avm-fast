@@ -5497,6 +5497,90 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
   rsc->rst_ref_pic_idx = best->temp_ref_idx;
 }
 
+// Banded construction of the ordinary (nonvirtual) chroma luma guide. Each
+// band computes phase-aligned output rows [row0, row1) directly from the true
+// source luma rows, using the same downsampling math as the serial helper.
+// Source luma remains read-only here, so bands can run concurrently; the caller
+// replicates the outer borders once after joining and before constructing the
+// virtual-line guide (which mutates and restores the source frame).
+#define LFMT_GUIDE_MIN_PIXELS_PER_WORKER (16 * 1024)
+
+static void lfmt_ds_luma_band(const uint16_t *src, int src_stride,
+                              uint16_t *dst, int dst_stride, int ds_type,
+                              int row0, int row1, int width_uv, int ss_x,
+                              int ss_y) {
+  if (ss_x && ss_y) {
+    if (ds_type == 1) {
+      for (int r = row0; r < row1; ++r) {
+        for (int c = 0; c < width_uv; ++c) {
+          dst[r * dst_stride + c] =
+              (src[2 * r * src_stride + 2 * c] +
+               src[(2 * r + 1) * src_stride + 2 * c]) >> 1;
+        }
+      }
+    } else if (ds_type == 2) {
+      for (int r = row0; r < row1; ++r) {
+        for (int c = 0; c < width_uv; ++c) {
+          dst[r * dst_stride + c] =
+              src[(1 + ss_y) * r * src_stride + (1 + ss_x) * c];
+        }
+      }
+    } else {
+      for (int r = row0; r < row1; ++r) {
+        for (int c = 0; c < width_uv; ++c) {
+          dst[r * dst_stride + c] =
+              (src[2 * r * src_stride + 2 * c] +
+               src[2 * r * src_stride + 2 * c + 1] +
+               src[(2 * r + 1) * src_stride + 2 * c] +
+               src[(2 * r + 1) * src_stride + 2 * c + 1]) >> 2;
+        }
+      }
+    }
+  } else {
+    for (int r = row0; r < row1; ++r) {
+      for (int c = 0; c < width_uv; ++c) {
+        dst[r * dst_stride + c] =
+            src[(1 + ss_y) * r * src_stride + (1 + ss_x) * c];
+      }
+    }
+  }
+}
+
+typedef struct LfmtGuideJob {
+  const uint16_t *src;
+  int src_stride;
+  uint16_t *dst;
+  int dst_stride;
+  int width_uv;
+  int height_uv;
+  int ds_type;
+  int ss_x;
+  int ss_y;
+  int active;
+} LfmtGuideJob;
+
+typedef struct LfmtGuideCtx {
+  LfmtGuideJob *job;
+  int worker_idx;
+} LfmtGuideCtx;
+
+static int lfmt_guide_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtGuideCtx *ctx = (LfmtGuideCtx *)arg1;
+  LfmtGuideJob *job = ctx->job;
+  const int idx = ctx->worker_idx;
+  const int row0 = (int)(((int64_t)job->height_uv * idx) / job->active);
+  const int row1 = (int)(((int64_t)job->height_uv * (idx + 1)) /
+                         job->active);
+  if (row0 < row1) {
+    lfmt_ds_luma_band(job->src, job->src_stride, job->dst, job->dst_stride,
+                      job->ds_type, row0, row1, job->width_uv, job->ss_x,
+                      job->ss_y);
+  }
+  return 1;
+}
+
 // Materializes the downsampled luma guides used by chroma restoration. Only
 // chroma search reads these (luma statistics and filtering are independent of
 // the cross-component luma guide), so non-monochrome pictures defer the two
@@ -5504,14 +5588,72 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
 static void materialize_chroma_guides(AV2_COMMON *cm, RestSearchCtxt *rsc) {
   if (cm->seq_params.monochrome || rsc->luma_stat_buf != NULL) return;
   const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
-  const int ns_luma_stride = dgd->widths[AVM_PLANE_U] + 2 * WIENERNS_UV_BRD;
+  const int width_uv = dgd->widths[AVM_PLANE_U];
+  const int height_uv = dgd->heights[AVM_PLANE_U];
+  const int ns_luma_stride = width_uv + 2 * WIENERNS_UV_BRD;
   uint16_t *luma = NULL;
   uint16_t *luma_virtual = NULL;
-  rsc->luma_stat_buf = wienerns_copy_luma_highbd(
-      cm, dgd->buffers[AVM_PLANE_Y], dgd->strides[AVM_PLANE_Y], &luma,
-      dgd->heights[AVM_PLANE_U], dgd->widths[AVM_PLANE_U], WIENERNS_UV_BRD,
-      ns_luma_stride);
-  rsc->luma_stat = luma;
+  int active = 0;
+  if (rsc->lfmt_nthreads > 1) {
+    const int64_t pixels = (int64_t)width_uv * height_uv;
+    int want =
+        (int)((pixels + LFMT_GUIDE_MIN_PIXELS_PER_WORKER - 1) /
+              LFMT_GUIDE_MIN_PIXELS_PER_WORKER);
+    if (want < 1) want = 1;
+    if (want > rsc->lfmt_nthreads) want = rsc->lfmt_nthreads;
+    if (want > height_uv) want = height_uv;
+    if (want > 1) active = want;
+  }
+  if (active > 1) {
+    assert(rsc->lfmt_workers != NULL);
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    uint16_t *ext_luma = NULL;
+    CHECK_MEM_ERROR(cm, ext_luma,
+                    avm_memalign(16, sizeof(uint16_t) *
+                                          (width_uv + 2 * WIENERNS_UV_BRD) *
+                                          (height_uv + 2 * WIENERNS_UV_BRD)));
+    luma = ext_luma + WIENERNS_UV_BRD * ns_luma_stride + WIENERNS_UV_BRD;
+    LfmtGuideJob job;
+    job.src = dgd->buffers[AVM_PLANE_Y];
+    job.src_stride = dgd->strides[AVM_PLANE_Y];
+    job.dst = luma;
+    job.dst_stride = ns_luma_stride;
+    job.width_uv = width_uv;
+    job.height_uv = height_uv;
+    job.ds_type = cm->seq_params.cfl_ds_filter_index;
+    job.ss_x = cm->seq_params.subsampling_x;
+    job.ss_y = cm->seq_params.subsampling_y;
+    job.active = active;
+    LfmtGuideCtx ctx[MAX_NUM_THREADS];
+    for (int i = 0; i < active; ++i) {
+      ctx[i].job = &job;
+      ctx[i].worker_idx = i;
+    }
+    for (int i = 1; i < active; ++i) {
+      AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+      worker->hook = lfmt_guide_worker_hook;
+      worker->data1 = &ctx[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    lfmt_guide_worker_hook(&ctx[0], NULL);
+    for (int i = 1; i < active; ++i) {
+      AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+      if (!winterface->sync(worker)) {
+        assert(0 && "AV2_LFMT worker failed");
+      }
+    }
+    av2_extend_frame(luma, width_uv, height_uv, ns_luma_stride,
+                     WIENERNS_UV_BRD, WIENERNS_UV_BRD);
+    rsc->luma_stat_buf = ext_luma;
+    rsc->luma_stat = luma;
+  } else {
+    rsc->luma_stat_buf = wienerns_copy_luma_highbd(
+        cm, dgd->buffers[AVM_PLANE_Y], dgd->strides[AVM_PLANE_Y], &luma,
+        height_uv, width_uv, WIENERNS_UV_BRD, ns_luma_stride);
+    rsc->luma_stat = luma;
+  }
+  // Join before virtual-line construction, which mutates and restores dgd.
   rsc->luma_buf = wienerns_copy_luma_with_virtual_lines(cm, &luma_virtual);
   rsc->luma = luma_virtual;
   rsc->luma_stride = ns_luma_stride;

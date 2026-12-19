@@ -75,6 +75,31 @@ static INLINE void diamond_sad_x4_accumulate_row(uint32x4_t *al,
   }
 }
 
+static INLINE void diamond_sad_x4_accumulate_row2(
+    uint32x4_t *al, uint32x4_t *ah, uint32x4_t *bl, uint32x4_t *bh,
+    const uint16_t *src, const uint16_t *ref0, const uint16_t *ref1,
+    int width) {
+  int x = 0;
+  for (; x + 16 <= width; x += 16) {
+    uint16x8_t sv = vld1q_u16(src + x);
+    *al = vpadalq_u16(*al, vabdq_u16(sv, vld1q_u16(ref0 + x)));
+    *bl = vpadalq_u16(*bl, vabdq_u16(sv, vld1q_u16(ref1 + x)));
+    sv = vld1q_u16(src + x + 8);
+    *ah = vpadalq_u16(*ah, vabdq_u16(sv, vld1q_u16(ref0 + x + 8)));
+    *bh = vpadalq_u16(*bh, vabdq_u16(sv, vld1q_u16(ref1 + x + 8)));
+  }
+  for (; x + 8 <= width; x += 8) {
+    const uint16x8_t sv = vld1q_u16(src + x);
+    *al = vpadalq_u16(*al, vabdq_u16(sv, vld1q_u16(ref0 + x)));
+    *bl = vpadalq_u16(*bl, vabdq_u16(sv, vld1q_u16(ref1 + x)));
+  }
+  if (x < width) {
+    const uint16x4_t sv = vld1_u16(src + x);
+    *al = vaddw_u16(*al, vabd_u16(sv, vld1_u16(ref0 + x)));
+    *bl = vaddw_u16(*bl, vabd_u16(sv, vld1_u16(ref1 + x)));
+  }
+}
+
 // Computes four raw SADs, retiring a lane once its partial sum reaches limit.
 // Retired lanes return a partial sum >= limit, which the caller's strict
 // "sad < bestsad" test can never accept; active lanes return the exact SAD.
@@ -186,6 +211,36 @@ static INLINE void diamond_sad_x4_bounded_neon(
         p2 += rstride;
         p3 += rstride;
       }
+    } else if (active == 3 || active == 5 || active == 6 || active == 9 ||
+               active == 10 || active == 12) {
+      uint32x4_t *al, *ah, *bl, *bh;
+      const uint16_t *ra, *rb;
+      switch (active) {
+        case 3:
+          al = &l0; ah = &h0; bl = &l1; bh = &h1; ra = p0; rb = p1; break;
+        case 5:
+          al = &l0; ah = &h0; bl = &l2; bh = &h2; ra = p0; rb = p2; break;
+        case 6:
+          al = &l1; ah = &h1; bl = &l2; bh = &h2; ra = p1; rb = p2; break;
+        case 9:
+          al = &l0; ah = &h0; bl = &l3; bh = &h3; ra = p0; rb = p3; break;
+        case 10:
+          al = &l1; ah = &h1; bl = &l3; bh = &h3; ra = p1; rb = p3; break;
+        default:
+          al = &l2; ah = &h2; bl = &l3; bh = &h3; ra = p2; rb = p3; break;
+      }
+      const uint16_t *sp2 = sp;
+      for (int r = 0; r < chunk; ++r) {
+        diamond_sad_x4_accumulate_row2(al, ah, bl, bh, sp2, ra, rb, width);
+        sp2 += sstride;
+        ra += rstride;
+        rb += rstride;
+      }
+      sp = sp2;
+      p0 += chunk * rstride;
+      p1 += chunk * rstride;
+      p2 += chunk * rstride;
+      p3 += chunk * rstride;
     } else {
       for (int r = 0; r < chunk; ++r) {
         if (active & 1)
@@ -487,13 +542,13 @@ static INLINE void diamond_sad_x4(
 typedef struct {
   FULLPEL_MV mv;
   unsigned int sad;
-  // sad is only a lower bound on the true SAD when bounded is set. Such an
-  // entry may only reject probes whose cutoff is at most sad.
-  int bounded;
 } DIAMOND_SAD_CACHE_ENTRY;
 typedef struct {
   DIAMOND_SAD_CACHE_ENTRY entries[DIAMOND_SAD_CACHE_ENTRIES];
   unsigned int valid_bits;
+  // Entry sad is only a lower bound on the true SAD when its bounded bit is
+  // set. Such an entry may only reject probes whose cutoff is at most sad.
+  unsigned int bounded_bits;
 } DIAMOND_SAD_CACHE;
 
 static INLINE int mvsad_err_cost(const FULLPEL_MV mv,
@@ -506,33 +561,72 @@ static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
          (DIAMOND_SAD_CACHE_ENTRIES - 1);
 }
 
-static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
-                                        const FULLPEL_MV *mv,
-                                        unsigned int limit,
-                                        unsigned int *sad, int *exact) {
-  const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+static INLINE void diamond_sad_cache_slots(const FULLPEL_MV mvs[4], int n,
+                                           unsigned int slots[4]) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  if (n == 4) {
+    const uint32x4x2_t rc = vld2q_u32((const uint32_t *)mvs);
+    const uint32x4_t h =
+        veorq_u32(vmulq_u32(rc.val[0], vdupq_n_u32(73856093u)),
+                  vmulq_u32(rc.val[1], vdupq_n_u32(19349663u)));
+    const uint32x4_t mixed =
+        veorq_u32(veorq_u32(h, vshrq_n_u32(h, 8)),
+                  veorq_u32(vshrq_n_u32(h, 16), vshrq_n_u32(h, 24)));
+    vst1q_u32(slots, vandq_u32(
+                         mixed, vdupq_n_u32(DIAMOND_SAD_CACHE_ENTRIES - 1)));
+    return;
+  }
+#endif
+  for (int j = 0; j < n; j++)
+    slots[j] = diamond_sad_cache_hash(mvs[j].row, mvs[j].col);
+}
+
+static INLINE int diamond_sad_cache_get_slot(const DIAMOND_SAD_CACHE *cache,
+                                             const FULLPEL_MV *mv,
+                                             unsigned int slot,
+                                             unsigned int limit,
+                                             unsigned int *sad, int *exact) {
   if ((cache->valid_bits & (1u << slot)) == 0) return 0;
   const DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
   if (entry->mv.row == mv->row && entry->mv.col == mv->col) {
     // A truncated partial sum can only prove that the true SAD is at least
     // entry->sad, so it answers cutoffs at or below that lower bound.
-    if (entry->bounded && limit > entry->sad) return 0;
+    const unsigned int bounded = (cache->bounded_bits >> slot) & 1u;
+    if (bounded && limit > entry->sad) return 0;
     *sad = entry->sad;
-    if (exact) *exact = !entry->bounded;
+    if (exact) *exact = !bounded;
     return 1;
   }
   return 0;
+}
+
+static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
+                                        const FULLPEL_MV *mv,
+                                        unsigned int limit,
+                                        unsigned int *sad, int *exact) {
+  const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+  return diamond_sad_cache_get_slot(cache, mv, slot, limit, sad, exact);
+}
+
+static INLINE void diamond_sad_cache_put_slot(DIAMOND_SAD_CACHE *cache,
+                                              const FULLPEL_MV *mv,
+                                              unsigned int slot,
+                                              unsigned int sad, int bounded) {
+  DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
+  entry->mv = *mv;
+  entry->sad = sad;
+  if (bounded)
+    cache->bounded_bits |= 1u << slot;
+  else
+    cache->bounded_bits &= ~(1u << slot);
+  cache->valid_bits |= 1u << slot;
 }
 
 static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
                                          const FULLPEL_MV *mv,
                                          unsigned int sad, int bounded) {
   const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
-  DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
-  entry->mv = *mv;
-  entry->sad = sad;
-  entry->bounded = bounded;
-  cache->valid_bits |= 1u << slot;
+  diamond_sad_cache_put_slot(cache, mv, slot, sad, bounded);
 }
 
 // Evaluates n (1..4) unmasked probe MVs, replaying raw SADs cached from
@@ -540,27 +634,56 @@ static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
 // with a lower-bound tag so they can still reject probes with an equal or
 // smaller cutoff. Returned values for each lane preserve the original
 // comparison semantics against limit.
+static const unsigned char diamond_miss_order[16][4] = {
+  { 0, 1, 2, 3 },
+  { 1, 2, 3, 0 },
+  { 0, 2, 3, 0 },
+  { 2, 3, 0, 0 },
+  { 0, 1, 3, 0 },
+  { 1, 3, 0, 0 },
+  { 0, 3, 0, 0 },
+  { 3, 0, 0, 0 },
+  { 0, 1, 2, 0 },
+  { 1, 2, 0, 0 },
+  { 0, 2, 0, 0 },
+  { 2, 0, 0, 0 },
+  { 0, 1, 0, 0 },
+  { 1, 0, 0, 0 },
+  { 0, 0, 0, 0 },
+  { 0, 0, 0, 0 }
+};
+
 static INLINE void diamond_sad_cached_group(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const uint16_t *src,
     int src_stride, const uint16_t *const refs[4], int ref_stride,
     const FULLPEL_MV mvs[4], unsigned int sads[4], unsigned int limit,
     int use_bounded, int skip, int width, int height,
-    DIAMOND_SAD_CACHE *cache, int n) {
-  int hit[4];
+    DIAMOND_SAD_CACHE *cache, int n, unsigned int *priced_mask,
+    unsigned int priced_cost[4]) {
   int exact_hit[4];
   unsigned int lane_limits[4];
+  unsigned int slots[4];
   int hits = 0;
+  unsigned int hit_bits = 0;
   unsigned int cut = limit;
+  *priced_mask = 0;
+  diamond_sad_cache_slots(mvs, n, slots);
   for (int j = 0; j < n; j++) {
     lane_limits[j] = cut;
     int exact = 0;
-    hit[j] = diamond_sad_cache_get(cache, &mvs[j], cut, &sads[j], &exact);
-    exact_hit[j] = hit[j] && (exact || sads[j] < cut);
-    if (hit[j]) hits++;
+    const int hit = diamond_sad_cache_get_slot(cache, &mvs[j], slots[j], cut,
+                                               &sads[j], &exact);
+    exact_hit[j] = hit && (exact || sads[j] < cut);
+    if (hit) {
+      hits++;
+      hit_bits |= 1u << j;
+    }
     if (exact_hit[j] && sads[j] < cut) {
       const unsigned int total =
           sads[j] +
           (unsigned int)mvsad_err_cost(mvs[j], &ms_params->mv_cost_params);
+      priced_cost[j] = total;
+      *priced_mask |= 1u << j;
       if (total < cut) cut = total;
     }
   }
@@ -589,19 +712,20 @@ static INLINE void diamond_sad_cached_group(
 #endif
     for (int j = 0; j < n; j++) {
       const int bounded = n >= 2 && use_bounded && sads[j] >= limit;
-      diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
+      diamond_sad_cache_put_slot(cache, &mvs[j], slots[j], sads[j], bounded);
     }
     return;
   }
   int miss[4];
   unsigned int miss_limits[4];
-  int nmiss = 0;
-  for (int j = 0; j < n; j++) {
-    if (!hit[j]) {
-      miss[nmiss] = j;
-      miss_limits[nmiss] = lane_limits[j];
-      nmiss++;
-    }
+  const int nmiss = n - hits;
+  const unsigned int full_hits =
+      hit_bits | (0xFu & ~((1u << n) - 1u));
+  const unsigned char *const order = diamond_miss_order[full_hits];
+  for (int k = 0; k < nmiss; ++k) {
+    const int j = order[k];
+    miss[k] = j;
+    miss_limits[k] = lane_limits[j];
   }
   unsigned int msads[4];
   if (nmiss == 1) {
@@ -647,7 +771,7 @@ static INLINE void diamond_sad_cached_group(
     const int j = miss[k];
     sads[j] = msads[k];
     const int bounded = use_bounded && sads[j] >= miss_limits[k];
-    diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
+    diamond_sad_cache_put_slot(cache, &mvs[j], slots[j], sads[j], bounded);
   }
 }
 
@@ -656,10 +780,11 @@ static INLINE void diamond_sad_x4_cached(
     int src_stride, const uint16_t *const refs[4], int ref_stride,
     const FULLPEL_MV mvs[4], unsigned int sads[4], unsigned int limit,
     int use_bounded, int skip, int width, int height,
-    DIAMOND_SAD_CACHE *cache) {
+    DIAMOND_SAD_CACHE *cache, unsigned int *priced_mask,
+    unsigned int priced_cost[4]) {
   diamond_sad_cached_group(ms_params, src, src_stride, refs, ref_stride, mvs,
                            sads, limit, use_bounded, skip, width, height,
-                           cache, 4);
+                           cache, 4, priced_mask, priced_cost);
 }
 
 static INLINE void init_ms_buffers(MSBuffers *ms_buffers, const MACROBLOCK *x) {
@@ -2474,14 +2599,15 @@ static INLINE void init_diamond_search_start(
   }
 }
 
-static INLINE void diamond_sad_consider(unsigned int raw, const FULLPEL_MV *mv,
-                                        const MV_COST_PARAMS *mv_cost_params,
-                                        unsigned int *bestsad, int *best_site,
-                                        int site_idx,
-                                        unsigned int *second_best) {
+static INLINE void diamond_sad_consider_priced(
+    unsigned int raw, const FULLPEL_MV *mv,
+    const MV_COST_PARAMS *mv_cost_params, unsigned int *bestsad,
+    int *best_site, int site_idx, unsigned int *second_best, int priced,
+    unsigned int priced_cost) {
   if (raw < *bestsad) {
     const unsigned int thissad =
-        raw + (unsigned int)mvsad_err_cost(*mv, mv_cost_params);
+        priced ? priced_cost
+               : raw + (unsigned int)mvsad_err_cost(*mv, mv_cost_params);
     if (thissad < *bestsad) {
       *second_best = *bestsad;
       *bestsad = thissad;
@@ -2494,6 +2620,15 @@ static INLINE void diamond_sad_consider(unsigned int raw, const FULLPEL_MV *mv,
   }
 }
 
+static INLINE void diamond_sad_consider(unsigned int raw, const FULLPEL_MV *mv,
+                                        const MV_COST_PARAMS *mv_cost_params,
+                                        unsigned int *bestsad, int *best_site,
+                                        int site_idx,
+                                        unsigned int *second_best) {
+  diamond_sad_consider_priced(raw, mv, mv_cost_params, bestsad, best_site,
+                              site_idx, second_best, 0, 0);
+}
+
 static INLINE void diamond_sad_apply_group(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const uint16_t *src,
     int src_stride, const uint16_t *const refs[4], int ref_stride,
@@ -2501,10 +2636,12 @@ static INLINE void diamond_sad_apply_group(
     int *best_site, unsigned int *second_best, int use_bounded, int skip,
     int width, int height, DIAMOND_SAD_CACHE *cache) {
   unsigned int sads[4];
+  unsigned int priced_mask = 0;
+  unsigned int priced_cost[4];
   if (cache) {
     diamond_sad_cached_group(ms_params, src, src_stride, refs, ref_stride, mvs,
                              sads, *bestsad, use_bounded, skip, width, height,
-                             cache, n);
+                             cache, n, &priced_mask, priced_cost);
   } else if (n == 4) {
     diamond_sad_x4(ms_params, src, src_stride, refs, ref_stride, sads,
                    *bestsad, use_bounded, skip, width, height);
@@ -2520,8 +2657,9 @@ static INLINE void diamond_sad_apply_group(
     return;
   }
   for (int k = 0; k < n; k++) {
-    diamond_sad_consider(sads[k], &mvs[k], &ms_params->mv_cost_params, bestsad,
-                         best_site, idxs[k], second_best);
+    diamond_sad_consider_priced(sads[k], &mvs[k], &ms_params->mv_cost_params,
+                                bestsad, best_site, idxs[k], second_best,
+                                (priced_mask >> k) & 1, priced_cost[k]);
   }
 }
 
@@ -2731,6 +2869,8 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
         uint16_t const *block_offset[4];
         FULLPEL_MV group_mv[4];
         unsigned int sads[4];
+        unsigned int priced_mask = 0;
+        unsigned int priced_cost[4];
 
         for (j = 0; j < 4; j++) {
           block_offset[j] = best_address + site[idx + j].offset;
@@ -2742,7 +2882,7 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
                                 ref_stride, group_mv, sads, bestsad,
                                 sad_use_bounded, sad_skip, sad_bw, sad_bh,
-                                sad_cache);
+                                sad_cache, &priced_mask, priced_cost);
         } else {
           diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
                          ref_stride, sads, bestsad, sad_use_bounded, sad_skip,
@@ -2762,8 +2902,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
               best_mv->row + site[idx + j].mv.row,
               best_mv->col + site[idx + j].mv.col
             };
-            diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
-                                 &best_site, idx + j, &second_best);
+            diamond_sad_consider_priced(sads[j], &this_mv, mv_cost_params,
+                                        &bestsad, &best_site, idx + j,
+                                        &second_best, (priced_mask >> j) & 1,
+                                        priced_cost[j]);
           } else if (sads[j] < second_best) {
             second_best = sads[j];
           }
@@ -2808,11 +2950,13 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                 best_mv->col + site[idx + j].mv.col * prec_multiplier;
           }
 
+          unsigned int priced_mask = 0;
+          unsigned int priced_cost[4];
           if (cacheable) {
             diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
                                   ref_stride, group_mv, sads, bestsad,
                                   sad_use_bounded, sad_skip, sad_bw, sad_bh,
-                                  sad_cache);
+                                  sad_cache, &priced_mask, priced_cost);
           } else {
             diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
                            ref_stride, sads, bestsad, sad_use_bounded,
@@ -2832,8 +2976,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                 best_mv->row + site[idx + j].mv.row * prec_multiplier,
                 best_mv->col + site[idx + j].mv.col * prec_multiplier
               };
-              diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
-                                   &best_site, idx + j, &second_best);
+              diamond_sad_consider_priced(sads[j], &this_mv, mv_cost_params,
+                                          &bestsad, &best_site, idx + j,
+                                          &second_best, (priced_mask >> j) & 1,
+                                          priced_cost[j]);
             } else if (sads[j] < second_best) {
               second_best = sads[j];
             }
@@ -2874,11 +3020,13 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
             group_mv[j].col = best_mv->col + col;
           }
 
+          unsigned int priced_mask = 0;
+          unsigned int priced_cost[4];
           if (cacheable) {
             diamond_sad_x4_cached(ms_params, src_buf, src_stride, block_offset,
                                   ref_stride, group_mv, sads, bestsad,
                                   sad_use_bounded, sad_skip, sad_bw, sad_bh,
-                                  sad_cache);
+                                  sad_cache, &priced_mask, priced_cost);
           } else {
             diamond_sad_x4(ms_params, src_buf, src_stride, block_offset,
                            ref_stride, sads, bestsad, sad_use_bounded,
@@ -2898,8 +3046,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                 best_mv->row + (site[idx + j].mv.row * prec_multiplier),
                 best_mv->col + (site[idx + j].mv.col * prec_multiplier)
               };
-              diamond_sad_consider(sads[j], &this_mv, mv_cost_params, &bestsad,
-                                   &best_site, idx + j, &second_best);
+              diamond_sad_consider_priced(sads[j], &this_mv, mv_cost_params,
+                                          &bestsad, &best_site, idx + j,
+                                          &second_best, (priced_mask >> j) & 1,
+                                          priced_cost[j]);
             } else if (sads[j] < second_best) {
               second_best = sads[j];
             }
@@ -2950,11 +3100,14 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
           batch_count++;
           if (batch_count == 4) {
             unsigned int sads[4];
+            unsigned int priced_mask = 0;
+            unsigned int priced_cost[4];
             if (cacheable) {
               diamond_sad_x4_cached(ms_params, src->buf, src->stride,
                                     batch_addr, ref_stride, batch_mv, sads,
                                     bestsad, sad_use_bounded, sad_skip,
-                                    sad_bw, sad_bh, sad_cache);
+                                    sad_bw, sad_bh, sad_cache, &priced_mask,
+                                    priced_cost);
             } else {
               diamond_sad_x4(ms_params, src->buf, src->stride, batch_addr,
                              ref_stride, sads, bestsad, sad_use_bounded,
@@ -2971,8 +3124,10 @@ static int diamond_search_sad(const DIAMOND_SEARCH_START *start,
                     get_mv_from_fullmv(&mv),
                     ms_params->mv_cost_params.pb_mv_precision));
                 if (sads[k] < bestsad) {
-                  diamond_sad_consider(sads[k], &mv, mv_cost_params, &bestsad,
-                                       &best_site, batch_idx[k], &second_best);
+                  diamond_sad_consider_priced(
+                      sads[k], &mv, mv_cost_params, &bestsad, &best_site,
+                      batch_idx[k], &second_best, (priced_mask >> k) & 1,
+                      priced_cost[k]);
                 } else if (sads[k] < second_best) {
                   second_best = sads[k];
                 }
@@ -3120,6 +3275,7 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
   init_diamond_search_start(start_mv, ms_params, &start);
   DIAMOND_SAD_CACHE sad_cache;
   sad_cache.valid_bits = 0;
+  sad_cache.bounded_bits = 0;
   int bestsme =
       diamond_search_sad(&start, ms_params, step_param, &n, best_mv,
                          second_best_mv, &sad_cache);
@@ -4399,10 +4555,13 @@ static INLINE void subpel_moment_acc_init(SubpelMomentAcc *a) {
 
 static INLINE void subpel_moment_acc_flush(SubpelMomentAcc *a) {
   a->sum64 = vaddq_s64(a->sum64, vpaddlq_s32(a->sum32));
-  a->sse64 =
-      vaddq_u64(a->sse64, vpaddlq_u32(vreinterpretq_u32_s32(a->sq0)));
-  a->sse64 =
-      vaddq_u64(a->sse64, vpaddlq_u32(vreinterpretq_u32_s32(a->sq1)));
+  // At 32 pending vectors each word lane is at most 64 * 4095^2 and an
+  // adjacent pair is at most 128 * 4095^2 = 2146435200 < 2^31, so adding the
+  // two square vectors as unsigned words before the widening pairwise sum is
+  // exact. Revisit the cadence bound if the flush threshold changes.
+  const uint32x4_t sq = vaddq_u32(vreinterpretq_u32_s32(a->sq0),
+                                  vreinterpretq_u32_s32(a->sq1));
+  a->sse64 = vaddq_u64(a->sse64, vpaddlq_u32(sq));
   a->sum32 = vdupq_n_s32(0);
   a->sq0 = vdupq_n_s32(0);
   a->sq1 = vdupq_n_s32(0);
@@ -4414,6 +4573,27 @@ static INLINE void subpel_moment_acc_add8(SubpelMomentAcc *a, int16x8_t d) {
   a->sq0 = vmlal_s16(a->sq0, vget_low_s16(d), vget_low_s16(d));
   a->sq1 = vmlal_high_s16(a->sq1, d, d);
   if (++a->pending == 32) subpel_moment_acc_flush(a);
+}
+
+// Adds one vector of residuals without the per-vector flush check. The caller
+// widens at a column-strip boundary and guarantees at most 128 additions per
+// signed square lane (128 * 4095^2 < 2^31).
+static INLINE void subpel_moment_acc_add8_unchecked(SubpelMomentAcc *a,
+                                                    int16x8_t d) {
+  a->sum32 = vpadalq_s16(a->sum32, d);
+  a->sq0 = vmlal_s16(a->sq0, vget_low_s16(d), vget_low_s16(d));
+  a->sq1 = vmlal_high_s16(a->sq1, d, d);
+}
+
+static INLINE void subpel_moment_acc_merge(SubpelMomentAcc *dst,
+                                           const SubpelMomentAcc *src) {
+  dst->sum32 = vaddq_s32(dst->sum32, src->sum32);
+  dst->sq0 = vreinterpretq_s32_u32(
+      vaddq_u32(vreinterpretq_u32_s32(dst->sq0),
+                vreinterpretq_u32_s32(src->sq0)));
+  dst->sq1 = vreinterpretq_s32_u32(
+      vaddq_u32(vreinterpretq_u32_s32(dst->sq1),
+                vreinterpretq_u32_s32(src->sq1)));
 }
 
 static INLINE void subpel_moment_acc_add4(SubpelMomentAcc *a, int16x4_t d) {
@@ -4544,16 +4724,39 @@ static INLINE void estimated_pref_error_halfpel_lr(
   store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
 }
 
-// Computes both opposite half-pixel vertical probes at an integer center in
-// one pass over the reference rows: top predicts
+// Computes all four opposite half-pixel cardinal probes at an integer center
+// in one pass over the source rows. Left predicts (ref[j - 1] + ref[j] + 1) >>
+// 1 and right predicts (ref[j] + ref[j + 1] + 1) >> 1; top predicts
 // (ref[i - 1][j] + ref[i][j] + 1) >> 1 and bottom predicts
 // (ref[i][j] + ref[i + 1][j] + 1) >> 1. These are exactly the two-stage
-// bilinear roundings of the scalar sub-pixel variance path for xoffset 0,
-// yoffset 4. Moments are returned top-first.
-static INLINE void estimated_pref_error_halfpel_ud(
+// bilinear roundings of the scalar sub-pixel variance path for the four
+// cardinal half-pel offsets. Moments are returned left/right/top/bottom.
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+static INLINE void subpel_moment_acc_add_lrud8(
+    SubpelMomentAcc *acc_l, SubpelMomentAcc *acc_r, SubpelMomentAcc *acc_t,
+    SubpelMomentAcc *acc_u, uint16x8_t sv, uint16x8_t rc, uint16x8_t left,
+    uint16x8_t right, uint16x8_t rp, uint16x8_t rn) {
+  const int16x8_t dl = vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(left, rc)),
+                                 vreinterpretq_s16_u16(sv));
+  const int16x8_t dr =
+      vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(rc, right)),
+                vreinterpretq_s16_u16(sv));
+  const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(rp, rc)),
+                                 vreinterpretq_s16_u16(sv));
+  const int16x8_t du = vsubq_s16(vreinterpretq_s16_u16(vrhaddq_u16(rc, rn)),
+                                 vreinterpretq_s16_u16(sv));
+  subpel_moment_acc_add8(acc_l, dl);
+  subpel_moment_acc_add8(acc_r, dr);
+  subpel_moment_acc_add8(acc_t, dt);
+  subpel_moment_acc_add8(acc_u, du);
+}
+#endif
+
+static INLINE void estimated_pref_error_halfpel_lrud(
     const MV *this_mv, const SUBPEL_SEARCH_VAR_PARAMS *var_params, int bd,
-    unsigned int *var_t, unsigned int *sse_t, unsigned int *var_u,
-    unsigned int *sse_u) {
+    unsigned int *var_l, unsigned int *sse_l, unsigned int *var_r,
+    unsigned int *sse_r, unsigned int *var_t, unsigned int *sse_t,
+    unsigned int *var_u, unsigned int *sse_u) {
   const MSBuffers *ms_buffers = &var_params->ms_buffers;
   const uint16_t *src = ms_buffers->src->buf;
   const uint16_t *ref = get_buf_from_mv(ms_buffers->ref, *this_mv);
@@ -4562,18 +4765,30 @@ static INLINE void estimated_pref_error_halfpel_ud(
   const int w = var_params->w;
   const int h = var_params->h;
   const int area = w * h;
+  int64_t sum_l = 0;
+  int64_t sum_r = 0;
   int64_t sum_t = 0;
   int64_t sum_u = 0;
+  uint64_t sse_l_long = 0;
+  uint64_t sse_r_long = 0;
   uint64_t sse_t_long = 0;
   uint64_t sse_u_long = 0;
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  SubpelMomentAcc acc_l;
+  SubpelMomentAcc acc_r;
   SubpelMomentAcc acc_t;
   SubpelMomentAcc acc_u;
+  subpel_moment_acc_init(&acc_l);
+  subpel_moment_acc_init(&acc_r);
   subpel_moment_acc_init(&acc_t);
   subpel_moment_acc_init(&acc_u);
+  int64_t tail_sum_l = 0;
+  int64_t tail_sum_r = 0;
   int64_t tail_sum_t = 0;
   int64_t tail_sum_u = 0;
+  uint64_t tail_sse_l = 0;
+  uint64_t tail_sse_r = 0;
   uint64_t tail_sse_t = 0;
   uint64_t tail_sse_u = 0;
   const int w8 = w & ~7;
@@ -4584,27 +4799,46 @@ static INLINE void estimated_pref_error_halfpel_ud(
     const uint16_t *rc = ref + i * ref_stride;
     const uint16_t *rn = ref + (i + 1) * ref_stride;
     int j = 0;
-    for (; j < w8; j += 8) {
-      const uint16x8_t sv = vld1q_u16(s + j);
-      const uint16x8_t rcv = vld1q_u16(rc + j);
-      const int16x8_t dt = vsubq_s16(
-          vreinterpretq_s16_u16(vrhaddq_u16(vld1q_u16(rp + j), rcv)),
-          vreinterpretq_s16_u16(sv));
-      const int16x8_t du = vsubq_s16(
-          vreinterpretq_s16_u16(vrhaddq_u16(rcv, vld1q_u16(rn + j))),
-          vreinterpretq_s16_u16(sv));
-      subpel_moment_acc_add8(&acc_t, dt);
-      subpel_moment_acc_add8(&acc_u, du);
+    if (w8 > 0) {
+      uint16x8_t rc_prev = vld1q_u16(rc);
+      uint16x8_t rc_cur = rc_prev;
+      while (j + 16 <= w8) {
+        const uint16x8_t rc_next = vld1q_u16(rc + j + 8);
+        const uint16x8_t left =
+            (j == 0) ? vld1q_u16(rc - 1) : vextq_u16(rc_prev, rc_cur, 7);
+        const uint16x8_t right = vextq_u16(rc_cur, rc_next, 1);
+        subpel_moment_acc_add_lrud8(
+            &acc_l, &acc_r, &acc_t, &acc_u, vld1q_u16(s + j), rc_cur, left,
+            right, vld1q_u16(rp + j), vld1q_u16(rn + j));
+        rc_prev = rc_cur;
+        rc_cur = rc_next;
+        j += 8;
+      }
+      const uint16x8_t left =
+          (j == 0) ? vld1q_u16(rc - 1) : vextq_u16(rc_prev, rc_cur, 7);
+      const uint16x8_t right = vld1q_u16(rc + j + 1);
+      subpel_moment_acc_add_lrud8(
+          &acc_l, &acc_r, &acc_t, &acc_u, vld1q_u16(s + j), rc_cur, left,
+          right, vld1q_u16(rp + j), vld1q_u16(rn + j));
+      j += 8;
     }
     if (w & 4) {
       const uint16x4_t sv = vld1_u16(s + j);
       const uint16x4_t rcv = vld1_u16(rc + j);
+      const int16x4_t dl = vsub_s16(
+          vreinterpret_s16_u16(vrhadd_u16(vld1_u16(rc + j - 1), rcv)),
+          vreinterpret_s16_u16(sv));
+      const int16x4_t dr = vsub_s16(
+          vreinterpret_s16_u16(vrhadd_u16(rcv, vld1_u16(rc + j + 1))),
+          vreinterpret_s16_u16(sv));
       const int16x4_t dt = vsub_s16(
           vreinterpret_s16_u16(vrhadd_u16(vld1_u16(rp + j), rcv)),
           vreinterpret_s16_u16(sv));
       const int16x4_t du = vsub_s16(
           vreinterpret_s16_u16(vrhadd_u16(rcv, vld1_u16(rn + j))),
           vreinterpret_s16_u16(sv));
+      subpel_moment_acc_add4(&acc_l, dl);
+      subpel_moment_acc_add4(&acc_r, dr);
       subpel_moment_acc_add4(&acc_t, dt);
       subpel_moment_acc_add4(&acc_u, du);
       j += 4;
@@ -4612,18 +4846,30 @@ static INLINE void estimated_pref_error_halfpel_ud(
     for (; j < w; ++j) {
       const int sv = s[j];
       const int rcj = rc[j];
+      const int dl = ((rc[j - 1] + rcj + 1) >> 1) - sv;
+      const int dr = ((rcj + rc[j + 1] + 1) >> 1) - sv;
       const int dt = ((rp[j] + rcj + 1) >> 1) - sv;
       const int du = ((rcj + rn[j] + 1) >> 1) - sv;
+      tail_sum_l += dl;
+      tail_sum_r += dr;
       tail_sum_t += dt;
       tail_sum_u += du;
+      tail_sse_l += (uint64_t)((int64_t)dl * dl);
+      tail_sse_r += (uint64_t)((int64_t)dr * dr);
       tail_sse_t += (uint64_t)((int64_t)dt * dt);
       tail_sse_u += (uint64_t)((int64_t)du * du);
     }
   }
+  subpel_moment_acc_flush(&acc_l);
+  subpel_moment_acc_flush(&acc_r);
   subpel_moment_acc_flush(&acc_t);
   subpel_moment_acc_flush(&acc_u);
+  sum_l = subpel_moment_acc_sum(&acc_l) + tail_sum_l;
+  sum_r = subpel_moment_acc_sum(&acc_r) + tail_sum_r;
   sum_t = subpel_moment_acc_sum(&acc_t) + tail_sum_t;
   sum_u = subpel_moment_acc_sum(&acc_u) + tail_sum_u;
+  sse_l_long = subpel_moment_acc_sse(&acc_l) + tail_sse_l;
+  sse_r_long = subpel_moment_acc_sse(&acc_r) + tail_sse_r;
   sse_t_long = subpel_moment_acc_sse(&acc_t) + tail_sse_t;
   sse_u_long = subpel_moment_acc_sse(&acc_u) + tail_sse_u;
 #else
@@ -4635,15 +4881,23 @@ static INLINE void estimated_pref_error_halfpel_ud(
     for (int j = 0; j < w; ++j) {
       const int sv = s[j];
       const int rcj = rc[j];
+      const int dl = ((rc[j - 1] + rcj + 1) >> 1) - sv;
+      const int dr = ((rcj + rc[j + 1] + 1) >> 1) - sv;
       const int dt = ((rp[j] + rcj + 1) >> 1) - sv;
       const int du = ((rcj + rn[j] + 1) >> 1) - sv;
+      sum_l += dl;
+      sum_r += dr;
       sum_t += dt;
       sum_u += du;
+      sse_l_long += (uint64_t)((int64_t)dl * dl);
+      sse_r_long += (uint64_t)((int64_t)dr * dr);
       sse_t_long += (uint64_t)((int64_t)dt * dt);
       sse_u_long += (uint64_t)((int64_t)du * du);
     }
   }
 #endif
+  store_subpel_bilinear_variance(bd, sse_l_long, sum_l, area, sse_l, var_l);
+  store_subpel_bilinear_variance(bd, sse_r_long, sum_r, area, sse_r, var_r);
   store_subpel_bilinear_variance(bd, sse_t_long, sum_t, area, sse_t, var_t);
   store_subpel_bilinear_variance(bd, sse_u_long, sum_u, area, sse_u, var_u);
 }
@@ -4687,21 +4941,64 @@ static __attribute__((noinline)) int estimated_pref_error_bilinear2d(
   int64_t tail_sum = 0;
   uint64_t tail_sse = 0;
   int j = 0;
-  for (; j + 8 <= w; j += 8) {
+  for (; j + 16 <= w; j += 16) {
+    const uint16_t *r0 = ref + j;
+    const uint16x8_t a0 = vld1q_u16(r0);
+    const uint16x8_t b0 = vld1q_u16(r0 + 8);
+    uint16x8_t prev0 = bilinear_phase8_u16(
+        a0, vextq_u16(a0, b0, 1), fx0, fx1, xhalf);
+    uint16x8_t prev1 = bilinear_phase8_u16(
+        b0, vld1q_u16(r0 + 9), fx0, fx1, xhalf);
+    for (int i0 = 0; i0 < h; i0 += 128) {
+      SubpelMomentAcc acc1;
+      subpel_moment_acc_init(&acc1);
+      const int iend = AVMMIN(i0 + 128, h);
+      for (int i = i0 + 1; i <= iend; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const uint16x8_t a = vld1q_u16(r);
+        const uint16x8_t b = vld1q_u16(r + 8);
+        const uint16x8_t cur0 = bilinear_phase8_u16(
+            a, vextq_u16(a, b, 1), fx0, fx1, xhalf);
+        const uint16x8_t cur1 = bilinear_phase8_u16(
+            b, vld1q_u16(r + 9), fx0, fx1, xhalf);
+        const uint16x8_t pr0 =
+            bilinear_phase8_u16(prev0, cur0, fy0, fy1, yhalf);
+        const uint16x8_t pr1 =
+            bilinear_phase8_u16(prev1, cur1, fy0, fy1, yhalf);
+        const uint16_t *s = src + (i - 1) * src_stride + j;
+        const int16x8_t d0 = vsubq_s16(
+            vreinterpretq_s16_u16(pr0), vreinterpretq_s16_u16(vld1q_u16(s)));
+        const int16x8_t d1 = vsubq_s16(vreinterpretq_s16_u16(pr1),
+                                       vreinterpretq_s16_u16(vld1q_u16(s + 8)));
+        subpel_moment_acc_add8_unchecked(&acc, d0);
+        subpel_moment_acc_add8_unchecked(&acc1, d1);
+        prev0 = cur0;
+        prev1 = cur1;
+      }
+      subpel_moment_acc_merge(&acc, &acc1);
+      subpel_moment_acc_flush(&acc);
+    }
+  }
+  if (j + 8 <= w) {
     const uint16_t *r0 = ref + j;
     uint16x8_t prev = bilinear_phase8_u16(
         vld1q_u16(r0), vld1q_u16(r0 + 1), fx0, fx1, xhalf);
-    for (int i = 1; i <= h; ++i) {
-      const uint16_t *r = ref + i * ref_stride + j;
-      const uint16x8_t cur = bilinear_phase8_u16(
-          vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
-      const uint16x8_t pr = bilinear_phase8_u16(prev, cur, fy0, fy1, yhalf);
-      const int16x8_t d = vsubq_s16(
-          vreinterpretq_s16_u16(pr),
-          vreinterpretq_s16_u16(vld1q_u16(src + (i - 1) * src_stride + j)));
-      subpel_moment_acc_add8(&acc, d);
-      prev = cur;
+    for (int i0 = 0; i0 < h; i0 += 128) {
+      const int iend = AVMMIN(i0 + 128, h);
+      for (int i = i0 + 1; i <= iend; ++i) {
+        const uint16_t *r = ref + i * ref_stride + j;
+        const uint16x8_t cur = bilinear_phase8_u16(
+            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+        const uint16x8_t pr = bilinear_phase8_u16(prev, cur, fy0, fy1, yhalf);
+        const int16x8_t d = vsubq_s16(
+            vreinterpretq_s16_u16(pr),
+            vreinterpretq_s16_u16(vld1q_u16(src + (i - 1) * src_stride + j)));
+        subpel_moment_acc_add8_unchecked(&acc, d);
+        prev = cur;
+      }
+      subpel_moment_acc_flush(&acc);
     }
+    j += 8;
   }
   if (j + 4 <= w) {
     const uint16_t *r0 = ref + j;
@@ -4793,44 +5090,54 @@ static __attribute__((noinline)) void estimated_pref_error_bilinear2d_ud(
     uint16x8_t h_prev = bilinear_phase8_u16(
         vld1q_u16(ref + j), vld1q_u16(ref + j + 1), fx0, fx1, xhalf);
     if (row_shift == 0) {
-      for (int i = 1; i <= h; ++i) {
-        const uint16_t *r = ref + i * ref_stride + j;
-        const uint16x8_t h_cur = bilinear_phase8_u16(
-            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
-        const uint16x8_t pr_t =
-            bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
-        const uint16x8_t pr_b =
-            bilinear_phase8_u16(h_prev, h_cur, fy0_b, fy1_b, yhalf_b);
-        const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
-        const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
-                                       vreinterpretq_s16_u16(sv));
-        const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
-                                       vreinterpretq_s16_u16(sv));
-        subpel_moment_acc_add8(&acc_t, dt);
-        subpel_moment_acc_add8(&acc_b, db);
-        h_prev = h_cur;
+      for (int i0 = 0; i0 < h; i0 += 128) {
+        const int iend = AVMMIN(i0 + 128, h);
+        for (int i = i0 + 1; i <= iend; ++i) {
+          const uint16_t *r = ref + i * ref_stride + j;
+          const uint16x8_t h_cur = bilinear_phase8_u16(
+              vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+          const uint16x8_t pr_t =
+              bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+          const uint16x8_t pr_b =
+              bilinear_phase8_u16(h_prev, h_cur, fy0_b, fy1_b, yhalf_b);
+          const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
+          const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
+                                         vreinterpretq_s16_u16(sv));
+          const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
+                                         vreinterpretq_s16_u16(sv));
+          subpel_moment_acc_add8_unchecked(&acc_t, dt);
+          subpel_moment_acc_add8_unchecked(&acc_b, db);
+          h_prev = h_cur;
+        }
+        subpel_moment_acc_flush(&acc_t);
+        subpel_moment_acc_flush(&acc_b);
       }
     } else {
       uint16x8_t h_cur = bilinear_phase8_u16(
           vld1q_u16(ref + ref_stride + j),
           vld1q_u16(ref + ref_stride + j + 1), fx0, fx1, xhalf);
-      for (int i = 1; i <= h; ++i) {
-        const uint16_t *r = ref + (i + 1) * ref_stride + j;
-        const uint16x8_t h_next = bilinear_phase8_u16(
-            vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
-        const uint16x8_t pr_t =
-            bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
-        const uint16x8_t pr_b =
-            bilinear_phase8_u16(h_cur, h_next, fy0_b, fy1_b, yhalf_b);
-        const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
-        const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
-                                       vreinterpretq_s16_u16(sv));
-        const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
-                                       vreinterpretq_s16_u16(sv));
-        subpel_moment_acc_add8(&acc_t, dt);
-        subpel_moment_acc_add8(&acc_b, db);
-        h_prev = h_cur;
-        h_cur = h_next;
+      for (int i0 = 0; i0 < h; i0 += 128) {
+        const int iend = AVMMIN(i0 + 128, h);
+        for (int i = i0 + 1; i <= iend; ++i) {
+          const uint16_t *r = ref + (i + 1) * ref_stride + j;
+          const uint16x8_t h_next = bilinear_phase8_u16(
+              vld1q_u16(r), vld1q_u16(r + 1), fx0, fx1, xhalf);
+          const uint16x8_t pr_t =
+              bilinear_phase8_u16(h_prev, h_cur, fy0_t, fy1_t, yhalf_t);
+          const uint16x8_t pr_b =
+              bilinear_phase8_u16(h_cur, h_next, fy0_b, fy1_b, yhalf_b);
+          const uint16x8_t sv = vld1q_u16(src + (i - 1) * src_stride + j);
+          const int16x8_t dt = vsubq_s16(vreinterpretq_s16_u16(pr_t),
+                                         vreinterpretq_s16_u16(sv));
+          const int16x8_t db = vsubq_s16(vreinterpretq_s16_u16(pr_b),
+                                         vreinterpretq_s16_u16(sv));
+          subpel_moment_acc_add8_unchecked(&acc_t, dt);
+          subpel_moment_acc_add8_unchecked(&acc_b, db);
+          h_prev = h_cur;
+          h_cur = h_next;
+        }
+        subpel_moment_acc_flush(&acc_t);
+        subpel_moment_acc_flush(&acc_b);
       }
     }
   }
@@ -5266,18 +5573,17 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                         av2_is_subpelmv_in_range(mv_limits, right_mv)));
   if (fuse_lr) {
     unsigned int var_l, sse_l, var_r, sse_r;
-    estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
-                                    &sse_l, &var_r, &sse_r);
-    const int thismse_l = (int)var_l;
-    left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
-    left += thismse_l;
-    const int thismse_r = (int)var_r;
-    right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
-    right += thismse_r;
     if (interior) {
       unsigned int var_t, sse_t, var_u, sse_u;
-      estimated_pref_error_halfpel_ud(&this_mv, var_params, xd->bd, &var_t,
-                                      &sse_t, &var_u, &sse_u);
+      estimated_pref_error_halfpel_lrud(
+          &this_mv, var_params, xd->bd, &var_l, &sse_l, &var_r, &sse_r,
+          &var_t, &sse_t, &var_u, &sse_u);
+      const int thismse_l = (int)var_l;
+      left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
+      left += thismse_l;
+      const int thismse_r = (int)var_r;
+      right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
+      right += thismse_r;
       const int thismse_t = (int)var_t;
       up = (unsigned int)mv_err_cost(top_mv, mv_cost_params);
       up += thismse_t;
@@ -5297,6 +5603,14 @@ static AVM_FORCE_INLINE MV first_level_check_fast(
                                       sse1, &dummy);
       }
     } else {
+      estimated_pref_error_halfpel_lr(&this_mv, var_params, xd->bd, &var_l,
+                                      &sse_l, &var_r, &sse_r);
+      const int thismse_l = (int)var_l;
+      left = (unsigned int)mv_err_cost(left_mv, mv_cost_params);
+      left += thismse_l;
+      const int thismse_r = (int)var_r;
+      right = (unsigned int)mv_err_cost(right_mv, mv_cost_params);
+      right += thismse_r;
       if (left < *besterr) {
         *besterr = left;
         *best_mv = left_mv;

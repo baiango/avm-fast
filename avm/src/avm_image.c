@@ -462,6 +462,31 @@ static void highbd_img_upshift(avm_image_t *dst, const avm_image_t *src,
   }
 }
 
+static int lowbd_planes_disjoint(const void *src, size_t src_bytes,
+                                 const void *dst, size_t dst_bytes) {
+  const uintptr_t s = (uintptr_t)src;
+  const uintptr_t d = (uintptr_t)dst;
+  if (s <= d) return d - s >= src_bytes;
+  return s - d >= dst_bytes;
+}
+
+static void upshift_u8_to_u16_packed(uint16_t *__restrict dst,
+                                     const uint8_t *__restrict src, size_t n,
+                                     int input_shift) {
+  switch (input_shift) {
+    case 0:
+      for (size_t i = 0; i < n; i++) dst[i] = src[i];
+      break;
+    case 2:
+      for (size_t i = 0; i < n; i++) dst[i] = (uint16_t)(src[i] << 2);
+      break;
+    case 4:
+      for (size_t i = 0; i < n; i++) dst[i] = (uint16_t)(src[i] << 4);
+      break;
+    default: break;
+  }
+}
+
 static void lowbd_img_upshift(avm_image_t *dst, const avm_image_t *src,
                               int input_shift) {
   const int offset = 0;
@@ -493,6 +518,20 @@ static void lowbd_img_upshift(avm_image_t *dst, const avm_image_t *src,
               (uint16_t *)(dst->planes[plane] + y * dst->stride[plane]);
           for (x = 0; x < w; x++) *p_dst++ = offset;
         }
+        continue;
+      }
+    }
+    const int src_stride = src->stride[plane];
+    const int dst_stride = dst->stride[plane];
+    if (w > 0 && h > 0 &&
+        (input_shift == 0 || input_shift == 2 || input_shift == 4) &&
+        src_stride == w &&
+        (size_t)dst_stride == (size_t)w * sizeof(uint16_t)) {
+      const uint8_t *const s = src->planes[plane];
+      uint16_t *const d = (uint16_t *)dst->planes[plane];
+      const size_t n = (size_t)w * (size_t)h;
+      if (lowbd_planes_disjoint(s, n, d, n * sizeof(*d))) {
+        upshift_u8_to_u16_packed(d, s, n, input_shift);
         continue;
       }
     }

@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -25,6 +26,7 @@
 #include "avm_ports/bitops.h"
 #include "avm_ports/mem_ops.h"
 #include "avm_ports/system_state.h"
+#include "avm_util/avm_thread.h"
 #include "av2/common/av2_common_int.h"
 #include "av2/common/blockd.h"
 #include "av2/common/bru.h"
@@ -58,6 +60,7 @@
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encodetxb.h"
 #include "av2/encoder/encode_strategy.h"
+#include "av2/encoder/ethread.h"
 #include "av2/encoder/mcomp.h"
 #include "av2/encoder/palette.h"
 #include "av2/encoder/pickrst.h"
@@ -6189,6 +6192,113 @@ static AVM_INLINE size_t tile_dst_capacity(const AV2_COMMON *const cm) {
   return (size_t)cm->width * (size_t)cm->height * 12;
 }
 
+typedef struct TilePayloadResult {
+  uint8_t *data;
+  uint32_t size;
+  uint64_t symbols;
+  int worker_id;
+} TilePayloadResult;
+
+typedef struct TilePayloadTask TilePayloadTask;
+
+typedef struct TilePayloadWorker {
+  AV2_COMP *ctx;
+  avm_writer w;
+  TilePayloadTask *task;
+  int id;
+} TilePayloadWorker;
+
+struct TilePayloadTask {
+  int tile_cols;
+  int tile_rows;
+  int num_tiles;
+  int num_planes;
+  int num_filter_classes[MAX_MB_PLANE];
+  const int *start_qindex;
+  int next_tile;
+  int failed;
+  TilePayloadResult *results;
+};
+
+// Mirrors write_delta_q_params' per-superblock update so each tile's
+// restoration bank sees the same starting qindex as the serial tile loop.
+static int tile_payload_end_qindex(const AV2_COMP *const cpi,
+                                   const TileInfo *const tile) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  int cur_qindex = cm->quant_params.base_qindex;
+  for (int mi_row = tile->mi_row_start; mi_row < tile->mi_row_end;
+       mi_row += cm->mib_size) {
+    for (int mi_col = tile->mi_col_start; mi_col < tile->mi_col_end;
+         mi_col += cm->mib_size) {
+      const MB_MODE_INFO *const mbmi =
+          mi_params->mi_grid_base[mi_row * mi_params->mi_stride + mi_col];
+      if (mbmi == NULL) continue;
+      const BLOCK_SIZE bsize = mbmi->sb_type[PLANE_TYPE_Y];
+      int skip = 0;
+      const int seg_skip =
+          segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
+      if (frame_is_intra_only(cm)) {
+        if (is_intrabc_block(mbmi, SHARED_PART))
+          skip = seg_skip ? 1 : mbmi->skip_txfm[0];
+      } else if (is_inter_block(mbmi, SHARED_PART) ||
+                 is_intrabc_block(mbmi, SHARED_PART)) {
+        skip = seg_skip ? 1 : mbmi->skip_txfm[0];
+      }
+      if (bsize != cm->sb_size || skip == 0) cur_qindex = mbmi->current_qindex;
+    }
+  }
+  return cur_qindex;
+}
+
+static int tile_payload_worker_hook(void *arg1, void *arg2) {
+  TilePayloadWorker *const worker = (TilePayloadWorker *)arg1;
+  TilePayloadTask *const task = worker->task;
+  AV2_COMP *const wc = worker->ctx;
+  (void)arg2;
+  for (;;) {
+    if (__atomic_load_n(&task->failed, __ATOMIC_ACQUIRE)) break;
+    const int idx = __atomic_fetch_add(&task->next_tile, 1, __ATOMIC_RELAXED);
+    if (idx >= task->num_tiles) break;
+    AV2_COMMON *const cm = &wc->common;
+    TileDataEnc *const this_tile = &wc->tile_data[idx];
+    const int tile_row = idx / task->tile_cols;
+    const int tile_col = idx % task->tile_cols;
+    TileInfo tile_info;
+    av2_tile_set_row(&tile_info, cm, tile_row);
+    av2_tile_set_col(&tile_info, cm, tile_col);
+    wc->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
+    wc->td.mb.e_mbd.current_base_qindex = task->start_qindex[idx];
+    av2_reset_loop_restoration(&wc->td.mb.e_mbd, 0, task->num_planes,
+                               task->num_filter_classes);
+    tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
+    avm_writer *const w = &worker->w;
+    w->allow_update_cdf = !cm->features.disable_cdf_update;
+    tile_encode_start(w, NULL);
+    if (!cm->bru.frame_inactive_flag && !cm->bridge_frame_info.is_bridge_frame)
+      write_modes(wc, &tile_info, w, tile_row, tile_col);
+    uint32_t bytes = 0;
+    unsigned char *const data = avm_od_ec_enc_done(&w->ec, &bytes);
+    TilePayloadResult *const res = &task->results[idx];
+    if (data == NULL || bytes < AV2_MIN_TILE_SIZE_BYTES) {
+      __atomic_store_n(&task->failed, 1, __ATOMIC_RELEASE);
+      return 0;
+    }
+    uint8_t *const out = (uint8_t *)avm_malloc(bytes);
+    if (out == NULL) {
+      __atomic_store_n(&task->failed, 1, __ATOMIC_RELEASE);
+      return 0;
+    }
+    memcpy(out, data, bytes);
+    w->pos = bytes;
+    res->data = out;
+    res->size = bytes;
+    res->symbols = w->frame_symbol_count;
+    res->worker_id = worker->id;
+  }
+  return 1;
+}
+
 static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
     AV2_COMP *const cpi, uint8_t *const dst,
     struct avm_write_bit_buffer *saved_wb, int num_tgs, int start_tile_idx,
@@ -6213,6 +6323,219 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
   int separate_tile_spans =
       tile_cols * tile_rows > 1 && num_tgs == 1 &&
       cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT;
+  const int num_tiles = tile_cols * tile_rows;
+  const int allow_parallel_tiles =
+      separate_tile_spans && !cpi->oxcf.tool_cfg.enable_bru &&
+      !cm->bru.enabled && !cm->bru.frame_inactive_flag &&
+      !cm->bridge_frame_info.is_bridge_frame &&
+      cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT &&
+      cpi->mt_info.workers != NULL && cpi->mt_info.num_workers >= 1 &&
+      start_tile_idx == 0 && end_tile_idx >= num_tiles - 1;
+  if (allow_parallel_tiles) {
+    int nworkers = AVMMIN(cpi->mt_info.num_workers, num_tiles);
+    if (nworkers < 1) nworkers = 1;
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    AV2_COMP **worker_ctx =
+        (AV2_COMP **)avm_calloc((size_t)nworkers, sizeof(*worker_ctx));
+    FRAME_COUNTS *worker_counts =
+        (FRAME_COUNTS *)avm_calloc((size_t)nworkers, sizeof(*worker_counts));
+    TilePayloadWorker *worker_states = (TilePayloadWorker *)avm_calloc(
+        (size_t)nworkers, sizeof(*worker_states));
+    TilePayloadResult *results = (TilePayloadResult *)avm_calloc(
+        (size_t)num_tiles, sizeof(*results));
+    int *start_qindex =
+        (int *)avm_malloc((size_t)num_tiles * sizeof(*start_qindex));
+    const size_t ctx_size =
+        offsetof(AV2_COMP, token_info) + sizeof(((AV2_COMP *)0)->token_info);
+    int ctx_failed = 0;
+    if (worker_ctx != NULL) {
+      for (int w = 0; w < nworkers; ++w) {
+        AV2_COMP *const wc = (AV2_COMP *)avm_malloc(ctx_size);
+        worker_ctx[w] = wc;
+        if (wc == NULL) {
+          ctx_failed = 1;
+          break;
+        }
+        memcpy(&wc->counts, &cpi->counts, sizeof(wc->counts));
+        memcpy(&wc->mbmi_ext_info, &cpi->mbmi_ext_info,
+               sizeof(wc->mbmi_ext_info));
+        memcpy(&wc->coeff_buffer_base, &cpi->coeff_buffer_base,
+               sizeof(wc->coeff_buffer_base));
+        memcpy(&wc->common, &cpi->common, sizeof(wc->common));
+        memcpy(&wc->enc_seg, &cpi->enc_seg, sizeof(wc->enc_seg));
+        memcpy(&wc->tile_data, &cpi->tile_data, sizeof(wc->tile_data));
+        memcpy(&wc->token_info, &cpi->token_info, sizeof(wc->token_info));
+        const size_t mb_off = offsetof(AV2_COMP, td) + offsetof(ThreadData, mb);
+        const size_t x_start = offsetof(MACROBLOCK, e_mbd);
+        const size_t x_end = offsetof(MACROBLOCK, cb_coef_buff) +
+                             sizeof(((MACROBLOCK *)0)->cb_coef_buff);
+        memcpy((uint8_t *)wc + mb_off + x_start,
+               (const uint8_t *)cpi + mb_off + x_start, x_end - x_start);
+        wc->td.counts = &worker_counts[w];
+      }
+    } else {
+      ctx_failed = 1;
+    }
+    if (!ctx_failed && worker_counts != NULL && worker_states != NULL &&
+        results != NULL && start_qindex != NULL) {
+      const int delta_q_present = cm->delta_q_info.delta_q_present_flag;
+      int cur_qindex = cpi->td.mb.e_mbd.current_base_qindex;
+      for (int tile_row = 0, idx = 0; tile_row < tile_rows; ++tile_row) {
+        TileInfo tile_info;
+        av2_tile_set_row(&tile_info, cm, tile_row);
+        for (int tile_col = 0; tile_col < tile_cols; ++tile_col, ++idx) {
+          av2_tile_set_col(&tile_info, cm, tile_col);
+          start_qindex[idx] = cur_qindex;
+          if (delta_q_present)
+            cur_qindex = tile_payload_end_qindex(cpi, &tile_info);
+        }
+      }
+      TilePayloadTask task;
+      memset(&task, 0, sizeof(task));
+      task.tile_cols = tile_cols;
+      task.tile_rows = tile_rows;
+      task.num_tiles = num_tiles;
+      task.num_planes = num_planes;
+      for (int p = 0; p < num_planes; ++p)
+        task.num_filter_classes[p] = num_filter_classes[p];
+      task.start_qindex = start_qindex;
+      task.results = results;
+      for (int w = 0; w < nworkers; ++w) {
+        worker_states[w].ctx = worker_ctx[w];
+        worker_states[w].task = &task;
+        worker_states[w].id = w;
+        worker_states[w].w.allow_update_cdf = 0;
+        worker_states[w].w.buffer = NULL;
+        worker_states[w].w.pos = 0;
+        worker_states[w].w.frame_symbol_count = 0;
+        avm_od_ec_enc_init(&worker_states[w].w.ec, 62025);
+      }
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      AVxWorker *const workers = cpi->mt_info.workers;
+      for (int i = 1; i < nworkers; ++i) {
+        AVxWorker *const worker = &workers[i];
+        worker->hook = tile_payload_worker_hook;
+        worker->data1 = &worker_states[i];
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->launch(worker);
+      }
+      {
+        AVxWorker *const worker = &workers[0];
+        worker->hook = tile_payload_worker_hook;
+        worker->data1 = &worker_states[0];
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->execute(worker);
+      }
+      int had_error = workers[0].had_error;
+      for (int i = 1; i < nworkers; ++i) {
+        if (!winterface->sync(&workers[i])) had_error = 1;
+      }
+      const int failed = had_error ||
+                         __atomic_load_n(&task.failed, __ATOMIC_ACQUIRE);
+      if (!failed) {
+        unsigned int max_tile_size = 0;
+        int largest_tile_idx = 0;
+        for (int idx = 0; idx < num_tiles; ++idx) {
+          const TilePayloadResult *const res = &results[idx];
+          if (res->data == NULL || res->size < AV2_MIN_TILE_SIZE_BYTES) {
+            had_error = 1;
+            break;
+          }
+          if (res->size > max_tile_size) {
+            max_tile_size = res->size;
+            largest_tile_idx = idx;
+          }
+          if (!av2_encoder_decoder_model_accumulate_frame_symbols(
+                  &cm->features.frame_symbol_count, res->symbols)) {
+            cpi->dm_frame_symbol_count_overflow = true;
+          }
+        }
+        if (!had_error) {
+          *largest_tile_id = largest_tile_idx;
+          int tile_size_bytes = 4;
+          if (!cm->seq_params.enable_avg_cdf || !cm->seq_params.avg_cdf_type) {
+            avm_wb_overwrite_literal(saved_wb, *largest_tile_id,
+                                     tiles->log2_cols + tiles->log2_rows);
+          }
+          tile_size_bytes = choose_size_bytes(max_tile_size, 0);
+          uint32_t wpos = 0;
+          int capacity_error = 0;
+          for (int idx = 0; idx < num_tiles; ++idx) {
+            const TilePayloadResult *const res = &results[idx];
+            if (idx < num_tiles - 1) {
+              if ((size_t)wpos + (size_t)tile_size_bytes > dst_capacity) {
+                capacity_error = 1;
+                break;
+              }
+              mem_put_varsize(dst + wpos, tile_size_bytes,
+                              (int)(res->size - AV2_MIN_TILE_SIZE_BYTES));
+              wpos += (uint32_t)tile_size_bytes;
+            }
+            if ((size_t)wpos + (size_t)res->size > dst_capacity) {
+              capacity_error = 1;
+              break;
+            }
+            memcpy(dst + wpos, res->data, res->size);
+            wpos += res->size;
+          }
+          assert(tile_size_bytes >= 1 && tile_size_bytes <= 4);
+          if (!capacity_error) {
+            avm_wb_overwrite_literal(saved_wb, tile_size_bytes - 1, 2);
+            total_size = wpos;
+            for (int w = 0; w < nworkers; ++w)
+              av2_accumulate_frame_counts(cpi->td.counts, &worker_counts[w]);
+            const int last_w = results[num_tiles - 1].worker_id;
+            cpi->td.mb.e_mbd = worker_ctx[last_w]->td.mb.e_mbd;
+            cpi->td.mb.mbmi_ext_frame =
+                worker_ctx[last_w]->td.mb.mbmi_ext_frame;
+            cpi->td.mb.cb_coef_buff =
+                worker_ctx[last_w]->td.mb.cb_coef_buff;
+          } else {
+            had_error = 1;
+          }
+        }
+      }
+      if (had_error) {
+        for (int idx = 0; idx < num_tiles; ++idx) avm_free(results[idx].data);
+        for (int w = 0; w < nworkers; ++w)
+          avm_od_ec_enc_clear(&worker_states[w].w.ec);
+        avm_free(start_qindex);
+        avm_free(results);
+        avm_free(worker_states);
+        avm_free(worker_counts);
+        if (worker_ctx != NULL) {
+          for (int w = 0; w < nworkers; ++w) avm_free(worker_ctx[w]);
+        }
+        avm_free(worker_ctx);
+        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                           "Failed to encode tile payloads");
+        return 0;
+      }
+      for (int idx = 0; idx < num_tiles; ++idx) avm_free(results[idx].data);
+      for (int w = 0; w < nworkers; ++w)
+        avm_od_ec_enc_clear(&worker_states[w].w.ec);
+      avm_free(start_qindex);
+      avm_free(results);
+      avm_free(worker_states);
+      avm_free(worker_counts);
+      for (int w = 0; w < nworkers; ++w) avm_free(worker_ctx[w]);
+      avm_free(worker_ctx);
+      return total_size;
+    }
+    avm_free(start_qindex);
+    avm_free(results);
+    avm_free(worker_states);
+    avm_free(worker_counts);
+    if (worker_ctx != NULL) {
+      for (int w = 0; w < nworkers; ++w) avm_free(worker_ctx[w]);
+    }
+    avm_free(worker_ctx);
+  }
   uint8_t *tile_scratch = NULL;
   if (separate_tile_spans) {
     tile_scratch = (uint8_t *)avm_malloc(dst_capacity);

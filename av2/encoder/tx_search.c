@@ -47,6 +47,12 @@ typedef struct TxResidualStats {
   int valid;
 } TxResidualStats;
 
+typedef struct TxDomainMoments {
+  int64_t dist;
+  int64_t sse;
+  int valid;
+} TxDomainMoments;
+
 static INLINE void subtract_txb_with_stats(
     MACROBLOCK *x, int plane, BLOCK_SIZE plane_bsize, int blk_col, int blk_row,
     TX_SIZE tx_size, int frame_width, int frame_height,
@@ -2478,7 +2484,8 @@ static AVM_INLINE bool prune_rectangular_tx_type(
 static AVM_INLINE RD_STATS get_tx_blk_distortion(
     const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block, int blk_row,
     int blk_col, TX_SIZE tx_size, int64_t block_sse, int eob, int dc_only_blk,
-    int fsc_mode_in, int use_transform_domain_distortion) {
+    int fsc_mode_in, int use_transform_domain_distortion,
+    const TxDomainMoments *tx_moments) {
   RD_STATS this_rd_stats;
   av2_invalid_rd_stats(&this_rd_stats);
 
@@ -2520,8 +2527,15 @@ static AVM_INLINE RD_STATS get_tx_blk_distortion(
       // domain distortion. If the energy is mostly captured by the coded
       // coefficients, then it is unlikely that we have overflow issue in
       // inverse transform.
-      dist_block_tx_domain(x, plane, block, tx_size, &this_rd_stats.dist,
-                           &this_rd_stats.sse);
+      if (tx_moments != NULL && tx_moments->valid) {
+        // The post-trellis gate already computed the raw shifted tx-domain
+        // error and SSE for this unchanged coefficient pair.
+        this_rd_stats.dist = tx_moments->dist;
+        this_rd_stats.sse = tx_moments->sse;
+      } else {
+        dist_block_tx_domain(x, plane, block, tx_size, &this_rd_stats.dist,
+                             &this_rd_stats.sse);
+      }
       sse_diff = block_sse - this_rd_stats.sse;
     }
 
@@ -2553,7 +2567,8 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
     int64_t sec_tx_sse_to_be_coded, int64_t best_rd, int64_t ref_best_rd,
     int plane, int block, int stx, int rate_cost,
     int use_transform_domain_distortion, TX_SIZE tx_size,
-    bool skip_pixel_dist_calc_using_tx_dist) {
+    bool skip_pixel_dist_calc_using_tx_dist, TxDomainMoments *tx_moments) {
+  if (tx_moments != NULL) tx_moments->valid = 0;
   if (!skip_pixel_dist_calc_using_tx_dist || eobs_ptr[block] == 0 ||
       best_rd == INT64_MAX || use_transform_domain_distortion)
     return false;
@@ -2609,10 +2624,15 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
   }
   const int64_t tx_domain_dist_raw =
       RIGHT_SIGNED_SHIFT((error + bd_round) >> bd_shift, tx_shift);
+  const int64_t tx_sse =
+      RIGHT_SIGNED_SHIFT((square + bd_round) >> bd_shift, tx_shift);
+  if (tx_moments != NULL) {
+    tx_moments->dist = tx_domain_dist_raw;
+    tx_moments->sse = tx_sse;
+    tx_moments->valid = 1;
+  }
   int64_t tx_domain_dist = tx_domain_dist_raw;
   if (stx != 0 || txsize_sqr_up_map[tx_size] == TX_64X64) {
-    const int64_t tx_sse =
-        RIGHT_SIGNED_SHIFT((square + bd_round) >> bd_shift, tx_shift);
     tx_domain_dist += AVMMAX(block_sse - tx_sse, 0);
   }
   const int64_t tx_domain_rd = RDCOST(x->rdmult, rate_cost, tx_domain_dist);
@@ -2915,17 +2935,18 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
   // terminate early.
   if (RDCOST(x->rdmult, rate_cost, 0) > *best_rd) return INT64_MAX;
 
+  TxDomainMoments tx_domain_moments = { 0, 0, 0 };
   if (prune_tx_type_rd_calc_using_tx_domain_dist(
           x, eobs_ptr, ctx->block_sse, sec_tx_sse_to_be_coded, *best_rd,
           ctx->ref_best_rd, ctx->plane, ctx->block, stx, rate_cost,
           ctx->use_transform_domain_distortion, ctx->tx_size,
-          tx_sf->skip_pixel_dist_calc_using_tx_dist)) {
+          tx_sf->skip_pixel_dist_calc_using_tx_dist, &tx_domain_moments)) {
     return INT64_MAX;
   }
   RD_STATS this_rd_stats = get_tx_blk_distortion(
       cpi, x, ctx->plane, ctx->block, ctx->blk_row, ctx->blk_col, ctx->tx_size,
       ctx->block_sse, eobs_ptr[ctx->block], ctx->dc_only_blk, fsc_mode_in,
-      ctx->use_transform_domain_distortion);
+      ctx->use_transform_domain_distortion, &tx_domain_moments);
 
   this_rd_stats.rate = rate_cost;
 

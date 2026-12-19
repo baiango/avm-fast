@@ -288,7 +288,20 @@ void avm_od_ec_encode_cdf_q15(od_ec_enc *enc, int s, const uint16_t *icdf,
   assert(s >= 0);
   assert(s < nsyms);
   assert(icdf[nsyms - 1] == OD_ICDF(CDF_PROB_TOP));
-  od_ec_encode_q15(enc, s > 0 ? icdf[s - 1] : OD_ICDF(0), icdf[s], s, nsyms);
+  if (s > 0) {
+    uint32_t pair;
+    memcpy(&pair, icdf + s - 1, sizeof(pair));
+#if CONFIG_BIG_ENDIAN
+    const unsigned fl = pair >> 16;
+    const unsigned fh = pair & 0xffffu;
+#else
+    const unsigned fl = pair & 0xffffu;
+    const unsigned fh = pair >> 16;
+#endif
+    od_ec_encode_q15(enc, fl, fh, s, nsyms);
+  } else {
+    od_ec_encode_q15(enc, OD_ICDF(0), icdf[0], s, nsyms);
+  }
 }
 
 /*Overwrites a few bits at the very start of an existing stream, after they

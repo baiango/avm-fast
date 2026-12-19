@@ -4687,6 +4687,104 @@ static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
   avm_free(blocks);
 }
 
+typedef struct {
+  const uint16_t *rec_ptr;
+  int rec_stride;
+  uint16_t *pad_ptr;
+  int input_stride;
+  int top_buf;
+  int rec_width;
+  int diff_bit_depth;
+  int row_start;
+  int row_end;
+} GdfGuideCopyCtx;
+
+static int gdf_guide_copy_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  gdf_lfmt_qos();
+  const GdfGuideCopyCtx *ctx = (const GdfGuideCopyCtx *)arg1;
+  const int input_stride = ctx->input_stride;
+  const int top_buf = ctx->top_buf;
+  const int rec_width = ctx->rec_width;
+  const int diff_bit_depth = ctx->diff_bit_depth;
+  for (int i = ctx->row_start; i < ctx->row_end; ++i) {
+    const uint16_t *const src_row = ctx->rec_ptr + i * ctx->rec_stride;
+    uint16_t *const dst_row = ctx->pad_ptr +
+                              (i + top_buf) * input_stride +
+                              GDF_TEST_EXTRA_HOR_BORDER;
+    if (diff_bit_depth > 0) {
+      for (int j = 0; j < rec_width; ++j) {
+        dst_row[j] = (uint16_t)(src_row[j] >> diff_bit_depth);
+      }
+    } else {
+      memcpy(dst_row, src_row, sizeof(uint16_t) * rec_width);
+    }
+  }
+  return 1;
+}
+
+static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
+  const int lfmt_threads = av2_lfmt_num_workers(cpi);
+  const int rec_height = cm->cur_frame->buf.y_height;
+  if (lfmt_threads <= 1 || rec_height < 2) {
+    gdf_copy_guided_frame(cm);
+    return;
+  }
+  const int bands = AVMMIN(lfmt_threads, rec_height);
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, bands);
+  if (workers == NULL) {
+    gdf_copy_guided_frame(cm);
+    return;
+  }
+  const int rec_width = cm->cur_frame->buf.y_width;
+  const int rec_stride = cm->cur_frame->buf.y_stride;
+  const int top_buf = GDF_TEST_EXTRA_VER_BORDER;
+  const int bot_buf = GDF_TEST_EXTRA_VER_BORDER;
+  const int input_stride =
+      (((rec_width + GDF_TEST_STRIPE_SIZE) >> 4) << 4) + 16;
+  cm->gdf_info.inp_stride = input_stride;
+  uint16_t *const pad_ptr = (uint16_t *)avm_memalign(
+      32, (size_t)(top_buf + rec_height + bot_buf + 4) * input_stride *
+              sizeof(uint16_t));
+  cm->gdf_info.inp_pad_ptr = pad_ptr;
+  cm->gdf_info.inp_ptr =
+      pad_ptr + top_buf * input_stride + GDF_TEST_EXTRA_HOR_BORDER;
+  const int bit_depth = cm->cur_frame->buf.bit_depth;
+  const int diff_bit_depth =
+      bit_depth > GDF_TEST_INP_PREC ? bit_depth - GDF_TEST_INP_PREC : 0;
+  const uint16_t *const rec_ptr = cm->cur_frame->buf.buffers[AVM_PLANE_Y];
+  GdfGuideCopyCtx ctxs[MAX_NUM_THREADS];
+  for (int b = 0; b < bands; ++b) {
+    GdfGuideCopyCtx *c = &ctxs[b];
+    c->rec_ptr = rec_ptr;
+    c->rec_stride = rec_stride;
+    c->pad_ptr = pad_ptr;
+    c->input_stride = input_stride;
+    c->top_buf = top_buf;
+    c->rec_width = rec_width;
+    c->diff_bit_depth = diff_bit_depth;
+    c->row_start = (b * rec_height) / bands;
+    c->row_end = ((b + 1) * rec_height) / bands;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < bands; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = gdf_guide_copy_worker_hook;
+    worker->data1 = &ctxs[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  gdf_guide_copy_worker_hook(&ctxs[0], NULL);
+  for (int i = 1; i < bands; ++i) {
+    if (!winterface->sync(&workers[i - 1])) {
+      assert(0 && "AV2_LFMT GDF guide worker failed");
+    }
+  }
+  gdf_extend_frame_highbd(cm->gdf_info.inp_ptr, rec_width, rec_height,
+                          input_stride, GDF_TEST_EXTRA_HOR_BORDER,
+                          GDF_TEST_EXTRA_VER_BORDER);
+}
+
 /*!\brief Function to perform rate-distortion optimization for GDF
  *        and then apply the selected GDF parameteres to filter the current
  * frame
@@ -4871,7 +4969,7 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
   }
 
   if (use_gdf) {
-    gdf_copy_guided_frame(cm);
+    gdf_copy_guided_frame_lfmt(cpi, cm);
   }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING

@@ -59,6 +59,29 @@ static INLINE int get_sync_range(int width) {
     return 8;
 }
 
+#define AV2_LF_NEED_NONE 0x7fffffff
+
+typedef struct AV2LfEncRowNeeds {
+  int need[2];
+  char pad[128 - 2 * sizeof(int)];
+} AV2LfEncRowNeeds;
+
+// Encoder-private per-producer wake-threshold side storage trails the lfdata
+// array in the same allocation and is 128-byte aligned per producer row.
+static INLINE AV2LfEncRowNeeds *lf_enc_needs_base(const AV2LfSync *lf_sync) {
+  const size_t lfdata_bytes =
+      (size_t)lf_sync->num_workers * sizeof(*lf_sync->lfdata);
+  char *const p0 = (char *)lf_sync->lfdata + lfdata_bytes;
+  const size_t misalign = (size_t)p0 & 127u;
+  char *const aligned = misalign ? p0 + (128u - misalign) : p0;
+  return (AV2LfEncRowNeeds *)aligned;
+}
+
+static INLINE AV2LfEncRowNeeds *lf_enc_row_needs(AV2LfSync *const lf_sync,
+                                                 int plane, int row) {
+  return &lf_enc_needs_base(lf_sync)[(size_t)plane * lf_sync->rows + row];
+}
+
 // Allocate memory for lf row synchronization
 static void loop_filter_alloc(AV2LfSync *lf_sync, AV2_COMMON *cm, int rows,
                               int width, int num_workers) {
@@ -92,9 +115,22 @@ static void loop_filter_alloc(AV2LfSync *lf_sync, AV2_COMMON *cm, int rows,
     }
   }
 #endif  // CONFIG_MULTITHREAD
+  const size_t lfdata_bytes =
+      (size_t)num_workers * sizeof(*(lf_sync->lfdata));
+  const size_t needs_bytes =
+      (size_t)MAX_MB_PLANE * rows * sizeof(AV2LfEncRowNeeds);
   CHECK_MEM_ERROR(cm, lf_sync->lfdata,
-                  avm_malloc(num_workers * sizeof(*(lf_sync->lfdata))));
+                  avm_malloc(lfdata_bytes + 127 + needs_bytes));
   lf_sync->num_workers = num_workers;
+  {
+    AV2LfEncRowNeeds *const needs = lf_enc_needs_base(lf_sync);
+    for (int j = 0; j < MAX_MB_PLANE; ++j) {
+      for (int i = 0; i < rows; ++i) {
+        needs[(size_t)j * rows + i].need[0] = AV2_LF_NEED_NONE;
+        needs[(size_t)j * rows + i].need[1] = AV2_LF_NEED_NONE;
+      }
+    }
+  }
 
   for (int j = 0; j < MAX_MB_PLANE; j++) {
     CHECK_MEM_ERROR(cm, lf_sync->cur_sb_col[j],
@@ -272,7 +308,8 @@ static INLINE void safe_col_cache_store(AV2LfSafeColCache *const cache,
 // pass, so a cached bound avoids rebuilding the mutex/condvar wait when the
 // vertical producer is ahead.
 static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
-                                 int plane, AV2LfSafeColCache *const cache) {
+                                 int plane, AV2LfSafeColCache *const cache,
+                                 int consumer) {
 #if CONFIG_MULTITHREAD
   const int nsync = lf_sync->sync_range;
   if (!r || (c & (nsync - 1))) return;
@@ -295,6 +332,7 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
   }
   pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][producer_row];
   pthread_mutex_lock(mutex);
+  lf_enc_row_needs(lf_sync, plane, producer_row)->need[consumer] = c;
   // Register before the sequentially-consistent progress recheck. The writer
   // publishes progress before loading waiter_count, so either it observes this
   // registration and wakes the condition variable or this recheck sees the
@@ -307,6 +345,8 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
     if (c <= safe_col) break;
     pthread_cond_wait(&lf_sync->cond_[plane][producer_row], mutex);
   }
+  lf_enc_row_needs(lf_sync, plane, producer_row)->need[consumer] =
+      AV2_LF_NEED_NONE;
   __atomic_fetch_sub(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
   pthread_mutex_unlock(mutex);
   safe_col_cache_store(cache, producer_row, plane, safe_col);
@@ -316,6 +356,7 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
   (void)c;
   (void)plane;
   (void)cache;
+  (void)consumer;
 #endif  // CONFIG_MULTITHREAD
 }
 
@@ -375,7 +416,17 @@ static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
       pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][r];
       pthread_mutex_lock(mutex);
       if (__atomic_load_n(&producer->waiter_count, __ATOMIC_SEQ_CST) > 0) {
-        pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
+        int wake = (cur >= sb_cols + nsync);
+        if (!wake) {
+          const AV2LfEncRowNeeds *const needs =
+              lf_enc_row_needs(lf_sync, plane, r);
+          int min_need = AV2_LF_NEED_NONE;
+          for (int i = 0; i < 2; ++i) {
+            if (needs->need[i] < min_need) min_need = needs->need[i];
+          }
+          wake = min_need != AV2_LF_NEED_NONE && cur >= min_need + nsync;
+        }
+        if (wake) pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
       }
       pthread_mutex_unlock(mutex);
     }
@@ -631,11 +682,11 @@ static INLINE void thread_loop_filter_rows_enc(
 
           // Wait for vertical edge filtering of the top-right block to be
           // completed
-          sync_read_enc(lf_sync, r, c, plane, &safe_cache);
+          sync_read_enc(lf_sync, r, c, plane, &safe_cache, 1);
 
           // Wait for vertical edge filtering of the right block to be
           // completed
-          sync_read_enc(lf_sync, r + 1, c, plane, &safe_cache);
+          sync_read_enc(lf_sync, r + 1, c, plane, &safe_cache, 0);
 
           // Compute the common safe span from the published progress of both
           // producers; the absent upper producer is treated as complete. A
@@ -730,9 +781,12 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
         if (!active_planes[i] || rows_to_reset <= 0) continue;
         memset(lf_sync->cur_sb_col[i] + row_lo, -1,
                sizeof(*(lf_sync->cur_sb_col[i])) * rows_to_reset);
+        AV2LfEncRowNeeds *const plane_needs = lf_enc_row_needs(lf_sync, i, 0);
         for (int row = row_lo; row < row_lo + rows_to_reset; ++row) {
           lf_sync->enc_sync[i][row].progress = -1;
           lf_sync->enc_sync[i][row].waiter_count = 0;
+          plane_needs[row].need[0] = AV2_LF_NEED_NONE;
+          plane_needs[row].need[1] = AV2_LF_NEED_NONE;
         }
       }
     }

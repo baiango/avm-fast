@@ -363,6 +363,11 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
     int *const num_finished_cols =
         row_mt_sync_finished_cols(row_mt_sync, r);
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
+    const int terminal = (c >= cols - 1);
+    // Actual last publication before this store; crossing detection below is
+    // derived from it so cadence or reset changes cannot mask a needed wake.
+    const int previous =
+        __atomic_load_n(num_finished_cols, __ATOMIC_RELAXED);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
     if (cancel_fanout) {
       // Cancellation wakes every pending row unconditionally. Each producer
@@ -386,7 +391,8 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
       row_mt_qos_promote_if_blocked(row_mt_sync, r);
     }
 #endif
-    if (threshold != 0 && cur >= threshold) {
+    if (threshold != 0 && cur >= threshold &&
+        (terminal || previous < threshold)) {
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
       if (__builtin_available(macOS 14.4, *)) {
         const int *const backend = row_mt_sync_backend_state(row_mt_sync);

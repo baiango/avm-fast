@@ -367,30 +367,54 @@ static AVM_NOINLINE int64_t highbd_sse_bits8_wmult16(SSE8_ARGS) {
     uint32x4_t acc0 = vdupq_n_u32(0), acc1 = acc0, acc2 = acc0, acc3 = acc0;
     const uint16_t *pa = a + (size_t)y * a_stride;
     const uint16_t *pb = b + (size_t)y * b_stride;
-    for (int ri = 0; ri < rows; ++ri) {
-      int x = 0;
-      for (; x + 64 <= width; x += 64) {
-        const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
-        const uint8x16_t d1 = highbd_sse_diff16_u8(pa + x + 16, pb + x + 16);
-        const uint8x16_t d2 = highbd_sse_diff16_u8(pa + x + 32, pb + x + 32);
-        const uint8x16_t d3 = highbd_sse_diff16_u8(pa + x + 48, pb + x + 48);
+    if (width == 32) {
+      int ri = 0;
+      for (; ri + 2 <= rows; ri += 2) {
+        const uint8x16_t d0 = highbd_sse_diff16_u8(pa, pb);
+        const uint8x16_t d1 = highbd_sse_diff16_u8(pa + 16, pb + 16);
         acc0 = vdotq_u32(acc0, d0, d0);
         acc1 = vdotq_u32(acc1, d1, d1);
+        const uint16_t *pa1 = pa + a_stride;
+        const uint16_t *pb1 = pb + b_stride;
+        const uint8x16_t d2 = highbd_sse_diff16_u8(pa1, pb1);
+        const uint8x16_t d3 = highbd_sse_diff16_u8(pa1 + 16, pb1 + 16);
         acc2 = vdotq_u32(acc2, d2, d2);
         acc3 = vdotq_u32(acc3, d3, d3);
+        pa += 2 * a_stride;
+        pb += 2 * b_stride;
       }
-      for (; x + 32 <= width; x += 32) {
-        const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
-        const uint8x16_t d1 = highbd_sse_diff16_u8(pa + x + 16, pb + x + 16);
+      if (ri < rows) {
+        const uint8x16_t d0 = highbd_sse_diff16_u8(pa, pb);
+        const uint8x16_t d1 = highbd_sse_diff16_u8(pa + 16, pb + 16);
         acc0 = vdotq_u32(acc0, d0, d0);
         acc1 = vdotq_u32(acc1, d1, d1);
       }
-      if (x < width) {
-        const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
-        acc0 = vdotq_u32(acc0, d0, d0);
+    } else {
+      for (int ri = 0; ri < rows; ++ri) {
+        int x = 0;
+        for (; x + 64 <= width; x += 64) {
+          const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
+          const uint8x16_t d1 = highbd_sse_diff16_u8(pa + x + 16, pb + x + 16);
+          const uint8x16_t d2 = highbd_sse_diff16_u8(pa + x + 32, pb + x + 32);
+          const uint8x16_t d3 = highbd_sse_diff16_u8(pa + x + 48, pb + x + 48);
+          acc0 = vdotq_u32(acc0, d0, d0);
+          acc1 = vdotq_u32(acc1, d1, d1);
+          acc2 = vdotq_u32(acc2, d2, d2);
+          acc3 = vdotq_u32(acc3, d3, d3);
+        }
+        for (; x + 32 <= width; x += 32) {
+          const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
+          const uint8x16_t d1 = highbd_sse_diff16_u8(pa + x + 16, pb + x + 16);
+          acc0 = vdotq_u32(acc0, d0, d0);
+          acc1 = vdotq_u32(acc1, d1, d1);
+        }
+        if (x < width) {
+          const uint8x16_t d0 = highbd_sse_diff16_u8(pa + x, pb + x);
+          acc0 = vdotq_u32(acc0, d0, d0);
+        }
+        pa += a_stride;
+        pb += b_stride;
       }
-      pa += a_stride;
-      pb += b_stride;
     }
     if (width <= 16384) {
       /* An epoch holds at most 16384 pixels, so all four word chains total

@@ -197,20 +197,25 @@ static int reset(AVxWorker *const worker) {
       }
     }
 #endif  // __APPLE__
-    pthread_mutex_lock(&worker->impl_->mutex_);
-    ok = !pthread_create(&worker->impl_->thread_, &attr, thread_loop, worker);
-    if (ok) worker->status_ = OK;
-    pthread_mutex_unlock(&worker->impl_->mutex_);
-    pthread_attr_destroy(&attr);
-    if (!ok) {
-    Error2:
-      pthread_mutex_destroy(&worker->impl_->mutex_);
-      pthread_cond_destroy(&worker->impl_->condition_);
-    Error:
-      avm_free(worker->impl_);
-      worker->impl_ = NULL;
-      return 0;
+    // Publish ready state before creation; pthread_create provides the
+    // happens-before edge to the new worker thread. Roll the status and impl
+    // back before returning if creation fails.
+    worker->status_ = OK;
+    if (pthread_create(&worker->impl_->thread_, &attr, thread_loop, worker)) {
+      worker->status_ = NOT_OK;
+      pthread_attr_destroy(&attr);
+      goto Error2;
     }
+    pthread_attr_destroy(&attr);
+    goto Success;
+  Error2:
+    pthread_mutex_destroy(&worker->impl_->mutex_);
+    pthread_cond_destroy(&worker->impl_->condition_);
+  Error:
+    avm_free(worker->impl_);
+    worker->impl_ = NULL;
+    return 0;
+  Success:;
 #else
     worker->status_ = OK;
 #endif

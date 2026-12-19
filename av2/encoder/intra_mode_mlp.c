@@ -193,12 +193,48 @@ void intra_mode_mlp_prepare_features(
   const float pixel_norm = (float)((1 << bd) - 1);
   if (lut_idx >= 0) {
     avm_once(intra_mlp_init_norm_lut);
-    for (int r = 0; r < 8; r++) {
-      const int src_r = (r * bh) >> 3;
-      for (int c = 0; c < 8; c++) {
-        const int src_c = (c * bw) >> 3;
-        features[r * 8 + c] =
-            intra_mlp_norm_lut[lut_idx][src[src_r * src_stride + src_c]];
+    const float *const norm_lut = intra_mlp_norm_lut[lut_idx];
+    const int area = bw * bh;
+    if (bw == 4 && area > 32) {
+      // Four unique columns are each repeated twice by the nearest-neighbor
+      // mapping (c * 4) >> 3.
+      for (int r = 0; r < 8; r++) {
+        const int src_r = (r * bh) >> 3;
+        const uint16_t *const row = src + src_r * src_stride;
+        const float f0 = norm_lut[row[0]];
+        const float f1 = norm_lut[row[1]];
+        const float f2 = norm_lut[row[2]];
+        const float f3 = norm_lut[row[3]];
+        float *const dst = features + r * 8;
+        dst[0] = f0;
+        dst[1] = f0;
+        dst[2] = f1;
+        dst[3] = f1;
+        dst[4] = f2;
+        dst[5] = f2;
+        dst[6] = f3;
+        dst[7] = f3;
+      }
+    } else if (bh == 4 && area > 32) {
+      // Four unique rows are each repeated twice by (r * 4) >> 3.
+      for (int r = 0; r < 4; r++) {
+        const uint16_t *const row = src + r * src_stride;
+        float *const dst0 = features + (2 * r) * 8;
+        float *const dst1 = features + (2 * r + 1) * 8;
+        for (int c = 0; c < 8; c++) {
+          const int src_c = (c * bw) >> 3;
+          const float v = norm_lut[row[src_c]];
+          dst0[c] = v;
+          dst1[c] = v;
+        }
+      }
+    } else {
+      for (int r = 0; r < 8; r++) {
+        const int src_r = (r * bh) >> 3;
+        for (int c = 0; c < 8; c++) {
+          const int src_c = (c * bw) >> 3;
+          features[r * 8 + c] = norm_lut[src[src_r * src_stride + src_c]];
+        }
       }
     }
   } else {

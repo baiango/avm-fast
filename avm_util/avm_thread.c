@@ -32,6 +32,9 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #if defined(__APPLE__) && defined(__has_include)
 #if __has_include(<os/os_sync_wait_on_address.h>)
@@ -69,6 +72,11 @@ struct AVxWorkerImpl {
   int use_addr_wait;
   int addr_wait_sim_enosys;
 #endif
+  // Auto-LFMT process-wide lease: launch leases one auxiliary slot; the
+  // worker returns it after the hook completes. Inline fallback for the auto
+  // pool only runs independent nonbarrier LFMT hooks.
+  int lfmt_auto;
+  int lease_active;
 };
 
 //------------------------------------------------------------------------------
@@ -82,6 +90,35 @@ static int thread_addr_wait_available(void) {
   return env == NULL || atoi(env) == 0;
 }
 #endif
+
+// Process-wide auto-LFMT auxiliary reservations. The pool itself stays
+// per-context (high-water resident), but auto-sized launches share the core
+// budget so two concurrent encoders cannot both claim all free slots.
+static int g_lfmt_active_leases = 0;
+
+static int lfmt_auto_aux_capacity(void) {
+  const int cores = avm_num_cores();
+  int max_threads = cores - 1;
+  if (max_threads > 8) max_threads = 8;
+  return max_threads > 1 ? max_threads - 1 : 0;
+}
+
+static int lfmt_try_acquire_lease(void) {
+  const int cap = lfmt_auto_aux_capacity();
+  if (cap <= 0) return 0;
+  int cur = __atomic_load_n(&g_lfmt_active_leases, __ATOMIC_RELAXED);
+  for (;;) {
+    if (cur >= cap) return 0;
+    if (__atomic_compare_exchange_n(&g_lfmt_active_leases, &cur, cur + 1, 1,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      return 1;
+    }
+  }
+}
+
+static void lfmt_release_lease(void) {
+  __atomic_sub_fetch(&g_lfmt_active_leases, 1, __ATOMIC_RELEASE);
+}
 
 static THREADFN thread_loop(void *ptr) {
   AVxWorker *const worker = (AVxWorker *)ptr;
@@ -139,10 +176,15 @@ static THREADFN thread_loop(void *ptr) {
     }
     if (worker->status_ == WORK) {
       const unsigned int active_gen = impl->active_gen;
+      const int lfmt_leased = impl->lfmt_auto;
       // Run the hook outside the mutex so a joining controller can acquire the
       // lock while the worker is still executing.
       pthread_mutex_unlock(&impl->mutex_);
       execute(worker);
+      if (lfmt_leased &&
+          __atomic_exchange_n(&impl->lease_active, 0, __ATOMIC_ACQ_REL)) {
+        lfmt_release_lease();
+      }
       pthread_mutex_lock(&impl->mutex_);
       worker->status_ = OK;
       __atomic_store_n(&impl->completed_gen, active_gen, __ATOMIC_RELEASE);
@@ -310,7 +352,36 @@ static void execute(AVxWorker *const worker) {
 }
 
 static void launch(AVxWorker *const worker) {
+  if (g_executing_worker == worker) return;
 #if CONFIG_MULTITHREAD
+  AVxWorkerImpl *const impl = worker->impl_;
+  if (impl != NULL && impl->lfmt_auto) {
+    if (!lfmt_try_acquire_lease()) {
+#if defined(__APPLE__)
+      qos_class_t saved_class = QOS_CLASS_UNSPECIFIED;
+      int saved_relqos = 0;
+      const int have_qos = pthread_get_qos_class_np(
+                               pthread_self(), &saved_class, &saved_relqos) ==
+                           0;
+#endif
+      // No auto slot available: execute this independent nonbarrier LFMT hook
+      // inline, restoring the caller's QoS class afterwards.
+      execute(worker);
+#if defined(__APPLE__)
+      if (have_qos) {
+        qos_class_t cur_class;
+        int cur_relqos;
+        if (pthread_get_qos_class_np(pthread_self(), &cur_class, &cur_relqos) !=
+                0 ||
+            cur_class != saved_class || cur_relqos != saved_relqos) {
+          (void)pthread_set_qos_class_self_np(saved_class, saved_relqos);
+        }
+      }
+#endif
+      return;
+    }
+    __atomic_store_n(&impl->lease_active, 1, __ATOMIC_RELEASE);
+  }
   change_state(worker, WORK);
 #else
   execute(worker);
@@ -360,6 +431,33 @@ static void end(AVxWorker *const worker) {
 static AVxWorkerInterface g_worker_interface = {
   init, reset, worker_sync, launch, execute, end, request_end, join
 };
+
+int avm_worker_runtime_is_default(void) {
+  return g_worker_interface.launch == launch &&
+         g_worker_interface.sync == worker_sync &&
+         g_worker_interface.execute == execute &&
+         g_worker_interface.reset == reset &&
+         g_worker_interface.end == end;
+}
+
+int avm_worker_lfmt_active_leases(void) {
+#if CONFIG_MULTITHREAD
+  return __atomic_load_n(&g_lfmt_active_leases, __ATOMIC_RELAXED);
+#else
+  return 0;
+#endif
+}
+
+void avm_worker_set_lfmt_auto(AVxWorker *const worker, int enable) {
+#if CONFIG_MULTITHREAD
+  if (worker != NULL && worker->impl_ != NULL) {
+    worker->impl_->lfmt_auto = enable != 0;
+  }
+#else
+  (void)worker;
+  (void)enable;
+#endif
+}
 
 int avm_set_worker_interface(const AVxWorkerInterface *const winterface) {
   if (winterface == NULL || winterface->init == NULL ||

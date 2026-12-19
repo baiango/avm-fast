@@ -25,6 +25,11 @@
 extern "C" {
 #endif
 
+// Worker-runtime hooks for process-wide automatic LFMT lease accounting.
+int avm_worker_runtime_is_default(void);
+int avm_worker_lfmt_active_leases(void);
+void avm_worker_set_lfmt_auto(AVxWorker *const worker, int enable);
+
 // Frees the persistent per-worker GDF evaluation scratch. Safe to call when
 // no scratch exists; must be invoked when the encoder context is destroyed.
 static AVM_INLINE void av2_lfmt_gdf_scratch_release(AV2_COMP *cpi) {
@@ -72,6 +77,16 @@ static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {
 // pool starts only the newly requested suffix, while smaller requests reuse the
 // existing prefix. Unwind only the newly started workers on allocation/thread
 // failure so the previously active prefix stays intact.
+static AVM_INLINE AVxWorker *av2_lfmt_tag_pool(AVxWorker *workers,
+                                               int nthreads) {
+  const int auto_eligible =
+      getenv("AV2_LFMT") == NULL && avm_worker_runtime_is_default();
+  for (int i = 0; i < nthreads - 1; ++i) {
+    avm_worker_set_lfmt_auto(&workers[i], auto_eligible);
+  }
+  return workers;
+}
+
 static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
   if (cpi == NULL || nthreads <= 1 || nthreads > MAX_NUM_THREADS) return NULL;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
@@ -81,7 +96,9 @@ static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
     if (cpi->lfmt_pool_workers == NULL) return NULL;
     cpi->lfmt_pool_nthreads = 1;
   }
-  if (cpi->lfmt_pool_nthreads >= nthreads) return cpi->lfmt_pool_workers;
+  if (cpi->lfmt_pool_nthreads >= nthreads) {
+    return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads);
+  }
   const int first_new = cpi->lfmt_pool_nthreads - 1;
   for (int i = first_new; i < nthreads - 1; ++i) {
     AVxWorker *const worker = &cpi->lfmt_pool_workers[i];
@@ -97,7 +114,7 @@ static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
     }
   }
   cpi->lfmt_pool_nthreads = nthreads;
-  return cpi->lfmt_pool_workers;
+  return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads);
 }
 
 // Single source of truth for the AV2_LFMT worker count used by the
@@ -141,7 +158,8 @@ static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
     // Lend only the slots not occupied by workers already executing concurrent
     // coding phases, keeping one slot for the OS and the fixed cap of eight.
     const int busy_workers = av2_lfmt_runnable_workers();
-    n = cores - 1 - busy_workers;
+    const int leased_aux = avm_worker_lfmt_active_leases();
+    n = cores - 1 - busy_workers - leased_aux;
     if (n > 8) n = 8;
   }
   if (n <= 1) return 0;

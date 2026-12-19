@@ -2570,23 +2570,53 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
     if (tmp_rd > AVMMIN(best_rd, ref_best_rd)) return true;
   }
 
-  // Compute the tx-domain distortion. For 64x64 blocks or when a secondary
-  // transform (stx) is applied, the coded coefficients cover only part of the
-  // transform domain, so the residual energy (block_sse - coded_sse) is added
-  // as a correction. Prune if the resulting RD exceeds the threshold.
-  RD_STATS this_rd_stats;
-  dist_block_tx_domain(x, plane, block, tx_size, &this_rd_stats.dist,
-                       &this_rd_stats.sse);
-  int64_t tx_domain_dist;
-  if (stx != 0 || txsize_sqr_up_map[tx_size] == TX_64X64)
-    tx_domain_dist =
-        this_rd_stats.dist + AVMMAX((block_sse - this_rd_stats.sse), 0);
-  else
-    tx_domain_dist = this_rd_stats.dist;
+  // Stream the squared coefficient error in chunks, applying the same monotone
+  // depth and transform shifts as dist_block_tx_domain() to each partial sum.
+  // With zero uncoded correction the partial distortion is a lower bound, so a
+  // strict RD excess already certifies rejection.
+  const struct macroblock_plane *const p = &x->plane[plane];
+  const int block_offset = BLOCK_OFFSET(block);
+  const tran_low_t *const coeff = p->coeff + block_offset;
+  const tran_low_t *const dqcoeff = p->dqcoeff + block_offset;
+  const int buffer_length = av2_get_max_eob(tx_size);
+  const int bd_shift = 2 * (x->e_mbd.bd - 8);
+  const int64_t bd_round = bd_shift > 0 ? ((int64_t)1 << (bd_shift - 1)) : 0;
+  const int tx_shift = (MAX_TX_SCALE - av2_get_tx_scale(tx_size)) * 2;
+  const int64_t rd_limit = AVMMIN(best_rd, ref_best_rd);
+  int64_t error = 0;
+  const int chunk = 64;
+  for (int i = 0; i < buffer_length; i += chunk) {
+    const int chunk_end = AVMMIN(i + chunk, buffer_length);
+    int64_t chunk_error = 0;
+    for (int j = i; j < chunk_end; ++j) {
+      const int64_t diff = (int64_t)coeff[j] - (int64_t)dqcoeff[j];
+      chunk_error += diff * diff;
+    }
+    error += chunk_error;
+    if (rate_cost >= 0) {
+      const int64_t partial_dist =
+          RIGHT_SIGNED_SHIFT((error + bd_round) >> bd_shift, tx_shift);
+      const int64_t partial_rd = RDCOST(x->rdmult, rate_cost, partial_dist);
+      if (partial_rd > rd_limit) return true;
+    }
+  }
+  // Survivors finish both moments. The depth rounding and transform shift
+  // match av2_highbd_block_error() followed by dist_block_tx_domain().
+  int64_t square = 0;
+  for (int i = 0; i < buffer_length; ++i) {
+    const int64_t c = coeff[i];
+    square += c * c;
+  }
+  const int64_t tx_domain_dist_raw =
+      RIGHT_SIGNED_SHIFT((error + bd_round) >> bd_shift, tx_shift);
+  int64_t tx_domain_dist = tx_domain_dist_raw;
+  if (stx != 0 || txsize_sqr_up_map[tx_size] == TX_64X64) {
+    const int64_t tx_sse =
+        RIGHT_SIGNED_SHIFT((square + bd_round) >> bd_shift, tx_shift);
+    tx_domain_dist += AVMMAX(block_sse - tx_sse, 0);
+  }
   const int64_t tx_domain_rd = RDCOST(x->rdmult, rate_cost, tx_domain_dist);
-  if (tx_domain_rd > AVMMIN(best_rd, ref_best_rd)) return true;
-
-  return false;
+  return tx_domain_rd > rd_limit;
 }
 
 // Cap on tx-partition-type sweep in the fast two-pass dry pass. Value 2 =

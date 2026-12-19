@@ -75,14 +75,17 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 }
 
 // Row progress counters are written by one row's workers while the next row's
-// workers poll them; give each row its own 128-byte slot to avoid false sharing.
-// Word 0 is the completed column counter, word 1 is the row consumer's cached
-// safe-through frontier (written only by the worker encoding that row),
-// word 2 is the wait threshold registered by a row consumer for this row, and
-// word 3 counts waiters registered on the pthread fallback path.
+// workers poll them; give each row isolated 128-byte slots to avoid false
+// sharing. Line 0 holds the published completed-column counter (word 0) plus
+// the wait registration (word 2: threshold, word 3: fallback waiters). Line 1
+// holds the row consumer's cached safe-through frontier, which is private to
+// the consumer and must not invalidate the producer's progress line.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
+#define ROW_MT_SYNC_LINES_PER_ROW 2
+#define ROW_MT_SYNC_ROW_INTS \
+  (ROW_MT_SYNC_LINES_PER_ROW * ROW_MT_SYNC_STRIDE_INTS)
 
 // Mutexes and condition variables used by adjacent rows are contended by
 // different workers. Give each row's object its own cache-line slot instead of
@@ -114,12 +117,13 @@ static AVM_INLINE pthread_cond_t *row_mt_sync_cond(
 
 static AVM_INLINE int *row_mt_sync_finished_cols(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
-  return &row_mt_sync->num_finished_cols[row * ROW_MT_SYNC_STRIDE_INTS];
+  return &row_mt_sync->num_finished_cols[row * ROW_MT_SYNC_ROW_INTS];
 }
 
 static AVM_INLINE int *row_mt_sync_cached_safe_cols(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
-  return row_mt_sync_finished_cols(row_mt_sync, row) + 1;
+  return row_mt_sync_finished_cols(row_mt_sync, row) +
+         ROW_MT_SYNC_STRIDE_INTS;
 }
 
 static AVM_INLINE int *row_mt_sync_wait_threshold(
@@ -404,7 +408,7 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
       cm, row_mt_sync->num_finished_cols,
       (int *)avm_memalign(ROW_MT_SYNC_STRIDE_BYTES,
                           sizeof(*row_mt_sync->num_finished_cols) *
-                              ROW_MT_SYNC_STRIDE_INTS * rows));
+                              ROW_MT_SYNC_ROW_INTS * rows));
 
   row_mt_sync->rows = rows;
   // Set up nsync.

@@ -30,13 +30,15 @@ static inline int tf_round_power_of_two_int(int v, int n) {
   return (v + ((1 << n) >> 1)) >> n;
 }
 
-static inline double tf_noise_estimate_plane_scalar(const uint16_t *src,
-                                                    int width, int height,
-                                                    int stride,
-                                                    int bit_depth) {
+static inline void tf_noise_accumulate_plane_scalar_range(
+    const uint16_t *src, int width, int height, int stride, int bit_depth,
+    int row_begin, int row_end, int64_t *accum_io, int *count_io) {
   int64_t accum = 0;
   int count = 0;
-  for (int i = 1; i < height - 1; ++i) {
+  const int r0 = row_begin < 1 ? 1 : row_begin;
+  int r1 = row_end > height - 1 ? height - 1 : row_end;
+  if (r1 < r0) r1 = r0;
+  for (int i = r0; i < r1; ++i) {
     for (int j = 1; j < width - 1; ++j) {
       const int center_idx = i * stride + j;
       int mat[3][3];
@@ -62,6 +64,19 @@ static inline double tf_noise_estimate_plane_scalar(const uint16_t *src,
       }
     }
   }
+  *accum_io += accum;
+  *count_io += count;
+}
+
+static inline double tf_noise_estimate_plane_scalar(const uint16_t *src,
+                                                    int width, int height,
+                                                    int stride,
+                                                    int bit_depth) {
+  int64_t accum = 0;
+  int count = 0;
+  tf_noise_accumulate_plane_scalar_range(src, width, height, stride,
+                                         bit_depth, 1, height - 1, &accum,
+                                         &count);
   return (count < 16) ? -1.0 : (double)accum / (6 * count) * 1.25331413732;
 }
 
@@ -114,9 +129,9 @@ static inline void tf_noise_accumulate8(
   *count_hi = vaddq_u32(*count_hi, vandq_u32(mask_hi, vone));
 }
 
-static inline double tf_noise_estimate_plane_neon(const uint16_t *src,
-                                                  int width, int height,
-                                                  int stride, int bit_depth) {
+static inline void tf_noise_accumulate_plane_neon_range(
+    const uint16_t *src, int width, int height, int stride, int bit_depth,
+    int row_begin, int row_end, int64_t *accum_io, int *count_io) {
   const int shift = bit_depth - 8;
   const int rnd = (shift > 0) ? (1 << (shift - 1)) : 0;
   const int32x4_t vshift = vdupq_n_s32(-shift);
@@ -126,8 +141,11 @@ static inline double tf_noise_estimate_plane_neon(const uint16_t *src,
   uint32x4_t count_hi = vdupq_n_u32(0);
   int64_t accum = 0;
   int tail_count = 0;
+  const int r0 = row_begin < 1 ? 1 : row_begin;
+  int r1 = row_end > height - 1 ? height - 1 : row_end;
+  if (r1 < r0) r1 = r0;
 
-  for (int i = 1; i < height - 1; ++i) {
+  for (int i = r0; i < r1; ++i) {
     const uint16_t *const top = src + (i - 1) * stride;
     const uint16_t *const mid = src + i * stride;
     const uint16_t *const bot = src + (i + 1) * stride;
@@ -200,6 +218,17 @@ static inline double tf_noise_estimate_plane_neon(const uint16_t *src,
       (int)vaddvq_u64(vaddq_u64(vpaddlq_u32(count_lo),
                                 vpaddlq_u32(count_hi))) +
       tail_count;
+  *accum_io += accum;
+  *count_io += count;
+}
+
+static inline double tf_noise_estimate_plane_neon(const uint16_t *src,
+                                                  int width, int height,
+                                                  int stride, int bit_depth) {
+  int64_t accum = 0;
+  int count = 0;
+  tf_noise_accumulate_plane_neon_range(src, width, height, stride, bit_depth,
+                                       1, height - 1, &accum, &count);
   return (count < 16) ? -1.0 : (double)accum / (6 * count) * 1.25331413732;
 }
 #endif

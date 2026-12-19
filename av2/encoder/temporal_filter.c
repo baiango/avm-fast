@@ -29,6 +29,13 @@
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/temporal_filter.h"
+#include "av2/encoder/lfmt.h"
+#include "avm_util/avm_thread.h"
+
+static int tf_r5_item_enabled(const char *name) {
+  const char *e = getenv(name);
+  return e == NULL || atoi(e) != 0;
+}
 #include "av2/encoder/temporal_filter_kernels.h"
 #include "avm_dsp/avm_dsp_common.h"
 #include "avm_mem/avm_mem.h"
@@ -418,7 +425,7 @@ static void tf_init_child_ms_params(
  * Nothing returned. Results are saved in subblock_mvs and subblock_mses.
  */
 static void subblock_motion_search(
-    AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame_to_filter,
+    AV2_COMP *cpi, MACROBLOCK *mb, const YV12_BUFFER_CONFIG *frame_to_filter,
     const YV12_BUFFER_CONFIG *ref_frame, BLOCK_SIZE tf_block_size, int mb_row,
     int mb_col, BLOCK_SIZE subblock_size, int idx, int subblock_ofst_i,
     int subblock_ofst_j, FULLPEL_MOTION_SEARCH_PARAMS *full_ms_params,
@@ -426,7 +433,6 @@ static void subblock_motion_search(
     FULLPEL_MV start_mv, int step_param, int normal_step_param,
     SUBPEL_FORCE_STOP forced_stop, int high_noise_source, MV *subblock_mvs,
     int *subblock_mses) {
-  MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
 
   const int mb_height = block_size_high[tf_block_size];
@@ -532,7 +538,7 @@ static void subblock_motion_search(
  *
  * Nothing returned. Results are saved in subblock_mvs and subblock_mses.
  */
-static void tf_motion_search(AV2_COMP *cpi,
+static void tf_motion_search(AV2_COMP *cpi, MACROBLOCK *mb,
                              const YV12_BUFFER_CONFIG *frame_to_filter,
                              const YV12_BUFFER_CONFIG *ref_frame,
                              const BLOCK_SIZE block_size, const int mb_row,
@@ -555,7 +561,6 @@ static void tf_motion_search(AV2_COMP *cpi,
   const AV2_COMMON *cm = &cpi->common;
   const int is_ibc_cost = 0;
 
-  MACROBLOCK *const mb = &cpi->td.mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
   const struct buf_2d ori_src_buf = mb->plane[0].src;
   const struct buf_2d ori_pre_buf = mbd->plane[0].pre[0];
@@ -683,12 +688,12 @@ static void tf_motion_search(AV2_COMP *cpi,
           start_mv = get_fullmv_from_mv(ref_mv);
           full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
 
-          subblock_motion_search(cpi, frame_to_filter, ref_frame, block_size,
-                                 mb_row, mb_col, midblock_size, midblock_idx, i,
-                                 j, &full_ms_mid, &ms_mid, &baseline_mv,
-                                 start_mv, search_step_param, step_param,
-                                 child_forced_stop, high_noise_source,
-                                 midblock_mvs, midblock_mses);
+          subblock_motion_search(cpi, mb, frame_to_filter, ref_frame,
+                                 block_size, mb_row, mb_col, midblock_size,
+                                 midblock_idx, i, j, &full_ms_mid, &ms_mid,
+                                 &baseline_mv, start_mv, search_step_param,
+                                 step_param, child_forced_stop,
+                                 high_noise_source, midblock_mvs, midblock_mses);
 
           // On 4 sub-blocks in 1 mid-block.
           {
@@ -702,11 +707,11 @@ static void tf_motion_search(AV2_COMP *cpi,
             for (int bi = 0; bi < midblock_height; bi += subblock_height) {
               for (int bj = 0; bj < midblock_width; bj += subblock_width) {
                 subblock_motion_search(
-                    cpi, frame_to_filter, ref_frame, block_size, mb_row, mb_col,
-                    subblock_size, bidx, (i + bi), (j + bj), &full_ms_sub,
-                    &ms_sub, &baseline_mv, start_mv, search_step_param,
-                    step_param, child_forced_stop, high_noise_source,
-                    subblock_mvs, subblock_mses);
+                    cpi, mb, frame_to_filter, ref_frame, block_size, mb_row,
+                    mb_col, subblock_size, bidx, (i + bi), (j + bj),
+                    &full_ms_sub, &ms_sub, &baseline_mv, start_mv,
+                    search_step_param, step_param, child_forced_stop,
+                    high_noise_source, subblock_mvs, subblock_mses);
                 ++bidx;
               }
             }
@@ -1555,13 +1560,1457 @@ typedef struct {
  * \return Difference between filtered frame and the original frame
  *         (sum and sse)
  */
+typedef struct {
+  AV2_COMP *cpi;
+  YV12_BUFFER_CONFIG **frames;
+  const YV12_BUFFER_CONFIG *frame_to_filter;
+  const struct scale_factors *scale;
+  const double *noise_levels;
+  FRAME_DIFF *row_diff;
+  int num_frames;
+  int filter_frame_idx;
+  int is_key_frame;
+  int unscaled;
+  int mb_height;
+  int mb_width;
+  int mb_pels;
+  int mb_rows;
+  int mb_cols;
+  int num_planes;
+  int mi_h;
+  int mi_w;
+  int q_factor;
+  int filter_strength;
+  int high_noise_source;
+#if !defined(__ARM_NEON)
+  int is_yuv422_format;
+#endif
+#if defined(__ARM_NEON)
+  double decay_factor[MAX_MB_PLANE];
+#endif
+  int *row_order;
+  int use_row_ticket;
+  int next_row_ticket;
+  int team_cap;
+} TfFilterCtx;
+
+typedef struct TfPipeline TfPipeline;
+
+typedef struct {
+  TfFilterCtx *ctx;
+  MACROBLOCK *mb;
+  MB_MODE_INFO *tmp_mb_mode_info;
+  uint16_t *pred;
+  uint32_t *accum;
+  uint16_t *count;
+#if defined(__ARM_NEON)
+  uint32_t *square_diff;
+#endif
+  int row_begin;
+  int row_end;
+  int owns_mb;
+  int owns_scratch;
+  int lane_index;
+  TfPipeline *pipeline;
+} TfLane;
+
+typedef struct {
+  unsigned char *base;
+  size_t total_bytes;
+  size_t lane_stride;
+  int nlanes;
+  size_t mi_off;
+  size_t pred_off;
+  size_t accum_off;
+  size_t count_off;
+  size_t diff_off;
+  int has_diff;
+} TfArena;
+
+static int tf_lane_alloc_scratch(TfLane *lane, const int num_planes,
+                                 const int mb_pels) {
+  const size_t total_pels = (size_t)num_planes * (size_t)mb_pels;
+  lane->pred =
+      (uint16_t *)avm_memalign(32, total_pels * sizeof(*lane->pred));
+  lane->accum =
+      (uint32_t *)avm_memalign(16, total_pels * sizeof(*lane->accum));
+  lane->count =
+      (uint16_t *)avm_memalign(16, total_pels * sizeof(*lane->count));
+#if defined(__ARM_NEON)
+  lane->square_diff =
+      (uint32_t *)avm_memalign(16, total_pels * sizeof(*lane->square_diff));
+#endif
+  if (lane->pred == NULL || lane->accum == NULL || lane->count == NULL
+#if defined(__ARM_NEON)
+      || lane->square_diff == NULL
+#endif
+  ) {
+    return 0;
+  }
+  return 1;
+}
+
+static void tf_lane_free(TfLane *lane) {
+  if (lane->owns_scratch) {
+    avm_free(lane->pred);
+    avm_free(lane->accum);
+    avm_free(lane->count);
+#if defined(__ARM_NEON)
+    avm_free(lane->square_diff);
+#endif
+    if (lane->tmp_mb_mode_info != NULL) {
+      avm_free(lane->tmp_mb_mode_info);
+      lane->tmp_mb_mode_info = NULL;
+    }
+  }
+  if (lane->owns_mb && lane->mb != NULL) {
+    avm_free(lane->mb);
+    lane->mb = NULL;
+  }
+  lane->pred = NULL;
+  lane->accum = NULL;
+  lane->count = NULL;
+#if defined(__ARM_NEON)
+  lane->square_diff = NULL;
+#endif
+  lane->owns_scratch = 0;
+}
+
+static int tf_arena_add_slice(size_t *const offset, const size_t alignment,
+                              const size_t bytes, size_t *const slice_off) {
+  const size_t rem = *offset % alignment;
+  if (rem != 0) {
+    const size_t add = alignment - rem;
+    if (*offset > SIZE_MAX - add) return 0;
+    *offset += add;
+  }
+  if (*offset > SIZE_MAX - bytes) return 0;
+  *slice_off = *offset;
+  *offset += bytes;
+  return 1;
+}
+
+static int tf_arena_align_up(size_t *const value, const size_t alignment) {
+  const size_t rem = *value % alignment;
+  if (rem != 0) {
+    const size_t add = alignment - rem;
+    if (*value > SIZE_MAX - add) return 0;
+    *value += add;
+  }
+  return 1;
+}
+
+static int tf_arena_init(TfArena *const arena, const int nlanes,
+                         const int num_planes, const int mb_pels) {
+  memset(arena, 0, sizeof(*arena));
+  if (nlanes < 1 || num_planes < 1 || mb_pels < 1) return 0;
+  const size_t total_pels = (size_t)num_planes * (size_t)mb_pels;
+  if (total_pels > SIZE_MAX / sizeof(uint32_t)) return 0;
+  size_t off = 0;
+  if (!tf_arena_add_slice(&off, 128, sizeof(MB_MODE_INFO), &arena->mi_off))
+    return 0;
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint16_t),
+                          &arena->pred_off))
+    return 0;
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint32_t),
+                          &arena->accum_off))
+    return 0;
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint16_t),
+                          &arena->count_off))
+    return 0;
+#if defined(__ARM_NEON)
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint32_t),
+                          &arena->diff_off))
+    return 0;
+  arena->has_diff = 1;
+#endif
+  if (!tf_arena_align_up(&off, 128)) return 0;
+  if (off > SIZE_MAX / (size_t)nlanes) return 0;
+  arena->lane_stride = off;
+  arena->total_bytes = off * (size_t)nlanes;
+  arena->nlanes = nlanes;
+  const char *const no_arena = getenv("AV2_R5_135_NO_ARENA");
+  if (no_arena != NULL && atoi(no_arena) != 0) return 0;
+  arena->base = (unsigned char *)avm_memalign(128, arena->total_bytes);
+  if (arena->base == NULL) return 0;
+  const char *const poison = getenv("AV2_R5_135_POISON_ARENA");
+  if (poison != NULL && atoi(poison) != 0) {
+    memset(arena->base, 0xA5, arena->total_bytes);
+  }
+  return 1;
+}
+
+static void tf_arena_release(TfArena *const arena) {
+  avm_free(arena->base);
+  arena->base = NULL;
+  arena->total_bytes = 0;
+  arena->nlanes = 0;
+}
+
+static void tf_lane_clear_mbmi(TfLane *lane) {
+  if (lane->tmp_mb_mode_info == NULL) return;
+  memset(lane->tmp_mb_mode_info, 0, sizeof(MB_MODE_INFO));
+  lane->tmp_mb_mode_info->motion_mode = SIMPLE_TRANSLATION;
+}
+
+static void tf_lane_seed_search_view(TfLane *lane, const AV2_COMP *cpi) {
+  MACROBLOCK *const mb = lane->mb;
+  MACROBLOCKD *const mbd = &mb->e_mbd;
+  const MACROBLOCK *const src = &cpi->td.mb;
+  const MACROBLOCKD *const smbd = &src->e_mbd;
+  mb->mv_limits = src->mv_limits;
+  mb->plane[0].src = src->plane[0].src;
+  mb->mv_costs.errorperbit = src->mv_costs.errorperbit;
+  mb->mv_costs.sadperbit = src->mv_costs.sadperbit;
+  mbd->plane[0].pre[0] = smbd->plane[0].pre[0];
+  mbd->bd = smbd->bd;
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    mbd->plane[p].subsampling_x = smbd->plane[p].subsampling_x;
+    mbd->plane[p].subsampling_y = smbd->plane[p].subsampling_y;
+  }
+  mbd->mi_row = smbd->mi_row;
+  mbd->mi_col = smbd->mi_col;
+  mbd->tree_type = smbd->tree_type;
+  mbd->block_ref_scale_factors[0] = smbd->block_ref_scale_factors[0];
+  mbd->block_ref_scale_factors[1] = smbd->block_ref_scale_factors[1];
+}
+
+static void tf_lane_bind_arena(TfLane *lane, TfArena *const arena,
+                               const int lane_index) {
+  unsigned char *const slice =
+      arena->base + (size_t)lane_index * arena->lane_stride;
+  lane->tmp_mb_mode_info = (MB_MODE_INFO *)(slice + arena->mi_off);
+  lane->pred = (uint16_t *)(slice + arena->pred_off);
+  lane->accum = (uint32_t *)(slice + arena->accum_off);
+  lane->count = (uint16_t *)(slice + arena->count_off);
+#if defined(__ARM_NEON)
+  lane->square_diff = (uint32_t *)(slice + arena->diff_off);
+#endif
+  lane->owns_scratch = 0;
+}
+
+static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx,
+                              TfArena *const arena, const int lane_index) {
+  memset(lane, 0, sizeof(*lane));
+  lane->ctx = ctx;
+  lane->lane_index = lane_index;
+  lane->mb = (MACROBLOCK *)avm_malloc(sizeof(*lane->mb));
+  if (lane->mb == NULL) return 0;
+  lane->owns_mb = 1;
+  if (tf_r5_item_enabled("AV2_R5_134")) {
+    const char *const poison = getenv("AV2_R5_134_POISON");
+    if (poison != NULL && atoi(poison) != 0) {
+      memset(lane->mb, 0xA5, sizeof(*lane->mb));
+    }
+    tf_lane_seed_search_view(lane, cpi);
+  } else {
+    *lane->mb = cpi->td.mb;
+  }
+  if (arena != NULL && arena->base != NULL) {
+    tf_lane_bind_arena(lane, arena, lane_index);
+  } else {
+    lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
+    if (lane->tmp_mb_mode_info == NULL) {
+      tf_lane_free(lane);
+      return 0;
+    }
+    if (!tf_lane_alloc_scratch(lane, ctx->num_planes, ctx->mb_pels)) {
+      avm_free(lane->tmp_mb_mode_info);
+      lane->tmp_mb_mode_info = NULL;
+      tf_lane_free(lane);
+      return 0;
+    }
+    lane->owns_scratch = 1;
+  }
+  lane->mb->e_mbd.mi = &lane->tmp_mb_mode_info;
+  // Rebind the temporary prediction scratch to this lane's own buffer.
+  lane->mb->e_mbd.tmp_upsample_pred = lane->pred;
+  return 1;
+}
+
+static FRAME_DIFF tf_process_row(TfLane *lane, const int mb_row) {
+  TfFilterCtx *const ctx = lane->ctx;
+  AV2_COMP *const cpi = ctx->cpi;
+  MACROBLOCK *const mb = lane->mb;
+  MACROBLOCKD *const mbd = &mb->e_mbd;
+  const YV12_BUFFER_CONFIG *const frame_to_filter = ctx->frame_to_filter;
+  YV12_BUFFER_CONFIG **const frames = ctx->frames;
+  const BLOCK_SIZE block_size = TF_BLOCK_SIZE;
+  const int num_frames = ctx->num_frames;
+  const int filter_frame_idx = ctx->filter_frame_idx;
+  const int is_key_frame = ctx->is_key_frame;
+  const int unscaled = ctx->unscaled;
+  const int mb_height = ctx->mb_height;
+  const int mb_width = ctx->mb_width;
+  const int mb_cols = ctx->mb_cols;
+  const int num_planes = ctx->num_planes;
+  const int mi_h = ctx->mi_h;
+  const int mi_w = ctx->mi_w;
+  const int high_noise_source = ctx->high_noise_source;
+#if defined(__ARM_NEON)
+  uint32_t *const square_diff = lane->square_diff;
+  const double *const decay_factor = ctx->decay_factor;
+#endif
+  FRAME_DIFF diff = { 0, 0 };
+
+  av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
+                        (mb_row << mi_h), (mb_height >> MI_SIZE_LOG2),
+                        cpi->oxcf.border_in_pixels);
+  // Motion of the preceding block in raster order, per reference frame.
+  MV prev_frame_block_mv[MAX_LAG_BUFFERS];
+  int prev_frame_block_mv_valid[MAX_LAG_BUFFERS] = { 0 };
+  for (int i = 0; i < num_frames; ++i) prev_frame_block_mv_valid[i] = 0;
+  for (int mb_col = 0; mb_col < mb_cols; mb_col++) {
+    av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
+                          (mb_col << mi_w), (mb_width >> MI_SIZE_LOG2),
+                          cpi->oxcf.border_in_pixels);
+    if (unscaled) {
+      tf_init_temporal_filter_self_direct(frame_to_filter, mbd, block_size,
+                                          mb_row, mb_col, num_planes,
+                                          lane->accum, lane->count);
+    } else {
+      int plane_offset = 0;
+      for (int plane = 0; plane < num_planes; ++plane) {
+        const int plane_h = mb_height >> mbd->plane[plane].subsampling_y;
+        const int plane_w = mb_width >> mbd->plane[plane].subsampling_x;
+        memset(lane->accum + plane_offset, 0,
+               plane_h * plane_w * sizeof(lane->accum[0]));
+        memset(lane->count + plane_offset, 0,
+               plane_h * plane_w * sizeof(lane->count[0]));
+        plane_offset += ctx->mb_pels;
+      }
+    }
+    MV ref_mv = kZeroMv;  // Reference motion vector passed down along frames.
+    // Perform temporal filtering frame by frame.
+    for (int frame = 0; frame < num_frames; frame++) {
+      if (frames[frame] == NULL) continue;
+      // Motion search.
+      // block size is 64x64. 16 16x16 in 1 64x64.
+      // Store motion search results in 16x16 units.
+      MV subblock_mvs[16] = { kZeroMv, kZeroMv, kZeroMv, kZeroMv,
+                              kZeroMv, kZeroMv, kZeroMv, kZeroMv,
+                              kZeroMv, kZeroMv, kZeroMv, kZeroMv,
+                              kZeroMv, kZeroMv, kZeroMv, kZeroMv };
+      int subblock_mses[16] = { INT_MAX, INT_MAX, INT_MAX, INT_MAX,
+                                INT_MAX, INT_MAX, INT_MAX, INT_MAX,
+                                INT_MAX, INT_MAX, INT_MAX, INT_MAX,
+                                INT_MAX, INT_MAX, INT_MAX, INT_MAX };
+      if (frame == filter_frame_idx) {  // Frame to be filtered.
+        // Change ref_mv sign for following frames.
+        ref_mv.row *= -1;
+        ref_mv.col *= -1;
+      } else {  // Other reference frames.
+        const int temporal_distance = abs(frame - filter_frame_idx);
+        const SUBPEL_FORCE_STOP child_forced_stop =
+            (high_noise_source && temporal_distance > 2) ? QUARTER_PEL
+                                                         : EIGHTH_PEL;
+        const MV seed_mv = ref_mv;
+        const int reduce_radius =
+            temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
+            tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
+        tf_motion_search(cpi, mb, frame_to_filter, frames[frame], block_size,
+                         mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
+                         child_forced_stop, reduce_radius, high_noise_source);
+        prev_frame_block_mv[frame] = ref_mv;
+        prev_frame_block_mv_valid[frame] = 1;
+      }
+      // For an unscaled center frame the accumulators were initialized
+      // directly from the source above; only the sign flip is still needed.
+      if (frame == filter_frame_idx && unscaled) continue;
+      // With an unscaled frame and zero motion (the self contribution), the
+      // source samples can be accumulated directly without building a
+      // predictor copy.
+      tf_build_predictor(frames[frame], mbd, block_size, mb_row, mb_col,
+                         num_planes, ctx->scale, subblock_mvs, lane->pred);
+
+      // Perform weighted averaging.
+      if (frame == filter_frame_idx) {  // Frame to be filtered.
+        tf_apply_temporal_filter_self(mbd, block_size, num_planes, lane->pred,
+                                      lane->accum, lane->count);
+      } else {  // Other reference frames.
+#if defined(__ARM_NEON)
+        tf_apply_temporal_filter_c_impl(
+            frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+            decay_factor, subblock_mvs, subblock_mses, square_diff,
+            lane->pred, lane->accum, lane->count);
+#else
+        if (!ctx->is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
+            TF_WINDOW_LENGTH == 5) {
+          av2_highbd_apply_temporal_filter(
+              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+              ctx->noise_levels, subblock_mvs, subblock_mses, ctx->q_factor,
+              ctx->filter_strength, lane->pred, lane->accum, lane->count);
+        } else {
+          av2_highbd_apply_temporal_filter_c(
+              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
+              ctx->noise_levels, subblock_mvs, subblock_mses, ctx->q_factor,
+              ctx->filter_strength, lane->pred, lane->accum, lane->count);
+        }
+#endif
+      }
+    }
+    tf_normalize_filtered_frame(mbd, block_size, mb_row, mb_col, num_planes,
+                                lane->accum, lane->count,
+                                &cpi->alt_ref_buffer);
+
+    if (!is_key_frame) {
+      const int y_height = mb_height >> mbd->plane[0].subsampling_y;
+      const int y_width = mb_width >> mbd->plane[0].subsampling_x;
+      const int source_y_stride = frame_to_filter->y_stride;
+      const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
+      const int source_offset =
+          mb_row * y_height * source_y_stride + mb_col * y_width;
+      const int filter_offset =
+          mb_row * y_height * filter_y_stride + mb_col * y_width;
+      unsigned int sse = 0;
+      cpi->fn_ptr[block_size].vf(frame_to_filter->y_buffer + source_offset,
+                                 source_y_stride,
+                                 cpi->alt_ref_buffer.y_buffer + filter_offset,
+                                 filter_y_stride, &sse);
+      diff.sum += sse;
+      diff.sse += (int64_t)sse * sse;
+    }
+  }
+  return diff;
+}
+
+static int tf_row_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  TfLane *const lane = (TfLane *)data1;
+  TfFilterCtx *const ctx = lane->ctx;
+  tf_lane_clear_mbmi(lane);
+  if (ctx->use_row_ticket) {
+    for (;;) {
+      const int ticket =
+          __atomic_fetch_add(&ctx->next_row_ticket, 1, __ATOMIC_RELAXED);
+      if (ticket >= ctx->mb_rows) break;
+      const int mb_row = ctx->row_order != NULL ? ctx->row_order[ticket]
+                                                : ticket;
+      ctx->row_diff[mb_row] = tf_process_row(lane, mb_row);
+    }
+  } else {
+    for (int mb_row = lane->row_begin; mb_row < lane->row_end; ++mb_row) {
+      ctx->row_diff[mb_row] = tf_process_row(lane, mb_row);
+    }
+  }
+  return 1;
+}
+
+static void tf_build_row_order(TfFilterCtx *ctx, int *const order,
+                               int64_t *const scores) {
+  const int mb_rows = ctx->mb_rows;
+  const YV12_BUFFER_CONFIG *const src_frame = ctx->frame_to_filter;
+  const int width = src_frame->y_crop_width;
+  const int height = src_frame->y_crop_height;
+  const int mb_height = ctx->mb_height;
+  const uint16_t *ref_y = NULL;
+  int ref_stride = 0;
+  int best_dist = INT_MAX;
+  for (int f = 0; f < ctx->num_frames; ++f) {
+    if (ctx->frames[f] == NULL || f == ctx->filter_frame_idx) continue;
+    const int d = abs(f - ctx->filter_frame_idx);
+    if (d < best_dist) {
+      best_dist = d;
+      ref_y = ctx->frames[f]->y_buffer;
+      ref_stride = ctx->frames[f]->y_stride;
+    }
+  }
+  for (int row = 0; row < mb_rows; ++row) {
+    order[row] = row;
+    scores[row] = 0;
+    if (ref_y == NULL || width < 2 || height < 2) continue;
+    const int y_base = row * mb_height;
+    const int y_band = AVMMIN(mb_height, height - y_base);
+    if (y_band <= 0) continue;
+    const int samples_x = AVMMIN(48, width);
+    int64_t score = 0;
+    for (int sy = 0; sy < 4; ++sy) {
+      int y = y_base + (sy * y_band) / 4;
+      if (y >= height) y = height - 1;
+      const uint16_t *srow = src_frame->y_buffer + y * src_frame->y_stride;
+      const uint16_t *rrow = ref_y + y * ref_stride;
+      for (int sx = 0; sx < samples_x; ++sx) {
+        const int x = (int)(((int64_t)sx * (width - 1)) /
+                            (samples_x > 1 ? samples_x - 1 : 1));
+        const int sv = srow[x];
+        const int rv = rrow[x];
+        score += sv >= rv ? sv - rv : rv - sv;
+        if (x + 1 < width) {
+          const int dx = srow[x + 1] - sv;
+          score += dx >= 0 ? dx : -dx;
+        }
+      }
+    }
+    scores[row] = score;
+  }
+  for (int i = 1; i < mb_rows; ++i) {
+    const int key = order[i];
+    int j = i - 1;
+    while (j >= 0 &&
+           (scores[order[j]] < scores[key] ||
+            (scores[order[j]] == scores[key] && order[j] > key))) {
+      order[j + 1] = order[j];
+      --j;
+    }
+    order[j + 1] = key;
+  }
+}
+
+static int tf_requested_threads(const AV2_COMP *cpi) {
+#if CONFIG_MULTITHREAD
+  int n = cpi->oxcf.max_threads;
+  if (n < 1) n = 1;
+  if (n > MAX_NUM_THREADS) n = MAX_NUM_THREADS;
+  return n;
+#else
+  (void)cpi;
+  return 1;
+#endif
+}
+
+static int tf_effective_threads(const AV2_COMP *cpi,
+                                const TfFilterCtx *const ctx) {
+  int n = tf_requested_threads(cpi);
+  if (ctx != NULL && ctx->team_cap > 0 && ctx->team_cap < n) {
+    n = ctx->team_cap;
+  }
+  return n < 1 ? 1 : n;
+}
+
+static int tf_num_workers(const AV2_COMP *cpi, const int mb_rows,
+                          const int team_cap) {
+  int n = tf_requested_threads(cpi);
+  if (team_cap > 0 && team_cap < n) n = team_cap;
+  if (n > mb_rows) n = mb_rows;
+  return n < 1 ? 1 : n;
+}
+
+#if CONFIG_MULTITHREAD
+typedef struct {
+  int row;
+  int strip;
+  int col_begin;
+  int col_end;
+  MV *mvs;
+  int *mses;
+  MV end_mv[MAX_LAG_BUFFERS];
+  int end_mv_valid[MAX_LAG_BUFFERS];
+  FRAME_DIFF diff;
+} TfStrip;
+
+#define TF_SLAB_BLOCKS 2
+#define TF_SLABS_PER_LANE 2
+
+typedef struct {
+  uint32_t *accum;
+  uint16_t *count;
+  int busy;
+  int strip_idx;
+  int row;
+  int col_begin;
+  int num_blocks;
+} TfSlab;
+
+struct TfPipeline {
+  TfFilterCtx *ctx;
+  TfStrip *strips;
+  MV *mv_pool;
+  int *mse_pool;
+  int mb_rows;
+  int mb_cols;
+  int strips_per_row;
+  int total_strips;
+  int total_tasks;
+  int completed;
+  int *search_q;
+  int sq_begin;
+  int sq_end;
+  int *pred_q;
+  int pq_begin;
+  int pq_end;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  int mutex_inited;
+  int cond_inited;
+  TfSlab *slabs;
+  int num_slabs;
+  TfSlab **norm_q;
+  int norm_q_cap;
+  int norm_head;
+  int norm_tail;
+  int norm_count;
+  int norm_pending;
+  unsigned int *block_sse;
+  int use_norm_offload;
+  int force_inline;
+  int norm_delay_us;
+};
+
+static int tf_choose_strips_per_row(const int mb_rows, const int mb_cols,
+                                    const int max_threads) {
+  if (mb_cols < 2 || max_threads < 2) return 1;
+  const int max_s = AVMMIN(4, mb_cols);
+  int best_s = 1;
+  double best_cost = 1e30;
+  for (int s = 1; s <= max_s; ++s) {
+    const int tasks = mb_rows * s;
+    const int waves = (tasks + max_threads - 1) / max_threads;
+    const double cost = (double)waves / (double)s;
+    if (cost + 1e-9 < best_cost) {
+      best_cost = cost;
+      best_s = s;
+    }
+  }
+  return best_s;
+}
+
+static int tf_pipeline_init(TfPipeline *pipe, TfFilterCtx *ctx,
+                            const int strips_per_row) {
+  memset(pipe, 0, sizeof(*pipe));
+  pipe->ctx = ctx;
+  pipe->mb_rows = ctx->mb_rows;
+  pipe->mb_cols = ctx->mb_cols;
+  pipe->strips_per_row = strips_per_row;
+  pipe->total_strips = ctx->mb_rows * strips_per_row;
+  pipe->total_tasks = 2 * pipe->total_strips;
+  pipe->strips =
+      (TfStrip *)avm_calloc((size_t)pipe->total_strips, sizeof(TfStrip));
+  pipe->search_q =
+      (int *)avm_malloc((size_t)pipe->total_strips * sizeof(int));
+  pipe->pred_q =
+      (int *)avm_malloc((size_t)pipe->total_strips * sizeof(int));
+  if (pipe->strips == NULL || pipe->search_q == NULL ||
+      pipe->pred_q == NULL) {
+    return 0;
+  }
+  const size_t blocks = (size_t)ctx->mb_rows * (size_t)ctx->mb_cols;
+  size_t entries = blocks;
+  if (ctx->num_frames <= 0 || entries > SIZE_MAX / (size_t)ctx->num_frames ||
+      entries > SIZE_MAX / 16 / (size_t)ctx->num_frames) {
+    return 0;
+  }
+  entries *= (size_t)ctx->num_frames * 16;
+  if (entries > SIZE_MAX / sizeof(MV) || entries > SIZE_MAX / sizeof(int)) {
+    return 0;
+  }
+  pipe->mv_pool = (MV *)avm_malloc(entries * sizeof(MV));
+  pipe->mse_pool = (int *)avm_malloc(entries * sizeof(int));
+  if (pipe->mv_pool == NULL || pipe->mse_pool == NULL) return 0;
+  for (int row = 0; row < ctx->mb_rows; ++row) {
+    for (int s = 0; s < strips_per_row; ++s) {
+      const int idx = row * strips_per_row + s;
+      TfStrip *const st = &pipe->strips[idx];
+      st->row = row;
+      st->strip = s;
+      st->col_begin = (ctx->mb_cols * s) / strips_per_row;
+      st->col_end = (ctx->mb_cols * (s + 1)) / strips_per_row;
+      const size_t off =
+          ((size_t)row * (size_t)ctx->mb_cols + (size_t)st->col_begin) *
+          (size_t)ctx->num_frames * 16;
+      st->mvs = pipe->mv_pool + off;
+      st->mses = pipe->mse_pool + off;
+    }
+  }
+  for (int k = 0; k < ctx->mb_rows; ++k) {
+    const int row = ctx->row_order != NULL ? ctx->row_order[k] : k;
+    pipe->search_q[pipe->sq_end++] = row * strips_per_row;
+  }
+  if (pthread_mutex_init(&pipe->mutex, NULL) != 0) return 0;
+  pipe->mutex_inited = 1;
+  if (pthread_cond_init(&pipe->cond, NULL) != 0) return 0;
+  pipe->cond_inited = 1;
+  return 1;
+}
+
+static int tf_pipeline_setup_offload(TfPipeline *pipe, const int nthreads) {
+  TfFilterCtx *const ctx = pipe->ctx;
+  if (nthreads < 2 || ctx == NULL) return 0;
+  const int num_slabs = nthreads * TF_SLABS_PER_LANE;
+  const size_t block_pels = (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  const size_t pixels_per_slab = (size_t)TF_SLAB_BLOCKS * block_pels;
+  const size_t accum_bytes =
+      (size_t)num_slabs * pixels_per_slab * sizeof(uint32_t);
+  const size_t count_bytes =
+      (size_t)num_slabs * pixels_per_slab * sizeof(uint16_t);
+  if (accum_bytes > SIZE_MAX - count_bytes) return 0;
+  if (accum_bytes + count_bytes > (16u * 1024u * 1024u)) return 0;
+  pipe->slabs = (TfSlab *)avm_calloc((size_t)num_slabs, sizeof(TfSlab));
+  pipe->norm_q = (TfSlab **)avm_calloc((size_t)num_slabs, sizeof(TfSlab *));
+  const size_t blocks = (size_t)ctx->mb_rows * (size_t)ctx->mb_cols;
+  pipe->block_sse =
+      (unsigned int *)avm_calloc(blocks, sizeof(unsigned int));
+  if (pipe->slabs == NULL || pipe->norm_q == NULL ||
+      pipe->block_sse == NULL) {
+    return 0;
+  }
+  for (int i = 0; i < num_slabs; ++i) {
+    pipe->slabs[i].accum = (uint32_t *)avm_memalign(
+        32, pixels_per_slab * sizeof(uint32_t));
+    pipe->slabs[i].count = (uint16_t *)avm_memalign(
+        32, pixels_per_slab * sizeof(uint16_t));
+    if (pipe->slabs[i].accum == NULL || pipe->slabs[i].count == NULL) {
+      return 0;
+    }
+  }
+  pipe->num_slabs = num_slabs;
+  pipe->norm_q_cap = num_slabs;
+  pipe->norm_head = 0;
+  pipe->norm_tail = 0;
+  pipe->norm_count = 0;
+  pipe->norm_pending = 0;
+  pipe->use_norm_offload = 1;
+  const char *const force = getenv("AV2_R5_139_FORCE_INLINE");
+  pipe->force_inline = force != NULL && atoi(force) != 0;
+  const char *const delay = getenv("AV2_R5_139_NORM_DELAY_US");
+  pipe->norm_delay_us = delay != NULL ? atoi(delay) : 0;
+  if (pipe->norm_delay_us < 0) pipe->norm_delay_us = 0;
+  return 1;
+}
+
+static void tf_pipeline_release(TfPipeline *pipe) {
+  if (pipe->slabs != NULL) {
+    for (int i = 0; i < pipe->num_slabs; ++i) {
+      avm_free(pipe->slabs[i].accum);
+      avm_free(pipe->slabs[i].count);
+    }
+    avm_free(pipe->slabs);
+    pipe->slabs = NULL;
+  }
+  avm_free(pipe->norm_q);
+  pipe->norm_q = NULL;
+  avm_free(pipe->block_sse);
+  pipe->block_sse = NULL;
+  pipe->num_slabs = 0;
+  pipe->norm_q_cap = 0;
+  pipe->norm_count = 0;
+  pipe->norm_head = 0;
+  pipe->norm_tail = 0;
+  pipe->norm_pending = 0;
+  pipe->use_norm_offload = 0;
+  if (pipe->cond_inited) {
+    pthread_cond_destroy(&pipe->cond);
+    pipe->cond_inited = 0;
+  }
+  if (pipe->mutex_inited) {
+    pthread_mutex_destroy(&pipe->mutex);
+    pipe->mutex_inited = 0;
+  }
+  avm_free(pipe->strips);
+  avm_free(pipe->search_q);
+  avm_free(pipe->pred_q);
+  avm_free(pipe->mv_pool);
+  avm_free(pipe->mse_pool);
+  pipe->strips = NULL;
+  pipe->search_q = NULL;
+  pipe->pred_q = NULL;
+  pipe->mv_pool = NULL;
+  pipe->mse_pool = NULL;
+}
+
+static void tf_pipeline_search_strip(TfLane *lane, TfPipeline *pipe,
+                                     const int idx) {
+  TfFilterCtx *const ctx = pipe->ctx;
+  AV2_COMP *const cpi = ctx->cpi;
+  MACROBLOCK *const mb = lane->mb;
+  TfStrip *const strip = &pipe->strips[idx];
+  const int mb_row = strip->row;
+  const int mb_height = ctx->mb_height;
+  const int num_frames = ctx->num_frames;
+  const int filter_frame_idx = ctx->filter_frame_idx;
+  const int high_noise_source = ctx->high_noise_source;
+  MV prev_frame_block_mv[MAX_LAG_BUFFERS];
+  int prev_frame_block_mv_valid[MAX_LAG_BUFFERS];
+  if (strip->strip == 0) {
+    for (int i = 0; i < num_frames; ++i) {
+      prev_frame_block_mv[i] = kZeroMv;
+      prev_frame_block_mv_valid[i] = 0;
+    }
+  } else {
+    const TfStrip *const prev = &pipe->strips[idx - 1];
+    for (int i = 0; i < num_frames; ++i) {
+      prev_frame_block_mv[i] = prev->end_mv[i];
+      prev_frame_block_mv_valid[i] = prev->end_mv_valid[i];
+    }
+  }
+  av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
+                        (mb_row << ctx->mi_h), (mb_height >> MI_SIZE_LOG2),
+                        cpi->oxcf.border_in_pixels);
+  for (int mb_col = strip->col_begin; mb_col < strip->col_end; ++mb_col) {
+    av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
+                          (mb_col << ctx->mi_w), (ctx->mb_width >> MI_SIZE_LOG2),
+                          cpi->oxcf.border_in_pixels);
+    MV ref_mv = kZeroMv;
+    for (int frame = 0; frame < num_frames; frame++) {
+      if (ctx->frames[frame] == NULL) continue;
+      const size_t off =
+          ((size_t)(mb_col - strip->col_begin) * (size_t)num_frames +
+           (size_t)frame) *
+          16;
+      MV *const subblock_mvs = strip->mvs + off;
+      int *const subblock_mses = strip->mses + off;
+      for (int i = 0; i < 16; ++i) {
+        subblock_mvs[i] = kZeroMv;
+        subblock_mses[i] = INT_MAX;
+      }
+      if (frame == filter_frame_idx) {
+        ref_mv.row *= -1;
+        ref_mv.col *= -1;
+      } else {
+        const int temporal_distance = abs(frame - filter_frame_idx);
+        const SUBPEL_FORCE_STOP child_forced_stop =
+            (high_noise_source && temporal_distance > 2) ? QUARTER_PEL
+                                                         : EIGHTH_PEL;
+        const MV seed_mv = ref_mv;
+        const int reduce_radius =
+            temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
+            tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
+        tf_motion_search(cpi, mb, ctx->frame_to_filter, ctx->frames[frame],
+                         TF_BLOCK_SIZE, mb_row, mb_col, &ref_mv, subblock_mvs,
+                         subblock_mses, child_forced_stop, reduce_radius,
+                         high_noise_source);
+        prev_frame_block_mv[frame] = ref_mv;
+        prev_frame_block_mv_valid[frame] = 1;
+      }
+    }
+  }
+  for (int i = 0; i < num_frames; ++i) {
+    strip->end_mv[i] = prev_frame_block_mv[i];
+    strip->end_mv_valid[i] = prev_frame_block_mv_valid[i];
+  }
+}
+
+static void tf_pipeline_weight_block(TfLane *lane, TfPipeline *pipe,
+                                     const TfStrip *strip, const int mb_col,
+                                     uint32_t *const accum,
+                                     uint16_t *const count) {
+  TfFilterCtx *const ctx = pipe->ctx;
+  MACROBLOCKD *const mbd = &lane->mb->e_mbd;
+  const int mb_row = strip->row;
+  const int mb_height = ctx->mb_height;
+  const int mb_width = ctx->mb_width;
+  const int num_frames = ctx->num_frames;
+  const int filter_frame_idx = ctx->filter_frame_idx;
+  const int num_planes = ctx->num_planes;
+#if defined(__ARM_NEON)
+  uint32_t *const square_diff = lane->square_diff;
+  const double *const decay_factor = ctx->decay_factor;
+#endif
+  if (ctx->unscaled) {
+    tf_init_temporal_filter_self_direct(ctx->frame_to_filter, mbd,
+                                        TF_BLOCK_SIZE, mb_row, mb_col,
+                                        num_planes, accum, count);
+  } else {
+    int plane_offset = 0;
+    for (int plane = 0; plane < num_planes; ++plane) {
+      const int plane_h = mb_height >> mbd->plane[plane].subsampling_y;
+      const int plane_w = mb_width >> mbd->plane[plane].subsampling_x;
+      memset(accum + plane_offset, 0,
+             plane_h * plane_w * sizeof(accum[0]));
+      memset(count + plane_offset, 0,
+             plane_h * plane_w * sizeof(count[0]));
+      plane_offset += ctx->mb_pels;
+    }
+  }
+  for (int frame = 0; frame < num_frames; frame++) {
+    if (ctx->frames[frame] == NULL) continue;
+    if (frame == filter_frame_idx && ctx->unscaled) continue;
+    const size_t off =
+        ((size_t)(mb_col - strip->col_begin) * (size_t)num_frames +
+         (size_t)frame) *
+        16;
+    const MV *const subblock_mvs = strip->mvs + off;
+    const int *const subblock_mses = strip->mses + off;
+    tf_build_predictor(ctx->frames[frame], mbd, TF_BLOCK_SIZE, mb_row, mb_col,
+                       num_planes, ctx->scale, subblock_mvs, lane->pred);
+    if (frame == filter_frame_idx) {
+      tf_apply_temporal_filter_self(mbd, TF_BLOCK_SIZE, num_planes,
+                                    lane->pred, accum, count);
+    } else {
+#if defined(__ARM_NEON)
+      tf_apply_temporal_filter_c_impl(
+          ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, mb_row, mb_col,
+          num_planes, decay_factor, subblock_mvs, subblock_mses, square_diff,
+          lane->pred, accum, count);
+#else
+      if (!ctx->is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
+          TF_WINDOW_LENGTH == 5) {
+        av2_highbd_apply_temporal_filter(
+            ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, mb_row, mb_col,
+            num_planes, ctx->noise_levels, subblock_mvs, subblock_mses,
+            ctx->q_factor, ctx->filter_strength, lane->pred, accum, count);
+      } else {
+        av2_highbd_apply_temporal_filter_c(
+            ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, mb_row, mb_col,
+            num_planes, ctx->noise_levels, subblock_mvs, subblock_mses,
+            ctx->q_factor, ctx->filter_strength, lane->pred, accum, count);
+      }
+#endif
+    }
+  }
+}
+
+static void tf_pipeline_normalize_block(TfLane *lane, TfPipeline *pipe,
+                                        const int mb_row, const int mb_col,
+                                        const uint32_t *const accum,
+                                        const uint16_t *const count) {
+  TfFilterCtx *const ctx = pipe->ctx;
+  AV2_COMP *const cpi = ctx->cpi;
+  MACROBLOCKD *const mbd = &lane->mb->e_mbd;
+  tf_normalize_filtered_frame(mbd, TF_BLOCK_SIZE, mb_row, mb_col,
+                              ctx->num_planes, accum, count,
+                              &cpi->alt_ref_buffer);
+  if (!ctx->is_key_frame) {
+    const int y_height = ctx->mb_height >> mbd->plane[0].subsampling_y;
+    const int y_width = ctx->mb_width >> mbd->plane[0].subsampling_x;
+    const int source_y_stride = ctx->frame_to_filter->y_stride;
+    const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
+    const int source_offset =
+        mb_row * y_height * source_y_stride + mb_col * y_width;
+    const int filter_offset =
+        mb_row * y_height * filter_y_stride + mb_col * y_width;
+    unsigned int sse = 0;
+    cpi->fn_ptr[TF_BLOCK_SIZE].vf(
+        ctx->frame_to_filter->y_buffer + source_offset, source_y_stride,
+        cpi->alt_ref_buffer.y_buffer + filter_offset, filter_y_stride, &sse);
+    pipe->block_sse[mb_row * ctx->mb_cols + mb_col] = sse;
+  }
+}
+
+static void tf_pipeline_enqueue_norm(TfPipeline *pipe, TfSlab *slab) {
+  pthread_mutex_lock(&pipe->mutex);
+  assert(pipe->norm_count < pipe->norm_q_cap);
+  if (pipe->norm_count < pipe->norm_q_cap) {
+    pipe->norm_q[pipe->norm_tail] = slab;
+    pipe->norm_tail = (pipe->norm_tail + 1) % pipe->norm_q_cap;
+    pipe->norm_count++;
+    pipe->norm_pending++;
+    pthread_cond_broadcast(&pipe->cond);
+  }
+  pthread_mutex_unlock(&pipe->mutex);
+}
+
+static void tf_pipeline_normalize_slab(TfLane *lane, TfPipeline *pipe,
+                                       TfSlab *slab) {
+  TfFilterCtx *const ctx = pipe->ctx;
+  const size_t total_pels = (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  for (int b = 0; b < slab->num_blocks; ++b) {
+    const int mb_col = slab->col_begin + b;
+    const uint32_t *const accum = slab->accum + (size_t)b * total_pels;
+    const uint16_t *const count = slab->count + (size_t)b * total_pels;
+    tf_pipeline_normalize_block(lane, pipe, slab->row, mb_col, accum, count);
+  }
+  if (pipe->norm_delay_us > 0) {
+    struct avm_usec_timer timer;
+    avm_usec_timer_start(&timer);
+    while (avm_usec_timer_elapsed(&timer) < pipe->norm_delay_us) {
+    }
+  }
+}
+
+static void tf_pipeline_apply_strip(TfLane *lane, TfPipeline *pipe,
+                                    const int idx) {
+  TfFilterCtx *const ctx = pipe->ctx;
+  TfStrip *const strip = &pipe->strips[idx];
+  const int num_cols = strip->col_end - strip->col_begin;
+  FRAME_DIFF diff = { 0, 0 };
+  if (!pipe->use_norm_offload) {
+    for (int mb_col = strip->col_begin; mb_col < strip->col_end; ++mb_col) {
+      tf_pipeline_weight_block(lane, pipe, strip, mb_col, lane->accum,
+                               lane->count);
+      tf_normalize_filtered_frame(&lane->mb->e_mbd, TF_BLOCK_SIZE, strip->row,
+                                  mb_col, ctx->num_planes, lane->accum,
+                                  lane->count, &ctx->cpi->alt_ref_buffer);
+      if (!ctx->is_key_frame) {
+        const int y_height =
+            ctx->mb_height >> lane->mb->e_mbd.plane[0].subsampling_y;
+        const int y_width =
+            ctx->mb_width >> lane->mb->e_mbd.plane[0].subsampling_x;
+        const int source_y_stride = ctx->frame_to_filter->y_stride;
+        const int filter_y_stride = ctx->cpi->alt_ref_buffer.y_stride;
+        const int source_offset =
+            strip->row * y_height * source_y_stride + mb_col * y_width;
+        const int filter_offset =
+            strip->row * y_height * filter_y_stride + mb_col * y_width;
+        unsigned int sse = 0;
+        ctx->cpi->fn_ptr[TF_BLOCK_SIZE].vf(
+            ctx->frame_to_filter->y_buffer + source_offset, source_y_stride,
+            ctx->cpi->alt_ref_buffer.y_buffer + filter_offset, filter_y_stride,
+            &sse);
+        diff.sum += sse;
+        diff.sse += (int64_t)sse * sse;
+      }
+    }
+    strip->diff = diff;
+    return;
+  }
+  const size_t total_pels = (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  for (int chunk_start = 0; chunk_start < num_cols;
+       chunk_start += TF_SLAB_BLOCKS) {
+    const int chunk_blocks = AVMMIN(TF_SLAB_BLOCKS, num_cols - chunk_start);
+    TfSlab *slab = NULL;
+    const int base_slot = lane->lane_index * TF_SLABS_PER_LANE;
+    if (!pipe->force_inline) {
+      for (int s = 0; s < TF_SLABS_PER_LANE; ++s) {
+        TfSlab *const cand = &pipe->slabs[base_slot + s];
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&cand->busy, &expected, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+          slab = cand;
+          break;
+        }
+      }
+    }
+    if (slab != NULL) {
+      for (int cb = 0; cb < chunk_blocks; ++cb) {
+        const int mb_col = strip->col_begin + chunk_start + cb;
+        uint32_t *const block_accum =
+            slab->accum + (size_t)cb * total_pels;
+        uint16_t *const block_count =
+            slab->count + (size_t)cb * total_pels;
+        tf_pipeline_weight_block(lane, pipe, strip, mb_col, block_accum,
+                                 block_count);
+      }
+      slab->strip_idx = idx;
+      slab->row = strip->row;
+      slab->col_begin = strip->col_begin + chunk_start;
+      slab->num_blocks = chunk_blocks;
+      tf_pipeline_enqueue_norm(pipe, slab);
+    } else {
+      for (int cb = 0; cb < chunk_blocks; ++cb) {
+        const int mb_col = strip->col_begin + chunk_start + cb;
+        tf_pipeline_weight_block(lane, pipe, strip, mb_col, lane->accum,
+                                 lane->count);
+        tf_pipeline_normalize_block(lane, pipe, strip->row, mb_col,
+                                    lane->accum, lane->count);
+      }
+    }
+  }
+}
+
+static void tf_pipeline_worker_run(TfLane *lane) {
+  TfPipeline *const pipe = lane->pipeline;
+  const int strips_per_row = pipe->strips_per_row;
+  tf_lane_clear_mbmi(lane);
+  for (;;) {
+    pthread_mutex_lock(&pipe->mutex);
+    while (!(pipe->completed >= pipe->total_tasks &&
+             pipe->norm_pending == 0) &&
+           pipe->sq_begin == pipe->sq_end &&
+           pipe->pq_begin == pipe->pq_end && pipe->norm_count == 0) {
+      pthread_cond_wait(&pipe->cond, &pipe->mutex);
+    }
+    if (pipe->completed >= pipe->total_tasks && pipe->norm_pending == 0) {
+      pthread_mutex_unlock(&pipe->mutex);
+      break;
+    }
+    int idx = 0;
+    int kind = 0;  // 0 = apply, 1 = search, 2 = norm
+    TfSlab *norm_slab = NULL;
+    if (pipe->sq_begin < pipe->sq_end) {
+      idx = pipe->search_q[pipe->sq_begin++];
+      kind = 1;
+    } else if (pipe->norm_count > 0) {
+      norm_slab = pipe->norm_q[pipe->norm_head];
+      pipe->norm_head = (pipe->norm_head + 1) % pipe->norm_q_cap;
+      pipe->norm_count--;
+      kind = 2;
+    } else {
+      idx = pipe->pred_q[pipe->pq_begin++];
+      kind = 0;
+    }
+    pthread_mutex_unlock(&pipe->mutex);
+    if (kind == 1) {
+      tf_pipeline_search_strip(lane, pipe, idx);
+      pthread_mutex_lock(&pipe->mutex);
+      const TfStrip *const st = &pipe->strips[idx];
+      if (st->strip + 1 < strips_per_row) {
+        pipe->search_q[pipe->sq_end++] = idx + 1;
+      }
+      pipe->pred_q[pipe->pq_end++] = idx;
+      pipe->completed++;
+      pthread_cond_broadcast(&pipe->cond);
+      pthread_mutex_unlock(&pipe->mutex);
+    } else if (kind == 2) {
+      tf_pipeline_normalize_slab(lane, pipe, norm_slab);
+      pthread_mutex_lock(&pipe->mutex);
+      __atomic_store_n(&norm_slab->busy, 0, __ATOMIC_RELEASE);
+      pipe->norm_pending--;
+      pthread_cond_broadcast(&pipe->cond);
+      pthread_mutex_unlock(&pipe->mutex);
+    } else {
+      tf_pipeline_apply_strip(lane, pipe, idx);
+      pthread_mutex_lock(&pipe->mutex);
+      pipe->completed++;
+      pthread_cond_broadcast(&pipe->cond);
+      pthread_mutex_unlock(&pipe->mutex);
+    }
+  }
+}
+
+static int tf_pipeline_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  tf_pipeline_worker_run((TfLane *)data1);
+  return 1;
+}
+
+static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
+                               const int strips_per_row, const int nthreads,
+                               FRAME_DIFF *const diff_out) {
+  TfPipeline pipe;
+  memset(&pipe, 0, sizeof(pipe));
+  TfArena arena;
+  memset(&arena, 0, sizeof(arena));
+  TfLane *lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
+  AVxWorker *workers = NULL;
+  int ok = 0;
+  if (lanes == NULL) return 0;
+  if (nthreads > 1) {
+    workers = av2_lfmt_pool_get(cpi, nthreads);
+    if (workers == NULL) goto cleanup;
+  }
+  if (!tf_pipeline_init(&pipe, ctx, strips_per_row)) {
+    tf_pipeline_release(&pipe);
+    goto cleanup;
+  }
+  if (tf_r5_item_enabled("AV2_R5_139")) {
+    (void)tf_pipeline_setup_offload(&pipe, nthreads);
+  }
+  const int have_arena =
+      tf_arena_init(&arena, nthreads, ctx->num_planes, ctx->mb_pels);
+  for (int i = 0; i < nthreads; ++i) {
+    if (!tf_lane_init_owned(&lanes[i], cpi, ctx,
+                            have_arena ? &arena : NULL, i)) {
+      goto cleanup;
+    }
+    lanes[i].pipeline = &pipe;
+  }
+  if (nthreads > 1) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < nthreads; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = tf_pipeline_worker_hook;
+      worker->data1 = &lanes[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    tf_pipeline_worker_hook(&lanes[0], NULL);
+    for (int i = 1; i < nthreads; ++i) {
+      if (!winterface->sync(&workers[i - 1])) {
+        assert(0 && "TF pipeline worker failed");
+      }
+    }
+  } else {
+    tf_pipeline_worker_hook(&lanes[0], NULL);
+  }
+  if (pipe.use_norm_offload) {
+    for (int row = 0; row < ctx->mb_rows; ++row) {
+      for (int col = 0; col < ctx->mb_cols; ++col) {
+        const unsigned int sse =
+            pipe.block_sse[row * ctx->mb_cols + col];
+        diff_out->sum += sse;
+        diff_out->sse += (int64_t)sse * sse;
+      }
+    }
+  } else {
+    for (int idx = 0; idx < pipe.total_strips; ++idx) {
+      diff_out->sum += pipe.strips[idx].diff.sum;
+      diff_out->sse += pipe.strips[idx].diff.sse;
+    }
+  }
+  ok = 1;
+cleanup:
+  for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
+  avm_free(lanes);
+  tf_arena_release(&arena);
+  tf_pipeline_release(&pipe);
+  return ok;
+}
+
+#define TF_SPLIT_PARTIAL_CAP_BYTES (16u * 1024u * 1024u)
+
+typedef struct {
+  TfLane *lane;
+  TfPipeline *pipe;
+  int strip_idx;
+  int num_blocks;
+  int frame_count;
+  int frames[MAX_LAG_BUFFERS];
+  uint32_t *part_accum;
+  uint16_t *part_count;
+} TfApplyRangeJob;
+
+static int tf_split_search_row_hook(void *data1, void *data2) {
+  TfLane *const lane = (TfLane *)data1;
+  TfPipeline *const pipe = lane->pipeline;
+  const int row = (int)(size_t)data2;
+  tf_lane_clear_mbmi(lane);
+  for (int s = 0; s < pipe->strips_per_row; ++s) {
+    tf_pipeline_search_strip(lane, pipe, row * pipe->strips_per_row + s);
+  }
+  return 1;
+}
+
+static int tf_apply_range_hook(void *data1, void *data2) {
+  (void)data2;
+  TfApplyRangeJob *const job = (TfApplyRangeJob *)data1;
+  TfPipeline *const pipe = job->pipe;
+  TfFilterCtx *const ctx = pipe->ctx;
+  TfLane *const lane = job->lane;
+  const TfStrip *const strip = &pipe->strips[job->strip_idx];
+  const MACROBLOCKD *const mbd = &lane->mb->e_mbd;
+  const size_t total_pels = (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  const size_t job_pixels = (size_t)job->num_blocks * total_pels;
+  memset(job->part_accum, 0, job_pixels * sizeof(uint32_t));
+  memset(job->part_count, 0, job_pixels * sizeof(uint16_t));
+  for (int b = 0; b < job->num_blocks; ++b) {
+    const int mb_col = strip->col_begin + b;
+    uint32_t *const block_accum = job->part_accum + (size_t)b * total_pels;
+    uint16_t *const block_count = job->part_count + (size_t)b * total_pels;
+    for (int k = 0; k < job->frame_count; ++k) {
+      const int frame = job->frames[k];
+      if (ctx->frames[frame] == NULL) continue;
+      if (frame == ctx->filter_frame_idx) continue;
+      const size_t off =
+          ((size_t)b * (size_t)ctx->num_frames + (size_t)frame) * 16;
+      const MV *const mvs = strip->mvs + off;
+      const int *const mses = strip->mses + off;
+      tf_build_predictor(ctx->frames[frame], mbd, TF_BLOCK_SIZE, strip->row,
+                         mb_col, ctx->num_planes, ctx->scale, mvs,
+                         lane->pred);
+#if defined(__ARM_NEON)
+      tf_apply_temporal_filter_c_impl(
+          ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+          ctx->num_planes, ctx->decay_factor, mvs, mses, lane->square_diff,
+          lane->pred, block_accum, block_count);
+#else
+      if (!ctx->is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
+          TF_WINDOW_LENGTH == 5) {
+        av2_highbd_apply_temporal_filter(
+            ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+            ctx->num_planes, ctx->noise_levels, mvs, mses, ctx->q_factor,
+            ctx->filter_strength, lane->pred, block_accum, block_count);
+      } else {
+        av2_highbd_apply_temporal_filter_c(
+            ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+            ctx->num_planes, ctx->noise_levels, mvs, mses, ctx->q_factor,
+            ctx->filter_strength, lane->pred, block_accum, block_count);
+      }
+#endif
+    }
+  }
+  return 1;
+}
+
+static int tf_split_ref_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
+                                const int max_threads,
+                                FRAME_DIFF *const diff_out) {
+  if (max_threads < 2 || !ctx->unscaled || ctx->mb_rows > max_threads ||
+      ctx->mb_cols < 1) {
+    return 0;
+  }
+  int ref_frames[MAX_LAG_BUFFERS];
+  int nref = 0;
+  for (int f = 0; f < ctx->num_frames; ++f) {
+    if (ctx->frames[f] != NULL && f != ctx->filter_frame_idx) {
+      if (nref >= MAX_LAG_BUFFERS) return 0;
+      ref_frames[nref++] = f;
+    }
+  }
+  if (nref < 4) return 0;
+  const int strips_per_row =
+      tf_choose_strips_per_row(ctx->mb_rows, ctx->mb_cols, max_threads);
+  if (strips_per_row < 1) return 0;
+  int max_blocks = 0;
+  for (int s = 0; s < strips_per_row; ++s) {
+    const int cb = (ctx->mb_cols * s) / strips_per_row;
+    const int ce = (ctx->mb_cols * (s + 1)) / strips_per_row;
+    if (ce - cb > max_blocks) max_blocks = ce - cb;
+  }
+  if (max_blocks < 1) return 0;
+  const size_t total_pels = (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  if (total_pels > SIZE_MAX / (sizeof(uint32_t) + sizeof(uint16_t))) return 0;
+  const size_t block_bytes =
+      total_pels * (sizeof(uint32_t) + sizeof(uint16_t));
+  if ((size_t)max_blocks > SIZE_MAX / block_bytes) return 0;
+  const size_t bytes_per_range = (size_t)max_blocks * block_bytes;
+  int ranges = AVMMIN(max_threads, nref);
+  if (ranges < 2) return 0;
+  if (bytes_per_range > TF_SPLIT_PARTIAL_CAP_BYTES / (size_t)ranges) {
+    const size_t fit = (size_t)TF_SPLIT_PARTIAL_CAP_BYTES / bytes_per_range;
+    if (fit < 2) return 0;
+    ranges = (int)AVMMIN((size_t)ranges, fit);
+  }
+  const int nthreads = max_threads;
+  if (nthreads < ranges) return 0;
+  TfArena arena;
+  memset(&arena, 0, sizeof(arena));
+  TfPipeline pipe;
+  memset(&pipe, 0, sizeof(pipe));
+  TfLane *lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
+  AVxWorker *workers = NULL;
+  uint32_t *part_accum = NULL;
+  uint16_t *part_count = NULL;
+  int ok = 0;
+  if (lanes == NULL) return 0;
+  workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (workers == NULL) goto cleanup;
+  if (!tf_pipeline_init(&pipe, ctx, strips_per_row)) goto cleanup;
+  const size_t pixels_per_job = (size_t)max_blocks * total_pels;
+  if (pixels_per_job > SIZE_MAX / (size_t)ranges) goto cleanup;
+  const size_t all_pixels = (size_t)ranges * pixels_per_job;
+  if (all_pixels > SIZE_MAX / sizeof(uint32_t) ||
+      all_pixels > SIZE_MAX / sizeof(uint16_t)) {
+    goto cleanup;
+  }
+  part_accum =
+      (uint32_t *)avm_memalign(32, all_pixels * sizeof(uint32_t));
+  part_count = (uint16_t *)avm_memalign(32, all_pixels * sizeof(uint16_t));
+  if (part_accum == NULL || part_count == NULL) goto cleanup;
+  const int have_arena =
+      tf_arena_init(&arena, nthreads, ctx->num_planes, ctx->mb_pels);
+  for (int i = 0; i < nthreads; ++i) {
+    if (!tf_lane_init_owned(&lanes[i], cpi, ctx,
+                            have_arena ? &arena : NULL, i)) {
+      goto cleanup;
+    }
+    lanes[i].pipeline = &pipe;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  // Ordered motion search: one lane per block row (rows <= max_threads).
+  for (int r = 1; r < ctx->mb_rows; ++r) {
+    AVxWorker *const worker = &workers[r - 1];
+    worker->hook = tf_split_search_row_hook;
+    worker->data1 = &lanes[r];
+    worker->data2 = (void *)(size_t)r;
+    winterface->launch(worker);
+  }
+  tf_split_search_row_hook(&lanes[0], (void *)0);
+  for (int r = 1; r < ctx->mb_rows; ++r) {
+    if (!winterface->sync(&workers[r - 1])) {
+      assert(0 && "TF split search worker failed");
+    }
+  }
+  TfApplyRangeJob jobs[MAX_NUM_THREADS];
+  for (int j = 0; j < ranges; ++j) {
+    TfApplyRangeJob *const job = &jobs[j];
+    job->lane = &lanes[j];
+    job->pipe = &pipe;
+    job->strip_idx = 0;
+    job->num_blocks = 0;
+    const int begin = (nref * j) / ranges;
+    const int end = (nref * (j + 1)) / ranges;
+    job->frame_count = end - begin;
+    for (int k = 0; k < job->frame_count; ++k) {
+      job->frames[k] = ref_frames[begin + k];
+    }
+    job->part_accum = part_accum + (size_t)j * pixels_per_job;
+    job->part_count = part_count + (size_t)j * pixels_per_job;
+  }
+  TfLane *const mlane = &lanes[0];
+  MACROBLOCKD *const mbd = &mlane->mb->e_mbd;
+  for (int idx = 0; idx < pipe.total_strips; ++idx) {
+    TfStrip *const strip = &pipe.strips[idx];
+    const int num_blocks = strip->col_end - strip->col_begin;
+    if (num_blocks <= 0) continue;
+    for (int j = 0; j < ranges; ++j) {
+      jobs[j].strip_idx = idx;
+      jobs[j].num_blocks = num_blocks;
+    }
+    for (int j = 1; j < ranges; ++j) {
+      AVxWorker *const worker = &workers[j - 1];
+      worker->hook = tf_apply_range_hook;
+      worker->data1 = &jobs[j];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    tf_apply_range_hook(&jobs[0], NULL);
+    for (int j = 1; j < ranges; ++j) {
+      if (!winterface->sync(&workers[j - 1])) {
+        assert(0 && "TF split apply worker failed");
+      }
+    }
+    for (int b = 0; b < num_blocks; ++b) {
+      const int mb_col = strip->col_begin + b;
+      tf_init_temporal_filter_self_direct(
+          ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+          ctx->num_planes, mlane->accum, mlane->count);
+      for (int j = 0; j < ranges; ++j) {
+        const uint32_t *const pa = jobs[j].part_accum + (size_t)b * total_pels;
+        const uint16_t *const pc = jobs[j].part_count + (size_t)b * total_pels;
+        int plane_offset = 0;
+        for (int plane = 0; plane < ctx->num_planes; ++plane) {
+          const int h = ctx->mb_height >> mbd->plane[plane].subsampling_y;
+          const int w = ctx->mb_width >> mbd->plane[plane].subsampling_x;
+          for (int i = 0; i < h; ++i) {
+            const int row_off = plane_offset + i * w;
+            for (int k = 0; k < w; ++k) {
+              const int pidx = row_off + k;
+              mlane->accum[pidx] += pa[pidx];
+              mlane->count[pidx] += pc[pidx];
+            }
+          }
+          plane_offset += ctx->mb_pels;
+        }
+      }
+      tf_normalize_filtered_frame(mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+                                  ctx->num_planes, mlane->accum,
+                                  mlane->count, &cpi->alt_ref_buffer);
+      if (!ctx->is_key_frame) {
+        const int y_height = ctx->mb_height >> mbd->plane[0].subsampling_y;
+        const int y_width = ctx->mb_width >> mbd->plane[0].subsampling_x;
+        const int source_y_stride = ctx->frame_to_filter->y_stride;
+        const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
+        const int source_offset =
+            strip->row * y_height * source_y_stride + mb_col * y_width;
+        const int filter_offset =
+            strip->row * y_height * filter_y_stride + mb_col * y_width;
+        unsigned int sse = 0;
+        cpi->fn_ptr[TF_BLOCK_SIZE].vf(
+            ctx->frame_to_filter->y_buffer + source_offset, source_y_stride,
+            cpi->alt_ref_buffer.y_buffer + filter_offset, filter_y_stride,
+            &sse);
+        diff_out->sum += sse;
+        diff_out->sse += (int64_t)sse * sse;
+      }
+    }
+  }
+  ok = 1;
+cleanup:
+  for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
+  avm_free(lanes);
+  avm_free(part_accum);
+  avm_free(part_count);
+  tf_arena_release(&arena);
+  tf_pipeline_release(&pipe);
+  return ok;
+}
+#endif  // CONFIG_MULTITHREAD
+
+/*!\brief Does temporal filter for a given frame.
+ *
+ * \ingroup src_frame_proc
+ *
+ * \param[in]   cpi              Top level encoder instance structure
+ * \param[in]   frames           Frame buffers used for temporal filtering
+ * \param[in]   num_frames       Number of frames in the frame buffer
+ * \param[in]   filter_frame_idx Index of the frame to be filtered
+ * \param[in]   is_key_frame     Is the to-filter is a key frame
+ * \param[in]   block_size       Block size used for temporal filtering
+ * \param[in]   scale            Frame scaling factor
+ * \param[in]   noise_levels     Estimated noise levels for each plane
+ *                               in the frame (Y,U,V)
+ *
+ * \return Difference between filtered frame and the original frame
+ *         (sum and sse)
+ */
 static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
                                   const int num_frames,
                                   const int filter_frame_idx,
                                   const int is_key_frame,
                                   const BLOCK_SIZE block_size,
                                   const struct scale_factors *scale,
-                                  const double *noise_levels) {
+                                  const double *noise_levels,
+                                  const int team_cap) {
   // Basic information.
   const YV12_BUFFER_CONFIG *const frame_to_filter = frames[filter_frame_idx];
   const int unscaled = !av2_is_scaled(scale);
@@ -1594,18 +3043,57 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   }
   MB_MODE_INFO **input_mb_mode_info = mbd->mi;
 
-  // Determine whether the video is with `YUV 4:2:2` format, since the avx2/sse2
-  // function only supports square block size. We will use C function instead
-  // for videos with `YUV 4:2:2` format.
-#if !defined(__ARM_NEON)
-  int is_yuv422_format = 0;
+  TfFilterCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.cpi = cpi;
+  ctx.frames = frames;
+  ctx.frame_to_filter = frame_to_filter;
+  ctx.scale = scale;
+  ctx.noise_levels = noise_levels;
+  ctx.num_frames = num_frames;
+  ctx.filter_frame_idx = filter_frame_idx;
+  ctx.is_key_frame = is_key_frame;
+  ctx.unscaled = unscaled;
+  ctx.mb_height = mb_height;
+  ctx.mb_width = mb_width;
+  ctx.mb_pels = mb_pels;
+  ctx.mb_rows = mb_rows;
+  ctx.mb_cols = mb_cols;
+  ctx.num_planes = num_planes;
+  ctx.mi_h = mi_h;
+  ctx.mi_w = mi_w;
+  ctx.q_factor = q_factor;
+  ctx.filter_strength = filter_strength;
+  ctx.high_noise_source = high_noise_source;
+  ctx.team_cap = team_cap;
+#if defined(__ARM_NEON)
+  memset(ctx.decay_factor, 0, sizeof(ctx.decay_factor));
+  tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
+                           ctx.decay_factor);
+#else
   for (int plane = 1; plane < num_planes; ++plane) {
     if (mbd->plane[plane].subsampling_x != mbd->plane[plane].subsampling_y) {
-      is_yuv422_format = 1;
+      ctx.is_yuv422_format = 1;
       break;
     }
   }
 #endif
+  int *row_order = NULL;
+  if (tf_r5_item_enabled("AV2_R5_133")) {
+    row_order = (int *)avm_malloc((size_t)mb_rows * sizeof(int));
+    if (row_order != NULL) {
+      int64_t *scores =
+          (int64_t *)avm_malloc((size_t)mb_rows * sizeof(int64_t));
+      if (scores != NULL) {
+        tf_build_row_order(&ctx, row_order, scores);
+        avm_free(scores);
+        ctx.row_order = row_order;
+      } else {
+        for (int r = 0; r < mb_rows; ++r) row_order[r] = r;
+        ctx.row_order = row_order;
+      }
+    }
+  }
 
   // Setup.
   mbd->block_ref_scale_factors[0] = scale;
@@ -1615,147 +3103,150 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   memset(tmp_mb_mode_info, 0, sizeof(MB_MODE_INFO));
   mbd->mi = &tmp_mb_mode_info;
   mbd->mi[0]->motion_mode = SIMPLE_TRANSLATION;
-  // Allocate memory for predictor, accumulator and count.
-  uint16_t *pred = avm_memalign(32, num_planes * mb_pels * sizeof(uint16_t));
-  uint32_t *accum = avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
-  uint16_t *count = avm_memalign(16, num_planes * mb_pels * sizeof(uint16_t));
-  // pred is fully written for each active plane rectangle before it is read;
-  // the unused chroma gaps between plane strides are never accessed.
-#if defined(__ARM_NEON)
-  uint32_t *square_diff =
-      avm_memalign(16, num_planes * mb_pels * sizeof(uint32_t));
-  double decay_factor[MAX_MB_PLANE] = { 0 };
-  tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
-                           decay_factor);
-#endif
 
-  // Do filtering.
   FRAME_DIFF diff = { 0, 0 };
-  // Motion of the preceding block in raster order, per reference frame.
-  MV prev_frame_block_mv[MAX_LAG_BUFFERS];
-  int prev_frame_block_mv_valid[MAX_LAG_BUFFERS] = { 0 };
-  // Perform temporal filtering block by block.
-  for (int mb_row = 0; mb_row < mb_rows; mb_row++) {
-    av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
-                          (mb_row << mi_h), (mb_height >> MI_SIZE_LOG2),
-                          cpi->oxcf.border_in_pixels);
-    for (int i = 0; i < num_frames; ++i) prev_frame_block_mv_valid[i] = 0;
-    for (int mb_col = 0; mb_col < mb_cols; mb_col++) {
-      av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
-                            (mb_col << mi_w), (mb_width >> MI_SIZE_LOG2),
-                            cpi->oxcf.border_in_pixels);
-      if (unscaled) {
-        tf_init_temporal_filter_self_direct(
-            frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-            accum, count);
-      } else {
-        int plane_offset = 0;
-        for (int plane = 0; plane < num_planes; ++plane) {
-          const int plane_h = mb_height >> mbd->plane[plane].subsampling_y;
-          const int plane_w = mb_width >> mbd->plane[plane].subsampling_x;
-          memset(accum + plane_offset, 0,
-                 plane_h * plane_w * sizeof(accum[0]));
-          memset(count + plane_offset, 0,
-                 plane_h * plane_w * sizeof(count[0]));
-          plane_offset += mb_pels;
-        }
-      }
-      MV ref_mv = kZeroMv;  // Reference motion vector passed down along frames.
-      // Perform temporal filtering frame by frame.
-      for (int frame = 0; frame < num_frames; frame++) {
-        if (frames[frame] == NULL) continue;
-        // Motion search.
-        // block size is 64x64. 16 16x16 in 1 64x64.
-        // Store motion search results in 16x16 units.
-        MV subblock_mvs[16] = { kZeroMv, kZeroMv, kZeroMv, kZeroMv,
-                                kZeroMv, kZeroMv, kZeroMv, kZeroMv,
-                                kZeroMv, kZeroMv, kZeroMv, kZeroMv,
-                                kZeroMv, kZeroMv, kZeroMv, kZeroMv };
-        int subblock_mses[16] = { INT_MAX, INT_MAX, INT_MAX, INT_MAX,
-                                  INT_MAX, INT_MAX, INT_MAX, INT_MAX,
-                                  INT_MAX, INT_MAX, INT_MAX, INT_MAX,
-                                  INT_MAX, INT_MAX, INT_MAX, INT_MAX };
-        if (frame == filter_frame_idx) {  // Frame to be filtered.
-          // Change ref_mv sign for following frames.
-          ref_mv.row *= -1;
-          ref_mv.col *= -1;
-        } else {  // Other reference frames.
-          const int temporal_distance = abs(frame - filter_frame_idx);
-          const SUBPEL_FORCE_STOP child_forced_stop =
-              (high_noise_source && temporal_distance > 2)
-                  ? QUARTER_PEL
-                  : EIGHTH_PEL;
-          const MV seed_mv = ref_mv;
-          const int reduce_radius =
-              temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
-              tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
-          tf_motion_search(cpi, frame_to_filter, frames[frame], block_size,
-                           mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
-                           child_forced_stop, reduce_radius, high_noise_source);
-          prev_frame_block_mv[frame] = ref_mv;
-          prev_frame_block_mv_valid[frame] = 1;
-        }
-        // For an unscaled center frame the accumulators were initialized
-        // directly from the source above; only the sign flip is still needed.
-        if (frame == filter_frame_idx && unscaled) continue;
-        // With an unscaled frame and zero motion (the self contribution), the
-        // source samples can be accumulated directly without building a
-        // predictor copy.
-        tf_build_predictor(frames[frame], mbd, block_size, mb_row, mb_col,
-                           num_planes, scale, subblock_mvs, pred);
-
-        // Perform weighted averaging.
-        if (frame == filter_frame_idx) {  // Frame to be filtered.
-          tf_apply_temporal_filter_self(mbd, block_size, num_planes, pred,
-                                        accum, count);
-        } else {  // Other reference frames.
-          // TODO(any): avx2/sse2 version should be changed to align with C
-          // function before using. In particular, current avx2/sse2 function
-          // only supports 32x32 block size, 5x5 filtering window, 8-bit
-          // encoding, and the case when the video is not with `YUV 4:2:2`
-          // format.
-#if defined(__ARM_NEON)
-          tf_apply_temporal_filter_c_impl(
-              frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-              decay_factor, subblock_mvs, subblock_mses, square_diff, pred,
-              accum, count);
-#else
-          if (!is_yuv422_format && TF_BLOCK_SIZE == BLOCK_64X64 &&
-              TF_WINDOW_LENGTH == 5) {
-            av2_highbd_apply_temporal_filter(
-                frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-                noise_levels, subblock_mvs, subblock_mses, q_factor,
-                filter_strength, pred, accum, count);
-          } else {
-            av2_highbd_apply_temporal_filter_c(
-                frame_to_filter, mbd, block_size, mb_row, mb_col, num_planes,
-                noise_levels, subblock_mvs, subblock_mses, q_factor,
-                filter_strength, pred, accum, count);
-          }
-#endif
-        }
-      }
-      tf_normalize_filtered_frame(mbd, block_size, mb_row, mb_col, num_planes,
-                                  accum, count, &cpi->alt_ref_buffer);
-
-      if (!is_key_frame) {
-        const int y_height = mb_height >> mbd->plane[0].subsampling_y;
-        const int y_width = mb_width >> mbd->plane[0].subsampling_x;
-        const int source_y_stride = frame_to_filter->y_stride;
-        const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
-        const int source_offset =
-            mb_row * y_height * source_y_stride + mb_col * y_width;
-        const int filter_offset =
-            mb_row * y_height * filter_y_stride + mb_col * y_width;
-        unsigned int sse = 0;
-        cpi->fn_ptr[block_size].vf(frame_to_filter->y_buffer + source_offset,
-                                   source_y_stride,
-                                   cpi->alt_ref_buffer.y_buffer + filter_offset,
-                                   filter_y_stride, &sse);
-        diff.sum += sse;
-        diff.sse += (int64_t)sse * sse;
+  int handled_pipeline = 0;
+#if CONFIG_MULTITHREAD
+  const int effective_threads = tf_effective_threads(cpi, &ctx);
+  if (effective_threads > 1 && tf_r5_item_enabled("AV2_R5_138")) {
+    handled_pipeline =
+        tf_split_ref_try_run(cpi, &ctx, effective_threads, &diff);
+  }
+  if (!handled_pipeline && effective_threads > 1 &&
+      tf_r5_item_enabled("AV2_R5_132") && mb_cols >= 2) {
+    const int req_threads = effective_threads;
+    int max_threads = req_threads;
+    const char *const we = getenv("AV2_R5_132_WORKERS");
+    if (we != NULL && atoi(we) > 0) max_threads = AVMMIN(max_threads, atoi(we));
+    if (max_threads >= 1 && mb_rows <= 2 * req_threads) {
+      const int strips_per_row =
+          tf_choose_strips_per_row(mb_rows, mb_cols, req_threads);
+      if (strips_per_row >= 2) {
+        int nthreads = AVMMIN(max_threads, mb_rows * strips_per_row);
+        if (nthreads < 1) nthreads = 1;
+        handled_pipeline = tf_pipeline_try_run(cpi, &ctx, strips_per_row,
+                                               nthreads, &diff);
       }
     }
+  }
+#endif
+  if (!handled_pipeline) {
+  int nthreads = tf_num_workers(cpi, mb_rows, ctx.team_cap);
+  TfLane *lanes = NULL;
+  FRAME_DIFF *row_diff = NULL;
+  AVxWorker *workers = NULL;
+  TfArena row_arena;
+  memset(&row_arena, 0, sizeof(row_arena));
+  int use_parallel = 0;
+  if (nthreads > 1) {
+    lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
+    row_diff = (FRAME_DIFF *)avm_calloc((size_t)mb_rows, sizeof(*row_diff));
+    if (lanes != NULL && row_diff != NULL) {
+      workers = av2_lfmt_pool_get(cpi, nthreads);
+      if (workers != NULL) {
+        int inited = 0;
+        int ok = 1;
+        const int row_have_arena =
+            tf_arena_init(&row_arena, nthreads, num_planes, mb_pels);
+        for (int i = 0; i < nthreads; ++i) {
+          if (!tf_lane_init_owned(&lanes[i], cpi, &ctx,
+                                  row_have_arena ? &row_arena : NULL, i)) {
+            ok = 0;
+            break;
+          }
+          ++inited;
+        }
+        if (ok) {
+          for (int i = 0; i < nthreads; ++i) {
+            lanes[i].row_begin = (mb_rows * i) / nthreads;
+            lanes[i].row_end = (mb_rows * (i + 1)) / nthreads;
+          }
+          ctx.row_diff = row_diff;
+          if (ctx.row_order != NULL) {
+            ctx.use_row_ticket = 1;
+            ctx.next_row_ticket = 0;
+          }
+          use_parallel = 1;
+        } else {
+          for (int i = 0; i < inited; ++i) tf_lane_free(&lanes[i]);
+        }
+      }
+    }
+    if (!use_parallel) {
+      avm_free(lanes);
+      avm_free(row_diff);
+      lanes = NULL;
+      row_diff = NULL;
+      workers = NULL;
+      nthreads = 1;
+      tf_arena_release(&row_arena);
+    }
+  }
+
+  if (use_parallel) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < nthreads; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = tf_row_worker_hook;
+      worker->data1 = &lanes[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    tf_row_worker_hook(&lanes[0], NULL);
+    for (int i = 1; i < nthreads; ++i) {
+      if (!winterface->sync(&workers[i - 1])) {
+        assert(0 && "TF row worker failed");
+      }
+    }
+    for (int row = 0; row < mb_rows; ++row) {
+      diff.sum += row_diff[row].sum;
+      diff.sse += row_diff[row].sse;
+    }
+    for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
+    avm_free(lanes);
+    avm_free(row_diff);
+    tf_arena_release(&row_arena);
+  } else {
+    TfLane serial_lane;
+    memset(&serial_lane, 0, sizeof(serial_lane));
+    TfArena serial_arena;
+    memset(&serial_arena, 0, sizeof(serial_arena));
+    const int serial_have_arena =
+        tf_arena_init(&serial_arena, 1, num_planes, mb_pels);
+    serial_lane.ctx = &ctx;
+    serial_lane.mb = mb;
+    if (serial_have_arena) {
+      tf_lane_bind_arena(&serial_lane, &serial_arena, 0);
+      // The serial lane uses the caller's MB_MODE_INFO pointer set above.
+      serial_lane.tmp_mb_mode_info = NULL;
+    } else if (tf_lane_alloc_scratch(&serial_lane, num_planes, mb_pels)) {
+      serial_lane.owns_scratch = 1;
+    }
+    if (serial_lane.pred != NULL) {
+      for (int mb_row = 0; mb_row < mb_rows; mb_row++) {
+        const FRAME_DIFF row_d = tf_process_row(&serial_lane, mb_row);
+        diff.sum += row_d.sum;
+        diff.sse += row_d.sse;
+      }
+      tf_lane_free(&serial_lane);
+    }
+    tf_arena_release(&serial_arena);
+  }
+  }  // !handled_pipeline
+  avm_free(row_order);
+  ctx.row_order = NULL;
+
+  // Match the serial path's observable caller state: the last processed block
+  // leaves the caller's MV limits at the final grid position.
+  if (mb_rows > 0 && mb_cols > 0) {
+    av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
+                          ((mb_rows - 1) << mi_h),
+                          (mb_height >> MI_SIZE_LOG2),
+                          cpi->oxcf.border_in_pixels);
+    av2_set_mv_col_limits(&cpi->common.mi_params, &mb->mv_limits,
+                          ((mb_cols - 1) << mi_w),
+                          (mb_width >> MI_SIZE_LOG2),
+                          cpi->oxcf.border_in_pixels);
   }
 
   // Restore input state
@@ -1765,12 +3256,6 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   mbd->mi = input_mb_mode_info;
 
   free(tmp_mb_mode_info);
-  avm_free(pred);
-  avm_free(accum);
-  avm_free(count);
-#if defined(__ARM_NEON)
-  avm_free(square_diff);
-#endif
 
   return diff;
 }
@@ -1801,7 +3286,31 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
  * in this function. Estimated noise levels for YUV planes will be
  * saved in `noise_levels`.
  */
-static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
+static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
+                                           const int plane,
+                                           const int bit_depth,
+                                           AVxWorker *const workers,
+                                           const int worker_base,
+                                           int max_lanes);
+
+typedef struct {
+  const YV12_BUFFER_CONFIG *frame;
+  int num_planes;
+  int bit_depth;
+  double noise[MAX_MB_PLANE];
+} TfChromaNoiseJob;
+
+static int tf_chroma_noise_hook(void *data1, void *data2) {
+  (void)data2;
+  TfChromaNoiseJob *const job = (TfChromaNoiseJob *)data1;
+  for (int plane = 1; plane < job->num_planes; ++plane) {
+    job->noise[plane] = av2_estimate_noise_from_single_plane(
+        job->frame, plane, job->bit_depth);
+  }
+  return 1;
+}
+
+static void tf_setup_filtering_buffer(AV2_COMP *cpi,
                                       const int filter_frame_lookahead_idx,
                                       const int is_second_arf,
                                       YV12_BUFFER_CONFIG **frames,
@@ -1845,9 +3354,55 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
   assert(to_filter_buf != NULL);
   const YV12_BUFFER_CONFIG *to_filter_frame = &to_filter_buf->img;
   const int num_planes = av2_num_planes(&cpi->common);
-  for (int plane = 0; plane < num_planes; ++plane) {
-    noise_levels[plane] = av2_estimate_noise_from_single_plane(
-        to_filter_frame, plane, cpi->common.seq_params.bit_depth);
+  const int bit_depth = cpi->common.seq_params.bit_depth;
+  const int item136 = tf_r5_item_enabled("AV2_R5_136");
+  const int item137 = tf_r5_item_enabled("AV2_R5_137");
+  const int max_threads = tf_requested_threads(cpi);
+  AVxWorker *noise_workers = NULL;
+  if ((item136 || item137) && max_threads > 1) {
+    noise_workers = av2_lfmt_pool_get(cpi, max_threads);
+  }
+  int chroma_async = 0;
+  TfChromaNoiseJob chroma_job;
+  AVxWorker *chroma_worker = NULL;
+  int luma_worker_base = 0;
+  int luma_max_lanes = max_threads;
+  if (item137 && num_planes > 1 && noise_workers != NULL) {
+    chroma_job.frame = to_filter_frame;
+    chroma_job.num_planes = num_planes;
+    chroma_job.bit_depth = bit_depth;
+    for (int p = 0; p < MAX_MB_PLANE; ++p) chroma_job.noise[p] = 0.0;
+    chroma_worker = &noise_workers[0];
+    chroma_worker->hook = tf_chroma_noise_hook;
+    chroma_worker->data1 = &chroma_job;
+    chroma_worker->data2 = NULL;
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    winterface->launch(chroma_worker);
+    chroma_async = 1;
+    luma_worker_base = 1;
+    luma_max_lanes = max_threads - 1;
+    if (luma_max_lanes < 1) luma_max_lanes = 1;
+  }
+  if (item136 && noise_workers != NULL &&
+      (luma_max_lanes > 1 || !chroma_async)) {
+    noise_levels[0] = tf_estimate_noise_plane_team(
+        to_filter_frame, 0, bit_depth, noise_workers, luma_worker_base,
+        luma_max_lanes);
+  } else {
+    noise_levels[0] =
+        av2_estimate_noise_from_single_plane(to_filter_frame, 0, bit_depth);
+  }
+  if (!chroma_async) {
+    for (int plane = 1; plane < num_planes; ++plane) {
+      if (item136 && noise_workers != NULL) {
+        noise_levels[plane] = tf_estimate_noise_plane_team(
+            to_filter_frame, plane, bit_depth, noise_workers, 0,
+            max_threads);
+      } else {
+        noise_levels[plane] = av2_estimate_noise_from_single_plane(
+            to_filter_frame, plane, bit_depth);
+      }
+    }
   }
   // Get quantization factor.
   const int q = get_q(cpi);
@@ -1924,6 +3479,15 @@ static void tf_setup_filtering_buffer(const AV2_COMP *cpi,
   *num_frames_for_filtering = num_frames;
   *filter_frame_idx = num_before;
   assert(frames[*filter_frame_idx] == to_filter_frame);
+  if (chroma_async) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    if (!winterface->sync(chroma_worker)) {
+      assert(0 && "TF chroma noise worker failed");
+    }
+    for (int plane = 1; plane < num_planes; ++plane) {
+      noise_levels[plane] = chroma_job.noise[plane];
+    }
+  }
 }
 
 /*!\cond */
@@ -1945,6 +3509,110 @@ double av2_estimate_noise_from_single_plane(const YV12_BUFFER_CONFIG *frame,
 #endif
   return tf_noise_estimate_plane_scalar(src16, width, height, stride,
                                         bit_depth);
+}
+
+typedef struct {
+  const uint16_t *src;
+  int width;
+  int height;
+  int stride;
+  int bit_depth;
+  int row_begin;
+  int row_end;
+  int64_t accum;
+  int count;
+} TfNoiseJob;
+
+static int tf_noise_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  TfNoiseJob *const job = (TfNoiseJob *)data1;
+  job->accum = 0;
+  job->count = 0;
+#if defined(__ARM_NEON)
+  if (job->bit_depth >= 8 && job->bit_depth <= 12) {
+    tf_noise_accumulate_plane_neon_range(
+        job->src, job->width, job->height, job->stride, job->bit_depth,
+        job->row_begin, job->row_end, &job->accum, &job->count);
+    return 1;
+  }
+#endif
+  tf_noise_accumulate_plane_scalar_range(
+      job->src, job->width, job->height, job->stride, job->bit_depth,
+      job->row_begin, job->row_end, &job->accum, &job->count);
+  return 1;
+}
+
+static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
+                                           const int plane,
+                                           const int bit_depth,
+                                           AVxWorker *const workers,
+                                           const int worker_base,
+                                           int max_lanes) {
+  const int is_y_plane = (plane == 0);
+  const int height = frame->crop_heights[is_y_plane ? 0 : 1];
+  const int width = frame->crop_widths[is_y_plane ? 0 : 1];
+  const int stride = frame->strides[is_y_plane ? 0 : 1];
+  const uint16_t *const src16 = frame->buffers[plane];
+  const int interior = height - 2;
+  if (interior <= 0) return -1.0;
+  if (max_lanes < 1) max_lanes = 1;
+  int lanes = AVMMIN(max_lanes, interior);
+#if CONFIG_MULTITHREAD
+  if (lanes > 1 && workers != NULL) {
+    TfNoiseJob jobs[MAX_NUM_THREADS];
+    const size_t job_count = (size_t)lanes;
+    assert(job_count <= MAX_NUM_THREADS);
+    for (int i = 0; i < lanes; ++i) {
+      TfNoiseJob *const job = &jobs[i];
+      job->src = src16;
+      job->width = width;
+      job->height = height;
+      job->stride = stride;
+      job->bit_depth = bit_depth;
+      job->row_begin = 1 + (interior * i) / lanes;
+      job->row_end = 1 + (interior * (i + 1)) / lanes;
+      job->accum = 0;
+      job->count = 0;
+    }
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < lanes; ++i) {
+      AVxWorker *const worker = &workers[worker_base + i - 1];
+      worker->hook = tf_noise_worker_hook;
+      worker->data1 = &jobs[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    tf_noise_worker_hook(&jobs[0], NULL);
+    for (int i = 1; i < lanes; ++i) {
+      if (!winterface->sync(&workers[worker_base + i - 1])) {
+        assert(0 && "TF noise worker failed");
+      }
+    }
+    int64_t accum = 0;
+    int count = 0;
+    for (int i = 0; i < lanes; ++i) {
+      accum += jobs[i].accum;
+      count += jobs[i].count;
+    }
+    return (count < 16) ? -1.0
+                        : (double)accum / (6 * count) * 1.25331413732;
+  }
+#else
+  (void)workers;
+  (void)worker_base;
+#endif
+  TfNoiseJob job;
+  job.src = src16;
+  job.width = width;
+  job.height = height;
+  job.stride = stride;
+  job.bit_depth = bit_depth;
+  job.row_begin = 1;
+  job.row_end = height - 1;
+  tf_noise_worker_hook(&job, NULL);
+  return (job.count < 16)
+             ? -1.0
+             : (double)job.accum / (6 * job.count) * 1.25331413732;
 }
 
 int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
@@ -1995,9 +3663,46 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
   av2_setup_scale_factors_for_frame(
       &sf, frames[0]->y_crop_width, frames[0]->y_crop_height,
       frames[0]->y_crop_width, frames[0]->y_crop_height);
-  const FRAME_DIFF diff =
-      tf_do_filtering(cpi, frames, num_frames_for_filtering, filter_frame_idx,
-                      is_key_frame, TF_BLOCK_SIZE, &sf, noise_levels);
+  int team_cap = 0;
+  if (tf_r5_item_enabled("AV2_R5_140")) {
+    const int req = tf_requested_threads(cpi);
+    const YV12_BUFFER_CONFIG *const center = frames[filter_frame_idx];
+    int live_refs = 0;
+    for (int i = 0; i < num_frames_for_filtering; ++i) {
+      if (i != filter_frame_idx && frames[i] != NULL) live_refs++;
+    }
+    const int mb_h = block_size_high[TF_BLOCK_SIZE];
+    const int mb_w = block_size_wide[TF_BLOCK_SIZE];
+    const int mb_rows = get_num_blocks(center->y_crop_height, mb_h);
+    const int mb_cols = get_num_blocks(center->y_crop_width, mb_w);
+    const int blocks = mb_rows * mb_cols;
+    const int64_t work =
+        (int64_t)blocks * (int64_t)(1 + live_refs);
+    int cap = req;
+    if (live_refs == 0) {
+      cap = 1;
+    } else {
+      // Keep enough sampled work per lane; tiny tails and short windows avoid
+      // waking a full search-sized team. This is the default crossover; the
+      // env override below is for gate measurements.
+      const int64_t min_work_per_lane = 24;
+      const int work_cap =
+          (int)AVMMAX((int64_t)1, (work + min_work_per_lane - 1) /
+                                     min_work_per_lane);
+      if (work_cap < cap) cap = work_cap;
+    }
+    const char *const cap_env = getenv("AV2_R5_140_CAP");
+    if (cap_env != NULL) {
+      const int forced = atoi(cap_env);
+      if (forced > 0) cap = AVMMIN(req, forced);
+    }
+    if (cap < 1) cap = 1;
+    if (cap > req) cap = req;
+    team_cap = cap;
+  }
+  const FRAME_DIFF diff = tf_do_filtering(
+      cpi, frames, num_frames_for_filtering, filter_frame_idx, is_key_frame,
+      TF_BLOCK_SIZE, &sf, noise_levels, team_cap);
 
   if (is_key_frame) {  // Key frame should always be filtered.
     assert(gf_group->update_type[gf_group->index] != KFFLT_UPDATE ||

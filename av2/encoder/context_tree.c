@@ -465,32 +465,17 @@ void av2_reset_pmc(PICK_MODE_CONTEXT *ctx) {
 
 void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   if (ctx == NULL) return;
+  // Callers clear their owning PC_TREE slots after this returns; no observer
+  // reads these pointers again once ctx is about to be released.
+  (void)num_planes;
 
   const bool maps_inline =
       ctx->num_4x4_blk <= 16 && ctx->num_4x4_blk_chroma <= 16;
-  if (!maps_inline) {
-    avm_free(ctx->maps_buf);
-    ctx->maps_buf = NULL;
-  }
-  for (int i = 0; i < MAX_MB_PLANE; ++i) ctx->blk_skip[i] = NULL;
-  ctx->tx_type_map = NULL;
-  ctx->cctx_type_map = NULL;
+  if (!maps_inline) avm_free(ctx->maps_buf);
   avm_free(ctx->coeff_meta_buf);
-  ctx->coeff_meta_buf = NULL;
-  for (int i = 0; i < num_planes; ++i) {
-    ctx->coeff[i] = NULL;
-    ctx->qcoeff[i] = NULL;
-    ctx->dqcoeff[i] = NULL;
-    ctx->eobs[i] = NULL;
-    ctx->bobs[i] = NULL;
-    ctx->txb_entropy_ctx[i] = NULL;
-  }
 
   for (int i = 0; i < 2; ++i) {
-    if (ctx->color_index_map[i] != NULL) {
-      avm_free(ctx->color_index_map[i]);
-      ctx->color_index_map[i] = NULL;
-    }
+    if (ctx->color_index_map[i] != NULL) avm_free(ctx->color_index_map[i]);
   }
 
   avm_free(ctx);

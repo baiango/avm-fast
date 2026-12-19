@@ -3036,6 +3036,7 @@ void av2_set_frame_size(AV2_COMP *cpi, int width, int height) {
 #endif
 
 #define GDF_MAX_BLOCK_VISITS 2
+#define GDF_MODE2_BATCH_MIN_BLOCKS 16
 typedef struct {
   int tile_row;
   int x_pos;
@@ -4159,6 +4160,100 @@ static int gdf_build_roster_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
   return ok;
 }
 
+typedef struct {
+  const AV2_COMMON *cm;
+  const int *block_ids;
+  const int64_t *rec_pic_error;
+  int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM];
+  const int *bru_skip_blk;
+  int64_t rdmult;
+  int bit_depth;
+  double bound;
+  int block_flags_stride;
+  int *trial_flags;
+  double *trial_cost;
+  int *trial_abandoned;
+  int *next_trial;
+  int num_trials;
+} GdfMode2Ctx;
+
+static void gdf_run_mode2_trial(const GdfMode2Ctx *ctx, const int trial,
+                                int *block_flags) {
+  const AV2_COMMON *cm = ctx->cm;
+  const int scale_idx = trial / GDF_RDO_QP_NUM;
+  const int qp_idx = trial % GDF_RDO_QP_NUM;
+  int slice_rate = (1 + 1 + GDF_RDO_QP_NUM_LOG2 + GDF_RDO_SCALE_NUM_LOG2)
+                   << AV2_PROB_COST_SHIFT;
+  int64_t slice_error = 0;
+  avm_cdf_prob gdf_cdf[CDF_SIZE(2)];
+  av2_copy(gdf_cdf, cm->fc->gdf_cdf);
+  int abandoned = 0;
+  for (int ci = 0; ci < cm->gdf_info.gdf_block_num; ci++) {
+    const int blk_idx = ctx->block_ids[ci];
+    double best_block_cost = DBL_MAX;
+    int best_block_rate = 0;
+    int64_t best_block_error = 0;
+    int cost_from_cdf[2];
+    av2_cost_tokens_from_cdf(cost_from_cdf, gdf_cdf, 2, NULL);
+    for (int block_flag = 0; block_flag < 2 - ctx->bru_skip_blk[blk_idx];
+         block_flag++) {
+      const int block_rate = cost_from_cdf[block_flag];
+      const int64_t block_error =
+          (block_flag == 0)
+              ? ctx->rec_pic_error[blk_idx]
+              : ctx->flg_pic_error[scale_idx][qp_idx][blk_idx];
+      const double block_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          ctx->rdmult, (double)block_rate / 16, block_error, ctx->bit_depth);
+      if (block_cost < best_block_cost) {
+        block_flags[blk_idx] = block_flag;
+        best_block_rate = block_rate;
+        best_block_error = block_error;
+        best_block_cost = block_cost;
+      }
+    }
+    slice_rate += best_block_rate;
+    slice_error += best_block_error;
+    update_cdf(gdf_cdf, block_flags[blk_idx], 2);
+    if (((ci + 1) & 7) == 0 && ci + 1 < cm->gdf_info.gdf_block_num) {
+      const double partial_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          ctx->rdmult, (double)slice_rate / 16, slice_error, ctx->bit_depth);
+      if (partial_cost >= ctx->bound) {
+        abandoned = 1;
+        break;
+      }
+    }
+  }
+  if (abandoned) {
+    ctx->trial_abandoned[trial] = 1;
+    ctx->trial_cost[trial] = 0.0;
+  } else {
+    ctx->trial_abandoned[trial] = 0;
+    ctx->trial_cost[trial] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        ctx->rdmult, (double)slice_rate / 16, slice_error, ctx->bit_depth);
+  }
+}
+
+static int gdf_mode2_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  gdf_lfmt_qos();
+  GdfMode2Ctx *ctx = (GdfMode2Ctx *)arg1;
+  for (;;) {
+    int trial = __atomic_load_n(ctx->next_trial, __ATOMIC_RELAXED);
+    for (;;) {
+      if (trial >= ctx->num_trials) return 1;
+      const int next = trial + 1;
+      if (__atomic_compare_exchange_n(ctx->next_trial, &trial, next, 0,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        gdf_run_mode2_trial(
+            ctx, trial,
+            ctx->trial_flags + (size_t)trial * ctx->block_flags_stride);
+        break;
+      }
+    }
+  }
+  return 1;
+}
+
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   uint16_t *org_pnt = cpi->source->y_buffer;
   const int org_stride = cpi->source->y_stride;
@@ -4612,6 +4707,90 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   // BRU frame does not allow mode 1
   for (int gdf_mode = cm->bru.enabled ? 2 : 1; gdf_mode < gdf_enable_max_plus_1;
        gdf_mode++) {
+    if (gdf_mode == 2 && lfmt_threads > 1 &&
+        cm->gdf_info.gdf_block_num >= GDF_MODE2_BATCH_MIN_BLOCKS) {
+      const int block_num = cm->gdf_info.gdf_block_num;
+      const int num_trials = GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
+      const int batch_threads = AVMMIN(lfmt_threads, num_trials);
+      AVxWorker *const workers = av2_lfmt_pool_get(cpi, batch_threads);
+      int *trial_flags = (int *)avm_calloc(
+          (size_t)num_trials * (size_t)block_num, sizeof(int));
+      double *trial_cost =
+          (double *)avm_malloc((size_t)num_trials * sizeof(*trial_cost));
+      int *trial_abandoned =
+          (int *)avm_malloc((size_t)num_trials * sizeof(*trial_abandoned));
+      GdfMode2Ctx *ctxs = NULL;
+      if (workers != NULL && trial_flags != NULL && trial_cost != NULL &&
+          trial_abandoned != NULL) {
+        ctxs = (GdfMode2Ctx *)avm_malloc(
+            (size_t)batch_threads * sizeof(*ctxs));
+      }
+      if (ctxs != NULL) {
+        int next_trial = 0;
+        for (int t = 0; t < batch_threads; ++t) {
+          GdfMode2Ctx *c = &ctxs[t];
+          memset(c, 0, sizeof(*c));
+          c->cm = cm;
+          c->block_ids = block_ids;
+          c->rec_pic_error = rec_pic_error;
+          c->flg_pic_error = flg_pic_error;
+          c->bru_skip_blk = bru_skip_blk;
+          c->rdmult = rdmult;
+          c->bit_depth = bit_depth;
+          c->bound = best_cost;
+          c->block_flags_stride = block_num;
+          c->trial_flags = trial_flags;
+          c->trial_cost = trial_cost;
+          c->trial_abandoned = trial_abandoned;
+          c->next_trial = &next_trial;
+          c->num_trials = num_trials;
+        }
+        const AVxWorkerInterface *const winterface =
+            avm_get_worker_interface();
+        for (int i = 1; i < batch_threads; ++i) {
+          AVxWorker *const worker = &workers[i - 1];
+          worker->hook = gdf_mode2_worker_hook;
+          worker->data1 = &ctxs[i];
+          worker->data2 = NULL;
+          winterface->launch(worker);
+        }
+        gdf_mode2_worker_hook(&ctxs[0], NULL);
+        for (int i = 1; i < batch_threads; ++i) {
+          if (!winterface->sync(&workers[i - 1])) {
+            assert(0 && "AV2_LFMT GDF mode2 worker failed");
+          }
+        }
+        if (gdf_trace_level() > 0) {
+          fprintf(stderr, "GDF mode2 batch blocks=%d trials=%d threads=%d\n",
+                  block_num, num_trials, batch_threads);
+        }
+        for (int trial = 0; trial < num_trials; ++trial) {
+          if (trial_abandoned[trial]) continue;
+          const double slice_cost = trial_cost[trial];
+          if (slice_cost < best_cost) {
+            const int scale_idx = trial / GDF_RDO_QP_NUM;
+            const int qp_idx = trial % GDF_RDO_QP_NUM;
+            cm->gdf_info.gdf_mode = 2;
+            cm->gdf_info.gdf_pic_qp_idx = qp_idx;
+            cm->gdf_info.gdf_pic_scale_idx = scale_idx;
+            for (int bi = 0; bi < block_num; bi++) {
+              cm->gdf_info.gdf_block_flags[bi] =
+                  trial_flags[(size_t)trial * block_num + bi];
+            }
+            best_cost = slice_cost;
+          }
+        }
+        avm_free(ctxs);
+        avm_free(trial_flags);
+        avm_free(trial_cost);
+        avm_free(trial_abandoned);
+        continue;
+      }
+      avm_free(ctxs);
+      avm_free(trial_flags);
+      avm_free(trial_cost);
+      avm_free(trial_abandoned);
+    }
     for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
       for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
         slice_rate = (1 + gdf_block_enable_bit + GDF_RDO_QP_NUM_LOG2 +

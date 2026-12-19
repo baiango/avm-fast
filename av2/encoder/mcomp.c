@@ -561,11 +561,31 @@ static INLINE unsigned int diamond_sad_cache_hash(int row, int col) {
          (DIAMOND_SAD_CACHE_ENTRIES - 1);
 }
 
-static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
-                                        const FULLPEL_MV *mv,
-                                        unsigned int limit,
-                                        unsigned int *sad, int *exact) {
-  const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+static INLINE void diamond_sad_cache_slots(const FULLPEL_MV mvs[4], int n,
+                                           unsigned int slots[4]) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  if (n == 4) {
+    const uint32x4x2_t rc = vld2q_u32((const uint32_t *)mvs);
+    const uint32x4_t h =
+        veorq_u32(vmulq_u32(rc.val[0], vdupq_n_u32(73856093u)),
+                  vmulq_u32(rc.val[1], vdupq_n_u32(19349663u)));
+    const uint32x4_t mixed =
+        veorq_u32(veorq_u32(h, vshrq_n_u32(h, 8)),
+                  veorq_u32(vshrq_n_u32(h, 16), vshrq_n_u32(h, 24)));
+    vst1q_u32(slots, vandq_u32(
+                         mixed, vdupq_n_u32(DIAMOND_SAD_CACHE_ENTRIES - 1)));
+    return;
+  }
+#endif
+  for (int j = 0; j < n; j++)
+    slots[j] = diamond_sad_cache_hash(mvs[j].row, mvs[j].col);
+}
+
+static INLINE int diamond_sad_cache_get_slot(const DIAMOND_SAD_CACHE *cache,
+                                             const FULLPEL_MV *mv,
+                                             unsigned int slot,
+                                             unsigned int limit,
+                                             unsigned int *sad, int *exact) {
   if ((cache->valid_bits & (1u << slot)) == 0) return 0;
   const DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
   if (entry->mv.row == mv->row && entry->mv.col == mv->col) {
@@ -580,10 +600,18 @@ static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
   return 0;
 }
 
-static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
-                                         const FULLPEL_MV *mv,
-                                         unsigned int sad, int bounded) {
+static INLINE int diamond_sad_cache_get(const DIAMOND_SAD_CACHE *cache,
+                                        const FULLPEL_MV *mv,
+                                        unsigned int limit,
+                                        unsigned int *sad, int *exact) {
   const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+  return diamond_sad_cache_get_slot(cache, mv, slot, limit, sad, exact);
+}
+
+static INLINE void diamond_sad_cache_put_slot(DIAMOND_SAD_CACHE *cache,
+                                              const FULLPEL_MV *mv,
+                                              unsigned int slot,
+                                              unsigned int sad, int bounded) {
   DIAMOND_SAD_CACHE_ENTRY *entry = &cache->entries[slot];
   entry->mv = *mv;
   entry->sad = sad;
@@ -592,6 +620,13 @@ static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
   else
     cache->bounded_bits &= ~(1u << slot);
   cache->valid_bits |= 1u << slot;
+}
+
+static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
+                                         const FULLPEL_MV *mv,
+                                         unsigned int sad, int bounded) {
+  const unsigned int slot = diamond_sad_cache_hash(mv->row, mv->col);
+  diamond_sad_cache_put_slot(cache, mv, slot, sad, bounded);
 }
 
 // Evaluates n (1..4) unmasked probe MVs, replaying raw SADs cached from
@@ -627,15 +662,17 @@ static INLINE void diamond_sad_cached_group(
     unsigned int priced_cost[4]) {
   int exact_hit[4];
   unsigned int lane_limits[4];
+  unsigned int slots[4];
   int hits = 0;
   unsigned int hit_bits = 0;
   unsigned int cut = limit;
   *priced_mask = 0;
+  diamond_sad_cache_slots(mvs, n, slots);
   for (int j = 0; j < n; j++) {
     lane_limits[j] = cut;
     int exact = 0;
-    const int hit =
-        diamond_sad_cache_get(cache, &mvs[j], cut, &sads[j], &exact);
+    const int hit = diamond_sad_cache_get_slot(cache, &mvs[j], slots[j], cut,
+                                               &sads[j], &exact);
     exact_hit[j] = hit && (exact || sads[j] < cut);
     if (hit) {
       hits++;
@@ -675,7 +712,7 @@ static INLINE void diamond_sad_cached_group(
 #endif
     for (int j = 0; j < n; j++) {
       const int bounded = n >= 2 && use_bounded && sads[j] >= limit;
-      diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
+      diamond_sad_cache_put_slot(cache, &mvs[j], slots[j], sads[j], bounded);
     }
     return;
   }
@@ -734,7 +771,7 @@ static INLINE void diamond_sad_cached_group(
     const int j = miss[k];
     sads[j] = msads[k];
     const int bounded = use_bounded && sads[j] >= miss_limits[k];
-    diamond_sad_cache_put(cache, &mvs[j], sads[j], bounded);
+    diamond_sad_cache_put_slot(cache, &mvs[j], slots[j], sads[j], bounded);
   }
 }
 

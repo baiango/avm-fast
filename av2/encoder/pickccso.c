@@ -767,6 +767,29 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
                          ctx->ext_filter_support);
 
   const int num_fus = num_rows * num_fb_h;
+  if (worker == 0) {
+    const int stats_stride = ctx->stats_stride;
+    for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+      for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+        for (int band = 0; band < max_band; ++band) {
+          for (int fb = num_fus; fb < stats_stride; ++fb) {
+            ctx->total_class_err[d0][d1][band][fb] = 0;
+            ctx->total_class_cnt[d0][d1][band][fb] = 0;
+            ctx->reuse_total_class_err[d0][d1][band][fb] = 0;
+            ctx->reuse_total_class_cnt[d0][d1][band][fb] = 0;
+          }
+        }
+        if (dual) {
+          for (int band = max_band; band < 2 * max_band; ++band) {
+            for (int fb = num_fus; fb < stats_stride; ++fb) {
+              ctx->total_class_err[d0][d1][band][fb] = 0;
+              ctx->total_class_cnt[d0][d1][band][fb] = 0;
+            }
+          }
+        }
+      }
+    }
+  }
   const int f0 = (int)(((int64_t)num_fus * worker) / nthreads);
   const int f1 = (int)(((int64_t)num_fus * (worker + 1)) / nthreads);
   for (int fu = f0; fu < f1; ++fu) {
@@ -775,6 +798,21 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
     const int y = r * blk_size_y;
     const int x = c * blk_size_x;
     const int fb = fu;
+    for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+      for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+        for (int band = 0; band < max_band; ++band) {
+          ctx->total_class_err[d0][d1][band][fb] = 0;
+          ctx->total_class_cnt[d0][d1][band][fb] = 0;
+        }
+        if (dual) {
+          for (int band = alt_band_offset; band < alt_band_offset + max_band;
+               ++band) {
+            ctx->total_class_err[d0][d1][band][fb] = 0;
+            ctx->total_class_cnt[d0][d1][band][fb] = 0;
+          }
+        }
+      }
+    }
     const uint16_t *ref = s->org_uv + (int64_t)r * row_stride;
     const uint16_t *dst = s->rec_uv + (int64_t)r * row_stride;
     const uint16_t *src_y = s->ext_rec_y +
@@ -1024,6 +1062,16 @@ static void ccso_derive_fused_rows(void *argp, int worker, int nthreads) {
         }
       }
     }
+    for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+      for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+        for (int band = 0; band < max_band; ++band) {
+          ctx->reuse_total_class_err[d0][d1][band][fb] =
+              ctx->total_class_err[d0][d1][band][fb];
+          ctx->reuse_total_class_cnt[d0][d1][band][fb] =
+              ctx->total_class_cnt[d0][d1][band][fb];
+        }
+      }
+    }
   }
 }
 
@@ -1035,39 +1083,12 @@ static void ccso_derive_src_info_and_class_err(AV2_COMMON *cm, CcsoCtx *ctx,
   assert(!cm->bru.enabled);
   assert(ctx->edge_clf == 0);
   assert(!(store_classes && dual_qstep >= 0));
-  const int stats_stride = ctx->stats_stride;
   const int max_band = 1 << (cm->seq_params.bit_depth - ctx->shift_bits);
-
-  for (int d0 = 0; d0 < ctx->max_edge_interval; d0++) {
-    for (int d1 = 0; d1 < ctx->max_edge_interval; d1++) {
-      av2_zero_array(ctx->total_class_err[d0][d1][0],
-                     max_band * stats_stride);
-      av2_zero_array(ctx->total_class_cnt[d0][d1][0],
-                     max_band * stats_stride);
-      if (dual_qstep >= 0) {
-        av2_zero_array(ctx->total_class_err[d0][d1][max_band],
-                       max_band * stats_stride);
-        av2_zero_array(ctx->total_class_cnt[d0][d1][max_band],
-                       max_band * stats_stride);
-      }
-    }
-  }
 
   ccso_lfmt_init(ctx);
   CcsoFusedArg arg = { cm, ctx,       xd,       store_classes,
                        dual_qstep, max_band };
   ccso_lfmt_run(ctx, ccso_derive_fused_rows, &arg);
-
-  for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
-    for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
-      av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
-                     ctx->total_class_err[d0][d1][0],
-                     max_band * stats_stride);
-      av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
-                     ctx->total_class_cnt[d0][d1][0],
-                     max_band * stats_stride);
-    }
-  }
   CCSO_PROF_END(pt, derive_fused_us);
 }
 

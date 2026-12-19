@@ -297,9 +297,14 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r - 1);
     int *const fallback_waiters =
         row_mt_sync_fallback_waiters(row_mt_sync, r - 1);
+    const int shared_emergency = row_mt_sync->emergency_cond_ != NULL;
     // Explicit fallback registration: count this waiter and register the
     // threshold under the shared emergency lock before rechecking progress.
-    __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
+    // Dedicated per-row conditions have exactly one reader and no writer reads
+    // the shared counter, so skip both sequentially-consistent RMWs there.
+    if (shared_emergency) {
+      __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
+    }
     // Register the threshold before rechecking progress. Together with the
     // sequential-consistency store of progress and load of the threshold in
     // the writer, this handshake guarantees the writer either observes the
@@ -312,7 +317,9 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
       pthread_cond_wait(row_mt_sync_cond(row_mt_sync, r - 1), mutex);
     }
     __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
-    __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
+    if (shared_emergency) {
+      __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
+    }
     *cached_safe_cols = finished - nsync;
     pthread_mutex_unlock(mutex);
   }

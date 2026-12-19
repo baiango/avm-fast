@@ -769,6 +769,7 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   uint32_t *strip_hash1 = strip_hash0 + strip_elems;
   const int group_bits = 4;
   const int num_groups = 1 << group_bits;
+  const int pack_secondary = (y_end <= 2048);
   uint64_t *staged = (uint64_t *)avm_malloc(strip_elems * sizeof(uint64_t));
 
   for (int x0 = 0; x0 < x_end; x0 += strip_cols) {
@@ -805,8 +806,10 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
         if (!(h0 & reject_mask)) {
           const uint32_t key = h0 & crc_mask;
           const int g = (int)(key >> (kSrcBits - group_bits));
-          const uint64_t entry = (uint64_t)key | ((uint64_t)dx << 16) |
-                                 ((uint64_t)y_pos << 21);
+          uint64_t entry = (uint64_t)key | ((uint64_t)dx << 16) |
+                           ((uint64_t)y_pos << 21);
+          if (pack_secondary)
+            entry |= (uint64_t)strip_hash1[(size_t)dx * y_end + y_pos] << 32;
           staged[group_cursor[g]++] = entry;
         }
       }
@@ -816,13 +819,16 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
         const uint64_t entry = staged[si];
         const uint32_t key = (uint32_t)(entry & 0xffffu);
         const int dx = (int)((entry >> 16) & 31u);
-        const int y_pos = (int)(entry >> 21);
+        const int y_pos = pack_secondary ? (int)((entry >> 21) & 0x7ffu)
+                                         : (int)(entry >> 21);
         const uint32_t hash_value1 = key + add_base;
         block_hash *const curr =
             &records[impl->bucket_offset[hash_value1]++];
         curr->x = (int16_t)(x0 + dx);
         curr->y = (int16_t)y_pos;
-        curr->hash_value2 = strip_hash1[(size_t)dx * y_end + y_pos];
+        curr->hash_value2 =
+            pack_secondary ? (uint32_t)(entry >> 32)
+                           : strip_hash1[(size_t)dx * y_end + y_pos];
       }
     }
   }

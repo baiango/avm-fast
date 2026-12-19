@@ -1702,6 +1702,65 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
   cm->immediate_output_picture = frame_params->immediate_output_picture;
 }
 
+#define TPL_RDMULT_MIN_CELLS 256
+
+typedef struct TplRdmultJob {
+  const TplDepStats *tpl_stats;
+  double *out;
+  double r0;
+  double c;
+  int tpl_stride;
+  int base_rdmult;
+  int mi_rows;
+  int mi_cols_sr;
+  int num_mi_w;
+  int num_mi_h;
+  int num_cols;
+  int num_rows;
+  int step;
+  uint8_t block_mis_log2;
+  int next_row;
+} TplRdmultJob;
+
+static AVM_INLINE void tpl_rdmult_compute_row(const TplRdmultJob *const job,
+                                              int row) {
+  for (int col = 0; col < job->num_cols; col++) {
+    double intra_cost = 0.0, mc_dep_cost = 0.0;
+    for (int mi_row = row * job->num_mi_h; mi_row < (row + 1) * job->num_mi_h;
+         mi_row += job->step) {
+      for (int mi_col = col * job->num_mi_w;
+           mi_col < (col + 1) * job->num_mi_w; mi_col += job->step) {
+        if (mi_row >= job->mi_rows || mi_col >= job->mi_cols_sr) continue;
+        const TplDepStats *this_stats =
+            &job->tpl_stats[av2_tpl_ptr_pos(mi_row, mi_col, job->tpl_stride,
+                                            job->block_mis_log2)];
+        int64_t mc_dep_delta =
+            RDCOST(job->base_rdmult, this_stats->mc_dep_rate,
+                   this_stats->mc_dep_dist);
+        intra_cost += (double)(this_stats->recrf_dist << RDDIV_BITS);
+        mc_dep_cost +=
+            (double)(this_stats->recrf_dist << RDDIV_BITS) + mc_dep_delta;
+      }
+    }
+    const double rk = intra_cost / mc_dep_cost;
+    const int index = row * job->num_cols + col;
+    job->out[index] = rk / job->r0 + job->c;
+  }
+}
+
+static int tpl_rdmult_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  TplRdmultJob *const job = (TplRdmultJob *)arg2;
+  avm_clear_system_state();
+  for (;;) {
+    const int row = __atomic_fetch_add(&job->next_row, 1, __ATOMIC_RELAXED);
+    if (row >= job->num_rows) break;
+    tpl_rdmult_compute_row(job, row);
+  }
+  avm_clear_system_state();
+  return 1;
+}
+
 void av2_tpl_rdmult_setup(AV2_COMP *cpi) {
   const AV2_COMMON *const cm = &cpi->common;
   const GF_GROUP *const gf_group = &cpi->gf_group;
@@ -1728,6 +1787,34 @@ void av2_tpl_rdmult_setup(AV2_COMP *cpi) {
   const int step = 1 << tpl_data->tpl_stats_block_mis_log2;
 
   avm_clear_system_state();
+
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
+  if (available > 1 &&
+      (int64_t)num_rows * (int64_t)num_cols >= TPL_RDMULT_MIN_CELLS) {
+    const int num_workers = AVMMIN(available, num_rows);
+    if (num_workers > 1) {
+      TplRdmultJob job;
+      job.tpl_stats = tpl_stats;
+      job.out = cpi->tpl_rdmult_scaling_factors;
+      job.r0 = cpi->rd.r0;
+      job.c = c;
+      job.tpl_stride = tpl_stride;
+      job.base_rdmult = tpl_frame->base_rdmult;
+      job.mi_rows = cm->mi_params.mi_rows;
+      job.mi_cols_sr = mi_cols_sr;
+      job.num_mi_w = num_mi_w;
+      job.num_mi_h = num_mi_h;
+      job.num_cols = num_cols;
+      job.num_rows = num_rows;
+      job.step = step;
+      job.block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
+      job.next_row = 0;
+      av2_tpl_run_aux_job(cpi, tpl_rdmult_worker_hook, &job, num_workers);
+      avm_clear_system_state();
+      return;
+    }
+  }
 
   // Loop through each 'block_size' X 'block_size' block.
   for (int row = 0; row < num_rows; row++) {

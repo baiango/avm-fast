@@ -4123,6 +4123,65 @@ int av2_pick_ref_bv(FULLPEL_MV *best_full_mv, int max_bvp_drl_bits,
   return INT_MAX;
 }
 
+
+typedef struct {
+  int_mv ref_bv;
+  FullMvLimits limits;
+  MV_COST_PARAMS mv_cost_params;
+  int rate_cost;
+} IntraBCRefBvOption;
+
+static int intrabc_build_ref_bv_options(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const MACROBLOCKD *xd,
+    int max_bvp_drl_bits, IntraBCRefBvOption *opts) {
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  const MvSubpelPrecision pb_mv_precision = mbmi->pb_mv_precision;
+  int n = ms_params->ref_bv_cnt;
+  if (n > max_bvp_drl_bits + 1) n = max_bvp_drl_bits + 1;
+  if (n > MAX_REF_BV_STACK_SIZE) n = MAX_REF_BV_STACK_SIZE;
+  if (n < 0) n = 0;
+  for (int idx = 0; idx < n; idx++) {
+    IntraBCRefBvOption *const opt = &opts[idx];
+    opt->ref_bv = xd->ref_mv_stack[INTRA_FRAME][idx].this_mv;
+    get_default_ref_bv(&opt->ref_bv, ms_params);
+    opt->limits = ms_params->mv_limits;
+    av2_set_mv_search_range(&opt->limits, &opt->ref_bv.as_mv, pb_mv_precision);
+    opt->mv_cost_params = ms_params->mv_cost_params;
+    av2_init_ref_mv(&opt->mv_cost_params, &opt->ref_bv.as_mv);
+    opt->rate_cost = av2_get_ref_bv_rate_cost(
+        0, idx, max_bvp_drl_bits, ms_params->x,
+        opt->mv_cost_params.mv_costs->errorperbit, ms_params->ref_bv_cnt);
+  }
+  return n;
+}
+
+static INLINE int intrabc_pick_ref_bv_prepared(
+    const FULLPEL_MV *best_full_mv, const IntraBCRefBvOption *opts, int num_opts,
+    MvSubpelPrecision pb_mv_precision, int *best_drl_idx,
+    int_mv *best_ref_bv) {
+  const MV best_mv = get_mv_from_fullmv(best_full_mv);
+  int best_cost = INT_MAX;
+  int best_idx = -1;
+  for (int i = 0; i < num_opts; i++) {
+    if (!av2_is_fullmv_in_range(&opts[i].limits, *best_full_mv,
+                                pb_mv_precision))
+      continue;
+    const int cost =
+        opts[i].rate_cost +
+        av2_get_mv_err_cost(&best_mv, &opts[i].mv_cost_params);
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_idx = i;
+    }
+  }
+  if (best_idx >= 0) {
+    *best_drl_idx = best_idx;
+    *best_ref_bv = opts[best_idx].ref_bv;
+    return best_cost;
+  }
+  return INT_MAX;
+}
+
 int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
                             const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                             IntraBCHashInfo *intrabc_hash_info,
@@ -4163,8 +4222,42 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
   }
 
   Iterator iterator = av2_hash_get_first_iterator(ref_frame_hash, hash_value1);
-  for (int i = 0; i < count; i++, avm_iterator_increment(&iterator)) {
-    block_hash ref_block_hash = *(block_hash *)(avm_iterator_get(&iterator));
+  const block_hash *const records = (const block_hash *)iterator.pointer;
+  int rec_start = 0;
+  int rec_end = count;
+  if (av2_hash_table_buckets_x_major(ref_frame_hash) &&
+      iterator.element_size == sizeof(block_hash)) {
+    const int64_t col_lo64 = (int64_t)x_pos + mv_limits->col_min;
+    const int64_t col_hi64 = (int64_t)x_pos + mv_limits->col_max;
+    if (col_lo64 >= INT16_MIN && col_hi64 <= INT16_MAX &&
+        col_lo64 <= col_hi64) {
+      int lo = 0, hi = count;
+      while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if ((int64_t)records[mid].x < col_lo64)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      rec_start = lo;
+      hi = count;
+      while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if ((int64_t)records[mid].x <= col_hi64)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      rec_end = lo;
+    } else if (col_lo64 > col_hi64) {
+      rec_start = rec_end = 0;
+    }
+  }
+  IntraBCRefBvOption ref_bv_opts[MAX_REF_BV_STACK_SIZE];
+  int num_ref_bv_opts = 0;
+  int ref_bv_opts_ready = 0;
+  for (int i = rec_start; i < rec_end; i++) {
+    block_hash ref_block_hash = records[i];
     if (hash_value2 == ref_block_hash.hash_value2) {
       FULLPEL_MV hash_mv;
       hash_mv.col = ref_block_hash.x - x_pos;
@@ -4189,12 +4282,21 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
           ms_params->vfp->vf(src, src_stride,
                              get_buf_from_fullmv(ms_buffer->ref, &hash_mv),
                              ms_buffer->ref->stride, &unused);
-      int cur_rate = av2_pick_ref_bv(
-          &hash_mv, cpi->common.features.max_bvp_drl_bits, ms_params);
+      if (!ref_bv_opts_ready) {
+        num_ref_bv_opts = intrabc_build_ref_bv_options(
+            ms_params, xd, cpi->common.features.max_bvp_drl_bits,
+            ref_bv_opts);
+        ref_bv_opts_ready = 1;
+      }
+      int picked_drl_idx = 0;
+      int_mv picked_ref_bv;
+      int cur_rate = intrabc_pick_ref_bv_prepared(
+          &hash_mv, ref_bv_opts, num_ref_bv_opts, mbmi->pb_mv_precision,
+          &picked_drl_idx, &picked_ref_bv);
       if (cur_rate != INT_MAX) {
-        cur_ref_bv.as_mv = mbmi->ref_bv.as_mv;
-        cur_intrabc_drl_idx = mbmi->intrabc_drl_idx;
-        cur_intrabc_mode = mbmi->intrabc_mode;
+        cur_ref_bv = picked_ref_bv;
+        cur_intrabc_drl_idx = picked_drl_idx;
+        cur_intrabc_mode = 0;
         assert(cur_intrabc_mode == 0);
         refCost = cur_dist + cur_rate;
       } else {

@@ -60,6 +60,7 @@ void av2_hash_table_destroy(hash_table *p_hash_table);
 void av2_hash_table_create(hash_table *p_hash_table);
 int32_t av2_hash_table_count(const hash_table *p_hash_table,
                              uint32_t hash_value);
+int av2_hash_table_buckets_x_major(const hash_table *p_hash_table);
 Iterator av2_hash_get_first_iterator(hash_table *p_hash_table,
                                      uint32_t hash_value);
 void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intra_bc_hash_info,

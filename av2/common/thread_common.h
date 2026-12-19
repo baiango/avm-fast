@@ -32,6 +32,15 @@ typedef struct AV2LfMTInfo {
   int dir;
 } AV2LfMTInfo;
 
+// Encoder-private per-producer progress publication state. Each producer row
+// owns one cache-line-isolated progress word and the number of consumers that
+// are currently registered waiting on it.
+typedef struct AV2LfEncRowSync {
+  int progress;
+  int waiter_count;
+  char padding[128 - 2 * sizeof(int)];
+} AV2LfEncRowSync;
+
 // Loopfilter row synchronization
 typedef struct AV2LfSyncData {
 #if CONFIG_MULTITHREAD
@@ -40,6 +49,8 @@ typedef struct AV2LfSyncData {
 #endif
   // Allocate memory to store the loop-filtered superblock index in each row.
   int *cur_sb_col[MAX_MB_PLANE];
+  // Encoder-private atomic progress and waiter registration per producer row.
+  AV2LfEncRowSync *enc_sync[MAX_MB_PLANE];
   // The optimal sync_range for different resolution and platform should be
   // determined by testing. Currently, it is chosen to be a power-of-2 number.
   int sync_range;
@@ -184,7 +195,6 @@ typedef struct AV2LrSyncData {
   LRWorkerData *lrworkerdata;
 
   AV2LrMTInfo *job_queue;
-  AV2LrMTInfo *job_sort_tmp;
   AV2LrSortKey *job_sort_keys;
   AV2LrMTInfo *job_template;
   AV2LrGeomKey geom_key;

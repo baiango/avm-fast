@@ -77,8 +77,9 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 // Row progress counters are written by one row's workers while the next row's
 // workers poll them; give each row its own 128-byte slot to avoid false sharing.
 // Word 0 is the completed column counter, word 1 is the row consumer's cached
-// safe-through frontier (written only by the worker encoding that row), and
-// word 2 is the wait threshold registered by a row consumer for this row.
+// safe-through frontier (written only by the worker encoding that row),
+// word 2 is the wait threshold registered by a row consumer for this row, and
+// word 3 counts waiters registered on the pthread fallback path.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
@@ -96,12 +97,16 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 #if CONFIG_MULTITHREAD
 static AVM_INLINE pthread_mutex_t *row_mt_sync_mutex(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  if (row_mt_sync->emergency_mutex_ != NULL)
+    return row_mt_sync->emergency_mutex_;
   return (pthread_mutex_t *)((char *)row_mt_sync->mutex_ +
                              (size_t)row * ROW_MT_SYNC_OBJ_STRIDE_BYTES);
 }
 
 static AVM_INLINE pthread_cond_t *row_mt_sync_cond(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  if (row_mt_sync->emergency_cond_ != NULL)
+    return row_mt_sync->emergency_cond_;
   return (pthread_cond_t *)((char *)row_mt_sync->cond_ +
                             (size_t)row * ROW_MT_SYNC_OBJ_STRIDE_BYTES);
 }
@@ -120,6 +125,11 @@ static AVM_INLINE int *row_mt_sync_cached_safe_cols(
 static AVM_INLINE int *row_mt_sync_wait_threshold(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
   return row_mt_sync_finished_cols(row_mt_sync, row) + 2;
+}
+
+static AVM_INLINE int *row_mt_sync_fallback_waiters(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return row_mt_sync_finished_cols(row_mt_sync, row) + 3;
 }
 
 #if defined(__APPLE__)
@@ -198,8 +208,10 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     // the mutex entirely.
     int finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
     int safe = finished - nsync;
-    *cached_safe_cols = safe;
-    if (c <= safe) return;
+    if (c <= safe) {
+      *cached_safe_cols = safe;
+      return;
+    }
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
     if (__builtin_available(macOS 14.4, *)) {
       int *const wait_threshold =
@@ -236,6 +248,11 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r - 1);
     pthread_mutex_lock(mutex);
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r - 1);
+    int *const fallback_waiters =
+        row_mt_sync_fallback_waiters(row_mt_sync, r - 1);
+    // Explicit fallback registration: count this waiter and register the
+    // threshold under the shared emergency lock before rechecking progress.
+    __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     // Register the threshold before rechecking progress. Together with the
     // sequential-consistency store of progress and load of the threshold in
     // the writer, this handshake guarantees the writer either observes the
@@ -248,6 +265,7 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
       pthread_cond_wait(row_mt_sync_cond(row_mt_sync, r - 1), mutex);
     }
     __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     *cached_safe_cols = finished - nsync;
     pthread_mutex_unlock(mutex);
   }
@@ -304,9 +322,25 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
       {
         pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
         pthread_mutex_lock(mutex);
-        pthread_cond_signal(row_mt_sync_cond(row_mt_sync, r));
+        pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
         pthread_mutex_unlock(mutex);
       }
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+      if (__builtin_available(macOS 14.4, *)) {
+        // Also wake any consumer that fell back to the shared emergency
+        // condition after an OS wait failure. Both wake paths stay active.
+        int *const fallback_waiters =
+            row_mt_sync_fallback_waiters(row_mt_sync, r);
+        if (__atomic_load_n(fallback_waiters, __ATOMIC_SEQ_CST) != 0) {
+          pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
+          pthread_mutex_lock(mutex);
+          if (__atomic_load_n(fallback_waiters, __ATOMIC_SEQ_CST) != 0) {
+            pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
+          }
+          pthread_mutex_unlock(mutex);
+        }
+      }
+#endif
     }
   }
 #else
@@ -322,22 +356,46 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
                                   AV2_COMMON *cm, int rows) {
 #if CONFIG_MULTITHREAD
   int i;
-
-  CHECK_MEM_ERROR(cm, row_mt_sync->mutex_,
-                  avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                               ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
-  if (row_mt_sync->mutex_) {
-    for (i = 0; i < rows; ++i) {
-      pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
+  int use_shared_emergency = 0;
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+  if (__builtin_available(macOS 14.4, *)) use_shared_emergency = 1;
+#endif
+  if (use_shared_emergency) {
+    // The address-wait path only needs the progress storage plus one shared
+    // emergency mutex/condition per tile.
+    row_mt_sync->mutex_ = NULL;
+    row_mt_sync->cond_ = NULL;
+    CHECK_MEM_ERROR(cm, row_mt_sync->emergency_mutex_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 sizeof(*row_mt_sync->emergency_mutex_)));
+    if (row_mt_sync->emergency_mutex_) {
+      pthread_mutex_init(row_mt_sync->emergency_mutex_, NULL);
     }
-  }
+    CHECK_MEM_ERROR(cm, row_mt_sync->emergency_cond_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 sizeof(*row_mt_sync->emergency_cond_)));
+    if (row_mt_sync->emergency_cond_) {
+      pthread_cond_init(row_mt_sync->emergency_cond_, NULL);
+    }
+  } else {
+    row_mt_sync->emergency_mutex_ = NULL;
+    row_mt_sync->emergency_cond_ = NULL;
+    CHECK_MEM_ERROR(cm, row_mt_sync->mutex_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
+    if (row_mt_sync->mutex_) {
+      for (i = 0; i < rows; ++i) {
+        pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
+      }
+    }
 
-  CHECK_MEM_ERROR(cm, row_mt_sync->cond_,
-                  avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                               ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
-  if (row_mt_sync->cond_) {
-    for (i = 0; i < rows; ++i) {
-      pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
+    CHECK_MEM_ERROR(cm, row_mt_sync->cond_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
+    if (row_mt_sync->cond_) {
+      for (i = 0; i < rows; ++i) {
+        pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
+      }
     }
   }
 #endif  // CONFIG_MULTITHREAD
@@ -370,6 +428,14 @@ static void row_mt_sync_mem_dealloc(AV2EncRowMultiThreadSync *row_mt_sync) {
         pthread_cond_destroy(row_mt_sync_cond(row_mt_sync, i));
       }
       avm_free(row_mt_sync->cond_);
+    }
+    if (row_mt_sync->emergency_mutex_ != NULL) {
+      pthread_mutex_destroy(row_mt_sync->emergency_mutex_);
+      avm_free(row_mt_sync->emergency_mutex_);
+    }
+    if (row_mt_sync->emergency_cond_ != NULL) {
+      pthread_cond_destroy(row_mt_sync->emergency_cond_);
+      avm_free(row_mt_sync->emergency_cond_);
     }
 #endif  // CONFIG_MULTITHREAD
     avm_free(row_mt_sync->num_finished_cols);
@@ -410,7 +476,8 @@ static void row_mt_mem_alloc(AV2_COMP *cpi, int max_rows, int max_cols,
   enc_row_mt->allocated_tile_cols = tile_cols;
   enc_row_mt->allocated_tile_rows = tile_rows;
   enc_row_mt->allocated_rows = max_rows;
-  enc_row_mt->allocated_cols = max_cols - 1;
+  enc_row_mt->allocated_cols = alloc_row_ctx ? max_cols - 1 : 0;
+  enc_row_mt->allocated_cdf_update_mode = alloc_row_ctx;
   __atomic_store_n(&enc_row_mt->row_mt_exit, false, __ATOMIC_RELEASE);
 }
 
@@ -428,13 +495,17 @@ void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
 
       row_mt_sync_mem_dealloc(&this_tile->row_mt_sync);
 
-      if (cpi->oxcf.algo_cfg.cdf_update_mode) avm_free(this_tile->row_ctx);
+      if (this_tile->row_ctx != NULL) {
+        avm_free(this_tile->row_ctx);
+        this_tile->row_ctx = NULL;
+      }
     }
   }
   enc_row_mt->allocated_rows = 0;
   enc_row_mt->allocated_cols = 0;
   enc_row_mt->allocated_tile_cols = 0;
   enc_row_mt->allocated_tile_rows = 0;
+  enc_row_mt->allocated_cdf_update_mode = -1;
 }
 
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
@@ -544,11 +615,18 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
   assert(cur_tile_id != -1);
 
   int end_of_frame = 0;
+  int completed_tile_id = -1;
   while (1) {
     int current_mi_row = -1;
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(enc_row_mt_mutex_);
 #endif
+    // Retire the row just encoded and claim the next one in one critical
+    // section, including the final no-work visit.
+    if (completed_tile_id >= 0) {
+      cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
+      completed_tile_id = -1;
+    }
     if (!get_next_job(&cpi->tile_data[cur_tile_id], &current_mi_row,
                       FP_MIB_SIZE)) {
       // No jobs are available for the current tile. Query for the status of
@@ -562,20 +640,13 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
     if (end_of_frame == 1) break;
 
     TileDataEnc *const this_tile = &cpi->tile_data[cur_tile_id];
-    AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
     ThreadData *td = thread_data->td;
 
     assert(current_mi_row != -1 &&
            current_mi_row <= this_tile->tile_info.mi_row_end);
 
     av2_first_pass_row(cpi, td, this_tile, current_mi_row >> FP_MIB_SIZE_LOG2);
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(enc_row_mt_mutex_);
-#endif
-    row_mt_sync->num_threads_working--;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_unlock(enc_row_mt_mutex_);
-#endif
+    completed_tile_id = cur_tile_id;
   }
 
   return 1;
@@ -1430,9 +1501,100 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
   }
 }
 
+// First-pass workers read only the luma/UV source geometry, quantizer tables,
+// MACROBLOCKD view, active MV precision cost table and the per-block skip map.
+// The per-plane residual scratch, transform results and the multi-megabyte
+// coding cost tables are private or unused in the lookahead stage.
+static AVM_INLINE void copy_fp_worker_mv_costs(MvCosts *dst,
+                                               const MvCosts *src,
+                                               MvSubpelPrecision fr_precision) {
+  dst->errorperbit = src->errorperbit;
+  dst->sadperbit = src->sadperbit;
+  copy_enc_worker_mv_costs(dst, src, fr_precision);
+  // Full-pel LAP search evaluates entropy costs, including the small-vector
+  // column price table and its memoisation slot for the active precision.
+  const int mb_precision_set =
+      fr_precision < MV_PRECISION_HALF_PEL
+          ? 0
+          : MV_PRECISION_ONE_EIGHTH_PEL - fr_precision;
+  const PRECISION_SET *const precision_def =
+      &av2_mv_precision_sets[mb_precision_set];
+  for (int i = 0; i < precision_def->num_precisions; ++i) {
+    const MvSubpelPrecision precision = precision_def->precision[i];
+    memcpy(dst->short_col_mv_cost[precision], src->short_col_mv_cost[precision],
+           sizeof(dst->short_col_mv_cost[precision]));
+    memcpy(dst->small_cost_cache[precision], src->small_cost_cache[precision],
+           sizeof(dst->small_cost_cache[precision]));
+    dst->small_cost_gen[precision] = src->small_cost_gen[precision];
+  }
+}
+
+static AVM_INLINE void copy_fp_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src,
+                                         ThreadData *td,
+                                         const AV2_COMMON *cm) {
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    dst->plane[plane].src = src->plane[plane].src;
+    dst->plane[plane].quant_fp_QTX = src->plane[plane].quant_fp_QTX;
+    dst->plane[plane].round_fp_QTX = src->plane[plane].round_fp_QTX;
+    dst->plane[plane].quant_QTX = src->plane[plane].quant_QTX;
+    dst->plane[plane].round_QTX = src->plane[plane].round_QTX;
+    dst->plane[plane].quant_shift_QTX = src->plane[plane].quant_shift_QTX;
+    dst->plane[plane].zbin_QTX = src->plane[plane].zbin_QTX;
+    dst->plane[plane].dequant_QTX = src->plane[plane].dequant_QTX;
+    if (td->firstpass_ctx != NULL) {
+      dst->plane[plane].coeff = td->firstpass_ctx->coeff[plane];
+      dst->plane[plane].qcoeff = td->firstpass_ctx->qcoeff[plane];
+      dst->plane[plane].dqcoeff = td->firstpass_ctx->dqcoeff[plane];
+      dst->plane[plane].eobs = td->firstpass_ctx->eobs[plane];
+      dst->plane[plane].bobs = td->firstpass_ctx->bobs[plane];
+      dst->plane[plane].txb_entropy_ctx =
+          td->firstpass_ctx->txb_entropy_ctx[plane];
+    }
+  }
+  dst->e_mbd = src->e_mbd;
+  dst->mbmi_ext = td->mbmi_ext;
+  dst->palette_buffer = td->palette_buffer;
+  dst->comp_rd_buffer = td->comp_rd_buffer;
+  dst->tmp_conv_dst = td->tmp_conv_dst;
+  dst->opfl_vxy_bufs = td->opfl_vxy_bufs;
+  dst->opfl_gxy_bufs = td->opfl_gxy_bufs;
+  dst->opfl_dst_bufs = td->opfl_dst_bufs;
+  dst->tmp_pred_bufs = td->tmp_pred_bufs;
+  dst->upsample_pred = td->upsample_pred;
+  dst->coef_info = td->coef_info;
+  dst->e_mbd.tmp_conv_dst = dst->tmp_conv_dst;
+  dst->e_mbd.tmp_upsample_pred = dst->upsample_pred;
+  dst->e_mbd.opfl_vxy_bufs = dst->opfl_vxy_bufs;
+  dst->e_mbd.opfl_gxy_bufs = dst->opfl_gxy_bufs;
+  dst->e_mbd.opfl_dst_bufs = dst->opfl_dst_bufs;
+  dst->qindex = src->qindex;
+  dst->qindex_without_seg_delta = src->qindex_without_seg_delta;
+  dst->delta_qindex = src->delta_qindex;
+  dst->rdmult = src->rdmult;
+  dst->mb_energy = src->mb_energy;
+  dst->sb_energy_level = src->sb_energy_level;
+  copy_fp_worker_mv_costs(&dst->mv_costs, &src->mv_costs,
+                          cm->features.fr_mv_precision);
+  av2_bind_dv_costs(&dst->mv_costs, &dst->dv_costs);
+  dst->seg_skip_block = src->seg_skip_block;
+  dst->mv_limits = src->mv_limits;
+  dst->txfm_search_params = src->txfm_search_params;
+  dst->txfm_search_info.skip_txfm = src->txfm_search_info.skip_txfm;
+  memcpy(dst->txfm_search_info.blk_skip, src->txfm_search_info.blk_skip,
+         sizeof(dst->txfm_search_info.blk_skip));
+}
+
+static AVM_INLINE int fp_use_full_worker_copy(void) {
+  static int enabled = -1;
+  if (enabled < 0) enabled = getenv("AV2_FP_FULL_MB_COPY") != NULL;
+  return enabled;
+}
+
 static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                               int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const AV2_COMMON *const cm = &cpi->common;
+  const int full_copy = fp_use_full_worker_copy();
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
@@ -1450,9 +1612,14 @@ static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     if (thread_data->td != &cpi->td) {
       InterModesInfo *const worker_inter_modes_info =
           thread_data->td->mb.inter_modes_info;
-      thread_data->td->mb = cpi->td.mb;
-      av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
-                        &thread_data->td->mb.dv_costs);
+      if (full_copy) {
+        thread_data->td->mb = cpi->td.mb;
+        av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
+                          &thread_data->td->mb.dv_costs);
+      } else {
+        copy_fp_worker_mb(&thread_data->td->mb, &cpi->td.mb, thread_data->td,
+                          cm);
+      }
       thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
     }
 
@@ -1621,13 +1788,15 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
 
   compute_max_sb_rows_cols(cpi, &max_sb_rows, &max_sb_cols);
 
+  const int cdf_update_mode = cpi->oxcf.algo_cfg.cdf_update_mode;
+  const int required_cols = AVMMAX(0, max_sb_cols - 1);
   if (enc_row_mt->allocated_tile_cols != tile_cols ||
       enc_row_mt->allocated_tile_rows != tile_rows ||
-      enc_row_mt->allocated_rows != max_sb_rows ||
-      enc_row_mt->allocated_cols != (max_sb_cols - 1)) {
+      enc_row_mt->allocated_cdf_update_mode != cdf_update_mode ||
+      max_sb_rows > enc_row_mt->allocated_rows ||
+      (cdf_update_mode != 0 && required_cols > enc_row_mt->allocated_cols)) {
     av2_row_mt_mem_dealloc(cpi);
-    row_mt_mem_alloc(cpi, max_sb_rows, max_sb_cols,
-                     cpi->oxcf.algo_cfg.cdf_update_mode);
+    row_mt_mem_alloc(cpi, max_sb_rows, max_sb_cols, cdf_update_mode);
   }
 
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
@@ -1635,17 +1804,16 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
       int tile_index = tile_row * tile_cols + tile_col;
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
-      const int num_sb_rows_in_tile =
-          av2_get_sb_rows_in_tile(cm, this_tile->tile_info);
 
-      // Initialize num_finished_cols to -1 for the live rows of this tile and
-      // invalidate their cached frontier. Rows newly exposed if a tile grows
-      // are reset here on the frame where they become live.
-      for (int row = 0; row < num_sb_rows_in_tile; row++) {
+      // Reset every allocated slot, including rows newly re-exposed when a
+      // frame grows back into retained capacity.
+      for (int row = 0; row < row_mt_sync->rows; row++) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
         __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(row_mt_sync_fallback_waiters(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
@@ -1709,7 +1877,8 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
 
   if (enc_row_mt->allocated_tile_cols != tile_cols ||
       enc_row_mt->allocated_tile_rows != tile_rows ||
-      enc_row_mt->allocated_rows != max_mb_rows) {
+      enc_row_mt->allocated_cdf_update_mode != 0 ||
+      max_mb_rows > enc_row_mt->allocated_rows) {
     av2_row_mt_mem_dealloc(cpi);
     row_mt_mem_alloc(cpi, max_mb_rows, -1, 0);
   }
@@ -1723,9 +1892,15 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
-      // Initialize num_finished_cols to -1 for all rows.
-      for (int row = 0; row < max_mb_rows; row++) {
+      // Initialize num_finished_cols to -1 and clear cached frontiers and wait
+      // thresholds for every allocated slot.
+      for (int row = 0; row < row_mt_sync->rows; row++) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
+                         __ATOMIC_RELAXED);
+        *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
+        __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(row_mt_sync_fallback_waiters(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
@@ -1794,7 +1969,7 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
       if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) break;
       int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
       if (need < cur_need)
-        __atomic_store_n(waiter_need, need, __ATOMIC_RELEASE);
+        __atomic_store_n(waiter_need, need, __ATOMIC_SEQ_CST);
       // Close the race with a writer that published progress before this
       // waiter was registered.
       if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
@@ -1829,9 +2004,13 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
     const int need = __atomic_load_n(waiter_need, __ATOMIC_SEQ_CST);
-    if (need <= cur || c >= cols - 1) {
+    // Terminal progress cur = cols + nsync exceeds every legal registered
+    // need (at most cols - 1 + nsync), so the registered-need test alone
+    // suffices on the last column as well. Only wake when a waiter is
+    // actually registered and its need is covered.
+    if (need <= cur) {
       pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
-      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_RELEASE);
+      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
       pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
       pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
     }

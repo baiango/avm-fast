@@ -1665,6 +1665,9 @@ typedef struct {
   /**@{*/
   pthread_mutex_t *mutex_; /*!< Mutex lock object */
   pthread_cond_t *cond_;   /*!< Condition variable */
+  /*!< Shared emergency objects used when OS address waits are available. */
+  pthread_mutex_t *emergency_mutex_;
+  pthread_cond_t *emergency_cond_;
   /**@}*/
 #endif  // CONFIG_MULTITHREAD
   /*!
@@ -1792,6 +1795,11 @@ typedef struct {
    * is not allocated during first-pass/look-ahead stage.
    */
   int allocated_cols;
+  /*!
+   * CDF allocation mode (and row_ctx presence) used for the current
+   * allocation, or -1 when unallocated. Changing it requires reallocation.
+   */
+  int allocated_cdf_update_mode;
 
   /*!
    * thread_id_to_tile_id[i] indicates the tile id assigned to the ith thread.

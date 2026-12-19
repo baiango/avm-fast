@@ -99,6 +99,12 @@ static void loop_filter_alloc(AV2LfSync *lf_sync, AV2_COMMON *cm, int rows,
   for (int j = 0; j < MAX_MB_PLANE; j++) {
     CHECK_MEM_ERROR(cm, lf_sync->cur_sb_col[j],
                     avm_malloc(sizeof(*(lf_sync->cur_sb_col[j])) * rows));
+    CHECK_MEM_ERROR(cm, lf_sync->enc_sync[j],
+                    avm_memalign(128, sizeof(*(lf_sync->enc_sync[j])) * rows));
+    for (int i = 0; i < rows; ++i) {
+      lf_sync->enc_sync[j][i].progress = -1;
+      lf_sync->enc_sync[j][i].waiter_count = 0;
+    }
   }
   CHECK_MEM_ERROR(
       cm, lf_sync->job_queue,
@@ -135,6 +141,7 @@ void av2_loop_filter_dealloc(AV2LfSync *lf_sync) {
     avm_free(lf_sync->lfdata);
     for (j = 0; j < MAX_MB_PLANE; j++) {
       avm_free(lf_sync->cur_sb_col[j]);
+      avm_free(lf_sync->enc_sync[j]);
     }
 
     avm_free(lf_sync->job_queue);
@@ -260,12 +267,22 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
       return;
     }
   }
+  AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][producer_row];
   pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][producer_row];
   pthread_mutex_lock(mutex);
-  while (c > lf_sync->cur_sb_col[plane][producer_row] - nsync) {
+  // Register before the sequentially-consistent progress recheck. The writer
+  // publishes progress before loading waiter_count, so either it observes this
+  // registration and wakes the condition variable or this recheck sees the
+  // published progress.
+  __atomic_fetch_add(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
+  int safe_col;
+  for (;;) {
+    const int progress = __atomic_load_n(&producer->progress, __ATOMIC_SEQ_CST);
+    safe_col = progress - nsync;
+    if (c <= safe_col) break;
     pthread_cond_wait(&lf_sync->cond_[plane][producer_row], mutex);
   }
-  const int safe_col = lf_sync->cur_sb_col[plane][producer_row] - nsync;
+  __atomic_fetch_sub(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
   pthread_mutex_unlock(mutex);
   for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
     if (cache->row[i] == producer_row && cache->plane[i] == plane) {
@@ -319,13 +336,92 @@ static INLINE void sync_write(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
+// Encoder-private progress publication. Publish the progress word before
+// checking waiter registration, then lock and broadcast only if at least one
+// consumer is actually registered. The decoder path keeps sync_write above.
+static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
+                                  const int sb_cols, int plane) {
+#if CONFIG_MULTITHREAD
+  const int nsync = lf_sync->sync_range;
+  int cur;
+  int sig = 1;
+
+  if (c < sb_cols - 1) {
+    cur = c;
+    if (c % nsync) sig = 0;
+  } else {
+    cur = sb_cols + nsync;
+  }
+
+  if (sig) {
+    AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][r];
+    __atomic_store_n(&producer->progress, cur, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&producer->waiter_count, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][r];
+      pthread_mutex_lock(mutex);
+      if (__atomic_load_n(&producer->waiter_count, __ATOMIC_SEQ_CST) > 0) {
+        pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
+      }
+      pthread_mutex_unlock(mutex);
+    }
+  }
+#else
+  (void)lf_sync;
+  (void)r;
+  (void)c;
+  (void)sb_cols;
+  (void)plane;
+#endif  // CONFIG_MULTITHREAD
+}
+
+// Validate the original per-checkpoint dependency predicate for both vertical
+// producers at every SB column processed inside a horizontal stretch.
+static AVM_INLINE void assert_lf_enc_col_ready(AV2LfSync *const lf_sync,
+                                               int plane, int r, int c) {
+  const int nsync = lf_sync->sync_range;
+  const int lower = __atomic_load_n(&lf_sync->enc_sync[plane][r].progress,
+                                    __ATOMIC_RELAXED);
+  assert(lower > c);
+  assert((c & (nsync - 1)) || c <= lower - nsync);
+  if (r > 0) {
+    const int upper = __atomic_load_n(
+        &lf_sync->enc_sync[plane][r - 1].progress, __ATOMIC_RELAXED);
+    assert(upper > c);
+    assert((c & (nsync - 1)) || c <= upper - nsync);
+  }
+}
+
 static void enqueue_lf_jobs(AV2LfSync *lf_sync, AV2_COMMON *cm, int start,
                             int stop, int plane_start, int plane_end,
-                            int mib_size) {
+                            int mib_size, int enc_mode) {
   int mi_row, plane, dir;
   AV2LfMTInfo *lf_job_queue = lf_sync->job_queue;
   lf_sync->jobs_enqueued = 0;
+  lf_sync->jobs_vertical = 0;
   lf_sync->jobs_dequeued = 0;
+
+  if (enc_mode) {
+    // Build one active plane and row roster. Logical tickets map the first
+    // pass (vertical) and the second pass (horizontal) to this same roster.
+    for (plane = plane_start; plane < plane_end; plane++) {
+      if (plane == 0 && !(cm->lf.apply_deblocking_filter[0]) &&
+          !(cm->lf.apply_deblocking_filter[1]))
+        break;
+      else if (plane == 1 && !(cm->lf.apply_deblocking_filter_u))
+        continue;
+      else if (plane == 2 && !(cm->lf.apply_deblocking_filter_v))
+        continue;
+      for (mi_row = start; mi_row < stop; mi_row += mib_size) {
+        lf_job_queue->mi_row = mi_row;
+        lf_job_queue->plane = plane;
+        lf_job_queue++;
+        lf_sync->jobs_enqueued++;
+      }
+    }
+    lf_sync->jobs_vertical = lf_sync->jobs_enqueued;
+    lf_sync->jobs_enqueued *= 2;
+    return;
+  }
 
   for (dir = 0; dir < 2; dir++) {
     for (plane = plane_start; plane < plane_end; plane++) {
@@ -371,27 +467,27 @@ static AV2LfMTInfo *get_lf_job_info(AV2LfSync *lf_sync) {
 // consecutive vertical jobs may be claimed together while enough unclaimed
 // vertical work remains to keep other workers producing rows; horizontal jobs
 // are always claimed alone.
-static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync,
+static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync, int *job_dir,
                                         AV2LfMTInfo **second_job) {
   AV2LfMTInfo *cur_job_info = NULL;
   *second_job = NULL;
+  *job_dir = 0;
 
 #if CONFIG_MULTITHREAD
+  const int pass_len = lf_sync->jobs_vertical;
   for (;;) {
     int idx = __atomic_load_n(&lf_sync->jobs_dequeued, __ATOMIC_RELAXED);
     if (idx >= lf_sync->jobs_enqueued) break;
     int batch = 1;
     const int num_workers = AVMMAX(lf_sync->num_workers, 1);
-    if (idx + 1 < lf_sync->jobs_vertical &&
-        lf_sync->jobs_vertical - idx >= 2 * num_workers &&
-        lf_sync->job_queue[idx].dir == 0 &&
-        lf_sync->job_queue[idx + 1].dir == 0) {
-      batch = 2;
-    }
+    if (idx + 1 < pass_len && pass_len - idx >= 2 * num_workers) batch = 2;
     if (__atomic_compare_exchange_n(&lf_sync->jobs_dequeued, &idx,
                                     idx + batch, 0, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED)) {
-      cur_job_info = lf_sync->job_queue + idx;
+      const int dir = idx >= pass_len;
+      const int roster_idx = dir ? idx - pass_len : idx;
+      cur_job_info = lf_sync->job_queue + roster_idx;
+      *job_dir = dir;
       if (batch == 2) *second_job = lf_sync->job_queue + idx + 1;
       break;
     }
@@ -482,7 +578,9 @@ static INLINE void thread_loop_filter_rows_enc(
 
   while (1) {
     AV2LfMTInfo *second_job = NULL;
-    AV2LfMTInfo *cur_job_info = get_lf_job_info_enc(lf_sync, &second_job);
+    int job_dir = 0;
+    AV2LfMTInfo *cur_job_info =
+        get_lf_job_info_enc(lf_sync, &job_dir, &second_job);
     if (cur_job_info == NULL) break;
 
     for (int job_slot = 0; job_slot < 2; ++job_slot) {
@@ -491,7 +589,7 @@ static INLINE void thread_loop_filter_rows_enc(
       if (job == NULL) break;
       mi_row = job->mi_row;
       plane = job->plane;
-      dir = job->dir;
+      dir = job_dir;
       r = mi_row >> mib_size_log2;
       struct macroblockd_plane *const pd = &planes[plane];
       const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
@@ -505,14 +603,15 @@ static INLINE void thread_loop_filter_rows_enc(
           pd->dst.buf = dst_row;
           av2_filter_block_plane_vert(cm, xd, plane, pd, mi_row, mi_col, 0,
                                       BLOCK_INVALID);
-          sync_write(lf_sync, r, c, sb_cols, plane);
+          sync_write_enc(lf_sync, r, c, sb_cols, plane);
           dst_row += x_step;
         }
       } else if (dir == 1) {
         av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane,
                              plane + 1, NULL);
         uint16_t *dst_row = pd->dst.buf;
-        for (mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mib_size) {
+        mi_col = 0;
+        while (mi_col < cm->mi_params.mi_cols) {
           c = mi_col >> mib_size_log2;
 
           // Wait for vertical edge filtering of the top-right block to be
@@ -523,10 +622,29 @@ static INLINE void thread_loop_filter_rows_enc(
           // completed
           sync_read_enc(lf_sync, r + 1, c, plane, &safe_cache);
 
-          pd->dst.buf = dst_row;
-          av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
-                                      BLOCK_INVALID);
-          dst_row += x_step;
+          // Compute the common safe span from the published progress of both
+          // producers; the absent upper producer is treated as complete. A
+          // producer publishing at multiple `nsync` covers columns through
+          // progress-1 before the next checkpoint requires validation.
+          int end_col = sb_cols - 1;
+          const int lower = __atomic_load_n(
+              &lf_sync->enc_sync[plane][r].progress, __ATOMIC_ACQUIRE);
+          if (lower - 1 < end_col) end_col = lower - 1;
+          if (r > 0) {
+            const int upper = __atomic_load_n(
+                &lf_sync->enc_sync[plane][r - 1].progress,
+                __ATOMIC_ACQUIRE);
+            if (upper - 1 < end_col) end_col = upper - 1;
+          }
+          assert(end_col >= c);
+
+          for (; c <= end_col; ++c, mi_col += mib_size) {
+            assert_lf_enc_col_ready(lf_sync, plane, r, c);
+            pd->dst.buf = dst_row;
+            av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
+                                        BLOCK_INVALID);
+            dst_row += x_step;
+          }
         }
       }
     }
@@ -597,6 +715,10 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
         if (!active_planes[i] || rows_to_reset <= 0) continue;
         memset(lf_sync->cur_sb_col[i] + row_lo, -1,
                sizeof(*(lf_sync->cur_sb_col[i])) * rows_to_reset);
+        for (int row = row_lo; row < row_lo + rows_to_reset; ++row) {
+          lf_sync->enc_sync[i][row].progress = -1;
+          lf_sync->enc_sync[i][row].waiter_count = 0;
+        }
       }
     }
   } else {
@@ -606,7 +728,8 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
     }
   }
 
-  enqueue_lf_jobs(lf_sync, cm, start, stop, plane_start, plane_end, mib_size);
+  enqueue_lf_jobs(lf_sync, cm, start, stop, plane_start, plane_end, mib_size,
+                  enc_mode);
 #if CONFIG_MULTITHREAD
   if (enc_mode)
     __atomic_store_n(&lf_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
@@ -1123,8 +1246,6 @@ static void loop_restoration_alloc(AV2LrSync *lr_sync, AV2_COMMON *cm,
   lr_sync->num_workers = num_workers;
   CHECK_MEM_ERROR(cm, lr_sync->job_queue,
                   avm_malloc(sizeof(*lr_sync->job_queue) * num_rows_lr));
-  CHECK_MEM_ERROR(cm, lr_sync->job_sort_tmp,
-                  avm_malloc(sizeof(*lr_sync->job_sort_tmp) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_sort_keys,
                   avm_malloc(sizeof(*lr_sync->job_sort_keys) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_template,
@@ -1141,7 +1262,6 @@ void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers) {
     }
 #endif  // CONFIG_MULTITHREAD
 
-    avm_free(lr_sync->job_sort_tmp);
     avm_free(lr_sync->job_sort_keys);
     avm_free(lr_sync->job_template);
     avm_free(lr_sync->job_queue);
@@ -1540,39 +1660,43 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
 
   const int num_jobs = lr_sync->job_template_count;
   if (num_jobs > lr_sync->rows) return 0;
-  AV2LrMTInfo *const lr_job_queue = lr_sync->job_queue;
+  const AV2LrMTInfo *const job_template = lr_sync->job_template;
+  AV2LrSortKey *const keys = lr_sync->job_sort_keys;
   for (int i = 0; i < num_jobs; ++i) {
-    lr_job_queue[i] = lr_sync->job_template[i];
-    const int plane = lr_job_queue[i].plane;
+    const AV2LrMTInfo *const job = &job_template[i];
+    const int plane = job->plane;
     const int is_uv = plane > 0;
-    const int unit_idx =
-        lr_job_queue[i].unit_idx0 +
-        lr_job_queue[i].lr_unit_row * lr_job_queue[i].unit_stride +
-        lr_job_queue[i].hunit_start;
+    const int unit_idx = job->unit_idx0 + job->lr_unit_row * job->unit_stride +
+                         job->hunit_start;
     const RestorationType unit_rtype =
         ctxt[plane].rsi->unit_info[unit_idx].restoration_type;
-    const int lru_width =
-        lr_job_queue[i].limits.h_end - lr_job_queue[i].limits.h_start;
-    lr_job_queue[i].none_type_count = unit_rtype == RESTORE_NONE ? 1 : 0;
-    lr_job_queue[i].work_estimate =
-        lru_width * lr_unit_cost(unit_rtype, is_uv) *
-        lr_job_queue[i].proc_height;
-    lr_job_queue[i].order = i;
-    lr_sync->jobs_enqueued = i + 1;
+    const int lru_width = job->limits.h_end - job->limits.h_start;
+    keys[i].work_estimate =
+        lru_width * lr_unit_cost(unit_rtype, is_uv) * job->proc_height;
+    keys[i].order = i;
+    keys[i].index = i;
   }
-
-  if (num_jobs > 1) {
-    AV2LrSortKey *const keys = lr_sync->job_sort_keys;
-    AV2LrMTInfo *const tmp = lr_sync->job_sort_tmp;
-    for (int i = 0; i < num_jobs; ++i) {
-      keys[i].work_estimate = lr_job_queue[i].work_estimate;
-      keys[i].order = lr_job_queue[i].order;
-      keys[i].index = i;
-    }
+  if (num_jobs > 1)
     qsort(keys, num_jobs, sizeof(keys[0]), compare_lr_work_proc);
-    for (int i = 0; i < num_jobs; ++i) tmp[i] = lr_job_queue[keys[i].index];
-    lr_sync->job_queue = tmp;
-    lr_sync->job_sort_tmp = lr_job_queue;
+
+  AV2LrMTInfo *const lr_job_queue = lr_sync->job_queue;
+  for (int i = 0; i < num_jobs; ++i) {
+    const int src_idx = keys[i].index;
+    const AV2LrMTInfo *const template = &job_template[src_idx];
+    AV2LrMTInfo *const job = &lr_job_queue[i];
+    *job = *template;
+    const int plane = job->plane;
+    const int is_uv = plane > 0;
+    const int unit_idx = job->unit_idx0 + job->lr_unit_row * job->unit_stride +
+                         job->hunit_start;
+    const RestorationType unit_rtype =
+        ctxt[plane].rsi->unit_info[unit_idx].restoration_type;
+    const int lru_width = job->limits.h_end - job->limits.h_start;
+    job->none_type_count = unit_rtype == RESTORE_NONE ? 1 : 0;
+    job->work_estimate =
+        lru_width * lr_unit_cost(unit_rtype, is_uv) * job->proc_height;
+    job->order = src_idx;
+    lr_sync->jobs_enqueued = i + 1;
   }
 #if CONFIG_MULTITHREAD
   __atomic_store_n(&lr_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);

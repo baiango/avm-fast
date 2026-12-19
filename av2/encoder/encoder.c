@@ -6655,6 +6655,542 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   return AVM_CODEC_OK;
 }
 
+static AVM_INLINE void enc_avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left,
+                                          const avm_cdf_prob *cdf_ptr_tr,
+                                          int num_cdfs, int cdf_stride, int nsymbs,
+                                          unsigned int total_tiles_log2) {
+  for (int i = 0; i < num_cdfs; i++) {
+    for (int j = 0; j <= nsymbs; j++) {
+      const int index = i * cdf_stride + j;
+      cdf_ptr_left[index] =
+          cdf_ptr_left[index] + (cdf_ptr_tr[index] >> total_tiles_log2);
+      assert(cdf_ptr_left[index] >= 0 && cdf_ptr_left[index] < CDF_PROB_TOP);
+    }
+  }
+}
+#define ENC_CUMULATIVE_AVERAGE_CDF(fam, cname_left, cname_tr, nsymbs) \
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(fam, cname_left, cname_tr, nsymbs, \
+                                CDF_SIZE(nsymbs))
+#define ENC_CUMULATIVE_AVG_CDF_STRIDE(fam, cname_left, cname_tr, nsymbs, \
+                                      cdf_stride)                       \
+  do {                                                                  \
+    if ((family_mask & (1u << (fam))) != 0) {                           \
+      avm_cdf_prob *cdf_ptr_left = (avm_cdf_prob *)cname_left;          \
+      const avm_cdf_prob *cdf_ptr_tr = (const avm_cdf_prob *)cname_tr;  \
+      int array_size = (int)sizeof(cname_left) / sizeof(avm_cdf_prob);  \
+      int num_cdfs = array_size / cdf_stride;                           \
+      enc_avg_cdf_symbol(cdf_ptr_left, cdf_ptr_tr, num_cdfs, cdf_stride, \
+                         nsymbs, total_tiles_log2);                     \
+    }                                                                   \
+  } while (0)
+#define ENC_CUMULATIVE_AVG_NMV(fam, left, right, log2) \
+  do {                                                 \
+    if ((family_mask & (1u << (fam))) != 0)            \
+      enc_avg_nmv(left, right, log2);                  \
+  } while (0)
+#define CUMULATIVE_AVERAGE_CDF(cname_left, cname_tr, nsymbs) \
+  do { \
+    avm_cdf_prob *cdf_ptr_left = (avm_cdf_prob *)cname_left; \
+    const avm_cdf_prob *cdf_ptr_tr = (const avm_cdf_prob *)cname_tr; \
+    int array_size = (int)sizeof(cname_left) / sizeof(avm_cdf_prob); \
+    int num_cdfs = array_size / CDF_SIZE(nsymbs); \
+    enc_avg_cdf_symbol(cdf_ptr_left, cdf_ptr_tr, num_cdfs, CDF_SIZE(nsymbs), \
+                       nsymbs, total_tiles_log2); \
+  } while (0)
+static void enc_avg_nmv(nmv_context *nmv_left, nmv_context *nmv_tr,
+                               int total_tiles_log2) {
+  CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_set_cdf,
+                         nmv_tr->joint_shell_set_cdf, 2);
+  for (int prec = 0; prec < NUM_MV_PRECISIONS; prec++) {
+    const int num_mv_class = get_default_num_shell_class(prec);
+    int num_mv_class_0, num_mv_class_1;
+    split_num_shell_class(num_mv_class, &num_mv_class_0, &num_mv_class_1);
+    CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_class_cdf_0[prec],
+                           nmv_tr->joint_shell_class_cdf_0[prec],
+                           num_mv_class_0);
+    if (prec == MV_PRECISION_ONE_EIGHTH_PEL) {
+      CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_class_cdf_1[prec],
+                             nmv_tr->joint_shell_class_cdf_1[prec],
+                             num_mv_class_1 - 1);
+      CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_last_two_classes_cdf,
+                             nmv_tr->joint_shell_last_two_classes_cdf, 2);
+    } else {
+      CUMULATIVE_AVERAGE_CDF(nmv_left->joint_shell_class_cdf_1[prec],
+                             nmv_tr->joint_shell_class_cdf_1[prec],
+                             num_mv_class_1);
+    }
+  }
+  CUMULATIVE_AVERAGE_CDF(nmv_left->shell_offset_low_class_cdf,
+                         nmv_tr->shell_offset_low_class_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->shell_offset_class2_cdf,
+                         nmv_tr->shell_offset_class2_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->shell_offset_other_class_cdf,
+                         nmv_tr->shell_offset_other_class_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->col_mv_greater_flags_cdf,
+                         nmv_tr->col_mv_greater_flags_cdf, 2);
+  CUMULATIVE_AVERAGE_CDF(nmv_left->col_mv_index_cdf, nmv_tr->col_mv_index_cdf,
+                         2);
+
+  CUMULATIVE_AVERAGE_CDF(nmv_left->amvd_joints_cdf, nmv_tr->amvd_joints_cdf,
+                         MV_JOINTS);
+  for (int i = 0; i < 2; i++) {
+    CUMULATIVE_AVERAGE_CDF(nmv_left->comps[i].amvd_indices_cdf,
+                           nmv_tr->comps[i].amvd_indices_cdf, MAX_AMVD_INDEX);
+  }
+}
+static void enc_cumulative_avg_cdf_symbols_family(
+    FRAME_CONTEXT *ctx_left, FRAME_CONTEXT *ctx_tr,
+    unsigned int total_tiles_log2, unsigned int family_mask) {
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->txb_skip_cdf, ctx_tr->txb_skip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->v_txb_skip_cdf, ctx_tr->v_txb_skip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_extra_cdf, ctx_tr->eob_extra_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->dc_sign_cdf, ctx_tr->dc_sign_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf16, ctx_tr->eob_flag_cdf16, EOB_MAX_SYMS - 6);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf32, ctx_tr->eob_flag_cdf32, EOB_MAX_SYMS - 5);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf64, ctx_tr->eob_flag_cdf64, EOB_MAX_SYMS - 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf128, ctx_tr->eob_flag_cdf128, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf256, ctx_tr->eob_flag_cdf256, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf512, ctx_tr->eob_flag_cdf512, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->eob_flag_cdf1024, ctx_tr->eob_flag_cdf1024, EOB_MAX_SYMS - 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->coeff_base_eob_cdf, ctx_tr->coeff_base_eob_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->coeff_base_bob_cdf, ctx_tr->coeff_base_bob_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->intra_dip_cdf, ctx_tr->intra_dip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->intra_dip_mode_n6_cdf, ctx_tr->intra_dip_mode_n6_cdf, 6);
+  ENC_CUMULATIVE_AVERAGE_CDF(0, ctx_left->coeff_base_lf_cdf, ctx_tr->coeff_base_lf_cdf, LF_BASE_SYMBOLS);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_lf_eob_cdf, ctx_tr->coeff_base_lf_eob_cdf, LF_BASE_SYMBOLS - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_lf_cdf, ctx_tr->coeff_br_lf_cdf, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_cdf, ctx_tr->coeff_base_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->idtx_sign_cdf, ctx_tr->idtx_sign_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_cdf_idtx, ctx_tr->coeff_base_cdf_idtx, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_cdf_idtx, ctx_tr->coeff_br_cdf_idtx, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_cdf, ctx_tr->coeff_br_cdf, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_single_mode_cdf, ctx_tr->inter_single_mode_cdf, INTER_SINGLE_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_uv_cdf, ctx_tr->coeff_base_uv_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_br_uv_cdf, ctx_tr->coeff_br_uv_cdf, BR_CDF_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_eob_uv_cdf, ctx_tr->coeff_base_eob_uv_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_lf_uv_cdf, ctx_tr->coeff_base_lf_uv_cdf, LF_BASE_SYMBOLS);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->coeff_base_lf_eob_uv_cdf, ctx_tr->coeff_base_lf_eob_uv_cdf, LF_BASE_SYMBOLS - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_warp_mode_cdf, ctx_tr->inter_warp_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->is_warpmv_or_warp_newmv_cdf, ctx_tr->is_warpmv_or_warp_newmv_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->refinemv_flag_cdf, ctx_tr->refinemv_flag_cdf, REFINEMV_NUM_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->drl_cdf, ctx_tr->drl_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->skip_drl_cdf, ctx_tr->skip_drl_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->tip_drl_cdf, ctx_tr->tip_drl_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->use_optflow_cdf, ctx_tr->use_optflow_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_compound_mode_is_joint_cdf, ctx_tr->inter_compound_mode_is_joint_cdf, NUM_OPTIONS_IS_JOINT);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_compound_mode_non_joint_type_cdf, ctx_tr->inter_compound_mode_non_joint_type_cdf, NUM_OPTIONS_NON_JOINT_TYPE);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->inter_compound_mode_same_refs_cdf, ctx_tr->inter_compound_mode_same_refs_cdf, INTER_COMPOUND_SAME_REFS_TYPES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->cwp_idx_cdf, ctx_tr->cwp_idx_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->amvd_mode_cdf, ctx_tr->amvd_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->jmvd_scale_mode_cdf, ctx_tr->jmvd_scale_mode_cdf, JOINT_NEWMV_SCALE_FACTOR_CNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->jmvd_amvd_scale_mode_cdf, ctx_tr->jmvd_amvd_scale_mode_cdf, JOINT_AMVD_SCALE_FACTOR_CNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->compound_type_cdf, ctx_tr->compound_type_cdf, MASKED_COMPOUND_TYPES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_quad_cdf, ctx_tr->wedge_quad_cdf, WEDGE_QUADS);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_angle_cdf, ctx_tr->wedge_angle_cdf, QUAD_WEDGE_ANGLES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_dist_cdf, ctx_tr->wedge_dist_cdf, NUM_WEDGE_DIST);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_dist_cdf2, ctx_tr->wedge_dist_cdf2, NUM_WEDGE_DIST - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_interintra_cdf, ctx_tr->warp_interintra_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->interintra_cdf, ctx_tr->interintra_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->wedge_interintra_cdf, ctx_tr->wedge_interintra_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->interintra_mode_cdf, ctx_tr->interintra_mode_cdf, INTERINTRA_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_causal_cdf, ctx_tr->warp_causal_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_delta_param_cdf, ctx_tr->warp_delta_param_cdf, WARP_DELTA_NUMSYMBOLS_LOW);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_precision_idx_cdf, ctx_tr->warp_precision_idx_cdf, NUM_WARP_PRECISION_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_delta_param_high_cdf, ctx_tr->warp_delta_param_high_cdf, WARP_DELTA_NUMSYMBOLS_HIGH);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_param_sign_cdf, ctx_tr->warp_param_sign_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_ref_idx_cdf, ctx_tr->warp_ref_idx_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warpmv_with_mvd_flag_cdf, ctx_tr->warpmv_with_mvd_flag_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->warp_extend_cdf, ctx_tr->warp_extend_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->bawp_cdf, ctx_tr->bawp_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(1, ctx_left->explicit_bawp_cdf, ctx_tr->explicit_bawp_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->explicit_bawp_scale_cdf, ctx_tr->explicit_bawp_scale_cdf, EXPLICIT_BAWP_SCALE_CNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->tip_cdf, ctx_tr->tip_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->tip_pred_mode_cdf, ctx_tr->tip_pred_mode_cdf, TIP_PRED_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->identity_row_cdf_y, ctx_tr->identity_row_cdf_y, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->identity_row_cdf_uv, ctx_tr->identity_row_cdf_uv, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cfl_cdf, ctx_tr->cfl_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_y_size_cdf, ctx_tr->palette_y_size_cdf, PALETTE_SIZES);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_uv_size_cdf, ctx_tr->palette_uv_size_cdf, PALETTE_SIZES);
+
+  for (int j = 0; j < PALETTE_SIZES; j++) {
+    int nsymbs = j + PALETTE_MIN_SIZE;
+    ENC_CUMULATIVE_AVG_CDF_STRIDE(2, ctx_left->palette_y_color_index_cdf[j], ctx_tr->palette_y_color_index_cdf[j], nsymbs, CDF_SIZE(PALETTE_COLORS));
+  }
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_y_mode_cdf, ctx_tr->palette_y_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->palette_uv_mode_cdf, ctx_tr->palette_uv_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_inter_cdf, ctx_tr->comp_inter_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->single_ref_cdf, ctx_tr->single_ref_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_ref0_cdf, ctx_tr->comp_ref0_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_ref1_cdf, ctx_tr->comp_ref1_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->txfm_do_partition_cdf, ctx_tr->txfm_do_partition_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->txfm_4way_partition_type_cdf, ctx_tr->txfm_4way_partition_type_cdf, TX_PARTITION_TYPE_NUM);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->txfm_2or3_way_partition_type_cdf, ctx_tr->txfm_2or3_way_partition_type_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->lossless_tx_size_cdf, ctx_tr->lossless_tx_size_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->lossless_inter_tx_type_cdf, ctx_tr->lossless_inter_tx_type_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->comp_group_idx_cdf, ctx_tr->comp_group_idx_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->bru_mode_cdf, ctx_tr->bru_mode_cdf, 3);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->skip_mode_cdfs, ctx_tr->skip_mode_cdfs, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->skip_txfm_cdfs, ctx_tr->skip_txfm_cdfs, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intra_inter_cdf, ctx_tr->intra_inter_cdf, 2);
+  ENC_CUMULATIVE_AVG_NMV(2, &ctx_left->nmvc, &ctx_tr->nmvc, total_tiles_log2);
+  ENC_CUMULATIVE_AVG_NMV(2, &ctx_left->ndvc, &ctx_tr->ndvc, total_tiles_log2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intrabc_cdf, ctx_tr->intrabc_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intrabc_mode_cdf, ctx_tr->intrabc_mode_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->intrabc_bv_precision_cdf, ctx_tr->intrabc_bv_precision_cdf, NUM_ALLOWED_BV_PRECISIONS);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->morph_pred_cdf, ctx_tr->morph_pred_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.pred_cdf, ctx_tr->seg.pred_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.tree_cdf, ctx_tr->seg.tree_cdf, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.tree_cdf1, ctx_tr->seg.tree_cdf1, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.spatial_pred_seg_cdf, ctx_tr->seg.spatial_pred_seg_cdf, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.spatial_pred_seg_cdf1, ctx_tr->seg.spatial_pred_seg_cdf1, MAX_SEGMENTS_8);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->seg.seg_id_ext_flag_cdf, ctx_tr->seg.seg_id_ext_flag_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->switchable_flex_restore_cdf, ctx_tr->switchable_flex_restore_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->ccso_cdf, ctx_tr->ccso_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cdef_strength_index0_cdf, ctx_tr->cdef_strength_index0_cdf, 2);
+  for (int j = 0; j < CDEF_STRENGTHS_NUM - 1; j++) {
+    ENC_CUMULATIVE_AVG_CDF_STRIDE(2, ctx_left->cdef_cdf[j], ctx_tr->cdef_cdf[j], j + 2, CDF_SIZE(CDEF_STRENGTHS_NUM));
+  }
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->gdf_cdf, ctx_tr->gdf_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_restore_cdf, ctx_tr->wienerns_restore_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_length_cdf, ctx_tr->wienerns_length_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_uv_sym_cdf, ctx_tr->wienerns_uv_sym_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->wienerns_4part_cdf, ctx_tr->wienerns_4part_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->pc_wiener_restore_cdf, ctx_tr->pc_wiener_restore_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->fsc_mode_cdf, ctx_tr->fsc_mode_cdf, FSC_MODES);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->mrl_index_cdf, ctx_tr->mrl_index_cdf, MRL_LINE_NUMBER);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->multi_line_mrl_cdf, ctx_tr->multi_line_mrl_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_cdf, ctx_tr->dpcm_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_vert_horz_cdf, ctx_tr->dpcm_vert_horz_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_uv_cdf, ctx_tr->dpcm_uv_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->dpcm_uv_vert_horz_cdf, ctx_tr->dpcm_uv_vert_horz_cdf, 2);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->filter_dir_cdf, ctx_tr->filter_dir_cdf, MHCCP_MODE_NUM);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cfl_mhccp_cdf, ctx_tr->cfl_mhccp_cdf, CFL_MHCCP_SWITCH_NUM);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->cfl_index_cdf, ctx_tr->cfl_index_cdf, CFL_TYPE_COUNT - 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->y_mode_set_cdf, ctx_tr->y_mode_set_cdf, INTRA_MODE_SETS);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->y_mode_idx_cdf, ctx_tr->y_mode_idx_cdf, LUMA_INTRA_MODE_INDEX_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->y_mode_idx_offset_cdf, ctx_tr->y_mode_idx_offset_cdf, LUMA_INTRA_MODE_OFFSET_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->uv_mode_cdf, ctx_tr->uv_mode_cdf, CHROMA_INTRA_MODE_INDEX_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->region_type_cdf, ctx_tr->region_type_cdf, REGION_TYPES);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->do_split_cdf, ctx_tr->do_split_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(2, ctx_left->do_square_split_cdf, ctx_tr->do_square_split_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->rect_type_cdf, ctx_tr->rect_type_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->do_ext_partition_cdf, ctx_tr->do_ext_partition_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->do_uneven_4way_partition_cdf, ctx_tr->do_uneven_4way_partition_cdf, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->switchable_interp_cdf, ctx_tr->switchable_interp_cdf, SWITCHABLE_FILTERS);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->delta_q_cdf, ctx_tr->delta_q_cdf, DELTA_Q_PROBS + 1);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_ext_tx_short_side_cdf, ctx_tr->inter_ext_tx_short_side_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->intra_ext_tx_short_side_cdf, ctx_tr->intra_ext_tx_short_side_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->tx_ext_32_cdf, ctx_tr->tx_ext_32_cdf, 2);
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->intra_ext_tx_cdf[1], ctx_tr->intra_ext_tx_cdf[1], INTRA_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->intra_ext_tx_cdf[2], ctx_tr->intra_ext_tx_cdf[2], INTRA_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[1], ctx_tr->inter_ext_tx_cdf[1], INTER_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[2], ctx_tr->inter_ext_tx_cdf[2], INTER_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[3], ctx_tr->inter_ext_tx_cdf[3], INTER_TX_SET3, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->inter_ext_tx_cdf[4], ctx_tr->inter_ext_tx_cdf[4], INTER_TX_SET4, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_set, ctx_tr->inter_tx_type_set, 2);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_idx, ctx_tr->inter_tx_type_idx, INTER_TX_TYPE_INDEX_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_offset_1, ctx_tr->inter_tx_type_offset_1, INTER_TX_TYPE_OFFSET1_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->inter_tx_type_offset_2, ctx_tr->inter_tx_type_offset_2, INTER_TX_TYPE_OFFSET2_COUNT);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->cfl_sign_cdf, ctx_tr->cfl_sign_cdf, CFL_JOINT_SIGNS);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->cfl_alpha_cdf, ctx_tr->cfl_alpha_cdf, CFL_ALPHABET_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->stx_cdf, ctx_tr->stx_cdf, STX_TYPES);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->most_probable_stx_set_cdf, ctx_tr->most_probable_stx_set_cdf, IST_SET_SIZE);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->most_probable_stx_set_cdf_ADST_ADST, ctx_tr->most_probable_stx_set_cdf_ADST_ADST, IST_REDUCED_SET_SIZE);
+
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->pb_mv_mpp_flag_cdf, ctx_tr->pb_mv_mpp_flag_cdf, 2);
+  for (int p = MV_PRECISION_HALF_PEL; p < NUM_MV_PRECISIONS; ++p) {
+    int mb_precision_set = (p == MV_PRECISION_QTR_PEL);
+    const PRECISION_SET *precision_def =
+        &av2_mv_precision_sets[mb_precision_set];
+    int num_precisions = precision_def->num_precisions;
+    for (int j = 0; j < MV_PREC_DOWN_CONTEXTS; ++j) {
+      ENC_CUMULATIVE_AVG_CDF_STRIDE(3, ctx_left->pb_mv_precision_cdf[j][p - MV_PRECISION_HALF_PEL], ctx_tr->pb_mv_precision_cdf[j][p - MV_PRECISION_HALF_PEL], num_precisions - 1, CDF_SIZE(FLEX_MV_COSTS_SIZE));
+    }
+  }
+
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->coeff_base_ph_cdf, ctx_tr->coeff_base_ph_cdf, 4);
+  ENC_CUMULATIVE_AVERAGE_CDF(3, ctx_left->cctx_type_cdf, ctx_tr->cctx_type_cdf, CCTX_TYPES);
+}
+
+static AVM_INLINE void enc_shift_cdf_symbol(avm_cdf_prob *cdf_ptr, int num_cdfs,
+                                        int cdf_stride, int nsymbs,
+                                        unsigned int total_tiles_log2) {
+  for (int i = 0; i < num_cdfs; i++) {
+    for (int j = 0; j <= nsymbs; j++) {
+      const int index = i * cdf_stride + j;
+      cdf_ptr[index] = (cdf_ptr[index] >> total_tiles_log2);
+      assert(cdf_ptr[index] >= 0 && cdf_ptr[index] < CDF_PROB_TOP);
+    }
+  }
+}
+#define ENC_SHIFT_CDF(fam, cname_cdf, nsymbs) \
+  ENC_SHIFT_CDF_STRIDE(fam, cname_cdf, nsymbs, CDF_SIZE(nsymbs))
+#define ENC_SHIFT_CDF_STRIDE(fam, cname_cdf, nsymbs, cdf_stride)        \
+  do {                                                                  \
+    if ((family_mask & (1u << (fam))) != 0) {                           \
+      avm_cdf_prob *cdf_ptr = (avm_cdf_prob *)cname_cdf;                \
+      int array_size = (int)sizeof(cname_cdf) / sizeof(avm_cdf_prob);   \
+      int num_cdfs = array_size / cdf_stride;                           \
+      enc_shift_cdf_symbol(cdf_ptr, num_cdfs, cdf_stride, nsymbs,       \
+                           total_tiles_log2);                           \
+    }                                                                   \
+  } while (0)
+#define ENC_SHIFT_NMV(fam, nmv_ptr, log2)          \
+  do {                                             \
+    if ((family_mask & (1u << (fam))) != 0)        \
+      enc_shift_nmv(nmv_ptr, log2);                \
+  } while (0)
+#define SHIFT_CDF(cname_cdf, nsymbs) \
+  do { \
+    avm_cdf_prob *cdf_ptr = (avm_cdf_prob *)cname_cdf; \
+    int array_size = (int)sizeof(cname_cdf) / sizeof(avm_cdf_prob); \
+    int num_cdfs = array_size / CDF_SIZE(nsymbs); \
+    enc_shift_cdf_symbol(cdf_ptr, num_cdfs, CDF_SIZE(nsymbs), nsymbs, \
+                         total_tiles_log2); \
+  } while (0)
+static void enc_shift_nmv(nmv_context *nmv_ptr, int total_tiles_log2) {
+  SHIFT_CDF(nmv_ptr->joint_shell_set_cdf, 2);
+  for (int prec = 0; prec < NUM_MV_PRECISIONS; prec++) {
+    const int num_mv_class = get_default_num_shell_class(prec);
+    int num_mv_class_0, num_mv_class_1;
+    split_num_shell_class(num_mv_class, &num_mv_class_0, &num_mv_class_1);
+    SHIFT_CDF(nmv_ptr->joint_shell_class_cdf_0[prec], num_mv_class_0);
+    if (prec == MV_PRECISION_ONE_EIGHTH_PEL) {
+      SHIFT_CDF(nmv_ptr->joint_shell_class_cdf_1[prec], num_mv_class_1 - 1);
+      SHIFT_CDF(nmv_ptr->joint_shell_last_two_classes_cdf, 2);
+    } else {
+      SHIFT_CDF(nmv_ptr->joint_shell_class_cdf_1[prec], num_mv_class_1);
+    }
+  }
+  SHIFT_CDF(nmv_ptr->shell_offset_low_class_cdf, 2);
+  SHIFT_CDF(nmv_ptr->shell_offset_class2_cdf, 2);
+  SHIFT_CDF(nmv_ptr->shell_offset_other_class_cdf, 2);
+  SHIFT_CDF(nmv_ptr->col_mv_greater_flags_cdf, 2);
+  SHIFT_CDF(nmv_ptr->col_mv_index_cdf, 2);
+  SHIFT_CDF(nmv_ptr->amvd_joints_cdf, MV_JOINTS);
+  for (int i = 0; i < 2; i++) {
+    SHIFT_CDF(nmv_ptr->comps[i].amvd_indices_cdf, MAX_AMVD_INDEX);
+  }
+}
+static void enc_shift_cdf_symbols_family(FRAME_CONTEXT *ctx_ptr,
+                                         unsigned int total_tiles_log2,
+                                         unsigned int family_mask) {
+  ENC_SHIFT_CDF(0, ctx_ptr->txb_skip_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->v_txb_skip_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_extra_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->dc_sign_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf16, EOB_MAX_SYMS - 6);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf32, EOB_MAX_SYMS - 5);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf64, EOB_MAX_SYMS - 4);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf128, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf256, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf512, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->eob_flag_cdf1024, EOB_MAX_SYMS - 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->coeff_base_eob_cdf, 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->coeff_base_bob_cdf, 3);
+  ENC_SHIFT_CDF(0, ctx_ptr->intra_dip_cdf, 2);
+  ENC_SHIFT_CDF(0, ctx_ptr->intra_dip_mode_n6_cdf, 6);
+  ENC_SHIFT_CDF(0, ctx_ptr->coeff_base_lf_cdf, LF_BASE_SYMBOLS);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_lf_eob_cdf, LF_BASE_SYMBOLS - 1);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_lf_cdf, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_cdf, 4);
+  ENC_SHIFT_CDF(1, ctx_ptr->idtx_sign_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_cdf_idtx, 4);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_cdf_idtx, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_cdf, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_single_mode_cdf, INTER_SINGLE_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_uv_cdf, 4);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_br_uv_cdf, BR_CDF_SIZE);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_eob_uv_cdf, 3);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_lf_uv_cdf, LF_BASE_SYMBOLS);
+  ENC_SHIFT_CDF(1, ctx_ptr->coeff_base_lf_eob_uv_cdf, LF_BASE_SYMBOLS - 1);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_warp_mode_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->is_warpmv_or_warp_newmv_cdf, 2);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->refinemv_flag_cdf, REFINEMV_NUM_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->drl_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->skip_drl_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->tip_drl_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->use_optflow_cdf, 2);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_compound_mode_is_joint_cdf, NUM_OPTIONS_IS_JOINT);
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_compound_mode_non_joint_type_cdf, NUM_OPTIONS_NON_JOINT_TYPE);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->inter_compound_mode_same_refs_cdf, INTER_COMPOUND_SAME_REFS_TYPES);
+  ENC_SHIFT_CDF(1, ctx_ptr->cwp_idx_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->amvd_mode_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->jmvd_scale_mode_cdf, JOINT_NEWMV_SCALE_FACTOR_CNT);
+  ENC_SHIFT_CDF(1, ctx_ptr->jmvd_amvd_scale_mode_cdf, JOINT_AMVD_SCALE_FACTOR_CNT);
+  ENC_SHIFT_CDF(1, ctx_ptr->compound_type_cdf, MASKED_COMPOUND_TYPES);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_quad_cdf, WEDGE_QUADS);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_angle_cdf, QUAD_WEDGE_ANGLES);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_dist_cdf, NUM_WEDGE_DIST);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_dist_cdf2, NUM_WEDGE_DIST - 1);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_interintra_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->interintra_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->wedge_interintra_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->interintra_mode_cdf, INTERINTRA_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_causal_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_delta_param_cdf, WARP_DELTA_NUMSYMBOLS_LOW);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_precision_idx_cdf, NUM_WARP_PRECISION_MODES);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_delta_param_high_cdf, WARP_DELTA_NUMSYMBOLS_HIGH);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_param_sign_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_ref_idx_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warpmv_with_mvd_flag_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->warp_extend_cdf, 2);
+
+  ENC_SHIFT_CDF(1, ctx_ptr->bawp_cdf, 2);
+  ENC_SHIFT_CDF(1, ctx_ptr->explicit_bawp_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->explicit_bawp_scale_cdf, EXPLICIT_BAWP_SCALE_CNT);
+
+  ENC_SHIFT_CDF(2, ctx_ptr->tip_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->tip_pred_mode_cdf, TIP_PRED_MODES);
+  ENC_SHIFT_CDF(2, ctx_ptr->identity_row_cdf_y, 3);
+  ENC_SHIFT_CDF(2, ctx_ptr->identity_row_cdf_uv, 3);
+  ENC_SHIFT_CDF(2, ctx_ptr->cfl_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_y_size_cdf, PALETTE_SIZES);
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_uv_size_cdf, PALETTE_SIZES);
+
+  for (int j = 0; j < PALETTE_SIZES; j++) {
+    int nsymbs = j + PALETTE_MIN_SIZE;
+    ENC_SHIFT_CDF_STRIDE(2, ctx_ptr->palette_y_color_index_cdf[j], nsymbs, CDF_SIZE(PALETTE_COLORS));
+  }
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_y_mode_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->palette_uv_mode_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_inter_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->single_ref_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_ref0_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_ref1_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->txfm_do_partition_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->txfm_4way_partition_type_cdf, TX_PARTITION_TYPE_NUM);
+  ENC_SHIFT_CDF(2, ctx_ptr->txfm_2or3_way_partition_type_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->lossless_tx_size_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->lossless_inter_tx_type_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->comp_group_idx_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->bru_mode_cdf, 3);
+  ENC_SHIFT_CDF(2, ctx_ptr->skip_mode_cdfs, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->skip_txfm_cdfs, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intra_inter_cdf, 2);
+  ENC_SHIFT_NMV(2, &ctx_ptr->nmvc, total_tiles_log2);
+  ENC_SHIFT_NMV(2, &ctx_ptr->ndvc, total_tiles_log2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intrabc_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intrabc_mode_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->intrabc_bv_precision_cdf, NUM_ALLOWED_BV_PRECISIONS);
+  ENC_SHIFT_CDF(2, ctx_ptr->morph_pred_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.pred_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.tree_cdf, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.tree_cdf1, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.spatial_pred_seg_cdf, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.spatial_pred_seg_cdf1, MAX_SEGMENTS_8);
+  ENC_SHIFT_CDF(2, ctx_ptr->seg.seg_id_ext_flag_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->switchable_flex_restore_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->ccso_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->cdef_strength_index0_cdf, 2);
+  for (int j = 0; j < CDEF_STRENGTHS_NUM - 1; j++) {
+    ENC_SHIFT_CDF_STRIDE(2, ctx_ptr->cdef_cdf[j], j + 2, CDF_SIZE(CDEF_STRENGTHS_NUM));
+  }
+  ENC_SHIFT_CDF(2, ctx_ptr->gdf_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_restore_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_length_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_uv_sym_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->wienerns_4part_cdf, 4);
+  ENC_SHIFT_CDF(2, ctx_ptr->pc_wiener_restore_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->fsc_mode_cdf, FSC_MODES);
+  ENC_SHIFT_CDF(2, ctx_ptr->mrl_index_cdf, MRL_LINE_NUMBER);
+  ENC_SHIFT_CDF(2, ctx_ptr->multi_line_mrl_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_vert_horz_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_uv_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->dpcm_uv_vert_horz_cdf, 2);
+
+  ENC_SHIFT_CDF(2, ctx_ptr->filter_dir_cdf, MHCCP_MODE_NUM);
+  ENC_SHIFT_CDF(2, ctx_ptr->cfl_mhccp_cdf, CFL_MHCCP_SWITCH_NUM);
+  ENC_SHIFT_CDF(2, ctx_ptr->cfl_index_cdf, CFL_TYPE_COUNT - 1);
+  ENC_SHIFT_CDF(2, ctx_ptr->y_mode_set_cdf, INTRA_MODE_SETS);
+  ENC_SHIFT_CDF(2, ctx_ptr->y_mode_idx_cdf, LUMA_INTRA_MODE_INDEX_COUNT);
+  ENC_SHIFT_CDF(2, ctx_ptr->y_mode_idx_offset_cdf, LUMA_INTRA_MODE_OFFSET_COUNT);
+  ENC_SHIFT_CDF(2, ctx_ptr->uv_mode_cdf, CHROMA_INTRA_MODE_INDEX_COUNT);
+  ENC_SHIFT_CDF(2, ctx_ptr->region_type_cdf, REGION_TYPES);
+
+  ENC_SHIFT_CDF(2, ctx_ptr->do_split_cdf, 2);
+  ENC_SHIFT_CDF(2, ctx_ptr->do_square_split_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->rect_type_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->do_ext_partition_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->do_uneven_4way_partition_cdf, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->switchable_interp_cdf, SWITCHABLE_FILTERS);
+  ENC_SHIFT_CDF(3, ctx_ptr->delta_q_cdf, DELTA_Q_PROBS + 1);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_ext_tx_short_side_cdf, 4);
+  ENC_SHIFT_CDF(3, ctx_ptr->intra_ext_tx_short_side_cdf, 4);
+  ENC_SHIFT_CDF(3, ctx_ptr->tx_ext_32_cdf, 2);
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->intra_ext_tx_cdf[1], INTRA_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->intra_ext_tx_cdf[2], INTRA_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[1], INTER_TX_SET1, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[2], INTER_TX_SET2, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[3], INTER_TX_SET3, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->inter_ext_tx_cdf[4], INTER_TX_SET4, CDF_SIZE(PRIMARY_TX_TYPES));
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_set, 2);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_idx, INTER_TX_TYPE_INDEX_COUNT);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_offset_1, INTER_TX_TYPE_OFFSET1_COUNT);
+  ENC_SHIFT_CDF(3, ctx_ptr->inter_tx_type_offset_2, INTER_TX_TYPE_OFFSET2_COUNT);
+  ENC_SHIFT_CDF(3, ctx_ptr->cfl_sign_cdf, CFL_JOINT_SIGNS);
+  ENC_SHIFT_CDF(3, ctx_ptr->cfl_alpha_cdf, CFL_ALPHABET_SIZE);
+  ENC_SHIFT_CDF(3, ctx_ptr->stx_cdf, STX_TYPES);
+  ENC_SHIFT_CDF(3, ctx_ptr->most_probable_stx_set_cdf, IST_SET_SIZE);
+  ENC_SHIFT_CDF(3, ctx_ptr->most_probable_stx_set_cdf_ADST_ADST, IST_REDUCED_SET_SIZE);
+
+  ENC_SHIFT_CDF(3, ctx_ptr->pb_mv_mpp_flag_cdf, 2);
+  for (int p = MV_PRECISION_HALF_PEL; p < NUM_MV_PRECISIONS; ++p) {
+    int mb_precision_set = (p == MV_PRECISION_QTR_PEL);
+    const PRECISION_SET *precision_def =
+        &av2_mv_precision_sets[mb_precision_set];
+    int num_precisions = precision_def->num_precisions;
+    for (int j = 0; j < MV_PREC_DOWN_CONTEXTS; ++j) {
+      ENC_SHIFT_CDF_STRIDE(3, ctx_ptr->pb_mv_precision_cdf[j][p - MV_PRECISION_HALF_PEL], num_precisions - 1, CDF_SIZE(FLEX_MV_COSTS_SIZE));
+    }
+  }
+
+  ENC_SHIFT_CDF(3, ctx_ptr->coeff_base_ph_cdf, 4);
+  ENC_SHIFT_CDF(3, ctx_ptr->cctx_type_cdf, CCTX_TYPES);
+}
+
+typedef struct AvgTilesCdfsTask {
+  FRAME_CONTEXT *dst;
+  const AV2_COMP *cpi;
+  unsigned int total_tiles_log2;
+  unsigned int used_tiles;
+  int next_family;
+} AvgTilesCdfsTask;
+
+static int avg_tiles_cdfs_worker_hook(void *arg1, void *arg2) {
+  AvgTilesCdfsTask *const task = (AvgTilesCdfsTask *)arg1;
+  (void)arg2;
+  for (;;) {
+    const int fam =
+        __atomic_fetch_add(&task->next_family, 1, __ATOMIC_RELAXED);
+    if (fam >= 4) break;
+    const unsigned int family_mask = 1u << fam;
+    enc_shift_cdf_symbols_family(task->dst, task->total_tiles_log2,
+                                 family_mask);
+    for (unsigned int tile_idx = 1; tile_idx < task->used_tiles; ++tile_idx) {
+      enc_cumulative_avg_cdf_symbols_family(
+          task->dst, &task->cpi->tile_data[tile_idx].tctx,
+          task->total_tiles_log2, family_mask);
+    }
+  }
+  return 1;
+}
+
 // 1) For multiple tiles-based coding, calculate the average CDFs from the
 // allowed tiles, and use the average CDFs of the tiles as the frame's CDFs
 // 2) For one tile coding, directly use that tile's CDFs as the frame's CDFs
@@ -6667,12 +7203,57 @@ void encoder_avg_tiles_cdfs(AV2_COMP *const cpi) {
     *dst = cpi->tile_data[0].tctx;
   } else {
     const unsigned int total_tiles_log2 = av2_compute_allowed_tiles_log2(cm);
-    const unsigned int used_tiles = (1 << total_tiles_log2);
+    const unsigned int used_tiles = (1u << total_tiles_log2);
     *dst = cpi->tile_data[0].tctx;
-    av2_shift_cdf_symbols(dst, total_tiles_log2);
-    for (unsigned int tile_idx = 1; tile_idx < used_tiles; ++tile_idx) {
-      av2_cumulative_avg_cdf_symbols(dst, &cpi->tile_data[tile_idx].tctx,
-                                     total_tiles_log2);
+    int nworkers = 0;
+    if (used_tiles >= 4 && cpi->mt_info.workers != NULL &&
+        cpi->mt_info.num_workers > 1) {
+      nworkers = cpi->mt_info.num_workers;
+      while (nworkers > 1 &&
+             cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+        --nworkers;
+      }
+      if (nworkers > 4) nworkers = 4;
+    }
+    if (nworkers > 1) {
+      AvgTilesCdfsTask task;
+      task.dst = dst;
+      task.cpi = cpi;
+      task.total_tiles_log2 = total_tiles_log2;
+      task.used_tiles = used_tiles;
+      task.next_family = 0;
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      AVxWorker *const workers = cpi->mt_info.workers;
+      for (int i = 1; i < nworkers; ++i) {
+        AVxWorker *const worker = &workers[i];
+        worker->hook = avg_tiles_cdfs_worker_hook;
+        worker->data1 = &task;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->launch(worker);
+      }
+      {
+        AVxWorker *const worker = &workers[0];
+        worker->hook = avg_tiles_cdfs_worker_hook;
+        worker->data1 = &task;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->execute(worker);
+      }
+      int had_error = workers[0].had_error;
+      for (int i = 1; i < nworkers; ++i) {
+        if (!winterface->sync(&workers[i])) had_error = 1;
+      }
+      if (had_error) {
+        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                           "Tile CDF averaging failed");
+      }
+    } else {
+      av2_shift_cdf_symbols(dst, total_tiles_log2);
+      for (unsigned int tile_idx = 1; tile_idx < used_tiles; ++tile_idx) {
+        av2_cumulative_avg_cdf_symbols(dst, &cpi->tile_data[tile_idx].tctx,
+                                       total_tiles_log2);
+      }
     }
   }
 }

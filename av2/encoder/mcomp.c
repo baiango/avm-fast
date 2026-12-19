@@ -4163,8 +4163,39 @@ int av2_intrabc_hash_search(const AV2_COMP *cpi, const MACROBLOCKD *xd,
   }
 
   Iterator iterator = av2_hash_get_first_iterator(ref_frame_hash, hash_value1);
-  for (int i = 0; i < count; i++, avm_iterator_increment(&iterator)) {
-    block_hash ref_block_hash = *(block_hash *)(avm_iterator_get(&iterator));
+  const block_hash *const records = (const block_hash *)iterator.pointer;
+  int rec_start = 0;
+  int rec_end = count;
+  if (av2_hash_table_buckets_x_major(ref_frame_hash) &&
+      iterator.element_size == sizeof(block_hash)) {
+    const int64_t col_lo64 = (int64_t)x_pos + mv_limits->col_min;
+    const int64_t col_hi64 = (int64_t)x_pos + mv_limits->col_max;
+    if (col_lo64 >= INT16_MIN && col_hi64 <= INT16_MAX &&
+        col_lo64 <= col_hi64) {
+      int lo = 0, hi = count;
+      while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if ((int64_t)records[mid].x < col_lo64)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      rec_start = lo;
+      hi = count;
+      while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if ((int64_t)records[mid].x <= col_hi64)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      rec_end = lo;
+    } else if (col_lo64 > col_hi64) {
+      rec_start = rec_end = 0;
+    }
+  }
+  for (int i = rec_start; i < rec_end; i++) {
+    block_hash ref_block_hash = records[i];
     if (hash_value2 == ref_block_hash.hash_value2) {
       FULLPEL_MV hash_mv;
       hash_mv.col = ref_block_hash.x - x_pos;

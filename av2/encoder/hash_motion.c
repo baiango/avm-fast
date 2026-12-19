@@ -41,6 +41,7 @@ typedef struct {
   uint32_t occupied_begin[1 << kBlockSizeBits];
   uint32_t occupied_num[1 << kBlockSizeBits];
   int crc_pos_ready;
+  int x_major_buckets;
   uint32_t crc_pos[2][16][256];
   uint8_t crc_nib[2][16][6][16];
   uint32_t crc_z4[2][3][256];
@@ -254,6 +255,7 @@ void av2_hash_table_clear_all(hash_table *p_hash_table) {
     impl->occupied_begin[s] = 0;
   }
   impl->num_occupied = 0;
+  impl->x_major_buckets = 0;
 }
 
 void av2_hash_table_destroy(hash_table *p_hash_table) {
@@ -288,6 +290,11 @@ void av2_hash_table_create(hash_table *p_hash_table) {
   memset(impl->bucket_count, 0, sizeof(uint32_t) * kMaxAddr);
   impl->occupied = (uint32_t *)avm_malloc(sizeof(uint32_t) * kMaxAddr);
   hash_table_set_impl(p_hash_table, impl);
+}
+
+int av2_hash_table_buckets_x_major(const hash_table *p_hash_table) {
+  const hash_table_impl *impl = hash_table_get_impl(p_hash_table);
+  return impl != NULL && impl->x_major_buckets;
 }
 
 int32_t av2_hash_table_count(const hash_table *p_hash_table,
@@ -821,6 +828,10 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   }
   avm_free(staged);
   avm_free(strip_hash0);
+  // Records were emitted strip by strip in increasing x, and within each
+  // strip column by column with increasing y, so every primary bucket is
+  // sorted by (x, y).
+  impl->x_major_buckets = 1;
 }
 
 

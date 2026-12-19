@@ -984,12 +984,31 @@ static AVM_INLINE uint32_t wns_hash_filter(const WienerNonsepInfo *info,
                                            int class_restrict) {
   const uint16_t *taps = (const uint16_t *)info->allfiltertaps;
   const int ntaps = info->num_classes * WIENERNS_TAPS_MAX;
-  uint32_t h = 2166136261u;
+  // Four independent polynomial limbs break the serial multiply dependency.
+  uint32_t h0 = 2166136261u;
+  uint32_t h1 = 0x9e3779b9u;
+  uint32_t h2 = 0x85ebca6bu;
+  uint32_t h3 = 0xc2b2ae35u;
+  int i = 0;
+  for (; i + 3 < ntaps; i += 4) {
+    h0 = (h0 ^ taps[i + 0]) * 16777619u;
+    h1 = (h1 ^ taps[i + 1]) * 16777619u;
+    h2 = (h2 ^ taps[i + 2]) * 16777619u;
+    h3 = (h3 ^ taps[i + 3]) * 16777619u;
+  }
+  for (; i < ntaps; ++i) {
+    switch (i & 3) {
+      case 0: h0 = (h0 ^ taps[i]) * 16777619u; break;
+      case 1: h1 = (h1 ^ taps[i]) * 16777619u; break;
+      case 2: h2 = (h2 ^ taps[i]) * 16777619u; break;
+      default: h3 = (h3 ^ taps[i]) * 16777619u; break;
+    }
+  }
+  uint32_t h = (h0 ^ ((h1 << 7) | (h1 >> 25))) ^
+               ((h2 << 13) | (h2 >> 19)) ^
+               ((h3 << 21) | (h3 >> 11));
   h = (h ^ (uint32_t)info->num_classes) * 16777619u;
   h = (h ^ (uint32_t)class_restrict) * 16777619u;
-  for (int i = 0; i < ntaps; ++i) {
-    h = (h ^ taps[i]) * 16777619u;
-  }
   return h;
 }
 

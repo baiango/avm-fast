@@ -1638,29 +1638,54 @@ void inv_txfm_neon(const tran_low_t *input, uint16_t *dest, int stride,
     if (dc == 0) return;
     const int ow = tx_size_wide[tx_size];
     const int oh = tx_size_high[tx_size];
-    const uint16x8_t bd_max_u16 = vdupq_n_u16((1 << txfm_param->bd) - 1);
-    const int32x4_t dc_v = vdupq_n_s32(dc);
-    for (int y = 0; y < oh; y++) {
-      int x = 0;
-      for (; x + 7 < ow; x += 8) {
-        uint16x8_t dw = vld1q_u16(dest + y * stride + x);
-        int16x8_t dest_s16 = vreinterpretq_s16_u16(dw);
-        int32x4_t sum_lo = vaddw_s16(dc_v, vget_low_s16(dest_s16));
-        int32x4_t sum_hi = vaddw_s16(dc_v, vget_high_s16(dest_s16));
-        uint16x4_t out_lo = vqmovun_s32(sum_lo);
-        uint16x4_t out_hi = vqmovun_s32(sum_hi);
-        vst1q_u16(dest + y * stride + x,
-                  vminq_u16(vcombine_u16(out_lo, out_hi), bd_max_u16));
+    const int bd = txfm_param->bd;
+    const int sample_max = (1 << bd) - 1;
+    const uint16x8_t bd_max_u16 = vdupq_n_u16((uint16_t)sample_max);
+    const uint16x4_t bd_max_u16_4 = vget_low_u16(bd_max_u16);
+    if (dc > 0) {
+      // Legal predictors are in [0, sample_max]; cap the positive residual at
+      // sample_max so UQADD followed by the depth min matches the clip.
+      const int add = dc > sample_max ? sample_max : dc;
+      const uint16x8_t add8 = vdupq_n_u16((uint16_t)add);
+      const uint16x4_t add4 = vget_low_u16(add8);
+      for (int y = 0; y < oh; y++) {
+        int x = 0;
+        for (; x + 7 < ow; x += 8) {
+          uint16x8_t dw = vld1q_u16(dest + y * stride + x);
+          vst1q_u16(dest + y * stride + x,
+                    vminq_u16(vqaddq_u16(dw, add8), bd_max_u16));
+        }
+        for (; x + 3 < ow; x += 4) {
+          uint16x4_t d = vld1_u16(dest + y * stride + x);
+          vst1_u16(dest + y * stride + x,
+                   vmin_u16(vqadd_u16(d, add4), bd_max_u16_4));
+        }
+        for (; x < ow; x++) {
+          dest[y * stride + x] =
+              highbd_clip_pixel_add(dest[y * stride + x], dc, bd);
+        }
       }
-      for (; x + 3 < ow; x += 4) {
-        uint16x4_t d = vld1_u16(dest + y * stride + x);
-        int32x4_t sum = vaddw_s16(dc_v, vreinterpret_s16_u16(d));
-        vst1_u16(dest + y * stride + x,
-                 vmin_u16(vqmovun_s32(sum), vget_low_u16(bd_max_u16)));
-      }
-      for (; x < ow; x++) {
-        dest[y * stride + x] =
-            highbd_clip_pixel_add(dest[y * stride + x], dc, txfm_param->bd);
+    } else {
+      // Negative residual: p - |dc| clamped to zero, with |dc| capped at the
+      // sample maximum (a larger subtraction also saturates to zero).
+      int mag = -dc;
+      if (mag > sample_max) mag = sample_max;
+      const uint16x8_t sub8 = vdupq_n_u16((uint16_t)mag);
+      const uint16x4_t sub4 = vget_low_u16(sub8);
+      for (int y = 0; y < oh; y++) {
+        int x = 0;
+        for (; x + 7 < ow; x += 8) {
+          uint16x8_t dw = vld1q_u16(dest + y * stride + x);
+          vst1q_u16(dest + y * stride + x, vqsubq_u16(dw, sub8));
+        }
+        for (; x + 3 < ow; x += 4) {
+          uint16x4_t d = vld1_u16(dest + y * stride + x);
+          vst1_u16(dest + y * stride + x, vqsub_u16(d, sub4));
+        }
+        for (; x < ow; x++) {
+          dest[y * stride + x] =
+              highbd_clip_pixel_add(dest[y * stride + x], dc, bd);
+        }
       }
     }
     return;

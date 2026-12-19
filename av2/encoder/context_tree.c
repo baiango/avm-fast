@@ -23,32 +23,128 @@ static const BLOCK_SIZE square[MAX_SB_SIZE_LOG2 - 1] = {
 
 // Bit offset of each partition's child slots inside PC_TREE::child_mask.
 // Every non-none partition fits in 32 bits per region.
-static const int partition_child_bit_offset[ALL_PARTITION_TYPES] = {
-  0,   // PARTITION_NONE (no children)
-  0,   // PARTITION_HORZ (2 slots)
-  2,   // PARTITION_VERT (2 slots)
-  4,   // PARTITION_HORZ_3 (4 slots)
-  8,   // PARTITION_VERT_3 (4 slots)
-  12,  // PARTITION_HORZ_4A (4 slots)
-  16,  // PARTITION_HORZ_4B (4 slots)
-  20,  // PARTITION_VERT_4A (4 slots)
-  24,  // PARTITION_VERT_4B (4 slots)
-  28,  // PARTITION_SPLIT (4 slots)
+enum {
+  PC_CHILD_BIT_HORZ = 0,
+  PC_CHILD_BIT_VERT = 2,
+  PC_CHILD_BIT_HORZ_3 = 4,
+  PC_CHILD_BIT_VERT_3 = 8,
+  PC_CHILD_BIT_HORZ_4A = 12,
+  PC_CHILD_BIT_HORZ_4B = 16,
+  PC_CHILD_BIT_VERT_4A = 20,
+  PC_CHILD_BIT_VERT_4B = 24,
+  PC_CHILD_BIT_SPLIT = 28,
 };
 
-static const PARTITION_TYPE partition_child_bit_type[32] = {
-  PARTITION_HORZ,    PARTITION_HORZ,    PARTITION_VERT,
-  PARTITION_VERT,    PARTITION_HORZ_3,  PARTITION_HORZ_3,
-  PARTITION_HORZ_3,  PARTITION_HORZ_3,  PARTITION_VERT_3,
-  PARTITION_VERT_3,  PARTITION_VERT_3,  PARTITION_VERT_3,
-  PARTITION_HORZ_4A, PARTITION_HORZ_4A, PARTITION_HORZ_4A,
-  PARTITION_HORZ_4A, PARTITION_HORZ_4B, PARTITION_HORZ_4B,
-  PARTITION_HORZ_4B, PARTITION_HORZ_4B, PARTITION_VERT_4A,
-  PARTITION_VERT_4A, PARTITION_VERT_4A, PARTITION_VERT_4A,
-  PARTITION_VERT_4B, PARTITION_VERT_4B, PARTITION_VERT_4B,
-  PARTITION_VERT_4B, PARTITION_SPLIT,   PARTITION_SPLIT,
-  PARTITION_SPLIT,   PARTITION_SPLIT,
+static const int partition_child_bit_offset[ALL_PARTITION_TYPES] = {
+  PC_CHILD_BIT_HORZ,     // PARTITION_NONE (no children)
+  PC_CHILD_BIT_HORZ,     // PARTITION_HORZ (2 slots)
+  PC_CHILD_BIT_VERT,     // PARTITION_VERT (2 slots)
+  PC_CHILD_BIT_HORZ_3,   // PARTITION_HORZ_3 (4 slots)
+  PC_CHILD_BIT_VERT_3,   // PARTITION_VERT_3 (4 slots)
+  PC_CHILD_BIT_HORZ_4A,  // PARTITION_HORZ_4A (4 slots)
+  PC_CHILD_BIT_HORZ_4B,  // PARTITION_HORZ_4B (4 slots)
+  PC_CHILD_BIT_VERT_4A,  // PARTITION_VERT_4A (4 slots)
+  PC_CHILD_BIT_VERT_4B,  // PARTITION_VERT_4B (4 slots)
+  PC_CHILD_BIT_SPLIT,    // PARTITION_SPLIT (4 slots)
 };
+
+// Constant occupied-slot mask for each partition type within one region.
+static const uint32_t partition_child_slot_mask[ALL_PARTITION_TYPES] = {
+  0u,  // PARTITION_NONE
+  0x3u << PC_CHILD_BIT_HORZ,     // PARTITION_HORZ
+  0x3u << PC_CHILD_BIT_VERT,     // PARTITION_VERT
+  0xfu << PC_CHILD_BIT_HORZ_3,   // PARTITION_HORZ_3
+  0xfu << PC_CHILD_BIT_VERT_3,   // PARTITION_VERT_3
+  0xfu << PC_CHILD_BIT_HORZ_4A,  // PARTITION_HORZ_4A
+  0xfu << PC_CHILD_BIT_HORZ_4B,  // PARTITION_HORZ_4B
+  0xfu << PC_CHILD_BIT_VERT_4A,  // PARTITION_VERT_4A
+  0xfu << PC_CHILD_BIT_VERT_4B,  // PARTITION_VERT_4B
+  0xfu << PC_CHILD_BIT_SPLIT,    // PARTITION_SPLIT
+};
+
+#define PC_TREE_SLOT_OFFSET(field, region, idx) \
+  offsetof(PC_TREE, field[region][idx])
+
+#define PC_TREE_SLOT_ASSERT(field, slots_per_region)                       \
+  _Static_assert(                                                           \
+      sizeof(((PC_TREE *)0)->field[0]) ==                                   \
+          (slots_per_region) * sizeof(PC_TREE *),                           \
+      #field " child slot count mismatch");                                 \
+  _Static_assert(                                                           \
+      _Generic(((PC_TREE *)0)->field[0][0], PC_TREE *: 1, default: 0),      \
+      #field " child slot type");                                           \
+  _Static_assert(                                                           \
+      offsetof(PC_TREE, field) + sizeof(((PC_TREE *)0)->field) <=           \
+          sizeof(PC_TREE),                                                  \
+      #field " child slots outside PC_TREE");                               \
+  _Static_assert(                                                           \
+      offsetof(PC_TREE, field) + sizeof(((PC_TREE *)0)->field) <=           \
+          UINT16_MAX,                                                       \
+      #field " child slot offset exceeds uint16_t");                        \
+  _Static_assert(                                                           \
+      offsetof(PC_TREE, field) % _Alignof(PC_TREE *) == 0,                  \
+      #field " child slot base alignment");                                 \
+  _Static_assert(                                                           \
+      sizeof(((PC_TREE *)0)->field[0]) % _Alignof(PC_TREE *) == 0,          \
+      #field " child slot stride alignment")
+
+PC_TREE_SLOT_ASSERT(horizontal, 2);
+PC_TREE_SLOT_ASSERT(vertical, 2);
+PC_TREE_SLOT_ASSERT(horizontal3, 4);
+PC_TREE_SLOT_ASSERT(vertical3, 4);
+PC_TREE_SLOT_ASSERT(horizontal4a, 4);
+PC_TREE_SLOT_ASSERT(horizontal4b, 4);
+PC_TREE_SLOT_ASSERT(vertical4a, 4);
+PC_TREE_SLOT_ASSERT(vertical4b, 4);
+PC_TREE_SLOT_ASSERT(split, 4);
+_Static_assert(REGION_TYPES == 2,
+               "child slot offset table requires two region types");
+
+#define PC_TREE_SLOT_ROW(region)                                        \
+  PC_TREE_SLOT_OFFSET(horizontal, region, 0),                           \
+      PC_TREE_SLOT_OFFSET(horizontal, region, 1),                       \
+      PC_TREE_SLOT_OFFSET(vertical, region, 0),                         \
+      PC_TREE_SLOT_OFFSET(vertical, region, 1),                         \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 0),                      \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 1),                      \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 2),                      \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 3),                      \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 0),                        \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 1),                        \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 2),                        \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 3),                        \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 0),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 1),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 2),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 3),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 0),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 1),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 2),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 3),                     \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 0),                       \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 1),                       \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 2),                       \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 3),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 0),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 1),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 2),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 3),                       \
+      PC_TREE_SLOT_OFFSET(split, region, 0),                            \
+      PC_TREE_SLOT_OFFSET(split, region, 1),                            \
+      PC_TREE_SLOT_OFFSET(split, region, 2),                            \
+      PC_TREE_SLOT_OFFSET(split, region, 3)
+
+// Byte offset of each concrete PC_TREE child pointer field, indexed by
+// region and occupied child bit. Every bit 0..31 names a real slot.
+static const uint16_t pc_child_slot_offset[REGION_TYPES][32] = {
+  { PC_TREE_SLOT_ROW(INTRA_REGION) },
+  { PC_TREE_SLOT_ROW(MIXED_INTER_INTRA_REGION) },
+};
+
+#undef PC_TREE_SLOT_ROW
+#undef PC_TREE_SLOT_ASSERT
+#undef PC_TREE_SLOT_OFFSET
+
 
 /*!\brief Retrieves the array of child PC_TREE nodes corresponding to a specific
  * partition type and region. */
@@ -78,50 +174,6 @@ PC_TREE *const *get_child_pc_trees(const PC_TREE *pc_tree,
       partition == PARTITION_NONE ? 0 : get_subblock_count(partition);
 
   return child_nodes;
-}
-
-void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
-                           PICK_MODE_CONTEXT *src_ctx, int num_planes) {
-  dst_ctx->mic = src_ctx->mic;
-  dst_ctx->mbmi_ext_best = src_ctx->mbmi_ext_best;
-
-  assert(dst_ctx->num_4x4_blk == src_ctx->num_4x4_blk);
-  assert(dst_ctx->num_4x4_blk_chroma == src_ctx->num_4x4_blk_chroma);
-  dst_ctx->skippable = src_ctx->skippable;
-
-  for (int i = 0; i < num_planes; ++i) {
-    const int num_blk_plane =
-        (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
-    memcpy(dst_ctx->blk_skip[i], src_ctx->blk_skip[i],
-           sizeof(*src_ctx->blk_skip[i]) * num_blk_plane);
-  }
-  av2_copy_array(dst_ctx->tx_type_map, src_ctx->tx_type_map,
-                 src_ctx->num_4x4_blk);
-  av2_copy_array(dst_ctx->cctx_type_map, src_ctx->cctx_type_map,
-                 src_ctx->num_4x4_blk_chroma);
-
-  dst_ctx->hybrid_pred_diff = src_ctx->hybrid_pred_diff;
-  dst_ctx->comp_pred_diff = src_ctx->comp_pred_diff;
-  dst_ctx->single_pred_diff = src_ctx->single_pred_diff;
-
-  dst_ctx->rd_stats = src_ctx->rd_stats;
-  dst_ctx->rd_mode_is_ready = src_ctx->rd_mode_is_ready;
-  const int num_pix = src_ctx->num_4x4_blk * 16;
-  if (num_pix <= MAX_PALETTE_SQUARE) {
-    const PALETTE_MODE_INFO *const pmi = &src_ctx->mic.palette_mode_info;
-    for (int i = 0; i < 2; ++i) {
-      // The index maps are only consumed when palette mode is signalled for
-      // the plane; skip up to two block-sized copies for ordinary modes.
-      if (pmi->palette_size[i] == 0) continue;
-      av2_pmc_ensure_palette_maps(dst_ctx, NULL);
-      assert(src_ctx->color_index_map[i] != NULL);
-      const int num_blk =
-          (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
-      const int color_map_size = num_blk * 16;
-      memcpy(dst_ctx->color_index_map[i], src_ctx->color_index_map[i],
-             sizeof(src_ctx->color_index_map[i][0]) * color_map_size);
-    }
-  }
 }
 
 static AVM_INLINE size_t align_meta_offset(size_t offset) {
@@ -207,6 +259,108 @@ static AVM_INLINE int pmc_block_count_index(int num_blk) {
   assert(num_blk >= 0 && (num_blk & (num_blk - 1)) == 0);
   return num_blk == 0 ? 0 : 32 - __builtin_clz((unsigned)num_blk);
 }
+
+static AVM_INLINE const PmcLayout *pmc_layout_for(
+    const PICK_MODE_CONTEXT *ctx, int num_planes) {
+  const int plane_class = (num_planes == 1) ? 0 : 1;
+  return &pmc_layouts[pmc_block_count_index(ctx->num_4x4_blk)]
+                     [pmc_block_count_index(ctx->num_4x4_blk_chroma)]
+                     [plane_class];
+}
+
+static AVM_INLINE int pmc_maps_are_canonical(const PICK_MODE_CONTEXT *ctx,
+                                             const PmcLayout *layout,
+                                             int num_planes) {
+  const uint8_t *const base = layout->inline_small_maps
+                                  ? (const uint8_t *)ctx
+                                  : ctx->maps_buf;
+  if (base == NULL) return 0;
+  for (int i = 0; i < num_planes; ++i) {
+    if (ctx->blk_skip[i] != base + layout->blk_skip_off[i]) return 0;
+  }
+  return ctx->tx_type_map == (const TX_TYPE *)(base + layout->tx_type_off) &&
+         ctx->cctx_type_map ==
+             (const CctxType *)(base + layout->cctx_type_off);
+}
+
+void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
+                           PICK_MODE_CONTEXT *src_ctx, int num_planes) {
+  dst_ctx->mic = src_ctx->mic;
+  dst_ctx->mbmi_ext_best = src_ctx->mbmi_ext_best;
+
+  assert(dst_ctx->num_4x4_blk == src_ctx->num_4x4_blk);
+  assert(dst_ctx->num_4x4_blk_chroma == src_ctx->num_4x4_blk_chroma);
+  dst_ctx->skippable = src_ctx->skippable;
+
+  const PmcLayout *const layout = pmc_layout_for(src_ctx, num_planes);
+  const bool inline_maps = layout->inline_small_maps != 0;
+  const uint8_t *const src_base =
+      inline_maps ? (const uint8_t *)src_ctx : src_ctx->maps_buf;
+  uint8_t *const dst_base =
+      inline_maps ? (uint8_t *)dst_ctx : dst_ctx->maps_buf;
+  const size_t span_start = layout->blk_skip_off[0];
+  const size_t tx_end = (size_t)layout->tx_type_off +
+                        (size_t)src_ctx->num_4x4_blk * sizeof(TX_TYPE);
+  const size_t span_end =
+      src_ctx->num_4x4_blk_chroma > 0
+          ? (size_t)layout->cctx_type_off +
+                (size_t)src_ctx->num_4x4_blk_chroma * sizeof(CctxType)
+          : tx_end;
+  const size_t alloc_size =
+      inline_maps ? (size_t)layout->ctx_alloc_size
+                  : (size_t)layout->maps_buf_size;
+  bool copied_span = false;
+  if (span_start < span_end && span_end <= alloc_size &&
+      pmc_maps_are_canonical(src_ctx, layout, num_planes) &&
+      pmc_maps_are_canonical(dst_ctx, layout, num_planes)) {
+    const size_t span_len = span_end - span_start;
+    const uint8_t *const src_span = src_base + span_start;
+    uint8_t *const dst_span = dst_base + span_start;
+    const uintptr_t src_addr = (uintptr_t)src_span;
+    const uintptr_t dst_addr = (uintptr_t)dst_span;
+    if (dst_addr + span_len <= src_addr ||
+        src_addr + span_len <= dst_addr) {
+      memcpy(dst_span, src_span, span_len);
+      copied_span = true;
+    }
+  }
+  if (!copied_span) {
+    for (int i = 0; i < num_planes; ++i) {
+      const int num_blk_plane =
+          (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
+      memcpy(dst_ctx->blk_skip[i], src_ctx->blk_skip[i],
+             sizeof(*src_ctx->blk_skip[i]) * num_blk_plane);
+    }
+    av2_copy_array(dst_ctx->tx_type_map, src_ctx->tx_type_map,
+                   src_ctx->num_4x4_blk);
+    av2_copy_array(dst_ctx->cctx_type_map, src_ctx->cctx_type_map,
+                   src_ctx->num_4x4_blk_chroma);
+  }
+
+  dst_ctx->hybrid_pred_diff = src_ctx->hybrid_pred_diff;
+  dst_ctx->comp_pred_diff = src_ctx->comp_pred_diff;
+  dst_ctx->single_pred_diff = src_ctx->single_pred_diff;
+
+  dst_ctx->rd_stats = src_ctx->rd_stats;
+  dst_ctx->rd_mode_is_ready = src_ctx->rd_mode_is_ready;
+  const int num_pix = src_ctx->num_4x4_blk * 16;
+  if (num_pix <= MAX_PALETTE_SQUARE) {
+    const PALETTE_MODE_INFO *const pmi = &src_ctx->mic.palette_mode_info;
+    for (int i = 0; i < 2; ++i) {
+      // The index maps are only consumed when palette mode is signalled for
+      // the plane; skip up to two block-sized copies for ordinary modes.
+      if (pmi->palette_size[i] == 0) continue;
+      av2_pmc_ensure_palette_maps(dst_ctx, NULL);
+      assert(src_ctx->color_index_map[i] != NULL);
+      const int num_blk =
+          (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
+      const int color_map_size = num_blk * 16;
+      memcpy(dst_ctx->color_index_map[i], src_ctx->color_index_map[i],
+             sizeof(src_ctx->color_index_map[i][0]) * color_map_size);
+    }
+  }
+}
+
 
 void av2_setup_shared_coeff_buffer(AV2_COMMON *cm,
                                    PC_TREE_SHARED_BUFFERS *shared_bufs) {
@@ -338,12 +492,30 @@ void av2_pmc_ensure_palette_maps(PICK_MODE_CONTEXT *ctx, MACROBLOCKD *xd) {
     const int color_map_size[2] = { num_pix,
                                     num_pix_chroma > 0 ? num_pix_chroma : 1 };
     struct avm_internal_error_info error;
-    for (int i = 0; i < 2; ++i) {
-      if (ctx->color_index_map[i] == NULL) {
-        AVM_CHECK_MEM_ERROR(
-            &error, ctx->color_index_map[i],
-            avm_memalign(32,
-                         color_map_size[i] * sizeof(*ctx->color_index_map[i])));
+    if (ctx->color_index_map[0] == NULL && ctx->color_index_map[1] == NULL) {
+      const size_t plane0_size =
+          (size_t)color_map_size[0] * sizeof(*ctx->color_index_map[0]);
+      const size_t plane1_size =
+          (size_t)color_map_size[1] * sizeof(*ctx->color_index_map[1]);
+      const size_t plane1_off = (plane0_size + 31) & ~(size_t)31;
+      if (plane1_off < plane0_size ||
+          plane1_off + plane1_size < plane1_off) {
+        avm_internal_error(&error, AVM_CODEC_MEM_ERROR,
+                           "Palette map span size overflow");
+      }
+      uint8_t *const map_buf = (uint8_t *)avm_memalign(
+          32, plane1_off + plane1_size);
+      AVM_CHECK_MEM_ERROR(&error, ctx->color_index_map_owner, map_buf);
+      ctx->color_index_map[0] = ctx->color_index_map_owner;
+      ctx->color_index_map[1] = ctx->color_index_map_owner + plane1_off;
+    } else {
+      for (int i = 0; i < 2; ++i) {
+        if (ctx->color_index_map[i] == NULL) {
+          AVM_CHECK_MEM_ERROR(
+              &error, ctx->color_index_map[i],
+              avm_memalign(32, color_map_size[i] *
+                                   sizeof(*ctx->color_index_map[i])));
+        }
       }
     }
   }
@@ -370,31 +542,20 @@ void av2_reset_pmc(PICK_MODE_CONTEXT *ctx) {
 
 void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
   if (ctx == NULL) return;
+  // Callers clear their owning PC_TREE slots after this returns; no observer
+  // reads these pointers again once ctx is about to be released.
+  (void)num_planes;
 
   const bool maps_inline =
       ctx->num_4x4_blk <= 16 && ctx->num_4x4_blk_chroma <= 16;
-  if (!maps_inline) {
-    avm_free(ctx->maps_buf);
-    ctx->maps_buf = NULL;
-  }
-  for (int i = 0; i < MAX_MB_PLANE; ++i) ctx->blk_skip[i] = NULL;
-  ctx->tx_type_map = NULL;
-  ctx->cctx_type_map = NULL;
+  if (!maps_inline) avm_free(ctx->maps_buf);
   avm_free(ctx->coeff_meta_buf);
-  ctx->coeff_meta_buf = NULL;
-  for (int i = 0; i < num_planes; ++i) {
-    ctx->coeff[i] = NULL;
-    ctx->qcoeff[i] = NULL;
-    ctx->dqcoeff[i] = NULL;
-    ctx->eobs[i] = NULL;
-    ctx->bobs[i] = NULL;
-    ctx->txb_entropy_ctx[i] = NULL;
-  }
 
-  for (int i = 0; i < 2; ++i) {
-    if (ctx->color_index_map[i] != NULL) {
-      avm_free(ctx->color_index_map[i]);
-      ctx->color_index_map[i] = NULL;
+  if (ctx->color_index_map_owner != NULL) {
+    avm_free(ctx->color_index_map_owner);
+  } else {
+    for (int i = 0; i < 2; ++i) {
+      if (ctx->color_index_map[i] != NULL) avm_free(ctx->color_index_map[i]);
     }
   }
 
@@ -482,6 +643,13 @@ PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
     CTX = NULL;                    \
   } while (0)
 
+static AVM_INLINE PC_TREE **pc_tree_child_slot(PC_TREE *tree,
+                                               REGION_TYPE region, int bit) {
+  assert(region >= INTRA_REGION && region < REGION_TYPES);
+  assert(bit >= 0 && bit < 32);
+  return (PC_TREE **)((uint8_t *)tree + pc_child_slot_offset[region][bit]);
+}
+
 // Frees an entire disposable subtree with a bounded postorder stack, visiting
 // occupied child slots in their original order.
 static void free_pc_tree_all(PC_TREE *root, int num_planes) {
@@ -514,15 +682,11 @@ static void free_pc_tree_all(PC_TREE *root, int num_planes) {
       if (frame->occupied) {
         const int bit = __builtin_ctz(frame->occupied);
         frame->occupied &= frame->occupied - 1;
-        const PARTITION_TYPE partition_type = partition_child_bit_type[bit];
-        int num_sub_parts = 0;
-        PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
-            tree, partition_type, frame->region, &num_sub_parts);
-        const int sub_idx = bit - partition_child_bit_offset[partition_type];
-        assert(sub_idx >= 0 && sub_idx < num_sub_parts);
-        next_child = child_nodes[sub_idx];
+        PC_TREE **const slot =
+            pc_tree_child_slot(tree, frame->region, bit);
+        next_child = *slot;
         if (next_child != NULL) {
-          child_nodes[sub_idx] = NULL;
+          *slot = NULL;
           break;
         }
         continue;
@@ -569,24 +733,21 @@ void av2_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
 
     uint32_t occupied = pc_tree->child_mask[cur_region_type];
     if (!occupied) continue;
-    uint32_t kept = 0;
+    const uint32_t winning_mask =
+        keep_best && partition < ALL_PARTITION_TYPES &&
+                cur_region_type == pc_tree->region_type
+            ? partition_child_slot_mask[partition]
+            : 0u;
+    const uint32_t kept = occupied & winning_mask;
+    occupied &= ~winning_mask;
     while (occupied) {
       const int bit = __builtin_ctz(occupied);
       occupied &= occupied - 1;
-      const PARTITION_TYPE partition_type = partition_child_bit_type[bit];
-      if (keep_best && partition == partition_type &&
-          cur_region_type == pc_tree->region_type) {
-        kept |= (uint32_t)1 << bit;
-        continue;
-      }
-      int num_sub_parts = 0;
-      PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
-          pc_tree, partition_type, cur_region_type, &num_sub_parts);
-      const int sub_idx = bit - partition_child_bit_offset[partition_type];
-      assert(sub_idx >= 0 && sub_idx < num_sub_parts);
-      if (child_nodes[sub_idx] != NULL) {
-        free_pc_tree_all(child_nodes[sub_idx], num_planes);
-        child_nodes[sub_idx] = NULL;
+      PC_TREE **const child =
+          pc_tree_child_slot(pc_tree, (REGION_TYPE)cur_region_type, bit);
+      if (*child != NULL) {
+        free_pc_tree_all(*child, num_planes);
+        *child = NULL;
       }
     }
     pc_tree->child_mask[cur_region_type] = kept;

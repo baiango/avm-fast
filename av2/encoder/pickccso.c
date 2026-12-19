@@ -1894,18 +1894,60 @@ static void ccso_sum_enabled_row(const int *err, const int *cnt,
   *cnt_sum = c0 + c1 + c2 + c3;
 }
 
+static void ccso_sum_sparse_row(const int *err, const int *cnt,
+                                const int *enabled_idx, int enabled_count,
+                                int64_t *err_sum, int64_t *cnt_sum) {
+  int64_t e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+  int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+  int i = 0;
+  for (; i + 3 < enabled_count; i += 4) {
+    const int i0 = enabled_idx[i];
+    const int i1 = enabled_idx[i + 1];
+    const int i2 = enabled_idx[i + 2];
+    const int i3 = enabled_idx[i + 3];
+    e0 += err[i0];
+    e1 += err[i1];
+    e2 += err[i2];
+    e3 += err[i3];
+    c0 += cnt[i0];
+    c1 += cnt[i1];
+    c2 += cnt[i2];
+    c3 += cnt[i3];
+  }
+  for (; i < enabled_count; ++i) {
+    const int idx = enabled_idx[i];
+    e0 += err[idx];
+    c0 += cnt[idx];
+  }
+  *err_sum = e0 + e1 + e2 + e3;
+  *cnt_sum = c0 + c1 + c2 + c3;
+}
+
 static void ccso_compute_class_err(CcsoCtx *ctx) {
   const int max_edge_interval = ctx->max_edge_interval;
   const int fb_count = ctx->ccso_cm.sb_count;
   const int max_band = 1 << ctx->max_band_log2;
   const bool *const mask = ctx->filter_control;
   bool all_enabled = true;
+  int enabled_count = 0;
   for (int fb_idx = 0; fb_idx < fb_count; ++fb_idx) {
-    if (!mask[fb_idx]) {
+    if (mask[fb_idx]) {
+      enabled_count++;
+    } else {
       all_enabled = false;
-      break;
     }
   }
+  const bool sparse = !all_enabled && enabled_count * 8 < fb_count;
+  const int *enabled_idx = NULL;
+  if (sparse) {
+    int n = 0;
+    for (int fb_idx = 0; fb_idx < fb_count; ++fb_idx) {
+      if (mask[fb_idx]) ctx->enabled_fu_idx[n++] = fb_idx;
+    }
+    enabled_idx = ctx->enabled_fu_idx;
+  }
+  const int row_count = all_enabled ? ctx->stats_stride : fb_count;
+  const int *const sparse_idx = enabled_idx;
 
   av2_zero_array(ctx->chroma_error, max_band * 16);
   av2_zero_array(ctx->chroma_count, max_band * 16);
@@ -1913,10 +1955,15 @@ static void ccso_compute_class_err(CcsoCtx *ctx) {
     for (int band_num = 0; band_num < max_band; band_num++) {
       const int lut_idx_ext = band_num << 4;
       int64_t err_sum, cnt_sum;
-      ccso_sum_enabled_row(ctx->total_class_err_bo[band_num],
-                           ctx->total_class_cnt_bo[band_num], mask,
-                           all_enabled ? ctx->stats_stride : fb_count,
-                           all_enabled, &err_sum, &cnt_sum);
+      if (sparse) {
+        ccso_sum_sparse_row(ctx->total_class_err_bo[band_num],
+                            ctx->total_class_cnt_bo[band_num], sparse_idx,
+                            enabled_count, &err_sum, &cnt_sum);
+      } else {
+        ccso_sum_enabled_row(ctx->total_class_err_bo[band_num],
+                             ctx->total_class_cnt_bo[band_num], mask,
+                             row_count, all_enabled, &err_sum, &cnt_sum);
+      }
       ctx->chroma_error[lut_idx_ext] = (int)err_sum;
       ctx->chroma_count[lut_idx_ext] = (int)cnt_sum;
     }
@@ -1926,10 +1973,15 @@ static void ccso_compute_class_err(CcsoCtx *ctx) {
         for (int band_num = 0; band_num < max_band; band_num++) {
           const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
           int64_t err_sum, cnt_sum;
-          ccso_sum_enabled_row(ctx->total_class_err[d0][d1][band_num],
-                               ctx->total_class_cnt[d0][d1][band_num], mask,
-                               all_enabled ? ctx->stats_stride : fb_count,
-                               all_enabled, &err_sum, &cnt_sum);
+          if (sparse) {
+            ccso_sum_sparse_row(ctx->total_class_err[d0][d1][band_num],
+                                ctx->total_class_cnt[d0][d1][band_num],
+                                sparse_idx, enabled_count, &err_sum, &cnt_sum);
+          } else {
+            ccso_sum_enabled_row(ctx->total_class_err[d0][d1][band_num],
+                                 ctx->total_class_cnt[d0][d1][band_num], mask,
+                                 row_count, all_enabled, &err_sum, &cnt_sum);
+          }
           ctx->chroma_error[lut_idx_ext] = (int)err_sum;
           ctx->chroma_count[lut_idx_ext] = (int)cnt_sum;
         }
@@ -2241,6 +2293,10 @@ void av2_ccso_alloc_search_buffers(AV2_COMMON *cm, CcsoCtx *ctx,
         cm, ctx->training_filter_control,
         avm_malloc(sb_count * sizeof(*ctx->training_filter_control)));
 
+    avm_free(ctx->enabled_fu_idx);
+    CHECK_MEM_ERROR(cm, ctx->enabled_fu_idx,
+                    avm_malloc(sb_count * sizeof(*ctx->enabled_fu_idx)));
+
     ctx->alloc_sb_count = sb_count;
   }
 
@@ -2338,6 +2394,7 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   avm_free(ctx->best_filter_control);
   avm_free(ctx->final_filter_control);
   avm_free(ctx->training_filter_control);
+  avm_free(ctx->enabled_fu_idx);
   avm_free(ctx->temp_rec_uv_buf);
   avm_free(ctx->src_cls0);
   avm_free(ctx->src_cls1);

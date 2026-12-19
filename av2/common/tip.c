@@ -589,7 +589,15 @@ static void enc_check_enable_tip_mode(AV2_COMMON *cm) {
   const int sample = cm->tmvp_sample_step;
 
   int count = 0;
-  for (int blk_row = 0; blk_row < mvs_rows; blk_row += sample) {
+  const int sample_rows = (mvs_rows + sample - 1) / sample;
+  const int sample_cols = (mvs_cols + sample - 1) / sample;
+  const int64_t sample_area = (int64_t)sample * sample;
+  const int64_t denom = 100 * sample_area;
+  const int64_t required =
+      (TIP_ENABLE_COUNT_THRESHOLD * (int64_t)mvs_rows * mvs_cols + denom - 1) /
+      denom;
+  int row_index = 0;
+  for (int blk_row = 0; blk_row < mvs_rows; blk_row += sample, ++row_index) {
     for (int blk_col = 0; blk_col < mvs_cols; blk_col += sample) {
       const int tpl_offset = blk_row * mvs_stride + blk_col;
       const TPL_MV_REF *tpl_mvs = tpl_mvs_base + tpl_offset;
@@ -597,13 +605,13 @@ static void enc_check_enable_tip_mode(AV2_COMMON *cm) {
         ++count;
       }
     }
+    if ((int64_t)count >= required) break;
+    const int64_t remaining =
+        (int64_t)(sample_rows - row_index - 1) * sample_cols;
+    if ((int64_t)count + remaining < required) break;
   }
 
-  count *= sample * sample;
-
-  // Percentage of number of blocks with available motion field
-  const int percent = (count * 100) / (mvs_rows * mvs_cols);
-  if (percent < TIP_ENABLE_COUNT_THRESHOLD) {
+  if ((int64_t)count < required) {
     cm->features.tip_frame_mode = TIP_FRAME_DISABLED;
   } else {
     cm->features.tip_frame_mode = TIP_FRAME_AS_REF;

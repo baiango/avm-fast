@@ -3863,7 +3863,32 @@ static double calculate_distortion_improvement(const double *A, int stride,
                                                const int16_t *filter_taps,
                                                int tap_qstep) {
   double del_d = 0;
-  for (int i = 0; i < num_feat; ++i) {
+  int i = 0;
+  // Four independent row dot products share each tap broadcast. Every dot
+  // still accumulates its j terms in order, and row contributions are reduced
+  // into del_d in original i order.
+  for (; i + 4 <= num_feat; i += 4) {
+    const double *row0 = A + (size_t)i * stride;
+    const double *row1 = row0 + stride;
+    const double *row2 = row1 + stride;
+    const double *row3 = row2 + stride;
+    double sum0 = 0;
+    double sum1 = 0;
+    double sum2 = 0;
+    double sum3 = 0;
+    for (int j = 0; j < num_feat; ++j) {
+      const double fj = (double)filter_taps[j];
+      sum0 += row0[j] * fj;
+      sum1 += row1[j] * fj;
+      sum2 += row2[j] * fj;
+      sum3 += row3[j] * fj;
+    }
+    del_d += (sum0 - 2 * b[i] * tap_qstep) * filter_taps[i];
+    del_d += (sum1 - 2 * b[i + 1] * tap_qstep) * filter_taps[i + 1];
+    del_d += (sum2 - 2 * b[i + 2] * tap_qstep) * filter_taps[i + 2];
+    del_d += (sum3 - 2 * b[i + 3] * tap_qstep) * filter_taps[i + 3];
+  }
+  for (; i < num_feat; ++i) {
     // f^T A f.
     double tmp_sum = 0;
     for (int j = 0; j < num_feat; ++j) {

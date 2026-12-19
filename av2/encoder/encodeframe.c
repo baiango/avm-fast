@@ -93,6 +93,73 @@ static void r5_get_lfmt_workers(AV2_COMP *cpi, AVxWorker **workers,
   }
 }
 
+static int r5_run_lfmt_tasks(AVxWorker *workers, int nthreads,
+                             AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) {
+    return hook(ctx, (void *)(intptr_t)0);
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < nthreads; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  int ok = hook(ctx, (void *)(intptr_t)0);
+  for (int i = 1; i < nthreads; ++i) {
+    if (!winterface->sync(&workers[i - 1])) ok = 0;
+  }
+  return ok;
+}
+
+typedef struct R5TileSeedCtx {
+  TileDataEnc *tile_data;
+  const FRAME_CONTEXT *fc;
+  int num_tiles;
+  int num_workers;
+} R5TileSeedCtx;
+
+static int r5_tile_seed_worker(void *data1, void *data2) {
+  R5TileSeedCtx *const ctx = (R5TileSeedCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_workers) return 1;
+  const int begin = (ctx->num_tiles * idx) / ctx->num_workers;
+  const int end = (ctx->num_tiles * (idx + 1)) / ctx->num_workers;
+  for (int t = begin; t < end; ++t) {
+    ctx->tile_data[t].tctx = *ctx->fc;
+  }
+  return 1;
+}
+
+// Starts the first nthreads auxiliary workers of the shared pool on `hook`
+// without waiting for the caller. Returns the number of workers launched.
+static int r5_start_aux_workers(AVxWorker *workers, int nthreads,
+                                AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) return 0;
+  if (nthreads > MAX_NUM_THREADS) nthreads = MAX_NUM_THREADS;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  const int naux = nthreads - 1;
+  for (int i = 0; i < naux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  return naux;
+}
+
+static void r5_join_aux_workers(AVxWorker *workers, int naux) {
+  if (workers == NULL || naux <= 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < naux; ++i) {
+    (void)winterface->sync(&workers[i]);
+  }
+}
+
 #if CONFIG_TUNE_VMAF
 #include "av2/encoder/tune_vmaf.h"
 #endif
@@ -1675,6 +1742,28 @@ void av2_init_tile_data(AV2_COMP *cpi) {
   int tplist_count = 0;
 
   const int num_tiles = tile_rows * tile_cols;
+  int tile_seed_naux = 0;
+  R5TileSeedCtx tile_seed_ctx;
+  AVxWorker *tile_seed_workers = NULL;
+  if (num_tiles >= 2) {
+    AVxWorker *workers = NULL;
+    int nthreads = 0;
+    r5_get_lfmt_workers(cpi, &workers, &nthreads);
+    if (workers != NULL && nthreads > 1) {
+      int naux = nthreads - 1;
+      if (naux > num_tiles) naux = num_tiles;
+      if (naux > 0) {
+        tile_seed_ctx.tile_data = cpi->tile_data;
+        tile_seed_ctx.fc = cm->fc;
+        tile_seed_ctx.num_tiles = num_tiles;
+        tile_seed_ctx.num_workers = naux;
+        tile_seed_naux =
+            r5_start_aux_workers(workers, naux + 1, r5_tile_seed_worker,
+                                 &tile_seed_ctx);
+        tile_seed_workers = workers;
+      }
+    }
+  }
   if (cm->bru.enabled) {
     memset(cm->tiles.tile_active_bitmap, 0, (num_tiles + 7) / 8);
     if (num_tiles == 1) {
@@ -1701,7 +1790,7 @@ void av2_init_tile_data(AV2_COMP *cpi) {
       tile_data->allow_update_cdf = 1;
       tile_data->allow_update_cdf =
           tile_data->allow_update_cdf && !cm->features.disable_cdf_update;
-      tile_data->tctx = *cm->fc;
+      if (tile_seed_naux == 0) tile_data->tctx = *cm->fc;
       tile_info->tile_active_mode = 1;
       // check tile skip
       if (cm->bru.enabled) {
@@ -1732,6 +1821,8 @@ void av2_init_tile_data(AV2_COMP *cpi) {
       }
     }
   }
+  r5_join_aux_workers(tile_seed_workers, tile_seed_naux);
+  (void)tile_seed_ctx;
 }
 
 /*!\brief Encode a superblock row

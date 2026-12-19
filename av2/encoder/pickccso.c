@@ -49,6 +49,8 @@ typedef struct {
   unsigned long training_calls, training_iters, training_skip_filter;
   unsigned long class_lut_calls, copy_calls, filter_calls, dist_calls, blk_calls;
   unsigned long luma_filter_calls, chroma_filter_calls;
+  unsigned long clipping_repairs, clipping_repair_calls;
+  unsigned long clipping_repair_parallel;
   unsigned long band_iters, early_exits, early_exit_band[8];
   unsigned long fused_calls, plain_calls, dual_fused_calls;
   unsigned long class_err_calls, class_err_bo_calls, fold_calls;
@@ -187,6 +189,10 @@ static void ccso_prof_report(void) {
           p->early_exit_band[2], p->early_exit_band[3]);
   fprintf(stderr, "CCSO_PROF total param_search %.1f ms\n",
           p->param_search_us / 1000.0);
+  fprintf(stderr,
+          "CCSO_PROF clipping repair %lu FUs in %lu calls (%lu LFMT)\n",
+          p->clipping_repairs, p->clipping_repair_calls,
+          p->clipping_repair_parallel);
 }
 
 #define CCSO_PROF_START(var)                        \
@@ -2774,6 +2780,39 @@ static AVM_INLINE void fold_lut_edge_clf1(int8_t *filter_offset, int max_band) {
 // Scores training distortion from class statistics for complete non-BRU
 // planes, replacing only filter units whose reconstructed range can clamp an
 // effective LUT offset with the exact pixel-domain distortion.
+typedef struct {
+  CcsoCtx *ctx;
+  const int8_t *filter_offset;
+  const int *repair_idx;
+  int repair_count;
+  int nhfb;
+  int blk_log2_x;
+  int blk_log2_y;
+  int width;
+  int height;
+  int hscale;
+  int vscale;
+  int max_val;
+} CcsoRepairArg;
+
+static INLINE void ccso_repair_clipped_fu(const CcsoRepairArg *arg, int idx) {
+  CcsoCtx *ctx = arg->ctx;
+  const int fu = arg->repair_idx[idx];
+  const int y = (fu / arg->nhfb) << arg->blk_log2_y;
+  const int x = (fu % arg->nhfb) << arg->blk_log2_x;
+  ctx->training_dist_block[fu] = ccso_filter_dist_block(
+      ctx, arg->filter_offset, x, y, arg->blk_log2_y, arg->blk_log2_x,
+      arg->height, arg->width, true, ctx->shift_bits, arg->max_val,
+      arg->hscale, arg->vscale);
+}
+
+static void ccso_repair_clipped_rows(void *argp, int worker, int nthreads) {
+  const CcsoRepairArg *arg = (const CcsoRepairArg *)argp;
+  const int r0 = (int)(((int64_t)arg->repair_count * worker) / nthreads);
+  const int r1 = (int)(((int64_t)arg->repair_count * (worker + 1)) / nthreads);
+  for (int i = r0; i < r1; ++i) ccso_repair_clipped_fu(arg, i);
+}
+
 static bool ccso_stats_distortion_training(const AV2_COMMON *cm, CcsoCtx *ctx,
                                            const MACROBLOCKD *xd,
                                            const int8_t *filter_offset) {
@@ -2793,19 +2832,42 @@ static bool ccso_stats_distortion_training(const AV2_COMMON *cm, CcsoCtx *ctx,
   const int nhfb = s->ccso_nhfb;
   const int blk_log2_x = s->log2_filter_unit_size_x;
   const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int blk_size_y = 1 << blk_log2_y;
   const int hscale = xd->plane[plane].subsampling_x;
   const int vscale = xd->plane[plane].subsampling_y;
   const int width = xd->plane[plane].dst.crop_width;
   const int height = xd->plane[plane].dst.crop_height;
+  int repair_count = 0;
+  int64_t repair_pixels = 0;
   for (int fu = 0; fu < sb_count; ++fu) {
     const int mn = ctx->rec_fu_min[fu];
     const int mx = ctx->rec_fu_max[fu];
     if (mn + min_off >= 0 && mx + max_off <= max_val) continue;
+    ctx->enabled_fu_idx[repair_count++] = fu;
     const int y = (fu / nhfb) << blk_log2_y;
     const int x = (fu % nhfb) << blk_log2_x;
-    ctx->training_dist_block[fu] = ccso_filter_dist_block(
-        ctx, filter_offset, x, y, blk_log2_y, blk_log2_x, height, width, true,
-        ctx->shift_bits, max_val, hscale, vscale);
+    const int hh = AVMMIN(height - y, blk_size_y);
+    const int ww = AVMMIN(width - x, blk_size_x);
+    repair_pixels += (int64_t)hh * ww;
+  }
+  g_ccso_prof.clipping_repairs += (unsigned long)repair_count;
+  if (repair_count > 0) {
+    g_ccso_prof.clipping_repair_calls++;
+    CcsoRepairArg arg = {
+      ctx,        filter_offset, ctx->enabled_fu_idx, repair_count,
+      nhfb,       blk_log2_x,    blk_log2_y,         width,
+      height,     hscale,        vscale,             max_val,
+    };
+    ccso_lfmt_init(ctx);
+    const bool use_parallel = ctx->lfmt_nthreads > 1 && repair_count >= 2 &&
+                              repair_pixels >= 4096;
+    if (use_parallel) {
+      ccso_lfmt_run(ctx, ccso_repair_clipped_rows, &arg);
+      g_ccso_prof.clipping_repair_parallel++;
+    } else {
+      for (int i = 0; i < repair_count; ++i) ccso_repair_clipped_fu(&arg, i);
+    }
   }
   return true;
 }

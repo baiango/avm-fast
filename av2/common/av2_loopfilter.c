@@ -53,6 +53,91 @@ static const int16_t side_thresholds[MAX_SIDE_TABLE] = {
   1589, 1599, 1608, 1618, 1628, 1638, 1648, 1658, 1668, 1678
 };
 
+static const uint16_t filter_q_8bit[256] = {
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    1,    1,    1,    1,    1,    1,    1,
+     1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,
+     1,    1,    1,    1,    1,    2,    2,    2,    2,    2,    2,    2,
+     2,    2,    2,    2,    2,    2,    2,    3,    3,    3,    3,    3,
+     3,    3,    3,    3,    3,    4,    4,    4,    4,    4,    4,    4,
+     4,    5,    5,    5,    5,    5,    5,    6,    6,    6,    6,    6,
+     6,    7,    7,    7,    7,    8,    8,    8,    8,    9,    9,    9,
+     9,   10,   10,   10,   11,   11,   11,   12,   12,   12,   13,   13,
+    13,   14,   14,   15,   15,   16,   16,   17,   17,   18,   18,   19,
+    19,   20,   20,   21,   22,   22,   23,   24,   24,   25,   26,   27,
+    27,   28,   29,   30,   31,   32,   33,   34,   35,   36,   37,   38,
+    39,   40,   41,   43,   44,   45,   47,   48,   49,   51,   52,   54,
+    55,   57,   59,   60,   62,   64,   66,   68,   70,   72,   74,   76,
+    78,   80,   82,   86,   88,   90,   94,   96,   98,  102,  104,  108,
+   110,  114,  118,  120
+};
+static const uint16_t filter_q_10bit[304] = {
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    1,    1,    1,    1,    1,    1,    1,
+     1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,
+     1,    1,    1,    1,    1,    2,    2,    2,    2,    2,    2,    2,
+     2,    2,    2,    2,    2,    2,    2,    3,    3,    3,    3,    3,
+     3,    3,    3,    3,    3,    4,    4,    4,    4,    4,    4,    4,
+     4,    5,    5,    5,    5,    5,    5,    6,    6,    6,    6,    6,
+     6,    7,    7,    7,    7,    8,    8,    8,    8,    9,    9,    9,
+     9,   10,   10,   10,   11,   11,   11,   12,   12,   12,   13,   13,
+    13,   14,   14,   15,   15,   16,   16,   17,   17,   18,   18,   19,
+    19,   20,   20,   21,   22,   22,   23,   24,   24,   25,   26,   27,
+    27,   28,   29,   30,   31,   32,   33,   34,   35,   36,   37,   38,
+    39,   40,   41,   43,   44,   45,   47,   48,   49,   51,   52,   54,
+    55,   57,   59,   60,   62,   64,   66,   68,   70,   72,   74,   76,
+    78,   80,   82,   86,   88,   90,   94,   96,   98,  102,  104,  108,
+   110,  114,  118,  120,  124,  128,  132,  136,  140,  144,  148,  152,
+   156,  160,  164,  172,  176,  180,  188,  192,  196,  204,  208,  216,
+   220,  228,  236,  240,  248,  256,  264,  272,  280,  288,  296,  304,
+   312,  320,  328,  344,  352,  360,  376,  384,  392,  408,  416,  432,
+   440,  456,  472,  480
+};
+static const uint16_t filter_q_12bit[352] = {
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+     0,    0,    0,    0,    0,    1,    1,    1,    1,    1,    1,    1,
+     1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,    1,
+     1,    1,    1,    1,    1,    2,    2,    2,    2,    2,    2,    2,
+     2,    2,    2,    2,    2,    2,    2,    3,    3,    3,    3,    3,
+     3,    3,    3,    3,    3,    4,    4,    4,    4,    4,    4,    4,
+     4,    5,    5,    5,    5,    5,    5,    6,    6,    6,    6,    6,
+     6,    7,    7,    7,    7,    8,    8,    8,    8,    9,    9,    9,
+     9,   10,   10,   10,   11,   11,   11,   12,   12,   12,   13,   13,
+    13,   14,   14,   15,   15,   16,   16,   17,   17,   18,   18,   19,
+    19,   20,   20,   21,   22,   22,   23,   24,   24,   25,   26,   27,
+    27,   28,   29,   30,   31,   32,   33,   34,   35,   36,   37,   38,
+    39,   40,   41,   43,   44,   45,   47,   48,   49,   51,   52,   54,
+    55,   57,   59,   60,   62,   64,   66,   68,   70,   72,   74,   76,
+    78,   80,   82,   86,   88,   90,   94,   96,   98,  102,  104,  108,
+   110,  114,  118,  120,  124,  128,  132,  136,  140,  144,  148,  152,
+   156,  160,  164,  172,  176,  180,  188,  192,  196,  204,  208,  216,
+   220,  228,  236,  240,  248,  256,  264,  272,  280,  288,  296,  304,
+   312,  320,  328,  344,  352,  360,  376,  384,  392,  408,  416,  432,
+   440,  456,  472,  480,  496,  512,  528,  544,  560,  576,  592,  608,
+   624,  640,  656,  688,  704,  720,  752,  768,  784,  816,  832,  864,
+   880,  912,  944,  960,  992, 1024, 1056, 1088, 1120, 1152, 1184, 1216,
+  1248, 1280, 1312, 1376, 1408, 1440, 1504, 1536, 1568, 1632, 1664, 1728,
+  1760, 1824, 1888, 1920
+};
+
 // Function obtains q_threshold from the quantization index.
 int df_quant_from_qindex(int q_index, int bit_depth) {
   int qstep = ROUND_POWER_OF_TWO(av2_ac_quant_QTX(q_index, 0, 0, bit_depth),
@@ -79,9 +164,18 @@ int df_side_from_qindex(int q_index, int bit_depth) {
 uint16_t av2_get_filter_q(const loop_filter_info_n *lfi_n, const int dir_idx,
                           int plane, const MB_MODE_INFO *mbmi, int bit_depth) {
   const int current_q_index = mbmi->final_qindex_ac[plane];
-
-  return df_quant_from_qindex(
-      current_q_index + lfi_n->q_thr_q_offset[plane][dir_idx], bit_depth);
+  const int q_index =
+      current_q_index + lfi_n->q_thr_q_offset[plane][dir_idx];
+  if (q_index >= 0) {
+    if (bit_depth == AVM_BITS_8) {
+      if (q_index <= MAXQ_8_BITS) return filter_q_8bit[q_index];
+    } else if (bit_depth == AVM_BITS_10) {
+      if (q_index <= MAXQ_10_BITS) return filter_q_10bit[q_index];
+    } else if (bit_depth == AVM_BITS_12) {
+      if (q_index <= MAXQ_12_BITS) return filter_q_12bit[q_index];
+    }
+  }
+  return df_quant_from_qindex(q_index, bit_depth);
 }
 uint16_t av2_get_filter_side(const loop_filter_info_n *lfi_n, const int dir_idx,
                              int plane, const MB_MODE_INFO *mbmi,
@@ -609,60 +703,67 @@ static TX_SIZE set_lpf_parameters(
                            "can be filtered");
       }
     }
+    const int curr_skipped =
+        mbmi->skip_txfm[plane_type] && is_inter_block(mbmi, tree_type);
     // prepare outer edge parameters. deblock the edge if it's an edge of a TU
-    {
-      const uint32_t curr_q = av2_get_filter_q(&cm->lf_info, edge_dir, plane,
-                                               mbmi, cm->seq_params.bit_depth);
-      const uint32_t curr_side = av2_get_filter_side(
-          &cm->lf_info, edge_dir, plane, mbmi, cm->seq_params.bit_depth);
+    if (coord) {
+      assert(prev_x <= x && prev_y <= y);
+      int pv_row;
+      int pv_col;
+      MB_MODE_INFO **mi_prev_ptr =
+          get_mi_location(cm, scale_horz, scale_vert, prev_x, prev_y, plane,
+                          &pv_row, &pv_col);
+      const MB_MODE_INFO *const mi_prev = mi_prev_ptr[0];
 
-      const int curr_skipped =
-          mbmi->skip_txfm[plane_type] && is_inter_block(mbmi, tree_type);
-      if (coord) {
-        {
-          assert(prev_x <= x && prev_y <= y);
-          int pv_row;
-          int pv_col;
-          MB_MODE_INFO **mi_prev_ptr =
-              get_mi_location(cm, scale_horz, scale_vert, prev_x, prev_y, plane,
-                              &pv_row, &pv_col);
-          const MB_MODE_INFO *const mi_prev = mi_prev_ptr[0];
+      TREE_TYPE prev_tree_type = SHARED_PART;
+      const bool is_prev_sdp_eligible =
+          cm->seq_params.enable_sdp && mi_prev->region_type == INTRA_REGION;
+      // With SDP in inter frames, the tree type of current block can be
+      // different with previous block, so we can't copy the tree type of
+      // current block to previous block, and we need to fetch the tree type
+      // of a previous block.
+      if (is_prev_sdp_eligible) {
+        prev_tree_type = (plane == AVM_PLANE_Y) ? LUMA_PART : CHROMA_PART;
+      }
+      bool prev_tu_edge;
+      tx_info_t prev_tx_info = { 0, 0, TX_PARTITION_NONE, TX_4X4 };
+      int pv_tx_m_partition_size = 0;
+      TX_SIZE pv_ts = get_transform_size(
+          xd, mi_prev, edge_dir, pv_row, pv_col, plane, prev_tree_type,
+          plane_ptr, &prev_tu_edge, &prev_tx_info, &pv_tx_m_partition_size);
 
-          TREE_TYPE prev_tree_type = SHARED_PART;
-          const bool is_prev_sdp_eligible =
-              cm->seq_params.enable_sdp && mi_prev->region_type == INTRA_REGION;
-          // With SDP in inter frames, the tree type of current block can be
-          // different with previous block, so we can't copy the tree type of
-          // current block to previous block, and we need to fetch the tree type
-          // of a previous block.
-          if (is_prev_sdp_eligible) {
-            prev_tree_type = (plane == AVM_PLANE_Y) ? LUMA_PART : CHROMA_PART;
-          }
-          bool prev_tu_edge;
-          tx_info_t prev_tx_info = { 0, 0, TX_PARTITION_NONE, TX_4X4 };
-          int pv_tx_m_partition_size = 0;
-          TX_SIZE pv_ts = get_transform_size(
-              xd, mi_prev, edge_dir, pv_row, pv_col, plane, prev_tree_type,
-              plane_ptr, &prev_tu_edge, &prev_tx_info, &pv_tx_m_partition_size);
+      mi_size_prev = get_remaining_mi_size(mi_prev, &prev_tx_info, edge_dir,
+                                           x, y, plane, prev_tree_type,
+                                           scale_horz, scale_vert);
+      int32_t pv_sub_pu_edge = 0;
+      check_sub_pu_edge(cm, xd, mi_prev, plane, prev_tree_type, scale_horz,
+                        scale_vert, edge_dir, 0, &pv_ts, &pv_sub_pu_edge,
+                        &pv_tx_m_partition_size);
 
-          mi_size_prev = get_remaining_mi_size(mi_prev, &prev_tx_info, edge_dir,
-                                               x, y, plane, prev_tree_type,
-                                               scale_horz, scale_vert);
-          int32_t pv_sub_pu_edge = 0;
-          check_sub_pu_edge(cm, xd, mi_prev, plane, prev_tree_type, scale_horz,
-                            scale_vert, edge_dir, 0, &pv_ts, &pv_sub_pu_edge,
-                            &pv_tx_m_partition_size);
-          const uint32_t pv_q = av2_get_filter_q(
-              &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
-          const uint32_t pv_side = av2_get_filter_side(
-              &cm->lf_info, edge_dir, plane, mi_prev, cm->seq_params.bit_depth);
+      const uint32_t pu_starting_coord = get_pu_starting_cooord(
+          mbmi, plane, tree_type, scale_horz, scale_vert, edge_dir);
+      const bool pu_edge = (coord == pu_starting_coord);
+      // if the current and the previous blocks are skipped,
+      // deblock the edge if the edge belongs to a PU's edge only.
+      if (!curr_skipped || sub_pu_edge || pu_edge) {
+        const uint32_t curr_q = av2_get_filter_q(&cm->lf_info, edge_dir, plane,
+                                                 mbmi, cm->seq_params.bit_depth);
+        const uint32_t curr_side = av2_get_filter_side(
+            &cm->lf_info, edge_dir, plane, mbmi, cm->seq_params.bit_depth);
+        const bool same_final_q =
+            mbmi->final_qindex_ac[plane] == mi_prev->final_qindex_ac[plane];
+        const uint32_t pv_q =
+            same_final_q
+                ? curr_q
+                : av2_get_filter_q(&cm->lf_info, edge_dir, plane, mi_prev,
+                                   cm->seq_params.bit_depth);
+        const uint32_t pv_side =
+            same_final_q
+                ? curr_side
+                : av2_get_filter_side(&cm->lf_info, edge_dir, plane, mi_prev,
+                                      cm->seq_params.bit_depth);
 
-          const uint32_t pu_starting_coord = get_pu_starting_cooord(
-              mbmi, plane, tree_type, scale_horz, scale_vert, edge_dir);
-          const bool pu_edge = (coord == pu_starting_coord);
-          // if the current and the previous blocks are skipped,
-          // deblock the edge if the edge belongs to a PU's edge only.
-
+        if ((curr_q && curr_side) || (pv_q && pv_side)) {
           const BLOCK_SIZE block64_size = get_plane_block_size(
               BLOCK_64X64, plane_ptr->subsampling_x, plane_ptr->subsampling_y);
 
@@ -681,89 +782,86 @@ static TX_SIZE set_lpf_parameters(
             }
           }
 
-          if (((curr_q && curr_side) || (pv_q && pv_side)) &&
-              (!curr_skipped || sub_pu_edge || pu_edge)) {
-            TX_SIZE clipped_ts = ts;
-            if (!plane) {
-              if (((VERT_EDGE == edge_dir) && (width < x + 16)) ||
-                  ((HORZ_EDGE == edge_dir) && (height < y + 16))) {
-                // make sure filtering does not get outside the frame size
-                clipped_ts = AVMMIN(clipped_ts, TX_16X16);
-              }
-            } else {
-              if (((VERT_EDGE == edge_dir) && (width < x + 8)) ||
-                  ((HORZ_EDGE == edge_dir) && (height < y + 8))) {
-                // make sure filtering does not get outside the frame size
-                clipped_ts = AVMMIN(clipped_ts, TX_8X8);
-              }
+          TX_SIZE clipped_ts = ts;
+          if (!plane) {
+            if (((VERT_EDGE == edge_dir) && (width < x + 16)) ||
+                ((HORZ_EDGE == edge_dir) && (height < y + 16))) {
+              // make sure filtering does not get outside the frame size
+              clipped_ts = AVMMIN(clipped_ts, TX_16X16);
             }
-            const TX_SIZE min_ts = AVMMIN(clipped_ts, pv_ts);
-            if (TX_4X4 >= min_ts) {
-              params->filter_length_neg = 4;
-              params->filter_length_pos = 4;
-            } else if (TX_8X8 == min_ts) {
-              if (plane != 0) {
-                if (horz_superblock_edge || vert_tile_edge) {
-                  params->filter_length_neg = 6;
-                  params->filter_length_pos = 8;
-                } else {
-                  params->filter_length_neg = 8;
-                  params->filter_length_pos = 8;
-                }
+          } else {
+            if (((VERT_EDGE == edge_dir) && (width < x + 8)) ||
+                ((HORZ_EDGE == edge_dir) && (height < y + 8))) {
+              // make sure filtering does not get outside the frame size
+              clipped_ts = AVMMIN(clipped_ts, TX_8X8);
+            }
+          }
+          const TX_SIZE min_ts = AVMMIN(clipped_ts, pv_ts);
+          if (TX_4X4 >= min_ts) {
+            params->filter_length_neg = 4;
+            params->filter_length_pos = 4;
+          } else if (TX_8X8 == min_ts) {
+            if (plane != 0) {
+              if (horz_superblock_edge || vert_tile_edge) {
+                params->filter_length_neg = 6;
+                params->filter_length_pos = 8;
               } else {
                 params->filter_length_neg = 8;
                 params->filter_length_pos = 8;
               }
+            } else {
+              params->filter_length_neg = 8;
+              params->filter_length_pos = 8;
+            }
 
-            } else if (TX_16X16 == min_ts) {
-              params->filter_length_neg = 14;
-              params->filter_length_pos = 14;
+          } else if (TX_16X16 == min_ts) {
+            params->filter_length_neg = 14;
+            params->filter_length_pos = 14;
 
-              // No wide filtering for chroma plane
+            // No wide filtering for chroma plane
+            if (plane != 0) {
+              if (horz_superblock_edge || vert_tile_edge) {
+                params->filter_length_neg = 6;
+                params->filter_length_pos = 10;
+              } else {
+                params->filter_length_neg = 10;
+                params->filter_length_pos = 10;
+              }
+            }
+          } else {
+            if (horz_superblock_edge || vert_tile_edge) {
               if (plane != 0) {
-                if (horz_superblock_edge || vert_tile_edge) {
-                  params->filter_length_neg = 6;
-                  params->filter_length_pos = 10;
-                } else {
-                  params->filter_length_neg = 10;
-                  params->filter_length_pos = 10;
-                }
+                params->filter_length_neg = 6;
+                params->filter_length_pos = 10;
+              } else {
+                params->filter_length_neg = 14;
+                params->filter_length_pos = 18;
               }
             } else {
-              if (horz_superblock_edge || vert_tile_edge) {
-                if (plane != 0) {
-                  params->filter_length_neg = 6;
-                  params->filter_length_pos = 10;
-                } else {
-                  params->filter_length_neg = 14;
-                  params->filter_length_pos = 18;
-                }
-              } else {
-                params->filter_length_neg = 18;
-                params->filter_length_pos = 18;
+              params->filter_length_neg = 18;
+              params->filter_length_pos = 18;
 
-                // No wide filtering for chroma plane
+              // No wide filtering for chroma plane
 
-                if (plane != 0) {
-                  params->filter_length_neg = 10;
-                  params->filter_length_pos = 10;
-                }
+              if (plane != 0) {
+                params->filter_length_neg = 10;
+                params->filter_length_pos = 10;
               }
             }
+          }
 
-            // update the level if the current block is skipped,
-            // but the previous one is not
-            params->q_threshold = (curr_q && pv_q) ? (curr_q + pv_q + 1) >> 1
-                                  : (curr_q)       ? (curr_q)
-                                                   : (pv_q);
-            params->side_threshold = curr_side && pv_side
-                                         ? (curr_side + pv_side + 1) >> 1
-                                     : (curr_side) ? (curr_side)
-                                                   : (pv_side);
-            if (sub_pu_edge && !tu_edge) {
-              params->q_threshold >>= SUB_PU_THR_SHIFT;
-              params->side_threshold >>= SUB_PU_THR_SHIFT;
-            }
+          // update the level if the current block is skipped,
+          // but the previous one is not
+          params->q_threshold = (curr_q && pv_q) ? (curr_q + pv_q + 1) >> 1
+                                : (curr_q)       ? (curr_q)
+                                                 : (pv_q);
+          params->side_threshold = curr_side && pv_side
+                                       ? (curr_side + pv_side + 1) >> 1
+                                   : (curr_side) ? (curr_side)
+                                                 : (pv_side);
+          if (sub_pu_edge && !tu_edge) {
+            params->q_threshold >>= SUB_PU_THR_SHIFT;
+            params->side_threshold >>= SUB_PU_THR_SHIFT;
           }
         }
       }
@@ -856,8 +954,9 @@ void av2_filter_block_plane_vert(AV2_COMMON *const cm,
         cur_tx_size = TX_4X4;
       }
 
-      if (!dlk_rd_flag ||
-          !is_vert_tile_boundary(&cm->tiles, mi_col + (x << scale_horz))) {
+      if ((params->filter_length_neg || params->filter_length_pos) &&
+          (!dlk_rd_flag ||
+           !is_vert_tile_boundary(&cm->tiles, mi_col + (x << scale_horz)))) {
         const avm_bit_depth_t bit_depth = cm->seq_params.bit_depth;
         bool is_lossless_current_block = get_lossless_flag(
             cm, curr_x, curr_y, scale_horz, scale_vert, plane, plane_ptr);
@@ -929,30 +1028,26 @@ static int collect_filter_block_plane_horz_tasks(
     const uint32_t mi_col, const int dlk_rd_flag, const int x,
     uint16_t *const dst_ptr, const int dst_stride, const int scale_horz,
     const int scale_vert, const int y_range, HorizLpfTask *tasks) {
-  const int mib_size = cm->mib_size;
-  AV2_DEBLOCKING_PARAMETERS params_buf[MAX_MIB_SIZE];
-  TX_SIZE tx_size_buf[MAX_MIB_SIZE] = { 0 };
-  int mi_size_min_width_buf[MAX_MIB_SIZE] = { 0 };
   uint16_t *p = dst_ptr + x * MI_SIZE;
   uint32_t prev_y =
       (mi_row == 0) ? 0 : ((mi_row - 1) * MI_SIZE) >> scale_vert;
-  AV2_DEBLOCKING_PARAMETERS *params = params_buf;
-  TX_SIZE *tx_size = tx_size_buf;
-  int *mi_size_min_width = mi_size_min_width_buf;
   int count = 0;
 
   for (int y = 0; y < y_range;) {
     const uint32_t curr_x = ((mi_col * MI_SIZE) >> scale_horz) + x * MI_SIZE;
     const uint32_t curr_y = ((mi_row * MI_SIZE) >> scale_vert) + y * MI_SIZE;
+    AV2_DEBLOCKING_PARAMETERS params = { 0 };
+    TX_SIZE tx_size = TX_4X4;
+    int mi_size_min_width = 0;
     uint32_t advance_units;
     TX_SIZE cur_tx_size = TX_4X4;
 
     cur_tx_size = set_lpf_parameters(
-        params, curr_x, prev_y, cm, xd, HORZ_EDGE, curr_x, curr_y, plane,
-        plane_ptr, tx_size, mi_size_min_width, dlk_rd_flag);
+        &params, curr_x, prev_y, cm, xd, HORZ_EDGE, curr_x, curr_y, plane,
+        plane_ptr, &tx_size, &mi_size_min_width, dlk_rd_flag);
     if (cur_tx_size == TX_INVALID) {
-      params->filter_length_neg = 0;
-      params->filter_length_pos = 0;
+      params.filter_length_neg = 0;
+      params.filter_length_pos = 0;
       cur_tx_size = TX_4X4;
     }
 
@@ -971,13 +1066,13 @@ static int collect_filter_block_plane_horz_tasks(
           do_filter = 0;
       }
       if (do_filter && !skip_deblock_lossless &&
-          (params->filter_length_neg || params->filter_length_pos)) {
+          (params.filter_length_neg || params.filter_length_pos)) {
         HorizLpfTask *const t = &tasks[count++];
         t->p = p;
-        t->filter_length_neg = params->filter_length_neg;
-        t->filter_length_pos = params->filter_length_pos;
-        t->q_threshold = params->q_threshold;
-        t->side_threshold = params->side_threshold;
+        t->filter_length_neg = params.filter_length_neg;
+        t->filter_length_pos = params.filter_length_pos;
+        t->q_threshold = params.q_threshold;
+        t->side_threshold = params.side_threshold;
         t->is_lossless_neg = (uint8_t)is_lossless_prev_block;
         t->is_lossless_pos = (uint8_t)is_lossless_current_block;
         t->use_c = (uint8_t)(is_lossless_current_block ||
@@ -986,15 +1081,10 @@ static int collect_filter_block_plane_horz_tasks(
     }
 
     prev_y = curr_y;
-    *tx_size = cur_tx_size;
     advance_units = tx_size_high_unit[cur_tx_size];
     y += advance_units;
     p += advance_units * dst_stride * MI_SIZE;
-    params += advance_units;
-    tx_size += advance_units;
-    mi_size_min_width += advance_units;
   }
-  (void)mib_size;
   return count;
 }
 

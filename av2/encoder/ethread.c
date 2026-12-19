@@ -1368,17 +1368,23 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   dst->comp_rd_stats_idx = src->comp_rd_stats_idx;
   memcpy(dst->comp_rd_stats_buckets, src->comp_rd_stats_buckets,
          sizeof(dst->comp_rd_stats_buckets));
-  memcpy(dst->interintra_luma_cache, src->interintra_luma_cache,
-         sizeof(dst->interintra_luma_cache));
+  // The inter-intra luma predictor cache is only consulted when its validity
+  // mask is nonzero, and build_interintra_intra_pred_cached() short-circuits on
+  // validity before reading the identity fields or pixels. When the seed is
+  // invalid, leave the worker's private payload and stale identity untouched.
   dst->interintra_luma_cache_valid = src->interintra_luma_cache_valid;
-  dst->interintra_cache_row = src->interintra_cache_row;
-  dst->interintra_cache_col = src->interintra_cache_col;
-  dst->interintra_cache_bsize = src->interintra_cache_bsize;
-  dst->interintra_cache_stride = src->interintra_cache_stride;
-  dst->interintra_cache_ctx = src->interintra_cache_ctx;
-  dst->interintra_cache_up = src->interintra_cache_up;
-  dst->interintra_cache_left = src->interintra_cache_left;
-  dst->interintra_cache_dip = src->interintra_cache_dip;
+  if (src->interintra_luma_cache_valid != 0) {
+    memcpy(dst->interintra_luma_cache, src->interintra_luma_cache,
+           sizeof(dst->interintra_luma_cache));
+    dst->interintra_cache_row = src->interintra_cache_row;
+    dst->interintra_cache_col = src->interintra_cache_col;
+    dst->interintra_cache_bsize = src->interintra_cache_bsize;
+    dst->interintra_cache_stride = src->interintra_cache_stride;
+    dst->interintra_cache_ctx = src->interintra_cache_ctx;
+    dst->interintra_cache_up = src->interintra_cache_up;
+    dst->interintra_cache_left = src->interintra_cache_left;
+    dst->interintra_cache_dip = src->interintra_cache_dip;
+  }
   dst->recalc_luma_mc_data = src->recalc_luma_mc_data;
   dst->intrabc_hash_info = src->intrabc_hash_info;
   memcpy(dst->max_mv_context, src->max_mv_context,

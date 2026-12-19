@@ -221,7 +221,8 @@ typedef struct {
   int *lfmt_dgd_iv;
   int *lfmt_dgd_niv;
   size_t lfmt_dgd_alloc_size;
-  int lfmt_dgd_plane;
+  int lfmt_dgd_alloc_slots;
+  int *lfmt_dgd_slot_plane;
   // Per-worker linear-solver temporary storage for fused frame-filter fits.
   double *lfmt_solve_tmpbuf;
   size_t lfmt_solve_tmpbuf_stride;
@@ -3698,36 +3699,48 @@ static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
   rsc->lfmt_dgd_niv[idx] = out_n;
 }
 
-// Allocates per-worker copies of the current plane of the reconstructed frame.
-// The pixel copy itself is deferred to each worker's first use. Capacity is
-// kept across planes and reused whenever it is large enough.
-static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
-  if (rsc->lfmt_dgd_plane == rsc->plane) return;
+// Allocates per-worker copies of the current plane of the reconstructed frame
+// for the active cost participants only. The pixel copy itself is deferred to
+// each worker's first use. Capacity is kept across planes and reused whenever
+// it is large enough; growth while the plane is unchanged reallocates and
+// resets the stale intervals.
+static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc, int active) {
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
-  const int nthreads = rsc->lfmt_nthreads;
+  assert(active >= 1 && active <= rsc->lfmt_nthreads);
   const int margin = RESTORATION_BORDER_HORZ;
   const int stride = rsc->dgd_stride;
-  const int width = rsc->plane_width;
   const int height = rsc->plane_height;
   const size_t alloc_size =
       (size_t)(height + 2 * margin) * stride * sizeof(uint16_t);
 
   if (alloc_size > rsc->lfmt_dgd_alloc_size) {
-    for (int i = 0; i < nthreads; ++i) {
+    for (int i = 0; i < rsc->lfmt_dgd_alloc_slots; ++i) {
       avm_free(rsc->lfmt_dgd_alloc[i]);
       rsc->lfmt_dgd_alloc[i] = NULL;
       rsc->lfmt_dgd[i] = NULL;
-      uint16_t *alloc;
-      CHECK_MEM_ERROR(cm, alloc, avm_malloc(alloc_size));
-      rsc->lfmt_dgd_alloc[i] = alloc;
+      rsc->lfmt_dgd_niv[i] = 0;
+      rsc->lfmt_dgd_slot_plane[i] = -1;
     }
+    rsc->lfmt_dgd_alloc_slots = 0;
     rsc->lfmt_dgd_alloc_size = alloc_size;
   }
-  for (int i = 0; i < nthreads; ++i) {
-    rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
+  for (int i = rsc->lfmt_dgd_alloc_slots; i < active; ++i) {
+    uint16_t *alloc = NULL;
+    CHECK_MEM_ERROR(cm, alloc, avm_malloc(rsc->lfmt_dgd_alloc_size));
+    rsc->lfmt_dgd_alloc[i] = alloc;
+    rsc->lfmt_dgd[i] = NULL;
     rsc->lfmt_dgd_niv[i] = 0;
+    rsc->lfmt_dgd_slot_plane[i] = -1;
+    rsc->lfmt_dgd_alloc_slots = i + 1;
   }
-  rsc->lfmt_dgd_plane = rsc->plane;
+  for (int i = 0; i < active; ++i) {
+    if (rsc->lfmt_dgd_slot_plane[i] != rsc->plane) {
+      assert(rsc->lfmt_dgd_alloc[i] != NULL);
+      rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
+      rsc->lfmt_dgd_niv[i] = 0;
+      rsc->lfmt_dgd_slot_plane[i] = rsc->plane;
+    }
+  }
 }
 
 // Budget gather launches by non-skipped work: a sparse BRU picture should not
@@ -4703,7 +4716,7 @@ static RdResults lfmt_update_cost_and_weights(
   const int nthreads = active_threads;
   assert(nthreads >= 2 && nthreads <= MAX_NUM_THREADS);
 
-  lfmt_prepare_dgd_copies(rsc);
+  lfmt_prepare_dgd_copies(rsc, active_threads);
 
   const int num_units = (int)rsc->wienerns_stats->size;
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
@@ -5652,7 +5665,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_dgd_iv = NULL;
   rsc->lfmt_dgd_niv = NULL;
   rsc->lfmt_dgd_alloc_size = 0;
-  rsc->lfmt_dgd_plane = -1;
+  rsc->lfmt_dgd_alloc_slots = 0;
+  rsc->lfmt_dgd_slot_plane = NULL;
   rsc->lfmt_solve_tmpbuf = NULL;
   rsc->lfmt_solve_tmpbuf_stride = 0;
   rsc->filter_src = NULL;
@@ -5674,6 +5688,12 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd)));
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_alloc,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_alloc)));
+    CHECK_MEM_ERROR(
+        cm, rsc->lfmt_dgd_slot_plane,
+        avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_slot_plane)));
+    for (int i = 0; i < lfmt_nthreads; ++i) {
+      rsc->lfmt_dgd_slot_plane[i] = -1;
+    }
     CHECK_MEM_ERROR(
         cm, rsc->lfmt_dgd_iv,
         avm_calloc((size_t)lfmt_nthreads * LFMT_DGD_MAX_INTERVALS * 2,
@@ -5705,6 +5725,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_rlbs);
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
+    avm_free(rsc->lfmt_dgd_slot_plane);
     avm_free(rsc->lfmt_dgd_iv);
     avm_free(rsc->lfmt_dgd_niv);
     avm_free(rsc->lfmt_scratch);

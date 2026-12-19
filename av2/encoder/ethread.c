@@ -1987,6 +1987,9 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
 void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                                int c, int cols) {
 #if CONFIG_MULTITHREAD
+  // The final actual block row has no successor consumer: every publication
+  // from it is unobserved.
+  if (r >= tpl_row_mt_sync->rows - 1) return;
   const int nsync = tpl_row_mt_sync->sync_range;
   int cur;
   // Only publish when there are enough encoded blocks for the next row.
@@ -2000,6 +2003,10 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
   }
 
   if (sig) {
+    // A nonterminal progress value below the smallest need any consumer can
+    // register (0 + nsync) cannot release a waiter. Terminal coverage still
+    // publishes above on every predecessor row, including one-column frames.
+    if (c < cols - 1 && cur < nsync) return;
     int *const num_finished_cols = &tpl_row_mt_sync->num_finished_cols[r];
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);

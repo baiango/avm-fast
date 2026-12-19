@@ -196,6 +196,8 @@ typedef struct {
   struct LfmtUnit *lfmt_units;
   int lfmt_units_cap;
   int lfmt_num_units;
+  int (*lfmt_gather_spans)[2];
+  int lfmt_gather_spans_cap;
   // Reused work-prefix and per-slot results for the frame-filter cost pass.
   int64_t *lfmt_cost_prefix;
   int lfmt_cost_prefix_cap;
@@ -334,6 +336,9 @@ typedef struct LfmtJob {
   const WienerNonsepInfo *solve_seed;
   double *solve_tmpbufs;
   size_t solve_tmpbuf_stride;
+  // Statistics-gather ranges: each ticket claims one bounded-weight range.
+  const int (*gather_spans)[2];
+  int num_gather_spans;
   // Statistics-gather work stealing: units are immutable and each writes its
   // own stats slot, so workers pull batches from this cursor in any order.
   DECLARE_ALIGNED(128, int, next_unit);
@@ -3457,21 +3462,13 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
   scratch->wienerns_bank.filter[0].num_classes =
       job->base->wienerns_bank.filter[0].num_classes;
 
-  const int num_units = job->num_units;
-  const int active = job->nthreads;
+  const int num_spans = job->num_gather_spans;
   for (;;) {
-    const int pos = __atomic_load_n(&job->next_unit, __ATOMIC_RELAXED);
-    if (pos >= num_units) break;
-    const int remaining = num_units - pos;
-    // Claim a batch proportional to the remaining units per worker while the
-    // picture is still large, then shrink to single units so the tail is
-    // balanced at one-unit granularity.
-    const int batch =
-        remaining > 2 * active ? (remaining + 2 * active - 1) / (2 * active) : 1;
-    const int begin =
-        __atomic_fetch_add(&job->next_unit, batch, __ATOMIC_RELAXED);
-    if (begin >= num_units) break;
-    const int end = AVMMIN(begin + batch, num_units);
+    const int ticket =
+        __atomic_fetch_add(&job->next_unit, 1, __ATOMIC_RELAXED);
+    if (ticket >= num_spans) break;
+    const int begin = job->gather_spans[ticket][0];
+    const int end = job->gather_spans[ticket][1];
     for (int i = begin; i < end; ++i) {
       const LfmtUnit *unit = &job->units[i];
       scratch->tile_rect = unit->tile_rect;
@@ -3771,6 +3768,62 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   assert(active >= 1);
   job.nthreads = active;
   job.next_unit = 0;
+
+  // Precompute contiguous ranges of bounded accumulated work. Single units
+  // heavier than the bound become indivisible outlier ranges of their own.
+  AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
+  if (job.num_units > rsc->lfmt_gather_spans_cap) {
+    int(*spans)[2];
+    CHECK_MEM_ERROR(cm, spans,
+                    avm_malloc((size_t)job.num_units * sizeof(*spans)));
+    avm_free(rsc->lfmt_gather_spans);
+    rsc->lfmt_gather_spans = spans;
+    rsc->lfmt_gather_spans_cap = job.num_units;
+  }
+  const int64_t target =
+      total_work > 0 ? AVMMAX((int64_t)1, total_work / (3 * active)) : 1;
+  int num_spans = 0;
+  int span_start = 0;
+  int64_t span_weight = 0;
+  for (int i = 0; i < job.num_units; ++i) {
+    const int64_t w = job.units[i].work_weight;
+    if (i == span_start) {
+      if (w > target) {
+        rsc->lfmt_gather_spans[num_spans][0] = i;
+        rsc->lfmt_gather_spans[num_spans][1] = i + 1;
+        ++num_spans;
+        span_start = i + 1;
+        span_weight = 0;
+      } else {
+        span_weight = w;
+      }
+    } else if (w > target) {
+      rsc->lfmt_gather_spans[num_spans][0] = span_start;
+      rsc->lfmt_gather_spans[num_spans][1] = i;
+      ++num_spans;
+      rsc->lfmt_gather_spans[num_spans][0] = i;
+      rsc->lfmt_gather_spans[num_spans][1] = i + 1;
+      ++num_spans;
+      span_start = i + 1;
+      span_weight = 0;
+    } else if (span_weight + w > target) {
+      rsc->lfmt_gather_spans[num_spans][0] = span_start;
+      rsc->lfmt_gather_spans[num_spans][1] = i;
+      ++num_spans;
+      span_start = i;
+      span_weight = w;
+    } else {
+      span_weight += w;
+    }
+  }
+  if (span_start < job.num_units) {
+    rsc->lfmt_gather_spans[num_spans][0] = span_start;
+    rsc->lfmt_gather_spans[num_spans][1] = job.num_units;
+    ++num_spans;
+  }
+  assert(num_spans >= 1 && num_spans <= job.num_units);
+  job.gather_spans = rsc->lfmt_gather_spans;
+  job.num_gather_spans = num_spans;
 
   // Pre-size the stats vector: each worker writes the slot belonging to its
   // RU (by bitstream order), so no concurrent push_back is needed.
@@ -5582,6 +5635,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_units = NULL;
   rsc->lfmt_units_cap = 0;
   rsc->lfmt_num_units = 0;
+  rsc->lfmt_gather_spans = NULL;
+  rsc->lfmt_gather_spans_cap = 0;
   rsc->lfmt_cost_prefix = NULL;
   rsc->lfmt_cost_prefix_cap = 0;
   rsc->lfmt_cost_prefix_valid = 0;
@@ -5657,6 +5712,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
   }
   avm_free(rsc->lfmt_solve_tmpbuf);
   avm_free(rsc->lfmt_units);
+  avm_free(rsc->lfmt_gather_spans);
   avm_free(rsc->lfmt_cost_prefix);
   avm_free(rsc->lfmt_cost_unit_results);
   avm_free(rsc->cost_buf[0]);

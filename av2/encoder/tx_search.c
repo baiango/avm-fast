@@ -47,6 +47,12 @@ typedef struct TxResidualStats {
   int valid;
 } TxResidualStats;
 
+typedef struct TxDomainMoments {
+  int64_t dist;
+  int64_t sse;
+  int valid;
+} TxDomainMoments;
+
 static INLINE void subtract_txb_with_stats(
     MACROBLOCK *x, int plane, BLOCK_SIZE plane_bsize, int blk_col, int blk_row,
     TX_SIZE tx_size, int frame_width, int frame_height,
@@ -353,7 +359,6 @@ static int predict_skip_txfm(const AV2_COMMON *cm, MACROBLOCK *x,
     *dist = pixel_diff_dist(cm, x, 0, 0, 0, bsize, txb_cols, txb_rows, NULL);
   }
 
-  const int64_t mse = *dist / bw / bh;
   // Normalized quantizer takes the transform upscaling factor (8 for tx size
   // smaller than 32) into account.
   const int32_t normalized_dc_q =
@@ -362,14 +367,19 @@ static int predict_skip_txfm(const AV2_COMMON *cm, MACROBLOCK *x,
   const int64_t mse_thresh = (int64_t)normalized_dc_q * normalized_dc_q / 8;
   // For faster early skip decision, use dist to compare against threshold so
   // that quality risk is less for the skip=1 decision. Otherwise, use mse
-  // since the fwd_txfm coeff checks will take care of quality
+  // since the fwd_txfm coeff checks will take care of quality.
   // TODO(any): Use dist to return 0 when skip_txfm_level is 1
-  int64_t pred_err = (txfm_params->skip_txfm_level >= 2) ? *dist : mse;
-  // Predict not to skip when error is larger than threshold.
-  if (pred_err > mse_thresh) return 0;
-  // Return as skip otherwise for aggressive early skip
-  else if (txfm_params->skip_txfm_level >= 2)
+  if (txfm_params->skip_txfm_level >= 2) {
+    // Predict not to skip when error is larger than threshold.
+    if (*dist > mse_thresh) return 0;
+    // Return as skip otherwise for aggressive early skip
     return 1;
+  }
+  // Level one compares floored mse = dist / bw / bh against mse_thresh. For
+  // nonnegative dist and positive power-of-two area A = bw * bh,
+  // floor(dist / A) > T iff dist >= A * (T + 1), so avoid the two divisions.
+  const int64_t area = (int64_t)bw * bh;
+  if (*dist >= area * (mse_thresh + 1)) return 0;
 
   const int max_tx_size = max_predict_sf_tx_size[bsize];
   const int tx_h = tx_size_high[max_tx_size];
@@ -1133,20 +1143,13 @@ static INLINE void recon_intra(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
 }
 
 static unsigned pixel_dist_visible_only(
-    const AV2_COMP *const cpi, const MACROBLOCK *x, const uint16_t *src,
-    const int src_stride, const uint16_t *dst, const int dst_stride,
-    TX_SIZE tx_size, int txb_rows, int txb_cols, int visible_rows,
+    const MACROBLOCK *x, const uint16_t *src, const int src_stride,
+    const uint16_t *dst, const int dst_stride, int visible_rows,
     int visible_cols) {
-  if (txb_rows == visible_rows && txb_cols == visible_cols) {
-    const int tx_bsize = enc_txsize_to_bsize[tx_size];
-    unsigned sse;
-    cpi->fn_ptr[tx_bsize].vf(src, src_stride, dst, dst_stride, &sse);
-    return sse;
-  }
-
+  if (visible_rows <= 0 || visible_cols <= 0) return 0;
   const MACROBLOCKD *xd = &x->e_mbd;
-  uint64_t sse64 = avm_highbd_sse_odd_size(src, src_stride, dst, dst_stride,
-                                           visible_cols, visible_rows);
+  const uint64_t sse64 = (uint64_t)highbd_sse_est(
+      xd, src, src_stride, dst, dst_stride, visible_cols, visible_rows);
   return (unsigned int)ROUND_POWER_OF_TWO(sse64, (xd->bd - 8) * 2);
 }
 
@@ -1166,9 +1169,8 @@ static unsigned pixel_dist(const AV2_COMP *const cpi, const MACROBLOCK *x,
   get_visible_dimensions(xd, plane, blk_col, blk_row, txb_cols, txb_rows,
                          cm->width, cm->height, &visible_cols, &visible_rows);
 
-  return pixel_dist_visible_only(cpi, x, src, src_stride, dst, dst_stride,
-                                 tx_size, txb_rows, txb_cols, visible_rows,
-                                 visible_cols);
+  return pixel_dist_visible_only(x, src, src_stride, dst, dst_stride,
+                                 visible_rows, visible_cols);
 }
 
 static INLINE int64_t dist_block_px_domain(const AV2_COMP *cpi, MACROBLOCK *x,
@@ -1192,20 +1194,25 @@ static INLINE int64_t dist_block_px_domain(const AV2_COMP *cpi, MACROBLOCK *x,
   assert(tx_size_wide_log2[0] == tx_size_high_log2[0]);
 
   DECLARE_ALIGNED(16, uint16_t, recon[MAX_TX_SQUARE]);
+  // Compact reconstruction pitch: 16-byte aligned rows (8 pixels), never less
+  // than the transform width. Fall back to the fixed MAX_TX_SIZE pitch for
+  // layouts the copy/inverse/metric kernels do not accept.
+  const int recon_stride =
+      (bsw >= 4 && (bsw & 3) == 0) ? AVMMAX(8, bsw) : MAX_TX_SIZE;
 
-  avm_highbd_convolve_copy(dst, dst_stride, recon, MAX_TX_SIZE, bsw, bsh);
+  avm_highbd_convolve_copy(dst, dst_stride, recon, recon_stride, bsw, bsh);
 
   const PLANE_TYPE plane_type = get_plane_type(plane);
   TX_TYPE tx_type =
       av2_get_tx_type(xd, plane_type, blk_row, blk_col, tx_size,
                       is_reduced_tx_set_used(&cpi->common, plane_type));
   av2_inverse_transform_block(
-      xd, dqcoeff, plane, tx_type, tx_size, recon, MAX_TX_SIZE, eob,
+      xd, dqcoeff, plane, tx_type, tx_size, recon, recon_stride, eob,
       replace_adst_by_ddt(cpi->common.seq_params.enable_inter_ddt,
                           cpi->common.features.allow_screen_content_tools, xd),
       cpi->common.features.reduced_tx_set_used);
 
-  return 16 * pixel_dist(cpi, x, plane, src, src_stride, recon, MAX_TX_SIZE,
+  return 16 * pixel_dist(cpi, x, plane, src, src_stride, recon, recon_stride,
                          blk_row, blk_col, tx_size);
 }
 
@@ -1235,6 +1242,72 @@ static AVM_INLINE void *cctx_reserve(CctxScratchBuf *buf, int need,
   return buf->ptr;
 }
 
+#if defined(__ARM_NEON)
+static inline int64x2_t cctx_round_pow2_signed_64(int64x2_t v) {
+  const int64x2_t sign = vshrq_n_s64(v, 63);
+  const int64x2_t abs_v = vsubq_s64(veorq_s64(v, sign), sign);
+  const int64x2_t bias = vdupq_n_s64((1 << CCTX_PREC_BITS) >> 1);
+  const int64x2_t r = vshrq_n_s64(vaddq_s64(abs_v, bias), CCTX_PREC_BITS);
+  return vsubq_s64(veorq_s64(r, sign), sign);
+}
+
+static inline int32x4_t cctx_rotate_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
+                                        int32x2_t min_v, int32x2_t max_v) {
+  const int32x2_t a_lo = vget_low_s32(a);
+  const int32x2_t a_hi = vget_high_s32(a);
+  const int32x2_t b_lo = vget_low_s32(b);
+  const int32x2_t b_hi = vget_high_s32(b);
+  int64x2_t lo = vmull_n_s32(a_lo, m0);
+  lo = vmlal_n_s32(lo, b_lo, m1);
+  int64x2_t hi = vmull_n_s32(a_hi, m0);
+  hi = vmlal_n_s32(hi, b_hi, m1);
+  int32x2_t r_lo = vmovn_s64(cctx_round_pow2_signed_64(lo));
+  int32x2_t r_hi = vmovn_s64(cctx_round_pow2_signed_64(hi));
+  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
+  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
+  return vcombine_s32(r_lo, r_hi);
+}
+#endif
+
+// Out-of-place inverse cross-chroma rotation, matching
+// av2_inv_cross_chroma_tx_block() bit for bit while leaving the source
+// dequantized coefficients pristine. Writes every copied coefficient,
+// including the unrotated tails and the CCTX_NONE case.
+static void inverse_cross_chroma_coeffs_to_scratch(
+    const tran_low_t *src_c1, const tran_low_t *src_c2, tran_low_t *dst_c1,
+    tran_low_t *dst_c2, TX_SIZE tx_size, CctxType cctx_type, int bd) {
+  const int ncoeffs = av2_get_max_eob(tx_size);
+  if (cctx_type == CCTX_NONE) {
+    memcpy(dst_c1, src_c1, sizeof(tran_low_t) * ncoeffs);
+    memcpy(dst_c2, src_c2, sizeof(tran_low_t) * ncoeffs);
+    return;
+  }
+  const int angle_idx = cctx_type - CCTX_START;
+  const int m0 = cctx_mtx[angle_idx][0];
+  const int m1 = cctx_mtx[angle_idx][1];
+  int i = 0;
+#if defined(__ARM_NEON)
+  const int32x2_t min_v = vdup_n_s32(-(1 << (7 + bd)));
+  const int32x2_t max_v = vdup_n_s32((1 << (7 + bd)) - 1);
+  for (; i + 4 <= ncoeffs; i += 4) {
+    const int32x4_t c1 = vld1q_s32(src_c1 + i);
+    const int32x4_t c2 = vld1q_s32(src_c2 + i);
+    vst1q_s32(dst_c1 + i, cctx_rotate_2x4(c1, c2, m0, -m1, min_v, max_v));
+    vst1q_s32(dst_c2 + i, cctx_rotate_2x4(c1, c2, m1, m0, min_v, max_v));
+  }
+#endif
+  for (; i < ncoeffs; ++i) {
+    const int64_t tmp0 = (int64_t)m0 * (int64_t)src_c1[i] -
+                         (int64_t)m1 * (int64_t)src_c2[i];
+    const int64_t tmp1 = (int64_t)m1 * (int64_t)src_c1[i] +
+                         (int64_t)m0 * (int64_t)src_c2[i];
+    dst_c1[i] = clamp_value(
+        (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp0, CCTX_PREC_BITS), 8 + bd);
+    dst_c2[i] = clamp_value(
+        (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp1, CCTX_PREC_BITS), 8 + bd);
+  }
+}
+
 // Evaluate U and V distortion jointly for cross chroma component transform
 // search.
 static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
@@ -1247,7 +1320,6 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   const struct macroblockd_plane *const pd_c1 = &xd->plane[AVM_PLANE_U];
   const struct macroblockd_plane *const pd_c2 = &xd->plane[AVM_PLANE_V];
   const uint16_t max_chroma_eob = AVMMAX(p_c1->eobs[block], p_c2->eobs[block]);
-  const int eob_max = av2_get_max_eob(tx_size);
   const int bsw = tx_size_wide[tx_size];
   const int bsh = tx_size_high[tx_size];
   // Scale the transform block index to pixel unit.
@@ -1269,10 +1341,6 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   tran_low_t *tmp_dqcoeff_c2 =
       cctx_reserve(&cctx_scratch.tmp_dqcoeff[1], MAX_TX_SQUARE,
                    sizeof(tran_low_t), 32);
-  memcpy(tmp_dqcoeff_c1, p_c1->dqcoeff + BLOCK_OFFSET(block),
-         sizeof(tran_low_t) * eob_max);
-  memcpy(tmp_dqcoeff_c2, p_c2->dqcoeff + BLOCK_OFFSET(block),
-         sizeof(tran_low_t) * eob_max);
 
   assert(p_c1->eobs[block] > 0);
   assert(cpi != NULL);
@@ -1292,8 +1360,9 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   TX_TYPE tx_type =
       av2_get_tx_type(xd, PLANE_TYPE_UV, blk_row, blk_col, tx_size,
                       is_reduced_tx_set_used(&cpi->common, PLANE_TYPE_UV));
-  av2_inv_cross_chroma_tx_block(tmp_dqcoeff_c1, tmp_dqcoeff_c2, tx_size,
-                                cctx_type, xd->bd);
+  inverse_cross_chroma_coeffs_to_scratch(
+      p_c1->dqcoeff + BLOCK_OFFSET(block), p_c2->dqcoeff + BLOCK_OFFSET(block),
+      tmp_dqcoeff_c1, tmp_dqcoeff_c2, tx_size, cctx_type, xd->bd);
   av2_inverse_transform_block(
       xd, tmp_dqcoeff_c1, AVM_PLANE_U, tx_type, tx_size, recon_c1, MAX_TX_SIZE,
       max_chroma_eob,
@@ -2308,6 +2377,14 @@ static AVM_INLINE bool prune_tx_search_by_pre_rd_check(
   const int pre_rate =
       cost_coeffs(cm, x, plane, block, tx_size, tx_type, CCTX_NONE, txb_ctx,
                   cm->features.reduced_tx_set_used);
+  // The rounded seven-eighths inequality is monotone in the RD cost, and the
+  // distortion below is nonnegative, so testing the rate-only cost first
+  // rejects the same candidates without reading the coefficient arrays for
+  // distortion. Equality falls through to the normal full check.
+  if (pre_rate >= 0) {
+    const int64_t rate_rd = RDCOST(x->rdmult, pre_rate, 0);
+    if (rate_rd - (rate_rd >> 3) > best_rd) return true;
+  }
   int64_t pre_dist, pre_sse;
   dist_block_tx_domain(x, plane, block, tx_size, &pre_dist, &pre_sse);
   // When STX is active, dist_block_tx_domain() only sees the coded primary
@@ -2420,7 +2497,8 @@ static AVM_INLINE bool prune_rectangular_tx_type(
 static AVM_INLINE RD_STATS get_tx_blk_distortion(
     const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block, int blk_row,
     int blk_col, TX_SIZE tx_size, int64_t block_sse, int eob, int dc_only_blk,
-    int fsc_mode_in, int use_transform_domain_distortion) {
+    int fsc_mode_in, int use_transform_domain_distortion,
+    const TxDomainMoments *tx_moments) {
   RD_STATS this_rd_stats;
   av2_invalid_rd_stats(&this_rd_stats);
 
@@ -2462,8 +2540,15 @@ static AVM_INLINE RD_STATS get_tx_blk_distortion(
       // domain distortion. If the energy is mostly captured by the coded
       // coefficients, then it is unlikely that we have overflow issue in
       // inverse transform.
-      dist_block_tx_domain(x, plane, block, tx_size, &this_rd_stats.dist,
-                           &this_rd_stats.sse);
+      if (tx_moments != NULL && tx_moments->valid) {
+        // The post-trellis gate already computed the raw shifted tx-domain
+        // error and SSE for this unchanged coefficient pair.
+        this_rd_stats.dist = tx_moments->dist;
+        this_rd_stats.sse = tx_moments->sse;
+      } else {
+        dist_block_tx_domain(x, plane, block, tx_size, &this_rd_stats.dist,
+                             &this_rd_stats.sse);
+      }
       sse_diff = block_sse - this_rd_stats.sse;
     }
 
@@ -2495,7 +2580,8 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
     int64_t sec_tx_sse_to_be_coded, int64_t best_rd, int64_t ref_best_rd,
     int plane, int block, int stx, int rate_cost,
     int use_transform_domain_distortion, TX_SIZE tx_size,
-    bool skip_pixel_dist_calc_using_tx_dist) {
+    bool skip_pixel_dist_calc_using_tx_dist, TxDomainMoments *tx_moments) {
+  if (tx_moments != NULL) tx_moments->valid = 0;
   if (!skip_pixel_dist_calc_using_tx_dist || eobs_ptr[block] == 0 ||
       best_rd == INT64_MAX || use_transform_domain_distortion)
     return false;
@@ -2512,23 +2598,58 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
     if (tmp_rd > AVMMIN(best_rd, ref_best_rd)) return true;
   }
 
-  // Compute the tx-domain distortion. For 64x64 blocks or when a secondary
-  // transform (stx) is applied, the coded coefficients cover only part of the
-  // transform domain, so the residual energy (block_sse - coded_sse) is added
-  // as a correction. Prune if the resulting RD exceeds the threshold.
-  RD_STATS this_rd_stats;
-  dist_block_tx_domain(x, plane, block, tx_size, &this_rd_stats.dist,
-                       &this_rd_stats.sse);
-  int64_t tx_domain_dist;
-  if (stx != 0 || txsize_sqr_up_map[tx_size] == TX_64X64)
-    tx_domain_dist =
-        this_rd_stats.dist + AVMMAX((block_sse - this_rd_stats.sse), 0);
-  else
-    tx_domain_dist = this_rd_stats.dist;
+  // Stream the squared coefficient error in chunks, applying the same monotone
+  // depth and transform shifts as dist_block_tx_domain() to each partial sum.
+  // With zero uncoded correction the partial distortion is a lower bound, so a
+  // strict RD excess already certifies rejection.
+  const struct macroblock_plane *const p = &x->plane[plane];
+  const int block_offset = BLOCK_OFFSET(block);
+  const tran_low_t *const coeff = p->coeff + block_offset;
+  const tran_low_t *const dqcoeff = p->dqcoeff + block_offset;
+  const int buffer_length = av2_get_max_eob(tx_size);
+  const int bd_shift = 2 * (x->e_mbd.bd - 8);
+  const int64_t bd_round = bd_shift > 0 ? ((int64_t)1 << (bd_shift - 1)) : 0;
+  const int tx_shift = (MAX_TX_SCALE - av2_get_tx_scale(tx_size)) * 2;
+  const int64_t rd_limit = AVMMIN(best_rd, ref_best_rd);
+  int64_t error = 0;
+  const int chunk = 64;
+  for (int i = 0; i < buffer_length; i += chunk) {
+    const int chunk_end = AVMMIN(i + chunk, buffer_length);
+    int64_t chunk_error = 0;
+    for (int j = i; j < chunk_end; ++j) {
+      const int64_t diff = (int64_t)coeff[j] - (int64_t)dqcoeff[j];
+      chunk_error += diff * diff;
+    }
+    error += chunk_error;
+    if (rate_cost >= 0) {
+      const int64_t partial_dist =
+          RIGHT_SIGNED_SHIFT((error + bd_round) >> bd_shift, tx_shift);
+      const int64_t partial_rd = RDCOST(x->rdmult, rate_cost, partial_dist);
+      if (partial_rd > rd_limit) return true;
+    }
+  }
+  // Survivors finish both moments. The depth rounding and transform shift
+  // match av2_highbd_block_error() followed by dist_block_tx_domain().
+  int64_t square = 0;
+  for (int i = 0; i < buffer_length; ++i) {
+    const int64_t c = coeff[i];
+    square += c * c;
+  }
+  const int64_t tx_domain_dist_raw =
+      RIGHT_SIGNED_SHIFT((error + bd_round) >> bd_shift, tx_shift);
+  const int64_t tx_sse =
+      RIGHT_SIGNED_SHIFT((square + bd_round) >> bd_shift, tx_shift);
+  if (tx_moments != NULL) {
+    tx_moments->dist = tx_domain_dist_raw;
+    tx_moments->sse = tx_sse;
+    tx_moments->valid = 1;
+  }
+  int64_t tx_domain_dist = tx_domain_dist_raw;
+  if (stx != 0 || txsize_sqr_up_map[tx_size] == TX_64X64) {
+    tx_domain_dist += AVMMAX(block_sse - tx_sse, 0);
+  }
   const int64_t tx_domain_rd = RDCOST(x->rdmult, rate_cost, tx_domain_dist);
-  if (tx_domain_rd > AVMMIN(best_rd, ref_best_rd)) return true;
-
-  return false;
+  return tx_domain_rd > rd_limit;
 }
 
 // Cap on tx-partition-type sweep in the fast two-pass dry pass. Value 2 =
@@ -2827,17 +2948,18 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
   // terminate early.
   if (RDCOST(x->rdmult, rate_cost, 0) > *best_rd) return INT64_MAX;
 
+  TxDomainMoments tx_domain_moments = { 0, 0, 0 };
   if (prune_tx_type_rd_calc_using_tx_domain_dist(
           x, eobs_ptr, ctx->block_sse, sec_tx_sse_to_be_coded, *best_rd,
           ctx->ref_best_rd, ctx->plane, ctx->block, stx, rate_cost,
           ctx->use_transform_domain_distortion, ctx->tx_size,
-          tx_sf->skip_pixel_dist_calc_using_tx_dist)) {
+          tx_sf->skip_pixel_dist_calc_using_tx_dist, &tx_domain_moments)) {
     return INT64_MAX;
   }
   RD_STATS this_rd_stats = get_tx_blk_distortion(
       cpi, x, ctx->plane, ctx->block, ctx->blk_row, ctx->blk_col, ctx->tx_size,
       ctx->block_sse, eobs_ptr[ctx->block], ctx->dc_only_blk, fsc_mode_in,
-      ctx->use_transform_domain_distortion);
+      ctx->use_transform_domain_distortion, &tx_domain_moments);
 
   this_rd_stats.rate = rate_cost;
 
@@ -3319,33 +3441,6 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
     mb_plane->dqcoeff = orig_dqcoeff;
   }
 }
-
-#if defined(__ARM_NEON)
-static inline int64x2_t cctx_round_pow2_signed_64(int64x2_t v) {
-  const int64x2_t sign = vshrq_n_s64(v, 63);
-  const int64x2_t abs_v = vsubq_s64(veorq_s64(v, sign), sign);
-  const int64x2_t bias = vdupq_n_s64((1 << CCTX_PREC_BITS) >> 1);
-  const int64x2_t r = vshrq_n_s64(vaddq_s64(abs_v, bias), CCTX_PREC_BITS);
-  return vsubq_s64(veorq_s64(r, sign), sign);
-}
-
-static inline int32x4_t cctx_rotate_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
-                                        int32x2_t min_v, int32x2_t max_v) {
-  const int32x2_t a_lo = vget_low_s32(a);
-  const int32x2_t a_hi = vget_high_s32(a);
-  const int32x2_t b_lo = vget_low_s32(b);
-  const int32x2_t b_hi = vget_high_s32(b);
-  int64x2_t lo = vmull_n_s32(a_lo, m0);
-  lo = vmlal_n_s32(lo, b_lo, m1);
-  int64x2_t hi = vmull_n_s32(a_hi, m0);
-  hi = vmlal_n_s32(hi, b_hi, m1);
-  int32x2_t r_lo = vmovn_s64(cctx_round_pow2_signed_64(lo));
-  int32x2_t r_hi = vmovn_s64(cctx_round_pow2_signed_64(hi));
-  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
-  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
-  return vcombine_s32(r_lo, r_hi);
-}
-#endif
 
 #if defined(__ARM_NEON)
 // Rotate the saved U/V cross-chroma transform coefficients into separate
@@ -5172,6 +5267,89 @@ void av2_txfm_rd_in_plane(MACROBLOCK *x, const AV2_COMP *cpi,
   }
 }
 
+static int r4_44_level(void) {
+  static int level = -1;
+  if (level < 0) {
+    const char *const e = getenv("AV2_R4_44");
+    level = e ? atoi(e) : 0;
+    if (level < 0) level = 0;
+  }
+  return level;
+}
+
+static unsigned long long r4_44_eliminated;
+static unsigned long long r4_44_stats_tested;
+static unsigned long long r4_44_false;
+static int r4_44_report_registered;
+static void r4_44_report(void) {
+  fprintf(stderr, "r4_44: eliminated=%llu stats=%llu false=%llu\n",
+          r4_44_eliminated, r4_44_stats_tested, r4_44_false);
+}
+
+static bool r4_44_chroma_proxy_rejects(const AV2_COMP *cpi, MACROBLOCK *x,
+                                       const MB_MODE_INFO *mbmi,
+                                       int64_t budget) {
+  const AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  if (xd->lossless[mbmi->segment_id]) return false;
+  int64_t proxy_dist = 0;
+  int sampled_planes = 0;
+  for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+    const struct macroblockd_plane *const pd = &xd->plane[plane];
+    const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
+        xd, mbmi, plane, pd->subsampling_x, pd->subsampling_y);
+    const int bw = block_size_wide[plane_bsize];
+    const int bh = block_size_high[plane_bsize];
+    int vw = 0, vh = 0;
+    get_visible_dimensions(xd, plane, 0, 0, bw, bh, cm->width, cm->height,
+                           &vw, &vh);
+    if (vw < 4 || vh < 4) continue;
+    const int qw = vw >> 1;
+    const int qh = vh >> 1;
+    if (qw < 4 || qh < 4) continue;
+    int vals[64];
+    int n = 0;
+    const int sstride = x->plane[plane].src.stride;
+    const int dstride = pd->dst.stride;
+    const uint16_t *const src_base = x->plane[plane].src.buf;
+    const uint16_t *const dst_base = pd->dst.buf;
+    for (int qy = 0; qy < 2; ++qy) {
+      for (int qx = 0; qx < 2; ++qx) {
+        const int sx = qx * qw + ((qw - 4) >> 1);
+        const int sy = qy * qh + ((qh - 4) >> 1);
+        if (sx + 4 > vw || sy + 4 > vh) continue;
+        for (int y = 0; y < 4; ++y) {
+          const uint16_t *const s = src_base + (size_t)(sy + y) * sstride + sx;
+          const uint16_t *const d = dst_base + (size_t)(sy + y) * dstride + sx;
+          for (int xx = 0; xx < 4; ++xx) {
+            const int diff = (int)s[xx] - (int)d[xx];
+            vals[n++] = diff < 0 ? -diff : diff;
+          }
+        }
+      }
+    }
+    if (n <= 0) continue;
+    for (int i = 1; i < n; ++i) {
+      const int v = vals[i];
+      int j = i - 1;
+      while (j >= 0 && vals[j] > v) {
+        vals[j + 1] = vals[j];
+        --j;
+      }
+      vals[j + 1] = v;
+    }
+    const int med = vals[(n - 1) >> 1];
+    const int64_t raw = (int64_t)med * med * (int64_t)vw * vh;
+    const int64_t dist8 = ROUND_POWER_OF_TWO(raw, (xd->bd - 8) * 2);
+    proxy_dist += dist8 << 4;
+    sampled_planes++;
+  }
+  if (sampled_planes == 0 || proxy_dist <= 0) return false;
+  if (budget > (INT64_MAX >> 1)) return false;
+  const int64_t proxy_rd = RDCOST(x->rdmult, 0, proxy_dist);
+  return proxy_rd > budget + budget;
+}
+
 int av2_txfm_search(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
                     RD_STATS *rd_stats, RD_STATS *rd_stats_y,
                     RD_STATS *rd_stats_uv, int mode_rate,
@@ -5255,8 +5433,37 @@ int av2_txfm_search(const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
       ref_best_chroma_rd = (ref_best_chroma_rd -
                             AVMMIN(non_skip_txfm_rdcosty, skip_txfm_rdcosty));
     }
+    const int r4_level = r4_44_level();
+    bool r4_44_proxy_reject = false;
+    if (r4_level > 0 && !frame_is_kf_gf_arf(cpi) &&
+        is_inter_block(mbmi, xd->tree_type) &&
+        !xd->lossless[mbmi->segment_id] && ref_best_rd != INT64_MAX &&
+        ref_best_chroma_rd > 0 && ref_best_chroma_rd < ref_best_rd / 10) {
+      if (!r4_44_report_registered) {
+        r4_44_report_registered = 1;
+        atexit(r4_44_report);
+      }
+      r4_44_proxy_reject =
+          r4_44_chroma_proxy_rejects(cpi, x, mbmi, ref_best_chroma_rd);
+      if (r4_44_proxy_reject && r4_level == 1) {
+        r4_44_eliminated++;
+        av2_invalid_rd_stats(rd_stats_uv);
+        return 0;
+      }
+    }
     const int is_cost_valid_uv =
         av2_txfm_uvrd(cpi, x, rd_stats_uv, ref_best_chroma_rd);
+    if (r4_level >= 2 && r4_44_proxy_reject) {
+      r4_44_eliminated++;
+      r4_44_stats_tested++;
+      if (is_cost_valid_uv) {
+        const int64_t exact_rd =
+            RDCOST(x->rdmult, rd_stats_uv->rate, rd_stats_uv->dist);
+        const int64_t exact_skip = RDCOST(x->rdmult, 0, rd_stats_uv->sse);
+        if (AVMMIN(exact_rd, exact_skip) <= ref_best_chroma_rd)
+          r4_44_false++;
+      }
+    }
     if (!is_cost_valid_uv) return 0;
     av2_merge_rd_stats(rd_stats, rd_stats_uv);
   }

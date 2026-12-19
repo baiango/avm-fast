@@ -380,8 +380,9 @@ void av2_tx_cache_store(TxCache *cache, uint64_t key, uint16_t winner,
   }
   for (int p = 0; p < TX_CACHE_PROBE; ++p) {
     const uint32_t slot = (idx + p) & TX_CACHE_MASK;
-    if ((cache->tags[slot] >> TX_CACHE_TAG_FP_BITS) != epoch ||
-        cache->keys[slot] == key) {
+    const uint32_t slot_tag = cache->tags[slot];
+    if ((slot_tag >> TX_CACHE_TAG_FP_BITS) != epoch ||
+        (slot_tag == tag && cache->keys[slot] == key)) {
       cache->keys[slot] = key;
       cache->winners[slot] = winner;
       cache->tags[slot] = tag;

@@ -490,7 +490,8 @@ list(
   "${AVM_ROOT}/av2/encoder/arm/neon/hybrid_fwd_txfm_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/trellis_quant_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/av2_highbd_quantize_neon.c"
-  "${AVM_ROOT}/av2/encoder/arm/neon/pickrst_neon.c")
+  "${AVM_ROOT}/av2/encoder/arm/neon/pickrst_neon.c"
+  "${AVM_ROOT}/av2/encoder/arm/neon/wedge_utils_neon.c")
 
 list(APPEND AVM_AV2_ENCODER_INTRIN_MSA
      "${AVM_ROOT}/av2/encoder/mips/msa/fdct4x4_msa.c"
@@ -514,7 +515,9 @@ list(
   "${AVM_ROOT}/av2/common/arm/reconintra_neon.c"
   "${AVM_ROOT}/av2/common/arm/restoration_neon.c"
   "${AVM_ROOT}/av2/common/arm/stxfm_neon.c"
-  "${AVM_ROOT}/av2/common/cdef_block_neon.c")
+  "${AVM_ROOT}/av2/common/arm/highbd_wiener_convolve_neon.c"
+  "${AVM_ROOT}/av2/common/cdef_block_neon.c"
+  "${AVM_ROOT}/av2/common/arm/highbd_dr_prediction_neon.c")
 
 list(APPEND AVM_AV2_ENCODER_INTRIN_SSE4_2
      "${AVM_ROOT}/av2/encoder/x86/hash_sse42.c")

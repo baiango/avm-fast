@@ -251,6 +251,22 @@ typedef struct AV2LfSafeColCache {
   int next;
 } AV2LfSafeColCache;
 
+static INLINE void safe_col_cache_store(AV2LfSafeColCache *const cache,
+                                        int producer_row, int plane,
+                                        int safe_col) {
+  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
+    if (cache->row[i] == producer_row && cache->plane[i] == plane) {
+      cache->safe_col[i] = safe_col;
+      return;
+    }
+  }
+  const int slot = cache->next;
+  cache->row[slot] = producer_row;
+  cache->plane[slot] = plane;
+  cache->safe_col[slot] = safe_col;
+  cache->next = (slot + 1) & (AV2_LF_SAFE_COL_CACHE_SIZE - 1);
+}
+
 // Encoder-private sync_read with a per-pass cache of the last acquired safe
 // column for each producer row and plane. cur_sb_col is monotonic during a
 // pass, so a cached bound avoids rebuilding the mutex/condvar wait when the
@@ -268,6 +284,15 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
     }
   }
   AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][producer_row];
+  // A first encounter with a row the producer has already advanced past does
+  // not need the mutex or waiter registration RMWs.
+  const int probed_progress =
+      __atomic_load_n(&producer->progress, __ATOMIC_ACQUIRE);
+  const int probed_safe = probed_progress - nsync;
+  if (c <= probed_safe) {
+    safe_col_cache_store(cache, producer_row, plane, probed_safe);
+    return;
+  }
   pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][producer_row];
   pthread_mutex_lock(mutex);
   // Register before the sequentially-consistent progress recheck. The writer
@@ -284,17 +309,7 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
   }
   __atomic_fetch_sub(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
   pthread_mutex_unlock(mutex);
-  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
-    if (cache->row[i] == producer_row && cache->plane[i] == plane) {
-      cache->safe_col[i] = safe_col;
-      return;
-    }
-  }
-  const int slot = cache->next;
-  cache->row[slot] = producer_row;
-  cache->plane[slot] = plane;
-  cache->safe_col[slot] = safe_col;
-  cache->next = (slot + 1) & (AV2_LF_SAFE_COL_CACHE_SIZE - 1);
+  safe_col_cache_store(cache, producer_row, plane, safe_col);
 #else
   (void)lf_sync;
   (void)r;

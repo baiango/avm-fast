@@ -74,6 +74,24 @@
 
 void av2_setup_motion_field_with_workers(AV2_COMMON *cm, AVxWorker *workers,
                                          int nthreads);
+void av2_generate_hash_pyramid_mt(IntraBCHashInfo *intrabc_hash_info,
+                                  const YV12_BUFFER_CONFIG *picture,
+                                  int min_alloc_size, int max_sb_size,
+                                  AVxWorker *workers, int nthreads);
+
+static void r5_get_lfmt_workers(AV2_COMP *cpi, AVxWorker **workers,
+                                int *nthreads) {
+  *workers = NULL;
+  *nthreads = 0;
+  const int lfmt_threads = av2_lfmt_num_workers(cpi);
+  if (lfmt_threads > 1) {
+    AVxWorker *const pool = av2_lfmt_pool_get(cpi, lfmt_threads);
+    if (pool != NULL) {
+      *workers = pool;
+      *nthreads = lfmt_threads;
+    }
+  }
+}
 
 #if CONFIG_TUNE_VMAF
 #include "av2/encoder/tune_vmaf.h"
@@ -2269,8 +2287,12 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     av2_hash_table_create(&intrabc_hash_info->intrabc_hash_table);
     const int min_alloc_size = block_size_wide[mi_params->mi_alloc_bsize];
     const int max_sb_size = (1 << (cm->mib_size_log2 + MI_SIZE_LOG2));
-    av2_generate_hash_pyramid(intrabc_hash_info, cpi->source,
-                              min_alloc_size, max_sb_size);
+    AVxWorker *hash_workers = NULL;
+    int hash_nthreads = 0;
+    r5_get_lfmt_workers(cpi, &hash_workers, &hash_nthreads);
+    av2_generate_hash_pyramid_mt(intrabc_hash_info, cpi->source,
+                                 min_alloc_size, max_sb_size, hash_workers,
+                                 hash_nthreads);
   }
 
   const CommonQuantParams *quant_params = &cm->quant_params;
@@ -2348,10 +2370,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     cm->tmvp_sample_step = -1;
     AVxWorker *mf_workers = NULL;
     int mf_nthreads = 0;
-    const int lfmt_threads = av2_lfmt_num_workers(cpi);
-    if (lfmt_threads > 1 && !cm->seq_params.enable_mv_traj) {
-      mf_workers = av2_lfmt_pool_get(cpi, lfmt_threads);
-      if (mf_workers != NULL) mf_nthreads = lfmt_threads;
+    if (!cm->seq_params.enable_mv_traj) {
+      r5_get_lfmt_workers(cpi, &mf_workers, &mf_nthreads);
     }
     if (mf_workers != NULL) {
       av2_setup_motion_field_with_workers(cm, mf_workers, mf_nthreads);

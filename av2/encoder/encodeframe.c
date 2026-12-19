@@ -58,6 +58,7 @@
 #include "av2/encoder/encodemb.h"
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encodetxb.h"
+#include "av2/encoder/tip_memo.h"
 #include "av2/encoder/ethread.h"
 #include "av2/encoder/extend.h"
 #include "av2/encoder/ml.h"
@@ -753,7 +754,10 @@ static void fill_sms_buf(SimpleMotionDataBufs *data_buf,
   SimpleMotionData *sms_data = av2_get_sms_data_entry(data_buf, mi_row, mi_col,
                                                       bsize, sb_size, sdp_flag);
   sms_data->old_sms = sms_node;
-  if (bsize >= BLOCK_8X8 && bsize != BLOCK_INVALID) {
+
+  // SMS Data is only checked on blocks of size 8x8 or larger by current speed
+  // features, therefore only blocks of size 16x16 or up need to be split here.
+  if (bsize >= BLOCK_16X16 && bsize != BLOCK_INVALID) {
     const BLOCK_SIZE subsize = get_partition_subsize(bsize, PARTITION_SPLIT);
     for (int r_idx = 0; r_idx < SUB_PARTITIONS_SPLIT; r_idx++) {
       assert(bsize < BLOCK_SIZES_ALL);
@@ -826,10 +830,21 @@ static INLINE void init_encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
     } else {
       av2_init_sms_data_bufs(data_bufs);
     }
-    fill_sms_buf(data_bufs, sms_root, mi_row, mi_col, cm->sb_size, cm->sb_size,
-                 0);
-    fill_sms_buf(data_bufs, sms_root, mi_row, mi_col, cm->sb_size, cm->sb_size,
-                 1);
+
+    // The wet pass of the fast two-pass search keeps every old_sms pointer from
+    // the dry pass, so there is nothing to refill.
+    // Inter frames only read the INTRA_REGION ones when inter SDP is searched,
+    // so fill each region only when it can actually be read.
+    if (!preserve_sms_cache) {
+      if (frame_is_intra_only(cm) || cm->seq_params.enable_extended_sdp) {
+        fill_sms_buf(data_bufs, sms_root, mi_row, mi_col, cm->sb_size,
+                     cm->sb_size, INTRA_REGION);
+      }
+      if (!frame_is_intra_only(cm)) {
+        fill_sms_buf(data_bufs, sms_root, mi_row, mi_col, cm->sb_size,
+                     cm->sb_size, MIXED_INTER_INTRA_REGION);
+      }
+    }
   }
   if (x->e_mbd.tree_type == CHROMA_PART) {
     assert(is_bsize_square(x->sb_enc.min_partition_size));
@@ -947,9 +962,10 @@ static AVM_INLINE void perform_two_partition_passes(
   // The transform search result cache is updated by the first pass too, which
   // would then narrow the search of the second pass. It is too large for
   // SB_FIRST_PASS_STATS, so back it up separately here (unit test only).
-  TxCache *const tx_cache = &td->mb.txfm_search_info.tx_result_cache;
+  TxCache *const tx_cache = td->mb.txfm_search_info.tx_result_cache;
   TxCache *tx_cache_backup = NULL;
   if (cpi->sf.tx_sf.use_tx_result_cache) {
+    assert(tx_cache != NULL);
     CHECK_MEM_ERROR(cm, tx_cache_backup, avm_malloc(sizeof(*tx_cache_backup)));
     memcpy(tx_cache_backup, tx_cache, sizeof(*tx_cache_backup));
   }
@@ -1113,10 +1129,8 @@ static AVM_INLINE void perform_two_pass_partition_search(
                           resplit_max_side);
 
   // Second pass. Fast reuses the dry pass's simple motion searches;
-  // conservative starts clean.
-  RD_STATS dummy_rdc;
-  init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row, mi_col, 0,
-                    fast_two_pass);
+  // conservative starts clean. The wet pass runs init_encode_rd_sb() at its
+  // start, so the superblock state is not reset here.
   av2_reset_mbmi(&cm->mi_params, sb_size, mi_row, mi_col);
   av2_reset_simple_motion_tree_partition(sms_root, sb_size);
 
@@ -1161,10 +1175,27 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
   x->e_mbd.sbi->sb_mv_precision = cm->features.fr_mv_precision;
 
   x->sms_bufs = td->sms_bufs;
+  // The motion search memo only serves the superblock it was filled in.
+  x->ms_memo = &td->ms_memo;
+  if (++x->ms_memo->sb_id == 0) {
+    memset(x->ms_memo, 0, sizeof(*x->ms_memo));
+    x->ms_memo->sb_id = 1;
+  }
   x->reuse_inter_mode_cache_type =
       av2_get_erp_reuse_mode_flag(cpi->sf.inter_sf.reuse_erp_mode_flag);
-  init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row, mi_col, 1,
-                    0);
+  // The recursive partition search below runs init_encode_rd_sb() at the start
+  // of each pass. Before that, only the max partition prediction reads what it
+  // sets: the delta q quantizer, used by its motion search and features.
+  const int rd_partition_search =
+      sf->part_sf.partition_search_type != FIXED_PARTITION && !seg_skip &&
+      !cpi->partition_search_skippable_frame &&
+      sf->part_sf.partition_search_type != VAR_BASED_PARTITION;
+  if (!rd_partition_search ||
+      (cm->delta_q_info.delta_q_present_flag &&
+       use_auto_max_partition(cpi, sb_size, mi_row, mi_col))) {
+    init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row, mi_col,
+                      1, 0);
+  }
   const int intra_sdp_enabled = is_sdp_enabled_in_keyframe(cm);
 
   // Encode the superblock
@@ -1348,6 +1379,9 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
       cm->tiles.cols == 1 && cm->tiles.rows == 1) {
     av2_inter_mode_data_fit(tile_data, x->rdmult);
   }
+  // The memo belongs to this thread's superblock; copies of x made outside
+  // this function must not reach it.
+  x->ms_memo = NULL;
 }
 
 static AVM_INLINE void bridge_frame_set_offsets(
@@ -1449,7 +1483,7 @@ static AVM_INLINE void bridge_frame_predict_inter_block(AV2_COMMON *const cm,
 
     enc_build_inter_predictors(cm, xd, plane, xd->mi[0], &orig_dst, 0,
                                xd->plane[plane].width, xd->plane[plane].height,
-                               mi_x, mi_y);
+                               mi_x, mi_y, NULL);
   }
 }
 
@@ -1704,6 +1738,9 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
   AV2EncRowMultiThreadInfo *const enc_row_mt = &mt_info->enc_row_mt;
   AV2EncRowMultiThreadSync *const row_mt_sync = &tile_data->row_mt_sync;
   bool row_mt_enabled = mt_info->row_mt_enabled;
+  // Fork row-mt also runs its pipeline with a single worker; only multiple
+  // workers have a wavefront whose reconstructed area must be respected.
+  td->mb.rowmt_ibc_restrict = row_mt_enabled && mt_info->num_workers > 1;
   MACROBLOCK *const x = &td->mb;
   MACROBLOCKD *const xd = &x->e_mbd;
   const int sb_cols_in_tile = av2_get_sb_cols_in_tile(cm, tile_data->tile_info);
@@ -1876,10 +1913,15 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
         }
         av2_reset_entropy_context(xd, cm->seq_params.sb_size,
                                   av2_num_planes(cm));
-      } else
-        // encode the superblock
+      } else {
+        // Encode the superblock. The TIP unit memo lives for this superblock
+        // only; bridge frames and inactive BRU superblocks build no TIP units.
+        x->tip_unit_hooks =
+            av2_tip_memo_sb_begin(cm, xd->error_info, &td->tip_memo);
         encode_rd_sb(cpi, td, tile_data, tp, tp_chroma, mi_row, mi_col,
                      seg_skip);
+        x->tip_unit_hooks = NULL;
+      }
 
     // Update the top-right context in row_mt coding
     if (tile_data->allow_update_cdf && row_mt_enabled &&
@@ -2069,7 +2111,9 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
   // The transform search result cache is per-thread, so it must not carry
   // results across superblock rows: which rows a given thread encodes depends
   // on the number of threads, which would make the output depend on it too.
-  av2_tx_cache_new_scope(&td->mb.txfm_search_info.tx_result_cache);
+  if (td->mb.txfm_search_info.tx_result_cache != NULL) {
+    av2_tx_cache_new_scope(td->mb.txfm_search_info.tx_result_cache);
+  }
 
   encode_sb_row(cpi, td, this_tile, mi_row, &tok, &tok_chroma);
 
@@ -2115,7 +2159,7 @@ void av2_encode_tile(AV2_COMP *cpi, ThreadData *td, int tile_row,
     av2_cfl_init(&td->mb.e_mbd.cfl, &cm->seq_params);
 
   av2_crc32c_calculator_init(
-      &td->mb.txfm_search_info.mb_rd_record.crc_calculator);
+      &td->mb.txfm_search_info.mb_rd_record->crc_calculator);
 
   for (int mi_row = tile_info->mi_row_start; mi_row < tile_info->mi_row_end;
        mi_row += cm->mib_size) {
@@ -3158,6 +3202,16 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
       check_skip_mode_enabled(cpi) && cpi->oxcf.tool_cfg.enable_skip_mode;
 
   r5_prepare_delta_q_cache(cpi);
+
+  if (cpi->sf.tx_sf.use_tx_result_cache) {
+    if (td->tx_result_cache == NULL) {
+      CHECK_MEM_ERROR(cm, td->tx_result_cache,
+                      avm_calloc(1, sizeof(*td->tx_result_cache)));
+    }
+    x->txfm_search_info.tx_result_cache = td->tx_result_cache;
+  } else {
+    x->txfm_search_info.tx_result_cache = NULL;
+  }
 
   enc_row_mt->sync_read_ptr = av2_row_mt_sync_read_dummy;
   enc_row_mt->sync_write_ptr = av2_row_mt_sync_write_dummy;

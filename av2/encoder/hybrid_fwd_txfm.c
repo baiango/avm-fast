@@ -936,9 +936,10 @@ void av2_init_stxfm_gather_maps(void) {
         stx_gather_4x4[transpose][lw][r] = scan4[lw][r];
       }
       for (int map = 0; map < IST_8x8_SET_SIZE * 3; map++) {
+        const int16_t *mapping = coeff8x8_mapping[coeff8x8_mapping_idx[map]];
         for (int r = 0; r < IST_8x8_WIDTH; r++) {
           stx_gather_8x8[transpose][lw][map][r] =
-              scan8[lw][coeff8x8_mapping[map][r]];
+              scan8[lw][mapping[r]];
         }
       }
     }
@@ -976,8 +977,19 @@ void av2_init_stxfm_gather_maps(void) {
   av2_init_stxfm_packed();
 }
 
-void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
-                   int64_t *sec_tx_sse) {
+// Returns the ist_input_buf slot index [0..IST_INPUT_BUF_SLOTS-1] for the
+// given (set, stx_type) pair. Always returns 0 for 4x4 blocks (single slot).
+static inline int ist_input_buf_index(const TxfmParam *txfm_param,
+                                      SEC_TX_TYPE stx_type, int sb_size) {
+  return sb_size == 8
+             ? coeff8x8_mapping_idx[txfm_param->sec_tx_set * (STX_TYPES - 1) +
+                                    (stx_type - 1)]
+             : 0;
+}
+
+void av2_fwd_stxfm(struct macroblock_plane *p, tran_low_t *coeff,
+                   TxfmParam *txfm_param, int64_t *sec_tx_sse,
+                   int *ist_buf_filled) {
   const SEC_TX_TYPE stx_type = txfm_param->sec_tx_type;
 
   const int width = tx_size_wide[txfm_param->tx_size] <= 32
@@ -993,7 +1005,7 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
     PREDICTION_MODE mode = 0, mode_t = 0;
     const int log2width = tx_size_wide_log2[txfm_param->tx_size];
     const int sb_size = (width >= 8 && height >= 8) ? 8 : 4;
-    tran_low_t buf0[64], buf1[64];
+    tran_low_t buf1[64];
     int8_t transpose = 0;
     mode = AVMMIN(intra_mode, SMOOTH_H_PRED);
     if ((mode == H_PRED) || (mode == D157_PRED) || (mode == D67_PRED) ||
@@ -1011,21 +1023,27 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
             transpose, txfm_param->sec_tx_set, stx_type);
     for (int i = 0; i < height; i++) {
       for (int j = 0; j < width; j++) {
-        fprintf(stderr, "%d,", coeff[i * width + j]);
+        fprintf(stderr, "%d,", p->temp_coeff[i * width + j]);
       }
       fprintf(stderr, "\n");
     }
 #endif  // STX_COEFF_DEBUG
     const int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
-    const int16_t *gather;
-    if (sb_size == 8) {
-      const int map_idx = txfm_param->sec_tx_set * 3 + stx_type - 1;
-      gather = stx_gather_8x8[transpose][log2width - 2][map_idx];
-    } else {
-      gather = stx_gather_4x4[transpose][log2width - 2];
-    }
-    for (int r = 0; r < reduced_width; r++) {
-      buf0[r] = coeff[gather[r]];
+    const int ist_slot_idx = ist_input_buf_index(txfm_param, stx_type, sb_size);
+    tran_low_t *const buf0 = p->ist_input_buf[ist_slot_idx];
+    if (ist_buf_filled == NULL || ist_buf_filled[ist_slot_idx] == 0) {
+      const int16_t *gather;
+      if (sb_size == 8) {
+        const int map_idx = txfm_param->sec_tx_set * 3 + stx_type - 1;
+        gather = stx_gather_8x8[transpose][log2width - 2][map_idx];
+      } else {
+        gather = stx_gather_4x4[transpose][log2width - 2];
+      }
+      const tran_low_t *const src = p->temp_coeff;
+      for (int r = 0; r < reduced_width; r++) {
+        buf0[r] = src[gather[r]];
+      }
+      if (ist_buf_filled != NULL) ist_buf_filled[ist_slot_idx] = 1;
     }
     const int st_size_class =
         (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)

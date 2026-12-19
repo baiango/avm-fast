@@ -541,10 +541,10 @@ void av2_reset_pmc(PICK_MODE_CONTEXT *ctx) {
 }
 
 void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
+  (void)num_planes;
   if (ctx == NULL) return;
   // Callers clear their owning PC_TREE slots after this returns; no observer
   // reads these pointers again once ctx is about to be released.
-  (void)num_planes;
 
   const bool maps_inline =
       ctx->num_4x4_blk <= 16 && ctx->num_4x4_blk_chroma <= 16;
@@ -916,7 +916,8 @@ void av2_free_sms_tree(ThreadData *td) {
 }
 
 void av2_setup_sms_bufs(AV2_COMMON *cm, ThreadData *td) {
-  CHECK_MEM_ERROR(cm, td->sms_bufs, avm_malloc(sizeof(*td->sms_bufs)));
+  // Zeroed so the stamps and the counters all start at generation 0.
+  CHECK_MEM_ERROR(cm, td->sms_bufs, avm_calloc(1, sizeof(*td->sms_bufs)));
 }
 
 void av2_free_sms_bufs(ThreadData *td) {

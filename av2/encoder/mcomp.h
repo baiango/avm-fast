@@ -483,7 +483,7 @@ typedef struct {
 } JOINT_AMVDNEWMV_STATS;
 
 int opfl_refine_fullpel_mv_one_sided(
-    const AV2_COMMON *cm, MACROBLOCKD *xd,
+    const AV2_COMMON *cm, MACROBLOCK *x, MACROBLOCKD *xd,
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, MB_MODE_INFO *mbmi,
     const FULLPEL_MV *const smv, int_mv *mv_refined, BLOCK_SIZE bsize);
 
@@ -494,6 +494,7 @@ int joint_mvd_search(const AV2_COMMON *const cm, MACROBLOCKD *xd,
                      unsigned int *sse1, int ref_idx, MV *other_mv,
                      MV *best_other_mv, uint16_t *second_pred,
                      InterPredParams *inter_pred_params,
+                     JointMvdPredCache *pred_cache,
                      int_mv *last_mv_search_list);
 
 // motion search for 2/4/8 pel precision for joint MVD coding
@@ -503,7 +504,8 @@ int low_precision_joint_mvd_search(const AV2_COMMON *const cm, MACROBLOCKD *xd,
                                    int *distortion, unsigned int *sse1,
                                    int ref_idx, MV *other_mv, MV *best_other_mv,
                                    uint16_t *second_pred,
-                                   InterPredParams *inter_pred_params);
+                                   InterPredParams *inter_pred_params,
+                                   JointMvdPredCache *pred_cache);
 
 // motion search for near_new and new_near mode when adaptive MVD resolution is
 // applied
@@ -520,7 +522,8 @@ int av2_joint_amvd_motion_search(const AV2_COMMON *const cm, MACROBLOCKD *xd,
                                  int *distortion, unsigned int *sse1,
                                  int ref_idx, MV *other_mv, MV *best_other_mv,
                                  uint16_t *second_pred,
-                                 InterPredParams *inter_pred_params);
+                                 InterPredParams *inter_pred_params,
+                                 JointMvdPredCache *pred_cache);
 
 void av2_make_default_subpel_ms_params(SUBPEL_MOTION_SEARCH_PARAMS *ms_params,
                                        const struct AV2_COMP *cpi,
@@ -778,6 +781,58 @@ static INLINE void init_mv_cost_params(MV_COST_PARAMS *mv_cost_params,
                     is_ibc_cost, NULL);
 }
 
+// Encoder-side IntraBC DV check. On top of the normative av2_is_dv_valid() it
+// applies, when row-mt is active, the limit of what the row-mt wavefront
+// guarantees to be reconstructed (the decoder is sequential and has no such
+// limit, so every DV accepted here is also legal for the decoder).
+//
+// av2_row_mt_sync_read() with sync_range == 1 starts SB (r, c) of a tile only
+// once SB c + 1 of row r - 1 is finished, and that SB itself started only after
+// SB c + 2 of row r - 2 was finished, etc. Hence rows above are guaranteed
+// reconstructed up to (excluding) SB column c + d + 1 for the row at distance
+// d >= 1; SB row r itself is covered by the normative rules (previous SBs of
+// the same thread / is_mi_coded within the SB).
+static INLINE int rowmt_dv_ready(const MV dv, const MACROBLOCKD *xd, int mi_row,
+                                 int mi_col, BLOCK_SIZE bsize,
+                                 int mib_size_log2) {
+  const TileInfo *const tile = &xd->tile;
+  const int sb_log2 = MI_SIZE_LOG2 + mib_size_log2;
+  const int off_col = dv.col & 7, off_row = dv.row & 7;
+  // Source area in tile-relative luma pixels. The right/bottom edges include
+  // the sub-pel interpolation border and 2 more pixels for a possible
+  // half-pel chroma position (1 chroma pixel, 4:2:0).
+  const int y_top = (mi_row - tile->mi_row_start) * MI_SIZE + (dv.row >> 3) -
+                    (off_row ? IBC_TOP_INTERP_BORDER : 0);
+  const int y_bot = (mi_row - tile->mi_row_start) * MI_SIZE +
+                    block_size_high[bsize] + (dv.row >> 3) +
+                    (off_row ? IBC_BOTTOM_INTERP_BORDER : 0) + 2;
+  const int x_right = (mi_col - tile->mi_col_start) * MI_SIZE +
+                      block_size_wide[bsize] + (dv.col >> 3) +
+                      (off_col ? IBC_RIGHT_INTERP_BORDER : 0) + 2;
+  const int cur_sb_row = (mi_row - tile->mi_row_start) >> mib_size_log2;
+  const int cur_sb_col = (mi_col - tile->mi_col_start) >> mib_size_log2;
+  if ((y_top >> sb_log2) >= cur_sb_row) return 1;
+  // The part of the source closest to the current SB row binds.
+  const int src_sb_row = AVMMIN((y_bot - 1) >> sb_log2, cur_sb_row - 1);
+  const int d = cur_sb_row - src_sb_row;
+  return x_right <= ((cur_sb_col + d + 1) << sb_log2);
+}
+
+static INLINE int av2_enc_is_dv_valid(const MV dv, const AV2_COMMON *cm,
+                                      const MACROBLOCKD *xd, int mi_row,
+                                      int mi_col, BLOCK_SIZE bsize,
+                                      int mib_size_log2) {
+  const MACROBLOCK *const x =
+      (const MACROBLOCK *)((const char *)xd - offsetof(MACROBLOCK, e_mbd));
+  // rowmt_dv_ready() is cheaper than av2_is_dv_valid(), so it runs first. It
+  // only checks what av2_is_dv_valid() does not: a source outside the tile can
+  // give any result there, as av2_is_dv_valid() rejects it anyway.
+  if (x->rowmt_ibc_restrict &&
+      !rowmt_dv_ready(dv, xd, mi_row, mi_col, bsize, mib_size_log2))
+    return 0;
+  return av2_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize, mib_size_log2);
+}
+
 // Check if the MV is valid for IBC mode
 static INLINE int is_sub_pel_bv_valid(const MV dv, const AV2_COMMON *cm,
                                       const MACROBLOCKD *xd, int mi_row,
@@ -788,7 +843,8 @@ static INLINE int is_sub_pel_bv_valid(const MV dv, const AV2_COMMON *cm,
   return av2_is_fullmv_in_range(full_pel_mv_limits, get_fullmv_from_mv(&dv),
                                 pb_mv_precision) &&
          av2_is_subpelmv_in_range(sub_pel_mv_limits, dv) &&
-         av2_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize, cm->mib_size_log2);
+         av2_enc_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize,
+                             cm->mib_size_log2);
 }
 
 // Returns the cost for signaling the index of compound weighted prediction

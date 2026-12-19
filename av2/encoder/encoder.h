@@ -1740,12 +1740,27 @@ typedef struct ThreadData {
   uint16_t *tmp_pred_bufs;
   // Buffer used for upsampled prediction.
   uint16_t *upsample_pred;
+  // TIP unit memo of this thread (see tip_memo.h), allocated on first use; its
+  // cache is set in mb.tip_unit_hooks while a superblock is encoded.
+  struct TipUnitMemo *tip_memo;
+  // Buffer of mb.joint_mvd_pred.
+  uint16_t *joint_mvd_pred_buf;
+  // Scratch for the CCTX search.
+  tran_low_t *cctx_scratch;
+  // Scratch for the CCTX joint UV reconstruction.
+  uint16_t *cctx_recon;
+  // Scratch for the one-sided OPFL MV refinement.
+  int16_t *omvs_scratch;
+  // Results of this thread's motion searches in the current superblock.
+  MotionSearchMemo ms_memo;
   int intrabc_used;
   int deltaq_used;
   FRAME_CONTEXT *tctx;
   MB_MODE_INFO_EXT *mbmi_ext;
   // Buffer used to store quantized and dequantized transform coefficients.
   coeff_info *coef_info;
+  // Scratch dqcoeff buffer used by search_tx_type().
+  tran_low_t *dqcoeff_buf;
   PICK_MODE_CONTEXT *firstpass_ctx;
   VP128x128 *vt128x128;
   VP64x64 *vt64x64;
@@ -1763,7 +1778,40 @@ typedef struct ThreadData {
   DECLARE_ALIGNED(32, tran_low_t, tpl_qcoeff[256]);
   DECLARE_ALIGNED(32, tran_low_t, tpl_dqcoeff[256]);
   DECLARE_ALIGNED(32, tran_low_t, tpl_best_coeff[256]);
+  // Per-thread MV / IntraBC shell cost tables (NUM_MV_PRECISIONS rows each).
+  // Workers share cpi->td's tables read-only when cost_upd_freq.mv ==
+  // COST_UPD_OFF and lazily allocate private tables otherwise.
+  MvJointShellCost *nmv_joint_shell_cost;
+  MvJointShellCost *dv_joint_shell_cost;
+  // Per-thread transform search result cache, lazily allocated when
+  // TX_SPEED_FEATURES::use_tx_result_cache is enabled.
+  TxCache *tx_result_cache;
+  // Per-thread block-level transform RD hash record.
+  MB_RD_RECORD *mb_rd_record;
+  // Per-thread winner mode stats buffer (MAX_WINNER_MODE_COUNT entries).
+  WinnerModeStats *winner_mode_stats;
+  // Per-thread 32-byte-aligned plane scratch buffers (src_diff and temp_coeff).
+  int16_t *src_diff_buf;
+  int32_t *temp_coeff_buf;
 } ThreadData;
+
+static AVM_INLINE void av2_alloc_dv_joint_shell_cost(AV2_COMMON *cm,
+                                                     ThreadData *td) {
+  if (td->dv_joint_shell_cost == NULL) {
+    CHECK_MEM_ERROR(cm, td->dv_joint_shell_cost,
+                    (MvJointShellCost *)avm_calloc(
+                        NUM_MV_PRECISIONS, sizeof(*td->dv_joint_shell_cost)));
+  }
+  td->mb.dv_costs.dv_joint_shell_cost = td->dv_joint_shell_cost;
+}
+
+static AVM_INLINE void av2_bind_plane_scratch_bufs(ThreadData *td) {
+  assert(td->src_diff_buf != NULL && td->temp_coeff_buf != NULL);
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    td->mb.plane[p].src_diff = td->src_diff_buf + (size_t)p * MAX_SB_SQUARE;
+    td->mb.plane[p].temp_coeff = td->temp_coeff_buf + (size_t)p * MAX_TX_SQUARE;
+  }
+}
 
 struct EncWorkerData;
 
@@ -2418,6 +2466,29 @@ static const int enc_txsize_to_bsize[TX_SIZES_ALL] = {
 };
 
 /*!\endcond */
+
+/*!
+ * \brief Scratch buffers of the GDF rate-distortion search.
+ */
+typedef struct {
+  /*! Squared error of the block before filtering */
+  int64_t *rec_pic_error;
+  /*! Squared error of the block after filtering, per scale and QP candidate */
+  int64_t *flg_pic_error[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
+  /*! Single allocation that all flg_pic_error arrays point into */
+  int64_t *flg_pic_error_buf;
+  /*! 1 if the block lies in an inactive area and cannot use GDF */
+  int *bru_skip_blk;
+  /*! Blocks in the order their on/off flags are coded */
+  int *block_ids;
+  /*! On/off flags of the candidate being evaluated */
+  int *block_flags;
+  /*! Number of entries allocated for each array */
+  int alloc_block_num;
+} GdfRdoBuffers;
+
+/*!\brief Frees the GDF rate-distortion search buffers */
+void av2_gdf_rdo_buffers_free(GdfRdoBuffers *bufs);
 
 /*!
  * \brief Top level encoder structure.
@@ -3163,6 +3234,11 @@ typedef struct AV2_COMP {
    * freed at encoder close).
    */
   CcsoCtx ccso_ctx;
+  /*!
+   * GDF rate-distortion search buffers (allocated on first use, freed at
+   * encoder close).
+   */
+  GdfRdoBuffers gdf_rdo_bufs;
   /*!
    * distortion between source and ccso input at sb level
    */

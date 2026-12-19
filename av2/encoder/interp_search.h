@@ -93,6 +93,31 @@ typedef struct {
   int intra_mpm_cap;
 } DryPassCfg;
 
+/*!\brief Candidate fields an interpolation filter stats entry does not
+ * record. Together with the stats key they tell that a search was for the same
+ * candidate as the BAWP option that follows it in
+ * handle_single_inter_prediction(), apart from the chroma BAWP flag. */
+typedef struct {
+  /*! \brief Prediction mode. */
+  int mode;
+  /*! \brief Reference MV indices. */
+  int ref_mv_idx[2];
+  /*! \brief MV precision. */
+  int pb_mv_precision;
+  /*! \brief Motion mode. */
+  int motion_mode;
+  /*! \brief Whether inter-intra is used. */
+  int interintra;
+  /*! \brief AMVD flag. */
+  int use_amvd;
+  /*! \brief Refinemv flag. */
+  int refinemv_flag;
+  /*! \brief CWP index. */
+  int cwp_idx;
+  /*! \brief Skip mode. */
+  int skip_mode;
+} INTERP_STATS_CAND;
+
 /*!\brief Miscellaneous arguments for inter mode search.
  */
 typedef struct {
@@ -215,6 +240,12 @@ typedef struct {
                                     [MAX_INTERP_FILTER_STATS];
   /*! Number of valid entries in each interp_filter_stats_by_ref list. */
   uint8_t interp_filter_stats_ref_count[SINGLE_REF_FRAMES];
+  /*! \brief Index of the interp_filter_stats entry the last interpolation
+   * filter search saved, or -1 if that search saved none. */
+  int last_saved_interp_stats_idx;
+  /*! \brief The candidate that search was for (the fields outside the
+   * stats entry). */
+  INTERP_STATS_CAND last_saved_interp_cand;
 } HandleInterModeArgs;
 
 /*!\cond */

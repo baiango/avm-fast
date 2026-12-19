@@ -307,6 +307,7 @@ static int64_t intra_model_yrd(const AV2_COMP *const cpi, MACROBLOCK *const x,
   // each row or column. When the block is a single transform block with no
   // blended/filtered prediction, evaluate the exact model SSE from source
   // moments without writing the prediction buffer.
+  x->intra_y_pred_avail = 0;
   const PREDICTION_MODE pred_mode = mbmi->mode;
   int use_moments =
       (pred_mode == V_PRED || pred_mode == H_PRED) &&
@@ -421,6 +422,8 @@ static int64_t intra_model_yrd(const AV2_COMP *const cpi, MACROBLOCK *const x,
         }
       }
     }
+    // The prediction buffer now holds the luma prediction for this mode.
+    x->intra_y_pred_avail = 1;
     // RD estimation.
     model_rd_sb_fn[MODELRD_TYPE_INTRA](
         cpi, bsize, x, xd, 0, 0, &this_rd_stats.rate, &this_rd_stats.dist,

@@ -14,6 +14,7 @@
 #define AVM_AV2_ENCODER_HYBRID_FWD_TXFM_H_
 
 #include "config/avm_config.h"
+#include "av2/encoder/block.h"
 
 #include "av2/common/av2_txfm.h"
 
@@ -74,8 +75,9 @@ void fwd_transform_1d_c(const int *src, int *dst, int shift, int line,
                         int skip_line, int zero_line, const int tx_type_index,
                         const int size_index);
 
-void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
-                   int64_t *sec_tx_sse);
+void av2_fwd_stxfm(struct macroblock_plane *p, tran_low_t *coeff,
+                   TxfmParam *txfm_param, int64_t *sec_tx_sse,
+                   int *ist_buf_filled);
 
 // Precompute the IST gather/scatter offsets once at encoder initialization.
 void av2_init_stxfm_gather_maps(void);

@@ -513,20 +513,17 @@ static int64_t pick_interintra_wedge(const AV2_COMP *const cpi,
                                      const MACROBLOCK *const x,
                                      const BLOCK_SIZE bsize,
                                      const uint16_t *const p0,
-                                     const uint16_t *const p1) {
+                                     const uint16_t *const p1,
+                                     const int16_t *const residual1) {
   const MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   assert(av2_is_wedge_used(bsize));
   assert(cpi->common.features.enabled_motion_modes & (1 << INTERINTRA));
 
-  const struct buf_2d *const src = &x->plane[0].src;
   const int bw = block_size_wide[bsize];
   const int bh = block_size_high[bsize];
-  DECLARE_ALIGNED(32, int16_t, residual1[MAX_SB_SQUARE]);  // src - pred1
-  DECLARE_ALIGNED(32, int16_t, diff10[MAX_SB_SQUARE]);     // pred1 - pred0
+  DECLARE_ALIGNED(32, int16_t, diff10[MAX_SB_SQUARE]);  // pred1 - pred0
 
-  avm_highbd_subtract_block(bh, bw, residual1, bw, src->buf, src->stride, p1,
-                            bw, xd->bd);
   avm_highbd_subtract_block(bh, bw, diff10, bw, p1, bw, p0, bw, xd->bd);
 
   int8_t wedge_index = -1;
@@ -692,6 +689,11 @@ static AVM_INLINE int64_t compute_best_wedge_interintra(
     int *best_mode, int *best_wedge_index, int *best_boundary_index,
     BLOCK_SIZE bsize) {
   const int bw = block_size_wide[bsize];
+  const int bh = block_size_high[bsize];
+  const struct buf_2d *const src = &x->plane[0].src;
+  DECLARE_ALIGNED(32, int16_t, residual1[MAX_SB_SQUARE]);  // src - tmp_buf_
+  avm_highbd_subtract_block(bh, bw, residual1, bw, src->buf, src->stride,
+                            tmp_buf_, bw, xd->bd);
   int64_t best_interintra_rd_wedge = INT64_MAX;
   int64_t best_total_rd = INT64_MAX;
   for (INTERINTRA_MODE mode = 0; mode < INTERINTRA_MODES; ++mode) {
@@ -700,7 +702,8 @@ static AVM_INLINE int64_t compute_best_wedge_interintra(
     assert(IMPLIES(mbmi->warp_inter_intra, mbmi->motion_mode >= WARP_CAUSAL));
     assert(mbmi->ref_frame[1] == NONE_FRAME);
     build_interintra_intra_pred_cached(cpi, x, bsize, orig_dst, intrapred, bw);
-    int64_t rd = pick_interintra_wedge(cpi, x, bsize, intrapred, tmp_buf_);
+    int64_t rd =
+        pick_interintra_wedge(cpi, x, bsize, intrapred, tmp_buf_, residual1);
     const int rate_overhead = interintra_mode_cost[mode] +
                               get_wedge_cost(mbmi->interintra_wedge_index, x);
     const int64_t total_rd = rd + RDCOST(x->rdmult, rate_overhead, 0);
@@ -729,6 +732,9 @@ static int handle_smooth_inter_intra_mode(
 
   mbmi->use_wedge_interintra = 0;
 
+  // Interintra mode whose prediction is currently in 'intrapred' and in the
+  // dst buffer (INTERINTRA_MODES if none).
+  INTERINTRA_MODE last_built_mode = INTERINTRA_MODES;
   if (cpi->sf.inter_sf.reuse_inter_intra_mode == 0 ||
       *best_interintra_mode == INTERINTRA_MODES) {
     int64_t best_interintra_rd = INT64_MAX;
@@ -741,15 +747,15 @@ static int handle_smooth_inter_intra_mode(
       compute_best_interintra_mode(
           cpi, mbmi, xd, x, interintra_mode_cost, orig_dst, intrapred, tmp_buf,
           best_interintra_mode, &best_interintra_rd, cur_mode, bsize);
+      last_built_mode = cur_mode;
     }
     args->inter_intra_mode[mbmi->ref_frame[0]] = *best_interintra_mode;
   }
   assert(IMPLIES(!cpi->oxcf.comp_type_cfg.enable_smooth_interintra,
                  *best_interintra_mode != II_SMOOTH_PRED));
-  // Recompute prediction if required.
-  bool interintra_mode_reuse = cpi->sf.inter_sf.reuse_inter_intra_mode ||
-                               *best_interintra_mode != INTERINTRA_MODES;
-  if (interintra_mode_reuse || *best_interintra_mode != INTERINTRA_MODES - 1) {
+  // Recompute prediction if required, i.e. unless the best mode was the last
+  // one built in the search above.
+  if (*best_interintra_mode != last_built_mode) {
     mbmi->interintra_mode = *best_interintra_mode;
     build_interintra_intra_pred_cached(cpi, x, bsize, orig_dst, intrapred, bw);
     av2_combine_interintra(xd, bsize, 0, tmp_buf, bw, intrapred, bw);
@@ -835,7 +841,8 @@ static int handle_wedge_inter_intra_mode(
       const int mi_row = xd->mi_row;
       const int mi_col = xd->mi_col;
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                    AVM_PLANE_Y, AVM_PLANE_Y);
+                                    AVM_PLANE_Y, AVM_PLANE_Y,
+                                    x->tip_unit_hooks);
       mbmi->motion_mode = INTERINTRA;
       av2_combine_interintra(xd, bsize, 0, xd->plane[AVM_PLANE_Y].dst.buf,
                              xd->plane[AVM_PLANE_Y].dst.stride, intrapred, bw);
@@ -897,7 +904,7 @@ int av2_handle_inter_intra_mode(const AV2_COMP *const cpi, MACROBLOCK *const x,
   xd->plane[AVM_PLANE_Y].dst.buf = tmp_buf;
   xd->plane[AVM_PLANE_Y].dst.stride = bw;
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                AVM_PLANE_Y, AVM_PLANE_Y);
+                                AVM_PLANE_Y, AVM_PLANE_Y, x->tip_unit_hooks);
   const int num_planes = av2_num_planes(cm);
 
   // Restore the buffers for intra prediction.
@@ -969,14 +976,16 @@ int av2_handle_inter_intra_mode(const AV2_COMP *const cpi, MACROBLOCK *const x,
     mbmi->mv[0].as_int = mv0.as_int;
     if (!mbmi->warp_inter_intra) {
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                    AVM_PLANE_Y, AVM_PLANE_Y);
+                                    AVM_PLANE_Y, AVM_PLANE_Y,
+                                    x->tip_unit_hooks);
     }
   }
   *tmp_rate2 += best_mode_rate;
 
   if (num_planes > 1 && !mbmi->warp_inter_intra) {
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                  AVM_PLANE_U, num_planes - 1);
+                                  AVM_PLANE_U, num_planes - 1,
+                                  x->tip_unit_hooks);
   }
   return 0;
 }
@@ -1186,8 +1195,8 @@ static int64_t masked_compound_type_rd(
   const COMPOUND_TYPE compound_type = mbmi->interinter_comp.type;
   // This function will be called only for COMPOUND_WEDGE and COMPOUND_DIFFWTD.
   assert(compound_type == COMPOUND_WEDGE || compound_type == COMPOUND_DIFFWTD);
-  int rate_sum, tmp_skip_txfm_sb;
-  int64_t dist_sum, tmp_skip_sse_sb;
+  int rate_sum = 0, tmp_skip_txfm_sb;
+  int64_t dist_sum = 0, tmp_skip_sse_sb;
   pick_interinter_mask_type pick_interinter_mask[2] = { pick_interinter_wedge,
                                                         pick_interinter_seg };
 
@@ -1259,18 +1268,24 @@ static int64_t masked_compound_type_rd(
       const int mi_row = xd->mi_row;
       const int mi_col = xd->mi_col;
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, ctx, bsize,
-                                    AVM_PLANE_Y, AVM_PLANE_Y);
+                                    AVM_PLANE_Y, AVM_PLANE_Y,
+                                    x->tip_unit_hooks);
     } else {
       *out_rate_mv = rate_mv;
       av2_build_wedge_inter_predictor_from_buf_y(xd, bsize, pred0, stride,
                                                  pred1, stride);
     }
     // Get the RD cost from model RD.
-    model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
-        cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum, &tmp_skip_txfm_sb,
-        &tmp_skip_sse_sb, NULL, NULL, NULL);
-    rd = RDCOST(x->rdmult, *comp_type_rate + *out_rate_mv + rate_sum, dist_sum);
-    *comp_model_rd_cur = rd;
+    *comp_model_rd_cur = INT64_MAX;
+    if (wedge_newmv_search || cpi->sf.inter_sf.prune_comp_type_by_model_rd ||
+        cpi->sf.inter_sf.reuse_compound_type_data) {
+      model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
+          cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum, &tmp_skip_txfm_sb,
+          &tmp_skip_sse_sb, NULL, NULL, NULL);
+      rd = RDCOST(x->rdmult, *comp_type_rate + *out_rate_mv + rate_sum,
+                  dist_sum);
+      *comp_model_rd_cur = rd;
+    }
     // Override with best if current is worse than best for new MV.
     if (wedge_newmv_search) {
       if (rd >= best_rd_cur) {
@@ -1300,8 +1315,10 @@ static int64_t masked_compound_type_rd(
       rd = RDCOST(x->rdmult, *comp_type_rate + *out_rate_mv + rd_stats.rate,
                   rd_stats.dist);
       // Backup rate and distortion for future reuse.
-      backup_stats(compound_type, comp_stats, rate_sum, dist_sum, &rd_stats,
-                   *comp_type_rate);
+      if (cpi->sf.inter_sf.reuse_compound_type_data) {
+        backup_stats(compound_type, comp_stats, rate_sum, dist_sum, &rd_stats,
+                     *comp_type_rate);
+      }
     }
   } else {
     // Reuse data as matching record is found.
@@ -1398,7 +1415,8 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
     *rd = INT64_MAX;
     if (mode_rd < ref_best_rd) {
       av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst,
-                                    bsize, AVM_PLANE_Y, AVM_PLANE_Y);
+                                    bsize, AVM_PLANE_Y, AVM_PLANE_Y,
+                                    x->tip_unit_hooks);
       *is_luma_interp_done = 1;
       RD_STATS est_rd_stats;
       const int64_t tmp_rd_thresh = AVMMIN(*rd, rd_thresh) - mode_rd;
@@ -1442,7 +1460,7 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
   const int max_rd_threshold_mul = masked_rd_threshold_mul[prune_idx];
   const int max_rd_threshold_div = masked_rd_threshold_div[prune_idx];
   const int num_pix = 1 << num_pels_log2_lookup[bsize];
-  const int mask_len = 2 * num_pix * sizeof(xd->seg_mask[0]);
+  const int mask_len = num_pix * sizeof(xd->seg_mask[0]);
   bool is_newmv_searched = false;
 
   int_mv best_mv[2] = { cur_mv[0], cur_mv[1] };
@@ -1476,7 +1494,8 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
       const CompTypeRdStats *const cur_stats = &comp_stats[cur_type];
       if (cur_stats->rate == INT32_MAX) {
         av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst,
-                                      bsize, AVM_PLANE_Y, AVM_PLANE_Y);
+                                      bsize, AVM_PLANE_Y, AVM_PLANE_Y,
+                                      x->tip_unit_hooks);
         *is_luma_interp_done = 1;
 
         // Compute RD cost.
@@ -1484,8 +1503,8 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
         const int64_t tmp_rd_thresh = AVMMIN(*rd, rd_thresh) - mode_rd;
         int64_t est_rd = INT64_MAX;
         int eval_txfm = 1;
-        int rate_sum, tmp_skip_txfm_sb;
-        int64_t dist_sum, tmp_skip_sse_sb;
+        int rate_sum = 0, tmp_skip_txfm_sb;
+        int64_t dist_sum = 0, tmp_skip_sse_sb;
         // Check if the mode is good enough based on skip rd.
         if (inter_sf->txfm_rd_gate_level) {
           int64_t sse_y = compute_sse_plane(x, xd, PLANE_TYPE_Y, bsize);
@@ -1504,15 +1523,20 @@ int av2_compound_type_rd(const AV2_COMP *const cpi, MACROBLOCK *x,
           best_rd_cur =
               RDCOST(x->rdmult, comp_type_rate + *rate_mv + est_rd_stats.rate,
                      est_rd_stats.dist);
-          model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
-              cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum, &tmp_skip_txfm_sb,
-              &tmp_skip_sse_sb, NULL, NULL, NULL);
-          comp_model_rd_cur =
-              RDCOST(x->rdmult, comp_type_rate + *rate_mv + rate_sum, dist_sum);
+          if ((inter_sf->prune_comp_type_by_model_rd && valid_type_count > 1) ||
+              reuse_compound_type_data) {
+            model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
+                cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum,
+                &tmp_skip_txfm_sb, &tmp_skip_sse_sb, NULL, NULL, NULL);
+            comp_model_rd_cur = RDCOST(
+                x->rdmult, comp_type_rate + *rate_mv + rate_sum, dist_sum);
+          }
 
           // Backup rate and distortion for future reuse.
-          backup_stats(cur_type, comp_stats, rate_sum, dist_sum, &est_rd_stats,
-                       comp_type_rate);
+          if (reuse_compound_type_data) {
+            backup_stats(cur_type, comp_stats, rate_sum, dist_sum,
+                         &est_rd_stats, comp_type_rate);
+          }
         }
       } else {
         // Calculate RD cost based on stored stats.

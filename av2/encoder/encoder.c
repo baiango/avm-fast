@@ -452,18 +452,12 @@ static void update_frame_size(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
 
-  // We need to reallocate the context buffers here in case we need more mis or
-  // if we need more superblocks.
-  if (av2_alloc_context_buffers(cm, cm->width, cm->height, cpi->oxcf.speed)) {
-    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
-                       "Failed to allocate context buffers");
-  }
-  av2_init_mi_buffers(&cm->mi_params);
+  // Setup mi_params here; actual MI/SBI/mbmi_ext_info buffer allocation is
+  // deferred to the encode stage via alloc_mb_mode_info_buffers().
+  CommonModeInfoParams *const mi_params = &cm->mi_params;
+  mi_params->set_mb_mi(mi_params, cm->width, cm->height, cpi->oxcf.speed);
 
   av2_init_macroblockd(cm, xd);
-
-  if (!is_stat_generation_stage(cpi))
-    alloc_context_buffers_ext(cm, &cpi->mbmi_ext_info);
 
   const BLOCK_SIZE sb_size = av2_select_sb_size(cpi);
   if (!cpi->seq_params_locked) {
@@ -1377,6 +1371,32 @@ static void set_max_bvp_drl_bits(struct AV2_COMP *cpi) {
          cm->features.max_bvp_drl_bits <= MAX_MAX_IBC_DRL_BITS);
 }
 
+// Sets the global / local IntraBC flags of the current frame.
+static void set_intrabc_tools(struct AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  FeatureFlags *const features = &cm->features;
+  const KeyFrameCfg *const kf_cfg = &cpi->oxcf.kf_cfg;
+  if (features->allow_intrabc) {
+    // Global IntraBC stays allowed with row-mt: av2_enc_is_dv_valid() keeps
+    // every DV inside the area the row-mt wavefront has already reconstructed.
+    features->allow_global_intrabc =
+        (kf_cfg->enable_intrabc_ext != 2) && frame_is_intra_only(cm);
+    features->allow_local_intrabc = !!kf_cfg->enable_intrabc_ext;
+    // On intra frames, allow_global_intrabc == 0 implies allow_local_intrabc
+    // == 1 in the bitstream. Turn off IntraBC if neither can be used.
+    if (frame_is_intra_only(cm) && !features->allow_global_intrabc &&
+        !features->allow_local_intrabc) {
+      features->allow_intrabc = 0;
+    }
+  }
+  if (features->allow_intrabc) {
+    set_max_bvp_drl_bits(cpi);
+  } else {
+    features->allow_global_intrabc = 0;
+    features->allow_local_intrabc = 0;
+  }
+}
+
 void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
   AV2_COMMON *const cm = &cpi->common;
   SequenceHeader *const seq_params = &cm->seq_params;
@@ -1517,9 +1537,20 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
     x->e_mbd.tmp_upsample_pred = x->upsample_pred;
   }
 
+  if (x->joint_mvd_pred.buf == NULL) {
+    CHECK_MEM_ERROR(cm, x->joint_mvd_pred.buf,
+                    avm_memalign(32, JOINT_MVD_PRED_BUF_PELS *
+                                         sizeof(*x->joint_mvd_pred.buf)));
+  }
+
   if (x->coef_info == NULL) {
     CHECK_MEM_ERROR(cm, x->coef_info,
                     avm_malloc(MAX_TX_SQUARE * sizeof(*x->coef_info)));
+  }
+
+  if (x->dqcoeff_buf == NULL) {
+    CHECK_MEM_ERROR(cm, x->dqcoeff_buf,
+                    avm_memalign(32, MAX_SB_SQUARE * sizeof(*x->dqcoeff_buf)));
   }
 
   // Temporary buffers used during the SMVR and OPFL processing.
@@ -1547,6 +1578,51 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
                     avm_memalign(32, MAX_MB_PLANE * MAX_SB_SQUARE *
                                          sizeof(*x->tmp_pred_bufs)));
   }
+
+  // Scratch for the CCTX search and the one-sided OPFL MV refinement.
+  if (x->cctx_scratch == NULL) {
+    CHECK_MEM_ERROR(cm, x->cctx_scratch,
+                    avm_memalign(32, (2 * MAX_SB_SQUARE + 4 * MAX_TX_SQUARE) *
+                                         sizeof(*x->cctx_scratch)));
+  }
+  if (x->cctx_recon == NULL) {
+    CHECK_MEM_ERROR(
+        cm, x->cctx_recon,
+        avm_memalign(32, 2 * MAX_TX_SQUARE * sizeof(*x->cctx_recon)));
+  }
+  if (x->omvs_scratch == NULL) {
+    CHECK_MEM_ERROR(
+        cm, x->omvs_scratch,
+        avm_memalign(32, 6 * MAX_SB_SQUARE * sizeof(*x->omvs_scratch)));
+  }
+  if (cpi->td.nmv_joint_shell_cost == NULL) {
+    CHECK_MEM_ERROR(
+        cm, cpi->td.nmv_joint_shell_cost,
+        avm_calloc(NUM_MV_PRECISIONS, sizeof(*cpi->td.nmv_joint_shell_cost)));
+  }
+  x->mv_costs.nmv_joint_shell_cost = cpi->td.nmv_joint_shell_cost;
+  if (cpi->td.src_diff_buf == NULL) {
+    CHECK_MEM_ERROR(cm, cpi->td.src_diff_buf,
+                    avm_memalign(32, MAX_MB_PLANE * MAX_SB_SQUARE *
+                                         sizeof(*cpi->td.src_diff_buf)));
+  }
+  if (cpi->td.temp_coeff_buf == NULL) {
+    CHECK_MEM_ERROR(cm, cpi->td.temp_coeff_buf,
+                    avm_memalign(32, MAX_MB_PLANE * MAX_TX_SQUARE *
+                                         sizeof(*cpi->td.temp_coeff_buf)));
+  }
+  av2_bind_plane_scratch_bufs(&cpi->td);
+  if (cpi->td.mb_rd_record == NULL) {
+    CHECK_MEM_ERROR(cm, cpi->td.mb_rd_record,
+                    avm_calloc(1, sizeof(*cpi->td.mb_rd_record)));
+  }
+  x->txfm_search_info.mb_rd_record = cpi->td.mb_rd_record;
+  if (cpi->td.winner_mode_stats == NULL) {
+    CHECK_MEM_ERROR(
+        cm, cpi->td.winner_mode_stats,
+        avm_calloc(MAX_WINNER_MODE_COUNT, sizeof(*cpi->td.winner_mode_stats)));
+  }
+  x->winner_mode_stats = cpi->td.winner_mode_stats;
 
   av2_reset_segment_features(cm);
 
@@ -2020,14 +2096,38 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     avm_free(thread_data->td->palette_buffer);
     avm_free(thread_data->td->tmp_conv_dst);
     avm_free(thread_data->td->upsample_pred);
+    avm_free(thread_data->td->joint_mvd_pred_buf);
+    thread_data->td->joint_mvd_pred_buf = NULL;
     avm_free(thread_data->td->coef_info);
+    avm_free(thread_data->td->dqcoeff_buf);
 
     // Temporary buffers used during the SMVR and OPFL processing.
     avm_free(thread_data->td->opfl_vxy_bufs);
     avm_free(thread_data->td->opfl_gxy_bufs);
     avm_free(thread_data->td->opfl_dst_bufs);
+    avm_free(thread_data->td->tip_memo);
     release_compound_type_rd_buffers(&thread_data->td->comp_rd_buffer);
     avm_free(thread_data->td->tmp_pred_bufs);
+    avm_free(thread_data->td->cctx_scratch);
+    thread_data->td->cctx_scratch = NULL;
+    avm_free(thread_data->td->cctx_recon);
+    thread_data->td->cctx_recon = NULL;
+    avm_free(thread_data->td->omvs_scratch);
+    thread_data->td->omvs_scratch = NULL;
+    avm_free(thread_data->td->nmv_joint_shell_cost);
+    thread_data->td->nmv_joint_shell_cost = NULL;
+    avm_free(thread_data->td->dv_joint_shell_cost);
+    thread_data->td->dv_joint_shell_cost = NULL;
+    avm_free(thread_data->td->tx_result_cache);
+    thread_data->td->tx_result_cache = NULL;
+    avm_free(thread_data->td->mb_rd_record);
+    thread_data->td->mb_rd_record = NULL;
+    avm_free(thread_data->td->winner_mode_stats);
+    thread_data->td->winner_mode_stats = NULL;
+    avm_free(thread_data->td->src_diff_buf);
+    thread_data->td->src_diff_buf = NULL;
+    avm_free(thread_data->td->temp_coeff_buf);
+    thread_data->td->temp_coeff_buf = NULL;
     avm_free(thread_data->td->mb.inter_modes_info);
     avm_free(thread_data->td->hash_value_buffer[0][0]);
     for (int x = 0; x < 2; x++) {
@@ -3479,6 +3579,7 @@ int av2_set_size_literal(AV2_COMP *cpi, int width, int height) {
     }
   }
   update_frame_size(cpi);
+  alloc_mb_mode_info_buffers(cpi);
 
   return 0;
 }
@@ -4850,6 +4951,48 @@ static int gdf_mode2_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+static void gdf_alloc_rdo_buffers(AV2_COMMON *cm, GdfRdoBuffers *bufs,
+                                  int block_num) {
+  const size_t flg_pic_error_count =
+      (size_t)GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM * block_num;
+  if (block_num > bufs->alloc_block_num) {
+    av2_gdf_rdo_buffers_free(bufs);
+    CHECK_MEM_ERROR(cm, bufs->rec_pic_error,
+                    avm_malloc(block_num * sizeof(*bufs->rec_pic_error)));
+    CHECK_MEM_ERROR(
+        cm, bufs->flg_pic_error_buf,
+        avm_malloc(flg_pic_error_count * sizeof(*bufs->flg_pic_error_buf)));
+    CHECK_MEM_ERROR(cm, bufs->bru_skip_blk,
+                    avm_malloc(block_num * sizeof(*bufs->bru_skip_blk)));
+    CHECK_MEM_ERROR(cm, bufs->block_ids,
+                    avm_malloc(block_num * sizeof(*bufs->block_ids)));
+    CHECK_MEM_ERROR(cm, bufs->block_flags,
+                    avm_malloc(block_num * sizeof(*bufs->block_flags)));
+    bufs->alloc_block_num = block_num;
+  }
+  av2_zero_array(bufs->rec_pic_error, block_num);
+  av2_zero_array(bufs->flg_pic_error_buf, flg_pic_error_count);
+  int64_t *flg_pic_error = bufs->flg_pic_error_buf;
+  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
+    for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM;
+         qp_idx++, flg_pic_error += block_num) {
+      bufs->flg_pic_error[scale_idx][qp_idx] = flg_pic_error;
+    }
+  }
+  av2_zero_array(bufs->bru_skip_blk, block_num);
+  av2_zero_array(bufs->block_ids, block_num);
+  av2_zero_array(bufs->block_flags, block_num);
+}
+
+void av2_gdf_rdo_buffers_free(GdfRdoBuffers *bufs) {
+  avm_free(bufs->rec_pic_error);
+  avm_free(bufs->flg_pic_error_buf);
+  avm_free(bufs->bru_skip_blk);
+  avm_free(bufs->block_ids);
+  avm_free(bufs->block_flags);
+  memset(bufs, 0, sizeof(*bufs));
+}
+
 void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   uint16_t *org_pnt = cpi->source->y_buffer;
   const int org_stride = cpi->source->y_stride;
@@ -4867,27 +5010,17 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       GDF_RDO_SCALE_NUM_LOG2 + GDF_TEST_INP_PREC - cm->cur_frame->buf.bit_depth;
   const int err_shift_half_pow2 = err_shift > 0 ? 1 << (err_shift - 1) : 0;
 
-  int ref_dst_idx = gdf_get_ref_dst_idx(cm);
-  int qp_idx_base = gdf_get_qp_idx_base(cm);
+  const int ref_dst_idx = gdf_get_ref_dst_idx(cm);
+  const int qp_idx_base = gdf_get_qp_idx_base(cm);
 
-  // init to zero
-  int *bru_skip_blk =
-      (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
-
-  int64_t *rec_pic_error;
-  int64_t *flg_pic_error[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
-  rec_pic_error =
-      (int64_t *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int64_t));
-  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
-    for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
-      flg_pic_error[scale_idx][qp_idx] =
-          (int64_t *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int64_t));
-    }
-  }
+  GdfRdoBuffers *const rdo_bufs = &cpi->gdf_rdo_bufs;
+  gdf_alloc_rdo_buffers(cm, rdo_bufs, cm->gdf_info.gdf_block_num);
+  int *const bru_skip_blk = rdo_bufs->bru_skip_blk;
+  int64_t *const rec_pic_error = rdo_bufs->rec_pic_error;
+  int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM] = rdo_bufs->flg_pic_error;
   const int64_t rdmult = av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
 
-  int *block_ids;
-  block_ids = (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
+  int *const block_ids = rdo_bufs->block_ids;
   int lfmt_threads = av2_lfmt_num_workers(cpi);
   int ctx_idx = 0, sb_size = cm->mib_size << MI_SIZE_LOG2;
   if (lfmt_threads > 1 &&
@@ -5295,8 +5428,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       rdmult, (double)slice_rate / 16, slice_error, bit_depth);
   cm->gdf_info.gdf_mode = 0;
 
-  int *block_flags;
-  block_flags = (int *)avm_calloc(cm->gdf_info.gdf_block_num, sizeof(int));
+  int *const block_flags = rdo_bufs->block_flags;
   int gdf_enable_max_plus_1 = (cm->gdf_info.gdf_block_num <= 1) ? 2 : 3;
   int gdf_block_enable_bit = 1;
   avm_cdf_prob gdf_cdf[CDF_SIZE(2)];
@@ -5457,15 +5589,6 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       }
     }
   }
-  avm_free(rec_pic_error);
-  for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
-    for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
-      avm_free(flg_pic_error[scale_idx][qp_idx]);
-    }
-  }
-  avm_free(block_flags);
-  avm_free(bru_skip_blk);
-  avm_free(block_ids);
   avm_free(blk_id_mult);
 }
 
@@ -5806,10 +5929,18 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int input_stride =
       (((rec_width + GDF_TEST_STRIPE_SIZE) >> 4) << 4) + 16;
   cm->gdf_info.inp_stride = input_stride;
-  uint16_t *const pad_ptr = (uint16_t *)avm_memalign(
-      32, (size_t)(top_buf + rec_height + bot_buf + 4) * input_stride *
-              sizeof(uint16_t));
-  cm->gdf_info.inp_pad_ptr = pad_ptr;
+  const size_t inp_size =
+      (size_t)(top_buf + rec_height + bot_buf + 4) * input_stride;
+  if (cm->gdf_info.inp_pad_ptr == NULL ||
+      inp_size > cm->gdf_info.alloc_inp_size) {
+    avm_free(cm->gdf_info.inp_pad_ptr);
+    cm->gdf_info.inp_pad_ptr = NULL;
+    cm->gdf_info.alloc_inp_size = 0;
+    CHECK_MEM_ERROR(cm, cm->gdf_info.inp_pad_ptr,
+                    (uint16_t *)avm_memalign(32, inp_size * sizeof(uint16_t)));
+    cm->gdf_info.alloc_inp_size = inp_size;
+  }
+  uint16_t *const pad_ptr = cm->gdf_info.inp_pad_ptr;
   cm->gdf_info.inp_ptr =
       pad_ptr + top_buf * input_stride + GDF_TEST_EXTRA_HOR_BORDER;
   const int bit_depth = cm->cur_frame->buf.bit_depth;
@@ -5843,9 +5974,10 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
       assert(0 && "AV2_LFMT GDF guide worker failed");
     }
   }
-  gdf_extend_frame_highbd(cm->gdf_info.inp_ptr, rec_width, rec_height,
-                          input_stride, GDF_TEST_EXTRA_HOR_BORDER,
-                          GDF_TEST_EXTRA_VER_BORDER);
+  avm_extend_plane_high(cm->gdf_info.inp_ptr, input_stride, rec_width,
+                        rec_height, GDF_TEST_EXTRA_VER_BORDER,
+                        GDF_TEST_EXTRA_HOR_BORDER, GDF_TEST_EXTRA_VER_BORDER,
+                        GDF_TEST_EXTRA_HOR_BORDER);
 }
 
 /*!\brief Function to perform rate-distortion optimization for GDF
@@ -6068,7 +6200,6 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
 #if CONFIG_MISMATCH_DEBUG
     mismatch_record_frame(&cm->cur_frame->buf, num_planes, 4);
 #endif
-    gdf_free_guided_frame(cm);
   }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
@@ -6547,18 +6678,7 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
   // Determine whether to use screen content tools using two fast encoding.
   av2_determine_sc_tools_with_encoding(cpi, q);
 
-  if (cm->features.allow_intrabc) {
-    set_max_bvp_drl_bits(cpi);
-  }
-
-  if (cm->features.allow_intrabc) {
-    cm->features.allow_global_intrabc =
-        (oxcf->kf_cfg.enable_intrabc_ext != 2) && frame_is_intra_only(cm);
-    cm->features.allow_local_intrabc = !!oxcf->kf_cfg.enable_intrabc_ext;
-  } else {
-    cm->features.allow_global_intrabc = 0;
-    cm->features.allow_local_intrabc = 0;
-  }
+  set_intrabc_tools(cpi);
 
 #if CONFIG_TUNE_VMAF
   if (oxcf->tune_cfg.tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN) {
@@ -8791,16 +8911,7 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     features->kf_allow_sc_tools = features->allow_screen_content_tools;
   }
   cpi->is_screen_content_type = features->allow_screen_content_tools;
-  if (cm->features.allow_intrabc) {
-    cm->features.allow_global_intrabc =
-        (oxcf->kf_cfg.enable_intrabc_ext != 2) && frame_is_intra_only(cm);
-
-    cm->features.allow_local_intrabc = !!oxcf->kf_cfg.enable_intrabc_ext;
-    set_max_bvp_drl_bits(cpi);
-  } else {
-    cm->features.allow_global_intrabc = 0;
-    cm->features.allow_local_intrabc = 0;
-  }
+  set_intrabc_tools(cpi);
   const bool compute_ds_filter =
       cpi->common.current_frame.cm_obu_type == OBU_CLOSED_LOOP_KEY;
   if (compute_ds_filter) {

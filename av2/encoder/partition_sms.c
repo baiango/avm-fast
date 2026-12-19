@@ -14,6 +14,7 @@
 #include "av2/encoder/ml.h"
 #include "avm_ports/avm_once.h"
 #include "avm_ports/system_state.h"
+#include "config/av2_rtcd.h"
 
 #include <assert.h>
 #if defined(__ARM_NEON)

@@ -3039,7 +3039,7 @@ static void build_inter_predictors_8x8_and_bigger_refinemv(
     int pu_height, uint16_t *dst0_16_refinemv, uint16_t *dst1_16_refinemv,
     int row_start, int col_start, MV *sb_refined_mv, MV *chroma_refined_mv,
     int build_for_refine_mv_only, ReferenceArea ref_area[2], int_mv *mv_refined,
-    int *opfl_vxy_bufs) {
+    int *opfl_vxy_bufs, int opfl_enabled_plane, int opfl_enabled_y) {
   const int tip_ref_frame = is_tip_ref_frame(mi->ref_frame[0]);
   const int is_compound = has_second_ref(mi) || tip_ref_frame;
   struct macroblockd_plane *const pd = &xd->plane[plane];
@@ -3104,8 +3104,9 @@ static void build_inter_predictors_8x8_and_bigger_refinemv(
     mv_refined[0].as_mv = convert_mv_to_1_16th_pel(&best_mv_ref[0]);
     mv_refined[1].as_mv = convert_mv_to_1_16th_pel(&best_mv_ref[1]);
   }
-  int use_optflow_refinement =
-      is_optflow_refinement_enabled(cm, xd, mi, plane, tip_ref_frame);
+  int use_optflow_refinement = opfl_enabled_plane;
+  assert(use_optflow_refinement ==
+         is_optflow_refinement_enabled(cm, xd, mi, plane, tip_ref_frame));
   assert(IMPLIES(use_optflow_refinement,
                  cm->features.opfl_refine_type != REFINE_NONE));
 
@@ -3240,9 +3241,10 @@ static void build_inter_predictors_8x8_and_bigger_refinemv(
     av2_init_inter_params(&inter_pred_params, comp_bw, comp_bh, pre_y, pre_x,
                           pd->subsampling_x, pd->subsampling_y, xd->bd,
                           mi->use_intrabc[0], sf, pre_buf, mi->interp_fltr);
+    assert(opfl_enabled_y ==
+           is_optflow_refinement_enabled(cm, xd, mi, 0, tip_ref_frame));
     const int refinemv_is_allowed_y =
-        is_mv_refine_allowed(cm, mi, 0) ||
-        is_optflow_refinement_enabled(cm, xd, mi, 0, tip_ref_frame);
+        is_mv_refine_allowed(cm, mi, 0) || opfl_enabled_y;
     const int use_ref_padding =
         tip_ref_frame ? (apply_refinemv || use_optflow_refinement ||
                          (plane && refinemv_is_allowed_y))
@@ -3374,6 +3376,12 @@ static void build_inter_predictors_8x8_and_bigger(
 
     ReferenceArea ref_area[2];
     CONV_BUF_TYPE *tmp_conv_dst = xd->tmp_conv_dst;
+    // The same for every subblock of this build.
+    const int opfl_enabled_plane =
+        is_optflow_refinement_enabled(cm, xd, mi, plane, tip_ref_frame);
+    const int opfl_enabled_y = plane == 0 ? opfl_enabled_plane
+                                          : is_optflow_refinement_enabled(
+                                                cm, xd, mi, 0, tip_ref_frame);
     assert(bw % refinemv_sb_size_width == 0);
     assert(bh % refinemv_sb_size_height == 0);
     for (int h = 0; h < bh; h += refinemv_sb_size_height) {
@@ -3427,7 +3435,8 @@ static void build_inter_predictors_8x8_and_bigger(
             calc_subpel_params_func, dst_buf, dst_stride, w, h, pu_width,
             pu_height, dst0_16_refinemv, dst1_16_refinemv, row_start, col_start,
             plane == 0 ? luma_refined_mv : NULL, chroma_refined_mv,
-            build_for_refine_mv_only, ref_area, mv_refined, opfl_vxy_bufs);
+            build_for_refine_mv_only, ref_area, mv_refined, opfl_vxy_bufs,
+            opfl_enabled_plane, opfl_enabled_y);
 
         if (plane == 0) {
           REFINEMV_SUBMB_INFO
@@ -3784,7 +3793,7 @@ static void build_inter_predictors_8x8_and_bigger_facade(
     const AV2_COMMON *cm, MACROBLOCKD *xd, int plane, MB_MODE_INFO *mi,
     const BUFFER_SET *dst_orig, int build_for_decode, int bw, int bh, int mi_x,
     int mi_y, uint16_t **mc_buf, CalcSubpelParamsFunc calc_subpel_params_func,
-    int build_for_refine_mv_only) {
+    int build_for_refine_mv_only, const TipUnitHooks *hooks) {
   const int tip_ref_frame = is_tip_ref_frame(mi->ref_frame[0]);
   bool ext_warp_used = false;
 
@@ -3803,6 +3812,13 @@ static void build_inter_predictors_8x8_and_bigger_facade(
     int blk_width = unit_blk_size;
     const int end_pixel_row = mi_y + height;
     const int end_pixel_col = mi_x + width;
+    // The hooks (encoder-only; decoder passes NULL) decide per block/plane
+    // whether they apply.
+    if (hooks != NULL &&
+        !hooks->begin(hooks->ctx, cm, xd, plane, mi,
+                      is_mv_refine_allowed(cm, mi, AVM_PLANE_Y), unit_blk_size,
+                      build_for_refine_mv_only))
+      hooks = NULL;
 
     for (int pixel_row = mi_y; pixel_row < end_pixel_row;
          pixel_row += unit_blk_size) {
@@ -3867,6 +3883,15 @@ static void build_inter_predictors_8x8_and_bigger_facade(
                        ((row_offset << TMVP_MI_SZ_LOG2) >> ss_y) * dst_stride +
                        ((col_offset << TMVP_MI_SZ_LOG2) >> ss_x);
 
+        if (hooks != NULL) {
+          if (hooks->lookup(hooks->ctx, xd, plane, pixel_col, pixel_row, tip_mv,
+                            bw, bh, dst_buf->buf, dst_stride, 8 >> ss_x,
+                            8 >> ss_y, &xd->mv_refined[tip_mv_offset],
+                            &xd->refinemv_subinfo[refinemv_offset],
+                            &xd->opfl_vxy_bufs[opfl_vxy_offset]))
+            continue;
+        }
+
         build_inter_predictors_8x8_and_bigger(
             cm, xd, plane, mi, dst_orig, build_for_decode, blk_width,
             unit_blk_size, pixel_col, pixel_row, mc_buf, tip_mv,
@@ -3875,6 +3900,7 @@ static void build_inter_predictors_8x8_and_bigger_facade(
             &xd->mv_refined[tip_mv_offset],
             &xd->refinemv_subinfo[refinemv_offset],
             &xd->opfl_vxy_bufs[opfl_vxy_offset]);
+        if (hooks != NULL) hooks->store(hooks->ctx, xd, plane);
       }
     }
 
@@ -3897,16 +3923,23 @@ void av2_build_inter_predictors(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                 int build_for_refine_mv_only,
                                 int build_for_decode, int bw, int bh, int mi_x,
                                 int mi_y, uint16_t **mc_buf,
-                                CalcSubpelParamsFunc calc_subpel_params_func) {
+                                CalcSubpelParamsFunc calc_subpel_params_func,
+                                const TipUnitHooks *tip_unit_hooks) {
   if (plane == AVM_PLANE_Y) av2_pred_sse_cache.valid = 0;
   // xd->mv_refined is 2 * N_OF_OFFSETS int_mv = 8192 bytes, sized for a whole
   // 256x256 superblock's optical-flow subblock grid. It is a large memset
   // in the encoder. Only memeset it when necessary.
-  if (plane == AVM_PLANE_Y) {
+  if (plane == AVM_PLANE_Y && !build_for_refine_mv_only) {
     const int tip_ref_frame = is_tip_ref_frame(mi->ref_frame[0]);
     if (tip_ref_frame ||
         is_optflow_refinement_enabled(cm, xd, mi, AVM_PLANE_Y, tip_ref_frame)) {
-      memset(xd->mv_refined, 0, 2 * N_OF_OFFSETS * sizeof(int_mv));
+      // Only the entries of this block's optical-flow subblock grid (at most
+      // one per 4x4 luma unit) are read back.
+      const BLOCK_SIZE gbs = mi->sb_type[PLANE_TYPE_Y];
+      const int n_used =
+          AVMMIN(2 * N_OF_OFFSETS,
+                 2 * (block_size_wide[gbs] >> 2) * (block_size_high[gbs] >> 2));
+      memset(xd->mv_refined, 0, n_used * sizeof(int_mv));
     }
   }
   // just for debugging purpose
@@ -3923,7 +3956,8 @@ void av2_build_inter_predictors(const AV2_COMMON *cm, MACROBLOCKD *xd,
   } else {
     build_inter_predictors_8x8_and_bigger_facade(
         cm, xd, plane, mi, dst_orig, build_for_decode, bw, bh, mi_x, mi_y,
-        mc_buf, calc_subpel_params_func, build_for_refine_mv_only);
+        mc_buf, calc_subpel_params_func, build_for_refine_mv_only,
+        tip_unit_hooks);
   }
 }
 
@@ -4180,20 +4214,14 @@ void set_precision_set(const AV2_COMMON *const cm, MACROBLOCKD *const xd,
   (void)bsize;
   (void)cm;
   (void)xd;
-  mbmi->mb_precision_set =
-      (mbmi->max_mv_precision < MV_PRECISION_HALF_PEL)
-          ? 0
-          : MV_PRECISION_ONE_EIGHTH_PEL - mbmi->max_mv_precision;
+  mbmi->mb_precision_set = av2_get_mv_precision_set(mbmi->max_mv_precision);
 }
 void set_default_precision_set(const AV2_COMMON *const cm, MB_MODE_INFO *mbmi,
                                const BLOCK_SIZE bsize) {
   (void)bsize;
   (void)cm;
 
-  mbmi->mb_precision_set =
-      (mbmi->max_mv_precision < MV_PRECISION_HALF_PEL)
-          ? 0
-          : MV_PRECISION_ONE_EIGHTH_PEL - mbmi->max_mv_precision;
+  mbmi->mb_precision_set = av2_get_mv_precision_set(mbmi->max_mv_precision);
 }
 void set_default_max_mv_precision(MB_MODE_INFO *mbmi,
                                   MvSubpelPrecision precision) {

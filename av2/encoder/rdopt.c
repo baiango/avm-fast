@@ -1254,6 +1254,7 @@ static INLINE int reuse_comp_mv_for_opfl(const AV2_COMMON *const cm,
                                          int_mv *cur_mv, int *rate_mv) {
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
+  if (mbmi->mode < NEAR_NEARMV_OPTFLOW) return 0;
   MvSubpelPrecision cur_mv_precision = mbmi->pb_mv_precision;
   int is_adaptive_mvd = enable_adaptive_mvd_resolution(cm, mbmi);
   if (is_adaptive_mvd) {
@@ -1544,15 +1545,10 @@ static int64_t handle_newmv(const AV2_COMP *const cpi, MACROBLOCK *const x,
         }
       }
     } else if (is_joint_mvd_coding_mode(this_mode)) {
-      if (!cm->seq_params.enable_joint_mvd) return INT64_MAX;
-      const int same_side = is_ref_frame_same_side(cm, mbmi);
-      // skip JOINT_NEWMV mode when two reference frames are from same side
-      if (same_side) return INT64_MAX;
-
-      const int first_ref_dist =
-          cm->ref_frame_relative_dist[mbmi->ref_frame[0]];
-      const int sec_ref_dist = cm->ref_frame_relative_dist[mbmi->ref_frame[1]];
-      if (first_ref_dist != sec_ref_dist) return INT64_MAX;
+      assert(cm->seq_params.enable_joint_mvd);
+      assert(!is_ref_frame_same_side(cm, mbmi));
+      assert(cm->ref_frame_relative_dist[mbmi->ref_frame[0]] ==
+             cm->ref_frame_relative_dist[mbmi->ref_frame[1]]);
 
       if (reuse_comp_mv_for_opfl(cm, x, args, cur_mv, rate_mv)) {
         return 0;
@@ -1934,10 +1930,12 @@ static INLINE int get_warp_ref_idx_cost(const MB_MODE_INFO *mbmi,
 
 #define NUMBER_OF_ITER_PER_COMP 4
 // Get the other non-signaled MVD for joint MVD mode
-static int get_othermv_for_jointmv_mode(
-    const AV2_COMP *const cpi, BLOCK_SIZE bsize, MACROBLOCK *x,
-    MB_MODE_INFO *mbmi, MV this_mv, MV *other_mv, MvSubpelPrecision precision,
-    int is_adaptive_mvd, int jmvd_base_ref_list) {
+static int get_othermv_for_jointmv_mode(const AV2_COMP *const cpi,
+                                        MACROBLOCK *x, MB_MODE_INFO *mbmi,
+                                        MV this_mv, MV *other_mv,
+                                        MvSubpelPrecision precision,
+                                        int is_adaptive_mvd,
+                                        int jmvd_base_ref_list) {
   const AV2_COMMON *cm = &cpi->common;
   const int same_side = is_ref_frame_same_side(cm, mbmi);
   assert(jmvd_base_ref_list == get_joint_mvd_base_ref_list(cm, mbmi));
@@ -1967,12 +1965,11 @@ static int get_othermv_for_jointmv_mode(
   other_mv->col =
       (int)(ref_mvs[1 - jmvd_base_ref_list].as_mv.col + other_mvd.col);
 
-  SUBPEL_MOTION_SEARCH_PARAMS ms_params;
-  av2_make_default_subpel_ms_params(&ms_params, cpi, x, bsize,
-                                    &ref_mvs[1 - jmvd_base_ref_list].as_mv,
-                                    mbmi->pb_mv_precision, 0, NULL);
-  const SubpelMvLimits *other_mv_limits = &ms_params.mv_limits;
-  return av2_is_subpelmv_in_range(other_mv_limits, *other_mv);
+  SubpelMvLimits other_mv_limits;
+  av2_set_subpel_mv_search_range(&other_mv_limits, &x->mv_limits,
+                                 &ref_mvs[1 - jmvd_base_ref_list].as_mv,
+                                 mbmi->pb_mv_precision);
+  return av2_is_subpelmv_in_range(&other_mv_limits, *other_mv);
 }
 // Cost of signaling sign of last non-zero MVD component
 static int get_last_sign_cost(MACROBLOCK *x, int is_adaptive_mvd, MV mv_diff[2],
@@ -2014,7 +2011,7 @@ static void av2_get_model_rd(const AV2_COMP *const cpi, MACROBLOCKD *xd,
 
   // build the predictor
   av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst, bsize,
-                                plane_from, plane_to);
+                                plane_from, plane_to, x->tip_unit_hooks);
 
   // Compute the MVcosts for all signaled MVDs
   int this_mv_rate = av2_mv_bit_cost(
@@ -2097,7 +2094,6 @@ static int av2_adjust_mvs_for_derive_sign_single_mvd(
   int64_t dist_sum;
   int rate_without_mv = rate2_nocoeff - rate_mv0;
   int best_mv_rate = rate_mv0;
-  SubpelMvLimits *mv_limits[2] = { NULL, NULL };
 
   assert(
       IMPLIES(is_adaptive_mvd, mbmi->pb_mv_precision == MV_PRECISION_QTR_PEL));
@@ -2109,14 +2105,10 @@ static int av2_adjust_mvs_for_derive_sign_single_mvd(
                                    mbmi->pb_mv_precision, is_adaptive_mvd,
                                    th_for_num_nonzero));
 
-  // Get the MV limits for both references
-  SUBPEL_MOTION_SEARCH_PARAMS ms_params[2];
-  for (int ref_idx = 0; ref_idx < 1 + is_compound; ref_idx++) {
-    av2_make_default_subpel_ms_params(&ms_params[ref_idx], cpi, x, bsize,
-                                      &ref_mvs[ref_idx], mbmi->pb_mv_precision,
-                                      0, NULL);
-    mv_limits[ref_idx] = &ms_params[ref_idx].mv_limits;
-  }
+  SubpelMvLimits mv_limits;
+  av2_set_subpel_mv_search_range(&mv_limits, &x->mv_limits,
+                                 &ref_mvs[signaled_mv_ref_idx],
+                                 mbmi->pb_mv_precision);
 
   int64_t best_model_rd = INT64_MAX;
   const MV initial_mvs[2] = { mbmi->mv[0].as_mv, mbmi->mv[1].as_mv };
@@ -2155,14 +2147,13 @@ static int av2_adjust_mvs_for_derive_sign_single_mvd(
       update_mv_component_from_mvd(this_mvd.col, ref_mvs[signaled_mv_ref_idx],
                                    1, is_adaptive_mvd, mbmi->pb_mv_precision,
                                    &this_mvs[signaled_mv_ref_idx]);
-      if (av2_is_subpelmv_in_range(mv_limits[signaled_mv_ref_idx],
-                                   this_mvs[signaled_mv_ref_idx])) {
+      if (av2_is_subpelmv_in_range(&mv_limits, this_mvs[signaled_mv_ref_idx])) {
         mbmi->mv[signaled_mv_ref_idx].as_mv = this_mvs[signaled_mv_ref_idx];
         if (is_compound) {
           if (joint_mvd_mode) {
             MV other_mv;
             int valid = get_othermv_for_jointmv_mode(
-                cpi, bsize, x, mbmi, this_mvs[signaled_mv_ref_idx], &other_mv,
+                cpi, x, mbmi, this_mvs[signaled_mv_ref_idx], &other_mv,
                 mbmi->pb_mv_precision, is_adaptive_mvd, signaled_mv_ref_idx);
             if (!valid) continue;
             mbmi->mv[!signaled_mv_ref_idx].as_mv = other_mv;
@@ -2345,7 +2336,7 @@ static int av2_adjust_mvs_for_derive_sign(const AV2_COMP *const cpi,
               if (joint_mvd_mode) {
                 MV other_mv;
                 int valid = get_othermv_for_jointmv_mode(
-                    cpi, bsize, x, mbmi, this_mvs[ref_idx], &other_mv,
+                    cpi, x, mbmi, this_mvs[ref_idx], &other_mv,
                     mbmi->pb_mv_precision, is_adaptive_mvd,
                     start_signaled_mv_ref_idx);
                 if (!valid) continue;
@@ -2679,7 +2670,8 @@ static AVM_INLINE int handle_simple_translation_mode(
 
       // Rebuild the predictor with updated MV
       av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, orig_dst,
-                                    bsize, 0, av2_num_planes(cm) - 1);
+                                    bsize, 0, av2_num_planes(cm) - 1,
+                                    x->tip_unit_hooks);
 
     } else if (num_nonzero_mvd >= th_for_num_nonzero) {
       int last_sign_cost =
@@ -2721,28 +2713,20 @@ static AVM_INLINE int handle_warp_causal_mode(
       has_second_ref(mbmi) ? av2_findSamples(cm, xd, pts1, pts_inref1, 1) : 0;
   if (total_samples0 == 0 && total_samples1 == 0) return -1;
 
-  int pts[SAMPLES_ARRAY_SIZE], pts_inref[SAMPLES_ARRAY_SIZE];
-  mbmi->wm_params[0].wmtype = DEFAULT_WMTYPE;
-  mbmi->wm_params[1].wmtype = DEFAULT_WMTYPE;
-
   mbmi->warp_inter_intra = 0;
 
   int l0_invalid = 1, l1_invalid = 1;
   mbmi->num_proj_ref[0] = total_samples0;
   mbmi->num_proj_ref[1] = total_samples1;
-  memcpy(pts, pts0, total_samples0 * 2 * sizeof(*pts0));
-  memcpy(pts_inref, pts_inref0, total_samples0 * 2 * sizeof(*pts_inref0));
   // Compute the warped motion parameters with a least squares fit
   //  using the collected samples
-  av2_find_projection(mbmi->num_proj_ref[0], pts, pts_inref, bsize,
+  av2_find_projection(mbmi->num_proj_ref[0], pts0, pts_inref0, bsize,
                       mbmi->mv[0].as_mv, &mbmi->wm_params[0], mi_row, mi_col,
                       get_ref_scale_factors_const(cm, mbmi->ref_frame[0]));
   mbmi->wm_params[0].invalid = l0_invalid = 0;
 
   if (has_second_ref(mbmi)) {
-    memcpy(pts, pts1, total_samples1 * 2 * sizeof(*pts1));
-    memcpy(pts_inref, pts_inref1, total_samples1 * 2 * sizeof(*pts_inref1));
-    av2_find_projection(mbmi->num_proj_ref[1], pts, pts_inref, bsize,
+    av2_find_projection(mbmi->num_proj_ref[1], pts1, pts_inref1, bsize,
                         mbmi->mv[1].as_mv, &mbmi->wm_params[1], mi_row, mi_col,
                         get_ref_scale_factors_const(cm, mbmi->ref_frame[1]));
     mbmi->wm_params[1].invalid = l1_invalid = 0;
@@ -2811,7 +2795,7 @@ static AVM_INLINE int handle_warp_causal_mode(
 
     // Build the warped predictor
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize, 0,
-                                  av2_num_planes(cm) - 1);
+                                  av2_num_planes(cm) - 1, x->tip_unit_hooks);
   } else {
     return -1;
   }
@@ -2936,7 +2920,7 @@ static AVM_INLINE int handle_warp_delta_mode(
     if (ret < 0) return -1;
   }
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize, 0,
-                                av2_num_planes(cm) - 1);
+                                av2_num_planes(cm) - 1, x->tip_unit_hooks);
   return 0;
 }
 
@@ -3032,7 +3016,7 @@ static AVM_INLINE int handle_warp_extend_mode(
 
   // Build the warped predictor
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize, 0,
-                                av2_num_planes(cm) - 1);
+                                av2_num_planes(cm) - 1, x->tip_unit_hooks);
   return 0;
 }
 
@@ -3439,7 +3423,7 @@ static AVM_INLINE int evaluate_motion_mode_trial(
 
   const int64_t tmp_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
 
-  if (best->num_rd_check == 0) {
+  if (best->num_rd_check == 0 && !has_second_ref(base_mbmi)) {
     set_mode_rd_slice(args->simple_rd, simple_rd_valid, base_mbmi->mode,
                       get_ref_mv_idx(mbmi, 0),
                       COMPACT_INDEX0_NRS(mbmi->ref_frame[0]), tmp_rd);
@@ -4246,7 +4230,7 @@ static int64_t simple_translation_pred_rd(
   }
 
   av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
-                                AVM_PLANE_Y, AVM_PLANE_Y);
+                                AVM_PLANE_Y, AVM_PLANE_Y, x->tip_unit_hooks);
   int est_rate;
   int64_t est_dist;
   model_rd_sb_fn[MODELRD_CURVFIT](cpi, bsize, x, xd, 0, 0, &est_rate, &est_dist,
@@ -4477,6 +4461,94 @@ static uint64_t ref_mv_idx_to_search(AV2_COMP *const cpi, MACROBLOCK *x,
   }
 
   return result;
+}
+
+// Returns the refinemv_flag handle_compound_inter_prediction() sets for the
+// current precision (the default flag with SIMPLE_TRANSLATION). It does not
+// test idx_mask when this is 1.
+static INLINE int comp_refinemv_by_default(const AV2_COMMON *cm,
+                                           MB_MODE_INFO *mbmi) {
+  const MOTION_MODE motion_mode = mbmi->motion_mode;
+  mbmi->motion_mode = SIMPLE_TRANSLATION;
+  const int refinemv = get_default_refinemv_flag(cm, mbmi);
+  mbmi->motion_mode = motion_mode;
+  return refinemv;
+}
+
+static INLINE int get_bawp_mode_count(const AV2_COMMON *cm, const MACROBLOCK *x,
+                                      const MB_MODE_INFO *mbmi,
+                                      const DryPassCfg *cfg) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  int bawp_mode_count = cm->features.enable_bawp &&
+                        av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col);
+  if (bawp_mode_count && av2_allow_explicit_bawp(mbmi))
+    bawp_mode_count += EXPLICIT_BAWP_SCALE_CNT;
+  // Dry pass: cap BAWP flag (0 => BAWP off).
+  if (x->apply_dry_pass_shortcuts)
+    bawp_mode_count = AVMMIN(bawp_mode_count, cfg->bawp_cap);
+  return bawp_mode_count;
+}
+
+// Computes the ref_mv_idx pre-screening masks (see ref_mv_idx_to_search()) of
+// the current MV precision (mbmi->pb_mv_precision) for BAWP off and, when BAWP
+// is allowed, for every BAWP option. This is called lazily, i.e. only for MV
+// precisions that are actually evaluated. The MB mode info is saved and
+// restored so that the mask evaluation does not alter the state seen by the
+// subsequent predictor search.
+static AVM_INLINE void compute_ref_mv_idx_masks(
+    AV2_COMP *const cpi, MACROBLOCK *x, RD_STATS *rd_stats,
+    HandleInterModeArgs *const args, int64_t ref_best_rd,
+    inter_mode_info (*mode_info)[NUM_MV_PRECISIONS][MAX_REF_MV_SQUARE],
+    BLOCK_SIZE bsize, const int *ref_set, const int flex_mv_cost,
+    int bawp_mode_count, SimpleTransPredCache *pred_cache,
+    uint64_t idx_mask[BAWP_OPTION_CNT][NUM_MV_PRECISIONS]) {
+  const AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  const MvSubpelPrecision pb_mv_precision = mbmi->pb_mv_precision;
+  const int saved_bawp0 = mbmi->bawp_flag[0];
+  const int saved_bawp1 = mbmi->bawp_flag[1];
+
+  mbmi->bawp_flag[0] = 0;
+  mbmi->bawp_flag[1] = 0;
+  // Compound NEAR modes that default to refinemv never read idx_mask[0], and
+  // nothing else the pre-search leaves is read: the mbmi fields it sets are
+  // reset or rewritten first, and is_cwp_allowed() and av2_is_interp_needed()
+  // are 0 under refinemv.
+  const int comp_nearmv =
+      has_second_ref(mbmi) && have_nearmv_in_inter_mode(mbmi->mode);
+  if (!comp_nearmv || !comp_refinemv_by_default(cm, mbmi)) {
+    idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
+        cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
+        bsize, ref_set, flex_mv_cost, pred_cache);
+  }
+
+  if (!bawp_mode_count) {
+    mbmi->bawp_flag[0] = saved_bawp0;
+    mbmi->bawp_flag[1] = saved_bawp1;
+    return;
+  }
+
+  // BAWP pre-screening only diverges from idx_mask[0] inside the
+  // prune_mode_search_simple_translation block when NEAR MV is used and bsize
+  // has more than 64 pixels; otherwise BAWP shares the base mask.
+  if (!cpi->sf.inter_sf.prune_mode_search_simple_translation ||
+      !have_nearmv_in_inter_mode(mbmi->mode) ||
+      num_pels_log2_lookup[bsize] <= 6) {
+    for (int bawp = 1; bawp <= bawp_mode_count; bawp++) {
+      idx_mask[bawp][pb_mv_precision] = idx_mask[0][pb_mv_precision];
+    }
+  } else {
+    for (int bawp = 1; bawp <= bawp_mode_count; bawp++) {
+      mbmi->bawp_flag[0] = bawp;
+      idx_mask[bawp][pb_mv_precision] = ref_mv_idx_to_search(
+          cpi, x, rd_stats, args, ref_best_rd, mode_info[bawp][pb_mv_precision],
+          bsize, ref_set, flex_mv_cost, pred_cache);
+    }
+  }
+
+  mbmi->bawp_flag[0] = saved_bawp0;
+  mbmi->bawp_flag[1] = saved_bawp1;
 }
 
 /*!\brief Motion mode information for inter mode search speedup.
@@ -5021,11 +5093,18 @@ static int process_compound_inter_mode(
   // candidate in av2_compound_type_rd, which means it used the dst_buf
   // rather than the tmp_buf.
   if (mbmi->interinter_comp.type == COMPOUND_AVERAGE && is_luma_interp_done) {
-    if (num_planes > 1) {
+    const int skip_uv_build = cpi->sf.interp_sf.skip_model_rd_uv ||
+                              (cpi->sf.inter_sf.skip_temporary_pred_for_opfl &&
+                               opfl_allowed_cur_pred_mode(cm, xd, mbmi));
+    // Skip building chroma predictors in the conditions that they are not used.
+    if (num_planes > 1 && !skip_uv_build) {
       av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                    AVM_PLANE_U, num_planes - 1);
+                                    AVM_PLANE_U, num_planes - 1,
+                                    x->tip_unit_hooks);
     }
-    *skip_build_pred = INTERP_SKIP_LUMA_SKIP_CHROMA;
+    *skip_build_pred = (num_planes > 1 && skip_uv_build)
+                           ? INTERP_SKIP_LUMA_EVAL_CHROMA
+                           : INTERP_SKIP_LUMA_SKIP_CHROMA;
   }
   return 0;
 }
@@ -5590,7 +5669,8 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
         mbmi->interinter_comp.type != COMPOUND_DIFFWTD;
     const int start_plane = skip_luma_plane ? AVM_PLANE_U : AVM_PLANE_Y;
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, env->orig_dst, bsize,
-                                  start_plane, av2_num_planes(cm) - 1);
+                                  start_plane, av2_num_planes(cm) - 1,
+                                  x->tip_unit_hooks);
   }
 
   // So far we did not make prediction for WARPMV mode
@@ -5700,13 +5780,11 @@ static INLINE int should_skip_newmv(
   for (int ref = 0; ref < is_comp_pred + 1; ref++) {
     const PREDICTION_MODE single_mode = get_single_mode(this_mode, ref);
     if (single_mode == NEWMV || single_mode == WARP_NEWMV) {
-      SUBPEL_MOTION_SEARCH_PARAMS ms_params;
-      MV ref_mv = av2_get_ref_mv(x, ref).as_mv;
-      if (mbmi->pb_mv_precision < MV_PRECISION_HALF_PEL)
-        lower_mv_precision(&ref_mv, mbmi->pb_mv_precision);
-      av2_make_default_subpel_ms_params(&ms_params, cpi, x, bsize, &ref_mv,
-                                        mbmi->pb_mv_precision, 0, NULL);
-      if (!av2_is_subpelmv_in_range(&ms_params.mv_limits, cur_mv[ref].as_mv)) {
+      const MV ref_mv = av2_get_ref_mv(x, ref).as_mv;
+      SubpelMvLimits mv_limits;
+      av2_set_subpel_mv_search_range(&mv_limits, &x->mv_limits, &ref_mv,
+                                     mbmi->pb_mv_precision);
+      if (!av2_is_subpelmv_in_range(&mv_limits, cur_mv[ref].as_mv)) {
         return 1;
       }
     }
@@ -5803,14 +5881,9 @@ static void handle_single_inter_prediction(
   const int base_rate =
       args->ref_frame_cost + args->single_comp_cost + prediction_mode_cost;
 
-  int bawp_enabled = cm->features.enable_bawp &&
-                     av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col);
-  if (bawp_enabled && av2_allow_explicit_bawp(mbmi))
-    bawp_enabled += EXPLICIT_BAWP_SCALE_CNT;
-  // Dry pass: cap BAWP flag (0 => BAWP off).
-  if (x->apply_dry_pass_shortcuts)
-    bawp_enabled = AVMMIN(bawp_enabled, cfg->bawp_cap);
-  const int total_bawp_iters = (bawp_enabled == 0) ? 1 : (1 + 2 * bawp_enabled);
+  const int bawp_mode_count = get_bawp_mode_count(cm, x, mbmi, cfg);
+  const int total_bawp_iters =
+      (bawp_mode_count == 0) ? 1 : (1 + 2 * bawp_mode_count);
 
   for (int ref_mv_idx0 = 0; ref_mv_idx0 < ref_set[0]; ++ref_mv_idx0) {
     *mbmi = base_template;
@@ -5855,6 +5928,9 @@ static void handle_single_inter_prediction(
     int_mv bawp_off_mv = cur_mv[0];
     int64_t bawp_off_newmv_ret_val = 0;
     int bawp_off_rate_mv = 0;
+    // The BAWP options below may reuse the filter search of their chroma twin;
+    // the twin's search records its entry from here on.
+    args->last_saved_interp_stats_idx = -1;
 
     for (int b_idx = 0; b_idx < total_bawp_iters; b_idx++) {
       int bawp_flag = (b_idx + 1) / 2;
@@ -6040,6 +6116,7 @@ static void handle_compound_inter_prediction(
       continue;
     }
 
+    const int_mv init_cur_mv[2] = { cur_mv[0], cur_mv[1] };
     reset_inter_mode_info(cur_mode_info, drl_cost);
 
     if (mbmi->mode != WARPMV && !mbmi->refinemv_flag &&
@@ -6115,19 +6192,8 @@ static void handle_compound_inter_prediction(
       int_mv cwp_cur_mv[2];
       int rate_mv_cwp = 0;
       if (has_newmv) {
-        if (mbmi->mode != WARPMV &&
-            !build_cur_mv(cwp_cur_mv, this_mode, cm, x, skip_repeated_ref_mv)) {
-          continue;
-        }
-        if (mbmi->mode == WARPMV) {
-          cwp_cur_mv[0].as_int = 0;
-          cwp_cur_mv[1].as_int = 0;
-          assert(ref_mv_idx[0] == 0 && ref_mv_idx[1] == 0);
-        }
-        if (mbmi->mode != WARPMV && cpi->sf.flexmv_sf.skip_similar_ref_mv &&
-            skip_similar_ref_mv(cpi, x, bsize)) {
-          continue;
-        }
+        cwp_cur_mv[0] = init_cur_mv[0];
+        cwp_cur_mv[1] = init_cur_mv[1];
         reset_inter_mode_info(cur_mode_info, drl_cost);
 
         *mbmi = cwp_mbmi;
@@ -6208,21 +6274,7 @@ static void handle_compound_inter_prediction(
           continue;
       }
 
-      int_mv scaled_cur_mv[2];
-      if (mbmi->mode != WARPMV && !build_cur_mv(scaled_cur_mv, this_mode, cm, x,
-                                                skip_repeated_ref_mv)) {
-        continue;
-      }
-      if (mbmi->mode == WARPMV) {
-        scaled_cur_mv[0].as_int = 0;
-        scaled_cur_mv[1].as_int = 0;
-        assert(ref_mv_idx[0] == 0 && ref_mv_idx[1] == 0);
-      }
-
-      if (mbmi->mode != WARPMV && cpi->sf.flexmv_sf.skip_similar_ref_mv &&
-          skip_similar_ref_mv(cpi, x, bsize)) {
-        continue;
-      }
+      int_mv scaled_cur_mv[2] = { init_cur_mv[0], init_cur_mv[1] };
 
       reset_inter_mode_info(cur_mode_info, drl_cost);
 
@@ -6451,20 +6503,22 @@ static int64_t handle_inter_mode(
   cap_ref_mv_count_by_bsize(ref_set, has_two_drls, is_comp_pred, bsize,
                             cpi->sf.inter_sf.limit_max_ref_mv_idx);
 
+  const int bawp_mode_count =
+      is_comp_pred ? 0 : get_bawp_mode_count(cm, x, mbmi, cfg);
+  const int prec_start =
+      is_pb_mv_prec_active ? MV_PRECISION_8_PEL : mbmi->max_mv_precision;
+
   inter_mode_info mode_info[BAWP_OPTION_CNT][NUM_MV_PRECISIONS]
                            [MAX_REF_MV_SQUARE];
   // initialize mode_info
-  for (int bawp = 0; bawp < BAWP_OPTION_CNT; bawp++) {
-    for (int prec = MV_PRECISION_8_PEL; prec <= mbmi->max_mv_precision;
-         ++prec) {
-      const int total_ref_mv_idx = ref_set[1] * ref_set[0];
-      for (int flat_idx = 0; flat_idx < total_ref_mv_idx; ++flat_idx) {
-        const int ref_mv_id_1 = flat_idx / ref_set[0];
-        const int ref_mv_id_0 = flat_idx % ref_set[0];
-        const int idx = has_two_drls
-                            ? ref_mv_id_1 * MAX_REF_MV_SEARCH + ref_mv_id_0
-                            : ref_mv_id_0;
-        reset_inter_mode_info(&mode_info[bawp][prec][idx], 0);
+  for (int bawp = 0; bawp <= bawp_mode_count; bawp++) {
+    for (int prec = prec_start; prec <= mbmi->max_mv_precision; ++prec) {
+      for (int ref_mv_id_1 = 0; ref_mv_id_1 < ref_set[1]; ++ref_mv_id_1) {
+        inter_mode_info *const info =
+            &mode_info[bawp][prec]
+                      [has_two_drls ? ref_mv_id_1 * MAX_REF_MV_SEARCH : 0];
+        for (int ref_mv_id_0 = 0; ref_mv_id_0 < ref_set[0]; ++ref_mv_id_0)
+          reset_inter_mode_info(&info[ref_mv_id_0], 0);
       }
     }
   }
@@ -6504,11 +6558,13 @@ static int64_t handle_inter_mode(
 
   const ModeCosts *mode_costs = &x->mode_costs;
 
-  for (int pb_mv_precision = mbmi->max_mv_precision;
-       pb_mv_precision >= MV_PRECISION_8_PEL; pb_mv_precision--) {
-    for (int i = 0; i < MAX_REF_MV_SQUARE - 1; ++i) {
-      save_mv[pb_mv_precision][i][0].as_int = INVALID_MV;
-      save_mv[pb_mv_precision][i][1].as_int = INVALID_MV;
+  if (is_comp_pred && cpi->sf.inter_sf.prune_ref_mv_idx_search) {
+    for (int pb_mv_precision = mbmi->max_mv_precision;
+         pb_mv_precision >= prec_start; pb_mv_precision--) {
+      for (int i = 0; i < MAX_REF_MV_SQUARE - 1; ++i) {
+        save_mv[pb_mv_precision][i][0].as_int = INVALID_MV;
+        save_mv[pb_mv_precision][i][1].as_int = INVALID_MV;
+      }
     }
   }
 
@@ -6516,13 +6572,16 @@ static int64_t handle_inter_mode(
   uint64_t idx_mask[BAWP_OPTION_CNT][NUM_MV_PRECISIONS] = { 0 };
   SimpleTransPredCache pred_cache;
   memset(pred_cache.valid, 0, sizeof(pred_cache.valid));
+  // RD threshold at the entry of this function, used by the ref_mv_idx
+  // pre-screening.
+  const int64_t entry_ref_best_rd = ref_best_rd;
+  set_precision_set(cm, xd, mbmi, bsize);
+  set_most_probable_mv_precision(cm, mbmi, bsize);
+  const PRECISION_SET *precision_def =
+      &av2_mv_precision_sets[mbmi->mb_precision_set];
   if (is_pb_mv_prec_active) {
     const int down_ctx = av2_get_pb_mv_precision_down_context(cm, xd);
     const int mpp_flag_context = av2_get_mpp_flag_context(cm, xd);
-    set_precision_set(cm, xd, mbmi, bsize);
-    set_most_probable_mv_precision(cm, mbmi, bsize);
-    const PRECISION_SET *precision_def =
-        &av2_mv_precision_sets[mbmi->mb_precision_set];
     for (int precision_dx = precision_def->num_precisions - 1;
          precision_dx >= 0; precision_dx--) {
       MvSubpelPrecision pb_mv_precision =
@@ -6533,56 +6592,10 @@ static int64_t handle_inter_mode(
       flex_mv_cost[pb_mv_precision] = cost_mv_precision(
           mode_costs, mbmi->max_mv_precision, pb_mv_precision, down_ctx,
           mbmi->most_probable_pb_mv_precision, mpp_flag_context, mbmi);
-      mbmi->bawp_flag[0] = 0;
-      mbmi->bawp_flag[1] = 0;
-
-      idx_mask[0][pb_mv_precision] = ref_mv_idx_to_search(
-          cpi, x, rd_stats, args, ref_best_rd, mode_info[0][pb_mv_precision],
-          bsize, ref_set, flex_mv_cost[pb_mv_precision], &pred_cache);
-
-      if (cm->features.enable_bawp &&
-          av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
-        // The simple-translation pre-screen does not depend on the BAWP scale
-        // beyond whether BAWP is used at all. Explicit-scale BAWP flags (2, 3)
-        // exist only for NEWMV/NEARMV; for every other mode the evaluation
-        // loop in handle_single_inter_prediction() never reads them, so do not
-        // recompute the identical pre-screen for them.
-        const int bawp_options =
-            2 + (av2_allow_explicit_bawp(mbmi) ? EXPLICIT_BAWP_SCALE_CNT : 0);
-        for (int bawp = 1; bawp < bawp_options; bawp++) {
-          mbmi->bawp_flag[0] = bawp;
-          idx_mask[bawp][pb_mv_precision] =
-              ref_mv_idx_to_search(cpi, x, rd_stats, args, ref_best_rd,
-                                   mode_info[bawp][pb_mv_precision], bsize,
-                                   ref_set, flex_mv_cost[pb_mv_precision],
-                                   &pred_cache);
-        }
-        mbmi->bawp_flag[0] = 0;
-      }
-    }
-  } else {
-    set_mv_precision(mbmi, mbmi->max_mv_precision);
-    mbmi->bawp_flag[0] = 0;
-    mbmi->bawp_flag[1] = 0;
-
-    idx_mask[0][mbmi->max_mv_precision] = ref_mv_idx_to_search(
-        cpi, x, rd_stats, args, ref_best_rd,
-        mode_info[0][mbmi->max_mv_precision], bsize, ref_set, 0, &pred_cache);
-
-    if (cm->features.enable_bawp &&
-        av2_allow_bawp(cm, mbmi, xd->mi_row, xd->mi_col)) {
-      const int bawp_options =
-          2 + (av2_allow_explicit_bawp(mbmi) ? EXPLICIT_BAWP_SCALE_CNT : 0);
-      for (int bawp = 1; bawp < bawp_options; bawp++) {
-        mbmi->bawp_flag[0] = bawp;
-        idx_mask[bawp][mbmi->max_mv_precision] = ref_mv_idx_to_search(
-            cpi, x, rd_stats, args, ref_best_rd,
-            mode_info[bawp][mbmi->max_mv_precision], bsize, ref_set, 0,
-            &pred_cache);
-      }
-      mbmi->bawp_flag[0] = 0;
     }
   }
+  mbmi->bawp_flag[0] = 0;
+  mbmi->bawp_flag[1] = 0;
   set_mv_precision(mbmi, mbmi->max_mv_precision);
 
   // Setup search environment and state for evaluating inter prediction
@@ -6611,11 +6624,6 @@ static int64_t handle_inter_mode(
       &best_rd_stats_uv, &best_mbmi, &best_xskip_txfm, best_blk_skip,
       best_tx_type_map, best_cctx_type_map, best_cwp_costs, best_cwp_idxs,
       &ref_best_rd, best_ref_mv_idx, &mode_info, &save_mv);
-
-  set_precision_set(cm, xd, mbmi, bsize);
-  set_most_probable_mv_precision(cm, mbmi, bsize);
-  const PRECISION_SET *precision_def =
-      &av2_mv_precision_sets[mbmi->mb_precision_set];
 
   MvSubpelPrecision best_precision_so_far = mbmi->max_mv_precision;
   int64_t best_precision_rd_so_far = INT64_MAX;
@@ -6656,6 +6664,10 @@ static int64_t handle_inter_mode(
       }
     }
 
+    // Lazily compute the ref_mv_idx pre-screening masks for this precision
+    // only.
+    const int64_t mask_ref_best_rd = entry_ref_best_rd;
+
     if (!is_comp_pred) {
       const MV_REFERENCE_FRAME refs[2] = {
         COMPACT_INDEX0_NRS(mbmi->ref_frame[0]),
@@ -6672,12 +6684,22 @@ static int64_t handle_inter_mode(
       }
       if (cur_ref_set[0] == 0) continue;
 
+      compute_ref_mv_idx_masks(cpi, x, rd_stats, args, mask_ref_best_rd,
+                               mode_info, bsize, ref_set,
+                               flex_mv_cost[pb_mv_precision], bawp_mode_count,
+                               &pred_cache, idx_mask);
+
       handle_single_inter_prediction(
           cpi, tile_data, x, &env, &search_state, this_mode, bsize, cur_ref_set,
           precision_dx, precision_def, &best_precision_so_far,
           &best_precision_dx_so_far, &best_precision_rd_so_far, mode_ctx, args,
           flex_mv_cost, idx_mask);
     } else {
+      compute_ref_mv_idx_masks(cpi, x, rd_stats, args, mask_ref_best_rd,
+                               mode_info, bsize, ref_set,
+                               flex_mv_cost[pb_mv_precision], 0, &pred_cache,
+                               idx_mask);
+
       handle_compound_inter_prediction(
           cpi, tile_data, x, &env, &search_state, this_mode, bsize, cur_ref_set,
           precision_dx, precision_def, &best_precision_so_far,
@@ -6722,7 +6744,8 @@ static INLINE int is_bv_valid(const FULLPEL_MV *full_mv, const AV2_COMMON *cm,
   if (!av2_is_fullmv_in_range(&fullms_params.mv_limits, *full_mv,
                               fullms_params.mv_cost_params.pb_mv_precision))
     return 0;
-  if (!av2_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize, cm->mib_size_log2))
+  if (!av2_enc_is_dv_valid(dv, cm, xd, mi_row, mi_col, bsize,
+                           cm->mib_size_log2))
     return 0;
   return 1;
 }
@@ -7444,7 +7467,8 @@ static int64_t rd_pick_intrabc_mode_sb(const AV2_COMP *cpi, MACROBLOCK *x,
           if (morph_idx == 0) {
             // Build intra bc predictor for yuv planes as baseline.
             av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, NULL, bsize,
-                                          0, av2_num_planes(cm) - 1);
+                                          0, av2_num_planes(cm) - 1,
+                                          x->tip_unit_hooks);
           } else {
             // Build the y predictor using a linear model.
             const bool valid =
@@ -7823,7 +7847,7 @@ static AVM_INLINE void rd_pick_skip_mode(
     }
 
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize, 0,
-                                  av2_num_planes(cm) - 1);
+                                  av2_num_planes(cm) - 1, x->tip_unit_hooks);
     for (int i = 0; i < num_planes; i++) {
       assert(xd->plane[i].dst.buf == orig_dst.plane[i]);
       assert(xd->plane[i].dst.stride == orig_dst.stride[i]);
@@ -8030,7 +8054,8 @@ static AVM_INLINE void refine_winner_mode_tx(
         const int mi_row = xd->mi_row;
         const int mi_col = xd->mi_col;
         av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize,
-                                      0, av2_num_planes(cm) - 1);
+                                      0, av2_num_planes(cm) - 1,
+                                      x->tip_unit_hooks);
 
         av2_subtract_plane(x, bsize, 0, cm->width, cm->height);
         if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
@@ -9201,6 +9226,7 @@ static int skip_inter_mode(AV2_COMP *cpi, MACROBLOCK *x,
   int mul_fact = args->search_state->best_mode_skippable
                      ? args->mode_thresh_mul_fact
                      : (1 << MODE_THRESH_QBITS);
+  assert(this_mode >= INTER_MODE_START && this_mode < INTER_MODE_END);
   int64_t mode_threshold =
       (base_mode_threshold * mul_fact) >> MODE_THRESH_QBITS;
 
@@ -9340,7 +9366,7 @@ static void tx_search_best_inter_candidates(
       { p[0].dst.stride, p[1].dst.stride, p[2].dst.stride },
     };
     av2_enc_build_inter_predictor(cm, xd, mi_row, mi_col, &orig_dst, bsize, 0,
-                                  av2_num_planes(cm) - 1);
+                                  av2_num_planes(cm) - 1, x->tip_unit_hooks);
 
     // Initialize RD stats
     RD_STATS rd_stats;
@@ -10060,6 +10086,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   const ModeCosts *const mode_costs = &x->mode_costs;
   const int *const comp_inter_cost =
       mode_costs->comp_inter_cost[av2_get_reference_mode_context(cm, xd)];
+  // Frame buffers are recycled, so cached joint-search predictions must not
+  // outlive this search.
+  x->joint_mvd_pred.num_filled = 0;
   mbmi->use_intrabc[xd->tree_type == CHROMA_PART] = 0;
   mbmi->local_rest_type = 1;
   mbmi->local_ccso_blk_flag = 1;
@@ -10071,40 +10100,35 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES,
     INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES, INTERINTRA_MODES
   };
-  HandleInterModeArgs args = {
-    search_state.single_newmv,
-    search_state.single_newmv_rate,
-    search_state.single_newmv_valid,
-    search_state.modelled_rd,
-    INT_MAX,
-    INT_MAX,
-    search_state.simple_rd,
-    inter_sf->prune_newmv_modes_using_prior_rd ? search_state.single_inter_rd
-                                               : NULL,
-    0,
-    interintra_modes,
-    { { 0, { { 0 } }, { 0 }, 0, { 0 }, 0, 0, 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    { { 0 } },
-    0,
-    apply_dry_pass_shortcuts ? &dry_pass_cfg : NULL,
-    { { 0 } },
-    { 0 },
-  };
+  // The stats arrays are only read below their counters, so they are not
+  // zeroed.
+  HandleInterModeArgs args;
+  args.single_newmv = search_state.single_newmv;
+  args.single_newmv_rate = search_state.single_newmv_rate;
+  args.single_newmv_valid = search_state.single_newmv_valid;
+  args.modelled_rd = search_state.modelled_rd;
+  args.ref_frame_cost = INT_MAX;
+  args.single_comp_cost = INT_MAX;
+  args.simple_rd = search_state.simple_rd;
+  args.single_inter_rd = inter_sf->prune_newmv_modes_using_prior_rd
+                             ? search_state.single_inter_rd
+                             : NULL;
+  args.skip_motion_mode = 0;
+  args.inter_intra_mode = interintra_modes;
+  args.interp_filter_stats_idx = 0;
+  args.new_newmv_stats_idx = 0;
+  args.near_newmv_stats_idx = 0;
+  args.new_nearmv_stats_idx = 0;
+  args.joint_newmv_stats_idx = 0;
+  args.joint_amvdnewmv_stats_idx = 0;
+  args.new_newmv_amvd_stats_idx = 0;
+  args.new_nearmv_amvd_stats_idx = 0;
+  args.near_newmv_amvd_stats_idx = 0;
+  args.dry_pass_cfg = apply_dry_pass_shortcuts ? &dry_pass_cfg : NULL;
+  av2_zero(args.interp_filter_stats_by_ref);
+  av2_zero(args.interp_filter_stats_ref_count);
+  args.last_saved_interp_stats_idx = -1;
+  av2_zero(args.last_saved_interp_cand);
 
   // Indicates the appropriate number of simple translation winner modes for
   // exhaustive motion mode evaluation.
@@ -10283,15 +10307,17 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     for (int k = 0; k < pool_size; ++k) pool[k] = INT64_MAX;
   }
 
-  const int prune_comp_by_single =
-      inter_sf->prune_comp_search_by_single_result > 0;
-  const int prune_comp_best_single =
-      inter_sf->prune_comp_using_best_single_mode_ref > 0;
-  const int prune_comp_using_single_ref =
-      inter_sf->prune_compound_using_single_ref;
-  const int motion_mode_winner = sf->winner_mode_sf.motion_mode_for_winner_cand;
   const int reference_mode = cm->current_frame.reference_mode;
   const int reference_mode_select = reference_mode == REFERENCE_MODE_SELECT;
+  const int comp_ref_allowed =
+      reference_mode != SINGLE_REFERENCE && is_comp_ref_allowed(bsize);
+  const int prune_comp_by_single =
+      comp_ref_allowed && inter_sf->prune_comp_search_by_single_result > 0;
+  const int prune_comp_best_single =
+      comp_ref_allowed && inter_sf->prune_comp_using_best_single_mode_ref > 0;
+  const int prune_comp_using_single_ref =
+      comp_ref_allowed && inter_sf->prune_compound_using_single_ref;
+  const int motion_mode_winner = sf->winner_mode_sf.motion_mode_for_winner_cand;
 
   const int num_total_refs = cm->ref_frames_info.num_total_refs;
   const int num_same_ref_compound = cm->ref_frames_info.num_same_ref_compound;
@@ -10305,8 +10331,6 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   const int bru_enabled = cm->bru.enabled;
   const int bru_update_ref_idx = cm->bru.update_ref_idx;
   const int tip_allowed = is_tip_allowed(cm, xd);
-  const int comp_ref_allowed =
-      reference_mode != SINGLE_REFERENCE && is_comp_ref_allowed(bsize);
   const int warpmv_allowed =
       (features->enabled_motion_modes & (1 << WARP_DELTA)) != 0 &&
       features->allow_warpmv_mode && is_warpmv_allowed_bsize(bsize);
@@ -10424,6 +10448,12 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     // passed via opfl_modes_allowed)
     if (this_mode >= NEAR_NEARMV_OPTFLOW &&
         !opfl_allowed_cur_refs_bsize(cm, xd, mbmi))
+      continue;
+
+    if (is_joint_mvd_coding_mode(this_mode) &&
+        (is_ref_frame_same_side(cm, mbmi) ||
+         cm->ref_frame_relative_dist[ref_frame] !=
+             cm->ref_frame_relative_dist[second_ref_frame]))
       continue;
 
     // Skip OPFL when refs are highly asymmetric in temporal distance.

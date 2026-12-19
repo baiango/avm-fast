@@ -21,6 +21,7 @@
 #include "av2/common/enums.h"
 #include "av2/common/intra_dip.h"
 #include "av2/common/mvref_common.h"
+#include "av2/common/secondary_tx.h"
 
 #include "av2/encoder/enc_enums.h"
 #include "av2/encoder/hash.h"
@@ -52,6 +53,9 @@ extern "C" {
 #define MAX_WINNER_MODE_COUNT_INTRA 2
 //! Number of inter winner modes kept
 #define MAX_WINNER_MODE_COUNT_INTER 2
+//! Maximum number of winner modes kept
+#define MAX_WINNER_MODE_COUNT \
+  AVMMAX(MAX_WINNER_MODE_COUNT_INTRA, MAX_WINNER_MODE_COUNT_INTER)
 
 //! Number of txfm hash records kept for the partition block.
 #define RD_RECORD_BUFFER_LEN 8
@@ -138,10 +142,18 @@ typedef struct {
  * This struct also stores the txfm buffers and quantizer settings.
  */
 typedef struct macroblock_plane {
-  //! Stores source - pred so the txfm can be computed later
-  DECLARE_ALIGNED(32, int16_t, src_diff[MAX_SB_SQUARE]);
-  //! Temporary buffer for primary transform coeffs
-  DECLARE_ALIGNED(32, int32_t, temp_coeff[4096]);
+  //! Stores source - pred so the txfm can be computed later (MAX_SB_SQUARE,
+  //! 32-byte aligned, owned by ThreadData::src_diff_buf).
+  int16_t *src_diff;
+  //! Temporary buffer for primary transform coeffs (MAX_TX_SQUARE entries,
+  //! 32-byte aligned, owned by ThreadData::temp_coeff_buf).
+  int32_t *temp_coeff;
+  //! Pre-reordered IST input buffer; one slot per unique coeff8x8_mapping_idx
+  //! value (IST_INPUT_BUF_SLOTS slots), cached across the STX kernel search
+  //! loop to avoid redundant coefficient reordering for kernels sharing the
+  //! same mapping.
+  DECLARE_ALIGNED(32, int32_t,
+                  ist_input_buf[IST_INPUT_BUF_SLOTS][IST_8x8_WIDTH]);
   //! Dequantized coefficients
   tran_low_t *dqcoeff;
   //! Quantized coefficients
@@ -506,33 +518,42 @@ typedef struct {
 /*! \brief Contains data for simple motion
  */
 typedef struct SimpleMotionData {
-  MV fullmv;                         /*!< mv full */
-  MV submv;                          /*!< mv subpel */
-  unsigned int sse;                  /*!< sse */
-  unsigned int var;                  /*!< variance */
-  int64_t dist;                      /*!< distortion */
-  int rate;                          /*!< rate */
-  int64_t rdcost;                    /*!< rdcost */
-  int valid;                         /*!< whether valid */
-  BLOCK_SIZE bsize;                  /*!< blocksize */
-  int mi_row;                        /*!< row position in mi units */
-  int mi_col;                        /*!< col position in mi units */
-  int errorperbit;                   /*!< error per bit */
-  MV start_mv_list[kSMSMaxStartMVs]; /*!< start mv list */
-  int num_start_mvs;                 /*!< number of start mvs */
-  int has_prev_partition;            /*!< has previous partition */
-  PARTITION_TYPE prev_partition;     /*!< previous partition */
+  // The first 64 bytes hold the generation stamps and the hot motion data, so
+  // a lookup touches a single cache line.
+  //! Full-reset generation this entry was last cleared in.
+  uint64_t sms_gen;
+  //! Cross-pass reset generation this entry was last cleared in.
+  uint64_t sms_xgen;
+  int64_t dist;     /*!< distortion */
+  int64_t rdcost;   /*!< rdcost */
+  MV fullmv;        /*!< mv full */
+  MV submv;         /*!< mv subpel */
+  unsigned int sse; /*!< sse */
+  unsigned int var; /*!< variance */
+  int rate;         /*!< rate */
+  int valid;        /*!< whether valid */
+
   struct PICK_MODE_CONTEXT
       *mode_cache[NUMBER_OF_CACHED_MODES]; /*!< mode cache */
   struct SIMPLE_MOTION_DATA_TREE *old_sms; /*!< old sms */
+  MV start_mv_list[kSMSMaxStartMVs];       /*!< start mv list */
+  int mi_row;                              /*!< row position in mi units */
+  int mi_col;                              /*!< col position in mi units */
+  int errorperbit;                         /*!< error per bit */
+  int num_start_mvs;                       /*!< number of start mvs */
+  int has_prev_partition;                  /*!< has previous partition */
+  int ref_frame;                           /*!< ref frame used */
+  int rdmult;                              /*!< rd_mult for the block */
+#if CONFIG_ML_PART_SPLIT
+  //! Residual stats used by ML models.
+  ResidualStats residual_stats;
+#endif  // CONFIG_ML_PART_SPLIT
 
-  int ref_frame; /*!< ref frame used */
-  int rdmult;    /*!< rd_mult for the block */
+  BLOCK_SIZE bsize;              /*!< blocksize */
+  PARTITION_TYPE prev_partition; /*!< previous partition */
 #if CONFIG_ML_PART_SPLIT
   //! Has residual stats been computed, this is controlled by the flag.
   bool residual_stats_valid;
-  //! Residual stats used by ML models.
-  ResidualStats residual_stats;
 #endif  // CONFIG_ML_PART_SPLIT
 } SimpleMotionData;
 
@@ -639,6 +660,10 @@ typedef struct SimpleMotionDataBufs {
   // 8:1 blocks
   MAKE_SM_DATA_BUF(64, 8, 1);
   MAKE_SM_DATA_BUF(32, 4, 1);
+
+  // Lazy reset counters, 64-bit so they cannot wrap.
+  uint64_t cur_gen;
+  uint64_t cur_xgen;
   /*!\endcond */
 } SimpleMotionDataBufs;
 
@@ -748,16 +773,16 @@ typedef struct {
    *   Since this operates on the partition block level, this can give us a
    *   whole txfm partition tree.
    */
-  //! Txfm hash record for the whole coding block.
-  MB_RD_RECORD mb_rd_record;
+  //! Txfm hash record for the whole coding block (owned by ThreadData).
+  MB_RD_RECORD *mb_rd_record;
 
   /*! \brief Transform search result cache.
    *
    * Superblock-row-scoped table of winning transform types, see tx_cache.h.
-   * Held by value so that it is per-thread and has this struct's lifetime;
-   * gated by TX_SPEED_FEATURES::use_tx_result_cache.
+   * Heap-allocated on demand per ThreadData and gated by
+   * TX_SPEED_FEATURES::use_tx_result_cache.
    */
-  TxCache tx_result_cache;
+  TxCache *tx_result_cache;
 
   /*! \brief Number of txb splits.
    *
@@ -1143,6 +1168,8 @@ typedef struct {
   uint32_t gen;
   int cost;
 } MvSmallCostEntry;
+/*! \brief Per-precision MV shell cost LUT row. */
+typedef int MvJointShellCost[(2 * MV_MAX) + 1];
 
 /*! \brief Holds mv costs for encoding and motion search.
  */
@@ -1161,8 +1188,10 @@ typedef struct {
    * Here are the entropy costs needed to encode a given mv.
    ****************************************************************************/
   /**@{*/
-  /*! costs to code mvd shell index. */
-  int nmv_joint_shell_cost[NUM_MV_PRECISIONS][(2 * MV_MAX) + 1];
+  /*! costs to code mvd shell index (NUM_MV_PRECISIONS rows, owned by
+   * ThreadData::nmv_joint_shell_cost; shared read-only across workers when
+   * cost_upd_freq.mv == COST_UPD_OFF). */
+  MvJointShellCost *nmv_joint_shell_cost;
 
   /*! costs to code col_mv_greater_flags. */
   int col_mv_greater_flags_costs[NUM_MV_PRECISIONS]
@@ -1225,8 +1254,10 @@ typedef struct {
 /*! \brief Holds mv costs for intrabc.
  */
 typedef struct {
-  /*! Costs for coding the joint shell. */
-  int dv_joint_shell_cost[NUM_MV_PRECISIONS][(2 * MV_MAX) + 1];
+  /*! Costs for coding the joint shell (NUM_MV_PRECISIONS rows, owned by
+   * ThreadData::dv_joint_shell_cost; shared read-only across workers when
+   * cost_upd_freq.mv == COST_UPD_OFF). */
+  MvJointShellCost *dv_joint_shell_cost;
 
   /*! Costs for coding the jgreater flags. */
   int dv_col_mv_greater_flags_costs[NUM_MV_PRECISIONS]
@@ -1348,6 +1379,119 @@ typedef enum {
 } SOURCE_SAD;
 #define SINGLE_REF_MODES ((REF_FRAMES - 1) * 4)
 /*!\endcond */
+
+//! Most other-list predictions a JointMvdPredCache holds.
+#define JOINT_MVD_PRED_SLOTS 64
+//! Size of the per-thread buffer of a JointMvdPredCache, in pixels.
+#define JOINT_MVD_PRED_BUF_PELS (256 * 1024)
+
+/*! \brief Other-list luma predictions built by the joint MVD searches.
+ *
+ * Holds the predictions of one block and one reference buffer, so that the
+ * CWP and JMVD scale reruns of the JOINT_NEWMV searches reuse them.
+ */
+typedef struct {
+  //! Number of filled slots. Slots are filled in order.
+  int num_filled;
+  //! Number of slots that fit in buf at the current block size.
+  int num_slots;
+  //! Size of a slot in pixels, at least w * h + 32.
+  int slot_pels;
+  //! Row of the block the predictions belong to, in mi units.
+  int mi_row;
+  //! Column of the block the predictions belong to, in mi units.
+  int mi_col;
+  //! Size of the block the predictions belong to.
+  BLOCK_SIZE bsize;
+  //! Reference buffer the predictions are built from.
+  const uint16_t *ref_buf;
+  //! Stride of ref_buf.
+  int ref_stride;
+  //! MV of the prediction in each filled slot.
+  MV_DATA_TYPE mv[JOINT_MVD_PRED_SLOTS];
+  //! Per-thread buffer of JOINT_MVD_PRED_BUF_PELS pixels that holds the slots.
+  uint16_t *buf;
+} JointMvdPredCache;
+
+//! Number of slots of a MotionSearchMemo.
+#define MS_MEMO_SLOTS 4096
+
+/*! \brief The inputs of a single-reference motion search that vary within a
+ * superblock. Compared with memcmp, so it is zeroed before it is filled.
+ */
+typedef struct {
+  //! Reference MV row, at the searched precision.
+  int32_t ref_mv_row;
+  //! Reference MV column, at the searched precision.
+  int32_t ref_mv_col;
+  //! Full-pel start row of the search.
+  int32_t start_row;
+  //! Full-pel start column of the search.
+  int32_t start_col;
+  //! Full-pel search range; INT_MAX when not reduced.
+  int32_t search_range;
+  //! MV cost scale x->mv_costs.errorperbit.
+  int32_t errorperbit;
+  //! MV cost scale x->mv_costs.sadperbit.
+  int32_t sadperbit;
+  //! Row of the block, in mi units.
+  int16_t mi_row;
+  //! Column of the block, in mi units.
+  int16_t mi_col;
+  //! Block size.
+  int8_t bsize;
+  //! Reference frame.
+  int8_t ref;
+  //! MV precision of the search.
+  int8_t precision;
+  //! First step of the full-pel search.
+  int8_t step_param;
+  //! 1 for the refinement of av2_single_motion_search_high_precision().
+  int8_t refine_only;
+  //! 1 for the MVD search of WARPMV.
+  int8_t warpmv;
+  //! Number of optical-flow full-pel refinement iterations.
+  int8_t opfl_its;
+  //! Padding, zero.
+  int8_t pad;
+} MsMemoKey;
+
+/*! \brief A stored motion search result of a MotionSearchMemo. */
+typedef struct {
+  //! Inputs of the search.
+  MsMemoKey key;
+  //! Superblock the entry belongs to; it is free in any other.
+  uint32_t sb_id;
+  //! Cost of the full-pel result.
+  int bestsme;
+  //! Best full-pel MV.
+  FULLPEL_MV full_mv;
+  //! Second best full-pel MV.
+  FULLPEL_MV second_mv;
+  //! Cost list of the full-pel search.
+  int cost_list[5];
+  //! Whether the sub-pel result below is filled.
+  int has_subpel;
+  //! Result of the sub-pel search.
+  MV subpel_mv;
+  //! x->pred_sse after the sub-pel search.
+  unsigned int pred_sse;
+  //! Cost returned by the sub-pel search of the refinement.
+  int subpel_sme;
+} MsMemoEntry;
+
+/*! \brief Results of the single-reference motion searches of one superblock.
+ *
+ * One per thread. The wet pass of the two-pass partition search repeats many of
+ * the dry pass's searches with the same inputs, and those return the stored
+ * result.
+ */
+typedef struct MotionSearchMemo {
+  //! Entries, found by hashing the key and probing 8 slots.
+  MsMemoEntry slot[MS_MEMO_SLOTS];
+  //! Id of the current superblock.
+  uint32_t sb_id;
+} MotionSearchMemo;
 struct inter_modes_info;
 
 /*! \brief Encoder's parameters related to the current coding block.
@@ -1376,6 +1520,13 @@ typedef struct macroblock {
    * final bitstream packing.
    */
   MACROBLOCKD e_mbd;
+
+  /*! \brief The TIP unit cache of the superblock being encoded.
+   *
+   * Set by encode_sb_row() (see tip_memo.h) and NULL otherwise; passed to
+   * av2_enc_build_inter_predictor().
+   */
+  const struct TipUnitHooks *tip_unit_hooks;
 
   /*! \brief Derived coding information.
    *
@@ -1431,6 +1582,16 @@ typedef struct macroblock {
    *  Buffer used for upsampled prediction.
    */
   uint16_t *upsample_pred;
+  //! Other-list predictions of the joint MVD searches.
+  JointMvdPredCache joint_mvd_pred;
+  //! Scratch for the CCTX search: 2 * MAX_SB_SQUARE + 4 * MAX_TX_SQUARE.
+  tran_low_t *cctx_scratch;
+  //! Scratch for the CCTX joint UV reconstruction: 2 * MAX_TX_SQUARE.
+  uint16_t *cctx_recon;
+  //! Scratch for the one-sided OPFL MV refinement: 6 * MAX_SB_SQUARE.
+  int16_t *omvs_scratch;
+  //! Motion search memo of the current superblock (the thread's ms_memo).
+  MotionSearchMemo *ms_memo;
   /**@}*/
 
   /*****************************************************************************
@@ -1583,8 +1744,7 @@ typedef struct macroblock {
    * In the second pass, we retry the winner modes with more thorough txfm
    * options.
    */
-  WinnerModeStats winner_mode_stats[AVMMAX(MAX_WINNER_MODE_COUNT_INTRA,
-                                           MAX_WINNER_MODE_COUNT_INTER)];
+  WinnerModeStats *winner_mode_stats;
   //! Tracks how many winner modes there are.
   int winner_mode_count;
 
@@ -1649,6 +1809,13 @@ typedef struct macroblock {
    * Contains the hash table, hash function, and buffer used for intrabc.
    */
   IntraBCHashInfo intrabc_hash_info;
+
+  /*! \brief Set when the SB rows of a tile are encoded by several threads.
+   *
+   * IntraBC may then only reference the area that row-mt guarantees is
+   * already reconstructed, see av2_enc_is_dv_valid().
+   */
+  int rowmt_ibc_restrict;
   /**@}*/
 
   /*****************************************************************************
@@ -1735,6 +1902,13 @@ typedef struct macroblock {
    * if the coefficient was quantized up and if it can be further adjusted.
    */
   coeff_info *coef_info;
+  /*! \brief Scratch dqcoeff buffer used by search_tx_type().
+   *
+   * This buffer is used by search_tx_type() to swap dqcoeff in
+   * macroblockd_plane so that we can keep dqcoeff of the best tx_type. Keeping
+   * it here instead of on the function stack avoids a 256 kB stack allocation.
+   */
+  tran_low_t *dqcoeff_buf;
   /*!\brief Number of pixels in current thread that choose palette mode in the
    * fast encoding stage for screen content tool detemination.
    */
@@ -1752,6 +1926,14 @@ typedef struct macroblock {
    * which are used for pruning compound modes in inter mode
    * evaluation. */
   int64_t top_comp_est_rd[TOP_COMP_EST_RD_COUNT];
+  /*! \brief Set while dst holds the luma prediction intra_model_yrd() made
+   * for the first transform block of the uniform tx search being run. */
+  int8_t intra_y_pred_ready;
+  /*! \brief Set by intra_model_yrd() when it predicted luma into dst (rather
+   * than evaluating a moment-based model without touching dst). */
+  int8_t intra_y_pred_avail;
+  /*! \brief Transform size of that prediction. */
+  TX_SIZE intra_y_pred_tx;
 #if CONFIG_DIP_EXT_PRUNING
   /*! \brief Holds DIP related features used in ML based pruning. */
   struct DipMlInfo dip_ml_feature;
@@ -1825,17 +2007,18 @@ static AVM_INLINE bool is_bsize_gt(BLOCK_SIZE bsize1, BLOCK_SIZE bsize2) {
 
 /*!\brief Reset the winner-mode bookkeeping without clearing the palette map.
  *
- * `av2_zero(x->winner_mode_stats)` clears 132,480 bytes, of which 131,072
- * Zeroing them costs 128 KB of memory traffic per mode search, at both call
- * sites, to initialise storage that is written before it is read.
+ * Clearing the full `x->winner_mode_stats` buffer (`MAX_WINNER_MODE_COUNT`
+ * entries) would zero `MAX_WINNER_MODE_COUNT * MAX_SB_SQUARE` bytes (128 KB)
+ * of `color_index_map` storage per mode search, at both call sites, even
+ * though it is written before it is read.
  *
  * Every other field is still cleared, field by field rather than by a span, so
  * that adding a member to WinnerModeStats produces a compile-time reminder
  * rather than a silently uninitialised field.
  */
 static INLINE void av2_reset_winner_mode_stats(MACROBLOCK *x) {
-  const int n =
-      (int)(sizeof(x->winner_mode_stats) / sizeof(x->winner_mode_stats[0]));
+  assert(x->winner_mode_stats != NULL);
+  const int n = MAX_WINNER_MODE_COUNT;
   for (int i = 0; i < n; ++i) {
     WinnerModeStats *const ws = &x->winner_mode_stats[i];
     av2_zero(ws->mbmi);

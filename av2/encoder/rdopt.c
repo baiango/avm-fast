@@ -2466,6 +2466,16 @@ static int prune_motion_mode(int64_t this_model_rd,
   const int threshold_slot = AVMMIN(prune_top, TOP_MOTION_MODE_MODEL_COUNT) - 1;
   // top_motion_mode_model_rd[] holds the smallest model RDs seen so far,
   // in ascending order, kept sorted up to threshold_slot.
+  const int64_t worst = top_motion_mode_model_rd[threshold_slot];
+  if (this_model_rd >= worst) {
+    // Never prune the prune-exempt setting, even when its model RD does not
+    // rank.
+    if (motion_mode_is_prune_exempt(cm, xd, bsize)) return 0;
+    // Did not rank: prune only if worse than every kept value. Caller must
+    // initialize top_motion_mode_model_rd[] to INT64_MAX so the pool fills
+    // first.
+    return this_model_rd > worst;
+  }
   for (int i = 0; i <= threshold_slot; i++) {
     if (this_model_rd < top_motion_mode_model_rd[i]) {
       for (int j = threshold_slot; j > i; j--) {
@@ -2475,11 +2485,7 @@ static int prune_motion_mode(int64_t this_model_rd,
       return 0;  // Ranked among the best -> compute full RD.
     }
   }
-  // Never prune the prune-exempt setting, even when its model RD does not rank.
-  if (motion_mode_is_prune_exempt(cm, xd, bsize)) return 0;
-  // Did not rank: prune only if worse than every kept value. Caller must
-  // initialize top_motion_mode_model_rd[] to INT64_MAX so the pool fills first.
-  return this_model_rd > top_motion_mode_model_rd[threshold_slot];
+  return 0;
 }
 
 // Records the best fast/full RD for a given (mode, refs) into the

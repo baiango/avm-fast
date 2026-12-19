@@ -355,6 +355,150 @@ void av2_setup_src_planes(MACROBLOCK *x, const YV12_BUFFER_CONFIG *src,
   }
 }
 
+#define R5_DQ_CACHE_SLOTS 4
+typedef struct R5DeltaQCache {
+  const AV2_COMP *cpi;
+  int sb_cols;
+  int sb_rows;
+  int mib_size_log2;
+  int active;
+  int8_t *levels;
+} R5DeltaQCache;
+
+static R5DeltaQCache r5_delta_q_caches[R5_DQ_CACHE_SLOTS];
+
+typedef struct R5DeltaQEnergyCtx {
+  const AV2_COMP *cpi;
+  const YV12_BUFFER_CONFIG *source;
+  BLOCK_SIZE sb_size;
+  int sb_cols;
+  int sb_rows;
+  int mib_size_log2;
+  int num_workers;
+  int8_t *levels;
+} R5DeltaQEnergyCtx;
+
+static int r5_delta_q_energy_worker(void *data1, void *data2) {
+  R5DeltaQEnergyCtx *const ctx = (R5DeltaQEnergyCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_workers) return 1;
+  struct macroblock_plane *const plane =
+      (struct macroblock_plane *)avm_calloc(1, sizeof(*plane));
+  if (plane == NULL) return 0;
+  MACROBLOCK *const tmp = (MACROBLOCK *)plane;
+  const uint16_t *const src0 = ctx->source->buffers[0];
+  const int stride = ctx->source->strides[0];
+  const int row_begin = (ctx->sb_rows * idx) / ctx->num_workers;
+  const int row_end = (ctx->sb_rows * (idx + 1)) / ctx->num_workers;
+  for (int r = row_begin; r < row_end; ++r) {
+    const int mi_row = r << ctx->mib_size_log2;
+    const uint16_t *const row_base =
+        src0 + (size_t)(mi_row * MI_SIZE) * (size_t)stride;
+    int8_t *const level_row =
+        ctx->levels + (size_t)r * (size_t)ctx->sb_cols;
+    for (int c = 0; c < ctx->sb_cols; ++c) {
+      const int mi_col = c << ctx->mib_size_log2;
+      tmp->plane[0].src.buf = (uint16_t *)(row_base + mi_col * MI_SIZE);
+      tmp->plane[0].src.stride = stride;
+      const int level =
+          av2_block_wavelet_energy_level(ctx->cpi, tmp, ctx->sb_size);
+      level_row[c] = (int8_t)level;
+    }
+  }
+  avm_free(plane);
+  return 1;
+}
+
+static void r5_release_delta_q_cache(const AV2_COMP *cpi) {
+  for (int i = 0; i < R5_DQ_CACHE_SLOTS; ++i) {
+    if (r5_delta_q_caches[i].active && r5_delta_q_caches[i].cpi == cpi) {
+      avm_free(r5_delta_q_caches[i].levels);
+      memset(&r5_delta_q_caches[i], 0, sizeof(r5_delta_q_caches[i]));
+    }
+  }
+}
+
+static int r5_lookup_delta_q_energy(const AV2_COMP *cpi, int mi_row,
+                                    int mi_col, int *level) {
+  for (int i = 0; i < R5_DQ_CACHE_SLOTS; ++i) {
+    const R5DeltaQCache *const cache = &r5_delta_q_caches[i];
+    if (!cache->active || cache->cpi != cpi) continue;
+    const int sb_row = mi_row >> cache->mib_size_log2;
+    const int sb_col = mi_col >> cache->mib_size_log2;
+    if (sb_row < 0 || sb_row >= cache->sb_rows || sb_col < 0 ||
+        sb_col >= cache->sb_cols) {
+      return 0;
+    }
+    *level = (int)cache->levels[(size_t)sb_row * (size_t)cache->sb_cols +
+                                (size_t)sb_col];
+    return 1;
+  }
+  return 0;
+}
+
+static void r5_prepare_delta_q_cache(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (cpi->oxcf.q_cfg.deltaq_mode != DELTA_Q_PERCEPTUAL) return;
+  if (DELTA_Q_PERCEPTUAL_MODULATION != 1) return;
+  if (!cm->delta_q_info.delta_q_present_flag) return;
+  if (cm->mi_params.mi_rows <= 0 || cm->mi_params.mi_cols <= 0) return;
+  if (cm->mib_size <= 0) return;
+  r5_release_delta_q_cache(cpi);
+  const int sb_cols =
+      (cm->mi_params.mi_cols + cm->mib_size - 1) / cm->mib_size;
+  const int sb_rows =
+      (cm->mi_params.mi_rows + cm->mib_size - 1) / cm->mib_size;
+  if (sb_cols <= 0 || sb_rows <= 0) return;
+  int8_t *const levels =
+      (int8_t *)avm_malloc((size_t)sb_cols * (size_t)sb_rows * sizeof(int8_t));
+  if (levels == NULL) return;
+  R5DeltaQEnergyCtx ctx;
+  ctx.cpi = cpi;
+  ctx.source = cpi->source;
+  ctx.sb_size = cm->sb_size;
+  ctx.sb_cols = sb_cols;
+  ctx.sb_rows = sb_rows;
+  ctx.mib_size_log2 = cm->mib_size_log2;
+  ctx.levels = levels;
+  AVxWorker *workers = NULL;
+  int nthreads = 0;
+  r5_get_lfmt_workers(cpi, &workers, &nthreads);
+  int ok = 0;
+  if (workers != NULL && nthreads > 1) {
+    int num_workers = nthreads < sb_rows ? nthreads : sb_rows;
+    if (num_workers > MAX_NUM_THREADS) num_workers = MAX_NUM_THREADS;
+    ctx.num_workers = num_workers;
+    ok = r5_run_lfmt_tasks(workers, num_workers, r5_delta_q_energy_worker,
+                           &ctx);
+  } else {
+    ctx.num_workers = 1;
+    ok = r5_delta_q_energy_worker(&ctx, (void *)(intptr_t)0);
+  }
+  if (!ok) {
+    avm_free(levels);
+    return;
+  }
+  int slot = -1;
+  for (int i = 0; i < R5_DQ_CACHE_SLOTS; ++i) {
+    if (!r5_delta_q_caches[i].active) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    avm_free(r5_delta_q_caches[0].levels);
+    memset(&r5_delta_q_caches[0], 0, sizeof(r5_delta_q_caches[0]));
+    slot = 0;
+  }
+  R5DeltaQCache *const cache = &r5_delta_q_caches[slot];
+  cache->cpi = cpi;
+  cache->sb_cols = sb_cols;
+  cache->sb_rows = sb_rows;
+  cache->mib_size_log2 = cm->mib_size_log2;
+  cache->levels = levels;
+  cache->active = 1;
+}
+
 /*!\brief Assigns different quantization parameters to each super
  * block based on its TPL weight.
  *
@@ -386,8 +530,12 @@ static AVM_INLINE void setup_delta_q(AV2_COMP *const cpi, ThreadData *td,
   int current_qindex = cm->quant_params.base_qindex;
   if (cpi->oxcf.q_cfg.deltaq_mode == DELTA_Q_PERCEPTUAL) {
     if (DELTA_Q_PERCEPTUAL_MODULATION == 1) {
-      const int block_wavelet_energy_level =
-          av2_block_wavelet_energy_level(cpi, x, sb_size);
+      int block_wavelet_energy_level;
+      if (!r5_lookup_delta_q_energy(cpi, mi_row, mi_col,
+                                   &block_wavelet_energy_level)) {
+        block_wavelet_energy_level =
+            av2_block_wavelet_energy_level(cpi, x, sb_size);
+      }
       x->sb_energy_level = block_wavelet_energy_level;
       current_qindex = av2_compute_q_from_energy_level_deltaq_mode(
           cpi, block_wavelet_energy_level);
@@ -2645,6 +2793,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   cm->current_frame.skip_mode_info.skip_mode_flag =
       check_skip_mode_enabled(cpi) && cpi->oxcf.tool_cfg.enable_skip_mode;
 
+  r5_prepare_delta_q_cache(cpi);
+
   enc_row_mt->sync_read_ptr = av2_row_mt_sync_read_dummy;
   enc_row_mt->sync_write_ptr = av2_row_mt_sync_write_dummy;
   mt_info->row_mt_enabled = 0;
@@ -2668,6 +2818,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
       cpi->td.pc_root = NULL;
     }
   }
+
+  r5_release_delta_q_cache(cpi);
 
   // If intrabc is allowed but never selected, reset the allow_intrabc flag.
   if (features->allow_intrabc && !cpi->intrabc_used) {

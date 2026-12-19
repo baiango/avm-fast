@@ -1212,13 +1212,23 @@ static void tf_apply_temporal_filter_c_impl(
   // Figure out each 16x16 block's d_factor beforehand.
   // Number of 16x16 blocks within one 64x64 TF block is 16.
   double d_factor[16] = { 0 };
+  MV prev_mv = kZeroMv;
+  double prev_distance_factor = 0;
+  int have_prev = 0;
   for (int subblock_idx = 0; subblock_idx < 16; subblock_idx++) {
     // Larger motion vector -> smaller filtering weight.
     const MV mv = subblock_mvs[subblock_idx];
+    if (have_prev && mv.row == prev_mv.row && mv.col == prev_mv.col) {
+      d_factor[subblock_idx] = prev_distance_factor;
+      continue;
+    }
     const double distance = sqrt(pow(mv.row, 2) + pow(mv.col, 2));
     const double distance_threshold =
         (double)AVMMAX(min_frame_size * TF_SEARCH_DISTANCE_THRESHOLD, 1);
     d_factor[subblock_idx] = AVMMAX(distance / distance_threshold, 1);
+    prev_mv = mv;
+    prev_distance_factor = d_factor[subblock_idx];
+    have_prev = 1;
   }
 
   plane_offset = 0;

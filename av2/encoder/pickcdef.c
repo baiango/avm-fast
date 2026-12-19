@@ -233,11 +233,119 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
   if (order != NULL) avm_free(order);
 }
 
+#define CDEF_DUAL_PARALLEL_WORK (16 * 1024)
+#define CDEF_DUAL_LANE_GRAIN (4 * 1024)
+
+typedef struct {
+  uint64_t best_tot_mse;
+  int best_id0;
+  int best_id1;
+  int best_pos;
+} CdefDualBest;
+
+typedef struct {
+  const CdefDualCols *cols;
+  const uint64_t *best_mse;
+  const int *active;
+  int active_n;
+  const uint64_t *suffix;
+  const uint64_t *min_uv;
+  uint64_t fixed_sum;
+  int seed_pos;
+  int jp_begin;
+  int jp_end;
+  CdefDualBest best;
+} CdefDualLaneTask;
+
+static int cdef_dual_lane_hook(void *arg1, void *arg2);
+
+static void cdef_dual_scan_rows(const CdefDualCols *cols,
+                                const uint64_t *best_mse, const int *active,
+                                int active_n, const uint64_t *suffix,
+                                const uint64_t *min_uv, uint64_t fixed_sum,
+                                int seed_pos, int jp_begin, int jp_end,
+                                CdefDualBest *best) {
+  const int stride = cols->stride;
+  const int ncols = cols->n1;
+  const uint64_t *const ycols = cols->y;
+  const uint64_t *const uvcols = cols->uv;
+  for (int jp = jp_begin; jp < jp_end; jp++) {
+    const uint64_t *const yrow = ycols + (size_t)jp * stride;
+    /* Every pair in this luma row contributes at least
+       min(best_mse, luma + minimum UV) on each active block.  Skip the whole
+       UV loop when that row floor cannot beat the incumbent, including its
+       earliest-position tie rule. */
+    uint64_t row_bound = fixed_sum;
+    for (int ai = 0; ai < active_n; ai++) {
+      const int s = active[ai];
+      const uint64_t bm = best_mse[s];
+      const uint64_t y = yrow[s];
+      const uint64_t mu = min_uv[s];
+      uint64_t contrib;
+      if (y >= bm) {
+        contrib = bm;
+      } else {
+        const uint64_t limit = bm - y;
+        contrib = mu < limit ? y + mu : bm;
+      }
+      if (contrib > UINT64_MAX - row_bound) {
+        row_bound = UINT64_MAX;
+        break;
+      }
+      row_bound += contrib;
+      if (row_bound > best->best_tot_mse) break;
+    }
+    if (row_bound > best->best_tot_mse ||
+        (row_bound == best->best_tot_mse && best->best_pos >= 0 &&
+         jp * ncols >= best->best_pos)) {
+      continue;
+    }
+    for (int kp = 0; kp < ncols; kp++) {
+      const int pos = jp * ncols + kp;
+      if (pos == seed_pos) continue;
+      const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
+      uint64_t total = fixed_sum;
+      int ai;
+      for (ai = 0; ai < active_n; ai++) {
+        const int s = active[ai];
+        const uint64_t bm = best_mse[s];
+        const uint64_t y = yrow[s];
+        uint64_t saving = 0;
+        if (y < bm) {
+          const uint64_t limit = bm - y;
+          const uint64_t uv = uvrow[s];
+          if (uv < limit) saving = limit - uv;
+        }
+        total += bm - saving;
+        const uint64_t lb = total + suffix[ai + 1];
+        if (lb > best->best_tot_mse ||
+            (lb == best->best_tot_mse &&
+             (best->best_pos < 0 || pos > best->best_pos))) {
+          break;
+        }
+      }
+      if (ai == active_n &&
+          (total < best->best_tot_mse ||
+           (total == best->best_tot_mse && best->best_pos >= 0 &&
+            pos < best->best_pos))) {
+        best->best_tot_mse = total;
+        best->best_id0 = cols->idx0[jp];
+        best->best_id1 = cols->idx1[kp];
+        best->best_pos = pos;
+      }
+    }
+  }
+}
+
 /* Search for the best luma+chroma strength to add as an option, knowing we
-   already selected nb_strengths options. */
+   already selected nb_strengths options.  When cpi/lfmt_threads are supplied
+   and the active-block x surviving-pair work clears the dispatch threshold,
+   contiguous jp ranges are scanned on the shared pool and merged by cost then
+   original pair position. */
 static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
                                 const CdefDualCols *cols,
-                                const uint64_t *best_sb) {
+                                const uint64_t *best_sb, AV2_COMP *cpi,
+                                int lfmt_threads) {
   const int sb_count = cols->sb_count;
   const int stride = cols->stride;
   const int n0 = cols->n0;
@@ -353,80 +461,84 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
       seed_total += bm - saving;
     }
   }
-  int best_pos = -1;
-  if (seed_total < best_tot_mse) {
-    best_tot_mse = seed_total;
-    best_id0 = idx0[seed_j];
-    best_id1 = idx1[seed_k];
-    best_pos = seed_pos;
+  CdefDualBest best;
+  best.best_tot_mse = best_tot_mse;
+  best.best_id0 = best_id0;
+  best.best_id1 = best_id1;
+  best.best_pos = -1;
+  if (seed_total < best.best_tot_mse) {
+    best.best_tot_mse = seed_total;
+    best.best_id0 = idx0[seed_j];
+    best.best_id1 = idx1[seed_k];
+    best.best_pos = seed_pos;
   }
-  for (int jp = 0; jp < n0; jp++) {
-    const uint64_t *const yrow = ycols + (size_t)jp * stride;
-    /* Every pair in this luma row contributes at least
-       min(best_mse, luma + minimum UV) on each active block.  Skip the whole
-       UV loop when that row floor cannot beat the incumbent, including its
-       earliest-position tie rule. */
-    uint64_t row_bound = fixed_sum;
-    for (int ai = 0; ai < active_n; ai++) {
-      const int s = active[ai];
-      const uint64_t bm = best_mse[s];
-      const uint64_t y = yrow[s];
-      const uint64_t mu = min_uv[s];
-      uint64_t contrib;
-      if (y >= bm) {
-        contrib = bm;
-      } else {
-        const uint64_t limit = bm - y;
-        contrib = mu < limit ? y + mu : bm;
+  const int64_t pair_count = (int64_t)n0 * n1;
+  const int64_t work = pair_count * active_n;
+  int lanes = 0;
+  if (cpi != NULL && lfmt_threads > 1 && n0 > 1 && best.best_pos >= 0 &&
+      work >= CDEF_DUAL_PARALLEL_WORK) {
+    lanes = lfmt_threads < n0 ? lfmt_threads : n0;
+    const int cap = (int)(work / CDEF_DUAL_LANE_GRAIN);
+    if (cap < lanes) lanes = cap;
+    if (lanes < 2) lanes = 0;
+  }
+  if (lanes > 1) {
+    AVxWorker *const workers = av2_lfmt_pool_get(cpi, lanes);
+    if (workers != NULL) {
+      CdefDualLaneTask tasks[MAX_NUM_THREADS];
+      memset(tasks, 0, sizeof(tasks));
+      for (int lane = 0; lane < lanes; ++lane) {
+        CdefDualLaneTask *const t = &tasks[lane];
+        t->cols = cols;
+        t->best_mse = best_mse;
+        t->active = active;
+        t->active_n = active_n;
+        t->suffix = suffix;
+        t->min_uv = min_uv;
+        t->fixed_sum = fixed_sum;
+        t->seed_pos = seed_pos;
+        t->jp_begin = (lane * n0) / lanes;
+        t->jp_end = ((lane + 1) * n0) / lanes;
+        t->best = best;
       }
-      if (contrib > UINT64_MAX - row_bound) {
-        row_bound = UINT64_MAX;
-        break;
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i2 = 1; i2 < lanes; ++i2) {
+        AVxWorker *const worker = &workers[i2 - 1];
+        worker->hook = cdef_dual_lane_hook;
+        worker->data1 = &tasks[i2];
+        worker->data2 = NULL;
+        winterface->launch(worker);
       }
-      row_bound += contrib;
-      if (row_bound > best_tot_mse) break;
-    }
-    if (row_bound > best_tot_mse ||
-        (row_bound == best_tot_mse && best_pos >= 0 &&
-         jp * ncols >= best_pos)) {
-      continue;
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      const int pos = jp * ncols + kp;
-      if (pos == seed_pos) continue;
-      const uint64_t *const uvrow = uvcols + (size_t)kp * stride;
-      uint64_t total = fixed_sum;
-      int ai;
-      for (ai = 0; ai < active_n; ai++) {
-        const int s = active[ai];
-        const uint64_t bm = best_mse[s];
-        const uint64_t y = yrow[s];
-        uint64_t saving = 0;
-        if (y < bm) {
-          const uint64_t limit = bm - y;
-          const uint64_t uv = uvrow[s];
-          if (uv < limit) saving = limit - uv;
+      cdef_dual_lane_hook(&tasks[0], NULL);
+      int had_error = 0;
+      for (int i2 = 1; i2 < lanes; ++i2) {
+        had_error |= !winterface->sync(&workers[i2 - 1]);
+      }
+      if (had_error) {
+        assert(0 && "AV2_LFMT CDEF dual strength worker failed");
+      }
+      CdefDualBest merged = best;
+      for (int lane = 0; lane < lanes; ++lane) {
+        const CdefDualBest *const lane_best = &tasks[lane].best;
+        if (lane_best->best_tot_mse < merged.best_tot_mse ||
+            (lane_best->best_tot_mse == merged.best_tot_mse &&
+             lane_best->best_pos >= 0 &&
+             (merged.best_pos < 0 ||
+              lane_best->best_pos < merged.best_pos))) {
+          merged = *lane_best;
         }
-        total += bm - saving;
-        const uint64_t lb = total + suffix[ai + 1];
-        if (lb > best_tot_mse ||
-            (lb == best_tot_mse && (best_pos < 0 || pos > best_pos))) {
-          break;
-        }
       }
-      if (ai == active_n &&
-          (total < best_tot_mse ||
-           (total == best_tot_mse && best_pos >= 0 && pos < best_pos))) {
-        best_tot_mse = total;
-        best_id0 = idx0[jp];
-        best_id1 = idx1[kp];
-        best_pos = pos;
-      }
+      best = merged;
+      lev0[nb_strengths] = best.best_id0;
+      lev1[nb_strengths] = best.best_id1;
+      return best.best_tot_mse;
     }
   }
-  lev0[nb_strengths] = best_id0;
-  lev1[nb_strengths] = best_id1;
-  return best_tot_mse;
+  cdef_dual_scan_rows(cols, best_mse, active, active_n, suffix, min_uv,
+                      fixed_sum, seed_pos, 0, n0, &best);
+  lev0[nb_strengths] = best.best_id0;
+  lev1[nb_strengths] = best.best_id1;
+  return best.best_tot_mse;
 }
 
 /* Search for the set of strengths that minimizes mse. */
@@ -592,7 +704,7 @@ static uint64_t joint_strength_search_dual(int *best_lev0, int *best_lev1,
       }
     }
     best_tot_mse = search_one_dual(best_lev0, best_lev1, nb_strengths - 1,
-                                   cols, use_maint ? best_sb : NULL);
+                                   cols, use_maint ? best_sb : NULL, NULL, 0);
     if (use_maint) {
       const int new_l0 = best_lev0[nb_strengths - 1];
       const int new_l1 = best_lev1[nb_strengths - 1];
@@ -952,6 +1064,16 @@ static void cdef_lfmt_qos(void) {
 #if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+}
+
+static int cdef_dual_lane_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefDualLaneTask *const t = (CdefDualLaneTask *)arg1;
+  cdef_dual_scan_rows(t->cols, t->best_mse, t->active, t->active_n, t->suffix,
+                      t->min_uv, t->fixed_sum, t->seed_pos, t->jp_begin,
+                      t->jp_end, &t->best);
+  return 1;
 }
 
 // Enumerates the filter blocks that the serial search would visit, in the same
@@ -1640,7 +1762,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*best_sb));
     for (int i = 0; i < 8; i++) {
       greedy_cost[i] = search_one_dual(greedy_lev0, greedy_lev1, i,
-                                       &dual_cols, i == 0 ? NULL : best_sb);
+                                       &dual_cols, i == 0 ? NULL : best_sb,
+                                       cpi, lfmt_threads);
       if (i == 0) {
         for (int s = 0; s < sb_count; s++) {
           best_sb[s] = mse[0][s][greedy_lev0[0]] + mse[1][s][greedy_lev1[0]];

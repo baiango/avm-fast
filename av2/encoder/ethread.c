@@ -1298,6 +1298,26 @@ static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
          sizeof(dst->shell_cost_valid));
 }
 
+// Copy MACROBLOCKD except the reference-MV and warp-parameter banks. Every
+// coding owner resets both banks before the first superblock row it encodes,
+// so the caller-to-worker migration of those large arrays is dead.
+static AVM_INLINE void copy_enc_worker_mbd(MACROBLOCKD *dst,
+                                           const MACROBLOCKD *src) {
+  const size_t rmb_off =
+      (size_t)((const char *)&src->ref_mv_bank - (const char *)src);
+  const size_t wpb_off =
+      (size_t)((const char *)&src->warp_param_bank - (const char *)src);
+  const size_t wpb_end = wpb_off + sizeof(src->warp_param_bank);
+  if (rmb_off + sizeof(src->ref_mv_bank) != wpb_off ||
+      wpb_end > sizeof(*src)) {
+    *dst = *src;
+    return;
+  }
+  memcpy(dst, src, rmb_off);
+  memcpy((char *)dst + wpb_end, (const char *)src + wpb_end,
+         sizeof(*src) - wpb_end);
+}
+
 // Inherit the frame-level MACROBLOCK state needed by a coding worker without
 // copying the whole 10 MB structure: the per-plane source-difference
 // scratch buffers and the per-thread transform result cache are private,
@@ -1322,7 +1342,7 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
     dst->plane[plane].zbin_QTX = src->plane[plane].zbin_QTX;
     dst->plane[plane].dequant_QTX = src->plane[plane].dequant_QTX;
   }
-  dst->e_mbd = src->e_mbd;
+  copy_enc_worker_mbd(&dst->e_mbd, &src->e_mbd);
   dst->mbmi_ext = src->mbmi_ext;
   dst->mbmi_ext_frame = src->mbmi_ext_frame;
   dst->row_ctx = src->row_ctx;

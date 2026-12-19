@@ -3286,11 +3286,12 @@ static void gdf_score_unit_pair_local(
 
 #if defined(__aarch64__)
 static inline int16x8_t gdf_pair_lookup_s16(const int16_t *tab, uint8x16_t idx) {
-  uint8x16x2_t tbl;
-  tbl.val[0] =
+  // The four halfwords occupy the low half of a zero-filled 16-byte table;
+  // TBL1 zero-fills indices past byte 15 exactly as the former zero second
+  // TBL2 vector did, without the extra register and shuffle.
+  const uint8x16_t tbl =
       vreinterpretq_u8_s16(vcombine_s16(vld1_s16(tab), vdup_n_s16(0)));
-  tbl.val[1] = vdupq_n_u8(0);
-  return vreinterpretq_s16_u8(vqtbl2q_u8(tbl, idx));
+  return vreinterpretq_s16_u8(vqtbl1q_u8(tbl, idx));
 }
 
 #define GDF_PAIR_NORM_SHIFT \

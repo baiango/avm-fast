@@ -210,6 +210,8 @@ typedef struct InterModeSearchState {
                                             [SINGLE_REF_FRAMES];
   MV_REFERENCE_FRAME single_rd_order[2][SINGLE_INTER_MODE_NUM]
                                     [SINGLE_REF_FRAMES];
+  uint8_t single_rd_order_cnt[2][SINGLE_INTER_MODE_NUM];
+  uint8_t single_rd_candidates[2][SINGLE_INTER_MODE_NUM];
   IntraModeSearchState intra_search_state;
 } InterModeSearchState;
 /*!\endcond */
@@ -709,6 +711,123 @@ static AVM_INLINE void fill_ref_pred_contexts(
   }
 }
 
+typedef struct {
+  uint8_t i;
+  uint8_t self_same;
+  uint8_t ref0_bit;
+  uint8_t self_has_ref1;
+  uint8_t n_mid;
+  uint8_t mid_j[INTER_REFS_PER_FRAME];
+  uint8_t mid_bt[INTER_REFS_PER_FRAME];
+  int8_t last_j;
+  int8_t kill_j;
+} CompRefPlanRow;
+
+typedef struct {
+  const AV2_COMMON *cm;
+  unsigned int frame_number;
+  int reference_mode;
+  int bru_enabled;
+  int bru_update_ref_idx;
+  int num_total_refs;
+  int num_same_ref_compound;
+  uint32_t dist_sign_mask;
+  int valid;
+  uint8_t ref0_zero_active[INTER_REFS_PER_FRAME];
+  int num_rows;
+  CompRefPlanRow rows[RANKED_REF0_TO_PRUNE];
+} CompRefPlan;
+
+static _Thread_local CompRefPlan g_comp_ref_plan;
+
+static void build_comp_ref_plan(CompRefPlan *plan, const AV2_COMMON *cm) {
+  const RefFramesInfo *const rfi = &cm->ref_frames_info;
+  const int n_refs = rfi->num_total_refs;
+  const int num_same = rfi->num_same_ref_compound;
+  const int use_same = num_same > 0;
+  const int bru = cm->bru.enabled;
+  const int bru_ref = cm->bru.update_ref_idx;
+  uint32_t sign_mask = 0;
+  for (int j = 0; j < n_refs; j++) {
+    if (rfi->ref_frame_distance[j] >= 0) sign_mask |= (uint32_t)1 << j;
+  }
+  plan->cm = cm;
+  plan->frame_number = cm->current_frame.frame_number;
+  plan->reference_mode = (int)cm->current_frame.reference_mode;
+  plan->bru_enabled = bru;
+  plan->bru_update_ref_idx = bru_ref;
+  plan->num_total_refs = n_refs;
+  plan->num_same_ref_compound = num_same;
+  plan->dist_sign_mask = sign_mask;
+  for (int j = 0; j < n_refs; j++) {
+    const int implicit_ref0 = j >= RANKED_REF0_TO_PRUNE - 1 ||
+                              (j >= n_refs - 2 && j >= num_same);
+    plan->ref0_zero_active[j] =
+        (uint8_t)(!(bru && j == bru_ref) && !implicit_ref0);
+  }
+  int nrows = 0;
+  for (int i = 0; i < n_refs + use_same - 1; i++) {
+    if (i >= RANKED_REF0_TO_PRUNE) break;
+    if (bru && i == bru_ref) continue;
+    if (i == n_refs - 1 && i >= num_same) break;
+    if (nrows >= RANKED_REF0_TO_PRUNE) break;
+    CompRefPlanRow *const row = &plan->rows[nrows++];
+    row->i = (uint8_t)i;
+    const int self_same = i < num_same;
+    const int implicit_ref0_bit =
+        i >= RANKED_REF0_TO_PRUNE - 1 ||
+        (i < num_same && i + 1 >= num_same && i >= n_refs - 2);
+    const int implicit_ref0_ref1_bits = i >= n_refs - 2 && i >= num_same;
+    row->self_same = (uint8_t)self_same;
+    row->ref0_bit =
+        (uint8_t)(!implicit_ref0_bit && !implicit_ref0_ref1_bits);
+    row->self_has_ref1 = (uint8_t)(self_same && i < n_refs - 1);
+    int nmid = 0;
+    int8_t last_j = -1;
+    int8_t kill_j = -1;
+    const int di = rfi->ref_frame_distance[i] >= 0;
+    for (int j = i + 1; j < n_refs; j++) {
+      if (j < n_refs - 1) {
+        if (bru && j == bru_ref) {
+          kill_j = (int8_t)j;
+          continue;
+        }
+        row->mid_j[nmid] = (uint8_t)j;
+        row->mid_bt[nmid] = (uint8_t)(di ^ (rfi->ref_frame_distance[j] >= 0));
+        nmid++;
+      } else {
+        last_j = (int8_t)j;
+      }
+    }
+    row->n_mid = (uint8_t)nmid;
+    row->last_j = last_j;
+    row->kill_j = kill_j;
+  }
+  plan->num_rows = nrows;
+  plan->valid = 1;
+}
+
+static AVM_INLINE CompRefPlan *get_comp_ref_plan(const AV2_COMMON *cm,
+                                                 int n_refs) {
+  const RefFramesInfo *const rfi = &cm->ref_frames_info;
+  uint32_t sign_mask = 0;
+  for (int j = 0; j < n_refs; j++) {
+    if (rfi->ref_frame_distance[j] >= 0) sign_mask |= (uint32_t)1 << j;
+  }
+  CompRefPlan *const plan = &g_comp_ref_plan;
+  if (!plan->valid || plan->cm != cm ||
+      plan->frame_number != cm->current_frame.frame_number ||
+      plan->reference_mode != (int)cm->current_frame.reference_mode ||
+      plan->bru_enabled != (int)cm->bru.enabled ||
+      plan->bru_update_ref_idx != (int)cm->bru.update_ref_idx ||
+      plan->num_total_refs != n_refs ||
+      plan->num_same_ref_compound != rfi->num_same_ref_compound ||
+      plan->dist_sign_mask != sign_mask) {
+    build_comp_ref_plan(plan, cm);
+  }
+  return plan;
+}
+
 static AVM_INLINE void estimate_ref_frame_costs(
     const AV2_COMMON *cm, const MACROBLOCKD *xd, const ModeCosts *mode_costs,
     int segment_id, unsigned int *ref_costs_single,
@@ -752,9 +871,6 @@ static AVM_INLINE void estimate_ref_frame_costs(
       ref_costs_single[TIP_FRAME_INDEX] = INT_MAX;
     }
 
-    for (int i = 0; i < INTER_REFS_PER_FRAME; ++i)
-      ref_costs_single[i] = base_cost;
-
     const int n_refs = cm->ref_frames_info.num_total_refs;
     avm_cdf_prob ref_pred_ctx[INTER_REFS_PER_FRAME];
     fill_ref_pred_contexts(xd, n_refs, ref_pred_ctx);
@@ -788,72 +904,49 @@ static AVM_INLINE void estimate_ref_frame_costs(
           ref_costs_comp[i][j] = INT_MAX;
       }
 
-      int use_same_ref_comp = cm->ref_frames_info.num_same_ref_compound > 0;
+      CompRefPlan *const plan = get_comp_ref_plan(cm, n_refs);
       // Prefix costs of the zero bits for the first compound reference.
       // They are shared by all rows whose first reference index exceeds j.
       unsigned int comp_ref0_prefix[INTER_REFS_PER_FRAME];
       unsigned int ref0_prefix = 0;
       for (int j = 0; j < n_refs; j++) {
         comp_ref0_prefix[j] = ref0_prefix;
-        if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-          continue;
-        }
-        const int implicit_ref0 =
-            j >= RANKED_REF0_TO_PRUNE - 1 ||
-            (j >= n_refs - 2 && j >= cm->ref_frames_info.num_same_ref_compound);
-        if (!implicit_ref0) {
+        if (plan->ref0_zero_active[j]) {
           ref0_prefix += mode_costs->comp_ref0_cost[ref_pred_ctx[j]][j][0];
         }
       }
-      for (int i = 0; i < n_refs + use_same_ref_comp - 1; i++) {
-        if (i >= RANKED_REF0_TO_PRUNE) break;
-        if (cm->bru.enabled && i == cm->bru.update_ref_idx) {
-          continue;
-        }
-        if (i == n_refs - 1 && i >= cm->ref_frames_info.num_same_ref_compound)
-          break;
+      for (int r = 0; r < plan->num_rows; r++) {
+        const CompRefPlanRow *const row = &plan->rows[r];
+        const int i = row->i;
         unsigned int prev_cost = base_cost + comp_ref0_prefix[i];
-        for (int j = i; j < n_refs; j++) {
-          int implicit_ref0_bit =
-              j >= RANKED_REF0_TO_PRUNE - 1 ||
-              (i == j && i < cm->ref_frames_info.num_same_ref_compound &&
-               i + 1 >= cm->ref_frames_info.num_same_ref_compound &&
-               i >= n_refs - 2);
-          int implicit_ref0_ref1_bits =
-              j >= n_refs - 2 &&
-              j >= cm->ref_frames_info.num_same_ref_compound;
-          if (j == i) {
-            if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-              continue;
-            }
-            // Keep track of the cost to encode the first reference
-            if (!implicit_ref0_bit && !implicit_ref0_ref1_bits)
-              prev_cost +=
-                  mode_costs->comp_ref0_cost[ref_pred_ctx[j]][j][1];
+        if (row->ref0_bit) {
+          prev_cost += mode_costs->comp_ref0_cost[ref_pred_ctx[i]][i][1];
+        }
+        if (row->self_same) {
+          ref_costs_comp[i][i] = prev_cost;
+          if (row->self_has_ref1) {
+            ref_costs_comp[i][i] +=
+                mode_costs->comp_ref1_cost[ref_pred_ctx[i]][0][i][1];
+            prev_cost += mode_costs->comp_ref1_cost[ref_pred_ctx[i]][0][i][0];
           }
-          if (j > i ||
-              (j == i && i < cm->ref_frames_info.num_same_ref_compound)) {
-            // Assign the cost of signaling both references
-            ref_costs_comp[i][j] = prev_cost;
-            if (j < n_refs - 1) {
-              if (cm->bru.enabled && j == cm->bru.update_ref_idx) {
-                ref_costs_comp[i][j] = INT_MAX;
-                ref_costs_comp[j][i] = INT_MAX;
-                continue;
-              }
-              avm_cdf_prob ctx = ref_pred_ctx[j];
-              const int bit_type =
-                  av2_get_compound_ref_bit_type(&cm->ref_frames_info, i, j);
-              if (cm->bru.enabled &&
-                  (i == cm->bru.update_ref_idx || j == cm->bru.update_ref_idx))
-                continue;
-              ref_costs_comp[i][j] +=
-                  mode_costs->comp_ref1_cost[ctx][bit_type][j][1];
-              // Maintain the cost of sending a 0 bit for the 2nd reference to
-              // be used in the next iteration.
-              prev_cost += mode_costs->comp_ref1_cost[ctx][bit_type][j][0];
-            }
-          }
+        }
+        const int n_mid = row->n_mid;
+        for (int k = 0; k < n_mid; k++) {
+          const int j = row->mid_j[k];
+          const int bit_type = row->mid_bt[k];
+          ref_costs_comp[i][j] =
+              prev_cost +
+              mode_costs->comp_ref1_cost[ref_pred_ctx[j]][bit_type][j][1];
+          prev_cost +=
+              mode_costs->comp_ref1_cost[ref_pred_ctx[j]][bit_type][j][0];
+        }
+        if (row->last_j >= 0) {
+          ref_costs_comp[i][row->last_j] = prev_cost;
+        }
+        if (row->kill_j >= 0) {
+          const int j = row->kill_j;
+          ref_costs_comp[i][j] = INT_MAX;
+          ref_costs_comp[j][i] = INT_MAX;
         }
       }
 #ifndef NDEBUG
@@ -2372,6 +2465,16 @@ static int prune_motion_mode(int64_t this_model_rd,
   const int threshold_slot = AVMMIN(prune_top, TOP_MOTION_MODE_MODEL_COUNT) - 1;
   // top_motion_mode_model_rd[] holds the smallest model RDs seen so far,
   // in ascending order, kept sorted up to threshold_slot.
+  const int64_t worst = top_motion_mode_model_rd[threshold_slot];
+  if (this_model_rd >= worst) {
+    // Never prune the prune-exempt setting, even when its model RD does not
+    // rank.
+    if (motion_mode_is_prune_exempt(cm, xd, bsize)) return 0;
+    // Did not rank: prune only if worse than every kept value. Caller must
+    // initialize top_motion_mode_model_rd[] to INT64_MAX so the pool fills
+    // first.
+    return this_model_rd > worst;
+  }
   for (int i = 0; i <= threshold_slot; i++) {
     if (this_model_rd < top_motion_mode_model_rd[i]) {
       for (int j = threshold_slot; j > i; j--) {
@@ -2381,11 +2484,7 @@ static int prune_motion_mode(int64_t this_model_rd,
       return 0;  // Ranked among the best -> compute full RD.
     }
   }
-  // Never prune the prune-exempt setting, even when its model RD does not rank.
-  if (motion_mode_is_prune_exempt(cm, xd, bsize)) return 0;
-  // Did not rank: prune only if worse than every kept value. Caller must
-  // initialize top_motion_mode_model_rd[] to INT64_MAX so the pool fills first.
-  return this_model_rd > top_motion_mode_model_rd[threshold_slot];
+  return 0;
 }
 
 // Records the best fast/full RD for a given (mode, refs) into the
@@ -3789,19 +3888,17 @@ static INLINE int get_skip_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
   if (!have_drl_index(mbmi->mode)) {
     return 0;
   }
-  int cost = 0;
   const int ref_mv_idx = get_ref_mv_idx(mbmi, 0);
+  if (max_drl_bits <= 0) return 0;
+  const int(*drl_cost)[2] = is_tip_ref_frame(mbmi->ref_frame[0])
+                                ? x->mode_costs.tip_drl_mode_cost
+                                : x->mode_costs.skip_drl_mode_cost;
+  if (ref_mv_idx == 0) return drl_cost[0][0];
+  int cost = 0;
   for (int idx = 0; idx < max_drl_bits; ++idx) {
-    if (!is_tip_ref_frame(mbmi->ref_frame[0])) {
-      cost +=
-          x->mode_costs.skip_drl_mode_cost[AVMMIN(idx, 2)][ref_mv_idx != idx];
-    } else {
-      cost +=
-          x->mode_costs.tip_drl_mode_cost[AVMMIN(idx, 2)][ref_mv_idx != idx];
-    }
+    cost += drl_cost[AVMMIN(idx, 2)][ref_mv_idx != idx];
     if (ref_mv_idx == idx) return cost;
   }
-
   return cost;
 }
 
@@ -3809,6 +3906,24 @@ static INLINE int get_skip_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
 // values. It will also guarantee a DRL cost of zero if the mode does not need
 // a DRL index.
 // Also see related function write_drl_idx() for more info.
+static INLINE int drl_unary_cost(const MACROBLOCK *x, int max_drl_bits,
+                                 int ref_mv_idx, int drl_ctx) {
+  if (max_drl_bits <= 0) return 0;
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  int cost = mode_costs->drl_mode_cost[0][drl_ctx][ref_mv_idx != 0];
+  if (ref_mv_idx == 0 || max_drl_bits == 1) return cost;
+  cost += mode_costs->drl_mode_cost[1][drl_ctx][ref_mv_idx != 1];
+  if (ref_mv_idx == 1 || max_drl_bits == 2) return cost;
+  const int cont = mode_costs->drl_mode_cost[2][drl_ctx][1];
+  if (ref_mv_idx >= max_drl_bits) {
+    // Truncated unary: the last value has no explicit zero terminator.
+    cost += cont * (max_drl_bits - 2);
+  } else {
+    cost += cont * (ref_mv_idx - 2) + mode_costs->drl_mode_cost[2][drl_ctx][0];
+  }
+  return cost;
+}
+
 int get_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
                  const MB_MODE_INFO_EXT *mbmi_ext, const MACROBLOCK *x) {
   if (is_tip_ref_frame(mbmi->ref_frame[0])) {
@@ -3822,10 +3937,23 @@ int get_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
   }
   int16_t mode_ctx_pristine =
       av2_mode_context_pristine(mbmi_ext->mode_context, mbmi->ref_frame);
+  const int drl_ctx = av2_drl_ctx(mode_ctx_pristine);
+  const int has_second = has_second_drl(mbmi);
+  const int same_ref_exception =
+      has_second && mbmi->ref_frame[0] == mbmi->ref_frame[1] &&
+      mbmi->mode == NEAR_NEARMV;
+  if (!same_ref_exception) {
+    int cost = drl_unary_cost(x, max_drl_bits, get_ref_mv_idx(mbmi, 0),
+                              drl_ctx);
+    if (has_second) {
+      cost += drl_unary_cost(x, max_drl_bits, get_ref_mv_idx(mbmi, 1),
+                             drl_ctx);
+    }
+    return cost;
+  }
   int cost = 0;
-  for (int ref_idx = 0; ref_idx < 1 + has_second_drl(mbmi); ref_idx++) {
+  for (int ref_idx = 0; ref_idx < 1 + has_second; ref_idx++) {
     for (int idx = 0; idx < max_drl_bits; ++idx) {
-      int drl_ctx = av2_drl_ctx(mode_ctx_pristine);
       int ref_mv_idx = get_ref_mv_idx(mbmi, ref_idx);
       if (ref_idx && mbmi->ref_frame[0] == mbmi->ref_frame[1] &&
           mbmi->mode == NEAR_NEARMV && idx <= mbmi->ref_mv_idx[0])
@@ -4731,15 +4859,24 @@ static INLINE void push_comp_est_rd(MACROBLOCK *x, const MB_MODE_INFO *mbmi,
   if (mbmi->skip_mode != 0) return;
   if (tmp_rd == INT64_MAX) return;
 
-  // Insert the RD Cost in sorted order.
-  for (int i = 0; i < TOP_COMP_EST_RD_COUNT; i++) {
-    if (tmp_rd < x->top_comp_est_rd[i]) {
-      for (int j = TOP_COMP_EST_RD_COUNT - 1; j > i; j--) {
+  // Insert the RD Cost in sorted order: locate the insertion point from the
+  // largest end, then move only the suffix that is strictly larger.
+  int pos = TOP_COMP_EST_RD_COUNT;
+  while (pos > 0 && tmp_rd < x->top_comp_est_rd[pos - 1]) --pos;
+  const int n_move = TOP_COMP_EST_RD_COUNT - pos;
+  switch (n_move) {
+    case 0: break;
+    case 1: x->top_comp_est_rd[pos] = tmp_rd; break;
+    case 2:
+      x->top_comp_est_rd[pos + 1] = x->top_comp_est_rd[pos];
+      x->top_comp_est_rd[pos] = tmp_rd;
+      break;
+    default:
+      for (int j = TOP_COMP_EST_RD_COUNT - 1; j > pos; j--) {
         x->top_comp_est_rd[j] = x->top_comp_est_rd[j - 1];
       }
-      x->top_comp_est_rd[i] = tmp_rd;
+      x->top_comp_est_rd[pos] = tmp_rd;
       break;
-    }
   }
 }
 
@@ -8321,6 +8458,8 @@ static AVM_INLINE void init_inter_mode_search_state(
   }
   av2_zero(search_state->single_state_cnt);
   av2_zero(search_state->single_state_modelled_cnt);
+  av2_zero(search_state->single_rd_order_cnt);
+  av2_zero(search_state->single_rd_candidates);
   search_state->ref_match_mask_valid = 0;
   search_state->pruned_ref_type_known_mask = 0;
   search_state->pruned_ref_type_mask = 0;
@@ -8602,16 +8741,23 @@ static AVM_INLINE void collect_single_states(const AV2_COMMON *const cm,
                                           mbmi->ref_frame, this_mode, 0);
   assert(!has_second_drl(mbmi));
   if (mbmi->use_amvd) return;
-  // Simple rd
+  // Simple and modelled rd over the same DRL range.
   int64_t simple_rd =
       get_mode_rd_slice(search_state->simple_rd,
                         search_state->simple_rd_valid, this_mode, 0, ref_frame);
+  int64_t modelled_rd = get_mode_rd_slice(
+      search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
+      0, ref_frame);
   for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
-    const int64_t rd =
+    const int64_t rd_s =
         get_mode_rd_slice(search_state->simple_rd,
                           search_state->simple_rd_valid, this_mode, ref_mv_idx,
                           ref_frame);
-    if (rd < simple_rd) simple_rd = rd;
+    if (rd_s < simple_rd) simple_rd = rd_s;
+    const int64_t rd_m = get_mode_rd_slice(
+        search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
+        ref_mv_idx, ref_frame);
+    if (rd_m < modelled_rd) modelled_rd = rd_m;
   }
 
   // Insertion sort of single_state
@@ -8622,17 +8768,6 @@ static AVM_INLINE void collect_single_states(const AV2_COMMON *const cm,
     state_s[j] = state_s[j - 1];
   state_s[j] = this_state_s;
   search_state->single_state_cnt[dir][mode_offset]++;
-
-  // Modelled rd
-  int64_t modelled_rd = get_mode_rd_slice(
-      search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
-      0, ref_frame);
-  for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
-    const int64_t rd = get_mode_rd_slice(
-        search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
-        ref_mv_idx, ref_frame);
-    if (rd < modelled_rd) modelled_rd = rd;
-  }
 
   // Insertion sort of single_state_modelled
   const SingleInterModeState this_state_m = { modelled_rd, ref_frame, 1 };
@@ -8719,19 +8854,35 @@ static AVM_INLINE void analyze_single_states(
           emitted |= (uint32_t)1 << ref_frame;
         }
       }
-      if (count >= max_candidates) continue;
-
-      for (i = 0; i < state_cnt_m && count < max_candidates; ++i) {
-        if (state_m[i].rd == INT64_MAX) break;
-        if (!state_m[i].valid) continue;
-        const int ref_frame = state_m[i].ref_frame;
-        assert(ref_frame >= 0 && ref_frame < 32);
-        const uint32_t bit = (uint32_t)1 << ref_frame;
-        // Skip frames already emitted and frames rejected in the simple list.
-        if ((emitted | simple_rejected) & bit) continue;
-        search_state->single_rd_order[dir][mode][count++] = ref_frame;
-        emitted |= bit;
+      if (count < max_candidates) {
+        for (i = 0; i < state_cnt_m && count < max_candidates; ++i) {
+          if (state_m[i].rd == INT64_MAX) break;
+          if (!state_m[i].valid) continue;
+          const int ref_frame = state_m[i].ref_frame;
+          assert(ref_frame >= 0 && ref_frame < 32);
+          const uint32_t bit = (uint32_t)1 << ref_frame;
+          // Skip frames already emitted and frames rejected in the simple list.
+          if ((emitted | simple_rejected) & bit) continue;
+          search_state->single_rd_order[dir][mode][count++] = ref_frame;
+          emitted |= bit;
+        }
       }
+      search_state->single_rd_order_cnt[dir][mode] = (uint8_t)count;
+      int candidates = count;
+      if (prune_level >= 2) {
+        candidates = AVMMIN(2, candidates);
+      }
+      if (prune_level >= 3) {
+        if (state_s[0].rd != INT64_MAX && state_m[0].rd != INT64_MAX &&
+            state_s[0].ref_frame == state_m[0].ref_frame)
+          candidates = 1;
+        if (mode == INTER_OFFSET(NEARMV) || mode == INTER_OFFSET(GLOBALMV))
+          candidates = 1;
+      }
+      if (prune_level >= 4) {
+        candidates = AVMMIN(1, candidates);
+      }
+      search_state->single_rd_candidates[dir][mode] = (uint8_t)candidates;
     }
   }
 }
@@ -8739,35 +8890,8 @@ static AVM_INLINE void analyze_single_states(
 static int compound_skip_get_candidates(
     const AV2_COMP *cpi, const InterModeSearchState *search_state,
     const int dir, const PREDICTION_MODE mode) {
-  const int mode_offset = INTER_OFFSET(mode);
-  const SingleInterModeState *state =
-      search_state->single_state[dir][mode_offset];
-  const SingleInterModeState *state_modelled =
-      search_state->single_state_modelled[dir][mode_offset];
-
-  int max_candidates = 0;
-  for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
-    if (search_state->single_rd_order[dir][mode_offset][i] == NONE_FRAME) break;
-    max_candidates++;
-  }
-
-  int candidates = max_candidates;
-  if (cpi->sf.inter_sf.prune_comp_search_by_single_result >= 2) {
-    candidates = AVMMIN(2, max_candidates);
-  }
-  if (cpi->sf.inter_sf.prune_comp_search_by_single_result >= 3) {
-    if (state[0].rd != INT64_MAX && state_modelled[0].rd != INT64_MAX &&
-        state[0].ref_frame == state_modelled[0].ref_frame)
-      candidates = 1;
-    if (mode == NEARMV || mode == GLOBALMV) candidates = 1;
-  }
-
-  if (cpi->sf.inter_sf.prune_comp_search_by_single_result >= 4) {
-    // Limit the number of candidates to 1 in each direction for compound
-    // prediction
-    candidates = AVMMIN(1, candidates);
-  }
-  return candidates;
+  (void)cpi;
+  return search_state->single_rd_candidates[dir][INTER_OFFSET(mode)];
 }
 
 static int compound_skip_by_single_states(
@@ -8781,7 +8905,6 @@ static int compound_skip_by_single_states(
   const int mode_dir[2] = { get_dir_rank(&cpi->common, refs[0], NULL),
                             get_dir_rank(&cpi->common, refs[1], NULL) };
   int ref_searched[2] = { 0, 0 };
-  int ref_mv_match[2] = { 1, 1 };
   int i, j;
   if (mode_dir[0] == -1 || mode_dir[1] == -1) {
     return 1;
@@ -8799,28 +8922,7 @@ static int compound_skip_by_single_states(
     }
   }
   for (i = 0; i < 2; ++i) {
-    if (!ref_searched[i] || (mode[i] != NEARMV)) {
-      continue;
-    }
-    const int ref_set = get_drl_refmv_count(cpi->common.features.max_drl_bits,
-                                            x, refs, this_mode, i);
-
-    const MV_REFERENCE_FRAME single_refs[2] = { refs[i], NONE_FRAME };
-    for (int ref_mv_idx = 0; ref_mv_idx < ref_set; ref_mv_idx++) {
-      int_mv single_mv;
-      int_mv comp_mv;
-      get_this_mv(&single_mv, mode[i], 0, ref_mv_idx, 0, single_refs,
-                  x->mbmi_ext);
-      get_this_mv(&comp_mv, this_mode, i, ref_mv_idx, 0, refs, x->mbmi_ext);
-      if (single_mv.as_int != comp_mv.as_int) {
-        ref_mv_match[i] = 0;
-        break;
-      }
-    }
-  }
-
-  for (i = 0; i < 2; ++i) {
-    if (!ref_searched[i] || !ref_mv_match[i]) continue;
+    if (!ref_searched[i]) continue;
     const int candidates =
         compound_skip_get_candidates(cpi, search_state, mode_dir[i], mode[i]);
     const MV_REFERENCE_FRAME *ref_order =
@@ -8832,7 +8934,28 @@ static int compound_skip_by_single_states(
         break;
       }
     }
-    if (!match) return 1;
+    // Accepted in the simple shortlist: this constituent cannot reject the
+    // compound mode regardless of how its single and compound DRL vectors
+    // compare. Only an excluded reference can be rescued by a vector mismatch.
+    if (match) continue;
+    if (mode[i] != NEARMV) return 1;
+    const int ref_set = get_drl_refmv_count(cpi->common.features.max_drl_bits,
+                                            x, refs, this_mode, i);
+
+    const MV_REFERENCE_FRAME single_refs[2] = { refs[i], NONE_FRAME };
+    int ref_mv_match = 1;
+    for (int ref_mv_idx = 0; ref_mv_idx < ref_set; ref_mv_idx++) {
+      int_mv single_mv;
+      int_mv comp_mv;
+      get_this_mv(&single_mv, mode[i], 0, ref_mv_idx, 0, single_refs,
+                  x->mbmi_ext);
+      get_this_mv(&comp_mv, this_mode, i, ref_mv_idx, 0, refs, x->mbmi_ext);
+      if (single_mv.as_int != comp_mv.as_int) {
+        ref_mv_match = 0;
+        break;
+      }
+    }
+    if (ref_mv_match) return 1;
   }
 
   return 0;

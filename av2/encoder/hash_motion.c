@@ -944,10 +944,17 @@ void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
     }
     const size_t ring_elems =
         (size_t)lv->ring_rows * (size_t)lv->x_end;
-    lv->h0 = (uint32_t *)avm_malloc(ring_elems * sizeof(uint32_t));
-    lv->h1 = (uint32_t *)avm_malloc(ring_elems * sizeof(uint32_t));
-    lv->s0 = (int8_t *)avm_malloc(ring_elems * sizeof(int8_t));
-    lv->s1 = (int8_t *)avm_malloc(ring_elems * sizeof(int8_t));
+    if (li != num_levels - 1) {
+      lv->h0 = (uint32_t *)avm_malloc(ring_elems * sizeof(uint32_t));
+      lv->h1 = (uint32_t *)avm_malloc(ring_elems * sizeof(uint32_t));
+      lv->s0 = (int8_t *)avm_malloc(ring_elems * sizeof(int8_t));
+      lv->s1 = (int8_t *)avm_malloc(ring_elems * sizeof(int8_t));
+    } else {
+      lv->h0 = NULL;
+      lv->h1 = NULL;
+      lv->s0 = NULL;
+      lv->s1 = NULL;
+    }
     if (size >= min_alloc_size) {
       const size_t rec_elems = (size_t)pic_width * (size_t)lv->y_end;
       lv->rec0 = (uint32_t *)avm_malloc(rec_elems * sizeof(uint32_t));
@@ -998,12 +1005,24 @@ void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
         ch_s1_q = ch->s1 + (size_t)sq * stride;
         ch_s1_yL = ch->s1 + (size_t)syL * stride;
       }
+      const int terminal_direct = (li == num_levels - 1) && (lv->rec0 != NULL);
+      if (li == num_levels - 1 && lv->rec0 == NULL) continue;
       const size_t out_stride = (size_t)lv->x_end;
       const int slot = y % lv->ring_rows;
-      uint32_t *dst_h0 = lv->h0 + (size_t)slot * out_stride;
-      uint32_t *dst_h1 = lv->h1 + (size_t)slot * out_stride;
-      int8_t *dst_s0 = lv->s0 + (size_t)slot * out_stride;
-      int8_t *dst_s1 = lv->s1 + (size_t)slot * out_stride;
+      const size_t rec_row = (size_t)y * (size_t)pic_width;
+      uint32_t *dst_h0;
+      uint32_t *dst_h1;
+      int8_t *dst_s0 = NULL;
+      int8_t *dst_s1 = NULL;
+      if (terminal_direct) {
+        dst_h0 = lv->rec0 + rec_row;
+        dst_h1 = lv->rec1 + rec_row;
+      } else {
+        dst_h0 = lv->h0 + (size_t)slot * out_stride;
+        dst_h1 = lv->h1 + (size_t)slot * out_stride;
+        dst_s0 = lv->s0 + (size_t)slot * out_stride;
+        dst_s1 = lv->s1 + (size_t)slot * out_stride;
+      }
       const int x_end = lv->x_end;
       int x0 = 0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -1051,24 +1070,39 @@ void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
       } else {
         const int size_minus_1 = S - 1;
         const int y_aligned = ((y & size_minus_1) == 0);
-        const size_t rec_row = (size_t)y * (size_t)pic_width;
-        for (int x = 0; x < x_end; x++) {
-          const int8_t s0 = ch_s0_y[x] & ch_s0_y[x + quad] &
-                            ch_s0_y[x + L] & ch_s0_yL[x] &
-                            ch_s0_yL[x + quad] & ch_s0_yL[x + L];
-          const int8_t s1 = ch_s1_y[x] & ch_s1_y[x + L] &
-                            ch_s1_q[x] & ch_s1_q[x + L] &
-                            ch_s1_yL[x] & ch_s1_yL[x + L];
-          dst_s0[x] = s0;
-          dst_s1[x] = s1;
-          const int aligned =
-              y_aligned && ((x & size_minus_1) == 0);
-          const int eligible = ((((int)s0 | (int)s1) == 0) | aligned);
-          const uint32_t h0 = dst_h0[x];
-          lv->rec0[rec_row + (size_t)x] =
-              h0 | (eligible ? 0u : reject_mask);
-          lv->rec1[rec_row + (size_t)x] = dst_h1[x];
-          if (eligible) hash_stream_count_key(lv, h0 & crc_mask);
+        if (terminal_direct) {
+          for (int x = 0; x < x_end; x++) {
+            const int8_t s0 = ch_s0_y[x] & ch_s0_y[x + quad] &
+                              ch_s0_y[x + L] & ch_s0_yL[x] &
+                              ch_s0_yL[x + quad] & ch_s0_yL[x + L];
+            const int8_t s1 = ch_s1_y[x] & ch_s1_y[x + L] &
+                              ch_s1_q[x] & ch_s1_q[x + L] &
+                              ch_s1_yL[x] & ch_s1_yL[x + L];
+            const int aligned = y_aligned && ((x & size_minus_1) == 0);
+            const int eligible = ((((int)s0 | (int)s1) == 0) | aligned);
+            const uint32_t h0 = dst_h0[x];
+            if (!eligible)
+              lv->rec0[rec_row + (size_t)x] = h0 | reject_mask;
+            if (eligible) hash_stream_count_key(lv, h0 & crc_mask);
+          }
+        } else {
+          for (int x = 0; x < x_end; x++) {
+            const int8_t s0 = ch_s0_y[x] & ch_s0_y[x + quad] &
+                              ch_s0_y[x + L] & ch_s0_yL[x] &
+                              ch_s0_yL[x + quad] & ch_s0_yL[x + L];
+            const int8_t s1 = ch_s1_y[x] & ch_s1_y[x + L] &
+                              ch_s1_q[x] & ch_s1_q[x + L] &
+                              ch_s1_yL[x] & ch_s1_yL[x + L];
+            dst_s0[x] = s0;
+            dst_s1[x] = s1;
+            const int aligned = y_aligned && ((x & size_minus_1) == 0);
+            const int eligible = ((((int)s0 | (int)s1) == 0) | aligned);
+            const uint32_t h0 = dst_h0[x];
+            lv->rec0[rec_row + (size_t)x] =
+                h0 | (eligible ? 0u : reject_mask);
+            lv->rec1[rec_row + (size_t)x] = dst_h1[x];
+            if (eligible) hash_stream_count_key(lv, h0 & crc_mask);
+          }
         }
       }
     }

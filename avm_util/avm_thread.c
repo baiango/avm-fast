@@ -37,6 +37,9 @@ struct AVxWorkerImpl {
   pthread_mutex_t mutex_;
   pthread_cond_t condition_;
   pthread_t thread_;
+  // Controller waiting for WORK to finish. The worker only signals completion
+  // when a controller is actually registered on the condition variable.
+  int sync_waiters;
 };
 
 //------------------------------------------------------------------------------
@@ -85,11 +88,13 @@ static THREADFN thread_loop(void *ptr) {
       execute(worker);
       pthread_mutex_lock(&worker->impl_->mutex_);
       worker->status_ = OK;
+      // signal to the main thread only if it is waiting for completion
+      if (worker->impl_->sync_waiters != 0) {
+        pthread_cond_signal(&worker->impl_->condition_);
+      }
     } else if (worker->status_ == NOT_OK) {  // finish the worker
       done = 1;
     }
-    // signal to the main thread that we're done (for sync())
-    pthread_cond_signal(&worker->impl_->condition_);
     pthread_mutex_unlock(&worker->impl_->mutex_);
   }
   return THREAD_RETURN(NULL);  // Thread is finished
@@ -106,7 +111,9 @@ static void change_state(AVxWorker *const worker, AVxWorkerStatus new_status) {
   if (worker->status_ >= OK) {
     // wait for the worker to finish
     while (worker->status_ != OK) {
+      worker->impl_->sync_waiters++;
       pthread_cond_wait(&worker->impl_->condition_, &worker->impl_->mutex_);
+      worker->impl_->sync_waiters--;
     }
     // assign new status and release the working thread if needed
     if (new_status != OK) {

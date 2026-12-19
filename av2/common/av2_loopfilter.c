@@ -954,8 +954,9 @@ void av2_filter_block_plane_vert(AV2_COMMON *const cm,
         cur_tx_size = TX_4X4;
       }
 
-      if (!dlk_rd_flag ||
-          !is_vert_tile_boundary(&cm->tiles, mi_col + (x << scale_horz))) {
+      if ((params->filter_length_neg || params->filter_length_pos) &&
+          (!dlk_rd_flag ||
+           !is_vert_tile_boundary(&cm->tiles, mi_col + (x << scale_horz)))) {
         const avm_bit_depth_t bit_depth = cm->seq_params.bit_depth;
         bool is_lossless_current_block = get_lossless_flag(
             cm, curr_x, curr_y, scale_horz, scale_vert, plane, plane_ptr);

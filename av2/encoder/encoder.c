@@ -5279,6 +5279,19 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
   return AVM_CODEC_OK;
 }
 
+void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride);
+void av2_tip_enc_search_ctx_destroy(void *search_ctx);
+void av2_setup_tip_frame_plane_range_ctx(
+    void *search_ctx, AV2_COMMON *cm, MACROBLOCKD *xd, uint16_t **mc_buf,
+    CONV_BUF_TYPE *tmp_conv_dst,
+    CalcSubpelParamsFunc calc_subpel_params_func, int copy_refined_mvs,
+    int plane_start, int plane_end, int extend_borders);
+void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm,
+                             MACROBLOCKD *xd, uint16_t **mc_buf,
+                             CONV_BUF_TYPE *tmp_conv_dst,
+                             CalcSubpelParamsFunc calc_subpel_params_func,
+                             int copy_refined_mvs);
+
 static INLINE bool allow_tip_direct_output(AV2_COMMON *const cm) {
   if (!frame_is_intra_only(cm) && cm->seq_params.enable_tip == 1 &&
       cm->features.tip_frame_mode && !cm->bru.enabled) {
@@ -5425,6 +5438,8 @@ static INLINE int compute_tip_direct_output_mode_RD(
       tip_cache_normal_sse(cpi, normal_sse_cache, coded_sse);
     }
 
+    void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
+        cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
     cm->features.tip_frame_mode = TIP_FRAME_AS_OUTPUT;
 
     // These two variables must be false when using TIP_FRAME_AS_OUTPUT.
@@ -5436,9 +5451,9 @@ static INLINE int compute_tip_direct_output_mode_RD(
     cm->features.all_lossless = 0;
 
     ThreadData *const td = &cpi->td;
-    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                        av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-    );
+    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                            0 /* copy_refined_mvs */);
 
     const int64_t rdmult =
         av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
@@ -5513,6 +5528,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
         cm->features.coded_lossless = backup_coded_lossless;
         cm->features.all_lossless = backup_all_lossless;
         cm->features.tip_frame_mode = TIP_FRAME_AS_REF;
+        av2_tip_enc_search_ctx_destroy(tip_search_ctx);
         return AVM_CODEC_OK;
       }
     }
@@ -5548,14 +5564,15 @@ static INLINE int compute_tip_direct_output_mode_RD(
 
         cm->tip_global_motion.as_int = ref_mv.as_int;
         if (defer_chroma) {
-          av2_setup_tip_frame_plane_range(
-              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+          av2_setup_tip_frame_plane_range_ctx(
+              tip_search_ctx, cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
               av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 0, 1,
               0 /* extend_borders */);
         } else {
-          av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                              av2_enc_calc_subpel_params,
-                              0 /* copy_refined_mvs */);
+          av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                                  td->mb.tmp_conv_dst,
+                                  av2_enc_calc_subpel_params,
+                                  0 /* copy_refined_mvs */);
         }
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
           if (defer_chroma) {
@@ -5582,8 +5599,8 @@ static INLINE int compute_tip_direct_output_mode_RD(
         // both chroma planes and their synthesis in that case.
         if (luma_rdcost >= best_sse) continue;
         if (defer_chroma) {
-          av2_setup_tip_frame_plane_range(
-              cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+          av2_setup_tip_frame_plane_range_ctx(
+              tip_search_ctx, cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
               av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 1,
               num_planes, 1 /* extend_borders */);
           if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
@@ -5645,9 +5662,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
         // unpriced SSE instead of synthesizing and scoring the frame again.
         this_sse = best_motion_sse;
       } else {
-        av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                            av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-        );
+        av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                                td->mb.tmp_conv_dst,
+                                av2_enc_calc_subpel_params,
+                                0 /* copy_refined_mvs */);
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
           loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
         }
@@ -5675,8 +5693,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
     }
     cm->tip_interp_filter = best_interp_filter;
     av2_finalize_encoded_frame(cpi);
-    if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK)
+    if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK) {
+      av2_tip_enc_search_ctx_destroy(tip_search_ctx);
       return AVM_CODEC_ERROR;
+    }
 
     *sse = best_sse;
 
@@ -5687,6 +5707,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
     cm->features.coded_lossless = backup_coded_lossless;
     cm->features.all_lossless = backup_all_lossless;
     cm->features.tip_frame_mode = TIP_FRAME_AS_REF;
+    av2_tip_enc_search_ctx_destroy(tip_search_ctx);
   }
 
   return AVM_CODEC_OK;
@@ -5780,9 +5801,12 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
     cm->cur_frame->frame_context = *cm->fc;
     const int num_planes = av2_num_planes(cm);
     ThreadData *const td = &cpi->td;
-    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                        av2_enc_calc_subpel_params, 1 /* copy_refined_mvs */
-    );
+    void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
+        cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
+    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                            1 /* copy_refined_mvs */);
+    av2_tip_enc_search_ctx_destroy(tip_search_ctx);
     if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
       init_tip_lf_parameter(cm, 0, av2_num_planes(cm));
       loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));

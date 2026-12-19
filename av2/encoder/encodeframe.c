@@ -1949,18 +1949,28 @@ static AVM_INLINE int could_tip_mode_be_selected(AV2_COMP *const cpi) {
 }
 
 static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
+  void *av2_tip_enc_search_ctx_create(const AV2_COMMON *cm, int mvs_stride);
+  void av2_tip_enc_search_ctx_destroy(void *search_ctx);
+  void av2_setup_tip_frame_ctx(void *search_ctx, AV2_COMMON *cm,
+                               MACROBLOCKD *xd, uint16_t **mc_buf,
+                               CONV_BUF_TYPE *tmp_conv_dst,
+                               CalcSubpelParamsFunc calc_subpel_params_func,
+                               int copy_refined_mvs);
   ThreadData *const td = &cpi->td;
   AV2_COMMON *const cm = &cpi->common;
   if (cm->features.tip_frame_mode) {
+    void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
+        cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
     if (is_unequal_weighted_tip_allowed(cm)) {
       int64_t best_sse = INT64_MAX;
       int8_t best_wtd_index = 0;
       YV12_BUFFER_CONFIG *tip_frame_buf = &cm->tip_ref.tip_frame->buf;
       for (int8_t wtd_index = 0; wtd_index < MAX_TIP_WTD_NUM; wtd_index++) {
         cm->tip_global_wtd_index = wtd_index;
-        av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                            av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-        );
+        av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                                td->mb.tmp_conv_dst,
+                                av2_enc_calc_subpel_params,
+                                0 /* copy_refined_mvs */);
 
         int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
         this_sse +=
@@ -1981,9 +1991,10 @@ static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
       cm->tip_global_wtd_index = 0;
     }
 
-    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-                        av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */
-    );
+    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
+                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                            0 /* copy_refined_mvs */);
+    av2_tip_enc_search_ctx_destroy(tip_search_ctx);
   }
 }
 

@@ -1269,11 +1269,20 @@ static void tf_apply_temporal_filter_c_impl(
                          hrows[r % ring_rows]);
       last_row = r;
     }
-    for (int x = 0; x < w; ++x) vsum[x] = 0;
-    for (int wi = 0; wi < TF_WINDOW_LENGTH; ++wi) {
-      const int r = CLIP(wi - half_window, 0, h - 1);
-      const uint32_t *const hs = hrows[r % ring_rows];
-      for (int x = 0; x < w; ++x) vsum[x] += hs[x];
+    if (half_window == 2 && h >= 3) {
+      // The replicated top boundary makes the initial vertical window
+      // 3*row0 + row1 + row2.
+      const uint32_t *const r0 = hrows[0];
+      const uint32_t *const r1 = hrows[1 % ring_rows];
+      const uint32_t *const r2 = hrows[2 % ring_rows];
+      for (int x = 0; x < w; ++x) vsum[x] = 3 * r0[x] + r1[x] + r2[x];
+    } else {
+      for (int x = 0; x < w; ++x) vsum[x] = 0;
+      for (int wi = 0; wi < TF_WINDOW_LENGTH; ++wi) {
+        const int r = CLIP(wi - half_window, 0, h - 1);
+        const uint32_t *const hs = hrows[r % ring_rows];
+        for (int x = 0; x < w; ++x) vsum[x] += hs[x];
+      }
     }
 
     // Perform filtering.

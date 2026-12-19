@@ -1343,9 +1343,32 @@ static AVM_INLINE void write_gdf(const AV2_COMMON *cm, MACROBLOCKD *const xd,
   if ((xd->mi_row % cm->mib_size != 0) || (xd->mi_col % cm->mib_size != 0))
     return;
 
-  for (int mi_row = xd->mi_row; mi_row < xd->mi_row + cm->mib_size; mi_row++) {
-    for (int mi_col = xd->mi_col; mi_col < xd->mi_col + cm->mib_size;
-         mi_col++) {
+  const int blk_size = cm->gdf_info.gdf_block_size;
+  const int mi_row_end = xd->mi_row + cm->mib_size;
+  const int mi_col_end = xd->mi_col + cm->mib_size;
+  if (blk_size % MI_SIZE == 0) {
+    const int step = blk_size >> MI_SIZE_LOG2;
+    const int start_row =
+        ((xd->mi_row + step - 1) / step) * step;
+    const int start_col =
+        ((xd->mi_col + step - 1) / step) * step;
+    for (int mi_row = start_row; mi_row < mi_row_end; mi_row += step) {
+      const int blk_row = (mi_row << MI_SIZE_LOG2) / blk_size;
+      const int row_base = blk_row * cm->gdf_info.gdf_block_num_w;
+      for (int mi_col = start_col; mi_col < mi_col_end; mi_col += step) {
+        const int blk_idx =
+            row_base + ((mi_col << MI_SIZE_LOG2) / blk_size);
+        if (blk_idx < cm->gdf_info.gdf_block_num) {
+          avm_write_symbol(w, cm->gdf_info.gdf_block_flags[blk_idx],
+                           xd->tile_ctx->gdf_cdf, 2);
+        }
+      }
+    }
+    return;
+  }
+
+  for (int mi_row = xd->mi_row; mi_row < mi_row_end; mi_row++) {
+    for (int mi_col = xd->mi_col; mi_col < mi_col_end; mi_col++) {
       int blk_idx =
           gdf_get_block_idx(cm, mi_row << MI_SIZE_LOG2, mi_col << MI_SIZE_LOG2);
       if (blk_idx >= 0) {

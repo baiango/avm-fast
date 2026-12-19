@@ -282,6 +282,7 @@ typedef enum {
   LFMT_KIND_FRAME_FILTER_COST = 1,
   LFMT_KIND_NONE_BASELINE = 2,
   LFMT_KIND_CLASS_COLLAPSE = 3,
+  LFMT_KIND_WEIGHTED_SUM = 4,
 } LfmtKind;
 
 typedef struct RstUnitStats RstUnitStats;
@@ -319,6 +320,12 @@ typedef struct LfmtJob {
   int collapse_target_classes;
   int collapse_num_feat;
   const uint8_t *collapse_converter;
+  // Weighted statistics accumulation pass.
+  const RstUnitStats *sum_units;
+  int sum_num_units;
+  RstUnitStats *sum_out;
+  int sum_num_classes;
+  int sum_num_feat;
   // Statistics-gather work stealing: units are immutable and each writes its
   // own stats slot, so workers pull batches from this cursor in any order.
   DECLARE_ALIGNED(128, int, next_unit);
@@ -4031,9 +4038,90 @@ static int count_classes_with_no_pixels(const RestSearchCtxt *rsc) {
   return unoccupied;
 }
 
+#define LFMT_WEIGHTED_SUM_MIN_BYTES (256 * 1024)
+
+static int lfmt_weighted_sum_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  const int idx = wctx->worker_idx;
+  const int active = job->nthreads;
+  const int num_classes = job->sum_num_classes;
+  const int num_feat = job->sum_num_feat;
+  const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
+  const int stride_b = WIENERNS_TAPS_MAX;
+  const int c_begin = (num_classes * idx) / active;
+  const int c_end = (num_classes * (idx + 1)) / active;
+  RstUnitStats *sum_stats = job->sum_out;
+  const int do_globals = idx == 0;
+  for (int ui = 0; ui < job->sum_num_units; ++ui) {
+    const RstUnitStats *unit_stat = &job->sum_units[ui];
+    const double weight = unit_stat->weight;
+    // Unit weight 1 (RU_ON_WEIGHT) needs no multiplication. Keep the exact
+    // per-entry addition order of the serial loop for every class range.
+    if (weight == 1.0 && unit_stat->real_sse <= ((int64_t)1 << 53)) {
+      if (do_globals) {
+        sum_stats->real_sse += unit_stat->real_sse;
+        sum_stats->weight += 1.0;
+      }
+      for (int c_id = c_begin; c_id < c_end; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += unit_A[row + l];
+          }
+        }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += count;
+      }
+    } else {
+      if (do_globals) {
+        sum_stats->real_sse += (int64_t)(weight * unit_stat->real_sse);
+        sum_stats->weight += weight;
+      }
+      for (int c_id = c_begin; c_id < c_end; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += weight * unit_A[row + l];
+          }
+        }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += weight * unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
+      }
+    }
+  }
+  for (int c_id = c_begin; c_id < c_end; ++c_id) {
+    double *sum_A = sum_stats->A + c_id * stride_A;
+    for (int k = 0; k < num_feat; ++k) {
+      for (int l = k + 1; l < num_feat; ++l) {
+        sum_A[k * num_feat + l] = sum_A[l * num_feat + k];
+      }
+    }
+  }
+  return 1;
+}
+
 // Calculates the weighted sum of all frame-level statistics. Useful in deriving
 // frame-level Wiener filters.
-static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
+static void weighted_sum_all_stats(RestSearchCtxt *rsc,
                                    RstUnitStats *sum_stats, int num_feat) {
   memset(sum_stats, 0, sizeof(*sum_stats));
 
@@ -4047,6 +4135,49 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
   const int stride_b = WIENERNS_TAPS_MAX;
   const int num_classes = sum_stats->num_stats_classes;
+  RstUnitStats *units = (RstUnitStats *)rsc->wienerns_stats->data;
+  const int num_units = (int)rsc->wienerns_stats->size;
+  const int64_t matrix_bytes = (int64_t)num_units * num_classes * num_feat *
+                               num_feat * (int64_t)sizeof(double);
+  if (rsc->lfmt_nthreads > 1 && num_units > 1 && num_classes > 1 &&
+      matrix_bytes >= LFMT_WEIGHTED_SUM_MIN_BYTES) {
+    int active = rsc->lfmt_nthreads;
+    if (active > num_classes) active = num_classes;
+    if (active > num_units) active = num_units;
+    if (active > 1) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      LfmtJob job;
+      memset(&job, 0, sizeof(job));
+      job.kind = LFMT_KIND_WEIGHTED_SUM;
+      job.base = rsc;
+      job.nthreads = active;
+      job.sum_units = units;
+      job.sum_num_units = num_units;
+      job.sum_out = sum_stats;
+      job.sum_num_classes = num_classes;
+      job.sum_num_feat = num_feat;
+      LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+      for (int i = 0; i < active; ++i) {
+        wctx[i].job = &job;
+        wctx[i].worker_idx = i;
+      }
+      for (int i = 1; i < active; ++i) {
+        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+        worker->hook = lfmt_weighted_sum_worker_hook;
+        worker->data1 = &wctx[i];
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      lfmt_weighted_sum_worker_hook(&wctx[0], NULL);
+      for (int i = 1; i < active; ++i) {
+        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+        if (!winterface->sync(worker)) {
+          assert(0 && "AV2_LFMT worker failed");
+        }
+      }
+      return;
+    }
+  }
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     const RstUnitStats *unit_stat = (const RstUnitStats *)unit_stats.pointer;
     const double weight = unit_stat->weight;

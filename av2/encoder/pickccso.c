@@ -84,6 +84,49 @@ static INLINE bool ccso_stats_dist_usable(const AV2_COMMON *cm,
          xd->plane[plane].dst.crop_height == xd->plane[plane].dst.height &&
          ctx->rec_min >= max_off && ctx->rec_max <= max_val - max_off;
 }
+
+// Tighter test used once the effective LUT exists. The complete signed offset
+// range of every entry addressable by the sample classes (including the folded
+// edge_clf 1 copies) bounds the reconstructed samples for which the statistics
+// can reproduce the clamped pixel-domain distortion exactly.
+static INLINE bool ccso_stats_dist_usable_lut(const AV2_COMMON *cm,
+                                              const CcsoCtx *ctx,
+                                              const MACROBLOCKD *xd,
+                                              const int8_t *filter_offset) {
+  const int plane = ctx->ccso_cm.plane;
+  if (cm->bru.enabled ||
+      xd->plane[plane].dst.crop_width != xd->plane[plane].dst.width ||
+      xd->plane[plane].dst.crop_height != xd->plane[plane].dst.height) {
+    return false;
+  }
+  const int max_off = 10 * ccso_scale[3];
+  const int max_val = (1 << cm->seq_params.bit_depth) - 1;
+  if (ctx->rec_min >= max_off && ctx->rec_max <= max_val - max_off) {
+    return true;
+  }
+  const int max_band = 1 << ctx->max_band_log2;
+  int min_off = 0;
+  int max_off_lut = 0;
+  if (ctx->ccso_bo_only) {
+    for (int band = 0; band < max_band; ++band) {
+      const int off = filter_offset[band << 4];
+      if (off < min_off) min_off = off;
+      if (off > max_off_lut) max_off_lut = off;
+    }
+  } else {
+    for (int band = 0; band < max_band; ++band) {
+      const int8_t *const lut = filter_offset + (band << 4);
+      for (int d0 = 0; d0 < 3; ++d0) {
+        for (int d1 = 0; d1 < 3; ++d1) {
+          const int off = lut[(d0 << 2) + d1];
+          if (off < min_off) min_off = off;
+          if (off > max_off_lut) max_off_lut = off;
+        }
+      }
+    }
+  }
+  return ctx->rec_min + min_off >= 0 && ctx->rec_max + max_off_lut <= max_val;
+}
 static void ccso_prof_report(void) {
   const CcsoProf *p = &g_ccso_prof;
   if (!p->plane_frames) return;
@@ -2284,7 +2327,7 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
         }
       }
       CCSO_PROF_END(cl, class_lut_us);
-      if (ccso_stats_dist_usable(cm, ctx, xd)) {
+      if (ccso_stats_dist_usable_lut(cm, ctx, xd, filter_offset)) {
         CCSO_PROF_START(sd);
         g_ccso_prof.dist_calls++;
         ccso_stats_distortion(ctx, ctx->training_dist_block);

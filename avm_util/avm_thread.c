@@ -22,6 +22,8 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>  // for memset()
 
 #include "avm_mem/avm_mem.h"
@@ -29,6 +31,13 @@
 
 #if !defined(_WIN32)
 #include <unistd.h>
+#endif
+
+#if defined(__APPLE__) && defined(__has_include)
+#if __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#define AVM_THREAD_HAS_OS_SYNC_WAIT 1
+#endif
 #endif
 
 // Worker whose hook is currently running on this thread. Control calls issued
@@ -51,11 +60,28 @@ struct AVxWorkerImpl {
   unsigned int submitted_gen;
   unsigned int completed_gen;
   unsigned int active_gen;
+#if defined(AVM_THREAD_HAS_OS_SYNC_WAIT)
+  // Apple address-wait command channel. cmd_seq is release-published by the
+  // controller and compare-parked by the idle worker; completion stays on the
+  // condition variable above. use_addr_wait drops to 0 only under mutex_ when
+  // the OS entry point reports EINVAL/ENOSYS (or for forced fallback tests).
+  unsigned int cmd_seq;
+  int use_addr_wait;
+  int addr_wait_sim_enosys;
+#endif
 };
 
 //------------------------------------------------------------------------------
 
 static void execute(AVxWorker *const worker);  // Forward declaration.
+
+#if defined(AVM_THREAD_HAS_OS_SYNC_WAIT)
+static int thread_addr_wait_available(void) {
+  if (!__builtin_available(macOS 14.4, *)) return 0;
+  const char *env = getenv("AV2_THREAD_NO_ADDR_WAIT");
+  return env == NULL || atoi(env) == 0;
+}
+#endif
 
 static THREADFN thread_loop(void *ptr) {
   AVxWorker *const worker = (AVxWorker *)ptr;
@@ -82,30 +108,53 @@ static THREADFN thread_loop(void *ptr) {
   }
 #endif
   int done = 0;
-  pthread_mutex_lock(&worker->impl_->mutex_);
+  AVxWorkerImpl *const impl = worker->impl_;
+  pthread_mutex_lock(&impl->mutex_);
   while (!done) {
     while (worker->status_ == OK) {  // wait in idling mode
-      pthread_cond_wait(&worker->impl_->condition_, &worker->impl_->mutex_);
+#if defined(AVM_THREAD_HAS_OS_SYNC_WAIT)
+      if (impl->use_addr_wait) {
+        const unsigned int seq =
+            __atomic_load_n(&impl->cmd_seq, __ATOMIC_ACQUIRE);
+        int fallback = 0;
+        pthread_mutex_unlock(&impl->mutex_);
+        if (impl->addr_wait_sim_enosys) {
+          fallback = 1;
+        } else if (__builtin_available(macOS 14.4, *)) {
+          if (os_sync_wait_on_address((void *)&impl->cmd_seq, (uint64_t)seq,
+                                      sizeof(impl->cmd_seq),
+                                      OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+              (errno == EINVAL || errno == ENOSYS)) {
+            fallback = 1;
+          }
+        } else {
+          fallback = 1;
+        }
+        pthread_mutex_lock(&impl->mutex_);
+        if (fallback) impl->use_addr_wait = 0;
+        continue;
+      }
+#endif
+      pthread_cond_wait(&impl->condition_, &impl->mutex_);
     }
     if (worker->status_ == WORK) {
-      const unsigned int active_gen = worker->impl_->active_gen;
+      const unsigned int active_gen = impl->active_gen;
       // Run the hook outside the mutex so a joining controller can acquire the
       // lock while the worker is still executing.
-      pthread_mutex_unlock(&worker->impl_->mutex_);
+      pthread_mutex_unlock(&impl->mutex_);
       execute(worker);
-      pthread_mutex_lock(&worker->impl_->mutex_);
+      pthread_mutex_lock(&impl->mutex_);
       worker->status_ = OK;
-      __atomic_store_n(&worker->impl_->completed_gen, active_gen,
-                       __ATOMIC_RELEASE);
+      __atomic_store_n(&impl->completed_gen, active_gen, __ATOMIC_RELEASE);
       // signal to the main thread only if it is waiting for completion
-      if (worker->impl_->sync_waiters != 0) {
-        pthread_cond_signal(&worker->impl_->condition_);
+      if (impl->sync_waiters != 0) {
+        pthread_cond_signal(&impl->condition_);
       }
     } else if (worker->status_ == NOT_OK) {  // finish the worker
       done = 1;
     }
   }
-  pthread_mutex_unlock(&worker->impl_->mutex_);
+  pthread_mutex_unlock(&impl->mutex_);
   return THREAD_RETURN(NULL);  // Thread is finished
 }
 
@@ -127,13 +176,31 @@ static void change_state(AVxWorker *const worker, AVxWorkerStatus new_status) {
     // assign new status and release the working thread if needed
     if (new_status != OK) {
       if (new_status == WORK) {
-        const unsigned int next = worker->impl_->submitted_gen + 1u;
+        const unsigned int next =
+            __atomic_load_n(&worker->impl_->submitted_gen,
+                            __ATOMIC_RELAXED) + 1u;
         worker->impl_->active_gen = next;
         __atomic_store_n(&worker->impl_->submitted_gen, next,
                          __ATOMIC_RELEASE);
       }
       worker->status_ = new_status;
-      pthread_cond_signal(&worker->impl_->condition_);
+#if defined(AVM_THREAD_HAS_OS_SYNC_WAIT)
+      if (worker->impl_->use_addr_wait) {
+        const unsigned int seq =
+            __atomic_load_n(&worker->impl_->cmd_seq, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&worker->impl_->cmd_seq, seq, __ATOMIC_RELEASE);
+        if (__builtin_available(macOS 14.4, *)) {
+          (void)os_sync_wake_by_address_any(&worker->impl_->cmd_seq,
+                                            sizeof(worker->impl_->cmd_seq),
+                                            OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        } else {
+          pthread_cond_signal(&worker->impl_->condition_);
+        }
+      } else
+#endif
+      {
+        pthread_cond_signal(&worker->impl_->condition_);
+      }
     }
   }
   pthread_mutex_unlock(&worker->impl_->mutex_);
@@ -197,6 +264,13 @@ static int reset(AVxWorker *const worker) {
       }
     }
 #endif  // __APPLE__
+#if defined(AVM_THREAD_HAS_OS_SYNC_WAIT)
+    worker->impl_->cmd_seq = 0;
+    worker->impl_->use_addr_wait = thread_addr_wait_available();
+    const char *enosys_env = getenv("AV2_THREAD_ADDR_WAIT_ENOSYS");
+    worker->impl_->addr_wait_sim_enosys =
+        enosys_env != NULL && atoi(enosys_env) != 0;
+#endif
     // Publish ready state before creation; pthread_create provides the
     // happens-before edge to the new worker thread. Roll the status and impl
     // back before returning if creation fails.

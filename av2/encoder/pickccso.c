@@ -2003,17 +2003,70 @@ static const float ccso_offset_midpoint[4][7] = {
  * every active cell, including zero-count cells that keep the zero offset. */
 static int derive_lut_offset(CcsoCtx *ctx, int8_t *filter_offset) {
   const int *chroma_count = ctx->chroma_count;
+  const int *const chroma_error = ctx->chroma_error;
   const int *const offsets = ccso_scaled_offset[ctx->scale_idx];
   const float *const midpoints = ccso_offset_midpoint[ctx->scale_idx];
   const uint8_t *const bits = ccso_offset_unary_bits[ctx->scale_idx];
-  int num_edge_offset_intervals =
+  const int num_edge_offset_intervals =
       ctx->ccso_bo_only ? 1 : ctx->max_edge_interval;
+  const int max_band = 1 << ctx->max_band_log2;
   int total_bits = 0;
 
   av2_zero_array(filter_offset, (1 << ctx->max_band_log2) * 16);
+#if defined(__aarch64__)
+  // Four adjacent d1 cells share one vector: quotient by a safe denominator
+  // (1 for inactive cells), then count strict midpoint comparisons in lanes.
+  if (num_edge_offset_intervals > 1) {
+    static const int32_t lanes[4] = { 0, 1, 2, 3 };
+    const int32x4_t v_lanes = vld1q_s32(lanes);
+    const int32x4_t v_one = vdupq_n_s32(1);
+    const int32x4_t v_zero_i = vdupq_n_s32(0);
+    const int32x4_t v_lane_ok =
+        vcltq_s32(v_lanes, vdupq_n_s32(num_edge_offset_intervals));
+    const float32x4_t v_fzero = vdupq_n_f32(0.0f);
+    float32x4_t v_mid[7];
+    for (int m = 0; m < 7; ++m) v_mid[m] = vdupq_n_f32(midpoints[m]);
+    for (int band_num = 0; band_num < max_band; band_num++) {
+      for (int d0 = 0; d0 < num_edge_offset_intervals; d0++) {
+        const int base = (band_num << 4) + (d0 << 2);
+        const int32x4_t err =
+            vld1q_s32((const int32_t *)(chroma_error + base));
+        const int32x4_t cnt =
+            vld1q_s32((const int32_t *)(chroma_count + base));
+        const uint32x4_t active =
+            vandq_u32(vcgtq_s32(cnt, v_zero_i), v_lane_ok);
+        const int32x4_t denom = vbslq_s32(active, cnt, v_one);
+        float32x4_t q = vdivq_f32(vcvtq_f32_s32(err), vcvtq_f32_s32(denom));
+        q = vbslq_f32(active, q, v_fzero);
+        int32x4_t idx = v_zero_i;
+        for (int m = 0; m < 7; ++m) {
+          const uint32x4_t gt = vcgtq_f32(q, v_mid[m]);
+          idx = vsubq_s32(idx, vreinterpretq_s32_u32(gt));
+        }
+        int32_t idx_lane[4];
+        int32_t active_lane[4];
+        vst1q_s32(idx_lane, idx);
+        vst1q_s32(active_lane, vreinterpretq_s32_u32(active));
+        int off_lane[4] = { 0, 0, 0, 0 };
+        for (int d1 = 0; d1 < 4; ++d1) {
+          if (active_lane[d1]) {
+            const int off = offsets[idx_lane[d1]];
+            filter_offset[base + d1] = (int8_t)off;
+            off_lane[d1] = off;
+          }
+        }
+        for (int d1 = 0; d1 < num_edge_offset_intervals; ++d1) {
+          const unsigned int off_idx = (unsigned int)(off_lane[d1] + 40);
+          total_bits += off_idx < 69 ? bits[off_idx] : 7;
+        }
+      }
+    }
+    return total_bits;
+  }
+#endif
   for (int d0 = 0; d0 < num_edge_offset_intervals; d0++) {
     for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
-      for (int band_num = 0; band_num < (1 << ctx->max_band_log2); band_num++) {
+      for (int band_num = 0; band_num < max_band; band_num++) {
         const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
         int off_val = 0;
         if (chroma_count[lut_idx_ext]) {

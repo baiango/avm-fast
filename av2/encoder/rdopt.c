@@ -3911,6 +3911,24 @@ static INLINE int get_skip_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
 // values. It will also guarantee a DRL cost of zero if the mode does not need
 // a DRL index.
 // Also see related function write_drl_idx() for more info.
+static INLINE int drl_unary_cost(const MACROBLOCK *x, int max_drl_bits,
+                                 int ref_mv_idx, int drl_ctx) {
+  if (max_drl_bits <= 0) return 0;
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  int cost = mode_costs->drl_mode_cost[0][drl_ctx][ref_mv_idx != 0];
+  if (ref_mv_idx == 0 || max_drl_bits == 1) return cost;
+  cost += mode_costs->drl_mode_cost[1][drl_ctx][ref_mv_idx != 1];
+  if (ref_mv_idx == 1 || max_drl_bits == 2) return cost;
+  const int cont = mode_costs->drl_mode_cost[2][drl_ctx][1];
+  if (ref_mv_idx >= max_drl_bits) {
+    // Truncated unary: the last value has no explicit zero terminator.
+    cost += cont * (max_drl_bits - 2);
+  } else {
+    cost += cont * (ref_mv_idx - 2) + mode_costs->drl_mode_cost[2][drl_ctx][0];
+  }
+  return cost;
+}
+
 int get_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
                  const MB_MODE_INFO_EXT *mbmi_ext, const MACROBLOCK *x) {
   if (is_tip_ref_frame(mbmi->ref_frame[0])) {
@@ -3924,10 +3942,23 @@ int get_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
   }
   int16_t mode_ctx_pristine =
       av2_mode_context_pristine(mbmi_ext->mode_context, mbmi->ref_frame);
+  const int drl_ctx = av2_drl_ctx(mode_ctx_pristine);
+  const int has_second = has_second_drl(mbmi);
+  const int same_ref_exception =
+      has_second && mbmi->ref_frame[0] == mbmi->ref_frame[1] &&
+      mbmi->mode == NEAR_NEARMV;
+  if (!same_ref_exception) {
+    int cost = drl_unary_cost(x, max_drl_bits, get_ref_mv_idx(mbmi, 0),
+                              drl_ctx);
+    if (has_second) {
+      cost += drl_unary_cost(x, max_drl_bits, get_ref_mv_idx(mbmi, 1),
+                             drl_ctx);
+    }
+    return cost;
+  }
   int cost = 0;
-  for (int ref_idx = 0; ref_idx < 1 + has_second_drl(mbmi); ref_idx++) {
+  for (int ref_idx = 0; ref_idx < 1 + has_second; ref_idx++) {
     for (int idx = 0; idx < max_drl_bits; ++idx) {
-      int drl_ctx = av2_drl_ctx(mode_ctx_pristine);
       int ref_mv_idx = get_ref_mv_idx(mbmi, ref_idx);
       if (ref_idx && mbmi->ref_frame[0] == mbmi->ref_frame[1] &&
           mbmi->mode == NEAR_NEARMV && idx <= mbmi->ref_mv_idx[0])

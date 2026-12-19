@@ -528,38 +528,50 @@ static AV2LfMTInfo *get_lf_job_info(AV2LfSync *lf_sync) {
   return cur_job_info;
 }
 
+// Encoder-private dispatch context. The immutable roster bounds live on the
+// first cache line; the shared claim cursor is isolated on its own aligned
+// line and passed with the roster bounds to the encoder hooks.
+typedef struct EncLfDispatch {
+  AV2LfSync *lf_sync;
+  AV2LfMTInfo *job_queue;
+  int jobs_enqueued;
+  int jobs_vertical;
+  int num_workers;
+  _Alignas(128) int cursor;
+} EncLfDispatch;
+
 // Encoder-private ticket dispatch: jobs are immutable once published, so
 // workers claim unique indices with relaxed atomics and a bounds check. Two
 // consecutive vertical jobs may be claimed together while enough unclaimed
 // vertical work remains to keep other workers producing rows; horizontal jobs
 // are always claimed alone.
-static AV2LfMTInfo *get_lf_job_info_enc(AV2LfSync *lf_sync, int *job_dir,
+static AV2LfMTInfo *get_lf_job_info_enc(EncLfDispatch *dispatch, int *job_dir,
                                         AV2LfMTInfo **second_job) {
   AV2LfMTInfo *cur_job_info = NULL;
   *second_job = NULL;
   *job_dir = 0;
 
 #if CONFIG_MULTITHREAD
-  const int pass_len = lf_sync->jobs_vertical;
+  const int pass_len = dispatch->jobs_vertical;
+  const int enqueued = dispatch->jobs_enqueued;
   for (;;) {
-    int idx = __atomic_load_n(&lf_sync->jobs_dequeued, __ATOMIC_RELAXED);
-    if (idx >= lf_sync->jobs_enqueued) break;
+    int idx = __atomic_load_n(&dispatch->cursor, __ATOMIC_RELAXED);
+    if (idx >= enqueued) break;
     int batch = 1;
-    const int num_workers = AVMMAX(lf_sync->num_workers, 1);
+    const int num_workers = AVMMAX(dispatch->num_workers, 1);
     if (idx + 1 < pass_len && pass_len - idx >= 2 * num_workers) batch = 2;
-    if (__atomic_compare_exchange_n(&lf_sync->jobs_dequeued, &idx,
-                                    idx + batch, 0, __ATOMIC_RELAXED,
-                                    __ATOMIC_RELAXED)) {
+    if (__atomic_compare_exchange_n(&dispatch->cursor, &idx, idx + batch, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       const int dir = idx >= pass_len;
       const int roster_idx = dir ? idx - pass_len : idx;
-      cur_job_info = lf_sync->job_queue + roster_idx;
+      cur_job_info = dispatch->job_queue + roster_idx;
       *job_dir = dir;
-      if (batch == 2) *second_job = lf_sync->job_queue + idx + 1;
+      if (batch == 2) *second_job = dispatch->job_queue + idx + 1;
       break;
     }
   }
 #else
-  (void)lf_sync;
+  (void)dispatch;
 #endif
 
   return cur_job_info;
@@ -627,7 +639,8 @@ static INLINE void thread_loop_filter_rows(
 static INLINE void thread_loop_filter_rows_enc(
     const YV12_BUFFER_CONFIG *const frame_buffer, AV2_COMMON *const cm,
     struct macroblockd_plane *planes, MACROBLOCKD *xd,
-    AV2LfSync *const lf_sync) {
+    EncLfDispatch *const dispatch) {
+  AV2LfSync *const lf_sync = dispatch->lf_sync;
   const int mib_size = cm->mib_size;
   const int mib_size_log2 = cm->mib_size_log2;
   const int sb_cols =
@@ -646,7 +659,7 @@ static INLINE void thread_loop_filter_rows_enc(
     AV2LfMTInfo *second_job = NULL;
     int job_dir = 0;
     AV2LfMTInfo *cur_job_info =
-        get_lf_job_info_enc(lf_sync, &job_dir, &second_job);
+        get_lf_job_info_enc(dispatch, &job_dir, &second_job);
     if (cur_job_info == NULL) break;
 
     for (int job_slot = 0; job_slot < 2; ++job_slot) {
@@ -719,10 +732,10 @@ static INLINE void thread_loop_filter_rows_enc(
 
 // Row-based multi-threaded loopfilter hook (encoder path).
 static int loop_filter_row_worker_enc(void *arg1, void *arg2) {
-  AV2LfSync *const lf_sync = (AV2LfSync *)arg1;
+  EncLfDispatch *const dispatch = (EncLfDispatch *)arg1;
   LFWorkerData *const lf_data = (LFWorkerData *)arg2;
   thread_loop_filter_rows_enc(lf_data->frame_buffer, lf_data->cm,
-                              lf_data->planes, lf_data->xd, lf_sync);
+                              lf_data->planes, lf_data->xd, dispatch);
   return 1;
 }
 // Row-based multi-threaded loopfilter hook
@@ -799,10 +812,15 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
 
   enqueue_lf_jobs(lf_sync, cm, start, stop, plane_start, plane_end, mib_size,
                   enc_mode);
-#if CONFIG_MULTITHREAD
-  if (enc_mode)
-    __atomic_store_n(&lf_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
-#endif
+  EncLfDispatch dispatch;
+  if (enc_mode) {
+    dispatch.lf_sync = lf_sync;
+    dispatch.job_queue = lf_sync->job_queue;
+    dispatch.jobs_enqueued = lf_sync->jobs_enqueued;
+    dispatch.jobs_vertical = lf_sync->jobs_vertical;
+    dispatch.num_workers = num_workers;
+    dispatch.cursor = 0;
+  }
 
   // Set up loopfilter thread data.
   for (i = 0; i < num_workers; ++i) {
@@ -810,7 +828,7 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
     LFWorkerData *const lf_data = &lf_sync->lfdata[i];
 
     worker->hook = enc_mode ? loop_filter_row_worker_enc : loop_filter_row_worker;
-    worker->data1 = lf_sync;
+    worker->data1 = enc_mode ? (void *)&dispatch : (void *)lf_sync;
     worker->data2 = lf_data;
 
     // Loopfilter data

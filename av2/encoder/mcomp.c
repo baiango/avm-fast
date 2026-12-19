@@ -4453,10 +4453,13 @@ static INLINE void subpel_moment_acc_init(SubpelMomentAcc *a) {
 
 static INLINE void subpel_moment_acc_flush(SubpelMomentAcc *a) {
   a->sum64 = vaddq_s64(a->sum64, vpaddlq_s32(a->sum32));
-  a->sse64 =
-      vaddq_u64(a->sse64, vpaddlq_u32(vreinterpretq_u32_s32(a->sq0)));
-  a->sse64 =
-      vaddq_u64(a->sse64, vpaddlq_u32(vreinterpretq_u32_s32(a->sq1)));
+  // At 32 pending vectors each word lane is at most 64 * 4095^2 and an
+  // adjacent pair is at most 128 * 4095^2 = 2146435200 < 2^31, so adding the
+  // two square vectors as unsigned words before the widening pairwise sum is
+  // exact. Revisit the cadence bound if the flush threshold changes.
+  const uint32x4_t sq = vaddq_u32(vreinterpretq_u32_s32(a->sq0),
+                                  vreinterpretq_u32_s32(a->sq1));
+  a->sse64 = vaddq_u64(a->sse64, vpaddlq_u32(sq));
   a->sum32 = vdupq_n_s32(0);
   a->sq0 = vdupq_n_s32(0);
   a->sq1 = vdupq_n_s32(0);

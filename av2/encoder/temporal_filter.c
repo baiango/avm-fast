@@ -1608,8 +1608,22 @@ typedef struct {
   int row_begin;
   int row_end;
   int owns_mb;
+  int owns_scratch;
   TfPipeline *pipeline;
 } TfLane;
+
+typedef struct {
+  unsigned char *base;
+  size_t total_bytes;
+  size_t lane_stride;
+  int nlanes;
+  size_t mi_off;
+  size_t pred_off;
+  size_t accum_off;
+  size_t count_off;
+  size_t diff_off;
+  int has_diff;
+} TfArena;
 
 static int tf_lane_alloc_scratch(TfLane *lane, const int num_planes,
                                  const int mb_pels) {
@@ -1635,15 +1649,17 @@ static int tf_lane_alloc_scratch(TfLane *lane, const int num_planes,
 }
 
 static void tf_lane_free(TfLane *lane) {
-  avm_free(lane->pred);
-  avm_free(lane->accum);
-  avm_free(lane->count);
+  if (lane->owns_scratch) {
+    avm_free(lane->pred);
+    avm_free(lane->accum);
+    avm_free(lane->count);
 #if defined(__ARM_NEON)
-  avm_free(lane->square_diff);
+    avm_free(lane->square_diff);
 #endif
-  if (lane->tmp_mb_mode_info != NULL) {
-    avm_free(lane->tmp_mb_mode_info);
-    lane->tmp_mb_mode_info = NULL;
+    if (lane->tmp_mb_mode_info != NULL) {
+      avm_free(lane->tmp_mb_mode_info);
+      lane->tmp_mb_mode_info = NULL;
+    }
   }
   if (lane->owns_mb && lane->mb != NULL) {
     avm_free(lane->mb);
@@ -1655,11 +1671,86 @@ static void tf_lane_free(TfLane *lane) {
 #if defined(__ARM_NEON)
   lane->square_diff = NULL;
 #endif
+  lane->owns_scratch = 0;
 }
 
-// Seed a lane's sparse search view with only the live fields read by temporal
-// filter motion search and prediction. Immutable tables and shared search-site
-// configurations remain owned by the encoder context.
+static int tf_arena_add_slice(size_t *const offset, const size_t alignment,
+                              const size_t bytes, size_t *const slice_off) {
+  const size_t rem = *offset % alignment;
+  if (rem != 0) {
+    const size_t add = alignment - rem;
+    if (*offset > SIZE_MAX - add) return 0;
+    *offset += add;
+  }
+  if (*offset > SIZE_MAX - bytes) return 0;
+  *slice_off = *offset;
+  *offset += bytes;
+  return 1;
+}
+
+static int tf_arena_align_up(size_t *const value, const size_t alignment) {
+  const size_t rem = *value % alignment;
+  if (rem != 0) {
+    const size_t add = alignment - rem;
+    if (*value > SIZE_MAX - add) return 0;
+    *value += add;
+  }
+  return 1;
+}
+
+static int tf_arena_init(TfArena *const arena, const int nlanes,
+                         const int num_planes, const int mb_pels) {
+  memset(arena, 0, sizeof(*arena));
+  if (nlanes < 1 || num_planes < 1 || mb_pels < 1) return 0;
+  const size_t total_pels = (size_t)num_planes * (size_t)mb_pels;
+  if (total_pels > SIZE_MAX / sizeof(uint32_t)) return 0;
+  size_t off = 0;
+  if (!tf_arena_add_slice(&off, 128, sizeof(MB_MODE_INFO), &arena->mi_off))
+    return 0;
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint16_t),
+                          &arena->pred_off))
+    return 0;
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint32_t),
+                          &arena->accum_off))
+    return 0;
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint16_t),
+                          &arena->count_off))
+    return 0;
+#if defined(__ARM_NEON)
+  if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint32_t),
+                          &arena->diff_off))
+    return 0;
+  arena->has_diff = 1;
+#endif
+  if (!tf_arena_align_up(&off, 128)) return 0;
+  if (off > SIZE_MAX / (size_t)nlanes) return 0;
+  arena->lane_stride = off;
+  arena->total_bytes = off * (size_t)nlanes;
+  arena->nlanes = nlanes;
+  const char *const no_arena = getenv("AV2_R5_135_NO_ARENA");
+  if (no_arena != NULL && atoi(no_arena) != 0) return 0;
+  arena->base = (unsigned char *)avm_memalign(128, arena->total_bytes);
+  if (arena->base == NULL) return 0;
+  const char *const poison = getenv("AV2_R5_135_POISON_ARENA");
+  if (poison != NULL && atoi(poison) != 0) {
+    memset(arena->base, 0xA5, arena->total_bytes);
+  }
+  return 1;
+}
+
+static void tf_arena_release(TfArena *const arena) {
+  avm_free(arena->base);
+  arena->base = NULL;
+  arena->total_bytes = 0;
+  arena->nlanes = 0;
+}
+
+static void tf_lane_clear_mbmi(TfLane *lane) {
+  if (lane->tmp_mb_mode_info == NULL) return;
+  memset(lane->tmp_mb_mode_info, 0, sizeof(MB_MODE_INFO));
+  lane->tmp_mb_mode_info->motion_mode = SIMPLE_TRANSLATION;
+}
+
 static void tf_lane_seed_search_view(TfLane *lane, const AV2_COMP *cpi) {
   MACROBLOCK *const mb = lane->mb;
   MACROBLOCKD *const mbd = &mb->e_mbd;
@@ -1682,7 +1773,22 @@ static void tf_lane_seed_search_view(TfLane *lane, const AV2_COMP *cpi) {
   mbd->block_ref_scale_factors[1] = smbd->block_ref_scale_factors[1];
 }
 
-static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx) {
+static void tf_lane_bind_arena(TfLane *lane, TfArena *const arena,
+                               const int lane_index) {
+  unsigned char *const slice =
+      arena->base + (size_t)lane_index * arena->lane_stride;
+  lane->tmp_mb_mode_info = (MB_MODE_INFO *)(slice + arena->mi_off);
+  lane->pred = (uint16_t *)(slice + arena->pred_off);
+  lane->accum = (uint32_t *)(slice + arena->accum_off);
+  lane->count = (uint16_t *)(slice + arena->count_off);
+#if defined(__ARM_NEON)
+  lane->square_diff = (uint32_t *)(slice + arena->diff_off);
+#endif
+  lane->owns_scratch = 0;
+}
+
+static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx,
+                              TfArena *const arena, const int lane_index) {
   memset(lane, 0, sizeof(*lane));
   lane->ctx = ctx;
   lane->mb = (MACROBLOCK *)avm_malloc(sizeof(*lane->mb));
@@ -1697,18 +1803,23 @@ static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx) {
   } else {
     *lane->mb = cpi->td.mb;
   }
-  lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
-  if (lane->tmp_mb_mode_info == NULL) {
-    tf_lane_free(lane);
-    return 0;
+  if (arena != NULL && arena->base != NULL) {
+    tf_lane_bind_arena(lane, arena, lane_index);
+  } else {
+    lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
+    if (lane->tmp_mb_mode_info == NULL) {
+      tf_lane_free(lane);
+      return 0;
+    }
+    if (!tf_lane_alloc_scratch(lane, ctx->num_planes, ctx->mb_pels)) {
+      avm_free(lane->tmp_mb_mode_info);
+      lane->tmp_mb_mode_info = NULL;
+      tf_lane_free(lane);
+      return 0;
+    }
+    lane->owns_scratch = 1;
   }
-  memset(lane->tmp_mb_mode_info, 0, sizeof(MB_MODE_INFO));
-  lane->tmp_mb_mode_info->motion_mode = SIMPLE_TRANSLATION;
   lane->mb->e_mbd.mi = &lane->tmp_mb_mode_info;
-  if (!tf_lane_alloc_scratch(lane, ctx->num_planes, ctx->mb_pels)) {
-    tf_lane_free(lane);
-    return 0;
-  }
   // Rebind the temporary prediction scratch to this lane's own buffer.
   lane->mb->e_mbd.tmp_upsample_pred = lane->pred;
   return 1;
@@ -1864,6 +1975,7 @@ static int tf_row_worker_hook(void *data1, void *data2) {
   (void)data2;
   TfLane *const lane = (TfLane *)data1;
   TfFilterCtx *const ctx = lane->ctx;
+  tf_lane_clear_mbmi(lane);
   if (ctx->use_row_ticket) {
     for (;;) {
       const int ticket =
@@ -2265,6 +2377,7 @@ static void tf_pipeline_apply_strip(TfLane *lane, TfPipeline *pipe,
 static void tf_pipeline_worker_run(TfLane *lane) {
   TfPipeline *const pipe = lane->pipeline;
   const int strips_per_row = pipe->strips_per_row;
+  tf_lane_clear_mbmi(lane);
   for (;;) {
     pthread_mutex_lock(&pipe->mutex);
     while (pipe->completed < pipe->total_tasks &&
@@ -2318,6 +2431,8 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
                                FRAME_DIFF *const diff_out) {
   TfPipeline pipe;
   memset(&pipe, 0, sizeof(pipe));
+  TfArena arena;
+  memset(&arena, 0, sizeof(arena));
   TfLane *lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
   AVxWorker *workers = NULL;
   int ok = 0;
@@ -2330,8 +2445,13 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
     tf_pipeline_release(&pipe);
     goto cleanup;
   }
+  const int have_arena =
+      tf_arena_init(&arena, nthreads, ctx->num_planes, ctx->mb_pels);
   for (int i = 0; i < nthreads; ++i) {
-    if (!tf_lane_init_owned(&lanes[i], cpi, ctx)) goto cleanup;
+    if (!tf_lane_init_owned(&lanes[i], cpi, ctx,
+                            have_arena ? &arena : NULL, i)) {
+      goto cleanup;
+    }
     lanes[i].pipeline = &pipe;
   }
   if (nthreads > 1) {
@@ -2360,6 +2480,7 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
 cleanup:
   for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
   avm_free(lanes);
+  tf_arena_release(&arena);
   tf_pipeline_release(&pipe);
   return ok;
 }
@@ -2506,6 +2627,8 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   TfLane *lanes = NULL;
   FRAME_DIFF *row_diff = NULL;
   AVxWorker *workers = NULL;
+  TfArena row_arena;
+  memset(&row_arena, 0, sizeof(row_arena));
   int use_parallel = 0;
   if (nthreads > 1) {
     lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
@@ -2515,8 +2638,11 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       if (workers != NULL) {
         int inited = 0;
         int ok = 1;
+        const int row_have_arena =
+            tf_arena_init(&row_arena, nthreads, num_planes, mb_pels);
         for (int i = 0; i < nthreads; ++i) {
-          if (!tf_lane_init_owned(&lanes[i], cpi, &ctx)) {
+          if (!tf_lane_init_owned(&lanes[i], cpi, &ctx,
+                                  row_have_arena ? &row_arena : NULL, i)) {
             ok = 0;
             break;
           }
@@ -2545,6 +2671,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       row_diff = NULL;
       workers = NULL;
       nthreads = 1;
+      tf_arena_release(&row_arena);
     }
   }
 
@@ -2570,12 +2697,24 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
     for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
     avm_free(lanes);
     avm_free(row_diff);
+    tf_arena_release(&row_arena);
   } else {
     TfLane serial_lane;
     memset(&serial_lane, 0, sizeof(serial_lane));
+    TfArena serial_arena;
+    memset(&serial_arena, 0, sizeof(serial_arena));
+    const int serial_have_arena =
+        tf_arena_init(&serial_arena, 1, num_planes, mb_pels);
     serial_lane.ctx = &ctx;
     serial_lane.mb = mb;
-    if (tf_lane_alloc_scratch(&serial_lane, num_planes, mb_pels)) {
+    if (serial_have_arena) {
+      tf_lane_bind_arena(&serial_lane, &serial_arena, 0);
+      // The serial lane uses the caller's MB_MODE_INFO pointer set above.
+      serial_lane.tmp_mb_mode_info = NULL;
+    } else if (tf_lane_alloc_scratch(&serial_lane, num_planes, mb_pels)) {
+      serial_lane.owns_scratch = 1;
+    }
+    if (serial_lane.pred != NULL) {
       for (int mb_row = 0; mb_row < mb_rows; mb_row++) {
         const FRAME_DIFF row_d = tf_process_row(&serial_lane, mb_row);
         diff.sum += row_d.sum;
@@ -2583,6 +2722,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       }
       tf_lane_free(&serial_lane);
     }
+    tf_arena_release(&serial_arena);
   }
   }  // !handled_pipeline
   avm_free(row_order);

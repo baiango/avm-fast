@@ -31,6 +31,11 @@
 #include <unistd.h>
 #endif
 
+// Worker whose hook is currently running on this thread. Control calls issued
+// re-entrantly from a worker's own hook are rejected instead of deadlocking on
+// that worker's completion.
+static _Thread_local const AVxWorker *g_executing_worker = NULL;
+
 #if CONFIG_MULTITHREAD
 
 struct AVxWorkerImpl {
@@ -51,11 +56,6 @@ struct AVxWorkerImpl {
 //------------------------------------------------------------------------------
 
 static void execute(AVxWorker *const worker);  // Forward declaration.
-
-// Worker whose hook is currently running on this thread. Control calls issued
-// re-entrantly from a worker's own hook are rejected instead of deadlocking on
-// that worker's completion.
-static _Thread_local const AVxWorker *g_executing_worker = NULL;
 
 static THREADFN thread_loop(void *ptr) {
   AVxWorker *const worker = (AVxWorker *)ptr;
@@ -82,8 +82,8 @@ static THREADFN thread_loop(void *ptr) {
   }
 #endif
   int done = 0;
+  pthread_mutex_lock(&worker->impl_->mutex_);
   while (!done) {
-    pthread_mutex_lock(&worker->impl_->mutex_);
     while (worker->status_ == OK) {  // wait in idling mode
       pthread_cond_wait(&worker->impl_->condition_, &worker->impl_->mutex_);
     }
@@ -104,8 +104,8 @@ static THREADFN thread_loop(void *ptr) {
     } else if (worker->status_ == NOT_OK) {  // finish the worker
       done = 1;
     }
-    pthread_mutex_unlock(&worker->impl_->mutex_);
   }
+  pthread_mutex_unlock(&worker->impl_->mutex_);
   return THREAD_RETURN(NULL);  // Thread is finished
 }
 

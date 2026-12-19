@@ -80,14 +80,18 @@ static __attribute__((noinline)) void od_ec_enc_normalize_flush_slow(
   c += 16;
   m = (1 << c) - 1;
   if (s >= 8) {
-    assert(offs < storage);
-    buf[offs++] = (uint16_t)(low >> c);
+    uint16_t pair[2];
+    pair[0] = (uint16_t)(low >> c);
     low &= m;
     c -= 8;
     m >>= 8;
+    pair[1] = (uint16_t)(low >> c);
+    memcpy(buf + offs, pair, sizeof(pair));
+    offs += 2;
+  } else {
+    assert(offs < storage);
+    buf[offs++] = (uint16_t)(low >> c);
   }
-  assert(offs < storage);
-  buf[offs++] = (uint16_t)(low >> c);
   s = c + d - 24;
   low &= m;
   enc->offs = offs;

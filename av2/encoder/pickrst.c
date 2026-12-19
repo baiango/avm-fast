@@ -3807,31 +3807,61 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     const RstUnitStats *unit_stat = (const RstUnitStats *)unit_stats.pointer;
     const double weight = unit_stat->weight;
+    // Unit weight 1 (RU_ON_WEIGHT) needs no multiplication. The per-unit
+    // sums are exact integers below 2^53 for supported pixel depths/sizes;
+    // any other weight, including RU_OFF_WEIGHT, keeps the original path.
+    if (weight == 1.0 && unit_stat->real_sse <= ((int64_t)1 << 53)) {
+      // Begin: not really needed.
+      sum_stats->real_sse += unit_stat->real_sse;
+      sum_stats->weight += 1.0;
+      // End: not really needed.
 
-    // Begin: not really needed.
-    sum_stats->real_sse += (int64_t)(weight * unit_stat->real_sse);
-    sum_stats->weight += weight;
-    // End: not really needed.
-
-    for (int c_id = 0; c_id < num_classes; ++c_id) {
-      const int count = unit_stat->num_pixels_in_class[c_id];
-      if (count == 0) continue;
-      const double *unit_A = unit_stat->A + c_id * stride_A;
-      double *sum_A = sum_stats->A + c_id * stride_A;
-      const double *unit_b = unit_stat->b + c_id * stride_b;
-      double *sum_b = sum_stats->b + c_id * stride_b;
-      // The per-unit statistics are symmetric, so accumulate only the lower
-      // triangle and mirror it once after all units have been added.
-      for (int k = 0; k < num_feat; ++k) {
-        const int row = k * num_feat;
-        for (int l = 0; l <= k; ++l) {
-          sum_A[row + l] += weight * unit_A[row + l];
+      for (int c_id = 0; c_id < num_classes; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        // The per-unit statistics are symmetric, so accumulate only the lower
+        // triangle and mirror it once after all units have been added.
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += unit_A[row + l];
+          }
         }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += count;
       }
-      for (int i = 0; i < num_feat; ++i) {
-        sum_b[i] += weight * unit_b[i];
+    } else {
+      // Begin: not really needed.
+      sum_stats->real_sse += (int64_t)(weight * unit_stat->real_sse);
+      sum_stats->weight += weight;
+      // End: not really needed.
+
+      for (int c_id = 0; c_id < num_classes; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        // The per-unit statistics are symmetric, so accumulate only the lower
+        // triangle and mirror it once after all units have been added.
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += weight * unit_A[row + l];
+          }
+        }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += weight * unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
       }
-      sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
     }
   }
   for (int c_id = 0; c_id < num_classes; ++c_id) {

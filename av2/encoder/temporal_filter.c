@@ -1063,9 +1063,9 @@ static INLINE void compute_square_diff(
 // Computes the horizontal window sums of one row of square differences using
 // a rolling sum, replicating the clamped boundary multiplicities.
 static INLINE void tf_row_window_sums(const uint32_t *src, const int width,
-                                      const int half_window, uint64_t *dst) {
+                                      const int half_window, uint32_t *dst) {
   const int window = 2 * half_window + 1;
-  uint64_t sum = 0;
+  uint32_t sum = 0;
   for (int wj = 0; wj < window; ++wj) {
     sum += src[CLIP(wj - half_window, 0, width - 1)];
   }
@@ -1087,16 +1087,9 @@ static INLINE void tf_row_window_sums(const uint32_t *src, const int width,
       const uint32x4_t s2 = vextq_u32(lo, hi, 2);
       const uint32x4_t s3 = vextq_u32(lo, hi, 3);
       const uint32x4_t s4 = hi;
-      uint64x2_t sum_lo = vaddl_u32(vget_low_u32(s0), vget_low_u32(s1));
-      sum_lo = vaddw_u32(sum_lo, vget_low_u32(s2));
-      sum_lo = vaddw_u32(sum_lo, vget_low_u32(s3));
-      sum_lo = vaddw_u32(sum_lo, vget_low_u32(s4));
-      uint64x2_t sum_hi = vaddl_u32(vget_high_u32(s0), vget_high_u32(s1));
-      sum_hi = vaddw_u32(sum_hi, vget_high_u32(s2));
-      sum_hi = vaddw_u32(sum_hi, vget_high_u32(s3));
-      sum_hi = vaddw_u32(sum_hi, vget_high_u32(s4));
-      vst1q_u64(dst + x, sum_lo);
-      vst1q_u64(dst + x + 2, sum_hi);
+      const uint32x4_t sum4 =
+          vaddq_u32(vaddq_u32(s0, s1), vaddq_u32(vaddq_u32(s2, s3), s4));
+      vst1q_u32(dst + x, sum4);
     }
     sum = dst[x - 1];
   }
@@ -1192,7 +1185,7 @@ static void tf_apply_temporal_filter_c_impl(
       num_planes > 1 && mbd->plane[0].subsampling_x == 0 &&
       mbd->plane[0].subsampling_y == 0 && mbd->plane[1].subsampling_x == 1 &&
       mbd->plane[1].subsampling_y == 1;
-  uint64_t luma_2x2_sum[(BH / 2) * (BW / 2)];
+  uint32_t luma_2x2_sum[(BH / 2) * (BW / 2)];
   if (share_luma_2x2) {
     const int chroma_w = mb_width >> 1;
     const int chroma_h = mb_height >> 1;
@@ -1200,9 +1193,8 @@ static void tf_apply_temporal_filter_c_impl(
       const uint32_t *const row0 = square_diff + (2 * y) * mb_width;
       const uint32_t *const row1 = row0 + mb_width;
       for (int x = 0; x < chroma_w; ++x) {
-        luma_2x2_sum[y * chroma_w + x] = (uint64_t)row0[2 * x] +
-                                         row0[2 * x + 1] + row1[2 * x] +
-                                         row1[2 * x + 1];
+        luma_2x2_sum[y * chroma_w + x] =
+            row0[2 * x] + row0[2 * x + 1] + row1[2 * x] + row1[2 * x + 1];
       }
     }
   }
@@ -1265,13 +1257,11 @@ static void tf_apply_temporal_filter_c_impl(
       cached_weight[subblock_idx] = 0;
     }
 
-    // Rolling horizontal window sums for the TF_WINDOW_LENGTH rows of the
-    // vertical window, indexed by original row modulo one extra ring slot so
-    // the entering and outgoing rows never share a slot. That lets a single
-    // traversal update vsum with both rows.
+    // The 29 squared differences of a 5x5 window (25 luma-guided planes
+    // included) fit in 32 bits for legal <=12-bit samples.
     const int ring_rows = TF_WINDOW_LENGTH + 1;
-    uint64_t hrows[TF_WINDOW_LENGTH + 1][BW];
-    uint64_t vsum[BW];
+    uint32_t hrows[TF_WINDOW_LENGTH + 1][BW];
+    uint32_t vsum[BW];
     int last_row = -1;
     const int max_initial_row = AVMMIN(h - 1, half_window);
     for (int r = 0; r <= max_initial_row; ++r) {
@@ -1282,7 +1272,7 @@ static void tf_apply_temporal_filter_c_impl(
     for (int x = 0; x < w; ++x) vsum[x] = 0;
     for (int wi = 0; wi < TF_WINDOW_LENGTH; ++wi) {
       const int r = CLIP(wi - half_window, 0, h - 1);
-      const uint64_t *const hs = hrows[r % ring_rows];
+      const uint32_t *const hs = hrows[r % ring_rows];
       for (int x = 0; x < w; ++x) vsum[x] += hs[x];
     }
 
@@ -1306,7 +1296,7 @@ static void tf_apply_temporal_filter_c_impl(
         const double span_d_factor = d_factor[subblock_idx];
         for (int j = j_begin; j < j_end; ++j) {
           // non-local mean approach
-          uint64_t sum_square_diff = vsum[j];
+          uint64_t sum_square_diff = (uint64_t)vsum[j];
 
           // Filter U-plane and V-plane using Y-plane. This is because motion
           // search is only done on Y-plane, so the information from Y-plane
@@ -1378,9 +1368,9 @@ static void tf_apply_temporal_filter_c_impl(
                              hrows[r_in % ring_rows]);
           last_row = r_in;
         }
-        const uint64_t *const out_row = hrows[r_out % ring_rows];
-        const uint64_t *const in_row = hrows[r_in % ring_rows];
-        for (int x = 0; x < w; ++x) vsum[x] += in_row[x] - out_row[x];
+        const uint32_t *const out_row = hrows[r_out % ring_rows];
+        const uint32_t *const in_row = hrows[r_in % ring_rows];
+        for (int x = 0; x < w; ++x) vsum[x] = vsum[x] - out_row[x] + in_row[x];
       }
     }
     plane_offset += mb_pels;

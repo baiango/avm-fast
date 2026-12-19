@@ -8781,7 +8781,6 @@ static int compound_skip_by_single_states(
   const int mode_dir[2] = { get_dir_rank(&cpi->common, refs[0], NULL),
                             get_dir_rank(&cpi->common, refs[1], NULL) };
   int ref_searched[2] = { 0, 0 };
-  int ref_mv_match[2] = { 1, 1 };
   int i, j;
   if (mode_dir[0] == -1 || mode_dir[1] == -1) {
     return 1;
@@ -8799,28 +8798,7 @@ static int compound_skip_by_single_states(
     }
   }
   for (i = 0; i < 2; ++i) {
-    if (!ref_searched[i] || (mode[i] != NEARMV)) {
-      continue;
-    }
-    const int ref_set = get_drl_refmv_count(cpi->common.features.max_drl_bits,
-                                            x, refs, this_mode, i);
-
-    const MV_REFERENCE_FRAME single_refs[2] = { refs[i], NONE_FRAME };
-    for (int ref_mv_idx = 0; ref_mv_idx < ref_set; ref_mv_idx++) {
-      int_mv single_mv;
-      int_mv comp_mv;
-      get_this_mv(&single_mv, mode[i], 0, ref_mv_idx, 0, single_refs,
-                  x->mbmi_ext);
-      get_this_mv(&comp_mv, this_mode, i, ref_mv_idx, 0, refs, x->mbmi_ext);
-      if (single_mv.as_int != comp_mv.as_int) {
-        ref_mv_match[i] = 0;
-        break;
-      }
-    }
-  }
-
-  for (i = 0; i < 2; ++i) {
-    if (!ref_searched[i] || !ref_mv_match[i]) continue;
+    if (!ref_searched[i]) continue;
     const int candidates =
         compound_skip_get_candidates(cpi, search_state, mode_dir[i], mode[i]);
     const MV_REFERENCE_FRAME *ref_order =
@@ -8832,7 +8810,28 @@ static int compound_skip_by_single_states(
         break;
       }
     }
-    if (!match) return 1;
+    // Accepted in the simple shortlist: this constituent cannot reject the
+    // compound mode regardless of how its single and compound DRL vectors
+    // compare. Only an excluded reference can be rescued by a vector mismatch.
+    if (match) continue;
+    if (mode[i] != NEARMV) return 1;
+    const int ref_set = get_drl_refmv_count(cpi->common.features.max_drl_bits,
+                                            x, refs, this_mode, i);
+
+    const MV_REFERENCE_FRAME single_refs[2] = { refs[i], NONE_FRAME };
+    int ref_mv_match = 1;
+    for (int ref_mv_idx = 0; ref_mv_idx < ref_set; ref_mv_idx++) {
+      int_mv single_mv;
+      int_mv comp_mv;
+      get_this_mv(&single_mv, mode[i], 0, ref_mv_idx, 0, single_refs,
+                  x->mbmi_ext);
+      get_this_mv(&comp_mv, this_mode, i, ref_mv_idx, 0, refs, x->mbmi_ext);
+      if (single_mv.as_int != comp_mv.as_int) {
+        ref_mv_match = 0;
+        break;
+      }
+    }
+    if (ref_mv_match) return 1;
   }
 
   return 0;

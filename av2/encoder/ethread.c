@@ -634,11 +634,16 @@ static int fp_enc_row_mt_cycle_worker_hook(void *arg1, void *unused) {
   (void)unused;
 
   assert(team_size > 0);
+  int64_t raw_motion_err_sum = 0;
   for (int mi_row = tile_info->mi_row_start + thread_id * FP_MIB_SIZE;
        mi_row < tile_info->mi_row_end; mi_row += row_step) {
-    av2_first_pass_row(cpi, thread_data->td, this_tile,
-                       mi_row >> FP_MIB_SIZE_LOG2);
+    raw_motion_err_sum +=
+        av2_first_pass_row_raw_sum(cpi, thread_data->td, this_tile,
+                                   mi_row >> FP_MIB_SIZE_LOG2);
   }
+  cpi->firstpass_data
+      .slot_raw_motion_err_sum[thread_id * FP_RAW_SUM_STRIDE] =
+      raw_motion_err_sum;
   return 1;
 }
 
@@ -658,6 +663,7 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
 
   int end_of_frame = 0;
   int completed_tile_id = -1;
+  int64_t raw_motion_err_sum = 0;
   while (1) {
     int current_mi_row = -1;
 #if CONFIG_MULTITHREAD
@@ -687,10 +693,15 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
     assert(current_mi_row != -1 &&
            current_mi_row <= this_tile->tile_info.mi_row_end);
 
-    av2_first_pass_row(cpi, td, this_tile, current_mi_row >> FP_MIB_SIZE_LOG2);
+    raw_motion_err_sum +=
+        av2_first_pass_row_raw_sum(cpi, td, this_tile,
+                                   current_mi_row >> FP_MIB_SIZE_LOG2);
     completed_tile_id = cur_tile_id;
   }
 
+  cpi->firstpass_data
+      .slot_raw_motion_err_sum[thread_id * FP_RAW_SUM_STRIDE] =
+      raw_motion_err_sum;
   return 1;
 }
 
@@ -1969,6 +1980,15 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
                          num_workers);
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
+  {
+    const int64_t *const slot_sums =
+        cpi->firstpass_data.slot_raw_motion_err_sum;
+    int64_t raw_motion_err_sum = 0;
+    for (int i = 0; i < num_workers; ++i) {
+      raw_motion_err_sum += slot_sums[i * FP_RAW_SUM_STRIDE];
+    }
+    cpi->firstpass_data.raw_motion_err_sum = raw_motion_err_sum;
+  }
   if (cycle_dispatch) {
     // The fixed-cycle hooks do not touch the shared row queue; leave the same
     // post-join cursor and occupancy as the shared-queue hook.

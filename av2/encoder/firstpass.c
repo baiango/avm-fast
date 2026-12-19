@@ -1234,6 +1234,12 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
                                sizeof(*firstpass_data->mb_float_stats)));
     firstpass_data->mb_float_stats_capacity = mb_count;
   }
+  if (firstpass_data->slot_raw_motion_err_sum == NULL) {
+    CHECK_MEM_ERROR(
+        cm, firstpass_data->slot_raw_motion_err_sum,
+        avm_malloc(MAX_NUM_THREADS * FP_RAW_SUM_STRIDE *
+                   sizeof(*firstpass_data->slot_raw_motion_err_sum)));
+  }
   // Retained buffers are cleared by each tile-row owner in av2_first_pass_row
   // before its macroblocks are accumulated; the compact streams are fully
   // written by those owners before the post-join reduction reads them.
@@ -1292,6 +1298,8 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   firstpass_data->mb_float_stats = NULL;
   firstpass_data->row_int_stats_capacity = 0;
   firstpass_data->mb_float_stats_capacity = 0;
+  avm_free(firstpass_data->slot_raw_motion_err_sum);
+  firstpass_data->slot_raw_motion_err_sum = NULL;
 }
 
 int av2_get_mb_rows_in_tile(TileInfo tile) {
@@ -1339,8 +1347,8 @@ static void first_pass_tiles(AV2_COMP *cpi) {
 #define LAST_FRAME_PROXY 0
 #define GOLDEN_FRAME_PROXY 2  // Any proxy index will do
 
-void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
-                        int mb_row) {
+static int64_t first_pass_row_impl(AV2_COMP *cpi, ThreadData *td,
+                                  TileDataEnc *tile_data, int mb_row) {
   MACROBLOCK *const x = &td->mb;
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -1572,10 +1580,22 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   cpi->firstpass_data.row_int_stats[mb_row * cm->tiles.cols + tile_col] =
       int_stats;
 
+  return raw_motion_err_sum;
+}
+
+void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
+                        int mb_row) {
+  const int64_t raw_motion_err_sum =
+      first_pass_row_impl(cpi, td, tile_data, mb_row);
   if (raw_motion_err_sum != 0) {
     __atomic_fetch_add(&cpi->firstpass_data.raw_motion_err_sum,
                        raw_motion_err_sum, __ATOMIC_RELAXED);
   }
+}
+
+int64_t av2_first_pass_row_raw_sum(AV2_COMP *cpi, ThreadData *td,
+                                   TileDataEnc *tile_data, int mb_row) {
+  return first_pass_row_impl(cpi, td, tile_data, mb_row);
 }
 
 void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {

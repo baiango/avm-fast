@@ -84,9 +84,86 @@ void avm_highbd_cwp_upsampled_neon(
   }
 }
 
+/* Fixed-size CDEF block kernels for encoder-certified <= 12-bit samples.
+ * Every squared difference is at most 4095^2 and an 8x8 block has only 64
+ * samples, so the whole-block 32-bit lane sums stay below 2^31 and need a
+ * single final reduction. */
+static INLINE uint64_t highbd_mse_4x4_neon(const uint16_t *d, int dstride,
+                                           const uint16_t *s, int sstride) {
+  const int16x4_t e0 = vreinterpret_s16_u16(vsub_u16(vld1_u16(d), vld1_u16(s)));
+  const int16x4_t e1 = vreinterpret_s16_u16(
+      vsub_u16(vld1_u16(d + (size_t)dstride), vld1_u16(s + (size_t)sstride)));
+  int32x4_t a0 = vmull_s16(e0, e0);
+  int32x4_t a1 = vmull_s16(e1, e1);
+  const int16x4_t e2 = vreinterpret_s16_u16(
+      vsub_u16(vld1_u16(d + (size_t)2 * dstride),
+               vld1_u16(s + (size_t)2 * sstride)));
+  const int16x4_t e3 = vreinterpret_s16_u16(
+      vsub_u16(vld1_u16(d + (size_t)3 * dstride),
+               vld1_u16(s + (size_t)3 * sstride)));
+  a0 = vmlal_s16(a0, e2, e2);
+  a1 = vmlal_s16(a1, e3, e3);
+  /* The sum (< 2^31) never saturates; the saturating combine keeps the two
+   * accumulation chains independent. */
+  const uint32x4_t sum =
+      vreinterpretq_u32_s32(vqaddq_s32(a0, a1));
+#if defined(__aarch64__)
+  return vaddvq_u32(sum);
+#else
+  const uint64x2_t wide = vpaddlq_u32(sum);
+  return vgetq_lane_u64(wide, 0) + vgetq_lane_u64(wide, 1);
+#endif
+}
+
+static INLINE uint64_t highbd_mse_8x8_neon(const uint16_t *d, int dstride,
+                                           const uint16_t *s, int sstride) {
+#define MSE8_LOAD(R)                                                           \
+  vreinterpretq_s16_u16(vsubq_u16(                                          \
+      vld1q_u16(d + (size_t)(R) * dstride),                                 \
+      vld1q_u16(s + (size_t)(R) * sstride)))
+  const int16x8_t e0 = MSE8_LOAD(0);
+  const int16x8_t e1 = MSE8_LOAD(1);
+  int32x4_t lo0 = vmull_s16(vget_low_s16(e0), vget_low_s16(e0));
+  int32x4_t hi0 = vmull_s16(vget_high_s16(e0), vget_high_s16(e0));
+  int32x4_t lo1 = vmull_s16(vget_low_s16(e1), vget_low_s16(e1));
+  int32x4_t hi1 = vmull_s16(vget_high_s16(e1), vget_high_s16(e1));
+#define MSE8_ACC(R, LO, HI)                                                    \
+  do {                                                                         \
+    const int16x8_t e = MSE8_LOAD(R);                                          \
+    LO = vmlal_s16(LO, vget_low_s16(e), vget_low_s16(e));                      \
+    HI = vmlal_s16(HI, vget_high_s16(e), vget_high_s16(e));                    \
+  } while (0)
+  MSE8_ACC(2, lo0, hi0);
+  MSE8_ACC(3, lo1, hi1);
+  MSE8_ACC(4, lo0, hi0);
+  MSE8_ACC(5, lo1, hi1);
+  MSE8_ACC(6, lo0, hi0);
+  MSE8_ACC(7, lo1, hi1);
+#undef MSE8_ACC
+#undef MSE8_LOAD
+  /* Each lane holds at most 16 * 4095^2; the four lanes total 64 products,
+   * still below 2^31, so the saturating combines never clamp. */
+  const int32x4_t sum0 = vqaddq_s32(lo0, hi0);
+  const int32x4_t sum1 = vqaddq_s32(lo1, hi1);
+  const uint32x4_t sum =
+      vreinterpretq_u32_s32(vqaddq_s32(sum0, sum1));
+#if defined(__aarch64__)
+  return vaddvq_u32(sum);
+#else
+  const uint64x2_t wide = vpaddlq_u32(sum);
+  return vgetq_lane_u64(wide, 0) + vgetq_lane_u64(wide, 1);
+#endif
+}
+
 uint64_t avm_mse_wxh_16bit_highbd_neon(uint16_t *dst, int dstride,
                                        uint16_t *src, int sstride, int w,
                                        int h) {
+  if (w == 8 && h == 8) {
+    return highbd_mse_8x8_neon(dst, dstride, src, sstride);
+  }
+  if (w == 4 && h == 4) {
+    return highbd_mse_4x4_neon(dst, dstride, src, sstride);
+  }
   // CDEF's block search uses 4x4 .. 8x8 only; anything else goes to C.
   if (w > 64 || (w & 3) != 0) {
     return avm_mse_wxh_16bit_highbd_c(dst, dstride, src, sstride, w, h);

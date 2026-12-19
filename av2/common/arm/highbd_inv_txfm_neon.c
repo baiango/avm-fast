@@ -1462,6 +1462,38 @@ static __attribute__((noinline)) void inv_txfm_neon_block(
     inv_transform_1d_neon(tmp, strip, shift_2nd, 4, 0, 0, col_rng_min,
                           col_rng_max, tx_type_col, tx_high_index, 0, rng_min,
                           rng_max, NULL, 0, 0);
+    if (!w_expand && !h_expand) {
+      // Repeated vertical residuals need no expanded block scratch: broadcast
+      // each computed strip value straight into the row add-and-clip.
+      const uint16x8_t bd_max_u16 = vdupq_n_u16((1 << bd) - 1);
+      const uint16x4_t bd_max_u16_4 = vget_low_u16(bd_max_u16);
+      for (int y = 0; y < height; y++) {
+        const int val = strip[y * 4];
+        const int32x4_t val_v = vdupq_n_s32(val);
+        int x = 0;
+        for (; x + 7 < width; x += 8) {
+          uint16x8_t dw = vld1q_u16(dest + y * stride + x);
+          int16x8_t ds = vreinterpretq_s16_u16(dw);
+          int32x4_t s0 = vaddw_s16(val_v, vget_low_s16(ds));
+          int32x4_t s1 = vaddw_s16(val_v, vget_high_s16(ds));
+          vst1q_u16(dest + y * stride + x,
+                    vminq_u16(vcombine_u16(vqmovun_s32(s0),
+                                           vqmovun_s32(s1)),
+                              bd_max_u16));
+        }
+        for (; x + 3 < width; x += 4) {
+          uint16x4_t d = vld1_u16(dest + y * stride + x);
+          int32x4_t s = vaddw_s16(val_v, vreinterpret_s16_u16(d));
+          vst1_u16(dest + y * stride + x,
+                   vmin_u16(vqmovun_s32(s), bd_max_u16_4));
+        }
+        for (; x < width; x++) {
+          dest[y * stride + x] =
+              highbd_clip_pixel_add(dest[y * stride + x], val, bd);
+        }
+      }
+      return;
+    }
     for (int y = 0; y < height; y++) {
       const int val = strip[y * 4];
       int x = 0;

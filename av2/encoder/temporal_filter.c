@@ -1588,6 +1588,9 @@ typedef struct {
 #if defined(__ARM_NEON)
   double decay_factor[MAX_MB_PLANE];
 #endif
+  int *row_order;
+  int use_row_ticket;
+  int next_row_ticket;
 } TfFilterCtx;
 
 typedef struct TfPipeline TfPipeline;
@@ -1826,10 +1829,81 @@ static int tf_row_worker_hook(void *data1, void *data2) {
   (void)data2;
   TfLane *const lane = (TfLane *)data1;
   TfFilterCtx *const ctx = lane->ctx;
-  for (int mb_row = lane->row_begin; mb_row < lane->row_end; ++mb_row) {
-    ctx->row_diff[mb_row] = tf_process_row(lane, mb_row);
+  if (ctx->use_row_ticket) {
+    for (;;) {
+      const int ticket =
+          __atomic_fetch_add(&ctx->next_row_ticket, 1, __ATOMIC_RELAXED);
+      if (ticket >= ctx->mb_rows) break;
+      const int mb_row = ctx->row_order != NULL ? ctx->row_order[ticket]
+                                                : ticket;
+      ctx->row_diff[mb_row] = tf_process_row(lane, mb_row);
+    }
+  } else {
+    for (int mb_row = lane->row_begin; mb_row < lane->row_end; ++mb_row) {
+      ctx->row_diff[mb_row] = tf_process_row(lane, mb_row);
+    }
   }
   return 1;
+}
+
+static void tf_build_row_order(TfFilterCtx *ctx, int *const order,
+                               int64_t *const scores) {
+  const int mb_rows = ctx->mb_rows;
+  const YV12_BUFFER_CONFIG *const src_frame = ctx->frame_to_filter;
+  const int width = src_frame->y_crop_width;
+  const int height = src_frame->y_crop_height;
+  const int mb_height = ctx->mb_height;
+  const uint16_t *ref_y = NULL;
+  int ref_stride = 0;
+  int best_dist = INT_MAX;
+  for (int f = 0; f < ctx->num_frames; ++f) {
+    if (ctx->frames[f] == NULL || f == ctx->filter_frame_idx) continue;
+    const int d = abs(f - ctx->filter_frame_idx);
+    if (d < best_dist) {
+      best_dist = d;
+      ref_y = ctx->frames[f]->y_buffer;
+      ref_stride = ctx->frames[f]->y_stride;
+    }
+  }
+  for (int row = 0; row < mb_rows; ++row) {
+    order[row] = row;
+    scores[row] = 0;
+    if (ref_y == NULL || width < 2 || height < 2) continue;
+    const int y_base = row * mb_height;
+    const int y_band = AVMMIN(mb_height, height - y_base);
+    if (y_band <= 0) continue;
+    const int samples_x = AVMMIN(48, width);
+    int64_t score = 0;
+    for (int sy = 0; sy < 4; ++sy) {
+      int y = y_base + (sy * y_band) / 4;
+      if (y >= height) y = height - 1;
+      const uint16_t *srow = src_frame->y_buffer + y * src_frame->y_stride;
+      const uint16_t *rrow = ref_y + y * ref_stride;
+      for (int sx = 0; sx < samples_x; ++sx) {
+        const int x = (int)(((int64_t)sx * (width - 1)) /
+                            (samples_x > 1 ? samples_x - 1 : 1));
+        const int sv = srow[x];
+        const int rv = rrow[x];
+        score += sv >= rv ? sv - rv : rv - sv;
+        if (x + 1 < width) {
+          const int dx = srow[x + 1] - sv;
+          score += dx >= 0 ? dx : -dx;
+        }
+      }
+    }
+    scores[row] = score;
+  }
+  for (int i = 1; i < mb_rows; ++i) {
+    const int key = order[i];
+    int j = i - 1;
+    while (j >= 0 &&
+           (scores[order[j]] < scores[key] ||
+            (scores[order[j]] == scores[key] && order[j] > key))) {
+      order[j + 1] = order[j];
+      --j;
+    }
+    order[j + 1] = key;
+  }
 }
 
 static int tf_requested_threads(const AV2_COMP *cpi) {
@@ -1950,6 +2024,9 @@ static int tf_pipeline_init(TfPipeline *pipe, TfFilterCtx *ctx,
       st->mvs = pipe->mv_pool + off;
       st->mses = pipe->mse_pool + off;
     }
+  }
+  for (int k = 0; k < ctx->mb_rows; ++k) {
+    const int row = ctx->row_order != NULL ? ctx->row_order[k] : k;
     pipe->search_q[pipe->sq_end++] = row * strips_per_row;
   }
   if (pthread_mutex_init(&pipe->mutex, NULL) != 0) return 0;
@@ -2343,6 +2420,22 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
     }
   }
 #endif
+  int *row_order = NULL;
+  if (tf_r5_item_enabled("AV2_R5_133")) {
+    row_order = (int *)avm_malloc((size_t)mb_rows * sizeof(int));
+    if (row_order != NULL) {
+      int64_t *scores =
+          (int64_t *)avm_malloc((size_t)mb_rows * sizeof(int64_t));
+      if (scores != NULL) {
+        tf_build_row_order(&ctx, row_order, scores);
+        avm_free(scores);
+        ctx.row_order = row_order;
+      } else {
+        for (int r = 0; r < mb_rows; ++r) row_order[r] = r;
+        ctx.row_order = row_order;
+      }
+    }
+  }
 
   // Setup.
   mbd->block_ref_scale_factors[0] = scale;
@@ -2400,6 +2493,10 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
             lanes[i].row_end = (mb_rows * (i + 1)) / nthreads;
           }
           ctx.row_diff = row_diff;
+          if (ctx.row_order != NULL) {
+            ctx.use_row_ticket = 1;
+            ctx.next_row_ticket = 0;
+          }
           use_parallel = 1;
         } else {
           for (int i = 0; i < inited; ++i) tf_lane_free(&lanes[i]);
@@ -2453,6 +2550,8 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
     }
   }
   }  // !handled_pipeline
+  avm_free(row_order);
+  ctx.row_order = NULL;
 
   // Match the serial path's observable caller state: the last processed block
   // leaves the caller's MV limits at the final grid position.

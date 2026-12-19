@@ -1935,6 +1935,11 @@ static AVM_INLINE int *tpl_row_waiter_need(
   return tpl_row_progress(tpl_sync, row) + 1;
 }
 
+static AVM_INLINE int *tpl_row_fallback_waiters(
+    AV2TplRowMultiThreadSync *tpl_sync, int row) {
+  return tpl_row_progress(tpl_sync, row) + 2;
+}
+
 // Target amount of TPL block work for each launched worker lane; very short or
 // cheap frames keep fewer lanes instead of paying worker preparation cost.
 #define TPL_MIN_BLOCKS_PER_WORKER 8
@@ -1986,13 +1991,51 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
     int *const num_finished_cols = tpl_row_progress(tpl_row_mt_sync, r - 1);
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r - 1);
     // Progress is published with a release store before the writer signals,
-    // so an acquire load can usually skip the mutex entirely.
+    // so an acquire load can usually skip both registration and sleeping.
     if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) return;
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+    if (__builtin_available(macOS 14.4, *)) {
+      // Register the need before rechecking progress. Together with the
+      // sequential-consistency store of progress and load of waiter_need in
+      // the writer, this handshake guarantees the writer either observes the
+      // registered threshold after publication or the reader observes progress.
+      const int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
+      if (need < cur_need)
+        __atomic_store_n(waiter_need, need, __ATOMIC_SEQ_CST);
+      int finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
+      if (finished >= need) {
+        __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+        return;
+      }
+      int fell_back = 0;
+      for (;;) {
+        if (finished >= need) break;
+        // Park atomically on the observed progress word: if the producer
+        // publishes a newer value before this thread sleeps, the kernel
+        // compare-and-wait returns immediately instead of blocking.
+        if (os_sync_wait_on_address((void *)num_finished_cols,
+                                    (uint64_t)(uint32_t)finished,
+                                    sizeof(*num_finished_cols),
+                                    OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+            (errno == EINVAL || errno == ENOSYS)) {
+          fell_back = 1;
+          break;
+        }
+        finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
+      }
+      if (!fell_back) {
+        __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+        return;
+      }
+    }
+#endif
     pthread_mutex_t *const mutex = &tpl_row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
-
+    int *const fallback_waiters =
+        tpl_row_fallback_waiters(tpl_row_mt_sync, r - 1);
+    __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     for (;;) {
-      if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) break;
+      if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
       int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
       if (need < cur_need)
         __atomic_store_n(waiter_need, need, __ATOMIC_SEQ_CST);
@@ -2001,6 +2044,8 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
       if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
       pthread_cond_wait(&tpl_row_mt_sync->cond_[r - 1], mutex);
     }
+    __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(mutex);
   }
 #else
@@ -2042,10 +2087,29 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
     // suffices on the last column as well. Only wake when a waiter is
     // actually registered and its need is covered.
     if (need <= cur) {
-      pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
-      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
-      pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
-      pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+      if (__builtin_available(macOS 14.4, *)) {
+        // Notify a successor parked on the progress word after publication.
+        // A reader that has not entered the kernel wait yet will observe either
+        // the threshold handshake or the changed word and retry immediately.
+        (void)os_sync_wake_by_address_all(num_finished_cols,
+                                          sizeof(*num_finished_cols),
+                                          OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        if (__atomic_load_n(tpl_row_fallback_waiters(tpl_row_mt_sync, r),
+                            __ATOMIC_SEQ_CST) != 0) {
+          pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
+          __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+          pthread_cond_broadcast(&tpl_row_mt_sync->cond_[r]);
+          pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+        }
+      } else
+#endif
+      {
+        pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
+        __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
+        pthread_cond_broadcast(&tpl_row_mt_sync->cond_[r]);
+        pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
+      }
     }
   }
 #else
@@ -2295,6 +2359,8 @@ void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   for (int row = 0; row < mb_rows; ++row) {
     __atomic_store_n(tpl_row_progress(tpl_sync, row), -1, __ATOMIC_RELAXED);
     __atomic_store_n(tpl_row_waiter_need(tpl_sync, row), INT_MAX,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(tpl_row_fallback_waiters(tpl_sync, row), 0,
                      __ATOMIC_RELAXED);
   }
   __atomic_store_n(tpl_next_row_ticket(tpl_sync), 0, __ATOMIC_RELAXED);

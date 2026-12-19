@@ -291,6 +291,18 @@ typedef struct {
   // Live team size for fixed-cycle single-tile LAP dispatch; 0 selects the
   // normal shared-queue dispatch.
   int fp_cycle_team_size;
+  // Source-only Haar energies indexed by macroblock, plus the coarse strip
+  // work queue used by idle LAP row lanes. Retained across frames.
+  int *wavelet_energy;
+  int *wavelet_state;
+  int wavelet_capacity;
+  int wavelet_state_capacity;
+  int wavelet_mb_rows;
+  int wavelet_mb_cols;
+  int wavelet_strips_per_row;
+  int wavelet_total_strips;
+  int wavelet_mt_enabled;
+  int wavelet_next_strip;
 } FirstPassData;
 
 struct AV2_COMP;
@@ -305,6 +317,7 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data);
 
 void av2_first_pass_row(struct AV2_COMP *cpi, struct ThreadData *td,
                         struct TileDataEnc *tile_data, int mb_row);
+int av2_fp_row_sync_ready(void *row_mt_sync, int r, int c);
 void av2_end_first_pass(struct AV2_COMP *cpi);
 
 void av2_twopass_zero_stats(FIRSTPASS_STATS *section);

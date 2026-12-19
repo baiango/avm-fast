@@ -424,6 +424,66 @@ static int firstpass_haar_ac_sad_16x16(const uint16_t *buf, int stride) {
   return total;
 }
 
+// Coarse source wavelet strips: each strip is a contiguous run of macroblocks
+// inside one macroblock row. Idle row lanes can claim strips ahead of the
+// dependency wavefront; row owners claim or compute inline without blocking.
+#define FP_WAVELET_STRIP_MBS 8
+static AVM_INLINE int firstpass_wavelet_mb_energy(const AV2_COMP *cpi,
+                                                  int mb_row, int mb_col) {
+  const YV12_BUFFER_CONFIG *const src = cpi->source;
+  const uint16_t *buf = src->y_buffer +
+                        (size_t)mb_row * FP_MIB_SIZE * MI_SIZE * src->y_stride +
+                        (size_t)mb_col * FP_MIB_SIZE * MI_SIZE;
+  return firstpass_haar_ac_sad_16x16(buf, src->y_stride);
+}
+
+static void firstpass_wavelet_compute_strip(AV2_COMP *cpi, int strip) {
+  FirstPassData *const fd = &cpi->firstpass_data;
+  const int strips_per_row = fd->wavelet_strips_per_row;
+  const int mb_row = strip / strips_per_row;
+  const int strip_col = strip - mb_row * strips_per_row;
+  const int col0 = strip_col * FP_WAVELET_STRIP_MBS;
+  const int col1 = AVMMIN(col0 + FP_WAVELET_STRIP_MBS, fd->wavelet_mb_cols);
+  const int base = mb_row * fd->wavelet_mb_cols;
+  for (int col = col0; col < col1; ++col) {
+    fd->wavelet_energy[base + col] =
+        firstpass_wavelet_mb_energy(cpi, mb_row, col);
+  }
+}
+
+static int firstpass_wavelet_claim_and_compute(AV2_COMP *cpi, int strip) {
+  FirstPassData *const fd = &cpi->firstpass_data;
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&fd->wavelet_state[strip], &expected, 1,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return 0;
+  }
+  firstpass_wavelet_compute_strip(cpi, strip);
+  __atomic_store_n(&fd->wavelet_state[strip], 2, __ATOMIC_RELEASE);
+  return 1;
+}
+
+// Called only by a lane that would otherwise block on the top-row dependency.
+// Returns 1 after completing one strip, 0 when the queue has no unclaimed
+// strips left for this call.
+static int firstpass_wavelet_steal_one(AV2_COMP *cpi) {
+  FirstPassData *const fd = &cpi->firstpass_data;
+  if (!fd->wavelet_mt_enabled) return 0;
+  const int total_strips = fd->wavelet_total_strips;
+  for (;;) {
+    const int ticket =
+        __atomic_fetch_add(&fd->wavelet_next_strip, 1, __ATOMIC_RELAXED);
+    if (ticket >= total_strips) {
+      __atomic_store_n(&fd->wavelet_next_strip, total_strips, __ATOMIC_RELAXED);
+      return 0;
+    }
+    if (__atomic_load_n(&fd->wavelet_state[ticket], __ATOMIC_ACQUIRE) == 2) {
+      continue;
+    }
+    if (firstpass_wavelet_claim_and_compute(cpi, ticket)) return 1;
+  }
+}
+
 #define UL_INTRA_THRESH 50
 #define INVALID_ROW -1
 // Computes and returns the intra pred error of a block.
@@ -558,8 +618,25 @@ static int firstpass_intra_prediction(
 
   const int stride = x->plane[0].src.stride;
   uint16_t *buf = x->plane[0].src.buf;
-  stats->frame_avg_wavelet_energy +=
-      firstpass_haar_ac_sad_16x16(buf, stride);
+  int wavelet_energy;
+  if (cpi->firstpass_data.wavelet_mt_enabled) {
+    FirstPassData *const fd = &cpi->firstpass_data;
+    const int mb_index = mb_row * mi_params->mb_cols + mb_col;
+    const int strip = mb_row * fd->wavelet_strips_per_row +
+                      mb_col / FP_WAVELET_STRIP_MBS;
+    if (__atomic_load_n(&fd->wavelet_state[strip], __ATOMIC_ACQUIRE) == 2) {
+      wavelet_energy = fd->wavelet_energy[mb_index];
+    } else if (firstpass_wavelet_claim_and_compute(cpi, strip)) {
+      wavelet_energy = fd->wavelet_energy[mb_index];
+    } else {
+      // Another lane already claimed this strip; compute the value for this
+      // macroblock locally instead of waiting for it.
+      wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride);
+    }
+  } else {
+    wavelet_energy = firstpass_haar_ac_sad_16x16(buf, stride);
+  }
+  stats->frame_avg_wavelet_energy += wavelet_energy;
 
   return this_intra_error;
 }
@@ -1096,12 +1173,53 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
   }
 }
 
+static void setup_firstpass_wavelet(AV2_COMP *cpi, int mt_enabled) {
+  AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  FirstPassData *const fd = &cpi->firstpass_data;
+  fd->wavelet_mt_enabled = mt_enabled;
+  if (!mt_enabled) return;
+  const int mb_count = mi_params->mb_rows * mi_params->mb_cols;
+  const int strips_per_row =
+      (mi_params->mb_cols + FP_WAVELET_STRIP_MBS - 1) / FP_WAVELET_STRIP_MBS;
+  const int total_strips = mi_params->mb_rows * strips_per_row;
+  if (fd->wavelet_capacity < mb_count) {
+    avm_free(fd->wavelet_energy);
+    fd->wavelet_energy = NULL;
+    fd->wavelet_capacity = 0;
+    CHECK_MEM_ERROR(cm, fd->wavelet_energy,
+                    avm_malloc(mb_count * sizeof(*fd->wavelet_energy)));
+    fd->wavelet_capacity = mb_count;
+  }
+  if (fd->wavelet_state_capacity < total_strips) {
+    avm_free(fd->wavelet_state);
+    fd->wavelet_state = NULL;
+    fd->wavelet_state_capacity = 0;
+    CHECK_MEM_ERROR(cm, fd->wavelet_state,
+                    avm_malloc(total_strips * sizeof(*fd->wavelet_state)));
+    fd->wavelet_state_capacity = total_strips;
+  }
+  fd->wavelet_mb_rows = mi_params->mb_rows;
+  fd->wavelet_mb_cols = mi_params->mb_cols;
+  fd->wavelet_strips_per_row = strips_per_row;
+  fd->wavelet_total_strips = total_strips;
+  memset(fd->wavelet_state, 0, total_strips * sizeof(*fd->wavelet_state));
+  __atomic_store_n(&fd->wavelet_next_strip, 0, __ATOMIC_RELAXED);
+}
+
 void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   avm_free(firstpass_data->raw_motion_err_list);
   firstpass_data->raw_motion_err_list = NULL;
   avm_free(firstpass_data->mb_stats);
   firstpass_data->mb_stats = NULL;
   firstpass_data->mb_count_capacity = 0;
+  avm_free(firstpass_data->wavelet_energy);
+  firstpass_data->wavelet_energy = NULL;
+  avm_free(firstpass_data->wavelet_state);
+  firstpass_data->wavelet_state = NULL;
+  firstpass_data->wavelet_capacity = 0;
+  firstpass_data->wavelet_state_capacity = 0;
+  firstpass_data->wavelet_mt_enabled = 0;
 }
 
 int av2_get_mb_rows_in_tile(TileInfo tile) {
@@ -1284,6 +1402,13 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
       }
     }
 
+    if (cpi->firstpass_data.wavelet_mt_enabled &&
+        !av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile, mb_col_in_tile)) {
+      while (!av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile,
+                                    mb_col_in_tile) &&
+             firstpass_wavelet_steal_one(cpi)) {
+      }
+    }
     (*(enc_row_mt->sync_read_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile);
 
     if (mb_col_in_tile == 0) {
@@ -1361,6 +1486,7 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
   const BLOCK_SIZE fp_block_size = BLOCK_16X16;
 
   setup_firstpass_data(cm, &cpi->firstpass_data);
+  setup_firstpass_wavelet(cpi, cpi->mt_info.num_workers > 1);
   int *raw_motion_err_list = cpi->firstpass_data.raw_motion_err_list;
   FRAME_STATS *mb_stats = cpi->firstpass_data.mb_stats;
 

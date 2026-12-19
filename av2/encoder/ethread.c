@@ -600,6 +600,25 @@ static AVM_INLINE void switch_tile_and_get_next_job(
   }
 }
 
+// Non-blocking probe matching av2_row_mt_sync_read's readiness predicate for
+// the same (row, column) on the unit-distance progress line.
+int av2_fp_row_sync_ready(void *row_mt_sync_ptr, int r, int c) {
+#if CONFIG_MULTITHREAD
+  if (r <= 0) return 1;
+  AV2EncRowMultiThreadSync *const row_mt_sync =
+      (AV2EncRowMultiThreadSync *)row_mt_sync_ptr;
+  const int nsync = row_mt_sync->sync_range;
+  const int finished = __atomic_load_n(
+      row_mt_sync_finished_cols(row_mt_sync, r - 1), __ATOMIC_ACQUIRE);
+  return c <= finished - nsync;
+#else
+  (void)row_mt_sync_ptr;
+  (void)r;
+  (void)c;
+  return 1;
+#endif
+}
+
 // Single-tile LAP dispatch for uniform grids: lane i owns rows i, i+team, ...
 // in ascending order. Per-column waits still use the tile's row progress
 // lines, so row r blocks on row r-1 exactly as in the shared-queue hook while

@@ -635,10 +635,11 @@ void av2_fill_palette_costs(const ModeCosts *mode_costs_const) {
   ModeCosts *const mode_costs = (ModeCosts *)mode_costs_const;
   if (mode_costs->palette_costs_valid) return;
   for (int i = 0; i < PALETTE_SIZES; ++i) {
+    const int nsymbs = i + PALETTE_MIN_SIZE;
     for (int j = 0; j < PALETTE_COLOR_INDEX_CONTEXTS; ++j) {
       av2_cost_tokens_from_cdf(mode_costs->palette_y_color_cost[i][j],
                                mode_costs->palette_cdf_snapshot[i][j],
-                               PALETTE_COLORS, NULL);
+                               nsymbs, NULL);
     }
   }
   for (int i = 0; i < PALETTE_ROW_FLAG_CONTEXTS; ++i) {

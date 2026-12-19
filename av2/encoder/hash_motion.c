@@ -43,6 +43,7 @@ typedef struct {
   int crc_pos_ready;
   int x_major_buckets;
   uint32_t crc_pos[2][16][256];
+  uint64_t crc_pos_pair[16][256];
   uint8_t crc_nib[2][16][6][16];
   uint32_t crc_z4[2][3][256];
 } hash_table_impl;
@@ -88,6 +89,13 @@ static int hash_table_ensure_crc_pos_tables(hash_table_impl *impl,
           impl->crc_nib[k][pos][3 + byte][v] = (uint8_t)(hi >> (8 * byte));
         }
       }
+    }
+  }
+  for (int pos = 0; pos < 16; pos++) {
+    for (int v = 0; v < 256; v++) {
+      impl->crc_pos_pair[pos][v] =
+          (uint64_t)impl->crc_pos[0][pos][v] |
+          ((uint64_t)impl->crc_pos[1][pos][v] << 32);
     }
   }
   for (int k = 0; k < 2; k++) {
@@ -339,17 +347,57 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
     const int stride = picture->y_stride;
     const int pic_width = picture->y_crop_width;
     const uint16_t *const y_src = picture->y_buffer;
-    const uint32_t(*t0)[256] = impl->crc_pos[0];
-    const uint32_t(*t1)[256] = impl->crc_pos[1];
     const uint32_t(*z0)[256] = impl->crc_z4[0];
     const uint32_t(*z1)[256] = impl->crc_z4[1];
-    uint32_t *row_buf = (uint32_t *)avm_malloc(sizeof(uint32_t) * 2 * x_end);
-    uint32_t *prev0 = row_buf;
-    uint32_t *prev1 = row_buf + x_end;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint64_t(*tp)[256] = impl->crc_pos_pair;
+    uint64_t *row_buf = (uint64_t *)avm_malloc(sizeof(uint64_t) * x_end);
+    uint64_t *prev = row_buf;
 
     // A row pair feeds the bottom half of the window above it and the top
     // half of the window below it. Keep each row's contribution once and
-    // shift it by the exact four-byte CRC offset.
+    // shift it by the exact four-byte CRC offset. Each position table entry
+    // carries both polynomial contributions in separate 32-bit halves.
+    for (int x = 0; x < x_end; x++) {
+      const uint16_t p0 = y_src[x];
+      const uint16_t p1 = y_src[x + 1];
+      prev[x] = tp[12][p0 & 0xff] ^ tp[13][p0 >> 8] ^ tp[14][p1 & 0xff] ^
+                tp[15][p1 >> 8];
+    }
+
+    int out_pos = 0;
+    for (int y_pos = 1; y_pos <= y_end; y_pos++) {
+      const uint16_t *const row = y_src + y_pos * stride;
+      const uint16_t *const prev_row = y_src + (y_pos - 1) * stride;
+      for (int x = 0; x < x_end; x++) {
+        const uint16_t p0 = row[x];
+        const uint16_t p1 = row[x + 1];
+        const uint64_t cur =
+            tp[12][p0 & 0xff] ^ tp[13][p0 >> 8] ^ tp[14][p1 & 0xff] ^
+            tp[15][p1 >> 8];
+        const int pos = out_pos + x;
+        const uint64_t prev_pair = prev[x];
+        pic_block_hash[0][pos] =
+            crc_shift4(z0, (uint32_t)prev_pair) ^ (uint32_t)cur;
+        pic_block_hash[1][pos] =
+            crc_shift4(z1, (uint32_t)(prev_pair >> 32)) ^
+            (uint32_t)(cur >> 32);
+        const uint16_t tl = prev_row[x];
+        const uint16_t tr = prev_row[x + 1];
+        pic_block_same_info[0][pos] = (tl == tr && p0 == p1) ? 1 : 0;
+        pic_block_same_info[1][pos] = (tl == p0 && tr == p1) ? 1 : 0;
+        prev[x] = cur;
+      }
+      out_pos += pic_width;
+    }
+    avm_free(row_buf);
+    return;
+#else
+    const uint32_t(*t0)[256] = impl->crc_pos[0];
+    const uint32_t(*t1)[256] = impl->crc_pos[1];
+    uint32_t *row_buf = (uint32_t *)avm_malloc(sizeof(uint32_t) * 2 * x_end);
+    uint32_t *prev0 = row_buf;
+    uint32_t *prev1 = row_buf + x_end;
     for (int x = 0; x < x_end; x++) {
       const uint16_t p0 = y_src[x];
       const uint16_t p1 = y_src[x + 1];
@@ -358,7 +406,6 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
       prev1[x] = t1[12][p0 & 0xff] ^ t1[13][p0 >> 8] ^ t1[14][p1 & 0xff] ^
                  t1[15][p1 >> 8];
     }
-
     int out_pos = 0;
     for (int y_pos = 1; y_pos <= y_end; y_pos++) {
       const uint16_t *const row = y_src + y_pos * stride;
@@ -384,6 +431,7 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
     }
     avm_free(row_buf);
     return;
+#endif
   }
 
   const int length = width * 2;

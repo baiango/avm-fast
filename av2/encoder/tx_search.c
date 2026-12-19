@@ -1231,6 +1231,72 @@ static AVM_INLINE void *cctx_reserve(CctxScratchBuf *buf, int need,
   return buf->ptr;
 }
 
+#if defined(__ARM_NEON)
+static inline int64x2_t cctx_round_pow2_signed_64(int64x2_t v) {
+  const int64x2_t sign = vshrq_n_s64(v, 63);
+  const int64x2_t abs_v = vsubq_s64(veorq_s64(v, sign), sign);
+  const int64x2_t bias = vdupq_n_s64((1 << CCTX_PREC_BITS) >> 1);
+  const int64x2_t r = vshrq_n_s64(vaddq_s64(abs_v, bias), CCTX_PREC_BITS);
+  return vsubq_s64(veorq_s64(r, sign), sign);
+}
+
+static inline int32x4_t cctx_rotate_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
+                                        int32x2_t min_v, int32x2_t max_v) {
+  const int32x2_t a_lo = vget_low_s32(a);
+  const int32x2_t a_hi = vget_high_s32(a);
+  const int32x2_t b_lo = vget_low_s32(b);
+  const int32x2_t b_hi = vget_high_s32(b);
+  int64x2_t lo = vmull_n_s32(a_lo, m0);
+  lo = vmlal_n_s32(lo, b_lo, m1);
+  int64x2_t hi = vmull_n_s32(a_hi, m0);
+  hi = vmlal_n_s32(hi, b_hi, m1);
+  int32x2_t r_lo = vmovn_s64(cctx_round_pow2_signed_64(lo));
+  int32x2_t r_hi = vmovn_s64(cctx_round_pow2_signed_64(hi));
+  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
+  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
+  return vcombine_s32(r_lo, r_hi);
+}
+#endif
+
+// Out-of-place inverse cross-chroma rotation, matching
+// av2_inv_cross_chroma_tx_block() bit for bit while leaving the source
+// dequantized coefficients pristine. Writes every copied coefficient,
+// including the unrotated tails and the CCTX_NONE case.
+static void inverse_cross_chroma_coeffs_to_scratch(
+    const tran_low_t *src_c1, const tran_low_t *src_c2, tran_low_t *dst_c1,
+    tran_low_t *dst_c2, TX_SIZE tx_size, CctxType cctx_type, int bd) {
+  const int ncoeffs = av2_get_max_eob(tx_size);
+  if (cctx_type == CCTX_NONE) {
+    memcpy(dst_c1, src_c1, sizeof(tran_low_t) * ncoeffs);
+    memcpy(dst_c2, src_c2, sizeof(tran_low_t) * ncoeffs);
+    return;
+  }
+  const int angle_idx = cctx_type - CCTX_START;
+  const int m0 = cctx_mtx[angle_idx][0];
+  const int m1 = cctx_mtx[angle_idx][1];
+  int i = 0;
+#if defined(__ARM_NEON)
+  const int32x2_t min_v = vdup_n_s32(-(1 << (7 + bd)));
+  const int32x2_t max_v = vdup_n_s32((1 << (7 + bd)) - 1);
+  for (; i + 4 <= ncoeffs; i += 4) {
+    const int32x4_t c1 = vld1q_s32(src_c1 + i);
+    const int32x4_t c2 = vld1q_s32(src_c2 + i);
+    vst1q_s32(dst_c1 + i, cctx_rotate_2x4(c1, c2, m0, -m1, min_v, max_v));
+    vst1q_s32(dst_c2 + i, cctx_rotate_2x4(c1, c2, m1, m0, min_v, max_v));
+  }
+#endif
+  for (; i < ncoeffs; ++i) {
+    const int64_t tmp0 = (int64_t)m0 * (int64_t)src_c1[i] -
+                         (int64_t)m1 * (int64_t)src_c2[i];
+    const int64_t tmp1 = (int64_t)m1 * (int64_t)src_c1[i] +
+                         (int64_t)m0 * (int64_t)src_c2[i];
+    dst_c1[i] = clamp_value(
+        (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp0, CCTX_PREC_BITS), 8 + bd);
+    dst_c2[i] = clamp_value(
+        (int32_t)ROUND_POWER_OF_TWO_SIGNED_64(tmp1, CCTX_PREC_BITS), 8 + bd);
+  }
+}
+
 // Evaluate U and V distortion jointly for cross chroma component transform
 // search.
 static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
@@ -1243,7 +1309,6 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   const struct macroblockd_plane *const pd_c1 = &xd->plane[AVM_PLANE_U];
   const struct macroblockd_plane *const pd_c2 = &xd->plane[AVM_PLANE_V];
   const uint16_t max_chroma_eob = AVMMAX(p_c1->eobs[block], p_c2->eobs[block]);
-  const int eob_max = av2_get_max_eob(tx_size);
   const int bsw = tx_size_wide[tx_size];
   const int bsh = tx_size_high[tx_size];
   // Scale the transform block index to pixel unit.
@@ -1265,10 +1330,6 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   tran_low_t *tmp_dqcoeff_c2 =
       cctx_reserve(&cctx_scratch.tmp_dqcoeff[1], MAX_TX_SQUARE,
                    sizeof(tran_low_t), 32);
-  memcpy(tmp_dqcoeff_c1, p_c1->dqcoeff + BLOCK_OFFSET(block),
-         sizeof(tran_low_t) * eob_max);
-  memcpy(tmp_dqcoeff_c2, p_c2->dqcoeff + BLOCK_OFFSET(block),
-         sizeof(tran_low_t) * eob_max);
 
   assert(p_c1->eobs[block] > 0);
   assert(cpi != NULL);
@@ -1288,8 +1349,9 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   TX_TYPE tx_type =
       av2_get_tx_type(xd, PLANE_TYPE_UV, blk_row, blk_col, tx_size,
                       is_reduced_tx_set_used(&cpi->common, PLANE_TYPE_UV));
-  av2_inv_cross_chroma_tx_block(tmp_dqcoeff_c1, tmp_dqcoeff_c2, tx_size,
-                                cctx_type, xd->bd);
+  inverse_cross_chroma_coeffs_to_scratch(
+      p_c1->dqcoeff + BLOCK_OFFSET(block), p_c2->dqcoeff + BLOCK_OFFSET(block),
+      tmp_dqcoeff_c1, tmp_dqcoeff_c2, tx_size, cctx_type, xd->bd);
   av2_inverse_transform_block(
       xd, tmp_dqcoeff_c1, AVM_PLANE_U, tx_type, tx_size, recon_c1, MAX_TX_SIZE,
       max_chroma_eob,
@@ -3315,33 +3377,6 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
     mb_plane->dqcoeff = orig_dqcoeff;
   }
 }
-
-#if defined(__ARM_NEON)
-static inline int64x2_t cctx_round_pow2_signed_64(int64x2_t v) {
-  const int64x2_t sign = vshrq_n_s64(v, 63);
-  const int64x2_t abs_v = vsubq_s64(veorq_s64(v, sign), sign);
-  const int64x2_t bias = vdupq_n_s64((1 << CCTX_PREC_BITS) >> 1);
-  const int64x2_t r = vshrq_n_s64(vaddq_s64(abs_v, bias), CCTX_PREC_BITS);
-  return vsubq_s64(veorq_s64(r, sign), sign);
-}
-
-static inline int32x4_t cctx_rotate_2x4(int32x4_t a, int32x4_t b, int m0, int m1,
-                                        int32x2_t min_v, int32x2_t max_v) {
-  const int32x2_t a_lo = vget_low_s32(a);
-  const int32x2_t a_hi = vget_high_s32(a);
-  const int32x2_t b_lo = vget_low_s32(b);
-  const int32x2_t b_hi = vget_high_s32(b);
-  int64x2_t lo = vmull_n_s32(a_lo, m0);
-  lo = vmlal_n_s32(lo, b_lo, m1);
-  int64x2_t hi = vmull_n_s32(a_hi, m0);
-  hi = vmlal_n_s32(hi, b_hi, m1);
-  int32x2_t r_lo = vmovn_s64(cctx_round_pow2_signed_64(lo));
-  int32x2_t r_hi = vmovn_s64(cctx_round_pow2_signed_64(hi));
-  r_lo = vmin_s32(vmax_s32(r_lo, min_v), max_v);
-  r_hi = vmin_s32(vmax_s32(r_hi, min_v), max_v);
-  return vcombine_s32(r_lo, r_hi);
-}
-#endif
 
 #if defined(__ARM_NEON)
 // Rotate the saved U/V cross-chroma transform coefficients into separate

@@ -410,7 +410,8 @@ static void row_mt_mem_alloc(AV2_COMP *cpi, int max_rows, int max_cols,
   enc_row_mt->allocated_tile_cols = tile_cols;
   enc_row_mt->allocated_tile_rows = tile_rows;
   enc_row_mt->allocated_rows = max_rows;
-  enc_row_mt->allocated_cols = max_cols - 1;
+  enc_row_mt->allocated_cols = alloc_row_ctx ? max_cols - 1 : 0;
+  enc_row_mt->allocated_cdf_update_mode = alloc_row_ctx;
   __atomic_store_n(&enc_row_mt->row_mt_exit, false, __ATOMIC_RELEASE);
 }
 
@@ -428,13 +429,17 @@ void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
 
       row_mt_sync_mem_dealloc(&this_tile->row_mt_sync);
 
-      if (cpi->oxcf.algo_cfg.cdf_update_mode) avm_free(this_tile->row_ctx);
+      if (this_tile->row_ctx != NULL) {
+        avm_free(this_tile->row_ctx);
+        this_tile->row_ctx = NULL;
+      }
     }
   }
   enc_row_mt->allocated_rows = 0;
   enc_row_mt->allocated_cols = 0;
   enc_row_mt->allocated_tile_cols = 0;
   enc_row_mt->allocated_tile_rows = 0;
+  enc_row_mt->allocated_cdf_update_mode = -1;
 }
 
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
@@ -1717,13 +1722,15 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
 
   compute_max_sb_rows_cols(cpi, &max_sb_rows, &max_sb_cols);
 
+  const int cdf_update_mode = cpi->oxcf.algo_cfg.cdf_update_mode;
+  const int required_cols = AVMMAX(0, max_sb_cols - 1);
   if (enc_row_mt->allocated_tile_cols != tile_cols ||
       enc_row_mt->allocated_tile_rows != tile_rows ||
-      enc_row_mt->allocated_rows != max_sb_rows ||
-      enc_row_mt->allocated_cols != (max_sb_cols - 1)) {
+      enc_row_mt->allocated_cdf_update_mode != cdf_update_mode ||
+      max_sb_rows > enc_row_mt->allocated_rows ||
+      (cdf_update_mode != 0 && required_cols > enc_row_mt->allocated_cols)) {
     av2_row_mt_mem_dealloc(cpi);
-    row_mt_mem_alloc(cpi, max_sb_rows, max_sb_cols,
-                     cpi->oxcf.algo_cfg.cdf_update_mode);
+    row_mt_mem_alloc(cpi, max_sb_rows, max_sb_cols, cdf_update_mode);
   }
 
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
@@ -1731,13 +1738,10 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
       int tile_index = tile_row * tile_cols + tile_col;
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
-      const int num_sb_rows_in_tile =
-          av2_get_sb_rows_in_tile(cm, this_tile->tile_info);
 
-      // Initialize num_finished_cols to -1 for the live rows of this tile and
-      // invalidate their cached frontier. Rows newly exposed if a tile grows
-      // are reset here on the frame where they become live.
-      for (int row = 0; row < num_sb_rows_in_tile; row++) {
+      // Reset every allocated slot, including rows newly re-exposed when a
+      // frame grows back into retained capacity.
+      for (int row = 0; row < row_mt_sync->rows; row++) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
                          __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
@@ -1805,7 +1809,8 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
 
   if (enc_row_mt->allocated_tile_cols != tile_cols ||
       enc_row_mt->allocated_tile_rows != tile_rows ||
-      enc_row_mt->allocated_rows != max_mb_rows) {
+      enc_row_mt->allocated_cdf_update_mode != 0 ||
+      max_mb_rows > enc_row_mt->allocated_rows) {
     av2_row_mt_mem_dealloc(cpi);
     row_mt_mem_alloc(cpi, max_mb_rows, -1, 0);
   }
@@ -1819,9 +1824,13 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
-      // Initialize num_finished_cols to -1 for all rows.
-      for (int row = 0; row < max_mb_rows; row++) {
+      // Initialize num_finished_cols to -1 and clear cached frontiers and wait
+      // thresholds for every allocated slot.
+      for (int row = 0; row < row_mt_sync->rows; row++) {
         __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
+                         __ATOMIC_RELAXED);
+        *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
+        __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;

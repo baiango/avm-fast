@@ -1436,35 +1436,55 @@ static void tf_normalize_filtered_frame(
     int plane_idx = 0;             // Pixel index on current plane (block-base).
     int frame_idx = frame_offset;  // Pixel index on the entire frame.
     for (int i = 0; i < plane_h; ++i) {
+      const int row_idx = plane_offset + plane_idx;
+      // One bit per neighboring pair records where the count changes. A row
+      // holds at most BW (64) counts, so the whole row fits one word and
+      // unaligned runs are found without overlapping probes.
+      uint64_t eq_mask = 0;
+      int p = 0;
+#if defined(__ARM_NEON)
+      for (; p + 8 < plane_w; p += 8) {
+        const uint16x8_t a = vld1q_u16(count + row_idx + p);
+        const uint16x8_t b = vld1q_u16(count + row_idx + p + 1);
+        const uint8x8_t eq = vshrn_n_u16(vceqq_u16(a, b), 8);
+        const uint64_t bytes = vget_lane_u64(vreinterpret_u64_u8(eq), 0);
+        const uint64_t bits =
+            (((bytes & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
+        eq_mask |= bits << p;
+      }
+#endif
+      for (; p + 1 < plane_w; ++p) {
+        if (count[row_idx + p] == count[row_idx + p + 1]) {
+          eq_mask |= (uint64_t)1 << p;
+        }
+      }
       int j = 0;
-      for (; j + 8 <= plane_w;) {
-        const int idx0 = plane_offset + plane_idx + j;
+      while (j < plane_w) {
+        int run = 1;
+        if (j + 1 < plane_w) {
+          const uint64_t shifted = eq_mask >> j;
+          if (shifted & 1) run = (int)__builtin_ctzll(~shifted) + 1;
+        }
+        if (j + run > plane_w) run = plane_w - j;
+        const int idx0 = row_idx + j;
         const uint16_t c = count[idx0];
-        const bool same_count = c != 0 && count[idx0 + 1] == c &&
-                                count[idx0 + 2] == c && count[idx0 + 3] == c &&
-                                count[idx0 + 4] == c && count[idx0 + 5] == c &&
-                                count[idx0 + 6] == c && count[idx0 + 7] == c;
-        if (same_count) {
+        if (c != 0 && run >= 8) {
           const uint64_t inv = ((uint64_t)1 << 32) / c;
-          for (int k = 0; k < 8; ++k) {
+          const uint16_t rounding = c >> 1;
+          for (int k = 0; k < run; ++k) {
             const int idx = idx0 + k;
-            const uint16_t rounding = count[idx] >> 1;
             buf[frame_idx + j + k] = (uint16_t)tf_div_recip(
                 accum[idx] + rounding, c, inv);
           }
-          j += 8;
         } else {
-          const uint16_t rounding = count[idx0] >> 1;
-          buf[frame_idx + j] =
-              (uint16_t)OD_DIVU(accum[idx0] + rounding, count[idx0]);
-          ++j;
+          for (int k = 0; k < run; ++k) {
+            const int idx = idx0 + k;
+            const uint16_t rounding = count[idx] >> 1;
+            buf[frame_idx + j + k] =
+                (uint16_t)OD_DIVU(accum[idx] + rounding, count[idx]);
+          }
         }
-      }
-      for (; j < plane_w; ++j) {
-        const int idx = plane_offset + plane_idx + j;
-        const uint16_t rounding = count[idx] >> 1;
-        buf[frame_idx + j] =
-            (uint16_t)OD_DIVU(accum[idx] + rounding, count[idx]);
+        j += run;
       }
       plane_idx += plane_w;
       frame_idx += frame_stride;

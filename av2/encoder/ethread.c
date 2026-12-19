@@ -282,8 +282,9 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #endif  // CONFIG_MULTITHREAD
 }
 
-void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
-                           int cols) {
+static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
+                                   int r, int c, int cols,
+                                   int cancel_fanout) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
   int cur;
@@ -307,6 +308,26 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
         row_mt_sync_finished_cols(row_mt_sync, r);
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
+    if (cancel_fanout) {
+      // Cancellation wakes every pending row unconditionally. Each producer
+      // row has at most one successor, but conservatively broadcast through
+      // both the address wait and the shared emergency condition so a failing
+      // or transitioning waiter can never miss the terminal publication.
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+      if (__builtin_available(macOS 14.4, *)) {
+        (void)os_sync_wake_by_address_all(num_finished_cols,
+                                          sizeof(*num_finished_cols),
+                                          OS_SYNC_WAKE_BY_ADDRESS_NONE);
+      }
+#endif
+      {
+        pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
+        pthread_mutex_lock(mutex);
+        pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
+        pthread_mutex_unlock(mutex);
+      }
+      return;
+    }
     const int threshold =
         __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
 #if defined(__APPLE__)
@@ -317,10 +338,10 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
     if (threshold != 0 && cur >= threshold) {
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
       if (__builtin_available(macOS 14.4, *)) {
-        // Notify waiters parked on the progress word after publication. A
-        // reader that has not entered the kernel wait yet will observe either
-        // the threshold handshake or the changed word and retry immediately.
-        (void)os_sync_wake_by_address_all(num_finished_cols,
+        // Normal progress has exactly one successor row per producer address,
+        // so wake one waiter. A reader that has not entered the kernel wait
+        // yet observes either the threshold handshake or the changed word.
+        (void)os_sync_wake_by_address_any(num_finished_cols,
                                           sizeof(*num_finished_cols),
                                           OS_SYNC_WAKE_BY_ADDRESS_NONE);
       } else
@@ -354,7 +375,13 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
   (void)r;
   (void)c;
   (void)cols;
+  (void)cancel_fanout;
 #endif  // CONFIG_MULTITHREAD
+}
+
+void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
+                           int cols) {
+  row_mt_sync_write_impl(row_mt_sync, r, c, cols, 0);
 }
 
 // Allocate memory for row synchronization
@@ -680,8 +707,13 @@ static void set_encoding_done(AV2_COMP *cpi) {
       for (int mi_row = tile_info->mi_row_start, sb_row_in_tile = 0;
            mi_row < tile_info->mi_row_end;
            mi_row += mib_size, sb_row_in_tile++) {
-        enc_row_mt->sync_write_ptr(row_mt_sync, sb_row_in_tile,
-                                   sb_cols_in_tile - 1, sb_cols_in_tile);
+        if (enc_row_mt->sync_write_ptr == av2_row_mt_sync_write) {
+          row_mt_sync_write_impl(row_mt_sync, sb_row_in_tile,
+                                 sb_cols_in_tile - 1, sb_cols_in_tile, 1);
+        } else {
+          enc_row_mt->sync_write_ptr(row_mt_sync, sb_row_in_tile,
+                                     sb_cols_in_tile - 1, sb_cols_in_tile);
+        }
       }
     }
   }

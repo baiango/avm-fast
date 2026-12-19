@@ -23,18 +23,113 @@ static const BLOCK_SIZE square[MAX_SB_SIZE_LOG2 - 1] = {
 
 // Bit offset of each partition's child slots inside PC_TREE::child_mask.
 // Every non-none partition fits in 32 bits per region.
-static const int partition_child_bit_offset[ALL_PARTITION_TYPES] = {
-  0,   // PARTITION_NONE (no children)
-  0,   // PARTITION_HORZ (2 slots)
-  2,   // PARTITION_VERT (2 slots)
-  4,   // PARTITION_HORZ_3 (4 slots)
-  8,   // PARTITION_VERT_3 (4 slots)
-  12,  // PARTITION_HORZ_4A (4 slots)
-  16,  // PARTITION_HORZ_4B (4 slots)
-  20,  // PARTITION_VERT_4A (4 slots)
-  24,  // PARTITION_VERT_4B (4 slots)
-  28,  // PARTITION_SPLIT (4 slots)
+enum {
+  PC_CHILD_BIT_HORZ = 0,
+  PC_CHILD_BIT_VERT = 2,
+  PC_CHILD_BIT_HORZ_3 = 4,
+  PC_CHILD_BIT_VERT_3 = 8,
+  PC_CHILD_BIT_HORZ_4A = 12,
+  PC_CHILD_BIT_HORZ_4B = 16,
+  PC_CHILD_BIT_VERT_4A = 20,
+  PC_CHILD_BIT_VERT_4B = 24,
+  PC_CHILD_BIT_SPLIT = 28,
 };
+
+static const int partition_child_bit_offset[ALL_PARTITION_TYPES] = {
+  PC_CHILD_BIT_HORZ,     // PARTITION_NONE (no children)
+  PC_CHILD_BIT_HORZ,     // PARTITION_HORZ (2 slots)
+  PC_CHILD_BIT_VERT,     // PARTITION_VERT (2 slots)
+  PC_CHILD_BIT_HORZ_3,   // PARTITION_HORZ_3 (4 slots)
+  PC_CHILD_BIT_VERT_3,   // PARTITION_VERT_3 (4 slots)
+  PC_CHILD_BIT_HORZ_4A,  // PARTITION_HORZ_4A (4 slots)
+  PC_CHILD_BIT_HORZ_4B,  // PARTITION_HORZ_4B (4 slots)
+  PC_CHILD_BIT_VERT_4A,  // PARTITION_VERT_4A (4 slots)
+  PC_CHILD_BIT_VERT_4B,  // PARTITION_VERT_4B (4 slots)
+  PC_CHILD_BIT_SPLIT,    // PARTITION_SPLIT (4 slots)
+};
+
+#define PC_TREE_SLOT_OFFSET(field, region, idx) \
+  offsetof(PC_TREE, field[region][idx])
+
+#define PC_TREE_SLOT_ASSERT(field, slots_per_region)                       \
+  _Static_assert(                                                           \
+      sizeof(((PC_TREE *)0)->field[0]) ==                                   \
+          (slots_per_region) * sizeof(PC_TREE *),                           \
+      #field " child slot count mismatch");                                 \
+  _Static_assert(                                                           \
+      _Generic(((PC_TREE *)0)->field[0][0], PC_TREE *: 1, default: 0),      \
+      #field " child slot type");                                           \
+  _Static_assert(                                                           \
+      offsetof(PC_TREE, field) + sizeof(((PC_TREE *)0)->field) <=           \
+          sizeof(PC_TREE),                                                  \
+      #field " child slots outside PC_TREE");                               \
+  _Static_assert(                                                           \
+      offsetof(PC_TREE, field) + sizeof(((PC_TREE *)0)->field) <=           \
+          UINT16_MAX,                                                       \
+      #field " child slot offset exceeds uint16_t");                        \
+  _Static_assert(                                                           \
+      offsetof(PC_TREE, field) % _Alignof(PC_TREE *) == 0,                  \
+      #field " child slot base alignment");                                 \
+  _Static_assert(                                                           \
+      sizeof(((PC_TREE *)0)->field[0]) % _Alignof(PC_TREE *) == 0,          \
+      #field " child slot stride alignment")
+
+PC_TREE_SLOT_ASSERT(horizontal, 2);
+PC_TREE_SLOT_ASSERT(vertical, 2);
+PC_TREE_SLOT_ASSERT(horizontal3, 4);
+PC_TREE_SLOT_ASSERT(vertical3, 4);
+PC_TREE_SLOT_ASSERT(horizontal4a, 4);
+PC_TREE_SLOT_ASSERT(horizontal4b, 4);
+PC_TREE_SLOT_ASSERT(vertical4a, 4);
+PC_TREE_SLOT_ASSERT(vertical4b, 4);
+PC_TREE_SLOT_ASSERT(split, 4);
+_Static_assert(REGION_TYPES == 2,
+               "child slot offset table requires two region types");
+
+#define PC_TREE_SLOT_ROW(region)                                        \
+  PC_TREE_SLOT_OFFSET(horizontal, region, 0),                           \
+      PC_TREE_SLOT_OFFSET(horizontal, region, 1),                       \
+      PC_TREE_SLOT_OFFSET(vertical, region, 0),                         \
+      PC_TREE_SLOT_OFFSET(vertical, region, 1),                         \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 0),                      \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 1),                      \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 2),                      \
+      PC_TREE_SLOT_OFFSET(horizontal3, region, 3),                      \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 0),                        \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 1),                        \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 2),                        \
+      PC_TREE_SLOT_OFFSET(vertical3, region, 3),                        \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 0),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 1),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 2),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4a, region, 3),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 0),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 1),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 2),                     \
+      PC_TREE_SLOT_OFFSET(horizontal4b, region, 3),                     \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 0),                       \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 1),                       \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 2),                       \
+      PC_TREE_SLOT_OFFSET(vertical4a, region, 3),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 0),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 1),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 2),                       \
+      PC_TREE_SLOT_OFFSET(vertical4b, region, 3),                       \
+      PC_TREE_SLOT_OFFSET(split, region, 0),                            \
+      PC_TREE_SLOT_OFFSET(split, region, 1),                            \
+      PC_TREE_SLOT_OFFSET(split, region, 2),                            \
+      PC_TREE_SLOT_OFFSET(split, region, 3)
+
+// Byte offset of each concrete PC_TREE child pointer field, indexed by
+// region and occupied child bit. Every bit 0..31 names a real slot.
+static const uint16_t pc_child_slot_offset[REGION_TYPES][32] = {
+  { PC_TREE_SLOT_ROW(INTRA_REGION) },
+  { PC_TREE_SLOT_ROW(MIXED_INTER_INTRA_REGION) },
+};
+
+#undef PC_TREE_SLOT_ROW
+#undef PC_TREE_SLOT_ASSERT
+#undef PC_TREE_SLOT_OFFSET
 
 static const PARTITION_TYPE partition_child_bit_type[32] = {
   PARTITION_HORZ,    PARTITION_HORZ,    PARTITION_VERT,
@@ -482,6 +577,13 @@ PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
     CTX = NULL;                    \
   } while (0)
 
+static AVM_INLINE PC_TREE **pc_tree_child_slot(PC_TREE *tree,
+                                               REGION_TYPE region, int bit) {
+  assert(region >= INTRA_REGION && region < REGION_TYPES);
+  assert(bit >= 0 && bit < 32);
+  return (PC_TREE **)((uint8_t *)tree + pc_child_slot_offset[region][bit]);
+}
+
 // Frees an entire disposable subtree with a bounded postorder stack, visiting
 // occupied child slots in their original order.
 static void free_pc_tree_all(PC_TREE *root, int num_planes) {
@@ -514,15 +616,11 @@ static void free_pc_tree_all(PC_TREE *root, int num_planes) {
       if (frame->occupied) {
         const int bit = __builtin_ctz(frame->occupied);
         frame->occupied &= frame->occupied - 1;
-        const PARTITION_TYPE partition_type = partition_child_bit_type[bit];
-        int num_sub_parts = 0;
-        PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
-            tree, partition_type, frame->region, &num_sub_parts);
-        const int sub_idx = bit - partition_child_bit_offset[partition_type];
-        assert(sub_idx >= 0 && sub_idx < num_sub_parts);
-        next_child = child_nodes[sub_idx];
+        PC_TREE **const slot =
+            pc_tree_child_slot(tree, frame->region, bit);
+        next_child = *slot;
         if (next_child != NULL) {
-          child_nodes[sub_idx] = NULL;
+          *slot = NULL;
           break;
         }
         continue;

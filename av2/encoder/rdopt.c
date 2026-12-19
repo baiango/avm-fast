@@ -8418,11 +8418,9 @@ static AVM_INLINE void init_inter_mode_search_state(
   const MB_MODE_INFO *const mbmi = xd->mi[0];
   const unsigned char segment_id = mbmi->segment_id;
 
-  const bool comp_ref_allowed =
-      cpi->common.current_frame.reference_mode != SINGLE_REFERENCE &&
-      is_comp_ref_allowed(bsize);
-  const int end_mode =
-      comp_ref_allowed ? COMP_INTER_MODE_END : SINGLE_INTER_MODE_END;
+  memset(search_state->dist_refs, -1, sizeof(search_state->dist_refs));
+  memset(search_state->dist_order_refs, -1,
+         sizeof(search_state->dist_order_refs));
 
   search_state->mode_threshold_rd = cpi->rd.threshes[segment_id][bsize];
   search_state->mode_threshold_factors = x->thresh_freq_fact[bsize];
@@ -8447,12 +8445,6 @@ static AVM_INLINE void init_inter_mode_search_state(
         }
       }
     }
-  }
-
-  if (!comp_ref_allowed ||
-      (!cpi->sf.inter_sf.prune_comp_search_by_single_result &&
-       !cpi->sf.inter_sf.prune_comp_using_best_single_mode_ref)) {
-    return;
   }
 
   for (int dir = 0; dir < 2; ++dir) {

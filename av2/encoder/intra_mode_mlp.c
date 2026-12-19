@@ -21,6 +21,7 @@
 
 #include "avm_dsp/avm_dsp_common.h"
 
+#include "av2/common/enums.h"
 #include "av2/encoder/intra_mode_mlp.h"
 #include "av2/encoder/intra_mode_mlp_weights.h"
 #include "avm_ports/avm_once.h"
@@ -274,7 +275,7 @@ void intra_mode_mlp_prepare_features(
   for (int i = 0; i < 32; i++) hog[i] = 0.0f;
   float hog_total = 0.1f;
 #if defined(__ARM_NEON)
-  int dxrow[128], dyrow[128];
+  int dxrow[MAX_SB_SIZE], dyrow[MAX_SB_SIZE];
 #endif
   for (int r = 1; r < bh - 1; r++) {
     const uint16_t *const top = src + (r - 1) * src_stride;

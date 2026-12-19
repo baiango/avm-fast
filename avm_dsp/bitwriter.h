@@ -161,14 +161,18 @@ static INLINE int symb_to_part(int symb, int nsymb_bits) {
 static INLINE void avm_write_4part(avm_writer *w, int symb, avm_cdf_prob *cdf,
                                    int nsymb_bits) {
   assert(nsymb_bits >= 3);
+  const int part0_off = 1 << (nsymb_bits - 3);
+  if (symb < part0_off) {
+    avm_write_symbol(w, 0, cdf, 4);
+    avm_write_literal(w, symb, nsymb_bits - 3);
+    return;
+  }
   int part;
   int part_bits[4] = { (nsymb_bits - 3), (nsymb_bits - 3), (nsymb_bits - 2),
                        (nsymb_bits - 1) };
-  int part_offs[4] = { 0, 1 << (nsymb_bits - 3), 1 << (nsymb_bits - 2),
+  int part_offs[4] = { 0, part0_off, 1 << (nsymb_bits - 2),
                        1 << (nsymb_bits - 1) };
-  if (symb < part_offs[1])
-    part = 0;
-  else if (symb < part_offs[2])
+  if (symb < part_offs[2])
     part = 1;
   else if (symb < part_offs[3])
     part = 2;

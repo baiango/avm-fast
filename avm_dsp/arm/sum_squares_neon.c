@@ -403,6 +403,76 @@ uint64_t avm_sum_sse_subtract_2d_i16_neon(const uint16_t *src, int src_stride,
   if (width == 4) {
     int y = 0;
     int32x4_t sum_v = vdupq_n_s32(0);
+    if (diff_stride == 4) {
+      /* Tight output rows can be paired into one eight-sample store when the
+       * destination does not overlap either input plane. */
+      const uintptr_t s_lo = (uintptr_t)src;
+      const uintptr_t s_hi =
+          s_lo + ((size_t)(height - 1) * (size_t)src_stride + 4) *
+                     sizeof(uint16_t);
+      const uintptr_t p_lo = (uintptr_t)pred;
+      const uintptr_t p_hi =
+          p_lo + ((size_t)(height - 1) * (size_t)pred_stride + 4) *
+                     sizeof(uint16_t);
+      const uintptr_t d_lo = (uintptr_t)diff;
+      const uintptr_t d_hi =
+          d_lo + (size_t)height * 4 * sizeof(int16_t);
+      if (!(d_lo < s_hi && s_lo < d_hi) &&
+          !(d_lo < p_hi && p_lo < d_hi)) {
+        while (y < height) {
+          int r = height - y;
+          if (r > 128) r = 128;
+          uint32x4_t sq_lo = vdupq_n_u32(0), sq_hi = sq_lo;
+          int ri = 0;
+          for (; ri + 2 <= r; ri += 2) {
+            const uint16x8_t va =
+                vcombine_u16(vld1_u16(src), vld1_u16(src + src_stride));
+            const uint16x8_t vb =
+                vcombine_u16(vld1_u16(pred), vld1_u16(pred + pred_stride));
+            const int16x8_t d = vreinterpretq_s16_u16(vsubq_u16(va, vb));
+            vst1q_s16(diff, d);
+            const int16x4_t dl = vget_low_s16(d);
+            const int16x4_t dh = vget_high_s16(d);
+            sq_lo =
+                vaddq_u32(sq_lo, vreinterpretq_u32_s32(vmull_s16(dl, dl)));
+            sq_hi =
+                vaddq_u32(sq_hi, vreinterpretq_u32_s32(vmull_s16(dh, dh)));
+            sum_v = vpadalq_s16(sum_v, d);
+            src += 2 * src_stride;
+            pred += 2 * pred_stride;
+            diff += 8;
+          }
+          if (ri < r) {
+            const int16x4_t d = vreinterpret_s16_u16(
+                vsub_u16(vld1_u16(src), vld1_u16(pred)));
+            vst1_s16(diff, d);
+            sq_lo =
+                vaddq_u32(sq_lo, vreinterpretq_u32_s32(vmull_s16(d, d)));
+            sum_v = vpadalq_s16(sum_v, vcombine_s16(d, vdup_n_s16(0)));
+            src += src_stride;
+            pred += pred_stride;
+            diff += 4;
+          }
+          v_ss0 = vaddq_u64(v_ss0, vpaddlq_u32(sq_lo));
+          v_ss1 = vaddq_u64(v_ss1, vpaddlq_u32(sq_hi));
+          y += r;
+        }
+        const uint64x2_t v_ss = vaddq_u64(v_ss0, v_ss1);
+#if defined(__aarch64__)
+        const uint64_t ss = vaddvq_u64(v_ss);
+        const uint32_t total_sum = (uint32_t)vaddvq_s32(sum_v) + sum_tail;
+#else
+        const uint64_t ss =
+            vgetq_lane_u64(v_ss, 0) + vgetq_lane_u64(v_ss, 1);
+        const uint32_t total_sum =
+            (uint32_t)(vgetq_lane_s32(sum_v, 0) + vgetq_lane_s32(sum_v, 1) +
+                       vgetq_lane_s32(sum_v, 2) + vgetq_lane_s32(sum_v, 3)) +
+            sum_tail;
+#endif
+        *sum = (int32_t)((uint32_t)*sum + total_sum);
+        return ss;
+      }
+    }
     while (y < height) {
       int r = height - y;
       if (r > 128) r = 128;

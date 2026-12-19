@@ -502,6 +502,166 @@ static int64_t get_sse_and_restore_plane_active(
   }
 }
 
+// Score and restore rows in order until the abort bound is reached. When a
+// bounded trial rejects, the rejected prefix (including the stopping row) is
+// restored here and the untouched suffix begins at *restore_from.
+static int64_t sse_and_restore_prefix_plane(
+    const uint16_t *src, int src_stride, int crop_w, int crop_h, uint16_t *dst,
+    int dst_stride, const uint16_t *backup, int backup_stride, int copy_w,
+    int copy_h, int64_t abort_bound, int64_t *lower_bound, int *aborted,
+    int *restore_from) {
+  int64_t total_sse = 0;
+  int stopped = 0;
+  int y = 0;
+  for (; y < copy_h; ++y) {
+    if (y < crop_h) {
+      total_sse +=
+          (int64_t)sse_row(src + y * src_stride, dst + y * dst_stride, crop_w);
+      if (abort_bound >= 0 && total_sse >= abort_bound) {
+        memcpy(dst + y * dst_stride, backup + y * backup_stride,
+               copy_w * sizeof(*dst));
+        stopped = 1;
+        ++y;
+        break;
+      }
+    }
+    memcpy(dst + y * dst_stride, backup + y * backup_stride,
+           copy_w * sizeof(*dst));
+  }
+  if (lower_bound != NULL) *lower_bound = total_sse;
+  if (aborted != NULL) *aborted = stopped;
+  if (restore_from != NULL) *restore_from = stopped ? y : copy_h;
+  return stopped ? abort_bound : total_sse;
+}
+
+static int64_t get_sse_and_restore_plane_active_mt(
+    const YV12_BUFFER_CONFIG *sd, YV12_BUFFER_CONFIG *buf,
+    const YV12_BUFFER_CONFIG *backup, int plane, int64_t abort_bound,
+    int64_t *lower_bound, int *aborted, int *restore_from) {
+  switch (plane) {
+    case AVM_PLANE_Y:
+      return sse_and_restore_prefix_plane(
+          sd->y_buffer, sd->y_stride, sd->y_crop_width, sd->y_crop_height,
+          buf->y_buffer, buf->y_stride, backup->y_buffer, backup->y_stride,
+          backup->y_width, backup->y_height, abort_bound, lower_bound, aborted,
+          restore_from);
+    case AVM_PLANE_U:
+      return sse_and_restore_prefix_plane(
+          sd->u_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
+          buf->u_buffer, buf->uv_stride, backup->u_buffer, backup->uv_stride,
+          backup->uv_width, backup->uv_height, abort_bound, lower_bound,
+          aborted, restore_from);
+    case AVM_PLANE_V:
+      return sse_and_restore_prefix_plane(
+          sd->v_buffer, sd->uv_stride, sd->uv_crop_width, sd->uv_crop_height,
+          buf->v_buffer, buf->uv_stride, backup->v_buffer, backup->uv_stride,
+          backup->uv_width, backup->uv_height, abort_bound, lower_bound,
+          aborted, restore_from);
+    default:
+      assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
+      return 0;
+  }
+}
+
+#define LPF_RESTORE_PARALLEL_BYTE_CUTOFF (64 * 1024)
+
+typedef struct {
+  uint16_t *dst;
+  int dst_stride;
+  const uint16_t *backup;
+  int backup_stride;
+  int copy_w;
+  int y0;
+  int y1;
+} RestoreBandTask;
+
+static int restore_band_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  const RestoreBandTask *const t = (RestoreBandTask *)arg2;
+  for (int y = t->y0; y < t->y1; ++y) {
+    memcpy(t->dst + (size_t)y * t->dst_stride,
+           t->backup + (size_t)y * t->backup_stride,
+           (size_t)t->copy_w * sizeof(*t->dst));
+  }
+  return 1;
+}
+
+static void restore_plane_suffix(const YV12_BUFFER_CONFIG *buf,
+                                 const YV12_BUFFER_CONFIG *backup, int plane,
+                                 int y0, AVxWorker *workers, int num_workers) {
+  uint16_t *dst;
+  int dst_stride;
+  const uint16_t *bkp;
+  int bkp_stride;
+  int copy_w, copy_h;
+  switch (plane) {
+    case AVM_PLANE_Y:
+      dst = buf->y_buffer;
+      dst_stride = buf->y_stride;
+      bkp = backup->y_buffer;
+      bkp_stride = backup->y_stride;
+      copy_w = backup->y_width;
+      copy_h = backup->y_height;
+      break;
+    case AVM_PLANE_U:
+      dst = buf->u_buffer;
+      dst_stride = buf->uv_stride;
+      bkp = backup->u_buffer;
+      bkp_stride = backup->uv_stride;
+      copy_w = backup->uv_width;
+      copy_h = backup->uv_height;
+      break;
+    case AVM_PLANE_V:
+      dst = buf->v_buffer;
+      dst_stride = buf->uv_stride;
+      bkp = backup->v_buffer;
+      bkp_stride = backup->uv_stride;
+      copy_w = backup->uv_width;
+      copy_h = backup->uv_height;
+      break;
+    default:
+      assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V);
+      return;
+  }
+  if (y0 < 0) y0 = 0;
+  if (y0 >= copy_h) return;
+  const int rows = copy_h - y0;
+  const size_t bytes = (size_t)rows * copy_w * sizeof(*dst);
+  if (num_workers > 1 && workers != NULL &&
+      bytes >= LPF_RESTORE_PARALLEL_BYTE_CUTOFF) {
+    int active = AVMMIN(num_workers, rows);
+    if (active > MAX_NUM_THREADS) active = MAX_NUM_THREADS;
+    if (active > 1) {
+      RestoreBandTask tasks[MAX_NUM_THREADS];
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i = 0; i < active; ++i) {
+        tasks[i].dst = dst;
+        tasks[i].dst_stride = dst_stride;
+        tasks[i].backup = bkp;
+        tasks[i].backup_stride = bkp_stride;
+        tasks[i].copy_w = copy_w;
+        tasks[i].y0 = y0 + (i * rows) / active;
+        tasks[i].y1 = y0 + ((i + 1) * rows) / active;
+        workers[i].hook = restore_band_worker_hook;
+        workers[i].data1 = NULL;
+        workers[i].data2 = &tasks[i];
+      }
+      for (int i = 1; i < active; ++i) {
+        winterface->launch(&workers[i]);
+      }
+      winterface->execute(&workers[0]);
+      for (int i = 0; i < active; ++i) {
+        winterface->sync(&workers[i]);
+      }
+      return;
+    }
+  }
+  for (int y = y0; y < copy_h; ++y) {
+    memcpy(dst + (size_t)y * dst_stride, bkp + (size_t)y * bkp_stride,
+           (size_t)copy_w * sizeof(*dst));
+  }
+}
+
 static void set_filter_level_params(AV2_COMMON *const cm, int plane, int dir,
                                     int q_offset, int side_offset) {
   // set base filters for use of av2_get_filter_level when searching for delta_q
@@ -927,9 +1087,14 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
                              plane + 1, partial_frame, mt_info->workers,
                              num_workers, &mt_info->lf_row_sync);
     if (!cm->bru.enabled) {
-      filt_err = get_sse_and_restore_plane_active(
+      int restore_from = 0;
+      filt_err = get_sse_and_restore_plane_active_mt(
           sd, &cm->cur_frame->buf, &cpi->last_frame_uf, plane, abort_bound,
-          &trial_lower_bound, &trial_aborted);
+          &trial_lower_bound, &trial_aborted, &restore_from);
+      if (trial_aborted) {
+        restore_plane_suffix(&cm->cur_frame->buf, &cpi->last_frame_uf, plane,
+                             restore_from, mt_info->workers, num_workers);
+      }
     } else {
       filt_err = get_sse_plane_active_region(cm, sd, &cm->cur_frame->buf, plane);
       yv12_copy_plane(&cpi->last_frame_uf, &cm->cur_frame->buf, plane);

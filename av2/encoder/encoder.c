@@ -230,29 +230,69 @@ void av2_initialize_enc(void) {
   av2_init_stxfm_gather_maps();
 }
 
+static AVM_INLINE int mgrid_chunk_equal(MB_MODE_INFO *const *a,
+                                        MB_MODE_INFO *const *b, int n) {
+  for (int i = 0; i < n; ++i) {
+    if (a[i] != b[i]) return 0;
+  }
+  return 1;
+}
+
 static void update_reference_segmentation_map(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int mi_cols = mi_params->mi_cols;
+  const int mi_rows = mi_params->mi_rows;
+  const int mi_stride = mi_params->mi_stride;
+  const bool reuse_prev_rows = cpi->oxcf.q_cfg.aq_mode == VARIANCE_AQ;
   MB_MODE_INFO **mi_4x4_ptr = mi_params->mi_grid_base;
   uint8_t *cache_ptr = cm->cur_frame->seg_map;
+  MB_MODE_INFO **prev_mi_4x4 = NULL;
+  uint8_t *prev_cache = NULL;
+  enum { SEG_MAP_CHUNK_COLS = 8 };  // 64 bytes of row pointers.
 
-  for (int row = 0; row < mi_params->mi_rows; row++) {
-    MB_MODE_INFO **mi_4x4 = mi_4x4_ptr;
-    uint8_t *cache = cache_ptr;
-    int col = 0;
-    while (col < mi_params->mi_cols) {
-      MB_MODE_INFO *const mi = mi_4x4[col];
-      const int start = col++;
-      while (col < mi_params->mi_cols && mi_4x4[col] == mi) col++;
-      const int run = col - start;
-      if (run > 1) {
-        memset(cache + start, mi->segment_id, (size_t)run);
-      } else {
-        cache[start] = mi->segment_id;
+  for (int row = 0; row < mi_rows; row++) {
+    MB_MODE_INFO **const mi_4x4 = mi_4x4_ptr;
+    uint8_t *const cache = cache_ptr;
+    if (reuse_prev_rows && row > 0) {
+      for (int col = 0; col < mi_cols; col += SEG_MAP_CHUNK_COLS) {
+        const int chunk_end = AVMMIN(col + SEG_MAP_CHUNK_COLS, mi_cols);
+        const int n = chunk_end - col;
+        if (mgrid_chunk_equal(mi_4x4 + col, prev_mi_4x4 + col, n)) {
+          memcpy(cache + col, prev_cache + col, (size_t)n);
+          continue;
+        }
+        int c = col;
+        while (c < chunk_end) {
+          MB_MODE_INFO *const mi = mi_4x4[c];
+          const int start = c++;
+          while (c < chunk_end && mi_4x4[c] == mi) c++;
+          const int run = c - start;
+          if (run > 1) {
+            memset(cache + start, mi->segment_id, (size_t)run);
+          } else {
+            cache[start] = mi->segment_id;
+          }
+        }
+      }
+    } else {
+      int col = 0;
+      while (col < mi_cols) {
+        MB_MODE_INFO *const mi = mi_4x4[col];
+        const int start = col++;
+        while (col < mi_cols && mi_4x4[col] == mi) col++;
+        const int run = col - start;
+        if (run > 1) {
+          memset(cache + start, mi->segment_id, (size_t)run);
+        } else {
+          cache[start] = mi->segment_id;
+        }
       }
     }
-    mi_4x4_ptr += mi_params->mi_stride;
-    cache_ptr += mi_params->mi_cols;
+    prev_mi_4x4 = mi_4x4;
+    prev_cache = cache;
+    mi_4x4_ptr += mi_stride;
+    cache_ptr += mi_cols;
   }
 }
 

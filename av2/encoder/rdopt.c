@@ -3888,19 +3888,17 @@ static INLINE int get_skip_drl_cost(int max_drl_bits, const MB_MODE_INFO *mbmi,
   if (!have_drl_index(mbmi->mode)) {
     return 0;
   }
-  int cost = 0;
   const int ref_mv_idx = get_ref_mv_idx(mbmi, 0);
+  if (max_drl_bits <= 0) return 0;
+  const int(*drl_cost)[2] = is_tip_ref_frame(mbmi->ref_frame[0])
+                                ? x->mode_costs.tip_drl_mode_cost
+                                : x->mode_costs.skip_drl_mode_cost;
+  if (ref_mv_idx == 0) return drl_cost[0][0];
+  int cost = 0;
   for (int idx = 0; idx < max_drl_bits; ++idx) {
-    if (!is_tip_ref_frame(mbmi->ref_frame[0])) {
-      cost +=
-          x->mode_costs.skip_drl_mode_cost[AVMMIN(idx, 2)][ref_mv_idx != idx];
-    } else {
-      cost +=
-          x->mode_costs.tip_drl_mode_cost[AVMMIN(idx, 2)][ref_mv_idx != idx];
-    }
+    cost += drl_cost[AVMMIN(idx, 2)][ref_mv_idx != idx];
     if (ref_mv_idx == idx) return cost;
   }
-
   return cost;
 }
 

@@ -1032,6 +1032,11 @@ typedef struct {
 } CdefEvalJob;
 
 typedef struct {
+  int job_begin;
+  int job_end;
+} CdefRange;
+
+typedef struct {
   AV2_COMMON *cm;
   const YV12_BUFFER_CONFIG *frame;
   const YV12_BUFFER_CONFIG *ref;
@@ -1041,9 +1046,10 @@ typedef struct {
   int num_jobs;
   int nthreads;
   int worker;
-  // Work-stealing cursor and cumulative weight of the job list.
-  int *next_job;
-  const int64_t *job_prefix;
+  // Work-stealing range ticket and precomputed range list over the job list.
+  int *next_range;
+  const CdefRange *ranges;
+  int num_ranges;
   int64_t total_weight;
   int pick_method;
   int total_strengths;
@@ -1513,33 +1519,13 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
   cdef_lfmt_qos();
   CdefCtx *ctx = (CdefCtx *)arg1;
   uint64_t unfiltered = 0;
-  const int num_jobs = ctx->num_jobs;
-  const int active = ctx->nthreads;
-  const int64_t *prefix = ctx->job_prefix;
-  int *const next_job = ctx->next_job;
+  const int num_ranges = ctx->num_ranges;
+  int *const next_range = ctx->next_range;
   for (;;) {
-    int begin = __atomic_load_n(next_job, __ATOMIC_RELAXED);
-    if (begin >= num_jobs) break;
-    const int remaining_jobs = num_jobs - begin;
-    int end;
-    if (remaining_jobs <= 2 * active) {
-      end = begin + 1;
-    } else {
-      int64_t target = (ctx->total_weight - prefix[begin]) / (2 * active);
-      if (target < 1) target = 1;
-      int64_t acc = 0;
-      end = begin;
-      while (end < num_jobs && acc < target) {
-        acc += prefix[end + 1] - prefix[end];
-        ++end;
-      }
-      if (end <= begin) end = begin + 1;
-    }
-    if (!__atomic_compare_exchange_n(next_job, &begin, end, 0,
-                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-      continue;
-    }
-    for (int j = begin; j < end; ++j) {
+    const int r = __atomic_fetch_add(next_range, 1, __ATOMIC_RELAXED);
+    if (r >= num_ranges) break;
+    const CdefRange range = ctx->ranges[r];
+    for (int j = range.job_begin; j < range.job_end; ++j) {
       const CdefEvalJob *const job = &ctx->jobs[j];
       const int job_end = job->unit_begin + job->unit_count;
       for (int k = job->unit_begin; k < job_end; ++k) {
@@ -1725,6 +1711,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     CdefEvalJob *eval_jobs = NULL;
     int num_jobs = 0;
     int64_t *job_prefix = NULL;
+    CdefRange *ranges = NULL;
+    int num_ranges = 0;
     if (sb_count > 0) {
       const int tail_start =
           sb_count > 2 * active_threads ? sb_count - 2 * active_threads : 0;
@@ -1789,9 +1777,33 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         job_prefix[j + 1] = job_prefix[j] + eval_jobs[j].weight;
       }
       total_weight = job_prefix[num_jobs];
+      ranges = (CdefRange *)avm_malloc((size_t)num_jobs * sizeof(*ranges));
+      int begin = 0;
+      while (begin < num_jobs) {
+        const int remaining_jobs = num_jobs - begin;
+        int end;
+        if (remaining_jobs <= 2 * active_threads) {
+          end = begin + 1;
+        } else {
+          int64_t target =
+              (total_weight - job_prefix[begin]) / (2 * active_threads);
+          if (target < 1) target = 1;
+          int64_t acc = 0;
+          end = begin;
+          while (end < num_jobs && acc < target) {
+            acc += job_prefix[end + 1] - job_prefix[end];
+            ++end;
+          }
+          if (end <= begin) end = begin + 1;
+        }
+        ranges[num_ranges].job_begin = begin;
+        ranges[num_ranges].job_end = end;
+        num_ranges++;
+        begin = end;
+      }
     }
-    DECLARE_ALIGNED(128, int, next_job);
-    next_job = 0;
+    DECLARE_ALIGNED(128, int, next_range);
+    next_range = 0;
     CdefCtx ctxs[MAX_NUM_THREADS];
     for (int t = 0; t < active_threads; ++t) {
       CdefCtx *c = &ctxs[t];
@@ -1805,8 +1817,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       c->num_jobs = num_jobs;
       c->nthreads = active_threads;
       c->worker = t;
-      c->next_job = &next_job;
-      c->job_prefix = job_prefix;
+      c->next_range = &next_range;
+      c->ranges = ranges;
+      c->num_ranges = num_ranges;
       c->total_weight = total_weight;
       c->pick_method = pick_method;
       c->total_strengths = total_strengths;
@@ -1867,6 +1880,7 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
       if (ctxs[t].halo_keys != NULL) avm_free(ctxs[t].halo_keys);
       if (ctxs[t].halo_rows != NULL) avm_free(ctxs[t].halo_rows);
     }
+    if (ranges != NULL) avm_free(ranges);
     if (job_prefix != NULL) avm_free(job_prefix);
     if (eval_jobs != NULL) avm_free(eval_jobs);
     avm_free(unit_dlists);

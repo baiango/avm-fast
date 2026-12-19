@@ -969,13 +969,14 @@ static int get_subset_from_nsfilter(
 typedef struct {
   int num_classes;
   int class_restrict;
-  uint32_t hash;
   int64_t err;
   int16_t taps[WIENERNS_MAX_CLASSES * WIENERNS_TAPS_MAX];
 } WnsEvalCacheEntry;
 
 typedef struct {
   int count;
+  // Compact hash column checked before touching the tap payload records.
+  uint32_t hashes[WNS_EVAL_CACHE_CAP];
   WnsEvalCacheEntry entries[WNS_EVAL_CACHE_CAP];
 } WnsEvalCache;
 
@@ -997,9 +998,28 @@ static int wns_eval_cache_lookup(const WnsEvalCache *cache,
                                  uint32_t hash, int64_t *err) {
   const size_t tap_bytes = (size_t)info->num_classes * WIENERNS_TAPS_MAX *
                            sizeof(int16_t);
-  for (int i = 0; i < cache->count; ++i) {
+  const int count = cache->count;
+  int i = 0;
+  for (; i + 4 <= count; i += 4) {
+    const uint32_t *h = cache->hashes + i;
+    if (!((h[0] == hash) | (h[1] == hash) | (h[2] == hash) | (h[3] == hash)))
+      continue;
+    for (int k = 0; k < 4; ++k) {
+      if (h[k] != hash) continue;
+      const WnsEvalCacheEntry *entry = &cache->entries[i + k];
+      if (entry->num_classes != info->num_classes ||
+          entry->class_restrict != class_restrict)
+        continue;
+      if (memcmp(entry->taps, info->allfiltertaps, tap_bytes) == 0) {
+        *err = entry->err;
+        return 1;
+      }
+    }
+  }
+  for (; i < count; ++i) {
+    if (cache->hashes[i] != hash) continue;
     const WnsEvalCacheEntry *entry = &cache->entries[i];
-    if (entry->hash != hash || entry->num_classes != info->num_classes ||
+    if (entry->num_classes != info->num_classes ||
         entry->class_restrict != class_restrict)
       continue;
     if (memcmp(entry->taps, info->allfiltertaps, tap_bytes) == 0) {
@@ -1014,10 +1034,11 @@ static void wns_eval_cache_insert(WnsEvalCache *cache,
                                   const WienerNonsepInfo *info, int class_restrict,
                                   uint32_t hash, int64_t err) {
   if (cache->count >= WNS_EVAL_CACHE_CAP) return;
-  WnsEvalCacheEntry *entry = &cache->entries[cache->count++];
+  const int idx = cache->count++;
+  cache->hashes[idx] = hash;
+  WnsEvalCacheEntry *entry = &cache->entries[idx];
   entry->num_classes = info->num_classes;
   entry->class_restrict = class_restrict;
-  entry->hash = hash;
   entry->err = err;
   memcpy(entry->taps, info->allfiltertaps,
          (size_t)info->num_classes * WIENERNS_TAPS_MAX * sizeof(int16_t));

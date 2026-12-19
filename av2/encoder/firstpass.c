@@ -687,6 +687,35 @@ static void accumulate_mv_stats(const MV best_mv, const FULLPEL_MV mv,
       row_side * mv_row_sign + col_side * mv_col_sign;
 }
 
+#define FP_ZERO_MOTION_RUN 4
+typedef struct FirstPassZeroMotionErrors {
+  int motion_error;
+  int raw_motion_error;
+} FirstPassZeroMotionErrors;
+
+// Computes the two collocated zero-motion errors from immutable source,
+// reconstructed-last and unscaled-last-source views. Preparing a short run of
+// these before the row wait hides the source scan inside the top-row lag.
+static void firstpass_zero_motion_errors(
+    const AV2_COMP *cpi, const ThreadData *td, int mb_row, int mb_col,
+    uint16_t *src_buf, int src_stride, uint16_t *last_buf, int last_stride,
+    uint16_t *unscaled_buf, int unscaled_stride,
+    FirstPassZeroMotionErrors *out) {
+  const CommonModeInfoParams *const mi_params = &cpi->common.mi_params;
+  const BLOCK_SIZE bsize = get_bsize(mi_params, mb_row, mb_col);
+  struct buf_2d src = { 0 };
+  struct buf_2d last = { 0 };
+  struct buf_2d unscaled = { 0 };
+  src.buf = src_buf;
+  src.stride = src_stride;
+  last.buf = last_buf;
+  last.stride = last_stride;
+  unscaled.buf = unscaled_buf;
+  unscaled.stride = unscaled_stride;
+  fused_prediction_errors(td->mb.e_mbd.bd, bsize, &src, &last, &unscaled,
+                          &out->motion_error, &out->raw_motion_error);
+}
+
 #define LOW_MOTION_ERROR_THRESH 25
 // Computes and returns the inter prediction error from the last frame.
 // Computes inter prediction errors from the golden and alt ref frams and
@@ -723,10 +752,11 @@ static int firstpass_inter_prediction(
     const YV12_BUFFER_CONFIG *const golden_frame,
     const YV12_BUFFER_CONFIG *const alt_ref_frame, const int mb_row,
     const int mb_col, const int recon_yoffset, const int recon_uvoffset,
-    const int src_yoffset, const int alt_ref_frame_yoffset,
-    const BLOCK_SIZE fp_block_size, const int this_intra_error,
+    const int alt_ref_frame_yoffset, const BLOCK_SIZE fp_block_size,
+    const int this_intra_error,
     const int raw_motion_err_counts, int *raw_motion_err_list,
-    int64_t *raw_motion_err_sum, MV *best_ref_mv, MV *last_mv,
+    int64_t *raw_motion_err_sum, const int motion_error_in,
+    const int raw_motion_error_in, MV *best_ref_mv, MV *last_mv,
     FRAME_STATS *stats, FirstPassMotionSearchCache *search_cache) {
   int this_inter_error = this_intra_error;
   AV2_COMMON *const cm = &cpi->common;
@@ -748,18 +778,10 @@ static int firstpass_inter_prediction(
                         (fp_block_size_height >> MI_SIZE_LOG2),
                         cpi->oxcf.border_in_pixels);
 
-  // Compute the motion error of the 0,0 motion using the last source
-  // frame as the reference. Skip the further motion search on
-  // reconstructed frame if this error is small.
-  struct buf_2d unscaled_last_source_buf_2d;
-  unscaled_last_source_buf_2d.buf =
-      cpi->unscaled_last_source->y_buffer + src_yoffset;
-  unscaled_last_source_buf_2d.stride = cpi->unscaled_last_source->y_stride;
-  int motion_error;
-  int raw_motion_error;
-  fused_prediction_errors(bitdepth, bsize, &x->plane[0].src,
-                          &xd->plane[0].pre[0], &unscaled_last_source_buf_2d,
-                          &motion_error, &raw_motion_error);
+  // The 0,0 motion errors were computed ahead of the row wait from explicit
+  // immutable views; consume them here in macroblock order.
+  int motion_error = motion_error_in;
+  const int raw_motion_error = raw_motion_error_in;
   raw_motion_err_list[raw_motion_err_counts] = raw_motion_error;
   *raw_motion_err_sum += raw_motion_error;
 
@@ -1219,6 +1241,25 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   av2_setup_src_planes(x, cpi->source, mb_row << FP_MIB_SIZE_LOG2,
                        tile->mi_col_start, num_planes, NULL);
 
+  const int fp_inter_pass = !frame_is_intra_only(cm);
+  FirstPassZeroMotionErrors zero_motion_errors[FP_ZERO_MOTION_RUN];
+  int next_zero_motion_col = 0;
+  uint16_t *const src_row_buf = x->plane[0].src.buf;
+  const int src_row_stride = x->plane[0].src.stride;
+  uint16_t *const last_row_buf =
+      (fp_inter_pass && last_frame != NULL)
+          ? last_frame->y_buffer + recon_yoffset
+          : NULL;
+  const int last_row_stride = last_frame != NULL ? last_frame->y_stride : 0;
+  uint16_t *const unscaled_row_buf =
+      (fp_inter_pass && cpi->unscaled_last_source != NULL)
+          ? cpi->unscaled_last_source->y_buffer + src_yoffset
+          : NULL;
+  const int unscaled_row_stride =
+      cpi->unscaled_last_source != NULL
+          ? cpi->unscaled_last_source->y_stride
+          : 0;
+
   // Fix - zero the 16x16 block first. This ensures correct this_intra_error for
   // block sizes smaller than 16x16.
   av2_zero_array(x->plane[0].src_diff, 256);
@@ -1227,6 +1268,21 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
        mi_col += FP_MIB_SIZE) {
     int mb_col = mi_col >> FP_MIB_SIZE_LOG2;
     int mb_col_in_tile = mb_col - mb_col_start;
+
+    if (fp_inter_pass) {
+      const int prefetch_end =
+          AVMMIN(mb_col_in_tile + FP_ZERO_MOTION_RUN, mb_cols_in_tile);
+      while (next_zero_motion_col < prefetch_end) {
+        const int pf_col_in_tile = next_zero_motion_col++;
+        const int pf_offset = pf_col_in_tile * fp_block_size_width;
+        firstpass_zero_motion_errors(
+            cpi, td, mb_row, mb_col_start + pf_col_in_tile,
+            src_row_buf + pf_offset, src_row_stride,
+            last_row_buf + pf_offset, last_row_stride,
+            unscaled_row_buf + pf_offset, unscaled_row_stride,
+            &zero_motion_errors[pf_col_in_tile % FP_ZERO_MOTION_RUN]);
+      }
+    }
 
     (*(enc_row_mt->sync_read_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile);
 
@@ -1238,13 +1294,16 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
         cpi, td, this_frame, tile, mb_row, mb_col, recon_yoffset,
         recon_uvoffset, fp_block_size, qindex, mb_stats);
 
-    if (!frame_is_intra_only(cm)) {
+    if (fp_inter_pass) {
+      const FirstPassZeroMotionErrors *const zm =
+          &zero_motion_errors[mb_col_in_tile % FP_ZERO_MOTION_RUN];
       const int this_inter_error = firstpass_inter_prediction(
           cpi, td, last_frame, golden_frame, alt_ref_frame, mb_row, mb_col,
-          recon_yoffset, recon_uvoffset, src_yoffset, alt_ref_frame_yoffset,
-          fp_block_size, this_intra_error, raw_motion_err_counts,
-          raw_motion_err_list, &raw_motion_err_sum, &best_ref_mv, &last_mv,
-          mb_stats, &fp_search_cache);
+          recon_yoffset, recon_uvoffset, alt_ref_frame_yoffset, fp_block_size,
+          this_intra_error, raw_motion_err_counts,
+          raw_motion_err_list, &raw_motion_err_sum, zm->motion_error,
+          zm->raw_motion_error, &best_ref_mv, &last_mv, mb_stats,
+          &fp_search_cache);
       if (mb_col_in_tile == 0) {
         *first_top_mv = last_mv;
       }

@@ -537,14 +537,36 @@ typedef struct EncLfDispatch {
   int jobs_enqueued;
   int jobs_vertical;
   int num_workers;
+  int mib_size_log2;
+  int sb_cols;
+  int terminal_progress;
   _Alignas(128) int cursor;
+  _Alignas(128) int hcursor;
 } EncLfDispatch;
 
+static INLINE int lf_enc_producer_row_done(const EncLfDispatch *dispatch,
+                                           int plane, int row) {
+  const AV2LfSync *const lf_sync = dispatch->lf_sync;
+  const int progress = __atomic_load_n(
+      &lf_sync->enc_sync[plane][row].progress, __ATOMIC_ACQUIRE);
+  return progress >= dispatch->terminal_progress;
+}
+
+static INLINE int lf_enc_horz_job_ready(const EncLfDispatch *dispatch,
+                                        int roster_idx) {
+  const AV2LfMTInfo *const job = &dispatch->job_queue[roster_idx];
+  const int row = job->mi_row >> dispatch->mib_size_log2;
+  if (!lf_enc_producer_row_done(dispatch, job->plane, row)) return 0;
+  if (row > 0 && !lf_enc_producer_row_done(dispatch, job->plane, row - 1))
+    return 0;
+  return 1;
+}
+
 // Encoder-private ticket dispatch: jobs are immutable once published, so
-// workers claim unique indices with relaxed atomics and a bounds check. Two
-// consecutive vertical jobs may be claimed together while enough unclaimed
-// vertical work remains to keep other workers producing rows; horizontal jobs
-// are always claimed alone.
+// workers claim unique indices with relaxed atomics and a bounds check. Ready
+// horizontal rows may be released before the vertical roster is exhausted;
+// vertical claims still batch consecutive jobs while enough unclaimed vertical
+// work remains to keep other workers producing rows.
 static AV2LfMTInfo *get_lf_job_info_enc(EncLfDispatch *dispatch, int *job_dir,
                                         AV2LfMTInfo **second_job) {
   AV2LfMTInfo *cur_job_info = NULL;
@@ -553,20 +575,46 @@ static AV2LfMTInfo *get_lf_job_info_enc(EncLfDispatch *dispatch, int *job_dir,
 
 #if CONFIG_MULTITHREAD
   const int pass_len = dispatch->jobs_vertical;
-  const int enqueued = dispatch->jobs_enqueued;
+  const int num_workers = AVMMAX(dispatch->num_workers, 1);
+  if (pass_len <= 0) return NULL;
+
+  // Release a ready horizontal row while vertical producers are still
+  // running. Horizontal claims stay in roster order.
+  for (;;) {
+    int h = __atomic_load_n(&dispatch->hcursor, __ATOMIC_RELAXED);
+    if (h >= pass_len || !lf_enc_horz_job_ready(dispatch, h)) break;
+    if (__atomic_compare_exchange_n(&dispatch->hcursor, &h, h + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      cur_job_info = dispatch->job_queue + h;
+      *job_dir = 1;
+      return cur_job_info;
+    }
+  }
+
+  // Claim the next vertical roster ticket (optionally a pair).
   for (;;) {
     int idx = __atomic_load_n(&dispatch->cursor, __ATOMIC_RELAXED);
-    if (idx >= enqueued) break;
+    if (idx >= pass_len) break;
     int batch = 1;
-    const int num_workers = AVMMAX(dispatch->num_workers, 1);
     if (idx + 1 < pass_len && pass_len - idx >= 2 * num_workers) batch = 2;
     if (__atomic_compare_exchange_n(&dispatch->cursor, &idx, idx + batch, 0,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-      const int dir = idx >= pass_len;
-      const int roster_idx = dir ? idx - pass_len : idx;
-      cur_job_info = dispatch->job_queue + roster_idx;
-      *job_dir = dir;
+      cur_job_info = dispatch->job_queue + idx;
+      *job_dir = 0;
       if (batch == 2) *second_job = dispatch->job_queue + idx + 1;
+      return cur_job_info;
+    }
+  }
+
+  // Vertical roster exhausted: claim the next horizontal row in order. Rows
+  // whose producers are not finished yet keep the checkpoint wait path.
+  for (;;) {
+    int h = __atomic_load_n(&dispatch->hcursor, __ATOMIC_RELAXED);
+    if (h >= pass_len) break;
+    if (__atomic_compare_exchange_n(&dispatch->hcursor, &h, h + 1, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      cur_job_info = dispatch->job_queue + h;
+      *job_dir = 1;
       break;
     }
   }
@@ -814,12 +862,19 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
                   enc_mode);
   EncLfDispatch dispatch;
   if (enc_mode) {
+    const int enc_sb_cols =
+        ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >>
+        mib_size_log2;
     dispatch.lf_sync = lf_sync;
     dispatch.job_queue = lf_sync->job_queue;
     dispatch.jobs_enqueued = lf_sync->jobs_enqueued;
     dispatch.jobs_vertical = lf_sync->jobs_vertical;
     dispatch.num_workers = num_workers;
+    dispatch.mib_size_log2 = mib_size_log2;
+    dispatch.sb_cols = enc_sb_cols;
+    dispatch.terminal_progress = enc_sb_cols + lf_sync->sync_range;
     dispatch.cursor = 0;
+    dispatch.hcursor = 0;
   }
 
   // Set up loopfilter thread data.

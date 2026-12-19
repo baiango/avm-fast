@@ -544,11 +544,18 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
   assert(cur_tile_id != -1);
 
   int end_of_frame = 0;
+  int completed_tile_id = -1;
   while (1) {
     int current_mi_row = -1;
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(enc_row_mt_mutex_);
 #endif
+    // Retire the row just encoded and claim the next one in one critical
+    // section, including the final no-work visit.
+    if (completed_tile_id >= 0) {
+      cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
+      completed_tile_id = -1;
+    }
     if (!get_next_job(&cpi->tile_data[cur_tile_id], &current_mi_row,
                       FP_MIB_SIZE)) {
       // No jobs are available for the current tile. Query for the status of
@@ -562,20 +569,13 @@ static int fp_enc_row_mt_worker_hook(void *arg1, void *unused) {
     if (end_of_frame == 1) break;
 
     TileDataEnc *const this_tile = &cpi->tile_data[cur_tile_id];
-    AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
     ThreadData *td = thread_data->td;
 
     assert(current_mi_row != -1 &&
            current_mi_row <= this_tile->tile_info.mi_row_end);
 
     av2_first_pass_row(cpi, td, this_tile, current_mi_row >> FP_MIB_SIZE_LOG2);
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(enc_row_mt_mutex_);
-#endif
-    row_mt_sync->num_threads_working--;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_unlock(enc_row_mt_mutex_);
-#endif
+    completed_tile_id = cur_tile_id;
   }
 
   return 1;

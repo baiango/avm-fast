@@ -8737,16 +8737,23 @@ static AVM_INLINE void collect_single_states(const AV2_COMMON *const cm,
                                           mbmi->ref_frame, this_mode, 0);
   assert(!has_second_drl(mbmi));
   if (mbmi->use_amvd) return;
-  // Simple rd
+  // Simple and modelled rd over the same DRL range.
   int64_t simple_rd =
       get_mode_rd_slice(search_state->simple_rd,
                         search_state->simple_rd_valid, this_mode, 0, ref_frame);
+  int64_t modelled_rd = get_mode_rd_slice(
+      search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
+      0, ref_frame);
   for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
-    const int64_t rd =
+    const int64_t rd_s =
         get_mode_rd_slice(search_state->simple_rd,
                           search_state->simple_rd_valid, this_mode, ref_mv_idx,
                           ref_frame);
-    if (rd < simple_rd) simple_rd = rd;
+    if (rd_s < simple_rd) simple_rd = rd_s;
+    const int64_t rd_m = get_mode_rd_slice(
+        search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
+        ref_mv_idx, ref_frame);
+    if (rd_m < modelled_rd) modelled_rd = rd_m;
   }
 
   // Insertion sort of single_state
@@ -8757,17 +8764,6 @@ static AVM_INLINE void collect_single_states(const AV2_COMMON *const cm,
     state_s[j] = state_s[j - 1];
   state_s[j] = this_state_s;
   search_state->single_state_cnt[dir][mode_offset]++;
-
-  // Modelled rd
-  int64_t modelled_rd = get_mode_rd_slice(
-      search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
-      0, ref_frame);
-  for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
-    const int64_t rd = get_mode_rd_slice(
-        search_state->modelled_rd, search_state->modelled_rd_valid, this_mode,
-        ref_mv_idx, ref_frame);
-    if (rd < modelled_rd) modelled_rd = rd;
-  }
 
   // Insertion sort of single_state_modelled
   const SingleInterModeState this_state_m = { modelled_rd, ref_frame, 1 };

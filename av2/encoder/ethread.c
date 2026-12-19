@@ -76,14 +76,15 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 
 // Row progress counters are written by one row's workers while the next row's
 // workers poll them; give each row isolated 128-byte slots to avoid false
-// sharing. Line 0 holds the published completed-column counter (word 0) plus
-// the wait registration (word 2: threshold, word 3: fallback waiters). Line 1
-// holds the row consumer's cached safe-through frontier, which is private to
-// the consumer and must not invalidate the producer's progress line.
+// sharing. Line 0 holds the published completed-column counter. Line 1 holds
+// the row consumer's cached safe-through frontier, which is private to the
+// consumer and must not invalidate the producer's progress line. Line 2 holds
+// the wait registration (word 0: threshold, word 1: fallback waiters) written
+// by waiting consumers, away from the producer's progress stores.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
-#define ROW_MT_SYNC_LINES_PER_ROW 2
+#define ROW_MT_SYNC_LINES_PER_ROW 3
 #define ROW_MT_SYNC_ROW_INTS \
   (ROW_MT_SYNC_LINES_PER_ROW * ROW_MT_SYNC_STRIDE_INTS)
 
@@ -128,12 +129,13 @@ static AVM_INLINE int *row_mt_sync_cached_safe_cols(
 
 static AVM_INLINE int *row_mt_sync_wait_threshold(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
-  return row_mt_sync_finished_cols(row_mt_sync, row) + 2;
+  return row_mt_sync_finished_cols(row_mt_sync, row) +
+         2 * ROW_MT_SYNC_STRIDE_INTS;
 }
 
 static AVM_INLINE int *row_mt_sync_fallback_waiters(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
-  return row_mt_sync_finished_cols(row_mt_sync, row) + 3;
+  return row_mt_sync_wait_threshold(row_mt_sync, row) + 1;
 }
 
 #if defined(__APPLE__)

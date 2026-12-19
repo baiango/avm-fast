@@ -1097,6 +1097,92 @@ static void ccso_derive_src_info_and_class_err(AV2_COMMON *cm, CcsoCtx *ctx,
 // accumulated for every filter unit: the per-candidate filter-unit skip is
 // applied when the coarser level is derived, so the fine histogram only
 // depends on the picture and is shared by all BO candidates of the plane.
+typedef struct {
+  const AV2_COMMON *cm;
+  CcsoCtx *ctx;
+  MACROBLOCKD *xd;
+  int shift_bits;
+  int num_rows;
+  int num_fb_h;
+  int pic_width;
+  int pic_height;
+  int y_uv_hscale;
+  int y_uv_vscale;
+  int blk_log2_x;
+  int blk_log2_y;
+  int blk_size_x;
+  int blk_size_y;
+  int unit_size_x;
+  int unit_size_y;
+  const uint16_t *src_y_base;
+} CcsoBoFineArg;
+
+static void ccso_pre_compute_class_err_bo_fine_rows(void *argp, int worker,
+                                                    int nthreads) {
+  const CcsoBoFineArg *arg = (const CcsoBoFineArg *)argp;
+  const AV2_COMMON *cm = arg->cm;
+  CcsoCtx *ctx = arg->ctx;
+  const int shift_bits = arg->shift_bits;
+  const int ccso_stride = ctx->ccso_stride;
+  const int ccso_stride_ext = ctx->ccso_stride_ext;
+  const int stats_stride = ctx->stats_stride;
+  const int scaled_ext_stride = (ccso_stride_ext << arg->y_uv_vscale);
+  const int r0 = (int)(((int64_t)arg->num_rows * worker) / nthreads);
+  const int r1 = (int)(((int64_t)arg->num_rows * (worker + 1)) / nthreads);
+  for (int r = r0; r < r1; ++r) {
+    const int y = r * arg->blk_size_y;
+    const int y_end = AVMMIN(arg->pic_height - y, arg->blk_size_y);
+    for (int c = 0; c < arg->num_fb_h; ++c) {
+      const int x = c * arg->blk_size_x;
+      const int fb = r * arg->num_fb_h + c;
+      const int x_end = AVMMIN(arg->pic_width - x, arg->blk_size_x);
+      for (int band = 0; band < CCSO_BAND_NUM; ++band) {
+        ctx->bo_fine_err_slab[band * stats_stride + fb] = 0;
+        ctx->bo_fine_cnt_slab[band * stats_stride + fb] = 0;
+      }
+      for (int unit_y = 0; unit_y < y_end; unit_y += arg->unit_size_y) {
+        const int y_abs = y + unit_y;
+        const uint16_t *ref_row =
+            ctx->ccso_cm.org_uv + (int64_t)y_abs * ccso_stride;
+        const uint16_t *dst_row =
+            ctx->ccso_cm.rec_uv + (int64_t)y_abs * ccso_stride;
+        const uint16_t *src_row =
+            arg->src_y_base +
+            ((int64_t)y_abs << arg->y_uv_vscale) * ccso_stride_ext;
+        for (int unit_x = 0; unit_x < x_end; unit_x += arg->unit_size_x) {
+          const int y_end_unit =
+              AVMMIN(arg->pic_height - y_abs, arg->unit_size_y);
+          const int x_end_unit =
+              AVMMIN(arg->pic_width - x - unit_x, arg->unit_size_x);
+          const int mbmi_idx = get_mi_grid_idx(
+              &cm->mi_params,
+              y_abs >> (MI_SIZE_LOG2 - arg->y_uv_vscale),
+              (x + unit_x) >> (MI_SIZE_LOG2 - arg->y_uv_hscale));
+          if (cm->bru.enabled &&
+              cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
+                  BRU_ACTIVE_SB) {
+            continue;
+          }
+          for (int y_start = 0; y_start < y_end_unit; y_start++) {
+            const uint16_t *ref_unit = ref_row + (int64_t)y_start * ccso_stride;
+            const uint16_t *dst_unit = dst_row + (int64_t)y_start * ccso_stride;
+            const uint16_t *src_y_unit =
+                src_row + (int64_t)y_start * scaled_ext_stride;
+            for (int x_start = 0; x_start < x_end_unit; x_start++) {
+              const int x_pos = x + unit_x + x_start;
+              const int band_num =
+                  src_y_unit[x_pos << arg->y_uv_hscale] >> shift_bits;
+              ctx->bo_fine_err_slab[band_num * stats_stride + fb] +=
+                  ref_unit[x_pos] - dst_unit[x_pos];
+              ctx->bo_fine_cnt_slab[band_num * stats_stride + fb]++;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 static void ccso_pre_compute_class_err_bo_fine(const AV2_COMMON *cm,
                                                CcsoCtx *ctx, MACROBLOCKD *xd) {
   CcsoCtxCommon *s = &ctx->ccso_cm;
@@ -1104,75 +1190,44 @@ static void ccso_pre_compute_class_err_bo_fine(const AV2_COMMON *cm,
       cm->seq_params.bit_depth - avm_ceil_log2(CCSO_BAND_NUM);
   const int pic_height = xd->plane[s->plane].dst.height;
   const int pic_width = xd->plane[s->plane].dst.width;
-  const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
-  const int y_uv_vscale = xd->plane[s->plane].subsampling_y;
-  const uint16_t *src_y = s->ext_rec_y;
-  const uint16_t *ref = s->org_uv;
-  const uint16_t *dst = s->rec_uv;
   const int blk_log2_y = s->log2_filter_unit_size_y;
   const int blk_log2_x = s->log2_filter_unit_size_x;
   const int blk_size_y = 1 << blk_log2_y;
   const int blk_size_x = 1 << blk_log2_x;
-  const int scaled_ext_stride = (ctx->ccso_stride_ext << y_uv_vscale);
   const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
-  const int unit_size_x = 1 << unit_log2_x;
   const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
-  const int unit_size_y = 1 << unit_log2_y;
-  int fb_idx = 0;
-
-  src_y += CCSO_PADDING_SIZE * ctx->ccso_stride_ext + CCSO_PADDING_SIZE;
-  av2_zero_array(ctx->bo_fine_err_slab,
-                 CCSO_BAND_NUM * ctx->stats_stride);
-  av2_zero_array(ctx->bo_fine_cnt_slab,
-                 CCSO_BAND_NUM * ctx->stats_stride);
-  for (int y = 0; y < pic_height; y += blk_size_y) {
-    for (int x = 0; x < pic_width; x += blk_size_x) {
-      fb_idx++;
-      const int y_end = AVMMIN(pic_height - y, blk_size_y);
-      const int x_end = AVMMIN(pic_width - x, blk_size_x);
-      const uint16_t *ref_unit = ref;
-      const uint16_t *dst_unit = dst;
-      const uint16_t *src_y_unit = src_y;
-      for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
-        for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
-          const int y_end_unit = AVMMIN(pic_height - y - unit_y, unit_size_y);
-          const int x_end_unit = AVMMIN(pic_width - x - unit_x, unit_size_x);
-          const int mbmi_idx = get_mi_grid_idx(
-              &cm->mi_params, (y + unit_y) >> (MI_SIZE_LOG2 - y_uv_vscale),
-              (x + unit_x) >> (MI_SIZE_LOG2 - y_uv_hscale));
-          if (cm->bru.enabled &&
-              cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
-                  BRU_ACTIVE_SB) {
-            continue;
-          }
-          for (int y_start = 0; y_start < y_end_unit; y_start++) {
-            for (int x_start = 0; x_start < x_end_unit; x_start++) {
-              const int x_pos = x + unit_x + x_start;
-              const int band_num =
-                  src_y_unit[x_pos << y_uv_hscale] >> shift_bits;
-              ctx->bo_fine_err_slab[band_num * ctx->stats_stride + fb_idx - 1] +=
-                  ref_unit[x_pos] - dst_unit[x_pos];
-              ctx->bo_fine_cnt_slab[band_num * ctx->stats_stride + fb_idx - 1]++;
-            }
-            ref_unit += ctx->ccso_stride;
-            dst_unit += ctx->ccso_stride;
-            src_y_unit += scaled_ext_stride;
-          }
-          ref_unit -= ctx->ccso_stride * y_end_unit;
-          dst_unit -= ctx->ccso_stride * y_end_unit;
-          src_y_unit -= scaled_ext_stride * y_end_unit;
-        }
-
-        // move to next unit (sb) row
-        ref_unit += unit_size_y * ctx->ccso_stride;
-        dst_unit += unit_size_y * ctx->ccso_stride;
-        src_y_unit += unit_size_y * scaled_ext_stride;
-      }
+  const int num_rows = (pic_height + blk_size_y - 1) >> blk_log2_y;
+  const int num_fb_h = (pic_width + blk_size_x - 1) >> blk_log2_x;
+  const int num_fus = num_rows * num_fb_h;
+  const int stats_stride = ctx->stats_stride;
+  for (int band = 0; band < CCSO_BAND_NUM; ++band) {
+    for (int fb = AVMMIN(num_fus, stats_stride); fb < stats_stride; ++fb) {
+      ctx->bo_fine_err_slab[band * stats_stride + fb] = 0;
+      ctx->bo_fine_cnt_slab[band * stats_stride + fb] = 0;
     }
-    ref += (ctx->ccso_stride << blk_log2_y);
-    dst += (ctx->ccso_stride << blk_log2_y);
-    src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale));
   }
+  CcsoBoFineArg arg = {
+    cm,
+    ctx,
+    xd,
+    shift_bits,
+    num_rows,
+    num_fb_h,
+    pic_width,
+    pic_height,
+    xd->plane[s->plane].subsampling_x,
+    xd->plane[s->plane].subsampling_y,
+    blk_log2_x,
+    blk_log2_y,
+    blk_size_x,
+    blk_size_y,
+    1 << unit_log2_x,
+    1 << unit_log2_y,
+    s->ext_rec_y + CCSO_PADDING_SIZE * ctx->ccso_stride_ext +
+        CCSO_PADDING_SIZE,
+  };
+  ccso_lfmt_init(ctx);
+  ccso_lfmt_run(ctx, ccso_pre_compute_class_err_bo_fine_rows, &arg);
 }
 
 // pre compute classes for band offset only option

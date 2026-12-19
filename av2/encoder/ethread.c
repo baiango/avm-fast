@@ -1365,9 +1365,31 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   dst->rd_model = src->rd_model;
   dst->inter_modes_info = src->inter_modes_info;
   memcpy(dst->comp_rd_stats, src->comp_rd_stats, sizeof(dst->comp_rd_stats));
-  dst->comp_rd_stats_idx = src->comp_rd_stats_idx;
-  memcpy(dst->comp_rd_stats_buckets, src->comp_rd_stats_buckets,
-         sizeof(dst->comp_rd_stats_buckets));
+  // COMP_RD_STATS entries are only consulted through the live bucket links or
+  // indices below comp_rd_stats_idx. Copy that populated prefix and all bucket
+  // links; fall back to the full table if a link or index points outside it.
+  {
+    const int idx = src->comp_rd_stats_idx;
+    int prefix_ok = (idx >= 0 && idx <= MAX_COMP_RD_STATS);
+    if (prefix_ok) {
+      const uint64_t above =
+          (idx >= MAX_COMP_RD_STATS) ? 0 : (~(uint64_t)0 << idx);
+      for (int b = 0; b < COMP_RD_STATS_BUCKETS; ++b) {
+        if (src->comp_rd_stats_buckets[b] & above) {
+          prefix_ok = 0;
+          break;
+        }
+      }
+    }
+    dst->comp_rd_stats_idx = idx;
+    memcpy(dst->comp_rd_stats_buckets, src->comp_rd_stats_buckets,
+           sizeof(dst->comp_rd_stats_buckets));
+    const int copy_count = prefix_ok ? idx : MAX_COMP_RD_STATS;
+    if (copy_count > 0) {
+      memcpy(dst->comp_rd_stats, src->comp_rd_stats,
+             (size_t)copy_count * sizeof(*dst->comp_rd_stats));
+    }
+  }
   // The inter-intra luma predictor cache is only consulted when its validity
   // mask is nonzero, and build_interintra_intra_pred_cached() short-circuits on
   // validity before reading the identity fields or pixels. When the seed is

@@ -374,54 +374,167 @@ static void compute_tmvp_mi_info(const AV2_COMMON *cm, int *mvs_rows,
   *sb_tmvp_size = (mf_sb_size >> TMVP_MI_SZ_LOG2);
 }
 
+#define DIV_SHIFT_BITS 16
+static void tip_fill_motion_field_holes_sb(
+    AV2_COMMON *cm, int sample, int start_row, int end_row, int start_col,
+    int end_col) {
+  const int dirs[4][2] = { { -1, 0 }, { 0, -1 }, { 1, 0 }, { 0, 1 } };
+  int fill_sb_all_valid = 1;
+  for (int row = start_row; row < end_row && fill_sb_all_valid;
+       row += sample) {
+    for (int col = start_col; col < end_col; col += sample) {
+      if (cm->tpl_mvs_rows[row][col].mfmv0.as_int == INVALID_MV) {
+        fill_sb_all_valid = 0;
+        break;
+      }
+    }
+  }
+  if (fill_sb_all_valid) return;
+  for (int row = start_row; row < end_row; row += sample) {
+    for (int col = start_col; col < end_col; col += sample) {
+      const TPL_MV_REF *cur_tpl_mvs = cm->tpl_mvs_rows[row] + col;
+      if (cur_tpl_mvs->mfmv0.as_int != INVALID_MV) {
+        for (int dir = 0; dir < 4; ++dir) {
+          const int neighbor_row = row + dirs[dir][0] * sample;
+          const int neighbor_col = col + dirs[dir][1] * sample;
+          if (neighbor_row >= start_row && neighbor_row < end_row &&
+              neighbor_col >= start_col && neighbor_col < end_col &&
+              cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int ==
+                  INVALID_MV) {
+            cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int =
+                cur_tpl_mvs->mfmv0.as_int;
+            cm->tpl_mvs_rows[neighbor_row][neighbor_col].ref_frame_offset =
+                cur_tpl_mvs->ref_frame_offset;
+          }
+        }
+      }
+    }
+  }
+}
+
 static void tip_fill_motion_field_holes(AV2_COMMON *cm) {
   int mvs_rows = 0;
   int mvs_cols = 0;
   int mvs_stride = 0;
   int sb_tmvp_size = 0;
   assert(cm->tmvp_sample_step > 0);
-  int sample = cm->tmvp_sample_step;
+  const int sample = cm->tmvp_sample_step;
 
   compute_tmvp_mi_info(cm, &mvs_rows, &mvs_cols, &mvs_stride, &sb_tmvp_size);
-
-  const int dirs[4][2] = { { -1, 0 }, { 0, -1 }, { 1, 0 }, { 0, 1 } };
   for (int sb_row = 0; sb_row < mvs_rows; sb_row += sb_tmvp_size) {
     const int start_row = sb_row;
     const int end_row = AVMMIN(sb_row + sb_tmvp_size, mvs_rows);
     for (int sb_col = 0; sb_col < mvs_cols; sb_col += sb_tmvp_size) {
       const int start_col = sb_col;
       const int end_col = AVMMIN(sb_col + sb_tmvp_size, mvs_cols);
-      int fill_sb_all_valid = 1;
-      for (int row = start_row; row < end_row && fill_sb_all_valid;
-           row += sample) {
-        for (int col = start_col; col < end_col; col += sample) {
-          if (cm->tpl_mvs_rows[row][col].mfmv0.as_int == INVALID_MV) {
-            fill_sb_all_valid = 0;
-            break;
-          }
+      tip_fill_motion_field_holes_sb(cm, sample, start_row, end_row, start_col,
+                                     end_col);
+    }
+  }
+}
+
+static void tip_blk_average_filter_mv_sb(AV2_COMMON *cm, int sample,
+                                         int start_row, int end_row,
+                                         int start_col, int end_col) {
+  // Avoid the division operation. Maximum 5 MVs would be used for MV smoothing.
+  // weight_div_mult[i] where i is the number of MVs are available.
+  // The value of weight_div_mult[i] is to implement 1/i without division with
+  // the shift of (weight_div_mult[i] >> 16)
+  const int weight_div_mult[6] = { 0, 65536, 32768, 21845, 16384, 13107 };
+  int_mv row_out[2][MAX_SB_TMVP_SIZE];
+  int cur_out = 0;
+  int prev_out = -1;
+  int prev_row = -1;
+  for (int row = start_row; row < end_row; row += sample) {
+    const int i0 = row - sample;
+    const int i1 = row + sample;
+    int_mv *const out = row_out[cur_out];
+    for (int col = start_col; col < end_col;) {
+#if defined(__ARM_NEON)
+      if (sample == 1 && col > start_col && col + 4 < end_col &&
+          i0 >= start_row && i1 < end_row) {
+        if (tip_filter_five_neighbor_vec(cm, row, i0, i1, col, out,
+                                         col - start_col)) {
+          col += 4;
+          continue;
         }
       }
-      if (fill_sb_all_valid) continue;
-      for (int row = start_row; row < end_row; row += sample) {
-        for (int col = start_col; col < end_col; col += sample) {
-          const TPL_MV_REF *cur_tpl_mvs = cm->tpl_mvs_rows[row] + col;
-          if (cur_tpl_mvs->mfmv0.as_int != INVALID_MV) {
-            for (int dir = 0; dir < 4; ++dir) {
-              const int neighbor_row = row + dirs[dir][0] * sample;
-              const int neighbor_col = col + dirs[dir][1] * sample;
-              if (neighbor_row >= start_row && neighbor_row < end_row &&
-                  neighbor_col >= start_col && neighbor_col < end_col &&
-                  cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int ==
-                      INVALID_MV) {
-                cm->tpl_mvs_rows[neighbor_row][neighbor_col].mfmv0.as_int =
-                    cur_tpl_mvs->mfmv0.as_int;
-                cm->tpl_mvs_rows[neighbor_row][neighbor_col].ref_frame_offset =
-                    cur_tpl_mvs->ref_frame_offset;
-              }
-            }
-          }
+#endif
+      const int j0 = col - sample;
+      const int j1 = col + sample;
+      int weights = 0;
+      int sum_mv_row = 0;
+      int sum_mv_col = 0;
+      if (cm->tpl_mvs_rows[row][col].mfmv0.as_int != INVALID_MV) {
+        weights++;
+        sum_mv_row += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.row;
+        sum_mv_col += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.col;
+      }
+
+      if (i0 >= start_row) {
+        if (cm->tpl_mvs_rows[i0][col].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.col;
         }
       }
+
+      if (i1 < end_row) {
+        if (cm->tpl_mvs_rows[i1][col].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.col;
+        }
+      }
+
+      if (j0 >= start_col) {
+        if (cm->tpl_mvs_rows[row][j0].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.col;
+        }
+      }
+
+      if (j1 < end_col) {
+        if (cm->tpl_mvs_rows[row][j1].mfmv0.as_int != INVALID_MV) {
+          weights++;
+          sum_mv_row += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.row;
+          sum_mv_col += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.col;
+        }
+      }
+
+      const int col_offset = col - start_col;
+      if (weights) {
+        const int scale_factor = weight_div_mult[weights];
+        const int64_t scale_mv_row = (int64_t)sum_mv_row * scale_factor;
+        const int64_t scale_mv_col = (int64_t)sum_mv_col * scale_factor;
+        out[col_offset].as_mv.row =
+            (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_row,
+                                                            DIV_SHIFT_BITS);
+        out[col_offset].as_mv.col =
+            (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_col,
+                                                            DIV_SHIFT_BITS);
+      } else {
+        out[col_offset].as_int = INVALID_MV;
+      }
+      col += sample;
+    }
+    if (prev_out >= 0) {
+      const int_mv *const prev = row_out[prev_out];
+      for (int col = start_col; col < end_col; col += sample) {
+        cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
+            prev[col - start_col].as_int;
+      }
+    }
+    prev_out = cur_out;
+    prev_row = row;
+    cur_out ^= 1;
+  }
+  if (prev_out >= 0) {
+    const int_mv *const prev = row_out[prev_out];
+    for (int col = start_col; col < end_col; col += sample) {
+      cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
+          prev[col - start_col].as_int;
     }
   }
 }
@@ -432,120 +545,41 @@ static void tip_blk_average_filter_mv(AV2_COMMON *cm) {
   int mvs_stride = 0;
   int sb_tmvp_size = 0;
   assert(cm->tmvp_sample_step > 0);
-  int sample = cm->tmvp_sample_step;
+  const int sample = cm->tmvp_sample_step;
 
   compute_tmvp_mi_info(cm, &mvs_rows, &mvs_cols, &mvs_stride, &sb_tmvp_size);
-
-#define DIV_SHIFT_BITS 16
-  // Avoid the division operation. Maximum 5 MVs would be used for MV smoothing.
-  // weight_div_mult[i] where i is the number of MVs are available.
-  // The value of weight_div_mult[i] is to implement 1/i without division with
-  // the shift of (weight_div_mult[i] >> 16)
-  const int weight_div_mult[6] = { 0, 65536, 32768, 21845, 16384, 13107 };
   for (int sb_row = 0; sb_row < mvs_rows; sb_row += sb_tmvp_size) {
     const int start_row = sb_row;
     const int end_row = AVMMIN(sb_row + sb_tmvp_size, mvs_rows);
     for (int sb_col = 0; sb_col < mvs_cols; sb_col += sb_tmvp_size) {
       const int start_col = sb_col;
       const int end_col = AVMMIN(sb_col + sb_tmvp_size, mvs_cols);
-      int_mv row_out[2][MAX_SB_TMVP_SIZE];
-      int cur_out = 0;
-      int prev_out = -1;
-      int prev_row = -1;
-      for (int row = start_row; row < end_row; row += sample) {
-        const int i0 = row - sample;
-        const int i1 = row + sample;
-        int_mv *const out = row_out[cur_out];
-        for (int col = start_col; col < end_col;) {
-#if defined(__ARM_NEON)
-          if (sample == 1 && col > start_col && col + 4 < end_col &&
-              i0 >= start_row && i1 < end_row) {
-            if (tip_filter_five_neighbor_vec(cm, row, i0, i1, col, out,
-                                             col - sb_col)) {
-              col += 4;
-              continue;
-            }
-          }
-#endif
-          const int j0 = col - sample;
-          const int j1 = col + sample;
-          int weights = 0;
-          int sum_mv_row = 0;
-          int sum_mv_col = 0;
-          if (cm->tpl_mvs_rows[row][col].mfmv0.as_int != INVALID_MV) {
-            weights++;
-            sum_mv_row += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.row;
-            sum_mv_col += cm->tpl_mvs_rows[row][col].mfmv0.as_mv.col;
-          }
-
-          if (i0 >= start_row) {
-            if (cm->tpl_mvs_rows[i0][col].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[i0][col].mfmv0.as_mv.col;
-            }
-          }
-
-          if (i1 < end_row) {
-            if (cm->tpl_mvs_rows[i1][col].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[i1][col].mfmv0.as_mv.col;
-            }
-          }
-
-          if (j0 >= start_col) {
-            if (cm->tpl_mvs_rows[row][j0].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[row][j0].mfmv0.as_mv.col;
-            }
-          }
-
-          if (j1 < end_col) {
-            if (cm->tpl_mvs_rows[row][j1].mfmv0.as_int != INVALID_MV) {
-              weights++;
-              sum_mv_row += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.row;
-              sum_mv_col += cm->tpl_mvs_rows[row][j1].mfmv0.as_mv.col;
-            }
-          }
-
-          const int col_offset = col - sb_col;
-          if (weights) {
-            const int scale_factor = weight_div_mult[weights];
-            const int64_t scale_mv_row = (int64_t)sum_mv_row * scale_factor;
-            const int64_t scale_mv_col = (int64_t)sum_mv_col * scale_factor;
-            out[col_offset].as_mv.row =
-                (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_row,
-                                                                DIV_SHIFT_BITS);
-            out[col_offset].as_mv.col =
-                (MV_COMP_DATA_TYPE)ROUND_POWER_OF_TWO_SIGNED_64(scale_mv_col,
-                                                                DIV_SHIFT_BITS);
-          } else {
-            out[col_offset].as_int = INVALID_MV;
-          }
-          col += sample;
-        }
-        if (prev_out >= 0) {
-          const int_mv *const prev = row_out[prev_out];
-          for (int col = start_col; col < end_col; col += sample) {
-            cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
-                prev[col - sb_col].as_int;
-          }
-        }
-        prev_out = cur_out;
-        prev_row = row;
-        cur_out ^= 1;
-      }
-      if (prev_out >= 0) {
-        const int_mv *const prev = row_out[prev_out];
-        for (int col = start_col; col < end_col; col += sample) {
-          cm->tpl_mvs_rows[prev_row][col].mfmv0.as_int =
-              prev[col - sb_col].as_int;
-        }
-      }
+      tip_blk_average_filter_mv_sb(cm, sample, start_row, end_row, start_col,
+                                   end_col);
     }
   }
+}
+
+int av2_tip_motion_field_sb_geom(const AV2_COMMON *cm, int *mvs_rows,
+                                 int *mvs_cols, int *sb_tmvp_size) {
+  if (cm == NULL || cm->tmvp_sample_step <= 0 || mvs_rows == NULL ||
+      mvs_cols == NULL || sb_tmvp_size == NULL) {
+    return 0;
+  }
+  int mvs_stride = 0;
+  compute_tmvp_mi_info(cm, mvs_rows, mvs_cols, &mvs_stride, sb_tmvp_size);
+  return *sb_tmvp_size > 0;
+}
+
+void av2_tip_process_motion_field_sb(AV2_COMMON *cm, int start_row,
+                                     int end_row, int start_col,
+                                     int end_col) {
+  const int sample = cm->tmvp_sample_step;
+  if (sample <= 0 || start_row >= end_row || start_col >= end_col) return;
+  tip_fill_motion_field_holes_sb(cm, sample, start_row, end_row, start_col,
+                                 end_col);
+  tip_blk_average_filter_mv_sb(cm, sample, start_row, end_row, start_col,
+                               end_col);
 }
 
 static void tip_config_tip_parameter(AV2_COMMON *cm) {

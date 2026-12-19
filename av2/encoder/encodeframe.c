@@ -1964,6 +1964,10 @@ void av2_tip_scale_motion_field_rows(AV2_COMMON *cm, int blk_row_start,
 int av2_enc_tip_prepare_motion_field(AV2_COMMON *cm);
 void av2_enc_tip_fill_smooth_motion_field(AV2_COMMON *cm);
 void av2_enc_tip_finish_motion_field(AV2_COMMON *cm);
+int av2_tip_motion_field_sb_geom(const AV2_COMMON *cm, int *mvs_rows,
+                                 int *mvs_cols, int *sb_tmvp_size);
+void av2_tip_process_motion_field_sb(AV2_COMMON *cm, int start_row,
+                                     int end_row, int start_col, int end_col);
 
 typedef struct TipWeightSlot {
   AV2_COMMON *cm;
@@ -2267,6 +2271,86 @@ static void tip_scale_motion_field_parallel(AV2_COMP *cpi) {
   }
 }
 
+typedef struct TipFillJob {
+  AV2_COMMON *cm;
+  int sb_rows;
+  int sb_cols;
+  int sb_tmvp_size;
+  int mvs_rows;
+  int mvs_cols;
+  int num_sbs;
+  int next_sb;
+} TipFillJob;
+
+static int tip_fill_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_weight_lfmt_qos();
+  TipFillJob *const job = (TipFillJob *)arg1;
+  for (;;) {
+    const int idx =
+        __atomic_fetch_add(&job->next_sb, 1, __ATOMIC_RELAXED);
+    if (idx >= job->num_sbs) break;
+    const int sb_row_idx = idx / job->sb_cols;
+    const int sb_col_idx = idx - sb_row_idx * job->sb_cols;
+    const int start_row = sb_row_idx * job->sb_tmvp_size;
+    const int end_row = AVMMIN(start_row + job->sb_tmvp_size, job->mvs_rows);
+    const int start_col = sb_col_idx * job->sb_tmvp_size;
+    const int end_col = AVMMIN(start_col + job->sb_tmvp_size, job->mvs_cols);
+    av2_tip_process_motion_field_sb(job->cm, start_row, end_row, start_col,
+                                    end_col);
+  }
+  return 1;
+}
+
+static void tip_fill_smooth_motion_field_parallel(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (!cm->features.allow_tip_hole_fill) return;
+  int mvs_rows = 0;
+  int mvs_cols = 0;
+  int sb_tmvp_size = 0;
+  if (!av2_tip_motion_field_sb_geom(cm, &mvs_rows, &mvs_cols,
+                                    &sb_tmvp_size)) {
+    av2_enc_tip_fill_smooth_motion_field(cm);
+    return;
+  }
+  const int sb_rows = (mvs_rows + sb_tmvp_size - 1) / sb_tmvp_size;
+  const int sb_cols = (mvs_cols + sb_tmvp_size - 1) / sb_tmvp_size;
+  const int num_sbs = sb_rows * sb_cols;
+  const int nthreads = av2_lfmt_num_workers(cpi);
+  AVxWorker *workers = NULL;
+  if (num_sbs > 1 && nthreads > 1) workers = av2_lfmt_pool_get(cpi, nthreads);
+  if (num_sbs <= 1 || nthreads <= 1 || workers == NULL) {
+    av2_enc_tip_fill_smooth_motion_field(cm);
+    return;
+  }
+  TipFillJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.sb_rows = sb_rows;
+  job.sb_cols = sb_cols;
+  job.sb_tmvp_size = sb_tmvp_size;
+  job.mvs_rows = mvs_rows;
+  job.mvs_cols = mvs_cols;
+  job.num_sbs = num_sbs;
+  job.next_sb = 0;
+  const int n_aux = AVMMIN(nthreads - 1, num_sbs - 1);
+  if (n_aux < 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_aux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = tip_fill_worker_hook;
+    worker->data1 = &job;
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  tip_fill_worker_hook(&job, NULL);
+  for (int i = 0; i < n_aux; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "TIP motion-field fill worker failed");
+    }
+  }
+}
+
 static AVM_INLINE void av2_enc_setup_tip_frame(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   cm->tip_global_motion.as_int = 0;
@@ -2281,7 +2365,7 @@ static AVM_INLINE void av2_enc_setup_tip_frame(AV2_COMP *cpi) {
 #endif
       if (av2_enc_tip_prepare_motion_field(cm)) {
         tip_scale_motion_field_parallel(cpi);
-        av2_enc_tip_fill_smooth_motion_field(cm);
+        tip_fill_smooth_motion_field_parallel(cpi);
         av2_enc_tip_finish_motion_field(cm);
         decide_tip_setting_and_setup_tip_frame(cpi);
       }

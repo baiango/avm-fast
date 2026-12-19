@@ -508,6 +508,123 @@ void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
   enc_row_mt->allocated_cdf_update_mode = -1;
 }
 
+#define ROW_MT_MODEL_MAX_TILES 128
+typedef struct RowMtModelTile {
+  int rows;
+  int cols;
+  int capacity;
+} RowMtModelTile;
+
+static int row_mt_model_finish(const RowMtModelTile *spec, int num_tiles,
+                               int num_workers) {
+  int next_row[ROW_MT_MODEL_MAX_TILES];
+  int last_start[ROW_MT_MODEL_MAX_TILES];
+  int owners[ROW_MT_MODEL_MAX_TILES];
+  int worker_free[MAX_NUM_THREADS];
+  int worker_last[MAX_NUM_THREADS];
+  int total_rows = 0;
+  int claimed = 0;
+  int finish_max = 0;
+  const int k_inf = 1 << 28;
+  for (int t = 0; t < num_tiles; t++) {
+    next_row[t] = 0;
+    last_start[t] = 0;
+    owners[t] = 0;
+    total_rows += spec[t].rows;
+  }
+  for (int w = 0; w < num_workers; w++) {
+    worker_free[w] = 0;
+    worker_last[w] = -1;
+  }
+  while (claimed < total_rows) {
+    int wi = -1;
+    int tfree = k_inf;
+    for (int w = 0; w < num_workers; w++) {
+      if (worker_free[w] < tfree) {
+        tfree = worker_free[w];
+        wi = w;
+      }
+    }
+    if (wi < 0 || tfree >= k_inf) return k_inf;
+    if (worker_last[wi] >= 0) {
+      owners[worker_last[wi]]--;
+      worker_last[wi] = -1;
+    }
+    int best = -1;
+    int best_lead = INT_MIN;
+    int best_score = -1;
+    for (int t = 0; t < num_tiles; t++) {
+      if (next_row[t] >= spec[t].rows) continue;
+      if (owners[t] >= spec[t].capacity) continue;
+      int lead;
+      if (next_row[t] == 0) {
+        lead = INT_MAX;
+      } else {
+        const int cols = spec[t].cols;
+        int k = tfree - last_start[t];
+        if (k < 0) k = 0;
+        if (k > cols) k = cols;
+        const int prev_finished = (k <= 0) ? -1 : (k >= cols ? cols + 1 : k - 1);
+        lead = prev_finished - 1;
+      }
+      const int remaining_rows = spec[t].rows - next_row[t];
+      const int score =
+          remaining_rows * spec[t].cols / (owners[t] + 1);
+      if (lead > best_lead || (lead == best_lead && score > best_score)) {
+        best_lead = lead;
+        best_score = score;
+        best = t;
+      }
+    }
+    if (best < 0) {
+      worker_free[wi] = k_inf;
+      continue;
+    }
+    const int cols = spec[best].cols;
+    int start = tfree;
+    if (next_row[best] > 0) {
+      const int dep = last_start[best] + AVMMIN(2, cols);
+      if (dep > start) start = dep;
+    }
+    const int finish = start + cols;
+    last_start[best] = start;
+    next_row[best]++;
+    owners[best]++;
+    claimed++;
+    if (finish > finish_max) finish_max = finish;
+    worker_free[wi] = finish;
+    worker_last[wi] = best;
+  }
+  return finish_max;
+}
+
+static AVM_INLINE int row_mt_active_worker_count(AV2_COMMON *cm,
+                                                 TileDataEnc *tile_data,
+                                                 int max_workers) {
+  const int num_tiles = cm->tiles.cols * cm->tiles.rows;
+  if (max_workers <= 1 || num_tiles > ROW_MT_MODEL_MAX_TILES) return max_workers;
+  RowMtModelTile spec[ROW_MT_MODEL_MAX_TILES];
+  int max_rows = 0;
+  int total_rows = 0;
+  for (int t = 0; t < num_tiles; t++) {
+    const TileInfo *const tile_info = &tile_data[t].tile_info;
+    const int rows = av2_get_sb_rows_in_tile(cm, *tile_info);
+    const int cols = av2_get_sb_cols_in_tile(cm, *tile_info);
+    spec[t].rows = rows;
+    spec[t].cols = cols;
+    spec[t].capacity = AVMMIN((cols + 1) >> 1, rows);
+    if (rows > max_rows) max_rows = rows;
+    total_rows += rows;
+  }
+  if (max_rows > 9 || total_rows > 256) return max_workers;
+  const int target = row_mt_model_finish(spec, num_tiles, max_workers);
+  if (target >= (1 << 28)) return max_workers;
+  for (int n = 1; n < max_workers; n++) {
+    if (row_mt_model_finish(spec, num_tiles, n) == target) return n;
+  }
+  return max_workers;
+}
+
 typedef struct RowMtCodingDispatch {
   int first_tile_id[MAX_NUM_THREADS];
   int first_mi_row[MAX_NUM_THREADS];
@@ -2080,6 +2197,8 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
     create_enc_workers(cpi, mt_info->num_workers);
   }
   num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
+  num_workers =
+      row_mt_active_worker_count(cm, cpi->tile_data, num_workers);
   prepare_enc_workers(cpi, enc_row_mt_worker_hook, num_workers);
   if (num_workers == 1 && tile_cols * tile_rows == 1) {
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[0];

@@ -2785,6 +2785,23 @@ static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
                                            const int worker_base,
                                            int max_lanes);
 
+typedef struct {
+  const YV12_BUFFER_CONFIG *frame;
+  int num_planes;
+  int bit_depth;
+  double noise[MAX_MB_PLANE];
+} TfChromaNoiseJob;
+
+static int tf_chroma_noise_hook(void *data1, void *data2) {
+  (void)data2;
+  TfChromaNoiseJob *const job = (TfChromaNoiseJob *)data1;
+  for (int plane = 1; plane < job->num_planes; ++plane) {
+    job->noise[plane] = av2_estimate_noise_from_single_plane(
+        job->frame, plane, job->bit_depth);
+  }
+  return 1;
+}
+
 static void tf_setup_filtering_buffer(AV2_COMP *cpi,
                                       const int filter_frame_lookahead_idx,
                                       const int is_second_arf,
@@ -2830,25 +2847,53 @@ static void tf_setup_filtering_buffer(AV2_COMP *cpi,
   const YV12_BUFFER_CONFIG *to_filter_frame = &to_filter_buf->img;
   const int num_planes = av2_num_planes(&cpi->common);
   const int bit_depth = cpi->common.seq_params.bit_depth;
-  if (tf_r5_item_enabled("AV2_R5_136")) {
-    const int max_threads = tf_requested_threads(cpi);
-    AVxWorker *noise_workers = NULL;
-    if (max_threads > 1) {
-      noise_workers = av2_lfmt_pool_get(cpi, max_threads);
-    }
-    for (int plane = 0; plane < num_planes; ++plane) {
-      if (noise_workers != NULL) {
+  const int item136 = tf_r5_item_enabled("AV2_R5_136");
+  const int item137 = tf_r5_item_enabled("AV2_R5_137");
+  const int max_threads = tf_requested_threads(cpi);
+  AVxWorker *noise_workers = NULL;
+  if ((item136 || item137) && max_threads > 1) {
+    noise_workers = av2_lfmt_pool_get(cpi, max_threads);
+  }
+  int chroma_async = 0;
+  TfChromaNoiseJob chroma_job;
+  AVxWorker *chroma_worker = NULL;
+  int luma_worker_base = 0;
+  int luma_max_lanes = max_threads;
+  if (item137 && num_planes > 1 && noise_workers != NULL) {
+    chroma_job.frame = to_filter_frame;
+    chroma_job.num_planes = num_planes;
+    chroma_job.bit_depth = bit_depth;
+    for (int p = 0; p < MAX_MB_PLANE; ++p) chroma_job.noise[p] = 0.0;
+    chroma_worker = &noise_workers[0];
+    chroma_worker->hook = tf_chroma_noise_hook;
+    chroma_worker->data1 = &chroma_job;
+    chroma_worker->data2 = NULL;
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    winterface->launch(chroma_worker);
+    chroma_async = 1;
+    luma_worker_base = 1;
+    luma_max_lanes = max_threads - 1;
+    if (luma_max_lanes < 1) luma_max_lanes = 1;
+  }
+  if (item136 && noise_workers != NULL &&
+      (luma_max_lanes > 1 || !chroma_async)) {
+    noise_levels[0] = tf_estimate_noise_plane_team(
+        to_filter_frame, 0, bit_depth, noise_workers, luma_worker_base,
+        luma_max_lanes);
+  } else {
+    noise_levels[0] =
+        av2_estimate_noise_from_single_plane(to_filter_frame, 0, bit_depth);
+  }
+  if (!chroma_async) {
+    for (int plane = 1; plane < num_planes; ++plane) {
+      if (item136 && noise_workers != NULL) {
         noise_levels[plane] = tf_estimate_noise_plane_team(
-            to_filter_frame, plane, bit_depth, noise_workers, 0, max_threads);
+            to_filter_frame, plane, bit_depth, noise_workers, 0,
+            max_threads);
       } else {
         noise_levels[plane] = av2_estimate_noise_from_single_plane(
             to_filter_frame, plane, bit_depth);
       }
-    }
-  } else {
-    for (int plane = 0; plane < num_planes; ++plane) {
-      noise_levels[plane] = av2_estimate_noise_from_single_plane(
-          to_filter_frame, plane, bit_depth);
     }
   }
   // Get quantization factor.
@@ -2926,6 +2971,15 @@ static void tf_setup_filtering_buffer(AV2_COMP *cpi,
   *num_frames_for_filtering = num_frames;
   *filter_frame_idx = num_before;
   assert(frames[*filter_frame_idx] == to_filter_frame);
+  if (chroma_async) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    if (!winterface->sync(chroma_worker)) {
+      assert(0 && "TF chroma noise worker failed");
+    }
+    for (int plane = 1; plane < num_planes; ++plane) {
+      noise_levels[plane] = chroma_job.noise[plane];
+    }
+  }
 }
 
 /*!\cond */

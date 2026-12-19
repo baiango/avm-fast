@@ -48,6 +48,20 @@ static const int partition_child_bit_offset[ALL_PARTITION_TYPES] = {
   PC_CHILD_BIT_SPLIT,    // PARTITION_SPLIT (4 slots)
 };
 
+// Constant occupied-slot mask for each partition type within one region.
+static const uint32_t partition_child_slot_mask[ALL_PARTITION_TYPES] = {
+  0u,  // PARTITION_NONE
+  0x3u << PC_CHILD_BIT_HORZ,     // PARTITION_HORZ
+  0x3u << PC_CHILD_BIT_VERT,     // PARTITION_VERT
+  0xfu << PC_CHILD_BIT_HORZ_3,   // PARTITION_HORZ_3
+  0xfu << PC_CHILD_BIT_VERT_3,   // PARTITION_VERT_3
+  0xfu << PC_CHILD_BIT_HORZ_4A,  // PARTITION_HORZ_4A
+  0xfu << PC_CHILD_BIT_HORZ_4B,  // PARTITION_HORZ_4B
+  0xfu << PC_CHILD_BIT_VERT_4A,  // PARTITION_VERT_4A
+  0xfu << PC_CHILD_BIT_VERT_4B,  // PARTITION_VERT_4B
+  0xfu << PC_CHILD_BIT_SPLIT,    // PARTITION_SPLIT
+};
+
 #define PC_TREE_SLOT_OFFSET(field, region, idx) \
   offsetof(PC_TREE, field[region][idx])
 
@@ -131,19 +145,6 @@ static const uint16_t pc_child_slot_offset[REGION_TYPES][32] = {
 #undef PC_TREE_SLOT_ASSERT
 #undef PC_TREE_SLOT_OFFSET
 
-static const PARTITION_TYPE partition_child_bit_type[32] = {
-  PARTITION_HORZ,    PARTITION_HORZ,    PARTITION_VERT,
-  PARTITION_VERT,    PARTITION_HORZ_3,  PARTITION_HORZ_3,
-  PARTITION_HORZ_3,  PARTITION_HORZ_3,  PARTITION_VERT_3,
-  PARTITION_VERT_3,  PARTITION_VERT_3,  PARTITION_VERT_3,
-  PARTITION_HORZ_4A, PARTITION_HORZ_4A, PARTITION_HORZ_4A,
-  PARTITION_HORZ_4A, PARTITION_HORZ_4B, PARTITION_HORZ_4B,
-  PARTITION_HORZ_4B, PARTITION_HORZ_4B, PARTITION_VERT_4A,
-  PARTITION_VERT_4A, PARTITION_VERT_4A, PARTITION_VERT_4A,
-  PARTITION_VERT_4B, PARTITION_VERT_4B, PARTITION_VERT_4B,
-  PARTITION_VERT_4B, PARTITION_SPLIT,   PARTITION_SPLIT,
-  PARTITION_SPLIT,   PARTITION_SPLIT,
-};
 
 /*!\brief Retrieves the array of child PC_TREE nodes corresponding to a specific
  * partition type and region. */
@@ -710,24 +711,21 @@ void av2_free_pc_tree_recursive(PC_TREE *pc_tree, int num_planes, int keep_best,
 
     uint32_t occupied = pc_tree->child_mask[cur_region_type];
     if (!occupied) continue;
-    uint32_t kept = 0;
+    const uint32_t winning_mask =
+        keep_best && partition < ALL_PARTITION_TYPES &&
+                cur_region_type == pc_tree->region_type
+            ? partition_child_slot_mask[partition]
+            : 0u;
+    const uint32_t kept = occupied & winning_mask;
+    occupied &= ~winning_mask;
     while (occupied) {
       const int bit = __builtin_ctz(occupied);
       occupied &= occupied - 1;
-      const PARTITION_TYPE partition_type = partition_child_bit_type[bit];
-      if (keep_best && partition == partition_type &&
-          cur_region_type == pc_tree->region_type) {
-        kept |= (uint32_t)1 << bit;
-        continue;
-      }
-      int num_sub_parts = 0;
-      PC_TREE **child_nodes = (PC_TREE **)get_child_pc_trees(
-          pc_tree, partition_type, cur_region_type, &num_sub_parts);
-      const int sub_idx = bit - partition_child_bit_offset[partition_type];
-      assert(sub_idx >= 0 && sub_idx < num_sub_parts);
-      if (child_nodes[sub_idx] != NULL) {
-        free_pc_tree_all(child_nodes[sub_idx], num_planes);
-        child_nodes[sub_idx] = NULL;
+      PC_TREE **const child =
+          pc_tree_child_slot(pc_tree, (REGION_TYPE)cur_region_type, bit);
+      if (*child != NULL) {
+        free_pc_tree_all(*child, num_planes);
+        *child = NULL;
       }
     }
     pc_tree->child_mask[cur_region_type] = kept;

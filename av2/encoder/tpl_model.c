@@ -1135,10 +1135,100 @@ static AVM_INLINE void init_tpl_stats_slot(TplParams *const tpl_data,
          frame->height * frame->width * sizeof(*frame->tpl_stats_ptr));
 }
 
+typedef struct TplInitSlotList {
+  int count;
+  int slots[MAX_LAG_BUFFERS];
+} TplInitSlotList;
+
+static AVM_INLINE void select_tpl_stats_slot(TplInitSlotList *list, int slot) {
+  if (slot < 0 || slot >= MAX_LAG_BUFFERS) return;
+  for (int i = 0; i < list->count; ++i) {
+    if (list->slots[i] == slot) return;
+  }
+  if (list->count < MAX_LAG_BUFFERS) list->slots[list->count++] = slot;
+}
+
+// Clearing the selected slot buffers touches several megabytes; cap the
+// number of lanes so the batch is memory-bandwidth bound rather than launch
+// bound, and split each slot into roughly equal byte chunks per lane.
+#define TPL_STATS_CLEAR_MAX_WORKERS 4
+#define TPL_STATS_CLEAR_MIN_BYTES (2 * 1024 * 1024)
+#define TPL_STATS_CLEAR_MAX_CHUNKS \
+  (MAX_LAG_BUFFERS * TPL_STATS_CLEAR_MAX_WORKERS)
+
+typedef struct TplStatsClearChunk {
+  int slot;
+  size_t offset;
+  size_t len;
+} TplStatsClearChunk;
+
+typedef struct TplStatsClearJob {
+  uint8_t *ptrs[MAX_LAG_BUFFERS];
+  TplStatsClearChunk chunks[TPL_STATS_CLEAR_MAX_CHUNKS];
+  int num_chunks;
+  int next_chunk;
+} TplStatsClearJob;
+
+static int tpl_stats_clear_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  TplStatsClearJob *const job = (TplStatsClearJob *)arg2;
+  for (;;) {
+    const int idx = __atomic_fetch_add(&job->next_chunk, 1, __ATOMIC_RELAXED);
+    if (idx >= job->num_chunks) break;
+    const TplStatsClearChunk *const chunk = &job->chunks[idx];
+    memset(job->ptrs[chunk->slot] + chunk->offset, 0, chunk->len);
+  }
+  return 1;
+}
+
+static void init_tpl_stats_slots(AV2_COMP *cpi, TplParams *const tpl_data,
+                                 const TplInitSlotList *const list) {
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
+  size_t total_bytes = 0;
+  size_t slot_bytes[MAX_LAG_BUFFERS] = { 0 };
+  for (int i = 0; i < list->count; ++i) {
+    const int slot = list->slots[i];
+    const TplDepStats *const stats = tpl_data->tpl_stats_pool[slot];
+    if (stats == NULL) continue;
+    const TplDepFrame *const frame = &tpl_data->tpl_stats_buffer[slot];
+    slot_bytes[slot] = (size_t)frame->height * (size_t)frame->width *
+                       sizeof(*frame->tpl_stats_ptr);
+    total_bytes += slot_bytes[slot];
+  }
+  if (available > 1 && total_bytes >= TPL_STATS_CLEAR_MIN_BYTES) {
+    TplStatsClearJob job;
+    int workers = AVMMIN(available, TPL_STATS_CLEAR_MAX_WORKERS);
+    job.next_chunk = 0;
+    job.num_chunks = 0;
+    for (int i = 0; i < list->count; ++i) {
+      const int slot = list->slots[i];
+      if (tpl_data->tpl_stats_pool[slot] == NULL) continue;
+      job.ptrs[slot] = (uint8_t *)tpl_data->tpl_stats_pool[slot];
+      const size_t bytes = slot_bytes[slot];
+      const size_t step = (bytes + workers - 1) / workers;
+      for (size_t off = 0; off < bytes; off += step) {
+        const size_t len = AVMMIN(step, bytes - off);
+        job.chunks[job.num_chunks++] =
+            (TplStatsClearChunk){ slot, off, len };
+      }
+    }
+    if (job.num_chunks > 1) {
+      workers = AVMMIN(workers, job.num_chunks);
+      av2_tpl_run_aux_job(cpi, tpl_stats_clear_worker_hook, &job, workers);
+      return;
+    }
+  }
+  for (int i = 0; i < list->count; ++i) {
+    init_tpl_stats_slot(tpl_data, list->slots[i]);
+  }
+}
+
 static AVM_INLINE void init_gop_frames_for_tpl(
     AV2_COMP *cpi, const EncodeFrameParams *const init_frame_params,
     GF_GROUP *gf_group, int gop_eval, int *tpl_group_frames,
-    const EncodeFrameInput *const frame_input, int *pframe_qindex) {
+    TplInitSlotList *init_slots, const EncodeFrameInput *const frame_input,
+    int *pframe_qindex) {
   AV2_COMMON *cm = &cpi->common;
   int cur_frame_idx = gf_group->index;
   *pframe_qindex = 0;
@@ -1221,7 +1311,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
         frame_update_type != INTNL_OVERLAY_UPDATE) {
       tpl_frame->rec_picture = &tpl_data->tpl_rec_pool[process_frame_count];
       tpl_frame->tpl_stats_ptr = tpl_data->tpl_stats_pool[process_frame_count];
-      init_tpl_stats_slot(tpl_data, process_frame_count);
+      select_tpl_stats_slot(init_slots, process_frame_count);
       ++process_frame_count;
     }
 
@@ -1301,7 +1391,7 @@ static AVM_INLINE void init_gop_frames_for_tpl(
     tpl_frame->gf_picture = &buf->img;
     tpl_frame->rec_picture = &tpl_data->tpl_rec_pool[process_frame_count];
     tpl_frame->tpl_stats_ptr = tpl_data->tpl_stats_pool[process_frame_count];
-    init_tpl_stats_slot(tpl_data, process_frame_count);
+    select_tpl_stats_slot(init_slots, process_frame_count);
     // 'cm->current_frame.frame_number' is the display number
     // of the current frame.
     // 'anc_frame_offset' is the number of frames displayed so
@@ -1555,8 +1645,15 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
   realloc_bru_info(cm);
   int pframe_qindex;
   int tpl_gf_group_frames;
+  TplInitSlotList init_slots;
+  init_slots.count = 0;
   init_gop_frames_for_tpl(cpi, frame_params, gf_group, gop_eval,
-                          &tpl_gf_group_frames, frame_input, &pframe_qindex);
+                          &tpl_gf_group_frames, &init_slots, frame_input,
+                          &pframe_qindex);
+  // The reference-map setup in init_gop_frames_for_tpl only updates frame
+  // pointers and never reads TPL statistics, so all newly selected,
+  // non-aliased slots can be cleared here in one batch before first use.
+  init_tpl_stats_slots(cpi, tpl_data, &init_slots);
 
   av2_init_tpl_stats(tpl_data);
 

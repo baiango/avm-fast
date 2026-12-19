@@ -1429,14 +1429,17 @@ static AVM_INLINE void write_ccso(const AV2_COMMON *cm, MACROBLOCKD *const xd,
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
   const int ccso_blk_size = get_ccso_unit_size_log2_adaptive_tile(cm);
-  const int blk_size_y = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
-  const int blk_size_x = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
+  const int blk_mask = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
+  if (((mi_row | mi_col) & blk_mask) != 0 ||
+      (!cm->ccso_info.ccso_enable[0] && !cm->ccso_info.ccso_enable[1] &&
+       !cm->ccso_info.ccso_enable[2])) {
+    return;
+  }
   const MB_MODE_INFO *mbmi =
-      mi_params->mi_grid_base[(mi_row & ~blk_size_y) * mi_params->mi_stride +
-                              (mi_col & ~blk_size_x)];
+      mi_params->mi_grid_base[(mi_row & ~blk_mask) * mi_params->mi_stride +
+                              (mi_col & ~blk_mask)];
 
-  if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x) &&
-      cm->ccso_info.ccso_enable[0]) {
+  if (cm->ccso_info.ccso_enable[0]) {
     if (!cm->ccso_info.sb_reuse_ccso[0]) {
       const int ccso_ctx = av2_get_ccso_context(cm, xd, 0);
       avm_write_symbol(w, mbmi->ccso_blk_y == 0 ? 0 : 1,
@@ -1445,8 +1448,7 @@ static AVM_INLINE void write_ccso(const AV2_COMMON *cm, MACROBLOCKD *const xd,
     xd->ccso_blk_y = mbmi->ccso_blk_y;
   }
 
-  if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x) &&
-      cm->ccso_info.ccso_enable[1]) {
+  if (cm->ccso_info.ccso_enable[1]) {
     if (!cm->ccso_info.sb_reuse_ccso[1]) {
       const int ccso_ctx = av2_get_ccso_context(cm, xd, 1);
       avm_write_symbol(w, mbmi->ccso_blk_u == 0 ? 0 : 1,
@@ -1455,8 +1457,7 @@ static AVM_INLINE void write_ccso(const AV2_COMMON *cm, MACROBLOCKD *const xd,
     xd->ccso_blk_u = mbmi->ccso_blk_u;
   }
 
-  if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x) &&
-      cm->ccso_info.ccso_enable[2]) {
+  if (cm->ccso_info.ccso_enable[2]) {
     if (!cm->ccso_info.sb_reuse_ccso[2]) {
       const int ccso_ctx = av2_get_ccso_context(cm, xd, 2);
       avm_write_symbol(w, mbmi->ccso_blk_v == 0 ? 0 : 1,

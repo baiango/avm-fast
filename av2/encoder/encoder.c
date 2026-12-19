@@ -2789,6 +2789,149 @@ static int count_colors_detector(const uint16_t *src, int stride, int rows,
   return num_colors;
 }
 
+typedef struct ScreenDetTask {
+  const AV2_COMP *cpi;
+  const uint16_t *src;
+  int stride;
+  int width;
+  int height;
+  int bd;
+  int blk_w;
+  int blk_h;
+  int blk_cols;
+  int blk_rows;
+  int color_thresh;
+  unsigned int var_thresh;
+  int col_factor;
+  int var_factor;
+  int can_stop_early;
+  uint8_t *n_colors;
+  unsigned int *var;
+  uint8_t *row_done;
+  int next_row;
+  int stop;
+} ScreenDetTask;
+
+static void screen_det_compute_row(ScreenDetTask *const task, const int ri) {
+  const int r = ri * task->blk_h;
+  for (int ci = 0; ci < task->blk_cols; ++ci) {
+    const int idx = ri * task->blk_cols + ci;
+    const uint16_t *const this_src =
+        task->src + r * task->stride + ci * task->blk_w;
+    const int n_colors = count_colors_detector(
+        this_src, task->stride, task->blk_h, task->blk_w, task->bd);
+    task->n_colors[idx] = (uint8_t)n_colors;
+    if (n_colors > 1 && n_colors <= task->color_thresh) {
+      struct buf_2d buf;
+      buf.stride = task->stride;
+      buf.buf = (uint16_t *)this_src;
+      task->var[idx] = av2_high_get_sby_perpixel_variance(
+          task->cpi, &buf, BLOCK_16X16, task->bd);
+    } else {
+      task->var[idx] = 0;
+    }
+  }
+}
+
+static int screen_det_worker_hook(void *arg1, void *arg2) {
+  ScreenDetTask *const task = (ScreenDetTask *)arg1;
+  (void)arg2;
+  for (;;) {
+    if (__atomic_load_n(&task->stop, __ATOMIC_ACQUIRE)) break;
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri >= task->blk_rows) break;
+    screen_det_compute_row(task, ri);
+    __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+
+static int screen_det_run_parallel(ScreenDetTask *const task,
+                                   const int nworkers,
+                                   AVxWorker *const workers,
+                                   int *const counts_1_out,
+                                   int *const counts_2_out) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  task->next_row = 0;
+  task->stop = 0;
+  memset(task->row_done, 0, (size_t)task->blk_rows);
+  for (int i = 1; i < nworkers; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = screen_det_worker_hook;
+    worker->data1 = task;
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  const int total_blocks = task->blk_cols * task->blk_rows;
+  int retire_ri = 0;
+  int retire_ci = 0;
+  int processed_blocks = 0;
+  int counts_1 = 0;
+  int counts_2 = 0;
+  int stop_scan = 0;
+  while (retire_ri < task->blk_rows) {
+    if (__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      const int idx = retire_ri * task->blk_cols + retire_ci;
+      const int n_colors = task->n_colors[idx];
+      if (n_colors > 1 && n_colors <= task->color_thresh) {
+        ++counts_1;
+        if (task->var[idx] > task->var_thresh) ++counts_2;
+      }
+      ++processed_blocks;
+      if (task->can_stop_early) {
+        const int remaining = total_blocks - processed_blocks;
+        const int sct_now = counts_1 * task->blk_h * task->blk_w *
+                                task->col_factor >
+                            task->width * task->height;
+        const int sct_possible =
+            (counts_1 + remaining) * task->blk_h * task->blk_w *
+                    task->col_factor >
+            task->width * task->height;
+        if (!sct_possible) {
+          stop_scan = 1;
+        } else if (sct_now) {
+          const int ibc_now = counts_2 * task->blk_h * task->blk_w *
+                                  task->var_factor >
+                              task->width * task->height;
+          const int ibc_possible =
+              (counts_2 + remaining) * task->blk_h * task->blk_w *
+                      task->var_factor >
+              task->width * task->height;
+          if (ibc_now || !ibc_possible) stop_scan = 1;
+        }
+      }
+      if (stop_scan) break;
+      ++retire_ci;
+      if (retire_ci == task->blk_cols) {
+        retire_ci = 0;
+        ++retire_ri;
+      }
+      continue;
+    }
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri < task->blk_rows) {
+      screen_det_compute_row(task, ri);
+      __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+      continue;
+    }
+    while (!__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      sched_yield();
+    }
+  }
+  __atomic_store_n(&task->stop, 1, __ATOMIC_RELEASE);
+  int had_error = 0;
+  for (int i = 1; i < nworkers; ++i) {
+    if (!winterface->sync(&workers[i])) had_error = 1;
+  }
+  if (had_error) return -1;
+  *counts_1_out = counts_1;
+  *counts_2_out = counts_2;
+  return 0;
+}
+
 void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
   const AV2_COMMON *const cm = &cpi->common;
   if (cpi->oxcf.mode == REALTIME) {
@@ -2840,8 +2983,57 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
       (long long)width * height <= INT_MAX && max_term <= INT_MAX;
   int processed_blocks = 0;
   int stop_scan = 0;
+  int parallel_done = 0;
+  if (cpi->mt_info.workers != NULL && cpi->mt_info.num_workers > 1 &&
+      blk_cols > 0 && blk_rows > 0) {
+    int nworkers = cpi->mt_info.num_workers;
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    if (nworkers > 1) {
+      const size_t n_blocks = (size_t)blk_cols * blk_rows;
+      uint8_t *block_colors = (uint8_t *)avm_malloc(n_blocks);
+      unsigned int *block_var =
+          (unsigned int *)avm_malloc(n_blocks * sizeof(*block_var));
+      uint8_t *row_done = (uint8_t *)avm_malloc((size_t)blk_rows);
+      if (block_colors != NULL && block_var != NULL && row_done != NULL) {
+        ScreenDetTask task;
+        memset(&task, 0, sizeof(task));
+        task.cpi = cpi;
+        task.src = src;
+        task.stride = stride;
+        task.width = width;
+        task.height = height;
+        task.bd = bd;
+        task.blk_w = blk_w;
+        task.blk_h = blk_h;
+        task.blk_cols = blk_cols;
+        task.blk_rows = blk_rows;
+        task.color_thresh = color_thresh;
+        task.var_thresh = var_thresh;
+        task.col_factor = col_factor;
+        task.var_factor = var_factor;
+        task.can_stop_early = can_stop_early;
+        task.n_colors = block_colors;
+        task.var = block_var;
+        task.row_done = row_done;
+        int p_counts_1 = 0, p_counts_2 = 0;
+        if (screen_det_run_parallel(&task, nworkers, cpi->mt_info.workers,
+                                    &p_counts_1, &p_counts_2) == 0) {
+          counts_1 = p_counts_1;
+          counts_2 = p_counts_2;
+          parallel_done = 1;
+        }
+      }
+      avm_free(row_done);
+      avm_free(block_var);
+      avm_free(block_colors);
+    }
+  }
 
-  for (int r = 0; r + blk_h <= height && !stop_scan; r += blk_h) {
+  for (int r = 0; r + blk_h <= height && !stop_scan && !parallel_done;
+       r += blk_h) {
     for (int c = 0; c + blk_w <= width; c += blk_w) {
       const uint16_t *const this_src = src + r * stride + c;
       const int n_colors =

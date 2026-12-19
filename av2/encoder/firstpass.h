@@ -286,6 +286,8 @@ typedef struct {
   int *raw_motion_err_list;
   // Number of macroblocks the two retained arrays above can hold.
   int mb_count_capacity;
+  // Sum of the accepted raw motion errors for the current frame.
+  int64_t raw_motion_err_sum;
 } FirstPassData;
 
 struct AV2_COMP;

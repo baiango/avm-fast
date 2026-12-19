@@ -58,6 +58,27 @@ static AVM_INLINE int32x4_t tip_round_scale_five_vec(int32x4_t sum) {
   return vcombine_s32(vmovn_s64(lo), vmovn_s64(hi));
 }
 
+static AVM_INLINE int64x2_t tip_round_shift14_signed_64_vec(int64x2_t v) {
+  const int64x2_t sign = vshrq_n_s64(v, 63);
+  const int64x2_t abs_v = vabsq_s64(v);
+  const int64x2_t rounded =
+      vshrq_n_s64(vaddq_s64(abs_v, vdupq_n_s64((int64_t)1 << 13)), 14);
+  return vsubq_s64(veorq_s64(rounded, sign), sign);
+}
+
+static AVM_INLINE int32x4_t tip_scale_projection_vec(int32x4_t ref,
+                                                     int32_t factor,
+                                                     int32x4_t vmin,
+                                                     int32x4_t vmax) {
+  const int32x2_t f = vdup_n_s32(factor);
+  const int64x2_t lo =
+      tip_round_shift14_signed_64_vec(vmull_s32(vget_low_s32(ref), f));
+  const int64x2_t hi =
+      tip_round_shift14_signed_64_vec(vmull_s32(vget_high_s32(ref), f));
+  const int32x4_t res = vcombine_s32(vmovn_s64(lo), vmovn_s64(hi));
+  return vminq_s32(vmaxq_s32(res, vmin), vmax);
+}
+
 static AVM_INLINE int tip_filter_five_neighbor_vec(const AV2_COMMON *cm,
                                                    int row, int i0, int i1,
                                                    int col,
@@ -232,9 +253,67 @@ static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
       ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
   const int mvs_cols =
       ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+#if defined(__ARM_NEON)
+  const int num_clamped =
+      ref_frames_offset > 0
+          ? AVMMIN(ref_frames_offset, MAX_FRAME_DISTANCE)
+          : AVMMAX(ref_frames_offset, -MAX_FRAME_DISTANCE);
+  const int32x4_t vmin = vdupq_n_s32(-REFMVS_LIMIT);
+  const int32x4_t vmax = vdupq_n_s32(REFMVS_LIMIT);
+  const int32x4_t voff = vdupq_n_s32(ref_frames_offset);
+  const int32x4_t vzero = vdupq_n_s32(0);
+#endif
   for (int blk_row = 0; blk_row < mvs_rows; ++blk_row) {
-    for (int blk_col = 0; blk_col < mvs_cols; ++blk_col) {
-      TPL_MV_REF *tpl_mvs = cm->tpl_mvs_rows[blk_row] + blk_col;
+    TPL_MV_REF *const row = cm->tpl_mvs_rows[blk_row];
+    int blk_col = 0;
+    while (blk_col < mvs_cols) {
+#if defined(__ARM_NEON)
+      if (blk_col + 4 <= mvs_cols) {
+        TPL_MV_REF *const g = row + blk_col;
+        const int off0 = g[0].ref_frame_offset;
+        if (g[0].mfmv0.as_int != INVALID_MV &&
+            g[1].mfmv0.as_int != INVALID_MV &&
+            g[2].mfmv0.as_int != INVALID_MV &&
+            g[3].mfmv0.as_int != INVALID_MV &&
+            g[1].ref_frame_offset == off0 &&
+            g[2].ref_frame_offset == off0 &&
+            g[3].ref_frame_offset == off0) {
+          const int den = AVMMIN(off0, MAX_FRAME_DISTANCE);
+          const int64_t factor64 = (int64_t)num_clamped * div_mult[den];
+          if (factor64 >= INT32_MIN && factor64 <= INT32_MAX) {
+            const int64_t abs_factor = factor64 < 0 ? -factor64 : factor64;
+            const int64_t max_ref =
+                ((int64_t)INT32_MAX << 14) / (abs_factor + 1);
+            int64_t max_abs = 0;
+            for (int k = 0; k < 4; ++k) {
+              int64_t r = g[k].mfmv0.as_mv.row;
+              int64_t c = g[k].mfmv0.as_mv.col;
+              if (r < 0) r = -r;
+              if (c < 0) c = -c;
+              if (r > max_abs) max_abs = r;
+              if (c > max_abs) max_abs = c;
+            }
+            if (max_abs <= max_ref) {
+              const int32x4x4_t in = vld4q_s32((const int32_t *)g);
+              const int32_t factor = (int32_t)factor64;
+              const int32x4_t rr =
+                  tip_scale_projection_vec(in.val[0], factor, vmin, vmax);
+              const int32x4_t rc =
+                  tip_scale_projection_vec(in.val[1], factor, vmin, vmax);
+              int32x4x4_t out;
+              out.val[0] = rr;
+              out.val[1] = rc;
+              out.val[2] = voff;
+              out.val[3] = vzero;
+              vst4q_s32((int32_t *)g, out);
+              blk_col += 4;
+              continue;
+            }
+          }
+        }
+      }
+#endif
+      TPL_MV_REF *const tpl_mvs = row + blk_col;
       if (tpl_mvs->mfmv0.as_int != INVALID_MV) {
         int_mv this_refmv;
         get_mv_projection_clamp(&this_refmv.as_mv, tpl_mvs->mfmv0.as_mv,
@@ -245,6 +324,7 @@ static void tip_temporal_scale_motion_field(AV2_COMMON *cm,
       } else {
         tpl_mvs->ref_frame_offset = ref_frames_offset;
       }
+      ++blk_col;
     }
   }
 }
@@ -509,7 +589,15 @@ static void enc_check_enable_tip_mode(AV2_COMMON *cm) {
   const int sample = cm->tmvp_sample_step;
 
   int count = 0;
-  for (int blk_row = 0; blk_row < mvs_rows; blk_row += sample) {
+  const int sample_rows = (mvs_rows + sample - 1) / sample;
+  const int sample_cols = (mvs_cols + sample - 1) / sample;
+  const int64_t sample_area = (int64_t)sample * sample;
+  const int64_t denom = 100 * sample_area;
+  const int64_t required =
+      (TIP_ENABLE_COUNT_THRESHOLD * (int64_t)mvs_rows * mvs_cols + denom - 1) /
+      denom;
+  int row_index = 0;
+  for (int blk_row = 0; blk_row < mvs_rows; blk_row += sample, ++row_index) {
     for (int blk_col = 0; blk_col < mvs_cols; blk_col += sample) {
       const int tpl_offset = blk_row * mvs_stride + blk_col;
       const TPL_MV_REF *tpl_mvs = tpl_mvs_base + tpl_offset;
@@ -517,13 +605,13 @@ static void enc_check_enable_tip_mode(AV2_COMMON *cm) {
         ++count;
       }
     }
+    if ((int64_t)count >= required) break;
+    const int64_t remaining =
+        (int64_t)(sample_rows - row_index - 1) * sample_cols;
+    if ((int64_t)count + remaining < required) break;
   }
 
-  count *= sample * sample;
-
-  // Percentage of number of blocks with available motion field
-  const int percent = (count * 100) / (mvs_rows * mvs_cols);
-  if (percent < TIP_ENABLE_COUNT_THRESHOLD) {
+  if ((int64_t)count < required) {
     cm->features.tip_frame_mode = TIP_FRAME_DISABLED;
   } else {
     cm->features.tip_frame_mode = TIP_FRAME_AS_REF;

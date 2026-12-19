@@ -317,17 +317,14 @@ static int find_fp_qindex(avm_bit_depth_t bit_depth) {
                                                     : QINDEX_RANGE_12_BITS - 1);
 }
 
-static double raw_motion_error_stdev(int *raw_motion_err_list,
-                                     int raw_motion_err_counts) {
-  int64_t sum_raw_err = 0;
+static double raw_motion_error_stdev(const int *raw_motion_err_list,
+                                     int raw_motion_err_counts,
+                                     int64_t sum_raw_err) {
   double raw_err_avg = 0;
   double raw_err_stdev = 0;
   if (raw_motion_err_counts == 0) return 0;
 
   int i;
-  for (i = 0; i < raw_motion_err_counts; i++) {
-    sum_raw_err += raw_motion_err_list[i];
-  }
   raw_err_avg = (double)sum_raw_err / raw_motion_err_counts;
   for (i = 0; i < raw_motion_err_counts; i++) {
     raw_err_stdev += (raw_motion_err_list[i] - raw_err_avg) *
@@ -513,11 +510,19 @@ static int firstpass_intra_prediction(
   }
 
   avm_clear_system_state();
-  double log_intra = log(this_intra_error + 1.0);
-  if (log_intra < 10.0) {
-    stats->intra_factor += 1.0 + ((10.0 - log_intra) * 0.05);
-  } else {
+  double log_intra;
+  if (this_intra_error >= 22026) {
+    // log(this_intra_error + 1.0) exceeds 10 and 9; both factors take their
+    // unit increments and the dark-brightness bonus cannot apply.
+    log_intra = 10.0;
     stats->intra_factor += 1.0;
+  } else {
+    log_intra = log(this_intra_error + 1.0);
+    if (log_intra < 10.0) {
+      stats->intra_factor += 1.0 + ((10.0 - log_intra) * 0.05);
+    } else {
+      stats->intra_factor += 1.0;
+    }
   }
 
   int level_sample;
@@ -720,9 +725,9 @@ static int firstpass_inter_prediction(
     const int mb_col, const int recon_yoffset, const int recon_uvoffset,
     const int src_yoffset, const int alt_ref_frame_yoffset,
     const BLOCK_SIZE fp_block_size, const int this_intra_error,
-    const int raw_motion_err_counts, int *raw_motion_err_list, MV *best_ref_mv,
-    MV *last_mv, FRAME_STATS *stats,
-    FirstPassMotionSearchCache *search_cache) {
+    const int raw_motion_err_counts, int *raw_motion_err_list,
+    int64_t *raw_motion_err_sum, MV *best_ref_mv, MV *last_mv,
+    FRAME_STATS *stats, FirstPassMotionSearchCache *search_cache) {
   int this_inter_error = this_intra_error;
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -756,6 +761,7 @@ static int firstpass_inter_prediction(
                           &xd->plane[0].pre[0], &unscaled_last_source_buf_2d,
                           &motion_error, &raw_motion_error);
   raw_motion_err_list[raw_motion_err_counts] = raw_motion_error;
+  *raw_motion_err_sum += raw_motion_error;
 
   // TODO(pengchong): Replace the hard-coded threshold
   if (raw_motion_error > LOW_MOTION_ERROR_THRESH) {
@@ -1047,6 +1053,7 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
                                  FirstPassData *firstpass_data) {
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
   const int mb_count = mi_params->mb_rows * mi_params->mb_cols;
+  firstpass_data->raw_motion_err_sum = 0;
   if (firstpass_data->mb_count_capacity < mb_count) {
     avm_free(firstpass_data->raw_motion_err_list);
     firstpass_data->raw_motion_err_list = NULL;
@@ -1135,6 +1142,7 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   const int fp_block_size_width = block_size_high[fp_block_size];
   const int fp_block_size_height = block_size_wide[fp_block_size];
   int raw_motion_err_counts = 0;
+  int64_t raw_motion_err_sum = 0;
   int mb_row_in_tile = mb_row - (tile->mi_row_start >> FP_MIB_SIZE_LOG2);
   int mb_col_start = tile->mi_col_start >> FP_MIB_SIZE_LOG2;
   int mb_cols_in_tile = av2_get_mb_cols_in_tile(*tile);
@@ -1235,8 +1243,8 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
           cpi, td, last_frame, golden_frame, alt_ref_frame, mb_row, mb_col,
           recon_yoffset, recon_uvoffset, src_yoffset, alt_ref_frame_yoffset,
           fp_block_size, this_intra_error, raw_motion_err_counts,
-          raw_motion_err_list, &best_ref_mv, &last_mv, mb_stats,
-          &fp_search_cache);
+          raw_motion_err_list, &raw_motion_err_sum, &best_ref_mv, &last_mv,
+          mb_stats, &fp_search_cache);
       if (mb_col_in_tile == 0) {
         *first_top_mv = last_mv;
       }
@@ -1261,6 +1269,10 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
 
     (*(enc_row_mt->sync_write_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile,
                                     mb_cols_in_tile);
+  }
+  if (raw_motion_err_sum != 0) {
+    __atomic_fetch_add(&cpi->firstpass_data.raw_motion_err_sum,
+                       raw_motion_err_sum, __ATOMIC_RELAXED);
   }
 }
 
@@ -1370,8 +1382,9 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
       accumulate_frame_stats(mb_stats, mi_params->mb_rows, mi_params->mb_cols);
   int total_raw_motion_err_count =
       frame_is_intra_only(cm) ? 0 : mi_params->mb_rows * mi_params->mb_cols;
-  const double raw_err_stdev =
-      raw_motion_error_stdev(raw_motion_err_list, total_raw_motion_err_count);
+  const double raw_err_stdev = raw_motion_error_stdev(
+      raw_motion_err_list, total_raw_motion_err_count,
+      cpi->firstpass_data.raw_motion_err_sum);
 
   // Clamp the image start to rows/2. This number of rows is discarded top
   // and bottom as dead data so rows / 2 means the frame is blank.

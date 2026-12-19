@@ -6165,9 +6165,12 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
     ThreadData *const td = &cpi->td;
     void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
         cm, ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS));
-    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
-                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
-                            1 /* copy_refined_mvs */);
+    TipEncTeam *const tip_team = tip_enc_team_create(cpi);
+    tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
+                           td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
+                           1 /* copy_refined_mvs */, 0, av2_num_planes(cm), 1,
+                           tip_search_ctx);
+    tip_enc_team_destroy(tip_team);
     av2_tip_enc_search_ctx_destroy(tip_search_ctx);
     if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
       init_tip_lf_parameter(cm, 0, av2_num_planes(cm));

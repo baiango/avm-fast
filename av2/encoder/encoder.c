@@ -3089,6 +3089,11 @@ static void gdf_lfmt_qos(void) {
 #endif
 }
 
+static int gdf_trace_level(void) {
+  const char *env = getenv("AV2_R5_GDF_TRACE");
+  return env == NULL ? 0 : atoi(env);
+}
+
 // Prepares the list of blocks in the exact order and block-index layout used
 // by the serial loop, and marks BRU-skipped blocks.
 static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk, int skip_bru,
@@ -4144,9 +4149,23 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     GdfInfo *thread_gdf = cpi->gdf_worker_info;
     GdfEvalCtx *ctxs =
         (GdfEvalCtx *)avm_malloc(lfmt_threads * sizeof(*ctxs));
-    int64_t *worker_totals = (int64_t *)avm_calloc(
-        (size_t)lfmt_threads * GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM,
-        sizeof(*worker_totals));
+    const size_t gdf_total_bytes =
+        (size_t)GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM * sizeof(int64_t);
+    const size_t worker_total_stride_bytes =
+        (gdf_total_bytes + 127) & ~(size_t)127;
+    const size_t worker_total_stride_elems =
+        worker_total_stride_bytes / sizeof(int64_t);
+    int64_t *worker_totals = (int64_t *)avm_memalign(
+        128, (size_t)lfmt_threads * worker_total_stride_bytes);
+    memset(worker_totals, 0,
+           (size_t)lfmt_threads * worker_total_stride_bytes);
+    if (gdf_trace_level() > 0) {
+      fprintf(stderr,
+              "GDF totals base=%p addr_off128=%zu stride_bytes=%zu live=%d\n",
+              (void *)worker_totals,
+              (size_t)((uintptr_t)worker_totals & 127),
+              worker_total_stride_bytes, lfmt_threads);
+    }
     const int gdf_err_height = cm->gdf_info.err_height;
     const int gdf_err_stride = cm->gdf_info.err_stride;
     const size_t gdf_err_elems =
@@ -4186,8 +4205,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->block_order = block_order;
       c->block_prefix = block_prefix;
       c->total_work = total_block_work;
-      c->total_flg = worker_totals +
-                     (size_t)t * GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
+      c->total_flg =
+          worker_totals + (size_t)t * worker_total_stride_elems;
       c->err_pic_alt = worker_err_alt + (size_t)t * gdf_err_elems;
       c->next_block = &next_block;
       c->worker = t;
@@ -4215,8 +4234,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       }
     }
     for (int t = 0; t < lfmt_threads; ++t) {
-      const int64_t *totals = worker_totals +
-                              (size_t)t * GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
+      const int64_t *totals =
+          worker_totals + (size_t)t * worker_total_stride_elems;
       for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
         for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
           total_flg_error[scale_idx][qp_idx] +=

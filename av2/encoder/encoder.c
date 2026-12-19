@@ -2679,6 +2679,36 @@ av2_init_search_site_config
       av2_init_motion_compensation_square
     };
 
+// Copies only the fields written by av2_init_motion_compensation[method]
+// from src into an independent destination configuration.
+static void copy_search_site_config(search_site_config *dst,
+                                    const search_site_config *src,
+                                    SEARCH_METHODS method) {
+  dst->enable_high_motion = src->enable_high_motion;
+  dst->stride = src->stride;
+  dst->num_search_steps = src->num_search_steps;
+  const int steps = src->num_search_steps;
+  memcpy(dst->searches_per_step, src->searches_per_step,
+         (size_t)steps * sizeof(src->searches_per_step[0]));
+  memcpy(dst->radius, src->radius, (size_t)steps * sizeof(src->radius[0]));
+  for (int stage = 0; stage < steps; ++stage) {
+    int sites;
+    switch (method) {
+      case DIAMOND:
+      case NSTEP: sites = src->searches_per_step[stage] + 1; break;
+      case HEX: sites = src->searches_per_step[stage]; break;
+      case BIGDIA:
+      case SQUARE: sites = 8; break;
+      default:
+        assert(0 && "Unexpected search method");
+        sites = 0;
+        break;
+    }
+    memcpy(dst->site[stage], src->site[stage],
+           (size_t)sites * sizeof(src->site[stage][0]));
+  }
+}
+
 static void init_motion_estimation(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   MotionVectorSearchParams *const mv_search_params = &cpi->mv_search_params;
@@ -2703,13 +2733,20 @@ static void init_motion_estimation(AV2_COMP *cpi) {
   }
 
   // Initialization of search_site_cfg for NUM_DISTINCT_SEARCH_METHODS.
+  const bool equal_stride = y_stride == y_stride_src;
   for (SEARCH_METHODS i = DIAMOND; i < NUM_DISTINCT_SEARCH_METHODS; i++) {
+    search_site_config *const src_cfg =
+        &mv_search_params->search_site_cfg[SS_CFG_SRC][i];
     av2_init_motion_compensation[i](
-        &mv_search_params->search_site_cfg[SS_CFG_SRC][i],
-        cpi->oxcf.tool_cfg.enable_high_motion, y_stride);
-    av2_init_motion_compensation[i](
-        &mv_search_params->search_site_cfg[SS_CFG_LOOKAHEAD][i],
-        cpi->oxcf.tool_cfg.enable_high_motion, y_stride_src);
+        src_cfg, cpi->oxcf.tool_cfg.enable_high_motion, y_stride);
+    if (equal_stride) {
+      copy_search_site_config(
+          &mv_search_params->search_site_cfg[SS_CFG_LOOKAHEAD][i], src_cfg, i);
+    } else {
+      av2_init_motion_compensation[i](
+          &mv_search_params->search_site_cfg[SS_CFG_LOOKAHEAD][i],
+          cpi->oxcf.tool_cfg.enable_high_motion, y_stride_src);
+    }
   }
 
   // First pass search site config initialization.

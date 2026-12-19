@@ -38,6 +38,19 @@ set(AVM_UNITY_MOTION_SEARCH
           "Compile mcomp and motion_search_facade as one unity translation unit."
 )
 
+# Optional per-source Clang inlining budgets for the two main RD encoder
+# translation units (measurement knobs; empty=off). Each value is passed as
+# -mllvm -inline-threshold=<N> to that source only. ThinLTO, ISA and FP flags
+# stay unchanged; defaults keep the compiler's own budget.
+set(AVM_RDOPT_INLINE_THRESHOLD
+    ""
+    CACHE STRING
+          "Optional -mllvm -inline-threshold=N for rdopt.c (empty=off).")
+set(AVM_TX_SEARCH_INLINE_THRESHOLD
+    ""
+    CACHE STRING
+          "Optional -mllvm -inline-threshold=N for tx_search.c (empty=off).")
+
 list(
   APPEND
   AVM_AV2_COMMON_SOURCES
@@ -556,6 +569,46 @@ function(setup_av2_targets)
     target_sources(avm PRIVATE $<TARGET_OBJECTS:avm_av2_encoder>)
     if(BUILD_SHARED_LIBS)
       target_sources(avm_static PRIVATE $<TARGET_OBJECTS:avm_av2_encoder>)
+    endif()
+    if(NOT "${AVM_RDOPT_INLINE_THRESHOLD}" STREQUAL "")
+      if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(
+          FATAL_ERROR "AVM_RDOPT_INLINE_THRESHOLD requires Clang.")
+      endif()
+      if(NOT "${AVM_RDOPT_INLINE_THRESHOLD}" MATCHES "^[0-9]+$")
+        message(
+          FATAL_ERROR
+            "AVM_RDOPT_INLINE_THRESHOLD must be a non-negative integer.")
+      endif()
+      set_property(
+        SOURCE "${AVM_ROOT}/av2/encoder/rdopt.c"
+        APPEND
+        PROPERTY COMPILE_OPTIONS "-mllvm"
+                 "-inline-threshold=${AVM_RDOPT_INLINE_THRESHOLD}")
+      message(
+        STATUS
+          "AVM rdopt.c inline threshold: ${AVM_RDOPT_INLINE_THRESHOLD}")
+    endif()
+    if(NOT "${AVM_TX_SEARCH_INLINE_THRESHOLD}" STREQUAL "")
+      if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(
+          FATAL_ERROR "AVM_TX_SEARCH_INLINE_THRESHOLD requires Clang.")
+      endif()
+      if(NOT "${AVM_TX_SEARCH_INLINE_THRESHOLD}" MATCHES "^[0-9]+$")
+        message(
+          FATAL_ERROR
+            "AVM_TX_SEARCH_INLINE_THRESHOLD must be a non-negative integer."
+        )
+      endif()
+      set_property(
+        SOURCE "${AVM_ROOT}/av2/encoder/tx_search.c"
+        APPEND
+        PROPERTY COMPILE_OPTIONS "-mllvm"
+                 "-inline-threshold=${AVM_TX_SEARCH_INLINE_THRESHOLD}")
+      message(
+        STATUS
+          "AVM tx_search.c inline threshold: ${AVM_TX_SEARCH_INLINE_THRESHOLD}"
+      )
     endif()
     if(AVM_HIDE_ENCODER_SYMBOLS)
       target_compile_options(

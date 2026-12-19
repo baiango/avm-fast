@@ -102,13 +102,21 @@ static INLINE void avm_write_literal(avm_writer *w, int data, int bits) {
 #if CONFIG_BITSTREAM_DEBUG
   bitstream_queue_push_literal(data, bits);
 #endif  // CONFIG_BITSTREAM_DEBUG
-  int n;
   w->frame_symbol_count += bits;
-  while (bits > 0) {
-    n = bits >= 8 ? 8 : bits;
-    od_ec_encode_literal_bypass(&w->ec, (data >> (bits - n)), n);
-    bits -= n;
-    data &= ((1 << bits) - 1);
+  if (bits > 8 && bits <= 16) {
+    const int rem = bits - 8;
+    od_ec_encode_literal_bypass(&w->ec, data >> rem, 8);
+    od_ec_encode_literal_bypass(&w->ec, data & ((1 << rem) - 1), rem);
+  } else if (bits <= 8) {
+    if (bits > 0) od_ec_encode_literal_bypass(&w->ec, data, bits);
+  } else {
+    int n;
+    while (bits > 0) {
+      n = bits >= 8 ? 8 : bits;
+      od_ec_encode_literal_bypass(&w->ec, (data >> (bits - n)), n);
+      bits -= n;
+      data &= ((1 << bits) - 1);
+    }
   }
 }
 

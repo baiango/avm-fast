@@ -175,50 +175,6 @@ PC_TREE *const *get_child_pc_trees(const PC_TREE *pc_tree,
   return child_nodes;
 }
 
-void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
-                           PICK_MODE_CONTEXT *src_ctx, int num_planes) {
-  dst_ctx->mic = src_ctx->mic;
-  dst_ctx->mbmi_ext_best = src_ctx->mbmi_ext_best;
-
-  assert(dst_ctx->num_4x4_blk == src_ctx->num_4x4_blk);
-  assert(dst_ctx->num_4x4_blk_chroma == src_ctx->num_4x4_blk_chroma);
-  dst_ctx->skippable = src_ctx->skippable;
-
-  for (int i = 0; i < num_planes; ++i) {
-    const int num_blk_plane =
-        (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
-    memcpy(dst_ctx->blk_skip[i], src_ctx->blk_skip[i],
-           sizeof(*src_ctx->blk_skip[i]) * num_blk_plane);
-  }
-  av2_copy_array(dst_ctx->tx_type_map, src_ctx->tx_type_map,
-                 src_ctx->num_4x4_blk);
-  av2_copy_array(dst_ctx->cctx_type_map, src_ctx->cctx_type_map,
-                 src_ctx->num_4x4_blk_chroma);
-
-  dst_ctx->hybrid_pred_diff = src_ctx->hybrid_pred_diff;
-  dst_ctx->comp_pred_diff = src_ctx->comp_pred_diff;
-  dst_ctx->single_pred_diff = src_ctx->single_pred_diff;
-
-  dst_ctx->rd_stats = src_ctx->rd_stats;
-  dst_ctx->rd_mode_is_ready = src_ctx->rd_mode_is_ready;
-  const int num_pix = src_ctx->num_4x4_blk * 16;
-  if (num_pix <= MAX_PALETTE_SQUARE) {
-    const PALETTE_MODE_INFO *const pmi = &src_ctx->mic.palette_mode_info;
-    for (int i = 0; i < 2; ++i) {
-      // The index maps are only consumed when palette mode is signalled for
-      // the plane; skip up to two block-sized copies for ordinary modes.
-      if (pmi->palette_size[i] == 0) continue;
-      av2_pmc_ensure_palette_maps(dst_ctx, NULL);
-      assert(src_ctx->color_index_map[i] != NULL);
-      const int num_blk =
-          (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
-      const int color_map_size = num_blk * 16;
-      memcpy(dst_ctx->color_index_map[i], src_ctx->color_index_map[i],
-             sizeof(src_ctx->color_index_map[i][0]) * color_map_size);
-    }
-  }
-}
-
 static AVM_INLINE size_t align_meta_offset(size_t offset) {
   return (offset + 31) & ~(size_t)31;
 }
@@ -302,6 +258,108 @@ static AVM_INLINE int pmc_block_count_index(int num_blk) {
   assert(num_blk >= 0 && (num_blk & (num_blk - 1)) == 0);
   return num_blk == 0 ? 0 : 32 - __builtin_clz((unsigned)num_blk);
 }
+
+static AVM_INLINE const PmcLayout *pmc_layout_for(
+    const PICK_MODE_CONTEXT *ctx, int num_planes) {
+  const int plane_class = (num_planes == 1) ? 0 : 1;
+  return &pmc_layouts[pmc_block_count_index(ctx->num_4x4_blk)]
+                     [pmc_block_count_index(ctx->num_4x4_blk_chroma)]
+                     [plane_class];
+}
+
+static AVM_INLINE int pmc_maps_are_canonical(const PICK_MODE_CONTEXT *ctx,
+                                             const PmcLayout *layout,
+                                             int num_planes) {
+  const uint8_t *const base = layout->inline_small_maps
+                                  ? (const uint8_t *)ctx
+                                  : ctx->maps_buf;
+  if (base == NULL) return 0;
+  for (int i = 0; i < num_planes; ++i) {
+    if (ctx->blk_skip[i] != base + layout->blk_skip_off[i]) return 0;
+  }
+  return ctx->tx_type_map == (const TX_TYPE *)(base + layout->tx_type_off) &&
+         ctx->cctx_type_map ==
+             (const CctxType *)(base + layout->cctx_type_off);
+}
+
+void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
+                           PICK_MODE_CONTEXT *src_ctx, int num_planes) {
+  dst_ctx->mic = src_ctx->mic;
+  dst_ctx->mbmi_ext_best = src_ctx->mbmi_ext_best;
+
+  assert(dst_ctx->num_4x4_blk == src_ctx->num_4x4_blk);
+  assert(dst_ctx->num_4x4_blk_chroma == src_ctx->num_4x4_blk_chroma);
+  dst_ctx->skippable = src_ctx->skippable;
+
+  const PmcLayout *const layout = pmc_layout_for(src_ctx, num_planes);
+  const bool inline_maps = layout->inline_small_maps != 0;
+  const uint8_t *const src_base =
+      inline_maps ? (const uint8_t *)src_ctx : src_ctx->maps_buf;
+  uint8_t *const dst_base =
+      inline_maps ? (uint8_t *)dst_ctx : dst_ctx->maps_buf;
+  const size_t span_start = layout->blk_skip_off[0];
+  const size_t tx_end = (size_t)layout->tx_type_off +
+                        (size_t)src_ctx->num_4x4_blk * sizeof(TX_TYPE);
+  const size_t span_end =
+      src_ctx->num_4x4_blk_chroma > 0
+          ? (size_t)layout->cctx_type_off +
+                (size_t)src_ctx->num_4x4_blk_chroma * sizeof(CctxType)
+          : tx_end;
+  const size_t alloc_size =
+      inline_maps ? (size_t)layout->ctx_alloc_size
+                  : (size_t)layout->maps_buf_size;
+  bool copied_span = false;
+  if (span_start < span_end && span_end <= alloc_size &&
+      pmc_maps_are_canonical(src_ctx, layout, num_planes) &&
+      pmc_maps_are_canonical(dst_ctx, layout, num_planes)) {
+    const size_t span_len = span_end - span_start;
+    const uint8_t *const src_span = src_base + span_start;
+    uint8_t *const dst_span = dst_base + span_start;
+    const uintptr_t src_addr = (uintptr_t)src_span;
+    const uintptr_t dst_addr = (uintptr_t)dst_span;
+    if (dst_addr + span_len <= src_addr ||
+        src_addr + span_len <= dst_addr) {
+      memcpy(dst_span, src_span, span_len);
+      copied_span = true;
+    }
+  }
+  if (!copied_span) {
+    for (int i = 0; i < num_planes; ++i) {
+      const int num_blk_plane =
+          (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
+      memcpy(dst_ctx->blk_skip[i], src_ctx->blk_skip[i],
+             sizeof(*src_ctx->blk_skip[i]) * num_blk_plane);
+    }
+    av2_copy_array(dst_ctx->tx_type_map, src_ctx->tx_type_map,
+                   src_ctx->num_4x4_blk);
+    av2_copy_array(dst_ctx->cctx_type_map, src_ctx->cctx_type_map,
+                   src_ctx->num_4x4_blk_chroma);
+  }
+
+  dst_ctx->hybrid_pred_diff = src_ctx->hybrid_pred_diff;
+  dst_ctx->comp_pred_diff = src_ctx->comp_pred_diff;
+  dst_ctx->single_pred_diff = src_ctx->single_pred_diff;
+
+  dst_ctx->rd_stats = src_ctx->rd_stats;
+  dst_ctx->rd_mode_is_ready = src_ctx->rd_mode_is_ready;
+  const int num_pix = src_ctx->num_4x4_blk * 16;
+  if (num_pix <= MAX_PALETTE_SQUARE) {
+    const PALETTE_MODE_INFO *const pmi = &src_ctx->mic.palette_mode_info;
+    for (int i = 0; i < 2; ++i) {
+      // The index maps are only consumed when palette mode is signalled for
+      // the plane; skip up to two block-sized copies for ordinary modes.
+      if (pmi->palette_size[i] == 0) continue;
+      av2_pmc_ensure_palette_maps(dst_ctx, NULL);
+      assert(src_ctx->color_index_map[i] != NULL);
+      const int num_blk =
+          (i == 0) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
+      const int color_map_size = num_blk * 16;
+      memcpy(dst_ctx->color_index_map[i], src_ctx->color_index_map[i],
+             sizeof(src_ctx->color_index_map[i][0]) * color_map_size);
+    }
+  }
+}
+
 
 void av2_setup_shared_coeff_buffer(AV2_COMMON *cm,
                                    PC_TREE_SHARED_BUFFERS *shared_bufs) {

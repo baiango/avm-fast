@@ -4861,15 +4861,24 @@ static INLINE void push_comp_est_rd(MACROBLOCK *x, const MB_MODE_INFO *mbmi,
   if (mbmi->skip_mode != 0) return;
   if (tmp_rd == INT64_MAX) return;
 
-  // Insert the RD Cost in sorted order.
-  for (int i = 0; i < TOP_COMP_EST_RD_COUNT; i++) {
-    if (tmp_rd < x->top_comp_est_rd[i]) {
-      for (int j = TOP_COMP_EST_RD_COUNT - 1; j > i; j--) {
+  // Insert the RD Cost in sorted order: locate the insertion point from the
+  // largest end, then move only the suffix that is strictly larger.
+  int pos = TOP_COMP_EST_RD_COUNT;
+  while (pos > 0 && tmp_rd < x->top_comp_est_rd[pos - 1]) --pos;
+  const int n_move = TOP_COMP_EST_RD_COUNT - pos;
+  switch (n_move) {
+    case 0: break;
+    case 1: x->top_comp_est_rd[pos] = tmp_rd; break;
+    case 2:
+      x->top_comp_est_rd[pos + 1] = x->top_comp_est_rd[pos];
+      x->top_comp_est_rd[pos] = tmp_rd;
+      break;
+    default:
+      for (int j = TOP_COMP_EST_RD_COUNT - 1; j > pos; j--) {
         x->top_comp_est_rd[j] = x->top_comp_est_rd[j - 1];
       }
-      x->top_comp_est_rd[i] = tmp_rd;
+      x->top_comp_est_rd[pos] = tmp_rd;
       break;
-    }
   }
 }
 

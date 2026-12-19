@@ -239,6 +239,86 @@ static AVM_INLINE int mgrid_chunk_equal(MB_MODE_INFO *const *a,
   return 1;
 }
 
+static void update_segmentation_map_strip(AV2_COMP *cpi, int row_start,
+                                         int row_end) {
+  AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int mi_cols = mi_params->mi_cols;
+  const int mi_stride = mi_params->mi_stride;
+  const bool reuse_prev_rows = cpi->oxcf.q_cfg.aq_mode == VARIANCE_AQ;
+  MB_MODE_INFO **mi_4x4_ptr =
+      mi_params->mi_grid_base + (size_t)row_start * mi_stride;
+  uint8_t *cache_ptr =
+      cm->cur_frame->seg_map + (size_t)row_start * mi_cols;
+  MB_MODE_INFO **prev_mi_4x4 = NULL;
+  uint8_t *prev_cache = NULL;
+  enum { SEG_MAP_CHUNK_COLS = 8 };  // 64 bytes of row pointers.
+
+  for (int row = row_start; row < row_end; row++) {
+    MB_MODE_INFO **const mi_4x4 = mi_4x4_ptr;
+    uint8_t *const cache = cache_ptr;
+    if (reuse_prev_rows && row > row_start) {
+      for (int col = 0; col < mi_cols; col += SEG_MAP_CHUNK_COLS) {
+        const int chunk_end = AVMMIN(col + SEG_MAP_CHUNK_COLS, mi_cols);
+        const int n = chunk_end - col;
+        if (mgrid_chunk_equal(mi_4x4 + col, prev_mi_4x4 + col, n)) {
+          memcpy(cache + col, prev_cache + col, (size_t)n);
+          continue;
+        }
+        int c = col;
+        while (c < chunk_end) {
+          MB_MODE_INFO *const mi = mi_4x4[c];
+          const int start = c++;
+          while (c < chunk_end && mi_4x4[c] == mi) c++;
+          const int run = c - start;
+          if (run > 1) {
+            memset(cache + start, mi->segment_id, (size_t)run);
+          } else {
+            cache[start] = mi->segment_id;
+          }
+        }
+      }
+    } else {
+      int col = 0;
+      while (col < mi_cols) {
+        MB_MODE_INFO *const mi = mi_4x4[col];
+        const int start = col++;
+        while (col < mi_cols && mi_4x4[col] == mi) col++;
+        const int run = col - start;
+        if (run > 1) {
+          memset(cache + start, mi->segment_id, (size_t)run);
+        } else {
+          cache[start] = mi->segment_id;
+        }
+      }
+    }
+    prev_mi_4x4 = mi_4x4;
+    prev_cache = cache;
+    mi_4x4_ptr += mi_stride;
+    cache_ptr += mi_cols;
+  }
+}
+
+typedef struct SegMapStripTask {
+  AV2_COMP *cpi;
+  const int *starts;
+  int nstrips;
+  int next_strip;
+} SegMapStripTask;
+
+static int seg_map_strip_worker_hook(void *arg1, void *arg2) {
+  SegMapStripTask *const task = (SegMapStripTask *)arg1;
+  (void)arg2;
+  for (;;) {
+    const int strip =
+        __atomic_fetch_add(&task->next_strip, 1, __ATOMIC_RELAXED);
+    if (strip >= task->nstrips) break;
+    update_segmentation_map_strip(task->cpi, task->starts[strip],
+                                  task->starts[strip + 1]);
+  }
+  return 1;
+}
+
 static void update_reference_segmentation_map(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -246,6 +326,72 @@ static void update_reference_segmentation_map(AV2_COMP *cpi) {
   const int mi_rows = mi_params->mi_rows;
   const int mi_stride = mi_params->mi_stride;
   const bool reuse_prev_rows = cpi->oxcf.q_cfg.aq_mode == VARIANCE_AQ;
+  if (mi_rows > 1 && mi_cols > 0 && cpi->mt_info.workers != NULL &&
+      cpi->mt_info.num_workers > 1) {
+    int nworkers = cpi->mt_info.num_workers;
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    const int nstrips = AVMMIN(nworkers, mi_rows);
+    if (nstrips > 1) {
+      int *starts = (int *)avm_malloc((size_t)(nstrips + 1) * sizeof(*starts));
+      if (starts != NULL) {
+        starts[0] = 0;
+        starts[nstrips] = mi_rows;
+        const uint8_t *const cache_base = cm->cur_frame->seg_map;
+        for (int k = 1; k < nstrips; ++k) {
+          const int lo = starts[k - 1] + 1;
+          const int hi = mi_rows - (nstrips - k);
+          int target = (int)(((int64_t)k * mi_rows) / nstrips);
+          if (target < lo) target = lo;
+          if (target > hi) target = hi;
+          int best = target;
+          int best_diff = INT_MAX;
+          for (int row = lo; row <= hi; ++row) {
+            if ((((uintptr_t)cache_base + (size_t)row * mi_cols) & 63) == 0) {
+              const int diff = row > target ? row - target : target - row;
+              if (diff < best_diff) {
+                best_diff = diff;
+                best = row;
+              }
+            }
+          }
+          starts[k] = best;
+        }
+        SegMapStripTask task;
+        task.cpi = cpi;
+        task.starts = starts;
+        task.nstrips = nstrips;
+        task.next_strip = 0;
+        const AVxWorkerInterface *const winterface =
+            avm_get_worker_interface();
+        AVxWorker *const workers = cpi->mt_info.workers;
+        for (int i = 1; i < nworkers; ++i) {
+          AVxWorker *const worker = &workers[i];
+          worker->hook = seg_map_strip_worker_hook;
+          worker->data1 = &task;
+          worker->data2 = NULL;
+          worker->had_error = 0;
+          winterface->launch(worker);
+        }
+        {
+          AVxWorker *const worker = &workers[0];
+          worker->hook = seg_map_strip_worker_hook;
+          worker->data1 = &task;
+          worker->data2 = NULL;
+          worker->had_error = 0;
+          winterface->execute(worker);
+        }
+        int had_error = workers[0].had_error;
+        for (int i = 1; i < nworkers; ++i) {
+          if (!winterface->sync(&workers[i])) had_error = 1;
+        }
+        avm_free(starts);
+        if (!had_error) return;
+      }
+    }
+  }
   MB_MODE_INFO **mi_4x4_ptr = mi_params->mi_grid_base;
   uint8_t *cache_ptr = cm->cur_frame->seg_map;
   MB_MODE_INFO **prev_mi_4x4 = NULL;

@@ -3407,11 +3407,9 @@ static void gdf_inference_pair_unit(
     const int32_t idx_off0 = gdf_idx_offset[0];
     const int32_t idx_off1 = gdf_idx_offset[1];
 
-    for (int i = 0; i < blk_height; i++) {
-      const uint16_t *rec_row = rec_pnt + i * rec_stride;
+    for (int i = 0; i < blk_height; i += 2) {
+      const int rows = AVMMIN(2, blk_height - i);
       const uint32_t *cls_row = gdf_cls_pnt + (i >> 1) * gdf_cls_stride;
-      int16_t *err_row0 = err_pnt0 + i * err_stride;
-      int16_t *err_row1 = err_pnt1 + i * err_stride;
       const uint16_t *lap_row[GDF_NET_INP_GRD_NUM];
       for (int g = 0; g < GDF_NET_INP_GRD_NUM; g++) {
         lap_row[g] = gdf_lap_pnt[g] + (i >> 1) * gdf_lap_stride;
@@ -3431,111 +3429,6 @@ static void gdf_inference_pair_unit(
         const uint8x8_t idx_hi = vadd_u8(idx_lo, vdup_n_u8(1));
         const uint8x16_t idx16 =
             vcombine_u8(vzip1_u8(idx_lo, idx_hi), vzip2_u8(idx_lo, idx_hi));
-
-        const uint16x8_t rec_u16 = vld1q_u16(rec_row + j);
-        const int16x8_t rec16 = vreinterpretq_s16_u16(rec_u16);
-
-        int32x4_t a0_0_lo = vdupq_n_s32(0), a0_0_hi = vdupq_n_s32(0);
-        int32x4_t a0_1_lo = vdupq_n_s32(0), a0_1_hi = vdupq_n_s32(0);
-        int32x4_t a0_2_lo = vdupq_n_s32(0), a0_2_hi = vdupq_n_s32(0);
-        int32x4_t a1_0_lo = vdupq_n_s32(0), a1_0_hi = vdupq_n_s32(0);
-        int32x4_t a1_1_lo = vdupq_n_s32(0), a1_1_hi = vdupq_n_s32(0);
-        int32x4_t a1_2_lo = vdupq_n_s32(0), a1_2_hi = vdupq_n_s32(0);
-
-        for (int k = 0; k < GDF_OPTS_INP_TOT; k++) {
-          int16x8_t inp0, inp1;
-          if (k < GDF_NET_INP_REC_NUM) {
-            const uint16_t *s_fwd =
-                rec_row + j +
-                (gdf_guided_sample_coordinates_fwd[k][0] * rec_stride) +
-                gdf_guided_sample_coordinates_fwd[k][1];
-            const uint16_t *s_bwd =
-                rec_row + j +
-                (gdf_guided_sample_coordinates_bwd[k][0] * rec_stride) +
-                gdf_guided_sample_coordinates_bwd[k][1];
-            int16x8_t df =
-                vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(s_fwd)),
-                                    rec16),
-                          shift16);
-            int16x8_t db =
-                vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(s_bwd)),
-                                    rec16),
-                          shift16);
-
-            const int16x8_t clip0_0 = gdf_pair_pick_s16(
-                alpha0 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
-            const int16x8_t df0 = vminq_s16(vmaxq_s16(df, vnegq_s16(clip0_0)),
-                                            clip0_0);
-            const int16x8_t db0 = vminq_s16(vmaxq_s16(db, vnegq_s16(clip0_0)),
-                                            clip0_0);
-            inp0 = vminq_s16(
-                vmaxq_s16(vaddq_s16(df0, db0), min_inp), max_inp);
-
-            const int16x8_t clip1_0 = gdf_pair_pick_s16(
-                alpha1 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
-            const int16x8_t df1 = vminq_s16(vmaxq_s16(df, vnegq_s16(clip1_0)),
-                                            clip1_0);
-            const int16x8_t db1 = vminq_s16(vmaxq_s16(db, vnegq_s16(clip1_0)),
-                                            clip1_0);
-            inp1 = vminq_s16(
-                vmaxq_s16(vaddq_s16(df1, db1), min_inp), max_inp);
-          } else {
-            const uint16x8_t lap =
-                vld1q_u16(lap_row[k - GDF_NET_INP_REC_NUM] + j);
-            uint32x4_t lo = vshlq_u32(vmovl_u16(vget_low_u16(lap)), shift32);
-            uint32x4_t hi = vshlq_u32(vmovl_high_u16(lap), shift32);
-            lo = vshrq_n_u32(lo, GDF_TRAIN_GRD_SHIFT);
-            hi = vshrq_n_u32(hi, GDF_TRAIN_GRD_SHIFT);
-            const int16x8_t s16 = vreinterpretq_s16_u16(
-                vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)));
-
-            const int16x8_t clip0_0 = gdf_pair_pick_s16(
-                alpha0 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
-            inp0 = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip0_0)), clip0_0);
-
-            const int16x8_t clip1_0 = gdf_pair_pick_s16(
-                alpha1 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
-            inp1 = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip1_0)), clip1_0);
-          }
-
-          {
-            const int16x4_t in_lo = vget_low_s16(inp0);
-            const int16_t *w0 = weight0 + k * GDF_TRAIN_CLS_NUM;
-            const int16x8_t w0v = gdf_pair_pick_s16(w0, idx16, uniform_cls,
-                                                    uni_cls);
-            const int16x8_t w1v = gdf_pair_pick_s16(
-                w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16, uniform_cls,
-                uni_cls);
-            const int16x8_t w2v = gdf_pair_pick_s16(
-                w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
-                uniform_cls, uni_cls);
-            a0_0_lo = vmlal_s16(a0_0_lo, in_lo, vget_low_s16(w0v));
-            a0_0_hi = vmlal_high_s16(a0_0_hi, inp0, w0v);
-            a0_1_lo = vmlal_s16(a0_1_lo, in_lo, vget_low_s16(w1v));
-            a0_1_hi = vmlal_high_s16(a0_1_hi, inp0, w1v);
-            a0_2_lo = vmlal_s16(a0_2_lo, in_lo, vget_low_s16(w2v));
-            a0_2_hi = vmlal_high_s16(a0_2_hi, inp0, w2v);
-          }
-          {
-            const int16x4_t in_lo = vget_low_s16(inp1);
-            const int16_t *w0 = weight1 + k * GDF_TRAIN_CLS_NUM;
-            const int16x8_t w0v = gdf_pair_pick_s16(w0, idx16, uniform_cls,
-                                                    uni_cls);
-            const int16x8_t w1v = gdf_pair_pick_s16(
-                w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16, uniform_cls,
-                uni_cls);
-            const int16x8_t w2v = gdf_pair_pick_s16(
-                w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
-                uniform_cls, uni_cls);
-            a1_0_lo = vmlal_s16(a1_0_lo, in_lo, vget_low_s16(w0v));
-            a1_0_hi = vmlal_high_s16(a1_0_hi, inp1, w0v);
-            a1_1_lo = vmlal_s16(a1_1_lo, in_lo, vget_low_s16(w1v));
-            a1_1_hi = vmlal_high_s16(a1_1_hi, inp1, w1v);
-            a1_2_lo = vmlal_s16(a1_2_lo, in_lo, vget_low_s16(w2v));
-            a1_2_hi = vmlal_high_s16(a1_2_hi, inp1, w2v);
-          }
-        }
-
         const uint8x8_t cls2 = vshl_n_u8(cls8, 2);
         const uint8x16_t cls2_16 = vcombine_u8(cls2, cls2);
         const uint8x16_t cls_idx_lo =
@@ -3543,60 +3436,175 @@ static void gdf_inference_pair_unit(
         const uint8x16_t cls_idx_hi =
             vaddq_u8(vqtbl1q_u8(cls2_16, v_expand_hi), v_byte_pat);
 
-        const int32x4_t tb0_lo = gdf_pair_combine_idx(
-            gdf_pair_norm_clip_i32(
-                a0_0_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v0, cls_idx_lo)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a0_1_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v1, cls_idx_lo)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a0_2_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v2, cls_idx_lo)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            idx_off0, idx_off1);
-        const int32x4_t tb0_hi = gdf_pair_combine_idx(
-            gdf_pair_norm_clip_i32(
-                a0_0_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v0, cls_idx_hi)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a0_1_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v1, cls_idx_hi)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a0_2_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v2, cls_idx_hi)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            idx_off0, idx_off1);
-        const int32x4_t tb1_lo = gdf_pair_combine_idx(
-            gdf_pair_norm_clip_i32(
-                a1_0_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v0, cls_idx_lo)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a1_1_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v1, cls_idx_lo)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a1_2_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v2, cls_idx_lo)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            idx_off0, idx_off1);
-        const int32x4_t tb1_hi = gdf_pair_combine_idx(
-            gdf_pair_norm_clip_i32(
-                a1_0_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v0, cls_idx_hi)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a1_1_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v1, cls_idx_hi)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            gdf_pair_norm_clip_i32(
-                a1_2_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v2, cls_idx_hi)),
-                v_scale, v_half, v_idx_min, v_zero, v_max_idx),
-            idx_off0, idx_off1);
+        int16x8_t grad0[GDF_NET_INP_GRD_NUM];
+        int16x8_t grad1[GDF_NET_INP_GRD_NUM];
+        for (int k = 0; k < GDF_NET_INP_GRD_NUM; k++) {
+          const int kk = GDF_NET_INP_REC_NUM + k;
+          const uint16x8_t lap = vld1q_u16(lap_row[k] + j);
+          uint32x4_t lo = vshlq_u32(vmovl_u16(vget_low_u16(lap)), shift32);
+          uint32x4_t hi = vshlq_u32(vmovl_high_u16(lap), shift32);
+          lo = vshrq_n_u32(lo, GDF_TRAIN_GRD_SHIFT);
+          hi = vshrq_n_u32(hi, GDF_TRAIN_GRD_SHIFT);
+          const int16x8_t s16 = vreinterpretq_s16_u16(
+              vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)));
+          const int16x8_t clip0_0 = gdf_pair_pick_s16(
+              alpha0 + kk * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
+          grad0[k] = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip0_0)), clip0_0);
+          const int16x8_t clip1_0 = gdf_pair_pick_s16(
+              alpha1 + kk * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
+          grad1[k] = vminq_s16(vmaxq_s16(s16, vnegq_s16(clip1_0)), clip1_0);
+        }
 
-        int32_t tb_idx0[8];
-        int32_t tb_idx1[8];
-        vst1q_s32(tb_idx0, tb0_lo);
-        vst1q_s32(tb_idx0 + 4, tb0_hi);
-        vst1q_s32(tb_idx1, tb1_lo);
-        vst1q_s32(tb_idx1 + 4, tb1_hi);
-        for (int t = 0; t < 8; t++) {
-          err_row0[j + t] = (int16_t)gdftable0[tb_idx0[t]];
-          err_row1[j + t] = (int16_t)gdftable1[tb_idx1[t]];
+        for (int r = 0; r < rows; ++r) {
+          const int ii = i + r;
+          const uint16_t *rec_row = rec_pnt + ii * rec_stride;
+          int16_t *err_row0 = err_pnt0 + ii * err_stride;
+          int16_t *err_row1 = err_pnt1 + ii * err_stride;
+          const uint16x8_t rec_u16 = vld1q_u16(rec_row + j);
+          const int16x8_t rec16 = vreinterpretq_s16_u16(rec_u16);
+
+          int32x4_t a0_0_lo = vdupq_n_s32(0), a0_0_hi = vdupq_n_s32(0);
+          int32x4_t a0_1_lo = vdupq_n_s32(0), a0_1_hi = vdupq_n_s32(0);
+          int32x4_t a0_2_lo = vdupq_n_s32(0), a0_2_hi = vdupq_n_s32(0);
+          int32x4_t a1_0_lo = vdupq_n_s32(0), a1_0_hi = vdupq_n_s32(0);
+          int32x4_t a1_1_lo = vdupq_n_s32(0), a1_1_hi = vdupq_n_s32(0);
+          int32x4_t a1_2_lo = vdupq_n_s32(0), a1_2_hi = vdupq_n_s32(0);
+
+          for (int k = 0; k < GDF_OPTS_INP_TOT; k++) {
+            int16x8_t inp0, inp1;
+            if (k < GDF_NET_INP_REC_NUM) {
+              const uint16_t *s_fwd =
+                  rec_row + j +
+                  (gdf_guided_sample_coordinates_fwd[k][0] * rec_stride) +
+                  gdf_guided_sample_coordinates_fwd[k][1];
+              const uint16_t *s_bwd =
+                  rec_row + j +
+                  (gdf_guided_sample_coordinates_bwd[k][0] * rec_stride) +
+                  gdf_guided_sample_coordinates_bwd[k][1];
+              int16x8_t df =
+                  vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(s_fwd)),
+                                      rec16),
+                            shift16);
+              int16x8_t db =
+                  vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(s_bwd)),
+                                      rec16),
+                            shift16);
+
+              const int16x8_t clip0_0 = gdf_pair_pick_s16(
+                  alpha0 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
+              const int16x8_t df0 = vminq_s16(vmaxq_s16(df, vnegq_s16(clip0_0)),
+                                              clip0_0);
+              const int16x8_t db0 = vminq_s16(vmaxq_s16(db, vnegq_s16(clip0_0)),
+                                              clip0_0);
+              inp0 = vminq_s16(
+                  vmaxq_s16(vaddq_s16(df0, db0), min_inp), max_inp);
+
+              const int16x8_t clip1_0 = gdf_pair_pick_s16(
+                  alpha1 + k * GDF_TRAIN_CLS_NUM, idx16, uniform_cls, uni_cls);
+              const int16x8_t df1 = vminq_s16(vmaxq_s16(df, vnegq_s16(clip1_0)),
+                                              clip1_0);
+              const int16x8_t db1 = vminq_s16(vmaxq_s16(db, vnegq_s16(clip1_0)),
+                                              clip1_0);
+              inp1 = vminq_s16(
+                  vmaxq_s16(vaddq_s16(df1, db1), min_inp), max_inp);
+            } else {
+              inp0 = grad0[k - GDF_NET_INP_REC_NUM];
+              inp1 = grad1[k - GDF_NET_INP_REC_NUM];
+            }
+
+            {
+              const int16x4_t in_lo = vget_low_s16(inp0);
+              const int16_t *w0 = weight0 + k * GDF_TRAIN_CLS_NUM;
+              const int16x8_t w0v = gdf_pair_pick_s16(w0, idx16, uniform_cls,
+                                                      uni_cls);
+              const int16x8_t w1v = gdf_pair_pick_s16(
+                  w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
+                  uniform_cls, uni_cls);
+              const int16x8_t w2v = gdf_pair_pick_s16(
+                  w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
+                  uniform_cls, uni_cls);
+              a0_0_lo = vmlal_s16(a0_0_lo, in_lo, vget_low_s16(w0v));
+              a0_0_hi = vmlal_high_s16(a0_0_hi, inp0, w0v);
+              a0_1_lo = vmlal_s16(a0_1_lo, in_lo, vget_low_s16(w1v));
+              a0_1_hi = vmlal_high_s16(a0_1_hi, inp0, w1v);
+              a0_2_lo = vmlal_s16(a0_2_lo, in_lo, vget_low_s16(w2v));
+              a0_2_hi = vmlal_high_s16(a0_2_hi, inp0, w2v);
+            }
+            {
+              const int16x4_t in_lo = vget_low_s16(inp1);
+              const int16_t *w0 = weight1 + k * GDF_TRAIN_CLS_NUM;
+              const int16x8_t w0v = gdf_pair_pick_s16(w0, idx16, uniform_cls,
+                                                      uni_cls);
+              const int16x8_t w1v = gdf_pair_pick_s16(
+                  w0 + GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
+                  uniform_cls, uni_cls);
+              const int16x8_t w2v = gdf_pair_pick_s16(
+                  w0 + 2 * GDF_OPTS_INP_TOT * GDF_TRAIN_CLS_NUM, idx16,
+                  uniform_cls, uni_cls);
+              a1_0_lo = vmlal_s16(a1_0_lo, in_lo, vget_low_s16(w0v));
+              a1_0_hi = vmlal_high_s16(a1_0_hi, inp1, w0v);
+              a1_1_lo = vmlal_s16(a1_1_lo, in_lo, vget_low_s16(w1v));
+              a1_1_hi = vmlal_high_s16(a1_1_hi, inp1, w1v);
+              a1_2_lo = vmlal_s16(a1_2_lo, in_lo, vget_low_s16(w2v));
+              a1_2_hi = vmlal_high_s16(a1_2_hi, inp1, w2v);
+            }
+          }
+
+          const int32x4_t tb0_lo = gdf_pair_combine_idx(
+              gdf_pair_norm_clip_i32(
+                  a0_0_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v0, cls_idx_lo)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a0_1_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v1, cls_idx_lo)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a0_2_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v2, cls_idx_lo)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              idx_off0, idx_off1);
+          const int32x4_t tb0_hi = gdf_pair_combine_idx(
+              gdf_pair_norm_clip_i32(
+                  a0_0_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v0, cls_idx_hi)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a0_1_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v1, cls_idx_hi)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a0_2_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias0_v2, cls_idx_hi)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              idx_off0, idx_off1);
+          const int32x4_t tb1_lo = gdf_pair_combine_idx(
+              gdf_pair_norm_clip_i32(
+                  a1_0_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v0, cls_idx_lo)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a1_1_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v1, cls_idx_lo)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a1_2_lo, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v2, cls_idx_lo)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              idx_off0, idx_off1);
+          const int32x4_t tb1_hi = gdf_pair_combine_idx(
+              gdf_pair_norm_clip_i32(
+                  a1_0_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v0, cls_idx_hi)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a1_1_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v1, cls_idx_hi)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              gdf_pair_norm_clip_i32(
+                  a1_2_hi, vreinterpretq_s32_u8(vqtbl1q_u8(bias1_v2, cls_idx_hi)),
+                  v_scale, v_half, v_idx_min, v_zero, v_max_idx),
+              idx_off0, idx_off1);
+
+          int32_t tb_idx0[8];
+          int32_t tb_idx1[8];
+          vst1q_s32(tb_idx0, tb0_lo);
+          vst1q_s32(tb_idx0 + 4, tb0_hi);
+          vst1q_s32(tb_idx1, tb1_lo);
+          vst1q_s32(tb_idx1 + 4, tb1_hi);
+          for (int t = 0; t < 8; t++) {
+            err_row0[j + t] = (int16_t)gdftable0[tb_idx0[t]];
+            err_row1[j + t] = (int16_t)gdftable1[tb_idx1[t]];
+          }
         }
       }
     }

@@ -1657,13 +1657,46 @@ static void tf_lane_free(TfLane *lane) {
 #endif
 }
 
+// Seed a lane's sparse search view with only the live fields read by temporal
+// filter motion search and prediction. Immutable tables and shared search-site
+// configurations remain owned by the encoder context.
+static void tf_lane_seed_search_view(TfLane *lane, const AV2_COMP *cpi) {
+  MACROBLOCK *const mb = lane->mb;
+  MACROBLOCKD *const mbd = &mb->e_mbd;
+  const MACROBLOCK *const src = &cpi->td.mb;
+  const MACROBLOCKD *const smbd = &src->e_mbd;
+  mb->mv_limits = src->mv_limits;
+  mb->plane[0].src = src->plane[0].src;
+  mb->mv_costs.errorperbit = src->mv_costs.errorperbit;
+  mb->mv_costs.sadperbit = src->mv_costs.sadperbit;
+  mbd->plane[0].pre[0] = smbd->plane[0].pre[0];
+  mbd->bd = smbd->bd;
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    mbd->plane[p].subsampling_x = smbd->plane[p].subsampling_x;
+    mbd->plane[p].subsampling_y = smbd->plane[p].subsampling_y;
+  }
+  mbd->mi_row = smbd->mi_row;
+  mbd->mi_col = smbd->mi_col;
+  mbd->tree_type = smbd->tree_type;
+  mbd->block_ref_scale_factors[0] = smbd->block_ref_scale_factors[0];
+  mbd->block_ref_scale_factors[1] = smbd->block_ref_scale_factors[1];
+}
+
 static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx) {
   memset(lane, 0, sizeof(*lane));
   lane->ctx = ctx;
   lane->mb = (MACROBLOCK *)avm_malloc(sizeof(*lane->mb));
   if (lane->mb == NULL) return 0;
-  *lane->mb = cpi->td.mb;
   lane->owns_mb = 1;
+  if (tf_r5_item_enabled("AV2_R5_134")) {
+    const char *const poison = getenv("AV2_R5_134_POISON");
+    if (poison != NULL && atoi(poison) != 0) {
+      memset(lane->mb, 0xA5, sizeof(*lane->mb));
+    }
+    tf_lane_seed_search_view(lane, cpi);
+  } else {
+    *lane->mb = cpi->td.mb;
+  }
   lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
   if (lane->tmp_mb_mode_info == NULL) {
     tf_lane_free(lane);
@@ -1676,6 +1709,8 @@ static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx) {
     tf_lane_free(lane);
     return 0;
   }
+  // Rebind the temporary prediction scratch to this lane's own buffer.
+  lane->mb->e_mbd.tmp_upsample_pred = lane->pred;
   return 1;
 }
 

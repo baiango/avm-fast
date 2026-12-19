@@ -43,6 +43,11 @@ struct AVxWorkerImpl {
 
 static void execute(AVxWorker *const worker);  // Forward declaration.
 
+// Worker whose hook is currently running on this thread. Control calls issued
+// re-entrantly from a worker's own hook are rejected instead of deadlocking on
+// that worker's completion.
+static _Thread_local const AVxWorker *g_executing_worker = NULL;
+
 static THREADFN thread_loop(void *ptr) {
   AVxWorker *const worker = (AVxWorker *)ptr;
 #ifdef __APPLE__
@@ -74,7 +79,11 @@ static THREADFN thread_loop(void *ptr) {
       pthread_cond_wait(&worker->impl_->condition_, &worker->impl_->mutex_);
     }
     if (worker->status_ == WORK) {
+      // Run the hook outside the mutex so a joining controller can acquire the
+      // lock while the worker is still executing.
+      pthread_mutex_unlock(&worker->impl_->mutex_);
       execute(worker);
+      pthread_mutex_lock(&worker->impl_->mutex_);
       worker->status_ = OK;
     } else if (worker->status_ == NOT_OK) {  // finish the worker
       done = 1;
@@ -91,7 +100,7 @@ static void change_state(AVxWorker *const worker, AVxWorkerStatus new_status) {
   // No-op when attempting to change state on a thread that didn't come up.
   // Checking status_ without acquiring the lock first would result in a data
   // race.
-  if (worker->impl_ == NULL) return;
+  if (worker->impl_ == NULL || g_executing_worker == worker) return;
 
   pthread_mutex_lock(&worker->impl_->mutex_);
   if (worker->status_ >= OK) {
@@ -127,6 +136,7 @@ static int worker_sync(AVxWorker *const worker) {
 
 static int reset(AVxWorker *const worker) {
   int ok = 1;
+  if (g_executing_worker == worker) return 0;
   worker->had_error = 0;
   if (worker->status_ < OK) {
 #if CONFIG_MULTITHREAD
@@ -179,9 +189,12 @@ static int reset(AVxWorker *const worker) {
 }
 
 static void execute(AVxWorker *const worker) {
+  const AVxWorker *const prev_executing = g_executing_worker;
+  g_executing_worker = worker;
   if (worker->hook != NULL) {
     worker->had_error |= !worker->hook(worker->data1, worker->data2);
   }
+  g_executing_worker = prev_executing;
 }
 
 static void launch(AVxWorker *const worker) {
@@ -203,6 +216,7 @@ static void request_end(AVxWorker *const worker) {
 }
 
 static void join(AVxWorker *const worker) {
+  if (g_executing_worker == worker) return;
 #if CONFIG_MULTITHREAD
   if (worker->impl_ != NULL) {
     pthread_join(worker->impl_->thread_, NULL);

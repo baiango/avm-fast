@@ -98,6 +98,32 @@ static int cost_and_tokenize_map(Av2ColorMapParam *param, TokenExtra **t,
       }
     }
     const int ctx = ax2 == 0 ? 3 : prev_identity_row_flag;
+    if (calc_rate) {
+      // In rate-only mode copy lines signal only the row flag and constant
+      // lines signal only their first symbol; neither needs per-pixel color
+      // contexts. Token generation and statistics still walk every pixel.
+      if (line_copy_flag) {
+        this_rate += (*identity_row_cost)[ctx][identity_row_flag];
+        prev_identity_row_flag = identity_row_flag;
+        continue;
+      }
+      if (identity_row_flag == 1) {
+        this_rate += (*identity_row_cost)[ctx][identity_row_flag];
+        if (ax2 > 0) {
+          const int y = direction ? 0 : ax2;
+          const int x = direction ? ax2 : 0;
+          uint8_t color_order[PALETTE_MAX_SIZE];
+          int color_new_idx;
+          const int color_ctx = av2_get_palette_color_index_context(
+              color_map, plane_block_width, y, x, color_order, &color_new_idx);
+          assert(color_new_idx >= 0 && color_new_idx < num_colors);
+          this_rate +=
+              (*color_cost)[palette_size_idx][color_ctx][color_new_idx];
+        }
+        prev_identity_row_flag = identity_row_flag;
+        continue;
+      }
+    }
     for (int ax1 = 0; ax1 < axis1_limit; ax1++) {
       if (ax1 == 0 && ax2 == 0) {
         if (!calc_rate) {

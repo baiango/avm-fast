@@ -1219,8 +1219,6 @@ static void loop_restoration_alloc(AV2LrSync *lr_sync, AV2_COMMON *cm,
   lr_sync->num_workers = num_workers;
   CHECK_MEM_ERROR(cm, lr_sync->job_queue,
                   avm_malloc(sizeof(*lr_sync->job_queue) * num_rows_lr));
-  CHECK_MEM_ERROR(cm, lr_sync->job_sort_tmp,
-                  avm_malloc(sizeof(*lr_sync->job_sort_tmp) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_sort_keys,
                   avm_malloc(sizeof(*lr_sync->job_sort_keys) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_template,
@@ -1237,7 +1235,6 @@ void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers) {
     }
 #endif  // CONFIG_MULTITHREAD
 
-    avm_free(lr_sync->job_sort_tmp);
     avm_free(lr_sync->job_sort_keys);
     avm_free(lr_sync->job_template);
     avm_free(lr_sync->job_queue);
@@ -1636,39 +1633,43 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
 
   const int num_jobs = lr_sync->job_template_count;
   if (num_jobs > lr_sync->rows) return 0;
-  AV2LrMTInfo *const lr_job_queue = lr_sync->job_queue;
+  const AV2LrMTInfo *const job_template = lr_sync->job_template;
+  AV2LrSortKey *const keys = lr_sync->job_sort_keys;
   for (int i = 0; i < num_jobs; ++i) {
-    lr_job_queue[i] = lr_sync->job_template[i];
-    const int plane = lr_job_queue[i].plane;
+    const AV2LrMTInfo *const job = &job_template[i];
+    const int plane = job->plane;
     const int is_uv = plane > 0;
-    const int unit_idx =
-        lr_job_queue[i].unit_idx0 +
-        lr_job_queue[i].lr_unit_row * lr_job_queue[i].unit_stride +
-        lr_job_queue[i].hunit_start;
+    const int unit_idx = job->unit_idx0 + job->lr_unit_row * job->unit_stride +
+                         job->hunit_start;
     const RestorationType unit_rtype =
         ctxt[plane].rsi->unit_info[unit_idx].restoration_type;
-    const int lru_width =
-        lr_job_queue[i].limits.h_end - lr_job_queue[i].limits.h_start;
-    lr_job_queue[i].none_type_count = unit_rtype == RESTORE_NONE ? 1 : 0;
-    lr_job_queue[i].work_estimate =
-        lru_width * lr_unit_cost(unit_rtype, is_uv) *
-        lr_job_queue[i].proc_height;
-    lr_job_queue[i].order = i;
-    lr_sync->jobs_enqueued = i + 1;
+    const int lru_width = job->limits.h_end - job->limits.h_start;
+    keys[i].work_estimate =
+        lru_width * lr_unit_cost(unit_rtype, is_uv) * job->proc_height;
+    keys[i].order = i;
+    keys[i].index = i;
   }
-
-  if (num_jobs > 1) {
-    AV2LrSortKey *const keys = lr_sync->job_sort_keys;
-    AV2LrMTInfo *const tmp = lr_sync->job_sort_tmp;
-    for (int i = 0; i < num_jobs; ++i) {
-      keys[i].work_estimate = lr_job_queue[i].work_estimate;
-      keys[i].order = lr_job_queue[i].order;
-      keys[i].index = i;
-    }
+  if (num_jobs > 1)
     qsort(keys, num_jobs, sizeof(keys[0]), compare_lr_work_proc);
-    for (int i = 0; i < num_jobs; ++i) tmp[i] = lr_job_queue[keys[i].index];
-    lr_sync->job_queue = tmp;
-    lr_sync->job_sort_tmp = lr_job_queue;
+
+  AV2LrMTInfo *const lr_job_queue = lr_sync->job_queue;
+  for (int i = 0; i < num_jobs; ++i) {
+    const int src_idx = keys[i].index;
+    const AV2LrMTInfo *const template = &job_template[src_idx];
+    AV2LrMTInfo *const job = &lr_job_queue[i];
+    *job = *template;
+    const int plane = job->plane;
+    const int is_uv = plane > 0;
+    const int unit_idx = job->unit_idx0 + job->lr_unit_row * job->unit_stride +
+                         job->hunit_start;
+    const RestorationType unit_rtype =
+        ctxt[plane].rsi->unit_info[unit_idx].restoration_type;
+    const int lru_width = job->limits.h_end - job->limits.h_start;
+    job->none_type_count = unit_rtype == RESTORE_NONE ? 1 : 0;
+    job->work_estimate =
+        lru_width * lr_unit_cost(unit_rtype, is_uv) * job->proc_height;
+    job->order = src_idx;
+    lr_sync->jobs_enqueued = i + 1;
   }
 #if CONFIG_MULTITHREAD
   __atomic_store_n(&lr_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);

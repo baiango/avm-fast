@@ -195,7 +195,6 @@ typedef struct AV2LrSyncData {
   LRWorkerData *lrworkerdata;
 
   AV2LrMTInfo *job_queue;
-  AV2LrMTInfo *job_sort_tmp;
   AV2LrSortKey *job_sort_keys;
   AV2LrMTInfo *job_template;
   AV2LrGeomKey geom_key;

@@ -3553,6 +3553,65 @@ static int r5_run_worker_tasks(AVxWorker *workers, int nthreads,
   return ok;
 }
 
+static int r5_start_aux_tasks(AVxWorker *workers, int nthreads,
+                              AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) return 0;
+  if (nthreads > MAX_NUM_THREADS) nthreads = MAX_NUM_THREADS;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  const int naux = nthreads - 1;
+  for (int i = 0; i < naux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  return naux;
+}
+
+static void r5_join_aux_tasks(AVxWorker *workers, int naux) {
+  if (workers == NULL || naux <= 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < naux; ++i) {
+    (void)winterface->sync(&workers[i]);
+  }
+}
+
+typedef struct R5ClearTrajMapsCtx {
+  AV2_COMMON *cm;
+  int64_t cells;
+  int64_t total;
+  int num_aux;
+} R5ClearTrajMapsCtx;
+
+static int r5_clear_traj_maps_worker(void *data1, void *data2) {
+  R5ClearTrajMapsCtx *const ctx = (R5ClearTrajMapsCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_aux) return 1;
+  const int64_t cells = ctx->cells;
+  int64_t p = (ctx->total * idx) / ctx->num_aux;
+  const int64_t end = (ctx->total * (idx + 1)) / ctx->num_aux;
+  while (p < end) {
+    const int plane = (int)(p / cells);
+    const int rf = plane / 4;
+    const int which = plane % 4;
+    const int cell_start = (int)(p % cells);
+    int64_t remain = end - p;
+    int cells_here = (int)(cells - cell_start);
+    if ((int64_t)cells_here > remain) cells_here = (int)remain;
+    int_mv *dst;
+    if (which == 0) {
+      dst = ctx->cm->id_offset_map[rf];
+    } else {
+      dst = ctx->cm->blk_id_map[which - 1][rf];
+    }
+    for (int c = 0; c < cells_here; ++c) dst[cell_start + c].as_int = INVALID_MV;
+    p += cells_here;
+  }
+  return 1;
+}
+
 static int motion_field_projection_side_scan_parallel(
     AV2_COMMON *cm, MV_REFERENCE_FRAME start_frame,
     MV_REFERENCE_FRAME target_frame, int side_idx,
@@ -4548,12 +4607,27 @@ static void setup_motion_field_impl(AV2_COMMON *cm, AVxWorker *workers,
   cm->has_both_sides_refs = (cm->ref_frames_info.num_future_refs > 0) &&
                             (cm->ref_frames_info.num_past_refs > 0);
 
+  int clear_naux = 0;
+  R5ClearTrajMapsCtx clear_ctx;
   if (cm->seq_params.enable_mv_traj) {
-    for (int rf = 0; rf < INTER_REFS_PER_FRAME; ++rf) {
-      for (int i = 0; i < mvs_rows * mvs_cols; ++i) {
-        cm->id_offset_map[rf][i].as_int = INVALID_MV;
-        for (int k = 0; k < 3; ++k) {
-          cm->blk_id_map[k][rf][i].as_int = INVALID_MV;
+    const int64_t cells = (int64_t)mvs_rows * (int64_t)mvs_cols;
+    if (workers != NULL && nthreads > 1 && cells > 0) {
+      clear_ctx.cm = cm;
+      clear_ctx.cells = cells;
+      clear_ctx.total =
+          (int64_t)INTER_REFS_PER_FRAME * 4 * cells;
+      clear_ctx.num_aux = nthreads - 1;
+      if (clear_ctx.num_aux > MAX_NUM_THREADS - 1)
+        clear_ctx.num_aux = MAX_NUM_THREADS - 1;
+      clear_naux = r5_start_aux_tasks(workers, clear_ctx.num_aux + 1,
+                                      r5_clear_traj_maps_worker, &clear_ctx);
+    } else {
+      for (int rf = 0; rf < INTER_REFS_PER_FRAME; ++rf) {
+        for (int i = 0; i < mvs_rows * mvs_cols; ++i) {
+          cm->id_offset_map[rf][i].as_int = INVALID_MV;
+          for (int k = 0; k < 3; ++k) {
+            cm->blk_id_map[k][rf][i].as_int = INVALID_MV;
+          }
         }
       }
     }
@@ -4573,6 +4647,7 @@ static void setup_motion_field_impl(AV2_COMMON *cm, AVxWorker *workers,
   int rf_topo_stack_idx[INTER_REFS_PER_FRAME];
   if (!sort_and_update_ref_idx(cm, sort_ref, &nearest_past_sort_idx, rf_stack,
                                &stack_count, rf_topo_stack_idx)) {
+    r5_join_aux_tasks(workers, clear_naux);
     return;
   }
 
@@ -4639,6 +4714,7 @@ static void setup_motion_field_impl(AV2_COMMON *cm, AVxWorker *workers,
     // Cap the reference frame combination to 1 for reduced_ref_frame_mvs_mode.
     process_count = AVMMIN(1, process_count);
   }
+  r5_join_aux_tasks(workers, clear_naux);
   if (process_count > 0) {
     int active_hints[INTER_REFS_PER_FRAME];
     MV_REFERENCE_FRAME active_frames[INTER_REFS_PER_FRAME];

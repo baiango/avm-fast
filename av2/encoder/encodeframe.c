@@ -2759,9 +2759,7 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     cm->tmvp_sample_step = -1;
     AVxWorker *mf_workers = NULL;
     int mf_nthreads = 0;
-    if (!cm->seq_params.enable_mv_traj) {
-      r5_get_lfmt_workers(cpi, &mf_workers, &mf_nthreads);
-    }
+    r5_get_lfmt_workers(cpi, &mf_workers, &mf_nthreads);
     if (mf_workers != NULL) {
       av2_setup_motion_field_with_workers(cm, mf_workers, mf_nthreads);
     } else {

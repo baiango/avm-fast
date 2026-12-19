@@ -1430,9 +1430,100 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
   }
 }
 
+// First-pass workers read only the luma/UV source geometry, quantizer tables,
+// MACROBLOCKD view, active MV precision cost table and the per-block skip map.
+// The per-plane residual scratch, transform results and the multi-megabyte
+// coding cost tables are private or unused in the lookahead stage.
+static AVM_INLINE void copy_fp_worker_mv_costs(MvCosts *dst,
+                                               const MvCosts *src,
+                                               MvSubpelPrecision fr_precision) {
+  dst->errorperbit = src->errorperbit;
+  dst->sadperbit = src->sadperbit;
+  copy_enc_worker_mv_costs(dst, src, fr_precision);
+  // Full-pel LAP search evaluates entropy costs, including the small-vector
+  // column price table and its memoisation slot for the active precision.
+  const int mb_precision_set =
+      fr_precision < MV_PRECISION_HALF_PEL
+          ? 0
+          : MV_PRECISION_ONE_EIGHTH_PEL - fr_precision;
+  const PRECISION_SET *const precision_def =
+      &av2_mv_precision_sets[mb_precision_set];
+  for (int i = 0; i < precision_def->num_precisions; ++i) {
+    const MvSubpelPrecision precision = precision_def->precision[i];
+    memcpy(dst->short_col_mv_cost[precision], src->short_col_mv_cost[precision],
+           sizeof(dst->short_col_mv_cost[precision]));
+    memcpy(dst->small_cost_cache[precision], src->small_cost_cache[precision],
+           sizeof(dst->small_cost_cache[precision]));
+    dst->small_cost_gen[precision] = src->small_cost_gen[precision];
+  }
+}
+
+static AVM_INLINE void copy_fp_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src,
+                                         ThreadData *td,
+                                         const AV2_COMMON *cm) {
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    dst->plane[plane].src = src->plane[plane].src;
+    dst->plane[plane].quant_fp_QTX = src->plane[plane].quant_fp_QTX;
+    dst->plane[plane].round_fp_QTX = src->plane[plane].round_fp_QTX;
+    dst->plane[plane].quant_QTX = src->plane[plane].quant_QTX;
+    dst->plane[plane].round_QTX = src->plane[plane].round_QTX;
+    dst->plane[plane].quant_shift_QTX = src->plane[plane].quant_shift_QTX;
+    dst->plane[plane].zbin_QTX = src->plane[plane].zbin_QTX;
+    dst->plane[plane].dequant_QTX = src->plane[plane].dequant_QTX;
+    if (td->firstpass_ctx != NULL) {
+      dst->plane[plane].coeff = td->firstpass_ctx->coeff[plane];
+      dst->plane[plane].qcoeff = td->firstpass_ctx->qcoeff[plane];
+      dst->plane[plane].dqcoeff = td->firstpass_ctx->dqcoeff[plane];
+      dst->plane[plane].eobs = td->firstpass_ctx->eobs[plane];
+      dst->plane[plane].bobs = td->firstpass_ctx->bobs[plane];
+      dst->plane[plane].txb_entropy_ctx =
+          td->firstpass_ctx->txb_entropy_ctx[plane];
+    }
+  }
+  dst->e_mbd = src->e_mbd;
+  dst->mbmi_ext = td->mbmi_ext;
+  dst->palette_buffer = td->palette_buffer;
+  dst->comp_rd_buffer = td->comp_rd_buffer;
+  dst->tmp_conv_dst = td->tmp_conv_dst;
+  dst->opfl_vxy_bufs = td->opfl_vxy_bufs;
+  dst->opfl_gxy_bufs = td->opfl_gxy_bufs;
+  dst->opfl_dst_bufs = td->opfl_dst_bufs;
+  dst->tmp_pred_bufs = td->tmp_pred_bufs;
+  dst->upsample_pred = td->upsample_pred;
+  dst->coef_info = td->coef_info;
+  dst->e_mbd.tmp_conv_dst = dst->tmp_conv_dst;
+  dst->e_mbd.tmp_upsample_pred = dst->upsample_pred;
+  dst->e_mbd.opfl_vxy_bufs = dst->opfl_vxy_bufs;
+  dst->e_mbd.opfl_gxy_bufs = dst->opfl_gxy_bufs;
+  dst->e_mbd.opfl_dst_bufs = dst->opfl_dst_bufs;
+  dst->qindex = src->qindex;
+  dst->qindex_without_seg_delta = src->qindex_without_seg_delta;
+  dst->delta_qindex = src->delta_qindex;
+  dst->rdmult = src->rdmult;
+  dst->mb_energy = src->mb_energy;
+  dst->sb_energy_level = src->sb_energy_level;
+  copy_fp_worker_mv_costs(&dst->mv_costs, &src->mv_costs,
+                          cm->features.fr_mv_precision);
+  av2_bind_dv_costs(&dst->mv_costs, &dst->dv_costs);
+  dst->seg_skip_block = src->seg_skip_block;
+  dst->mv_limits = src->mv_limits;
+  dst->txfm_search_params = src->txfm_search_params;
+  dst->txfm_search_info.skip_txfm = src->txfm_search_info.skip_txfm;
+  memcpy(dst->txfm_search_info.blk_skip, src->txfm_search_info.blk_skip,
+         sizeof(dst->txfm_search_info.blk_skip));
+}
+
+static AVM_INLINE int fp_use_full_worker_copy(void) {
+  static int enabled = -1;
+  if (enabled < 0) enabled = getenv("AV2_FP_FULL_MB_COPY") != NULL;
+  return enabled;
+}
+
 static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                               int num_workers) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const AV2_COMMON *const cm = &cpi->common;
+  const int full_copy = fp_use_full_worker_copy();
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
@@ -1450,9 +1541,14 @@ static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     if (thread_data->td != &cpi->td) {
       InterModesInfo *const worker_inter_modes_info =
           thread_data->td->mb.inter_modes_info;
-      thread_data->td->mb = cpi->td.mb;
-      av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
-                        &thread_data->td->mb.dv_costs);
+      if (full_copy) {
+        thread_data->td->mb = cpi->td.mb;
+        av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
+                          &thread_data->td->mb.dv_costs);
+      } else {
+        copy_fp_worker_mb(&thread_data->td->mb, &cpi->td.mb, thread_data->td,
+                          cm);
+      }
       thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
     }
 

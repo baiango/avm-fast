@@ -1311,6 +1311,68 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
   }
 }
 
+#include "av2/encoder/lfmt.h"
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
+#define TIP_FILTER_MAX_STRIPES 1024
+
+typedef struct TipFilterJob {
+  AV2_COMP *cpi;
+  YV12_BUFFER_CONFIG *tip_frame_buf;
+  int y_height;
+  int y_width;
+  int y_crop_width;
+  int y_crop_height;
+  int nstripes;
+  int next_stripe;
+  int64_t stripe_sse[TIP_FILTER_MAX_STRIPES];
+} TipFilterJob;
+
+static void tip_filter_lfmt_qos(void) {
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+static void tip_filter_process_stripe(TipFilterJob *job, int idx) {
+  const int r0 = idx * 16;
+  const int r1 = AVMMIN(r0 + 16, job->y_height);
+  int64_t sse = 0;
+  if (r0 < job->y_crop_height) {
+    const int ch = AVMMIN(r1, job->y_crop_height) - r0;
+    if (ch > 0) {
+      sse = avm_highbd_get_y_sse_part(job->cpi->source, job->tip_frame_buf, 0,
+                                      job->y_crop_width, r0, ch);
+    }
+  }
+  job->stripe_sse[idx] = sse;
+  const YV12_BUFFER_CONFIG *const src = &job->cpi->last_frame_uf;
+  YV12_BUFFER_CONFIG *const dst = job->tip_frame_buf;
+  const uint16_t *srow = src->y_buffer + (size_t)r0 * src->y_stride;
+  uint16_t *drow = dst->y_buffer + (size_t)r0 * dst->y_stride;
+  const size_t row_bytes = (size_t)src->y_width * sizeof(uint16_t);
+  for (int r = r0; r < r1; ++r) {
+    memcpy(drow, srow, row_bytes);
+    srow += src->y_stride;
+    drow += dst->y_stride;
+  }
+}
+
+static int tip_filter_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_filter_lfmt_qos();
+  TipFilterJob *const job = (TipFilterJob *)arg1;
+  for (;;) {
+    const int idx =
+        __atomic_fetch_add(&job->next_stripe, 1, __ATOMIC_RELAXED);
+    if (idx >= job->nstripes) break;
+    tip_filter_process_stripe(job, idx);
+  }
+  return 1;
+}
+
 static AVM_INLINE double get_tip_frame_filter_cost(
     const YV12_BUFFER_CONFIG *sd, const YV12_BUFFER_CONFIG *tip, int rate,
     int rdmult, int bit_depth, int num_planes) {
@@ -1335,6 +1397,48 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
   cm->lf.tip_delta = tip_delta;
   init_tip_lf_parameter(cm, AVM_PLANE_Y, num_planes);
   loop_filter_tip_frame(cm, &td->mb.e_mbd, AVM_PLANE_Y, num_planes);
+
+  const int y_height = cpi->last_frame_uf.y_height;
+  const int nstripes = (y_height + 15) / 16;
+  if (num_planes == 1 && nstripes > 1 &&
+      nstripes <= TIP_FILTER_MAX_STRIPES) {
+    const int nthreads = av2_lfmt_num_workers(cpi);
+    if (nthreads > 1) {
+      AVxWorker *const workers = av2_lfmt_pool_get(cpi, nthreads);
+      if (workers != NULL) {
+        TipFilterJob job;
+        memset(&job, 0, sizeof(job));
+        job.cpi = cpi;
+        job.tip_frame_buf = tip_frame_buf;
+        job.y_height = y_height;
+        job.y_width = cpi->last_frame_uf.y_width;
+        job.y_crop_width = cpi->source->y_crop_width;
+        job.y_crop_height = cpi->source->y_crop_height;
+        job.nstripes = nstripes;
+        job.next_stripe = 0;
+        const int n_aux = AVMMIN(nthreads - 1, nstripes - 1);
+        const AVxWorkerInterface *const winterface =
+            avm_get_worker_interface();
+        for (int i = 0; i < n_aux; ++i) {
+          AVxWorker *const worker = &workers[i];
+          worker->hook = tip_filter_worker_hook;
+          worker->data1 = &job;
+          worker->data2 = NULL;
+          winterface->launch(worker);
+        }
+        tip_filter_worker_hook(&job, NULL);
+        for (int i = 0; i < n_aux; ++i) {
+          if (!winterface->sync(&workers[i])) {
+            assert(0 && "TIP filter worker failed");
+          }
+        }
+        int64_t filter_sse = 0;
+        for (int i = 0; i < nstripes; ++i) filter_sse += job.stripe_sse[i];
+        return RDCOST_DBL_WITH_NATIVE_BD_DIST(
+            td->mb.rdmult, /*rate=*/3, filter_sse, cm->seq_params.bit_depth);
+      }
+    }
+  }
 
   double filter_cost = get_tip_frame_filter_cost(
       cpi->source, tip_frame_buf, /*rate=*/3, td->mb.rdmult,

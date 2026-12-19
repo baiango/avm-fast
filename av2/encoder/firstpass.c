@@ -1109,41 +1109,89 @@ static void print_reconstruction_frame(
   fclose(recon_file);
 }
 
-static FRAME_STATS accumulate_frame_stats(FRAME_STATS *mb_stats, int mb_rows,
-                                          int mb_cols) {
+static FRAME_STATS accumulate_frame_stats(const AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const FirstPassData *const fd = &cpi->firstpass_data;
+  const int mb_rows = mi_params->mb_rows;
+  const int mb_cols = mi_params->mb_cols;
+  const int tile_cols = cm->tiles.cols;
   FRAME_STATS stats = { 0 };
-  int i, j;
+  int64_t intra_error = 0;
+  int64_t frame_avg_wavelet_energy = 0;
+  int64_t coded_error = 0;
+  int64_t sr_coded_error = 0;
+  int64_t tr_coded_error = 0;
+  int64_t mv_count = 0;
+  int64_t inter_count = 0;
+  int64_t second_ref_count = 0;
+  int64_t third_ref_count = 0;
+  int64_t intra_skip_count = 0;
+  int64_t new_mv_count = 0;
+  int64_t sum_in_vectors = 0;
+  int64_t sum_mvr = 0;
+  int64_t sum_mvc = 0;
+  int64_t sum_mvr_abs = 0;
+  int64_t sum_mvc_abs = 0;
+  int64_t sum_mvrs = 0;
+  int64_t sum_mvcs = 0;
 
   stats.image_data_start_row = INVALID_ROW;
-  for (j = 0; j < mb_rows; j++) {
-    for (i = 0; i < mb_cols; i++) {
-      FRAME_STATS mb_stat = mb_stats[j * mb_cols + i];
-      stats.brightness_factor += mb_stat.brightness_factor;
-      stats.coded_error += mb_stat.coded_error;
-      stats.frame_avg_wavelet_energy += mb_stat.frame_avg_wavelet_energy;
+  for (int j = 0; j < mb_rows; j++) {
+    for (int tc = 0; tc < tile_cols; tc++) {
+      const FirstPassIntStats *const s =
+          &fd->row_int_stats[j * tile_cols + tc];
+      intra_error += s->intra_error;
+      frame_avg_wavelet_energy += s->frame_avg_wavelet_energy;
+      coded_error += s->coded_error;
+      sr_coded_error += s->sr_coded_error;
+      tr_coded_error += s->tr_coded_error;
+      mv_count += s->mv_count;
+      inter_count += s->inter_count;
+      second_ref_count += s->second_ref_count;
+      third_ref_count += s->third_ref_count;
+      intra_skip_count += s->intra_skip_count;
+      new_mv_count += s->new_mv_count;
+      sum_in_vectors += s->sum_in_vectors;
+      sum_mvr += s->sum_mvr;
+      sum_mvc += s->sum_mvc;
+      sum_mvr_abs += s->sum_mvr_abs;
+      sum_mvc_abs += s->sum_mvc_abs;
+      sum_mvrs += s->sum_mvrs;
+      sum_mvcs += s->sum_mvcs;
       if (stats.image_data_start_row == INVALID_ROW &&
-          mb_stat.image_data_start_row != INVALID_ROW) {
-        stats.image_data_start_row = mb_stat.image_data_start_row;
+          s->image_data_start_row != INVALID_ROW) {
+        stats.image_data_start_row = s->image_data_start_row;
       }
-      stats.inter_count += mb_stat.inter_count;
-      stats.intra_error += mb_stat.intra_error;
-      stats.intra_factor += mb_stat.intra_factor;
-      stats.intra_skip_count += mb_stat.intra_skip_count;
-      stats.mv_count += mb_stat.mv_count;
-      stats.neutral_count += mb_stat.neutral_count;
-      stats.new_mv_count += mb_stat.new_mv_count;
-      stats.second_ref_count += mb_stat.second_ref_count;
-      stats.sr_coded_error += mb_stat.sr_coded_error;
-      stats.sum_in_vectors += mb_stat.sum_in_vectors;
-      stats.sum_mvc += mb_stat.sum_mvc;
-      stats.sum_mvc_abs += mb_stat.sum_mvc_abs;
-      stats.sum_mvcs += mb_stat.sum_mvcs;
-      stats.sum_mvr += mb_stat.sum_mvr;
-      stats.sum_mvr_abs += mb_stat.sum_mvr_abs;
-      stats.sum_mvrs += mb_stat.sum_mvrs;
-      stats.third_ref_count += mb_stat.third_ref_count;
-      stats.tr_coded_error += mb_stat.tr_coded_error;
     }
+  }
+
+  stats.intra_error = intra_error;
+  stats.frame_avg_wavelet_energy = frame_avg_wavelet_energy;
+  stats.coded_error = coded_error;
+  stats.sr_coded_error = sr_coded_error;
+  stats.tr_coded_error = tr_coded_error;
+  stats.mv_count = (int)mv_count;
+  stats.inter_count = (int)inter_count;
+  stats.second_ref_count = (int)second_ref_count;
+  stats.third_ref_count = (int)third_ref_count;
+  stats.intra_skip_count = (int)intra_skip_count;
+  stats.new_mv_count = (int)new_mv_count;
+  stats.sum_in_vectors = (int)sum_in_vectors;
+  stats.sum_mvr = (int)sum_mvr;
+  stats.sum_mvc = (int)sum_mvc;
+  stats.sum_mvr_abs = (int)sum_mvr_abs;
+  stats.sum_mvc_abs = (int)sum_mvc_abs;
+  stats.sum_mvrs = sum_mvrs;
+  stats.sum_mvcs = sum_mvcs;
+
+  // Floating contributions are reduced in the original global raster order.
+  const int mb_count = mb_rows * mb_cols;
+  for (int i = 0; i < mb_count; i++) {
+    const FirstPassFloatStats *const f = &fd->mb_float_stats[i];
+    stats.neutral_count += f->neutral_count;
+    stats.intra_factor += f->intra_factor;
+    stats.brightness_factor += f->brightness_factor;
   }
   return stats;
 }
@@ -1166,8 +1214,29 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
                     avm_calloc(mb_count, sizeof(*firstpass_data->mb_stats)));
     firstpass_data->mb_count_capacity = mb_count;
   }
+  const int row_slice_count = mb_count / AVMMAX(1, mi_params->mb_cols) *
+                              AVMMAX(1, cm->tiles.cols);
+  if (firstpass_data->row_int_stats_capacity < row_slice_count) {
+    avm_free(firstpass_data->row_int_stats);
+    firstpass_data->row_int_stats = NULL;
+    firstpass_data->row_int_stats_capacity = 0;
+    CHECK_MEM_ERROR(
+        cm, firstpass_data->row_int_stats,
+        avm_malloc(row_slice_count * sizeof(*firstpass_data->row_int_stats)));
+    firstpass_data->row_int_stats_capacity = row_slice_count;
+  }
+  if (firstpass_data->mb_float_stats_capacity < mb_count) {
+    avm_free(firstpass_data->mb_float_stats);
+    firstpass_data->mb_float_stats = NULL;
+    firstpass_data->mb_float_stats_capacity = 0;
+    CHECK_MEM_ERROR(cm, firstpass_data->mb_float_stats,
+                    avm_malloc(mb_count *
+                               sizeof(*firstpass_data->mb_float_stats)));
+    firstpass_data->mb_float_stats_capacity = mb_count;
+  }
   // Retained buffers are cleared by each tile-row owner in av2_first_pass_row
-  // before its macroblocks are accumulated.
+  // before its macroblocks are accumulated; the compact streams are fully
+  // written by those owners before the post-join reduction reads them.
 }
 
 static void setup_firstpass_wavelet(AV2_COMP *cpi, int mt_enabled) {
@@ -1217,6 +1286,12 @@ void av2_free_firstpass_data(FirstPassData *firstpass_data) {
   firstpass_data->wavelet_capacity = 0;
   firstpass_data->wavelet_state_capacity = 0;
   firstpass_data->wavelet_mt_enabled = 0;
+  avm_free(firstpass_data->row_int_stats);
+  firstpass_data->row_int_stats = NULL;
+  avm_free(firstpass_data->mb_float_stats);
+  firstpass_data->mb_float_stats = NULL;
+  firstpass_data->row_int_stats_capacity = 0;
+  firstpass_data->mb_float_stats_capacity = 0;
 }
 
 int av2_get_mb_rows_in_tile(TileInfo tile) {
@@ -1317,6 +1392,7 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   memset(mb_stats, 0, (size_t)mb_cols_in_tile * sizeof(*mb_stats));
   memset(raw_motion_err_list, 0,
          (size_t)mb_cols_in_tile * sizeof(*raw_motion_err_list));
+  FRAME_STATS *const row_mb_stats = mb_stats;
 
   for (int i = 0; i < num_planes; ++i) {
     x->plane[i].coeff = ctx->coeff[i];
@@ -1456,6 +1532,46 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
     (*(enc_row_mt->sync_write_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile,
                                     mb_cols_in_tile);
   }
+  // Fold this owner's integer fields into its tile-row summary and copy the
+  // floating fields into the compact raster-ordered stream.
+  FirstPassIntStats int_stats = { 0 };
+  int_stats.image_data_start_row = INVALID_ROW;
+  FirstPassFloatStats *const row_floats =
+      cpi->firstpass_data.mb_float_stats +
+      mb_row * mi_params->mb_cols + mb_col_start;
+  for (int k = 0; k < mb_cols_in_tile; ++k) {
+    const FRAME_STATS *const mb_stat = &row_mb_stats[k];
+    int_stats.intra_error += mb_stat->intra_error;
+    int_stats.frame_avg_wavelet_energy += mb_stat->frame_avg_wavelet_energy;
+    int_stats.coded_error += mb_stat->coded_error;
+    int_stats.sr_coded_error += mb_stat->sr_coded_error;
+    int_stats.tr_coded_error += mb_stat->tr_coded_error;
+    int_stats.mv_count += mb_stat->mv_count;
+    int_stats.inter_count += mb_stat->inter_count;
+    int_stats.second_ref_count += mb_stat->second_ref_count;
+    int_stats.third_ref_count += mb_stat->third_ref_count;
+    int_stats.intra_skip_count += mb_stat->intra_skip_count;
+    int_stats.new_mv_count += mb_stat->new_mv_count;
+    int_stats.sum_in_vectors += mb_stat->sum_in_vectors;
+    int_stats.sum_mvr += mb_stat->sum_mvr;
+    int_stats.sum_mvc += mb_stat->sum_mvc;
+    int_stats.sum_mvr_abs += mb_stat->sum_mvr_abs;
+    int_stats.sum_mvc_abs += mb_stat->sum_mvc_abs;
+    int_stats.sum_mvrs += mb_stat->sum_mvrs;
+    int_stats.sum_mvcs += mb_stat->sum_mvcs;
+    if (int_stats.image_data_start_row == INVALID_ROW &&
+        mb_stat->image_data_start_row != INVALID_ROW) {
+      int_stats.image_data_start_row = mb_stat->image_data_start_row;
+    }
+    row_floats[k].neutral_count = mb_stat->neutral_count;
+    row_floats[k].intra_factor = mb_stat->intra_factor;
+    row_floats[k].brightness_factor = mb_stat->brightness_factor;
+  }
+  const int tile_index = (int)(tile_data - cpi->tile_data);
+  const int tile_col = tile_index % cm->tiles.cols;
+  cpi->firstpass_data.row_int_stats[mb_row * cm->tiles.cols + tile_col] =
+      int_stats;
+
   if (raw_motion_err_sum != 0) {
     __atomic_fetch_add(&cpi->firstpass_data.raw_motion_err_sum,
                        raw_motion_err_sum, __ATOMIC_RELAXED);
@@ -1490,7 +1606,6 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
   setup_firstpass_data(cm, &cpi->firstpass_data);
   setup_firstpass_wavelet(cpi, cpi->mt_info.num_workers > 1);
   int *raw_motion_err_list = cpi->firstpass_data.raw_motion_err_list;
-  FRAME_STATS *mb_stats = cpi->firstpass_data.mb_stats;
 
   // multi threading info
   MultiThreadInfo *const mt_info = &cpi->mt_info;
@@ -1565,8 +1680,7 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
     first_pass_tiles(cpi);
   }
 
-  FRAME_STATS stats =
-      accumulate_frame_stats(mb_stats, mi_params->mb_rows, mi_params->mb_cols);
+  FRAME_STATS stats = accumulate_frame_stats(cpi);
   int total_raw_motion_err_count =
       frame_is_intra_only(cm) ? 0 : mi_params->mb_rows * mi_params->mb_cols;
   const double raw_err_stdev = raw_motion_error_stdev(

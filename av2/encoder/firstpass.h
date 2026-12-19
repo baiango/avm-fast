@@ -273,6 +273,37 @@ typedef struct {
   double brightness_factor;
 } FRAME_STATS;
 
+// Integer fields of a LAP tile-row slice, folded by the row owner.
+typedef struct {
+  int64_t intra_error;
+  int64_t frame_avg_wavelet_energy;
+  int64_t coded_error;
+  int64_t sr_coded_error;
+  int64_t tr_coded_error;
+  int64_t mv_count;
+  int64_t inter_count;
+  int64_t second_ref_count;
+  int64_t third_ref_count;
+  int64_t intra_skip_count;
+  int64_t new_mv_count;
+  int64_t sum_in_vectors;
+  int64_t sum_mvr;
+  int64_t sum_mvc;
+  int64_t sum_mvr_abs;
+  int64_t sum_mvc_abs;
+  int64_t sum_mvrs;
+  int64_t sum_mvcs;
+  int image_data_start_row;
+} FirstPassIntStats;
+
+// Compact floating contributions kept in global raster order for the caller's
+// final reduction.
+typedef struct {
+  double neutral_count;
+  double intra_factor;
+  double brightness_factor;
+} FirstPassFloatStats;
+
 // This structure contains first pass data.
 typedef struct {
   // Buffer holding frame stats for all MACROBLOCKs.
@@ -303,6 +334,11 @@ typedef struct {
   int wavelet_total_strips;
   int wavelet_mt_enabled;
   int wavelet_next_strip;
+  // Per tile-row integer summaries and compact floating stream.
+  FirstPassIntStats *row_int_stats;
+  FirstPassFloatStats *mb_float_stats;
+  int row_int_stats_capacity;
+  int mb_float_stats_capacity;
 } FirstPassData;
 
 struct AV2_COMP;

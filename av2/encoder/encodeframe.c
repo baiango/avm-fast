@@ -2152,6 +2152,27 @@ static void get_histogram(int32_t *hist, const YV12_BUFFER_CONFIG *buf,
   }
 }
 
+typedef struct R5BawpHistCtx {
+  const YV12_BUFFER_CONFIG *bufs[MAX_NUM_THREADS];
+  int32_t *hists;
+  int slot_offset;
+  int num_values;
+  int width;
+  int height;
+  int num_tasks;
+} R5BawpHistCtx;
+
+static int r5_bawp_hist_worker(void *data1, void *data2) {
+  R5BawpHistCtx *const ctx = (R5BawpHistCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_tasks) return 1;
+  int32_t *const hist =
+      ctx->hists + (size_t)(ctx->slot_offset + idx) * (size_t)ctx->num_values;
+  memset(hist, 0, (size_t)ctx->num_values * sizeof(hist[0]));
+  get_histogram(hist, ctx->bufs[idx], ctx->width, ctx->height);
+  return 1;
+}
+
 static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
   int enable_curr_pic_bawp = 0;
   assert(cpi->sf.inter_sf.enable_fast_bawp == 1);
@@ -2159,12 +2180,6 @@ static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
   const YV12_BUFFER_CONFIG *source = cpi->source;
 
   const int num_values = 1 << cm->seq_params.bit_depth;
-
-  int32_t *curr_hist;
-  int32_t *ref_hist;
-  CHECK_MEM_ERROR(cm, curr_hist, avm_calloc(num_values, sizeof(int32_t)));
-  CHECK_MEM_ERROR(cm, ref_hist, avm_calloc(num_values, sizeof(int32_t)));
-
   const int width = source->y_width;
   const int height = source->y_height;
   const int step = 2;
@@ -2175,32 +2190,108 @@ static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
       cm->features.allow_screen_content_tools ? 0.075 : 0.1;
   const int32_t hist_diff_thres = (int32_t)(sample_thres * num_samples);
 
-  // get histogram of the current picture
-  get_histogram(curr_hist, source, width, height);
-
+  const YV12_BUFFER_CONFIG *ref_bufs[INTER_REFS_PER_FRAME];
+  int num_refs = 0;
   for (MV_REFERENCE_FRAME rf = 0; rf < cm->ref_frames_info.num_total_refs;
        ++rf) {
     const RefCntBuffer *ref_buf = get_ref_frame_buf(cm, rf);
     if (ref_buf != NULL) {
-      int ref_width = ref_buf->mi_cols * MI_SIZE;
-      int ref_height = ref_buf->mi_rows * MI_SIZE;
-
+      const int ref_width = ref_buf->mi_cols * MI_SIZE;
+      const int ref_height = ref_buf->mi_rows * MI_SIZE;
       if (width == ref_width && height == ref_height) {
-        memset(ref_hist, 0, sizeof(int32_t) * num_values);
-        // get histogram of the reference picture
-        get_histogram(ref_hist, &ref_buf->buf, width, height);
+        ref_bufs[num_refs++] = &ref_buf->buf;
+      }
+    }
+  }
 
-        // get SAD of delta histogram
+  AVxWorker *workers = NULL;
+  int nthreads = 0;
+  r5_get_lfmt_workers(cpi, &workers, &nthreads);
+  if (workers != NULL && nthreads > 1 && num_refs > 0) {
+    int32_t *const hists = (int32_t *)avm_calloc(
+        (size_t)nthreads * (size_t)num_values, sizeof(int32_t));
+    if (hists != NULL) {
+      R5BawpHistCtx ctx;
+      memset(&ctx, 0, sizeof(ctx));
+      ctx.hists = hists;
+      ctx.num_values = num_values;
+      ctx.width = width;
+      ctx.height = height;
+      int first_refs = num_refs < nthreads - 1 ? num_refs : nthreads - 1;
+      ctx.bufs[0] = source;
+      for (int j = 0; j < first_refs; ++j) {
+        ctx.bufs[1 + j] = ref_bufs[j];
+      }
+      ctx.num_tasks = 1 + first_refs;
+      ctx.slot_offset = 0;
+      r5_run_lfmt_tasks(workers, ctx.num_tasks, r5_bawp_hist_worker, &ctx);
+      const int32_t *const curr_hist = hists;
+      int ref_idx = 0;
+      int hit = 0;
+      for (int j = 0; j < first_refs && !hit; ++j) {
+        const int32_t *const ref_hist =
+            hists + (size_t)(1 + j) * (size_t)num_values;
         int32_t diff_hist = 0;
         for (int i = 0; i < num_values; i++) {
           diff_hist += abs(curr_hist[i] - ref_hist[i]);
         }
-
         if (diff_hist > hist_diff_thres) {
           enable_curr_pic_bawp = 1;
-          break;
+          hit = 1;
         }
       }
+      ref_idx = first_refs;
+      while (!hit && ref_idx < num_refs) {
+        const int batch_refs = (num_refs - ref_idx) < (nthreads - 1)
+                                   ? (num_refs - ref_idx)
+                                   : (nthreads - 1);
+        for (int j = 0; j < batch_refs; ++j) {
+          ctx.bufs[j] = ref_bufs[ref_idx + j];
+        }
+        ctx.num_tasks = batch_refs;
+        ctx.slot_offset = 1;
+        r5_run_lfmt_tasks(workers, ctx.num_tasks, r5_bawp_hist_worker, &ctx);
+        for (int j = 0; j < batch_refs && !hit; ++j) {
+          const int32_t *const ref_hist =
+              hists + (size_t)(1 + j) * (size_t)num_values;
+          int32_t diff_hist = 0;
+          for (int i = 0; i < num_values; i++) {
+            diff_hist += abs(curr_hist[i] - ref_hist[i]);
+          }
+          if (diff_hist > hist_diff_thres) {
+            enable_curr_pic_bawp = 1;
+            hit = 1;
+          }
+        }
+        ref_idx += batch_refs;
+      }
+      avm_free(hists);
+      return enable_curr_pic_bawp;
+    }
+  }
+
+  int32_t *curr_hist;
+  int32_t *ref_hist;
+  CHECK_MEM_ERROR(cm, curr_hist, avm_calloc(num_values, sizeof(int32_t)));
+  CHECK_MEM_ERROR(cm, ref_hist, avm_calloc(num_values, sizeof(int32_t)));
+
+  // get histogram of the current picture
+  get_histogram(curr_hist, source, width, height);
+
+  for (int r = 0; r < num_refs; ++r) {
+    memset(ref_hist, 0, sizeof(int32_t) * num_values);
+    // get histogram of the reference picture
+    get_histogram(ref_hist, ref_bufs[r], width, height);
+
+    // get SAD of delta histogram
+    int32_t diff_hist = 0;
+    for (int i = 0; i < num_values; i++) {
+      diff_hist += abs(curr_hist[i] - ref_hist[i]);
+    }
+
+    if (diff_hist > hist_diff_thres) {
+      enable_curr_pic_bawp = 1;
+      break;
     }
   }
   avm_free(curr_hist);

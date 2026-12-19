@@ -48,6 +48,15 @@
 extern "C" void trellis_first_pos(const tcq_param_t *p, int scan_pos,
                                   tcq_ctx_t *tcq_ctx, tcq_node_t *trellis);
 
+#if HAVE_NEON
+// The fork encoder keeps av2_trellis_loop_diagonal_st8 on the C path (with
+// inline NEON helpers) so t1 streams stay identical to the fork baseline; the
+// upstream NEON kernel stays directly testable here.
+extern "C" void av2_trellis_loop_diagonal_st8_neon(
+    const struct tcq_param_t *p, int scan_hi, int scan_lo,
+    struct tcq_ctx_t *tcq_ctx, struct tcq_node_t *trellis);
+#endif
+
 using libavm_test::FunctionEquivalenceTest;
 
 namespace {

@@ -238,6 +238,8 @@ static void prune_dominated_strengths(const uint64_t (*mse)[TOTAL_STRENGTHS],
 #define CDEF_EVAL_MIN_WORK (8 * 1024)
 #define CDEF_PRUNE_MIN_ROWS 64
 #define CDEF_PRUNE_MIN_STRENGTHS 16
+#define CDEF_TRANSPOSE_MIN_WORK (4 * 1024)
+#define CDEF_TRANSPOSE_LANE_GRAIN (2 * 1024)
 
 typedef struct {
   uint64_t best_tot_mse;
@@ -1720,6 +1722,122 @@ static void prune_dominated_strengths_pair_mt(
   avm_free(tasks);
 }
 
+typedef struct {
+  const CdefDualCols *cols;
+  const uint64_t (*mse0)[TOTAL_STRENGTHS];
+  const uint64_t (*mse1)[TOTAL_STRENGTHS];
+  int s_begin;
+  int s_end;
+  int slot;
+  uint64_t sum_y[TOTAL_STRENGTHS];
+  uint64_t sum_uv[TOTAL_STRENGTHS];
+} CdefTransposeLane;
+
+static int cdef_transpose_lane_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  cdef_lfmt_qos();
+  CdefTransposeLane *const t = (CdefTransposeLane *)arg1;
+  const CdefDualCols *const cols = t->cols;
+  const int stride = cols->stride;
+  const int s0 = t->s_begin;
+  const int s1 = t->s_end;
+  uint64_t *const min_y = (uint64_t *)cols->min_y;
+  uint64_t *const min_uv = (uint64_t *)cols->min_uv;
+  for (int s = s0; s < s1; ++s) {
+    min_y[s] = UINT64_MAX;
+    min_uv[s] = UINT64_MAX;
+  }
+  for (int jp = 0; jp < cols->n0; ++jp) {
+    const int j = cols->idx0[jp];
+    uint64_t *const row = (uint64_t *)cols->y + (size_t)jp * stride;
+    uint64_t sum = 0;
+    for (int s = s0; s < s1; ++s) {
+      const uint64_t v = t->mse0[s][j];
+      row[s] = v;
+      sum += v;
+      if (v < min_y[s]) min_y[s] = v;
+    }
+    t->sum_y[jp] = sum;
+  }
+  for (int kp = 0; kp < cols->n1; ++kp) {
+    const int j = cols->idx1[kp];
+    uint64_t *const row = (uint64_t *)cols->uv + (size_t)kp * stride;
+    uint64_t sum = 0;
+    for (int s = s0; s < s1; ++s) {
+      const uint64_t v = t->mse1[s][j];
+      row[s] = v;
+      sum += v;
+      if (v < min_uv[s]) min_uv[s] = v;
+    }
+    t->sum_uv[kp] = sum;
+  }
+  return 1;
+}
+
+static int cdef_transpose_lanes_parallel(
+    AV2_COMP *cpi, int lfmt_threads, CdefDualCols *cols,
+    const uint64_t (*mse0)[TOTAL_STRENGTHS],
+    const uint64_t (*mse1)[TOTAL_STRENGTHS], int sb_count) {
+  if (lfmt_threads <= 1 || sb_count <= 0) return 0;
+  const int64_t work = (int64_t)sb_count * (cols->n0 + cols->n1);
+  if (work < CDEF_TRANSPOSE_MIN_WORK) return 0;
+  int lanes = lfmt_threads;
+  const int cap = (int)(work / CDEF_TRANSPOSE_LANE_GRAIN);
+  if (cap < lanes) lanes = cap;
+  const int chunks = (sb_count + 7) / 8;
+  if (lanes > chunks) lanes = chunks;
+  if (lanes < 2) return 0;
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lanes);
+  if (workers == NULL) return 0;
+  CdefTransposeLane lane_data[MAX_NUM_THREADS];
+  memset(lane_data, 0, sizeof(lane_data));
+  for (int lane = 0; lane < lanes; ++lane) {
+    CdefTransposeLane *const t = &lane_data[lane];
+    t->cols = cols;
+    t->mse0 = mse0;
+    t->mse1 = mse1;
+    t->slot = lane;
+    const int c0 = (lane * chunks) / lanes;
+    const int c1 = ((lane + 1) * chunks) / lanes;
+    t->s_begin = c0 * 8;
+    t->s_end = c1 * 8;
+    if (t->s_end > sb_count) t->s_end = sb_count;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < lanes; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = cdef_transpose_lane_hook;
+    worker->data1 = &lane_data[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  cdef_transpose_lane_hook(&lane_data[0], NULL);
+  for (int i = 1; i < lanes; ++i) {
+    if (!winterface->sync(&workers[i - 1])) {
+      assert(0 && "AV2_LFMT CDEF transpose worker failed");
+    }
+  }
+  uint64_t best_sum_y = UINT64_MAX;
+  uint64_t best_sum_uv = UINT64_MAX;
+  for (int jp = 0; jp < cols->n0; ++jp) {
+    uint64_t sum = 0;
+    for (int lane = 0; lane < lanes; ++lane) sum += lane_data[lane].sum_y[jp];
+    if (sum < best_sum_y) {
+      best_sum_y = sum;
+      cols->seed_y = jp;
+    }
+  }
+  for (int kp = 0; kp < cols->n1; ++kp) {
+    uint64_t sum = 0;
+    for (int lane = 0; lane < lanes; ++lane) sum += lane_data[lane].sum_uv[kp];
+    if (sum < best_sum_uv) {
+      best_sum_uv = sum;
+      cols->seed_uv = kp;
+    }
+  }
+  return 1;
+}
+
 void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                      const YV12_BUFFER_CONFIG *ref, AV2_COMMON *cm,
                      MACROBLOCKD *xd,
@@ -2171,42 +2289,45 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     dual_cols.suffix = p;
     p += stride;
     dual_cols.active = (int *)p;
-    uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
-    uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
-    for (int s = 0; s < sb_count; s++) {
-      min_y[s] = UINT64_MAX;
-      min_uv[s] = UINT64_MAX;
-    }
-    uint64_t best_sum_y = UINT64_MAX;
-    uint64_t best_sum_uv = UINT64_MAX;
-    for (int jp = 0; jp < n0; jp++) {
-      const int j = dual_cols.idx0[jp];
-      uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
-      uint64_t sum = 0;
+    if (!cdef_transpose_lanes_parallel(cpi, lfmt_threads, &dual_cols, mse[0],
+                                       mse[1], sb_count)) {
+      uint64_t *const min_y = (uint64_t *)dual_cols.min_y;
+      uint64_t *const min_uv = (uint64_t *)dual_cols.min_uv;
       for (int s = 0; s < sb_count; s++) {
-        const uint64_t v = mse[0][s][j];
-        row[s] = v;
-        sum += v;
-        if (v < min_y[s]) min_y[s] = v;
+        min_y[s] = UINT64_MAX;
+        min_uv[s] = UINT64_MAX;
       }
-      if (sum < best_sum_y) {
-        best_sum_y = sum;
-        dual_cols.seed_y = jp;
+      uint64_t best_sum_y = UINT64_MAX;
+      uint64_t best_sum_uv = UINT64_MAX;
+      for (int jp = 0; jp < n0; jp++) {
+        const int j = dual_cols.idx0[jp];
+        uint64_t *const row = (uint64_t *)dual_cols.y + (size_t)jp * stride;
+        uint64_t sum = 0;
+        for (int s = 0; s < sb_count; s++) {
+          const uint64_t v = mse[0][s][j];
+          row[s] = v;
+          sum += v;
+          if (v < min_y[s]) min_y[s] = v;
+        }
+        if (sum < best_sum_y) {
+          best_sum_y = sum;
+          dual_cols.seed_y = jp;
+        }
       }
-    }
-    for (int kp = 0; kp < n1; kp++) {
-      const int j = dual_cols.idx1[kp];
-      uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
-      uint64_t sum = 0;
-      for (int s = 0; s < sb_count; s++) {
-        const uint64_t v = mse[1][s][j];
-        row[s] = v;
-        sum += v;
-        if (v < min_uv[s]) min_uv[s] = v;
-      }
-      if (sum < best_sum_uv) {
-        best_sum_uv = sum;
-        dual_cols.seed_uv = kp;
+      for (int kp = 0; kp < n1; kp++) {
+        const int j = dual_cols.idx1[kp];
+        uint64_t *const row = (uint64_t *)dual_cols.uv + (size_t)kp * stride;
+        uint64_t sum = 0;
+        for (int s = 0; s < sb_count; s++) {
+          const uint64_t v = mse[1][s][j];
+          row[s] = v;
+          sum += v;
+          if (v < min_uv[s]) min_uv[s] = v;
+        }
+        if (sum < best_sum_uv) {
+          best_sum_uv = sum;
+          dual_cols.seed_uv = kp;
+        }
       }
     }
   }

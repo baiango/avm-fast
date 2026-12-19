@@ -99,6 +99,12 @@ static void loop_filter_alloc(AV2LfSync *lf_sync, AV2_COMMON *cm, int rows,
   for (int j = 0; j < MAX_MB_PLANE; j++) {
     CHECK_MEM_ERROR(cm, lf_sync->cur_sb_col[j],
                     avm_malloc(sizeof(*(lf_sync->cur_sb_col[j])) * rows));
+    CHECK_MEM_ERROR(cm, lf_sync->enc_sync[j],
+                    avm_memalign(128, sizeof(*(lf_sync->enc_sync[j])) * rows));
+    for (int i = 0; i < rows; ++i) {
+      lf_sync->enc_sync[j][i].progress = -1;
+      lf_sync->enc_sync[j][i].waiter_count = 0;
+    }
   }
   CHECK_MEM_ERROR(
       cm, lf_sync->job_queue,
@@ -135,6 +141,7 @@ void av2_loop_filter_dealloc(AV2LfSync *lf_sync) {
     avm_free(lf_sync->lfdata);
     for (j = 0; j < MAX_MB_PLANE; j++) {
       avm_free(lf_sync->cur_sb_col[j]);
+      avm_free(lf_sync->enc_sync[j]);
     }
 
     avm_free(lf_sync->job_queue);
@@ -260,12 +267,22 @@ static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
       return;
     }
   }
+  AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][producer_row];
   pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][producer_row];
   pthread_mutex_lock(mutex);
-  while (c > lf_sync->cur_sb_col[plane][producer_row] - nsync) {
+  // Register before the sequentially-consistent progress recheck. The writer
+  // publishes progress before loading waiter_count, so either it observes this
+  // registration and wakes the condition variable or this recheck sees the
+  // published progress.
+  __atomic_fetch_add(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
+  int safe_col;
+  for (;;) {
+    const int progress = __atomic_load_n(&producer->progress, __ATOMIC_SEQ_CST);
+    safe_col = progress - nsync;
+    if (c <= safe_col) break;
     pthread_cond_wait(&lf_sync->cond_[plane][producer_row], mutex);
   }
-  const int safe_col = lf_sync->cur_sb_col[plane][producer_row] - nsync;
+  __atomic_fetch_sub(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
   pthread_mutex_unlock(mutex);
   for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
     if (cache->row[i] == producer_row && cache->plane[i] == plane) {
@@ -309,6 +326,44 @@ static INLINE void sync_write(AV2LfSync *const lf_sync, int r, int c,
 
     pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
     pthread_mutex_unlock(&lf_sync->mutex_[plane][r]);
+  }
+#else
+  (void)lf_sync;
+  (void)r;
+  (void)c;
+  (void)sb_cols;
+  (void)plane;
+#endif  // CONFIG_MULTITHREAD
+}
+
+// Encoder-private progress publication. Publish the progress word before
+// checking waiter registration, then lock and broadcast only if at least one
+// consumer is actually registered. The decoder path keeps sync_write above.
+static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
+                                  const int sb_cols, int plane) {
+#if CONFIG_MULTITHREAD
+  const int nsync = lf_sync->sync_range;
+  int cur;
+  int sig = 1;
+
+  if (c < sb_cols - 1) {
+    cur = c;
+    if (c % nsync) sig = 0;
+  } else {
+    cur = sb_cols + nsync;
+  }
+
+  if (sig) {
+    AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][r];
+    __atomic_store_n(&producer->progress, cur, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&producer->waiter_count, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][r];
+      pthread_mutex_lock(mutex);
+      if (__atomic_load_n(&producer->waiter_count, __ATOMIC_SEQ_CST) > 0) {
+        pthread_cond_broadcast(&lf_sync->cond_[plane][r]);
+      }
+      pthread_mutex_unlock(mutex);
+    }
   }
 #else
   (void)lf_sync;
@@ -505,7 +560,7 @@ static INLINE void thread_loop_filter_rows_enc(
           pd->dst.buf = dst_row;
           av2_filter_block_plane_vert(cm, xd, plane, pd, mi_row, mi_col, 0,
                                       BLOCK_INVALID);
-          sync_write(lf_sync, r, c, sb_cols, plane);
+          sync_write_enc(lf_sync, r, c, sb_cols, plane);
           dst_row += x_step;
         }
       } else if (dir == 1) {
@@ -597,6 +652,10 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
         if (!active_planes[i] || rows_to_reset <= 0) continue;
         memset(lf_sync->cur_sb_col[i] + row_lo, -1,
                sizeof(*(lf_sync->cur_sb_col[i])) * rows_to_reset);
+        for (int row = row_lo; row < row_lo + rows_to_reset; ++row) {
+          lf_sync->enc_sync[i][row].progress = -1;
+          lf_sync->enc_sync[i][row].waiter_count = 0;
+        }
       }
     }
   } else {

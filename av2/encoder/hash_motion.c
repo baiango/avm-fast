@@ -11,6 +11,8 @@
  */
 
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -21,6 +23,7 @@
 #include "av2/encoder/block.h"
 #include "av2/encoder/hash.h"
 #include "av2/encoder/hash_motion.h"
+#include "avm_util/avm_thread.h"
 
 #define kSrcBits 16
 #define kBlockSizeBits 3
@@ -329,10 +332,80 @@ Iterator av2_hash_get_first_iterator(hash_table *p_hash_table,
   return iterator;
 }
 
-void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
-                                       const YV12_BUFFER_CONFIG *picture,
-                                       uint32_t *pic_block_hash[2],
-                                       int8_t *pic_block_same_info[3]) {
+static int r5_hash_run_tasks(AVxWorker *workers, int nthreads,
+                             AVxWorkerHook hook, void *ctx);
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+typedef struct R5BaseHashCtx {
+  const uint16_t *y_src;
+  const uint32_t(*z0)[256];
+  const uint32_t(*z1)[256];
+  const uint64_t(*tp)[256];
+  uint32_t *hash0;
+  uint32_t *hash1;
+  int8_t *same0;
+  int8_t *same1;
+  uint64_t *prev_blocks;
+  int stride;
+  int pic_width;
+  int x_end;
+  int y_end;
+  int num_bands;
+  int num_workers;
+} R5BaseHashCtx;
+
+static int r5_generate_block_2x2_band(void *data1, void *data2) {
+  R5BaseHashCtx *const ctx = (R5BaseHashCtx *)data1;
+  const int b = (int)(intptr_t)data2;
+  if (b >= ctx->num_bands) return 1;
+  const int y_start = 1 + (ctx->y_end * b) / ctx->num_bands;
+  const int y_stop = 1 + (ctx->y_end * (b + 1)) / ctx->num_bands;
+  if (y_start >= y_stop) return 1;
+  const int x_end = ctx->x_end;
+  const int stride = ctx->stride;
+  const int pic_width = ctx->pic_width;
+  const uint16_t *const y_src = ctx->y_src;
+  const uint64_t(*tp)[256] = ctx->tp;
+  const uint32_t(*z0)[256] = ctx->z0;
+  const uint32_t(*z1)[256] = ctx->z1;
+  uint64_t *const prev = ctx->prev_blocks + (size_t)b * (size_t)x_end;
+  const uint16_t *const seed_row = y_src + (size_t)(y_start - 1) * stride;
+  for (int x = 0; x < x_end; x++) {
+    const uint16_t p0 = seed_row[x];
+    const uint16_t p1 = seed_row[x + 1];
+    prev[x] = tp[12][p0 & 0xff] ^ tp[13][p0 >> 8] ^ tp[14][p1 & 0xff] ^
+              tp[15][p1 >> 8];
+  }
+  for (int y_pos = y_start; y_pos < y_stop; y_pos++) {
+    const uint16_t *const row = y_src + (size_t)y_pos * stride;
+    const uint16_t *const prev_row = y_src + (size_t)(y_pos - 1) * stride;
+    const int out_pos = (y_pos - 1) * pic_width;
+    for (int x = 0; x < x_end; x++) {
+      const uint16_t p0 = row[x];
+      const uint16_t p1 = row[x + 1];
+      const uint64_t cur =
+          tp[12][p0 & 0xff] ^ tp[13][p0 >> 8] ^ tp[14][p1 & 0xff] ^
+          tp[15][p1 >> 8];
+      const int pos = out_pos + x;
+      const uint64_t prev_pair = prev[x];
+      ctx->hash0[pos] = crc_shift4(z0, (uint32_t)prev_pair) ^ (uint32_t)cur;
+      ctx->hash1[pos] = crc_shift4(z1, (uint32_t)(prev_pair >> 32)) ^
+                        (uint32_t)(cur >> 32);
+      const uint16_t tl = prev_row[x];
+      const uint16_t tr = prev_row[x + 1];
+      ctx->same0[pos] = (tl == tr && p0 == p1) ? 1 : 0;
+      ctx->same1[pos] = (tl == p0 && tr == p1) ? 1 : 0;
+      prev[x] = cur;
+    }
+  }
+  return 1;
+}
+#endif
+
+static void generate_block_2x2_hash_value_impl(
+    IntraBCHashInfo *intrabc_hash_info, const YV12_BUFFER_CONFIG *picture,
+    uint32_t *pic_block_hash[2], int8_t *pic_block_same_info[3],
+    AVxWorker *workers, int nthreads) {
   const int width = 2;
   const int height = 2;
   const int x_end = picture->y_crop_width - width + 1;
@@ -351,6 +424,37 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
     const uint32_t(*z1)[256] = impl->crc_z4[1];
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const uint64_t(*tp)[256] = impl->crc_pos_pair;
+    if (workers != NULL && nthreads > 1 && y_end >= 8) {
+      int num_bands = nthreads;
+      if (num_bands > y_end) num_bands = y_end;
+      if (num_bands > MAX_NUM_THREADS) num_bands = MAX_NUM_THREADS;
+      if (num_bands > 1) {
+        uint64_t *prev_blocks = (uint64_t *)avm_malloc(
+            (size_t)num_bands * (size_t)x_end * sizeof(uint64_t));
+        if (prev_blocks != NULL) {
+          R5BaseHashCtx ctx;
+          ctx.y_src = y_src;
+          ctx.z0 = z0;
+          ctx.z1 = z1;
+          ctx.tp = tp;
+          ctx.hash0 = pic_block_hash[0];
+          ctx.hash1 = pic_block_hash[1];
+          ctx.same0 = pic_block_same_info[0];
+          ctx.same1 = pic_block_same_info[1];
+          ctx.prev_blocks = prev_blocks;
+          ctx.stride = stride;
+          ctx.pic_width = pic_width;
+          ctx.x_end = x_end;
+          ctx.y_end = y_end;
+          ctx.num_bands = num_bands;
+          ctx.num_workers = nthreads;
+          const int ok = r5_hash_run_tasks(workers, num_bands,
+                                           r5_generate_block_2x2_band, &ctx);
+          avm_free(prev_blocks);
+          if (ok) return;
+        }
+      }
+    }
     uint64_t *row_buf = (uint64_t *)avm_malloc(sizeof(uint64_t) * x_end);
     uint64_t *prev = row_buf;
 
@@ -455,6 +559,14 @@ void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
   }
 }
 
+void av2_generate_block_2x2_hash_value(IntraBCHashInfo *intrabc_hash_info,
+                                       const YV12_BUFFER_CONFIG *picture,
+                                       uint32_t *pic_block_hash[2],
+                                       int8_t *pic_block_same_info[3]) {
+  generate_block_2x2_hash_value_impl(intrabc_hash_info, picture,
+                                     pic_block_hash, pic_block_same_info, NULL,
+                                     0);
+}
 
 static int hash_primary_keys_repetitive(const uint32_t *src_hash0,
                                         const int8_t *same0,
@@ -706,11 +818,189 @@ void av2_generate_block_hash_value(IntraBCHashInfo *intrabc_hash_info,
   }
 }
 
-void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
-                                                 uint32_t *pic_hash[2],
-                                                 int8_t *pic_is_same,
-                                                 int pic_width, int pic_height,
-                                                 int block_size) {
+#define R5_HASH_STRIP_COLS 32
+#define R5_HASH_REJECT_MASK 0x80000000u
+
+typedef struct R5HashScatterCtx {
+  const uint32_t *hash0;
+  const uint32_t *hash1;
+  const int8_t *is_added;
+  int pic_width;
+  int y_end;
+  int x_end;
+  int add_base;
+  int num_keys;
+  int num_sets;
+  size_t strip_elems;
+  block_hash *records;
+  uint32_t *set_counts;
+  uint32_t *set_offsets;
+  uint32_t **strip_hashes;
+  uint64_t **stageds;
+  int *strip_begin;
+  int *strip_end;
+} R5HashScatterCtx;
+
+static int r5_hash_run_tasks(AVxWorker *workers, int nthreads,
+                             AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) {
+    return hook(ctx, (void *)(intptr_t)0);
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < nthreads; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  int ok = hook(ctx, (void *)(intptr_t)0);
+  for (int i = 1; i < nthreads; ++i) {
+    if (!winterface->sync(&workers[i - 1])) ok = 0;
+  }
+  return ok;
+}
+
+static int r5_hash_scatter_count(void *data1, void *data2) {
+  R5HashScatterCtx *const ctx = (R5HashScatterCtx *)data1;
+  const int b = (int)(intptr_t)data2;
+  if (b >= ctx->num_sets) return 1;
+  uint32_t *const counts =
+      ctx->set_counts + (size_t)b * (size_t)ctx->num_keys;
+  memset(counts, 0, (size_t)ctx->num_keys * sizeof(counts[0]));
+  int x0 = ctx->strip_begin[b] * R5_HASH_STRIP_COLS;
+  int x1 = ctx->strip_end[b] * R5_HASH_STRIP_COLS;
+  if (x1 > ctx->x_end) x1 = ctx->x_end;
+  const int pic_width = ctx->pic_width;
+  const int crc_mask = ctx->num_keys - 1;
+  for (int y_pos = 0; y_pos < ctx->y_end; y_pos++) {
+    const size_t row = (size_t)y_pos * (size_t)pic_width;
+    const uint32_t *const hash0_row = ctx->hash0 + row;
+    const int8_t *const added_row =
+        ctx->is_added != NULL ? ctx->is_added + row : NULL;
+    for (int x = x0; x < x1; x++) {
+      uint32_t h0 = hash0_row[x];
+      if (added_row != NULL) {
+        h0 |= added_row[x] ? 0u : R5_HASH_REJECT_MASK;
+      }
+      if (!(h0 & R5_HASH_REJECT_MASK)) {
+        counts[h0 & crc_mask]++;
+      }
+    }
+  }
+  return 1;
+}
+
+static int r5_hash_scatter_emit(void *data1, void *data2) {
+  R5HashScatterCtx *const ctx = (R5HashScatterCtx *)data1;
+  const int b = (int)(intptr_t)data2;
+  if (b >= ctx->num_sets) return 1;
+  uint32_t *const cursor =
+      ctx->set_offsets + (size_t)b * (size_t)ctx->num_keys;
+  const int pic_width = ctx->pic_width;
+  const int y_end = ctx->y_end;
+  const int crc_mask = ctx->num_keys - 1;
+  const int add_base = ctx->add_base;
+  const int strip_cols = R5_HASH_STRIP_COLS;
+  const int crc_mask_u = crc_mask;
+  const int group_bits = 4;
+  const int num_groups = 1 << group_bits;
+  const int pack_secondary = (y_end <= 2048);
+  const size_t strip_elems = ctx->strip_elems;
+  uint32_t *const strip_hash0 = ctx->strip_hashes[b];
+  uint32_t *const strip_hash1 = strip_hash0 + strip_elems;
+  uint64_t *const staged = ctx->stageds[b];
+  block_hash *const records = ctx->records;
+  const uint32_t *const src_hash0 = ctx->hash0;
+  const uint32_t *const src_hash1 = ctx->hash1;
+  const int8_t *const src_is_added = ctx->is_added;
+  for (int strip = ctx->strip_begin[b]; strip < ctx->strip_end[b]; strip++) {
+    const int x0 = strip * strip_cols;
+    const int sw = ctx->x_end - x0 < strip_cols ? ctx->x_end - x0 : strip_cols;
+    uint32_t group_count[1 << 4] = { 0 };
+    for (int y_pos = 0; y_pos < y_end; y_pos++) {
+      const int row = y_pos * pic_width + x0;
+      for (int dx = 0; dx < sw; dx++) {
+        const int src_pos = row + dx;
+        const size_t dst = (size_t)dx * y_end + y_pos;
+        uint32_t h0 = src_hash0[src_pos];
+        if (src_is_added != NULL) {
+          h0 |= src_is_added[src_pos] ? 0u : R5_HASH_REJECT_MASK;
+        }
+        strip_hash0[dst] = h0;
+        strip_hash1[dst] = src_hash1[src_pos];
+        if (!(h0 & R5_HASH_REJECT_MASK)) {
+          group_count[(h0 & crc_mask_u) >> (16 - group_bits)]++;
+        }
+      }
+    }
+    uint32_t group_start[1 << 4];
+    uint32_t group_cursor[1 << 4];
+    uint32_t group_total = 0;
+    int nonzero_groups = 0;
+    for (int g = 0; g < num_groups; g++) {
+      group_start[g] = group_total;
+      group_cursor[g] = group_total;
+      if (group_count[g] != 0) nonzero_groups++;
+      group_total += group_count[g];
+    }
+    if (nonzero_groups == 1) {
+      for (int dx = 0; dx < sw; dx++) {
+        const uint32_t *const hash0 = strip_hash0 + (size_t)dx * y_end;
+        const uint32_t *const hash1 = strip_hash1 + (size_t)dx * y_end;
+        for (int y_pos = 0; y_pos < y_end; y_pos++) {
+          const uint32_t h0 = hash0[y_pos];
+          if (!(h0 & R5_HASH_REJECT_MASK)) {
+            const uint32_t key = h0 & crc_mask_u;
+            block_hash *const curr = &records[cursor[key]++];
+            curr->x = (int16_t)(x0 + dx);
+            curr->y = (int16_t)y_pos;
+            curr->hash_value2 = hash1[y_pos];
+          }
+        }
+      }
+      continue;
+    }
+    for (int dx = 0; dx < sw; dx++) {
+      const uint32_t *hash0 = strip_hash0 + (size_t)dx * y_end;
+      for (int y_pos = 0; y_pos < y_end; y_pos++) {
+        const uint32_t h0 = hash0[y_pos];
+        if (!(h0 & R5_HASH_REJECT_MASK)) {
+          const uint32_t key = h0 & crc_mask_u;
+          const int g = (int)(key >> (16 - group_bits));
+          uint64_t entry = (uint64_t)key | ((uint64_t)dx << 16) |
+                           ((uint64_t)y_pos << 21);
+          if (pack_secondary)
+            entry |= (uint64_t)strip_hash1[(size_t)dx * y_end + y_pos] << 32;
+          staged[group_cursor[g]++] = entry;
+        }
+      }
+    }
+    for (int g = 0; g < num_groups; g++) {
+      for (uint32_t si = group_start[g]; si < group_cursor[g]; si++) {
+        const uint64_t entry = staged[si];
+        const uint32_t key = (uint32_t)(entry & 0xffffu);
+        const int dx = (int)((entry >> 16) & 31u);
+        const int y_pos = pack_secondary ? (int)((entry >> 21) & 0x7ffu)
+                                         : (int)(entry >> 21);
+        block_hash *const curr = &records[cursor[key]++];
+        curr->x = (int16_t)(x0 + dx);
+        curr->y = (int16_t)y_pos;
+        curr->hash_value2 =
+            pack_secondary ? (uint32_t)(entry >> 32)
+                           : strip_hash1[(size_t)dx * y_end + y_pos];
+      }
+    }
+  }
+  (void)add_base;
+  return 1;
+}
+
+static void add_to_hash_map_impl(hash_table *p_hash_table,
+                                 uint32_t *pic_hash[2], int8_t *pic_is_same,
+                                 int pic_width, int pic_height, int block_size,
+                                 AVxWorker *workers, int nthreads) {
   hash_table_impl *const impl = hash_table_get_impl(p_hash_table);
   const int x_end = pic_width - block_size + 1;
   const int y_end = pic_height - block_size + 1;
@@ -812,6 +1102,100 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   // in the original x-major order so bucket insertion order is unchanged.
   const int strip_cols = 32;
   const size_t strip_elems = (size_t)strip_cols * (size_t)y_end;
+  const int num_strips = (x_end + strip_cols - 1) / strip_cols;
+  int parallel_sets = 0;
+  if (workers != NULL && nthreads > 1 && num_strips > 1) {
+    parallel_sets = nthreads < num_strips ? nthreads : num_strips;
+    if (parallel_sets > MAX_NUM_THREADS) parallel_sets = MAX_NUM_THREADS;
+  }
+  if (parallel_sets > 1) {
+    R5HashScatterCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.hash0 = src_hash[0];
+    ctx.hash1 = src_hash[1];
+    ctx.is_added = src_is_added;
+    ctx.pic_width = pic_width;
+    ctx.y_end = y_end;
+    ctx.x_end = x_end;
+    ctx.add_base = add_base;
+    ctx.num_keys = num_keys;
+    ctx.num_sets = parallel_sets;
+    ctx.strip_elems = strip_elems;
+    ctx.records = records;
+    ctx.set_counts = (uint32_t *)avm_calloc(
+        (size_t)parallel_sets * (size_t)num_keys, sizeof(uint32_t));
+    ctx.set_offsets = (uint32_t *)avm_malloc(
+        (size_t)parallel_sets * (size_t)num_keys * sizeof(uint32_t));
+    ctx.strip_hashes = (uint32_t **)avm_calloc(
+        (size_t)parallel_sets, sizeof(ctx.strip_hashes[0]));
+    ctx.stageds = (uint64_t **)avm_calloc((size_t)parallel_sets,
+                                          sizeof(ctx.stageds[0]));
+    ctx.strip_begin =
+        (int *)avm_malloc((size_t)parallel_sets * sizeof(int));
+    ctx.strip_end = (int *)avm_malloc((size_t)parallel_sets * sizeof(int));
+    int alloc_ok = ctx.set_counts != NULL && ctx.set_offsets != NULL &&
+                   ctx.strip_hashes != NULL && ctx.stageds != NULL &&
+                   ctx.strip_begin != NULL && ctx.strip_end != NULL;
+    if (alloc_ok) {
+      for (int b = 0; b < parallel_sets; ++b) {
+        ctx.strip_begin[b] = (num_strips * b) / parallel_sets;
+        ctx.strip_end[b] = (num_strips * (b + 1)) / parallel_sets;
+        ctx.strip_hashes[b] = (uint32_t *)avm_malloc(
+            strip_elems * 2 * sizeof(uint32_t));
+        ctx.stageds[b] =
+            (uint64_t *)avm_malloc(strip_elems * sizeof(uint64_t));
+        if (ctx.strip_hashes[b] == NULL || ctx.stageds[b] == NULL) {
+          alloc_ok = 0;
+          break;
+        }
+      }
+    }
+    if (alloc_ok) {
+      int ok = r5_hash_run_tasks(workers, parallel_sets,
+                                 r5_hash_scatter_count, &ctx);
+      if (ok) {
+        for (int k = 0; k < num_keys; k++) {
+          uint32_t total = 0;
+          for (int b = 0; b < parallel_sets; b++) {
+            total += ctx.set_counts[(size_t)b * num_keys + k];
+          }
+          if (total == 0) continue;
+          assert(total == counts[k]);
+          uint32_t base = impl->bucket_offset[add_base + k];
+          for (int b = 0; b < parallel_sets; b++) {
+            ctx.set_offsets[(size_t)b * num_keys + k] = base;
+            base += ctx.set_counts[(size_t)b * num_keys + k];
+          }
+          impl->bucket_offset[add_base + k] = base;
+        }
+        ok = r5_hash_run_tasks(workers, parallel_sets,
+                               r5_hash_scatter_emit, &ctx);
+        assert(ok);
+        for (int b = 0; b < parallel_sets; ++b) {
+          avm_free(ctx.strip_hashes[b]);
+          avm_free(ctx.stageds[b]);
+        }
+        avm_free(ctx.strip_hashes);
+        avm_free(ctx.stageds);
+        avm_free(ctx.strip_begin);
+        avm_free(ctx.strip_end);
+        avm_free(ctx.set_counts);
+        avm_free(ctx.set_offsets);
+        impl->x_major_buckets = 1;
+        return;
+      }
+    }
+    for (int b = 0; b < parallel_sets; ++b) {
+      if (ctx.strip_hashes != NULL) avm_free(ctx.strip_hashes[b]);
+      if (ctx.stageds != NULL) avm_free(ctx.stageds[b]);
+    }
+    avm_free(ctx.strip_hashes);
+    avm_free(ctx.stageds);
+    avm_free(ctx.strip_begin);
+    avm_free(ctx.strip_end);
+    avm_free(ctx.set_counts);
+    avm_free(ctx.set_offsets);
+  }
   uint32_t *strip_hash0 =
       (uint32_t *)avm_malloc(strip_elems * 2 * sizeof(uint32_t));
   uint32_t *strip_hash1 = strip_hash0 + strip_elems;
@@ -914,6 +1298,23 @@ void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
   impl->x_major_buckets = 1;
 }
 
+void av2_add_to_hash_map_by_row_with_precal_data(hash_table *p_hash_table,
+                                                 uint32_t *pic_hash[2],
+                                                 int8_t *pic_is_same,
+                                                 int pic_width, int pic_height,
+                                                 int block_size) {
+  add_to_hash_map_impl(p_hash_table, pic_hash, pic_is_same, pic_width,
+                       pic_height, block_size, NULL, 0);
+}
+
+static void add_to_hash_map_with_workers(hash_table *p_hash_table,
+                                         uint32_t *pic_hash[2],
+                                         int8_t *pic_is_same, int pic_width,
+                                         int pic_height, int block_size,
+                                         AVxWorker *workers, int nthreads) {
+  add_to_hash_map_impl(p_hash_table, pic_hash, pic_is_same, pic_width,
+                       pic_height, block_size, workers, nthreads);
+}
 
 typedef struct {
   int size;
@@ -978,9 +1379,10 @@ static INLINE void hash_stream_count_key(HashStreamLevel *lv, uint32_t key) {
   }
 }
 
-void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
-                               const YV12_BUFFER_CONFIG *picture,
-                               int min_alloc_size, int max_sb_size) {
+static void generate_hash_pyramid_impl(IntraBCHashInfo *intrabc_hash_info,
+                                       const YV12_BUFFER_CONFIG *picture,
+                                       int min_alloc_size, int max_sb_size,
+                                       AVxWorker *workers, int nthreads) {
   const int pic_width = picture->y_crop_width;
   const int pic_height = picture->y_crop_height;
   if (pic_width < 2 || pic_height < 2 || max_sb_size < 4) return;
@@ -1000,8 +1402,8 @@ void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
     base_hash[i] = (uint32_t *)avm_malloc(pixels * sizeof(uint32_t));
   for (int i = 0; i < 3; i++)
     base_same[i] = (int8_t *)avm_malloc(pixels * sizeof(int8_t));
-  av2_generate_block_2x2_hash_value(intrabc_hash_info, picture, base_hash,
-                                    base_same);
+  generate_block_2x2_hash_value_impl(intrabc_hash_info, picture, base_hash,
+                                     base_same, workers, nthreads);
 
   int num_levels = 0;
   for (int size = 4; size <= max_sb_size; size *= 2) num_levels++;
@@ -1199,9 +1601,9 @@ void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
         impl->alt_counts = NULL;
         impl->alt_active = 0;
       }
-      av2_add_to_hash_map_by_row_with_precal_data(
-          &intrabc_hash_info->intrabc_hash_table, rec_hash, NULL,
-          pic_width, pic_height, lv->size);
+      add_to_hash_map_with_workers(
+          &intrabc_hash_info->intrabc_hash_table, rec_hash, NULL, pic_width,
+          pic_height, lv->size, workers, nthreads);
       impl->alt_active = 0;
       impl->alt_counts = NULL;
       avm_free(lv->alt);
@@ -1217,6 +1619,21 @@ void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
   avm_free(levels);
   for (int i = 0; i < 2; i++) avm_free(base_hash[i]);
   for (int i = 0; i < 3; i++) avm_free(base_same[i]);
+}
+
+void av2_generate_hash_pyramid(IntraBCHashInfo *intrabc_hash_info,
+                               const YV12_BUFFER_CONFIG *picture,
+                               int min_alloc_size, int max_sb_size) {
+  generate_hash_pyramid_impl(intrabc_hash_info, picture, min_alloc_size,
+                             max_sb_size, NULL, 0);
+}
+
+void av2_generate_hash_pyramid_mt(IntraBCHashInfo *intrabc_hash_info,
+                                  const YV12_BUFFER_CONFIG *picture,
+                                  int min_alloc_size, int max_sb_size,
+                                  AVxWorker *workers, int nthreads) {
+  generate_hash_pyramid_impl(intrabc_hash_info, picture, min_alloc_size,
+                             max_sb_size, workers, nthreads);
 }
 
 int av2_hash_is_horizontal_perfect(const YV12_BUFFER_CONFIG *picture,

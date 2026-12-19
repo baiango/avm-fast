@@ -52,6 +52,7 @@
 #include "av2/encoder/aq_cyclicrefresh.h"
 #include "av2/encoder/aq_variance.h"
 #include "av2/encoder/global_motion_facade.h"
+#include "av2/encoder/lfmt.h"
 #include "av2/encoder/encodeframe.h"
 #include "av2/encoder/encodeframe_utils.h"
 #include "av2/encoder/encodemb.h"
@@ -70,6 +71,94 @@
 #include "av2/encoder/tokenize.h"
 #include "av2/encoder/tpl_model.h"
 #include "av2/encoder/var_based_part.h"
+
+void av2_setup_motion_field_with_workers(AV2_COMMON *cm, AVxWorker *workers,
+                                         int nthreads);
+void av2_generate_hash_pyramid_mt(IntraBCHashInfo *intrabc_hash_info,
+                                  const YV12_BUFFER_CONFIG *picture,
+                                  int min_alloc_size, int max_sb_size,
+                                  AVxWorker *workers, int nthreads);
+
+static void r5_get_lfmt_workers(AV2_COMP *cpi, AVxWorker **workers,
+                                int *nthreads) {
+  *workers = NULL;
+  *nthreads = 0;
+  const int lfmt_threads = av2_lfmt_num_workers(cpi);
+  if (lfmt_threads > 1) {
+    AVxWorker *const pool = av2_lfmt_pool_get(cpi, lfmt_threads);
+    if (pool != NULL) {
+      *workers = pool;
+      *nthreads = lfmt_threads;
+    }
+  }
+}
+
+static int r5_run_lfmt_tasks(AVxWorker *workers, int nthreads,
+                             AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) {
+    return hook(ctx, (void *)(intptr_t)0);
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < nthreads; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  int ok = hook(ctx, (void *)(intptr_t)0);
+  for (int i = 1; i < nthreads; ++i) {
+    if (!winterface->sync(&workers[i - 1])) ok = 0;
+  }
+  return ok;
+}
+
+typedef struct R5TileSeedCtx {
+  TileDataEnc *tile_data;
+  const FRAME_CONTEXT *fc;
+  int num_tiles;
+  int num_workers;
+} R5TileSeedCtx;
+
+static int r5_tile_seed_worker(void *data1, void *data2) {
+  R5TileSeedCtx *const ctx = (R5TileSeedCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_workers) return 1;
+  const int begin = (ctx->num_tiles * idx) / ctx->num_workers;
+  const int end = (ctx->num_tiles * (idx + 1)) / ctx->num_workers;
+  for (int t = begin; t < end; ++t) {
+    ctx->tile_data[t].tctx = *ctx->fc;
+  }
+  return 1;
+}
+
+// Starts the first nthreads auxiliary workers of the shared pool on `hook`
+// without waiting for the caller. Returns the number of workers launched.
+static int r5_start_aux_workers(AVxWorker *workers, int nthreads,
+                                AVxWorkerHook hook, void *ctx) {
+  if (workers == NULL || nthreads <= 1) return 0;
+  if (nthreads > MAX_NUM_THREADS) nthreads = MAX_NUM_THREADS;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  const int naux = nthreads - 1;
+  for (int i = 0; i < naux; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = hook;
+    worker->data1 = ctx;
+    worker->data2 = (void *)(intptr_t)i;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  return naux;
+}
+
+static void r5_join_aux_workers(AVxWorker *workers, int naux) {
+  if (workers == NULL || naux <= 0) return;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < naux; ++i) {
+    (void)winterface->sync(&workers[i]);
+  }
+}
 
 #if CONFIG_TUNE_VMAF
 #include "av2/encoder/tune_vmaf.h"
@@ -266,6 +355,150 @@ void av2_setup_src_planes(MACROBLOCK *x, const YV12_BUFFER_CONFIG *src,
   }
 }
 
+#define R5_DQ_CACHE_SLOTS 4
+typedef struct R5DeltaQCache {
+  const AV2_COMP *cpi;
+  int sb_cols;
+  int sb_rows;
+  int mib_size_log2;
+  int active;
+  int8_t *levels;
+} R5DeltaQCache;
+
+static R5DeltaQCache r5_delta_q_caches[R5_DQ_CACHE_SLOTS];
+
+typedef struct R5DeltaQEnergyCtx {
+  const AV2_COMP *cpi;
+  const YV12_BUFFER_CONFIG *source;
+  BLOCK_SIZE sb_size;
+  int sb_cols;
+  int sb_rows;
+  int mib_size_log2;
+  int num_workers;
+  int8_t *levels;
+} R5DeltaQEnergyCtx;
+
+static int r5_delta_q_energy_worker(void *data1, void *data2) {
+  R5DeltaQEnergyCtx *const ctx = (R5DeltaQEnergyCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_workers) return 1;
+  struct macroblock_plane *const plane =
+      (struct macroblock_plane *)avm_calloc(1, sizeof(*plane));
+  if (plane == NULL) return 0;
+  MACROBLOCK *const tmp = (MACROBLOCK *)plane;
+  const uint16_t *const src0 = ctx->source->buffers[0];
+  const int stride = ctx->source->strides[0];
+  const int row_begin = (ctx->sb_rows * idx) / ctx->num_workers;
+  const int row_end = (ctx->sb_rows * (idx + 1)) / ctx->num_workers;
+  for (int r = row_begin; r < row_end; ++r) {
+    const int mi_row = r << ctx->mib_size_log2;
+    const uint16_t *const row_base =
+        src0 + (size_t)(mi_row * MI_SIZE) * (size_t)stride;
+    int8_t *const level_row =
+        ctx->levels + (size_t)r * (size_t)ctx->sb_cols;
+    for (int c = 0; c < ctx->sb_cols; ++c) {
+      const int mi_col = c << ctx->mib_size_log2;
+      tmp->plane[0].src.buf = (uint16_t *)(row_base + mi_col * MI_SIZE);
+      tmp->plane[0].src.stride = stride;
+      const int level =
+          av2_block_wavelet_energy_level(ctx->cpi, tmp, ctx->sb_size);
+      level_row[c] = (int8_t)level;
+    }
+  }
+  avm_free(plane);
+  return 1;
+}
+
+static void r5_release_delta_q_cache(const AV2_COMP *cpi) {
+  for (int i = 0; i < R5_DQ_CACHE_SLOTS; ++i) {
+    if (r5_delta_q_caches[i].active && r5_delta_q_caches[i].cpi == cpi) {
+      avm_free(r5_delta_q_caches[i].levels);
+      memset(&r5_delta_q_caches[i], 0, sizeof(r5_delta_q_caches[i]));
+    }
+  }
+}
+
+static int r5_lookup_delta_q_energy(const AV2_COMP *cpi, int mi_row,
+                                    int mi_col, int *level) {
+  for (int i = 0; i < R5_DQ_CACHE_SLOTS; ++i) {
+    const R5DeltaQCache *const cache = &r5_delta_q_caches[i];
+    if (!cache->active || cache->cpi != cpi) continue;
+    const int sb_row = mi_row >> cache->mib_size_log2;
+    const int sb_col = mi_col >> cache->mib_size_log2;
+    if (sb_row < 0 || sb_row >= cache->sb_rows || sb_col < 0 ||
+        sb_col >= cache->sb_cols) {
+      return 0;
+    }
+    *level = (int)cache->levels[(size_t)sb_row * (size_t)cache->sb_cols +
+                                (size_t)sb_col];
+    return 1;
+  }
+  return 0;
+}
+
+static void r5_prepare_delta_q_cache(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (cpi->oxcf.q_cfg.deltaq_mode != DELTA_Q_PERCEPTUAL) return;
+  if (DELTA_Q_PERCEPTUAL_MODULATION != 1) return;
+  if (!cm->delta_q_info.delta_q_present_flag) return;
+  if (cm->mi_params.mi_rows <= 0 || cm->mi_params.mi_cols <= 0) return;
+  if (cm->mib_size <= 0) return;
+  r5_release_delta_q_cache(cpi);
+  const int sb_cols =
+      (cm->mi_params.mi_cols + cm->mib_size - 1) / cm->mib_size;
+  const int sb_rows =
+      (cm->mi_params.mi_rows + cm->mib_size - 1) / cm->mib_size;
+  if (sb_cols <= 0 || sb_rows <= 0) return;
+  int8_t *const levels =
+      (int8_t *)avm_malloc((size_t)sb_cols * (size_t)sb_rows * sizeof(int8_t));
+  if (levels == NULL) return;
+  R5DeltaQEnergyCtx ctx;
+  ctx.cpi = cpi;
+  ctx.source = cpi->source;
+  ctx.sb_size = cm->sb_size;
+  ctx.sb_cols = sb_cols;
+  ctx.sb_rows = sb_rows;
+  ctx.mib_size_log2 = cm->mib_size_log2;
+  ctx.levels = levels;
+  AVxWorker *workers = NULL;
+  int nthreads = 0;
+  r5_get_lfmt_workers(cpi, &workers, &nthreads);
+  int ok = 0;
+  if (workers != NULL && nthreads > 1) {
+    int num_workers = nthreads < sb_rows ? nthreads : sb_rows;
+    if (num_workers > MAX_NUM_THREADS) num_workers = MAX_NUM_THREADS;
+    ctx.num_workers = num_workers;
+    ok = r5_run_lfmt_tasks(workers, num_workers, r5_delta_q_energy_worker,
+                           &ctx);
+  } else {
+    ctx.num_workers = 1;
+    ok = r5_delta_q_energy_worker(&ctx, (void *)(intptr_t)0);
+  }
+  if (!ok) {
+    avm_free(levels);
+    return;
+  }
+  int slot = -1;
+  for (int i = 0; i < R5_DQ_CACHE_SLOTS; ++i) {
+    if (!r5_delta_q_caches[i].active) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    avm_free(r5_delta_q_caches[0].levels);
+    memset(&r5_delta_q_caches[0], 0, sizeof(r5_delta_q_caches[0]));
+    slot = 0;
+  }
+  R5DeltaQCache *const cache = &r5_delta_q_caches[slot];
+  cache->cpi = cpi;
+  cache->sb_cols = sb_cols;
+  cache->sb_rows = sb_rows;
+  cache->mib_size_log2 = cm->mib_size_log2;
+  cache->levels = levels;
+  cache->active = 1;
+}
+
 /*!\brief Assigns different quantization parameters to each super
  * block based on its TPL weight.
  *
@@ -297,8 +530,12 @@ static AVM_INLINE void setup_delta_q(AV2_COMP *const cpi, ThreadData *td,
   int current_qindex = cm->quant_params.base_qindex;
   if (cpi->oxcf.q_cfg.deltaq_mode == DELTA_Q_PERCEPTUAL) {
     if (DELTA_Q_PERCEPTUAL_MODULATION == 1) {
-      const int block_wavelet_energy_level =
-          av2_block_wavelet_energy_level(cpi, x, sb_size);
+      int block_wavelet_energy_level;
+      if (!r5_lookup_delta_q_energy(cpi, mi_row, mi_col,
+                                   &block_wavelet_energy_level)) {
+        block_wavelet_energy_level =
+            av2_block_wavelet_energy_level(cpi, x, sb_size);
+      }
       x->sb_energy_level = block_wavelet_energy_level;
       current_qindex = av2_compute_q_from_energy_level_deltaq_mode(
           cpi, block_wavelet_energy_level);
@@ -353,18 +590,27 @@ static AVM_INLINE void setup_delta_q(AV2_COMP *const cpi, ThreadData *td,
   td->deltaq_used |= (x->delta_qindex != 0);
 }
 
-static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
-                                 int mi_col) {
-  const AV2_COMMON *cm = &cpi->common;
+typedef struct R5TplMaskSlot {
+  const AV2_COMP *cpi;
+  int mi_row;
+  int mi_col;
+  int valid;
+  uint8_t mask[REF_FRAMES];
+} R5TplMaskSlot;
+
+static _Thread_local R5TplMaskSlot r5_tpl_mask_slots[2];
+
+static void r5_compute_tpl_keep_ref_mask(const AV2_COMP *cpi, int mi_row,
+                                         int mi_col, uint8_t *out) {
+  const AV2_COMMON *const cm = &cpi->common;
   const GF_GROUP *const gf_group = &cpi->gf_group;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
-  MACROBLOCK *x = &td->mb;
   const int frame_idx = cpi->gf_group.index;
   TplParams *const tpl_data = &cpi->tpl_data;
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[frame_idx];
   const uint8_t block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
 
-  av2_zero(x->tpl_keep_ref_frame);
+  memset(out, 0, REF_FRAMES);
 
   if (tpl_frame->is_valid == 0) return;
   if (!is_frame_tpl_eligible(gf_group, gf_group->index)) return;
@@ -375,11 +621,11 @@ static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
       cpi->gf_group.update_type[frame_idx] == OVERLAY_UPDATE ||
       cpi->gf_group.update_type[frame_idx] == KFFLT_OVERLAY_UPDATE;
   if (is_overlay) {
-    memset(x->tpl_keep_ref_frame, 1, sizeof(x->tpl_keep_ref_frame));
+    memset(out, 1, REF_FRAMES);
     return;
   }
 
-  TplDepStats *tpl_stats = tpl_frame->tpl_stats_ptr;
+  const TplDepStats *const tpl_stats = tpl_frame->tpl_stats_ptr;
   const int tpl_stride = tpl_frame->stride;
   int64_t inter_cost[INTER_REFS_PER_FRAME] = { 0 };
   const int step = 1 << block_mis_log2;
@@ -429,12 +675,12 @@ static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
     }
   }
 
-  x->tpl_keep_ref_frame[INTRA_FRAME_INDEX] = 1;
-  x->tpl_keep_ref_frame[0] = 1;
+  out[INTRA_FRAME_INDEX] = 1;
+  out[0] = 1;
 
   int cutoff_ref = 0;
   for (int idx = 0; idx < INTER_REFS_PER_FRAME - 1; ++idx) {
-    x->tpl_keep_ref_frame[rank_index[idx]] = 1;
+    out[rank_index[idx]] = 1;
     if (idx > 2) {
       if (!cutoff_ref) {
         // If the predictive coding gains are smaller than the previous more
@@ -446,9 +692,37 @@ static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
           cutoff_ref = 1;
       }
 
-      if (cutoff_ref) x->tpl_keep_ref_frame[rank_index[idx]] = 0;
+      if (cutoff_ref) out[rank_index[idx]] = 0;
     }
   }
+}
+
+static void r5_prepare_tpl_keep_ref_mask(const AV2_COMP *cpi, int mi_row,
+                                         int mi_col, int slot_idx) {
+  R5TplMaskSlot *const slot = &r5_tpl_mask_slots[slot_idx & 1];
+  slot->cpi = cpi;
+  slot->mi_row = mi_row;
+  slot->mi_col = mi_col;
+  r5_compute_tpl_keep_ref_mask(cpi, mi_row, mi_col, slot->mask);
+  slot->valid = 1;
+}
+
+static void r5_clear_tpl_mask_slots(void) {
+  for (int i = 0; i < 2; ++i) r5_tpl_mask_slots[i].valid = 0;
+}
+
+static void init_ref_frame_space(AV2_COMP *cpi, ThreadData *td, int mi_row,
+                                 int mi_col) {
+  MACROBLOCK *const x = &td->mb;
+  for (int i = 0; i < 2; ++i) {
+    const R5TplMaskSlot *const slot = &r5_tpl_mask_slots[i];
+    if (slot->valid && slot->cpi == cpi && slot->mi_row == mi_row &&
+        slot->mi_col == mi_col) {
+      memcpy(x->tpl_keep_ref_frame, slot->mask, REF_FRAMES);
+      return;
+    }
+  }
+  r5_compute_tpl_keep_ref_mask(cpi, mi_row, mi_col, x->tpl_keep_ref_frame);
 }
 
 static AVM_INLINE void adjust_rdmult_tpl_model(AV2_COMP *cpi, MACROBLOCK *x,
@@ -1461,9 +1735,18 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
 
   reset_thresh_freq_fact(x);
 
+  r5_clear_tpl_mask_slots();
+  if (sb_cols_in_tile > 0) {
+    r5_prepare_tpl_keep_ref_mask(cpi, mi_row, tile_info->mi_col_start, 0);
+  }
+
   // Code each SB in the row
   for (int mi_col = tile_info->mi_col_start, sb_col_in_tile = 0;
        mi_col < tile_info->mi_col_end; mi_col += mib_size, sb_col_in_tile++) {
+    if (sb_col_in_tile + 1 < sb_cols_in_tile) {
+      r5_prepare_tpl_keep_ref_mask(cpi, mi_row, mi_col + mib_size,
+                                   (sb_col_in_tile + 1) & 1);
+    }
     (*(enc_row_mt->sync_read_ptr))(row_mt_sync, sb_row, sb_col_in_tile);
 
 #if CONFIG_MULTITHREAD
@@ -1653,6 +1936,28 @@ void av2_init_tile_data(AV2_COMP *cpi) {
   int tplist_count = 0;
 
   const int num_tiles = tile_rows * tile_cols;
+  int tile_seed_naux = 0;
+  R5TileSeedCtx tile_seed_ctx;
+  AVxWorker *tile_seed_workers = NULL;
+  if (num_tiles >= 2) {
+    AVxWorker *workers = NULL;
+    int nthreads = 0;
+    r5_get_lfmt_workers(cpi, &workers, &nthreads);
+    if (workers != NULL && nthreads > 1) {
+      int naux = nthreads - 1;
+      if (naux > num_tiles) naux = num_tiles;
+      if (naux > 0) {
+        tile_seed_ctx.tile_data = cpi->tile_data;
+        tile_seed_ctx.fc = cm->fc;
+        tile_seed_ctx.num_tiles = num_tiles;
+        tile_seed_ctx.num_workers = naux;
+        tile_seed_naux =
+            r5_start_aux_workers(workers, naux + 1, r5_tile_seed_worker,
+                                 &tile_seed_ctx);
+        tile_seed_workers = workers;
+      }
+    }
+  }
   if (cm->bru.enabled) {
     memset(cm->tiles.tile_active_bitmap, 0, (num_tiles + 7) / 8);
     if (num_tiles == 1) {
@@ -1679,7 +1984,7 @@ void av2_init_tile_data(AV2_COMP *cpi) {
       tile_data->allow_update_cdf = 1;
       tile_data->allow_update_cdf =
           tile_data->allow_update_cdf && !cm->features.disable_cdf_update;
-      tile_data->tctx = *cm->fc;
+      if (tile_seed_naux == 0) tile_data->tctx = *cm->fc;
       tile_info->tile_active_mode = 1;
       // check tile skip
       if (cm->bru.enabled) {
@@ -1710,6 +2015,8 @@ void av2_init_tile_data(AV2_COMP *cpi) {
       }
     }
   }
+  r5_join_aux_workers(tile_seed_workers, tile_seed_naux);
+  (void)tile_seed_ctx;
 }
 
 /*!\brief Encode a superblock row
@@ -1734,7 +2041,7 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
 
   get_start_tok(cpi, tile_row, tile_col, mi_row, &tok,
                 cm->mib_size_log2 + MI_SIZE_LOG2, num_planes);
-  tplist[sb_row_in_tile].start = tok;
+  TokenExtra *const start_tok = tok;
 
   /* tok chroma takes a pointer after one channel length assoicated with
     storage of palette information. tok parameter will be associated with luma
@@ -1744,10 +2051,20 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
    */
   const int intra_sdp_enabled = is_sdp_enabled_in_keyframe(cm);
   int temp_num_mb_rows_in_sb = num_mb_rows_in_sb;
-  TokenExtra *tok_chroma =
-      tok + get_token_alloc(temp_num_mb_rows_in_sb, tile_mb_cols,
-                            cm->mib_size_log2 + MI_SIZE_LOG2, 1);
-  tplist[sb_row_in_tile].start_chroma = tok_chroma;
+  const unsigned int chroma_offset =
+      get_token_alloc(temp_num_mb_rows_in_sb, tile_mb_cols,
+                      cm->mib_size_log2 + MI_SIZE_LOG2, 1);
+  TokenExtra *tok_chroma = tok + chroma_offset;
+  TokenExtra *const start_chroma = tok_chroma;
+  // In SDP keyframes luma and chroma tokens live in separate intervals; the
+  // chroma interval starts exactly after the single-plane luma allocation.
+  if (intra_sdp_enabled) {
+    const unsigned int luma_span = get_token_alloc(
+        temp_num_mb_rows_in_sb, tile_mb_cols, cm->mib_size_log2 + MI_SIZE_LOG2,
+        1);
+    assert(chroma_offset >= luma_span);
+    assert(start_chroma == start_tok + luma_span);
+  }
 
   // The transform search result cache is per-thread, so it must not carry
   // results across superblock rows: which rows a given thread encodes depends
@@ -1756,19 +2073,22 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
 
   encode_sb_row(cpi, td, this_tile, mi_row, &tok, &tok_chroma);
 
-  tplist[sb_row_in_tile].count =
-      (unsigned int)(tok - tplist[sb_row_in_tile].start);
-
-  tplist[sb_row_in_tile].count_chroma =
-      (unsigned int)(tok_chroma - tplist[sb_row_in_tile].start_chroma);
+  TokenList row_record;
+  row_record.start = start_tok;
+  row_record.count = (unsigned int)(tok - start_tok);
+  row_record.start_chroma = start_chroma;
+  row_record.count_chroma = (unsigned int)(tok_chroma - start_chroma);
   if (intra_sdp_enabled) {
-    assert((unsigned int)(tok_chroma - tplist[sb_row_in_tile].start) <=
+    assert((unsigned int)(tok_chroma - start_tok) <=
            get_token_alloc(temp_num_mb_rows_in_sb, tile_mb_cols,
                            cm->mib_size_log2 + MI_SIZE_LOG2, num_planes));
   } else
-    assert((unsigned int)(tok - tplist[sb_row_in_tile].start) <=
+    assert((unsigned int)(tok - start_tok) <=
            get_token_alloc(num_mb_rows_in_sb, tile_mb_cols,
                            cm->mib_size_log2 + MI_SIZE_LOG2, num_planes));
+  // Publish both pointers and counts together once the row is complete so
+  // adjacent workers do not repeatedly write the same row descriptor line.
+  tplist[sb_row_in_tile] = row_record;
   (void)tile_mb_cols;
   (void)num_mb_rows_in_sb;
 }
@@ -2039,6 +2359,27 @@ static void get_histogram(int32_t *hist, const YV12_BUFFER_CONFIG *buf,
   }
 }
 
+typedef struct R5BawpHistCtx {
+  const YV12_BUFFER_CONFIG *bufs[MAX_NUM_THREADS];
+  int32_t *hists;
+  int slot_offset;
+  int num_values;
+  int width;
+  int height;
+  int num_tasks;
+} R5BawpHistCtx;
+
+static int r5_bawp_hist_worker(void *data1, void *data2) {
+  R5BawpHistCtx *const ctx = (R5BawpHistCtx *)data1;
+  const int idx = (int)(intptr_t)data2;
+  if (idx >= ctx->num_tasks) return 1;
+  int32_t *const hist =
+      ctx->hists + (size_t)(ctx->slot_offset + idx) * (size_t)ctx->num_values;
+  memset(hist, 0, (size_t)ctx->num_values * sizeof(hist[0]));
+  get_histogram(hist, ctx->bufs[idx], ctx->width, ctx->height);
+  return 1;
+}
+
 static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
   int enable_curr_pic_bawp = 0;
   assert(cpi->sf.inter_sf.enable_fast_bawp == 1);
@@ -2046,12 +2387,6 @@ static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
   const YV12_BUFFER_CONFIG *source = cpi->source;
 
   const int num_values = 1 << cm->seq_params.bit_depth;
-
-  int32_t *curr_hist;
-  int32_t *ref_hist;
-  CHECK_MEM_ERROR(cm, curr_hist, avm_calloc(num_values, sizeof(int32_t)));
-  CHECK_MEM_ERROR(cm, ref_hist, avm_calloc(num_values, sizeof(int32_t)));
-
   const int width = source->y_width;
   const int height = source->y_height;
   const int step = 2;
@@ -2062,32 +2397,108 @@ static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
       cm->features.allow_screen_content_tools ? 0.075 : 0.1;
   const int32_t hist_diff_thres = (int32_t)(sample_thres * num_samples);
 
-  // get histogram of the current picture
-  get_histogram(curr_hist, source, width, height);
-
+  const YV12_BUFFER_CONFIG *ref_bufs[INTER_REFS_PER_FRAME];
+  int num_refs = 0;
   for (MV_REFERENCE_FRAME rf = 0; rf < cm->ref_frames_info.num_total_refs;
        ++rf) {
     const RefCntBuffer *ref_buf = get_ref_frame_buf(cm, rf);
     if (ref_buf != NULL) {
-      int ref_width = ref_buf->mi_cols * MI_SIZE;
-      int ref_height = ref_buf->mi_rows * MI_SIZE;
-
+      const int ref_width = ref_buf->mi_cols * MI_SIZE;
+      const int ref_height = ref_buf->mi_rows * MI_SIZE;
       if (width == ref_width && height == ref_height) {
-        memset(ref_hist, 0, sizeof(int32_t) * num_values);
-        // get histogram of the reference picture
-        get_histogram(ref_hist, &ref_buf->buf, width, height);
+        ref_bufs[num_refs++] = &ref_buf->buf;
+      }
+    }
+  }
 
-        // get SAD of delta histogram
+  AVxWorker *workers = NULL;
+  int nthreads = 0;
+  r5_get_lfmt_workers(cpi, &workers, &nthreads);
+  if (workers != NULL && nthreads > 1 && num_refs > 0) {
+    int32_t *const hists = (int32_t *)avm_calloc(
+        (size_t)nthreads * (size_t)num_values, sizeof(int32_t));
+    if (hists != NULL) {
+      R5BawpHistCtx ctx;
+      memset(&ctx, 0, sizeof(ctx));
+      ctx.hists = hists;
+      ctx.num_values = num_values;
+      ctx.width = width;
+      ctx.height = height;
+      int first_refs = num_refs < nthreads - 1 ? num_refs : nthreads - 1;
+      ctx.bufs[0] = source;
+      for (int j = 0; j < first_refs; ++j) {
+        ctx.bufs[1 + j] = ref_bufs[j];
+      }
+      ctx.num_tasks = 1 + first_refs;
+      ctx.slot_offset = 0;
+      r5_run_lfmt_tasks(workers, ctx.num_tasks, r5_bawp_hist_worker, &ctx);
+      const int32_t *const curr_hist = hists;
+      int ref_idx = 0;
+      int hit = 0;
+      for (int j = 0; j < first_refs && !hit; ++j) {
+        const int32_t *const ref_hist =
+            hists + (size_t)(1 + j) * (size_t)num_values;
         int32_t diff_hist = 0;
         for (int i = 0; i < num_values; i++) {
           diff_hist += abs(curr_hist[i] - ref_hist[i]);
         }
-
         if (diff_hist > hist_diff_thres) {
           enable_curr_pic_bawp = 1;
-          break;
+          hit = 1;
         }
       }
+      ref_idx = first_refs;
+      while (!hit && ref_idx < num_refs) {
+        const int batch_refs = (num_refs - ref_idx) < (nthreads - 1)
+                                   ? (num_refs - ref_idx)
+                                   : (nthreads - 1);
+        for (int j = 0; j < batch_refs; ++j) {
+          ctx.bufs[j] = ref_bufs[ref_idx + j];
+        }
+        ctx.num_tasks = batch_refs;
+        ctx.slot_offset = 1;
+        r5_run_lfmt_tasks(workers, ctx.num_tasks, r5_bawp_hist_worker, &ctx);
+        for (int j = 0; j < batch_refs && !hit; ++j) {
+          const int32_t *const ref_hist =
+              hists + (size_t)(1 + j) * (size_t)num_values;
+          int32_t diff_hist = 0;
+          for (int i = 0; i < num_values; i++) {
+            diff_hist += abs(curr_hist[i] - ref_hist[i]);
+          }
+          if (diff_hist > hist_diff_thres) {
+            enable_curr_pic_bawp = 1;
+            hit = 1;
+          }
+        }
+        ref_idx += batch_refs;
+      }
+      avm_free(hists);
+      return enable_curr_pic_bawp;
+    }
+  }
+
+  int32_t *curr_hist;
+  int32_t *ref_hist;
+  CHECK_MEM_ERROR(cm, curr_hist, avm_calloc(num_values, sizeof(int32_t)));
+  CHECK_MEM_ERROR(cm, ref_hist, avm_calloc(num_values, sizeof(int32_t)));
+
+  // get histogram of the current picture
+  get_histogram(curr_hist, source, width, height);
+
+  for (int r = 0; r < num_refs; ++r) {
+    memset(ref_hist, 0, sizeof(int32_t) * num_values);
+    // get histogram of the reference picture
+    get_histogram(ref_hist, ref_bufs[r], width, height);
+
+    // get SAD of delta histogram
+    int32_t diff_hist = 0;
+    for (int i = 0; i < num_values; i++) {
+      diff_hist += abs(curr_hist[i] - ref_hist[i]);
+    }
+
+    if (diff_hist > hist_diff_thres) {
+      enable_curr_pic_bawp = 1;
+      break;
     }
   }
   avm_free(curr_hist);
@@ -2265,8 +2676,12 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     av2_hash_table_create(&intrabc_hash_info->intrabc_hash_table);
     const int min_alloc_size = block_size_wide[mi_params->mi_alloc_bsize];
     const int max_sb_size = (1 << (cm->mib_size_log2 + MI_SIZE_LOG2));
-    av2_generate_hash_pyramid(intrabc_hash_info, cpi->source,
-                              min_alloc_size, max_sb_size);
+    AVxWorker *hash_workers = NULL;
+    int hash_nthreads = 0;
+    r5_get_lfmt_workers(cpi, &hash_workers, &hash_nthreads);
+    av2_generate_hash_pyramid_mt(intrabc_hash_info, cpi->source,
+                                 min_alloc_size, max_sb_size, hash_workers,
+                                 hash_nthreads);
   }
 
   const CommonQuantParams *quant_params = &cm->quant_params;
@@ -2342,7 +2757,14 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   av2_setup_ref_frame_sides(cm);
   if (features->allow_ref_frame_mvs) {
     cm->tmvp_sample_step = -1;
-    av2_setup_motion_field(cm);
+    AVxWorker *mf_workers = NULL;
+    int mf_nthreads = 0;
+    r5_get_lfmt_workers(cpi, &mf_workers, &mf_nthreads);
+    if (mf_workers != NULL) {
+      av2_setup_motion_field_with_workers(cm, mf_workers, mf_nthreads);
+    } else {
+      av2_setup_motion_field(cm);
+    }
     if (cm->tmvp_sample_step < 0) {
       cm->tmvp_sample_step = 1;
       cm->tmvp_sample_stepl2 = 0;
@@ -2369,6 +2791,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   cm->current_frame.skip_mode_info.skip_mode_flag =
       check_skip_mode_enabled(cpi) && cpi->oxcf.tool_cfg.enable_skip_mode;
 
+  r5_prepare_delta_q_cache(cpi);
+
   enc_row_mt->sync_read_ptr = av2_row_mt_sync_read_dummy;
   enc_row_mt->sync_write_ptr = av2_row_mt_sync_write_dummy;
   mt_info->row_mt_enabled = 0;
@@ -2392,6 +2816,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
       cpi->td.pc_root = NULL;
     }
   }
+
+  r5_release_delta_q_cache(cpi);
 
   // If intrabc is allowed but never selected, reset the allow_intrabc flag.
   if (features->allow_intrabc && !cpi->intrabc_used) {

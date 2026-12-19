@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <float.h>
 #include <math.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -2342,6 +2343,180 @@ static void cfl_luma_subsampling_420_hbd_c(const uint16_t *input,
   }
 }
 
+typedef struct CflDsTask {
+  const AV2_COMP *cpi;
+  const uint16_t *src;
+  const uint16_t *src_chroma[2];
+  int stride;
+  int width;
+  int height;
+  int bd;
+  int chroma_stride;
+  int subsampling_x;
+  int subsampling_y;
+  int n_cols;
+  int n_rows;
+  int filter_type;
+  int *dc_cache;
+  int64_t *comp_cost;
+  int *dc_vals;
+  uint8_t *row_done;
+  int next_row;
+  int stop;
+} CflDsTask;
+
+static void cfl_ds_compute_row(CflDsTask *const task, const int ri,
+                               uint16_t *const recon_buf_q3,
+                               uint16_t *const dc_buf_q3,
+                               int16_t *const ac_buf_q3) {
+  const int blk_w = 16;
+  const int blk_h = 16;
+  const int r = 2 + ri * blk_h;
+  const int ss_x = task->subsampling_x;
+  const int ss_y = task->subsampling_y;
+  const int filter_type = task->filter_type;
+  for (int ci = 0; ci < task->n_cols; ++ci) {
+    const int c = 2 + ci * blk_w;
+    const uint16_t *const this_src = task->src + r * task->stride + c;
+    const uint16_t *const this_src_chroma[2] = {
+      task->src_chroma[0] + (r >> ss_y) * task->chroma_stride + (c >> ss_x),
+      task->src_chroma[1] + (r >> ss_y) * task->chroma_stride + (c >> ss_x)
+    };
+    if (ss_x == 1 && ss_y == 0) {
+      cfl_adaptive_luma_subsampling_422_hbd_c(
+          this_src, task->stride, recon_buf_q3, blk_w, blk_h, filter_type);
+    } else if (ss_x == 0 && ss_y == 0) {
+      cfl_luma_subsampling_444_hbd_c(this_src, task->stride, recon_buf_q3,
+                                     blk_w, blk_h);
+    } else if (filter_type == 1) {
+      cfl_luma_subsampling_420_hbd_121_c(this_src, task->stride, recon_buf_q3,
+                                         blk_w, blk_h);
+    } else if (filter_type == 2) {
+      cfl_luma_subsampling_420_hbd_colocated_c(
+          this_src, task->stride, recon_buf_q3, blk_w, blk_h);
+    } else {
+      cfl_luma_subsampling_420_hbd_c(this_src, task->stride, recon_buf_q3,
+                                     blk_w, blk_h);
+    }
+    int alpha[2];
+    cfl_derive_block_implicit_scaling_factor_2(
+        recon_buf_q3, this_src_chroma[0], this_src_chroma[1], blk_w >> ss_x,
+        blk_h >> ss_y, CFL_BUF_LINE, task->chroma_stride, &alpha[0], &alpha[1]);
+    subtract_average_c(recon_buf_q3, ac_buf_q3, blk_w >> ss_x, blk_h >> ss_y,
+                       4, (blk_w >> ss_x) * (blk_h >> ss_y));
+    for (int comp = 0; comp < 2; ++comp) {
+      const int64_t idx =
+          ((int64_t)ri * task->n_cols + ci) * 2 + comp;
+      const uint16_t *const this_chroma = this_src_chroma[comp];
+      int64_t filter_cost;
+      if (ss_x == 1 && ss_y == 1) {
+        int dc_val;
+        if (task->dc_cache != NULL && filter_type != 0) {
+          dc_val = task->dc_cache[idx];
+        } else {
+          dc_val = cfl_block_dc_value(this_chroma - task->chroma_stride,
+                                      task->chroma_stride, blk_w >> 1,
+                                      blk_h >> 1);
+          if (filter_type == 0) task->dc_vals[idx] = dc_val;
+        }
+        filter_cost = av2_cfl_predict_hbd_sad(
+            ac_buf_q3, this_chroma, task->chroma_stride, dc_val, alpha[comp],
+            task->bd, blk_w >> 1, blk_h >> 1);
+      } else {
+        av2_cfl_predict_hbd_dc(this_chroma - task->chroma_stride, dc_buf_q3,
+                               task->chroma_stride, blk_w >> ss_x,
+                               blk_h >> ss_y);
+        av2_cfl_predict_hbd_pre_analysis(ac_buf_q3, dc_buf_q3, CFL_BUF_LINE,
+                                         alpha[comp], task->bd, blk_w >> ss_x,
+                                         blk_h >> ss_y);
+        filter_cost = compute_sad(dc_buf_q3, this_chroma, blk_w >> 1,
+                                  blk_h >> 1, 2, task->chroma_stride);
+      }
+      task->comp_cost[idx] = filter_cost;
+    }
+  }
+}
+
+static int cfl_ds_worker_hook(void *arg1, void *arg2) {
+  CflDsTask *const task = (CflDsTask *)arg1;
+  (void)arg2;
+  uint16_t recon_buf_q3[CFL_BUF_SQUARE];
+  uint16_t dc_buf_q3[CFL_BUF_SQUARE];
+  int16_t ac_buf_q3[CFL_BUF_SQUARE];
+  for (;;) {
+    if (__atomic_load_n(&task->stop, __ATOMIC_ACQUIRE)) break;
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri >= task->n_rows) break;
+    cfl_ds_compute_row(task, ri, recon_buf_q3, dc_buf_q3, ac_buf_q3);
+    __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+
+static int cfl_ds_run_filter(CflDsTask *const task, int64_t *const cost_out,
+                             const int64_t best_cost, const int nworkers,
+                             AVxWorker *const workers,
+                             uint16_t *const recon_buf_q3,
+                             uint16_t *const dc_buf_q3,
+                             int16_t *const ac_buf_q3) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  task->next_row = 0;
+  task->stop = 0;
+  memset(task->row_done, 0, (size_t)task->n_rows);
+  for (int i = 1; i < nworkers; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = cfl_ds_worker_hook;
+    worker->data1 = task;
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+  int retire_ri = 0;
+  int64_t cost = 0;
+  int prune = 0;
+  while (retire_ri < task->n_rows) {
+    if (__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      for (int ci = 0; ci < task->n_cols; ++ci) {
+        for (int comp = 0; comp < 2; ++comp) {
+          const int64_t idx =
+              ((int64_t)retire_ri * task->n_cols + ci) * 2 + comp;
+          if (task->filter_type == 0 && task->dc_cache != NULL &&
+              task->subsampling_x == 1 && task->subsampling_y == 1) {
+            task->dc_cache[idx] = task->dc_vals[idx];
+          }
+          cost += task->comp_cost[idx];
+          if (cost >= best_cost) {
+            prune = 1;
+            break;
+          }
+        }
+        if (prune) break;
+      }
+      if (prune) break;
+      ++retire_ri;
+      continue;
+    }
+    const int ri =
+        __atomic_fetch_add(&task->next_row, 1, __ATOMIC_RELAXED);
+    if (ri < task->n_rows) {
+      cfl_ds_compute_row(task, ri, recon_buf_q3, dc_buf_q3, ac_buf_q3);
+      __atomic_store_n(&task->row_done[ri], 1, __ATOMIC_RELEASE);
+      continue;
+    }
+    while (!__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
+      sched_yield();
+    }
+  }
+  __atomic_store_n(&task->stop, 1, __ATOMIC_RELEASE);
+  int had_error = 0;
+  for (int i = 1; i < nworkers; ++i) {
+    if (!winterface->sync(&workers[i])) had_error = 1;
+  }
+  *cost_out = cost;
+  return had_error ? -1 : prune;
+}
+
 void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   AV2_COMMON *cm = &cpi->common;
   const uint16_t *src = cpi->unfiltered_source->y_buffer;
@@ -2387,6 +2562,75 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   }
   int64_t cost[3] = { 0, 0, 0 };
   int64_t best_cost = INT64_MAX;
+  int nworkers = cpi->mt_info.num_workers;
+  if (cpi->mt_info.workers != NULL && nworkers > 1 &&
+      n_blk_cols > 0 && n_blk_rows > 0) {
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
+      --nworkers;
+    }
+    if (nworkers > 1) {
+      const size_t n_blocks = (size_t)n_blk_cols * n_blk_rows;
+      int64_t *comp_cost =
+          (int64_t *)avm_malloc(n_blocks * 2 * sizeof(*comp_cost));
+      int *dc_vals = (int *)avm_malloc(n_blocks * 2 * sizeof(*dc_vals));
+      uint8_t *row_done = (uint8_t *)avm_malloc((size_t)n_blk_rows);
+      if (comp_cost != NULL && dc_vals != NULL && row_done != NULL) {
+        CflDsTask task;
+        memset(&task, 0, sizeof(task));
+        task.cpi = cpi;
+        task.src = src;
+        task.src_chroma[0] = src_chroma_u;
+        task.src_chroma[1] = src_chroma_v;
+        task.stride = stride;
+        task.width = width;
+        task.height = height;
+        task.bd = bd;
+        task.chroma_stride = chroma_stride;
+        task.subsampling_x = subsampling_x;
+        task.subsampling_y = subsampling_y;
+        task.n_cols = n_blk_cols;
+        task.n_rows = n_blk_rows;
+        task.dc_cache = dc_cache;
+        task.comp_cost = comp_cost;
+        task.dc_vals = dc_vals;
+        task.row_done = row_done;
+        int parallel_failed = 0;
+        for (int filter_type = 0; filter_type < 3; ++filter_type) {
+          task.filter_type = filter_type;
+          int64_t filter_cost = 0;
+          const int prune = cfl_ds_run_filter(
+              &task, &filter_cost, best_cost, nworkers,
+              cpi->mt_info.workers, recon_buf_q3, dc_buf_q3, ac_buf_q3);
+          if (prune < 0) {
+            parallel_failed = 1;
+            break;
+          }
+          cost[filter_type] = filter_cost;
+          if (!prune && cost[filter_type] < best_cost) {
+            best_cost = cost[filter_type];
+          }
+        }
+        if (!parallel_failed) {
+          int64_t min_cost = INT64_MAX;
+          for (int i = 0; i < 3; ++i) {
+            if (cost[i] < min_cost) {
+              min_cost = cost[i];
+              cm->seq_params.cfl_ds_filter_index = i;
+            }
+          }
+          avm_free(row_done);
+          avm_free(dc_vals);
+          avm_free(comp_cost);
+          if (dc_cache != NULL) avm_free(dc_cache);
+          return;
+        }
+      }
+      avm_free(row_done);
+      avm_free(dc_vals);
+      avm_free(comp_cost);
+    }
+  }
   for (int filter_type = 0; filter_type < 3; ++filter_type) {
     bool prune = false;
     for (int r = 2, ri = 0; r + blk_h <= height - 2;

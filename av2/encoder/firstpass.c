@@ -513,11 +513,19 @@ static int firstpass_intra_prediction(
   }
 
   avm_clear_system_state();
-  double log_intra = log(this_intra_error + 1.0);
-  if (log_intra < 10.0) {
-    stats->intra_factor += 1.0 + ((10.0 - log_intra) * 0.05);
-  } else {
+  double log_intra;
+  if (this_intra_error >= 22026) {
+    // log(this_intra_error + 1.0) exceeds 10 and 9; both factors take their
+    // unit increments and the dark-brightness bonus cannot apply.
+    log_intra = 10.0;
     stats->intra_factor += 1.0;
+  } else {
+    log_intra = log(this_intra_error + 1.0);
+    if (log_intra < 10.0) {
+      stats->intra_factor += 1.0 + ((10.0 - log_intra) * 0.05);
+    } else {
+      stats->intra_factor += 1.0;
+    }
   }
 
   int level_sample;

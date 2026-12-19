@@ -1890,7 +1890,7 @@ void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
       if (__atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE) >= need) break;
       int cur_need = __atomic_load_n(waiter_need, __ATOMIC_RELAXED);
       if (need < cur_need)
-        __atomic_store_n(waiter_need, need, __ATOMIC_RELEASE);
+        __atomic_store_n(waiter_need, need, __ATOMIC_SEQ_CST);
       // Close the race with a writer that published progress before this
       // waiter was registered.
       if (__atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST) >= need) break;
@@ -1925,9 +1925,13 @@ void av2_tpl_row_mt_sync_write(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
     int *const waiter_need = tpl_row_waiter_need(tpl_row_mt_sync, r);
     __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
     const int need = __atomic_load_n(waiter_need, __ATOMIC_SEQ_CST);
-    if (need <= cur || c >= cols - 1) {
+    // Terminal progress cur = cols + nsync exceeds every legal registered
+    // need (at most cols - 1 + nsync), so the registered-need test alone
+    // suffices on the last column as well. Only wake when a waiter is
+    // actually registered and its need is covered.
+    if (need <= cur) {
       pthread_mutex_lock(&tpl_row_mt_sync->mutex_[r]);
-      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_RELEASE);
+      __atomic_store_n(waiter_need, INT_MAX, __ATOMIC_SEQ_CST);
       pthread_cond_signal(&tpl_row_mt_sync->cond_[r]);
       pthread_mutex_unlock(&tpl_row_mt_sync->mutex_[r]);
     }

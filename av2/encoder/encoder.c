@@ -3087,7 +3087,7 @@ static void gdf_lfmt_qos(void) {
 
 // Prepares the list of blocks in the exact order and block-index layout used
 // by the serial loop, and marks BRU-skipped blocks.
-static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
+static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk, int skip_bru,
                               GdfBlockUnit **out_blocks) {
   const int block_size = cm->gdf_info.gdf_block_size;
   const int unit_size = cm->gdf_info.gdf_unit_size;
@@ -3122,14 +3122,15 @@ static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
         tile_rect = av2_get_tile_rect(&tile_info, cm, 0);
         const int tile_width = tile_rect.right - tile_rect.left;
         for (int x_pos = 0; x_pos < tile_width; x_pos += block_size) {
-          if (bru_is_fu_skipped_mbmi(
+          if (skip_bru &&
+              bru_is_fu_skipped_mbmi(
                   cm, (x_pos + tile_rect.left) >> MI_SIZE_LOG2,
                   (AVMMIN(y_pos + GDF_TEST_STRIPE_OFF,
                           rec_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
                    tile_rect.left) >>
                       MI_SIZE_LOG2,
                   block_size >> MI_SIZE_LOG2, block_size >> MI_SIZE_LOG2)) {
-            bru_skip_blk[blk_idx] = 1;
+            if (bru_skip_blk != NULL) bru_skip_blk[blk_idx] = 1;
             blk_idx++;
             continue;
           }
@@ -4010,7 +4011,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads > 1) {
     GdfBlockUnit *blocks = NULL;
-    const int num_blocks = gdf_collect_blocks(cm, bru_skip_blk, &blocks);
+    const int num_blocks =
+        gdf_collect_blocks(cm, bru_skip_blk, 1, &blocks);
     if (cpi->gdf_worker_info_num != lfmt_threads) {
       av2_lfmt_gdf_scratch_release(cpi);
       cpi->gdf_worker_info =
@@ -4404,6 +4406,287 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   avm_free(blk_id_mult);
 }
 
+typedef struct {
+  AV2_COMMON *cm;
+  GdfInfo *gi;
+  const GdfBlockUnit *blocks;
+  int num_blocks;
+  int nthreads;
+  int bit_depth;
+  int pxl_max;
+  int pxl_shift;
+  int err_shift;
+  int ref_dst_idx;
+  int qp_idx_min;
+  int qp_idx_max_plus_1;
+  int scale_val;
+  uint16_t *rec_pnt;
+  int rec_stride;
+  int *next_block;
+} GdfApplyCtx;
+
+static void gdf_apply_block(const GdfApplyCtx *ctx, const GdfBlockUnit *b) {
+  AV2_COMMON *cm = ctx->cm;
+  GdfInfo *gi = ctx->gi;
+  const int block_size = cm->gdf_info.gdf_block_size;
+  const int unit_size = cm->gdf_info.gdf_unit_size;
+  const int num_tile_rows = cm->tiles.rows;
+  const int blk_x0 = b->tile_left + b->x_pos;
+  const int blk_x1 =
+      b->tile_left + AVMMIN(b->x_pos + block_size, b->tile_width);
+  const int win_x0 = blk_x0 - GDF_TEST_EXTRA_HOR_BORDER;
+  for (int visit = 0; visit < b->num_visits; ++visit) {
+    const int visit_y_pos = b->y_pos[visit];
+    const int visit_stripe_base = b->stripe_base[visit];
+    int blk_stripe = 0;
+    for (int v_pos = visit_y_pos;
+         v_pos < visit_y_pos + block_size && v_pos < b->tile_height;
+         v_pos += unit_size) {
+      const int stripe_i_min =
+          AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
+      const int stripe_i_max =
+          AVMMIN(v_pos + unit_size,
+                 b->tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+          b->tile_top;
+      int i_min = stripe_i_min;
+      int i_max = stripe_i_max;
+      int copy_above = 1, copy_below = 1;
+      if (cm->seq_params.disable_loopfilters_across_tiles == 0) {
+        if (v_pos == -GDF_TEST_STRIPE_OFF && b->tile_row != 0) copy_above = 0;
+        if (v_pos + unit_size >= b->tile_height &&
+            b->tile_row != num_tile_rows - 1)
+          copy_below = 0;
+      }
+      gdf_stage_guided_window(cm, gi, stripe_i_min, stripe_i_max, blk_x0,
+                              blk_x1, visit_stripe_base + blk_stripe,
+                              copy_above, copy_below);
+      const int win_y0 = stripe_i_min - GDF_TEST_EXTRA_VER_BORDER;
+      for (int u_pos = b->x_pos;
+           u_pos < b->x_pos + block_size && u_pos < b->tile_width;
+           u_pos += unit_size) {
+        int j_min = AVMMAX(u_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_left;
+        int j_max = AVMMIN(u_pos + unit_size,
+                           b->tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                    b->tile_left;
+        int tile_boundary_left = cm->seq_params.disable_loopfilters_across_tiles
+                                     ? (j_min == b->tile_left)
+                                     : (j_min == 0);
+        int tile_boundary_right =
+            cm->seq_params.disable_loopfilters_across_tiles
+                ? (j_max == b->tile_right)
+                : (j_max == cm->cur_frame->buf.y_width);
+        gdf_patch_guided_window(gi, win_x0, win_y0, i_min, i_max, j_min, j_max,
+                                tile_boundary_left, tile_boundary_right);
+        int use_gdf_local = 1;
+        if (cm->bru.enabled) {
+          const int mbmi_idx =
+              get_mi_grid_idx(&cm->mi_params,
+                              AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                                  MI_SIZE_LOG2,
+                              j_min >> MI_SIZE_LOG2);
+          use_gdf_local = cm->mi_params.mi_grid_base[mbmi_idx]->local_gdf_mode;
+        }
+        use_gdf_local &=
+            gdf_block_adjust_and_validate(&i_min, &i_max, &j_min, &j_max);
+        if ((cm->gdf_info.gdf_mode == 1 ||
+             cm->gdf_info.gdf_block_flags[b->blk_idx]) &&
+            use_gdf_local) {
+          const int bru_blk_skip = !bru_is_sb_active(
+              cm, j_min >> MI_SIZE_LOG2,
+              AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                  MI_SIZE_LOG2);
+          if (cm->bru.enabled && bru_blk_skip) continue;
+          for (int qp_idx = ctx->qp_idx_min; qp_idx < ctx->qp_idx_max_plus_1;
+               qp_idx++) {
+            const uint16_t *win = gi->win_ptr;
+            const int ws = gi->win_stride;
+            gdf_set_lap_and_cls_unit(
+                i_min, i_max, j_min, j_max,
+                win + (i_min - 1 - win_y0) * ws + (j_min - 1 - win_x0), ws,
+                ctx->bit_depth, gi->lap_ptr, gi->lap_stride, gi->cls_ptr,
+                gi->cls_stride);
+            gdf_inference_unit(
+                i_min, i_max, j_min, j_max, qp_idx,
+                win + (i_min - win_y0) * ws + (j_min - win_x0), ws,
+                gi->lap_ptr, gi->lap_stride, gi->cls_ptr, gi->cls_stride,
+                gi->err_ptr, gi->err_stride, ctx->pxl_shift, ctx->ref_dst_idx);
+            gdf_compensation_unit(
+                ctx->rec_pnt + i_min * ctx->rec_stride + j_min, ctx->rec_stride,
+                gi->err_ptr, gi->err_stride, ctx->err_shift, ctx->scale_val,
+                ctx->pxl_max, i_max - i_min, j_max - j_min);
+          }
+        }
+      }
+      blk_stripe++;
+    }
+  }
+}
+
+static int gdf_apply_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  gdf_lfmt_qos();
+  GdfApplyCtx *ctx = (GdfApplyCtx *)arg1;
+  for (;;) {
+    int cur = __atomic_load_n(ctx->next_block, __ATOMIC_RELAXED);
+    for (;;) {
+      if (cur >= ctx->num_blocks) return 1;
+      const int chunk = (ctx->num_blocks - cur > 2 * ctx->nthreads) ? 2 : 1;
+      const int next = cur + chunk;
+      if (__atomic_compare_exchange_n(ctx->next_block, &cur, next, 0,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        const int end = AVMMIN(next, ctx->num_blocks);
+        for (int i = cur; i < end; ++i) {
+          gdf_apply_block(ctx, &ctx->blocks[i]);
+        }
+        break;
+      }
+    }
+  }
+  return 1;
+}
+
+// Checks the active BRU unit condition on the calling thread before workers
+// run, so the encoder error path never executes inside a filter worker.
+static int gdf_apply_precheck_errors(AV2_COMMON *cm,
+                                     const GdfBlockUnit *blocks,
+                                     int num_blocks) {
+  if (!cm->bru.enabled) return 0;
+  const int block_size = cm->gdf_info.gdf_block_size;
+  const int unit_size = cm->gdf_info.gdf_unit_size;
+  for (int bi = 0; bi < num_blocks; ++bi) {
+    const GdfBlockUnit *b = &blocks[bi];
+    for (int visit = 0; visit < b->num_visits; ++visit) {
+      const int visit_y_pos = b->y_pos[visit];
+      for (int v_pos = visit_y_pos;
+           v_pos < visit_y_pos + block_size && v_pos < b->tile_height;
+           v_pos += unit_size) {
+        const int stripe_i_min =
+            AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
+        const int stripe_i_max =
+            AVMMIN(v_pos + unit_size,
+                   b->tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+            b->tile_top;
+        int i_min = stripe_i_min;
+        int i_max = stripe_i_max;
+        for (int u_pos = b->x_pos;
+             u_pos < b->x_pos + block_size && u_pos < b->tile_width;
+             u_pos += unit_size) {
+          int j_min =
+              AVMMAX(u_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_left;
+          int j_max = AVMMIN(u_pos + unit_size,
+                             b->tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                      b->tile_left;
+          const int mbmi_idx =
+              get_mi_grid_idx(&cm->mi_params,
+                              AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                                  MI_SIZE_LOG2,
+                              j_min >> MI_SIZE_LOG2);
+          int use_gdf_local =
+              cm->mi_params.mi_grid_base[mbmi_idx]->local_gdf_mode;
+          use_gdf_local &=
+              gdf_block_adjust_and_validate(&i_min, &i_max, &j_min, &j_max);
+          if ((cm->gdf_info.gdf_mode == 1 ||
+               cm->gdf_info.gdf_block_flags[b->blk_idx]) &&
+              use_gdf_local) {
+            const int bru_blk_skip = !bru_is_sb_active(
+                cm, j_min >> MI_SIZE_LOG2,
+                AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                    MI_SIZE_LOG2);
+            if (bru_blk_skip) return 1;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
+  if (cm->bru.frame_inactive_flag || cm->bridge_frame_info.is_bridge_frame)
+    return;
+  const int lfmt_threads = av2_lfmt_num_workers(cpi);
+  if (lfmt_threads <= 1 || cm->features.has_lossless_segment ||
+      cpi->gdf_worker_info == NULL ||
+      cpi->gdf_worker_info_num != lfmt_threads) {
+    gdf_filter_frame(cm);
+    return;
+  }
+  GdfBlockUnit *blocks = NULL;
+  const int num_blocks = gdf_collect_blocks(cm, NULL, 0, &blocks);
+  if (blocks == NULL || num_blocks <= 0) {
+    avm_free(blocks);
+    gdf_filter_frame(cm);
+    return;
+  }
+  if (gdf_apply_precheck_errors(cm, blocks, num_blocks)) {
+    avm_free(blocks);
+    gdf_filter_frame(cm);
+    return;
+  }
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+  if (workers == NULL) {
+    avm_free(blocks);
+    gdf_filter_frame(cm);
+    return;
+  }
+  GdfApplyCtx *ctxs =
+      (GdfApplyCtx *)avm_malloc((size_t)lfmt_threads * sizeof(*ctxs));
+  if (ctxs == NULL) {
+    avm_free(blocks);
+    gdf_filter_frame(cm);
+    return;
+  }
+  const int bit_depth = cm->cur_frame->buf.bit_depth;
+  const int pxl_max = (1 << bit_depth) - 1;
+  const int pxl_shift =
+      GDF_TEST_INP_PREC - AVMMIN(bit_depth, GDF_TEST_INP_PREC);
+  const int err_shift =
+      GDF_RDO_SCALE_NUM_LOG2 + GDF_TEST_INP_PREC - bit_depth;
+  const int ref_dst_idx = gdf_get_ref_dst_idx(cm);
+  const int qp_idx_min = gdf_get_qp_idx_base(cm) + cm->gdf_info.gdf_pic_qp_idx;
+  const int qp_idx_max_plus_1 = qp_idx_min + 1;
+  const int scale_val = cm->gdf_info.gdf_pic_scale_idx + 1;
+  uint16_t *const rec_pnt = cm->cur_frame->buf.buffers[AVM_PLANE_Y];
+  const int rec_stride = cm->cur_frame->buf.y_stride;
+  int next_block = 0;
+  for (int t = 0; t < lfmt_threads; ++t) {
+    GdfApplyCtx *c = &ctxs[t];
+    memset(c, 0, sizeof(*c));
+    c->cm = cm;
+    c->gi = &cpi->gdf_worker_info[t];
+    c->blocks = blocks;
+    c->num_blocks = num_blocks;
+    c->nthreads = lfmt_threads;
+    c->bit_depth = bit_depth;
+    c->pxl_max = pxl_max;
+    c->pxl_shift = pxl_shift;
+    c->err_shift = err_shift;
+    c->ref_dst_idx = ref_dst_idx;
+    c->qp_idx_min = qp_idx_min;
+    c->qp_idx_max_plus_1 = qp_idx_max_plus_1;
+    c->scale_val = scale_val;
+    c->rec_pnt = rec_pnt;
+    c->rec_stride = rec_stride;
+    c->next_block = &next_block;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < lfmt_threads; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = gdf_apply_worker_hook;
+    worker->data1 = &ctxs[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  gdf_apply_worker_hook(&ctxs[0], NULL);
+  for (int i = 1; i < lfmt_threads; ++i) {
+    if (!winterface->sync(&workers[i - 1])) {
+      assert(0 && "AV2_LFMT GDF apply worker failed");
+    }
+  }
+  avm_free(ctxs);
+  avm_free(blocks);
+}
+
 /*!\brief Function to perform rate-distortion optimization for GDF
  *        and then apply the selected GDF parameteres to filter the current
  * frame
@@ -4416,7 +4699,7 @@ void gdf_optimize_frame(AV2_COMP *cpi, AV2_COMMON *cm) {
   gdf_print_info(cm, "ENC", cm->current_frame.absolute_poc);
 #endif  //
   if (is_gdf_enabled(cm)) {
-    gdf_filter_frame(cm);
+    gdf_filter_frame_lfmt(cpi, cm);
   }
 }
 

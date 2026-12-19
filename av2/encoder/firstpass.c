@@ -337,6 +337,21 @@ static double raw_motion_error_stdev(const int *raw_motion_err_list,
   return raw_err_stdev;
 }
 
+typedef struct FirstPassStdevJob {
+  const int *raw_motion_err_list;
+  int count;
+  int64_t sum;
+  double stdev;
+} FirstPassStdevJob;
+
+static int firstpass_stdev_worker_hook(void *data1, void *unused) {
+  FirstPassStdevJob *const job = (FirstPassStdevJob *)data1;
+  (void)unused;
+  job->stdev =
+      raw_motion_error_stdev(job->raw_motion_err_list, job->count, job->sum);
+  return 1;
+}
+
 // Computes the first-level Haar high-pass terms for an 8-wide row. The deeper
 // levels of the dyadic transform only touch the top-left 4x4 block, which is
 // excluded by av2_haar_ac_sad(..., 8, 8, 8), so the returned AC sum depends
@@ -1722,15 +1737,51 @@ void av2_first_pass(AV2_COMP *cpi, const int64_t ts_duration) {
     enc_row_mt->sync_write_ptr = av2_row_mt_sync_write;
     av2_fp_encode_tiles_row_mt(cpi);
   } else {
+    cpi->firstpass_data.fp_live_workers = 0;
     first_pass_tiles(cpi);
   }
 
-  FRAME_STATS stats = accumulate_frame_stats(cpi);
-  int total_raw_motion_err_count =
+  const int total_raw_motion_err_count =
       frame_is_intra_only(cm) ? 0 : mi_params->mb_rows * mi_params->mb_cols;
-  const double raw_err_stdev = raw_motion_error_stdev(
-      raw_motion_err_list, total_raw_motion_err_count,
-      cpi->firstpass_data.raw_motion_err_sum);
+  FirstPassStdevJob stdev_job = { raw_motion_err_list,
+                                  total_raw_motion_err_count,
+                                  cpi->firstpass_data.raw_motion_err_sum, 0.0 };
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *stdev_worker = NULL;
+  AVxWorkerHook saved_hook = NULL;
+  void *saved_data1 = NULL;
+  void *saved_data2 = NULL;
+  if (total_raw_motion_err_count >= 1024 &&
+      cpi->firstpass_data.fp_live_workers > 1 && mt_info->workers != NULL) {
+    AVxWorker *const worker = &mt_info->workers[1];
+    if (worker->impl_ != NULL && worker->status_ == OK) {
+      saved_hook = worker->hook;
+      saved_data1 = worker->data1;
+      saved_data2 = worker->data2;
+      worker->hook = firstpass_stdev_worker_hook;
+      worker->data1 = &stdev_job;
+      worker->data2 = NULL;
+      winterface->launch(worker);
+      stdev_worker = worker;
+    }
+  }
+  FRAME_STATS stats = accumulate_frame_stats(cpi);
+  double raw_err_stdev;
+  if (stdev_worker != NULL) {
+    const int ok = winterface->sync(stdev_worker);
+    stdev_worker->hook = saved_hook;
+    stdev_worker->data1 = saved_data1;
+    stdev_worker->data2 = saved_data2;
+    raw_err_stdev =
+        ok ? stdev_job.stdev
+           : raw_motion_error_stdev(raw_motion_err_list,
+                                    total_raw_motion_err_count,
+                                    cpi->firstpass_data.raw_motion_err_sum);
+  } else {
+    raw_err_stdev = raw_motion_error_stdev(
+        raw_motion_err_list, total_raw_motion_err_count,
+        cpi->firstpass_data.raw_motion_err_sum);
+  }
 
   // Clamp the image start to rows/2. This number of rows is discarded top
   // and bottom as dead data so rows / 2 means the frame is blank.

@@ -343,6 +343,8 @@ typedef struct {
   int mb_float_stats_capacity;
   // Per-LAP-lane raw motion error sums folded after the FP join.
   int64_t *slot_raw_motion_err_sum;
+  // Number of live row-mt first-pass workers in the last frame (0 if serial).
+  int fp_live_workers;
 } FirstPassData;
 
 struct AV2_COMP;

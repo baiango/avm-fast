@@ -1974,6 +1974,7 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
   }
 
   num_workers = AVMMIN(num_workers, mt_info->num_workers);
+  cpi->firstpass_data.fp_live_workers = num_workers;
   // Only run once to create threads and allocate thread data.
   if (mt_info->num_fp_workers < num_workers)
     fp_create_enc_workers(cpi, num_workers);

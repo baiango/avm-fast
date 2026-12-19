@@ -78,9 +78,10 @@ static INLINE int32x4_t stx_round_clamp(int32x4_t v, int32x4_t vround,
   return vmaxq_s32(vminq_s32(r, vmax), vmin);
 }
 
-static INLINE void stx_panel8_neon(const tran_low_t *src, const int32_t *pack,
-                                   tran_low_t *out, int width, int shift,
-                                   int bd) {
+static INLINE uint64_t stx_panel8_neon(const tran_low_t *src,
+                                       const int32_t *pack, tran_low_t *out,
+                                       int width, int shift, int bd,
+                                       int need_energy) {
   int32x4_t lo = vdupq_n_s32(0);
   int32x4_t hi = vdupq_n_s32(0);
   for (int i = 0; i < width; i++) {
@@ -98,11 +99,19 @@ static INLINE void stx_panel8_neon(const tran_low_t *src, const int32_t *pack,
   hi = stx_round_clamp(hi, vround, vshift, vmax, vmin);
   vst1q_s32(out, lo);
   vst1q_s32(out + 4, hi);
+  if (!need_energy) return 0;
+  int64x2_t sq = vdupq_n_s64(0);
+  sq = vmlal_s32(sq, vget_low_s32(lo), vget_low_s32(lo));
+  sq = vmlal_s32(sq, vget_high_s32(lo), vget_high_s32(lo));
+  sq = vmlal_s32(sq, vget_low_s32(hi), vget_low_s32(hi));
+  sq = vmlal_s32(sq, vget_high_s32(hi), vget_high_s32(hi));
+  return (uint64_t)(vgetq_lane_s64(sq, 0) + vgetq_lane_s64(sq, 1));
 }
 
-static INLINE void stx_panel4_neon(const tran_low_t *src, const int32_t *pack,
-                                   tran_low_t *out, int width, int shift,
-                                   int bd) {
+static INLINE uint64_t stx_panel4_neon(const tran_low_t *src,
+                                       const int32_t *pack, tran_low_t *out,
+                                       int width, int shift, int bd,
+                                       int need_energy) {
   int32x4_t acc = vdupq_n_s32(0);
   for (int i = 0; i < width; i++) {
     acc = vmlaq_s32(acc, vld1q_s32(pack + i * 4), vdupq_n_s32(src[i]));
@@ -115,6 +124,36 @@ static INLINE void stx_panel4_neon(const tran_low_t *src, const int32_t *pack,
   const int32x4_t vshift = vdupq_n_s32(-shift);
   acc = stx_round_clamp(acc, vround, vshift, vmax, vmin);
   vst1q_s32(out, acc);
+  if (!need_energy) return 0;
+  int64x2_t sq = vdupq_n_s64(0);
+  sq = vmlal_s32(sq, vget_low_s32(acc), vget_low_s32(acc));
+  sq = vmlal_s32(sq, vget_high_s32(acc), vget_high_s32(acc));
+  return (uint64_t)(vgetq_lane_s64(sq, 0) + vgetq_lane_s64(sq, 1));
+}
+
+uint64_t fwd_stxfm_c_energy(tran_low_t *src, tran_low_t *dst,
+                            const PREDICTION_MODE mode, const uint8_t stx_idx,
+                            const int size, const int bd) {
+  assert(stx_idx < STX_TYPES - 1);
+  const int shift = 7;
+  uint64_t energy = 0;
+  if (size == 0) {
+    energy = stx_panel8_neon(src, &stx_pack4[mode][stx_idx][0][0], dst,
+                             IST_4x4_WIDTH, shift, bd, 1);
+  } else if (size == 1 || size == 3) {
+    energy += stx_panel8_neon(src, &stx_pack8_20a[mode][stx_idx][0][0][0],
+                              dst, IST_8x8_WIDTH, shift, bd, 1);
+    energy += stx_panel8_neon(src, &stx_pack8_20a[mode][stx_idx][1][0][0],
+                              dst + 8, IST_8x8_WIDTH, shift, bd, 1);
+    energy += stx_panel4_neon(src, &stx_pack8_20b[mode][stx_idx][0][0],
+                              dst + 16, IST_8x8_WIDTH, shift, bd, 1);
+  } else {
+    for (int panel = 0; panel < 4; panel++) {
+      energy += stx_panel8_neon(src, &stx_pack8_32[mode][stx_idx][panel][0][0],
+                                dst + panel * 8, IST_8x8_WIDTH, shift, bd, 1);
+    }
+  }
+  return energy;
 }
 #else
 void av2_init_stxfm_packed(void) {}
@@ -143,18 +182,18 @@ void fwd_stxfm_c(tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode,
   (void)reduced_height;
   if (size == 0) {
     stx_panel8_neon(src, &stx_pack4[mode][stx_idx][0][0], dst, reduced_width,
-                    shift, bd);
+                    shift, bd, 0);
   } else if (size == 1 || size == 3) {
     stx_panel8_neon(src, &stx_pack8_20a[mode][stx_idx][0][0][0], dst,
-                    reduced_width, shift, bd);
+                    reduced_width, shift, bd, 0);
     stx_panel8_neon(src, &stx_pack8_20a[mode][stx_idx][1][0][0], dst + 8,
-                    reduced_width, shift, bd);
+                    reduced_width, shift, bd, 0);
     stx_panel4_neon(src, &stx_pack8_20b[mode][stx_idx][0][0], dst + 16,
-                    reduced_width, shift, bd);
+                    reduced_width, shift, bd, 0);
   } else {
     for (int panel = 0; panel < 4; panel++) {
       stx_panel8_neon(src, &stx_pack8_32[mode][stx_idx][panel][0][0],
-                      dst + panel * 8, reduced_width, shift, bd);
+                      dst + panel * 8, reduced_width, shift, bd, 0);
     }
   }
   return;

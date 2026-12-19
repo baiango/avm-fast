@@ -1017,17 +1017,34 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
         : (st_size_class == 1)
             ? IST_8x8_HEIGHT_RED
             : ((st_size_class == 3) ? IST_ADST_NZ_CNT : IST_8x8_HEIGHT);
+#if defined(__ARM_NEON)
+    uint64_t raw_sec_energy = 0;
+    if (sec_tx_sse != NULL) {
+      raw_sec_energy = fwd_stxfm_c_energy(buf0, buf1, mode_t, stx_type - 1,
+                                          st_size_class, txfm_param->bd);
+    } else {
+      fwd_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class,
+                txfm_param->bd);
+    }
+#else
     fwd_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class, txfm_param->bd);
+#endif
     // fwd_stxfm only writes the first reduced_height entries; clear the
     // remaining lanes read by the SSE padding and the scatter below.
     memset(buf1 + reduced_height, 0,
            (reduced_width - reduced_height) * sizeof(tran_low_t));
     if (sec_tx_sse != NULL) {
+      // The Arm variant accumulates squares while storing the live outputs;
+      // other targets sum the zero-padded scratch buffer.
+#if defined(__ARM_NEON)
+      uint64_t sec_tx_coeff_energy = raw_sec_energy;
+#else
       // SIMD implementation of avm_sum_squares_i32() only supports if n value
       // is multiple of 16. Hence, the n value is ensured to be at least 16
       // since the remaining elements of buf1[] are initialized with zero.
       uint64_t sec_tx_coeff_energy =
           avm_sum_squares_i32(buf1, ALIGN_POWER_OF_TWO(reduced_height, 4));
+#endif
       const int bd_shift = 2 * (txfm_param->bd - 8);
       const int rounding = bd_shift > 0 ? 1 << (bd_shift - 1) : 0;
       sec_tx_coeff_energy = (sec_tx_coeff_energy + rounding) >> bd_shift;

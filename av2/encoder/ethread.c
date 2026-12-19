@@ -208,8 +208,10 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     // the mutex entirely.
     int finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
     int safe = finished - nsync;
-    *cached_safe_cols = safe;
-    if (c <= safe) return;
+    if (c <= safe) {
+      *cached_safe_cols = safe;
+      return;
+    }
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
     if (__builtin_available(macOS 14.4, *)) {
       int *const wait_threshold =

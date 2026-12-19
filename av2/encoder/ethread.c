@@ -77,8 +77,9 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 // Row progress counters are written by one row's workers while the next row's
 // workers poll them; give each row its own 128-byte slot to avoid false sharing.
 // Word 0 is the completed column counter, word 1 is the row consumer's cached
-// safe-through frontier (written only by the worker encoding that row), and
-// word 2 is the wait threshold registered by a row consumer for this row.
+// safe-through frontier (written only by the worker encoding that row),
+// word 2 is the wait threshold registered by a row consumer for this row, and
+// word 3 counts waiters registered on the pthread fallback path.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
@@ -96,12 +97,16 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
 #if CONFIG_MULTITHREAD
 static AVM_INLINE pthread_mutex_t *row_mt_sync_mutex(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  if (row_mt_sync->emergency_mutex_ != NULL)
+    return row_mt_sync->emergency_mutex_;
   return (pthread_mutex_t *)((char *)row_mt_sync->mutex_ +
                              (size_t)row * ROW_MT_SYNC_OBJ_STRIDE_BYTES);
 }
 
 static AVM_INLINE pthread_cond_t *row_mt_sync_cond(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  if (row_mt_sync->emergency_cond_ != NULL)
+    return row_mt_sync->emergency_cond_;
   return (pthread_cond_t *)((char *)row_mt_sync->cond_ +
                             (size_t)row * ROW_MT_SYNC_OBJ_STRIDE_BYTES);
 }
@@ -120,6 +125,11 @@ static AVM_INLINE int *row_mt_sync_cached_safe_cols(
 static AVM_INLINE int *row_mt_sync_wait_threshold(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
   return row_mt_sync_finished_cols(row_mt_sync, row) + 2;
+}
+
+static AVM_INLINE int *row_mt_sync_fallback_waiters(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return row_mt_sync_finished_cols(row_mt_sync, row) + 3;
 }
 
 #if defined(__APPLE__)
@@ -236,6 +246,11 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r - 1);
     pthread_mutex_lock(mutex);
     int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r - 1);
+    int *const fallback_waiters =
+        row_mt_sync_fallback_waiters(row_mt_sync, r - 1);
+    // Explicit fallback registration: count this waiter and register the
+    // threshold under the shared emergency lock before rechecking progress.
+    __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     // Register the threshold before rechecking progress. Together with the
     // sequential-consistency store of progress and load of the threshold in
     // the writer, this handshake guarantees the writer either observes the
@@ -248,6 +263,7 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
       pthread_cond_wait(row_mt_sync_cond(row_mt_sync, r - 1), mutex);
     }
     __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     *cached_safe_cols = finished - nsync;
     pthread_mutex_unlock(mutex);
   }
@@ -304,9 +320,25 @@ void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
       {
         pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
         pthread_mutex_lock(mutex);
-        pthread_cond_signal(row_mt_sync_cond(row_mt_sync, r));
+        pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
         pthread_mutex_unlock(mutex);
       }
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+      if (__builtin_available(macOS 14.4, *)) {
+        // Also wake any consumer that fell back to the shared emergency
+        // condition after an OS wait failure. Both wake paths stay active.
+        int *const fallback_waiters =
+            row_mt_sync_fallback_waiters(row_mt_sync, r);
+        if (__atomic_load_n(fallback_waiters, __ATOMIC_SEQ_CST) != 0) {
+          pthread_mutex_t *const mutex = row_mt_sync_mutex(row_mt_sync, r);
+          pthread_mutex_lock(mutex);
+          if (__atomic_load_n(fallback_waiters, __ATOMIC_SEQ_CST) != 0) {
+            pthread_cond_broadcast(row_mt_sync_cond(row_mt_sync, r));
+          }
+          pthread_mutex_unlock(mutex);
+        }
+      }
+#endif
     }
   }
 #else
@@ -322,22 +354,46 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
                                   AV2_COMMON *cm, int rows) {
 #if CONFIG_MULTITHREAD
   int i;
-
-  CHECK_MEM_ERROR(cm, row_mt_sync->mutex_,
-                  avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                               ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
-  if (row_mt_sync->mutex_) {
-    for (i = 0; i < rows; ++i) {
-      pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
+  int use_shared_emergency = 0;
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+  if (__builtin_available(macOS 14.4, *)) use_shared_emergency = 1;
+#endif
+  if (use_shared_emergency) {
+    // The address-wait path only needs the progress storage plus one shared
+    // emergency mutex/condition per tile.
+    row_mt_sync->mutex_ = NULL;
+    row_mt_sync->cond_ = NULL;
+    CHECK_MEM_ERROR(cm, row_mt_sync->emergency_mutex_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 sizeof(*row_mt_sync->emergency_mutex_)));
+    if (row_mt_sync->emergency_mutex_) {
+      pthread_mutex_init(row_mt_sync->emergency_mutex_, NULL);
     }
-  }
+    CHECK_MEM_ERROR(cm, row_mt_sync->emergency_cond_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 sizeof(*row_mt_sync->emergency_cond_)));
+    if (row_mt_sync->emergency_cond_) {
+      pthread_cond_init(row_mt_sync->emergency_cond_, NULL);
+    }
+  } else {
+    row_mt_sync->emergency_mutex_ = NULL;
+    row_mt_sync->emergency_cond_ = NULL;
+    CHECK_MEM_ERROR(cm, row_mt_sync->mutex_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
+    if (row_mt_sync->mutex_) {
+      for (i = 0; i < rows; ++i) {
+        pthread_mutex_init(row_mt_sync_mutex(row_mt_sync, i), NULL);
+      }
+    }
 
-  CHECK_MEM_ERROR(cm, row_mt_sync->cond_,
-                  avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
-                               ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
-  if (row_mt_sync->cond_) {
-    for (i = 0; i < rows; ++i) {
-      pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
+    CHECK_MEM_ERROR(cm, row_mt_sync->cond_,
+                    avm_memalign(ROW_MT_SYNC_OBJ_STRIDE_BYTES,
+                                 ROW_MT_SYNC_OBJ_STRIDE_BYTES * rows));
+    if (row_mt_sync->cond_) {
+      for (i = 0; i < rows; ++i) {
+        pthread_cond_init(row_mt_sync_cond(row_mt_sync, i), NULL);
+      }
     }
   }
 #endif  // CONFIG_MULTITHREAD
@@ -370,6 +426,14 @@ static void row_mt_sync_mem_dealloc(AV2EncRowMultiThreadSync *row_mt_sync) {
         pthread_cond_destroy(row_mt_sync_cond(row_mt_sync, i));
       }
       avm_free(row_mt_sync->cond_);
+    }
+    if (row_mt_sync->emergency_mutex_ != NULL) {
+      pthread_mutex_destroy(row_mt_sync->emergency_mutex_);
+      avm_free(row_mt_sync->emergency_mutex_);
+    }
+    if (row_mt_sync->emergency_cond_ != NULL) {
+      pthread_cond_destroy(row_mt_sync->emergency_cond_);
+      avm_free(row_mt_sync->emergency_cond_);
     }
 #endif  // CONFIG_MULTITHREAD
     avm_free(row_mt_sync->num_finished_cols);
@@ -1747,6 +1811,8 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
         __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);
+        __atomic_store_n(row_mt_sync_fallback_waiters(row_mt_sync, row), 0,
+                         __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
@@ -1831,6 +1897,8 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
                          __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
         __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(row_mt_sync_fallback_waiters(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;

@@ -1665,6 +1665,9 @@ typedef struct {
   /**@{*/
   pthread_mutex_t *mutex_; /*!< Mutex lock object */
   pthread_cond_t *cond_;   /*!< Condition variable */
+  /*!< Shared emergency objects used when OS address waits are available. */
+  pthread_mutex_t *emergency_mutex_;
+  pthread_cond_t *emergency_cond_;
   /**@}*/
 #endif  // CONFIG_MULTITHREAD
   /*!

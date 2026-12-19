@@ -280,6 +280,7 @@ typedef struct LfmtUnit {
 typedef enum {
   LFMT_KIND_GATHER_STATS = 0,
   LFMT_KIND_FRAME_FILTER_COST = 1,
+  LFMT_KIND_NONE_BASELINE = 2,
 } LfmtKind;
 
 typedef struct {
@@ -3462,7 +3463,7 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
 
 // Enumerates every RU of the current plane in bitstream order and records the
 // information needed to process it independently. Returns the unit count.
-static int lfmt_collect_units(RestSearchCtxt *rsc) {
+static int lfmt_collect_units_ex(RestSearchCtxt *rsc, int sort_by_work) {
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
   const int needed = rest_tiles_in_plane(cm, rsc->plane);
   if (needed > rsc->lfmt_units_cap) {
@@ -3475,11 +3476,124 @@ static int lfmt_collect_units(RestSearchCtxt *rsc) {
   rsc->lfmt_num_units = 0;
   process_by_rutile(rsc, lfmt_collect_visitor);
   assert(rsc->lfmt_num_units == needed);
-  if (rsc->lfmt_num_units > 1) {
+  if (sort_by_work && rsc->lfmt_num_units > 1) {
     qsort(rsc->lfmt_units, rsc->lfmt_num_units, sizeof(*rsc->lfmt_units),
           lfmt_unit_work_cmp);
   }
   return rsc->lfmt_num_units;
+}
+
+static int lfmt_collect_units(RestSearchCtxt *rsc) {
+  return lfmt_collect_units_ex(rsc, 1);
+}
+
+// RESTORE_NONE baseline pass: every unit's SSE is a pure read of the source
+// and reconstructed frame, written to the unit's own rusi slot. Workers claim
+// whole-plane batches; the caller then replays tile totals and end state in
+// the same order as process_rd_by_rutile().
+static int lfmt_none_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  RestSearchCtxt *rsc = job->base;
+  assert(job->kind == LFMT_KIND_NONE_BASELINE);
+  const int num_units = job->num_units;
+  const int active = job->nthreads;
+  for (;;) {
+    const int pos = __atomic_load_n(&job->next_unit, __ATOMIC_RELAXED);
+    if (pos >= num_units) break;
+    const int remaining = num_units - pos;
+    const int batch =
+        remaining > 2 * active ? (remaining + 2 * active - 1) / (2 * active) : 1;
+    const int begin =
+        __atomic_fetch_add(&job->next_unit, batch, __ATOMIC_RELAXED);
+    if (begin >= num_units) break;
+    const int end = AVMMIN(begin + batch, num_units);
+    for (int i = begin; i < end; ++i) {
+      const LfmtUnit *unit = &job->units[i];
+      RestUnitSearchInfo *rusi = &rsc->rusi[unit->rest_unit_idx];
+      if (rusi->bru_unit_skipped) {
+        rusi->sse[RESTORE_NONE] = 0;
+        continue;
+      }
+      rusi->sse[RESTORE_NONE] = sse_restoration_unit(
+          &unit->limits, rsc->src, &rsc->cm->cur_frame->buf, rsc->plane);
+    }
+  }
+  return 1;
+}
+
+static double process_rd_norestore_mt(RestSearchCtxt *rsc) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  lfmt_collect_units_ex(rsc, 0);
+  const int num_units = rsc->lfmt_num_units;
+  if (num_units < 2 || rsc->lfmt_nthreads < 2)
+    return process_rd_by_rutile(rsc, search_norestore_visitor);
+  const int active = AVMMIN(rsc->lfmt_nthreads, num_units);
+  assert(active >= 1 && active <= MAX_NUM_THREADS);
+
+  LfmtJob job;
+  memset(&job, 0, sizeof(job));
+  job.units = rsc->lfmt_units;
+  job.num_units = num_units;
+  job.nthreads = active;
+  job.kind = LFMT_KIND_NONE_BASELINE;
+  job.base = rsc;
+  job.next_unit = 0;
+
+  LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+  for (int i = 0; i < active; ++i) {
+    wctx[i].job = &job;
+    wctx[i].worker_idx = i;
+  }
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    worker->hook = lfmt_none_worker_hook;
+    worker->data1 = &wctx[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  lfmt_none_worker_hook(&wctx[0], NULL);
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    if (!winterface->sync(worker)) {
+      assert(0 && "AV2_LFMT worker failed");
+    }
+  }
+
+  // Replay the serial tile walk: reset/bank state per tile, add each unit's
+  // precomputed SSE in order, and accumulate the tile totals.
+  int64_t total_bits = 0;
+  int64_t total_sse = 0;
+  int unit_pos = 0;
+  int processed = 0;
+  for (int tile_row = 0; tile_row < rsc->cm->tiles.rows; ++tile_row) {
+    for (int tile_col = 0; tile_col < rsc->cm->tiles.cols; ++tile_col) {
+      reset_rsc(rsc);
+      rsc_on_tile(rsc, processed, tile_row, tile_col);
+      const AV2PixelRect tile_rect = rsc->tile_rect;
+      int tile_units = 0;
+      while (unit_pos < num_units) {
+        const LfmtUnit *unit = &job.units[unit_pos];
+        if (unit->tile_rect.top != tile_rect.top ||
+            unit->tile_rect.left != tile_rect.left ||
+            unit->tile_rect.bottom != tile_rect.bottom ||
+            unit->tile_rect.right != tile_rect.right)
+          break;
+        rsc->sse += rsc->rusi[unit->rest_unit_idx].sse[RESTORE_NONE];
+        ++unit_pos;
+        ++tile_units;
+      }
+      processed += tile_units;
+      total_bits += rsc->bits;
+      total_sse += rsc->sse;
+    }
+  }
+  assert(unit_pos == num_units);
+  return RDCOST_DBL_WITH_NATIVE_BD_DIST(rsc->x->rdmult, total_bits >> 4,
+                                        total_sse,
+                                        rsc->cm->seq_params.bit_depth);
 }
 
 // Copies rows [y_lo, y_hi) of the reconstructed plane into worker `idx`'s
@@ -3669,6 +3783,8 @@ static double search_rest_type(RestSearchCtxt *rsc, RestorationType rtype) {
     search_switchable_visitor
   };
 
+  if (rtype == RESTORE_NONE && rsc->lfmt_nthreads > 1)
+    return process_rd_norestore_mt(rsc);
   if (funs[rtype])
     return process_rd_by_rutile(rsc, funs[rtype]);
   else

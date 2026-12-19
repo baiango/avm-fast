@@ -3035,9 +3035,9 @@ void av2_set_frame_size(AV2_COMP *cpi, int width, int height) {
 #include <pthread/qos.h>
 #endif
 
+#define GDF_MAX_BLOCK_VISITS 2
 typedef struct {
   int tile_row;
-  int y_pos;
   int x_pos;
   int tile_height;
   int tile_width;
@@ -3045,7 +3045,9 @@ typedef struct {
   int tile_left;
   int tile_right;
   int blk_idx;
-  int stripe_base;
+  int num_visits;
+  int y_pos[GDF_MAX_BLOCK_VISITS];
+  int stripe_base[GDF_MAX_BLOCK_VISITS];
 } GdfBlockUnit;
 
 typedef struct {
@@ -3094,6 +3096,10 @@ static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
   const int rec_height = cm->cur_frame->buf.y_height;
   int cap = cm->gdf_info.gdf_block_num * 2 + 16;
   GdfBlockUnit *blocks = (GdfBlockUnit *)avm_malloc(cap * sizeof(*blocks));
+  const int num_blk_slots = AVMMAX(cm->gdf_info.gdf_block_num, 1);
+  int *blk_to_desc =
+      (int *)avm_malloc((size_t)num_blk_slots * sizeof(*blk_to_desc));
+  for (int i = 0; i < num_blk_slots; ++i) blk_to_desc[i] = -1;
   int count = 0;
   int blk_idx = 0;
   int tile_blk_stripe0 = 0;
@@ -3103,10 +3109,12 @@ static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
     av2_tile_init(&tile_info, cm, tile_row, 0);
     AV2PixelRect tile_rect = av2_get_tile_rect(&tile_info, cm, 0);
     const int tile_height = tile_rect.bottom - tile_rect.top;
+    int attach_visit = 0;
     for (int y_pos = -GDF_TEST_STRIPE_OFF, blk_idx_h = 0; y_pos < tile_height;
          y_pos += block_size, blk_idx_h++) {
       if (blk_idx_h == cm->gdf_info.gdf_vert_blks_per_tile[tile_row]) {
         blk_idx -= cm->gdf_info.gdf_block_num_w;
+        attach_visit = 1;
       }
       int blk_stripe = 0;
       for (int tile_col = 0; tile_col < num_tile_cols; ++tile_col) {
@@ -3131,30 +3139,50 @@ static int gdf_collect_blocks(AV2_COMMON *cm, int *bru_skip_blk,
                v_pos += unit_size) {
             blk_stripe++;
           }
-          if (count >= cap) {
-            avm_internal_error(&cm->error, AVM_CODEC_ERROR,
-                               "GDF block list overflow");
-            avm_free(blocks);
-            *out_blocks = NULL;
-            return 0;
+          int desc_idx = -1;
+          if (attach_visit && blk_idx >= 0 &&
+              blk_idx < cm->gdf_info.gdf_block_num) {
+            desc_idx = blk_to_desc[blk_idx];
           }
-          GdfBlockUnit *b = &blocks[count++];
-          b->tile_row = tile_row;
-          b->y_pos = y_pos;
-          b->x_pos = x_pos;
-          b->tile_height = tile_height;
-          b->tile_width = tile_width;
-          b->tile_top = tile_rect.top;
-          b->tile_left = tile_rect.left;
-          b->tile_right = tile_rect.right;
-          b->blk_idx = blk_idx;
-          b->stripe_base = tile_blk_stripe0;
+          if (desc_idx >= 0 &&
+              blocks[desc_idx].num_visits < GDF_MAX_BLOCK_VISITS) {
+            GdfBlockUnit *b = &blocks[desc_idx];
+            const int v = b->num_visits++;
+            b->y_pos[v] = y_pos;
+            b->stripe_base[v] = tile_blk_stripe0;
+          } else {
+            if (count >= cap) {
+              avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                                 "GDF block list overflow");
+              avm_free(blocks);
+              avm_free(blk_to_desc);
+              *out_blocks = NULL;
+              return 0;
+            }
+            GdfBlockUnit *b = &blocks[count];
+            b->tile_row = tile_row;
+            b->x_pos = x_pos;
+            b->tile_height = tile_height;
+            b->tile_width = tile_width;
+            b->tile_top = tile_rect.top;
+            b->tile_left = tile_rect.left;
+            b->tile_right = tile_rect.right;
+            b->blk_idx = blk_idx;
+            b->num_visits = 1;
+            b->y_pos[0] = y_pos;
+            b->stripe_base[0] = tile_blk_stripe0;
+            if (blk_idx >= 0 && blk_idx < cm->gdf_info.gdf_block_num) {
+              blk_to_desc[blk_idx] = count;
+            }
+            count++;
+          }
           blk_idx++;
         }
       }
       tile_blk_stripe0 += blk_stripe;
     }
   }
+  avm_free(blk_to_desc);
   *out_blocks = blocks;
   return count;
 }
@@ -3733,14 +3761,17 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
   const int unit_size = ctx->unit_size;
   const int num_tile_rows = ctx->num_tile_rows;
   const int blk_mult = ctx->blk_id_mult[b->blk_idx];
-  int blk_stripe = 0;
   const int blk_x0 = b->tile_left + b->x_pos;
   const int blk_x1 =
       b->tile_left + AVMMIN(b->x_pos + block_size, b->tile_width);
   const int win_x0 = blk_x0 - GDF_TEST_EXTRA_HOR_BORDER;
-  for (int v_pos = b->y_pos;
-       v_pos < b->y_pos + block_size && v_pos < b->tile_height;
-       v_pos += unit_size) {
+  for (int visit = 0; visit < b->num_visits; ++visit) {
+    const int visit_y_pos = b->y_pos[visit];
+    const int visit_stripe_base = b->stripe_base[visit];
+    int blk_stripe = 0;
+    for (int v_pos = visit_y_pos;
+         v_pos < visit_y_pos + block_size && v_pos < b->tile_height;
+         v_pos += unit_size) {
     const int stripe_i_min =
         AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
     const int stripe_i_max =
@@ -3758,7 +3789,7 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
         copy_below = 0;
     }
     gdf_stage_guided_window(cm, gi, stripe_i_min, stripe_i_max, blk_x0,
-                            blk_x1, b->stripe_base + blk_stripe, copy_above,
+                            blk_x1, visit_stripe_base + blk_stripe, copy_above,
                             copy_below);
     const int win_y0 = stripe_i_min - GDF_TEST_EXTRA_VER_BORDER;
     const int stripe_full =
@@ -3871,6 +3902,7 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
       }
     }
     blk_stripe++;
+    }
   }
 }
 

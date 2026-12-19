@@ -1868,9 +1868,9 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     release_compound_type_rd_buffers(&thread_data->td->comp_rd_buffer);
     avm_free(thread_data->td->tmp_pred_bufs);
     avm_free(thread_data->td->mb.inter_modes_info);
+    avm_free(thread_data->td->hash_value_buffer[0][0]);
     for (int x = 0; x < 2; x++) {
       for (int y = 0; y < 2; y++) {
-        avm_free(thread_data->td->hash_value_buffer[x][y]);
         thread_data->td->hash_value_buffer[x][y] = NULL;
       }
     }

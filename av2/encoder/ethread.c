@@ -985,13 +985,35 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
       av2_setup_sms_tree(cpi, thread_data->td);
       av2_setup_sms_bufs(cm, thread_data->td);
 
-      for (int x = 0; x < 2; x++)
-        for (int y = 0; y < 2; y++)
-          CHECK_MEM_ERROR(
-              cm, thread_data->td->hash_value_buffer[x][y],
-              (uint32_t *)avm_malloc(
-                  AVM_BUFFER_SIZE_FOR_BLOCK_HASH *
-                  sizeof(*thread_data->td->hash_value_buffer[0][0])));
+      // The four equal-sized hash scratch planes live in one aligned slab
+      // with disjoint checked offsets; free_thread_data releases the base once.
+      {
+        enum { HASH_SLAB_COUNT = 4 };
+        const size_t hash_elems = AVM_BUFFER_SIZE_FOR_BLOCK_HASH;
+        const size_t hash_bytes =
+            hash_elems * sizeof(*thread_data->td->hash_value_buffer[0][0]);
+        uint32_t *hash_slab = NULL;
+        if (hash_elems == 0 ||
+            hash_bytes / sizeof(*hash_slab) != hash_elems ||
+            hash_bytes > (size_t)-1 / HASH_SLAB_COUNT) {
+          avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                             "Invalid hash scratch slab size");
+        }
+        CHECK_MEM_ERROR(
+            cm, hash_slab,
+            (uint32_t *)avm_memalign(32, hash_bytes * HASH_SLAB_COUNT));
+        assert(((uintptr_t)hash_slab & 31u) == 0);
+        for (int x = 0; x < 2; x++) {
+          for (int y = 0; y < 2; y++) {
+            const int slice = x * 2 + y;
+            assert(slice >= 0 && slice < HASH_SLAB_COUNT);
+            uint32_t *const ptr = hash_slab + (size_t)slice * hash_elems;
+            assert((size_t)(ptr - hash_slab) + hash_elems <=
+                   hash_elems * HASH_SLAB_COUNT);
+            thread_data->td->hash_value_buffer[x][y] = ptr;
+          }
+        }
+      }
 
       // Allocate frame counters in thread data.
       CHECK_MEM_ERROR(cm, thread_data->td->counts,

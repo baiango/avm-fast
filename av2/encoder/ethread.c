@@ -1927,6 +1927,9 @@ static AVM_INLINE int *tpl_row_waiter_need(
 
 // Keep the shared next-row ticket off the last live progress cache line.
 #define TPL_SYNC_TICKET_PAD_INTS 32
+// Target amount of TPL block work for each launched worker lane; very short or
+// cheap frames keep fewer lanes instead of paying worker preparation cost.
+#define TPL_MIN_BLOCKS_PER_WORKER 8
 static AVM_INLINE int *tpl_next_row_ticket(
     AV2TplRowMultiThreadSync *tpl_sync) {
   return &tpl_sync->num_finished_cols[2 * tpl_sync->rows +
@@ -2199,9 +2202,47 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
   }
 }
 
-// Computes num_workers for tpl multi-threading.
+// Computes num_workers for tpl multi-threading from the live 16x16 dependency
+// grid rather than the tile/SB coding grid. Rows advance behind the
+// upper-right lead, so at most ceil(cols / (sync_range + 1)) rows can make
+// progress concurrently; short cheap frames also need a minimum amount of work
+// per launched lane. The result never exceeds the initialized worker slots or
+// the requested thread ceiling.
 static AVM_INLINE int compute_num_tpl_workers(AV2_COMP *cpi) {
-  return av2_compute_num_enc_workers(cpi, cpi->mt_info.num_workers);
+  const AV2_COMMON *const cm = &cpi->common;
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const BLOCK_SIZE bsize =
+      convert_length_to_bsize(cpi->tpl_data.tpl_bsize_1d);
+  const int mi_height = mi_size_high[bsize];
+  const int mi_width = mi_size_wide[bsize];
+  const int tpl_rows =
+      (mi_params->mi_rows + mi_height - 1) / mi_height;
+  const int tpl_cols =
+      (mi_params->mi_cols + mi_width - 1) / mi_width;
+  if (tpl_rows <= 1 || tpl_cols <= 0) return 1;
+
+  const int nsync = cpi->tpl_data.tpl_mt_sync.sync_range > 0
+                        ? cpi->tpl_data.tpl_mt_sync.sync_range
+                        : 1;
+  int useful = (tpl_cols + nsync) / (nsync + 1);
+  if (useful < 1) useful = 1;
+  if (tpl_rows < useful) useful = tpl_rows;
+
+  // Short/cheap frames do not amortize preparing and launching extra lanes.
+  const int total_blocks = tpl_rows * tpl_cols;
+  const int by_work = (total_blocks + TPL_MIN_BLOCKS_PER_WORKER - 1) /
+                      TPL_MIN_BLOCKS_PER_WORKER;
+  if (by_work < useful) useful = by_work;
+
+  int ceiling = cpi->oxcf.max_threads;
+  if (mt_info->num_workers > 0 && mt_info->num_workers < ceiling)
+    ceiling = mt_info->num_workers;
+  if (mt_info->num_enc_workers > 0 && mt_info->num_enc_workers < ceiling)
+    ceiling = mt_info->num_enc_workers;
+  if (ceiling < 1) ceiling = 1;
+  const int workers = AVMMIN(useful, ceiling);
+  return workers < 1 ? 1 : workers;
 }
 
 // Implements multi-threading for tpl.

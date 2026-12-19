@@ -1137,20 +1137,13 @@ static INLINE void recon_intra(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
 }
 
 static unsigned pixel_dist_visible_only(
-    const AV2_COMP *const cpi, const MACROBLOCK *x, const uint16_t *src,
-    const int src_stride, const uint16_t *dst, const int dst_stride,
-    TX_SIZE tx_size, int txb_rows, int txb_cols, int visible_rows,
+    const MACROBLOCK *x, const uint16_t *src, const int src_stride,
+    const uint16_t *dst, const int dst_stride, int visible_rows,
     int visible_cols) {
-  if (txb_rows == visible_rows && txb_cols == visible_cols) {
-    const int tx_bsize = enc_txsize_to_bsize[tx_size];
-    unsigned sse;
-    cpi->fn_ptr[tx_bsize].vf(src, src_stride, dst, dst_stride, &sse);
-    return sse;
-  }
-
+  if (visible_rows <= 0 || visible_cols <= 0) return 0;
   const MACROBLOCKD *xd = &x->e_mbd;
-  uint64_t sse64 = avm_highbd_sse_odd_size(src, src_stride, dst, dst_stride,
-                                           visible_cols, visible_rows);
+  const uint64_t sse64 = (uint64_t)highbd_sse_est(
+      xd, src, src_stride, dst, dst_stride, visible_cols, visible_rows);
   return (unsigned int)ROUND_POWER_OF_TWO(sse64, (xd->bd - 8) * 2);
 }
 
@@ -1170,9 +1163,8 @@ static unsigned pixel_dist(const AV2_COMP *const cpi, const MACROBLOCK *x,
   get_visible_dimensions(xd, plane, blk_col, blk_row, txb_cols, txb_rows,
                          cm->width, cm->height, &visible_cols, &visible_rows);
 
-  return pixel_dist_visible_only(cpi, x, src, src_stride, dst, dst_stride,
-                                 tx_size, txb_rows, txb_cols, visible_rows,
-                                 visible_cols);
+  return pixel_dist_visible_only(x, src, src_stride, dst, dst_stride,
+                                 visible_rows, visible_cols);
 }
 
 static INLINE int64_t dist_block_px_domain(const AV2_COMP *cpi, MACROBLOCK *x,

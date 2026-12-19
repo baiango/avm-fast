@@ -1150,23 +1150,27 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
   }
 #endif
 
-  for (int i = num_workers - 1; i >= 0; i--) {
+  const int first_worker = mt_info->num_fp_workers;
+  if (first_worker >= num_workers) return;
+  for (int i = first_worker; i < num_workers; i++) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
-
-    ++mt_info->num_fp_workers;
 
     thread_data->cpi = cpi;
     thread_data->thread_id = i;
 
     if (i > 0) {
-      // Set up firstpass PICK_MODE_CONTEXT.
-      thread_data->td->firstpass_ctx = av2_alloc_pmc(
-          cm, SHARED_PART, 0, 0, BLOCK_16X16, NULL, PARTITION_NONE, 0,
-          cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
-          &thread_data->td->shared_coeff_buf);
+      // Only missing first-pass contexts are allocated; slots already in the
+      // initialized prefix keep their resources across growth. Reset is
+      // idempotent for a worker thread created by an earlier coding phase.
+      if (thread_data->td->firstpass_ctx == NULL) {
+        thread_data->td->firstpass_ctx = av2_alloc_pmc(
+            cm, SHARED_PART, 0, 0, BLOCK_16X16, NULL, PARTITION_NONE, 0,
+            cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
+            &thread_data->td->shared_coeff_buf);
+      }
 
-      // Create threads
+      // Create the worker thread if this slot never had one.
       if (!winterface->reset(worker))
         avm_internal_error(&cm->error, AVM_CODEC_ERROR,
                            "Tile encoder thread creation failed");
@@ -1175,6 +1179,8 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
       thread_data->td = &cpi->td;
     }
     winterface->sync(worker);
+    // Publish only the contiguous prefix whose slots completed setup.
+    mt_info->num_fp_workers = i + 1;
   }
 }
 
@@ -1963,7 +1969,8 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
 
   num_workers = AVMMIN(num_workers, mt_info->num_workers);
   // Only run once to create threads and allocate thread data.
-  if (mt_info->num_fp_workers == 0) fp_create_enc_workers(cpi, num_workers);
+  if (mt_info->num_fp_workers < num_workers)
+    fp_create_enc_workers(cpi, num_workers);
   const int cycle_dispatch =
       tile_cols == 1 && tile_rows == 1 && num_workers > 1 &&
       av2_get_mb_rows_in_tile(cpi->tile_data[0].tile_info) >=

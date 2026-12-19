@@ -595,6 +595,25 @@ static INLINE void diamond_sad_cache_put(DIAMOND_SAD_CACHE *cache,
 // with a lower-bound tag so they can still reject probes with an equal or
 // smaller cutoff. Returned values for each lane preserve the original
 // comparison semantics against limit.
+static const unsigned char diamond_miss_order[16][4] = {
+  { 0, 1, 2, 3 },
+  { 1, 2, 3, 0 },
+  { 0, 2, 3, 0 },
+  { 2, 3, 0, 0 },
+  { 0, 1, 3, 0 },
+  { 1, 3, 0, 0 },
+  { 0, 3, 0, 0 },
+  { 3, 0, 0, 0 },
+  { 0, 1, 2, 0 },
+  { 1, 2, 0, 0 },
+  { 0, 2, 0, 0 },
+  { 2, 0, 0, 0 },
+  { 0, 1, 0, 0 },
+  { 1, 0, 0, 0 },
+  { 0, 0, 0, 0 },
+  { 0, 0, 0, 0 }
+};
+
 static INLINE void diamond_sad_cached_group(
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const uint16_t *src,
     int src_stride, const uint16_t *const refs[4], int ref_stride,
@@ -602,18 +621,22 @@ static INLINE void diamond_sad_cached_group(
     int use_bounded, int skip, int width, int height,
     DIAMOND_SAD_CACHE *cache, int n, unsigned int *priced_mask,
     unsigned int priced_cost[4]) {
-  int hit[4];
   int exact_hit[4];
   unsigned int lane_limits[4];
   int hits = 0;
+  unsigned int hit_bits = 0;
   unsigned int cut = limit;
   *priced_mask = 0;
   for (int j = 0; j < n; j++) {
     lane_limits[j] = cut;
     int exact = 0;
-    hit[j] = diamond_sad_cache_get(cache, &mvs[j], cut, &sads[j], &exact);
-    exact_hit[j] = hit[j] && (exact || sads[j] < cut);
-    if (hit[j]) hits++;
+    const int hit =
+        diamond_sad_cache_get(cache, &mvs[j], cut, &sads[j], &exact);
+    exact_hit[j] = hit && (exact || sads[j] < cut);
+    if (hit) {
+      hits++;
+      hit_bits |= 1u << j;
+    }
     if (exact_hit[j] && sads[j] < cut) {
       const unsigned int total =
           sads[j] +
@@ -654,13 +677,14 @@ static INLINE void diamond_sad_cached_group(
   }
   int miss[4];
   unsigned int miss_limits[4];
-  int nmiss = 0;
-  for (int j = 0; j < n; j++) {
-    if (!hit[j]) {
-      miss[nmiss] = j;
-      miss_limits[nmiss] = lane_limits[j];
-      nmiss++;
-    }
+  const int nmiss = n - hits;
+  const unsigned int full_hits =
+      hit_bits | (0xFu & ~((1u << n) - 1u));
+  const unsigned char *const order = diamond_miss_order[full_hits];
+  for (int k = 0; k < nmiss; ++k) {
+    const int j = order[k];
+    miss[k] = j;
+    miss_limits[k] = lane_limits[j];
   }
   unsigned int msads[4];
   if (nmiss == 1) {

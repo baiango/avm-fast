@@ -1165,12 +1165,9 @@ static void setup_firstpass_data(AV2_COMMON *const cm,
     CHECK_MEM_ERROR(cm, firstpass_data->mb_stats,
                     avm_calloc(mb_count, sizeof(*firstpass_data->mb_stats)));
     firstpass_data->mb_count_capacity = mb_count;
-  } else {
-    memset(firstpass_data->raw_motion_err_list, 0,
-           mb_count * sizeof(*firstpass_data->raw_motion_err_list));
-    memset(firstpass_data->mb_stats, 0,
-           mb_count * sizeof(*firstpass_data->mb_stats));
   }
+  // Retained buffers are cleared by each tile-row owner in av2_first_pass_row
+  // before its macroblocks are accumulated.
 }
 
 static void setup_firstpass_wavelet(AV2_COMP *cpi, int mt_enabled) {
@@ -1315,6 +1312,11 @@ void av2_first_pass_row(AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data,
   int *raw_motion_err_list = cpi->firstpass_data.raw_motion_err_list +
                              mb_row * mi_params->mb_cols + mb_col_start;
   MV *first_top_mv = &tile_data->firstpass_top_mv;
+
+  // The row owner first-touches its tile-row slices before any increment.
+  memset(mb_stats, 0, (size_t)mb_cols_in_tile * sizeof(*mb_stats));
+  memset(raw_motion_err_list, 0,
+         (size_t)mb_cols_in_tile * sizeof(*raw_motion_err_list));
 
   for (int i = 0; i < num_planes; ++i) {
     x->plane[i].coeff = ctx->coeff[i];

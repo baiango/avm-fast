@@ -44,6 +44,22 @@ Notes:
   uncommitted env-gated instrumentation in the main tree never enters the
   baseline.
 
+## Thread-invariance canary
+
+`tools/canary.sh` runs a small encode at `-t 1` and `-t 8` and requires the
+streams to be byte-identical (and the encodes not to crash). It is part of the
+gate for every change:
+
+```
+tools/canary.sh --enc build/avmenc          # quick, ~1-2 s
+tools/canary.sh --deep --enc build/avmenc   # loral 720p QP190 32 frames
+```
+
+Every item runs the quick canary. Threading/LFMT workstreams and the batch
+integration gate also run the deep canary; a thread-dependent stream or encode
+crash fails the gate. When `/tmp/avm-encode-slot.sh` exists the script routes
+its encodes through that semaphore.
+
 ## Reference reproduction (default behaviour)
 
 `AV2_APPROX=0` (the default) must reproduce HEAD byte for byte:

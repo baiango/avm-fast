@@ -362,6 +362,13 @@ set(AVM_SAMPLE_PROFILE
     CACHE STRING
           "Optional LLVM sample profile for -fprofile-sample-use (empty=off).")
 
+# AVM_PGO_ATOMIC_UPDATE selects atomic IR PGO counter updates for
+# ENABLE_PGO_GENERATE builds (measurement knob; off by default).
+set(AVM_PGO_ATOMIC_UPDATE
+    OFF
+    CACHE BOOL
+          "Use -fprofile-update=atomic for ENABLE_PGO_GENERATE builds.")
+
 # ENABLE_THIN_LTO adds -flto=thin to the AVM object libraries (avm_av2_*,
 # avm_dsp_*, avm_scale, avm_rtcd, ...) and to the AVM library link, so
 # ThinLTO runs when avmenc/avmdec/tests link libavm. The flag is deliberately
@@ -452,7 +459,20 @@ function(configure_avm_target_options)
           "ENABLE_PGO_GENERATE/ENABLE_PGO_USE require -fprofile-generate.")
     endif()
 
+    set(avm_pgo_extra_flag "")
     if(ENABLE_PGO_GENERATE)
+      if(AVM_PGO_ATOMIC_UPDATE)
+        unset(AVM_HAVE_C_PGO_ATOMIC CACHE)
+        check_c_compiler_flag("-fprofile-update=atomic"
+                              AVM_HAVE_C_PGO_ATOMIC)
+        if(NOT AVM_HAVE_C_PGO_ATOMIC)
+          message(
+            FATAL_ERROR
+              "AVM_PGO_ATOMIC_UPDATE requires -fprofile-update=atomic.")
+        endif()
+        set(avm_pgo_extra_flag "-fprofile-update=atomic")
+        message(STATUS "AVM PGO generate uses atomic counter updates")
+      endif()
       if("${AVM_PGO_DIR}" STREQUAL "")
         set(avm_pgo_dir "${CMAKE_BINARY_DIR}/pgo")
       else()
@@ -489,6 +509,11 @@ function(configure_avm_target_options)
         target_compile_options(
           ${tgt} PRIVATE
           "$<$<COMPILE_LANGUAGE:C,CXX>:${avm_pgo_compile_flag}>")
+        if(NOT "${avm_pgo_extra_flag}" STREQUAL "")
+          target_compile_options(
+            ${tgt} PRIVATE
+            "$<$<COMPILE_LANGUAGE:C,CXX>:${avm_pgo_extra_flag}>")
+        endif()
         if(ENABLE_PGO_USE)
           # Reject profiles whose control-flow hashes no longer match the
           # sources (emitted by the IR PGO frontend on changed hot functions).

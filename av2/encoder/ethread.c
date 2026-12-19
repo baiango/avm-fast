@@ -559,6 +559,23 @@ typedef struct TileMtCodingDispatch {
   int order[MAX_TILE_ROWS * MAX_TILE_COLS];
 } TileMtCodingDispatch;
 
+// Predicted whole-tile coding work from realized SB coverage, zeroing tiles
+// marked inactive by the frame's active bitmap. Stable descending order feeds
+// either static greedy assignment or the shared dynamic tile queue.
+static AVM_INLINE int64_t tile_mt_predicted_work(AV2_COMMON *const cm,
+                                                 const TileDataEnc *tile,
+                                                 int tile_index) {
+  const TileInfo *const tile_info = &tile->tile_info;
+  const int rows = av2_get_sb_rows_in_tile(cm, *tile_info);
+  const int cols = av2_get_sb_cols_in_tile(cm, *tile_info);
+  int active = 1;
+  if (cm->bru.enabled) {
+    const uint8_t *const bitmap = cm->tiles.tile_active_bitmap;
+    active = (bitmap[tile_index >> 3] >> (tile_index & 7)) & 1;
+  }
+  return active ? (int64_t)rows * cols : 0;
+}
+
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
                                              int num_tiles, int num_workers) {
   int tile_id = 0;
@@ -1882,7 +1899,22 @@ void av2_encode_tiles_mt(AV2_COMP *cpi) {
   TileMtCodingDispatch dispatch;
   dispatch.num_tiles = tile_cols * tile_rows;
   __atomic_store_n(&dispatch.next_index, 0, __ATOMIC_RELAXED);
-  for (int t = 0; t < dispatch.num_tiles; t++) dispatch.order[t] = t;
+  int64_t tile_work[MAX_TILE_ROWS * MAX_TILE_COLS];
+  for (int t = 0; t < dispatch.num_tiles; t++) {
+    dispatch.order[t] = t;
+    tile_work[t] =
+        tile_mt_predicted_work(&cpi->common, &cpi->tile_data[t], t);
+  }
+  for (int i = 1; i < dispatch.num_tiles; i++) {
+    const int key_tile = dispatch.order[i];
+    const int64_t key_work = tile_work[key_tile];
+    int j = i;
+    while (j > 0 && tile_work[dispatch.order[j - 1]] < key_work) {
+      dispatch.order[j] = dispatch.order[j - 1];
+      j--;
+    }
+    dispatch.order[j] = key_tile;
+  }
   for (int i = 0; i < num_workers; i++)
     mt_info->workers[i].data2 = &dispatch;
   launch_enc_workers(&cpi->mt_info, num_workers);

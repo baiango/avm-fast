@@ -1108,6 +1108,172 @@ static AVM_INLINE void mc_flow_dispenser(AV2_COMP *cpi) {
   }
 }
 
+#define TPL_SYNTH_MAX_CONTRIBS 4
+#define TPL_SYNTH_MIN_BLOCKS 128
+#define TPL_SYNTH_MIN_BLOCKS_PER_WORKER 32
+#define TPL_SYNTH_BATCH_BLOCKS 32768
+
+typedef struct TplSynthContrib {
+  TplDepStats *dst;
+  int64_t dist;
+  int64_t rate;
+} TplSynthContrib;
+
+typedef struct TplSynthBlock {
+  int count;
+  TplSynthContrib c[TPL_SYNTH_MAX_CONTRIBS];
+} TplSynthBlock;
+
+typedef struct TplSynthJob {
+  TplParams *tpl_data;
+  TplSynthBlock *blocks;
+  BLOCK_SIZE stats_bsize;
+  int frame_idx;
+  int mi_height;
+  int mi_width;
+  int num_cols;
+  int row_base;
+  int rows_in_batch;
+  int next_row;
+} TplSynthJob;
+
+// Compute the destination-indexed deltas of one source block using the same
+// overlap, division and delta-rate sequence as tpl_model_update_b. Nothing is
+// written here, so source blocks are independent and can run in parallel.
+static AVM_INLINE int tpl_model_update_collect(
+    TplParams *const tpl_data, int mi_row, int mi_col,
+    const BLOCK_SIZE bsize, int frame_idx,
+    TplSynthContrib out[TPL_SYNTH_MAX_CONTRIBS]) {
+  TplDepFrame *tpl_frame_ptr = &tpl_data->tpl_frame[frame_idx];
+  TplDepStats *tpl_ptr = tpl_frame_ptr->tpl_stats_ptr;
+  TplDepFrame *tpl_frame = tpl_data->tpl_frame;
+  const uint8_t block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
+  TplDepStats *tpl_stats_ptr = &tpl_ptr[av2_tpl_ptr_pos(
+      mi_row, mi_col, tpl_frame->stride, block_mis_log2)];
+
+  if (tpl_stats_ptr->ref_frame_index < 0) return 0;
+  const int ref_frame_index = tpl_stats_ptr->ref_frame_index;
+  TplDepFrame *ref_tpl_frame =
+      &tpl_frame[tpl_frame[frame_idx].ref_map_index[ref_frame_index]];
+  TplDepStats *ref_stats_ptr = ref_tpl_frame->tpl_stats_ptr;
+
+  if (tpl_frame[frame_idx].ref_map_index[ref_frame_index] < 0) return 0;
+
+  const FULLPEL_MV full_mv =
+      get_fullmv_from_mv(&tpl_stats_ptr->mv[ref_frame_index].as_mv);
+  const int ref_pos_row = mi_row * MI_SIZE + full_mv.row;
+  const int ref_pos_col = mi_col * MI_SIZE + full_mv.col;
+
+  const int bw_log2 = mi_size_wide_log2[bsize] + 2;
+  const int bh_log2 = mi_size_high_log2[bsize] + 2;
+  const int bw = 1 << bw_log2;
+  const int bh = 1 << bh_log2;
+  const int mi_height = mi_size_high[bsize];
+  const int mi_width = mi_size_wide[bsize];
+  const int pix_num = bw * bh;
+
+  const int grid_mi_row_base = round_floor_log2(ref_pos_row, bh_log2);
+  const int grid_mi_col_base = round_floor_log2(ref_pos_col, bw_log2);
+  const int grid_pos_row_base = grid_mi_row_base << bh_log2;
+  const int grid_pos_col_base = grid_mi_col_base << bw_log2;
+  const int dx = ref_pos_col - grid_pos_col_base;
+  const int dy = ref_pos_row - grid_pos_row_base;
+
+  int64_t cur_dep_dist = tpl_stats_ptr->recrf_dist - tpl_stats_ptr->srcrf_dist;
+  int64_t mc_dep_dist = (int64_t)(tpl_stats_ptr->mc_dep_dist *
+                                  ((double)(tpl_stats_ptr->recrf_dist -
+                                            tpl_stats_ptr->srcrf_dist) /
+                                   tpl_stats_ptr->recrf_dist));
+  int64_t delta_rate = tpl_stats_ptr->recrf_rate - tpl_stats_ptr->srcrf_rate;
+  int64_t mc_dep_rate =
+      delta_rate_cost(tpl_stats_ptr->mc_dep_rate, tpl_stats_ptr->recrf_dist,
+                      tpl_stats_ptr->srcrf_dist, pix_num);
+
+  int count = 0;
+  if (dx == 0 && dy == 0) {
+    if (grid_pos_row_base >= 0 &&
+        grid_pos_row_base < ref_tpl_frame->mi_rows * MI_SIZE &&
+        grid_pos_col_base >= 0 &&
+        grid_pos_col_base < ref_tpl_frame->mi_cols * MI_SIZE) {
+      const int ref_mi_row = grid_mi_row_base * mi_height;
+      const int ref_mi_col = grid_mi_col_base * mi_width;
+      const int step = 1 << block_mis_log2;
+      const int overlap_area = bw * bh;
+      const int64_t dist_delta =
+          ((cur_dep_dist + mc_dep_dist) * overlap_area) / pix_num;
+      const int64_t rate_delta =
+          ((delta_rate + mc_dep_rate) * overlap_area) / pix_num;
+      for (int idy = 0; idy < mi_height; idy += step) {
+        for (int idx = 0; idx < mi_width; idx += step) {
+          TplDepStats *des_stats = &ref_stats_ptr[av2_tpl_ptr_pos(
+              ref_mi_row + idy, ref_mi_col + idx, ref_tpl_frame->stride,
+              block_mis_log2)];
+          out[count].dst = des_stats;
+          out[count].dist = dist_delta;
+          out[count].rate = rate_delta;
+          ++count;
+        }
+      }
+    }
+    return count;
+  }
+
+  const int overlap_col[2] = { bw - dx, dx };
+  const int overlap_row[2] = { bh - dy, dy };
+
+  for (int block = 0; block < 4; ++block) {
+    const int grid_pos_row = grid_pos_row_base + bh * (block >> 1);
+    const int grid_pos_col = grid_pos_col_base + bw * (block & 0x01);
+
+    if (grid_pos_row >= 0 && grid_pos_row < ref_tpl_frame->mi_rows * MI_SIZE &&
+        grid_pos_col >= 0 && grid_pos_col < ref_tpl_frame->mi_cols * MI_SIZE) {
+      const int overlap_area =
+          overlap_col[block & 0x01] * overlap_row[block >> 1];
+      const int ref_mi_row = (grid_mi_row_base + (block >> 1)) * mi_height;
+      const int ref_mi_col = (grid_mi_col_base + (block & 0x01)) * mi_width;
+      const int step = 1 << block_mis_log2;
+      const int64_t dist_delta =
+          ((cur_dep_dist + mc_dep_dist) * overlap_area) / pix_num;
+      const int64_t rate_delta =
+          ((delta_rate + mc_dep_rate) * overlap_area) / pix_num;
+
+      for (int idy = 0; idy < mi_height; idy += step) {
+        for (int idx = 0; idx < mi_width; idx += step) {
+          TplDepStats *des_stats = &ref_stats_ptr[av2_tpl_ptr_pos(
+              ref_mi_row + idy, ref_mi_col + idx, ref_tpl_frame->stride,
+              block_mis_log2)];
+          out[count].dst = des_stats;
+          out[count].dist = dist_delta;
+          out[count].rate = rate_delta;
+          ++count;
+          assert(overlap_area >= 0);
+        }
+      }
+    }
+  }
+  return count;
+}
+
+static int tpl_synth_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  TplSynthJob *const job = (TplSynthJob *)arg2;
+  for (;;) {
+    const int local_row =
+        __atomic_fetch_add(&job->next_row, 1, __ATOMIC_RELAXED);
+    if (local_row >= job->rows_in_batch) break;
+    const int mi_row = (job->row_base + local_row) * job->mi_height;
+    TplSynthBlock *const row_blocks = &job->blocks[local_row * job->num_cols];
+    for (int col = 0; col < job->num_cols; ++col) {
+      TplSynthBlock *const block = &row_blocks[col];
+      const int mi_col = col * job->mi_width;
+      block->count = tpl_model_update_collect(
+          job->tpl_data, mi_row, mi_col, job->stats_bsize, job->frame_idx,
+          block->c);
+    }
+  }
+  return 1;
+}
+
 static void mc_flow_synthesizer(AV2_COMP *cpi, int frame_idx) {
   AV2_COMMON *cm = &cpi->common;
 
@@ -1116,12 +1282,77 @@ static void mc_flow_synthesizer(AV2_COMP *cpi, int frame_idx) {
   const BLOCK_SIZE bsize = convert_length_to_bsize(tpl_data->tpl_bsize_1d);
   const int mi_height = mi_size_high[bsize];
   const int mi_width = mi_size_wide[bsize];
+  if (!frame_idx) return;
+
+  const int block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
+  const int step = 1 << block_mis_log2;
+  const BLOCK_SIZE stats_bsize =
+      convert_length_to_bsize(MI_SIZE << block_mis_log2);
+  const int num_rows = (cm->mi_params.mi_rows + mi_height - 1) / mi_height;
+  const int num_cols = (cm->mi_params.mi_cols + mi_width - 1) / mi_width;
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
+  const int parallel_ok =
+      available > 1 && num_rows > 0 && num_cols > 0 &&
+      step == mi_height && step == mi_width &&
+      mi_size_high[stats_bsize] == mi_height &&
+      mi_size_wide[stats_bsize] == mi_width &&
+      (int64_t)num_rows * (int64_t)num_cols >= TPL_SYNTH_MIN_BLOCKS;
+  if (parallel_ok) {
+    int batch_rows = TPL_SYNTH_BATCH_BLOCKS / num_cols;
+    if (batch_rows < 1) batch_rows = 1;
+    if (batch_rows > num_rows) batch_rows = num_rows;
+    TplSynthBlock *const blocks =
+        (TplSynthBlock *)avm_malloc(sizeof(*blocks) * (size_t)batch_rows *
+                                    (size_t)num_cols);
+    if (blocks != NULL) {
+      for (int row_base = 0; row_base < num_rows; row_base += batch_rows) {
+        const int rows_in_batch = AVMMIN(batch_rows, num_rows - row_base);
+        TplSynthJob job;
+        job.tpl_data = tpl_data;
+        job.blocks = blocks;
+        job.stats_bsize = stats_bsize;
+        job.frame_idx = frame_idx;
+        job.mi_height = mi_height;
+        job.mi_width = mi_width;
+        job.num_cols = num_cols;
+        job.row_base = row_base;
+        job.rows_in_batch = rows_in_batch;
+        job.next_row = 0;
+        const int batch_blocks = rows_in_batch * num_cols;
+        int num_workers = AVMMIN(available, rows_in_batch);
+        const int by_work =
+            (batch_blocks + TPL_SYNTH_MIN_BLOCKS_PER_WORKER - 1) /
+            TPL_SYNTH_MIN_BLOCKS_PER_WORKER;
+        if (by_work < num_workers) num_workers = by_work;
+        if (num_workers < 1) num_workers = 1;
+        if (num_workers > 1) {
+          av2_tpl_run_aux_job(cpi, tpl_synth_worker_hook, &job, num_workers);
+        } else {
+          tpl_synth_worker_hook(NULL, &job);
+        }
+        // Replay contributions in source raster order per destination. This
+        // preserves the exact sequential accumulation sequence of the serial
+        // implementation while the expensive delta computation ran in parallel.
+        for (int r = 0; r < rows_in_batch; ++r) {
+          const TplSynthBlock *const row_blocks = &blocks[r * num_cols];
+          for (int col = 0; col < num_cols; ++col) {
+            const TplSynthBlock *const block = &row_blocks[col];
+            for (int k = 0; k < block->count; ++k) {
+              block->c[k].dst->mc_dep_dist += block->c[k].dist;
+              block->c[k].dst->mc_dep_rate += block->c[k].rate;
+            }
+          }
+        }
+      }
+      avm_free(blocks);
+      return;
+    }
+  }
 
   for (int mi_row = 0; mi_row < cm->mi_params.mi_rows; mi_row += mi_height) {
     for (int mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mi_width) {
-      if (frame_idx) {
-        tpl_model_update(tpl_data, mi_row, mi_col, bsize, frame_idx);
-      }
+      tpl_model_update(tpl_data, mi_row, mi_col, bsize, frame_idx);
     }
   }
 }

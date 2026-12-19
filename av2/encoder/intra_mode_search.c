@@ -418,6 +418,17 @@ bool prune_intra_y_mode(int64_t this_model_rd, int64_t *best_model_rd,
   if (this_model_rd < *best_model_rd) *best_model_rd = this_model_rd;
   if (use_dpcm_y != 0) return false;
 
+  if (prune_top == 2) {
+    int64_t *const top = top_intra_model_rd;
+    if (this_model_rd < top[0]) {
+      top[1] = top[0];
+      top[0] = this_model_rd;
+    } else if (this_model_rd < top[1]) {
+      top[1] = this_model_rd;
+    }
+    return top[1] != INT64_MAX && this_model_rd > top[1];
+  }
+
   // Only the top prune_top candidates get full RD; the rest are pruned.
   const int threshold_slot = prune_top - 1;
   // top_intra_model_rd[] holds the smallest model RDs seen so far, in

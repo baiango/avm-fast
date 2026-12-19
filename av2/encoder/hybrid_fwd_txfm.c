@@ -923,6 +923,7 @@ static int16_t
     stx_gather_8x8[2][TX_SIZES][IST_8x8_SET_SIZE * 3][IST_8x8_WIDTH];
 static int16_t
     stx_scatter[TX_SIZES_ALL][PRIMARY_TX_TYPES][IST_8x8_WIDTH];
+static uint8_t stx_scatter_unique[TX_SIZES_ALL][PRIMARY_TX_TYPES];
 
 void av2_init_stxfm_gather_maps(void) {
   for (int transpose = 0; transpose < 2; transpose++) {
@@ -945,11 +946,31 @@ void av2_init_stxfm_gather_maps(void) {
   for (int tx_size = 0; tx_size < TX_SIZES_ALL; tx_size++) {
     const int n = AVMMIN(IST_8x8_WIDTH,
                          tx_size_wide[tx_size] * tx_size_high[tx_size]);
+    const int width = tx_size_wide[tx_size] <= 32 ? tx_size_wide[tx_size] : 32;
+    const int height =
+        tx_size_high[tx_size] <= 32 ? tx_size_high[tx_size] : 32;
+    const int reduced_width =
+        (width >= 8 && height >= 8) ? IST_8x8_WIDTH : IST_4x4_WIDTH;
     for (int tx_type = 0; tx_type < PRIMARY_TX_TYPES; tx_type++) {
       const int16_t *scan = av2_scan_orders[tx_size][tx_type].scan;
       for (int r = 0; r < n; r++) {
         stx_scatter[tx_size][tx_type][r] = scan[r];
       }
+      int unique = 1;
+      for (int r = 0; r < reduced_width && unique; r++) {
+        const int pos = stx_scatter[tx_size][tx_type][r];
+        if (pos < 0 || pos >= width * height) {
+          unique = 0;
+          break;
+        }
+        for (int p = 0; p < r; p++) {
+          if (stx_scatter[tx_size][tx_type][p] == pos) {
+            unique = 0;
+            break;
+          }
+        }
+      }
+      stx_scatter_unique[tx_size][tx_type] = (uint8_t)unique;
     }
   }
   av2_init_stxfm_packed();
@@ -1056,9 +1077,17 @@ void av2_fwd_stxfm(tran_low_t *coeff, TxfmParam *txfm_param,
     memset(coeff, 0, width * height * sizeof(tran_low_t));
     const int16_t *scatter =
         stx_scatter[txfm_param->tx_size][txfm_param->primary_tx_type];
-    for (int i = 0; i < reduced_width; i++) {
-      // Align scan order of IST with primary transform scan order
-      coeff[scatter[i]] = buf1[i];
+    if (stx_scatter_unique[txfm_param->tx_size]
+                          [txfm_param->primary_tx_type]) {
+      for (int i = 0; i < reduced_height; i++) {
+        // Align scan order of IST with primary transform scan order
+        coeff[scatter[i]] = buf1[i];
+      }
+    } else {
+      for (int i = 0; i < reduced_width; i++) {
+        // Align scan order of IST with primary transform scan order
+        coeff[scatter[i]] = buf1[i];
+      }
     }
 #if STX_COEFF_DEBUG
     fprintf(stderr, "(stx coeff)\n");

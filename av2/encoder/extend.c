@@ -27,6 +27,37 @@ static void repeat_border_rows(uint16_t *dst, int dst_pitch, int rows,
   if (rows <= 0) return;
   const size_t line_bytes = (size_t)linesize * sizeof(*src);
   if (linesize != dst_pitch) {
+    if (linesize < dst_pitch) {
+      int i = 0;
+      for (; i + 4 <= rows; i += 4) {
+        uint16_t *const d0 = dst;
+        uint16_t *const d1 = d0 + dst_pitch;
+        uint16_t *const d2 = d1 + dst_pitch;
+        uint16_t *const d3 = d2 + dst_pitch;
+        int col = 0;
+        for (; col + 32 <= linesize; col += 32) {
+          uint16_t strip[32];
+          memcpy(strip, src + col, sizeof(strip));
+          memcpy(d0 + col, strip, sizeof(strip));
+          memcpy(d1 + col, strip, sizeof(strip));
+          memcpy(d2 + col, strip, sizeof(strip));
+          memcpy(d3 + col, strip, sizeof(strip));
+        }
+        if (col < linesize) {
+          const size_t tail = (size_t)(linesize - col) * sizeof(*src);
+          memcpy(d0 + col, src + col, tail);
+          memcpy(d1 + col, src + col, tail);
+          memcpy(d2 + col, src + col, tail);
+          memcpy(d3 + col, src + col, tail);
+        }
+        dst += (size_t)4 * dst_pitch;
+      }
+      for (; i < rows; i++) {
+        memcpy(dst, src, line_bytes);
+        dst += dst_pitch;
+      }
+      return;
+    }
     for (int i = 0; i < rows; i++) {
       memcpy(dst, src, line_bytes);
       dst += dst_pitch;

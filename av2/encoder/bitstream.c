@@ -1343,9 +1343,32 @@ static AVM_INLINE void write_gdf(const AV2_COMMON *cm, MACROBLOCKD *const xd,
   if ((xd->mi_row % cm->mib_size != 0) || (xd->mi_col % cm->mib_size != 0))
     return;
 
-  for (int mi_row = xd->mi_row; mi_row < xd->mi_row + cm->mib_size; mi_row++) {
-    for (int mi_col = xd->mi_col; mi_col < xd->mi_col + cm->mib_size;
-         mi_col++) {
+  const int blk_size = cm->gdf_info.gdf_block_size;
+  const int mi_row_end = xd->mi_row + cm->mib_size;
+  const int mi_col_end = xd->mi_col + cm->mib_size;
+  if (blk_size % MI_SIZE == 0) {
+    const int step = blk_size >> MI_SIZE_LOG2;
+    const int start_row =
+        ((xd->mi_row + step - 1) / step) * step;
+    const int start_col =
+        ((xd->mi_col + step - 1) / step) * step;
+    for (int mi_row = start_row; mi_row < mi_row_end; mi_row += step) {
+      const int blk_row = (mi_row << MI_SIZE_LOG2) / blk_size;
+      const int row_base = blk_row * cm->gdf_info.gdf_block_num_w;
+      for (int mi_col = start_col; mi_col < mi_col_end; mi_col += step) {
+        const int blk_idx =
+            row_base + ((mi_col << MI_SIZE_LOG2) / blk_size);
+        if (blk_idx < cm->gdf_info.gdf_block_num) {
+          avm_write_symbol(w, cm->gdf_info.gdf_block_flags[blk_idx],
+                           xd->tile_ctx->gdf_cdf, 2);
+        }
+      }
+    }
+    return;
+  }
+
+  for (int mi_row = xd->mi_row; mi_row < mi_row_end; mi_row++) {
+    for (int mi_col = xd->mi_col; mi_col < mi_col_end; mi_col++) {
       int blk_idx =
           gdf_get_block_idx(cm, mi_row << MI_SIZE_LOG2, mi_col << MI_SIZE_LOG2);
       if (blk_idx >= 0) {
@@ -1406,14 +1429,17 @@ static AVM_INLINE void write_ccso(const AV2_COMMON *cm, MACROBLOCKD *const xd,
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
   const int ccso_blk_size = get_ccso_unit_size_log2_adaptive_tile(cm);
-  const int blk_size_y = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
-  const int blk_size_x = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
+  const int blk_mask = (1 << (ccso_blk_size - MI_SIZE_LOG2)) - 1;
+  if (((mi_row | mi_col) & blk_mask) != 0 ||
+      (!cm->ccso_info.ccso_enable[0] && !cm->ccso_info.ccso_enable[1] &&
+       !cm->ccso_info.ccso_enable[2])) {
+    return;
+  }
   const MB_MODE_INFO *mbmi =
-      mi_params->mi_grid_base[(mi_row & ~blk_size_y) * mi_params->mi_stride +
-                              (mi_col & ~blk_size_x)];
+      mi_params->mi_grid_base[(mi_row & ~blk_mask) * mi_params->mi_stride +
+                              (mi_col & ~blk_mask)];
 
-  if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x) &&
-      cm->ccso_info.ccso_enable[0]) {
+  if (cm->ccso_info.ccso_enable[0]) {
     if (!cm->ccso_info.sb_reuse_ccso[0]) {
       const int ccso_ctx = av2_get_ccso_context(cm, xd, 0);
       avm_write_symbol(w, mbmi->ccso_blk_y == 0 ? 0 : 1,
@@ -1422,8 +1448,7 @@ static AVM_INLINE void write_ccso(const AV2_COMMON *cm, MACROBLOCKD *const xd,
     xd->ccso_blk_y = mbmi->ccso_blk_y;
   }
 
-  if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x) &&
-      cm->ccso_info.ccso_enable[1]) {
+  if (cm->ccso_info.ccso_enable[1]) {
     if (!cm->ccso_info.sb_reuse_ccso[1]) {
       const int ccso_ctx = av2_get_ccso_context(cm, xd, 1);
       avm_write_symbol(w, mbmi->ccso_blk_u == 0 ? 0 : 1,
@@ -1432,8 +1457,7 @@ static AVM_INLINE void write_ccso(const AV2_COMMON *cm, MACROBLOCKD *const xd,
     xd->ccso_blk_u = mbmi->ccso_blk_u;
   }
 
-  if (!(mi_row & blk_size_y) && !(mi_col & blk_size_x) &&
-      cm->ccso_info.ccso_enable[2]) {
+  if (cm->ccso_info.ccso_enable[2]) {
     if (!cm->ccso_info.sb_reuse_ccso[2]) {
       const int ccso_ctx = av2_get_ccso_context(cm, xd, 2);
       avm_write_symbol(w, mbmi->ccso_blk_v == 0 ? 0 : 1,
@@ -2816,8 +2840,11 @@ static AVM_INLINE PARTITION_TYPE write_partition(
     return derived_partition;
   }
 
-  derived_partition = only_allowed_partition(partition_allowed);
-  if (derived_partition != PARTITION_INVALID) {
+  uint32_t allowed_mask = 0;
+  for (int i = PARTITION_NONE; i < ALL_PARTITION_TYPES; ++i)
+    allowed_mask |= (uint32_t)partition_allowed[i] << i;
+  if (__builtin_popcount(allowed_mask) == 1) {
+    derived_partition = (PARTITION_TYPE)__builtin_ctz(allowed_mask);
     assert(IMPLIES(bru_is_sb_active(cm, mi_col, mi_row) &&
                        !cm->bridge_frame_info.is_bridge_frame,
                    p == derived_partition));
@@ -2826,15 +2853,16 @@ static AVM_INLINE PARTITION_TYPE write_partition(
   FRAME_CONTEXT *ec_ctx = xd->tile_ctx;
 
   bool do_split = p != PARTITION_NONE;
-  bool implied_do_split;
-  if (is_do_split_implied(partition_allowed, &implied_do_split)) {
+  if (!(allowed_mask & (1u << PARTITION_NONE))) {
     // BRU inactive won't go futher implied partition
     if (!bru_is_sb_active(cm, mi_col, mi_row)) {
       do_split = false;
     } else
-      assert(do_split == implied_do_split);
+      assert(do_split);
   } else {
     // if not derived partition, based on inactive/support set do_split to false
+    assert(__builtin_popcount(allowed_mask) > 1);
+    assert(allowed_mask & ~1u);
     if (!bru_is_sb_active(cm, mi_col, mi_row)) {
       do_split = false;
     } else {
@@ -2860,7 +2888,25 @@ static AVM_INLINE PARTITION_TYPE write_partition(
 
   RECT_PART_TYPE rect_type = rect_type_implied_by_bsize(bsize, xd->tree_type);
   if (rect_type == RECT_INVALID) {
-    rect_type = only_allowed_rect_type(partition_allowed);
+    const uint32_t horz_allowed =
+        allowed_mask & ((1u << PARTITION_HORZ) | (1u << PARTITION_HORZ_3) |
+                        (1u << PARTITION_HORZ_4A) |
+                        (1u << PARTITION_HORZ_4B));
+    const uint32_t vert_allowed =
+        allowed_mask & ((1u << PARTITION_VERT) | (1u << PARTITION_VERT_3) |
+                        (1u << PARTITION_VERT_4A) |
+                        (1u << PARTITION_VERT_4B));
+    assert(horz_allowed || vert_allowed);
+    if (horz_allowed && vert_allowed) {
+      rect_type = RECT_INVALID;
+    } else if (horz_allowed) {
+      assert(!vert_allowed);
+      rect_type = HORZ;
+    } else {
+      assert(vert_allowed);
+      assert(!horz_allowed);
+      rect_type = VERT;
+    }
   }
   if (rect_type == RECT_INVALID) {
     rect_type = get_rect_part_type(p);
@@ -2873,10 +2919,19 @@ static AVM_INLINE PARTITION_TYPE write_partition(
   }
 
   bool do_ext_partition = (p >= PARTITION_HORZ_3);
-  bool implied_do_ext;
-  if (is_do_ext_partition_implied(partition_allowed, rect_type,
-                                  &implied_do_ext)) {
-    assert(do_ext_partition == implied_do_ext);
+  const bool non_ext_allowed =
+      (allowed_mask &
+       (1u << (rect_type == HORZ ? PARTITION_HORZ : PARTITION_VERT))) != 0;
+  const bool ext_allowed =
+      (allowed_mask &
+       (rect_type == HORZ
+            ? ((1u << PARTITION_HORZ_3) | (1u << PARTITION_HORZ_4A) |
+               (1u << PARTITION_HORZ_4B))
+            : ((1u << PARTITION_VERT_3) | (1u << PARTITION_VERT_4A) |
+               (1u << PARTITION_VERT_4B)))) != 0;
+  if (!(non_ext_allowed && ext_allowed)) {
+    assert(non_ext_allowed || ext_allowed);
+    assert(do_ext_partition == !non_ext_allowed);
   } else {
     const int ctx = partition_plane_context(xd, mi_row, mi_col, bsize,
                                             rect_type, EXT_PART_CTX_MODE);
@@ -2885,10 +2940,19 @@ static AVM_INLINE PARTITION_TYPE write_partition(
   }
   if (do_ext_partition) {
     const bool do_uneven_4way_partition = (p >= PARTITION_HORZ_4A);
-    bool implied_do_uneven_4way;
-    if (is_do_uneven_4way_partition_implied(partition_allowed, rect_type,
-                                            &implied_do_uneven_4way)) {
-      assert(do_uneven_4way_partition == implied_do_uneven_4way);
+    const bool part_3_allowed =
+        (allowed_mask &
+         (1u << (rect_type == HORZ ? PARTITION_HORZ_3 : PARTITION_VERT_3))) !=
+        0;
+    const bool uneven_allowed =
+        (allowed_mask &
+         (rect_type == HORZ
+              ? ((1u << PARTITION_HORZ_4A) | (1u << PARTITION_HORZ_4B))
+              : ((1u << PARTITION_VERT_4A) | (1u << PARTITION_VERT_4B)))) !=
+        0;
+    if (!(part_3_allowed && uneven_allowed)) {
+      assert(part_3_allowed || uneven_allowed);
+      assert(do_uneven_4way_partition == !part_3_allowed);
     } else {
       const int ctx = partition_plane_context(xd, mi_row, mi_col, bsize,
                                               rect_type, FOUR_WAY_CTX_MODE);
@@ -3775,13 +3839,59 @@ static AVM_INLINE void encode_cdef(const AV2_COMMON *cm,
   }
 }
 
+#define CCSO_OFFSET_IDX_INVALID 0xFF
+
+static const uint8_t ccso_offset_rev_map[4][69] = {
+  {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0xFF, 0xFF, 0x06, 0xFF, 0xFF,
+    0xFF, 0x04, 0xFF, 0x02, 0x00, 0x01, 0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0x05,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+  },
+  {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x04, 0xFF,
+    0xFF, 0xFF, 0x02, 0xFF, 0x00, 0xFF, 0x01, 0xFF, 0xFF, 0xFF, 0x03, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+  },
+  {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x06, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x04, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x02, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0x01, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+  },
+  {
+    0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0x04, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x02, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x01, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x05,
+  },
+};
+
+static AVM_INLINE int ccso_offset_to_idx(int scale_idx, int filter_offset) {
+  const int map_idx = filter_offset + 40;
+  if ((unsigned)map_idx >= 69) return -1;
+  const uint8_t idx = ccso_offset_rev_map[scale_idx][map_idx];
+  return idx == CCSO_OFFSET_IDX_INVALID ? -1 : (int)idx;
+}
+
 // write CCSO offset idx using truncated unary coding
+static const uint8_t ccso_offset_idx_code[8] = { 0,  2,  6,  14,
+                                                 30, 62, 126, 127 };
+static const uint8_t ccso_offset_idx_len[8] = { 1, 2, 3, 4, 5, 6, 7, 7 };
 static AVM_INLINE void write_ccso_offset_idx(struct avm_write_bit_buffer *wb,
                                              int offset_idx) {
-  for (int idx = 0; idx < 7; ++idx) {
-    avm_wb_write_bit(wb, offset_idx != idx);
-    if (offset_idx == idx) break;
-  }
+  if ((unsigned)offset_idx >= 8) offset_idx = 7;
+  avm_wb_write_literal(wb, ccso_offset_idx_code[offset_idx],
+                       ccso_offset_idx_len[offset_idx]);
 }
 static AVM_INLINE void encode_ccso(const AV2_COMMON *cm,
                                    struct avm_write_bit_buffer *wb) {
@@ -3789,8 +3899,6 @@ static AVM_INLINE void encode_ccso(const AV2_COMMON *cm,
   if (cm->bru.frame_inactive_flag ||
       cm->features.tip_frame_mode == TIP_FRAME_AS_OUTPUT)
     return;
-  const int ccso_offset[8] = { 0, 1, -1, 3, -3, 7, -7, -10 };
-  const int ccso_scale[4] = { 1, 2, 3, 4 };
   const int num_ref_frames =
       (frame_is_intra_only(cm) || frame_is_sframe(cm))
           ? 0
@@ -3856,14 +3964,10 @@ static AVM_INLINE void encode_ccso(const AV2_COMMON *cm,
             for (int d1 = 0; d1 < num_edge_offset_intervals; d1++) {
               for (int band_num = 0; band_num < max_band; band_num++) {
                 const int lut_idx_ext = (band_num << 4) + (d0 << 2) + d1;
-                for (int offset_idx = 0; offset_idx < 8; offset_idx++) {
-                  if (cm->ccso_info.filter_offset[plane][lut_idx_ext] ==
-                      ccso_offset[offset_idx] *
-                          ccso_scale[cm->ccso_info.scale_idx[plane]]) {
-                    write_ccso_offset_idx(wb, offset_idx);
-                    break;
-                  }
-                }
+                const int offset_idx = ccso_offset_to_idx(
+                    cm->ccso_info.scale_idx[plane],
+                    cm->ccso_info.filter_offset[plane][lut_idx_ext]);
+                if (offset_idx >= 0) write_ccso_offset_idx(wb, offset_idx);
               }
             }
           }

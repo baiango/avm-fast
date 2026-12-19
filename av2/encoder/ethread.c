@@ -1953,6 +1953,21 @@ void av2_tpl_row_mt_sync_write_dummy(AV2TplRowMultiThreadSync *tpl_mt_sync,
   return;
 }
 
+// Last progress value published by row r-1, read after a blocking acquire so
+// the consumer can cache how far the predecessor is known to be complete.
+int av2_tpl_row_mt_sync_progress(AV2TplRowMultiThreadSync *tpl_row_mt_sync,
+                                 int r) {
+#if CONFIG_MULTITHREAD
+  if (r <= 0 || tpl_row_mt_sync->num_finished_cols == NULL) return INT_MAX;
+  return __atomic_load_n(&tpl_row_mt_sync->num_finished_cols[r - 1],
+                         __ATOMIC_ACQUIRE);
+#else
+  (void)tpl_row_mt_sync;
+  (void)r;
+  return INT_MAX;
+#endif
+}
+
 void av2_tpl_row_mt_sync_read(AV2TplRowMultiThreadSync *tpl_row_mt_sync, int r,
                               int c) {
 #if CONFIG_MULTITHREAD

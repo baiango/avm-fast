@@ -37,9 +37,11 @@
 #include "avm_mem/avm_mem.h"
 #include "avm_util/avm_thread.h"
 
-// Private adapter implemented in the TPL section of ethread.c.
+// Private adapters implemented in the TPL section of ethread.c.
 void av2_tpl_run_aux_job(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
                          int num_workers);
+int av2_tpl_row_mt_sync_progress(AV2TplRowMultiThreadSync *tpl_row_mt_sync,
+                                 int r);
 
 static AVM_INLINE void get_quantize_error(const MACROBLOCK *x, int plane,
                                           const tran_low_t *coeff,
@@ -1048,11 +1050,25 @@ void av2_mc_flow_dispenser_row(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   const int tplb_cols_in_tile =
       ROUND_POWER_OF_TWO(mi_params->mi_cols, mi_size_wide_log2[bsize]);
   const int tplb_row = ROUND_POWER_OF_TWO(mi_row, mi_size_high_log2[bsize]);
+  const int parallel_sync =
+      tpl_row_mt->sync_read_ptr == av2_tpl_row_mt_sync_read;
+  const int sync_range = tpl_data->tpl_mt_sync.sync_range;
+  int acquired_col = -1;
 
   for (int mi_col = 0, tplb_col_in_tile = 0; mi_col < mi_params->mi_cols;
        mi_col += mi_width, tplb_col_in_tile++) {
-    (*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
-                                 tplb_col_in_tile);
+    if (parallel_sync) {
+      if (tplb_row > 0 &&
+          tplb_col_in_tile + sync_range > acquired_col) {
+        (*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
+                                     tplb_col_in_tile);
+        acquired_col =
+            av2_tpl_row_mt_sync_progress(&tpl_data->tpl_mt_sync, tplb_row);
+      }
+    } else {
+      (*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
+                                   tplb_col_in_tile);
+    }
     TplDepStats tpl_stats;
 
     // Motion estimation column boundary

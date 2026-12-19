@@ -4108,7 +4108,29 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int num_tile_cols = cm->tiles.cols;
   int blk_idx = 0;
   int tile_blk_stripe0 = 0;
-  const int lfmt_threads = av2_lfmt_num_workers(cpi);
+  int lfmt_threads = av2_lfmt_num_workers(cpi);
+  if (lfmt_threads > 1) {
+    const int alloc_before = cpi->gdf_worker_info_num;
+    if (lfmt_threads > alloc_before) {
+      GdfInfo *grown =
+          (GdfInfo *)avm_calloc((size_t)lfmt_threads, sizeof(GdfInfo));
+      if (grown != NULL) {
+        if (alloc_before > 0 && cpi->gdf_worker_info != NULL) {
+          memcpy(grown, cpi->gdf_worker_info,
+                 (size_t)alloc_before * sizeof(GdfInfo));
+        }
+        avm_free(cpi->gdf_worker_info);
+        cpi->gdf_worker_info = grown;
+        cpi->gdf_worker_info_num = lfmt_threads;
+      } else {
+        lfmt_threads = alloc_before;
+      }
+    }
+  }
+  if (gdf_trace_level() > 0) {
+    fprintf(stderr, "GDF scratch alloc=%d live=%d\n",
+            cpi->gdf_worker_info_num, lfmt_threads);
+  }
   if (lfmt_threads > 1) {
     GdfBlockUnit *blocks = NULL;
     const int num_blocks =
@@ -4140,12 +4162,6 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     }
     const int64_t total_block_work = block_prefix[num_blocks];
     avm_free(block_rank);
-    if (cpi->gdf_worker_info_num != lfmt_threads) {
-      av2_lfmt_gdf_scratch_release(cpi);
-      cpi->gdf_worker_info =
-          (GdfInfo *)avm_calloc(lfmt_threads, sizeof(GdfInfo));
-      cpi->gdf_worker_info_num = lfmt_threads;
-    }
     GdfInfo *thread_gdf = cpi->gdf_worker_info;
     GdfEvalCtx *ctxs =
         (GdfEvalCtx *)avm_malloc(lfmt_threads * sizeof(*ctxs));
@@ -4755,7 +4771,7 @@ static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads <= 1 || cm->features.has_lossless_segment ||
       cpi->gdf_worker_info == NULL ||
-      cpi->gdf_worker_info_num != lfmt_threads) {
+      cpi->gdf_worker_info_num < lfmt_threads) {
     gdf_filter_frame(cm);
     return;
   }

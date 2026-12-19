@@ -1347,6 +1347,19 @@ static void first_pass_tiles(AV2_COMP *cpi) {
 #define LAST_FRAME_PROXY 0
 #define GOLDEN_FRAME_PROXY 2  // Any proxy index will do
 
+// Coarsen row progress publication: release column 0 promptly (the top-right
+// dependency prompt), then publish at a coarse cadence and at the terminal
+// column. Consumers acquire once for the furthest dependency of each run.
+#define FP_ROW_PUBLISH_RUN 4
+static AVM_INLINE int fp_row_publish_due(int mb_col_in_tile,
+                                         int mb_cols_in_tile) {
+  if (mb_col_in_tile == mb_cols_in_tile - 1) return 1;
+  if (mb_cols_in_tile <= 2) return 0;
+  if (mb_col_in_tile == 1) return 1;
+  return mb_col_in_tile > 1 &&
+         ((mb_col_in_tile - 1) % FP_ROW_PUBLISH_RUN) == 0;
+}
+
 static int64_t first_pass_row_impl(AV2_COMP *cpi, ThreadData *td,
                                   TileDataEnc *tile_data, int mb_row) {
   MACROBLOCK *const x = &td->mb;
@@ -1468,6 +1481,7 @@ static int64_t first_pass_row_impl(AV2_COMP *cpi, ThreadData *td,
   // block sizes smaller than 16x16.
   av2_zero_array(x->plane[0].src_diff, 256);
 
+  int acquired_end_col = -1;
   for (int mi_col = tile->mi_col_start; mi_col < tile->mi_col_end;
        mi_col += FP_MIB_SIZE) {
     int mb_col = mi_col >> FP_MIB_SIZE_LOG2;
@@ -1488,14 +1502,23 @@ static int64_t first_pass_row_impl(AV2_COMP *cpi, ThreadData *td,
       }
     }
 
-    if (cpi->firstpass_data.wavelet_mt_enabled &&
-        !av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile, mb_col_in_tile)) {
-      while (!av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile,
-                                    mb_col_in_tile) &&
-             firstpass_wavelet_steal_one(cpi)) {
+    if (mb_col_in_tile > acquired_end_col) {
+      const int run_end =
+          mb_col_in_tile == 0
+              ? 0
+              : AVMMIN(
+                    (((mb_col_in_tile - 1) / FP_ROW_PUBLISH_RUN) + 1) *
+                        FP_ROW_PUBLISH_RUN,
+                    mb_cols_in_tile - 1);
+      if (cpi->firstpass_data.wavelet_mt_enabled &&
+          !av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile, run_end)) {
+        while (!av2_fp_row_sync_ready(row_mt_sync, mb_row_in_tile, run_end) &&
+               firstpass_wavelet_steal_one(cpi)) {
+        }
       }
+      (*(enc_row_mt->sync_read_ptr))(row_mt_sync, mb_row_in_tile, run_end);
+      acquired_end_col = run_end;
     }
-    (*(enc_row_mt->sync_read_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile);
 
     if (mb_col_in_tile == 0) {
       last_mv = *first_top_mv;
@@ -1537,8 +1560,10 @@ static int64_t first_pass_row_impl(AV2_COMP *cpi, ThreadData *td,
     alt_ref_frame_yoffset += fp_block_size_width;
     mb_stats++;
 
-    (*(enc_row_mt->sync_write_ptr))(row_mt_sync, mb_row_in_tile, mb_col_in_tile,
-                                    mb_cols_in_tile);
+    if (fp_row_publish_due(mb_col_in_tile, mb_cols_in_tile)) {
+      (*(enc_row_mt->sync_write_ptr))(row_mt_sync, mb_row_in_tile,
+                                      mb_col_in_tile, mb_cols_in_tile);
+    }
   }
   // Fold this owner's integer fields into its tile-row summary and copy the
   // floating fields into the compact raster-ordered stream.

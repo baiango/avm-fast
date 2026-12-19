@@ -182,18 +182,12 @@ static INLINE void avm_write_4part_wref(avm_writer *w, int ref_symb, int symb,
 static INLINE int64_t avm_count_4part(int symb, const int *part_cost,
                                       int nsymb_bits, int scale_shift) {
   assert(nsymb_bits >= 3);
-  int part_bits[4] = { (nsymb_bits - 3), (nsymb_bits - 3), (nsymb_bits - 2),
-                       (nsymb_bits - 1) };
-  int part_offs[4] = { 0, 1 << (nsymb_bits - 3), 1 << (nsymb_bits - 2),
-                       1 << (nsymb_bits - 1) };
-  if (symb < part_offs[1])
-    return part_cost[0] + (part_bits[0] << scale_shift);
-  else if (symb < part_offs[2])
-    return part_cost[1] + (part_bits[1] << scale_shift);
-  else if (symb < part_offs[3])
-    return part_cost[2] + (part_bits[2] << scale_shift);
-  else
-    return part_cost[3] + (part_bits[3] << scale_shift);
+  // Classify valid recentered symbols by their top three bits.
+  static const uint8_t four_part_class[8] = { 0, 1, 2, 2, 3, 3, 3, 3 };
+  const int part = four_part_class[symb >> (nsymb_bits - 3)];
+  const int part_bits =
+      (nsymb_bits - 3) + ((part + (part >> 1)) >> 1);
+  return part_cost[part] + (part_bits << scale_shift);
 }
 
 static INLINE int64_t avm_count_4part_wref(int ref_symb, int symb,

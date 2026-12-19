@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #include "avm_mem/avm_mem.h"
 
@@ -28,6 +29,58 @@
 #include "av2/encoder/rd.h"
 #include "av2/encoder/rdopt.h"
 #include "av2/encoder/tokenize.h"
+
+// Derive row and column line flags from adjacent byte XOR masks. Only active
+// rows and columns are read; padding bytes are masked out.
+static void derive_line_flags(const uint8_t *map, int stride, int rows,
+                              int cols, uint8_t *row_flag, uint8_t *col_flag) {
+  uint64_t hcol[8] = { 0 };
+  uint64_t vcol[8] = { 0 };
+  for (int r = 0; r < rows; ++r) {
+    const uint8_t *const row = map + r * stride;
+    uint64_t hrow = 0;
+    for (int b = 0; b < cols; b += 8) {
+      const int rem = cols - b;
+      const uint64_t mask =
+          rem >= 8 ? ~(uint64_t)0 : (((uint64_t)1 << (rem * 8)) - 1);
+      uint64_t a, diff;
+      memcpy(&a, row + b, 8);
+      if (b == 0) {
+        diff = (a ^ (a << 8)) & ~(uint64_t)0xFF & mask;
+      } else {
+        uint64_t prev;
+        memcpy(&prev, row + b - 1, 8);
+        diff = (a ^ prev) & mask;
+      }
+      hrow |= diff;
+      hcol[b >> 3] |= diff;
+    }
+    int row_copy = 0;
+    if (r > 0) {
+      const uint8_t *const prevrow = row - stride;
+      uint64_t vrow = 0;
+      for (int b = 0; b < cols; b += 8) {
+        const int rem = cols - b;
+        const uint64_t mask =
+            rem >= 8 ? ~(uint64_t)0 : (((uint64_t)1 << (rem * 8)) - 1);
+        uint64_t a, p;
+        memcpy(&a, row + b, 8);
+        memcpy(&p, prevrow + b, 8);
+        const uint64_t diff = (a ^ p) & mask;
+        vrow |= diff;
+        vcol[b >> 3] |= diff;
+      }
+      row_copy = (vrow == 0);
+    }
+    row_flag[r] = (uint8_t)(row_copy ? 2 : (hrow == 0 ? 1 : 0));
+  }
+  for (int c = 0; c < cols; ++c) {
+    const uint64_t hb = (hcol[c >> 3] >> (8 * (c & 7))) & 0xFF;
+    const uint64_t vb = (vcol[c >> 3] >> (8 * (c & 7))) & 0xFF;
+    const int col_copy = (c > 0 && hb == 0);
+    col_flag[c] = (uint8_t)(col_copy ? 2 : (vb == 0 ? 1 : 0));
+  }
+}
 
 // Chooses a palette token index for each pixel in the block, and determines
 // whether or not to use line flags. Optionally can return the estimated cost
@@ -50,61 +103,26 @@ static int cost_and_tokenize_map(Av2ColorMapParam *param, TokenExtra **t,
 
   (void)plane;
   (void)counts;
-  int prev_identity_row_flag = 0;
-  int identity_row_flag = 0;
   const int axis1_limit = direction ? rows : cols;
   const int axis2_limit = direction ? cols : rows;
+  uint8_t row_flag[64], col_flag[64];
+  assert(rows <= 64 && cols <= 64);
+  derive_line_flags(color_map, plane_block_width, rows, cols, row_flag,
+                    col_flag);
+  const uint8_t *const line_flag = direction ? col_flag : row_flag;
   if (calc_rate && plane_block_width < 64 && plane_block_height < 64) {
     this_rate += av2_cost_literal(1);  // direction_cost
   }
   for (int ax2 = 0; ax2 < axis2_limit; ax2++) {
-    int line_copy_flag = 0;
-    if (ax2 > 0) {
-      line_copy_flag = 1;
-      for (int ax1 = 0; ax1 < axis1_limit; ax1++) {
-        const int y = direction ? ax1 : ax2;
-        const int x = direction ? ax2 : ax1;
-        if (direction) {
-          // Vertical
-          if (color_map[y * plane_block_width + (x - 1)] !=
-              color_map[y * plane_block_width + x])
-            line_copy_flag = 0;
-        } else {
-          // Horizontal
-          if (color_map[(y - 1) * plane_block_width + x] !=
-              color_map[y * plane_block_width + x])
-            line_copy_flag = 0;
-        }
-      }
-    }
-    if (line_copy_flag) {
-      identity_row_flag = 2;
-    } else {
-      identity_row_flag = 1;
-      for (int ax1 = 1; ax1 < axis1_limit; ax1++) {
-        const int y = direction ? ax1 : ax2;
-        const int x = direction ? ax2 : ax1;
-        if (direction) {
-          if (color_map[(y - 1) * plane_block_width + x] !=
-              color_map[y * plane_block_width + x])
-            identity_row_flag = 0;
-          // Vertical
-        } else {
-          // Horizontal
-          if (color_map[y * plane_block_width + x - 1] !=
-              color_map[y * plane_block_width + x])
-            identity_row_flag = 0;
-        }
-      }
-    }
-    const int ctx = ax2 == 0 ? 3 : prev_identity_row_flag;
+    const int identity_row_flag = line_flag[ax2];
+    const int line_copy_flag = identity_row_flag == 2;
+    const int ctx = ax2 == 0 ? 3 : line_flag[ax2 - 1];
     if (calc_rate) {
       // In rate-only mode copy lines signal only the row flag and constant
       // lines signal only their first symbol; neither needs per-pixel color
       // contexts. Token generation and statistics still walk every pixel.
       if (line_copy_flag) {
         this_rate += (*identity_row_cost)[ctx][identity_row_flag];
-        prev_identity_row_flag = identity_row_flag;
         continue;
       }
       if (identity_row_flag == 1) {
@@ -120,7 +138,6 @@ static int cost_and_tokenize_map(Av2ColorMapParam *param, TokenExtra **t,
           this_rate +=
               (*color_cost)[palette_size_idx][color_ctx][color_new_idx];
         }
-        prev_identity_row_flag = identity_row_flag;
         continue;
       }
     }
@@ -190,7 +207,6 @@ static int cost_and_tokenize_map(Av2ColorMapParam *param, TokenExtra **t,
         }
       }
     }
-    prev_identity_row_flag = identity_row_flag;
   }
   if (calc_rate) return this_rate;
   return 0;
@@ -234,69 +250,13 @@ static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
   int dir1 = dir_cost;
 
   uint8_t row_flag[64], col_flag[64];
-  uint8_t row_copy[64], col_copy[64];
   uint8_t row_ctx[64], col_ctx[64];
   assert(rows <= 64 && cols <= 64);
-
-  // Horizontal lines (direction 0): classify row copies and constant rows.
-  for (int r = 0; r < rows; ++r) {
-    const uint8_t *const row = color_map + r * stride;
-    int copy = 0;
-    if (r > 0) {
-      const uint8_t *const prev = row - stride;
-      copy = 1;
-      for (int c = 0; c < cols; ++c) {
-        if (prev[c] != row[c]) {
-          copy = 0;
-          break;
-        }
-      }
-    }
-    int flag;
-    if (copy) {
-      flag = 2;
-    } else {
-      flag = 1;
-      for (int c = 1; c < cols; ++c) {
-        if (row[c - 1] != row[c]) {
-          flag = 0;
-          break;
-        }
-      }
-    }
-    row_copy[r] = (uint8_t)copy;
-    row_flag[r] = (uint8_t)flag;
-    row_ctx[r] = (uint8_t)(r == 0 ? 3 : row_flag[r - 1]);
-  }
-
-  // Vertical lines (direction 1): classify column copies and constant columns.
-  for (int c = 0; c < cols; ++c) {
-    int copy = 0;
-    if (c > 0) {
-      copy = 1;
-      for (int r = 0; r < rows; ++r) {
-        if (color_map[r * stride + c - 1] != color_map[r * stride + c]) {
-          copy = 0;
-          break;
-        }
-      }
-    }
-    int flag;
-    if (copy) {
-      flag = 2;
-    } else {
-      flag = 1;
-      for (int r = 1; r < rows; ++r) {
-        if (color_map[(r - 1) * stride + c] != color_map[r * stride + c]) {
-          flag = 0;
-          break;
-        }
-      }
-    }
-    col_copy[c] = (uint8_t)copy;
-    col_flag[c] = (uint8_t)flag;
-    col_ctx[c] = (uint8_t)(c == 0 ? 3 : col_flag[c - 1]);
-  }
+  derive_line_flags(color_map, stride, rows, cols, row_flag, col_flag);
+  for (int i = 0; i < rows; ++i)
+    row_ctx[i] = (uint8_t)(i == 0 ? 3 : row_flag[i - 1]);
+  for (int i = 0; i < cols; ++i)
+    col_ctx[i] = (uint8_t)(i == 0 ? 3 : col_flag[i - 1]);
 
   // Origin: identity-row flag only, no color symbol price.
   dir0 += (*identity_row_cost)[3][row_flag[0]];
@@ -305,14 +265,14 @@ static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
   for (int r = 0; r < rows; ++r) {
     const int hflag = row_flag[r];
     const int hctx = row_ctx[r];
-    const int h_not_copy = !row_copy[r];
+    const int h_not_copy = row_flag[r] != 2;
     for (int c = 0; c < cols; ++c) {
       if (r == 0 && c == 0) continue;
       const int h_charge_id = (c == 0);
       const int h_charge_color = h_not_copy && (hflag == 0 || c == 0);
       const int v_charge_id = (r == 0);
       const int vflag = col_flag[c];
-      const int v_charge_color = !col_copy[c] && (vflag == 0 || r == 0);
+      const int v_charge_color = (col_flag[c] != 2) && (vflag == 0 || r == 0);
       int color_ctx = 0;
       int color_new_idx = 0;
       if (h_charge_color || v_charge_color) {

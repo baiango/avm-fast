@@ -51,6 +51,7 @@ typedef struct {
   unsigned long luma_filter_calls, chroma_filter_calls;
   unsigned long clipping_repairs, clipping_repair_calls;
   unsigned long clipping_repair_parallel;
+  unsigned long lfmt_calls, lfmt_aux_wakes, class_fus, class_workers;
   unsigned long band_iters, early_exits, early_exit_band[8];
   unsigned long fused_calls, plain_calls, dual_fused_calls;
   unsigned long class_err_calls, class_err_bo_calls, fold_calls;
@@ -193,6 +194,10 @@ static void ccso_prof_report(void) {
           "CCSO_PROF clipping repair %lu FUs in %lu calls (%lu LFMT)\n",
           p->clipping_repairs, p->clipping_repair_calls,
           p->clipping_repair_parallel);
+  fprintf(stderr,
+          "CCSO_PROF lfmt calls %lu aux_wakes %lu class_fus %lu class_workers "
+          "%lu\n",
+          p->lfmt_calls, p->lfmt_aux_wakes, p->class_fus, p->class_workers);
 }
 
 #define CCSO_PROF_START(var)                        \
@@ -228,6 +233,7 @@ typedef struct {
   ccso_lfmt_fn fn;
   void *arg;
   int worker;
+  int nthreads;
 } CcsoLfmtJob;
 
 static void ccso_lfmt_qos(void) {
@@ -240,7 +246,7 @@ static int ccso_lfmt_hook(void *arg1, void *arg2) {
   (void)arg2;
   ccso_lfmt_qos();
   CcsoLfmtJob *job = (CcsoLfmtJob *)arg1;
-  job->fn(job->arg, job->worker, job->ctx->lfmt_nthreads);
+  job->fn(job->arg, job->worker, job->nthreads);
   return 1;
 }
 
@@ -249,13 +255,38 @@ static void ccso_lfmt_init(CcsoCtx *ctx) {
   ctx->lfmt_nthreads = (n > 1 && ctx->lfmt_workers != NULL) ? n : 1;
 }
 
-static void ccso_lfmt_run(CcsoCtx *ctx, ccso_lfmt_fn fn, void *arg) {
-  const int nthreads = ctx->lfmt_nthreads;
+// Minimum pixels of useful work per participating worker for the
+// classification callbacks. Store-classes performs scalar class stores,
+// dual-qstep evaluates the SIMD classifier twice, and the non-fused path is
+// scalar, so their measured grain differs. The pool capacity is unchanged;
+// each dispatch simply wakes the number of workers justified by its work.
+#define CCSO_LFMT_GRAIN_STORE_CLASSES 16384
+#define CCSO_LFMT_GRAIN_DUAL 65536
+#define CCSO_LFMT_GRAIN_NONFUSED 32768
+#define CCSO_LFMT_GRAIN_FUSED 32768
+
+static int ccso_lfmt_cap_pixels(int nthreads, int64_t pixels, int64_t grain) {
+  int eff = (int)(pixels / grain);
+  if (eff < 1) eff = 1;
+  if (eff > nthreads) eff = nthreads;
+  return eff;
+}
+
+static void ccso_lfmt_run(CcsoCtx *ctx, ccso_lfmt_fn fn, void *arg,
+                          int max_threads) {
+  int nthreads = ctx->lfmt_nthreads;
   if (ctx->lfmt_threads_req <= 1 || nthreads <= 1 ||
-      ctx->lfmt_workers == NULL) {
+      ctx->lfmt_workers == NULL || max_threads <= 1) {
     fn(arg, 0, 1);
     return;
   }
+  if (max_threads < nthreads) nthreads = max_threads;
+  if (nthreads <= 1) {
+    fn(arg, 0, 1);
+    return;
+  }
+  g_ccso_prof.lfmt_calls++;
+  g_ccso_prof.lfmt_aux_wakes += (unsigned long)(nthreads - 1);
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   CcsoLfmtJob jobs[MAX_NUM_THREADS];
   for (int i = 0; i < nthreads; ++i) {
@@ -263,6 +294,7 @@ static void ccso_lfmt_run(CcsoCtx *ctx, ccso_lfmt_fn fn, void *arg) {
     jobs[i].fn = fn;
     jobs[i].arg = arg;
     jobs[i].worker = i;
+    jobs[i].nthreads = nthreads;
   }
   for (int i = 1; i < nthreads; ++i) {
     AVxWorker *const worker = &ctx->lfmt_workers[i - 1];
@@ -549,7 +581,21 @@ static void ccso_derive_src_info(AV2_COMMON *cm, CcsoCtx *ctx,
   g_ccso_prof.plain_calls++;
   ccso_lfmt_init(ctx);
   CcsoDeriveArg arg = { cm, ctx, xd };
-  ccso_lfmt_run(ctx, ccso_derive_src_info_rows, &arg);
+  const CcsoCtxCommon *const s = &ctx->ccso_cm;
+  const int64_t pixels = (int64_t)xd->plane[s->plane].dst.width *
+                         xd->plane[s->plane].dst.height;
+  const int cap =
+      ccso_lfmt_cap_pixels(ctx->lfmt_nthreads, pixels,
+                           CCSO_LFMT_GRAIN_NONFUSED);
+  g_ccso_prof.class_workers += (unsigned long)cap;
+  g_ccso_prof.class_fus +=
+      (unsigned long)(((xd->plane[s->plane].dst.width +
+                         (1 << s->log2_filter_unit_size_x) - 1) >>
+                        s->log2_filter_unit_size_x) *
+                      ((xd->plane[s->plane].dst.height +
+                         (1 << s->log2_filter_unit_size_y) - 1) >>
+                       s->log2_filter_unit_size_y));
+  ccso_lfmt_run(ctx, ccso_derive_src_info_rows, &arg, cap);
   CCSO_PROF_END(pt, derive_plain_us);
 }
 
@@ -1094,7 +1140,23 @@ static void ccso_derive_src_info_and_class_err(AV2_COMMON *cm, CcsoCtx *ctx,
   ccso_lfmt_init(ctx);
   CcsoFusedArg arg = { cm, ctx,       xd,       store_classes,
                        dual_qstep, max_band };
-  ccso_lfmt_run(ctx, ccso_derive_fused_rows, &arg);
+  const CcsoCtxCommon *const s = &ctx->ccso_cm;
+  const int64_t pixels = (int64_t)xd->plane[s->plane].dst.width *
+                         xd->plane[s->plane].dst.height;
+  const int64_t grain =
+      store_classes ? CCSO_LFMT_GRAIN_STORE_CLASSES
+                    : (dual_qstep >= 0 ? CCSO_LFMT_GRAIN_DUAL
+                                       : CCSO_LFMT_GRAIN_FUSED);
+  const int cap = ccso_lfmt_cap_pixels(ctx->lfmt_nthreads, pixels, grain);
+  g_ccso_prof.class_workers += (unsigned long)cap;
+  g_ccso_prof.class_fus +=
+      (unsigned long)(((xd->plane[s->plane].dst.width +
+                         (1 << s->log2_filter_unit_size_x) - 1) >>
+                        s->log2_filter_unit_size_x) *
+                      ((xd->plane[s->plane].dst.height +
+                         (1 << s->log2_filter_unit_size_y) - 1) >>
+                       s->log2_filter_unit_size_y));
+  ccso_lfmt_run(ctx, ccso_derive_fused_rows, &arg, cap);
   CCSO_PROF_END(pt, derive_fused_us);
 }
 
@@ -1233,7 +1295,8 @@ static void ccso_pre_compute_class_err_bo_fine(const AV2_COMMON *cm,
         CCSO_PADDING_SIZE,
   };
   ccso_lfmt_init(ctx);
-  ccso_lfmt_run(ctx, ccso_pre_compute_class_err_bo_fine_rows, &arg);
+  const int cap = AVMMAX(1, AVMMIN(ctx->lfmt_nthreads, num_rows));
+  ccso_lfmt_run(ctx, ccso_pre_compute_class_err_bo_fine_rows, &arg, cap);
 }
 
 // pre compute classes for band offset only option
@@ -1604,7 +1667,8 @@ static void ccso_filter_distortion(const AV2_COMMON *cm, CcsoCtx *ctx,
   arg.subsampling_y = subsampling_y;
   arg.max_val = (1 << cm->seq_params.bit_depth) - 1;
   ccso_lfmt_init(ctx);
-  const int nthreads = ctx->lfmt_nthreads;
+  int nthreads = ctx->lfmt_nthreads;
+  if (arg.num_fus > 0 && nthreads > arg.num_fus) nthreads = arg.num_fus;
   int64_t total_weight = 0;
   for (int fu = 0; fu < arg.num_fus; ++fu) {
     total_weight += ccso_filter_dist_fu_weight(&arg, fu);
@@ -1624,7 +1688,7 @@ static void ccso_filter_distortion(const AV2_COMMON *cm, CcsoCtx *ctx,
     next++;
     arg.starts[next] = arg.num_fus;
   }
-  ccso_lfmt_run(ctx, ccso_filter_distortion_rows, &arg);
+  ccso_lfmt_run(ctx, ccso_filter_distortion_rows, &arg, nthreads);
   uint64_t total = 0;
   for (int i = 0; i < nthreads; ++i) total += arg.totals[i];
   *total_distortion = total;
@@ -2038,9 +2102,10 @@ static void ccso_compute_unfiltered_dist_lfmt(
   arg.subsampling_x = xd->plane[plane].subsampling_x;
   arg.subsampling_y = xd->plane[plane].subsampling_y;
   ccso_lfmt_init(ctx);
-  ccso_lfmt_run(ctx, ccso_compute_unfiltered_dist_rows, &arg);
+  const int cap = AVMMAX(1, AVMMIN(ctx->lfmt_nthreads, arg.num_fus));
+  ccso_lfmt_run(ctx, ccso_compute_unfiltered_dist_rows, &arg, cap);
   uint64_t total = 0;
-  for (int i = 0; i < ctx->lfmt_nthreads; ++i) total += arg.totals[i];
+  for (int i = 0; i < cap; ++i) total += arg.totals[i];
   *total_distortion = total;
 }
 
@@ -2978,7 +3043,8 @@ static bool ccso_stats_distortion_training(const AV2_COMMON *cm, CcsoCtx *ctx,
     const bool use_parallel = ctx->lfmt_nthreads > 1 && repair_count >= 2 &&
                               repair_pixels >= 4096;
     if (use_parallel) {
-      ccso_lfmt_run(ctx, ccso_repair_clipped_rows, &arg);
+      const int cap = AVMMAX(1, AVMMIN(ctx->lfmt_nthreads, repair_count));
+      ccso_lfmt_run(ctx, ccso_repair_clipped_rows, &arg, cap);
       g_ccso_prof.clipping_repair_parallel++;
     } else {
       for (int i = 0; i < repair_count; ++i) ccso_repair_clipped_fu(&arg, i);
@@ -3730,7 +3796,8 @@ static void ccso_compute_rec_extrema_lfmt(
     arg.num_cols = (w + blk_size_x - 1) >> blk_log2_x;
     arg.max_val = max_val;
     ccso_lfmt_init(ctx);
-    ccso_lfmt_run(ctx, ccso_rec_extrema_rows, &arg);
+    const int cap = AVMMAX(1, AVMMIN(ctx->lfmt_nthreads, arg.num_rows));
+    ccso_lfmt_run(ctx, ccso_rec_extrema_rows, &arg, cap);
     lo = max_val;
     hi = 0;
     for (int fb = 0; fb < sb_count; ++fb) {
@@ -3970,7 +4037,8 @@ void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi, YV12_BUFFER_CONFIG *frame,
   const int jobs = ccso_apply_enqueue(&q, cm);
   if (jobs > 0) {
     ccso_lfmt_init(ctx);
-    ccso_lfmt_run(ctx, ccso_apply_rows_lfmt, &q);
+    const int cap = AVMMAX(1, AVMMIN(ctx->lfmt_nthreads, jobs));
+    ccso_lfmt_run(ctx, ccso_apply_rows_lfmt, &q, cap);
   }
 #if CONFIG_MULTITHREAD
   pthread_mutex_destroy(&q.job_mutex);

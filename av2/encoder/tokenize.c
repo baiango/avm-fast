@@ -189,6 +189,124 @@ static void get_palette_params(const MACROBLOCK *const x, int plane,
                            &params->plane_height, &params->rows, &params->cols);
 }
 
+// Price both directions of a palette color map with a single pixel walk.
+// Used when both block dimensions are below 64, where the direction is chosen
+// by rate. The context of a pixel depends only on the map and its position, so
+// each pixel's context price is computed once and added to whichever
+// direction(s) signal it explicitly.
+static void cost_color_map_both_dirs(const Av2ColorMapParam *param, int *cost0,
+                                     int *cost1) {
+  const uint8_t *const color_map = param->color_map;
+  const ColorCost color_cost = param->color_cost;
+  const IdentityRowCost identity_row_cost = param->identity_row_cost;
+  const int stride = param->plane_width;
+  const int rows = param->rows;
+  const int cols = param->cols;
+  const int palette_size_idx = param->n_colors - PALETTE_MIN_SIZE;
+  const int dir_cost = av2_cost_literal(1);
+  int dir0 = dir_cost;
+  int dir1 = dir_cost;
+
+  uint8_t row_flag[64], col_flag[64];
+  uint8_t row_copy[64], col_copy[64];
+  uint8_t row_ctx[64], col_ctx[64];
+  assert(rows <= 64 && cols <= 64);
+
+  // Horizontal lines (direction 0): classify row copies and constant rows.
+  for (int r = 0; r < rows; ++r) {
+    const uint8_t *const row = color_map + r * stride;
+    int copy = 0;
+    if (r > 0) {
+      const uint8_t *const prev = row - stride;
+      copy = 1;
+      for (int c = 0; c < cols; ++c) {
+        if (prev[c] != row[c]) {
+          copy = 0;
+          break;
+        }
+      }
+    }
+    int flag;
+    if (copy) {
+      flag = 2;
+    } else {
+      flag = 1;
+      for (int c = 1; c < cols; ++c) {
+        if (row[c - 1] != row[c]) {
+          flag = 0;
+          break;
+        }
+      }
+    }
+    row_copy[r] = (uint8_t)copy;
+    row_flag[r] = (uint8_t)flag;
+    row_ctx[r] = (uint8_t)(r == 0 ? 3 : row_flag[r - 1]);
+  }
+
+  // Vertical lines (direction 1): classify column copies and constant columns.
+  for (int c = 0; c < cols; ++c) {
+    int copy = 0;
+    if (c > 0) {
+      copy = 1;
+      for (int r = 0; r < rows; ++r) {
+        if (color_map[r * stride + c - 1] != color_map[r * stride + c]) {
+          copy = 0;
+          break;
+        }
+      }
+    }
+    int flag;
+    if (copy) {
+      flag = 2;
+    } else {
+      flag = 1;
+      for (int r = 1; r < rows; ++r) {
+        if (color_map[(r - 1) * stride + c] != color_map[r * stride + c]) {
+          flag = 0;
+          break;
+        }
+      }
+    }
+    col_copy[c] = (uint8_t)copy;
+    col_flag[c] = (uint8_t)flag;
+    col_ctx[c] = (uint8_t)(c == 0 ? 3 : col_flag[c - 1]);
+  }
+
+  // Origin: identity-row flag only, no color symbol price.
+  dir0 += (*identity_row_cost)[3][row_flag[0]];
+  dir1 += (*identity_row_cost)[3][col_flag[0]];
+
+  for (int r = 0; r < rows; ++r) {
+    const int hflag = row_flag[r];
+    const int hctx = row_ctx[r];
+    const int h_not_copy = !row_copy[r];
+    for (int c = 0; c < cols; ++c) {
+      if (r == 0 && c == 0) continue;
+      const int h_charge_id = (c == 0);
+      const int h_charge_color = h_not_copy && (hflag == 0 || c == 0);
+      const int v_charge_id = (r == 0);
+      const int vflag = col_flag[c];
+      const int v_charge_color = !col_copy[c] && (vflag == 0 || r == 0);
+      int color_ctx = 0;
+      int color_new_idx = 0;
+      if (h_charge_color || v_charge_color) {
+        uint8_t color_order[PALETTE_MAX_SIZE];
+        color_ctx = av2_get_palette_color_index_context(
+            color_map, stride, r, c, color_order, &color_new_idx);
+        assert(color_new_idx >= 0 && color_new_idx < param->n_colors);
+      }
+      if (h_charge_id) dir0 += (*identity_row_cost)[hctx][hflag];
+      if (h_charge_color)
+        dir0 += (*color_cost)[palette_size_idx][color_ctx][color_new_idx];
+      if (v_charge_id) dir1 += (*identity_row_cost)[col_ctx[c]][vflag];
+      if (v_charge_color)
+        dir1 += (*color_cost)[palette_size_idx][color_ctx][color_new_idx];
+    }
+  }
+  *cost0 = dir0;
+  *cost1 = dir1;
+}
+
 // TODO(any): Remove this function
 static void get_color_map_params(const MACROBLOCK *const x, int plane,
                                  BLOCK_SIZE bsize, TX_SIZE tx_size,
@@ -208,12 +326,12 @@ int av2_cost_color_map(const MACROBLOCK *const x, int plane, BLOCK_SIZE bsize,
   Av2ColorMapParam color_map_params;
   get_color_map_params(x, plane, bsize, tx_size, type, &color_map_params);
 
-  int dir0 =
-      cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
-  int dir1 =
-      cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 1);
+  int dir0, dir1;
   if (color_map_params.plane_width < 64 && color_map_params.plane_height < 64) {
+    cost_color_map_both_dirs(&color_map_params, &dir0, &dir1);
   } else {
+    dir0 = cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
+    dir1 = cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 1);
     dir1 = dir0;
   }
   return AVMMIN(dir0, dir1);
@@ -226,14 +344,16 @@ void av2_tokenize_color_map(const MACROBLOCK *const x, int plane,
   assert(plane == 0 || plane == 1);
   Av2ColorMapParam color_map_params;
   get_color_map_params(x, plane, bsize, tx_size, type, &color_map_params);
-  int cost_dir0 =
-      cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
-  int cost_dir1 =
-      cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 1);
+  int cost_dir0, cost_dir1;
   int direction;
   if (color_map_params.plane_width < 64 && color_map_params.plane_height < 64) {
+    cost_color_map_both_dirs(&color_map_params, &cost_dir0, &cost_dir1);
     direction = (cost_dir0 < cost_dir1) ? 0 : 1;
   } else {
+    cost_dir0 =
+        cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 0);
+    cost_dir1 =
+        cost_and_tokenize_map(&color_map_params, NULL, plane, 1, 0, NULL, 1);
     direction = 0;
   }
   cost_and_tokenize_map(&color_map_params, t, plane, 0, allow_update_cdf,

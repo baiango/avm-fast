@@ -66,6 +66,17 @@ static AVM_INLINE void rst_vector_clear(Vector *vector) {
 #define WIENERNS_B_SIZE (WIENERNS_MAX_CLASSES * WIENERNS_TAPS_MAX)
 #define WIENERNS_TMPBUF_SIZE (WIENERNS_R_SIZE + WIENERNS_B_SIZE + 1)
 
+// Per-worker private-plane halo interval metadata, placed on its own
+// 128-byte-strided record so first-touch interval updates from adjacent
+// workers do not share a cache line.
+#define LFMT_DGD_MAX_INTERVALS 64
+typedef struct LfmtDgdMeta {
+  int niv;
+  int iv[LFMT_DGD_MAX_INTERVALS][2];
+} LfmtDgdMeta;
+#define LFMT_DGD_META_STRIDE \
+  ((size_t)ALIGN_POWER_OF_TWO((int)sizeof(LfmtDgdMeta), 7))
+
 typedef int64_t (*sse_part_extractor_type)(const YV12_BUFFER_CONFIG *a,
                                            const YV12_BUFFER_CONFIG *b,
                                            int hstart, int width, int vstart,
@@ -196,6 +207,8 @@ typedef struct {
   struct LfmtUnit *lfmt_units;
   int lfmt_units_cap;
   int lfmt_num_units;
+  int (*lfmt_gather_spans)[2];
+  int lfmt_gather_spans_cap;
   // Reused work-prefix and per-slot results for the frame-filter cost pass.
   int64_t *lfmt_cost_prefix;
   int lfmt_cost_prefix_cap;
@@ -215,11 +228,15 @@ typedef struct {
   uint16_t **lfmt_dgd_alloc;
   // Per-worker disjoint initialized row intervals of the private plane, in
   // image rows. Intervals are non-overlapping, sorted and stored as [lo, hi)
-  // pairs; rows outside them have not been populated.
-  int *lfmt_dgd_iv;
-  int *lfmt_dgd_niv;
+  // pairs; rows outside them have not been populated. Each worker's mutable
+  // metadata lives in its own 128-byte-strided record.
+  LfmtDgdMeta *lfmt_dgd_meta;
   size_t lfmt_dgd_alloc_size;
-  int lfmt_dgd_plane;
+  int lfmt_dgd_alloc_slots;
+  int *lfmt_dgd_slot_plane;
+  // Per-worker linear-solver temporary storage for fused frame-filter fits.
+  double *lfmt_solve_tmpbuf;
+  size_t lfmt_solve_tmpbuf_stride;
   // Filter input override used by per-worker scratch contexts (NULL => the
   // shared reconstructed frame).
   uint16_t *filter_src;
@@ -280,7 +297,12 @@ typedef struct LfmtUnit {
 typedef enum {
   LFMT_KIND_GATHER_STATS = 0,
   LFMT_KIND_FRAME_FILTER_COST = 1,
+  LFMT_KIND_NONE_BASELINE = 2,
+  LFMT_KIND_CLASS_COLLAPSE = 3,
+  LFMT_KIND_WEIGHTED_SUM = 4,
 } LfmtKind;
+
+typedef struct RstUnitStats RstUnitStats;
 
 typedef struct {
   int num_feat;
@@ -308,6 +330,27 @@ typedef struct LfmtJob {
   const int64_t *cost_prefix;
   int64_t cost_total_weight;
   LfmtUnitCost *cost_unit_results;
+  // Class-collapse pass.
+  RstUnitStats *collapse_stats;
+  int collapse_num_units;
+  int collapse_num_stats_classes;
+  int collapse_target_classes;
+  int collapse_num_feat;
+  const uint8_t *collapse_converter;
+  // Weighted statistics accumulation pass.
+  const RstUnitStats *sum_units;
+  int sum_num_units;
+  RstUnitStats *sum_out;
+  int sum_num_classes;
+  int sum_num_feat;
+  // Fused class solve on the accumulation team (NULL => accumulation only).
+  WienerNonsepInfo *solve_filter;
+  const WienerNonsepInfo *solve_seed;
+  double *solve_tmpbufs;
+  size_t solve_tmpbuf_stride;
+  // Statistics-gather ranges: each ticket claims one bounded-weight range.
+  const int (*gather_spans)[2];
+  int num_gather_spans;
   // Statistics-gather work stealing: units are immutable and each writes its
   // own stats slot, so workers pull batches from this cursor in any order.
   DECLARE_ALIGNED(128, int, next_unit);
@@ -327,7 +370,7 @@ static AVM_INLINE RestSearchCtxt *lfmt_scratch_slot(const LfmtJob *job,
 }
 
 // RU statistics for solving Wiener filters.
-typedef struct RstUnitStats {
+struct RstUnitStats {
   double A[WIENERNS_R_SIZE];
   double b[WIENERNS_B_SIZE];
   double weight;  // Importance of this stat in the frame.
@@ -338,7 +381,7 @@ typedef struct RstUnitStats {
   int ru_idx;                                     // debug.
   int ru_idx_in_tile;                             // debug.
   int plane;                                      // debug.
-} RstUnitStats;
+};
 
 // Evaluates d = sse - 2 b^T f + f^T A f from the normal equations with the
 // candidate taps, normalized to pixel-squared units.
@@ -3431,21 +3474,13 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
   scratch->wienerns_bank.filter[0].num_classes =
       job->base->wienerns_bank.filter[0].num_classes;
 
-  const int num_units = job->num_units;
-  const int active = job->nthreads;
+  const int num_spans = job->num_gather_spans;
   for (;;) {
-    const int pos = __atomic_load_n(&job->next_unit, __ATOMIC_RELAXED);
-    if (pos >= num_units) break;
-    const int remaining = num_units - pos;
-    // Claim a batch proportional to the remaining units per worker while the
-    // picture is still large, then shrink to single units so the tail is
-    // balanced at one-unit granularity.
-    const int batch =
-        remaining > 2 * active ? (remaining + 2 * active - 1) / (2 * active) : 1;
-    const int begin =
-        __atomic_fetch_add(&job->next_unit, batch, __ATOMIC_RELAXED);
-    if (begin >= num_units) break;
-    const int end = AVMMIN(begin + batch, num_units);
+    const int ticket =
+        __atomic_fetch_add(&job->next_unit, 1, __ATOMIC_RELAXED);
+    if (ticket >= num_spans) break;
+    const int begin = job->gather_spans[ticket][0];
+    const int end = job->gather_spans[ticket][1];
     for (int i = begin; i < end; ++i) {
       const LfmtUnit *unit = &job->units[i];
       scratch->tile_rect = unit->tile_rect;
@@ -3462,7 +3497,7 @@ static int lfmt_worker_hook(void *arg1, void *arg2) {
 
 // Enumerates every RU of the current plane in bitstream order and records the
 // information needed to process it independently. Returns the unit count.
-static int lfmt_collect_units(RestSearchCtxt *rsc) {
+static int lfmt_collect_units_ex(RestSearchCtxt *rsc, int sort_by_work) {
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
   const int needed = rest_tiles_in_plane(cm, rsc->plane);
   if (needed > rsc->lfmt_units_cap) {
@@ -3475,11 +3510,124 @@ static int lfmt_collect_units(RestSearchCtxt *rsc) {
   rsc->lfmt_num_units = 0;
   process_by_rutile(rsc, lfmt_collect_visitor);
   assert(rsc->lfmt_num_units == needed);
-  if (rsc->lfmt_num_units > 1) {
+  if (sort_by_work && rsc->lfmt_num_units > 1) {
     qsort(rsc->lfmt_units, rsc->lfmt_num_units, sizeof(*rsc->lfmt_units),
           lfmt_unit_work_cmp);
   }
   return rsc->lfmt_num_units;
+}
+
+static int lfmt_collect_units(RestSearchCtxt *rsc) {
+  return lfmt_collect_units_ex(rsc, 1);
+}
+
+// RESTORE_NONE baseline pass: every unit's SSE is a pure read of the source
+// and reconstructed frame, written to the unit's own rusi slot. Workers claim
+// whole-plane batches; the caller then replays tile totals and end state in
+// the same order as process_rd_by_rutile().
+static int lfmt_none_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  RestSearchCtxt *rsc = job->base;
+  assert(job->kind == LFMT_KIND_NONE_BASELINE);
+  const int num_units = job->num_units;
+  const int active = job->nthreads;
+  for (;;) {
+    const int pos = __atomic_load_n(&job->next_unit, __ATOMIC_RELAXED);
+    if (pos >= num_units) break;
+    const int remaining = num_units - pos;
+    const int batch =
+        remaining > 2 * active ? (remaining + 2 * active - 1) / (2 * active) : 1;
+    const int begin =
+        __atomic_fetch_add(&job->next_unit, batch, __ATOMIC_RELAXED);
+    if (begin >= num_units) break;
+    const int end = AVMMIN(begin + batch, num_units);
+    for (int i = begin; i < end; ++i) {
+      const LfmtUnit *unit = &job->units[i];
+      RestUnitSearchInfo *rusi = &rsc->rusi[unit->rest_unit_idx];
+      if (rusi->bru_unit_skipped) {
+        rusi->sse[RESTORE_NONE] = 0;
+        continue;
+      }
+      rusi->sse[RESTORE_NONE] = sse_restoration_unit(
+          &unit->limits, rsc->src, &rsc->cm->cur_frame->buf, rsc->plane);
+    }
+  }
+  return 1;
+}
+
+static double process_rd_norestore_mt(RestSearchCtxt *rsc) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  lfmt_collect_units_ex(rsc, 0);
+  const int num_units = rsc->lfmt_num_units;
+  if (num_units < 2 || rsc->lfmt_nthreads < 2)
+    return process_rd_by_rutile(rsc, search_norestore_visitor);
+  const int active = AVMMIN(rsc->lfmt_nthreads, num_units);
+  assert(active >= 1 && active <= MAX_NUM_THREADS);
+
+  LfmtJob job;
+  memset(&job, 0, sizeof(job));
+  job.units = rsc->lfmt_units;
+  job.num_units = num_units;
+  job.nthreads = active;
+  job.kind = LFMT_KIND_NONE_BASELINE;
+  job.base = rsc;
+  job.next_unit = 0;
+
+  LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+  for (int i = 0; i < active; ++i) {
+    wctx[i].job = &job;
+    wctx[i].worker_idx = i;
+  }
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    worker->hook = lfmt_none_worker_hook;
+    worker->data1 = &wctx[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  lfmt_none_worker_hook(&wctx[0], NULL);
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    if (!winterface->sync(worker)) {
+      assert(0 && "AV2_LFMT worker failed");
+    }
+  }
+
+  // Replay the serial tile walk: reset/bank state per tile, add each unit's
+  // precomputed SSE in order, and accumulate the tile totals.
+  int64_t total_bits = 0;
+  int64_t total_sse = 0;
+  int unit_pos = 0;
+  int processed = 0;
+  for (int tile_row = 0; tile_row < rsc->cm->tiles.rows; ++tile_row) {
+    for (int tile_col = 0; tile_col < rsc->cm->tiles.cols; ++tile_col) {
+      reset_rsc(rsc);
+      rsc_on_tile(rsc, processed, tile_row, tile_col);
+      const AV2PixelRect tile_rect = rsc->tile_rect;
+      int tile_units = 0;
+      while (unit_pos < num_units) {
+        const LfmtUnit *unit = &job.units[unit_pos];
+        if (unit->tile_rect.top != tile_rect.top ||
+            unit->tile_rect.left != tile_rect.left ||
+            unit->tile_rect.bottom != tile_rect.bottom ||
+            unit->tile_rect.right != tile_rect.right)
+          break;
+        rsc->sse += rsc->rusi[unit->rest_unit_idx].sse[RESTORE_NONE];
+        ++unit_pos;
+        ++tile_units;
+      }
+      processed += tile_units;
+      total_bits += rsc->bits;
+      total_sse += rsc->sse;
+    }
+  }
+  assert(unit_pos == num_units);
+  return RDCOST_DBL_WITH_NATIVE_BD_DIST(rsc->x->rdmult, total_bits >> 4,
+                                        total_sse,
+                                        rsc->cm->seq_params.bit_depth);
 }
 
 // Copies rows [y_lo, y_hi) of the reconstructed plane into worker `idx`'s
@@ -3507,7 +3655,12 @@ static void lfmt_copy_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
 // reassignment never copies the gap between bands. The restoration filters
 // restore every halo row they overwrite in place, so populated rows stay valid
 // across passes.
-#define LFMT_DGD_MAX_INTERVALS 64
+static AVM_INLINE LfmtDgdMeta *lfmt_dgd_meta_slot(const RestSearchCtxt *rsc,
+                                                  int idx) {
+  return (LfmtDgdMeta *)((uint8_t *)rsc->lfmt_dgd_meta +
+                         (size_t)idx * LFMT_DGD_META_STRIDE);
+}
+
 static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
                                  int y_hi) {
   const int margin = RESTORATION_BORDER_HORZ;
@@ -3515,8 +3668,9 @@ static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
   if (y_lo < -margin) y_lo = -margin;
   if (y_hi > rsc->plane_height + margin) y_hi = rsc->plane_height + margin;
   if (y_lo >= y_hi) return;
-  int (*iv)[2] = &rsc->lfmt_dgd_iv[(size_t)idx * LFMT_DGD_MAX_INTERVALS];
-  int n = rsc->lfmt_dgd_niv[idx];
+  LfmtDgdMeta *meta = lfmt_dgd_meta_slot(rsc, idx);
+  int(*iv)[2] = meta->iv;
+  int n = meta->niv;
   assert(n >= 0 && n <= LFMT_DGD_MAX_INTERVALS);
   int cur = y_lo;
   int k = 0;
@@ -3557,46 +3711,68 @@ static void lfmt_ensure_dgd_rows(RestSearchCtxt *rsc, int idx, int y_lo,
     ++out_n;
     ++i;
   }
-  assert(out_n <= LFMT_DGD_MAX_INTERVALS);
+  if (out_n > LFMT_DGD_MAX_INTERVALS) {
+    // Overflow fallback: replace the interval list with the whole plane.
+    const int full_lo = -margin;
+    const int full_hi = rsc->plane_height + margin;
+    lfmt_copy_dgd_rows(rsc, idx, full_lo, full_hi);
+    meta->niv = 1;
+    meta->iv[0][0] = full_lo;
+    meta->iv[0][1] = full_hi;
+    return;
+  }
   memcpy(iv, tmp, (size_t)out_n * sizeof(*iv));
-  rsc->lfmt_dgd_niv[idx] = out_n;
+  meta->niv = out_n;
 }
 
-// Allocates per-worker copies of the current plane of the reconstructed frame.
-// The pixel copy itself is deferred to each worker's first use. Capacity is
-// kept across planes and reused whenever it is large enough.
-static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc) {
-  if (rsc->lfmt_dgd_plane == rsc->plane) return;
+// Allocates per-worker copies of the current plane of the reconstructed frame
+// for the active cost participants only. The pixel copy itself is deferred to
+// each worker's first use. Capacity is kept across planes and reused whenever
+// it is large enough; growth while the plane is unchanged reallocates and
+// resets the stale intervals.
+static void lfmt_prepare_dgd_copies(RestSearchCtxt *rsc, int active) {
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
-  const int nthreads = rsc->lfmt_nthreads;
+  assert(active >= 1 && active <= rsc->lfmt_nthreads);
   const int margin = RESTORATION_BORDER_HORZ;
   const int stride = rsc->dgd_stride;
-  const int width = rsc->plane_width;
   const int height = rsc->plane_height;
   const size_t alloc_size =
       (size_t)(height + 2 * margin) * stride * sizeof(uint16_t);
 
   if (alloc_size > rsc->lfmt_dgd_alloc_size) {
-    for (int i = 0; i < nthreads; ++i) {
+    for (int i = 0; i < rsc->lfmt_dgd_alloc_slots; ++i) {
       avm_free(rsc->lfmt_dgd_alloc[i]);
       rsc->lfmt_dgd_alloc[i] = NULL;
       rsc->lfmt_dgd[i] = NULL;
-      uint16_t *alloc;
-      CHECK_MEM_ERROR(cm, alloc, avm_malloc(alloc_size));
-      rsc->lfmt_dgd_alloc[i] = alloc;
+      lfmt_dgd_meta_slot(rsc, i)->niv = 0;
+      rsc->lfmt_dgd_slot_plane[i] = -1;
     }
+    rsc->lfmt_dgd_alloc_slots = 0;
     rsc->lfmt_dgd_alloc_size = alloc_size;
   }
-  for (int i = 0; i < nthreads; ++i) {
-    rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
-    rsc->lfmt_dgd_niv[i] = 0;
+  for (int i = rsc->lfmt_dgd_alloc_slots; i < active; ++i) {
+    uint16_t *alloc = NULL;
+    CHECK_MEM_ERROR(cm, alloc, avm_malloc(rsc->lfmt_dgd_alloc_size));
+    rsc->lfmt_dgd_alloc[i] = alloc;
+    rsc->lfmt_dgd[i] = NULL;
+    lfmt_dgd_meta_slot(rsc, i)->niv = 0;
+    rsc->lfmt_dgd_slot_plane[i] = -1;
+    rsc->lfmt_dgd_alloc_slots = i + 1;
   }
-  rsc->lfmt_dgd_plane = rsc->plane;
+  for (int i = 0; i < active; ++i) {
+    if (rsc->lfmt_dgd_slot_plane[i] != rsc->plane) {
+      assert(rsc->lfmt_dgd_alloc[i] != NULL);
+      rsc->lfmt_dgd[i] = rsc->lfmt_dgd_alloc[i] + margin * stride + margin;
+      lfmt_dgd_meta_slot(rsc, i)->niv = 0;
+      rsc->lfmt_dgd_slot_plane[i] = rsc->plane;
+    }
+  }
 }
 
-// Runs the WienerNS statistics gathering pass over the collected units. Each
-// worker writes the stats slot of its own RU (bitstream order), so the result
-// is identical to the serial pass.
+// Budget gather launches by non-skipped work: a sparse BRU picture should not
+// wake a full team for a handful of units. Skipped slots are still populated
+// by the single caller lane when the total useful weight is zero.
+#define LFMT_GATHER_MIN_PIXELS_PER_WORKER (8 * 1024)
 static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   const int nthreads = rsc->lfmt_nthreads;
@@ -3613,12 +3789,80 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
   job.scratch = rsc->lfmt_scratch;
   job.rlbs = rsc->lfmt_rlbs;
 
-  // Each unit writes its own stats slot; an empty partition adds nothing, so
-  // skip workers that would receive no units (and their rendezvous).
-  const int active = AVMMIN(nthreads, job.num_units);
+  // Each unit writes its own stats slot. Budget active lanes from the summed
+  // non-skipped work weight and a minimum useful grain; the caller still runs
+  // the hook when no worker is launched so every skipped slot is initialized.
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  const int64_t grain =
+      (int64_t)LFMT_GATHER_MIN_PIXELS_PER_WORKER * nsfilter_params->ncoeffs;
+  int64_t total_work = 0;
+  for (int i = 0; i < job.num_units; ++i) {
+    if (job.units[i].work_weight > 0) total_work += job.units[i].work_weight;
+  }
+  int active = total_work > 0 ? (int)((total_work + grain - 1) / grain) : 1;
+  if (active < 1) active = 1;
+  if (active > nthreads) active = nthreads;
+  if (active > job.num_units) active = job.num_units;
   assert(active >= 1);
   job.nthreads = active;
   job.next_unit = 0;
+
+  // Precompute contiguous ranges of bounded accumulated work. Single units
+  // heavier than the bound become indivisible outlier ranges of their own.
+  AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
+  if (job.num_units > rsc->lfmt_gather_spans_cap) {
+    int(*spans)[2];
+    CHECK_MEM_ERROR(cm, spans,
+                    avm_malloc((size_t)job.num_units * sizeof(*spans)));
+    avm_free(rsc->lfmt_gather_spans);
+    rsc->lfmt_gather_spans = spans;
+    rsc->lfmt_gather_spans_cap = job.num_units;
+  }
+  const int64_t target =
+      total_work > 0 ? AVMMAX((int64_t)1, total_work / (3 * active)) : 1;
+  int num_spans = 0;
+  int span_start = 0;
+  int64_t span_weight = 0;
+  for (int i = 0; i < job.num_units; ++i) {
+    const int64_t w = job.units[i].work_weight;
+    if (i == span_start) {
+      if (w > target) {
+        rsc->lfmt_gather_spans[num_spans][0] = i;
+        rsc->lfmt_gather_spans[num_spans][1] = i + 1;
+        ++num_spans;
+        span_start = i + 1;
+        span_weight = 0;
+      } else {
+        span_weight = w;
+      }
+    } else if (w > target) {
+      rsc->lfmt_gather_spans[num_spans][0] = span_start;
+      rsc->lfmt_gather_spans[num_spans][1] = i;
+      ++num_spans;
+      rsc->lfmt_gather_spans[num_spans][0] = i;
+      rsc->lfmt_gather_spans[num_spans][1] = i + 1;
+      ++num_spans;
+      span_start = i + 1;
+      span_weight = 0;
+    } else if (span_weight + w > target) {
+      rsc->lfmt_gather_spans[num_spans][0] = span_start;
+      rsc->lfmt_gather_spans[num_spans][1] = i;
+      ++num_spans;
+      span_start = i;
+      span_weight = w;
+    } else {
+      span_weight += w;
+    }
+  }
+  if (span_start < job.num_units) {
+    rsc->lfmt_gather_spans[num_spans][0] = span_start;
+    rsc->lfmt_gather_spans[num_spans][1] = job.num_units;
+    ++num_spans;
+  }
+  assert(num_spans >= 1 && num_spans <= job.num_units);
+  job.gather_spans = rsc->lfmt_gather_spans;
+  job.num_gather_spans = num_spans;
 
   // Pre-size the stats vector: each worker writes the slot belonging to its
   // RU (by bitstream order), so no concurrent push_back is needed.
@@ -3669,6 +3913,8 @@ static double search_rest_type(RestSearchCtxt *rsc, RestorationType rtype) {
     search_switchable_visitor
   };
 
+  if (rtype == RESTORE_NONE && rsc->lfmt_nthreads > 1)
+    return process_rd_norestore_mt(rsc);
   if (funs[rtype])
     return process_rd_by_rutile(rsc, funs[rtype]);
   else
@@ -3795,6 +4041,29 @@ static void collapse_stats_to_target_classes(int target_classes,
   unit_stats->num_stats_classes = target_classes;
 }
 
+#define LFMT_COLLAPSE_MIN_BYTES_PER_WORKER (256 * 1024)
+
+static int lfmt_collapse_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  const int idx = wctx->worker_idx;
+  const int num_units = job->collapse_num_units;
+  const int active = job->nthreads;
+  const int begin = (int)(((int64_t)num_units * idx) / active);
+  const int end = (int)(((int64_t)num_units * (idx + 1)) / active);
+  for (int i = begin; i < end; ++i) {
+    assert(job->collapse_stats[i].num_stats_classes ==
+           job->collapse_num_stats_classes);
+    collapse_stats_to_target_classes(job->collapse_target_classes,
+                                     job->collapse_converter,
+                                     job->collapse_num_feat,
+                                     &job->collapse_stats[i]);
+  }
+  return 1;
+}
+
 // Initial set of stats are determined using num_stats_classes classes. This
 // routine collapses the initial set of stats to num_target_classes for
 // downstream use.
@@ -3805,11 +4074,59 @@ static void collapse_all_stats(RestSearchCtxt *rsc, int num_stats_classes,
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
   const int num_feat = nsfilter_params->ncoeffs;
-  VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
-    RstUnitStats *unit_stats_ptr = (RstUnitStats *)unit_stats.pointer;
-    assert(unit_stats_ptr->num_stats_classes == num_stats_classes);
+  RstUnitStats *stats = (RstUnitStats *)rsc->wienerns_stats->data;
+  const int num_units = (int)rsc->wienerns_stats->size;
+  // Matrix bytes rewritten by this transition: copy/zero of the target
+  // classes plus one addition pass per source class.
+  const int64_t matrix_bytes =
+      (int64_t)num_units *
+      (num_stats_classes + num_target_classes) * num_feat * num_feat *
+      (int64_t)sizeof(double);
+  if (rsc->lfmt_nthreads > 1 && num_units > 1) {
+    int active = (int)((matrix_bytes + LFMT_COLLAPSE_MIN_BYTES_PER_WORKER - 1) /
+                       LFMT_COLLAPSE_MIN_BYTES_PER_WORKER);
+    if (active < 1) active = 1;
+    if (active > rsc->lfmt_nthreads) active = rsc->lfmt_nthreads;
+    if (active > num_units) active = num_units;
+    if (active > 1) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      LfmtJob job;
+      memset(&job, 0, sizeof(job));
+      job.kind = LFMT_KIND_CLASS_COLLAPSE;
+      job.base = rsc;
+      job.nthreads = active;
+      job.collapse_stats = stats;
+      job.collapse_num_units = num_units;
+      job.collapse_num_stats_classes = num_stats_classes;
+      job.collapse_target_classes = num_target_classes;
+      job.collapse_num_feat = num_feat;
+      job.collapse_converter = class_converter;
+      LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+      for (int i = 0; i < active; ++i) {
+        wctx[i].job = &job;
+        wctx[i].worker_idx = i;
+      }
+      for (int i = 1; i < active; ++i) {
+        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+        worker->hook = lfmt_collapse_worker_hook;
+        worker->data1 = &wctx[i];
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      lfmt_collapse_worker_hook(&wctx[0], NULL);
+      for (int i = 1; i < active; ++i) {
+        AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+        if (!winterface->sync(worker)) {
+          assert(0 && "AV2_LFMT worker failed");
+        }
+      }
+      return;
+    }
+  }
+  for (int i = 0; i < num_units; ++i) {
+    assert(stats[i].num_stats_classes == num_stats_classes);
     collapse_stats_to_target_classes(num_target_classes, class_converter,
-                                     num_feat, unit_stats_ptr);
+                                     num_feat, &stats[i]);
   }
 }
 
@@ -3834,9 +4151,171 @@ static int count_classes_with_no_pixels(const RestSearchCtxt *rsc) {
   return unoccupied;
 }
 
+#define LFMT_WEIGHTED_SUM_MIN_BYTES (256 * 1024)
+
+static int lfmt_weighted_sum_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  const int idx = wctx->worker_idx;
+  const int active = job->nthreads;
+  const int num_classes = job->sum_num_classes;
+  const int num_feat = job->sum_num_feat;
+  const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
+  const int stride_b = WIENERNS_TAPS_MAX;
+  const int c_begin = (num_classes * idx) / active;
+  const int c_end = (num_classes * (idx + 1)) / active;
+  RstUnitStats *sum_stats = job->sum_out;
+  const int do_globals = idx == 0;
+  for (int ui = 0; ui < job->sum_num_units; ++ui) {
+    const RstUnitStats *unit_stat = &job->sum_units[ui];
+    const double weight = unit_stat->weight;
+    // Unit weight 1 (RU_ON_WEIGHT) needs no multiplication. Keep the exact
+    // per-entry addition order of the serial loop for every class range.
+    if (weight == 1.0 && unit_stat->real_sse <= ((int64_t)1 << 53)) {
+      if (do_globals) {
+        sum_stats->real_sse += unit_stat->real_sse;
+        sum_stats->weight += 1.0;
+      }
+      for (int c_id = c_begin; c_id < c_end; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += unit_A[row + l];
+          }
+        }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += count;
+      }
+    } else {
+      if (do_globals) {
+        sum_stats->real_sse += (int64_t)(weight * unit_stat->real_sse);
+        sum_stats->weight += weight;
+      }
+      for (int c_id = c_begin; c_id < c_end; ++c_id) {
+        const int count = unit_stat->num_pixels_in_class[c_id];
+        if (count == 0) continue;
+        const double *unit_A = unit_stat->A + c_id * stride_A;
+        double *sum_A = sum_stats->A + c_id * stride_A;
+        const double *unit_b = unit_stat->b + c_id * stride_b;
+        double *sum_b = sum_stats->b + c_id * stride_b;
+        for (int k = 0; k < num_feat; ++k) {
+          const int row = k * num_feat;
+          for (int l = 0; l <= k; ++l) {
+            sum_A[row + l] += weight * unit_A[row + l];
+          }
+        }
+        for (int i = 0; i < num_feat; ++i) {
+          sum_b[i] += weight * unit_b[i];
+        }
+        sum_stats->num_pixels_in_class[c_id] += (int)(weight * count);
+      }
+    }
+  }
+  for (int c_id = c_begin; c_id < c_end; ++c_id) {
+    double *sum_A = sum_stats->A + c_id * stride_A;
+    for (int k = 0; k < num_feat; ++k) {
+      for (int l = k + 1; l < num_feat; ++l) {
+        sum_A[k * num_feat + l] = sum_A[l * num_feat + k];
+      }
+    }
+  }
+  if (job->solve_filter != NULL) {
+    const RestSearchCtxt *base = job->base;
+    const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+        base->cm->quant_params.base_qindex, base->plane != AVM_PLANE_Y);
+    WienerNonsepInfo private_filter = *job->solve_seed;
+    double *tmpbuf =
+        job->solve_tmpbufs + (size_t)idx * job->solve_tmpbuf_stride;
+    // Each class uses only its own A/b slices and taps; classes in this
+    // worker's range solve in the same order as the serial loop.
+    for (int c_id = c_begin; c_id < c_end; ++c_id) {
+      const int linsolve_successful =
+          compute_wienerns_filter_select_master_basic(
+              base, &private_filter, c_id, num_feat,
+              nsfilter_params->nsubsets - 1, sum_stats->A + c_id * stride_A,
+              num_feat, sum_stats->b + c_id * stride_b, tmpbuf,
+              nsfilter_params, 0);
+      int16_t *dst = nsfilter_taps(job->solve_filter, c_id);
+      if (!linsolve_successful) {
+        memset(dst, 0, num_feat * sizeof(*job->solve_filter->allfiltertaps));
+      } else {
+        memcpy(dst, nsfilter_taps(&private_filter, c_id),
+               num_feat * sizeof(*job->solve_filter->allfiltertaps));
+      }
+    }
+  }
+  return 1;
+}
+
+static int lfmt_weighted_sum_active(const RestSearchCtxt *rsc, int num_units,
+                                    int num_classes, int num_feat) {
+  if (rsc->lfmt_nthreads <= 1 || num_units <= 1 || num_classes <= 1) return 0;
+  const int64_t matrix_bytes = (int64_t)num_units * num_classes * num_feat *
+                               num_feat * (int64_t)sizeof(double);
+  if (matrix_bytes < LFMT_WEIGHTED_SUM_MIN_BYTES) return 0;
+  int active = rsc->lfmt_nthreads;
+  if (active > num_classes) active = num_classes;
+  if (active > num_units) active = num_units;
+  return active > 1 ? active : 0;
+}
+
+static void lfmt_weighted_sum_dispatch(RestSearchCtxt *rsc,
+                                       RstUnitStats *sum_stats, int num_feat,
+                                       const RstUnitStats *units,
+                                       int num_units, int active,
+                                       WienerNonsepInfo *solve_filter,
+                                       const WienerNonsepInfo *solve_seed,
+                                       double *solve_tmpbufs,
+                                       size_t solve_tmpbuf_stride) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  LfmtJob job;
+  memset(&job, 0, sizeof(job));
+  job.kind = LFMT_KIND_WEIGHTED_SUM;
+  job.base = rsc;
+  job.nthreads = active;
+  job.sum_units = units;
+  job.sum_num_units = num_units;
+  job.sum_out = sum_stats;
+  job.sum_num_classes = sum_stats->num_stats_classes;
+  job.sum_num_feat = num_feat;
+  job.solve_filter = solve_filter;
+  job.solve_seed = solve_seed;
+  job.solve_tmpbufs = solve_tmpbufs;
+  job.solve_tmpbuf_stride = solve_tmpbuf_stride;
+  LfmtWorkerCtx wctx[MAX_NUM_THREADS];
+  for (int i = 0; i < active; ++i) {
+    wctx[i].job = &job;
+    wctx[i].worker_idx = i;
+  }
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    worker->hook = lfmt_weighted_sum_worker_hook;
+    worker->data1 = &wctx[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  lfmt_weighted_sum_worker_hook(&wctx[0], NULL);
+  for (int i = 1; i < active; ++i) {
+    AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+    if (!winterface->sync(worker)) {
+      assert(0 && "AV2_LFMT worker failed");
+    }
+  }
+}
+
 // Calculates the weighted sum of all frame-level statistics. Useful in deriving
 // frame-level Wiener filters.
-static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
+static void weighted_sum_all_stats(RestSearchCtxt *rsc,
                                    RstUnitStats *sum_stats, int num_feat) {
   memset(sum_stats, 0, sizeof(*sum_stats));
 
@@ -3850,6 +4329,15 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
   const int stride_b = WIENERNS_TAPS_MAX;
   const int num_classes = sum_stats->num_stats_classes;
+  RstUnitStats *units = (RstUnitStats *)rsc->wienerns_stats->data;
+  const int num_units = (int)rsc->wienerns_stats->size;
+  const int active = lfmt_weighted_sum_active(rsc, num_units, num_classes,
+                                              num_feat);
+  if (active > 1) {
+    lfmt_weighted_sum_dispatch(rsc, sum_stats, num_feat, units, num_units,
+                               active, NULL, NULL, NULL, 0);
+    return;
+  }
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     const RstUnitStats *unit_stat = (const RstUnitStats *)unit_stats.pointer;
     const double weight = unit_stat->weight;
@@ -3918,6 +4406,31 @@ static void weighted_sum_all_stats(const RestSearchCtxt *rsc,
       }
     }
   }
+}
+
+// Accumulates weighted statistics and solves the frame filters for each
+// owner's class range on the same dispatch. Returns 1 when handled.
+static int lfmt_weighted_sum_and_solve(RestSearchCtxt *rsc,
+                                       RstUnitStats *sum_stats,
+                                       WienerNonsepInfo *filter, int num_feat) {
+  const RstUnitStats *sample_stat =
+      avm_vector_begin(rsc->wienerns_stats).pointer;
+  const int num_units = (int)rsc->wienerns_stats->size;
+  const int num_classes = sample_stat->num_stats_classes;
+  const int active =
+      lfmt_weighted_sum_active(rsc, num_units, num_classes, num_feat);
+  if (active <= 1) return 0;
+  assert(rsc->lfmt_solve_tmpbuf != NULL);
+  memset(sum_stats, 0, sizeof(*sum_stats));
+  sum_stats->ru_idx = sample_stat->ru_idx;
+  sum_stats->plane = sample_stat->plane;
+  sum_stats->num_stats_classes = num_classes;
+  WienerNonsepInfo seed = *filter;
+  RstUnitStats *units = (RstUnitStats *)rsc->wienerns_stats->data;
+  lfmt_weighted_sum_dispatch(rsc, sum_stats, num_feat, units, num_units, active,
+                             filter, &seed, rsc->lfmt_solve_tmpbuf,
+                             rsc->lfmt_solve_tmpbuf_stride);
+  return 1;
 }
 
 int count_match_indices_bits(int plane, int num_classes, int num_ref_frames,
@@ -4153,21 +4666,11 @@ static int lfmt_cost_span_boundary(const int64_t *prefix, int num_units,
   return lo;
 }
 
-static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
-  (void)arg2;
-  lfmt_boost_worker_qos();
-  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
-  LfmtJob *job = wctx->job;
-  const int idx = wctx->worker_idx;
-  const int begin = lfmt_cost_span_boundary(
-      job->cost_prefix, job->num_units, job->cost_total_weight, idx,
-      job->nthreads);
-  const int end = lfmt_cost_span_boundary(
-      job->cost_prefix, job->num_units, job->cost_total_weight, idx + 1,
-      job->nthreads);
-  if (begin >= end) return 1;
-  // Populate only the rows this worker's assigned units can touch: the RU row
-  // band plus the vertical stripe halo. Extends the interval on later passes.
+static void lfmt_cost_process_span(LfmtJob *job, int idx, RestSearchCtxt *scratch,
+                                   int begin, int end) {
+  if (begin >= end) return;
+  // Populate only the rows this span's units can touch: the RU row band plus
+  // the vertical stripe halo. Extends the interval on later spans.
   {
     const RstUnitStats *stats =
         (const RstUnitStats *)job->base->wienerns_stats->data;
@@ -4180,15 +4683,9 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
     lfmt_ensure_dgd_rows(job->base, idx, v_lo - RESTORATION_BORDER_VERT,
                          v_hi + RESTORATION_BORDER_VERT);
   }
-  RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
-  lfmt_copy_scratch_shared(scratch, job->base);
-  scratch->rlbs = job->rlbs[idx];
-  scratch->filter_src = job->base->lfmt_dgd[idx];
-  scratch->filter_src_stride = job->base->dgd_stride;
-  // calc_finer_tile_search_error() mutates the rui mode info, so each worker
-  // needs its own copy of the template.
+  // calc_finer_tile_search_error() mutates the rui mode info, so each span
+  // starts from a fresh copy of the template.
   RestorationUnitInfo rui = *job->cost_rui;
-
   for (int slot = begin; slot < end; ++slot) {
     RstUnitStats *unit_stats_ptr =
         (RstUnitStats *)job->base->wienerns_stats->data + slot;
@@ -4196,6 +4693,43 @@ static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
                          job->cost_bits_none, job->cost_bits_wienerns,
                          job->cost_fill_stat_distortion, &job->cost_dist_params,
                          job->cost_array, &job->cost_unit_results[slot]);
+  }
+}
+
+static int lfmt_cost_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtWorkerCtx *wctx = (LfmtWorkerCtx *)arg1;
+  LfmtJob *job = wctx->job;
+  const int idx = wctx->worker_idx;
+  const int num_units = job->num_units;
+  const int active = job->nthreads;
+  int num_spans = active * 3;
+  if (num_spans > num_units) num_spans = num_units;
+  if (num_spans < active) num_spans = active;
+  RestSearchCtxt *scratch = lfmt_scratch_slot(job, idx);
+  lfmt_copy_scratch_shared(scratch, job->base);
+  scratch->rlbs = job->rlbs[idx];
+  scratch->filter_src = job->base->lfmt_dgd[idx];
+  scratch->filter_src_stride = job->base->dgd_stride;
+
+  // Every worker owns one local span first; then workers steal the untouched
+  // tail spans so faster cores absorb late work.
+  int span = idx;
+  for (;;) {
+    if (span < num_spans) {
+      const int begin = lfmt_cost_span_boundary(
+          job->cost_prefix, num_units, job->cost_total_weight, span,
+          num_spans);
+      const int end = lfmt_cost_span_boundary(
+          job->cost_prefix, num_units, job->cost_total_weight, span + 1,
+          num_spans);
+      lfmt_cost_process_span(job, idx, scratch, begin, end);
+    }
+    if (num_spans <= active) break;
+    const int next = __atomic_fetch_add(&job->next_unit, 1, __ATOMIC_RELAXED);
+    if (next >= num_spans) break;
+    span = next;
   }
   return 1;
 }
@@ -4208,7 +4742,7 @@ static RdResults lfmt_update_cost_and_weights(
   const int nthreads = active_threads;
   assert(nthreads >= 2 && nthreads <= MAX_NUM_THREADS);
 
-  lfmt_prepare_dgd_copies(rsc);
+  lfmt_prepare_dgd_copies(rsc, active_threads);
 
   const int num_units = (int)rsc->wienerns_stats->size;
   AV2_COMMON *const cm = (AV2_COMMON *)rsc->cm;
@@ -4280,6 +4814,7 @@ static RdResults lfmt_update_cost_and_weights(
   job.cost_prefix = prefix;
   job.cost_total_weight = prefix[num_units];
   job.cost_unit_results = unit_results;
+  job.next_unit = nthreads;
 
   LfmtWorkerCtx wctx[MAX_NUM_THREADS];
   for (int i = 0; i < nthreads; ++i) {
@@ -4467,9 +5002,14 @@ static double optimize_frame_filters_for_target_classes(
     ++cnt;
     RdResults rd_results = { 0 };
     for (int n = 0; n < solve_iterations; ++n) {
-      weighted_sum_all_stats(rsc, &sum_stats, num_feat);
-      assert(sum_stats.num_stats_classes == num_target_classes);
-      solve_filters_from_stats_wienerns(rsc, &sum_stats, &tmp_filter);
+      if (!lfmt_weighted_sum_and_solve(rsc, &sum_stats, &tmp_filter,
+                                       num_feat)) {
+        weighted_sum_all_stats(rsc, &sum_stats, num_feat);
+        assert(sum_stats.num_stats_classes == num_target_classes);
+        solve_filters_from_stats_wienerns(rsc, &sum_stats, &tmp_filter);
+      } else {
+        assert(sum_stats.num_stats_classes == num_target_classes);
+      }
       rui.wienerns_info = tmp_filter;
       RdResults iter_rd_results =
           update_cost_and_weights_wienerns(rsc, &rui, work_cost_array, 1);
@@ -4957,6 +5497,90 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
   rsc->rst_ref_pic_idx = best->temp_ref_idx;
 }
 
+// Banded construction of the ordinary (nonvirtual) chroma luma guide. Each
+// band computes phase-aligned output rows [row0, row1) directly from the true
+// source luma rows, using the same downsampling math as the serial helper.
+// Source luma remains read-only here, so bands can run concurrently; the caller
+// replicates the outer borders once after joining and before constructing the
+// virtual-line guide (which mutates and restores the source frame).
+#define LFMT_GUIDE_MIN_PIXELS_PER_WORKER (16 * 1024)
+
+static void lfmt_ds_luma_band(const uint16_t *src, int src_stride,
+                              uint16_t *dst, int dst_stride, int ds_type,
+                              int row0, int row1, int width_uv, int ss_x,
+                              int ss_y) {
+  if (ss_x && ss_y) {
+    if (ds_type == 1) {
+      for (int r = row0; r < row1; ++r) {
+        for (int c = 0; c < width_uv; ++c) {
+          dst[r * dst_stride + c] =
+              (src[2 * r * src_stride + 2 * c] +
+               src[(2 * r + 1) * src_stride + 2 * c]) >> 1;
+        }
+      }
+    } else if (ds_type == 2) {
+      for (int r = row0; r < row1; ++r) {
+        for (int c = 0; c < width_uv; ++c) {
+          dst[r * dst_stride + c] =
+              src[(1 + ss_y) * r * src_stride + (1 + ss_x) * c];
+        }
+      }
+    } else {
+      for (int r = row0; r < row1; ++r) {
+        for (int c = 0; c < width_uv; ++c) {
+          dst[r * dst_stride + c] =
+              (src[2 * r * src_stride + 2 * c] +
+               src[2 * r * src_stride + 2 * c + 1] +
+               src[(2 * r + 1) * src_stride + 2 * c] +
+               src[(2 * r + 1) * src_stride + 2 * c + 1]) >> 2;
+        }
+      }
+    }
+  } else {
+    for (int r = row0; r < row1; ++r) {
+      for (int c = 0; c < width_uv; ++c) {
+        dst[r * dst_stride + c] =
+            src[(1 + ss_y) * r * src_stride + (1 + ss_x) * c];
+      }
+    }
+  }
+}
+
+typedef struct LfmtGuideJob {
+  const uint16_t *src;
+  int src_stride;
+  uint16_t *dst;
+  int dst_stride;
+  int width_uv;
+  int height_uv;
+  int ds_type;
+  int ss_x;
+  int ss_y;
+  int active;
+} LfmtGuideJob;
+
+typedef struct LfmtGuideCtx {
+  LfmtGuideJob *job;
+  int worker_idx;
+} LfmtGuideCtx;
+
+static int lfmt_guide_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  lfmt_boost_worker_qos();
+  LfmtGuideCtx *ctx = (LfmtGuideCtx *)arg1;
+  LfmtGuideJob *job = ctx->job;
+  const int idx = ctx->worker_idx;
+  const int row0 = (int)(((int64_t)job->height_uv * idx) / job->active);
+  const int row1 = (int)(((int64_t)job->height_uv * (idx + 1)) /
+                         job->active);
+  if (row0 < row1) {
+    lfmt_ds_luma_band(job->src, job->src_stride, job->dst, job->dst_stride,
+                      job->ds_type, row0, row1, job->width_uv, job->ss_x,
+                      job->ss_y);
+  }
+  return 1;
+}
+
 // Materializes the downsampled luma guides used by chroma restoration. Only
 // chroma search reads these (luma statistics and filtering are independent of
 // the cross-component luma guide), so non-monochrome pictures defer the two
@@ -4964,14 +5588,72 @@ static void search_unit_size(AV2_COMMON *const cm, RestSearchCtxt *rsc,
 static void materialize_chroma_guides(AV2_COMMON *cm, RestSearchCtxt *rsc) {
   if (cm->seq_params.monochrome || rsc->luma_stat_buf != NULL) return;
   const YV12_BUFFER_CONFIG *dgd = &cm->cur_frame->buf;
-  const int ns_luma_stride = dgd->widths[AVM_PLANE_U] + 2 * WIENERNS_UV_BRD;
+  const int width_uv = dgd->widths[AVM_PLANE_U];
+  const int height_uv = dgd->heights[AVM_PLANE_U];
+  const int ns_luma_stride = width_uv + 2 * WIENERNS_UV_BRD;
   uint16_t *luma = NULL;
   uint16_t *luma_virtual = NULL;
-  rsc->luma_stat_buf = wienerns_copy_luma_highbd(
-      cm, dgd->buffers[AVM_PLANE_Y], dgd->strides[AVM_PLANE_Y], &luma,
-      dgd->heights[AVM_PLANE_U], dgd->widths[AVM_PLANE_U], WIENERNS_UV_BRD,
-      ns_luma_stride);
-  rsc->luma_stat = luma;
+  int active = 0;
+  if (rsc->lfmt_nthreads > 1) {
+    const int64_t pixels = (int64_t)width_uv * height_uv;
+    int want =
+        (int)((pixels + LFMT_GUIDE_MIN_PIXELS_PER_WORKER - 1) /
+              LFMT_GUIDE_MIN_PIXELS_PER_WORKER);
+    if (want < 1) want = 1;
+    if (want > rsc->lfmt_nthreads) want = rsc->lfmt_nthreads;
+    if (want > height_uv) want = height_uv;
+    if (want > 1) active = want;
+  }
+  if (active > 1) {
+    assert(rsc->lfmt_workers != NULL);
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    uint16_t *ext_luma = NULL;
+    CHECK_MEM_ERROR(cm, ext_luma,
+                    avm_memalign(16, sizeof(uint16_t) *
+                                          (width_uv + 2 * WIENERNS_UV_BRD) *
+                                          (height_uv + 2 * WIENERNS_UV_BRD)));
+    luma = ext_luma + WIENERNS_UV_BRD * ns_luma_stride + WIENERNS_UV_BRD;
+    LfmtGuideJob job;
+    job.src = dgd->buffers[AVM_PLANE_Y];
+    job.src_stride = dgd->strides[AVM_PLANE_Y];
+    job.dst = luma;
+    job.dst_stride = ns_luma_stride;
+    job.width_uv = width_uv;
+    job.height_uv = height_uv;
+    job.ds_type = cm->seq_params.cfl_ds_filter_index;
+    job.ss_x = cm->seq_params.subsampling_x;
+    job.ss_y = cm->seq_params.subsampling_y;
+    job.active = active;
+    LfmtGuideCtx ctx[MAX_NUM_THREADS];
+    for (int i = 0; i < active; ++i) {
+      ctx[i].job = &job;
+      ctx[i].worker_idx = i;
+    }
+    for (int i = 1; i < active; ++i) {
+      AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+      worker->hook = lfmt_guide_worker_hook;
+      worker->data1 = &ctx[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    lfmt_guide_worker_hook(&ctx[0], NULL);
+    for (int i = 1; i < active; ++i) {
+      AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
+      if (!winterface->sync(worker)) {
+        assert(0 && "AV2_LFMT worker failed");
+      }
+    }
+    av2_extend_frame(luma, width_uv, height_uv, ns_luma_stride,
+                     WIENERNS_UV_BRD, WIENERNS_UV_BRD);
+    rsc->luma_stat_buf = ext_luma;
+    rsc->luma_stat = luma;
+  } else {
+    rsc->luma_stat_buf = wienerns_copy_luma_highbd(
+        cm, dgd->buffers[AVM_PLANE_Y], dgd->strides[AVM_PLANE_Y], &luma,
+        height_uv, width_uv, WIENERNS_UV_BRD, ns_luma_stride);
+    rsc->luma_stat = luma;
+  }
+  // Join before virtual-line construction, which mutates and restores dgd.
   rsc->luma_buf = wienerns_copy_luma_with_virtual_lines(cm, &luma_virtual);
   rsc->luma = luma_virtual;
   rsc->luma_stride = ns_luma_stride;
@@ -5134,6 +5816,8 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_units = NULL;
   rsc->lfmt_units_cap = 0;
   rsc->lfmt_num_units = 0;
+  rsc->lfmt_gather_spans = NULL;
+  rsc->lfmt_gather_spans_cap = 0;
   rsc->lfmt_cost_prefix = NULL;
   rsc->lfmt_cost_prefix_cap = 0;
   rsc->lfmt_cost_prefix_valid = 0;
@@ -5146,10 +5830,12 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
   rsc->lfmt_cost_results_cap = 0;
   rsc->lfmt_dgd = NULL;
   rsc->lfmt_dgd_alloc = NULL;
-  rsc->lfmt_dgd_iv = NULL;
-  rsc->lfmt_dgd_niv = NULL;
+  rsc->lfmt_dgd_meta = NULL;
   rsc->lfmt_dgd_alloc_size = 0;
-  rsc->lfmt_dgd_plane = -1;
+  rsc->lfmt_dgd_alloc_slots = 0;
+  rsc->lfmt_dgd_slot_plane = NULL;
+  rsc->lfmt_solve_tmpbuf = NULL;
+  rsc->lfmt_solve_tmpbuf_stride = 0;
   rsc->filter_src = NULL;
   rsc->filter_src_stride = 0;
   for (int i = 0; i < 3; ++i) rsc->cost_buf[i] = NULL;
@@ -5170,14 +5856,25 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
     CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_alloc,
                     avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_alloc)));
     CHECK_MEM_ERROR(
-        cm, rsc->lfmt_dgd_iv,
-        avm_calloc((size_t)lfmt_nthreads * LFMT_DGD_MAX_INTERVALS * 2,
-                   sizeof(*rsc->lfmt_dgd_iv)));
-    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_niv,
-                    avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_niv)));
+        cm, rsc->lfmt_dgd_slot_plane,
+        avm_calloc(lfmt_nthreads, sizeof(*rsc->lfmt_dgd_slot_plane)));
+    for (int i = 0; i < lfmt_nthreads; ++i) {
+      rsc->lfmt_dgd_slot_plane[i] = -1;
+    }
+    CHECK_MEM_ERROR(cm, rsc->lfmt_dgd_meta,
+                    avm_memalign(128, (size_t)lfmt_nthreads *
+                                          LFMT_DGD_META_STRIDE));
+    memset(rsc->lfmt_dgd_meta, 0,
+           (size_t)lfmt_nthreads * LFMT_DGD_META_STRIDE);
     for (int i = 0; i < lfmt_nthreads; ++i) {
       av2_alloc_restoration_line_buffers(cm, &rsc->lfmt_rlbs[i]);
     }
+    const size_t solve_stride =
+        (size_t)ALIGN_POWER_OF_TWO(WIENERNS_TMPBUF_SIZE, 4);
+    CHECK_MEM_ERROR(cm, rsc->lfmt_solve_tmpbuf,
+                    avm_memalign(128, (size_t)lfmt_nthreads * solve_stride *
+                                          sizeof(*rsc->lfmt_solve_tmpbuf)));
+    rsc->lfmt_solve_tmpbuf_stride = solve_stride;
     rsc->lfmt_workers = lfmt_workers;
     rsc->lfmt_nthreads = lfmt_nthreads;
   }
@@ -5194,12 +5891,14 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
     avm_free(rsc->lfmt_rlbs);
     avm_free(rsc->lfmt_dgd);
     avm_free(rsc->lfmt_dgd_alloc);
-    avm_free(rsc->lfmt_dgd_iv);
-    avm_free(rsc->lfmt_dgd_niv);
+    avm_free(rsc->lfmt_dgd_slot_plane);
+    avm_free(rsc->lfmt_dgd_meta);
     avm_free(rsc->lfmt_scratch);
     // rsc->lfmt_workers is the shared encoder pool; do not end it here.
   }
+  avm_free(rsc->lfmt_solve_tmpbuf);
   avm_free(rsc->lfmt_units);
+  avm_free(rsc->lfmt_gather_spans);
   avm_free(rsc->lfmt_cost_prefix);
   avm_free(rsc->lfmt_cost_unit_results);
   avm_free(rsc->cost_buf[0]);

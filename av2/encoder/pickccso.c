@@ -1446,6 +1446,123 @@ static uint64_t ccso_filter_dist_block(const CcsoCtx *ctx,
  * predict the pixel-domain result exactly.  It avoids cloning rec_uv and
  * scoring the temporary plane in a second pass while keeping disabled or
  * BRU-skipped pixels untouched. */
+typedef struct {
+  const AV2_COMMON *cm;
+  CcsoCtx *ctx;
+  const MACROBLOCKD *xd;
+  const int8_t *filter_offset;
+  uint64_t *distortion_buf;
+  uint64_t totals[MAX_NUM_THREADS];
+  int starts[MAX_NUM_THREADS + 1];
+  int num_cols;
+  int num_fus;
+  int dest_stride;
+  int blk_log2_x;
+  int blk_log2_y;
+  int blk_size_x;
+  int blk_size_y;
+  int unit_log2_x;
+  int unit_log2_y;
+  int unit_size_x;
+  int unit_size_y;
+  int height;
+  int width;
+  int subsampling_x;
+  int subsampling_y;
+  int max_val;
+} CcsoFilterDistArg;
+
+static int ccso_filter_dist_fu_weight(const CcsoFilterDistArg *arg, int fu) {
+  const int r = fu / arg->num_cols;
+  const int c = fu - r * arg->num_cols;
+  const int y = r * arg->blk_size_y;
+  const int x = c * arg->blk_size_x;
+  const int h_scale = MI_SIZE_LOG2 - arg->subsampling_x;
+  const int v_scale = MI_SIZE_LOG2 - arg->subsampling_y;
+  if (bru_is_fu_skipped_mbmi(arg->cm, x >> h_scale, y >> v_scale,
+                             arg->blk_size_x >> h_scale,
+                             arg->blk_size_y >> v_scale)) {
+    return 1;
+  }
+  const int y_end = AVMMIN(arg->height - y, arg->blk_size_y);
+  const int x_end = AVMMIN(arg->width - x, arg->blk_size_x);
+  if (!arg->cm->bru.enabled) {
+    const int ny = (y_end + arg->unit_size_y - 1) / arg->unit_size_y;
+    const int nx = (x_end + arg->unit_size_x - 1) / arg->unit_size_x;
+    return ny * nx > 0 ? ny * nx : 1;
+  }
+  int units = 0;
+  for (int unit_y = 0; unit_y < y_end; unit_y += arg->unit_size_y) {
+    for (int unit_x = 0; unit_x < x_end; unit_x += arg->unit_size_x) {
+      const int mbmi_idx =
+          get_mi_grid_idx(&arg->cm->mi_params, (y + unit_y) >> v_scale,
+                          (x + unit_x) >> h_scale);
+      if (arg->cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode ==
+          BRU_ACTIVE_SB) {
+        units++;
+      }
+    }
+  }
+  return units > 0 ? units : 1;
+}
+
+static void ccso_filter_distortion_rows(void *argp, int worker, int nthreads) {
+  (void)nthreads;
+  CcsoFilterDistArg *arg = (CcsoFilterDistArg *)argp;
+  const AV2_COMMON *cm = arg->cm;
+  CcsoCtx *ctx = arg->ctx;
+  const int f0 = arg->starts[worker];
+  const int f1 = arg->starts[worker + 1];
+  const int h_scale = MI_SIZE_LOG2 - arg->subsampling_x;
+  const int v_scale = MI_SIZE_LOG2 - arg->subsampling_y;
+  const uint8_t shift_bits = ctx->shift_bits;
+  uint64_t total = 0;
+  for (int fu = f0; fu < f1; ++fu) {
+    const int r = fu / arg->num_cols;
+    const int c = fu - r * arg->num_cols;
+    const int y = r * arg->blk_size_y;
+    const int x = c * arg->blk_size_x;
+    const int dest_fu = r * arg->dest_stride + c;
+    if (bru_is_fu_skipped_mbmi(cm, x >> h_scale, y >> v_scale,
+                               arg->blk_size_x >> h_scale,
+                               arg->blk_size_y >> v_scale)) {
+      arg->distortion_buf[dest_fu] = 0;
+      continue;
+    }
+    const bool apply_filter =
+        !cm->bru.enabled || ctx->filter_control[dest_fu];
+    uint64_t sb_ssd = 0;
+    if (cm->bru.enabled) {
+      const int y_end = AVMMIN(arg->height - y, arg->blk_size_y);
+      const int x_end = AVMMIN(arg->width - x, arg->blk_size_x);
+      for (int unit_y = 0; unit_y < y_end; unit_y += arg->unit_size_y) {
+        for (int unit_x = 0; unit_x < x_end; unit_x += arg->unit_size_x) {
+          const int mbmi_idx =
+              get_mi_grid_idx(&cm->mi_params, (y + unit_y) >> v_scale,
+                              (x + unit_x) >> h_scale);
+          if (cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
+              BRU_ACTIVE_SB) {
+            continue;
+          }
+          sb_ssd += ccso_filter_dist_block(
+              ctx, arg->filter_offset, x + unit_x, y + unit_y,
+              arg->unit_log2_y, arg->unit_log2_x, arg->height, arg->width,
+              apply_filter, shift_bits, arg->max_val, arg->subsampling_x,
+              arg->subsampling_y);
+        }
+      }
+    } else {
+      sb_ssd = ccso_filter_dist_block(
+          ctx, arg->filter_offset, x, y, arg->blk_log2_y, arg->blk_log2_x,
+          arg->height, arg->width, true, shift_bits, arg->max_val,
+          arg->subsampling_x, arg->subsampling_y);
+    }
+    arg->distortion_buf[dest_fu] = sb_ssd;
+    total += sb_ssd;
+  }
+  arg->totals[worker] = total;
+}
+
 static void ccso_filter_distortion(const AV2_COMMON *cm, CcsoCtx *ctx,
                                    MACROBLOCKD *xd, const int8_t *filter_offset,
                                    uint64_t *distortion_buf,
@@ -1454,65 +1571,63 @@ static void ccso_filter_distortion(const AV2_COMMON *cm, CcsoCtx *ctx,
   const int blk_log2_y = s->log2_filter_unit_size_y;
   const int blk_log2_x = s->log2_filter_unit_size_x;
   const int plane = s->plane;
-  const int distortion_buf_stride = s->ccso_nhfb;
   const int subsampling_y = xd->plane[plane].subsampling_y;
   const int subsampling_x = xd->plane[plane].subsampling_x;
   const int height = xd->plane[plane].dst.crop_height;
   const int width = xd->plane[plane].dst.crop_width;
   const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
   const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
-  const int unit_size_x = 1 << unit_log2_x;
-  const int unit_size_y = 1 << unit_log2_y;
   const int blk_size_x = 1 << blk_log2_x;
   const int blk_size_y = 1 << blk_log2_y;
-  const int max_val = (1 << cm->seq_params.bit_depth) - 1;
-  const uint8_t shift_bits = ctx->shift_bits;
-
-  *total_distortion = 0;
-  for (int y = 0; y < height; y += blk_size_y) {
-    for (int x = 0; x < width; x += blk_size_x) {
-      const int h_scale = MI_SIZE_LOG2 - subsampling_x;
-      const int v_scale = MI_SIZE_LOG2 - subsampling_y;
-      // check BRU skip in entire CCSO FSU
-      if (bru_is_fu_skipped_mbmi(cm, x >> h_scale, y >> v_scale,
-                                 blk_size_x >> h_scale,
-                                 blk_size_y >> v_scale)) {
-        distortion_buf[(y >> blk_log2_y) * distortion_buf_stride +
-                       (x >> blk_log2_x)] = 0;
-        continue;
-      }
-      const int fu = (y >> blk_log2_y) * distortion_buf_stride +
-                     (x >> blk_log2_x);
-      const bool apply_filter = !cm->bru.enabled || ctx->filter_control[fu];
-      uint64_t sb_ssd = 0;
-      if (cm->bru.enabled) {
-        const int y_end = AVMMIN(height - y, blk_size_y);
-        const int x_end = AVMMIN(width - x, blk_size_x);
-        for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
-          for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
-            const int mbmi_idx =
-                get_mi_grid_idx(&cm->mi_params, (y + unit_y) >> v_scale,
-                                (x + unit_x) >> h_scale);
-            if (cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
-                BRU_ACTIVE_SB) {
-              continue;
-            }
-            sb_ssd += ccso_filter_dist_block(
-                ctx, filter_offset, x + unit_x, y + unit_y, unit_log2_y,
-                unit_log2_x, height, width, apply_filter, shift_bits, max_val,
-                subsampling_x, subsampling_y);
-          }
-        }
-      } else {
-        sb_ssd = ccso_filter_dist_block(ctx, filter_offset, x, y, blk_log2_y,
-                                        blk_log2_x, height, width, true,
-                                        shift_bits, max_val, subsampling_x,
-                                        subsampling_y);
-      }
-      distortion_buf[fu] = sb_ssd;
-      *total_distortion += sb_ssd;
+  CcsoFilterDistArg arg;
+  memset(&arg, 0, sizeof(arg));
+  arg.cm = cm;
+  arg.ctx = ctx;
+  arg.xd = xd;
+  arg.filter_offset = filter_offset;
+  arg.distortion_buf = distortion_buf;
+  arg.num_cols = (width + blk_size_x - 1) >> blk_log2_x;
+  arg.num_fus =
+      ((height + blk_size_y - 1) >> blk_log2_y) * arg.num_cols;
+  arg.dest_stride = s->ccso_nhfb;
+  arg.blk_log2_x = blk_log2_x;
+  arg.blk_log2_y = blk_log2_y;
+  arg.blk_size_x = blk_size_x;
+  arg.blk_size_y = blk_size_y;
+  arg.unit_log2_x = unit_log2_x;
+  arg.unit_log2_y = unit_log2_y;
+  arg.unit_size_x = 1 << unit_log2_x;
+  arg.unit_size_y = 1 << unit_log2_y;
+  arg.height = height;
+  arg.width = width;
+  arg.subsampling_x = subsampling_x;
+  arg.subsampling_y = subsampling_y;
+  arg.max_val = (1 << cm->seq_params.bit_depth) - 1;
+  ccso_lfmt_init(ctx);
+  const int nthreads = ctx->lfmt_nthreads;
+  int64_t total_weight = 0;
+  for (int fu = 0; fu < arg.num_fus; ++fu) {
+    total_weight += ccso_filter_dist_fu_weight(&arg, fu);
+  }
+  arg.starts[0] = 0;
+  int next = 0;
+  int64_t cum = 0;
+  for (int fu = 0; fu < arg.num_fus && next + 1 < nthreads; ++fu) {
+    cum += ccso_filter_dist_fu_weight(&arg, fu);
+    while (next + 1 < nthreads && total_weight > 0 &&
+           cum * nthreads >= total_weight * (next + 1)) {
+      next++;
+      arg.starts[next] = fu + 1;
     }
   }
+  while (next < nthreads) {
+    next++;
+    arg.starts[next] = arg.num_fus;
+  }
+  ccso_lfmt_run(ctx, ccso_filter_distortion_rows, &arg);
+  uint64_t total = 0;
+  for (int i = 0; i < nthreads; ++i) total += arg.totals[i];
+  *total_distortion = total;
 }
 
 /* Apply CCSO on luma component at encoder (high bit-depth) */

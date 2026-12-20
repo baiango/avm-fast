@@ -85,6 +85,17 @@ typedef struct PcwienerBuffers {
   // bit_depth do not change.
   int prev_qindex;
   int prev_bit_depth;
+
+  // Canonical ownership of the shared 4x4 classification grid. Each
+  // restoration unit may only write cells in [col0,col1) x [row0,row1); the
+  // current destination pointer starts at (cls_ptr_col, cls_ptr_row).
+  int cls_owner_valid;
+  int cls_owner_col0;
+  int cls_owner_col1;
+  int cls_owner_row0;
+  int cls_owner_row1;
+  int cls_ptr_col;
+  int cls_ptr_row;
 } PcwienerBuffers;
 
 // clang-format off

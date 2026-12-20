@@ -514,10 +514,11 @@ void set_group_counts(int plane, int num_classes, int num_ref_frames,
       num_sampled_pc_wiener_filters(plane, num_ref_frames, num_classes, nopcw);
 }
 
-int set_frame_filter_dictionary(int plane, const AV2_COMMON *cm,
-                                int num_classes,
-                                int16_t *frame_filter_dictionary,
-                                int dict_stride) {
+int set_frame_filter_dictionary_ex(int plane, const AV2_COMMON *cm,
+                                   int num_classes,
+                                   int16_t *frame_filter_dictionary,
+                                   int dict_stride,
+                                   const int16_t *translated_pcwiener_filters) {
   assert(frame_filter_dictionary != NULL);
   assert(dict_stride > 0);
   const int base_qindex = cm->quant_params.base_qindex;
@@ -596,14 +597,13 @@ int set_frame_filter_dictionary(int plane, const AV2_COMMON *cm,
   assert(num_pc_wiener_filters >= 0 &&
          num_pc_wiener_filters <= NUM_PC_WIENER_FILTERS);
 
-  assert(cm->translated_pcwiener_filters != NULL);
-  assert(cm->translation_done);
+  assert(translated_pcwiener_filters != NULL);
   for (int pc_wiener_cnt = 0; pc_wiener_cnt < num_pc_wiener_filters;
        ++pc_wiener_cnt) {
     int filter_index = shuffled_index[pc_wiener_cnt];
     assert(filter_index < NUM_PC_WIENER_FILTERS);
 
-    const int16_t *pcwiener_filter = cm->translated_pcwiener_filters +
+    const int16_t *pcwiener_filter = translated_pcwiener_filters +
                                      filter_index * MAX_NUM_DICTIONARY_TAPS;
 
     const int dict_index = ref_filter_offset + num_ref_filters + pc_wiener_cnt;
@@ -622,6 +622,17 @@ int set_frame_filter_dictionary(int plane, const AV2_COMMON *cm,
   // One or more match filters are all zeros via calloc. -----------------------
   // ---------------------------------------------------------------------------
   return num_ref_filters;
+}
+
+int set_frame_filter_dictionary(int plane, const AV2_COMMON *cm,
+                                int num_classes,
+                                int16_t *frame_filter_dictionary,
+                                int dict_stride) {
+  assert(cm->translated_pcwiener_filters != NULL);
+  assert(cm->translation_done);
+  return set_frame_filter_dictionary_ex(plane, cm, num_classes,
+                                        frame_filter_dictionary, dict_stride,
+                                        cm->translated_pcwiener_filters);
 }
 
 void add_filter_to_dictionary(const WienerNonsepInfo *filter, int class_id,

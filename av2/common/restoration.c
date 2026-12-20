@@ -240,12 +240,12 @@ static int get_tile_col_from_ru_col(const AV2_COMMON *cm,
 // Note the limits of the last RU in row or col is simply the size
 // of the image, which makes the last RU either bigger or smaller
 // than the other RUs.
-AV2PixelRect av2_get_rutile_rect(const AV2_COMMON *cm, int plane,
-                                 int ru_start_row, int ru_end_row,
-                                 int ru_start_col, int ru_end_col,
-                                 int ru_height, int ru_width) {
+AV2PixelRect av2_get_rutile_rect_ex(const AV2_COMMON *cm, int plane,
+                                    const RestorationInfo *rsi,
+                                    int ru_start_row, int ru_end_row,
+                                    int ru_start_col, int ru_end_col,
+                                    int ru_height, int ru_width) {
   AV2PixelRect rect;
-  const RestorationInfo *rsi = &cm->rst_info[plane];
 
   int ss_x = plane && cm->seq_params.subsampling_x;
   int ss_y = plane && cm->seq_params.subsampling_y;
@@ -290,6 +290,15 @@ AV2PixelRect av2_get_rutile_rect(const AV2_COMMON *cm, int plane,
   else
     rect.right = tile_rect.left + ru_end_col_rem * ru_width;
   return rect;
+}
+
+AV2PixelRect av2_get_rutile_rect(const AV2_COMMON *cm, int plane,
+                                 int ru_start_row, int ru_end_row,
+                                 int ru_start_col, int ru_end_col,
+                                 int ru_height, int ru_width) {
+  return av2_get_rutile_rect_ex(cm, plane, &cm->rst_info[plane], ru_start_row,
+                                ru_end_row, ru_start_col, ru_end_col, ru_height,
+                                ru_width);
 }
 
 void av2_alloc_restoration_struct(AV2_COMMON *cm, RestorationInfo *rsi,
@@ -1102,9 +1111,17 @@ void apply_pc_wiener_highbd(
           int32_t multiplier = 0;
           const uint8_t class_index =
               get_pcwiener_index(bit_depth, &multiplier, j, buffers);
-          // Store classification.
-          wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
-                          (j >> MI_SIZE_LOG2)] = class_index;
+          // Store classification if this unit canonically owns the cell.
+          const int cell_col = buffers->cls_ptr_col + (j >> MI_SIZE_LOG2);
+          const int cell_row = buffers->cls_ptr_row + (i >> MI_SIZE_LOG2);
+          if (!buffers->cls_owner_valid ||
+              (cell_col >= buffers->cls_owner_col0 &&
+               cell_col < buffers->cls_owner_col1 &&
+               cell_row >= buffers->cls_owner_row0 &&
+               cell_row < buffers->cls_owner_row1)) {
+            wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
+                            (j >> MI_SIZE_LOG2)] = class_index;
+          }
         }
       } else {
         uint8_t block_key[(RESTORATION_PROC_UNIT_SIZE /
@@ -1118,9 +1135,17 @@ void apply_pc_wiener_highbd(
           int32_t multiplier = 0;
           const uint8_t class_index =
               get_pcwiener_index(bit_depth, &multiplier, j, buffers);
-          // Store classification.
-          wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
-                          (j >> MI_SIZE_LOG2)] = class_index;
+          // Store classification if this unit canonically owns the cell.
+          const int cell_col = buffers->cls_ptr_col + (j >> MI_SIZE_LOG2);
+          const int cell_row = buffers->cls_ptr_row + (i >> MI_SIZE_LOG2);
+          if (!buffers->cls_owner_valid ||
+              (cell_col >= buffers->cls_owner_col0 &&
+               cell_col < buffers->cls_owner_col1 &&
+               cell_row >= buffers->cls_owner_row0 &&
+               cell_row < buffers->cls_owner_row1)) {
+            wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
+                            (j >> MI_SIZE_LOG2)] = class_index;
+          }
           uint8_t key = filter_selector[class_index];
           if (check_lossless) {
             const int block_col_begin = j - PC_WIENER_BLOCK_COL_OFFSET;
@@ -1213,9 +1238,17 @@ void apply_pc_wiener_highbd(
       const uint8_t class_index =
           get_pcwiener_index(bit_depth, &multiplier, j, buffers);
 
-      // Store classification.
-      wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
-                      (j >> MI_SIZE_LOG2)] = class_index;
+      // Store classification if this unit canonically owns the cell.
+      const int cell_col = buffers->cls_ptr_col + (j >> MI_SIZE_LOG2);
+      const int cell_row = buffers->cls_ptr_row + (i >> MI_SIZE_LOG2);
+      if (!buffers->cls_owner_valid ||
+          (cell_col >= buffers->cls_owner_col0 &&
+           cell_col < buffers->cls_owner_col1 &&
+           cell_row >= buffers->cls_owner_row0 &&
+           cell_row < buffers->cls_owner_row1)) {
+        wiener_class_id[(i >> MI_SIZE_LOG2) * wiener_class_id_stride +
+                        (j >> MI_SIZE_LOG2)] = class_index;
+      }
       if (skip_filtering) {
         continue;
       }
@@ -1352,6 +1385,9 @@ static void pc_wiener_stripe_highbd(const RestorationUnitInfo *rui,
     // PC_WIENER_BLOCk_SIZE samples. The SIMD for the same is implemented with
     // an assumption of PC_WIENER_BLOCK_SIZE as 4x4 and procunit_width as 32
     // or 64.
+    rui->pcwiener_buffers->cls_ptr_col =
+        rui->wiener_class_cell_col + (j >> MI_SIZE_LOG2);
+    rui->pcwiener_buffers->cls_ptr_row = rui->wiener_class_cell_row;
     apply_pc_wiener_highbd(
         src + j, w, stripe_height, src_stride, dst + j, dst_stride,
         rui->tskip + (j >> MI_SIZE_LOG2), rui->tskip_stride,
@@ -1997,6 +2033,9 @@ static void wiener_nsfilter_stripe_highbd(const RestorationUnitInfo *rui,
                          rui->pcwiener_buffers);
     for (int j = 0; j < stripe_width; j += procunit_width) {
       int w = AVMMIN(procunit_width, stripe_width - j);
+      rui->pcwiener_buffers->cls_ptr_col =
+          rui->wiener_class_cell_col + (j >> MI_SIZE_LOG2);
+      rui->pcwiener_buffers->cls_ptr_row = rui->wiener_class_cell_row;
       apply_pc_wiener_highbd(
           src + j, w, stripe_height, src_stride, dst + j, dst_stride,
           rui->tskip + (j >> MI_SIZE_LOG2), rui->tskip_stride,
@@ -2299,6 +2338,17 @@ void av2_loop_restoration_filter_unit(
   const int enable_pcwiener_buffers =
       unit_rtype == RESTORE_PC_WIENER || unit_rtype == RESTORE_WIENER_NONSEP;
   PcwienerBuffers pc_wiener_buffers = { 0 };
+  pc_wiener_buffers.cls_owner_valid = 1;
+  pc_wiener_buffers.cls_owner_col0 =
+      (limits->h_start + PC_WIENER_BLOCK_SIZE - 1) / PC_WIENER_BLOCK_SIZE;
+  pc_wiener_buffers.cls_owner_col1 =
+      (limits->h_end + PC_WIENER_BLOCK_SIZE - 1) / PC_WIENER_BLOCK_SIZE;
+  pc_wiener_buffers.cls_owner_row0 =
+      (limits->v_start + PC_WIENER_BLOCK_SIZE - 1) / PC_WIENER_BLOCK_SIZE;
+  pc_wiener_buffers.cls_owner_row1 =
+      (limits->v_end + PC_WIENER_BLOCK_SIZE - 1) / PC_WIENER_BLOCK_SIZE;
+  pc_wiener_buffers.cls_ptr_col = limits->h_start >> MI_SIZE_LOG2;
+  pc_wiener_buffers.cls_ptr_row = limits->v_start >> MI_SIZE_LOG2;
   tmp_rui->pcwiener_buffers = &pc_wiener_buffers;
   const uint8_t *tskip_in_ru = NULL;
   uint8_t *wiener_class_id_in_ru = NULL;
@@ -2438,6 +2488,9 @@ void av2_loop_restoration_filter_unit(
             ? wiener_class_id_in_ru +
                   (i >> MI_SIZE_LOG2) * rui->wiener_class_id_stride
             : NULL;
+    tmp_rui->wiener_class_cell_col = limits->h_start >> MI_SIZE_LOG2;
+    tmp_rui->wiener_class_cell_row =
+        (limits->v_start >> MI_SIZE_LOG2) + (i >> MI_SIZE_LOG2);
 
     stripe_filter(tmp_rui, unit_w, h, procunit_width, data_stripe_tl,
                   data_stripe_stride, dst_stripe_tl, dst_stride, bit_depth,
@@ -3139,10 +3192,12 @@ void av2_foreach_rest_unit_in_plane(const struct AV2Common *cm, int plane,
   }
 }
 
-int av2_loop_restoration_corners_in_sb(const struct AV2Common *cm, int plane,
-                                       int mi_row, int mi_col, BLOCK_SIZE bsize,
-                                       int *rcol0, int *rcol1, int *rrow0,
-                                       int *rrow1) {
+int av2_loop_restoration_corners_in_sb_ex(const struct AV2Common *cm,
+                                          int plane,
+                                          const RestorationInfo *rsi,
+                                          int mi_row, int mi_col,
+                                          BLOCK_SIZE bsize, int *rcol0,
+                                          int *rcol1, int *rrow0, int *rrow1) {
   assert(rcol0 && rcol1 && rrow0 && rrow1);
 
   if (bsize != cm->sb_size) return 0;
@@ -3172,7 +3227,6 @@ int av2_loop_restoration_corners_in_sb(const struct AV2Common *cm, int plane,
   const int mi_rel_row1 = mi_rel_row0 + mi_size_high[bsize];
   const int mi_rel_col1 = mi_rel_col0 + mi_size_wide[bsize];
 
-  const RestorationInfo *rsi = &cm->rst_info[plane];
   const int size = rsi->restoration_unit_size;
 
   // Calculate the number of restoration units in this tile (which might be
@@ -3218,6 +3272,15 @@ int av2_loop_restoration_corners_in_sb(const struct AV2Common *cm, int plane,
   }
 
   return *rcol0 < *rcol1 && *rrow0 < *rrow1;
+}
+
+int av2_loop_restoration_corners_in_sb(const struct AV2Common *cm, int plane,
+                                       int mi_row, int mi_col, BLOCK_SIZE bsize,
+                                       int *rcol0, int *rcol1, int *rrow0,
+                                       int *rrow1) {
+  return av2_loop_restoration_corners_in_sb_ex(
+      cm, plane, &cm->rst_info[plane], mi_row, mi_col, bsize, rcol0, rcol1,
+      rrow0, rrow1);
 }
 
 // Extend to left and right

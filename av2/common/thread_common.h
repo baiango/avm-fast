@@ -197,6 +197,9 @@ typedef struct AV2LrSyncData {
 
   AV2LrMTInfo *job_queue;
   AV2LrSortKey *job_sort_keys;
+  // Dispatch order -> backing index in job_queue, populated by the encoder
+  // roster builder without permuting the jobs themselves.
+  int *job_dispatch;
   AV2LrMTInfo *job_template;
   AV2LrGeomKey geom_key;
   int jobs_enqueued;

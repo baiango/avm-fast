@@ -3982,11 +3982,29 @@ typedef struct {
   int stripe_base[GDF_MAX_BLOCK_VISITS];
 } GdfBlockUnit;
 
+typedef struct GdfTaskResult {
+  int64_t rec;
+  int64_t flg[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
+} GdfTaskResult;
+
+typedef struct GdfEvalTask {
+  const GdfBlockUnit *b;
+  int visit;
+  int v_pos;
+  int split;
+  int64_t work;
+  int order;
+  int task_index;
+} GdfEvalTask;
+
 typedef struct {
   AV2_COMMON *cm;
   GdfInfo *gi;
   const GdfBlockUnit *blocks;
   int num_blocks;
+  const GdfEvalTask *tasks;
+  int num_tasks;
+  GdfTaskResult *task_results;
   int nthreads;
   int num_tile_rows;
   int block_size;
@@ -4887,41 +4905,182 @@ static void gdf_eval_block(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
   }
 }
 
+// Returns 1 when every unit processed by this block takes the full-unit paired
+// scoring path and lies strictly inside tile/frame boundaries, so the block can
+// be split into independent visit/unit-row tasks with additive error partials.
+static int gdf_block_splittable(const GdfEvalCtx *ctx, const GdfBlockUnit *b) {
+  AV2_COMMON *cm = ctx->cm;
+  const int block_size = ctx->block_size;
+  const int unit_size = ctx->unit_size;
+  const int num_tile_rows = ctx->num_tile_rows;
+  const int blk_x0 = b->tile_left + b->x_pos;
+  const int blk_x1 =
+      b->tile_left + AVMMIN(b->x_pos + block_size, b->tile_width);
+  (void)blk_x0;
+  (void)blk_x1;
+  for (int visit = 0; visit < b->num_visits; ++visit) {
+    const int visit_y_pos = b->y_pos[visit];
+    for (int v_pos = visit_y_pos;
+         v_pos < visit_y_pos + block_size && v_pos < b->tile_height;
+         v_pos += unit_size) {
+      const int stripe_i_min =
+          AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
+      const int stripe_i_max =
+          AVMMIN(v_pos + unit_size,
+                 b->tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+          b->tile_top;
+      const int stripe_full =
+          stripe_i_min == v_pos + b->tile_top &&
+          stripe_i_max == v_pos + unit_size + b->tile_top &&
+          stripe_i_max > stripe_i_min && ((stripe_i_min & 1) == 0) &&
+          ((stripe_i_max & 1) == 0);
+      if (!stripe_full) return 0;
+      (void)num_tile_rows;
+      for (int u_pos = b->x_pos;
+           u_pos < b->x_pos + block_size && u_pos < b->tile_width;
+           u_pos += unit_size) {
+        int j_min = AVMMAX(u_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_left;
+        int j_max = AVMMIN(u_pos + unit_size,
+                           b->tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                    b->tile_left;
+        const int unit_full =
+            stripe_full && j_min == u_pos + b->tile_left &&
+            j_max == u_pos + unit_size + b->tile_left && j_max > j_min &&
+            ((j_min & 1) == 0) && ((j_max & 1) == 0);
+        if (!unit_full) return 0;
+        const int tile_boundary_left =
+            cm->seq_params.disable_loopfilters_across_tiles
+                ? (j_min == b->tile_left)
+                : (j_min == 0);
+        const int tile_boundary_right =
+            cm->seq_params.disable_loopfilters_across_tiles
+                ? (j_max == b->tile_right)
+                : (j_max == cm->cur_frame->buf.y_width);
+        if (tile_boundary_left || tile_boundary_right) return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static void gdf_eval_split_task(const GdfEvalCtx *ctx,
+                                const GdfEvalTask *task) {
+  AV2_COMMON *cm = ctx->cm;
+  GdfInfo *gi = ctx->gi;
+  const GdfBlockUnit *b = task->b;
+  const int unit_size = ctx->unit_size;
+  const int visit = task->visit;
+  const int v_pos = task->v_pos;
+  GdfTaskResult *partial = &ctx->task_results[task->task_index];
+  memset(partial, 0, sizeof(*partial));
+  const int blk_mult =
+      (b->blk_idx >= 0 && b->blk_idx < cm->gdf_info.gdf_block_num)
+          ? ctx->blk_id_mult[b->blk_idx]
+          : 0;
+  const int blk_x0 = b->tile_left + b->x_pos;
+  const int blk_x1 =
+      b->tile_left + AVMMIN(b->x_pos + ctx->block_size, b->tile_width);
+  const int win_x0 = blk_x0 - GDF_TEST_EXTRA_HOR_BORDER;
+  const int visit_y_pos = b->y_pos[visit];
+  const int visit_stripe_base = b->stripe_base[visit];
+  const int blk_stripe = (v_pos - visit_y_pos) / unit_size;
+  const int stripe_i_min =
+      AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
+  const int stripe_i_max =
+      AVMMIN(v_pos + unit_size, b->tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+      b->tile_top;
+  int copy_above = 1, copy_below = 1;
+  if (cm->seq_params.disable_loopfilters_across_tiles == 0) {
+    if (v_pos == -GDF_TEST_STRIPE_OFF && b->tile_row != 0) copy_above = 0;
+    if (v_pos + unit_size >= b->tile_height &&
+        b->tile_row != ctx->num_tile_rows - 1)
+      copy_below = 0;
+  }
+  gdf_stage_guided_window(cm, gi, stripe_i_min, stripe_i_max, blk_x0, blk_x1,
+                          visit_stripe_base + blk_stripe, copy_above,
+                          copy_below);
+  const int win_y0 = stripe_i_min - GDF_TEST_EXTRA_VER_BORDER;
+  const int i_min = stripe_i_min;
+  const int i_max = stripe_i_max;
+  int64_t total_partial[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM] = { { 0 } };
+  for (int u_pos = b->x_pos;
+       u_pos < b->x_pos + ctx->block_size && u_pos < b->tile_width;
+       u_pos += unit_size) {
+    int j_min = AVMMAX(u_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_left;
+    int j_max = AVMMIN(u_pos + unit_size,
+                       b->tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                b->tile_left;
+    if (!bru_is_sb_active(cm, j_min >> MI_SIZE_LOG2, i_min >> MI_SIZE_LOG2)) {
+      continue;
+    }
+    const uint16_t *win = gi->win_ptr;
+    const int ws = gi->win_stride;
+    gdf_set_lap_and_cls_unit(
+        i_min, i_max, j_min, j_max,
+        win + (i_min - 1 - win_y0) * ws + (j_min - 1 - win_x0), ws,
+        ctx->bit_depth, gi->lap_ptr, gi->lap_stride, gi->cls_ptr,
+        gi->cls_stride);
+    const uint16_t *win_inf = win + (i_min - win_y0) * ws + (j_min - win_x0);
+    for (int qp_pair = 0; qp_pair < GDF_RDO_QP_NUM; qp_pair += 2) {
+      const int qp0 = qp_pair;
+      const int qp1 = qp_pair + 1;
+      gdf_inference_pair_unit(
+          i_min, i_max, j_min, j_max, qp0 + ctx->qp_idx_base,
+          qp1 + ctx->qp_idx_base, win_inf, ws, gi->lap_ptr, gi->lap_stride,
+          gi->cls_ptr, gi->cls_stride, gi->err_ptr, ctx->err_pic_alt,
+          gi->err_stride, ctx->pxl_shift, ctx->ref_dst_idx);
+      int64_t *flg_ptrs0[GDF_RDO_SCALE_NUM];
+      int64_t *flg_ptrs1[GDF_RDO_SCALE_NUM];
+      for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
+        flg_ptrs0[scale_idx] = &partial->flg[scale_idx][qp0];
+        flg_ptrs1[scale_idx] = &partial->flg[scale_idx][qp1];
+      }
+      gdf_score_unit_pair_local(
+          ctx->rec_pnt, ctx->org_pnt, ctx->rec_stride, ctx->org_stride,
+          gi->err_ptr, ctx->err_pic_alt, gi->err_stride, i_min, i_max, j_min,
+          j_max, ctx->pxl_max, ctx->err_shift, ctx->err_shift_half_pow2,
+          &partial->rec, flg_ptrs0, flg_ptrs1, qp0, qp1, &total_partial[0][0],
+          blk_mult);
+    }
+  }
+  for (int s = 0; s < GDF_RDO_SCALE_NUM; ++s) {
+    for (int q = 0; q < GDF_RDO_QP_NUM; ++q) {
+      ctx->total_flg[s * GDF_RDO_QP_NUM + q] += total_partial[s][q];
+    }
+  }
+}
+
 static int gdf_eval_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   gdf_lfmt_qos();
   GdfEvalCtx *ctx = (GdfEvalCtx *)arg1;
   memset(ctx->err_pic_alt, 0, ctx->err_alt_elems * sizeof(int16_t));
-  const int num_blocks = ctx->num_blocks;
+  const int num_tasks = ctx->num_tasks;
   const int active = ctx->nthreads;
-  const int *const order = ctx->block_order;
-  const int64_t *const prefix = ctx->block_prefix;
-  const int64_t total_work = ctx->total_work;
+  const GdfEvalTask *const tasks = ctx->tasks;
   for (;;) {
     int begin = __atomic_load_n(ctx->next_block, __ATOMIC_RELAXED);
-    if (begin >= num_blocks) return 1;
+    if (begin >= num_tasks) return 1;
     int end;
-    const int remaining_tasks = num_blocks - begin;
-    if (remaining_tasks <= 2 * active) {
+    const int remaining = num_tasks - begin;
+    if (remaining <= 2 * active) {
       end = begin + 1;
     } else {
-      const int64_t remaining_work = total_work - prefix[begin];
-      int64_t target = remaining_work / (2 * active);
-      if (target < 1) target = 1;
-      int64_t acc = 0;
-      end = begin;
-      while (end < num_blocks && acc < target) {
-        acc += prefix[end + 1] - prefix[end];
-        ++end;
-      }
-      if (end <= begin) end = begin + 1;
+      const int chunk = (remaining + 3 * active - 1) / (3 * active);
+      end = begin + (chunk > 1 ? chunk : 1);
+      if (end > num_tasks) end = num_tasks;
     }
     if (!__atomic_compare_exchange_n(ctx->next_block, &begin, end, 0,
                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
       continue;
     }
     for (int i = begin; i < end; ++i) {
-      gdf_eval_block(ctx, &ctx->blocks[order[i]]);
+      const GdfEvalTask *task = &tasks[i];
+      if (task->split) {
+        gdf_eval_split_task(ctx, task);
+      } else {
+        gdf_eval_block(ctx, task->b);
+      }
     }
   }
   return 1;
@@ -4967,6 +5126,14 @@ static int64_t gdf_block_work(const AV2_COMMON *cm, const GdfBlockUnit *b) {
     }
   }
   return work > 0 ? work : 1;
+}
+
+static int gdf_eval_task_cmp(const void *pa, const void *pb) {
+  const GdfEvalTask *a = (const GdfEvalTask *)pa;
+  const GdfEvalTask *b = (const GdfEvalTask *)pb;
+  if (a->work != b->work) return a->work < b->work ? 1 : -1;
+  if (a->order != b->order) return a->order < b->order ? -1 : 1;
+  return 0;
 }
 
 static int gdf_block_rank_cmp(const void *pa, const void *pb) {
@@ -5374,15 +5541,18 @@ typedef struct {
   GdfJob *jobs;
   /*!\brief Number of entries in jobs */
   int num_jobs;
-  /*!\brief Index of the next job to take, guarded by mutex */
+  /*!\brief Index of the next job to take (atomic claim cursor) */
   int next_job;
   /*!\brief Gathers the search errors when set, otherwise the jobs filter the
    * frame */
   GdfSearchErrors *errors;
-#if CONFIG_MULTITHREAD
-  /*!\brief Guards next_job */
-  pthread_mutex_t mutex;
-#endif
+  /*!\brief Set when a validated filter job fails unexpectedly. */
+  int failed;
+  int cancel;
+  int fail_job;
+  int fail_blk;
+  int fail_i;
+  int fail_j;
 } GdfJobQueue;
 
 // Runs the GDF jobs of the queue until none are left. It must not raise errors.
@@ -5390,19 +5560,142 @@ static int gdf_job_worker(void *arg1, void *arg2) {
   GdfJobQueue *queue = (GdfJobQueue *)arg1;
   GdfStripeBuf *sb = (GdfStripeBuf *)arg2;
   while (1) {
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(&queue->mutex);
-#endif
-    const int i = queue->next_job++;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_unlock(&queue->mutex);
-#endif
+    if (__atomic_load_n(&queue->cancel, __ATOMIC_ACQUIRE)) break;
+    const int i =
+        __atomic_fetch_add(&queue->next_job, 1, __ATOMIC_RELAXED);
     if (i >= queue->num_jobs) break;
     if (queue->errors) {
       gdf_search_job(queue->cpi, sb, queue->rows, &queue->jobs[i],
                      queue->errors);
-    } else {
-      gdf_filter_job(&queue->cpi->common, sb, queue->rows, &queue->jobs[i]);
+    } else if (!gdf_filter_job_checked(&queue->cpi->common, sb, queue->rows,
+                                       &queue->jobs[i])) {
+      int expected = 0;
+      if (__atomic_compare_exchange_n(&queue->failed, &expected, 1, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        queue->fail_job = i;
+      }
+      __atomic_store_n(&queue->cancel, 1, __ATOMIC_RELEASE);
+      break;
+    }
+  }
+  return 1;
+}
+
+typedef struct {
+  AV2_COMMON *cm;
+  const GdfBlockRow *rows;
+  const GdfJob *jobs;
+  int num_jobs;
+  int next_job;
+  int failed;
+  int fail_job;
+  int fail_blk;
+  int fail_i;
+  int fail_j;
+} GdfJobValidateQueue;
+
+typedef struct {
+  int fail_job;
+  int fail_blk;
+  int fail_i;
+  int fail_j;
+} GdfJobFailureInfo;
+
+// Checks one filter job range for structural BRU errors without touching the
+// frame. Returns 1 and fills the failure coordinates when invalid.
+static int gdf_validate_job_range(const AV2_COMMON *cm,
+                                  const GdfBlockRow *rows, const GdfJob *job,
+                                  int job_index, GdfJobFailureInfo *out) {
+  const GdfInfo *gi = &cm->gdf_info;
+  const int num_tile_rows = cm->tiles.rows;
+  const int tile_height_default = 0;
+  (void)tile_height_default;
+  int job_j_min_unused;
+  (void)job_j_min_unused;
+  for (int r = job->row0; r < job->row0 + job->num_rows; ++r) {
+    const GdfBlockRow *row = &rows[r];
+    const int tile_row = row->tile_row;
+    TileInfo tile_info;
+    av2_tile_init(&tile_info, cm, tile_row, 0);
+    const AV2PixelRect row_rect = av2_get_tile_rect(&tile_info, cm, 0);
+    const int tile_height = row_rect.bottom - row_rect.top;
+    for (int v_pos = row->y_pos;
+         v_pos < row->y_pos + gi->gdf_block_size && v_pos < tile_height;
+         v_pos += gi->gdf_unit_size) {
+      const int stripe_i_min =
+          AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + row_rect.top;
+      const int stripe_i_max =
+          AVMMIN(v_pos + gi->gdf_unit_size,
+                 tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+          row_rect.top;
+      (void)num_tile_rows;
+      for (int blk = job->blk0; blk < job->blk1; ++blk) {
+        const int blk_idx = row->blk_idx0 + blk;
+        int tile_col, x_pos;
+        gdf_get_block_col(cm, blk, &tile_col, &x_pos);
+        av2_tile_init(&tile_info, cm, tile_row, tile_col);
+        const AV2PixelRect tile_rect = av2_get_tile_rect(&tile_info, cm, 0);
+        const int tile_width = tile_rect.right - tile_rect.left;
+        for (int u_pos = x_pos;
+             u_pos < x_pos + gi->gdf_block_size && u_pos < tile_width;
+             u_pos += gi->gdf_unit_size) {
+          int i_min = stripe_i_min;
+          int i_max = stripe_i_max;
+          int j_min =
+              AVMMAX(u_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + tile_rect.left;
+          int j_max = AVMMIN(u_pos + gi->gdf_unit_size,
+                             tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                      tile_rect.left;
+          int use_gdf_local = 1;
+          if (cm->bru.enabled) {
+            const int mbmi_idx = get_mi_grid_idx(
+                &cm->mi_params,
+                AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                    MI_SIZE_LOG2,
+                j_min >> MI_SIZE_LOG2);
+            use_gdf_local =
+                cm->mi_params.mi_grid_base[mbmi_idx]->local_gdf_mode;
+          }
+          use_gdf_local &=
+              gdf_block_adjust_and_validate(&i_min, &i_max, &j_min, &j_max);
+          if ((gi->gdf_mode == 1 || gi->gdf_block_flags[blk_idx]) &&
+              use_gdf_local) {
+            const int bru_blk_skip = !bru_is_sb_active(
+                cm, j_min >> MI_SIZE_LOG2,
+                AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                    MI_SIZE_LOG2);
+            if (cm->bru.enabled && bru_blk_skip) {
+              out->fail_job = job_index;
+              out->fail_blk = blk_idx;
+              out->fail_i = i_min;
+              out->fail_j = j_min;
+              return 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int gdf_validate_job_worker(void *arg1, void *arg2) {
+  (void)arg2;
+  GdfJobValidateQueue *vq = (GdfJobValidateQueue *)arg1;
+  while (!__atomic_load_n(&vq->failed, __ATOMIC_ACQUIRE)) {
+    const int i = __atomic_fetch_add(&vq->next_job, 1, __ATOMIC_RELAXED);
+    if (i >= vq->num_jobs) break;
+    GdfJobFailureInfo local = { -1, -1, -1, -1 };
+    if (gdf_validate_job_range(vq->cm, vq->rows, &vq->jobs[i], i, &local)) {
+      int expected = 0;
+      if (__atomic_compare_exchange_n(&vq->failed, &expected, 1, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        vq->fail_job = local.fail_job;
+        vq->fail_blk = local.fail_blk;
+        vq->fail_i = local.fail_i;
+        vq->fail_j = local.fail_j;
+      }
+      break;
     }
   }
   return 1;
@@ -5437,21 +5730,54 @@ static void gdf_run_jobs(AV2_COMP *cpi, GdfStripeBuf *bufs, int num_bufs,
   queue.num_jobs = gdf_get_jobs(cm, rows, num_rows, blks_per_job, queue.jobs);
   queue.next_job = 0;
   queue.errors = errors;
+  queue.failed = 0;
+  queue.cancel = 0;
+  queue.fail_job = -1;
+  queue.fail_blk = -1;
+  queue.fail_i = -1;
+  queue.fail_j = -1;
 
-  // The worker always locks the mutex, so it is set up even for one worker.
-#if CONFIG_MULTITHREAD
-  pthread_mutex_init(&queue.mutex, NULL);
-#endif
-  // With BRU the filter can raise errors, so it must run on one thread.
-  assert(num_bufs <= 1 || !cpi->oxcf.tool_cfg.enable_bru);
   const int num_workers = AVMMIN(num_bufs, queue.num_jobs);
+  // Validate BRU filtering ranges concurrently before any worker mutates the
+  // reconstructed picture; structured errors are reported on this thread.
+  if (errors == NULL && cm->bru.enabled && queue.num_jobs > 0) {
+    GdfJobValidateQueue vq;
+    memset(&vq, 0, sizeof(vq));
+    vq.cm = cm;
+    vq.rows = rows;
+    vq.jobs = queue.jobs;
+    vq.num_jobs = queue.num_jobs;
+    vq.next_job = 0;
+    vq.failed = 0;
+    if (!av2_run_workers(cpi->mt_info.workers, num_workers,
+                         gdf_validate_job_worker, &vq, NULL, 0)) {
+      avm_free(queue.jobs);
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "GDF validation worker failed");
+    }
+    if (vq.failed) {
+      const int fjob = vq.fail_job;
+      const int fblk = vq.fail_blk;
+      const int fi = vq.fail_i;
+      const int fj = vq.fail_j;
+      avm_free(queue.jobs);
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "GDF on not active SB (job %d block %d at %d,%d)",
+                         fjob, fblk, fi, fj);
+    }
+  }
   const int ok = av2_run_workers(cpi->mt_info.workers, num_workers,
                                  gdf_job_worker, &queue, bufs, sizeof(*bufs));
-#if CONFIG_MULTITHREAD
-  pthread_mutex_destroy(&queue.mutex);
-#endif
+  const int failed = queue.failed;
+  const int fjob = queue.fail_job;
+  const int fblk = queue.fail_blk;
   avm_free(queue.jobs);
   if (!ok) avm_internal_error(&cm->error, AVM_CODEC_ERROR, "GDF job failed");
+  if (failed) {
+    avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                       "GDF filter failed on validated job %d block %d", fjob,
+                       fblk);
+  }
 }
 
 static void gdf_alloc_rdo_buffers(AV2_COMMON *cm, GdfRdoBuffers *bufs,
@@ -5646,7 +5972,84 @@ static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
       block_prefix[i + 1] = block_prefix[i] + block_rank[i].work;
     }
     const int64_t total_block_work = block_prefix[num_blocks];
+    (void)total_block_work;
     avm_free(block_rank);
+    // Expand heavy blocks into visit/unit-row tasks with private error
+    // partials, bounded by a small scratch budget.
+    const int task_cap = num_blocks * 4 + lfmt_threads * 4 + 4;
+    GdfEvalTask *tasks =
+        (GdfEvalTask *)avm_malloc((size_t)task_cap * sizeof(*tasks));
+    int num_tasks = 0;
+    int split_budget = AVMMIN(num_blocks * 3, lfmt_threads * 4);
+    const int unit_size = cm->gdf_info.gdf_unit_size;
+    const int block_size = cm->gdf_info.gdf_block_size;
+    for (int bi = 0; bi < num_blocks; ++bi) {
+      const GdfBlockUnit *b = &blocks[block_order[bi]];
+      int subtasks = 0;
+      for (int visit = 0; visit < b->num_visits; ++visit) {
+        const int visit_y_pos = b->y_pos[visit];
+        for (int v_pos = visit_y_pos;
+             v_pos < visit_y_pos + block_size && v_pos < b->tile_height;
+             v_pos += unit_size) {
+          ++subtasks;
+        }
+      }
+      GdfEvalCtx probe;
+      memset(&probe, 0, sizeof(probe));
+      probe.cm = cm;
+      probe.block_size = block_size;
+      probe.unit_size = unit_size;
+      probe.num_tile_rows = num_tile_rows;
+      const int can_split =
+          subtasks > 1 && num_tasks + subtasks <= task_cap &&
+          split_budget >= subtasks - 1 && gdf_block_splittable(&probe, b);
+      if (can_split) {
+        split_budget -= subtasks - 1;
+        for (int visit = 0; visit < b->num_visits; ++visit) {
+          const int visit_y_pos = b->y_pos[visit];
+          for (int v_pos = visit_y_pos;
+               v_pos < visit_y_pos + block_size && v_pos < b->tile_height;
+               v_pos += unit_size) {
+            const int stripe_i_min =
+                AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + b->tile_top;
+            const int stripe_i_max =
+                AVMMIN(v_pos + unit_size,
+                       b->tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                b->tile_top;
+            const int blk_w =
+                AVMMIN(b->x_pos + block_size, b->tile_width) - b->x_pos;
+            GdfEvalTask *task = &tasks[num_tasks];
+            memset(task, 0, sizeof(*task));
+            task->b = b;
+            task->visit = visit;
+            task->v_pos = v_pos;
+            task->split = 1;
+            task->work =
+                (int64_t)(stripe_i_max - stripe_i_min + 1) * blk_w;
+            task->order = num_tasks;
+            task->task_index = num_tasks;
+            ++num_tasks;
+          }
+        }
+      } else {
+        GdfEvalTask *task = &tasks[num_tasks];
+        memset(task, 0, sizeof(*task));
+        task->b = b;
+        task->visit = -1;
+        task->v_pos = 0;
+        task->split = 0;
+        task->work = gdf_block_work(cm, b);
+        task->order = num_tasks;
+        task->task_index = num_tasks;
+        ++num_tasks;
+      }
+    }
+    if (num_tasks > 1) {
+      qsort(tasks, num_tasks, sizeof(*tasks), gdf_eval_task_cmp);
+    }
+    GdfTaskResult *task_results = (GdfTaskResult *)avm_malloc(
+        (size_t)AVMMAX(num_tasks, 1) * sizeof(*task_results));
+    if (num_tasks > 0) memset(task_results, 0, (size_t)num_tasks * sizeof(*task_results));
     GdfInfo *thread_gdf = cpi->gdf_worker_info;
     GdfEvalCtx *ctxs =
         (GdfEvalCtx *)avm_malloc(lfmt_threads * sizeof(*ctxs));
@@ -5682,6 +6085,9 @@ static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
       c->gi = &thread_gdf[t];
       c->blocks = blocks;
       c->num_blocks = num_blocks;
+      c->tasks = tasks;
+      c->num_tasks = num_tasks;
+      c->task_results = task_results;
       c->nthreads = lfmt_threads;
       c->num_tile_rows = num_tile_rows;
       c->block_size = cm->gdf_info.gdf_block_size;
@@ -5744,6 +6150,23 @@ static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
         }
       }
     }
+    for (int ti = 0; ti < num_tasks; ++ti) {
+      const GdfEvalTask *task = &tasks[ti];
+      if (!task->split) continue;
+      const GdfBlockUnit *b = task->b;
+      const int task_blk_idx = b->blk_idx;
+      if (task_blk_idx < 0 || task_blk_idx >= cm->gdf_info.gdf_block_num)
+        continue;
+      const GdfTaskResult *pr = &task_results[task->task_index];
+      rec_pic_error[task_blk_idx] += pr->rec;
+      for (int s_idx = 0; s_idx < GDF_RDO_SCALE_NUM; s_idx++) {
+        for (int q = 0; q < GDF_RDO_QP_NUM; q++) {
+          flg_pic_error[s_idx][q][task_blk_idx] += pr->flg[s_idx][q];
+        }
+      }
+    }
+    avm_free(task_results);
+    avm_free(tasks);
     avm_free(worker_err_alt);
     avm_free(worker_totals);
     avm_free(ctxs);
@@ -6310,15 +6733,31 @@ static int gdf_apply_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
-// Checks the active BRU unit condition on the calling thread before workers
-// run, so the encoder error path never executes inside a filter worker.
-static int gdf_apply_precheck_errors(AV2_COMMON *cm,
-                                     const GdfBlockUnit *blocks,
-                                     int num_blocks) {
-  if (!cm->bru.enabled) return 0;
+// Shared validation pass over GDF block ranges. Each range is checked without
+// touching pixels; structured errors are returned to the controller.
+typedef struct {
+  AV2_COMMON *cm;
+  const GdfBlockUnit *blocks;
+  int num_blocks;
+  int next_block;
+  int failed;
+  int fail_blk;
+  int fail_i;
+  int fail_j;
+} GdfBlockValidateQueue;
+
+typedef struct {
+  int fail_blk;
+  int fail_i;
+  int fail_j;
+} GdfBlockFailureInfo;
+
+static int gdf_validate_block_range(const AV2_COMMON *cm,
+                                    const GdfBlockUnit *blocks, int begin,
+                                    int end, GdfBlockFailureInfo *out) {
   const int block_size = cm->gdf_info.gdf_block_size;
   const int unit_size = cm->gdf_info.gdf_unit_size;
-  for (int bi = 0; bi < num_blocks; ++bi) {
+  for (int bi = begin; bi < end; ++bi) {
     const GdfBlockUnit *b = &blocks[bi];
     for (int visit = 0; visit < b->num_visits; ++visit) {
       const int visit_y_pos = b->y_pos[visit];
@@ -6341,11 +6780,11 @@ static int gdf_apply_precheck_errors(AV2_COMMON *cm,
           int j_max = AVMMIN(u_pos + unit_size,
                              b->tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
                       b->tile_left;
-          const int mbmi_idx =
-              get_mi_grid_idx(&cm->mi_params,
-                              AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
-                                  MI_SIZE_LOG2,
-                              j_min >> MI_SIZE_LOG2);
+          const int mbmi_idx = get_mi_grid_idx(
+              &cm->mi_params,
+              AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
+                  MI_SIZE_LOG2,
+              j_min >> MI_SIZE_LOG2);
           int use_gdf_local =
               cm->mi_params.mi_grid_base[mbmi_idx]->local_gdf_mode;
           use_gdf_local &=
@@ -6357,11 +6796,84 @@ static int gdf_apply_precheck_errors(AV2_COMMON *cm,
                 cm, j_min >> MI_SIZE_LOG2,
                 AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
                     MI_SIZE_LOG2);
-            if (bru_blk_skip) return 1;
+            if (bru_blk_skip) {
+              out->fail_blk = b->blk_idx;
+              out->fail_i = i_min;
+              out->fail_j = j_min;
+              return 1;
+            }
           }
         }
       }
     }
+  }
+  return 0;
+}
+
+static int gdf_validate_block_worker(void *arg1, void *arg2) {
+  (void)arg2;
+  GdfBlockValidateQueue *vq = (GdfBlockValidateQueue *)arg1;
+  while (!__atomic_load_n(&vq->failed, __ATOMIC_ACQUIRE)) {
+    const int begin =
+        __atomic_fetch_add(&vq->next_block, 1, __ATOMIC_RELAXED);
+    if (begin >= vq->num_blocks) break;
+    const int end = AVMMIN(begin + 1, vq->num_blocks);
+    GdfBlockFailureInfo local = { -1, -1, -1 };
+    if (gdf_validate_block_range(vq->cm, vq->blocks, begin, end, &local)) {
+      int expected = 0;
+      if (__atomic_compare_exchange_n(&vq->failed, &expected, 1, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        vq->fail_blk = local.fail_blk;
+        vq->fail_i = local.fail_i;
+        vq->fail_j = local.fail_j;
+      }
+      break;
+    }
+  }
+  return 1;
+}
+
+static int gdf_apply_precheck_errors(AV2_COMMON *cm,
+                                     const GdfBlockUnit *blocks,
+                                     int num_blocks, AVxWorker *workers,
+                                     int nworkers, int *fail_blk,
+                                     int *fail_i, int *fail_j) {
+  if (!cm->bru.enabled || num_blocks <= 0) return 0;
+  GdfBlockValidateQueue vq;
+  memset(&vq, 0, sizeof(vq));
+  vq.cm = cm;
+  vq.blocks = blocks;
+  vq.num_blocks = num_blocks;
+  vq.next_block = 0;
+  vq.failed = 0;
+  vq.fail_blk = -1;
+  vq.fail_i = -1;
+  vq.fail_j = -1;
+  const int active =
+      (workers != NULL && nworkers > 1) ? AVMMIN(nworkers, num_blocks) : 1;
+  if (active > 1) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 1; i < active; ++i) {
+      AVxWorker *const worker = &workers[i - 1];
+      worker->hook = gdf_validate_block_worker;
+      worker->data1 = &vq;
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    gdf_validate_block_worker(&vq, NULL);
+    for (int i = 1; i < active; ++i) {
+      if (!winterface->sync(&workers[i - 1])) {
+        assert(0 && "GDF validate worker failed");
+      }
+    }
+  } else {
+    gdf_validate_block_worker(&vq, NULL);
+  }
+  if (vq.failed) {
+    if (fail_blk) *fail_blk = vq.fail_blk;
+    if (fail_i) *fail_i = vq.fail_i;
+    if (fail_j) *fail_j = vq.fail_j;
+    return 1;
   }
   return 0;
 }
@@ -6395,13 +6907,15 @@ static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
     gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
-  if (gdf_apply_precheck_errors(cm, blocks, num_blocks)) {
+  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
+  if (workers == NULL) {
     avm_free(blocks);
     gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
-  AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
-  if (workers == NULL) {
+  int fail_blk = -1, fail_i = -1, fail_j = -1;
+  if (gdf_apply_precheck_errors(cm, blocks, num_blocks, workers, lfmt_threads,
+                                &fail_blk, &fail_i, &fail_j)) {
     avm_free(blocks);
     gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;

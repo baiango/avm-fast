@@ -1495,6 +1495,8 @@ static void loop_restoration_alloc(AV2LrSync *lr_sync, AV2_COMMON *cm,
                   avm_malloc(sizeof(*lr_sync->job_queue) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_sort_keys,
                   avm_malloc(sizeof(*lr_sync->job_sort_keys) * num_rows_lr));
+  CHECK_MEM_ERROR(cm, lr_sync->job_dispatch,
+                  avm_malloc(sizeof(*lr_sync->job_dispatch) * num_rows_lr));
   CHECK_MEM_ERROR(cm, lr_sync->job_template,
                   avm_malloc(sizeof(*lr_sync->job_template) * num_rows_lr));
 }
@@ -1510,6 +1512,7 @@ void av2_loop_restoration_dealloc(AV2LrSync *lr_sync, int num_workers) {
 #endif  // CONFIG_MULTITHREAD
 
     avm_free(lr_sync->job_sort_keys);
+    avm_free(lr_sync->job_dispatch);
     avm_free(lr_sync->job_template);
     avm_free(lr_sync->job_queue);
 
@@ -1909,8 +1912,213 @@ static INLINE int lr_jobs_same_stripe(const AV2LrMTInfo *a,
          b->hunit_start == a->hunit_end;
 }
 
+#define LR_ROSTER_BUCKETS 16
+
+typedef struct LrRosterBand {
+  const AV2LrMTInfo *job_template;
+  const AV2LrStruct *lr_ctxt;
+  AV2_COMMON *cm;
+  const int *band_start;
+  const int *band_end;
+  AV2LrMTInfo *out;
+  int out_count;
+  int bucket_counts[LR_ROSTER_BUCKETS];
+} LrRosterBand;
+
+static INLINE int lr_work_bucket(int work) {
+  int b = 0;
+  unsigned w = work > 0 ? (unsigned)work : 0;
+  while ((w >>= 1) != 0 && b < LR_ROSTER_BUCKETS - 1) ++b;
+  return b;
+}
+
+// Builds bundles for template entries [start, end) from one stripe-aligned
+// band. Bundles never cross stripe boundaries, and adjacent RESTORE_NONE spans
+// stay packed together. The result is written into a disjoint slice of the
+// backing job array.
+static void lr_build_roster_band(LrRosterBand *band, int start, int end) {
+  const FilterFrameCtxt *ctxt = band->lr_ctxt->ctxt;
+  const AV2LrMTInfo *const job_template = band->job_template;
+  AV2LrMTInfo *const out = band->out;
+  band->bucket_counts[0] = 0;
+  for (int b = 1; b < LR_ROSTER_BUCKETS; ++b) band->bucket_counts[b] = 0;
+  int num_out = 0;
+  for (int ti = start; ti < end;) {
+    const AV2LrMTInfo *const first = &job_template[ti];
+    const int plane = first->plane;
+    const int is_uv = plane > 0;
+    const int unit_idx = first->unit_idx0 +
+                         first->lr_unit_row * first->unit_stride +
+                         first->hunit_start;
+    const RestorationType rtype =
+        ctxt[plane].rsi->unit_info[unit_idx].restoration_type;
+    int end_ti = ti + 1;
+    int hunit_end = first->hunit_end;
+    int work = (first->limits.h_end - first->limits.h_start) *
+               lr_unit_cost(rtype, is_uv) * first->proc_height;
+    if (rtype == RESTORE_NONE) {
+      while (end_ti < end) {
+        const AV2LrMTInfo *const next = &job_template[end_ti];
+        if (!lr_jobs_same_stripe(first, next)) break;
+        const int next_unit_idx = next->unit_idx0 +
+                                  next->lr_unit_row * next->unit_stride +
+                                  next->hunit_start;
+        const RestorationType next_rtype =
+            ctxt[plane].rsi->unit_info[next_unit_idx].restoration_type;
+        if (next_rtype != RESTORE_NONE) break;
+        hunit_end = next->hunit_end;
+        work += (next->limits.h_end - next->limits.h_start) *
+                lr_unit_cost(next_rtype, is_uv) * next->proc_height;
+        ++end_ti;
+      }
+    }
+    AV2LrMTInfo *const job = &out[num_out];
+    *job = *first;
+    const AV2LrMTInfo *const last = &job_template[end_ti - 1];
+    job->hunit_end = hunit_end;
+    job->limits.h_end = last->limits.h_end;
+    job->remaining_stripes.h_end = last->limits.h_end;
+    job->none_type_count =
+        rtype == RESTORE_NONE ? hunit_end - job->hunit_start : 0;
+    job->work_estimate = work;
+    job->order = ti;
+    band->bucket_counts[lr_work_bucket(work)]++;
+    ++num_out;
+    ti = end_ti;
+  }
+  band->out_count = num_out;
+}
+
+static int lr_roster_band_worker(void *arg1, void *arg2) {
+  (void)arg2;
+  LrRosterBand *band = (LrRosterBand *)arg1;
+  lr_build_roster_band(band, *band->band_start, *band->band_end);
+  return 1;
+}
+
+// Builds the encoder LR roster in parallel: stripe-aligned bands make private
+// bundles and bucket counts, the caller prefix-sums the buckets into a dispatch
+// index, and workers consume that index directly without permuting jobs.
+static int enqueue_lr_jobs_enc_mt(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
+                                  AV2_COMMON *cm, AVxWorker *workers,
+                                  int nworkers) {
+  const int num_jobs = lr_sync->job_template_count;
+  const AV2LrMTInfo *const job_template = lr_sync->job_template;
+  if (nworkers <= 1 || num_jobs < 2) return 0;
+  int *group_start = (int *)avm_malloc((size_t)(num_jobs + 1) *
+                                       sizeof(*group_start));
+  if (group_start == NULL) return 0;
+  int num_groups = 0;
+  group_start[num_groups++] = 0;
+  for (int t = 1; t < num_jobs; ++t) {
+    if (!lr_jobs_same_stripe(&job_template[t - 1], &job_template[t])) {
+      group_start[num_groups++] = t;
+    }
+  }
+  group_start[num_groups] = num_jobs;
+  int bands = AVMMIN(nworkers, num_groups);
+  if (bands > MAX_NUM_THREADS) bands = MAX_NUM_THREADS;
+  if (bands < 2) {
+    avm_free(group_start);
+    return 0;
+  }
+  LrRosterBand *band_data =
+      (LrRosterBand *)avm_calloc((size_t)bands, sizeof(*band_data));
+  int *band_starts =
+      (int *)avm_malloc((size_t)bands * sizeof(*band_starts));
+  int *band_ends = (int *)avm_malloc((size_t)bands * sizeof(*band_ends));
+  if (band_data == NULL || band_starts == NULL || band_ends == NULL) {
+    avm_free(group_start);
+    avm_free(band_data);
+    avm_free(band_starts);
+    avm_free(band_ends);
+    return 0;
+  }
+  for (int b = 0; b < bands; ++b) {
+    const int g0 = (b * num_groups) / bands;
+    const int g1 = ((b + 1) * num_groups) / bands;
+    band_starts[b] = group_start[g0];
+    band_ends[b] = group_start[g1];
+    LrRosterBand *bd = &band_data[b];
+    bd->job_template = job_template;
+    bd->lr_ctxt = lr_ctxt;
+    bd->cm = cm;
+    bd->band_start = &band_starts[b];
+    bd->band_end = &band_ends[b];
+    bd->out = lr_sync->job_queue + band_starts[b];
+    bd->out_count = 0;
+  }
+  avm_free(group_start);
+
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < bands; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = lr_roster_band_worker;
+    worker->data1 = &band_data[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  lr_roster_band_worker(&band_data[0], NULL);
+  for (int i = 1; i < bands; ++i) {
+    if (!winterface->sync(&workers[i])) {
+      assert(0 && "LR roster band worker failed");
+    }
+  }
+
+  int bucket_counts[LR_ROSTER_BUCKETS] = { 0 };
+  int total_out = 0;
+  for (int b = 0; b < bands; ++b) {
+    total_out += band_data[b].out_count;
+    for (int k = 0; k < LR_ROSTER_BUCKETS; ++k) {
+      bucket_counts[k] += band_data[b].bucket_counts[k];
+    }
+  }
+  int bucket_base[LR_ROSTER_BUCKETS];
+  int pos = 0;
+  for (int k = LR_ROSTER_BUCKETS - 1; k >= 0; --k) {
+    bucket_base[k] = pos;
+    pos += bucket_counts[k];
+  }
+  assert(pos == total_out);
+  int band_bucket_base[LR_ROSTER_BUCKETS];
+  int *seen = (int *)avm_calloc((size_t)bands * LR_ROSTER_BUCKETS,
+                                sizeof(*seen));
+  if (seen == NULL) {
+    avm_free(band_data);
+    avm_free(band_starts);
+    avm_free(band_ends);
+    return 0;
+  }
+  for (int k = 0; k < LR_ROSTER_BUCKETS; ++k) band_bucket_base[k] = bucket_base[k];
+  for (int b = 0; b < bands; ++b) {
+    const LrRosterBand *bd = &band_data[b];
+    for (int i = 0; i < bd->out_count; ++i) {
+      const int backing = band_starts[b] + i;
+      const int bucket =
+          lr_work_bucket(lr_sync->job_queue[backing].work_estimate);
+      const int dispatch_pos =
+          band_bucket_base[bucket] + seen[b * LR_ROSTER_BUCKETS + bucket];
+      lr_sync->job_dispatch[dispatch_pos] = backing;
+      seen[b * LR_ROSTER_BUCKETS + bucket]++;
+    }
+    for (int k = 0; k < LR_ROSTER_BUCKETS; ++k) {
+      band_bucket_base[k] += bd->bucket_counts[k];
+    }
+  }
+  avm_free(seen);
+  avm_free(band_data);
+  avm_free(band_starts);
+  avm_free(band_ends);
+  lr_sync->jobs_enqueued = total_out;
+#if CONFIG_MULTITHREAD
+  __atomic_store_n(&lr_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
+#endif
+  return 1;
+}
+
 static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
-                               AV2_COMMON *cm) {
+                               AV2_COMMON *cm, AVxWorker *workers,
+                               int nworkers) {
   FilterFrameCtxt *ctxt = lr_ctxt->ctxt;
 
   const int num_planes = av2_num_planes(cm);
@@ -1928,6 +2136,11 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
 
   const int num_jobs = lr_sync->job_template_count;
   if (num_jobs > lr_sync->rows) return 0;
+  if (workers != NULL && nworkers > 1 &&
+      enqueue_lr_jobs_enc_mt(lr_sync, lr_ctxt, cm, workers, nworkers)) {
+    return 1;
+  }
+
   const AV2LrMTInfo *const job_template = lr_sync->job_template;
   AV2LrSortKey *const keys = lr_sync->job_sort_keys;
   AV2LrMTInfo *const lr_job_queue = lr_sync->job_queue;
@@ -1994,6 +2207,9 @@ static int enqueue_lr_jobs_enc(AV2LrSync *lr_sync, AV2LrStruct *lr_ctxt,
       cur = next;
     }
   }
+  // The serial path already permuted the queue in place; identity dispatch
+  // preserves the same consumption order.
+  for (int i = 0; i < num_bundled; ++i) lr_sync->job_dispatch[i] = i;
   lr_sync->jobs_enqueued = num_bundled;
 #if CONFIG_MULTITHREAD
   __atomic_store_n(&lr_sync->jobs_dequeued, 0, __ATOMIC_RELEASE);
@@ -2007,8 +2223,12 @@ static AV2LrMTInfo *get_lr_job_info_enc(AV2LrSync *lr_sync) {
 #if CONFIG_MULTITHREAD
   const int idx =
       __atomic_fetch_add(&lr_sync->jobs_dequeued, 1, __ATOMIC_RELAXED);
-  if (idx < lr_sync->jobs_enqueued)
-    cur_job_info = lr_sync->job_queue + idx;
+  if (idx < lr_sync->jobs_enqueued) {
+    const int backing = lr_sync->job_dispatch != NULL
+                            ? lr_sync->job_dispatch[idx]
+                            : idx;
+    cur_job_info = lr_sync->job_queue + backing;
+  }
 #else
   (void)lr_sync;
 #endif
@@ -2109,19 +2329,25 @@ static int grow_lr_job_storage(AV2LrSync *lr_sync, int new_capacity) {
       avm_malloc(sizeof(*new_queue) * (size_t)new_capacity);
   AV2LrSortKey *const new_keys =
       avm_malloc(sizeof(*new_keys) * (size_t)new_capacity);
+  int *const new_dispatch =
+      avm_malloc(sizeof(*new_dispatch) * (size_t)new_capacity);
   AV2LrMTInfo *const new_template =
       avm_malloc(sizeof(*new_template) * (size_t)new_capacity);
-  if (new_queue == NULL || new_keys == NULL || new_template == NULL) {
+  if (new_queue == NULL || new_keys == NULL || new_dispatch == NULL ||
+      new_template == NULL) {
     avm_free(new_queue);
     avm_free(new_keys);
+    avm_free(new_dispatch);
     avm_free(new_template);
     return 0;
   }
   avm_free(lr_sync->job_sort_keys);
   avm_free(lr_sync->job_template);
   avm_free(lr_sync->job_queue);
+  avm_free(lr_sync->job_dispatch);
   lr_sync->job_queue = new_queue;
   lr_sync->job_sort_keys = new_keys;
+  lr_sync->job_dispatch = new_dispatch;
   lr_sync->job_template = new_template;
   lr_sync->rows = new_capacity;
   lr_sync->job_template_count = 0;
@@ -2251,7 +2477,8 @@ static void foreach_rest_unit_in_planes_mt(AV2LrStruct *lr_ctxt,
           avm_internal_error(&cm->error, AVM_CODEC_ERROR,
                              "Failed to grow restoration job storage");
       }
-      if (enqueue_lr_jobs_enc(lr_sync, lr_ctxt, cm)) break;
+      if (enqueue_lr_jobs_enc(lr_sync, lr_ctxt, cm, workers, num_workers))
+        break;
       capacity = lr_sync->rows * 2 + 1;
       if (attempt > 2)
         avm_internal_error(&cm->error, AVM_CODEC_ERROR,

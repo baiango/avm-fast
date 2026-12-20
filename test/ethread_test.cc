@@ -10,7 +10,13 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 #include "third_party/googletest/src/googletest/include/gtest/gtest.h"
 
@@ -815,7 +821,13 @@ TEST(AV2RunWorkersTest, RunsEveryWorker) {
   for (int num_workers : { 1, 2, 3, 8 }) {
     std::vector<AVxWorker> workers(num_workers);
     for (AVxWorker &worker : workers) winterface->init(&worker);
-    for (int i = 1; i < num_workers; ++i) {
+    AVxBatchHub *const hub =
+        avm_batch_hub_create(workers.data(), num_workers);
+    ASSERT_NE(hub, nullptr);
+    for (int i = 0; i < num_workers; ++i) {
+      avm_batch_hub_attach(hub, &workers[i], i);
+    }
+    for (int i = 0; i < num_workers; ++i) {
       ASSERT_TRUE(winterface->reset(&workers[i]));
     }
     std::vector<int> calls(num_workers, 0);
@@ -827,14 +839,343 @@ TEST(AV2RunWorkersTest, RunsEveryWorker) {
       EXPECT_EQ(3, calls[i])
           << "num_workers " << num_workers << " worker " << i;
     }
+    // Rapid variable-width batches exercise publication generation reuse.
+    for (int width = 1; width <= num_workers; ++width) {
+      std::fill(calls.begin(), calls.end(), 0);
+      const uint64_t mask = width >= 64 ? ~0ull : ((1ull << width) - 1ull);
+      EXPECT_EQ(1, avm_worker_batch_run(
+                       workers.data(), num_workers, CountCallsHook, nullptr, 0,
+                       calls.data(), sizeof(calls[0]), mask, 0));
+      for (int i = 0; i < num_workers; ++i) {
+        EXPECT_EQ(((mask >> i) & 1ull) ? 1 : 0, calls[i]);
+      }
+    }
+    // Failing hooks populate the error bitmap and are cleared on sync.
     EXPECT_EQ(0, av2_run_workers(workers.data(), num_workers, FailHook, nullptr,
                                  nullptr, 0));
-    // The failure must not be left on the workers for a later sync to see.
     for (int i = 0; i < num_workers; ++i) {
       EXPECT_EQ(0, workers[i].had_error)
           << "num_workers " << num_workers << " worker " << i;
     }
     for (AVxWorker &worker : workers) winterface->end(&worker);
+    avm_batch_hub_destroy(hub);
   }
 }
+
+//------------------------------------------------------------------------------
+// Worker runtime tests (R1-R10).
+
+struct BatchLaneArg {
+  int count;
+  int fail;
+  int lane;
+  uint64_t start_ns;
+};
+
+int BatchLaneHook(void *arg1, void *arg2) {
+  (void)arg2;
+  BatchLaneArg *const arg = static_cast<BatchLaneArg *>(arg1);
+  arg->start_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  ++arg->count;
+  return !arg->fail;
+}
+
+struct HubFixture {
+  std::vector<AVxWorker> workers;
+  AVxBatchHub *hub = nullptr;
+  const AVxWorkerInterface *winterface = nullptr;
+
+  explicit HubFixture(int n) : workers(n) {
+    winterface = avm_get_worker_interface();
+    for (AVxWorker &w : workers) winterface->init(&w);
+    hub = avm_batch_hub_create(workers.data(), n);
+    EXPECT_NE(hub, nullptr);
+    if (hub == nullptr) return;
+    for (int i = 0; i < n; ++i) {
+      avm_batch_hub_attach(hub, &workers[i], i);
+      EXPECT_TRUE(winterface->reset(&workers[i]));
+    }
+  }
+  ~HubFixture() {
+    for (AVxWorker &w : workers) winterface->end(&w);
+    avm_batch_hub_destroy(hub);
+  }
+};
+
+TEST(AVxWorkerBatchTest, RapidVariableWidthBatchesAndErrors) {
+  const int n = 12;
+  HubFixture f(n);
+  std::vector<BatchLaneArg> args(n);
+  for (int iter = 0; iter < 40; ++iter) {
+    const int width = 1 + (iter % n);
+    for (int i = 0; i < n; ++i) {
+      args[i].count = 0;
+      args[i].fail = 0;
+      args[i].lane = i;
+      args[i].start_ns = 0;
+    }
+    uint64_t mask = width >= 64 ? ~0ull : ((1ull << width) - 1ull);
+    // Exercise both full and sparse eligible lane sets.
+    if (iter % 3 == 1 && width > 2) mask &= ~(1ull << (width - 1));
+    const int ok = avm_batch_hub_run(
+        f.hub, n, BatchLaneHook, args.data(), sizeof(BatchLaneArg), nullptr, 0,
+        mask, 0);
+    EXPECT_EQ(1, ok);
+    for (int i = 0; i < n; ++i) {
+      const int expect = ((mask >> i) & 1ull) ? 1 : 0;
+      EXPECT_EQ(expect, args[i].count) << "iter " << iter << " lane " << i;
+    }
+  }
+  // Failing hook sets the error bitmap and does not poison later batches.
+  for (int i = 0; i < n; ++i) {
+    args[i].count = 0;
+    args[i].fail = (i == 5) ? 1 : 0;
+  }
+  EXPECT_EQ(0, avm_batch_hub_run(f.hub, n, BatchLaneHook, args.data(),
+                                 sizeof(BatchLaneArg), nullptr, 0, ~0ull, 0));
+  EXPECT_EQ(1, args[5].count);
+  for (int i = 0; i < n; ++i) args[i].fail = 0;
+  EXPECT_EQ(1, avm_batch_hub_run(f.hub, n, BatchLaneHook, args.data(),
+                                 sizeof(BatchLaneArg), nullptr, 0, ~0ull, 0));
+  for (int i = 0; i < n; ++i) EXPECT_EQ(2, args[i].count);
+}
+
+struct TaskGroupTestArg {
+  AVxTaskGroup *group;
+  std::atomic<int> *total;
+  std::atomic<int> *max_depth;
+  int depth;
+  int children;
+  int fail;
+};
+
+static int TaskGroupTestFn(void *arg) {
+  TaskGroupTestArg *const a = static_cast<TaskGroupTestArg *>(arg);
+  ++*a->total;
+  const int depth = avm_task_group_depth();
+  int prev = a->max_depth->load();
+  while (prev < depth && !a->max_depth->compare_exchange_weak(prev, depth)) {
+  }
+  if (avm_task_group_scratch_slot() < 0) return 0;
+  if (a->children > 0 && a->depth < 3) {
+    TaskGroupTestArg child_args[4];
+    void *child_ptrs[4];
+    for (int i = 0; i < a->children && i < 4; ++i) {
+      child_args[i] = { a->group, a->total, a->max_depth, a->depth + 1, 0,
+                        a->fail && i == 1 ? 1 : 0 };
+      child_ptrs[i] = &child_args[i];
+    }
+    const int n = a->children < 4 ? a->children : 4;
+    if (!avm_task_group_run(a->group, TaskGroupTestFn, child_ptrs, n, nullptr,
+                            0))
+      return 0;
+  }
+  return !a->fail;
+}
+
+TEST(AVxWorkerBatchTest, AdaptiveTaskGroupNestedFanOut) {
+  AVxTaskGroup *const group = avm_task_group_create(64);
+  ASSERT_NE(group, nullptr);
+  std::atomic<int> total(0);
+  std::atomic<int> max_depth(0);
+
+  for (int lanes : { 0, 1, 2, 4, 8 }) {
+    std::vector<AVxWorker> workers;
+    AVxBatchHub *hub = nullptr;
+    const AVxWorkerInterface *wi = avm_get_worker_interface();
+    if (lanes > 1) {
+      workers.resize(lanes);
+      for (AVxWorker &w : workers) wi->init(&w);
+      hub = avm_batch_hub_create(workers.data(), lanes);
+      ASSERT_NE(hub, nullptr);
+      for (int i = 0; i < lanes; ++i) {
+        avm_batch_hub_attach(hub, &workers[i], i);
+        ASSERT_TRUE(wi->reset(&workers[i]));
+      }
+    }
+    TaskGroupTestArg top[6];
+    void *ptrs[6];
+    total = 0;
+    max_depth = 0;
+    for (int i = 0; i < 6; ++i) {
+      top[i] = { group, &total, &max_depth, 0, (i == 0) ? 3 : 0, 0 };
+      ptrs[i] = &top[i];
+    }
+    EXPECT_EQ(1, avm_task_group_run(group, TaskGroupTestFn, ptrs, 6,
+                                    lanes > 1 ? workers.data() : nullptr,
+                                    lanes));
+    EXPECT_GT(total.load(), 6);
+    EXPECT_GE(max_depth.load(), 1);
+    for (AVxWorker &w : workers) wi->end(&w);
+    if (hub) avm_batch_hub_destroy(hub);
+  }
+
+  // Bounded injection overflow and failure propagation.
+  std::atomic<int> big_total(0);
+  std::vector<TaskGroupTestArg> big(200);
+  std::vector<void *> big_ptrs(200);
+  for (int i = 0; i < 200; ++i) {
+    big[i] = { group, &big_total, &max_depth, 0, 0, i == 17 ? 1 : 0 };
+    big_ptrs[i] = &big[i];
+  }
+  EXPECT_EQ(0, avm_task_group_run(group, TaskGroupTestFn, big_ptrs.data(),
+                                  200, nullptr, 0));
+  EXPECT_EQ(200, big_total.load());
+  avm_task_group_destroy(group);
+}
+
+TEST(AVxWorkerLfmtLeaseTest, TransactionalScarceLeases) {
+  const int saved_budget = avm_get_thread_budget();
+  avm_set_thread_budget(4);
+  const int cap = avm_worker_lfmt_reserve_team(64);
+  EXPECT_GE(cap, 0);
+  // All capacity is reserved: a new team gets zero auxiliaries and executes
+  // caller-only.
+  avm_worker_lfmt_team_begin(4);
+  EXPECT_EQ(0, avm_worker_lfmt_team_granted());
+  EXPECT_EQ(1, avm_worker_lfmt_team_width());
+  AVxWorker inline_worker;
+  avm_get_worker_interface()->init(&inline_worker);
+  int calls = 0;
+  inline_worker.hook = [](void *a, void *b) -> int {
+    (void)b;
+    ++*static_cast<int *>(a);
+    return 1;
+  };
+  inline_worker.data1 = &calls;
+  inline_worker.data2 = nullptr;
+  avm_worker_launch_lfmt(&inline_worker);
+  EXPECT_EQ(1, calls);
+  avm_worker_lfmt_team_end();
+  avm_worker_lfmt_release_team(cap);
+  EXPECT_EQ(0, avm_worker_lfmt_active_leases());
+
+  // Concurrent reservers share the budget and leave no residual leases.
+  std::atomic<int> granted_sum(0);
+  std::atomic<int> barrier(0);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&]() {
+      avm_worker_lfmt_team_begin(2);
+      const int g = avm_worker_lfmt_team_granted();
+      granted_sum.fetch_add(g);
+      barrier.fetch_add(1);
+      while (barrier.load() < 4) {
+      }
+      avm_worker_lfmt_team_end();
+    });
+  }
+  for (std::thread &t : threads) t.join();
+  EXPECT_LE(granted_sum.load(), cap);
+  EXPECT_EQ(0, avm_worker_lfmt_active_leases());
+  avm_set_thread_budget(saved_budget);
+}
+
+TEST(AVxWorkerWaitTest, FallbackBackendsAndInjection) {
+  const AVxWorkerInterface *const wi = avm_get_worker_interface();
+  const char *envs[] = { "AV2_THREAD_COMPLETION_FALLBACK",
+                         "AV2_THREAD_CMD_FALLBACK",
+                         "AV2_THREAD_ADDR_WAIT_ENOSYS" };
+  for (const char *env : envs) {
+    setenv(env, "1", 1);
+    std::vector<AVxWorker> workers(4);
+    for (AVxWorker &w : workers) wi->init(&w);
+    for (int i = 1; i < 4; ++i) ASSERT_TRUE(wi->reset(&workers[i]));
+    std::atomic<int> counter(0);
+    for (int iter = 0; iter < 30; ++iter) {
+      for (AVxWorker &w : workers) {
+        w.hook = [](void *a, void *b) -> int {
+          (void)b;
+          static_cast<std::atomic<int> *>(a)->fetch_add(1);
+          return 1;
+        };
+        w.data1 = &counter;
+        w.data2 = nullptr;
+        w.had_error = 0;
+      }
+      ASSERT_EQ(1, av2_run_workers(workers.data(), 4, workers[0].hook,
+                                   &counter, nullptr, 0));
+    }
+    EXPECT_GT(counter.load(), 0);
+    for (AVxWorker &w : workers) wi->end(&w);
+    unsetenv(env);
+  }
+}
+
+TEST(AVxWorkerTopologyTest, SnapshotBudgetAndTrace) {
+  const AVxTopologyInfo *const topo = avm_thread_topology();
+  ASSERT_NE(topo, nullptr);
+  EXPECT_GE(topo->logical_cpus, 1);
+  EXPECT_GE(topo->physical_cores, 1);
+  EXPECT_GE(topo->performance_cores, 1);
+  EXPECT_GE(topo->effective_cpus, 1);
+  EXPECT_GE(topo->numa_nodes, 1);
+  const int saved_budget = avm_get_thread_budget();
+  avm_set_thread_budget(3);
+  EXPECT_EQ(3, avm_get_thread_budget());
+  EXPECT_LE(avm_auto_worker_count(1), 3);
+  avm_set_thread_budget(saved_budget);
+  avm_thread_trace_enable(1);
+  EXPECT_EQ(1, avm_thread_trace_enabled());
+  avm_thread_trace_set_context(7, 123);
+  avm_thread_trace_event(1, 42);
+  avm_thread_trace_report("/dev/null");
+  avm_thread_stats_reset();
+  AVxThreadStats stats;
+  avm_thread_stats_get(&stats);
+  EXPECT_EQ(0u, stats.launches);
+  avm_thread_trace_enable(0);
+  EXPECT_EQ(0, avm_thread_trace_enabled());
+}
+
+TEST(AVxWorkerRuntimeBenchmark, Sweep) {
+  if (getenv("AV2_THREAD_BENCH") == NULL) {
+    GTEST_SKIP() << "set AV2_THREAD_BENCH=1 to run worker runtime sweeps";
+    return;
+  }
+  const int iters = getenv("AV2_THREAD_BENCH_ITERS")
+                        ? atoi(getenv("AV2_THREAD_BENCH_ITERS"))
+                        : 20;
+  const int widths[] = { 1, 2, 4, 8 };
+  for (int width : widths) {
+    if (width > MAX_NUM_THREADS) continue;
+    HubFixture f(width);
+    std::vector<BatchLaneArg> args(width);
+    std::vector<uint64_t> lat_ns;
+    auto batch_hook = [](void *a, void *b) -> int {
+      (void)b;
+      BatchLaneArg *const arg = static_cast<BatchLaneArg *>(a);
+      volatile int sink = 0;
+      for (int k = 0; k < 4000; ++k) sink += k ^ arg->lane;
+      (void)sink;
+      ++arg->count;
+      return 1;
+    };
+    for (int r = 0; r < iters; ++r) {
+      for (int i = 0; i < width; ++i) {
+        args[i].count = 0;
+        args[i].fail = 0;
+        args[i].lane = i;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      EXPECT_EQ(1, avm_batch_hub_run(
+                       f.hub, width, batch_hook, args.data(),
+                       sizeof(BatchLaneArg), nullptr, 0,
+                       width >= 64 ? ~0ull : ((1ull << width) - 1ull), 0));
+      const auto t1 = std::chrono::steady_clock::now();
+      lat_ns.push_back(
+          (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 -
+                                                                        t0)
+              .count());
+    }
+    std::sort(lat_ns.begin(), lat_ns.end());
+    const uint64_t p95 = lat_ns[(lat_ns.size() * 95) / 100];
+    fprintf(stderr, "thread_bench width=%d iters=%d p95_ns=%llu\n", width,
+            iters, (unsigned long long)p95);
+  }
+  avm_thread_trace_flush_env();
+}
+
 }  // namespace

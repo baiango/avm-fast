@@ -2634,8 +2634,12 @@ void av2_cdef_frame_apply_mt_enc(AV2_COMMON *const cm, MACROBLOCKD *const xd,
     worker->hook = cdef_sb_row_worker_hook;
     worker->data1 = &cdef_sync;
     worker->data2 = &worker_data[i + 1];
-    winterface->launch(worker);
+    if (avm_worker_runtime_is_default())
+      avm_worker_launch_lfmt(worker);
+    else
+      winterface->launch(worker);
   }
+  avm_worker_lfmt_team_end();
   cdef_sb_row_worker_hook(&cdef_sync, &worker_data[0]);
   int had_error = 0;
   for (int i = 0; i < num_threads - 1; ++i) {

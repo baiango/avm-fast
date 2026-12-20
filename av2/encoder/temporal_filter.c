@@ -2711,8 +2711,9 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
       worker->hook = tf_pipeline_worker_hook;
       worker->data1 = &lanes[i];
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     tf_pipeline_worker_hook(&lanes[0], NULL);
     for (int i = 1; i < nthreads; ++i) {
       if (!winterface->sync(&workers[i - 1])) {
@@ -2902,8 +2903,9 @@ static int tf_split_ref_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
     worker->hook = tf_split_search_row_hook;
     worker->data1 = &lanes[r];
     worker->data2 = (void *)(size_t)r;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   tf_split_search_row_hook(&lanes[0], (void *)0);
   for (int r = 1; r < ctx->mb_rows; ++r) {
     if (!winterface->sync(&workers[r - 1])) {
@@ -2941,8 +2943,9 @@ static int tf_split_ref_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
       worker->hook = tf_apply_range_hook;
       worker->data1 = &jobs[j];
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     tf_apply_range_hook(&jobs[0], NULL);
     for (int j = 1; j < ranges; ++j) {
       if (!winterface->sync(&workers[j - 1])) {
@@ -3227,8 +3230,9 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       worker->hook = tf_row_worker_hook;
       worker->data1 = &lanes[i];
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     tf_row_worker_hook(&lanes[0], NULL);
     for (int i = 1; i < nthreads; ++i) {
       if (!winterface->sync(&workers[i - 1])) {
@@ -3438,7 +3442,8 @@ static void tf_setup_filtering_buffer(
     chroma_worker->data1 = &chroma_job;
     chroma_worker->data2 = NULL;
     const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-    winterface->launch(chroma_worker);
+    av2_lfmt_launch(chroma_worker);
+    av2_lfmt_team_end();
     chroma_async = 1;
     luma_worker_base = 1;
     luma_max_lanes = max_threads - 1;
@@ -3641,8 +3646,9 @@ static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
       worker->hook = tf_noise_worker_hook;
       worker->data1 = &jobs[i];
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     tf_noise_worker_hook(&jobs[0], NULL);
     for (int i = 1; i < lanes; ++i) {
       if (!winterface->sync(&workers[worker_base + i - 1])) {

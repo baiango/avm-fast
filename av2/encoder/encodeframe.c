@@ -108,8 +108,9 @@ static int r5_run_lfmt_tasks(AVxWorker *workers, int nthreads,
     worker->data1 = ctx;
     worker->data2 = (void *)(intptr_t)i;
     worker->had_error = 0;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   int ok = hook(ctx, (void *)(intptr_t)0);
   for (int i = 1; i < nthreads; ++i) {
     if (!winterface->sync(&workers[i - 1])) ok = 0;
@@ -150,8 +151,9 @@ static int r5_start_aux_workers(AVxWorker *workers, int nthreads,
     worker->data1 = ctx;
     worker->data2 = (void *)(intptr_t)i;
     worker->had_error = 0;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   return naux;
 }
 
@@ -2612,8 +2614,9 @@ static int tip_weighted_trial_parallel(AV2_COMP *cpi, int8_t *best_wtd_index) {
     worker->hook = tip_weight_worker_hook;
     worker->data1 = &args[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   TipWeightArg main_arg;
   main_arg.job = &job;
   main_arg.slot = 0;
@@ -2734,8 +2737,9 @@ static void tip_scale_motion_field_parallel(AV2_COMP *cpi) {
     worker->hook = tip_scale_worker_hook;
     worker->data1 = &job;
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   tip_scale_worker_hook(&job, NULL);
   for (int i = 0; i < n_aux; ++i) {
     if (!winterface->sync(&workers[i])) {
@@ -2814,8 +2818,9 @@ static void tip_fill_smooth_motion_field_parallel(AV2_COMP *cpi) {
     worker->hook = tip_fill_worker_hook;
     worker->data1 = &job;
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   tip_fill_worker_hook(&job, NULL);
   for (int i = 0; i < n_aux; ++i) {
     if (!winterface->sync(&workers[i])) {

@@ -285,6 +285,24 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
       *cached_safe_cols = safe;
       return;
     }
+    // Bounded adaptive pause loop: only spin when recent delivery intervals
+    // predict prompt completion and the host has spare capacity (R6).
+    {
+      const int spins = avm_thread_spin_budget();
+      if (spins > 0) {
+        for (int s = 0; s < spins; ++s) {
+          avm_thread_cpu_pause();
+          finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
+          safe = finished - nsync;
+          if (c <= safe) {
+            *cached_safe_cols = safe;
+            avm_thread_spin_note(1, 100, 1);
+            return;
+          }
+        }
+        avm_thread_spin_note(1, 100000, 1);
+      }
+    }
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
     if (__builtin_available(macOS 14.4, *)) {
       const int *const backend = row_mt_sync_backend_state(row_mt_sync);
@@ -299,9 +317,11 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
         // observes progress.
         __atomic_store_n(wait_threshold, needed, __ATOMIC_SEQ_CST);
         int fell_back = 0;
+        uint64_t wait_t0 = 0;
         for (;;) {
           finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
           if (finished >= needed) break;
+          if (wait_t0 == 0) wait_t0 = avm_thread_clock_ns();
           // Park atomically on the observed progress word: if the producer
           // publishes a newer value before this thread sleeps, the kernel
           // compare-and-wait returns immediately instead of blocking.
@@ -315,6 +335,8 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
           }
         }
         if (!fell_back) {
+          if (wait_t0 != 0)
+            avm_thread_spin_note(1, avm_thread_clock_ns() - wait_t0, 0);
           __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
           *cached_safe_cols = finished - nsync;
           return;
@@ -353,11 +375,13 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     // registered threshold or the reader observes sufficient progress.
     __atomic_store_n(wait_threshold, c + nsync, __ATOMIC_SEQ_CST);
 
+    const uint64_t cond_t0 = avm_thread_clock_ns();
     while (c > (finished = __atomic_load_n(num_finished_cols,
                                            __ATOMIC_SEQ_CST)) -
                    nsync) {
       pthread_cond_wait(row_mt_sync_cond(row_mt_sync, r - 1), mutex);
     }
+    avm_thread_spin_note(1, avm_thread_clock_ns() - cond_t0, 0);
     __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
     if (shared_emergency) {
       __atomic_fetch_sub(fallback_waiters, 1, __ATOMIC_SEQ_CST);
@@ -1157,6 +1181,13 @@ static AVM_INLINE void encode_row_mt_row(AV2_COMP *cpi, ThreadData *td,
   assert(current_mi_row != -1 && current_mi_row <= tile_info->mi_row_end);
 
   row_mt_qos_begin_row();
+#if defined(__APPLE__)
+  if (cm->mib_size > 0) {
+    const int row_in_tile =
+        (current_mi_row - tile_info->mi_row_start) / cm->mib_size;
+    row_mt_qos_promote_if_blocked(&this_tile->row_mt_sync, row_in_tile);
+  }
+#endif
   td->mb.e_mbd.tile_ctx = td->tctx;
 
   if (this_tile->allow_update_cdf) {
@@ -1491,6 +1522,99 @@ static int enc_row_mt_worker_hook_deferred_counts(void *arg1, void *arg2) {
   return enc_row_mt_worker_hook(arg1, arg2);
 }
 
+
+static AVM_INLINE void first_touch_range(void *ptr, size_t bytes) {
+  if (ptr == NULL || bytes == 0) return;
+  volatile unsigned char *const p = (volatile unsigned char *)ptr;
+  const size_t page = 4096;
+  for (size_t off = 0; off < bytes; off += page) p[off] = p[off];
+}
+
+static int enc_zero_worker_thread_data_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  ThreadData *const td = thread_data->td;
+  if (td == NULL) return 0;
+  const PC_TREE_SHARED_BUFFERS shared = td->shared_coeff_buf;
+  int16_t *const src_diff = td->src_diff_buf;
+  int32_t *const temp_coeff = td->temp_coeff_buf;
+  av2_zero(*td);
+  td->shared_coeff_buf = shared;
+  td->src_diff_buf = src_diff;
+  td->temp_coeff_buf = temp_coeff;
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    first_touch_range(shared.coeff_buf[p],
+                      (size_t)MAX_SB_SIZE * MAX_SB_SIZE *
+                          sizeof(*shared.coeff_buf[p]));
+    first_touch_range(shared.qcoeff_buf[p],
+                      (size_t)MAX_SB_SIZE * MAX_SB_SIZE *
+                          sizeof(*shared.qcoeff_buf[p]));
+    first_touch_range(shared.dqcoeff_buf[p],
+                      (size_t)MAX_SB_SIZE * MAX_SB_SIZE *
+                          sizeof(*shared.dqcoeff_buf[p]));
+  }
+  first_touch_range(src_diff, (size_t)MAX_MB_PLANE * MAX_SB_SQUARE *
+                                  sizeof(*src_diff));
+  first_touch_range(temp_coeff, (size_t)MAX_MB_PLANE * MAX_TX_SQUARE *
+                                    sizeof(*temp_coeff));
+  return 1;
+}
+
+// First-touch large per-worker scratch on its owning worker thread so pages
+// are allocated local to the lane's NUMA domain (R9).
+static int enc_first_touch_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  ThreadData *const td = thread_data->td;
+  if (td == NULL) return 0;
+  first_touch_range(td->hash_value_buffer[0],
+                    (size_t)AVM_BUFFER_SIZE_FOR_BLOCK_HASH *
+                        sizeof(*td->hash_value_buffer[0]) * 2u);
+  first_touch_range(td->counts, sizeof(*td->counts));
+  first_touch_range(td->palette_buffer, sizeof(*td->palette_buffer));
+  first_touch_range(td->tmp_conv_dst,
+                    (size_t)MAX_SB_SIZE * MAX_SB_SIZE *
+                        sizeof(*td->tmp_conv_dst));
+  first_touch_range(td->coef_info,
+                    (size_t)MAX_TX_SQUARE * sizeof(*td->coef_info));
+  first_touch_range(td->dqcoeff_buf,
+                    (size_t)MAX_SB_SQUARE * sizeof(*td->dqcoeff_buf));
+  first_touch_range(td->upsample_pred,
+                    ((size_t)MAX_SB_SIZE + 16 + 16) * MAX_SB_SIZE *
+                        sizeof(*td->upsample_pred));
+  first_touch_range(td->joint_mvd_pred_buf,
+                    (size_t)JOINT_MVD_PRED_BUF_PELS *
+                        sizeof(*td->joint_mvd_pred_buf));
+  first_touch_range(td->tmp_pred_bufs,
+                    (size_t)MAX_MB_PLANE * MAX_SB_SQUARE *
+                        sizeof(*td->tmp_pred_bufs));
+  first_touch_range(td->cctx_scratch,
+                    ((size_t)2 * MAX_SB_SQUARE + 4 * MAX_TX_SQUARE) *
+                        sizeof(*td->cctx_scratch));
+  first_touch_range(td->cctx_recon,
+                    (size_t)2 * MAX_TX_SQUARE * sizeof(*td->cctx_recon));
+  first_touch_range(td->omvs_scratch,
+                    (size_t)6 * MAX_SB_SQUARE * sizeof(*td->omvs_scratch));
+  first_touch_range(td->resi_stat_eobs,
+                    (size_t)MAX_MIB_SQUARE * sizeof(*td->resi_stat_eobs));
+  first_touch_range(td->resi_stat_bobs,
+                    (size_t)MAX_MIB_SQUARE * sizeof(*td->resi_stat_bobs));
+  first_touch_range(td->resi_stat_txb_entropy_ctx,
+                    (size_t)MAX_MIB_SQUARE *
+                        sizeof(*td->resi_stat_txb_entropy_ctx));
+  if (td->mbmi_ext != NULL)
+    first_touch_range(td->mbmi_ext, sizeof(*td->mbmi_ext));
+  first_touch_range(td->mb_rd_record, sizeof(*td->mb_rd_record));
+  first_touch_range(td->winner_mode_stats, sizeof(*td->winner_mode_stats));
+  first_touch_range(td->src_diff_buf,
+                    (size_t)MAX_MB_PLANE * MAX_SB_SQUARE *
+                        sizeof(*td->src_diff_buf));
+  first_touch_range(td->temp_coeff_buf,
+                    (size_t)MAX_MB_PLANE * MAX_TX_SQUARE *
+                        sizeof(*td->temp_coeff_buf));
+  return 1;
+}
+
 static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
   AV2_COMMON *const cm = &cpi->common;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
@@ -1661,28 +1785,41 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
     av2_zero(thread_data->td->mb.e_mbd.warp_param_bank);
     winterface->sync(worker);
   }
+  if (num_workers > 1) {
+    // Let each auxiliary lane first-touch its own scratch now that all
+    // allocations succeeded, keeping pages local on multi-socket hosts.
+    for (int i = 1; i < num_workers; ++i) {
+      AVxWorker *const worker = &mt_info->workers[i];
+      worker->hook = enc_first_touch_worker_hook;
+      worker->data1 = &mt_info->tile_thr_data[i];
+      worker->data2 = NULL;
+      worker->had_error = 0;
+      winterface->launch(worker);
+    }
+    int init_ok = 1;
+    for (int i = 1; i < num_workers; ++i) {
+      if (!winterface->sync(&mt_info->workers[i])) init_ok = 0;
+    }
+    if (!init_ok)
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "Worker scratch initialization failed");
+  }
 }
 
 int av2_run_workers(AVxWorker *workers, int num_workers, AVxWorkerHook hook,
                     void *data1, void *data2, size_t data2_size) {
+  av2_lfmt_team_end();
   if (num_workers <= 1) return hook(data1, data2);
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  for (int i = 0; i < num_workers; ++i) {
-    AVxWorker *const worker = &workers[i];
-    worker->hook = hook;
-    worker->data1 = data1;
-    worker->data2 = data2 ? (uint8_t *)data2 + i * data2_size : NULL;
-    worker->had_error = 0;
-  }
-  // av2_create_workers() started a thread for every worker; the first one
-  // runs on the calling thread.
-  for (int i = 1; i < num_workers; ++i) {
-#if CONFIG_MULTITHREAD
-    assert(workers[i].impl_ != NULL);
-#endif
-    winterface->launch(&workers[i]);
-  }
-  winterface->execute(&workers[0]);
+  const uint64_t mask = num_workers >= 64
+                            ? ~0ull
+                            : ((1ull << num_workers) - 1ull);
+  for (int i = 0; i < num_workers; ++i)
+    avm_worker_set_role(&workers[i], AVM_WORKER_ROLE_FOREGROUND);
+  // Publish one batch descriptor to the default runtime; custom worker
+  // interfaces and hub-less teams fall back through the interface adapter.
+  avm_worker_batch_run(workers, num_workers, hook, data1, 0, data2,
+                       data2_size, mask, 0);
   // Clear the error flags so the next tile encoding sync does not see them.
   int ok = 1;
   for (int i = 0; i < num_workers; ++i) {
@@ -1698,7 +1835,7 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
 
   CHECK_MEM_ERROR(cm, mt_info->workers,
-                  avm_malloc(num_workers * sizeof(*mt_info->workers)));
+                  avm_calloc(MAX_NUM_THREADS, sizeof(*mt_info->workers)));
 
   {
     const size_t public_bytes =
@@ -1722,10 +1859,10 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
     worker->thread_name = "avm enc worker";
 
     if (i > 0) {
-      // Allocate thread data.
+      // Allocate thread data. Its zeroing and first-touch happen on the
+      // owning worker thread below so pages stay local (R9).
       CHECK_MEM_ERROR(cm, thread_data->td,
                       avm_memalign(32, sizeof(*thread_data->td)));
-      av2_zero(*thread_data->td);
 
       // Set up shared coeff buffers.
       av2_setup_shared_coeff_buffer(cm, &thread_data->td->shared_coeff_buf);
@@ -1741,6 +1878,26 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
     ++mt_info->num_workers;
   }
 
+  const int numa_nodes = avm_thread_num_numa_nodes();
+  for (int i = 0; i < num_workers; ++i) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    worker->lane_index = i;
+    worker->numa_node = numa_nodes > 1 ? (i * numa_nodes) / num_workers : -1;
+    avm_worker_set_role(worker, AVM_WORKER_ROLE_FOREGROUND);
+  }
+  // One persistent executor view: coding workers and loop-filter lanes share
+  // this array and its publication hub (R1/R3).
+  if (avm_worker_runtime_is_default()) {
+    AVxBatchHub *const hub =
+        avm_batch_hub_create(mt_info->workers, MAX_NUM_THREADS);
+    mt_info->batch_hub = hub;
+    if (hub != NULL) {
+      for (int i = 0; i < num_workers; ++i)
+        avm_batch_hub_attach(hub, &mt_info->workers[i], i);
+    }
+  }
+  mt_info->task_group = avm_task_group_create(1024);
+
   // Start all the threads here, so every later multi-threaded step can count
   // on them and a failure is reported once. The first worker also gets a
   // thread, as the frame level stages (loop filter, CDEF, CCSO, loop
@@ -1751,6 +1908,26 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
     if (!winterface->reset(&mt_info->workers[i]))
       avm_internal_error(&cm->error, AVM_CODEC_ERROR,
                          "Tile encoder thread creation failed");
+  }
+
+  // Zero each auxiliary ThreadData on its owner after saving the controller
+  // allocated pointers. Failures are observed on the controller.
+  if (num_workers > 1) {
+    for (int i = 1; i < num_workers; ++i) {
+      AVxWorker *const worker = &mt_info->workers[i];
+      worker->hook = enc_zero_worker_thread_data_hook;
+      worker->data1 = &mt_info->tile_thr_data[i];
+      worker->data2 = NULL;
+      worker->had_error = 0;
+      winterface->launch(worker);
+    }
+    int init_ok = 1;
+    for (int i = 1; i < num_workers; ++i) {
+      if (!winterface->sync(&mt_info->workers[i])) init_ok = 0;
+    }
+    if (!init_ok)
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "Worker thread-data initialization failed");
   }
 }
 
@@ -1809,13 +1986,26 @@ static AVM_INLINE void launch_enc_workers(MultiThreadInfo *const mt_info,
                                           int num_workers) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   av2_lfmt_track_runnable_workers(num_workers);
+  // Any unconsumed loop-filter reservation from an earlier filter stage is no
+  // longer relevant once coding starts.
+  av2_lfmt_team_end();
+  for (int i = 0; i < num_workers; ++i) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    // Set the starting tile for each thread in its private side record.
+    enc_worker_side_state(mt_info, i)->start = i;
+    avm_worker_set_role(worker, AVM_WORKER_ROLE_FOREGROUND);
+  }
+  if (num_workers > 1 && mt_info->batch_hub != NULL &&
+      avm_worker_runtime_is_default()) {
+    const uint64_t mask =
+        num_workers >= 64 ? ~0ull : ((1ull << num_workers) - 1ull);
+    avm_batch_hub_run((AVxBatchHub *)mt_info->batch_hub, num_workers, NULL,
+                      NULL, 0, NULL, 0, mask, 1);
+    return;
+  }
   // Encode a frame
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
-
-    // Set the starting tile for each thread in its private side record.
-    enc_worker_side_state(mt_info, i)->start = i;
-
     if (i == 0)
       winterface->execute(worker);
     else
@@ -2645,6 +2835,7 @@ int av2_compute_num_enc_workers(AV2_COMP *cpi, int max_workers) {
 
 void av2_encode_tiles_mt(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
+  avm_thread_trace_set_context(1, (uint64_t)cm->current_frame.frame_number);
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
@@ -2760,6 +2951,7 @@ static AVM_INLINE int fp_compute_max_mb_rows(
 
 void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
+  avm_thread_trace_set_context(2, (uint64_t)cm->current_frame.frame_number);
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2EncRowMultiThreadInfo *const enc_row_mt = &mt_info->enc_row_mt;
   const int tile_cols = cm->tiles.cols;
@@ -3501,6 +3693,7 @@ static AVM_INLINE int compute_num_tpl_workers(AV2_COMP *cpi) {
 // Implements multi-threading for tpl.
 void av2_mc_flow_dispenser_mt(AV2_COMP *cpi) {
   AV2_COMMON *cm = &cpi->common;
+  avm_thread_trace_set_context(3, (uint64_t)cm->current_frame.frame_number);
   CommonModeInfoParams *mi_params = &cm->mi_params;
   MultiThreadInfo *mt_info = &cpi->mt_info;
   TplParams *tpl_data = &cpi->tpl_data;
@@ -3689,6 +3882,7 @@ void *av2_tpl_group_begin(AV2_COMP *cpi) {
     worker->data1 = thread_data;
     worker->data2 = group;
     worker->had_error = 0;
+    avm_worker_set_role(worker, AVM_WORKER_ROLE_FOREGROUND);
     thread_data->cpi = cpi;
     if (i == 0) thread_data->td = &cpi->td;
     if (i > 0) winterface->launch(worker);

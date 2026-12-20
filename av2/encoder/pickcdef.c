@@ -514,8 +514,9 @@ static uint64_t search_one_dual(int *lev0, int *lev1, int nb_strengths,
         worker->hook = cdef_dual_lane_hook;
         worker->data1 = &tasks[i2];
         worker->data2 = NULL;
-        winterface->launch(worker);
+        av2_lfmt_launch(worker);
       }
+      av2_lfmt_team_end();
       cdef_dual_lane_hook(&tasks[0], NULL);
       int had_error = 0;
       for (int i2 = 1; i2 < lanes; ++i2) {
@@ -1317,8 +1318,9 @@ static int cdef_collect_sbs(AV2_COMP *cpi, AV2_COMMON *cm,
       worker->hook = cdef_collect_band_hook;
       worker->data1 = &tasks[i];
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     cdef_collect_band_hook(&tasks[0], NULL);
     for (int i = 1; i < bands; ++i) {
       had_error |= !winterface->sync(&workers[i - 1]);
@@ -2136,8 +2138,9 @@ static void prune_dominated_strengths_pair_mt(
       worker->hook = cdef_prune_worker_hook;
       worker->data1 = &batch;
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     cdef_prune_worker_hook(&batch, NULL);
     for (int i = 1; i < lfmt_threads; ++i) {
       if (!winterface->sync(&workers[i - 1])) {
@@ -2248,8 +2251,9 @@ static int cdef_transpose_lanes_parallel(
     worker->hook = cdef_transpose_lane_hook;
     worker->data1 = &lane_data[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   cdef_transpose_lane_hook(&lane_data[0], NULL);
   for (int i = 1; i < lanes; ++i) {
     if (!winterface->sync(&workers[i - 1])) {
@@ -2528,8 +2532,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         worker->hook = cdef_eval_worker_hook;
         worker->data1 = &ctxs[i];
         worker->data2 = NULL;
-        winterface->launch(worker);
+        av2_lfmt_launch(worker);
       }
+      av2_lfmt_team_end();
       cdef_eval_worker_hook(&ctxs[0], NULL);
       for (int i = 1; i < active_threads; ++i) {
         if (!winterface->sync(&workers[i - 1])) {
@@ -2881,8 +2886,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
         worker->hook = cdef_refine_worker_hook;
         worker->data1 = &refine_batch;
         worker->data2 = NULL;
-        winterface->launch(worker);
+        av2_lfmt_launch(worker);
       }
+      av2_lfmt_team_end();
       cdef_refine_worker_hook(&refine_batch, NULL);
       for (int i = 1; i < refine_threads; ++i) {
         if (!winterface->sync(&refine_workers[i - 1])) {

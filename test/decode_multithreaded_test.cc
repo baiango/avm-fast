@@ -10,11 +10,13 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 #include "avm_mem/avm_mem.h"
+#include "avm_util/avm_thread.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
 #include "test/i420_video_source.h"
@@ -173,6 +175,38 @@ AV2_INSTANTIATE_TEST_SUITE(AV2DecodeTIPMultiThreadedTest, ::testing::Values(0),
                            ::testing::Values(8), ::testing::Values(235),
                            ::testing::Values(::libavm_test::kTwoPassGood,
                                              ::libavm_test::kOnePassGood));
+class AV2DecodeMultiThreadedBenchmark : public AV2DecodeMultiThreadedTest {};
+TEST_P(AV2DecodeMultiThreadedBenchmark, ThreadSweep) {
+  if (getenv("AV2_THREAD_BENCH") == NULL) {
+    GTEST_SKIP() << "set AV2_THREAD_BENCH=1 to run decode thread sweeps";
+    return;
+  }
+  avm_thread_stats_reset();
+  avm_thread_trace_enable(1);
+  const auto t0 = std::chrono::steady_clock::now();
+  DoTest();
+  const auto t1 = std::chrono::steady_clock::now();
+  AVxThreadStats stats;
+  avm_thread_stats_get(&stats);
+  const double sec =
+      std::chrono::duration<double>(t1 - t0).count();
+  fprintf(stderr,
+          "decode_bench threads=%d frames=%d sec=%.3f launches=%llu "
+          "blocked=%llu wake_ns_max=%llu row_waits=%llu\n",
+          (int)GET_PARAM(7), (int)GET_PARAM(6), sec,
+          (unsigned long long)stats.launches,
+          (unsigned long long)stats.sync_blocked,
+          (unsigned long long)stats.sync_wake_ns_max,
+          (unsigned long long)stats.row_waits);
+  const char *trace_path = getenv("AV2_THREAD_TRACE_FILE");
+  if (trace_path != NULL) avm_thread_trace_report(trace_path);
+  avm_thread_trace_enable(0);
+}
+AV2_INSTANTIATE_TEST_SUITE(AV2DecodeMultiThreadedBenchmark, ::testing::Values(0),
+                           ::testing::Values(0), ::testing::Values(1),
+                           ::testing::Values(4), ::testing::Values(1),
+                           ::testing::Values(8), ::testing::Values(235),
+                           ::testing::Values(::libavm_test::kOnePassGood));
 AV2_INSTANTIATE_TEST_SUITE(AV2DecodeTIPMultiThreadedTestLarge,
                            ::testing::Values(0), ::testing::Values(0),
                            ::testing::Values(1), ::testing::Values(1, 2),

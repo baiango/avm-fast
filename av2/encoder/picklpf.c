@@ -1724,8 +1724,9 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
           worker->hook = tip_filter_worker_hook;
           worker->data1 = &job;
           worker->data2 = NULL;
-          winterface->launch(worker);
+          av2_lfmt_launch(worker);
         }
+        av2_lfmt_team_end();
         tip_filter_worker_hook(&job, NULL);
         for (int i = 0; i < n_aux; ++i) {
           if (!winterface->sync(&workers[i])) {

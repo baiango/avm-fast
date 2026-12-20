@@ -4265,8 +4265,9 @@ static double process_rd_norestore_mt(RestSearchCtxt *rsc) {
     worker->hook = lfmt_none_worker_hook;
     worker->data1 = &wctx[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   lfmt_none_worker_hook(&wctx[0], NULL);
   for (int i = 1; i < active; ++i) {
     AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
@@ -4559,8 +4560,9 @@ static void lfmt_gather_stats_by_rutile(RestSearchCtxt *rsc) {
     worker->hook = lfmt_worker_hook;
     worker->data1 = &wctx[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   // Main thread participates as worker 0.
   lfmt_worker_hook(&wctx[0], NULL);
   for (int i = 1; i < active; ++i) {
@@ -4796,8 +4798,9 @@ static void collapse_all_stats(RestSearchCtxt *rsc, int num_stats_classes,
         worker->hook = lfmt_collapse_worker_hook;
         worker->data1 = &wctx[i];
         worker->data2 = NULL;
-        winterface->launch(worker);
+        av2_lfmt_launch(worker);
       }
+      av2_lfmt_team_end();
       lfmt_collapse_worker_hook(&wctx[0], NULL);
       for (int i = 1; i < active; ++i) {
         AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
@@ -4987,8 +4990,9 @@ static void lfmt_weighted_sum_dispatch(RestSearchCtxt *rsc,
     worker->hook = lfmt_weighted_sum_worker_hook;
     worker->data1 = &wctx[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   lfmt_weighted_sum_worker_hook(&wctx[0], NULL);
   for (int i = 1; i < active; ++i) {
     AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
@@ -5511,8 +5515,9 @@ static RdResults lfmt_update_cost_and_weights(
     worker->hook = lfmt_cost_worker_hook;
     worker->data1 = &wctx[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   lfmt_cost_worker_hook(&wctx[0], NULL);
   for (int i = 1; i < nthreads; ++i) {
     AVxWorker *const worker = &rsc->lfmt_workers[i - 1];
@@ -6514,8 +6519,9 @@ static void materialize_chroma_guides(AV2_COMMON *cm, RestSearchCtxt *rsc) {
       worker->hook = lfmt_guide_worker_hook;
       worker->data1 = &ctx[i];
       worker->data2 = NULL;
-      winterface->launch(worker);
+      av2_lfmt_launch(worker);
     }
+    av2_lfmt_team_end();
     lfmt_guide_worker_hook(&ctx[0], NULL);
     for (int i = 1; i < active; ++i) {
       AVxWorker *const worker = &rsc->lfmt_workers[i - 1];

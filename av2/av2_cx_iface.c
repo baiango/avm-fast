@@ -1678,8 +1678,9 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   // row-MT workers this fork measured at ~1.7x for ~+0.13 % BD-rate on realistic
   // footage, leaving a core for the OS. An explicit -t 1 stays serial.
   if (oxcf->max_threads <= 0) {
-    const int cores = avm_num_cores();
-    oxcf->max_threads = (cores > 2) ? ((cores - 1 > 8) ? 8 : cores - 1) : 1;
+    // Pick physical performance cores first, honor cgroup/affinity capacity and
+    // any application-supplied worker budget (R7).
+    oxcf->max_threads = avm_auto_worker_count(1);
   }
   // Tile columns: the default (UINT_MAX) means "one tile". Tile count is part
   // of the bitstream, so it must not be derived from the thread count: deriving

@@ -375,8 +375,9 @@ static void ccso_lfmt_run(CcsoCtx *ctx, ccso_lfmt_fn fn, void *arg,
     worker->hook = ccso_lfmt_hook;
     worker->data1 = &jobs[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   ccso_lfmt_hook(&jobs[0], NULL);
   for (int i = 1; i < nthreads; ++i) {
     if (!winterface->sync(&ctx->lfmt_workers[i - 1])) {

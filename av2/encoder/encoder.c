@@ -321,6 +321,18 @@ static int seg_map_strip_worker_hook(void *arg1, void *arg2) {
   return 1;
 }
 
+typedef struct SegMapRangeTask {
+  AV2_COMP *cpi;
+  int row_start;
+  int row_end;
+} SegMapRangeTask;
+
+static int seg_map_range_task(void *arg) {
+  SegMapRangeTask *const t = (SegMapRangeTask *)arg;
+  update_segmentation_map_strip(t->cpi, t->row_start, t->row_end);
+  return 1;
+}
+
 static void update_reference_segmentation_map(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -361,36 +373,54 @@ static void update_reference_segmentation_map(AV2_COMP *cpi) {
           }
           starts[k] = best;
         }
-        SegMapStripTask task;
-        task.cpi = cpi;
-        task.starts = starts;
-        task.nstrips = nstrips;
-        task.next_strip = 0;
-        const AVxWorkerInterface *const winterface =
-            avm_get_worker_interface();
-        AVxWorker *const workers = cpi->mt_info.workers;
-        for (int i = 1; i < nworkers; ++i) {
-          AVxWorker *const worker = &workers[i];
-          worker->hook = seg_map_strip_worker_hook;
-          worker->data1 = &task;
-          worker->data2 = NULL;
-          worker->had_error = 0;
-          winterface->launch(worker);
+        AVxTaskGroup *const task_group =
+            (AVxTaskGroup *)cpi->mt_info.task_group;
+        if (task_group != NULL) {
+          SegMapRangeTask ranges[MAX_NUM_THREADS];
+          void *range_args[MAX_NUM_THREADS];
+          for (int k = 0; k < nstrips; ++k) {
+            ranges[k].cpi = cpi;
+            ranges[k].row_start = starts[k];
+            ranges[k].row_end = starts[k + 1];
+            range_args[k] = &ranges[k];
+          }
+          const int ok = avm_task_group_run(
+              task_group, seg_map_range_task, range_args, nstrips,
+              cpi->mt_info.workers, nworkers);
+          avm_free(starts);
+          if (ok) return;
+        } else {
+          SegMapStripTask task;
+          task.cpi = cpi;
+          task.starts = starts;
+          task.nstrips = nstrips;
+          task.next_strip = 0;
+          const AVxWorkerInterface *const winterface =
+              avm_get_worker_interface();
+          AVxWorker *const workers = cpi->mt_info.workers;
+          for (int i = 1; i < nworkers; ++i) {
+            AVxWorker *const worker = &workers[i];
+            worker->hook = seg_map_strip_worker_hook;
+            worker->data1 = &task;
+            worker->data2 = NULL;
+            worker->had_error = 0;
+            winterface->launch(worker);
+          }
+          {
+            AVxWorker *const worker = &workers[0];
+            worker->hook = seg_map_strip_worker_hook;
+            worker->data1 = &task;
+            worker->data2 = NULL;
+            worker->had_error = 0;
+            winterface->execute(worker);
+          }
+          int had_error = workers[0].had_error;
+          for (int i = 1; i < nworkers; ++i) {
+            if (!winterface->sync(&workers[i])) had_error = 1;
+          }
+          avm_free(starts);
+          if (!had_error) return;
         }
-        {
-          AVxWorker *const worker = &workers[0];
-          worker->hook = seg_map_strip_worker_hook;
-          worker->data1 = &task;
-          worker->data2 = NULL;
-          worker->had_error = 0;
-          winterface->execute(worker);
-        }
-        int had_error = workers[0].had_error;
-        for (int i = 1; i < nworkers; ++i) {
-          if (!winterface->sync(&workers[i])) had_error = 1;
-        }
-        avm_free(starts);
-        if (!had_error) return;
       }
     }
   }
@@ -2365,7 +2395,18 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   }
 
   if (cpi->compressor_stage != LAP_STAGE) {
+    // Stop loop-filter extension lanes while the shared worker array and hub
+    // are still alive, then join the coding team and release its hub.
+    av2_lfmt_pool_release(cpi);
     terminate_worker_data(cpi);
+    if (cpi->mt_info.batch_hub != NULL) {
+      avm_batch_hub_destroy((AVxBatchHub *)cpi->mt_info.batch_hub);
+      cpi->mt_info.batch_hub = NULL;
+    }
+    if (cpi->mt_info.task_group != NULL) {
+      avm_task_group_destroy((AVxTaskGroup *)cpi->mt_info.task_group);
+      cpi->mt_info.task_group = NULL;
+    }
     free_thread_data(cpi);
   }
 
@@ -2423,6 +2464,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   avm_free(cpi->subgop_config_str);
   avm_free(cpi->subgop_config_path);
   avm_free(cpi->tip_first);
+  avm_thread_trace_flush_env();
   avm_free(cpi);
 
 #ifdef OUTPUT_YUV_REC
@@ -4979,51 +5021,60 @@ static int gdf_block_rank_cmp(const void *pa, const void *pb) {
   return 0;
 }
 
-typedef struct {
+typedef struct GdfRosterJob {
   const AV2_COMMON *cm;
   int sb_size;
   int rec_height;
   int rec_width;
-  int row_start;
-  int row_end;
   int cap;
-  int *ids;
-  int count;
-  int overflow;
-} GdfRosterCtx;
+  int num_sb_rows;
+  int bands;
+  int *band_ids;
+  int *counts;
+  int *overflows;
+  int next_band;
+} GdfRosterJob;
 
 static int gdf_roster_worker_hook(void *arg1, void *arg2) {
   (void)arg2;
   gdf_lfmt_qos();
-  GdfRosterCtx *ctx = (GdfRosterCtx *)arg1;
-  const AV2_COMMON *const cm = ctx->cm;
-  const int sb_size = ctx->sb_size;
-  const int rec_height = ctx->rec_height;
-  const int rec_width = ctx->rec_width;
-  const int cap = ctx->cap;
-  int *const ids = ctx->ids;
-  int count = 0;
-  for (int sb_row = ctx->row_start; sb_row < ctx->row_end; ++sb_row) {
-    const int y_pos = sb_row * sb_size;
-    const int y_end = AVMMIN(y_pos + sb_size, rec_height);
-    for (int x_pos = 0; x_pos < rec_width; x_pos += sb_size) {
-      const int x_end = AVMMIN(x_pos + sb_size, rec_width);
-      for (int v_pos = y_pos; v_pos < y_end; v_pos += 4) {
-        for (int u_pos = x_pos; u_pos < x_end; u_pos += 4) {
-          const int this_blk_idx = gdf_get_block_idx(cm, v_pos, u_pos);
-          if (this_blk_idx >= 0) {
-            if (count < cap) {
-              ids[count] = this_blk_idx;
-            } else {
-              ctx->overflow = 1;
+  GdfRosterJob *const job = (GdfRosterJob *)arg1;
+  const AV2_COMMON *const cm = job->cm;
+  const int sb_size = job->sb_size;
+  const int rec_height = job->rec_height;
+  const int rec_width = job->rec_width;
+  const int cap = job->cap;
+  for (;;) {
+    const int b = __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (b >= job->bands) break;
+    const int row_start = (b * job->num_sb_rows) / job->bands;
+    const int row_end = ((b + 1) * job->num_sb_rows) / job->bands;
+    int *const ids = job->band_ids + (size_t)b * cap;
+    int count = 0;
+    int overflow = 0;
+    for (int sb_row = row_start; sb_row < row_end; ++sb_row) {
+      const int y_pos = sb_row * sb_size;
+      const int y_end = AVMMIN(y_pos + sb_size, rec_height);
+      for (int x_pos = 0; x_pos < rec_width; x_pos += sb_size) {
+        const int x_end = AVMMIN(x_pos + sb_size, rec_width);
+        for (int v_pos = y_pos; v_pos < y_end; v_pos += 4) {
+          for (int u_pos = x_pos; u_pos < x_end; u_pos += 4) {
+            const int this_blk_idx = gdf_get_block_idx(cm, v_pos, u_pos);
+            if (this_blk_idx >= 0) {
+              if (count < cap) {
+                ids[count] = this_blk_idx;
+              } else {
+                overflow = 1;
+              }
+              count++;
             }
-            count++;
           }
         }
       }
     }
+    job->counts[b] = count;
+    job->overflows[b] = overflow;
   }
-  ctx->count = count;
   return 1;
 }
 
@@ -5041,31 +5092,40 @@ static int gdf_build_roster_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
   if (workers == NULL) return 0;
   int *band_ids =
       (int *)avm_malloc((size_t)bands * (size_t)cap * sizeof(*band_ids));
-  if (band_ids == NULL) return 0;
-  GdfRosterCtx ctxs[MAX_NUM_THREADS];
-  for (int b = 0; b < bands; ++b) {
-    GdfRosterCtx *c = &ctxs[b];
-    c->cm = cm;
-    c->sb_size = sb_size;
-    c->rec_height = rec_height;
-    c->rec_width = rec_width;
-    c->row_start = (b * num_sb_rows) / bands;
-    c->row_end = ((b + 1) * num_sb_rows) / bands;
-    c->cap = cap;
-    c->ids = band_ids + (size_t)b * cap;
-    c->count = 0;
-    c->overflow = 0;
+  int *counts = (int *)avm_calloc((size_t)bands, sizeof(*counts));
+  int *overflows = (int *)avm_calloc((size_t)bands, sizeof(*overflows));
+  if (band_ids == NULL || counts == NULL || overflows == NULL) {
+    avm_free(band_ids);
+    avm_free(counts);
+    avm_free(overflows);
+    av2_lfmt_team_end();
+    return 0;
   }
+  const int active = AVMMIN(bands, av2_lfmt_team_width());
+  GdfRosterJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.sb_size = sb_size;
+  job.rec_height = rec_height;
+  job.rec_width = rec_width;
+  job.cap = cap;
+  job.num_sb_rows = num_sb_rows;
+  job.bands = bands;
+  job.band_ids = band_ids;
+  job.counts = counts;
+  job.overflows = overflows;
+  job.next_band = 0;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  for (int i = 1; i < bands; ++i) {
+  for (int i = 1; i < active; ++i) {
     AVxWorker *const worker = &workers[i - 1];
     worker->hook = gdf_roster_worker_hook;
-    worker->data1 = &ctxs[i];
+    worker->data1 = &job;
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
-  gdf_roster_worker_hook(&ctxs[0], NULL);
-  for (int i = 1; i < bands; ++i) {
+  av2_lfmt_team_end();
+  gdf_roster_worker_hook(&job, NULL);
+  for (int i = 1; i < active; ++i) {
     if (!winterface->sync(&workers[i - 1])) {
       assert(0 && "AV2_LFMT GDF roster worker failed");
     }
@@ -5073,21 +5133,24 @@ static int gdf_build_roster_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
   int total = 0;
   int ok = 1;
   for (int b = 0; b < bands; ++b) {
-    if (ctxs[b].overflow) ok = 0;
-    total += ctxs[b].count;
+    if (overflows[b]) ok = 0;
+    total += counts[b];
   }
   if (total > cap) ok = 0;
   if (ok) {
     int off = 0;
     for (int b = 0; b < bands; ++b) {
-      const int n = ctxs[b].count;
+      const int n = counts[b];
       if (n > 0) {
-        memcpy(block_ids + off, ctxs[b].ids, (size_t)n * sizeof(*block_ids));
+        memcpy(block_ids + off, band_ids + (size_t)b * cap,
+               (size_t)n * sizeof(*block_ids));
       }
       off += n;
     }
     *out_count = total;
   }
+  avm_free(overflows);
+  avm_free(counts);
   avm_free(band_ids);
   return ok;
 }
@@ -5720,8 +5783,9 @@ static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
         worker->hook = gdf_eval_worker_hook;
         worker->data1 = &ctxs[i];
         worker->data2 = NULL;
-        winterface->launch(worker);
+        av2_lfmt_launch(worker);
       }
+      av2_lfmt_team_end();
       gdf_eval_worker_hook(&ctxs[0], NULL);
       for (int i = 1; i < lfmt_threads; ++i) {
         if (!winterface->sync(&workers[i - 1])) {
@@ -6025,6 +6089,7 @@ static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
         ctxs = (GdfMode2Ctx *)avm_malloc(
             (size_t)batch_threads * sizeof(*ctxs));
       }
+      if (workers != NULL && ctxs == NULL) av2_lfmt_team_end();
       if (ctxs != NULL) {
         int next_trial = 0;
         for (int t = 0; t < batch_threads; ++t) {
@@ -6049,15 +6114,17 @@ static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
         }
         const AVxWorkerInterface *const winterface =
             avm_get_worker_interface();
-        for (int i = 1; i < batch_threads; ++i) {
+        const int active = AVMMIN(batch_threads, av2_lfmt_team_width());
+        for (int i = 1; i < active; ++i) {
           AVxWorker *const worker = &workers[i - 1];
           worker->hook = gdf_mode2_worker_hook;
           worker->data1 = &ctxs[i];
           worker->data2 = NULL;
-          winterface->launch(worker);
+          av2_lfmt_launch(worker);
         }
+        av2_lfmt_team_end();
         gdf_mode2_worker_hook(&ctxs[0], NULL);
-        for (int i = 1; i < batch_threads; ++i) {
+        for (int i = 1; i < active; ++i) {
           if (!winterface->sync(&workers[i - 1])) {
             assert(0 && "AV2_LFMT GDF mode2 worker failed");
           }
@@ -6409,6 +6476,7 @@ static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
   GdfApplyCtx *ctxs =
       (GdfApplyCtx *)avm_malloc((size_t)lfmt_threads * sizeof(*ctxs));
   if (ctxs == NULL) {
+    av2_lfmt_team_end();
     avm_free(blocks);
     gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
@@ -6447,15 +6515,18 @@ static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
     c->next_block = &next_block;
   }
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  for (int i = 1; i < lfmt_threads; ++i) {
+  const int active = AVMMIN(lfmt_threads, av2_lfmt_team_width());
+  for (int i = 0; i < lfmt_threads; ++i) ctxs[i].nthreads = active;
+  for (int i = 1; i < active; ++i) {
     AVxWorker *const worker = &workers[i - 1];
     worker->hook = gdf_apply_worker_hook;
     worker->data1 = &ctxs[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   gdf_apply_worker_hook(&ctxs[0], NULL);
-  for (int i = 1; i < lfmt_threads; ++i) {
+  for (int i = 1; i < active; ++i) {
     if (!winterface->sync(&workers[i - 1])) {
       assert(0 && "AV2_LFMT GDF apply worker failed");
     }
@@ -6557,8 +6628,9 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
     worker->hook = gdf_guide_copy_worker_hook;
     worker->data1 = &ctxs[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   gdf_guide_copy_worker_hook(&ctxs[0], NULL);
   for (int i = 1; i < bands; ++i) {
     if (!winterface->sync(&workers[i - 1])) {
@@ -7873,8 +7945,9 @@ static void tip_enc_setup_frame_mt(
     worker->hook = tip_row_worker_hook;
     worker->data1 = &args[i];
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   const int last_band = num_bands - 1;
   for (int r = band_start[last_band]; r < band_end[last_band]; ++r) {
     const int blk_row = r * step;
@@ -8107,8 +8180,9 @@ static int64_t tip_luma_sse_bounded_mt(
     worker->hook = tip_sse_worker_hook;
     worker->data1 = &job;
     worker->data2 = NULL;
-    winterface->launch(worker);
+    av2_lfmt_launch(worker);
   }
+  av2_lfmt_team_end();
   int64_t sse = 0;
   int retire = 0;
   while (retire < nstripes) {

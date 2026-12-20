@@ -1996,6 +1996,18 @@ typedef struct {
    * Number of elements of tip_worker_data.
    */
   int num_tip_worker_data;
+
+  /*!
+   * Shared default-runtime batch publication hub attached to the persistent
+   * worker team (NULL for custom worker interfaces or allocation failure).
+   */
+  void *batch_hub;
+
+  /*!
+   * Reusable cooperative task group (per-lane deques + bounded injection
+   * queue) for nested parallel encoder stages.
+   */
+  void *task_group;
 } MultiThreadInfo;
 
 /*!\cond */
@@ -3249,6 +3261,11 @@ typedef struct AV2_COMP {
    */
   int lfmt_pool_nthreads;
   AVxWorker *lfmt_pool_workers;
+  /*!
+   * Nonzero when lfmt_pool_workers aliases the persistent coding worker team
+   * in mt_info.workers (shared executor) instead of a dedicated pool.
+   */
+  int lfmt_pool_shared;
   /*!
    * Persistent per-worker GDF evaluation scratch for AV2_LFMT, reused across
    * frames and freed with the compressor context.

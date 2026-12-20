@@ -18,6 +18,9 @@
 #ifndef AVM_AVM_UTIL_AVM_THREAD_H_
 #define AVM_AVM_UTIL_AVM_THREAD_H_
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "config/avm_config.h"
 
 #ifdef __cplusplus
@@ -331,7 +334,7 @@ typedef int (*AVxWorkerHook)(void *, void *);
 typedef struct AVxWorkerImpl AVxWorkerImpl;
 
 // Synchronization object used to launch job in the worker thread
-typedef struct {
+typedef struct AVxWorker {
   AVxWorkerImpl *impl_;
   AVxWorkerStatus status_;
   // Thread name for the debugger. If not NULL, must point to a string that
@@ -342,7 +345,28 @@ typedef struct {
   void *data1;         // first argument passed to 'hook'
   void *data2;         // second argument passed to 'hook'
   int had_error;       // true if a call to 'hook' returned false
+  // Stable lane identity used for locality-aware scratch ownership, NUMA
+  // placement and batch dispatch. The caller supplies these through the
+  // setters below; zero/-1 defaults are safe.
+  int lane_index;
+  int numa_node;
+  int role;  // AVxWorkerRole
+  uint64_t cpu_affinity_mask;
+  // Internal batch-hub attachment set by avm_batch_hub_attach().
+  struct AVxBatchHub *batch_hub;
+  int batch_lane;
 } AVxWorker;
+
+// Placement roles. FOREGROUND lanes are preferred for critical dependency
+// producers and final reducers; BACKGROUND lanes host independent analysis.
+typedef enum {
+  AVM_WORKER_ROLE_DEFAULT = 0,
+  AVM_WORKER_ROLE_FOREGROUND = 1,
+  AVM_WORKER_ROLE_BACKGROUND = 2,
+} AVxWorkerRole;
+
+// Opaque shared publication hub for default-runtime worker batches.
+typedef struct AVxBatchHub AVxBatchHub;
 
 // The interface for all thread-worker related functions. All these functions
 // must be implemented.
@@ -387,6 +411,148 @@ const AVxWorkerInterface *avm_get_worker_interface(void);
 // Returns the number of logical processors available to the process, or 1 if
 // it cannot be determined.
 int avm_num_cores(void);
+
+//------------------------------------------------------------------------------
+// CPU topology and shared worker budget (R7).
+
+typedef struct AVxTopologyInfo {
+  int logical_cpus;       // logical CPUs permitted to this process
+  int physical_cores;     // distinct physical cores among permitted CPUs
+  int performance_cores;  // high-throughput core class (equals physical if flat)
+  int efficiency_cores;
+  int numa_nodes;
+  int quota_cpus;         // sustained CPU budget from cgroup/quota, 0 if none
+  int effective_cpus;     // min(logical_cpus, quota_cpus) when quota present
+  int smt_enabled;
+  int affinity_generation;
+} AVxTopologyInfo;
+
+// Cached topology snapshot. Refresh explicitly after changing affinity or
+// quotas; conservative fallbacks are used when platform APIs are unavailable.
+const AVxTopologyInfo *avm_thread_topology(void);
+void avm_refresh_cpu_topology(void);
+int avm_num_physical_cores(void);
+int avm_num_performance_cores(void);
+
+// Optional application-supplied executor budget. Zero (default) means auto.
+// Explicit codec thread limits still cap the effective count.
+void avm_set_thread_budget(int max_workers);
+int avm_get_thread_budget(void);
+// Chooses a default worker count from topology, budget and SMT policy. For
+// compute-heavy coding physical cores are selected before SMT siblings.
+int avm_auto_worker_count(int compute_heavy);
+
+//------------------------------------------------------------------------------
+// Local worker placement and locality hooks (R8/R9).
+
+void avm_worker_set_role(AVxWorker *const worker, int role);
+void avm_worker_set_lane_index(AVxWorker *const worker, int lane_index);
+void avm_worker_set_numa_node(AVxWorker *const worker, int node);
+void avm_worker_set_cpu_affinity_mask(AVxWorker *const worker, uint64_t mask);
+int avm_thread_current_node(void);
+int avm_thread_num_numa_nodes(void);
+
+//------------------------------------------------------------------------------
+// Default-runtime batch publication (R3). A hub is attached to a worker group
+// and lets the controller publish one descriptor for many lanes, wake lanes
+// hierarchically, and wait on a single completion event. Workers without a hub
+// (or with a custom worker interface) transparently use the per-worker
+// interface adapter.
+
+AVxBatchHub *avm_batch_hub_create(AVxWorker *workers, int capacity);
+void avm_batch_hub_destroy(AVxBatchHub *hub);
+void avm_batch_hub_attach(AVxBatchHub *hub, AVxWorker *worker, int lane);
+int avm_batch_hub_run(AVxBatchHub *hub, int num_workers, AVxWorkerHook hook,
+                      const void *data1_base, size_t data1_stride,
+                      const void *data2_base, size_t data2_stride,
+                      uint64_t eligible_mask, int use_worker_fields);
+// Convenience wrapper used by av2_run_workers(). Returns 1 on success.
+int avm_worker_batch_run(AVxWorker *workers, int num_workers,
+                         AVxWorkerHook hook, const void *data1_base,
+                         size_t data1_stride, const void *data2_base,
+                         size_t data2_stride, uint64_t eligible_mask,
+                         int use_worker_fields);
+
+//------------------------------------------------------------------------------
+// Process-wide LFMT lease reservation (R2). Team reservations are published
+// through the calling thread's active window; launches made through
+// avm_worker_launch_lfmt() consume the reservation without re-probing the
+// global pool, and staggers run inline when no grant is left.
+
+int avm_worker_lfmt_reserve_team(int requested_aux);
+void avm_worker_lfmt_release_team(int count);
+void avm_worker_lfmt_team_begin(int requested_aux);
+int avm_worker_lfmt_team_granted(void);
+int avm_worker_lfmt_team_width(void);
+int avm_worker_lfmt_team_active(void);
+void avm_worker_lfmt_team_end(void);
+int avm_worker_runtime_is_default(void);
+int avm_worker_lfmt_active_leases(void);
+void avm_worker_set_lfmt_auto(AVxWorker *const worker, int enable);
+void avm_worker_launch_lfmt(AVxWorker *const worker);
+
+//------------------------------------------------------------------------------
+// Adaptive short waits (R6) and address-wait backend introspection (R5).
+
+int avm_event_wait32_supported(void);
+void avm_thread_cpu_pause(void);
+int avm_thread_spin_allowed(void);
+int avm_thread_spin_budget(void);
+void avm_thread_spin_note(int stage, uint64_t wait_ns, int spun);
+uint64_t avm_thread_clock_ns(void);
+uint32_t avm_thread_measured_speed_ns(void);
+
+//------------------------------------------------------------------------------
+// Cooperative local-queue task groups (R4). Tasks may be submitted from the
+// controller or nested from an executing task; owners use LIFO local deques,
+// thieves take from the opposite end, and external work enters a bounded
+// injection queue. Queue/depth overflow falls back to inline execution.
+
+typedef int (*AVxTaskFn)(void *arg);
+typedef struct AVxTaskGroup AVxTaskGroup;
+
+AVxTaskGroup *avm_task_group_create(int max_queue);
+void avm_task_group_destroy(AVxTaskGroup *group);
+// Runs num_tasks calls of fn(args[i]) on the supplied worker team (lane 0 is
+// the calling thread). Returns 1 if all tasks succeeded and the group drained.
+int avm_task_group_run(AVxTaskGroup *group, AVxTaskFn fn, void *const *args,
+                       int num_tasks, AVxWorker *workers, int num_workers);
+int avm_task_group_scratch_slot(void);
+int avm_task_group_depth(void);
+int avm_thread_current_worker_lane(void);
+
+//------------------------------------------------------------------------------
+// Measurement and sampled event trace (R10).
+
+typedef struct AVxThreadStats {
+  uint64_t launches;
+  uint64_t executions;
+  uint64_t sync_calls;
+  uint64_t sync_blocked;
+  uint64_t sync_wake_ns_sum;
+  uint64_t sync_wake_ns_max;
+  uint64_t batch_dispatches;
+  uint64_t batch_lanes;
+  uint64_t lease_acquires;
+  uint64_t lease_fallbacks;
+  uint64_t spin_attempts;
+  uint64_t spin_successes;
+  uint64_t row_waits;
+  uint64_t row_wait_ns_sum;
+  uint64_t row_wait_ns_max;
+  uint64_t task_runs;
+  uint64_t task_steals;
+  uint64_t stage_hist[8][16];
+} AVxThreadStats;
+
+void avm_thread_stats_reset(void);
+void avm_thread_stats_get(AVxThreadStats *stats);
+void avm_thread_trace_enable(int enable);
+int avm_thread_trace_enabled(void);
+void avm_thread_trace_set_context(int stage, uint64_t frame);
+void avm_thread_trace_event(int type, uint64_t arg);
+void avm_thread_trace_report(const char *path);
+void avm_thread_trace_flush_env(void);
 
 //------------------------------------------------------------------------------
 

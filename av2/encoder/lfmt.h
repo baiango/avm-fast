@@ -47,63 +47,126 @@ static AVM_INLINE void av2_lfmt_gdf_scratch_release(AV2_COMP *cpi) {
 }
 
 // Tears down the shared loop-filter worker pool. Safe to call when no pool
-// exists. Must be invoked when the encoder context is destroyed.
+// exists. Must be invoked when the encoder context is destroyed (before the
+// shared coding worker array is freed).
 static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {
-  if (cpi == NULL || cpi->lfmt_pool_workers == NULL) return;
+  if (cpi == NULL) return;
+  avm_worker_lfmt_team_end();
+  if (cpi->lfmt_pool_workers == NULL) {
+    cpi->lfmt_pool_nthreads = 0;
+    cpi->lfmt_pool_shared = 0;
+    return;
+  }
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  const int naux = cpi->lfmt_pool_nthreads > 1
-                       ? cpi->lfmt_pool_nthreads - 1
-                       : 0;
+  if (cpi->lfmt_pool_shared) {
+    // Lanes below mt_info.num_workers belong to the persistent coding worker
+    // team and are torn down with it. Only the extension lanes started for a
+    // wider loop-filter team are stopped here.
+    const int nstarted =
+        cpi->lfmt_pool_nthreads > 1 ? cpi->lfmt_pool_nthreads - 1 : 0;
+    const int first_extra = cpi->mt_info.num_workers;
+    if (nstarted > first_extra && cpi->mt_info.workers != NULL) {
+      if (winterface->request_end != NULL && winterface->join != NULL) {
+        for (int i = nstarted - 1; i >= first_extra; --i)
+          winterface->request_end(&cpi->mt_info.workers[i]);
+        for (int i = nstarted - 1; i >= first_extra; --i)
+          winterface->join(&cpi->mt_info.workers[i]);
+      } else {
+        for (int i = nstarted - 1; i >= first_extra; --i)
+          winterface->end(&cpi->mt_info.workers[i]);
+      }
+      for (int i = first_extra; i < nstarted; ++i)
+        winterface->init(&cpi->mt_info.workers[i]);
+    }
+    cpi->lfmt_pool_workers = NULL;
+    cpi->lfmt_pool_nthreads = 0;
+    cpi->lfmt_pool_shared = 0;
+    return;
+  }
+  const int aux = cpi->lfmt_pool_nthreads > 1 ? cpi->lfmt_pool_nthreads - 1 : 0;
   if (winterface->request_end != NULL && winterface->join != NULL) {
-    for (int i = 0; i < naux; ++i) {
+    for (int i = 0; i < aux; ++i)
       winterface->request_end(&cpi->lfmt_pool_workers[i]);
-    }
-    for (int i = 0; i < naux; ++i) {
+    for (int i = 0; i < aux; ++i)
       winterface->join(&cpi->lfmt_pool_workers[i]);
-    }
   } else {
-    for (int i = 0; i < naux; ++i) {
+    for (int i = 0; i < aux; ++i)
       winterface->end(&cpi->lfmt_pool_workers[i]);
-    }
   }
   avm_free(cpi->lfmt_pool_workers);
   cpi->lfmt_pool_workers = NULL;
   cpi->lfmt_pool_nthreads = 0;
 }
 
-// Returns (creating lazily) the shared pool for `nthreads` total workers
-// (including the calling thread). Returns NULL when serial or on failure.
-// Worker storage is kept at the high-water capacity across stages: growing the
-// pool starts only the newly requested suffix, while smaller requests reuse the
-// existing prefix. Unwind only the newly started workers on allocation/thread
-// failure so the previously active prefix stays intact.
-static AVM_INLINE AVxWorker *av2_lfmt_tag_pool(AVxWorker *workers,
-                                               int nthreads) {
-  const int auto_eligible =
-      getenv("AV2_LFMT") == NULL && avm_worker_runtime_is_default();
-  for (int i = 0; i < nthreads - 1; ++i) {
-    avm_worker_set_lfmt_auto(&workers[i], auto_eligible);
-  }
-  return workers;
-}
-
+// Returns (creating lazily) the shared executor view for `nthreads` total
+// workers (including the calling thread). Backs the loop-filter stages with
+// the same persistent worker team as coding when one exists; extra lanes needed
+// only by a wider filter team are started lazily in the same array. Returns
+// NULL when serial or on failure. A transaction for the requested auxiliary
+// count is reserved in one step so partitioners observe a consistent granted
+// width.
 static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
   if (cpi == NULL || nthreads <= 1 || nthreads > MAX_NUM_THREADS) return NULL;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *pool = NULL;
+  if (cpi->mt_info.workers != NULL && cpi->mt_info.num_workers > 0) {
+    pool = cpi->mt_info.workers;
+    cpi->lfmt_pool_shared = 1;
+    const int aux = nthreads - 1;
+    const int old_aux = cpi->lfmt_pool_nthreads > 1
+                            ? cpi->lfmt_pool_nthreads - 1
+                            : 0;
+    const int first_extra = cpi->mt_info.num_workers;
+    int started_extra = old_aux > first_extra ? old_aux : first_extra;
+    for (int i = started_extra; i < aux; ++i) {
+      AVxWorker *const worker = &pool[i];
+      winterface->init(worker);
+      worker->thread_name = "avm lfmt wrk";
+      worker->lane_index = i;
+      avm_worker_set_role(worker, AVM_WORKER_ROLE_BACKGROUND);
+      if (!winterface->reset(worker)) {
+        for (int j = started_extra; j < i; ++j) {
+          winterface->end(&pool[j]);
+          winterface->init(&pool[j]);
+        }
+        winterface->init(worker);
+        cpi->lfmt_pool_workers = NULL;
+        cpi->lfmt_pool_shared = 0;
+        if (old_aux == 0) cpi->lfmt_pool_nthreads = 0;
+        return NULL;
+      }
+    }
+    if (nthreads > cpi->lfmt_pool_nthreads)
+      cpi->lfmt_pool_nthreads = nthreads;
+    for (int i = 0; i < aux; ++i)
+      avm_worker_set_role(&pool[i], AVM_WORKER_ROLE_BACKGROUND);
+    cpi->lfmt_pool_workers = pool;
+    avm_worker_lfmt_team_begin(nthreads - 1);
+    return pool;
+  }
+  // No coding team exists (single-threaded configuration): retain a dedicated
+  // persistent filter pool. It uses the same transactional lease protocol.
   if (cpi->lfmt_pool_workers == NULL) {
     cpi->lfmt_pool_workers = (AVxWorker *)avm_calloc(
         MAX_NUM_THREADS - 1, sizeof(*cpi->lfmt_pool_workers));
     if (cpi->lfmt_pool_workers == NULL) return NULL;
     cpi->lfmt_pool_nthreads = 1;
+    cpi->lfmt_pool_shared = 0;
   }
   if (cpi->lfmt_pool_nthreads >= nthreads) {
-    return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads);
+    for (int i = 0; i < nthreads - 1; ++i)
+      avm_worker_set_role(&cpi->lfmt_pool_workers[i],
+                                                                 AVM_WORKER_ROLE_BACKGROUND);
+    avm_worker_lfmt_team_begin(nthreads - 1);
+    return cpi->lfmt_pool_workers;
   }
   const int first_new = cpi->lfmt_pool_nthreads - 1;
   for (int i = first_new; i < nthreads - 1; ++i) {
     AVxWorker *const worker = &cpi->lfmt_pool_workers[i];
     winterface->init(worker);
     worker->thread_name = "avm lfmt wrk";
+    worker->lane_index = i;
+    avm_worker_set_role(worker, AVM_WORKER_ROLE_BACKGROUND);
     if (!winterface->reset(worker)) {
       for (int j = first_new; j < i; ++j) {
         winterface->end(&cpi->lfmt_pool_workers[j]);
@@ -114,7 +177,30 @@ static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
     }
   }
   cpi->lfmt_pool_nthreads = nthreads;
-  return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads);
+  for (int i = 0; i < nthreads - 1; ++i)
+    avm_worker_set_role(&cpi->lfmt_pool_workers[i],
+                                                                 AVM_WORKER_ROLE_BACKGROUND);
+  avm_worker_lfmt_team_begin(nthreads - 1);
+  return cpi->lfmt_pool_workers;
+}
+
+// Launch one loop-filter auxiliary lane through the transactional lease path.
+static AVM_INLINE void av2_lfmt_launch(AVxWorker *worker) {
+#if CONFIG_MULTITHREAD
+  if (avm_worker_runtime_is_default()) {
+    avm_worker_launch_lfmt(worker);
+    return;
+  }
+#endif
+  avm_get_worker_interface()->launch(worker);
+}
+
+static AVM_INLINE void av2_lfmt_team_end(void) {
+  avm_worker_lfmt_team_end();
+}
+
+static AVM_INLINE int av2_lfmt_team_width(void) {
+  return avm_worker_lfmt_team_width();
 }
 
 // Single source of truth for the AV2_LFMT worker count used by the
@@ -179,14 +265,20 @@ static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
     n = atoi(env);
     if (tiles_active && n > 1 && !av2_lfmt_nested_allowed()) return 0;
   } else {
-    const int cores = avm_num_cores();
+    const AVxTopologyInfo *topo = avm_thread_topology();
+    const int cores = topo->effective_cpus > 0 ? topo->effective_cpus
+                                               : avm_num_cores();
     if (cores <= 2) return 0;
     // Lend only the slots not occupied by workers already executing concurrent
-    // coding phases, keeping one slot for the OS and the fixed cap of eight.
+    // coding phases, keeping one slot for the OS and sharing the process
+    // worker budget across encoders.
     const int busy_workers = av2_lfmt_runnable_workers();
     const int leased_aux = avm_worker_lfmt_active_leases();
-    n = cores - 1 - busy_workers - leased_aux;
-    if (n > 8) n = 8;
+    int avail = cores - 1 - busy_workers - leased_aux;
+    const int budget = avm_get_thread_budget();
+    if (budget > 0 && avail > budget - 1) avail = budget - 1;
+    if (avail > 8) avail = 8;
+    n = avail;
     n = av2_lfmt_auto_area_cap(cpi, n);
   }
   if (n <= 1) return 0;

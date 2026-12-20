@@ -791,6 +791,7 @@ static uint32_t read_sequence_header_obu(AV2Decoder *pbi, int xlayer_id,
 
   size_t bits_before_ext = rb->bit_offset - saved_bit_offset;
   seq_params->seq_extension_present_flag = avm_rb_read_bit(rb);
+  seq_params->entropy_row_segments = 0;
   if (seq_params->seq_extension_present_flag) {
     // Extension data bits = total - bits_read_before_extension -1 (ext flag) -
     // trailing bits
@@ -798,8 +799,8 @@ static uint32_t read_sequence_header_obu(AV2Decoder *pbi, int xlayer_id,
         rb->bit_buffer, rb->bit_buffer_end - rb->bit_buffer, bits_before_ext,
         &cm->error);
     if (extension_bits > 0) {
-      // skip over the extension bits
-      rb->bit_offset += extension_bits;
+      seq_params->entropy_row_segments = avm_rb_read_bit(rb);
+      if (extension_bits > 1) rb->bit_offset += extension_bits - 1;
     } else {
       // No extension data is present
     }

@@ -35,6 +35,38 @@
 extern "C" {
 #endif
 
+// Descriptor events recorded instead of directly driving the range coder.
+// Used by parallel coefficient preparation to classify transform blocks ahead
+// of the ordered entropy writer (R67).
+enum {
+  AVM_WRITER_EVENT_SYMBOL = 0,
+  AVM_WRITER_EVENT_LITERAL = 1,
+  AVM_WRITER_EVENT_BOOL = 2,
+};
+
+typedef struct avm_writer_event {
+  avm_cdf_prob *cdf;
+  uint32_t value;
+  uint16_t nsyms;
+  uint8_t kind;
+  uint8_t bits;
+} avm_writer_event;
+
+typedef struct avm_writer_event_buffer {
+  avm_writer_event *events;
+  uint32_t count;
+  uint32_t capacity;
+  int oom;
+} avm_writer_event_buffer;
+
+// Non-NULL only on a coefficient-preparation worker thread.  The writer
+// entry points append compact descriptors to this buffer and leave the
+// arithmetic coder and CDFs untouched.
+extern _Thread_local avm_writer_event_buffer *avm_active_event_buffer;
+
+void avm_writer_event_buffer_reserve(avm_writer_event_buffer *buf,
+                                     uint32_t extra);
+
 struct avm_writer {
   unsigned int pos;
   uint8_t *buffer;
@@ -44,6 +76,9 @@ struct avm_writer {
 };
 
 typedef struct avm_writer avm_writer;
+
+void avm_writer_replay_events(avm_writer *w, const avm_writer_event *events,
+                              uint32_t count);
 
 typedef struct TOKEN_STATS {
   int cost;
@@ -81,6 +116,19 @@ static INLINE void bitstream_queue_push_literal(int data, int bits) {
 #endif  // CONFIG_BITSTREAM_DEBUG
 
 static INLINE void avm_write(avm_writer *w, int bit, int probability) {
+  if (avm_active_event_buffer != NULL) {
+    avm_writer_event_buffer *const buf = avm_active_event_buffer;
+    avm_writer_event_buffer_reserve(buf, 1);
+    if (!buf->oom) {
+      avm_writer_event *const ev = &buf->events[buf->count++];
+      ev->cdf = NULL;
+      ev->value = (uint32_t)bit;
+      ev->nsyms = (uint16_t)probability;
+      ev->kind = AVM_WRITER_EVENT_BOOL;
+      ev->bits = 0;
+    }
+    return;
+  }
   int p = (0x7FFFFF - (probability << 15) + probability) >> 8;
 #if CONFIG_BITSTREAM_DEBUG
   avm_cdf_prob cdf[2] = { (avm_cdf_prob)p, 32767 };
@@ -92,6 +140,19 @@ static INLINE void avm_write(avm_writer *w, int bit, int probability) {
 
 static INLINE void avm_write_bit(avm_writer *w, int bit) {
   ++w->frame_symbol_count;
+  if (avm_active_event_buffer != NULL) {
+    avm_writer_event_buffer *const buf = avm_active_event_buffer;
+    avm_writer_event_buffer_reserve(buf, 1);
+    if (!buf->oom) {
+      avm_writer_event *const ev = &buf->events[buf->count++];
+      ev->cdf = NULL;
+      ev->value = (uint32_t)bit;
+      ev->nsyms = 0;
+      ev->kind = AVM_WRITER_EVENT_LITERAL;
+      ev->bits = 1;
+    }
+    return;
+  }
 #if CONFIG_BITSTREAM_DEBUG
   bitstream_queue_push_literal(bit, 1);
 #endif  // CONFIG_BITSTREAM_DEBUG
@@ -99,6 +160,20 @@ static INLINE void avm_write_bit(avm_writer *w, int bit) {
 }
 
 static INLINE void avm_write_literal(avm_writer *w, int data, int bits) {
+  if (avm_active_event_buffer != NULL) {
+    avm_writer_event_buffer *const buf = avm_active_event_buffer;
+    avm_writer_event_buffer_reserve(buf, 1);
+    if (!buf->oom) {
+      avm_writer_event *const ev = &buf->events[buf->count++];
+      ev->cdf = NULL;
+      ev->value = (uint32_t)data;
+      ev->nsyms = 0;
+      ev->kind = AVM_WRITER_EVENT_LITERAL;
+      ev->bits = (uint8_t)bits;
+    }
+    w->frame_symbol_count += bits;
+    return;
+  }
 #if CONFIG_BITSTREAM_DEBUG
   bitstream_queue_push_literal(data, bits);
 #endif  // CONFIG_BITSTREAM_DEBUG
@@ -122,6 +197,19 @@ static INLINE void avm_write_literal(avm_writer *w, int data, int bits) {
 
 static INLINE void avm_write_cdf(avm_writer *w, int symb,
                                  const avm_cdf_prob *cdf, int nsymbs) {
+  if (avm_active_event_buffer != NULL) {
+    avm_writer_event_buffer *const buf = avm_active_event_buffer;
+    avm_writer_event_buffer_reserve(buf, 1);
+    if (!buf->oom) {
+      avm_writer_event *const ev = &buf->events[buf->count++];
+      ev->cdf = (avm_cdf_prob *)cdf;
+      ev->value = (uint32_t)symb;
+      ev->nsyms = (uint16_t)nsymbs;
+      ev->kind = AVM_WRITER_EVENT_SYMBOL;
+      ev->bits = 0;
+    }
+    return;
+  }
 #if CONFIG_BITSTREAM_DEBUG
   bitstream_queue_push(symb, cdf, nsymbs);
 #endif  // CONFIG_BITSTREAM_DEBUG
@@ -132,6 +220,10 @@ static INLINE void avm_write_cdf(avm_writer *w, int symb,
 static INLINE void avm_write_symbol(avm_writer *w, int symb, avm_cdf_prob *cdf,
                                     int nsymbs) {
   w->frame_symbol_count++;
+  if (avm_active_event_buffer != NULL) {
+    avm_write_cdf(w, symb, cdf, nsymbs);
+    return;
+  }
   avm_write_cdf(w, symb, cdf, nsymbs);
   if (w->allow_update_cdf) update_cdf(cdf, symb, nsymbs);
 }

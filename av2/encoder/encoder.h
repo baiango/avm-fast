@@ -3217,6 +3217,12 @@ typedef struct AV2_COMP {
   TokenInfo token_info;
 
   /*!
+   * Persistent tile-packing writer lanes, detached entropy spans and tile
+   * scheduling history (R61/R65/R66).  Owned and freed by bitstream.c.
+   */
+  void *tile_pack_cache;
+
+  /*!
    * Sequence parameters have been transmitted already and locked
    * or not. Once locked av2_change_config cannot change the seq
    * parameters.

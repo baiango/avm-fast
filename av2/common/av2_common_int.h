@@ -1263,6 +1263,8 @@ typedef struct SequenceHeader {
   uint8_t seq_seg_info_present_flag;
   SegmentationInfoSyntax seg_params;
   int seq_extension_present_flag;
+  // Experimental extension: independently range-coded entropy row segments.
+  uint8_t entropy_row_segments;
   // IMPORTANT: the op_params member must be the last syntax member so that
   // are_seq_headers_consistent() can be implemented with a memcmp() call.
   // TODO(urvang): We probably don't need the +1 here.
@@ -1491,6 +1493,9 @@ typedef struct {
    * Enables/disables max # of segments to be 16
    */
   bool enable_ext_seg;
+  // Experimental negotiated entropy row segmentation for single tiles.
+  uint8_t entropy_row_segments;
+  int entropy_row_segments_count;
 } FeatureFlags;
 
 /*!

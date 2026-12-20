@@ -5620,6 +5620,14 @@ static void none_partition_task_init(SearchTaskCtx *ctx, void *arg) {
   NonePartitionTask *const t = (NonePartitionTask *)arg;
   t->inited = 0;
   t->ran = 0;
+  // Partition pruning may leave the caller's MACROBLOCKD offsets pointing at
+  // a subblock from simple-motion-search features. Restore the current
+  // partition node before snapshotting it into the async branch lane.
+  const PartitionBlkParams *const blk_params =
+      &t->parent_ps->part_blk_params;
+  av2_set_offsets(t->cpi, &t->tile_data->tile_info, t->parent_x,
+                  blk_params->mi_row, blk_params->mi_col, blk_params->bsize,
+                  &t->parent_pc_tree->chroma_ref_info);
   if (!av2_search_branch_init(&t->branch, ctx->lane, t->cpi, t->parent_td,
                               t->parent_x, t->bsize)) {
     return;

@@ -135,6 +135,16 @@ typedef struct SIMPLE_MOTION_DATA_TREE {
   unsigned int sms_none_log_valid;
 } SIMPLE_MOTION_DATA_TREE;
 
+typedef struct PmcArena PmcArena;
+
+/* Worker-local arena for PICK_MODE_CONTEXT and PC_TREE allocations. */
+PmcArena *av2_pmc_arena_create(void);
+void av2_pmc_arena_destroy(PmcArena *arena);
+void av2_pmc_arena_reset(PmcArena *arena);
+void av2_pmc_arena_activate(PmcArena *arena);
+PmcArena *av2_pmc_arena_deactivate(void);
+void *av2_pmc_arena_alloc(size_t size);
+int av2_pmc_arena_free(void *ptr);
 PC_TREE *av2_look_for_counterpart_block(PC_TREE *pc_tree);
 
 // Returns true if a PC_TREE node has completed RDO with a valid RD cost and
@@ -175,6 +185,8 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
                                  PC_TREE *parent,
                                  PARTITION_TYPE parent_partition, int index,
                                  int subsampling_x, int subsampling_y,
+                                 PC_TREE_SHARED_BUFFERS *shared_bufs);
+PICK_MODE_CONTEXT *av2_clone_pmc(const PICK_MODE_CONTEXT *src, int num_planes,
                                  PC_TREE_SHARED_BUFFERS *shared_bufs);
 void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes);
 /*!\brief Allocate palette index maps on first use.

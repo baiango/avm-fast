@@ -38,6 +38,7 @@
 #include "av2/encoder/motion_search_facade.h"
 #include "av2/encoder/nonrd_opt.h"
 #include "av2/encoder/partition_search.h"
+#include "av2/encoder/search_threads.h"
 #include "av2/encoder/partition_strategy.h"
 #include "av2/encoder/reconinter_enc.h"
 #include "av2/encoder/tokenize.h"
@@ -710,8 +711,10 @@ void av2_set_offsets_without_segment_id(
   const int mi_width = mi_size_wide[bsize];
   const int mi_height = mi_size_high[bsize];
 
-  set_mode_info_offsets(&cpi->common.mi_params, &cpi->mbmi_ext_info, x, xd,
-                        mi_row, mi_col, mi_width, mi_height);
+  if (!x->search_branch) {
+    set_mode_info_offsets(&cpi->common.mi_params, &cpi->mbmi_ext_info, x, xd,
+                          mi_row, mi_col, mi_width, mi_height);
+  }
 
   set_entropy_context(xd, mi_row, mi_col, num_planes, chroma_ref_info);
 
@@ -719,7 +722,7 @@ void av2_set_offsets_without_segment_id(
   // descriptors share the same pixel coordinates within a frame, so form them
   // together with the plane strides preloaded instead of calling the generic
   // plane setup helpers twice.
-  {
+  if (!x->search_branch) {
     const YV12_BUFFER_CONFIG *const dst_frame = &cm->cur_frame->buf;
     const YV12_BUFFER_CONFIG *const src_frame = cpi->source;
     const int planes = AVMMIN(num_planes, MAX_MB_PLANE);
@@ -5210,7 +5213,7 @@ static void prune_partitions_after_none(AV2_COMP *const cpi, MACROBLOCK *x,
   // rate, distortion, and rdcost of PARTITION_NONE, a DNN will make a
   // decision on early terminating at PARTITION_NONE.
   bool is_early_term_allowed =
-      cpi->sf.part_sf.simple_motion_search_early_term_none &&
+      !x->search_branch && cpi->sf.part_sf.simple_motion_search_early_term_none &&
       av2_partition_ml_pruning_active(x, part_search_state->forced_partition) &&
       !frame_is_intra_only(cm) && bsize >= BLOCK_16X16 &&
       blk_params->mi_row_edge < mi_params->mi_rows &&
@@ -5512,11 +5515,12 @@ static void none_partition_search(
     x->inter_mode_cache[k] = NULL;
   }
   if (this_rdc->rate != INT_MAX && !sdp_inter_chroma_flag &&
-      !x->must_find_valid_partition) {
+      !x->must_find_valid_partition && !x->search_branch) {
     av2_add_mode_search_context_to_cache(sms_data, *ctx_none);
   }
 
-  if (!is_fast_dry_pass && cpi->sf.lpf_sf.enable_deblock_for_partition_search &&
+  if (!is_fast_dry_pass && !x->search_branch &&
+      cpi->sf.lpf_sf.enable_deblock_for_partition_search &&
       cm->lf.apply_deblocking_filter[0] && this_rdc->rate != INT_MAX &&
       xd->tree_type != CHROMA_PART && !cpi->is_screen_content_type) {
     const int64_t distortion_offset = get_dist_offset_by_deblock(
@@ -5580,6 +5584,77 @@ static void none_partition_search(
   }
   ps_restore_context(cm, x, x_ctx, mi_row, mi_col, bsize, num_planes);
   restore_level_banks(&x->e_mbd, level_banks);
+}
+
+typedef struct NonePartitionTask {
+  AV2_COMP *cpi;
+  ThreadData *parent_td;
+  MACROBLOCK *parent_x;
+  TileDataEnc *tile_data;
+  TokenExtra **tp;
+  PC_TREE *parent_pc_tree;
+  TileDataEnc tile_data_copy;
+  PC_TREE branch_tree;
+  SIMPLE_MOTION_DATA_TREE *sms_tree;
+  RD_SEARCH_MACROBLOCK_CONTEXT *x_ctx;
+  PartitionSearchState *parent_ps;
+  PartitionSearchState branch_ps;
+  RD_STATS *parent_best_rdc;
+  RD_STATS branch_best_rdc;
+  LevelBanksRDO *parent_banks;
+  LevelBanksRDO branch_banks;
+  const PARTITION_TREE *ptree_luma;
+  SB_MULTI_PASS_MODE multi_pass_mode;
+  BLOCK_SIZE bsize;
+  SearchBranch branch;
+  int inited;
+  int ran;
+  unsigned int branch_pb_var;
+  int64_t branch_none_rd;
+  int64_t branch_part_none_rd;
+  int branch_source_variance;
+  uint64_t picked_mask[MAX_MIB_SQUARE];
+} NonePartitionTask;
+
+static void none_partition_task_init(SearchTaskCtx *ctx, void *arg) {
+  NonePartitionTask *const t = (NonePartitionTask *)arg;
+  t->inited = 0;
+  t->ran = 0;
+  if (!av2_search_branch_init(&t->branch, ctx->lane, t->cpi, t->parent_td,
+                              t->parent_x, t->bsize)) {
+    return;
+  }
+  t->tile_data_copy = *t->tile_data;
+  t->branch_tree = *t->parent_pc_tree;
+  for (int r = 0; r < REGION_TYPES; ++r) t->branch_tree.none[r] = NULL;
+  t->branch_tree.none_chroma = NULL;
+  t->branch_tree.parent = t->parent_pc_tree->parent;
+  t->branch_ps = *t->parent_ps;
+  t->branch_best_rdc = *t->parent_best_rdc;
+  t->branch_banks = *t->parent_banks;
+  t->branch_pb_var = UINT_MAX;
+  t->branch_none_rd = INT64_MAX;
+  t->branch_part_none_rd = INT64_MAX;
+  t->branch_source_variance = t->parent_x->source_variance;
+  memcpy(t->picked_mask, t->parent_x->picked_ref_frames_mask,
+         sizeof(t->picked_mask));
+  t->inited = 1;
+}
+
+static void none_partition_task_run(SearchTaskCtx *ctx, void *arg) {
+  (void)ctx;
+  NonePartitionTask *const t = (NonePartitionTask *)arg;
+  if (!t->inited) return;
+  SearchBranch *const b = &t->branch;
+  none_partition_search(t->cpi, b->td, &t->tile_data_copy, t->tp,
+                        &t->branch_tree, t->sms_tree, t->x_ctx,
+                        &t->branch_ps, &t->branch_best_rdc, &t->branch_pb_var,
+                        &t->branch_none_rd, &t->branch_part_none_rd,
+                        &t->branch_banks, t->ptree_luma, t->multi_pass_mode);
+  t->branch_source_variance = b->x->source_variance;
+  memcpy(t->picked_mask, b->x->picked_ref_frames_mask,
+         sizeof(t->picked_mask));
+  t->ran = 1;
 }
 
 // Decide early termination by ml based on PARTITION_NONE and PARTITION_SPLIT
@@ -7312,7 +7387,41 @@ BEGIN_PARTITION_SEARCH:
     partition_none_allowed = false;
   unsigned int pb_source_variance = UINT_MAX;
   int64_t part_none_rd = INT64_MAX;
-  if (!search_none_after_rect && !search_none_after_split &&
+  int none_forked = 0;
+  NonePartitionTask none_task;
+  memset(&none_task, 0, sizeof(none_task));
+  const bool can_fork_none =
+      av2_search_item_enabled(0) && !x->search_branch &&
+      !search_none_after_rect &&
+      !search_none_after_split && partition_none_allowed &&
+      part_search_state.forced_partition == PARTITION_INVALID &&
+      part_search_state.partition_allowed[PARTITION_SPLIT] &&
+      !part_search_state.prune_partition[PARTITION_SPLIT] &&
+      is_square_split_eligible(bsize, cm->sb_size) &&
+      !part_search_state.terminate_partition_search &&
+      (int)bsize >= BLOCK_64X64 && !x->must_find_valid_partition &&
+      av2_search_pool_num_workers(cpi) >= 2;
+  if (can_fork_none) {
+    none_task.cpi = cpi;
+    none_task.parent_td = td;
+    none_task.parent_x = x;
+    none_task.tile_data = tile_data;
+    none_task.tp = tp;
+    none_task.parent_pc_tree = pc_tree;
+    none_task.sms_tree = sms_tree;
+    none_task.x_ctx = &x_ctx;
+    none_task.parent_ps = &part_search_state;
+    none_task.parent_best_rdc = &best_rdc;
+    none_task.parent_banks = &level_banks;
+    none_task.ptree_luma = ptree_luma;
+    none_task.multi_pass_mode = multi_pass_mode;
+    none_task.bsize = bsize;
+    if (av2_search_start(cpi, none_partition_task_init,
+                         none_partition_task_run, &none_task)) {
+      none_forked = 1;
+    }
+  }
+  if (!none_forked && !search_none_after_rect && !search_none_after_split &&
       partition_none_allowed) {
     none_partition_search(cpi, td, tile_data, tp, pc_tree, sms_tree, &x_ctx,
                           &part_search_state, &best_rdc, &pb_source_variance,
@@ -7336,6 +7445,55 @@ BEGIN_PARTITION_SEARCH:
                          &part_search_state, &best_rdc, multi_pass_mode,
                          &part_split_rd, &level_banks, ptree_luma,
                          template_tree, eff_max_recursion_depth - 1);
+  if (none_forked) {
+    av2_search_wait(cpi);
+    if (none_task.inited && none_task.ran) {
+      const int region_type = pc_tree->region_type;
+      PICK_MODE_CONTEXT *bctx = NULL;
+      PICK_MODE_CONTEXT **dst_slot = NULL;
+      if (none_task.branch_tree.none_chroma != NULL) {
+        bctx = none_task.branch_tree.none_chroma;
+        dst_slot = &pc_tree->none_chroma;
+      } else {
+        for (int r = 0; r < REGION_TYPES; ++r) {
+          if (none_task.branch_tree.none[r] != NULL) {
+            bctx = none_task.branch_tree.none[r];
+            dst_slot = &pc_tree->none[r];
+            break;
+          }
+        }
+      }
+      (void)region_type;
+      if (bctx != NULL && dst_slot != NULL) {
+        if (*dst_slot == NULL) {
+          *dst_slot = av2_alloc_pmc(
+              cm, xd->tree_type, mi_row, mi_col, bsize, pc_tree,
+              PARTITION_NONE, 0, xd->plane[1].subsampling_x,
+              xd->plane[1].subsampling_y, &td->shared_coeff_buf);
+        }
+        if (*dst_slot != NULL)
+          av2_copy_tree_context(*dst_slot, bctx, num_planes);
+      }
+      part_search_state.none_rd = none_task.branch_ps.none_rd;
+      if (none_rd != NULL) *none_rd = none_task.branch_none_rd;
+      part_none_rd = none_task.branch_part_none_rd;
+      pb_source_variance = none_task.branch_pb_var;
+      if (none_task.branch_ps.found_best_partition)
+        part_search_state.found_best_partition = true;
+      if (none_task.branch_ps.found_best_partition &&
+          none_task.branch_best_rdc.rdcost < best_rdc.rdcost) {
+        best_rdc = none_task.branch_best_rdc;
+        pc_tree->partitioning = PARTITION_NONE;
+        pc_tree->skippable = none_task.branch_tree.skippable;
+        level_banks = none_task.branch_banks;
+      }
+      if (region_type == MIXED_INTER_INTRA_REGION || frame_is_intra_only(cm))
+        pc_tree->none_rd = none_task.branch_tree.none_rd;
+      for (int i = 0; i < MAX_MIB_SQUARE; ++i)
+        x->picked_ref_frames_mask[i] |= none_task.picked_mask[i];
+      x->source_variance = none_task.branch_source_variance;
+    }
+  }
   if (!search_none_after_rect && !search_none_after_split &&
       partition_none_allowed) {
     // Prune partitions based on PARTITION_NONE and PARTITION_SPLIT.

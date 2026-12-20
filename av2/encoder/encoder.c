@@ -71,6 +71,7 @@
 #include "av2/encoder/encode_strategy.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/lfmt.h"
+#include "av2/encoder/search_threads.h"
 #include "av2/encoder/encoder_alloc.h"
 #include "av2/encoder/encoder_utils.h"
 #include "av2/encoder/encodetxb.h"
@@ -2226,6 +2227,8 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     thread_data->td->src_diff_buf = NULL;
     avm_free(thread_data->td->temp_coeff_buf);
     thread_data->td->temp_coeff_buf = NULL;
+    av2_pmc_arena_destroy(thread_data->td->pmc_arena);
+    thread_data->td->pmc_arena = NULL;
     avm_free(thread_data->td->mb.inter_modes_info);
     avm_free(thread_data->td->hash_value_buffer[0]);
     for (int x = 0; x < 2; x++) {
@@ -2496,6 +2499,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   free_bru_info(cm);
 
   av2_ccso_ctx_free(cpi);
+  av2_search_pool_release(cpi);
   av2_lfmt_pool_release(cpi);
   av2_tf_scratch_release(cpi);
   av2_lfmt_gdf_scratch_release(cpi);

@@ -1739,6 +1739,8 @@ typedef struct macroblock {
    * recode the superblock again.
    */
   int must_find_valid_partition;
+  /*! Non-zero while this MACROBLOCK is a private nested-search branch. */
+  uint8_t search_branch;
   /**@}*/
 
   /*****************************************************************************

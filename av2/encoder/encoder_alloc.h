@@ -14,6 +14,7 @@
 #define AVM_AV2_ENCODER_ENCODER_ALLOC_H_
 
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/context_tree.h"
 #include "av2/encoder/encodetxb.h"
 
 #if CONFIG_ML_PART_SPLIT
@@ -356,6 +357,8 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   cpi->td.src_diff_buf = NULL;
   avm_free(cpi->td.temp_coeff_buf);
   cpi->td.temp_coeff_buf = NULL;
+  av2_pmc_arena_destroy(cpi->td.pmc_arena);
+  cpi->td.pmc_arena = NULL;
   for (int p = 0; p < MAX_MB_PLANE; ++p) {
     cpi->td.mb.plane[p].src_diff = NULL;
     cpi->td.mb.plane[p].temp_coeff = NULL;

@@ -23,6 +23,7 @@
 #include "av2/encoder/rdopt_utils.h"
 #include "av2/encoder/tx_prune_model_weights.h"
 #include "av2/encoder/tx_search.h"
+#include "av2/encoder/search_threads.h"
 #include "av2/encoder/tx_cache.h"
 #include "av2/common/pred_sse_cache.h"
 
@@ -2816,13 +2817,60 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
 
 // Search for the best transform type for a given transform block.
 // This function can be used for both inter and intra, both luma and chroma.
-static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
+typedef struct TxTypeSearchResult {
+  int64_t best_rd;
+  RD_STATS rd_stats;
+  TX_TYPE best_tx_type;
+  uint8_t best_txb_ctx;
+  uint16_t best_eob;
+  int best_skip_trellis;
+  int primary_tx;
+  int valid;
+  int is_task;
+  int skip_recon;
+} TxTypeSearchResult;
+
+typedef struct TxTypeTask {
+  const AV2_COMP *cpi;
+  MACROBLOCK *parent_x;
+  int plane;
+  int block;
+  int blk_row;
+  int blk_col;
+  BLOCK_SIZE plane_bsize;
+  TX_SIZE tx_size;
+  const TXB_CTX *txb_ctx;
+  FAST_TX_SEARCH_MODE ftxs_mode;
+  int skip_trellis;
+  int64_t ref_best_rd;
+  const TxResidualStats *pre_stats;
+  int primary_tx;
+  TxTypeSearchResult result;
+} TxTypeTask;
+
+static void tx_type_task_run(SearchTaskCtx *ctx, void *arg);
+static void search_tx_type_impl(
+    const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block, int blk_row,
+    int blk_col, BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
+    int *coeffs_available, const TXB_CTX *const txb_ctx,
+    FAST_TX_SEARCH_MODE ftxs_mode, int skip_trellis, int64_t ref_best_rd,
+    RD_STATS *best_rd_stats, const TxResidualStats *pre_stats,
+    uint16_t restrict_mask, TxTypeSearchResult *out);
+
+static void search_tx_type_impl(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
                            int block, int blk_row, int blk_col,
                            BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
                            int *coeffs_available, const TXB_CTX *const txb_ctx,
                            FAST_TX_SEARCH_MODE ftxs_mode, int skip_trellis,
                            int64_t ref_best_rd, RD_STATS *best_rd_stats,
-                           const TxResidualStats *pre_stats) {
+                           const TxResidualStats *pre_stats,
+                           uint16_t restrict_mask, TxTypeSearchResult *out) {
+  const int skip_trellis_arg = skip_trellis;
+  if (out != NULL) {
+    out->best_rd = INT64_MAX;
+    out->valid = 0;
+    out->primary_tx = restrict_mask ? __builtin_ctz(restrict_mask) : -1;
+  }
   const AV2_COMMON *cm = &cpi->common;
   const TX_SPEED_FEATURES *const tx_sf = &cpi->sf.tx_sf;
   MACROBLOCKD *xd = &x->e_mbd;
@@ -2915,6 +2963,7 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   uint16_t allowed_tx_mask =
       get_tx_mask(cpi, x, plane, blk_row, blk_col, plane_bsize, tx_size,
                   ftxs_mode, dc_only_blk, &txk_allowed, txk_map);
+  if (restrict_mask != 0) allowed_tx_mask &= restrict_mask;
 
   block_sse = ROUND_POWER_OF_TWO(block_sse, (xd->bd - 8) * 2);
   block_mse_q8 = ROUND_POWER_OF_TWO(block_mse_q8, (xd->bd - 8) * 2);
@@ -3034,6 +3083,74 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   }
 
   const int max_eob = av2_get_max_eob(tx_size);
+
+  if (av2_search_item_enabled(8) && out == NULL && restrict_mask == 0 &&
+      !x->search_branch && !x->apply_dry_pass_shortcuts && !tx_cache_hit &&
+      !dc_only_blk &&
+      (int)txw * (int)txh >= 2048 &&
+      av2_search_pool_num_workers(cpi) >= 2) {
+    uint16_t pmask = allowed_tx_mask;
+    if (is_fsc && plane == AVM_PLANE_Y) pmask &= (uint16_t)(1u << IDTX);
+    int nprim = 0;
+    for (int b = 0; b < PRIMARY_TX_TYPES; ++b)
+      nprim += (pmask >> b) & 1;
+    if (nprim >= 2) {
+      TxTypeTask *const tasks =
+          (TxTypeTask *)avm_calloc((size_t)nprim, sizeof(*tasks));
+      if (tasks != NULL) {
+        int ti = 0;
+        for (int b = 0; b < PRIMARY_TX_TYPES; ++b) {
+          if (!((pmask >> b) & 1)) continue;
+          TxTypeTask *const t = &tasks[ti++];
+          t->cpi = cpi;
+          t->parent_x = x;
+          t->plane = plane;
+          t->block = block;
+          t->blk_row = blk_row;
+          t->blk_col = blk_col;
+          t->plane_bsize = plane_bsize;
+          t->tx_size = tx_size;
+          t->txb_ctx = txb_ctx;
+          t->ftxs_mode = ftxs_mode;
+          t->skip_trellis = skip_trellis_arg;
+          t->ref_best_rd = ref_best_rd;
+          t->pre_stats = pre_stats;
+          t->primary_tx = b;
+          t->result.is_task = 1;
+          t->result.skip_recon = 1;
+          t->result.best_rd = INT64_MAX;
+          t->result.primary_tx = b;
+        }
+        const int lanes = av2_search_run((AV2_COMP *)cpi, ti,
+                                         tx_type_task_run, tasks,
+                                         sizeof(tasks[0]));
+        if (lanes > 0) {
+          int best_i = -1;
+          int64_t best_rd_par = INT64_MAX;
+          for (int i = 0; i < ti; ++i) {
+            if (tasks[i].result.best_rd < best_rd_par) {
+              best_rd_par = tasks[i].result.best_rd;
+              best_i = i;
+            }
+          }
+          const int best_primary =
+              best_i >= 0 ? tasks[best_i].primary_tx : -1;
+          avm_free(tasks);
+          if (best_primary >= 0) {
+            search_tx_type_impl(
+                cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
+                coeffs_available, txb_ctx, ftxs_mode, skip_trellis_arg,
+                ref_best_rd, best_rd_stats, pre_stats,
+                (uint16_t)(1u << best_primary), NULL);
+          } else {
+            av2_invalid_rd_stats(best_rd_stats);
+          }
+          return;
+        }
+        avm_free(tasks);
+      }
+    }
+  }
 
   TxSearchCtx ctx;
   ctx.cpi = cpi;
@@ -3237,10 +3354,52 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   // can use them for prediction. If cctx is enabled, this reconstruction
   // should be done later in search_cctx_type, when cctx type is chosen.
   if (plane == AVM_PLANE_Y || !is_cctx_allowed(cm, xd)) {
-    recon_intra(cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size,
-                txb_ctx, skip_trellis, best_tx_type, 0, &rate_cost, best_eob);
-    mb_plane->dqcoeff = orig_dqcoeff;
+    if (!(out != NULL && out->is_task)) {
+      recon_intra(cpi, x, plane, block, blk_row, blk_col, plane_bsize,
+                  tx_size, txb_ctx, skip_trellis, best_tx_type, 0, &rate_cost,
+                  best_eob);
+      mb_plane->dqcoeff = orig_dqcoeff;
+    }
   }
+  if (out != NULL) {
+    out->best_rd = best_rd;
+    out->rd_stats = *best_rd_stats;
+    out->best_tx_type = best_tx_type;
+    out->best_txb_ctx = best_txb_ctx;
+    out->best_eob = best_eob;
+    out->best_skip_trellis = skip_trellis_based_on_satd[best_tx_type.primary_tx];
+    out->valid = best_rd != INT64_MAX;
+  }
+}
+
+static void tx_type_task_run(SearchTaskCtx *ctx, void *arg) {
+  TxTypeTask *const t = (TxTypeTask *)arg;
+  SearchBranch b;
+  ThreadData *const ptd = (ThreadData *)t->parent_x;
+  if (!av2_search_branch_init(&b, ctx->lane, t->cpi, ptd, t->parent_x,
+                              (BLOCK_SIZE)BLOCK_SIZES_ALL)) {
+    return;
+  }
+  int coeffs_available = 0;
+  search_tx_type_impl(t->cpi, b.x, t->plane, t->block, t->blk_row, t->blk_col,
+                      t->plane_bsize, t->tx_size, &coeffs_available, t->txb_ctx,
+                      t->ftxs_mode, t->skip_trellis, t->ref_best_rd,
+                      &t->result.rd_stats, t->pre_stats,
+                      (uint16_t)(1u << t->primary_tx), &t->result);
+  t->result.primary_tx = t->primary_tx;
+}
+
+static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
+                           int block, int blk_row, int blk_col,
+                           BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
+                           int *coeffs_available, const TXB_CTX *const txb_ctx,
+                           FAST_TX_SEARCH_MODE ftxs_mode, int skip_trellis,
+                           int64_t ref_best_rd, RD_STATS *best_rd_stats,
+                           const TxResidualStats *pre_stats) {
+  search_tx_type_impl(cpi, x, plane, block, blk_row, blk_col, plane_bsize,
+                      tx_size, coeffs_available, txb_ctx, ftxs_mode,
+                      skip_trellis, ref_best_rd, best_rd_stats, pre_stats, 0,
+                      NULL);
 }
 
 #if defined(__ARM_NEON)
@@ -3901,6 +4060,136 @@ static AVM_INLINE int tx_partition_cuts_stationary_axis(TX_PARTITION_TYPE type,
   }
 }
 
+typedef struct TxPartTrialResult {
+  RD_STATS rd_stats;
+  int64_t tmp_rd;
+  int all_zero_blk;
+  uint8_t blk_skip[MAX_TX_PARTITIONS];
+  uint8_t entropy_ctxs[MAX_TX_PARTITIONS];
+  TX_TYPE tx_types[MAX_TX_PARTITIONS];
+} TxPartTrialResult;
+
+typedef struct TxPartTask {
+  const AV2_COMP *cpi;
+  MACROBLOCK *parent_x;
+  int blk_row;
+  int blk_col;
+  int block;
+  BLOCK_SIZE plane_bsize;
+  TXFM_CONTEXT tx_above[MAX_MIB_SIZE];
+  TXFM_CONTEXT tx_left[MAX_MIB_SIZE];
+  TX_PARTITION_TYPE type;
+  int64_t ref_best_rd;
+  FAST_TX_SEARCH_MODE ftxs_mode;
+  int blk_idx;
+  TxPartTrialResult result;
+} TxPartTask;
+
+static void tx_part_trial(const AV2_COMP *cpi, MACROBLOCK *x, int blk_row,
+                          int blk_col, int block, BLOCK_SIZE plane_bsize,
+                          TXFM_CONTEXT *tx_above, TXFM_CONTEXT *tx_left,
+                          TX_PARTITION_TYPE type, int64_t ref_best_rd,
+                          int64_t best_rd_limit, FAST_TX_SEARCH_MODE ftxs_mode,
+                          int blk_idx, TxPartTrialResult *out) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const struct macroblockd_plane *const pd = &xd->plane[0];
+  const int max_blocks_high = max_block_high(xd, plane_bsize, 0);
+  const int max_blocks_wide = max_block_wide(xd, plane_bsize, 0);
+  const int bw = block_size_wide[plane_bsize] >> tx_size_wide_log2[0];
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  struct macroblock_plane *const p = &x->plane[0];
+  const TX_SIZE max_tx_size = max_txsize_rect_lookup[plane_bsize];
+  const int mi_width = mi_size_wide[plane_bsize];
+  const int mi_height = mi_size_high[plane_bsize];
+  TX_SIZE sub_txs[MAX_TX_PARTITIONS] = { 0 };
+  RD_STATS partition_rd_stats;
+  av2_init_rd_stats(&partition_rd_stats);
+  int64_t tmp_rd = 0;
+  bool all_zero_blk = true;
+  ENTROPY_CONTEXT cur_ta[MAX_MIB_SIZE] = { 0 };
+  ENTROPY_CONTEXT cur_tl[MAX_MIB_SIZE] = { 0 };
+  TXFM_CONTEXT cur_tx_above[MAX_MIB_SIZE] = { 0 };
+  TXFM_CONTEXT cur_tx_left[MAX_MIB_SIZE] = { 0 };
+  av2_get_entropy_contexts(plane_bsize, pd, cur_ta, cur_tl);
+  memcpy(&cur_tx_above, tx_above, sizeof(TXFM_CONTEXT) * mi_width);
+  memcpy(&cur_tx_left, tx_left, sizeof(TXFM_CONTEXT) * mi_height);
+  if (max_tx_size > TX_4X4) {
+    partition_rd_stats.rate += inter_tx_partition_cost(
+        x, type, mbmi->sb_type[xd->tree_type == CHROMA_PART], max_tx_size);
+  }
+  TXB_POS_INFO txb_pos;
+  get_tx_partition_sizes(type, max_tx_size, &txb_pos, sub_txs,
+                         xd->error_info);
+  uint8_t this_blk_skip[MAX_TX_PARTITIONS] = { 0 };
+  uint8_t partition_entropy_ctxs[MAX_TX_PARTITIONS] = { 0 };
+  TX_TYPE partition_tx_types[MAX_TX_PARTITIONS] = { 0 };
+  int cur_block = block;
+  for (int txb_idx = 0; txb_idx < txb_pos.n_partitions; ++txb_idx) {
+    if (tmp_rd > ref_best_rd) {
+      tmp_rd = INT64_MAX;
+      continue;
+    }
+    RD_STATS this_rd_stats;
+    av2_init_rd_stats(&this_rd_stats);
+    const TX_SIZE sub_tx = sub_txs[txb_idx];
+    int bsw = tx_size_wide_unit[sub_tx];
+    int bsh = tx_size_high_unit[sub_tx];
+    const int sub_step = bsw * bsh;
+    const int offsetr = blk_row + txb_pos.row_offset[txb_idx];
+    const int offsetc = blk_col + txb_pos.col_offset[txb_idx];
+    if (offsetr >= max_blocks_high || offsetc >= max_blocks_wide) continue;
+    TxCandidateInfo no_split = { INT64_MAX, 0, { PRIMARY_TX_TYPES } };
+    try_tx_block_no_split(cpi, x, offsetr, offsetc, cur_block, sub_tx, 0,
+                          plane_bsize, cur_ta, cur_tl, -1, &this_rd_stats,
+                          ref_best_rd - tmp_rd, ftxs_mode, &no_split,
+                          &cpi->common);
+    partition_entropy_ctxs[txb_idx] = no_split.txb_entropy_ctx;
+    partition_tx_types[txb_idx] = no_split.tx_type;
+    this_blk_skip[txb_idx] = this_rd_stats.skip_txfm;
+    if (this_rd_stats.skip_txfm == 0) all_zero_blk = false;
+    av2_merge_rd_stats(&partition_rd_stats, &this_rd_stats);
+    tmp_rd =
+        RDCOST(x->rdmult, partition_rd_stats.rate, partition_rd_stats.dist);
+    if (tmp_rd > best_rd_limit) {
+      tmp_rd = INT64_MAX;
+      continue;
+    }
+    p->txb_entropy_ctx[cur_block] = no_split.txb_entropy_ctx;
+    av2_set_txb_context(x, 0, cur_block, sub_tx, cur_ta + offsetc,
+                        cur_tl + offsetr);
+    txfm_partition_update(cur_tx_above + offsetc, cur_tx_left + offsetr, sub_tx,
+                          sub_tx);
+    cur_block += sub_step;
+  }
+  const int inter_top_cnt = get_active_inter_top_tx_part_cnt(
+      mbmi, type, cpi->sf.tx_sf.prune_inter_tx_part_rd_eval);
+  if (inter_top_cnt > 0) {
+    assert(blk_idx < MAX_TX_BLOCKS_IN_MAX_SB);
+    push_top_tx_part_none_rd(x->top_tx_part_rd[blk_idx], inter_top_cnt, tmp_rd);
+  }
+  (void)bw;
+  out->rd_stats = partition_rd_stats;
+  out->tmp_rd = tmp_rd;
+  out->all_zero_blk = all_zero_blk ? 1 : 0;
+  memcpy(out->blk_skip, this_blk_skip, sizeof(out->blk_skip));
+  memcpy(out->entropy_ctxs, partition_entropy_ctxs,
+         sizeof(out->entropy_ctxs));
+  memcpy(out->tx_types, partition_tx_types, sizeof(out->tx_types));
+}
+
+static void tx_part_task_run(SearchTaskCtx *ctx, void *arg) {
+  TxPartTask *const t = (TxPartTask *)arg;
+  SearchBranch b;
+  ThreadData *const ptd = (ThreadData *)t->parent_x;
+  if (!av2_search_branch_init(&b, ctx->lane, t->cpi, ptd, t->parent_x,
+                              (BLOCK_SIZE)BLOCK_SIZES_ALL)) {
+    return;
+  }
+  tx_part_trial(t->cpi, b.x, t->blk_row, t->blk_col, t->block, t->plane_bsize,
+                t->tx_above, t->tx_left, t->type, t->ref_best_rd, INT64_MAX,
+                t->ftxs_mode, t->blk_idx, &t->result);
+}
+
 static void select_tx_partition_type(
     const AV2_COMP *cpi, MACROBLOCK *x, int blk_row, int blk_col, int block,
     BLOCK_SIZE plane_bsize, ENTROPY_CONTEXT *ta, ENTROPY_CONTEXT *tl,
@@ -3959,6 +4248,110 @@ static void select_tx_partition_type(
       cpi->oxcf.mode == REALTIME && cpi->oxcf.speed >= 7 &&
       !cpi->is_screen_content_type && !frame_is_intra_only(&cpi->common) &&
       x->source_sad_level >= kLowSad;
+  if (av2_search_item_enabled(9) && !x->search_branch &&
+      !x->apply_dry_pass_shortcuts && (int64_t)txw * (int64_t)txh >= 2048 &&
+      av2_search_pool_num_workers(cpi) >= 2) {
+    if (cpi->sf.tx_sf.prune_tx_part_stationarity && !bypass_rt_tx_stat &&
+        tx_part_mask != 0) {
+      int margin = (cpi->oxcf.mode == GOOD && cpi->oxcf.speed >= 6)
+                       ? 1
+                       : TX_PART_STATIONARITY_MARGIN;
+      measure_residual_stationarity(x, plane_bsize, blk_row, blk_col,
+                                    max_tx_size, margin, &stationary_rows,
+                                    &stationary_cols);
+      stationarity_valid = 1;
+      uint32_t m = tx_part_mask;
+      tx_part_mask = 0;
+      while (m != 0) {
+        const TX_PARTITION_TYPE type =
+            (TX_PARTITION_TYPE)__builtin_ctz(m);
+        m &= m - 1;
+        if (type != TX_PARTITION_NONE &&
+            tx_partition_cuts_stationary_axis(type, stationary_rows,
+                                              stationary_cols))
+          continue;
+        tx_part_mask |= (uint32_t)1 << type;
+      }
+    }
+    uint32_t eligible = 0;
+    uint32_t m = tx_part_mask;
+    while (m != 0) {
+      const TX_PARTITION_TYPE type =
+          (TX_PARTITION_TYPE)__builtin_ctz(m);
+      m &= m - 1;
+      if (prune_tx_partition_type(type, best_tx_partition, is_rect,
+                                  cpi->sf.tx_sf.restrict_tx_partition_type_search,
+                                  true))
+        continue;
+      eligible |= (uint32_t)1 << type;
+    }
+    int ntypes = 0;
+    for (int b = 0; b < TX_PARTITION_TYPES; ++b)
+      ntypes += (eligible >> b) & 1;
+    if (ntypes >= 2) {
+      TxPartTask *const tasks =
+          (TxPartTask *)avm_calloc((size_t)ntypes, sizeof(*tasks));
+      if (tasks != NULL) {
+        int ti = 0;
+        for (int b = 0; b < TX_PARTITION_TYPES; ++b) {
+          if (!((eligible >> b) & 1)) continue;
+          TxPartTask *const t = &tasks[ti++];
+          t->cpi = cpi;
+          t->parent_x = x;
+          t->blk_row = blk_row;
+          t->blk_col = blk_col;
+          t->block = block;
+          t->plane_bsize = plane_bsize;
+          memcpy(t->tx_above, tx_above, sizeof(t->tx_above));
+          memcpy(t->tx_left, tx_left, sizeof(t->tx_left));
+          t->type = (TX_PARTITION_TYPE)b;
+          t->ref_best_rd = ref_best_rd;
+          t->ftxs_mode = ftxs_mode;
+          t->blk_idx = blk_idx;
+        }
+        const int lanes = av2_search_run((AV2_COMP *)cpi, ti,
+                                         tx_part_task_run, tasks,
+                                         sizeof(tasks[0]));
+        if (lanes > 0) {
+          int64_t par_best_rd = INT64_MAX;
+          TX_PARTITION_TYPE par_best_type = TX_PARTITION_INVALID;
+          TxPartTrialResult par_best_res;
+          memset(&par_best_res, 0, sizeof(par_best_res));
+          for (int i = 0; i < ti; ++i) {
+            TxPartTrialResult *const r = &tasks[i].result;
+            if (r->all_zero_blk && tasks[i].type != TX_PARTITION_NONE)
+              continue;
+            if (r->tmp_rd <= par_best_rd) {
+              par_best_rd = r->tmp_rd;
+              par_best_type = tasks[i].type;
+              par_best_res = *r;
+            }
+          }
+          avm_free(tasks);
+          if (par_best_type != TX_PARTITION_INVALID) {
+            TxPartTrialResult replay;
+            memset(&replay, 0, sizeof(replay));
+            tx_part_trial(cpi, x, blk_row, blk_col, block, plane_bsize,
+                          tx_above, tx_left, par_best_type, ref_best_rd,
+                          INT64_MAX, ftxs_mode, blk_idx, &replay);
+            best_rd = replay.tmp_rd;
+            best_tx_partition = par_best_type;
+            memcpy(best_partition_entropy_ctxs, replay.entropy_ctxs,
+                   sizeof(best_partition_entropy_ctxs));
+            memcpy(best_partition_tx_types, replay.tx_types,
+                   sizeof(best_partition_tx_types));
+            memcpy(rd_stats, &replay.rd_stats, sizeof(*rd_stats));
+            memcpy(full_blk_skip, replay.blk_skip, sizeof(full_blk_skip));
+            (void)par_best_res;
+            goto finalize_tx_partition;
+          }
+          best_rd = INT64_MAX;
+          goto finalize_tx_partition;
+        }
+        avm_free(tasks);
+      }
+    }
+  }
   for (; tx_part_mask != 0; tx_part_mask &= tx_part_mask - 1) {
     const TX_PARTITION_TYPE type =
         (TX_PARTITION_TYPE)__builtin_ctz(tx_part_mask);
@@ -4105,6 +4498,7 @@ static void select_tx_partition_type(
     }
   }
 
+finalize_tx_partition:
   if (best_rd == INT64_MAX) *is_cost_valid = 0;
 
   // Finalize tx size selection once best partition is found

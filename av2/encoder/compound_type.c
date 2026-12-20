@@ -19,6 +19,7 @@
 #include "av2/common/pred_common.h"
 #include "avm_dsp/blend.h"
 #include "av2/encoder/compound_type.h"
+#include "av2/encoder/search_threads.h"
 #include "av2/encoder/encoder_alloc.h"
 #include "av2/encoder/model_rd.h"
 #include "av2/encoder/motion_search_facade.h"
@@ -242,35 +243,36 @@ static AVM_INLINE void wedge_sse_pair_from_residuals(
 // SIMD delta-squares sign selection are evaluated.
 // - With candidates (cands->num > 0) and no fixed sign, only cand->cand masks
 // are evaluated.
-static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
-                          BLOCK_SIZE bsize, const int16_t *const residual1,
-                          const int16_t *const diff10, int sign_mode,
-                          const WedgeCandidates *const cands,
-                          int8_t *const best_wedge_sign,
-                          int8_t *const best_wedge_index,
-                          int8_t *const best_boundary_index,
-                          uint64_t *best_sse) {
+typedef struct WedgeRangeResult {
+  int64_t best_rd;
+  int best_wedge_cost;
+  int8_t wedge_sign;
+  int8_t wedge_index;
+  int8_t boundary_index;
+  uint64_t sse;
+  int c_begin;
+  int c_end;
+} WedgeRangeResult;
+
+static void pick_wedge_range(
+    const AV2_COMP *const cpi, const MACROBLOCK *const x, BLOCK_SIZE bsize,
+    const int16_t *const residual1, const int16_t *const diff10,
+    int sign_mode, const uint8_t *const cand, int use_cand, int k,
+    const int16_t *ds, int64_t ds_limit, int bd_round, int fixed_sign,
+    int64_t initial_best_rd, int c_begin, int c_end,
+    WedgeRangeResult *out) {
   const MACROBLOCKD *const xd = &x->e_mbd;
   const int bw = block_size_wide[bsize];
   const int bh = block_size_high[bsize];
   const int N = bw * bh;
-  assert(N >= 64);
-  assert(IMPLIES(sign_mode == WEDGE_SIGN_FIXED, *best_wedge_sign >= 0));
   int rate;
   int64_t dist;
-  int64_t rd, best_rd = INT64_MAX;
+  int64_t rd, best_rd = initial_best_rd;
   int best_wedge_cost = 0;
-  const int8_t wedge_types = get_wedge_types_lookup(bsize);
-  const int bd_round = (xd->bd - 8) * 2;
-  const int k = get_wedge_boundary_type(bsize);
-  const int use_cand =
-      cands != NULL && cands->num > 0 && sign_mode != WEDGE_SIGN_FIXED;
-  const uint8_t *const cand = use_cand ? cands->cand : NULL;
-  const int num_iter = use_cand ? cands->num : wedge_types;
-
-  // Small direct cache of the model-RD mapping from rounded SSE to rate/dist.
-  // The model is a pure function of SSE for this block, so reusing it preserves
-  // the exact rate/dist values while skipping repeated evaluations.
+  int8_t best_sign = (int8_t)fixed_sign;
+  int8_t best_index = -1;
+  int8_t best_boundary = -1;
+  uint64_t best_sse = 0;
   struct {
     uint64_t sse;
     int rate;
@@ -278,41 +280,22 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
   } sse_cache[4];
   int sse_cache_count = 0;
   int sse_cache_next = 0;
-
-  // Both mask polarities (m vs 64 - m) carry the same signaling rate, so the
-  // lower-SSE sign always wins. Comparing their blended SSEs cancels symmetric
-  // m * (64 - m) cross-terms into the exact algebraic condition:
-  //   sum(m * (r0^2 - r1^2)) > 32 * sum(r0^2 - r1^2).
-  // Precomputing the bit-depth-scaled r0^2 - r1^2 array and block threshold
-  // once lets each mask pick its better sign via one SIMD dot product before
-  // running a single blended SSE and model-RD evaluation.
-  DECLARE_ALIGNED(32, int16_t, ds[MAX_SB_SQUARE]);
-  int64_t ds_limit = 0;
-  if (!use_cand && sign_mode == WEDGE_SIGN_DELTA_SQUARES) {
-    const int64_t ds_sum =
-        av2_wedge_init_delta_squares(ds, residual1, diff10, N, xd->bd);
-    ds_limit = ds_sum * (1 << (WEDGE_WEIGHT_BITS - 1));
-  }
-
-  for (int c = 0; c < num_iter; ++c) {
+  for (int c = c_begin; c < c_end; ++c) {
     const int8_t wedge_index = use_cand ? (cand[c] >> 1) : c;
     const int wedge_cost = get_wedge_cost(wedge_index, x);
-    // The distortion is nonnegative, so this index cannot strictly beat best_rd.
     if (RDCOST(x->rdmult, wedge_cost, 0) >= best_rd) continue;
     int8_t sign_start = 0;
     int8_t sign_end = 1;
     const uint8_t *mask0 = NULL;
-
     if (use_cand) {
       sign_start = sign_end = (cand[c] & 1);
     } else if (sign_mode == WEDGE_SIGN_FIXED) {
-      sign_start = sign_end = *best_wedge_sign;
+      sign_start = sign_end = (int8_t)fixed_sign;
     } else if (sign_mode == WEDGE_SIGN_DELTA_SQUARES) {
       mask0 = av2_get_all_contiguous_soft_mask(wedge_index, 0, bsize, k);
       sign_start = sign_end =
           av2_wedge_sign_from_residuals(ds, mask0, N, ds_limit);
     }
-
     const int both_signs = sign_start != sign_end;
     uint64_t pair_sse[2] = { 0, 0 };
     if (both_signs) {
@@ -321,7 +304,6 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
       wedge_sse_pair_from_residuals(residual1, diff10, mask, N, &pair_sse[0],
                                     &pair_sse[1]);
     }
-
     for (int8_t wedge_sign = sign_start; wedge_sign <= sign_end; ++wedge_sign) {
       uint64_t sse;
       if (both_signs) {
@@ -334,7 +316,6 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
         sse = av2_wedge_sse_from_residuals(residual1, diff10, mask, N);
         sse = ROUND_POWER_OF_TWO(sse, bd_round);
       }
-
       int hit = -1;
       for (int i = 0; i < sse_cache_count; ++i) {
         if (sse_cache[i].sse == sse) {
@@ -358,22 +339,143 @@ static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
         else
           sse_cache_next = (sse_cache_next + 1) & 3;
       }
-
       rate += wedge_cost;
       rd = RDCOST(x->rdmult, rate, dist);
-
       if (rd < best_rd) {
-        *best_wedge_index = wedge_index;
-        *best_wedge_sign = wedge_sign;
-        *best_boundary_index = k;
+        best_sign = wedge_sign;
+        best_index = wedge_index;
+        best_boundary = (int8_t)k;
         best_rd = rd;
         best_wedge_cost = wedge_cost;
-        *best_sse = sse;
+        best_sse = sse;
       }
     }
   }
+  (void)xd;
+  out->best_rd = best_rd;
+  out->best_wedge_cost = best_wedge_cost;
+  out->wedge_sign = best_sign;
+  out->wedge_index = best_index;
+  out->boundary_index = best_boundary;
+  out->sse = best_sse;
+  out->c_begin = c_begin;
+  out->c_end = c_end;
+}
 
-  return best_rd - RDCOST(x->rdmult, best_wedge_cost, 0);
+typedef struct WedgeTask {
+  const AV2_COMP *cpi;
+  const MACROBLOCK *x;
+  BLOCK_SIZE bsize;
+  const int16_t *residual1;
+  const int16_t *diff10;
+  int sign_mode;
+  const uint8_t *cand;
+  int use_cand;
+  int k;
+  const int16_t *ds;
+  int64_t ds_limit;
+  int bd_round;
+  int fixed_sign;
+  WedgeRangeResult result;
+} WedgeTask;
+
+static void pick_wedge_task(SearchTaskCtx *ctx, void *arg) {
+  (void)ctx;
+  WedgeTask *const t = (WedgeTask *)arg;
+  pick_wedge_range(t->cpi, t->x, t->bsize, t->residual1, t->diff10,
+                   t->sign_mode, t->cand, t->use_cand, t->k, t->ds,
+                   t->ds_limit, t->bd_round, t->fixed_sign, INT64_MAX,
+                   t->result.c_begin, t->result.c_end, &t->result);
+}
+
+static int64_t pick_wedge(const AV2_COMP *const cpi, const MACROBLOCK *const x,
+                          BLOCK_SIZE bsize, const int16_t *const residual1,
+                          const int16_t *const diff10, int sign_mode,
+                          const WedgeCandidates *const cands,
+                          int8_t *const best_wedge_sign,
+                          int8_t *const best_wedge_index,
+                          int8_t *const best_boundary_index,
+                          uint64_t *best_sse) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const int bw = block_size_wide[bsize];
+  const int bh = block_size_high[bsize];
+  const int N = bw * bh;
+  assert(N >= 64);
+  assert(IMPLIES(sign_mode == WEDGE_SIGN_FIXED, *best_wedge_sign >= 0));
+  const int8_t wedge_types = get_wedge_types_lookup(bsize);
+  const int bd_round = (xd->bd - 8) * 2;
+  const int k = get_wedge_boundary_type(bsize);
+  const int use_cand =
+      cands != NULL && cands->num > 0 && sign_mode != WEDGE_SIGN_FIXED;
+  const uint8_t *const cand = use_cand ? cands->cand : NULL;
+  const int num_iter = use_cand ? cands->num : wedge_types;
+  const int fixed_sign = *best_wedge_sign;
+
+  DECLARE_ALIGNED(32, int16_t, ds[MAX_SB_SQUARE]);
+  int64_t ds_limit = 0;
+  if (!use_cand && sign_mode == WEDGE_SIGN_DELTA_SQUARES) {
+    const int64_t ds_sum =
+        av2_wedge_init_delta_squares(ds, residual1, diff10, N, xd->bd);
+    ds_limit = ds_sum * (1 << (WEDGE_WEIGHT_BITS - 1));
+  }
+
+  WedgeRangeResult result;
+  result.best_rd = INT64_MAX;
+  result.best_wedge_cost = 0;
+  result.wedge_sign = (int8_t)fixed_sign;
+  result.wedge_index = -1;
+  result.boundary_index = -1;
+  result.sse = 0;
+
+  int lanes = 0;
+  if (av2_search_item_enabled(7) && num_iter >= 2 && N * num_iter >= 1024) {
+    int ntasks = num_iter < 8 ? num_iter : 8;
+    WedgeTask tasks[8];
+    for (int i = 0; i < ntasks; ++i) {
+      WedgeTask *const t = &tasks[i];
+      t->cpi = cpi;
+      t->x = x;
+      t->bsize = bsize;
+      t->residual1 = residual1;
+      t->diff10 = diff10;
+      t->sign_mode = sign_mode;
+      t->cand = cand;
+      t->use_cand = use_cand;
+      t->k = k;
+      t->ds = ds;
+      t->ds_limit = ds_limit;
+      t->bd_round = bd_round;
+      t->fixed_sign = fixed_sign;
+      t->result.c_begin = (i * num_iter) / ntasks;
+      t->result.c_end = ((i + 1) * num_iter) / ntasks;
+      t->result.best_rd = INT64_MAX;
+      t->result.best_wedge_cost = 0;
+      t->result.wedge_sign = (int8_t)fixed_sign;
+      t->result.wedge_index = -1;
+      t->result.boundary_index = -1;
+      t->result.sse = 0;
+    }
+    lanes = av2_search_run((AV2_COMP *)cpi, ntasks, pick_wedge_task, tasks,
+                           sizeof(tasks[0]));
+    if (lanes > 0) {
+      for (int i = 0; i < ntasks; ++i) {
+        if (tasks[i].result.best_rd < result.best_rd)
+          result = tasks[i].result;
+      }
+    }
+  }
+  if (lanes == 0) {
+    pick_wedge_range(cpi, x, bsize, residual1, diff10, sign_mode, cand,
+                     use_cand, k, ds, ds_limit, bd_round, fixed_sign,
+                     INT64_MAX, 0, num_iter, &result);
+  }
+  if (result.wedge_index >= 0) {
+    *best_wedge_sign = result.wedge_sign;
+    *best_wedge_index = result.wedge_index;
+    *best_boundary_index = result.boundary_index;
+    *best_sse = result.sse;
+  }
+  return result.best_rd - RDCOST(x->rdmult, result.best_wedge_cost, 0);
 }
 
 static int64_t pick_interinter_wedge(

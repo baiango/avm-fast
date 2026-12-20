@@ -19,6 +19,7 @@
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/mcomp.h"
 #include "av2/encoder/motion_search_facade.h"
+#include "av2/encoder/search_threads.h"
 #include "av2/encoder/partition_strategy.h"
 #include "av2/encoder/partition_search.h"
 #include "av2/encoder/reconinter_enc.h"
@@ -133,6 +134,30 @@ static void wait_ref_footprint_rows(const AV2_COMP *cpi,
   if (need > total_rows) need = total_rows;
   if (ready < need) av2_region_wait_rows(ref_frame, need, total_rows);
   (void)cpi;
+}
+
+typedef struct MotionStartTask {
+  const AV2_COMP *cpi;
+  const FULLPEL_MOTION_SEARCH_PARAMS *params;
+  FULLPEL_MV start_mv;
+  int step_param;
+  int use_cost_list;
+  int bestsme;
+  FULLPEL_MV best_mv;
+  FULLPEL_MV second_best_mv;
+  int cost_list[5];
+} MotionStartTask;
+
+static void motion_start_task_run(SearchTaskCtx *ctx, void *arg) {
+  (void)ctx;
+  MotionStartTask *const t = (MotionStartTask *)arg;
+  FULLPEL_MV this_best, this_second;
+  FULLPEL_MOTION_SEARCH_PARAMS params = *t->params;
+  t->bestsme = av2_full_pixel_search(
+      t->start_mv, &params, t->step_param,
+      t->use_cost_list ? t->cost_list : NULL, &this_best, &this_second);
+  t->best_mv = this_best;
+  t->second_best_mv = this_second;
 }
 
 void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
@@ -350,6 +375,59 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
         break;
       }
       int sum_weight = 0;
+
+      int parallel_count = 0;
+      if (av2_search_item_enabled(6) && opfl_its == 0 && !scaled_ref_frame &&
+          cnt > 1) {
+        int wsum = 0;
+        for (int m = 0; m < cnt; ++m) {
+          parallel_count++;
+          wsum += cand[m].weight;
+          if (m >= 2 || 4 * wsum > 3 * total_weight) break;
+        }
+      }
+      if (parallel_count > 1) {
+        MotionStartTask tasks[4];
+        int ntasks = parallel_count;
+        if (ntasks > 4) ntasks = 4;
+        for (int m = 0; m < ntasks; ++m) {
+          MotionStartTask *const t = &tasks[m];
+          t->cpi = cpi;
+          t->params = &full_ms_params;
+          t->start_mv = cand[m].fmv;
+          t->step_param = step_param;
+          t->use_cost_list =
+              cpi->sf.mv_sf.subpel_search_method != SUBPEL_TREE &&
+              cpi->sf.mv_sf.use_fullpel_costlist;
+          for (int k = 0; k < 5; ++k) t->cost_list[k] = INT_MAX;
+          t->bestsme = INT_MAX;
+          t->best_mv = cand[m].fmv;
+          t->second_best_mv = cand[m].fmv;
+        }
+        const int lanes =
+            av2_search_run((AV2_COMP *)cpi, ntasks, motion_start_task_run,
+                           tasks, sizeof(tasks[0]));
+        if (lanes > 0) {
+          int best_idx = -1;
+          for (int m = 0; m < ntasks; ++m) {
+            MotionStartTask *const t = &tasks[m];
+            full_pel_lower_mv_precision(&t->second_best_mv,
+                                        mbmi->pb_mv_precision);
+            if (t->bestsme < bestsme) {
+              bestsme = t->bestsme;
+              best_mv->as_fullmv = t->best_mv;
+              second_best_mv.as_fullmv = t->second_best_mv;
+              best_idx = m;
+            }
+          }
+          if (best_idx >= 0)
+            memcpy(cost_list, tasks[best_idx].cost_list, sizeof(cost_list));
+          sum_weight = 0;
+          for (int m = 0; m < ntasks; ++m) sum_weight += cand[m].weight;
+          (void)sum_weight;
+          break;
+        }
+      }
 
       for (int m = 0; m < cnt; m++) {
         FULLPEL_MV smv = cand[m].fmv;

@@ -1381,12 +1381,16 @@ void loop_filter_tip_plane_vert_rows(AV2_COMMON *cm, const int plane,
   }
 }
 
-// Loop filtering of the horizontal edges of the columns [col_start, col_end) of
-// a TIP plane. col_start is a multiple of 4.
-void loop_filter_tip_plane_horz_cols(AV2_COMMON *cm, const int plane,
-                                     uint16_t *dst, const int dst_stride,
-                                     const int plane_h, const int col_start,
-                                     const int col_end) {
+// Loop filtering of the horizontal edges of the columns [col_start, col_end)
+// and rows [row_start, row_end) of a TIP plane.
+void loop_filter_tip_plane_horz_cols_rows(AV2_COMMON *cm, const int plane,
+                                          uint16_t *dst,
+                                          const int dst_stride,
+                                          const int plane_h,
+                                          const int col_start,
+                                          const int col_end,
+                                          const int row_start,
+                                          const int row_end) {
   assert((col_start & 3) == 0);
   // retrieve filter parameters
   loop_filter_info_n *const lfi = &cm->lf_info;
@@ -1397,11 +1401,13 @@ void loop_filter_tip_plane_horz_cols(AV2_COMMON *cm, const int plane,
   const int unit_size =
       get_tip_lf_unit_size(cm, plane, &subsampling_x, &subsampling_y);
   const int sub_bh = unit_size >> subsampling_y;
-  const int h = plane_h;
-
+  const int h = AVMMIN(plane_h, row_end);
+  int j0 = row_start;
+  if (j0 < 0) j0 = 0;
+  j0 -= j0 % sub_bh;
   for (int i = col_start; i < col_end; i += 4) {
-    uint16_t *p = dst + i;
-    for (int j = 0; j < h; j += sub_bh) {
+    uint16_t *p = dst + i + j0 * dst_stride;
+    for (int j = j0; j < h; j += sub_bh) {
       // filter horizontal boundary
       if (cm->seq_params.disable_loopfilters_across_tiles) {
         if (is_horz_tile_boundary(&cm->tiles,
@@ -1424,6 +1430,16 @@ void loop_filter_tip_plane_horz_cols(AV2_COMMON *cm, const int plane,
       p += sub_bh * dst_stride;
     }
   }
+}
+
+// Loop filtering of the horizontal edges of the columns [col_start, col_end) of
+// a TIP plane. col_start is a multiple of 4.
+void loop_filter_tip_plane_horz_cols(AV2_COMMON *cm, const int plane,
+                                     uint16_t *dst, const int dst_stride,
+                                     const int plane_h, const int col_start,
+                                     const int col_end) {
+  loop_filter_tip_plane_horz_cols_rows(cm, plane, dst, dst_stride, plane_h,
+                                       col_start, col_end, 0, plane_h);
 }
 
 // Apply loop filtering on TIP plane

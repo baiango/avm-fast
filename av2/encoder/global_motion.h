@@ -63,6 +63,24 @@ typedef struct {
   int8_t next_frame_to_process[MAX_DIRECTIONS];
 } JobInfo;
 
+#if CONFIG_MULTITHREAD
+// Optional intra-reference warp-scoring worker pool. The pool is borrowed from
+// the encoder's shared LFMT executor for the duration of global-motion
+// estimation; `lock` serializes usage when several reference tasks share it.
+typedef struct GmWarpPool {
+  AVxWorker *workers;
+  int num_workers;  // total workers including the calling lane
+  pthread_mutex_t *lock;
+} GmWarpPool;
+#endif
+
+// Private result for one reference frame's global-motion evaluation.
+typedef struct {
+  WarpedMotionParams wm;
+  double erroradvantage;
+  int computed;
+} GmRefResult;
+
 typedef struct {
   // Data related to assigning jobs for global motion multi-threading.
   JobInfo job_info;
@@ -74,6 +92,27 @@ typedef struct {
 #if CONFIG_MULTITHREAD
   // Mutex lock used while dispatching jobs.
   pthread_mutex_t *mutex_;
+  // Condition used by speculative reference workers waiting for the commit
+  // frontier/window to advance.
+  pthread_cond_t *cond_;
+#endif
+
+  // Speculative per-reference task state:
+  // 0 = unclaimed, 1 = claimed, 2 = done, 3 = discarded/skipped.
+  int task_state[MAX_DIRECTIONS][INTER_REFS_PER_FRAME];
+  GmRefResult task_result[MAX_DIRECTIONS][INTER_REFS_PER_FRAME];
+  int committed[MAX_DIRECTIONS];
+  int stopped[MAX_DIRECTIONS];
+  int window[MAX_DIRECTIONS];
+  int dir_inflight[MAX_DIRECTIONS];
+  int resolve_attempts[MAX_DIRECTIONS];
+  int resolve_rejects[MAX_DIRECTIONS];
+
+  // Borrowed warp-scoring pool for this estimation call (not owned).
+  AVxWorker *warp_workers;
+  int warp_num_workers;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t *warp_lock;
 #endif
 
   // Width and height for which segment_map is allocated for each thread.
@@ -83,6 +122,11 @@ typedef struct {
   // Number of workers for which thread_data is allocated.
   int8_t allocated_workers;
 } AV2GlobalMotionSync;
+
+#if CONFIG_MULTITHREAD
+// Installs/clears the calling thread's intra-reference warp worker pool.
+void av2_gm_set_warp_pool(GmWarpPool *pool);
+#endif
 
 // Criteria for accepting a global motion model
 static const double erroradv_tr = 0.65;

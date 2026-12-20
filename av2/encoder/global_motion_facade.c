@@ -20,6 +20,7 @@
 #include "av2/common/mv.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/ethread.h"
+#include "av2/encoder/lfmt.h"
 #include "av2/encoder/global_motion_facade.h"
 #include "av2/encoder/rdopt.h"
 #include "av2/common/warped_motion.h"
@@ -98,14 +99,18 @@ static int gm_inliers_have_broad_support(const MotionModel *model, int width,
 }
 
 // For the given reference frame, computes the global motion parameters for
-// different motion models and finds the best.
-static AVM_INLINE void compute_global_motion_for_ref_frame(
+// different motion models and finds the best. The result is kept private so
+// speculative reference workers never write cm->global_motion concurrently.
+static AVM_INLINE void compute_global_motion_for_ref_frame_private(
     AV2_COMP *cpi, struct avm_internal_error_info *error_info,
     YV12_BUFFER_CONFIG *ref_buf[INTER_REFS_PER_FRAME], int frame,
     MotionModel *motion_models, uint8_t *segment_map, const int segment_map_w,
-    const int segment_map_h) {
+    const int segment_map_h, GmRefResult *result) {
   AV2_COMMON *const cm = &cpi->common;
-  GlobalMotionInfo *const gm_info = &cpi->gm_info;
+  (void)cm;
+  result->wm = default_warp_params;
+  result->erroradvantage = erroradv_tr;
+  result->computed = 0;
 
   int src_width = cpi->source->y_crop_width;
   int src_height = cpi->source->y_crop_height;
@@ -141,7 +146,8 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
       }
       continue;
     }
-    cm->global_motion[frame].invalid = 0;
+    result->computed = 1;
+    result->wm.invalid = 0;
 
     for (int i = 0; i < RANSAC_NUM_MOTIONS; ++i) {
       if (motion_models[i].num_inliers == 0) continue;
@@ -204,14 +210,24 @@ static AVM_INLINE void compute_global_motion_for_ref_frame(
         // Save the wm_params modified by
         // av2_refine_integerized_param() rather than motion index to
         // avoid rerunning refine() below.
-        memcpy(&(cm->global_motion[frame]), &tmp_wm_params,
-               sizeof(WarpedMotionParams));
+        memcpy(&result->wm, &tmp_wm_params, sizeof(WarpedMotionParams));
       }
     }
   }
-  gm_info->erroradvantage[frame] = best_erroradv;
+  result->erroradvantage = best_erroradv;
   avm_free(active_blocks);
   avm_clear_system_state();
+}
+
+// Computes global motion for the given reference frame into a private result.
+void av2_compute_gm_for_ref_frame_private(
+    AV2_COMP *cpi, struct avm_internal_error_info *error_info,
+    YV12_BUFFER_CONFIG *ref_buf[INTER_REFS_PER_FRAME], int frame,
+    MotionModel *motion_models, uint8_t *segment_map, const int segment_map_w,
+    const int segment_map_h, GmRefResult *result) {
+  compute_global_motion_for_ref_frame_private(
+      cpi, error_info, ref_buf, frame, motion_models, segment_map,
+      segment_map_w, segment_map_h, result);
 }
 
 // Computes global motion for the given reference frame.
@@ -220,9 +236,14 @@ void av2_compute_gm_for_valid_ref_frames(
     YV12_BUFFER_CONFIG *ref_buf[INTER_REFS_PER_FRAME], int frame,
     MotionModel *motion_models, uint8_t *segment_map, int segment_map_w,
     int segment_map_h) {
-  compute_global_motion_for_ref_frame(cpi, error_info, ref_buf, frame,
-                                      motion_models, segment_map, segment_map_w,
-                                      segment_map_h);
+  GmRefResult result;
+  compute_global_motion_for_ref_frame_private(
+      cpi, error_info, ref_buf, frame, motion_models, segment_map,
+      segment_map_w, segment_map_h, &result);
+  if (result.computed) {
+    cpi->common.global_motion[frame] = result.wm;
+  }
+  cpi->gm_info.erroradvantage[frame] = result.erroradvantage;
 }
 
 // Loops over valid reference frames and computes global motion estimation.
@@ -632,10 +653,35 @@ void av2_compute_global_motion_facade(AV2_COMP *cpi) {
       cpi->sf.gm_sf.max_ref_frames > 0 && !gm_info->search_done) {
     setup_global_motion_info_params(cpi);
 
-    if (cpi->mt_info.num_workers > 1)
+    if (cpi->mt_info.num_workers > 1) {
       av2_global_motion_estimation_mt(cpi);
-    else
+    } else {
+#if CONFIG_MULTITHREAD
+      GmWarpPool warp_pool;
+      memset(&warp_pool, 0, sizeof(warp_pool));
+      pthread_mutex_t warp_lock;
+      int warp_locked = 0;
+      const int warp_n = av2_lfmt_num_workers(cpi);
+      if (warp_n > 1) {
+        AVxWorker *const warp_workers = av2_lfmt_pool_get(cpi, warp_n);
+        if (warp_workers != NULL &&
+            pthread_mutex_init(&warp_lock, NULL) == 0) {
+          warp_pool.workers = warp_workers;
+          warp_pool.num_workers = warp_n;
+          warp_pool.lock = &warp_lock;
+          av2_gm_set_warp_pool(&warp_pool);
+          warp_locked = 1;
+        }
+      }
       global_motion_estimation(cpi);
+      if (warp_locked) {
+        av2_gm_set_warp_pool(NULL);
+        pthread_mutex_destroy(&warp_lock);
+      }
+#else
+      global_motion_estimation(cpi);
+#endif
+    }
 
     // Once we have determined the best motion model for each ref frame,
     // choose the base parameters to minimize the total encoding cost

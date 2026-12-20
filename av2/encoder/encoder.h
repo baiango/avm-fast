@@ -3250,6 +3250,10 @@ typedef struct AV2_COMP {
   int lfmt_pool_nthreads;
   AVxWorker *lfmt_pool_workers;
   /*!
+   * Persistent, capacity-tracked per-lane temporal-filter scratch cache.
+   */
+  void *tf_scratch_cache;
+  /*!
    * Persistent per-worker GDF evaluation scratch for AV2_LFMT, reused across
    * frames and freed with the compressor context.
    */

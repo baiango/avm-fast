@@ -171,6 +171,194 @@ static int64_t highbd_segmented_frame_error(
   return sum_error;
 }
 
+#if CONFIG_MULTITHREAD
+// R48: intra-reference warp scoring. Large active-block lists are partitioned
+// by pixel-area weight into worker ranges; each range uses private warp model
+// copies and convolution scratch and reports an exact 64-bit partial total.
+// A shared monotone total provides early cancellation for rejected models.
+#define GM_WARP_PARALLEL_MIN_BLOCKS 128
+static _Thread_local GmWarpPool *g_gm_warp_pool;
+
+void av2_gm_set_warp_pool(GmWarpPool *pool) { g_gm_warp_pool = pool; }
+
+typedef struct {
+  const GmActiveBlock *blocks;
+  int num_blocks;
+  int phase;  // 0 = sampled every 4th block, 1 = remaining blocks
+  int range_start[MAX_NUM_THREADS];
+  int range_end[MAX_NUM_THREADS];
+  int num_workers;
+  WarpedMotionParams wm;
+  const uint16_t *ref;
+  int ref_width;
+  int ref_height;
+  int ref_stride;
+  const uint16_t *dst;
+  int dst_stride;
+  int subsampling_x;
+  int subsampling_y;
+  int bd;
+  int64_t limit;
+  int64_t atomic_total;
+  int stop;
+  int64_t part_error[MAX_NUM_THREADS];
+} GmWarpJob;
+
+typedef struct {
+  GmWarpJob *job;
+  int tid;
+} GmWarpWorkerArg;
+
+static int gm_warp_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  GmWarpWorkerArg *const arg = (GmWarpWorkerArg *)data1;
+  GmWarpJob *const job = arg->job;
+  const int tid = arg->tid;
+  WarpedMotionParams local_wm = job->wm;
+  DECLARE_ALIGNED(32, uint16_t, tmp[WARP_ERROR_BLOCK * WARP_ERROR_BLOCK]);
+  ConvolveParams conv_params = get_conv_params(0, 0, job->bd);
+  int64_t sum = 0;
+  for (int b = job->range_start[tid]; b < job->range_end[tid]; ++b) {
+    if (job->phase == 0 ? (b & 3) != 0 : (b & 3) == 0) continue;
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) break;
+    const int j = job->blocks[b].x;
+    const int i = job->blocks[b].y;
+    const int warp_w = AVMMIN(job->blocks[b].w, job->ref_width - j);
+    const int warp_h = AVMMIN(job->blocks[b].h, job->ref_height - i);
+    const int64_t block_error = highbd_warp_block_error(
+        &local_wm, job->ref, job->ref_width, job->ref_height,
+        job->ref_stride, job->dst, job->dst_stride, j, i, warp_w, warp_h,
+        job->subsampling_x, job->subsampling_y, job->bd, tmp, &conv_params);
+    sum += block_error;
+    if (job->limit != INT64_MAX) {
+      const int64_t prev =
+          __atomic_fetch_add(&job->atomic_total, block_error,
+                             __ATOMIC_RELAXED);
+      if (block_error > job->limit ||
+          prev > job->limit - block_error) {
+        __atomic_store_n(&job->stop, 1, __ATOMIC_RELEASE);
+        break;
+      }
+    }
+  }
+  job->part_error[tid] = sum;
+  return 1;
+}
+
+static void gm_warp_partition(GmWarpJob *const job, const int phase,
+                              const int nthreads) {
+  int64_t total_weight = 0;
+  for (int b = 0; b < job->num_blocks; ++b) {
+    if (phase == 0 ? (b & 3) != 0 : (b & 3) == 0) continue;
+    total_weight +=
+        (int64_t)job->blocks[b].w * (int64_t)job->blocks[b].h;
+  }
+  int bounds[MAX_NUM_THREADS + 1];
+  bounds[0] = 0;
+  int t = 1;
+  int64_t acc = 0;
+  if (total_weight <= 0) total_weight = 1;
+  for (int b = 0; b < job->num_blocks && t < nthreads; ++b) {
+    if (phase == 0 ? (b & 3) != 0 : (b & 3) == 0) continue;
+    acc += (int64_t)job->blocks[b].w * (int64_t)job->blocks[b].h;
+    while (t < nthreads &&
+           acc * (int64_t)nthreads >= total_weight * (int64_t)t) {
+      bounds[t] = b + 1;
+      ++t;
+    }
+  }
+  while (t <= nthreads) {
+    bounds[t] = job->num_blocks;
+    ++t;
+  }
+  for (int i = 0; i <= nthreads; ++i) {
+    if (bounds[i] > job->num_blocks) bounds[i] = job->num_blocks;
+    if (i > 0 && bounds[i] < bounds[i - 1]) bounds[i] = bounds[i - 1];
+  }
+  for (int i = 0; i < nthreads; ++i) {
+    job->range_start[i] = bounds[i];
+    job->range_end[i] = bounds[i + 1];
+  }
+}
+
+static int64_t gm_warp_run_phase(GmWarpPool *const pool, GmWarpJob *const job,
+                                 const int phase, const int64_t base_total,
+                                 const int64_t limit) {
+  job->phase = phase;
+  job->limit = limit;
+  job->atomic_total = base_total;
+  job->stop = 0;
+  for (int i = 0; i < job->num_workers; ++i) job->part_error[i] = 0;
+  gm_warp_partition(job, phase, job->num_workers);
+  GmWarpWorkerArg args[MAX_NUM_THREADS];
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < job->num_workers; ++i) {
+    args[i].job = job;
+    args[i].tid = i;
+    AVxWorker *const worker = &pool->workers[i - 1];
+    worker->hook = gm_warp_worker_hook;
+    worker->data1 = &args[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+  args[0].job = job;
+  args[0].tid = 0;
+  gm_warp_worker_hook(&args[0], NULL);
+  for (int i = 1; i < job->num_workers; ++i) {
+    if (!winterface->sync(&pool->workers[i - 1])) {
+      assert(0 && "GM warp worker failed");
+    }
+  }
+  int64_t total = base_total;
+  for (int i = 0; i < job->num_workers; ++i) total += job->part_error[i];
+  if (limit != INT64_MAX &&
+      (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE) || total > limit)) {
+    return INT64_MAX;
+  }
+  return total;
+}
+
+static int64_t highbd_warp_error_parallel(
+    GmWarpPool *const pool, WarpedMotionParams *const wm,
+    const uint16_t *const ref, const int ref_width, const int ref_height,
+    const int ref_stride, const uint16_t *const dst, const int dst_stride,
+    const int subsampling_x, const int subsampling_y, const int bd,
+    const int64_t best_error, const GmActiveBlock *const active_blocks,
+    const int num_active_blocks) {
+  GmWarpJob job;
+  memset(&job, 0, sizeof(job));
+  job.blocks = active_blocks;
+  job.num_blocks = num_active_blocks;
+  job.num_workers = AVMMIN(pool->num_workers, MAX_NUM_THREADS);
+  job.wm = *wm;
+  job.ref = ref;
+  job.ref_width = ref_width;
+  job.ref_height = ref_height;
+  job.ref_stride = ref_stride;
+  job.dst = dst;
+  job.dst_stride = dst_stride;
+  job.subsampling_x = subsampling_x;
+  job.subsampling_y = subsampling_y;
+  job.bd = bd;
+  const int sampled =
+      (num_active_blocks + 3) / 4;  // indices 0,4,8,...
+  const int64_t sampled_limit = best_error;
+  const int64_t partial_sum = gm_warp_run_phase(
+      pool, &job, 0, 0, sampled_limit);
+  if (partial_sum > best_error) return INT64_MAX;
+  if (best_error < INT64_MAX / 6 &&
+      partial_sum <= INT64_MAX / num_active_blocks && sampled > 0) {
+    const int64_t estimated =
+        partial_sum * num_active_blocks / sampled;
+    if (estimated > best_error + best_error / 5) return INT64_MAX;
+  }
+  const int64_t total = gm_warp_run_phase(
+      pool, &job, 1, partial_sum, best_error);
+  if (total > best_error) return INT64_MAX;
+  return total;
+}
+#endif  // CONFIG_MULTITHREAD
+
 #if WARP_ERROR_BLOCK != 32
 #error "Need to change SAD call size in highbd_warp_error"
 #endif  // WARP_ERROR_BLOCK != 32
@@ -191,6 +379,26 @@ static int64_t highbd_warp_error(WarpedMotionParams *wm,
 
   ConvolveParams conv_params = get_conv_params(0, 0, bd);
   if (active_blocks != NULL && p_col == 0 && p_row == 0) {
+#if CONFIG_MULTITHREAD
+    GmWarpPool *const pool = g_gm_warp_pool;
+    if (pool != NULL && pool->workers != NULL && pool->num_workers > 1 &&
+        num_active_blocks >= GM_WARP_PARALLEL_MIN_BLOCKS) {
+      int locked = 0;
+      if (pool->lock == NULL) {
+        locked = 1;
+      } else if (pthread_mutex_trylock(pool->lock) == 0) {
+        locked = 1;
+      }
+      if (locked) {
+        const int64_t result = highbd_warp_error_parallel(
+            pool, wm, ref, ref_width, ref_height, ref_stride, dst,
+            dst_stride, subsampling_x, subsampling_y, bd, best_error,
+            active_blocks, num_active_blocks);
+        if (pool->lock != NULL) pthread_mutex_unlock(pool->lock);
+        return result;
+      }
+    }
+#endif
     const int two_pass = num_active_blocks >= 32;
     if (two_pass) {
       int64_t partial_sum = 0;

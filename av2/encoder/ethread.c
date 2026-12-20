@@ -1515,6 +1515,11 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
                     avm_malloc(sizeof(*(gm_sync->mutex_))));
     if (gm_sync->mutex_) pthread_mutex_init(gm_sync->mutex_, NULL);
   }
+  if (gm_sync->cond_ == NULL) {
+    CHECK_MEM_ERROR(cm, gm_sync->cond_,
+                    avm_malloc(sizeof(*(gm_sync->cond_))));
+    if (gm_sync->cond_) pthread_cond_init(gm_sync->cond_, NULL);
+  }
 #endif
 
   for (int i = num_workers - 1; i >= 0; i--) {
@@ -3775,45 +3780,119 @@ void av2_tpl_group_end(AV2_COMP *cpi, void *handle) {
 #endif
 }
 
-// Checks if a job is available in the current direction. If a job is available,
-// frame_idx will be populated and returns 1, else returns 0.
-static AVM_INLINE int get_next_gm_job(AV2_COMP *cpi, int *frame_idx,
-                                      int cur_dir) {
-  GlobalMotionInfo *gm_info = &cpi->gm_info;
-  JobInfo *job_info = &cpi->mt_info.gm_sync.job_info;
-
-  int total_refs = gm_info->num_ref_frames[cur_dir];
-  int8_t cur_frame_to_process = job_info->next_frame_to_process[cur_dir];
-
-  if (cur_frame_to_process < total_refs && !job_info->early_exit[cur_dir]) {
-    *frame_idx = gm_info->reference_frames[cur_dir][cur_frame_to_process].frame;
-    job_info->next_frame_to_process[cur_dir] += 1;
-    return 1;
-  }
-  return 0;
-}
-
-// Switches the current direction and calls the function get_next_gm_job() if
-// the speed feature 'prune_ref_frame_for_gm_search' is not set.
-static AVM_INLINE void switch_direction(AV2_COMP *cpi, int *frame_idx,
-                                        int *cur_dir) {
-  if (cpi->sf.gm_sf.prune_ref_frame_for_gm_search) return;
-  // Switch the direction and get next job
-  *cur_dir = !(*cur_dir);
-  get_next_gm_job(cpi, frame_idx, *(cur_dir));
-}
-
 // Initializes inliers, num_inliers and segment_map.
 static AVM_INLINE void init_gm_thread_data(
     const GlobalMotionInfo *gm_info, GlobalMotionThreadData *thread_data) {
   for (int m = 0; m < RANSAC_NUM_MOTIONS; m++) {
-    MotionModel motion_params = thread_data->motion_models[m];
-    av2_zero(motion_params.params);
-    motion_params.num_inliers = 0;
+    MotionModel *const motion_params = &thread_data->motion_models[m];
+    av2_zero_array(motion_params->params, MAX_PARAMDIM);
+    motion_params->num_inliers = 0;
   }
-
   av2_zero_array(thread_data->segment_map,
                  gm_info->segment_map_w * gm_info->segment_map_h);
+}
+
+static AVM_INLINE int gm_find_claimable(const AV2_COMP *cpi,
+                                        const AV2GlobalMotionSync *sync,
+                                        const int dir, int *idx) {
+  if (dir < 0 || dir >= MAX_DIRECTIONS || sync->stopped[dir]) return 0;
+  const int n = cpi->gm_info.num_ref_frames[dir];
+  const int start = sync->committed[dir];
+  const int limit = AVMMIN(n, start + AVMMAX(1, sync->window[dir]));
+  for (int i = start; i < limit; ++i) {
+    if (sync->task_state[dir][i] == 0) {
+      *idx = i;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static AVM_INLINE int gm_has_unclaimed_future(
+    const AV2_COMP *cpi, const AV2GlobalMotionSync *sync) {
+  for (int d = 0; d < MAX_DIRECTIONS; ++d) {
+    if (sync->stopped[d]) continue;
+    const int n = cpi->gm_info.num_ref_frames[d];
+    for (int i = sync->committed[d]; i < n; ++i) {
+      if (sync->task_state[d][i] == 0) return 1;
+    }
+  }
+  return 0;
+}
+
+static AVM_INLINE void gm_update_window(const AV2_COMP *cpi,
+                                        AV2GlobalMotionSync *const sync) {
+  int active_dirs = 0;
+  for (int d = 0; d < MAX_DIRECTIONS; ++d) {
+    if (cpi->gm_info.num_ref_frames[d] > 0) active_dirs++;
+  }
+  if (active_dirs <= 0) active_dirs = 1;
+  const int max_spec_workers =
+      cpi->mt_info.num_workers > 0 ? cpi->mt_info.num_workers : 1;
+  for (int d = 0; d < MAX_DIRECTIONS; ++d) {
+    const int n = cpi->gm_info.num_ref_frames[d];
+    if (sync->stopped[d]) {
+      sync->window[d] = 1;
+      continue;
+    }
+    if (n <= 0) {
+      sync->window[d] = 1;
+      continue;
+    }
+    if (!cpi->sf.gm_sf.prune_ref_frame_for_gm_search) {
+      sync->window[d] = n;
+      continue;
+    }
+    int w = 2;
+    const int spare = AVMMAX(1, max_spec_workers / active_dirs);
+    if (spare > 2) w += AVMMIN(2, spare - 2);
+    if (sync->resolve_attempts[d] >= 2) {
+      if (sync->resolve_rejects[d] * 2 >= sync->resolve_attempts[d]) {
+        w = 2;
+      } else if (sync->resolve_rejects[d] == 0) {
+        w = AVMMIN(4, w + 1);
+      }
+    }
+    if (w > n) w = n;
+    if (w < 1) w = 1;
+    sync->window[d] = w;
+  }
+}
+
+// Commits completed reference results strictly in distance order. Later
+// speculative results stay private until every nearer reference has resolved;
+// an early-exit translation/identity model discards the rest of that direction.
+static AVM_INLINE void gm_commit_results(AV2_COMP *cpi,
+                                         AV2GlobalMotionSync *const sync) {
+  GlobalMotionInfo *const gm_info = &cpi->gm_info;
+  for (int d = 0; d < MAX_DIRECTIONS; ++d) {
+    if (sync->stopped[d]) continue;
+    const int n = gm_info->num_ref_frames[d];
+    while (sync->committed[d] < n &&
+           sync->task_state[d][sync->committed[d]] == 2) {
+      const int i = sync->committed[d];
+      const int frame = gm_info->reference_frames[d][i].frame;
+      const int distance = gm_info->reference_frames[d][i].distance;
+      const GmRefResult *const result = &sync->task_result[d][i];
+      if (result->computed) {
+        cpi->common.global_motion[frame] = result->wm;
+      }
+      gm_info->erroradvantage[frame] = result->erroradvantage;
+      sync->resolve_attempts[d]++;
+      if (cpi->sf.gm_sf.prune_ref_frame_for_gm_search && distance != 0 &&
+          cpi->common.global_motion[frame].wmtype <= TRANSLATION) {
+        sync->stopped[d] = 1;
+        sync->resolve_rejects[d]++;
+        // Discard unclaimed speculative work in this direction.
+        for (int k = i + 1; k < n; ++k) {
+          if (sync->task_state[d][k] == 0) sync->task_state[d][k] = 3;
+        }
+        break;
+      }
+      sync->committed[d]++;
+    }
+  }
+  gm_update_window(cpi, sync);
 }
 
 // Hook function for each thread in global motion multi-threading.
@@ -3825,68 +3904,105 @@ static int gm_mt_worker_hook(void *arg1, void *unused) {
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   GlobalMotionInfo *gm_info = &cpi->gm_info;
   MultiThreadInfo *mt_info = &cpi->mt_info;
-  JobInfo *job_info = &mt_info->gm_sync.job_info;
+  AV2GlobalMotionSync *const sync = &mt_info->gm_sync;
+  JobInfo *job_info = &sync->job_info;
   int thread_id = thread_data->thread_id;
-  GlobalMotionThreadData *gm_thread_data =
-      &mt_info->gm_sync.thread_data[thread_id];
-  int cur_dir = job_info->thread_id_to_dir[thread_id];
+  GlobalMotionThreadData *gm_thread_data = &sync->thread_data[thread_id];
+  const int preferred_dir = job_info->thread_id_to_dir[thread_id];
 #if CONFIG_MULTITHREAD
-  pthread_mutex_t *gm_mt_mutex_ = mt_info->gm_sync.mutex_;
+  pthread_mutex_t *const gm_mt_mutex_ = sync->mutex_;
+  pthread_cond_t *const gm_mt_cond_ = sync->cond_;
+  GmWarpPool warp_pool;
+  memset(&warp_pool, 0, sizeof(warp_pool));
+  if (sync->warp_workers != NULL && sync->warp_num_workers > 1) {
+    warp_pool.workers = sync->warp_workers;
+    warp_pool.num_workers = sync->warp_num_workers;
+    warp_pool.lock = sync->warp_lock;
+    av2_gm_set_warp_pool(&warp_pool);
+  }
 #endif
 
   while (1) {
-    int ref_buf_idx = -1;
-    int ref_frame_idx = -1;
+    int dir = -1;
+    int ref_idx = -1;
 
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(gm_mt_mutex_);
 #endif
-
-    // Populates ref_buf_idx(the reference frame type) for which global motion
-    // estimation will be done.
-    if (!get_next_gm_job(cpi, &ref_buf_idx, cur_dir)) {
-      // No jobs are available for the current direction. Switch
-      // to other direction and get the next job, if available.
-      switch_direction(cpi, &ref_buf_idx, &cur_dir);
+    int idx0 = -1, idx1 = -1;
+    const int other_dir = preferred_dir == 0 ? 1 : 0;
+    const int has0 = gm_find_claimable(cpi, sync, preferred_dir, &idx0);
+    const int has1 = gm_find_claimable(cpi, sync, other_dir, &idx1);
+    if (has0 && has1) {
+      if (sync->dir_inflight[other_dir] < sync->dir_inflight[preferred_dir]) {
+        dir = other_dir;
+        ref_idx = idx1;
+      } else {
+        dir = preferred_dir;
+        ref_idx = idx0;
+      }
+    } else if (has0) {
+      dir = preferred_dir;
+      ref_idx = idx0;
+    } else if (has1) {
+      dir = other_dir;
+      ref_idx = idx1;
     }
-
-    // 'ref_frame_idx' holds the index of the current reference frame type in
-    // gm_info->reference_frames. job_info->next_frame_to_process will be
-    // incremented in get_next_gm_job() and hence subtracting by 1.
-    ref_frame_idx = job_info->next_frame_to_process[cur_dir] - 1;
-
+    if (dir < 0) {
+      // No task is currently runnable. If a nearer result is in flight and
+      // unclaimed speculative work remains behind the window, wait for the
+      // commit frontier to advance rather than abandoning the direction.
+      int wait = 0;
+#if CONFIG_MULTITHREAD
+      for (int d = 0; d < MAX_DIRECTIONS; ++d) {
+        if (sync->dir_inflight[d] > 0) wait = 1;
+      }
+      if (wait && gm_has_unclaimed_future(cpi, sync)) {
+        pthread_cond_wait(gm_mt_cond_, gm_mt_mutex_);
+        pthread_mutex_unlock(gm_mt_mutex_);
+        continue;
+      }
+#endif
+      (void)wait;
+#if CONFIG_MULTITHREAD
+      pthread_mutex_unlock(gm_mt_mutex_);
+#endif
+      break;
+    }
+    sync->task_state[dir][ref_idx] = 1;
+    sync->dir_inflight[dir]++;
 #if CONFIG_MULTITHREAD
     pthread_mutex_unlock(gm_mt_mutex_);
 #endif
 
-    if (ref_buf_idx == -1) break;
-
     init_gm_thread_data(gm_info, gm_thread_data);
-
-    // Compute global motion for the given ref_buf_idx.
-    av2_compute_gm_for_valid_ref_frames(
+    const int ref_buf_idx = gm_info->reference_frames[dir][ref_idx].frame;
+    GmRefResult result;
+    av2_compute_gm_for_ref_frame_private(
         cpi, xd->error_info, gm_info->ref_buf, ref_buf_idx,
         gm_thread_data->motion_models, gm_thread_data->segment_map,
-        gm_info->segment_map_w, gm_info->segment_map_h);
+        gm_info->segment_map_w, gm_info->segment_map_h, &result);
 
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(gm_mt_mutex_);
 #endif
-    assert(ref_frame_idx != -1);
-    // If global motion w.r.t. current ref frame is
-    // INVALID/TRANSLATION/IDENTITY, skip the evaluation of global motion w.r.t
-    // the remaining ref frames in that direction. The below exit is disabled
-    // when ref frame distance w.r.t. current frame is zero. E.g.:
-    // source_alt_ref_frame w.r.t. ARF frames.
-    if (cpi->sf.gm_sf.prune_ref_frame_for_gm_search &&
-        gm_info->reference_frames[cur_dir][ref_frame_idx].distance != 0 &&
-        cpi->common.global_motion[ref_buf_idx].wmtype <= TRANSLATION)
-      job_info->early_exit[cur_dir] = 1;
-
+    sync->dir_inflight[dir]--;
+    /* If a speculative task finished after its direction stopped, discard it. */
+    if (sync->stopped[dir]) {
+      sync->task_state[dir][ref_idx] = 3;
+    } else {
+      sync->task_result[dir][ref_idx] = result;
+      sync->task_state[dir][ref_idx] = 2;
+      gm_commit_results(cpi, sync);
+    }
 #if CONFIG_MULTITHREAD
+    pthread_cond_broadcast(gm_mt_cond_);
     pthread_mutex_unlock(gm_mt_mutex_);
 #endif
   }
+#if CONFIG_MULTITHREAD
+  av2_gm_set_warp_pool(NULL);
+#endif
   return 1;
 }
 
@@ -3917,16 +4033,15 @@ static AVM_INLINE void assign_thread_to_dir(int8_t *thread_id_to_dir,
   }
 }
 
-// Computes number of workers for global motion multi-threading.
+// Computes number of workers for global motion multi-threading. Reference
+// searches can speculatively run beyond the nearest reference per direction,
+// so the team may exceed MAX_DIRECTIONS as long as references remain.
 static AVM_INLINE int compute_gm_workers(const AV2_COMP *cpi) {
   int total_refs =
       cpi->gm_info.num_ref_frames[0] + cpi->gm_info.num_ref_frames[1];
   int max_num_workers = cpi->mt_info.num_workers;
-  int max_allowed_workers = cpi->sf.gm_sf.prune_ref_frame_for_gm_search
-                                ? AVMMIN(MAX_DIRECTIONS, max_num_workers)
-                                : max_num_workers;
-
-  return (AVMMIN(total_refs, max_allowed_workers));
+  if (max_num_workers > MAX_NUM_THREADS) max_num_workers = MAX_NUM_THREADS;
+  return (AVMMIN(total_refs, max_num_workers));
 }
 
 // Frees the memory allocated for each worker in global motion multi-threading.
@@ -3981,6 +4096,7 @@ void av2_global_motion_estimation_mt(AV2_COMP *cpi) {
   av2_zero(*job_info);
 
   int num_workers = compute_gm_workers(cpi);
+  if (num_workers < 1) return;
 
   if (num_workers > gm_sync->allocated_workers ||
       cpi->source->y_width != gm_sync->allocated_width ||
@@ -3989,10 +4105,59 @@ void av2_global_motion_estimation_mt(AV2_COMP *cpi) {
     gm_alloc(cpi, num_workers);
   }
 
+#if CONFIG_MULTITHREAD
+  AV2_COMMON *const cm = &cpi->common;
+  if (gm_sync->mutex_ == NULL) {
+    CHECK_MEM_ERROR(cm, gm_sync->mutex_,
+                    avm_malloc(sizeof(*(gm_sync->mutex_))));
+    if (gm_sync->mutex_) pthread_mutex_init(gm_sync->mutex_, NULL);
+  }
+  if (gm_sync->cond_ == NULL) {
+    CHECK_MEM_ERROR(cm, gm_sync->cond_,
+                    avm_malloc(sizeof(*(gm_sync->cond_))));
+    if (gm_sync->cond_) pthread_cond_init(gm_sync->cond_, NULL);
+  }
+  memset(gm_sync->task_state, 0, sizeof(gm_sync->task_state));
+  memset(gm_sync->task_result, 0, sizeof(gm_sync->task_result));
+  memset(gm_sync->committed, 0, sizeof(gm_sync->committed));
+  memset(gm_sync->stopped, 0, sizeof(gm_sync->stopped));
+  memset(gm_sync->dir_inflight, 0, sizeof(gm_sync->dir_inflight));
+  memset(gm_sync->resolve_attempts, 0, sizeof(gm_sync->resolve_attempts));
+  memset(gm_sync->resolve_rejects, 0, sizeof(gm_sync->resolve_rejects));
+  gm_update_window(cpi, gm_sync);
+
+  // Borrow the shared worker pool for intra-reference warp scoring. The pool
+  // lock serializes use between concurrently executing reference tasks.
+  AVxWorker *warp_workers = NULL;
+  int warp_workers_n = 0;
+  pthread_mutex_t warp_lock;
+  int warp_lock_inited = 0;
+  const int lfmt_n = av2_lfmt_num_workers(cpi);
+  if (lfmt_n > 1) {
+    warp_workers = av2_lfmt_pool_get(cpi, lfmt_n);
+    if (warp_workers != NULL) {
+      if (pthread_mutex_init(&warp_lock, NULL) == 0) {
+        warp_lock_inited = 1;
+        warp_workers_n = lfmt_n;
+      }
+    }
+  }
+  gm_sync->warp_workers = warp_workers;
+  gm_sync->warp_num_workers = warp_workers_n;
+  gm_sync->warp_lock = warp_lock_inited ? &warp_lock : NULL;
+#endif
+
   assign_thread_to_dir(job_info->thread_id_to_dir, num_workers);
   prepare_gm_workers(cpi, gm_mt_worker_hook, num_workers);
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, &cpi->common, num_workers);
+
+#if CONFIG_MULTITHREAD
+  gm_sync->warp_workers = NULL;
+  gm_sync->warp_num_workers = 0;
+  gm_sync->warp_lock = NULL;
+  if (warp_lock_inited) pthread_mutex_destroy(&warp_lock);
+#endif
 }
 
 // Multi-threading of the TIP frame work of the encoder: the build of the TIP

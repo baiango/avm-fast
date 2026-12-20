@@ -11,6 +11,7 @@
  */
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -31,6 +32,7 @@
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/encodeframe_utils.h"
 #include "av2/common/ccso.h"
+#include "av2/common/restoration.h"
 #if CONFIG_TUNE_VMAF
 #include "av2/encoder/tune_vmaf.h"
 #endif
@@ -826,6 +828,7 @@ void reallocate_sb_size_dependent_buffers(AV2_COMP *cpi) {
   const int num_planes = av2_num_planes(cm);
 
   av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
+  av2_tile_planner_maybe_apply(cpi);
   av2_free_context_buffers(cm);
   av2_free_shared_coeff_buffer(&cpi->td.shared_coeff_buf);
   av2_free_sms_tree(&cpi->td);
@@ -904,6 +907,7 @@ void av2_setup_frame(AV2_COMP *cpi) {
   av2_set_frame_sb_size(cm, cm->seq_params.sb_size);
   cpi->td.sb_size = cm->sb_size;
   av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
+  av2_tile_planner_maybe_apply(cpi);
   if (cm->sb_size != old_sb_size) {
     // Reallocate sb_size-dependent buffers if the sb_size has changed.
     reallocate_sb_size_dependent_buffers(cpi);
@@ -1455,4 +1459,385 @@ void active_region_detection(AV2_COMP *cpi,
     avm_free(q);
     act_sb_queue[r] = NULL;
   }
+}
+
+static void tile_planner_commit(AV2_COMP *cpi, const CommonTileParams *plan) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (cm->seq_params.seq_tile_info_present_flag) {
+    CommonTileParams *const st = &cm->seq_params.tile_params.tile_info;
+    st->uniform_spacing = plan->uniform_spacing;
+    if (plan->uniform_spacing) {
+      st->log2_cols = plan->log2_cols;
+      st->log2_rows = plan->log2_rows;
+    } else {
+      st->cols = plan->cols;
+      st->rows = plan->rows;
+      memcpy(st->col_start_sb, plan->col_start_sb, sizeof(st->col_start_sb));
+      memcpy(st->row_start_sb, plan->row_start_sb, sizeof(st->row_start_sb));
+    }
+  }
+  const int old_max_ru = cm->rst_info[0].max_restoration_unit_size;
+  set_restoration_unit_size(cm, cm->width, cm->height,
+                            cm->seq_params.subsampling_x,
+                            cm->seq_params.subsampling_y, cm->rst_info);
+  if (old_max_ru != cm->rst_info[0].max_restoration_unit_size) {
+    for (int p = 0; p < MAX_MB_PLANE; ++p)
+      cm->rst_info[p].frame_restoration_type = RESTORE_NONE;
+    av2_alloc_restoration_buffers(cm);
+  }
+  CommonContexts *const above_contexts = &cm->above_contexts;
+  if (above_contexts->num_planes > 0 &&
+      above_contexts->num_tile_rows < cm->tiles.rows) {
+    av2_free_above_context_buffers(above_contexts);
+    if (av2_alloc_above_context_buffers(above_contexts, cm->tiles.rows,
+                                        cm->mi_params.mi_cols,
+                                        av2_num_planes(cm)))
+      avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                         "Failed to allocate context buffers");
+  }
+}
+
+// R15: opt-in tile boundary planner. Evaluates legal superblock-aligned tile
+// grids (and a weighted nonuniform split for shallow frames) against a cheap
+// source-work map, then installs the grid predicted to minimize frame latency
+// with the available worker budget. Explicit user tile layouts are preserved.
+void av2_tile_planner_maybe_apply(AV2_COMP *cpi) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *const env = getenv("AV2_TILE_PLANNER");
+    enabled = (env != NULL && atoi(env) != 0);
+  }
+  if (!enabled || cpi == NULL) return;
+  AV2_COMMON *const cm = &cpi->common;
+  const TileConfig *const cfg = &cpi->oxcf.tile_cfg;
+  if (cfg->tile_width_count != 0 || cfg->tile_height_count != 0 ||
+      cfg->tile_columns != 0 || cfg->tile_rows != 0)
+    return;
+  if (!cm->tiles.uniform_spacing || cm->bru.frame_inactive_flag ||
+      cm->bridge_frame_info.is_bridge_frame)
+    return;
+  const YV12_BUFFER_CONFIG *const src = cpi->source;
+  if (src == NULL || src->y_buffer == NULL || src->y_width <= 0 ||
+      src->y_height <= 0)
+    return;
+  if (cm->tiles.sb_cols <= 0 || cm->tiles.sb_rows <= 0) return;
+  int workers = cpi->oxcf.max_threads;
+  if (workers < 1) workers = 1;
+  if (cpi->mt_info.num_workers > 1 && workers > cpi->mt_info.num_workers)
+    workers = cpi->mt_info.num_workers;
+  if (workers > MAX_NUM_THREADS) workers = MAX_NUM_THREADS;
+  if (workers <= 1) return;
+  if (cm->seq_params.seq_tile_info_present_flag &&
+      (cm->width != cm->seq_params.max_frame_width ||
+       cm->height != cm->seq_params.max_frame_height))
+    return;
+  const CommonTileParams *const seq_tiles =
+      cm->seq_params.seq_tile_info_present_flag
+          ? &cm->seq_params.tile_params.tile_info
+          : NULL;
+  if (seq_tiles != NULL &&
+      (seq_tiles->sb_cols != cm->tiles.sb_cols ||
+       seq_tiles->sb_rows != cm->tiles.sb_rows))
+    return;
+
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  if (erm->tile_plan_valid && erm->tile_plan_width == cm->width &&
+      erm->tile_plan_height == cm->height &&
+      erm->tile_plan_sb_size == cm->sb_size) {
+    const TileConfig *const cfg2 = &cpi->oxcf.tile_cfg;
+    if (cfg2->tile_width_count == 0 && cfg2->tile_height_count == 0 &&
+        cfg2->tile_columns == 0 && cfg2->tile_rows == 0) {
+      cm->tiles.uniform_spacing = erm->tile_plan_uniform;
+      if (erm->tile_plan_uniform) {
+        cm->tiles.log2_cols = erm->tile_plan_log2_cols;
+        cm->tiles.log2_rows = erm->tile_plan_log2_rows;
+        av2_calculate_tile_cols(&cm->tiles);
+        av2_calculate_tile_rows(&cm->tiles);
+      } else {
+        cm->tiles.cols = erm->tile_plan_cols;
+        cm->tiles.rows = erm->tile_plan_rows;
+        memcpy(cm->tiles.col_start_sb, erm->tile_plan_col_start,
+               sizeof(cm->tiles.col_start_sb));
+        memcpy(cm->tiles.row_start_sb, erm->tile_plan_row_start,
+               sizeof(cm->tiles.row_start_sb));
+        av2_calculate_tile_cols(&cm->tiles);
+        av2_calculate_tile_rows(&cm->tiles);
+      }
+      tile_planner_commit(cpi, &cm->tiles);
+      return;
+    }
+  }
+
+  const int sb_cols = cm->tiles.sb_cols;
+  const int sb_rows = cm->tiles.sb_rows;
+  const int mib = cm->mib_size;
+  const int sb_w = mib * MI_SIZE;
+  const int mi_cols = ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols,
+                                         cm->mib_size_log2);
+  const int mi_rows = ALIGN_POWER_OF_TWO(cm->mi_params.mi_rows,
+                                         cm->mib_size_log2);
+  const int coded_sb_cols = mi_cols >> cm->mib_size_log2;
+  const int coded_sb_rows = mi_rows >> cm->mib_size_log2;
+  const int grid_cols = AVMMAX(sb_cols, coded_sb_cols);
+  const int grid_rows = AVMMAX(sb_rows, coded_sb_rows);
+  if (grid_cols <= 0 || grid_rows <= 0) return;
+  if ((size_t)grid_cols * (size_t)grid_rows > 4096) return;
+
+  const int bit_depth = cm->seq_params.bit_depth;
+  const int max_val = (1 << bit_depth) - 1;
+  double *const work =
+      (double *)avm_calloc((size_t)grid_cols * grid_rows, sizeof(double));
+  if (work == NULL) return;
+  double total_work = 0.0;
+  for (int r = 0; r < grid_rows; ++r) {
+    for (int c = 0; c < grid_cols; ++c) {
+      const int x0 = c * sb_w;
+      const int y0 = r * sb_w;
+      const int x1 = AVMMIN(x0 + sb_w, src->y_width);
+      const int y1 = AVMMIN(y0 + sb_w, src->y_height);
+      double energy = 0.0;
+      if (x1 > x0 + 1 && y1 > y0 + 1) {
+        const int step = AVMMAX(1, sb_w >> 4);
+        int count = 0;
+        for (int y = y0; y < y1 - 1; y += step) {
+          const uint16_t *const row = src->y_buffer + (size_t)y * src->y_stride;
+          for (int x = x0; x < x1 - 1; x += step) {
+            const int gx = abs((int)row[x + 1] - (int)row[x]);
+            const int gy = abs((int)row[(size_t)src->y_stride + x] -
+                               (int)row[x]);
+            energy += (double)(gx + gy);
+            count++;
+          }
+        }
+        if (count > 0) energy /= (double)count;
+      }
+      const double norm = energy / (double)AVMMAX(1, max_val);
+      work[r * grid_cols + c] = 0.5 + norm;
+      total_work += work[r * grid_cols + c];
+    }
+  }
+  const double mean = total_work / (double)(grid_cols * grid_rows);
+  const double inv_mean = mean > 1e-9 ? 1.0 / mean : 1.0;
+  for (int i = 0; i < grid_cols * grid_rows; ++i)
+    work[i] *= inv_mean;
+
+  const CommonTileParams base = cm->tiles;
+  CommonTileParams best = base;
+  double best_score = 1e300;
+  const int row_mt = cpi->oxcf.row_mt != 0;
+  const int max_extra_log2 = 4;
+
+  int max_c = AVMMIN(base.max_log2_cols,
+                     AVMMAX(base.min_log2_cols, max_extra_log2));
+  int max_r = AVMMIN(base.max_log2_rows, max_extra_log2);
+  int min_c = base.min_log2_cols;
+  int min_r_base = 0;
+  int min_total_log2 = base.min_log2;
+  if (seq_tiles != NULL) {
+    max_c = AVMMIN(max_c, seq_tiles->max_log2_cols);
+    max_r = AVMMIN(max_r, seq_tiles->max_log2_rows);
+    min_c = AVMMAX(min_c, seq_tiles->min_log2_cols);
+    min_r_base = seq_tiles->min_log2_rows;
+    min_total_log2 = AVMMAX(min_total_log2, seq_tiles->min_log2);
+  }
+  for (int lc = min_c; lc <= max_c; ++lc) {
+    const int min_lr = AVMMAX(min_r_base, min_total_log2 - lc);
+    for (int lr = AVMMAX(0, min_lr); lr <= max_r; ++lr) {
+      CommonTileParams cand = base;
+      cand.uniform_spacing = 1;
+      cand.log2_cols = lc;
+      cand.log2_rows = lr;
+      cm->tiles = cand;
+      av2_calculate_tile_cols(&cm->tiles);
+      av2_calculate_tile_rows(&cm->tiles);
+      if (cm->tiles.cols <= 0 || cm->tiles.rows <= 0) continue;
+      const int tc = cm->tiles.cols;
+      const int tr = cm->tiles.rows;
+      if (tc * tr > 256 || tc * tr > workers * 4) continue;
+      double tile_work[256];
+      int num_tiles = 0;
+      double crit = 0.0;
+      for (int y = 0; y < tr; ++y) {
+        for (int x = 0; x < tc; ++x) {
+          const int c0 = cm->tiles.col_start_sb[x];
+          const int c1 = cm->tiles.col_start_sb[x + 1];
+          const int r0 = cm->tiles.row_start_sb[y];
+          const int r1 = cm->tiles.row_start_sb[y + 1];
+          double tw = 0.0;
+          // Weighted critical path for this tile (left + above-right deps).
+          double dp_prev[256];
+          for (int rr = r0; rr < r1 && rr - r0 < 256; ++rr) {
+            double dp_cur[256];
+            const int width = AVMMIN(c1, grid_cols) - AVMMIN(c0, grid_cols);
+            for (int cc = 0; cc < width; ++cc) {
+              const int gx = AVMMIN(c0 + cc, grid_cols - 1);
+              const int gy = AVMMIN(rr, grid_rows - 1);
+              const double w = work[gy * grid_cols + gx];
+              double dep = cc > 0 ? dp_cur[cc - 1] : 0.0;
+              if (rr > r0) {
+                // Above-right dependency from the previous row of this tile;
+                // the last column depends on the previous row's terminal
+                // completion.
+                const int dep_cc = AVMMIN(cc + 1, width - 1);
+                if (dp_prev[dep_cc] > dep) dep = dp_prev[dep_cc];
+              }
+              dp_cur[cc] = dep + w;
+              tw += w;
+            }
+            for (int cc = 0; cc < width; ++cc) dp_prev[cc] = dp_cur[cc];
+          }
+          if (r1 > r0 && c1 > c0) {
+            const int width = AVMMIN(c1, grid_cols) - AVMMIN(c0, grid_cols);
+            double tmax = 0.0;
+            for (int cc = 0; cc < width; ++cc)
+              if (dp_prev[cc] > tmax) tmax = dp_prev[cc];
+            if (tmax > crit) crit = tmax;
+          }
+          tile_work[num_tiles++] = tw;
+        }
+      }
+      double est;
+      if (row_mt) {
+        const double work_bound = total_work / (double)AVMMIN(workers, 64);
+        est = AVMMAX(crit, work_bound);
+      } else {
+        // Independent whole-tile tasks: greedy LPT packing on workers.
+        double load[MAX_NUM_THREADS] = { 0.0 };
+        for (int t = 0; t < num_tiles; ++t) {
+          int w = 0;
+          for (int k = 1; k < workers; ++k)
+            if (load[k] < load[w]) w = k;
+          load[w] += tile_work[t];
+        }
+        est = 0.0;
+        for (int k = 0; k < workers; ++k)
+          if (load[k] > est) est = load[k];
+      }
+      // Signalling, context-reseed and cross-boundary prediction overhead.
+      const double overhead_per_tile = 0.035 * (total_work / 1.0);
+      est += (double)(tc * tr - 1) * overhead_per_tile;
+      if (tc > 1) {
+        int min_w = sb_cols;
+        for (int x = 0; x + 1 < tc; ++x) {
+          const int w = cm->tiles.col_start_sb[x + 1] -
+                        cm->tiles.col_start_sb[x];
+          if (w < min_w) min_w = w;
+        }
+        if (min_w < 2) est += 0.12 * total_work;
+      }
+      if (tr > 1) {
+        int min_h = sb_rows;
+        for (int y = 0; y + 1 < tr; ++y) {
+          const int h = cm->tiles.row_start_sb[y + 1] -
+                        cm->tiles.row_start_sb[y];
+          if (h < min_h) min_h = h;
+        }
+        if (min_h < 2) est += 0.12 * total_work;
+      }
+      if (est < best_score * 0.999) {
+        best_score = est;
+        best = cm->tiles;
+      }
+    }
+  }
+
+  // Nonuniform two-column split near the weighted vertical median for shallow
+  // frames where a uniform grid cannot balance an expensive half.
+  if (sb_cols >= 2 && sb_rows >= 1 && base.max_width_sb > 0) {
+    int split = 0;
+    double left = 0.0;
+    const double half = total_work * 0.5;
+    for (int c = 0; c < grid_cols && split == 0; ++c) {
+      for (int r = 0; r < grid_rows; ++r) left += work[r * grid_cols + c];
+      if (left >= half && c + 1 < grid_cols) split = c + 1;
+    }
+    if (split <= 0 || split >= grid_cols) {
+      double acc = 0.0;
+      for (int c = 0; c < grid_cols - 1; ++c) {
+        for (int r = 0; r < grid_rows; ++r) acc += work[r * grid_cols + c];
+        if (acc >= half) {
+          split = c + 1;
+          break;
+        }
+      }
+    }
+    if (split > 0 && split < sb_cols) {
+      if (split <= base.max_width_sb && sb_cols - split <= base.max_width_sb) {
+        CommonTileParams cand = base;
+        cand.uniform_spacing = 0;
+        cand.cols = 2;
+        cand.rows = 1;
+        cand.col_start_sb[0] = 0;
+        cand.col_start_sb[1] = split;
+        cand.col_start_sb[2] = sb_cols;
+        cand.row_start_sb[0] = 0;
+        cand.row_start_sb[1] = sb_rows;
+        cm->tiles = cand;
+        av2_calculate_tile_cols(&cm->tiles);
+        av2_calculate_tile_rows(&cm->tiles);
+        if (cm->tiles.cols == 2 && cm->tiles.rows == 1 &&
+            sb_rows <= cm->tiles.max_height_sb) {
+          const int widths[2] = { split, sb_cols - split };
+          double est = 0.0;
+          double tw[2] = { 0.0, 0.0 };
+          double crit[2] = { 0.0, 0.0 };
+          int base_c = 0;
+          for (int t = 0; t < 2; ++t) {
+            const int c0 = base_c;
+            const int c1 = base_c + widths[t];
+            base_c = c1;
+            double dp_prev[256];
+            double tmax = 0.0;
+            const int width = AVMMIN(c1, grid_cols) - AVMMIN(c0, grid_cols);
+            for (int r = 0; r < AVMMIN(sb_rows, grid_rows); ++r) {
+              double dp_cur[256];
+              for (int cc = 0; cc < width; ++cc) {
+                const int gx = AVMMIN(c0 + cc, grid_cols - 1);
+                const double w =
+                    work[AVMMIN(r, grid_rows - 1) * grid_cols + gx];
+                double dep = cc > 0 ? dp_cur[cc - 1] : 0.0;
+                if (r > 0) {
+                  const int dep_cc = AVMMIN(cc + 1, width - 1);
+                  if (dp_prev[dep_cc] > dep) dep = dp_prev[dep_cc];
+                }
+                dp_cur[cc] = dep + w;
+                tw[t] += w;
+                if (dp_cur[cc] > tmax) tmax = dp_cur[cc];
+              }
+              for (int cc = 0; cc < width; ++cc) dp_prev[cc] = dp_cur[cc];
+            }
+            crit[t] = tmax;
+          }
+          if (row_mt) {
+            const double work_bound = total_work / (double)AVMMIN(workers, 64);
+            est = AVMMAX(AVMMAX(crit[0], crit[1]), work_bound);
+          } else {
+            est = AVMMAX(tw[0], tw[1]);
+          }
+          est += 1.0 * 0.035 * total_work;
+          if (est < best_score * 0.999) {
+            best_score = est;
+            best = cm->tiles;
+          }
+        }
+      }
+    }
+  }
+
+  cm->tiles = best;
+  erm->tile_plan_valid = 1;
+  erm->tile_plan_width = cm->width;
+  erm->tile_plan_height = cm->height;
+  erm->tile_plan_sb_size = cm->sb_size;
+  erm->tile_plan_uniform = best.uniform_spacing;
+  erm->tile_plan_log2_cols = best.log2_cols;
+  erm->tile_plan_log2_rows = best.log2_rows;
+  erm->tile_plan_cols = best.cols;
+  erm->tile_plan_rows = best.rows;
+  memcpy(erm->tile_plan_col_start, best.col_start_sb,
+         sizeof(erm->tile_plan_col_start));
+  memcpy(erm->tile_plan_row_start, best.row_start_sb,
+         sizeof(erm->tile_plan_row_start));
+  tile_planner_commit(cpi, &best);
+  avm_free(work);
 }

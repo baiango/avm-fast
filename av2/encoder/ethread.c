@@ -34,6 +34,7 @@
 #include "av2/encoder/tpl_model.h"
 
 #include <errno.h>
+#include <time.h>
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
@@ -70,25 +71,29 @@ static AVM_INLINE EncWorkerSideState *enc_worker_side_state(
          index;
 }
 
-static AVM_INLINE void accumulate_rd_opt(ThreadData *td, ThreadData *td_t) {
+static AVM_INLINE void combine_rd_counts(RD_COUNTS *dst,
+                                         const RD_COUNTS *src) {
   for (int i = 0; i < REFERENCE_MODES; i++)
-    td->rd_counts.comp_pred_diff[i] += td_t->rd_counts.comp_pred_diff[i];
+    dst->comp_pred_diff[i] += src->comp_pred_diff[i];
 
-  td->rd_counts.compound_ref_used_flag |=
-      td_t->rd_counts.compound_ref_used_flag;
-  td->rd_counts.skip_mode_used_flag |= td_t->rd_counts.skip_mode_used_flag;
+  dst->compound_ref_used_flag |= src->compound_ref_used_flag;
+  dst->skip_mode_used_flag |= src->skip_mode_used_flag;
 
   for (int i = 0; i < TX_SIZES_ALL; i++) {
     for (int j = 0; j < PRIMARY_TX_TYPES; j++)
-      td->rd_counts.tx_type_used[i][j] += td_t->rd_counts.tx_type_used[i][j];
+      dst->tx_type_used[i][j] += src->tx_type_used[i][j];
   }
 
   for (int i = 0; i < 2; i++) {
-    td->rd_counts.warped_used[i] += td_t->rd_counts.warped_used[i];
-    td->rd_counts.seg_tmp_pred_cost[i] += td_t->rd_counts.seg_tmp_pred_cost[i];
+    dst->warped_used[i] += src->warped_used[i];
+    dst->seg_tmp_pred_cost[i] += src->seg_tmp_pred_cost[i];
   }
-  td->rd_counts.bawp_eligible_area += td_t->rd_counts.bawp_eligible_area;
-  td->rd_counts.bawp_used_area += td_t->rd_counts.bawp_used_area;
+  dst->bawp_eligible_area += src->bawp_eligible_area;
+  dst->bawp_used_area += src->bawp_used_area;
+}
+
+static AVM_INLINE void accumulate_rd_opt(ThreadData *td, ThreadData *td_t) {
+  combine_rd_counts(&td->rd_counts, &td_t->rd_counts);
 }
 
 void av2_row_mt_sync_read_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
@@ -108,19 +113,47 @@ void av2_row_mt_sync_write_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
   return;
 }
 
-// Row progress counters are written by one row's workers while the next row's
-// workers poll them; give each row isolated 128-byte slots to avoid false
-// sharing. Line 0 holds the published completed-column counter. Line 1 holds
-// the row consumer's cached safe-through frontier, which is private to the
-// consumer and must not invalidate the producer's progress line. Line 2 holds
-// the wait registration (word 0: threshold, word 1: fallback waiters) written
-// by waiting consumers, away from the producer's progress stores.
+// Row progress, parked flag and waiter cancellation are packed into one
+// naturally aligned 32-bit atomic state word per producer row (R18):
+//   bits 0..1   : flags (0x1 parked, 0x2 cancel)
+//   bits 2..16  : progress + 1 (progress in [-1, cols + sync_range])
+//   bits 17..31 : registered wait threshold
+// The single modification order replaces the previous progress/threshold
+// cross-word sequential-consistency handshake on the hot publication path.
+// Fallback condition-variable waiters keep the separate registration words.
 #define ROW_MT_SYNC_STRIDE_BYTES 128
 #define ROW_MT_SYNC_STRIDE_INTS \
   (ROW_MT_SYNC_STRIDE_BYTES / (int)sizeof(int))
 #define ROW_MT_SYNC_LINES_PER_ROW 3
 #define ROW_MT_SYNC_ROW_INTS \
   (ROW_MT_SYNC_LINES_PER_ROW * ROW_MT_SYNC_STRIDE_INTS)
+
+#define ROW_SYNC_FLAG_PARKED 1u
+#define ROW_SYNC_FLAG_CANCEL 2u
+#define ROW_SYNC_PROGRESS_BITS 15
+#define ROW_SYNC_PROGRESS_MASK ((1u << ROW_SYNC_PROGRESS_BITS) - 1u)
+#define ROW_SYNC_PROGRESS_SHIFT 2
+#define ROW_SYNC_PROGRESS_FIELD_MASK \
+  (ROW_SYNC_PROGRESS_MASK << ROW_SYNC_PROGRESS_SHIFT)
+#define ROW_SYNC_THRESH_SHIFT 17
+#define ROW_SYNC_THRESH_MASK 0x7fffu
+#define ROW_SYNC_THRESH_FIELD_MASK (ROW_SYNC_THRESH_MASK << ROW_SYNC_THRESH_SHIFT)
+
+static AVM_INLINE uint32_t row_sync_state_pack(int flags, int progress,
+                                               int threshold) {
+  return (uint32_t)flags |
+         (((uint32_t)(progress + 1) & ROW_SYNC_PROGRESS_MASK)
+          << ROW_SYNC_PROGRESS_SHIFT) |
+         (((uint32_t)threshold & ROW_SYNC_THRESH_MASK) << ROW_SYNC_THRESH_SHIFT);
+}
+
+static AVM_INLINE int row_sync_state_progress(uint32_t state) {
+  return (int)((state >> ROW_SYNC_PROGRESS_SHIFT) & ROW_SYNC_PROGRESS_MASK) - 1;
+}
+
+static AVM_INLINE int row_sync_state_threshold(uint32_t state) {
+  return (int)((state >> ROW_SYNC_THRESH_SHIFT) & ROW_SYNC_THRESH_MASK);
+}
 
 // Mutexes and condition variables used by adjacent rows are contended by
 // different workers. Give each row's object its own cache-line slot instead of
@@ -155,6 +188,11 @@ static AVM_INLINE int *row_mt_sync_finished_cols(
   return &row_mt_sync->num_finished_cols[row * ROW_MT_SYNC_ROW_INTS];
 }
 
+static AVM_INLINE uint32_t *row_mt_sync_state(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row) {
+  return (uint32_t *)row_mt_sync_finished_cols(row_mt_sync, row);
+}
+
 static AVM_INLINE int *row_mt_sync_cached_safe_cols(
     AV2EncRowMultiThreadSync *row_mt_sync, int row) {
   return row_mt_sync_finished_cols(row_mt_sync, row) +
@@ -181,6 +219,12 @@ static AVM_INLINE int *row_mt_sync_backend_state(
                                          ROW_MT_SYNC_ROW_INTS];
 }
 
+static AVM_INLINE int row_mt_sync_progress_load(
+    AV2EncRowMultiThreadSync *row_mt_sync, int row, int order) {
+  return row_sync_state_progress(
+      __atomic_load_n(row_mt_sync_state(row_mt_sync, row), order));
+}
+
 #if CONFIG_MULTITHREAD
 static AVM_INLINE void row_mt_sync_wake_cond(
     AV2EncRowMultiThreadSync *row_mt_sync, int row, int broadcast) {
@@ -196,6 +240,19 @@ static AVM_INLINE void row_mt_sync_wake_cond(
   pthread_mutex_unlock(mutex);
 }
 #endif
+
+// Clear the parked flag and registered threshold while preserving progress
+// and cancellation. Returns the final observed state.
+static AVM_INLINE uint32_t row_mt_sync_clear_registration(uint32_t *state) {
+  uint32_t old = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+  for (;;) {
+    const uint32_t desired =
+        old & ~(ROW_SYNC_FLAG_PARKED | ROW_SYNC_THRESH_FIELD_MASK);
+    if (__atomic_compare_exchange_n(state, &old, desired, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+      return old;
+  }
+}
 
 #if defined(__APPLE__)
 typedef struct RowMtQosState {
@@ -237,11 +294,14 @@ static AVM_INLINE void row_mt_qos_promote_if_blocked(
   const int rows = row_mt_sync->rows;
   int blocked_successors = 0;
   for (int row = r; row < rows; ++row) {
-    const int threshold = __atomic_load_n(
-        row_mt_sync_wait_threshold(row_mt_sync, row), __ATOMIC_ACQUIRE);
+    const uint32_t succ_state =
+        __atomic_load_n(row_mt_sync_state(row_mt_sync, row), __ATOMIC_ACQUIRE);
+    int threshold = row_sync_state_threshold(succ_state);
+    if (threshold == 0)
+      threshold = __atomic_load_n(
+          row_mt_sync_wait_threshold(row_mt_sync, row), __ATOMIC_ACQUIRE);
     if (threshold == 0) break;
-    const int finished = __atomic_load_n(
-        row_mt_sync_finished_cols(row_mt_sync, row), __ATOMIC_RELAXED);
+    const int finished = row_sync_state_progress(succ_state);
     if (finished >= threshold) break;
     if (++blocked_successors >= 2) break;
   }
@@ -267,6 +327,34 @@ static AVM_INLINE void row_mt_qos_begin_row(void) {}
 static AVM_INLINE void row_mt_qos_finish_row(void) {}
 #endif
 
+void av2_row_mt_qos_begin_row(void) { row_mt_qos_begin_row(); }
+void av2_row_mt_qos_finish_row(void) { row_mt_qos_finish_row(); }
+
+int av2_row_mt_sync_try_read(AV2EncRowMultiThreadSync *row_mt_sync, int r,
+                             int c) {
+#if CONFIG_MULTITHREAD
+  if (r == 0) return 1;
+  const int nsync = row_mt_sync->sync_range;
+  int *const cached_safe_cols = row_mt_sync_cached_safe_cols(row_mt_sync, r);
+  if (c <= *cached_safe_cols) return 1;
+  const uint32_t state =
+      __atomic_load_n(row_mt_sync_state(row_mt_sync, r - 1), __ATOMIC_ACQUIRE);
+  if (state & ROW_SYNC_FLAG_CANCEL) return 1;
+  const int finished = row_sync_state_progress(state);
+  const int safe = finished - nsync;
+  if (c <= safe) {
+    *cached_safe_cols = safe;
+    return 1;
+  }
+  return 0;
+#else
+  (void)row_mt_sync;
+  (void)r;
+  (void)c;
+  return 1;
+#endif
+}
+
 void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
@@ -274,17 +362,15 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
   if (r) {
     int *const cached_safe_cols = row_mt_sync_cached_safe_cols(row_mt_sync, r);
     if (c <= *cached_safe_cols) return;
-    int *const num_finished_cols =
-        row_mt_sync_finished_cols(row_mt_sync, r - 1);
-    // Progress is published with a sequential-consistency store before the
-    // writer checks the wait threshold, so an acquire load can usually skip
-    // the mutex entirely.
-    int finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
+    uint32_t *const state_word = row_mt_sync_state(row_mt_sync, r - 1);
+    uint32_t state = __atomic_load_n(state_word, __ATOMIC_ACQUIRE);
+    int finished = row_sync_state_progress(state);
     int safe = finished - nsync;
     if (c <= safe) {
       *cached_safe_cols = safe;
       return;
     }
+    if (state & ROW_SYNC_FLAG_CANCEL) return;
     // Bounded adaptive pause loop: only spin when recent delivery intervals
     // predict prompt completion and the host has spare capacity (R6).
     {
@@ -292,7 +378,9 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
       if (spins > 0) {
         for (int s = 0; s < spins; ++s) {
           avm_thread_cpu_pause();
-          finished = __atomic_load_n(num_finished_cols, __ATOMIC_ACQUIRE);
+          state = __atomic_load_n(state_word, __ATOMIC_ACQUIRE);
+          finished = row_sync_state_progress(state);
+          if (state & ROW_SYNC_FLAG_CANCEL) return;
           safe = finished - nsync;
           if (c <= safe) {
             *cached_safe_cols = safe;
@@ -303,45 +391,68 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
         avm_thread_spin_note(1, 100000, 1);
       }
     }
+    state = __atomic_load_n(state_word, __ATOMIC_ACQUIRE);
+    finished = row_sync_state_progress(state);
+    if (state & ROW_SYNC_FLAG_CANCEL) return;
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
     if (__builtin_available(macOS 14.4, *)) {
       const int *const backend = row_mt_sync_backend_state(row_mt_sync);
       if (__atomic_load_n(backend, __ATOMIC_ACQUIRE) == 0) {
-        int *const wait_threshold =
-            row_mt_sync_wait_threshold(row_mt_sync, r - 1);
         const int needed = c + nsync;
-        // Register the wait threshold before rechecking progress. Together with
-        // the sequential-consistency store of progress and load of the
-        // threshold in the writer, this handshake guarantees the writer either
-        // observes the registered threshold after publication or the reader
-        // observes progress.
-        __atomic_store_n(wait_threshold, needed, __ATOMIC_SEQ_CST);
-        int fell_back = 0;
-        uint64_t wait_t0 = 0;
-        for (;;) {
-          finished = __atomic_load_n(num_finished_cols, __ATOMIC_SEQ_CST);
-          if (finished >= needed) break;
-          if (wait_t0 == 0) wait_t0 = avm_thread_clock_ns();
-          // Park atomically on the observed progress word: if the producer
-          // publishes a newer value before this thread sleeps, the kernel
-          // compare-and-wait returns immediately instead of blocking.
-          if (os_sync_wait_on_address((void *)num_finished_cols,
-                                      (uint64_t)(uint32_t)finished,
-                                      sizeof(*num_finished_cols),
-                                      OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
-              (errno == EINVAL || errno == ENOSYS)) {
-            fell_back = 1;
-            break;
+        if (needed <= (int)ROW_SYNC_THRESH_MASK) {
+          int registered = 0;
+          for (;;) {
+            finished = row_sync_state_progress(state);
+            if (c <= finished - nsync) {
+              *cached_safe_cols = finished - nsync;
+              return;
+            }
+            if (state & ROW_SYNC_FLAG_CANCEL) return;
+            const uint32_t desired =
+                (state & ~(ROW_SYNC_FLAG_PARKED | ROW_SYNC_THRESH_FIELD_MASK)) |
+                ROW_SYNC_FLAG_PARKED |
+                (((uint32_t)needed & ROW_SYNC_THRESH_MASK)
+                 << ROW_SYNC_THRESH_SHIFT);
+            if (__atomic_compare_exchange_n(state_word, &state, desired, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              registered = 1;
+              break;
+            }
+          }
+          if (registered) {
+            int fell_back = 0;
+            uint64_t wait_t0 = 0;
+            for (;;) {
+              finished = row_sync_state_progress(state);
+              if (finished >= needed) break;
+              if (state & ROW_SYNC_FLAG_CANCEL) break;
+              if (wait_t0 == 0) wait_t0 = avm_thread_clock_ns();
+              // Park atomically on the observed state word: a concurrent
+              // publication or cancellation makes the wait return at once.
+              if (os_sync_wait_on_address((void *)state_word,
+                                          (uint64_t)state, sizeof(*state_word),
+                                          OS_SYNC_WAIT_ON_ADDRESS_NONE) < 0 &&
+                  (errno == EINVAL || errno == ENOSYS)) {
+                fell_back = 1;
+                break;
+              }
+              state = __atomic_load_n(state_word, __ATOMIC_ACQUIRE);
+            }
+            if (!fell_back) {
+              if (wait_t0 != 0)
+                avm_thread_spin_note(1, avm_thread_clock_ns() - wait_t0, 0);
+              const uint32_t final_state =
+                  row_mt_sync_clear_registration(state_word);
+              (void)final_state;
+              state = __atomic_load_n(state_word, __ATOMIC_ACQUIRE);
+              finished = row_sync_state_progress(state);
+              *cached_safe_cols = finished - nsync;
+              return;
+            }
+            (void)row_mt_sync_clear_registration(state_word);
           }
         }
-        if (!fell_back) {
-          if (wait_t0 != 0)
-            avm_thread_spin_note(1, avm_thread_clock_ns() - wait_t0, 0);
-          __atomic_store_n(wait_threshold, 0, __ATOMIC_SEQ_CST);
-          *cached_safe_cols = finished - nsync;
-          return;
-        }
-        // Keep the registration while transitioning under the emergency lock.
+        // Keep the emergency registration path below on failure.
       }
     }
 #endif
@@ -351,9 +462,6 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     if (__builtin_available(macOS 14.4, *)) {
       int *const backend = row_mt_sync_backend_state(row_mt_sync);
       if (__atomic_load_n(backend, __ATOMIC_RELAXED) == 0) {
-        // Publish the fallback selection before registering this waiter.
-        // Writers that still observe 0 keep the dual address+emergency wake
-        // only for the transition.
         __atomic_store_n(backend, 1, __ATOMIC_RELEASE);
       }
     }
@@ -362,23 +470,18 @@ void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c) {
     int *const fallback_waiters =
         row_mt_sync_fallback_waiters(row_mt_sync, r - 1);
     const int shared_emergency = row_mt_sync->emergency_cond_ != NULL;
-    // Explicit fallback registration: count this waiter and register the
-    // threshold under the shared emergency lock before rechecking progress.
-    // Dedicated per-row conditions have exactly one reader and no writer reads
-    // the shared counter, so skip both sequentially-consistent RMWs there.
     if (shared_emergency) {
       __atomic_fetch_add(fallback_waiters, 1, __ATOMIC_SEQ_CST);
     }
-    // Register the threshold before rechecking progress. Together with the
-    // sequential-consistency store of progress and load of the threshold in
-    // the writer, this handshake guarantees the writer either observes the
-    // registered threshold or the reader observes sufficient progress.
     __atomic_store_n(wait_threshold, c + nsync, __ATOMIC_SEQ_CST);
 
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const uint64_t cond_t0 = avm_thread_clock_ns();
-    while (c > (finished = __atomic_load_n(num_finished_cols,
-                                           __ATOMIC_SEQ_CST)) -
-                   nsync) {
+    for (;;) {
+      state = __atomic_load_n(state_word, __ATOMIC_SEQ_CST);
+      finished = row_sync_state_progress(state);
+      if (c <= finished - nsync) break;
+      if (state & ROW_SYNC_FLAG_CANCEL) break;
       pthread_cond_wait(row_mt_sync_cond(row_mt_sync, r - 1), mutex);
     }
     avm_thread_spin_note(1, avm_thread_clock_ns() - cond_t0, 0);
@@ -401,26 +504,23 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
                                    int cancel_fanout) {
 #if CONFIG_MULTITHREAD
   const int nsync = row_mt_sync->sync_range;
+  uint32_t *const state_word = row_mt_sync_state(row_mt_sync, r);
   // With unit distance and multiple columns, every reader requires progress
   // >= 1, so progress 0 cannot release any waiter. Omit that publication but
   // keep the blocked-producer QoS check. Width 1 c==0 is terminal below.
   if (!cancel_fanout && nsync == 1 && cols > 1 && c == 0) {
 #if defined(__APPLE__)
-    int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
-    const int threshold = __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
-    if (threshold != 0) {
-      row_mt_qos_promote_if_blocked(row_mt_sync, r);
-    }
+    const uint32_t state = __atomic_load_n(state_word, __ATOMIC_ACQUIRE);
+    int threshold = row_sync_state_threshold(state);
+    if (threshold == 0)
+      threshold = __atomic_load_n(row_mt_sync_wait_threshold(row_mt_sync, r),
+                                  __ATOMIC_ACQUIRE);
+    if (threshold != 0) row_mt_qos_promote_if_blocked(row_mt_sync, r);
 #endif
     return;
   }
   int cur;
-  // Only signal when there are enough encoded blocks for next row to run.
   int sig = 1;
-
-  // The encoder always configures unit synchronization distance; specialize
-  // the common publication path to avoid the dynamic modulus while keeping
-  // the sequential-consistency handshake unchanged.
   if (nsync == 1) {
     cur = (c < cols - 1) ? c : cols + 1;
   } else if (c < cols - 1) {
@@ -429,56 +529,69 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
   } else {
     cur = cols + nsync;
   }
-
-  if (sig) {
-    int *const num_finished_cols =
-        row_mt_sync_finished_cols(row_mt_sync, r);
-    int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
-    const int terminal = (c >= cols - 1);
-    // Actual last publication before this store; crossing detection below is
-    // derived from it so cadence or reset changes cannot mask a needed wake.
-    const int previous =
-        __atomic_load_n(num_finished_cols, __ATOMIC_RELAXED);
-    __atomic_store_n(num_finished_cols, cur, __ATOMIC_SEQ_CST);
-    if (cancel_fanout) {
-      // Cancellation wakes every pending row unconditionally. Each producer
-      // row has at most one successor, but conservatively broadcast through
-      // both the address wait and the shared emergency condition so a failing
-      // or transitioning waiter can never miss the terminal publication.
+  if (!sig) return;
+  const int terminal = (c >= cols - 1);
+  uint32_t old = __atomic_load_n(state_word, __ATOMIC_RELAXED);
+  uint32_t new_state;
+  for (;;) {
+    new_state = (old & ~ROW_SYNC_PROGRESS_FIELD_MASK) |
+                (((uint32_t)(cur + 1) & ROW_SYNC_PROGRESS_MASK)
+                 << ROW_SYNC_PROGRESS_SHIFT);
+    if (cancel_fanout) new_state |= ROW_SYNC_FLAG_CANCEL;
+    // Primary waiters synchronize solely on this word, so a release CAS is
+    // sufficient. Fallback condition-variable waiters still use the
+    // sequentially consistent registration handshake below.
+    const int memorder =
+        (cancel_fanout || new_state & ROW_SYNC_FLAG_PARKED)
+            ? __ATOMIC_ACQ_REL
+            : __ATOMIC_RELEASE;
+    if (__atomic_compare_exchange_n(state_word, &old, new_state, 0, memorder,
+                                    __ATOMIC_RELAXED))
+      break;
+  }
+  const int previous = row_sync_state_progress(old);
+  if (cancel_fanout) {
 #if defined(ROW_MT_HAS_OS_SYNC_WAIT)
-      if (__builtin_available(macOS 14.4, *)) {
-        (void)os_sync_wake_by_address_all(num_finished_cols,
-                                          sizeof(*num_finished_cols),
+    if (__builtin_available(macOS 14.4, *)) {
+      (void)os_sync_wake_by_address_all(state_word, sizeof(*state_word),
+                                        OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
+#endif
+    row_mt_sync_wake_cond(row_mt_sync, r, 1);
+    return;
+  }
+  const int state_parked = (new_state & ROW_SYNC_FLAG_PARKED) != 0;
+  const int state_threshold = row_sync_state_threshold(new_state);
+  int primary_wake = 0;
+  if (state_parked && (terminal || cur >= state_threshold) &&
+      (terminal || previous < state_threshold)) {
+    primary_wake = 1;
+  }
+#if defined(__APPLE__)
+  if (state_parked && cur < state_threshold) {
+    row_mt_qos_promote_if_blocked(row_mt_sync, r);
+  }
+#endif
+  int *const wait_threshold = row_mt_sync_wait_threshold(row_mt_sync, r);
+  const int fb_threshold =
+      __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
+  if (fb_threshold != 0 && cur < fb_threshold) {
+#if defined(__APPLE__)
+    row_mt_qos_promote_if_blocked(row_mt_sync, r);
+#endif
+  }
+  const int fb_wake = fb_threshold != 0 && cur >= fb_threshold &&
+                      (terminal || previous < fb_threshold);
+  if (!primary_wake && !fb_wake) return;
+#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
+  if (__builtin_available(macOS 14.4, *)) {
+    const int *const backend = row_mt_sync_backend_state(row_mt_sync);
+    if (__atomic_load_n(backend, __ATOMIC_ACQUIRE) == 0) {
+      if (primary_wake) {
+        (void)os_sync_wake_by_address_any(state_word, sizeof(*state_word),
                                           OS_SYNC_WAKE_BY_ADDRESS_NONE);
       }
-#endif
-      row_mt_sync_wake_cond(row_mt_sync, r, 1);
-      return;
-    }
-    const int threshold =
-        __atomic_load_n(wait_threshold, __ATOMIC_SEQ_CST);
-#if defined(__APPLE__)
-    if (threshold != 0 && cur < threshold) {
-      row_mt_qos_promote_if_blocked(row_mt_sync, r);
-    }
-#endif
-    if (threshold != 0 && cur >= threshold &&
-        (terminal || previous < threshold)) {
-#if defined(ROW_MT_HAS_OS_SYNC_WAIT)
-      if (__builtin_available(macOS 14.4, *)) {
-        const int *const backend = row_mt_sync_backend_state(row_mt_sync);
-        if (__atomic_load_n(backend, __ATOMIC_ACQUIRE) == 0) {
-          // Normal progress has exactly one successor row per producer
-          // address, so wake one waiter. A reader that has not entered the
-          // kernel wait yet observes either the threshold handshake or the
-          // changed word.
-          (void)os_sync_wake_by_address_any(num_finished_cols,
-                                            sizeof(*num_finished_cols),
-                                            OS_SYNC_WAKE_BY_ADDRESS_NONE);
-        }
-        // Also wake any consumer that fell back to the shared emergency
-        // condition after an OS wait failure. While the backend is latched
-        // this is the only wake; during transition both paths stay active.
+      if (fb_wake) {
         int *const fallback_waiters =
             row_mt_sync_fallback_waiters(row_mt_sync, r);
         if (__atomic_load_n(fallback_waiters, __ATOMIC_SEQ_CST) != 0) {
@@ -489,13 +602,12 @@ static void row_mt_sync_write_impl(AV2EncRowMultiThreadSync *row_mt_sync,
           }
           pthread_mutex_unlock(mutex);
         }
-      } else
-#endif
-      {
-        row_mt_sync_wake_cond(row_mt_sync, r, 0);
       }
+      return;
     }
   }
+#endif
+  if (fb_wake) row_mt_sync_wake_cond(row_mt_sync, r, 0);
 #else
   (void)row_mt_sync;
   (void)r;
@@ -551,7 +663,10 @@ static void row_mt_sync_mem_alloc(AV2EncRowMultiThreadSync *row_mt_sync,
 
   row_mt_sync->rows = rows;
   if (row_mt_sync->num_finished_cols) {
-    __atomic_store_n(row_mt_sync_backend_state(row_mt_sync), 0,
+    const char *const fallback_env = getenv("AV2_ROW_SYNC_FALLBACK");
+    const int force_fallback =
+        fallback_env != NULL && atoi(fallback_env) != 0 ? 1 : 0;
+    __atomic_store_n(row_mt_sync_backend_state(row_mt_sync), force_fallback,
                      __ATOMIC_RELAXED);
 #if CONFIG_MULTITHREAD
     char *const base = (char *)row_mt_sync->num_finished_cols;
@@ -660,6 +775,11 @@ void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
         avm_free(this_tile->row_ctx);
         this_tile->row_ctx = NULL;
       }
+      if (this_tile->row_coding_states != NULL) {
+        avm_free(this_tile->row_coding_states);
+        this_tile->row_coding_states = NULL;
+      }
+      this_tile->num_row_coding_states = 0;
     }
   }
   enc_row_mt->allocated_rows = 0;
@@ -667,6 +787,36 @@ void av2_row_mt_mem_dealloc(AV2_COMP *cpi) {
   enc_row_mt->allocated_tile_cols = 0;
   enc_row_mt->allocated_tile_rows = 0;
   enc_row_mt->allocated_cdf_update_mode = -1;
+  avm_free(enc_row_mt->row_tctx_pool);
+  enc_row_mt->row_tctx_pool = NULL;
+  avm_free(enc_row_mt->row_tctx_free_stack);
+  enc_row_mt->row_tctx_free_stack = NULL;
+  enc_row_mt->row_tctx_pool_size = 0;
+  avm_free(enc_row_mt->row_coarse_ckpts);
+  enc_row_mt->row_coarse_ckpts = NULL;
+  avm_free(enc_row_mt->row_coarse_seq);
+  enc_row_mt->row_coarse_seq = NULL;
+  enc_row_mt->row_coarse_ckpt_tiles = 0;
+  avm_free(enc_row_mt->row_cost_history);
+  enc_row_mt->row_cost_history = NULL;
+  avm_free(enc_row_mt->row_delay_history);
+  enc_row_mt->row_delay_history = NULL;
+  enc_row_mt->row_cost_rows = 0;
+  enc_row_mt->row_cost_valid = 0;
+  enc_row_mt->row_cost_frames = 0;
+  avm_free(enc_row_mt->worker_seed_mb);
+  enc_row_mt->worker_seed_mb = NULL;
+  avm_free(enc_row_mt->worker_seed_winner_stats);
+  enc_row_mt->worker_seed_winner_stats = NULL;
+  avm_free(enc_row_mt->worker_seed_nmv);
+  enc_row_mt->worker_seed_nmv = NULL;
+  avm_free(enc_row_mt->worker_seed_dv);
+  enc_row_mt->worker_seed_dv = NULL;
+  enc_row_mt->worker_setup.valid = 0;
+  avm_free(enc_row_mt->retired_nodes);
+  enc_row_mt->retired_nodes = NULL;
+  enc_row_mt->retired_base = 0;
+  enc_row_mt->retired_active = 0;
 }
 
 #define ROW_MT_MODEL_MAX_TILES 128
@@ -674,65 +824,80 @@ typedef struct RowMtModelTile {
   int rows;
   int cols;
   int capacity;
+  const double *row_cost;
+  const double *row_delay;
 } RowMtModelTile;
 
-static int row_mt_model_finish(const RowMtModelTile *spec, int num_tiles,
-                               int num_workers) {
+static AVM_INLINE int64_t row_mt_clock_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// Predict completion time of the row wavefront for num_workers workers. With
+// measured per-row costs (R13) the model weights each row's execution and the
+// top-right dependency delay by that tile's sampled costs, falling back to one
+// unit per superblock column when no history matches the frame geometry.
+static double row_mt_model_finish(const RowMtModelTile *spec, int num_tiles,
+                                  int num_workers) {
   int next_row[ROW_MT_MODEL_MAX_TILES];
-  int last_start[ROW_MT_MODEL_MAX_TILES];
+  double last_start[ROW_MT_MODEL_MAX_TILES];
+  double last_cost[ROW_MT_MODEL_MAX_TILES];
   int owners[ROW_MT_MODEL_MAX_TILES];
-  int worker_free[MAX_NUM_THREADS];
+  double worker_free[MAX_NUM_THREADS];
   int worker_last[MAX_NUM_THREADS];
   int total_rows = 0;
   int claimed = 0;
-  int finish_max = 0;
-  const int k_inf = 1 << 28;
+  double finish_max = 0.0;
+  const double k_inf = 1e300;
   for (int t = 0; t < num_tiles; t++) {
     next_row[t] = 0;
-    last_start[t] = 0;
+    last_start[t] = 0.0;
+    last_cost[t] = (double)spec[t].cols;
     owners[t] = 0;
     total_rows += spec[t].rows;
   }
   for (int w = 0; w < num_workers; w++) {
-    worker_free[w] = 0;
+    worker_free[w] = 0.0;
     worker_last[w] = -1;
   }
   while (claimed < total_rows) {
     int wi = -1;
-    int tfree = k_inf;
+    double tfree = k_inf;
     for (int w = 0; w < num_workers; w++) {
       if (worker_free[w] < tfree) {
         tfree = worker_free[w];
         wi = w;
       }
     }
-    if (wi < 0 || tfree >= k_inf) return k_inf;
+    if (wi < 0 || tfree >= k_inf * 0.5) return k_inf;
     if (worker_last[wi] >= 0) {
       owners[worker_last[wi]]--;
       worker_last[wi] = -1;
     }
     int best = -1;
-    int best_lead = INT_MIN;
-    int best_score = -1;
+    int best_ready = 0;
+    double best_score = -1.0;
     for (int t = 0; t < num_tiles; t++) {
       if (next_row[t] >= spec[t].rows) continue;
       if (owners[t] >= spec[t].capacity) continue;
-      int lead;
-      if (next_row[t] == 0) {
-        lead = INT_MAX;
-      } else {
-        const int cols = spec[t].cols;
-        int k = tfree - last_start[t];
-        if (k < 0) k = 0;
-        if (k > cols) k = cols;
-        const int prev_finished = (k <= 0) ? -1 : (k >= cols ? cols + 1 : k - 1);
-        lead = prev_finished - 1;
+      const int cols = spec[t].cols;
+      double ready_time = 0.0;
+      if (next_row[t] > 0) {
+        const double prev_col_cost =
+            cols > 0 ? last_cost[t] / (double)cols : 1.0;
+        ready_time =
+            last_start[t] + AVMMIN(2, cols) * prev_col_cost;
+        if (spec[t].row_delay != NULL)
+          ready_time += spec[t].row_delay[next_row[t]];
       }
+      const int ready = ready_time <= tfree + 1e-9;
       const int remaining_rows = spec[t].rows - next_row[t];
-      const int score =
-          remaining_rows * spec[t].cols / (owners[t] + 1);
-      if (lead > best_lead || (lead == best_lead && score > best_score)) {
-        best_lead = lead;
+      const double score =
+          (double)(remaining_rows * spec[t].cols) / (double)(owners[t] + 1);
+      if (ready > best_ready ||
+          (ready == best_ready && score > best_score)) {
+        best_ready = ready;
         best_score = score;
         best = t;
       }
@@ -742,13 +907,22 @@ static int row_mt_model_finish(const RowMtModelTile *spec, int num_tiles,
       continue;
     }
     const int cols = spec[best].cols;
-    int start = tfree;
+    double start = tfree;
     if (next_row[best] > 0) {
-      const int dep = last_start[best] + AVMMIN(2, cols);
+      const double prev_col_cost =
+          cols > 0 ? last_cost[best] / (double)cols : 1.0;
+      double dep = last_start[best] + AVMMIN(2, cols) * prev_col_cost;
+      if (spec[best].row_delay != NULL)
+        dep += spec[best].row_delay[next_row[best]];
       if (dep > start) start = dep;
     }
-    const int finish = start + cols;
+    const double row_cost =
+        spec[best].row_cost != NULL
+            ? AVMMAX(1.0, spec[best].row_cost[next_row[best]])
+            : (double)cols;
+    const double finish = start + row_cost;
     last_start[best] = start;
+    last_cost[best] = row_cost;
     next_row[best]++;
     owners[best]++;
     claimed++;
@@ -761,12 +935,19 @@ static int row_mt_model_finish(const RowMtModelTile *spec, int num_tiles,
 
 static AVM_INLINE int row_mt_active_worker_count(AV2_COMMON *cm,
                                                  TileDataEnc *tile_data,
-                                                 int max_workers) {
+                                                 int max_workers,
+                                                 AV2EncRowMultiThreadInfo *erm,
+                                                 int mi_row_start_unused) {
+  (void)mi_row_start_unused;
   const int num_tiles = cm->tiles.cols * cm->tiles.rows;
   if (max_workers <= 1 || num_tiles > ROW_MT_MODEL_MAX_TILES) return max_workers;
   RowMtModelTile spec[ROW_MT_MODEL_MAX_TILES];
   int max_rows = 0;
   int total_rows = 0;
+  const int use_history =
+      erm->row_cost_valid && erm->row_cost_rows > 0 &&
+      erm->row_cost_tile_cols == cm->tiles.cols &&
+      erm->row_cost_tile_rows == cm->tiles.rows;
   for (int t = 0; t < num_tiles; t++) {
     const TileInfo *const tile_info = &tile_data[t].tile_info;
     const int rows = av2_get_sb_rows_in_tile(cm, *tile_info);
@@ -774,16 +955,35 @@ static AVM_INLINE int row_mt_active_worker_count(AV2_COMMON *cm,
     spec[t].rows = rows;
     spec[t].cols = cols;
     spec[t].capacity = AVMMIN((cols + 1) >> 1, rows);
+    spec[t].row_cost =
+        use_history ? &erm->row_cost_history[t * erm->row_cost_rows] : NULL;
+    spec[t].row_delay =
+        use_history ? &erm->row_delay_history[t * erm->row_cost_rows] : NULL;
     if (rows > max_rows) max_rows = rows;
     total_rows += rows;
   }
   if (max_rows > 9 || total_rows > 256) return max_workers;
-  const int target = row_mt_model_finish(spec, num_tiles, max_workers);
-  if (target >= (1 << 28)) return max_workers;
-  for (int n = 1; n < max_workers; n++) {
-    if (row_mt_model_finish(spec, num_tiles, n) == target) return n;
+  double best_pred = 1e300;
+  int best_n = 1;
+  const double wake_unit = use_history ? 25000.0 : 0.35;
+  for (int n = 1; n <= max_workers; n++) {
+    const double finish = row_mt_model_finish(spec, num_tiles, n);
+    const double predicted = finish + wake_unit * (double)n;
+    // Prefer the smallest team whose predicted latency is near the minimum.
+    if (predicted < best_pred * 0.995) {
+      best_pred = predicted;
+      best_n = n;
+    }
   }
-  return max_workers;
+  if (use_history && best_n < max_workers && erm->last_team_width == best_n &&
+      erm->row_team_probe_countdown <= 0) {
+    // Periodically probe one wider team so history can adapt to phase changes.
+    erm->row_team_probe_countdown = 24;
+    return best_n + 1;
+  }
+  if (erm->row_team_probe_countdown > 0) erm->row_team_probe_countdown--;
+  erm->last_team_width = best_n;
+  return best_n;
 }
 
 typedef struct RowMtCodingDispatch {
@@ -814,23 +1014,6 @@ static AVM_INLINE int row_mt_tile_row_capacity(AV2_COMMON *const cm,
   return AVMMIN((cols + 1) >> 1, rows);
 }
 
-// Whether the tile's next unissued row has its first superblock unlocked by
-// the predecessor row. Under the job lock the cursor and predecessor progress
-// are stable enough for this prediction.
-static AVM_INLINE int row_mt_tile_first_sb_ready(const AV2_COMMON *const cm,
-                                                 TileDataEnc *tile) {
-  const AV2EncRowMultiThreadSync *const row_mt_sync = &tile->row_mt_sync;
-  if (row_mt_sync->next_mi_row >= tile->tile_info.mi_row_end) return 0;
-  const int next_row_in_tile =
-      (row_mt_sync->next_mi_row - tile->tile_info.mi_row_start) >>
-      cm->mib_size_log2;
-  if (next_row_in_tile <= 0) return 1;
-  const int prev_finished = __atomic_load_n(
-      row_mt_sync_finished_cols(&tile->row_mt_sync, next_row_in_tile - 1),
-      __ATOMIC_ACQUIRE);
-  return prev_finished >= row_mt_sync->sync_range;
-}
-
 typedef struct TileMtCodingDispatch {
   int next_index;
   int num_tiles;
@@ -838,11 +1021,14 @@ typedef struct TileMtCodingDispatch {
 } TileMtCodingDispatch;
 
 // Predicted whole-tile coding work from realized SB coverage, zeroing tiles
-// marked inactive by the frame's active bitmap. Stable descending order feeds
-// either static greedy assignment or the shared dynamic tile queue.
-static AVM_INLINE int64_t tile_mt_predicted_work(AV2_COMMON *const cm,
-                                                 const TileDataEnc *tile,
-                                                 int tile_index) {
+// marked inactive by the frame's active bitmap and weighting equal-sized tiles
+// by recent normalized compute cost (R14). Descending order feeds the shared
+// dynamic tile queue.
+static AVM_INLINE double tile_mt_predicted_work(AV2_COMP *cpi,
+                                                const TileDataEnc *tile,
+                                                int tile_index) {
+  AV2_COMMON *const cm = &cpi->common;
+  const AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
   const TileInfo *const tile_info = &tile->tile_info;
   const int rows = av2_get_sb_rows_in_tile(cm, *tile_info);
   const int cols = av2_get_sb_cols_in_tile(cm, *tile_info);
@@ -851,7 +1037,12 @@ static AVM_INLINE int64_t tile_mt_predicted_work(AV2_COMMON *const cm,
     const uint8_t *const bitmap = cm->tiles.tile_active_bitmap;
     active = (bitmap[tile_index >> 3] >> (tile_index & 7)) & 1;
   }
-  return active ? (int64_t)rows * cols : 0;
+  if (!active) return 0.0;
+  const double area = (double)rows * (double)cols;
+  if (erm->tile_work_valid && tile_index < MAX_TILE_ROWS * MAX_TILE_COLS &&
+      erm->tile_work_ewma[tile_index] > 0.0)
+    return area * erm->tile_work_ewma[tile_index];
+  return area;
 }
 
 static AVM_INLINE void assign_tile_to_thread(int *thread_id_to_tile_id,
@@ -959,9 +1150,8 @@ static AVM_INLINE void switch_tile_and_get_next_job_dispatch(
               row_shift;
           int runnable_lead = INT_MAX;
           if (next_row_in_tile > 0) {
-            const int prev_finished = __atomic_load_n(
-                row_mt_sync_finished_cols(row_mt_sync, next_row_in_tile - 1),
-                __ATOMIC_ACQUIRE);
+            const int prev_finished = row_mt_sync_progress_load(
+                row_mt_sync, next_row_in_tile - 1, __ATOMIC_ACQUIRE);
             runnable_lead = prev_finished - row_mt_sync->sync_range;
           }
           int64_t tie_score = 0;
@@ -1011,8 +1201,8 @@ int av2_fp_row_sync_ready(void *row_mt_sync_ptr, int r, int c) {
   AV2EncRowMultiThreadSync *const row_mt_sync =
       (AV2EncRowMultiThreadSync *)row_mt_sync_ptr;
   const int nsync = row_mt_sync->sync_range;
-  const int finished = __atomic_load_n(
-      row_mt_sync_finished_cols(row_mt_sync, r - 1), __ATOMIC_ACQUIRE);
+  const int finished =
+      row_mt_sync_progress_load(row_mt_sync, r - 1, __ATOMIC_ACQUIRE);
   return c <= finished - nsync;
 #else
   (void)row_mt_sync_ptr;
@@ -1263,15 +1453,405 @@ static int enc_row_mt_single_tile_worker(AV2_COMP *cpi,
   return 1;
 }
 
+static void enc_worker_apply_setup(AV2_COMP *cpi, EncWorkerData *worker_data);
+static void enc_worker_publish_retirement(AV2_COMP *cpi,
+                                          EncWorkerData *worker_data);
+
+typedef struct RowMtTileSched {
+  _Alignas(64) uint64_t cursor_active;  // (next_row << 32) | active_rows
+  _Alignas(64) int unfinished;          // rows not finished in this tile
+  _Alignas(64) uint64_t *ready_bits;
+  int rows;
+  int capacity;
+  int sb_cols;
+  int tile_index;
+} RowMtTileSched;
+
+typedef struct RowMtCodingSched {
+  AV2_COMP *cpi;
+  AV2_COMMON *cm;
+  MultiThreadInfo *mt_info;
+  AV2EncRowMultiThreadInfo *erm;
+  int num_tiles;
+  int tile_cols;
+  int tile_rows;
+  int num_workers;
+  int ready_words;
+  int busy_words;
+  RowMtTileSched *tiles;
+  uint64_t *ready_storage;
+  uint64_t *busy_tiles;
+  _Alignas(64) int unfinished_rows;  // atomic total
+  _Alignas(64) int abort;            // atomic
+  int span_budget;
+  int cdf_mode;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t wait_mutex;
+  pthread_cond_t wait_cond;
+#endif
+  _Alignas(64) int idle_waiters;      // atomic
+  _Alignas(64) uint64_t pending_mask; // atomic aux worker bits to launch
+  _Alignas(64) uint64_t launched_mask;  // atomic workers launched
+  int initial_workers;
+} RowMtCodingSched;
+
+static AVM_INLINE uint64_t row_mt_pack_cursor(int next_row, int active) {
+  return ((uint64_t)(uint32_t)next_row << 32) | (uint32_t)active;
+}
+
+static AVM_INLINE int row_tctx_pop(AV2EncRowMultiThreadInfo *erm) {
+  int slot = -1;
+  while (__atomic_test_and_set(&erm->row_tctx_lock, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+  }
+  if (erm->row_tctx_free_top > 0)
+    slot = erm->row_tctx_free_stack[--erm->row_tctx_free_top];
+  __atomic_clear(&erm->row_tctx_lock, __ATOMIC_RELEASE);
+  return slot;
+}
+
+static AVM_INLINE void row_tctx_push(AV2EncRowMultiThreadInfo *erm, int slot) {
+  if (slot < 0) return;
+  while (__atomic_test_and_set(&erm->row_tctx_lock, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+  }
+  if (erm->row_tctx_free_top < erm->row_tctx_pool_size)
+    erm->row_tctx_free_stack[erm->row_tctx_free_top++] = slot;
+  __atomic_clear(&erm->row_tctx_lock, __ATOMIC_RELEASE);
+}
+
+static AVM_INLINE int row_mt_col_ready(AV2_COMP *cpi,
+                                       const RowMtCodingRowState *row, int col) {
+  if (row->sb_row == 0) return 1;
+  TileDataEnc *const tile = &cpi->tile_data[row->tile_index];
+  const int nsync = tile->row_mt_sync.sync_range;
+  const int prev = row_mt_sync_progress_load(&tile->row_mt_sync,
+                                             row->sb_row - 1, __ATOMIC_ACQUIRE);
+  return col <= prev - nsync;
+}
+
+static AVM_INLINE int row_mt_tile_row_start_ready(AV2_COMP *cpi,
+                                                  int tile_index, int row_idx) {
+  if (row_idx <= 0) return 1;
+  TileDataEnc *const tile = &cpi->tile_data[tile_index];
+  const int nsync = tile->row_mt_sync.sync_range;
+  const int prev = row_mt_sync_progress_load(&tile->row_mt_sync, row_idx - 1,
+                                             __ATOMIC_ACQUIRE);
+  return prev >= nsync;
+}
+
+static AVM_INLINE int row_mt_mark_ready(RowMtTileSched *ts,
+                                        RowMtCodingRowState *row) {
+  const int row_idx = row->sb_row;
+  const int w = row_idx >> 6;
+  const uint64_t bit = (uint64_t)1 << (row_idx & 63);
+  const uint64_t old =
+      __atomic_fetch_or(&ts->ready_bits[w], bit, __ATOMIC_ACQ_REL);
+  return (old & bit) == 0;
+}
+
+static AVM_INLINE void row_mt_clear_ready(RowMtTileSched *ts, int row_idx) {
+  const int w = row_idx >> 6;
+  const uint64_t bit = (uint64_t)1 << (row_idx & 63);
+  __atomic_fetch_and(&ts->ready_bits[w], ~bit, __ATOMIC_ACQ_REL);
+}
+
+#if CONFIG_MULTITHREAD
+static void row_mt_sched_signal(RowMtCodingSched *sched) {
+  if (__atomic_load_n(&sched->idle_waiters, __ATOMIC_SEQ_CST) == 0) return;
+  pthread_mutex_lock(&sched->wait_mutex);
+  pthread_cond_broadcast(&sched->wait_cond);
+  pthread_mutex_unlock(&sched->wait_mutex);
+}
+#else
+static void row_mt_sched_signal(RowMtCodingSched *sched) { (void)sched; }
+#endif
+
+static void row_mt_launch_pending(RowMtCodingSched *sched, int max_launch) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  while (max_launch > 0) {
+    uint64_t pending = __atomic_load_n(&sched->pending_mask, __ATOMIC_ACQUIRE);
+    if (!pending) break;
+    const int id = __builtin_ctzll(pending);
+    const uint64_t bit = (uint64_t)1 << id;
+    if (!__atomic_compare_exchange_n(&sched->pending_mask, &pending,
+                                     pending & ~bit, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+      continue;
+    AVxWorker *const worker = &sched->mt_info->workers[id];
+    worker->data2 = sched;
+    worker->had_error = 0;
+    __atomic_fetch_or(&sched->launched_mask, bit, __ATOMIC_RELEASE);
+    winterface->launch(worker);
+    max_launch--;
+  }
+}
+
+// Non-destructive check used under the wait lock so a readiness update that
+// races with the failed claim either is observed here or wakes us afterwards.
+static int row_mt_has_work(RowMtCodingSched *sched, int thread_id) {
+  if (__atomic_load_n(&sched->unfinished_rows, __ATOMIC_ACQUIRE) <= 0)
+    return 0;
+  const int home = sched->erm->thread_id_to_tile_id[thread_id] >= 0
+                       ? sched->erm->thread_id_to_tile_id[thread_id]
+                       : thread_id % sched->num_tiles;
+  const int words = sched->busy_words;
+  for (int step = 0; step <= words; ++step) {
+    int tile_id;
+    if (step == 0) {
+      tile_id = home;
+    } else {
+      const int w = ((thread_id % words) + step - 1) % words;
+      uint64_t bits =
+          __atomic_load_n(&sched->busy_tiles[w], __ATOMIC_ACQUIRE);
+      if (!bits) continue;
+      const int b = __builtin_ctzll(bits);
+      tile_id = w * 64 + b;
+      if (tile_id >= sched->num_tiles) continue;
+    }
+    if (tile_id < 0 || tile_id >= sched->num_tiles) continue;
+    RowMtTileSched *const ts = &sched->tiles[tile_id];
+    for (int w = 0; w < sched->ready_words; ++w) {
+      if (__atomic_load_n(&ts->ready_bits[w], __ATOMIC_ACQUIRE) != 0)
+        return 1;
+    }
+    uint64_t packed = __atomic_load_n(&ts->cursor_active, __ATOMIC_ACQUIRE);
+    const int next_row = (int)(packed >> 32);
+    const int active = (int)(uint32_t)packed;
+    if (next_row < ts->rows && active < ts->capacity &&
+        row_mt_tile_row_start_ready(sched->cpi, tile_id, next_row))
+      return 1;
+  }
+  return 0;
+}
+
+static void row_mt_sched_wait(RowMtCodingSched *sched, int thread_id) {
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&sched->wait_mutex);
+  __atomic_fetch_add(&sched->idle_waiters, 1, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&sched->unfinished_rows, __ATOMIC_SEQ_CST) > 0 &&
+         !__atomic_load_n(&sched->abort, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&sched->erm->row_mt_exit, __ATOMIC_ACQUIRE) &&
+         !row_mt_has_work(sched, thread_id)) {
+    pthread_cond_wait(&sched->wait_cond, &sched->wait_mutex);
+  }
+  __atomic_fetch_sub(&sched->idle_waiters, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&sched->wait_mutex);
+#else
+  (void)sched;
+  (void)thread_id;
+#endif
+}
+
+static RowMtCodingRowState *row_mt_claim_ready_row(RowMtCodingSched *sched,
+                                                   int tile_id,
+                                                   int thread_id) {
+  RowMtTileSched *const ts = &sched->tiles[tile_id];
+  TileDataEnc *const tile = &sched->cpi->tile_data[tile_id];
+  for (int w = 0; w < sched->ready_words; ++w) {
+    uint64_t bits = __atomic_load_n(&ts->ready_bits[w], __ATOMIC_ACQUIRE);
+    while (bits) {
+      const int b = __builtin_ctzll(bits);
+      bits &= bits - 1;
+      const int row_idx = w * 64 + b;
+      if (row_idx >= ts->rows) continue;
+      RowMtCodingRowState *const row = &tile->row_coding_states[row_idx];
+      if (__atomic_load_n(&row->state, __ATOMIC_ACQUIRE) != 1) {
+        row_mt_clear_ready(ts, row_idx);
+        continue;
+      }
+      const int col = __atomic_load_n(&row->next_sb_col, __ATOMIC_RELAXED);
+      if (col >= row->sb_cols || !row_mt_col_ready(sched->cpi, row, col)) {
+        row_mt_clear_ready(ts, row_idx);
+        continue;
+      }
+      int expected = -1;
+      if (__atomic_compare_exchange_n(&row->owner, &expected, thread_id, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        row_mt_clear_ready(ts, row_idx);
+        if (__atomic_load_n(&row->state, __ATOMIC_ACQUIRE) != 1) {
+          __atomic_store_n(&row->owner, -1, __ATOMIC_RELEASE);
+          continue;
+        }
+        if (!row_mt_col_ready(sched->cpi, row,
+                              __atomic_load_n(&row->next_sb_col,
+                                              __ATOMIC_RELAXED))) {
+          __atomic_store_n(&row->owner, -1, __ATOMIC_RELEASE);
+          continue;
+        }
+        return row;
+      }
+    }
+  }
+  return NULL;
+}
+
+static RowMtCodingRowState *row_mt_claim_new_row(RowMtCodingSched *sched,
+                                                 int tile_id, int thread_id) {
+  AV2_COMP *const cpi = sched->cpi;
+  RowMtTileSched *const ts = &sched->tiles[tile_id];
+  TileDataEnc *const tile = &cpi->tile_data[tile_id];
+  for (;;) {
+    uint64_t packed = __atomic_load_n(&ts->cursor_active, __ATOMIC_ACQUIRE);
+    const int next_row = (int)(packed >> 32);
+    const int active = (int)(uint32_t)packed;
+    if (next_row >= ts->rows || active >= ts->capacity) return NULL;
+    if (!row_mt_tile_row_start_ready(cpi, tile_id, next_row)) return NULL;
+    const int slot = row_tctx_pop(sched->erm);
+    if (slot < 0) return NULL;
+    const uint64_t desired = row_mt_pack_cursor(next_row + 1, active + 1);
+    if (!__atomic_compare_exchange_n(&ts->cursor_active, &packed, desired, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      row_tctx_push(sched->erm, slot);
+      continue;
+    }
+    RowMtCodingRowState *const row = &tile->row_coding_states[next_row];
+    const TileInfo *const tile_info = &tile->tile_info;
+    row->tile_index = tile_id;
+    row->sb_row = next_row;
+    row->mi_row = tile_info->mi_row_start + next_row * cpi->common.mib_size;
+    row->next_sb_col = 0;
+    row->state = 1;
+    row->owner = thread_id;
+    row->ready = 0;
+    row->started = 0;
+    row->tctx_slot = slot;
+    row->tctx = &sched->erm->row_tctx_pool[slot];
+    row->compute_ticks = 0;
+    row->wait_ticks = 0;
+    __atomic_store_n(&row->state, 1, __ATOMIC_RELEASE);
+    av2_row_mt_init_row_state(cpi, row);
+    return row;
+  }
+}
+
+static RowMtCodingRowState *row_mt_try_claim_tile(RowMtCodingSched *sched,
+                                                  int tile_id,
+                                                  int thread_id) {
+  if (tile_id < 0 || tile_id >= sched->num_tiles) return NULL;
+  RowMtCodingRowState *row =
+      row_mt_claim_ready_row(sched, tile_id, thread_id);
+  if (row != NULL) return row;
+  return row_mt_claim_new_row(sched, tile_id, thread_id);
+}
+
+static RowMtCodingRowState *row_mt_claim_span(RowMtCodingSched *sched,
+                                              int thread_id) {
+  if (__atomic_load_n(&sched->unfinished_rows, __ATOMIC_ACQUIRE) <= 0)
+    return NULL;
+  const int home = sched->erm->thread_id_to_tile_id[thread_id] >= 0
+                       ? sched->erm->thread_id_to_tile_id[thread_id]
+                       : thread_id % sched->num_tiles;
+  RowMtCodingRowState *row = row_mt_try_claim_tile(sched, home, thread_id);
+  if (row != NULL) return row;
+  const int words = sched->busy_words;
+  for (int step = 0; step < words; ++step) {
+    const int w = ((thread_id % words) + step) % words;
+    uint64_t bits = __atomic_load_n(&sched->busy_tiles[w], __ATOMIC_ACQUIRE);
+    while (bits) {
+      const int b = __builtin_ctzll(bits);
+      bits &= bits - 1;
+      const int tile_id = w * 64 + b;
+      if (tile_id >= sched->num_tiles) continue;
+      row = row_mt_try_claim_tile(sched, tile_id, thread_id);
+      if (row != NULL) return row;
+    }
+  }
+  return row_mt_try_claim_tile(sched, home, thread_id);
+}
+
+static void row_mt_finish_row(RowMtCodingSched *sched,
+                              RowMtCodingRowState *row) {
+  const int tile_id = row->tile_index;
+  RowMtTileSched *const ts = &sched->tiles[tile_id];
+  __atomic_store_n(&row->state, 2, __ATOMIC_RELEASE);
+  __atomic_store_n(&row->owner, -1, __ATOMIC_RELEASE);
+  row_tctx_push(sched->erm, row->tctx_slot);
+  row->tctx = NULL;
+  row->tctx_slot = -1;
+  uint64_t packed = __atomic_load_n(&ts->cursor_active, __ATOMIC_ACQUIRE);
+  for (;;) {
+    const int next_row = (int)(packed >> 32);
+    const int active = (int)(uint32_t)packed;
+    const uint64_t desired =
+        row_mt_pack_cursor(next_row, AVMMAX(0, active - 1));
+    if (__atomic_compare_exchange_n(&ts->cursor_active, &packed, desired, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      break;
+  }
+  if (__atomic_sub_fetch(&ts->unfinished, 1, __ATOMIC_ACQ_REL) == 0) {
+    const int w = tile_id >> 6;
+    const uint64_t bit = (uint64_t)1 << (tile_id & 63);
+    __atomic_fetch_and(&sched->busy_tiles[w], ~bit, __ATOMIC_ACQ_REL);
+  }
+  __atomic_sub_fetch(&sched->unfinished_rows, 1, __ATOMIC_ACQ_REL);
+  row_mt_sched_signal(sched);
+}
+
+static void row_mt_release_row(RowMtCodingSched *sched,
+                               RowMtCodingRowState *row) {
+  const int tile_id = row->tile_index;
+  RowMtTileSched *const ts = &sched->tiles[tile_id];
+  __atomic_store_n(&row->owner, -1, __ATOMIC_RELEASE);
+  if (row->next_sb_col < row->sb_cols &&
+      row_mt_col_ready(sched->cpi, row, row->next_sb_col)) {
+    if (row_mt_mark_ready(ts, row)) row_mt_sched_signal(sched);
+  }
+}
+
+void av2_row_mt_sched_notify_progress(AV2_COMP *cpi, int tile_index,
+                                      int sb_row) {
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  RowMtCodingSched *const sched = (RowMtCodingSched *)erm->coding_sched;
+  if (sched == NULL || tile_index < 0 ||
+      tile_index >= sched->num_tiles)
+    return;
+  RowMtTileSched *const ts = &sched->tiles[tile_index];
+  TileDataEnc *const tile = &cpi->tile_data[tile_index];
+  int wake = 0;
+  int activate = 0;
+  const int next_r = sb_row + 1;
+  if (next_r < ts->rows) {
+    RowMtCodingRowState *const nrow = &tile->row_coding_states[next_r];
+    if (__atomic_load_n(&nrow->state, __ATOMIC_ACQUIRE) == 1 &&
+        __atomic_load_n(&nrow->owner, __ATOMIC_ACQUIRE) < 0) {
+      const int col =
+          __atomic_load_n(&nrow->next_sb_col, __ATOMIC_RELAXED);
+      if (col < nrow->sb_cols && row_mt_col_ready(cpi, nrow, col)) {
+        if (row_mt_mark_ready(ts, nrow)) wake = 1;
+        activate = 1;
+      }
+    }
+    const uint64_t packed =
+        __atomic_load_n(&ts->cursor_active, __ATOMIC_ACQUIRE);
+    if ((int)(packed >> 32) == next_r &&
+        row_mt_tile_row_start_ready(cpi, tile_index, next_r)) {
+      wake = 1;
+      activate = 1;
+    }
+  }
+  if (wake) row_mt_sched_signal(sched);
+  if (activate) row_mt_launch_pending(sched, 1);
+}
+
+void av2_row_mt_sched_abort(AV2_COMP *cpi) {
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  RowMtCodingSched *const sched = (RowMtCodingSched *)erm->coding_sched;
+  if (sched == NULL) return;
+  __atomic_store_n(&sched->abort, 1, __ATOMIC_RELEASE);
+  row_mt_sched_signal(sched);
+}
+
 static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   EncWorkerData *const thread_data = (EncWorkerData *)arg1;
   AV2_COMP *const cpi = thread_data->cpi;
-  int thread_id = thread_data->thread_id;
+  const int thread_id = thread_data->thread_id;
   AV2EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
-#if CONFIG_MULTITHREAD
-  pthread_mutex_t *enc_row_mt_mutex_ = enc_row_mt->mutex_;
-#endif
-  RowMtCodingDispatch *const dispatch = (RowMtCodingDispatch *)unused;
+  RowMtCodingSched *const sched = (RowMtCodingSched *)unused;
 
   EncWorkerSideState *const worker_side =
       enc_worker_side_state(&cpi->mt_info, thread_id);
@@ -1279,9 +1859,6 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   MACROBLOCKD *const xd = &thread_data->td->mb.e_mbd;
   xd->error_info = error_info;
 
-  // The jmp_buf is valid only for the duration of the function that calls
-  // setjmp(). Therefore, this function must reset the 'setjmp' field to 0
-  // before it returns.
   if (setjmp(error_info->jmp)) {
     error_info->setjmp = 0;
     row_mt_qos_finish_row();
@@ -1289,6 +1866,7 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     __atomic_store_n(&enc_row_mt->row_mt_exit, true, __ATOMIC_RELEASE);
 #endif
     set_encoding_done(cpi);
+    av2_row_mt_sched_abort(cpi);
     av2_free_pc_tree_recursive(thread_data->td->pc_root,
                                av2_num_planes(&cpi->common), 0, 0);
     thread_data->td->pc_root = NULL;
@@ -1296,59 +1874,20 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
   }
   error_info->setjmp = 1;
 
-  AV2_COMMON *const cm = &cpi->common;
-  int cur_tile_id = enc_row_mt->thread_id_to_tile_id[thread_id];
-
-  assert(cur_tile_id != -1);
-
-  if (cpi->sf.rt_sf.use_nonrd_partition) {
-    thread_data->td->pc_root = av2_alloc_pc_tree_node(
-        SHARED_PART, 0, 0, cm->sb_size, cm->sb_size, NULL, PARTITION_NONE, 0, 1,
-        cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
-  }
-
-  if (cm->tiles.cols * cm->tiles.rows == 1) {
-    // A single tile needs no cross-tile selection: workers reserve SB rows
-    // with one relaxed fetch-add instead of serializing on the job mutex.
-    // Each worker stops after at most one claim past the end; the caller
-    // normalizes the cursor and active count after join.
+  if (sched == NULL) {
+    // Defensive serial fallback: run all rows of the single tile directly.
+    AV2_COMMON *const cm = &cpi->common;
     TileDataEnc *const this_tile = &cpi->tile_data[0];
-    AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
     const TileInfo *const tile_info = &this_tile->tile_info;
-    const int mi_row_end = tile_info->mi_row_end;
-    const int mib_size = cm->mib_size;
-    int reserved_mi_row = -1;
-    if (dispatch != NULL && dispatch->has_first_job[thread_id])
-      reserved_mi_row = dispatch->first_mi_row[thread_id];
-    for (;;) {
-      if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) break;
-      int current_mi_row;
-      int claimed_ticket = 0;
-      if (reserved_mi_row >= 0) {
-        current_mi_row = reserved_mi_row;
-        reserved_mi_row = -1;
-      } else {
-        if (__atomic_load_n(&row_mt_sync->next_mi_row, __ATOMIC_RELAXED) >=
-            mi_row_end)
-          break;
-        current_mi_row = __atomic_fetch_add(
-            &row_mt_sync->next_mi_row, mib_size, __ATOMIC_RELAXED);
-        if (current_mi_row >= mi_row_end) break;
-        assert(current_mi_row >= tile_info->mi_row_start);
-        __atomic_fetch_add(&row_mt_sync->num_threads_working, 1,
-                           __ATOMIC_RELAXED);
-        claimed_ticket = 1;
-      }
-      if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
-        if (claimed_ticket)
-          __atomic_fetch_sub(&row_mt_sync->num_threads_working, 1,
-                             __ATOMIC_RELAXED);
-        break;
-      }
-      encode_row_mt_row(cpi, thread_data->td, this_tile, current_mi_row);
-      __atomic_fetch_sub(&row_mt_sync->num_threads_working, 1,
-                         __ATOMIC_RELAXED);
+    if (cpi->sf.rt_sf.use_nonrd_partition) {
+      thread_data->td->pc_root = av2_alloc_pc_tree_node(
+          SHARED_PART, 0, 0, cm->sb_size, cm->sb_size, NULL, PARTITION_NONE,
+          0, 1, cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
     }
+    for (int current_mi_row = tile_info->mi_row_start;
+         current_mi_row < tile_info->mi_row_end;
+         current_mi_row += cm->mib_size)
+      encode_row_mt_row(cpi, thread_data->td, this_tile, current_mi_row);
     av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,
                                0);
     thread_data->td->pc_root = NULL;
@@ -1356,84 +1895,49 @@ static int enc_row_mt_worker_hook(void *arg1, void *unused) {
     return 1;
   }
 
-  int end_of_frame = 0;
-  bool row_mt_exit = false;
-  int completed_tile_id = -1;
-  int preassigned_pending =
-      dispatch != NULL && dispatch->has_first_job[thread_id] ? 1 : 0;
+  enc_worker_apply_setup(cpi, thread_data);
+  AV2_COMMON *const cm = &cpi->common;
+  if (cpi->sf.rt_sf.use_nonrd_partition) {
+    thread_data->td->pc_root = av2_alloc_pc_tree_node(
+        SHARED_PART, 0, 0, cm->sb_size, cm->sb_size, NULL, PARTITION_NONE, 0, 1,
+        cm->seq_params.subsampling_x, cm->seq_params.subsampling_y);
+  }
 
-  while (1) {
-    int current_mi_row = -1;
-    if (preassigned_pending) {
-      preassigned_pending = 0;
-      row_mt_exit =
-          __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
-      if (!row_mt_exit) {
-        cur_tile_id = dispatch->first_tile_id[thread_id];
-        current_mi_row = dispatch->first_mi_row[thread_id];
-      }
-    } else {
-#if CONFIG_MULTITHREAD
-      pthread_mutex_lock(enc_row_mt_mutex_);
-#endif
-      // Retire the row just encoded and claim the next one in one critical
-      // section, preserving the same job-selection order and exit predicates.
-      if (completed_tile_id >= 0) {
-        cpi->tile_data[completed_tile_id].row_mt_sync.num_threads_working--;
-        completed_tile_id = -1;
-      }
-      row_mt_exit =
-          __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE);
-      if (!row_mt_exit) {
-        TileDataEnc *const home = &cpi->tile_data[cur_tile_id];
-        if (home->row_mt_sync.next_mi_row < home->tile_info.mi_row_end) {
-          if (row_mt_tile_first_sb_ready(cm, home)) {
-            if (get_next_job(home, &current_mi_row, cm->mib_size))
-              row_mt_retire_tile_if_exhausted(dispatch, cur_tile_id, home);
-          } else {
-            // The home row's first SB is still blocked. Consult the cross-tile
-            // runnable chooser before waiting on it, and allow a producer to
-            // run if no alternative row is immediately available.
-            int frame_done = 0;
-            int chosen_tile = cur_tile_id;
-            int chosen_mi_row = -1;
-            switch_tile_and_get_next_job_dispatch(
-                cm, cpi->tile_data, &chosen_tile, &chosen_mi_row, &frame_done,
-                0, dispatch);
-            if (frame_done) {
-              if (get_next_job(home, &current_mi_row, cm->mib_size))
-                row_mt_retire_tile_if_exhausted(dispatch, cur_tile_id, home);
-            } else {
-              cur_tile_id = chosen_tile;
-              current_mi_row = chosen_mi_row;
-            }
-          }
-        } else {
-          // No jobs are available for the current tile. Query for the status
-          // of other tiles and get the next job if available.
-          switch_tile_and_get_next_job_dispatch(
-              cm, cpi->tile_data, &cur_tile_id, &current_mi_row, &end_of_frame,
-              0, dispatch);
-        }
-      }
-#if CONFIG_MULTITHREAD
-      pthread_mutex_unlock(enc_row_mt_mutex_);
-#endif
+  int aborted = 0;
+  for (;;) {
+    if (__atomic_load_n(&sched->abort, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
+      aborted = 1;
+      break;
     }
-    // When row_mt_exit is set to true, other workers need not pursue any
-    // further jobs.
-    if (row_mt_exit) return 1;
-
-    if (end_of_frame == 1) break;
-
-    TileDataEnc *const this_tile = &cpi->tile_data[cur_tile_id];
-    encode_row_mt_row(cpi, thread_data->td, this_tile, current_mi_row);
-    completed_tile_id = cur_tile_id;
+    RowMtCodingRowState *const row = row_mt_claim_span(sched, thread_id);
+    if (row == NULL) {
+      if (__atomic_load_n(&sched->unfinished_rows, __ATOMIC_ACQUIRE) <= 0) {
+        row_mt_launch_pending(sched, sched->num_workers);
+        break;
+      }
+      row_mt_sched_wait(sched, thread_id);
+      continue;
+    }
+    const int64_t t0 = row_mt_clock_ns();
+    const int res = av2_row_mt_encode_span(cpi, thread_data->td, row,
+                                           sched->span_budget);
+    row->compute_ticks += row_mt_clock_ns() - t0;
+    if (res == ROW_MT_SPAN_DONE) {
+      row_mt_finish_row(sched, row);
+    } else if (res == ROW_MT_SPAN_MORE) {
+      row_mt_release_row(sched, row);
+    } else {
+      __atomic_store_n(&row->owner, -1, __ATOMIC_RELEASE);
+      aborted = 1;
+      break;
+    }
   }
 
   av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,
                              0);
   thread_data->td->pc_root = NULL;
+  if (!aborted) enc_worker_publish_retirement(cpi, thread_data);
   error_info->setjmp = 0;
   return 1;
 }
@@ -1462,6 +1966,7 @@ static int enc_worker_hook(void *arg1, void *arg2) {
     return 0;
   }
   error_info->setjmp = 1;
+  enc_worker_apply_setup(cpi, thread_data);
 
   if (cpi->sf.rt_sf.use_nonrd_partition) {
     thread_data->td->pc_root = av2_alloc_pc_tree_node(
@@ -1490,7 +1995,10 @@ static int enc_worker_hook(void *arg1, void *arg2) {
     reset_row_mv_banks(&thread_data->td->mb.e_mbd.ref_mv_bank,
                        &thread_data->td->mb.e_mbd.warp_param_bank);
     thread_data->td->mb.e_mbd.tile_ctx = &this_tile->tctx;
+    const int64_t tile_t0 = row_mt_clock_ns();
     av2_encode_tile(cpi, thread_data->td, tile_row, tile_col);
+    if (t < MAX_TILE_ROWS * MAX_TILE_COLS)
+      cpi->mt_info.enc_row_mt.tile_mt_elapsed[t] = row_mt_clock_ns() - tile_t0;
     worker_intrabc_used |= thread_data->td->intrabc_used;
     worker_deltaq_used |= thread_data->td->deltaq_used;
     worker_palette_pixels += thread_data->td->mb.palette_pixels;
@@ -1498,6 +2006,7 @@ static int enc_worker_hook(void *arg1, void *arg2) {
   thread_data->td->intrabc_used = worker_intrabc_used;
   thread_data->td->deltaq_used = worker_deltaq_used;
   thread_data->td->mb.palette_pixels = worker_palette_pixels;
+  enc_worker_publish_retirement(cpi, thread_data);
 
   av2_free_pc_tree_recursive(thread_data->td->pc_root, av2_num_planes(cm), 0,
                              0);
@@ -2178,6 +2687,156 @@ static AVM_INLINE void accumulate_frame_counts_workers(
   }
 }
 
+// R20: retiring worker counter reduction tree. Leaves are filled by workers
+// as they finish coding; a worker pairs ready sibling subtrees upward while
+// stragglers still run, so the controller folds one root after join.
+static void enc_retirement_setup(AV2_COMP *cpi, int num_workers) {
+  AV2_COMMON *const cm = &cpi->common;
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  if (num_workers < 1) num_workers = 1;
+  int base = 1;
+  while (base < num_workers) base <<= 1;
+  if (erm->retired_nodes == NULL || erm->retired_base < base) {
+    avm_free(erm->retired_nodes);
+    erm->retired_nodes = NULL;
+    const size_t bytes = (size_t)(2 * base) * sizeof(*erm->retired_nodes);
+    CHECK_MEM_ERROR(cm, erm->retired_nodes,
+                    (EncRetiredContrib *)avm_malloc(bytes));
+    memset(erm->retired_nodes, 0, bytes);
+    erm->retired_base = base;
+  } else {
+    memset(erm->retired_nodes, 0,
+           (size_t)(2 * erm->retired_base) * sizeof(*erm->retired_nodes));
+  }
+  EncRetiredContrib *const nodes = erm->retired_nodes;
+  base = erm->retired_base;
+  for (int i = num_workers; i < base; ++i)
+    nodes[base + i].state = 1;  // zero contribution leaf
+  for (int n = base - 1; n >= 1; --n) {
+    if (nodes[2 * n].state == 1 && nodes[2 * n + 1].state == 1)
+      nodes[n].state = 1;  // empty subtree ready with zero contribution
+  }
+  erm->retired_num_workers = num_workers;
+  erm->retired_active = 1;
+}
+
+static AVM_INLINE void combine_retired_contrib(EncRetiredContrib *dst,
+                                               const EncRetiredContrib *src) {
+  av2_accumulate_frame_counts(&dst->counts, &src->counts);
+  combine_rd_counts(&dst->rd_counts, &src->rd_counts);
+  dst->txb_split_count += src->txb_split_count;
+  dst->palette_pixels += src->palette_pixels;
+  dst->intrabc_used |= src->intrabc_used;
+  dst->deltaq_used |= src->deltaq_used;
+  dst->actual_num_seg1_blocks += src->actual_num_seg1_blocks;
+  dst->actual_num_seg2_blocks += src->actual_num_seg2_blocks;
+  dst->cnt_zeromv += src->cnt_zeromv;
+  dst->tx_search_count += src->tx_search_count;
+}
+
+static void enc_worker_publish_retirement(AV2_COMP *cpi,
+                                          EncWorkerData *worker_data) {
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  if (!erm->retired_active || erm->retired_nodes == NULL) return;
+  const int num_workers = erm->retired_num_workers;
+  const int id = worker_data->thread_id;
+  if (id < 0 || id >= num_workers) return;
+  const int base = erm->retired_base;
+  EncRetiredContrib *const nodes = erm->retired_nodes;
+  ThreadData *const td = worker_data->td;
+  const int aux = (id > 0 && td != &cpi->td);
+  EncRetiredContrib *const leaf = &nodes[base + id];
+  if (aux) {
+    memcpy(&leaf->counts, td->counts, sizeof(FRAME_COUNTS));
+    leaf->rd_counts = td->rd_counts;
+    leaf->txb_split_count = td->mb.txfm_search_info.txb_split_count;
+    leaf->actual_num_seg1_blocks = td->mb.actual_num_seg1_blocks;
+    leaf->actual_num_seg2_blocks = td->mb.actual_num_seg2_blocks;
+    leaf->cnt_zeromv = td->mb.cnt_zeromv;
+#if CONFIG_SPEED_STATS
+    leaf->tx_search_count = td->mb.txfm_search_info.tx_search_count;
+#else
+    leaf->tx_search_count = 0;
+#endif
+  } else {
+    memset(&leaf->counts, 0, sizeof(FRAME_COUNTS));
+    memset(&leaf->rd_counts, 0, sizeof(RD_COUNTS));
+    leaf->txb_split_count = 0;
+    leaf->actual_num_seg1_blocks = 0;
+    leaf->actual_num_seg2_blocks = 0;
+    leaf->cnt_zeromv = 0;
+    leaf->tx_search_count = 0;
+  }
+  leaf->palette_pixels = td->mb.palette_pixels;
+  leaf->intrabc_used = td->intrabc_used;
+  leaf->deltaq_used = td->deltaq_used;
+  __atomic_store_n(&leaf->state, 1, __ATOMIC_RELEASE);
+
+  int idx = base + id;
+  while (idx > 1) {
+    const int sib = idx ^ 1;
+    if (__atomic_load_n(&nodes[sib].state, __ATOMIC_ACQUIRE) != 1) break;
+    const int parent_idx = idx >> 1;
+    int zero = 0;
+    if (!__atomic_compare_exchange_n(&nodes[parent_idx].state, &zero, 3, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      break;
+    if (__atomic_load_n(&nodes[sib].state, __ATOMIC_ACQUIRE) != 1) {
+      __atomic_store_n(&nodes[parent_idx].state, 0, __ATOMIC_RELEASE);
+      break;
+    }
+    EncRetiredContrib *const parent = &nodes[parent_idx];
+    parent->counts = nodes[idx].counts;
+    parent->rd_counts = nodes[idx].rd_counts;
+    parent->txb_split_count = nodes[idx].txb_split_count;
+    parent->palette_pixels = nodes[idx].palette_pixels;
+    parent->intrabc_used = nodes[idx].intrabc_used;
+    parent->deltaq_used = nodes[idx].deltaq_used;
+    parent->actual_num_seg1_blocks = nodes[idx].actual_num_seg1_blocks;
+    parent->actual_num_seg2_blocks = nodes[idx].actual_num_seg2_blocks;
+    parent->cnt_zeromv = nodes[idx].cnt_zeromv;
+    parent->tx_search_count = nodes[idx].tx_search_count;
+    combine_retired_contrib(parent, &nodes[sib]);
+    __atomic_store_n(&nodes[idx].state, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&nodes[sib].state, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&parent->state, 1, __ATOMIC_RELEASE);
+    idx = parent_idx;
+  }
+}
+
+static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
+                                                       int num_workers);
+
+static AVM_INLINE void finalize_retired_enc_workers(AV2_COMP *cpi,
+                                                    int num_workers) {
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  if (!erm->retired_active || erm->retired_nodes == NULL) return;
+  EncRetiredContrib *const root = &erm->retired_nodes[1];
+  if (__atomic_load_n(&root->state, __ATOMIC_ACQUIRE) != 1) {
+    // Defensive fallback: fold directly from the still-live worker state with
+    // the legacy post-join reduction path.
+    erm->retired_active = 0;
+    accumulate_counters_enc_workers(cpi, num_workers);
+    return;
+  }
+  av2_accumulate_frame_counts(&cpi->counts, &root->counts);
+  combine_rd_counts(&cpi->td.rd_counts, &root->rd_counts);
+  cpi->td.mb.txfm_search_info.txb_split_count += root->txb_split_count;
+#if CONFIG_SPEED_STATS
+  cpi->td.mb.txfm_search_info.tx_search_count += root->tx_search_count;
+#endif
+  if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
+    cpi->td.mb.actual_num_seg1_blocks += root->actual_num_seg1_blocks;
+    cpi->td.mb.actual_num_seg2_blocks += root->actual_num_seg2_blocks;
+    cpi->td.mb.cnt_zeromv += root->cnt_zeromv;
+  }
+  cpi->palette_pixel_num += root->palette_pixels;
+  cpi->intrabc_used |= root->intrabc_used;
+  cpi->deltaq_used |= root->deltaq_used;
+  dealloc_inter_modes_info_data(&cpi->td.mb);
+  erm->retired_active = 0;
+}
+
 static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
                                                        int num_workers) {
   const FRAME_COUNTS *worker_counts[MAX_NUM_THREADS];
@@ -2214,6 +2873,7 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
 static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
                                                 const MvCosts *src,
                                                 MvSubpelPrecision fr_precision) {
+  (void)fr_precision;
   dst->errorperbit = src->errorperbit;
   dst->sadperbit = src->sadperbit;
   // nmv_joint_shell_cost is a pointer in the merged upstream layout. Share
@@ -2451,22 +3111,200 @@ static AVM_INLINE void ensure_opfl_scratch(AV2_COMP *cpi, ThreadData *td) {
   }
 }
 
+// R19: apply the frozen per-frame seed to a worker on its owning thread.
+static void enc_worker_apply_setup(AV2_COMP *cpi, EncWorkerData *worker_data) {
+  if (!worker_data->setup_pending) return;
+  worker_data->setup_pending = 0;
+  const int i = worker_data->thread_id;
+  ThreadData *const td = worker_data->td;
+  if (i == 0 || td == &cpi->td) return;
+  AV2_COMMON *const cm = &cpi->common;
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  const EncWorkerSetup *const setup = &erm->worker_setup;
+  const MACROBLOCK *const seed_mb = erm->worker_seed_mb;
+  assert(setup->valid && seed_mb != NULL);
+
+  InterModesInfo *const worker_inter_modes_info = td->mb.inter_modes_info;
+  copy_enc_worker_mb(&td->mb, seed_mb, cm);
+  av2_bind_dv_costs(&td->mb.mv_costs, &td->mb.dv_costs);
+  td->rd_counts = erm->worker_seed_rd_counts;
+  for (int x = 0; x < 2; x++)
+    td->mb.intrabc_hash_info.hash_value_buffer[x] = td->hash_value_buffer[x];
+  td->mb.mbmi_ext = td->mbmi_ext;
+  td->mb.inter_modes_info = worker_inter_modes_info;
+
+  if (setup->cost_upd_mv != COST_UPD_OFF && td->nmv_joint_shell_cost != NULL) {
+    td->mb.mv_costs.nmv_joint_shell_cost = td->nmv_joint_shell_cost;
+    if (setup->cost_upd_mv == COST_UPD_TILE &&
+        erm->worker_seed_nmv != NULL) {
+      const int mb_precision_set =
+          av2_get_mv_precision_set(setup->fr_mv_precision);
+      const PRECISION_SET *const precision_def =
+          &av2_mv_precision_sets[mb_precision_set];
+      for (int p = 0; p < precision_def->num_precisions; ++p) {
+        const MvSubpelPrecision prec = precision_def->precision[p];
+        memcpy(td->nmv_joint_shell_cost[prec],
+               erm->worker_seed_nmv[prec],
+               sizeof(*td->nmv_joint_shell_cost));
+      }
+    }
+    av2_zero(td->mb.mv_costs.dv_joint_shell_cost);
+    if (setup->allow_intrabc && td->dv_joint_shell_cost != NULL) {
+      for (int p = 0; p < av2_intraBc_precision_sets.num_precisions; ++p) {
+        const MvSubpelPrecision prec =
+            av2_intraBc_precision_sets.precision[p];
+        td->mb.mv_costs.dv_joint_shell_cost[prec] =
+            &td->dv_joint_shell_cost[prec][0];
+        if (setup->cost_upd_mv == COST_UPD_TILE &&
+            erm->worker_seed_dv != NULL) {
+          memcpy(td->dv_joint_shell_cost[prec],
+                 &erm->worker_seed_dv[prec][0],
+                 sizeof(*td->dv_joint_shell_cost));
+        }
+      }
+    } else {
+      td->mb.dv_costs.dv_joint_shell_cost = NULL;
+    }
+  }
+
+  td->mb.palette_pixels = 0;
+  td->intrabc_used = 0;
+  td->deltaq_used = 0;
+  if (setup->cyclic_refresh)
+    av2_init_cyclic_refresh_counters(&td->mb);
+
+  if (worker_inter_modes_info != NULL) worker_inter_modes_info->num = 0;
+
+  if (setup->zero_counts)
+    memset(td->counts, 0, sizeof(*td->counts));
+  else
+    memcpy(td->counts, &setup->seed_counts, sizeof(*td->counts));
+
+  if (setup->need_opfl_scratch) td->mb.opfl_vxy_bufs = td->opfl_vxy_bufs;
+  av2_bind_plane_scratch_bufs(td);
+  td->mb.winner_mode_stats = td->winner_mode_stats;
+  if (erm->worker_seed_winner_stats != NULL)
+    memcpy(td->winner_mode_stats, erm->worker_seed_winner_stats,
+           MAX_WINNER_MODE_COUNT * sizeof(*td->winner_mode_stats));
+  td->mb.txfm_search_info.mb_rd_record = td->mb_rd_record;
+  td->mb.txfm_search_info.mb_rd_record->index_start = 0;
+  td->mb.txfm_search_info.mb_rd_record->num = 0;
+  if (setup->use_tx_result_cache) {
+    td->mb.txfm_search_info.tx_result_cache = td->tx_result_cache;
+  } else {
+    td->mb.txfm_search_info.tx_result_cache = NULL;
+  }
+  td->mb.palette_buffer = td->palette_buffer;
+  td->mb.comp_rd_buffer = td->comp_rd_buffer;
+  td->mb.tmp_conv_dst = td->tmp_conv_dst;
+  td->mb.upsample_pred = td->upsample_pred;
+  td->mb.coef_info = td->coef_info;
+  td->mb.dqcoeff_buf = td->dqcoeff_buf;
+  td->mb.opfl_vxy_bufs = td->opfl_vxy_bufs;
+  td->mb.opfl_gxy_bufs = td->opfl_gxy_bufs;
+  td->mb.opfl_dst_bufs = td->opfl_dst_bufs;
+  td->mb.tmp_pred_bufs = td->tmp_pred_bufs;
+  td->mb.cctx_scratch = td->cctx_scratch;
+  td->mb.cctx_recon = td->cctx_recon;
+  td->mb.omvs_scratch = td->omvs_scratch;
+  td->mb.resi_stat_eobs = td->resi_stat_eobs;
+  td->mb.resi_stat_bobs = td->resi_stat_bobs;
+  td->mb.resi_stat_txb_entropy_ctx = td->resi_stat_txb_entropy_ctx;
+  td->mb.e_mbd.tmp_conv_dst = td->mb.tmp_conv_dst;
+  td->mb.e_mbd.tmp_upsample_pred = td->mb.upsample_pred;
+  td->mb.joint_mvd_pred.buf = td->joint_mvd_pred_buf;
+  td->mb.joint_mvd_pred.num_filled = 0;
+  td->mb.e_mbd.opfl_vxy_bufs = td->mb.opfl_vxy_bufs;
+  td->mb.e_mbd.opfl_gxy_bufs = td->mb.opfl_gxy_bufs;
+  td->mb.e_mbd.opfl_dst_bufs = td->mb.opfl_dst_bufs;
+  td->mb.tip_unit_hooks = NULL;
+  av2_zero(td->mb.e_mbd.ref_mv_bank);
+  av2_zero(td->mb.e_mbd.warp_param_bank);
+}
+
+static AVM_INLINE void freeze_worker_seed(AV2_COMP *cpi,
+                                          const EncWorkerSetup *setup) {
+  AV2_COMMON *const cm = &cpi->common;
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  if (erm->worker_seed_mb == NULL) {
+    CHECK_MEM_ERROR(cm, erm->worker_seed_mb,
+                    (MACROBLOCK *)avm_memalign(
+                        32, sizeof(*erm->worker_seed_mb)));
+  }
+  if (erm->worker_seed_winner_stats == NULL) {
+    CHECK_MEM_ERROR(cm, erm->worker_seed_winner_stats,
+                    (WinnerModeStats *)avm_malloc(
+                        MAX_WINNER_MODE_COUNT *
+                        sizeof(*erm->worker_seed_winner_stats)));
+  }
+  copy_enc_worker_mb(erm->worker_seed_mb, &cpi->td.mb, cm);
+  erm->worker_seed_rd_counts = cpi->td.rd_counts;
+  if (cpi->td.winner_mode_stats != NULL) {
+    memcpy(erm->worker_seed_winner_stats, cpi->td.winner_mode_stats,
+           MAX_WINNER_MODE_COUNT * sizeof(*erm->worker_seed_winner_stats));
+  } else {
+    memset(erm->worker_seed_winner_stats, 0,
+           MAX_WINNER_MODE_COUNT * sizeof(*erm->worker_seed_winner_stats));
+  }
+  if (setup->cost_upd_mv != COST_UPD_OFF &&
+      setup->cost_upd_mv == COST_UPD_TILE) {
+    if (erm->worker_seed_nmv == NULL) {
+      CHECK_MEM_ERROR(cm, erm->worker_seed_nmv,
+                      (MvJointShellCost *)avm_malloc(
+                          NUM_MV_PRECISIONS * sizeof(*erm->worker_seed_nmv)));
+    }
+    if (setup->allow_intrabc && erm->worker_seed_dv == NULL) {
+      CHECK_MEM_ERROR(cm, erm->worker_seed_dv,
+                      (MvJointShellCost *)avm_malloc(
+                          NUM_MV_PRECISIONS * sizeof(*erm->worker_seed_dv)));
+    }
+    const int mb_precision_set =
+        av2_get_mv_precision_set(setup->fr_mv_precision);
+    const PRECISION_SET *const precision_def =
+        &av2_mv_precision_sets[mb_precision_set];
+    for (int p = 0; p < precision_def->num_precisions; ++p) {
+      const MvSubpelPrecision prec = precision_def->precision[p];
+      memcpy(erm->worker_seed_nmv[prec], cpi->td.nmv_joint_shell_cost[prec],
+             sizeof(*erm->worker_seed_nmv));
+    }
+    if (setup->allow_intrabc) {
+      for (int p = 0; p < av2_intraBc_precision_sets.num_precisions; ++p) {
+        const MvSubpelPrecision prec =
+            av2_intraBc_precision_sets.precision[p];
+        memcpy(&erm->worker_seed_dv[prec][0],
+               cpi->td.dv_joint_shell_cost[prec],
+               sizeof(erm->worker_seed_dv[0]));
+      }
+    }
+  }
+  erm->worker_setup = *setup;
+  erm->worker_setup.version = ++erm->worker_seed_version;
+  erm->worker_setup.valid = 1;
+}
+
 static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
                                            int num_workers) {
   AV2_COMMON *const cm = &cpi->common;
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   const int zero_counts = frame_counts_are_zero(&cpi->counts);
   const int need_opfl_scratch = enc_worker_needs_opfl_scratch(cpi);
-  AVxWorkerHook deferred_hook = NULL;
-  if (zero_counts) {
-    if (hook == enc_worker_hook)
-      deferred_hook = enc_worker_hook_deferred_counts;
-    else if (hook == enc_row_mt_worker_hook)
-      deferred_hook = enc_row_mt_worker_hook_deferred_counts;
-  }
+
+  EncWorkerSetup setup;
+  memset(&setup, 0, sizeof(setup));
+  setup.zero_counts = zero_counts;
+  setup.need_opfl_scratch = need_opfl_scratch;
+  setup.use_tx_result_cache = cpi->sf.tx_sf.use_tx_result_cache;
+  setup.cost_upd_mv = cpi->oxcf.cost_upd_freq.mv;
+  setup.allow_intrabc = cm->features.allow_intrabc;
+  setup.cyclic_refresh = cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ;
+  setup.fr_mv_precision = cm->features.fr_mv_precision;
+  if (!zero_counts) setup.seed_counts = cpi->counts;
+  freeze_worker_seed(cpi, &setup);
+
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
+    ThreadData *const td = thread_data->td;
 
     worker->hook = hook;
     worker->data1 = thread_data;
@@ -2477,161 +3315,61 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td = &cpi->td;
     }
 
-    thread_data->td->intrabc_used = 0;
-    thread_data->td->deltaq_used = 0;
-
-    // Before encoding a frame, copy the thread data from cpi.
-    if (thread_data->td != &cpi->td) {
-      // Keep the worker's inter-mode list resident across frames: it is large
-      // (~1.4 MB) and each worker owns its own buffer.
-      InterModesInfo *const worker_inter_modes_info =
-          thread_data->td->mb.inter_modes_info;
-      copy_enc_worker_mb(&thread_data->td->mb, &cpi->td.mb, cm);
-      av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
-                        &thread_data->td->mb.dv_costs);
-      thread_data->td->rd_counts = cpi->td.rd_counts;
-
-      for (int x = 0; x < 2; x++) {
-        // av2_get_block_hash_value() writes every entry it reads, so the
-        // worker scratch buffers are write-only state: bind them directly.
-        thread_data->td->mb.intrabc_hash_info.hash_value_buffer[x] =
-            thread_data->td->hash_value_buffer[x];
+    if (i == 0 || td == &cpi->td) {
+      thread_data->setup_pending = 0;
+      ThreadData *const primary = &cpi->td;
+      primary->intrabc_used = 0;
+      primary->deltaq_used = 0;
+      primary->mb.palette_pixels = 0;
+      if (setup.cyclic_refresh) av2_init_cyclic_refresh_counters(&primary->mb);
+      alloc_inter_modes_info_data(cm, &primary->mb);
+      if (primary->mb.inter_modes_info != NULL)
+        primary->mb.inter_modes_info->num = 0;
+      if (primary->sb_size != cpi->common.sb_size) {
+        av2_free_sms_tree(primary);
+        av2_setup_sms_tree(cpi, primary);
       }
-      thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;
-      thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
-
-      // When MV cost updates are enabled during tile/row encoding, workers
-      // mutate their own shell cost tables in av2_set_cost_upd_freq(). When
-      // COST_UPD_OFF (e.g., default realtime mode), workers safely share
-      // cpi->td's tables read-only with zero copying.
-      if (cpi->oxcf.cost_upd_freq.mv != COST_UPD_OFF) {
-        if (thread_data->td->nmv_joint_shell_cost == NULL) {
-          CHECK_MEM_ERROR(
-              cm, thread_data->td->nmv_joint_shell_cost,
-              avm_calloc(NUM_MV_PRECISIONS,
-                         sizeof(*thread_data->td->nmv_joint_shell_cost)));
-        }
-        thread_data->td->mb.mv_costs.nmv_joint_shell_cost =
-            thread_data->td->nmv_joint_shell_cost;
-        if (cpi->oxcf.cost_upd_freq.mv == COST_UPD_TILE) {
-          const int mb_precision_set =
-              av2_get_mv_precision_set(cm->features.fr_mv_precision);
-          const PRECISION_SET *const precision_def =
-              &av2_mv_precision_sets[mb_precision_set];
-          for (int p = 0; p < precision_def->num_precisions; ++p) {
-            const MvSubpelPrecision prec = precision_def->precision[p];
-            memcpy(thread_data->td->nmv_joint_shell_cost[prec],
-                   cpi->td.nmv_joint_shell_cost[prec],
-                   sizeof(*thread_data->td->nmv_joint_shell_cost));
-          }
-        }
-        av2_zero(thread_data->td->mb.mv_costs.dv_joint_shell_cost);
-        if (cm->features.allow_intrabc) {
-          av2_alloc_dv_joint_shell_cost(cm, thread_data->td);
-          for (int p = 0; p < av2_intraBc_precision_sets.num_precisions; ++p) {
-            const MvSubpelPrecision prec =
-                av2_intraBc_precision_sets.precision[p];
-            thread_data->td->mb.mv_costs.dv_joint_shell_cost[prec] =
-                &thread_data->td->dv_joint_shell_cost[prec][0];
-            if (cpi->oxcf.cost_upd_freq.mv == COST_UPD_TILE) {
-              memcpy(thread_data->td->dv_joint_shell_cost[prec],
-                     cpi->td.dv_joint_shell_cost[prec],
-                     sizeof(*thread_data->td->dv_joint_shell_cost));
-            }
-          }
-        } else {
-          thread_data->td->mb.dv_costs.dv_joint_shell_cost = NULL;
-        }
-      }
-    }
-    thread_data->td->mb.palette_pixels = 0;
-    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
-      av2_init_cyclic_refresh_counters(&thread_data->td->mb);
+      primary->mb.tip_unit_hooks = NULL;
+      av2_zero(primary->mb.e_mbd.ref_mv_bank);
+      av2_zero(primary->mb.e_mbd.warp_param_bank);
+      continue;
     }
 
-    if (thread_data->td == &cpi->td) {
-      alloc_inter_modes_info_data(cm, &thread_data->td->mb);
-    } else if (thread_data->td->mb.inter_modes_info == NULL &&
-               !frame_is_intra_only(cm)) {
-      CHECK_MEM_ERROR(cm, thread_data->td->mb.inter_modes_info,
+    if (zero_counts) {
+      if (hook == enc_worker_hook)
+        worker->hook = enc_worker_hook_deferred_counts;
+      else if (hook == enc_row_mt_worker_hook)
+        worker->hook = enc_row_mt_worker_hook_deferred_counts;
+    }
+
+    // Controller-side one-time buffer provisioning only; all per-frame field
+    // refresh, cost-table copy and scratch binding run on the owning worker.
+    if (setup.cost_upd_mv != COST_UPD_OFF) {
+      if (td->nmv_joint_shell_cost == NULL) {
+        CHECK_MEM_ERROR(cm, td->nmv_joint_shell_cost,
+                        (MvJointShellCost *)avm_calloc(
+                            NUM_MV_PRECISIONS,
+                            sizeof(*td->nmv_joint_shell_cost)));
+      }
+      if (setup.allow_intrabc && td->dv_joint_shell_cost == NULL) {
+        av2_alloc_dv_joint_shell_cost(cm, td);
+      }
+    }
+    if (need_opfl_scratch) ensure_opfl_scratch(cpi, td);
+    if (setup.use_tx_result_cache && td->tx_result_cache == NULL) {
+      CHECK_MEM_ERROR(cm, td->tx_result_cache,
+                      avm_calloc(1, sizeof(*td->tx_result_cache)));
+    }
+    if (td->mb.inter_modes_info == NULL && !frame_is_intra_only(cm)) {
+      CHECK_MEM_ERROR(cm, td->mb.inter_modes_info,
                       (InterModesInfo *)avm_malloc(
-                          sizeof(*thread_data->td->mb.inter_modes_info)));
+                          sizeof(*td->mb.inter_modes_info)));
     }
-    if (thread_data->td->mb.inter_modes_info != NULL)
-      thread_data->td->mb.inter_modes_info->num = 0;
-    if (thread_data->td->counts != &cpi->counts) {
-      if (deferred_hook != NULL) {
-        worker->hook = deferred_hook;
-      } else {
-        memcpy(thread_data->td->counts, &cpi->counts, sizeof(cpi->counts));
-      }
+    if (td->sb_size != cpi->common.sb_size) {
+      av2_free_sms_tree(td);
+      av2_setup_sms_tree(cpi, td);
     }
-
-    if (thread_data->td->sb_size != cpi->common.sb_size) {
-      av2_free_sms_tree(thread_data->td);
-      av2_setup_sms_tree(cpi, thread_data->td);
-    }
-
-    if (i > 0) {
-      if (need_opfl_scratch) ensure_opfl_scratch(cpi, thread_data->td);
-      av2_bind_plane_scratch_bufs(thread_data->td);
-      thread_data->td->mb.winner_mode_stats =
-          thread_data->td->winner_mode_stats;
-      thread_data->td->mb.txfm_search_info.mb_rd_record =
-          thread_data->td->mb_rd_record;
-      memcpy(thread_data->td->winner_mode_stats, cpi->td.winner_mode_stats,
-             MAX_WINNER_MODE_COUNT *
-                 sizeof(*thread_data->td->winner_mode_stats));
-      thread_data->td->mb.txfm_search_info.mb_rd_record->index_start = 0;
-      thread_data->td->mb.txfm_search_info.mb_rd_record->num = 0;
-      if (cpi->sf.tx_sf.use_tx_result_cache) {
-        if (thread_data->td->tx_result_cache == NULL) {
-          CHECK_MEM_ERROR(
-              cm, thread_data->td->tx_result_cache,
-              avm_calloc(1, sizeof(*thread_data->td->tx_result_cache)));
-        }
-        thread_data->td->mb.txfm_search_info.tx_result_cache =
-            thread_data->td->tx_result_cache;
-      } else {
-        thread_data->td->mb.txfm_search_info.tx_result_cache = NULL;
-      }
-      thread_data->td->mb.palette_buffer = thread_data->td->palette_buffer;
-      thread_data->td->mb.comp_rd_buffer = thread_data->td->comp_rd_buffer;
-      thread_data->td->mb.tmp_conv_dst = thread_data->td->tmp_conv_dst;
-      thread_data->td->mb.upsample_pred = thread_data->td->upsample_pred;
-      thread_data->td->mb.coef_info = thread_data->td->coef_info;
-      thread_data->td->mb.dqcoeff_buf = thread_data->td->dqcoeff_buf;
-      // Temporary buffers used during the SMVR and OPFL processing.
-      thread_data->td->mb.opfl_vxy_bufs = thread_data->td->opfl_vxy_bufs;
-      thread_data->td->mb.opfl_gxy_bufs = thread_data->td->opfl_gxy_bufs;
-      thread_data->td->mb.opfl_dst_bufs = thread_data->td->opfl_dst_bufs;
-      thread_data->td->mb.tmp_pred_bufs = thread_data->td->tmp_pred_bufs;
-      thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
-      thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;
-      thread_data->td->mb.omvs_scratch = thread_data->td->omvs_scratch;
-      thread_data->td->mb.resi_stat_eobs = thread_data->td->resi_stat_eobs;
-      thread_data->td->mb.resi_stat_bobs = thread_data->td->resi_stat_bobs;
-      thread_data->td->mb.resi_stat_txb_entropy_ctx =
-          thread_data->td->resi_stat_txb_entropy_ctx;
-      thread_data->td->mb.e_mbd.tmp_conv_dst = thread_data->td->mb.tmp_conv_dst;
-      thread_data->td->mb.e_mbd.tmp_upsample_pred =
-          thread_data->td->mb.upsample_pred;
-      thread_data->td->mb.joint_mvd_pred.buf =
-          thread_data->td->joint_mvd_pred_buf;
-      thread_data->td->mb.joint_mvd_pred.num_filled = 0;
-      // Temporary buffers used during the SMVR and OPFL processing.
-      thread_data->td->mb.e_mbd.opfl_vxy_bufs =
-          thread_data->td->mb.opfl_vxy_bufs;
-      thread_data->td->mb.e_mbd.opfl_gxy_bufs =
-          thread_data->td->mb.opfl_gxy_bufs;
-      thread_data->td->mb.e_mbd.opfl_dst_bufs =
-          thread_data->td->mb.opfl_dst_bufs;
-    }
-    // Each thread installs its own TIP unit cache (see encode_sb_row()), so a
-    // worker's copy of cpi->td.mb must not carry the master thread's.
-    thread_data->td->mb.tip_unit_hooks = NULL;
-    av2_zero(thread_data->td->mb.e_mbd.ref_mv_bank);
-    av2_zero(thread_data->td->mb.e_mbd.warp_param_bank);
+    thread_data->setup_pending = 1;
   }
 }
 
@@ -2837,45 +3575,106 @@ void av2_encode_tiles_mt(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   avm_thread_trace_set_context(1, (uint64_t)cm->current_frame.frame_number);
   MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV2EncRowMultiThreadInfo *const erm = &mt_info->enc_row_mt;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
   int num_workers = av2_compute_num_enc_workers(cpi, mt_info->num_workers);
 
   assert(IMPLIES(cpi->tile_data == NULL,
                  cpi->allocated_tiles < tile_cols * tile_rows));
-  if (cpi->allocated_tiles < tile_cols * tile_rows) av2_alloc_tile_data(cpi);
+  if (cpi->allocated_tiles < tile_cols * tile_rows) {
+    av2_row_mt_mem_dealloc(cpi);
+    av2_alloc_tile_data(cpi);
+  }
 
   av2_init_tile_data(cpi);
-  // Only run once to create threads and allocate thread data.
   if (mt_info->num_enc_workers == 0) {
     create_enc_workers(cpi, mt_info->num_workers);
   }
   num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
-  prepare_enc_workers(cpi, enc_worker_hook, num_workers);
-  TileMtCodingDispatch dispatch;
-  dispatch.num_tiles = tile_cols * tile_rows;
-  __atomic_store_n(&dispatch.next_index, 0, __ATOMIC_RELAXED);
-  int64_t tile_work[MAX_TILE_ROWS * MAX_TILE_COLS];
-  for (int t = 0; t < dispatch.num_tiles; t++) {
-    dispatch.order[t] = t;
-    tile_work[t] =
-        tile_mt_predicted_work(&cpi->common, &cpi->tile_data[t], t);
+
+  const int num_tiles = tile_cols * tile_rows;
+  if (erm->tile_work_tile_cols != tile_cols ||
+      erm->tile_work_tile_rows != tile_rows) {
+    memset(erm->tile_work_ewma, 0, sizeof(erm->tile_work_ewma));
+    erm->tile_work_valid = 0;
+    erm->tile_work_frames = 0;
+    erm->tile_work_tile_cols = tile_cols;
+    erm->tile_work_tile_rows = tile_rows;
   }
-  for (int i = 1; i < dispatch.num_tiles; i++) {
-    const int key_tile = dispatch.order[i];
-    const int64_t key_work = tile_work[key_tile];
-    int j = i;
-    while (j > 0 && tile_work[dispatch.order[j - 1]] < key_work) {
-      dispatch.order[j] = dispatch.order[j - 1];
-      j--;
+  if (cm->current_frame.frame_type == KEY_FRAME || frame_is_intra_only(cm)) {
+    // Scene cut / new grid: fall back to area until this frame is measured.
+    memset(erm->tile_work_ewma, 0, sizeof(erm->tile_work_ewma));
+    erm->tile_work_valid = 0;
+    erm->tile_work_frames = 0;
+  }
+  memset(erm->tile_mt_elapsed, 0, sizeof(erm->tile_mt_elapsed));
+  erm->tile_work_frame_type = cm->current_frame.frame_type;
+
+  prepare_enc_workers(cpi, enc_worker_hook, num_workers);
+  enc_retirement_setup(cpi, num_workers);
+  TileMtCodingDispatch dispatch;
+  dispatch.num_tiles = num_tiles;
+  __atomic_store_n(&dispatch.next_index, 0, __ATOMIC_RELAXED);
+  double tile_work[MAX_TILE_ROWS * MAX_TILE_COLS];
+  for (int t = 0; t < num_tiles; t++) {
+    dispatch.order[t] = t;
+    tile_work[t] = tile_mt_predicted_work(cpi, &cpi->tile_data[t], t);
+  }
+  // Longest predicted tiles first with a locality tie-breaker. Selection sort
+  // keeps the nearest tile when predicted costs tie.
+  int last_tile = 0;
+  for (int i = 0; i < num_tiles; ++i) {
+    int best = i;
+    for (int j = i + 1; j < num_tiles; ++j) {
+      const int tj = dispatch.order[j];
+      const int tb = dispatch.order[best];
+      const double wj = tile_work[tj];
+      const double wb = tile_work[tb];
+      if (wj > wb) {
+        best = j;
+      } else if (wj == wb) {
+        const int rj = tj / tile_cols, cj = tj % tile_cols;
+        const int rb = tb / tile_cols, cb = tb % tile_cols;
+        const int lr = last_tile / tile_cols, lc = last_tile % tile_cols;
+        const int dj = abs(rj - lr) + abs(cj - lc);
+        const int db = abs(rb - lr) + abs(cb - lc);
+        if (dj < db) best = j;
+      }
     }
-    dispatch.order[j] = key_tile;
+    if (best != i) {
+      const int tmp = dispatch.order[i];
+      dispatch.order[i] = dispatch.order[best];
+      dispatch.order[best] = tmp;
+    }
+    last_tile = dispatch.order[i];
   }
   for (int i = 0; i < num_workers; i++)
     mt_info->workers[i].data2 = &dispatch;
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, cm, num_workers);
-  accumulate_counters_enc_workers(cpi, num_workers);
+  finalize_retired_enc_workers(cpi, num_workers);
+
+  // Fold measured compute time per tile into normalized EWMA history.
+  for (int t = 0; t < num_tiles; ++t) {
+    const int64_t elapsed = erm->tile_mt_elapsed[t];
+    if (elapsed <= 0 || t >= MAX_TILE_ROWS * MAX_TILE_COLS) continue;
+    const TileInfo *const ti = &cpi->tile_data[t].tile_info;
+    const int rows = av2_get_sb_rows_in_tile(cm, *ti);
+    const int cols = av2_get_sb_cols_in_tile(cm, *ti);
+    const double area = (double)rows * (double)cols;
+    if (area <= 0.0) continue;
+    const double norm = (double)elapsed / area;
+    // Clamp extreme outliers so a single preempted tile cannot dominate.
+    const double clamped = AVMMIN(norm, 1e9);
+    if (erm->tile_work_valid && erm->tile_work_ewma[t] > 0.0)
+      erm->tile_work_ewma[t] =
+          erm->tile_work_ewma[t] * 0.75 + clamped * 0.25;
+    else
+      erm->tile_work_ewma[t] = clamped;
+  }
+  erm->tile_work_valid = 1;
+  erm->tile_work_frames++;
 }
 
 // Accumulate frame counts. FRAME_COUNTS consist solely of 'unsigned int'
@@ -2949,6 +3748,101 @@ static AVM_INLINE int fp_compute_max_mb_rows(
   return max_mb_rows;
 }
 
+static int row_mt_env_int(const char *name, int def) {
+  const char *const v = getenv(name);
+  if (v == NULL || *v == '\0') return def;
+  const int n = atoi(v);
+  return n;
+}
+
+static void ensure_row_coding_states(AV2_COMP *cpi, int tile_index, int rows) {
+  AV2_COMMON *const cm = &cpi->common;
+  TileDataEnc *const tile = &cpi->tile_data[tile_index];
+  if (tile->num_row_coding_states < rows ||
+      tile->row_coding_states == NULL) {
+    avm_free(tile->row_coding_states);
+    tile->row_coding_states = NULL;
+    tile->num_row_coding_states = 0;
+    if (rows > 0) {
+      CHECK_MEM_ERROR(cm, tile->row_coding_states,
+                      (RowMtCodingRowState *)avm_calloc(
+                          (size_t)rows, sizeof(*tile->row_coding_states)));
+      tile->num_row_coding_states = rows;
+    }
+  }
+  if (rows > 0) {
+    memset(tile->row_coding_states, 0,
+           (size_t)rows * sizeof(*tile->row_coding_states));
+    for (int r = 0; r < rows; ++r) {
+      tile->row_coding_states[r].owner = -1;
+      tile->row_coding_states[r].tctx_slot = -1;
+    }
+  }
+}
+
+static void ensure_row_cost_history(AV2_COMMON *cm,
+                                    AV2EncRowMultiThreadInfo *erm,
+                                    int num_tiles, int max_rows) {
+  const int tile_cols = cm->tiles.cols;
+  const int tile_rows = cm->tiles.rows;
+  if (erm->row_cost_history == NULL || erm->row_cost_rows != max_rows ||
+      erm->row_cost_tile_cols != tile_cols ||
+      erm->row_cost_tile_rows != tile_rows) {
+    avm_free(erm->row_cost_history);
+    avm_free(erm->row_delay_history);
+    erm->row_cost_history = NULL;
+    erm->row_delay_history = NULL;
+    const size_t n = (size_t)num_tiles * (size_t)AVMMAX(max_rows, 1);
+    CHECK_MEM_ERROR(cm, erm->row_cost_history,
+                    (double *)avm_calloc(n, sizeof(double)));
+    CHECK_MEM_ERROR(cm, erm->row_delay_history,
+                    (double *)avm_calloc(n, sizeof(double)));
+    erm->row_cost_rows = AVMMAX(max_rows, 1);
+    erm->row_cost_tile_cols = tile_cols;
+    erm->row_cost_tile_rows = tile_rows;
+    erm->row_cost_valid = 0;
+    erm->row_cost_frames = 0;
+  }
+  if (cm->current_frame.frame_type == KEY_FRAME ||
+      frame_is_intra_only(cm)) {
+    // Scene cut / new CVS: refresh estimates from the current frame.
+    if (erm->row_cost_frames > 0) {
+      memset(erm->row_cost_history, 0,
+             (size_t)num_tiles * (size_t)erm->row_cost_rows *
+                 sizeof(double));
+      memset(erm->row_delay_history, 0,
+             (size_t)num_tiles * (size_t)erm->row_cost_rows *
+                 sizeof(double));
+    }
+    erm->row_cost_valid = 0;
+    erm->row_cost_frames = 0;
+  }
+}
+
+static void ensure_row_tctx_pool(AV2_COMP *cpi, int needed) {
+  AV2_COMMON *const cm = &cpi->common;
+  AV2EncRowMultiThreadInfo *const erm = &cpi->mt_info.enc_row_mt;
+  if (needed < 1) needed = 1;
+  if (erm->row_tctx_pool == NULL || erm->row_tctx_pool_size < needed) {
+    avm_free(erm->row_tctx_pool);
+    avm_free(erm->row_tctx_free_stack);
+    erm->row_tctx_pool = NULL;
+    erm->row_tctx_free_stack = NULL;
+    CHECK_MEM_ERROR(cm, erm->row_tctx_pool,
+                    (FRAME_CONTEXT *)avm_memalign(
+                        16, (size_t)needed * sizeof(FRAME_CONTEXT)));
+    CHECK_MEM_ERROR(cm, erm->row_tctx_free_stack,
+                    (int *)avm_malloc((size_t)needed * sizeof(int)));
+    memset(erm->row_tctx_pool, 0,
+           (size_t)needed * sizeof(FRAME_CONTEXT));
+    erm->row_tctx_pool_size = needed;
+  }
+  for (int i = 0; i < erm->row_tctx_pool_size; ++i)
+    erm->row_tctx_free_stack[i] = i;
+  erm->row_tctx_free_top = erm->row_tctx_pool_size;
+  erm->row_tctx_lock = 0;
+}
+
 void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   avm_thread_trace_set_context(2, (uint64_t)cm->current_frame.frame_number);
@@ -2956,16 +3850,10 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
   AV2EncRowMultiThreadInfo *const enc_row_mt = &mt_info->enc_row_mt;
   const int tile_cols = cm->tiles.cols;
   const int tile_rows = cm->tiles.rows;
+  const int num_tiles = tile_cols * tile_rows;
   int *thread_id_to_tile_id = enc_row_mt->thread_id_to_tile_id;
   int max_sb_rows = 0, max_sb_cols = 0;
-  RowMtCodingDispatch dispatch;
-  memset(&dispatch, 0, sizeof(dispatch));
 
-  // TODO(ravi.chaudhary@ittiam.com): Currently the percentage of
-  // post-processing stages in encoder is quiet low, so limiting the number of
-  // threads to the theoretical limit in row-mt does not have much impact on
-  // post-processing multi-threading stage. Need to revisit this when
-  // post-processing time starts shooting up.
   int num_workers = av2_compute_num_enc_workers(cpi, mt_info->num_workers);
 
   assert(IMPLIES(cpi->tile_data == NULL,
@@ -2976,7 +3864,6 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
   }
 
   av2_init_tile_data(cpi);
-
   compute_max_sb_rows_cols(cpi, &max_sb_rows, &max_sb_cols);
 
   const int cdf_update_mode = cpi->oxcf.algo_cfg.cdf_update_mode;
@@ -2990,17 +3877,16 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
     row_mt_mem_alloc(cpi, max_sb_rows, max_sb_cols, cdf_update_mode);
   }
 
+  int total_rows = 0;
   for (int tile_row = 0; tile_row < tile_rows; tile_row++) {
     for (int tile_col = 0; tile_col < tile_cols; tile_col++) {
-      int tile_index = tile_row * tile_cols + tile_col;
+      const int tile_index = tile_row * tile_cols + tile_col;
       TileDataEnc *const this_tile = &cpi->tile_data[tile_index];
       AV2EncRowMultiThreadSync *const row_mt_sync = &this_tile->row_mt_sync;
 
-      // Reset every allocated slot, including rows newly re-exposed when a
-      // frame grows back into retained capacity.
       for (int row = 0; row < row_mt_sync->rows; row++) {
-        __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
-                         __ATOMIC_RELAXED);
+        __atomic_store_n(row_mt_sync_state(row_mt_sync, row),
+                         row_sync_state_pack(0, -1, 0), __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
         __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);
@@ -3009,100 +3895,200 @@ void av2_encode_tiles_row_mt(AV2_COMP *cpi) {
       }
       row_mt_sync->next_mi_row = this_tile->tile_info.mi_row_start;
       row_mt_sync->num_threads_working = 0;
-      if (this_tile->tile_info.mi_row_end > this_tile->tile_info.mi_row_start)
-        dispatch.unissued_tiles[tile_index >> 6] |=
-            (uint64_t)1 << (tile_index & 63);
 
       av2_inter_mode_data_init(this_tile);
       av2_zero_above_context(cm, &cpi->td.mb.e_mbd,
                              this_tile->tile_info.mi_col_start,
                              this_tile->tile_info.mi_col_end, tile_row);
+      const int tile_rows_sb =
+          av2_get_sb_rows_in_tile(cm, this_tile->tile_info);
+      ensure_row_coding_states(cpi, tile_index, tile_rows_sb);
+      total_rows += tile_rows_sb;
     }
   }
 
-  // Only run once to create threads and allocate thread data.
+  const int cdf_mode_env = row_mt_env_int("AV2_ROW_CDF_MODE", 1);
+  const int span_budget = AVMMAX(1, row_mt_env_int("AV2_ROW_SPAN_BUDGET", 4));
+
   if (mt_info->num_enc_workers == 0) {
     create_enc_workers(cpi, mt_info->num_workers);
   }
   num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
-  num_workers =
-      row_mt_active_worker_count(cm, cpi->tile_data, num_workers);
+  if (total_rows > 0)
+    ensure_row_cost_history(cm, enc_row_mt, num_tiles, max_sb_rows);
+  num_workers = row_mt_active_worker_count(cm, cpi->tile_data, num_workers,
+                                           enc_row_mt, 0);
+  enc_row_mt->row_search_cdf_mode =
+      (num_workers > 1 || num_tiles > 1) ? cdf_mode_env : 0;
+  enc_row_mt->row_span_budget = span_budget;
   prepare_enc_workers(cpi, enc_row_mt_worker_hook, num_workers);
-  if (num_workers == 1 && tile_cols * tile_rows == 1) {
+  enc_retirement_setup(cpi, num_workers);
+
+  const int use_scheduler = !(num_workers == 1 && num_tiles == 1);
+  if (!use_scheduler) {
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[0];
     const int ok = enc_row_mt_single_tile_worker(cpi, thread_data);
     mt_info->workers[0].had_error |= !ok;
+    if (ok) enc_worker_publish_retirement(cpi, thread_data);
+    sync_enc_workers(&cpi->mt_info, cm, num_workers);
+    finalize_retired_enc_workers(cpi, num_workers);
   } else {
     memset(thread_id_to_tile_id, -1,
-           sizeof(*thread_id_to_tile_id) * num_workers);
+           sizeof(*thread_id_to_tile_id) * MAX_NUM_THREADS);
     assign_tile_to_thread_coding(cpi, thread_id_to_tile_id, num_workers);
-    if (tile_cols * tile_rows > 1) {
-      // Reserve one legal opening row per active worker before launch so the
-      // first dispatch needs no job-mutex contention.
-      for (int i = 0; i < num_workers; i++) {
-        const int home_tile = thread_id_to_tile_id[i];
-        TileDataEnc *const home = &cpi->tile_data[home_tile];
-        AV2EncRowMultiThreadSync *const home_sync = &home->row_mt_sync;
-        const int capacity = row_mt_tile_row_capacity(cm, &home->tile_info);
-        int chosen_tile = home_tile;
-        int chosen_mi_row = -1;
-        const int got_home =
-            home_sync->num_threads_working < capacity &&
-            home_sync->next_mi_row < home->tile_info.mi_row_end &&
-            get_next_job(home, &chosen_mi_row, cm->mib_size);
-        if (got_home) {
-          row_mt_retire_tile_if_exhausted(&dispatch, home_tile, home);
-        } else {
-          int frame_done = 0;
-          chosen_mi_row = -1;
-          switch_tile_and_get_next_job_dispatch(
-              cm, cpi->tile_data, &chosen_tile, &chosen_mi_row, &frame_done, 0,
-              &dispatch);
-          if (frame_done) {
-            chosen_tile = home_tile;
-            if (home_sync->next_mi_row < home->tile_info.mi_row_end &&
-                get_next_job(home, &chosen_mi_row, cm->mib_size))
-              row_mt_retire_tile_if_exhausted(&dispatch, home_tile, home);
-          }
+
+    const int ready_words = AVMMAX(1, (max_sb_rows + 63) >> 6);
+    const int busy_words = AVMMAX(1, (num_tiles + 63) >> 6);
+    RowMtCodingSched sched;
+    memset(&sched, 0, sizeof(sched));
+    sched.cpi = cpi;
+    sched.cm = cm;
+    sched.mt_info = mt_info;
+    sched.erm = enc_row_mt;
+    sched.num_tiles = num_tiles;
+    sched.tile_cols = tile_cols;
+    sched.tile_rows = tile_rows;
+    sched.num_workers = num_workers;
+    sched.ready_words = ready_words;
+    sched.busy_words = busy_words;
+    sched.span_budget = span_budget;
+    sched.cdf_mode = enc_row_mt->row_search_cdf_mode;
+    sched.unfinished_rows = total_rows;
+    sched.abort = 0;
+    sched.idle_waiters = 0;
+    sched.pending_mask = 0;
+    sched.launched_mask = 1;
+    CHECK_MEM_ERROR(cm, sched.tiles,
+                    (RowMtTileSched *)avm_calloc(
+                        (size_t)AVMMAX(num_tiles, 1),
+                        sizeof(*sched.tiles)));
+    CHECK_MEM_ERROR(cm, sched.ready_storage,
+                    (uint64_t *)avm_calloc(
+                        (size_t)AVMMAX(num_tiles, 1) * ready_words,
+                        sizeof(uint64_t)));
+    CHECK_MEM_ERROR(cm, sched.busy_tiles,
+                    (uint64_t *)avm_calloc((size_t)busy_words,
+                                           sizeof(uint64_t)));
+#if CONFIG_MULTITHREAD
+    pthread_mutex_init(&sched.wait_mutex, NULL);
+    pthread_cond_init(&sched.wait_cond, NULL);
+#endif
+    for (int t = 0; t < num_tiles; ++t) {
+      TileDataEnc *const tile = &cpi->tile_data[t];
+      const int rows = av2_get_sb_rows_in_tile(cm, tile->tile_info);
+      const int cols = av2_get_sb_cols_in_tile(cm, tile->tile_info);
+      RowMtTileSched *const ts = &sched.tiles[t];
+      ts->cursor_active = row_mt_pack_cursor(0, 0);
+      ts->unfinished = rows;
+      ts->ready_bits = &sched.ready_storage[(size_t)t * ready_words];
+      ts->rows = rows;
+      ts->capacity = AVMMIN((cols + 1) >> 1, rows);
+      ts->sb_cols = cols;
+      ts->tile_index = t;
+      if (rows > 0)
+        sched.busy_tiles[t >> 6] |= (uint64_t)1 << (t & 63);
+    }
+
+    int pool_need = num_workers * 2;
+    if (pool_need < num_workers + 4) pool_need = num_workers + 4;
+    if (pool_need > total_rows) pool_need = total_rows;
+    ensure_row_tctx_pool(cpi, pool_need);
+
+    if (sched.cdf_mode >= 2) {
+      if (enc_row_mt->row_coarse_ckpts == NULL ||
+          enc_row_mt->row_coarse_ckpt_tiles != num_tiles) {
+        avm_free(enc_row_mt->row_coarse_ckpts);
+        avm_free(enc_row_mt->row_coarse_seq);
+        enc_row_mt->row_coarse_ckpts = NULL;
+        enc_row_mt->row_coarse_seq = NULL;
+        CHECK_MEM_ERROR(cm, enc_row_mt->row_coarse_ckpts,
+                        (FRAME_CONTEXT *)avm_calloc(
+                            (size_t)num_tiles, sizeof(FRAME_CONTEXT)));
+        CHECK_MEM_ERROR(cm, enc_row_mt->row_coarse_seq,
+                        (int *)avm_calloc((size_t)num_tiles, sizeof(int)));
+        enc_row_mt->row_coarse_ckpt_tiles = num_tiles;
+      } else {
+        memset(enc_row_mt->row_coarse_seq, 0,
+               (size_t)num_tiles * sizeof(int));
+      }
+    }
+    enc_row_mt->coding_sched = &sched;
+
+    // R17: launch only the leading row (single tile) or one independent row
+    // zero per tile (multi-tile) first; the span scheduler activates remaining
+    // lanes as progress unlocks their first columns.
+    int initial_workers = 1;
+    if (num_tiles > 1) initial_workers = AVMMIN(num_tiles, num_workers);
+    if (initial_workers > num_workers) initial_workers = num_workers;
+    if (initial_workers < 1) initial_workers = 1;
+    sched.initial_workers = initial_workers;
+    uint64_t pending = 0;
+    for (int i = initial_workers; i < num_workers; ++i)
+      pending |= (uint64_t)1 << i;
+    sched.pending_mask = pending;
+    for (int i = 1; i < initial_workers; ++i)
+      sched.launched_mask |= (uint64_t)1 << i;
+
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    av2_lfmt_team_end();
+    av2_lfmt_track_runnable_workers(num_workers);
+    for (int i = 0; i < num_workers; ++i) {
+      mt_info->workers[i].data2 = &sched;
+      mt_info->workers[i].had_error = 0;
+      avm_worker_set_role(&mt_info->workers[i], AVM_WORKER_ROLE_FOREGROUND);
+    }
+    for (int i = initial_workers - 1; i >= 1; --i)
+      winterface->launch(&mt_info->workers[i]);
+    winterface->execute(&mt_info->workers[0]);
+    // Ensure every requested lane participated so the retirement tree is
+    // fully published even when the frame had fewer tasks than workers.
+    row_mt_launch_pending(&sched, num_workers);
+    sync_enc_workers(&cpi->mt_info, cm, num_workers);
+    enc_row_mt->coding_sched = NULL;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_destroy(&sched.wait_mutex);
+    pthread_cond_destroy(&sched.wait_cond);
+#endif
+    avm_free(sched.tiles);
+    avm_free(sched.ready_storage);
+    avm_free(sched.busy_tiles);
+    finalize_retired_enc_workers(cpi, num_workers);
+  }
+
+  if (enc_row_mt->row_cost_history != NULL &&
+      enc_row_mt->row_cost_rows > 0) {
+    const double alpha = 0.25;
+    for (int t = 0; t < num_tiles; ++t) {
+      TileDataEnc *const tile = &cpi->tile_data[t];
+      const int rows = av2_get_sb_rows_in_tile(cm, tile->tile_info);
+      for (int r = 0; r < rows; ++r) {
+        const RowMtCodingRowState *const rs = &tile->row_coding_states[r];
+        const size_t idx =
+            (size_t)t * (size_t)enc_row_mt->row_cost_rows + (size_t)r;
+        const double cost = (double)rs->compute_ticks;
+        const double delay = (double)rs->wait_ticks;
+        if (cost > 0.0) {
+          if (enc_row_mt->row_cost_valid &&
+              enc_row_mt->row_cost_history[idx] > 0.0)
+            enc_row_mt->row_cost_history[idx] =
+                enc_row_mt->row_cost_history[idx] * (1.0 - alpha) +
+                cost * alpha;
+          else
+            enc_row_mt->row_cost_history[idx] = cost;
+          if (enc_row_mt->row_cost_valid)
+            enc_row_mt->row_delay_history[idx] =
+                enc_row_mt->row_delay_history[idx] * (1.0 - alpha) +
+                delay * alpha;
+          else
+            enc_row_mt->row_delay_history[idx] = delay;
         }
-        assert(chosen_mi_row >= 0);
-        dispatch.has_first_job[i] = 1;
-        dispatch.first_tile_id[i] = chosen_tile;
-        dispatch.first_mi_row[i] = chosen_mi_row;
-        thread_id_to_tile_id[i] = chosen_tile;
       }
     }
-    if (tile_cols * tile_rows == 1 && num_workers > 1) {
-      TileDataEnc *const this_tile = &cpi->tile_data[0];
-      const int sb_cols = av2_get_sb_cols_in_tile(cm, this_tile->tile_info);
-      if (sb_cols >= 2 &&
-          this_tile->tile_info.mi_row_start + cm->mib_size <=
-              this_tile->tile_info.mi_row_end) {
-        // Keep the synchronous caller on row zero: reserve it before any
-        // auxiliary worker can fetch-add the opening ticket.
-        __atomic_store_n(&this_tile->row_mt_sync.next_mi_row,
-                         this_tile->tile_info.mi_row_start + cm->mib_size,
-                         __ATOMIC_RELAXED);
-        __atomic_store_n(&this_tile->row_mt_sync.num_threads_working, 1,
-                         __ATOMIC_RELAXED);
-        dispatch.has_first_job[0] = 1;
-        dispatch.first_tile_id[0] = 0;
-        dispatch.first_mi_row[0] = this_tile->tile_info.mi_row_start;
-      }
-    }
-    for (int i = 0; i < num_workers; i++)
-      mt_info->workers[i].data2 = &dispatch;
-    launch_enc_workers(&cpi->mt_info, num_workers);
+    enc_row_mt->row_cost_valid = 1;
+    enc_row_mt->row_cost_frames++;
+    enc_row_mt->row_cost_tile_cols = tile_cols;
+    enc_row_mt->row_cost_tile_rows = tile_rows;
   }
-  sync_enc_workers(&cpi->mt_info, cm, num_workers);
-  if (tile_cols * tile_rows == 1 && num_workers > 1) {
-    TileDataEnc *const this_tile = &cpi->tile_data[0];
-    __atomic_store_n(&this_tile->row_mt_sync.next_mi_row,
-                     this_tile->tile_info.mi_row_end, __ATOMIC_RELAXED);
-    __atomic_store_n(&this_tile->row_mt_sync.num_threads_working, 0,
-                     __ATOMIC_RELAXED);
-  }
-  accumulate_counters_enc_workers(cpi, num_workers);
 }
 
 void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
@@ -3153,8 +4139,8 @@ void av2_fp_encode_tiles_row_mt(AV2_COMP *cpi) {
       // Initialize num_finished_cols to -1 and clear cached frontiers and wait
       // thresholds for every allocated slot.
       for (int row = 0; row < row_mt_sync->rows; row++) {
-        __atomic_store_n(row_mt_sync_finished_cols(row_mt_sync, row), -1,
-                         __ATOMIC_RELAXED);
+        __atomic_store_n(row_mt_sync_state(row_mt_sync, row),
+                         row_sync_state_pack(0, -1, 0), __ATOMIC_RELAXED);
         *row_mt_sync_cached_safe_cols(row_mt_sync, row) = INT_MIN;
         __atomic_store_n(row_mt_sync_wait_threshold(row_mt_sync, row), 0,
                          __ATOMIC_RELAXED);

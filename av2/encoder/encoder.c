@@ -500,6 +500,7 @@ static void update_frame_size(AV2_COMP *cpi) {
   cpi->td.sb_size = cm->sb_size;
 
   av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
+  av2_tile_planner_maybe_apply(cpi);
 }
 
 static INLINE int does_level_match(int width, int height, double fps,
@@ -1793,6 +1794,7 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
   rc->is_src_frame_alt_ref = 0;
 
   av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
+  av2_tile_planner_maybe_apply(cpi);
 
   cpi->ext_flags.refresh_frame.update_pending = 0;
   cpi->ext_flags.refresh_frame.all_ref_frames = 1;
@@ -10278,6 +10280,7 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     cm->bru.frame_inactive_flag = 0;
     av2_set_tile_info(cm, &cpi->oxcf.tile_cfg,
                       cpi->oxcf.resize_cfg.resize_mode);
+    av2_tile_planner_maybe_apply(cpi);
   }
 
   return AVM_CODEC_OK;

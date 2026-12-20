@@ -105,7 +105,7 @@ static AVM_INLINE BLOCK_SIZE av2_enc_partition_floor(int speed, int width,
                                                      int height) {
   const int min_dim = AVMMIN(width, height);
   if (min_dim >= 2160) return BLOCK_8X8;
-  if (min_dim >= 1080 && speed >= 1) return BLOCK_8X8;
+  if (min_dim >= 1080 && speed >= 2) return BLOCK_8X8;
   return BLOCK_4X4;
 }
 
@@ -1007,8 +1007,8 @@ static INLINE bool av2_wants_two_pass_partition(const AV2EncoderConfig *oxcf) {
   const int all_intra =
       oxcf->kf_cfg.key_freq_max == 0 && oxcf->kf_cfg.key_freq_min == 0;
   if (oxcf->mode != GOOD || all_intra) return false;
-  if (oxcf->speed >= 3) return true;
-  if (oxcf->speed == 2) {
+  if (oxcf->speed >= 4) return true;
+  if (oxcf->speed == 3) {
     const int is_2160p_or_larger =
         AVMMIN(oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height) >= 2160;
     return is_2160p_or_larger;

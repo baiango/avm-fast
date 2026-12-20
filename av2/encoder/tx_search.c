@@ -1070,7 +1070,7 @@ static INLINE void recon_intra(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
                      xd->lossless[x->e_mbd.mi[0]->segment_id], plane, tx_class);
       const int use_tcq_deadzone_boost =
           use_tcq && quant_param_intra.use_optimize_b && !fsc_mode &&
-          cpi->sf.tx_sf.enable_adaptive_tcq_threshold &&
+          cpi->sf.tx_sf.enable_tcq_deadzone_boost &&
           cm->quant_params.base_qindex <
               cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
       av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,
@@ -2628,10 +2628,10 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
 #define DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES 2
 
 // True when the fast two-pass dry pass should cap its inner tx-search loops
-// (IST set / stx sweep and tx-partition-type sweep). Gated on speed >= 4.
+// (IST set / stx sweep and tx-partition-type sweep). Gated on speed >= 5.
 static AVM_INLINE bool dry_pass_caps_tx_search(const MACROBLOCK *x,
                                                const AV2_COMP *cpi) {
-  return x->apply_dry_pass_shortcuts && cpi->oxcf.speed >= 4;
+  return x->apply_dry_pass_shortcuts && cpi->oxcf.speed >= 5;
 }
 
 // True when the caller's winner-mode evaluation has already picked a
@@ -2816,7 +2816,7 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
        use_inter_fsc(cm, ctx->plane, tx_type.primary_tx, ctx->is_inter));
   const int use_tcq_deadzone_boost =
       use_tcq && quant_param->use_optimize_b && !fsc_mode_in &&
-      tx_sf->enable_adaptive_tcq_threshold &&
+      tx_sf->enable_tcq_deadzone_boost &&
       cm->quant_params.base_qindex < tx_sf->adaptive_tcq_threshold_qidx;
 
   // AV2_APPROX=1: cheap gate before the exact (trellis/RDOQ) quantiser.
@@ -4064,7 +4064,7 @@ static void select_tx_partition_type(
 
     if (cpi->sf.tx_sf.prune_tx_part_stationarity && type != TX_PARTITION_NONE) {
       if (!stationarity_valid) {
-        const int margin = (cpi->oxcf.mode == GOOD && cpi->oxcf.speed >= 5)
+        const int margin = (cpi->oxcf.mode == GOOD && cpi->oxcf.speed >= 6)
                                ? 1
                                : TX_PART_STATIONARITY_MARGIN;
         measure_residual_stationarity(x, plane_bsize, blk_row, blk_col,

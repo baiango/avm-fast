@@ -934,7 +934,7 @@ static void encode_block(int plane, int block, int blk_row, int blk_col,
                             INTER_BLOCK_OPT_TYPE == TRELLIS_DROPOUT_OPT;
     const int use_tcq_deadzone_boost =
         use_tcq && quant_param.use_optimize_b && do_trellis && !fsc_mode &&
-        cpi->sf.tx_sf.enable_adaptive_tcq_threshold &&
+        cpi->sf.tx_sf.enable_tcq_deadzone_boost &&
         cm->quant_params.base_qindex <
             cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
     av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,
@@ -1449,7 +1449,7 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col,
                               INTRA_BLOCK_OPT_TYPE == TRELLIS_DROPOUT_OPT));
     const int use_tcq_deadzone_boost =
         use_tcq && quant_param.use_optimize_b && do_trellis && !fsc_mode &&
-        cpi->sf.tx_sf.enable_adaptive_tcq_threshold &&
+        cpi->sf.tx_sf.enable_tcq_deadzone_boost &&
         cm->quant_params.base_qindex <
             cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
     av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,

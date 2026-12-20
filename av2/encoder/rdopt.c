@@ -6345,20 +6345,26 @@ static void handle_compound_inter_prediction(
  */
 static INLINE void cap_ref_mv_count_by_bsize(int *ref_set, int has_two_drls,
                                              int is_comp_pred, BLOCK_SIZE bsize,
-                                             bool limit_max_ref_mv_idx) {
-  if (has_two_drls || !is_comp_pred || !limit_max_ref_mv_idx) return;
+                                             int limit_max_ref_mv_idx_lvl) {
+  if (limit_max_ref_mv_idx_lvl <= 0) return;
+  if (limit_max_ref_mv_idx_lvl == 1 && (has_two_drls || !is_comp_pred)) return;
 
-  // Caps the maximum number of reference MVs (ref_set[0]) searched for
-  // single-DRL compound prediction modes based on block area. Larger blocks
-  // receive a tighter cap as MV cost contributes less to total RD cost. Blocks
-  // smaller than 32x64 are not capped.
   const int b_pels_log2 = num_pels_log2_lookup[bsize];
-  if (b_pels_log2 >= 15)  // 256x128, 128x256, 256x256
-    ref_set[0] = AVMMIN(ref_set[0], 1);
-  else if (b_pels_log2 >= 13)  // 64x128, 128x64, 128x128
-    ref_set[0] = AVMMIN(ref_set[0], 2);
-  else if (b_pels_log2 >= 11)  // 32x64, 64x32, 64x64
-    ref_set[0] = AVMMIN(ref_set[0], 3);
+  int max_ref_mv;
+  if (b_pels_log2 >= 15) {
+    max_ref_mv = 1;
+  } else if (b_pels_log2 >= 13) {
+    max_ref_mv = 2;
+  } else if (b_pels_log2 >= 11) {
+    max_ref_mv = 3;
+  } else {
+    return;
+  }
+
+  ref_set[0] = AVMMIN(ref_set[0], max_ref_mv);
+  if (has_two_drls) {
+    ref_set[1] = AVMMIN(ref_set[1], max_ref_mv);
+  }
 }
 
 /*!\brief AV2 inter mode RD computation
@@ -6501,7 +6507,7 @@ static int64_t handle_inter_mode(
     ref_set[1] = AVMMIN(ref_set[1], cfg->ref_mv_set_cap);
   }
   cap_ref_mv_count_by_bsize(ref_set, has_two_drls, is_comp_pred, bsize,
-                            cpi->sf.inter_sf.limit_max_ref_mv_idx);
+                            cpi->sf.inter_sf.limit_max_ref_mv_idx_lvl);
 
   const int bawp_mode_count =
       is_comp_pred ? 0 : get_bawp_mode_count(cm, x, mbmi, cfg);
@@ -7978,7 +7984,7 @@ static AVM_INLINE MB_MODE_INFO *get_winner_mode_stats(
 }
 
 // speed feature: fast intra/inter transform type search
-// Used for speed >= 3
+// Used for speed >= 4
 // When this speed feature is on, in rd mode search, only DCT is used.
 // After the mode is determined, this function is called, to select
 // transform types and get accurate rdcost.
@@ -7995,7 +8001,7 @@ static AVM_INLINE void refine_winner_mode_tx(
   int64_t best_rd;
   const int num_planes = av2_num_planes(cm);
 
-  if (!is_winner_mode_processing_enabled(cpi, best_mbmode, best_mbmode->mode))
+  if (!is_winner_mode_processing_enabled(cpi, best_mbmode))
     return;
 
   // Dry pass ranks partition shapes only, so winner-mode TX refinement is
@@ -8025,8 +8031,7 @@ static AVM_INLINE void refine_winner_mode_tx(
 
     if (xd->lossless[winner_mbmi->segment_id] == 0 &&
         winner_mode != MODE_INVALID &&
-        is_winner_mode_processing_enabled(cpi, winner_mbmi,
-                                          winner_mbmi->mode)) {
+        is_winner_mode_processing_enabled(cpi, winner_mbmi)) {
       RD_STATS rd_stats = *winner_rd_stats;
       int skip_blk = 0;
       RD_STATS rd_stats_y, rd_stats_uv;
@@ -10256,9 +10261,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     get_block_level_tpl_stats(cpi, bsize, mi_row, mi_col, valid_refs,
                               &inter_cost_info_from_tpl);
   }
-  // Need to tweak the threshold for hdres speed<=2.
+  // Need to tweak the threshold for hdres speed <= 3.
   const int do_pruning =
-      (AVMMIN(cm->width, cm->height) > 480 && cpi->speed <= 2) ? 0 : 1;
+      (AVMMIN(cm->width, cm->height) > 480 && cpi->speed <= 3) ? 0 : 1;
   if (do_pruning && sf->intra_sf.skip_intra_in_interframe) {
     calculate_cost_from_tpl_data(cpi, x, bsize, mi_row, mi_col, &inter_cost,
                                  &intra_cost);

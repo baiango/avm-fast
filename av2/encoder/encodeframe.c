@@ -3151,6 +3151,9 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
 #endif
   av2_compute_global_motion_facade(cpi);
 
+  if (features->enable_bawp && cpi->sf.inter_sf.disable_bawp_non_boosted &&
+      !frame_is_kf_gf_arf(cpi))
+    features->enable_bawp = 0;
   if (features->enable_bawp && cpi->sf.inter_sf.enable_fast_bawp)
     features->enable_bawp = av2_set_on_bawp_picture_level(cpi);
 
@@ -3188,7 +3191,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
       SUB_PU_QTHR + (cm->seq_params.bit_depth - AVM_BITS_8) * SUB_PU_BD_FACTOR;
   if (cm->seq_params.enable_lf_sub_pu &&
       (cm->quant_params.base_qindex >= sub_pu_qp_thr) &&
-      (cm->current_frame.frame_type == INTER_FRAME || frame_is_sframe(cm)))
+      (cm->current_frame.frame_type == INTER_FRAME || frame_is_sframe(cm)) &&
+      !cpi->sf.lpf_sf.disable_lf_sub_pu)
     cm->features.allow_lf_sub_pu = 1;
   else
     cm->features.allow_lf_sub_pu = 0;
@@ -3248,12 +3252,8 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   }
 
   // Set the transform size appropriately before bitstream creation
-  const MODE_EVAL_TYPE eval_type =
-      cpi->sf.winner_mode_sf.enable_winner_mode_for_tx_size_srch
-          ? WINNER_MODE_EVAL
-          : DEFAULT_EVAL;
   const TX_SIZE_SEARCH_METHOD tx_search_type =
-      cpi->winner_mode_params.tx_size_search_methods[eval_type];
+      cpi->sf.tx_sf.tx_size_search_method;
   features->tx_mode = select_tx_mode(cm, tx_search_type);
 
   if (cpi->sf.tx_sf.tx_type_search.prune_tx_type_using_stats) {

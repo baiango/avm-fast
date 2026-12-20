@@ -28,11 +28,19 @@ typedef struct EncWorkerData {
   struct avm_internal_error_info error_info;
   int start;
   int thread_id;
+  int setup_pending;
 } EncWorkerData;
 
 void av2_row_mt_sync_read(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c);
+int av2_row_mt_sync_try_read(AV2EncRowMultiThreadSync *row_mt_sync, int r,
+                             int c);
 void av2_row_mt_sync_write(AV2EncRowMultiThreadSync *row_mt_sync, int r, int c,
                            int cols);
+void av2_row_mt_qos_begin_row(void);
+void av2_row_mt_qos_finish_row(void);
+void av2_row_mt_sched_notify_progress(struct AV2_COMP *cpi, int tile_index,
+                                      int sb_row);
+void av2_row_mt_sched_abort(struct AV2_COMP *cpi);
 
 void av2_row_mt_sync_read_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
                                 int c);

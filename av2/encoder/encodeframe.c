@@ -14,6 +14,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdbool.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -2076,6 +2077,8 @@ void av2_alloc_tile_data(AV2_COMP *cpi) {
   CHECK_MEM_ERROR(
       cm, cpi->tile_data,
       avm_memalign(32, tile_cols * tile_rows * sizeof(*cpi->tile_data)));
+  memset(cpi->tile_data, 0,
+         (size_t)tile_cols * (size_t)tile_rows * sizeof(*cpi->tile_data));
 
   cpi->allocated_tiles = tile_cols * tile_rows;
 }
@@ -2252,6 +2255,384 @@ void av2_encode_sb_row(AV2_COMP *cpi, ThreadData *td, int tile_row,
   (void)num_mb_rows_in_sb;
 }
 
+static AVM_INLINE int64_t row_mt_clock_ns_local(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// Load the persistent row context saved in row into the worker's ThreadData.
+static AVM_INLINE void row_mt_load_row_context(AV2_COMP *cpi, ThreadData *td,
+                                               RowMtCodingRowState *row) {
+  AV2_COMMON *const cm = &cpi->common;
+  TileDataEnc *const tile = &cpi->tile_data[row->tile_index];
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  xd->tile_ctx = row->tctx;
+  if (tile->allow_update_cdf && cpi->mt_info.row_mt_enabled)
+    x->row_ctx = tile->row_ctx;
+  else
+    x->row_ctx = tile->row_ctx;
+  memcpy(xd->left_entropy_context, row->left_entropy_context,
+         sizeof(xd->left_entropy_context));
+  memcpy(xd->left_partition_context, row->left_partition_context,
+         sizeof(xd->left_partition_context));
+  xd->current_base_qindex = row->current_base_qindex;
+  memcpy(x->thresh_freq_fact, row->thresh_freq_fact,
+         sizeof(x->thresh_freq_fact));
+  xd->ref_mv_bank = row->ref_mv_bank;
+  xd->warp_param_bank = row->warp_param_bank;
+  xd->tree_type = SHARED_PART;
+  x->tip_unit_hooks = NULL;
+  av2_cfl_init(&xd->cfl, &cm->seq_params);
+  av2_init_above_context(&cm->above_contexts, av2_num_planes(cm),
+                         row->tile_row, xd);
+  x->rowmt_ibc_restrict =
+      cpi->mt_info.row_mt_enabled && cpi->mt_info.num_workers > 1;
+}
+
+static AVM_INLINE void row_mt_save_row_context(AV2_COMP *cpi, ThreadData *td,
+                                               RowMtCodingRowState *row) {
+  const MACROBLOCK *const x = &td->mb;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  (void)cpi;
+  memcpy(row->left_entropy_context, xd->left_entropy_context,
+         sizeof(row->left_entropy_context));
+  memcpy(row->left_partition_context, xd->left_partition_context,
+         sizeof(row->left_partition_context));
+  row->current_base_qindex = xd->current_base_qindex;
+  memcpy(row->thresh_freq_fact, x->thresh_freq_fact,
+         sizeof(row->thresh_freq_fact));
+  row->ref_mv_bank = xd->ref_mv_bank;
+  row->warp_param_bank = xd->warp_param_bank;
+}
+
+// Publish the row's current CDF as a coarse checkpoint for later rows.
+static void row_mt_publish_coarse_checkpoint(AV2_COMP *cpi,
+                                             const TileDataEnc *tile,
+                                             RowMtCodingRowState *row) {
+  AV2EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
+  if (enc_row_mt->row_search_cdf_mode < 2 ||
+      enc_row_mt->row_coarse_ckpts == NULL || row->tctx == NULL)
+    return;
+  const int tile_idx = row->tile_index;
+  int *const seq = &enc_row_mt->row_coarse_seq[tile_idx];
+  int expected = __atomic_load_n(seq, __ATOMIC_RELAXED);
+  if (expected & 1) return;
+  if (!__atomic_compare_exchange_n(seq, &expected, expected + 1, 0,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  memcpy(&enc_row_mt->row_coarse_ckpts[tile_idx], row->tctx,
+         sizeof(FRAME_CONTEXT));
+  __atomic_store_n(seq, (expected + 2), __ATOMIC_RELEASE);
+  (void)tile;
+}
+
+static void row_mt_seed_row_cdf(AV2_COMP *cpi, TileDataEnc *tile,
+                                RowMtCodingRowState *row) {
+  AV2EncRowMultiThreadInfo *const enc_row_mt = &cpi->mt_info.enc_row_mt;
+  const int mode = enc_row_mt->row_search_cdf_mode;
+  const int tile_idx = row->tile_index;
+  if (mode >= 2 && enc_row_mt->row_coarse_ckpts != NULL &&
+      row->sb_row > 0 && tile->allow_update_cdf) {
+    int *const seq = &enc_row_mt->row_coarse_seq[tile_idx];
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      const int s0 = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+      if ((s0 & 1) || s0 < 2) continue;
+      memcpy(row->tctx, &enc_row_mt->row_coarse_ckpts[tile_idx],
+             sizeof(FRAME_CONTEXT));
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const int s1 = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+      if (s0 == s1) return;
+    }
+  }
+  if (mode >= 1 || !tile->allow_update_cdf || row->sb_row == 0) {
+    memcpy(row->tctx, &tile->tctx, sizeof(FRAME_CONTEXT));
+  }
+}
+
+void av2_row_mt_init_row_state(AV2_COMP *cpi, RowMtCodingRowState *row) {
+  AV2_COMMON *const cm = &cpi->common;
+  TileDataEnc *const tile = &cpi->tile_data[row->tile_index];
+  const TileInfo *const tile_info = &tile->tile_info;
+  const int num_planes = av2_num_planes(cm);
+  const int tile_mb_cols =
+      (tile_info->mi_col_end - tile_info->mi_col_start + 2) >> 2;
+  const int num_mb_rows_in_sb =
+      ((1 << (cm->mib_size_log2 + MI_SIZE_LOG2)) + 8) >> 4;
+
+  row->tile_row = tile_info->tile_row;
+  row->tile_col = tile_info->tile_col;
+  row->sb_cols = av2_get_sb_cols_in_tile(cm, *tile_info);
+  row->tplist = cpi->token_info.tplist[row->tile_row][row->tile_col];
+  row->tplist_row = row->sb_row;
+
+  TokenExtra *tok = NULL;
+  get_start_tok(cpi, row->tile_row, row->tile_col, row->mi_row, &tok,
+                cm->mib_size_log2 + MI_SIZE_LOG2, num_planes);
+  row->start_tok = tok;
+  row->tok = tok;
+  const unsigned int chroma_offset =
+      get_token_alloc(num_mb_rows_in_sb, tile_mb_cols,
+                      cm->mib_size_log2 + MI_SIZE_LOG2, 1);
+  row->start_chroma = tok + chroma_offset;
+  row->tok_chroma = row->start_chroma;
+
+  memset(row->left_entropy_context, 0, sizeof(row->left_entropy_context));
+  memset(row->left_partition_context, 0,
+         sizeof(row->left_partition_context));
+  for (int i = 0; i < BLOCK_SIZES_ALL; ++i)
+    for (int j = 0; j < MB_MODE_COUNT; ++j)
+      row->thresh_freq_fact[i][j] = RD_THRESH_FAC_FRAC_VAL;
+  row->current_base_qindex = cm->quant_params.base_qindex;
+  av2_zero(row->ref_mv_bank);
+  av2_zero(row->warp_param_bank);
+  row_mt_seed_row_cdf(cpi, tile, row);
+  row->wait_ticks = 0;
+  row->started = 1;
+}
+
+int av2_row_mt_encode_span(AV2_COMP *cpi, ThreadData *td,
+                           RowMtCodingRowState *row, int sb_budget) {
+  AV2_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV2EncRowMultiThreadInfo *const enc_row_mt = &mt_info->enc_row_mt;
+  TileDataEnc *const tile_data = &cpi->tile_data[row->tile_index];
+  const TileInfo *const tile_info = &tile_data->tile_info;
+  AV2EncRowMultiThreadSync *const row_mt_sync = &tile_data->row_mt_sync;
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const bool row_mt_enabled = mt_info->row_mt_enabled;
+  const int decoupled = enc_row_mt->row_search_cdf_mode;
+  const int sb_cols_in_tile = row->sb_cols;
+  const BLOCK_SIZE sb_size = cm->sb_size;
+  const int mib_size = cm->mib_size;
+  const int mib_size_log2 = cm->mib_size_log2;
+  const int mi_row = row->mi_row;
+  const int sb_row = row->sb_row;
+  void (*const sync_write_ptr)(AV2EncRowMultiThreadSync *const, int, int, int) =
+      (tile_info->mi_row_end > mi_row + mib_size)
+          ? enc_row_mt->sync_write_ptr
+          : av2_row_mt_sync_write_dummy;
+  int processed = 0;
+
+  row_mt_load_row_context(cpi, td, row);
+  av2_row_mt_qos_begin_row();
+  if (td->mb.txfm_search_info.tx_result_cache != NULL)
+    av2_tx_cache_new_scope(td->mb.txfm_search_info.tx_result_cache);
+
+  r5_clear_tpl_mask_slots();
+  if (sb_cols_in_tile > 0) {
+    const int start_col = row->next_sb_col;
+    if (start_col < sb_cols_in_tile) {
+      r5_prepare_tpl_keep_ref_mask(
+          cpi, mi_row, tile_info->mi_col_start + start_col * mib_size,
+          start_col & 1);
+    }
+    if (start_col + 1 < sb_cols_in_tile) {
+      r5_prepare_tpl_keep_ref_mask(
+          cpi, mi_row, tile_info->mi_col_start + (start_col + 1) * mib_size,
+          (start_col + 1) & 1);
+    }
+  }
+
+  TokenExtra *tok = row->tok;
+  TokenExtra *tok_chroma = row->tok_chroma;
+
+  while (row->next_sb_col < sb_cols_in_tile && processed < sb_budget) {
+    if (__atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
+      row_mt_save_row_context(cpi, td, row);
+      row->tok = tok;
+      row->tok_chroma = tok_chroma;
+      av2_row_mt_qos_finish_row();
+      return ROW_MT_SPAN_ABORT;
+    }
+    const int sb_col_in_tile = row->next_sb_col;
+    const int mi_col = tile_info->mi_col_start + sb_col_in_tile * mib_size;
+    if (sb_col_in_tile + 1 < sb_cols_in_tile) {
+      r5_prepare_tpl_keep_ref_mask(cpi, mi_row, mi_col + mib_size,
+                                   (sb_col_in_tile + 1) & 1);
+    }
+    if (!av2_row_mt_sync_try_read(row_mt_sync, sb_row, sb_col_in_tile)) {
+      if (processed > 0) break;
+      const int64_t wait_t0 = row_mt_clock_ns_local();
+      (*(enc_row_mt->sync_read_ptr))(row_mt_sync, sb_row, sb_col_in_tile);
+      row->wait_ticks += row_mt_clock_ns_local() - wait_t0;
+    }
+#if CONFIG_MULTITHREAD
+    if (row_mt_enabled &&
+        __atomic_load_n(&enc_row_mt->row_mt_exit, __ATOMIC_ACQUIRE)) {
+      row_mt_save_row_context(cpi, td, row);
+      row->tok = tok;
+      row->tok_chroma = tok_chroma;
+      av2_row_mt_qos_finish_row();
+      return ROW_MT_SPAN_ABORT;
+    }
+#endif
+
+    av2_reset_is_mi_coded_map(xd, cm->mib_size);
+    BruActiveMode sb_active_mode = enc_get_cur_sb_active_mode(cm, mi_col, mi_row);
+    av2_set_sb_info(cm, xd, mi_row, mi_col, sb_active_mode);
+
+    if (tile_data->allow_update_cdf && row_mt_enabled &&
+        (tile_info->mi_row_start != mi_row) && decoupled == 0) {
+      if (tile_info->mi_col_start == mi_col) {
+        memcpy(xd->tile_ctx, x->row_ctx, sizeof(*xd->tile_ctx));
+      } else {
+        int wt_left = AVG_CDF_WEIGHT_LEFT;
+        int wt_tr = AVG_CDF_WEIGHT_TOP_RIGHT;
+        if (tile_info->mi_col_end > (mi_col + mib_size))
+          av2_avg_cdf_symbols(xd->tile_ctx, x->row_ctx + sb_col_in_tile,
+                              wt_left, wt_tr);
+        else
+          av2_avg_cdf_symbols(xd->tile_ctx, x->row_ctx + sb_col_in_tile - 1,
+                              wt_left, wt_tr);
+      }
+    }
+
+    av2_set_cost_upd_freq(cpi, td, tile_info, mi_row, mi_col);
+    xd->cur_frame_force_integer_mv = cm->features.cur_frame_force_integer_mv;
+    x->source_variance = UINT_MAX;
+    x->source_sad = UINT_MAX;
+    x->source_sad_level = kMedSad;
+    x->force_zeromv_skip_for_sb_nonrd = 0;
+    td->mb.cb_coef_buff = av2_get_cb_coeff_buffer(cpi, mi_row, mi_col);
+    av2_reset_refmv_bank(cm, xd, tile_info, mi_row, mi_col);
+
+    const struct segmentation *const seg = &cm->seg;
+    int seg_skip = 0;
+    if (seg->enabled) {
+      const uint8_t *const map =
+          seg->update_map ? cpi->enc_seg.map : cm->last_frame_seg_map;
+      const int segment_id =
+          map ? get_segment_id(&cm->mi_params, map, sb_size, mi_row, mi_col)
+              : 0;
+      seg_skip = segfeature_active(seg, segment_id, SEG_LVL_SKIP);
+    }
+
+    BruActiveMode cur_sb_active_mode =
+        enc_get_cur_sb_active_mode(cm, mi_col, mi_row);
+    assert(xd->sbi->sb_active_mode == cur_sb_active_mode);
+    if (cm->bridge_frame_info.is_bridge_frame) {
+      CHROMA_REF_INFO chroma_ref_info;
+      av2_reset_ptree_in_sbi(xd->sbi, xd->tree_type);
+      xd->sbi->ptree_root[av2_get_sdp_idx(xd->tree_type)]->partition =
+          PARTITION_NONE;
+      set_chroma_ref_info(
+          xd->tree_type, mi_row, mi_col, 0, cm->seq_params.sb_size,
+          &chroma_ref_info,
+          &xd->sbi->ptree_root[av2_get_sdp_idx(xd->tree_type)]->chroma_ref_info,
+          BLOCK_INVALID, PARTITION_NONE, xd->plane[1].subsampling_x,
+          xd->plane[1].subsampling_y);
+      av2_set_offsets_without_segment_id(cpi, &tile_data->tile_info, &td->mb,
+                                         mi_row, mi_col, cm->seq_params.sb_size,
+                                         NULL);
+      set_sb_mbmi_bru_mode(cm, xd, mi_col, mi_row, cm->seq_params.sb_size,
+                           BRU_INACTIVE_SB);
+      initialize_chroma_ref_info(mi_row, mi_col, cm->seq_params.sb_size,
+                                 &xd->mi[0]->chroma_ref_info);
+      bru_set_default_inter_mb_mode_info(cm, xd, xd->mi[0],
+                                         cm->seq_params.sb_size);
+      const int w = mi_size_wide[sb_size];
+      const int h = mi_size_high[sb_size];
+      const int x_inside_boundary = AVMMIN(w, cm->mi_params.mi_cols - mi_col);
+      const int y_inside_boundary = AVMMIN(h, cm->mi_params.mi_rows - mi_row);
+      bru_zero_sb_mvs(cm, -1, mi_row, mi_col, x_inside_boundary,
+                      y_inside_boundary);
+      av2_reset_entropy_context(xd, cm->seq_params.sb_size, av2_num_planes(cm));
+      bridge_frame_decode_partition_sb(cpi, td, &tile_data->tile_info, mi_row,
+                                       mi_col, cm->seq_params.sb_size);
+    } else if (cm->bru.enabled && (cur_sb_active_mode != BRU_ACTIVE_SB)) {
+      CHROMA_REF_INFO chroma_ref_info;
+      av2_reset_ptree_in_sbi(xd->sbi, xd->tree_type);
+      xd->sbi->ptree_root[av2_get_sdp_idx(xd->tree_type)]->partition =
+          PARTITION_NONE;
+      set_chroma_ref_info(xd->tree_type, mi_row, mi_col, 0,
+                          cm->seq_params.sb_size, &chroma_ref_info,
+                          &xd->sbi->ptree_root[av2_get_sdp_idx(xd->tree_type)]
+                               ->chroma_ref_info,
+                          BLOCK_INVALID, PARTITION_NONE,
+                          xd->plane[1].subsampling_x,
+                          xd->plane[1].subsampling_y);
+      av2_set_offsets_without_segment_id(cpi, &tile_data->tile_info, &td->mb,
+                                         mi_row, mi_col, cm->seq_params.sb_size,
+                                         NULL);
+      set_sb_mbmi_bru_mode(cm, xd, mi_col, mi_row, cm->seq_params.sb_size,
+                           cur_sb_active_mode);
+      initialize_chroma_ref_info(mi_row, mi_col, cm->seq_params.sb_size,
+                                 &xd->mi[0]->chroma_ref_info);
+      bru_set_default_inter_mb_mode_info(cm, xd, xd->mi[0],
+                                         cm->seq_params.sb_size);
+      const int w = mi_size_wide[sb_size];
+      const int h = mi_size_high[sb_size];
+      const int x_inside_boundary = AVMMIN(w, cm->mi_params.mi_cols - mi_col);
+      const int y_inside_boundary = AVMMIN(h, cm->mi_params.mi_rows - mi_row);
+      bru_zero_sb_mvs(cm, cm->bru.update_ref_idx, mi_row, mi_col,
+                      x_inside_boundary, y_inside_boundary);
+      if (cur_sb_active_mode == BRU_SUPPORT_SB) bru_copy_sb(cm, mi_col, mi_row);
+      av2_reset_entropy_context(xd, cm->seq_params.sb_size,
+                                av2_num_planes(cm));
+    } else {
+      x->tip_unit_hooks =
+          av2_tip_memo_sb_begin(cm, xd->error_info, &td->tip_memo);
+      encode_rd_sb(cpi, td, tile_data, &tok, &tok_chroma, mi_row, mi_col,
+                   seg_skip);
+      x->tip_unit_hooks = NULL;
+    }
+
+    if (tile_data->allow_update_cdf && row_mt_enabled &&
+        (tile_info->mi_row_end > (mi_row + mib_size)) && decoupled == 0) {
+      if (sb_cols_in_tile == 1)
+        memcpy(x->row_ctx, xd->tile_ctx, sizeof(*xd->tile_ctx));
+      else if (sb_col_in_tile >= 1)
+        memcpy(x->row_ctx + sb_col_in_tile - 1, xd->tile_ctx,
+               sizeof(*xd->tile_ctx));
+    }
+
+    row->tok = tok;
+    row->tok_chroma = tok_chroma;
+    row->next_sb_col = sb_col_in_tile + 1;
+    sync_write_ptr(row_mt_sync, sb_row, sb_col_in_tile, sb_cols_in_tile);
+    if (row_mt_enabled) {
+      av2_row_mt_sched_notify_progress(cpi, row->tile_index, sb_row);
+    }
+    processed++;
+  }
+
+  row_mt_save_row_context(cpi, td, row);
+  row->tok = tok;
+  row->tok_chroma = tok_chroma;
+  av2_row_mt_qos_finish_row();
+
+  if (row->next_sb_col >= sb_cols_in_tile) {
+    const int tile_mb_cols =
+        (tile_info->mi_col_end - tile_info->mi_col_start + 2) >> 2;
+    const int num_mb_rows_in_sb =
+        ((1 << (cm->mib_size_log2 + MI_SIZE_LOG2)) + 8) >> 4;
+    const int intra_sdp_enabled = is_sdp_enabled_in_keyframe(cm);
+    TokenList row_record;
+    row_record.start = row->start_tok;
+    row_record.count = (unsigned int)(tok - row->start_tok);
+    row_record.start_chroma = row->start_chroma;
+    row_record.count_chroma = (unsigned int)(tok_chroma - row->start_chroma);
+    if (intra_sdp_enabled) {
+      assert((unsigned int)(tok_chroma - row->start_tok) <=
+             get_token_alloc(num_mb_rows_in_sb, tile_mb_cols,
+                             cm->mib_size_log2 + MI_SIZE_LOG2,
+                             av2_num_planes(cm)));
+    } else {
+      assert((unsigned int)(tok - row->start_tok) <=
+             get_token_alloc(num_mb_rows_in_sb, tile_mb_cols,
+                             cm->mib_size_log2 + MI_SIZE_LOG2,
+                             av2_num_planes(cm)));
+    }
+    row->tplist[row->tplist_row] = row_record;
+    row_mt_publish_coarse_checkpoint(cpi, tile_data, row);
+    return ROW_MT_SPAN_DONE;
+  }
+  return ROW_MT_SPAN_MORE;
+}
+
 /*!\brief Encode a tile
  *
  * \ingroup partition_search
@@ -2300,7 +2681,10 @@ static AVM_INLINE void encode_tiles(AV2_COMP *cpi) {
 
   assert(IMPLIES(cpi->tile_data == NULL,
                  cpi->allocated_tiles < tile_cols * tile_rows));
-  if (cpi->allocated_tiles < tile_cols * tile_rows) av2_alloc_tile_data(cpi);
+  if (cpi->allocated_tiles < tile_cols * tile_rows) {
+    av2_row_mt_mem_dealloc(cpi);
+    av2_alloc_tile_data(cpi);
+  }
 
   av2_init_tile_data(cpi);
   alloc_inter_modes_info_data(cm, &cpi->td.mb);

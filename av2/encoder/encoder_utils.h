@@ -1200,6 +1200,11 @@ static AVM_INLINE void av2_set_tile_info(AV2_COMMON *const cm,
   av2_calculate_tile_rows(tiles);
 }
 
+// Optional tile planner (R15): evaluates legal superblock-aligned grids
+// against the current source work map. Opt-in via AV2_TILE_PLANNER=1 and only
+// applies to automatic (unconfigured) uniform tile layouts.
+void av2_tile_planner_maybe_apply(AV2_COMP *cpi);
+
 void reallocate_sb_size_dependent_buffers(AV2_COMP *cpi);
 #ifdef __cplusplus
 }  // extern "C"

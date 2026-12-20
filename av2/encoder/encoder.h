@@ -1710,6 +1710,44 @@ typedef struct {
   int num_threads_working;
 } AV2EncRowMultiThreadSync;
 
+/*!
+ * \brief Resumable coding state of one superblock row (row-MT span scheduler).
+ *
+ * A row is split into spans ending at the available above-right frontier or a
+ * bounded superblock budget. The worker that runs a span owns the row state
+ * exclusively; on yield the mutable row context is saved here so a different
+ * worker can continue from the next column without re-encoding.
+ */
+typedef struct RowMtCodingRowState {
+  int tile_index;
+  int tile_row;
+  int tile_col;
+  int sb_row;
+  int mi_row;
+  int sb_cols;
+  int next_sb_col;
+  int started;
+  int state;  /*!< 0 unstarted, 1 active, 2 done */
+  int owner;  /*!< worker id while a span is running, -1 otherwise */
+  int ready;  /*!< 1 when the next span column is above-right unlocked */
+  int tctx_slot;
+  FRAME_CONTEXT *tctx;
+  TokenExtra *start_tok;
+  TokenExtra *tok;
+  TokenExtra *start_chroma;
+  TokenExtra *tok_chroma;
+  TokenList *tplist;
+  int tplist_row;
+  ENTROPY_CONTEXT left_entropy_context[MAX_MB_PLANE][MAX_MIB_SIZE];
+  PARTITION_CONTEXT left_partition_context[MAX_MB_PLANE][MAX_MIB_SIZE];
+  int current_base_qindex;
+  int thresh_freq_fact[BLOCK_SIZES_ALL][MB_MODE_COUNT];
+  REF_MV_BANK ref_mv_bank;
+  WARP_PARAM_BANK warp_param_bank;
+  int64_t compute_ticks;
+  int64_t wait_ticks;
+} RowMtCodingRowState;
+
 /*!\cond */
 
 // TODO(jingning) All spatially adaptive variables should go to TileDataEnc.
@@ -1721,6 +1759,8 @@ typedef struct TileDataEnc {
   InterModeRdModel inter_mode_rd_models[BLOCK_SIZES_ALL];
   AV2EncRowMultiThreadSync row_mt_sync;
   MV firstpass_top_mv;
+  RowMtCodingRowState *row_coding_states;
+  int num_row_coding_states;
 } TileDataEnc;
 
 typedef struct RD_COUNTS {
@@ -1842,6 +1882,39 @@ struct TipFirst;
 /*!\endcond */
 
 /*!
+ * \brief Versioned descriptor for worker-side per-frame setup (R19).
+ */
+typedef struct EncWorkerSetup {
+  uint64_t version;
+  int valid;
+  int zero_counts;
+  int need_opfl_scratch;
+  int use_tx_result_cache;
+  int cost_upd_mv;
+  int allow_intrabc;
+  int cyclic_refresh;
+  MvSubpelPrecision fr_mv_precision;
+  FRAME_COUNTS seed_counts;
+} EncWorkerSetup;
+
+/*!
+ * \brief Retiring worker contribution for asynchronous counter reduction (R20).
+ */
+typedef struct EncRetiredContrib {
+  int state; /*!< 0 empty, 1 ready, 2 consumed */
+  FRAME_COUNTS counts;
+  RD_COUNTS rd_counts;
+  unsigned int txb_split_count;
+  int palette_pixels;
+  int intrabc_used;
+  int deltaq_used;
+  int actual_num_seg1_blocks;
+  int actual_num_seg2_blocks;
+  int cnt_zeromv;
+  unsigned int tx_search_count;
+} EncRetiredContrib;
+
+/*!
  * \brief Encoder data related to row-based multi-threading
  */
 typedef struct {
@@ -1904,6 +1977,74 @@ typedef struct {
    */
   void (*sync_write_ptr)(AV2EncRowMultiThreadSync *const, int, int, int);
   /**@}*/
+
+  /*! Active span scheduler for the current coding frame (R11/R12/R17). */
+  void *coding_sched;
+  /*! Decoupled row search CDF mode (R16): 0 legacy handoff, 1 private rows,
+   *  2 private rows seeded from a coarse upper checkpoint. */
+  int row_search_cdf_mode;
+  /*! R11 span budget in superblocks. */
+  int row_span_budget;
+
+  /*! R13 measured row compute-time history and probing state. */
+  double *row_cost_history;
+  double *row_delay_history;
+  int row_cost_rows;
+  int row_cost_tile_cols;
+  int row_cost_tile_rows;
+  int row_cost_frame_type;
+  int row_cost_valid;
+  int row_cost_frames;
+  int row_team_probe_countdown;
+  int last_team_width;
+
+  /*! R14 per-tile normalized compute-cost history. */
+  double tile_work_ewma[MAX_TILE_ROWS * MAX_TILE_COLS];
+  int tile_work_valid;
+  int tile_work_tile_cols;
+  int tile_work_tile_rows;
+  int tile_work_frame_type;
+  int tile_work_frames;
+  int64_t tile_mt_elapsed[MAX_TILE_ROWS * MAX_TILE_COLS];
+
+  /*! R11/R16 per-row CDF context pool. */
+  FRAME_CONTEXT *row_tctx_pool;
+  int *row_tctx_free_stack;
+  int row_tctx_pool_size;
+  int row_tctx_free_top;
+  int row_tctx_lock;
+  /*! Coarse CDF checkpoint per tile (R16 mode 2) with seqlock versions. */
+  FRAME_CONTEXT *row_coarse_ckpts;
+  int *row_coarse_seq;
+  int row_coarse_ckpt_tiles;
+
+  /*! R19 frozen immutable frame seed for worker-side setup. */
+  MACROBLOCK *worker_seed_mb;
+  RD_COUNTS worker_seed_rd_counts;
+  WinnerModeStats *worker_seed_winner_stats;
+  MvJointShellCost *worker_seed_nmv;
+  MvJointShellCost *worker_seed_dv;
+  EncWorkerSetup worker_setup;
+  uint64_t worker_seed_version;
+
+  /*! R15 cached tile plan (stable across frames at a given geometry). */
+  int tile_plan_valid;
+  int tile_plan_width;
+  int tile_plan_height;
+  int tile_plan_sb_size;
+  int tile_plan_uniform;
+  int tile_plan_log2_cols;
+  int tile_plan_log2_rows;
+  int tile_plan_cols;
+  int tile_plan_rows;
+  int tile_plan_col_start[MAX_TILE_COLS + 1];
+  int tile_plan_row_start[MAX_TILE_ROWS + 1];
+
+  /*! R20 retirement reduction tree. */
+  EncRetiredContrib *retired_nodes;
+  int retired_base;
+  int retired_num_workers;
+  int retired_active;
 } AV2EncRowMultiThreadInfo;
 
 /*!

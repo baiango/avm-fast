@@ -34,6 +34,16 @@ struct macroblock;
 struct yv12_buffer_config;
 struct AV2_COMP;
 struct ThreadData;
+struct RowMtCodingRowState;
+
+#define ROW_MT_SPAN_MORE 0
+#define ROW_MT_SPAN_DONE 1
+#define ROW_MT_SPAN_ABORT 2
+
+void av2_row_mt_init_row_state(struct AV2_COMP *cpi,
+                               struct RowMtCodingRowState *row);
+int av2_row_mt_encode_span(struct AV2_COMP *cpi, struct ThreadData *td,
+                           struct RowMtCodingRowState *row, int sb_budget);
 
 void av2_setup_src_planes(struct macroblock *x,
                           const struct yv12_buffer_config *src, int mi_row,

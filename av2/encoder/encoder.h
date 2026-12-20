@@ -1816,6 +1816,8 @@ typedef struct ThreadData {
   // Per-thread 32-byte-aligned plane scratch buffers (src_diff and temp_coeff).
   int16_t *src_diff_buf;
   int32_t *temp_coeff_buf;
+  // Per-thread arena for partition/context-tree search allocations.
+  struct PmcArena *pmc_arena;
 } ThreadData;
 
 static AVM_INLINE void av2_alloc_dv_joint_shell_cost(AV2_COMMON *cm,
@@ -3249,6 +3251,10 @@ typedef struct AV2_COMP {
    */
   int lfmt_pool_nthreads;
   AVxWorker *lfmt_pool_workers;
+  /*!
+   * Nested partition/mode/transform search lane pool (lazily created).
+   */
+  struct SearchPool *search_pool;
   /*!
    * Persistent per-worker GDF evaluation scratch for AV2_LFMT, reused across
    * frames and freed with the compressor context.

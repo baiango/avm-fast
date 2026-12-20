@@ -18,6 +18,7 @@
 #include "av2/common/av2_common_int.h"
 #include "av2/common/intra_dip.h"
 #include "av2/common/reconintra.h"
+#include "av2/encoder/search_threads.h"
 
 /* AV2_INTRA_PROF=1: where intra mode RD spends its time. Two calls carry a
  * candidate: the model RD (prediction + model distortion, used for pruning) and
@@ -490,6 +491,160 @@ static AVM_INLINE void cfl_txfm_rd_in_plane_cached(
   cache_valid[pidx] |= bit;
 }
 
+typedef struct CflAlphaTask {
+  const AV2_COMP *cpi;
+  MACROBLOCK *parent_x;
+  BLOCK_SIZE plane_bsize;
+  int plane; /* AVM_PLANE_U/AVM_PLANE_V */
+  int sign;  /* CFL_SIGN_NEG or CFL_SIGN_POS */
+  int64_t best_rd;
+  RD_STATS mag_stats[CFL_ALPHABET_SIZE];
+  RD_STATS zero_stats;
+  int zero_valid;
+} CflAlphaTask;
+
+static void cfl_alpha_task(SearchTaskCtx *ctx, void *arg) {
+  CflAlphaTask *const t = (CflAlphaTask *)arg;
+  SearchBranch b;
+  ThreadData *const ptd = (ThreadData *)t->parent_x;
+  if (!av2_search_branch_init(&b, ctx->lane, t->cpi, ptd, t->parent_x,
+                              (BLOCK_SIZE)BLOCK_SIZES_ALL)) {
+    return;
+  }
+  MACROBLOCK *const bx = b.x;
+  MACROBLOCKD *const xd = b.xd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  xd->cfl.use_dc_pred_cache = 1;
+  av2_cfl_search_cache_begin(&xd->cfl);
+  xd->cfl.dc_pred_is_cached[0] = 0;
+  xd->cfl.dc_pred_is_cached[1] = 0;
+  const int pidx = t->plane - AVM_PLANE_U;
+  const int other_plane = 1 - pidx;
+  if (t->sign == CFL_SIGN_NEG) {
+    av2_init_rd_stats(&t->zero_stats);
+    mbmi->cfl_alpha_idx = 0;
+    mbmi->cfl_alpha_signs =
+        pidx == 0 ? PLANE_SIGN_TO_JOINT_SIGN(CFL_PRED_U, CFL_SIGN_ZERO,
+                                             CFL_SIGN_NEG)
+                  : PLANE_SIGN_TO_JOINT_SIGN(CFL_PRED_U, CFL_SIGN_NEG,
+                                             CFL_SIGN_ZERO);
+    av2_txfm_rd_in_plane(bx, t->cpi, &t->zero_stats, t->best_rd, 0, t->plane,
+                         t->plane_bsize, FTXS_NONE, 0);
+    t->zero_valid = 1;
+  }
+  for (int c = 0; c < CFL_ALPHABET_SIZE; ++c) {
+    av2_init_rd_stats(&t->mag_stats[c]);
+    mbmi->cfl_alpha_idx =
+        pidx == 0 ? (c << CFL_ALPHABET_SIZE_LOG2) : c;
+    mbmi->cfl_alpha_signs =
+        pidx == 0 ? PLANE_SIGN_TO_JOINT_SIGN(CFL_PRED_U, t->sign, t->sign)
+                  : PLANE_SIGN_TO_JOINT_SIGN(CFL_PRED_U, t->sign, t->sign);
+    av2_txfm_rd_in_plane(bx, t->cpi, &t->mag_stats[c], t->best_rd, 0, t->plane,
+                         t->plane_bsize, FTXS_NONE, 0);
+  }
+  (void)other_plane;
+  av2_cfl_search_cache_end(&xd->cfl);
+}
+
+static int cfl_rd_pick_alpha_parallel(MACROBLOCK *const x,
+                                      const AV2_COMP *const cpi,
+                                      int64_t best_rd) {
+  if (!av2_search_item_enabled(5) || x->search_branch) return INT_MIN;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  const MACROBLOCKD_PLANE *const pd = &xd->plane[AVM_PLANE_U];
+  const ModeCosts *mode_costs = &x->mode_costs;
+  const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
+      xd, mbmi, PLANE_TYPE_UV, pd->subsampling_x, pd->subsampling_y);
+  if ((int)plane_bsize < BLOCK_32X32) return INT_MIN;
+  if (av2_search_pool_num_workers(cpi) < 2) return INT_MIN;
+  CflAlphaTask tasks[4];
+  const int signs[2] = { CFL_SIGN_NEG, CFL_SIGN_POS };
+  for (int i = 0; i < 4; ++i) {
+    CflAlphaTask *const t = &tasks[i];
+    t->cpi = cpi;
+    t->parent_x = x;
+    t->plane_bsize = plane_bsize;
+    t->plane = (i < 2) ? AVM_PLANE_U : AVM_PLANE_V;
+    t->sign = signs[i & 1];
+    t->best_rd = best_rd;
+    t->zero_valid = 0;
+    av2_init_rd_stats(&t->zero_stats);
+    for (int c = 0; c < CFL_ALPHABET_SIZE; ++c)
+      av2_init_rd_stats(&t->mag_stats[c]);
+  }
+  const int lanes = av2_search_run((AV2_COMP *)cpi, 4, cfl_alpha_task, tasks,
+                                   sizeof(tasks[0]));
+  if (lanes == 0) return INT_MIN;
+  const int cfl_ctx = get_cfl_ctx(xd);
+  const int64_t mode_rd =
+      RDCOST(x->rdmult, mode_costs->cfl_mode_cost[cfl_ctx][1], 0);
+  int64_t best_rd_uv[CFL_JOINT_SIGNS][CFL_PRED_PLANES];
+  int best_c[CFL_JOINT_SIGNS][CFL_PRED_PLANES];
+  for (int js = 0; js < CFL_JOINT_SIGNS; ++js) {
+    for (int p = 0; p < CFL_PRED_PLANES; ++p) {
+      best_rd_uv[js][p] = INT64_MAX;
+      best_c[js][p] = 0;
+    }
+  }
+  for (int js = 0; js < CFL_JOINT_SIGNS; ++js) {
+    for (int pidx = 0; pidx < CFL_PRED_PLANES; ++pidx) {
+      const int sign = pidx == 0 ? CFL_SIGN_U(js) : CFL_SIGN_V(js);
+      if (sign == CFL_SIGN_ZERO) {
+        const CflAlphaTask *const t = &tasks[pidx * 2];
+        const RD_STATS *const st = &t->zero_stats;
+        if (!t->zero_valid || st->rate == INT_MAX) continue;
+        const int rate = st->rate + mode_costs->cfl_cost[js][pidx][0];
+        best_rd_uv[js][pidx] = RDCOST(x->rdmult, rate, st->dist);
+        best_c[js][pidx] = 0;
+      } else {
+        const int si = sign == CFL_SIGN_NEG ? 0 : 1;
+        const CflAlphaTask *const t = &tasks[pidx * 2 + si];
+        for (int c = 0; c < CFL_ALPHABET_SIZE; ++c) {
+          const RD_STATS *const st = &t->mag_stats[c];
+          if (st->rate == INT_MAX) continue;
+          const int rate = st->rate + mode_costs->cfl_cost[js][pidx][c];
+          const int64_t rd = RDCOST(x->rdmult, rate, st->dist);
+          if (rd < best_rd_uv[js][pidx]) {
+            best_rd_uv[js][pidx] = rd;
+            best_c[js][pidx] = c;
+          }
+        }
+      }
+    }
+  }
+  int8_t best_joint_sign = -1;
+  int64_t best_total_rd = best_rd;
+  for (int js = 0; js < CFL_JOINT_SIGNS; ++js) {
+    if (best_rd_uv[js][CFL_PRED_U] == INT64_MAX ||
+        best_rd_uv[js][CFL_PRED_V] == INT64_MAX)
+      continue;
+    const int64_t total =
+        mode_rd + best_rd_uv[js][CFL_PRED_U] + best_rd_uv[js][CFL_PRED_V];
+    if (total < best_total_rd) {
+      best_total_rd = total;
+      best_joint_sign = (int8_t)js;
+    }
+  }
+  int best_rate_overhead = INT_MAX;
+  uint8_t ind = 0;
+  if (best_joint_sign >= 0) {
+    const int u = best_c[best_joint_sign][CFL_PRED_U];
+    const int v = best_c[best_joint_sign][CFL_PRED_V];
+    ind = (u << CFL_ALPHABET_SIZE_LOG2) + v;
+    best_rate_overhead = mode_costs->cfl_cost[best_joint_sign][CFL_PRED_U][u] +
+                         mode_costs->cfl_cost[best_joint_sign][CFL_PRED_V][v];
+  } else {
+    best_joint_sign = 0;
+  }
+  mbmi->cfl_alpha_idx = ind;
+  mbmi->cfl_alpha_signs = best_joint_sign;
+  xd->cfl.use_dc_pred_cache = 0;
+  xd->cfl.dc_pred_is_cached[0] = 0;
+  xd->cfl.dc_pred_is_cached[1] = 0;
+  return best_rate_overhead;
+}
+
 static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
                              int64_t best_rd) {
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -504,6 +659,10 @@ static int cfl_rd_pick_alpha(MACROBLOCK *const x, const AV2_COMP *const cpi,
           is_mhccp_allowed(&cpi->common, xd)));
 
   assert(plane_bsize < BLOCK_SIZES_ALL);
+  {
+    const int par = cfl_rd_pick_alpha_parallel(x, cpi, best_rd);
+    if (par != INT_MIN) return par;
+  }
   xd->cfl.use_dc_pred_cache = 1;
   av2_cfl_search_cache_begin(&xd->cfl);
   xd->cfl.dc_pred_is_cached[0] = 0;
@@ -1920,6 +2079,156 @@ static AVM_INLINE void restore_palette_color_map(MACROBLOCKD *xd,
 // detailed transform search(with Rate - Distortion Optimized Quantization RDOQ
 // enabled) to find the best configuration. If disabled, it refines only the
 // single best intra candidate mode.
+typedef struct IntraWinnerRefineTask {
+  const AV2_COMP *cpi;
+  MACROBLOCK *parent_x;
+  PICK_MODE_CONTEXT *parent_ctx;
+  BLOCK_SIZE bsize;
+  int mode_cost;
+  int mode_idx;
+  int64_t initial_best_rd;
+  int initial_rate;
+  int initial_rate_tokenonly;
+  int64_t initial_distortion;
+  int initial_skippable;
+  MB_MODE_INFO initial_best_mbmi;
+  SearchBranch branch;
+  int evaluated;
+  int64_t best_rd;
+  int rate;
+  int rate_tokenonly;
+  int64_t distortion;
+  int skippable;
+  MB_MODE_INFO best_mbmi;
+  uint16_t *overlay_origin[MAX_MB_PLANE];
+  int overlay_stride[MAX_MB_PLANE];
+  int plane_w[MAX_MB_PLANE];
+  int plane_h[MAX_MB_PLANE];
+  int parent_stride[MAX_MB_PLANE];
+  uint16_t *parent_dst[MAX_MB_PLANE];
+  int num_planes;
+} IntraWinnerRefineTask;
+
+static void intra_winner_refine_task(SearchTaskCtx *ctx, void *arg) {
+  IntraWinnerRefineTask *const t = (IntraWinnerRefineTask *)arg;
+  ThreadData *const ptd = (ThreadData *)t->parent_x;
+  if (!av2_search_branch_init(&t->branch, ctx->lane, t->cpi, ptd,
+                              t->parent_x, t->bsize)) {
+    return;
+  }
+  const int num_planes = t->branch.num_planes;
+  if (!av2_search_branch_clone_ctx(&t->branch, t->parent_ctx, num_planes))
+    return;
+  MACROBLOCK *const x = t->branch.x;
+  MACROBLOCKD *const xd = t->branch.xd;
+  MB_MODE_INFO *const mbmi = t->branch.mbmi;
+  PICK_MODE_CONTEXT *const bctx = t->branch.ctx;
+  if (t->mode_idx >= x->winner_mode_count) return;
+  *mbmi = x->winner_mode_stats[t->mode_idx].mbmi;
+  if (!is_winner_mode_processing_enabled(t->cpi, mbmi)) return;
+  restore_palette_color_map(xd, t->bsize, mbmi,
+                            x->winner_mode_stats[t->mode_idx].color_index_map,
+                            bctx);
+  set_mode_eval_params(t->cpi, x, WINNER_MODE_EVAL);
+  int64_t best_rd = t->initial_best_rd;
+  int rate = t->initial_rate;
+  int rate_tokenonly = t->initial_rate_tokenonly;
+  int64_t distortion = t->initial_distortion;
+  int skippable = t->initial_skippable;
+  MB_MODE_INFO best_mbmi = t->initial_best_mbmi;
+  if (intra_block_yrd(t->cpi, x, t->bsize, t->mode_cost, &best_rd, &rate,
+                      &rate_tokenonly, &distortion, &skippable, &best_mbmi,
+                      bctx)) {
+    t->evaluated = 1;
+    t->best_rd = best_rd;
+    t->rate = rate;
+    t->rate_tokenonly = rate_tokenonly;
+    t->distortion = distortion;
+    t->skippable = skippable;
+    t->best_mbmi = best_mbmi;
+  }
+  t->num_planes = num_planes;
+  for (int p = 0; p < num_planes; ++p) {
+    t->overlay_origin[p] = t->branch.overlay_origin[p];
+    t->overlay_stride[p] = t->branch.overlay_stride[p];
+    t->plane_w[p] = t->branch.plane_w[p];
+    t->plane_h[p] = t->branch.plane_h[p];
+    t->parent_stride[p] = t->branch.parent_stride[p];
+    t->parent_dst[p] = t->branch.parent_dst[p];
+  }
+}
+
+static int refine_winner_intra_mode_tx_parallel(
+    const AV2_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mode_cost,
+    int64_t *best_rd_so_far, int *rate, int *rate_tokenonly,
+    int64_t *distortion, int *skippable, MB_MODE_INFO *best_mbmi,
+    PICK_MODE_CONTEXT *ctx) {
+  if (x->search_branch || x->winner_mode_count <= 1) return 0;
+  if ((int)bsize < BLOCK_32X32) return 0;
+  if (!av2_search_item_enabled(3)) return 0;
+  if (av2_search_pool_num_workers(cpi) < 2) return 0;
+  const int ntasks = x->winner_mode_count < MAX_WINNER_MODE_COUNT
+                         ? x->winner_mode_count
+                         : MAX_WINNER_MODE_COUNT;
+  if (ntasks <= 1) return 0;
+  IntraWinnerRefineTask tasks[MAX_WINNER_MODE_COUNT];
+  memset(tasks, 0, sizeof(tasks));
+  for (int i = 0; i < ntasks; ++i) {
+    IntraWinnerRefineTask *const t = &tasks[i];
+    t->cpi = cpi;
+    t->parent_x = x;
+    t->parent_ctx = ctx;
+    t->bsize = bsize;
+    t->mode_cost = mode_cost;
+    t->mode_idx = i;
+    t->initial_best_rd = *best_rd_so_far;
+    t->initial_rate = *rate;
+    t->initial_rate_tokenonly = *rate_tokenonly;
+    t->initial_distortion = *distortion;
+    t->initial_skippable = *skippable;
+    t->initial_best_mbmi = *best_mbmi;
+  }
+  const int lanes = av2_search_run((AV2_COMP *)cpi, ntasks,
+                                   intra_winner_refine_task, tasks,
+                                   sizeof(tasks[0]));
+  if (lanes == 0) return 0;
+  int best_i = -1;
+  int64_t best_rd = *best_rd_so_far;
+  for (int i = 0; i < ntasks; ++i) {
+    if (tasks[i].evaluated && tasks[i].best_rd < best_rd) {
+      best_rd = tasks[i].best_rd;
+      best_i = i;
+    }
+  }
+  if (best_i >= 0) {
+    IntraWinnerRefineTask *const t = &tasks[best_i];
+    av2_copy_tree_context(ctx, t->branch.ctx, t->num_planes);
+    for (int p = 0; p < t->num_planes; ++p) {
+      uint16_t *const dst = t->parent_dst[p];
+      const uint16_t *const src = t->overlay_origin[p];
+      if (dst == NULL || src == NULL) continue;
+      for (int y = 0; y < t->plane_h[p]; ++y) {
+        memcpy(dst + (size_t)y * t->parent_stride[p],
+               src + (size_t)y * t->overlay_stride[p],
+               (size_t)t->plane_w[p] * sizeof(*dst));
+      }
+    }
+    *best_rd_so_far = t->best_rd;
+    *rate = t->rate;
+    *rate_tokenonly = t->rate_tokenonly;
+    *distortion = t->distortion;
+    *skippable = t->skippable;
+    *best_mbmi = t->best_mbmi;
+    restore_palette_color_map(&x->e_mbd, bsize, best_mbmi,
+                              x->winner_mode_stats[t->mode_idx].color_index_map,
+                              ctx);
+  } else {
+    restore_palette_color_map(&x->e_mbd, bsize, best_mbmi,
+                              x->winner_mode_stats[0].color_index_map, ctx);
+  }
+  return 1;
+}
+
 static AVM_INLINE void refine_winner_intra_mode_tx(
     const AV2_COMP *const cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mode_cost,
     int64_t *best_rd_so_far, int *rate, int *rate_tokenonly,
@@ -1937,6 +2246,11 @@ static AVM_INLINE void refine_winner_intra_mode_tx(
   // quantized coeffs, do an extra search for the best tx type/better R-D
   // optimization of quantized coeffs.
   if (cpi->sf.winner_mode_sf.multi_winner_mode_type) {
+    if (refine_winner_intra_mode_tx_parallel(
+            cpi, x, bsize, mode_cost, best_rd_so_far, rate, rate_tokenonly,
+            distortion, skippable, best_mbmi, ctx)) {
+      return;
+    }
     int best_mode_idx = 0;
 
     for (int mode_idx = 0; mode_idx < x->winner_mode_count; ++mode_idx) {
@@ -1971,6 +2285,73 @@ static AVM_INLINE void refine_winner_intra_mode_tx(
   }
 }
 
+typedef struct IntraDipTask {
+  const AV2_COMP *cpi;
+  MACROBLOCK *parent_x;
+  PICK_MODE_CONTEXT *parent_ctx;
+  BLOCK_SIZE bsize;
+  int mode_cost;
+  int64_t best_rd_so_far;
+  SearchBranch branch;
+  int inited;
+  int selected;
+  int rate;
+  int rate_tokenonly;
+  int64_t distortion;
+  int skippable;
+  int64_t best_rd;
+  uint8_t blk_skip_y[MAX_MIB_SQUARE];
+  TX_TYPE tx_map[MAX_MIB_SQUARE];
+  CctxType cctx_map[MAX_MIB_SQUARE];
+  int skip_txfm;
+  int num_planes;
+} IntraDipTask;
+
+static void intra_dip_branch_init(SearchTaskCtx *ctx, void *arg) {
+  IntraDipTask *const t = (IntraDipTask *)arg;
+  t->inited = 0;
+  ThreadData *const ptd = (ThreadData *)t->parent_x;
+  if (!av2_search_branch_init(&t->branch, ctx->lane, t->cpi, ptd,
+                              t->parent_x, t->bsize)) {
+    return;
+  }
+  t->num_planes = t->branch.num_planes;
+  if (!av2_search_branch_clone_ctx(&t->branch, t->parent_ctx,
+                                   t->num_planes)) {
+    return;
+  }
+  t->inited = 1;
+}
+
+static void intra_dip_branch_run(SearchTaskCtx *ctx, void *arg) {
+  (void)ctx;
+  IntraDipTask *const t = (IntraDipTask *)arg;
+  if (!t->inited) return;
+  SearchBranch *const b = &t->branch;
+  int64_t best_rd = t->best_rd_so_far;
+  int64_t best_model_rd = INT64_MAX;
+  int rate = INT_MAX;
+  int rate_tokenonly = INT_MAX;
+  int64_t distortion = INT64_MAX;
+  int skippable = 0;
+  const bool selected = rd_pick_intra_dip_sby(
+      t->cpi, b->td, b->x, &rate, &rate_tokenonly, &distortion, &skippable,
+      t->bsize, t->mode_cost, &best_rd, &best_model_rd, b->ctx);
+  t->selected = selected ? 1 : 0;
+  if (!selected) return;
+  t->best_rd = best_rd;
+  t->rate = rate;
+  t->rate_tokenonly = rate_tokenonly;
+  t->distortion = distortion;
+  t->skippable = skippable;
+  memcpy(t->blk_skip_y, b->ctx->blk_skip[AVM_PLANE_Y],
+         sizeof(t->blk_skip_y[0]) * b->ctx->num_4x4_blk);
+  av2_copy_array(t->tx_map, b->ctx->tx_type_map, b->ctx->num_4x4_blk);
+  av2_copy_array(t->cctx_map, b->ctx->cctx_type_map,
+                 b->ctx->num_4x4_blk_chroma);
+  t->skip_txfm = b->ctx->rd_stats.skip_txfm;
+}
+
 // Finds the best non-intrabc mode on an intra frame.
 int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
                                    MACROBLOCK *x, int *rate,
@@ -1981,6 +2362,7 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   const AV2_COMMON *const cm = &cpi->common;
+  const int num_planes = av2_num_planes(cm);
   const INTRA_MODE_SPEED_FEATURES *const intra_sf = &cpi->sf.intra_sf;
   const ModeCosts *const mode_costs = &x->mode_costs;
   const bool is_lossless = xd->lossless[mbmi->segment_id];
@@ -2044,6 +2426,29 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
   const MB_MODE_INFO *const cached_mode = get_reusable_intra_mode_cache(
       x, cpi->sf.intra_sf.reuse_intra_mode_cache_on_revisit);
   const bool reuse_cached_intra = cached_mode != NULL;
+
+  IntraDipTask dip_task;
+  memset(&dip_task, 0, sizeof(dip_task));
+  int dip_started = 0;
+  const bool dip_early_ok =
+      av2_search_item_enabled(4) && !intra_dry_pass &&
+      !intra_sf->skip_intra_dip_search &&
+      av2_intra_dip_allowed_bsize(cm, bsize) &&
+      !(reuse_cached_intra && !cached_mode->use_intra_dip) &&
+      (int)bsize >= BLOCK_32X32 && !x->search_branch &&
+      av2_search_pool_num_workers(cpi) >= 2;
+  if (dip_early_ok) {
+    int dip_mode_cost = mode_costs->y_primary_flag_cost[DC_PRED];
+    dip_mode_cost += mode_costs->y_mode_idx_costs[context][DC_PRED];
+    dip_task.cpi = cpi;
+    dip_task.parent_x = x;
+    dip_task.parent_ctx = ctx;
+    dip_task.bsize = bsize;
+    dip_task.mode_cost = dip_mode_cost;
+    dip_task.best_rd_so_far = best_rd_so_far;
+    dip_started = av2_search_start(cpi, intra_dip_branch_init,
+                                   intra_dip_branch_run, &dip_task);
+  }
 
   //  Searches the intra-modes except for intrabc, palette, and filter_intra.
   const bool try_fsc = !intra_dry_pass && allow_fsc_intra(cm, bsize, mbmi) &&
@@ -2298,7 +2703,31 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
       !intra_dry_pass && !intra_sf->skip_intra_dip_search &&
       av2_intra_dip_allowed_bsize(cm, bsize) &&
       !(reuse_cached_intra && !cached_mode->use_intra_dip);
-  if (try_intra_dip) {
+  if (dip_started) {
+    av2_search_wait(cpi);
+    if (dip_task.inited && dip_task.selected &&
+        dip_task.best_rd < best_rd_so_far) {
+      av2_search_branch_commit_ctx(&dip_task.branch, ctx, num_planes);
+      av2_search_branch_commit_overlay(&dip_task.branch, x);
+      av2_search_branch_commit_mbmi(&dip_task.branch, x);
+      *mbmi = dip_task.branch.mbmi ? *dip_task.branch.mbmi : *mbmi;
+      best_mbmi = *mbmi;
+      best_rd_so_far = dip_task.best_rd;
+      *rate = dip_task.rate;
+      *rate_tokenonly = dip_task.rate_tokenonly;
+      *distortion = dip_task.distortion;
+      *skippable = dip_task.skippable;
+      beat_best_rd = 1;
+      const int num_blk_plane = ctx->num_4x4_blk;
+      memcpy(x->txfm_search_info.blk_skip[AVM_PLANE_Y], dip_task.blk_skip_y,
+             sizeof(dip_task.blk_skip_y[0]) * num_blk_plane);
+      av2_copy_array(x->txfm_search_info.tx_type_map_, dip_task.tx_map,
+                     num_blk_plane);
+      av2_copy_array(x->txfm_search_info.cctx_type_map_, dip_task.cctx_map,
+                     ctx->num_4x4_blk_chroma);
+      x->txfm_search_info.skip_txfm = dip_task.skip_txfm;
+    }
+  } else if (try_intra_dip) {
     if (rd_pick_intra_dip_sby(cpi, td, x, rate, rate_tokenonly, distortion,
                               skippable, bsize, mode_cost, &best_rd_so_far,
                               &best_model_rd, ctx)) {

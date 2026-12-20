@@ -300,6 +300,7 @@ list(
   "${AVM_ROOT}/av2/encoder/palette.h"
   "${AVM_ROOT}/av2/encoder/partition_search.h"
   "${AVM_ROOT}/av2/encoder/partition_search.c"
+  "${AVM_ROOT}/av2/encoder/search_threads.c"
   "${AVM_ROOT}/av2/encoder/partition_et.h"
   "${AVM_ROOT}/av2/encoder/partition_et.c"
   "${AVM_ROOT}/av2/encoder/partition_et_weights.h"

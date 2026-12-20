@@ -16,6 +16,196 @@
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/rd.h"
 
+#include <stdint.h>
+#include <string.h>
+
+#define PMC_ARENA_PAGE_BYTES (256u * 1024u)
+#define PMC_ARENA_ALIGN 32u
+#define PMC_ARENA_HEADER_BYTES 32u
+#define PMC_ARENA_MAGIC 0x504d4341u
+#define PMC_ARENA_CLASSES 1024
+
+typedef struct PmcArenaPage {
+  struct PmcArenaPage *next;
+  size_t used;
+  size_t cap;
+  size_t data_offset;
+} PmcArenaPage;
+
+typedef struct PmcArenaHeader {
+  uint32_t magic;
+  uint32_t cls;
+  void *next_free;
+  uint64_t pad;
+} PmcArenaHeader;
+
+struct PmcArena {
+  PmcArenaPage *pages;
+  PmcArenaPage *cur_page;
+  void *free_head[PMC_ARENA_CLASSES];
+};
+
+static _Thread_local PmcArena *g_pmc_arena = NULL;
+
+static size_t pmc_arena_align(size_t v) {
+  return (v + PMC_ARENA_ALIGN - 1) & ~(size_t)(PMC_ARENA_ALIGN - 1);
+}
+
+PmcArena *av2_pmc_arena_create(void) {
+  return (PmcArena *)avm_calloc(1, sizeof(PmcArena));
+}
+
+static void pmc_arena_release_pages(PmcArena *arena, int keep_pages) {
+  if (arena == NULL) return;
+  PmcArenaPage *p = arena->pages;
+  while (p != NULL) {
+    PmcArenaPage *next = p->next;
+    if (!keep_pages) avm_free(p);
+    p = next;
+  }
+  arena->pages = NULL;
+  arena->cur_page = NULL;
+  memset(arena->free_head, 0, sizeof(arena->free_head));
+}
+
+void av2_pmc_arena_destroy(PmcArena *arena) {
+  if (arena == NULL) return;
+  pmc_arena_release_pages(arena, 0);
+  avm_free(arena);
+}
+
+void av2_pmc_arena_reset(PmcArena *arena) {
+  if (arena == NULL) return;
+  memset(arena->free_head, 0, sizeof(arena->free_head));
+  for (PmcArenaPage *p = arena->pages; p != NULL; p = p->next) {
+    p->used = p->data_offset;
+  }
+  arena->cur_page = arena->pages;
+}
+
+void av2_pmc_arena_activate(PmcArena *arena) { g_pmc_arena = arena; }
+PmcArena *av2_pmc_arena_deactivate(void) {
+  PmcArena *prev = g_pmc_arena;
+  g_pmc_arena = NULL;
+  return prev;
+}
+
+static int pmc_arena_page_contains(const PmcArenaPage *page, const void *ptr) {
+  const uint8_t *base = (const uint8_t *)page + page->data_offset;
+  const uint8_t *p = (const uint8_t *)ptr;
+  return p >= base && p < (const uint8_t *)page + page->cap;
+}
+
+static PmcArenaPage *pmc_arena_new_page(size_t min_payload) {
+  const size_t payload =
+      min_payload > PMC_ARENA_PAGE_BYTES ? min_payload : PMC_ARENA_PAGE_BYTES;
+  const size_t alloc_bytes =
+      sizeof(PmcArenaPage) + PMC_ARENA_ALIGN + payload;
+  PmcArenaPage *page = (PmcArenaPage *)avm_malloc(alloc_bytes);
+  if (page == NULL) return NULL;
+  page->next = NULL;
+  page->data_offset =
+      (sizeof(PmcArenaPage) + PMC_ARENA_ALIGN - 1) & ~(size_t)(PMC_ARENA_ALIGN - 1);
+  page->used = page->data_offset;
+  page->cap = alloc_bytes;
+  return page;
+}
+
+static uint32_t pmc_arena_class(size_t size) {
+  const size_t total = pmc_arena_align(PMC_ARENA_HEADER_BYTES + size);
+  size_t cls = total >> 5;
+  if (cls == 0) cls = 1;
+  if (cls >= PMC_ARENA_CLASSES) cls = PMC_ARENA_CLASSES - 1;
+  return (uint32_t)cls;
+}
+
+void *av2_pmc_arena_alloc(size_t size) {
+  if (g_pmc_arena == NULL) return NULL;
+  const size_t total = pmc_arena_align(PMC_ARENA_HEADER_BYTES + size);
+  const uint32_t cls = pmc_arena_class(size);
+  PmcArena *const arena = g_pmc_arena;
+  void *payload = NULL;
+  if (cls != PMC_ARENA_CLASSES - 1 && arena->free_head[cls] != NULL) {
+    PmcArenaHeader *const h = (PmcArenaHeader *)arena->free_head[cls];
+    arena->free_head[cls] = h->next_free;
+    payload = (void *)((uint8_t *)h + PMC_ARENA_HEADER_BYTES);
+  } else {
+    if (arena->cur_page == NULL ||
+        arena->cur_page->used + total > arena->cur_page->cap) {
+      int found = 0;
+      for (PmcArenaPage *p = arena->pages; p != NULL; p = p->next) {
+        if (p->used + total <= p->cap) {
+          arena->cur_page = p;
+          found = 1;
+          break;
+        }
+      }
+      if (!found) {
+        PmcArenaPage *const page = pmc_arena_new_page(total);
+        if (page == NULL) return NULL;
+        page->next = arena->pages;
+        arena->pages = page;
+        arena->cur_page = page;
+      }
+    }
+    PmcArenaPage *const page = arena->cur_page;
+    PmcArenaHeader *const h =
+        (PmcArenaHeader *)((uint8_t *)page + page->used);
+    page->used += total;
+    h->cls = cls;
+    payload = (void *)((uint8_t *)h + PMC_ARENA_HEADER_BYTES);
+  }
+  PmcArenaHeader *const h =
+      (PmcArenaHeader *)((uint8_t *)payload - PMC_ARENA_HEADER_BYTES);
+  h->magic = PMC_ARENA_MAGIC;
+  h->cls = cls;
+  h->next_free = NULL;
+  return payload;
+}
+
+int av2_pmc_arena_free(void *ptr) {
+  if (ptr == NULL || g_pmc_arena == NULL) return 0;
+  PmcArena *const arena = g_pmc_arena;
+  for (PmcArenaPage *p = arena->pages; p != NULL; p = p->next) {
+    if (!pmc_arena_page_contains(p, ptr)) continue;
+    PmcArenaHeader *const h =
+        (PmcArenaHeader *)((uint8_t *)ptr - PMC_ARENA_HEADER_BYTES);
+    if (h->magic != PMC_ARENA_MAGIC) return 0;
+    const uint32_t cls = h->cls;
+    if (cls >= PMC_ARENA_CLASSES - 1) return 1;
+    h->next_free = arena->free_head[cls];
+    arena->free_head[cls] = h;
+    return 1;
+  }
+  return 0;
+}
+
+static void *arena_or_calloc(size_t size, int zero) {
+  if (g_pmc_arena != NULL) {
+    void *p = av2_pmc_arena_alloc(size);
+    if (p != NULL && zero) memset(p, 0, size);
+    return p;
+  }
+  return zero ? avm_calloc(1, size) : avm_malloc(size);
+}
+
+static void *arena_or_memalign(size_t align, size_t size, int zero) {
+  if (g_pmc_arena != NULL) {
+    void *p = av2_pmc_arena_alloc(size);
+    if (p != NULL && zero) memset(p, 0, size);
+    return p;
+  }
+  void *p = avm_memalign(align, size);
+  if (p != NULL && zero) memset(p, 0, size);
+  return p;
+}
+
+static void arena_or_free(void *ptr) {
+  if (ptr == NULL) return;
+  if (av2_pmc_arena_free(ptr)) return;
+  avm_free(ptr);
+}
+
 static const BLOCK_SIZE square[MAX_SB_SIZE_LOG2 - 1] = {
   BLOCK_4X4,   BLOCK_8X8,     BLOCK_16X16,   BLOCK_32X32,
   BLOCK_64X64, BLOCK_128X128, BLOCK_256X256,
@@ -343,6 +533,16 @@ void av2_copy_tree_context(PICK_MODE_CONTEXT *dst_ctx,
 
   dst_ctx->rd_stats = src_ctx->rd_stats;
   dst_ctx->rd_mode_is_ready = src_ctx->rd_mode_is_ready;
+  for (int i = 0; i < num_planes; ++i) {
+    const int num_blk_plane =
+        (i == AVM_PLANE_Y) ? src_ctx->num_4x4_blk : src_ctx->num_4x4_blk_chroma;
+    memcpy(dst_ctx->eobs[i], src_ctx->eobs[i],
+           sizeof(*src_ctx->eobs[i]) * num_blk_plane);
+    memcpy(dst_ctx->bobs[i], src_ctx->bobs[i],
+           sizeof(*src_ctx->bobs[i]) * num_blk_plane);
+    memcpy(dst_ctx->txb_entropy_ctx[i], src_ctx->txb_entropy_ctx[i],
+           sizeof(*src_ctx->txb_entropy_ctx[i]) * num_blk_plane);
+  }
   const int num_pix = src_ctx->num_4x4_blk * 16;
   if (num_pix <= MAX_PALETTE_SQUARE) {
     const PALETTE_MODE_INFO *const pmi = &src_ctx->mic.palette_mode_info;
@@ -444,7 +644,7 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   // Small contexts keep their skip and transform-type maps in trailing
   // storage owned by the context allocation.
   const bool inline_small_maps = layout->inline_small_maps != 0;
-  AVM_CHECK_MEM_ERROR(&error, ctx, avm_calloc(1, layout->ctx_alloc_size));
+  AVM_CHECK_MEM_ERROR(&error, ctx, arena_or_calloc(layout->ctx_alloc_size, 1));
   ctx->rd_mode_is_ready = 0;
   ctx->chroma_ref_info = chroma_ref_info;
   ctx->mic.chroma_ref_info = chroma_ref_info;
@@ -454,8 +654,7 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   uint8_t *maps_base = (uint8_t *)ctx;
   if (!inline_small_maps) {
     AVM_CHECK_MEM_ERROR(&error, ctx->maps_buf,
-                        avm_memalign(32, layout->maps_buf_size));
-    memset(ctx->maps_buf, 0, layout->maps_buf_size);
+                        arena_or_memalign(32, layout->maps_buf_size, 1));
     maps_base = ctx->maps_buf;
   }
   for (int i = 0; i < num_planes; ++i)
@@ -466,7 +665,7 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   // Coallocate all per-plane coefficient metadata so node churn performs one
   // large aligned allocation instead of 3 * num_planes small ones.
   AVM_CHECK_MEM_ERROR(&error, ctx->coeff_meta_buf,
-                      avm_memalign(32, layout->coeff_meta_size));
+                      arena_or_memalign(32, layout->coeff_meta_size, 0));
   uint8_t *const coeff_meta = ctx->coeff_meta_buf;
   for (int i = 0; i < num_planes; ++i) {
     ctx->coeff[i] = shared_bufs->coeff_buf[i];
@@ -480,6 +679,49 @@ PICK_MODE_CONTEXT *av2_alloc_pmc(const AV2_COMMON *cm, TREE_TYPE tree_type,
   // Palette index maps are allocated lazily by av2_pmc_ensure_palette_maps()
   // only if palette mode is actually evaluated for this node.
   av2_invalid_rd_stats(&ctx->rd_stats);
+  return ctx;
+}
+
+PICK_MODE_CONTEXT *av2_clone_pmc(const PICK_MODE_CONTEXT *src, int num_planes,
+                                 PC_TREE_SHARED_BUFFERS *shared_bufs) {
+  if (src == NULL) return NULL;
+  struct avm_internal_error_info error;
+  PICK_MODE_CONTEXT *ctx = NULL;
+  const int plane_class = (num_planes == 1) ? 0 : 1;
+  const int blk_index = pmc_block_count_index(src->num_4x4_blk);
+  const int chroma_blk_index = pmc_block_count_index(src->num_4x4_blk_chroma);
+  const PmcLayout *const layout =
+      &pmc_layouts[blk_index][chroma_blk_index][plane_class];
+  const bool inline_small_maps = layout->inline_small_maps != 0;
+  AVM_CHECK_MEM_ERROR(&error, ctx, arena_or_calloc(layout->ctx_alloc_size, 1));
+  ctx->rd_mode_is_ready = 0;
+  ctx->chroma_ref_info = src->chroma_ref_info;
+  ctx->mic.chroma_ref_info = src->chroma_ref_info;
+  ctx->num_4x4_blk = src->num_4x4_blk;
+  ctx->num_4x4_blk_chroma = src->num_4x4_blk_chroma;
+  uint8_t *maps_base = (uint8_t *)ctx;
+  if (!inline_small_maps) {
+    AVM_CHECK_MEM_ERROR(&error, ctx->maps_buf,
+                        arena_or_memalign(32, layout->maps_buf_size, 1));
+    maps_base = ctx->maps_buf;
+  }
+  for (int i = 0; i < num_planes; ++i)
+    ctx->blk_skip[i] = maps_base + layout->blk_skip_off[i];
+  ctx->tx_type_map = (TX_TYPE *)(maps_base + layout->tx_type_off);
+  ctx->cctx_type_map = (CctxType *)(maps_base + layout->cctx_type_off);
+  AVM_CHECK_MEM_ERROR(&error, ctx->coeff_meta_buf,
+                      arena_or_memalign(32, layout->coeff_meta_size, 0));
+  uint8_t *const coeff_meta = ctx->coeff_meta_buf;
+  for (int i = 0; i < num_planes; ++i) {
+    ctx->coeff[i] = shared_bufs->coeff_buf[i];
+    ctx->qcoeff[i] = shared_bufs->qcoeff_buf[i];
+    ctx->dqcoeff[i] = shared_bufs->dqcoeff_buf[i];
+    ctx->eobs[i] = (uint16_t *)(coeff_meta + layout->eobs_off[i]);
+    ctx->bobs[i] = (uint16_t *)(coeff_meta + layout->bobs_off[i]);
+    ctx->txb_entropy_ctx[i] = coeff_meta + layout->txb_entropy_off[i];
+  }
+  av2_invalid_rd_stats(&ctx->rd_stats);
+  av2_copy_tree_context(ctx, (PICK_MODE_CONTEXT *)src, num_planes);
   return ctx;
 }
 
@@ -503,8 +745,8 @@ void av2_pmc_ensure_palette_maps(PICK_MODE_CONTEXT *ctx, MACROBLOCKD *xd) {
         avm_internal_error(&error, AVM_CODEC_MEM_ERROR,
                            "Palette map span size overflow");
       }
-      uint8_t *const map_buf = (uint8_t *)avm_memalign(
-          32, plane1_off + plane1_size);
+      uint8_t *const map_buf = (uint8_t *)arena_or_memalign(
+          32, plane1_off + plane1_size, 0);
       AVM_CHECK_MEM_ERROR(&error, ctx->color_index_map_owner, map_buf);
       ctx->color_index_map[0] = ctx->color_index_map_owner;
       ctx->color_index_map[1] = ctx->color_index_map_owner + plane1_off;
@@ -513,8 +755,8 @@ void av2_pmc_ensure_palette_maps(PICK_MODE_CONTEXT *ctx, MACROBLOCKD *xd) {
         if (ctx->color_index_map[i] == NULL) {
           AVM_CHECK_MEM_ERROR(
               &error, ctx->color_index_map[i],
-              avm_memalign(32, color_map_size[i] *
-                                   sizeof(*ctx->color_index_map[i])));
+              arena_or_memalign(32, color_map_size[i] *
+                                        sizeof(*ctx->color_index_map[i]), 0));
         }
       }
     }
@@ -548,18 +790,19 @@ void av2_free_pmc(PICK_MODE_CONTEXT *ctx, int num_planes) {
 
   const bool maps_inline =
       ctx->num_4x4_blk <= 16 && ctx->num_4x4_blk_chroma <= 16;
-  if (!maps_inline) avm_free(ctx->maps_buf);
-  avm_free(ctx->coeff_meta_buf);
+  if (!maps_inline) arena_or_free(ctx->maps_buf);
+  arena_or_free(ctx->coeff_meta_buf);
 
   if (ctx->color_index_map_owner != NULL) {
-    avm_free(ctx->color_index_map_owner);
+    arena_or_free(ctx->color_index_map_owner);
   } else {
     for (int i = 0; i < 2; ++i) {
-      if (ctx->color_index_map[i] != NULL) avm_free(ctx->color_index_map[i]);
+      if (ctx->color_index_map[i] != NULL)
+        arena_or_free(ctx->color_index_map[i]);
     }
   }
 
-  avm_free(ctx);
+  arena_or_free(ctx);
 }
 
 PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
@@ -571,7 +814,7 @@ PC_TREE *av2_alloc_pc_tree_node(TREE_TYPE tree_type, int mi_row, int mi_col,
   PC_TREE *pc_tree = NULL;
   struct avm_internal_error_info error;
 
-  AVM_CHECK_MEM_ERROR(&error, pc_tree, avm_calloc(1, sizeof(*pc_tree)));
+  AVM_CHECK_MEM_ERROR(&error, pc_tree, arena_or_calloc(sizeof(*pc_tree), 1));
 
   pc_tree->mi_row = mi_row;
   pc_tree->mi_col = mi_col;
@@ -703,7 +946,7 @@ static void free_pc_tree_all(PC_TREE *root, int num_planes) {
       child->region = INTRA_REGION;
       child->started = 0;
     } else {
-      avm_free(tree);
+      arena_or_free(tree);
       --top;
     }
   }

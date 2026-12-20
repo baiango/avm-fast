@@ -82,6 +82,7 @@ static int iprof2_on(void) {
 #include "av2/encoder/encodemb.h"
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/search_threads.h"
 #include "av2/encoder/encodetxb.h"
 #include "av2/encoder/hash_motion.h"
 #include "av2/encoder/hybrid_fwd_txfm.h"
@@ -8358,6 +8359,249 @@ static AVM_INLINE MB_MODE_INFO *get_winner_mode_stats(
 // When this speed feature is on, in rd mode search, only DCT is used.
 // After the mode is determined, this function is called, to select
 // transform types and get accurate rdcost.
+typedef struct WinnerModeRefineTask {
+  const AV2_COMP *cpi;
+  MACROBLOCK *parent_x;
+  PICK_MODE_CONTEXT *parent_ctx;
+  BLOCK_SIZE bsize;
+  MB_MODE_INFO *best_mbmode;
+  RD_STATS *rd_cost;
+  int best_rate_y;
+  int best_rate_uv;
+  struct buf_2d (*yv12_mb)[MAX_MB_PLANE];
+  int multi_winner_mode_type;
+  int mode_idx;
+  int64_t initial_best_rd;
+  int evaluated;
+  int64_t this_rd;
+  int this_rate;
+  int64_t dist;
+  int64_t sse;
+  int skip_blk;
+  MB_MODE_INFO mbmi_out;
+  PICK_MODE_CONTEXT *branch_ctx;
+  uint8_t blk_skip_out[MAX_MB_PLANE][MAX_MIB_SQUARE];
+  TX_TYPE tx_map_out[MAX_MIB_SQUARE];
+  CctxType cctx_map_out[MAX_MIB_SQUARE];
+  int skip_txfm_out;
+  uint16_t *overlay_origin[MAX_MB_PLANE];
+  int overlay_stride[MAX_MB_PLANE];
+  int plane_w[MAX_MB_PLANE];
+  int plane_h[MAX_MB_PLANE];
+  int parent_stride[MAX_MB_PLANE];
+  uint16_t *parent_dst[MAX_MB_PLANE];
+  int num_planes;
+} WinnerModeRefineTask;
+
+static void refine_winner_mode_tx_task(SearchTaskCtx *ctx, void *arg) {
+  WinnerModeRefineTask *const t = (WinnerModeRefineTask *)arg;
+  SearchBranch b;
+  ThreadData *const ptd = (ThreadData *)t->parent_x;
+  if (!av2_search_branch_init(&b, ctx->lane, t->cpi, ptd, t->parent_x,
+                              t->bsize)) {
+    return;
+  }
+  const int num_planes = b.num_planes;
+  if (!av2_search_branch_clone_ctx(&b, t->parent_ctx, num_planes)) return;
+  const AV2_COMMON *const cm = &t->cpi->common;
+  MACROBLOCK *const x = b.x;
+  MACROBLOCKD *const xd = b.xd;
+  MB_MODE_INFO *const mbmi = b.mbmi;
+  PICK_MODE_CONTEXT *const bctx = b.ctx;
+  TxfmSearchParams *const txfm_params = &x->txfm_search_params;
+  TxfmSearchInfo *const txfm_info = &x->txfm_search_info;
+  RD_STATS *winner_rd_stats = NULL;
+  int winner_rate_y = 0, winner_rate_uv = 0;
+  PREDICTION_MODE winner_mode = 0;
+  MB_MODE_INFO *const winner_mbmi = get_winner_mode_stats(
+      x, t->best_mbmode, t->rd_cost, t->best_rate_y, t->best_rate_uv,
+      &winner_rd_stats, &winner_rate_y, &winner_rate_uv, &winner_mode,
+      t->multi_winner_mode_type, t->mode_idx, cm, t->bsize);
+  if (xd->lossless[winner_mbmi->segment_id] == 0 &&
+      winner_mode != MODE_INVALID &&
+      is_winner_mode_processing_enabled(t->cpi, winner_mbmi)) {
+    RD_STATS rd_stats = *winner_rd_stats;
+    int skip_blk = 0;
+    RD_STATS rd_stats_y, rd_stats_uv;
+    const int skip_ctx = av2_get_skip_txfm_context(xd);
+    *mbmi = *winner_mbmi;
+    struct macroblockd_plane *const p = xd->plane;
+    const BUFFER_SET orig_dst = {
+      { p[0].dst.buf, p[1].dst.buf, p[2].dst.buf },
+      { p[0].dst.stride, p[1].dst.stride, p[2].dst.stride },
+    };
+    set_ref_ptrs(cm, xd, mbmi->ref_frame[0], mbmi->ref_frame[1]);
+    for (int i = 0; i < num_planes; i++) {
+      xd->plane[i].pre[0] =
+          t->yv12_mb[COMPACT_INDEX0_NRS(mbmi->ref_frame[0])][i];
+      if (has_second_ref(mbmi))
+        xd->plane[i].pre[1] =
+            t->yv12_mb[COMPACT_INDEX0_NRS(mbmi->ref_frame[1])][i];
+    }
+    if (is_inter_mode(mbmi->mode)) {
+      av2_enc_build_inter_predictor(cm, xd, xd->mi_row, xd->mi_col, &orig_dst,
+                                    t->bsize, 0, num_planes - 1,
+                                    x->tip_unit_hooks);
+      av2_subtract_plane(x, t->bsize, 0, cm->width, cm->height);
+      if (txfm_params->tx_mode_search_type == TX_MODE_SELECT &&
+          !xd->lossless[mbmi->segment_id]) {
+        av2_pick_recursive_tx_size_type_yrd(t->cpi, x, &rd_stats_y, t->bsize, 1,
+                                            INT64_MAX);
+      } else {
+        av2_pick_uniform_tx_size_type_yrd(t->cpi, x, &rd_stats_y, t->bsize,
+                                          INT64_MAX);
+        for (int i = 0; i < xd->height * xd->width; ++i)
+          set_blk_skip(txfm_info->blk_skip[0], i, rd_stats_y.skip_txfm);
+      }
+    } else {
+      av2_pick_uniform_tx_size_type_yrd(t->cpi, x, &rd_stats_y, t->bsize,
+                                        INT64_MAX);
+    }
+    if (rd_stats_y.rate != INT_MAX) {
+      if (num_planes > 1) {
+        av2_txfm_uvrd(t->cpi, x, &rd_stats_uv, INT64_MAX);
+      } else {
+        av2_init_rd_stats(&rd_stats_uv);
+      }
+      const ModeCosts *const mode_costs = &x->mode_costs;
+      if (is_inter_mode(mbmi->mode) &&
+          RDCOST(x->rdmult,
+                 mode_costs->skip_txfm_cost[skip_ctx][0] + rd_stats_y.rate +
+                     rd_stats_uv.rate,
+                 (rd_stats_y.dist + rd_stats_uv.dist)) >
+              RDCOST(x->rdmult, mode_costs->skip_txfm_cost[skip_ctx][1],
+                     (rd_stats_y.sse + rd_stats_uv.sse))) {
+        skip_blk = 1;
+        rd_stats_y.rate = mode_costs->skip_txfm_cost[skip_ctx][1];
+        rd_stats_uv.rate = 0;
+        rd_stats_y.dist = rd_stats_y.sse;
+        rd_stats_uv.dist = rd_stats_uv.sse;
+      } else {
+        skip_blk = 0;
+        rd_stats_y.rate += is_inter_block(mbmi, xd->tree_type)
+                               ? mode_costs->skip_txfm_cost[skip_ctx][0]
+                               : 0;
+      }
+      const int this_rate = rd_stats.rate + rd_stats_y.rate +
+                            rd_stats_uv.rate - winner_rate_y - winner_rate_uv;
+      const int64_t this_rd = RDCOST(
+          x->rdmult, this_rate, (rd_stats_y.dist + rd_stats_uv.dist));
+      t->evaluated = 1;
+      t->this_rd = this_rd;
+      t->this_rate = this_rate;
+      t->dist = rd_stats_y.dist + rd_stats_uv.dist;
+      t->sse = rd_stats_y.sse + rd_stats_uv.sse;
+      t->skip_blk = skip_blk;
+      t->mbmi_out = *mbmi;
+      for (int i = 0; i < num_planes; ++i) {
+        const int num_blk_plane = (i == AVM_PLANE_Y) ? bctx->num_4x4_blk
+                                                     : bctx->num_4x4_blk_chroma;
+        memcpy(bctx->blk_skip[i], txfm_info->blk_skip[i],
+               (size_t)num_blk_plane * sizeof(*txfm_info->blk_skip[i]));
+        memcpy(t->blk_skip_out[i], txfm_info->blk_skip[i],
+               (size_t)num_blk_plane * sizeof(*txfm_info->blk_skip[i]));
+      }
+      av2_copy_array(bctx->tx_type_map, xd->tx_type_map, bctx->num_4x4_blk);
+      av2_copy_array(bctx->cctx_type_map, xd->cctx_type_map,
+                     bctx->num_4x4_blk_chroma);
+      memcpy(t->tx_map_out, xd->tx_type_map,
+             (size_t)bctx->num_4x4_blk * sizeof(*xd->tx_type_map));
+      memcpy(t->cctx_map_out, xd->cctx_type_map,
+             (size_t)bctx->num_4x4_blk_chroma * sizeof(*xd->cctx_type_map));
+      t->skip_txfm_out = txfm_info->skip_txfm;
+    }
+  }
+  t->branch_ctx = bctx;
+  t->num_planes = num_planes;
+  for (int p2 = 0; p2 < num_planes; ++p2) {
+    t->overlay_origin[p2] = b.overlay_origin[p2];
+    t->overlay_stride[p2] = b.overlay_stride[p2];
+    t->plane_w[p2] = b.plane_w[p2];
+    t->plane_h[p2] = b.plane_h[p2];
+    t->parent_stride[p2] = b.parent_stride[p2];
+    t->parent_dst[p2] = b.parent_dst[p2];
+  }
+}
+
+static int refine_winner_mode_tx_parallel(const AV2_COMP *cpi, MACROBLOCK *x,
+                                          RD_STATS *rd_cost, BLOCK_SIZE bsize,
+                                          PICK_MODE_CONTEXT *ctx,
+                                          MB_MODE_INFO *best_mbmode,
+                                          struct buf_2d yv12_mb[][MAX_MB_PLANE],
+                                          int best_rate_y, int best_rate_uv,
+                                          int *best_skip2,
+                                          int winner_mode_count) {
+  if (winner_mode_count <= 1 || x->search_branch) return 0;
+  if ((int)bsize < BLOCK_32X32) return 0;
+  if (!av2_search_item_enabled(2)) return 0;
+  if (av2_search_pool_num_workers(cpi) < 2) return 0;
+  const AV2_COMMON *const cm = &cpi->common;
+  const int num_planes = av2_num_planes(cm);
+  const int64_t best_rd0 = RDCOST(x->rdmult, rd_cost->rate, rd_cost->dist);
+  WinnerModeRefineTask tasks[MAX_WINNER_MODE_COUNT];
+  memset(tasks, 0, sizeof(tasks));
+  for (int i = 0; i < winner_mode_count; ++i) {
+    WinnerModeRefineTask *const t = &tasks[i];
+    t->cpi = cpi;
+    t->parent_x = x;
+    t->parent_ctx = ctx;
+    t->bsize = bsize;
+    t->best_mbmode = best_mbmode;
+    t->rd_cost = rd_cost;
+    t->best_rate_y = best_rate_y;
+    t->best_rate_uv = best_rate_uv;
+    t->yv12_mb = yv12_mb;
+    t->multi_winner_mode_type =
+        cpi->sf.winner_mode_sf.multi_winner_mode_type;
+    t->mode_idx = i;
+    t->initial_best_rd = best_rd0;
+  }
+  const int lanes = av2_search_run((AV2_COMP *)cpi, winner_mode_count,
+                                   refine_winner_mode_tx_task, tasks,
+                                   sizeof(tasks[0]));
+  if (lanes == 0) return 0;
+  int64_t best_rd = best_rd0;
+  int best_idx = -1;
+  for (int i = 0; i < winner_mode_count; ++i) {
+    if (tasks[i].evaluated && tasks[i].this_rd < best_rd) {
+      best_rd = tasks[i].this_rd;
+      best_idx = i;
+    }
+  }
+  if (best_idx >= 0) {
+    WinnerModeRefineTask *const t = &tasks[best_idx];
+    av2_copy_tree_context(ctx, t->branch_ctx, num_planes);
+    for (int p = 0; p < num_planes; ++p) {
+      uint16_t *const dst = t->parent_dst[p];
+      const uint16_t *const src = t->overlay_origin[p];
+      if (dst == NULL || src == NULL) continue;
+      for (int y = 0; y < t->plane_h[p]; ++y) {
+        memcpy(dst + (size_t)y * t->parent_stride[p],
+               src + (size_t)y * t->overlay_stride[p],
+               (size_t)t->plane_w[p] * sizeof(*dst));
+      }
+    }
+    *best_mbmode = t->mbmi_out;
+    rd_cost->rate = t->this_rate;
+    rd_cost->dist = t->dist;
+    rd_cost->sse = t->sse;
+    rd_cost->rdcost = t->this_rd;
+    *best_skip2 = t->skip_blk;
+    for (int i = 0; i < num_planes; ++i) {
+      const int num_blk_plane =
+          (i == AVM_PLANE_Y) ? ctx->num_4x4_blk : ctx->num_4x4_blk_chroma;
+      memcpy(x->txfm_search_info.blk_skip[i], t->blk_skip_out[i],
+             (size_t)num_blk_plane * sizeof(*x->txfm_search_info.blk_skip[i]));
+    }
+    memcpy(x->txfm_search_info.tx_type_map_, t->tx_map_out,
+           (size_t)ctx->num_4x4_blk * sizeof(*t->tx_map_out));
+    memcpy(x->txfm_search_info.cctx_type_map_, t->cctx_map_out,
+           (size_t)ctx->num_4x4_blk_chroma * sizeof(*t->cctx_map_out));
+    x->txfm_search_info.skip_txfm = t->skip_txfm_out;
+  }
+  return 1;
+}
+
 static AVM_INLINE void refine_winner_mode_tx(
     const AV2_COMP *cpi, MACROBLOCK *x, RD_STATS *rd_cost, BLOCK_SIZE bsize,
     PICK_MODE_CONTEXT *ctx, MB_MODE_INFO *best_mbmode,
@@ -8386,6 +8630,12 @@ static AVM_INLINE void refine_winner_mode_tx(
   if (best_mbmode->mode == MODE_INVALID) return;
 
   best_rd = RDCOST(x->rdmult, rd_cost->rate, rd_cost->dist);
+  if (winner_mode_count > 1 &&
+      refine_winner_mode_tx_parallel(cpi, x, rd_cost, bsize, ctx, best_mbmode,
+                                     yv12_mb, best_rate_y, best_rate_uv,
+                                     best_skip2, winner_mode_count)) {
+    return;
+  }
   for (int mode_idx = 0; mode_idx < winner_mode_count; mode_idx++) {
     RD_STATS *winner_rd_stats = NULL;
     int winner_rate_y = 0, winner_rate_uv = 0;
@@ -10600,6 +10850,180 @@ static AVM_INLINE int get_num_amvd_modes(int enable_adaptive_mvd,
   return 1 + !amvd_suppressed_for_mode;
 }
 
+typedef struct InterSingleDesc {
+  int lut_idx;
+  PREDICTION_MODE mode;
+  MV_REFERENCE_FRAME rf0;
+  MV_REFERENCE_FRAME rf1;
+  int ref_frame_cost;
+  int real_compmode_cost;
+} InterSingleDesc;
+
+typedef struct InterSingleShared {
+  const AV2_COMP *cpi;
+  TileDataEnc *tile_data;
+  BLOCK_SIZE bsize;
+  const InterSingleDesc *descs;
+  int ndesc;
+  const InterModeSearchState *base_state;
+  HandleInterModeArgs *base_args;
+  const mode_skip_mask_t *mode_skip_mask;
+  uint64_t skip_ref_frame_mask;
+  const PruneInfoFromTpl *inter_tpl;
+  struct buf_2d (*yv12_mb)[MAX_MB_PLANE];
+  int do_tx_search;
+  int share_across_modes;
+  const int64_t *parent_pool_shared;
+  const int64_t (*parent_pool_per_mode)[TOP_MOTION_MODE_MODEL_COUNT];
+  int enable_adaptive_mvd;
+  int64_t best_est_rd;
+  MACROBLOCK *parent_x;
+} InterSingleShared;
+
+typedef struct InterSingleTask {
+  const InterSingleShared *shared;
+  int task_id;
+  int ntasks;
+  SearchBranch branch;
+  TileDataEnc tile_data_copy;
+  InterModeSearchState state;
+  HandleInterModeArgs args;
+  INTERINTRA_MODE interintra_modes[MAX_COMPOUND_REF_INDEX];
+  int64_t pool_shared[TOP_MOTION_MODE_MODEL_COUNT];
+  int64_t pool_per_mode[MB_MODE_COUNT][TOP_MOTION_MODE_MODEL_COUNT];
+  PruneInfoFromTpl inter_tpl_copy;
+  motion_mode_candidate motion_cand;
+  int64_t best_est_rd;
+  int best_lut_idx;
+  int best_use_amvd;
+  int64_t best_rd;
+  int valid;
+} InterSingleTask;
+
+static void inter_single_task_run(SearchTaskCtx *ctx, void *arg) {
+  InterSingleTask *const t = (InterSingleTask *)arg;
+  const InterSingleShared *const sh = t->shared;
+  const AV2_COMP *const cpi = sh->cpi;
+  AV2_COMMON *const cm = &((AV2_COMP *)cpi)->common;
+  MACROBLOCK *const px = sh->parent_x;
+  ThreadData *const ptd = (ThreadData *)px;
+  if (!av2_search_branch_init(&t->branch, ctx->lane, cpi, ptd, px,
+                              sh->bsize)) {
+    return;
+  }
+  MACROBLOCK *const bx = t->branch.x;
+  MACROBLOCKD *const xd = t->branch.xd;
+  MB_MODE_INFO *const mbmi = t->branch.mbmi;
+  t->tile_data_copy = *sh->tile_data;
+  t->state = *sh->base_state;
+  memset(&t->args, 0, sizeof(t->args));
+  t->args.single_newmv = t->state.single_newmv;
+  t->args.single_newmv_rate = t->state.single_newmv_rate;
+  t->args.single_newmv_valid = t->state.single_newmv_valid;
+  t->args.modelled_rd = t->state.modelled_rd;
+  t->args.simple_rd = t->state.simple_rd;
+  t->args.single_inter_rd =
+      cpi->sf.inter_sf.prune_newmv_modes_using_prior_rd
+          ? t->state.single_inter_rd
+          : NULL;
+  t->args.ref_frame_cost = INT_MAX;
+  t->args.single_comp_cost = INT_MAX;
+  t->args.skip_motion_mode = 0;
+  t->args.inter_intra_mode = t->interintra_modes;
+  for (int i = 0; i < MAX_COMPOUND_REF_INDEX; ++i)
+    t->interintra_modes[i] = INTERINTRA_MODES;
+  t->args.last_saved_interp_stats_idx = -1;
+  t->args.dry_pass_cfg = NULL;
+  t->inter_tpl_copy = *sh->inter_tpl;
+  t->best_est_rd = sh->best_est_rd;
+  t->best_lut_idx = -1;
+  t->best_use_amvd = 0;
+  t->best_rd = INT64_MAX;
+  t->valid = 0;
+  if (sh->share_across_modes) {
+    memcpy(t->pool_shared, sh->parent_pool_shared,
+           sizeof(t->pool_shared));
+  } else {
+    memcpy(t->pool_per_mode, sh->parent_pool_per_mode,
+           sizeof(t->pool_per_mode));
+  }
+  const TxfmSearchInfo *const txfm_info = &bx->txfm_search_info;
+  (void)txfm_info;
+  for (int di = t->task_id; di < sh->ndesc; di += t->ntasks) {
+    const InterSingleDesc *const d = &sh->descs[di];
+    const PREDICTION_MODE this_mode = d->mode;
+    const MV_REFERENCE_FRAME refs[2] = { d->rf0, NONE_FRAME };
+    int skip_motion_mode = 0;
+    const int skip_ret = inter_mode_search_order_independent_skip(
+        cpi, bx, (mode_skip_mask_t *)sh->mode_skip_mask, &t->state,
+        sh->skip_ref_frame_mask, this_mode, refs);
+    if (skip_ret == 1) continue;
+    skip_motion_mode = (skip_ret == 2);
+    init_mbmi(mbmi, this_mode, refs, cm, xd, xd->sbi);
+    mbmi->fsc_mode[PLANE_TYPE_Y] = 0;
+    mbmi->fsc_mode[PLANE_TYPE_UV] = 0;
+    mbmi->angle_delta[PLANE_TYPE_Y] = 0;
+    mbmi->angle_delta[PLANE_TYPE_UV] = 0;
+    mbmi->use_dpcm_y = 0;
+    mbmi->dpcm_mode_y = 0;
+    mbmi->use_dpcm_uv = 0;
+    mbmi->dpcm_mode_uv = 0;
+    if (this_mode >= NEAR_NEARMV_OPTFLOW &&
+        !opfl_allowed_cur_refs_bsize(cm, xd, mbmi))
+      continue;
+    if (is_joint_mvd_coding_mode(this_mode) &&
+        (is_ref_frame_same_side(cm, mbmi) ||
+         cm->ref_frame_relative_dist[d->rf0] !=
+             cm->ref_frame_relative_dist[NONE_FRAME]))
+      continue;
+    set_ref_ptrs(cm, xd, d->rf0, NONE_FRAME);
+    const int ref_frame_index = COMPACT_INDEX0_NRS(d->rf0);
+    for (int i = 0; i < av2_num_planes(cm); ++i)
+      xd->plane[i].pre[0] = sh->yv12_mb[ref_frame_index][i];
+    t->args.ref_frame_cost = d->ref_frame_cost;
+    t->args.single_comp_cost = d->real_compmode_cost;
+    t->args.skip_motion_mode = skip_motion_mode;
+    const int num_amvd_modes = get_num_amvd_modes(
+        sh->enable_adaptive_mvd, cpi->sf.inter_sf.prune_amvd, this_mode,
+        false, cpi->sf.inter_sf.skip_amvd_search_in_dry_pass);
+    const bool is_best_mode_warp =
+        is_warp_mode(t->state.best_mbmode.motion_mode);
+    for (int use_amvd_mode = 0; use_amvd_mode < num_amvd_modes;
+         ++use_amvd_mode) {
+      mbmi->use_amvd =
+          (num_amvd_modes > 1 && is_amvd_inverted_mode(this_mode))
+              ? !use_amvd_mode
+              : use_amvd_mode;
+      bx->txfm_search_info.skip_txfm = 0;
+      RD_STATS rd_stats, rd_stats_y, rd_stats_uv;
+      av2_init_rd_stats(&rd_stats);
+      int64_t *const pool =
+          sh->do_tx_search
+              ? (sh->share_across_modes ? t->pool_shared
+                                        : t->pool_per_mode[this_mode])
+              : NULL;
+      const int64_t ref_best_rd =
+          AVMMIN(t->state.best_rd, t->best_rd);
+      int64_t skip_rd[2] = { t->state.best_skip_rd[0],
+                             t->state.best_skip_rd[1] };
+      memset(&t->motion_cand, 0, sizeof(t->motion_cand));
+      const int64_t this_rd = handle_inter_mode(
+          cpi, &t->tile_data_copy, bx, sh->bsize, &rd_stats, &rd_stats_y,
+          &rd_stats_uv, &t->args, ref_best_rd, bx->tmp_pred_bufs,
+          &bx->comp_rd_buffer, &t->best_est_rd, sh->do_tx_search,
+          bx->inter_modes_info, &t->motion_cand, skip_rd,
+          t->state.best_mbmode.mode, pool, &t->inter_tpl_copy,
+          is_best_mode_warp, &t->state);
+      if (this_rd != INT64_MAX && this_rd < t->best_rd) {
+        t->best_rd = this_rd;
+        t->best_lut_idx = d->lut_idx;
+        t->best_use_amvd = mbmi->use_amvd;
+        t->valid = 1;
+      }
+    }
+  }
+}
+
 // TODO(chiyotsai@google.com): See the todo for av2_rd_pick_intra_mode_sb.
 void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
                                struct TileDataEnc *tile_data,
@@ -10956,6 +11380,123 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   const int num_mode_ref_pairs =
       (bsize == BLOCK_4X4) ? 0 : ref_frame_centric_eval_order_num;
 
+  int inter_single_batched = 0;
+  int batch_lut_winner = -1;
+  int batch_use_amvd_winner = -1;
+  if (av2_search_item_enabled(1) && !apply_dry_pass_shortcuts &&
+      !x->search_branch && (int)bsize >= BLOCK_64X64 &&
+      av2_search_pool_num_workers(cpi) >= 2) {
+    InterSingleDesc *const descs = (InterSingleDesc *)avm_calloc(
+        (size_t)num_mode_ref_pairs, sizeof(*descs));
+    if (descs != NULL) {
+      int ndesc = 0;
+      for (int idx = 0; idx < num_mode_ref_pairs; ++idx) {
+        const PREDICTION_MODE this_mode =
+            ref_frame_centric_eval_order[idx].mode;
+        const MV_REFERENCE_FRAME ref_frame =
+            ref_frame_centric_eval_order[idx].rf0;
+        const MV_REFERENCE_FRAME second_ref_frame =
+            ref_frame_centric_eval_order[idx].rf1;
+        if (second_ref_frame != NONE_FRAME) continue;
+        if (is_tip_ref_frame(ref_frame)) {
+          if (!tip_allowed) continue;
+        } else if ((int)ref_frame >= num_total_refs) {
+          continue;
+        }
+        if (skip_inter_modes_by_none_part && is_intermode_selected(this_mode))
+          continue;
+        if (cpi->sf.part_sf.wet_static_256_nearmv_only &&
+            x->may_consume_dry_pass_info && x->dry_static_256 &&
+            bsize == BLOCK_256X256 && this_mode != NEARMV)
+          continue;
+        if (this_mode == WARPMV && !warpmv_allowed) continue;
+        if (this_mode == WARP_NEWMV &&
+            (!warpmv_allowed || !warp_newmv_allowed))
+          continue;
+        if (this_mode >= NEAR_NEARMV_OPTFLOW && !opfl_modes_allowed) continue;
+        if (inter_sf->prune_opfl >= 2 &&
+            (this_mode == NEAR_NEWMV_OPTFLOW ||
+             this_mode == NEW_NEARMV_OPTFLOW ||
+             this_mode == JOINT_NEWMV_OPTFLOW))
+          continue;
+        if (is_joint_mvd_coding_mode(this_mode) && enable_joint_mvd == 0)
+          continue;
+        if (inter_sf->skip_near_new_mv_modes &&
+            (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV))
+          continue;
+        if (bru_enabled && (int)ref_frame == bru_update_ref_idx) continue;
+        if (!is_tip_ref_frame(ref_frame) &&
+            (int)ref_frame < INTER_REFS_PER_FRAME &&
+            !(ref_frame_flags & (1 << ref_frame)))
+          continue;
+        InterSingleDesc *const d = &descs[ndesc++];
+        d->lut_idx = idx;
+        d->mode = this_mode;
+        d->rf0 = ref_frame;
+        d->rf1 = NONE_FRAME;
+        const int ref_idx = COMPACT_INDEX0_NRS(ref_frame);
+        d->ref_frame_cost = (int)ref_costs_single[ref_idx];
+        const int compmode_cost =
+            (comp_ref_allowed && !is_tip_ref_frame(ref_frame))
+                ? comp_inter_cost[0]
+                : 0;
+        d->real_compmode_cost = reference_mode_select ? compmode_cost : 0;
+      }
+      int ntasks = ndesc < 4 ? ndesc : 4;
+      if (ndesc >= 2) {
+        InterSingleShared sh;
+        memset(&sh, 0, sizeof(sh));
+        sh.cpi = cpi;
+        sh.tile_data = tile_data;
+        sh.bsize = bsize;
+        sh.descs = descs;
+        sh.ndesc = ndesc;
+        sh.base_state = &search_state;
+        sh.base_args = &args;
+        sh.mode_skip_mask = &mode_skip_mask;
+        sh.skip_ref_frame_mask = skip_ref_frame_mask;
+        sh.inter_tpl = &inter_cost_info_from_tpl;
+        sh.yv12_mb = yv12_mb;
+        sh.do_tx_search = do_tx_search;
+        sh.share_across_modes = share_across_modes;
+        sh.parent_pool_shared = pool_shared;
+        sh.parent_pool_per_mode = pool_per_mode;
+        sh.enable_adaptive_mvd = enable_adaptive_mvd;
+        sh.best_est_rd = best_est_rd;
+        sh.parent_x = x;
+        InterSingleTask *const tasks = (InterSingleTask *)avm_calloc(
+            (size_t)ntasks, sizeof(*tasks));
+        if (tasks != NULL) {
+          for (int i = 0; i < ntasks; ++i) {
+            tasks[i].shared = &sh;
+            tasks[i].task_id = i;
+            tasks[i].ntasks = ntasks;
+          }
+          const int lanes = av2_search_run((AV2_COMP *)cpi, ntasks,
+                                           inter_single_task_run, tasks,
+                                           sizeof(tasks[0]));
+          if (lanes > 0) {
+            int64_t best_rd = INT64_MAX;
+            int best_i = -1;
+            for (int i = 0; i < ntasks; ++i) {
+              if (tasks[i].valid && tasks[i].best_rd < best_rd) {
+                best_rd = tasks[i].best_rd;
+                best_i = i;
+              }
+            }
+            if (best_i >= 0) {
+              batch_lut_winner = tasks[best_i].best_lut_idx;
+              batch_use_amvd_winner = tasks[best_i].best_use_amvd;
+              inter_single_batched = 1;
+            }
+          }
+          avm_free(tasks);
+        }
+      }
+      avm_free(descs);
+    }
+  }
+
   // This is the main loop of this function. It loops over all inter modes and
   // reference frames combinations and calls handle_inter_mode() to compute the
   // RD for each. Intra modes are evaluated separately after this loop.
@@ -10969,6 +11510,12 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
         ref_frame_centric_eval_order[mode_refs_pair_idx].rf1;
     const int comp_pred = (second_ref_frame != NONE_FRAME);
     const int is_single_pred = !comp_pred;
+    if (inter_single_batched && is_single_pred &&
+        mode_refs_pair_idx != batch_lut_winner)
+      continue;
+    const bool force_batch_winner =
+        inter_single_batched && is_single_pred &&
+        mode_refs_pair_idx == batch_lut_winner;
 
     // Gate LUT entries by runtime ref-frame availability.
     if (is_tip_ref_frame(ref_frame)) {
@@ -11094,9 +11641,11 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
 
     set_ref_ptrs(cm, xd, ref_frame, second_ref_frame);
 
-    if (skip_inter_mode(cpi, x, ref_frame_rd, best_single_mode_rd, this_mode,
+    if (!force_batch_winner &&
+        skip_inter_mode(cpi, x, ref_frame_rd, best_single_mode_rd, this_mode,
                         ref_frames, &sf_args))
       continue;
+    if (force_batch_winner) args.skip_motion_mode = 0;
 
     // Select prediction reference frames.
     for (int i = 0; i < num_planes; ++i) {
@@ -11137,16 +11686,21 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
          ++use_amvd_mode) {
       mbmi->use_amvd = (num_amvd_modes > 1 && amvd_inverted) ? !use_amvd_mode
                                                              : use_amvd_mode;
+      if (force_batch_winner &&
+          (int)mbmi->use_amvd != batch_use_amvd_winner)
+        continue;
 
-      if (amvd_inverted && !mbmi->use_amvd && !amvd_pruned &&
-          search_state.best_mbmode.mode != mbmi->mode) {
+      if (!force_batch_winner && amvd_inverted && !mbmi->use_amvd &&
+          !amvd_pruned && search_state.best_mbmode.mode != mbmi->mode) {
         continue;
       }
 
-      if (inter_sf->skip_amvd_new_near_near_new_modes && amvd_inverted &&
-          mbmi->use_amvd && cm->current_frame.pyramid_level > 3)
+      if (!force_batch_winner && inter_sf->skip_amvd_new_near_near_new_modes &&
+          amvd_inverted && mbmi->use_amvd &&
+          cm->current_frame.pyramid_level > 3)
         continue;
-      if (inter_sf->prune_amvd_newmv && cm->current_frame.pyramid_level >= 4 &&
+      if (!force_batch_winner && inter_sf->prune_amvd_newmv &&
+          cm->current_frame.pyramid_level >= 4 &&
           (mbmi->mode == NEWMV || mbmi->mode == NEW_NEWMV ||
            mbmi->mode == NEW_NEWMV_OPTFLOW)) {
         if (mbmi->use_amvd && search_state.best_mbmode.mode != mbmi->mode) {
@@ -11154,7 +11708,8 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
         }
       }
 
-      if (inter_sf->prune_amvd_newmv >= 2 && mbmi->use_amvd) {
+      if (!force_batch_winner && inter_sf->prune_amvd_newmv >= 2 &&
+          mbmi->use_amvd) {
         if (comp_pred) {
           // Only evaluate compound AMVD on primary reference pairs (both ref
           // indices < 2) where at least one reference matches the current best
@@ -11207,12 +11762,13 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
       // ref frame is far from the best across all refs. See
       // prune_newmv_modes_by_prior_rd() for source selection and
       // exemptions.
-      if (prune_newmv_modes_by_prior_rd(cpi, &search_state, this_mode,
+      if (!force_batch_winner &&
+          prune_newmv_modes_by_prior_rd(cpi, &search_state, this_mode,
                                         ref_frame, mbmi->use_amvd)) {
         continue;
       }
 
-      if (use_inter_cand_gate) {
+      if (use_inter_cand_gate && !force_batch_winner) {
         const bool skip = av2_inter_cand_gate_skip(
             &inter_cand_gate, cpi, x, bsize, &search_state.best_mbmode,
             search_state.best_rd, search_state.best_mode_skippable, this_mode,
@@ -11223,7 +11779,8 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
 
       txfm_info->skip_txfm = 0;
 
-      const int64_t ref_best_rd = search_state.best_rd;
+      const int64_t ref_best_rd =
+          force_batch_winner ? INT64_MAX : search_state.best_rd;
       int64_t skip_rd[2] = { search_state.best_skip_rd[0],
                              search_state.best_skip_rd[1] };
 

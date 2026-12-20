@@ -914,6 +914,12 @@ static AVM_INLINE void perform_one_partition_pass(
       (multi_pass_mode == SB_DRY_PASS) ? 1 : total_loop_num;
   x->is_whole_sb = mi_row + mi_size_high[sb_size] <= cm->mi_params.mi_rows &&
                    mi_col + mi_size_wide[sb_size] <= cm->mi_params.mi_cols;
+  if (td->pmc_arena == NULL) td->pmc_arena = av2_pmc_arena_create();
+  PmcArena *const saved_arena = av2_pmc_arena_deactivate();
+  if (td->pmc_arena != NULL) {
+    av2_pmc_arena_reset(td->pmc_arena);
+    av2_pmc_arena_activate(td->pmc_arena);
+  }
   for (int loop_idx = 0; loop_idx < pass_loop_num; loop_idx++) {
     const BLOCK_SIZE min_partition_size = sb_enc->min_partition_size;
     xd->tree_type =
@@ -952,6 +958,8 @@ static AVM_INLINE void perform_one_partition_pass(
     );
     sb_enc->min_partition_size = min_partition_size;
   }
+  av2_pmc_arena_deactivate();
+  av2_pmc_arena_activate(saved_arena);
 
   xd->tree_type = SHARED_PART;
   x->is_whole_sb = 0;

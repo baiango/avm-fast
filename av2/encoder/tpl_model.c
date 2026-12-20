@@ -1284,7 +1284,15 @@ static void setup_tpl_quant_context(AV2_COMP *cpi, int pframe_qindex) {
   av2_fill_mv_costs(cm->fc, cm->features.cur_frame_force_integer_mv,
                     cm->features.fr_mv_precision, mv_costs);
   cm->quant_params.base_qindex = pframe_qindex;
+  // av2_frame_init_quantizer() reads xd->mi[0]->segment_id; the controller's
+  // live MI grid may not be installed at this point in the encode pipeline.
+  MB_MODE_INFO tpl_quant_mbmi;
+  memset(&tpl_quant_mbmi, 0, sizeof(tpl_quant_mbmi));
+  MB_MODE_INFO *tpl_quant_mbmi_ptr = &tpl_quant_mbmi;
+  MB_MODE_INFO **const saved_xd_mi = xd->mi;
+  xd->mi = &tpl_quant_mbmi_ptr;
   av2_frame_init_quantizer(cpi);
+  xd->mi = saved_xd_mi;
 }
 
 static void init_tpl_dispense_ctx(AV2_COMP *cpi, TplDispenseCtx *ctx,

@@ -159,13 +159,34 @@ typedef struct AV2DecRowMTSyncData {
   pthread_cond_t *cond_;
 #endif
   int allocated_sb_rows;
+  int allocated_sb_cols;
+  int row_ring_rows;
+  // Reconstruction progress per superblock row. Written with release ordering
+  // and read through an atomic fast path by the row below.
   int *cur_sb_col;
+  // Parsed superblock prefix per superblock row, published after each parsed
+  // superblock so reconstruction can begin before the whole row is parsed.
+  int *parsed_sb_col;
+  // Number of registered waiters for the parsed-prefix and reconstruction
+  // progress words. Writers only take the row mutex when this is non-zero.
+  int *parse_waiters;
+  int *recon_waiters;
+  // Per-row ownership of the bounded coding-block buffer ring.
+  int *row_slot_owner;
+  CB_BUFFER *cb_row_buf;
+  int cb_row_stride;
+  int abort_flag;
   int sync_range;
   int mi_rows;
   int mi_cols;
+  // Rows whose parse has begun/been assigned for reconstruction. Parse may
+  // start a row before its predecessor row's reconstruction has completed.
+  int mi_rows_parse_started;
   int mi_rows_parse_done;
   int mi_rows_decode_started;
+  int mi_rows_decode_done;
   int num_threads_working;
+  int tile_added;
 } AV2DecRowMTSync;
 
 typedef struct AV2DecRowMTInfo {
@@ -196,6 +217,29 @@ typedef struct AV2DecRowMTInfo {
   // Boolean: Initialized to 0 (false). Set to 1 (true) on error to abort
   // decoding.
   int row_mt_exit;
+
+  // Frame-scoped persistent decoder engine state. The same worker team stays
+  // resident across all tile groups of a picture.
+  int frame_active;
+  int all_tiles_enqueued;
+  int num_workers;
+  int active_parsers;
+  int active_decoders;
+  int mi_rows_parse_started;
+  int mi_rows_parse_done_frame;
+  int mi_rows_decode_done;
+  int ready_head;
+  int ready_tail;
+  int ready_count;
+  int ready_cap;
+  int *ready_tiles;
+  unsigned char *ready_in_queue;
+  // R99: tile-row deblocking overlap. Completed tile rows are filtered by a
+  // decoder lane while lower tile rows are still reconstructing.
+  int deblock_overlap;
+  int filter_active;
+  int filter_tile_row_next;
+  unsigned char tile_row_decode_done[MAX_TILE_ROWS];
 } AV2DecRowMTInfo;
 
 typedef struct TileDataDec {
@@ -203,6 +247,11 @@ typedef struct TileDataDec {
   avm_reader bit_reader;
   DECLARE_ALIGNED(16, FRAME_CONTEXT, tctx);
   AV2DecRowMTSync dec_row_mt_sync;
+  // Owned copy of non-final tile-group payload, kept alive while the
+  // persistent decoder team finishes this tile after the caller's input span
+  // may have been released.
+  uint8_t *owned_tile_data;
+  size_t owned_tile_size;
 } TileDataDec;
 
 typedef struct TileBufferDec {
@@ -725,6 +774,11 @@ typedef struct AV2Decoder {
    * Number of entries allocated in gdf_rows and gdf_jobs
    */
   int gdf_rows_size;
+  int gdf_jobs_size;
+  // Per-lane GDF scratch buffers for threaded application.
+  GdfStripeBuf *gdf_stripe_bufs;
+  int gdf_num_stripe_bufs;
+  int gdf_stripe_bufs_stride;
 } AV2Decoder;
 
 // Returns 0 on success. Sets pbi->common.error.error_code to a nonzero error

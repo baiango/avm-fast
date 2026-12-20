@@ -212,6 +212,11 @@ typedef struct {
    */
   int wiener_class_id_stride;
   /*!
+   * Absolute cell coordinates of the current wiener_class_id pointer base.
+   */
+  int wiener_class_cell_col;
+  int wiener_class_cell_row;
+  /*!
    * Pointer to buffers for pcwiener computations.
    */
   PcwienerBuffers *pcwiener_buffers;
@@ -585,6 +590,11 @@ int av2_loop_restoration_corners_in_sb(const struct AV2Common *cm, int plane,
                                        int mi_row, int mi_col, BLOCK_SIZE bsize,
                                        int *rcol0, int *rcol1, int *rrow0,
                                        int *rrow1);
+int av2_loop_restoration_corners_in_sb_ex(const struct AV2Common *cm, int plane,
+                                          const RestorationInfo *rsi,
+                                          int mi_row, int mi_col,
+                                          BLOCK_SIZE bsize, int *rcol0,
+                                          int *rcol1, int *rrow0, int *rrow1);
 
 void av2_loop_restoration_save_boundary_lines(const YV12_BUFFER_CONFIG *frame,
                                               struct AV2Common *cm,
@@ -610,6 +620,11 @@ AV2PixelRect av2_get_rutile_rect(const struct AV2Common *cm, int is_uv,
                                  int ru_start_row, int ru_end_row,
                                  int ru_start_col, int ru_end_col,
                                  int ru_height, int ru_width);
+AV2PixelRect av2_get_rutile_rect_ex(const struct AV2Common *cm, int plane,
+                                    const RestorationInfo *rsi,
+                                    int ru_start_row, int ru_end_row,
+                                    int ru_start_col, int ru_end_col,
+                                    int ru_height, int ru_width);
 
 int av2_lr_count_units_in_tile(int unit_size, int tile_size);
 int av2_lr_count_stripes_in_tile(int tile_size, int ss_y);

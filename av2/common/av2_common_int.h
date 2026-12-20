@@ -3051,6 +3051,11 @@ int set_frame_filter_dictionary(int plane, const AV2_COMMON *cm,
                                 int num_classes,
                                 int16_t *frame_filter_dictionary,
                                 int dict_stride);
+int set_frame_filter_dictionary_ex(int plane, const AV2_COMMON *cm,
+                                   int num_classes,
+                                   int16_t *frame_filter_dictionary,
+                                   int dict_stride,
+                                   const int16_t *translated_pcwiener_filters);
 
 #define ILLEGAL_TXK_SKIP_VALUE 255
 void av2_alloc_txk_skip_array(CommonModeInfoParams *mi_params, AV2_COMMON *cm);

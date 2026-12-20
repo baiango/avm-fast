@@ -173,6 +173,10 @@ void gdf_get_job_cols(const AV2_COMMON *cm, const GdfJob *job, int *j_min,
  */
 void gdf_filter_job(AV2_COMMON *cm, GdfStripeBuf *sb, const GdfBlockRow *rows,
                     const GdfJob *job);
+// Non-jumping variant used by threaded encoder jobs. Returns 0 on structural
+// error instead of raising through the shared error handler.
+int gdf_filter_job_checked(AV2_COMMON *cm, GdfStripeBuf *sb,
+                           const GdfBlockRow *rows, const GdfJob *job);
 
 /*!\brief Function to find the tile column of block \c blk of a block row and
  * its x position relative to the tile left

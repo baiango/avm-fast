@@ -120,6 +120,21 @@ static int use_fine_search_interval(const AV2_COMP *const cpi) {
           (cpi->oxcf.speed == 5 && av2_is_strong_scc(cpi)));
 }
 
+// R24: wait only for the reference footprint a candidate needs before reading
+// filtered reference pixels. Untracked frames (no publisher) proceed directly.
+static void wait_ref_footprint_rows(const AV2_COMP *cpi,
+                                    const YV12_BUFFER_CONFIG *ref_frame,
+                                    int mi_row, BLOCK_SIZE bsize) {
+  if (ref_frame == NULL) return;
+  int total_rows = 0;
+  const int ready = av2_region_rows_ready(ref_frame, &total_rows);
+  if (total_rows <= 0 || ready < 0 || ready >= total_rows) return;
+  int need = (mi_row + mi_size_high[bsize]) * MI_SIZE + 264;
+  if (need > total_rows) need = total_rows;
+  if (ready < need) av2_region_wait_rows(ref_frame, need, total_rows);
+  (void)cpi;
+}
+
 void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
                               BLOCK_SIZE bsize, int ref_idx, int *rate_mv,
                               int search_range, inter_mode_info *mode_info,
@@ -148,6 +163,10 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
       av2_get_scaled_ref_frame(cpi, ref);
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
+  wait_ref_footprint_rows(
+      cpi, scaled_ref_frame ? scaled_ref_frame
+                            : get_ref_frame_yv12_buf(&cpi->common, ref),
+      mi_row, bsize);
   const MvCosts *mv_costs = &x->mv_costs;
   const int is_adaptive_mvd = enable_adaptive_mvd_resolution(cm, mbmi);
 
@@ -553,6 +572,10 @@ void av2_single_motion_search_high_precision(const AV2_COMP *const cpi,
       av2_get_scaled_ref_frame(cpi, ref);
   const int mi_row = xd->mi_row;
   const int mi_col = xd->mi_col;
+  wait_ref_footprint_rows(
+      cpi, scaled_ref_frame ? scaled_ref_frame
+                            : get_ref_frame_yv12_buf(&cpi->common, ref),
+      mi_row, bsize);
   const MvCosts *mv_costs = &x->mv_costs;
   *best_mv = *start_mv;
 

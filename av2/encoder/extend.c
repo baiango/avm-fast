@@ -133,9 +133,23 @@ static void highbd_copy_and_extend_plane(const uint16_t *src, int src_pitch,
                      bottom_src);
 }
 
-void av2_copy_and_extend_frame(const YV12_BUFFER_CONFIG *src,
-                               YV12_BUFFER_CONFIG *dst) {
-  // Extend src frame in buffer
+void av2_copy_and_extend_frame_plane(const YV12_BUFFER_CONFIG *src,
+                                     YV12_BUFFER_CONFIG *dst, int plane) {
+  if (plane == 0) {
+    const int et_y = dst->border;
+    const int el_y = dst->border;
+    const int er_y = AVMMAX(src->y_crop_width + dst->border,
+                            ALIGN_POWER_OF_TWO(src->y_crop_width, 6)) -
+                     src->y_crop_width;
+    const int eb_y = AVMMAX(src->y_crop_height + dst->border,
+                            ALIGN_POWER_OF_TWO(src->y_crop_height, 6)) -
+                     src->y_crop_height;
+    highbd_copy_and_extend_plane(src->y_buffer, src->y_stride, dst->y_buffer,
+                                 dst->y_stride, src->y_crop_width,
+                                 src->y_crop_height, et_y, el_y, eb_y, er_y);
+    return;
+  }
+  if (src->monochrome) return;
   const int et_y = dst->border;
   const int el_y = dst->border;
   const int er_y = AVMMAX(src->y_crop_width + dst->border,
@@ -144,22 +158,21 @@ void av2_copy_and_extend_frame(const YV12_BUFFER_CONFIG *src,
   const int eb_y = AVMMAX(src->y_crop_height + dst->border,
                           ALIGN_POWER_OF_TWO(src->y_crop_height, 6)) -
                    src->y_crop_height;
-  const int uv_width_subsampling = src->subsampling_x;
-  const int uv_height_subsampling = src->subsampling_y;
-  const int et_uv = et_y >> uv_height_subsampling;
-  const int el_uv = el_y >> uv_width_subsampling;
-  const int eb_uv = eb_y >> uv_height_subsampling;
-  const int er_uv = er_y >> uv_width_subsampling;
+  const int et_uv = et_y >> src->subsampling_y;
+  const int el_uv = el_y >> src->subsampling_x;
+  const int eb_uv = eb_y >> src->subsampling_y;
+  const int er_uv = er_y >> src->subsampling_x;
+  highbd_copy_and_extend_plane(
+      plane == 1 ? src->u_buffer : src->v_buffer, src->uv_stride,
+      plane == 1 ? dst->u_buffer : dst->v_buffer, dst->uv_stride,
+      src->uv_crop_width, src->uv_crop_height, et_uv, el_uv, eb_uv, er_uv);
+}
 
-  highbd_copy_and_extend_plane(src->y_buffer, src->y_stride, dst->y_buffer,
-                               dst->y_stride, src->y_crop_width,
-                               src->y_crop_height, et_y, el_y, eb_y, er_y);
+void av2_copy_and_extend_frame(const YV12_BUFFER_CONFIG *src,
+                               YV12_BUFFER_CONFIG *dst) {
+  av2_copy_and_extend_frame_plane(src, dst, 0);
   if (!src->monochrome) {
-    highbd_copy_and_extend_plane(
-        src->u_buffer, src->uv_stride, dst->u_buffer, dst->uv_stride,
-        src->uv_crop_width, src->uv_crop_height, et_uv, el_uv, eb_uv, er_uv);
-    highbd_copy_and_extend_plane(
-        src->v_buffer, src->uv_stride, dst->v_buffer, dst->uv_stride,
-        src->uv_crop_width, src->uv_crop_height, et_uv, el_uv, eb_uv, er_uv);
+    av2_copy_and_extend_frame_plane(src, dst, 1);
+    av2_copy_and_extend_frame_plane(src, dst, 2);
   }
 }

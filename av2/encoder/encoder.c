@@ -1881,6 +1881,8 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
   cm->error.setjmp = 1;
   cpi->lap_enabled = num_lap_buffers > 0;
   cpi->compressor_stage = stage;
+  cpi->mt_info.lfmt_tracking = (stage != LAP_STAGE);
+  cpi->private_lfmt_budget = (stage == LAP_STAGE);
 
   CommonModeInfoParams *const mi_params = &cm->mi_params;
   mi_params->free_mi = enc_free_mi;
@@ -2124,6 +2126,7 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
 static AVM_INLINE void terminate_worker_data(AV2_COMP *cpi) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  if (mt_info->workers == NULL || mt_info->num_workers <= 0) return;
   if (winterface->request_end != NULL && winterface->join != NULL) {
     for (int t = mt_info->num_workers - 1; t >= 0; --t) {
       winterface->request_end(&mt_info->workers[t]);
@@ -2142,8 +2145,10 @@ static AVM_INLINE void terminate_worker_data(AV2_COMP *cpi) {
 static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2_COMMON *cm = &cpi->common;
+  if (mt_info->tile_thr_data == NULL) return;
   for (int t = 0; t < mt_info->num_workers; ++t) {
     EncWorkerData *const thread_data = &mt_info->tile_thr_data[t];
+    if (thread_data->td == NULL) continue;
     avm_free(thread_data->td->tctx);
     if (t == 0) continue;
     avm_free(thread_data->td->palette_buffer);
@@ -2229,6 +2234,31 @@ static void free_gdf_stripe_bufs(AV2_COMP *cpi) {
 
 void av2_remove_compressor(AV2_COMP *cpi) {
   if (!cpi) return;
+
+  // Retire background frame-pipeline workers before freeing the common state
+  // they read (R21-R30).
+  if (cpi->lookahead != NULL) (void)av2_lookahead_flush_ingest(cpi->lookahead);
+  if (cpi->source_prep != NULL) {
+    av2_source_prep_destroy(cpi->source_prep);
+    cpi->source_prep = NULL;
+  }
+  if (cpi->tf_prefetch != NULL) {
+    av2_tf_prefetch_destroy(cpi->tf_prefetch);
+    cpi->tf_prefetch = NULL;
+  }
+  if (cpi->recode_speculator != NULL) {
+    av2_recode_speculator_destroy(cpi->recode_speculator);
+    cpi->recode_speculator = NULL;
+  }
+  if (cpi->metrics_queue != NULL) {
+    av2_encoder_flush_metrics(cpi);
+    av2_bg_queue_destroy(cpi->metrics_queue);
+    cpi->metrics_queue = NULL;
+  }
+  if (cpi->rc_ledger != NULL) {
+    av2_rc_ledger_destroy(cpi->rc_ledger);
+    cpi->rc_ledger = NULL;
+  }
 
   AV2_COMMON *cm = &cpi->common;
   if (cm->current_frame.frame_number > 0) {
@@ -2364,7 +2394,8 @@ void av2_remove_compressor(AV2_COMP *cpi) {
     avm_free_frame_buffer(&tpl_data->tpl_rec_pool[frame]);
   }
 
-  if (cpi->compressor_stage != LAP_STAGE) {
+  // Both coding and LAP stages now own their worker teams (R22).
+  if (cpi->compressor_stage != LAP_STAGE || cpi->mt_info.workers != NULL) {
     terminate_worker_data(cpi);
     free_thread_data(cpi);
   }
@@ -2386,15 +2417,15 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   }
 #endif
   av2_row_mt_mem_dealloc(cpi);
+  avm_free(mt_info->tile_thr_data);
+  avm_free(mt_info->workers);
   if (cpi->compressor_stage != LAP_STAGE) {
-    avm_free(mt_info->tile_thr_data);
-    avm_free(mt_info->workers);
     avm_free(mt_info->tip_worker_data);
     av2_tip_dealloc(&mt_info->tip_sync);
   }
 
   av2_tpl_dealloc(&tpl_data->tpl_mt_sync);
-  if (mt_info->num_workers > 1) {
+  if (cpi->compressor_stage != LAP_STAGE && mt_info->num_workers > 1) {
     av2_loop_filter_dealloc(&mt_info->lf_row_sync);
     av2_loop_restoration_dealloc(&mt_info->lr_row_sync, mt_info->num_workers);
     av2_ccso_filter_dealloc(&mt_info->ccso_sync);
@@ -2836,32 +2867,30 @@ static int cfl_ds_run_filter(CflDsTask *const task, int64_t *const cost_out,
   return had_error ? -1 : prune;
 }
 
-void av2_set_downsample_filter_options(AV2_COMP *cpi) {
+static void compute_cfl_ds_filter_index(AV2_COMP *cpi,
+                                         const YV12_BUFFER_CONFIG *src_buf,
+                                         int use_workers, int *out_index) {
   AV2_COMMON *cm = &cpi->common;
-  const uint16_t *src = cpi->unfiltered_source->y_buffer;
-  uint16_t *src_chroma_u = cpi->unfiltered_source->u_buffer;
-  uint16_t *src_chroma_v = cpi->unfiltered_source->v_buffer;
+  const uint16_t *src = src_buf->y_buffer;
+  uint16_t *src_chroma_u = src_buf->u_buffer;
+  uint16_t *src_chroma_v = src_buf->v_buffer;
   assert(src != NULL);
-  const int stride = cpi->unfiltered_source->y_stride;
-  const int width = cpi->unfiltered_source->y_width;
-  const int height = cpi->unfiltered_source->y_height;
+  const int stride = src_buf->y_stride;
+  const int width = src_buf->y_width;
+  const int height = src_buf->y_height;
   const int bd = cm->seq_params.bit_depth;
 
-  const int chroma_stride = cpi->unfiltered_source->uv_stride;
-  const int subsampling_x = cpi->unfiltered_source->subsampling_x;
-  const int subsampling_y = cpi->unfiltered_source->subsampling_y;
+  const int chroma_stride = src_buf->uv_stride;
+  const int subsampling_x = src_buf->subsampling_x;
+  const int subsampling_y = src_buf->subsampling_y;
 
   if (subsampling_x == 0 && subsampling_y == 0) {
-    cm->seq_params.cfl_ds_filter_index =
-        0;  // For 4:4:4 chroma format, downsampling filter is not used. There
-            // is a redundant that the filter index is still signalled for
-            // 4:4:4. Should we remove the index signalling for 4:4:4 with this
-            // MR?
+    // For 4:4:4 chroma format the downsampling filter is not used.
+    *out_index = 0;
     return;
   }
   if (cpi->oxcf.tool_cfg.select_cfl_ds_filter < 3) {
-    cm->seq_params.cfl_ds_filter_index =
-        cpi->oxcf.tool_cfg.select_cfl_ds_filter;
+    *out_index = cpi->oxcf.tool_cfg.select_cfl_ds_filter;
     return;
   }
   const int blk_w = 16;
@@ -2881,8 +2910,9 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   }
   int64_t cost[3] = { 0, 0, 0 };
   int64_t best_cost = INT64_MAX;
+  int best_index = 0;
   int nworkers = cpi->mt_info.num_workers;
-  if (cpi->mt_info.workers != NULL && nworkers > 1 &&
+  if (use_workers && cpi->mt_info.workers != NULL && nworkers > 1 &&
       n_blk_cols > 0 && n_blk_rows > 0) {
     while (nworkers > 1 &&
            cpi->mt_info.workers[nworkers - 1].status_ != OK) {
@@ -2935,13 +2965,14 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
           for (int i = 0; i < 3; ++i) {
             if (cost[i] < min_cost) {
               min_cost = cost[i];
-              cm->seq_params.cfl_ds_filter_index = i;
+              best_index = i;
             }
           }
           avm_free(row_done);
           avm_free(dc_vals);
           avm_free(comp_cost);
           if (dc_cache != NULL) avm_free(dc_cache);
+          *out_index = best_index;
           return;
         }
       }
@@ -3036,10 +3067,25 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi) {
   for (int i = 0; i < 3; ++i) {
     if (cost[i] < min_cost) {
       min_cost = cost[i];
-      cm->seq_params.cfl_ds_filter_index = i;
+      best_index = i;
     }
   }
   if (dc_cache != NULL) avm_free(dc_cache);
+  *out_index = best_index;
+}
+
+void av2_set_downsample_filter_options(AV2_COMP *cpi) {
+  AV2_COMMON *cm = &cpi->common;
+  const int32_t cached_index = -1;
+  int idx = cached_index;
+  if (cpi->source_prep != NULL && cpi->lookahead != NULL &&
+      av2_source_prep_get_cfl_ds(cpi->source_prep, cpi->lookahead,
+                                 cpi->unfiltered_source, &idx)) {
+    cm->seq_params.cfl_ds_filter_index = idx;
+    return;
+  }
+  compute_cfl_ds_filter_index(cpi, cpi->unfiltered_source, 1, &idx);
+  cm->seq_params.cfl_ds_filter_index = idx;
 }
 
 static int count_colors_detector(const uint16_t *src, int stride, int rows,
@@ -3342,49 +3388,18 @@ static int screen_det_run_parallel(ScreenDetTask *const task,
   return 0;
 }
 
-GopSccLevel av2_set_screen_content_options(AV2_COMP *cpi,
-                                           FeatureFlags *features) {
+static void screen_det_compute_counts(AV2_COMP *cpi,
+                                      const YV12_BUFFER_CONFIG *src_buf,
+                                      int use_workers,
+                                      ScreenDetCounts *out_counts) {
   const AV2_COMMON *const cm = &cpi->common;
-  const uint8_t force_sc = cm->seq_params.force_screen_content_tools;
-  if (cpi->oxcf.mode == REALTIME) {
-    features->allow_screen_content_tools =
-        force_sc == 2 ? (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN)
-                      : (force_sc != 0);
-    features->allow_intrabc =
-        features->allow_screen_content_tools && cpi->oxcf.kf_cfg.enable_intrabc;
-    cpi->is_screen_content_type = features->allow_screen_content_tools
-                                      ? SCC_FRAME_STRONG
-                                      : SCC_FRAME_NONE;
-    cpi->resize_dyn_is_screen_content =
-        (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) || (force_sc == 1);
-    return features->allow_screen_content_tools ? GOP_SCC_STRONG : GOP_SCC_NONE;
-  }
-  // Skip the spatial scan when screen-content tools are explicitly forced.
-  if (force_sc == 0) {
-    features->allow_screen_content_tools = features->allow_intrabc = 0;
-    cpi->is_screen_content_type = SCC_FRAME_NONE;
-    cpi->resize_dyn_is_screen_content =
-        is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode)
-            ? av2_is_unfiltered_source_resize_dyn_sc(cpi)
-            : (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN);
-    return GOP_SCC_NONE;
-  }
-  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN || force_sc == 1) {
-    features->allow_screen_content_tools = features->allow_intrabc = 1;
-    const bool is_screen_tune =
-        cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN;
-    cpi->is_screen_content_type =
-        is_screen_tune ? SCC_FRAME_STRONG : SCC_FRAME_WEAK;
-    cpi->resize_dyn_is_screen_content = 1;
-    return is_screen_tune ? GOP_SCC_STRONG : GOP_SCC_WEAK_NO_PAL;
-  }
   // Estimate if the source frame is screen content, based on the portion of
   // blocks that have few luma colors.
-  const uint16_t *src = cpi->unfiltered_source->y_buffer;
+  const uint16_t *src = src_buf->y_buffer;
   assert(src != NULL);
-  const int stride = cpi->unfiltered_source->y_stride;
-  const int width = cpi->unfiltered_source->y_width;
-  const int height = cpi->unfiltered_source->y_height;
+  const int stride = src_buf->y_stride;
+  const int width = src_buf->y_width;
+  const int height = src_buf->y_height;
   const int bd = cm->seq_params.bit_depth;
   const int blk_w = 16;
   const int blk_h = 16;
@@ -3430,7 +3445,8 @@ GopSccLevel av2_set_screen_content_options(AV2_COMP *cpi,
   ScreenDetCounts counts;
   memset(&counts, 0, sizeof(counts));
   int parallel_done = 0;
-  if (cpi->mt_info.workers != NULL && cpi->mt_info.num_workers > 1 &&
+  if (use_workers && cpi->mt_info.workers != NULL &&
+      cpi->mt_info.num_workers > 1 &&
       blk_cols > 0 && blk_rows > 0) {
     int nworkers = cpi->mt_info.num_workers;
     while (nworkers > 1 &&
@@ -3483,6 +3499,68 @@ GopSccLevel av2_set_screen_content_options(AV2_COMP *cpi,
     counts.num_antialiased_text_blks *= 2;
     counts.num_textured_photo_blks *= 2;
     counts.num_nonsolid_blks *= 2;
+  }
+
+  *out_counts = counts;
+}
+
+GopSccLevel av2_set_screen_content_options(AV2_COMP *cpi,
+                                           FeatureFlags *features) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const uint8_t force_sc = cm->seq_params.force_screen_content_tools;
+  if (cpi->oxcf.mode == REALTIME) {
+    features->allow_screen_content_tools =
+        force_sc == 2 ? (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN)
+                      : (force_sc != 0);
+    features->allow_intrabc =
+        features->allow_screen_content_tools && cpi->oxcf.kf_cfg.enable_intrabc;
+    cpi->is_screen_content_type = features->allow_screen_content_tools
+                                      ? SCC_FRAME_STRONG
+                                      : SCC_FRAME_NONE;
+    cpi->resize_dyn_is_screen_content =
+        (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) || (force_sc == 1);
+    return features->allow_screen_content_tools ? GOP_SCC_STRONG : GOP_SCC_NONE;
+  }
+  // Skip the spatial scan when screen-content tools are explicitly forced.
+  if (force_sc == 0) {
+    features->allow_screen_content_tools = features->allow_intrabc = 0;
+    cpi->is_screen_content_type = SCC_FRAME_NONE;
+    cpi->resize_dyn_is_screen_content =
+        is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode)
+            ? av2_is_unfiltered_source_resize_dyn_sc(cpi)
+            : (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN);
+    return GOP_SCC_NONE;
+  }
+  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN || force_sc == 1) {
+    features->allow_screen_content_tools = features->allow_intrabc = 1;
+    const bool is_screen_tune =
+        cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN;
+    cpi->is_screen_content_type =
+        is_screen_tune ? SCC_FRAME_STRONG : SCC_FRAME_WEAK;
+    cpi->resize_dyn_is_screen_content = 1;
+    return is_screen_tune ? GOP_SCC_STRONG : GOP_SCC_WEAK_NO_PAL;
+  }
+  const int width = cpi->unfiltered_source->y_width;
+  const int height = cpi->unfiltered_source->y_height;
+  const int blk_w = 16;
+  const int blk_h = 16;
+  const bool enable_extended_scc_detect =
+      cpi->oxcf.speed >= 1 && AVMMIN(cm->width, cm->height) > 270;
+  ScreenDetCounts counts;
+  memset(&counts, 0, sizeof(counts));
+  int cached_counts[7] = { 0 };
+  if (cpi->source_prep != NULL && cpi->lookahead != NULL &&
+      av2_source_prep_get_screen(cpi->source_prep, cpi->lookahead,
+                                 cpi->unfiltered_source, cached_counts)) {
+    counts.num_low_color_blks = cached_counts[0];
+    counts.num_low_color_var_blks = cached_counts[1];
+    counts.num_high_contrast_blks = cached_counts[2];
+    counts.num_sharp_blks = cached_counts[3];
+    counts.num_antialiased_text_blks = cached_counts[4];
+    counts.num_textured_photo_blks = cached_counts[5];
+    counts.num_nonsolid_blks = cached_counts[6];
+  } else {
+    screen_det_compute_counts(cpi, cpi->unfiltered_source, 1, &counts);
   }
 
   const int64_t area = (int64_t)width * height;
@@ -3553,6 +3631,69 @@ GopSccLevel av2_set_screen_content_options(AV2_COMP *cpi,
   return ((int64_t)adj_low_color_blks * blk_area * 50 > area)
              ? GOP_SCC_TRIAL_CAND
              : GOP_SCC_NONE;
+}
+
+static void av2_source_prep_compute(void *cpi_v,
+                                     const YV12_BUFFER_CONFIG *src,
+                                     int want_cfl_ds, int *screen_counts,
+                                     int *cfl_ds_filter_index) {
+  AV2_COMP *cpi = (AV2_COMP *)cpi_v;
+  ScreenDetCounts counts;
+  memset(&counts, 0, sizeof(counts));
+  screen_det_compute_counts(cpi, src, 0, &counts);
+  screen_counts[0] = counts.num_low_color_blks;
+  screen_counts[1] = counts.num_low_color_var_blks;
+  screen_counts[2] = counts.num_high_contrast_blks;
+  screen_counts[3] = counts.num_sharp_blks;
+  screen_counts[4] = counts.num_antialiased_text_blks;
+  screen_counts[5] = counts.num_textured_photo_blks;
+  screen_counts[6] = counts.num_nonsolid_blks;
+  *cfl_ds_filter_index = -1;
+  if (want_cfl_ds && cpi->oxcf.tool_cfg.select_cfl_ds_filter >= 3 &&
+      !(src->subsampling_x == 0 && src->subsampling_y == 0)) {
+    int idx = 0;
+    compute_cfl_ds_filter_index(cpi, src, 0, &idx);
+    *cfl_ds_filter_index = idx;
+  }
+}
+
+void av2_encoder_attach_source_pipeline(AV2_COMP *cpi) {
+  if (cpi == NULL || cpi->lookahead == NULL) return;
+  if (cpi->compressor_stage != ENCODE_STAGE) return;
+  // BRU mutates the lookahead ring during coding; fence speculative picture
+  // preparation off for those streams.
+  if (cpi->oxcf.tool_cfg.enable_bru == 0) {
+    if (cpi->source_prep == NULL) {
+      cpi->source_prep = av2_source_prep_create(cpi, av2_source_prep_compute,
+                                                cpi->lookahead);
+      if (cpi->source_prep != NULL) {
+        av2_lookahead_add_publish_callback(cpi->lookahead,
+                                           av2_source_prep_on_publish,
+                                           cpi->source_prep);
+      }
+    }
+    if (cpi->tf_prefetch == NULL) {
+      cpi->tf_prefetch = av2_tf_prefetch_create(cpi, cpi->lookahead);
+      if (cpi->tf_prefetch != NULL) {
+        av2_lookahead_add_publish_callback(cpi->lookahead,
+                                           av2_tf_prefetch_on_publish,
+                                           cpi->tf_prefetch);
+      }
+    }
+  }
+  if (cpi->rc_ledger == NULL) {
+    cpi->rc_ledger = av2_rc_ledger_create();
+    cpi->rc_ledger_slot = -1;
+  }
+  if (cpi->recode_speculator == NULL)
+    cpi->recode_speculator = av2_recode_speculator_create();
+  if (cpi->metrics_queue == NULL && cpi->async_metrics)
+    cpi->metrics_queue = av2_bg_queue_create(2, "metrics");
+}
+
+void av2_encoder_publish_region_rows(AV2_COMP *cpi, int rows_ready) {
+  if (cpi == NULL || cpi->common.cur_frame == NULL) return;
+  av2_region_publish_rows(&cpi->common.cur_frame->buf, rows_ready);
 }
 
 int av2_is_unfiltered_source_resize_dyn_sc(AV2_COMP *cpi) {
@@ -7416,6 +7557,16 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
   av2_set_size_dependent_vars(cpi, &q, &bottom_index, &top_index);
   q_low = bottom_index;
   q_high = top_index;
+  // R25: reserve the frame's predicted bit budget before spending it.
+  if (cpi->rc_ledger != NULL && cpi->rc_ledger_slot < 0) {
+    int64_t predicted = rc->this_frame_target;
+    if (predicted <= 0 && cpi->framerate > 0.0)
+      predicted = (int64_t)(cpi->oxcf.rc_cfg.target_bandwidth / cpi->framerate);
+    if (predicted <= 0) predicted = 1;
+    cpi->rc_ledger_slot =
+        av2_rc_ledger_reserve(cpi->rc_ledger,
+                              cm->current_frame.frame_number, q, predicted, 0);
+  }
 
   if (cm->current_frame.frame_type == KEY_FRAME) copy_frame_prob_info(cpi);
 
@@ -7605,6 +7756,28 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
       rc->projected_frame_size = (int)(*size) << 3;
     }
 
+    // R27: on expensive keyframes, schedule a bounded speculative estimate at
+    // the neighboring quantizer the recode loop is likely to select.
+    if (cpi->recode_speculator != NULL && allow_recode &&
+        !cpi->tip_first->skip_normal_encode &&
+        cm->current_frame.frame_type == KEY_FRAME) {
+      int q_pred = q;
+      const int64_t target = AVMMAX(1, rc->this_frame_target);
+      if (rc->projected_frame_size > target)
+        q_pred = AVMMIN(q_high, q + 8);
+      else if (rc->projected_frame_size > 0 &&
+               rc->projected_frame_size < target)
+        q_pred = AVMMAX(q_low, q - 8);
+      if (q_pred != q) {
+        const int64_t budget = AVMMAX(target * 3, target + 1);
+        (void)av2_recode_speculator_schedule(
+            cpi->recode_speculator, cpi->rc_ledger,
+            cm->current_frame.frame_number, q, q_pred, 1,
+            rc->projected_frame_size > 0 ? rc->projected_frame_size : target,
+            budget);
+      }
+    }
+
 #if CONFIG_TUNE_VMAF
     if (is_vmaf_tuning_mode(oxcf->tune_cfg.tuning)) {
       q = cpi->vmaf_info.original_qindex;
@@ -7615,6 +7788,27 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
       recode_loop_update_q(cpi, &loop, &q, &q_low, &q_high, top_index,
                            bottom_index, &undershoot_seen, &overshoot_seen,
                            &low_cr_seen, loop_count);
+      // R27: consume a completed speculative trial estimate when it points at
+      // a closer quantizer than the analytic update.
+      if (loop && cpi->recode_speculator != NULL) {
+        AV2RecodeTrial trial;
+        if (av2_recode_speculator_take(cpi->recode_speculator,
+                                       cm->current_frame.frame_number, q_high,
+                                       &trial)) {
+          const int64_t target = AVMMAX(1, rc->this_frame_target);
+          const int64_t base_err =
+              llabs((int64_t)rc->projected_frame_size - target);
+          const int64_t trial_err =
+              llabs((int64_t)trial.estimated_bits - target);
+          if (trial_err < base_err && trial.q_index >= q_low &&
+              trial.q_index <= q_high) {
+            q = trial.q_index;
+          }
+        }
+      }
+      if (cpi->recode_speculator != NULL) {
+        av2_recode_speculator_record_recode(cpi->recode_speculator, loop, q);
+      }
     }
 
     // Special case for overlay frame.
@@ -7635,6 +7829,10 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
 #endif
   } while (loop);
 
+  if (cpi->recode_speculator != NULL) {
+    av2_recode_speculator_cancel(cpi->recode_speculator,
+                                 cm->current_frame.frame_number);
+  }
   if (q_cfg->aq_mode == CYCLIC_REFRESH_AQ) av2_cyclic_refresh_postencode(cpi);
 
   return AVM_CODEC_OK;
@@ -8746,6 +8944,7 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   av2_set_lr_tools(master_lr_tools_disable_mask[1], 2, &cm->features);
 
   // Pick the loop filter level for the frame.
+  av2_region_reset(&cm->cur_frame->buf);
   if (!cm->bru.frame_inactive_flag && !cm->bridge_frame_info.is_bridge_frame &&
       !cpi->tip_first->skip_normal_encode) {
     sync_delta_q_for_loop_filter(cpi);
@@ -8763,6 +8962,10 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   // TODO(debargha): Fix mv search range on encoder side
   // avm_extend_frame_inner_borders(&cm->cur_frame->buf, av2_num_planes(cm));
   avm_extend_frame_borders(&cm->cur_frame->buf, av2_num_planes(cm), 0);
+  // The reconstruction and its borders are now final (filters, TIP
+  // substitution and border extension have completed); release it to
+  // dependent region readers (R24).
+  av2_region_publish_all(&cm->cur_frame->buf);
 
 #ifdef OUTPUT_YUV_REC
   avm_write_one_yuv_frame(cm, &cm->cur_frame->buf);
@@ -10015,6 +10218,10 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
       av2_rewind_zero_lag_cbr_bru_lookahead_on_drop(cpi);
       av2_setup_frame_size(cpi);
       av2_rc_postencode_update_drop_frame(cpi);
+      if (cpi->rc_ledger != NULL && cpi->rc_ledger_slot >= 0) {
+        av2_rc_ledger_invalidate(cpi->rc_ledger, cpi->rc_ledger_slot);
+        cpi->rc_ledger_slot = -1;
+      }
       av2_release_scaled_references_cached(cpi);
       return AVM_CODEC_OK;
     }
@@ -10185,6 +10392,11 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
 #endif
 
   av2_rc_postencode_update(cpi, *size);
+  if (cpi->rc_ledger != NULL && cpi->rc_ledger_slot >= 0) {
+    av2_rc_ledger_reconcile(cpi->rc_ledger, cpi->rc_ledger_slot,
+                            (int64_t)(*size) << 3);
+    cpi->rc_ledger_slot = -1;
+  }
 
   // Clear the one shot update flags for segmentation map and mode/ref loop
   // filter deltas.
@@ -10595,6 +10807,9 @@ int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
                           YV12_BUFFER_CONFIG *sd, int64_t time_stamp,
                           int64_t end_time) {
   AV2_COMMON *const cm = &cpi->common;
+  // A new input submission may recycle source/reconstruction slots used by
+  // pending asynchronous metrics (R29).
+  if (cpi->async_metrics) av2_encoder_flush_metrics(cpi);
 
   SequenceHeader *const seq_params = &cm->seq_params;
   int res = 0;
@@ -10602,6 +10817,7 @@ int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
 #if CONFIG_TUNE_VMAF
   YV12_BUFFER_CONFIG vmaf_sd;
   memset(&vmaf_sd, 0, sizeof(vmaf_sd));
+  bool used_vmaf_copy = false;
   if (!is_stat_generation_stage(cpi) &&
       cpi->oxcf.tune_cfg.tuning == AVM_TUNE_VMAF_MAX_GAIN) {
     if (av2_vmaf_copy_source_frame(cpi, sd, &vmaf_sd, false) != 0 ||
@@ -10611,6 +10827,7 @@ int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
                          "Failed to allocate VMAF preprocessing buffer");
     }
     sd = &vmaf_sd;
+    used_vmaf_copy = true;
   }
 #endif
 
@@ -10625,14 +10842,31 @@ int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
       res = -1;
 #endif  //  CONFIG_DENOISE
 
+  if (cpi->lookahead != NULL && cpi->source_prep == NULL)
+    av2_encoder_attach_source_pipeline(cpi);
   const int order_offset = cpi->gf_group.arf_src_offset[cpi->gf_group.index];
   const int disp_order_hint = (cm->current_frame.frame_number + order_offset) /
                               (cpi->oxcf.unit_test_cfg.multi_layers_lag_test
                                    ? cpi->common.number_mlayers
                                    : 1);
-  if (av2_lookahead_push(cpi->lookahead, sd, time_stamp, end_time,
-                         disp_order_hint, frame_flags, cpi->alloc_pyramid))
-    res = -1;
+#if CONFIG_TUNE_VMAF
+  // The temporary VMAF buffer is released immediately below, so its copy must
+  // complete synchronously; the normal path overlaps ingestion with coding.
+  const int push_err = used_vmaf_copy
+                           ? av2_lookahead_push(cpi->lookahead, sd, time_stamp,
+                                                end_time, disp_order_hint,
+                                                frame_flags,
+                                                cpi->alloc_pyramid)
+                           : av2_lookahead_push_async(
+                                 cpi->lookahead, sd, time_stamp, end_time,
+                                 disp_order_hint, frame_flags,
+                                 cpi->alloc_pyramid);
+#else
+  const int push_err = av2_lookahead_push_async(
+      cpi->lookahead, sd, time_stamp, end_time, disp_order_hint, frame_flags,
+      cpi->alloc_pyramid);
+#endif
+  if (push_err) res = -1;
 #if CONFIG_TUNE_VMAF
   avm_free_frame_buffer(&vmaf_sd);
 #endif
@@ -10721,7 +10955,172 @@ static void compute_internal_stats(AV2_COMP *cpi, int frame_bytes) {
     adjust_image_stat(y, u, v, frame_all, &cpi->psnrhvs);
   }
 }
+
 #endif  // CONFIG_INTERNAL_STATS
+
+/* R29: optional asynchronous quality/metrics computation. The source and
+ * reconstruction frame views are retained only until the bounded queue is
+ * drained at the end of the submission call; legacy callers (async_metrics ==
+ * 0) retain the synchronous path and packet semantics. */
+typedef struct PendingMetrics {
+  AV2BgTask task;
+  struct PendingMetrics *next;
+  YV12_BUFFER_CONFIG orig;
+  YV12_BUFFER_CONFIG recon;
+  uint32_t in_bit_depth;
+  uint32_t bit_depth;
+  int lossless;
+  int frame_bytes;
+  int want_psnr_packet;
+  int want_internal;
+  int internal_skip;
+  int immediate_output;
+  int calc_psnr;
+  int has_psnr;
+  PSNR_STATS psnr;
+  double ssim2;
+  double ssim_weight;
+  double fast_y, fast_u, fast_v, fast_all;
+  double hvs_y, hvs_u, hvs_v, hvs_all;
+} PendingMetrics;
+
+static void metrics_job_fn(void *arg) {
+  PendingMetrics *m = (PendingMetrics *)arg;
+  const YV12_BUFFER_CONFIG *orig = &m->orig;
+  const YV12_BUFFER_CONFIG *recon = &m->recon;
+  if (m->want_psnr_packet || (m->want_internal && !m->internal_skip &&
+                              m->immediate_output && m->calc_psnr)) {
+    avm_clear_system_state();
+    avm_calc_highbd_psnr(orig, recon, &m->psnr, m->bit_depth, m->in_bit_depth,
+                         m->lossless);
+    m->has_psnr = 1;
+  }
+#if CONFIG_INTERNAL_STATS
+  if (m->want_internal && !m->internal_skip && m->immediate_output) {
+    if (m->calc_psnr) {
+      m->ssim2 = avm_highbd_calc_ssim(orig, recon, &m->ssim_weight,
+                                      m->bit_depth, m->in_bit_depth);
+    }
+    m->fast_all = avm_calc_fastssim(orig, recon, &m->fast_y, &m->fast_u,
+                                    &m->fast_v, m->bit_depth, m->in_bit_depth);
+    m->hvs_all = avm_psnrhvs(orig, recon, &m->hvs_y, &m->hvs_u, &m->hvs_v,
+                             m->bit_depth, m->in_bit_depth);
+  }
+#else
+  (void)orig;
+  (void)recon;
+#endif
+}
+
+static void metrics_apply_one(AV2_COMP *cpi, PendingMetrics *m) {
+  if (m->want_psnr_packet && m->has_psnr) {
+    struct avm_codec_cx_pkt pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    for (int i = 0; i < 4; ++i) {
+      pkt.data.psnr.samples[i] = m->psnr.samples[i];
+      pkt.data.psnr.sse[i] = m->psnr.sse[i];
+      pkt.data.psnr.psnr[i] = m->psnr.psnr[i];
+    }
+    if (m->in_bit_depth < m->bit_depth) {
+      for (int i = 0; i < 4; ++i) {
+        pkt.data.psnr.samples_hbd[i] = m->psnr.samples_hbd[i];
+        pkt.data.psnr.sse_hbd[i] = m->psnr.sse_hbd[i];
+        pkt.data.psnr.psnr_hbd[i] = m->psnr.psnr_hbd[i];
+      }
+    }
+    pkt.kind = AVM_CODEC_PSNR_PKT;
+    if (cpi->output_pkt_list != NULL)
+      avm_codec_pkt_list_add(cpi->output_pkt_list, &pkt);
+  }
+#if CONFIG_INTERNAL_STATS
+  if (m->want_internal && !m->internal_skip) {
+    cpi->bytes += m->frame_bytes;
+    if (m->immediate_output) {
+      cpi->count[0]++;
+      cpi->count[1]++;
+      if (m->calc_psnr && m->has_psnr) {
+        adjust_image_stat(m->psnr.psnr[1], m->psnr.psnr[2], m->psnr.psnr[3],
+                          m->psnr.psnr[0], &(cpi->psnr[0]));
+        cpi->total_sq_error[0] += m->psnr.sse[0];
+        cpi->total_samples[0] += m->psnr.samples[0];
+        cpi->worst_ssim = AVMMIN(cpi->worst_ssim, m->ssim2);
+        cpi->summed_quality += m->ssim2 * m->ssim_weight;
+        cpi->summed_weights += m->ssim_weight;
+        if (m->in_bit_depth < m->bit_depth) {
+          adjust_image_stat(m->psnr.psnr_hbd[1], m->psnr.psnr_hbd[2],
+                            m->psnr.psnr_hbd[3], m->psnr.psnr_hbd[0],
+                            &(cpi->psnr[1]));
+          cpi->total_sq_error[1] += m->psnr.sse_hbd[0];
+          cpi->total_samples[1] += m->psnr.samples_hbd[0];
+        }
+      }
+      adjust_image_stat(m->fast_y, m->fast_u, m->fast_v, m->fast_all,
+                        &cpi->fastssim);
+      adjust_image_stat(m->hvs_y, m->hvs_u, m->hvs_v, m->hvs_all,
+                        &cpi->psnrhvs);
+    }
+  }
+#else
+  (void)cpi;
+#endif
+}
+
+void av2_encoder_flush_metrics(AV2_COMP *cpi) {
+  if (cpi == NULL || cpi->metrics_queue == NULL) return;
+  PendingMetrics *m = (PendingMetrics *)cpi->pending_metrics;
+  while (m != NULL) {
+    PendingMetrics *next = m->next;
+    av2_bg_queue_wait(cpi->metrics_queue, &m->task);
+    metrics_apply_one(cpi, m);
+    if (cpi->pending_metrics_count > 0) cpi->pending_metrics_count--;
+    avm_free(m);
+    m = next;
+  }
+  cpi->pending_metrics = NULL;
+  cpi->pending_metrics_tail = NULL;
+}
+
+static void submit_metrics_job(AV2_COMP *cpi, int frame_bytes,
+                               int want_psnr_packet, int want_internal) {
+  if (cpi->metrics_queue == NULL || cpi->source == NULL) return;
+  AV2_COMMON *const cm = &cpi->common;
+  if (cpi->pending_metrics_count >= 8) av2_encoder_flush_metrics(cpi);
+  PendingMetrics *m = (PendingMetrics *)avm_calloc(1, sizeof(*m));
+  if (m == NULL) return;
+  m->orig = *cpi->source;
+  const YV12_BUFFER_CONFIG *recon_cfg =
+      cm->show_existing_frame
+          ? &cm->ref_frame_map[cm->sef_ref_fb_idx]->buf
+          : &cm->cur_frame->buf;
+  m->recon = *recon_cfg;
+  m->in_bit_depth = cpi->oxcf.input_cfg.input_bit_depth;
+  m->bit_depth = cpi->td.mb.e_mbd.bd;
+  m->lossless = is_lossless_requested(&cpi->oxcf.rc_cfg);
+  m->frame_bytes = frame_bytes;
+  m->want_psnr_packet = want_psnr_packet;
+  m->want_internal = want_internal;
+  m->immediate_output = cm->immediate_output_picture;
+  m->calc_psnr = cpi->b_calculate_psnr;
+#if CONFIG_INTER_STATS_ONLY
+  m->internal_skip = cm->current_frame.frame_type == KEY_FRAME;
+#else
+  m->internal_skip = 0;
+#endif
+  m->task.fn = metrics_job_fn;
+  m->task.arg = m;
+  // Append to the in-flight list (submission order).
+  if (cpi->pending_metrics_tail != NULL) {
+    ((PendingMetrics *)cpi->pending_metrics_tail)->next = m;
+  } else {
+    cpi->pending_metrics = m;
+  }
+  cpi->pending_metrics_tail = m;
+  cpi->pending_metrics_count++;
+  if (av2_bg_queue_submit(cpi->metrics_queue, &m->task, 1) < 0) {
+    // Fallback: compute synchronously on this thread.
+    metrics_job_fn(m);
+  }
+}
 
 int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
                             size_t *size, uint8_t *dest, int64_t *time_stamp,
@@ -10730,6 +11129,11 @@ int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
                             bool dm_starts_temporal_unit) {
   const AV2EncoderConfig *const oxcf = &cpi->oxcf;
   AV2_COMMON *const cm = &cpi->common;
+  // Complete any quality jobs from the previous picture before its source or
+  // reconstruction buffers can be recycled by this picture (R29).
+  if (cpi->async_metrics && cpi->pending_metrics_count > 0) {
+    av2_encoder_flush_metrics(cpi);
+  }
   cm->cur_mfh_id = oxcf->tool_cfg.enable_mfh_obu_signaling ? 1 : 0;
   cm->implicit_output_picture = 0;
   cm->allow_direct_use = 0;
@@ -10770,21 +11174,25 @@ int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
   avm_usec_timer_mark(&cmptimer);
   cpi->time_compress_data += avm_usec_timer_elapsed(&cmptimer);
 #endif  // CONFIG_INTERNAL_STATS
-  if (cpi->b_calculate_psnr) {
-    if (cpi->update_type_was_overlay ||
-        (*size > 0 && !is_stat_generation_stage(cpi) &&
-         cm->immediate_output_picture)) {
-      generate_psnr_packet(cpi);
-    }
-  }
-
-  // Levels were called here.
-
+  const int want_psnr_pkt =
+      cpi->b_calculate_psnr &&
+      (cpi->update_type_was_overlay ||
+       (*size > 0 && !is_stat_generation_stage(cpi) &&
+        cm->immediate_output_picture));
 #if CONFIG_INTERNAL_STATS
-  if (!is_stat_generation_stage(cpi)) {
-    compute_internal_stats(cpi, (int)(*size));
-  }
+  const int want_internal = !is_stat_generation_stage(cpi);
+#else
+  const int want_internal = 0;
+#endif
+  if (cpi->async_metrics && cpi->metrics_queue != NULL &&
+      (want_psnr_pkt || want_internal)) {
+    submit_metrics_job(cpi, (int)(*size), want_psnr_pkt, want_internal);
+  } else {
+    if (want_psnr_pkt) generate_psnr_packet(cpi);
+#if CONFIG_INTERNAL_STATS
+    if (want_internal) compute_internal_stats(cpi, (int)(*size));
 #endif  // CONFIG_INTERNAL_STATS
+  }
 #if CONFIG_SPEED_STATS
   if (!is_stat_generation_stage(cpi) && !cm->show_existing_frame) {
     cpi->tx_search_count += cpi->td.mb.txfm_search_info.tx_search_count;
@@ -10793,6 +11201,12 @@ int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
 #endif  // CONFIG_SPEED_STATS
 
   avm_clear_system_state();
+
+  // All asynchronous lookahead ingestion for this submission must complete
+  // before returning to a caller that may reuse its input image.
+  if (cpi->lookahead != NULL && av2_lookahead_flush_ingest(cpi->lookahead)) {
+    return AVM_CODEC_ERROR;
+  }
 
   return AVM_CODEC_OK;
 }

@@ -1808,7 +1808,7 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
 static AVM_INLINE void launch_enc_workers(MultiThreadInfo *const mt_info,
                                           int num_workers) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  av2_lfmt_track_runnable_workers(num_workers);
+  if (mt_info->lfmt_tracking) av2_lfmt_track_runnable_workers(num_workers);
   // Encode a frame
   for (int i = num_workers - 1; i >= 0; i--) {
     AVxWorker *const worker = &mt_info->workers[i];
@@ -1845,7 +1845,7 @@ static AVM_INLINE void sync_enc_workers(MultiThreadInfo *const mt_info,
       error_info = enc_worker_side_state(mt_info, 0)->error_info;
     }
   }
-  av2_lfmt_track_runnable_workers(-num_workers);
+  if (mt_info->lfmt_tracking) av2_lfmt_track_runnable_workers(-num_workers);
 
   if (had_error)
     avm_internal_error(&cm->error, error_info.error_code, "%s",
@@ -3693,7 +3693,7 @@ void *av2_tpl_group_begin(AV2_COMP *cpi) {
     if (i == 0) thread_data->td = &cpi->td;
     if (i > 0) winterface->launch(worker);
   }
-  av2_lfmt_track_runnable_workers(num_workers);
+  if (cpi->mt_info.lfmt_tracking) av2_lfmt_track_runnable_workers(num_workers);
   return group;
 #else
   (void)cpi;
@@ -3760,7 +3760,8 @@ void av2_tpl_group_end(AV2_COMP *cpi, void *handle) {
     AVxWorker *const worker = &mt_info->workers[i];
     if (!winterface->sync(worker)) had_error = 1;
   }
-  av2_lfmt_track_runnable_workers(-group->num_workers);
+  if (cpi->mt_info.lfmt_tracking)
+    av2_lfmt_track_runnable_workers(-group->num_workers);
   pthread_cond_destroy(&group->cond_done);
   pthread_cond_destroy(&group->cond_go);
   pthread_mutex_destroy(&group->mutex);

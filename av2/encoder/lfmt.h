@@ -78,9 +78,10 @@ static AVM_INLINE void av2_lfmt_pool_release(AV2_COMP *cpi) {
 // existing prefix. Unwind only the newly started workers on allocation/thread
 // failure so the previously active prefix stays intact.
 static AVM_INLINE AVxWorker *av2_lfmt_tag_pool(AVxWorker *workers,
-                                               int nthreads) {
+                                               int nthreads,
+                                               int allow_auto) {
   const int auto_eligible =
-      getenv("AV2_LFMT") == NULL && avm_worker_runtime_is_default();
+      allow_auto && getenv("AV2_LFMT") == NULL && avm_worker_runtime_is_default();
   for (int i = 0; i < nthreads - 1; ++i) {
     avm_worker_set_lfmt_auto(&workers[i], auto_eligible);
   }
@@ -96,8 +97,9 @@ static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
     if (cpi->lfmt_pool_workers == NULL) return NULL;
     cpi->lfmt_pool_nthreads = 1;
   }
+  const int allow_auto = !cpi->private_lfmt_budget;
   if (cpi->lfmt_pool_nthreads >= nthreads) {
-    return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads);
+    return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads, allow_auto);
   }
   const int first_new = cpi->lfmt_pool_nthreads - 1;
   for (int i = first_new; i < nthreads - 1; ++i) {
@@ -114,7 +116,7 @@ static AVM_INLINE AVxWorker *av2_lfmt_pool_get(AV2_COMP *cpi, int nthreads) {
     }
   }
   cpi->lfmt_pool_nthreads = nthreads;
-  return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads);
+  return av2_lfmt_tag_pool(cpi->lfmt_pool_workers, nthreads, allow_auto);
 }
 
 // Single source of truth for the AV2_LFMT worker count used by the
@@ -183,9 +185,13 @@ static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
     if (cores <= 2) return 0;
     // Lend only the slots not occupied by workers already executing concurrent
     // coding phases, keeping one slot for the OS and the fixed cap of eight.
-    const int busy_workers = av2_lfmt_runnable_workers();
-    const int leased_aux = avm_worker_lfmt_active_leases();
-    n = cores - 1 - busy_workers - leased_aux;
+    if (cpi != NULL && cpi->private_lfmt_budget) {
+      n = cores - 1;
+    } else {
+      const int busy_workers = av2_lfmt_runnable_workers();
+      const int leased_aux = avm_worker_lfmt_active_leases();
+      n = cores - 1 - busy_workers - leased_aux;
+    }
     if (n > 8) n = 8;
     n = av2_lfmt_auto_area_cap(cpi, n);
   }

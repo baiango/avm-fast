@@ -65,15 +65,26 @@ static AVM_INLINE void alloc_compressor_data(AV2_COMP *cpi) {
   TokenInfo *token_info = &cpi->token_info;
   cpi->alloc_width = cm->width;
   cpi->alloc_height = cm->height;
-  if (av2_alloc_context_buffers(cm, cm->width, cm->height, cpi->oxcf.speed)) {
-    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
-                       "Failed to allocate context buffers");
-  }
+  // Setup mi_params here; actual MI/SBI/mbmi_ext_info buffer allocation is
+  // deferred to the encode stage via alloc_mb_mode_info_buffers().
+  CommonModeInfoParams *const mi_params = &cm->mi_params;
+  mi_params->set_mb_mi(mi_params, cm->width, cm->height, cpi->oxcf.speed);
+
+  // One entry per 256x256 superblock; see wet_static_256_nearmv_only.
+  const int sb256_mi_size = mi_size_wide[BLOCK_256X256];
+  cpi->sb256_map_stride =
+      (cm->mi_params.mi_cols + sb256_mi_size - 1) / sb256_mi_size;
+  cpi->sb256_map_rows =
+      (cm->mi_params.mi_rows + sb256_mi_size - 1) / sb256_mi_size;
+  const size_t sb256_map_size =
+      (size_t)cpi->sb256_map_rows * cpi->sb256_map_stride;
+  avm_free(cpi->sb256_none_prev);
+  avm_free(cpi->sb256_none_cur);
+  CHECK_MEM_ERROR(cm, cpi->sb256_none_prev, avm_calloc(sb256_map_size, 1));
+  CHECK_MEM_ERROR(cm, cpi->sb256_none_cur, avm_calloc(sb256_map_size, 1));
 
   if (!is_stat_generation_stage(cpi)) {
     av2_alloc_txb_buf(cpi);
-
-    alloc_context_buffers_ext(cm, &cpi->mbmi_ext_info);
   }
 
   free_token_info(token_info);
@@ -82,6 +93,24 @@ static AVM_INLINE void alloc_compressor_data(AV2_COMP *cpi) {
     alloc_token_info(cm, token_info);
   }
 
+#if CONFIG_TUNE_VMAF
+  {
+    const BLOCK_SIZE bsize = BLOCK_64X64;
+    const int w = mi_size_wide[bsize];
+    const int h = mi_size_high[bsize];
+    const int num_cols = (cm->mi_params.mi_cols + w - 1) / w;
+    const int num_rows = (cm->mi_params.mi_rows + h - 1) / h;
+    avm_free(cpi->vmaf_info.rdmult_scaling_factors);
+    cpi->vmaf_info.rdmult_scaling_factors = NULL;
+    CHECK_MEM_ERROR(cm, cpi->vmaf_info.rdmult_scaling_factors,
+                    avm_calloc(num_rows * num_cols,
+                               sizeof(*cpi->vmaf_info.rdmult_scaling_factors)));
+    for (int i = 0; i < num_rows * num_cols; ++i) {
+      cpi->vmaf_info.rdmult_scaling_factors[i] = 1.0;
+    }
+  }
+#endif
+
   av2_setup_shared_coeff_buffer(&cpi->common, &cpi->td.shared_coeff_buf);
   av2_setup_sms_tree(cpi, &cpi->td);
   av2_setup_sms_bufs(&cpi->common, &cpi->td);
@@ -89,6 +118,20 @@ static AVM_INLINE void alloc_compressor_data(AV2_COMP *cpi) {
       av2_alloc_pmc(cm, SHARED_PART, 0, 0, BLOCK_16X16, NULL, PARTITION_NONE, 0,
                     cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
                     &cpi->td.shared_coeff_buf);
+}
+
+// Allocate mode-info, superblock-info, and extended mode-info buffers at the
+// encode stage so post-init controls (such as AVME_SET_CPUUSED) take effect
+// before the first allocation.
+static AVM_INLINE void alloc_mb_mode_info_buffers(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (av2_alloc_context_buffers(cm, cm->width, cm->height, cpi->oxcf.speed)) {
+    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                       "Failed to allocate context buffers");
+  }
+  if (!is_stat_generation_stage(cpi)) {
+    alloc_context_buffers_ext(cm, &cpi->mbmi_ext_info);
+  }
 }
 
 static AVM_INLINE void realloc_segmentation_maps(AV2_COMP *cpi) {
@@ -104,8 +147,7 @@ static AVM_INLINE void realloc_segmentation_maps(AV2_COMP *cpi) {
   if (cpi->cyclic_refresh) av2_cyclic_refresh_free(cpi->cyclic_refresh);
   CHECK_MEM_ERROR(
       cm, cpi->cyclic_refresh,
-      av2_cyclic_refresh_alloc(mi_params->mi_rows, mi_params->mi_cols,
-                               cm->seq_params.bit_depth));
+      av2_cyclic_refresh_alloc(mi_params->mi_rows, mi_params->mi_cols));
 
   // Create a map used to mark inactive areas.
   avm_free(cpi->active_map.map);
@@ -127,9 +169,9 @@ static AVM_INLINE void alloc_compound_type_rd_buffers(
   CHECK_MEM_ERROR(
       cm, bufs->diff10,
       (int16_t *)avm_memalign(32, MAX_SB_SQUARE * sizeof(*bufs->diff10)));
-  CHECK_MEM_ERROR(cm, bufs->tmp_best_mask_buf,
-                  (uint8_t *)avm_malloc(2 * MAX_SB_SQUARE *
-                                        sizeof(*bufs->tmp_best_mask_buf)));
+  CHECK_MEM_ERROR(
+      cm, bufs->tmp_best_mask_buf,
+      (uint8_t *)avm_malloc(MAX_SB_SQUARE * sizeof(*bufs->tmp_best_mask_buf)));
 }
 
 static AVM_INLINE void release_compound_type_rd_buffers(
@@ -148,6 +190,11 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
 
   dealloc_context_buffers_ext(&cpi->mbmi_ext_info);
 
+  avm_free(cpi->sb256_none_prev);
+  cpi->sb256_none_prev = NULL;
+  avm_free(cpi->sb256_none_cur);
+  cpi->sb256_none_cur = NULL;
+
   avm_free(cpi->tile_data);
   cpi->tile_data = NULL;
 
@@ -157,6 +204,10 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
 
   av2_cyclic_refresh_free(cpi->cyclic_refresh);
   cpi->cyclic_refresh = NULL;
+
+  avm_free(cpi->src_sad_blk_64x64);
+  cpi->src_sad_blk_64x64 = NULL;
+  cpi->src_sad_blk_alloc_size = 0;
 
   avm_free(cpi->active_map.map);
   cpi->active_map.map = NULL;
@@ -176,7 +227,9 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
 #if CONFIG_TUNE_VMAF
   avm_free(cpi->vmaf_info.rdmult_scaling_factors);
   cpi->vmaf_info.rdmult_scaling_factors = NULL;
+  avm_free_frame_buffer(&cpi->vmaf_info.neg_preprocessed_source);
   avm_close_vmaf_model(cpi->vmaf_info.vmaf_model);
+  cpi->vmaf_info.vmaf_model = NULL;
 #endif
   BruInfo *bru_info = &cpi->common.bru;
   avm_free(bru_info->active_mode_map);
@@ -184,15 +237,16 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   avm_free(bru_info->active_region);
   bru_info->active_region = NULL;
 
+  av2_rc_free_rtc_bru(&cpi->rc);
+
   avm_free(cpi->td.mb.inter_modes_info);
   cpi->td.mb.inter_modes_info = NULL;
 
-  av2_hash_table_destroy(&cpi->td.mb.intrabc_hash_info.intrabc_hash_table);
-  for (int i = 0; i < 2; i++)
-    for (int j = 0; j < 2; j++) {
-      avm_free(cpi->td.mb.intrabc_hash_info.hash_value_buffer[i][j]);
-      cpi->td.mb.intrabc_hash_info.hash_value_buffer[i][j] = NULL;
-    }
+  for (int i = 0; i < 2; i++) {
+    avm_free(cpi->td.mb.intrabc_hash_info.hash_value_buffer[i]);
+    cpi->td.mb.intrabc_hash_info.hash_value_buffer[i] = NULL;
+  }
+  av2_hash_tables_destroy(&cpi->td.mb.intrabc_hash_info);
 
   avm_free(cm->tpl_mvs);
   cm->tpl_mvs = NULL;
@@ -221,12 +275,15 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   avm_free_frame_buffer(&cpi->last_frame_uf);
   av2_free_restoration_buffers(cm);
   free_gdf_buffers(&cm->gdf_info);
+  gdf_free_guided_frame(cm);
+  av2_gdf_rdo_buffers_free(&cpi->gdf_rdo_bufs);
+  av2_free_resize_dyn_scratch_bufs(cpi);
   const int use_cdef = cpi->oxcf.tool_cfg.enable_cdef;
   if (!is_stat_generation_stage(cpi) && use_cdef) {
-    AV2CdefWorkerData *cdef_worker = NULL;
-    AV2CdefSync cdef_sync = { 0 };
-    av2_free_cdef_buffers(cm, &cdef_worker /* dummy */, &cdef_sync /* dummy */,
-                          1);
+    MultiThreadInfo *const mt_info = &cpi->mt_info;
+    av2_free_cdef_buffers(cm, &mt_info->cdef_worker, &mt_info->cdef_sync,
+                          AVMMAX(mt_info->num_workers, 1));
+    av2_free_cdef_sync(&mt_info->cdef_sync);
   }
   avm_free_frame_buffer(&cpi->trial_frame_rst);
   avm_free_frame_buffer(&cpi->scaled_source);
@@ -255,13 +312,54 @@ static AVM_INLINE void dealloc_compressor_data(AV2_COMP *cpi) {
   release_compound_type_rd_buffers(&cpi->td.mb.comp_rd_buffer);
   avm_free(cpi->td.mb.tmp_conv_dst);
   avm_free(cpi->td.mb.upsample_pred);
+  avm_free(cpi->td.mb.joint_mvd_pred.buf);
+  cpi->td.mb.joint_mvd_pred.buf = NULL;
   avm_free(cpi->td.mb.coef_info);
+  avm_free(cpi->td.mb.dqcoeff_buf);
 
   // Temporary buffers used during the SMVR and OPFL processing.
   avm_free(cpi->td.mb.opfl_vxy_bufs);
   avm_free(cpi->td.mb.opfl_gxy_bufs);
   avm_free(cpi->td.mb.opfl_dst_bufs);
   avm_free(cpi->td.mb.tmp_pred_bufs);
+  avm_free(cpi->td.tip_memo);
+  cpi->td.tip_memo = NULL;
+  avm_free(cpi->td.mb.cctx_scratch);
+  cpi->td.mb.cctx_scratch = NULL;
+  avm_free(cpi->td.mb.cctx_recon);
+  cpi->td.mb.cctx_recon = NULL;
+  avm_free(cpi->td.mb.omvs_scratch);
+  cpi->td.mb.omvs_scratch = NULL;
+  avm_free(cpi->td.mb.resi_stat_eobs);
+  cpi->td.mb.resi_stat_eobs = NULL;
+  avm_free(cpi->td.mb.resi_stat_bobs);
+  cpi->td.mb.resi_stat_bobs = NULL;
+  avm_free(cpi->td.mb.resi_stat_txb_entropy_ctx);
+  cpi->td.mb.resi_stat_txb_entropy_ctx = NULL;
+  avm_free(cpi->td.nmv_joint_shell_cost);
+  cpi->td.nmv_joint_shell_cost = NULL;
+  cpi->td.mb.mv_costs.nmv_joint_shell_cost = NULL;
+  avm_free(cpi->td.dv_joint_shell_cost);
+  cpi->td.dv_joint_shell_cost = NULL;
+  cpi->td.mb.dv_costs.dv_joint_shell_cost = NULL;
+  av2_zero(cpi->td.mb.mv_costs.dv_joint_shell_cost);
+  avm_free(cpi->td.tx_result_cache);
+  cpi->td.tx_result_cache = NULL;
+  cpi->td.mb.txfm_search_info.tx_result_cache = NULL;
+  avm_free(cpi->td.mb_rd_record);
+  cpi->td.mb_rd_record = NULL;
+  cpi->td.mb.txfm_search_info.mb_rd_record = NULL;
+  avm_free(cpi->td.winner_mode_stats);
+  cpi->td.winner_mode_stats = NULL;
+  cpi->td.mb.winner_mode_stats = NULL;
+  avm_free(cpi->td.src_diff_buf);
+  cpi->td.src_diff_buf = NULL;
+  avm_free(cpi->td.temp_coeff_buf);
+  cpi->td.temp_coeff_buf = NULL;
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    cpi->td.mb.plane[p].src_diff = NULL;
+    cpi->td.mb.plane[p].temp_coeff = NULL;
+  }
 
 #if CONFIG_DENOISE
   if (cpi->denoise_and_model) {

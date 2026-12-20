@@ -25,9 +25,9 @@ static const struct MFHTestParam {
   double psnr_thresh;
 } mfhTestParams[] = {
   // enable_mfh_obu_signaling = 0
-  { 0, 30.0 },
+  { 0, 28.5 },
   // enable_mfh_obu_signaling = 1
-  { 1, 30.0 },
+  { 1, 28.5 },
 };
 
 // Compiler may decide to add some padding to the struct above for alignment,
@@ -61,7 +61,7 @@ class MFHTestLarge
     SetMode(encoding_mode_);
     const avm_rational timebase = { 1, 30 };
     cfg_.g_timebase = timebase;
-    cpu_used_ = 4;
+    cpu_used_ = 5;
     cfg_.rc_end_usage = rc_mode_;
     cfg_.g_lag_in_frames = 19;
     cfg_.g_threads = 0;

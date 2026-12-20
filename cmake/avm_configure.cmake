@@ -62,8 +62,7 @@ if(NOT AVM_TARGET_CPU)
   elseif("${cpu_lowercase}" STREQUAL "i386" OR "${cpu_lowercase}" STREQUAL
                                                "x86")
     set(AVM_TARGET_CPU "x86")
-  elseif("${cpu_lowercase}" MATCHES "^arm" OR "${cpu_lowercase}" MATCHES
-                                              "^mips")
+  elseif("${cpu_lowercase}" MATCHES "^arm")
     set(AVM_TARGET_CPU "${cpu_lowercase}")
   elseif("${cpu_lowercase}" MATCHES "aarch64")
     set(AVM_TARGET_CPU "arm64")
@@ -291,6 +290,9 @@ if(MSVC)
   if(ENABLE_WERROR)
     add_compiler_flag_if_supported("/WX")
   endif()
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    add_compiler_flag_if_supported("/clang:-ffp-contract=off")
+  endif()
 else()
   require_c_flag("-std=c11" YES)
   require_cxx_flag_nomsvc("-std=c++17" YES)
@@ -316,6 +318,11 @@ else()
   # Workaround to suppress SFrame related warnings due to
   # https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1112585
   add_compiler_flag_if_supported("-Wa,--gsframe=no")
+
+  # Do not fuse floating-point a * b + c into FMA instructions. Clang and GCC
+  # contract by default when FMA is available (e.g. arm64), so the same commit
+  # made different encoder decisions on arm64 and x86-64.
+  add_compiler_flag_if_supported("-ffp-contract=off")
 
   if(CMAKE_C_COMPILER_ID MATCHES "GNU")
     add_c_flag_if_supported("-Wstack-usage=960000")

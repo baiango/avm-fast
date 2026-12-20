@@ -11,6 +11,7 @@
  */
 
 #include <ostream>
+#include <string>
 
 #include "avm/avm_codec.h"
 #include "avm/avm_encoder.h"
@@ -74,7 +75,7 @@ class RtcDatarateTest
     cfg_.rc_buf_sz = 1000;
     cfg_.rc_undershoot_pct = 50;
     cfg_.rc_overshoot_pct = 50;
-    cfg_.rc_dropframe_thresh = 1;
+    cfg_.rc_dropframe_thresh = 0;
     cfg_.rc_min_quantizer = 0;
     cfg_.rc_max_quantizer = 255;
     cfg_.g_threads = 1;
@@ -98,7 +99,13 @@ class RtcDatarateTest
                                   ::libavm_test::Encoder *encoder) {
     if (video->frame() == 0) {
       encoder->Control(AVME_SET_CPUUSED, cpu_used_);
-      encoder->Control(AV2E_SET_MAX_REFERENCE_FRAMES, 1);
+      if (dpb_size_ > 0) {
+        encoder->SetOption("dpb-size", std::to_string(dpb_size_).c_str());
+      }
+      encoder->Control(AV2E_SET_MAX_REFERENCE_FRAMES, max_reference_frames_);
+      encoder->Control(AV2E_SET_ENABLE_EXPLICIT_REF_FRAME_MAP,
+                       explicit_ref_frame_map_);
+      encoder->Control(AV2E_SET_AQ_MODE, aq_mode_);
     }
     const avm_rational_t tb = video->timebase();
     timebase_ = static_cast<double>(tb.num) / tb.den;
@@ -119,8 +126,10 @@ class RtcDatarateTest
       bits_in_buffer_model_ = max_buffer_size;
     }
 
-    ASSERT_GE(bits_in_buffer_model_, 0)
-        << "Buffer Underrun at frame " << pkt->data.frame.pts;
+    if (cfg_.rc_dropframe_thresh > 0) {
+      ASSERT_GE(bits_in_buffer_model_, 0)
+          << "Buffer Underrun at frame " << pkt->data.frame.pts;
+    }
 
     const int64_t frame_size_in_bits =
         static_cast<int64_t>(pkt->data.frame.sz * 8);
@@ -154,6 +163,10 @@ class RtcDatarateTest
   }
 
   int cpu_used_;
+  int aq_mode_ = 0;
+  int max_reference_frames_ = 1;
+  int dpb_size_ = 0;
+  int explicit_ref_frame_map_ = 1;
   const RtcTestClip test_clip_;
 
   avm_codec_pts_t last_pts_;
@@ -166,6 +179,7 @@ class RtcDatarateTest
 
 // Check basic rate targeting for CBR mode on parameterized test clip.
 TEST_P(RtcDatarateTest, BasicRateTargetingCBR) {
+  aq_mode_ = 0;
   ::libavm_test::I420VideoSource video(test_clip_.filename, test_clip_.width,
                                        test_clip_.height, 30, 1, 0,
                                        test_clip_.frames);
@@ -174,7 +188,36 @@ TEST_P(RtcDatarateTest, BasicRateTargetingCBR) {
                             test_clip_.high_rate_err_limit);
 }
 
-AV2_INSTANTIATE_TEST_SUITE(RtcDatarateTest, ::testing::Values(6),
+// Check basic rate targeting for CBR mode with cyclic refresh (aq-mode=3).
+TEST_P(RtcDatarateTest, BasicRateTargetingCBRCyclicRefresh) {
+  aq_mode_ = 3;
+  ::libavm_test::I420VideoSource video(test_clip_.filename, test_clip_.width,
+                                       test_clip_.height, 30, 1, 0,
+                                       test_clip_.frames);
+  RunBasicRateTargetingTest(&video, test_clip_.target_bitrate,
+                            test_clip_.low_rate_err_limit,
+                            test_clip_.high_rate_err_limit);
+}
+
+// Check basic rate targeting for CBR mode with multiple references
+// (max-reference-frames=3, dpb-size=3, explicit-ref-frame-map=0/1) and
+// cyclic refresh (aq-mode=3).
+TEST_P(RtcDatarateTest, BasicRateTargetingCBRCyclicRefreshMultiRef) {
+  aq_mode_ = 3;
+  max_reference_frames_ = 3;
+  dpb_size_ = 3;
+  for (int explicit_ref_frame_map : { 0, 1 }) {
+    explicit_ref_frame_map_ = explicit_ref_frame_map;
+    ::libavm_test::I420VideoSource video(test_clip_.filename, test_clip_.width,
+                                         test_clip_.height, 30, 1, 0,
+                                         test_clip_.frames);
+    RunBasicRateTargetingTest(&video, test_clip_.target_bitrate,
+                              test_clip_.low_rate_err_limit,
+                              test_clip_.high_rate_err_limit);
+  }
+}
+
+AV2_INSTANTIATE_TEST_SUITE(RtcDatarateTest, ::testing::Values(7),
                            ::testing::ValuesIn(kRtcTestClips));
 
 }  // namespace

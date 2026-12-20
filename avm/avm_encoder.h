@@ -251,10 +251,6 @@ typedef struct cfg_options {
    * 8, 16, 32, 64, 128, 256
    */
   unsigned int min_partition_size;
-  /*!\brief enable rectangular partition type
-   *
-   */
-  unsigned int enable_rect_partitions;
   /*!\brief enable uneven 4 way partition type
    *
    */
@@ -263,10 +259,6 @@ typedef struct cfg_options {
    *
    */
   unsigned int disable_ml_partition_speed_features;
-  /*!\brief prune partitions for ERP
-   *
-   */
-  unsigned int erp_pruning_level;
   /*!\brief use ml model for erp pruning
    *
    */
@@ -317,6 +309,10 @@ typedef struct cfg_options {
    *
    */
   unsigned int enable_high_motion;
+  /*!\brief Optical flow based MV search (Encoder only): 0: off,
+   * 1: all content, 2: screen content only (default)
+   */
+  unsigned int enable_opfl_mv_search;
   /*!\brief enable block adaptive weighted prediction
    *
    */
@@ -882,6 +878,14 @@ typedef struct avm_codec_enc_cfg {
    */
   unsigned int rc_resize_kf_denominator;
 
+  /*!\brief Allow anisotropic frame resize.
+   *
+   * When non-zero (default 1), dynamic resize modes may select independent
+   * horizontal and vertical resize denominators (dh, dv). When 0, only
+   * isotropic resize denominators (dh == dv) are allowed.
+   */
+  unsigned int rc_resize_aniso_allowed;
+
   /*!\brief Rate control algorithm to use.
    *
    * Indicates whether the end usage of this stream is to be streamed over
@@ -891,6 +895,13 @@ typedef struct avm_codec_enc_cfg {
    * bitrate are acceptable.
    */
   enum avm_rc_mode rc_end_usage;
+
+  /*!\brief Two-pass stats buffer.
+   *
+   * A buffer containing all of the stats packets produced in the first
+   * pass, concatenated.
+   */
+  avm_fixed_buf_t rc_twopass_stats_in;
 
   /*!\brief first pass mb stats buffer.
    *
@@ -987,6 +998,16 @@ typedef struct avm_codec_enc_cfg {
   /*
    * 2 pass rate control parameters
    */
+
+  /*!\brief Two-pass mode CBR/VBR bias
+   *
+   * Bias, expressed on a scale of 0 to 100, for determining target size
+   * for the current frame. The value 0 indicates the optimal CBR mode
+   * value should be used. The value 100 indicates the optimal VBR mode
+   * value should be used. Values in between indicate which way the
+   * encoder should "lean."
+   */
+  unsigned int rc_2pass_vbr_bias_pct;
 
   /*!\brief Two-pass mode per-GOP minimum bitrate
    *
@@ -1351,6 +1372,11 @@ avm_fixed_buf_t *avm_codec_get_global_headers(avm_codec_ctx_t *ctx);
 #define AVM_USAGE_GOOD_QUALITY (0)
 /*!\brief usage parameter analogous to AV2 REALTIME mode. */
 #define AVM_USAGE_REALTIME (1)
+
+/*!\brief Maximum speed setting in GOOD QUALITY mode. */
+#define AVM_MAX_SPEED_GOOD_QUALITY 8
+/*!\brief Minimum speed setting in REALTIME mode. */
+#define AVM_MIN_SPEED_REALTIME 7
 
 /*!\brief Encode a frame
  *

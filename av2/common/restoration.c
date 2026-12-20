@@ -390,35 +390,10 @@ void set_restoration_unit_size(struct AV2Common *cm, int width, int height,
   rst[2].restoration_unit_size = rst[2].min_restoration_unit_size;
 }
 
-static void extend_frame_highbd(uint16_t *data, int width, int height,
-                                int stride, int border_horz, int border_vert) {
-  uint16_t *data_p;
-  int i, j;
-  for (i = 0; i < height; ++i) {
-    data_p = data + i * stride;
-    for (j = -border_horz; j < 0; ++j) data_p[j] = data_p[0];
-    for (j = width; j < width + border_horz; ++j) data_p[j] = data_p[width - 1];
-  }
-  data_p = data - border_horz;
-  for (i = -border_vert; i < 0; ++i) {
-    memcpy(data_p + i * stride, data_p,
-           (width + 2 * border_horz) * sizeof(uint16_t));
-  }
-  for (i = height; i < height + border_vert; ++i) {
-    memcpy(data_p + i * stride, data_p + (height - 1) * stride,
-           (width + 2 * border_horz) * sizeof(uint16_t));
-  }
-}
-
 static void copy_tile_highbd(int width, int height, const uint16_t *src,
                              int src_stride, uint16_t *dst, int dst_stride) {
   for (int i = 0; i < height; ++i)
     memcpy(dst + i * dst_stride, src + i * src_stride, width * sizeof(*dst));
-}
-
-void av2_extend_frame(uint16_t *data, int width, int height, int stride,
-                      int border_horz, int border_vert) {
-  extend_frame_highbd(data, width, height, stride, border_horz, border_vert);
 }
 
 void copy_tile(int width, int height, const uint16_t *src, int src_stride,
@@ -433,8 +408,8 @@ void copy_tile(int width, int height, const uint16_t *src, int src_stride,
 // rules:
 //
 // * At a frame boundary, we copy the outermost row of CDEF pixels three times.
-//   This extension is done by a call to av2_extend_frame() at the start of the
-//   loop restoration process, so the value of copy_above/copy_below doesn't
+//   This extension is done by a call to avm_extend_plane_high() at the start of
+//   the loop restoration process, so the value of copy_above/copy_below doesn't
 //   strictly matter. However, by setting *copy_above = *copy_below = 1 whenever
 //   loop filtering across tiles is disabled, we can allow
 //   {setup,restore}_processing_stripe_boundary to assume that the top/bottom
@@ -2235,8 +2210,9 @@ uint16_t *wienerns_copy_luma_with_virtual_lines(struct AV2Common *cm,
   }
   // extend border by replication
   int internal_luma_height = resized_luma_height - 2 * WIENERNS_UV_BRD;
-  av2_extend_frame(*luma_hbd, width_uv, internal_luma_height,
-                   resized_luma_stride, WIENERNS_UV_BRD, WIENERNS_UV_BRD);
+  avm_extend_plane_high(*luma_hbd, resized_luma_stride, width_uv,
+                        internal_luma_height, WIENERNS_UV_BRD, WIENERNS_UV_BRD,
+                        WIENERNS_UV_BRD, WIENERNS_UV_BRD);
 
   return ext_luma;
 }
@@ -2255,7 +2231,8 @@ uint16_t *wienerns_copy_luma_highbd(struct AV2Common *cm, const uint16_t *dgd,
                         cm->seq_params.cfl_ds_filter_index, height_uv, width_uv,
                         cm->seq_params.subsampling_x,
                         cm->seq_params.subsampling_y);
-  av2_extend_frame(*luma_hbd, width_uv, height_uv, out_stride, border, border);
+  avm_extend_plane_high(*luma_hbd, out_stride, width_uv, height_uv, border,
+                        border, border, border);
 
   return ext_luma;
 }
@@ -2273,13 +2250,21 @@ static const stripe_filter_fun stripe_filters[NUM_STRIPE_FILTERS] = {
   pc_wiener_stripe_highbd, wiener_nsfilter_stripe_highbd
 };
 
+static uint16_t *prepare_lru_stripe_buf(
+    const RestorationTileLimits *limits, const RestorationStripeBoundaries *rsb,
+    int rsb_row, uint16_t *data_tl, int lru_width, int stripe_h,
+    int data_stride, int border, int tile_boundary_left,
+    int tile_boundary_right, int copy_above, int copy_below, int opt,
+    uint16_t *stripe_buf, int *new_stride);
+
 // Filter one restoration unit
 void av2_loop_restoration_filter_unit(
     const RestorationTileLimits *limits, const RestorationUnitInfo *rui,
     const RestorationStripeBoundaries *rsb, RestorationLineBuffers *rlbs,
     const AV2PixelRect *tile_rect, int tile_stripe0, int ss_x, int ss_y,
     int bit_depth, uint16_t *data, int stride, uint16_t *dst, int dst_stride,
-    int plane_width, int disable_loopfilters_across_tiles, int optimized_lr) {
+    int plane_width, int disable_loopfilters_across_tiles, int optimized_lr,
+    uint16_t *stripe_buf) {
   RestorationType unit_rtype = rui->restoration_type;
 
   int unit_h = limits->v_end - limits->v_start;
@@ -2390,9 +2375,11 @@ void av2_loop_restoration_filter_unit(
       if (tile_boundary_below) copy_below = 0;
     }
 
-    setup_processing_stripe_boundary(&remaining_stripes, rsb, rsb_row, h, data,
-                                     stride, rlbs, copy_above, copy_below,
-                                     optimized_lr, rui->plane != PLANE_TYPE_Y);
+    if (!stripe_buf) {
+      setup_processing_stripe_boundary(
+          &remaining_stripes, rsb, rsb_row, h, data, stride, rlbs, copy_above,
+          copy_below, optimized_lr, rui->plane != PLANE_TYPE_Y);
+    }
 
     // cross-filter
     tmp_rui->luma =
@@ -2402,6 +2389,7 @@ void av2_loop_restoration_filter_unit(
             : NULL;
 
     uint16_t *data_stripe_tl = data_tl + i * stride;
+    int data_stripe_stride = stride;
     uint16_t *dst_stripe_tl = dst_tl + i * dst_stride;
     int tile_boundary_left =
         disable_loopfilters_across_tiles
@@ -2412,19 +2400,27 @@ void av2_loop_restoration_filter_unit(
             ? (remaining_stripes.h_end == tile_rect->right)
             : (remaining_stripes.h_end == plane_width);
     const int border = RESTORATION_BORDER_HORZ >> ss_x;
-    int backup_data_stride = 0;
     uint16_t *backup_luma = NULL;
     int backup_luma_stride = 0;
+    if (stripe_buf) {
+      // Copy the stripe and its borders into stripe_buf, so the frame in
+      // data is only read, never written.
+      data_stripe_tl = prepare_lru_stripe_buf(
+          &remaining_stripes, rsb, rsb_row, data_stripe_tl, unit_w, h, stride,
+          border, tile_boundary_left, tile_boundary_right, copy_above,
+          copy_below, optimized_lr, stripe_buf, &data_stripe_stride);
+    }
     if (tile_boundary_left || tile_boundary_right) {
-      backup_data_stride = stride;
       // Note the alloc functions below do temporary buffer allocations and
       // change the buffer data_stripe_tl and its stride, as well as
       // tmp_rui->luma and its stride in the cross filter case.
       // So we need to keep a backup and restore them after the corresponding
       // dealloc functions.
-      data_stripe_tl = alloc_processing_stripe_leftright_boundary(
-          data_stripe_tl, unit_w, h, &stride, border, tile_boundary_left,
-          tile_boundary_right);
+      if (!stripe_buf) {
+        data_stripe_tl = alloc_processing_stripe_leftright_boundary(
+            data_stripe_tl, unit_w, h, &data_stripe_stride, border,
+            tile_boundary_left, tile_boundary_right);
+      }
       if (enable_cross_buffers) {
         backup_luma = (uint16_t *)tmp_rui->luma;
         backup_luma_stride = tmp_rui->luma_stride;
@@ -2443,15 +2439,17 @@ void av2_loop_restoration_filter_unit(
                   (i >> MI_SIZE_LOG2) * rui->wiener_class_id_stride
             : NULL;
 
-    stripe_filter(tmp_rui, unit_w, h, procunit_width, data_stripe_tl, stride,
-                  dst_stripe_tl, dst_stride, bit_depth, pre_config, pre_info);
+    stripe_filter(tmp_rui, unit_w, h, procunit_width, data_stripe_tl,
+                  data_stripe_stride, dst_stripe_tl, dst_stride, bit_depth,
+                  pre_config, pre_info);
 
     if (tile_boundary_left || tile_boundary_right) {
       // Deallocate the allocated tmp buffers and reassign from backup
-      dealloc_processing_stripe_leftright_boundary(data_stripe_tl, stride,
-                                                   border, tile_boundary_left,
-                                                   tile_boundary_right);
-      stride = backup_data_stride;
+      if (!stripe_buf) {
+        dealloc_processing_stripe_leftright_boundary(
+            data_stripe_tl, data_stripe_stride, border, tile_boundary_left,
+            tile_boundary_right);
+      }
       if (enable_cross_buffers) {
         dealloc_processing_stripe_leftright_boundary(
             (uint16_t *)tmp_rui->luma, tmp_rui->luma_stride, WIENERNS_UV_BRD,
@@ -2460,9 +2458,11 @@ void av2_loop_restoration_filter_unit(
         tmp_rui->luma_stride = backup_luma_stride;
       }
     }
-    restore_processing_stripe_boundary(
-        &remaining_stripes, rlbs, h, data, stride, copy_above, copy_below,
-        optimized_lr, rui->plane != PLANE_TYPE_Y);
+    if (!stripe_buf) {
+      restore_processing_stripe_boundary(
+          &remaining_stripes, rlbs, h, data, stride, copy_above, copy_below,
+          optimized_lr, rui->plane != PLANE_TYPE_Y);
+    }
 
     i += h;
   }
@@ -2507,7 +2507,7 @@ static void filter_frame_on_unit(const RestorationTileLimits *limits,
       limits, &rsi->unit_info[rest_unit_idx], &rsi->boundaries, rlbs, tile_rect,
       ctxt->tile_stripe0, ctxt->ss_x, ctxt->ss_y, ctxt->bit_depth, ctxt->data8,
       ctxt->data_stride, ctxt->dst8, ctxt->dst_stride, ctxt->plane_width,
-      ctxt->disable_loopfilters_across_tiles, rsi->optimized_lr);
+      ctxt->disable_loopfilters_across_tiles, rsi->optimized_lr, NULL);
 }
 
 void av2_loop_restoration_filter_frame_init(AV2LrStruct *lr_ctxt,
@@ -2543,9 +2543,10 @@ void av2_loop_restoration_filter_frame_init(AV2LrStruct *lr_ctxt,
     const int plane_height = frame->heights[is_uv];
     FilterFrameCtxt *lr_plane_ctxt = &lr_ctxt->ctxt[plane];
 
-    av2_extend_frame(frame->buffers[plane], plane_width, plane_height,
-                     frame->strides[is_uv], RESTORATION_BORDER_HORZ,
-                     RESTORATION_BORDER_VERT);
+    avm_extend_plane_high(frame->buffers[plane], frame->strides[is_uv],
+                          plane_width, plane_height, RESTORATION_BORDER_VERT,
+                          RESTORATION_BORDER_HORZ, RESTORATION_BORDER_VERT,
+                          RESTORATION_BORDER_HORZ);
 
     lr_plane_ctxt->rsi = rsi;
     lr_plane_ctxt->ss_x = is_uv && seq_params->subsampling_x;

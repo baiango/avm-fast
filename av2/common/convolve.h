@@ -130,6 +130,30 @@ static INLINE int is_uneven_wtd_comp_avg(const ConvolveParams *params) {
           params->bck_offset != (1 << (DIST_PRECISION_BITS - 1)));
 }
 
+// Scalar constants shared by the compound (CWP) kernels and the C reference.
+typedef struct {
+  int bits;         // 2 * FILTER_BITS - round_0 - round_1
+  int offset;       // compound offset: 3 << (bd + bits - 1)
+  int32_t avg_c;    // (w1 - 16) * offset + rounding
+  int fused_shift;  // bits + DIST_PRECISION_BITS
+  int clip_max;
+} HighbdCwpConsts;
+
+static INLINE HighbdCwpConsts
+highbd_cwp_consts(const ConvolveParams *conv_params, int bd) {
+  HighbdCwpConsts s;
+  const int w1 = conv_params->bck_offset;
+  s.bits = FILTER_BITS * 2 - conv_params->round_1 - conv_params->round_0;
+  assert(s.bits >= 0);
+  assert(s.bits <= 4);
+  s.offset = 3 * (1 << (bd + s.bits - 1));
+  s.fused_shift = s.bits + DIST_PRECISION_BITS;
+  s.avg_c = (w1 - (1 << DIST_PRECISION_BITS)) * s.offset +
+            (((1 << s.bits) >> 1) << DIST_PRECISION_BITS);
+  s.clip_max = bd == 10 ? 1023 : (bd == 12 ? 4095 : 255);
+  return s;
+}
+
 static INLINE void init_conv_params(ConvolveParams *params) {
   memset(params, 0, sizeof(*params));
   params->fwd_offset = 1 << (DIST_PRECISION_BITS - 1);

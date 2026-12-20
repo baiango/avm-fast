@@ -47,7 +47,12 @@
 
 #include "common/y4minput.h"
 #include "examples/encoder_util.h"
+#include "stats/avmstats.h"
 #include "stats/rate_hist.h"
+
+// The cpu-used clamps below store the limit as an option string.
+#define AVMENC_STR_(x) #x
+#define AVMENC_STR(x) AVMENC_STR_(x)
 
 #if CONFIG_LIBYUV
 #include "third_party/libyuv/include/libyuv/scale.h"
@@ -197,6 +202,7 @@ const arg_def_t *rc_args[] = { &g_av2_codec_arg_defs.dropframe_thresh,
                                &g_av2_codec_arg_defs.resize_mode,
                                &g_av2_codec_arg_defs.resize_denominator,
                                &g_av2_codec_arg_defs.resize_kf_denominator,
+                               &g_av2_codec_arg_defs.resize_aniso_allowed,
                                &g_av2_codec_arg_defs.end_usage,
                                &g_av2_codec_arg_defs.target_bitrate,
                                &g_av2_codec_arg_defs.min_q_level,
@@ -208,6 +214,7 @@ const arg_def_t *rc_args[] = { &g_av2_codec_arg_defs.dropframe_thresh,
                                &g_av2_codec_arg_defs.buf_sz,
                                &g_av2_codec_arg_defs.buf_initial_sz,
                                &g_av2_codec_arg_defs.buf_optimal_sz,
+                               &g_av2_codec_arg_defs.bias_pct,
                                &g_av2_codec_arg_defs.minsection_pct,
                                &g_av2_codec_arg_defs.maxsection_pct,
                                NULL };
@@ -289,6 +296,7 @@ const arg_def_t *av2_key_val_args[] = {
   &g_av2_codec_arg_defs.enable_gdf,
   &g_av2_codec_arg_defs.enable_global_motion,
   &g_av2_codec_arg_defs.enable_high_motion,
+  &g_av2_codec_arg_defs.enable_opfl_mv_search,
   &g_av2_codec_arg_defs.enable_ibp,
   &g_av2_codec_arg_defs.enable_idtx_intra,
   &g_av2_codec_arg_defs.enable_imp_msk_bld,
@@ -320,7 +328,6 @@ const arg_def_t *av2_key_val_args[] = {
   &g_av2_codec_arg_defs.enable_parity_hiding,
   &g_av2_codec_arg_defs.enable_pc_wiener,
   &g_av2_codec_arg_defs.enable_qm,
-  &g_av2_codec_arg_defs.enable_rect_partitions,
   &g_av2_codec_arg_defs.enable_ref_frame_mvs,
   &g_av2_codec_arg_defs.enable_refinemv,
   &g_av2_codec_arg_defs.enable_refmvbank,
@@ -342,11 +349,9 @@ const arg_def_t *av2_key_val_args[] = {
   &g_av2_codec_arg_defs.enable_warped_motion,
   &g_av2_codec_arg_defs.enable_warp_extend,
   &g_av2_codec_arg_defs.enable_wiener_nonsep,
-  &g_av2_codec_arg_defs.erp_pruning_level,
   &g_av2_codec_arg_defs.explicit_ref_frame_map,
   &g_av2_codec_arg_defs.film_grain_test,
   &g_av2_codec_arg_defs.force_video_mode,
-  &g_av2_codec_arg_defs.frame_parallel_decoding,
   &g_av2_codec_arg_defs.frame_periodic_boost,
   &g_av2_codec_arg_defs.gdf_unit_matches_sb,
   &g_av2_codec_arg_defs.gf_cbr_boost_pct,
@@ -390,7 +395,6 @@ const arg_def_t *av2_key_val_args[] = {
   &g_av2_codec_arg_defs.set_min_cr,
   &g_av2_codec_arg_defs.set_tier_mask,
   &g_av2_codec_arg_defs.sharpness,
-  &g_av2_codec_arg_defs.static_thresh,
   &g_av2_codec_arg_defs.superblock_size,
   &g_av2_codec_arg_defs.tile_cols,
   &g_av2_codec_arg_defs.tile_rows,
@@ -476,6 +480,7 @@ struct stream_config {
   struct avm_codec_enc_cfg cfg;
   const char *out_fn;
   const char *recon_fn;
+  const char *stats_fn;
   stereo_format_t stereo_fmt;
   int arg_ctrls[ARG_CTRL_CNT_MAX][2];
   int arg_ctrl_cnt;
@@ -509,6 +514,7 @@ struct stream_state {
   unsigned int frames_out;
   uint64_t cx_time;
   size_t nbytes;
+  stats_io_t stats;
   struct avm_image *img;
   avm_codec_ctx_t decoder;
   int mismatch_seen;
@@ -535,11 +541,9 @@ static void init_config(cfg_options_t *config) {
   config->superblock_size = 256;
   config->max_partition_size = 256;
   config->min_partition_size = 4;
-  config->enable_rect_partitions = 1;
   config->enable_uneven_4way_partitions = 1;
   config->disable_ml_transform_speed_features = 0;
   config->disable_ml_partition_speed_features = 1;
-  config->erp_pruning_level = 5;
   // ML-based partition pruning is on by default
   config->use_ml_erp_pruning = 2;
   config->enable_ext_partitions = 1;
@@ -551,6 +555,7 @@ static void init_config(cfg_options_t *config) {
   config->enable_tip = 1;
   config->enable_mv_traj = 1;
   config->enable_high_motion = 0;
+  config->enable_opfl_mv_search = 2;
   config->enable_tip_refinemv = 1;
   config->enable_bawp = 1;
   config->enable_cwp = 1;
@@ -758,10 +763,19 @@ static void parse_global_config(struct AvxEncoderConfig *global, char ***argv) {
     }
   }
 
-  if (global->passes != 1)
+  if (global->passes < 1 || global->passes > 2)
     die("Error: Invalid number of passes (%d)\n", global->passes);
-  if (global->pass < 0 || global->pass > 1)
+  if (global->pass < 0 || global->pass > 2)
     die("Error: Invalid pass selected (%d)\n", global->pass);
+
+  if (global->pass) {
+    /* DWIM: Assume the user meant passes=2 if pass=2 is specified */
+    if (global->pass > global->passes) {
+      warn("Assuming --pass=%d implies --passes=%d\n", global->pass,
+           global->pass);
+      global->passes = global->pass;
+    }
+  }
 
   /* Validate global config */
   if (global->passes == 0) {
@@ -772,6 +786,12 @@ static void parse_global_config(struct AvxEncoderConfig *global, char ***argv) {
 #else
     global->passes = 1;
 #endif  // CONFIG_AV2_ENCODER
+  }
+
+  if (global->usage == AVM_USAGE_REALTIME && global->passes > 1) {
+    warn("Enforcing one-pass encoding in realtime mode\n");
+    global->passes = 1;
+    global->pass = 0;
   }
 }
 
@@ -1001,6 +1021,23 @@ static void set_config_arg_key_vals(struct stream_config *config,
       warn("auto-alt-ref > 1 is deprecated... setting auto-alt-ref=1\n");
       config->arg_key_vals[j][1] = "1";
     }
+  } else if (strcmp(name, g_av2_codec_arg_defs.cpu_used_av2.long_name) == 0) {
+    int cpu_used = arg_parse_int(arg);
+    if (config->cfg.g_usage == AVM_USAGE_GOOD_QUALITY &&
+        cpu_used > AVM_MAX_SPEED_GOOD_QUALITY) {
+      warn(
+          "cpu-used > %d is not supported in good mode... setting "
+          "cpu-used=%d\n",
+          AVM_MAX_SPEED_GOOD_QUALITY, AVM_MAX_SPEED_GOOD_QUALITY);
+      config->arg_key_vals[j][1] = AVMENC_STR(AVM_MAX_SPEED_GOOD_QUALITY);
+    } else if (config->cfg.g_usage == AVM_USAGE_REALTIME &&
+               cpu_used < AVM_MIN_SPEED_REALTIME) {
+      warn(
+          "cpu-used < %d is not supported in realtime mode... setting "
+          "cpu-used=%d\n",
+          AVM_MIN_SPEED_REALTIME, AVM_MIN_SPEED_REALTIME);
+      config->arg_key_vals[j][1] = AVMENC_STR(AVM_MIN_SPEED_REALTIME);
+    }
   }
 
   if (j == config->arg_key_val_cnt) config->arg_key_val_cnt++;
@@ -1059,6 +1096,8 @@ static int parse_stream_params(struct AvxEncoderConfig *global,
           config->write_ivf = 0;
         }
       }
+    } else if (arg_match(&arg, &g_av2_codec_arg_defs.fpf_name, argi)) {
+      config->stats_fn = arg.val;
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.use_webm, argi)) {
 #if CONFIG_WEBM_IO
       config->write_webm = 1;
@@ -1134,6 +1173,9 @@ static int parse_stream_params(struct AvxEncoderConfig *global,
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.resize_kf_denominator,
                          argi)) {
       config->cfg.rc_resize_kf_denominator = arg_parse_uint(&arg);
+    } else if (arg_match(&arg, &g_av2_codec_arg_defs.resize_aniso_allowed,
+                         argi)) {
+      config->cfg.rc_resize_aniso_allowed = arg_parse_uint(&arg);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.end_usage, argi)) {
       config->cfg.rc_end_usage = arg_parse_enum_or_int(&arg);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.target_bitrate, argi)) {
@@ -1160,16 +1202,14 @@ static int parse_stream_params(struct AvxEncoderConfig *global,
       config->cfg.rc_buf_initial_sz = arg_parse_uint(&arg);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.buf_optimal_sz, argi)) {
       config->cfg.rc_buf_optimal_sz = arg_parse_uint(&arg);
+    } else if (arg_match(&arg, &g_av2_codec_arg_defs.bias_pct, argi)) {
+      config->cfg.rc_2pass_vbr_bias_pct = arg_parse_uint(&arg);
+      if (global->passes < 2)
+        warn("option %s ignored in one-pass mode.\n", arg.name);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.minsection_pct, argi)) {
       config->cfg.rc_2pass_vbr_minsection_pct = arg_parse_uint(&arg);
-
-      if (global->passes < 2)
-        warn("option %s ignored in one-pass mode.\n", arg.name);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.maxsection_pct, argi)) {
       config->cfg.rc_2pass_vbr_maxsection_pct = arg_parse_uint(&arg);
-
-      if (global->passes < 2)
-        warn("option %s ignored in one-pass mode.\n", arg.name);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.fwd_kf_enabled, argi)) {
       config->cfg.fwd_kf_enabled = arg_parse_uint(&arg);
     } else if (arg_match(&arg, &g_av2_codec_arg_defs.kf_min_dist, argi)) {
@@ -1303,6 +1343,15 @@ static void validate_stream_config(const struct stream_state *stream,
         fatal("Stream %d: duplicate output file (from stream %d)",
               streami->index, stream->index);
     }
+
+    /* Check for two streams sharing a stats file. */
+    if (streami != stream) {
+      const char *a = stream->config.stats_fn;
+      const char *b = streami->config.stats_fn;
+      if (a && b && !strcmp(a, b))
+        fatal("Stream %d: duplicate stats file (from stream %d)",
+              streami->index, stream->index);
+    }
   }
 }
 
@@ -1371,6 +1420,10 @@ static void show_stream_config(struct stream_state *stream,
   fprintf(stdout, "Input file                     : %s\n", input->filename);
   fprintf(stdout, "Output file                    : %s\n",
           stream->config.out_fn);
+  if (global->passes > 1 && stream->config.stats_fn) {
+    fprintf(stdout, "Stats file                     : %s\n",
+            stream->config.stats_fn);
+  }
   fprintf(stdout,
           "Input format                   : %s, %s, %dx%d, %3.1f FPS, %d bit\n",
           file_type_to_string(input->file_type),
@@ -1506,6 +1559,8 @@ static void show_stream_config(struct stream_state *stream,
           encoder_cfg->enable_mv_traj);
   fprintf(stdout, "                               : HighMotion (%d)\n",
           encoder_cfg->enable_high_motion);
+  fprintf(stdout, "                               : OpflMvSearch (%d)\n",
+          encoder_cfg->enable_opfl_mv_search);
   fprintf(stdout, "                               : BAWP (%d)\n",
           encoder_cfg->enable_bawp);
   fprintf(stdout, "                               : CWP (%d)\n",
@@ -1643,11 +1698,20 @@ static void close_output_file(struct stream_state *stream,
 
 static void setup_pass(struct stream_state *stream,
                        struct AvxEncoderConfig *global, int pass) {
-  (void)global;
-  (void)pass;
-  assert(pass == 0);
+  if (stream->config.stats_fn) {
+    if (!stats_open_file(&stream->stats, stream->config.stats_fn, pass))
+      fatal("Failed to open statistics store");
+  } else {
+    if (!stats_open_mem(&stream->stats, pass))
+      fatal("Failed to open statistics store");
+  }
 
-  stream->config.cfg.g_pass = AVM_RC_ONE_PASS;
+  stream->config.cfg.g_pass = global->passes == 2
+                                  ? pass ? AVM_RC_LAST_PASS : AVM_RC_FIRST_PASS
+                                  : AVM_RC_ONE_PASS;
+  if (pass) {
+    stream->config.cfg.rc_twopass_stats_in = stats_get(&stream->stats);
+  }
 
   stream->cx_time = 0;
   stream->nbytes = 0;
@@ -1692,6 +1756,7 @@ static void initialize_encoder(struct stream_state *stream,
   if (stream->config.vmaf_model_path) {
     AVM_CODEC_CONTROL_TYPECHECKED(&stream->encoder, AV2E_SET_VMAF_MODEL_PATH,
                                   stream->config.vmaf_model_path);
+    ctx_exit_on_error(&stream->encoder, "Failed to set vmaf model path");
   }
 #endif
 
@@ -1907,6 +1972,12 @@ static void get_cx_data(struct stream_state *stream,
 #endif
         break;
 
+      case AVM_CODEC_STATS_PKT:
+        stream->frames_out++;
+        stats_write(&stream->stats, pkt->data.twopass_stats.buf,
+                    pkt->data.twopass_stats.sz);
+        stream->nbytes += pkt->data.raw.sz;
+        break;
       case AVM_CODEC_PSNR_PKT:
         if (global->show_psnr >= 1) {
           int i;
@@ -2096,6 +2167,17 @@ int main(int argc, const char **argv_) {
           "Specify stream dimensions with --width (-w) "
           " and --height (-h)");
 
+    /* Ifstream configuration for the stats file is not specified when
+     * single-pass of a multi-pass encoding is run, fatal error.
+     */
+    if (global.pass && global.passes == 2) {
+      FOREACH_STREAM(stream, streams) {
+        if (!stream->config.stats_fn)
+          fatal("Stream %d: Must specify --fpf when --pass=%d", stream->index,
+                global.pass);
+      }
+    }
+
     /* If input file does not specify bit-depth but input-bit-depth parameter
      * exists, assume that to be the input bit-depth. However, if the
      * input-bit-depth paramter does not exist, assume the input bit-depth
@@ -2229,17 +2311,19 @@ int main(int argc, const char **argv_) {
       stream->config.cfg.g_timebase.num = global.framerate.den;
     }
 
-    if (input.file_type == FILE_TYPE_Y4M)
-      /*The Y4M reader does its own allocation.
-        Just initialize this here to avoid problems if we never read any
-        frames.*/
-      memset(&raw, 0, sizeof(raw));
-    else
-      avm_img_alloc(&raw, input.fmt, input.width, input.height, 32);
+    if (pass == (global.pass ? global.pass - 1 : 0)) {
+      if (input.file_type == FILE_TYPE_Y4M)
+        /*The Y4M reader does its own allocation.
+          Just initialize this here to avoid problems if we never read any
+          frames.*/
+        memset(&raw, 0, sizeof(raw));
+      else
+        avm_img_alloc(&raw, input.fmt, input.width, input.height, 32);
 
-    FOREACH_STREAM(stream, streams) {
-      stream->rate_hist =
-          init_rate_histogram(&stream->config.cfg, &global.framerate);
+      FOREACH_STREAM(stream, streams) {
+        stream->rate_hist =
+            init_rate_histogram(&stream->config.cfg, &global.framerate);
+      }
     }
 
     FOREACH_STREAM(stream, streams) { setup_pass(stream, &global, pass); }
@@ -2426,6 +2510,10 @@ int main(int argc, const char **argv_) {
     }
     FOREACH_STREAM(stream, streams) {
       close_output_file(stream, get_fourcc_by_avm_encoder(global.codec));
+    }
+
+    FOREACH_STREAM(stream, streams) {
+      stats_close(&stream->stats, global.passes - 1);
     }
 
     if (global.pass) break;

@@ -87,15 +87,6 @@ static AVM_INLINE void init_tcq_ctx(struct tcq_ctx_t *tcq_ctx,
   }
 }
 
-static AVM_FORCE_INLINE int get_dqv(const int32_t *dequant, int coeff_idx,
-                                    const qm_val_t *iqmatrix) {
-  int dqv = dequant[!!coeff_idx];
-  if (iqmatrix != NULL)
-    dqv =
-        ((iqmatrix[coeff_idx] * dqv) + (1 << (AVM_QM_BITS - 1))) >> AVM_QM_BITS;
-  return dqv;
-}
-
 static AVM_FORCE_INLINE int64_t get_coeff_dist(tran_low_t tcoeff,
                                                tran_low_t dqcoeff, int shift) {
   const int64_t diff = (tcoeff - dqcoeff) * (1 << shift);
@@ -393,9 +384,8 @@ void av2_decide_states_c(const struct tcq_node_t *prev,
   int64_t rdCost_zero[TCQ_MAX_STATES];
   int64_t rdCost_eob[2];
 
-  // Init to 0 to avoid ASAN uninitialization warnings
-  memset(rdCost, 0, sizeof(rdCost));
-  memset(rdCost_zero, 0, sizeof(rdCost_zero));
+  // No need to clear rdCost/rdCost_zero: every entry is written below before
+  // it is read.
   init_tcq_decision(decision);
 
   for (int i = 0; i < TCQ_N_STATES; i++) {
@@ -455,9 +445,8 @@ void av2_decide_states_q1_c(const struct tcq_node_t *prev,
   int64_t rdCost[2 * TCQ_MAX_STATES];
   int64_t rdCost_zero[TCQ_MAX_STATES];
 
-  // Init to 0 to avoid ASAN uninitialization warnings
-  memset(rdCost, 0, sizeof(rdCost));
-  memset(rdCost_zero, 0, sizeof(rdCost_zero));
+  // No need to clear rdCost/rdCost_zero: rdCost_zero is fully written below,
+  // and only the rdCost entries written below are read.
   init_tcq_decision(decision);
 
   for (int i = 0; i < TCQ_N_STATES; i++) {
@@ -612,14 +601,6 @@ static AVM_FORCE_INLINE void decide_states_q1_neon_impl(
       decision[4].absLevel = pq->absLevel[2];
     }
   }
-}
-
-void av2_decide_states_q1_neon(const struct tcq_node_t *prev,
-                               const struct tcq_rate_t *rd,
-                               const struct prequant_t *pq, int limits,
-                               int try_eob, int64_t rdmult,
-                               struct tcq_node_t *decision) {
-  decide_states_q1_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
 }
 
 // General-path transition competition. Computes zero/even/odd RD costs in
@@ -1018,7 +999,7 @@ void trellis_first_pos(const tcq_param_t *p, int scan_pos, tcq_ctx_t *tcq_ctx,
   tran_low_t orig_qIdx =
       (tran_low_t)(((int64_t)abs(tcoeff[blk_pos]) * quant[scan_pos != 0]) >>
                    shift);
-  pqData.orig_qIdx = orig_qIdx;
+  pqData.orig_qIdx = (int16_t)orig_qIdx;
 
   av2_pre_quant(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale, scan_pos);
 
@@ -1071,41 +1052,51 @@ void av2_get_rate_dist_lf_luma_q1_c(const struct tcq_param_t *p,
                                     const struct tcq_coeff_ctx_t *coeff_ctx,
                                     int blk_pos, int diag_ctx, int eob_rate,
                                     int coeff_sign, struct tcq_rate_t *rd) {
-  const tran_low_t *absLevel = pq->absLevel;
+  assert(pq->qIdx == 1);
+  (void)pq;
   const LV_MAP_COEFF_COST *txb_costs = p->txb_costs;
-  const int32_t *tmp_sign = p->tmp_sign;
   TX_CLASS tx_class = p->tx_class;
   int bwl = p->bwl;
   int dc_sign_ctx = p->dc_sign_ctx;
-  int t_sign = tmp_sign[blk_pos];
-  int plane = 0;
+  int base_diag_ctx = get_base_diag_ctx(diag_ctx);
+
+  const uint16_t(*cost_zero)[LF_SIG_COEF_CONTEXTS] =
+      txb_costs->base_lf_cost_zero;
+  const uint16_t(*cost_low_tbl)[LF_SIG_COEF_CONTEXTS][TCQ_CTXS][2] =
+      txb_costs->base_lf_cost_low_tbl;
+  const uint16_t(*cost_eob_tbl)[SIG_COEF_CONTEXTS_EOB][2] =
+      txb_costs->base_lf_eob_cost_tbl;
+  const int idx = 0;
+
+  const int row = blk_pos >> bwl;
+  const int col = blk_pos - (row << bwl);
+  const int is_dc_coeff = (blk_pos == 0) ||
+                          ((col == 0) && tx_class == TX_CLASS_HORIZ) ||
+                          ((row == 0) && tx_class == TX_CLASS_VERT);
+  int dc_cost_add = 0;
+  if (is_dc_coeff) {
+    const int dc_ph_group = 0;
+    dc_cost_add =
+        txb_costs->dc_sign_cost[dc_ph_group][dc_sign_ctx][coeff_sign] -
+        av2_cost_literal(1);
+  }
 
   for (int i = 0; i < TCQ_N_STATES; i++) {
-    int q_i = tcq_quant(i);
-    int base_ctx =
-        get_base_diag_ctx(diag_ctx) + get_base_ctx(coeff_ctx->coef[i]);
-    int mid_ctx = get_mid_diag_ctx(diag_ctx) + get_mid_ctx(coeff_ctx->coef[i]);
-
-    rd->rate_zero[i] = txb_costs->base_lf_cost[base_ctx][q_i][0];
-
+    int q_i = (i & 2) ? 1 : 0;
+    int ctx = base_diag_ctx + (coeff_ctx->coef[i] & 0xF);
+    rd->rate_zero[i] = cost_zero[q_i][ctx];
     if (q_i == 1) {
-      int a0 = q_i;  // 1
-      int cost0 = get_coeff_cost(blk_pos, absLevel[a0], coeff_sign, base_ctx,
-                                 mid_ctx, dc_sign_ctx, txb_costs, bwl, tx_class,
-                                 tmp_sign, plane, 1, q_i);
-      rd->rate[2 * i] = cost0;
+      rd->rate[2 * i] = cost_low_tbl[idx][ctx][1][0] + dc_cost_add;
     } else {
-      int a1 = q_i + 2;
-      int cost1 = get_coeff_cost(blk_pos, absLevel[a1], coeff_sign, base_ctx,
-                                 mid_ctx, dc_sign_ctx, txb_costs, bwl, tx_class,
-                                 tmp_sign, plane, 1, q_i);
-      rd->rate[2 * i + 1] = cost1;
+      rd->rate[2 * i + 1] = cost_low_tbl[idx][ctx][0][1] + dc_cost_add;
     }
   }
-  rd->rate_eob[1] =
-      eob_rate + get_coeff_cost_eob(blk_pos, absLevel[2], coeff_sign,
-                                    coeff_ctx->coef_eob, dc_sign_ctx, txb_costs,
-                                    bwl, tx_class, t_sign, plane);
+
+  int eob_ctx = coeff_ctx->coef_eob;
+  rd->rate_eob[1] = cost_eob_tbl[idx][eob_ctx][1] + eob_rate;
+  if (is_dc_coeff) {
+    rd->rate_eob[1] += dc_cost_add;
+  }
 }
 
 void av2_get_rate_dist_def_luma_q1_c(const struct tcq_param_t *p,
@@ -1113,38 +1104,32 @@ void av2_get_rate_dist_def_luma_q1_c(const struct tcq_param_t *p,
                                      const struct tcq_coeff_ctx_t *coeff_ctx,
                                      int blk_pos, int diag_ctx, int eob_rate,
                                      struct tcq_rate_t *rd) {
+  assert(blk_pos != 0 && "def region never contains DC");
+  assert(pq->qIdx == 1);
+  (void)blk_pos;
+  (void)pq;
   const LV_MAP_COEFF_COST *txb_costs = p->txb_costs;
-  TX_CLASS tx_class = p->tx_class;
-  int bwl = p->bwl;
-  const int plane = 0;
-  const int t_sign = 0;
-  const int sign = 0;
-  const int dc_sign_ctx = 0;
-  const tran_low_t *absLevel = pq->absLevel;
+  const int32_t(*cost_zero)[SIG_COEF_CONTEXTS] = txb_costs->base_cost_zero;
+  const uint16_t(*cost_low_tbl)[SIG_COEF_CONTEXTS][TCQ_CTXS][2] =
+      txb_costs->base_cost_low_tbl;
+  const uint16_t(*cost_eob_tbl)[SIG_COEF_CONTEXTS_EOB][2] =
+      txb_costs->base_eob_cost_tbl;
+  int base_diag_ctx = get_base_diag_ctx(diag_ctx);
+  const int idx = 0;
 
   for (int i = 0; i < TCQ_N_STATES; i++) {
-    int q_i = tcq_quant(i);
-    int base_ctx =
-        get_base_diag_ctx(diag_ctx) + get_base_ctx(coeff_ctx->coef[i]);
-
-    rd->rate_zero[i] = txb_costs->base_cost[base_ctx][q_i][0];
-
+    int q_i = (i & 2) ? 1 : 0;
+    int ctx = base_diag_ctx + (coeff_ctx->coef[i] & 0xF);
+    rd->rate_zero[i] = cost_zero[q_i][ctx];
     if (q_i == 1) {
-      int a0 = q_i;  // 1
-      int cost0 = get_coeff_cost_def(absLevel[a0], coeff_ctx->coef[i], diag_ctx,
-                                     plane, txb_costs, q_i, t_sign, sign);
-      rd->rate[2 * i] = cost0;
+      rd->rate[2 * i] = cost_low_tbl[idx][ctx][1][0];
     } else {
-      int a1 = q_i + 2;  // 1
-      int cost1 = get_coeff_cost_def(absLevel[a1], coeff_ctx->coef[i], diag_ctx,
-                                     plane, txb_costs, q_i, t_sign, sign);
-      rd->rate[2 * i + 1] = cost1;
+      rd->rate[2 * i + 1] = cost_low_tbl[idx][ctx][0][1];
     }
   }
-  rd->rate_eob[1] =
-      eob_rate + get_coeff_cost_eob(blk_pos, absLevel[2], sign,
-                                    coeff_ctx->coef_eob, dc_sign_ctx, txb_costs,
-                                    bwl, tx_class, t_sign, plane);
+
+  int eob_ctx = coeff_ctx->coef_eob;
+  rd->rate_eob[1] = cost_eob_tbl[idx][eob_ctx][1] + eob_rate;
 }
 
 void av2_get_rate_dist_def_luma_c(const struct tcq_param_t *p,
@@ -1624,7 +1609,7 @@ static AVM_FORCE_INLINE void tcq_diag_q1_step(
   tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
   tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
   prequant_t pqData;
-  pqData.orig_qIdx = orig_q;
+  pqData.orig_qIdx = (int16_t)orig_q;
   tcq_coeff_ctx_t coeff_ctx;
   tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
   coeff_ctx.coef_eob = get_lower_levels_ctx_eob(p->bwl, p->txb_height, sp);
@@ -1953,7 +1938,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
 
           prequant_t pqData;
-          pqData.orig_qIdx = orig_q[k];
+          pqData.orig_qIdx = (int16_t)orig_q[k];
 
           // Get coeff contexts
           tcq_coeff_ctx_t coeff_ctx;
@@ -2099,7 +2084,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
 
           prequant_t pqData;
-          pqData.orig_qIdx = orig_q[k];
+          pqData.orig_qIdx = (int16_t)orig_q[k];
 
           // Get coeff contexts
           tcq_coeff_ctx_t coeff_ctx;
@@ -2475,6 +2460,7 @@ int av2_trellis_quant(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
             : 0));
   int64_t rdmult = av2_compute_rdmult_for_plane(
       x->rdmult, plane_rd_mult[is_inter][plane_type], xd->bd, rshift);
+  rdmult = av2_scale_resized_txb_rdmult(cpi, rdmult);
 
   int si = eob - 1;
   // populate trellis

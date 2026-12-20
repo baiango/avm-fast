@@ -43,8 +43,6 @@ static const struct arg_enum_list end_usage_enum[] = { { "vbr", AVM_VBR },
 static const struct arg_enum_list tuning_enum[] = {
   { "psnr", AVM_TUNE_PSNR },
   { "ssim", AVM_TUNE_SSIM },
-  { "vmaf_with_preprocessing", AVM_TUNE_VMAF_WITH_PREPROCESSING },
-  { "vmaf_without_preprocessing", AVM_TUNE_VMAF_WITHOUT_PREPROCESSING },
   { "vmaf", AVM_TUNE_VMAF_MAX_GAIN },
   { "vmaf_neg", AVM_TUNE_VMAF_NEG_MAX_GAIN },
   { NULL, 0 }
@@ -167,10 +165,10 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
   .use_i422 = ARG_DEF(NULL, "i422", 0, "Input file is I422"),
   .use_i444 = ARG_DEF(NULL, "i444", 0, "Input file is I444"),
   .codecarg = ARG_DEF(NULL, "codec", 1, "Codec to use"),
-  .passes = ARG_DEF("p", "passes", 1, "Number of passes (must be 1)"),
+  .passes = ARG_DEF("p", "passes", 1, "Number of passes (1/2)"),
   .pass_arg =
       ARG_DEF(NULL, "pass", 1,
-              "Pass to execute (0/1). 0 (default) indicates all passes"),
+              "Pass to execute (0/1/2), 0 (default) indicates all passes"),
   .fpf_name = ARG_DEF(NULL, "fpf", 1, "First pass statistics file name"),
   .limit = ARG_DEF(NULL, "limit", 1, "Stop encoding after n input frames"),
   .skip = ARG_DEF(NULL, "skip", 1, "Skip the first n input frames"),
@@ -249,6 +247,9 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
       ARG_DEF(NULL, "resize-denominator", 1, "Frame resize denominator"),
   .resize_kf_denominator = ARG_DEF(NULL, "resize-kf-denominator", 1,
                                    "Frame resize keyframe denominator"),
+  .resize_aniso_allowed =
+      ARG_DEF(NULL, "resize-aniso-allowed", 1,
+              "Allow anisotropic frame resize (0: off, 1: on (default))"),
   .end_usage =
       ARG_DEF_ENUM(NULL, "end-usage", 1, "Rate control mode", end_usage_enum),
   .target_bitrate = ARG_DEF(NULL, "target-bitrate", 1, "Bitrate (kbps)"),
@@ -273,6 +274,7 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
       ARG_DEF(NULL, "buf-initial-sz", 1, "Client initial buffer size (ms)"),
   .buf_optimal_sz =
       ARG_DEF(NULL, "buf-optimal-sz", 1, "Client optimal buffer size (ms)"),
+  .bias_pct = ARG_DEF(NULL, "bias-pct", 1, "CBR/VBR bias (0=CBR, 100=VBR)"),
   .minsection_pct =
       ARG_DEF(NULL, "minsection-pct", 1, "GOP min bitrate (% of target)"),
   .maxsection_pct =
@@ -310,8 +312,6 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
   .noise_sens = ARG_DEF(NULL, "noise-sensitivity", 1,
                         "Noise sensitivity (frames to blur)"),
   .sharpness = ARG_DEF(NULL, "sharpness", 1, "Loop filter sharpness (0..7)"),
-  .static_thresh =
-      ARG_DEF(NULL, "static-thresh", 1, "Motion detection threshold"),
   .auto_altref =
       ARG_DEF(NULL, "auto-alt-ref", 1, "Enable automatic alt reference frames"),
   .arnr_maxframes =
@@ -329,7 +329,9 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
   .max_intra_rate_pct =
       ARG_DEF(NULL, "max-intra-rate", 1, "Max I-frame bitrate (pct)"),
 #if CONFIG_AV2_ENCODER
-  .cpu_used_av2 = ARG_DEF(NULL, "cpu-used", 1, "Speed setting (0..9)"),
+  .cpu_used_av2 = ARG_DEF(NULL, "cpu-used", 1,
+                          "Speed setting (0..8 in --good mode, 7..10 in --rt "
+                          "mode)"),
   .rowmtarg =
       ARG_DEF(NULL, "row-mt", 1,
               "Enable row based multi-threading (0: off (default), 1: on)"),
@@ -391,11 +393,6 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
       ARG_DEF(NULL, "disable-ml-partition-speed-features", 1,
               "Disable ML partition speed features "
               "(0: false, 1: true (default))"),
-  .erp_pruning_level =
-      ARG_DEF(NULL, "erp-pruning-level", 1,
-              "Set the level of aggressiveness for erp pruning."
-              "(0: off, 1: reuse partition decision for co-located block, "
-              "2 to 6 increasing level of aggressiveness. Default: 5."),
   .use_ml_erp_pruning =
       ARG_DEF(NULL, "use-ml-erp-pruning", 1,
               "Use ML model to perform ERP Pruning."
@@ -407,9 +404,6 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
   .enable_tx_partition = ARG_DEF(NULL, "enable-tx-partition", 1,
                                  "Enable txfm partitions "
                                  "(0: false, 1: true (default))."),
-  .enable_rect_partitions = ARG_DEF(NULL, "enable-rect-partitions", 1,
-                                    "Enable rectangular partitions "
-                                    "(0: false, 1: true (default))"),
   .enable_uneven_4way_partitions =
       ARG_DEF(NULL, "enable-uneven-4way-partitions", 1,
               "Enable 1:2:4:1 and 1:4:2:1 partitions "
@@ -447,6 +441,10 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
   .enable_high_motion = ARG_DEF(NULL, "enable-high-motion", 1,
                                 "Enable a large motion search window "
                                 "(0: false (default), 1: true"),
+  .enable_opfl_mv_search =
+      ARG_DEF(NULL, "enable-opfl-mv-search", 1,
+              "Enable optical flow based MV search "
+              "(0: off, 1: all content, 2: screen content only (default))"),
   .enable_bawp = ARG_DEF(NULL, "enable-bawp", 1,
                          "Enable block adaptive weighted prediction (BAWP) "
                          "(0: false, 1: true (default))"),
@@ -688,10 +686,6 @@ const av2_codec_arg_definitions_t g_av2_codec_arg_defs = {
               "maximum allowed reference frame combinations "
               "1: Temporal mv prediction is performed for 1 "
               "reference frame combination"),
-  .frame_parallel_decoding =
-      ARG_DEF(NULL, "frame-parallel", 1,
-              "Enable frame parallel decodability features "
-              "(0: false (default), 1: true)"),
   .aq_mode = ARG_DEF(NULL, "aq-mode", 1,
                      "Adaptive quantization mode (0: off (default), 1: "
                      "variance 2: complexity, "

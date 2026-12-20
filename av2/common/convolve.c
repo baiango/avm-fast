@@ -126,7 +126,12 @@ void av2_highbd_convolve_2d_sr_c(const uint16_t *src, int src_stride,
       for (int k = 0; k < filter_params_x->taps; ++k) {
         sum += x_filter[k] * src_horiz[y * src_stride + x - fo_horiz + k];
       }
-      assert(0 <= sum && sum < (1 << (bd + FILTER_BITS + 1)));
+      // TODO(aomedia:3393): for 12-tap filter, in extreme cases, the result can
+      // be beyond the following range. For better prediction, a clamping can be
+      // added for 12 tap filter to ensure the horizontal filtering result is
+      // within 16 bit. The same applies to the vertical filtering.
+      assert(filter_params_x->taps > 8 ||
+             (0 <= sum && sum < (1 << (bd + FILTER_BITS + 1))));
       im_block[y * im_stride + x] =
           ROUND_POWER_OF_TWO(sum, conv_params->round_0);
     }
@@ -143,7 +148,8 @@ void av2_highbd_convolve_2d_sr_c(const uint16_t *src, int src_stride,
       for (int k = 0; k < filter_params_y->taps; ++k) {
         sum += y_filter[k] * src_vert[(y - fo_vert + k) * im_stride + x];
       }
-      assert(0 <= sum && sum < (1 << (offset_bits + 2)));
+      assert(filter_params_y->taps > 8 ||
+             (0 <= sum && sum < (1 << (offset_bits + 2))));
       int32_t res = ROUND_POWER_OF_TWO(sum, conv_params->round_1) -
                     ((1 << (offset_bits - conv_params->round_1)) +
                      (1 << (offset_bits - conv_params->round_1 - 1)));
@@ -182,7 +188,8 @@ void av2_highbd_cwp_convolve_2d_c(const uint16_t *src, int src_stride,
       for (k = 0; k < filter_params_x->taps; ++k) {
         sum += x_filter[k] * src_horiz[y * src_stride + x - fo_horiz + k];
       }
-      assert(0 <= sum && sum < (1 << (bd + FILTER_BITS + 1)));
+      assert(filter_params_x->taps > 8 ||
+             (0 <= sum && sum < (1 << (bd + FILTER_BITS + 1))));
       (void)bd;
       im_block[y * im_stride + x] =
           (int16_t)ROUND_POWER_OF_TWO(sum, conv_params->round_0);
@@ -200,7 +207,8 @@ void av2_highbd_cwp_convolve_2d_c(const uint16_t *src, int src_stride,
       for (k = 0; k < filter_params_y->taps; ++k) {
         sum += y_filter[k] * src_vert[(y - fo_vert + k) * im_stride + x];
       }
-      assert(0 <= sum && sum < (1 << (offset_bits + 2)));
+      assert(filter_params_y->taps > 8 ||
+             (0 <= sum && sum < (1 << (offset_bits + 2))));
       CONV_BUF_TYPE res = ROUND_POWER_OF_TWO(sum, conv_params->round_1);
       if (conv_params->do_average) {
         int32_t tmp = dst16[y * dst16_stride + x];
@@ -324,34 +332,31 @@ void av2_highbd_cwp_convolve_2d_copy_c(const uint16_t *src, int src_stride,
                                        int h, ConvolveParams *conv_params,
                                        int bd) {
   CONV_BUF_TYPE *dst16 = conv_params->dst;
-  int dst16_stride = conv_params->dst_stride;
-  const int bits =
-      FILTER_BITS * 2 - conv_params->round_1 - conv_params->round_0;
-  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
-  const int round_offset = (1 << (offset_bits - conv_params->round_1)) +
-                           (1 << (offset_bits - conv_params->round_1 - 1));
-  const int use_wtd_comp_avg = is_uneven_wtd_comp_avg(conv_params);
-  assert(bits >= 0);
+  const int dst16_stride = conv_params->dst_stride;
+  const HighbdCwpConsts sc = highbd_cwp_consts(conv_params, bd);
 
-  for (int y = 0; y < h; ++y) {
-    for (int x = 0; x < w; ++x) {
-      CONV_BUF_TYPE res = src[y * src_stride + x] << bits;
-      res += round_offset;
-      if (conv_params->do_average) {
-        int32_t tmp = dst16[y * dst16_stride + x];
-        if (use_wtd_comp_avg) {
-          tmp = tmp * conv_params->fwd_offset + res * conv_params->bck_offset;
-          tmp = tmp >> DIST_PRECISION_BITS;
-        } else {
-          tmp += res;
-          tmp = tmp >> 1;
-        }
-        tmp -= round_offset;
-        dst[y * dst_stride + x] =
-            clip_pixel_highbd(ROUND_POWER_OF_TWO(tmp, bits), bd);
-      } else {
+  if (!conv_params->do_average) {
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        CONV_BUF_TYPE res = src[y * src_stride + x] << sc.bits;
+        res += sc.offset;
         dst16[y * dst16_stride + x] = res;
       }
+    }
+    return;
+  }
+
+  // Fused compound averaging:
+  // clip((w0*D + (w1*2^b)*s + avg_c) >> (b+4)).
+  const int w0 = conv_params->fwd_offset;
+  const int src_weight = conv_params->bck_offset * (1 << sc.bits);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const int d = dst16[y * dst16_stride + x];
+      const int s = src[y * src_stride + x];
+      const int32_t val =
+          (w0 * d + src_weight * s + sc.avg_c) >> sc.fused_shift;
+      dst[y * dst_stride + x] = clip_pixel_highbd(val, bd);
     }
   }
 }
@@ -389,7 +394,8 @@ void av2_highbd_convolve_2d_scale_c(const uint16_t *src, int src_stride,
       for (int k = 0; k < filter_params_x->taps; ++k) {
         sum += x_filter[k] * src_x[k - fo_horiz];
       }
-      assert(0 <= sum && sum < (1 << (bd + FILTER_BITS + 1)));
+      assert(filter_params_x->taps > 8 ||
+             (0 <= sum && sum < (1 << (bd + FILTER_BITS + 1))));
       im_block[y * im_stride + x] =
           (int16_t)ROUND_POWER_OF_TWO(sum, conv_params->round_0);
     }
@@ -411,7 +417,8 @@ void av2_highbd_convolve_2d_scale_c(const uint16_t *src, int src_stride,
       for (int k = 0; k < filter_params_y->taps; ++k) {
         sum += y_filter[k] * src_y[(k - fo_vert) * im_stride];
       }
-      assert(0 <= sum && sum < (1 << (offset_bits + 2)));
+      assert(filter_params_y->taps > 8 ||
+             (0 <= sum && sum < (1 << (offset_bits + 2))));
       CONV_BUF_TYPE res = ROUND_POWER_OF_TWO(sum, conv_params->round_1);
       if (conv_params->is_compound) {
         if (conv_params->do_average) {
@@ -475,28 +482,21 @@ static void highbd_convolve_2d_facade_single(
     int is_intrabc) {
   const bool need_x = subpel_x_qn != 0;
   const bool need_y = subpel_y_qn != 0;
-  // Filters with taps > 8 are only for encoder side use.
-  const int filter_x_taps_gt8 =
-      (filter_params_x == NULL) ? 0 : ((filter_params_x->taps > 8) ? 1 : 0);
-  const int filter_y_taps_gt8 =
-      (filter_params_y == NULL) ? 0 : ((filter_params_y->taps > 8) ? 1 : 0);
 
   if (!need_x && !need_y) {
     avm_highbd_convolve_copy(src, src_stride, dst, dst_stride, w, h);
   } else if (need_x && !need_y) {
-    // TODO(any): need SIMD for > 8 taps filters
     assert(IMPLIES(is_intrabc, filter_params_x != NULL));
-    if (filter_x_taps_gt8 || filter_y_taps_gt8 || is_intrabc) {
+    if (is_intrabc) {
       av2_highbd_convolve_x_sr_c(src, src_stride, dst, dst_stride, w, h,
                                  filter_params_x, subpel_x_qn, conv_params, bd);
-
     } else {
       av2_highbd_convolve_x_sr(src, src_stride, dst, dst_stride, w, h,
                                filter_params_x, subpel_x_qn, conv_params, bd);
     }
   } else if (!need_x && need_y) {
     assert(IMPLIES(is_intrabc, filter_params_y != NULL));
-    if (filter_x_taps_gt8 || filter_y_taps_gt8 || is_intrabc) {
+    if (is_intrabc) {
       av2_highbd_convolve_y_sr_c(src, src_stride, dst, dst_stride, w, h,
                                  filter_params_y, subpel_y_qn, bd);
     } else {
@@ -507,7 +507,7 @@ static void highbd_convolve_2d_facade_single(
     assert(need_x && need_y);
     assert(IMPLIES(is_intrabc,
                    filter_params_x != NULL && filter_params_y != NULL));
-    if (filter_x_taps_gt8 || filter_y_taps_gt8 || is_intrabc) {
+    if (is_intrabc) {
       av2_highbd_convolve_2d_sr_c(src, src_stride, dst, dst_stride, w, h,
                                   filter_params_x, filter_params_y, subpel_x_qn,
                                   subpel_y_qn, conv_params, bd);

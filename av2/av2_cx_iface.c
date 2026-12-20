@@ -53,7 +53,6 @@ struct av2_extracfg {
   unsigned int enable_auto_bwd_ref;
   unsigned int noise_sensitivity;
   unsigned int sharpness;
-  unsigned int static_thresh;
   unsigned int row_mt;
   unsigned int tile_columns;  // log2 number of tile columns
   unsigned int tile_rows;     // log2 number of tile rows
@@ -101,7 +100,6 @@ struct av2_extracfg {
   unsigned int mtu_size;
 
   avm_timing_info_type_t timing_info_type;
-  unsigned int frame_parallel_decoding_mode;
   unsigned int enable_chroma_deltaq;
   AQ_MODE aq_mode;
   DELTAQ_MODE deltaq_mode;
@@ -124,25 +122,25 @@ struct av2_extracfg {
   unsigned int motion_vector_unit_test;
   unsigned int cdf_update_mode;
   int disable_ml_partition_speed_features;
-  unsigned int erp_pruning_level;
   int use_ml_erp_pruning;
   unsigned int enable_ext_partitions;
   unsigned int enable_tx_partition;
-  int enable_rect_partitions;  // enable rectangular partitions for sequence
   int enable_uneven_4way_partitions;  // enable 1:2:4:1 and 1:4:2:1 partitions
                                       // for sequence
   int max_partition_aspect_ratio;
   int disable_ml_transform_speed_features;  // disable all ml transform speedups
-  int enable_sdp;           // enable semi-decoupled partitioning
-  int enable_extended_sdp;  // enable inter semi-decoupled partitioning
-  int enable_mrls;          // enable multiple reference line selection
-  int enable_tip;           // enable temporal interpolated prediction
-  int enable_tip_refinemv;  // enable RefineMv and OPFL for TIP
-  int enable_mv_traj;       // enable MV trajectory tracking
-  int enable_high_motion;   // Enable a large motion search window
-  int enable_bawp;          // enable block adaptive weighted prediction
-  int enable_cwp;           // enable compound weighted prediction
-  int enable_imp_msk_bld;   // enable implicit masked blending
+  int enable_sdp;             // enable semi-decoupled partitioning
+  int enable_extended_sdp;    // enable inter semi-decoupled partitioning
+  int enable_mrls;            // enable multiple reference line selection
+  int enable_tip;             // enable temporal interpolated prediction
+  int enable_tip_refinemv;    // enable RefineMv and OPFL for TIP
+  int enable_mv_traj;         // enable MV trajectory tracking
+  int enable_high_motion;     // Enable a large motion search window
+  int enable_opfl_mv_search;  // optical flow MV search: 0 off, 1 all, 2 SC
+                              // (default)
+  int enable_bawp;            // enable block adaptive weighted prediction
+  int enable_cwp;             // enable compound weighted prediction
+  int enable_imp_msk_bld;     // enable implicit masked blending
 
   int enable_fsc;             // enable forward skip coding
   int enable_idtx_intra;      // enable idtx for intra
@@ -382,6 +380,9 @@ const subgop_config_str_preset_map_type subgop_config_str_preset_map[] = {
   { "ld", subgop_config_str_ld },
 };
 
+static const char kDefaultVmafModelPath[] =
+    "/usr/local/share/model/vmaf_v0.6.1.json";
+
 // clang-format off
 static struct av2_extracfg default_extra_cfg = {
   0,  // cpu_used
@@ -389,7 +390,6 @@ static struct av2_extracfg default_extra_cfg = {
   0,  // enable_auto_bwd_ref
   0,  // noise_sensitivity
   0,  // sharpness
-  0,  // static_thresh
   1,  // row_mt
   UINT_MAX,  // tile_columns (UINT_MAX = auto; 0 = one tile)
   0,  // tile_rows
@@ -402,7 +402,7 @@ static struct av2_extracfg default_extra_cfg = {
   0,              // gf_min_pyr_height
   5,              // gf_max_pyr_height
   AVM_TUNE_PSNR,  // tuning
-  "/usr/local/share/model/vmaf_v0.6.1.json",  // VMAF model path
+  kDefaultVmafModelPath,                     // VMAF model path
   NULL,                                      // subgop_config_str
   NULL,                                      // subgop_config_path
   40,                                        // qp
@@ -436,7 +436,6 @@ static struct av2_extracfg default_extra_cfg = {
   1,                            // max number of tile groups
   0,                            // mtu_size
   AVM_TIMING_UNSPECIFIED,       // No picture timing signaling in bitstream
-  0,                            // frame_parallel_decoding_mode
   0,                            // enable delta quant in chroma planes
   NO_AQ,                        // aq_mode
   DELTA_Q_OBJECTIVE,            // deltaq_mode
@@ -458,11 +457,9 @@ static struct av2_extracfg default_extra_cfg = {
   0,                            // motion_vector_unit_test
   1,                            // CDF update mode
   1,                            // disable ML based partition speed up features
-  5,                            // aggressiveness for erp pruning
   2,                            // use ml model for erp pruning
   1,                            // enable extended partitions
   1,                            // enable txfm partition
-  1,                            // enable rectangular partitions
   1,                            // enable 1:4 and 4:1 partitions
   8,
   0,    // disable ml based transform speed features
@@ -473,6 +470,7 @@ static struct av2_extracfg default_extra_cfg = {
   1,    // enable RefineMv and OPFL for TIP
   1,    // enable mv trajectory tracking
   0,    // enable a large motion search window
+  2,    // enable optical flow MV search (screen content only [default])
   1,    // enable block adaptive weighted prediction (BAWP)
   1,    // enable compound weighted prediction (CWP)
   1,    // eanble implicit masked blending
@@ -607,12 +605,11 @@ static struct av2_extracfg default_extra_cfg = {
 };
 
 static struct av2_extracfg default_extra_cfg_rt = {
-  .cpu_used = 6,
+  .cpu_used = AVM_MIN_SPEED_REALTIME,
   .enable_auto_alt_ref = 0,
   .enable_auto_bwd_ref = 0,
   .noise_sensitivity = 0,
   .sharpness = 0,
-  .static_thresh = 0,
   .row_mt = 0,
   .tile_columns = UINT_MAX,
   .tile_rows = 0,
@@ -625,6 +622,7 @@ static struct av2_extracfg default_extra_cfg_rt = {
   .gf_min_pyr_height = 0,
   .gf_max_pyr_height = 0,
   .tuning = AVM_TUNE_PSNR,
+  .vmaf_model_path = kDefaultVmafModelPath,
   .subgop_config_str = NULL,
   .subgop_config_path = NULL,
   .qp = 40,
@@ -644,7 +642,7 @@ static struct av2_extracfg default_extra_cfg_rt = {
   .enable_band_metadata = 0,
   .enable_lf_sub_pu = 0,
   .force_video_mode = 1,
-  .enable_trellis_quant = 0,
+  .enable_trellis_quant = 2,
   .enable_qm = 0,
   .qm_y = DEFAULT_QM_Y,
   .qm_u = DEFAULT_QM_U,
@@ -658,7 +656,6 @@ static struct av2_extracfg default_extra_cfg_rt = {
   .num_tg = 1,
   .mtu_size = 0,
   .timing_info_type = AVM_TIMING_UNSPECIFIED,
-  .frame_parallel_decoding_mode = 0,
   .enable_chroma_deltaq = 0,
   .aq_mode = NO_AQ,
   .deltaq_mode = DELTA_Q_OBJECTIVE,
@@ -680,11 +677,9 @@ static struct av2_extracfg default_extra_cfg_rt = {
   .motion_vector_unit_test = 0,
   .cdf_update_mode = 1,
   .disable_ml_partition_speed_features = 1,
-  .erp_pruning_level = 0,
   .use_ml_erp_pruning = 0,
   .enable_ext_partitions = 0,
   .enable_tx_partition = 1,
-  .enable_rect_partitions = 1,
   .enable_uneven_4way_partitions = 1,
   .max_partition_aspect_ratio = 8,
   .disable_ml_transform_speed_features = 0,
@@ -695,6 +690,7 @@ static struct av2_extracfg default_extra_cfg_rt = {
   .enable_tip_refinemv = 0,
   .enable_mv_traj = 0,
   .enable_high_motion = 0,
+  .enable_opfl_mv_search = 2,
   .enable_bawp = 0,
   .enable_cwp = 0,
   .enable_imp_msk_bld = 0,
@@ -925,6 +921,51 @@ static avm_codec_err_t update_error_state(
   return res;
 }
 
+// This function deep copies a string src to *dst. For default string we will
+// use a string literal, and otherwise we will allocate memory for the string.
+static avm_codec_err_t allocate_and_set_string(const char *src,
+                                               const char *default_src,
+                                               const char **dst,
+                                               char *err_detail) {
+  if (!src) {
+    snprintf(err_detail, ARG_ERR_MSG_MAX_LEN,
+             "Null pointer given to a string parameter.");
+    return AVM_CODEC_INVALID_PARAM;
+  }
+  if (*dst && strcmp(src, *dst) == 0) return AVM_CODEC_OK;
+
+  if (default_src && strcmp(src, default_src) == 0) {
+    if (*dst != default_src) {
+      avm_free((void *)*dst);
+    }
+    // default_src should be a string literal
+    *dst = default_src;
+  } else {
+    size_t len = strlen(src) + 1;
+    char *tmp = avm_malloc(len * sizeof(*tmp));
+    if (!tmp) {
+      snprintf(err_detail, ARG_ERR_MSG_MAX_LEN,
+               "Failed to allocate memory for copying parameters.");
+      return AVM_CODEC_MEM_ERROR;
+    }
+    memcpy(tmp, src, len);
+    if (*dst != default_src) {
+      avm_free((void *)*dst);
+    }
+    *dst = tmp;
+  }
+  return AVM_CODEC_OK;
+}
+
+static void check_and_free_string(const char *default_str, const char **ptr) {
+  if (*ptr == default_str) {
+    // Default should be a literal. Do not free.
+    return;
+  }
+  avm_free((void *)*ptr);
+  *ptr = NULL;
+}
+
 #undef ERROR
 #define ERROR(str)                  \
   do {                              \
@@ -985,10 +1026,15 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
   RANGE_CHECK(cfg, rc_end_usage, AVM_VBR, AVM_Q);
   RANGE_CHECK_HI(cfg, rc_undershoot_pct, 100);
   RANGE_CHECK_HI(cfg, rc_overshoot_pct, 100);
+  RANGE_CHECK_HI(cfg, rc_2pass_vbr_bias_pct, 100);
   RANGE_CHECK(cfg, kf_mode, AVM_KF_DISABLED, AVM_KF_AUTO);
   RANGE_CHECK_HI(cfg, rc_dropframe_thresh, 100);
-  RANGE_CHECK(cfg, g_pass, AVM_RC_ONE_PASS, AVM_RC_ONE_PASS);
-  RANGE_CHECK_HI(cfg, g_lag_in_frames, MAX_TOTAL_BUFFERS);
+  RANGE_CHECK(cfg, g_pass, AVM_RC_ONE_PASS, AVM_RC_LAST_PASS);
+  if (cfg->g_pass == AVM_RC_ONE_PASS) {
+    RANGE_CHECK_HI(cfg, g_lag_in_frames, MAX_TOTAL_BUFFERS);
+  } else {
+    RANGE_CHECK_HI(cfg, g_lag_in_frames, MAX_LAG_BUFFERS);
+  }
   RANGE_CHECK_HI(extra_cfg, min_gf_interval, MAX_LAG_BUFFERS - 1);
   RANGE_CHECK_HI(extra_cfg, max_gf_interval, MAX_LAG_BUFFERS - 1);
   if (extra_cfg->min_gf_interval > 0) {
@@ -1013,6 +1059,7 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
               SCALE_NUMERATOR << 1);
   RANGE_CHECK(cfg, rc_resize_kf_denominator, SCALE_NUMERATOR,
               SCALE_NUMERATOR << 1);
+  RANGE_CHECK_HI(cfg, rc_resize_aniso_allowed, 1);
   RANGE_CHECK_HI(extra_cfg, cdf_update_mode, 2);
   RANGE_CHECK_HI(extra_cfg, cross_frame_cdf_init_mode, 1);
   RANGE_CHECK(extra_cfg, film_grain_block_size, 0, 1);
@@ -1020,7 +1067,7 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
   RANGE_CHECK_HI(extra_cfg, sb_multipass_unit_test, 1);
   RANGE_CHECK_HI(extra_cfg, enable_auto_alt_ref, 1);
   RANGE_CHECK_HI(extra_cfg, enable_auto_bwd_ref, 2);
-  RANGE_CHECK(extra_cfg, cpu_used, 0, 9);
+  RANGE_CHECK(extra_cfg, cpu_used, 0, 10);
   RANGE_CHECK_HI(extra_cfg, noise_sensitivity, 6);
   RANGE_CHECK(extra_cfg, superblock_size, AVM_SUPERBLOCK_SIZE_64X64,
               AVM_SUPERBLOCK_SIZE_DYNAMIC);
@@ -1032,6 +1079,28 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
   RANGE_CHECK_HI(extra_cfg, tile_rows, 6);
 
   RANGE_CHECK_HI(cfg, monochrome, 1);
+
+  if (cfg->g_pass == AVM_RC_LAST_PASS) {
+    const size_t packet_sz = sizeof(FIRSTPASS_STATS);
+    const int n_packets = (int)(cfg->rc_twopass_stats_in.sz / packet_sz);
+    const FIRSTPASS_STATS *stats;
+
+    if (cfg->rc_twopass_stats_in.buf == NULL)
+      ERROR("rc_twopass_stats_in.buf not set.");
+
+    if (cfg->rc_twopass_stats_in.sz % packet_sz)
+      ERROR("rc_twopass_stats_in.sz indicates truncated packet.");
+
+    if (cfg->rc_twopass_stats_in.sz < 2 * packet_sz)
+      ERROR("rc_twopass_stats_in requires at least two packets.");
+
+    stats =
+        (const FIRSTPASS_STATS *)cfg->rc_twopass_stats_in.buf + n_packets - 1;
+
+    if ((int)(stats->count + 0.5) != n_packets - 1)
+      ERROR("rc_twopass_stats_in missing EOS stats packet");
+  }
+
   RANGE_CHECK(extra_cfg, enable_cropping_window, 0, 1);
   RANGE_CHECK_HI(extra_cfg, crop_win_left_offset, 65535);
   RANGE_CHECK_HI(extra_cfg, crop_win_right_offset, 65535);
@@ -1135,7 +1204,7 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
 
   /* Average corpus complexity is supported only in the case of single pass
    * VBR*/
-  if (cfg->rc_end_usage == AVM_VBR)
+  if (cfg->rc_end_usage == AVM_VBR && cfg->g_pass == AVM_RC_ONE_PASS)
     RANGE_CHECK_HI(extra_cfg, vbr_corpus_complexity_lap,
                    MAX_VBR_CORPUS_COMPLEXITY);
   else if (extra_cfg->vbr_corpus_complexity_lap != 0)
@@ -1144,8 +1213,7 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
         "VBR mode.");
 
 #if !CONFIG_TUNE_VMAF
-  if (extra_cfg->tuning >= AVM_TUNE_VMAF_WITH_PREPROCESSING &&
-      extra_cfg->tuning <= AVM_TUNE_VMAF_NEG_MAX_GAIN) {
+  if (is_vmaf_tuning_mode(extra_cfg->tuning)) {
     ERROR(
         "This error may be related to the wrong configuration options: try to "
         "set -DCONFIG_TUNE_VMAF=1 at the time CMake is run.");
@@ -1154,6 +1222,9 @@ static avm_codec_err_t validate_config(avm_codec_alg_priv_t *ctx,
 
 #if CONFIG_TUNE_VMAF
   RANGE_CHECK(extra_cfg, tuning, AVM_TUNE_PSNR, AVM_TUNE_VMAF_NEG_MAX_GAIN);
+  if ((int)extra_cfg->tuning >= 2 && (int)extra_cfg->tuning <= 5) {
+    ERROR("Invalid tuning parameter.");
+  }
 #else
   RANGE_CHECK(extra_cfg, tuning, AVM_TUNE_PSNR, AVM_TUNE_SSIM);
 #endif
@@ -1306,11 +1377,9 @@ static void update_encoder_config(cfg_options_t *cfg,
   cfg->enable_angle_delta = extra_cfg->enable_angle_delta;
   cfg->disable_ml_partition_speed_features =
       extra_cfg->disable_ml_partition_speed_features;
-  cfg->erp_pruning_level = extra_cfg->erp_pruning_level;
   cfg->use_ml_erp_pruning = extra_cfg->use_ml_erp_pruning;
   cfg->enable_ext_partitions = extra_cfg->enable_ext_partitions;
   cfg->enable_tx_partition = extra_cfg->enable_tx_partition;
-  cfg->enable_rect_partitions = extra_cfg->enable_rect_partitions;
   cfg->enable_uneven_4way_partitions = extra_cfg->enable_uneven_4way_partitions;
   cfg->max_partition_aspect_ratio = extra_cfg->max_partition_aspect_ratio;
   cfg->disable_ml_transform_speed_features =
@@ -1322,6 +1391,7 @@ static void update_encoder_config(cfg_options_t *cfg,
   cfg->enable_tip_refinemv = extra_cfg->enable_tip_refinemv;
   cfg->enable_mv_traj = extra_cfg->enable_mv_traj;
   cfg->enable_high_motion = extra_cfg->enable_high_motion;
+  cfg->enable_opfl_mv_search = extra_cfg->enable_opfl_mv_search;
   cfg->enable_bawp = extra_cfg->enable_bawp;
   cfg->enable_cwp = extra_cfg->enable_cwp;
   cfg->enable_imp_msk_bld = extra_cfg->enable_imp_msk_bld;
@@ -1423,13 +1493,11 @@ static void update_default_encoder_config(const cfg_options_t *cfg,
   extra_cfg->enable_diff_wtd_comp = cfg->enable_diff_wtd_comp;
   extra_cfg->enable_opfl_refine = cfg->enable_opfl_refine;
   extra_cfg->enable_angle_delta = cfg->enable_angle_delta;
-  extra_cfg->enable_rect_partitions = cfg->enable_rect_partitions;
   extra_cfg->enable_uneven_4way_partitions = cfg->enable_uneven_4way_partitions;
   extra_cfg->disable_ml_transform_speed_features =
       cfg->disable_ml_transform_speed_features;
   extra_cfg->disable_ml_partition_speed_features =
       cfg->disable_ml_partition_speed_features;
-  extra_cfg->erp_pruning_level = cfg->erp_pruning_level;
   extra_cfg->use_ml_erp_pruning = cfg->use_ml_erp_pruning;
   extra_cfg->enable_ext_partitions = cfg->enable_ext_partitions;
   extra_cfg->enable_tx_partition = cfg->enable_tx_partition;
@@ -1441,6 +1509,7 @@ static void update_default_encoder_config(const cfg_options_t *cfg,
   extra_cfg->enable_tip_refinemv = cfg->enable_tip_refinemv;
   extra_cfg->enable_mv_traj = cfg->enable_mv_traj;
   extra_cfg->enable_high_motion = cfg->enable_high_motion;
+  extra_cfg->enable_opfl_mv_search = cfg->enable_opfl_mv_search;
   extra_cfg->enable_bawp = cfg->enable_bawp;
   extra_cfg->enable_cwp = cfg->enable_cwp;
   extra_cfg->enable_imp_msk_bld = cfg->enable_imp_msk_bld;
@@ -1649,7 +1718,7 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   input_cfg->input_bit_depth = cfg->g_input_bit_depth;
   // guess a frame rate if out of whack, use 30
   input_cfg->init_framerate = (double)cfg->g_timebase.den / cfg->g_timebase.num;
-  input_cfg->limit = cfg->g_limit;
+  input_cfg->limit = (cfg->g_pass == AVM_RC_FIRST_PASS) ? 0 : cfg->g_limit;
   input_cfg->chroma_subsampling_x = extra_cfg->chroma_subsampling_x;
   input_cfg->chroma_subsampling_y = extra_cfg->chroma_subsampling_y;
   if (input_cfg->init_framerate > 180) {
@@ -1685,6 +1754,8 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
 
   switch (cfg->g_pass) {
     case AVM_RC_ONE_PASS: oxcf->pass = 0; break;
+    case AVM_RC_FIRST_PASS: oxcf->pass = 1; break;
+    case AVM_RC_LAST_PASS: oxcf->pass = 2; break;
     default: oxcf->pass = 0; break;
   }
 
@@ -1718,6 +1789,7 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   rc_cfg->vbr_corpus_complexity_lap = extra_cfg->vbr_corpus_complexity_lap;
   rc_cfg->vbrmin_section = cfg->rc_2pass_vbr_minsection_pct;
   rc_cfg->vbrmax_section = cfg->rc_2pass_vbr_maxsection_pct;
+  rc_cfg->vbrbias = cfg->rc_2pass_vbr_bias_pct;
 
   // Set Toolset related configuration.
   tool_cfg->bit_depth = cfg->g_bit_depth;
@@ -1788,7 +1860,7 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   tool_cfg->enable_monochrome = cfg->monochrome;
   tool_cfg->full_still_picture_hdr = cfg->full_still_picture_hdr;
   tool_cfg->enable_tcq = cfg->enable_tcq;
-  if (!cfg->encoder_cfg.enable_trellis_quant) {
+  if (tool_cfg->enable_tcq && !extra_cfg->enable_trellis_quant) {
     fprintf(stderr,
             "Warning: automatically setting enable-tcq to 0 to avoid enc/dec "
             "mismatch. To use tcq, set enable_trellis_quant to be non-0.\n");
@@ -1801,8 +1873,6 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   tool_cfg->frame_hash_metadata = cfg->frame_hash_metadata;
   tool_cfg->frame_hash_per_plane = cfg->frame_hash_per_plane;
   tool_cfg->use_short_metadata = cfg->use_short_metadata;
-  tool_cfg->frame_parallel_decoding_mode =
-      extra_cfg->frame_parallel_decoding_mode;
   tool_cfg->max_drl_refmvs = extra_cfg->max_drl_refmvs;
   tool_cfg->max_drl_refbvs = extra_cfg->max_drl_refbvs;
   tool_cfg->enable_refmvbank = extra_cfg->enable_refmvbank;
@@ -1864,6 +1934,7 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   }
 
   tool_cfg->enable_high_motion = extra_cfg->enable_high_motion;
+  tool_cfg->enable_opfl_mv_search = extra_cfg->enable_opfl_mv_search;
 
   tool_cfg->enable_opfl_refine = extra_cfg->enable_opfl_refine;
   if (apply_sframe_conformance && cfg->sframe_conformance_option == 2) {
@@ -1932,6 +2003,7 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   resize_cfg->resize_scale_denominator = (uint8_t)cfg->rc_resize_denominator;
   resize_cfg->resize_kf_scale_denominator =
       (uint8_t)cfg->rc_resize_kf_denominator;
+  resize_cfg->resize_aniso_allowed = (cfg->rc_resize_aniso_allowed != 0);
   if (resize_cfg->resize_mode == RESIZE_FIXED &&
       resize_cfg->resize_scale_denominator == SCALE_NUMERATOR &&
       resize_cfg->resize_kf_scale_denominator == SCALE_NUMERATOR)
@@ -1951,6 +2023,7 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
       resize_cfg->resize_mode ? 0 : extra_cfg->enable_tpl_model;
 
   // Set two-pass stats configuration.
+  oxcf->twopass_stats_in = cfg->rc_twopass_stats_in;
 
   // Set Key frame configuration.
   kf_cfg->fwd_kf_enabled = cfg->fwd_kf_enabled;
@@ -2085,7 +2158,6 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
   // Set partition related configuration.
   part_cfg->disable_ml_partition_speed_features =
       extra_cfg->disable_ml_partition_speed_features;
-  part_cfg->enable_rect_partitions = extra_cfg->enable_rect_partitions;
   part_cfg->enable_uneven_4way_partitions =
       extra_cfg->enable_uneven_4way_partitions;
   part_cfg->max_partition_aspect_ratio = extra_cfg->max_partition_aspect_ratio;
@@ -2093,7 +2165,6 @@ static avm_codec_err_t set_encoder_config(AV2EncoderConfig *oxcf,
       tool_cfg->enable_monochrome ? 0 : extra_cfg->enable_sdp;
   part_cfg->enable_extended_sdp =
       part_cfg->enable_sdp ? extra_cfg->enable_extended_sdp : 0;
-  part_cfg->erp_pruning_level = extra_cfg->erp_pruning_level;
   part_cfg->use_ml_erp_pruning = extra_cfg->use_ml_erp_pruning;
   part_cfg->enable_ext_partitions = extra_cfg->enable_ext_partitions;
   part_cfg->min_partition_size = extra_cfg->min_partition_size;
@@ -2341,7 +2412,7 @@ static avm_codec_err_t encoder_set_config(avm_codec_alg_priv_t *ctx,
   }
 
   if (cfg->g_w != ctx->cfg.g_w || cfg->g_h != ctx->cfg.g_h) {
-    if (cfg->g_lag_in_frames > 1)
+    if (cfg->g_lag_in_frames > 1 || cfg->g_pass != AVM_RC_ONE_PASS)
       ERROR("Cannot change width or height after initialization");
     if (!valid_ref_frame_size(ctx->cfg.g_w, ctx->cfg.g_h, cfg->g_w, cfg->g_h) ||
         (initial_dimensions->width &&
@@ -2477,10 +2548,55 @@ static avm_codec_err_t ctrl_get_enc_frame_info(avm_codec_alg_priv_t *ctx,
   return AVM_CODEC_OK;
 }
 
+static void clamp_cpu_used(const avm_codec_enc_cfg_t *cfg,
+                           struct av2_extracfg *extra_cfg) {
+  if (cfg->g_usage == AVM_USAGE_GOOD_QUALITY &&
+      extra_cfg->cpu_used > AVM_MAX_SPEED_GOOD_QUALITY) {
+    fprintf(stderr,
+            "Warning: cpu-used > %d is not supported in good mode... "
+            "setting cpu-used=%d\n",
+            AVM_MAX_SPEED_GOOD_QUALITY, AVM_MAX_SPEED_GOOD_QUALITY);
+    extra_cfg->cpu_used = AVM_MAX_SPEED_GOOD_QUALITY;
+  } else if (cfg->g_usage == AVM_USAGE_REALTIME &&
+             (extra_cfg->cpu_used >= 0 &&
+              extra_cfg->cpu_used < AVM_MIN_SPEED_REALTIME)) {
+    fprintf(stderr,
+            "Warning: cpu-used < %d is not supported in realtime mode... "
+            "setting cpu-used=%d\n",
+            AVM_MIN_SPEED_REALTIME, AVM_MIN_SPEED_REALTIME);
+    extra_cfg->cpu_used = AVM_MIN_SPEED_REALTIME;
+  }
+}
+
 static avm_codec_err_t update_extra_cfg(avm_codec_alg_priv_t *ctx,
                                         struct av2_extracfg *extra_cfg) {
+  clamp_cpu_used(&ctx->cfg, extra_cfg);
   const avm_codec_err_t res = validate_config(ctx, &ctx->cfg, extra_cfg);
   if (res == AVM_CODEC_OK) {
+#if CONFIG_TUNE_VMAF
+    const bool model_path_changed =
+        ctx->extra_cfg.vmaf_model_path != extra_cfg->vmaf_model_path &&
+        (ctx->extra_cfg.vmaf_model_path == NULL ||
+         extra_cfg->vmaf_model_path == NULL ||
+         strcmp(ctx->extra_cfg.vmaf_model_path, extra_cfg->vmaf_model_path) !=
+             0);
+    const bool was_vmaf_neg =
+        ctx->extra_cfg.tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN;
+    const bool is_vmaf_neg = extra_cfg->tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN;
+    const bool tuning_requires_model_reload =
+        !is_vmaf_tuning_mode(extra_cfg->tuning) ||
+        (is_vmaf_tuning_mode(ctx->extra_cfg.tuning) &&
+         was_vmaf_neg != is_vmaf_neg);
+    if ((model_path_changed || tuning_requires_model_reload) &&
+        ctx->cpi != NULL && ctx->cpi->vmaf_info.vmaf_model != NULL) {
+      avm_close_vmaf_model(ctx->cpi->vmaf_info.vmaf_model);
+      ctx->cpi->vmaf_info.vmaf_model = NULL;
+    }
+#endif
+    if (ctx->extra_cfg.vmaf_model_path != extra_cfg->vmaf_model_path) {
+      check_and_free_string(default_extra_cfg.vmaf_model_path,
+                            &ctx->extra_cfg.vmaf_model_path);
+    }
     ctx->extra_cfg = *extra_cfg;
     set_encoder_config(&ctx->oxcf, &ctx->cfg, &ctx->extra_cfg, 1);
     av2_change_config(ctx->cpi, &ctx->oxcf);
@@ -2498,6 +2614,14 @@ static avm_codec_err_t ctrl_set_cpuused(avm_codec_alg_priv_t *ctx,
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
   extra_cfg.cpu_used = CAST(AVME_SET_CPUUSED, args);
   return update_extra_cfg(ctx, &extra_cfg);
+}
+
+static avm_codec_err_t ctrl_get_cpuused(avm_codec_alg_priv_t *ctx,
+                                        va_list args) {
+  int *const arg = va_arg(args, int *);
+  if (arg == NULL) return AVM_CODEC_INVALID_PARAM;
+  *arg = ctx->oxcf.speed;
+  return AVM_CODEC_OK;
 }
 
 static avm_codec_err_t ctrl_set_enable_auto_alt_ref(avm_codec_alg_priv_t *ctx,
@@ -2525,13 +2649,6 @@ static avm_codec_err_t ctrl_set_sharpness(avm_codec_alg_priv_t *ctx,
                                           va_list args) {
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
   extra_cfg.sharpness = CAST(AVME_SET_SHARPNESS, args);
-  return update_extra_cfg(ctx, &extra_cfg);
-}
-
-static avm_codec_err_t ctrl_set_static_thresh(avm_codec_alg_priv_t *ctx,
-                                              va_list args) {
-  struct av2_extracfg extra_cfg = ctx->extra_cfg;
-  extra_cfg.static_thresh = CAST(AVME_SET_STATIC_THRESHOLD, args);
   return update_extra_cfg(ctx, &extra_cfg);
 }
 
@@ -2829,14 +2946,6 @@ static avm_codec_err_t ctrl_set_enable_chroma_deltaq(avm_codec_alg_priv_t *ctx,
   return update_extra_cfg(ctx, &extra_cfg);
 }
 
-static avm_codec_err_t ctrl_set_enable_rect_partitions(
-    avm_codec_alg_priv_t *ctx, va_list args) {
-  struct av2_extracfg extra_cfg = ctx->extra_cfg;
-  extra_cfg.enable_rect_partitions =
-      CAST(AV2E_SET_ENABLE_RECT_PARTITIONS, args);
-  return update_extra_cfg(ctx, &extra_cfg);
-}
-
 static avm_codec_err_t ctrl_set_enable_uneven_4way_partitions(
     avm_codec_alg_priv_t *ctx, va_list args) {
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
@@ -3052,14 +3161,6 @@ static avm_codec_err_t ctrl_set_sframe_conformance_option(
   return update_extra_cfg(ctx, &extra_cfg);
 }
 
-static avm_codec_err_t ctrl_set_frame_parallel_decoding_mode(
-    avm_codec_alg_priv_t *ctx, va_list args) {
-  struct av2_extracfg extra_cfg = ctx->extra_cfg;
-  extra_cfg.frame_parallel_decoding_mode =
-      CAST(AV2E_SET_FRAME_PARALLEL_DECODING, args);
-  return update_extra_cfg(ctx, &extra_cfg);
-}
-
 static avm_codec_err_t ctrl_set_aq_mode(avm_codec_alg_priv_t *ctx,
                                         va_list args) {
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
@@ -3134,8 +3235,21 @@ static avm_codec_err_t ctrl_set_mv_cost_upd_freq(avm_codec_alg_priv_t *ctx,
 static avm_codec_err_t ctrl_set_vmaf_model_path(avm_codec_alg_priv_t *ctx,
                                                 va_list args) {
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
-  extra_cfg.vmaf_model_path = CAST(AV2E_SET_VMAF_MODEL_PATH, args);
-  return update_extra_cfg(ctx, &extra_cfg);
+  const char *str = CAST(AV2E_SET_VMAF_MODEL_PATH, args);
+  const char *new_vmaf_path = default_extra_cfg.vmaf_model_path;
+  const avm_codec_err_t ret =
+      allocate_and_set_string(str, default_extra_cfg.vmaf_model_path,
+                              &new_vmaf_path, ctx->cpi->common.error.detail);
+  if (ret != AVM_CODEC_OK) {
+    ctx->base.err_detail = ctx->cpi->common.error.detail;
+    return ret;
+  }
+  extra_cfg.vmaf_model_path = new_vmaf_path;
+  const avm_codec_err_t update_ret = update_extra_cfg(ctx, &extra_cfg);
+  if (update_ret != AVM_CODEC_OK) {
+    check_and_free_string(default_extra_cfg.vmaf_model_path, &new_vmaf_path);
+  }
+  return update_ret;
 }
 
 static avm_codec_err_t ctrl_set_subgop_config_str(avm_codec_alg_priv_t *ctx,
@@ -3451,8 +3565,9 @@ static avm_codec_err_t encoder_init(avm_codec_ctx_t *ctx) {
           (int64_t)priv->cfg.g_timebase.num * TICKS_PER_SEC;
       reduce_ratio(&priv->timestamp_ratio);
       set_encoder_config(&priv->oxcf, &priv->cfg, &priv->extra_cfg, 0);
-      if (priv->oxcf.rc_cfg.mode != AVM_CBR && priv->oxcf.mode == GOOD) {
-        // Enable look ahead - enabled for AVM_Q, AVM_CQ, AVM_VBR
+      if (priv->oxcf.rc_cfg.mode != AVM_CBR && priv->oxcf.pass == 0 &&
+          priv->oxcf.mode == GOOD) {
+        // Enable look ahead - enabled for AVM_Q, AVM_CQ, AVM_VBR in 1-pass
         *num_lap_buffers = priv->cfg.g_lag_in_frames;
         *num_lap_buffers =
             clamp(*num_lap_buffers, 0,
@@ -3508,9 +3623,15 @@ static void destroy_stats_buffer(STATS_BUFFER_CTX *stats_buf_context,
   avm_free(frame_stats_buffer);
 }
 
+static void destroy_extra_config(struct av2_extracfg *extra_cfg) {
+  check_and_free_string(default_extra_cfg.vmaf_model_path,
+                        &extra_cfg->vmaf_model_path);
+}
+
 static avm_codec_err_t encoder_destroy(avm_codec_alg_priv_t *ctx) {
   free(ctx->cx_data);
   avm_img_free(ctx->hbd_img);
+  destroy_extra_config(&ctx->extra_cfg);
   destroy_context_and_bufferpool(ctx->cpi, ctx->buffer_pool);
   if (ctx->cpi_lap) {
     // As both cpi and cpi_lap have the same lookahead_ctx, it is already freed
@@ -4096,7 +4217,8 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
 
   if (cpi == NULL) return AVM_CODEC_INVALID_PARAM;
 
-  if (cpi->lap_enabled && cpi_lap == NULL) return AVM_CODEC_INVALID_PARAM;
+  if (cpi->lap_enabled && cpi_lap == NULL && cpi->oxcf.pass == 0)
+    return AVM_CODEC_INVALID_PARAM;
 
   if (img != NULL) {
     res = validate_img(ctx, img);
@@ -4164,8 +4286,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
   }
 
 #if CONFIG_TUNE_VMAF
-  if (cpi->oxcf.tune_cfg.tuning >= AVM_TUNE_VMAF_WITH_PREPROCESSING &&
-      cpi->oxcf.tune_cfg.tuning <= AVM_TUNE_VMAF_NEG_MAX_GAIN) {
+  if (is_vmaf_tuning_mode(cpi->oxcf.tune_cfg.tuning)) {
     avm_init_vmaf_model(&cpi->vmaf_info.vmaf_model,
                         cpi->oxcf.tune_cfg.vmaf_model_path);
   }
@@ -4214,6 +4335,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       }
 
       YV12_BUFFER_CONFIG sd;
+      memset(&sd, 0, sizeof(sd));
       int direct_upshift = 0;
       // May need to allocate larger buffer to use hbd internal.
       if (!(img->fmt & AVM_IMG_FMT_HIGHBITDEPTH)) {
@@ -4417,9 +4539,13 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
     int is_frame_visible_null = 0;
     int index_size = 0;
     int has_no_show_keyframe = 0;
+    unsigned int tu_lib_flags = 0;
     int num_workers = 0;
 
-    num_workers = av2_compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
+    if (cpi->oxcf.pass == 1)
+      num_workers = av2_fp_compute_num_enc_workers(cpi);
+    else
+      num_workers = av2_compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
     // Size the shared worker pool for the larger of the coding-stage demand
     // and the eligible LAP (first-pass) demand.  A 16x16 LAP grid can feed
     // more row-MT lanes than the larger coding SB grid.  The coding stages
@@ -4577,6 +4703,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
         has_no_show_keyframe |=
             (cpi->no_show_fwd_kf &&
              cpi->common.current_frame.frame_type == KEY_FRAME);
+        if (!cpi->no_show_fwd_kf) tu_lib_flags |= lib_flags;
         if (cpi->print_per_frame_stats) {
           report_stats(cpi, frame_size, cx_time);
         }
@@ -4662,7 +4789,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
         pkt->data.frame.pts =
             ticks_to_timebase_units(timestamp_ratio, dst_time_stamp) +
             ctx->pts_offset;
-        pkt->data.frame.flags = get_frame_pkt_flags(cpi, lib_flags);
+        pkt->data.frame.flags = get_frame_pkt_flags(cpi, tu_lib_flags);
         if (has_no_show_keyframe) {
           // If one of the invisible frames in the packet is a keyframe, set
           // the delayed random access point flag.
@@ -4995,6 +5122,9 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   if (ctx == NULL || name == NULL || value == NULL)
     return AVM_CODEC_INVALID_PARAM;
   struct av2_extracfg extra_cfg = ctx->extra_cfg;
+#if CONFIG_TUNE_VMAF
+  const char *new_vmaf_path = default_extra_cfg.vmaf_model_path;
+#endif
   // Used to mock the argv with just one string "--{name}={value}"
   char local_argv0[128];
   char *argv0_alloc = NULL;
@@ -5015,6 +5145,7 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   char *argv[2] = { argv0, "" };
   snprintf(argv0, len, "--%s=%s", name, value);
   struct arg arg;
+  avm_codec_err_t err = AVM_CODEC_OK;
 
   int match = 1;
   int retained_option = 0;
@@ -5047,9 +5178,6 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.sharpness, argv,
                                   err_string)) {
     extra_cfg.sharpness = avm_arg_parse_uint_helper(&arg, err_string);
-  } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.static_thresh,
-                                  argv, err_string)) {
-    extra_cfg.static_thresh = avm_arg_parse_uint_helper(&arg, err_string);
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.rowmtarg, argv,
                                   err_string)) {
     extra_cfg.row_mt = avm_arg_parse_uint_helper(&arg, err_string);
@@ -5074,8 +5202,11 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
 #if CONFIG_TUNE_VMAF
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.vmaf_model_path,
                                   argv, err_string)) {
-    extra_cfg.vmaf_model_path = value;
-    retained_option = 1;
+    err = allocate_and_set_string(value, default_extra_cfg.vmaf_model_path,
+                                  &new_vmaf_path, err_string);
+    if (err == AVM_CODEC_OK) {
+      extra_cfg.vmaf_model_path = new_vmaf_path;
+    }
 #endif
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.qp_level, argv,
                                   err_string)) {
@@ -5163,11 +5294,6 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
                                   err_string)) {
     extra_cfg.timing_info_type = avm_arg_parse_enum_helper(&arg, err_string);
   } else if (avm_arg_match_helper(&arg,
-                                  &g_av2_codec_arg_defs.frame_parallel_decoding,
-                                  argv, err_string)) {
-    extra_cfg.frame_parallel_decoding_mode =
-        avm_arg_parse_uint_helper(&arg, err_string);
-  } else if (avm_arg_match_helper(&arg,
                                   &g_av2_codec_arg_defs.enable_chroma_deltaq,
                                   argv, err_string)) {
     extra_cfg.enable_chroma_deltaq =
@@ -5231,11 +5357,6 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
                  err_string)) {
     extra_cfg.cross_frame_cdf_init_mode =
         avm_arg_parse_int_helper(&arg, err_string);
-  } else if (avm_arg_match_helper(&arg,
-                                  &g_av2_codec_arg_defs.enable_rect_partitions,
-                                  argv, err_string)) {
-    extra_cfg.enable_rect_partitions =
-        avm_arg_parse_int_helper(&arg, err_string);
   } else if (avm_arg_match_helper(
                  &arg, &g_av2_codec_arg_defs.enable_uneven_4way_partitions,
                  argv, err_string)) {
@@ -5247,9 +5368,6 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
                  argv, err_string)) {
     extra_cfg.disable_ml_partition_speed_features =
         avm_arg_parse_int_helper(&arg, err_string);
-  } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.erp_pruning_level,
-                                  argv, err_string)) {
-    extra_cfg.erp_pruning_level = avm_arg_parse_int_helper(&arg, err_string);
   } else if (avm_arg_match_helper(&arg,
                                   &g_av2_codec_arg_defs.use_ml_erp_pruning,
                                   argv, err_string)) {
@@ -5298,6 +5416,11 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
                                   &g_av2_codec_arg_defs.enable_high_motion,
                                   argv, err_string)) {
     extra_cfg.enable_high_motion = avm_arg_parse_int_helper(&arg, err_string);
+  } else if (avm_arg_match_helper(&arg,
+                                  &g_av2_codec_arg_defs.enable_opfl_mv_search,
+                                  argv, err_string)) {
+    extra_cfg.enable_opfl_mv_search =
+        avm_arg_parse_int_helper(&arg, err_string);
   } else if (avm_arg_match_helper(&arg, &g_av2_codec_arg_defs.enable_bawp, argv,
                                   err_string)) {
     extra_cfg.enable_bawp = avm_arg_parse_int_helper(&arg, err_string);
@@ -5683,8 +5806,16 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   }
   if (argv0_alloc != NULL) avm_free(argv0_alloc);
 
+  if (err != AVM_CODEC_OK) {
+    ctx->base.err_detail = err_string;
+    return err;
+  }
+
   if (strlen(err_string) != 0) {
     ctx->base.err_detail = err_string;
+#if CONFIG_TUNE_VMAF
+    check_and_free_string(default_extra_cfg.vmaf_model_path, &new_vmaf_path);
+#endif
     return AVM_CODEC_INVALID_PARAM;
   }
 
@@ -5696,13 +5827,7 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
 
   char *retained_copy = NULL;
   char **owned_slot = NULL;
-  if (retained_option == 1) {
-#if CONFIG_TUNE_VMAF
-    owned_slot = &ctx->vmaf_model_path_owned;
-    retained_copy = dup_option_string(value);
-    extra_cfg.vmaf_model_path = retained_copy;
-#endif
-  } else if (retained_option == 2) {
+  if (retained_option == 2) {
     owned_slot = &ctx->film_grain_table_filename_owned;
     retained_copy = dup_option_string(value);
     extra_cfg.film_grain_table_filename = retained_copy;
@@ -5710,16 +5835,21 @@ static avm_codec_err_t encoder_set_option(avm_codec_alg_priv_t *ctx,
   if (owned_slot != NULL && retained_copy == NULL) {
     return AVM_CODEC_MEM_ERROR;
   }
-  const avm_codec_err_t res = update_extra_cfg(ctx, &extra_cfg);
+  const avm_codec_err_t update_ret = update_extra_cfg(ctx, &extra_cfg);
   if (owned_slot != NULL) {
-    if (res == AVM_CODEC_OK) {
+    if (update_ret == AVM_CODEC_OK) {
       avm_free(*owned_slot);
       *owned_slot = retained_copy;
     } else {
       avm_free(retained_copy);
     }
   }
-  return res;
+#if CONFIG_TUNE_VMAF
+  if (update_ret != AVM_CODEC_OK) {
+    check_and_free_string(default_extra_cfg.vmaf_model_path, &new_vmaf_path);
+  }
+#endif
+  return update_ret;
 }
 
 static avm_codec_err_t ctrl_get_seq_level_idx(avm_codec_alg_priv_t *ctx,
@@ -5746,7 +5876,6 @@ static avm_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
   { AVME_SET_ENABLEAUTOALTREF, ctrl_set_enable_auto_alt_ref },
   { AVME_SET_ENABLEAUTOBWDREF, ctrl_set_enable_auto_bwd_ref },
   { AVME_SET_SHARPNESS, ctrl_set_sharpness },
-  { AVME_SET_STATIC_THRESHOLD, ctrl_set_static_thresh },
   { AV2E_SET_ROW_MT, ctrl_set_row_mt },
   { AV2E_SET_TILE_COLUMNS, ctrl_set_tile_columns },
   { AV2E_SET_TILE_ROWS, ctrl_set_tile_rows },
@@ -5783,11 +5912,9 @@ static avm_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
   { AV2E_SET_NUM_TG, ctrl_set_num_tg },
   { AV2E_SET_MTU, ctrl_set_mtu },
   { AV2E_SET_TIMING_INFO_TYPE, ctrl_set_timing_info_type },
-  { AV2E_SET_FRAME_PARALLEL_DECODING, ctrl_set_frame_parallel_decoding_mode },
   { AV2E_SET_ENABLE_CDF_AVERAGING, ctrl_set_enable_cdf_averaging },
   { AV2E_SET_ENABLE_SFRAME, ctrl_set_enable_sframe },
   { AV2E_SET_SFRAME_CONFORMANCE_OPTION, ctrl_set_sframe_conformance_option },
-  { AV2E_SET_ENABLE_RECT_PARTITIONS, ctrl_set_enable_rect_partitions },
   { AV2E_SET_ENABLE_1TO4_PARTITIONS, ctrl_set_enable_uneven_4way_partitions },
   { AV2E_SET_MIN_PARTITION_SIZE, ctrl_set_min_partition_size },
   { AV2E_SET_MAX_PARTITION_SIZE, ctrl_set_max_partition_size },
@@ -5881,6 +6008,7 @@ static avm_codec_ctrl_fn_map_t encoder_ctrl_maps[] = {
   { AV2E_GET_SUB_GOP_CONFIG, ctrl_get_enc_sub_gop_config },
   { AV2E_GET_FRAME_TYPE, ctrl_get_frame_type },
   { AV2E_GET_FRAME_INFO, ctrl_get_enc_frame_info },
+  { AV2E_GET_CPUUSED, ctrl_get_cpuused },
   CTRL_MAP_END,
 };
 
@@ -5911,8 +6039,10 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
       RESIZE_NONE,      // rc_resize_mode
       SCALE_NUMERATOR,  // rc_resize_denominator
       SCALE_NUMERATOR,  // rc_resize_kf_denominator
+      1,                // rc_resize_aniso_allowed
 
       AVM_VBR,      // rc_end_usage
+      { NULL, 0 },  // rc_twopass_stats_in
       { NULL, 0 },  // rc_firstpass_mb_stats_in
       256,          // rc_target_bandwidth
       0,            // rc_min_quantizer
@@ -5924,6 +6054,7 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
       4000,  // rc_buffer_initial_size
       5000,  // rc_buffer_optimal_size
 
+      50,    // rc_two_pass_vbrbias
       0,     // rc_two_pass_vbrmin_section
       2000,  // rc_two_pass_vbrmax_section
 
@@ -5958,10 +6089,8 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
           128,  // superblock_size
           128,  // max_partition_size
           4,    // min_partition_size
-          1,    // enable_rect_partitions
           1,    // enable_uneven_4way_partitions
           1,    // disable_ml_partition_speed_features
-          5,    // erp_pruning_level
           0,    // use_ml_erp_pruning
           1,    // enable_ext_partitions
           1,    // enable_tx_partition
@@ -5971,6 +6100,7 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
           1,  // enable RefineMv and OPFL for TIP
           1,  // MV traj
           0,  // enable_high_motion
+          2,  // enable_opfl_mv_search (screen content only [default])
           1,    1, 1, 1,
           1,  // enable idtx intra for fsc is disabled case
           1,
@@ -6048,8 +6178,10 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
       RESIZE_NONE,      // rc_resize_mode
       SCALE_NUMERATOR,  // rc_resize_denominator
       SCALE_NUMERATOR,  // rc_resize_kf_denominator
+      1,                // rc_resize_aniso_allowed
 
       AVM_CBR,      // rc_end_usage
+      { NULL, 0 },  // rc_twopass_stats_in
       { NULL, 0 },  // rc_firstpass_mb_stats_in
       256,          // rc_target_bandwidth
       0,            // rc_min_quantizer
@@ -6061,6 +6193,7 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
       600,   // rc_buffer_initial_size
       600,   // rc_buffer_optimal_size
 
+      50,    // rc_two_pass_vbrbias
       0,     // rc_two_pass_vbrmin_section
       2000,  // rc_two_pass_vbrmax_section
 
@@ -6095,10 +6228,8 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
           .superblock_size = 128,
           .max_partition_size = 128,
           .min_partition_size = 4,
-          .enable_rect_partitions = 1,
           .enable_uneven_4way_partitions = 1,
           .disable_ml_partition_speed_features = 1,
-          .erp_pruning_level = 0,
           .use_ml_erp_pruning = 0,
           .enable_ext_partitions = 0,
           .enable_tx_partition = 1,
@@ -6111,6 +6242,7 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
           .enable_tip_refinemv = 0,
           .enable_mv_traj = 0,
           .enable_high_motion = 0,
+          .enable_opfl_mv_search = 2,
           .enable_bawp = 0,
           .enable_cwp = 0,
           .enable_imp_msk_bld = 0,
@@ -6166,7 +6298,7 @@ static const avm_codec_enc_cfg_t encoder_usage_cfg[] = {
           .enable_interinter_wedge = 0,
           .enable_interintra_wedge = 0,
           .enable_paeth_intra = 0,
-          .enable_trellis_quant = 0,
+          .enable_trellis_quant = 2,
           .enable_ref_frame_mvs = 0,
           .reduced_ref_frame_mvs_mode = 0,
           .enable_reduced_reference_set = 1,

@@ -321,6 +321,122 @@ int av2_optimize_fsc(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
                                 rate_cost, cpi->oxcf.algo_cfg.sharpness);
 }
 
+// For a given transformed coeff, quantized value 't' is :
+// |t| = |coeff| * wt * quant >> (16 - log_scale + QUANT_FP_BITS + AVM_QM_BITS).
+// try_prune_res() prunes quantized coefficients with abs value <= 1. Precision
+// used for representing quantized coeffs in fp for pruning decision.
+#define RES_PRUNE_T_FP_BITS 10
+#define RES_PRUNE_T_VAL(x) ((int)((x) * (1 << RES_PRUNE_T_FP_BITS)))
+
+// Pruning is restricted to |t| < RES_PRUNE_T_MAX.
+#define RES_PRUNE_T_MAX RES_PRUNE_T_VAL(0.85)
+
+static AVM_INLINE int get_min_zero_run(int64_t t_fp) {
+  if (t_fp >= RES_PRUNE_T_MAX) return INT_MAX;
+  const int col = AVMMAX(0, (int)((t_fp * 20) >> RES_PRUNE_T_FP_BITS) - 10);
+  // Min required zero run for |t| to be pruned.
+  static const uint8_t min_zero_run[7] = { 2, 3, 5, 8, 10, 16, 20 };
+  return min_zero_run[col];
+}
+
+enum {
+  RES_PRUNE_STOP,      // abs(level) > 1 or |t| >= RES_PRUNE_T_MAX
+  RES_PRUNE_OK,        // abs(level) = 1, |t| and zero run met
+  RES_PRUNE_FAIL_RUN,  // abs(level) = 1, |t| < RES_PRUNE_T_MAX and zero run not
+                       // met
+};
+
+// Checks if the residual coefficient at scan position idx is prunable.
+// A quantized coefficient with abs level larger than 1 is never pruned, and
+// meeting one stops all further probing (RES_PRUNE_STOP). If abs level is 1,
+// its importance is judged from the zero run in reverse scan order and from
+// |t|, its position on the real number line in the range 0.5 - 1. The closer
+// |t| is to 0.5, the shorter the zero run needed for it to be considered
+// insignificant; the closer to 1, the longer. A coefficient with |t| >=
+// RES_PRUNE_T_MAX is not pruned and the decision is left to trellis.
+static int try_prune_res(const tran_low_t *qcoeff, const int16_t *scan,
+                         const tran_low_t *coeff, const qm_val_t *qmatrix,
+                         const int32_t *quant, int shift, int idx, int *prev) {
+  const int pos = scan[idx];
+  *prev = idx;
+  // max droppable quantized coefficient is 1.
+  if (abs(qcoeff[pos]) != 1) return RES_PRUNE_STOP;
+  const int64_t wt = qmatrix ? qmatrix[pos] : (1 << AVM_QM_BITS);
+  const int64_t t_fp =
+      ((int64_t)abs(coeff[pos]) * wt * quant[pos != 0]) >> shift;
+  const int min_run = get_min_zero_run(t_fp);
+  if (min_run == INT_MAX || idx - min_run < 0) return RES_PRUNE_STOP;
+  int p = idx - 1;
+  while (p >= 0 && qcoeff[scan[p]] == 0) p--;
+  *prev = p;
+  return (idx - 1 - p >= min_run) ? RES_PRUNE_OK : RES_PRUNE_FAIL_RUN;
+}
+
+static void prune_res_by_lvl_and_zero_run(const struct AV2_COMP *cpi,
+                                          MACROBLOCK *x, int plane, int block,
+                                          TX_SIZE tx_size, TX_TYPE tx_type) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MACROBLOCK_PLANE *const p = &x->plane[plane];
+  const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type.primary_tx);
+  const int16_t *const scan = scan_order->scan;
+  tran_low_t *const qcoeff = p->qcoeff + BLOCK_OFFSET(block);
+  tran_low_t *const dqcoeff = p->dqcoeff + BLOCK_OFFSET(block);
+  const tran_low_t *const coeff = p->coeff + BLOCK_OFFSET(block);
+  const qm_val_t *const qmatrix = av2_get_qmatrix(
+      &cpi->common.quant_params, xd, plane, tx_size, tx_type.primary_tx);
+  const int32_t *const quant = p->quant_fp_QTX;
+  const int shift = 16 - av2_get_tx_scale(tx_size) + QUANT_FP_BITS +
+                    AVM_QM_BITS - RES_PRUNE_T_FP_BITS;
+  const int old_eob = p->eobs[block];
+  int eob = old_eob;
+
+  while (eob > 0) {
+    int prev;
+    const int r = try_prune_res(qcoeff, scan, coeff, qmatrix, quant, shift,
+                                eob - 1, &prev);
+    if (r == RES_PRUNE_STOP) break;
+    if (r == RES_PRUNE_OK) {
+      qcoeff[scan[eob - 1]] = 0;
+      dqcoeff[scan[eob - 1]] = 0;
+      eob = prev + 1;
+      continue;
+    }
+    // Continuity: If a single coefficient fails on its zero run probe further.
+#define RES_PRUNE_LOOKAHEAD 3
+#define RES_PRUNE_LOOKAHEAD_GAIN 24
+    int pos_ok[RES_PRUNE_LOOKAHEAD];
+    int cur = prev;
+    int n_ok = 0;
+    while (n_ok < RES_PRUNE_LOOKAHEAD && cur >= 0) {
+      int p2;
+      if (try_prune_res(qcoeff, scan, coeff, qmatrix, quant, shift, cur, &p2) !=
+          RES_PRUNE_OK)
+        break;
+      pos_ok[n_ok++] = cur;
+      cur = p2;
+    }
+    if (n_ok != RES_PRUNE_LOOKAHEAD &&
+        ((prev - cur) < RES_PRUNE_LOOKAHEAD_GAIN))
+      break;
+    // Zero the failing coefficient and the ones that qualified; everything
+    // else between the new and the old eob is already zero.
+    qcoeff[scan[eob - 1]] = 0;
+    dqcoeff[scan[eob - 1]] = 0;
+    for (int i = 0; i < n_ok; i++) {
+      qcoeff[scan[pos_ok[i]]] = 0;
+      dqcoeff[scan[pos_ok[i]]] = 0;
+    }
+    eob = cur + 1;
+  }
+  if (eob != old_eob) {
+    p->eobs[block] = eob;
+    if (eob == 0) {
+      p->bobs[block] = av2_get_max_eob(tx_size);
+      p->txb_entropy_ctx[block] = 0;
+    }
+  }
+}
+
 /*
  This function performs coefficient optimization over the quantized coefficient
  samples when the transform type is trigonometric along at least 1 dimension.
@@ -330,12 +446,21 @@ int av2_optimize_fsc(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
 int av2_optimize_b(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
                    int block, TX_SIZE tx_size, TX_TYPE tx_type,
                    CctxType cctx_type, const TXB_CTX *const txb_ctx,
-                   int *rate_cost) {
+                   int *rate_cost, bool delay_trellis_start_pos) {
   MACROBLOCKD *const xd = &x->e_mbd;
   struct macroblock_plane *const p = &x->plane[plane];
-  const int eob = p->eobs[block];
   const int segment_id = xd->mi[0]->segment_id;
+  const TX_CLASS tx_class = tx_type_to_class[tx_type.primary_tx];
+  int use_tcq = tcq_enable(cpi->common.features.tcq_mode,
+                           xd->lossless[segment_id], plane, tx_class);
 
+  // Delay trellis start position by pruning single coefficients
+  if (use_tcq && delay_trellis_start_pos && p->eobs[block] != 0 &&
+      cpi->optimize_seg_arr[segment_id] && !xd->lossless[segment_id] &&
+      cpi->oxcf.algo_cfg.sharpness == 0) {
+    prune_res_by_lvl_and_zero_run(cpi, x, plane, block, tx_size, tx_type);
+  }
+  const int eob = p->eobs[block];
   if (eob == 0 || !cpi->optimize_seg_arr[segment_id] ||
       xd->lossless[segment_id]) {
     *rate_cost =
@@ -344,9 +469,6 @@ int av2_optimize_b(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
                                      cctx_type);
     return eob;
   }
-  const TX_CLASS tx_class = tx_type_to_class[tx_type.primary_tx];
-  int use_tcq = tcq_enable(cpi->common.features.tcq_mode,
-                           xd->lossless[segment_id], plane, tx_class);
   if (use_tcq) {
     return av2_trellis_quant(cpi, x, plane, block, tx_size, tx_type, txb_ctx,
                              rate_cost, cpi->oxcf.algo_cfg.sharpness);
@@ -354,16 +476,6 @@ int av2_optimize_b(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
     return av2_optimize_txb_new(cpi, x, plane, block, tx_size, tx_type,
                                 cctx_type, txb_ctx, rate_cost,
                                 cpi->oxcf.algo_cfg.sharpness);
-}
-
-// This function returns the multiplier of dequantization for current position.
-static INLINE int get_dqv(const int32_t *dequant, int coeff_idx,
-                          const qm_val_t *iqmatrix) {
-  int dqv = dequant[!!coeff_idx];
-  if (iqmatrix != NULL)
-    dqv =
-        ((iqmatrix[coeff_idx] * dqv) + (1 << (AVM_QM_BITS - 1))) >> AVM_QM_BITS;
-  return dqv;
 }
 
 // This function tunes the coefficients when trellis quantization is off.
@@ -508,7 +620,8 @@ void av2_dropout_qcoeff(MACROBLOCK *mb, int plane, int block, TX_SIZE tx_size,
       CLIP(base_size, DROPOUT_AFTER_BASE_MIN, DROPOUT_AFTER_BASE_MAX);
 
   // Early return if there are not enough non-zero coefficients.
-  if (p->eobs[block] == 0 || p->eobs[block] <= dropout_num_before) {
+  if (p->eobs[block] == 0 || p->eobs[block] <= dropout_num_before ||
+      max_eob <= dropout_num_before + dropout_num_after) {
     return;
   }
 
@@ -523,7 +636,7 @@ void av2_dropout_qcoeff(MACROBLOCK *mb, int plane, int block, TX_SIZE tx_size,
 
   for (int i = 0; i < p->eobs[block]; ++i) {
     const int scan_idx = scan_order->scan[i];
-    if (qcoeff[scan_idx] > DROPOUT_COEFF_MAX) {  // Keep large coefficients.
+    if (abs(qcoeff[scan_idx]) > DROPOUT_COEFF_MAX) {  // Keep large coeffs.
       count_zeros_before = 0;
       count_zeros_after = 0;
       idx = -1;
@@ -548,6 +661,7 @@ void av2_dropout_qcoeff(MACROBLOCK *mb, int plane, int block, TX_SIZE tx_size,
     if (count_nonzeros > DROPOUT_CONTINUITY_MAX) {
       count_zeros_before = 0;
       count_zeros_after = 0;
+      count_nonzeros = 0;
       idx = -1;
       eob = i + 1;
     }
@@ -595,7 +709,7 @@ void av2_xform_dc_only(MACROBLOCK *x, int plane, int block,
   coeff[0] =
       (tran_low_t)((per_px_mean * dc_coeff_scale[txfm_param->tx_size]) >> 12);
 }
-void av2_xform_quant(const int use_tcq_deadzone_boost, const AV2_COMMON *cm,
+void av2_xform_quant(const int use_deadzone_boost, const AV2_COMMON *cm,
                      MACROBLOCK *x, int plane, int block, int blk_row,
                      int blk_col, BLOCK_SIZE plane_bsize, TxfmParam *txfm_param,
                      QUANT_PARAM *qparam) {
@@ -610,24 +724,24 @@ void av2_xform_quant(const int use_tcq_deadzone_boost, const AV2_COMMON *cm,
     // channel.
     if (plane != AVM_PLANE_V) {
       av2_xform(x, plane, block, blk_row, blk_col, plane_bsize, txfm_param, 0,
-                NULL);
+                NULL, NULL);
     }
     if (plane == AVM_PLANE_U) {
       av2_xform(x, AVM_PLANE_V, block, blk_row, blk_col, plane_bsize,
-                txfm_param, 0, NULL);
+                txfm_param, 0, NULL, NULL);
       forward_cross_chroma_transform(x, block, txfm_param->tx_size,
                                      txfm_param->cctx_type);
     }
   } else {
     av2_xform(x, plane, block, blk_row, blk_col, plane_bsize, txfm_param, 0,
-              NULL);
+              NULL, NULL);
   }
   const uint8_t fsc_mode =
       ((cm->seq_params.enable_fsc &&
         mbmi->fsc_mode[xd->tree_type == CHROMA_PART] &&
         plane == PLANE_TYPE_Y) ||
        use_inter_fsc(cm, plane, txfm_param->primary_tx_type, is_inter));
-  av2_quant(use_tcq_deadzone_boost, x, plane, block, txfm_param, qparam);
+  av2_quant(use_deadzone_boost, x, plane, block, txfm_param, qparam);
   if (fsc_mode) {
     if (txfm_param->primary_tx_type == IDTX) {
       uint16_t *const eob = &p->eobs[block];
@@ -637,8 +751,8 @@ void av2_xform_quant(const int use_tcq_deadzone_boost, const AV2_COMMON *cm,
 }
 
 void av2_xform(MACROBLOCK *x, int plane, int block, int blk_row, int blk_col,
-               BLOCK_SIZE plane_bsize, TxfmParam *txfm_param, const int reuse,
-               int64_t *sec_tx_sse) {
+               BLOCK_SIZE plane_bsize, TxfmParam *txfm_param, int reuse,
+               int64_t *sec_tx_sse, int *ist_buf_filled) {
   struct macroblock_plane *const p = &x->plane[plane];
   const int block_offset = BLOCK_OFFSET(block);
   tran_low_t *const coeff = p->coeff + block_offset;
@@ -646,28 +760,25 @@ void av2_xform(MACROBLOCK *x, int plane, int block, int blk_row, int blk_col,
 
   const int src_offset = (blk_row * diff_stride + blk_col);
   const int16_t *src_diff = &p->src_diff[src_offset << MI_SIZE_LOG2];
+  const int tr_width = tx_size_wide[txfm_param->tx_size] <= 32
+                           ? tx_size_wide[txfm_param->tx_size]
+                           : 32;
+  const int tr_height = tx_size_high[txfm_param->tx_size] <= 32
+                            ? tx_size_high[txfm_param->tx_size]
+                            : 32;
 
-  if (reuse == 0) {
+  // perform fwd tx only once (and save the result in temp buff) during the
+  // search loop for IST Set (IST_SET_SIZE sets) and its kenerls (3 tx kernels
+  // per set) Set 0 ~ IST_SET_SIZE-1 for DCT_DCT, and Set IST_SET_SIZE ~
+  // IST_SET_SIZE+IST_REDUCED_SET_SIZE-1 for ADST_ADST
+  if (reuse == 0 ||
+      (txfm_param->sec_tx_type == 0 && txfm_param->sec_tx_set_idx == 0)) {
     av2_fwd_txfm(src_diff, coeff, diff_stride, txfm_param);
-  } else {
-    const int tr_width = tx_size_wide[txfm_param->tx_size] <= 32
-                             ? tx_size_wide[txfm_param->tx_size]
-                             : 32;
-    const int tr_height = tx_size_high[txfm_param->tx_size] <= 32
-                              ? tx_size_high[txfm_param->tx_size]
-                              : 32;
-    // perform fwd tx only once (and save the result in temp buff) during the
-    // search loop for IST Set (IST_SET_SIZE sets) and its kenerls (3 tx kernels
-    // per set) Set 0 ~ IST_SET_SIZE-1 for DCT_DCT, and Set IST_SET_SIZE ~
-    // IST_SET_SIZE+IST_REDUCED_SET_SIZE-1 for ADST_ADST
-    if (txfm_param->sec_tx_type == 0 && txfm_param->sec_tx_set_idx == 0) {
-      av2_fwd_txfm(src_diff, coeff, diff_stride, txfm_param);
-      if (plane == 0) {
-        memcpy(p->temp_coeff, coeff, tr_width * tr_height * sizeof(tran_low_t));
-      }
-    } else {
-      if (plane == 0)
-        memcpy(coeff, p->temp_coeff, tr_width * tr_height * sizeof(tran_low_t));
+    // The primary coefficients are read back by the secondary transform of
+    // this call, or by the IST trials that reuse them (reuse == 1); reuse == 2
+    // is a search trial that no IST trial follows.
+    if (plane == 0 && (reuse == 1 || txfm_param->sec_tx_type)) {
+      memcpy(p->temp_coeff, coeff, tr_width * tr_height * sizeof(tran_low_t));
     }
   }
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -676,7 +787,7 @@ void av2_xform(MACROBLOCK *x, int plane, int block, int blk_row, int blk_col,
   if (!is_inter_block(mbmi, xd->tree_type))
     assert((intra_mode >= PAETH_PRED && txfm_param->sec_tx_type) == 0);
   (void)intra_mode;
-  av2_fwd_stxfm(coeff, txfm_param, sec_tx_sse);
+  av2_fwd_stxfm(p, coeff, txfm_param, sec_tx_sse, ist_buf_filled);
 }
 
 // Facade function for forward cross chroma component transform
@@ -714,7 +825,7 @@ void set_bob(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
   }
   *bob_ptr = av2_get_max_eob(tx_size) - bob;
 }
-void av2_quant(const int use_tcq_deadzone_boost, MACROBLOCK *x, int plane,
+void av2_quant(const int use_deadzone_boost, MACROBLOCK *x, int plane,
                int block, TxfmParam *txfm_param, QUANT_PARAM *qparam) {
   const struct macroblock_plane *const p = &x->plane[plane];
   const SCAN_ORDER *const scan_order =
@@ -728,7 +839,7 @@ void av2_quant(const int use_tcq_deadzone_boost, MACROBLOCK *x, int plane,
   if (qparam->xform_quant_idx != AV2_XFORM_QUANT_SKIP_QUANT) {
     const int n_coeffs = av2_get_max_eob(txfm_param->tx_size);
     if (LIKELY(!x->seg_skip_block)) {
-      quant_func_list[qparam->xform_quant_idx](use_tcq_deadzone_boost, coeff,
+      quant_func_list[qparam->xform_quant_idx](use_deadzone_boost, coeff,
                                                n_coeffs, p, qcoeff, dqcoeff,
                                                eob, scan_order, qparam);
     } else {
@@ -945,13 +1056,22 @@ static void encode_block(int plane, int block, int blk_row, int blk_col,
                             INTER_BLOCK_OPT_TYPE == TRELLIS_DROPOUT_OPT;
     const bool do_dropout = INTER_BLOCK_OPT_TYPE == DROPOUT_OPT ||
                             INTER_BLOCK_OPT_TYPE == TRELLIS_DROPOUT_OPT;
-    const int use_tcq_deadzone_boost =
-        use_tcq && quant_param.use_optimize_b && do_trellis && !fsc_mode &&
-        cpi->sf.tx_sf.enable_adaptive_tcq_threshold &&
-        cm->quant_params.base_qindex <
-            cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
-    av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,
-                    blk_col, plane_bsize, &txfm_param, &quant_param);
+    // When enable_trellis_deadzone_boost is set, the increased deadzone is
+    // applied for every trellis-quantized block, not only for TCQ.
+    int use_deadzone_boost = 0;
+    bool use_trellis_quant =
+        quant_param.use_optimize_b && do_trellis && !fsc_mode;
+    if (cpi->sf.tx_sf.enable_trellis_deadzone_boost &&
+        !xd->lossless[mbmi->segment_id]) {
+      use_deadzone_boost = use_trellis_quant;
+    } else if (cpi->sf.tx_sf.enable_tcq_deadzone_boost &&
+               !xd->lossless[mbmi->segment_id]) {
+      use_deadzone_boost = use_tcq && use_trellis_quant &&
+                           cm->quant_params.base_qindex <
+                               cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
+    }
+    av2_xform_quant(use_deadzone_boost, cm, x, plane, block, blk_row, blk_col,
+                    plane_bsize, &txfm_param, &quant_param);
 
     bool enable_parity_hiding =
         cm->features.allow_parity_hiding && !xd->lossless[mbmi->segment_id] &&
@@ -968,7 +1088,7 @@ static void encode_block(int plane, int block, int blk_row, int blk_col,
                          &dummy_rate_cost);
       else
         av2_optimize_b(args->cpi, x, plane, block, tx_size, tx_type, cctx_type,
-                       &txb_ctx, &dummy_rate_cost);
+                       &txb_ctx, &dummy_rate_cost, false);
     }
     if (!quant_param.use_optimize_b && do_dropout && !fsc_mode &&
         !enable_parity_hiding) {
@@ -1460,13 +1580,22 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col,
                             (!frame_is_intra_only(cm) &&
                              (INTRA_BLOCK_OPT_TYPE == DROPOUT_OPT ||
                               INTRA_BLOCK_OPT_TYPE == TRELLIS_DROPOUT_OPT));
-    const int use_tcq_deadzone_boost =
-        use_tcq && quant_param.use_optimize_b && do_trellis && !fsc_mode &&
-        cpi->sf.tx_sf.enable_adaptive_tcq_threshold &&
-        cm->quant_params.base_qindex <
-            cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
-    av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,
-                    blk_col, plane_bsize, &txfm_param, &quant_param);
+    // When enable_trellis_deadzone_boost is set, the increased deadzone is
+    // applied for every trellis-quantized block, not only for TCQ.
+    int use_deadzone_boost = 0;
+    bool use_trellis_quant =
+        quant_param.use_optimize_b && do_trellis && !fsc_mode;
+    if (cpi->sf.tx_sf.enable_trellis_deadzone_boost &&
+        !xd->lossless[mbmi->segment_id]) {
+      use_deadzone_boost = use_trellis_quant;
+    } else if (cpi->sf.tx_sf.enable_tcq_deadzone_boost &&
+               !xd->lossless[mbmi->segment_id]) {
+      use_deadzone_boost = use_tcq && use_trellis_quant &&
+                           cm->quant_params.base_qindex <
+                               cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
+    }
+    av2_xform_quant(use_deadzone_boost, cm, x, plane, block, blk_row, blk_col,
+                    plane_bsize, &txfm_param, &quant_param);
 
     bool enable_parity_hiding =
         cm->features.allow_parity_hiding && !xd->lossless[mbmi->segment_id] &&
@@ -1483,7 +1612,7 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col,
                          &dummy_rate_cost);
       else
         av2_optimize_b(args->cpi, x, plane, block, tx_size, tx_type, CCTX_NONE,
-                       &txb_ctx, &dummy_rate_cost);
+                       &txb_ctx, &dummy_rate_cost, false);
     }
 
     if (do_dropout && !fsc_mode && !enable_parity_hiding) {
@@ -1504,8 +1633,8 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col,
                       cpi->oxcf.q_cfg.quant_b_adapt, &quant_param);
       av2_setup_qmatrix(&cm->quant_params, xd, plane, tx_size,
                         tx_type.primary_tx, &quant_param);
-      av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,
-                      blk_col, plane_bsize, &txfm_param, &quant_param);
+      av2_xform_quant(use_deadzone_boost, cm, x, plane, block, blk_row, blk_col,
+                      plane_bsize, &txfm_param, &quant_param);
       if (quant_param.use_optimize_b && do_trellis) {
         TXB_CTX txb_ctx;
         get_txb_ctx(plane_bsize, tx_size, plane, a, l, &txb_ctx,
@@ -1516,7 +1645,7 @@ void av2_encode_block_intra(int plane, int block, int blk_row, int blk_col,
                            &txb_ctx, &dummy_rate_cost);
         else
           av2_optimize_b(args->cpi, x, plane, block, tx_size, tx_type,
-                         CCTX_NONE, &txb_ctx, &dummy_rate_cost);
+                         CCTX_NONE, &txb_ctx, &dummy_rate_cost, false);
       }
       if (do_dropout && !fsc_mode && !enable_parity_hiding) {
         av2_dropout_qcoeff(x, plane, block, tx_size, tx_type,
@@ -1750,7 +1879,7 @@ void av2_encode_block_intra_joint_uv(int block, int blk_row, int blk_col,
                     xd->mi[0]->fsc_mode[xd->tree_type == CHROMA_PART] &&
                         cm->seq_params.enable_fsc);
         av2_optimize_b(args->cpi, x, AVM_PLANE_U, block, tx_size, tx_type,
-                       cctx_type, &txb_ctx, &dummy_rate_cost);
+                       cctx_type, &txb_ctx, &dummy_rate_cost, false);
       }
     }
 
@@ -1769,7 +1898,7 @@ void av2_encode_block_intra_joint_uv(int block, int blk_row, int blk_col,
                   xd->mi[0]->fsc_mode[xd->tree_type == CHROMA_PART] &&
                       cm->seq_params.enable_fsc);
       av2_optimize_b(args->cpi, x, plane, block, tx_size, tx_type, cctx_type,
-                     &txb_ctx, &dummy_rate_cost);
+                     &txb_ctx, &dummy_rate_cost, false);
     }
   }
 

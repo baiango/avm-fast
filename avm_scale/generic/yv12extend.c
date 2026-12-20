@@ -20,9 +20,9 @@
 #include "avm_ports/mem.h"
 #include "avm_scale/yv12config.h"
 
-static void extend_plane_high(uint16_t *const src, int src_stride, int width,
-                              int height, int extend_top, int extend_left,
-                              int extend_bottom, int extend_right) {
+void avm_extend_plane_high(uint16_t *const src, int src_stride, int width,
+                           int height, int extend_top, int extend_left,
+                           int extend_bottom, int extend_right) {
   int i;
   const int linesize = extend_left + extend_right + width;
   assert(linesize <= src_stride);
@@ -77,9 +77,9 @@ static void extend_frame(YV12_BUFFER_CONFIG *const ybf, int ext_size,
     const int left = ext_size >> (is_uv ? ss_x : 0);
     const int bottom = top;
     const int right = left;
-    extend_plane_high(ybf->buffers[plane], ybf->strides[is_uv],
-                      ybf->widths[is_uv], ybf->heights[is_uv], top, left,
-                      bottom, right);
+    avm_extend_plane_high(ybf->buffers[plane], ybf->strides[is_uv],
+                          ybf->widths[is_uv], ybf->heights[is_uv], top, left,
+                          bottom, right);
   }
 }
 
@@ -105,8 +105,8 @@ void avm_extend_frame_borders_y_c(YV12_BUFFER_CONFIG *ybf) {
   assert(ybf->y_height - ybf->y_crop_height >= 0);
   assert(ybf->y_width - ybf->y_crop_width >= 0);
 
-  extend_plane_high(ybf->y_buffer, ybf->y_stride, ybf->y_width, ybf->y_height,
-                    ext_size, ext_size, ext_size, ext_size);
+  avm_extend_plane_high(ybf->y_buffer, ybf->y_stride, ybf->y_width,
+                        ybf->y_height, ext_size, ext_size, ext_size, ext_size);
 }
 
 // Copies the source image into the destination image and updates the
@@ -246,8 +246,12 @@ int avm_yv12_realloc_with_new_border_c(YV12_BUFFER_CONFIG *ybf, int new_border,
     if (new_border == ybf->border) return 0;
     YV12_BUFFER_CONFIG new_buf;
     memset(&new_buf, 0, sizeof(new_buf));
+    // Pass y_crop_width/y_crop_height (rather than 8-aligned y_width/y_height)
+    // so reallocating an encoder cross-scale reference buffer with a thicker
+    // border preserves active non-multiple-of-8 resized crop metadata while
+    // allocating identical 8-aligned plane storage.
     const int error = avm_alloc_frame_buffer(
-        &new_buf, ybf->y_width, ybf->y_height, ybf->subsampling_x,
+        &new_buf, ybf->y_crop_width, ybf->y_crop_height, ybf->subsampling_x,
         ybf->subsampling_y, new_border, byte_alignment, alloc_pyramid);
     if (error) return error;
     // Copy image buffer

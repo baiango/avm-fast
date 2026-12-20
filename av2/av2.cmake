@@ -169,6 +169,8 @@ list(APPEND AVM_AV2_ENCODER_SOURCES "${AVM_ROOT}/av2/encoder/pickccso.c"
      "${AVM_ROOT}/av2/encoder/pickccso.h")
 list(APPEND AVM_AV2_COMMON_SOURCES "${AVM_ROOT}/av2/common/bru.c"
      "${AVM_ROOT}/av2/common/bru.h")
+list(APPEND AVM_AV2_ENCODER_SOURCES "${AVM_ROOT}/av2/encoder/bru.c"
+     "${AVM_ROOT}/av2/encoder/bru.h")
 
 list(APPEND AVM_AV2_COMMON_SOURCES "${AVM_ROOT}/av2/common/banding_metadata.c"
      "${AVM_ROOT}/av2/common/banding_metadata.h")
@@ -180,7 +182,8 @@ list(APPEND AVM_AV2_ENCODER_SOURCES
 list(APPEND AVM_AV2_ENCODER_SOURCES "${AVM_ROOT}/av2/encoder/trellis_quant.c"
      "${AVM_ROOT}/av2/encoder/trellis_quant.h")
 list(APPEND AVM_AV2_ENCODER_INTRIN_AVX2
-     "${AVM_ROOT}/av2/encoder/x86/trellis_quant_avx2.c")
+     "${AVM_ROOT}/av2/encoder/x86/trellis_quant_avx2.c"
+     "${AVM_ROOT}/av2/encoder/x86/trellis_quant_avx2.h")
 
 list(
   APPEND
@@ -274,6 +277,9 @@ list(
   "${AVM_ROOT}/av2/encoder/hybrid_fwd_txfm.h"
   "${AVM_ROOT}/av2/encoder/interp_search.c"
   "${AVM_ROOT}/av2/encoder/interp_search.h"
+  "${AVM_ROOT}/av2/encoder/inter_cand_gate.c"
+  "${AVM_ROOT}/av2/encoder/inter_cand_gate.h"
+  "${AVM_ROOT}/av2/encoder/inter_cand_gate_weights.h"
   "${AVM_ROOT}/av2/encoder/level.c"
   "${AVM_ROOT}/av2/encoder/level.h"
   "${AVM_ROOT}/av2/encoder/lookahead.c"
@@ -287,10 +293,16 @@ list(
   "${AVM_ROOT}/av2/encoder/motion_search_facade.h"
   "${AVM_ROOT}/av2/encoder/mv_prec.c"
   "${AVM_ROOT}/av2/encoder/mv_prec.h"
+  "${AVM_ROOT}/av2/encoder/nonrd_opt.c"
+  "${AVM_ROOT}/av2/encoder/nonrd_opt.h"
+  "${AVM_ROOT}/av2/encoder/nonrd_pickmode.c"
   "${AVM_ROOT}/av2/encoder/palette.c"
   "${AVM_ROOT}/av2/encoder/palette.h"
   "${AVM_ROOT}/av2/encoder/partition_search.h"
   "${AVM_ROOT}/av2/encoder/partition_search.c"
+  "${AVM_ROOT}/av2/encoder/partition_et.h"
+  "${AVM_ROOT}/av2/encoder/partition_et.c"
+  "${AVM_ROOT}/av2/encoder/partition_et_weights.h"
   "${AVM_ROOT}/av2/encoder/partition_mlp.h"
   "${AVM_ROOT}/av2/encoder/partition_mlp.c"
   "${AVM_ROOT}/av2/encoder/partition_sms.h"
@@ -315,6 +327,10 @@ list(
   "${AVM_ROOT}/av2/encoder/rdopt_utils.h"
   "${AVM_ROOT}/av2/encoder/reconinter_enc.c"
   "${AVM_ROOT}/av2/encoder/reconinter_enc.h"
+  "${AVM_ROOT}/av2/encoder/tip_memo.c"
+  "${AVM_ROOT}/av2/encoder/tip_memo.h"
+  "${AVM_ROOT}/av2/encoder/tip_search.c"
+  "${AVM_ROOT}/av2/encoder/tip_search.h"
   "${AVM_ROOT}/av2/encoder/scale.c"
   "${AVM_ROOT}/av2/encoder/scale.h"
   "${AVM_ROOT}/av2/encoder/segmentation.c"
@@ -392,9 +408,10 @@ list(APPEND AVM_AV2_ENCODER_SOURCES "${AVM_ROOT}/av2/encoder/bitstream_atlas.c"
 
 list(APPEND AVM_AV2_ENCODER_SOURCES "${AVM_ROOT}/av2/encoder/bitstream_buf.c")
 
-list(APPEND AVM_AV2_COMMON_INTRIN_SSE2
-     "${AVM_ROOT}/av2/common/cdef_block_sse2.c"
-     "${AVM_ROOT}/av2/common/x86/cfl_sse2.c")
+list(
+  APPEND AVM_AV2_COMMON_INTRIN_SSE2 "${AVM_ROOT}/av2/common/cdef_block_sse2.c"
+  "${AVM_ROOT}/av2/common/x86/cfl_sse2.c"
+  "${AVM_ROOT}/av2/common/x86/warped_motion_sse2.c")
 
 list(
   APPEND
@@ -438,8 +455,16 @@ list(
 list(APPEND AVM_AV2_COMMON_INTRIN_AVX2
      "${AVM_ROOT}/av2/common/gdf_block_avx2.c")
 
-list(APPEND AVM_AV2_COMMON_INTRIN_AVX512
-     "${AVM_ROOT}/av2/common/x86/affine_optflow_refine_avx512.c")
+list(
+  APPEND
+  AVM_AV2_COMMON_INTRIN_AVX512
+  "${AVM_ROOT}/av2/common/x86/affine_optflow_refine_avx512.c"
+  "${AVM_ROOT}/av2/common/x86/highbd_inv_txfm_avx512.c"
+  "${AVM_ROOT}/av2/common/x86/lowbd_inv_txfm_avx512.c"
+  "${AVM_ROOT}/av2/common/x86/highbd_convolve_2d_avx512.c"
+  "${AVM_ROOT}/av2/common/x86/highbd_warp_affine_avx512.c"
+  "${AVM_ROOT}/av2/common/x86/intra_matrix_avx512.c"
+  "${AVM_ROOT}/av2/common/x86/highbd_jnt_convolve_avx512.c")
 
 list(APPEND AVM_AV2_ENCODER_ASM_SSE2 "${AVM_ROOT}/av2/encoder/x86/dct_sse2.asm")
 
@@ -470,6 +495,7 @@ list(
   "${AVM_ROOT}/av2/encoder/x86/av2_highbd_quantize_avx2.c"
   "${AVM_ROOT}/av2/encoder/x86/highbd_block_error_intrin_avx2.c"
   "${AVM_ROOT}/av2/encoder/x86/av2_fwd_txfm2d_avx2.c"
+  "${AVM_ROOT}/av2/encoder/x86/av2_k_means_avx2.c"
   "${AVM_ROOT}/av2/encoder/x86/highbd_fwd_txfm_avx2.c"
   "${AVM_ROOT}/av2/encoder/x86/wedge_utils_avx2.c"
   "${AVM_ROOT}/av2/encoder/x86/encodetxb_avx2.c"
@@ -477,7 +503,9 @@ list(
   "${AVM_ROOT}/av2/encoder/x86/rdopt_avx2.c"
   "${AVM_ROOT}/av2/encoder/x86/pickrst_avx2.c")
 
-list(APPEND AVM_AV2_ENCODER_INTRIN_AVX512)
+list(APPEND AVM_AV2_ENCODER_INTRIN_AVX512
+     "${AVM_ROOT}/av2/encoder/x86/highbd_fwd_txfm_avx512.c"
+     "${AVM_ROOT}/av2/encoder/x86/trellis_quant_avx512.c")
 
 list(
   APPEND
@@ -486,14 +514,13 @@ list(
   "${AVM_ROOT}/av2/encoder/arm/neon/intra_mode_mlp_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/rdopt_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/encodetxb_neon.c"
+  "${AVM_ROOT}/av2/encoder/arm/neon/fwd_stxfm_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/hybrid_fwd_txfm_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/trellis_quant_neon.c"
   "${AVM_ROOT}/av2/encoder/arm/neon/av2_highbd_quantize_neon.c"
-  "${AVM_ROOT}/av2/encoder/arm/neon/pickrst_neon.c")
-
-list(APPEND AVM_AV2_ENCODER_INTRIN_MSA
-     "${AVM_ROOT}/av2/encoder/mips/msa/fdct4x4_msa.c"
-     "${AVM_ROOT}/av2/encoder/mips/msa/temporal_filter_msa.c")
+  "${AVM_ROOT}/av2/encoder/arm/neon/pickrst_neon.c"
+  "${AVM_ROOT}/av2/encoder/arm/neon/hash_neon.c"
+  "${AVM_ROOT}/av2/encoder/arm/neon/wedge_utils_neon.c")
 
 list(
   APPEND
@@ -512,7 +539,10 @@ list(
   "${AVM_ROOT}/av2/common/arm/intra_matrix_neon.c"
   "${AVM_ROOT}/av2/common/arm/reconintra_neon.c"
   "${AVM_ROOT}/av2/common/arm/restoration_neon.c"
-  "${AVM_ROOT}/av2/common/cdef_block_neon.c")
+  "${AVM_ROOT}/av2/common/arm/stxfm_neon.c"
+  "${AVM_ROOT}/av2/common/cdef_block_neon.c"
+  "${AVM_ROOT}/av2/common/arm/highbd_dr_prediction_neon.c"
+  "${AVM_ROOT}/av2/common/arm/highbd_wiener_convolve_neon.c")
 
 list(APPEND AVM_AV2_ENCODER_INTRIN_SSE4_2
      "${AVM_ROOT}/av2/encoder/x86/hash_sse42.c")
@@ -786,11 +816,6 @@ function(setup_av2_targets)
       add_intrinsics_object_library("-mvsx -maltivec" "vsx" "avm_av2_common"
                                     "AVM_AV2_COMMON_INTRIN_VSX")
     endif()
-  endif()
-
-  if(HAVE_MSA)
-    add_intrinsics_object_library("" "msa" "avm_av2_encoder"
-                                  "AVM_AV2_ENCODER_INTRIN_MSA")
   endif()
 
   # Pass the new lib targets up to the parent scope instance of

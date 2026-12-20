@@ -50,6 +50,21 @@ extern "C" {
 
 #define MAX_ARF_LAYERS 6
 
+// Maximum supported resize denominator in dynamic RPR (8/32 = 1/4x per axis).
+#define RESIZE_DYN_MAX_DENOM (4 * SCALE_NUMERATOR)
+
+// Returns the logarithmic base_qindex offset for a frame downscaled by
+// SCALE_NUMERATOR / resize_scale_denom (denom in 8..32).
+int av2_get_resize_qp_offset(int resize_scale_denom);
+int av2_get_resize_qp_offset_hv(int resize_scale_denom_h,
+                                int resize_scale_denom_v);
+
+// Returns the Q12 (4096 == 1.0) Lagrangian RDMULT scaling factor for a frame
+// downscaled by SCALE_NUMERATOR / resize_scale_denom (denom in 8..32).
+int av2_get_resize_rdmult_q12(int resize_scale_denom);
+int av2_get_resize_rdmult_q12_hv(int resize_scale_denom_h,
+                                 int resize_scale_denom_v);
+
 enum {
   INTER_NORMAL,
   GF_ARF_LOW,
@@ -188,7 +203,10 @@ typedef struct {
   int sframe_due;
 
   int high_source_sad;
+  int lt_ref_disp_order;
   uint64_t avg_source_sad;
+  uint64_t prev_avg_source_sad;
+  uint64_t frame_source_sad;
 
   int avg_frame_bandwidth;  // Average frame size target for clip
   int min_frame_bandwidth;  // Minimum allocation used for any frame
@@ -204,6 +222,7 @@ typedef struct {
   int64_t bits_off_target;
   int64_t vbr_bits_off_target;
   int64_t vbr_bits_off_target_fast;
+  int frame_level_fast_extra_bits;
 
   int decimation_factor;
   int decimation_count;
@@ -284,6 +303,39 @@ typedef struct {
   int resize_avg_qp;
   int resize_buffer_underflow;
   int resize_count;
+  // Baseline frame base_qindex picked before applying any downscale QP offset.
+  int unresized_base_qindex;
+
+  // Per-pyramid-layer rate correction factors for 2-pass VBR/CQBB.
+  double pyr_rate_correction_factors[MAX_ARF_LAYERS + 1];
+  uint8_t pyr_rcf_initialized[MAX_ARF_LAYERS + 1];
+
+  // Empirical per-layer coded-bit EMA within the current keyframe group
+  // (reset on every KEY_FRAME) used for closed-loop pyramid bit-share
+  // rebalancing when deeper leaf frames cannot consume their prior share.
+  double scene_layer_bits_avg[MAX_ARF_LAYERS + 1];
+  int scene_layer_count[MAX_ARF_LAYERS + 1];
+  double prev_gop_av_err;
+  double cur_gop_tr_ce_ratio;
+  double cur_gop_av_motion;
+
+  // Per-superblock quantizer tracking for 1-pass RTC CBR BRU.
+  struct {
+    // Certified per-superblock qindex for each DPB slot (UINT16_MAX if
+    // uncertified).
+    uint16_t *sb_q[REF_FRAMES];
+    // Scratch per-superblock qindex buffer for the current encoded frame.
+    uint16_t *cur_sb_q;
+    // Number of superblock units allocated in sb_q and cur_sb_q.
+    int sb_units;
+    // Base qindex of the most recent keyframe or scene-change frame.
+    int last_sc_base_q;
+    // Non-zero minimum base_qindex when the current static frame is only
+    // syncing already-boosted SBs from the newer DPB slot into bru_slot.
+    int dpb_sync_min_q;
+    // Display order hint of the most recent non-skip, non-sync reference frame.
+    int last_coded_disp;
+  } rtc_bru;
   /*!\endcond */
 } RATE_CONTROL;
 
@@ -490,11 +542,23 @@ int av2_calc_pframe_target_size_one_pass_cbr(
  */
 int av2_calc_iframe_target_size_one_pass_cbr(const struct AV2_COMP *cpi);
 
+struct EncodeFrameInput;
+
+/*!\brief Run scene/slide detection for 1 pass real-time mode.
+ *
+ * \ingroup rate_control
+ * \param[in,out]   cpi          Top level encoder structure
+ * \param[in]       frame_input  Input frame pointers
+ */
+void av2_rc_scene_detection_onepass_rt(
+    struct AV2_COMP *cpi, const struct EncodeFrameInput *frame_input);
+
 /*!\brief Setup the rate control parameters for 1 pass real-time mode.
  *
  * \ingroup rate_control
  * \param[in,out]   cpi          Top level encoder structure
  * \param[out]      frame_type   Encoder frame type
+ * \param[in]       frame_input  Input frame pointers
  * \param[in]       frame_flags  Encoder frame flags
  *
  * \remark Nothing is returned. Instead the settings computed in this
@@ -502,7 +566,14 @@ int av2_calc_iframe_target_size_one_pass_cbr(const struct AV2_COMP *cpi);
  */
 void av2_get_one_pass_rt_params(struct AV2_COMP *cpi,
                                 FRAME_TYPE *const frame_type,
+                                const struct EncodeFrameInput *frame_input,
                                 unsigned int frame_flags);
+
+int av2_encodedframe_overshoot_cbr(struct AV2_COMP *cpi, int *q);
+
+int av2_rc_estimate_cbr_q(const struct AV2_COMP *cpi);
+
+void av2_rc_free_rtc_bru(RATE_CONTROL *rc);
 
 #ifdef __cplusplus
 }  // extern "C"

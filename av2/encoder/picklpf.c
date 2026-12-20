@@ -31,9 +31,8 @@
 
 #include "av2/encoder/av2_quantize.h"
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/ethread.h"
 #include "av2/encoder/picklpf.h"
-
-#define CHROMA_LAMBDA_MULT 6
 
 static void yv12_copy_plane(const YV12_BUFFER_CONFIG *src_bc,
                             YV12_BUFFER_CONFIG *dst_bc, int plane) {
@@ -1137,12 +1136,29 @@ static AVM_INLINE void mark_offset_err(uint64_t seen[2], int idx) {
   seen[idx >> 6] |= (uint64_t)1 << (idx & 63);
 }
 
+// Bits for one deblocking offset, as written by encode_loopfilter(): a flag,
+// and the offset itself when it differs from the reference value.
+static INLINE int get_df_offset_bits(const int offset, const int ref,
+                                     const int df_par_bits) {
+  return 1 + (offset != ref ? df_par_bits : 0);
+}
+
+// Bits for the luma offsets. The vertical offset is coded against 0 and the
+// horizontal offset against the vertical one. Assumes both directions are on.
+static INLINE int get_df_luma_offset_bits(const int vert_offset,
+                                          const int horz_offset,
+                                          const int df_par_bits) {
+  return get_df_offset_bits(vert_offset, 0, df_par_bits) +
+         get_df_offset_bits(horz_offset, vert_offset, df_par_bits);
+}
+
 static int search_filter_offsets(
     const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi, int partial_frame,
     const int last_frame_q_offsets[MAX_MB_PLANE][NUM_EDGE_DIRS],
     const int last_frame_side_offsets[MAX_MB_PLANE][NUM_EDGE_DIRS],
     double *best_cost_ret, int plane, int search_side_offset, int dir,
-    int64_t *best_filter_sse, DeblockTrialCache *cache) {
+    int64_t *best_filter_sse, DeblockTrialCache *cache,
+    int64_t known_start_err) {
   const AV2_COMMON *const cm = &cpi->common;
   MACROBLOCK *x = &cpi->td.mb;
   const uint8_t df_par_bits = cm->seq_params.df_par_bits_minus2 + 2;
@@ -1185,9 +1201,16 @@ static int search_filter_offsets(
   uint64_t ss_err_seen[2] = { 0, 0 };
   const int mid_idx = offset_mid + ZERO_DF_OFFSET;
 
-  start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
-                                          partial_frame, plane, dir, cache, -1,
-                                          NULL);
+  if (known_start_err >= 0) {
+    // The caller already evaluated this exact filter configuration, and
+    // cpi->last_frame_uf already holds the unfiltered plane (every
+    // try_filter_frame() call restores the plane from it).
+    start_err = best_err = known_start_err;
+  } else {
+    start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
+                                            partial_frame, plane, dir, cache, -1,
+                                            NULL);
+  }
   ss_err[mid_idx] = best_err;
   mark_offset_err(ss_err_seen, mid_idx);
   offset_best = offset_mid;
@@ -1255,29 +1278,41 @@ static int search_filter_offsets(
   // Update best error
   best_err = ss_err[offset_best + ZERO_DF_OFFSET];
 
-  int chroma_lambda_mult = plane ? CHROMA_LAMBDA_MULT : 1;
   int best_bits = 0;
   int start_bits = 0;
-  if (dir == 2) {
-    // relative to zero
-    start_bits = offsets[search_side_offset] ? df_par_bits : 0;
-    best_bits = offset_best ? df_par_bits : 0;
-  } else {
-    // relative to other edge direction
-    int offset = search_side_offset ? last_frame_side_offsets[plane][1 - dir]
-                                    : last_frame_q_offsets[plane][1 - dir];
-    int bits = offset ? df_par_bits : 0;
+  if (plane != AVM_PLANE_Y) {
     start_bits =
-        bits + (offsets[search_side_offset] == offset ? 0 : df_par_bits);
-    best_bits = bits + (offset_best == offset ? 0 : df_par_bits);
+        get_df_offset_bits(offsets[search_side_offset], 0, df_par_bits);
+    best_bits = get_df_offset_bits(offset_best, 0, df_par_bits);
+  } else if (dir == 2) {
+    // Both directions use the same offset.
+    start_bits = get_df_luma_offset_bits(
+        offsets[search_side_offset], offsets[search_side_offset], df_par_bits);
+    best_bits = get_df_luma_offset_bits(offset_best, offset_best, df_par_bits);
+  } else {
+    // The other direction keeps its offset from the previous search.
+    const int other = search_side_offset
+                          ? last_frame_side_offsets[plane][1 - dir]
+                          : last_frame_q_offsets[plane][1 - dir];
+    if (dir == VERT_EDGE) {
+      start_bits = get_df_luma_offset_bits(offsets[search_side_offset], other,
+                                           df_par_bits);
+      best_bits = get_df_luma_offset_bits(offset_best, other, df_par_bits);
+    } else {
+      start_bits = get_df_luma_offset_bits(other, offsets[search_side_offset],
+                                           df_par_bits);
+      best_bits = get_df_luma_offset_bits(other, offset_best, df_par_bits);
+    }
   }
 
-  double best_cost =
-      RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult * chroma_lambda_mult, best_bits,
-                                     best_err, cm->seq_params.bit_depth);
-  double start_cost =
-      RDCOST_DBL_WITH_NATIVE_BD_DIST(x->rdmult * chroma_lambda_mult, start_bits,
-                                     start_err, cm->seq_params.bit_depth);
+  // The distortion here is the plain SSE, not SSE << 4 as RDCOST expects, so
+  // the rate is scaled down by 16 to keep the same balance.
+  const int best_rate = av2_cost_literal(best_bits) >> 4;
+  const int start_rate = av2_cost_literal(start_bits) >> 4;
+  double best_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+      x->rdmult, best_rate, best_err, cm->seq_params.bit_depth);
+  double start_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+      x->rdmult, start_rate, start_err, cm->seq_params.bit_depth);
 
   if (best_cost_ret) *best_cost_ret = AVMMIN(best_cost, start_cost);
   if (best_filter_sse) {
@@ -1388,7 +1423,8 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     int offset = search_filter_offsets(
         sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
         last_frame_delta_side, &best_single_cost, AVM_PLANE_Y,
-        search_side_offset, /*dir=*/2, &best_single_sse, &trial_cache);
+        search_side_offset, /*dir=*/2, &best_single_sse, &trial_cache,
+        /*known_start_err=*/-1);
     for (EDGE_DIR dir = VERT_EDGE; dir < NUM_EDGE_DIRS; ++dir) {
       last_frame_delta_side[AVM_PLANE_Y][dir] = offset;
       lf->delta_side_luma[dir] = offset;
@@ -1401,11 +1437,17 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     }
     // both directions different offset
     for (EDGE_DIR dir = VERT_EDGE; dir < NUM_EDGE_DIRS; ++dir) {
-      offset = search_filter_offsets(sd, cpi, method == LPF_PICK_FROM_SUBIMAGE,
-                                     last_frame_delta_q, last_frame_delta_side,
-                                     &best_dual_cost, AVM_PLANE_Y,
-                                     search_side_offset, dir, &best_dual_sse,
-                                     &trial_cache);
+      // The starting state of this search (this direction at the offset
+      // chosen so far for it, and the other direction at its current
+      // offset) is the final state of the previous search, whose SSE is
+      // known: best_single_sse for VERT_EDGE, best_dual_sse for HORZ_EDGE.
+      const int64_t known_start_err =
+          (dir == VERT_EDGE) ? best_single_sse : best_dual_sse;
+      offset = search_filter_offsets(
+          sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
+          last_frame_delta_side, &best_dual_cost, AVM_PLANE_Y,
+          search_side_offset, dir, &best_dual_sse, &trial_cache,
+          known_start_err);
       last_frame_delta_side[AVM_PLANE_Y][dir] = offset;
       lf->delta_side_luma[dir] = offset;
 
@@ -1456,6 +1498,11 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
       int *delta_side[MAX_MB_PLANE] = { NULL, &lf->delta_side_u,
                                         &lf->delta_side_v };
 
+      // Scale chroma deblocking RD multiplier by resized pixel-area ratio and
+      // restore shared td.mb.rdmult afterward so subsequent stages stay intact.
+      const int saved_rdmult = cpi->td.mb.rdmult;
+      cpi->td.mb.rdmult =
+          av2_scale_resized_lpf_rdmult(cpi, saved_rdmult, /*is_uv=*/1);
       for (int plane = AVM_PLANE_U; plane < num_planes; ++plane) {
         // Snapshot the unfiltered chroma plane once for both passes.
         if (!cm->bru.enabled) {
@@ -1468,15 +1515,19 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
         }
         zero_filter_sse[plane] = no_deblocking_sse;
         no_deblocking_cost[plane] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-            cpi->td.mb.rdmult * CHROMA_LAMBDA_MULT, 0, no_deblocking_sse,
-            bit_depth);
+            cpi->td.mb.rdmult, 0, no_deblocking_sse, bit_depth);
         const int seed_q = last_frame_delta_q[plane][0];
         const int seed_side = last_frame_delta_side[plane][0];
         for (int pass = 0; pass < 2; ++pass) {
+          // Pass 1 starts from the offset returned by pass 0, whose SSE is
+          // already in best_filter_sse[plane].
+          const int64_t known_start_err =
+              (pass == 0) ? -1 : best_filter_sse[plane];
           offset = search_filter_offsets(
               sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
               last_frame_delta_side, &best_cost[plane], plane,
-              search_side_offset, dir, &best_filter_sse[plane], &trial_cache);
+              search_side_offset, dir, &best_filter_sse[plane], &trial_cache,
+              known_start_err);
           last_frame_delta_side[plane][0] = offset;
           *delta_side[plane] = offset;
           last_frame_delta_q[plane][0] = offset;
@@ -1509,6 +1560,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
           best_filter_sse[plane] = zero_filter_sse[plane];
         }
       }
+      cpi->td.mb.rdmult = saved_rdmult;
     } else {
       lf->apply_deblocking_filter_u = 0;
       lf->apply_deblocking_filter_v = 0;
@@ -1619,13 +1671,16 @@ static int tip_filter_worker_hook(void *arg1, void *arg2) {
 }
 
 static AVM_INLINE double get_tip_frame_filter_cost(
-    const YV12_BUFFER_CONFIG *sd, const YV12_BUFFER_CONFIG *tip, int rate,
-    int rdmult, int bit_depth, int num_planes) {
-  int64_t filter_sse = 0;
+    AV2_COMP *const cpi, const YV12_BUFFER_CONFIG *sd,
+    const YV12_BUFFER_CONFIG *tip, int bits, int rdmult, int bit_depth,
+    int num_planes) {
+  // The SSE of the luma plane, as avm_get_sse_plane().
+  int64_t filter_sse = av2_enc_tip_sse(cpi, sd, tip, 0 /* include_chroma */);
 
-  for (int plane = AVM_PLANE_Y; plane < num_planes; ++plane) {
+  for (int plane = AVM_PLANE_U; plane < num_planes; ++plane) {
     filter_sse += avm_get_sse_plane(sd, tip, plane);
   }
+  const int rate = av2_cost_literal(bits) >> 4;
   double filter_cost =
       RDCOST_DBL_WITH_NATIVE_BD_DIST(rdmult, rate, filter_sse, bit_depth);
   return filter_cost;
@@ -1641,7 +1696,7 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
   cm->lf.apply_deblocking_filter_tip = 1;
   cm->lf.tip_delta = tip_delta;
   init_tip_lf_parameter(cm, AVM_PLANE_Y, num_planes);
-  loop_filter_tip_frame(cm, &td->mb.e_mbd, AVM_PLANE_Y, num_planes);
+  av2_enc_loop_filter_tip_frame(cpi, AVM_PLANE_Y, num_planes);
 
   const int y_height = cpi->last_frame_uf.y_height;
   const int nstripes = (y_height + 15) / 16;
@@ -1679,14 +1734,15 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
         }
         int64_t filter_sse = 0;
         for (int i = 0; i < nstripes; ++i) filter_sse += job.stripe_sse[i];
+        const int rate = av2_cost_literal(3) >> 4;
         return RDCOST_DBL_WITH_NATIVE_BD_DIST(
-            td->mb.rdmult, /*rate=*/3, filter_sse, cm->seq_params.bit_depth);
+            td->mb.rdmult, rate, filter_sse, cm->seq_params.bit_depth);
       }
     }
   }
 
   double filter_cost = get_tip_frame_filter_cost(
-      cpi->source, tip_frame_buf, /*rate=*/3, td->mb.rdmult,
+      cpi, cpi->source, tip_frame_buf, /*bits=*/3, td->mb.rdmult,
       cm->seq_params.bit_depth, num_planes);
 
   // Re-instate the unfiltered frame
@@ -1699,7 +1755,9 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
 // Search deblocking filter strength for TIP frame
 void search_tip_filter_level(AV2_COMP *cpi, struct AV2Common *cm) {
   YV12_BUFFER_CONFIG *tip_frame_buf = &cm->tip_ref.tip_frame->buf;
-  const int num_planes = 1;
+  const int num_planes = av2_num_planes(cm);
+
+  cpi->td.mb.rdmult = cpi->rd.RDMULT;
 
   for (int plane = AVM_PLANE_Y; plane < num_planes; ++plane) {
     yv12_copy_plane(tip_frame_buf, &cpi->last_frame_uf, plane);
@@ -1707,7 +1765,7 @@ void search_tip_filter_level(AV2_COMP *cpi, struct AV2Common *cm) {
 
   // unfiltered cost
   double unfilter_cost = get_tip_frame_filter_cost(
-      cpi->source, tip_frame_buf, /*rate=*/1, cpi->td.mb.rdmult,
+      cpi, cpi->source, tip_frame_buf, /*bits=*/1, cpi->td.mb.rdmult,
       cm->seq_params.bit_depth, num_planes);
 
   // filtered cost

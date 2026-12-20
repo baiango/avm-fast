@@ -98,6 +98,7 @@ if(NOT BUILD_SHARED_LIBS)
     APPEND
     AVM_UNIT_TEST_COMMON_SOURCES
     "${AVM_ROOT}/test/av2_common_int_test.cc"
+    "${AVM_ROOT}/test/av2_inv_cctx_test.cc"
     "${AVM_ROOT}/test/bawp_test.cc"
     "${AVM_ROOT}/test/bitwriter_buffer_test.cc"
     "${AVM_ROOT}/test/cdef_test.cc"
@@ -115,7 +116,9 @@ if(NOT BUILD_SHARED_LIBS)
     "${AVM_ROOT}/test/simd_cmp_impl.h"
     "${AVM_ROOT}/test/simd_impl.h"
     "${AVM_ROOT}/test/gdf_test.cc"
-    "${AVM_ROOT}/test/inv_txfm_variant_test.cc")
+    "${AVM_ROOT}/test/wienerns_convolve_test.cc"
+    "${AVM_ROOT}/test/inv_txfm_variant_test.cc"
+    "${AVM_ROOT}/test/av2_inv_txfm2d_test.cc")
 
   if(CONFIG_ACCOUNTING)
     list(APPEND AVM_UNIT_TEST_COMMON_SOURCES
@@ -172,6 +175,7 @@ if(NOT BUILD_SHARED_LIBS)
         APPEND
         AVM_UNIT_TEST_COMMON_SOURCES
         "${AVM_ROOT}/test/decode_multithreaded_test.cc"
+        "${AVM_ROOT}/test/encoder_frame_mt_test.cc"
         "${AVM_ROOT}/test/ethread_test.cc"
         "${AVM_ROOT}/test/wedge_mask_race_test.cc")
     endif()
@@ -219,11 +223,15 @@ if(NOT BUILD_SHARED_LIBS)
     APPEND
     AVM_UNIT_TEST_ENCODER_SOURCES
     "${AVM_ROOT}/test/arf_freq_test.cc"
+    "${AVM_ROOT}/test/avg_test.cc"
     "${AVM_ROOT}/test/av2_convolve_test.cc"
     "${AVM_ROOT}/test/av2_nn_predict_test.cc"
     "${AVM_ROOT}/test/av2_intra_mlp_layer_test.cc"
+    "${AVM_ROOT}/test/av2_k_means_test.cc"
     "${AVM_ROOT}/test/intra_mode_mlp_test.cc"
     "${AVM_ROOT}/test/partition_mlp_test.cc"
+    "${AVM_ROOT}/test/mi_alloc_test.cc"
+    "${AVM_ROOT}/test/sms_lazy_reset_test.cc"
     "${AVM_ROOT}/test/av2_wedge_utils_test.cc"
     "${AVM_ROOT}/test/av2_wienerns_test.cc"
     "${AVM_ROOT}/test/av2_ccso_simd_cmp.cc"
@@ -233,7 +241,6 @@ if(NOT BUILD_SHARED_LIBS)
     "${AVM_ROOT}/test/comp_mask_variance_test.cc"
     "${AVM_ROOT}/test/comp_weigh_pred_test.cc"
     "${AVM_ROOT}/test/comp_weigh_pred_test.h"
-    "${AVM_ROOT}/test/edge_detect_test.cc"
     "${AVM_ROOT}/test/encodetxb_test.cc"
     "${AVM_ROOT}/test/error_block_test.cc"
     "${AVM_ROOT}/test/fft_test.cc"
@@ -244,6 +251,7 @@ if(NOT BUILD_SHARED_LIBS)
     "${AVM_ROOT}/test/model_rd_test.cc"
     "${AVM_ROOT}/test/motion_vector_test.cc"
     "${AVM_ROOT}/test/noise_model_test.cc"
+    "${AVM_ROOT}/test/nonrd_opt_test.cc"
     "${AVM_ROOT}/test/quantize_func_test.cc"
     "${AVM_ROOT}/test/sad_test.cc"
     "${AVM_ROOT}/test/stream_iter_test.cc"
@@ -256,17 +264,18 @@ if(NOT BUILD_SHARED_LIBS)
     "${AVM_ROOT}/test/warp_filter_test_util.cc"
     "${AVM_ROOT}/test/warp_filter_test_util.h"
     "${AVM_ROOT}/test/webmenc_test.cc"
-    "${AVM_ROOT}/test/palette_test.cc")
+    "${AVM_ROOT}/test/palette_test.cc"
+    "${AVM_ROOT}/test/av2_quantize_test.cc")
 
   list(APPEND AVM_UNIT_TEST_ENCODER_SOURCES
-       "${AVM_ROOT}/test/lossless_idtx_test.cc")
+       "${AVM_ROOT}/test/lossless_idtx_test.cc"
+       "${AVM_ROOT}/test/quantize_b_bound_test.cc")
 
-  list(
-    APPEND AVM_UNIT_TEST_ENCODER_INTRIN_SSE4_1
-    "${AVM_ROOT}/test/av2_quantize_test.cc"
-    "${AVM_ROOT}/test/corner_match_test.cc" "${AVM_ROOT}/test/simd_cmp_sse4.cc")
+  list(APPEND AVM_UNIT_TEST_ENCODER_INTRIN_SSE4_1
+       "${AVM_ROOT}/test/corner_match_test.cc"
+       "${AVM_ROOT}/test/simd_cmp_sse4.cc")
 
-  if(NOT HAVE_SSE2)
+  if(NOT HAVE_SSE2 AND NOT HAVE_NEON)
     list(REMOVE_ITEM AVM_UNIT_TEST_ENCODER_SOURCES
          "${AVM_ROOT}/test/quantize_func_test.cc")
   endif()
@@ -277,13 +286,15 @@ if(NOT BUILD_SHARED_LIBS)
          "${AVM_ROOT}/test/intra_edge_test.cc")
   endif()
 
-  if(HAVE_SSE4_2)
-    list(APPEND AVM_UNIT_TEST_ENCODER_SOURCES "${AVM_ROOT}/test/hash_test.cc")
-  endif()
+  list(APPEND AVM_UNIT_TEST_ENCODER_SOURCES "${AVM_ROOT}/test/hash_test.cc")
 
   list(APPEND AVM_UNIT_TEST_ENCODER_SOURCES "${AVM_ROOT}/test/trellis_test.cc")
-  list(APPEND AVM_UNIT_TEST_ENCODER_SOURCES
-       "${AVM_ROOT}/test/av2_sec_txfm_test.cc")
+  list(
+    APPEND
+    AVM_UNIT_TEST_ENCODER_SOURCES
+    "${AVM_ROOT}/test/av2_fwd_cctx_test.cc"
+    "${AVM_ROOT}/test/av2_fwd_txfm2d_test.cc"
+    "${AVM_ROOT}/test/av2_sec_txfm_test.cc")
 
 endif()
 

@@ -26,6 +26,7 @@
 #include "av2/encoder/intra_mode_mlp_weights.h"
 #include "avm_ports/avm_once.h"
 
+#include "config/avm_config.h"
 #include "config/av2_rtcd.h"
 
 // Reference 32-bin HOG angle classification (matches the original atan2f
@@ -184,6 +185,29 @@ static void intra_mlp_init_norm_lut(void) {
   }
 }
 
+
+#if ARCH_X86
+// On 32-bit x86, scalar float operations run on the x87 unit, which rounds to
+// 64 bits by default. Round to 24 bits like the SSE float operations of the
+// SIMD kernels, so av2_intra_mlp_layer() gives the same results whether the C
+// or a SIMD version is used. x86-64 already does scalar float math in SSE.
+#include "avm_ports/x86.h"
+#define FLOATING_POINT_SET_SINGLE_PRECISION \
+  unsigned short x87_orig_mode = x87_set_single_precision();
+#define FLOATING_POINT_RESTORE_PRECISION x87_set_control_word(x87_orig_mode);
+#else
+#define FLOATING_POINT_SET_SINGLE_PRECISION
+#define FLOATING_POINT_RESTORE_PRECISION
+#endif  // ARCH_X86
+
+// GCC and Clang switch off fusing floating-point a * b + c into FMA instruction
+// using option '-ffp-contract=off'. For MSVC 2022 and newer, /fp:precise is the
+// default and does not fuse. For MSVC 2019 and older, pragma directive
+// addresses this.
+#if !defined(__clang__) && defined(_MSC_VER) && _MSC_VER < 1930
+#pragma fp_contract(off)
+#endif
+
 void intra_mode_mlp_prepare_features(
     const uint16_t *src, int src_stride, int bd, int bw, int bh, int qp,
     int neighbor_above_mode, int neighbor_above_delta, int neighbor_left_mode,
@@ -334,11 +358,25 @@ void intra_mode_mlp_prepare_features(
   for (int i = 0; i < 32; i++) hog[i] /= hog_total;
 }
 
-// Scalar reference implementation of one fully-connected layer.
+// Scalar reference implementation of one fully-connected layer. Eight outputs
+// are accumulated side by side; each keeps the order bias, input 0, input 1,
+// ..., so the results do not depend on how many are done at once.
 void av2_intra_mlp_layer_c(const float *input, int in_dim, const float *weights,
                            const float *bias, float *output, int out_dim,
                            int apply_relu) {
-  for (int i = 0; i < out_dim; i++) {
+  int i = 0;
+  for (; i + 8 <= out_dim; i += 8) {
+    float sum[8];
+    for (int k = 0; k < 8; k++) sum[k] = bias[i + k];
+    for (int j = 0; j < in_dim; j++) {
+      const float in = input[j];
+      const float *w = &weights[j * out_dim + i];
+      for (int k = 0; k < 8; k++) sum[k] += in * w[k];
+    }
+    for (int k = 0; k < 8; k++)
+      output[i + k] = apply_relu ? AVMMAX(sum[k], 0.0f) : sum[k];
+  }
+  for (; i < out_dim; i++) {
     float sum = bias[i];
     for (int j = 0; j < in_dim; j++) sum += input[j] * weights[j * out_dim + i];
     output[i] = apply_relu ? AVMMAX(sum, 0.0f) : sum;
@@ -347,6 +385,7 @@ void av2_intra_mlp_layer_c(const float *input, int in_dim, const float *weights,
 
 void intra_mode_mlp_predict(const float *features, float *logits) {
   float h1[MLP_H1_DIM], h2[MLP_H2_DIM], h3[MLP_H3_DIM];
+  FLOATING_POINT_SET_SINGLE_PRECISION
   av2_intra_mlp_layer(features, MLP_INPUT_DIM, mlp_w1, mlp_b1, h1, MLP_H1_DIM,
                       1);
   av2_intra_mlp_layer(h1, MLP_H1_DIM, mlp_w2, mlp_b2, h2, MLP_H2_DIM, 1);
@@ -380,6 +419,7 @@ void intra_mode_mlp_predict(const float *features, float *logits) {
     logits[i] = sum;
   }
 #endif
+  FLOATING_POINT_RESTORE_PRECISION
 }
 
 void intra_mode_mlp_get_topk(const float *logits, int k, int *modes) {

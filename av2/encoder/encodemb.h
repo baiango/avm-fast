@@ -88,14 +88,14 @@ void av2_setup_qmatrix(const CommonQuantParams *quant_params,
 
 void av2_xform_dc_only(MACROBLOCK *x, int plane, int block,
                        TxfmParam *txfm_param, int64_t per_px_mean);
-void av2_xform_quant(const int use_tcq_deadzone_boost, const AV2_COMMON *cm,
+void av2_xform_quant(const int use_deadzone_boost, const AV2_COMMON *cm,
                      MACROBLOCK *x, int plane, int block, int blk_row,
                      int blk_col, BLOCK_SIZE plane_bsize, TxfmParam *txfm_param,
                      QUANT_PARAM *qparam);
 
 void av2_xform(MACROBLOCK *x, int plane, int block, int blk_row, int blk_col,
-               BLOCK_SIZE plane_bsize, TxfmParam *txfm_param, const int reuse,
-               int64_t *sec_tx_sse);
+               BLOCK_SIZE plane_bsize, TxfmParam *txfm_param, int reuse,
+               int64_t *sec_tx_sse, int *ist_buf_filled);
 
 void forward_cross_chroma_transform(MACROBLOCK *x, int block, TX_SIZE tx_size,
                                     CctxType cctx_type);
@@ -103,7 +103,7 @@ void forward_cross_chroma_transform(MACROBLOCK *x, int block, TX_SIZE tx_size,
 // This function sets the first position index in a TU.
 void set_bob(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
              PRIMARY_TX_TYPE primary_tx_type);
-void av2_quant(const int use_tcq_deadzone_boost, MACROBLOCK *x, int plane,
+void av2_quant(const int use_deadzone_boost, MACROBLOCK *x, int plane,
                int block, TxfmParam *txfm_param, QUANT_PARAM *qparam);
 
 int av2_optimize_fsc(const struct AV2_COMP *cpi, MACROBLOCK *mb, int plane,
@@ -113,7 +113,7 @@ int av2_optimize_fsc(const struct AV2_COMP *cpi, MACROBLOCK *mb, int plane,
 int av2_optimize_b(const struct AV2_COMP *cpi, MACROBLOCK *mb, int plane,
                    int block, TX_SIZE tx_size, TX_TYPE tx_type,
                    CctxType cctx_type, const TXB_CTX *const txb_ctx,
-                   int *rate_cost);
+                   int *rate_cost, bool delay_trellis_start_pos);
 // This function tunes the coefficients when trellis quantization is off.
 void parity_hiding_trellis_off(const struct AV2_COMP *cpi, MACROBLOCK *mb,
                                const int plane_type, int block, TX_SIZE tx_size,
@@ -122,7 +122,7 @@ void parity_hiding_trellis_off(const struct AV2_COMP *cpi, MACROBLOCK *mb,
 // This function can be used as (i) a further optimization to reduce the
 // redundancy of quantized coefficients (a.k.a., `qcoeff`) after trellis
 // optimization, or (ii) an alternative to trellis optimization in high-speed
-// compression mode (e.g., real-time mode under speed-6) due to its LOW time
+// compression mode (e.g., real-time mode under speed-7) due to its LOW time
 // complexity. The rational behind is to drop out the may-be redundant quantized
 // coefficient which is among a bunch of zeros. NOTE: This algorithm is not as
 // accurate as trellis optimization since the hyper-parameters are hard-coded

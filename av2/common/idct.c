@@ -967,9 +967,9 @@ void av2_highbd_inv_txfm_add_vert_c(const tran_low_t *input, uint16_t *dest,
 }
 
 // Apply inverse cross chroma component transform
-void av2_inv_cross_chroma_tx_block(tran_low_t *dqcoeff_c1,
-                                   tran_low_t *dqcoeff_c2, TX_SIZE tx_size,
-                                   CctxType cctx_type, const int bd) {
+void av2_inv_cross_chroma_tx_block_c(tran_low_t *dqcoeff_c1,
+                                     tran_low_t *dqcoeff_c2, TX_SIZE tx_size,
+                                     CctxType cctx_type, const int bd) {
   if (cctx_type == CCTX_NONE) return;
   const int ncoeffs = av2_get_max_eob(tx_size);
   int32_t *src_c1 = (int32_t *)dqcoeff_c1;
@@ -1261,9 +1261,13 @@ static void inv_stxfm_split(const tran_low_t *coeff_in, tran_low_t *coeff_out,
     tmp = buf1;
     tran_low_t *const dst_ptr = coeff_out;
     memset(dst_ptr, 0, width * height * sizeof(tran_low_t));
+    // coeff8x8_mapping holds only the distinct orderings; coeff8x8_mapping_idx
+    // selects the one this (set, stx_type) pair uses.
     const int16_t *sup_reg_mapping =
         sb_size == 8
-            ? &coeff8x8_mapping[txfm_param->sec_tx_set * 3 + stx_type - 1][0]
+            ? coeff8x8_mapping[coeff8x8_mapping_idx[txfm_param->sec_tx_set *
+                                                        (STX_TYPES - 1) +
+                                                    (stx_type - 1)]]
             : NULL;
     for (int r = 0; r < reduced_width; r++) {
       if (sb_size == 8)

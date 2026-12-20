@@ -206,25 +206,15 @@ static INLINE void set_dry_pass_txfm_params(const AV2_COMMON *cm,
 }
 
 // Checks the conditions to enable winner mode processing
-static INLINE int is_winner_mode_processing_enabled(
-    const struct AV2_COMP *cpi, MB_MODE_INFO *const mbmi,
-    const PREDICTION_MODE best_mode) {
+static INLINE int is_winner_mode_processing_enabled(const struct AV2_COMP *cpi,
+                                                    MB_MODE_INFO *const mbmi) {
   const SPEED_FEATURES *sf = &cpi->sf;
-
-  // TODO(any): Move block independent condition checks to frame level
-  if (is_inter_block(mbmi, SHARED_PART)) {
-    if (is_inter_mode(best_mode) &&
-        sf->tx_sf.tx_type_search.fast_inter_tx_type_search &&
-        !cpi->oxcf.txfm_cfg.use_inter_dct_only)
-      return 1;
-  }
 
   // Check speed feature related to winner mode processing
   if (sf->winner_mode_sf.enable_winner_mode_for_coeff_opt &&
       cpi->optimize_seg_arr[mbmi->segment_id] != NO_TRELLIS_OPT &&
       cpi->optimize_seg_arr[mbmi->segment_id] != FINAL_PASS_TRELLIS_OPT)
     return 1;
-  if (sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch) return 1;
   if (sf->winner_mode_sf.disable_multiway_tx_part_in_rough_mode &&
       mbmi->region_type == MIXED_INTER_INTRA_REGION)
     return 1;
@@ -233,21 +223,11 @@ static INLINE int is_winner_mode_processing_enabled(
 }
 
 static INLINE void set_tx_size_search_method(
-    const AV2_COMMON *cm, const WinnerModeParams *winner_mode_params,
-    TxfmSearchParams *txfm_params, int enable_winner_mode_for_tx_size_srch,
-    int is_winner_mode, const MACROBLOCK *x,
+    const AV2_COMMON *cm, TxfmSearchParams *txfm_params,
+    TX_SIZE_SEARCH_METHOD tx_size_search_method, const MACROBLOCK *x,
     bool use_largest_tx_size_for_small_bsize) {
   // Populate transform size search method/transform mode appropriately
-  txfm_params->tx_size_search_method =
-      winner_mode_params->tx_size_search_methods[DEFAULT_EVAL];
-  if (enable_winner_mode_for_tx_size_srch) {
-    if (is_winner_mode)
-      txfm_params->tx_size_search_method =
-          winner_mode_params->tx_size_search_methods[WINNER_MODE_EVAL];
-    else
-      txfm_params->tx_size_search_method =
-          winner_mode_params->tx_size_search_methods[MODE_EVAL];
-  }
+  txfm_params->tx_size_search_method = tx_size_search_method;
 
   const BLOCK_SIZE bsize = x->e_mbd.mi[0]->sb_type[0];
   if (!frame_is_intra_only(cm) && x->sb_enc.min_partition_size == BLOCK_4X4 &&
@@ -324,7 +304,8 @@ static INLINE void set_mode_eval_params(const struct AV2_COMP *cpi,
           winner_mode_params->coeff_opt_satd_threshold, 0, 0);
       txfm_params->eval_mode_type = DEFAULT_EVAL;
       // Set default transform size search method
-      set_tx_size_search_method(cm, winner_mode_params, txfm_params, 0, 0, x,
+      set_tx_size_search_method(cm, txfm_params,
+                                sf->tx_sf.tx_size_search_method, x,
                                 sf->tx_sf.use_largest_tx_size_for_small_bsize);
       // Set default transform type prune
       set_tx_type_prune(sf, txfm_params, 0, 0);
@@ -332,8 +313,7 @@ static INLINE void set_mode_eval_params(const struct AV2_COMP *cpi,
     case MODE_EVAL:
       txfm_params->use_default_intra_tx_type =
           cpi->oxcf.txfm_cfg.use_intra_default_tx_only;
-      txfm_params->use_default_inter_tx_type =
-          cpi->sf.tx_sf.tx_type_search.fast_inter_tx_type_search;
+      txfm_params->use_default_inter_tx_type = 0;
       txfm_params->skip_txfm_level =
           winner_mode_params->skip_txfm_level[MODE_EVAL];
       txfm_params->predict_dc_level =
@@ -353,10 +333,9 @@ static INLINE void set_mode_eval_params(const struct AV2_COMP *cpi,
           sf->winner_mode_sf.enable_winner_mode_for_coeff_opt, 0);
       txfm_params->eval_mode_type = MODE_EVAL;
       // Set the transform size search method for mode evaluation
-      set_tx_size_search_method(
-          cm, winner_mode_params, txfm_params,
-          sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch, 0, x,
-          sf->tx_sf.use_largest_tx_size_for_small_bsize);
+      set_tx_size_search_method(cm, txfm_params,
+                                sf->tx_sf.tx_size_search_method, x,
+                                sf->tx_sf.use_largest_tx_size_for_small_bsize);
       // Set transform type prune for mode evaluation
       set_tx_type_prune(sf, txfm_params,
                         sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning,
@@ -385,10 +364,9 @@ static INLINE void set_mode_eval_params(const struct AV2_COMP *cpi,
           sf->winner_mode_sf.enable_winner_mode_for_coeff_opt, 1);
 
       // Set the transform size search method for winner mode evaluation
-      set_tx_size_search_method(
-          cm, winner_mode_params, txfm_params,
-          sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch, 1, x,
-          sf->tx_sf.use_largest_tx_size_for_small_bsize);
+      set_tx_size_search_method(cm, txfm_params,
+                                sf->tx_sf.tx_size_search_method, x,
+                                sf->tx_sf.use_largest_tx_size_for_small_bsize);
       // Set default transform type prune mode for winner mode evaluation
       set_tx_type_prune(sf, txfm_params,
                         sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning,
@@ -416,13 +394,6 @@ static INLINE CFL_ALLOWED_TYPE store_cfl_required_rdo(const AV2_COMMON *cm,
   const MACROBLOCKD *xd = &x->e_mbd;
 
   if (cm->seq_params.monochrome || !xd->is_chroma_ref) return CFL_DISALLOWED;
-
-  if (!xd->is_chroma_ref) {
-    // CfL is available to luma partitions lesser than or equal to 32x32.
-    const BLOCK_SIZE bsize = xd->mi[0]->sb_type[0];
-    return (CFL_ALLOWED_TYPE)(block_size_wide[bsize] <= CFL_BUF_LINE &&
-                              block_size_high[bsize] <= CFL_BUF_LINE);
-  }
 
   // For chroma reference blocks, we should store data in the encoder iff we're
   // allowed to try out CfL.

@@ -88,6 +88,7 @@ typedef struct av2_codec_arg_definitions {
   arg_def_t resize_mode;
   arg_def_t resize_denominator;
   arg_def_t resize_kf_denominator;
+  arg_def_t resize_aniso_allowed;
   arg_def_t end_usage;
   arg_def_t target_bitrate;
   arg_def_t min_q_level;
@@ -99,6 +100,7 @@ typedef struct av2_codec_arg_definitions {
   arg_def_t buf_sz;
   arg_def_t buf_initial_sz;
   arg_def_t buf_optimal_sz;
+  arg_def_t bias_pct;
   arg_def_t minsection_pct;
   arg_def_t maxsection_pct;
   arg_def_t fwd_kf_enabled;
@@ -116,7 +118,6 @@ typedef struct av2_codec_arg_definitions {
   arg_def_t enable_atlas;
   arg_def_t noise_sens;
   arg_def_t sharpness;
-  arg_def_t static_thresh;
   arg_def_t auto_altref;
   arg_def_t arnr_maxframes;
   arg_def_t arnr_strength;
@@ -146,11 +147,9 @@ typedef struct av2_codec_arg_definitions {
   arg_def_t enable_band_metadata;
   arg_def_t enable_lf_sub_pu;
   arg_def_t disable_ml_partition_speed_features;
-  arg_def_t erp_pruning_level;
   arg_def_t use_ml_erp_pruning;
   arg_def_t enable_ext_partitions;
   arg_def_t enable_tx_partition;
-  arg_def_t enable_rect_partitions;
   arg_def_t enable_uneven_4way_partitions;
   arg_def_t max_partition_aspect_ratio;
   arg_def_t disable_ml_transform_speed_features;
@@ -161,6 +160,7 @@ typedef struct av2_codec_arg_definitions {
   arg_def_t enable_tip_refinemv;
   arg_def_t enable_mv_traj;
   arg_def_t enable_high_motion;
+  arg_def_t enable_opfl_mv_search;
   arg_def_t enable_bawp;
   arg_def_t enable_cwp;
   arg_def_t enable_imp_msk_bld;
@@ -237,7 +237,6 @@ typedef struct av2_codec_arg_definitions {
 #endif
   arg_def_t enable_ref_frame_mvs;
   arg_def_t reduced_ref_frame_mvs_mode;
-  arg_def_t frame_parallel_decoding;
   arg_def_t aq_mode;
   arg_def_t deltaq_mode;
   arg_def_t frame_periodic_boost;

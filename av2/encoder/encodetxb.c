@@ -1777,8 +1777,8 @@ int get_tx_type_cost(const MACROBLOCK *x, const MACROBLOCKD *xd, int plane,
                                                 [tx_idx_for_large_txfm];
         }
 
-        if (block_signals_sec_tx_type(xd, tx_size, tx_type.primary_tx, eob) &&
-            xd->enable_ist) {
+        if (xd->enable_ist &&
+            block_signals_sec_tx_type(xd, tx_size, tx_type.primary_tx, eob)) {
           tx_type_cost +=
               x->mode_costs
                   .stx_flag_cost[is_inter][square_tx_size][tx_type.sec_tx];
@@ -1825,8 +1825,8 @@ int get_tx_type_cost(const MACROBLOCK *x, const MACROBLOCKD *xd, int plane,
           return tx_type_cost;
         }
 
-        if (block_signals_sec_tx_type(xd, tx_size, tx_type.primary_tx, eob) &&
-            xd->enable_ist) {
+        if (xd->enable_ist &&
+            block_signals_sec_tx_type(xd, tx_size, tx_type.primary_tx, eob)) {
           tx_type_cost +=
               x->mode_costs
                   .stx_flag_cost[is_inter][square_tx_size][tx_type.sec_tx];
@@ -1837,8 +1837,8 @@ int get_tx_type_cost(const MACROBLOCK *x, const MACROBLOCKD *xd, int plane,
       }
     }
   } else if (!xd->lossless[xd->mi[0]->segment_id]) {
-    if (block_signals_sec_tx_type(xd, tx_size, tx_type.primary_tx, eob) &&
-        xd->enable_ist) {
+    if (xd->enable_ist &&
+        block_signals_sec_tx_type(xd, tx_size, tx_type.primary_tx, eob)) {
       int tx_type_cost =
           x->mode_costs.stx_flag_cost[is_inter][square_tx_size][tx_type.sec_tx];
       if (tx_type.sec_tx > 0 && !is_inter)
@@ -1847,37 +1847,6 @@ int get_tx_type_cost(const MACROBLOCK *x, const MACROBLOCKD *xd, int plane,
     }
   }
   return 0;
-}
-
-static INLINE void update_coeff_eob_fast(int *eob, int shift,
-                                         const int32_t *dequant_ptr,
-                                         const int16_t *scan,
-                                         const tran_low_t *coeff_ptr,
-                                         tran_low_t *qcoeff_ptr,
-                                         tran_low_t *dqcoeff_ptr) {
-  // TODO(sarahparker) make this work for avmqm
-  int eob_out = *eob;
-  int zbin[2] = { dequant_ptr[0] + ROUND_POWER_OF_TWO(dequant_ptr[0] * 70,
-                                                      7 + QUANT_TABLE_BITS),
-                  dequant_ptr[1] + ROUND_POWER_OF_TWO(dequant_ptr[1] * 70,
-                                                      7 + QUANT_TABLE_BITS) };
-  for (int i = *eob - 1; i >= 0; i--) {
-    const int rc = scan[i];
-    const int qcoeff = qcoeff_ptr[rc];
-    const int coeff = coeff_ptr[rc];
-    const int coeff_sign = AVMSIGN(coeff);
-    int64_t abs_coeff = (coeff ^ coeff_sign) - coeff_sign;
-
-    if (((abs_coeff << (1 + shift)) < zbin[rc != 0]) || (qcoeff == 0)) {
-      eob_out--;
-      qcoeff_ptr[rc] = 0;
-      dqcoeff_ptr[rc] = 0;
-    } else {
-      break;
-    }
-  }
-
-  *eob = eob_out;
 }
 
 static AVM_FORCE_INLINE int warehouse_efficients_txb_skip(
@@ -2118,6 +2087,17 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
       coeff_costs->lps_lf_cost;
   const int16_t(*lps_cost_uv)[COEFF_BASE_RANGE + 1 + COEFF_BASE_RANGE + 1] =
       coeff_costs->lps_cost_uv;
+  // Parity hiding is decided by the number of non-zero coefficients outside
+  // DC. It has to be known up front, since the bitstream codes every
+  // dc_sign symbol in the block (including the first column / row of 1D
+  // transforms) with the dc_sign_cdf group selected by is_hidden.
+  int num_nz = 0;
+  if (enable_parity_hiding) {
+    for (int si = eob - 1; si > 0; --si) num_nz += !!qcoeff[scan[si]];
+  }
+  const bool is_hidden = enable_parity_hiding && num_nz >= PHTHRESH;
+  const int dc_ph_group = is_hidden ? 1 : 0;
+
   int hr_level = 0;
   int c = eob - 1;
   {
@@ -2182,7 +2162,6 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
       const bool dc_hor = (col == 0) && tx_class == TX_CLASS_HORIZ;
       const bool dc_ver = (row == 0) && tx_class == TX_CLASS_VERT;
       if (dc_2dtx || dc_hor || dc_ver) {
-        const int dc_ph_group = 0;  // PH disabled
         const int dc_sign_ctx = dc_2dtx ? txb_ctx->dc_sign_ctx : 0;
         const int sign01 = (sign ^ sign) - sign;
         if (plane == AVM_PLANE_V) {
@@ -2233,7 +2212,6 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
       const bool dc_hor = (col == 0) && tx_class == TX_CLASS_HORIZ;
       const bool dc_ver = (row == 0) && tx_class == TX_CLASS_VERT;
       if (dc_2dtx || dc_hor || dc_ver) {
-        const int dc_ph_group = 0;  // PH disabled
         const int dc_sign_ctx = dc_2dtx ? txb_ctx->dc_sign_ctx : 0;
         const int sign = AVMSIGN(v);
         const int sign01 = (sign ^ sign) - sign;
@@ -2279,14 +2257,8 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
     }
   }
   // c == 0 after previous loop
-  int num_nz = 0;
-  hr_level_avg = 0;
-  for (c = eob - 1; c > 0; --c) {
-    const int pos = scan[c];
-    num_nz += !!qcoeff[pos];
-  }
-  c = 0;
-  if (num_nz >= PHTHRESH && enable_parity_hiding) {
+  assert(c == 0);
+  if (is_hidden) {
     const int pos = scan[c];
     const tran_low_t v = qcoeff[pos];
     const int level = abs(v);
@@ -2294,10 +2266,8 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
     cost += coeff_costs_ph->base_ph_cost[get_base_ctx_ph(
         levels, pos, bwl, tx_class)][AVMMIN(q_index, 3)];
     if (v) {
-      const int dc_ph_group = 1;  // PH enabled
-      const bool dc_2dtx = (c == 0);
-      const int dc_sign_ctx = dc_2dtx ? txb_ctx->dc_sign_ctx : 0;
-      cost += coeff_costs->dc_sign_cost[dc_ph_group][dc_sign_ctx][v < 0];
+      cost +=
+          coeff_costs->dc_sign_cost[dc_ph_group][txb_ctx->dc_sign_ctx][v < 0];
 
       if (q_index > NUM_BASE_LEVELS) {
         cost += get_br_ph_cost(q_index, hr_level_avg >> 1, &hr_level);
@@ -2329,11 +2299,10 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
     }
 
     if (v) {
-      // sign bit cost
-      const int dc_ph_group = 0;  // PH disabled
-      const bool dc_2dtx = (c == 0);
+      // sign bit cost (parity hiding is not used here, so dc_ph_group == 0)
+      assert(dc_ph_group == 0);
       const int sign01 = (sign ^ sign) - sign;
-      const int dc_sign_ctx = dc_2dtx ? txb_ctx->dc_sign_ctx : 0;
+      const int dc_sign_ctx = txb_ctx->dc_sign_ctx;
       if (plane == AVM_PLANE_V) {
         cost +=
             coeff_costs->v_dc_sign_cost[xd->tmp_sign[pos]][dc_sign_ctx][sign01];
@@ -2368,124 +2337,6 @@ static AVM_FORCE_INLINE int warehouse_efficients_txb(
       }
     }
   }
-  return cost;
-}
-
-static AVM_FORCE_INLINE int warehouse_efficients_txb_laplacian(
-    const AV2_COMMON *cm, const MACROBLOCK *x, const int plane, const int block,
-    const TX_SIZE tx_size, const TXB_CTX *const txb_ctx, const int eob,
-    const PLANE_TYPE plane_type, const LV_MAP_COEFF_COST *const coeff_costs,
-    const MACROBLOCKD *const xd, const TX_TYPE tx_type,
-    const CctxType cctx_type, int reduced_tx_set_used) {
-  int txb_skip_ctx = txb_ctx->txb_skip_ctx;
-  if (plane == AVM_PLANE_V) {
-    txb_skip_ctx +=
-        (x->plane[AVM_PLANE_U].eobs[block] ? V_TXB_SKIP_CONTEXT_OFFSET : 0);
-  }
-
-  const int eob_multi_size = txsize_log2_minus4[tx_size];
-  const LV_MAP_EOB_COST *const eob_costs =
-      &x->coeff_costs.eob_costs[eob_multi_size][plane_type];
-  int cost;
-  if (plane == AVM_PLANE_V) {
-    cost = coeff_costs->v_txb_skip_cost[txb_skip_ctx][0];
-  } else {
-    const MB_MODE_INFO *mbmi = xd->mi[0];
-    const int is_inter = is_inter_block(mbmi, xd->tree_type);
-    const int pred_mode_ctx =
-        (is_inter || mbmi->fsc_mode[xd->tree_type == CHROMA_PART]) ? 1 : 0;
-    cost = coeff_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][0];
-  }
-
-  const int bob_code = x->plane[plane].bobs[block];
-  const int is_inter = is_inter_block(xd->mi[0], xd->tree_type);
-  const int is_fsc = ((cm->seq_params.enable_fsc &&
-                       xd->mi[0]->fsc_mode[xd->tree_type == CHROMA_PART] &&
-                       plane == PLANE_TYPE_Y) ||
-                      use_inter_fsc(cm, plane, tx_type.primary_tx, is_inter));
-
-  cost += get_tx_type_cost(x, xd, plane, tx_size, tx_type, reduced_tx_set_used,
-                           eob, bob_code, is_fsc);
-  cost += get_cctx_type_cost(cm, x, xd, plane, tx_size, block, cctx_type);
-
-  const MB_MODE_INFO *mbmi = xd->mi[0];
-  if (((cm->seq_params.enable_fsc &&
-        mbmi->fsc_mode[xd->tree_type == CHROMA_PART] &&
-        tx_type.primary_tx == IDTX && plane == PLANE_TYPE_Y) ||
-       use_inter_fsc(cm, plane, tx_type.primary_tx,
-                     is_inter_block(mbmi, xd->tree_type)))) {
-    cost +=
-        av2_cost_coeffs_txb_skip_estimate(x, plane, block, tx_size, tx_type);
-  } else {
-    cost += get_eob_cost(eob, eob_costs, coeff_costs, is_inter, tx_size);
-    cost += av2_cost_coeffs_txb_estimate(x, plane, block, tx_size, tx_type);
-  }
-  return cost;
-}
-
-// Look up table of individual cost of coefficient by its quantization level.
-// determined based on Laplacian distribution conditioned on estimated context
-static const int costLUT[15] = { -1143, 53,   545,  825,  1031,
-                                 1209,  1393, 1577, 1763, 1947,
-                                 2132,  2317, 2501, 2686, 2871 };
-static const int const_term = (1 << AV2_PROB_COST_SHIFT);
-static const int loge_par = ((14427 << AV2_PROB_COST_SHIFT) + 5000) / 10000;
-int av2_cost_coeffs_txb_estimate(const MACROBLOCK *x, const int plane,
-                                 const int block, const TX_SIZE tx_size,
-                                 const TX_TYPE tx_type) {
-  assert(plane == 0);
-
-  int cost = 0;
-  const struct macroblock_plane *p = &x->plane[plane];
-  const SCAN_ORDER *scan_order = get_scan(tx_size, tx_type.primary_tx);
-  const int16_t *scan = scan_order->scan;
-  tran_low_t *qcoeff = p->qcoeff + BLOCK_OFFSET(block);
-
-  int eob = p->eobs[block];
-
-  // coeffs
-  int c = eob - 1;
-  // eob
-  {
-    const int pos = scan[c];
-    const tran_low_t v = abs(qcoeff[pos]) - 1;
-    cost += (v << (AV2_PROB_COST_SHIFT + 2));
-  }
-  // other coeffs
-  for (c = eob - 2; c >= 0; c--) {
-    const int pos = scan[c];
-    const tran_low_t v = abs(qcoeff[pos]);
-    const int idx = AVMMIN(v, 14);
-
-    cost += costLUT[idx];
-  }
-
-  // const_term does not contain DC, and log(e) does not contain eob, so both
-  // (eob-1)
-  cost += (const_term + loge_par) * (eob - 1);
-
-  return cost;
-}
-
-int av2_cost_coeffs_txb_skip_estimate(const MACROBLOCK *x, const int plane,
-                                      const int block, const TX_SIZE tx_size,
-                                      const TX_TYPE tx_type) {
-  assert(plane == PLANE_TYPE_Y);
-  int cost = 0;
-  const struct macroblock_plane *p = &x->plane[plane];
-  const SCAN_ORDER *scan_order = get_scan(tx_size, tx_type.primary_tx);
-  const int16_t *scan = scan_order->scan;
-  tran_low_t *qcoeff = p->qcoeff + BLOCK_OFFSET(block);
-  int eob = p->eobs[block];
-  assert(eob == av2_get_max_eob(tx_size));
-  // coeffs
-  for (int c = 0; c < eob; c++) {
-    const int pos = scan[c];
-    const tran_low_t v = abs(qcoeff[pos]);
-    const int idx = AVMMIN(v, 14);
-    cost += costLUT[idx];
-  }
-  cost += (const_term + loge_par) * (eob - 1);
   return cost;
 }
 
@@ -2541,58 +2392,8 @@ int av2_cost_coeffs_txb(const AV2_COMMON *cm, const MACROBLOCK *x,
   }
 }
 
-int av2_cost_coeffs_txb_laplacian(const AV2_COMMON *cm, const MACROBLOCK *x,
-                                  const int plane, const int block,
-                                  const TX_SIZE tx_size, const TX_TYPE tx_type,
-                                  const CctxType cctx_type,
-                                  const TXB_CTX *const txb_ctx,
-                                  const int reduced_tx_set_used,
-                                  const int adjust_eob) {
-  const struct macroblock_plane *p = &x->plane[plane];
-  int eob = p->eobs[block];
-
-  if (adjust_eob) {
-    const SCAN_ORDER *scan_order = get_scan(tx_size, tx_type.primary_tx);
-    const int16_t *scan = scan_order->scan;
-    tran_low_t *tcoeff = p->coeff + BLOCK_OFFSET(block);
-    tran_low_t *qcoeff = p->qcoeff + BLOCK_OFFSET(block);
-    tran_low_t *dqcoeff = p->dqcoeff + BLOCK_OFFSET(block);
-    update_coeff_eob_fast(&eob, av2_get_tx_scale(tx_size), p->dequant_QTX, scan,
-                          tcoeff, qcoeff, dqcoeff);
-    p->eobs[block] = eob;
-  }
-
-  const TX_SIZE txs_ctx = get_txsize_entropy_ctx(tx_size);
-  const PLANE_TYPE plane_type = get_plane_type(plane);
-  const LV_MAP_COEFF_COST *const coeff_costs =
-      &x->coeff_costs.coeff_costs[txs_ctx][plane_type];
-  const MACROBLOCKD *const xd = &x->e_mbd;
-  if (eob == 0) {
-    int skip_cost = 0;
-    int txb_skip_ctx = txb_ctx->txb_skip_ctx;
-    if (plane == AVM_PLANE_Y || plane == AVM_PLANE_U) {
-      const MB_MODE_INFO *mbmi = xd->mi[0];
-      const int is_inter = is_inter_block(mbmi, xd->tree_type);
-      const int pred_mode_ctx =
-          (is_inter || mbmi->fsc_mode[xd->tree_type == CHROMA_PART]) ? 1 : 0;
-      skip_cost += coeff_costs->txb_skip_cost[pred_mode_ctx][txb_skip_ctx][1];
-    } else {
-      txb_skip_ctx +=
-          (x->plane[AVM_PLANE_U].eobs[block] ? V_TXB_SKIP_CONTEXT_OFFSET : 0);
-      skip_cost += coeff_costs->v_txb_skip_cost[txb_skip_ctx][1];
-    }
-    skip_cost +=
-        get_cctx_type_cost(cm, x, xd, plane, tx_size, block, cctx_type);
-    return skip_cost;
-  }
-
-  return warehouse_efficients_txb_laplacian(
-      cm, x, plane, block, tx_size, txb_ctx, eob, plane_type, coeff_costs, xd,
-      tx_type, cctx_type, reduced_tx_set_used);
-}
-
 static AVM_FORCE_INLINE int get_two_coeff_cost_simple(
-    int plane, int ci, tran_low_t abs_qc, int coeff_ctx,
+    int plane, int ci, tran_low_t qc, tran_low_t abs_qc, int coeff_ctx,
     const LV_MAP_COEFF_COST *txb_costs, int bwl, TX_CLASS tx_class,
     const uint8_t *levels, int *cost_low, int limits, int hr_level_avg,
     int *hr_level) {
@@ -2648,9 +2449,16 @@ static AVM_FORCE_INLINE int get_two_coeff_cost_simple(
       }
     }
   }
-  diff += (abs_qc == 1) ? av2_cost_literal(1) : 0;
+  const int row = ci >> bwl;
+  const int col = ci - (row << bwl);
+  const bool dc_hor = (col == 0) && tx_class == TX_CLASS_HORIZ;
+  const bool dc_ver = (row == 0) && tx_class == TX_CLASS_VERT;
+  const int sign_cost = (dc_hor || dc_ver)
+                            ? txb_costs->dc_sign_cost[0][0][qc < 0 ? 1 : 0]
+                            : av2_cost_literal(1);
+  diff += (abs_qc == 1) ? sign_cost : 0;
   if (abs_qc) {
-    cost += av2_cost_literal(1);
+    cost += sign_cost;
     if (plane > 0) {
       if (limits) {
         if (abs_qc > LF_NUM_BASE_LEVELS) {
@@ -2741,11 +2549,10 @@ static INLINE int get_coeff_cost_fsc(int is_first, int pos, tran_low_t abs_qc,
   return cost;
 }
 
-static INLINE int get_coeff_cost_eob(int ci, tran_low_t abs_qc, int sign,
-                                     int coeff_ctx, int dc_sign_ctx,
-                                     const LV_MAP_COEFF_COST *txb_costs,
-                                     int bwl, TX_CLASS tx_class,
-                                     int32_t *tmp_sign, int plane) {
+static AVM_FORCE_INLINE int get_coeff_cost_eob(
+    int ci, tran_low_t abs_qc, int sign, int coeff_ctx, int dc_sign_ctx,
+    const LV_MAP_COEFF_COST *txb_costs, int bwl, TX_CLASS tx_class,
+    int32_t *tmp_sign, int plane) {
   int cost = 0;
   const int row = ci >> bwl;
   const int col = ci - (row << bwl);
@@ -2764,10 +2571,13 @@ static INLINE int get_coeff_cost_eob(int ci, tran_low_t abs_qc, int sign,
     const bool dc_hor = (col == 0) && tx_class == TX_CLASS_HORIZ;
     const bool dc_ver = (row == 0) && tx_class == TX_CLASS_VERT;
     if (dc_2dtx || dc_hor || dc_ver) {
+      // The dc_sign context is only used for the 2D DC coefficient (scan
+      // index 0). The first column / row of 1D transforms uses context 0.
+      const int sign_ctx = dc_2dtx ? dc_sign_ctx : 0;
       if (plane == AVM_PLANE_V)
-        cost += txb_costs->v_dc_sign_cost[tmp_sign[ci]][dc_sign_ctx][sign];
+        cost += txb_costs->v_dc_sign_cost[tmp_sign[ci]][sign_ctx][sign];
       else
-        cost += txb_costs->dc_sign_cost[dc_ph_group][dc_sign_ctx][sign];
+        cost += txb_costs->dc_sign_cost[dc_ph_group][sign_ctx][sign];
     } else {
       cost += av2_cost_literal(1);
     }
@@ -2810,7 +2620,7 @@ static INLINE int get_coeff_cost_eob(int ci, tran_low_t abs_qc, int sign,
   return cost;
 }
 
-static INLINE int get_coeff_cost_general(
+static AVM_FORCE_INLINE int get_coeff_cost_general(
     int is_last, int ci, tran_low_t abs_qc, int sign, int coeff_ctx,
     int dc_sign_ctx, const LV_MAP_COEFF_COST *txb_costs, int bwl,
     TX_CLASS tx_class, const uint8_t *levels, int32_t *tmp_sign, int plane,
@@ -2853,10 +2663,13 @@ static INLINE int get_coeff_cost_general(
     const bool dc_hor = (col == 0) && tx_class == TX_CLASS_HORIZ;
     const bool dc_ver = (row == 0) && tx_class == TX_CLASS_VERT;
     if (dc_2dtx || dc_hor || dc_ver) {
+      // The dc_sign context is only used for the 2D DC coefficient (scan
+      // index 0). The first column / row of 1D transforms uses context 0.
+      const int sign_ctx = dc_2dtx ? dc_sign_ctx : 0;
       if (plane == AVM_PLANE_V)
-        cost += txb_costs->v_dc_sign_cost[tmp_sign[ci]][dc_sign_ctx][sign];
+        cost += txb_costs->v_dc_sign_cost[tmp_sign[ci]][sign_ctx][sign];
       else
-        cost += txb_costs->dc_sign_cost[dc_ph_group][dc_sign_ctx][sign];
+        cost += txb_costs->dc_sign_cost[dc_ph_group][sign_ctx][sign];
     } else {
       cost += av2_cost_literal(1);
     }
@@ -3133,7 +2946,7 @@ static AVM_FORCE_INLINE void update_coeff_simple(
     const tran_low_t abs_dqc = abs(dqcoeff[ci]);
     int rate_low = 0;
     const int rate = get_two_coeff_cost_simple(
-        plane, ci, abs_qc, coeff_ctx, txb_costs, bwl, tx_class, levels,
+        plane, ci, qc, abs_qc, coeff_ctx, txb_costs, bwl, tx_class, levels,
         &rate_low, limits, *hr_level_avg, &hr_level);
 
     if (abs_dqc < abs_tqc) {
@@ -3220,7 +3033,7 @@ static AVM_FORCE_INLINE void update_coeff_bob(
       dist_low = get_coeff_dist(tqc, dqc_low, shift) - dist0;
       rate_low =
           get_coeff_cost_fsc(0, pos, abs_qc_low, sign, coeff_ctx, txb_costs,
-                             bwl, levels, signs, *hr_level_avg, &hr_level);
+                             bwl, levels, signs, *hr_level_avg, &hr_level_low);
       rd_low = RDCOST(rdmult, *accu_rate + rate_low, *accu_dist + dist_low);
     }
     int lower_level_new_bob = 0;
@@ -3863,6 +3676,7 @@ int av2_optimize_fsc_block(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
             : 0));
   int64_t rdmult = av2_compute_rdmult_for_plane(
       x->rdmult, plane_rd_mult[is_inter][plane_type], xd->bd, rshift);
+  rdmult = av2_scale_resized_txb_rdmult(cpi, rdmult);
   uint8_t levels_buf[TX_PAD_2D];
   int8_t signs_buf[TX_PAD_2D];
   uint8_t *const levels = set_levels(levels_buf, width);
@@ -3991,9 +3805,11 @@ int av2_optimize_txb_new(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
       !xd->lossless[xd->mi[0]->segment_id] && plane == PLANE_TYPE_Y &&
       ph_allowed_tx_types[tx_type.primary_tx] && (eob > PHTHRESH);
   coeff_info *coef_info = x->coef_info;
-  for (int scan_idx = 0; scan_idx < eob; scan_idx++) {
-    coef_info[scan_idx].tunable = false;
-    coef_info[scan_idx].upround = false;
+  if (enable_parity_hiding) {
+    for (int scan_idx = 0; scan_idx < eob; scan_idx++) {
+      coef_info[scan_idx].tunable = false;
+      coef_info[scan_idx].upround = false;
+    }
   }
 
   const int rshift =
@@ -4008,6 +3824,7 @@ int av2_optimize_txb_new(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
             : 0));
   int64_t rdmult = av2_compute_rdmult_for_plane(
       x->rdmult, plane_rd_mult[is_inter][plane_type], xd->bd, rshift);
+  rdmult = av2_scale_resized_txb_rdmult(cpi, rdmult);
   uint8_t levels_buf[TX_PAD_2D];
   uint8_t *const levels = set_levels(levels_buf, width);
 
@@ -4422,7 +4239,6 @@ void av2_update_and_record_txb_skip_context(int plane, int block, int blk_row,
   tran_low_t *tcoeff;
   MB_MODE_INFO *mbmi = xd->mi[0];
   int is_inter = is_inter_block(mbmi, xd->tree_type);
-  assert(args->dry_run != DRY_RUN_COSTCOEFFS);
   if (args->dry_run == OUTPUT_ENABLED) {
     TXB_CTX txb_ctx;
     get_txb_ctx(plane_bsize, tx_size, plane,
@@ -4615,7 +4431,6 @@ void av2_update_and_record_txb_context(int plane, int block, int blk_row,
   }
   const SCAN_ORDER *const scan_order = get_scan(tx_size, tx_type.primary_tx);
   tran_low_t *tcoeff;
-  assert(args->dry_run != DRY_RUN_COSTCOEFFS);
   if (args->dry_run == OUTPUT_ENABLED) {
     MB_MODE_INFO *mbmi = xd->mi[0];
     TXB_CTX txb_ctx;

@@ -18,11 +18,13 @@
 #include "av2/encoder/encodemb.h"
 #include "av2/encoder/encoder.h"
 
-#define FEATURE_SIZE_SMS_SPLIT_FAST 6
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define FEATURE_SIZE_SMS_SPLIT 17
 #define FEATURE_SIZE_SMS_PRUNE_PART 25
 #define FEATURE_SIZE_SMS_TERM_NONE 28
-#define FEATURE_SIZE_FP_SMS_TERM_NONE 20
 #define FEATURE_SIZE_MAX_MIN_PART_PRED 13
 #define MAX_NUM_CLASSES_MAX_MIN_PART_PRED 4
 
@@ -186,6 +188,22 @@ static INLINE void set_offsets_for_motion_search(const AV2_COMP *const cpi,
   av2_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes, NULL);
 }
 
+// Returns non-zero when any simple-motion-search pruning feature is enabled on
+// the current (non-intra-only) frame with recursive RD partition search. Both
+// the per-SB SMS tree reset in init_encode_rd_sb() and SMS consumers (e.g.
+// partition_et) must agree on this predicate so stale inter-frame SMS flags
+// never leak across superblocks or into subsequent keyframes.
+static AVM_INLINE int av2_use_simple_motion_search(const AV2_COMP *cpi) {
+  const PARTITION_SPEED_FEATURES *const part_sf = &cpi->sf.part_sf;
+  return !frame_is_intra_only(&cpi->common) &&
+         part_sf->partition_search_type == SEARCH_PARTITION &&
+         !cpi->partition_search_skippable_frame &&
+         (part_sf->simple_motion_search_split ||
+          part_sf->simple_motion_search_early_term_none ||
+          part_sf->ml_early_term_after_part_split_level ||
+          part_sf->sms_unified_prune_horz || part_sf->sms_unified_prune_vert);
+}
+
 static INLINE void init_simple_motion_search_mvs(
     SIMPLE_MOTION_DATA_TREE *sms_tree) {
   av2_zero(sms_tree->start_mvs);
@@ -207,37 +225,28 @@ PARTITION_TYPE av2_get_prev_partition(MACROBLOCK *x, int mi_row, int mi_col,
                                       BLOCK_SIZE bsize, BLOCK_SIZE sb_size,
                                       int8_t region_type);
 
-static INLINE void av2_init_sms_data_bufs(SimpleMotionDataBufs *data_bufs) {
-  memset(data_bufs, 0, sizeof(*data_bufs));
+// Clears the fields of an entry that must not cross the boundary between the
+// two passes of the fast two-pass partition search.
+static INLINE void av2_clear_sms_cross_pass_fields(SimpleMotionData *entry) {
+  av2_zero(entry->mode_cache);
+  entry->has_prev_partition = 0;
+  entry->prev_partition = (PARTITION_TYPE)0;
+  entry->has_prev_rd_bound = false;
+  entry->prev_rd_bound_is_found = false;
+  entry->prev_rd_bound = 0;
 }
 
-// Boundary reset between the two passes of the fast two-pass partition search.
-// Preserves the motion-search results (MVs, sse/var, rate/dist/rdcost,
-// start_mv_list, ref_frame, rdmult, and ML residual stats -- all pass-invariant
-// functions of source + reference + geometry) so the wet pass reuses them, and
-// clears only what must not cross the pass boundary (mode_cache, old_sms,
-// prev_partition).
+// Starts a new generation; each entry is cleared lazily on its next access.
+static INLINE void av2_init_sms_data_bufs(SimpleMotionDataBufs *data_bufs) {
+  ++data_bufs->cur_gen;
+}
+
+// Boundary reset between the two passes of the fast two-pass partition search;
+// keeps the reusable motion-search results.
 static INLINE void av2_reset_sms_cross_pass_state(
     SimpleMotionDataBufs *data_bufs) {
-  static_assert(sizeof(SimpleMotionDataBufs) % sizeof(SimpleMotionData) == 0,
-                "SimpleMotionDataBufs must hold a whole number of entries");
-  SimpleMotionData *const entries = (SimpleMotionData *)data_bufs;
-  const size_t num_entries = sizeof(*data_bufs) / sizeof(SimpleMotionData);
-  for (size_t i = 0; i < num_entries; i++) {
-    SimpleMotionData *const entry = &entries[i];
-    av2_zero(entry->mode_cache);
-    entry->old_sms = NULL;
-    entry->has_prev_partition = 0;
-    entry->prev_partition = (PARTITION_TYPE)0;
-  }
+  ++data_bufs->cur_xgen;
 }
-
-struct PartitionSearchState;
-void av2_gather_erp_rect_features(
-    float *ml_features, AV2_COMP *cpi, MACROBLOCK *x, const TileInfo *tile_info,
-    const PC_TREE *pc_tree,
-    const struct PartitionSearchState *part_search_state, int64_t part_none_rd,
-    const int (*mi_pos_rect)[SUB_PARTITIONS_RECT][2]);
 
 static INLINE int is_full_sb(const CommonModeInfoParams *const mi_params,
                              int mi_row, int mi_col, BLOCK_SIZE sb_size) {
@@ -267,4 +276,9 @@ static INLINE int use_auto_max_partition(const AV2_COMP *const cpi,
              KFFLT_OVERLAY_UPDATE &&
          cpi->gf_group.update_type[cpi->gf_group.index] != INTNL_OVERLAY_UPDATE;
 }
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
 #endif  // AVM_AV2_ENCODER_PARTITION_STRATEGY_H_

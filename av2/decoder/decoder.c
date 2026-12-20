@@ -133,6 +133,7 @@ static void dec_free_mi(CommonModeInfoParams *mi_params) {
   avm_free(mi_params->submi_grid_base);
   mi_params->submi_grid_base = NULL;
   mi_params->mi_alloc_size = 0;
+  mi_params->mi_grid_size = 0;
   avm_free(mi_params->tx_type_map);
   mi_params->tx_type_map = NULL;
   avm_free(mi_params->cctx_type_map);
@@ -462,6 +463,9 @@ void av2_decoder_remove(AV2Decoder *pbi) {
   dec_free_tip_ref_frame(&pbi->common);
 
   free_bru_info(&pbi->common);
+  gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
+  avm_free(pbi->gdf_rows);
+  avm_free(pbi->gdf_jobs);
   av2_dec_free_cb_buf(pbi);
 #if CONFIG_ACCOUNTING
   avm_accounting_clear(&pbi->accounting);
@@ -946,9 +950,10 @@ int av2_receive_compressed_data(AV2Decoder *pbi, size_t size,
 
   avm_clear_system_state();
   if (cm->seg.enabled) {
-    if (cm->prev_frame && (cm->mi_params.mi_rows == cm->prev_frame->mi_rows) &&
-        (cm->mi_params.mi_cols == cm->prev_frame->mi_cols)) {
-      cm->last_frame_seg_map = cm->prev_frame->seg_map;
+    const RefCntBuffer *const prev_frame = cm->prev_frame;
+    if (prev_frame && (cm->mi_params.mi_rows == prev_frame->mi_rows) &&
+        (cm->mi_params.mi_cols == prev_frame->mi_cols)) {
+      cm->last_frame_seg_map = prev_frame->seg_map;
     } else {
       cm->last_frame_seg_map = NULL;
     }

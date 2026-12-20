@@ -782,6 +782,29 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
   if (xd->lossless[mbmi->segment_id]) {
     dpcm_uv_loop_num = 2;  // dpcm is only applied for lossless mode
   }
+  const MB_MODE_INFO *const cached_mode = get_reusable_intra_mode_cache(
+      x, cpi->sf.intra_sf.reuse_intra_mode_cache_on_revisit);
+  const bool reuse_cached_uv =
+      cached_mode != NULL && xd->tree_type == SHARED_PART;
+  // Rank the modes with CCTX_NONE only and run the CCTX search for the winner
+  // alone. Not needed when the CCTX search is already skipped in the dry pass
+  // or when CCTX is not applicable.
+  const bool rank_without_cctx =
+      cpi->sf.intra_sf.uv_mode_rank_skip_cctx &&
+      !xd->lossless[mbmi->segment_id] && is_cctx_allowed(cm, xd) &&
+      !(x->apply_dry_pass_shortcuts && cpi->sf.tx_sf.disable_cctx_dry_pass);
+  // True if the RD stats of 'best_mbmi' were obtained with the CCTX search.
+  bool best_has_cctx_search = !rank_without_cctx;
+  // Mode cost (excluding the token rate) of 'best_mbmi'.
+  int best_mode_cost = 0;
+  // The later chroma searches of a block (in av2_handle_intra_mode()) reuse
+  // the explicit CfL alpha and the best MHCCP direction of its first search.
+  const int reuse_cfl_search =
+      mode_rd_info_uv != NULL && !xd->lossless[mbmi->segment_id]
+          ? cpi->sf.intra_sf.reuse_uv_cfl_search
+          : 0;
+  int64_t best_mhccp_rd = INT64_MAX;
+  int best_mhccp_dir = -1;
   for (int dpcm_uv_index = 0; dpcm_uv_index < dpcm_uv_loop_num;
        ++dpcm_uv_index) {
     mbmi->use_dpcm_uv = dpcm_uv_index;
@@ -797,6 +820,8 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
         if (best_uv_mode_idx == -1) continue;
         mode_idx = best_uv_mode_idx;
       }
+      // The re-evaluation of the best mode always includes the CCTX search.
+      x->skip_cctx_search = rank_without_cctx && !is_reevaluation;
       if (!xd->lossless[mbmi->segment_id] && dpcm_uv_index > 0) {
         continue;
       }
@@ -836,6 +861,16 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
       else
         mbmi->angle_delta[PLANE_TYPE_UV] = 0;
       UV_PREDICTION_MODE mode = mbmi->uv_mode;
+      if (reuse_cached_uv && !is_reevaluation && mode != cached_mode->uv_mode &&
+          mode != UV_DC_PRED) {
+        continue;
+      }
+      if (reuse_cfl_search >= 2 && !is_reevaluation &&
+          mode_rd_info_uv->mhccp_dir_stored && mode == UV_CFL_PRED &&
+          mbmi->cfl_idx == CFL_MULTI_PARAM &&
+          mbmi->mh_dir != mode_rd_info_uv->mhccp_dir) {
+        continue;
+      }
       if (dpcm_uv_index > 0 && ((mode != V_PRED && mode != H_PRED))) {
         continue;
       }
@@ -878,8 +913,23 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
 
         if (mbmi->cfl_idx == CFL_MULTI_PARAM && !is_mhccp_allowed(cm, xd))
           continue;
-        if (mbmi->cfl_idx == 0)
-          cfl_alpha_rate = cfl_rd_pick_alpha(x, cpi, best_rd);
+        if (mbmi->cfl_idx == 0) {
+          if (reuse_cfl_search && !is_reevaluation &&
+              mode_rd_info_uv->cfl_alpha_stored) {
+            mbmi->cfl_alpha_idx = mode_rd_info_uv->cfl_alpha_idx;
+            mbmi->cfl_alpha_signs = mode_rd_info_uv->cfl_alpha_signs;
+            cfl_alpha_rate = mode_rd_info_uv->cfl_alpha_rate;
+          } else {
+            cfl_alpha_rate = cfl_rd_pick_alpha(x, cpi, best_rd);
+            if (reuse_cfl_search && !is_reevaluation &&
+                cfl_alpha_rate != INT_MAX) {
+              mode_rd_info_uv->cfl_alpha_stored = true;
+              mode_rd_info_uv->cfl_alpha_idx = mbmi->cfl_alpha_idx;
+              mode_rd_info_uv->cfl_alpha_signs = mbmi->cfl_alpha_signs;
+              mode_rd_info_uv->cfl_alpha_rate = cfl_alpha_rate;
+            }
+          }
+        }
         if (is_mhccp_allowed(cm, xd)) {
           if (intra_mode_cfg->enable_cfl_intra)
             cfl_idx_rate +=
@@ -933,6 +983,11 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
                is_mhccp_allowed(cm, xd));
       }
       this_rd = RDCOST(x->rdmult, this_rate, tokenonly_rd_stats.dist);
+      if (mode == UV_CFL_PRED && mbmi->cfl_idx == CFL_MULTI_PARAM &&
+          !is_reevaluation && this_rd < best_mhccp_rd) {
+        best_mhccp_rd = this_rd;
+        best_mhccp_dir = mbmi->mh_dir;
+      }
 
       if (this_rd < best_rd || is_reevaluation) {
         // When the RDCost retrieved using the fetched UV mode information, the
@@ -944,6 +999,8 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
         // map across the chroma modes.
         av2_copy_array(tmp_cctx_type_map, xd->cctx_type_map,
                        ctx->num_4x4_blk_chroma);
+        best_mode_cost = mode_cost;
+        best_has_cctx_search = !x->skip_cctx_search;
         best_rd = this_rd;
         *rate = this_rate;
         *rate_tokenonly = tokenonly_rd_stats.rate;
@@ -955,6 +1012,29 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
       if (is_reevaluation) break;
     }
   }
+  x->skip_cctx_search = false;
+  if (reuse_cfl_search >= 2 && !mode_rd_info_uv->mhccp_dir_stored &&
+      best_mhccp_dir >= 0) {
+    mode_rd_info_uv->mhccp_dir_stored = true;
+    mode_rd_info_uv->mhccp_dir = (uint8_t)best_mhccp_dir;
+  }
+
+  if (!best_has_cctx_search && best_rd < INT64_MAX) {
+    // Run the CCTX search for the winning mode. If it fails to produce a valid
+    // result, keep the CCTX_NONE result and its (all CCTX_NONE) cctx map.
+    *mbmi = best_mbmi;
+    RD_STATS cctx_rd_stats;
+    if (av2_txfm_uvrd(cpi, x, &cctx_rd_stats, INT64_MAX)) {
+      const int this_rate = cctx_rd_stats.rate + best_mode_cost;
+      best_rd = RDCOST(x->rdmult, this_rate, cctx_rd_stats.dist);
+      av2_copy_array(tmp_cctx_type_map, xd->cctx_type_map,
+                     ctx->num_4x4_blk_chroma);
+      *rate = this_rate;
+      *rate_tokenonly = cctx_rd_stats.rate;
+      *distortion = cctx_rd_stats.dist;
+      *skippable = cctx_rd_stats.skip_txfm;
+    }
+  }
 
   *mbmi = best_mbmi;
   // Copy back the best cross-chroma txfm type (tmp_cctx_type_map)
@@ -963,18 +1043,6 @@ int64_t av2_rd_pick_intra_sbuv_mode(const AV2_COMP *const cpi, MACROBLOCK *x,
   // Make sure we actually chose a mode
   assert(best_rd < INT64_MAX);
   return best_rd;
-}
-
-// Shared palette-mode gate used at the several palette-search entry points.
-static AVM_INLINE bool should_try_palette(const AV2_COMP *const cpi,
-                                          const MB_MODE_INFO *const mbmi,
-                                          int plane_type) {
-  const FeatureFlags *const features = &cpi->common.features;
-  return cpi->oxcf.tool_cfg.enable_palette &&
-         !(cpi->sf.intra_sf.disable_palette &&
-           !features->is_scc_content_by_detector) &&
-         av2_allow_palette(plane_type, features->allow_screen_content_tools,
-                           mbmi->sb_type[PLANE_TYPE_Y]);
 }
 
 // Searches palette mode for luma channel in inter frame.
@@ -991,9 +1059,10 @@ int av2_search_palette_mode(IntraModeSearchState *intra_search_state,
   MB_MODE_INFO *const mbmi = x->e_mbd.mi[0];
 
   // Only try palette mode when the best mode so far is an intra mode.
-  int search_palette_mode = should_try_palette(cpi, mbmi, PLANE_TYPE_Y) &&
-                            !is_inter_mode(best_mbmode->mode) &&
-                            rd_cost->rate < INT_MAX;
+  int search_palette_mode =
+      av2_allow_palette(PLANE_TYPE_Y, cpi->sf.intra_sf.allow_palette_luma,
+                        mbmi->sb_type[PLANE_TYPE_Y]) &&
+      !is_inter_mode(best_mbmode->mode) && rd_cost->rate < INT_MAX;
   const MB_MODE_INFO *cached_mode = x->inter_mode_cache[0];
   if (should_reuse_mode(x, REUSE_INTRA_MODE_IN_INTERFRAME_FLAG) &&
       cached_mode &&
@@ -1079,7 +1148,6 @@ int av2_search_palette_mode(IntraModeSearchState *intra_search_state,
         intra_search_state->best_dpcm_uv_index = mbmi->use_dpcm_uv;
         intra_search_state->best_dpcm_uv_dir = mbmi->dpcm_mode_uv;
       }
-      intra_search_state->pmi_uv = *pmi;
       intra_search_state->uv_angle_delta = mbmi->angle_delta[PLANE_TYPE_UV];
     }
 
@@ -1089,12 +1157,6 @@ int av2_search_palette_mode(IntraModeSearchState *intra_search_state,
     if (xd->lossless[mbmi->segment_id]) {
       mbmi->use_dpcm_uv = intra_search_state->best_dpcm_uv_index;
       mbmi->dpcm_mode_uv = intra_search_state->best_dpcm_uv_dir;
-    }
-    pmi->palette_size[1] = intra_search_state->pmi_uv.palette_size[1];
-    if (pmi->palette_size[1] > 0) {
-      memcpy(pmi->palette_colors + PALETTE_MAX_SIZE,
-             intra_search_state->pmi_uv.palette_colors + PALETTE_MAX_SIZE,
-             2 * PALETTE_MAX_SIZE * sizeof(pmi->palette_colors[0]));
     }
     mbmi->angle_delta[PLANE_TYPE_UV] = intra_search_state->uv_angle_delta;
     skippable = skippable && intra_search_state->skip_uvs;
@@ -1185,6 +1247,21 @@ static AVM_INLINE int intra_block_yrd(const AV2_COMP *const cpi, MACROBLOCK *x,
   return 0;
 }
 
+// Uniform tx search right after intra_model_yrd() for the same mode: its
+// first transform block reuses the luma prediction the model left in dst.
+static AVM_INLINE void pick_uniform_tx_yrd_after_model(const AV2_COMP *cpi,
+                                                       MACROBLOCK *x,
+                                                       RD_STATS *rd_stats,
+                                                       BLOCK_SIZE bsize,
+                                                       int64_t ref_best_rd) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  x->intra_y_pred_ready = !xd->lossless[xd->mi[0]->segment_id];
+  x->intra_y_pred_tx =
+      tx_size_from_tx_mode(bsize, x->txfm_search_params.tx_mode_search_type);
+  av2_pick_uniform_tx_size_type_yrd(cpi, x, rd_stats, bsize, ref_best_rd);
+  x->intra_y_pred_ready = 0;
+}
+
 /*!\brief Prune a DIP mode candidate based on model RD cost.
  *
  * \ingroup intra_mode_search
@@ -1268,8 +1345,13 @@ static INLINE void handle_intra_dip_mode(
         continue;
       }
 
-      av2_pick_uniform_tx_size_type_yrd(cpi, x, &rd_stats_y_iml, bsize,
+      // Without the speed feature no model ran, so dst holds no prediction.
+      if (cpi->sf.intra_sf.include_dip_for_top_n_model_rd_pruning)
+        pick_uniform_tx_yrd_after_model(cpi, x, &rd_stats_y_iml, bsize,
                                         best_rd);
+      else
+        av2_pick_uniform_tx_size_type_yrd(cpi, x, &rd_stats_y_iml, bsize,
+                                          best_rd);
 
       if (rd_stats_y_iml.rate == INT_MAX) continue;
       const int this_rate_tmp =
@@ -1434,7 +1516,7 @@ int64_t av2_handle_intra_mode(IntraModeSearchState *intra_search_state,
     intra_search_state->mrl0_dir_mode_survived[mbmi->mode] = 1;
   av2_init_rd_stats(rd_stats_y);
   x->prune_tx_partition = 0;
-  av2_pick_uniform_tx_size_type_yrd(cpi, x, rd_stats_y, bsize, best_rd);
+  pick_uniform_tx_yrd_after_model(cpi, x, rd_stats_y, bsize, best_rd);
 
   if (mode == DC_PRED && xd->tree_type != CHROMA_PART &&
       av2_intra_dip_allowed_bsize(cm, bsize)) {
@@ -1462,8 +1544,6 @@ int64_t av2_handle_intra_mode(IntraModeSearchState *intra_search_state,
   av2_init_rd_stats(rd_stats_uv);
   const int num_planes = av2_num_planes(cm);
   if (num_planes > 1) {
-    PALETTE_MODE_INFO *const pmi = &mbmi->palette_mode_info;
-    const int try_palette = should_try_palette(cpi, mbmi, PLANE_TYPE_UV);
     // If no good uv-predictor had been found, search for it.
     const int rate_y = rd_stats_y->rate;
     const int64_t rdy =
@@ -1472,17 +1552,34 @@ int64_t av2_handle_intra_mode(IntraModeSearchState *intra_search_state,
       intra_search_state->skip_intra_modes = 1;
       return INT64_MAX;
     }
+    // Skip the chroma search of this candidate, but not the later ones, when
+    // its luma RD alone, or plus a share of the smallest chroma RD of the
+    // earlier chroma searches in this DPCM / FSC loop, exceeds the best RD.
+    const int uv_rd_alpha16 = sf->intra_sf.uv_search_rd_bound_alpha16;
+    if (best_rd < (INT64_MAX / 2)) {
+      if (sf->intra_sf.uv_search_luma_bound && rdy > best_rd) return INT64_MAX;
+      if (uv_rd_alpha16 > 0 && mode_rd_info_uv->min_uv_rd != INT64_MAX &&
+          rdy + ((mode_rd_info_uv->min_uv_rd * uv_rd_alpha16) >> 4) > best_rd)
+        return INT64_MAX;
+    }
     av2_rd_pick_intra_sbuv_mode(
         cpi, x, &intra_search_state->rate_uv_intra,
         &intra_search_state->rate_uv_tokenonly, &intra_search_state->dist_uvs,
         &intra_search_state->skip_uvs, ctx, bsize,
         sf->intra_sf.reuse_uv_mode_rd_info ? mode_rd_info_uv : NULL);
+    if (uv_rd_alpha16 > 0 && xd->is_chroma_ref &&
+        intra_search_state->rate_uv_intra != INT_MAX) {
+      const int64_t this_uv_rd =
+          RDCOST(x->rdmult, intra_search_state->rate_uv_intra,
+                 intra_search_state->dist_uvs);
+      if (this_uv_rd < mode_rd_info_uv->min_uv_rd)
+        mode_rd_info_uv->min_uv_rd = this_uv_rd;
+    }
     intra_search_state->mode_uv = mbmi->uv_mode;
     if (xd->lossless[mbmi->segment_id]) {
       intra_search_state->best_dpcm_uv_index = mbmi->use_dpcm_uv;
       intra_search_state->best_dpcm_uv_dir = mbmi->dpcm_mode_uv;
     }
-    if (try_palette) intra_search_state->pmi_uv = *pmi;
     intra_search_state->uv_angle_delta = mbmi->angle_delta[PLANE_TYPE_UV];
 
     intra_search_state->uv_mode_idx = mbmi->uv_mode_idx;
@@ -1510,12 +1607,6 @@ int64_t av2_handle_intra_mode(IntraModeSearchState *intra_search_state,
       mbmi->dpcm_mode_uv = intra_search_state->best_dpcm_uv_dir;
     }
     mbmi->uv_mode_idx = intra_search_state->uv_mode_idx;
-    if (try_palette) {
-      pmi->palette_size[1] = intra_search_state->pmi_uv.palette_size[1];
-      memcpy(pmi->palette_colors + PALETTE_MAX_SIZE,
-             intra_search_state->pmi_uv.palette_colors + PALETTE_MAX_SIZE,
-             2 * PALETTE_MAX_SIZE * sizeof(pmi->palette_colors[0]));
-    }
     mbmi->angle_delta[PLANE_TYPE_UV] = intra_search_state->uv_angle_delta;
   }
 
@@ -1849,7 +1940,7 @@ static AVM_INLINE void refine_winner_intra_mode_tx(
 
     for (int mode_idx = 0; mode_idx < x->winner_mode_count; ++mode_idx) {
       *mbmi = x->winner_mode_stats[mode_idx].mbmi;
-      if (is_winner_mode_processing_enabled(cpi, mbmi, mbmi->mode)) {
+      if (is_winner_mode_processing_enabled(cpi, mbmi)) {
         // Restore color_map of palette mode before winner mode processing.
         restore_palette_color_map(
             xd, bsize, mbmi, x->winner_mode_stats[mode_idx].color_index_map,
@@ -1869,7 +1960,7 @@ static AVM_INLINE void refine_winner_intra_mode_tx(
         xd, bsize, best_mbmi,
         x->winner_mode_stats[best_mode_idx].color_index_map, ctx);
   } else {
-    if (is_winner_mode_processing_enabled(cpi, mbmi, best_mbmi->mode)) {
+    if (is_winner_mode_processing_enabled(cpi, mbmi)) {
       // Set params for winner mode evaluation.
       set_mode_eval_params(cpi, x, WINNER_MODE_EVAL);
       *mbmi = *best_mbmi;
@@ -1913,7 +2004,9 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
   // this function.
   int beat_best_rd = 0;
   PALETTE_MODE_INFO *const pmi = &mbmi->palette_mode_info;
-  const bool try_palette = should_try_palette(cpi, mbmi, PLANE_TYPE_Y);
+  const bool try_palette =
+      av2_allow_palette(PLANE_TYPE_Y, cpi->sf.intra_sf.allow_palette_luma,
+                        mbmi->sb_type[PLANE_TYPE_Y]);
   uint8_t *best_palette_color_map =
       try_palette ? x->palette_buffer->best_palette_color_map : NULL;
   const int context = get_y_mode_idx_ctx(xd);
@@ -1944,9 +2037,18 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
   av2_reset_winner_mode_stats(x);
   x->winner_mode_count = 0;
   mbmi->dpcm_mode_y = 0;
+  const bool intra_dry_pass =
+      frame_is_intra_only(cm) && x->apply_dry_pass_shortcuts;
+
+  const MB_MODE_INFO *const cached_mode = get_reusable_intra_mode_cache(
+      x, cpi->sf.intra_sf.reuse_intra_mode_cache_on_revisit);
+  const bool reuse_cached_intra = cached_mode != NULL;
 
   //  Searches the intra-modes except for intrabc, palette, and filter_intra.
-  const int fsc_loop_num = allow_fsc_intra(cm, bsize, mbmi) ? FSC_MODES : 1;
+  const bool try_fsc = !intra_dry_pass && allow_fsc_intra(cm, bsize, mbmi) &&
+                       !(reuse_cached_intra &&
+                         !cached_mode->fsc_mode[xd->tree_type == CHROMA_PART]);
+  const int fsc_loop_num = try_fsc ? FSC_MODES : 1;
 
   for (int fsc_mode = 0; fsc_mode < fsc_loop_num; ++fsc_mode) {
     if (fsc_mode == 1 && !beat_best_rd) break;
@@ -1959,13 +2061,13 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
       top_intra_model_rd[i] = INT64_MAX;
     }
     x->prune_tx_partition = 1;
-    for (int i = 0; i < TOP_TX_PART_COUNT; ++i) {
-      x->top_tx_part_rd[i] = INT64_MAX;
-    }
+    av2_init_top_tx_part_rd(x->top_tx_part_rd[0], TOP_TX_PART_COUNT);
 
     const uint8_t enable_mrls_flag = cm->seq_params.enable_mrls;
     int mrl_loop_num;
-    if (fsc_mode) {
+    if (intra_dry_pass) {
+      mrl_loop_num = 1;
+    } else if (fsc_mode) {
       mrl_loop_num = (enable_mrls_flag && best_mbmi.mrl_index) ? 2 : 1;
     } else {
       mrl_loop_num = enable_mrls_flag ? MRL_LINE_NUMBER : 1;
@@ -1979,6 +2081,9 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
       for (int mrl_iter = 0; mrl_iter < mrl_loop_num; ++mrl_iter) {
         const int mrl_idx =
             (fsc_mode && mrl_iter > 0) ? best_mbmi.mrl_index : mrl_iter;
+        if (reuse_cached_intra && mrl_idx != cached_mode->mrl_index &&
+            mrl_idx != 0)
+          continue;
         mbmi->mrl_index = mrl_idx;
         const int ml_mrl_loop_num = mrl_idx ? 2 : 1;
         for (int ml_mrl_iter = 0; ml_mrl_iter < ml_mrl_loop_num;
@@ -1995,6 +2100,17 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
             // The below function changes the mbmi->mode based on the mode_idx.
             av2_set_y_mode_and_delta_angle(mbmi->joint_y_mode_delta_angle,
                                            mbmi);
+            if (reuse_cached_intra) {
+              if (mbmi->mode != cached_mode->mode && mbmi->mode != DC_PRED) {
+                continue;
+              }
+              if (mbmi->mode == cached_mode->mode &&
+                  mbmi->angle_delta[PLANE_TYPE_Y] !=
+                      cached_mode->angle_delta[PLANE_TYPE_Y] &&
+                  mbmi->angle_delta[PLANE_TYPE_Y] != 0) {
+                continue;
+              }
+            }
             // During FSC search, prune secondary directional modes that differ
             // in angle delta from the best non-FSC mode.
             if (fsc_mode && (mbmi->y_mode_idx >= FIRST_MODE_COUNT &&
@@ -2059,8 +2175,8 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
               g_iprof.survived++;
               avm_usec_timer_start(&g_itimer);
             }
-            av2_pick_uniform_tx_size_type_yrd(cpi, x, &this_rd_stats, bsize,
-                                              best_rd_so_far);
+            pick_uniform_tx_yrd_after_model(cpi, x, &this_rd_stats, bsize,
+                                            best_rd_so_far);
             if (iprof) g_iprof.tx_us += intra_prof_mark();
             int this_rate_tokenonly = this_rd_stats.rate;
             const int64_t this_distortion = this_rd_stats.dist;
@@ -2166,7 +2282,9 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
   // Searches palette.
   int mode_cost = mode_costs->y_primary_flag_cost[DC_PRED];
   mode_cost += mode_costs->y_mode_idx_costs[context][DC_PRED];
-  if (try_palette) {
+  if (try_palette && !intra_dry_pass &&
+      !(reuse_cached_intra &&
+        cached_mode->palette_mode_info.palette_size[PLANE_TYPE_Y] == 0)) {
     av2_rd_pick_palette_intra_sby(cpi, x, bsize, mode_cost, &best_mbmi,
                                   best_palette_color_map, &best_rd_so_far,
                                   &best_model_rd, rate, rate_tokenonly,
@@ -2175,8 +2293,10 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
   }
 
   // Try Intra ML prediction (within intra frame).
-  const bool try_intra_dip = !intra_sf->skip_intra_dip_search &&
-                             av2_intra_dip_allowed_bsize(cm, bsize);
+  const bool try_intra_dip =
+      !intra_dry_pass && !intra_sf->skip_intra_dip_search &&
+      av2_intra_dip_allowed_bsize(cm, bsize) &&
+      !(reuse_cached_intra && !cached_mode->use_intra_dip);
   if (try_intra_dip) {
     if (rd_pick_intra_dip_sby(cpi, td, x, rate, rate_tokenonly, distortion,
                               skippable, bsize, mode_cost, &best_rd_so_far,

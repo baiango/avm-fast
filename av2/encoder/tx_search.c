@@ -15,6 +15,7 @@
 #include "av2/common/reconintra.h"
 #include "av2/encoder/block.h"
 #include "av2/encoder/encodetxb.h"
+#include "av2/encoder/encodemb.h"
 #include "av2/encoder/hybrid_fwd_txfm.h"
 #include "av2/common/idct.h"
 #include "av2/encoder/model_rd.h"
@@ -200,7 +201,7 @@ static INLINE uint32_t get_block_residue_hash(MACROBLOCK *x, BLOCK_SIZE bsize) {
   const int cols = block_size_wide[bsize];
   const int16_t *diff = x->plane[0].src_diff;
   const uint32_t hash =
-      av2_get_crc32c_value(&x->txfm_search_info.mb_rd_record.crc_calculator,
+      av2_get_crc32c_value(&x->txfm_search_info.mb_rd_record->crc_calculator,
                            (uint8_t *)diff, 2 * rows * cols);
   return (hash << 5) + bsize;
 }
@@ -1067,21 +1068,28 @@ static INLINE void recon_intra(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
       int use_tcq =
           tcq_enable(cpi->common.features.tcq_mode,
                      xd->lossless[x->e_mbd.mi[0]->segment_id], plane, tx_class);
-      const int use_tcq_deadzone_boost =
-          use_tcq && quant_param_intra.use_optimize_b && !fsc_mode &&
-          cpi->sf.tx_sf.enable_adaptive_tcq_threshold &&
-          cm->quant_params.base_qindex <
-              cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
-      av2_xform_quant(use_tcq_deadzone_boost, cm, x, plane, block, blk_row,
-                      blk_col, plane_bsize, &txfm_param_intra,
-                      &quant_param_intra);
+      // When enable_trellis_deadzone_boost is set, the increased deadzone
+      // is applied for every trellis-quantized block, not only for TCQ.
+      int use_deadzone_boost = 0;
+      bool use_trellis_quant = quant_param_intra.use_optimize_b && !fsc_mode;
+      if (cpi->sf.tx_sf.enable_trellis_deadzone_boost &&
+          !xd->lossless[x->e_mbd.mi[0]->segment_id]) {
+        use_deadzone_boost = use_trellis_quant;
+      } else if (cpi->sf.tx_sf.enable_tcq_deadzone_boost &&
+                 !xd->lossless[x->e_mbd.mi[0]->segment_id]) {
+        use_deadzone_boost = use_tcq && use_trellis_quant &&
+                             cm->quant_params.base_qindex <
+                                 cpi->sf.tx_sf.adaptive_tcq_threshold_qidx;
+      }
+      av2_xform_quant(use_deadzone_boost, cm, x, plane, block, blk_row, blk_col,
+                      plane_bsize, &txfm_param_intra, &quant_param_intra);
 
       if (fsc_mode && quant_param_intra.use_optimize_b) {
         av2_optimize_fsc(cpi, x, plane, block, tx_size, best_tx_type, txb_ctx,
                          rate_cost);
       } else if (quant_param_intra.use_optimize_b) {
         av2_optimize_b(cpi, x, plane, block, tx_size, best_tx_type, cctx_type,
-                       txb_ctx, rate_cost);
+                       txb_ctx, rate_cost, cpi->sf.tx_sf.delay_trellis_start);
       } else {
         bool enable_parity_hiding =
             cm->features.allow_parity_hiding &&
@@ -1335,6 +1343,7 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   const uint16_t *dst_c2 = &pd_c2->dst.buf[dst_idx_c2];
   // p_c1->dqcoeff and p_c2->dqcoeff must remain unchanged here because the best
   // dqcoeff in the CCTX domain may be used in the search later.
+  // Past the four search_cctx_type buffers, which are live here.
   tran_low_t *tmp_dqcoeff_c1 =
       cctx_reserve(&cctx_scratch.tmp_dqcoeff[0], MAX_TX_SQUARE,
                    sizeof(tran_low_t), 32);
@@ -1386,36 +1395,6 @@ static INLINE int64_t joint_uv_dist_block_px_domain(const AV2_COMP *cpi,
   return 16 * (dist_c1 + dist_c2);
 }
 
-// pruning thresholds for prune_txk_type and prune_txk_type_separ
-static const int prune_factors[5] = { 200, 200, 120, 80, 40 };  // scale 1000
-static const int mul_factors[5] = { 80, 80, 70, 50, 30 };       // scale 100
-
-// R-D costs are sorted in ascending order.
-static INLINE void sort_rd(int64_t rds[], PRIMARY_TX_TYPE txk[], int len) {
-  int i, j, k;
-
-  for (i = 1; i <= len - 1; ++i) {
-    for (j = 0; j < i; ++j) {
-      if (rds[j] > rds[i]) {
-        int64_t temprd;
-        PRIMARY_TX_TYPE tempi;
-
-        temprd = rds[i];
-        tempi = txk[i];
-
-        for (k = i; k > j; k--) {
-          rds[k] = rds[k - 1];
-          txk[k] = txk[k - 1];
-        }
-
-        rds[j] = temprd;
-        txk[j] = tempi;
-        break;
-      }
-    }
-  }
-}
-
 static INLINE void dist_block_tx_domain(MACROBLOCK *x, int plane, int block,
                                         TX_SIZE tx_size, int64_t *out_dist,
                                         int64_t *out_sse) {
@@ -1436,205 +1415,6 @@ static INLINE void dist_block_tx_domain(MACROBLOCK *x, int plane, int block,
 
   *out_dist = RIGHT_SIGNED_SHIFT(*out_dist, shift);
   *out_sse = RIGHT_SIGNED_SHIFT(this_sse, shift);
-}
-
-uint16_t prune_txk_type_separ(
-    const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
-    int blk_row, int blk_col, BLOCK_SIZE plane_bsize, PRIMARY_TX_TYPE *txk_map,
-    uint16_t allowed_tx_mask, int prune_factor, const TXB_CTX *const txb_ctx,
-    int reduced_tx_set_used, int64_t ref_best_rd, int num_sel) {
-  const AV2_COMMON *cm = &cpi->common;
-
-  int idx;
-
-  int64_t rds_v[4];
-  int64_t rds_h[4];
-  PRIMARY_TX_TYPE idx_v[4] = { 0, 1, 2, 3 };
-  PRIMARY_TX_TYPE idx_h[4] = { 0, 1, 2, 3 };
-  int skip_v[4] = { 0 };
-  int skip_h[4] = { 0 };
-  const PRIMARY_TX_TYPE idx_map[PRIMARY_TX_TYPES] = {
-    DCT_DCT,      DCT_ADST,      DCT_FLIPADST,      V_DCT,
-    ADST_DCT,     ADST_ADST,     ADST_FLIPADST,     V_ADST,
-    FLIPADST_DCT, FLIPADST_ADST, FLIPADST_FLIPADST, V_FLIPADST,
-    H_DCT,        H_ADST,        H_FLIPADST,        IDTX
-  };
-
-  const int sel_pattern_v[16] = {
-    0, 0, 1, 1, 0, 2, 1, 2, 2, 0, 3, 1, 3, 2, 3, 3
-  };
-  const int sel_pattern_h[16] = {
-    0, 1, 0, 1, 2, 0, 2, 1, 2, 3, 0, 3, 1, 3, 2, 3
-  };
-
-  QUANT_PARAM quant_param;
-  TxfmParam txfm_param;
-  av2_setup_xform(cm, x, plane, tx_size,
-                  MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(DCT_DCT), CCTX_NONE,
-                  &txfm_param);
-  av2_setup_quant(tx_size, 1, AV2_XFORM_QUANT_B, cpi->oxcf.q_cfg.quant_b_adapt,
-                  &quant_param);
-  PRIMARY_TX_TYPE primary_tx_type;
-  // to ensure we can try ones even outside of ext_tx_set of current block
-  // this function should only be called for size < 16
-  assert(txsize_sqr_up_map[tx_size] <= TX_16X16);
-  txfm_param.tx_set_type = EXT_TX_SET_ALL16;
-
-  int rate_cost = 0;
-  int64_t dist = 0, sse = 0;
-  // evaluate horizontal with vertical DCT
-  for (idx = 0; idx < 4; ++idx) {
-    primary_tx_type = idx_map[idx];
-    txfm_param.primary_tx_type = primary_tx_type;
-    av2_xform_quant(0, cm, x, plane, block, blk_row, blk_col, plane_bsize,
-                    &txfm_param, &quant_param);
-    dist_block_tx_domain(x, plane, block, tx_size, &dist, &sse);
-
-    rate_cost = av2_cost_coeffs_txb_laplacian(
-        cm, x, plane, block, tx_size,
-        MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(primary_tx_type), CCTX_NONE, txb_ctx,
-        reduced_tx_set_used, 0);
-
-    rds_h[idx] = RDCOST(x->rdmult, rate_cost, dist);
-
-    if ((rds_h[idx] - (rds_h[idx] >> 2)) > ref_best_rd) {
-      skip_h[idx] = 1;
-    }
-  }
-  sort_rd(rds_h, idx_h, 4);
-  for (idx = 1; idx < 4; idx++) {
-    if (rds_h[idx] > rds_h[0] * 1.2) skip_h[idx_h[idx]] = 1;
-  }
-
-  if (skip_h[idx_h[0]]) return (uint16_t)0xFFFF;
-
-  // evaluate vertical with the best horizontal chosen
-  rds_v[0] = rds_h[0];
-  int start_v = 1, end_v = 4;
-  const PRIMARY_TX_TYPE *idx_map_v = idx_map + idx_h[0];
-
-  for (idx = start_v; idx < end_v; ++idx) {
-    primary_tx_type = idx_map_v[idx_v[idx] * 4];
-    txfm_param.primary_tx_type = primary_tx_type;
-    av2_xform_quant(0, cm, x, plane, block, blk_row, blk_col, plane_bsize,
-                    &txfm_param, &quant_param);
-
-    dist_block_tx_domain(x, plane, block, tx_size, &dist, &sse);
-
-    rate_cost = av2_cost_coeffs_txb_laplacian(
-        cm, x, plane, block, tx_size,
-        MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(primary_tx_type), CCTX_NONE, txb_ctx,
-        reduced_tx_set_used, 0);
-
-    rds_v[idx] = RDCOST(x->rdmult, rate_cost, dist);
-
-    if ((rds_v[idx] - (rds_v[idx] >> 2)) > ref_best_rd) {
-      skip_v[idx] = 1;
-    }
-  }
-  sort_rd(rds_v, idx_v, 4);
-  for (idx = 1; idx < 4; idx++) {
-    if (rds_v[idx] > rds_v[0] * 1.2) skip_v[idx_v[idx]] = 1;
-  }
-
-  // combine rd_h and rd_v to prune tx candidates
-  int i_v, i_h;
-  int64_t rds[16];
-  int num_cand = 0, last = PRIMARY_TX_TYPES - 1;
-
-  for (int i = 0; i < 16; i++) {
-    i_v = sel_pattern_v[i];
-    i_h = sel_pattern_h[i];
-    primary_tx_type = idx_map[idx_v[i_v] * 4 + idx_h[i_h]];
-    if (!(allowed_tx_mask & (1 << primary_tx_type)) || skip_h[idx_h[i_h]] ||
-        skip_v[idx_v[i_v]]) {
-      txk_map[last] = primary_tx_type;
-      last--;
-    } else {
-      txk_map[num_cand] = primary_tx_type;
-      rds[num_cand] = rds_v[i_v] + rds_h[i_h];
-      if (rds[num_cand] == 0) rds[num_cand] = 1;
-      num_cand++;
-    }
-  }
-  sort_rd(rds, txk_map, num_cand);
-
-  uint16_t prune = (uint16_t)(~(1 << txk_map[0]));
-  num_sel = AVMMIN(num_sel, num_cand);
-
-  for (int i = 1; i < num_sel; i++) {
-    int64_t factor = 1800 * (rds[i] - rds[0]) / (rds[0]);
-    if (factor < (int64_t)prune_factor)
-      prune &= ~(1 << txk_map[i]);
-    else
-      break;
-  }
-  return prune;
-}
-
-uint16_t prune_txk_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
-                        int block, TX_SIZE tx_size, int blk_row, int blk_col,
-                        BLOCK_SIZE plane_bsize, PRIMARY_TX_TYPE *txk_map,
-                        uint16_t allowed_tx_mask, int prune_factor,
-                        const TXB_CTX *const txb_ctx, int reduced_tx_set_used) {
-  const AV2_COMMON *cm = &cpi->common;
-  PRIMARY_TX_TYPE primary_tx_type;
-  int64_t rds[PRIMARY_TX_TYPES];
-
-  int num_cand = 0;
-  int last = PRIMARY_TX_TYPES - 1;
-
-  TxfmParam txfm_param;
-  QUANT_PARAM quant_param;
-  av2_setup_xform(cm, x, plane, tx_size,
-                  MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(DCT_DCT), CCTX_NONE,
-                  &txfm_param);
-  av2_setup_quant(tx_size, 1, AV2_XFORM_QUANT_B, cpi->oxcf.q_cfg.quant_b_adapt,
-                  &quant_param);
-
-  for (int idx = 0; idx < PRIMARY_TX_TYPES; idx++) {
-    primary_tx_type = idx;
-    int rate_cost = 0;
-    int64_t dist = 0, sse = 0;
-    if (!(allowed_tx_mask & (1 << primary_tx_type))) {
-      txk_map[last] = primary_tx_type;
-      last--;
-      continue;
-    }
-    txfm_param.primary_tx_type = primary_tx_type;
-
-    // do txfm and quantization
-    av2_xform_quant(0, cm, x, plane, block, blk_row, blk_col, plane_bsize,
-                    &txfm_param, &quant_param);
-    // estimate rate cost
-    rate_cost = av2_cost_coeffs_txb_laplacian(
-        cm, x, plane, block, tx_size,
-        MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(primary_tx_type), CCTX_NONE, txb_ctx,
-        reduced_tx_set_used, 0);
-    // tx domain dist
-    dist_block_tx_domain(x, plane, block, tx_size, &dist, &sse);
-
-    txk_map[num_cand] = primary_tx_type;
-    rds[num_cand] = RDCOST(x->rdmult, rate_cost, dist);
-    if (rds[num_cand] == 0) rds[num_cand] = 1;
-    num_cand++;
-  }
-
-  if (num_cand == 0) return (uint16_t)0xFFFF;
-
-  sort_rd(rds, txk_map, num_cand);
-  uint16_t prune = (uint16_t)(~(1 << txk_map[0]));
-
-  // 0 < prune_factor <= 1000 controls aggressiveness
-  int64_t factor = 0;
-  for (int idx = 1; idx < num_cand; idx++) {
-    factor = 1000 * (rds[idx] - rds[0]) / rds[0];
-    if (factor < (int64_t)prune_factor)
-      prune &= ~(1 << txk_map[idx]);
-    else
-      break;
-  }
-  return prune;
 }
 
 // These thresholds were calibrated to provide a certain number of TX types
@@ -1944,12 +1724,13 @@ static void prune_tx_2D(MACROBLOCK *x, BLOCK_SIZE bsize, TX_SIZE tx_size,
   *allowed_tx_mask = allow_bitmask;
 }
 
-static AVM_INLINE uint16_t
-get_tx_mask(const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block,
-            int blk_row, int blk_col, BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
-            const TXB_CTX *const txb_ctx, FAST_TX_SEARCH_MODE ftxs_mode,
-            int64_t ref_best_rd, int dc_only_blk,
-            PRIMARY_TX_TYPE *allowed_txk_types, PRIMARY_TX_TYPE *txk_map) {
+static AVM_INLINE uint16_t get_tx_mask(const AV2_COMP *cpi, MACROBLOCK *x,
+                                       int plane, int blk_row, int blk_col,
+                                       BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
+                                       FAST_TX_SEARCH_MODE ftxs_mode,
+                                       int dc_only_blk,
+                                       PRIMARY_TX_TYPE *allowed_txk_types,
+                                       PRIMARY_TX_TYPE *txk_map) {
   if (dc_only_blk) {
     *allowed_txk_types = DCT_DCT;
     return ALLOW_TX_MASK(DCT_DCT);
@@ -2067,6 +1848,14 @@ get_tx_mask(const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block,
         if (tx_type_probs[i] < thresh) prune |= (1 << i);
       }
       if ((prune >> max_idx) & 0x01) prune &= ~(1 << max_idx);
+      // In av2_default_tx_type_probs (trained on natural video), IDTX has
+      // near-zero initial probability (< thresh), which prunes IDTX on the
+      // first frame and permanently locks it out via the per-frame EMA update.
+      // On screen content, exempt IDTX, V_DCT, and H_DCT while keeping
+      // statistical pruning for the remaining transform types.
+      if (av2_is_strong_scc(cpi)) {
+        prune &= ~((1 << IDTX) | (1 << V_DCT) | (1 << H_DCT));
+      }
       allowed_tx_mask &= (~prune);
     }
     for (i = 0; i < PRIMARY_TX_TYPES; i++) {
@@ -2074,41 +1863,18 @@ get_tx_mask(const AV2_COMP *cpi, MACROBLOCK *x, int plane, int block,
     }
     assert(num_allowed > 0);
 
-#if CONFIG_DEBUG
-    if (plane) {
-      const CctxType cctx_type = av2_get_cctx_type(xd, blk_row, blk_col);
-      assert(cctx_type == CCTX_NONE);
-      (void)cctx_type;
-    }
-#endif  // CONFIG_DEBUG
-
-    if (num_allowed > 2 && cpi->sf.tx_sf.tx_type_search.prune_tx_type_est_rd) {
-      int pf = prune_factors[txfm_params->prune_2d_txfm_mode];
-      int mf = mul_factors[txfm_params->prune_2d_txfm_mode];
-      if (num_allowed <= 7) {
-        const uint16_t prune =
-            prune_txk_type(cpi, x, plane, block, tx_size, blk_row, blk_col,
-                           plane_bsize, txk_map, allowed_tx_mask, pf, txb_ctx,
-                           cm->features.reduced_tx_set_used);
-        allowed_tx_mask &= (~prune);
-      } else if (tx_set_type != EXT_TX_SET_LONG_SIDE_32) {
-        const int num_sel = (num_allowed * mf + 50) / 100;
-        const uint16_t prune = prune_txk_type_separ(
-            cpi, x, plane, block, tx_size, blk_row, blk_col, plane_bsize,
-            txk_map, allowed_tx_mask, pf, txb_ctx,
-            cm->features.reduced_tx_set_used, ref_best_rd, num_sel);
-
-        allowed_tx_mask &= (~prune);
-      }
-    } else {
-      assert(num_allowed > 0);
-      int allowed_tx_count =
-          (txfm_params->prune_2d_txfm_mode >= TX_TYPE_PRUNE_4) ? 1 : 5;
-      // !fast_tx_search && txk_end != txk_start && plane == 0
-      if (txfm_params->prune_2d_txfm_mode >= TX_TYPE_PRUNE_1 && is_inter &&
-          num_allowed > allowed_tx_count) {
-        prune_tx_2D(x, plane_bsize, tx_size, blk_row, blk_col, tx_set_type,
-                    txfm_params->prune_2d_txfm_mode, txk_map, &allowed_tx_mask);
+    int allowed_tx_count =
+        (txfm_params->prune_2d_txfm_mode >= TX_TYPE_PRUNE_4) ? 1 : 5;
+    // !fast_tx_search && txk_end != txk_start && plane == 0
+    if (txfm_params->prune_2d_txfm_mode >= TX_TYPE_PRUNE_1 && is_inter &&
+        num_allowed > allowed_tx_count) {
+      const uint16_t scc_tx_mask =
+          allowed_tx_mask & ((1 << IDTX) | (1 << V_DCT) | (1 << H_DCT));
+      prune_tx_2D(x, plane_bsize, tx_size, blk_row, blk_col, tx_set_type,
+                  txfm_params->prune_2d_txfm_mode, txk_map, &allowed_tx_mask);
+      if (cpi->sf.tx_sf.tx_type_search.winner_mode_tx_type_pruning >= 1 &&
+          av2_is_strong_scc(cpi)) {
+        allowed_tx_mask |= scc_tx_mask;
       }
     }
   }
@@ -2657,21 +2423,57 @@ static INLINE bool prune_tx_type_rd_calc_using_tx_domain_dist(
 #define DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES 2
 
 // True when the fast two-pass dry pass should cap its inner tx-search loops
-// (IST set / stx sweep and tx-partition-type sweep). Gated on speed >= 4.
+// (IST set / stx sweep and tx-partition-type sweep). Gated on speed >= 5 and
+// inter frames only: on intra frames the capped dry pass mis-ranks shapes.
 static AVM_INLINE bool dry_pass_caps_tx_search(const MACROBLOCK *x,
                                                const AV2_COMP *cpi) {
-  return x->apply_dry_pass_shortcuts && cpi->oxcf.speed >= 4;
+  return x->apply_dry_pass_shortcuts && cpi->oxcf.speed >= 5 &&
+         !frame_is_intra_only(&cpi->common);
+}
+
+// True when the fast two-pass dry pass should cap its tx-partition-type sweep
+// to NONE + SPLIT. Enabled on intra frames whenever dry-pass shortcuts apply,
+// and on inter frames at speed >= 5.
+static AVM_INLINE bool dry_pass_caps_tx_part(const MACROBLOCK *x,
+                                             const AV2_COMP *cpi) {
+  return x->apply_dry_pass_shortcuts &&
+         (cpi->oxcf.speed >= 5 || frame_is_intra_only(&cpi->common));
+}
+
+// Effective disable_multiway_tx_part_in_rough_mode for the current block.
+// Levels 2 and 3 (defer intra splits to winner mode) apply to intra blocks
+// only; inter blocks use level 1 (defer multiway splits only).
+static AVM_INLINE int get_tx_part_rough_mode_level(const AV2_COMP *cpi,
+                                                   const MB_MODE_INFO *mbmi,
+                                                   int tree_type) {
+  const int level =
+      cpi->sf.winner_mode_sf.disable_multiway_tx_part_in_rough_mode;
+  if (level >= 2 && is_inter_block(mbmi, tree_type)) return 1;
+  return level;
 }
 
 // True when the caller's winner-mode evaluation has already picked a
 // tx-partition in mbmi->tx_partition_type[] for the current block, so a
 // tx-partition search should defer to it instead of re-evaluating from scratch.
+// Only level 1 reuses it; with levels 2 and 3, winner mode searches all tx
+// partitions of intra blocks.
 static AVM_INLINE bool winner_mode_tx_partition_preselected(
     const TxfmSearchParams *txfm_params, const MB_MODE_INFO *mbmi,
-    const AV2_COMP *cpi) {
+    int tree_type, const AV2_COMP *cpi) {
   return txfm_params->eval_mode_type == WINNER_MODE_EVAL &&
          mbmi->region_type == MIXED_INTER_INTRA_REGION &&
-         cpi->sf.winner_mode_sf.disable_multiway_tx_part_in_rough_mode;
+         get_tx_part_rough_mode_level(cpi, mbmi, tree_type) == 1;
+}
+
+// True when winner-mode evaluation runs the deferred full intra tx-partition
+// search for rough-mode levels 2 and 3 (where rough mode capped intra splits
+// and winner mode discards TX_PARTITION_NONE if no split improves on it).
+static AVM_INLINE bool winner_mode_defers_intra_tx_splits(
+    const TxfmSearchParams *txfm_params, const MB_MODE_INFO *mbmi,
+    int tree_type, const AV2_COMP *cpi) {
+  return txfm_params->eval_mode_type == WINNER_MODE_EVAL &&
+         mbmi->region_type == MIXED_INTER_INTRA_REGION &&
+         get_tx_part_rough_mode_level(cpi, mbmi, tree_type) >= 2;
 }
 
 // Margin added to the IST input energy bound to cover the rounding of the
@@ -2785,7 +2587,8 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
     int skip_trellis, int skip_trellis_in, int *skip_trellis_based_on_satd,
     int *coeffs_available, bool *eob_found, int64_t *best_rd,
     RD_STATS *best_rd_stats, TX_TYPE *best_tx_type, uint8_t *best_txb_ctx,
-    uint16_t *best_eob, tran_low_t **best_dqcoeff, bool *early_term) {
+    uint16_t *best_eob, tran_low_t **best_dqcoeff, bool *early_term,
+    int *ist_buf_filled, int ist_follows) {
   const AV2_COMP *const cpi = ctx->cpi;
   const AV2_COMMON *const cm = &cpi->common;
   const TX_SPEED_FEATURES *const tx_sf = &cpi->sf.tx_sf;
@@ -2814,7 +2617,8 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
       tx_sf->prune_tx_rd_eval_sec_tx_sse ? &sec_tx_sse_to_be_coded : NULL;
   if (!ctx->dc_only_blk)
     av2_xform(x, ctx->plane, ctx->block, ctx->blk_row, ctx->blk_col,
-              ctx->plane_bsize, txfm_param, 1, sec_tx_sse_ptr);
+              ctx->plane_bsize, txfm_param, ist_follows ? 1 : 2, sec_tx_sse_ptr,
+              ist_buf_filled);
   else
     av2_xform_dc_only(x, ctx->plane, ctx->block, txfm_param, ctx->per_px_mean);
   if (prune_sec_txfm_rd_eval(sec_tx_sse_to_be_coded, ctx->block_sse, *best_rd,
@@ -2841,10 +2645,17 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
       ((cm->seq_params.enable_fsc && ctx->is_fsc &&
         ctx->plane == AVM_PLANE_Y) ||
        use_inter_fsc(cm, ctx->plane, tx_type.primary_tx, ctx->is_inter));
-  const int use_tcq_deadzone_boost =
-      use_tcq && quant_param->use_optimize_b && !fsc_mode_in &&
-      tx_sf->enable_adaptive_tcq_threshold &&
-      cm->quant_params.base_qindex < tx_sf->adaptive_tcq_threshold_qidx;
+  // When enable_trellis_deadzone_boost is set, the increased deadzone is
+  // applied for every trellis-quantized block, not only for TCQ.
+  int use_deadzone_boost = 0;
+  bool use_trellis_quant = quant_param->use_optimize_b && !fsc_mode_in;
+  if (tx_sf->enable_trellis_deadzone_boost && !ctx->is_lossless) {
+    use_deadzone_boost = use_trellis_quant;
+  } else if (tx_sf->enable_tcq_deadzone_boost && !ctx->is_lossless) {
+    use_deadzone_boost =
+        use_tcq && use_trellis_quant &&
+        cm->quant_params.base_qindex < tx_sf->adaptive_tcq_threshold_qidx;
+  }
 
   // AV2_APPROX=1: cheap gate before the exact (trellis/RDOQ) quantiser.
   //
@@ -2888,7 +2699,7 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
     }
   }
 
-  av2_quant(use_tcq_deadzone_boost, x, ctx->plane, ctx->block, txfm_param,
+  av2_quant(use_deadzone_boost, x, ctx->plane, ctx->block, txfm_param,
             quant_param);
   uint16_t *const eob = &mb_plane->eobs[ctx->block];
   if (fsc_mode_in) {
@@ -2921,7 +2732,8 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
                      ctx->txb_ctx, &rate_cost);
   } else if (quant_param->use_optimize_b) {
     av2_optimize_b(cpi, x, ctx->plane, ctx->block, ctx->tx_size, tx_type,
-                   CCTX_NONE, ctx->txb_ctx, &rate_cost);
+                   CCTX_NONE, ctx->txb_ctx, &rate_cost,
+                   tx_sf->delay_trellis_start);
   } else {
     const bool enable_parity_hiding =
         cm->features.allow_parity_hiding && !ctx->is_lossless &&
@@ -3028,11 +2840,6 @@ static AVM_FORCE_INLINE int64_t evaluate_tx_candidate(
   return rd;
 }
 
-// With the prune_ist_by_best_rd speed feature, the IST trials are pruned when
-// the RD cost of related trials is worse than best_rd by more than
-// 1 / 2^IST_BEST_RD_MARGIN_SHIFT.
-#define IST_BEST_RD_MARGIN_SHIFT 2
-
 // Search for the best transform type for a given transform block.
 // This function can be used for both inter and intra, both luma and chroma.
 static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
@@ -3060,7 +2867,7 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   int rate_cost = 0;
   // The buffer used to swap dqcoeff in macroblockd_plane so we can keep dqcoeff
   // of the best tx_type.
-  DECLARE_ALIGNED(32, tran_low_t, this_dqcoeff[MAX_SB_SQUARE]);
+  tran_low_t *const this_dqcoeff = x->dqcoeff_buf;
   struct macroblock_plane *const mb_plane = &x->plane[plane];
   tran_low_t *orig_dqcoeff = mb_plane->dqcoeff;
   tran_low_t *best_dqcoeff = this_dqcoeff;
@@ -3131,9 +2938,9 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   }
 
   // Bit mask to indicate which transform types are allowed in the RD search.
-  uint16_t allowed_tx_mask = get_tx_mask(
-      cpi, x, plane, block, blk_row, blk_col, plane_bsize, tx_size, txb_ctx,
-      ftxs_mode, ref_best_rd, dc_only_blk, &txk_allowed, txk_map);
+  uint16_t allowed_tx_mask =
+      get_tx_mask(cpi, x, plane, blk_row, blk_col, plane_bsize, tx_size,
+                  ftxs_mode, dc_only_blk, &txk_allowed, txk_map);
 
   block_sse = ROUND_POWER_OF_TWO(block_sse, (xd->bd - 8) * 2);
   block_mse_q8 = ROUND_POWER_OF_TWO(block_mse_q8, (xd->bd - 8) * 2);
@@ -3144,7 +2951,10 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   // effective.
   // TODO(any): Experiment with variance and mean based thresholds
   int perform_block_coeff_opt = 0;
-  if (tcq_enable(cm->features.tcq_mode, is_lossless, plane, TX_CLASS_2D)) {
+  // With enable_tcq_coeff_opt_threshold the TCQ blocks also go through the
+  // threshold logic instead of always doing coeff optimization.
+  if (!cpi->sf.rd_sf.enable_tcq_coeff_opt_threshold &&
+      tcq_enable(cm->features.tcq_mode, is_lossless, plane, TX_CLASS_2D)) {
     perform_block_coeff_opt = 1;
   } else {
     perform_block_coeff_opt =
@@ -3211,7 +3021,7 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
   int tx_cache_hit = 0;
   TX_TYPE tx_cache_winner = MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(DCT_DCT);
   if (tx_sf->use_tx_result_cache && plane == AVM_PLANE_Y && !dc_only_blk) {
-    tx_cache = &x->txfm_search_info.tx_result_cache;
+    tx_cache = x->txfm_search_info.tx_result_cache;
     const int diff_stride = block_size_wide[plane_bsize];
     const int16_t *const residual =
         x->plane[AVM_PLANE_Y].src_diff +
@@ -3318,6 +3128,7 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
     const int max_set_id =
         get_ist_max_set_id(skip_stx, is_inter, txw, txh, primary_tx_type);
     assert(max_set_id < IST_SET_SIZE);
+    int ist_buf_filled[IST_INPUT_BUF_SLOTS] = { 0 };
 
     // Primary transform search (stx = 0).
     txfm_param.sec_tx_set_idx = 0;
@@ -3327,19 +3138,26 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
         &ctx, primary_tx_type, 0, (SEC_TX_SET)set_id_0, &txfm_param,
         &quant_param, skip_trellis, skip_trellis_in, skip_trellis_based_on_satd,
         coeffs_available, &eob_found, &best_rd, best_rd_stats, &best_tx_type,
-        &best_txb_ctx, &best_eob, &best_dqcoeff, &skip_idx);
+        &best_txb_ctx, &best_eob, &best_dqcoeff, &skip_idx, ist_buf_filled,
+        !skip_stx);
     if (skip_idx) break;
 
     // Only the DCT_DCT primary trial (stx == 0) can set eob_found, so it
     // cannot change during the IST trials below.
     if (skip_stx || eob_found) continue;
 
-    // Skip the IST trials of ADST_ADST if its primary trial (stx == 0) is
-    // worse than best_rd by more than 1 / 2^IST_BEST_RD_MARGIN_SHIFT.
-    if (tx_sf->prune_ist_by_best_rd && primary_tx_type == ADST_ADST &&
-        (best_rd == INT64_MAX ||
-         primary_tx_rd > best_rd + (best_rd >> IST_BEST_RD_MARGIN_SHIFT))) {
-      continue;
+    // Skip the IST trials for inter DCT_DCT if its primary trial (stx == 0)
+    // is not promising compared to the reference RD or skip RD.
+    if (tx_sf->prune_inter_ist_by_dct_rd && is_inter &&
+        primary_tx_type == DCT_DCT) {
+      const int skip_ctx = av2_get_skip_txfm_context(xd);
+      const int64_t skip_rd = RDCOST(
+          x->rdmult, x->mode_costs.skip_txfm_cost[skip_ctx][1], block_sse);
+      const int64_t rd_limit =
+          (ref_best_rd != INT64_MAX && ref_best_rd > 0) ? ref_best_rd : skip_rd;
+      if (primary_tx_rd > rd_limit) {
+        continue;
+      }
     }
 
     // On a cache hit, evaluate only the cached secondary transform, keeping
@@ -3362,8 +3180,6 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
     }
 
     // Secondary transform (IST) search (stx > 0).
-    // Lowest RD cost among the IST trials of sets 0 and 1.
-    int64_t best_set01_rd = INT64_MAX;
     for (int set_idx = 0; set_idx < max_set_id && !skip_idx; ++set_idx) {
       txfm_param.sec_tx_set_idx = set_idx;
       const uint8_t set_id = get_ist_set_id(set_idx, is_inter, intra_mode, txw,
@@ -3377,20 +3193,12 @@ static void search_tx_type(const AV2_COMP *cpi, MACROBLOCK *x, int plane,
                 tx_cache_winner.packed_tx_type) {
           continue;
         }
-        const int64_t ist_rd = evaluate_tx_candidate(
-            &ctx, primary_tx_type, stx, stx_set, &txfm_param, &quant_param,
-            skip_trellis, skip_trellis_in, skip_trellis_based_on_satd,
-            coeffs_available, &eob_found, &best_rd, best_rd_stats,
-            &best_tx_type, &best_txb_ctx, &best_eob, &best_dqcoeff, &skip_idx);
-        if (set_idx <= 1) best_set01_rd = AVMMIN(best_set01_rd, ist_rd);
-      }
-      // For intra blocks, skip the remaining IST sets (sets 2 and 3) if the
-      // best IST trial of sets 0 and 1 is worse than best_rd by more than
-      // 1 / 2^IST_BEST_RD_MARGIN_SHIFT.
-      if (tx_sf->prune_ist_by_best_rd && !is_inter && set_idx == 1 &&
-          (best_rd == INT64_MAX ||
-           best_set01_rd > best_rd + (best_rd >> IST_BEST_RD_MARGIN_SHIFT))) {
-        break;
+        evaluate_tx_candidate(&ctx, primary_tx_type, stx, stx_set, &txfm_param,
+                              &quant_param, skip_trellis, skip_trellis_in,
+                              skip_trellis_based_on_satd, coeffs_available,
+                              &eob_found, &best_rd, best_rd_stats,
+                              &best_tx_type, &best_txb_ctx, &best_eob,
+                              &best_dqcoeff, &skip_idx, ist_buf_filled, 1);
       }
     }
     if (skip_idx) break;
@@ -3492,22 +3300,28 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
   int64_t best_rd = RDCOST(x->rdmult, best_rd_stats->rate, best_rd_stats->dist);
   uint16_t best_eob_c1 = p_c1->eobs[block];
   uint16_t best_eob_c2 = p_c2->eobs[block];
+  if (cpi->oxcf.mode == REALTIME && cpi->oxcf.speed >= 7 && best_eob_c1 == 0 &&
+      best_eob_c2 == 0) {
+    best_rd_stats->skip_txfm = 1;
+    update_cctx_array(xd, blk_row, blk_col, 0, 0, TX_4X4, CCTX_NONE);
+    return;
+  }
   CctxType best_cctx_type = CCTX_NONE;
   TX_TYPE tx_type =
       av2_get_tx_type(xd, PLANE_TYPE_UV, blk_row, blk_col, tx_size,
                       is_reduced_tx_set_used(cm, PLANE_TYPE_UV));
-  for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; plane++) {
-    av2_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
-                     cm->width, cm->height, tx_type.primary_tx);
-  }
   TxfmParam txfm_param;
   av2_setup_xform(cm, x, AVM_PLANE_U, tx_size, tx_type, CCTX_NONE, &txfm_param);
   QUANT_PARAM quant_param;
+  // Match search_tx_type(): honor segment trellis setting during RD search.
+  const int skip_trellis_eff =
+      skip_trellis ||
+      !is_trellis_used(cpi->optimize_seg_arr[mbmi->segment_id], DRY_RUN_NORMAL);
   int xform_quant_idx =
-      skip_trellis
+      skip_trellis_eff
           ? (USE_B_QUANT_NO_TRELLIS ? AV2_XFORM_QUANT_B : AV2_XFORM_QUANT_FP)
           : AV2_XFORM_QUANT_FP;
-  av2_setup_quant(tx_size, !skip_trellis, xform_quant_idx,
+  av2_setup_quant(tx_size, !skip_trellis_eff, xform_quant_idx,
                   cpi->oxcf.q_cfg.quant_b_adapt, &quant_param);
 
   // Quant matrix selection depends only on the plane, transform size and
@@ -3525,10 +3339,14 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
   }
 
   if (!uv_coeffs_available) {
+    for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; plane++) {
+      av2_subtract_txb(x, plane, plane_bsize, blk_col, blk_row, tx_size,
+                       cm->width, cm->height, tx_type.primary_tx);
+    }
     av2_xform(x, AVM_PLANE_U, block, blk_row, blk_col, plane_bsize, &txfm_param,
-              0, NULL);
+              0, NULL, NULL);
     av2_xform(x, AVM_PLANE_V, block, blk_row, blk_col, plane_bsize, &txfm_param,
-              0, NULL);
+              0, NULL, NULL);
     av2_quant(0, x, AVM_PLANE_U, block, &txfm_param,
               &plane_quant_param[AVM_PLANE_U - AVM_PLANE_U]);
     av2_quant(0, x, AVM_PLANE_V, block, &txfm_param,
@@ -3617,7 +3435,7 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
         else
           av2_optimize_b(cpi, x, plane, block, tx_size, tx_type, cctx_type,
                          &txb_ctx_uv[plane - AVM_PLANE_U],
-                         &rate_cost[plane - AVM_PLANE_U]);
+                         &rate_cost[plane - AVM_PLANE_U], false);
         skip_cctx_eval = skip_cctx_eval_based_on_eob(
             plane, is_inter, eobs_ptr_c1[block], cctx_type);
         if (skip_cctx_eval) break;
@@ -3719,6 +3537,28 @@ static void search_cctx_type(const AV2_COMP *cpi, MACROBLOCK *x, int block,
   p_c2->dqcoeff = orig_dqcoeff_c2;
 }
 
+// Reconstruct a chroma transform block with CCTX_NONE from the quantized
+// coefficients left in dqcoeff by search_tx_type(), for use when the CCTX
+// search is skipped. This matches the reconstruction at the end of
+// search_cctx_type() when CCTX_NONE wins.
+static void recon_intra_uv_cctx_none(const AV2_COMP *cpi, MACROBLOCK *x,
+                                     int block, int blk_row, int blk_col,
+                                     BLOCK_SIZE plane_bsize, TX_SIZE tx_size,
+                                     const TXB_CTX *const txb_ctx_v,
+                                     const int skip_trellis) {
+  const AV2_COMMON *cm = &cpi->common;
+  MACROBLOCKD *xd = &x->e_mbd;
+  const TX_TYPE tx_type =
+      av2_get_tx_type(xd, PLANE_TYPE_UV, blk_row, blk_col, tx_size,
+                      is_reduced_tx_set_used(cm, PLANE_TYPE_UV));
+  int rate_cost = 0;
+  const uint16_t max_eob = AVMMAX(x->plane[AVM_PLANE_U].eobs[block],
+                                  x->plane[AVM_PLANE_V].eobs[block]);
+  recon_intra(cpi, x, AVM_PLANE_V, block, blk_row, blk_col, plane_bsize,
+              tx_size, txb_ctx_v, skip_trellis, tx_type, 0, &rate_cost,
+              max_eob);
+}
+
 // Pick transform type for a luma transform block of tx_size. Note this function
 // is used only for inter-predicted blocks.
 static AVM_INLINE void tx_type_rd(const AV2_COMP *cpi, MACROBLOCK *x,
@@ -3788,6 +3628,8 @@ static AVM_INLINE void try_tx_block_no_split(
     rd_stats->dist = rd_stats->sse;
     p->eobs[block] = 0;
     p->bobs[block] = 0;
+    // The block is coded as all-zero, so its entropy context is 0.
+    p->txb_entropy_ctx[block] = 0;
     update_txk_array(xd, blk_row, blk_col, tx_size,
                      MAKE_TX_TYPE_FROM_PRIMARY_TX_TYPE(DCT_DCT));
   }
@@ -3805,46 +3647,64 @@ static AVM_INLINE void try_tx_block_no_split(
 }
 
 // Store the NONE transform partition RD
-static INLINE void push_inter_block_none_tx_part_rd(
-    MACROBLOCK *const x, MB_MODE_INFO *const mbmi, int64_t tmp_rd, int blk_idx,
-    TX_PARTITION_TYPE type, bool prune_inter_tx_part_rd_eval) {
-  assert(blk_idx < MAX_TX_BLOCKS_IN_MAX_SB);
-  if (!prune_inter_tx_part_rd_eval || type != TX_PARTITION_NONE) return;
-
-  // Do not store for skip and intraBC modes
-  if (mbmi->skip_mode != 0 || !is_inter_ref_frame(mbmi->ref_frame[0])) return;
-
-  // Insert the RD Cost in sorted order
-  for (int i = 0; i < TOP_INTER_TX_PART_COUNT; i++) {
-    if (tmp_rd < x->top_tx_part_rd_inter[blk_idx][i]) {
-      for (int j = TOP_INTER_TX_PART_COUNT - 1; j > i; j--) {
-        x->top_tx_part_rd_inter[blk_idx][j] =
-            x->top_tx_part_rd_inter[blk_idx][j - 1];
+static AVM_INLINE void push_top_tx_part_none_rd(int64_t *top_rds, int cnt,
+                                                int64_t rd) {
+  assert(cnt > 0 && cnt <= TOP_INTER_TX_PART_COUNT);
+  for (int i = 0; i < cnt; ++i) {
+    if (rd < top_rds[i]) {
+      for (int j = cnt - 1; j > i; --j) {
+        top_rds[j] = top_rds[j - 1];
       }
-      x->top_tx_part_rd_inter[blk_idx][i] = tmp_rd;
+      top_rds[i] = rd;
       break;
     }
   }
 }
 
-// Prune the evaluation of transform partitions other than NONE tx partition
-static INLINE bool prune_tx_part_eval_using_none_rd(
-    MACROBLOCK *const x, MB_MODE_INFO *const mbmi, int64_t tmp_rd, int blk_idx,
-    TX_PARTITION_TYPE type, bool prune_inter_tx_part_rd_eval) {
-  if (!prune_inter_tx_part_rd_eval || type != TX_PARTITION_NONE) return false;
+static AVM_INLINE bool prune_by_top_tx_part_none_rd(const int64_t *top_rds,
+                                                    int cnt, int64_t rd) {
+  assert(cnt > 0 && cnt <= TOP_INTER_TX_PART_COUNT);
+  return top_rds[cnt - 1] != INT64_MAX && rd > top_rds[cnt - 1];
+}
 
-  // Do not prune for skip and intraBC modes
-  if (mbmi->skip_mode != 0 || !is_inter_ref_frame(mbmi->ref_frame[0]))
-    return false;
+static AVM_INLINE int get_active_inter_top_tx_part_cnt(
+    const MB_MODE_INFO *mbmi, TX_PARTITION_TYPE type,
+    bool prune_inter_tx_part_rd_eval) {
+  if (!prune_inter_tx_part_rd_eval || type != TX_PARTITION_NONE ||
+      mbmi->skip_mode != 0 || !is_inter_ref_frame(mbmi->ref_frame[0])) {
+    return 0;
+  }
+  return TOP_INTER_TX_PART_COUNT;
+}
 
-  // Do not prune if there is no valid top RD Cost for comparison
-  if (x->top_tx_part_rd_inter[blk_idx][TOP_INTER_TX_PART_COUNT - 1] ==
-      INT64_MAX)
-    return false;
-
-  if (tmp_rd > x->top_tx_part_rd_inter[blk_idx][TOP_INTER_TX_PART_COUNT - 1])
+// Prune directional/multi-way transform partitions based on the winning
+// partition so far and `restrict_tx_partition_type_search` (levels 0..3).
+static AVM_INLINE bool prune_tx_partition_type(TX_PARTITION_TYPE type,
+                                               TX_PARTITION_TYPE best_type,
+                                               bool is_rect, int restrict_level,
+                                               bool is_inter) {
+  if ((type == TX_PARTITION_HORZ4 && best_type == TX_PARTITION_VERT) ||
+      (type == TX_PARTITION_VERT4 && best_type == TX_PARTITION_HORZ)) {
     return true;
+  }
+  if (restrict_level <= 0 || type < TX_PARTITION_HORZ) return false;
+  if (restrict_level >= 3) return true;
+  if (type < TX_PARTITION_HORZ4) return false;
+  if (!is_rect) return true;
 
+  if ((type == TX_PARTITION_HORZ4 && best_type != TX_PARTITION_HORZ) ||
+      (type == TX_PARTITION_VERT4 && best_type != TX_PARTITION_VERT)) {
+    return true;
+  }
+
+  if (!is_inter || restrict_level >= 2) {
+    if ((type == TX_PARTITION_HORZ5 && best_type != TX_PARTITION_HORZ &&
+         best_type != TX_PARTITION_HORZ4) ||
+        (type == TX_PARTITION_VERT5 && best_type != TX_PARTITION_VERT &&
+         best_type != TX_PARTITION_VERT4)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -3882,31 +3742,69 @@ static const uint8_t tx_part_geometry_mask[BLOCK_SIZES_ALL] = {
   0xaf,  // 64X8
 };
 
-// Builds the bitmask of TX partition types that survive the static geometry,
-// configuration and eval-mode checks for this block.
+// Compute the half-open [first_type, end_type) interval of TX_PARTITION_TYPE
+// candidates allowed by sequence flags, dry-pass shortcuts, rough/winner
+// evaluation stage, and quad-split-only restriction caps.
+static AVM_INLINE void get_tx_partition_search_range(
+    const AV2_COMP *cpi, const MACROBLOCK *x,
+    const TxfmSearchParams *txfm_params, bool tx_partition_preselected,
+    int *first_type, int *end_type) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const MB_MODE_INFO *const mbmi = xd->mi[0];
+  int first = TX_PARTITION_NONE;
+  int end = TX_PARTITION_TYPES;
+
+  if (cpi->oxcf.txfm_cfg.reduced_tx_part_set) {
+    end = AVMMIN(end, TX_PARTITION_VERT + 1);
+  }
+  // Fast dry pass ranks shapes only; cap to NONE + SPLIT (NONE alone
+  // under-ranks blocks that want a split). Skip the cap when the caller has
+  // pre-selected a multiway partition via WINNER_MODE_EVAL, so we do not
+  // silently discard it.
+  if (dry_pass_caps_tx_part(x, cpi) && !tx_partition_preselected) {
+    end = AVMMIN(end, DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES);
+  }
+  if (!cpi->sf.tx_sf.enable_tx_partition) {
+    end = AVMMIN(end, TX_PARTITION_NONE + 1);
+  }
+  if (cpi->sf.tx_sf.restrict_tx_partition_type_search >= 3) {
+    end = AVMMIN(end, TX_PARTITION_SPLIT + 1);
+  }
+
+  const int rough_level =
+      get_tx_part_rough_mode_level(cpi, mbmi, xd->tree_type);
+  if (rough_level > 0 && mbmi->region_type == MIXED_INTER_INTRA_REGION) {
+    if (rough_level >= 2) {
+      if (txfm_params->eval_mode_type == MODE_EVAL) {
+        const int max_rough =
+            (rough_level == 2) ? TX_PARTITION_SPLIT : TX_PARTITION_NONE;
+        end = AVMMIN(end, max_rough + 1);
+      }
+    } else if (txfm_params->eval_mode_type == MODE_EVAL) {
+      end = AVMMIN(end, TX_PARTITION_VERT + 1);
+    } else if (txfm_params->eval_mode_type == WINNER_MODE_EVAL) {
+      first = TX_PARTITION_HORZ4;
+    }
+  }
+
+  *first_type = first;
+  *end_type = end;
+}
+
+// Builds the bitmask of TX partition types that survive the geometry,
+// configuration, dry-pass, rough/winner eval-mode and restriction checks.
 static AVM_INLINE uint32_t get_tx_partition_search_mask(
-    const AV2_COMP *cpi, const MB_MODE_INFO *mbmi, BLOCK_SIZE bsize,
-    const TxfmSearchParams *txfm_params, int is_rect, int max_tx_part_type) {
+    const AV2_COMP *cpi, const MACROBLOCK *x, BLOCK_SIZE bsize,
+    const TxfmSearchParams *txfm_params, bool tx_partition_preselected,
+    int is_rect) {
+  int first_type, end_type;
+  get_tx_partition_search_range(cpi, x, txfm_params, tx_partition_preselected,
+                                &first_type, &end_type);
   uint32_t mask = tx_part_geometry_mask[bsize];
-  if (!cpi->sf.tx_sf.enable_tx_partition) mask &= 1u;
-  if (cpi->oxcf.txfm_cfg.reduced_tx_part_set)
-    mask &= (1u << (TX_PARTITION_VERT + 1)) - 1u;
-  if (max_tx_part_type < TX_PARTITION_TYPES)
-    mask &= (1u << max_tx_part_type) - 1u;
-  if (cpi->sf.winner_mode_sf.disable_multiway_tx_part_in_rough_mode &&
-      mbmi->region_type == MIXED_INTER_INTRA_REGION) {
-    if (txfm_params->eval_mode_type == MODE_EVAL)
-      mask &= (1u << (TX_PARTITION_VERT + 1)) - 1u;
-    else if (txfm_params->eval_mode_type == WINNER_MODE_EVAL)
-      mask &= ~((1u << (TX_PARTITION_VERT + 1)) - 1u);
-  }
-  const int restrict_level = cpi->sf.tx_sf.restrict_tx_partition_type_search;
-  if (restrict_level > 0) {
-    if (restrict_level >= 3)
-      mask &= (1u << TX_PARTITION_HORZ) - 1u;
-    else if (!is_rect)
-      mask &= (1u << TX_PARTITION_HORZ4) - 1u;
-  }
+  mask &= (1u << end_type) - 1u;
+  if (first_type > 0) mask &= ~((1u << first_type) - 1u);
+  if (!is_rect && cpi->sf.tx_sf.restrict_tx_partition_type_search > 0)
+    mask &= (1u << TX_PARTITION_HORZ4) - 1u;
   return mask;
 }
 
@@ -4052,8 +3950,8 @@ static void select_tx_partition_type(
       is_inter_block(mbmi, xd->tree_type)
           ? av2_get_txb_size_index(plane_bsize, blk_row, blk_col)
           : 0;
-  const bool tx_partition_preselected =
-      winner_mode_tx_partition_preselected(txfm_params, mbmi, cpi);
+  const bool tx_partition_preselected = winner_mode_tx_partition_preselected(
+      txfm_params, mbmi, xd->tree_type, cpi);
   TX_PARTITION_TYPE best_tx_partition =
       tx_partition_preselected ? mbmi->tx_partition_type[txb_size_index]
                                : TX_PARTITION_INVALID;
@@ -4067,32 +3965,21 @@ static void select_tx_partition_type(
   int stationary_cols = 0;
   int stationarity_valid = 0;
 
-  // Fast dry pass ranks shapes only; cap to NONE + SPLIT (NONE alone
-  // under-ranks blocks that want a split). Skip the cap when the caller has
-  // pre-selected a multiway partition via WINNER_MODE_EVAL, so we do not
-  // silently discard it.
-  const int max_tx_part_type =
-      (dry_pass_caps_tx_search(x, cpi) && !tx_partition_preselected)
-          ? DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES
-          : TX_PARTITION_TYPES;
-  uint32_t tx_part_mask =
-      get_tx_partition_search_mask(cpi, mbmi, plane_bsize, txfm_params,
-                                   is_rect, max_tx_part_type);
+  uint32_t tx_part_mask = get_tx_partition_search_mask(
+      cpi, x, plane_bsize, txfm_params, tx_partition_preselected, is_rect);
 
+  const bool bypass_rt_tx_stat =
+      cpi->oxcf.mode == REALTIME && cpi->oxcf.speed >= 7 &&
+      !cpi->is_screen_content_type && !frame_is_intra_only(&cpi->common) &&
+      x->source_sad_level >= kLowSad;
   for (; tx_part_mask != 0; tx_part_mask &= tx_part_mask - 1) {
     const TX_PARTITION_TYPE type =
         (TX_PARTITION_TYPE)__builtin_ctz(tx_part_mask);
 
-    if ((type == TX_PARTITION_HORZ4 &&
-         best_tx_partition == TX_PARTITION_VERT) ||
-        (type == TX_PARTITION_VERT4 &&
-         best_tx_partition == TX_PARTITION_HORZ)) {
-      continue;
-    }
-
-    if (cpi->sf.tx_sf.prune_tx_part_stationarity && type != TX_PARTITION_NONE) {
+    if (cpi->sf.tx_sf.prune_tx_part_stationarity && !bypass_rt_tx_stat &&
+        type != TX_PARTITION_NONE) {
       if (!stationarity_valid) {
-        const int margin = (cpi->oxcf.mode == GOOD && cpi->oxcf.speed >= 5)
+        const int margin = (cpi->oxcf.mode == GOOD && cpi->oxcf.speed >= 6)
                                ? 1
                                : TX_PART_STATIONARITY_MARGIN;
         measure_residual_stationarity(x, plane_bsize, blk_row, blk_col,
@@ -4106,24 +3993,10 @@ static void select_tx_partition_type(
       }
     }
 
-    if (cpi->sf.tx_sf.restrict_tx_partition_type_search) {
-      if ((type == TX_PARTITION_HORZ4 &&
-           best_tx_partition != TX_PARTITION_HORZ) ||
-          (type == TX_PARTITION_VERT4 &&
-           best_tx_partition != TX_PARTITION_VERT)) {
-        continue;
-      }
-
-      if (cpi->sf.tx_sf.restrict_tx_partition_type_search > 1) {
-        if ((type == TX_PARTITION_HORZ5 &&
-             best_tx_partition != TX_PARTITION_HORZ &&
-             best_tx_partition != TX_PARTITION_HORZ4) ||
-            (type == TX_PARTITION_VERT5 &&
-             best_tx_partition != TX_PARTITION_VERT &&
-             best_tx_partition != TX_PARTITION_VERT4)) {
-          continue;
-        }
-      }
+    if (prune_tx_partition_type(type, best_tx_partition, is_rect,
+                                cpi->sf.tx_sf.restrict_tx_partition_type_search,
+                                true)) {
+      continue;
     }
 
     RD_STATS partition_rd_stats;
@@ -4201,8 +4074,13 @@ static void select_tx_partition_type(
       cur_block += sub_step;
     }
 
-    push_inter_block_none_tx_part_rd(x, mbmi, tmp_rd, blk_idx, type,
-                                     cpi->sf.tx_sf.prune_inter_tx_part_rd_eval);
+    const int inter_top_cnt = get_active_inter_top_tx_part_cnt(
+        mbmi, type, cpi->sf.tx_sf.prune_inter_tx_part_rd_eval);
+    if (inter_top_cnt > 0) {
+      assert(blk_idx < MAX_TX_BLOCKS_IN_MAX_SB);
+      push_top_tx_part_none_rd(x->top_tx_part_rd[blk_idx], inter_top_cnt,
+                               tmp_rd);
+    }
 
     if (all_zero_blk == true && type != TX_PARTITION_NONE) continue;
 
@@ -4221,9 +4099,7 @@ static void select_tx_partition_type(
 
     // Early termination based on rd of NONE mode
     if (type == TX_PARTITION_NONE && tmp_rd != INT64_MAX) {
-      if (cpi->sf.tx_sf.txb_split_cap) {
-        if (p->eobs[block] == 0) break;
-      }
+      if (p->eobs[block] == 0) break;
 
       const int search_level =
           tx_partition_prune_level[max_txw_txh == 64]
@@ -4235,10 +4111,11 @@ static void select_tx_partition_type(
       }
     }
 
-    if (prune_tx_part_eval_using_none_rd(
-            x, mbmi, tmp_rd, blk_idx, type,
-            cpi->sf.tx_sf.prune_inter_tx_part_rd_eval))
+    if (inter_top_cnt > 0 &&
+        prune_by_top_tx_part_none_rd(x->top_tx_part_rd[blk_idx], inter_top_cnt,
+                                     tmp_rd)) {
       break;
+    }
   }
 
   if (best_rd == INT64_MAX) *is_cost_valid = 0;
@@ -4399,23 +4276,16 @@ static void choose_tx_size_type_from_rd(const AV2_COMP *const cpi,
   int is_wide_angle_mapped[MAX_TX_PARTITIONS] = { 0 };
   int mapped_wide_angle[MAX_TX_PARTITIONS] = { 0 };
   assert(!is_inter_block(mbmi, xd->tree_type));
-  const bool tx_partition_preselected =
-      winner_mode_tx_partition_preselected(txfm_params, mbmi, cpi);
+  const bool tx_partition_preselected = winner_mode_tx_partition_preselected(
+      txfm_params, mbmi, xd->tree_type, cpi);
   TX_PARTITION_TYPE best_tx_partition_type =
       tx_partition_preselected ? mbmi->tx_partition_type[0] : TX_PARTITION_NONE;
   int64_t best_rd = INT64_MAX;
   x->rd_model = FULL_TXFM_RD;
   int64_t cur_rd = INT64_MAX;
   const bool is_rect = is_rect_tx(max_tx_size);
-  // Same NONE+SPLIT cap (and WINNER_MODE_EVAL escape) as in
-  // select_tx_partition_type().
-  const int max_tx_part_type =
-      (dry_pass_caps_tx_search(x, cpi) && !tx_partition_preselected)
-          ? DRY_PASS_ALLOWED_MAX_TX_PARTITION_TYPES
-          : TX_PARTITION_TYPES;
-  uint32_t tx_part_mask =
-      get_tx_partition_search_mask(cpi, mbmi, bs, txfm_params, is_rect,
-                                   max_tx_part_type);
+  uint32_t tx_part_mask = get_tx_partition_search_mask(
+      cpi, x, bs, txfm_params, tx_partition_preselected, is_rect);
   for (; tx_part_mask != 0; tx_part_mask &= tx_part_mask - 1) {
     const TX_PARTITION_TYPE type =
         (TX_PARTITION_TYPE)__builtin_ctz(tx_part_mask);
@@ -4431,29 +4301,10 @@ static void choose_tx_size_type_from_rd(const AV2_COMP *const cpi,
     }
 #endif
 
-    if ((type == TX_PARTITION_HORZ4 &&
-         best_tx_partition_type == TX_PARTITION_VERT) ||
-        (type == TX_PARTITION_VERT4 &&
-         best_tx_partition_type == TX_PARTITION_HORZ)) {
+    if (prune_tx_partition_type(type, best_tx_partition_type, is_rect,
+                                cpi->sf.tx_sf.restrict_tx_partition_type_search,
+                                false)) {
       continue;
-    }
-
-    if (cpi->sf.tx_sf.restrict_tx_partition_type_search) {
-      if ((type == TX_PARTITION_HORZ4 &&
-           best_tx_partition_type != TX_PARTITION_HORZ) ||
-          (type == TX_PARTITION_VERT4 &&
-           best_tx_partition_type != TX_PARTITION_VERT)) {
-        continue;
-      }
-
-      if ((type == TX_PARTITION_HORZ5 &&
-           best_tx_partition_type != TX_PARTITION_HORZ &&
-           best_tx_partition_type != TX_PARTITION_HORZ4) ||
-          (type == TX_PARTITION_VERT5 &&
-           best_tx_partition_type != TX_PARTITION_VERT &&
-           best_tx_partition_type != TX_PARTITION_VERT4)) {
-        continue;
-      }
     }
 
     RD_STATS this_rd_stats;
@@ -4473,20 +4324,23 @@ static void choose_tx_size_type_from_rd(const AV2_COMP *const cpi,
       *rd_stats = this_rd_stats;
     }
     if (cur_tx_size == TX_4X4) break;
-    if (x->prune_tx_partition && type == 0) {
-      for (int i = 0; i < TOP_TX_PART_COUNT; i++) {
-        if (cur_rd < x->top_tx_part_rd[i]) {
-          for (int j = TOP_TX_PART_COUNT - 1; j > i; j--) {
-            x->top_tx_part_rd[j] = x->top_tx_part_rd[j - 1];
-          }
-          x->top_tx_part_rd[i] = cur_rd;
-          break;
-        }
-      }
-      if (x->top_tx_part_rd[TOP_TX_PART_COUNT - 1] != INT64_MAX &&
-          cur_rd > x->top_tx_part_rd[TOP_TX_PART_COUNT - 1])
+    if (x->prune_tx_partition && type == TX_PARTITION_NONE) {
+      push_top_tx_part_none_rd(x->top_tx_part_rd[0], TOP_TX_PART_COUNT, cur_rd);
+      if (prune_by_top_tx_part_none_rd(x->top_tx_part_rd[0], TOP_TX_PART_COUNT,
+                                       cur_rd)) {
         break;
+      }
     }
+  }
+
+  // With intra splits deferred to winner mode, a winner that still picks
+  // TX_PARTITION_NONE gains little over its rough-mode result: return invalid
+  // stats so the caller keeps the rough-mode result.
+  if (winner_mode_defers_intra_tx_splits(txfm_params, mbmi, xd->tree_type,
+                                         cpi) &&
+      best_tx_partition_type == TX_PARTITION_NONE) {
+    av2_invalid_rd_stats(rd_stats);
+    return;
   }
 
   if (rd_stats->rate != INT_MAX) {
@@ -4510,13 +4364,23 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
                                      int blk_col, BLOCK_SIZE plane_bsize,
                                      TX_SIZE tx_size, void *arg) {
   struct rdcost_block_args *args = arg;
+  MACROBLOCK *const x = args->x;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  // The luma prediction intra_model_yrd() left in dst is valid only for the
+  // first block of a TX_PARTITION_NONE search at the size it predicted.
+  int reuse_intra_y_pred = 0;
+  if (plane == AVM_PLANE_Y && x->intra_y_pred_ready) {
+    const MB_MODE_INFO *const mbmi = xd->mi[0];
+    reuse_intra_y_pred =
+        blk_row == 0 && blk_col == 0 && tx_size == x->intra_y_pred_tx &&
+        mbmi->tx_partition_type[0] == TX_PARTITION_NONE && mbmi->txb_idx == 0;
+    x->intra_y_pred_ready = 0;
+  }
   if (args->exit_early) {
     args->incomplete_exit = 1;
     return;
   }
 
-  MACROBLOCK *const x = args->x;
-  MACROBLOCKD *const xd = &x->e_mbd;
   const int is_inter = is_inter_block(xd->mi[0], xd->tree_type);
   const AV2_COMP *cpi = args->cpi;
   ENTROPY_CONTEXT *a = args->t_above + blk_col;
@@ -4525,7 +4389,7 @@ static AVM_INLINE void block_rd_txfm(int plane, int block, int blk_row,
   RD_STATS this_rd_stats;
   av2_init_rd_stats(&this_rd_stats);
 
-  if (!is_inter) {
+  if (!is_inter && !reuse_intra_y_pred) {
     av2_predict_intra_block_facade(cm, xd, plane, blk_col, blk_row, tx_size);
   }
   TxResidualStats pre_stats;
@@ -4755,9 +4619,17 @@ static AVM_INLINE void block_rd_txfm_joint_uv(int dummy_plane, int block,
     const bool skip_cctx_for_dry_pass =
         x->apply_dry_pass_shortcuts && cpi->sf.tx_sf.disable_cctx_dry_pass;
     if (!skip_cctx_for_dry_pass) {
-      search_cctx_type(cpi, x, block, blk_row, blk_col, plane_bsize, tx_size,
-                       uv_coeffs_available[0] && uv_coeffs_available[1],
-                       txb_ctx_uv, args->skip_trellis, &rd_stats_joint_uv);
+      if (x->skip_cctx_search) {
+        // Keep CCTX_NONE (set above) and only reconstruct the block, which
+        // search_cctx_type() would otherwise do for the next transform blocks'
+        // intra prediction.
+        recon_intra_uv_cctx_none(cpi, x, block, blk_row, blk_col, plane_bsize,
+                                 tx_size, &txb_ctx_uv[1], args->skip_trellis);
+      } else {
+        search_cctx_type(cpi, x, block, blk_row, blk_col, plane_bsize, tx_size,
+                         uv_coeffs_available[0] && uv_coeffs_available[1],
+                         txb_ctx_uv, args->skip_trellis, &rd_stats_joint_uv);
+      }
     }
   }
   av2_merge_rd_stats(&args->rd_stats, &rd_stats_joint_uv);
@@ -4939,7 +4811,7 @@ void av2_pick_recursive_tx_size_type_yrd(const AV2_COMP *cpi, MACROBLOCK *x,
   const int n4 = bsize_to_num_blk(bsize);
   if (is_mb_rd_hash_enabled) {
     hash = get_block_residue_hash(x, bsize);
-    mb_rd_record = &x->txfm_search_info.mb_rd_record;
+    mb_rd_record = x->txfm_search_info.mb_rd_record;
     const int match_index = find_mb_rd_info(mb_rd_record, ref_best_rd, hash);
     if (match_index != -1) {
       MB_RD_INFO *tx_rd_info = &mb_rd_record->tx_rd_info[match_index];
@@ -5014,7 +4886,7 @@ void av2_pick_uniform_tx_size_type_yrd(const AV2_COMP *const cpi, MACROBLOCK *x,
         (mi_col + mi_size_wide[bs] < xd->tile.mi_col_end);
     if (within_border) {
       hash = get_block_residue_hash(x, bs);
-      mb_rd_record = &x->txfm_search_info.mb_rd_record;
+      mb_rd_record = x->txfm_search_info.mb_rd_record;
       const int match_index = find_mb_rd_info(mb_rd_record, ref_best_rd, hash);
       if (match_index != -1) {
         MB_RD_INFO *tx_rd_info = &mb_rd_record->tx_rd_info[match_index];

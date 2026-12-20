@@ -130,7 +130,6 @@ list(
   "${AVM_ROOT}/third_party/libyuv/source/row_any.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_common.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_gcc.cc"
-  "${AVM_ROOT}/third_party/libyuv/source/row_mips.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_neon.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_neon64.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_win.cc"
@@ -138,7 +137,6 @@ list(
   "${AVM_ROOT}/third_party/libyuv/source/scale_any.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_common.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_gcc.cc"
-  "${AVM_ROOT}/third_party/libyuv/source/scale_mips.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_neon.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_neon64.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_win.cc")
@@ -224,7 +222,8 @@ list(
   "${AVM_ROOT}/examples/encoder_util.h"
   "${AVM_ROOT}/examples/encoder_util.c")
 
-list(APPEND AVM_ENCODER_STATS_SOURCES "${AVM_ROOT}/stats/rate_hist.c"
+list(APPEND AVM_ENCODER_STATS_SOURCES "${AVM_ROOT}/stats/avmstats.c"
+     "${AVM_ROOT}/stats/avmstats.h" "${AVM_ROOT}/stats/rate_hist.c"
      "${AVM_ROOT}/stats/rate_hist.h")
 
 list(APPEND AVM_VERSION_SOURCES "${AVM_CONFIG_DIR}/config/avm_version.h")
@@ -335,6 +334,12 @@ if(BUILD_SHARED_LIBS)
 endif()
 
 add_library(lanczos_resample OBJECT ${AVM_LANCZOS_RESAMPLE_SOURCES})
+if(HAVE_SSE2)
+  set(AVM_LANCZOS_RESAMPLE_INTRIN_SSE2
+      "${AVM_ROOT}/common/x86/lanczos_resample_sse2.c")
+  add_intrinsics_source_to_target("-msse2" "lanczos_resample"
+                                  "AVM_LANCZOS_RESAMPLE_INTRIN_SSE2")
+endif()
 list(APPEND AVM_LIB_TARGETS lanczos_resample)
 target_sources(avm PRIVATE $<TARGET_OBJECTS:lanczos_resample>)
 if(BUILD_SHARED_LIBS)
@@ -599,14 +604,14 @@ if(CONFIG_AV2_ENCODER)
         EXTRACT_TF_UPDATE_DEPS_CMAKE_CONFIG
         "set -e; "
         "cd ${CMAKE_CURRENT_SOURCE_DIR}/third_party; "
-        "tar --exclude=tensorflow/.pylintrc "
+        "tar --no-same-owner --exclude=tensorflow/.pylintrc "
         "--exclude=tensorflow/tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/nvidia.bazelrc "
         "-xzf tensorflow.tar.gz; "
         "cd tensorflow; "
         "patch -p1 < ../tensorflow-designated-initializers.patch; "
         "patch -p1 < ../tensorflow-elementwise.patch; "
         "cd ..; "
-        "tar -xzf deps_cmake.tar.gz; "
+        "tar --no-same-owner -xzf deps_cmake.tar.gz; "
         "cp deps_cmake/abseil-cpp.cmake ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tensorflow/tensorflow/lite/tools/cmake/modules; "
         "cp deps_cmake/cpuinfo.cmake ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tensorflow/tensorflow/lite/tools/cmake/modules; "
         "cp deps_cmake/eigen.cmake ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tensorflow/tensorflow/lite/tools/cmake/modules; "
@@ -633,26 +638,27 @@ if(CONFIG_AV2_ENCODER)
         EXTRACT_DEPS_TO_BUILD
         "set -e; "
         "cd ${CMAKE_CURRENT_SOURCE_DIR}/third_party; "
-        "tar -xzf abseil-cpp.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf eigen.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf abseil-cpp.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf eigen.tar.gz -C ${CMAKE_BINARY_DIR}; "
         # https://github.com/intel/ARM_NEON_2_x86_SSE commit 662a859
-        "tar -xzf neon2sse.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar --exclude=XNNPACK/tools/xngen -xzf xnnpack.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf ruy.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf farmhash.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf fft2d.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf gemmlowp.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf ml_dtypes.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf cpuinfo.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf protobuf.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf flatbuffers.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf neon2sse.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner --exclude=XNNPACK/tools/xngen "
+        "-xzf xnnpack.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf ruy.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf farmhash.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf fft2d.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf gemmlowp.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf ml_dtypes.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf cpuinfo.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf protobuf.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf flatbuffers.tar.gz -C ${CMAKE_BINARY_DIR}; "
         # https://github.com/Maratyszcza/FP16 commit 3d2de18
-        "tar -xzf fp16.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf pthreadpool.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf psimd.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf FXdiv.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf benchmark.tar.gz -C ${CMAKE_BINARY_DIR}; "
-        "tar -xzf googletest.tar.gz -C ${CMAKE_BINARY_DIR}")
+        "tar --no-same-owner -xzf fp16.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf pthreadpool.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf psimd.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf FXdiv.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf benchmark.tar.gz -C ${CMAKE_BINARY_DIR}; "
+        "tar --no-same-owner -xzf googletest.tar.gz -C ${CMAKE_BINARY_DIR}")
 
     execute_process(COMMAND bash -c "${EXTRACT_DEPS_TO_BUILD}"
                     RESULT_VARIABLE EXTRACT_DEPS_RESULT)
@@ -916,7 +922,7 @@ if(CONFIG_AV2_ENCODER)
       target_link_libraries(avm PRIVATE ${VMAF_LDFLAGS})
       target_include_directories(avm_dsp_encoder PRIVATE ${VMAF_INCLUDE_DIRS})
       if(VMAF_CFLAGS)
-        foreach(flag "${VMAF_CFLAGS}")
+        foreach(flag ${VMAF_CFLAGS})
           append_compiler_flag("${flag}")
         endforeach()
       endif()

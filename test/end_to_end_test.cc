@@ -29,22 +29,27 @@ const unsigned int kHeight = 90;
 const unsigned int kFramerate = 50;
 const unsigned int kFrames = 10;
 const int kBitrate = 500;
-// List of psnr thresholds for speed settings 0-7 and 5 encoding modes
+const int kQp = 130;
+// List of psnr thresholds for speed settings 0-8 and 5 encoding modes
 const double kPsnrThreshold[][5] = {
 // Note:
 // AV2 HBD average PSNR is slightly lower than AV2.
 // We make two cases here to enable the testing and
 // guard picture quality.
+// Speeds 1 and 2 share a row: speed 2 is the preset that used to be speed 1,
+// and speed 1 keeps more of the speed-0 search, so it cannot do worse.
 #if CONFIG_AV2_ENCODER
   { 36.0, 37.0, 37.0, 37.0, 37.0 }, { 31.0, 36.0, 36.0, 36.0, 36.0 },
-  { 31.0, 35.0, 35.0, 35.0, 35.0 }, { 31.0, 34.0, 34.0, 34.0, 34.0 },
-  { 31.0, 33.0, 33.0, 33.0, 33.0 }, { 31.0, 32.0, 32.0, 32.0, 32.0 },
-  { 30.0, 31.0, 31.0, 31.0, 31.0 }, { 29.0, 30.0, 30.0, 30.0, 30.0 },
+  { 31.0, 36.0, 36.0, 36.0, 36.0 }, { 31.0, 35.0, 35.0, 35.0, 35.0 },
+  { 31.0, 34.0, 34.0, 34.0, 34.0 }, { 31.0, 33.0, 33.0, 33.0, 33.0 },
+  { 31.0, 32.0, 32.0, 32.0, 32.0 }, { 30.0, 31.0, 31.0, 31.0, 31.0 },
+  { 29.0, 30.0, 30.0, 30.0, 30.0 },
 #else
   { 36.0, 37.0, 37.0, 37.0, 37.0 }, { 35.0, 36.0, 36.0, 36.0, 36.0 },
-  { 34.0, 35.0, 35.0, 35.0, 35.0 }, { 33.0, 34.0, 34.0, 34.0, 34.0 },
-  { 32.0, 33.0, 33.0, 33.0, 33.0 }, { 31.0, 32.0, 32.0, 32.0, 32.0 },
-  { 30.0, 31.0, 31.0, 31.0, 31.0 }, { 29.0, 30.0, 30.0, 30.0, 30.0 },
+  { 35.0, 36.0, 36.0, 36.0, 36.0 }, { 34.0, 35.0, 35.0, 35.0, 35.0 },
+  { 33.0, 34.0, 34.0, 34.0, 34.0 }, { 32.0, 33.0, 33.0, 33.0, 33.0 },
+  { 31.0, 32.0, 32.0, 32.0, 32.0 }, { 30.0, 31.0, 31.0, 31.0, 31.0 },
+  { 29.0, 30.0, 30.0, 30.0, 30.0 },
 #endif  // CONFIG_AV2_ENCODER
 };
 
@@ -88,11 +93,13 @@ const TestVideoParam kTestVectors[] = {
 
 // Encoding modes tested
 const libavm_test::TestMode kEncodingModeVectors[] = {
+  ::libavm_test::kTwoPassGood,
   ::libavm_test::kOnePassGood,
 };
 
-// Speed settings tested
-const int kCpuUsedVectors[] = { 1, 3, 5 };
+// Speed settings tested. 2, 4 and 6 are the presets that used to be 1, 3 and
+// 5; 1 is the new tuned speed 1 and 8 is the new top GOOD speed.
+const int kCpuUsedVectors[] = { 1, 2, 4, 6, 7, 8 };
 
 int is_extension_y4m(const char *filename) {
   const char *dot = strrchr(filename, '.');
@@ -103,14 +110,14 @@ int is_extension_y4m(const char *filename) {
 }
 
 class EndToEndTest
-    : public ::libavm_test::CodecTestWith3Params<libavm_test::TestMode,
-                                                 TestVideoParam, int>,
+    : public ::libavm_test::CodecTestWith4Params<
+          libavm_test::TestMode, TestVideoParam, int, avm_rc_mode>,
       public ::libavm_test::EncoderTest {
  protected:
   EndToEndTest()
       : EncoderTest(GET_PARAM(0)), test_video_param_(GET_PARAM(2)),
-        cpu_used_(GET_PARAM(3)), psnr_(0.0), nframes_(0),
-        encoding_mode_(GET_PARAM(1)) {}
+        cpu_used_(GET_PARAM(3)), rc_mode_(GET_PARAM(4)), psnr_(0.0),
+        nframes_(0), encoding_mode_(GET_PARAM(1)) {}
 
   virtual ~EndToEndTest() {}
 
@@ -118,7 +125,7 @@ class EndToEndTest
     InitializeConfig();
     SetMode(encoding_mode_);
     cfg_.g_lag_in_frames = 5;
-    cfg_.rc_end_usage = AVM_VBR;
+    cfg_.rc_end_usage = rc_mode_;
     cfg_.rc_max_quantizer = 224;
   }
 
@@ -135,13 +142,21 @@ class EndToEndTest
   virtual void PreEncodeFrameHook(::libavm_test::VideoSource *video,
                                   ::libavm_test::Encoder *encoder) {
     if (video->frame() == 0) {
-      encoder->Control(AV2E_SET_FRAME_PARALLEL_DECODING, 1);
       encoder->Control(AV2E_SET_TILE_COLUMNS, 4);
       encoder->Control(AVME_SET_CPUUSED, cpu_used_);
-      encoder->Control(AV2E_SET_TUNE_CONTENT, AVM_CONTENT_DEFAULT);
+      // Test screen coding tools at cpu_used = 1 and 2, the two speeds that
+      // derive from the old speed 1, && encoding mode is two-pass.
+      if (cpu_used_ >= 1 && cpu_used_ <= 2 &&
+          encoding_mode_ == ::libavm_test::kTwoPassGood)
+        encoder->Control(AV2E_SET_TUNE_CONTENT, AVM_CONTENT_SCREEN);
+      else
+        encoder->Control(AV2E_SET_TUNE_CONTENT, AVM_CONTENT_DEFAULT);
       encoder->Control(AVME_SET_ENABLEAUTOALTREF, 1);
       encoder->Control(AVME_SET_ARNR_MAXFRAMES, 7);
       encoder->Control(AVME_SET_ARNR_STRENGTH, 5);
+      if (rc_mode_ == AVM_Q || rc_mode_ == AVM_CQ) {
+        encoder->Control(AVME_SET_QP, kQp);
+      }
     }
   }
 
@@ -176,11 +191,13 @@ class EndToEndTest
     ASSERT_NO_FATAL_FAILURE(RunLoop(video.get()));
     const double psnr = GetAveragePsnr();
     EXPECT_GT(psnr, GetPsnrThreshold())
-        << "cpu used = " << cpu_used_ << ", encoding mode = " << encoding_mode_;
+        << "cpu used = " << cpu_used_ << ", encoding mode = " << encoding_mode_
+        << ", rc mode = " << rc_mode_;
   }
 
   TestVideoParam test_video_param_;
   int cpu_used_;
+  avm_rc_mode rc_mode_;
 
  private:
   double psnr_;
@@ -197,10 +214,40 @@ TEST_P(EndToEndTest, EndtoEndPSNRTest) { DoTest(); }
 AV2_INSTANTIATE_TEST_SUITE(EndToEndTestLarge,
                            ::testing::ValuesIn(kEncodingModeVectors),
                            ::testing::ValuesIn(kTestVectors),
-                           ::testing::ValuesIn(kCpuUsedVectors));
+                           ::testing::ValuesIn(kCpuUsedVectors),
+                           ::testing::Values(AVM_Q, AVM_VBR, AVM_CQ));
 
 AV2_INSTANTIATE_TEST_SUITE(EndToEndTest,
-                           ::testing::Values(kEncodingModeVectors[0]),
-                           ::testing::Values(kTestVectors[2]),  // 444
-                           ::testing::Values(kCpuUsedVectors[2]));
+                           ::testing::ValuesIn(kEncodingModeVectors),
+                           ::testing::Values(kTestVectors[0],  // 8-bit 4:2:0
+                                             kTestVectors[2],  // 8-bit 4:4:4
+                                             kTestVectors[3]   // 10-bit 4:2:0
+                                             ),
+                           ::testing::Values(6, 7),
+                           ::testing::Values(AVM_Q, AVM_VBR, AVM_CQ));
+
+// The new speed 1 in the small tests: one pass, 4:2:0 8-bit, so that the
+// speed-1 screen-content setting above does not apply and the test stays
+// short.
+class EndToEndSpeed1Test : public EndToEndTest {};
+
+TEST_P(EndToEndSpeed1Test, EndtoEndPSNRTest) { DoTest(); }
+
+AV2_INSTANTIATE_TEST_SUITE(EndToEndSpeed1Test,
+                           ::testing::Values(kEncodingModeVectors[1]),
+                           ::testing::Values(kTestVectors[0]),  // 420 8-bit
+                           ::testing::Values(1), ::testing::Values(AVM_VBR));
+
+// Exercise GOOD-mode speed 8 end-to-end encode/decode in the small tests.
+class EndToEndSpeed8Test : public EndToEndTest {};
+
+TEST_P(EndToEndSpeed8Test, EndtoEndPSNRTest) { DoTest(); }
+
+AV2_INSTANTIATE_TEST_SUITE(EndToEndSpeed8Test,
+                           ::testing::ValuesIn(kEncodingModeVectors),
+                           ::testing::Values(kTestVectors[0],  // 8-bit 4:2:0
+                                             kTestVectors[3]   // 10-bit 4:2:0
+                                             ),
+                           ::testing::Values(8),
+                           ::testing::Values(AVM_Q, AVM_VBR));
 }  // namespace

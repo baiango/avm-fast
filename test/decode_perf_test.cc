@@ -125,7 +125,6 @@ class AV2NewEncodeDecodePerfTest
                                   ::libavm_test::Encoder *encoder) {
     if (video->frame() == 0) {
       encoder->Control(AVME_SET_CPUUSED, speed_);
-      encoder->Control(AV2E_SET_FRAME_PARALLEL_DECODING, 1);
       encoder->Control(AV2E_SET_TILE_COLUMNS, 2);
     }
   }
@@ -205,7 +204,7 @@ TEST_P(AV2NewEncodeDecodePerfTest, PerfTest) {
       video_name, kAV2EncodePerfTestVectors[i].width,
       kAV2EncodePerfTestVectors[i].height, timebase.den, timebase.num, 0,
       kAV2EncodePerfTestVectors[i].frames);
-  set_speed(2);
+  set_speed(3);
 
   ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
 

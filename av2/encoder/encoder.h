@@ -146,8 +146,14 @@ enum {
   RESIZE_DYNAMIC = 3,  // Frames coded at lower scale based on rate control.
   RESIZE_PATTERN = 4,  // Fixed pattern for resize-mode common test conditions
   RESIZE_BRIDGE_FRAME_PATTERN = 5,  // Fixed pattern for Bridge Frame unit test
+  RESIZE_RANDOM_SUBGOP = 6,   // Keyframes and each subgop use a random scale.
+  RESIZE_DYNAMIC_SUBGOP = 7,  // Keyframes and each subgop use a dynamic scale.
   RESIZE_MODES
 } UENUM1BYTE(RESIZE_MODE);
+
+static INLINE int is_dynamic_resize_mode(RESIZE_MODE resize_mode) {
+  return resize_mode == RESIZE_DYNAMIC || resize_mode == RESIZE_DYNAMIC_SUBGOP;
+}
 
 enum {
   SS_CFG_SRC = 0,
@@ -191,6 +197,11 @@ typedef struct {
    * numerator. Its value ranges between 8-16.
    */
   uint8_t resize_kf_scale_denominator;
+  /*!
+   * When true, dynamic resize modes may select anisotropic (dh != dv) resize
+   * denominators; when false, only isotropic (dh == dv) resize is allowed.
+   */
+  bool resize_aniso_allowed;
 } ResizeCfg;
 
 /*!
@@ -203,10 +214,6 @@ typedef struct {
    */
   bool disable_ml_partition_speed_features;
   /*!
-   * Flag to indicate aggressiveness of erp pruning
-   * */
-  unsigned int erp_pruning_level;
-  /*!
    * Flag to indicate the use of ml model for erp pruning.
    * */
   int use_ml_erp_pruning;
@@ -214,10 +221,6 @@ typedef struct {
    * Flag to indicate if extended partitions are enabled.
    * */
   unsigned int enable_ext_partitions;
-  /*!
-   * Flag to indicate if rectanguar partitions should be enabled.
-   */
-  bool enable_rect_partitions;
   /*!
    * Flag to indicate if 1:2:4:1 / 1:4:2:1 partitions should be enabled.
    */
@@ -550,6 +553,13 @@ typedef struct {
    * constant quality.
    */
   enum avm_rc_mode mode;
+  /*!
+   * Indicates the bias (expressed on a scale of 0 to 100) for determining
+   * target size for the current frame. The value 0 indicates the optimal CBR
+   * mode value should be used, and 100 indicates the optimal VBR mode value
+   * should be used.
+   */
+  int vbrbias;
   /*!
    * Indicates the minimum bitrate to be used for a single frame as a percentage
    * of the target bitrate.
@@ -889,6 +899,9 @@ typedef struct {
   int enable_mv_traj;
   // enable a large motion search window
   int enable_high_motion;
+  // optical flow based MV search: 0: off, 1: all content, 2: screen content
+  // only (default)
+  int enable_opfl_mv_search;
   // enable block adaptive weighted prediction
   int enable_bawp;
   // enable compound weighted prediction
@@ -901,8 +914,6 @@ typedef struct {
   bool monotonic_output_order;
   // Indicates if the error resiliency features should be enabled.
   bool g_error_resilient_mode;
-  // Indicates if frame parallel decoding feature should be enabled.
-  bool frame_parallel_decoding_mode;
   // Indicates if the input should be encoded as monochrome.
   bool enable_monochrome;
   // When enabled, the encoder will use a full header even for still pictures.
@@ -1120,6 +1131,9 @@ typedef struct AV2EncoderConfig {
 
   // Internal frame size scaling.
   ResizeCfg resize_cfg;
+
+  // Buffer storing the stats for the first pass.
+  avm_fixed_buf_t twopass_stats_in;
 
   // SubGOP config.
   const char *subgop_config_str;
@@ -1715,6 +1729,11 @@ typedef struct RD_COUNTS {
   int skip_mode_used_flag;
   int tx_type_used[TX_SIZES_ALL][PRIMARY_TX_TYPES];
   int warped_used[2];
+  // Luma area (in 4x4 units) of the final coded blocks that may use BAWP, and
+  // of those that use it. Used by sf->inter_sf.prune_bawp_by_gop_usage.
+  int64_t bawp_eligible_area;
+  int64_t bawp_used_area;
+  uint64_t seg_tmp_pred_cost[2];
 } RD_COUNTS;
 
 typedef struct ThreadData {
@@ -1726,7 +1745,7 @@ typedef struct ThreadData {
   SIMPLE_MOTION_DATA_TREE *sms_root;
   struct SimpleMotionDataBufs *sms_bufs;
   BLOCK_SIZE sb_size;
-  uint32_t *hash_value_buffer[2][2];
+  uint32_t *hash_value_buffer[2];
   PALETTE_BUFFER *palette_buffer;
   CompoundTypeRdBuffers comp_rd_buffer;
   CONV_BUF_TYPE *tmp_conv_dst;
@@ -1740,12 +1759,31 @@ typedef struct ThreadData {
   uint16_t *tmp_pred_bufs;
   // Buffer used for upsampled prediction.
   uint16_t *upsample_pred;
+  // TIP unit memo of this thread (see tip_memo.h), allocated on first use; its
+  // cache is set in mb.tip_unit_hooks while a superblock is encoded.
+  struct TipUnitMemo *tip_memo;
+  // Buffer of mb.joint_mvd_pred.
+  uint16_t *joint_mvd_pred_buf;
+  // Scratch for the CCTX search.
+  tran_low_t *cctx_scratch;
+  // Scratch for the CCTX joint UV reconstruction.
+  uint16_t *cctx_recon;
+  // Scratch for the one-sided OPFL MV refinement.
+  int16_t *omvs_scratch;
+  // Scratch eobs/bobs/entropy-ctx arrays used by compute_residual_stats().
+  uint16_t *resi_stat_eobs;
+  uint16_t *resi_stat_bobs;
+  uint8_t *resi_stat_txb_entropy_ctx;
+  // Results of this thread's motion searches in the current superblock.
+  MotionSearchMemo ms_memo;
   int intrabc_used;
   int deltaq_used;
   FRAME_CONTEXT *tctx;
   MB_MODE_INFO_EXT *mbmi_ext;
   // Buffer used to store quantized and dequantized transform coefficients.
   coeff_info *coef_info;
+  // Scratch dqcoeff buffer used by search_tx_type().
+  tran_low_t *dqcoeff_buf;
   PICK_MODE_CONTEXT *firstpass_ctx;
   VP128x128 *vt128x128;
   VP64x64 *vt64x64;
@@ -1763,9 +1801,43 @@ typedef struct ThreadData {
   DECLARE_ALIGNED(32, tran_low_t, tpl_qcoeff[256]);
   DECLARE_ALIGNED(32, tran_low_t, tpl_dqcoeff[256]);
   DECLARE_ALIGNED(32, tran_low_t, tpl_best_coeff[256]);
+  // Per-thread MV / IntraBC shell cost tables (NUM_MV_PRECISIONS rows each).
+  // Workers share cpi->td's tables read-only when cost_upd_freq.mv ==
+  // COST_UPD_OFF and lazily allocate private tables otherwise.
+  MvJointShellCost *nmv_joint_shell_cost;
+  MvJointShellCost *dv_joint_shell_cost;
+  // Per-thread transform search result cache, lazily allocated when
+  // TX_SPEED_FEATURES::use_tx_result_cache is enabled.
+  TxCache *tx_result_cache;
+  // Per-thread block-level transform RD hash record.
+  MB_RD_RECORD *mb_rd_record;
+  // Per-thread winner mode stats buffer (MAX_WINNER_MODE_COUNT entries).
+  WinnerModeStats *winner_mode_stats;
+  // Per-thread 32-byte-aligned plane scratch buffers (src_diff and temp_coeff).
+  int16_t *src_diff_buf;
+  int32_t *temp_coeff_buf;
 } ThreadData;
 
+static AVM_INLINE void av2_alloc_dv_joint_shell_cost(AV2_COMMON *cm,
+                                                     ThreadData *td) {
+  if (td->dv_joint_shell_cost == NULL) {
+    CHECK_MEM_ERROR(cm, td->dv_joint_shell_cost,
+                    (MvJointShellCost *)avm_calloc(
+                        NUM_MV_PRECISIONS, sizeof(*td->dv_joint_shell_cost)));
+  }
+  td->mb.dv_costs.dv_joint_shell_cost = td->dv_joint_shell_cost;
+}
+
+static AVM_INLINE void av2_bind_plane_scratch_bufs(ThreadData *td) {
+  assert(td->src_diff_buf != NULL && td->temp_coeff_buf != NULL);
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    td->mb.plane[p].src_diff = td->src_diff_buf + (size_t)p * MAX_SB_SQUARE;
+    td->mb.plane[p].temp_coeff = td->temp_coeff_buf + (size_t)p * MAX_TX_SQUARE;
+  }
+}
+
 struct EncWorkerData;
+struct TipFirst;
 
 /*!\endcond */
 
@@ -1891,9 +1963,39 @@ typedef struct {
   AV2LrSync lr_row_sync;
 
   /*!
+   * CDEF multi-threading object.
+   */
+  AV2CdefSync cdef_sync;
+
+  /*!
+   * CDEF per-worker buffers.
+   */
+  AV2CdefWorkerData *cdef_worker;
+
+  /*!
+   * CCSO multi-threading object.
+   */
+  AV2CcsoSync ccso_sync;
+
+  /*!
    * Global Motion multi-threading object.
    */
   AV2GlobalMotionSync gm_sync;
+
+  /*!
+   * TIP frame build multi-threading object (row job queue).
+   */
+  AV2TipSync tip_sync;
+
+  /*!
+   * Per-thread data of the TIP frame build, allocated on first use.
+   */
+  TIPWorkerData *tip_worker_data;
+
+  /*!
+   * Number of elements of tip_worker_data.
+   */
+  int num_tip_worker_data;
 } MultiThreadInfo;
 
 /*!\cond */
@@ -2215,12 +2317,6 @@ typedef struct {
   unsigned int coeff_opt_satd_threshold[MODE_EVAL_TYPES];
 
   /*!
-   * Determines the tx size search method during rdopt.
-   * Corresponds to enable_winner_mode_for_tx_size_srch speed feature.
-   */
-  TX_SIZE_SEARCH_METHOD tx_size_search_methods[MODE_EVAL_TYPES];
-
-  /*!
    * Controls how often we should approximate prediction error with tx
    * coefficients. If it's 0, then never. If 1, then it's during the tx_type
    * search only. If 2, then always.
@@ -2420,6 +2516,62 @@ static const int enc_txsize_to_bsize[TX_SIZES_ALL] = {
 /*!\endcond */
 
 /*!
+ * \brief Scratch buffers of the GDF rate-distortion search.
+ */
+typedef struct {
+  /*! Squared error of the block before filtering */
+  int64_t *rec_pic_error;
+  /*! Squared error of the block after filtering, per scale and QP candidate */
+  int64_t *flg_pic_error[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
+  /*! Single allocation that all flg_pic_error arrays point into */
+  int64_t *flg_pic_error_buf;
+  /*! 1 if the block lies in an inactive area and cannot use GDF */
+  int *bru_skip_blk;
+  /*! Blocks in the order their on/off flags are coded */
+  int *block_ids;
+  /*! On/off flags of the candidate being evaluated */
+  int *block_flags;
+  /*! Number of entries allocated for each array */
+  int alloc_block_num;
+} GdfRdoBuffers;
+
+/*!\brief Frees the GDF rate-distortion search buffers */
+void av2_gdf_rdo_buffers_free(GdfRdoBuffers *bufs);
+
+/*!\brief Frees reusable dynamic resize probing scratch buffers */
+void av2_free_resize_dyn_scratch_bufs(struct AV2_COMP *cpi);
+
+/*!
+ * \brief GOP-level screen-content state set on each KEY_FRAME (not carried
+ * across keyframes).
+ */
+typedef enum {
+  GOP_SCC_NONE = 0,        // Not screen content (or KF trial rejected)
+  GOP_SCC_TRIAL_CAND = 1,  // > 1/50 low-color blocks on KF (pending trial)
+  GOP_SCC_WEAK_NO_PAL =
+      2,  // > 1/11 low-color blocks (or forced on), palette not trial-confirmed
+  GOP_SCC_TRIAL_PASSED = 3,  // KF 2-pass trial passed (SC tools + palette on)
+  GOP_SCC_STRONG =
+      4,  // Strong (strict detector or screen-tune) SCC on keyframe
+} GopSccLevel;
+
+/*!
+ * \brief Per-frame encoder screen-content confidence tier.
+ * - SCC_FRAME_WEAK: looser color-count match, trial-only promotion, or
+ *   force_screen_content_tools == 1; enables broad speed-feature and
+ *   rate-control exemptions.
+ * - SCC_FRAME_STRONG: strict variance-checked detector match, screen tune,
+ *   or GOP-propagated strong keyframe; additionally enables expensive
+ *   screen-content tools (palette, hash-ME, 1080p 4x4, high-speed
+ *   exemptions).
+ */
+typedef enum {
+  SCC_FRAME_NONE = 0,
+  SCC_FRAME_WEAK = 1,
+  SCC_FRAME_STRONG = 2,
+} SccFrameLevel;
+
+/*!
  * \brief Top level encoder structure.
  */
 typedef struct AV2_COMP {
@@ -2531,6 +2683,19 @@ typedef struct AV2_COMP {
   YV12_BUFFER_CONFIG *unfiltered_source;
 
   /*!
+   * BAWP share of the BAWP-eligible area on the current GOP's level-1 and
+   * level-2 frames, or -1 while unknown. Used by
+   * sf->inter_sf.prune_bawp_by_gop_usage.
+   */
+  double bawp_gop_usage[2];
+
+  /*!
+   * State of TIP-first (hl_sf.tip_first_max_run): TipFirst in tip_search.h,
+   * allocated by av2_create_compressor().
+   */
+  struct TipFirst *tip_first;
+
+  /*!
    * Parameters related to tpl.
    */
   TplParams tpl_data;
@@ -2572,6 +2737,28 @@ typedef struct AV2_COMP {
    * restoration search.
    */
   YV12_BUFFER_CONFIG trial_frame_rst;
+
+  /*!
+   * Scratch buffers of the LR search threads. Kept from frame to frame and
+   * freed in av2_remove_compressor().
+   */
+  struct LrSearchBufs *lr_search_bufs;
+
+  /*!
+   * Scratch buffers of the GDF threads, one per thread. Kept from frame to
+   * frame and freed in av2_remove_compressor().
+   */
+  GdfStripeBuf *gdf_stripe_bufs;
+
+  /*!
+   * Number of buffers in \c gdf_stripe_bufs.
+   */
+  int num_gdf_stripe_bufs;
+
+  /*!
+   * Guided frame stride \c gdf_stripe_bufs were made for.
+   */
+  int gdf_stripe_buf_stride;
 
   /*!
    * Ambient reconstruction err target for force key frames.
@@ -2644,6 +2831,16 @@ typedef struct AV2_COMP {
    * Parameters related to cyclic refresh aq-mode.
    */
   CYCLIC_REFRESH *cyclic_refresh;
+
+  /*!
+   * 64x64 block source SADs computed during 1-pass RT scene detection.
+   */
+  uint64_t *src_sad_blk_64x64;
+
+  /*!
+   * Number of 64x64 block entries allocated in \c src_sad_blk_64x64.
+   */
+  int src_sad_blk_alloc_size;
   /*!
    * Parameters related to active map. Active maps indicate
    * if there is any activity on a 4x4 block basis.
@@ -2783,6 +2980,228 @@ typedef struct AV2_COMP {
   ResizePendingParams resize_pending_params;
 
   /*!
+   * Horizontal resize scale denominator chosen for the current frame
+   * (numerator is SCALE_NUMERATOR = 8).
+   */
+  uint8_t resize_scale_denom;
+
+  /*!
+   * Vertical resize scale denominator chosen for the current frame (numerator
+   * is SCALE_NUMERATOR = 8). Equals resize_scale_denom for isotropic scaling.
+   */
+  uint8_t resize_scale_denom_v;
+
+  /*!
+   * Resize scale denominator chosen for the current subgop in
+   * RESIZE_RANDOM_SUBGOP mode (0 if not yet chosen for the current subgop).
+   */
+  uint8_t resize_subgop_denom;
+
+  /*!
+   * Non-zero if per-frame dynamic resize denominators in resize_dyn_gf_denom
+   * have been computed for the current lookahead GF group in dynamic resize
+   * modes (reset to 0 at each new GF group and keyframe).
+   */
+  uint8_t resize_dyn_gf_ready;
+
+  /*!
+   * Resize scale denominator chosen for the preceding frame or segment in the
+   * current closed GOP in RESIZE_DYNAMIC mode (0 if none or reset at keyframe),
+   * used for Schmitt-trigger temporal scale hysteresis.
+   */
+  uint8_t resize_dyn_prev_denom;
+
+  /*!
+   * Previous segment's horizontal anisotropic resize denominator in the
+   * current closed GOP in RESIZE_DYNAMIC mode (0 if none or reset at keyframe),
+   * kept separate from resize_dyn_prev_denom so anisotropic refinement never
+   * perturbs isotropic hysteresis.
+   */
+  uint8_t resize_dyn_prev_aniso_h;
+
+  /*!
+   * Previous segment's vertical anisotropic resize denominator in the current
+   * closed GOP in RESIZE_DYNAMIC mode (0 if none or reset at keyframe).
+   */
+  uint8_t resize_dyn_prev_aniso_v;
+
+  /*!
+   * Non-zero if causal temporal MC EMA statistics are valid for the current
+   * shot in RESIZE_DYNAMIC mode (reset at keyframes and hard scene cuts).
+   */
+  uint8_t resize_dyn_have_ema_mc;
+
+  /*!
+   * Non-zero if causal spatial resampling distortion EMA arrays are valid for
+   * the current shot in RESIZE_DYNAMIC mode.
+   */
+  uint8_t resize_dyn_have_ema_dist;
+
+  /*!
+   * Remaining causal frames to hold resize_dyn_prev_denom within a Low-Delay
+   * mini-GOP unless a cut or large blur transition occurs.
+   */
+  uint8_t resize_dyn_causal_hold;
+
+  /*!
+   * Non-zero if the current closed GOP's keyframe was co-scaled with its first
+   * inter subgop in RESIZE_DYNAMIC mode.
+   */
+  uint8_t resize_dyn_gop_coscaled;
+
+  /*!
+   * Non-zero if the current frame is flagged as sharp low-color screen/UI
+   * content (or explicitly signaled via screen-content tuning) to keep
+   * RESIZE_DYNAMIC at native resolution.
+   */
+  uint8_t resize_dyn_is_screen_content;
+
+  /*!
+   * Latched resize_dyn_is_screen_content flag from the current GOP's keyframe,
+   * propagated onto GF/ARF frames to protect transition frames inside a screen
+   * content GOP.
+   */
+  uint8_t kf_resize_dyn_is_sc;
+
+  /*!
+   * Unboosted full-resolution leaf baseline qindex for the current GF group in
+   * RESIZE_DYNAMIC mode.
+   */
+  int resize_dyn_base_qindex;
+
+  /*!
+   * Lookahead frame-wide temporal-to-spatial activity ratio (mc_acr) for the
+   * current GF group in RESIZE_DYNAMIC mode (-1.0 when unavailable or when
+   * motion is confined to a static background).
+   */
+  double resize_dyn_gf_mc_acr;
+
+  /*!
+   * Tracked full-resolution boosted-frame qindex across causal Low-Delay
+   * mini-GOPs in RESIZE_DYNAMIC mode.
+   */
+  int resize_dyn_causal_boost_qindex;
+
+  /*!
+   * Tracked full-resolution unboosted leaf qindex across causal Low-Delay
+   * mini-GOPs in RESIZE_DYNAMIC mode.
+   */
+  int resize_dyn_causal_leaf_qindex;
+
+  /*!
+   * Per-frame horizontal dynamic resize denominators indexed by GF group index
+   * for the current lookahead GF group in RESIZE_DYNAMIC mode.
+   */
+  uint8_t resize_dyn_gf_denom[MAX_STATIC_GF_GROUP_LENGTH];
+
+  /*!
+   * Per-frame vertical dynamic resize denominators indexed by GF group index
+   * for the current lookahead GF group in RESIZE_DYNAMIC mode.
+   */
+  uint8_t resize_dyn_gf_denom_v[MAX_STATIC_GF_GROUP_LENGTH];
+
+  /*!
+   * Exponentially smoothed causal median 16x16 motion-compensated block MSE for
+   * zero-lag / single-frame RESIZE_DYNAMIC evaluation.
+   */
+  double resize_dyn_ema_p50;
+
+  /*!
+   * Exponentially smoothed causal non-flat-block median 16x16 MC MSE for
+   * zero-lag / single-frame RESIZE_DYNAMIC evaluation.
+   */
+  double resize_dyn_ema_p50_nz;
+
+  /*!
+   * Exponentially smoothed causal active-block 16x16 motion-compensated MSE for
+   * zero-lag / single-frame RESIZE_DYNAMIC evaluation.
+   */
+  double resize_dyn_ema_nz;
+
+  /*!
+   * Exponentially smoothed causal motion-compensated residual-to-AC-variance
+   * ratio for zero-lag / single-frame RESIZE_DYNAMIC evaluation.
+   */
+  double resize_dyn_ema_acr;
+
+  /*!
+   * Exponentially smoothed causal spatial round-trip distortion per candidate
+   * scale denominator for zero-lag / single-frame RESIZE_DYNAMIC evaluation.
+   */
+  double resize_dyn_ema_dist[SCALE_NUMERATOR * 2 + 1];
+
+  /*!
+   * Exponentially smoothed causal sharpness-weighted AC-normalized distortion
+   * ratio per candidate scale denominator in RESIZE_DYNAMIC mode.
+   */
+  double resize_dyn_ema_ac[SCALE_NUMERATOR * 2 + 1];
+
+  /*!
+   * Reusable downscaled-plane scratch buffer for dynamic resize round-trip
+   * probing, allocated on demand and freed in av2_remove_compressor().
+   */
+  uint16_t *resize_dyn_downscaled_buf;
+
+  /*!
+   * Reusable upscaled luma-plane scratch buffer for dynamic resize round-trip
+   * probing, allocated on demand and freed in av2_remove_compressor().
+   */
+  uint16_t *resize_dyn_upscaled_y;
+
+  /*!
+   * Reusable upscaled chroma-plane scratch buffer for dynamic resize round-trip
+   * probing, allocated on demand and freed in av2_remove_compressor().
+   */
+  uint16_t *resize_dyn_upscaled_uv;
+
+  /*!
+   * Allocated pixel capacity of resize_dyn_downscaled_buf,
+   * resize_dyn_upscaled_y, and resize_dyn_upscaled_uv.
+   */
+  size_t resize_dyn_scratch_pels;
+
+  /*!
+   * Reusable per-block sharpness-weighted MSE scratch array for dynamic resize
+   * percentile selection.
+   */
+  double *resize_dyn_sharp_mse;
+
+  /*!
+   * Reusable per-block sharpness-weighted AC scratch array for dynamic resize
+   * percentile selection.
+   */
+  double *resize_dyn_sharp_ac;
+
+  /*!
+   * Allocated block capacity of resize_dyn_sharp_mse and resize_dyn_sharp_ac.
+   */
+  int resize_dyn_sharp_blocks;
+
+  /*!
+   * Non-zero if the current keyframe's RESIZE_DYNAMIC denominator was
+   * pre-decided prior to temporal filtering and cached in resize_dyn_kf_denom.
+   */
+  uint8_t resize_dyn_kf_predecided;
+
+  /*!
+   * Cached horizontal RESIZE_DYNAMIC denominator pre-decided for the current
+   * keyframe prior to temporal filtering.
+   */
+  uint8_t resize_dyn_kf_denom;
+
+  /*!
+   * Cached vertical RESIZE_DYNAMIC denominator pre-decided for the current
+   * keyframe prior to temporal filtering.
+   */
+  uint8_t resize_dyn_kf_denom_v;
+
+  /*!
+   * Reusable resized frame buffers for running temporal filtering at the
+   * target resized resolution in RESIZE_DYNAMIC mode.
+   */
+  YV12_BUFFER_CONFIG resize_dyn_tf_bufs[MAX_LAG_BUFFERS];
+
+  /*!
    * Pointer to struct holding adaptive data/contexts/models for the tile during
    * encoding.
    */
@@ -2853,6 +3272,19 @@ typedef struct AV2_COMP {
   int intrabc_used;
 
   /*!
+   * Per 256x256 superblock, whether the previously encoded frame coded it as
+   * a single block (PARTITION_NONE at 256x256);
+   * Indexed by superblock row * sb256_map_stride + column.
+   */
+  uint8_t *sb256_none_prev;
+  /*! The same map being filled for the current frame. */
+  uint8_t *sb256_none_cur;
+  /*! Number of 256x256 superblock columns of sb256_none_prev/cur. */
+  int sb256_map_stride;
+  /*! Number of 256x256 superblock rows of sb256_none_prev/cur. */
+  int sb256_map_rows;
+
+  /*!
    * Loop Restoration context.
    */
   AV2LrStruct lr_ctxt;
@@ -2876,9 +3308,15 @@ typedef struct AV2_COMP {
   InterpSearchFlags interp_search_flags;
 
   /*!
-   * Set for screen contents or when screen content tools are enabled.
+   * Per-frame encoder screen-content tier (SCC_FRAME_NONE,
+   * SCC_FRAME_WEAK, or SCC_FRAME_STRONG).
    */
-  int is_screen_content_type;
+  SccFrameLevel is_screen_content_type;
+
+  /*!
+   * GOP-level screen-content state determined on each KEY_FRAME.
+   */
+  GopSccLevel kf_scc_level;
 
 #if CONFIG_COLLECT_PARTITION_STATS == 2
   /*!
@@ -3164,6 +3602,11 @@ typedef struct AV2_COMP {
    */
   CcsoCtx ccso_ctx;
   /*!
+   * GDF rate-distortion search buffers (allocated on first use, freed at
+   * encoder close).
+   */
+  GdfRdoBuffers gdf_rdo_bufs;
+  /*!
    * distortion between source and ccso input at sb level
    */
   uint64_t *unfiltered_dist_block;
@@ -3390,8 +3833,13 @@ void av2_set_downsample_filter_options(AV2_COMP *cpi);
 // However, the estimation is not accurate and may misclassify videos.
 // A slower but more accurate approach that determines whether to use screen
 // content tools is employed later. See av2_determine_sc_tools_with_encoding().
-void av2_set_screen_content_options(struct AV2_COMP *cpi,
-                                    FeatureFlags *features);
+GopSccLevel av2_set_screen_content_options(struct AV2_COMP *cpi,
+                                           FeatureFlags *features);
+
+/*!\brief Read-only sharp screen/UI content check on cpi->unfiltered_source for
+ * RESIZE_DYNAMIC temporal-filtering scale pre-decision.
+ */
+int av2_is_unfiltered_source_resize_dyn_sc(struct AV2_COMP *cpi);
 
 // av2 uses 10,000,000 ticks/second as time stamp
 #define TICKS_PER_SEC 10000000LL
@@ -3416,9 +3864,13 @@ static INLINE int frame_is_kf_gf_arf(const AV2_COMP *cpi) {
          update_type == KFFLT_UPDATE || update_type == GF_UPDATE;
 }
 
+static INLINE bool av2_is_strong_scc(const AV2_COMP *const cpi) {
+  return cpi->is_screen_content_type == SCC_FRAME_STRONG;
+}
+
 // TODO(huisu@google.com, youzhou@microsoft.com): enable hash-me for HBD.
 static INLINE int av2_use_hash_me(const AV2_COMP *const cpi) {
-  if (!cpi->common.features.is_scc_content_by_detector) return 0;
+  if (!av2_is_strong_scc(cpi)) return 0;
   return (cpi->common.features.allow_intrabc) &&
          (frame_is_intra_only(&cpi->common) ||
           cpi->common.features.allow_local_intrabc);
@@ -3480,12 +3932,19 @@ static INLINE int is_altref_enabled(int lag_in_frames, bool enable_auto_arf) {
 static INLINE int is_stat_generation_stage(const AV2_COMP *const cpi) {
   assert(IMPLIES(cpi->compressor_stage == LAP_STAGE,
                  cpi->oxcf.pass == 0 && cpi->lap_enabled));
-  return (cpi->compressor_stage == LAP_STAGE);
+  return (cpi->oxcf.pass == 1 || (cpi->compressor_stage == LAP_STAGE));
+}
+
+// Check if statistics consumption stage for two pass
+static INLINE int is_stat_consumption_stage_twopass(const AV2_COMP *const cpi) {
+  return (cpi->oxcf.pass == 2);
 }
 
 // Check if statistics consumption stage
 static INLINE int is_stat_consumption_stage(const AV2_COMP *const cpi) {
-  return (cpi->compressor_stage == ENCODE_STAGE && cpi->lap_enabled);
+  return (is_stat_consumption_stage_twopass(cpi) ||
+          (cpi->oxcf.pass == 0 && (cpi->compressor_stage == ENCODE_STAGE) &&
+           cpi->lap_enabled));
 }
 
 /*!\endcond */
@@ -3499,7 +3958,7 @@ static INLINE int is_stat_consumption_stage(const AV2_COMP *const cpi) {
  */
 static INLINE int has_no_stats_stage(const AV2_COMP *const cpi) {
   assert(IMPLIES(!cpi->lap_enabled, cpi->compressor_stage == ENCODE_STAGE));
-  return (!cpi->lap_enabled);
+  return (cpi->oxcf.pass == 0 && !cpi->lap_enabled);
 }
 /*!\cond */
 
@@ -3605,6 +4064,13 @@ static AVM_INLINE void enforce_max_ref_frames(AV2_COMP *cpi,
   MV_REFERENCE_FRAME ref_frame;
   int total_valid_refs = 0;
 
+  if (cpi->sf.rt_sf.rtc_enable_bru && cpi->common.bru.enabled &&
+      !cpi->common.bru.frame_inactive_flag &&
+      cpi->common.bru.update_ref_idx >= 0 &&
+      cpi->common.bru.update_ref_idx < INTER_REFS_PER_FRAME) {
+    *ref_frame_flags &= ~(1 << cpi->common.bru.update_ref_idx);
+  }
+
   for (ref_frame = 0; ref_frame < INTER_REFS_PER_FRAME; ++ref_frame) {
     if (*ref_frame_flags & (1 << ref_frame)) {
       total_valid_refs++;
@@ -3672,6 +4138,12 @@ static AVM_INLINE int is_psnr_calc_enabled(const AV2_COMP *cpi) {
 
   return cpi->b_calculate_psnr >= 1 && !is_stat_generation_stage(cpi) &&
          cm->immediate_output_picture;
+}
+
+// Check if VMAF tuning is enabled.
+static AVM_INLINE int is_vmaf_tuning_mode(const avm_tune_metric tuning) {
+  return tuning == AVM_TUNE_VMAF_MAX_GAIN ||
+         tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN;
 }
 
 #if CONFIG_COLLECT_PARTITION_STATS == 2
@@ -3783,6 +4255,29 @@ static INLINE void av2_set_seq_lr_tools_mask(SequenceHeader *const seq_params,
   }
 
   seq_params->lr_tools_disable_mask[1] |= DEF_UV_LR_TOOLS_DISABLE_MASK;
+}
+
+// Speed 0 8-bit base_qindex cutoff (+48 at 10-bit via MAXQ_OFFSET) for
+// keyframe palette gating: sits between CTC fine/medium keyframes (AI qp <=
+// 160, RA qp <= 210, 8-bit base_qindex <= 165) where un-gated palette hurts
+// game clips, and coarse keyframes (AI qp >= 185, RA qp = 235, base_qindex >=
+// 189) where small on-screen text and UI overlays still benefit.
+#define PALETTE_KF_TRIAL_SPEED0_MAX_QINDEX_8B 175
+
+// Returns true in GOOD mode when palette search should be gated by the
+// stricter detector check (av2_is_strong_scc) or the GOP keyframe
+// trial (kf_scc_level >= GOP_SCC_TRIAL_PASSED): speeds 1-5 when
+// !disable_palette, and speed 0 up to PALETTE_KF_TRIAL_SPEED0_MAX_QINDEX_8B.
+// Explicit qindex lets the keyframe trial pass q_orig before
+// av2_set_quantizer() sets base_qindex.
+static INLINE bool av2_gate_palette_by_kf_trial(const AV2_COMP *cpi,
+                                                int qindex) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const AV2EncoderConfig *const oxcf = &cpi->oxcf;
+  if (oxcf->mode != GOOD || cpi->sf.intra_sf.disable_palette) return false;
+  if (oxcf->speed >= 1) return true;
+  const int qindex_offset = MAXQ_OFFSET * (cm->seq_params.bit_depth - 8);
+  return qindex <= PALETTE_KF_TRIAL_SPEED0_MAX_QINDEX_8B + qindex_offset;
 }
 
 /*!\endcond */

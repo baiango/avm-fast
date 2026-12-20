@@ -41,7 +41,7 @@
 
 #define MIN_BOOST_COMBINE_FACTOR 4.0
 #define MAX_BOOST_COMBINE_FACTOR 12.0
-// TODO(urvang): Augment array for FLEX_PARTITION: used in speed >= 3.
+// TODO(urvang): Augment array for FLEX_PARTITION: used in speed >= 4.
 
 const int av2_default_tx_type_probs
     [FRAME_UPDATE_TYPES][TX_SIZES_ALL][PRIMARY_TX_TYPES] = {
@@ -302,13 +302,18 @@ void av2_apply_active_map(AV2_COMP *cpi) {
   }
 }
 
+void av2_gop_bit_allocation(const AV2_COMP *cpi, RATE_CONTROL *const rc,
+                            GF_GROUP *gf_group, int is_key_frame, int use_arf,
+                            int64_t gf_group_bits);
+
 static void process_tpl_stats_frame(AV2_COMP *cpi) {
-  const GF_GROUP *const gf_group = &cpi->gf_group;
+  GF_GROUP *const gf_group = &cpi->gf_group;
   AV2_COMMON *const cm = &cpi->common;
 
   assert(IMPLIES(gf_group->size > 0, gf_group->index < gf_group->size));
 
   const int tpl_idx = gf_group->index;
+  if (tpl_idx >= MAX_TPL_FRAME_IDX) return;
   TplParams *const tpl_data = &cpi->tpl_data;
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_idx];
   TplDepStats *tpl_stats = tpl_frame->tpl_stats_ptr;
@@ -335,27 +340,44 @@ static void process_tpl_stats_frame(AV2_COMP *cpi) {
       }
     }
 
-    if (mc_dep_cost_base == 0) {
+    if (mc_dep_cost_base <= 0 || intra_cost_base <= 0) {
       tpl_frame->is_valid = 0;
     } else {
       avm_clear_system_state();
       cpi->rd.r0 = (double)intra_cost_base / mc_dep_cost_base;
       if (is_frame_tpl_eligible(gf_group, gf_group->index)) {
+        const int prior_gfu_boost = cpi->rc.gfu_boost;
         if (cpi->lap_enabled) {
           double min_boost_factor = sqrt(cpi->rc.baseline_gf_interval);
           const int gfu_boost = get_gfu_boost_from_r0_lap(
               min_boost_factor, MAX_GFUBOOST_FACTOR, cpi->rd.r0,
               cpi->rc.num_stats_required_for_gfu_boost);
-          // printf("old boost %d new boost %d\n", cpi->rc.gfu_boost,
-          //        gfu_boost);
           cpi->rc.gfu_boost = combine_prior_with_tpl_boost(
               min_boost_factor, MAX_BOOST_COMBINE_FACTOR, cpi->rc.gfu_boost,
               gfu_boost, cpi->rc.num_stats_used_for_gfu_boost);
         } else {
-          const int gfu_boost = (int)(200.0 / cpi->rd.r0);
+          const int gfu_boost = (int)(200.0 / AVMMAX(cpi->rd.r0, 1e-6));
           cpi->rc.gfu_boost = combine_prior_with_tpl_boost(
               MIN_BOOST_COMBINE_FACTOR, MAX_BOOST_COMBINE_FACTOR,
               cpi->rc.gfu_boost, gfu_boost, cpi->rc.frames_to_key);
+        }
+        // Upward-only TPL GOP bit reallocation: when TPL determines an ARF has
+        // higher long-horizon propagation than the first-pass prior (e.g., last
+        // GOP before a scene cut where forward_frames==0 floored prior boost to
+        // 50 * b_frames), update the GOP bit allocation upward so the ARF
+        // receives its true R-D share. Avoid lowering allocations downward
+        // because AV2's 200.0 / r0 constant under-estimates high-motion priors.
+        const FRAME_UPDATE_TYPE ut = gf_group->update_type[gf_group->index];
+        if (is_stat_consumption_stage(cpi) &&
+            (ut == ARF_UPDATE || ut == GF_UPDATE) &&
+            cpi->rc.gf_group_bits > 0 && cpi->rc.gfu_boost > prior_gfu_boost) {
+          const int is_kf_gop = (gf_group->update_type[0] == KF_UPDATE ||
+                                 gf_group->update_type[0] == KFFLT_UPDATE);
+          av2_gop_bit_allocation(cpi, &cpi->rc, gf_group, is_kf_gop,
+                                 gf_group->arf_index != -1,
+                                 cpi->rc.gf_group_bits);
+          cpi->rc.base_frame_target = gf_group->bit_allocation[gf_group->index];
+          av2_set_target_rate(cpi, cm->width, cm->height);
         }
       }
       avm_clear_system_state();
@@ -375,6 +397,38 @@ void av2_set_size_dependent_vars(AV2_COMP *cpi, int *q, int *bottom_index,
       is_frame_tpl_eligible(gf_group, gf_group->index)) {
     process_tpl_stats_frame(cpi);
     av2_tpl_rdmult_setup(cpi);
+  } else if (cpi->oxcf.algo_cfg.enable_tpl_model &&
+             cpi->oxcf.q_cfg.deltaq_mode == DELTA_Q_OBJECTIVE &&
+             cpi->oxcf.q_cfg.aq_mode == NO_AQ &&
+             gf_group->index < MAX_TPL_FRAME_IDX &&
+             gf_group->update_type[gf_group->index] == INTNL_ARF_UPDATE &&
+             cpi->tpl_data.tpl_frame[gf_group->index].is_valid) {
+    // Frame-normalized cross-SB TPL rdmult scaling on internal ARFs (L2..L5)
+    // without writing delta-q syntax bits (pure encoder-only RDO modulation,
+    // read-only inside row-MT encoding).
+    process_tpl_stats_frame(cpi);
+    av2_tpl_rdmult_setup(cpi);
+    const int mi_cols_sr = av2_pixels_to_mi(cm->width);
+    const int num_mi_w = mi_size_wide[BLOCK_16X16];
+    const int num_mi_h = mi_size_high[BLOCK_16X16];
+    const int num_cols = (mi_cols_sr + num_mi_w - 1) / num_mi_w;
+    const int num_rows = (cm->mi_params.mi_rows + num_mi_h - 1) / num_mi_h;
+    const int nblks = num_rows * num_cols;
+    if (cpi->tpl_data.tpl_frame[gf_group->index].is_valid && nblks > 0 &&
+        cpi->tpl_rdmult_scaling_factors != NULL &&
+        cpi->tpl_sb_rdmult_scaling_factors != NULL) {
+      avm_clear_system_state();
+      double log_sum = 0.0;
+      for (int idx = 0; idx < nblks; ++idx) {
+        log_sum += log(AVMMAX(cpi->tpl_rdmult_scaling_factors[idx], 1e-4));
+      }
+      const double inv_gmean = exp(-log_sum / (double)nblks);
+      for (int idx = 0; idx < nblks; ++idx) {
+        const double sc = cpi->tpl_rdmult_scaling_factors[idx] * inv_gmean;
+        cpi->tpl_sb_rdmult_scaling_factors[idx] = fclamp(sc, 0.5, 2.0);
+      }
+      avm_clear_system_state();
+    }
   }
 
   if (cm->bridge_frame_info.is_bridge_frame) {
@@ -383,6 +437,13 @@ void av2_set_size_dependent_vars(AV2_COMP *cpi, int *q, int *bottom_index,
     // Decide q and q bounds.
     *q = av2_rc_pick_q_and_bounds(cpi, &cpi->rc, cm->width, cm->height,
                                   cpi->gf_group.index, bottom_index, top_index);
+
+  if (cpi->oxcf.rc_cfg.over_shoot_pct == 0) {
+    *top_index = cpi->rc.worst_quality;
+  }
+  if (cpi->oxcf.rc_cfg.under_shoot_pct == 0) {
+    *bottom_index = cpi->rc.best_quality;
+  }
 }
 
 void reset_film_grain_chroma_params(avm_film_grain_t *pars) {
@@ -664,12 +725,20 @@ void av2_scale_references(AV2_COMP *cpi, const InterpFilter filter,
             avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
                                "Failed to allocate frame buffer");
           }
-          if (use_optimized_scaler && cm->seq_params.bit_depth == AVM_BITS_8)
-            av2_resize_and_extend_frame(ref, &new_fb->buf, filter, phase,
-                                        num_planes);
-          else
-            av2_resize_and_extend_frame_nonnormative(
-                ref, &new_fb->buf, (int)cm->seq_params.bit_depth, num_planes);
+#if CONFIG_LANCZOS_RESAMPLE
+          if (!av2_try_resize_lanczos_and_extend_frame(
+                  ref, &new_fb->buf, (int)cm->seq_params.bit_depth,
+                  num_planes)) {
+#endif  // CONFIG_LANCZOS_RESAMPLE
+            if (use_optimized_scaler && cm->seq_params.bit_depth == AVM_BITS_8)
+              av2_resize_and_extend_frame(ref, &new_fb->buf, filter, phase,
+                                          num_planes);
+            else
+              av2_resize_and_extend_frame_nonnormative(
+                  ref, &new_fb->buf, (int)cm->seq_params.bit_depth, num_planes);
+#if CONFIG_LANCZOS_RESAMPLE
+          }
+#endif  // CONFIG_LANCZOS_RESAMPLE
           cpi->scaled_ref_buf[ref_frame] = new_fb;
           alloc_frame_mvs(cm, new_fb);
           if (!cache_designated) {
@@ -708,36 +777,42 @@ BLOCK_SIZE av2_select_sb_size(const AV2_COMP *const cpi) {
 
   assert(oxcf->tool_cfg.superblock_size == AVM_SUPERBLOCK_SIZE_DYNAMIC);
 
+  const int short_side =
+      AVMMIN(oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height);
   BLOCK_SIZE chosen;
-  if (oxcf->resize_cfg.resize_mode != RESIZE_NONE) {
-    // Use the configured size (top resolution) for spatial layers or
-    // on resize.
-    chosen = AVMMIN(oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height) >= 720
-                 ? BLOCK_256X256
-             : AVMMIN(oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height) > 480
-                 ? BLOCK_128X128
-                 : BLOCK_64X64;
-  } else if (oxcf->speed > 1 && !av2_wants_two_pass_partition(oxcf)) {
+  if (oxcf->mode == GOOD && oxcf->speed >= 8) {
+    // At GOOD speed >= 8, cap superblock size consistently across resize and
+    // non-resize (and regardless of two-pass partition search) to limit
+    // partition search cost: 128x128 at >= 720p, 64x64 below 720p.
+    chosen = short_side >= 720 ? BLOCK_128X128 : BLOCK_64X64;
+  } else if (oxcf->resize_cfg.resize_mode != RESIZE_NONE) {
+    // Use the configured size (top resolution) on resize so superblock size
+    // stays constant across frames and passes, while matching the RESIZE_NONE
+    // speed heuristic at the top resolution.
+    if (oxcf->speed >= 3 && !av2_wants_two_pass_partition(oxcf)) {
+      chosen = short_side > 480 ? BLOCK_128X128 : BLOCK_64X64;
+    } else {
+      chosen = short_side >= 720  ? BLOCK_256X256
+               : short_side > 480 ? BLOCK_128X128
+                                  : BLOCK_64X64;
+    }
+  } else if (oxcf->speed >= 3 && !av2_wants_two_pass_partition(oxcf)) {
     // TODO(any): Possibly could improve this with a heuristic.
     // When resize is on, 'cm->width / height' can change between calls, so we
     // don't apply this heuristic there. Things break if superblock size
     // changes between the first pass and second pass encoding, which is why
-    // this heuristic is not configured as a speed-feature. Two-pass partition
-    // search requires a large superblock, so the small-SB heuristic is
-    // guarded on the same predicate.
+    // this heuristic is not configured as a speed-feature. For speeds < 8,
+    // two-pass partition search prefers a larger superblock, so the small-SB
+    // heuristic is guarded on the same predicate.
     const AV2_COMMON *const cm = &cpi->common;
     chosen = AVMMIN(cm->width, cm->height) > 480 ? BLOCK_128X128 : BLOCK_64X64;
   } else {
-    chosen = AVMMIN(oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height) >= 720
-                 ? BLOCK_256X256
-                 : BLOCK_128X128;
+    chosen = short_side >= 720 ? BLOCK_256X256 : BLOCK_128X128;
   }
 
   // Never choose an SB larger than the shortest side of the frame. This
   // avoids a known issue where two-pass partition on multi-layer content
   // produces a malformed OBU when the SB spans a small frame.
-  const int short_side =
-      AVMMIN(oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height);
   while (chosen != BLOCK_64X64 && block_size_wide[chosen] > short_side) {
     chosen = (chosen == BLOCK_256X256) ? BLOCK_128X128 : BLOCK_64X64;
   }
@@ -750,7 +825,7 @@ void reallocate_sb_size_dependent_buffers(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const int num_planes = av2_num_planes(cm);
 
-  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg);
+  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
   av2_free_context_buffers(cm);
   av2_free_shared_coeff_buffer(&cpi->td.shared_coeff_buf);
   av2_free_sms_tree(&cpi->td);
@@ -764,6 +839,7 @@ void reallocate_sb_size_dependent_buffers(AV2_COMP *cpi) {
   av2_free_pmc(cpi->td.firstpass_ctx, num_planes);
   cpi->td.firstpass_ctx = NULL;
   alloc_compressor_data(cpi);
+  alloc_mb_mode_info_buffers(cpi);
   if (av2_alloc_above_context_buffers(&cm->above_contexts, cm->tiles.rows,
                                       cm->mi_params.mi_cols, num_planes)) {
     avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
@@ -827,7 +903,7 @@ void av2_setup_frame(AV2_COMP *cpi) {
   }
   av2_set_frame_sb_size(cm, cm->seq_params.sb_size);
   cpi->td.sb_size = cm->sb_size;
-  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg);
+  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
   if (cm->sb_size != old_sb_size) {
     // Reallocate sb_size-dependent buffers if the sb_size has changed.
     reallocate_sb_size_dependent_buffers(cpi);
@@ -845,6 +921,7 @@ void av2_setup_frame(AV2_COMP *cpi) {
     av2_free_pmc(cpi->td.firstpass_ctx, av2_num_planes(cm));
     cpi->td.firstpass_ctx = NULL;
     alloc_compressor_data(cpi);
+    alloc_mb_mode_info_buffers(cpi);
     if (av2_alloc_above_context_buffers(&cm->above_contexts, cm->tiles.rows,
                                         cm->mi_params.mi_cols,
                                         av2_num_planes(cm))) {
@@ -867,10 +944,9 @@ void av2_setup_frame(AV2_COMP *cpi) {
 // The second encoding is with screen content tools.
 // We compare the psnr and frame size to make the decision.
 static void screen_content_tools_determination(
-    AV2_COMP *cpi, const int allow_screen_content_tools_orig_decision,
-    const int allow_intrabc_orig_decision,
-    const int is_screen_content_type_orig_decision, const int pass,
-    int *projected_size_pass, PSNR_STATS *psnr) {
+    AV2_COMP *cpi, const int orig_allow_sc, const int orig_allow_intrabc,
+    const SccFrameLevel orig_scc_type, const bool gate_by_kf_trial,
+    const int pass, int *projected_size_pass, PSNR_STATS *psnr) {
   AV2_COMMON *const cm = &cpi->common;
   FeatureFlags *const features = &cm->features;
   projected_size_pass[pass] = cpi->rc.projected_frame_size;
@@ -894,38 +970,35 @@ static void screen_content_tools_determination(
   const double palette_ratio =
       (double)cpi->palette_pixel_num / (double)(cm->height * cm->width);
   const int psnr_diff_is_large = (psnr_diff > STRICT_PSNR_DIFF_THRESH);
+  // Under palette gating, raise the ratio_is_large bar from >= 0.01% palette
+  // pixels to >= 1.5% with > 4 dB/ratio gain, or >= 2.0% with >= 0.05 dB gain
+  // (alongside psnr_diff > 0.88 dB above).
   // Note: These two conditions are intentionally separated because combining
   // them can cause division by zero under some compiler configurations (e.g.
   // clang-16 + address sanitizer) when palette_ratio == 0.0.
-  int ratio_is_large = (palette_ratio >= 0.0001);
+  const double min_palette_ratio = gate_by_kf_trial ? 0.015 : 0.0001;
+  int ratio_is_large = (palette_ratio >= min_palette_ratio);
   if (ratio_is_large) {
-    ratio_is_large = ((psnr_diff / palette_ratio) > 4);
+    ratio_is_large =
+        ((psnr_diff / palette_ratio) > 4) ||
+        (gate_by_kf_trial && palette_ratio >= 0.02 && psnr_diff >= 0.05);
   }
   const int is_sc_encoding_much_better = (psnr_diff_is_large || ratio_is_large);
-
-  // the following two flags are used to determine if we enable intrabc or not.
-  // Since intrabc is an expensive tool, we raise the threshold of
-  // palette_ratio.
-  // Note: these two conditions are intentionally separated (see note above).
-  int ratio_is_large_2 = (palette_ratio >= 0.25);
-  if (ratio_is_large_2) {
-    ratio_is_large_2 = ((psnr_diff / palette_ratio) > 4);
-  }
-  const int is_sc_encoding_much_better_2 =
-      (psnr_diff_is_large || ratio_is_large_2);
   if (is_sc_encoding_much_better) {
     // Use screen content tools, if we get coding gain.
     features->allow_screen_content_tools = 1;
-    features->allow_intrabc =
-        (is_sc_encoding_much_better_2 || cpi->intrabc_used ||
-         allow_intrabc_orig_decision);
-    cpi->is_screen_content_type = 1;
+    features->allow_intrabc = cpi->intrabc_used || orig_allow_intrabc;
+    cpi->is_screen_content_type = SCC_FRAME_WEAK;
+    cpi->kf_scc_level = GOP_SCC_TRIAL_PASSED;
   } else {
     // Use original screen content decision.
-    features->allow_screen_content_tools =
-        allow_screen_content_tools_orig_decision;
-    features->allow_intrabc = allow_intrabc_orig_decision;
-    cpi->is_screen_content_type = is_screen_content_type_orig_decision;
+    features->allow_screen_content_tools = orig_allow_sc;
+    features->allow_intrabc = orig_allow_intrabc;
+    cpi->is_screen_content_type = orig_scc_type;
+    cpi->kf_scc_level =
+        orig_allow_sc
+            ? (gate_by_kf_trial ? GOP_SCC_WEAK_NO_PAL : GOP_SCC_TRIAL_PASSED)
+            : GOP_SCC_NONE;
   }
 }
 
@@ -939,7 +1012,7 @@ static void set_encoding_params_for_screen_content(AV2_COMP *cpi,
     // Use a high q, and a fixed block size for fast encoding.
     cm->features.allow_screen_content_tools = 0;
     cm->features.allow_intrabc = 0;
-    cpi->is_screen_content_type = 0;
+    cpi->is_screen_content_type = SCC_FRAME_NONE;
     cpi->sf.part_sf.partition_search_type = FIXED_PARTITION;
     cpi->sf.part_sf.fixed_partition_size = BLOCK_32X32;
     return;
@@ -950,14 +1023,14 @@ static void set_encoding_params_for_screen_content(AV2_COMP *cpi,
   cm->features.allow_screen_content_tools = 1;
   // TODO(chengchen): turn intrabc on could lead to data race issue.
   // cm->allow_intrabc = 1;
-  cpi->is_screen_content_type = 1;
+  cpi->is_screen_content_type = SCC_FRAME_WEAK;
   cpi->sf.part_sf.partition_search_type = FIXED_PARTITION;
   cpi->sf.part_sf.fixed_partition_size = BLOCK_32X32;
 }
 
 // Determines whether to use screen content tools for the key frame group.
-// This function modifies "cm->features.allow_screen_content_tools",
-// "cm->features.allow_intrabc" and "cpi->is_screen_content_type".
+// Updates cm->features.allow_screen_content_tools, cm->features.allow_intrabc,
+// cpi->is_screen_content_type, and cpi->kf_scc_level.
 void av2_determine_sc_tools_with_encoding(AV2_COMP *cpi, const int q_orig) {
   AV2_COMMON *const cm = &cpi->common;
   const AV2EncoderConfig *const oxcf = &cpi->oxcf;
@@ -966,18 +1039,36 @@ void av2_determine_sc_tools_with_encoding(AV2_COMP *cpi, const int q_orig) {
   int projected_size_pass[3] = { 0 };
   PSNR_STATS psnr[3];
   const int is_key_frame = cm->current_frame.frame_type == KEY_FRAME;
-  const int allow_screen_content_tools_orig_decision =
-      cm->features.allow_screen_content_tools;
-  const int allow_intrabc_orig_decision = cm->features.allow_intrabc;
-  const int is_screen_content_type_orig_decision = cpi->is_screen_content_type;
-  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) {
-    cm->features.allow_screen_content_tools = cm->features.allow_intrabc = 1;
+  // Inter frames reuse the preceding keyframe's cpi->kf_scc_level.
+  if (!is_key_frame) return;
+  if (cpi->sf.intra_sf.disable_palette) {
+    if (cpi->kf_scc_level == GOP_SCC_TRIAL_CAND) {
+      cpi->kf_scc_level = GOP_SCC_NONE;
+    }
     return;
   }
-
-  // Turn off the encoding trial for some cases.
-  if (oxcf->kf_cfg.fwd_kf_enabled || is_screen_content_type_orig_decision ||
-      !is_key_frame) {
+  const int orig_allow_sc = cm->features.allow_screen_content_tools;
+  const int orig_allow_intrabc = cm->features.allow_intrabc;
+  const SccFrameLevel orig_scc_type = cpi->is_screen_content_type;
+  const bool gate_by_kf_trial = av2_gate_palette_by_kf_trial(cpi, q_orig);
+  // Trust the stricter per-frame check in av2_set_screen_content_options()
+  // without running the trial; <= 2% low-color keyframes fast-reject below.
+  if (av2_is_strong_scc(cpi)) {
+    cpi->kf_scc_level = GOP_SCC_STRONG;
+    return;
+  }
+  const bool allow_sc_kf_trial =
+      (cm->seq_params.force_screen_content_tools == 2) &&
+      (cpi->kf_scc_level >= GOP_SCC_TRIAL_CAND);
+  if (gate_by_kf_trial && !allow_sc_kf_trial) {
+    cpi->kf_scc_level = orig_allow_sc ? GOP_SCC_WEAK_NO_PAL : GOP_SCC_NONE;
+    return;
+  }
+  // When gate_by_kf_trial is true, still run the trial on keyframes that only
+  // passed the looser allow_screen_content_tools check.
+  if (oxcf->kf_cfg.fwd_kf_enabled ||
+      (!gate_by_kf_trial && orig_scc_type != SCC_FRAME_NONE)) {
+    cpi->kf_scc_level = orig_allow_sc ? GOP_SCC_TRIAL_PASSED : GOP_SCC_NONE;
     return;
   }
 
@@ -987,9 +1078,11 @@ void av2_determine_sc_tools_with_encoding(AV2_COMP *cpi, const int q_orig) {
   // Use a high q and a fixed partition to do quick encoding.
   const int q_for_screen_content_quick_run =
       is_lossless_requested(&oxcf->rc_cfg) ? q_orig : AVMMAX(q_orig, 200);
-  const int partition_search_type_orig = cpi->sf.part_sf.partition_search_type;
-  const BLOCK_SIZE fixed_partition_block_size_orig =
-      cpi->sf.part_sf.fixed_partition_size;
+  // Save full speed/winner-mode state so q >= 200 overrides from
+  // av2_set_speed_features_qindex_dependent() (e.g., predict_dc_level) do not
+  // leak when q_orig is lower.
+  const SPEED_FEATURES sf_orig = cpi->sf;
+  const WinnerModeParams winner_mode_params_orig = cpi->winner_mode_params;
 
   // Setup necessary params for encoding, including frame source, etc.
   avm_clear_system_state();
@@ -1022,6 +1115,8 @@ void av2_determine_sc_tools_with_encoding(AV2_COMP *cpi, const int q_orig) {
 
   // The two encoding passes aim to help determine whether to use screen
   // content tools, with a high q and fixed partition.
+  // Enable palette during pass 1 so the trial can measure its coding gain.
+  cpi->kf_scc_level = GOP_SCC_TRIAL_PASSED;
   for (int pass = 0; pass < 2; ++pass) {
     set_encoding_params_for_screen_content(cpi, pass);
     av2_set_quantizer(cpi, q_cfg->qm_minlevel, q_cfg->qm_maxlevel,
@@ -1039,16 +1134,20 @@ void av2_determine_sc_tools_with_encoding(AV2_COMP *cpi, const int q_orig) {
     // transform / motion compensation build reconstruction frame
     av2_encode_frame(cpi);
     // Screen content decision
-    screen_content_tools_determination(
-        cpi, allow_screen_content_tools_orig_decision,
-        allow_intrabc_orig_decision, is_screen_content_type_orig_decision, pass,
-        projected_size_pass, psnr);
+    screen_content_tools_determination(cpi, orig_allow_sc, orig_allow_intrabc,
+                                       orig_scc_type, gate_by_kf_trial, pass,
+                                       projected_size_pass, psnr);
   }
   assert(is_key_frame);
-  cm->features.kf_allow_sc_tools = cm->features.allow_screen_content_tools;
-  // Set partition speed feature back.
-  cpi->sf.part_sf.partition_search_type = partition_search_type_orig;
-  cpi->sf.part_sf.fixed_partition_size = fixed_partition_block_size_orig;
+  if (gate_by_kf_trial) {
+    cpi->sf = sf_orig;
+    cpi->winner_mode_params = winner_mode_params_orig;
+  } else {
+    // Set partition speed feature back.
+    cpi->sf.part_sf.partition_search_type =
+        sf_orig.part_sf.partition_search_type;
+    cpi->sf.part_sf.fixed_partition_size = sf_orig.part_sf.fixed_partition_size;
+  }
 }
 
 static void fix_interp_filter(InterpFilter *const interp_filter,

@@ -14,11 +14,28 @@
 #include "av2/encoder/ml.h"
 #include "avm_ports/avm_once.h"
 #include "avm_ports/system_state.h"
+#include "config/av2_rtcd.h"
 
 #include <assert.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+
+#include "config/avm_config.h"
+
+#if ARCH_X86
+// On 32-bit x86, scalar float operations run on the x87 unit, which rounds to
+// 64 bits by default. Round to 24 bits like the SSE float operations of the
+// SIMD kernels, so av2_intra_mlp_layer() gives the same results whether the C
+// or a SIMD version is used. x86-64 already does scalar float math in SSE.
+#include "avm_ports/x86.h"
+#define FLOATING_POINT_SET_SINGLE_PRECISION \
+  unsigned short x87_orig_mode = x87_set_single_precision();
+#define FLOATING_POINT_RESTORE_PRECISION x87_set_control_word(x87_orig_mode);
+#else
+#define FLOATING_POINT_SET_SINGLE_PRECISION
+#define FLOATING_POINT_RESTORE_PRECISION
+#endif  // ARCH_X86
 
 /* Per-bsize HORZ threshold LUT: [bsize_slot]
  * bsize_slot: 0=128x128, 1=64x64, 2=32x32, 3=16x16, 4=8x8 */
@@ -456,6 +473,54 @@ static void sms_nn_predict_unified(const float *const feat, int slot,
 }
 #endif
 
+
+#if !defined(__ARM_NEON)
+/* Input-major copies of the hidden-layer weights above, so those layers can run
+ * through av2_intra_mlp_layer(). That sums each output in the order
+ * av2_nn_predict() does (bias, then inputs in order), so the outputs are
+ * identical. */
+static float sms_w1_t[SMS_N_BSIZE_SLOTS]
+                     [SMS_UNIFIED_IN_DIM * SMS_UNIFIED_H1_DIM];
+static float sms_w2_t[SMS_N_BSIZE_SLOTS]
+                     [SMS_UNIFIED_H1_DIM * SMS_UNIFIED_H2_DIM];
+static float sms_w3_t[SMS_N_BSIZE_SLOTS]
+                     [SMS_UNIFIED_N_CLASSES * SMS_UNIFIED_H2_DIM];
+
+static void transpose_weights(const float *w, int num_out, int num_in,
+                              float *w_t) {
+  for (int o = 0; o < num_out; o++)
+    for (int i = 0; i < num_in; i++) w_t[i * num_out + o] = w[o * num_in + i];
+}
+
+static void init_sms_nn_weights_t(void) {
+  for (int s = 0; s < SMS_N_BSIZE_SLOTS; s++) {
+    const NN_CONFIG *cfg = &sms_nn_configs[s];
+    transpose_weights(cfg->weights[0], SMS_UNIFIED_H1_DIM, SMS_UNIFIED_IN_DIM,
+                      sms_w1_t[s]);
+    transpose_weights(cfg->weights[1], SMS_UNIFIED_H2_DIM, SMS_UNIFIED_H1_DIM,
+                      sms_w2_t[s]);
+    transpose_weights(cfg->weights[2], SMS_UNIFIED_N_CLASSES,
+                      SMS_UNIFIED_H2_DIM, sms_w3_t[s]);
+  }
+}
+
+// Same result as av2_nn_predict(feat, &sms_nn_configs[slot], 1, out).
+static void sms_nn_predict(int slot, const float *feat, float *out) {
+  avm_once(init_sms_nn_weights_t);
+  const NN_CONFIG *cfg = &sms_nn_configs[slot];
+  float h1[SMS_UNIFIED_H1_DIM], h2[SMS_UNIFIED_H2_DIM];
+  FLOATING_POINT_SET_SINGLE_PRECISION
+  av2_intra_mlp_layer(feat, SMS_UNIFIED_IN_DIM, sms_w1_t[slot], cfg->bias[0],
+                      h1, SMS_UNIFIED_H1_DIM, 1);
+  av2_intra_mlp_layer(h1, SMS_UNIFIED_H1_DIM, sms_w2_t[slot], cfg->bias[1], h2,
+                      SMS_UNIFIED_H2_DIM, 1);
+  av2_intra_mlp_layer(h2, SMS_UNIFIED_H2_DIM, sms_w3_t[slot], cfg->bias[2], out,
+                      SMS_UNIFIED_N_CLASSES, 0);
+  FLOATING_POINT_RESTORE_PRECISION
+  av2_nn_output_prec_reduce(out, SMS_UNIFIED_N_CLASSES);
+}
+#endif  // !defined(__ARM_NEON)
+
 static int sms_active_thresholds_safe(const AV2_COMP *cpi, const MACROBLOCK *x,
                                       int slot);
 
@@ -483,8 +548,7 @@ void av2_sms_unified_compute(AV2_COMP *const cpi, MACROBLOCK *x,
   sms_nn_predict_unified(feat, slot, probs);
   av2_nn_output_prec_reduce(probs, SMS_UNIFIED_N_CLASSES);
 #else
-  const NN_CONFIG *nn_config = &sms_nn_configs[slot];
-  av2_nn_predict(feat, nn_config, 1, probs);
+  sms_nn_predict(slot, feat, probs);
 #endif
   float top1 = probs[0], top2 = -1e30f;
   int top_idx = 0;
@@ -517,7 +581,7 @@ void av2_sms_unified_prune_horz(const AV2_COMP *cpi,
                                 SIMPLE_MOTION_DATA_TREE *sms_tree,
                                 PartitionSearchState *part_search_state) {
   if (!sms_tree || !sms_tree->sms_unified_valid) return;
-  if (cpi->is_screen_content_type) return;
+  if (frame_is_intra_only(&cpi->common) || cpi->is_screen_content_type) return;
 
   const float *probs = sms_tree->sms_unified_probs;
   const int slot = sms_bsize_slot(sms_tree->block_size);
@@ -577,7 +641,7 @@ void av2_sms_unified_prune_vert(const AV2_COMP *cpi, const MACROBLOCK *x,
                                 SIMPLE_MOTION_DATA_TREE *sms_tree,
                                 PartitionSearchState *part_search_state) {
   if (!sms_tree || !sms_tree->sms_unified_valid) return;
-  if (cpi->is_screen_content_type) return;
+  if (frame_is_intra_only(&cpi->common) || cpi->is_screen_content_type) return;
 
   const float *probs = sms_tree->sms_unified_probs;
   const int slot = sms_bsize_slot(sms_tree->block_size);

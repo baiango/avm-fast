@@ -207,7 +207,7 @@ static const uint32_t *quant_weighted_dz_thresholds(
 }
 
 static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
-    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
+    const int use_deadzone_boost, const tran_low_t *coeff_ptr,
     intptr_t count, const int32_t *zbin_ptr, const int32_t *round_ptr,
     const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
     tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
@@ -223,7 +223,7 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
   (void)iscan;
   int abs_coeff_scale = 1;
   int dequant_ptr_scale = 1;
-  if (use_tcq_deadzone_boost == 1) {  // 5/9
+  if (use_deadzone_boost == 1) {  // 5/9
     abs_coeff_scale = 9;
     dequant_ptr_scale = 10;
   }
@@ -474,7 +474,7 @@ static QUANT_NOINLINE void highbd_quantize_fp_helper_c(
 
 #if HAVE_NEON && defined(__aarch64__)
 void av2_highbd_quantize_fp_neon_bounded(
-    const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr,
+    const int use_deadzone_boost, const tran_low_t *coeff_ptr,
     intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr,
     const int32_t *quant_ptr, const int32_t *quant_shift_ptr,
     tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr,
@@ -482,7 +482,7 @@ void av2_highbd_quantize_fp_neon_bounded(
     int log_scale, int max_abs_coeff);
 #endif
 
-void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
+void av2_highbd_quantize_fp_facade(const int use_deadzone_boost,
                                    const tran_low_t *coeff_ptr,
                                    intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
                                    tran_low_t *qcoeff_ptr,
@@ -492,7 +492,7 @@ void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
   const qm_val_t *qm_ptr = qparam->qmatrix;
   const qm_val_t *iqm_ptr = qparam->iqmatrix;
   if (UNLIKELY(qm_ptr != NULL && iqm_ptr != NULL)) {
-    highbd_quantize_fp_helper_c(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
+    highbd_quantize_fp_helper_c(use_deadzone_boost, coeff_ptr, n_coeffs,
                                 p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
                                 p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
                                 p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
@@ -504,12 +504,12 @@ void av2_highbd_quantize_fp_facade(const int use_tcq_deadzone_boost,
   // 2^19 (primary/WHT <= 524160, IST/CCTX clamps <= 2^(7+bd)); 2^20 proves
   // that adding either log-scaled rounding cannot overflow.
   av2_highbd_quantize_fp_neon_bounded(
-      use_tcq_deadzone_boost, coeff_ptr, n_coeffs, p->zbin_QTX,
+      use_deadzone_boost, coeff_ptr, n_coeffs, p->zbin_QTX,
       p->round_fp_QTX, p->quant_fp_QTX, p->quant_shift_QTX, qcoeff_ptr,
       dqcoeff_ptr, p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
       qparam->log_scale, 1 << 20);
 #else
-  av2_highbd_quantize_fp(use_tcq_deadzone_boost, coeff_ptr, n_coeffs,
+  av2_highbd_quantize_fp(use_deadzone_boost, coeff_ptr, n_coeffs,
                          p->zbin_QTX, p->round_fp_QTX, p->quant_fp_QTX,
                          p->quant_shift_QTX, qcoeff_ptr, dqcoeff_ptr,
                          p->dequant_QTX, eob_ptr, sc->scan, sc->iscan,
@@ -538,14 +538,14 @@ static INLINE int quant_weighted_b_dense(const tran_low_t *coeff_ptr,
   return 1;
 }
 
-void av2_highbd_quantize_b_facade(const int use_tcq_deadzone_boost,
+void av2_highbd_quantize_b_facade(const int use_deadzone_boost,
                                   const tran_low_t *coeff_ptr,
                                   intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
                                   tran_low_t *qcoeff_ptr,
                                   tran_low_t *dqcoeff_ptr, uint16_t *eob_ptr,
                                   const SCAN_ORDER *sc,
                                   const QUANT_PARAM *qparam) {
-  (void)use_tcq_deadzone_boost;
+  (void)use_deadzone_boost;
   const qm_val_t *qm_ptr = qparam->qmatrix;
   const qm_val_t *iqm_ptr = qparam->iqmatrix;
   if (qparam->use_quant_b_adapt) {
@@ -581,7 +581,7 @@ void av2_highbd_quantize_b_facade(const int use_tcq_deadzone_boost,
     if (qm_ptr != NULL && iqm_ptr != NULL) {
       if (quant_weighted_b_dense(coeff_ptr, n_coeffs, p->dequant_QTX,
                                  sc->scan, qm_ptr)) {
-        av2_highbd_quantize_fp_facade(use_tcq_deadzone_boost, coeff_ptr,
+        av2_highbd_quantize_fp_facade(use_deadzone_boost, coeff_ptr,
                                       n_coeffs, p, qcoeff_ptr, dqcoeff_ptr,
                                       eob_ptr, sc, qparam);
         return;
@@ -633,7 +633,7 @@ static INLINE void highbd_quantize_dc(
   *eob_ptr = eob + 1;
 }
 
-void av2_highbd_quantize_dc_facade(const int use_tcq_deadzone_boost,
+void av2_highbd_quantize_dc_facade(const int use_deadzone_boost,
                                    const tran_low_t *coeff_ptr,
                                    intptr_t n_coeffs, const MACROBLOCK_PLANE *p,
                                    tran_low_t *qcoeff_ptr,
@@ -645,26 +645,120 @@ void av2_highbd_quantize_dc_facade(const int use_tcq_deadzone_boost,
   const qm_val_t *qm_ptr = qparam->qmatrix;
   const qm_val_t *iqm_ptr = qparam->iqmatrix;
   (void)sc;
-  (void)use_tcq_deadzone_boost;
+  (void)use_deadzone_boost;
   (void)n_coeffs;
 
   highbd_quantize_dc(coeff_ptr, skip_block, p->round_QTX, p->quant_fp_QTX[0],
                      qcoeff_ptr, dqcoeff_ptr, p->dequant_QTX[0], eob_ptr,
                      qm_ptr, iqm_ptr, qparam->log_scale);
 }
-void av2_highbd_quantize_fp_c(const int use_tcq_deadzone_boost,
-                              const tran_low_t *coeff_ptr, intptr_t count,
-                              const int32_t *zbin_ptr, const int32_t *round_ptr,
-                              const int32_t *quant_ptr,
-                              const int32_t *quant_shift_ptr,
-                              tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr,
-                              const int32_t *dequant_ptr, uint16_t *eob_ptr,
-                              const int16_t *scan, const int16_t *iscan,
-                              int log_scale) {
-  highbd_quantize_fp_helper_c(use_tcq_deadzone_boost, coeff_ptr, count,
-                              zbin_ptr, round_ptr, quant_ptr, quant_shift_ptr,
-                              qcoeff_ptr, dqcoeff_ptr, dequant_ptr, eob_ptr,
-                              scan, iscan, NULL, NULL, log_scale);
+void av2_highbd_quantize_fp_c(
+    const int use_deadzone_boost, const tran_low_t *coeff_ptr, intptr_t count,
+    const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr,
+    const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr,
+    tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr,
+    const int16_t *scan, const int16_t *iscan, int log_scale) {
+  highbd_quantize_fp_helper_c(use_deadzone_boost, coeff_ptr, count, zbin_ptr,
+                              round_ptr, quant_ptr, quant_shift_ptr, qcoeff_ptr,
+                              dqcoeff_ptr, dequant_ptr, eob_ptr, scan, iscan,
+                              NULL, NULL, log_scale);
+}
+
+static INLINE void highbd_quantize_fp_yrd_c_impl(
+    const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan,
+    int log_scale, int bd, int compute_sse, uint16_t *eob_ptr, int *satd_ptr,
+    int64_t *dist_ptr, int64_t *sse_ptr) {
+  assert(compute_sse || bd == 8);
+  const int q_shift = 16 - log_scale + QUANT_FP_BITS;
+  const int log_scaled_round_arr[2] = {
+    ROUND_POWER_OF_TWO(round_ptr[0], log_scale),
+    ROUND_POWER_OF_TWO(round_ptr[1], log_scale),
+  };
+  int eob = 0;
+  int satd = 0;
+  int64_t error = 0;
+  int64_t sqcoeff = 0;
+  for (intptr_t i = 0; i < n_coeffs; ++i) {
+    const int coeff = coeff_ptr[i];
+    const int rc01 = (i != 0);
+    const int abs_coeff = abs(coeff);
+    const int64_t coeff_sq = compute_sse ? (int64_t)abs_coeff * abs_coeff : 0;
+    if (compute_sse) sqcoeff += coeff_sq;
+    if (((tran_high_t)abs_coeff << (1 + log_scale + QUANT_TABLE_BITS)) >=
+        (tran_high_t)dequant_ptr[rc01]) {
+      const int64_t tmp = (int64_t)abs_coeff + log_scaled_round_arr[rc01];
+      const int abs_qcoeff = (int)((tmp * quant_ptr[rc01]) >> q_shift);
+      if (abs_qcoeff) {
+        satd += abs_qcoeff;
+        const int cand_eob = iscan[i] + 1;
+        if (cand_eob > eob) eob = cand_eob;
+      }
+      const tran_low_t abs_dqcoeff =
+          (tran_low_t)ROUND_POWER_OF_TWO_64(
+              (tran_high_t)abs_qcoeff * dequant_ptr[rc01], QUANT_TABLE_BITS) >>
+          log_scale;
+      if (compute_sse) {
+        const int64_t diff = (int64_t)abs_coeff - abs_dqcoeff;
+        error += diff * diff;
+      } else if (abs_dqcoeff) {
+        error += (int64_t)abs_dqcoeff *
+                 ((int64_t)abs_dqcoeff - 2 * (int64_t)abs_coeff);
+      }
+    } else if (compute_sse) {
+      error += coeff_sq;
+    }
+  }
+  *eob_ptr = (uint16_t)eob;
+  *satd_ptr = satd;
+  if (compute_sse) {
+    const int shift = 2 * (bd - 8);
+    const int rounding = shift > 0 ? (1 << (shift - 1)) : 0;
+    *dist_ptr = (error + rounding) >> shift;
+    *sse_ptr = (sqcoeff + rounding) >> shift;
+  } else {
+    *dist_ptr = error;
+    *sse_ptr = 0;
+  }
+}
+
+void av2_highbd_quantize_fp_yrd_c(const tran_low_t *coeff_ptr,
+                                  intptr_t n_coeffs, const int32_t *round_ptr,
+                                  const int32_t *quant_ptr,
+                                  const int32_t *dequant_ptr,
+                                  const int16_t *iscan, int log_scale, int bd,
+                                  uint16_t *eob_ptr, int *satd_ptr,
+                                  int64_t *dist_ptr, int64_t *sse_ptr) {
+  highbd_quantize_fp_yrd_c_impl(coeff_ptr, n_coeffs, round_ptr, quant_ptr,
+                                dequant_ptr, iscan, log_scale, bd,
+                                /*compute_sse=*/1, eob_ptr, satd_ptr, dist_ptr,
+                                sse_ptr);
+}
+
+// 8-bit residual inputs (src_diff in [-255, 255]) only.
+void av2_highbd_hadamard_8x8_quantize_fp_yrd_c(
+    const int16_t *src_diff, ptrdiff_t src_stride, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan,
+    int compute_sse, uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr,
+    int64_t *sse_ptr) {
+  DECLARE_ALIGNED(32, tran_low_t, coeff_buf[64]);
+  avm_highbd_hadamard_8x8_c(src_diff, src_stride, coeff_buf);
+  highbd_quantize_fp_yrd_c_impl(
+      coeff_buf, 64, round_ptr, quant_ptr, dequant_ptr, iscan, /*log_scale=*/0,
+      /*bd=*/8, compute_sse, eob_ptr, satd_ptr, dist_ptr, sse_ptr);
+}
+
+// 8-bit residual inputs (src_diff in [-255, 255]) only.
+void av2_highbd_hadamard_16x16_quantize_fp_yrd_c(
+    const int16_t *src_diff, ptrdiff_t src_stride, const int32_t *round_ptr,
+    const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan,
+    uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr, int64_t *sse_ptr) {
+  DECLARE_ALIGNED(32, tran_low_t, coeff_buf[256]);
+  avm_highbd_hadamard_16x16_c(src_diff, src_stride, coeff_buf);
+  highbd_quantize_fp_yrd_c_impl(coeff_buf, 256, round_ptr, quant_ptr,
+                                dequant_ptr, iscan, /*log_scale=*/0, /*bd=*/8,
+                                /*compute_sse=*/1, eob_ptr, satd_ptr, dist_ptr,
+                                sse_ptr);
 }
 
 static void invert_quant(int32_t *quant, int32_t *shift, int d) {
@@ -1166,6 +1260,27 @@ static void set_qm_params(AV2_COMMON *const cm,
   }
 }
 
+static void set_rtc_bru_inactive_frame_quantizer(AV2_COMMON *const cm,
+                                                 int enable_chroma_deltaq) {
+  CommonQuantParams *const quant_params = &cm->quant_params;
+  const RefCntBuffer *const bru_ref_buf =
+      get_ref_frame_buf(cm, cm->bru.update_ref_idx);
+  if (bru_ref_buf != NULL) {
+    quant_params->base_qindex = bru_ref_buf->base_qindex;
+    quant_params->u_ac_delta_q =
+        (av2_num_planes(cm) > 1) ? bru_ref_buf->u_ac_delta_q : 0;
+    quant_params->v_ac_delta_q =
+        (av2_num_planes(cm) > 1) ? bru_ref_buf->v_ac_delta_q : 0;
+  }
+  int dummy_u_ac = 0, dummy_v_ac = 0;
+  set_frame_dc_delta_q(cm, &quant_params->y_dc_delta_q, enable_chroma_deltaq,
+                       &quant_params->u_dc_delta_q, &quant_params->v_dc_delta_q,
+                       &dummy_u_ac, &dummy_v_ac);
+  cm->cur_frame->base_qindex = quant_params->base_qindex;
+  cm->cur_frame->u_ac_delta_q = quant_params->u_ac_delta_q;
+  cm->cur_frame->v_ac_delta_q = quant_params->v_ac_delta_q;
+}
+
 void av2_set_quantizer(AV2_COMP *const cpi, int min_qmlevel, int max_qmlevel,
                        int q, int enable_chroma_deltaq) {
   AV2_COMMON *const cm = &cpi->common;
@@ -1174,14 +1289,25 @@ void av2_set_quantizer(AV2_COMP *const cpi, int min_qmlevel, int max_qmlevel,
   // delta_q changes.
   CommonQuantParams *quant_params = &cm->quant_params;
 
-  quant_params->base_qindex = AVMMAX(cm->delta_q_info.delta_q_present_flag, q);
-  cm->cur_frame->base_qindex = quant_params->base_qindex;
-  set_frame_dc_delta_q(cm, &quant_params->y_dc_delta_q, enable_chroma_deltaq,
-                       &quant_params->u_dc_delta_q, &quant_params->v_dc_delta_q,
-                       &quant_params->u_ac_delta_q,
-                       &quant_params->v_ac_delta_q);
-  cm->cur_frame->u_ac_delta_q = quant_params->u_ac_delta_q;
-  cm->cur_frame->v_ac_delta_q = quant_params->v_ac_delta_q;
+  if (cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+      cm->bru.frame_inactive_flag) {
+    set_rtc_bru_inactive_frame_quantizer(cm, enable_chroma_deltaq);
+  } else {
+    if (cpi->sf.rt_sf.rtc_enable_bru &&
+        !is_lossless_requested(&cpi->oxcf.rc_cfg)) {
+      assert(cm->seq_params.enable_bru);
+      q = AVMMAX(q, 1);
+    }
+    quant_params->base_qindex =
+        AVMMAX(cm->delta_q_info.delta_q_present_flag, q);
+    cm->cur_frame->base_qindex = quant_params->base_qindex;
+    set_frame_dc_delta_q(
+        cm, &quant_params->y_dc_delta_q, enable_chroma_deltaq,
+        &quant_params->u_dc_delta_q, &quant_params->v_dc_delta_q,
+        &quant_params->u_ac_delta_q, &quant_params->v_ac_delta_q);
+    cm->cur_frame->u_ac_delta_q = quant_params->u_ac_delta_q;
+    cm->cur_frame->v_ac_delta_q = quant_params->v_ac_delta_q;
+  }
   if (cpi->oxcf.unit_test_cfg.frame_multi_qmatrix_unit_test == 0) {
     set_qm_params(cm, quant_params, min_qmlevel, max_qmlevel);
   } else {

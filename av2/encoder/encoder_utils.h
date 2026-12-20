@@ -97,21 +97,34 @@ static AVM_INLINE void enc_free_mi(CommonModeInfoParams *mi_params) {
   av2_dealloc_class_id_array(mi_params);
 }
 
-// The smallest block the encoder's partition search may produce: 8x8 at 4k,
-// and at 1080p from speed 1; 4x4 otherwise. Shared by enc_set_mb_mi(), which
-// sizes the mode-info grid, and set_good_speed_feature_framesize_dependent(),
-// which sets default_min_partition_size -- the two must agree.
+// The smallest block the encoder's partition search may produce: 8x8 at
+// realtime speed >= 8 (where VAR_BASED_PARTITION and FIXED_PARTITION never
+// partition below 8x8), at 4k, and at 1080p from speed 2 on non-screen
+// content; 4x4 otherwise. Shared by enc_set_mb_mi(), which sizes the mode-info
+// grid (passing is_scc=true since screen content is detected per-frame), and
+// set_good_speed_feature_framesize_dependent().
 static AVM_INLINE BLOCK_SIZE av2_enc_partition_floor(int speed, int width,
-                                                     int height) {
+                                                     int height, bool is_scc,
+                                                     bool is_realtime) {
+  if (is_realtime && speed >= 8) return BLOCK_8X8;
   const int min_dim = AVMMIN(width, height);
   if (min_dim >= 2160) return BLOCK_8X8;
-  if (min_dim >= 1080 && speed >= 2) return BLOCK_8X8;
+  if (min_dim >= 1080 && speed >= 2 && !is_scc) return BLOCK_8X8;
   return BLOCK_4X4;
 }
 
 static AVM_INLINE void enc_set_mb_mi(CommonModeInfoParams *mi_params, int width,
                                      int height, int speed) {
-  mi_params->mi_alloc_bsize = av2_enc_partition_floor(speed, width, height);
+  mi_params->mi_alloc_bsize = av2_enc_partition_floor(
+      speed, width, height, /*is_scc=*/true, /*is_realtime=*/false);
+
+  set_mb_mi(mi_params, width, height);
+}
+
+static AVM_INLINE void enc_set_mb_mi_rt(CommonModeInfoParams *mi_params,
+                                        int width, int height, int speed) {
+  mi_params->mi_alloc_bsize = av2_enc_partition_floor(
+      speed, width, height, /*is_scc=*/true, /*is_realtime=*/true);
 
   set_mb_mi(mi_params, width, height);
 }
@@ -1044,15 +1057,18 @@ static AVM_INLINE void av2_set_seq_tile_info(SequenceHeader *const seq_params,
   TileInfoSyntax *tile_params = &seq_params->tile_params;
   CommonTileParams *tiles = &seq_params->tile_params.tile_info;
   // For uniform tile spacing or if resize is disabled we currently do not
-  // need to change tiling config per frame. This is an encoder side choice
-  // and can be changed later.
+  // need to change tiling config per frame, except for dynamic RPR modes where
+  // uniform tile columns are scaled down proportionally with frame width. This
+  // is an encoder side choice and can be changed later.
   // For BRU, tile info can change from frame-to-frame, so encoder allows tile
   // info to change.
   tile_params->allow_tile_info_change =
       !(oxcf->resize_cfg.resize_mode == RESIZE_NONE ||
         oxcf->tile_cfg.tile_width_count == 0 ||
         oxcf->tile_cfg.tile_height_count == 0) ||
-      (oxcf->tool_cfg.enable_bru > 0);
+      (oxcf->tool_cfg.enable_bru > 0) ||
+      (is_dynamic_resize_mode(oxcf->resize_cfg.resize_mode) &&
+       oxcf->tile_cfg.tile_columns > 0);
   int i, start_sb;
   av2_get_seq_tile_limits(tile_params, seq_params->max_frame_height,
                           seq_params->max_frame_width,
@@ -1100,7 +1116,8 @@ static AVM_INLINE void av2_set_seq_tile_info(SequenceHeader *const seq_params,
 }
 
 static AVM_INLINE void av2_set_tile_info(AV2_COMMON *const cm,
-                                         const TileConfig *const tile_cfg) {
+                                         const TileConfig *const tile_cfg,
+                                         RESIZE_MODE resize_mode) {
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
   CommonTileParams *const tiles = &cm->tiles;
   int i, start_sb;
@@ -1129,7 +1146,20 @@ static AVM_INLINE void av2_set_tile_info(AV2_COMMON *const cm,
   } else if (tile_cfg->tile_width_count == 0 ||
              tile_cfg->tile_height_count == 0) {
     tiles->uniform_spacing = 1;
-    tiles->log2_cols = AVMMAX(tile_cfg->tile_columns, tiles->min_log2_cols);
+    int req_log2_cols = tile_cfg->tile_columns;
+    if (is_dynamic_resize_mode(resize_mode) && req_log2_cols > 0 &&
+        (!cm->seq_params.seq_tile_info_present_flag ||
+         cm->seq_params.tile_params.allow_tile_info_change) &&
+        cm->width > 0 && cm->seq_params.max_frame_width > 0) {
+      // Scale uniform tile columns down proportionally with frame width so
+      // downscaled frames maintain comparable tile width.
+      int w_eff = cm->width;
+      while (req_log2_cols > 0 && w_eff * 2 <= cm->seq_params.max_frame_width) {
+        req_log2_cols--;
+        w_eff *= 2;
+      }
+    }
+    tiles->log2_cols = AVMMAX(req_log2_cols, tiles->min_log2_cols);
     tiles->log2_cols = AVMMIN(tiles->log2_cols, tiles->max_log2_cols);
   } else {
     int sb_cols = tiles->sb_cols;

@@ -62,12 +62,10 @@ void AV2_K_MEANS_RENAME(av2_k_means_weighted, 2)(
  * \param[in]    k                  Number of clusters.
  * \param[in]    dim                Data dimension.
  *
- * Returns the total squared distance of the assignments and saves each data's
- * cluster index in indices.
+ * Returns nothing, but saves each data's cluster index in indices.
  */
-static INLINE int64_t av2_calc_indices(const int *data, const int *centroids,
-                                       uint8_t *indices, int n, int k,
-                                       int dim) {
+static INLINE void av2_calc_indices(const int *data, const int *centroids,
+                                    uint8_t *indices, int n, int k, int dim) {
   assert(n > 0);
   assert(k > 0);
   if (dim == 1) {
@@ -76,16 +74,7 @@ static INLINE int64_t av2_calc_indices(const int *data, const int *centroids,
     AV2_K_MEANS_RENAME(av2_calc_indices, 2)(data, centroids, indices, n, k);
   } else {
     assert(0 && "Untemplated k means dimension");
-    return 0;
   }
-  int64_t total_dist = 0;
-  for (int i = 0; i < n; ++i) {
-    for (int j = 0; j < dim; ++j) {
-      const int diff = data[i * dim + j] - centroids[indices[i] * dim + j];
-      total_dist += diff * diff;
-    }
-  }
-  return total_dist;
 }
 
 /*!\brief Performs k-means cluster on the data.

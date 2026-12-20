@@ -567,6 +567,9 @@ static const PaletteNeighborOrder
   { { 7, 0, 1, 2, 3, 4, 5, 6 }, 4, { 1, 2, 3, 4, 5, 6, 7, 0 } },
 };
 
+// NOTE: Keep in sync with the branchless encoder helpers
+// av2_get_palette_color_idx_border / av2_get_palette_color_ctx_interior in
+// av2/common/entropymode.h.
 static INLINE int derive_color_index_ctx(uint8_t *color_order, int *color_idx,
                                          const uint8_t *color_map, int stride,
                                          int r, int c) {

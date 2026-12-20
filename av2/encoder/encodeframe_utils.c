@@ -16,6 +16,7 @@
 #include "av2/common/intra_dip.h"
 #include "av2/common/mvref_common.h"
 
+#include "av2/encoder/bitstream.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/encodeframe_utils.h"
 #include "av2/encoder/partition_strategy.h"
@@ -89,11 +90,14 @@ int av2_get_hier_tpl_rdmult(const AV2_COMP *const cpi, MACROBLOCK *const x,
   assert(IMPLIES(cpi->gf_group.size > 0,
                  cpi->gf_group.index < cpi->gf_group.size));
   const int tpl_idx = cpi->gf_group.index;
-  const TplDepFrame *tpl_frame = &cpi->tpl_data.tpl_frame[tpl_idx];
   const int deltaq_rdmult = set_deltaq_rdmult(cpi, x);
-  if (tpl_frame->is_valid == 0) return deltaq_rdmult;
-  if (!is_frame_tpl_eligible(gf_group, gf_group->index)) return deltaq_rdmult;
   if (tpl_idx >= MAX_TPL_FRAME_IDX) return deltaq_rdmult;
+  const TplDepFrame *tpl_frame = &cpi->tpl_data.tpl_frame[tpl_idx];
+  if (tpl_frame->is_valid == 0) return deltaq_rdmult;
+  const int is_intl_arf = (!cm->delta_q_info.delta_q_present_flag &&
+                           gf_group->update_type[tpl_idx] == INTNL_ARF_UPDATE);
+  if (!is_frame_tpl_eligible(gf_group, tpl_idx) && !is_intl_arf)
+    return deltaq_rdmult;
   if (cpi->oxcf.q_cfg.aq_mode != NO_AQ) return deltaq_rdmult;
 
   const int mi_col_sr = mi_col;
@@ -109,27 +113,32 @@ int av2_get_hier_tpl_rdmult(const AV2_COMP *const cpi, MACROBLOCK *const x,
   // This is required because the end col of superblock may be off by 1.
   const int sb_bcol_end = get_superblock_tpl_column_end(cm, mi_col, num_mi_w);
   int row, col;
-  double base_block_count = 0.0;
-  double geom_mean_of_scale = 0.0;
+  const int r_start = mi_row / num_mi_h;
+  const int r_end = AVMMIN(num_rows, r_start + num_brows);
+  const int c_start = mi_col_sr / num_mi_w;
+  const int c_end = AVMMIN(AVMMIN(num_cols, c_start + num_bcols), sb_bcol_end);
+  double geom_mean_of_scale = 1.0;
   avm_clear_system_state();
-  for (row = mi_row / num_mi_w;
-       row < num_rows && row < mi_row / num_mi_w + num_brows; ++row) {
-    for (col = mi_col_sr / num_mi_h;
-         col < num_cols && col < mi_col_sr / num_mi_h + num_bcols &&
-         col < sb_bcol_end;
-         ++col) {
-      const int index = row * num_cols + col;
-      geom_mean_of_scale +=
-          cpi->tpl_sb_rdmult_log_scaling_factors[index];
-      base_block_count += 1.0;
+  if (r_end - r_start == 1 && c_end - c_start == 1) {
+    geom_mean_of_scale =
+        cpi->tpl_sb_rdmult_scaling_factors[r_start * num_cols + c_start];
+  } else if (r_end > r_start && c_end > c_start) {
+    double base_block_count = 0.0;
+    double log_sum = 0.0;
+    for (row = r_start; row < r_end; ++row) {
+      for (col = c_start; col < c_end; ++col) {
+        const int index = row * num_cols + col;
+        log_sum += cpi->tpl_sb_rdmult_log_scaling_factors[index];
+        base_block_count += 1.0;
+      }
     }
+    geom_mean_of_scale = exp(log_sum / base_block_count);
   }
-  geom_mean_of_scale = exp(geom_mean_of_scale / base_block_count);
   int rdmult = (int)((double)orig_rdmult * geom_mean_of_scale + 0.5);
   rdmult = AVMMAX(rdmult, 0);
   av2_set_error_per_bit(&x->mv_costs, rdmult);
   avm_clear_system_state();
-  if (bsize == cm->sb_size) {
+  if (bsize == cm->sb_size && cm->delta_q_info.delta_q_present_flag) {
     const int rdmult_sb = set_deltaq_rdmult(cpi, x);
     assert(rdmult_sb == rdmult);
     (void)rdmult_sb;
@@ -312,10 +321,10 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
     // and then update the quantizer.
     if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
         xd->tree_type != CHROMA_PART) {
-      av2_cyclic_refresh_update_segment(cpi, mi_addr, mi_row, mi_col, bsize,
+      av2_cyclic_refresh_update_segment(cpi, x, mi_addr, mi_row, mi_col, bsize,
                                         ctx->rd_stats.rate, ctx->rd_stats.dist,
                                         txfm_info->skip_txfm,
-                                        (const uint8_t *)xd->lossless);
+                                        (const uint8_t *)xd->lossless, dry_run);
     }
 
     if (mi_addr->uv_mode == UV_CFL_PRED &&
@@ -332,6 +341,39 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
         assert(is_inter_block(mi_addr, xd->tree_type) ||
                !cpi->enc_seg.has_lossless_segment);
         mi_addr->segment_id = pred;
+      } else if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ && !dry_run &&
+                 !txfm_info->skip_txfm && !cm->features.has_lossless_segment) {
+        int cdf_num;
+        const uint8_t spatial_pred =
+            av2_get_spatial_seg_pred(cm, xd, &cdf_num, 0);
+        const int coded_id = av2_neg_interleave(
+            mi_addr->segment_id, spatial_pred, seg->last_active_segid + 1);
+        const avm_cdf_prob *spatial_cdf =
+            (seg->enable_ext_seg == 1 && coded_id >= MAX_SEGMENTS_8)
+                ? xd->tile_ctx->seg.spatial_pred_seg_cdf1[cdf_num]
+                : xd->tile_ctx->seg.spatial_pred_seg_cdf[cdf_num];
+        int spatial_costs[MAX_SEGMENTS_8];
+        av2_cost_tokens_from_cdf(spatial_costs, spatial_cdf, MAX_SEGMENTS_8,
+                                 NULL);
+        const int spatial_cost =
+            spatial_costs[(coded_id < MAX_SEGMENTS_8)
+                              ? coded_id
+                              : (coded_id - MAX_SEGMENTS_8)];
+        const uint8_t temporal_pred =
+            cm->last_frame_seg_map
+                ? get_segment_id(mi_params, cm->last_frame_seg_map, bsize,
+                                 mi_row, mi_col)
+                : 0;
+        const int use_tmp_pred = (temporal_pred == mi_addr->segment_id);
+        const int tmp_pred_ctx = av2_get_pred_context_seg_id(xd);
+        const avm_cdf_prob *pred_cdf = xd->tile_ctx->seg.pred_cdf[tmp_pred_ctx];
+        int pred_costs[2];
+        av2_cost_tokens_from_cdf(pred_costs, pred_cdf, 2, NULL);
+        const int tmp_pred_cost =
+            pred_costs[use_tmp_pred] + (use_tmp_pred ? 0 : spatial_cost);
+        rdc->seg_tmp_pred_cost[0] += spatial_cost;
+        rdc->seg_tmp_pred_cost[1] += tmp_pred_cost;
+        mi_addr->seg_id_predicted = use_tmp_pred;
       }
     }
   }
@@ -390,8 +432,7 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
               copy_mi_for_chroma_part(dst_mi, mi_addr);
             }
           }
-          x_idx = x_end;
-        }
+          x_idx = x_end;        }
         y = y_end;
       }
     }
@@ -412,6 +453,17 @@ void av2_update_state(const AV2_COMP *const cpi, ThreadData *td,
     rdc->comp_pred_diff[SINGLE_REFERENCE] += ctx->single_pred_diff;
     rdc->comp_pred_diff[COMPOUND_REFERENCE] += ctx->comp_pred_diff;
     rdc->comp_pred_diff[REFERENCE_MODE_SELECT] += ctx->hybrid_pred_diff;
+  }
+
+  if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+      !frame_is_intra_only(cm) && xd->tree_type != CHROMA_PART) {
+    const MV mv = mi_addr->mv[0].as_mv;
+    if (is_inter_block(mi_addr, xd->tree_type) && abs(mv.row) < 16 &&
+        abs(mv.col) < 16) {
+      const int x_mis = AVMMIN(mi_params->mi_cols - mi_col, mi_width);
+      const int y_mis = AVMMIN(mi_params->mi_rows - mi_row, mi_height);
+      x->cnt_zeromv += x_mis * y_mis;
+    }
   }
 }
 
@@ -904,6 +956,7 @@ int av2_get_rdmult_delta(AV2_COMP *cpi, BLOCK_SIZE bsize, int mi_row,
   assert(IMPLIES(cpi->gf_group.size > 0,
                  cpi->gf_group.index < cpi->gf_group.size));
   const int tpl_idx = cpi->gf_group.index;
+  if (tpl_idx >= MAX_TPL_FRAME_IDX) return orig_rdmult;
   TplParams *const tpl_data = &cpi->tpl_data;
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_idx];
   TplDepStats *tpl_stats = tpl_frame->tpl_stats_ptr;
@@ -917,8 +970,6 @@ int av2_get_rdmult_delta(AV2_COMP *cpi, BLOCK_SIZE bsize, int mi_row,
   if (tpl_frame->is_valid == 0) return orig_rdmult;
 
   if (!is_frame_tpl_eligible(gf_group, gf_group->index)) return orig_rdmult;
-
-  if (cpi->gf_group.index >= MAX_TPL_FRAME_IDX) return orig_rdmult;
 
 #ifndef NDEBUG
   int mi_count = 0;
@@ -949,7 +1000,7 @@ int av2_get_rdmult_delta(AV2_COMP *cpi, BLOCK_SIZE bsize, int mi_row,
   avm_clear_system_state();
 
   double beta = 1.0;
-  if (mc_dep_cost > 0 && intra_cost > 0) {
+  if (mc_dep_cost > 0 && intra_cost > 0 && cpi->rd.r0 > 1e-6) {
     const double r0 = cpi->rd.r0;
     const double rk = (double)intra_cost / mc_dep_cost;
     beta = (r0 / rk);
@@ -1078,6 +1129,7 @@ int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, MACROBLOCK *const x,
   assert(IMPLIES(cpi->gf_group.size > 0,
                  cpi->gf_group.index < cpi->gf_group.size));
   const int tpl_idx = cpi->gf_group.index;
+  if (tpl_idx >= MAX_TPL_FRAME_IDX) return cm->quant_params.base_qindex;
   TplParams *const tpl_data = &cpi->tpl_data;
   TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_idx];
   TplDepStats *tpl_stats = tpl_frame->tpl_stats_ptr;
@@ -1092,8 +1144,6 @@ int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, MACROBLOCK *const x,
   if (tpl_frame->is_valid == 0) return base_qindex;
 
   if (!is_frame_tpl_eligible(gf_group, gf_group->index)) return base_qindex;
-
-  if (cpi->gf_group.index >= MAX_TPL_FRAME_IDX) return base_qindex;
 
   const int base_rdmult = tpl_frame->base_rdmult;
   if (x != NULL && x->tpl_dq_epoch == cpi->tpl_frame_epoch &&
@@ -1142,7 +1192,7 @@ int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, MACROBLOCK *const x,
 
   int offset = 0;
   double beta = 1.0;
-  if (mc_dep_cost > 0 && intra_cost > 0) {
+  if (mc_dep_cost > 0 && intra_cost > 0 && cpi->rd.r0 > 1e-6) {
     const double r0 = cpi->rd.r0;
     const double rk = (double)intra_cost / mc_dep_cost;
     beta = (r0 / rk);
@@ -1157,7 +1207,7 @@ int av2_get_q_for_deltaq_objective(AV2_COMP *const cpi, MACROBLOCK *const x,
   int qindex = cm->quant_params.base_qindex + offset;
 
   qindex = AVMMIN(qindex, MAXQ_FOR_GIVEN_BIT_DEPTH(cm->seq_params.bit_depth));
-  qindex = AVMMAX(qindex, MINQ);
+  qindex = AVMMAX(qindex, base_qindex > 0 ? 1 : MINQ);
 
   return qindex;
 }
@@ -1248,10 +1298,10 @@ void av2_backup_sb_state(SB_FIRST_PASS_STATS *sb_fp_stats, const AV2_COMP *cpi,
   // active (rdopt.c pushes samples and encodeframe.c fits the model). For all
   // other configurations tile_data->inter_mode_rd_models is immutable after
   // tile init, so do not read/copy it per superblock pass and skip the
-  // matching shared write in av2_restore_sb_state().
+  // matching shared write in av2_restore_sb_state(). It is also shared across
+  // row-MT workers in a tile, and row-MT downgrades estimation from 1 to 2.
   if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 1) {
-    memcpy(sb_fp_stats->inter_mode_rd_models,
-           tile_data->inter_mode_rd_models,
+    memcpy(sb_fp_stats->inter_mode_rd_models, tile_data->inter_mode_rd_models,
            sizeof(sb_fp_stats->inter_mode_rd_models));
   }
 
@@ -1284,8 +1334,7 @@ void av2_restore_sb_state(const SB_FIRST_PASS_STATS *sb_fp_stats, AV2_COMP *cpi,
   *td->counts = sb_fp_stats->fc;
 
   if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 1) {
-    memcpy(tile_data->inter_mode_rd_models,
-           sb_fp_stats->inter_mode_rd_models,
+    memcpy(tile_data->inter_mode_rd_models, sb_fp_stats->inter_mode_rd_models,
            sizeof(sb_fp_stats->inter_mode_rd_models));
   }
   memcpy(x->thresh_freq_fact, sb_fp_stats->thresh_freq_fact,

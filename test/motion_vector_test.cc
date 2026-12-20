@@ -25,11 +25,12 @@ namespace {
 
 // Encoding modes
 const libavm_test::TestMode kEncodingModeVectors[] = {
+  ::libavm_test::kTwoPassGood,
   ::libavm_test::kOnePassGood,
 };
 
 // Encoding speeds
-const int kCpuUsedVectors[] = { 5 };
+const int kCpuUsedVectors[] = { 6 };
 
 // MV test modes: 1 - always use maximum MV; 2 - always use minimum MV.
 const int kMVTestModes[] = { MAX_EXTREME_MV, MIN_EXTREME_MV };

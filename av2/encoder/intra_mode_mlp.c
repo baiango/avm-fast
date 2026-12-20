@@ -185,6 +185,7 @@ static void intra_mlp_init_norm_lut(void) {
   }
 }
 
+
 #if ARCH_X86
 // On 32-bit x86, scalar float operations run on the x87 unit, which rounds to
 // 64 bits by default. Round to 24 bits like the SSE float operations of the

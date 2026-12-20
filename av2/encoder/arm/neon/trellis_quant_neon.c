@@ -26,7 +26,6 @@
 #include "av2/encoder/trellis_quant.h"
 #include "config/av2_rtcd.h"
 
-
 // Lookup that returns 0xFF for indices >= 8 (negative dead states).
 static AVM_FORCE_INLINE uint8x8_t tbl8_fill_ff(uint8x8_t tab, uint8x8_t idx) {
 #if AVM_ARCH_AARCH64
@@ -491,7 +490,6 @@ static AVM_FORCE_INLINE void decide_states_q1_neon_core(
   store_nodes_neon(w_rd, w_info, decision, nodes);
 }
 
-#if !AVM_ARCH_AARCH64
 static AVM_FORCE_INLINE void decide_states_q1_neon_impl(
     st8_nodes_t *nodes, const tcq_rate_t *rd, const prequant_t *pq, int try_eob,
     uint32x2_t v_rdm, tcq_node_t *decision) {
@@ -504,7 +502,6 @@ static AVM_FORCE_INLINE void decide_states_q1_neon_impl(
                              vld1q_s64(&pq->deltaDist[1]), try_eob, v_rdm,
                              decision);
 }
-#endif
 
 // clang-format off
 static const uint8_t kGolombOrder[4][4] = {
@@ -1350,7 +1347,7 @@ void av2_trellis_loop_diagonal_st8_neon(const struct tcq_param_t *p,
             AVM_QM_BITS;
       }
       pq_data.orig_qIdx =
-          (tran_low_t)(((int64_t)abs(tcoeff[blk_pos]) * quant_ac) >> shift);
+          (int16_t)(((int64_t)abs(tcoeff[blk_pos]) * quant_ac) >> shift);
 
       tcq_coeff_ctx_t coeff_ctx;
 #if !AVM_ARCH_AARCH64
@@ -1462,7 +1459,7 @@ void av2_trellis_loop_diagonal_st8_neon(const struct tcq_param_t *p,
       }
       const int32_t temp_quant = is_ac ? quant_ac : quant_dc;
       pq_data.orig_qIdx =
-          (tran_low_t)(((int64_t)abs(tcoeff[blk_pos]) * temp_quant) >> shift);
+          (int16_t)(((int64_t)abs(tcoeff[blk_pos]) * temp_quant) >> shift);
 
       tcq_coeff_ctx_t coeff_ctx;
       int eob_rate = 0;
@@ -1530,92 +1527,21 @@ void av2_trellis_loop_diagonal_st8_neon(const struct tcq_param_t *p,
   vst1_u8((uint8_t *)tcq_ctx->orig_st, orig_st);
 }
 
-// Track the trellis state transitions and the next-diagonal neighbour
-// statistics.  The scalar code processes the TCQ_MAX_STATES (= 8) states of
-// each coefficient position in turn; the eight states fit exactly in one
-// 64-bit NEON vector, so the same computation is done eight states at a time
-// with byte table lookups.
-static INLINE uint8x8_t map_state(uint8x8_t prev_st, uint8x8_t state) {
-  // state values are 0..7 or -1 (new eob).  vtbl1_u8 returns 0 for indices
-  // >= 8, and lanes whose input state is negative keep the -1 marker.
-  const uint8x8_t mapped = vtbl1_u8(prev_st, state);
-  const uint8x8_t is_neg = vcge_u8(state, vdup_n_u8(0x80));
-  return vbsl_u8(is_neg, state, mapped);
-}
-
-void av2_update_nbr_diagonal_neon(struct tcq_ctx_t *tcq_ctx, int row, int col,
-                                  int bwl) {
-  const int diag = row + col;
-  const int idx_start = col;
-  const int idx_end = AVMMIN(diag + 1, 1 << bwl);
-  const int idx0 = AVMMAX(idx_start - 2, 0);
-
-  const int max1 = diag < 5 ? 5 : 3;
-  const int max2 = diag < 6 ? 5 : 3;
-  static const int8_t max_tbl[4] = { 0, 8, 6, 4 };
-  const int base_max = max_tbl[AVMMIN(diag, 3)];
-
-  static const uint8_t init_st[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-  const uint8x8_t states = vld1_u8(init_st);
-  const uint8x8_t orig = vld1_u8((const uint8_t *)tcq_ctx->orig_st);
-
-  const uint16x8_t one = vdupq_n_u16(1);
-  const uint16x8_t six = vdupq_n_u16(6);
-  const uint16x8_t max1_v = vdupq_n_u16(max1);
-  const uint16x8_t max2_v = vdupq_n_u16(max2);
-  const uint16x8_t base_max_v = vdupq_n_u16(base_max);
-
-  uint8x8_t state0 = states;
-  uint8x8_t state1 =
-      map_state(vld1_u8((const uint8_t *)tcq_ctx->prev_st[idx0]), state0);
-
-  for (int i = idx0; i < idx_end; i++) {
-    const uint8x8_t state2 =
-        map_state(vld1_u8((const uint8_t *)tcq_ctx->prev_st[i + 1]), state1);
-
-    const uint8x8_t lev0 =
-        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->lev_new[i]), state0);
-    const uint8x8_t lev1 =
-        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->lev_new[i + 1]), state1);
-    const uint8x8_t lev2 =
-        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->lev_new[i + 2]), state2);
-
-    const uint8x8_t base8 =
-        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->mag_base[i]), orig);
-    const uint8x8_t mid8 =
-        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->mag_mid[i]), orig);
-
-    const uint16x8_t lev0_16 = vmovl_u8(lev0);
-    const uint16x8_t lev1_16 = vmovl_u8(lev1);
-    const uint16x8_t lev2_16 = vmovl_u8(lev2);
-
-    uint16x8_t base = vmovl_u8(base8);
-    const uint16x8_t base_sum2 =
-        vaddq_u16(vminq_u16(lev0_16, max1_v), vminq_u16(lev1_16, max1_v));
-    base = vshrq_n_u16(vaddq_u16(vaddq_u16(base, base_sum2), one), 1);
-    base = vminq_u16(base, base_max_v);
-
-    uint16x8_t mid = vmovl_u8(mid8);
-    mid = vshrq_n_u16(vaddq_u16(vaddq_u16(mid, vaddq_u16(lev0_16, lev1_16)),
-                                one),
-                      1);
-    mid = vminq_u16(mid, six);
-
-    const uint16x8_t ctx = vaddq_u16(vshlq_n_u16(mid, 4), base);
-    vst1_u8(tcq_ctx->ctx[i], vmovn_u16(ctx));
-
-    const uint16x8_t base_sum3 =
-        vaddq_u16(vaddq_u16(vminq_u16(lev0_16, max2_v),
-                            vminq_u16(lev1_16, max2_v)),
-                  vminq_u16(lev2_16, max2_v));
-    vst1_u8(tcq_ctx->mag_base[i], vmovn_u16(base_sum3));
-    vst1_u8(tcq_ctx->mag_mid[i], vmovn_u16(lev1_16));
-
-    state0 = state1;
-    state1 = state2;
-  }
-
-  vst1_u8((uint8_t *)tcq_ctx->orig_st, states);
+void av2_decide_states_q1_neon(const struct tcq_node_t *prev,
+                               const struct tcq_rate_t *rd,
+                               const struct prequant_t *pq, int limits,
+                               int try_eob, int64_t rdmult,
+                               struct tcq_node_t *decision) {
+  (void)limits;
+  // The impl takes deltaDist pre-scaled by RDDIV_BITS (see pre_quant_q1_neon).
+  prequant_t pq_scaled = *pq;
+  pq_scaled.deltaDist[1] *= (1 << RDDIV_BITS);
+  pq_scaled.deltaDist[2] *= (1 << RDDIV_BITS);
+  st8_nodes_t nodes;
+  load_nodes_neon(prev, &nodes);
+  assert((rdmult >> 32) == 0);
+  decide_states_q1_neon_impl(&nodes, rd, &pq_scaled, try_eob,
+                             vdup_n_u32((uint32_t)rdmult), decision);
 }
 
 // Lowest-cost state of the first trellis row, as the first loop of
@@ -1835,3 +1761,92 @@ int av2_find_best_path_neon(const struct tcq_node_t *trellis,
   }
   return eob;
 }
+
+// Track the trellis state transitions and the next-diagonal neighbour
+// statistics.  The scalar code processes the TCQ_MAX_STATES (= 8) states of
+// each coefficient position in turn; the eight states fit exactly in one
+// 64-bit NEON vector, so the same computation is done eight states at a time
+// with byte table lookups.
+static INLINE uint8x8_t map_state_fork_nbr(uint8x8_t prev_st, uint8x8_t state) {
+  // state values are 0..7 or -1 (new eob).  vtbl1_u8 returns 0 for indices
+  // >= 8, and lanes whose input state is negative keep the -1 marker.
+  const uint8x8_t mapped = vtbl1_u8(prev_st, state);
+  const uint8x8_t is_neg = vcge_u8(state, vdup_n_u8(0x80));
+  return vbsl_u8(is_neg, state, mapped);
+}
+
+void av2_update_nbr_diagonal_neon(struct tcq_ctx_t *tcq_ctx, int row, int col,
+                                  int bwl) {
+  const int diag = row + col;
+  const int idx_start = col;
+  const int idx_end = AVMMIN(diag + 1, 1 << bwl);
+  const int idx0 = AVMMAX(idx_start - 2, 0);
+
+  const int max1 = diag < 5 ? 5 : 3;
+  const int max2 = diag < 6 ? 5 : 3;
+  static const int8_t max_tbl[4] = { 0, 8, 6, 4 };
+  const int base_max = max_tbl[AVMMIN(diag, 3)];
+
+  static const uint8_t init_st[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+  const uint8x8_t states = vld1_u8(init_st);
+  const uint8x8_t orig = vld1_u8((const uint8_t *)tcq_ctx->orig_st);
+
+  const uint16x8_t one = vdupq_n_u16(1);
+  const uint16x8_t six = vdupq_n_u16(6);
+  const uint16x8_t max1_v = vdupq_n_u16(max1);
+  const uint16x8_t max2_v = vdupq_n_u16(max2);
+  const uint16x8_t base_max_v = vdupq_n_u16(base_max);
+
+  uint8x8_t state0 = states;
+  uint8x8_t state1 =
+      map_state_fork_nbr(vld1_u8((const uint8_t *)tcq_ctx->prev_st[idx0]), state0);
+
+  for (int i = idx0; i < idx_end; i++) {
+    const uint8x8_t state2 =
+        map_state_fork_nbr(vld1_u8((const uint8_t *)tcq_ctx->prev_st[i + 1]), state1);
+
+    const uint8x8_t lev0 =
+        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->lev_new[i]), state0);
+    const uint8x8_t lev1 =
+        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->lev_new[i + 1]), state1);
+    const uint8x8_t lev2 =
+        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->lev_new[i + 2]), state2);
+
+    const uint8x8_t base8 =
+        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->mag_base[i]), orig);
+    const uint8x8_t mid8 =
+        vtbl1_u8(vld1_u8((const uint8_t *)tcq_ctx->mag_mid[i]), orig);
+
+    const uint16x8_t lev0_16 = vmovl_u8(lev0);
+    const uint16x8_t lev1_16 = vmovl_u8(lev1);
+    const uint16x8_t lev2_16 = vmovl_u8(lev2);
+
+    uint16x8_t base = vmovl_u8(base8);
+    const uint16x8_t base_sum2 =
+        vaddq_u16(vminq_u16(lev0_16, max1_v), vminq_u16(lev1_16, max1_v));
+    base = vshrq_n_u16(vaddq_u16(vaddq_u16(base, base_sum2), one), 1);
+    base = vminq_u16(base, base_max_v);
+
+    uint16x8_t mid = vmovl_u8(mid8);
+    mid = vshrq_n_u16(vaddq_u16(vaddq_u16(mid, vaddq_u16(lev0_16, lev1_16)),
+                                one),
+                      1);
+    mid = vminq_u16(mid, six);
+
+    const uint16x8_t ctx = vaddq_u16(vshlq_n_u16(mid, 4), base);
+    vst1_u8(tcq_ctx->ctx[i], vmovn_u16(ctx));
+
+    const uint16x8_t base_sum3 =
+        vaddq_u16(vaddq_u16(vminq_u16(lev0_16, max2_v),
+                            vminq_u16(lev1_16, max2_v)),
+                  vminq_u16(lev2_16, max2_v));
+    vst1_u8(tcq_ctx->mag_base[i], vmovn_u16(base_sum3));
+    vst1_u8(tcq_ctx->mag_mid[i], vmovn_u16(lev1_16));
+
+    state0 = state1;
+    state1 = state2;
+  }
+
+  vst1_u8((uint8_t *)tcq_ctx->orig_st, states);
+}
+

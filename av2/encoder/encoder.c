@@ -63,6 +63,7 @@
 #include "av2/encoder/aq_cyclicrefresh.h"
 #include "av2/encoder/aq_variance.h"
 #include "av2/encoder/bitstream.h"
+#include "av2/encoder/bru.h"
 #include "av2/encoder/context_tree.h"
 #include "av2/encoder/encodeframe.h"
 #include "av2/encoder/encodemv.h"
@@ -94,6 +95,7 @@
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/speed_features.h"
 #include "av2/encoder/subgop.h"
+#include "av2/encoder/tip_search.h"
 #include "av2/encoder/tpl_model.h"
 
 #if CONFIG_ML_PART_SPLIT
@@ -467,7 +469,7 @@ static void update_frame_size(AV2_COMP *cpi) {
   }
   cpi->td.sb_size = cm->sb_size;
 
-  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg);
+  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
 }
 
 static INLINE int does_level_match(int width, int height, double fps,
@@ -641,10 +643,6 @@ void av2_init_seq_coding_tools(AV2_COMP *cpi, SequenceHeader *seq,
       seq->still_picture || tool_cfg->monotonic_output_order;
   seq->force_screen_content_tools = 2;
   seq->force_integer_mv = 2;
-  if (seq->still_picture && seq->single_picture_header_flag) {
-    seq->force_screen_content_tools = 2;
-    seq->force_integer_mv = 2;
-  }
   if (oxcf->kf_cfg.sframe_type == RAS_FRAME)
     seq->order_hint_info.order_hint_bits_minus_1 =
         DEFAULT_EXPLICIT_ORDER_HINT_BITS - 1;  // 7
@@ -1318,6 +1316,40 @@ static void init_config(struct AV2_COMP *cpi, AV2EncoderConfig *oxcf) {
   // Reset resize pending flags
   resize_pending_params->width = 0;
   resize_pending_params->height = 0;
+  cpi->resize_scale_denom = SCALE_NUMERATOR;
+  cpi->resize_scale_denom_v = SCALE_NUMERATOR;
+  cpi->resize_subgop_denom = 0;
+  cpi->resize_dyn_gf_ready = 0;
+  cpi->resize_dyn_prev_denom = 0;
+  cpi->resize_dyn_prev_aniso_h = 0;
+  cpi->resize_dyn_prev_aniso_v = 0;
+  cpi->resize_dyn_have_ema_mc = 0;
+  cpi->resize_dyn_have_ema_dist = 0;
+  cpi->resize_dyn_causal_hold = 0;
+  cpi->resize_dyn_gop_coscaled = 0;
+  cpi->resize_dyn_is_screen_content = 0;
+  cpi->kf_resize_dyn_is_sc = 0;
+  cpi->resize_dyn_base_qindex = 0;
+  cpi->resize_dyn_gf_mc_acr = -1.0;
+  cpi->resize_dyn_causal_boost_qindex = 0;
+  cpi->resize_dyn_causal_leaf_qindex = 0;
+  cpi->resize_dyn_ema_p50 = 0.0;
+  cpi->resize_dyn_ema_p50_nz = 0.0;
+  cpi->resize_dyn_ema_nz = 0.0;
+  cpi->resize_dyn_ema_acr = 0.0;
+  memset(cpi->resize_dyn_ema_dist, 0, sizeof(cpi->resize_dyn_ema_dist));
+  memset(cpi->resize_dyn_ema_ac, 0, sizeof(cpi->resize_dyn_ema_ac));
+  cpi->resize_dyn_downscaled_buf = NULL;
+  cpi->resize_dyn_upscaled_y = NULL;
+  cpi->resize_dyn_upscaled_uv = NULL;
+  cpi->resize_dyn_scratch_pels = 0;
+  cpi->resize_dyn_sharp_mse = NULL;
+  cpi->resize_dyn_sharp_ac = NULL;
+  cpi->resize_dyn_sharp_blocks = 0;
+  cpi->resize_dyn_kf_predecided = 0;
+  cpi->resize_dyn_kf_denom = SCALE_NUMERATOR;
+  cpi->resize_dyn_kf_denom_v = SCALE_NUMERATOR;
+  memset(cpi->resize_dyn_tf_bufs, 0, sizeof(cpi->resize_dyn_tf_bufs));
 
   // Setup identity scale factor
   av2_setup_scale_factors_for_frame(&cm->sf_identity, 1, 1, 1, 1);
@@ -1509,10 +1541,7 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
   av2_rc_init(&cpi->oxcf, rc);
   rc->baseline_gf_interval = (MIN_GF_INTERVAL + MAX_GF_INTERVAL) / 2;
 
-  cm->features.cross_frame_context =
-      (oxcf->tool_cfg.frame_parallel_decoding_mode)
-          ? CROSS_FRAME_CONTEXT_DISABLED
-          : CROSS_FRAME_CONTEXT_FORWARD;
+  cm->features.cross_frame_context = CROSS_FRAME_CONTEXT_FORWARD;
 
   if (x->palette_buffer == NULL) {
     CHECK_MEM_ERROR(cm, x->palette_buffer,
@@ -1594,6 +1623,22 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
     CHECK_MEM_ERROR(
         cm, x->omvs_scratch,
         avm_memalign(32, 6 * MAX_SB_SQUARE * sizeof(*x->omvs_scratch)));
+  }
+  if (x->resi_stat_eobs == NULL) {
+    CHECK_MEM_ERROR(
+        cm, x->resi_stat_eobs,
+        avm_memalign(32, MAX_MIB_SQUARE * sizeof(*x->resi_stat_eobs)));
+  }
+  if (x->resi_stat_bobs == NULL) {
+    CHECK_MEM_ERROR(
+        cm, x->resi_stat_bobs,
+        avm_memalign(32, MAX_MIB_SQUARE * sizeof(*x->resi_stat_bobs)));
+  }
+  if (x->resi_stat_txb_entropy_ctx == NULL) {
+    CHECK_MEM_ERROR(
+        cm, x->resi_stat_txb_entropy_ctx,
+        avm_memalign(32,
+                     MAX_MIB_SQUARE * sizeof(*x->resi_stat_txb_entropy_ctx)));
   }
   if (cpi->td.nmv_joint_shell_cost == NULL) {
     CHECK_MEM_ERROR(
@@ -1717,7 +1762,7 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
 
   rc->is_src_frame_alt_ref = 0;
 
-  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg);
+  av2_set_tile_info(cm, &cpi->oxcf.tile_cfg, cpi->oxcf.resize_cfg.resize_mode);
 
   cpi->ext_flags.refresh_frame.update_pending = 0;
   cpi->ext_flags.refresh_frame.all_ref_frames = 1;
@@ -1820,6 +1865,9 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
   if (!cm) return NULL;
 
   av2_zero(*cpi);
+  // Unknown until the first level-1 or level-2 frame is coded
+  // (sf->inter_sf.prune_bawp_by_gop_usage).
+  cpi->bawp_gop_usage[0] = cpi->bawp_gop_usage[1] = -1.0;
 
   // The jmp_buf is valid only for the duration of the function that calls
   // setjmp(). Therefore, this function must reset the 'setjmp' field to 0
@@ -1837,9 +1885,10 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
   CommonModeInfoParams *const mi_params = &cm->mi_params;
   mi_params->free_mi = enc_free_mi;
   mi_params->setup_mi = enc_setup_mi;
-  mi_params->set_mb_mi = (cpi->compressor_stage == LAP_STAGE)
-                             ? stat_stage_set_mb_mi
-                             : enc_set_mb_mi;
+  mi_params->set_mb_mi =
+      is_stat_generation_stage(cpi)
+          ? stat_stage_set_mb_mi
+          : (oxcf->mode == REALTIME ? enc_set_mb_mi_rt : enc_set_mb_mi);
 
   mi_params->mi_alloc_bsize = BLOCK_4X4;
   cm->frame_filter_dictionary_stride = 0;
@@ -1956,20 +2005,31 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
   twopass->stats_in = twopass->stats_buf_ctx->stats_in_start;
 
   if (is_stat_consumption_stage(cpi)) {
-    av2_init_single_pass_lap(cpi);
+    if (!cpi->lap_enabled) {
+      // Prepare first pass file.
+      const size_t packet_sz = sizeof(FIRSTPASS_STATS);
+      const int packets = (int)(oxcf->twopass_stats_in.sz / packet_sz);
+
+      cpi->twopass.stats_buf_ctx->stats_in_start = oxcf->twopass_stats_in.buf;
+      cpi->twopass.stats_in = cpi->twopass.stats_buf_ctx->stats_in_start;
+      cpi->twopass.stats_buf_ctx->stats_in_end =
+          &cpi->twopass.stats_buf_ctx->stats_in_start[packets - 1];
+      av2_init_second_pass(cpi);
+    } else {
+      av2_init_single_pass_lap(cpi);
+    }
   }
 
   int sb_mi_size = av2_get_sb_mi_size(cm);
 
   for (int x = 0; x < 2; x++)
-    for (int y = 0; y < 2; y++)
-      CHECK_MEM_ERROR(
-          cm, cpi->td.mb.intrabc_hash_info.hash_value_buffer[x][y],
-          (uint32_t *)avm_malloc(
-              AVM_BUFFER_SIZE_FOR_BLOCK_HASH *
-              sizeof(*cpi->td.mb.intrabc_hash_info.hash_value_buffer[0][0])));
+    CHECK_MEM_ERROR(
+        cm, cpi->td.mb.intrabc_hash_info.hash_value_buffer[x],
+        (uint32_t *)avm_malloc(
+            AVM_BUFFER_SIZE_FOR_BLOCK_HASH *
+            sizeof(*cpi->td.mb.intrabc_hash_info.hash_value_buffer[0])));
 
-  cpi->td.mb.intrabc_hash_info.g_crc_initialized = 0;
+  cpi->td.mb.intrabc_hash_info.crc_initialized = 0;
 
   CHECK_MEM_ERROR(cm, cpi->td.mb.mbmi_ext,
                   avm_calloc(sb_mi_size, sizeof(*cpi->td.mb.mbmi_ext)));
@@ -1980,6 +2040,7 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
   CHECK_MEM_ERROR(cm, cpi->consec_zero_mv,
                   avm_calloc((mi_params->mi_rows * mi_params->mi_cols) >> 2,
                              sizeof(*cpi->consec_zero_mv)));
+  CHECK_MEM_ERROR(cm, cpi->tip_first, avm_calloc(1, sizeof(*cpi->tip_first)));
   cpi->palette_pixel_num = 0;
   {
     const BLOCK_SIZE bsize = BLOCK_16X16;
@@ -2011,22 +2072,14 @@ AV2_COMP *av2_create_compressor(AV2EncoderConfig *oxcf, BufferPool *const pool,
 
 #if CONFIG_TUNE_VMAF
   {
-    const BLOCK_SIZE bsize = BLOCK_64X64;
-    const int w = mi_size_wide[bsize];
-    const int h = mi_size_high[bsize];
-    const int num_cols = (mi_params->mi_cols + w - 1) / w;
-    const int num_rows = (mi_params->mi_rows + h - 1) / h;
-    CHECK_MEM_ERROR(cm, cpi->vmaf_info.rdmult_scaling_factors,
-                    avm_calloc(num_rows * num_cols,
-                               sizeof(*cpi->vmaf_info.rdmult_scaling_factors)));
     for (int i = 0; i < MAX_ARF_LAYERS; i++) {
       cpi->vmaf_info.last_frame_unsharp_amount[i] = -1.0;
       cpi->vmaf_info.last_frame_ysse[i] = -1.0;
       cpi->vmaf_info.last_frame_vmaf[i] = -1.0;
-      cpi->vmaf_info.best_unsharp_amount[i] = -1.0;
     }
     cpi->vmaf_info.original_qindex = -1;
     cpi->vmaf_info.vmaf_model = NULL;
+    av2_zero(cpi->vmaf_info.neg_preprocessed_source);
   }
 #endif
 
@@ -2114,6 +2167,12 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     thread_data->td->cctx_recon = NULL;
     avm_free(thread_data->td->omvs_scratch);
     thread_data->td->omvs_scratch = NULL;
+    avm_free(thread_data->td->resi_stat_eobs);
+    thread_data->td->resi_stat_eobs = NULL;
+    avm_free(thread_data->td->resi_stat_bobs);
+    thread_data->td->resi_stat_bobs = NULL;
+    avm_free(thread_data->td->resi_stat_txb_entropy_ctx);
+    thread_data->td->resi_stat_txb_entropy_ctx = NULL;
     avm_free(thread_data->td->nmv_joint_shell_cost);
     thread_data->td->nmv_joint_shell_cost = NULL;
     avm_free(thread_data->td->dv_joint_shell_cost);
@@ -2129,11 +2188,9 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     avm_free(thread_data->td->temp_coeff_buf);
     thread_data->td->temp_coeff_buf = NULL;
     avm_free(thread_data->td->mb.inter_modes_info);
-    avm_free(thread_data->td->hash_value_buffer[0][0]);
+    avm_free(thread_data->td->hash_value_buffer[0]);
     for (int x = 0; x < 2; x++) {
-      for (int y = 0; y < 2; y++) {
-        thread_data->td->hash_value_buffer[x][y] = NULL;
-      }
+      thread_data->td->hash_value_buffer[x] = NULL;
     }
     avm_free(thread_data->td->counts);
     avm_free(thread_data->td->mbmi_ext);
@@ -2157,6 +2214,17 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
 #endif  // CONFIG_DIP_EXT_PRUNING
     avm_free(thread_data->td);
   }
+}
+
+static void free_gdf_stripe_bufs(AV2_COMP *cpi) {
+  if (cpi->gdf_stripe_bufs) {
+    for (int i = 0; i < cpi->num_gdf_stripe_bufs; ++i)
+      gdf_free_stripe_buf(&cpi->gdf_stripe_bufs[i]);
+  }
+  avm_free(cpi->gdf_stripe_bufs);
+  cpi->gdf_stripe_bufs = NULL;
+  cpi->num_gdf_stripe_bufs = 0;
+  cpi->gdf_stripe_buf_stride = 0;
 }
 
 void av2_remove_compressor(AV2_COMP *cpi) {
@@ -2301,6 +2369,9 @@ void av2_remove_compressor(AV2_COMP *cpi) {
     free_thread_data(cpi);
   }
 
+  av2_free_lr_search_bufs(cpi);
+  free_gdf_stripe_bufs(cpi);
+
   MultiThreadInfo *const mt_info = &cpi->mt_info;
 #if CONFIG_MULTITHREAD
   pthread_mutex_t *const enc_row_mt_mutex_ = mt_info->enc_row_mt.mutex_;
@@ -2318,12 +2389,15 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   if (cpi->compressor_stage != LAP_STAGE) {
     avm_free(mt_info->tile_thr_data);
     avm_free(mt_info->workers);
+    avm_free(mt_info->tip_worker_data);
+    av2_tip_dealloc(&mt_info->tip_sync);
   }
 
   av2_tpl_dealloc(&tpl_data->tpl_mt_sync);
   if (mt_info->num_workers > 1) {
     av2_loop_filter_dealloc(&mt_info->lf_row_sync);
     av2_loop_restoration_dealloc(&mt_info->lr_row_sync, mt_info->num_workers);
+    av2_ccso_filter_dealloc(&mt_info->ccso_sync);
     av2_gm_dealloc(&mt_info->gm_sync);
   }
 
@@ -2348,6 +2422,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
 
   avm_free(cpi->subgop_config_str);
   avm_free(cpi->subgop_config_path);
+  avm_free(cpi->tip_first);
   avm_free(cpi);
 
 #ifdef OUTPUT_YUV_REC
@@ -2477,22 +2552,6 @@ static void set_mv_search_params(AV2_COMP *cpi) {
       mv_search_params->max_mv_magnitude = -1;
     }
   }
-}
-
-// counts_1: Counts of blocks with no more than color_thresh colors.
-// counts_2: Counts of blocks with no more than color_thresh colors and
-// variance larger than var_thresh.
-static void set_hole_fill_decision(AV2_COMP *cpi, int width, int height,
-                                   int blk_w, int blk_h, int counts_1,
-                                   int counts_2) {
-  (void)width;
-  (void)height;
-  (void)blk_w;
-  (void)blk_h;
-  (void)counts_1;
-  (void)counts_2;
-  AV2_COMMON *const cm = &cpi->common;
-  cm->seq_params.enable_tip_hole_fill = 1;
 }
 
 static void subtract_average_c(uint16_t *src, int16_t *dst, int width,
@@ -3049,6 +3108,42 @@ static int count_colors_detector(const uint16_t *src, int stride, int rows,
   return num_colors;
 }
 
+typedef struct ScreenDetCounts {
+  int num_low_color_blks;
+  int num_low_color_var_blks;
+  int num_high_contrast_blks;
+  int num_sharp_blks;
+  int num_antialiased_text_blks;
+  int num_textured_photo_blks;
+  int num_nonsolid_blks;
+} ScreenDetCounts;
+
+#define SCREEN_DET_NONSOLID 0x01
+#define SCREEN_DET_LOW_COLOR 0x02
+#define SCREEN_DET_LOW_COLOR_VAR 0x04
+#define SCREEN_DET_HIGH_CONTRAST 0x08
+#define SCREEN_DET_SHARP 0x10
+#define SCREEN_DET_ANTIALIASED_TEXT 0x20
+#define SCREEN_DET_TEXTURED_PHOTO 0x40
+
+// Returns true when the top 4 populated 8-bit luma bins cover at least 224 of
+// 256 pixels, which isolates anti-aliased text/UI from textured content.
+static AVM_INLINE bool has_dense_top4_bins(const int *count_buf) {
+  int top4[4] = { 0, 0, 0, 0 };
+  for (int i = 0; i < 256; ++i) {
+    const int cnt = count_buf[i];
+    if (cnt > top4[3]) {
+      top4[3] = cnt;
+      for (int k = 2; k >= 0 && top4[k + 1] > top4[k]; --k) {
+        const int tmp = top4[k];
+        top4[k] = top4[k + 1];
+        top4[k + 1] = tmp;
+      }
+    }
+  }
+  return top4[0] + top4[1] + top4[2] + top4[3] >= 224;
+}
+
 typedef struct ScreenDetTask {
   const AV2_COMP *cpi;
   const uint16_t *src;
@@ -3065,31 +3160,110 @@ typedef struct ScreenDetTask {
   int col_factor;
   int var_factor;
   int can_stop_early;
-  uint8_t *n_colors;
-  unsigned int *var;
+  int enable_extended;
+  int step;
+  uint8_t *flags;
   uint8_t *row_done;
   int next_row;
   int stop;
 } ScreenDetTask;
 
+static uint8_t screen_det_classify_block(const ScreenDetTask *const task,
+                                         const uint16_t *const this_src) {
+  int n_colors;
+  int count_buf[256];
+  if (task->enable_extended) {
+    av2_count_colors_highbd(this_src, task->stride, task->blk_w, task->blk_h,
+                            task->bd, NULL, count_buf, &n_colors, NULL);
+  } else {
+    n_colors = count_colors_detector(this_src, task->stride, task->blk_h,
+                                     task->blk_w, task->bd);
+  }
+  if (n_colors <= 1) return 0;
+  uint8_t flags = SCREEN_DET_NONSOLID;
+  if (n_colors <= task->color_thresh) {
+    flags |= SCREEN_DET_LOW_COLOR;
+    struct buf_2d buf;
+    buf.stride = task->stride;
+    buf.buf = (uint16_t *)this_src;
+    const unsigned int var = av2_high_get_sby_perpixel_variance(
+        task->cpi, &buf, BLOCK_16X16, task->bd);
+    if (var > task->var_thresh) flags |= SCREEN_DET_LOW_COLOR_VAR;
+    if (var >= 4) flags |= SCREEN_DET_HIGH_CONTRAST;
+    if (var >= 8) flags |= SCREEN_DET_SHARP;
+  } else if (task->enable_extended) {
+    if (n_colors <= 24 && has_dense_top4_bins(count_buf)) {
+      struct buf_2d buf;
+      buf.stride = task->stride;
+      buf.buf = (uint16_t *)this_src;
+      const unsigned int var = av2_high_get_sby_perpixel_variance(
+          task->cpi, &buf, BLOCK_16X16, task->bd);
+      if (var >= 64) flags |= SCREEN_DET_ANTIALIASED_TEXT;
+    } else if (n_colors > 40) {
+      flags |= SCREEN_DET_TEXTURED_PHOTO;
+    }
+  }
+  return flags;
+}
+
+static AVM_INLINE void screen_det_accumulate_flags(
+    const uint8_t flags, ScreenDetCounts *const counts) {
+  if (flags & SCREEN_DET_NONSOLID) ++counts->num_nonsolid_blks;
+  if (flags & SCREEN_DET_LOW_COLOR) ++counts->num_low_color_blks;
+  if (flags & SCREEN_DET_LOW_COLOR_VAR) ++counts->num_low_color_var_blks;
+  if (flags & SCREEN_DET_HIGH_CONTRAST) ++counts->num_high_contrast_blks;
+  if (flags & SCREEN_DET_SHARP) ++counts->num_sharp_blks;
+  if (flags & SCREEN_DET_ANTIALIASED_TEXT)
+    ++counts->num_antialiased_text_blks;
+  if (flags & SCREEN_DET_TEXTURED_PHOTO) ++counts->num_textured_photo_blks;
+}
+
+static AVM_INLINE int screen_det_early_stop(const ScreenDetTask *const task,
+                                            const ScreenDetCounts *const counts,
+                                            const int processed_blocks,
+                                            const int total_blocks) {
+  const int remaining = total_blocks - processed_blocks;
+  const int64_t area = (int64_t)task->width * task->height;
+  const int64_t blk_area = (int64_t)task->blk_w * task->blk_h;
+  const int allow_now = (int64_t)counts->num_low_color_blks * blk_area *
+                            task->col_factor >
+                        area;
+  const int allow_possible =
+      (int64_t)(counts->num_low_color_blks + remaining) * blk_area *
+          task->col_factor >
+      area;
+  const int strict_now =
+      (int64_t)counts->num_low_color_var_blks * blk_area * task->var_factor >
+      area;
+  const int strict_possible =
+      (int64_t)(counts->num_low_color_var_blks + remaining) * blk_area *
+          task->var_factor >
+      area;
+  const int trial_now =
+      (int64_t)counts->num_low_color_blks * blk_area * 50 > area;
+  const int trial_possible =
+      (int64_t)(counts->num_low_color_blks + remaining) * blk_area * 50 >
+      area;
+  const int sharp_now =
+      (int64_t)counts->num_sharp_blks * blk_area * 128 > area;
+  const int sharp_possible =
+      (int64_t)(counts->num_sharp_blks + remaining) * blk_area * 128 > area;
+  return (allow_now || !allow_possible) &&
+         (strict_now || !strict_possible) &&
+         (trial_now || !trial_possible) && (sharp_now || !sharp_possible);
+}
+
 static void screen_det_compute_row(ScreenDetTask *const task, const int ri) {
   const int r = ri * task->blk_h;
   for (int ci = 0; ci < task->blk_cols; ++ci) {
     const int idx = ri * task->blk_cols + ci;
+    if (task->step == 2 && (ri & 1) && ((ci & 1) == 0)) {
+      task->flags[idx] = 0;
+      continue;
+    }
     const uint16_t *const this_src =
         task->src + r * task->stride + ci * task->blk_w;
-    const int n_colors = count_colors_detector(
-        this_src, task->stride, task->blk_h, task->blk_w, task->bd);
-    task->n_colors[idx] = (uint8_t)n_colors;
-    if (n_colors > 1 && n_colors <= task->color_thresh) {
-      struct buf_2d buf;
-      buf.stride = task->stride;
-      buf.buf = (uint16_t *)this_src;
-      task->var[idx] = av2_high_get_sby_perpixel_variance(
-          task->cpi, &buf, BLOCK_16X16, task->bd);
-    } else {
-      task->var[idx] = 0;
-    }
+    task->flags[idx] = screen_det_classify_block(task, this_src);
   }
 }
 
@@ -3110,13 +3284,13 @@ static int screen_det_worker_hook(void *arg1, void *arg2) {
 static int screen_det_run_parallel(ScreenDetTask *const task,
                                    const int nworkers,
                                    AVxWorker *const workers,
-                                   int *const counts_1_out,
-                                   int *const counts_2_out) {
+                                   ScreenDetCounts *const out) {
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
   task->next_row = 0;
   task->stop = 0;
   memset(task->row_done, 0, (size_t)task->blk_rows);
-  for (int i = 1; i < nworkers; ++i) {
+  const int actual_workers = AVMMIN(nworkers, MAX_NUM_THREADS);
+  for (int i = 1; i < actual_workers; ++i) {
     AVxWorker *const worker = &workers[i];
     worker->hook = screen_det_worker_hook;
     worker->data1 = task;
@@ -3128,41 +3302,18 @@ static int screen_det_run_parallel(ScreenDetTask *const task,
   int retire_ri = 0;
   int retire_ci = 0;
   int processed_blocks = 0;
-  int counts_1 = 0;
-  int counts_2 = 0;
-  int stop_scan = 0;
+  ScreenDetCounts counts;
+  memset(&counts, 0, sizeof(counts));
   while (retire_ri < task->blk_rows) {
     if (__atomic_load_n(&task->row_done[retire_ri], __ATOMIC_ACQUIRE)) {
       const int idx = retire_ri * task->blk_cols + retire_ci;
-      const int n_colors = task->n_colors[idx];
-      if (n_colors > 1 && n_colors <= task->color_thresh) {
-        ++counts_1;
-        if (task->var[idx] > task->var_thresh) ++counts_2;
-      }
+      screen_det_accumulate_flags(task->flags[idx], &counts);
       ++processed_blocks;
-      if (task->can_stop_early) {
-        const int remaining = total_blocks - processed_blocks;
-        const int sct_now = counts_1 * task->blk_h * task->blk_w *
-                                task->col_factor >
-                            task->width * task->height;
-        const int sct_possible =
-            (counts_1 + remaining) * task->blk_h * task->blk_w *
-                    task->col_factor >
-            task->width * task->height;
-        if (!sct_possible) {
-          stop_scan = 1;
-        } else if (sct_now) {
-          const int ibc_now = counts_2 * task->blk_h * task->blk_w *
-                                  task->var_factor >
-                              task->width * task->height;
-          const int ibc_possible =
-              (counts_2 + remaining) * task->blk_h * task->blk_w *
-                      task->var_factor >
-              task->width * task->height;
-          if (ibc_now || !ibc_possible) stop_scan = 1;
-        }
+      if (task->can_stop_early &&
+          screen_det_early_stop(task, &counts, processed_blocks,
+                                total_blocks)) {
+        break;
       }
-      if (stop_scan) break;
       ++retire_ci;
       if (retire_ci == task->blk_cols) {
         retire_ci = 0;
@@ -3183,31 +3334,49 @@ static int screen_det_run_parallel(ScreenDetTask *const task,
   }
   __atomic_store_n(&task->stop, 1, __ATOMIC_RELEASE);
   int had_error = 0;
-  for (int i = 1; i < nworkers; ++i) {
+  for (int i = 1; i < actual_workers; ++i) {
     if (!winterface->sync(&workers[i])) had_error = 1;
   }
   if (had_error) return -1;
-  *counts_1_out = counts_1;
-  *counts_2_out = counts_2;
+  *out = counts;
   return 0;
 }
 
-void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
+GopSccLevel av2_set_screen_content_options(AV2_COMP *cpi,
+                                           FeatureFlags *features) {
   const AV2_COMMON *const cm = &cpi->common;
+  const uint8_t force_sc = cm->seq_params.force_screen_content_tools;
   if (cpi->oxcf.mode == REALTIME) {
     features->allow_screen_content_tools =
-        cm->seq_params.force_screen_content_tools == 2
-            ? (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN)
-            : cm->seq_params.force_screen_content_tools;
+        force_sc == 2 ? (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN)
+                      : (force_sc != 0);
     features->allow_intrabc =
         features->allow_screen_content_tools && cpi->oxcf.kf_cfg.enable_intrabc;
-    features->is_scc_content_by_detector = features->allow_screen_content_tools;
-    return;
+    cpi->is_screen_content_type = features->allow_screen_content_tools
+                                      ? SCC_FRAME_STRONG
+                                      : SCC_FRAME_NONE;
+    cpi->resize_dyn_is_screen_content =
+        (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) || (force_sc == 1);
+    return features->allow_screen_content_tools ? GOP_SCC_STRONG : GOP_SCC_NONE;
   }
-  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) {
-    features->allow_screen_content_tools = features->allow_intrabc =
-        features->is_scc_content_by_detector = 1;
-    return;
+  // Skip the spatial scan when screen-content tools are explicitly forced.
+  if (force_sc == 0) {
+    features->allow_screen_content_tools = features->allow_intrabc = 0;
+    cpi->is_screen_content_type = SCC_FRAME_NONE;
+    cpi->resize_dyn_is_screen_content =
+        is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode)
+            ? av2_is_unfiltered_source_resize_dyn_sc(cpi)
+            : (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN);
+    return GOP_SCC_NONE;
+  }
+  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN || force_sc == 1) {
+    features->allow_screen_content_tools = features->allow_intrabc = 1;
+    const bool is_screen_tune =
+        cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN;
+    cpi->is_screen_content_type =
+        is_screen_tune ? SCC_FRAME_STRONG : SCC_FRAME_WEAK;
+    cpi->resize_dyn_is_screen_content = 1;
+    return is_screen_tune ? GOP_SCC_STRONG : GOP_SCC_WEAK_NO_PAL;
   }
   // Estimate if the source frame is screen content, based on the portion of
   // blocks that have few luma colors.
@@ -3222,27 +3391,44 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
   // These threshold values are selected experimentally.
   const int color_thresh = 4;
   const unsigned int var_thresh = 0;
-  // Counts of blocks with no more than color_thresh colors.
-  int counts_1 = 0;
-  // Counts of blocks with no more than color_thresh colors and variance larger
-  // than var_thresh.
-  int counts_2 = 0;
-  const int col_factor = 11;
-  const int var_factor = 12;
+  // Enable extended spatial screen-content detection at speed >= 1 and
+  // resolutions > 270p (keeping speed 0 unchanged, and avoiding photo
+  // subtraction or subsampling at <= 270p where a 16x16 grid is too coarse).
+  // Adds anti-aliased text/UI counting, textured-photo penalty, 50%
+  // checkerboard subsampling (speed >= 4), and the speed >= 6 keyframe
+  // fallback on top of the baseline 2..4-color block count.
+  const bool enable_extended_scc_detect =
+      cpi->oxcf.speed >= 1 && AVMMIN(cm->width, cm->height) > 270;
+  const int step = (cpi->oxcf.speed >= 4 && enable_extended_scc_detect) ? 2 : 1;
   const int blk_cols = width / blk_w;
   const int blk_rows = height / blk_h;
   const int total_blocks = blk_cols * blk_rows;
-  // Both thresholds only compare against a constant bound.  Stop as soon as
-  // the remaining blocks cannot change either comparison; skip this when the
-  // integer threshold arithmetic could overflow so the original evaluation is
-  // kept for extreme frame sizes.  counts_1/counts_2 are not consumed by any
-  // other decision (set_hole_fill_decision ignores them).
   const long long max_term =
-      (long long)total_blocks * blk_h * blk_w * var_factor;
-  const int can_stop_early =
-      (long long)width * height <= INT_MAX && max_term <= INT_MAX;
-  int processed_blocks = 0;
-  int stop_scan = 0;
+      (long long)total_blocks * blk_h * blk_w * 12;
+  ScreenDetTask task;
+  memset(&task, 0, sizeof(task));
+  task.cpi = cpi;
+  task.src = src;
+  task.stride = stride;
+  task.width = width;
+  task.height = height;
+  task.bd = bd;
+  task.blk_w = blk_w;
+  task.blk_h = blk_h;
+  task.blk_cols = blk_cols;
+  task.blk_rows = blk_rows;
+  task.color_thresh = color_thresh;
+  task.var_thresh = var_thresh;
+  task.col_factor = 11;
+  task.var_factor = 12;
+  task.enable_extended = enable_extended_scc_detect;
+  task.step = step;
+  task.can_stop_early = !enable_extended_scc_detect &&
+                        (long long)width * height <= INT_MAX &&
+                        max_term <= INT_MAX;
+
+  ScreenDetCounts counts;
+  memset(&counts, 0, sizeof(counts));
   int parallel_done = 0;
   if (cpi->mt_info.workers != NULL && cpi->mt_info.num_workers > 1 &&
       blk_cols > 0 && blk_rows > 0) {
@@ -3253,114 +3439,165 @@ void av2_set_screen_content_options(AV2_COMP *cpi, FeatureFlags *features) {
     }
     if (nworkers > 1) {
       const size_t n_blocks = (size_t)blk_cols * blk_rows;
-      uint8_t *block_colors = (uint8_t *)avm_malloc(n_blocks);
-      unsigned int *block_var =
-          (unsigned int *)avm_malloc(n_blocks * sizeof(*block_var));
+      uint8_t *block_flags = (uint8_t *)avm_malloc(n_blocks);
       uint8_t *row_done = (uint8_t *)avm_malloc((size_t)blk_rows);
-      if (block_colors != NULL && block_var != NULL && row_done != NULL) {
-        ScreenDetTask task;
-        memset(&task, 0, sizeof(task));
-        task.cpi = cpi;
-        task.src = src;
-        task.stride = stride;
-        task.width = width;
-        task.height = height;
-        task.bd = bd;
-        task.blk_w = blk_w;
-        task.blk_h = blk_h;
-        task.blk_cols = blk_cols;
-        task.blk_rows = blk_rows;
-        task.color_thresh = color_thresh;
-        task.var_thresh = var_thresh;
-        task.col_factor = col_factor;
-        task.var_factor = var_factor;
-        task.can_stop_early = can_stop_early;
-        task.n_colors = block_colors;
-        task.var = block_var;
+      if (block_flags != NULL && row_done != NULL) {
+        task.flags = block_flags;
         task.row_done = row_done;
-        int p_counts_1 = 0, p_counts_2 = 0;
         if (screen_det_run_parallel(&task, nworkers, cpi->mt_info.workers,
-                                    &p_counts_1, &p_counts_2) == 0) {
-          counts_1 = p_counts_1;
-          counts_2 = p_counts_2;
+                                    &counts) == 0) {
           parallel_done = 1;
         }
       }
       avm_free(row_done);
-      avm_free(block_var);
-      avm_free(block_colors);
+      avm_free(block_flags);
     }
   }
+  if (!parallel_done) {
+    memset(&counts, 0, sizeof(counts));
+    int processed_blocks = 0;
+    int stop_scan = 0;
+    for (int ri = 0; ri < blk_rows && !stop_scan; ++ri) {
+      const int r = ri * blk_h;
+      for (int ci = 0; ci < blk_cols; ++ci) {
+        if (step == 2 && (ri & 1) && ((ci & 1) == 0)) continue;
+        const uint16_t *const this_src =
+            src + r * stride + ci * blk_w;
+        const uint8_t flags = screen_det_classify_block(&task, this_src);
+        screen_det_accumulate_flags(flags, &counts);
+        ++processed_blocks;
+        if (task.can_stop_early &&
+            screen_det_early_stop(&task, &counts, processed_blocks,
+                                  total_blocks)) {
+          stop_scan = 1;
+          break;
+        }
+      }
+    }
+  }
+  if (step == 2) {
+    counts.num_low_color_blks *= 2;
+    counts.num_low_color_var_blks *= 2;
+    counts.num_high_contrast_blks *= 2;
+    counts.num_sharp_blks *= 2;
+    counts.num_antialiased_text_blks *= 2;
+    counts.num_textured_photo_blks *= 2;
+    counts.num_nonsolid_blks *= 2;
+  }
 
-  for (int r = 0; r + blk_h <= height && !stop_scan && !parallel_done;
-       r += blk_h) {
+  const int64_t area = (int64_t)width * height;
+  const int64_t blk_area = (int64_t)blk_h * blk_w;
+  // Flag sharp low-color screen/UI/voxel content (> 1/128 ~= 0.78% of frame
+  // area with 2..4 colors and 8-bit per-pixel variance >= 8) so
+  // RESIZE_DYNAMIC keeps native resolution.
+  cpi->resize_dyn_is_screen_content =
+      (int64_t)counts.num_sharp_blks * blk_area * 128 > area;
+
+  // Penalize counts by 1/16 of textured (> 40-color) blocks so camera sequences
+  // with sparse flat areas stay clean while anti-aliased UI/text still fires.
+  const int net_adjust =
+      counts.num_antialiased_text_blks - counts.num_textured_photo_blks / 16;
+  const int adj_low_color_blks =
+      AVMMAX(0, counts.num_low_color_blks + net_adjust);
+  const int adj_low_color_var_blks =
+      AVMMAX(0, counts.num_low_color_var_blks + net_adjust);
+  const int adj_high_contrast_blks =
+      AVMMAX(0, counts.num_high_contrast_blks + net_adjust);
+  const int col_factor = 11;
+  const int var_factor = 12;
+
+  // Allow looser screen tools at > 1/11 low-color blocks; require > 1/12
+  // non-zero-variance low-color blocks for the stricter detector tier.
+  const bool allow_sc =
+      (int64_t)adj_low_color_blks * blk_area * col_factor > area;
+  bool strict_sc =
+      allow_sc &&
+      ((int64_t)adj_low_color_var_blks * blk_area * var_factor > area);
+
+  // When the two-pass keyframe trial is disabled (speed >= 6), rescue partial
+  // screen-content keyframes just below the 1/11 threshold if they have > 1/17
+  // high-contrast low-color blocks.
+  if (enable_extended_scc_detect && cpi->oxcf.speed >= 6 &&
+      cm->current_frame.frame_type == KEY_FRAME && !allow_sc &&
+      ((int64_t)adj_high_contrast_blks * blk_area * 17 > area)) {
+    strict_sc = true;
+  }
+
+  // On frames dominated by solid-color background (> 50% 1-color blocks,
+  // e.g. lyrics/slides/letterboxed text), evaluate text/graphics density over
+  // active non-solid blocks with the photo-block penalty so small sharp text on
+  // solid backgrounds is not diluted below threshold.
+  const int total_blks = (width / blk_w) * (height / blk_h);
+  const bool letterbox_scc =
+      enable_extended_scc_detect && total_blks > 0 &&
+      counts.num_nonsolid_blks > 0 &&
+      counts.num_nonsolid_blks * 2 < total_blks &&
+      (counts.num_high_contrast_blks + counts.num_antialiased_text_blks) >= 4 &&
+      adj_high_contrast_blks * 6 > counts.num_nonsolid_blks;
+  if (letterbox_scc) {
+    strict_sc = true;
+  }
+
+  features->allow_screen_content_tools = allow_sc || strict_sc;
+  features->allow_intrabc = 1;
+  if (strict_sc) {
+    cpi->is_screen_content_type = SCC_FRAME_STRONG;
+    return GOP_SCC_STRONG;
+  }
+  if (allow_sc) {
+    cpi->is_screen_content_type = SCC_FRAME_WEAK;
+    return GOP_SCC_WEAK_NO_PAL;
+  }
+  cpi->is_screen_content_type = SCC_FRAME_NONE;
+  // Require > 2% (1/50) low-color blocks to allow the two-pass keyframe trial.
+  return ((int64_t)adj_low_color_blks * blk_area * 50 > area)
+             ? GOP_SCC_TRIAL_CAND
+             : GOP_SCC_NONE;
+}
+
+int av2_is_unfiltered_source_resize_dyn_sc(AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  if (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN ||
+      cm->seq_params.force_screen_content_tools == 1) {
+    return 1;
+  }
+  if (cpi->oxcf.mode == REALTIME) return 0;
+  if (cpi->unfiltered_source == NULL ||
+      cpi->unfiltered_source->y_buffer == NULL) {
+    return 0;
+  }
+  const uint16_t *const src = cpi->unfiltered_source->y_buffer;
+  const int stride = cpi->unfiltered_source->y_stride;
+  const int width = cpi->unfiltered_source->y_width;
+  const int height = cpi->unfiltered_source->y_height;
+  const int bd = cm->seq_params.bit_depth;
+  const int blk_w = 16;
+  const int blk_h = 16;
+  const int color_thresh = 4;
+  const unsigned int sharp_var_thresh = 8;
+  const int64_t area = (int64_t)width * (int64_t)height;
+  int counts_sharp = 0;
+  for (int r = 0; r + blk_h <= height; r += blk_h) {
     for (int c = 0; c + blk_w <= width; c += blk_w) {
+      int count_buf[1 << 8];
       const uint16_t *const this_src = src + r * stride + c;
-      const int n_colors =
-          count_colors_detector(this_src, stride, blk_w, blk_h, bd);
+      int n_colors;
+      av2_count_colors_highbd(this_src, stride, blk_w, blk_h, bd, NULL,
+                              count_buf, &n_colors, NULL);
       if (n_colors > 1 && n_colors <= color_thresh) {
-        ++counts_1;
         struct buf_2d buf;
         buf.stride = stride;
         buf.buf = (uint16_t *)this_src;
         const unsigned int var =
             av2_high_get_sby_perpixel_variance(cpi, &buf, BLOCK_16X16, bd);
-        if (var > var_thresh) ++counts_2;
-      }
-      ++processed_blocks;
-      if (can_stop_early) {
-        const int remaining = total_blocks - processed_blocks;
-        const int sct_now =
-            counts_1 * blk_h * blk_w * col_factor > width * height;
-        const int sct_possible =
-            (counts_1 + remaining) * blk_h * blk_w * col_factor >
-            width * height;
-        if (!sct_possible) {
-          stop_scan = 1;
-          break;
-        }
-        if (sct_now) {
-          const int ibc_now =
-              counts_2 * blk_h * blk_w * var_factor > width * height;
-          const int ibc_possible =
-              (counts_2 + remaining) * blk_h * blk_w * var_factor >
-              width * height;
-          if (ibc_now || !ibc_possible) {
-            stop_scan = 1;
-            break;
-          }
+        if (var >= sharp_var_thresh) {
+          ++counts_sharp;
+          if ((int64_t)counts_sharp * blk_h * blk_w * 128 > area) return 1;
         }
       }
     }
   }
-
-  // The threshold values are selected experimentally.
-  features->allow_screen_content_tools =
-      counts_1 * blk_h * blk_w * col_factor > width * height;
-  // IntraBC would force loop filters off, so we use more strict rules that also
-  // requires that the block has high variance.
-  features->allow_intrabc =
-      features->allow_screen_content_tools &&
-      counts_2 * blk_h * blk_w * var_factor > width * height;
-
-  features->is_scc_content_by_detector =
-      features->allow_screen_content_tools &&
-      counts_2 * blk_h * blk_w * var_factor > width * height;
-
-  if (cm->seq_params.force_screen_content_tools > 0) {
-    features->allow_intrabc = 1;
-    return;
-  }
-  if (cm->seq_params.force_screen_content_tools != 2) {
-    features->allow_screen_content_tools = features->allow_intrabc =
-        cm->seq_params.force_screen_content_tools;
-    return;
-  }
-
-  if (frame_is_intra_only(cm) && cm->seq_params.enable_tip) {
-    set_hole_fill_decision(cpi, width, height, blk_w, blk_h, counts_1,
-                           counts_2);
-  }
+  return 0;
 }
 
 // Function pointer to search site config initialization
@@ -3371,8 +3608,7 @@ typedef void (*av2_init_search_site_config)(search_site_config *cfg,
 av2_init_search_site_config
     av2_init_motion_compensation[NUM_DISTINCT_SEARCH_METHODS] = {
       av2_init_dsmotion_compensation, av2_init_motion_compensation_nstep,
-      av2_init_motion_compensation_hex, av2_init_motion_compensation_bigdia,
-      av2_init_motion_compensation_square
+      av2_init_motion_compensation_hex, av2_init_motion_compensation_bigdia
     };
 
 // Copies only the fields written by av2_init_motion_compensation[method]
@@ -3393,8 +3629,7 @@ static void copy_search_site_config(search_site_config *dst,
       case DIAMOND:
       case NSTEP: sites = src->searches_per_step[stage] + 1; break;
       case HEX: sites = src->searches_per_step[stage]; break;
-      case BIGDIA:
-      case SQUARE: sites = 8; break;
+      case BIGDIA: sites = 8; break;
       default:
         assert(0 && "Unexpected search method");
         sites = 0;
@@ -3663,10 +3898,11 @@ void av2_set_frame_size(AV2_COMP *cpi, int width, int height) {
   // be changed to 0 when encoding the frame for single_picture_header_flag.
   const int use_cdef = cpi->oxcf.tool_cfg.enable_cdef;
   if (!is_stat_generation_stage(cpi) && use_cdef) {
-    AV2CdefWorkerData *cdef_worker = NULL;
-    AV2CdefSync cdef_sync = { 0 };
-    av2_alloc_cdef_buffers(cm, &cdef_worker /* dummy */, &cdef_sync /* dummy */,
-                           1);
+    MultiThreadInfo *const mt_info = &cpi->mt_info;
+    const int cdef_num_workers = AVMMAX(mt_info->num_workers, 1);
+    av2_alloc_cdef_buffers(cm, &mt_info->cdef_worker, &mt_info->cdef_sync,
+                           cdef_num_workers);
+    av2_alloc_cdef_sync(cm, &mt_info->cdef_sync, cdef_num_workers);
   }
 
   const int frame_width = cm->width;
@@ -3712,8 +3948,6 @@ void av2_set_frame_size(AV2_COMP *cpi, int width, int height) {
   realloc_bru_info(cm);
 }
 
-/*!\brief Function to perform rate-distortion optimization for GDF
- */
 // ---------------------------------------------------------------------------
 // AV2_LFMT: block-parallel GDF cost evaluation.
 //
@@ -3758,6 +3992,7 @@ typedef struct {
   int block_size;
   int unit_size;
   int qp_idx_base;
+  int qp_idx_start;
   int ref_dst_idx;
   int bit_depth;
   int pxl_max;
@@ -4857,13 +5092,33 @@ static int gdf_build_roster_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
   return ok;
 }
 
+static AVM_INLINE double gdf_slice_cost(const int64_t rdmult_frame,
+                                        const int64_t rdmult_block,
+                                        const int header_rate,
+                                        const int blocks_rate,
+                                        const int64_t slice_error,
+                                        const int bit_depth) {
+  if (rdmult_frame == rdmult_block) {
+    return RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        rdmult_frame, (double)(header_rate + blocks_rate) / 16, slice_error,
+        bit_depth);
+  }
+  return RDCOST_DBL_WITH_NATIVE_BD_DIST(rdmult_frame,
+                                        (double)header_rate / 16, slice_error,
+                                        bit_depth) +
+         RDCOST_DBL_WITH_NATIVE_BD_DIST(rdmult_block,
+                                        (double)blocks_rate / 16, 0, bit_depth);
+}
+
 typedef struct {
   const AV2_COMMON *cm;
   const int *block_ids;
   const int64_t *rec_pic_error;
   int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM];
   const int *bru_skip_blk;
-  int64_t rdmult;
+  int64_t rdmult_frame;
+  int64_t rdmult_block;
+  int qp_idx_start;
   int bit_depth;
   double bound;
   int block_flags_stride;
@@ -4877,10 +5132,13 @@ typedef struct {
 static void gdf_run_mode2_trial(const GdfMode2Ctx *ctx, const int trial,
                                 int *block_flags) {
   const AV2_COMMON *cm = ctx->cm;
-  const int scale_idx = trial / GDF_RDO_QP_NUM;
-  const int qp_idx = trial % GDF_RDO_QP_NUM;
-  int slice_rate = (1 + 1 + GDF_RDO_QP_NUM_LOG2 + GDF_RDO_SCALE_NUM_LOG2)
-                   << AV2_PROB_COST_SHIFT;
+  const int qp_count = GDF_RDO_QP_NUM - ctx->qp_idx_start;
+  const int scale_idx = trial / qp_count;
+  const int qp_idx = ctx->qp_idx_start + (trial % qp_count);
+  const int header_rate = (1 + 1 + GDF_RDO_QP_NUM_LOG2 +
+                           GDF_RDO_SCALE_NUM_LOG2)
+                          << AV2_PROB_COST_SHIFT;
+  int blocks_rate = 0;
   int64_t slice_error = 0;
   avm_cdf_prob gdf_cdf[CDF_SIZE(2)];
   av2_copy(gdf_cdf, cm->fc->gdf_cdf);
@@ -4900,7 +5158,8 @@ static void gdf_run_mode2_trial(const GdfMode2Ctx *ctx, const int trial,
               ? ctx->rec_pic_error[blk_idx]
               : ctx->flg_pic_error[scale_idx][qp_idx][blk_idx];
       const double block_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-          ctx->rdmult, (double)block_rate / 16, block_error, ctx->bit_depth);
+          ctx->rdmult_block, (double)block_rate / 16, block_error,
+          ctx->bit_depth);
       if (block_cost < best_block_cost) {
         block_flags[blk_idx] = block_flag;
         best_block_rate = block_rate;
@@ -4908,12 +5167,13 @@ static void gdf_run_mode2_trial(const GdfMode2Ctx *ctx, const int trial,
         best_block_cost = block_cost;
       }
     }
-    slice_rate += best_block_rate;
+    blocks_rate += best_block_rate;
     slice_error += best_block_error;
     update_cdf(gdf_cdf, block_flags[blk_idx], 2);
     if (((ci + 1) & 7) == 0 && ci + 1 < cm->gdf_info.gdf_block_num) {
-      const double partial_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-          ctx->rdmult, (double)slice_rate / 16, slice_error, ctx->bit_depth);
+      const double partial_cost =
+          gdf_slice_cost(ctx->rdmult_frame, ctx->rdmult_block, header_rate,
+                         blocks_rate, slice_error, ctx->bit_depth);
       if (partial_cost >= ctx->bound) {
         abandoned = 1;
         break;
@@ -4925,8 +5185,9 @@ static void gdf_run_mode2_trial(const GdfMode2Ctx *ctx, const int trial,
     ctx->trial_cost[trial] = 0.0;
   } else {
     ctx->trial_abandoned[trial] = 0;
-    ctx->trial_cost[trial] = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-        ctx->rdmult, (double)slice_rate / 16, slice_error, ctx->bit_depth);
+    ctx->trial_cost[trial] =
+        gdf_slice_cost(ctx->rdmult_frame, ctx->rdmult_block, header_rate,
+                       blocks_rate, slice_error, ctx->bit_depth);
   }
 }
 
@@ -4949,6 +5210,248 @@ static int gdf_mode2_worker_hook(void *arg1, void *arg2) {
     }
   }
   return 1;
+}
+
+/*!\brief Per-block errors gathered by the GDF search.
+ */
+typedef struct {
+  /*!\brief Error of the unfiltered reconstruction */
+  int64_t *rec_pic_error;
+  /*!\brief Error after filtering with each scale and QP */
+  int64_t *flg_pic_error[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
+} GdfSearchErrors;
+
+// QP-model candidates below the returned index are not searched.
+static int gdf_search_qp_idx_start(const AV2_COMP *cpi) {
+  static const int kGdfQpIdxStart[3] = { 0, GDF_RDO_QP_NUM - 2,
+                                         GDF_RDO_QP_NUM - 1 };
+  return kGdfQpIdxStart[cpi->sf.lpf_sf.gdf_prune_qp_cands];
+}
+
+// Runs the GDF search on the blocks of one job and adds up their errors.
+static void gdf_search_job(const AV2_COMP *cpi, GdfStripeBuf *sb,
+                           const GdfBlockRow *rows, const GdfJob *job,
+                           GdfSearchErrors *errors) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const GdfInfo *gi = &cm->gdf_info;
+  const uint16_t *org_pnt = cpi->source->y_buffer;
+  const int org_stride = cpi->source->y_stride;
+
+  const uint16_t *rec_pnt = cm->cur_frame->buf.buffers[AVM_PLANE_Y];
+  const int rec_stride = cm->cur_frame->buf.y_stride;
+
+  const int bit_depth = cm->seq_params.bit_depth;
+  const int pxl_max = (1 << cm->cur_frame->buf.bit_depth) - 1;
+  const int pxl_shift = GDF_TEST_INP_PREC -
+                        AVMMIN(cm->cur_frame->buf.bit_depth, GDF_TEST_INP_PREC);
+  const int err_shift =
+      GDF_RDO_SCALE_NUM_LOG2 + GDF_TEST_INP_PREC - cm->cur_frame->buf.bit_depth;
+
+  const int ref_dst_idx = gdf_get_ref_dst_idx(cm);
+  const int qp_idx_base = gdf_get_qp_idx_base(cm);
+  const int qp_idx_start = gdf_search_qp_idx_start(cpi);
+  int64_t *const rec_pic_error = errors->rec_pic_error;
+
+  const int num_tile_rows = cm->tiles.rows;
+  int job_j_min, job_j_max;
+  gdf_get_job_cols(cm, job, &job_j_min, &job_j_max);
+  for (int r = job->row0; r < job->row0 + job->num_rows; ++r) {
+    const GdfBlockRow *row = &rows[r];
+    const int tile_row = row->tile_row;
+    TileInfo tile_info;
+    av2_tile_init(&tile_info, cm, tile_row, 0);
+    const AV2PixelRect row_rect = av2_get_tile_rect(&tile_info, cm, 0);
+    const int tile_height = row_rect.bottom - row_rect.top;
+    int blk_stripe = 0;
+    for (int v_pos = row->y_pos;
+         v_pos < row->y_pos + gi->gdf_block_size && v_pos < tile_height;
+         v_pos += gi->gdf_unit_size, blk_stripe++) {
+      const int stripe_i_min =
+          AVMMAX(v_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + row_rect.top;
+      const int stripe_i_max =
+          AVMMIN(v_pos + gi->gdf_unit_size,
+                 tile_height - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+          row_rect.top;
+
+      int copy_above = 1, copy_below = 1;
+      if (cm->seq_params.disable_loopfilters_across_tiles == 0) {
+        // tile top but not picture top
+        if (v_pos == -GDF_TEST_STRIPE_OFF && tile_row != 0) copy_above = 0;
+        // tile bottom but not picture bottom
+        if (v_pos + gi->gdf_unit_size >= tile_height &&
+            tile_row != num_tile_rows - 1)
+          copy_below = 0;
+      }
+      gdf_load_stripe(cm, sb, stripe_i_min, stripe_i_max, job_j_min, job_j_max,
+                      row->frame_stripe0 + blk_stripe, copy_above, copy_below);
+      for (int blk = job->blk0; blk < job->blk1; ++blk) {
+        const int blk_idx = row->blk_idx0 + blk;
+        int tile_col, x_pos;
+        gdf_get_block_col(cm, blk, &tile_col, &x_pos);
+        av2_tile_init(&tile_info, cm, tile_row, tile_col);
+        const AV2PixelRect tile_rect = av2_get_tile_rect(&tile_info, cm, 0);
+        const int tile_width = tile_rect.right - tile_rect.left;
+        // skip inactive FU
+        if (gdf_search_fu_skipped(cm, &tile_rect, x_pos, row->y_pos)) continue;
+        for (int u_pos = x_pos;
+             u_pos < x_pos + gi->gdf_block_size && u_pos < tile_width;
+             u_pos += gi->gdf_unit_size) {
+          int i_min = stripe_i_min;
+          int i_max = stripe_i_max;
+          int j_min =
+              AVMMAX(u_pos, GDF_TEST_FRAME_BOUNDARY_SIZE) + tile_rect.left;
+          int j_max = AVMMIN(u_pos + gi->gdf_unit_size,
+                             tile_width - GDF_TEST_FRAME_BOUNDARY_SIZE) +
+                      tile_rect.left;
+          // skip optimize on not active SB
+          // only matter if SB < 128
+          if (!bru_is_sb_active(cm, j_min >> MI_SIZE_LOG2,
+                                i_min >> MI_SIZE_LOG2)) {
+            continue;
+          }
+          int tile_boundary_left =
+              cm->seq_params.disable_loopfilters_across_tiles
+                  ? (j_min == tile_rect.left)
+                  : (j_min == 0);
+          int tile_boundary_right =
+              cm->seq_params.disable_loopfilters_across_tiles
+                  ? (j_max == tile_rect.right)
+                  : (j_max == cm->cur_frame->buf.y_width);
+
+          gdf_setup_processing_stripe_leftright_boundary(
+              gi, sb, i_min, i_max, j_min, j_max, tile_boundary_left,
+              tile_boundary_right);
+          int use_gdf_local =
+              gdf_block_adjust_and_validate(&i_min, &i_max, &j_min, &j_max);
+          if (use_gdf_local) {
+            gdf_set_lap_and_cls_unit(
+                i_min, i_max, j_min, j_max,
+                gdf_stripe_ptr(gi, sb, i_min - 1, j_min - 1), gi->inp_stride,
+                bit_depth, sb->lap_ptr, gi->lap_stride, sb->cls_ptr,
+                gi->cls_stride);
+
+            const int blk_h = i_max - i_min;
+            const int blk_w = j_max - j_min;
+            const uint16_t *rec_unit = rec_pnt + i_min * rec_stride + j_min;
+            const uint16_t *org_unit = org_pnt + i_min * org_stride + j_min;
+
+            for (int qp_idx = qp_idx_start; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
+              gdf_inference_unit(
+                  i_min, i_max, j_min, j_max, qp_idx + qp_idx_base,
+                  gdf_stripe_ptr(gi, sb, i_min, j_min), gi->inp_stride,
+                  sb->lap_ptr, gi->lap_stride, sb->cls_ptr, gi->cls_stride,
+                  sb->err_ptr, gi->err_stride, pxl_shift, ref_dst_idx);
+              int64_t scale_sse[GDF_RDO_SCALE_NUM];
+              gdf_compensation_sse_unit(
+                  rec_unit, rec_stride, org_unit, org_stride, sb->err_ptr,
+                  gi->err_stride, err_shift, pxl_max, blk_h, blk_w, scale_sse,
+                  qp_idx == qp_idx_start ? &rec_pic_error[blk_idx] : NULL);
+              for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM;
+                   scale_idx++) {
+                errors->flg_pic_error[scale_idx][qp_idx][blk_idx] +=
+                    scale_sse[scale_idx];
+              }
+            }
+          }
+          gdf_restore_processing_stripe_leftright_boundary(
+              gi, sb, i_min, i_max, j_min, j_max, tile_boundary_left,
+              tile_boundary_right);
+        }
+      }
+    }
+  }
+}
+
+/*!\brief GDF jobs shared by the worker threads. Each job only touches its own
+ * blocks.
+ */
+typedef struct {
+  /*!\brief Encoder state */
+  AV2_COMP *cpi;
+  /*!\brief GDF block rows of the frame */
+  const GdfBlockRow *rows;
+  /*!\brief Jobs to run, each a group of blocks */
+  GdfJob *jobs;
+  /*!\brief Number of entries in jobs */
+  int num_jobs;
+  /*!\brief Index of the next job to take, guarded by mutex */
+  int next_job;
+  /*!\brief Gathers the search errors when set, otherwise the jobs filter the
+   * frame */
+  GdfSearchErrors *errors;
+#if CONFIG_MULTITHREAD
+  /*!\brief Guards next_job */
+  pthread_mutex_t mutex;
+#endif
+} GdfJobQueue;
+
+// Runs the GDF jobs of the queue until none are left. It must not raise errors.
+static int gdf_job_worker(void *arg1, void *arg2) {
+  GdfJobQueue *queue = (GdfJobQueue *)arg1;
+  GdfStripeBuf *sb = (GdfStripeBuf *)arg2;
+  while (1) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&queue->mutex);
+#endif
+    const int i = queue->next_job++;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_unlock(&queue->mutex);
+#endif
+    if (i >= queue->num_jobs) break;
+    if (queue->errors) {
+      gdf_search_job(queue->cpi, sb, queue->rows, &queue->jobs[i],
+                     queue->errors);
+    } else {
+      gdf_filter_job(&queue->cpi->common, sb, queue->rows, &queue->jobs[i]);
+    }
+  }
+  return 1;
+}
+
+// Runs the GDF search (errors set) or filter (errors NULL) over block rows
+// rows[0..num_rows) on up to num_bufs threads, one stripe buffer each.
+static void gdf_run_jobs(AV2_COMP *cpi, GdfStripeBuf *bufs, int num_bufs,
+                         const GdfBlockRow *rows, int num_rows,
+                         GdfSearchErrors *errors) {
+  AV2_COMMON *const cm = &cpi->common;
+  const int num_w = cm->gdf_info.gdf_block_num_w;
+  // One job per block row with one thread, otherwise about 4 jobs per thread.
+  int blks_per_job = num_w;
+  if (num_bufs > 1 && num_rows > 0) {
+    int num_groups = 0;
+    for (int r = 0; r < num_rows; ++r) {
+      num_groups += r == 0 || rows[r].blk_idx0 != rows[r - 1].blk_idx0;
+    }
+    const int segs =
+        AVMMIN((4 * num_bufs + num_groups - 1) / num_groups, num_w);
+    blks_per_job = (num_w + segs - 1) / segs;
+  }
+  GdfJobQueue queue;
+  queue.cpi = cpi;
+  queue.rows = rows;
+  CHECK_MEM_ERROR(
+      cm, queue.jobs,
+      (GdfJob *)avm_malloc((size_t)num_rows *
+                           ((num_w + blks_per_job - 1) / blks_per_job) *
+                           sizeof(*queue.jobs)));
+  queue.num_jobs = gdf_get_jobs(cm, rows, num_rows, blks_per_job, queue.jobs);
+  queue.next_job = 0;
+  queue.errors = errors;
+
+  // The worker always locks the mutex, so it is set up even for one worker.
+#if CONFIG_MULTITHREAD
+  pthread_mutex_init(&queue.mutex, NULL);
+#endif
+  // With BRU the filter can raise errors, so it must run on one thread.
+  assert(num_bufs <= 1 || !cpi->oxcf.tool_cfg.enable_bru);
+  const int num_workers = AVMMIN(num_bufs, queue.num_jobs);
+  const int ok = av2_run_workers(cpi->mt_info.workers, num_workers,
+                                 gdf_job_worker, &queue, bufs, sizeof(*bufs));
+#if CONFIG_MULTITHREAD
+  pthread_mutex_destroy(&queue.mutex);
+#endif
+  avm_free(queue.jobs);
+  if (!ok) avm_internal_error(&cm->error, AVM_CODEC_ERROR, "GDF job failed");
 }
 
 static void gdf_alloc_rdo_buffers(AV2_COMMON *cm, GdfRdoBuffers *bufs,
@@ -4993,7 +5496,11 @@ void av2_gdf_rdo_buffers_free(GdfRdoBuffers *bufs) {
   memset(bufs, 0, sizeof(*bufs));
 }
 
-void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
+/*!\brief Function to perform rate-distortion optimization for GDF
+ */
+
+static void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm, GdfStripeBuf *bufs,
+                          int num_bufs) {
   uint16_t *org_pnt = cpi->source->y_buffer;
   const int org_stride = cpi->source->y_stride;
 
@@ -5013,12 +5520,41 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
   const int ref_dst_idx = gdf_get_ref_dst_idx(cm);
   const int qp_idx_base = gdf_get_qp_idx_base(cm);
 
+  const int qp_idx_start = gdf_search_qp_idx_start(cpi);
   GdfRdoBuffers *const rdo_bufs = &cpi->gdf_rdo_bufs;
   gdf_alloc_rdo_buffers(cm, rdo_bufs, cm->gdf_info.gdf_block_num);
   int *const bru_skip_blk = rdo_bufs->bru_skip_blk;
   int64_t *const rec_pic_error = rdo_bufs->rec_pic_error;
-  int64_t *(*flg_pic_error)[GDF_RDO_QP_NUM] = rdo_bufs->flg_pic_error;
-  const int64_t rdmult = av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
+  int64_t *flg_pic_error[GDF_RDO_SCALE_NUM][GDF_RDO_QP_NUM];
+  memcpy(flg_pic_error, rdo_bufs->flg_pic_error, sizeof(flg_pic_error));
+  const int64_t rdmult =
+      av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
+  int64_t rdmult_frame = rdmult;
+  int64_t rdmult_block = rdmult;
+  // On spatially downscaled RESIZE_DYNAMIC frames, account for upscaled
+  // pixel-area weighting in GDF RDO without inflating per-block mode-2 flag
+  // bitrate on small coded frames:
+  // - At >= 720p coded area, apply two factors of s_q12 (~(8/d)^1.0) uniformly.
+  // - Below 720p coded area, scale only the ~6-bit frame header by full
+  //   Parseval s_q12^3 (~(8/d)^1.5) while keeping per-block flags at baseline.
+  if (is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode) &&
+      (cpi->resize_scale_denom > SCALE_NUMERATOR ||
+       cpi->resize_scale_denom_v > SCALE_NUMERATOR) &&
+      (cm->width < cpi->oxcf.frm_dim_cfg.width ||
+       cm->height < cpi->oxcf.frm_dim_cfg.height)) {
+    const int s_q12 =
+        av2_get_resize_rdmult_q12_hv(cpi->resize_scale_denom,
+                                     cpi->resize_scale_denom_v);
+    const int64_t rm1 = AVMMAX(ROUND_POWER_OF_TWO_64(rdmult * s_q12, 12), 1);
+    const int64_t rm2 = AVMMAX(ROUND_POWER_OF_TWO_64(rm1 * s_q12, 12), 1);
+    if ((int64_t)rec_width * rec_height >= 1280 * 720) {
+      rdmult_frame = rm2;
+      rdmult_block = rm2;
+    } else {
+      rdmult_frame = AVMMAX(ROUND_POWER_OF_TWO_64(rm2 * s_q12, 12), 1);
+      rdmult_block = rdmult;
+    }
+  }
 
   int *const block_ids = rdo_bufs->block_ids;
   int lfmt_threads = av2_lfmt_num_workers(cpi);
@@ -5151,6 +5687,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       c->block_size = cm->gdf_info.gdf_block_size;
       c->unit_size = cm->gdf_info.gdf_unit_size;
       c->qp_idx_base = qp_idx_base;
+      c->qp_idx_start = qp_idx_start;
       c->ref_dst_idx = ref_dst_idx;
       c->bit_depth = bit_depth;
       c->pxl_max = pxl_max;
@@ -5214,6 +5751,40 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     avm_free(block_order);
     avm_free(blk_desc_count);
     avm_free(blocks);
+  } else if (num_bufs > 1) {
+    GdfSearchErrors errors;
+    errors.rec_pic_error = rec_pic_error;
+    memcpy(errors.flg_pic_error, flg_pic_error, sizeof(errors.flg_pic_error));
+    GdfBlockRow *rows;
+    CHECK_MEM_ERROR(
+        cm, rows,
+        (GdfBlockRow *)avm_malloc(gdf_max_block_rows(cm) * sizeof(*rows)));
+    const int num_rows = gdf_get_block_rows(cm, 1, rows);
+    for (int r = 0; r < num_rows; ++r) {
+      for (int blk = 0; blk < cm->gdf_info.gdf_block_num_w; ++blk) {
+        int tile_col, x_pos;
+        TileInfo tile_info;
+        gdf_get_block_col(cm, blk, &tile_col, &x_pos);
+        av2_tile_init(&tile_info, cm, rows[r].tile_row, tile_col);
+        const AV2PixelRect tile_rect = av2_get_tile_rect(&tile_info, cm, 0);
+        if (gdf_search_fu_skipped(cm, &tile_rect, x_pos, rows[r].y_pos)) {
+          bru_skip_blk[rows[r].blk_idx0 + blk] = 1;
+        }
+      }
+    }
+    gdf_run_jobs(cpi, bufs, num_bufs, rows, num_rows, &errors);
+    avm_free(rows);
+    for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
+      for (int qp_idx = qp_idx_start; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
+        int64_t sum = 0;
+        for (int ci = 0; ci < cm->gdf_info.gdf_block_num; ci++) {
+          const int id = block_ids[ci];
+          if (id >= 0 && id < cm->gdf_info.gdf_block_num)
+            sum += flg_pic_error[scale_idx][qp_idx][id];
+        }
+        total_flg_error[scale_idx][qp_idx] = sum;
+      }
+    }
   } else {
     const int gdf_err_height = cm->gdf_info.err_height;
     const int gdf_err_stride = cm->gdf_info.err_stride;
@@ -5425,7 +5996,7 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     slice_error += rec_pic_error[blk_idx];
   }
   double best_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      rdmult, (double)slice_rate / 16, slice_error, bit_depth);
+      rdmult_frame, (double)slice_rate / 16, slice_error, bit_depth);
   cm->gdf_info.gdf_mode = 0;
 
   int *const block_flags = rdo_bufs->block_flags;
@@ -5438,7 +6009,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
     if (gdf_mode == 2 && lfmt_threads > 1 &&
         cm->gdf_info.gdf_block_num >= GDF_MODE2_BATCH_MIN_BLOCKS) {
       const int block_num = cm->gdf_info.gdf_block_num;
-      const int num_trials = GDF_RDO_SCALE_NUM * GDF_RDO_QP_NUM;
+      const int qp_count = GDF_RDO_QP_NUM - qp_idx_start;
+      const int num_trials = GDF_RDO_SCALE_NUM * qp_count;
       const int batch_threads = AVMMIN(lfmt_threads, num_trials);
       AVxWorker *const workers = av2_lfmt_pool_get(cpi, batch_threads);
       int *trial_flags = (int *)avm_calloc(
@@ -5463,7 +6035,9 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
           c->rec_pic_error = rec_pic_error;
           c->flg_pic_error = flg_pic_error;
           c->bru_skip_blk = bru_skip_blk;
-          c->rdmult = rdmult;
+          c->rdmult_frame = rdmult_frame;
+          c->rdmult_block = rdmult_block;
+          c->qp_idx_start = qp_idx_start;
           c->bit_depth = bit_depth;
           c->bound = best_cost;
           c->block_flags_stride = block_num;
@@ -5496,8 +6070,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
           if (trial_abandoned[trial]) continue;
           const double slice_cost = trial_cost[trial];
           if (slice_cost < best_cost) {
-            const int scale_idx = trial / GDF_RDO_QP_NUM;
-            const int qp_idx = trial % GDF_RDO_QP_NUM;
+            const int scale_idx = trial / qp_count;
+            const int qp_idx = qp_idx_start + trial % qp_count;
             cm->gdf_info.gdf_mode = 2;
             cm->gdf_info.gdf_pic_qp_idx = qp_idx;
             cm->gdf_info.gdf_pic_scale_idx = scale_idx;
@@ -5520,10 +6094,12 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
       avm_free(trial_abandoned);
     }
     for (int scale_idx = 0; scale_idx < GDF_RDO_SCALE_NUM; scale_idx++) {
-      for (int qp_idx = 0; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
-        slice_rate = (1 + gdf_block_enable_bit + GDF_RDO_QP_NUM_LOG2 +
-                      GDF_RDO_SCALE_NUM_LOG2)
-                     << AV2_PROB_COST_SHIFT;
+      for (int qp_idx = qp_idx_start; qp_idx < GDF_RDO_QP_NUM; qp_idx++) {
+        const int header_rate =
+            (1 + gdf_block_enable_bit + GDF_RDO_QP_NUM_LOG2 +
+             GDF_RDO_SCALE_NUM_LOG2)
+            << AV2_PROB_COST_SHIFT;
+        int blocks_rate = 0;
         slice_error = 0;
         av2_copy(gdf_cdf, cm->fc->gdf_cdf);
         int abandoned = 0;
@@ -5547,7 +6123,8 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
                                  ? rec_pic_error[blk_idx]
                                  : flg_pic_error[scale_idx][qp_idx][blk_idx];
               double block_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-                  rdmult, (double)block_rate / 16, block_error, bit_depth);
+                  rdmult_block, (double)block_rate / 16, block_error,
+                  bit_depth);
               if (block_cost < best_block_cost) {
                 block_flags[blk_idx] = block_flag;
                 best_block_rate = block_rate;
@@ -5555,15 +6132,16 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
                 best_block_cost = block_cost;
               }
             }
-            slice_rate += best_block_rate;
+            blocks_rate += best_block_rate;
             slice_error += best_block_error;
             update_cdf(gdf_cdf, block_flags[blk_idx], 2);
             // Rate and distortion both only grow from here, so a partial cost
             // at or above the best finished trial can never win later.
             if (((ci + 1) & 7) == 0 &&
                 ci + 1 < cm->gdf_info.gdf_block_num) {
-              const double partial_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-                  rdmult, (double)slice_rate / 16, slice_error, bit_depth);
+              const double partial_cost = gdf_slice_cost(
+                  rdmult_frame, rdmult_block, header_rate, blocks_rate,
+                  slice_error, bit_depth);
               if (partial_cost >= best_cost) {
                 abandoned = 1;
                 break;
@@ -5572,8 +6150,9 @@ void gdf_optimizer(AV2_COMP *cpi, AV2_COMMON *cm) {
           }
         }
         if (abandoned) continue;
-        double slice_cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-            rdmult, (double)slice_rate / 16, slice_error, bit_depth);
+        double slice_cost = gdf_slice_cost(
+            rdmult_frame, rdmult_block, header_rate, blocks_rate, slice_error,
+            bit_depth);
 
         if (slice_cost < best_cost) {
           cm->gdf_info.gdf_mode = gdf_mode;
@@ -5787,39 +6366,51 @@ static int gdf_apply_precheck_errors(AV2_COMMON *cm,
   return 0;
 }
 
-static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
-  if (cm->bru.frame_inactive_flag || cm->bridge_frame_info.is_bridge_frame)
-    return;
+static void gdf_filter_frame_jobs(AV2_COMP *cpi, AV2_COMMON *cm,
+                                  GdfStripeBuf *bufs, int num_bufs) {
+  if (gdf_frame_not_filtered(cm)) return;
+  GdfBlockRow *rows;
+  CHECK_MEM_ERROR(
+      cm, rows,
+      (GdfBlockRow *)avm_malloc(gdf_max_block_rows(cm) * sizeof(*rows)));
+  const int num_rows = gdf_get_block_rows(cm, 0, rows);
+  gdf_run_jobs(cpi, bufs, num_bufs, rows, num_rows, NULL);
+  avm_free(rows);
+}
+
+static void gdf_filter_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm,
+                                  GdfStripeBuf *bufs, int num_bufs) {
+  if (gdf_frame_not_filtered(cm)) return;
   const int lfmt_threads = av2_lfmt_num_workers(cpi);
   if (lfmt_threads <= 1 || cm->features.has_lossless_segment ||
       cpi->gdf_worker_info == NULL ||
       cpi->gdf_worker_info_num < lfmt_threads) {
-    gdf_filter_frame(cm);
+    gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
   GdfBlockUnit *blocks = NULL;
   const int num_blocks = gdf_collect_blocks(cm, NULL, 0, &blocks);
   if (blocks == NULL || num_blocks <= 0) {
     avm_free(blocks);
-    gdf_filter_frame(cm);
+    gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
   if (gdf_apply_precheck_errors(cm, blocks, num_blocks)) {
     avm_free(blocks);
-    gdf_filter_frame(cm);
+    gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
   AVxWorker *const workers = av2_lfmt_pool_get(cpi, lfmt_threads);
   if (workers == NULL) {
     avm_free(blocks);
-    gdf_filter_frame(cm);
+    gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
   GdfApplyCtx *ctxs =
       (GdfApplyCtx *)avm_malloc((size_t)lfmt_threads * sizeof(*ctxs));
   if (ctxs == NULL) {
     avm_free(blocks);
-    gdf_filter_frame(cm);
+    gdf_filter_frame_jobs(cpi, cm, bufs, num_bufs);
     return;
   }
   const int bit_depth = cm->cur_frame->buf.bit_depth;
@@ -5980,6 +6571,29 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
                         GDF_TEST_EXTRA_HOR_BORDER);
 }
 
+
+// Returns at least num_bufs GDF scratch buffers kept in cpi, made again only
+// when more are needed or the stride changes.
+static GdfStripeBuf *get_gdf_stripe_bufs(AV2_COMP *cpi, int num_bufs) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (cpi->num_gdf_stripe_bufs < num_bufs ||
+      cpi->gdf_stripe_buf_stride != cm->gdf_info.inp_stride) {
+    free_gdf_stripe_bufs(cpi);
+    CHECK_MEM_ERROR(
+        cm, cpi->gdf_stripe_bufs,
+        (GdfStripeBuf *)avm_calloc(num_bufs, sizeof(*cpi->gdf_stripe_bufs)));
+    cpi->num_gdf_stripe_bufs = num_bufs;
+    for (int i = 0; i < num_bufs; ++i)
+      gdf_alloc_stripe_buf(cm, &cpi->gdf_stripe_bufs[i]);
+    // Set last, so the buffers are made again if an allocation failed.
+    cpi->gdf_stripe_buf_stride = cm->gdf_info.inp_stride;
+  } else {
+    for (int i = 0; i < num_bufs; ++i)
+      gdf_clear_stripe_buf(cm, &cpi->gdf_stripe_bufs[i]);
+  }
+  return cpi->gdf_stripe_bufs;
+}
+
 /*!\brief Function to perform rate-distortion optimization for GDF
  *        and then apply the selected GDF parameteres to filter the current
  * frame
@@ -5987,14 +6601,18 @@ static void gdf_copy_guided_frame_lfmt(AV2_COMP *cpi, AV2_COMMON *cm) {
 void gdf_optimize_frame(AV2_COMP *cpi, AV2_COMMON *cm) {
   init_gdf(cm);
   alloc_gdf_buffers(&cm->gdf_info, cm->cur_frame->buf.y_width);
-  gdf_optimizer(cpi, cm);
+  const int num_bufs =
+      cpi->sf.lpf_sf.enable_gdf_mt ? AVMMAX(cpi->mt_info.num_workers, 1) : 1;
+  GdfStripeBuf *bufs = get_gdf_stripe_bufs(cpi, num_bufs);
+  gdf_optimizer(cpi, cm, bufs, num_bufs);
 #if GDF_VERBOSE
   gdf_print_info(cm, "ENC", cm->current_frame.absolute_poc);
 #endif  //
-  if (is_gdf_enabled(cm)) {
-    gdf_filter_frame_lfmt(cpi, cm);
+  if (is_gdf_enabled(cm) && !gdf_frame_not_filtered(cm)) {
+    gdf_filter_frame_lfmt(cpi, cm, bufs, num_bufs);
   }
 }
+
 
 /*!\brief Banding detection process
  *
@@ -6070,6 +6688,9 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
 
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   const int num_workers = mt_info->num_workers;
+  // Threads for the CDEF search and filtering, and for the CCSO filtering.
+  const int cdef_num_workers = cpi->sf.lpf_sf.enable_cdef_mt ? num_workers : 1;
+  const int ccso_num_workers = cpi->sf.lpf_sf.enable_ccso_mt ? num_workers : 1;
   if (use_restoration)
     av2_loop_restoration_save_boundary_lines(&cm->cur_frame->buf, cm, 0);
   else {
@@ -6085,21 +6706,29 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
                     &cpi->td,
 #endif  // CONFIG_ENTROPY_STATS
                     cpi->sf.lpf_sf.cdef_pick_method, cpi->td.mb.rdmult,
-                    cpi->sf.lc_sf.bias_against_cdef);
+                    cpi->sf.lc_sf.bias_against_cdef, mt_info->workers,
+                    cdef_num_workers);
 
     // Apply the filter
     if (cm->cdef_info.cdef_frame_enable) {
-      const int lfmt_threads = av2_lfmt_num_workers(cpi);
-      AVxWorker *const lfmt_workers =
-          lfmt_threads > 1 ? av2_lfmt_pool_get(cpi, lfmt_threads) : NULL;
-      if (lfmt_threads > 1 && lfmt_workers != NULL) {
-        extern void av2_cdef_frame_apply_mt_enc(AV2_COMMON * cm,
-                                                MACROBLOCKD * xd,
-                                                AVxWorker * workers,
-                                                int num_threads);
-        av2_cdef_frame_apply_mt_enc(cm, xd, lfmt_workers, lfmt_threads);
+      if (cdef_num_workers > 1 && mt_info->cdef_worker != NULL &&
+          !cm->seq_params.disable_loopfilters_across_tiles) {
+        av2_cdef_frame_mt(cm, xd, mt_info->cdef_worker, mt_info->workers,
+                          &mt_info->cdef_sync, cdef_num_workers,
+                          av2_cdef_init_fb_row_mt);
       } else {
-        av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+        const int lfmt_threads = av2_lfmt_num_workers(cpi);
+        AVxWorker *const lfmt_workers =
+            lfmt_threads > 1 ? av2_lfmt_pool_get(cpi, lfmt_threads) : NULL;
+        if (lfmt_threads > 1 && lfmt_workers != NULL) {
+          extern void av2_cdef_frame_apply_mt_enc(AV2_COMMON * cm,
+                                                  MACROBLOCKD * xd,
+                                                  AVxWorker * workers,
+                                                  int num_threads);
+          av2_cdef_frame_apply_mt_enc(cm, xd, lfmt_workers, lfmt_threads);
+        } else {
+          av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+        }
       }
     }
 
@@ -6147,14 +6776,18 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
                                            MACROBLOCKD *xd);
     av2_ccso_stage_planes_lfmt(cpi, cm, xd);
     av2_ccso_search(cpi, ext_rec_y, cpi->ccso_rec_uv, cpi->ccso_org_uv,
-                    cpi->error_resilient_frame_seen,
-                    cpi->sf.lpf_sf.early_terminate_ccso_search_by_cost,
-                    cpi->sf.lpf_sf.ccso_chroma_dep);
-    extern void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi,
-                                          YV12_BUFFER_CONFIG *frame,
-                                          MACROBLOCKD *xd,
-                                          const uint16_t *ext_rec_y);
-    av2_ccso_apply_frame_lfmt(cpi, &cm->cur_frame->buf, xd, ext_rec_y);
+                    cpi->error_resilient_frame_seen);
+    if (ccso_num_workers > 1 &&
+        !cm->seq_params.disable_loopfilters_across_tiles) {
+      av2_ccso_frame_mt(&cm->cur_frame->buf, cm, xd, mt_info->workers,
+                        ccso_num_workers, ext_rec_y, &mt_info->ccso_sync);
+    } else {
+      extern void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi,
+                                            YV12_BUFFER_CONFIG *frame,
+                                            MACROBLOCKD *xd,
+                                            const uint16_t *ext_rec_y);
+      av2_ccso_apply_frame_lfmt(cpi, &cm->cur_frame->buf, xd, ext_rec_y);
+    }
 #if CONFIG_MISMATCH_DEBUG
     mismatch_record_frame(&cm->cur_frame->buf, num_planes, 2);
 #endif
@@ -6466,6 +7099,73 @@ static void set_primary_ref_frame(AV2_COMP *cpi) {
   }
 }
 
+static void bru_cyclic_refresh_postencode(AV2_COMP *const cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  CYCLIC_REFRESH *const cr = cpi->cyclic_refresh;
+  if (cr == NULL) return;
+  cr->actual_num_seg1_blocks = 0;
+  cr->actual_num_seg2_blocks = 0;
+  const bool is_bru_dpb_sync =
+      cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+      !cm->bru.frame_inactive_flag && cpi->rc.rtc_bru.dpb_sync_min_q > 0;
+  if (cm->bru.total_units > 0 || is_bru_dpb_sync) {
+    cr->cnt_zeromv =
+        is_bru_dpb_sync
+            ? 100
+            : (int)(100 * cm->bru.blocks_skipped / cm->bru.total_units);
+    const int bd_shift = cm->seq_params.bit_depth - 8;
+    const bool is_dup_screen_motion_frame =
+        cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN &&
+        cpi->rc.frames_since_key > 30 && cpi->rc.frame_source_sad == 0 &&
+        cpi->rc.avg_source_sad > ((uint64_t)(64 * 64) << bd_shift);
+    if (!is_dup_screen_motion_frame) {
+      cr->avg_frame_low_motion =
+          (cpi->rc.frames_since_key < 4)
+              ? (double)cr->cnt_zeromv
+              : (3.0 * cr->avg_frame_low_motion + (double)cr->cnt_zeromv) / 4.0;
+    }
+  }
+}
+
+static void get_non_recode_scaler_params(const AV2_COMMON *cm,
+                                         const YV12_BUFFER_CONFIG *unscaled,
+                                         InterpFilter *filter_scaler,
+                                         int *phase_scaler) {
+  *filter_scaler = EIGHTTAP_SMOOTH;
+  *phase_scaler = 8;
+  // 2:1 scaling.
+  if ((cm->width << 1) == unscaled->y_crop_width &&
+      (cm->height << 1) == unscaled->y_crop_height) {
+    *filter_scaler = BILINEAR;
+    // For lower resolutions use eighttap_smooth.
+    if (cm->width * cm->height <= 320 * 180) *filter_scaler = EIGHTTAP_SMOOTH;
+  } else if ((cm->width << 2) == unscaled->y_crop_width &&
+             (cm->height << 2) == unscaled->y_crop_height) {
+    // 4:1 scaling.
+    *filter_scaler = EIGHTTAP_SMOOTH;
+  } else if ((cm->width << 2) == 3 * unscaled->y_crop_width &&
+             (cm->height << 2) == 3 * unscaled->y_crop_height) {
+    // 4:3 scaling.
+    // TODO(jianj): Neon optimization for 4:3 scaling for EIGHTTAP has issues.
+    // See aomedia:2766.
+    *filter_scaler = BILINEAR;
+  }
+}
+
+#if CONFIG_TUNE_VMAF
+static YV12_BUFFER_CONFIG *scale_vmaf_source_if_required(
+    AV2_COMP *cpi, YV12_BUFFER_CONFIG *unscaled, bool is_non_recode) {
+  AV2_COMMON *const cm = &cpi->common;
+  InterpFilter filter_scaler = EIGHTTAP_REGULAR;
+  int phase_scaler = 0;
+  if (is_non_recode) {
+    get_non_recode_scaler_params(cm, unscaled, &filter_scaler, &phase_scaler);
+  }
+  return av2_scale_if_required(cm, unscaled, &cpi->scaled_source, filter_scaler,
+                               phase_scaler, is_non_recode);
+}
+#endif
+
 /*!\brief Encode a frame without the recode loop, usually used in one-pass
  * encoding.
  *
@@ -6494,28 +7194,17 @@ static int encode_without_recode(AV2_COMP *cpi) {
 
   set_size_independent_vars(cpi);
   av2_setup_frame_size(cpi);
+  // av2_setup_frame_size() calls av2_get_ref_frames() directly, which skips
+  // bru_swap_ref() when enable_explicit_ref_frame_map is 1 and overwrites
+  // remapped_ref_idx[]. Re-apply enc_bru_swap_ref() to keep the BRU reference
+  // mapping synchronized.
+  if (cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+      cm->seq_params.enable_explicit_ref_frame_map) {
+    enc_bru_swap_ref(cm);
+  }
   av2_set_size_dependent_vars(cpi, &q, &bottom_index, &top_index);
 
-  {
-    phase_scaler = 8;
-    // 2:1 scaling.
-    if ((cm->width << 1) == unscaled->y_crop_width &&
-        (cm->height << 1) == unscaled->y_crop_height) {
-      filter_scaler = BILINEAR;
-      // For lower resolutions use eighttap_smooth.
-      if (cm->width * cm->height <= 320 * 180) filter_scaler = EIGHTTAP_SMOOTH;
-    } else if ((cm->width << 2) == unscaled->y_crop_width &&
-               (cm->height << 2) == unscaled->y_crop_height) {
-      // 4:1 scaling.
-      filter_scaler = EIGHTTAP_SMOOTH;
-    } else if ((cm->width << 2) == 3 * unscaled->y_crop_width &&
-               (cm->height << 2) == 3 * unscaled->y_crop_height) {
-      // 4:3 scaling.
-      // TODO(jianj): Neon optimization for 4:3 scaling for EIGHTTAP has issues.
-      // See aomedia:2766.
-      filter_scaler = BILINEAR;
-    }
-  }
+  get_non_recode_scaler_params(cm, unscaled, &filter_scaler, &phase_scaler);
 
   if (cm->current_frame.frame_type == KEY_FRAME) copy_frame_prob_info(cpi);
 
@@ -6567,6 +7256,25 @@ static int encode_without_recode(AV2_COMP *cpi) {
   if (!frame_is_intra_only(cm))
     av2_scale_references(cpi, filter_scaler, phase_scaler, 1);
 
+#if CONFIG_TUNE_VMAF
+  if (is_vmaf_tuning_mode(cpi->oxcf.tune_cfg.tuning)) {
+    cpi->vmaf_info.original_qindex = q;
+    q = av2_get_vmaf_base_qindex(cpi, q);
+  }
+#endif
+
+  // Check if this high_source_sad (scene/slide change) frame should be
+  // encoded at high/max QP, and if so, set the q and adjust some rate
+  // control parameters.
+  if (cpi->sf.rt_sf.overshoot_detection_cbr == FAST_DETECTION_MAXQ &&
+      cpi->rc.high_source_sad) {
+    // av2_find_rtc_cbr_bru_slot() disables BRU on high_source_sad frames so
+    // av2_encodedframe_overshoot_cbr() does not raise q after BRU region
+    // detection has already evaluated target_q.
+    assert(!(cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled));
+    av2_encodedframe_overshoot_cbr(cpi, &q);
+  }
+
   av2_set_quantizer(cpi, q_cfg->qm_minlevel, q_cfg->qm_maxlevel, q,
                     q_cfg->enable_chroma_deltaq);
 
@@ -6576,10 +7284,35 @@ static int encode_without_recode(AV2_COMP *cpi) {
 
   av2_setup_frame(cpi);
 
+#if CONFIG_TUNE_VMAF
+  if (is_vmaf_tuning_mode(cpi->oxcf.tune_cfg.tuning)) {
+    av2_set_mb_vmaf_rdmult_scaling(cpi);
+  }
+#endif
+
   if (q_cfg->aq_mode == CYCLIC_REFRESH_AQ) {
-    suppress_active_map(cpi);
-    av2_cyclic_refresh_setup(cpi);
-    av2_apply_active_map(cpi);
+    if (cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+        (cm->bru.frame_inactive_flag || cpi->rc.rtc_bru.dpb_sync_min_q > 0)) {
+      // On whole-frame BRU skips or static DPB-slot sync frames, disable
+      // segmentation for this frame.
+      av2_disable_segmentation(&cm->seg);
+      if (cpi->cyclic_refresh != NULL) {
+        cpi->cyclic_refresh->counter_encode_maxq_scene_change++;
+        const int bd_offset =
+            MAXQ_FOR_GIVEN_BIT_DEPTH(cm->seq_params.bit_depth) - MAXQ_8_BITS;
+        const int qp_thresh =
+            (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN)
+                ? AVMMAX(84 + bd_offset, cpi->rc.best_quality + 4)
+                : AVMMAX(63 + bd_offset, cpi->rc.best_quality + 4);
+        if (cpi->rc.avg_frame_qindex[INTER_FRAME] < qp_thresh) {
+          cpi->cyclic_refresh->apply_cyclic_refresh = 0;
+        }
+      }
+    } else {
+      suppress_active_map(cpi);
+      av2_cyclic_refresh_setup(cpi);
+      av2_apply_active_map(cpi);
+    }
   }
   if (cm->seg.enabled) {
     if (!cm->seg.update_data && cm->prev_frame) {
@@ -6594,6 +7327,12 @@ static int encode_without_recode(AV2_COMP *cpi) {
   cm->seg.enable_ext_seg = cm->seq_params.enable_ext_seg;
   segfeatures_copy(&cm->cur_frame->seg, &cm->seg);
   cm->cur_frame->seg.enabled = cm->seg.enabled;
+  // Track per-SB quantizers on every frame when rtc_enable_bru is active (even
+  // when cm->bru.enabled == 0 on the current frame), because any frame stored
+  // in the DPB can be used as the BRU reference frame 2 frames later (t+2).
+  if (cpi->sf.rt_sf.rtc_enable_bru) {
+    av2_init_cbr_bru_frame_sb_q(cpi);
+  }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, av2_encode_frame_time);
@@ -6617,10 +7356,19 @@ static int encode_without_recode(AV2_COMP *cpi) {
 
   // transform / motion compensation build reconstruction frame
   av2_encode_frame(cpi);
+  if (cpi->sf.rt_sf.rtc_enable_bru) {
+    av2_compute_cbr_bru_frame_sb_q(cpi);
+  }
 
   // Update some stats from cyclic refresh.
-  if (q_cfg->aq_mode == CYCLIC_REFRESH_AQ && !frame_is_intra_only(cm))
-    av2_cyclic_refresh_postencode(cpi);
+  if (q_cfg->aq_mode == CYCLIC_REFRESH_AQ) {
+    if (cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+        (cm->bru.frame_inactive_flag || cpi->rc.rtc_bru.dpb_sync_min_q > 0)) {
+      bru_cyclic_refresh_postencode(cpi);
+    } else {
+      av2_cyclic_refresh_postencode(cpi);
+    }
+  }
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, av2_encode_frame_time);
@@ -6680,12 +7428,6 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
 
   set_intrabc_tools(cpi);
 
-#if CONFIG_TUNE_VMAF
-  if (oxcf->tune_cfg.tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN) {
-    av2_vmaf_neg_preprocessing(cpi, cpi->unscaled_source);
-  }
-#endif
-
   // Loop variables
   int loop = 0;
   int loop_count = 0;
@@ -6726,8 +7468,7 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
       av2_scale_references(cpi, EIGHTTAP_REGULAR, 0, 0);
     }
 #if CONFIG_TUNE_VMAF
-    if (oxcf->tune_cfg.tuning >= AVM_TUNE_VMAF_WITH_PREPROCESSING &&
-        oxcf->tune_cfg.tuning <= AVM_TUNE_VMAF_NEG_MAX_GAIN) {
+    if (is_vmaf_tuning_mode(oxcf->tune_cfg.tuning)) {
       cpi->vmaf_info.original_qindex = q;
       q = av2_get_vmaf_base_qindex(cpi, q);
     }
@@ -6755,6 +7496,11 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
 
     if (loop_count == 0) {
       av2_setup_frame(cpi);
+#if CONFIG_TUNE_VMAF
+      if (is_vmaf_tuning_mode(oxcf->tune_cfg.tuning)) {
+        av2_set_mb_vmaf_rdmult_scaling(cpi);
+      }
+#endif
     } else if (get_primary_ref_frame_buf(cm, cm->features.primary_ref_frame) ==
                NULL) {
       // Base q-index may have changed, so we need to assign proper default coef
@@ -6767,6 +7513,13 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
       av2_vaq_frame_setup(cpi);
     } else if (q_cfg->aq_mode == COMPLEXITY_AQ) {
       av2_setup_in_frame_q_adj(cpi);
+    } else if (q_cfg->aq_mode == CYCLIC_REFRESH_AQ) {
+      suppress_active_map(cpi);
+      if (loop_count > 0 && cpi->cyclic_refresh->apply_cyclic_refresh) {
+        cpi->cyclic_refresh->sb_index = cpi->cyclic_refresh->last_sb_index;
+      }
+      av2_cyclic_refresh_setup(cpi);
+      av2_apply_active_map(cpi);
     }
 
     if (cm->seg.enabled) {
@@ -6815,13 +7568,13 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
 
     // Reset the mv_stats in case we are interrupted by an intraframe or an
     // overlay frame.
-    if (cpi->mv_stats.valid) {
+    if (cpi->mv_stats.valid && !cpi->tip_first->skip_normal_encode) {
       av2_zero(cpi->mv_stats);
     }
 
     // Gather the mv_stats for the next frame
     if (cpi->sf.hl_sf.high_precision_mv_usage == LAST_MV_DATA &&
-        av2_frame_allows_smart_mv(cpi)) {
+        av2_frame_allows_smart_mv(cpi) && !cpi->tip_first->skip_normal_encode) {
       av2_collect_mv_stats(cpi, q);
     }
 
@@ -6834,10 +7587,13 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
     // Dummy pack of the bitstream using up to date stats to get an
     // accurate estimate of output frame size to determine if we need
     // to recode.
+    // A frame that skipped its normal encode (TIP-first) has nothing to pack
+    // here and is not recoded.
     const int do_dummy_pack =
-        (cpi->sf.hl_sf.recode_loop >= ALLOW_RECODE_KFARFGF &&
-         oxcf->rc_cfg.mode != AVM_Q) ||
-        oxcf->rc_cfg.min_cr > 0;
+        !cpi->tip_first->skip_normal_encode &&
+        ((cpi->sf.hl_sf.recode_loop >= ALLOW_RECODE_KFARFGF &&
+          oxcf->rc_cfg.mode != AVM_Q) ||
+         oxcf->rc_cfg.min_cr > 0);
     if (do_dummy_pack) {
       av2_finalize_encoded_frame(cpi);
       int largest_tile_id = 0;  // Output from bitstream: unused here
@@ -6850,12 +7606,11 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
     }
 
 #if CONFIG_TUNE_VMAF
-    if (oxcf->tune_cfg.tuning >= AVM_TUNE_VMAF_WITH_PREPROCESSING &&
-        oxcf->tune_cfg.tuning <= AVM_TUNE_VMAF_NEG_MAX_GAIN) {
+    if (is_vmaf_tuning_mode(oxcf->tune_cfg.tuning)) {
       q = cpi->vmaf_info.original_qindex;
     }
 #endif
-    if (allow_recode) {
+    if (allow_recode && !cpi->tip_first->skip_normal_encode) {
       // Update q and decide whether to do a recode loop
       recode_loop_update_q(cpi, &loop, &q, &q_low, &q_high, top_index,
                            bottom_index, &undershoot_seen, &overshoot_seen,
@@ -6879,6 +7634,8 @@ static int encode_with_recode_loop(AV2_COMP *cpi, size_t *size, uint8_t *dest) {
     if (loop) printf("\n Recoding:");
 #endif
   } while (loop);
+
+  if (q_cfg->aq_mode == CYCLIC_REFRESH_AQ) av2_cyclic_refresh_postencode(cpi);
 
   return AVM_CODEC_OK;
 }
@@ -6910,15 +7667,6 @@ int av2_tip_enc_plan_row_bands(const AV2_COMMON *cm, int unit_blk_size,
                                int *band_end, int max_bands);
 
 #define TIP_MAX_ROW_BANDS 1024
-
-static INLINE bool allow_tip_direct_output(AV2_COMMON *const cm) {
-  if (!frame_is_intra_only(cm) && cm->seq_params.enable_tip == 1 &&
-      cm->features.tip_frame_mode && !cm->bru.enabled) {
-    return true;
-  }
-
-  return false;
-}
 
 typedef struct TipEncWorker {
   DECLARE_ALIGNED(32, TIPWorkerData, wd);
@@ -7145,15 +7893,13 @@ static void tip_enc_setup_frame_mt(
                              cm->decoding);
   }
 }
-
 // Early termination of the TIP direct output search
 // (hl_sf.early_term_tip_direct_output_search). Once the TIP frame is built with
 // the zero global offset, the rest of the search is skipped if the direct
 // output would not have a lower RD cost than the normally coded frame even with
 // TIP_OUTPUT_MIN_BITS as its rate, about the size of a TIP direct output frame,
-// and its distortion divided by 1 + TIP_OUTPUT_EARLY_TERM_MARGIN_PCT / 100 to
-// allow for the gain of the offset and interpolation filter searches.
-#define TIP_OUTPUT_EARLY_TERM_MARGIN_PCT 20
+// and its distortion divided by 1 + tip_direct_output_early_term_margin_pct /
+// 100 to allow for the gain of the offset and interpolation filter searches.
 #define TIP_OUTPUT_MIN_BITS 40
 
 // Distortion of the normally coded frame measured while checking the TIP
@@ -7402,7 +8148,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
     int *largest_tile_id, TipNormalSseCache *normal_sse_cache) {
   AV2_COMMON *const cm = &cpi->common;
 
-  if (allow_tip_direct_output(cm)) {
+  if (av2_tip_direct_output_allowed(cm)) {
     const bool early_term = cpi->sf.hl_sf.early_term_tip_direct_output_search;
     // Size and distortion of the normally coded frame, for the early
     // termination.
@@ -7414,16 +8160,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
       if (av2_pack_bitstream(cpi, dest, &coded_size, &coded_largest_tile_id) !=
           AVM_CODEC_OK)
         return AVM_CODEC_ERROR;
-      coded_sse = avm_highbd_get_y_sse(cpi->source, &cm->cur_frame->buf);
-      coded_sse += avm_highbd_sse(
-          cpi->source->u_buffer, cpi->source->uv_stride,
-          cm->cur_frame->buf.u_buffer, cm->cur_frame->buf.uv_stride,
-          cpi->source->uv_width, cpi->source->uv_height);
-      coded_sse += avm_highbd_sse(
-          cpi->source->v_buffer, cpi->source->uv_stride,
-          cm->cur_frame->buf.v_buffer, cm->cur_frame->buf.uv_stride,
-          cpi->source->uv_width, cpi->source->uv_height);
-      tip_cache_normal_sse(cpi, normal_sse_cache, coded_sse);
+      coded_sse = av2_enc_tip_sse(cpi, cpi->source, &cm->cur_frame->buf,
+                                  1 /* include_chroma */);
+      if (normal_sse_cache != NULL)
+        tip_cache_normal_sse(cpi, normal_sse_cache, coded_sse);
     }
 
     void *const tip_search_ctx = av2_tip_enc_search_ctx_create(
@@ -7447,6 +8187,14 @@ static INLINE int compute_tip_direct_output_mode_RD(
 
     const int64_t rdmult =
         av2_compute_rd_mult(cpi, cm->quant_params.base_qindex);
+
+    // The ranked bands are measured before the TIP frame loop filter, like the
+    // candidates ranked on them.
+    const int rank_period = cpi->sf.hl_sf.tip_direct_output_rank_band_period;
+    TipRankBands rank_bands;
+    av2_zero(rank_bands);
+    if (rank_period > 0)
+      av2_tip_rank_begin(cpi, rdmult, rank_period, &rank_bands);
 
     if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
       const int u_ac_delta_q_backup = cm->quant_params.u_ac_delta_q;
@@ -7474,7 +8222,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
       }
       search_tip_filter_level(cpi, cm);
       init_tip_lf_parameter(cm, 0, av2_num_planes(cm));
-      loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
+      av2_enc_loop_filter_tip_frame(cpi, 0, av2_num_planes(cm));
       if (cm->seq_params.enable_tip_explicit_qp == 0) {
         cm->cur_frame->u_ac_delta_q = cm->quant_params.u_ac_delta_q =
             u_ac_delta_q_backup;
@@ -7494,15 +8242,10 @@ static INLINE int compute_tip_direct_output_mode_RD(
       { -1, -1 }, { -1, 0 }, { -1, 1 }, { 0, -1 },
       { 0, 1 },   { 1, -1 }, { 1, 0 },  { 1, 1 },
     };
-    int64_t best_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
-    best_sse +=
-        avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
-                       tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
-                       cpi->source->uv_width, cpi->source->uv_height);
-    best_sse +=
-        avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
-                       tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
-                       cpi->source->uv_width, cpi->source->uv_height);
+    int64_t best_sse = av2_enc_tip_sse(cpi, cpi->source, tip_frame_buf,
+                                       1 /* include_chroma */);
+    // SSE of the zero-offset MULTITAP_SHARP build.
+    const int64_t frame_sse0 = best_sse;
 
     if (early_term) {
       const int64_t coded_bits = (coded_size << 3);
@@ -7510,7 +8253,8 @@ static INLINE int compute_tip_direct_output_mode_RD(
           rdmult, coded_bits << 5, coded_sse, cm->seq_params.bit_depth);
       const double tip_rdcost_bound = RDCOST_DBL_WITH_NATIVE_BD_DIST(
           rdmult, TIP_OUTPUT_MIN_BITS << 5,
-          best_sse * 100 / (100 + TIP_OUTPUT_EARLY_TERM_MARGIN_PCT),
+          best_sse * 100 /
+              (100 + cpi->sf.hl_sf.tip_direct_output_early_term_margin_pct),
           cm->seq_params.bit_depth);
       if (tip_rdcost_bound >= coded_rdcost) {
         *sse = INT64_MAX;
@@ -7524,8 +8268,11 @@ static INLINE int compute_tip_direct_output_mode_RD(
       }
     }
 
-    int_mv ref_mv;
-    ref_mv.as_int = 0;
+    if (rank_period > 0) {
+      best_sse = av2_tip_rank_search(cpi, &rank_bands, frame_sse0);
+    } else {
+      int_mv ref_mv;
+      ref_mv.as_int = 0;
 
     int sym_rate_cost = 1;
     int_mv best_mv = ref_mv;
@@ -7568,9 +8315,9 @@ static INLINE int compute_tip_direct_output_mode_RD(
         }
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
           if (defer_chroma) {
-            loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, 1);
+            av2_enc_loop_filter_tip_frame(cpi, 0, 1);
           } else {
-            loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, num_planes);
+            av2_enc_loop_filter_tip_frame(cpi, 0, num_planes);
           }
         }
 
@@ -7597,7 +8344,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
               av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 1,
               num_planes, 1 /* extend_borders */, tip_search_ctx);
           if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
-            loop_filter_tip_frame(cm, &td->mb.e_mbd, 1, num_planes);
+            av2_enc_loop_filter_tip_frame(cpi, 1, num_planes);
           }
         }
         this_sse +=
@@ -7660,7 +8407,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
                                 av2_enc_calc_subpel_params,
                                 0 /* copy_refined_mvs */);
         if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
-          loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
+          av2_enc_loop_filter_tip_frame(cpi, 0, av2_num_planes(cm));
         }
 
         this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
@@ -7684,7 +8431,8 @@ static INLINE int compute_tip_direct_output_mode_RD(
         best_sse = this_sse;
       }
     }
-    cm->tip_interp_filter = best_interp_filter;
+      cm->tip_interp_filter = best_interp_filter;
+    }
     av2_finalize_encoded_frame(cpi);
     if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK) {
       tip_enc_team_destroy(tip_team);
@@ -7708,6 +8456,17 @@ static INLINE int compute_tip_direct_output_mode_RD(
   return AVM_CODEC_OK;
 }
 
+int av2_tip_first_try(AV2_COMP *cpi) {
+  if (!av2_tip_first_search_begin(cpi)) return 0;
+  int64_t sse = INT64_MAX;
+  int64_t rate = INT64_MAX;
+  int largest_tile_id = 0;
+  compute_tip_direct_output_mode_RD(cpi, cpi->tip_first->dest,
+                                    cpi->tip_first->size, &sse, &rate,
+                                    &largest_tile_id, NULL);
+  return av2_tip_first_search_end(cpi, sse, rate);
+}
+
 static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
                                     int64_t *sse, int64_t *rate,
                                     int64_t tip_as_output_sse,
@@ -7725,15 +8484,8 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
     if (tip_normal_sse_cache_valid(cpi, normal_sse_cache)) {
       tip_as_ref_sse = normal_sse_cache->sse;
     } else {
-      tip_as_ref_sse = avm_highbd_get_y_sse(cpi->source, &cm->cur_frame->buf);
-      tip_as_ref_sse += avm_highbd_sse(
-          cpi->source->u_buffer, cpi->source->uv_stride,
-          cm->cur_frame->buf.u_buffer, cm->cur_frame->buf.uv_stride,
-          cpi->source->uv_width, cpi->source->uv_height);
-      tip_as_ref_sse += avm_highbd_sse(
-          cpi->source->v_buffer, cpi->source->uv_stride,
-          cm->cur_frame->buf.v_buffer, cm->cur_frame->buf.uv_stride,
-          cpi->source->uv_width, cpi->source->uv_height);
+      tip_as_ref_sse = av2_enc_tip_sse(cpi, cpi->source, &cm->cur_frame->buf,
+                                       1 /* include_chroma */);
     }
 
     const int64_t bits = (*size << 3);
@@ -7746,8 +8498,10 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
       rdmult, tip_as_ref_rate, tip_as_ref_sse, cm->seq_params.bit_depth);
   const double tip_direct_output_rdcost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
       rdmult, tip_as_output_rate, tip_as_output_sse, cm->seq_params.bit_depth);
-  if (tip_direct_output_rdcost < normal_coding_rdcost &&
-      (!cm->features.coded_lossless || tip_as_output_sse == 0)) {
+  if (av2_tip_first_finalize(
+          cpi, tip_as_ref_rate, tip_as_ref_sse,
+          tip_direct_output_rdcost < normal_coding_rdcost &&
+              (!cm->features.coded_lossless || tip_as_output_sse == 0))) {
     cm->features.tip_frame_mode = TIP_FRAME_AS_OUTPUT;
     for (int plane = 0; plane < av2_num_planes(cm); plane++) {
       cm->cur_frame->ccso_info.ccso_enable[plane] = 0;
@@ -7807,7 +8561,7 @@ static INLINE int finalize_tip_mode(AV2_COMP *cpi, uint8_t *dest, size_t *size,
     av2_tip_enc_search_ctx_destroy(tip_search_ctx);
     if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
       init_tip_lf_parameter(cm, 0, av2_num_planes(cm));
-      loop_filter_tip_frame(cm, &td->mb.e_mbd, 0, av2_num_planes(cm));
+      av2_enc_loop_filter_tip_frame(cpi, 0, av2_num_planes(cm));
       avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf, av2_num_planes(cm),
                                0);
     }
@@ -7932,6 +8686,7 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   int err;
 
   AV2_COMMON *const cm = &cpi->common;
+  av2_tip_first_frame_start(cpi, dest, size);
 
   if (cpi->sf.hl_sf.recode_loop == DISALLOW_RECODE)
     err = encode_without_recode(cpi);
@@ -7991,7 +8746,8 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   av2_set_lr_tools(master_lr_tools_disable_mask[1], 2, &cm->features);
 
   // Pick the loop filter level for the frame.
-  if (!cm->bru.frame_inactive_flag && !cm->bridge_frame_info.is_bridge_frame) {
+  if (!cm->bru.frame_inactive_flag && !cm->bridge_frame_info.is_bridge_frame &&
+      !cpi->tip_first->skip_normal_encode) {
     sync_delta_q_for_loop_filter(cpi);
     loopfilter_frame(cpi, cm);
   }
@@ -7999,9 +8755,10 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
   int64_t tip_as_output_rate = INT64_MAX;
   TipNormalSseCache normal_sse_cache = { 0 };
 
-  compute_tip_direct_output_mode_RD(cpi, dest, size, &tip_as_output_sse,
-                                    &tip_as_output_rate, largest_tile_id,
-                                    &normal_sse_cache);
+  if (!av2_tip_first_load_search(cpi, &tip_as_output_sse, &tip_as_output_rate))
+    compute_tip_direct_output_mode_RD(cpi, dest, size, &tip_as_output_sse,
+                                      &tip_as_output_rate, largest_tile_id,
+                                      &normal_sse_cache);
 
   // TODO(debargha): Fix mv search range on encoder side
   // avm_extend_frame_inner_borders(&cm->cur_frame->buf, av2_num_planes(cm));
@@ -8023,7 +8780,8 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
 
   if (cm->features.primary_ref_frame != PRIMARY_REF_NONE &&
       !cpi->error_resilient_frame_seen &&
-      !cpi->sf.rt_sf.disable_primary_ref_frame_search) {
+      !cpi->sf.rt_sf.disable_primary_ref_frame_search &&
+      !cpi->tip_first->skip_normal_encode) {
     const int n_refs = cm->ref_frames_info.num_total_refs;
     //    int frame_size[REF_FRAMES];
     int best_ref_idx = -1;
@@ -8066,6 +8824,9 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
           // Restore original state for the default primary ref.
           cm->last_frame_seg_map = saved_last_frame_seg_map;
           cm->seg.update_map = saved_update_map;
+          if (cm->seg.update_map && cm->current_frame.frame_type != S_FRAME &&
+              !cm->bru.enabled && cm->last_frame_seg_map)
+            temporal_update_allowed = 1;
         } else {
           // Conservatively force update_map=1, in theory update_map could
           // remain 0, but that would necessitate comparing the two seg maps.
@@ -8077,7 +8838,8 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
           } else {
             cm->last_frame_seg_map = NULL;
           }
-          if (cm->current_frame.frame_type != S_FRAME && cm->last_frame_seg_map)
+          if (cm->current_frame.frame_type != S_FRAME && !cm->bru.enabled &&
+              cm->last_frame_seg_map)
             temporal_update_allowed = 1;
         }
       }
@@ -8188,18 +8950,23 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
     }
   }
 
-  av2_finalize_encoded_frame(cpi);
+  // A frame that skipped its normal encode is packed as TIP direct output only.
+  if (!cpi->tip_first->skip_normal_encode) {
+    av2_finalize_encoded_frame(cpi);
+  }
   // Build the bitstream
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, av2_pack_bitstream_final_time);
 #endif
-  if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK)
+  if (cpi->tip_first->skip_normal_encode)
+    *size = 0;
+  else if (av2_pack_bitstream(cpi, dest, size, largest_tile_id) != AVM_CODEC_OK)
     return AVM_CODEC_ERROR;
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, av2_pack_bitstream_final_time);
 #endif
   // if bru enabled, remove the source associated with the bru_ref
-  if (cm->bru.enabled) {
+  if (cm->bru.enabled && !av2_preserve_zero_lag_cbr_bru_lookahead(cpi)) {
     av2_lookahead_leave(cpi->lookahead, cm->bru.ref_disp_order, ENCODE_STAGE);
     // get current frame
     for (int i = 0; i < cpi->lookahead->max_sz - 1; i++) {
@@ -8214,16 +8981,8 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
 
   // Compute sse and rate.
   if (sse != NULL) {
-    int64_t tip_as_ref_sse =
-        avm_highbd_get_y_sse(cpi->source, &cm->cur_frame->buf);
-    tip_as_ref_sse += avm_highbd_sse(
-        cpi->source->u_buffer, cpi->source->uv_stride,
-        cm->cur_frame->buf.u_buffer, cm->cur_frame->buf.uv_stride,
-        cpi->source->uv_width, cpi->source->uv_height);
-    tip_as_ref_sse += avm_highbd_sse(
-        cpi->source->v_buffer, cpi->source->uv_stride,
-        cm->cur_frame->buf.v_buffer, cm->cur_frame->buf.uv_stride,
-        cpi->source->uv_width, cpi->source->uv_height);
+    const int64_t tip_as_ref_sse = av2_enc_tip_sse(
+        cpi, cpi->source, &cm->cur_frame->buf, 1 /* include_chroma */);
     *sse = tip_as_ref_sse;
   }
   if (rate != NULL) {
@@ -8231,7 +8990,7 @@ static int encode_with_recode_loop_and_filter(AV2_COMP *cpi, size_t *size,
     *rate = (bits << 5);  // To match scale.
   }
 
-  if (allow_tip_direct_output(cm)) {
+  if (av2_tip_direct_output_allowed(cm)) {
     finalize_tip_mode(cpi, dest, size, sse, rate, tip_as_output_sse,
                       tip_as_output_rate, largest_tile_id,
                       &normal_sse_cache);
@@ -8899,18 +9658,37 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, encode_frame_to_data_rate_time);
 #endif
-  av2_set_screen_content_options(cpi, features);
-  if (cm->current_frame.frame_type != KEY_FRAME) {
-    // the current kf_allow_sc_tools will be considered when we set
-    // allow_screen_content_tools flag for arf frames, in order to reduce
-    // the chances that could be missed detection as screen content.
-    if (frame_is_kf_gf_arf(cpi)) {
-      features->allow_screen_content_tools |= features->kf_allow_sc_tools;
-    }
+  const GopSccLevel detect_level =
+      av2_set_screen_content_options(cpi, features);
+  if (cm->current_frame.frame_type == KEY_FRAME) {
+    cpi->kf_scc_level = detect_level;
+    cpi->kf_resize_dyn_is_sc = cpi->resize_dyn_is_screen_content;
   } else {
-    features->kf_allow_sc_tools = features->allow_screen_content_tools;
+    if (frame_is_kf_gf_arf(cpi)) {
+      cpi->resize_dyn_is_screen_content |= cpi->kf_resize_dyn_is_sc;
+    }
+    const bool kf_has_sc = cpi->kf_scc_level >= GOP_SCC_WEAK_NO_PAL;
+    const bool kf_strict_sc =
+        cpi->oxcf.speed >= 1 && cpi->kf_scc_level == GOP_SCC_STRONG;
+    if (kf_strict_sc) {
+      features->allow_screen_content_tools = 1;
+      cpi->is_screen_content_type = SCC_FRAME_STRONG;
+    } else if (kf_has_sc) {
+      // For non-strong (or speed-0) screen-content keyframes, keep
+      // speed-feature exemptions (is_screen_content_type) restricted to boosted
+      // frames while propagating allow_screen_content_tools to non-boosted
+      // inter frames at speed >= 3 (enabling adaptive integer-MV forcing, plus
+      // palette for trial-confirmed keyframes at speeds 3-5).
+      if (frame_is_kf_gf_arf(cpi)) {
+        features->allow_screen_content_tools = 1;
+        if (cpi->is_screen_content_type == SCC_FRAME_NONE) {
+          cpi->is_screen_content_type = SCC_FRAME_WEAK;
+        }
+      } else if (cpi->oxcf.speed >= 3) {
+        features->allow_screen_content_tools = 1;
+      }
+    }
   }
-  cpi->is_screen_content_type = features->allow_screen_content_tools;
   set_intrabc_tools(cpi);
   const bool compute_ds_filter =
       cpi->common.current_frame.cm_obu_type == OBU_CLOSED_LOOP_KEY;
@@ -9020,6 +9798,14 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
           cpi, ref_idx_for_dm);
     }
 
+    // Since we allocate a spot for the OVERLAY frame in the gf group, we need
+    // to do post-encoding update accordingly so projected_frame_size,
+    // total_target_bits, and buffer level are updated accurately.
+    if (cpi->rc.is_src_frame_alt_ref) {
+      av2_set_target_rate(cpi, cm->width, cm->height);
+      av2_rc_postencode_update(cpi, *size);
+    }
+
     // current_frame->frame_number is incremented already for
     // keyframe overlays.
     if (!av2_check_keyframe_overlay(cpi->gf_group.index, &cpi->gf_group,
@@ -9084,6 +9870,11 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
                                        *time_end);
       av2_decoder_model_observe_output_frame_buffers_for_operating_points(cpi,
                                                                           -1);
+    }
+
+    if (cpi->rc.is_src_frame_alt_ref) {
+      av2_set_target_rate(cpi, cm->width, cm->height);
+      av2_rc_postencode_update(cpi, *size);
     }
 
     if (!av2_check_keyframe_overlay(cpi->gf_group.index, &cpi->gf_group,
@@ -9177,8 +9968,10 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
       cpi->common.features.allow_screen_content_tools &&
       !frame_is_intra_only(cm)) {
     if (cpi->common.seq_params.force_integer_mv == 2) {
-      // Adaptive mode: see what previous frame encoded did
-      if (cpi->unscaled_last_source != NULL) {
+      // Adaptive mode: see what previous frame encoded did. Skipped when
+      // non-RD pickmode is active.
+      if (cpi->unscaled_last_source != NULL &&
+          !cpi->sf.rt_sf.use_nonrd_pickmode) {
         features->cur_frame_force_integer_mv = av2_is_integer_mv(
             cpi->source, cpi->unscaled_last_source, &cpi->force_intpel_info);
       } else {
@@ -9213,11 +10006,13 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
   }
 
   // For 1 pass CBR, check if we are dropping this frame.
-  // Never drop on key frame.
+  // Never drop on key frame or when BRU is active on the frame.
   if (has_no_stats_stage(cpi) && oxcf->rc_cfg.mode == AVM_CBR &&
       current_frame->frame_type != KEY_FRAME &&
-      cpi->oxcf.gf_cfg.lag_in_frames == 0) {
+      cpi->oxcf.gf_cfg.lag_in_frames == 0 &&
+      !(cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled)) {
     if (av2_rc_drop_frame(cpi)) {
+      av2_rewind_zero_lag_cbr_bru_lookahead_on_drop(cpi);
       av2_setup_frame_size(cpi);
       av2_rc_postencode_update_drop_frame(cpi);
       av2_release_scaled_references_cached(cpi);
@@ -9227,14 +10022,6 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
 
   if (oxcf->tune_cfg.tuning == AVM_TUNE_SSIM)
     av2_set_mb_ssim_rdmult_scaling(cpi);
-
-#if CONFIG_TUNE_VMAF
-  if (oxcf->tune_cfg.tuning == AVM_TUNE_VMAF_WITHOUT_PREPROCESSING ||
-      oxcf->tune_cfg.tuning == AVM_TUNE_VMAF_MAX_GAIN ||
-      oxcf->tune_cfg.tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN) {
-    av2_set_mb_vmaf_rdmult_scaling(cpi);
-  }
-#endif
 
   avm_clear_system_state();
 
@@ -9265,6 +10052,19 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     default: features->cross_frame_context = CROSS_FRAME_CONTEXT_FORWARD; break;
   }
 
+#if CONFIG_TUNE_VMAF
+  YV12_BUFFER_CONFIG *const orig_unscaled_source = cpi->unscaled_source;
+  const bool is_non_recode = (cpi->sf.hl_sf.recode_loop == DISALLOW_RECODE);
+  if (oxcf->tune_cfg.tuning == AVM_TUNE_VMAF_NEG_MAX_GAIN) {
+    cpi->unscaled_source =
+        av2_vmaf_neg_preprocessing(cpi, orig_unscaled_source);
+    if (cpi->unscaled_source != orig_unscaled_source) {
+      cpi->source = scale_vmaf_source_if_required(cpi, cpi->unscaled_source,
+                                                  is_non_recode);
+    }
+  }
+#endif
+
   if (cpi->oxcf.tool_cfg.enable_global_motion && !frame_is_intra_only(cm)) {
     // Flush any stale global motion information, which may be left over
     // from a previous frame
@@ -9272,8 +10072,18 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
     av2_invalidate_corner_list(cpi->source->corners);
   }
   int largest_tile_id = 0;
-  if (encode_with_recode_loop_and_filter(cpi, size, dest, NULL, NULL,
-                                         &largest_tile_id) != AVM_CODEC_OK) {
+  const int encode_err = encode_with_recode_loop_and_filter(
+      cpi, size, dest, NULL, NULL, &largest_tile_id);
+
+#if CONFIG_TUNE_VMAF
+  if (cpi->unscaled_source != orig_unscaled_source) {
+    cpi->unscaled_source = orig_unscaled_source;
+    cpi->source =
+        scale_vmaf_source_if_required(cpi, orig_unscaled_source, is_non_recode);
+  }
+#endif
+
+  if (encode_err != AVM_CODEC_OK) {
     return AVM_CODEC_ERROR;
   }
 
@@ -9310,7 +10120,8 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
   //        for the purpose to verify no mismatch between encoder and decoder.
   if (cm->immediate_output_picture) cpi->last_show_frame_buf = cm->cur_frame;
   if (cm->seq_params.enable_bru && !cm->bru.enabled &&
-      cm->current_frame.frame_type == INTER_FRAME) {
+      cm->current_frame.frame_type == INTER_FRAME &&
+      !av2_preserve_zero_lag_cbr_bru_lookahead(cpi)) {
     bru_lookahead_buf_refresh(cpi->lookahead,
                               cm->current_frame.refresh_frame_flags,
                               cm->ref_frame_map, ENCODE_STAGE);
@@ -9328,6 +10139,9 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
   }
 
   refresh_reference_frames(cpi);
+  if (cpi->sf.rt_sf.rtc_enable_bru || cpi->rc.rtc_bru.sb_units > 0) {
+    av2_commit_cbr_bru_dpb_sb_q(cpi);
+  }
 
   if (cpi->level_params.keep_level_stats && !is_stat_generation_stage(cpi) &&
       cm->immediate_output_picture) {
@@ -9388,7 +10202,8 @@ static int encode_frame_to_data_rate(AV2_COMP *cpi, size_t *size, uint8_t *dest,
   // default and reset the tile info
   if (cm->bru.enabled && cm->bru.frame_inactive_flag) {
     cm->bru.frame_inactive_flag = 0;
-    av2_set_tile_info(cm, &cpi->oxcf.tile_cfg);
+    av2_set_tile_info(cm, &cpi->oxcf.tile_cfg,
+                      cpi->oxcf.resize_cfg.resize_mode);
   }
 
   return AVM_CODEC_OK;
@@ -9606,7 +10421,7 @@ int av2_encode(AV2_COMP *const cpi, uint8_t *const dest,
   }
   if (is_stat_generation_stage(cpi)) {
     av2_first_pass(cpi, frame_input->ts_duration);
-  } else {
+  } else if (cpi->oxcf.pass == 0 || cpi->oxcf.pass == 2) {
 #if CONFIG_BITSTREAM_DEBUG
     assert(cpi->oxcf.max_threads <= 1 &&
            "bitstream debug tool does not support multithreading");
@@ -9785,13 +10600,17 @@ int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
   int res = 0;
 
 #if CONFIG_TUNE_VMAF
-  if (!is_stat_generation_stage(cpi) &&
-      cpi->oxcf.tune_cfg.tuning == AVM_TUNE_VMAF_WITH_PREPROCESSING) {
-    av2_vmaf_frame_preprocessing(cpi, sd);
-  }
+  YV12_BUFFER_CONFIG vmaf_sd;
+  memset(&vmaf_sd, 0, sizeof(vmaf_sd));
   if (!is_stat_generation_stage(cpi) &&
       cpi->oxcf.tune_cfg.tuning == AVM_TUNE_VMAF_MAX_GAIN) {
-    av2_vmaf_blk_preprocessing(cpi, sd);
+    if (av2_vmaf_copy_source_frame(cpi, sd, &vmaf_sd, false) != 0 ||
+        av2_vmaf_blk_preprocessing(cpi, &vmaf_sd) != 0) {
+      avm_free_frame_buffer(&vmaf_sd);
+      avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                         "Failed to allocate VMAF preprocessing buffer");
+    }
+    sd = &vmaf_sd;
   }
 #endif
 
@@ -9814,6 +10633,9 @@ int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
   if (av2_lookahead_push(cpi->lookahead, sd, time_stamp, end_time,
                          disp_order_hint, frame_flags, cpi->alloc_pyramid))
     res = -1;
+#if CONFIG_TUNE_VMAF
+  avm_free_frame_buffer(&vmaf_sd);
+#endif
 #if CONFIG_INTERNAL_STATS
   avm_usec_timer_mark(&timer);
   cpi->time_receive_data += avm_usec_timer_elapsed(&timer);
@@ -9921,10 +10743,7 @@ int av2_get_compressed_data(AV2_COMP *cpi, unsigned int *frame_flags,
   av2_set_high_precision_mv(cpi, MV_PRECISION_ONE_EIGHTH_PEL);
 
   // Normal defaults
-  cm->features.cross_frame_context =
-      (oxcf->tool_cfg.frame_parallel_decoding_mode)
-          ? CROSS_FRAME_CONTEXT_DISABLED
-          : CROSS_FRAME_CONTEXT_FORWARD;
+  cm->features.cross_frame_context = CROSS_FRAME_CONTEXT_FORWARD;
 
   // Initialize fields related to forward keyframes
   cpi->no_show_fwd_kf = 0;
@@ -10270,10 +11089,16 @@ void enc_bru_swap_ref(AV2_COMMON *const cm) {
           }
         }
         // happend in encoder only, decoder do not know bru.ref_order yet
-        if (cm->bru.update_ref_idx == -1) {
-          for (int i = num_past_refs; i < REF_FRAMES; i++) {
+        if (cm->bru.update_ref_idx == -1 && scores != NULL) {
+          const int max_ranked = AVMMIN(cm->bru.ref_n_ranked, REF_FRAMES);
+          for (int i = num_past_refs; i < max_ranked; i++) {
+            const int slot = scores[i].index;
+            if (slot < 0 || slot >= REF_FRAMES ||
+                cm->ref_frame_map[slot] == NULL) {
+              continue;
+            }
             const int ref_list_disp_order =
-                cm->ref_frame_map[scores[i].index]->display_order_hint;
+                cm->ref_frame_map[slot]->display_order_hint;
             if (ref_list_disp_order == cm->bru.ref_disp_order) {
               replaced_bru_ref_idx = i;
               break;

@@ -66,9 +66,6 @@ typedef struct PartitionBlkParams {
   int mi_row_edge;
   int mi_col_edge;
 
-  // Block width of current partition block.
-  int width;
-
   // Minimum partition size allowed.
   BLOCK_SIZE min_partition_size;
 
@@ -128,13 +125,12 @@ typedef struct PartitionSearchState {
   // RD costs for different partition types.
   int64_t none_rd;
   int64_t split_rd[SUB_PARTITIONS_SPLIT];
-  // RD costs for rectangular partitions.
-  // rect_part_rd[0][i] is the RD cost of ith partition index of PARTITION_HORZ.
-  // rect_part_rd[1][i] is the RD cost of ith partition index of PARTITION_VERT.
-  int64_t rect_part_rd[NUM_RECT_PARTS][SUB_PARTITIONS_RECT];
 
   // Allowed partition types for the partition block.
   PARTITION_TYPE forced_partition;
+  // When set, PARTITION_NONE is also evaluated even though forced_partition
+  // is a split type (intra-frame wet pass, see av2_rd_pick_partition()).
+  bool try_none_with_forced_split;
   bool is_block_splittable;
   bool do_rectangular_split;
   bool partition_allowed[ALL_PARTITION_TYPES];
@@ -142,11 +138,6 @@ typedef struct PartitionSearchState {
   // Flags to prune/skip particular partition size evaluation.
   bool terminate_partition_search;
   bool prune_partition[ALL_PARTITION_TYPES];
-
-  // Pointer to an array that traces out the current best partition boundary.
-  // Used by prune_part_h_with_partition_boundary and
-  // prune_part_4_with_partition_boundary.
-  uint8_t *partition_boundaries;
 
   // Chroma subsampling in x and y directions.
   int ss_x;
@@ -170,13 +161,16 @@ typedef struct PartitionSearchState {
 
 // Set the per-block two-pass flags from the SB pass mode. Called before every
 // pick_sb_modes so the flags stay in one place. The block-level dry-pass
-// shortcuts fire only on the fast two-pass level, not the conservative one.
+// shortcuts fire only on the fast two-pass level, not the conservative one,
+// and are disabled during must_find_valid_partition retries.
 static AVM_INLINE void av2_set_two_pass_flags(
     const AV2_COMP *cpi, MACROBLOCK *x, SB_MULTI_PASS_MODE multi_pass_mode,
     const PartitionSearchState *part_search_state) {
   const bool fast_two_pass = av2_two_pass_part_is_fast(&cpi->sf.part_sf);
-  x->apply_dry_pass_shortcuts =
-      fast_two_pass && (multi_pass_mode == SB_DRY_PASS);
+  x->skip_cctx_search = false;
+  x->apply_dry_pass_shortcuts = fast_two_pass &&
+                                (multi_pass_mode == SB_DRY_PASS) &&
+                                !x->must_find_valid_partition;
   x->may_consume_dry_pass_info =
       fast_two_pass && (multi_pass_mode == SB_WET_PASS);
   const bool is_wet_pass_reuse =
@@ -187,19 +181,29 @@ static AVM_INLINE void av2_set_two_pass_flags(
     x->intra_mode_prune_top = 1;
     x->inter_mode_prune_top = 2;
   } else if (is_wet_pass_reuse) {
+    const bool is_intra_only = frame_is_intra_only(&cpi->common);
+    const int full_intra_prune_top = (cpi->sf.intra_sf.intra_pruning_with_mlp ||
+                                      cpi->sf.rt_sf.use_nonrd_pickmode)
+                                         ? cpi->sf.intra_sf.intra_mode_prune_top
+                                         : TOP_INTRA_MODEL_COUNT;
     // Wet pass reusing the dry-pass shape.
-    x->intra_mode_prune_top = 2;
+    x->intra_mode_prune_top = is_intra_only ? full_intra_prune_top : 2;
     x->inter_mode_prune_top = 4;
   } else {
     // Full pool.
-    x->intra_mode_prune_top = cpi->sf.intra_sf.intra_pruning_with_mlp
+    x->intra_mode_prune_top = (cpi->sf.intra_sf.intra_pruning_with_mlp ||
+                               cpi->sf.rt_sf.use_nonrd_pickmode)
                                   ? cpi->sf.intra_sf.intra_mode_prune_top
                                   : TOP_INTRA_MODEL_COUNT;
-    x->inter_mode_prune_top = TOP_MOTION_MODE_MODEL_COUNT;
+    const int full_pool_top = cpi->sf.inter_sf.full_pool_inter_mode_prune_top;
+    x->inter_mode_prune_top =
+        full_pool_top > 0 ? AVMMIN(full_pool_top, TOP_MOTION_MODE_MODEL_COUNT)
+                          : TOP_MOTION_MODE_MODEL_COUNT;
   }
 }
 
 // True when partition-level ML and fast-pruning heuristics should run.
+//   * must_find_valid_partition:   false -- retry disables pruning heuristics.
 //   * FAST dry pass:               false -- dry pass is already fast, and
 //                                   the models expect full-tool RD inputs.
 //   * FAST wet pass, forced shape: false -- shape is fixed by the dry pass,
@@ -208,6 +212,7 @@ static AVM_INLINE void av2_set_two_pass_flags(
 //   * CONSERVATIVE / one-pass:     true  -- both flags stay false here.
 static AVM_INLINE bool av2_partition_ml_pruning_active(
     const MACROBLOCK *x, PARTITION_TYPE forced_partition) {
+  if (x->must_find_valid_partition) return false;
   if (x->apply_dry_pass_shortcuts) return false;
   if (x->may_consume_dry_pass_info && forced_partition != PARTITION_INVALID) {
     return false;

@@ -20,6 +20,7 @@
 #include "av2/common/odintrin.h"
 #include "av2/common/quant_common.h"
 #include "av2/common/reconinter.h"
+#include "av2/common/resize.h"
 #include "av2/encoder/av2_quantize.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/extend.h"
@@ -529,6 +530,8 @@ static void subblock_motion_search(
  * \param[in]   block_size      Block size used for motion search
  * \param[in]   mb_row          Row index of the block in the frame
  * \param[in]   mb_col          Column index of the block in the frame
+ * \param[in]   tf_search_site_cfg Optional custom search site configuration
+ *                                 matching frame_to_filter->y_stride (or NULL).
  * \param[in]   ref_mv          Reference motion vector, which is commonly
  *                              inherited from the motion search result of
  *                              previous frame.
@@ -542,8 +545,9 @@ static void tf_motion_search(AV2_COMP *cpi, MACROBLOCK *mb,
                              const YV12_BUFFER_CONFIG *frame_to_filter,
                              const YV12_BUFFER_CONFIG *ref_frame,
                              const BLOCK_SIZE block_size, const int mb_row,
-                             const int mb_col, MV *ref_mv, MV *subblock_mvs,
-                             int *subblock_mses,
+                             const int mb_col,
+                             const search_site_config *tf_search_site_cfg,
+                             MV *ref_mv, MV *subblock_mvs, int *subblock_mses,
                              SUBPEL_FORCE_STOP child_forced_stop,
                              int reduce_radius, int high_noise_source) {
   // Frame information
@@ -570,7 +574,9 @@ static void tf_motion_search(AV2_COMP *cpi, MACROBLOCK *mb,
   SUBPEL_MOTION_SEARCH_PARAMS ms_params;
   const SEARCH_METHODS search_method = NSTEP;
   const search_site_config *search_site_cfg =
-      cpi->mv_search_params.search_site_cfg[SS_CFG_LOOKAHEAD];
+      (tf_search_site_cfg != NULL)
+          ? tf_search_site_cfg
+          : cpi->mv_search_params.search_site_cfg[SS_CFG_LOOKAHEAD];
   const int step_param = av2_init_search_range(
       AVMMAX(frame_to_filter->y_crop_width, frame_to_filter->y_crop_height),
       cpi->oxcf.tool_cfg.enable_high_motion);
@@ -1532,6 +1538,16 @@ static INLINE int get_q(const AV2_COMP *cpi) {
   return q;
 }
 
+static void init_tf_search_sites(
+    search_site_config sites[NUM_DISTINCT_SEARCH_METHODS],
+    int enable_high_motion, int stride) {
+  av2_init_dsmotion_compensation(&sites[DIAMOND], enable_high_motion, stride);
+  av2_init_motion_compensation_nstep(&sites[NSTEP], enable_high_motion, stride);
+  av2_init_motion_compensation_hex(&sites[HEX], enable_high_motion, stride);
+  av2_init_motion_compensation_bigdia(&sites[BIGDIA], enable_high_motion,
+                                      stride);
+}
+
 /*!\endcond */
 /*!
  * \brief Sum and SSE source vs filtered framee difference returned by
@@ -1556,6 +1572,8 @@ typedef struct {
  * \param[in]   scale            Frame scaling factor
  * \param[in]   noise_levels     Estimated noise levels for each plane
  *                               in the frame (Y,U,V)
+ * \param[in]   fix_tf_geom      Whether to synchronize cm dimensions,
+ * mi_params, and search site strides with frame_to_filter
  *
  * \return Difference between filtered frame and the original frame
  *         (sum and sse)
@@ -1592,6 +1610,7 @@ typedef struct {
   int use_row_ticket;
   int next_row_ticket;
   int team_cap;
+  const search_site_config *tf_search_site_ptr;
 } TfFilterCtx;
 
 typedef struct TfPipeline TfPipeline;
@@ -1909,8 +1928,9 @@ static FRAME_DIFF tf_process_row(TfLane *lane, const int mb_row) {
             temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
             tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
         tf_motion_search(cpi, mb, frame_to_filter, frames[frame], block_size,
-                         mb_row, mb_col, &ref_mv, subblock_mvs, subblock_mses,
-                         child_forced_stop, reduce_radius, high_noise_source);
+                         mb_row, mb_col, ctx->tf_search_site_ptr, &ref_mv,
+                         subblock_mvs, subblock_mses, child_forced_stop,
+                         reduce_radius, high_noise_source);
         prev_frame_block_mv[frame] = ref_mv;
         prev_frame_block_mv_valid[frame] = 1;
       }
@@ -2365,9 +2385,9 @@ static void tf_pipeline_search_strip(TfLane *lane, TfPipeline *pipe,
             temporal_distance == 1 && prev_frame_block_mv_valid[frame] &&
             tf_mv_agree(&seed_mv, &prev_frame_block_mv[frame]);
         tf_motion_search(cpi, mb, ctx->frame_to_filter, ctx->frames[frame],
-                         TF_BLOCK_SIZE, mb_row, mb_col, &ref_mv, subblock_mvs,
-                         subblock_mses, child_forced_stop, reduce_radius,
-                         high_noise_source);
+                         TF_BLOCK_SIZE, mb_row, mb_col, ctx->tf_search_site_ptr,
+                         &ref_mv, subblock_mvs, subblock_mses,
+                         child_forced_stop, reduce_radius, high_noise_source);
         prev_frame_block_mv[frame] = ref_mv;
         prev_frame_block_mv_valid[frame] = 1;
       }
@@ -3010,7 +3030,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
                                   const BLOCK_SIZE block_size,
                                   const struct scale_factors *scale,
                                   const double *noise_levels,
-                                  const int team_cap) {
+                                  const int team_cap, int fix_tf_geom) {
   // Basic information.
   const YV12_BUFFER_CONFIG *const frame_to_filter = frames[filter_frame_idx];
   const int unscaled = !av2_is_scaled(scale);
@@ -3033,6 +3053,23 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   // Distant references on high-noise sources only need quarter-pel subblock
   // precision; keep eighth-pel for nearby and low-noise references.
   const int high_noise_source = noise_levels[0] >= 2.0;
+
+  AV2_COMMON *const cm = &cpi->common;
+  const int saved_cm_w = cm->width;
+  const int saved_cm_h = cm->height;
+  const int saved_mi_rows = cm->mi_params.mi_rows;
+  const int saved_mi_cols = cm->mi_params.mi_cols;
+  search_site_config tf_search_sites[NUM_DISTINCT_SEARCH_METHODS];
+  const search_site_config *tf_search_site_ptr = NULL;
+  if (fix_tf_geom) {
+    cm->width = frame_width;
+    cm->height = frame_height;
+    cm->mi_params.mi_rows = ALIGN_POWER_OF_TWO(frame_height, 3) >> MI_SIZE_LOG2;
+    cm->mi_params.mi_cols = ALIGN_POWER_OF_TWO(frame_width, 3) >> MI_SIZE_LOG2;
+    init_tf_search_sites(tf_search_sites, cpi->oxcf.tool_cfg.enable_high_motion,
+                         frame_to_filter->y_stride);
+    tf_search_site_ptr = tf_search_sites;
+  }
 
   // Save input state.
   MACROBLOCK *const mb = &cpi->td.mb;
@@ -3066,6 +3103,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   ctx.filter_strength = filter_strength;
   ctx.high_noise_source = high_noise_source;
   ctx.team_cap = team_cap;
+  ctx.tf_search_site_ptr = tf_search_site_ptr;
 #if defined(__ARM_NEON)
   memset(ctx.decay_factor, 0, sizeof(ctx.decay_factor));
   tf_compute_decay_factors(num_planes, noise_levels, q_factor, filter_strength,
@@ -3125,8 +3163,7 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
         int nthreads = AVMMIN(max_threads, mb_rows * strips_per_row);
         if (nthreads < 1) nthreads = 1;
         handled_pipeline = tf_pipeline_try_run(cpi, &ctx, strips_per_row,
-                                               nthreads, &diff);
-      }
+                                               nthreads, &diff);      }
     }
   }
 #endif
@@ -3250,6 +3287,12 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   }
 
   // Restore input state
+  if (fix_tf_geom) {
+    cm->width = saved_cm_w;
+    cm->height = saved_cm_h;
+    cm->mi_params.mi_rows = saved_mi_rows;
+    cm->mi_params.mi_cols = saved_mi_cols;
+  }
   for (int i = 0; i < num_planes; i++) {
     mbd->plane[i].pre[0].buf = input_buffer[i];
   }
@@ -3272,6 +3315,13 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
  * \param[in]   is_second_arf   Whether the to-filter frame is the second ARF.
  *                              This field will affect the number of frames
  *                              used for filtering.
+ * \param[in,out] resized_center_buf Optional resized frame buffer used to
+ *                              estimate noise directly at (tf_w, tf_h) when
+ *                              filtering at a resized target resolution.
+ * \param[in]   tf_w            Target width for resized noise estimation.
+ * \param[in]   tf_h            Target height for resized noise estimation.
+ * \param[in]   adjust_noise_scale Multiplier applied to luma noise when
+ *                              selecting the temporal filtering window size.
  * \param[in,out] frames        Pointer to the frame buffer to setup
  * \param[in,out] num_frames_for_filtering  Number of frames used for filtering
  * \param[in,out] filter_frame_idx Index of the to-filter frame in the setup
@@ -3310,14 +3360,12 @@ static int tf_chroma_noise_hook(void *data1, void *data2) {
   return 1;
 }
 
-static void tf_setup_filtering_buffer(AV2_COMP *cpi,
-                                      const int filter_frame_lookahead_idx,
-                                      const int is_second_arf,
-                                      YV12_BUFFER_CONFIG **frames,
-                                      int *num_frames_for_filtering,
-                                      int *filter_frame_idx,
-                                      double *noise_levels) {
-  // Number of frames used for filtering. Set `arnr_max_frames` as 1 to disable
+static void tf_setup_filtering_buffer(
+    AV2_COMP *cpi, const int filter_frame_lookahead_idx,
+    const int is_second_arf, YV12_BUFFER_CONFIG *resized_center_buf, int tf_w,
+    int tf_h, double adjust_noise_scale, YV12_BUFFER_CONFIG **frames,
+    int *num_frames_for_filtering, int *filter_frame_idx,
+    double *noise_levels) {  // Number of frames used for filtering. Set `arnr_max_frames` as 1 to disable
   // temporal filtering.
   int num_frames = AVMMAX(cpi->oxcf.algo_cfg.arnr_max_frames, 1);
   int num_before = 0;  // Number of filtering frames before the to-filter frame.
@@ -3354,6 +3402,19 @@ static void tf_setup_filtering_buffer(AV2_COMP *cpi,
   assert(to_filter_buf != NULL);
   const YV12_BUFFER_CONFIG *to_filter_frame = &to_filter_buf->img;
   const int num_planes = av2_num_planes(&cpi->common);
+  const YV12_BUFFER_CONFIG *noise_src = to_filter_frame;
+  if (resized_center_buf != NULL) {
+    const AV2_COMMON *const cm = &cpi->common;
+    if (avm_realloc_frame_buffer(
+            resized_center_buf, tf_w, tf_h, cm->seq_params.subsampling_x,
+            cm->seq_params.subsampling_y, cpi->oxcf.border_in_pixels,
+            cm->features.byte_alignment, NULL, NULL, NULL, false) == 0) {
+      av2_resize_and_extend_frame_nonnormative(
+          to_filter_frame, resized_center_buf, (int)cm->seq_params.bit_depth,
+          num_planes);
+      noise_src = resized_center_buf;
+    }
+  }
   const int bit_depth = cpi->common.seq_params.bit_depth;
   const int item136 = tf_r5_item_enabled("AV2_R5_136");
   const int item137 = tf_r5_item_enabled("AV2_R5_137");
@@ -3368,7 +3429,7 @@ static void tf_setup_filtering_buffer(AV2_COMP *cpi,
   int luma_worker_base = 0;
   int luma_max_lanes = max_threads;
   if (item137 && num_planes > 1 && noise_workers != NULL) {
-    chroma_job.frame = to_filter_frame;
+    chroma_job.frame = noise_src;
     chroma_job.num_planes = num_planes;
     chroma_job.bit_depth = bit_depth;
     for (int p = 0; p < MAX_MB_PLANE; ++p) chroma_job.noise[p] = 0.0;
@@ -3386,21 +3447,20 @@ static void tf_setup_filtering_buffer(AV2_COMP *cpi,
   if (item136 && noise_workers != NULL &&
       (luma_max_lanes > 1 || !chroma_async)) {
     noise_levels[0] = tf_estimate_noise_plane_team(
-        to_filter_frame, 0, bit_depth, noise_workers, luma_worker_base,
+        noise_src, 0, bit_depth, noise_workers, luma_worker_base,
         luma_max_lanes);
   } else {
     noise_levels[0] =
-        av2_estimate_noise_from_single_plane(to_filter_frame, 0, bit_depth);
+        av2_estimate_noise_from_single_plane(noise_src, 0, bit_depth);
   }
   if (!chroma_async) {
     for (int plane = 1; plane < num_planes; ++plane) {
       if (item136 && noise_workers != NULL) {
         noise_levels[plane] = tf_estimate_noise_plane_team(
-            to_filter_frame, plane, bit_depth, noise_workers, 0,
-            max_threads);
+            noise_src, plane, bit_depth, noise_workers, 0, max_threads);
       } else {
         noise_levels[plane] = av2_estimate_noise_from_single_plane(
-            to_filter_frame, plane, bit_depth);
+            noise_src, plane, bit_depth);
       }
     }
   }
@@ -3414,15 +3474,16 @@ static void tf_setup_filtering_buffer(AV2_COMP *cpi,
   // we will not change the number of frames for key frame filtering, which is
   // to avoid visual quality drop.
   int adjust_num = 0;
+  const double adj_noise0 = noise_levels[0] * adjust_noise_scale;
   if (num_frames == 1) {  // `arnr_max_frames = 1` is used to disable filtering.
     adjust_num = 0;
   } else if (filter_frame_lookahead_idx < 0 && q <= 10) {
     adjust_num = 0;
-  } else if (noise_levels[0] < 0.5) {
+  } else if (adj_noise0 < 0.5) {
     adjust_num = 6;
-  } else if (noise_levels[0] < 1.0) {
+  } else if (adj_noise0 < 1.0) {
     adjust_num = 4;
-  } else if (noise_levels[0] < 2.0) {
+  } else if (adj_noise0 < 2.0) {
     adjust_num = 2;
   }
 
@@ -3616,8 +3677,10 @@ static double tf_estimate_noise_plane_team(const YV12_BUFFER_CONFIG *frame,
 }
 
 int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
-                        int *show_existing_arf) {
+                        int *show_existing_arf, int tf_resize_denom_h,
+                        int tf_resize_denom_v) {
   // Basic informaton of the current frame.
+  AV2_COMMON *const cm = &cpi->common;
   const GF_GROUP *const gf_group = &cpi->gf_group;
   const uint8_t group_idx = gf_group->index;
   const FRAME_UPDATE_TYPE update_type = gf_group->update_type[group_idx];
@@ -3634,16 +3697,83 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
     return 0;
   }
 
+  int use_resized_tf = 0;
+  int tf_w = cpi->oxcf.frm_dim_cfg.width;
+  int tf_h = cpi->oxcf.frm_dim_cfg.height;
+  if (tf_resize_denom_h > SCALE_NUMERATOR ||
+      tf_resize_denom_v > SCALE_NUMERATOR) {
+    av2_calculate_scaled_size_hv(&tf_w, &tf_h, tf_resize_denom_h,
+                                 tf_resize_denom_v);
+    if (tf_w > 0 && tf_h > 0 &&
+        (tf_w < cpi->oxcf.frm_dim_cfg.width ||
+         tf_h < cpi->oxcf.frm_dim_cfg.height)) {
+      use_resized_tf = 1;
+    }
+  }
+
   // Setup frame buffer for filtering.
   YV12_BUFFER_CONFIG *frames[MAX_LAG_BUFFERS] = { NULL };
   int num_frames_for_filtering = 0;
   int filter_frame_idx = -1;
   double noise_levels[MAX_MB_PLANE] = { 0 };
+  YV12_BUFFER_CONFIG *resized_center_buf =
+      use_resized_tf ? &cpi->resize_dyn_tf_bufs[MAX_LAG_BUFFERS - 1] : NULL;
+  const double adjust_noise_scale =
+      !use_resized_tf
+          ? 1.0
+          : ((tf_resize_denom_h == tf_resize_denom_v)
+                 ? sqrt((double)tf_resize_denom_h / (double)SCALE_NUMERATOR)
+                 : pow(((double)tf_resize_denom_h * (double)tf_resize_denom_v) /
+                           (double)(SCALE_NUMERATOR * SCALE_NUMERATOR),
+                       0.25));
   tf_setup_filtering_buffer(cpi, filter_frame_lookahead_idx, is_second_arf,
+                            resized_center_buf, tf_w, tf_h, adjust_noise_scale,
                             frames, &num_frames_for_filtering,
                             &filter_frame_idx, noise_levels);
   assert(num_frames_for_filtering > 0);
   assert(filter_frame_idx < num_frames_for_filtering);
+
+  if (use_resized_tf) {
+    const int num_planes = av2_num_planes(cm);
+    const int bd = (int)cm->seq_params.bit_depth;
+    for (int f = 0; f < num_frames_for_filtering; ++f) {
+      if (f == filter_frame_idx && resized_center_buf != NULL &&
+          num_frames_for_filtering < MAX_LAG_BUFFERS &&
+          resized_center_buf->y_crop_width == tf_w &&
+          resized_center_buf->y_crop_height == tf_h) {
+        frames[f] = resized_center_buf;
+        continue;
+      }
+      if (avm_realloc_frame_buffer(
+              &cpi->resize_dyn_tf_bufs[f], tf_w, tf_h,
+              cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
+              cpi->oxcf.border_in_pixels, cm->features.byte_alignment, NULL,
+              NULL, NULL, false)) {
+        avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                           "Failed to allocate resized TF buffer");
+      }
+      av2_resize_and_extend_frame_nonnormative(
+          frames[f], &cpi->resize_dyn_tf_bufs[f], bd, num_planes);
+      frames[f] = &cpi->resize_dyn_tf_bufs[f];
+    }
+  }
+
+  if (use_resized_tf ||
+      is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode)) {
+    const int target_arf_w = frames[filter_frame_idx]->y_crop_width;
+    const int target_arf_h = frames[filter_frame_idx]->y_crop_height;
+    if (cpi->alt_ref_buffer.y_crop_width != target_arf_w ||
+        cpi->alt_ref_buffer.y_crop_height != target_arf_h) {
+      if (avm_realloc_frame_buffer(
+              &cpi->alt_ref_buffer, target_arf_w, target_arf_h,
+              cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
+              cpi->oxcf.border_in_pixels, cm->features.byte_alignment, NULL,
+              NULL, NULL, cpi->alloc_pyramid)) {
+        avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                           "Failed to reallocate altref buffer");
+      }
+    }
+  }
 
   // Set showable frame.
   cpi->common.allow_direct_use = num_frames_for_filtering == 1 ||
@@ -3656,9 +3786,15 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
 
   // Do filtering.
   const int is_key_frame = (filter_frame_lookahead_idx <= 0);
+  const int fix_tf_geom =
+      use_resized_tf ||
+      (is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode) &&
+       (cm->width != frames[filter_frame_idx]->y_crop_width ||
+        cm->height != frames[filter_frame_idx]->y_crop_height ||
+        cpi->mv_search_params.search_site_cfg[SS_CFG_LOOKAHEAD][NSTEP].stride !=
+            frames[filter_frame_idx]->y_stride));
   // Setup scaling factors. Scaling on each of the arnr frames is not
   // supported.
-  // ARF is produced at the native frame size and resized when coded.
   struct scale_factors sf;
   av2_setup_scale_factors_for_frame(
       &sf, frames[0]->y_crop_width, frames[0]->y_crop_height,
@@ -3702,7 +3838,7 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
   }
   const FRAME_DIFF diff = tf_do_filtering(
       cpi, frames, num_frames_for_filtering, filter_frame_idx, is_key_frame,
-      TF_BLOCK_SIZE, &sf, noise_levels, team_cap);
+      TF_BLOCK_SIZE, &sf, noise_levels, team_cap, fix_tf_geom);
 
   if (is_key_frame) {  // Key frame should always be filtered.
     assert(gf_group->update_type[gf_group->index] != KFFLT_UPDATE ||
@@ -3727,9 +3863,17 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
     av2_set_target_rate(cpi, cpi->common.width, cpi->common.height);
     int top_index = 0;
     int bottom_index = 0;
+    const uint8_t saved_resize_denom = cpi->resize_scale_denom;
+    const uint8_t saved_resize_denom_v = cpi->resize_scale_denom_v;
+    if (use_resized_tf) {
+      cpi->resize_scale_denom = SCALE_NUMERATOR;
+      cpi->resize_scale_denom_v = SCALE_NUMERATOR;
+    }
     const int q = av2_rc_pick_q_and_bounds(
         cpi, &cpi->rc, cpi->oxcf.frm_dim_cfg.width,
         cpi->oxcf.frm_dim_cfg.height, group_idx, &bottom_index, &top_index);
+    cpi->resize_scale_denom = saved_resize_denom;
+    cpi->resize_scale_denom_v = saved_resize_denom_v;
 
     const int ac_q = ROUND_POWER_OF_TWO(
         av2_ac_quant_QTX(q, 0, 0, cpi->common.seq_params.bit_depth),

@@ -117,7 +117,7 @@ static int use_fine_search_interval(const AV2_COMP *const cpi) {
          (cpi->gf_group.update_type[cpi->gf_group.index] == ARF_UPDATE ||
           cpi->gf_group.update_type[cpi->gf_group.index] == KFFLT_UPDATE) &&
          (cpi->oxcf.speed <= 4 ||
-          (cpi->oxcf.speed == 5 && cpi->is_screen_content_type));
+          (cpi->oxcf.speed == 5 && av2_is_strong_scc(cpi)));
 }
 
 void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
@@ -205,8 +205,19 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
   int cnt = 1;
   int total_weight = 0;
 
-  if (!cpi->sf.mv_sf.full_pixel_search_level && !is_tip_ref_frame(ref) &&
-      mbmi->motion_mode == SIMPLE_TRANSLATION) {
+  if (cpi->sf.rt_sf.estimate_motion_for_var_based_partition &&
+      x->sb_me_partition && mbmi->motion_mode == SIMPLE_TRANSLATION &&
+      ref == x->vbp_ref_frame) {
+    FULLPEL_MV sb_fmv = get_fullmv_from_mv(&x->sb_me_mv.as_mv);
+    clamp_fullmv(&sb_fmv, &x->mv_limits);
+    full_pel_lower_mv_precision(&sb_fmv, mbmi->pb_mv_precision);
+    if (sb_fmv.row != start_mv.row || sb_fmv.col != start_mv.col) {
+      cand[cnt].fmv = sb_fmv;
+      cand[cnt].weight = 0;
+      cnt++;
+    }
+  } else if (!cpi->sf.mv_sf.full_pixel_search_level && !is_tip_ref_frame(ref) &&
+             mbmi->motion_mode == SIMPLE_TRANSLATION) {
     SuperBlockEnc *sb_enc = &x->sb_enc;
     if (sb_enc->tpl_data_count) {
       const BLOCK_SIZE tpl_bsize =
@@ -334,7 +345,7 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
             FULLPEL_MV prev_smv = smv;
             MV prev_mv = get_mv_from_fullmv(&prev_smv);
             cur_mv.as_mv = prev_mv;
-            term = opfl_refine_fullpel_mv_one_sided(cm, x, xd, &full_ms_params,
+            term = opfl_refine_fullpel_mv_one_sided(cpi, x, xd, &full_ms_params,
                                                     mbmi, &smv, &cur_mv, bsize);
             if (term) break;
 
@@ -606,7 +617,7 @@ void av2_single_motion_search_high_precision(const AV2_COMP *const cpi,
       FULLPEL_MV prev_fullmv = start_fullmv;
       MV prev_mv = get_mv_from_fullmv(&prev_fullmv);
       cur_mv.as_mv = prev_mv;
-      term = opfl_refine_fullpel_mv_one_sided(cm, x, xd, &full_ms_params, mbmi,
+      term = opfl_refine_fullpel_mv_one_sided(cpi, x, xd, &full_ms_params, mbmi,
                                               &start_fullmv, &cur_mv, bsize);
       if (term) break;
 

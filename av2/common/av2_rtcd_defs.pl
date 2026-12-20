@@ -25,7 +25,9 @@ print <<EOF
 #include "av2/common/odintrin.h"
 #include "av2/common/restoration.h"
 
+struct WienernsGatherTaps;
 struct macroblockd;
+struct scale_factors;
 
 /* Encoder forward decls */
 struct macroblock;
@@ -138,17 +140,23 @@ specialize qw/av2_copy_pred_array_highbd sse4_1 avx2 avx512/;
 #inv txfm
 add_proto qw/void inv_stxfm/ , "tran_low_t *src, tran_low_t *dst, const PREDICTION_MODE mode, const uint8_t stx_idx, const int size, const int bd";
 specialize qw/inv_stxfm sse4_1 avx2 neon/;
+
+# inv cctx
+add_proto qw/void av2_inv_cross_chroma_tx_block/, "tran_low_t *dqcoeff_c1, tran_low_t *dqcoeff_c2, TX_SIZE tx_size, CctxType cctx_type, const int bd";
+specialize qw/av2_inv_cross_chroma_tx_block avx2/;
+
 add_proto qw/void av2_highbd_inv_txfm_add/, "const tran_low_t *input, uint16_t *dest, int stride, const TxfmParam *txfm_param";
-specialize qw/av2_highbd_inv_txfm_add sse4_1 avx2 neon/;
+specialize qw/av2_highbd_inv_txfm_add sse4_1 avx2 avx512 neon/;
 
 add_proto qw/void inv_txfm/,  "const tran_low_t *input, uint16_t *dest, int stride, const TxfmParam *txfm_param";
-specialize qw/inv_txfm avx2 neon/;
+specialize qw/inv_txfm avx2 avx512 neon/;
 
 add_proto qw/void av2_highbd_inv_txfm_add_vert/, "const tran_low_t *input, uint16_t *dest, int stride, const TxfmParam *txfm_param";
 add_proto qw/void av2_highbd_inv_txfm_add_horz/, "const tran_low_t *input, uint16_t *dest, int stride, const TxfmParam *txfm_param";
 
 add_proto qw/void av2_highbd_iwht4x4_1_add/, "const tran_low_t *input, uint16_t *dest, int dest_stride, int bd";
 add_proto qw/void av2_highbd_iwht4x4_16_add/, "const tran_low_t *input, uint16_t *dest, int dest_stride, int bd";
+specialize qw/av2_highbd_iwht4x4_16_add avx2/;
 
 add_proto qw/void av2_highbd_iwht4x4_1_vert_add/, "const tran_low_t *input, uint16_t *dest, int dest_stride, int bd";
 add_proto qw/void av2_highbd_iwht4x4_16_vert_add/, "const tran_low_t *input, uint16_t *dest, int dest_stride, int bd";
@@ -187,13 +195,15 @@ add_proto qw / void av2_highbd_ibp_dr_prediction_z1 /,
     "const IbpWeightsType weights[][IBP_WEIGHT_SIZE][DIR_MODES_0_90], int mode_idx, uint16_t *dst, ptrdiff_t stride, uint16_t* second_pred, ptrdiff_t second_stride, int bw, int bh";
 add_proto qw / void av2_highbd_ibp_dr_prediction_z3 /,
     "const IbpWeightsType weights[][IBP_WEIGHT_SIZE][DIR_MODES_0_90], int mode_idx, uint16_t *dst, ptrdiff_t stride, uint16_t* second_pred, ptrdiff_t second_stride, int bw, int bh";
+specialize qw/av2_highbd_ibp_dr_prediction_z1 avx2/;
+specialize qw/av2_highbd_ibp_dr_prediction_z3 avx2/;
 
 # Data-driven intra prediction (DIP)
 add_proto qw/void av2_dip_matrix_multiplication/, "const uint16_t *A, const uint16_t *B, uint16_t *C, int bd";
-specialize qw/av2_dip_matrix_multiplication avx2 neon/;
+specialize qw/av2_dip_matrix_multiplication avx2 avx512 neon/;
 
 add_proto qw/void resample_output/, "uint16_t *dst, int dst_stride, const uint16_t *above_row, const uint16_t *left_col, uint16_t *ml_output, int bw_log2, int bh_log2, int transpose";
-specialize qw/resample_output avx2 neon/;
+specialize qw/resample_output avx2 avx512 neon/;
 
 # build compound seg mask functions
 add_proto qw/void av2_build_compound_diffwtd_mask_highbd/, "uint8_t *mask, DIFFWTD_MASK_TYPE mask_type, const uint16_t *src0, int src0_stride, const uint16_t *src1, int src1_stride, int h, int w, int bd";
@@ -220,34 +230,25 @@ add_proto qw/void av2_resize_and_extend_frame/, "const YV12_BUFFER_CONFIG *src, 
 if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   # trellis quant
   add_proto qw/void av2_decide_states/, "const struct tcq_node_t *prev, const struct tcq_rate_t *rd, const struct prequant_t *pq, int limits, int tru_eob, int64_t rdmult, struct tcq_node_t *decision";
-  specialize qw/av2_decide_states avx2/;
   add_proto qw/void av2_decide_states_q1/, "const struct tcq_node_t *prev, const struct tcq_rate_t *rd, const struct prequant_t *pq, int limits, int tru_eob, int64_t rdmult, struct tcq_node_t *decision";
-  specialize qw/av2_decide_states_q1 avx2 neon/;
+  specialize qw/av2_decide_states_q1 neon/;
   add_proto qw/void av2_pre_quant/, "tran_low_t tqc, struct prequant_t* pqData, const int32_t* quant_ptr, int dqv, int log_scale, int scan_pos";
-  specialize qw/av2_pre_quant avx2/;
   add_proto qw/void av2_pre_quant_q1/, "tran_low_t tqc, struct prequant_t* pqData, const int32_t* quant_ptr, int dqv, int log_scale, int scan_pos";
-  specialize qw/av2_pre_quant_q1 avx2/;
 
   add_proto qw/void av2_get_rate_dist_def_luma/, "const struct tcq_param_t *p, const struct prequant_t *pq, const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx, int eob_rate, struct tcq_rate_t *rd";
-  specialize qw/av2_get_rate_dist_def_luma avx2/;
   add_proto qw/void av2_get_rate_dist_def_luma_q1/, "const struct tcq_param_t *p, const struct prequant_t *pq, const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx, int eob_rate, struct tcq_rate_t *rd";
-  specialize qw/av2_get_rate_dist_def_luma_q1 avx2/;
   add_proto qw/void av2_get_rate_dist_lf_luma/, "const struct tcq_param_t *p, const struct prequant_t *pq, const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx, int eob_rate, int coeff_sign, struct tcq_rate_t *rd";
-  specialize qw/av2_get_rate_dist_lf_luma avx2/;
   add_proto qw/void av2_get_rate_dist_lf_luma_q1/, "const struct tcq_param_t *p, const struct prequant_t *pq, const struct tcq_coeff_ctx_t *coeff_ctx, int blk_pos, int diag_ctx, int eob_rate, int coeff_sign, struct tcq_rate_t *rd";
-  specialize qw/av2_get_rate_dist_lf_luma_q1 avx2/;
   add_proto qw/void av2_update_states/, "const struct tcq_node_t *decision, int col, struct tcq_ctx_t *tcq_ctx";
-  specialize qw/av2_update_states avx2/;
   add_proto qw/void av2_calc_block_eob_rate/, "struct macroblock *x, int plane, TX_SIZE tx_size, int eob, uint16_t *block_eob_rate";
   specialize qw/av2_calc_block_eob_rate avx2/;
   add_proto qw/int av2_find_best_path/, "const struct tcq_node_t *trellis, const int16_t *scan, const int32_t *dequant, const qm_val_t *iqmatrix, const tran_low_t *tcoeff, int first_scan_pos, int log_scale, tran_low_t *qcoeff, tran_low_t *dqcoeff, int *min_rate, int64_t *min_cost";
   specialize qw/av2_find_best_path avx2 neon/;
   add_proto qw/void av2_get_coeff_ctx/, "const struct tcq_ctx_t *tcq_ctx, int col, struct tcq_coeff_ctx_t *coeff_ctx";
-  specialize qw/av2_get_coeff_ctx avx2/;
   add_proto qw/void av2_update_nbr_diagonal/, "struct tcq_ctx_t *tcq_ctx, int row, int col, int bwl";
   specialize qw/av2_update_nbr_diagonal avx2 neon/;
   add_proto qw/void av2_trellis_loop_diagonal_st8/, "const struct tcq_param_t *p, int scan_hi, int scan_lo, struct tcq_ctx_t *tcq_ctx, struct tcq_node_t *trellis";
-  specialize qw/av2_trellis_loop_diagonal_st8 avx2/;
+  specialize qw/av2_trellis_loop_diagonal_st8 avx2 avx512/;
 
   # fdct functions
 
@@ -264,7 +265,7 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/fwd_stxfm sse4_1 avx2 neon/;
 
   add_proto qw/void fwd_txfm/,  "const int16_t *resi, tran_low_t *coeff, int diff_stride, TxfmParam *txfm_param";
-  specialize qw/fwd_txfm avx2 neon/;
+  specialize qw/fwd_txfm avx2 avx512 neon/;
 
   #
   # Motion search
@@ -276,11 +277,20 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   add_proto qw/int64_t av2_highbd_block_error/, "const tran_low_t *coeff, const tran_low_t *dqcoeff, intptr_t block_size, int64_t *ssz, int bd";
   specialize qw/av2_highbd_block_error sse2 avx2/;
 
-  add_proto qw/void av2_highbd_quantize_fp/, "const int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, int log_scale";
+  add_proto qw/void av2_highbd_quantize_fp/, "const int use_deadzone_boost, const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, int log_scale";
   specialize qw/av2_highbd_quantize_fp sse4_1 avx2 neon/;
 
+  add_proto qw/void av2_highbd_quantize_fp_yrd/, "const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan, int log_scale, int bd, uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr, int64_t *sse_ptr";
+  specialize qw/av2_highbd_quantize_fp_yrd avx2/;
+
+  add_proto qw/void av2_highbd_hadamard_8x8_quantize_fp_yrd/, "const int16_t *src_diff, ptrdiff_t src_stride, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan, int compute_sse, uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr, int64_t *sse_ptr";
+  specialize qw/av2_highbd_hadamard_8x8_quantize_fp_yrd avx2/;
+
+  add_proto qw/void av2_highbd_hadamard_16x16_quantize_fp_yrd/, "const int16_t *src_diff, ptrdiff_t src_stride, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *dequant_ptr, const int16_t *iscan, uint16_t *eob_ptr, int *satd_ptr, int64_t *dist_ptr, int64_t *sse_ptr";
+  specialize qw/av2_highbd_hadamard_16x16_quantize_fp_yrd avx2/;
+
   add_proto qw/void av2_highbd_fwht4x4/, "const int16_t *input, tran_low_t *output, int stride";
-  specialize qw/av2_highbd_fwht4x4 neon/;
+  specialize qw/av2_highbd_fwht4x4 avx2 neon/;
 
   # End av2_high encoder functions
 
@@ -309,10 +319,20 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/av2_wedge_sign_from_residuals sse2 avx2 neon/;
   add_proto qw/void av2_wedge_compute_delta_squares/, "int16_t *d, const int16_t *a, const int16_t *b, int N";
   specialize qw/av2_wedge_compute_delta_squares sse2 avx2/;
+  add_proto qw/int64_t av2_wedge_init_delta_squares/, "int16_t *ds, const int16_t *r1, const int16_t *d, int N, int bd";
+  specialize qw/av2_wedge_init_delta_squares avx2/;
+  add_proto qw/void av2_wedge_headroom_sse/, "const int16_t *residual1, const int16_t *diff10, int pels, int64_t *sse";
+  specialize qw/av2_wedge_headroom_sse avx2/;
+  add_proto qw/int64_t av2_wedge_pixel_weights/, "const int16_t *residual1, const int16_t *diff10, int pels, int shift, int16_t *s_buf, int64_t *sum_p0";
+  specialize qw/av2_wedge_pixel_weights avx2/;
+  add_proto qw/void av2_wedge_mask_dot/, "const int16_t *s_buf, const uint8_t *const *masks, int pels, int64_t *sum_p0_masks";
+  specialize qw/av2_wedge_mask_dot avx2/;
 
   # hash
   add_proto qw/uint32_t av2_get_crc32c_value/, "void *crc_calculator, uint8_t *p, size_t length";
   specialize qw/av2_get_crc32c_value sse4_2 neon/;
+  add_proto qw/void av2_combine_block_hashes/, "void *crc_calculator, const uint32_t *top, const uint32_t *bottom, uint32_t *dst, int width, int sub_size";
+  specialize qw/av2_combine_block_hashes sse4_2 neon/;
   add_proto qw/uint64_t av2_tx_cache_hash/, "const int16_t *residual, int stride, int tx_w, int tx_h, int qindex, int txb_skip_ctx, int dc_sign_ctx";
   specialize qw/av2_tx_cache_hash sse4_2 neon/;
 
@@ -374,6 +394,8 @@ if ($opts{config} !~ /libs-x86-win32-vs.*/) {
   specialize qw/gdf_inference_unit avx2 neon/;
   add_proto qw/void gdf_compensation_unit/, "uint16_t* rec_pnt, const int rec_stride, int16_t* err_pnt, const int err_stride, const int err_shift, const int scale, const int pxl_max, const int blk_height, const int blk_width";
   specialize qw/gdf_compensation_unit avx2 neon/;
+  add_proto qw/void gdf_compensation_sse_unit/, "const uint16_t* rec_pnt, const int rec_stride, const uint16_t* org_pnt, const int org_stride, const int16_t* err_pnt, const int err_stride, const int err_shift, const int pxl_max, const int blk_height, const int blk_width, int64_t* sse, int64_t* rec_error";
+  specialize qw/gdf_compensation_sse_unit avx2/;
 
 add_proto qw/void refinemv_highbd_pad_mc_border/, "const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int x0, int y0, int b_w, int b_h, const ReferenceArea *ref_area";
 specialize qw/refinemv_highbd_pad_mc_border avx2/;
@@ -424,21 +446,27 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/ccso_derive_src_block avx2/;
 
   # WienerNS filter stats accumulation
-  add_proto qw/void av2_accumulate_wienerns_correlation/, "double *A_base, double *b_base, const int16_t *buf, int16_t y, int num_feat";
-  specialize qw/av2_accumulate_wienerns_correlation sse4_1 avx2/;
-
   # WienerNS per-restoration-unit statistics
   add_proto qw/int64_t av2_compute_stats_for_wienerns_filter/, "const uint16_t *dgd_hbd, const uint16_t *src_hbd, const RestorationTileLimits *limits, int dgd_stride, int src_stride, const RestorationUnitInfo *rui, int bit_depth, double *A, double *b, int *num_pixels_in_class, const WienernsFilterParameters *nsfilter_params, int num_classes";
   specialize qw/av2_compute_stats_for_wienerns_filter neon/;
+
+  add_proto qw/void av2_wienerns_stats_batch/, "int64_t *A, const int16_t *feat, int feat_stride, int n, int dim";
+  specialize qw/av2_wienerns_stats_batch sse4_1 avx2/;
+
+  add_proto qw/void av2_wienerns_gather_features_1x16/, "int16_t *feat, int feat_stride, const uint16_t *dgd, const uint16_t *luma, const struct WienernsGatherTaps *taps";
+  specialize qw/av2_wienerns_gather_features_1x16 avx2/;
 }
 
 # WARPED_MOTION / GLOBAL_MOTION functions
 
 add_proto qw/void av2_highbd_warp_affine/, "const int32_t *mat, const uint16_t *ref, int width, int height, int stride, uint16_t *pred, int p_col, int p_row, int p_width, int p_height, int p_stride, int subsampling_x, int subsampling_y, int bd, ConvolveParams *conv_params, int16_t alpha, int16_t beta, int16_t gamma, int16_t delta";
-specialize qw/av2_highbd_warp_affine sse4_1 avx2 neon/;
+specialize qw/av2_highbd_warp_affine sse4_1 avx2 avx512 neon/;
 
 add_proto qw/void av2_ext_highbd_warp_affine/, "const int32_t *mat, const uint16_t *ref, int width, int height, int stride, uint16_t *pred, int p_col, int p_row, int p_width, int p_height, int p_stride, int subsampling_x, int subsampling_y, int bd, ConvolveParams *conv_params, int use_warp_bd_box, PadBlock *warp_bd_box";
 specialize qw/av2_ext_highbd_warp_affine sse4_1 neon/;
+
+add_proto qw/void av2_ext_highbd_warp_affine_scaled/, "const int32_t *mat, const uint16_t *ref, int width, int height, int stride, uint16_t *pred, int p_col, int p_row, int p_width, int p_height, int p_stride, int subsampling_x, int subsampling_y, int bd, ConvolveParams *conv_params, const struct scale_factors *sf, int use_warp_bd_box, PadBlock *warp_bd_box";
+specialize qw/av2_ext_highbd_warp_affine_scaled sse2/;
 
 # CONVOLVE_ROUND/COMPOUND_ROUND functions
 
@@ -452,10 +480,10 @@ add_proto qw/void av2_highbd_cwp_convolve_2d_copy/, "const uint16_t *src, int sr
 add_proto qw/void av2_highbd_convolve_2d_scale/, "const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w, int h, const InterpFilterParams *filter_params_x, const InterpFilterParams *filter_params_y, const int subpel_x_qn, const int x_step_qn, const int subpel_y_qn, const int y_step_qn, ConvolveParams *conv_params, int bd";
 
 specialize qw/av2_highbd_cwp_convolve_2d sse4_1 avx2 neon/;
-specialize qw/av2_highbd_cwp_convolve_x sse4_1 avx2 neon/;
+specialize qw/av2_highbd_cwp_convolve_x sse4_1 avx2 avx512 neon/;
 specialize qw/av2_highbd_cwp_convolve_y sse4_1 avx2 neon/;
-specialize qw/av2_highbd_cwp_convolve_2d_copy sse4_1 avx2 neon/;
-specialize qw/av2_highbd_convolve_2d_sr ssse3 avx2 neon/;
+specialize qw/av2_highbd_cwp_convolve_2d_copy sse4_1 avx2 avx512 neon/;
+specialize qw/av2_highbd_convolve_2d_sr ssse3 avx2 avx512 neon/;
 specialize qw/av2_highbd_convolve_x_sr ssse3 avx2 avx512 neon/;
 specialize qw/av2_highbd_convolve_y_sr ssse3 avx2 avx512 neon/;
 specialize qw/av2_highbd_convolve_2d_scale sse4_1/;

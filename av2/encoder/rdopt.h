@@ -88,6 +88,9 @@ void av2_rd_pick_intra_mode_sb(const struct AV2_COMP *cpi, ThreadData *td,
  * \param[in]    ctx            Structure to hold snapshot of coding context
                                 during the mode picking process
  * \param[in]    best_rd_so_far Best RD seen for this block so far
+ * \param[in]    skip_inter_modes_by_none_part Skip the inter modes selected by
+                                is_intermode_selected() (speed feature
+                                prune_inter_modes_by_none_part)
  *
  * Nothing is returned. Instead, the MB_MODE_INFO struct inside x
  * is modified to store information about the best mode computed
@@ -98,12 +101,15 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
                                struct TileDataEnc *tile_data,
                                struct macroblock *x, struct RD_STATS *rd_cost,
                                BLOCK_SIZE bsize, PICK_MODE_CONTEXT *ctx,
-                               int64_t best_rd_so_far);
+                               int64_t best_rd_so_far,
+                               bool skip_inter_modes_by_none_part);
 
-void av2_rd_pick_inter_mode_sb_seg_skip(
-    const struct AV2_COMP *cpi, struct TileDataEnc *tile_data,
-    struct macroblock *x, int mi_row, int mi_col, struct RD_STATS *rd_cost,
-    BLOCK_SIZE bsize, PICK_MODE_CONTEXT *ctx, int64_t best_rd_so_far);
+void av2_rd_pick_inter_mode_sb_seg_skip(const struct AV2_COMP *cpi,
+                                        struct macroblock *x, int mi_row,
+                                        int mi_col, struct RD_STATS *rd_cost,
+                                        BLOCK_SIZE bsize,
+                                        PICK_MODE_CONTEXT *ctx,
+                                        int64_t best_rd_so_far);
 
 // Internal function, shared by rdopt.c and mcomp.c
 // Calculate the rate cost of directly signaling a warp model
@@ -116,45 +122,8 @@ int av2_cost_model_param(const MB_MODE_INFO *mbmi, const ModeCosts *mode_costs,
                          int step_size, int max_coded_index,
                          WarpedMotionParams *base_params);
 
-// TODO(any): The defs below could potentially be moved to rdopt_utils.h instead
-// because they are not the main rdopt functions.
-/*!\cond */
-// The best edge strength seen in the block, as well as the best x and y
-// components of edge strength seen.
-typedef struct {
-  uint16_t magnitude;
-  uint16_t x;
-  uint16_t y;
-} EdgeInfo;
-/*!\endcond */
-
-/** Returns an integer indicating the strength of the edge.
- * 0 means no edge found, 556 is the strength of a solid black/white edge,
- * and the number may range higher if the signal is even stronger (e.g., on a
- * corner). high_bd is a bool indicating the source should be treated
- * as a 16-bit array. bd is the bit depth.
- */
-EdgeInfo av2_edge_exists(const uint16_t *src, int src_stride, int w, int h,
-                         int bd);
-
-/** Applies a Gaussian blur with sigma = 1.3. Used by av2_edge_exists and
- * tests.
- */
-void av2_gaussian_blur(const uint16_t *src, int src_stride, int w, int h,
-                       uint16_t *dst, int bd);
-
-/*!\cond */
-/* Applies standard 3x3 Sobel matrix. */
-typedef struct {
-  int16_t x;
-  int16_t y;
-} sobel_xy;
-/*!\endcond */
-
-sobel_xy av2_sobel(const uint16_t *input, int stride, int i, int j);
-
 void av2_inter_mode_data_init(struct TileDataEnc *tile_data);
-void av2_inter_mode_data_fit(TileDataEnc *tile_data, int rdmult);
+void av2_inter_mode_data_fit(TileDataEnc *tile_data);
 
 static INLINE int av2_encoder_get_relative_dist(int a, int b) {
   assert(a >= 0 && b >= 0);
@@ -203,7 +172,6 @@ static INLINE void av2_copy_usable_ref_mv_stack_and_weight(
   }
 }
 
-#define PRUNE_SINGLE_REFS 0
 static INLINE int prune_ref_by_selective_ref_frame(
     const AV2_COMP *const cpi, const MACROBLOCK *const x,
     const MV_REFERENCE_FRAME *const ref_frame) {
@@ -283,8 +251,7 @@ static INLINE int prune_ref_by_selective_ref_frame(
           if (AVMMIN(dir_refrank0[d0], dir_refrank1[d1]) > 3) return 1;
         }
       } else {
-        if (dir_refrank0[d0] > INTER_REFS_PER_FRAME - PRUNE_SINGLE_REFS - 1)
-          return 1;
+        if (dir_refrank0[d0] > INTER_REFS_PER_FRAME - 1) return 1;
       }
       break;
     case 2:
@@ -295,8 +262,7 @@ static INLINE int prune_ref_by_selective_ref_frame(
           if (AVMMIN(dir_refrank0[d0], dir_refrank1[d1]) > 2) return 1;
         }
       } else {
-        if (dir_refrank0[d0] > INTER_REFS_PER_FRAME - PRUNE_SINGLE_REFS - 2)
-          return 1;
+        if (dir_refrank0[d0] > INTER_REFS_PER_FRAME - 2) return 1;
       }
       break;
     case 3:
@@ -308,8 +274,7 @@ static INLINE int prune_ref_by_selective_ref_frame(
           if (AVMMIN(dir_refrank0[d0], dir_refrank1[d1]) > 1) return 1;
         }
       } else {
-        if (dir_refrank0[d0] > INTER_REFS_PER_FRAME - PRUNE_SINGLE_REFS - 3)
-          return 1;
+        if (dir_refrank0[d0] > INTER_REFS_PER_FRAME - 3) return 1;
       }
       break;
   }
@@ -405,6 +370,22 @@ static INLINE bool enable_warp_search_in_winner_mode(
     const INTER_MODE_SPEED_FEATURES *inter_sf) {
   return (inter_sf->enable_six_param_warp_in_winner_mode ||
           inter_sf->enable_four_param_warp_in_winner_mode);
+}
+
+// Check if any motion mode search is deferred to winner mode.
+static INLINE bool enable_motion_mode_search_in_winner_mode(
+    const INTER_MODE_SPEED_FEATURES *inter_sf) {
+  return (enable_warp_search_in_winner_mode(inter_sf) ||
+          inter_sf->enable_warp_inter_intra_in_winner ||
+          inter_sf->enable_interintra_in_winner_mode);
+}
+
+// 8-bit-equivalent qindex: strips the bit-depth offset so the threshold
+// below matches the command-line --qp regardless of input bit depth.
+static AVM_INLINE int get_qindex_8bit_equiv(int base_qindex, int bit_depth) {
+  const int qindex_8b = base_qindex - (bit_depth - AVM_BITS_8) * MAXQ_OFFSET;
+  assert(qindex_8b >= 0);
+  return qindex_8b;
 }
 
 #ifdef __cplusplus

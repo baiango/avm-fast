@@ -603,14 +603,6 @@ static AVM_FORCE_INLINE void decide_states_q1_neon_impl(
   }
 }
 
-void av2_decide_states_q1_neon(const struct tcq_node_t *prev,
-                               const struct tcq_rate_t *rd,
-                               const struct prequant_t *pq, int limits,
-                               int try_eob, int64_t rdmult,
-                               struct tcq_node_t *decision) {
-  decide_states_q1_neon_impl(prev, rd, pq, limits, try_eob, rdmult, decision);
-}
-
 // General-path transition competition. Computes zero/even/odd RD costs in
 // paired 64-bit lanes and resolves each destination with the exact scalar
 // update order; uninitialized states are written once rather than seeded via
@@ -1007,7 +999,7 @@ void trellis_first_pos(const tcq_param_t *p, int scan_pos, tcq_ctx_t *tcq_ctx,
   tran_low_t orig_qIdx =
       (tran_low_t)(((int64_t)abs(tcoeff[blk_pos]) * quant[scan_pos != 0]) >>
                    shift);
-  pqData.orig_qIdx = orig_qIdx;
+  pqData.orig_qIdx = (int16_t)orig_qIdx;
 
   av2_pre_quant(tcoeff[blk_pos], &pqData, quant, tempdqv, log_scale, scan_pos);
 
@@ -1617,7 +1609,7 @@ static AVM_FORCE_INLINE void tcq_diag_q1_step(
   tcq_node_t *decision = &trellis[sp << TCQ_N_STATES_LOG];
   tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
   prequant_t pqData;
-  pqData.orig_qIdx = orig_q;
+  pqData.orig_qIdx = (int16_t)orig_q;
   tcq_coeff_ctx_t coeff_ctx;
   tcq_get_coeff_ctx(tcq_ctx, cur_col, &coeff_ctx);
   coeff_ctx.coef_eob = get_lower_levels_ctx_eob(p->bwl, p->txb_height, sp);
@@ -1946,7 +1938,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
 
           prequant_t pqData;
-          pqData.orig_qIdx = orig_q[k];
+          pqData.orig_qIdx = (int16_t)orig_q[k];
 
           // Get coeff contexts
           tcq_coeff_ctx_t coeff_ctx;
@@ -2092,7 +2084,7 @@ void av2_trellis_loop_diagonal_st8_c(const tcq_param_t *p, int scan_hi,
           tcq_node_t *prev_decision = &decision[TCQ_N_STATES];
 
           prequant_t pqData;
-          pqData.orig_qIdx = orig_q[k];
+          pqData.orig_qIdx = (int16_t)orig_q[k];
 
           // Get coeff contexts
           tcq_coeff_ctx_t coeff_ctx;
@@ -2468,6 +2460,7 @@ int av2_trellis_quant(const struct AV2_COMP *cpi, MACROBLOCK *x, int plane,
             : 0));
   int64_t rdmult = av2_compute_rdmult_for_plane(
       x->rdmult, plane_rd_mult[is_inter][plane_type], xd->bd, rshift);
+  rdmult = av2_scale_resized_txb_rdmult(cpi, rdmult);
 
   int si = eob - 1;
   // populate trellis

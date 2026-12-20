@@ -192,30 +192,57 @@ static uint64_t highbd_get_sse_batch(const uint16_t *a, int a_stride,
 #endif
 }
 
+int64_t avm_highbd_get_sse_right_edge(const uint16_t *a, int a_stride,
+                                      const uint16_t *b, int b_stride,
+                                      int width, int row_start, int row_end) {
+  const int dw = width % 16;
+  if (dw == 0 || row_end <= row_start) return 0;
+  return (uint32_t)highbd_get_sse_batch(
+      &a[row_start * a_stride + width - dw], a_stride,
+      &b[row_start * b_stride + width - dw], b_stride, dw,
+      row_end - row_start);
+}
+
+int64_t avm_highbd_get_sse_bottom_edge(const uint16_t *a, int a_stride,
+                                       const uint16_t *b, int b_stride,
+                                       int height, int col_start, int col_end) {
+  const int dh = height % 16;
+  if (dh == 0 || col_end <= col_start) return 0;
+  return (uint32_t)highbd_get_sse_batch(
+      &a[(height - dh) * a_stride + col_start], a_stride,
+      &b[(height - dh) * b_stride + col_start], b_stride,
+      col_end - col_start, dh);
+}
+
+int64_t avm_highbd_get_sse_edges(const uint16_t *a, int a_stride,
+                                 const uint16_t *b, int b_stride, int width,
+                                 int height) {
+  return avm_highbd_get_sse_right_edge(a, a_stride, b, b_stride, width, 0,
+                                       height) +
+         avm_highbd_get_sse_bottom_edge(a, a_stride, b, b_stride, height, 0,
+                                        width - width % 16);
+}
+
+int64_t avm_highbd_get_sse_block_rows(const uint16_t *a, int a_stride,
+                                      const uint16_t *b, int b_stride,
+                                      int width, int row16_start,
+                                      int row16_end) {
+  if (row16_end <= row16_start) return 0;
+  const int w16 = (width / 16) * 16;
+  if (w16 <= 0) return 0;
+  const uint16_t *pa = a + row16_start * 16 * a_stride;
+  const uint16_t *pb = b + row16_start * 16 * b_stride;
+  return (int64_t)highbd_get_sse_batch(
+      pa, a_stride, pb, b_stride, w16, (row16_end - row16_start) * 16);
+}
+
+
 static int64_t highbd_get_sse(const uint16_t *a, int a_stride,
                               const uint16_t *b, int b_stride, int width,
                               int height) {
-  int64_t total_sse = 0;
-  const int dw = width % 16;
-  const int dh = height % 16;
-  if (dw > 0) {
-    // Keep the per-strip uint32 conversion of the old variance helper.
-    total_sse +=
-        (uint32_t)highbd_get_sse_batch(&a[width - dw], a_stride,
-                                       &b[width - dw], b_stride, dw, height);
-  }
-  if (dh > 0) {
-    total_sse += (uint32_t)highbd_get_sse_batch(
-        &a[(height - dh) * a_stride], a_stride,
-        &b[(height - dh) * b_stride], b_stride, width - dw, dh);
-  }
-  const int w16 = width - dw;
-  const int h16 = height - dh;
-  if (w16 > 0 && h16 > 0) {
-    total_sse += (int64_t)highbd_get_sse_batch(a, a_stride, b, b_stride, w16,
-                                               h16);
-  }
-  return total_sse;
+  return avm_highbd_get_sse_edges(a, a_stride, b, b_stride, width, height) +
+         avm_highbd_get_sse_block_rows(a, a_stride, b, b_stride, width, 0,
+                                       height / 16);
 }
 
 uint64_t avm_highbd_get_y_var(const YV12_BUFFER_CONFIG *a, int hstart,

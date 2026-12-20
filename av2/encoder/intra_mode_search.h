@@ -90,7 +90,6 @@ typedef struct IntraModeSearchState {
   int64_t dist_uvs;           /*!< \brief Distortion of the uv_mode's recon */
   int skip_uvs;               /*!< \brief Whether the uv txfm is skippable */
   UV_PREDICTION_MODE mode_uv; /*!< \brief The best uv mode */
-  PALETTE_MODE_INFO pmi_uv;   /*!< \brief Color map if mode_uv is palette */
   int8_t uv_angle_delta;      /*!< \brief Angle delta if mode_uv directional */
   int uv_mode_idx;            /*!< \brief UV mode Index */
   /**@}*/
@@ -120,6 +119,29 @@ typedef struct {
    * to each chroma intra mode in av2_handle_intra_mode().
    */
   int64_t dist_info[LUMA_MODE_COUNT];
+  /*!
+   * Explicit CfL alpha of the block's first chroma search, reused by its later
+   * searches (sf 'reuse_uv_cfl_search').
+   */
+  bool cfl_alpha_stored;
+  /*! Alpha index of the stored explicit CfL alpha. */
+  uint8_t cfl_alpha_idx;
+  /*! Joint sign of the stored explicit CfL alpha. */
+  int8_t cfl_alpha_signs;
+  /*! Rate of the stored explicit CfL alpha. */
+  int cfl_alpha_rate;
+  /*!
+   * Best MHCCP direction of the block's first chroma search, the only one its
+   * later searches evaluate (sf 'reuse_uv_cfl_search' >= 2).
+   */
+  bool mhccp_dir_stored;
+  /*! The stored MHCCP direction. */
+  uint8_t mhccp_dir;
+  /*!
+   * Smallest chroma RD of the chroma searches so far in this DPCM / FSC loop
+   * (sf 'uv_search_rd_bound_alpha16'); INT64_MAX before the first one.
+   */
+  int64_t min_uv_rd;
 } ModeRDInfoUV;
 
 /*!\brief Get mode cost for chroma channels.
@@ -359,6 +381,24 @@ void av2_count_colors_highbd(const uint16_t *src, int stride, int rows,
 bool prune_intra_y_mode(int64_t this_model_rd, int64_t *best_model_rd,
                         int64_t top_intra_model_rd[], int prune_top,
                         int lossless, uint8_t use_dpcm_y);
+
+/*! \brief Returns the cached intra mode info if intra mode cache reuse is
+ * active and the cached mode is an intra mode, or NULL otherwise.
+ *
+ * The reuse is active when the speed feature
+ * intra_sf.reuse_intra_mode_cache_on_revisit is on and the ERP mode reuse flag
+ * REUSE_INTRA_MODE_IN_INTERFRAME_FLAG is set. The flag alone does not depend
+ * on the speed, and it is set on intra frames too.
+ */
+static AVM_INLINE const MB_MODE_INFO *get_reusable_intra_mode_cache(
+    const MACROBLOCK *x, bool reuse_intra_mode_cache_on_revisit) {
+  if (!reuse_intra_mode_cache_on_revisit) return NULL;
+  if (!should_reuse_mode(x, REUSE_INTRA_MODE_IN_INTERFRAME_FLAG)) return NULL;
+  const MB_MODE_INFO *const cached_mode = x->inter_mode_cache[0];
+  return (cached_mode != NULL && !is_inter_mode(cached_mode->mode))
+             ? cached_mode
+             : NULL;
+}
 
 #ifdef __cplusplus
 }  // extern "C"

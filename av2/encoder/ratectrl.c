@@ -88,14 +88,29 @@ static int arfgf_ld_high_motion_minq_12[QINDEX_RANGE];
 static int inter_minq_12[QINDEX_RANGE];
 static int rtc_minq_12[QINDEX_RANGE];
 
-static int gf_high = 2400;
+static int gf_high = 4000;
 static int gf_low = 300;
 #ifdef STRICT_RC
 static int kf_high = 3200;
 #else
-static int kf_high = 5000;
+static int kf_high = 7000;
 #endif
 static int kf_low = 400;
+
+// Resolution-aware cap-constrained AVM_CQ high-motion ARF minq LUTs.
+static int cq_cap_arfgf_hm_minq_8[2][QINDEX_RANGE];
+static int cq_cap_arfgf_hm_minq_10[2][QINDEX_RANGE];
+static int cq_cap_arfgf_hm_minq_12[2][QINDEX_RANGE];
+
+#define ASSIGN_CQ_CAP_ARF_HM_TABLE(bit_depth, out_ptr, res_gt1)            \
+  do {                                                                     \
+    switch (bit_depth) {                                                   \
+      case AVM_BITS_8: out_ptr = cq_cap_arfgf_hm_minq_8[res_gt1]; break;   \
+      case AVM_BITS_10: out_ptr = cq_cap_arfgf_hm_minq_10[res_gt1]; break; \
+      case AVM_BITS_12: out_ptr = cq_cap_arfgf_hm_minq_12[res_gt1]; break; \
+      default: assert(0); out_ptr = NULL;                                  \
+    }                                                                      \
+  } while (0)
 
 // How many times less pixels there are to encode given the current scaling.
 // Temporary replacement for rcf_mult and rate_thresh_mult.
@@ -108,17 +123,21 @@ static double resize_rate_factor(const FrameDimensionCfg *const frm_dim_cfg,
 // formulaic approach to facilitate easier adjustment of the Q tables.
 // The formulae were derived from computing a 3rd order polynomial best
 // fit to the original data (after plotting real maxq vs minq (not q index))
-static int get_minq_index(double maxq, double x3, double x2, double x1,
+static int get_minq_index(int qi, double maxq, double x3, double x2, double x1,
                           avm_bit_depth_t bit_depth) {
-  const double minqtarget = AVMMIN(((x3 * maxq + x2) * maxq + x1) * maxq, maxq);
-
-  // Special case handling to deal with lossless mode
-  if (minqtarget <= 1.0) return 0;
-
-  return av2_find_qindex(minqtarget, bit_depth, 0,
-                         bit_depth == AVM_BITS_8    ? QINDEX_RANGE_8_BITS - 1
+  if (qi == 0) return 0;
+  // Clamp polynomial evaluation domain to AV1's max unitary Q (228.5) so the
+  // cubic fit does not diverge to ratio >= 1.0 across AV2's extended Q range
+  // (up to 960.0), which would otherwise collapse KF/ARF boost at high Q.
+  const double eval_q = AVMMIN(maxq, 228.5);
+  const double ratio = AVMMIN((x3 * eval_q + x2) * eval_q + x1, 1.0);
+  const double minqtarget = ratio * maxq;
+  const int max_qindex = bit_depth == AVM_BITS_8    ? QINDEX_RANGE_8_BITS - 1
                          : bit_depth == AVM_BITS_10 ? QINDEX_RANGE_10_BITS - 1
-                                                    : QINDEX_RANGE - 1);
+                                                    : QINDEX_RANGE - 1;
+  // Search strictly monotonic lossy range [1, max_qindex] so lossy frames do
+  // not snap to lossless qi=0 (whose q(0)=1.0 is non-monotonic vs q(1..16)).
+  return av2_find_qindex(minqtarget, bit_depth, 1, max_qindex);
 }
 
 static void init_minq_luts(int *kf_low_m, int *kf_high_m, int *arfgf_low,
@@ -133,21 +152,36 @@ static void init_minq_luts(int *kf_low_m, int *kf_high_m, int *arfgf_low,
        i++) {
     const double maxq = av2_convert_qindex_to_q(i, bit_depth);
     kf_low_m[i] =
-        get_minq_index(maxq, 0.000001 * 4, -0.0004 * 2, 0.15, bit_depth);
+        get_minq_index(i, maxq, 0.000001 * 4, -0.0004 * 2, 0.15, bit_depth);
     kf_high_m[i] =
-        get_minq_index(maxq, 0.0000021 * 4, -0.00125 * 2, 0.45, bit_depth);
+        get_minq_index(i, maxq, 0.0000021 * 4, -0.00125 * 2, 0.45, bit_depth);
     arfgf_low[i] =
-        get_minq_index(maxq, 0.0000015 * 4, -0.0009 * 2, 0.30, bit_depth);
+        get_minq_index(i, maxq, 0.0000015 * 4, -0.0009 * 2, 0.30, bit_depth);
     arfgf_high[i] =
-        get_minq_index(maxq, 0.0000021 * 4, -0.00125 * 2, 0.55, bit_depth);
+        get_minq_index(i, maxq, 0.0000021 * 4, -0.00125 * 2, 0.55, bit_depth);
     arfgf_ld_low[i] =
-        get_minq_index(maxq, 0.0000015 * 4, -0.0009 * 2, 0.35, bit_depth);
+        get_minq_index(i, maxq, 0.0000015 * 4, -0.0009 * 2, 0.35, bit_depth);
     arfgf_ld_high[i] =
-        get_minq_index(maxq, 0.0000021 * 4, -0.00125 * 2, 0.65, bit_depth);
+        get_minq_index(i, maxq, 0.0000021 * 4, -0.00125 * 2, 0.65, bit_depth);
     inter[i] =
-        get_minq_index(maxq, 0.00000271 * 4, -0.00113 * 2, 0.90, bit_depth);
+        get_minq_index(i, maxq, 0.00000271 * 4, -0.00113 * 2, 0.90, bit_depth);
     rtc[i] =
-        get_minq_index(maxq, 0.00000271 * 4, -0.00113 * 2, 0.70, bit_depth);
+        get_minq_index(i, maxq, 0.00000271 * 4, -0.00113 * 2, 0.70, bit_depth);
+  }
+}
+
+static void init_cq_cap_arf_hm_minq_luts(int tbl[2][QINDEX_RANGE],
+                                         avm_bit_depth_t bit_depth) {
+  static const double hm_x1[2] = { 0.6050, 0.6250 };
+  const int nq = bit_depth == AVM_BITS_8    ? QINDEX_RANGE_8_BITS
+                 : bit_depth == AVM_BITS_10 ? QINDEX_RANGE_10_BITS
+                                            : QINDEX_RANGE;
+  for (int res = 0; res < 2; ++res) {
+    for (int i = 0; i < nq; ++i) {
+      const double maxq = av2_convert_qindex_to_q(i, bit_depth);
+      tbl[res][i] = get_minq_index(i, maxq, 0.0000021 * 4, -0.00125 * 2,
+                                   hm_x1[res], bit_depth);
+    }
   }
 }
 
@@ -164,6 +198,9 @@ void av2_rc_init_minq_luts(void) {
                  arfgf_low_motion_minq_12, arfgf_high_motion_minq_12,
                  arfgf_ld_low_motion_minq_12, arfgf_ld_high_motion_minq_12,
                  inter_minq_12, rtc_minq_12, AVM_BITS_12);
+  init_cq_cap_arf_hm_minq_luts(cq_cap_arfgf_hm_minq_8, AVM_BITS_8);
+  init_cq_cap_arf_hm_minq_luts(cq_cap_arfgf_hm_minq_10, AVM_BITS_10);
+  init_cq_cap_arf_hm_minq_luts(cq_cap_arfgf_hm_minq_12, AVM_BITS_12);
 }
 
 // These functions use formulaic calculations to make playing with the
@@ -211,8 +248,8 @@ int av2_estimate_bits_at_q(FRAME_TYPE frame_type, int q, int mbs,
                            const int is_screen_content_type) {
   const int bpm = (int)(av2_rc_bits_per_mb(frame_type, q, correction_factor,
                                            bit_depth, is_screen_content_type));
-  return AVMMAX(FRAME_OVERHEAD_BITS,
-                (int)((uint64_t)bpm * mbs) >> BPER_MB_NORMBITS);
+  const uint64_t est_bits = ((uint64_t)bpm * mbs) >> BPER_MB_NORMBITS;
+  return AVMMAX(FRAME_OVERHEAD_BITS, (int)AVMMIN(est_bits, (uint64_t)INT_MAX));
 }
 
 int av2_rc_clamp_pframe_target_size(const AV2_COMP *const cpi, int target,
@@ -324,6 +361,16 @@ void av2_rc_init(const AV2EncoderConfig *oxcf, RATE_CONTROL *rc) {
   rc->this_key_frame_forced = 0;
   rc->next_key_frame_forced = 0;
 
+  rc->high_source_sad = 0;
+  rc->lt_ref_disp_order = -1;
+  rc->avg_source_sad = 0;
+  rc->prev_avg_source_sad = 0;
+  rc->frame_source_sad = 0;
+  rc->rc_1_frame = 0;
+  rc->rc_2_frame = 0;
+  rc->q_1_frame = 0;
+  rc->q_2_frame = 0;
+
   rc->frames_till_gf_update_due = 0;
   rc->ni_frames = 0;
 
@@ -335,15 +382,26 @@ void av2_rc_init(const AV2EncoderConfig *oxcf, RATE_CONTROL *rc) {
     rc->rate_correction_factors[i] = 0.7;
   }
   rc->rate_correction_factors[KF_STD] = 1.0;
+  for (i = 0; i <= MAX_ARF_LAYERS; ++i) {
+    rc->pyr_rate_correction_factors[i] = (i == 0) ? 1.0 : 0.7;
+    rc->pyr_rcf_initialized[i] = 0;
+    rc->scene_layer_bits_avg[i] = 0.0;
+    rc->scene_layer_count[i] = 0;
+  }
   rc->min_gf_interval = oxcf->gf_cfg.min_gf_interval;
   rc->max_gf_interval = oxcf->gf_cfg.max_gf_interval;
   if (rc->min_gf_interval == 0)
     rc->min_gf_interval = av2_rc_get_default_min_gf_interval(
         oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height,
         oxcf->input_cfg.init_framerate);
-  if (rc->max_gf_interval == 0)
+  if (rc->max_gf_interval == 0) {
     rc->max_gf_interval = av2_rc_get_default_max_gf_interval(
         oxcf->input_cfg.init_framerate, rc->min_gf_interval);
+    if (rc_cfg->mode == AVM_VBR || rc_cfg->mode == AVM_CQ) {
+      rc->max_gf_interval =
+          AVMMIN(rc->max_gf_interval, AVMMAX(16, rc->min_gf_interval));
+    }
+  }
   rc->baseline_gf_interval = (rc->min_gf_interval + rc->max_gf_interval) / 2;
   rc->avg_frame_low_motion = 0;
 
@@ -351,6 +409,7 @@ void av2_rc_init(const AV2EncoderConfig *oxcf, RATE_CONTROL *rc) {
   rc->resize_avg_qp = 0;
   rc->resize_buffer_underflow = 0;
   rc->resize_count = 0;
+  rc->unresized_base_qindex = 0;
 }
 
 int av2_rc_drop_frame(AV2_COMP *cpi) {
@@ -394,7 +453,83 @@ static int adjust_q_cbr(const AV2_COMP *cpi, int q, int active_worst_quality) {
   const AV2_COMMON *const cm = &cpi->common;
   const GF_GROUP *const gf_group = &cpi->gf_group;
   const int level = gf_group->layer_depth[gf_group->index];
-  const int max_delta = 16;
+  // Flag to indicate previous frame has overshoot, and buffer level for
+  // current frame is low (less than half of optimal). For such inter frames,
+  // if frame_source_sad is non-trivial, relax max_delta_up and bypass the
+  // oscillation clamp below so Q can increase rapidly.
+  const bool is_cbr_bru_frame = cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled;
+  // Suppress the +120 low-buffer overshoot jump on screen aq-mode=3 scene cuts
+  // (where av2_encodedframe_overshoot_cbr() already blends Q toward 160) and
+  // on whole-frame skips or positive-buffer >=75%-skip BRU frames.
+  const bool suppress_bru_overshoot =
+      (cpi->sf.rt_sf.rtc_enable_bru && cpi->is_screen_content_type &&
+       cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+       cpi->sf.rt_sf.overshoot_detection_cbr == FAST_DETECTION_MAXQ &&
+       rc->high_source_sad) ||
+      (is_cbr_bru_frame && cpi->is_screen_content_type &&
+       cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+       (cm->bru.frame_inactive_flag ||
+        (rc->buffer_level > 0 && cm->bru.total_units > 0 &&
+         cm->bru.blocks_skipped * 4 >= cm->bru.total_units * 3)));
+  const bool overshoot_buffer_low =
+      !suppress_bru_overshoot &&
+      (rc->rc_1_frame == -1 && rc->frame_source_sad > 1000 &&
+       rc->buffer_level < (rc->optimal_buffer_level >> 1) &&
+       rc->frames_since_key > 4);
+  // Scale maximum Q decrease with previous frame Q so Q drops more gradually
+  // at low Q indices, avoiding sudden bit spikes. For non-screen content,
+  // allow a larger max_delta_down and a moderate max_delta_up on low-buffer
+  // overshoot so Q can adapt faster after the keyframe without over-clamping.
+  int max_delta_down;
+  int max_delta_up;
+  if (cpi->is_screen_content_type) {
+    max_delta_up = overshoot_buffer_low ? 120 : 16;
+    // Keep whole-frame BRU skips on the gentler mid-cycle Q clamp, while
+    // routing >720p partial-BRU frames to the faster else-branch Q step-down.
+    const bool bru_keep_cr_adj =
+        is_cbr_bru_frame && cm->bru.frame_inactive_flag && !rc->high_source_sad;
+    const bool bru_partial_gt_720p =
+        is_cbr_bru_frame && !cm->bru.frame_inactive_flag &&
+        cm->bru.blocks_skipped > 0 && cm->width * cm->height > 1280 * 720 &&
+        !rc->high_source_sad;
+    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ && !bru_partial_gt_720p &&
+        (cpi->cyclic_refresh->apply_cyclic_refresh || bru_keep_cr_adj)) {
+      const int bd_q_offset = ((int)cm->seq_params.bit_depth - 8) * 24;
+      // For static screen type content limit the Q drop till the start of the
+      // next refresh cycle (including the first frame after a scene change,
+      // where sb_index == last_sb_index == 0 starts the initial cycle).
+      // On high-Q whole-frame BRU skips (frame_inactive_flag), allow the normal
+      // step-down rate so Q can recover after post-scene-cut spikes without
+      // overshooting low-Q static slides.
+      const bool high_q_bru_skip = is_cbr_bru_frame &&
+                                   cm->bru.frame_inactive_flag &&
+                                   rc->q_1_frame >= 140 + bd_q_offset;
+      if (!high_q_bru_skip &&
+          ((is_cbr_bru_frame && cm->bru.frame_inactive_flag) ||
+           cpi->cyclic_refresh->sb_index > cpi->cyclic_refresh->last_sb_index ||
+           (rc->frames_since_key > 1 &&
+            cpi->cyclic_refresh->counter_encode_maxq_scene_change == 0))) {
+        max_delta_down = (rc->q_1_frame > 120 + bd_q_offset)
+                             ? clamp(rc->q_1_frame / 16, 1, 12)
+                             : clamp(rc->q_1_frame / 32, 1, 8);
+      } else {
+        max_delta_down = clamp(rc->q_1_frame / 8, 1, 16);
+      }
+      // Link max_delta_up to max_delta_down and buffer status.
+      if (rc->buffer_level > rc->optimal_buffer_level) {
+        max_delta_up = AVMMAX(4, max_delta_down);
+      } else if (!overshoot_buffer_low) {
+        max_delta_up = AVMMAX(8, max_delta_down);
+      }
+    } else {
+      max_delta_down = cm->width * cm->height <= 1280 * 720
+                           ? clamp(rc->q_1_frame / 32, 1, 4)
+                           : clamp(rc->q_1_frame / 8, 1, 16);
+    }
+  } else {
+    max_delta_down = clamp(rc->q_1_frame / 4, 1, 32);
+    max_delta_up = overshoot_buffer_low ? 48 : 16;
+  }
   const int change_avg_frame_bandwidth =
       abs(rc->avg_frame_bandwidth - rc->prev_avg_frame_bandwidth) >
       0.1 * (rc->avg_frame_bandwidth);
@@ -404,21 +539,81 @@ static int adjust_q_cbr(const AV2_COMP *cpi, int q, int active_worst_quality) {
       cm->prev_frame &&
       (cm->width != cm->prev_frame->width ||
        cm->height != cm->prev_frame->height || change_avg_frame_bandwidth);
+  if (cpi->is_screen_content_type && q < 8) {
+    const int mbs = av2_get_MBs(cm->width, cm->height);
+    const int target_bits_per_mb =
+        (int)(((uint64_t)rc->this_frame_target << BPER_MB_NORMBITS) / mbs);
+    const int q_min = 8 - AVMMAX(0, target_bits_per_mb - 2400) / 600;
+    q = AVMMAX(q, q_min);
+  }
   // Apply some control/clamp to QP under certain conditions.
   if (cm->current_frame.frame_type != KEY_FRAME && rc->frames_since_key > 1 &&
-      !change_target_bits_mb &&
+      rc->q_1_frame > 0 && rc->q_2_frame > 0 && !change_target_bits_mb &&
       (!cpi->oxcf.rc_cfg.gf_cbr_boost_pct || (level > 1))) {
-    // Make sure q is between oscillating Qs to prevent resonance.
-    if (rc->rc_1_frame * rc->rc_2_frame == -1 &&
-        rc->q_1_frame != rc->q_2_frame) {
-      q = clamp(q, AVMMIN(rc->q_1_frame, rc->q_2_frame),
-                AVMMAX(rc->q_1_frame, rc->q_2_frame));
+    const bool bypass_lowres_qclamp =
+        cpi->oxcf.mode == REALTIME && !cpi->is_screen_content_type &&
+        cm->width * cm->height < 640 * 360 &&
+        rc->buffer_level > (rc->optimal_buffer_level >> 2);
+    // If in the previous two frames we have seen both overshoot and undershoot
+    // clamp Q between the two.
+    if (!bypass_lowres_qclamp && rc->rc_1_frame * rc->rc_2_frame == -1 &&
+        rc->q_1_frame != rc->q_2_frame && !overshoot_buffer_low) {
+      int qclamp = clamp(q, AVMMIN(rc->q_1_frame, rc->q_2_frame),
+                         AVMMAX(rc->q_1_frame, rc->q_2_frame));
+      // If the previous frame had overshoot and the current q needs to
+      // increase above the clamped value, reduce the clamp for faster reaction
+      // to overshoot.
+      if (rc->rc_1_frame == -1 && q > qclamp && rc->frames_since_key > 10)
+        q = (q + qclamp) >> 1;
+      else
+        q = qclamp;
+    }
+    // Adjust Q based on source content change from scene detection.
+    if (cpi->sf.rt_sf.check_scene_detection && rc->prev_avg_source_sad > 0 &&
+        rc->frames_since_key > 10 && rc->frame_source_sad > 0) {
+      const int bit_depth = cm->seq_params.bit_depth;
+      const double delta =
+          (double)rc->avg_source_sad / (double)rc->prev_avg_source_sad - 1.0;
+      // Push Q downwards if content change is decreasing and buffer level
+      // is stable (at least 1/4-optimal level), so not overshooting. Do so
+      // only for high Q to avoid excess overshoot.
+      // Else reduce decrease in Q from previous frame if content change is
+      // increasing and buffer is below max (so not undershooting).
+      if (delta < 0.0 && rc->buffer_level > (rc->optimal_buffer_level >> 2) &&
+          q > (rc->worst_quality >> 1)) {
+        const double q_adj_factor = 1.0 + 0.5 * tanh(4.0 * delta);
+        const double q_val = av2_convert_qindex_to_q(q, bit_depth);
+        q += av2_compute_qdelta(rc, q_val, q_val * q_adj_factor, bit_depth);
+      } else if (rc->q_1_frame - q > 0 && delta > 0.1 &&
+                 rc->buffer_level < AVMMIN(rc->maximum_buffer_size,
+                                           rc->optimal_buffer_level << 1)) {
+        q = (3 * q + rc->q_1_frame) >> 2;
+      }
+    }
+    // For non-screen content in the early frames after a keyframe, allow Q to
+    // step down faster after an overshoot when motion is low and non-zero, and
+    // not recovering from a high-SAD scene cut.
+    if (rc->avg_source_sad > 0 && rc->frame_source_sad < 10000 &&
+        rc->avg_source_sad < 15000 && rc->rc_1_frame == -1 &&
+        rc->frames_since_key < 60 && !cpi->is_screen_content_type) {
+      q -= 16;
+    }
+    // Gentle adjustment to Q when cyclic refresh was active on previous frame
+    // and blocks were refreshed, and no scene cut or high motion, and buffer
+    // level is healthy.
+    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+        !cpi->is_screen_content_type && rc->frames_since_key > 10 &&
+        (cpi->cyclic_refresh->actual_num_seg1_blocks > 0 ||
+         cpi->cyclic_refresh->actual_num_seg2_blocks > 0) &&
+        rc->buffer_level > (rc->optimal_buffer_level >> 1) &&
+        rc->rc_1_frame != -1 && q < rc->q_1_frame) {
+      q = (3 * q + rc->q_1_frame) >> 2;
     }
     // Limit the decrease in Q from previous frame.
-    if (rc->q_1_frame - q > max_delta) q = rc->q_1_frame - max_delta;
-    if (rc->buffer_level > (rc->optimal_buffer_level >> 3) &&
-        q - rc->q_1_frame > max_delta)
-      q = rc->q_1_frame + max_delta;
+    if (rc->q_1_frame - q > max_delta_down) q = rc->q_1_frame - max_delta_down;
+    // Limit the increase in Q from previous frame.
+    else if (q - rc->q_1_frame > max_delta_up)
+      q = rc->q_1_frame + max_delta_up;
   }
   // For single spatial layer: if resolution has increased push q closer
   // to the active_worst to avoid excess overshoot.
@@ -436,14 +631,69 @@ static const RATE_FACTOR_LEVEL rate_factor_levels[FRAME_UPDATE_TYPES] = {
   INTER_NORMAL,  // OVERLAY_UPDATE
   INTER_NORMAL,  // INTNL_OVERLAY_UPDATE
   GF_ARF_LOW,    // INTNL_ARF_UPDATE
-  GF_ARF_STD,    // KFFLT_UPDATE
+  KF_STD,        // KFFLT_UPDATE
   INTER_NORMAL,  // KFFLT_OVERLAY_UPDATE
+  INTER_NORMAL,  // FWD_KF_OVERLAY_UPDATE
+  INTER_NORMAL,  // FWD_KF_SUCCESSOR_UPDATE
 };
 
-static RATE_FACTOR_LEVEL get_rate_factor_level(const GF_GROUP *const gf_group) {
-  const FRAME_UPDATE_TYPE update_type = gf_group->update_type[gf_group->index];
+static RATE_FACTOR_LEVEL get_rate_factor_level_idx(
+    const GF_GROUP *const gf_group, int gf_index) {
+  const FRAME_UPDATE_TYPE update_type = gf_group->update_type[gf_index];
   assert(update_type < FRAME_UPDATE_TYPES);
   return rate_factor_levels[update_type];
+}
+
+static RATE_FACTOR_LEVEL get_rate_factor_level(const GF_GROUP *const gf_group) {
+  return get_rate_factor_level_idx(gf_group, gf_group->index);
+}
+
+static double get_rate_correction_factor_idx(const AV2_COMP *cpi, int width,
+                                             int height, int gf_index) {
+  const RATE_CONTROL *const rc = &cpi->rc;
+  const GF_GROUP *const gf_group = &cpi->gf_group;
+  const int level = gf_group->layer_depth[gf_index];
+  double rcf;
+
+  if (cpi->common.current_frame.frame_type == KEY_FRAME) {
+    rcf = rc->rate_correction_factors[KF_STD];
+  } else if (is_stat_consumption_stage(cpi)) {
+    const RATE_FACTOR_LEVEL rf_lvl =
+        get_rate_factor_level_idx(&cpi->gf_group, gf_index);
+    const int arf_layer = AVMMIN(level, MAX_ARF_LAYERS);
+    if (rf_lvl != KF_STD && arf_layer >= 1 && arf_layer <= MAX_ARF_LAYERS) {
+      if (rc->pyr_rcf_initialized[arf_layer]) {
+        rcf = rc->pyr_rate_correction_factors[arf_layer];
+      } else {
+        // Conservative hierarchical cold-start prior from nearest initialized
+        // parent layer so deeper layers do not severely under-predict on
+        // frame 1.
+        int parent = -1;
+        for (int p = arf_layer - 1; p >= 1; --p) {
+          if (rc->pyr_rcf_initialized[p]) {
+            parent = p;
+            break;
+          }
+        }
+        if (parent >= 1) {
+          rcf = AVMMAX(0.35, rc->pyr_rate_correction_factors[parent] *
+                                 pow(0.85, (double)(arf_layer - parent)));
+        } else {
+          rcf = rc->rate_correction_factors[rf_lvl];
+        }
+      }
+    } else {
+      rcf = rc->rate_correction_factors[rf_lvl];
+    }
+  } else {
+    if (level <= 1 && (cpi->oxcf.rc_cfg.mode != AVM_CBR ||
+                       cpi->oxcf.rc_cfg.gf_cbr_boost_pct > 20))
+      rcf = rc->rate_correction_factors[GF_ARF_STD];
+    else
+      rcf = rc->rate_correction_factors[INTER_NORMAL];
+  }
+  rcf *= resize_rate_factor(&cpi->oxcf.frm_dim_cfg, width, height);
+  return fclamp(rcf, MIN_BPB_FACTOR, MAX_BPB_FACTOR);
 }
 
 /*!\brief Gets a rate vs Q correction factor
@@ -461,25 +711,8 @@ static RATE_FACTOR_LEVEL get_rate_factor_level(const GF_GROUP *const gf_group) {
  */
 static double get_rate_correction_factor(const AV2_COMP *cpi, int width,
                                          int height) {
-  const RATE_CONTROL *const rc = &cpi->rc;
-  const GF_GROUP *const gf_group = &cpi->gf_group;
-  const int level = gf_group->layer_depth[gf_group->index];
-  double rcf;
-
-  if (cpi->common.current_frame.frame_type == KEY_FRAME) {
-    rcf = rc->rate_correction_factors[KF_STD];
-  } else if (is_stat_consumption_stage(cpi)) {
-    const RATE_FACTOR_LEVEL rf_lvl = get_rate_factor_level(&cpi->gf_group);
-    rcf = rc->rate_correction_factors[rf_lvl];
-  } else {
-    if (level <= 1 && (cpi->oxcf.rc_cfg.mode != AVM_CBR ||
-                       cpi->oxcf.rc_cfg.gf_cbr_boost_pct > 20))
-      rcf = rc->rate_correction_factors[GF_ARF_STD];
-    else
-      rcf = rc->rate_correction_factors[INTER_NORMAL];
-  }
-  rcf *= resize_rate_factor(&cpi->oxcf.frm_dim_cfg, width, height);
-  return fclamp(rcf, MIN_BPB_FACTOR, MAX_BPB_FACTOR);
+  return get_rate_correction_factor_idx(cpi, width, height,
+                                        cpi->gf_group.index);
 }
 
 /*!\brief Sets a rate vs Q correction factor
@@ -510,9 +743,16 @@ static void set_rate_correction_factor(AV2_COMP *cpi, double factor, int width,
 
   if (cpi->common.current_frame.frame_type == KEY_FRAME) {
     rc->rate_correction_factors[KF_STD] = factor;
+    rc->pyr_rate_correction_factors[0] = factor;
+    rc->pyr_rcf_initialized[0] = 1;
   } else if (is_stat_consumption_stage(cpi)) {
     const RATE_FACTOR_LEVEL rf_lvl = get_rate_factor_level(&cpi->gf_group);
     rc->rate_correction_factors[rf_lvl] = factor;
+    const int arf_layer = AVMMIN(level, MAX_ARF_LAYERS);
+    if (rf_lvl != KF_STD && arf_layer >= 1 && arf_layer <= MAX_ARF_LAYERS) {
+      rc->pyr_rate_correction_factors[arf_layer] = factor;
+      rc->pyr_rcf_initialized[arf_layer] = 1;
+    }
   } else {
     if (level <= 1 && (cpi->oxcf.rc_cfg.mode != AVM_CBR ||
                        cpi->oxcf.rc_cfg.gf_cbr_boost_pct > 20))
@@ -522,10 +762,26 @@ static void set_rate_correction_factor(AV2_COMP *cpi, double factor, int width,
   }
 }
 
+// On BRU frames, at least half (or all) of the superblocks are skipped via
+// BRU_INACTIVE_SB. Allow elevated post-scene-change rate_correction_factor
+// values to relax down to half of the single-frame equilibrium at rc_qindex
+// so Q can step down normally, without collapsing to MIN_BPB_FACTOR and
+// triggering large bit spikes when full-frame refinement resumes.
+static double get_cbr_bru_min_bpb_factor(const AV2_COMP *cpi, int rc_qindex,
+                                         int mbs) {
+  const int target_bits_per_mb =
+      (int)(((uint64_t)cpi->rc.this_frame_target << BPER_MB_NORMBITS) /
+            AVMMAX(mbs, 1));
+  const double q_val =
+      av2_convert_qindex_to_q(rc_qindex, cpi->common.seq_params.bit_depth);
+  const int enumerator = cpi->is_screen_content_type ? 375000 : 750000;
+  return AVMMAX(MIN_BPB_FACTOR, 0.50 * target_bits_per_mb * q_val / enumerator);
+}
+
 void av2_rc_update_rate_correction_factors(AV2_COMP *cpi, int width,
                                            int height) {
   const AV2_COMMON *const cm = &cpi->common;
-  int correction_factor = 100;
+  double correction_factor = 1.0;
   double rate_correction_factor =
       get_rate_correction_factor(cpi, width, height);
   double adjustment_limit;
@@ -536,62 +792,95 @@ void av2_rc_update_rate_correction_factors(AV2_COMP *cpi, int width,
   // Do not update the rate factors for arf overlay frames.
   if (cpi->rc.is_src_frame_alt_ref) return;
 
+  // Don't update rate correction factors here on scene changes as
+  // it is already reset in av2_encodedframe_overshoot_cbr(),
+  // but reset variables related to previous frame q and size.
+  if (cpi->sf.rt_sf.overshoot_detection_cbr == FAST_DETECTION_MAXQ &&
+      cpi->rc.high_source_sad && !frame_is_intra_only(cm)) {
+    cpi->rc.q_2_frame = cm->quant_params.base_qindex;
+    cpi->rc.q_1_frame = cm->quant_params.base_qindex;
+    cpi->rc.rc_2_frame = 0;
+    cpi->rc.rc_1_frame = 0;
+    return;
+  }
+
   // Clear down mmx registers to allow floating point in what follows
   avm_clear_system_state();
 
+  const bool is_cbr_bru_frame = cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled;
+  const int rc_qindex = (is_cbr_bru_frame && cm->bru.frame_inactive_flag)
+                            ? cpi->rc.unresized_base_qindex
+                            : cm->quant_params.base_qindex;
+
   // Work out how big we would have expected the frame to be at this Q given
   // the current correction factor.
-  // Stay in double to avoid int overflow when values are large
   if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ && cpi->common.seg.enabled) {
     projected_size_based_on_q =
         av2_cyclic_refresh_estimate_bits_at_q(cpi, rate_correction_factor);
   } else {
     projected_size_based_on_q = av2_estimate_bits_at_q(
-        cm->current_frame.frame_type, cm->quant_params.base_qindex, MBs,
-        rate_correction_factor, cm->seq_params.bit_depth,
-        cpi->is_screen_content_type);
+        cm->current_frame.frame_type, rc_qindex, MBs, rate_correction_factor,
+        cm->seq_params.bit_depth, cpi->is_screen_content_type);
   }
-  // Work out a size correction factor.
+  // Work out a size correction factor in floating point (avoiding integer
+  // truncation bias) and clamp lower bound to 0.25 like libaom.
   if (projected_size_based_on_q > FRAME_OVERHEAD_BITS)
-    correction_factor = (int)((100 * (int64_t)cpi->rc.projected_frame_size) /
-                              projected_size_based_on_q);
+    correction_factor = (double)cpi->rc.projected_frame_size /
+                        (double)projected_size_based_on_q;
+  correction_factor = AVMMAX(correction_factor, 0.25);
 
-  // More heavily damped adjustment used if we have been oscillating either side
-  // of target.
-  if (correction_factor > 0) {
-    adjustment_limit =
-        0.25 + 0.5 * AVMMIN(1, fabs(log10(0.01 * correction_factor)));
-  } else {
-    adjustment_limit = 0.75;
+  double min_bpb_factor = MIN_BPB_FACTOR;
+  if (is_cbr_bru_frame && correction_factor < 1.0) {
+    min_bpb_factor = get_cbr_bru_min_bpb_factor(cpi, rc_qindex, MBs);
+    if (rate_correction_factor <= min_bpb_factor) {
+      correction_factor = 1.0;
+    }
   }
 
   cpi->rc.q_2_frame = cpi->rc.q_1_frame;
-  cpi->rc.q_1_frame = cm->quant_params.base_qindex;
+  cpi->rc.q_1_frame = rc_qindex;
   cpi->rc.rc_2_frame = cpi->rc.rc_1_frame;
-  if (correction_factor > 110)
+  if (correction_factor > 1.1)
     cpi->rc.rc_1_frame = -1;
-  else if (correction_factor < 90)
+  else if (correction_factor < 0.9 && !is_cbr_bru_frame)
     cpi->rc.rc_1_frame = 1;
   else
     cpi->rc.rc_1_frame = 0;
 
-  if (correction_factor > 102) {
-    // We are not already at the worst allowable quality
-    correction_factor =
-        (int)(100 + ((correction_factor - 100) * adjustment_limit));
-    rate_correction_factor = (rate_correction_factor * correction_factor) / 100;
-    // Keep rate_correction_factor within limits
+  // Decide how heavily to dampen the adjustment (libaom symmetric formula).
+  if (correction_factor > 0.0) {
+    if (cpi->is_screen_content_type) {
+      adjustment_limit =
+          0.25 + 0.5 * AVMMIN(0.5, fabs(log10(correction_factor)));
+    } else {
+      adjustment_limit =
+          0.25 + 0.75 * AVMMIN(0.5, fabs(log10(correction_factor)));
+    }
+  } else {
+    adjustment_limit = 0.75;
+  }
+
+  if (correction_factor > 1.01) {
+    // We are not already at the worst allowable quality.
+    // Dampen upward rate-correction jumps during cyclic-refresh bursts on
+    // non-screen content so base Q does not overreact and hoard buffer.
+    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+        cpi->cyclic_refresh->apply_cyclic_refresh &&
+        !cpi->is_screen_content_type && cpi->rc.frames_since_key > 1) {
+      adjustment_limit = AVMMIN(0.25, adjustment_limit);
+    }
+    correction_factor = 1.0 + ((correction_factor - 1.0) * adjustment_limit);
+    rate_correction_factor *= correction_factor;
     if (rate_correction_factor > MAX_BPB_FACTOR)
       rate_correction_factor = MAX_BPB_FACTOR;
-  } else if (correction_factor < 99) {
-    // We are not already at the best allowable quality
-    correction_factor =
-        (int)(100 - ((100 - correction_factor) * adjustment_limit));
-    rate_correction_factor = (rate_correction_factor * correction_factor) / 100;
-
-    // Keep rate_correction_factor within limits
-    if (rate_correction_factor < MIN_BPB_FACTOR)
-      rate_correction_factor = MIN_BPB_FACTOR;
+  } else if (correction_factor < 0.99) {
+    // Symmetric reciprocal damping matching libaom.
+    correction_factor = 1.0 / correction_factor;
+    correction_factor = 1.0 + ((correction_factor - 1.0) * adjustment_limit);
+    correction_factor = 1.0 / correction_factor;
+    rate_correction_factor *= correction_factor;
+    if (rate_correction_factor < min_bpb_factor)
+      rate_correction_factor = min_bpb_factor;
   }
 
   set_rate_correction_factor(cpi, rate_correction_factor, width, height);
@@ -634,6 +923,13 @@ static int find_closest_qindex_by_rate(int desired_bits_per_mb,
 
   // Find 'qindex' based on 'desired_bits_per_mb'.
   assert(best_qindex <= worst_qindex);
+  // Handle non-monotonic qindex=0 (lossless) separately before binary search.
+  if (best_qindex == 0 && worst_qindex > 0) {
+    const int q1_bpm =
+        get_bits_per_mb(cpi, use_cyclic_refresh, correction_factor, 1);
+    if (desired_bits_per_mb > q1_bpm) return 0;
+    best_qindex = 1;
+  }
   int low = best_qindex;
   int high = worst_qindex;
   int last_mid = -1;
@@ -687,12 +983,13 @@ static int find_closest_qindex_by_rate(int desired_bits_per_mb,
   return (curr_bit_diff <= prev_bit_diff) ? curr_q : prev_q;
 }
 
-int av2_rc_regulate_q(const AV2_COMP *cpi, int target_bits_per_frame,
-                      int active_best_quality, int active_worst_quality,
-                      int width, int height) {
+static int rc_regulate_q_for_idx(const AV2_COMP *cpi, int target_bits_per_frame,
+                                 int active_best_quality,
+                                 int active_worst_quality, int width,
+                                 int height, int gf_index) {
   const int MBs = av2_get_MBs(width, height);
   const double correction_factor =
-      get_rate_correction_factor(cpi, width, height);
+      get_rate_correction_factor_idx(cpi, width, height, gf_index);
   const int target_bits_per_mb =
       (int)(((uint64_t)target_bits_per_frame << BPER_MB_NORMBITS) / MBs);
 
@@ -703,6 +1000,14 @@ int av2_rc_regulate_q(const AV2_COMP *cpi, int target_bits_per_frame,
     return adjust_q_cbr(cpi, q, active_worst_quality);
 
   return q;
+}
+
+int av2_rc_regulate_q(const AV2_COMP *cpi, int target_bits_per_frame,
+                      int active_best_quality, int active_worst_quality,
+                      int width, int height) {
+  return rc_regulate_q_for_idx(cpi, target_bits_per_frame, active_best_quality,
+                               active_worst_quality, width, height,
+                               cpi->gf_group.index);
 }
 
 static int get_active_quality(int q, int gfu_boost, int low, int high,
@@ -810,10 +1115,19 @@ static int calc_active_worst_quality_no_stats_cbr(const AV2_COMP *cpi) {
                    ? AVMMIN(rc->avg_frame_qindex[INTER_FRAME],
                             rc->avg_frame_qindex[KEY_FRAME])
                    : rc->avg_frame_qindex[INTER_FRAME];
-  active_worst_quality = AVMMIN(rc->worst_quality, ambient_qp * 5 / 4);
+  ambient_qp = AVMMIN(rc->worst_quality, ambient_qp);
+
   if (rc->buffer_level > rc->optimal_buffer_level) {
     // Adjust down.
-    int max_adjustment_down = (active_worst_quality - rc->best_quality) / 2;
+    int max_adjustment_down;
+    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+        cpi->is_screen_content_type) {
+      active_worst_quality = AVMMIN(rc->worst_quality, ambient_qp);
+      max_adjustment_down = AVMMIN(4, active_worst_quality / 16);
+    } else {
+      active_worst_quality = AVMMIN(rc->worst_quality, ambient_qp * 5 / 4);
+      max_adjustment_down = active_worst_quality / 3;
+    }
     if (max_adjustment_down) {
       buff_lvl_step = ((rc->maximum_buffer_size - rc->optimal_buffer_level) /
                        max_adjustment_down);
@@ -823,17 +1137,26 @@ static int calc_active_worst_quality_no_stats_cbr(const AV2_COMP *cpi) {
       active_worst_quality -= adjustment;
     }
   } else if (rc->buffer_level > critical_level) {
-    // Adjust up from ambient Q.
+    // Adjust up from ambient Q towards worst_quality as buffer drains from
+    // optimal_buffer_level to critical_level.
     if (critical_level) {
       buff_lvl_step = (rc->optimal_buffer_level - critical_level);
       if (buff_lvl_step) {
-        int max_adjustment_up =
-            AVMMIN(32, (rc->worst_quality - ambient_qp) / 2);
-        adjustment = (int)(max_adjustment_up *
+        adjustment = (int)((rc->worst_quality - ambient_qp) *
                            (rc->optimal_buffer_level - rc->buffer_level) /
                            buff_lvl_step);
       }
+      if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ &&
+          cpi->cyclic_refresh->apply_cyclic_refresh &&
+          (cpi->cyclic_refresh->actual_num_seg1_blocks > 0 ||
+           cpi->cyclic_refresh->actual_num_seg2_blocks > 0) &&
+          rc->frames_since_key > 4 &&
+          rc->buffer_level > (rc->optimal_buffer_level >> 1)) {
+        adjustment >>= 1;
+      }
       active_worst_quality = ambient_qp + adjustment;
+    } else {
+      active_worst_quality = rc->worst_quality;
     }
   } else {
     // Set to worst_quality if buffer is below critical level.
@@ -948,9 +1271,17 @@ static int rc_pick_q_and_bounds_no_stats_cbr(const AV2_COMP *cpi, int width,
   assert(has_no_stats_stage(cpi));
   assert(cpi->oxcf.rc_cfg.mode == AVM_CBR);
 
+  // AV2 BRU disallows coded_lossless/all_lossless (base_qindex == 0). Keep the
+  // CBR quantizer floor at 1 whenever non-lossless CBR BRU is active.
+  int best_quality = rc->best_quality;
+  if (cpi->sf.rt_sf.rtc_enable_bru &&
+      !is_lossless_requested(&cpi->oxcf.rc_cfg) && rc->worst_quality >= 1) {
+    best_quality = AVMMAX(best_quality, 1);
+  }
+
   // Clip the active best and worst quality values to limits
   active_best_quality =
-      clamp(active_best_quality, rc->best_quality, rc->worst_quality);
+      clamp(active_best_quality, best_quality, rc->worst_quality);
   active_worst_quality =
       clamp(active_worst_quality, active_best_quality, rc->worst_quality);
 
@@ -972,6 +1303,9 @@ static int rc_pick_q_and_bounds_no_stats_cbr(const AV2_COMP *cpi, int width,
   // Special case code to try and match quality with forced key frames
   if (current_frame->frame_type == KEY_FRAME && rc->this_key_frame_forced) {
     q = rc->last_boosted_qindex;
+    if (cpi->sf.rt_sf.rtc_enable_bru) {
+      q = clamp(q, best_quality, rc->worst_quality);
+    }
   } else {
     q = av2_rc_regulate_q(cpi, rc->this_frame_target, active_best_quality,
                           active_worst_quality, width, height);
@@ -984,11 +1318,30 @@ static int rc_pick_q_and_bounds_no_stats_cbr(const AV2_COMP *cpi, int width,
     }
   }
 
-  assert(*top_index <= rc->worst_quality && *top_index >= rc->best_quality);
-  assert(*bottom_index <= rc->worst_quality &&
-         *bottom_index >= rc->best_quality);
-  assert(q <= rc->worst_quality && q >= rc->best_quality);
+  assert(*top_index <= rc->worst_quality && *top_index >= best_quality);
+  assert(*bottom_index <= rc->worst_quality && *bottom_index >= best_quality);
+  assert(q <= rc->worst_quality && q >= best_quality);
   return q;
+}
+
+int av2_rc_estimate_cbr_q(const AV2_COMP *cpi) {
+  int bottom_index = 0;
+  int top_index = 0;
+  return rc_pick_q_and_bounds_no_stats_cbr(
+      cpi, cpi->common.width, cpi->common.height, &bottom_index, &top_index);
+}
+
+void av2_rc_free_rtc_bru(RATE_CONTROL *rc) {
+  for (int i = 0; i < REF_FRAMES; ++i) {
+    avm_free(rc->rtc_bru.sb_q[i]);
+    rc->rtc_bru.sb_q[i] = NULL;
+  }
+  avm_free(rc->rtc_bru.cur_sb_q);
+  rc->rtc_bru.cur_sb_q = NULL;
+  rc->rtc_bru.sb_units = 0;
+  rc->rtc_bru.last_sc_base_q = 0;
+  rc->rtc_bru.dpb_sync_min_q = 0;
+  rc->rtc_bru.last_coded_disp = -1;
 }
 
 static int gf_group_pyramid_level(const GF_GROUP *gf_group, int gf_index) {
@@ -1099,6 +1452,147 @@ static int apply_tcq_qp_offset(const AV2_COMP *cpi, int qp_tcq) {
   }
   int max_qp = MAXQ_FOR_GIVEN_BIT_DEPTH(bit_depth);
   return clamp(qp_tcq + tcq_qp_offset_shift, 0, max_qp);
+}
+
+// Logarithmic base_qindex offsets for resize denominators d = 8..16:
+// round(-24 * log2(d / 8)), matching AV2's 24-steps-per-octave quantizer table
+// so Qstep(d) scales with 8 / d (matching full-resolution pixel area (d /
+// 8)^2).
+static const int kResizeQpOffset[SCALE_NUMERATOR + 1] = { 0,   -4,  -8,
+                                                          -11, -14, -17,
+                                                          -19, -22, -24 };
+
+// Q12 RDMULT scaling factors (4096 == 1.0) for resize denominators d = 8..16:
+// round(4096 * sqrt(8 / d) * 2^(-(kResizeQpOffset[d - 8] - dq_exact) / 12)),
+// cancelling integer qindex rounding residual in Qstep^2 while scaling RDMULT
+// by sqrt(8 / d) on spatially decimated frames to account for lower inter-pixel
+// correlation and avoid over-skipping detail covering (d / 8)^2 output pixels.
+static const int kResizeRdmultQ12[SCALE_NUMERATOR + 1] = { 4096, 3844, 3722,
+                                                           3488, 3337, 3249,
+                                                           3030, 3032, 2896 };
+
+int av2_get_resize_qp_offset(int resize_scale_denom) {
+  if (resize_scale_denom <= SCALE_NUMERATOR) return 0;
+  if (resize_scale_denom <= 2 * SCALE_NUMERATOR) {
+    return kResizeQpOffset[resize_scale_denom - SCALE_NUMERATOR];
+  }
+  const int d = AVMMIN(resize_scale_denom, RESIZE_DYN_MAX_DENOM);
+  const double area_ratio =
+      ((double)d * (double)d) / (double)(SCALE_NUMERATOR * SCALE_NUMERATOR);
+  return (int)rint(-12.0 * log2(area_ratio));
+}
+
+int av2_get_resize_qp_offset_hv(int resize_scale_denom_h,
+                                int resize_scale_denom_v) {
+  const int dh =
+      clamp(resize_scale_denom_h, SCALE_NUMERATOR, RESIZE_DYN_MAX_DENOM);
+  const int dv =
+      clamp(resize_scale_denom_v, SCALE_NUMERATOR, RESIZE_DYN_MAX_DENOM);
+  if (dh == dv) return av2_get_resize_qp_offset(dh);
+  const double area_ratio =
+      ((double)dh * (double)dv) / (double)(SCALE_NUMERATOR * SCALE_NUMERATOR);
+  return (int)rint(-12.0 * log2(area_ratio));
+}
+
+int av2_get_resize_rdmult_q12(int resize_scale_denom) {
+  if (resize_scale_denom <= SCALE_NUMERATOR) return 4096;
+  if (resize_scale_denom <= 2 * SCALE_NUMERATOR) {
+    return kResizeRdmultQ12[resize_scale_denom - SCALE_NUMERATOR];
+  }
+  const int d = AVMMIN(resize_scale_denom, RESIZE_DYN_MAX_DENOM);
+  const double area_ratio =
+      ((double)d * (double)d) / (double)(SCALE_NUMERATOR * SCALE_NUMERATOR);
+  const double dq_exact = -12.0 * log2(area_ratio);
+  const int dq_int = (int)rint(dq_exact);
+  const double s = pow(1.0 / area_ratio, 0.25) *
+                   pow(2.0, -((double)dq_int - dq_exact) / 12.0);
+  return clamp((int)rint(4096.0 * s), 2048, 4096);
+}
+
+int av2_get_resize_rdmult_q12_hv(int resize_scale_denom_h,
+                                 int resize_scale_denom_v) {
+  const int dh =
+      clamp(resize_scale_denom_h, SCALE_NUMERATOR, RESIZE_DYN_MAX_DENOM);
+  const int dv =
+      clamp(resize_scale_denom_v, SCALE_NUMERATOR, RESIZE_DYN_MAX_DENOM);
+  if (dh == dv) return av2_get_resize_rdmult_q12(dh);
+  const double area_ratio =
+      ((double)dh * (double)dv) / (double)(SCALE_NUMERATOR * SCALE_NUMERATOR);
+  const double dq_exact = -12.0 * log2(area_ratio);
+  const int dq_int = (int)rint(dq_exact);
+  const double s = pow(1.0 / area_ratio, 0.25) *
+                   pow(2.0, -((double)dq_int - dq_exact) / 12.0);
+  return clamp((int)rint(4096.0 * s), 2048, 4096);
+}
+
+// Adjust the coded frame's base_qindex when downscaled by
+// (SCALE_NUMERATOR / dh, SCALE_NUMERATOR / dv). Clamps lossy frames to >= 1 so
+// a negative offset never inadvertently triggers lossless coding (qindex == 0).
+static int apply_resize_qp_offset(const AV2_COMP *cpi, int q, int *bottom_index,
+                                  int *top_index) {
+  if (q == 0 || is_lossless_requested(&cpi->oxcf.rc_cfg)) return q;
+  const int dh = cpi->resize_scale_denom;
+  const int dv = cpi->resize_scale_denom_v;
+  if (dh <= SCALE_NUMERATOR && dv <= SCALE_NUMERATOR) return q;
+  int offset = av2_get_resize_qp_offset_hv(dh, dv);
+  if (is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode) &&
+      cpi->resize_dyn_base_qindex > 0) {
+    const int q8_base =
+        cpi->resize_dyn_base_qindex -
+        ((int)cpi->common.seq_params.bit_depth - AVM_BITS_8) * MAXQ_OFFSET;
+    // On anisotropic downscales (dh != dv), area-only QP scaling leaves the
+    // finer-resolution axis under-allocated relative to isotropic/native GOPs.
+    // On HD+ sources (matching the full-resolution axis quantizer step via
+    // -12 * log2(area_ratio) - 12 * log2(ar) = -24 * log2(max(dh, dv) / 8)),
+    // apply -12 * log2(ar); keep a gentler -6 * log2(ar) below HD. Taper
+    // linearly to 0 over q8_base in [210, 235] to prevent low-rate tail
+    // overshoots at coarse QPs.
+    if (dh != dv && q8_base < 235) {
+      const int dh_c = clamp(dh, SCALE_NUMERATOR, RESIZE_DYN_MAX_DENOM);
+      const int dv_c = clamp(dv, SCALE_NUMERATOR, RESIZE_DYN_MAX_DENOM);
+      const double ar = (double)AVMMAX(dh_c, dv_c) / (double)AVMMIN(dh_c, dv_c);
+      const double taper =
+          (q8_base > 210) ? 1.0 - AVMMIN((double)(q8_base - 210) / 25.0, 1.0)
+                          : 1.0;
+      const int orig_w = cpi->oxcf.frm_dim_cfg.width;
+      const int orig_h = cpi->oxcf.frm_dim_cfg.height;
+      const double ar_coeff =
+          ((size_t)orig_w * (size_t)orig_h >= 1920u * 1080u ||
+           AVMMAX(orig_w, orig_h) >= 1920)
+              ? 12.0
+              : 6.0;
+      offset += (int)rint(-ar_coeff * log2(ar) * taper);
+    }
+    if ((int)dh * (int)dv >= (SCALE_NUMERATOR + 3) * (SCALE_NUMERATOR + 3) &&
+        q8_base > 210) {
+      const double ramp = AVMMIN((double)(q8_base - 210) / 25.0, 1.0);
+      const double mod_weight =
+          (cpi->oxcf.gf_cfg.lag_in_frames == 0) ? 0.18 : 0.30;
+      offset = (int)rint((double)offset * (1.0 - mod_weight * ramp));
+    }
+    // On frame-wide high-motion downscaled subgops (mc_acr > 0.30, area
+    // reduction >= (10/8)^2), inter-prediction gain from reference frames is
+    // weak, so fixed pyramid QP offsets over-boost ARFs relative to leaf
+    // frames. Smoothly flatten the resize QP offset across pyramid layers
+    // while keeping keyframes largely protected.
+    if (cpi->resize_dyn_gf_mc_acr > 0.30 && (int)dh * (int)dv >= 100) {
+      const double tilt =
+          0.45 * AVMMIN((cpi->resize_dyn_gf_mc_acr - 0.30) / 0.30, 1.0);
+      const int is_kf = (cpi->common.current_frame.frame_type == KEY_FRAME);
+      const int ld = is_kf ? 0 : cpi->gf_group.layer_depth[cpi->gf_group.index];
+      const double w = (ld == 0)   ? -0.30
+                       : (ld == 1) ? -0.80
+                       : (ld == 2) ? -0.20
+                       : (ld == 3) ? 0.0
+                                   : 0.30;
+      offset = (int)rint((double)offset * (1.0 + w * tilt));
+    }
+  }
+  const int max_qp = MAXQ_FOR_GIVEN_BIT_DEPTH(cpi->common.seq_params.bit_depth);
+  q = clamp(q + offset, 1, max_qp);
+  if (bottom_index != NULL && *bottom_index > q) *bottom_index = q;
+  if (top_index != NULL && *top_index < q) *top_index = q;
+  return q;
 }
 
 /*!\brief Picks q and q bounds given non-CBR rate control params in \c cpi->rc.
@@ -1351,11 +1845,22 @@ static void get_intra_q_and_bounds(const AV2_COMP *cpi, int width, int height,
     int delta_qindex;
     int qindex;
 
-    qindex = rc->last_boosted_qindex;
-    last_boosted_q = av2_convert_qindex_to_q(qindex, bit_depth);
-    delta_qindex = av2_compute_qdelta(rc, last_boosted_q, last_boosted_q * 0.50,
-                                      bit_depth);
-    active_best_quality = AVMMAX(qindex + delta_qindex, rc->best_quality);
+    if (is_stat_consumption_stage_twopass(cpi) &&
+        cpi->twopass.last_kfgroup_zeromotion_pct >= STATIC_MOTION_THRESH) {
+      qindex = AVMMIN(rc->last_kf_qindex, rc->last_boosted_qindex);
+      active_best_quality = qindex;
+      last_boosted_q = av2_convert_qindex_to_q(qindex, bit_depth);
+      delta_qindex = av2_compute_qdelta(rc, last_boosted_q,
+                                        last_boosted_q * 1.25, bit_depth);
+      active_worst_quality =
+          AVMMIN(qindex + delta_qindex, active_worst_quality);
+    } else {
+      qindex = rc->last_boosted_qindex;
+      last_boosted_q = av2_convert_qindex_to_q(qindex, bit_depth);
+      delta_qindex = av2_compute_qdelta(rc, last_boosted_q,
+                                        last_boosted_q * 0.50, bit_depth);
+      active_best_quality = AVMMAX(qindex + delta_qindex, rc->best_quality);
+    }
   } else {
     // Not forced keyframe.
     double q_adj_factor = 1.0;
@@ -1368,9 +1873,19 @@ static void get_intra_q_and_bounds(const AV2_COMP *cpi, int width, int height,
       active_best_quality /= 2;
     }
 
+    if (is_stat_consumption_stage_twopass(cpi) &&
+        cpi->twopass.kf_zeromotion_pct >= STATIC_KF_GROUP_THRESH) {
+      active_best_quality /= 3;
+    }
+
     // Allow somewhat lower kf minq with small image formats.
     if ((width * height) <= (352 * 288)) {
       q_adj_factor -= 0.25;
+    }
+
+    // Make a further adjustment based on the kf zero motion measure.
+    if (is_stat_consumption_stage_twopass(cpi)) {
+      q_adj_factor += 0.05 - (0.001 * (double)cpi->twopass.kf_zeromotion_pct);
     }
 
     // Convert the adjustment factor to a qindex delta
@@ -1420,8 +1935,11 @@ static void adjust_active_best_and_worst_quality(const AV2_COMP *cpi,
   }
 #endif
 
-  // Modify active_best_quality for downscaled normal frames.
-  if (av2_frame_scaled(cm) && !frame_is_kf_gf_arf(cpi)) {
+  // Modify active_best_quality for downscaled normal frames in rate-regulated
+  // modes. Skip in AVM_Q mode so apply_resize_qp_offset() applies a consistent
+  // per-step offset directly to the unresized baseline qindex.
+  if (cpi->oxcf.rc_cfg.mode != AVM_Q && av2_frame_scaled(cm) &&
+      !frame_is_kf_gf_arf(cpi)) {
     int qdelta = av2_compute_qdelta_by_rate(
         rc, cm->current_frame.frame_type, active_best_quality, 2.0,
         cpi->is_screen_content_type, bit_depth);
@@ -1680,33 +2198,57 @@ int av2_rc_pick_q_and_bounds(const AV2_COMP *cpi, RATE_CONTROL *rc, int width,
   // TODO(sarahparker) merge no-stats vbr and altref q computation
   // with rc_pick_q_and_bounds().
   const GF_GROUP *gf_group = &cpi->gf_group;
+  // In AVM_Q mode, evaluate the baseline qindex using the unresized sequence
+  // dimensions so the base QP matches no-resize coding before applying the
+  // per-step resize QP offset below.
+  const int rc_width =
+      cpi->oxcf.rc_cfg.mode == AVM_Q ? cpi->oxcf.frm_dim_cfg.width : width;
+  const int rc_height =
+      cpi->oxcf.rc_cfg.mode == AVM_Q ? cpi->oxcf.frm_dim_cfg.height : height;
   if ((cpi->oxcf.rc_cfg.mode != AVM_Q ||
        gf_group->update_type[gf_index] == ARF_UPDATE ||
        gf_group->update_type[gf_index] == KFFLT_UPDATE) &&
       has_no_stats_stage(cpi)) {
     if (cpi->oxcf.rc_cfg.mode == AVM_CBR) {
-      q = rc_pick_q_and_bounds_no_stats_cbr(cpi, width, height, bottom_index,
-                                            top_index);
+      q = rc_pick_q_and_bounds_no_stats_cbr(cpi, rc_width, rc_height,
+                                            bottom_index, top_index);
 #if USE_UNRESTRICTED_Q_IN_CQ_MODE
     } else if (cpi->oxcf.rc_cfg.mode == AVM_CQ) {
-      q = rc_pick_q_and_bounds_no_stats_cq(cpi, width, height, bottom_index,
-                                           top_index);
+      q = rc_pick_q_and_bounds_no_stats_cq(cpi, rc_width, rc_height,
+                                           bottom_index, top_index);
 #endif  // USE_UNRESTRICTED_Q_IN_CQ_MODE
     } else {
-      q = rc_pick_q_and_bounds_no_stats(cpi, width, height, gf_index,
+      q = rc_pick_q_and_bounds_no_stats(cpi, rc_width, rc_height, gf_index,
                                         bottom_index, top_index);
     }
   } else {
-    q = rc_pick_q_and_bounds(cpi, width, height, gf_index, bottom_index,
+    q = rc_pick_q_and_bounds(cpi, rc_width, rc_height, gf_index, bottom_index,
                              top_index, &rc->level1_qp);
   }
 
+  // Save the unresized qindex for pyramid reference (level1_qp) and AVM_Q
+  // post-encode history before applying the current frame's resize QP offset.
   if (gf_group->update_type[gf_index] == ARF_UPDATE ||
       gf_group->update_type[gf_index] == KFFLT_UPDATE)
     rc->level1_qp = q;
+  rc->unresized_base_qindex = q;
   if ((cpi->common.bru.enabled && cpi->common.bru.frame_inactive_flag) ||
       cpi->common.bridge_frame_info.is_bridge_frame) {
     q = cpi->common.quant_params.base_qindex;
+  } else if (cpi->sf.rt_sf.rtc_enable_bru && cpi->common.bru.enabled &&
+             !cpi->common.bru.frame_inactive_flag &&
+             cpi->rc.rtc_bru.dpb_sync_min_q > 0) {
+    // Floor base_qindex on static DPB-slot sync frames to prev_slot's base_q
+    // so synced SBs copy via 0-MV skip without triggering extra Q re-refines.
+    const int sync_q = AVMMIN(cpi->rc.rtc_bru.dpb_sync_min_q,
+                              AVMMAX(cpi->rc.worst_quality, 1));
+    q = AVMMAX(q, sync_q);
+  } else if (width != cpi->oxcf.frm_dim_cfg.width ||
+             height != cpi->oxcf.frm_dim_cfg.height) {
+    // Only apply the resize QP offset when picking q for a downscaled frame
+    // (full-resolution queries such as temporal filtering or dynamic-resize
+    // scale selection pass frm_dim_cfg dimensions and receive unresized q).
+    q = apply_resize_qp_offset(cpi, q, bottom_index, top_index);
   }
   return q;
 }
@@ -1724,8 +2266,8 @@ void av2_rc_compute_frame_size_bounds(const AV2_COMP *cpi, int frame_target,
     const int tolerance = (int)AVMMAX(
         100, ((int64_t)cpi->sf.hl_sf.recode_tolerance * frame_target) / 100);
     *frame_under_shoot_limit = AVMMAX(frame_target - tolerance, 0);
-    *frame_over_shoot_limit =
-        AVMMIN(frame_target + tolerance, cpi->rc.max_frame_bandwidth);
+    *frame_over_shoot_limit = (int)AVMMIN((int64_t)frame_target + tolerance,
+                                          (int64_t)cpi->rc.max_frame_bandwidth);
   }
 }
 
@@ -1777,6 +2319,22 @@ void av2_rc_postencode_update(AV2_COMP *cpi, uint64_t bytes_used) {
       gf_group->update_type[gf_group->index] == INTNL_ARF_UPDATE;
 
   const int qindex = cm->quant_params.base_qindex;
+  // In AVM_Q mode, update ambient Q history with the unresized baseline qindex
+  // so downscaling the current frame does not shift future frames' base QPs.
+  // On 1-pass CBR BRU whole-frame inactive frames, base_qindex inherits the
+  // BRU reference's qindex, so advance RC history with the CBR-picked qindex.
+  const int rc_qindex =
+      (cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+       cm->bru.frame_inactive_flag)
+          ? rc->unresized_base_qindex
+          : ((cpi->oxcf.rc_cfg.mode == AVM_Q && av2_frame_scaled(cm) &&
+              rc->unresized_base_qindex > 0)
+                 ? rc->unresized_base_qindex
+                 : qindex);
+  // Reset per-frame resize denominator so pre-frame queries on the next frame
+  // default to no resize (SCALE_NUMERATOR).
+  cpi->resize_scale_denom = SCALE_NUMERATOR;
+  cpi->resize_scale_denom_v = SCALE_NUMERATOR;
 
   // Update rate control heuristics
   rc->projected_frame_size = (int)(bytes_used << 3);
@@ -1786,18 +2344,18 @@ void av2_rc_postencode_update(AV2_COMP *cpi, uint64_t bytes_used) {
 
   // Keep a record of last Q and ambient average Q.
   if (current_frame->frame_type == KEY_FRAME) {
-    rc->last_q[KEY_FRAME] = qindex;
+    rc->last_q[KEY_FRAME] = rc_qindex;
     rc->avg_frame_qindex[KEY_FRAME] =
-        ROUND_POWER_OF_TWO(3 * rc->avg_frame_qindex[KEY_FRAME] + qindex, 2);
+        ROUND_POWER_OF_TWO(3 * rc->avg_frame_qindex[KEY_FRAME] + rc_qindex, 2);
   } else {
     if (!rc->is_src_frame_alt_ref &&
         (((cpi->oxcf.mode == REALTIME && cpi->oxcf.gf_cfg.lag_in_frames == 0) ||
           !(level <= 1 || is_intrnl_arf)))) {
-      rc->last_q[INTER_FRAME] = qindex;
-      rc->avg_frame_qindex[INTER_FRAME] =
-          ROUND_POWER_OF_TWO(3 * rc->avg_frame_qindex[INTER_FRAME] + qindex, 2);
+      rc->last_q[INTER_FRAME] = rc_qindex;
+      rc->avg_frame_qindex[INTER_FRAME] = ROUND_POWER_OF_TWO(
+          3 * rc->avg_frame_qindex[INTER_FRAME] + rc_qindex, 2);
       rc->ni_frames++;
-      rc->tot_q += av2_convert_qindex_to_q(qindex, cm->seq_params.bit_depth);
+      rc->tot_q += av2_convert_qindex_to_q(rc_qindex, cm->seq_params.bit_depth);
       rc->avg_q = rc->tot_q / rc->ni_frames;
     }
   }
@@ -1807,12 +2365,13 @@ void av2_rc_postencode_update(AV2_COMP *cpi, uint64_t bytes_used) {
   // If all mbs in this group are skipped only update if the Q value is
   // better than that already stored.
   // This is used to help set quality in forced key frames to reduce popping
-  if ((qindex < rc->last_boosted_qindex) ||
-      (current_frame->frame_type == KEY_FRAME) ||
-      (!rc->constrained_gf_group && (level <= 1 || is_intrnl_arf))) {
-    rc->last_boosted_qindex = qindex;
+  if ((current_frame->frame_type == KEY_FRAME) ||
+      (!rc->is_src_frame_alt_ref &&
+       ((rc_qindex < rc->last_boosted_qindex) ||
+        (!rc->constrained_gf_group && (level <= 1 || is_intrnl_arf))))) {
+    rc->last_boosted_qindex = rc_qindex;
   }
-  if (current_frame->frame_type == KEY_FRAME) rc->last_kf_qindex = qindex;
+  if (current_frame->frame_type == KEY_FRAME) rc->last_kf_qindex = rc_qindex;
 
   update_buffer_level(cpi, rc->projected_frame_size);
   rc->prev_avg_frame_bandwidth = rc->avg_frame_bandwidth;
@@ -1823,11 +2382,36 @@ void av2_rc_postencode_update(AV2_COMP *cpi, uint64_t bytes_used) {
     rc->this_frame_target = (int)(rc->this_frame_target /
                                   resize_rate_factor(&cpi->oxcf.frm_dim_cfg,
                                                      cm->width, cm->height));
-  if (current_frame->frame_type != KEY_FRAME) {
+  if (current_frame->frame_type != KEY_FRAME && !rc->is_src_frame_alt_ref) {
     rc->rolling_target_bits = (int)ROUND_POWER_OF_TWO_64(
-        rc->rolling_target_bits * 3 + rc->this_frame_target, 2);
+        (int64_t)rc->rolling_target_bits * 3 + rc->this_frame_target, 2);
     rc->rolling_actual_bits = (int)ROUND_POWER_OF_TWO_64(
-        rc->rolling_actual_bits * 3 + rc->projected_frame_size, 2);
+        (int64_t)rc->rolling_actual_bits * 3 + rc->projected_frame_size, 2);
+  }
+
+  // Track empirical per-layer actual coded bits within the current keyframe
+  // group (reset cleanly on every KEY_FRAME so scene cuts do not cross-leak).
+  if (current_frame->frame_type == KEY_FRAME && !cpi->no_show_fwd_kf) {
+    for (int l = 0; l <= MAX_ARF_LAYERS; ++l) {
+      rc->scene_layer_bits_avg[l] = 0.0;
+      rc->scene_layer_count[l] = 0;
+    }
+    rc->prev_gop_av_err = 0.0;
+  } else if (!rc->is_src_frame_alt_ref &&
+             current_frame->frame_type != KEY_FRAME &&
+             rc->projected_frame_size > 0) {
+    const int l = AVMMIN(level, MAX_ARF_LAYERS);
+    if (l >= 1) {
+      const double b = (double)rc->projected_frame_size;
+      if (rc->scene_layer_count[l] == 0) {
+        rc->scene_layer_bits_avg[l] = b;
+      } else {
+        const double decay = (l <= 2) ? 0.45 : 0.70;
+        rc->scene_layer_bits_avg[l] =
+            decay * rc->scene_layer_bits_avg[l] + (1.0 - decay) * b;
+      }
+      rc->scene_layer_count[l]++;
+    }
   }
 
   // Actual bits spent
@@ -1867,6 +2451,11 @@ void av2_rc_postencode_update_drop_frame(AV2_COMP *cpi) {
 int av2_find_qindex(double desired_q, avm_bit_depth_t bit_depth,
                     int best_qindex, int worst_qindex) {
   assert(best_qindex <= worst_qindex);
+  // Handle non-monotonic qindex=0 (lossless) separately before binary search.
+  if (best_qindex == 0 && worst_qindex > 0) {
+    if (desired_q < av2_convert_qindex_to_q(1, bit_depth)) return 0;
+    best_qindex = 1;
+  }
   int low = best_qindex;
   int high = worst_qindex;
   while (low < high) {
@@ -1903,6 +2492,13 @@ static int find_qindex_by_rate(int desired_bits_per_mb,
                                const int is_screen_content_type,
                                int best_qindex, int worst_qindex) {
   assert(best_qindex <= worst_qindex);
+  // Handle non-monotonic qindex=0 (lossless) separately before binary search.
+  if (best_qindex == 0 && worst_qindex > 0) {
+    const int q1_bpm = av2_rc_bits_per_mb(frame_type, 1, 1.0, bit_depth,
+                                          is_screen_content_type);
+    if (desired_bits_per_mb > q1_bpm) return 0;
+    best_qindex = 1;
+  }
   int low = best_qindex;
   int high = worst_qindex;
   while (low < high) {
@@ -1947,9 +2543,17 @@ void av2_rc_set_gf_interval_range(const AV2_COMP *const cpi,
   if (rc->min_gf_interval == 0)
     rc->min_gf_interval = av2_rc_get_default_min_gf_interval(
         oxcf->frm_dim_cfg.width, oxcf->frm_dim_cfg.height, cpi->framerate);
-  if (rc->max_gf_interval == 0)
+  if (rc->max_gf_interval == 0) {
     rc->max_gf_interval =
         av2_rc_get_default_max_gf_interval(cpi->framerate, rc->min_gf_interval);
+    // In 2-pass VBR and CQBB (AVM_CQ), default to a 16-frame 4-layer
+    // dyadic pyramid unless caller specifies --max-gf-interval.
+    // Fixed-QP / CTC (AVM_Q) mode stays at MAX_GF_INTERVAL (32).
+    if (oxcf->rc_cfg.mode == AVM_VBR || oxcf->rc_cfg.mode == AVM_CQ) {
+      rc->max_gf_interval =
+          AVMMIN(rc->max_gf_interval, AVMMAX(16, rc->min_gf_interval));
+    }
+  }
   /*
    * Extended max interval for genuinely static scenes like slide shows.
    * The no.of.stats available in the case of LAP is limited,
@@ -2002,35 +2606,94 @@ void av2_rc_update_framerate(AV2_COMP *cpi, int width, int height) {
 static void vbr_rate_correction(AV2_COMP *cpi, int *this_frame_target) {
   RATE_CONTROL *const rc = &cpi->rc;
   int64_t vbr_bits_off_target = rc->vbr_bits_off_target;
-  const int stats_count =
-      cpi->twopass.stats_buf_ctx->total_stats != NULL
-          ? (int)cpi->twopass.stats_buf_ctx->total_stats->count
-          : 0;
-  const int frame_window = AVMMIN(
-      16, (int)(stats_count - (int)cpi->common.current_frame.frame_number));
+  // Compute true remaining display frames across scene-cut keyframes
+  // (cm->current_frame.frame_number resets to 0 on every KEY_FRAME).
+  int rem_frames = 0;
+  if (!cpi->lap_enabled && cpi->twopass.stats_buf_ctx->stats_in_end != NULL &&
+      cpi->twopass.stats_in != NULL) {
+    rem_frames = AVMMAX(1, (int)(cpi->twopass.stats_buf_ctx->stats_in_end -
+                                 cpi->twopass.stats_in) +
+                               1);
+  } else if (cpi->twopass.stats_buf_ctx->total_stats != NULL) {
+    rem_frames = AVMMAX(0, (int)cpi->twopass.stats_buf_ctx->total_stats->count -
+                               (int)cpi->common.current_frame.frame_number);
+  }
+  // Keep >=4-frame damping window on VBR undershoot tail so final leaf frames
+  // do not spike in quality; tighten down to exact rem_frames on overshoot.
+  const int frame_window =
+      (vbr_bits_off_target < 0)
+          ? AVMMIN(16, rem_frames)
+          : ((rem_frames > 0) ? AVMMIN(16, AVMMAX(4, rem_frames)) : 0);
   assert(VBR_PCT_ADJUSTMENT_LIMIT <= 100);
-  if (frame_window > 0) {
-    const int max_delta = (int)AVMMIN(
-        abs((int)(vbr_bits_off_target / frame_window)),
-        ((int64_t)(*this_frame_target) * VBR_PCT_ADJUSTMENT_LIMIT) / 100);
+  if (frame_window > 0 && (*this_frame_target) > 0) {
+    const int64_t cap_delta =
+        ((int64_t)(*this_frame_target) * VBR_PCT_ADJUSTMENT_LIMIT) / 100;
+    int64_t raw_delta;
+    if (cpi->oxcf.rc_cfg.mode == AVM_CQ && vbr_bits_off_target >= 0) {
+      // In CQBB (AVM_CQ), positive vbr_bits_off_target is normal whenever the
+      // QP floor sits comfortably below the bitrate cap; do not inflate L1 ARF
+      // targets upward on unconstrained chunks.
+      raw_delta = llabs(vbr_bits_off_target / frame_window);
+    } else {
+      // Distribute cumulative rate error proportionally to each frame's share
+      // of the window budget rather than a flat 1/frame_window (which starves
+      // high-leverage KF/L1 ARF frames on undershoot and under-curbs them on
+      // overshoot / CQBB cap exceedance).
+      const int64_t window_bits =
+          AVMMAX((int64_t)(*this_frame_target),
+                 (int64_t)frame_window * AVMMAX(1, rc->avg_frame_bandwidth));
+      double share = (double)(*this_frame_target) / (double)window_bits;
+      // Dampen positive surplus fed into a natural scene-cut keyframe so an
+      // easy prior scene cannot overshoot the next scene. frame_number is
+      // already reset to 0 on shown keyframes, so use total_actual_bits to
+      // exclude only the first keyframe of the sequence.
+      const int is_scenecut_kf =
+          (cpi->common.current_frame.frame_type == KEY_FRAME &&
+           !rc->this_key_frame_forced && rc->total_actual_bits > 0);
+      if (is_scenecut_kf && vbr_bits_off_target > 0) share *= 0.25;
+      // Avoid dumping accumulated VBR surplus into weak end-of-scene tail ARFs
+      // that have low forward propagation leverage.
+      if (vbr_bits_off_target > 0 && rc->constrained_gf_group &&
+          cpi->gf_group.update_type[cpi->gf_group.index] == ARF_UPDATE &&
+          rc->gfu_boost < 1800) {
+        share *= fclamp((double)rc->gfu_boost / 1800.0, 0.25, 1.0);
+      }
+      raw_delta = (int64_t)(fabs((double)vbr_bits_off_target) * share);
+    }
+    const int max_delta = (int)AVMMIN(raw_delta, cap_delta);
 
     // vbr_bits_off_target > 0 means we have extra bits to spend
     // vbr_bits_off_target < 0 we are currently overshooting
-    *this_frame_target += (vbr_bits_off_target >= 0) ? max_delta : -max_delta;
+    if (vbr_bits_off_target >= 0) {
+      *this_frame_target += AVMMIN(max_delta, INT_MAX - *this_frame_target);
+    } else {
+      *this_frame_target -= max_delta;
+    }
   }
 
   // Fast redistribution of bits arising from massive local undershoot.
-  // Dont do it for kf,arf,gf or overlay frames.
+  // Dont do it for kf,arf,gf or overlay frames, and never inflate
+  // INTNL_ARF_UPDATE reference frames in capped-CQ mode.
+  rc->frame_level_fast_extra_bits = 0;
   if (!frame_is_kf_gf_arf(cpi) && !rc->is_src_frame_alt_ref &&
-      rc->vbr_bits_off_target_fast) {
+      (cpi->oxcf.rc_cfg.mode != AVM_CQ ||
+       cpi->gf_group.update_type[cpi->gf_group.index] != INTNL_ARF_UPDATE) &&
+      rc->vbr_bits_off_target_fast > 0) {
     int one_frame_bits = AVMMAX(rc->avg_frame_bandwidth, *this_frame_target);
     int fast_extra_bits;
     fast_extra_bits = (int)AVMMIN(rc->vbr_bits_off_target_fast, one_frame_bits);
     fast_extra_bits = (int)AVMMIN(
         fast_extra_bits,
         AVMMAX(one_frame_bits / 8, rc->vbr_bits_off_target_fast / 8));
-    *this_frame_target += (int)fast_extra_bits;
-    rc->vbr_bits_off_target_fast -= fast_extra_bits;
+    // Never pump local fast-extra undershoot bits into the target when
+    // already over the total budget, but still drain them (in post-encode)
+    // so extend_minq_fast unwinds instead of staying latched.
+    if (rc->vbr_bits_off_target > 0) {
+      fast_extra_bits =
+          (int)AVMMIN(fast_extra_bits, (int64_t)INT_MAX - *this_frame_target);
+      *this_frame_target += fast_extra_bits;
+    }
+    rc->frame_level_fast_extra_bits = fast_extra_bits;
   }
 }
 
@@ -2121,8 +2784,12 @@ int av2_calc_iframe_target_size_one_pass_cbr(const AV2_COMP *cpi) {
   const RATE_CONTROL *rc = &cpi->rc;
   int target;
   if (cpi->common.current_frame.frame_number == 0) {
+    // In realtime mode, use a smaller initial keyframe target for non-screen
+    // content so less buffer budget is consumed on the first frame.
+    const int factor =
+        (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN) ? 7 : 3;
     const int64_t initial_target = (cpi->oxcf.mode == REALTIME)
-                                       ? rc->starting_buffer_level * 7 / 2
+                                       ? rc->starting_buffer_level * factor / 2
                                        : rc->starting_buffer_level / 2;
     target = (initial_target > INT_MAX) ? INT_MAX : (int)initial_target;
   } else {
@@ -2151,7 +2818,111 @@ static inline int set_key_frame(AV2_COMP *cpi, unsigned int frame_flags) {
   return 0;
 }
 
+// Compute 64x64 SB source SAD between current and previous unscaled frames
+// to detect scene/slide changes (high_source_sad) and track moving-average
+// source SAD (avg_source_sad, prev_avg_source_sad, frame_source_sad) for 1-pass
+// real-time CBR rate control.
+void av2_rc_scene_detection_onepass_rt(AV2_COMP *cpi,
+                                       const EncodeFrameInput *frame_input) {
+  AV2_COMMON *const cm = &cpi->common;
+  RATE_CONTROL *const rc = &cpi->rc;
+  rc->high_source_sad = 0;
+  rc->frame_source_sad = 0;
+  const YV12_BUFFER_CONFIG *const unscaled_src = frame_input->source;
+  const YV12_BUFFER_CONFIG *const unscaled_last_src = frame_input->last_source;
+  if (unscaled_src == NULL || unscaled_last_src == NULL) {
+    avm_free(cpi->src_sad_blk_64x64);
+    cpi->src_sad_blk_64x64 = NULL;
+    cpi->src_sad_blk_alloc_size = 0;
+    return;
+  }
+  const int src_width = unscaled_src->y_crop_width;
+  const int src_height = unscaled_src->y_crop_height;
+  const int last_src_width = unscaled_last_src->y_crop_width;
+  const int last_src_height = unscaled_last_src->y_crop_height;
+  if (src_width != last_src_width || src_height != last_src_height ||
+      src_width != cm->width || src_height != cm->height) {
+    avm_free(cpi->src_sad_blk_64x64);
+    cpi->src_sad_blk_64x64 = NULL;
+    cpi->src_sad_blk_alloc_size = 0;
+    return;
+  }
+  const uint16_t *src_y = unscaled_src->y_buffer;
+  const int src_ystride = unscaled_src->y_stride;
+  const uint16_t *last_src_y = unscaled_last_src->y_buffer;
+  const int last_src_stride = unscaled_last_src->y_stride;
+
+  int num_zero_temp_sad = 0;
+  const bool is_screen = (cpi->oxcf.tune_cfg.content == AVM_CONTENT_SCREEN);
+  const int bd_shift = cm->seq_params.bit_depth - 8;
+  uint64_t min_thresh = is_screen ? 8000 : 30000;
+  min_thresh <<= bd_shift;
+  const int thresh =
+      ((cm->width * cm->height <= 320 * 240 && cpi->framerate < 10.0) ||
+       is_screen)
+          ? 5
+          : 6;
+  const BLOCK_SIZE bsize = BLOCK_64X64;
+  uint64_t avg_sad = 0;
+  uint64_t tmp_sad = 0;
+  int num_samples = 0;
+
+  const int sb_cols = cm->width >> 6;
+  const int sb_rows = cm->height >> 6;
+  if (sb_cols == 0 || sb_rows == 0) {
+    avm_free(cpi->src_sad_blk_64x64);
+    cpi->src_sad_blk_64x64 = NULL;
+    cpi->src_sad_blk_alloc_size = 0;
+    return;
+  }
+
+  if (cpi->src_sad_blk_alloc_size != sb_cols * sb_rows) {
+    avm_free(cpi->src_sad_blk_64x64);
+    cpi->src_sad_blk_64x64 = NULL;
+    cpi->src_sad_blk_alloc_size = 0;
+    CHECK_MEM_ERROR(cm, cpi->src_sad_blk_64x64,
+                    (uint64_t *)avm_calloc(sb_cols * sb_rows,
+                                           sizeof(*cpi->src_sad_blk_64x64)));
+    cpi->src_sad_blk_alloc_size = sb_cols * sb_rows;
+  }
+
+  for (int sbi_row = 0; sbi_row < sb_rows; ++sbi_row) {
+    for (int sbi_col = 0; sbi_col < sb_cols; ++sbi_col) {
+      tmp_sad = cpi->fn_ptr[bsize].sdf(src_y, src_ystride, last_src_y,
+                                       last_src_stride);
+      if (cpi->src_sad_blk_64x64 != NULL) {
+        cpi->src_sad_blk_64x64[sbi_col + sbi_row * sb_cols] = tmp_sad;
+      }
+      avg_sad += tmp_sad;
+      num_samples++;
+      if (tmp_sad == 0) num_zero_temp_sad++;
+
+      src_y += 64;
+      last_src_y += 64;
+    }
+    src_y += (src_ystride << 6) - (sb_cols << 6);
+    last_src_y += (last_src_stride << 6) - (sb_cols << 6);
+  }
+
+  if (num_samples > 0) avg_sad = avg_sad / num_samples;
+  // Flag high_source_sad if frame-average SAD exceeds both min_thresh and a
+  // multiple of the running average SAD, and the frame is not mostly static.
+  const int thresh_zero_sad_samples =
+      avg_sad > 8 * min_thresh ? 3 * (num_samples >> 2) : num_samples >> 1;
+  if (avg_sad > AVMMAX(min_thresh, rc->avg_source_sad * thresh) &&
+      rc->frames_since_key > 10 &&
+      num_zero_temp_sad < thresh_zero_sad_samples) {
+    rc->high_source_sad = 1;
+  } else {
+    rc->high_source_sad = 0;
+  }
+  rc->prev_avg_source_sad = rc->avg_source_sad;
+  rc->avg_source_sad = (3 * rc->avg_source_sad + avg_sad) >> 2;
+  rc->frame_source_sad = avg_sad;
+}
+
 void av2_get_one_pass_rt_params(AV2_COMP *cpi, FRAME_TYPE *const frame_type,
+                                const EncodeFrameInput *frame_input,
                                 unsigned int frame_flags) {
   RATE_CONTROL *const rc = &cpi->rc;
   AV2_COMMON *const cm = &cpi->common;
@@ -2159,6 +2930,8 @@ void av2_get_one_pass_rt_params(AV2_COMP *cpi, FRAME_TYPE *const frame_type,
   cpi->gf_group.size = 1;
   GF_GROUP *const gf_group = &cpi->gf_group;
   int target;
+  rc->high_source_sad = 0;
+  rc->frame_source_sad = 0;
   // Set frame type.
   if (set_key_frame(cpi, frame_flags)) {
     *frame_type = KEY_FRAME;
@@ -2167,9 +2940,20 @@ void av2_get_one_pass_rt_params(AV2_COMP *cpi, FRAME_TYPE *const frame_type,
     rc->frames_to_key = cpi->oxcf.kf_cfg.key_freq_max;
     rc->kf_boost = DEFAULT_KF_BOOST_RT;
     gf_group->update_type[gf_group->index] = KF_UPDATE;
+    avm_free(cpi->src_sad_blk_64x64);
+    cpi->src_sad_blk_64x64 = NULL;
+    cpi->src_sad_blk_alloc_size = 0;
   } else {
     *frame_type = INTER_FRAME;
     gf_group->update_type[gf_group->index] = LF_UPDATE;
+    if (cpi->oxcf.rc_cfg.mode == AVM_CBR &&
+        cpi->sf.rt_sf.check_scene_detection) {
+      av2_rc_scene_detection_onepass_rt(cpi, frame_input);
+    } else {
+      avm_free(cpi->src_sad_blk_64x64);
+      cpi->src_sad_blk_64x64 = NULL;
+      cpi->src_sad_blk_alloc_size = 0;
+    }
   }
   // Set target size.
   if (cpi->oxcf.rc_cfg.mode == AVM_CBR) {
@@ -2190,4 +2974,57 @@ void av2_get_one_pass_rt_params(AV2_COMP *cpi, FRAME_TYPE *const frame_type,
   av2_rc_set_frame_target(cpi, target, cm->width, cm->height);
   rc->base_frame_target = target;
   cm->current_frame.frame_type = *frame_type;
+}
+
+// On a detected scene/slide change (high_source_sad) in 1-pass CBR mode,
+// increase q to prevent severe frame overshoot and reset the
+// buffer/rate-correction state for subsequent frames of the new scene.
+int av2_encodedframe_overshoot_cbr(AV2_COMP *cpi, int *q) {
+  AV2_COMMON *const cm = &cpi->common;
+  RATE_CONTROL *const rc = &cpi->rc;
+  const int max_qp = AVMMIN(rc->worst_quality, 160);
+  if (*q >= max_qp) return 0;
+  // Blend current q with max_qp: use a milder 50/50 blend on >= 720p when
+  // prior scene motion was low, otherwise weight max_qp by 3/4.
+  const int bd_shift = cm->seq_params.bit_depth - 8;
+  const uint64_t sad_thr = (uint64_t)(64 * 64 * 32) << bd_shift;
+  if (cm->width * cm->height >= 1280 * 720 && rc->avg_source_sad < sad_thr) {
+    *q = (*q + max_qp) >> 1;
+  } else {
+    *q = (3 * max_qp + *q) >> 2;
+  }
+  // Adjust avg_frame_qindex, buffer_level, and rate correction factors, as
+  // these parameters will affect QP selection for subsequent frames.
+  rc->avg_frame_qindex[INTER_FRAME] = *q;
+  rc->buffer_level = rc->optimal_buffer_level;
+  rc->bits_off_target = rc->optimal_buffer_level;
+  rc->rc_1_frame = 0;
+  rc->rc_2_frame = 0;
+  // Adjust rate correction factor.
+  if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
+    av2_cyclic_refresh_set_golden_update(cpi);
+    cpi->cyclic_refresh->apply_cyclic_refresh = 0;
+    cpi->cyclic_refresh->counter_encode_maxq_scene_change = 0;
+    cpi->cyclic_refresh->percent_refresh_adjustment = 5;
+    cpi->cyclic_refresh->rate_ratio_qdelta_adjustment = 0.25;
+  }
+  const int MBs = av2_get_MBs(cm->width, cm->height);
+  const int target_bits_per_mb =
+      (int)(((uint64_t)rc->this_frame_target << BPER_MB_NORMBITS) / MBs);
+  // Reset rate correction factor: for now base it on target_bits_per_mb
+  // and qp (==max_QP). This comes from the inverse computation of
+  // av2_rc_bits_per_mb().
+  const double q2 = av2_convert_qindex_to_q(*q, cm->seq_params.bit_depth);
+  const int enumerator = cpi->is_screen_content_type ? 375000 : 750000;
+  const double new_correction_factor =
+      (double)target_bits_per_mb * q2 / enumerator;
+  double rate_correction_factor = rc->rate_correction_factors[INTER_NORMAL];
+  if (new_correction_factor > rate_correction_factor) {
+    rate_correction_factor =
+        (new_correction_factor + rate_correction_factor) / 2.0;
+    if (rate_correction_factor > MAX_BPB_FACTOR)
+      rate_correction_factor = MAX_BPB_FACTOR;
+    rc->rate_correction_factors[INTER_NORMAL] = rate_correction_factor;
+  }
+  return 1;
 }

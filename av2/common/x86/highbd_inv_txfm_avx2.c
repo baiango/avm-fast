@@ -15,6 +15,7 @@
 #include "config/avm_config.h"
 #include "config/av2_rtcd.h"
 #include "avm_dsp/x86/synonyms.h"
+#include "avm_dsp/x86/transpose_sse2.h"
 #include "av2/common/idct.h"
 #include "av2/common/txb_common.h"
 
@@ -3203,4 +3204,92 @@ void av2_lossless_inv_idtx_add_avx2(const tran_low_t *input, uint16_t *dest,
                                     bd);
     }
   }
+}
+
+void av2_inv_cross_chroma_tx_block_avx2(tran_low_t *dqcoeff_c1,
+                                        tran_low_t *dqcoeff_c2, TX_SIZE tx_size,
+                                        CctxType cctx_type, const int bd) {
+  if (cctx_type == CCTX_NONE) return;
+  const int ncoeffs = av2_get_max_eob(tx_size);
+  int32_t *src_c1 = (int32_t *)dqcoeff_c1;
+  int32_t *src_c2 = (int32_t *)dqcoeff_c2;
+
+  const int angle_idx = cctx_type - CCTX_START;
+  const __m256i cos_t = _mm256_set1_epi32(cctx_mtx[angle_idx][0]);
+  const __m256i sin_t = _mm256_set1_epi32(cctx_mtx[angle_idx][1]);
+  const __m256i max_value = _mm256_set1_epi32((1 << (7 + bd)) - 1);
+  const __m256i min_value = _mm256_set1_epi32(-(1 << (7 + bd)));
+
+  for (int i = 0; i < ncoeffs; i += 8) {
+    const __m256i v_c1 = _mm256_loadu_si256((__m256i *)&src_c1[i]);
+    const __m256i v_c2 = _mm256_loadu_si256((__m256i *)&src_c2[i]);
+    const __m256i v_c1_or_c2 = _mm256_or_si256(v_c1, v_c2);
+    if (_mm256_testz_si256(v_c1_or_c2, v_c1_or_c2)) continue;
+
+    // Dequantized coefficients fit in [-(1 << (bd + 7)), (1 << (bd + 7)) - 1],
+    // so the CCTX matrix products do not overflow 32-bit signed integers.
+    const __m256i v_tmp0 = _mm256_mullo_epi32(cos_t, v_c1);
+    const __m256i v_tmp1 = _mm256_mullo_epi32(sin_t, v_c2);
+    const __m256i v_tmp2 = _mm256_mullo_epi32(sin_t, v_c1);
+    const __m256i v_tmp3 = _mm256_mullo_epi32(cos_t, v_c2);
+
+    __m256i v_res0 = round_power_of_two_signed_avx2(
+        _mm256_sub_epi32(v_tmp0, v_tmp1), CCTX_PREC_BITS);
+    __m256i v_res1 = round_power_of_two_signed_avx2(
+        _mm256_add_epi32(v_tmp2, v_tmp3), CCTX_PREC_BITS);
+
+    v_res0 = _mm256_min_epi32(_mm256_max_epi32(v_res0, min_value), max_value);
+    v_res1 = _mm256_min_epi32(_mm256_max_epi32(v_res1, min_value), max_value);
+
+    _mm256_storeu_si256((__m256i *)&src_c1[i], v_res0);
+    _mm256_storeu_si256((__m256i *)&src_c2[i], v_res1);
+  }
+}
+
+// 4-point inverse WHT of av2_highbd_iwht4x4_16_add_c on 4 lanes; in[] is a, c,
+// d, b and becomes the outputs a, b, c, d.
+static INLINE void iwht4(__m128i *in) {
+  const __m128i a = _mm_add_epi32(in[0], in[1]);
+  const __m128i d = _mm_sub_epi32(in[2], in[3]);
+  const __m128i e = _mm_srai_epi32(_mm_sub_epi32(a, d), 1);
+  const __m128i b = _mm_sub_epi32(e, in[3]);
+  const __m128i c = _mm_sub_epi32(e, in[1]);
+  in[0] = _mm_sub_epi32(a, b);
+  in[1] = b;
+  in[2] = c;
+  in[3] = _mm_add_epi32(d, c);
+}
+
+void av2_highbd_iwht4x4_16_add_avx2(const tran_low_t *input, uint16_t *dest,
+                                    int stride, int bd) {
+  // Decoded coefficients can use up to bd + 8 bits, so the sums need 32 bits.
+  __m128i s[4], t[4];
+  for (int i = 0; i < 4; ++i) {
+    s[i] = _mm_srai_epi32(_mm_loadu_si128((const __m128i *)(input + 4 * i)),
+                          UNIT_QUANT_SHIFT);
+  }
+  transpose_32bit_4x4(s, t);
+  iwht4(t);
+  transpose_32bit_4x4(t, s);
+  iwht4(s);
+  // s[i] now holds row i of the residual.
+  const __m128i d01 =
+      _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)dest),
+                         _mm_loadl_epi64((const __m128i *)(dest + stride)));
+  const __m128i d23 =
+      _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)(dest + 2 * stride)),
+                         _mm_loadl_epi64((const __m128i *)(dest + 3 * stride)));
+  const __m256i r01 = _mm256_add_epi32(_mm256_cvtepu16_epi32(d01),
+                                       _mm256_set_m128i(s[1], s[0]));
+  const __m256i r23 = _mm256_add_epi32(_mm256_cvtepu16_epi32(d23),
+                                       _mm256_set_m128i(s[3], s[2]));
+  // The 128-bit lanes hold rows 0, 2 and rows 1, 3.
+  const __m256i res = _mm256_min_epu16(_mm256_packus_epi32(r01, r23),
+                                       _mm256_set1_epi16((1 << bd) - 1));
+  const __m128i res02 = _mm256_castsi256_si128(res);
+  const __m128i res13 = _mm256_extracti128_si256(res, 1);
+  _mm_storel_epi64((__m128i *)dest, res02);
+  _mm_storel_epi64((__m128i *)(dest + stride), res13);
+  _mm_storel_epi64((__m128i *)(dest + 2 * stride), _mm_srli_si128(res02, 8));
+  _mm_storel_epi64((__m128i *)(dest + 3 * stride), _mm_srli_si128(res13, 8));
 }

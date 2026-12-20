@@ -468,12 +468,12 @@ typedef struct {
   int *gdf_block_flags; /*!< GDF array store block on/off flags, active if
                          gdf_mode == 2 */
 
-  int err_height; /*!< Height of GDF memory storing look-uped expected coding
-                   error */
-  int err_stride; /*!< Stride of GDF memory storing look-uped expected coding
-                   error */
-  int lap_stride; /*!< Stride of GDF memory storing laplacian values */
-  int cls_stride; /*!< Stride of GDF memory storing class values */
+  int err_height;    /*!< Height of GDF memory storing look-uped expected coding
+                      error */
+  int err_stride;    /*!< Stride of GDF memory storing look-uped expected coding
+                      error */
+  int lap_stride;    /*!< Stride of GDF memory storing laplacian values */
+  int cls_stride;    /*!< Stride of GDF memory storing class values */
   uint16_t **lap_ptr; /*!< GDF poiter to memory storing laplacian values */
   uint32_t *cls_ptr;  /*!< GDF poiter to memory storing class values */
   int16_t *err_ptr;  /*!< GDF poiter to memory storing look-uped expected coding
@@ -1342,16 +1342,7 @@ typedef struct {
    * If true, palette tool and/or intra block copy tools may be used.
    */
   bool allow_screen_content_tools;
-  bool allow_intrabc; /*!< If true, intra block copy tool may be used. */
-  /*!
-   * check if the content is detected as screen content from the detector
-   */
-  bool is_scc_content_by_detector;
-
-  /*!
-   * allow_screen_content_tools on key frames
-   */
-  bool kf_allow_sc_tools;
+  bool allow_intrabc;        /*!< If true, intra block copy tool may be used. */
   bool allow_global_intrabc; /*!< If true, intra block copy tool may use the
                                global search range. */
   bool allow_local_intrabc;  /*!< If true, intra block copy tool may use the
@@ -1631,8 +1622,8 @@ struct CommonModeInfoParams {
   int mi_alloc_stride;
   /*!
    * The minimum block size that each element in 'mi_alloc' can correspond to.
-   * For decoder, always BLOCK_4X4. For encoder, BLOCK_8X8 at 4k, and at 1080p
-   * from speed 1; BLOCK_4X4 otherwise. Computed in 'enc_set_mb_mi()'.
+   * For decoder, always BLOCK_4X4. For encoder, BLOCK_8X8 at 4k, BLOCK_4X4
+   * otherwise. Computed in 'enc_set_mb_mi()'.
    */
   BLOCK_SIZE mi_alloc_bsize;
 

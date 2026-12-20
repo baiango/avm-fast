@@ -101,6 +101,14 @@ specialize qw/avm_highbd_v_predictor_16x32 sse2/;
 specialize qw/avm_highbd_v_predictor_32x16 sse2/;
 specialize qw/avm_highbd_v_predictor_32x32 sse2/;
 
+foreach (@tx_sizes) {
+  ($w, $h) = @$_;
+  next if ($w < 4 || $h < 4);
+  foreach $pred_name (qw/smooth smooth_v smooth_h/) {
+    specialize "avm_highbd_${pred_name}_predictor_${w}x${h}", qw/avx2/;
+  }
+}
+
 # TODO(yunqingwang): optimize rectangular DC_PRED to replace division
 # by multiply and shift.
 specialize qw/avm_highbd_dc_predictor_4x4 sse2 neon/;
@@ -161,7 +169,7 @@ specialize qw/avm_highbd_dc_128_predictor_32x32 sse2/;
 add_proto qw/void avm_highbd_convolve8/, "const uint16_t *src, ptrdiff_t src_stride, uint16_t *dst, ptrdiff_t dst_stride, const InterpKernel *filter, int x0_q4, int x_step_q4, int y0_q4, int y_step_q4, int w, int h, int bd";
 add_proto qw/void avm_convolve_copy/,             "const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst, ptrdiff_t dst_stride, int w, int h";
 
-specialize qw/avm_convolve_copy       neon dspr2 msa sse2 avx2/;
+specialize qw/avm_convolve_copy       neon sse2 avx2/;
 
 add_proto qw/void avm_highbd_convolve_copy/, "const uint16_t *src, ptrdiff_t src_stride, uint16_t *dst, ptrdiff_t dst_stride, int w, int h";
 specialize qw/avm_highbd_convolve_copy sse2 avx2/;
@@ -240,7 +248,7 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes"){
 # Quantization
 #
 if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
-    add_proto qw/void avm_highbd_quantize_b/, "int use_tcq_deadzone_boost, const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, const int log_scale";
+    add_proto qw/void avm_highbd_quantize_b/, "int use_deadzone_boost, const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan, const int log_scale";
     specialize qw/avm_highbd_quantize_b avx2 sse2 neon/;
 
     add_proto qw/void avm_highbd_quantize_b_adaptive/, "const tran_low_t *coeff_ptr, intptr_t n_coeffs, const int32_t *zbin_ptr, const int32_t *round_ptr, const int32_t *quant_ptr, const int32_t *quant_shift_ptr, tran_low_t *qcoeff_ptr, tran_low_t *dqcoeff_ptr, const int32_t *dequant_ptr, uint16_t *eob_ptr, const int16_t *scan, const int16_t *iscan";
@@ -266,7 +274,7 @@ specialize "avm_highbd_blend_a64_d16_mask", qw/sse4_1 avx2 neon/;
 # Block subtraction
 #
 add_proto qw/void avm_highbd_subtract_block/, "int rows, int cols, int16_t *diff_ptr, ptrdiff_t diff_stride, const uint16_t *src_ptr, ptrdiff_t src_stride, const uint16_t *pred_ptr, ptrdiff_t pred_stride, int bd";
-specialize qw/avm_highbd_subtract_block sse2/;
+specialize qw/avm_highbd_subtract_block sse2 avx2/;
 
 add_proto qw/void avm_highbd_subtract_block_vert/, "int rows, int cols, int16_t *diff_ptr, ptrdiff_t diff_stride, const uint16_t *src_ptr, ptrdiff_t src_stride, const uint16_t *pred_ptr, ptrdiff_t pred_stride, int bd";
 add_proto qw/void avm_highbd_subtract_block_horz/, "int rows, int cols, int16_t *diff_ptr, ptrdiff_t diff_stride, const uint16_t *src_ptr, ptrdiff_t src_stride, const uint16_t *pred_ptr, ptrdiff_t pred_stride, int bd";
@@ -560,17 +568,31 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   specialize qw/avm_highbd_sad_skip_4x64x4d  sse2 neon/;
   specialize qw/avm_highbd_sad_skip_64x4x4d  avx2 neon/;
 
+  # Horizontal SAD for 8 or 4 consecutive 1-pel offsets; returns the min SAD.
+  add_proto qw/uint32_t/, "avm_highbd_sad_horiz_x8", "const uint16_t *src_ptr, int src_stride, const uint16_t *ref_ptr, int ref_stride, int width, int height, uint32_t *sad_array";
+  specialize qw/avm_highbd_sad_horiz_x8 avx2/;
+  add_proto qw/uint32_t/, "avm_highbd_sad_horiz_x4", "const uint16_t *src_ptr, int src_stride, const uint16_t *ref_ptr, int ref_stride, int width, int height, uint32_t *sad_array";
+  specialize qw/avm_highbd_sad_horiz_x4 avx2/;
+
   #
   # Avg
   #
   add_proto qw/unsigned int avm_highbd_avg_8x8/, "const uint16_t *, int p";
+  specialize qw/avm_highbd_avg_8x8 sse2/;
   add_proto qw/unsigned int avm_highbd_avg_4x4/, "const uint16_t *, int p";
+  specialize qw/avm_highbd_avg_4x4 sse2/;
+  add_proto qw/void avm_highbd_avg_4x4_quad/, "const uint16_t *, int p, int *avg";
+  specialize qw/avm_highbd_avg_4x4_quad sse2/;
   add_proto qw/void avm_highbd_minmax_8x8/, "const uint16_t *s, int p, const uint16_t *d, int dp, int *min, int *max";
 
+  add_proto qw/void avm_int_pro_row/, "int16_t *hbuf, const uint16_t *ref, const int ref_stride, const int width, const int height, int norm_factor";
+  specialize qw/avm_int_pro_row avx2 sse2 neon/;
+
+  add_proto qw/void avm_int_pro_col/, "int16_t *vbuf, const uint16_t *ref, const int ref_stride, const int width, const int height, int norm_factor";
+  specialize qw/avm_int_pro_col avx2 sse2 neon/;
+
   add_proto qw/int avm_vector_var/, "const int16_t *ref, const int16_t *src, const int bwl";
-  specialize qw/avm_vector_var neon/;
-  # TODO(kyslov@) bring back SSE2 by extending it to 128 block size
-  #specialize qw/avm_vector_var neon sse2/;
+  specialize qw/avm_vector_var neon sse2 avx2/;
 
   #
   # hamadard transform and satd for implmenting temporal dependency model
@@ -629,7 +651,7 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
   #
   add_proto qw/unsigned int avm_get_mb_ss/, "const int16_t *";
 
-  specialize qw/avm_get_mb_ss sse2 msa/;
+  specialize qw/avm_get_mb_ss sse2/;
 
   #
   # Variance / Subpixel Variance / Subpixel Avg Variance
@@ -661,11 +683,15 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
       }
 
 
-      if ($w != 128 && $h != 128 && $w != 4 && $w != 256 && $h != 256) {
-        if (!($w == 16 && $h == 4) && !($w == 16 && $h == 8) && !($w == 16 && $h == 16) && !($w == 16 && $h == 32) && !($w == 16 && $h == 64)) {
-          specialize "avm_highbd_${bd}_sub_pixel_variance${w}x${h}", qw/sse2/;
+      if ($w == 8 || $w >= 32) {
+        specialize "avm_highbd_${bd}_sub_pixel_variance${w}x${h}", qw/sse2/;
+        if ($w <= 64 && $h <= 64) {
           specialize "avm_highbd_${bd}_sub_pixel_avg_variance${w}x${h}", qw/sse2/;
         }
+      }
+      if ($w >= 16) {
+        specialize "avm_highbd_${bd}_sub_pixel_variance${w}x${h}", qw/avx2/;
+        specialize "avm_highbd_${bd}_sub_pixel_avg_variance${w}x${h}", qw/avx2/;
       }
 
       add_proto qw/uint32_t/, "avm_highbd_${bd}_cwp_sub_pixel_avg_variance${w}x${h}", "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred, const CWP_PARAMS* cwp_param";
@@ -939,307 +965,6 @@ if (avm_config("CONFIG_AV2_ENCODER") eq "yes") {
 
   add_proto qw/uint64_t/, "avm_mse_wxh_16bit_highbd", "uint16_t *dst, int dstride,uint16_t *src, int sstride, int w, int h";
   specialize qw/avm_mse_wxh_16bit_highbd   sse2 avx2 neon/;
-
-  #
-  # Subpixel Variance
-  #
-  specialize qw/avm_highbd_12_sub_pixel_variance256x256 sse2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance256x128 sse2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance128x256 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance128x128/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance128x128 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance128x128 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance128x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance128x64 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance128x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance64x128/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance64x128 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance64x128 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance64x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance64x64 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance64x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance64x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance64x32 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance64x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance32x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance32x64 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance32x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance32x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance32x32 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance32x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance32x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance32x16 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance32x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance16x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance16x32 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance16x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance16x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance16x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_12_sub_pixel_variance16x8 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance8x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_12_sub_pixel_variance8x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance8x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_12_sub_pixel_variance8x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance8x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_12_sub_pixel_variance8x4 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance4x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance4x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance64x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance64x16 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance64x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance16x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance16x64 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance32x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  # specialize qw/avm_highbd_12_sub_pixel_variance32x8 sse2 avx2/;
-  specialize qw/avm_highbd_12_sub_pixel_variance32x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_variance16x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_12_sub_pixel_variance16x4 avx2/;
-
-  specialize qw/avm_highbd_10_sub_pixel_variance256x256 sse2/;
-  specialize qw/avm_highbd_10_sub_pixel_variance256x128 sse2 avx2/;
-  specialize qw/avm_highbd_10_sub_pixel_variance128x256 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance128x128/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance128x128 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance128x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance128x64 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance64x128/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance64x128 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance64x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance64x64 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance64x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance64x32 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance32x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance32x64 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance32x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance32x32 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance32x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance32x16 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance16x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance16x32 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance16x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance16x16 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance16x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance16x8 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance8x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance8x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance8x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance8x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance8x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance8x4 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance4x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance4x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance64x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance64x16 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance16x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance16x64 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance32x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance32x8 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_variance16x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_10_sub_pixel_variance16x4 avx2/;
-
-  specialize qw/avm_highbd_8_sub_pixel_variance256x256 sse2/;
-  specialize qw/avm_highbd_8_sub_pixel_variance256x128 sse2 avx2/;
-  specialize qw/avm_highbd_8_sub_pixel_variance128x256 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance128x128/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance128x128 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance128x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance128x64 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance64x128/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance64x128 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance64x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance64x64 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance64x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance64x32 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance32x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance32x64 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance32x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance32x32 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance32x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance32x16 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance16x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance16x32 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance16x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance16x16 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance16x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance16x8 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance8x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance8x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance8x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance8x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance8x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance8x4 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance4x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance4x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance64x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance64x16 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance16x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance16x64 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance32x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance32x8 sse2 avx2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_variance16x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse";
-  specialize qw/avm_highbd_8_sub_pixel_variance16x4 avx2/;
-
-  #
-  # Subpixel Avg Variance
-  #
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance64x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance64x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance64x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance64x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance32x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance32x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance32x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance32x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance32x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance32x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance16x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance16x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance16x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance8x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance8x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance8x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance8x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance8x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_12_sub_pixel_avg_variance8x4 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance4x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  add_proto qw/uint32_t avm_highbd_12_sub_pixel_avg_variance4x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance64x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance64x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance64x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance64x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance32x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance32x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance32x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance32x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance32x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance32x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance16x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance16x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance16x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance8x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance8x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance8x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance8x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance8x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_10_sub_pixel_avg_variance8x4 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance4x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  add_proto qw/uint32_t avm_highbd_10_sub_pixel_avg_variance4x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance64x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance64x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance64x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance64x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance32x64/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance32x64 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance32x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance32x32 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance32x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance32x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance16x32/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance16x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance16x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance8x16/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance8x16 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance8x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance8x8 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance8x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  specialize qw/avm_highbd_8_sub_pixel_avg_variance8x4 sse2/;
-
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance4x8/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
-  add_proto qw/uint32_t avm_highbd_8_sub_pixel_avg_variance4x4/, "const uint16_t *src_ptr, int source_stride, int xoffset, int  yoffset, const uint16_t *ref_ptr, int ref_stride, uint32_t *sse, const uint16_t *second_pred";
 
   add_proto qw/void avm_highbd_comp_mask_pred/, "uint16_t *comp_pred, const uint16_t *pred8, int width, int height, const uint16_t *ref8, int ref_stride, const uint8_t *mask, int mask_stride, int invert_mask";
   specialize qw/avm_highbd_comp_mask_pred sse2 avx2/;

@@ -160,18 +160,14 @@ enum {
   // up to 11 search stages. First stage consists of 4 search
   // points and the rest with 8 search points each.
   BIGDIA = 3,
-  // Search 8-points in the square grid around center, up to 11 search stages.
-  SQUARE = 4,
-  // HEX search with up to 2 stages.
-  FAST_HEX = 5,
   // BIGDIA search with up to 2 stages.
-  FAST_DIAMOND = 6,
+  FAST_DIAMOND = 4,
   // BIGDIA search with up to 3 stages.
-  FAST_BIGDIA = 7,
+  FAST_BIGDIA = 5,
   // Total number of search methods.
   NUM_SEARCH_METHODS,
   // Number of distinct search methods.
-  NUM_DISTINCT_SEARCH_METHODS = SQUARE + 1,
+  NUM_DISTINCT_SEARCH_METHODS = BIGDIA + 1,
 } UENUM1BYTE(SEARCH_METHODS);
 
 typedef struct warp_search_config {
@@ -260,12 +256,9 @@ void av2_init_motion_compensation_nstep(search_site_config *cfg,
 // motion search method.
 void av2_init_motion_compensation_bigdia(search_site_config *cfg,
                                          int enable_high_motion, int stride);
-// Sets up configs for HEX or FAST_HEX motion search method.
+// Sets up configs for HEX motion search method.
 void av2_init_motion_compensation_hex(search_site_config *cfg,
                                       int enable_high_motion, int stride);
-// Sets up configs for SQUARE motion search method.
-void av2_init_motion_compensation_square(search_site_config *cfg,
-                                         int enable_high_motion, int stride);
 
 // Mv beyond the range do not produce new/different prediction block.
 static INLINE void av2_set_mv_search_method(
@@ -279,8 +272,6 @@ static INLINE void av2_set_mv_search_method(
     NSTEP,    // NSTEP
     HEX,      // HEX
     BIGDIA,   // BIGDIA
-    SQUARE,   // SQUARE
-    HEX,      // FAST_HEX
     BIGDIA,   // FAST_DIAMOND
     BIGDIA    // FAST_BIGDIA
   };
@@ -333,7 +324,6 @@ void av2_set_mv_search_range(FullMvLimits *mv_limits, const MV *mv,
 #define OMVS_AVG_POOLING 1
 #define OMVS_RANGE_THR 2
 #define OMVS_BIG_STEP 4
-#define OMVS_EARLY_TERM 1
 #define OMVS_SAD_THR 8
 
 // Obtain the bits of upshift for the MVD derived by optical flow based MV
@@ -420,7 +410,6 @@ typedef struct {
   int8_t ref_frame_type;
   int ref_mv_idx_type;
   MvSubpelPrecision mv_precision;
-  int use_amvd;
   int_mv mv[2];
 } NEW_NEWMV_STATS;
 
@@ -429,7 +418,6 @@ typedef struct {
   int_mv start_mv;
   int_mv ref_mv;
   MvSubpelPrecision mv_precision;
-  int use_amvd;
   int_mv mv[2];
 } NEAR_NEWMV_STATS;
 
@@ -437,7 +425,6 @@ typedef struct {
   int8_t ref_frame_type;
   int ref_mv_idx_type;
   MvSubpelPrecision mv_precision;
-  int use_amvd;
   int_mv mv;
 } NEW_NEARMV_STATS;
 
@@ -445,7 +432,6 @@ typedef struct {
   int8_t ref_frame_type;
   int_mv start_mv;
   int_mv ref_mv;
-  int use_amvd;
   int_mv mv[2];
 } NEAR_NEWMV_AMVD_STATS;
 
@@ -453,13 +439,11 @@ typedef struct {
   int8_t ref_frame_type;
   int ref_mv_idx_type;
   int_mv ref_mv[2];
-  int use_amvd;
   int_mv mv[2];
 } NEW_NEWMV_AMVD_STATS;
 typedef struct {
   int8_t ref_frame_type;
   int ref_mv_idx_type;
-  int use_amvd;
   int_mv mv;
 } NEW_NEARMV_AMVD_STATS;
 
@@ -469,7 +453,6 @@ typedef struct {
   MvSubpelPrecision mv_precision;
   int joint_newmv_scale_idx;
   int8_t cwp_idx;
-  int use_amvd;
   int_mv mv[2];
 } JOINT_NEWMV_STATS;
 
@@ -478,12 +461,11 @@ typedef struct {
   int ref_mv_idx_type;
   int joint_amvd_scale_idx;
   int8_t cwp_idx;
-  int use_amvd;
   int_mv mv[2];
 } JOINT_AMVDNEWMV_STATS;
 
 int opfl_refine_fullpel_mv_one_sided(
-    const AV2_COMMON *cm, MACROBLOCK *x, MACROBLOCKD *xd,
+    const struct AV2_COMP *cpi, MACROBLOCK *x, MACROBLOCKD *xd,
     const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, MB_MODE_INFO *mbmi,
     const FULLPEL_MV *const smv, int_mv *mv_refined, BLOCK_SIZE bsize);
 
@@ -608,13 +590,14 @@ int av2_refine_mv_for_base_param_warp_model(
     WARP_SEARCH_METHOD search_method, int num_iterations,
     bool warp_mv_refine_early_term);
 
-void av2_refine_mv_for_warp_extend(const AV2_COMMON *cm, MACROBLOCKD *xd,
-                                   const SUBPEL_MOTION_SEARCH_PARAMS *ms_params,
-                                   bool neighbor_is_above, BLOCK_SIZE bsize,
-                                   const WarpedMotionParams *neighbor_params,
-                                   WARP_SEARCH_METHOD search_method,
-                                   int num_iterations,
-                                   bool warp_mv_refine_early_term);
+int av2_refine_mv_for_warp_extend(const AV2_COMMON *cm, MACROBLOCKD *xd,
+                                  const SUBPEL_MOTION_SEARCH_PARAMS *ms_params,
+                                  bool neighbor_is_above, BLOCK_SIZE bsize,
+                                  const WarpedMotionParams *neighbor_params,
+                                  WARP_SEARCH_METHOD search_method,
+                                  int num_iterations,
+                                  bool warp_mv_refine_early_term,
+                                  uint64_t max_start_sse);
 
 static INLINE void av2_set_fractional_mv(int_mv *fractional_best_mv) {
   for (int z = 0; z < 3; z++) {
@@ -869,6 +852,11 @@ int av2_get_ref_bv_rate_cost(int intrabc_mode, int intrabc_drl_idx,
 // Pick the best reference BV for the current BV
 int av2_pick_ref_bv(FULLPEL_MV *best_full_mv, int max_bvp_drl_bits,
                     const FULLPEL_MOTION_SEARCH_PARAMS *fullms_params);
+
+unsigned int av2_int_pro_motion_estimation(
+    const struct AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int mi_row,
+    int mi_col, const MV *ref_mv, unsigned int *y_sad_zero,
+    int me_search_size_col, int me_search_size_row);
 
 #ifdef __cplusplus
 }  // extern "C"

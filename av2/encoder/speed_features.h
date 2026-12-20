@@ -151,7 +151,6 @@ typedef struct {
 
   // Prune tx type search using previous frame stats.
   int prune_tx_type_using_stats;
-  int prune_tx_type_est_rd;
 
   // Flag used to control the winner mode processing for tx type pruning for
   // inter blocks. It enables further tx type mode pruning based on ML model for
@@ -633,7 +632,6 @@ typedef struct PARTITION_SPEED_FEATURES {
   //    inter frames.
   // 2: no margin in inter frames.
   int prune_rect_split_by_rd;
-  int prune_part_4_with_partition_boundary;
 } PARTITION_SPEED_FEATURES;
 
 // True when the two-pass superblock partition search runs at all.
@@ -1401,9 +1399,7 @@ typedef struct TX_SPEED_FEATURES {
 
   // Base qindex upper bound for applying the adaptive TCQ threshold
   int adaptive_tcq_threshold_qidx;
-  int txb_split_cap;
   int prune_ist_by_best_rd;
-  bool enable_adaptive_tcq_threshold;
 
   // Delay the trellis (TCQ) start position at the RD-search call sites by
   // pruning trailing level-1 coefficients that are isolated by a long zero run
@@ -1619,8 +1615,6 @@ typedef struct LOOP_FILTER_SPEED_FEATURES {
   // If set, the CCSO search computes the distortion of every filter unit from
   // the class statistics instead of filtering the plane.
   int ccso_dist_from_stats;
-  int early_terminate_ccso_search_by_cost;
-  int ccso_chroma_dep;
 } LOOP_FILTER_SPEED_FEATURES;
 
 typedef struct REALTIME_SPEED_FEATURES {

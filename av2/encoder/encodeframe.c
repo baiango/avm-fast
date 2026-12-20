@@ -14,6 +14,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "config/avm_config.h"
@@ -59,6 +60,7 @@
 #include "av2/encoder/encodemv.h"
 #include "av2/encoder/encodetxb.h"
 #include "av2/encoder/tip_memo.h"
+#include "av2/encoder/tip_search.h"
 #include "av2/encoder/ethread.h"
 #include "av2/encoder/extend.h"
 #include "av2/encoder/ml.h"
@@ -289,6 +291,30 @@ static unsigned int get_sb_source_sad(const AV2_COMP *cpi, const MACROBLOCK *x,
 
   if (mi_row + block_height <= cpi->common.mi_params.mi_rows &&
       mi_col + block_width <= cpi->common.mi_params.mi_cols) {
+    // Reuse 64x64 source SADs already computed in
+    // av2_rc_scene_detection_onepass_rt() when operating on unscaled frames.
+    if (cpi->src_sad_blk_64x64 != NULL && cpi->source == cpi->unscaled_source &&
+        cpi->last_source == cpi->unscaled_last_source &&
+        cpi->oxcf.tune_cfg.tuning != AVM_TUNE_VMAF_NEG_MAX_GAIN &&
+        (sb_size == BLOCK_64X64 || sb_size == BLOCK_128X128 ||
+         sb_size == BLOCK_256X256)) {
+      const int cols64 = cpi->common.width >> 6;
+      const int rows64 = cpi->common.height >> 6;
+      const int step64 = block_width >> 4;
+      const int r0 = mi_row >> 4;
+      const int c0 = mi_col >> 4;
+      if (cols64 * rows64 == cpi->src_sad_blk_alloc_size && r0 >= 0 &&
+          c0 >= 0 && r0 + step64 <= rows64 && c0 + step64 <= cols64) {
+        assert((mi_row & 15) == 0 && (mi_col & 15) == 0);
+        uint64_t sum = 0;
+        for (int r = 0; r < step64; ++r) {
+          for (int c = 0; c < step64; ++c) {
+            sum += cpi->src_sad_blk_64x64[(r0 + r) * cols64 + (c0 + c)];
+          }
+        }
+        return (unsigned int)sum;
+      }
+    }
     return cpi->fn_ptr[sb_size].sdf(src_y, src_stride, last_src_y,
                                     last_src_stride);
   }
@@ -741,6 +767,7 @@ static AVM_INLINE void adjust_rdmult_tpl_model(AV2_COMP *cpi, MACROBLOCK *x,
     const int dr =
         av2_get_rdmult_delta(cpi, sb_size, mi_row, mi_col, orig_rdmult);
     x->rdmult = dr;
+    av2_set_error_per_bit(&x->mv_costs, dr);
   }
 }
 
@@ -791,14 +818,9 @@ static INLINE void init_encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
   SB_INFO *sbi = xd->sbi;
 
   const SPEED_FEATURES *sf = &cpi->sf;
-  const int use_simple_motion_search =
-      (sf->part_sf.simple_motion_search_split ||
-       sf->part_sf.simple_motion_search_early_term_none ||
-       sf->part_sf.ml_early_term_after_part_split_level) &&
-      !frame_is_intra_only(cm);
   // Tree-level valid flags gate the motion search, so they must reset with the
-  // buffers.
-  if (use_simple_motion_search && !preserve_sms_cache) {
+  // buffers whenever any SMS pruning feature is active on this frame.
+  if (av2_use_simple_motion_search(cpi) && !preserve_sms_cache) {
     init_simple_motion_search_mvs(sms_root);
   }
   (void)sbi;
@@ -818,7 +840,9 @@ static INLINE void init_encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
 
   // Reset hash state for transform/mode rd hash information
   reset_hash_records(&x->txfm_search_info);
-  av2_zero(x->picked_ref_frames_mask);
+  if (!sf->rt_sf.use_nonrd_pickmode) {
+    av2_zero(x->picked_ref_frames_mask);
+  }
   av2_invalid_rd_stats(rd_cost);
   if (sf->part_sf.partition_search_type != VAR_BASED_PARTITION &&
       sf->part_sf.partition_search_type != FIXED_PARTITION) {
@@ -884,9 +908,13 @@ static AVM_INLINE void perform_one_partition_pass(
   av2_invalid_rd_stats(&dummy_rdc);
   const int intra_sdp_enabled = is_sdp_enabled_in_keyframe(cm);
   const int total_loop_num = intra_sdp_enabled ? 2 : 1;
+  // During the dry pass, skip the key-frame chroma SDP pass (CHROMA_PART);
+  // chroma partitioning depends on the final wet-pass luma partition tree.
+  const int pass_loop_num =
+      (multi_pass_mode == SB_DRY_PASS) ? 1 : total_loop_num;
   x->is_whole_sb = mi_row + mi_size_high[sb_size] <= cm->mi_params.mi_rows &&
                    mi_col + mi_size_wide[sb_size] <= cm->mi_params.mi_cols;
-  for (int loop_idx = 0; loop_idx < total_loop_num; loop_idx++) {
+  for (int loop_idx = 0; loop_idx < pass_loop_num; loop_idx++) {
     const BLOCK_SIZE min_partition_size = sb_enc->min_partition_size;
     xd->tree_type =
         (total_loop_num == 1 ? SHARED_PART
@@ -902,11 +930,12 @@ static AVM_INLINE void perform_one_partition_pass(
       pc_root->region_type = INTRA_REGION;
     }
 
-    const PARTITION_TREE *template_tree =
-        multi_pass_params ? multi_pass_params->template_tree : NULL;
-    assert(IMPLIES(template_tree, total_loop_num == 1) &&
-           "perform_one_partition_pass cannot handle fixed partitioning for "
-           "erp yet.");
+    av2_set_two_pass_flags(cpi, x, multi_pass_mode, NULL);
+    // Only the luma/shared pass (loop_idx == 0) uses the dry-pass template
+    // tree; the chroma SDP pass (loop_idx == 1) uses ptree_luma instead.
+    const PARTITION_TREE *template_tree = (loop_idx == 0 && multi_pass_params)
+                                              ? multi_pass_params->template_tree
+                                              : NULL;
 #if CONFIG_ML_PART_SPLIT
     int force_prune_flags[3] = { 0, 0, 0 };
 #endif  // CONFIG_ML_PART_SPLIT
@@ -932,6 +961,16 @@ static AVM_INLINE void perform_two_pass_partition_search(
     AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data, TokenExtra **tp,
     TokenExtra **tp_chroma, const int mi_row, const int mi_col,
     bool fast_two_pass);
+
+/*!
+ * \brief A helper struct that stores the FRAME_CONTEXT and TxCache.
+ */
+typedef struct {
+  /*!\brief Tile entropy context backup. */
+  FRAME_CONTEXT tctx;
+  /*!\brief Transform search result cache backup. */
+  TxCache tx_cache;
+} BackupCtx;
 
 /*!\brief Perform partition search twice (for unit testing only).
  *
@@ -959,15 +998,23 @@ static AVM_INLINE void perform_two_partition_passes(
   av2_backup_sb_state(&sb_fp_stats, cpi, td, tile_data, mi_row, mi_col);
   REF_MV_BANK stored_mv_bank = td->mb.e_mbd.ref_mv_bank;
   WARP_PARAM_BANK stored_warp_bank = td->mb.e_mbd.warp_param_bank;
+
+  BackupCtx *backup_ctx = NULL;
+  CHECK_MEM_ERROR(cm, backup_ctx, avm_malloc(sizeof(*backup_ctx)));
+  backup_ctx->tctx = tile_data->tctx;
+  TokenExtra *const stored_tp = *tp;
+  TokenExtra *const stored_tp_chroma = *tp_chroma;
+  const int stored_palette_pixels = td->mb.palette_pixels;
+  const int stored_intrabc_used = td->intrabc_used;
+  const int stored_deltaq_used = td->deltaq_used;
+  const int stored_base_qindex = td->mb.e_mbd.current_base_qindex;
   // The transform search result cache is updated by the first pass too, which
   // would then narrow the search of the second pass. It is too large for
   // SB_FIRST_PASS_STATS, so back it up separately here (unit test only).
   TxCache *const tx_cache = td->mb.txfm_search_info.tx_result_cache;
-  TxCache *tx_cache_backup = NULL;
   if (cpi->sf.tx_sf.use_tx_result_cache) {
     assert(tx_cache != NULL);
-    CHECK_MEM_ERROR(cm, tx_cache_backup, avm_malloc(sizeof(*tx_cache_backup)));
-    memcpy(tx_cache_backup, tx_cache, sizeof(*tx_cache_backup));
+    memcpy(&backup_ctx->tx_cache, tx_cache, sizeof(backup_ctx->tx_cache));
   }
   if (use_two_pass_search) {
     perform_two_pass_partition_search(cpi, td, tile_data, tp, tp_chroma, mi_row,
@@ -988,10 +1035,17 @@ static AVM_INLINE void perform_two_partition_passes(
   av2_restore_sb_state(&sb_fp_stats, cpi, td, tile_data, mi_row, mi_col);
   td->mb.e_mbd.ref_mv_bank = stored_mv_bank;
   td->mb.e_mbd.warp_param_bank = stored_warp_bank;
-  if (tx_cache_backup) {
-    memcpy(tx_cache, tx_cache_backup, sizeof(*tx_cache));
-    avm_free(tx_cache_backup);
+  tile_data->tctx = backup_ctx->tctx;
+  *tp = stored_tp;
+  *tp_chroma = stored_tp_chroma;
+  td->mb.palette_pixels = stored_palette_pixels;
+  td->intrabc_used = stored_intrabc_used;
+  td->deltaq_used = stored_deltaq_used;
+  td->mb.e_mbd.current_base_qindex = stored_base_qindex;
+  if (cpi->sf.tx_sf.use_tx_result_cache) {
+    memcpy(tx_cache, &backup_ctx->tx_cache, sizeof(*tx_cache));
   }
+  avm_free(backup_ctx);
   if (use_two_pass_search) {
     perform_two_pass_partition_search(cpi, td, tile_data, tp, tp_chroma, mi_row,
                                       mi_col, fast_two_pass);
@@ -1001,6 +1055,27 @@ static AVM_INLINE void perform_two_partition_passes(
   }
 }
 
+// Whether the dry pass coded this unsplit node as one inter block of the same
+// size with no residual (or skip mode).
+static AVM_INLINE int is_dry_pass_skip_none(const AV2_COMMON *cm,
+                                            const PARTITION_TREE *part_tree,
+                                            int min_side_px) {
+  const BLOCK_SIZE bsize = part_tree->bsize;
+  if (AVMMAX(block_size_wide[bsize], block_size_high[bsize]) < min_side_px) {
+    return 0;
+  }
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  if (part_tree->mi_row >= mi_params->mi_rows ||
+      part_tree->mi_col >= mi_params->mi_cols) {
+    return 0;
+  }
+  const MB_MODE_INFO *const mbmi = mi_params->mi_grid_base[get_mi_grid_idx(
+      mi_params, part_tree->mi_row, part_tree->mi_col)];
+  if (!mbmi || mbmi->sb_type[PLANE_TYPE_Y] != bsize) return 0;
+  if (!is_inter_ref_frame(mbmi->ref_frame[0])) return 0;
+  return mbmi->skip_txfm[PLANE_TYPE_Y] || mbmi->skip_mode;
+}
+
 /*!\brief Mark the small nodes of the dry-pass tree as "search again".
  *
  * \ingroup partition_search
@@ -1008,10 +1083,17 @@ static AVM_INLINE void perform_two_partition_passes(
  * Clears the shape of every node smaller than min_bsize so the wet pass is
  * free to choose its own. If resplit_max_side_px > 0, also clears unsplit
  * blocks up to that pixel size; 0 disables the re-split step.
+ *
+ * If keep_skip_cm is non-NULL, unsplit blocks of at least
+ * keep_skip_min_side_px pixels that the dry pass coded as inter blocks with
+ * no residual (or skip mode) of the same size are left as is, so the wet pass
+ * does not re-search them. The dry-pass mi grid must still be populated.
  */
 static AVM_INLINE void set_min_none_to_invalid(PARTITION_TREE *part_tree,
                                                BLOCK_SIZE min_bsize,
-                                               int resplit_max_side_px) {
+                                               int resplit_max_side_px,
+                                               const AV2_COMMON *keep_skip_cm,
+                                               int keep_skip_min_side_px) {
   if (!part_tree) return;
   const BLOCK_SIZE bsize = part_tree->bsize;
   const PARTITION_TYPE part_type = part_tree->partition;
@@ -1027,6 +1109,9 @@ static AVM_INLINE void set_min_none_to_invalid(PARTITION_TREE *part_tree,
   // Re-split unsplit blocks up to the cutoff. Bigger unsplit blocks are
   // usually flat, so re-searching them rarely pays.
   if (resplit_max_side_px > 0 && part_type == PARTITION_NONE) {
+    if (keep_skip_cm &&
+        is_dry_pass_skip_none(keep_skip_cm, part_tree, keep_skip_min_side_px))
+      return;
     if (AVMMAX(block_size_wide[bsize], block_size_high[bsize]) <=
         resplit_max_side_px) {
       part_tree->partition = PARTITION_INVALID;
@@ -1053,22 +1138,20 @@ static AVM_INLINE void set_min_none_to_invalid(PARTITION_TREE *part_tree,
 
   for (int idx = 0; idx < num_subtrees; idx++) {
     set_min_none_to_invalid(part_tree->sub_tree[idx], min_bsize,
-                            resplit_max_side_px);
+                            resplit_max_side_px, keep_skip_cm,
+                            keep_skip_min_side_px);
   }
-}
-
-// 8-bit-equivalent qindex: strips the bit-depth offset so the threshold
-// below matches the command-line --qp regardless of input bit depth.
-static AVM_INLINE int two_pass_qindex_8bit_equiv(int base_qindex,
-                                                 int bit_depth) {
-  const int qindex_8b = base_qindex - (bit_depth - AVM_BITS_8) * MAXQ_OFFSET;
-  assert(qindex_8b >= 0);
-  return qindex_8b;
 }
 
 // Above this qindex the schedule uses a larger dry-pass floor and a
 // smaller wet-pass re-split cutoff.
 #define TWO_PASS_QP_SCHEDULE_HIGH_QP_THRESH 200
+#define TWO_PASS_KF_HIGH_QP_THRESH_RA 150
+#define TWO_PASS_KF_HIGH_QP_THRESH_AI 210
+
+// Lowest pyramid level at which the wet-pass keep of skipped NONE blocks
+// applies.
+#define WET_PASS_KEEP_SKIP_MIN_PYRAMID_LEVEL 2
 
 // Dry-pass floor. 32x32 at high QP, 16x16 otherwise.
 static AVM_INLINE BLOCK_SIZE two_pass_dry_pass_floor(int qindex_8b) {
@@ -1081,6 +1164,15 @@ static AVM_INLINE int two_pass_resplit_max_side_px(int qindex_8b) {
   return qindex_8b >= TWO_PASS_QP_SCHEDULE_HIGH_QP_THRESH ? 64 : 128;
 }
 
+static AVM_INLINE int intra_resplit_max_side(AV2_COMP *cpi, int qindex_8b) {
+  const bool is_all_intra_mode =
+      cpi->oxcf.kf_cfg.key_freq_max == 0 && cpi->oxcf.kf_cfg.key_freq_min == 0;
+  const int kf_high_qp_thresh = is_all_intra_mode
+                                    ? TWO_PASS_KF_HIGH_QP_THRESH_AI
+                                    : TWO_PASS_KF_HIGH_QP_THRESH_RA;
+  return (qindex_8b < kf_high_qp_thresh) ? 32 : 0;
+}
+
 /*!\brief Performs partition search in two passes.
  *
  * \ingroup partition_search
@@ -1088,6 +1180,7 @@ static AVM_INLINE int two_pass_resplit_max_side_px(int qindex_8b) {
  * refines it. Minimum bsize is BLOCK_16X16 (BLOCK_32X32 at high QP on the
  * fast level); the second pass recurses from BLOCK_32X32 (BLOCK_64X64 at
  * high QP on the fast level). Conservative level uses the low-QP values.
+ * Intra frames always use the 16x16 floor and re-split up to 32x32.
  */
 static AVM_INLINE void perform_two_pass_partition_search(
     AV2_COMP *cpi, ThreadData *td, TileDataEnc *tile_data, TokenExtra **tp,
@@ -1099,34 +1192,53 @@ static AVM_INLINE void perform_two_pass_partition_search(
   MACROBLOCKD *const xd = &x->e_mbd;
 
   const BLOCK_SIZE sb_size = cm->sb_size;
-  assert(!frame_is_intra_only(cm));
+  const bool is_intra_only = frame_is_intra_only(cm);
 
   // QP schedule is fast-only. Conservative uses 16x16 floor and 0 (skip
   // re-split), leaving its behavior unchanged.
-  const int qindex_8b = two_pass_qindex_8bit_equiv(cm->quant_params.base_qindex,
-                                                   cm->seq_params.bit_depth);
-  const BLOCK_SIZE dry_floor =
-      fast_two_pass ? two_pass_dry_pass_floor(qindex_8b) : BLOCK_16X16;
-  const int resplit_max_side =
-      fast_two_pass ? two_pass_resplit_max_side_px(qindex_8b) : 0;
+  const int qindex_8b = get_qindex_8bit_equiv(cm->quant_params.base_qindex,
+                                              cm->seq_params.bit_depth);
+  BLOCK_SIZE dry_floor = BLOCK_16X16;
+  int resplit_max_side = 0;
+  if (is_intra_only && fast_two_pass) {
+    resplit_max_side = intra_resplit_max_side(cpi, qindex_8b);
+  } else {
+    if (fast_two_pass) dry_floor = two_pass_dry_pass_floor(qindex_8b);
+    if (fast_two_pass)
+      resplit_max_side = two_pass_resplit_max_side_px(qindex_8b);
+  }
 
   // First pass to estimate partition structures
   SB_FIRST_PASS_STATS sb_fp_stats;
   av2_backup_sb_state(&sb_fp_stats, cpi, td, tile_data, mi_row, mi_col);
-  // Dry pass: rough shape only, floor at dry_floor.
-  x->sb_enc.min_partition_size = dry_floor;
+  // Dry pass: rough shape only, floor at dry_floor clamped to [min, max].
+  const BLOCK_SIZE eff_dry_floor =
+      AVMMIN(AVMMAX(x->sb_enc.min_partition_size, dry_floor),
+             x->sb_enc.max_partition_size);
+  x->sb_enc.min_partition_size = eff_dry_floor;
   // Drop the previous superblock's dry-pass rd records. The recorded rdcosts
   // are in the dry pass's rdmult units, which the wet pass must not recompute.
   if (fast_two_pass) av2_zero(x->unit_dry_rd);
+  x->dry_static_256 = false;
   perform_one_partition_pass(cpi, td, tile_data, tp, tp_chroma, mi_row, mi_col,
                              SB_DRY_PASS, NULL, 0);
   PARTITION_TREE *part_ref = xd->sbi->ptree_root[0];
   // Set this to NULL otherwise part_ref will get freed in the second pass.
   xd->sbi->ptree_root[0] = NULL;
-  // Trust the dry-pass shape for >= (dry_floor << 1) blocks; re-search
+  // Optionally keep dry-pass skipped NONE blocks of deeper-pyramid frames.
+  const AV2_COMMON *const keep_skip_cm =
+      (fast_two_pass && cpi->sf.part_sf.wet_pass_keep_skip_none_min_side > 0 &&
+       cm->current_frame.pyramid_level >= WET_PASS_KEEP_SKIP_MIN_PYRAMID_LEVEL)
+          ? cm
+          : NULL;
+  // Trust the dry-pass shape for >= (eff_dry_floor << 1) blocks; re-search
   // smaller ones. The trust boundary moves with the dry-pass floor.
-  set_min_none_to_invalid(part_ref, get_larger_sqr_bsize(dry_floor),
-                          resplit_max_side);
+  const BLOCK_SIZE trust_min_bsize = (eff_dry_floor == BLOCK_256X256)
+                                         ? BLOCK_256X256
+                                         : get_larger_sqr_bsize(eff_dry_floor);
+  set_min_none_to_invalid(part_ref, trust_min_bsize, resplit_max_side,
+                          keep_skip_cm,
+                          cpi->sf.part_sf.wet_pass_keep_skip_none_min_side);
 
   // Second pass. Fast reuses the dry pass's simple motion searches;
   // conservative starts clean. The wet pass runs init_encode_rd_sb() at its
@@ -1281,8 +1393,11 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
       const BLOCK_SIZE min_partition_size = x->sb_enc.min_partition_size;
       init_encode_rd_sb(cpi, td, tile_data, sms_root, &dummy_rdc, mi_row,
                         mi_col, 1, 0);
+      const bool use_nonrd_part =
+          cpi->sf.rt_sf.use_nonrd_partition &&
+          !(cpi->sf.rt_sf.use_nonrd_pickmode && total_loop_num > 1);
       PC_TREE *pc_root;
-      if (cpi->sf.rt_sf.use_nonrd_partition) {
+      if (use_nonrd_part) {
         if (!td->pc_root) {
           td->pc_root = av2_alloc_pc_tree_node(
               xd->tree_type, mi_row, mi_col, cm->sb_size, sb_size, NULL,
@@ -1295,7 +1410,7 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
                                          PARTITION_NONE, 0, 1, ss_x, ss_y);
       }
       av2_reset_ptree_in_sbi(xd->sbi, xd->tree_type);
-      av2_build_partition_tree_var_based_partitioning(
+      av2_build_partition_tree_fixed_partitioning(
           cm, xd->tree_type, mi_row, mi_col,
           xd->sbi->ptree_root[av2_get_sdp_idx(xd->tree_type)],
           xd->tree_type == CHROMA_PART ? xd->sbi->ptree_root[0] : NULL);
@@ -1306,7 +1421,7 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
           (intra_sdp_enabled && xd->tree_type == CHROMA_PART) ? tp_chroma : tp;
       PARTITION_TREE *const ptree_luma =
           (xd->tree_type == CHROMA_PART) ? xd->sbi->ptree_root[0] : NULL;
-      if (cpi->sf.rt_sf.use_nonrd_partition) {
+      if (use_nonrd_part) {
         av2_nonrd_use_partition(
             cpi, td, tile_data, mi, tp_start, mi_row, mi_col, sb_size,
             xd->sbi->ptree_root[av2_get_sdp_idx(xd->tree_type)], pc_root,
@@ -1342,8 +1457,7 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
     // Sets the sb_mv_precision
     x->e_mbd.sbi->sb_mv_precision = cm->features.fr_mv_precision;
 
-    const bool use_two_pass_search = !frame_is_intra_only(cm) &&
-                                     bru_is_sb_active(cm, mi_col, mi_row) &&
+    const bool use_two_pass_search = bru_is_sb_active(cm, mi_col, mi_row) &&
                                      av2_two_pass_part_enabled(&sf->part_sf);
     // Only the fast level opts into the extra re-split of unsplit blocks.
     const bool fast_two_pass = av2_two_pass_part_is_fast(&sf->part_sf);
@@ -1377,7 +1491,7 @@ static AVM_INLINE void encode_rd_sb(AV2_COMP *cpi, ThreadData *td,
   // TODO(angiebird): Let inter_mode_rd_model_estimation support multi-tile.
   if (cpi->sf.inter_sf.inter_mode_rd_model_estimation == 1 &&
       cm->tiles.cols == 1 && cm->tiles.rows == 1) {
-    av2_inter_mode_data_fit(tile_data, x->rdmult);
+    av2_inter_mode_data_fit(tile_data);
   }
   // The memo belongs to this thread's superblock; copies of x made outside
   // this function must not reach it.
@@ -1826,6 +1940,7 @@ static AVM_INLINE void encode_sb_row(AV2_COMP *cpi, ThreadData *td,
     x->source_variance = UINT_MAX;
     x->source_sad = UINT_MAX;
     x->source_sad_level = kMedSad;
+    x->force_zeromv_skip_for_sb_nonrd = 0;
     td->mb.cb_coef_buff = av2_get_cb_coeff_buffer(cpi, mi_row, mi_col);
 
     av2_reset_refmv_bank(cm, xd, tile_info, mi_row, mi_col);
@@ -2155,7 +2270,7 @@ void av2_encode_tile(AV2_COMP *cpi, ThreadData *td, int tile_row,
   av2_init_above_context(&cm->above_contexts, av2_num_planes(cm), tile_row,
                          &td->mb.e_mbd);
 
-  if (cpi->oxcf.intra_mode_cfg.enable_cfl_intra)
+  if (cm->seq_params.enable_cfl_intra)
     av2_cfl_init(&td->mb.e_mbd.cfl, &cm->seq_params);
 
   av2_crc32c_calculator_init(
@@ -2189,6 +2304,7 @@ static AVM_INLINE void encode_tiles(AV2_COMP *cpi) {
 
   av2_init_tile_data(cpi);
   alloc_inter_modes_info_data(cm, &cpi->td.mb);
+  av2_init_cyclic_refresh_counters(&cpi->td.mb);
 
   for (tile_row = 0; tile_row < tile_rows; ++tile_row) {
     for (tile_col = 0; tile_col < tile_cols; ++tile_col) {
@@ -2538,16 +2654,9 @@ static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
                                   td->mb.tmp_conv_dst,
                                   av2_enc_calc_subpel_params,
                                   0 /* copy_refined_mvs */);
-
-          int64_t this_sse = avm_highbd_get_y_sse(cpi->source, tip_frame_buf);
-          this_sse +=
-              avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
-                             tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
-                             cpi->source->uv_width, cpi->source->uv_height);
-          this_sse +=
-              avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
-                             tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
-                             cpi->source->uv_width, cpi->source->uv_height);
+          const int64_t this_sse =
+              av2_enc_tip_sse(cpi, cpi->source, tip_frame_buf,
+                              1 /* include_chroma */);
           if (this_sse < best_sse) {
             best_wtd_index = wtd_index;
             best_sse = this_sse;
@@ -2559,9 +2668,9 @@ static AVM_INLINE void decide_tip_setting_and_setup_tip_frame(AV2_COMP *cpi) {
       cm->tip_global_wtd_index = 0;
     }
 
-    av2_setup_tip_frame_ctx(tip_search_ctx, cm, &td->mb.e_mbd, NULL,
-                            td->mb.tmp_conv_dst, av2_enc_calc_subpel_params,
-                            0 /* copy_refined_mvs */);
+    // TIP-first builds the reference frame after its search, if at all.
+    if (!av2_tip_first_defer_ref(cpi))
+      av2_enc_build_tip_frame(cpi, 0 /* copy_refined_mvs */);
     av2_tip_enc_search_ctx_destroy(tip_search_ctx);
   }
 }
@@ -2790,6 +2899,22 @@ static int r5_bawp_hist_worker(void *data1, void *data2) {
   return 1;
 }
 
+// GOP-level BAWP pruning (sf->inter_sf.prune_bawp_by_gop_usage). Returns 1 if
+// BAWP is to be turned off for the current frame: a frame at pyramid level
+// >= 3 whose GOP's level-1 and level-2 frames used BAWP on average on at most
+// half of their BAWP-eligible area. Intra and level-1 frames start a new GOP.
+static int should_prune_bawp_by_gop_usage(AV2_COMP *const cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const unsigned int level = cm->current_frame.pyramid_level;
+  if (frame_is_intra_only(cm) || level == 1) {
+    cpi->bawp_gop_usage[0] = cpi->bawp_gop_usage[1] = -1;
+    return 0;
+  }
+  if (level < 3) return 0;
+  if (cpi->bawp_gop_usage[0] < 0 || cpi->bawp_gop_usage[1] < 0) return 0;
+  return cpi->bawp_gop_usage[0] + cpi->bawp_gop_usage[1] <= 1.0;
+}
+
 static int av2_set_on_bawp_picture_level(AV2_COMP *const cpi) {
   int enable_curr_pic_bawp = 0;
   assert(cpi->sf.inter_sf.enable_fast_bawp == 1);
@@ -3007,6 +3132,190 @@ void av2_enc_setup_ph_frame(AV2_COMP *cpi) {
     cm->features.allow_parity_hiding = true;
 }
 
+// Returns the distance in uint32_t values between rows of the frame hash
+// buffers. The table fill reads the buffers column by column, 2 or more rows at
+// a time. An odd multiple of 8 values ensures a 2-row step is an odd number of
+// 64-byte cache lines, avoiding cache-set thrashing on power-of-2 widths.
+static int get_intrabc_hash_stride(int width) {
+  return ALIGN_POWER_OF_TWO(width, 3) | 8;
+}
+
+static void get_intrabc_hash_region(const YV12_BUFFER_CONFIG *source,
+                                    const AV2_COMMON *cm,
+                                    const IntraBCHashInfo *intrabc_hash_info,
+                                    int table_idx, IntraBCHashRegion *region) {
+  const int tile_cols = intrabc_hash_info->tile_cols_per_table;
+  const int tile_rows = intrabc_hash_info->tile_rows_per_table;
+  const int first_row = (table_idx / intrabc_hash_info->table_cols) * tile_rows;
+  const int first_col = (table_idx % intrabc_hash_info->table_cols) * tile_cols;
+  const int last_row = AVMMIN(first_row + tile_rows, cm->tiles.rows) - 1;
+  const int last_col = AVMMIN(first_col + tile_cols, cm->tiles.cols) - 1;
+  TileInfo first_tile;
+  TileInfo last_tile;
+  av2_tile_init(&first_tile, cm, first_row, first_col);
+  av2_tile_init(&last_tile, cm, last_row, last_col);
+  region->x_start = first_tile.mi_col_start * MI_SIZE;
+  region->y_start = first_tile.mi_row_start * MI_SIZE;
+  region->x_end = AVMMIN(last_tile.mi_col_end * MI_SIZE, source->y_crop_width);
+  region->y_end = AVMMIN(last_tile.mi_row_end * MI_SIZE, source->y_crop_height);
+}
+
+static void compute_intrabc_hash_table_grid(const CommonTileParams *tiles,
+                                            int *out_table_cols,
+                                            int *out_table_rows,
+                                            int *out_tile_cols_per_table,
+                                            int *out_tile_rows_per_table) {
+  int table_cols = tiles->cols;
+  int table_rows = tiles->rows;
+  while (table_cols * table_rows > MAX_INTRABC_HASH_TABLES) {
+    if (table_cols >= table_rows) {
+      table_cols = (table_cols + 1) / 2;
+    } else {
+      table_rows = (table_rows + 1) / 2;
+    }
+  }
+  const int tile_cols_per_table = (tiles->cols + table_cols - 1) / table_cols;
+  const int tile_rows_per_table = (tiles->rows + table_rows - 1) / table_rows;
+  *out_tile_cols_per_table = tile_cols_per_table;
+  *out_tile_rows_per_table = tile_rows_per_table;
+  *out_table_cols =
+      (tiles->cols + tile_cols_per_table - 1) / tile_cols_per_table;
+  *out_table_rows =
+      (tiles->rows + tile_rows_per_table - 1) / tile_rows_per_table;
+}
+
+static int get_max_intrabc_hash_size(const AV2_COMP *cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const int sb_size = 1 << (cm->mib_size_log2 + MI_SIZE_LOG2);
+  if ((frame_is_intra_only(cm) && cpi->sf.rt_sf.prune_intrabc_on_keyframe) ||
+      (!frame_is_intra_only(cm) &&
+       cpi->sf.inter_sf.skip_eval_intrabc_in_inter_frame == 2)) {
+    return AVMMIN(block_size_wide[BLOCK_16X16], sb_size);
+  }
+  return AVMMIN(sb_size, MAX_INTRABC_HASH_BLOCK_SIZE);
+}
+
+static bool has_intrabc_hash_table_4x4(const AV2_COMMON *cm) {
+  return block_size_wide[cm->mi_params.mi_alloc_bsize] <= 4;
+}
+
+bool av2_build_intrabc_hash_table(AV2_COMP *cpi, int table_idx) {
+  const AV2_COMMON *const cm = &cpi->common;
+  IntraBCHashInfo *const intrabc_hash_info = &cpi->td.mb.intrabc_hash_info;
+  assert(intrabc_hash_info->tile_tables != NULL);
+  assert(table_idx >= 0 && table_idx < intrabc_hash_info->num_tile_tables);
+  uint32_t **const block_hash_values = intrabc_hash_info->frame_hash_buffer;
+  const int pic_width = cpi->source->y_crop_width;
+  const int pic_height = cpi->source->y_crop_height;
+  if (pic_width != intrabc_hash_info->frame_hash_width ||
+      pic_height != intrabc_hash_info->frame_hash_height) {
+    return false;
+  }
+  const int hash_stride = get_intrabc_hash_stride(pic_width);
+  IntraBCHashRegion region;
+  get_intrabc_hash_region(cpi->source, cm, intrabc_hash_info, table_idx,
+                          &region);
+  hash_table *const table = &intrabc_hash_info->tile_tables[table_idx];
+
+  uint32_t *const hash_4x4 =
+      has_intrabc_hash_table_4x4(cm) ? block_hash_values[1] : NULL;
+  if (!av2_generate_block_8x8_hash_value(intrabc_hash_info, cpi->source,
+                                         &region, hash_4x4,
+                                         block_hash_values[0], hash_stride)) {
+    return false;
+  }
+  if (hash_4x4 != NULL && !av2_add_to_hash_map_by_row_with_precal_data(
+                              table, hash_4x4, hash_stride, &region, 4)) {
+    return false;
+  }
+
+  const int min_alloc_size = block_size_wide[cm->mi_params.mi_alloc_bsize];
+  const int max_size = get_max_intrabc_hash_size(cpi);
+  int src_idx = 0;
+  for (int size = 8; size <= max_size; size *= 2) {
+    if (size > 8) {
+      av2_generate_block_hash_value(intrabc_hash_info, &region, size,
+                                    block_hash_values[src_idx],
+                                    block_hash_values[!src_idx], hash_stride);
+      src_idx = !src_idx;
+    }
+    if (size >= min_alloc_size &&
+        !av2_add_to_hash_map_by_row_with_precal_data(
+            table, block_hash_values[src_idx], hash_stride, &region, size)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void build_intrabc_hash_tables(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  IntraBCHashInfo *const intrabc_hash_info = &cpi->td.mb.intrabc_hash_info;
+  const int pic_width = cpi->source->y_crop_width;
+  const int pic_height = cpi->source->y_crop_height;
+  const int hash_stride =
+      pic_width > 0 ? get_intrabc_hash_stride(pic_width) : 0;
+  const size_t elem_size = sizeof(*intrabc_hash_info->frame_hash_buffer[0]);
+  bool error = pic_width <= 0 || pic_height <= 0 ||
+               (size_t)hash_stride > SIZE_MAX / elem_size / (size_t)pic_height;
+  const size_t needed_elems =
+      error ? 0 : (size_t)hash_stride * (size_t)pic_height;
+  int table_cols, table_rows, tile_cols_per_table, tile_rows_per_table;
+  compute_intrabc_hash_table_grid(&cm->tiles, &table_cols, &table_rows,
+                                  &tile_cols_per_table, &tile_rows_per_table);
+  const int num_tables = table_cols * table_rows;
+
+  // The second buffer is only needed for 4x4 hashes or sizes above 8x8.
+  const bool needs_second_buffer =
+      has_intrabc_hash_table_4x4(cm) || get_max_intrabc_hash_size(cpi) > 8;
+  const int num_buffers = needs_second_buffer ? 2 : 1;
+  if (!needs_second_buffer && intrabc_hash_info->frame_hash_buffer[1] != NULL) {
+    avm_free(intrabc_hash_info->frame_hash_buffer[1]);
+    intrabc_hash_info->frame_hash_buffer[1] = NULL;
+    intrabc_hash_info->frame_hash_buffer_size[1] = 0;
+  }
+
+  for (int j = 0; j < num_buffers && !error; ++j) {
+    if (intrabc_hash_info->frame_hash_buffer_size[j] < needed_elems) {
+      avm_free(intrabc_hash_info->frame_hash_buffer[j]);
+      intrabc_hash_info->frame_hash_buffer[j] =
+          (uint32_t *)avm_malloc(elem_size * needed_elems);
+      if (intrabc_hash_info->frame_hash_buffer[j] == NULL) {
+        intrabc_hash_info->frame_hash_buffer_size[j] = 0;
+        error = true;
+        break;
+      }
+      intrabc_hash_info->frame_hash_buffer_size[j] = needed_elems;
+    }
+  }
+  if (!error) {
+    intrabc_hash_info->frame_hash_width = pic_width;
+    intrabc_hash_info->frame_hash_height = pic_height;
+  }
+
+  av2_hash_table_init(intrabc_hash_info);
+  if (error || !av2_hash_tables_create(intrabc_hash_info, num_tables)) {
+    av2_hash_tables_destroy(intrabc_hash_info);
+    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                       "Error allocating intrabc_hash_table and buffers");
+  }
+  intrabc_hash_info->tile_cols_per_table = tile_cols_per_table;
+  intrabc_hash_info->tile_rows_per_table = tile_rows_per_table;
+  intrabc_hash_info->table_cols = table_cols;
+  intrabc_hash_info->table_rows = table_rows;
+
+  const int num_workers = AVMMIN(mt_info->num_workers, num_tables);
+  if (!av2_build_intrabc_hash_tables_mt(cpi, num_workers)) {
+    av2_hash_tables_destroy(intrabc_hash_info);
+    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                       "Error adding data to intrabc_hash_table");
+  }
+  if (!cpi->oxcf.kf_cfg.enable_intrabc_ext) {
+    av2_hash_free_frame_buffers(intrabc_hash_info);
+  }
+}
+
 /*!\brief Encoder setup(only for the current frame), encoding, and recontruction
  * for a single frame
  *
@@ -3021,14 +3330,18 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   MACROBLOCKD *const xd = &x->e_mbd;
   RD_COUNTS *const rdc = &cpi->td.rd_counts;
   FrameProbInfo *const frame_probs = &cpi->frame_probs;
-  IntraBCHashInfo *const intrabc_hash_info = &x->intrabc_hash_info;
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2EncRowMultiThreadInfo *const enc_row_mt = &mt_info->enc_row_mt;
   const AV2EncoderConfig *const oxcf = &cpi->oxcf;
   const DELTAQ_MODE deltaq_mode = oxcf->q_cfg.deltaq_mode;
   int i;
 
-  mi_params->setup_mi(mi_params);
+  // Whole-frame BRU skip frames emit no tile payload and run no in-loop
+  // filters; skip the full-frame mode-info and tx_skip memset in non-RD mode.
+  if (!(cpi->sf.rt_sf.use_nonrd_pickmode && cm->bru.enabled &&
+        cm->bru.frame_inactive_flag)) {
+    mi_params->setup_mi(mi_params);
+  }
 
   set_mi_offsets(mi_params, xd, 0, 0, 0, 0);
 
@@ -3036,6 +3349,9 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   av2_zero(rdc->comp_pred_diff);
   av2_zero(rdc->tx_type_used);
   av2_zero(rdc->warped_used);
+  av2_zero(rdc->seg_tmp_pred_cost);
+  rdc->bawp_eligible_area = 0;
+  rdc->bawp_used_area = 0;
 
   for (i = 0; i < CCSO_NUM_COMPONENTS; ++i) {
     cm->ccso_info.ccso_frame_flag = 0;
@@ -3047,7 +3363,27 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   // Reset the flag.
   cpi->intrabc_used = 0;
 
+  // The previous frame's 256x256 NONE map serves this frame; start a fresh
+  // one for the next.
+  uint8_t *const sb256_none_map = cpi->sb256_none_prev;
+  cpi->sb256_none_prev = cpi->sb256_none_cur;
+  cpi->sb256_none_cur = sb256_none_map;
+  memset(cpi->sb256_none_cur, 0,
+         (size_t)cpi->sb256_map_rows * cpi->sb256_map_stride);
+
   features->allow_intrabc &= (oxcf->kf_cfg.enable_intrabc);
+  if (frame_is_intra_only(cm)) {
+    // In real-time mode when global IntraBC is enabled on keyframes, skip the
+    // second (local) IntraBC search pass on keyframes.
+    if (cpi->sf.inter_sf.skip_eval_intrabc_in_inter_frame >= 1 &&
+        features->allow_global_intrabc) {
+      features->allow_local_intrabc = 0;
+    }
+  } else if (!oxcf->kf_cfg.enable_intrabc_ext ||
+             cpi->sf.inter_sf.skip_eval_intrabc_in_inter_frame == 1) {
+    features->allow_intrabc = 0;
+    features->allow_local_intrabc = 0;
+  }
 
   // Decide which motion modes to scan this frame
   // TODO(rachelbarker): Rework pruning into something more unified in phase 2
@@ -3081,19 +3417,6 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     }
   }
 
-  if (!is_stat_generation_stage(cpi) && av2_use_hash_me(cpi)) {
-    av2_hash_table_init(intrabc_hash_info);
-    av2_hash_table_create(&intrabc_hash_info->intrabc_hash_table);
-    const int min_alloc_size = block_size_wide[mi_params->mi_alloc_bsize];
-    const int max_sb_size = (1 << (cm->mib_size_log2 + MI_SIZE_LOG2));
-    AVxWorker *hash_workers = NULL;
-    int hash_nthreads = 0;
-    r5_get_lfmt_workers(cpi, &hash_workers, &hash_nthreads);
-    av2_generate_hash_pyramid_mt(intrabc_hash_info, cpi->source,
-                                 min_alloc_size, max_sb_size, hash_workers,
-                                 hash_nthreads);
-  }
-
   const CommonQuantParams *quant_params = &cm->quant_params;
 
   // Fix delta q resolution for the moment
@@ -3111,10 +3434,14 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     // usage. Note objective delta_q and tpl eligible frames are only altref
     // frames currently.
     const GF_GROUP *gf_group = &cpi->gf_group;
-    if (cm->delta_q_info.delta_q_present_flag) {
-      if (deltaq_mode == DELTA_Q_OBJECTIVE &&
-          !is_frame_tpl_eligible(gf_group, gf_group->index))
-        cm->delta_q_info.delta_q_present_flag = 0;
+    if (cm->delta_q_info.delta_q_present_flag &&
+        deltaq_mode == DELTA_Q_OBJECTIVE) {
+      const int tpl_idx = gf_group->index;
+      const int tpl_valid = cpi->oxcf.algo_cfg.enable_tpl_model &&
+                            tpl_idx < MAX_TPL_FRAME_IDX &&
+                            cpi->tpl_data.tpl_frame[tpl_idx].is_valid &&
+                            is_frame_tpl_eligible(gf_group, tpl_idx);
+      if (!tpl_valid) cm->delta_q_info.delta_q_present_flag = 0;
     }
 
     // Reset delta_q_used flag
@@ -3129,11 +3456,15 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
   av2_initialize_rd_consts(cpi);
   av2_set_sad_per_bit(cpi, &x->mv_costs, quant_params->base_qindex);
 
-  av2_reset_txk_skip_array(cm);
+  if (!cpi->sf.rt_sf.use_nonrd_pickmode) {
+    av2_reset_txk_skip_array(cm);
+  }
 
   init_encode_frame_mb_context(cpi);
   set_default_interp_skip_flags(cm, &cpi->interp_search_flags);
-  if (cm->prev_frame && cm->prev_frame->seg.enabled)
+  if (cm->prev_frame && cm->prev_frame->seg.enabled &&
+      cm->mi_params.mi_rows == cm->prev_frame->mi_rows &&
+      cm->mi_params.mi_cols == cm->prev_frame->mi_cols)
     cm->last_frame_seg_map = cm->prev_frame->seg_map;
   else
     cm->last_frame_seg_map = NULL;
@@ -3151,6 +3482,10 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
 #endif
   av2_compute_global_motion_facade(cpi);
 
+  // Called for every frame, so that the GOP state follows the coded frames.
+  if (cpi->sf.inter_sf.prune_bawp_by_gop_usage &&
+      should_prune_bawp_by_gop_usage(cpi))
+    features->enable_bawp = 0;
   if (features->enable_bawp && cpi->sf.inter_sf.disable_bawp_non_boosted &&
       !frame_is_kf_gf_arf(cpi))
     features->enable_bawp = 0;
@@ -3199,11 +3534,34 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
 
   av2_enc_setup_tip_frame(cpi);
 
+  // TIP-first: decide whether the normal encode runs at all.
+  cpi->tip_first->skip_normal_encode = av2_tip_first_try(cpi);
+
   cm->lf.apply_deblocking_filter[0] = cpi->oxcf.tool_cfg.enable_deblocking;
   if (cm->lf.apply_deblocking_filter[0]) av2_loop_filter_frame_init(cm, 0, 1);
 
   cm->current_frame.skip_mode_info.skip_mode_flag =
       check_skip_mode_enabled(cpi) && cpi->oxcf.tool_cfg.enable_skip_mode;
+
+  // Coded as TIP direct output: no tile encode and no statistics update.
+  if (cpi->tip_first->skip_normal_encode) return;
+
+  // The hash table is built only for a frame that runs its normal encode.
+  if (!is_stat_generation_stage(cpi) &&
+      !(cm->bru.enabled && cm->bru.frame_inactive_flag) &&
+      !cm->bridge_frame_info.is_bridge_frame && av2_use_hash_me(cpi)) {
+    build_intrabc_hash_tables(cpi);
+  }
+
+  if (cpi->sf.tx_sf.use_tx_result_cache) {
+    if (td->tx_result_cache == NULL) {
+      CHECK_MEM_ERROR(cm, td->tx_result_cache,
+                      avm_calloc(1, sizeof(*td->tx_result_cache)));
+    }
+    x->txfm_search_info.tx_result_cache = td->tx_result_cache;
+  } else {
+    x->txfm_search_info.tx_result_cache = NULL;
+  }
 
   r5_prepare_delta_q_cache(cpi);
 
@@ -3243,6 +3601,18 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
 
   r5_release_delta_q_cache(cpi);
 
+  // BAWP usage of the GOP's level-1 and level-2 frames, for its later frames.
+  // A frame coded with BAWP off has no eligible area and counts as 0.
+  if (cpi->sf.inter_sf.prune_bawp_by_gop_usage && !frame_is_intra_only(cm)) {
+    const unsigned int level = cm->current_frame.pyramid_level;
+    if (level == 1 || level == 2) {
+      cpi->bawp_gop_usage[level - 1] =
+          rdc->bawp_eligible_area > 0
+              ? (double)rdc->bawp_used_area / (double)rdc->bawp_eligible_area
+              : 0.0;
+    }
+  }
+
   // If intrabc is allowed but never selected, reset the allow_intrabc flag.
   if (features->allow_intrabc && !cpi->intrabc_used) {
     features->allow_intrabc = 0;
@@ -3251,10 +3621,20 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     cm->delta_q_info.delta_q_present_flag = 0;
   }
 
+  if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ && cm->seg.enabled &&
+      cm->seg.update_map) {
+    cm->seg.temporal_update =
+        (!frame_is_intra_only(cm) && cm->current_frame.frame_type != S_FRAME &&
+         !cm->bru.enabled &&
+         cm->features.primary_ref_frame != PRIMARY_REF_NONE &&
+         cm->last_frame_seg_map != NULL &&
+         rdc->seg_tmp_pred_cost[1] < rdc->seg_tmp_pred_cost[0])
+            ? 1
+            : 0;
+  }
+
   // Set the transform size appropriately before bitstream creation
-  const TX_SIZE_SEARCH_METHOD tx_search_type =
-      cpi->sf.tx_sf.tx_size_search_method;
-  features->tx_mode = select_tx_mode(cm, tx_search_type);
+  features->tx_mode = select_tx_mode(cm, cpi->sf.tx_sf.tx_size_search_method);
 
   if (cpi->sf.tx_sf.tx_type_search.prune_tx_type_using_stats) {
     const FRAME_UPDATE_TYPE update_type = get_frame_update_type(&cpi->gf_group);
@@ -3297,7 +3677,6 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     frame_probs->warped_probs[update_type] =
         (frame_probs->warped_probs[update_type] + new_prob) >> 1;
   }
-
 }
 
 /*!\brief Setup reference frame buffers and encode a frame
@@ -3316,6 +3695,11 @@ void av2_encode_frame(AV2_COMP *cpi) {
   // Indicates whether or not to use a default reduced set for ext-tx
   // rather than the potential full set of 16 transforms
   features->reduced_tx_set_used = cpi->oxcf.txfm_cfg.reduced_tx_type_set;
+  if (features->reduced_tx_set_used == 0 &&
+      cpi->sf.rt_sf.nonrd_reduced_inter_tx_set > 0 &&
+      !frame_is_intra_only(cm) && cpi->oxcf.txfm_cfg.enable_flip_idtx) {
+    features->reduced_tx_set_used = cpi->sf.rt_sf.nonrd_reduced_inter_tx_set;
+  }
 
   if (cm->bru.enabled && features->all_lossless) {
     init_bru_params(cm);

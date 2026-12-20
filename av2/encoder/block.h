@@ -533,6 +533,7 @@ typedef struct SimpleMotionData {
   int rate;         /*!< rate */
   int valid;        /*!< whether valid */
 
+  int64_t prev_rd_bound; /*!< rd bound of earlier search */
   struct PICK_MODE_CONTEXT
       *mode_cache[NUMBER_OF_CACHED_MODES]; /*!< mode cache */
   struct SIMPLE_MOTION_DATA_TREE *old_sms; /*!< old sms */
@@ -551,6 +552,8 @@ typedef struct SimpleMotionData {
 
   BLOCK_SIZE bsize;              /*!< blocksize */
   PARTITION_TYPE prev_partition; /*!< previous partition */
+  bool has_prev_rd_bound;        /*!< has rd bound of earlier search */
+  bool prev_rd_bound_is_found;   /*!< whether bound is found */
 #if CONFIG_ML_PART_SPLIT
   //! Has residual stats been computed, this is controlled by the flag.
   bool residual_stats_valid;
@@ -698,7 +701,9 @@ typedef struct {
   unsigned int coeff_opt_satd_threshold;
   //! \copydoc coeff_opt_dist_threshold
   unsigned int tx_domain_dist_threshold;
-  //! \copydoc coeff_opt_dist_threshold
+  //! Transform size search method for the current block, initialized from
+  //! TX_SPEED_FEATURES::tx_size_search_method and refined for small inter
+  //! blocks or dry-pass partition search.
   TX_SIZE_SEARCH_METHOD tx_size_search_method;
   //! \copydoc coeff_opt_dist_threshold
   unsigned int use_transform_domain_distortion;
@@ -1590,6 +1595,12 @@ typedef struct macroblock {
   uint16_t *cctx_recon;
   //! Scratch for the one-sided OPFL MV refinement: 6 * MAX_SB_SQUARE.
   int16_t *omvs_scratch;
+  //! Scratch eobs used by compute_residual_stats().
+  uint16_t *resi_stat_eobs;
+  //! Scratch bobs used by compute_residual_stats().
+  uint16_t *resi_stat_bobs;
+  //! Scratch entropy-ctx used by compute_residual_stats().
+  uint8_t *resi_stat_txb_entropy_ctx;
   //! Motion search memo of the current superblock (the thread's ms_memo).
   MotionSearchMemo *ms_memo;
   /**@}*/
@@ -1659,6 +1670,12 @@ typedef struct macroblock {
    * set 0 and all txfms are skipped.
    */
   int seg_skip_block;
+  /*! \brief Actual number of 4x4 blocks in segment 1 (cyclic refresh) */
+  int actual_num_seg1_blocks;
+  /*! \brief Actual number of 4x4 blocks in segment 2 (cyclic refresh) */
+  int actual_num_seg2_blocks;
+  /*! \brief Count of 4x4 inter blocks with zero/low motion (cyclic refresh) */
+  int cnt_zeromv;
   /**@}*/
 
   /*****************************************************************************
@@ -1865,8 +1882,48 @@ typedef struct macroblock {
   unsigned int source_sad;
   //! Superblock source SAD level.
   SOURCE_SAD source_sad_level;
+  //! Flag to indicate superblock ME in variance partitioning is reliable
+  //! (scroll detected: high MV, low SAD) so the superblock MV will be tested
+  //! as a candidate in NEWMV motion search.
+  uint8_t sb_me_partition;
+  //! Superblock MV derived from int_pro motion estimation in variance
+  //! partitioning.
+  int_mv sb_me_mv;
+  //! Reference frame selected as predictor for the superblock in
+  //! variance-based partitioning.
+  MV_REFERENCE_FRAME vbp_ref_frame;
+  //! Superblock-level chroma sensitivity per U/V plane (0: off, 1: active,
+  //! 2: borderline, refined per coding block in non-RD pickmode).
+  uint8_t color_sensitivity_sb_nonrd[2];
+  //! Superblock-level chroma sensitivity per secondary reference frame in
+  //! non-RD pickmode.
+  uint8_t color_sensitivity_sb_alt_nonrd[INTER_REFS_PER_FRAME][2];
+  //! Coding-block-level chroma sensitivity per U/V plane in non-RD pickmode.
+  uint8_t color_sensitivity_nonrd[2];
+  //! Superblock-level zero-MV skip hint set in variance-based partitioning for
+  //! non-RD pickmode (0: off, 1: static low-SAD candidate, 2: exact zero-SAD
+  //! YUV match).
+  int force_zeromv_skip_for_sb_nonrd;
+  //! True when non-RD inter pickmode already placed the winning luma
+  //! prediction in xd->plane[AVM_PLANE_Y].dst so encode_superblock() can skip
+  //! rebuilding plane 0.
+  uint8_t reuse_inter_pred_y;
   //! SSE of the current predictor.
   unsigned int pred_sse[SINGLE_REF_FRAMES];
+  //! Luma SSE (8-bit 1x scale) of the inter mode picked by non-RD mode search.
+  int64_t best_pred_sse_y;
+  //! Combined chroma SSE (8-bit 1x scale) of the inter mode picked by non-RD
+  //! mode search, -1 when unchecked, or NONRD_CHROMA_SSE_SPLIT_ALWAYS when an
+  //! un-skipped 32x32 or larger chroma sub-block already exceeded the split
+  //! threshold.
+  int64_t best_pred_sse_uv;
+  //! True while encoding children of a non-RD chroma-detail split.
+  bool in_chroma_split_nonrd;
+  //! When true, non-RD mode search defers CCTX selection to the partitioner so
+  //! blocks that will split for chroma detail skip av2_txfm_uvrd().
+  bool defer_cctx_select_nonrd;
+  //! Saved block rdmult when CCTX selection was deferred (-1 if not deferred).
+  int deferred_cctx_rdmult_nonrd;
   /*! Simple motion search buffers. */
   SimpleMotionDataBufs *sms_bufs;
   /*! \brief Determines what encoding decision should be reused. */
@@ -1880,13 +1937,30 @@ typedef struct macroblock {
    * search; gates the block-level dry-pass shortcuts. */
   bool apply_dry_pass_shortcuts;
 
+  /*! \brief True while the chroma intra mode search ranks UV modes without the
+   * cross-chroma-component transform (CCTX) search: block_rd_txfm_joint_uv()
+   * keeps CCTX_NONE for every transform block (but still reconstructs it). Set
+   * only inside av2_rd_pick_intra_sbuv_mode() (and reset by
+   * av2_set_two_pass_flags()). */
+  bool skip_cctx_search;
+
   /*! \brief The dry pass's best rdcost per block, or 0 when absent. Indexed by
    * dry_pass_rd_slot(). Reset per superblock. */
   int64_t unit_dry_rd[TWO_PASS_DRY_RD_SLOTS];
 
+  /*! \brief The dry pass's best rdcost of the block being searched in the wet
+   * pass, or 0 when absent. Set by pick_sb_modes(). */
+  int64_t cur_dry_pass_rd;
+
   /*! \brief True during the wet pass of the fast SB-level two-pass partition
    * search; a block on this path may consume the dry-pass template. */
   bool may_consume_dry_pass_info;
+
+  /*! \brief For the dry pass when the superblock is a 256x256 and the mode is
+   * NEARMV without residual and the previous frame coded it whole too;
+   * the wet pass then only re-evaluates NEARMV.
+   */
+  bool dry_static_256;
 
   /*! \brief Cap on top intra Y candidates for full RD. */
   int intra_mode_prune_top;
@@ -1913,15 +1987,13 @@ typedef struct macroblock {
    * fast encoding stage for screen content tool detemination.
    */
   int palette_pixels;
-  /*! \brief Whether to prune current transform partition search. */
+  /*! \brief Whether to prune intra transform partition search using prior
+   * unsplit RD costs. */
   int prune_tx_partition;
-  /*! \brief Keep records of top rdcosts of transform partition search. */
-  int64_t top_tx_part_rd[TOP_TX_PART_COUNT];
-  /*! \brief Keep records of top rdcosts of transform partition search, which
-   * are used for pruning transform partition type evaluation in inter mode
-   * evaluation. */
-  int64_t top_tx_part_rd_inter[MAX_TX_BLOCKS_IN_MAX_SB]
-                              [TOP_INTER_TX_PART_COUNT];
+  /*! \brief Sorted best unsplit transform-partition RD costs across candidate
+   * modes (slot 0 for intra mode search; per-transform-block slots for inter
+   * mode search). */
+  int64_t top_tx_part_rd[MAX_TX_BLOCKS_IN_MAX_SB][TOP_INTER_TX_PART_COUNT];
   /*! \brief Keep records of top estimated rdcosts of compound type search,
    * which are used for pruning compound modes in inter mode
    * evaluation. */
@@ -1938,9 +2010,6 @@ typedef struct macroblock {
   /*! \brief Holds DIP related features used in ML based pruning. */
   struct DipMlInfo dip_ml_feature;
 #endif  // CONFIG_DIP_EXT_PRUNING
-  /*! \brief Skip inter modes in binary partitions inter frames when skipped by
-   * none partition. */
-  int skip_inter_modes_by_none_part;
 } MACROBLOCK;
 #undef SINGLE_REF_MODES
 

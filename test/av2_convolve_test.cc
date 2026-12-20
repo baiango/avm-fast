@@ -10,11 +10,13 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ostream>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "avm_mem/avm_mem.h"
@@ -281,8 +283,9 @@ class AV2ConvolveTest : public ::testing::TestWithParam<TestParam<T>> {
   }
 
   const uint16_t *RandomInput12(uint16_t *p, const TestParam<T> &param) {
-    // Check that this is only called with high bit-depths up to 12.
-    EXPECT_TRUE(param.BitDepth() == 10 || param.BitDepth() == 12);
+    // 8-bit pictures use the same 16-bit sample slot, capped at 255.
+    EXPECT_TRUE(param.BitDepth() == 8 || param.BitDepth() == 10 ||
+                param.BitDepth() == 12);
     EXPECT_GE(MAX_SB_SIZE, param.Block().Width());
     EXPECT_GE(MAX_SB_SIZE, param.Block().Height());
     const int padded_width = param.Block().Width() + kInputPadding;
@@ -292,7 +295,7 @@ class AV2ConvolveTest : public ::testing::TestWithParam<TestParam<T>> {
   }
 
   void Randomize12(uint16_t *p, int size, int bit_depth) {
-    EXPECT_TRUE(bit_depth == 10 || bit_depth == 12);
+    EXPECT_TRUE(bit_depth == 8 || bit_depth == 10 || bit_depth == 12);
     // Make sure bitdepth is capped in case error not triggered
     const int bd_capped = bit_depth >= 12 ? 12 : bit_depth;
     for (int i = 0; i < size; ++i) {
@@ -695,9 +698,9 @@ class AV2Convolve2DHighbdTest
     DECLARE_ALIGNED(32, uint16_t, test[MAX_SB_SQUARE]);
     ConvolveParams conv_params2 =
         get_conv_params_no_round(0, 0, NULL, 0, 0, bit_depth);
-    GetParam().TestFunction()(input, width, test, kOutputStride, width, height,
-                              filter_params_x, filter_params_y, sub_x, sub_y,
-                              &conv_params2, bit_depth);
+    ASM_REGISTER_STATE_CHECK(GetParam().TestFunction()(
+        input, width, test, kOutputStride, width, height, filter_params_x,
+        filter_params_y, sub_x, sub_y, &conv_params2, bit_depth));
     AssertOutputBufferEq(reference, test, width, height);
   }
 
@@ -764,6 +767,575 @@ INSTANTIATE_TEST_SUITE_P(NEON, AV2Convolve2DHighbdTest,
                          BuildHighbdParams(av2_highbd_convolve_2d_sr_neon));
 #endif
 
+#if HAVE_AVX512
+INSTANTIATE_TEST_SUITE_P(AVX512, AV2Convolve2DHighbdTest,
+                         BuildHighbdParams(av2_highbd_convolve_2d_sr_avx512));
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+// av2_highbd_convolve_2d_sr: boundary, alignment, stride and random tests
+//////////////////////////////////////////////////////////////////////////
+//
+// AV2Convolve2DHighbdTest above sweeps every subpel pair and filter type with
+// the production table choice (4-tap tables for w / h <= 4), at stride ==
+// width and 10 / 12 bit. AV2Convolve2DSrHighbdTest adds, at 8 / 10 / 12 bit:
+// - every 8-entry filter table the encoder passes, for x and y independently
+//   (so each kernel row width: 8, 6, 4 and 2 effective taps, the zero-padded
+//   4-tap and bilinear rows included), whatever the block size;
+// - shapes outside the BLOCK_SIZE enum: w = 2, 12, 20, 28, 36, 44 and
+//   heights that are not a multiple of 4 (1, 2, 3, 5, 6, 7, 9, ...), the ones
+//   a kernel handling w % 4 == 0 and any h must get right;
+// - src / dst at +1 and +3 elements, strides == width and width + 16 with
+//   different src and dst strides, extremes, bit-depth limits and accumulator
+//   stress, each compared over the whole dst buffer (a write outside the
+//   block fails too).
+
+// (w, h)
+typedef std::pair<int, int> Conv2DSrSize;
+// (C reference, function under test, block size, bit depth)
+typedef std::tuple<highbd_convolve_2d_func, highbd_convolve_2d_func,
+                   Conv2DSrSize, int>
+    Conv2DSrParam;
+
+// tune_vmaf.c's gaussian_blur filter, a production table outside the
+// interpolation list (6 effective taps, window [1, 7)). It is a single row
+// used at subpel 0; repeated for every subpel phase here so the tests can
+// index it like the interpolation tables.
+const int16_t kGaussRow[SUBPEL_TAPS] = { 0, 8, 30, 52, 30, 8, 0, 0 };
+struct GaussTable {
+  int16_t rows[SUBPEL_SHIFTS * SUBPEL_TAPS];
+  InterpFilterParams params;
+  GaussTable() {
+    for (int i = 0; i < SUBPEL_SHIFTS * SUBPEL_TAPS; ++i)
+      rows[i] = kGaussRow[i % SUBPEL_TAPS];
+    params = { rows, SUBPEL_TAPS, EIGHTTAP_REGULAR };
+  }
+};
+
+// The regular table with taps 3 and 4 moved by +1 / -1 (odd, same sum): not
+// an encoder table, it sends bd 8 off the 16-bit horizontal path
+// (highbd_2d_h16_fits() fails on an odd tap).
+struct OddTapTable {
+  int16_t rows[SUBPEL_SHIFTS * SUBPEL_TAPS];
+  InterpFilterParams params;
+  OddTapTable() {
+    const int16_t *reg =
+        av2_interp_filter_params_list[EIGHTTAP_REGULAR].filter_ptr;
+    for (int i = 0; i < SUBPEL_SHIFTS * SUBPEL_TAPS; ++i) {
+      const int k = i % SUBPEL_TAPS;
+      rows[i] = static_cast<int16_t>(reg[i] + (k == 3) - (k == 4));
+    }
+    params = { rows, SUBPEL_TAPS, EIGHTTAP_REGULAR };
+  }
+};
+
+// The interpolation tables the encoder hands to av2_highbd_convolve_2d_sr:
+// the 8-tap list (regular, smooth, sharp, bilinear) and the 4-tap tables
+// chosen for w <= 4 / h <= 4 (regular, smooth; av2_interp_4tap's sharp entry
+// is the regular one and its bilinear the same table as the 8-tap list's),
+// plus the tune_vmaf Gaussian above. Every row is 8 entries; the 12-tap
+// MULTITAP_SHARP2 table falls back to C in the NEON kernel.
+// Tables past kConv2DSrTables are only for the fallback test: the odd-tap
+// table and MULTITAP_SHARP2.
+const InterpFilterParams *Conv2DSrTable(int i) {
+  static const GaussTable gauss;
+  static const OddTapTable odd;
+  switch (i) {
+    case 0: return &av2_interp_filter_params_list[EIGHTTAP_REGULAR];
+    case 1: return &av2_interp_filter_params_list[EIGHTTAP_SMOOTH];
+    case 2: return &av2_interp_filter_params_list[MULTITAP_SHARP];
+    case 3: return &av2_interp_filter_params_list[BILINEAR];
+    case 4: return &av2_interp_4tap[EIGHTTAP_REGULAR];
+    case 5: return &av2_interp_4tap[EIGHTTAP_SMOOTH];
+    case 6: return &gauss.params;
+    case 7: return &odd.params;
+    default: return &av2_interp_filter_params_list[MULTITAP_SHARP2];
+  }
+}
+const int kConv2DSrTables = 7;
+const int kConv2DSrOddTapTable = 7;
+const int kConv2DSrSharp2Table = 8;
+
+// Every size, for the NEON sweep (the C baseline uses kConv2DSrCSizes).
+#if HAVE_NEON
+std::vector<Conv2DSrSize> GetConv2DSrSizes() {
+  std::set<Conv2DSrSize> sizes;
+  for (int b = BLOCK_4X4; b < BLOCK_SIZES_ALL; ++b) {
+    const int w = block_size_wide[b];
+    const int h = block_size_high[b];
+    sizes.insert(Conv2DSrSize(w, h));
+    // Chroma of 4xN / Nx4 blocks: 2xN / Nx2.
+    if (w == 4 || h == 4) sizes.insert(Conv2DSrSize(w / 2, h / 2));
+  }
+  static const Conv2DSrSize kExtra[] = {
+    // Extended partition sizes seen in the encoder (not in the enum).
+    { 12, 12 },
+    { 12, 20 },
+    { 16, 24 },
+    { 20, 12 },
+    { 20, 20 },
+    { 24, 16 },
+    { 24, 24 },
+    // w % 4 == 0 widths that are neither 4 nor a multiple of 8.
+    { 12, 4 },
+    { 12, 8 },
+    { 20, 4 },
+    { 20, 8 },
+    { 28, 4 },
+    { 28, 8 },
+    { 28, 12 },
+    { 28, 20 },
+    { 28, 28 },
+    { 4, 28 },
+    { 36, 8 },
+    { 36, 36 },
+    { 44, 12 },
+    { 44, 16 },
+    // Heights that are not a multiple of 4.
+    { 2, 1 },
+    { 4, 1 },
+    { 8, 1 },
+    { 16, 1 },
+    { 2, 3 },
+    { 4, 3 },
+    { 8, 3 },
+    { 12, 3 },
+    { 16, 3 },
+    { 32, 3 },
+    { 4, 5 },
+    { 8, 5 },
+    { 20, 5 },
+    { 28, 5 },
+    { 64, 5 },
+    { 12, 2 },
+    { 32, 2 },
+    { 2, 6 },
+    { 8, 6 },
+    { 24, 6 },
+    { 16, 7 },
+    { 28, 7 },
+    { 8, 9 },
+    { 12, 10 },
+    { 16, 14 },
+    { 20, 18 },
+    { 64, 7 },
+    { 128, 6 },
+    { 256, 3 },
+  };
+  for (const Conv2DSrSize &s : kExtra) sizes.insert(s);
+  return std::vector<Conv2DSrSize>(sizes.begin(), sizes.end());
+}
+#endif  // HAVE_NEON
+
+class AV2Convolve2DSrHighbdTest
+    : public ::testing::TestWithParam<Conv2DSrParam> {
+ public:
+  // Geometry, in elements. src: kBorder rows / columns around the block (the
+  // 8-tap window needs 3 before and 4 after), strides up to w + kStridePad,
+  // pointer offsets up to kMaxOffset. dst: the same strides and offsets.
+  static constexpr int kMaxSize = MAX_SB_SIZE;
+  static constexpr int kStridePad = 16;
+  static constexpr int kMaxStride = kMaxSize + kStridePad;
+  static constexpr int kBorder = 8;
+  static constexpr int kMaxOffset = 7;
+  static constexpr int kSlack = 64;
+  static constexpr int kSrcBufSize =
+      kMaxStride * (kMaxSize + 2 * kBorder) + kSlack;
+  static constexpr int kDstBufSize = kMaxStride * kMaxSize + kSlack;
+
+  void SetUp() override {
+    ref_func_ = std::get<0>(GetParam());
+    tst_func_ = std::get<1>(GetParam());
+    width_ = std::get<2>(GetParam()).first;
+    height_ = std::get<2>(GetParam()).second;
+    bd_ = std::get<3>(GetParam());
+    mask_ = (1 << bd_) - 1;
+    rnd_.Reset(libavm_test::ACMRandom::DeterministicSeed());
+    src_ =
+        static_cast<uint16_t *>(avm_memalign(32, kSrcBufSize * sizeof(*src_)));
+    ref_dst_ = static_cast<uint16_t *>(
+        avm_memalign(32, kDstBufSize * sizeof(*ref_dst_)));
+    tst_dst_ = static_cast<uint16_t *>(
+        avm_memalign(32, kDstBufSize * sizeof(*tst_dst_)));
+    ASSERT_NE(src_, nullptr);
+    ASSERT_NE(ref_dst_, nullptr);
+    ASSERT_NE(tst_dst_, nullptr);
+    // The whole buffer is defined, so every read outside the window is too.
+    for (int i = 0; i < kSrcBufSize; ++i) src_[i] = rnd_.Rand16() & mask_;
+  }
+
+  void TearDown() override {
+    avm_free(src_);
+    avm_free(ref_dst_);
+    avm_free(tst_dst_);
+    libavm_test::ClearSystemState();
+  }
+
+ protected:
+  // Block origin (row 0, col 0) of the src window for a stride and an
+  // element offset from the aligned base.
+  int SrcOrigin(int stride, int offset) const {
+    return kBorder * stride + kBorder + offset;
+  }
+
+  // Writes f(r, c) at rows -kBorder .. h + kBorder - 1, cols -kBorder ..
+  // w + kBorder - 1 of the block at `origin` (row-major: with a stride under
+  // w + 2 * kBorder the rows overlap and the later write wins).
+  template <typename F>
+  void FillWindow(int stride, int offset, F f) {
+    uint16_t *o = src_ + SrcOrigin(stride, offset);
+    for (int r = -kBorder; r < height_ + kBorder; ++r)
+      for (int c = -kBorder; c < width_ + kBorder; ++c)
+        o[r * stride + c] = static_cast<uint16_t>(f(r, c));
+  }
+
+  void FillRandom(int stride, int offset) {
+    FillWindow(stride, offset,
+               [this](int, int) { return rnd_.Rand16() & mask_; });
+  }
+
+  // C and the function under test on the same input; the WHOLE dst buffers
+  // (same random background) must match, so a write outside the w x h block
+  // fails too. Callers in loops wrap this in ASSERT_NO_FATAL_FAILURE.
+  void RunComparison(int fx, int fy, int sub_x, int sub_y, int src_stride,
+                     int dst_stride, int src_off, int dst_off, int iter) {
+    // The same background in both outputs (cheap: one random draw per call).
+    const uint32_t bg = rnd_.Rand16();
+    for (int i = 0; i < kDstBufSize; ++i)
+      ref_dst_[i] = static_cast<uint16_t>(bg + i * 0x9e37u);
+    memcpy(tst_dst_, ref_dst_, kDstBufSize * sizeof(*tst_dst_));
+    const InterpFilterParams *px = Conv2DSrTable(fx);
+    const InterpFilterParams *py = Conv2DSrTable(fy);
+    const uint16_t *src = src_ + SrcOrigin(src_stride, src_off);
+    ConvolveParams cp_ref = get_conv_params_no_round(0, 0, nullptr, 0, 0, bd_);
+    ConvolveParams cp_tst = get_conv_params_no_round(0, 0, nullptr, 0, 0, bd_);
+    ref_func_(src, src_stride, ref_dst_ + dst_off, dst_stride, width_, height_,
+              px, py, sub_x, sub_y, &cp_ref, bd_);
+    ASM_REGISTER_STATE_CHECK(tst_func_(src, src_stride, tst_dst_ + dst_off,
+                                       dst_stride, width_, height_, px, py,
+                                       sub_x, sub_y, &cp_tst, bd_));
+    if (memcmp(ref_dst_, tst_dst_, kDstBufSize * sizeof(*ref_dst_)) == 0)
+      return;
+    for (int i = 0; i < kDstBufSize; ++i) {
+      const int pos = i - dst_off;
+      const int r = pos >= 0 ? pos / dst_stride : -1;
+      const int c = pos >= 0 ? pos % dst_stride : pos;
+      const bool inside = r >= 0 && r < height_ && c < width_;
+      ASSERT_EQ(ref_dst_[i], tst_dst_[i])
+          << "mismatch at r=" << r << " c=" << c
+          << (inside ? " (in block)" : " (OUTSIDE block)") << " w=" << width_
+          << " h=" << height_ << " bd=" << bd_ << " iter=" << iter
+          << " filter_x=" << fx << " filter_y=" << fy << " subpel_x=" << sub_x
+          << " subpel_y=" << sub_y << " src_stride=" << src_stride
+          << " dst_stride=" << dst_stride << " src_off=" << src_off
+          << " dst_off=" << dst_off;
+    }
+  }
+
+  // Every (x table, y table) pair, each at its own subpel pair (all 16
+  // phases of x and y occur over the 49 pairs, 0 included).
+  void RunAllFilters(int src_stride, int dst_stride, int src_off, int dst_off) {
+    int n = 0;
+    for (int fx = 0; fx < kConv2DSrTables; ++fx) {
+      for (int fy = 0; fy < kConv2DSrTables; ++fy, ++n) {
+        const int sub_x = (n * 7 + 1) & SUBPEL_MASK;
+        const int sub_y = (n * 5 + 3) & SUBPEL_MASK;
+        ASSERT_NO_FATAL_FAILURE(RunComparison(fx, fy, sub_x, sub_y, src_stride,
+                                              dst_stride, src_off, dst_off, n));
+      }
+    }
+  }
+
+  libavm_test::ACMRandom rnd_;
+  highbd_convolve_2d_func ref_func_ = nullptr;
+  highbd_convolve_2d_func tst_func_ = nullptr;
+  int width_ = 0, height_ = 0, bd_ = 0, mask_ = 0;
+  uint16_t *src_ = nullptr;
+  uint16_t *ref_dst_ = nullptr;
+  uint16_t *tst_dst_ = nullptr;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(AV2Convolve2DSrHighbdTest);
+
+// -- Boundary: extremes --
+
+TEST_P(AV2Convolve2DSrHighbdTest, ExtremesAllZero) {
+  FillWindow(width_, 0, [](int, int) { return 0; });
+  RunAllFilters(width_, width_, 0, 0);
+}
+
+TEST_P(AV2Convolve2DSrHighbdTest, ExtremesAllMax) {
+  FillWindow(width_, 0, [this](int, int) { return mask_; });
+  RunAllFilters(width_, width_, 0, 0);
+}
+
+// -- Boundary: accumulator stress --
+// Both stages multiply-accumulate. For an output at (8a, 8b), src = max where
+// x tap * y tap > 0 and 0 elsewhere drives the horizontal sums to their
+// extreme on every row and the vertical sum to its largest value; the
+// inverted pattern to its smallest. Per table pair and subpel pair, at a
+// padded stride so the pattern does not wrap across rows.
+TEST_P(AV2Convolve2DSrHighbdTest, AccumulatorStress) {
+  const int stride = width_ + kStridePad;
+  static const int kSubpels[][2] = {
+    { 1, 15 }, { 4, 12 }, { 8, 8 }, { 15, 1 }
+  };
+  int n = 0;
+  for (int fx = 0; fx < kConv2DSrTables; ++fx) {
+    for (int fy = 0; fy < kConv2DSrTables; ++fy) {
+      for (const auto &sp : kSubpels) {
+        const int16_t *xf =
+            av2_get_interp_filter_subpel_kernel(Conv2DSrTable(fx), sp[0]);
+        const int16_t *yf =
+            av2_get_interp_filter_subpel_kernel(Conv2DSrTable(fy), sp[1]);
+        for (int invert = 0; invert < 2; ++invert, ++n) {
+          // Output (0, 0) reads rows / cols -3 .. 4: tap k at offset k - 3.
+          FillWindow(stride, 0, [&](int r, int c) {
+            const int k = ((r + 3) % 8 + 8) % 8;
+            const int j = ((c + 3) % 8 + 8) % 8;
+            const bool pos = (xf[j] >= 0) == (yf[k] >= 0);
+            return pos != (invert != 0) ? mask_ : 0;
+          });
+          ASSERT_NO_FATAL_FAILURE(
+              RunComparison(fx, fy, sp[0], sp[1], stride, stride, 0, 0, n));
+        }
+      }
+    }
+  }
+}
+
+// -- Boundary: bit-depth limits (all-max is ExtremesAllMax) --
+
+TEST_P(AV2Convolve2DSrHighbdTest, BitDepthMidpoint) {
+  FillWindow(width_, 0, [this](int, int) { return 1 << (bd_ - 1); });
+  RunAllFilters(width_, width_, 0, 0);
+}
+
+TEST_P(AV2Convolve2DSrHighbdTest, BitDepthCheckerboard) {
+  const int stride = width_ + kStridePad;
+  FillWindow(stride, 0,
+             [this](int r, int c) { return ((r + c) & 1) ? mask_ : 0; });
+  RunAllFilters(stride, stride, 0, 0);
+}
+
+// -- Boundary: strides --
+
+TEST_P(AV2Convolve2DSrHighbdTest, StrideMinimum) {
+  FillRandom(width_, 0);
+  RunAllFilters(width_, width_, 0, 0);
+}
+
+TEST_P(AV2Convolve2DSrHighbdTest, StridePadded) {
+  // Different src and dst strides catch a kernel that swaps them.
+  const int src_stride = width_ + kStridePad;
+  const int dst_stride = width_ + kStridePad / 2;
+  FillRandom(src_stride, 0);
+  RunAllFilters(src_stride, dst_stride, 0, 0);
+}
+
+// -- Boundary: alignment (offsets in uint16_t elements) --
+
+TEST_P(AV2Convolve2DSrHighbdTest, MisalignedSrc) {
+  const int stride = width_ + kStridePad;
+  for (const int off : { 1, 3 }) {
+    SCOPED_TRACE(off);
+    FillRandom(stride, off);
+    ASSERT_NO_FATAL_FAILURE(RunAllFilters(stride, stride, off, 0));
+  }
+}
+
+TEST_P(AV2Convolve2DSrHighbdTest, MisalignedDst) {
+  const int stride = width_ + kStridePad;
+  FillRandom(stride, 0);
+  for (const int off : { 1, 3 }) {
+    SCOPED_TRACE(off);
+    ASSERT_NO_FATAL_FAILURE(RunAllFilters(stride, stride, 0, off));
+  }
+}
+
+TEST_P(AV2Convolve2DSrHighbdTest, MisalignedSrcAndDst) {
+  const int src_stride = width_ + kStridePad;
+  const int dst_stride = width_ + 3;
+  FillRandom(src_stride, 1);
+  ASSERT_NO_FATAL_FAILURE(RunAllFilters(src_stride, dst_stride, 1, 3));
+  FillRandom(src_stride, 3);
+  ASSERT_NO_FATAL_FAILURE(RunAllFilters(src_stride, dst_stride, 3, 1));
+}
+
+// -- Random (N = 1000): tables, subpels, strides, offsets and content --
+
+TEST_P(AV2Convolve2DSrHighbdTest, RandomBitExact) {
+  const int kNumIter = 1000;
+  for (int i = 0; i < kNumIter; ++i) {
+    const int fx = rnd_.PseudoUniform(kConv2DSrTables);
+    const int fy = rnd_.PseudoUniform(kConv2DSrTables);
+    const int sub_x = rnd_.PseudoUniform(SUBPEL_SHIFTS);
+    const int sub_y = rnd_.PseudoUniform(SUBPEL_SHIFTS);
+    const int src_stride = width_ + rnd_.PseudoUniform(kStridePad + 1);
+    const int dst_stride = width_ + rnd_.PseudoUniform(kStridePad + 1);
+    const int src_off = rnd_.PseudoUniform(kMaxOffset + 1);
+    const int dst_off = rnd_.PseudoUniform(kMaxOffset + 1);
+    // Content: uniform, 0 / max at random, near 0, near max.
+    const int mode = rnd_.PseudoUniform(4);
+    FillWindow(src_stride, src_off, [&](int, int) -> int {
+      switch (mode) {
+        case 0: return rnd_.Rand16() & mask_;
+        case 1: return (rnd_.Rand8() & 1) ? mask_ : 0;
+        case 2: return rnd_.Rand8() & 15 & mask_;
+        default: return mask_ - (rnd_.Rand8() & 15);
+      }
+    });
+    ASSERT_NO_FATAL_FAILURE(RunComparison(fx, fy, sub_x, sub_y, src_stride,
+                                          dst_stride, src_off, dst_off, i));
+  }
+}
+
+// -- Speed (C vs the function under test) --
+
+TEST_P(AV2Convolve2DSrHighbdTest, DISABLED_Speed) {
+  const int num_iter = std::max(1, (1 << 24) / (width_ * height_));
+  const int stride = width_ + kStridePad;
+  FillRandom(stride, 0);
+  const uint16_t *src = src_ + SrcOrigin(stride, 0);
+  const InterpFilterParams *px = Conv2DSrTable(0);
+  const InterpFilterParams *py = Conv2DSrTable(0);
+  ConvolveParams cp = get_conv_params_no_round(0, 0, nullptr, 0, 0, bd_);
+  avm_usec_timer timer_ref;
+  avm_usec_timer_start(&timer_ref);
+  for (int i = 0; i < num_iter; ++i) {
+    ref_func_(src, stride, ref_dst_, stride, width_, height_, px, py, 8, 8, &cp,
+              bd_);
+  }
+  avm_usec_timer_mark(&timer_ref);
+  avm_usec_timer timer_tst;
+  avm_usec_timer_start(&timer_tst);
+  for (int i = 0; i < num_iter; ++i) {
+    tst_func_(src, stride, tst_dst_, stride, width_, height_, px, py, 8, 8, &cp,
+              bd_);
+  }
+  avm_usec_timer_mark(&timer_tst);
+  const double t_ref = static_cast<double>(avm_usec_timer_elapsed(&timer_ref));
+  const double t_tst = static_cast<double>(avm_usec_timer_elapsed(&timer_tst));
+  printf(
+      "av2_highbd_convolve_2d_sr %dx%d bd=%d: C=%7.1fms SIMD=%7.1fms "
+      "gain=%.2fx\n",
+      width_, height_, bd_, t_ref / 1000.0, t_tst / 1000.0, t_ref / t_tst);
+}
+
+// Harness baseline: C vs C (not SIMD coverage), on two shapes only.
+const Conv2DSrSize kConv2DSrCSizes[] = { { 8, 8 }, { 12, 5 } };
+INSTANTIATE_TEST_SUITE_P(
+    C, AV2Convolve2DSrHighbdTest,
+    ::testing::Combine(::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::ValuesIn(kConv2DSrCSizes),
+                       ::testing::Values(8, 10, 12)));
+
+#if HAVE_NEON
+INSTANTIATE_TEST_SUITE_P(
+    NEON, AV2Convolve2DSrHighbdTest,
+    ::testing::Combine(::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::Values(av2_highbd_convolve_2d_sr_neon),
+                       ::testing::ValuesIn(GetConv2DSrSizes()),
+                       ::testing::Values(8, 10, 12)));
+#endif
+
+// -- bd 8 subpel sweep --
+// bd 8 is the only depth that takes the 16-bit horizontal accumulation and
+// the fused one-pass path, and each subpel row's effective tap count
+// (get_filter_tap) picks the fused tap pair or the two-pass path, while
+// AV2Convolve2DHighbdTest sweeps every subpel pair at bd 10 and 12 only.
+// Every (x subpel, y subpel) pair for every pair of the regular, smooth, sharp
+// and 4-tap tables, on shapes that cover the fused path (8x8, 16x12),
+// w % 8 == 4 (12x8) and h % 4 != 0 (32x7).
+class AV2Convolve2DSrHighbdBd8SweepTest : public AV2Convolve2DSrHighbdTest {};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(
+    AV2Convolve2DSrHighbdBd8SweepTest);
+
+TEST_P(AV2Convolve2DSrHighbdBd8SweepTest, AllSubpels) {
+  static const int kTables[] = { 0, 1, 2, 4, 5 };
+  FillRandom(width_, 0);
+  int n = 0;
+  for (int fx : kTables) {
+    for (int fy : kTables) {
+      for (int sub_x = 0; sub_x < SUBPEL_SHIFTS; ++sub_x) {
+        for (int sub_y = 0; sub_y < SUBPEL_SHIFTS; ++sub_y, ++n) {
+          ASSERT_NO_FATAL_FAILURE(
+              RunComparison(fx, fy, sub_x, sub_y, width_, width_, 0, 0, n));
+        }
+      }
+    }
+  }
+}
+
+const Conv2DSrSize kBd8SweepSizes[] = {
+  { 8, 8 }, { 16, 12 }, { 12, 8 }, { 32, 7 }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    C, AV2Convolve2DSrHighbdBd8SweepTest,
+    ::testing::Combine(::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::ValuesIn(kBd8SweepSizes),
+                       ::testing::Values(8)));
+
+#if HAVE_NEON
+INSTANTIATE_TEST_SUITE_P(
+    NEON, AV2Convolve2DSrHighbdBd8SweepTest,
+    ::testing::Combine(::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::Values(av2_highbd_convolve_2d_sr_neon),
+                       ::testing::ValuesIn(kBd8SweepSizes),
+                       ::testing::Values(8)));
+#endif
+
+// -- Dispatch fallbacks --
+// The inputs av2_highbd_convolve_2d_sr_neon sends elsewhere: w % 4 != 0 with
+// w >= 4 (6xN, the chroma of 12xN) and a 12-tap x or y table go to C; an odd
+// tap at bd 8 fails highbd_2d_h16_fits() and takes the 32-bit two-pass path.
+// Each against C at every subpel pair of a fixed stride (the w = 6 shapes
+// also through RunAllFilters).
+class AV2Convolve2DSrHighbdFallbackTest : public AV2Convolve2DSrHighbdTest {};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(
+    AV2Convolve2DSrHighbdFallbackTest);
+
+TEST_P(AV2Convolve2DSrHighbdFallbackTest, FallbackPaths) {
+  const int stride = width_ + kStridePad;
+  FillRandom(stride, 0);
+  if (width_ % 4 != 0) {
+    ASSERT_NO_FATAL_FAILURE(RunAllFilters(stride, stride, 0, 0));
+  }
+  static const int kPairs[][2] = {
+    { kConv2DSrOddTapTable, 0 },
+    { kConv2DSrOddTapTable, kConv2DSrOddTapTable },
+    { kConv2DSrSharp2Table, 0 },
+    { 0, kConv2DSrSharp2Table },
+    { kConv2DSrSharp2Table, kConv2DSrSharp2Table },
+  };
+  int n = 0;
+  for (const auto &p : kPairs) {
+    for (int sub_x = 0; sub_x < SUBPEL_SHIFTS; ++sub_x) {
+      for (int sub_y = 0; sub_y < SUBPEL_SHIFTS; ++sub_y, ++n) {
+        ASSERT_NO_FATAL_FAILURE(
+            RunComparison(p[0], p[1], sub_x, sub_y, stride, stride, 0, 0, n));
+      }
+    }
+  }
+}
+
+#if HAVE_NEON
+// 6xN (C fallback), the fused shape (8x8), w % 8 == 4 (12x8) and h % 4 != 0
+// (16x7).
+const Conv2DSrSize kFallbackSizes[] = {
+  { 6, 6 }, { 6, 12 }, { 8, 8 }, { 12, 8 }, { 16, 7 }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    NEON, AV2Convolve2DSrHighbdFallbackTest,
+    ::testing::Combine(::testing::Values(av2_highbd_convolve_2d_sr_c),
+                       ::testing::Values(av2_highbd_convolve_2d_sr_neon),
+                       ::testing::ValuesIn(kFallbackSizes),
+                       ::testing::Values(8, 10, 12)));
+#endif
+
 //////////////////////////
 // Compound Convolve Tests
 //////////////////////////
@@ -790,24 +1362,28 @@ std::vector<TestParam<T>> GetLumaTestParams(
 
 template <typename T>
 std::vector<TestParam<T>> GetHighbdLumaTestParams(T test_func) {
-  return GetLumaTestParams({ 10, 12 }, test_func);
+  return GetLumaTestParams({ 8, 10, 12 }, test_func);
 }
 
 TEST_F(AV2ConvolveParametersTest, GetHighbdLumaTestParams) {
   auto v = GetHighbdLumaTestParams(av2_highbd_cwp_convolve_x_c);
-  ASSERT_EQ(static_cast<size_t>(BLOCK_SIZES_ALL * 2), v.size());
+  ASSERT_EQ(static_cast<size_t>(BLOCK_SIZES_ALL * 3), v.size());
+  int num_8 = 0;
   int num_10 = 0;
   int num_12 = 0;
   for (const auto &e : v) {
-    ASSERT_TRUE(10 == e.BitDepth() || 12 == e.BitDepth());
+    ASSERT_TRUE(8 == e.BitDepth() || 10 == e.BitDepth() || 12 == e.BitDepth());
     bool same_fn = av2_highbd_cwp_convolve_x_c == e.TestFunction();
     ASSERT_TRUE(same_fn);
-    if (e.BitDepth() == 10) {
+    if (e.BitDepth() == 8) {
+      ++num_8;
+    } else if (e.BitDepth() == 10) {
       ++num_10;
     } else {
       ++num_12;
     }
   }
+  ASSERT_EQ(num_8, num_10);
   ASSERT_EQ(num_10, num_12);
 }
 
@@ -890,6 +1466,10 @@ class AV2ConvolveXHighbdCompoundTest
     }
   }
 
+  void SpeedTest() {
+    TestConvolveSpeed(EIGHTTAP_REGULAR, 8, 20000, GetCompoundParams().front());
+  }
+
  protected:
   virtual const InterpFilterParams *FilterParams(InterpFilter f,
                                                  const BlockSize &block) const {
@@ -940,9 +1520,62 @@ class AV2ConvolveXHighbdCompoundTest
     test_func(src2, width, dst, kOutputStride, width, height, filter_params,
               sub_pix, &conv_params, bit_depth);
   }
+
+  void TestConvolveSpeed(const InterpFilter filter, const int sub_pix,
+                         const int num_iters, const CompoundParam &compound) {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const int bit_depth = GetParam().BitDepth();
+    const InterpFilterParams *filter_params =
+        FilterParams(filter, GetParam().Block());
+    const uint16_t *input1 = FirstRandomInput12(GetParam());
+    const uint16_t *input2 = SecondRandomInput12(GetParam());
+    highbd_convolve_x_func ref_func = ReferenceFunc();
+    highbd_convolve_x_func test_func = GetParam().TestFunction();
+
+    DECLARE_ALIGNED(32, uint16_t, reference[MAX_SB_SQUARE]);
+    DECLARE_ALIGNED(32, CONV_BUF_TYPE, reference_conv_buf[MAX_SB_SQUARE]);
+    ConvolveParams conv_params_ref0 = GetConvolveParams(
+        0, reference_conv_buf, kOutputStride, bit_depth, compound);
+    ConvolveParams conv_params_ref1 = GetConvolveParams(
+        1, reference_conv_buf, kOutputStride, bit_depth, compound);
+
+    avm_usec_timer timer;
+    avm_usec_timer_start(&timer);
+    for (int i = 0; i < num_iters; ++i) {
+      ref_func(input1, width, reference, kOutputStride, width, height,
+               filter_params, sub_pix, &conv_params_ref0, bit_depth);
+      ref_func(input2, width, reference, kOutputStride, width, height,
+               filter_params, sub_pix, &conv_params_ref1, bit_depth);
+    }
+    avm_usec_timer_mark(&timer);
+    const int time1 = static_cast<int>(avm_usec_timer_elapsed(&timer));
+
+    DECLARE_ALIGNED(32, uint16_t, test[MAX_SB_SQUARE]);
+    DECLARE_ALIGNED(32, CONV_BUF_TYPE, test_conv_buf[MAX_SB_SQUARE]);
+    ConvolveParams conv_params_mod0 =
+        GetConvolveParams(0, test_conv_buf, kOutputStride, bit_depth, compound);
+    ConvolveParams conv_params_mod1 =
+        GetConvolveParams(1, test_conv_buf, kOutputStride, bit_depth, compound);
+    avm_usec_timer_start(&timer);
+    for (int i = 0; i < num_iters; ++i) {
+      test_func(input1, width, test, kOutputStride, width, height,
+                filter_params, sub_pix, &conv_params_mod0, bit_depth);
+      test_func(input2, width, test, kOutputStride, width, height,
+                filter_params, sub_pix, &conv_params_mod1, bit_depth);
+    }
+    avm_usec_timer_mark(&timer);
+    const int time2 = static_cast<int>(avm_usec_timer_elapsed(&timer));
+
+    printf("f%d %3dx%-3d bd: %d ref: %d mod: %d (%3.2f)\n", filter, width,
+           height, bit_depth, time1, time2, (double)time1 / time2);
+    AssertOutputBufferEq(reference_conv_buf, test_conv_buf, width, height);
+    AssertOutputBufferEq(reference, test, width, height);
+  }
 };
 
 TEST_P(AV2ConvolveXHighbdCompoundTest, RunTest) { RunTest(); }
+TEST_P(AV2ConvolveXHighbdCompoundTest, DISABLED_Speed) { SpeedTest(); }
 
 INSTANTIATE_TEST_SUITE_P(C, AV2ConvolveXHighbdCompoundTest,
                          BuildHighbdLumaParams(av2_highbd_cwp_convolve_x_c));
@@ -956,6 +1589,12 @@ INSTANTIATE_TEST_SUITE_P(
 #if HAVE_AVX2
 INSTANTIATE_TEST_SUITE_P(AVX2, AV2ConvolveXHighbdCompoundTest,
                          BuildHighbdLumaParams(av2_highbd_cwp_convolve_x_avx2));
+#endif
+
+#if HAVE_AVX512
+INSTANTIATE_TEST_SUITE_P(
+    AVX512, AV2ConvolveXHighbdCompoundTest,
+    BuildHighbdLumaParams(av2_highbd_cwp_convolve_x_avx512));
 #endif
 
 #if HAVE_NEON
@@ -1008,13 +1647,54 @@ typedef void (*highbd_compound_conv_2d_copy_func)(const uint16_t *src,
                                                   ConvolveParams *conv_params,
                                                   int bd);
 
+// Previous two-step compound copy. The shipped function uses the fused average.
+void old_av2_highbd_cwp_convolve_2d_copy_c(const uint16_t *src, int src_stride,
+                                           uint16_t *dst, int dst_stride, int w,
+                                           int h, ConvolveParams *conv_params,
+                                           int bd) {
+  CONV_BUF_TYPE *dst16 = conv_params->dst;
+  const int dst16_stride = conv_params->dst_stride;
+  const int bits =
+      FILTER_BITS * 2 - conv_params->round_1 - conv_params->round_0;
+  const int offset_bits = bd + 2 * FILTER_BITS - conv_params->round_0;
+  const int round_offset = (1 << (offset_bits - conv_params->round_1)) +
+                           (1 << (offset_bits - conv_params->round_1 - 1));
+  const int use_wtd_comp_avg = is_uneven_wtd_comp_avg(conv_params);
+  assert(bits >= 0);
+
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      CONV_BUF_TYPE res = src[y * src_stride + x] << bits;
+      res += round_offset;
+      if (conv_params->do_average) {
+        int32_t tmp = dst16[y * dst16_stride + x];
+        if (use_wtd_comp_avg) {
+          tmp = tmp * conv_params->fwd_offset + res * conv_params->bck_offset;
+          tmp = tmp >> DIST_PRECISION_BITS;
+        } else {
+          tmp += res;
+          tmp = tmp >> 1;
+        }
+        tmp -= round_offset;
+        dst[y * dst_stride + x] =
+            clip_pixel_highbd(ROUND_POWER_OF_TWO(tmp, bits), bd);
+      } else {
+        dst16[y * dst16_stride + x] = res;
+      }
+    }
+  }
+}
+
 class AV2Convolve2DCopyHighbdCompoundTest
     : public AV2ConvolveTest<highbd_compound_conv_2d_copy_func> {
  public:
   void RunTest() {
+    const BlockSize &block = GetParam().Block();
     auto compound_params = GetCompoundParams();
     for (const auto &compound : compound_params) {
       TestConvolve(compound);
+      TestConvolveEdges(compound);
+      TestFilteredPredictor(compound, block.Width(), block.Height());
     }
   }
 
@@ -1027,6 +1707,14 @@ class AV2Convolve2DCopyHighbdCompoundTest
   }
 
  private:
+  // C instantiation compares the previous copy with the fused one.
+  highbd_compound_conv_2d_copy_func ReferenceFunc() const {
+    if (GetParam().TestFunction() == av2_highbd_cwp_convolve_2d_copy_c) {
+      return old_av2_highbd_cwp_convolve_2d_copy_c;
+    }
+    return av2_highbd_cwp_convolve_2d_copy_c;
+  }
+
   void SpeedTestConvolve(const CompoundParam &compound) {
     const BlockSize &block = GetParam().Block();
     const int width = block.Width();
@@ -1065,22 +1753,67 @@ class AV2Convolve2DCopyHighbdCompoundTest
     }
     avm_usec_timer_mark(&timer1);
     const int elapsed_time1 = static_cast<int>(avm_usec_timer_elapsed(&timer1));
-    printf("%d x %d block: bd: %d, Scaling = %.2f\n", width, height, bit_depth,
-           (double)elapsed_time / elapsed_time1);
+    printf(
+        "%d x %d block: bd: %d, fwd: %d, bck: %d, c_time=%d us, "
+        "simd_time=%d us, Scaling = %.2f\n",
+        width, height, bit_depth, compound.FwdOffset(), compound.BckOffset(),
+        elapsed_time, elapsed_time1, (double)elapsed_time / elapsed_time1);
   }
 
  private:
   void TestConvolve(const CompoundParam &compound) {
-    const BlockSize &block = GetParam().Block();
-    const int width = block.Width();
-    const int height = block.Height();
-
     const uint16_t *input1 = FirstRandomInput12(GetParam());
     const uint16_t *input2 = SecondRandomInput12(GetParam());
+    CheckCopyConvolve(input1, input2, compound);
+  }
+
+  void TestConvolveEdges(const CompoundParam &compound) {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+    const int bit_depth = GetParam().BitDepth();
+    const int max_val = (1 << bit_depth) - 1;
+    const int boundary = CopySignBoundary(bit_depth);
+
+    DECLARE_ALIGNED(32, uint16_t, input1[MAX_SB_SQUARE]);
+    DECLARE_ALIGNED(32, uint16_t, input2[MAX_SB_SQUARE]);
+
+    const int ends[][2] = {
+      { 0, 0 },
+      { max_val, max_val },
+      { 0, max_val },
+      { max_val, 0 },
+    };
+    for (int i = 0; i < 4; ++i) {
+      FillSolidCopy(input1, width, height, ends[i][0]);
+      FillSolidCopy(input2, width, height, ends[i][1]);
+      CheckCopyConvolve(input1, input2, compound);
+    }
+    if (boundary >= 0) {
+      const int around[][2] = {
+        { boundary, boundary },         { boundary - 1, boundary + 1 },
+        { boundary + 1, boundary - 1 }, { 0, boundary },
+        { boundary, max_val },
+      };
+      for (int i = 0; i < 5; ++i) {
+        FillSolidCopy(input1, width, height, around[i][0]);
+        FillSolidCopy(input2, width, height, around[i][1]);
+        CheckCopyConvolve(input1, input2, compound);
+      }
+    }
+    FillCyclingCopyEdges(input1, width, height, bit_depth, 0);
+    FillCyclingCopyEdges(input2, width, height, bit_depth, 1);
+    CheckCopyConvolve(input1, input2, compound);
+  }
+
+  void CheckCopyConvolve(const uint16_t *input1, const uint16_t *input2,
+                         const CompoundParam &compound) {
+    const int width = GetParam().Block().Width();
+    const int height = GetParam().Block().Height();
+
     DECLARE_ALIGNED(32, uint16_t, reference[MAX_SB_SQUARE]);
     DECLARE_ALIGNED(32, CONV_BUF_TYPE, reference_conv_buf[MAX_SB_SQUARE]);
-    Convolve(av2_highbd_cwp_convolve_2d_copy_c, input1, input2, reference,
-             reference_conv_buf, compound);
+    Convolve(ReferenceFunc(), input1, input2, reference, reference_conv_buf,
+             compound);
 
     DECLARE_ALIGNED(32, uint16_t, test[MAX_SB_SQUARE]);
     DECLARE_ALIGNED(32, CONV_BUF_TYPE, test_conv_buf[MAX_SB_SQUARE]);
@@ -1089,6 +1822,42 @@ class AV2Convolve2DCopyHighbdCompoundTest
 
     AssertOutputBufferEq(reference_conv_buf, test_conv_buf, width, height);
     AssertOutputBufferEq(reference, test, width, height);
+  }
+
+  void FillSolidCopy(uint16_t *buf, int width, int height, int value) {
+    const uint16_t sample = (uint16_t)value;
+    for (int i = 0; i < width * height; ++i) buf[i] = sample;
+  }
+
+  void FillCyclingCopyEdges(uint16_t *buf, int width, int height, int bit_depth,
+                            int phase) {
+    const int max_val = (1 << bit_depth) - 1;
+    int samples[8];
+    int n = 0;
+    samples[n++] = 0;
+    samples[n++] = 1;
+    const int boundary = CopySignBoundary(bit_depth);
+    if (boundary >= 0) {
+      samples[n++] = boundary - 1;
+      samples[n++] = boundary;
+      samples[n++] = boundary + 1;
+    }
+    samples[n++] = max_val - 1;
+    samples[n++] = max_val;
+    const int shift = phase * (n / 2);
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        buf[y * width + x] = (uint16_t)samples[(y * width + x + shift) % n];
+      }
+    }
+  }
+
+  // Stored compound value (src << bits) + offset equals 32768, which the
+  // AVX2 average treats as the signed zero. bd 8 tops out below that.
+  int CopySignBoundary(int bit_depth) const {
+    if (bit_depth == 10) return 512;
+    if (bit_depth == 12) return 2048;
+    return -1;
   }
 
   void Convolve(highbd_compound_conv_2d_copy_func test_func,
@@ -1109,6 +1878,70 @@ class AV2Convolve2DCopyHighbdCompoundTest
     test_func(src2, width, dst, kOutputStride, width, height, &conv_params,
               bit_depth);
   }
+
+ public:
+  void TestFilteredPredictor(const CompoundParam &compound, int width,
+                             int height) {
+    for (int pattern = 0; pattern < 2; ++pattern) {
+      DECLARE_ALIGNED(32, uint16_t, reference[MAX_SB_SQUARE]);
+      DECLARE_ALIGNED(32, uint16_t, test[MAX_SB_SQUARE]);
+      DECLARE_ALIGNED(32, uint16_t, reference_src[MAX_SB_SQUARE]);
+      DECLARE_ALIGNED(32, uint16_t, test_src[MAX_SB_SQUARE]);
+      DECLARE_ALIGNED(32, CONV_BUF_TYPE, reference_conv_buf[MAX_SB_SQUARE]);
+      DECLARE_ALIGNED(32, CONV_BUF_TYPE, test_conv_buf[MAX_SB_SQUARE]);
+      memset(reference, 0, sizeof(reference));
+      memset(test, 0, sizeof(test));
+      memset(reference_src, 0, sizeof(reference_src));
+      memset(test_src, 0, sizeof(test_src));
+      memset(reference_conv_buf, 0, sizeof(reference_conv_buf));
+      memset(test_conv_buf, 0, sizeof(test_conv_buf));
+      const int bit_depth = GetParam().BitDepth();
+      libavm_test::ACMRandom rnd(libavm_test::ACMRandom::DeterministicSeed());
+
+      FillFilteredSource(reference_src, kOutputStride, width, height, bit_depth,
+                         &rnd, pattern);
+      memcpy(test_src, reference_src, sizeof(reference_src));
+      rnd.Reset(libavm_test::ACMRandom::DeterministicSeed() + 1);
+      FillFilteredCompound(reference_conv_buf, kOutputStride, width, height,
+                           &rnd, pattern);
+      memcpy(test_conv_buf, reference_conv_buf, sizeof(reference_conv_buf));
+
+      ConvolveParams reference_params = GetConvolveParams(
+          1, reference_conv_buf, kOutputStride, bit_depth, compound);
+      ConvolveParams test_params = GetConvolveParams(
+          1, test_conv_buf, kOutputStride, bit_depth, compound);
+      ReferenceFunc()(reference_src, kOutputStride, reference, kOutputStride,
+                      width, height, &reference_params, bit_depth);
+      GetParam().TestFunction()(test_src, kOutputStride, test, kOutputStride,
+                                width, height, &test_params, bit_depth);
+      AssertOutputBufferEq(reference, test, width, height);
+    }
+  }
+
+  void FillFilteredSource(uint16_t *buf, int stride, int width, int height,
+                          int bit_depth, libavm_test::ACMRandom *rnd,
+                          int pattern) {
+    const int max_val = (1 << bit_depth) - 1;
+    const int edges[4] = { 0, 1, max_val - 1, max_val };
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const int value = pattern == 0 ? edges[(y * width + x) % 4]
+                                       : (rnd->Rand16() & max_val);
+        buf[y * stride + x] = (uint16_t)value;
+      }
+    }
+  }
+
+  void FillFilteredCompound(uint16_t *buf, int stride, int width, int height,
+                            libavm_test::ACMRandom *rnd, int pattern) {
+    const uint16_t edges[5] = { 0, 1, 32767, 32768, 65535 };
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        buf[y * stride + x] =
+            pattern == 0 ? edges[(y * width + x) % 5] : rnd->Rand16();
+      }
+    }
+  }
 };
 
 TEST_P(AV2Convolve2DCopyHighbdCompoundTest, RunTest) { RunTest(); }
@@ -1128,6 +1961,12 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     AVX2, AV2Convolve2DCopyHighbdCompoundTest,
     BuildHighbdLumaParams(av2_highbd_cwp_convolve_2d_copy_avx2));
+#endif
+
+#if HAVE_AVX512
+INSTANTIATE_TEST_SUITE_P(
+    AVX512, AV2Convolve2DCopyHighbdCompoundTest,
+    BuildHighbdLumaParams(av2_highbd_cwp_convolve_2d_copy_avx512));
 #endif
 
 #if HAVE_NEON

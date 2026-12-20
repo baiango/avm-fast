@@ -13,6 +13,8 @@
 #ifndef AVM_AV2_ENCODER_ETHREAD_H_
 #define AVM_AV2_ENCODER_ETHREAD_H_
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -70,6 +72,34 @@ void av2_tpl_dealloc(AV2TplRowMultiThreadSync *tpl_sync);
 int av2_compute_num_enc_workers(AV2_COMP *cpi, int max_workers);
 
 void av2_create_workers(AV2_COMP *cpi, int num_workers);
+
+// Runs hook(data1, data2 + i * data2_size) on workers[0..num_workers) and waits
+// for all of them; returns 0 if any call returned 0. workers[0] runs on the
+// calling thread, the others on the threads av2_create_workers() started, so
+// num_workers must not exceed mt_info.num_workers. hook must not call
+// avm_internal_error(), as it runs on other threads.
+int av2_run_workers(AVxWorker *workers, int num_workers, AVxWorkerHook hook,
+                    void *data1, void *data2, size_t data2_size);
+
+// Build of the TIP frame, as av2_setup_tip_frame() with the encoder's subpel
+// parameters, on the worker threads of the tile encoding when there are
+// several. The result is the same for any number of threads.
+void av2_enc_build_tip_frame(AV2_COMP *cpi, int copy_refined_mvs);
+
+// Loop filter of the TIP frame, as loop_filter_tip_frame(), on the worker
+// threads when there are several. The result is the same for any number of
+// threads.
+void av2_enc_loop_filter_tip_frame(AV2_COMP *cpi, int plane_start,
+                                   int plane_end);
+
+// SSE of rec against src over the luma plane, and over the chroma planes if
+// include_chroma, as the sum of avm_highbd_get_y_sse() and avm_highbd_sse() of
+// each chroma plane, on the worker threads when there are several. The result
+// is the same for any number of threads.
+int64_t av2_enc_tip_sse(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+                        const YV12_BUFFER_CONFIG *rec, int include_chroma);
+
+bool av2_build_intrabc_hash_tables_mt(struct AV2_COMP *cpi, int num_workers);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -191,11 +191,7 @@ enum avme_enc_control_id {
    */
   AVME_SET_SHARPNESS = AVME_SET_ENABLEAUTOALTREF + 2,  // 16
 
-  /*!\brief Codec control function to set the threshold for MBs treated static,
-   * unsigned int parameter
-   */
-  AVME_SET_STATIC_THRESHOLD = 17,
-
+  /* NOTE: enum 17 unused */
   /* NOTE: enum 18 unused */
 
   /*!\brief Codec control function to get last quantizer chosen by the encoder,
@@ -203,7 +199,7 @@ enum avme_enc_control_id {
    *
    * Return value uses internal quantizer scale defined by the codec.
    */
-  AVME_GET_LAST_QUANTIZER = AVME_SET_STATIC_THRESHOLD + 2,  // 19
+  AVME_GET_LAST_QUANTIZER = 19,
 
   /*!\brief Codec control function to set the max no of frames to create arf,
    * unsigned int parameter
@@ -354,19 +350,7 @@ enum avme_enc_control_id {
    */
   AV2E_SET_ENABLE_KEYFRAME_FILTERING = 36,
 
-  /*!\brief Codec control function to enable frame parallel decoding feature,
-   * unsigned int parameter
-   *
-   * AV2 has a bitstream feature to reduce decoding dependency between frames
-   * by turning off backward update of probability context used in encoding
-   * and decoding. This allows staged parallel processing of more than one
-   * video frames in the decoder. This control function provides a mean to
-   * turn this feature on or off for bitstreams produced by encoder.
-   *
-   * - 0 = disable (default)
-   * - 1 = enable
-   */
-  AV2E_SET_FRAME_PARALLEL_DECODING = 37,
+  /* NOTE: enum 37 unused */
 
   /*!\brief Codec control function to enable sframe, int parameter
    *
@@ -698,15 +682,7 @@ enum avme_enc_control_id {
    */
   AV2E_SET_MTU = 71,
 
-  /* NOTE: enum 72 unused */
-
-  /*!\brief Codec control function to enable/disable rectangular partitions, int
-   * parameter
-   *
-   * - 0 = disable
-   * - 1 = enable (default)
-   */
-  AV2E_SET_ENABLE_RECT_PARTITIONS = 73,
+  /* NOTE: enum values 72-74 unused */
 
   /*!\brief Codec control function to enable/disable 1:4 and 4:1 partitions, int
    * parameter
@@ -1262,6 +1238,11 @@ enum avme_enc_control_id {
    * when S-Frame encoding is enabled and sframe_mode is 0.
    */
   AV2E_SET_SFRAME_CONFORMANCE_OPTION = 187,
+
+  /*!\brief Codec control function to get the encoder speed setting (cpu-used),
+   * int *parameter.
+   */
+  AV2E_GET_CPUUSED = 188,
 };
 
 /*!\brief avm 1-D scaling mode
@@ -1362,9 +1343,7 @@ typedef enum {
 typedef enum {
   AVM_TUNE_PSNR = 0,
   AVM_TUNE_SSIM = 1,
-  /* NOTE: enums 2 and 3 unused */
-  AVM_TUNE_VMAF_WITH_PREPROCESSING = 4,
-  AVM_TUNE_VMAF_WITHOUT_PREPROCESSING = 5,
+  /* NOTE: enums 2-5 unused */
   AVM_TUNE_VMAF_MAX_GAIN = 6,
   AVM_TUNE_VMAF_NEG_MAX_GAIN = 7,
 } avm_tune_metric;
@@ -1415,9 +1394,6 @@ AVM_CTRL_USE_TYPE(AVME_SET_ENABLEAUTOBWDREF, unsigned int)
 
 AVM_CTRL_USE_TYPE(AVME_SET_SHARPNESS, unsigned int)
 #define AVM_CTRL_AVME_SET_SHARPNESS
-
-AVM_CTRL_USE_TYPE(AVME_SET_STATIC_THRESHOLD, unsigned int)
-#define AVM_CTRL_AVME_SET_STATIC_THRESHOLD
 
 AVM_CTRL_USE_TYPE(AVME_SET_ARNR_MAXFRAMES, unsigned int)
 #define AVM_CTRL_AVME_SET_ARNR_MAXFRAMES
@@ -1527,9 +1503,6 @@ AVM_CTRL_USE_TYPE(AV2E_SET_MTU, unsigned int)
 AVM_CTRL_USE_TYPE(AV2E_SET_TIMING_INFO_TYPE, int) /* avm_timing_info_type_t */
 #define AVM_CTRL_AV2E_SET_TIMING_INFO_TYPE
 
-AVM_CTRL_USE_TYPE(AV2E_SET_ENABLE_RECT_PARTITIONS, int)
-#define AVM_CTRL_AV2E_SET_ENABLE_RECT_PARTITIONS
-
 AVM_CTRL_USE_TYPE(AV2E_SET_ENABLE_1TO4_PARTITIONS, int)
 #define AVM_CTRL_AV2E_SET_ENABLE_1TO4_PARTITIONS
 
@@ -1604,9 +1577,6 @@ AVM_CTRL_USE_TYPE(AV2E_SET_ENABLE_INTRABC, int)
 
 AVM_CTRL_USE_TYPE(AV2E_SET_ENABLE_ANGLE_DELTA, int)
 #define AVM_CTRL_AV2E_SET_ENABLE_ANGLE_DELTA
-
-AVM_CTRL_USE_TYPE(AV2E_SET_FRAME_PARALLEL_DECODING, unsigned int)
-#define AVM_CTRL_AV2E_SET_FRAME_PARALLEL_DECODING
 
 AVM_CTRL_USE_TYPE(AV2E_SET_ENABLE_CDF_AVERAGING, int)
 #define AVM_CTRL_AV2E_SET_ENABLE_CDF_AVERAGING
@@ -1795,6 +1765,9 @@ AVM_CTRL_USE_TYPE(AV2E_SET_FORCE_DEFERRED_FRAMES_FOR_RAS_TEST, int)
 
 AVM_CTRL_USE_TYPE(AV2E_SET_ENABLE_LOW_COMPLEXITY_DECODE, unsigned int)
 #define AVME_CTRL_AV2E_SET_ENABLE_LOW_COMPLEXITY_DECODE
+
+AVM_CTRL_USE_TYPE(AV2E_GET_CPUUSED, int *)
+#define AVME_CTRL_AV2E_GET_CPUUSED
 /*!\endcond */
 /*! @} - end defgroup avm_encoder */
 #ifdef __cplusplus

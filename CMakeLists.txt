@@ -130,7 +130,6 @@ list(
   "${AVM_ROOT}/third_party/libyuv/source/row_any.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_common.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_gcc.cc"
-  "${AVM_ROOT}/third_party/libyuv/source/row_mips.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_neon.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_neon64.cc"
   "${AVM_ROOT}/third_party/libyuv/source/row_win.cc"
@@ -138,7 +137,6 @@ list(
   "${AVM_ROOT}/third_party/libyuv/source/scale_any.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_common.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_gcc.cc"
-  "${AVM_ROOT}/third_party/libyuv/source/scale_mips.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_neon.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_neon64.cc"
   "${AVM_ROOT}/third_party/libyuv/source/scale_win.cc")
@@ -224,7 +222,8 @@ list(
   "${AVM_ROOT}/examples/encoder_util.h"
   "${AVM_ROOT}/examples/encoder_util.c")
 
-list(APPEND AVM_ENCODER_STATS_SOURCES "${AVM_ROOT}/stats/rate_hist.c"
+list(APPEND AVM_ENCODER_STATS_SOURCES "${AVM_ROOT}/stats/avmstats.c"
+     "${AVM_ROOT}/stats/avmstats.h" "${AVM_ROOT}/stats/rate_hist.c"
      "${AVM_ROOT}/stats/rate_hist.h")
 
 list(APPEND AVM_VERSION_SOURCES "${AVM_CONFIG_DIR}/config/avm_version.h")
@@ -335,6 +334,12 @@ if(BUILD_SHARED_LIBS)
 endif()
 
 add_library(lanczos_resample OBJECT ${AVM_LANCZOS_RESAMPLE_SOURCES})
+if(HAVE_SSE2)
+  set(AVM_LANCZOS_RESAMPLE_INTRIN_SSE2
+      "${AVM_ROOT}/common/x86/lanczos_resample_sse2.c")
+  add_intrinsics_source_to_target("-msse2" "lanczos_resample"
+                                  "AVM_LANCZOS_RESAMPLE_INTRIN_SSE2")
+endif()
 list(APPEND AVM_LIB_TARGETS lanczos_resample)
 target_sources(avm PRIVATE $<TARGET_OBJECTS:lanczos_resample>)
 if(BUILD_SHARED_LIBS)
@@ -917,7 +922,7 @@ if(CONFIG_AV2_ENCODER)
       target_link_libraries(avm PRIVATE ${VMAF_LDFLAGS})
       target_include_directories(avm_dsp_encoder PRIVATE ${VMAF_INCLUDE_DIRS})
       if(VMAF_CFLAGS)
-        foreach(flag "${VMAF_CFLAGS}")
+        foreach(flag ${VMAF_CFLAGS})
           append_compiler_flag("${flag}")
         endforeach()
       endif()

@@ -34,6 +34,7 @@
 
 #include "av2/encoder/av2_quantize.h"
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/ethread.h"
 #include "av2/encoder/picklpf.h"
 #include "av2/encoder/pickrst.h"
 #include "av2/encoder/lfmt.h"
@@ -242,6 +243,26 @@ typedef struct {
   uint16_t *filter_src;
   int filter_src_stride;
 
+  // Scratch buffer for av2_loop_restoration_filter_unit(), shared with the LR
+  // apply, which never runs at the same time.
+  uint16_t *stripe_buf;
+  // One scratch buffer per worker, LR_STRIPE_BUF_STRIDE apart. NULL with one
+  // worker.
+  uint16_t *worker_stripe_bufs;
+  // Error of each RU in wienerns_stats with the frame filters being tried.
+  int64_t *unit_errors;
+  // Scratch memory for the RU stats, one per worker.
+  struct WienernsStatsScratch *stats_scratch;
+
+  // Encoder workers used to compute RU stats in parallel.
+  AVxWorker *workers;
+  int num_workers;
+  // Worker contexts and per-tile results of the multi-thread RD search. NULL
+  // with one thread.
+  struct RdTileWorker *tile_workers;
+  int num_tile_workers;
+  struct RdTileResult *tile_results;
+
   // Large state that is read-only for the worker passes and therefore sits
   // after every worker-visible field: lfmt worker scratch slots copy only the
   // prefix up to wienerns_bank instead of the whole search context.
@@ -369,6 +390,19 @@ static AVM_INLINE RestSearchCtxt *lfmt_scratch_slot(const LfmtJob *job,
                             (size_t)idx * job->base->lfmt_scratch_stride);
 }
 
+
+// Runs hook on the LR search workers. The hooks never fail and must not raise
+// errors.
+static void lr_run_workers(const RestSearchCtxt *rsc, int num_workers,
+                           AVxWorkerHook hook, void *data1, void *data2,
+                           size_t data2_size) {
+  const int ok = av2_run_workers(rsc->workers, num_workers, hook, data1, data2,
+                                 data2_size);
+  assert(ok);
+  (void)ok;
+}
+
+
 // RU statistics for solving Wiener filters.
 struct RstUnitStats {
   double A[WIENERNS_R_SIZE];
@@ -444,6 +478,10 @@ typedef struct RstUnitSnapshot {
   int64_t merge_bits;
   int64_t merge_sse_cand;
   int64_t merge_bits_cand;
+  // Difference between the SSE obtained by filtering this RU with its own
+  // filter and the SSE predicted for that filter from the RU statistics. Used
+  // to calibrate statistics-domain merge evaluations.
+  double stat_sse_offset;
   // Pointers to respective stats in RstUnitStats.
   const double *A;
   const double *b;
@@ -566,10 +604,10 @@ static AVM_INLINE void init_rsc(RestSearchCtxt *rsc, int plane) {
   reset_all_banks(rsc);
 }
 
-static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
-                                    const RestorationTileLimits *limits,
-                                    const AV2PixelRect *tile_rect,
-                                    const RestorationUnitInfo *rui) {
+static int64_t try_restoration_unit_with_buf(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
+    const AV2PixelRect *tile_rect, const RestorationUnitInfo *rui,
+    uint16_t *stripe_buf) {
   const AV2_COMMON *const cm = rsc->cm;
   const int plane = rsc->plane;
   const int is_uv = plane > 0;
@@ -590,9 +628,17 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
       is_uv && cm->seq_params.subsampling_y, bit_depth, filter_src,
       filter_src_stride, rsc->dst->buffers[plane], rsc->dst->strides[is_uv],
       rsc->plane_width, cm->seq_params.disable_loopfilters_across_tiles,
-      optimized_lr);
+      optimized_lr, stripe_buf);
 
   return sse_restoration_unit(limits, rsc->src, rsc->dst, plane);
+}
+
+static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
+                                    const RestorationTileLimits *limits,
+                                    const AV2PixelRect *tile_rect,
+                                    const RestorationUnitInfo *rui) {
+  return try_restoration_unit_with_buf(rsc, limits, tile_rect, rui,
+                                       rsc->stripe_buf);
 }
 
 static void initialize_rui_for_nonsep_search(const RestSearchCtxt *rsc,
@@ -1818,7 +1864,7 @@ static int compute_wienerns_filter_select_sym(
     ip++;
   }
   // Solve problem
-  int32_t sym_x[WIENERNS_TAPS_MAX];
+  int32_t sym_x[WIENERNS_TAPS_MAX] = { 0 };
   int ret = linsolve_spd_quantize(np, sym_A, R, stridep, sym_b, tmp, sym_x,
                                   prec, min, max, scale);
   if (!ret) goto finished;
@@ -2043,7 +2089,20 @@ static int compute_wienerns_filter_select_master(
   return 1;
 }
 
-void av2_accumulate_wienerns_correlation_c(double *A_base, double *b_base,
+void av2_wienerns_stats_batch_c(int64_t *A, const int16_t *feat,
+                                int feat_stride, int n, int dim) {
+  for (int k = 0; k < dim; ++k) {
+    const int16_t *feat_k = feat + k * feat_stride;
+    for (int l = 0; l <= k; ++l) {
+      const int16_t *feat_l = feat + l * feat_stride;
+      int64_t sum = 0;
+      for (int x = 0; x < n; ++x) sum += (int32_t)feat_k[x] * feat_l[x];
+      A[k * dim + l] += sum;
+    }
+  }
+}
+
+static void av2_accumulate_wienerns_correlation_c(double *A_base, double *b_base,
                                            const int16_t *buf, int16_t y,
                                            int num_feat) {
   for (int k = 0; k < num_feat; ++k) {
@@ -2139,11 +2198,323 @@ int64_t av2_compute_stats_for_wienerns_filter_c(
       }
       int16_t y;
       y = ((int64_t)src_hbd[src_id] - dgd_hbd[dgd_id]);
-      av2_accumulate_wienerns_correlation(
+      av2_accumulate_wienerns_correlation_c(
           A + c_id * stride_A, b + c_id * stride_b, buf, y, num_feat);
       real_sse += (int64_t)y * (int64_t)y;
       ++num_pixels_in_class[c_id];
     }
+  }
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    for (int k = 0; k < num_feat; ++k) {
+      for (int l = k + 1; l < num_feat; ++l) {
+        A[k * num_feat + l + c_id * stride_A] =
+            A[l * num_feat + k + c_id * stride_A];
+      }
+    }
+  }
+  return real_sse;
+}
+
+// Size of the per-class matrices in WienernsStatsScratch.
+#define WIENERNS_STATS_DIM (WIENERNS_TAPS_MAX + 1)
+
+// Per-worker scratch memory for compute_stats_for_wienerns_filter().
+typedef struct WienernsStatsScratch {
+  // feat[c][k][x] is feature k of the x-th pending pixel of class c. The row
+  // after the last feature holds the source minus degraded value of the pixel.
+  // Aligned so that each scratch in an array is 32-byte aligned.
+  DECLARE_ALIGNED(
+      32, int16_t,
+      feat[WIENERNS_MAX_CLASSES][WIENERNS_STATS_DIM][WIENERNS_STATS_BATCH]);
+  // Lower triangle of the correlation matrix of the feat rows of each class.
+  int64_t corr[WIENERNS_MAX_CLASSES][WIENERNS_STATS_DIM * WIENERNS_STATS_DIM];
+  // Number of pending pixels of each class.
+  int count[WIENERNS_MAX_CLASSES];
+  // Bitwise OR of the absolute source minus degraded values of each class, an
+  // upper bound of the largest one.
+  int y_max_abs[WIENERNS_MAX_CLASSES];
+  // Wiener prediction variable for all features over a block of MI_SIZE x
+  // WIENERNS_STATS_ROW pixels, block[k][row * WIENERNS_STATS_ROW + x], laid out
+  // as a batch. The row after the last feature holds the error signal.
+  DECLARE_ALIGNED(32, int16_t, block[WIENERNS_STATS_DIM][WIENERNS_STATS_BATCH]);
+} WienernsStatsScratch;
+
+// Adds the pending pixels of class c_id to its correlation matrix.
+static void flush_wienerns_stats(WienernsStatsScratch *s, int c_id, int dim,
+                                 int feat_fits) {
+  const int n = s->count[c_id];
+  if (n == 0) return;
+  // The SIMD versions work on 8 pixels at a time, so pad with zeros.
+  const int n8 = (n + 7) & ~7;
+  for (int k = 0; n8 != n && k < dim; ++k) {
+    memset(&s->feat[c_id][k][n], 0, (n8 - n) * sizeof(s->feat[0][0][0]));
+  }
+  if (feat_fits && s->y_max_abs[c_id] < WIENERNS_STATS_MAX_ABS) {
+    av2_wienerns_stats_batch(s->corr[c_id], s->feat[c_id][0],
+                             WIENERNS_STATS_BATCH, n8, dim);
+  } else {
+    av2_wienerns_stats_batch_c(s->corr[c_id], s->feat[c_id][0],
+                               WIENERNS_STATS_BATCH, n8, dim);
+  }
+  s->count[c_id] = 0;
+  s->y_max_abs[c_id] = 0;
+}
+
+// Fill wiener predictor variable at all positions for a batch of contiguous
+// pixels.
+static void wienerns_gather_features_1xn(int16_t *feat, int feat_stride,
+                                         const uint16_t *dgd,
+                                         const uint16_t *luma,
+                                         const WienernsGatherTaps *g, int len) {
+  const int *offset = g->offsets;
+  for (int k = 0; k < g->num_feat; ++k) {
+    int16_t *feat_k = feat + k * feat_stride;
+    for (int x = 0; x < len; ++x) feat_k[x] = g->num_center[k];
+    for (int t = 0; t < g->num_dgd[k]; ++t, ++offset) {
+      for (int x = 0; x < len; ++x) {
+        feat_k[x] += (int16_t)dgd[*offset + x] - (int16_t)dgd[x];
+      }
+    }
+    assert(g->num_luma[k] == 0 || luma != NULL);
+    for (int t = 0; t < g->num_luma[k]; ++t, ++offset) {
+      for (int x = 0; x < len; ++x) {
+        feat_k[x] += (int16_t)luma[*offset + x] - (int16_t)luma[x];
+      }
+    }
+  }
+}
+
+void av2_wienerns_gather_features_1x16_c(int16_t *feat, int feat_stride,
+                                         const uint16_t *dgd,
+                                         const uint16_t *luma,
+                                         const WienernsGatherTaps *g) {
+  wienerns_gather_features_1xn(feat, feat_stride, dgd, luma, g,
+                               WIENERNS_STATS_ROW);
+}
+
+// All pixels of a 4x4 block of luma are of one class. Copies the 4x4 block at
+// feat, in raster scan order, to dst as 16 contiguous pixels per feature, to
+// append to the pending pixels of its class for the correlation.
+static void wienerns_pack_block_4x4(int16_t *dst, int dst_stride,
+                                    const int16_t *feat, int feat_stride,
+                                    int dim) {
+  for (int k = 0; k < dim; ++k) {
+    for (int r = 0; r < MI_SIZE; ++r) {
+      memcpy(dst + k * dst_stride + r * MI_SIZE,
+             feat + k * feat_stride + r * WIENERNS_STATS_ROW,
+             MI_SIZE * sizeof(*dst));
+    }
+  }
+}
+
+// Group the taps contributing to a feature.
+static void init_wienerns_gather_taps(WienernsGatherTaps *g,
+                                      const NonsepFilterConfig *config,
+                                      int is_uv, int num_feat, int dgd_stride,
+                                      int luma_stride) {
+  assert(num_feat <= WIENERNS_TAPS_MAX);
+  memset(g, 0, sizeof(*g));
+  g->num_feat = num_feat;
+  const int(*taps[2])[3] = { config->config, config->config2 };
+  const int num_taps[2] = { config->num_pixels,
+                            is_uv ? config->num_pixels2 : 0 };
+  const int stride[2] = { dgd_stride, luma_stride };
+  uint8_t *count[2] = { g->num_dgd, g->num_luma };
+  for (int s = 0; s < 2; ++s) {
+    for (int t = 0; t < num_taps[s]; ++t) {
+      const int pos = taps[s][t][WIENERNS_BUF_POS];
+      if (pos >= num_feat) continue;
+      if (taps[s][t][WIENERNS_ROW_ID] == 0 &&
+          taps[s][t][WIENERNS_COL_ID] == 0) {
+        g->num_center[pos] += (s == 0);
+      } else {
+        ++count[s][pos];
+      }
+    }
+  }
+  int next[2][WIENERNS_TAPS_MAX];
+  int total = 0;
+  for (int k = 0; k < num_feat; ++k) {
+    next[0][k] = total;
+    next[1][k] = total + g->num_dgd[k];
+    total += g->num_dgd[k] + g->num_luma[k];
+  }
+  assert(total <= WIENERNS_GATHER_MAX_TAPS);
+  for (int s = 0; s < 2; ++s) {
+    for (int t = 0; t < num_taps[s]; ++t) {
+      const int pos = taps[s][t][WIENERNS_BUF_POS];
+      const int r = taps[s][t][WIENERNS_ROW_ID];
+      const int c = taps[s][t][WIENERNS_COL_ID];
+      if (pos >= num_feat || (r == 0 && c == 0)) continue;
+      g->offsets[next[s][pos]++] = r * stride[s] + c;
+    }
+  }
+}
+
+// Adds len pixels of row r of the block, from column col, to the pending pixels
+// of class c_id.
+static void append_wienerns_block_pixels(WienernsStatsScratch *s, int c_id,
+                                         int dim, int feat_fits, int r, int col,
+                                         int len, int *num_pixels_in_class) {
+  num_pixels_in_class[c_id] += len;
+  int done = 0;
+  while (done < len) {
+    const int x0 = s->count[c_id];
+    const int n = AVMMIN(len - done, WIENERNS_STATS_BATCH - x0);
+    for (int k = 0; k < dim; ++k) {
+      memcpy(&s->feat[c_id][k][x0],
+             &s->block[k][r * WIENERNS_STATS_ROW + col + done],
+             n * sizeof(s->block[0][0]));
+    }
+    s->count[c_id] += n;
+    done += n;
+    if (s->count[c_id] == WIENERNS_STATS_BATCH) {
+      flush_wienerns_stats(s, c_id, dim, feat_fits);
+    }
+  }
+}
+
+// A and b are sums of products of int16_t features, which are exact in int64_t
+// and give the same values as summing in double, so pixels are done in batches.
+static int64_t compute_stats_for_wienerns_filter(
+    const uint16_t *dgd_hbd, const uint16_t *src_hbd,
+    const RestorationTileLimits *limits, int dgd_stride, int src_stride,
+    const RestorationUnitInfo *rui, int bit_depth, double *A, double *b,
+    int *num_pixels_in_class, const WienernsFilterParameters *nsfilter_params,
+    int num_classes, WienernsStatsScratch *s) {
+  const uint16_t *luma_hbd = rui->luma;
+
+  const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
+  const int stride_b = WIENERNS_TAPS_MAX;
+
+  const int set_index =
+      get_filter_set_index(rui->base_qindex, rui->qindex_offset);
+  const uint8_t *pc_wiener_sub_classify =
+      get_pc_wiener_sub_classifier(num_classes, set_index);
+
+  memset(num_pixels_in_class, 0, sizeof(*num_pixels_in_class) * num_classes);
+
+  const int is_uv = (rui->plane != AVM_PLANE_Y);
+  const int num_feat = nsfilter_params->ncoeffs;
+  const int dim = num_feat + 1;
+  assert(dim <= WIENERNS_STATS_DIM);
+  assert(MI_SIZE * WIENERNS_STATS_ROW == WIENERNS_STATS_BATCH);
+  assert(!is_uv || num_classes == 1);
+  assert(((limits->v_start | limits->h_start) & (MI_SIZE - 1)) == 0);
+
+  WienernsGatherTaps taps;
+  init_wienerns_gather_taps(&taps, &nsfilter_params->nsfilter_config, is_uv,
+                            num_feat, dgd_stride, rui->luma_stride);
+
+  // Check from the taps whether every feature fits the SIMD limit. The source
+  // minus degraded values are checked as they are gathered.
+  const int max_px = (1 << bit_depth) - 1;
+  int feat_fits = 1;
+  for (int k = 0; k < num_feat; ++k) {
+    feat_fits &=
+        taps.num_center[k] + (taps.num_dgd[k] + taps.num_luma[k]) * max_px <
+        WIENERNS_STATS_MAX_ABS;
+  }
+
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    memset(s->corr[c_id], 0, dim * dim * sizeof(s->corr[0][0]));
+    s->count[c_id] = 0;
+    s->y_max_abs[c_id] = 0;
+  }
+
+  for (int i = limits->v_start; i < limits->v_end; i += MI_SIZE) {
+    const int num_rows = AVMMIN(MI_SIZE, limits->v_end - i);
+    const uint8_t *class_row =
+        num_classes > 1 ? rui->wiener_class_id +
+                              (i >> MI_SIZE_LOG2) * rui->wiener_class_id_stride
+                        : NULL;
+    for (int j = limits->h_start; j < limits->h_end; j += WIENERNS_STATS_ROW) {
+      const int len = AVMMIN(WIENERNS_STATS_ROW, limits->h_end - j);
+      int y_max_abs = 0;
+      for (int r = 0; r < num_rows; ++r) {
+        const uint16_t *dgd = &dgd_hbd[(i + r) * dgd_stride + j];
+        const uint16_t *src = &src_hbd[(i + r) * src_stride + j];
+        const uint16_t *luma =
+            is_uv ? &luma_hbd[(i + r) * rui->luma_stride + j] : NULL;
+        int16_t *feat = &s->block[0][r * WIENERNS_STATS_ROW];
+        if (len == WIENERNS_STATS_ROW) {
+          av2_wienerns_gather_features_1x16(feat, WIENERNS_STATS_BATCH, dgd,
+                                            luma, &taps);
+        } else {
+          wienerns_gather_features_1xn(feat, WIENERNS_STATS_BATCH, dgd, luma,
+                                       &taps, len);
+        }
+        int16_t *y = &s->block[num_feat][r * WIENERNS_STATS_ROW];
+        for (int x = 0; x < len; ++x) {
+          y[x] = (int16_t)((int)src[x] - (int)dgd[x]);
+          y_max_abs |= abs(y[x]);
+        }
+      }
+
+      int block_class[WIENERNS_STATS_ROW / MI_SIZE] = { 0 };
+      if (num_classes > 1) {
+        for (int m = 0; m * MI_SIZE < len; ++m) {
+          block_class[m] =
+              pc_wiener_sub_classify[class_row[(j >> MI_SIZE_LOG2) + m]];
+        }
+      }
+      const int is_full_block =
+          num_rows == MI_SIZE && len == WIENERNS_STATS_ROW;
+      const int c0 = block_class[0];
+      if (is_full_block && c0 < num_classes && s->count[c0] == 0 &&
+          block_class[1] == c0 && block_class[2] == c0 &&
+          block_class[3] == c0) {
+        if (feat_fits && y_max_abs < WIENERNS_STATS_MAX_ABS) {
+          av2_wienerns_stats_batch(s->corr[c0], s->block[0],
+                                   WIENERNS_STATS_BATCH, WIENERNS_STATS_BATCH,
+                                   dim);
+        } else {
+          av2_wienerns_stats_batch_c(s->corr[c0], s->block[0],
+                                     WIENERNS_STATS_BATCH, WIENERNS_STATS_BATCH,
+                                     dim);
+        }
+        num_pixels_in_class[c0] += WIENERNS_STATS_BATCH;
+        continue;
+      }
+      for (int m = 0; m * MI_SIZE < len; ++m) {
+        const int c_id = block_class[m];
+        // Skip pixels not belonging to any of the classes.
+        if (c_id >= num_classes) continue;
+        const int col = m * MI_SIZE;
+        s->y_max_abs[c_id] |= y_max_abs;
+        const int x0 = s->count[c_id];
+        if (is_full_block && x0 + MI_SIZE * MI_SIZE <= WIENERNS_STATS_BATCH) {
+          wienerns_pack_block_4x4(&s->feat[c_id][0][x0], WIENERNS_STATS_BATCH,
+                                  &s->block[0][col], WIENERNS_STATS_BATCH, dim);
+          s->count[c_id] += MI_SIZE * MI_SIZE;
+          num_pixels_in_class[c_id] += MI_SIZE * MI_SIZE;
+          if (s->count[c_id] == WIENERNS_STATS_BATCH) {
+            flush_wienerns_stats(s, c_id, dim, feat_fits);
+          }
+        } else {
+          const int n = AVMMIN(MI_SIZE, len - col);
+          for (int r = 0; r < num_rows; ++r) {
+            append_wienerns_block_pixels(s, c_id, dim, feat_fits, r, col, n,
+                                         num_pixels_in_class);
+          }
+        }
+      }
+    }
+  }
+
+  int64_t real_sse = 0;  // for debugging purposes
+  for (int c_id = 0; c_id < num_classes; ++c_id) {
+    flush_wienerns_stats(s, c_id, dim, feat_fits);
+    const int64_t *corr = s->corr[c_id];
+    double *A_c = A + c_id * stride_A;
+    double *b_c = b + c_id * stride_b;
+    for (int k = 0; k < num_feat; ++k) {
+      for (int l = 0; l <= k; ++l) {
+        A_c[k * num_feat + l] = (double)corr[k * dim + l];
+      }
+      b_c[k] = (double)corr[num_feat * dim + k];
+    }
+    real_sse += corr[num_feat * dim + num_feat];
   }
   for (int c_id = 0; c_id < num_classes; ++c_id) {
     for (int k = 0; k < num_feat; ++k) {
@@ -2282,11 +2653,30 @@ void populate_current_unit_indices(
   }
 }
 
+static double calculate_distortion_improvement(const double *A, int stride,
+                                               const double *b, int num_feat,
+                                               const int16_t *filter_taps,
+                                               int tap_qstep);
+
+// Predicts the SSE of filtering an RU with the taps of one class from the RU
+// statistics (single-class statistics only). d = sse - 2 * b^T f + f^T A f.
+static double predict_sse_from_stats(
+    const double *A, const double *b, int64_t sse_none, const int16_t *taps,
+    const WienernsFilterParameters *nsfilter_params) {
+  const int tap_shift = nsfilter_params->nsfilter_config.prec_bits;
+  const int tap_qstep = 1 << tap_shift;
+  const int num_feat = nsfilter_params->ncoeffs;
+  const double del_d = calculate_distortion_improvement(
+      A, num_feat, b, num_feat, taps, tap_qstep);
+  return (double)sse_none + del_d / ((double)tap_qstep * (double)tap_qstep);
+}
+
 double set_cand_merge_sse_and_bits(
     RestSearchCtxt *rsc, const WienernsFilterParameters *nsfilter_params,
     const AV2PixelRect *tile_rect, int begin_idx_cand,
     Vector *current_unit_stack, WienerNonsepInfo *token_wienerns_info_cand,
-    RestorationUnitInfo *rui_merge_cand, int wiener_class_id) {
+    RestorationUnitInfo *rui_merge_cand, int wiener_class_id,
+    int use_stat_sse) {
   const int last_idx =
       ((RstUnitSnapshot *)avm_vector_back(current_unit_stack))->rest_unit_idx;
   const int is_uv = (rsc->plane != AVM_PLANE_Y);
@@ -2311,6 +2701,17 @@ double set_cand_merge_sse_and_bits(
 
     if (old_rusi->bru_unit_skipped) {
       old_unit->merge_sse_cand = 0;
+    } else if (use_stat_sse) {
+      // Single-class statistics: class wiener_class_id is class 0.
+      assert(wiener_class_id == 0);
+      const double sse =
+          predict_sse_from_stats(
+              old_unit->A, old_unit->b, old_rusi->sse[RESTORE_NONE],
+              const_nsfilter_taps(&rui_merge_cand->wienerns_info,
+                                  wiener_class_id),
+              nsfilter_params) +
+          old_unit->stat_sse_offset;
+      old_unit->merge_sse_cand = (int64_t)AVMMAX(0.0, sse + 0.5);
     } else {
       const int ss_x = (rsc->plane > 0) && rsc->cm->seq_params.subsampling_x;
       const int ss_y = (rsc->plane > 0) && rsc->cm->seq_params.subsampling_y;
@@ -2505,6 +2906,9 @@ double accumulate_merge_stats(const RestSearchCtxt *rsc,
   return cost_nomerge_cand;
 }
 
+#define RU_ON_WEIGHT 1
+#define RU_OFF_WEIGHT 1e-10
+
 static void gather_stats_wienerns_unit(RestSearchCtxt *rsc,
                                        const RestorationTileLimits *limits,
                                        int rest_unit_idx,
@@ -2536,26 +2940,109 @@ static void gather_stats_wienerns_unit(RestSearchCtxt *rsc,
   unit_stats.limits = *limits;
   unit_stats.plane = rsc->plane;
   unit_stats.num_stats_classes = rsc->num_stats_classes;
+  unit_stats.weight = RU_ON_WEIGHT;
   *unit_stats_out = unit_stats;
 }
 
+// Records the RU in rsc->wienerns_stats. The stats themselves are computed
+// later by compute_wienerns_stats_mt().
 static void gather_stats_wienerns(const RestorationTileLimits *limits,
                                   const AV2PixelRect *tile_rect,
                                   int rest_unit_idx,
                                   int rest_unit_idx_in_rutile, void *priv,
                                   RestorationLineBuffers *rlbs) {
   (void)rlbs;
-  (void)rest_unit_idx_in_rutile;
   (void)tile_rect;
 
   RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
+  assert(rsc->num_filter_classes == rsc->wienerns_bank.filter[0].num_classes);
 
-  RstUnitStats unit_stats;
-  gather_stats_wienerns_unit(rsc, limits, rest_unit_idx, rest_unit_idx_in_rutile,
-                             &unit_stats);
-  avm_vector_push_back(rsc->wienerns_stats, &unit_stats);
-  return;
+  if (avm_vector_resize(rsc->wienerns_stats, rsc->wienerns_stats->size + 1) ==
+      VECTOR_ERROR)
+    return;
+  RstUnitStats *unit_stats =
+      (RstUnitStats *)avm_vector_back(rsc->wienerns_stats);
+  if (rsc->rusi[rest_unit_idx].bru_unit_skipped) {
+    memset(unit_stats, 0, sizeof(*unit_stats));
+  }
+  unit_stats->weight = RU_ON_WEIGHT;
+  unit_stats->ru_idx = rest_unit_idx;
+  unit_stats->ru_idx_in_tile = rest_unit_idx_in_rutile - rsc->ru_idx_base;
+  unit_stats->limits = *limits;
+  unit_stats->plane = rsc->plane;
+  unit_stats->num_stats_classes = rsc->num_stats_classes;
 }
+
+// Computes the stats of one RU recorded by gather_stats_wienerns(). Only reads
+// rsc, so several RUs can be done at the same time.
+static void compute_unit_stats_wienerns(const RestSearchCtxt *rsc,
+                                        RstUnitStats *unit_stats,
+                                        WienernsStatsScratch *scratch) {
+  if (rsc->rusi[unit_stats->ru_idx].bru_unit_skipped) return;
+
+  RestorationUnitInfo rui;
+  initialize_rui_for_nonsep_search(rsc, &rui);
+  rui.luma = rsc->luma_stat;
+  rui.restoration_type = RESTORE_WIENER_NONSEP;
+  set_rui_mbmi_index(rsc, &unit_stats->limits, &rui);
+  const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
+      rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
+  unit_stats->real_sse = compute_stats_for_wienerns_filter(
+      rsc->dgd_buffer, rsc->src_buffer, &unit_stats->limits, rsc->dgd_stride,
+      rsc->src_stride, &rui, rsc->cm->seq_params.bit_depth, unit_stats->A,
+      unit_stats->b, unit_stats->num_pixels_in_class, nsfilter_params,
+      unit_stats->num_stats_classes, scratch);
+}
+
+typedef struct {
+  const RestSearchCtxt *rsc;
+  RstUnitStats *stats;
+  int num_units;
+  int next_unit;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t mutex;
+#endif
+} WienernsStatsJobs;
+
+// Computes the Wiener stats of RUs until none are left.
+static int wienerns_stats_worker(void *arg1, void *arg2) {
+  WienernsStatsJobs *jobs = (WienernsStatsJobs *)arg1;
+  WienernsStatsScratch *scratch = (WienernsStatsScratch *)arg2;
+  while (1) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&jobs->mutex);
+#endif
+    const int unit = jobs->next_unit++;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_unlock(&jobs->mutex);
+#endif
+    if (unit >= jobs->num_units) break;
+    compute_unit_stats_wienerns(jobs->rsc, &jobs->stats[unit], scratch);
+  }
+  return 1;
+}
+
+// Fills in the stats of all RUs in rsc->wienerns_stats. Each RU writes only its
+// own slot, so the result does not depend on the number of workers.
+static void compute_wienerns_stats_mt(RestSearchCtxt *rsc) {
+  WienernsStatsJobs jobs;
+  jobs.rsc = rsc;
+  jobs.stats = (RstUnitStats *)rsc->wienerns_stats->data;
+  jobs.num_units = (int)rsc->wienerns_stats->size;
+  jobs.next_unit = 0;
+
+  // The worker always locks the mutex, so it is set up even for one worker.
+#if CONFIG_MULTITHREAD
+  pthread_mutex_init(&jobs.mutex, NULL);
+#endif
+  const int num_workers = AVMMIN(rsc->num_workers, jobs.num_units);
+  lr_run_workers(rsc, num_workers, wienerns_stats_worker, &jobs,
+                 rsc->stats_scratch, sizeof(*rsc->stats_scratch));
+#if CONFIG_MULTITHREAD
+  pthread_mutex_destroy(&jobs.mutex);
+#endif
+}
+
 
 // Returns the sse of using the frame filters on the RU specified with limits.
 static int64_t evaluate_frame_filter(RestSearchCtxt *rsc,
@@ -2716,6 +3203,11 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
 
   const int num_classes = rsc->num_filter_classes;
   assert(num_classes == rsc->wienerns_bank.filter[0].num_classes);
+  // Merge candidates are evaluated in the statistics domain only with
+  // single-class statistics.
+  const int use_stat_merge = rsc->lpf_sf->wienerns_stat_merge_eval &&
+                             num_classes == 1 &&
+                             unit_stats->num_stats_classes == 1;
   if (num_classes > 1) {
     rui.wiener_class_id_restrict = -1;
     calc_finer_tile_search_error(rsc, limits, &rsc->tile_rect, &rui);
@@ -2767,6 +3259,14 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
   unit_snapshot.rest_unit_idx = rest_unit_idx;
   unit_snapshot.A = unit_stats->A;
   unit_snapshot.b = unit_stats->b;
+  unit_snapshot.stat_sse_offset = 0;
+  if (use_stat_merge) {
+    unit_snapshot.stat_sse_offset =
+        (double)rusi->sse[RESTORE_WIENER_NONSEP] -
+        predict_sse_from_stats(
+            unit_stats->A, unit_stats->b, rusi->sse[RESTORE_NONE],
+            const_nsfilter_taps(&rusi->wienerns_info, 0), nsfilter_params);
+  }
   rusi->best_rtype[RESTORE_WIENER_NONSEP - 1] = rtype;
   rsc->sse += rusi->sse[rtype];
   rsc->bits += bits_nomerge_base;
@@ -2906,15 +3406,18 @@ static void search_wienerns_visitor(const RestorationTileLimits *limits,
 
       // After this call rsc will have updated buffers. We will reset below if
       // not merging.
-      finer_tile_search_wienerns(rsc, NULL, &rsc->tile_rect, &rui_merge_cand,
-                                 nsfilter_params, 1, begin_wienerns_bank, c_id,
-                                 NULL);
+      if (!use_stat_merge) {
+        finer_tile_search_wienerns(rsc, NULL, &rsc->tile_rect, &rui_merge_cand,
+                                   nsfilter_params, 1, begin_wienerns_bank, c_id,
+                                   unit_stats);
+      }
 
       // Iterate through vector to set candidate merge sse and bits on
       // current_unit_stack.
       const double cost_merge_cand = set_cand_merge_sse_and_bits(
           rsc, nsfilter_params, &rsc->tile_rect, begin_idx_cand,
-          current_unit_stack, &token_wienerns_info_cand, &rui_merge_cand, c_id);
+          current_unit_stack, &token_wienerns_info_cand, &rui_merge_cand, c_id,
+          use_stat_merge);
 
       // Find the candidate that brings the largest improvement over touched
       // RUs. The best such candidate can still be worse than nomerge.
@@ -3313,15 +3816,12 @@ static AVM_INLINE void bru_set_sru_skip(RestSearchCtxt *rsc, int rrow0,
   }
 }
 
-// Calls visitor function fun() for one specific RU in frame
-// Note that RU-tiles are different from coded tiles since the RU sizes can be
-// different from Sb sizes and also because there could be super-resolution.
-// A RU-tile is a rectangle in the upsampled domain that includes all RUs
-// that are signaled for the SBs in a given tile in the coded domain.
-// This function processes the vistor function fun() for all RUs within
-// the Ru-tile in the order in which they are signaled in the bit-stream.
-static void process_one_rutile(RestSearchCtxt *rsc, int tile_row, int tile_col,
-                               int *processed, rest_unit_visitor_t fun) {
+// Calls visitor function fun() for every RU in one RU-tile, in the order in
+// which they are signaled in the bit-stream. Sets the BRU skip flag of each RU
+// first when set_skip is 1.
+static void visit_rutile(RestSearchCtxt *rsc, int tile_row, int tile_col,
+                         int *processed, rest_unit_visitor_t fun,
+                         int set_skip) {
   const int is_uv = rsc->plane > 0;
   const int ss_y = is_uv && rsc->cm->seq_params.subsampling_y;
   const RestorationInfo *rsi = &rsc->cm->rst_info[rsc->plane];
@@ -3334,8 +3834,6 @@ static void process_one_rutile(RestSearchCtxt *rsc, int tile_row, int tile_col,
   AV2PixelRect indep_tile_rect;
   indep_tile_rect = av2_get_tile_rect(&tile_info, rsc->cm, is_uv);
 
-  reset_rsc(rsc);
-  rsc_on_tile(rsc, *processed, tile_row, tile_col);
   for (int mi_row = tile_info.mi_row_start; mi_row < tile_info.mi_row_end;
        mi_row += rsc->cm->mib_size) {
     for (int mi_col = tile_info.mi_col_start; mi_col < tile_info.mi_col_end;
@@ -3344,7 +3842,7 @@ static void process_one_rutile(RestSearchCtxt *rsc, int tile_row, int tile_col,
       if (av2_loop_restoration_corners_in_sb(rsc->cm, rsc->plane, mi_row,
                                              mi_col, rsc->cm->sb_size, &rcol0,
                                              &rcol1, &rrow0, &rrow1)) {
-        if (rsc->cm->bru.enabled) {
+        if (set_skip && rsc->cm->bru.enabled) {
           bru_set_sru_skip(rsc, rrow0, rrow1, rcol0, rcol1);
         }
         // RU domain rectangle for the coded SB
@@ -3360,6 +3858,20 @@ static void process_one_rutile(RestSearchCtxt *rsc, int tile_row, int tile_col,
   }
 }
 
+// Calls visitor function fun() for one specific RU in frame
+// Note that RU-tiles are different from coded tiles since the RU sizes can be
+// different from Sb sizes and also because there could be super-resolution.
+// A RU-tile is a rectangle in the upsampled domain that includes all RUs
+// that are signaled for the SBs in a given tile in the coded domain.
+// This function processes the vistor function fun() for all RUs within
+// the Ru-tile in the order in which they are signaled in the bit-stream.
+static void process_one_rutile(RestSearchCtxt *rsc, int tile_row, int tile_col,
+                               int *processed, rest_unit_visitor_t fun) {
+  reset_rsc(rsc);
+  rsc_on_tile(rsc, *processed, tile_row, tile_col);
+  visit_rutile(rsc, tile_row, tile_col, processed, fun, 1);
+}
+
 // Calls visitor function fun() for all RUs in frame in RUtile-by-RUtile order
 static void process_by_rutile(RestSearchCtxt *rsc, rest_unit_visitor_t fun) {
   int processed = 0;
@@ -3370,19 +3882,182 @@ static void process_by_rutile(RestSearchCtxt *rsc, rest_unit_visitor_t fun) {
   }
 }
 
+// Private state of one worker in the per-tile RD search. Holds the buffers
+// that the RD visitors write while they search one RU-tile.
+typedef struct RdTileWorker {
+  RestSearchCtxt rsc;
+  Vector unit_stack;
+  Vector unit_indices;
+  double *wienerns_tmpbuf;
+  uint16_t *stripe_buf;  // Owned by LrSearchBufs.worker_stripe_bufs.
+} RdTileWorker;
+
+// Result of the RD search on one RU-tile.
+typedef struct RdTileResult {
+  int ru_start;  // Sequential index of the first RU of the RU-tile.
+  int64_t bits;
+  int64_t sse;
+  int num_wiener_nonsep;
+} RdTileResult;
+
+// Distance between the stripe buffers of two workers. Rounded up to 32 bytes so
+// that, with the 32-byte aligned allocation, every buffer is 32-byte aligned.
+#define LR_STRIPE_BUF_STRIDE ALIGN_POWER_OF_TWO(MAX_LRU_STRIPE_BUF_SIZE, 4)
+
+// Scratch buffers of the LR search threads, kept in cpi from frame to frame.
+typedef struct LrSearchBufs {
+  WienernsStatsScratch *stats_scratch;
+  int num_stats_scratch;
+  uint16_t *worker_stripe_bufs;  // LR_STRIPE_BUF_STRIDE apart.
+  int num_worker_stripe_bufs;
+  RdTileWorker *tile_workers;
+  int num_tile_workers;
+  RdTileResult *tile_results;
+  int num_tile_results;
+  // Set when the last get_lr_search_bufs() call made all its buffers.
+  int complete;
+} LrSearchBufs;
+
+typedef struct {
+  const RestSearchCtxt *rsc;
+  rest_unit_visitor_t fun;
+  int num_tiles;
+  int next_tile;
+  // Worker that searched the last RU-tile.
+  RdTileWorker *last_tile_worker;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t mutex;
+#endif
+} RdTileJobs;
+
+static void count_ru_visitor(const RestorationTileLimits *limits,
+                             const AV2PixelRect *tile_rect, int rest_unit_idx,
+                             int rest_unit_idx_seq, void *priv,
+                             RestorationLineBuffers *rlbs) {
+  (void)limits;
+  (void)tile_rect;
+  (void)rest_unit_idx;
+  (void)rest_unit_idx_seq;
+  (void)priv;
+  (void)rlbs;
+}
+
+// Searches whole RU-tiles until none are left, each from a copy of the main
+// context. This matches the serial search as long as rsc_on_tile() and
+// reset_rsc() reset all the per-tile state.
+static int rd_tile_worker(void *arg1, void *arg2) {
+  RdTileJobs *jobs = (RdTileJobs *)arg1;
+  RdTileWorker *tw = (RdTileWorker *)arg2;
+  const RestSearchCtxt *rsc = jobs->rsc;
+  RestSearchCtxt *trsc = &tw->rsc;
+  const int tile_cols = rsc->cm->tiles.cols;
+  while (1) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&jobs->mutex);
+#endif
+    const int tile = jobs->next_tile++;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_unlock(&jobs->mutex);
+#endif
+    if (tile >= jobs->num_tiles) break;
+
+    *trsc = *rsc;
+    trsc->unit_stack = &tw->unit_stack;
+    trsc->unit_indices = &tw->unit_indices;
+    trsc->wienerns_tmpbuf = tw->wienerns_tmpbuf;
+    trsc->stripe_buf = tw->stripe_buf;
+    trsc->num_wiener_nonsep = 0;
+
+    RdTileResult *res = &rsc->tile_results[tile];
+    int processed = res->ru_start;
+    process_one_rutile(trsc, tile / tile_cols, tile % tile_cols, &processed,
+                       jobs->fun);
+    res->bits = trsc->bits;
+    res->sse = trsc->sse;
+    res->num_wiener_nonsep = trsc->num_wiener_nonsep;
+    // The last tile is taken last, so this worker searches no other tile.
+    if (tile == jobs->num_tiles - 1) jobs->last_tile_worker = tw;
+  }
+  return 1;
+}
+
+// Runs the RD search of all RU-tiles on several threads, with the same result
+// as the serial loop in process_rd_by_rutile().
+static void process_rd_by_rutile_mt(RestSearchCtxt *rsc,
+                                    rest_unit_visitor_t fun,
+                                    int64_t *total_bits, int64_t *total_sse) {
+  const int tile_cols = rsc->cm->tiles.cols;
+  RdTileJobs jobs;
+  jobs.rsc = rsc;
+  jobs.fun = fun;
+  jobs.num_tiles = rsc->cm->tiles.rows * tile_cols;
+  jobs.next_tile = 0;
+  jobs.last_tile_worker = NULL;
+
+  // The RU index the serial loop would pass to the first RU of each RU-tile.
+  int processed = 0;
+  for (int tile = 0; tile < jobs.num_tiles; ++tile) {
+    rsc->tile_results[tile].ru_start = processed;
+    visit_rutile(rsc, tile / tile_cols, tile % tile_cols, &processed,
+                 count_ru_visitor, 0);
+  }
+
+  const int num_workers = AVMMIN(rsc->num_tile_workers, jobs.num_tiles);
+#if CONFIG_MULTITHREAD
+  pthread_mutex_init(&jobs.mutex, NULL);
+#endif
+  lr_run_workers(rsc, num_workers, rd_tile_worker, &jobs, rsc->tile_workers,
+                 sizeof(*rsc->tile_workers));
+#if CONFIG_MULTITHREAD
+  pthread_mutex_destroy(&jobs.mutex);
+#endif
+
+  int num_wiener_nonsep = rsc->num_wiener_nonsep;
+  for (int tile = 0; tile < jobs.num_tiles; ++tile) {
+    const RdTileResult *res = &rsc->tile_results[tile];
+    *total_bits += res->bits;
+    *total_sse += res->sse;
+    num_wiener_nonsep += res->num_wiener_nonsep;
+  }
+
+  // Take over the state of the last RU-tile, but keep this context's buffers.
+  RdTileWorker *tw = jobs.last_tile_worker;
+  assert(tw != NULL);
+  avm_vector_swap(rsc->unit_stack, &tw->unit_stack);
+  avm_vector_swap(rsc->unit_indices, &tw->unit_indices);
+  Vector *unit_stack = rsc->unit_stack;
+  Vector *unit_indices = rsc->unit_indices;
+  double *wienerns_tmpbuf = rsc->wienerns_tmpbuf;
+  uint16_t *stripe_buf = rsc->stripe_buf;
+  *rsc = tw->rsc;
+  rsc->unit_stack = unit_stack;
+  rsc->unit_indices = unit_indices;
+  rsc->wienerns_tmpbuf = wienerns_tmpbuf;
+  rsc->stripe_buf = stripe_buf;
+  rsc->num_wiener_nonsep = num_wiener_nonsep;
+}
+
 // Calls visitor function fun() for all RUs in frame in RUtile-by-RUtile order,
 // aggregates the bits and sse returned in rsc for each RUtile, and returns
 // the overall RD cost for the frame over all RUs in all RUtiles.
 static double process_rd_by_rutile(RestSearchCtxt *rsc,
                                    rest_unit_visitor_t fun) {
-  int processed = 0;
   int64_t total_bits = 0;
   int64_t total_sse = 0;
-  for (int tile_row = 0; tile_row < rsc->cm->tiles.rows; tile_row++) {
-    for (int tile_col = 0; tile_col < rsc->cm->tiles.cols; tile_col++) {
-      process_one_rutile(rsc, tile_row, tile_col, &processed, fun);
-      total_bits += rsc->bits;
-      total_sse += rsc->sse;
+  // This case rewrites the shared frame filter dictionary, so it stays serial.
+  const int writes_dictionary = fun == search_switchable_visitor &&
+                                rsc->frame_filters_on &&
+                                !rsc->adjust_switchable_for_frame_filters;
+  if (rsc->num_tile_workers > 1 && !writes_dictionary) {
+    process_rd_by_rutile_mt(rsc, fun, &total_bits, &total_sse);
+  } else {
+    int processed = 0;
+    for (int tile_row = 0; tile_row < rsc->cm->tiles.rows; tile_row++) {
+      for (int tile_col = 0; tile_col < rsc->cm->tiles.cols; tile_col++) {
+        process_one_rutile(rsc, tile_row, tile_col, &processed, fun);
+        total_bits += rsc->bits;
+        total_sse += rsc->sse;
+      }
     }
   }
   return RDCOST_DBL_WITH_NATIVE_BD_DIST(rsc->x->rdmult, total_bits >> 4,
@@ -3900,7 +4575,12 @@ static void gather_stats_rest_type(RestSearchCtxt *rsc, RestorationType rtype) {
   static const rest_unit_visitor_t funs[RESTORE_TYPES] = {
     NULL, NULL, gather_stats_wienerns, NULL
   };
-  if (rtype == RESTORE_WIENER_NONSEP) rst_vector_clear(rsc->wienerns_stats);
+  if (rtype == RESTORE_WIENER_NONSEP) {
+    const RestorationInfo *rsi = &rsc->cm->rst_info[rsc->plane];
+    avm_vector_clear(rsc->wienerns_stats);
+    avm_vector_reserve(rsc->wienerns_stats,
+                       rsi->horz_units_per_frame * rsi->vert_units_per_frame);
+  }
 
   if (!funs[rtype]) return;
   if (rtype == RESTORE_WIENER_NONSEP && rsc->lfmt_nthreads > 1) {
@@ -3909,6 +4589,7 @@ static void gather_stats_rest_type(RestSearchCtxt *rsc, RestorationType rtype) {
     return;
   }
   process_by_rutile(rsc, funs[rtype]);
+  if (rtype == RESTORE_WIENER_NONSEP) compute_wienerns_stats_mt(rsc);
 }
 
 static double search_rest_type(RestSearchCtxt *rsc, RestorationType rtype) {
@@ -4322,13 +5003,16 @@ static void lfmt_weighted_sum_dispatch(RestSearchCtxt *rsc,
 static void weighted_sum_all_stats(RestSearchCtxt *rsc,
                                    RstUnitStats *sum_stats, int num_feat) {
   memset(sum_stats, 0, sizeof(*sum_stats));
-
   // Get a sample to fill the basic fields of sum_stats;
   const RstUnitStats *sample_stat =
       avm_vector_begin(rsc->wienerns_stats).pointer;
   sum_stats->ru_idx = sample_stat->ru_idx;
   sum_stats->plane = sample_stat->plane;
   sum_stats->num_stats_classes = sample_stat->num_stats_classes;
+  sum_stats->ru_idx_in_tile = 0;
+  sum_stats->limits = sample_stat->limits;
+  sum_stats->real_sse = 0;
+  sum_stats->weight = 0;
 
   const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
   const int stride_b = WIENERNS_TAPS_MAX;
@@ -4563,9 +5247,6 @@ static double get_scaled_filter_distortion(const RstUnitStats *stats,
   }
   return distortion;
 }
-
-#define RU_ON_WEIGHT 1
-#define RU_OFF_WEIGHT 1e-10
 
 // Per-RU body of update_cost_and_weights_wienerns(): evaluates one RU with the
 // supplied frame-level filter and accumulates its contribution. Kept in one
@@ -4873,6 +5554,69 @@ static void solve_filters_from_stats_wienerns(const RestSearchCtxt *rsc,
   }
 }
 
+typedef struct {
+  const RestSearchCtxt *rsc;
+  const RestorationUnitInfo *rui;
+  const RstUnitStats *stats;
+  int num_units;
+  int next_unit;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t mutex;
+#endif
+} UnitErrorJobs;
+
+// Filters RUs with jobs->rui until none are left, and writes each error to its
+// own slot of rsc->unit_errors.
+static int unit_error_worker(void *arg1, void *arg2) {
+  UnitErrorJobs *jobs = (UnitErrorJobs *)arg1;
+  uint16_t *stripe_buf = (uint16_t *)arg2;
+  const RestSearchCtxt *rsc = jobs->rsc;
+  RestorationUnitInfo rui = *jobs->rui;
+  while (1) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&jobs->mutex);
+#endif
+    const int unit = jobs->next_unit++;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_unlock(&jobs->mutex);
+#endif
+    if (unit >= jobs->num_units) break;
+    const RstUnitStats *unit_stats = &jobs->stats[unit];
+    if (rsc->rusi[unit_stats->ru_idx].bru_unit_skipped) continue;
+    set_rui_mbmi_index(rsc, &unit_stats->limits, &rui);
+    // Uses the last tile's rect for every RU, as the serial search did.
+    rsc->unit_errors[unit] = try_restoration_unit_with_buf(
+        rsc, &unit_stats->limits, &rsc->tile_rect, &rui, stripe_buf);
+  }
+  return 1;
+}
+
+// Fills rsc->unit_errors with the error of each RU filtered with rui, on
+// several threads.
+static void compute_unit_errors_mt(const RestSearchCtxt *rsc,
+                                   const RestorationUnitInfo *rui) {
+  UnitErrorJobs jobs;
+  jobs.rsc = rsc;
+  jobs.rui = rui;
+  jobs.stats = (const RstUnitStats *)rsc->wienerns_stats->data;
+  jobs.num_units = (int)rsc->wienerns_stats->size;
+  jobs.next_unit = 0;
+
+  // The worker always locks the mutex, so it is set up even for one worker.
+#if CONFIG_MULTITHREAD
+  pthread_mutex_init(&jobs.mutex, NULL);
+#endif
+  const int num_workers =
+      rsc->worker_stripe_bufs ? AVMMIN(rsc->num_workers, jobs.num_units) : 1;
+  uint16_t *const stripe_bufs =
+      num_workers > 1 ? rsc->worker_stripe_bufs : rsc->stripe_buf;
+  lr_run_workers(rsc, num_workers, unit_error_worker, &jobs, stripe_bufs,
+                 LR_STRIPE_BUF_STRIDE * sizeof(*stripe_bufs));
+#if CONFIG_MULTITHREAD
+  pthread_mutex_destroy(&jobs.mutex);
+#endif
+}
+
 // Calculates the cost of using frame-level filters on a picture by
 //   (i) determining per RU on-off mode based on R-D,
 //  (ii) calculating resulting per RU cost.
@@ -4882,7 +5626,8 @@ static void solve_filters_from_stats_wienerns(const RestSearchCtxt *rsc,
 static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
                                                   RestorationUnitInfo *rui,
                                                   double *work_cost_array,
-                                                  int fill_stat_distortion) {
+                                                  int fill_stat_distortion,
+                                                  int use_stat_distortion) {
   const int use_rate = 1;
 
   const int64_t bits_none =
@@ -4896,26 +5641,78 @@ static RdResults update_cost_and_weights_wienerns(RestSearchCtxt *rsc,
   dist_params.num_feat = nsfilter_params->ncoeffs;
   dist_params.tap_shift = nsfilter_params->nsfilter_config.prec_bits;
   dist_params.tap_qstep = 1 << dist_params.tap_shift;
+  const int num_feat = dist_params.num_feat;
+  const int tap_shift = dist_params.tap_shift;
+  const int tap_qstep = dist_params.tap_qstep;
 
   RdResults results = { 0 };
-  const int num_slots = (int)rsc->wienerns_stats->size;
-  if (rsc->lfmt_nthreads > 1 && num_slots > 1) {
-    const int active = lfmt_cost_num_workers(rsc, num_slots);
-    if (active > 1) {
-      return lfmt_update_cost_and_weights(rsc, rui, work_cost_array,
-                                          fill_stat_distortion, bits_none,
-                                          bits_wienerns, active, &dist_params);
+  if (!use_stat_distortion) {
+    const int num_slots = (int)rsc->wienerns_stats->size;
+    if (rsc->lfmt_nthreads > 1 && num_slots > 1) {
+      const int active = lfmt_cost_num_workers(rsc, num_slots);
+      if (active > 1) {
+        return lfmt_update_cost_and_weights(rsc, rui, work_cost_array,
+                                            fill_stat_distortion, bits_none,
+                                            bits_wienerns, active, &dist_params);
+      }
     }
+    // The statistics-based distortion does not filter the units.
+    compute_unit_errors_mt(rsc, rui);
   }
   int stat_slot = -1;
   VECTOR_FOR_EACH(rsc->wienerns_stats, unit_stats) {
     stat_slot++;
     RstUnitStats *unit_stats_ptr = (RstUnitStats *)(unit_stats.pointer);
-    LfmtUnitCost unit_cost;
-    update_cost_one_unit(rsc, rui, unit_stats_ptr, stat_slot, bits_none,
-                         bits_wienerns, fill_stat_distortion, &dist_params,
-                         work_cost_array, &unit_cost);
-    rd_results_add(&results, &unit_cost);
+    int64_t distortion = INT64_MAX;
+    int64_t distortion_none = 0;
+    if (!rsc->rusi[unit_stats_ptr->ru_idx].bru_unit_skipped) {
+      if (use_stat_distortion) {
+        // Predict the filtered SSE from the statistics instead of filtering.
+        const double scaled_distortion = get_scaled_filter_distortion(
+            unit_stats_ptr, &rui->wienerns_info, num_feat, tap_qstep);
+        distortion = AVMMAX(
+            0, ROUND_POWER_OF_TWO((int64_t)scaled_distortion, 2 * tap_shift));
+      } else {
+        distortion = rsc->unit_errors[stat_slot];
+      }
+      distortion_none = unit_stats_ptr->real_sse;
+    }
+
+    const double cost_wienerns = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        rsc->x->rdmult, bits_wienerns >> 4, distortion,
+        rsc->cm->seq_params.bit_depth);
+    const double cost_none = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        rsc->x->rdmult, bits_none >> 4, distortion_none,
+        rsc->cm->seq_params.bit_depth);
+
+    const double cost_diff = cost_wienerns - cost_none;
+    work_cost_array[stat_slot] = cost_diff;
+    const int condn = cost_wienerns < cost_none;
+
+    if (condn) {
+      results.total_distortion += distortion;
+      results.total_bits += bits_wienerns;
+      results.utilization++;
+      results.total_cost += cost_wienerns;
+      unit_stats_ptr->weight = RU_ON_WEIGHT;
+
+      if (fill_stat_distortion) {
+        const double scaled_distortion = get_scaled_filter_distortion(
+            unit_stats_ptr, &rui->wienerns_info, num_feat, tap_qstep);
+        results.total_stat_distortion +=
+            ROUND_POWER_OF_TWO((int64_t)scaled_distortion, 2 * tap_shift);
+      }
+    } else {
+      results.total_distortion += distortion_none;
+      results.total_bits += bits_none;
+      results.total_cost += cost_none;
+      unit_stats_ptr->weight = RU_OFF_WEIGHT;
+
+      if (fill_stat_distortion) {
+        results.total_stat_distortion += distortion_none;
+      }
+    }
+    results.total_sse += distortion_none;
   }
   return results;
 }
@@ -4951,7 +5748,7 @@ static double obtain_temp_pred_frame_filters_cost(RestSearchCtxt *rsc,
 
   rui.wienerns_info = *filter;
   RdResults rd_results =
-      update_cost_and_weights_wienerns(rsc, &rui, work_cost_array, 0);
+      update_cost_and_weights_wienerns(rsc, &rui, work_cost_array, 0, 0);
 
   double cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
       rsc->x->rdmult, rd_results.total_bits >> 4, rd_results.total_distortion,
@@ -4968,7 +5765,7 @@ static double obtain_temp_pred_frame_filters_cost(RestSearchCtxt *rsc,
 // returned.
 static double optimize_frame_filters_for_target_classes(
     RestSearchCtxt *rsc, WienerNonsepInfo *filter, int *best_utilization,
-    double *best_cost_array) {
+    double *best_cost_array, int use_stat_distortion) {
   const WienernsFilterParameters *nsfilter_params = get_wienerns_parameters(
       rsc->cm->quant_params.base_qindex, rsc->plane != AVM_PLANE_Y);
   const int num_feat = nsfilter_params->ncoeffs;
@@ -5015,8 +5812,8 @@ static double optimize_frame_filters_for_target_classes(
         assert(sum_stats.num_stats_classes == num_target_classes);
       }
       rui.wienerns_info = tmp_filter;
-      RdResults iter_rd_results =
-          update_cost_and_weights_wienerns(rsc, &rui, work_cost_array, 1);
+      RdResults iter_rd_results = update_cost_and_weights_wienerns(
+          rsc, &rui, work_cost_array, 1, use_stat_distortion);
       if (iter_rd_results.total_distortion == rd_results.total_distortion &&
           iter_rd_results.total_bits == rd_results.total_bits)
         break;
@@ -5141,7 +5938,7 @@ static double optimize_frame_filters_with_rounding(
                              1, &tmp_bank, ALL_WIENERNS_CLASSES, NULL);
   *best_filter = rui.wienerns_info;
   RdResults rd_results =
-      update_cost_and_weights_wienerns(rsc, &rui, cost_array, 0);
+      update_cost_and_weights_wienerns(rsc, &rui, cost_array, 0, 0);
   initialize_bank_with_best_frame_filter_match(rsc, best_filter, &tmp_bank, 1);
   double cost = RDCOST_DBL_WITH_NATIVE_BD_DIST(
       rsc->x->rdmult, rd_results.total_bits >> 4, rd_results.total_distortion,
@@ -5154,6 +5951,27 @@ static double optimize_frame_filters_with_rounding(
   return cost;
 }
 #endif  // USE_FINER_TILE
+
+static void copy_unit_stats(RstUnitStats *dst, const RstUnitStats *src,
+                            int num_feat) {
+  const int stride_A = WIENERNS_TAPS_MAX * WIENERNS_TAPS_MAX;
+  const int stride_b = WIENERNS_TAPS_MAX;
+  for (int c_id = 0; c_id < src->num_stats_classes; ++c_id) {
+    memcpy(&dst->A[c_id * stride_A], &src->A[c_id * stride_A],
+           num_feat * num_feat * sizeof(*src->A));
+    memcpy(&dst->b[c_id * stride_b], &src->b[c_id * stride_b],
+           num_feat * sizeof(*src->b));
+  }
+  dst->weight = src->weight;
+  dst->real_sse = src->real_sse;
+  dst->num_stats_classes = src->num_stats_classes;
+  dst->limits = src->limits;
+  memcpy(dst->num_pixels_in_class, src->num_pixels_in_class,
+         sizeof(src->num_pixels_in_class));
+  dst->ru_idx = src->ru_idx;
+  dst->ru_idx_in_tile = src->ru_idx_in_tile;
+  dst->plane = src->plane;
+}
 
 // At the end of this routine all stats will be collapsed to one.
 static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
@@ -5174,6 +5992,56 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
   int num_stats_classes = rsc->num_stats_classes;
   initialize_stat_weights(rsc);
   rsc->temporal_pred_flag = 0;
+
+  // Optionally pick the class count in the statistics domain: all candidates
+  // are evaluated without filtering the frame, then the stats are restored and
+  // only the winning class count goes through the regular (filtering based)
+  // evaluation below.
+  int stat_best_num_classes = -1;
+  const size_t num_stat_units = rsc->wienerns_stats->size;
+  RstUnitStats *saved_stats = NULL;
+  if (rsc->lpf_sf->wienerns_stat_class_search && max_num_classes_allowed > 1 &&
+      num_stat_units > 0) {
+    const int num_feat =
+        get_wienerns_parameters(rsc->cm->quant_params.base_qindex,
+                                rsc->plane != AVM_PLANE_Y)
+            ->ncoeffs;
+    RstUnitStats *stats = (RstUnitStats *)avm_vector_front(rsc->wienerns_stats);
+    saved_stats =
+        (RstUnitStats *)avm_malloc(num_stat_units * sizeof(*saved_stats));
+    if (saved_stats != NULL) {
+      for (size_t u = 0; u < num_stat_units; ++u) {
+        copy_unit_stats(&saved_stats[u], &stats[u], num_feat);
+      }
+      double stat_best_cost = DBL_MAX;
+      WienerNonsepInfo stat_filter = { 0 };
+      for (int i = 0; i < num_try; ++i) {
+        const int num_target_classes = num_classes_to_try[i];
+        if (num_target_classes > max_num_classes_allowed) continue;
+        if (num_stats_classes > num_target_classes)
+          collapse_all_stats(rsc, num_stats_classes, num_target_classes);
+        num_stats_classes = num_target_classes;
+        stat_filter.num_classes = num_target_classes;
+        stat_filter.num_ref_filters = *rsc->cm->num_ref_filters;
+        int stat_utilization = 0;
+        const double stat_cost = optimize_frame_filters_for_target_classes(
+            rsc, &stat_filter, &stat_utilization, work_cost_array, 1);
+        if (stat_cost < stat_best_cost) {
+          stat_best_cost = stat_cost;
+          stat_best_num_classes = num_target_classes;
+        }
+      }
+      // Restore the original stats and weights and the starting class count.
+      stats = (RstUnitStats *)avm_vector_front(rsc->wienerns_stats);
+      for (size_t u = 0; u < num_stat_units; ++u) {
+        copy_unit_stats(&stats[u], &saved_stats[u], num_feat);
+      }
+      num_stats_classes = rsc->num_stats_classes;
+      avm_free(saved_stats);
+      saved_stats = NULL;
+    }
+  }
+
   for (int i = 0; i < num_try; ++i) {
     const int num_target_classes = num_classes_to_try[i];
     assert(decode_num_filter_classes(encode_num_filter_classes(
@@ -5185,11 +6053,17 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
     const int unoccupied = count_classes_with_no_pixels(rsc);
     (void)unoccupied;
     num_stats_classes = num_target_classes;
+    // Candidates other than the statistics-domain winner are not evaluated,
+    // but the stats still need to be collapsed all the way down to one class.
+    if (stat_best_num_classes != -1 &&
+        num_target_classes != stat_best_num_classes) {
+      continue;
+    }
     tmp_filter.num_classes = num_target_classes;
     tmp_filter.num_ref_filters = *rsc->cm->num_ref_filters;
     int utilization = 0;
     const double cost = optimize_frame_filters_for_target_classes(
-        rsc, &tmp_filter, &utilization, work_cost_array);
+        rsc, &tmp_filter, &utilization, work_cost_array, 0);
 
     if (cost < best_cost) {
       best_cost = cost;
@@ -5210,13 +6084,15 @@ static void find_optimal_num_classes_and_frame_filters(RestSearchCtxt *rsc) {
   rsc->best_num_filter_classes = best_num_classes;
 
 #if USE_FINER_TILE
-  tmp_filter = best_filter;
-  const double tmp_cost =
-      optimize_frame_filters_with_rounding(rsc, &best_filter, best_cost_array);
-  if (tmp_cost >= 0 && tmp_cost < best_cost) {
-    best_cost = tmp_cost;
-  } else {
-    best_filter = tmp_filter;
+  if (!rsc->lpf_sf->skip_wienerns_frame_filter_rounding) {
+    tmp_filter = best_filter;
+    const double tmp_cost = optimize_frame_filters_with_rounding(
+        rsc, &best_filter, best_cost_array);
+    if (tmp_cost >= 0 && tmp_cost < best_cost) {
+      best_cost = tmp_cost;
+    } else {
+      best_filter = tmp_filter;
+    }
   }
 #endif  // USE_FINER_TILE
   assert(best_filter.num_classes == best_num_classes);
@@ -5699,11 +6575,11 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
   int min_ru_size = rsi->min_restoration_unit_size;
   int max_ru_size = rsi->max_restoration_unit_size;
   // Trim the RU-size search window by pyramid level: drop the largest at
-  // level >= 3, and also drop the smallest at level >= 5 when drop_low is
-  // set.
+  // level >= reduce_lr_unit_size_drop_high_level, and also drop the smallest
+  // at level >= 5 when drop_low is set.
   if (sf->reduce_lr_unit_size_by_pyr) {
     int level = rsc->cm->current_frame.pyramid_level;
-    int drop_high = level >= 3;
+    int drop_high = level >= sf->reduce_lr_unit_size_drop_high_level;
     int drop_low = (sf->reduce_lr_unit_size_by_pyr_drop_low && level >= 5);
     int hi_unit_size = max_ru_size >> drop_high;
     int lo_unit_size = min_ru_size << drop_low;
@@ -5745,6 +6621,122 @@ static void search_plane_restoration(AV2_COMP *const cpi, RestSearchCtxt *rsc,
   av2_reset_restoration_struct(cm, rsi, plane != AVM_PLANE_Y);
   int ru_num = rest_tiles_in_plane(cm, plane != AVM_PLANE_Y);
   adjust_frame_rtype(rsi, ru_num, rsc, &cpi->oxcf.tool_cfg);
+}
+
+static void free_stats_scratch(LrSearchBufs *bufs) {
+  avm_free(bufs->stats_scratch);
+  bufs->stats_scratch = NULL;
+  bufs->num_stats_scratch = 0;
+}
+
+static void free_worker_stripe_bufs(LrSearchBufs *bufs) {
+  avm_free(bufs->worker_stripe_bufs);
+  bufs->worker_stripe_bufs = NULL;
+  bufs->num_worker_stripe_bufs = 0;
+}
+
+static void free_tile_workers(LrSearchBufs *bufs) {
+  for (int i = 0; i < bufs->num_tile_workers; ++i) {
+    RdTileWorker *tw = &bufs->tile_workers[i];
+    avm_vector_destroy(&tw->unit_stack);
+    avm_vector_destroy(&tw->unit_indices);
+    avm_free(tw->wienerns_tmpbuf);
+  }
+  avm_free(bufs->tile_workers);
+  bufs->tile_workers = NULL;
+  bufs->num_tile_workers = 0;
+}
+
+static void free_tile_results(LrSearchBufs *bufs) {
+  avm_free(bufs->tile_results);
+  bufs->tile_results = NULL;
+  bufs->num_tile_results = 0;
+}
+
+static void free_lr_search_buf_contents(LrSearchBufs *bufs) {
+  free_stats_scratch(bufs);
+  free_worker_stripe_bufs(bufs);
+  free_tile_workers(bufs);
+  free_tile_results(bufs);
+}
+
+void av2_free_lr_search_bufs(AV2_COMP *cpi) {
+  if (cpi->lr_search_bufs == NULL) return;
+  free_lr_search_buf_contents(cpi->lr_search_bufs);
+  avm_free(cpi->lr_search_bufs);
+  cpi->lr_search_bufs = NULL;
+}
+
+// Returns the scratch buffers kept in cpi, made larger if needed for
+// num_workers threads and num_tiles RU-tiles.
+static const LrSearchBufs *get_lr_search_bufs(AV2_COMP *cpi, int num_workers,
+                                              int num_tile_workers,
+                                              int num_tiles) {
+  AV2_COMMON *const cm = &cpi->common;
+  if (cpi->lr_search_bufs == NULL) {
+    CHECK_MEM_ERROR(cm, cpi->lr_search_bufs,
+                    avm_calloc(1, sizeof(*cpi->lr_search_bufs)));
+  }
+  LrSearchBufs *bufs = cpi->lr_search_bufs;
+  if (!bufs->complete) free_lr_search_buf_contents(bufs);
+  bufs->complete = 0;
+
+  const int num_stats_scratch = AVMMAX(num_workers, 1);
+  if (bufs->num_stats_scratch < num_stats_scratch) {
+    free_stats_scratch(bufs);
+    CHECK_MEM_ERROR(
+        cm, bufs->stats_scratch,
+        avm_memalign(32, num_stats_scratch * sizeof(*bufs->stats_scratch)));
+    bufs->num_stats_scratch = num_stats_scratch;
+  }
+
+  if (num_workers > 1 && bufs->num_worker_stripe_bufs < num_workers) {
+    free_worker_stripe_bufs(bufs);
+    CHECK_MEM_ERROR(
+        cm, bufs->worker_stripe_bufs,
+        avm_memalign(32, (size_t)num_workers * LR_STRIPE_BUF_STRIDE *
+                             sizeof(*bufs->worker_stripe_bufs)));
+    bufs->num_worker_stripe_bufs = num_workers;
+  }
+
+  if (num_tile_workers <= 1) {
+    bufs->complete = 1;
+    return bufs;
+  }
+
+  if (bufs->num_tile_results < num_tiles) {
+    free_tile_results(bufs);
+    CHECK_MEM_ERROR(cm, bufs->tile_results,
+                    avm_calloc(num_tiles, sizeof(*bufs->tile_results)));
+    bufs->num_tile_results = num_tiles;
+  }
+
+  if (bufs->num_tile_workers < num_tile_workers) {
+    free_tile_workers(bufs);
+    CHECK_MEM_ERROR(cm, bufs->tile_workers,
+                    avm_calloc(num_tile_workers, sizeof(*bufs->tile_workers)));
+    bufs->num_tile_workers = num_tile_workers;
+    for (int i = 0; i < num_tile_workers; ++i) {
+      RdTileWorker *tw = &bufs->tile_workers[i];
+      if (avm_vector_setup(&tw->unit_stack, /*capacity=*/1,
+                           /*element_size=*/sizeof(struct RstUnitSnapshot)) !=
+              VECTOR_SUCCESS ||
+          avm_vector_setup(&tw->unit_indices, /*capacity=*/1,
+                           /*element_size=*/sizeof(int)) != VECTOR_SUCCESS) {
+        avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                           "Failed to set up the LR tile worker vectors");
+      }
+      CHECK_MEM_ERROR(
+          cm, tw->wienerns_tmpbuf,
+          avm_malloc(WIENERNS_TMPBUF_SIZE * sizeof(*tw->wienerns_tmpbuf)));
+    }
+  }
+  // The stripe buffers may have been made again, so point at them each time.
+  for (int i = 0; i < num_tile_workers; ++i)
+    bufs->tile_workers[i].stripe_buf =
+        bufs->worker_stripe_bufs + (size_t)i * LR_STRIPE_BUF_STRIDE;
+  bufs->complete = 1;
+  return bufs;
 }
 
 static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
@@ -5885,6 +6877,26 @@ static RestSearchCtxt *alloc_rst_search_context(AV2_COMP *const cpi,
     rsc->lfmt_nthreads = lfmt_nthreads;
   }
 
+  rsc->stripe_buf = cm->lru_stripe_buf;
+  rsc->workers = cpi->mt_info.workers;
+  rsc->num_workers =
+      cpi->sf.lpf_sf.enable_lr_mt ? AVMMAX(cpi->mt_info.num_workers, 1) : 1;
+  // With BRU the search can raise errors, so it must run on one thread.
+  assert(rsc->num_workers <= 1 || !cpi->oxcf.tool_cfg.enable_bru);
+  CHECK_MEM_ERROR(cm, rsc->unit_errors,
+                  avm_malloc(max_ru_count * sizeof(*rsc->unit_errors)));
+
+  const int num_tiles = cm->tiles.rows * cm->tiles.cols;
+  const int num_tile_workers = AVMMIN(rsc->num_workers, num_tiles);
+  const LrSearchBufs *bufs =
+      get_lr_search_bufs(cpi, rsc->num_workers, num_tile_workers, num_tiles);
+  rsc->stats_scratch = bufs->stats_scratch;
+  rsc->worker_stripe_bufs =
+      rsc->num_workers > 1 ? bufs->worker_stripe_bufs : NULL;
+  rsc->tile_workers = num_tile_workers > 1 ? bufs->tile_workers : NULL;
+  rsc->num_tile_workers = num_tile_workers > 1 ? num_tile_workers : 0;
+  rsc->tile_results = num_tile_workers > 1 ? bufs->tile_results : NULL;
+
   return rsc;
 }
 
@@ -5908,6 +6920,7 @@ static void free_rst_search_context(RestSearchCtxt *rsc) {
   avm_free(rsc->lfmt_cost_prefix);
   avm_free(rsc->lfmt_cost_unit_results);
   avm_free(rsc->cost_buf[0]);
+  avm_free(rsc->unit_errors);
   avm_free(rsc->rusi);
   avm_free(rsc->luma_stat_buf);
   avm_free(rsc->luma_buf);
@@ -5944,9 +6957,15 @@ void av2_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV2_COMP *cpi) {
   }
 
   RestSearchCtxt *rsc = alloc_rst_search_context(cpi, src, max_ntile);
+  // Scale x->rdmult for chroma Loop Restoration search on downscaled frames
+  // while keeping luma restoration at base_rdmult and restoring x->rdmult.
+  const int base_rdmult = cpi->rd.RDMULT;
   for (int plane = AVM_PLANE_Y; plane <= (is_mono ? AVM_PLANE_Y : AVM_PLANE_V);
        ++plane) {
+    x->rdmult =
+        av2_scale_resized_lpf_rdmult(cpi, base_rdmult, plane != AVM_PLANE_Y);
     search_plane_restoration(cpi, rsc, plane);
   }
+  x->rdmult = base_rdmult;
   free_rst_search_context(rsc);
 }

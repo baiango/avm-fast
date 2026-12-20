@@ -3018,7 +3018,7 @@ static AVM_INLINE void setup_gdf(AV2_COMMON *cm,
     cm->gdf_info.gdf_mode = avm_rb_read_bit(rb);
   }
   if (cm->gdf_info.gdf_mode > 0) {
-    alloc_gdf_buffers(&cm->gdf_info, cm->cur_frame->buf.y_width);
+    alloc_gdf_buffers(&cm->gdf_info);
     if (cm->gdf_info.gdf_block_num > 1) {
       cm->gdf_info.gdf_mode += avm_rb_read_bit(rb);
     }
@@ -3560,6 +3560,20 @@ static AVM_INLINE void setup_render_size(AV2_COMMON *cm,
   }
 
   (void)rb;
+  // Default to the sequence header's full display dimensions (accounting for
+  // any conformance cropping window) so downscaled frames in raw OBU streams
+  // report the full sequence display size rather than the current frame's coded
+  // size.
+  const SequenceHeader *const seq_params = &cm->seq_params;
+  int default_render_width = seq_params->max_frame_width;
+  int default_render_height = seq_params->max_frame_height;
+  if (seq_params->conf.conf_win_enabled_flag) {
+    default_render_width -= seq_params->conf.conf_win_left_offset +
+                            seq_params->conf.conf_win_right_offset;
+    default_render_height -= seq_params->conf.conf_win_top_offset +
+                             seq_params->conf.conf_win_bottom_offset;
+  }
+
   if (cm->lcr != NULL && cm->lcr->valid) {
     struct LCRXLayerInfo *xlayer_info = NULL;
     if (cm->lcr->is_global) {
@@ -3579,13 +3593,13 @@ static AVM_INLINE void setup_render_size(AV2_COMMON *cm,
       cm->render_width = xlayer_info->rep_params.lcr_max_pic_width;
       cm->render_height = xlayer_info->rep_params.lcr_max_pic_height;
     } else {
-      cm->render_width = cm->width;
-      cm->render_height = cm->height;
+      cm->render_width = default_render_width;
+      cm->render_height = default_render_height;
     }
   } else {
-    // No active LCR, use the frame dimensions
-    cm->render_width = cm->width;
-    cm->render_height = cm->height;
+    // No active LCR: use the sequence header display dimensions.
+    cm->render_width = default_render_width;
+    cm->render_height = default_render_height;
   }
 }
 
@@ -9694,7 +9708,40 @@ void decoder_avg_tiles_cdfs(AV2Decoder *const pbi) {
   }
 }
 
-void av2_gdf_frame_dec(AV2_COMMON *cm) { gdf_filter_frame(cm); }
+// Applies GDF with scratch buffers kept in pbi. They are made again only when
+// the guided frame stride changes or more block rows are needed, and freed in
+// av2_decoder_remove().
+void av2_gdf_frame_dec(AV2Decoder *pbi) {
+  AV2_COMMON *const cm = &pbi->common;
+  if (gdf_frame_not_filtered(cm)) return;
+
+  if (pbi->gdf_stripe_buf_stride != cm->gdf_info.inp_stride) {
+    gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
+    pbi->gdf_stripe_buf_stride = 0;
+    gdf_alloc_stripe_buf(cm, &pbi->gdf_stripe_buf);
+    // Set last, so the buffer is made again if an allocation failed.
+    pbi->gdf_stripe_buf_stride = cm->gdf_info.inp_stride;
+  } else {
+    gdf_clear_stripe_buf(cm, &pbi->gdf_stripe_buf);
+  }
+
+  const int max_rows = gdf_max_block_rows(cm);
+  if (pbi->gdf_rows_size < max_rows) {
+    avm_free(pbi->gdf_rows);
+    avm_free(pbi->gdf_jobs);
+    pbi->gdf_rows = NULL;
+    pbi->gdf_jobs = NULL;
+    pbi->gdf_rows_size = 0;
+    CHECK_MEM_ERROR(
+        cm, pbi->gdf_rows,
+        (GdfBlockRow *)avm_malloc(max_rows * sizeof(*pbi->gdf_rows)));
+    CHECK_MEM_ERROR(cm, pbi->gdf_jobs,
+                    (GdfJob *)avm_malloc(max_rows * sizeof(*pbi->gdf_jobs)));
+    pbi->gdf_rows_size = max_rows;
+  }
+
+  gdf_filter_frame(cm, &pbi->gdf_stripe_buf, pbi->gdf_rows, pbi->gdf_jobs);
+}
 
 void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
                                     const uint8_t *data_end,
@@ -9924,7 +9971,7 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
 #endif
       }
       if (do_gdf) {
-        av2_gdf_frame_dec(cm);
+        av2_gdf_frame_dec(pbi);
 #if CONFIG_MISMATCH_DEBUG
         mismatch_check_frame(&pbi->common.cur_frame->buf,
                              cm->current_frame.display_order_hint, num_planes,

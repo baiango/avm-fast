@@ -78,6 +78,8 @@ void CpuSpeedTest::TestQ0() {
   // without a mismatch when passing in a very low max q.  This pushes
   // the encoder to producing lots of big partitions which will likely
   // extend into the border and test the border condition.
+  cfg_.rc_2pass_vbr_minsection_pct = 5;
+  cfg_.rc_2pass_vbr_maxsection_pct = 2000;
   cfg_.rc_target_bitrate = 400;
   cfg_.rc_max_quantizer = 0;
   cfg_.rc_min_quantizer = 0;
@@ -99,6 +101,8 @@ void CpuSpeedTest::TestQ0() {
 void CpuSpeedTest::TestScreencastQ0() {
   ::libavm_test::Y4mVideoSource video("screendata.y4m", 0, 3);
   cfg_.g_timebase = video.timebase();
+  cfg_.rc_2pass_vbr_minsection_pct = 5;
+  cfg_.rc_2pass_vbr_maxsection_pct = 2000;
   cfg_.rc_target_bitrate = 400;
   cfg_.rc_max_quantizer = 0;
   cfg_.rc_min_quantizer = 0;
@@ -118,6 +122,8 @@ void CpuSpeedTest::TestScreencastQ0() {
 void CpuSpeedTest::TestTuneScreen() {
   ::libavm_test::Y4mVideoSource video("screendata.y4m", 0, 3);
   cfg_.g_timebase = video.timebase();
+  cfg_.rc_2pass_vbr_minsection_pct = 5;
+  cfg_.rc_2pass_vbr_minsection_pct = 2000;
   cfg_.rc_target_bitrate = 2000;
   cfg_.rc_max_quantizer = 255;
   cfg_.rc_min_quantizer = 0;
@@ -133,6 +139,8 @@ void CpuSpeedTest::TestEncodeHighBitrate() {
   // without a mismatch when passing in a very low max q.  This pushes
   // the encoder to producing lots of big partitions which will likely
   // extend into the border and test the border condition.
+  cfg_.rc_2pass_vbr_minsection_pct = 5;
+  cfg_.rc_2pass_vbr_maxsection_pct = 2000;
   cfg_.rc_target_bitrate = 12000;
   cfg_.rc_max_quantizer = 40;
   cfg_.rc_min_quantizer = 0;
@@ -146,6 +154,8 @@ void CpuSpeedTest::TestLowBitrate() {
   // Validate that this clip encodes and decodes without a mismatch
   // when passing in a very high min q.  This pushes the encoder to producing
   // lots of small partitions which might will test the other condition.
+  cfg_.rc_2pass_vbr_minsection_pct = 5;
+  cfg_.rc_2pass_vbr_maxsection_pct = 2000;
   cfg_.rc_target_bitrate = 200;
   cfg_.rc_min_quantizer = 160;
 
@@ -170,9 +180,9 @@ TEST_P(CpuSpeedTestLarge, TestEncodeHighBitrate) { TestEncodeHighBitrate(); }
 TEST_P(CpuSpeedTestLarge, TestLowBitrate) { TestLowBitrate(); }
 
 AV2_INSTANTIATE_TEST_SUITE(CpuSpeedTest, GOODQUALITY_TEST_MODES,
-                           ::testing::Values(5));
+                           ::testing::Values(6));
 AV2_INSTANTIATE_TEST_SUITE(CpuSpeedTestLarge, GOODQUALITY_TEST_MODES,
-                           ::testing::Values(1));
+                           ::testing::Values(1, 2));
 
 class MovingVideoSource : public ::libavm_test::DummyVideoSource {
  public:
@@ -256,7 +266,7 @@ class RecodeSpeedFeaturesTest : public ::libavm_test::EncoderTest,
   void PreEncodeFrameHook(::libavm_test::VideoSource *video,
                           ::libavm_test::Encoder *encoder) override {
     if (video->frame() == 0 && visible_pkt_count_ == 0) {
-      encoder->Control(AVME_SET_CPUUSED, 2);
+      encoder->Control(AVME_SET_CPUUSED, 3);
       encoder->Control(AVME_SET_QP, kTargetQindex);
       encoder->Control(AV2E_SET_MIN_CR, 0);
       encoder->Control(AVME_SET_ENABLEAUTOALTREF, 1);

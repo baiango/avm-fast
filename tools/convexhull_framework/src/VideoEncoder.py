@@ -47,7 +47,7 @@ def EncodeWithAOM_AV2(
     LogCmdOnly=False,
 ):
     args = (
-        " --verbose --codec=av2 -v --psnr --obu --frame-parallel=0"
+        " --verbose --codec=av2 -v --psnr --obu"
         " --cpu-used=%s --limit=%d --skip=%d --passes=1 --end-usage=q --i%s "
         " --use-fixed-qp-offsets=1 --deltaq-mode=0 "
         " --enable-tpl-model=0 --fps=%d/%d -w %d -h %d"
@@ -277,7 +277,7 @@ def EncodeWithAOM_AV1_Unconstrained(
     LogCmdOnly=False,
 ):
     args = (
-        " --verbose --codec=av1 --profile=0 -v --psnr --obu --frame-parallel=0"
+        " --verbose --codec=av1 --profile=0 -v --psnr --obu"
         " --cpu-used=%s --limit=%d --skip=%d --passes=1 --end-usage=q --min-q=0 --max-q=63 --i%s "
         "  --cq-level=%d --enable-tpl-model=1 --fps=%d/%d -w %d -h %d"
         % (
@@ -328,7 +328,7 @@ def EncodeWithAOM_AV1_Unconstrained(
     elif CTC_VERSION in ["7.0", "8.0", "9.0"]:
         if EnableVerificationTestConfig:
             args += " --tile-rows=0 --tile-columns=0 --threads=0 --row-mt=0  "
-            args += " --drop-frame=0 --static-thresh=0 --minsection-pct=0 --maxsection-pct=200 --arnr-maxframes=7 --arnr-strength=5 --sharpness=0 "
+            args += " --drop-frame=0 --minsection-pct=0 --maxsection-pct=200 --arnr-maxframes=7 --arnr-strength=5 --sharpness=0 "
         elif test_cfg == "RA":
             if clip.file_class in ["A1", "E", "G1"]:
                 # 4 column tiles should be used
@@ -448,7 +448,7 @@ def EncodeWithAOM_AV1_Constrained(
     LogCmdOnly=False,
 ):
     args = (
-        " --verbose --codec=av1 -v --psnr --obu --frame-parallel=0"
+        " --verbose --codec=av1 -v --psnr --obu"
         " --cpu-used=%s --limit=%d --skip=%d --passes=1 --end-usage=q --i%s "
         " --use-fixed-qp-offsets=1 --deltaq-mode=0 --cq-level=%d"
         " --enable-tpl-model=0 --fps=%d/%d -w %d -h %d"

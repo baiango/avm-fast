@@ -22,13 +22,6 @@
 
 #include "avm_dsp/avm_dsp_common.h"
 
-
-static AVM_INLINE int get_qindex_8bit_equiv(int base_qindex, int bit_depth) {
-  const int qindex_8b = base_qindex - (bit_depth - AVM_BITS_8) * MAXQ_OFFSET;
-  assert(qindex_8b >= 0);
-  return qindex_8b;
-}
-
 #define MAX_MESH_SPEED 6  // Max speed setting for mesh motion method
 // Max speed setting for tx domain evaluation
 static MESH_PATTERN
@@ -147,7 +140,22 @@ static int prune_warp_delta_modes_level(int speed, int is_4k_or_larger) {
 // same speed-feature tier as equal-area short-side or isotropic frames.
 static AVM_INLINE int get_sf_min_side(const AV2_COMP *cpi) {
   const AV2_COMMON *const cm = &cpi->common;
-  return AVMMIN(cm->width, cm->height);
+  const int raw_min = AVMMIN(cm->width, cm->height);
+  if (is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode) &&
+      cpi->resize_scale_denom != cpi->resize_scale_denom_v &&
+      (cm->width < cpi->oxcf.frm_dim_cfg.width ||
+       cm->height < cpi->oxcf.frm_dim_cfg.height)) {
+    const int orig_min =
+        AVMMIN(cpi->oxcf.frm_dim_cfg.width, cpi->oxcf.frm_dim_cfg.height);
+    const double area_ratio =
+        ((double)cpi->resize_scale_denom * (double)cpi->resize_scale_denom_v) /
+        (double)(SCALE_NUMERATOR * SCALE_NUMERATOR);
+    if (area_ratio > 1.0) {
+      const int eff_min = (int)rint((double)orig_min / sqrt(area_ratio));
+      return AVMMIN(raw_min, eff_min);
+    }
+  }
+  return raw_min;
 }
 
 // Speed 1 keeps the speed-0 search of some speed features at 1080p and above,
@@ -213,7 +221,8 @@ static void set_good_speed_feature_framesize_dependent(
   // 8x8 partition floor at 4k, and at 1080p from speed 2 on non-screen content;
   // 4x4 otherwise (see av2_enc_partition_floor()). Use eff_min on resized
   // anisotropic frames, clamped to the allocated mode-info grid granularity.
-  BLOCK_SIZE floor_bs = av2_enc_partition_floor(speed, eff_min, eff_min);
+  BLOCK_SIZE floor_bs = av2_enc_partition_floor(
+      speed, eff_min, eff_min, av2_is_strong_scc(cpi), /*is_realtime=*/false);
   if (floor_bs < cm->mi_params.mi_alloc_bsize) {
     floor_bs = cm->mi_params.mi_alloc_bsize;
   }
@@ -408,8 +417,8 @@ static void set_good_speed_features_framesize_independent(
       boosted || gf_group->update_type[gf_group->index] == INTNL_ARF_UPDATE;
   // is_scc_strong (strict detector / screen tune) is a subset of is_scc_any
   // (weak or strong screen content) and gates more expensive exemptions.
-  const bool is_scc_any = cpi->is_screen_content_type != 0;
-  const bool is_scc_strong = (cpi->is_screen_content_type != 0);
+  const bool is_scc_any = cpi->is_screen_content_type != SCC_FRAME_NONE;
+  const bool is_scc_strong = av2_is_strong_scc(cpi);
 
   sf->hl_sf.high_precision_mv_usage = LAST_MV_DATA;
 
@@ -1045,6 +1054,19 @@ static void set_good_speed_features_framesize_independent(
     sf->inter_sf.skip_near_new_mv_modes = 1;
     sf->inter_sf.reuse_mv_for_warp_newmv = 1;
 
+    // Extend the unified SMS vertical-partition pre-screener to 720p (it was
+    // gated to 1080p) and prune the reference search one level more
+    // aggressively. Measured on three 720p clips at QP 190/210/230:
+    // +0.11 % BD-rate median / +0.37 % worst, 3.3 % less CPU (median of three
+    // interleaved pairs, QP 210, --limit=16). The env flags restore the old
+    // defaults.
+    if (AVMMIN(cm->width, cm->height) >= 720 &&
+        getenv("AV2_SF_SMSVERT_OFF") == NULL) {
+      sf->part_sf.sms_unified_prune_vert = 1;
+    }
+    sf->inter_sf.selective_ref_frame =
+        getenv("AV2_SF_SELREF_OFF") != NULL ? 2 : 3;
+
     sf->hl_sf.disable_unequal_scale_refs = true;
 
     sf->gm_sf.downsample_level = 2;
@@ -1111,7 +1133,7 @@ static void set_good_speed_features_framesize_independent(
     sf->lpf_sf.disable_lf_sub_pu = 1;
   }
 
-  if ((sf->inter_sf.enable_six_param_warp_in_winner_mode || sf->inter_sf.enable_four_param_warp_in_winner_mode || sf->inter_sf.enable_warp_inter_intra_in_winner || sf->inter_sf.enable_interintra_in_winner_mode)) {
+  if (enable_motion_mode_search_in_winner_mode(&sf->inter_sf)) {
     sf->winner_mode_sf.motion_mode_for_winner_cand = 2;
     if (speed >= 7) sf->winner_mode_sf.motion_mode_for_winner_cand = 3;
   }
@@ -1256,7 +1278,8 @@ static void sync_rt_bru_seq_params(AV2_COMP *cpi) {
           !(oxcf->resize_cfg.resize_mode == RESIZE_NONE ||
             oxcf->tile_cfg.tile_width_count == 0 ||
             oxcf->tile_cfg.tile_height_count == 0) ||
-          0;
+          (is_dynamic_resize_mode(oxcf->resize_cfg.resize_mode) &&
+           oxcf->tile_cfg.tile_columns > 0);
     }
   }
 }
@@ -1394,7 +1417,7 @@ static void set_rt_speed_features_framesize_dependent(AV2_COMP *const cpi,
     sf->mv_sf.newmv_drl_search_limit = 1;
     sf->mv_sf.subpel_search_method = SUBPEL_TREE_PRUNED_MORE;
     if (is_lowres) {
-      const uint64_t frame_sad = 0;
+      const uint64_t frame_sad = cpi->rc.frame_source_sad;
       sf->tx_sf.prune_tx_part_stationarity = false;
       if (frame_sad > 10000) {
         sf->mv_sf.subpel_iters_per_step = 2;
@@ -1465,7 +1488,6 @@ static AVM_INLINE void init_gm_sf(GLOBAL_MOTION_SPEED_FEATURES *gm_sf) {
 }
 
 static AVM_INLINE void init_part_sf(PARTITION_SPEED_FEATURES *part_sf) {
-  part_sf->prune_part_4_with_partition_boundary = 0;
   part_sf->partition_search_type = SEARCH_PARTITION;
   part_sf->use_square_partition_only_threshold = BLOCK_128X128;
   part_sf->auto_max_partition_based_on_simple_motion = NOT_IN_USE;
@@ -1688,10 +1710,7 @@ static AVM_INLINE void init_intra_sf(INTRA_MODE_SPEED_FEATURES *intra_sf) {
 }
 
 static AVM_INLINE void init_tx_sf(TX_SPEED_FEATURES *tx_sf) {
-  tx_sf->enable_adaptive_tcq_threshold = false;
   tx_sf->prune_ist_by_best_rd = false;
-  tx_sf->txb_split_cap = 1;
-  tx_sf->tx_type_search.prune_tx_type_est_rd = 0;
   tx_sf->model_based_prune_tx_search_level = 0;
   tx_sf->tx_type_search.prune_2d_txfm_mode = TX_TYPE_PRUNE_1;
   tx_sf->tx_type_search.use_skip_flag_prediction = 1;
@@ -1765,8 +1784,6 @@ static AVM_INLINE void init_winner_mode_sf(
 }
 
 static AVM_INLINE void init_lpf_sf(LOOP_FILTER_SPEED_FEATURES *lpf_sf) {
-  lpf_sf->early_terminate_ccso_search_by_cost = 0;
-  lpf_sf->ccso_chroma_dep = 0;
   lpf_sf->disable_loop_restoration_chroma = 0;
   lpf_sf->lpf_pick = LPF_PICK_FROM_FULL_IMAGE;
   lpf_sf->cdef_pick_method = CDEF_FULL_SEARCH;
@@ -2156,9 +2173,6 @@ void av2_set_speed_features_framesize_independent(AV2_COMP *cpi, int speed) {
     if (cpi->oxcf.gf_cfg.lag_in_frames == 0) {
       set_good_speed_features_lowdelay_framesize_independent(cpi, sf, speed);
     }
-    // Compatibility mapping for fork-specific CCSO search helpers.
-    if (speed >= 2) sf->lpf_sf.ccso_chroma_dep = 1;
-    if (speed >= 3) sf->lpf_sf.early_terminate_ccso_search_by_cost = 1;
   } else if (oxcf->mode == REALTIME) {
     set_rt_speed_features_framesize_independent(cpi, sf, speed);
   }
@@ -2282,7 +2296,13 @@ void av2_set_speed_features_framesize_independent(AV2_COMP *cpi, int speed) {
 
   set_speed_feature_params(cpi);
 
-  if (cpi->oxcf.row_mt == 1 && (cpi->oxcf.max_threads > 1)) {
+  // Row-MT is a scheduling change and must not change RD decisions. The old
+  // thread-gated overrides below made -t 8 search differently from -t 1; keep
+  // them available with AV2_ROWMT_SF=1 for comparison but default to the
+  // thread-independent setting.
+  static int rowmt_sf = -1;
+  if (rowmt_sf < 0) rowmt_sf = getenv("AV2_ROWMT_SF") != NULL;
+  if (rowmt_sf && cpi->oxcf.row_mt == 1 && (cpi->oxcf.max_threads > 1)) {
     if (sf->inter_sf.inter_mode_rd_model_estimation == 1) {
       // Revert to type 2
       sf->inter_sf.inter_mode_rd_model_estimation = 2;
@@ -2294,6 +2314,21 @@ void av2_set_speed_features_framesize_independent(AV2_COMP *cpi, int speed) {
     if (sf->gm_sf.max_ref_frames > 0 &&
         cpi->oxcf.max_threads >= sf->gm_sf.max_ref_frames)
       sf->gm_sf.prune_ref_frame_for_gm_search = 0;
+  }
+
+  /* AV2_FAST_TX=1: aggressive transform-type pruning, a quality/rate trade for
+   * a CPU build. Measured as speed against BD-rate, not for bit-exactness. */
+  {
+    static int fast_tx = -1;
+    if (fast_tx < 0) {
+      const char *e = getenv("AV2_FAST_TX");
+      fast_tx = e && *e && strcmp(e, "0") != 0;
+    }
+    if (fast_tx) {
+      sf->tx_sf.tx_type_search.use_reduced_intra_txset = 1;
+      sf->tx_sf.tx_type_search.prune_tx_type_using_stats = 1;
+      sf->tx_sf.tx_type_search.skip_tx_search = 1;
+    }
   }
 
   // With BRU the LR and GDF filters can call avm_internal_error(), which is
@@ -2530,7 +2565,7 @@ static AVM_INLINE void set_speed4_like_features(AV2_COMP *cpi) {
   sf->inter_sf.txfm_rd_gate_level = is_arf2 ? 1 : 2;
   sf->inter_sf.prune_opfl = 1;
 
-  if (!(cpi->is_screen_content_type != 0)) sf->intra_sf.prune_palette_search_level = 2;
+  if (!av2_is_strong_scc(cpi)) sf->intra_sf.prune_palette_search_level = 2;
   sf->intra_sf.intra_mode_prune_top = 3;
 
   sf->tx_sf.tx_type_search.use_skip_flag_prediction = 2;
@@ -2566,8 +2601,8 @@ static void set_faster_speed_features(AV2_COMP *cpi, int speed) {
       gf_group->update_type[gf_group->index] == INTNL_ARF_UPDATE;
   // is_scc_strong (strict detector / screen tune) is a subset of is_scc_any
   // (weak or strong screen content) and gates more expensive exemptions.
-  const bool is_scc_any = cpi->is_screen_content_type != 0;
-  const bool is_scc_strong = (cpi->is_screen_content_type != 0);
+  const bool is_scc_any = cpi->is_screen_content_type != SCC_FRAME_NONE;
+  const bool is_scc_strong = av2_is_strong_scc(cpi);
   const int min_side = AVMMIN(cm->width, cm->height);
   const int qindex_offset = MAXQ_OFFSET * (cm->seq_params.bit_depth - 8);
   const int low_qindex = cm->quant_params.base_qindex <= 113 + qindex_offset;
@@ -2752,7 +2787,7 @@ static void set_faster_speed_features(AV2_COMP *cpi, int speed) {
 
     sf->rd_sf.perform_coeff_opt = is_arf2 ? 4 : 6;
 
-    if ((sf->inter_sf.enable_six_param_warp_in_winner_mode || sf->inter_sf.enable_four_param_warp_in_winner_mode || sf->inter_sf.enable_warp_inter_intra_in_winner || sf->inter_sf.enable_interintra_in_winner_mode))
+    if (enable_motion_mode_search_in_winner_mode(&sf->inter_sf))
       sf->winner_mode_sf.motion_mode_for_winner_cand = 3;
   }
 
@@ -2767,8 +2802,8 @@ void av2_set_speed_features_qindex_dependent(AV2_COMP *cpi, int speed) {
   const int boosted = frame_is_boosted(cpi);
   // is_scc_strong (strict detector / screen tune) is a subset of is_scc_any
   // (weak or strong screen content) and gates more expensive exemptions.
-  const bool is_scc_any = cpi->is_screen_content_type != 0;
-  const bool is_scc_strong = (cpi->is_screen_content_type != 0);
+  const bool is_scc_any = cpi->is_screen_content_type != SCC_FRAME_NONE;
+  const bool is_scc_strong = av2_is_strong_scc(cpi);
   const int eff_min = get_sf_min_side(cpi);
   const int is_720p_or_larger = eff_min >= 720;
   const int is_1080p_or_larger = eff_min >= 1080;
@@ -3085,8 +3120,11 @@ void av2_set_speed_features_qindex_dependent(AV2_COMP *cpi, int speed) {
       cm->current_frame.pyramid_level >= min_ibc_skip_pyr) {
     sf->inter_sf.skip_eval_intrabc_in_inter_frame = 1;
   }
+  const bool gate_by_kf_trial =
+      av2_gate_palette_by_kf_trial(cpi, cm->quant_params.base_qindex);
   const bool allow_palette_sf =
-      !sf->intra_sf.disable_palette || is_scc_strong;
+      (!sf->intra_sf.disable_palette && !gate_by_kf_trial) || is_scc_strong ||
+      (gate_by_kf_trial && cpi->kf_scc_level >= GOP_SCC_TRIAL_PASSED);
   sf->intra_sf.allow_palette_luma = cpi->oxcf.tool_cfg.enable_palette &&
                                     cm->features.allow_screen_content_tools &&
                                     allow_palette_sf;

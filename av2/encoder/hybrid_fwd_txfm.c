@@ -138,24 +138,37 @@ void fwd_txfm_dct2_size16_c(const int *src, int *dst, int shift, int line,
     e[1] = c[1] + c[2];
     f[1] = c[1] - c[2];
 
-    dst[0] = (tx_mat[0] * e[0] + tx_mat[1] * e[1] + add) >> shift;
-    dst[8] = (tx_mat[8 * 16] * e[0] + tx_mat[8 * 16 + 1] * e[1] + add) >> shift;
-    dst[4] = (tx_mat[4 * 16] * f[0] + tx_mat[4 * 16 + 1] * f[1] + add) >> shift;
-    dst[12] =
-        (tx_mat[12 * 16] * f[0] + tx_mat[12 * 16 + 1] * f[1] + add) >> shift;
+    dst[0] =
+        (int)(((int64_t)tx_mat[0] * e[0] + (int64_t)tx_mat[1] * e[1] + add) >>
+              shift);
+    dst[8] = (int)(((int64_t)tx_mat[8 * 16] * e[0] +
+                    (int64_t)tx_mat[8 * 16 + 1] * e[1] + add) >>
+                   shift);
+    dst[4] = (int)(((int64_t)tx_mat[4 * 16] * f[0] +
+                    (int64_t)tx_mat[4 * 16 + 1] * f[1] + add) >>
+                   shift);
+    dst[12] = (int)(((int64_t)tx_mat[12 * 16] * f[0] +
+                     (int64_t)tx_mat[12 * 16 + 1] * f[1] + add) >>
+                    shift);
 
     for (k = 2; k < 16; k += 4) {
-      dst[k] = (tx_mat[k * 16] * d[0] + tx_mat[k * 16 + 1] * d[1] +
-                tx_mat[k * 16 + 2] * d[2] + tx_mat[k * 16 + 3] * d[3] + add) >>
-               shift;
+      dst[k] = (int)(((int64_t)tx_mat[k * 16] * d[0] +
+                      (int64_t)tx_mat[k * 16 + 1] * d[1] +
+                      (int64_t)tx_mat[k * 16 + 2] * d[2] +
+                      (int64_t)tx_mat[k * 16 + 3] * d[3] + add) >>
+                     shift);
     }
 
     for (k = 1; k < 16; k += 2) {
-      dst[k] = (tx_mat[k * 16] * b[0] + tx_mat[k * 16 + 1] * b[1] +
-                tx_mat[k * 16 + 2] * b[2] + tx_mat[k * 16 + 3] * b[3] +
-                tx_mat[k * 16 + 4] * b[4] + tx_mat[k * 16 + 5] * b[5] +
-                tx_mat[k * 16 + 6] * b[6] + tx_mat[k * 16 + 7] * b[7] + add) >>
-               shift;
+      dst[k] = (int)(((int64_t)tx_mat[k * 16] * b[0] +
+                      (int64_t)tx_mat[k * 16 + 1] * b[1] +
+                      (int64_t)tx_mat[k * 16 + 2] * b[2] +
+                      (int64_t)tx_mat[k * 16 + 3] * b[3] +
+                      (int64_t)tx_mat[k * 16 + 4] * b[4] +
+                      (int64_t)tx_mat[k * 16 + 5] * b[5] +
+                      (int64_t)tx_mat[k * 16 + 6] * b[6] +
+                      (int64_t)tx_mat[k * 16 + 7] * b[7] + add) >>
+                     shift);
     }
 
     src++;
@@ -198,38 +211,55 @@ void fwd_txfm_dct2_size32_c(const int *src, int *dst, int shift, int line,
     g[1] = e[1] + e[2];
     h[1] = e[1] - e[2];
 
-    dst[0] =
-        (tx_mat[0 * 32 + 0] * g[0] + tx_mat[0 * 32 + 1] * g[1] + add) >> shift;
-    dst[16] = (tx_mat[16 * 32 + 0] * g[0] + tx_mat[16 * 32 + 1] * g[1] + add) >>
-              shift;
-    dst[8] =
-        (tx_mat[8 * 32 + 0] * h[0] + tx_mat[8 * 32 + 1] * h[1] + add) >> shift;
-    dst[24] = (tx_mat[24 * 32 + 0] * h[0] + tx_mat[24 * 32 + 1] * h[1] + add) >>
-              shift;
+    dst[0] = (int)(((int64_t)tx_mat[0 * 32 + 0] * g[0] +
+                    (int64_t)tx_mat[0 * 32 + 1] * g[1] + add) >>
+                   shift);
+    dst[16] = (int)(((int64_t)tx_mat[16 * 32 + 0] * g[0] +
+                     (int64_t)tx_mat[16 * 32 + 1] * g[1] + add) >>
+                    shift);
+    dst[8] = (int)(((int64_t)tx_mat[8 * 32 + 0] * h[0] +
+                    (int64_t)tx_mat[8 * 32 + 1] * h[1] + add) >>
+                   shift);
+    dst[24] = (int)(((int64_t)tx_mat[24 * 32 + 0] * h[0] +
+                     (int64_t)tx_mat[24 * 32 + 1] * h[1] + add) >>
+                    shift);
     for (k = 4; k < 32; k += 8) {
-      dst[k] = (tx_mat[k * 32 + 0] * f[0] + tx_mat[k * 32 + 1] * f[1] +
-                tx_mat[k * 32 + 2] * f[2] + tx_mat[k * 32 + 3] * f[3] + add) >>
-               shift;
+      dst[k] = (int)(((int64_t)tx_mat[k * 32 + 0] * f[0] +
+                      (int64_t)tx_mat[k * 32 + 1] * f[1] +
+                      (int64_t)tx_mat[k * 32 + 2] * f[2] +
+                      (int64_t)tx_mat[k * 32 + 3] * f[3] + add) >>
+                     shift);
     }
     for (k = 2; k < 32; k += 4) {
-      dst[k] = (tx_mat[k * 32 + 0] * d[0] + tx_mat[k * 32 + 1] * d[1] +
-                tx_mat[k * 32 + 2] * d[2] + tx_mat[k * 32 + 3] * d[3] +
-                tx_mat[k * 32 + 4] * d[4] + tx_mat[k * 32 + 5] * d[5] +
-                tx_mat[k * 32 + 6] * d[6] + tx_mat[k * 32 + 7] * d[7] + add) >>
-               shift;
+      dst[k] = (int)(((int64_t)tx_mat[k * 32 + 0] * d[0] +
+                      (int64_t)tx_mat[k * 32 + 1] * d[1] +
+                      (int64_t)tx_mat[k * 32 + 2] * d[2] +
+                      (int64_t)tx_mat[k * 32 + 3] * d[3] +
+                      (int64_t)tx_mat[k * 32 + 4] * d[4] +
+                      (int64_t)tx_mat[k * 32 + 5] * d[5] +
+                      (int64_t)tx_mat[k * 32 + 6] * d[6] +
+                      (int64_t)tx_mat[k * 32 + 7] * d[7] + add) >>
+                     shift);
     }
 
     for (k = 1; k < 32; k += 2) {
-      dst[k] =
-          (tx_mat[k * 32 + 0] * b[0] + tx_mat[k * 32 + 1] * b[1] +
-           tx_mat[k * 32 + 2] * b[2] + tx_mat[k * 32 + 3] * b[3] +
-           tx_mat[k * 32 + 4] * b[4] + tx_mat[k * 32 + 5] * b[5] +
-           tx_mat[k * 32 + 6] * b[6] + tx_mat[k * 32 + 7] * b[7] +
-           tx_mat[k * 32 + 8] * b[8] + tx_mat[k * 32 + 9] * b[9] +
-           tx_mat[k * 32 + 10] * b[10] + tx_mat[k * 32 + 11] * b[11] +
-           tx_mat[k * 32 + 12] * b[12] + tx_mat[k * 32 + 13] * b[13] +
-           tx_mat[k * 32 + 14] * b[14] + tx_mat[k * 32 + 15] * b[15] + add) >>
-          shift;
+      dst[k] = (int)(((int64_t)tx_mat[k * 32 + 0] * b[0] +
+                      (int64_t)tx_mat[k * 32 + 1] * b[1] +
+                      (int64_t)tx_mat[k * 32 + 2] * b[2] +
+                      (int64_t)tx_mat[k * 32 + 3] * b[3] +
+                      (int64_t)tx_mat[k * 32 + 4] * b[4] +
+                      (int64_t)tx_mat[k * 32 + 5] * b[5] +
+                      (int64_t)tx_mat[k * 32 + 6] * b[6] +
+                      (int64_t)tx_mat[k * 32 + 7] * b[7] +
+                      (int64_t)tx_mat[k * 32 + 8] * b[8] +
+                      (int64_t)tx_mat[k * 32 + 9] * b[9] +
+                      (int64_t)tx_mat[k * 32 + 10] * b[10] +
+                      (int64_t)tx_mat[k * 32 + 11] * b[11] +
+                      (int64_t)tx_mat[k * 32 + 12] * b[12] +
+                      (int64_t)tx_mat[k * 32 + 13] * b[13] +
+                      (int64_t)tx_mat[k * 32 + 14] * b[14] +
+                      (int64_t)tx_mat[k * 32 + 15] * b[15] + add) >>
+                     shift);
     }
     src++;
     dst += 32;
@@ -401,11 +431,11 @@ void fwd_txfm_adst_size16_c(const int *src, int *dst, int shift, int line,
     coef = dst + (i * tx1d_size);
     const int *tx_mat = tx_kernel_adst_size16[FWD_TXFM][0];
     for (int j = 0; j < tx1d_size; j++) {
-      int iSum = 0;
+      int64_t iSum = 0;
       for (int k = 0; k < tx1d_size; k++) {
-        iSum += src[k * line] * tx_mat[k];
+        iSum += (int64_t)src[k * line] * tx_mat[k];
       }
-      coef[j] = (iSum + offset) >> shift;
+      coef[j] = (int)((iSum + offset) >> shift);
       tx_mat += tx1d_size;
     }
     src++;
@@ -485,11 +515,11 @@ void fwd_txfm_fdst_size16_c(const int *src, int *dst, int shift, int line,
     coef = dst + (i * tx1d_size);
     const int *tx_mat = tx_kernel_fdst_size16[FWD_TXFM][0];
     for (int j = 0; j < tx1d_size; j++) {
-      int iSum = 0;
+      int64_t iSum = 0;
       for (int k = 0; k < tx1d_size; k++) {
-        iSum += src[k * line] * tx_mat[k];
+        iSum += (int64_t)src[k * line] * tx_mat[k];
       }
-      coef[j] = (iSum + offset) >> shift;
+      coef[j] = (int)((iSum + offset) >> shift);
       tx_mat += tx1d_size;
     }
     src++;
@@ -569,11 +599,11 @@ void fwd_txfm_ddtx_size16_c(const int *src, int *dst, int shift, int line,
     coef = dst + (i * tx1d_size);
     const int *tx_mat = tx_kernel_ddtx_size16[FWD_TXFM][0];
     for (int j = 0; j < tx1d_size; j++) {
-      int iSum = 0;
+      int64_t iSum = 0;
       for (int k = 0; k < tx1d_size; k++) {
-        iSum += src[k * line] * tx_mat[k];
+        iSum += (int64_t)src[k * line] * tx_mat[k];
       }
-      coef[j] = (iSum + offset) >> shift;
+      coef[j] = (int)((iSum + offset) >> shift);
       tx_mat += tx1d_size;
     }
     src++;
@@ -653,11 +683,11 @@ void fwd_txfm_fddt_size16_c(const int *src, int *dst, int shift, int line,
     coef = dst + (i * tx1d_size);
     const int *tx_mat = tx_kernel_ddtx_size16[FWD_TXFM][0];
     for (int j = 0; j < tx1d_size; j++) {
-      int iSum = 0;
+      int64_t iSum = 0;
       for (int k = 0; k < tx1d_size; k++) {
-        iSum += src[k * line] * tx_mat[tx1d_size - 1 - k];
+        iSum += (int64_t)src[k * line] * tx_mat[tx1d_size - 1 - k];
       }
-      coef[j] = (iSum + offset) >> shift;
+      coef[j] = (int)((iSum + offset) >> shift);
       tx_mat += tx1d_size;
     }
     src++;
@@ -917,10 +947,9 @@ void av2_fwd_cross_chroma_tx_block_c(tran_low_t *coeff_c1, tran_low_t *coeff_c2,
   }
 }
 
+static int16_t stx_gather_4x4[2][TX_SIZES][IST_4x4_WIDTH];
 static int16_t
-    stx_gather_4x4[2][TX_SIZES][IST_4x4_WIDTH];
-static int16_t
-    stx_gather_8x8[2][TX_SIZES][IST_8x8_SET_SIZE * 3][IST_8x8_WIDTH];
+    stx_gather_8x8[2][TX_SIZES][IST_INPUT_BUF_SLOTS][IST_8x8_WIDTH];
 static int16_t
     stx_scatter[TX_SIZES_ALL][PRIMARY_TX_TYPES][IST_8x8_WIDTH];
 static uint8_t stx_scatter_unique[TX_SIZES_ALL][PRIMARY_TX_TYPES];
@@ -935,11 +964,10 @@ void av2_init_stxfm_gather_maps(void) {
       for (int r = 0; r < IST_4x4_WIDTH; r++) {
         stx_gather_4x4[transpose][lw][r] = scan4[lw][r];
       }
-      for (int map = 0; map < IST_8x8_SET_SIZE * 3; map++) {
-        const int16_t *mapping = coeff8x8_mapping[coeff8x8_mapping_idx[map]];
+      for (int slot = 0; slot < IST_INPUT_BUF_SLOTS; slot++) {
         for (int r = 0; r < IST_8x8_WIDTH; r++) {
-          stx_gather_8x8[transpose][lw][map][r] =
-              scan8[lw][mapping[r]];
+          stx_gather_8x8[transpose][lw][slot][r] =
+              scan8[lw][coeff8x8_mapping[slot][r]];
         }
       }
     }
@@ -987,6 +1015,30 @@ static inline int ist_input_buf_index(const TxfmParam *txfm_param,
              : 0;
 }
 
+// Gather-reorder primary transform coefficients from |src| into the IST input
+// layout and store the result in |dst|. Skips the work if the slot identified
+// by |ist_slot_idx| has already been filled (|ist_buf_filled[ist_slot_idx]| !=
+// 0). Uses the precomputed gather order tables initialized by
+// av2_init_stxfm_gather_maps().
+static void ist_build_input_buf(const tran_low_t *src, tran_low_t *dst,
+                                int sb_size, int log2width,
+                                const PREDICTION_MODE intra_mode,
+                                int reduced_width, int ist_slot_idx,
+                                int *ist_buf_filled) {
+  if (ist_buf_filled != NULL && ist_buf_filled[ist_slot_idx] != 0) return;
+
+  PREDICTION_MODE mode = AVMMIN(intra_mode, SMOOTH_H_PRED);
+  const int8_t transpose = (mode == H_PRED || mode == D157_PRED ||
+                            mode == D67_PRED || mode == SMOOTH_H_PRED);
+  const int16_t *gather =
+      sb_size == 8 ? stx_gather_8x8[transpose][log2width - 2][ist_slot_idx]
+                   : stx_gather_4x4[transpose][log2width - 2];
+  for (int r = 0; r < reduced_width; r++) {
+    dst[r] = src[gather[r]];
+  }
+  if (ist_buf_filled != NULL) ist_buf_filled[ist_slot_idx] = 1;
+}
+
 void av2_fwd_stxfm(struct macroblock_plane *p, tran_low_t *coeff,
                    TxfmParam *txfm_param, int64_t *sec_tx_sse,
                    int *ist_buf_filled) {
@@ -1002,20 +1054,22 @@ void av2_fwd_stxfm(struct macroblock_plane *p, tran_low_t *coeff,
   if ((width >= 4 && height >= 4) && stx_type) {
     const PREDICTION_MODE intra_mode =
         (txfm_param->is_inter ? DC_PRED : txfm_param->intra_mode);
-    PREDICTION_MODE mode = 0, mode_t = 0;
+    PREDICTION_MODE mode_t = 0;
     const int log2width = tx_size_wide_log2[txfm_param->tx_size];
     const int sb_size = (width >= 8 && height >= 8) ? 8 : 4;
-    tran_low_t buf1[64];
-    int8_t transpose = 0;
-    mode = AVMMIN(intra_mode, SMOOTH_H_PRED);
-    if ((mode == H_PRED) || (mode == D157_PRED) || (mode == D67_PRED) ||
-        (mode == SMOOTH_H_PRED))
-      transpose = 1;
+    const tran_low_t *src = p->temp_coeff;
+    const int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
+
     mode_t = txfm_param->sec_tx_set;
     assert(av2_tx_type_in_range(txfm_param->primary_tx_type,
                                 txfm_param->sec_tx_type, txfm_param->sec_tx_set,
                                 width, height));
 #if STX_COEFF_DEBUG
+    int8_t transpose = 0;
+    PREDICTION_MODE mode = AVMMIN(intra_mode, SMOOTH_H_PRED);
+    if ((mode == H_PRED) || (mode == D157_PRED) || (mode == D67_PRED) ||
+        (mode == SMOOTH_H_PRED))
+      transpose = 1;
     fprintf(stderr,
             "[fwd stx] inter %d ptx %d txs %dx%d tp %d stx_set %d stx_type %d\n"
             "(ptx coeff)\n",
@@ -1028,29 +1082,17 @@ void av2_fwd_stxfm(struct macroblock_plane *p, tran_low_t *coeff,
       fprintf(stderr, "\n");
     }
 #endif  // STX_COEFF_DEBUG
-    const int reduced_width = sb_size == 8 ? IST_8x8_WIDTH : IST_4x4_WIDTH;
     const int ist_slot_idx = ist_input_buf_index(txfm_param, stx_type, sb_size);
-    tran_low_t *const buf0 = p->ist_input_buf[ist_slot_idx];
-    if (ist_buf_filled == NULL || ist_buf_filled[ist_slot_idx] == 0) {
-      const int16_t *gather;
-      if (sb_size == 8) {
-        const int map_idx = txfm_param->sec_tx_set * 3 + stx_type - 1;
-        gather = stx_gather_8x8[transpose][log2width - 2][map_idx];
-      } else {
-        gather = stx_gather_4x4[transpose][log2width - 2];
-      }
-      const tran_low_t *const src = p->temp_coeff;
-      for (int r = 0; r < reduced_width; r++) {
-        buf0[r] = src[gather[r]];
-      }
-      if (ist_buf_filled != NULL) ist_buf_filled[ist_slot_idx] = 1;
-    }
+    ist_build_input_buf(src, p->ist_input_buf[ist_slot_idx], sb_size, log2width,
+                        intra_mode, reduced_width, ist_slot_idx,
+                        ist_buf_filled);
     const int st_size_class =
         (width == 8 && height == 8 && txfm_param->primary_tx_type == DCT_DCT)
             ? 1
         : (width >= 8 && height >= 8)
             ? (txfm_param->primary_tx_type == DCT_DCT ? 2 : 3)
             : 0;
+    tran_low_t buf1[64];
     const int reduced_height =
         (st_size_class == 0) ? IST_4x4_HEIGHT
         : (st_size_class == 1)
@@ -1059,14 +1101,16 @@ void av2_fwd_stxfm(struct macroblock_plane *p, tran_low_t *coeff,
 #if defined(__ARM_NEON)
     uint64_t raw_sec_energy = 0;
     if (sec_tx_sse != NULL) {
-      raw_sec_energy = fwd_stxfm_c_energy(buf0, buf1, mode_t, stx_type - 1,
-                                          st_size_class, txfm_param->bd);
+      raw_sec_energy = fwd_stxfm_c_energy(
+          p->ist_input_buf[ist_slot_idx], buf1, mode_t, stx_type - 1,
+          st_size_class, txfm_param->bd);
     } else {
-      fwd_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class,
-                txfm_param->bd);
+      fwd_stxfm(p->ist_input_buf[ist_slot_idx], buf1, mode_t, stx_type - 1,
+                st_size_class, txfm_param->bd);
     }
 #else
-    fwd_stxfm(buf0, buf1, mode_t, stx_type - 1, st_size_class, txfm_param->bd);
+    fwd_stxfm(p->ist_input_buf[ist_slot_idx], buf1, mode_t, stx_type - 1,
+              st_size_class, txfm_param->bd);
 #endif
     // fwd_stxfm only writes the first reduced_height entries; clear the
     // remaining lanes read by the SSE padding and the scatter below.

@@ -712,7 +712,8 @@ static int rdmult_q_cache_dc_delta_q = 0;
 static int rdmult_q_cache_bit_depth = -1;
 static int rdmult_q_table[QINDEX_RANGE];
 
-static int compute_rd_mult_from_quant(int q, int rdmult_from_q2_num,
+static int compute_rd_mult_from_quant(const AV2_COMP *cpi, int q,
+                                      int rdmult_from_q2_num,
                                       avm_bit_depth_t bit_depth) {
   int64_t rdmult = ROUND_POWER_OF_TWO_64(
       (int64_t)((int64_t)q * q * rdmult_from_q2_num / RDMULT_FROM_Q2_DEN),
@@ -725,6 +726,36 @@ static int compute_rd_mult_from_quant(int q, int rdmult_from_q2_num,
     default:
       assert(0 && "bit_depth should be AVM_BITS_8, AVM_BITS_10 or AVM_BITS_12");
       return -1;
+  }
+  // On spatially downscaled frames, apply av2_get_resize_rdmult_q12() to
+  // cancel integer base_qindex rounding wobble and scale block/mode RDMULT by
+  // sqrt(8 / d) so finer partition/residual detail spanning (d / 8)^2 output
+  // pixels is not prematurely skipped.
+  if ((cpi->resize_scale_denom > SCALE_NUMERATOR ||
+       cpi->resize_scale_denom_v > SCALE_NUMERATOR) &&
+      (cpi->common.width != cpi->oxcf.frm_dim_cfg.width ||
+       cpi->common.height != cpi->oxcf.frm_dim_cfg.height)) {
+    int scale_q12 = av2_get_resize_rdmult_q12_hv(cpi->resize_scale_denom,
+                                                 cpi->resize_scale_denom_v);
+    // In dynamic resize modes at fine-to-moderate QPs (q8 < 210), apply full
+    // Parseval 1/sqrt(area_ratio) scaling (scale_q12^2 >> 12) for q8 <= 185 and
+    // taper linearly back to scale_q12 by q8 = 210, preserving downscaled
+    // detail without overspending syntax bits at coarse QPs.
+    if (is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode) &&
+        cpi->resize_dyn_base_qindex > 0) {
+      const int q8_base =
+          cpi->resize_dyn_base_qindex -
+          ((int)cpi->common.seq_params.bit_depth - AVM_BITS_8) * MAXQ_OFFSET;
+      if (q8_base < 210) {
+        const int scale2_q12 = ROUND_POWER_OF_TWO(scale_q12 * scale_q12, 12);
+        if (q8_base <= 185) {
+          scale_q12 = scale2_q12;
+        } else {
+          scale_q12 += ((210 - q8_base) * (scale2_q12 - scale_q12)) / 25;
+        }
+      }
+    }
+    rdmult = ROUND_POWER_OF_TWO_64(rdmult * scale_q12, 12);
   }
   return (int)(rdmult > 0 ? rdmult : 1);
 }
@@ -739,7 +770,7 @@ static __attribute__((noinline)) int compute_rd_mult_based_on_qindex_direct(
   const int dc_delta_q = cpi->common.seq_params.base_y_dc_delta_q;
   const avm_bit_depth_t bit_depth = cpi->common.seq_params.bit_depth;
   const int q = av2_dc_quant_QTX(qindex, 0, dc_delta_q, bit_depth);
-  return compute_rd_mult_from_quant(q, rdmult_from_q2_num, bit_depth);
+  return compute_rd_mult_from_quant(cpi, q, rdmult_from_q2_num, bit_depth);
 }
 
 static __attribute__((noinline)) int compute_rd_mult_based_on_qindex_slow(
@@ -754,7 +785,7 @@ static __attribute__((noinline)) int compute_rd_mult_based_on_qindex_slow(
   for (int qi = 0; qi < QINDEX_RANGE; ++qi) {
     const int q = av2_dc_quant_QTX(qi, 0, dc_delta_q, bit_depth);
     rdmult_q_table[qi] =
-        compute_rd_mult_from_quant(q, rdmult_from_q2_num, bit_depth);
+        compute_rd_mult_from_quant(cpi, q, rdmult_from_q2_num, bit_depth);
   }
   rdmult_q_cache_num = rdmult_from_q2_num;
   rdmult_q_cache_dc_delta_q = dc_delta_q;
@@ -794,6 +825,72 @@ int av2_compute_rd_mult(const AV2_COMP *cpi, int qindex) {
     rdmult += ((rdmult * rd_boost_factor[boost_index]) >> 7);
   }
   return (int)rdmult;
+}
+
+// Scales down encoder rdmult for chroma in-loop filters (deblocking, CCSO, and
+// Loop Restoration) on spatially downscaled frames to match Parseval upscaled
+// distortion energy: each resized chroma sample spans ~(orig_w * orig_h) /
+// (w * h) ~= (d/8)^2 full-resolution area, while
+// av2_compute_rd_mult_based_on_qindex() already scaled baseline rdmult by
+// s_q12 ~= (8/d)^0.5, leaving three factors of s_q12 (~(8/d)^1.5) to reach
+// full (8/d)^2 area weighting against fixed filter signaling bits.
+int av2_scale_resized_lpf_rdmult(const AV2_COMP *cpi, int rdmult, int is_uv) {
+  if (!is_uv || rdmult <= 1) return rdmult;
+  const AV2_COMMON *const cm = &cpi->common;
+  const YV12_BUFFER_CONFIG *const orig_src =
+      (cpi->unfiltered_source != NULL &&
+       cpi->unfiltered_source->y_crop_width > 0)
+          ? cpi->unfiltered_source
+          : cpi->unscaled_source;
+  const int orig_w = (orig_src != NULL && orig_src->y_crop_width > 0)
+                         ? orig_src->y_crop_width
+                         : cpi->oxcf.frm_dim_cfg.width;
+  const int orig_h = (orig_src != NULL && orig_src->y_crop_height > 0)
+                         ? orig_src->y_crop_height
+                         : cpi->oxcf.frm_dim_cfg.height;
+  if (cm->features.coded_lossless || cm->width <= 0 || cm->height <= 0 ||
+      orig_w <= 0 || orig_h <= 0 ||
+      (cm->width >= orig_w && cm->height >= orig_h)) {
+    return rdmult;
+  }
+
+  int s_q12 = 4096;
+  if (cpi->resize_scale_denom > SCALE_NUMERATOR ||
+      cpi->resize_scale_denom_v > SCALE_NUMERATOR) {
+    s_q12 = av2_get_resize_rdmult_q12_hv(cpi->resize_scale_denom,
+                                         cpi->resize_scale_denom_v);
+  } else {
+    const double area_r = ((double)cm->width * (double)cm->height) /
+                          ((double)orig_w * (double)orig_h);
+    s_q12 = clamp((int)rint(4096.0 * pow(area_r, 0.25)), 2048, 4096);
+  }
+
+  int64_t scaled = rdmult;
+  for (int i = 0; i < 3; ++i) {
+    scaled = ROUND_POWER_OF_TWO_64(scaled * s_q12, 12);
+  }
+  return (int)AVMMAX(scaled, 1);
+}
+
+int64_t av2_scale_resized_txb_rdmult(const AV2_COMP *cpi, int64_t rdmult) {
+  if (rdmult <= 1 || cpi->resize_dyn_base_qindex <= 0 ||
+      !is_dynamic_resize_mode(cpi->oxcf.resize_cfg.resize_mode) ||
+      (cpi->resize_scale_denom <= SCALE_NUMERATOR &&
+       cpi->resize_scale_denom_v <= SCALE_NUMERATOR)) {
+    return rdmult;
+  }
+  const int q8_base =
+      cpi->resize_dyn_base_qindex -
+      ((int)cpi->common.seq_params.bit_depth - AVM_BITS_8) * MAXQ_OFFSET;
+  if (q8_base >= 235) return rdmult;
+  // 0.90 in Q12 (3686/4096) for q8_base <= 210, linearly ramped back to 1.0
+  // over [210, 235] so ultra-coarse QPs keep full coefficient rate discipline.
+  int scale_q12 = 3686;
+  if (q8_base > 210) {
+    scale_q12 += ((q8_base - 210) * (4096 - 3686)) / 25;
+  }
+  return clamp64(ROUND_POWER_OF_TWO_64(rdmult * scale_q12, 12), 1,
+                 (1LL << 32) - 1);
 }
 
 int av2_get_deltaq_offset(const AV2_COMP *cpi, int qindex, double beta) {
@@ -1844,9 +1941,14 @@ void av2_bind_dv_costs(MvCosts *mv_costs, IntraBCMvCosts *dv_costs) {
 
 void fill_dv_costs(IntraBCMvCosts *dv_costs, const FRAME_CONTEXT *fc,
                    MvCosts *mv_costs) {
+  assert(dv_costs->dv_joint_shell_cost != NULL);
   VqNmvCommonCosts common = { 0 };
-  for (MvSubpelPrecision pb_mv_precision = 0;
-       pb_mv_precision < NUM_MV_PRECISIONS; pb_mv_precision++) {
+  // IntraBC only uses the precisions in av2_intraBc_precision_sets, so only
+  // build the DV cost tables for those.
+  for (int prec_idx = 0; prec_idx < av2_intraBc_precision_sets.num_precisions;
+       prec_idx++) {
+    const MvSubpelPrecision pb_mv_precision =
+        av2_intraBc_precision_sets.precision[prec_idx];
     av2_build_vq_nmv_cost_table(NULL, &fc->ndvc, pb_mv_precision, dv_costs, 1,
                                 &common);
   }

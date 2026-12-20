@@ -23,10 +23,10 @@ extern "C" {
 #endif
 
 #define FEATURE_SIZE_SMS_SPLIT_FAST 6
+#define FEATURE_SIZE_FP_SMS_TERM_NONE 20
 #define FEATURE_SIZE_SMS_SPLIT 17
 #define FEATURE_SIZE_SMS_PRUNE_PART 25
 #define FEATURE_SIZE_SMS_TERM_NONE 28
-#define FEATURE_SIZE_FP_SMS_TERM_NONE 20
 #define FEATURE_SIZE_MAX_MIN_PART_PRED 13
 #define MAX_NUM_CLASSES_MAX_MIN_PART_PRED 4
 
@@ -190,6 +190,22 @@ static INLINE void set_offsets_for_motion_search(const AV2_COMP *const cpi,
   av2_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes, NULL);
 }
 
+// Returns non-zero when any simple-motion-search pruning feature is enabled on
+// the current (non-intra-only) frame with recursive RD partition search. Both
+// the per-SB SMS tree reset in init_encode_rd_sb() and SMS consumers (e.g.
+// partition_et) must agree on this predicate so stale inter-frame SMS flags
+// never leak across superblocks or into subsequent keyframes.
+static AVM_INLINE int av2_use_simple_motion_search(const AV2_COMP *cpi) {
+  const PARTITION_SPEED_FEATURES *const part_sf = &cpi->sf.part_sf;
+  return !frame_is_intra_only(&cpi->common) &&
+         part_sf->partition_search_type == SEARCH_PARTITION &&
+         !cpi->partition_search_skippable_frame &&
+         (part_sf->simple_motion_search_split ||
+          part_sf->simple_motion_search_early_term_none ||
+          part_sf->ml_early_term_after_part_split_level ||
+          part_sf->sms_unified_prune_horz || part_sf->sms_unified_prune_vert);
+}
+
 static INLINE void init_simple_motion_search_mvs(
     SIMPLE_MOTION_DATA_TREE *sms_tree) {
   av2_zero(sms_tree->start_mvs);
@@ -217,6 +233,9 @@ static INLINE void av2_clear_sms_cross_pass_fields(SimpleMotionData *entry) {
   av2_zero(entry->mode_cache);
   entry->has_prev_partition = 0;
   entry->prev_partition = (PARTITION_TYPE)0;
+  entry->has_prev_rd_bound = false;
+  entry->prev_rd_bound_is_found = false;
+  entry->prev_rd_bound = 0;
 }
 
 // Starts a new generation; each entry is cleared lazily on its next access.
@@ -230,13 +249,6 @@ static INLINE void av2_reset_sms_cross_pass_state(
     SimpleMotionDataBufs *data_bufs) {
   ++data_bufs->cur_xgen;
 }
-
-struct PartitionSearchState;
-void av2_gather_erp_rect_features(
-    float *ml_features, AV2_COMP *cpi, MACROBLOCK *x, const TileInfo *tile_info,
-    const PC_TREE *pc_tree,
-    const struct PartitionSearchState *part_search_state, int64_t part_none_rd,
-    const int (*mi_pos_rect)[SUB_PARTITIONS_RECT][2]);
 
 static INLINE int is_full_sb(const CommonModeInfoParams *const mi_params,
                              int mi_row, int mi_col, BLOCK_SIZE sb_size) {

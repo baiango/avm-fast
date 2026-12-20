@@ -10,6 +10,8 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include <string.h>
+
 #include "av2/common/pred_common.h"
 #include "av2/encoder/interp_search.h"
 #include "av2/encoder/model_rd.h"
@@ -17,16 +19,18 @@
 #include "av2/encoder/reconinter_enc.h"
 
 // return mv_diff
+// With match_chroma 0 the chroma BAWP flag (bawp_flag[1]) is not compared.
 static INLINE int is_interp_filter_good_match(
     const INTERPOLATION_FILTER_STATS *st, MB_MODE_INFO *const mi,
-    int skip_level) {
+    int skip_level, int match_chroma) {
   const int is_comp = has_second_ref(mi);
   int i;
 
   for (i = 0; i < 2; ++i) {
     if (st->ref_frames[i] != mi->ref_frame[i]) return INT_MAX;
-    if (st->bawp_flag[i] != mi->bawp_flag[i]) return INT_MAX;
   }
+  if (st->bawp_flag[0] != mi->bawp_flag[0]) return INT_MAX;
+  if (match_chroma && st->bawp_flag[1] != mi->bawp_flag[1]) return INT_MAX;
   if (is_comp && st->cwp_idx != mi->cwp_idx) return INT_MAX;
 
   if (skip_level == 1 && is_comp) {
@@ -103,8 +107,10 @@ static INLINE int same_interp_stats_cand(const INTERP_STATS_CAND *a,
 }
 
 static INLINE int find_interp_filter_in_stats(
-    MB_MODE_INFO *const mbmi, const INTERPOLATION_FILTER_STATS *interp_filter_stats,
-    const uint8_t *ref_index_list, int ref_index_count, int skip_level) {
+    MB_MODE_INFO *const mbmi,
+    const INTERPOLATION_FILTER_STATS *interp_filter_stats,
+    const uint8_t *ref_index_list, int ref_index_count, int skip_level,
+    int match_chroma) {
   // [skip_levels][single or comp]
   const int thr[2][2] = { { 0, 0 }, { 3, 7 } };
   const int is_comp = has_second_ref(mbmi);
@@ -117,7 +123,8 @@ static INLINE int find_interp_filter_in_stats(
   for (int k = 0; k < ref_index_count; ++k) {
     const int j = ref_index_list[k];
     const INTERPOLATION_FILTER_STATS *st = &interp_filter_stats[j];
-    const int mv_diff = is_interp_filter_good_match(st, mbmi, skip_level);
+    const int mv_diff =
+        is_interp_filter_good_match(st, mbmi, skip_level, match_chroma);
     // Exact match is found.
     if (mv_diff == 0) {
       match = j;
@@ -141,6 +148,13 @@ int av2_find_interp_filter_match(
     HandleInterModeArgs *args, MACROBLOCKD *xd) {
   int match_found_idx = -1;
   if (cpi->sf.interp_sf.use_interp_filter && need_search) {
+    if (args->interp_filter_stats_idx == 0) {
+      // Callers need not pre-zero the per-reference index lists.
+      memset(args->interp_filter_stats_by_ref, 0,
+             sizeof(args->interp_filter_stats_by_ref));
+      memset(args->interp_filter_stats_ref_count, 0,
+             sizeof(args->interp_filter_stats_ref_count));
+    }
     const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
     assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
     if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
@@ -148,7 +162,7 @@ int av2_find_interp_filter_match(
           mbmi, args->interp_filter_stats,
           args->interp_filter_stats_by_ref[ref_idx],
           args->interp_filter_stats_ref_count[ref_idx],
-          cpi->sf.interp_sf.use_interp_filter);
+          cpi->sf.interp_sf.use_interp_filter, 1);
     }
   }
 
@@ -659,10 +673,9 @@ int64_t av2_interpolation_filter_search(
     const INTERPOLATION_FILTER_STATS *const twin =
         &args->interp_filter_stats[prev_saved_idx];
     if (same_interp_stats_cand(&args->last_saved_interp_cand, &cand) &&
-        twin->bawp_flag[0] == mbmi->bawp_flag[0] &&
         twin->bawp_flag[1] != mbmi->bawp_flag[1] &&
-        is_interp_filter_good_match(twin, mbmi,
-                                    cpi->sf.interp_sf.use_interp_filter) == 0) {
+        is_interp_filter_good_match(
+            twin, mbmi, cpi->sf.interp_sf.use_interp_filter, 0) == 0) {
       mbmi->interp_fltr = twin->interp_fltr;
       *rd = twin->rd;
       x->pred_sse[ref_frame] = twin->pred_sse;
@@ -847,19 +860,18 @@ int64_t av2_interpolation_filter_search(
   // save search results
   if (cpi->sf.interp_sf.use_interp_filter) {
     assert(match_found_idx == -1);
+    const int idx = args->interp_filter_stats_idx;
     const int ref_idx = COMPACT_INDEX0_NRS(mbmi->ref_frame[0]);
     assert(ref_idx >= 0 && ref_idx < SINGLE_REF_FRAMES);
     if ((unsigned int)ref_idx < SINGLE_REF_FRAMES) {
-      const int idx = args->interp_filter_stats_idx;
       args->interp_filter_stats_idx = save_interp_filter_search_stat(
-          mbmi, *rd, x->pred_sse[ref_frame], args->interp_filter_stats,
-          args->interp_filter_stats_idx,
+          mbmi, *rd, x->pred_sse[ref_frame], args->interp_filter_stats, idx,
           args->interp_filter_stats_by_ref[ref_idx],
           &args->interp_filter_stats_ref_count[ref_idx]);
-      if (args->interp_filter_stats_idx > idx) {
-        args->last_saved_interp_stats_idx = idx;
-        args->last_saved_interp_cand = interp_stats_cand(mbmi);
-      }
+    }
+    if (args->interp_filter_stats_idx > idx) {
+      args->last_saved_interp_stats_idx = idx;
+      args->last_saved_interp_cand = interp_stats_cand(mbmi);
     }
   }
   return 0;

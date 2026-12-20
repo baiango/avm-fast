@@ -35,8 +35,11 @@ static int RENAME(calc_dist)(const int *p1, const int *p2) {
   return dist;
 }
 
-void RENAME_C(av2_calc_indices)(const int *data, const int *centroids,
-                                uint8_t *indices, int n, int k) {
+// Assign each point to its nearest centroid and return the total squared
+// distance of the assignments in one pass.
+static int64_t RENAME(calc_indices_dist)(const int *data, const int *centroids,
+                                         uint8_t *indices, int n, int k) {
+  int64_t total_dist = 0;
   for (int i = 0; i < n; ++i) {
     int min_dist = RENAME(calc_dist)(data + i * AV2_K_MEANS_DIM, centroids);
     indices[i] = 0;
@@ -48,7 +51,14 @@ void RENAME_C(av2_calc_indices)(const int *data, const int *centroids,
         indices[i] = j;
       }
     }
+    total_dist += min_dist;
   }
+  return total_dist;
+}
+
+void RENAME_C(av2_calc_indices)(const int *data, const int *centroids,
+                                uint8_t *indices, int n, int k) {
+  (void)RENAME(calc_indices_dist)(data, centroids, indices, n, k);
 }
 
 static void RENAME(calc_centroids)(const int *data, int *centroids,
@@ -93,13 +103,27 @@ static int64_t RENAME(calc_total_dist)(const int *data, const int *centroids,
   return dist;
 }
 
+// Run the RTCD-dispatched index assignment where a SIMD specialization exists
+// (dim 1); for dim 2 keep the single-pass C assignment and distance.
+static INLINE int64_t RENAME(calc_indices_and_dist)(const int *data,
+                                                    const int *centroids,
+                                                    uint8_t *indices, int n,
+                                                    int k) {
+#if AV2_K_MEANS_DIM == 2
+  return RENAME(calc_indices_dist)(data, centroids, indices, n, k);
+#else
+  RENAME(av2_calc_indices)(data, centroids, indices, n, k);
+  return RENAME(calc_total_dist)(data, centroids, indices, n, k);
+#endif
+}
+
 void RENAME(av2_k_means)(const int *data, int *centroids, uint8_t *indices,
                          int n, int k, int max_itr) {
   int pre_centroids[2 * PALETTE_MAX_SIZE];
   uint8_t pre_indices[MAX_SB_SQUARE];
 
-  RENAME(av2_calc_indices)(data, centroids, indices, n, k);
-  int64_t this_dist = RENAME(calc_total_dist)(data, centroids, indices, n, k);
+  int64_t this_dist =
+      RENAME(calc_indices_and_dist)(data, centroids, indices, n, k);
 
   for (int i = 0; i < max_itr; ++i) {
     const int64_t pre_dist = this_dist;
@@ -108,8 +132,11 @@ void RENAME(av2_k_means)(const int *data, int *centroids, uint8_t *indices,
     memcpy(pre_indices, indices, sizeof(pre_indices[0]) * n);
 
     RENAME(calc_centroids)(data, centroids, indices, n, k);
-    RENAME(av2_calc_indices)(data, centroids, indices, n, k);
-    this_dist = RENAME(calc_total_dist)(data, centroids, indices, n, k);
+    if (!memcmp(centroids, pre_centroids,
+                sizeof(pre_centroids[0]) * k * AV2_K_MEANS_DIM))
+      break;
+    this_dist =
+        RENAME(calc_indices_and_dist)(data, centroids, indices, n, k);
 
     if (this_dist > pre_dist) {
       memcpy(centroids, pre_centroids,
@@ -117,9 +144,6 @@ void RENAME(av2_k_means)(const int *data, int *centroids, uint8_t *indices,
       memcpy(indices, pre_indices, sizeof(pre_indices[0]) * n);
       break;
     }
-    if (!memcmp(centroids, pre_centroids,
-                sizeof(pre_centroids[0]) * k * AV2_K_MEANS_DIM))
-      break;
   }
 }
 

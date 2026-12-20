@@ -29,6 +29,7 @@
 #include "av2/common/bru.h"
 #include "av2/common/reconinter.h"
 
+#include "av2/encoder/bru.h"
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/encode_strategy.h"
 #include "av2/encoder/encodeframe.h"
@@ -36,6 +37,8 @@
 #include "av2/encoder/firstpass.h"
 #include "av2/encoder/gop_structure.h"
 #include "av2/encoder/pass2_strategy.h"
+#include "av2/encoder/scale.h"
+#include "av2/encoder/segmentation.h"
 #include "av2/encoder/temporal_filter.h"
 #include "av2/encoder/tpl_model.h"
 #include "av2/encoder/encoder_utils.h"
@@ -771,6 +774,118 @@ static int get_refresh_frame_flags_subgop_cfg(
   return 1 << refresh_idx;
 }
 
+// In realtime mode with implicit reference mapping and >= 3 DPB slots, retain
+// one DPB slot as a long-term reference refreshed periodically
+// while the remaining slots cycle through the most recent frames.
+static int get_rtc_lt_refresh_idx(
+    AV2_COMP *const cpi, FRAME_UPDATE_TYPE frame_update_type,
+    int cur_disp_order, const RefFrameMapPair ref_frame_map_pairs[REF_FRAMES],
+    int olk_flags_to_keep) {
+  if (!cpi->sf.rt_sf.rtc_use_lt_ref || frame_update_type != LF_UPDATE ||
+      cpi->common.bru.enabled || cpi->rc.lt_ref_disp_order < 0) {
+    return INVALID_IDX;
+  }
+  // Refresh the long-term reference slot every x frames, to be adjusted.
+  const int period =
+      (cpi->common.width * cpi->common.height <= 640 * 480) ? 80 : 32;
+  int lt_idx = INVALID_IDX;
+  int oldest_idx = INVALID_IDX;
+  int oldest_order = INT32_MAX;
+  int newest_idx = INVALID_IDX;
+  int newest_order = INT32_MIN;
+  // Scan the DPB slots to locate:
+  // 1) lt_idx: the slot holding the active long-term reference frame
+  // 2) oldest_idx / newest_idx: the oldest and newest frames among the
+  //    remaining short-term slots.
+  for (int idx = 0; idx < cpi->common.seq_params.ref_frames; ++idx) {
+    const RefFrameMapPair *const pair = &ref_frame_map_pairs[idx];
+    if (pair->ref_frame_for_inference == -1 || pair->ref_frame_restricted)
+      continue;
+    if ((olk_flags_to_keep >> idx) & 1u) continue;
+    if (lt_idx == INVALID_IDX &&
+        pair->disp_order == cpi->rc.lt_ref_disp_order) {
+      lt_idx = idx;
+      continue;
+    }
+    if (pair->disp_order < oldest_order) {
+      oldest_order = pair->disp_order;
+      oldest_idx = idx;
+    }
+    if (pair->disp_order > newest_order) {
+      newest_order = pair->disp_order;
+      newest_idx = idx;
+    }
+  }
+  // If the tracked long-term frame is no longer present in the DPB, fall back
+  // to standard get_refresh_idx().
+  if (lt_idx == INVALID_IDX ||
+      (cpi->is_screen_content_type && oldest_idx == INVALID_IDX)) {
+    return INVALID_IDX;
+  }
+  const int elapsed = cur_disp_order - cpi->rc.lt_ref_disp_order;
+  // On screen content, promote oldest_idx (oldest_order) to become the new LTR
+  // and return lt_idx to receive the current frame so the two short-term DPB
+  // slots continue holding consecutive frames (t - 1 and t) for BRU.
+  const int new_lt_order =
+      cpi->is_screen_content_type ? oldest_order : cur_disp_order;
+  if (cpi->oxcf.rc_cfg.mode == AVM_CBR) {
+    if (cpi->is_screen_content_type &&
+        oldest_order <= cpi->rc.lt_ref_disp_order) {
+      return oldest_idx;
+    }
+    const int lt_q = ref_frame_map_pairs[lt_idx].base_qindex;
+    const int prev_q = cpi->rc.q_1_frame;
+    const int ref_q = cpi->is_screen_content_type
+                          ? ref_frame_map_pairs[oldest_idx].base_qindex
+                          : prev_q;
+    const int avg_q = cpi->rc.avg_frame_qindex[INTER_FRAME];
+    const int max_wait = period + 32;
+    const int bd_shift = cpi->common.seq_params.bit_depth - 8;
+    const bool high_motion =
+        cpi->is_screen_content_type &&
+        cpi->rc.avg_source_sad > ((uint64_t)(64 * 64) << bd_shift);
+    // Avoid promoting oldest_idx to LTR if the remaining short-term slot
+    // (prev_q) has significantly worse Q than oldest_idx (ref_q).
+    const bool oldest_ok = !cpi->is_screen_content_type || prev_q <= ref_q + 8;
+    // Upgrade the LTR early once Q steps down substantially after a keyframe or
+    // slide change.
+    const bool early_upgrade =
+        cpi->is_screen_content_type && elapsed >= 8 && ref_q + 24 < lt_q;
+    // Allow periodic LTR refresh when ref_q is at least as good as avg_q and
+    // either improves/matches lt_q or replaces a stale low-Q static LTR during
+    // sustained high motion.
+    const bool quality_ok =
+        !cpi->rc.high_source_sad && ref_q <= avg_q &&
+        ((high_motion && cpi->rc.frame_source_sad > 0 && lt_q + 24 < avg_q) ||
+         ref_q <= lt_q + 8);
+    if (!cpi->rc.high_source_sad && oldest_ok &&
+        (early_upgrade || (elapsed >= period && quality_ok) ||
+         elapsed >= max_wait)) {
+      cpi->rc.lt_ref_disp_order = new_lt_order;
+      return lt_idx;
+    }
+    // When BRU is off during high motion, keep a higher-quality oldest_idx
+    // short-term slot rather than evicting it on a duplicate or Q-spiked frame.
+    if (high_motion && !cpi->sf.rt_sf.rtc_enable_bru &&
+        newest_idx != INVALID_IDX && newest_idx != oldest_idx &&
+        oldest_order == cur_disp_order - 2) {
+      const int newest_q = ref_frame_map_pairs[newest_idx].base_qindex;
+      if ((cpi->rc.frame_source_sad == 0 && ref_q < newest_q &&
+           lt_q + 24 >= avg_q) ||
+          (ref_q > lt_q + 8 && ref_q + 32 < newest_q)) {
+        return newest_idx;
+      }
+    }
+    return oldest_idx;
+  }
+  if (elapsed >= period && (!cpi->is_screen_content_type ||
+                            oldest_order > cpi->rc.lt_ref_disp_order)) {
+    cpi->rc.lt_ref_disp_order = new_lt_order;
+    return lt_idx;
+  }
+  return oldest_idx;
+}
+
 int av2_get_refresh_frame_flags(
     AV2_COMP *const cpi, const EncodeFrameParams *const frame_params,
     FRAME_UPDATE_TYPE frame_update_type, int gf_index, int cur_disp_order,
@@ -778,6 +893,7 @@ int av2_get_refresh_frame_flags(
   // Shown key-frames overwrite all reference slots
   if (av2_is_shown_keyframe(cpi, frame_params->frame_type) &&
       cpi->common.seq_params.max_mlayer_id == 0 && !cpi->no_show_fwd_kf) {
+    cpi->rc.lt_ref_disp_order = cur_disp_order;
     return (1 << cpi->common.seq_params.ref_frames) - 1;
   }
 
@@ -912,6 +1028,13 @@ int av2_get_refresh_frame_flags(
     return 1 << free_fb_index;
   }
 
+  const int lt_refresh_idx =
+      get_rtc_lt_refresh_idx(cpi, frame_update_type, cur_disp_order,
+                             ref_frame_map_pairs, olk_flags_to_keep);
+  if (lt_refresh_idx != INVALID_IDX) {
+    return 1 << lt_refresh_idx;
+  }
+
   const int update_arf = frame_update_type == ARF_UPDATE;
   const int refresh_idx = get_refresh_idx(
       update_arf, -1, cur_disp_order, cpi->oxcf.kf_cfg.sframe_type,
@@ -1029,8 +1152,21 @@ static int denoise_and_encode(AV2_COMP *const cpi, uint8_t *const dest,
   if (apply_filtering) {
     // TODO(bohanli): figure out why we need frame_type in cm here.
     cm->current_frame.frame_type = frame_params->frame_type;
+    int tf_resize_denom_h = SCALE_NUMERATOR;
+    uint8_t tf_resize_denom_v = SCALE_NUMERATOR;
+    if (is_dynamic_resize_mode(oxcf->resize_cfg.resize_mode)) {
+      const FRAME_UPDATE_TYPE ut = gf_group->update_type[gf_group->index];
+      const int is_unfiltered_intnl_arf =
+          (ut == INTNL_ARF_UPDATE) &&
+          !(arf_src_index >= (gf_group->is_user_specified ? 5 : 7));
+      if (!is_unfiltered_intnl_arf) {
+        tf_resize_denom_h = av2_predecide_dynamic_tf_resize_denom(
+            cpi, frame_input, frame_params, &tf_resize_denom_v);
+      }
+    }
     const int code_arf =
-        av2_temporal_filter(cpi, arf_src_index, &show_existing_alt_ref);
+        av2_temporal_filter(cpi, arf_src_index, &show_existing_alt_ref,
+                            tf_resize_denom_h, tf_resize_denom_v);
 
     cm->implicit_output_picture = cm->allow_direct_use;
     if (cpi->oxcf.ref_frm_cfg.add_sef_for_hidden_frames) {
@@ -1086,8 +1222,12 @@ static int denoise_and_encode(AV2_COMP *const cpi, uint8_t *const dest,
     return AVM_CODEC_ERROR;
   }
 
-  // Set frame_input source to true source for psnr calculation.
-  if (apply_filtering && is_psnr_calc_enabled(cpi)) {
+  // Set frame_input source to true source for psnr and VMAF curve calculation.
+  bool restore_true_source = is_psnr_calc_enabled(cpi);
+#if CONFIG_TUNE_VMAF
+  restore_true_source |= is_vmaf_tuning_mode(cpi->oxcf.tune_cfg.tuning);
+#endif
+  if (apply_filtering && restore_true_source) {
     cpi->source = av2_scale_if_required(cm, source_buffer, &cpi->scaled_source,
                                         cm->features.interp_filter, 0, false);
     cpi->unscaled_source = source_buffer;
@@ -1251,7 +1391,8 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
 
   if (has_no_stats_stage(cpi)) {
     if (cpi->oxcf.gf_cfg.lag_in_frames == 0 && cpi->oxcf.mode == REALTIME) {
-      av2_get_one_pass_rt_params(cpi, &frame_params.frame_type, *frame_flags);
+      av2_get_one_pass_rt_params(cpi, &frame_params.frame_type, &frame_input,
+                                 *frame_flags);
       frame_update_type = get_frame_update_type(gf_group);
     } else {
       if (*frame_flags & FRAMEFLAGS_KEY) {
@@ -1327,6 +1468,8 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
   cm->current_frame.order_hint = cur_frame_disp;
   cm->current_frame.display_order_hint = cur_frame_disp;
   cm->current_frame.display_order_hint_restricted = cur_frame_disp;
+  av2_update_rt_bru_lookahead_disp_order(cpi, source, frame_params.frame_type,
+                                         cur_frame_disp);
   cm->current_frame.pyramid_level = get_true_pyr_level(
       cpi->gf_group.layer_depth[cpi->gf_group.index],
       cm->current_frame.frame_type == KEY_FRAME, cpi->gf_group.max_layer_depth,
@@ -1393,9 +1536,17 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
   if (!is_stat_generation_stage(cpi)) {
     cm->current_frame.frame_type = frame_params.frame_type;
     // get last frame idx as bru frame
-    cm->bru.enabled = cpi->oxcf.tool_cfg.enable_bru > 0 &&
-                      (frame_params.frame_type == INTER_FRAME);
+    cm->bru.enabled =
+        cpi->oxcf.tool_cfg.enable_bru > 0 &&
+        (cpi->oxcf.mode != REALTIME || cpi->sf.rt_sf.rtc_enable_bru) &&
+        (frame_params.frame_type == INTER_FRAME);
     cm->bru.frame_inactive_flag = 0;
+    int cbr_bru_slot = -1;
+    if (cm->bru.enabled && cpi->sf.rt_sf.rtc_enable_bru) {
+      cbr_bru_slot = av2_find_rtc_cbr_bru_slot(cpi, &frame_input,
+                                               bru_ref_source, cur_frame_disp);
+      if (cbr_bru_slot < 0) cm->bru.enabled = 0;
+    }
     if (cm->bru.enabled) {
       int n_future = 0;
       for (int i = 0; i < REF_FRAMES; i++) {
@@ -1416,8 +1567,13 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
     }
     if (cm->bru.enabled && frame_input.bru_ref_source != NULL &&
         !frame_is_intra_only(&cpi->common)) {
-      active_region_detection(cpi, frame_input.source,
-                              frame_input.bru_ref_source);
+      if (cpi->sf.rt_sf.rtc_enable_bru) {
+        av2_detect_cbr_bru_regions(cpi, frame_input.source,
+                                   frame_input.bru_ref_source, cbr_bru_slot);
+      } else {
+        active_region_detection(cpi, frame_input.source,
+                                frame_input.bru_ref_source);
+      }
       //  disable bru if
       //  1. too many active regions
       //  2. active ratio too large > 50%
@@ -1431,12 +1587,17 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
       if (cm->bru.blocks_skipped == 0) {
         cm->bru.enabled = 0;
         cm->bru.update_ref_idx = -1;
+        cm->bru.explicit_ref_idx = -1;
       }
       cm->bru.frame_inactive_flag =
           (cm->bru.blocks_skipped == cm->bru.total_units);
     } else {
       cm->bru.enabled = 0;
       cm->bru.update_ref_idx = -1;
+      if (cm->seq_params.enable_bru > 0 || cpi->sf.rt_sf.rtc_enable_bru) {
+        cm->bru.blocks_skipped = 0;
+        cm->bru.explicit_ref_idx = -1;
+      }
     }
     // clean up active sb queue if any left over
     // it may happen if encoder decide not using BRU for lots of active sbs
@@ -1447,6 +1608,7 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
       // so no global cleanup needed here
     } else {
       cm->features.tip_frame_mode = TIP_FRAME_DISABLED;
+      av2_disable_rtc_bru_segmentation(cpi);
     }
     if (cm->seq_params.enable_explicit_ref_frame_map || frame_is_sframe(cm)) {
       av2_get_ref_frames_enc(cpi, cur_frame_disp, cm->ref_frame_map_pairs);
@@ -1500,6 +1662,11 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
     // max-reference-frames.
     frame_params.ref_frame_flags =
         (1 << cpi->common.ref_frames_info.num_total_refs) - 1;
+    if (cpi->sf.rt_sf.rtc_enable_bru && cm->bru.enabled &&
+        !cm->bru.frame_inactive_flag && cm->bru.update_ref_idx >= 0 &&
+        cm->bru.update_ref_idx < INTER_REFS_PER_FRAME) {
+      frame_params.ref_frame_flags &= ~(1 << cm->bru.update_ref_idx);
+    }
 
     frame_params.order_offset = gf_group->arf_src_offset[gf_group->index];
 
@@ -1631,8 +1798,8 @@ int av2_encode_strategy(AV2_COMP *const cpi, size_t *const size,
 
 #if CONFIG_TUNE_VMAF
   if (!is_stat_generation_stage(cpi) &&
-      (oxcf->tune_cfg.tuning >= AVM_TUNE_VMAF_WITH_PREPROCESSING &&
-       oxcf->tune_cfg.tuning <= AVM_TUNE_VMAF_NEG_MAX_GAIN)) {
+      is_vmaf_tuning_mode(oxcf->tune_cfg.tuning) && frame_results.size > 0 &&
+      !cm->show_existing_frame) {
     av2_update_vmaf_curve(cpi);
   }
 #endif

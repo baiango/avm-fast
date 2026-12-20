@@ -88,7 +88,7 @@ void av2_setup_qmatrix(const CommonQuantParams *quant_params,
 
 void av2_xform_dc_only(MACROBLOCK *x, int plane, int block,
                        TxfmParam *txfm_param, int64_t per_px_mean);
-void av2_xform_quant(const int use_tcq_deadzone_boost, const AV2_COMMON *cm,
+void av2_xform_quant(const int use_deadzone_boost, const AV2_COMMON *cm,
                      MACROBLOCK *x, int plane, int block, int blk_row,
                      int blk_col, BLOCK_SIZE plane_bsize, TxfmParam *txfm_param,
                      QUANT_PARAM *qparam);
@@ -103,7 +103,7 @@ void forward_cross_chroma_transform(MACROBLOCK *x, int block, TX_SIZE tx_size,
 // This function sets the first position index in a TU.
 void set_bob(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
              PRIMARY_TX_TYPE primary_tx_type);
-void av2_quant(const int use_tcq_deadzone_boost, MACROBLOCK *x, int plane,
+void av2_quant(const int use_deadzone_boost, MACROBLOCK *x, int plane,
                int block, TxfmParam *txfm_param, QUANT_PARAM *qparam);
 
 int av2_optimize_fsc(const struct AV2_COMP *cpi, MACROBLOCK *mb, int plane,
@@ -113,7 +113,7 @@ int av2_optimize_fsc(const struct AV2_COMP *cpi, MACROBLOCK *mb, int plane,
 int av2_optimize_b(const struct AV2_COMP *cpi, MACROBLOCK *mb, int plane,
                    int block, TX_SIZE tx_size, TX_TYPE tx_type,
                    CctxType cctx_type, const TXB_CTX *const txb_ctx,
-                   int *rate_cost);
+                   int *rate_cost, bool delay_trellis_start_pos);
 // This function tunes the coefficients when trellis quantization is off.
 void parity_hiding_trellis_off(const struct AV2_COMP *cpi, MACROBLOCK *mb,
                                const int plane_type, int block, TX_SIZE tx_size,

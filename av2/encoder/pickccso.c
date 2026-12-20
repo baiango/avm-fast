@@ -28,10 +28,15 @@
 #include "avm/avm_integer.h"
 #include "avm_ports/system_state.h"
 #include "av2/common/av2_common_int.h"
+#include "av2/common/quant_common.h"
 #include "av2/common/reconinter.h"
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/ethread.h"
 #include "av2/encoder/pickccso.h"
 #include "av2/encoder/lfmt.h"
+
+// log2 of CCSO_BAND_NUM, the finest band count of the band-offset-only search.
+#define CCSO_BO_FINE_BAND_LOG2 6
 
 const int ccso_offset[8] = { -10, -7, -3, -1, 0, 1, 3, 7 };
 const int ccso_scale[4] = { 1, 2, 3, 4 };
@@ -209,6 +214,75 @@ static void ccso_prof_report(void) {
     avm_usec_timer_mark(&var);                                 \
     g_ccso_prof.field += (double)avm_usec_timer_elapsed(&var); \
   }
+
+#define CCSO_RANKED_PARAM_SIZE 221
+#define CCSO_RANKED_PARAM_SETS 3
+// The ccso search parameters in the descending order of importance (greedy
+// ranking of the marginal gain per iteration, never-winning passes last).
+// Built based on empirical stats. An entry is stored in 9 bits:
+//   bit 8: bo_only, bits 7-6: scale_idx, bits 5-3: ext_filter_support,
+//   bits 2-1: quant_idx, bit 0: edge_clf
+static const uint16_t
+    ccso_ranked_params_lut[CCSO_RANKED_PARAM_SETS][CCSO_RANKED_PARAM_SIZE] = {
+      // base_qindex < 135
+      {
+          24,  32,  12,  4,   2,   144, 50,  256, 52,  20,  28,  10,  42,  68,
+          34,  0,   14,  44,  8,   152, 18,  36,  48,  208, 74,  54,  40,  26,
+          6,   66,  16,  132, 96,  320, 76,  84,  216, 108, 92,  224, 22,  43,
+          192, 106, 146, 112, 90,  64,  448, 49,  82,  140, 138, 1,   160, 154,
+          72,  41,  102, 86,  30,  3,   38,  114, 13,  35,  11,  110, 70,  78,
+          130, 88,  98,  51,  100, 37,  19,  46,  162, 80,  198, 176, 240, 5,
+          27,  33,  128, 9,   118, 25,  45,  94,  136, 156, 104, 204, 202, 21,
+          384, 17,  29,  168, 193, 53,  148, 170, 116, 222, 71,  200, 178, 194,
+          206, 134, 111, 67,  234, 225, 65,  207, 97,  107, 158, 195, 172, 179,
+          131, 210, 142, 73,  69,  163, 232, 89,  79,  99,  95,  147, 150, 227,
+          103, 119, 157, 139, 243, 238, 117, 164, 205, 85,  153, 196, 247, 182,
+          115, 211, 242, 212, 166, 218, 159, 237, 105, 219, 83,  77,  180, 135,
+          239, 165, 75,  129, 183, 181, 93,  109, 171, 245, 81,  87,  113, 177,
+          143, 220, 149, 174, 101, 215, 223, 91,  133, 137, 141, 145, 151, 155,
+          161, 167, 169, 173, 175, 197, 199, 201, 203, 209, 213, 214, 217, 221,
+          226, 228, 229, 230, 231, 233, 235, 236, 241, 244, 246,
+      },
+      // 135 <= base_qindex < 185
+      {
+          32,  90,  2,   256, 98,  128, 34,  74,  24,  170, 52,  0,   42,  320,
+          82,  10,  12,  36,  192, 18,  178, 14,  44,  131, 28,  130, 160, 138,
+          48,  448, 106, 35,  26,  66,  384, 152, 6,   162, 40,  210, 20,  8,
+          50,  100, 144, 16,  114, 3,   104, 146, 4,   136, 154, 84,  68,  1,
+          51,  54,  92,  161, 43,  168, 22,  228, 224, 176, 129, 96,  99,  216,
+          155, 132, 46,  72,  38,  78,  234, 208, 64,  244, 153, 226, 19,  108,
+          232, 41,  80,  156, 179, 112, 147, 119, 11,  5,   164, 169, 140, 21,
+          49,  88,  30,  9,   225, 97,  45,  27,  33,  29,  137, 177, 17,  194,
+          240, 148, 89,  116, 202, 76,  117, 53,  139, 209, 200, 173, 103, 37,
+          111, 214, 149, 101, 109, 163, 86,  25,  204, 83,  13,  107, 77,  242,
+          70,  172, 81,  110, 245, 233, 65,  118, 165, 236, 171, 75,  212, 145,
+          235, 67,  229, 157, 230, 196, 201, 220, 91,  158, 180, 133, 218, 102,
+          246, 237, 73,  134, 174, 150, 94,  113, 115, 243, 69,  166, 181, 87,
+          195, 93,  241, 231, 105, 71,  217, 203, 85,  141, 79,  95,  135, 142,
+          143, 151, 159, 167, 175, 182, 183, 193, 197, 198, 199, 205, 206, 207,
+          211, 213, 215, 219, 221, 222, 223, 227, 238, 239, 247,
+      },
+      // base_qindex >= 185
+      {
+          162, 256, 130, 448, 154, 34,  320, 178, 2,   160, 42,  384, 170, 147,
+          128, 18,  138, 24,  131, 146, 152, 27,  40,  224, 19,  0,   144, 179,
+          32,  3,   168, 176, 225, 161, 16,  50,  22,  35,  74,  6,   98,  192,
+          10,  155, 43,  108, 163, 66,  99,  51,  26,  106, 200, 114, 30,  48,
+          82,  83,  112, 171, 44,  208, 54,  240, 1,   90,  11,  226, 36,  136,
+          14,  216, 139, 243, 20,  28,  64,  148, 109, 96,  33,  38,  145, 46,
+          76,  137, 52,  193, 104, 91,  9,   129, 4,   196, 77,  88,  41,  195,
+          236, 107, 84,  25,  78,  235, 5,   49,  72,  201, 242, 232, 8,   37,
+          13,  228, 68,  17,  153, 67,  53,  241, 12,  177, 89,  181, 100, 211,
+          73,  85,  209, 75,  45,  80,  164, 116, 92,  21,  233, 132, 69,  169,
+          210, 97,  115, 81,  65,  141, 111, 119, 180, 70,  93,  29,  156, 173,
+          149, 194, 203, 157, 234, 165, 174, 117, 227, 101, 205, 218, 229, 79,
+          71,  86,  87,  94,  95,  102, 103, 105, 110, 113, 118, 133, 134, 135,
+          140, 142, 143, 150, 151, 158, 159, 166, 167, 172, 175, 182, 183, 197,
+          198, 199, 202, 204, 206, 207, 212, 213, 214, 215, 217, 219, 220, 221,
+          222, 223, 230, 231, 237, 238, 239, 244, 245, 246, 247,
+      },
+    };
+
 
 static INLINE bool reuse_ccso_class_info(const AV2_COMMON *cm) {
   return !cm->bru.enabled;
@@ -574,9 +648,105 @@ static void ccso_derive_src_info_rows(void *argp, int worker, int nthreads) {
   }
 }
 
+// The passes of the CCSO search over the samples of the plane. Each pass
+// visits the filter units row by row; ccso_run_rows runs a pass on all the
+// rows, with the worker threads when there are several. The passes that
+// select the filter from the accumulated statistics are not row based and
+// stay on the calling thread.
+enum {
+  CCSO_JOB_SRC_INFO,      // ccso_derive_src_info
+  CCSO_JOB_CLASS_ERR,     // ccso_accumulate_class_err
+  CCSO_JOB_CLASS_ERR_BO,  // ccso_accumulate_class_err_bo
+  CCSO_JOB_FILTER,        // copy, filter and compute the distortion of the rows
+  CCSO_JOB_DISTORTION,    // compute the distortion of rec16
+};
+
+static uint64_t ccso_run_rows(const AV2_COMMON *cm, CcsoCtx *ctx,
+                              MACROBLOCKD *xd, int job_type, uint8_t shift_bits,
+                              const int8_t *filter_offset,
+                              const uint16_t *rec16, uint64_t *distortion_buf);
+
+/* Derive CCSO filter support information for the filter unit rows
+ * [row_start, row_end) */
+static void ccso_derive_src_info(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                 MACROBLOCKD *xd, int row_start, int row_end) {
+  CcsoCtxCommon *s = &ctx->ccso_cm;
+  uint8_t *src_cls0 = ctx->src_cls0;
+  uint8_t *src_cls1 = ctx->src_cls1;
+  const uint16_t qstep = quant_sz[ctx->scale_idx][ctx->quant_idx];
+  const uint8_t filter_sup = ctx->ext_filter_support;
+  const int edge_clf = ctx->edge_clf;
+  const int ccso_stride = ctx->ccso_stride;
+  const int ccso_stride_ext = ctx->ccso_stride_ext;
+  const int pic_height = xd->plane[s->plane].dst.height;
+  const int pic_width = xd->plane[s->plane].dst.width;
+  const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
+  const int y_uv_vscale = xd->plane[s->plane].subsampling_y;
+  const uint16_t *src_y = s->ext_rec_y;
+  const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int blk_log2_x = s->log2_filter_unit_size_x;
+  const int blk_size_y = 1 << blk_log2_y;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
+  const int unit_size_x = 1 << unit_log2_x;
+  const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
+  const int unit_size_y = 1 << unit_log2_y;
+  const int neg_qstep = qstep * -1;
+  const int y_begin = row_start << blk_log2_y;
+  const int y_limit = AVMMIN(row_end << blk_log2_y, pic_height);
+  int src_loc[2];
+
+  derive_ccso_sample_pos(src_loc, ccso_stride_ext, filter_sup);
+  src_y += CCSO_PADDING_SIZE * ccso_stride_ext + CCSO_PADDING_SIZE;
+  src_y += (ccso_stride_ext << (blk_log2_y + y_uv_vscale)) * row_start;
+  src_cls0 += (ccso_stride << (blk_log2_y + y_uv_vscale)) * row_start;
+  src_cls1 += (ccso_stride << (blk_log2_y + y_uv_vscale)) * row_start;
+  for (int y = y_begin; y < y_limit; y += blk_size_y) {
+    for (int x = 0; x < pic_width; x += blk_size_x) {
+      // check BRU skip in entire CCSO FU, this means no signal needed
+      if (bru_is_fu_skipped_mbmi(cm, x >> (MI_SIZE_LOG2 - y_uv_hscale),
+                                 y >> (MI_SIZE_LOG2 - y_uv_vscale),
+                                 blk_size_x >> (MI_SIZE_LOG2 - y_uv_hscale),
+                                 blk_size_y >> (MI_SIZE_LOG2 - y_uv_vscale))) {
+        continue;
+      }
+      // reset begining of FSU
+      const uint16_t *src_y_unit = src_y;
+      uint8_t *src_unit_0 = src_cls0;
+      uint8_t *src_unit_1 = src_cls1;
+      const int y_end = AVMMIN(pic_height - y, blk_size_y);
+      const int x_end = AVMMIN(pic_width - x, blk_size_x);
+      for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
+        for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
+          const int mbmi_idx = get_mi_grid_idx(
+              &cm->mi_params, (y + unit_y) >> (MI_SIZE_LOG2 - y_uv_vscale),
+              (x + unit_x) >> (MI_SIZE_LOG2 - y_uv_hscale));
+          if (cm->bru.enabled &&
+              cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
+                  BRU_ACTIVE_SB) {
+            continue;
+          }
+          ccso_derive_src_block(src_y_unit, src_unit_0, src_unit_1,
+                                ccso_stride_ext, ccso_stride, x + unit_x,
+                                y + unit_y, pic_width, pic_height, y_uv_hscale,
+                                y_uv_vscale, qstep, neg_qstep, src_loc,
+                                unit_size_x, unit_size_y, edge_clf);
+        }
+        // progress FPU
+        src_y_unit += (ccso_stride_ext << (unit_log2_y + y_uv_vscale));
+        src_unit_0 += (ccso_stride << (unit_log2_y + y_uv_vscale));
+        src_unit_1 += (ccso_stride << (unit_log2_y + y_uv_vscale));
+      }
+    }
+    src_y += (ccso_stride_ext << (blk_log2_y + y_uv_vscale));
+    src_cls0 += (ccso_stride << (blk_log2_y + y_uv_vscale));
+    src_cls1 += (ccso_stride << (blk_log2_y + y_uv_vscale));
+  }
+}
+
 /* Derive CCSO filter support information */
-static void ccso_derive_src_info(AV2_COMMON *cm, CcsoCtx *ctx,
-                                 MACROBLOCKD *xd) {
+static void ccso_derive_src_info_lfmt(AV2_COMMON *cm, CcsoCtx *ctx,
+                                      MACROBLOCKD *xd) {
   CCSO_PROF_START(pt);
   g_ccso_prof.plain_calls++;
   ccso_lfmt_init(ctx);
@@ -659,6 +829,129 @@ static INLINE void ccso_class_acc_add_row(
   }
 }
 
+/* Accumulate the residual between original and reconstructed sample for
+ * each entry of the LUT over the filter unit rows [row_start, row_end) */
+static void ccso_accumulate_class_err(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                      MACROBLOCKD *xd, int row_start,
+                                      int row_end) {
+  CcsoCtxCommon *s = &ctx->ccso_cm;
+  const uint8_t shift_bits = ctx->shift_bits;
+  const uint8_t *src_cls0 = ctx->src_cls0;
+  const uint8_t *src_cls1 = ctx->src_cls1;
+  const int pic_height = xd->plane[s->plane].dst.height;
+  const int pic_width = xd->plane[s->plane].dst.width;
+  const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
+  const int y_uv_vscale = xd->plane[s->plane].subsampling_y;
+  const uint16_t *src_y = s->ext_rec_y;
+  const uint16_t *ref = s->org_uv;
+  const uint16_t *dst = s->rec_uv;
+  const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int blk_log2_x = s->log2_filter_unit_size_x;
+  const int blk_size_y = 1 << blk_log2_y;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int scaled_ext_stride = (ctx->ccso_stride_ext << y_uv_vscale);
+  const int scaled_stride = (ctx->ccso_stride << y_uv_vscale);
+  const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
+  const int unit_size_x = 1 << unit_log2_x;
+  const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
+  const int unit_size_y = 1 << unit_log2_y;
+  const int fb_cols = (pic_width + blk_size_x - 1) >> blk_log2_x;
+  const int y_begin = row_start << blk_log2_y;
+  const int y_limit = AVMMIN(row_end << blk_log2_y, pic_height);
+  // Accumulator entry of a sample: (class 0, class 1, band).
+  const int band_log2 = cm->seq_params.bit_depth - shift_bits;
+  const int num_entries = (CCSO_INPUT_INTERVAL * CCSO_INPUT_INTERVAL)
+                          << band_log2;
+  CcsoClassAcc acc;
+  assert(band_log2 >= 0 && num_entries <= CCSO_CLASS_STATS_ENTRIES);
+
+  src_y += CCSO_PADDING_SIZE * ctx->ccso_stride_ext + CCSO_PADDING_SIZE;
+  ref += (ctx->ccso_stride << blk_log2_y) * row_start;
+  dst += (ctx->ccso_stride << blk_log2_y) * row_start;
+  src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale)) * row_start;
+  src_cls0 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale)) * row_start;
+  src_cls1 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale)) * row_start;
+  for (int y = y_begin; y < y_limit; y += blk_size_y) {
+    for (int x = 0; x < pic_width; x += blk_size_x) {
+      // Row major index of the filter unit, as the frame wide loop counted
+      // them.
+      const int fb_idx = (y >> blk_log2_y) * fb_cols + (x >> blk_log2_x);
+      if (cm->bru.enabled && !ctx->filter_control[fb_idx]) {
+        continue;  // FSU skip
+      }
+      const int y_end = AVMMIN(pic_height - y, blk_size_y);
+      const int x_end = AVMMIN(pic_width - x, blk_size_x);
+      // reset temp pointers for sbs
+      const uint16_t *ref_unit = ref;
+      const uint16_t *dst_unit = dst;
+      const uint16_t *src_y_unit = src_y;
+      const uint8_t *src_unit0 = src_cls0;
+      const uint8_t *src_unit1 = src_cls1;
+      ccso_class_acc_reset(acc, num_entries);
+      for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
+        for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
+          const int y_end_unit = AVMMIN(pic_height - y - unit_y, unit_size_y);
+          const int x_end_unit = AVMMIN(pic_width - x - unit_x, unit_size_x);
+          // FPU skip
+          const int mbmi_idx = get_mi_grid_idx(
+              &cm->mi_params, (y + unit_y) >> (MI_SIZE_LOG2 - y_uv_vscale),
+              (x + unit_x) >> (MI_SIZE_LOG2 - y_uv_hscale));
+          if (cm->bru.enabled &&
+              cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
+                  BRU_ACTIVE_SB) {
+            continue;
+          }
+          const int x_unit = x + unit_x;
+          const int x_luma = x_unit << y_uv_hscale;
+          for (int y_start = 0; y_start < y_end_unit; y_start++) {
+            const uint16_t *const org = ref_unit + x_unit;
+            const uint16_t *const rec = dst_unit + x_unit;
+            const uint16_t *const luma = src_y_unit + x_luma;
+            const uint8_t *const cls0 = src_unit0 + x_luma;
+            const uint8_t *const cls1 = src_unit1 + x_luma;
+            ccso_class_acc_add_row(acc, org, rec, luma, cls0, cls1, x_end_unit,
+                                   y_uv_hscale, band_log2, shift_bits);
+            ref_unit += ctx->ccso_stride;
+            dst_unit += ctx->ccso_stride;
+            src_y_unit +=
+                scaled_ext_stride;  // scaled means already done + y_uv_vscale
+            src_unit0 += scaled_stride;
+            src_unit1 += scaled_stride;
+          }
+          ref_unit -= ctx->ccso_stride * y_end_unit;
+          dst_unit -= ctx->ccso_stride * y_end_unit;
+          src_y_unit -= scaled_ext_stride * y_end_unit;
+          src_unit0 -= scaled_stride * y_end_unit;
+          src_unit1 -= scaled_stride * y_end_unit;
+        }
+        // move to next unit (sb) row
+        ref_unit += unit_size_y * ctx->ccso_stride;
+        dst_unit += unit_size_y * ctx->ccso_stride;
+        src_y_unit += scaled_ext_stride * unit_size_y;
+        src_unit0 += scaled_stride * unit_size_y;
+        src_unit1 += scaled_stride * unit_size_y;
+      }
+      // Add the statistics of the filter unit to the frame arrays.
+      for (int entry = 0; entry < num_entries; entry++) {
+        int err, cnt;
+        ccso_class_acc_get(acc, entry, &err, &cnt);
+        if (cnt == 0) continue;
+        const int cls = entry >> band_log2;
+        const int d0 = cls / CCSO_INPUT_INTERVAL;
+        const int d1 = cls % CCSO_INPUT_INTERVAL;
+        const int band_num = entry & ((1 << band_log2) - 1);
+        ctx->total_class_err[d0][d1][band_num][fb_idx] += err;
+        ctx->total_class_cnt[d0][d1][band_num][fb_idx] += cnt;
+      }
+    }
+    ref += (ctx->ccso_stride << blk_log2_y);
+    dst += (ctx->ccso_stride << blk_log2_y);
+    src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale));
+    src_cls0 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale));
+    src_cls1 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale));
+  }
+}
+
 /* Compute the aggregated residual between original and reconstructed sample for
  * each entry of the LUT */
 static void ccso_pre_compute_class_err(const AV2_COMMON *cm, CcsoCtx *ctx,
@@ -706,110 +999,7 @@ static void ccso_pre_compute_class_err(const AV2_COMMON *cm, CcsoCtx *ctx,
     return;
   }
 
-  uint8_t *src_cls0 = ctx->src_cls0;
-  uint8_t *src_cls1 = ctx->src_cls1;
-  const int pic_height = xd->plane[s->plane].dst.height;
-  const int pic_width = xd->plane[s->plane].dst.width;
-  const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
-  const int y_uv_vscale = xd->plane[s->plane].subsampling_y;
-  const uint16_t *src_y = s->ext_rec_y;
-  const uint16_t *ref = s->org_uv;
-  const uint16_t *dst = s->rec_uv;
-  const int blk_log2_y = s->log2_filter_unit_size_y;
-  const int blk_log2_x = s->log2_filter_unit_size_x;
-  const int blk_size_y = 1 << blk_log2_y;
-  const int blk_size_x = 1 << blk_log2_x;
-  const int scaled_ext_stride = (ctx->ccso_stride_ext << y_uv_vscale);
-  const int scaled_stride = (ctx->ccso_stride << y_uv_vscale);
-  const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
-  const int unit_size_x = 1 << unit_log2_x;
-  const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
-  const int unit_size_y = 1 << unit_log2_y;
-  int fb_idx = 0;
-  // Accumulator entry of a sample: (class 0, class 1, band).
-  const int band_log2 = cm->seq_params.bit_depth - shift_bits;
-  const int num_entries = (CCSO_INPUT_INTERVAL * CCSO_INPUT_INTERVAL)
-                          << band_log2;
-  CcsoClassAcc acc;
-  assert(band_log2 >= 0 && num_entries <= CCSO_CLASS_STATS_ENTRIES);
-
-  src_y += CCSO_PADDING_SIZE * ctx->ccso_stride_ext + CCSO_PADDING_SIZE;
-  for (int y = 0; y < pic_height; y += blk_size_y) {
-    for (int x = 0; x < pic_width; x += blk_size_x) {
-      fb_idx++;
-      if (cm->bru.enabled && !ctx->filter_control[fb_idx - 1]) {
-        continue;  // FSU skip
-      }
-      const int y_end = AVMMIN(pic_height - y, blk_size_y);
-      const int x_end = AVMMIN(pic_width - x, blk_size_x);
-      // reset temp pointers for sbs
-      const uint16_t *ref_unit = ref;
-      const uint16_t *dst_unit = dst;
-      const uint16_t *src_y_unit = src_y;
-      const uint8_t *src_unit0 = src_cls0;
-      const uint8_t *src_unit1 = src_cls1;
-      ccso_class_acc_reset(acc, num_entries);
-      for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
-        for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
-          const int y_end_unit = AVMMIN(pic_height - y - unit_y, unit_size_y);
-          const int x_end_unit = AVMMIN(pic_width - x - unit_x, unit_size_x);
-          // FPU skip
-          const int mbmi_idx = get_mi_grid_idx(
-              &cm->mi_params, (y + unit_y) >> (MI_SIZE_LOG2 - y_uv_vscale),
-              (x + unit_x) >> (MI_SIZE_LOG2 - y_uv_hscale));
-          if (cm->bru.enabled &&
-              cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
-                  BRU_ACTIVE_SB) {
-            continue;
-          }
-          const int x_unit = x + unit_x;
-          const int x_luma = x_unit << y_uv_hscale;
-          for (int y_start = 0; y_start < y_end_unit; y_start++) {
-            const uint16_t *const org = ref_unit + x_unit;
-            const uint16_t *const rec = dst_unit + x_unit;
-            const uint16_t *const luma = src_y_unit + x_luma;
-            const uint8_t *const cls0 = src_unit0 + x_luma;
-            const uint8_t *const cls1 = src_unit1 + x_luma;
-            ccso_class_acc_add_row(acc, org, rec, luma, cls0, cls1, x_end_unit,
-                                   y_uv_hscale, band_log2, shift_bits);
-            ref_unit += ctx->ccso_stride;
-            dst_unit += ctx->ccso_stride;
-            src_y_unit += scaled_ext_stride;
-            src_unit0 += scaled_stride;
-            src_unit1 += scaled_stride;
-          }
-          ref_unit -= ctx->ccso_stride * y_end_unit;
-          dst_unit -= ctx->ccso_stride * y_end_unit;
-          src_y_unit -= scaled_ext_stride * y_end_unit;
-          src_unit0 -= scaled_stride * y_end_unit;
-          src_unit1 -= scaled_stride * y_end_unit;
-        }
-        // move to next unit (sb) row
-        ref_unit += unit_size_y * ctx->ccso_stride;
-        dst_unit += unit_size_y * ctx->ccso_stride;
-        src_y_unit += scaled_ext_stride * unit_size_y;
-        src_unit0 += scaled_stride * unit_size_y;
-        src_unit1 += scaled_stride * unit_size_y;
-      }
-      // Add the statistics of the filter unit to the frame arrays.
-      for (int entry = 0; entry < num_entries; entry++) {
-        int err, cnt;
-        ccso_class_acc_get(acc, entry, &err, &cnt);
-        if (cnt == 0) continue;
-        const int cls = entry >> band_log2;
-        const int d0 = cls / CCSO_INPUT_INTERVAL;
-        const int d1 = cls % CCSO_INPUT_INTERVAL;
-        const int band_num = entry & ((1 << band_log2) - 1);
-        ctx->total_class_err[d0][d1][band_num][fb_idx - 1] += err;
-        ctx->total_class_cnt[d0][d1][band_num][fb_idx - 1] += cnt;
-      }
-    }
-    ref += (ctx->ccso_stride << blk_log2_y);
-    dst += (ctx->ccso_stride << blk_log2_y);
-    src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale));
-    src_cls0 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale));
-    src_cls1 += (ctx->ccso_stride << (blk_log2_y + y_uv_vscale));
-  }
+  ccso_run_rows(cm, ctx, xd, CCSO_JOB_CLASS_ERR, 0, NULL, NULL, NULL);
 
   // Store the computed error and count to reuse the same for a given band
   if (reuse_ccso_class_info(cm)) {
@@ -1384,15 +1574,133 @@ static void ccso_pre_compute_class_err_bo_fine(const AV2_COMMON *cm,
   ccso_lfmt_run(ctx, ccso_pre_compute_class_err_bo_fine_rows, &arg, cap);
 }
 
+// Accumulates the band-offset-only class statistics, where band_num =
+// luma >> shift_bits, over the filter unit rows [row_start, row_end).
+static void ccso_accumulate_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                         MACROBLOCKD *xd,
+                                         const uint8_t shift_bits,
+                                         int row_start, int row_end) {
+  CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int pic_height = xd->plane[s->plane].dst.height;
+  const int pic_width = xd->plane[s->plane].dst.width;
+  const int y_uv_hscale = xd->plane[s->plane].subsampling_x;
+  const int y_uv_vscale = xd->plane[s->plane].subsampling_y;
+  const uint16_t *src_y = s->ext_rec_y;
+  const uint16_t *ref = s->org_uv;
+  const uint16_t *dst = s->rec_uv;
+  const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int blk_log2_x = s->log2_filter_unit_size_x;
+  const int blk_size_y = 1 << blk_log2_y;
+  const int blk_size_x = 1 << blk_log2_x;
+  const int scaled_ext_stride = (ctx->ccso_stride_ext << y_uv_vscale);
+  const int unit_log2_x = AVMMIN(s->log2_proc_unit_size, blk_log2_x);
+  const int unit_size_x = 1 << unit_log2_x;
+  const int unit_log2_y = AVMMIN(s->log2_proc_unit_size, blk_log2_y);
+  const int unit_size_y = 1 << unit_log2_y;
+  const int fb_cols = (pic_width + blk_size_x - 1) >> blk_log2_x;
+  const int y_begin = row_start << blk_log2_y;
+  const int y_limit = AVMMIN(row_end << blk_log2_y, pic_height);
+  // Accumulator entry of a sample: its band.
+  const int band_log2 = cm->seq_params.bit_depth - shift_bits;
+  const int num_entries = 1 << band_log2;
+  CcsoClassAcc acc;
+  assert(band_log2 >= 0 && num_entries <= CCSO_BAND_NUM);
+
+  src_y += CCSO_PADDING_SIZE * ctx->ccso_stride_ext + CCSO_PADDING_SIZE;
+  ref += (ctx->ccso_stride << blk_log2_y) * row_start;
+  dst += (ctx->ccso_stride << blk_log2_y) * row_start;
+  src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale)) * row_start;
+  for (int y = y_begin; y < y_limit; y += blk_size_y) {
+    for (int x = 0; x < pic_width; x += blk_size_x) {
+      // Row major index of the filter unit, as the frame wide loop counted
+      // them.
+      const int fb_idx = (y >> blk_log2_y) * fb_cols + (x >> blk_log2_x);
+      assert(ctx->filter_control);
+      if (cm->bru.enabled && !ctx->filter_control[fb_idx]) {
+        continue;
+      }
+      const int y_end = AVMMIN(pic_height - y, blk_size_y);
+      const int x_end = AVMMIN(pic_width - x, blk_size_x);
+      assert(ctx->filter_control);
+      // reset temp pointers for sbs
+      const uint16_t *ref_unit = ref;
+      const uint16_t *dst_unit = dst;
+      const uint16_t *src_y_unit = src_y;
+      ccso_class_acc_reset(acc, num_entries);
+      for (int unit_y = 0; unit_y < y_end; unit_y += unit_size_y) {
+        for (int unit_x = 0; unit_x < x_end; unit_x += unit_size_x) {
+          const int y_end_unit = AVMMIN(pic_height - y - unit_y, unit_size_y);
+          const int x_end_unit = AVMMIN(pic_width - x - unit_x, unit_size_x);
+          const int mbmi_idx = get_mi_grid_idx(
+              &cm->mi_params, (y + unit_y) >> (MI_SIZE_LOG2 - y_uv_vscale),
+              (x + unit_x) >> (MI_SIZE_LOG2 - y_uv_hscale));
+          if (cm->bru.enabled &&
+              cm->mi_params.mi_grid_base[mbmi_idx]->sb_active_mode !=
+                  BRU_ACTIVE_SB) {
+            continue;
+          }
+          const int x_unit = x + unit_x;
+          for (int y_start = 0; y_start < y_end_unit; y_start++) {
+            ccso_class_acc_add_row(acc, ref_unit + x_unit, dst_unit + x_unit,
+                                   src_y_unit + (x_unit << y_uv_hscale), NULL,
+                                   NULL, x_end_unit, y_uv_hscale, band_log2,
+                                   shift_bits);
+            ref_unit += ctx->ccso_stride;
+            dst_unit += ctx->ccso_stride;
+            src_y_unit += scaled_ext_stride;
+          }
+          ref_unit -= ctx->ccso_stride * y_end_unit;
+          dst_unit -= ctx->ccso_stride * y_end_unit;
+          src_y_unit -= scaled_ext_stride * y_end_unit;
+        }
+
+        // move to next unit (sb) row
+        ref_unit += unit_size_y * ctx->ccso_stride;
+        dst_unit += unit_size_y * ctx->ccso_stride;
+        src_y_unit += unit_size_y * scaled_ext_stride;
+      }
+      // Add the statistics of the filter unit to the frame arrays.
+      for (int band_num = 0; band_num < num_entries; band_num++) {
+        int err, cnt;
+        ccso_class_acc_get(acc, band_num, &err, &cnt);
+        if (cnt == 0) continue;
+        ctx->total_class_err_bo[band_num][fb_idx] += err;
+        ctx->total_class_cnt_bo[band_num][fb_idx] += cnt;
+      }
+    }
+    ref += (ctx->ccso_stride << blk_log2_y);
+    dst += (ctx->ccso_stride << blk_log2_y);
+    src_y += (ctx->ccso_stride_ext << (blk_log2_y + y_uv_vscale));
+  }
+}
+
+// Gathers the band-offset-only class statistics for max_band bands, where
+// band_num = luma >> shift_bits.
+static void ccso_bo_class_stats_pass(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                     MACROBLOCKD *xd, const uint8_t shift_bits,
+                                     const int max_band) {
+  CcsoCtxCommon *s = &ctx->ccso_cm;
+  av2_zero_array(ctx->total_class_err_bo[0], max_band * s->sb_count);
+  av2_zero_array(ctx->total_class_cnt_bo[0], max_band * s->sb_count);
+  ccso_run_rows(cm, ctx, xd, CCSO_JOB_CLASS_ERR_BO, shift_bits, NULL, NULL,
+                NULL);
+}
+
 // pre compute classes for band offset only option
 static void ccso_pre_compute_class_err_bo(const AV2_COMMON *cm, CcsoCtx *ctx,
                                           MACROBLOCKD *xd) {
   CCSO_PROF_START(pt);
   g_ccso_prof.class_err_bo_calls++;
   CcsoCtxCommon *s = &ctx->ccso_cm;
-  const int sb_count = s->sb_count;
   const int max_band_log2 = ctx->max_band_log2;
   const int max_band = 1 << max_band_log2;
+  if (!s->reuse_bo_class_stats || !reuse_ccso_class_info(cm)) {
+    ccso_bo_class_stats_pass(cm, ctx, xd, ctx->shift_bits, max_band);
+    CCSO_PROF_END(pt, class_err_bo_us);
+    return;
+  }
+
+  const int sb_count = s->sb_count;
   const int num_bins_to_be_summed = CCSO_BAND_NUM >> max_band_log2;
 
   if (!ctx->bo_fine_valid) {
@@ -1779,9 +2087,11 @@ static void ccso_filter_distortion(const AV2_COMMON *cm, CcsoCtx *ctx,
   *total_distortion = total;
 }
 
-/* Apply CCSO on luma component at encoder (high bit-depth) */
-static void ccso_try_luma_filter(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
-                                 const int8_t *filter_offset) {
+/* Apply CCSO on luma component at encoder (high bit-depth) to the filter unit
+ * rows [row_start, row_end), from the pixel column x_start */
+static void ccso_try_luma_filter(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                 MACROBLOCKD *xd, const int8_t *filter_offset,
+                                 int row_start, int row_end, int x_start) {
   CcsoCtxCommon *s = &ctx->ccso_cm;
   const uint16_t *src_y = s->ext_rec_y;
   const int blk_log2 = s->log2_filter_unit_size_y;
@@ -1798,20 +2108,28 @@ static void ccso_try_luma_filter(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
   const int pic_width = xd->plane[plane].dst.width;
   const int max_val = (1 << cm->seq_params.bit_depth) - 1;
   const int blk_size = 1 << blk_log2;
-  int fb_idx = 0;
+  const int fb_cols = (pic_width + blk_size - 1) >> blk_log2;
+  const int y_begin = row_start << blk_log2;
+  const int y_limit = AVMMIN(row_end << blk_log2, pic_height);
 
   src_y += CCSO_PADDING_SIZE * ccso_stride_ext + CCSO_PADDING_SIZE;
+  dst_yuv += (dst_stride << blk_log2) * row_start;
+  src_y += (ccso_stride_ext << blk_log2) * row_start;
+  src_cls0 += (ccso_stride << blk_log2) * row_start;
+  src_cls1 += (ccso_stride << blk_log2) * row_start;
   // luma only
   int unit_log2 = cm->mib_size_log2 + MI_SIZE_LOG2;
   if (unit_log2 > blk_log2) {
     unit_log2 = blk_log2;
   }
   const int unit_size = 1 << (unit_log2);
-  for (int y = 0; y < pic_height; y += blk_size) {
-    for (int x = 0; x < pic_width; x += blk_size) {
-      fb_idx++;
+  for (int y = y_begin; y < y_limit; y += blk_size) {
+    for (int x = x_start; x < pic_width; x += blk_size) {
+      // Row major index of the filter unit, as the frame wide loop counted
+      // them.
+      const int fb_idx = (y >> blk_log2) * fb_cols + (x >> blk_log2);
       assert(ctx->filter_control);
-      if (cm->bru.enabled && !ctx->filter_control[fb_idx - 1]) {
+      if (cm->bru.enabled && !ctx->filter_control[fb_idx]) {
         continue;  // FSU level skip
       }
       const uint16_t *src_y_unit = src_y;
@@ -1860,10 +2178,11 @@ static void ccso_try_luma_filter(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
   }
 }
 
-/* Apply CCSO on chroma component at encoder (high bit-depth) */
-static void ccso_try_chroma_filter(AV2_COMMON *cm, CcsoCtx *ctx,
-                                   MACROBLOCKD *xd,
-                                   const int8_t *filter_offset) {
+/* Apply CCSO on chroma component at encoder (high bit-depth) to the filter unit
+ * rows [row_start, row_end), from the pixel column x_start */
+static void ccso_try_chroma_filter(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                   MACROBLOCKD *xd, const int8_t *filter_offset,
+                                   int row_start, int row_end, int x_start) {
   CcsoCtxCommon *s = &ctx->ccso_cm;
   const uint16_t *src_y = s->ext_rec_y;
   const int blk_log2_y = s->log2_filter_unit_size_y;
@@ -1884,9 +2203,15 @@ static void ccso_try_chroma_filter(AV2_COMMON *cm, CcsoCtx *ctx,
   const int max_val = (1 << cm->seq_params.bit_depth) - 1;
   const int blk_size_y = 1 << blk_log2_y;
   const int blk_size_x = 1 << blk_log2_x;
-  int fb_idx = 0;
+  const int fb_cols = (pic_width + blk_size_x - 1) >> blk_log2_x;
+  const int y_begin = row_start << blk_log2_y;
+  const int y_limit = AVMMIN(row_end << blk_log2_y, pic_height);
 
   src_y += CCSO_PADDING_SIZE * ccso_stride_ext + CCSO_PADDING_SIZE;
+  dst_yuv += (dst_stride << blk_log2_y) * row_start;
+  src_y += (ccso_stride_ext << (blk_log2_y + y_uv_vscale)) * row_start;
+  src_cls0 += (ccso_stride << (blk_log2_y + y_uv_vscale)) * row_start;
+  src_cls1 += (ccso_stride << (blk_log2_y + y_uv_vscale)) * row_start;
   int unit_log2_x = cm->mib_size_log2 + MI_SIZE_LOG2 - y_uv_hscale;
   if (unit_log2_x > blk_log2_x) {
     unit_log2_x = blk_log2_x;
@@ -1897,11 +2222,13 @@ static void ccso_try_chroma_filter(AV2_COMMON *cm, CcsoCtx *ctx,
     unit_log2_y = blk_log2_y;
   }
   const int unit_size_y = 1 << unit_log2_y;
-  for (int y = 0; y < pic_height; y += blk_size_y) {
-    for (int x = 0; x < pic_width; x += blk_size_x) {
-      fb_idx++;
+  for (int y = y_begin; y < y_limit; y += blk_size_y) {
+    for (int x = x_start; x < pic_width; x += blk_size_x) {
+      // Row major index of the filter unit, as the frame wide loop counted
+      // them.
+      const int fb_idx = (y >> blk_log2_y) * fb_cols + (x >> blk_log2_x);
       assert(ctx->filter_control);
-      if (cm->bru.enabled && !ctx->filter_control[fb_idx - 1]) {
+      if (cm->bru.enabled && !ctx->filter_control[fb_idx]) {
         continue;
       }
       const uint16_t *src_y_unit = src_y;
@@ -1979,10 +2306,12 @@ uint64_t compute_distortion_block_c(const uint16_t *org, const int org_stride,
   }
   return ssd;
 }
-/* Compute SSE */
+/* Compute SSE of the filter unit rows [row_start, row_end), from the pixel
+ * column x_start */
 static void compute_distortion(const AV2_COMMON *cm, const CcsoCtx *ctx,
                                MACROBLOCKD *xd, const uint16_t *rec16,
-                               uint64_t *distortion_buf,
+                               uint64_t *distortion_buf, int row_start,
+                               int row_end, int x_start,
                                uint64_t *total_distortion) {
   const CcsoCtxCommon *s = &ctx->ccso_cm;
   const uint16_t *org = s->org_uv;
@@ -2002,10 +2331,14 @@ static void compute_distortion(const AV2_COMMON *cm, const CcsoCtx *ctx,
   const int unit_size_y = 1 << unit_log2_y;
   const int blk_size_x = 1 << blk_log2_x;
   const int blk_size_y = 1 << blk_log2_y;
+  const int y_begin = row_start << blk_log2_y;
+  const int y_limit = AVMMIN(row_end << blk_log2_y, height);
 
+  org += (org_stride << blk_log2_y) * row_start;
+  rec16 += (rec_stride << blk_log2_y) * row_start;
   *total_distortion = 0;
-  for (int y = 0; y < height; y += blk_size_y) {
-    for (int x = 0; x < width; x += blk_size_x) {
+  for (int y = y_begin; y < y_limit; y += blk_size_y) {
+    for (int x = x_start; x < width; x += blk_size_x) {
       const int h_scale = MI_SIZE_LOG2 - subsampling_x;
       const int v_scale = MI_SIZE_LOG2 - subsampling_y;
       // check BRU skip in entire CCSO FSU
@@ -2192,6 +2525,124 @@ static void ccso_compute_unfiltered_dist_lfmt(
   uint64_t total = 0;
   for (int i = 0; i < cap; ++i) total += arg.totals[i];
   *total_distortion = total;
+}
+
+// One pass over the filter unit rows [row_start, row_end) of the plane.
+typedef struct {
+  const AV2_COMMON *cm;
+  CcsoCtx *ctx;
+  MACROBLOCKD *xd;
+  int job;                      // One of the CCSO_JOB_* passes.
+  uint8_t shift_bits;           // CCSO_JOB_CLASS_ERR_BO: the band shift.
+  const int8_t *filter_offset;  // CCSO_JOB_FILTER: the filter offsets.
+  const uint16_t *rec16;        // CCSO_JOB_DISTORTION: the samples.
+  uint64_t *distortion_buf;     // CCSO_JOB_DISTORTION: per unit distortion.
+  int row_start;
+  int row_end;
+  uint64_t distortion;  // Output: the distortion of the rows of the pass.
+} CcsoRowJob;
+
+// Runs the pass of the job on its rows.
+static void ccso_process_rows(CcsoRowJob *job) {
+  const AV2_COMMON *const cm = job->cm;
+  CcsoCtx *const ctx = job->ctx;
+  MACROBLOCKD *const xd = job->xd;
+  const int row_start = job->row_start;
+  const int row_end = job->row_end;
+
+  job->distortion = 0;
+  switch (job->job) {
+    case CCSO_JOB_SRC_INFO:
+      ccso_derive_src_info(cm, ctx, xd, row_start, row_end);
+      break;
+    case CCSO_JOB_CLASS_ERR:
+      ccso_accumulate_class_err(cm, ctx, xd, row_start, row_end);
+      break;
+    case CCSO_JOB_CLASS_ERR_BO:
+      ccso_accumulate_class_err_bo(cm, ctx, xd, job->shift_bits, row_start,
+                                   row_end);
+      break;
+    case CCSO_JOB_FILTER: {
+      // Copy the reconstructed rows, filter them in place and compute their
+      // distortion.
+      const CcsoCtxCommon *s = &ctx->ccso_cm;
+      const int blk_log2_y = s->log2_filter_unit_size_y;
+      const int pic_height = xd->plane[s->plane].dst.height;
+      const int y_begin = row_start << blk_log2_y;
+      const int y_limit = AVMMIN(row_end << blk_log2_y, pic_height);
+      const int offset = y_begin * ctx->ccso_stride;
+      av2_copy_array(ctx->temp_rec_uv_buf + offset, s->rec_uv + offset,
+                     (y_limit - y_begin) * ctx->ccso_stride);
+      if (s->plane > 0)
+        ccso_try_chroma_filter(cm, ctx, xd, job->filter_offset, row_start,
+                               row_end, 0);
+      else
+        ccso_try_luma_filter(cm, ctx, xd, job->filter_offset, row_start,
+                             row_end, 0);
+      compute_distortion(cm, ctx, xd, ctx->temp_rec_uv_buf,
+                         ctx->training_dist_block, row_start, row_end, 0,
+                         &job->distortion);
+      break;
+    }
+    case CCSO_JOB_DISTORTION:
+      compute_distortion(cm, ctx, xd, job->rec16, job->distortion_buf,
+                         row_start, row_end, 0, &job->distortion);
+      break;
+  }
+}
+
+// Worker thread hook: runs the job of the worker.
+static int ccso_row_worker_hook(void *arg1, void *arg2) {
+  (void)arg1;
+  ccso_process_rows((CcsoRowJob *)arg2);
+  return 1;
+}
+
+// Runs a job on all the filter unit rows of the plane, with the worker
+// threads when there are several: the rows are split into one contiguous
+// range of about the same size per worker. Every job reads shared, read only
+// inputs and writes the samples or the filter unit entries of its own rows
+// only, so the result does not depend on the split. Returns the distortion
+// summed over all the rows (0 for the passes that compute none).
+static uint64_t ccso_run_rows(const AV2_COMMON *cm, CcsoCtx *ctx,
+                              MACROBLOCKD *xd, int job_type, uint8_t shift_bits,
+                              const int8_t *filter_offset,
+                              const uint16_t *rec16, uint64_t *distortion_buf) {
+  const CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int blk_log2_y = s->log2_filter_unit_size_y;
+  const int num_rows =
+      (xd->plane[s->plane].dst.height + (1 << blk_log2_y) - 1) >> blk_log2_y;
+  // No more workers than rows; one worker runs on the calling thread.
+  const int num_workers = AVMMAX(1, AVMMIN(ctx->num_workers, num_rows));
+  CcsoRowJob jobs[MAX_NUM_THREADS];
+  uint64_t distortion = 0;
+
+  for (int i = 0; i < num_workers; ++i) {
+    CcsoRowJob *const job = &jobs[i];
+    job->cm = cm;
+    job->ctx = ctx;
+    job->xd = xd;
+    job->job = job_type;
+    job->shift_bits = shift_bits;
+    job->filter_offset = filter_offset;
+    job->rec16 = rec16;
+    job->distortion_buf = distortion_buf;
+    job->row_start = (num_rows * i) / num_workers;
+    job->row_end = (num_rows * (i + 1)) / num_workers;
+  }
+
+  // The hooks never fail and raise no errors (the passes only read the
+  // frame and write their own rows), so the result needs no check.
+  const int ok =
+      av2_run_workers(ctx->workers, num_workers, ccso_row_worker_hook, NULL,
+                      jobs, sizeof(jobs[0]));
+  assert(ok);
+  (void)ok;
+
+  // Sum the distortions of the jobs in row order. The sum of integers does
+  // not depend on the split.
+  for (int i = 0; i < num_workers; ++i) distortion += jobs[i].distortion;
+  return distortion;
 }
 
 int get_ccso_context(const int sb_y, const int sb_x, const int ccso_nhfb,
@@ -2932,6 +3383,16 @@ void av2_ccso_alloc_search_buffers(AV2_COMMON *cm, CcsoCtx *ctx,
                     avm_malloc(sizeof(*ctx->reuse_class_cnt_slab) *
                                CCSO_CLASS_STATS_ENTRIES * stats_stride));
 
+    avm_free(ctx->bo_fine_class_err);
+    CHECK_MEM_ERROR(
+        cm, ctx->bo_fine_class_err,
+        avm_malloc(sizeof(*ctx->bo_fine_class_err) * CCSO_BAND_NUM * sb_count));
+
+    avm_free(ctx->bo_fine_class_cnt);
+    CHECK_MEM_ERROR(
+        cm, ctx->bo_fine_class_cnt,
+        avm_malloc(sizeof(*ctx->bo_fine_class_cnt) * CCSO_BAND_NUM * sb_count));
+
     ctx->alloc_reuse_sb_count = sb_count;
   }
 
@@ -3007,6 +3468,8 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   avm_free(ctx->bo_fine_cnt_slab);
   avm_free(ctx->reuse_class_err_slab);
   avm_free(ctx->reuse_class_cnt_slab);
+  avm_free(ctx->bo_fine_class_err);
+  avm_free(ctx->bo_fine_class_cnt);
   avm_free(ctx->training_dist_block);
   avm_free(ctx->rec_fu_min);
   avm_free(ctx->rec_fu_max);
@@ -3138,6 +3601,77 @@ static bool ccso_stats_distortion_training(const AV2_COMMON *cm, CcsoCtx *ctx,
   return true;
 }
 
+// Sets the distortion of every filter unit after filtering with
+// filter_offset from the class statistics: the unfiltered distortion plus
+// offset * (offset * count - 2 * error) of every class. The last row of filter
+// units is filtered when the plane has padded rows, the last column when it
+// has padded columns.
+static void dist_from_class_stats(const AV2_COMMON *cm, CcsoCtx *ctx,
+                                  MACROBLOCKD *xd,
+                                  const int8_t *filter_offset) {
+  const CcsoCtxCommon *s = &ctx->ccso_cm;
+  const int max_band = 1 << ctx->max_band_log2;
+
+  for (int fb_idx = 0; fb_idx < s->sb_count; fb_idx++) {
+    int64_t dist = (int64_t)s->unfiltered_dist_block[fb_idx];
+    if (ctx->ccso_bo_only) {
+      for (int band_num = 0; band_num < max_band; band_num++) {
+        const int64_t offset = filter_offset[band_num << 4];
+        dist += offset * (offset * ctx->total_class_cnt_bo[band_num][fb_idx] -
+                          2 * ctx->total_class_err_bo[band_num][fb_idx]);
+      }
+    } else {
+      for (int d0 = 0; d0 < ctx->max_edge_interval; d0++) {
+        for (int d1 = 0; d1 < ctx->max_edge_interval; d1++) {
+          for (int band_num = 0; band_num < max_band; band_num++) {
+            const int64_t offset =
+                filter_offset[(band_num << 4) + (d0 << 2) + d1];
+            dist += offset *
+                    (offset * ctx->total_class_cnt[d0][d1][band_num][fb_idx] -
+                     2 * ctx->total_class_err[d0][d1][band_num][fb_idx]);
+          }
+        }
+      }
+    }
+    ctx->training_dist_block[fb_idx] = (uint64_t)AVMMAX(dist, 0);
+  }
+
+  const struct buf_2d *const dst = &xd->plane[s->plane].dst;
+  if (dst->height > dst->crop_height) {
+    CcsoRowJob job;
+    memset(&job, 0, sizeof(job));
+    job.cm = cm;
+    job.ctx = ctx;
+    job.xd = xd;
+    job.job = CCSO_JOB_FILTER;
+    job.filter_offset = filter_offset;
+    job.row_start = s->ccso_nvfb - 1;
+    job.row_end = s->ccso_nvfb;
+    ccso_process_rows(&job);
+  }
+  if (dst->width > dst->crop_width) {
+    const int blk_log2_x = s->log2_filter_unit_size_x;
+    const int row_end = s->ccso_nvfb - (dst->height > dst->crop_height);
+    const int x_start = ((dst->width - 1) >> blk_log2_x) << blk_log2_x;
+    const int y_limit =
+        AVMMIN(row_end << s->log2_filter_unit_size_y, dst->height);
+    const int copy_width = dst->width - x_start;
+    for (int y = 0; y < y_limit; ++y) {
+      const int offset = y * ctx->ccso_stride + x_start;
+      av2_copy_array(ctx->temp_rec_uv_buf + offset, s->rec_uv + offset,
+                     copy_width);
+    }
+    if (s->plane > 0)
+      ccso_try_chroma_filter(cm, ctx, xd, filter_offset, 0, row_end, x_start);
+    else
+      ccso_try_luma_filter(cm, ctx, xd, filter_offset, 0, row_end, x_start);
+    uint64_t column_distortion;
+    compute_distortion(cm, ctx, xd, ctx->temp_rec_uv_buf,
+                       ctx->training_dist_block, 0, row_end, x_start,
+                       &column_distortion);
+  }
+}
+
 // Runs the RD-cost training loop for one (candidate, reuse_ccso_idx,
 // ref_idx, sb_reuse_idx) combination and updates s->best if it improves
 // on the current best for this max_band_log2 iteration.
@@ -3193,40 +3727,47 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
         g_ccso_prof.dist_calls++;
         ccso_stats_distortion_training(cm, ctx, xd, filter_offset);
         CCSO_PROF_END(sd, dist_us);
-      } else {
+      } else if (!cm->bru.enabled &&
+                 xd->plane[plane].subsampling_x ==
+                     xd->plane[plane].subsampling_y) {
+        /* Fused pixel-domain filter and distortion. */
+        CCSO_PROF_START(dt);
+        g_ccso_prof.dist_calls++;
+        ccso_filter_distortion(cm, ctx, xd, filter_offset,
+                               ctx->training_dist_block,
+                               &filtered_dist_frame);
+        CCSO_PROF_END(dt, dist_us);
+      } else if (s->dist_from_stats) {
+        dist_from_class_stats(cm, ctx, xd, filter_offset);
+      } else if (!cm->bru.enabled) {
         CCSO_PROF_START(cp);
-        if (!cm->bru.enabled ||
-            xd->plane[plane].subsampling_x ==
-                xd->plane[plane].subsampling_y) {
-          /* Fused pixel-domain filter and distortion. */
-          g_ccso_prof.dist_calls++;
-          CCSO_PROF_START(dt);
-          ccso_filter_distortion(cm, ctx, xd, filter_offset,
-                                 ctx->training_dist_block,
-                                 &filtered_dist_frame);
-          CCSO_PROF_END(dt, dist_us);
-        } else {
-          g_ccso_prof.copy_calls++;
-          av2_copy_array(ctx->temp_rec_uv_buf, s->rec_uv,
-                         xd->plane[plane].dst.height * ctx->ccso_stride);
-          CCSO_PROF_END(cp, copy_us);
-          CCSO_PROF_START(ft);
-          g_ccso_prof.filter_calls++;
-          g_ccso_prof.luma_filter_calls += plane == 0;
-          g_ccso_prof.chroma_filter_calls += plane != 0;
-          g_ccso_prof.filter_by_reuse[ctx->reuse_ccso_idx & 1][0]++;
-          g_ccso_prof.filter_by_ref[ctx->ref_idx < 8 ? ctx->ref_idx : 7]++;
-          if (plane > 0)
-            ccso_try_chroma_filter(cm, ctx, xd, filter_offset);
-          else
-            ccso_try_luma_filter(cm, ctx, xd, filter_offset);
-          CCSO_PROF_END(ft, filter_us);
-          CCSO_PROF_START(dt);
-          g_ccso_prof.dist_calls++;
-          compute_distortion(cm, ctx, xd, ctx->temp_rec_uv_buf,
-                             ctx->training_dist_block, &filtered_dist_frame);
-          CCSO_PROF_END(dt, dist_us);
-        }
+        g_ccso_prof.copy_calls++;
+        av2_copy_array(ctx->temp_rec_uv_buf, s->rec_uv,
+                       xd->plane[plane].dst.height * ctx->ccso_stride);
+        CCSO_PROF_END(cp, copy_us);
+        CCSO_PROF_START(ft);
+        g_ccso_prof.filter_calls++;
+        g_ccso_prof.luma_filter_calls += plane == 0;
+        g_ccso_prof.chroma_filter_calls += plane != 0;
+        g_ccso_prof.filter_by_reuse[ctx->reuse_ccso_idx & 1][0]++;
+        g_ccso_prof.filter_by_ref[ctx->ref_idx < 8 ? ctx->ref_idx : 7]++;
+        if (plane > 0)
+          ccso_try_chroma_filter(cm, ctx, xd, filter_offset, 0, s->ccso_nvfb,
+                                 0);
+        else
+          ccso_try_luma_filter(cm, ctx, xd, filter_offset, 0, s->ccso_nvfb, 0);
+        CCSO_PROF_END(ft, filter_us);
+        CCSO_PROF_START(dt);
+        g_ccso_prof.dist_calls++;
+        compute_distortion(cm, ctx, xd, ctx->temp_rec_uv_buf,
+                           ctx->training_dist_block, 0, s->ccso_nvfb, 0,
+                           &filtered_dist_frame);
+        CCSO_PROF_END(dt, dist_us);
+      } else {
+        // Compute the per filter unit distortions (ctx->training_dist_block);
+        // the frame total is not needed here.
+        ccso_run_rows(cm, ctx, xd, CCSO_JOB_FILTER, 0, filter_offset, NULL,
+                      NULL);
       }
     } else {
       g_ccso_prof.training_skip_filter++;
@@ -3434,12 +3975,15 @@ static AVM_INLINE void search_reuse_ccso_idx(AV2_COMMON *cm, CcsoCtx *ctx,
 // Evaluates every max_band_log2 value for the current
 // (scale_idx, so mode, filter_support, quant_idx, edge_clf) candidate,
 // updates ctx->final whenever a new frame-wide best is found.
-static AVM_INLINE bool search_max_band_log2(AV2_COMMON *cm, CcsoCtx *ctx,
+static AVM_INLINE void search_max_band_log2(AV2_COMMON *cm, CcsoCtx *ctx,
                                             MACROBLOCKD *xd) {
   CcsoCtxCommon *s = &ctx->ccso_cm;
 
   for (int max_band_log2 = 0; max_band_log2 < ctx->num_band_iter;
        max_band_log2++) {
+    if (!ctx->ccso_bo_only && !((s->eo_band_mask >> max_band_log2) & 1)) {
+      continue;
+    }
     g_ccso_prof.band_iters++;
     if (ctx->ccso_bo_only) g_ccso_prof.cand_bo_by_band[max_band_log2]++;
     ctx->max_band_log2 = max_band_log2;
@@ -3477,15 +4021,7 @@ static AVM_INLINE bool search_max_band_log2(AV2_COMMON *cm, CcsoCtx *ctx,
       av2_copy_array(ctx->final_filter_control, ctx->best_filter_control,
                      s->sb_count);
     }
-    if (s->early_terminate_ccso_search &&
-        ctx->final.filtered_cost != UINT64_MAX &&
-        1.001 * ctx->final.filtered_cost > ctx->last_best_cost) {
-      g_ccso_prof.early_exits++;
-      g_ccso_prof.early_exit_band[max_band_log2 < 8 ? max_band_log2 : 7]++;
-      return true;
-    }
   }
-  return false;
 }
 
 // Derives the edge_clf 1 class statistics from the edge_clf 0 statistics
@@ -3566,85 +4102,210 @@ static void ccso_fold_class_stats(CcsoCtx *ctx, int max_band) {
   CCSO_PROF_END(pt, fold_us);
 }
 
-// Evaluates edge_clf0 and edge_clf1 for the current (scale_idx, so mode,
-// filter, qstep) candidate.
-static AVM_INLINE bool search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
-                                       MACROBLOCKD *xd) {
-  const int num_edge_clf_iter = ctx->ccso_bo_only ? 1 : 2;
-  const int total_band_log2_plus1 = ctx->ccso_bo_only ? 7 : 4;
-  const int total_band_log2 = total_band_log2_plus1 - 1;
-
-  ctx->num_band_iter = total_band_log2_plus1;
-  for (int edge_clf = 0; edge_clf < num_edge_clf_iter; edge_clf++) {
-    g_ccso_prof.edge_clf_iter++;
-    ctx->edge_clf = edge_clf;
-    ctx->max_edge_interval = edge_clf_to_edge_interval[edge_clf];
-    ctx->last_best_cost = ctx->final.filtered_cost;
-
-    if (quant_sz[ctx->scale_idx][ctx->quant_idx] == 0 && edge_clf == 1) {
-      g_ccso_prof.edge_clf1_skipped++;
-      continue;
-    }
-    if (!ctx->ccso_bo_only) {
-      // edge_clf 1 is a folding of edge_clf 0: its sample classes are
-      // (edge_clf 0 class != 0) and its statistics are the folded sums of the
-      // edge_clf 0 statistics, both of which are already available. Only the
-      // edge_clf 0 pass is a full-frame recomputation.
-      const bool fold_edge_clf1 = edge_clf == 1 && reuse_ccso_class_info(cm);
-      if (!fold_edge_clf1 && !cm->bru.enabled && edge_clf == 0) {
-        // compute the total_class_err for minimum shift_bits possible before
-        // the below loop starts, later use the same in the
-        // ccso_pre_compute_class_err calls.
-        const int max_band = 1 << total_band_log2;
-        ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
-        ctx->shift_bits = ctx->init_shift_bits;
-        if (ctx->precomputed_class_valid &&
-            ctx->precomputed_quant_idx == ctx->quant_idx) {
-          if (ctx->precomputed_class_from_alt) {
-            for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
-              for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
-                av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
-                               ctx->total_class_err[d0][d1][max_band],
-                               max_band * ctx->stats_stride);
-                av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
-                               ctx->total_class_cnt[d0][d1][max_band],
-                               max_band * ctx->stats_stride);
-              }
-            }
-          }
-          ctx->precomputed_class_valid = false;
-          ctx->precomputed_class_from_alt = false;
-        } else {
-          ccso_derive_src_info_and_class_err(
-              cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd), -1);
-        }
-      } else {
-        if (!fold_edge_clf1) ccso_derive_src_info(cm, ctx, xd);
-
-        // compute the total_class_err for minimum shift_bits possible before
-        // the below loop starts, later use the same in the
-        // ccso_pre_compute_class_err calls.
-        ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
-        ctx->shift_bits = ctx->init_shift_bits;
-        if (fold_edge_clf1) {
-          ccso_fold_class_stats(ctx, 1 << total_band_log2);
-        } else {
-          ccso_pre_compute_class_err(cm, ctx, xd);
-        }
-      }
-    }
-
-    if (search_max_band_log2(cm, ctx, xd)) return true;
-  }
-  return false;
-}
-
-// For a given [plane, scale_idx, so mode, eo switchable filter type, qstep],
-// this function performs rdo search across all eo classifier types, max bands,
+// For a given [plane, scale_idx, so mode, eo switchable filter type, qstep,
+// edge classifier], this function performs rdo search across max bands,
 // reference's ccso filter offsets / new filter offsets and selects params with
 // best rdo.
-bool av2_ccso_param_search(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd) {
-  return search_edge_clf(cm, ctx, xd);
+static AVM_INLINE void search_edge_clf(AV2_COMMON *cm, CcsoCtx *ctx,
+                                       MACROBLOCKD *xd) {
+  const int total_band_log2_plus1 = ctx->ccso_bo_only ? 7 : 4;
+  const int total_band_log2 = total_band_log2_plus1 - 1;
+  const int edge_clf = ctx->edge_clf;
+
+  ctx->num_band_iter = total_band_log2_plus1;
+  g_ccso_prof.edge_clf_iter++;
+  ctx->max_edge_interval = edge_clf_to_edge_interval[edge_clf];
+  ctx->last_best_cost = ctx->final.filtered_cost;
+
+  if (quant_sz[ctx->scale_idx][ctx->quant_idx] == 0 && edge_clf == 1) {
+    g_ccso_prof.edge_clf1_skipped++;
+    return;
+  }
+
+  if (!ctx->ccso_bo_only) {
+    const bool fold_edge_clf1 = edge_clf == 1 && reuse_ccso_class_info(cm);
+    const int max_band = 1 << total_band_log2;
+    ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
+    ctx->shift_bits = ctx->init_shift_bits;
+
+    if (fold_edge_clf1) {
+      const bool cache_match =
+          ctx->last_class_stats_valid && !ctx->last_class_stats_folded &&
+          ctx->last_class_stats_scale_idx == ctx->scale_idx &&
+          ctx->last_class_stats_ext_filter_support == ctx->ext_filter_support &&
+          ctx->last_class_stats_quant_idx == ctx->quant_idx;
+      if (!cache_match) {
+        // The edge_clf 1 statistics are the folded edge_clf 0 statistics;
+        // derive the edge_clf 0 classes first when they are not already held.
+        const int saved_edge_clf = ctx->edge_clf;
+        ctx->edge_clf = 0;
+        if (!cm->bru.enabled) {
+          if (ctx->precomputed_class_valid &&
+              ctx->precomputed_quant_idx == ctx->quant_idx) {
+            if (ctx->precomputed_class_from_alt) {
+              for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+                for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+                  av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
+                                 ctx->total_class_err[d0][d1][max_band],
+                                 max_band * ctx->stats_stride);
+                  av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
+                                 ctx->total_class_cnt[d0][d1][max_band],
+                                 max_band * ctx->stats_stride);
+                }
+              }
+            }
+            ctx->precomputed_class_valid = false;
+            ctx->precomputed_class_from_alt = false;
+          } else {
+            ccso_derive_src_info_and_class_err(
+                cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd), -1);
+          }
+        } else {
+          ccso_derive_src_info_lfmt(cm, ctx, xd);
+          ccso_pre_compute_class_err(cm, ctx, xd);
+        }
+        ctx->edge_clf = saved_edge_clf;
+      }
+      ccso_fold_class_stats(ctx, max_band);
+      ctx->last_class_stats_valid = true;
+      ctx->last_class_stats_folded = true;
+      ctx->last_class_stats_scale_idx = ctx->scale_idx;
+      ctx->last_class_stats_ext_filter_support = ctx->ext_filter_support;
+      ctx->last_class_stats_quant_idx = ctx->quant_idx;
+    } else if (!cm->bru.enabled) {
+      // Fused sample-class derivation and class-statistics accumulation for
+      // edge_clf 0.
+      if (ctx->precomputed_class_valid &&
+          ctx->precomputed_quant_idx == ctx->quant_idx) {
+        if (ctx->precomputed_class_from_alt) {
+          for (int d0 = 0; d0 < ctx->max_edge_interval; ++d0) {
+            for (int d1 = 0; d1 < ctx->max_edge_interval; ++d1) {
+              av2_copy_array(ctx->reuse_total_class_err[d0][d1][0],
+                             ctx->total_class_err[d0][d1][max_band],
+                             max_band * ctx->stats_stride);
+              av2_copy_array(ctx->reuse_total_class_cnt[d0][d1][0],
+                             ctx->total_class_cnt[d0][d1][max_band],
+                             max_band * ctx->stats_stride);
+            }
+          }
+        }
+        ctx->precomputed_class_valid = false;
+        ctx->precomputed_class_from_alt = false;
+      } else {
+        ccso_derive_src_info_and_class_err(
+            cm, ctx, xd, !ccso_stats_dist_usable(cm, ctx, xd), -1);
+      }
+      ctx->last_class_stats_valid = true;
+      ctx->last_class_stats_folded = false;
+      ctx->last_class_stats_scale_idx = ctx->scale_idx;
+      ctx->last_class_stats_ext_filter_support = ctx->ext_filter_support;
+      ctx->last_class_stats_quant_idx = ctx->quant_idx;
+    } else {
+      ccso_derive_src_info_lfmt(cm, ctx, xd);
+      ccso_pre_compute_class_err(cm, ctx, xd);
+      ctx->last_class_stats_valid = false;
+      ctx->last_class_stats_folded = false;
+    }
+  }
+
+  search_max_band_log2(cm, ctx, xd);
+}
+
+typedef struct {
+  uint8_t bo_only;
+  uint8_t scale_idx;
+  uint8_t ext_filter_support;
+  uint8_t quant_idx;
+  uint8_t edge_clf;
+} CcsoSearchJobInfo;
+
+static AVM_INLINE CcsoSearchJobInfo ccso_param_unpack(uint16_t job) {
+  CcsoSearchJobInfo entry;
+  entry.bo_only = (job >> 8) & 1;
+  entry.scale_idx = (job >> 6) & 3;
+  entry.ext_filter_support = (job >> 3) & 7;
+  entry.quant_idx = (job >> 1) & 3;
+  entry.edge_clf = job & 1;
+  return entry;
+}
+
+static int ccso_get_ranked_param_set(const AV2_COMMON *cm) {
+  const int qindex_offset = MAXQ_OFFSET * (cm->seq_params.bit_depth - 8);
+  const int qindex = cm->quant_params.base_qindex;
+  if (qindex < 135 + qindex_offset) return 0;
+  if (qindex < 185 + qindex_offset) return 1;
+  return 2;
+}
+
+// Searches the ranked parameter table in order. If bail_passes is nonzero, the
+// search stops once that many consecutive passes fail to lower the best rd cost
+// by at least 0.01% of the unfiltered cost. A bail_passes of 0 searches every
+// pass.
+static void ccso_param_search(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
+                              uint64_t best_unfiltered_cost, int bail_passes) {
+  const uint16_t *lut = ccso_ranked_params_lut[ccso_get_ranked_param_set(cm)];
+  const uint64_t min_gain = AVMMAX(best_unfiltered_cost / 10000, 1);  // 0.01%
+  uint64_t prev_cost = best_unfiltered_cost;
+  int no_improve_count = 0;
+
+  for (int i = 0; i < CCSO_RANKED_PARAM_SIZE; ++i) {
+    const CcsoSearchJobInfo entry = ccso_param_unpack(lut[i]);
+    ctx->scale_idx = entry.scale_idx;
+    ctx->ccso_bo_only = entry.bo_only;
+    ctx->ext_filter_support = entry.ext_filter_support;
+    ctx->quant_idx = entry.quant_idx;
+    ctx->edge_clf = entry.edge_clf;
+    g_ccso_prof.candidates++;
+    if (ctx->ccso_bo_only) {
+      g_ccso_prof.candidates_bo++;
+      g_ccso_prof.cand_bo_by_scale[ctx->scale_idx]++;
+    } else {
+      g_ccso_prof.candidates_filter++;
+      g_ccso_prof.cand_by_scale[ctx->scale_idx]++;
+      g_ccso_prof.cand_by_filter[ctx->ext_filter_support]++;
+      g_ccso_prof.cand_by_quant[ctx->quant_idx]++;
+    }
+    const bool precomputed_now = ctx->precomputed_class_valid &&
+                                 ctx->precomputed_quant_idx == ctx->quant_idx;
+    if (!precomputed_now && !ctx->ccso_bo_only && !cm->bru.enabled &&
+        ctx->edge_clf == 0 && ctx->quant_idx + 1 < 4 &&
+        ccso_stats_dist_usable(cm, ctx, xd) && !ctx->precomputed_class_valid &&
+        i + 1 < CCSO_RANKED_PARAM_SIZE) {
+      const CcsoSearchJobInfo next = ccso_param_unpack(lut[i + 1]);
+      if (!next.bo_only && next.scale_idx == ctx->scale_idx &&
+          next.ext_filter_support == ctx->ext_filter_support &&
+          next.edge_clf == 0 && next.quant_idx == ctx->quant_idx + 1) {
+        const int total_band_log2 = 3;
+        const uint16_t qstep_b = quant_sz[ctx->scale_idx][ctx->quant_idx + 1];
+        ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
+        ctx->shift_bits = ctx->init_shift_bits;
+        g_ccso_prof.dual_fused_calls++;
+        ccso_derive_src_info_and_class_err(cm, ctx, xd, false, (int)qstep_b);
+        ctx->precomputed_class_valid = true;
+        ctx->precomputed_quant_idx = ctx->quant_idx;
+        ctx->precomputed_class_from_alt = false;
+        ctx->alt_pending = true;
+        ctx->alt_quant_idx = ctx->quant_idx + 1;
+      }
+    }
+    search_edge_clf(cm, ctx, xd);
+    if (ctx->alt_pending) {
+      ctx->precomputed_class_valid = true;
+      ctx->precomputed_quant_idx = ctx->alt_quant_idx;
+      ctx->precomputed_class_from_alt = true;
+      ctx->alt_pending = false;
+    }
+    if (bail_passes) {
+      const uint64_t cost =
+          AVMMIN(ctx->final.filtered_cost, best_unfiltered_cost);
+      if (cost + min_gain <= prev_cost) {
+        prev_cost = cost;
+        no_improve_count = 0;
+      } else if (++no_improve_count >= bail_passes) {
+        break;
+      }
+    }
+  }
 }
 
 // Writes val into the MB_MODE_INFO field that stores CCSO's per-block
@@ -3899,8 +4560,7 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
                                const uint16_t *org_uv,
                                const uint16_t *ext_rec_y,
                                const uint16_t *rec_uv, int rdmult,
-                               bool error_resilient_frame_seen,
-                               int early_terminate_ccso_search) {
+                               bool error_resilient_frame_seen) {
   AV2_COMMON *const cm = &cpi->common;
   ThreadData *td = &cpi->td;
   MACROBLOCKD *const xd = &td->mb.e_mbd;
@@ -3922,10 +4582,6 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
       (1 << log2_filter_unit_size_x >> 2);
   const int sb_count = ccso_nvfb * ccso_nhfb;
   const int stats_stride = (sb_count + 7) & ~7;
-
-  const int total_scale_idx = 4;
-  const int total_filter_support = 7;
-  const int total_quant_idx = 4;
 
   uint8_t frame_bits = 1;  // ccso_planes[ plane ]
   frame_bits += 1;         // ccso_bo_only[ plane ]
@@ -3973,6 +4629,11 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
                                 xd->plane[AVM_PLANE_Y].dst.height, sb_count);
 
   // init ccso search context
+  // With one thread, or with the multi-threaded search switched off, the
+  // passes run on the calling thread.
+  ctx->workers = cpi->mt_info.workers;
+  ctx->num_workers =
+      cpi->sf.lpf_sf.enable_ccso_mt ? AVMMAX(cpi->mt_info.num_workers, 1) : 1;
   CcsoCtxCommon *ccso_cm = &ctx->ccso_cm;
   ccso_cm->org_uv = org_uv;
   ccso_cm->ext_rec_y = ext_rec_y;
@@ -3991,7 +4652,12 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
   ccso_cm->frame_bits_bo_only = frame_bits_bo_only;
   ccso_cm->check_ccso = check_ccso;
   ccso_cm->num_ref_frames = num_ref_frames;
-  ccso_cm->early_terminate_ccso_search = early_terminate_ccso_search;
+  ccso_cm->reuse_bo_class_stats = cpi->sf.lpf_sf.ccso_reuse_bo_class_stats;
+  // At least one of the four edge offset band counts must be searched.
+  assert(cpi->sf.lpf_sf.ccso_eo_band_mask & 0xF);
+  ccso_cm->eo_band_mask = cpi->sf.lpf_sf.ccso_eo_band_mask;
+  ccso_cm->dist_from_stats =
+      cpi->sf.lpf_sf.ccso_dist_from_stats && !cm->bru.enabled;
 
   ctx->final.filtered_cost = UINT64_MAX;
   ctx->final.ref_idx = -1;
@@ -4016,73 +4682,21 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
   }
   unfiltered_dist_frame =
       ROUND_POWER_OF_TWO(unfiltered_dist_frame, (xd->bd - 8) * 2);
-  const uint64_t best_unfiltered_cost =
-      RDCOST(rdmult, av2_cost_literal(1), unfiltered_dist_frame * 16);
+  const uint64_t best_unfiltered_cost = adjust_unfiltered_plane_rdcost(
+      RDCOST(rdmult, av2_cost_literal(1), unfiltered_dist_frame * 16),
+      cpi->sf.lc_sf.skip_plane_ccso);
 
-  for (uint8_t scale_idx = 0; scale_idx < total_scale_idx; ++scale_idx) {
-    for (uint8_t search_idx = 0; search_idx < 2; search_idx++) {
-      // A BO-only candidate is cheaper and covers a different part of the
-      // search space. Under early termination, evaluate it first so the full
-      // filter search starts with a finite RD bound. Keep the original order
-      // for exhaustive search, where ordering should not affect the result.
-      const uint8_t ccso_bo_only =
-          early_terminate_ccso_search ? 1 - search_idx : search_idx;
-      const int num_filter_iter = ccso_bo_only ? 1 : total_filter_support;
-      for (uint8_t ext_filter_support = 0; ext_filter_support < num_filter_iter;
-           ++ext_filter_support) {
-        const uint8_t num_quant_iter = ccso_bo_only ? 1 : total_quant_idx;
-        ctx->precomputed_class_valid = false;
-        ctx->alt_pending = false;
-        for (uint8_t quant_idx = 0; quant_idx < num_quant_iter; ++quant_idx) {
-          ctx->scale_idx = scale_idx;
-          ctx->ccso_bo_only = ccso_bo_only;
-          ctx->ext_filter_support = ext_filter_support;
-          ctx->quant_idx = quant_idx;
-          g_ccso_prof.candidates++;
-          if (ccso_bo_only) {
-            g_ccso_prof.candidates_bo++;
-            g_ccso_prof.cand_bo_by_scale[scale_idx]++;
-          } else {
-            g_ccso_prof.candidates_filter++;
-            g_ccso_prof.cand_by_scale[scale_idx]++;
-            g_ccso_prof.cand_by_filter[ext_filter_support]++;
-            g_ccso_prof.cand_by_quant[quant_idx]++;
-          }
-          const bool precomputed_now = ctx->precomputed_class_valid &&
-                                       ctx->precomputed_quant_idx == quant_idx;
-          if (!precomputed_now && !ccso_bo_only && !cm->bru.enabled &&
-              ccso_stats_dist_usable(cm, ctx, xd) &&
-              !ctx->precomputed_class_valid &&
-              quant_idx + 1 < num_quant_iter) {
-            const int total_band_log2 = 3;
-            const uint16_t qstep_b =
-                quant_sz[scale_idx][quant_idx + 1];
-            ctx->init_shift_bits = cm->seq_params.bit_depth - total_band_log2;
-            ctx->shift_bits = ctx->init_shift_bits;
-            g_ccso_prof.dual_fused_calls++;
-            ccso_derive_src_info_and_class_err(cm, ctx, xd, false,
-                                               (int)qstep_b);
-            ctx->precomputed_class_valid = true;
-            ctx->precomputed_quant_idx = quant_idx;
-            ctx->precomputed_class_from_alt = false;
-            ctx->alt_pending = true;
-            ctx->alt_quant_idx = quant_idx + 1;
-          }
-          CCSO_PROF_START(ps);
-          const bool ccso_stop = av2_ccso_param_search(cm, ctx, xd);
-          CCSO_PROF_END(ps, param_search_us);
-          if (ccso_stop) goto exit_loops;
-          if (ctx->alt_pending) {
-            ctx->precomputed_class_valid = true;
-            ctx->precomputed_quant_idx = ctx->alt_quant_idx;
-            ctx->precomputed_class_from_alt = true;
-            ctx->alt_pending = false;
-          }
-        }
-      }
-    }
-  }
-exit_loops:
+  ctx->precomputed_class_valid = false;
+  ctx->alt_pending = false;
+  ctx->last_class_stats_valid = false;
+  ctx->last_class_stats_folded = false;
+  CCSO_PROF_START(ps);
+  ccso_param_search(
+      cm, ctx, xd, best_unfiltered_cost,
+      plane == AVM_PLANE_Y
+          ? cpi->sf.lpf_sf.ccso_terminate_search_luma_pass_count
+          : cpi->sf.lpf_sf.ccso_terminate_search_chroma_pass_count);
+  CCSO_PROF_END(ps, param_search_us);
 
   finalize_ccso_plane(cm, ctx, td,
                       best_unfiltered_cost < ctx->final.filtered_cost);
@@ -4230,8 +4844,7 @@ void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi, YV12_BUFFER_CONFIG *frame,
 void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
                      uint16_t *rec_uv[MAX_MB_PLANE],
                      uint16_t *org_uv[MAX_MB_PLANE],
-                     bool error_resilient_frame_seen,
-                     int early_terminate_ccso_search, int ccso_chroma_dep) {
+                     bool error_resilient_frame_seen) {
   AV2_COMMON *const cm = &cpi->common;
   ThreadData *td = &cpi->td;
   MACROBLOCKD *const xd = &td->mb.e_mbd;
@@ -4254,14 +4867,13 @@ void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
     av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
                          NULL);
     for (int plane = num_planes - 1; plane >= AVM_PLANE_Y; --plane) {
-      if (plane == AVM_PLANE_Y && ccso_chroma_dep && num_planes > 1 &&
-          !cm->ccso_info.ccso_frame_flag) {
-        break;
-      }
+      // Apply Parseval resized-area rdmult scaling to chroma CCSO search only
+      // (luma CCSO keeps baseline rdmult).
       int rdmult_plane = (plane == AVM_PLANE_Y) ? rdmult : ((rdmult * 7) >> 3);
+      rdmult_plane =
+          av2_scale_resized_lpf_rdmult(cpi, rdmult_plane, plane != AVM_PLANE_Y);
       derive_ccso_filter(cpi, plane, org_uv[plane], ext_rec_y, rec_uv[plane],
-                         rdmult_plane, error_resilient_frame_seen,
-                         early_terminate_ccso_search);
+                         rdmult_plane, error_resilient_frame_seen);
       cm->ccso_info.ccso_frame_flag |= cm->ccso_info.ccso_enable[plane];
     }
   }

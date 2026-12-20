@@ -11,6 +11,8 @@
  */
 
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "third_party/googletest/src/googletest/include/gtest/gtest.h"
@@ -19,6 +21,10 @@
 
 #include "avm/avmcx.h"
 #include "avm/avm_encoder.h"
+#if CONFIG_AV2_DECODER
+#include "avm/avm_decoder.h"
+#include "avm/avmdx.h"
+#endif
 #include "av2/common/enums.h"
 #include "test/acm_random.h"
 
@@ -442,7 +448,7 @@ size_t EncodeHighbdBlockNoiseFrame(avm_bit_depth_t bit_depth, int qp) {
   cfg.kf_max_dist = 0;
   avm_codec_ctx_t enc;
   EXPECT_EQ(avm_codec_enc_init(&enc, iface, &cfg, 0), AVM_CODEC_OK);
-  EXPECT_EQ(avm_codec_control(&enc, AVME_SET_CPUUSED, 5), AVM_CODEC_OK);
+  EXPECT_EQ(avm_codec_control(&enc, AVME_SET_CPUUSED, 6), AVM_CODEC_OK);
   EXPECT_EQ(avm_codec_control(&enc, AVME_SET_QP, qp), AVM_CODEC_OK);
   size_t bytes = 0;
   const avm_codec_cx_pkt_t *pkt;
@@ -530,6 +536,740 @@ TEST(EncodeAPI, KeyFlagWithKeyframeFiltering) {
   ASSERT_TRUE(got_pkt);
   EXPECT_TRUE(first_flags & AVM_FRAME_IS_KEY);
   EXPECT_TRUE(first_flags & AVM_FRAME_IS_INTRAONLY);
+}
+
+TEST(EncodeAPI, TuneMetricValidationAndVmafPath) {
+  avm_codec_iface_t *iface = avm_codec_av2_cx();
+  for (const unsigned int usage :
+       { AVM_USAGE_GOOD_QUALITY, AVM_USAGE_REALTIME }) {
+    avm_codec_enc_cfg_t cfg;
+    EXPECT_EQ(avm_codec_enc_config_default(iface, &cfg, usage), AVM_CODEC_OK);
+    cfg.g_w = 64;
+    cfg.g_h = 64;
+    avm_codec_ctx_t enc;
+    ASSERT_EQ(avm_codec_enc_init(&enc, iface, &cfg, 0), AVM_CODEC_OK);
+
+    // Out-of-range and reserved/removed tuning values must be rejected.
+    for (const int invalid_metric : { -1, 2, 3, 4, 5, 8 }) {
+      EXPECT_EQ(avm_codec_control(&enc, AVME_SET_TUNING, invalid_metric),
+                AVM_CODEC_INVALID_PARAM);
+    }
+
+    for (const int metric :
+         { AVM_TUNE_VMAF_MAX_GAIN, AVM_TUNE_VMAF_NEG_MAX_GAIN }) {
+#if CONFIG_TUNE_VMAF
+      EXPECT_EQ(avm_codec_control(&enc, AVME_SET_TUNING, metric), AVM_CODEC_OK);
+#else
+      EXPECT_EQ(avm_codec_control(&enc, AVME_SET_TUNING, metric),
+                AVM_CODEC_INVALID_PARAM);
+#endif
+    }
+
+    EXPECT_EQ(avm_codec_control(&enc, AV2E_SET_VMAF_MODEL_PATH,
+                                static_cast<const char *>(nullptr)),
+              AVM_CODEC_INVALID_PARAM);
+    for (const char *custom_path : { "/tmp/nonexistent_vmaf_model.json",
+                                     "/tmp/second_vmaf_model.json" }) {
+      std::string model_path = custom_path;
+      EXPECT_EQ(
+          avm_codec_control(&enc, AV2E_SET_VMAF_MODEL_PATH, model_path.c_str()),
+          AVM_CODEC_OK);
+      model_path.assign(model_path.size(), 'X');
+    }
+    // Failed control after a custom path must leave the previous path intact.
+    EXPECT_EQ(avm_codec_control(&enc, AV2E_SET_VMAF_MODEL_PATH,
+                                static_cast<const char *>(nullptr)),
+              AVM_CODEC_INVALID_PARAM);
+#if CONFIG_TUNE_VMAF
+    {
+      std::string model_path = "/tmp/another_vmaf_model.json";
+      EXPECT_EQ(
+          avm_codec_set_option(&enc, "vmaf-model-path", model_path.c_str()),
+          AVM_CODEC_OK);
+      model_path.assign(model_path.size(), 'Y');
+    }
+    EXPECT_EQ(avm_codec_set_option(&enc, "vmaf-model-path", nullptr),
+              AVM_CODEC_INVALID_PARAM);
+    EXPECT_EQ(avm_codec_set_option(&enc, "vmaf-model-path",
+                                   "/usr/local/share/model/vmaf_v0.6.1.json"),
+              AVM_CODEC_OK);
+    EXPECT_EQ(avm_codec_set_option(&enc, "vmaf-model-path",
+                                   "/tmp/final_vmaf_model.json"),
+              AVM_CODEC_OK);
+#endif
+
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+}
+
+#if CONFIG_TUNE_VMAF
+void FillTestImage(avm_image_t *img, libavm_test::ACMRandom *rnd, int frame_idx,
+                   int bit_depth) {
+  const int max_val = (1 << bit_depth) - 1;
+  for (int plane = 0; plane < 3; ++plane) {
+    const unsigned int plane_w = (plane == 0) ? img->d_w : (img->d_w + 1) / 2;
+    const unsigned int plane_h = (plane == 0) ? img->d_h : (img->d_h + 1) / 2;
+    for (unsigned int y = 0; y < plane_h; ++y) {
+      if (bit_depth > 8) {
+        uint16_t *row = reinterpret_cast<uint16_t *>(img->planes[plane] +
+                                                     y * img->stride[plane]);
+        for (unsigned int x = 0; x < plane_w; ++x) {
+          row[x] = static_cast<uint16_t>(
+              (x * 7 + y * 13 + frame_idx * 29 + (rnd->Rand8() & 0x3f)) &
+              max_val);
+        }
+      } else {
+        uint8_t *row = img->planes[plane] + y * img->stride[plane];
+        for (unsigned int x = 0; x < plane_w; ++x) {
+          row[x] = static_cast<uint8_t>(
+              (x * 7 + y * 13 + frame_idx * 29 + (rnd->Rand8() & 0x3f)) &
+              max_val);
+        }
+      }
+    }
+  }
+}
+
+std::vector<uint8_t> SnapshotImagePlanes(const avm_image_t *img,
+                                         int bit_depth) {
+  std::vector<uint8_t> bytes;
+  const size_t sample_bytes = (bit_depth > 8) ? 2 : 1;
+  for (int plane = 0; plane < 3; ++plane) {
+    const unsigned int plane_w = (plane == 0) ? img->d_w : (img->d_w + 1) / 2;
+    const unsigned int plane_h = (plane == 0) ? img->d_h : (img->d_h + 1) / 2;
+    const size_t row_bytes = plane_w * sample_bytes;
+    for (unsigned int y = 0; y < plane_h; ++y) {
+      const uint8_t *row = img->planes[plane] + y * img->stride[plane];
+      bytes.insert(bytes.end(), row, row + row_bytes);
+    }
+  }
+  return bytes;
+}
+
+class ScopedVmafDecoder {
+ public:
+  ScopedVmafDecoder() = default;
+  ~ScopedVmafDecoder() { Destroy(); }
+
+  void Init() {
+#if CONFIG_AV2_DECODER
+    ASSERT_EQ(avm_codec_dec_init(&dec_, avm_codec_av2_dx(), nullptr, 0),
+              AVM_CODEC_OK);
+    initialized_ = true;
+#endif
+  }
+
+  void DrainEncoderPackets(avm_codec_ctx_t *enc, int *encoded_frames,
+                           bool *got_pkt = nullptr) {
+    const avm_codec_cx_pkt_t *pkt = nullptr;
+    avm_codec_iter_t iter = nullptr;
+    while ((pkt = avm_codec_get_cx_data(enc, &iter)) != nullptr) {
+      if (got_pkt != nullptr) *got_pkt = true;
+      if (pkt->kind == AVM_CODEC_CX_FRAME_PKT) {
+        ++(*encoded_frames);
+#if CONFIG_AV2_DECODER
+        ASSERT_EQ(avm_codec_decode(
+                      &dec_, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                      pkt->data.frame.sz, nullptr),
+                  AVM_CODEC_OK);
+        avm_codec_iter_t dec_iter = nullptr;
+        while (avm_codec_get_frame(&dec_, &dec_iter) != nullptr) {
+          ++decoded_frames_;
+        }
+#endif
+      }
+    }
+  }
+
+  void FlushEncoder(avm_codec_ctx_t *enc, int *encoded_frames) {
+    bool got_pkt = false;
+    do {
+      got_pkt = false;
+      ASSERT_EQ(avm_codec_encode(enc, nullptr, 0, 0, 0), AVM_CODEC_OK);
+      DrainEncoderPackets(enc, encoded_frames, &got_pkt);
+    } while (got_pkt);
+  }
+
+#if CONFIG_AV2_DECODER
+  int decoded_frames() const { return decoded_frames_; }
+#endif
+
+  void Destroy() {
+#if CONFIG_AV2_DECODER
+    if (initialized_) {
+      EXPECT_EQ(avm_codec_destroy(&dec_), AVM_CODEC_OK);
+      initialized_ = false;
+    }
+#endif
+  }
+
+ private:
+#if CONFIG_AV2_DECODER
+  avm_codec_ctx_t dec_{};
+  bool initialized_ = false;
+  int decoded_frames_ = 0;
+#endif
+};
+
+void InitVmafTestEncoder(avm_codec_ctx_t *enc, avm_codec_enc_cfg_t *cfg,
+                         unsigned int usage, unsigned int w, unsigned int h,
+                         int lag_in_frames, int bit_depth, int tuning) {
+  avm_codec_iface_t *iface = avm_codec_av2_cx();
+  ASSERT_EQ(avm_codec_enc_config_default(iface, cfg, usage), AVM_CODEC_OK);
+  cfg->g_w = w;
+  cfg->g_h = h;
+  cfg->g_lag_in_frames = lag_in_frames;
+  cfg->g_bit_depth = (bit_depth > 8) ? AVM_BITS_10 : AVM_BITS_8;
+  cfg->g_input_bit_depth = bit_depth;
+  cfg->rc_end_usage = AVM_Q;
+  cfg->rc_min_quantizer = 0;
+  cfg->rc_max_quantizer = 255;
+  ASSERT_EQ(avm_codec_enc_init(enc, iface, cfg, 0), AVM_CODEC_OK);
+  ASSERT_EQ(avm_codec_control(enc, AVME_SET_CPUUSED, 7), AVM_CODEC_OK);
+  ASSERT_EQ(avm_codec_control(enc, AVME_SET_QP, 160), AVM_CODEC_OK);
+  ASSERT_EQ(avm_codec_control(enc, AVME_SET_TUNING, tuning), AVM_CODEC_OK);
+}
+
+TEST(EncodeAPI, TuneVmafEndToEnd) {
+  // 1. 8-bit 82x66 (non-multiple-of-64) across all active VMAF tune modes with
+  // hierarchical ARFs, SEF, and temporal filtering: verify caller input pixels
+  // remain untouched and all frames decode cleanly.
+  for (const int tuning :
+       { AVM_TUNE_VMAF_MAX_GAIN, AVM_TUNE_VMAF_NEG_MAX_GAIN }) {
+    SCOPED_TRACE(tuning);
+    avm_codec_ctx_t enc;
+    avm_codec_enc_cfg_t cfg;
+    InitVmafTestEncoder(&enc, &cfg, AVM_USAGE_GOOD_QUALITY, 82, 66, 6, 8,
+                        tuning);
+    ASSERT_EQ(avm_codec_control(&enc, AVME_SET_ARNR_MAXFRAMES, 3u),
+              AVM_CODEC_OK);
+    ASSERT_EQ(avm_codec_control(&enc, AVME_SET_ARNR_STRENGTH, 3u),
+              AVM_CODEC_OK);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img = avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 82, 66, 32);
+    ASSERT_NE(img, nullptr);
+    libavm_test::ACMRandom rnd(17 + tuning);
+    int encoded_frames = 0;
+    for (int f = 0; f < 8; ++f) {
+      FillTestImage(img, &rnd, f, 8);
+      const std::vector<uint8_t> before = SnapshotImagePlanes(img, 8);
+      ASSERT_EQ(avm_codec_encode(&enc, img, f, 1, 0), AVM_CODEC_OK);
+      EXPECT_EQ(SnapshotImagePlanes(img, 8), before);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GT(encoded_frames, 0);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), 8);
+#endif
+    avm_img_free(img);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+
+  // 2. 10-bit 90x70 with mid-stream tuning switch and built-in model reload.
+  {
+    avm_codec_ctx_t enc;
+    avm_codec_enc_cfg_t cfg;
+    InitVmafTestEncoder(&enc, &cfg, AVM_USAGE_GOOD_QUALITY, 90, 70, 4, 10,
+                        AVM_TUNE_VMAF_NEG_MAX_GAIN);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img = avm_img_alloc(nullptr, AVM_IMG_FMT_I42016, 90, 70, 32);
+    ASSERT_NE(img, nullptr);
+    libavm_test::ACMRandom rnd(42);
+    int encoded_frames = 0;
+    for (int f = 0; f < 6; ++f) {
+      if (f == 3) {
+        ASSERT_EQ(
+            avm_codec_control(&enc, AVME_SET_TUNING, AVM_TUNE_VMAF_MAX_GAIN),
+            AVM_CODEC_OK);
+        ASSERT_EQ(avm_codec_set_option(&enc, "vmaf-model-path", "vmaf_v0.6.1"),
+                  AVM_CODEC_OK);
+      }
+      FillTestImage(img, &rnd, f, 10);
+      ASSERT_EQ(avm_codec_encode(&enc, img, f, 1, 0), AVM_CODEC_OK);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GE(encoded_frames, 6);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), 6);
+#endif
+    avm_img_free(img);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+
+  // 3. Small 24x24 (<= 32px) realtime and 42x38 (33..63px) VMAF-NEG encodes.
+  struct SmallFrameCase {
+    unsigned int w;
+    unsigned int h;
+    unsigned int usage;
+    int frames;
+    int seed;
+  };
+  for (const SmallFrameCase &tc : {
+           SmallFrameCase{ 24, 24, AVM_USAGE_REALTIME, 4, 99 },
+           SmallFrameCase{ 42, 38, AVM_USAGE_GOOD_QUALITY, 3, 107 },
+       }) {
+    SCOPED_TRACE(tc.w);
+    avm_codec_ctx_t enc;
+    avm_codec_enc_cfg_t cfg;
+    InitVmafTestEncoder(&enc, &cfg, tc.usage, tc.w, tc.h, 0, 8,
+                        AVM_TUNE_VMAF_NEG_MAX_GAIN);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img = avm_img_alloc(nullptr, AVM_IMG_FMT_I420, tc.w, tc.h, 32);
+    ASSERT_NE(img, nullptr);
+    libavm_test::ACMRandom rnd(tc.seed);
+    int encoded_frames = 0;
+    for (int f = 0; f < tc.frames; ++f) {
+      FillTestImage(img, &rnd, f, 8);
+      ASSERT_EQ(avm_codec_encode(&enc, img, f, 1, 0), AVM_CODEC_OK);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GE(encoded_frames, tc.frames);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), tc.frames);
+#endif
+    avm_img_free(img);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+
+  // 4a. Dynamic downscale/upscale bounce (160x160 -> 64x64 -> 160x160) across
+  // both VMAF modes (regression test for H1 copy_and_extend_frame).
+  for (const int tuning :
+       { AVM_TUNE_VMAF_MAX_GAIN, AVM_TUNE_VMAF_NEG_MAX_GAIN }) {
+    SCOPED_TRACE(tuning);
+    avm_codec_ctx_t enc;
+    avm_codec_enc_cfg_t cfg;
+    InitVmafTestEncoder(&enc, &cfg, AVM_USAGE_GOOD_QUALITY, 160, 160, 0, 8,
+                        tuning);
+    ASSERT_EQ(avm_codec_control(&enc, AV2E_SET_ENABLE_RESTORATION, 0u),
+              AVM_CODEC_OK);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img_large =
+        avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 160, 160, 32);
+    avm_image_t *img_small =
+        avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 64, 64, 32);
+    ASSERT_NE(img_large, nullptr);
+    ASSERT_NE(img_small, nullptr);
+    libavm_test::ACMRandom rnd(123 + tuning);
+    int encoded_frames = 0;
+    for (int f = 0; f < 6; ++f) {
+      if (f == 2) {
+        cfg.g_w = 64;
+        cfg.g_h = 64;
+        ASSERT_EQ(avm_codec_enc_config_set(&enc, &cfg), AVM_CODEC_OK);
+      } else if (f == 4) {
+        cfg.g_w = 160;
+        cfg.g_h = 160;
+        ASSERT_EQ(avm_codec_enc_config_set(&enc, &cfg), AVM_CODEC_OK);
+      }
+      avm_image_t *img = (f >= 2 && f < 4) ? img_small : img_large;
+      FillTestImage(img, &rnd, f, 8);
+      ASSERT_EQ(avm_codec_encode(&enc, img, f, 1, 0), AVM_CODEC_OK);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GE(encoded_frames, 6);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), 6);
+#endif
+    avm_img_free(img_large);
+    avm_img_free(img_small);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+
+  // 4b. Downscale (160x160 -> 64x64) followed by chained upscale (96x96 ->
+  // 160x160 with fixed 128x128 superblocks so av2_change_config clears
+  // initial_dimensions on 96x96 and defers 160x160 compressor buffer
+  // reallocation to av2_setup_frame): regression test for M1, staying within
+  // initial 160x160 compressor dimensions.
+  {
+    avm_codec_ctx_t enc;
+    avm_codec_enc_cfg_t cfg;
+    InitVmafTestEncoder(&enc, &cfg, AVM_USAGE_GOOD_QUALITY, 160, 160, 0, 8,
+                        AVM_TUNE_VMAF_MAX_GAIN);
+    ASSERT_EQ(avm_codec_control(&enc, AV2E_SET_ENABLE_RESTORATION, 0u),
+              AVM_CODEC_OK);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img_large =
+        avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 160, 160, 32);
+    avm_image_t *img_small =
+        avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 64, 64, 32);
+    ASSERT_NE(img_large, nullptr);
+    ASSERT_NE(img_small, nullptr);
+    libavm_test::ACMRandom rnd(456);
+    int encoded_frames = 0;
+
+    FillTestImage(img_large, &rnd, 0, 8);
+    ASSERT_EQ(avm_codec_encode(&enc, img_large, 0, 1, 0), AVM_CODEC_OK);
+    dec.DrainEncoderPackets(&enc, &encoded_frames);
+
+    cfg.g_w = 64;
+    cfg.g_h = 64;
+    ASSERT_EQ(avm_codec_enc_config_set(&enc, &cfg), AVM_CODEC_OK);
+    FillTestImage(img_small, &rnd, 1, 8);
+    ASSERT_EQ(avm_codec_encode(&enc, img_small, 1, 1, 0), AVM_CODEC_OK);
+    dec.DrainEncoderPackets(&enc, &encoded_frames);
+
+    ASSERT_EQ(avm_codec_control(
+                  &enc, AV2E_SET_SUPERBLOCK_SIZE,
+                  static_cast<unsigned int>(AVM_SUPERBLOCK_SIZE_128X128)),
+              AVM_CODEC_OK);
+    cfg.g_w = 96;
+    cfg.g_h = 96;
+    ASSERT_EQ(avm_codec_enc_config_set(&enc, &cfg), AVM_CODEC_OK);
+    cfg.g_w = 160;
+    cfg.g_h = 160;
+    ASSERT_EQ(avm_codec_enc_config_set(&enc, &cfg), AVM_CODEC_OK);
+
+    for (int f = 2; f < 4; ++f) {
+      FillTestImage(img_large, &rnd, f, 8);
+      ASSERT_EQ(avm_codec_encode(&enc, img_large, f, 1, 0), AVM_CODEC_OK);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GE(encoded_frames, 4);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), 4);
+#endif
+    avm_img_free(img_large);
+    avm_img_free(img_small);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+
+  // 4c. Large-ratio realtime dynamic downscale (640x720 -> 640x80, lag=0)
+  // across both VMAF modes: regression test for gaussian_blur() destination
+  // bounds when lookahead buffers retain the larger initial allocation height.
+  for (const int tuning :
+       { AVM_TUNE_VMAF_MAX_GAIN, AVM_TUNE_VMAF_NEG_MAX_GAIN }) {
+    SCOPED_TRACE(tuning);
+    avm_codec_ctx_t enc;
+    avm_codec_enc_cfg_t cfg;
+    InitVmafTestEncoder(&enc, &cfg, AVM_USAGE_REALTIME, 640, 720, 0, 8, tuning);
+    ASSERT_EQ(avm_codec_control(&enc, AVME_SET_CPUUSED, 9), AVM_CODEC_OK);
+    ASSERT_EQ(avm_codec_control(&enc, AV2E_SET_ENABLE_RESTORATION, 0u),
+              AVM_CODEC_OK);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img_tall =
+        avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 640, 720, 32);
+    avm_image_t *img_short =
+        avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 640, 80, 32);
+    ASSERT_NE(img_tall, nullptr);
+    ASSERT_NE(img_short, nullptr);
+    libavm_test::ACMRandom rnd(789 + tuning);
+    int encoded_frames = 0;
+    for (int f = 0; f < 4; ++f) {
+      if (f == 2) {
+        cfg.g_w = 640;
+        cfg.g_h = 80;
+        ASSERT_EQ(avm_codec_enc_config_set(&enc, &cfg), AVM_CODEC_OK);
+      }
+      avm_image_t *img = (f < 2) ? img_tall : img_short;
+      FillTestImage(img, &rnd, f, 8);
+      ASSERT_EQ(avm_codec_encode(&enc, img, f, 1, 0), AVM_CODEC_OK);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GE(encoded_frames, 4);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), 4);
+#endif
+    avm_img_free(img_tall);
+    avm_img_free(img_short);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+
+  // 5. Verify rc_min_quantizer / rc_max_quantizer bounds are respected by
+  // av2_get_vmaf_base_qindex() across both VMAF modes in VBR mode.
+  for (const int tuning :
+       { AVM_TUNE_VMAF_MAX_GAIN, AVM_TUNE_VMAF_NEG_MAX_GAIN }) {
+    SCOPED_TRACE(tuning);
+    avm_codec_iface_t *iface = avm_codec_av2_cx();
+    avm_codec_enc_cfg_t cfg;
+    ASSERT_EQ(avm_codec_enc_config_default(iface, &cfg, AVM_USAGE_GOOD_QUALITY),
+              AVM_CODEC_OK);
+    cfg.g_w = 64;
+    cfg.g_h = 64;
+    cfg.g_lag_in_frames = 0;
+    cfg.rc_end_usage = AVM_VBR;
+    cfg.rc_target_bitrate = 20;
+    cfg.rc_min_quantizer = 100;
+    cfg.rc_max_quantizer = 130;
+    avm_codec_ctx_t enc;
+    ASSERT_EQ(avm_codec_enc_init(&enc, iface, &cfg, 0), AVM_CODEC_OK);
+    ASSERT_EQ(avm_codec_control(&enc, AVME_SET_CPUUSED, 7), AVM_CODEC_OK);
+    ASSERT_EQ(avm_codec_control(&enc, AVME_SET_TUNING, tuning), AVM_CODEC_OK);
+    ScopedVmafDecoder dec;
+    dec.Init();
+
+    avm_image_t *img = avm_img_alloc(nullptr, AVM_IMG_FMT_I420, 64, 64, 32);
+    ASSERT_NE(img, nullptr);
+    libavm_test::ACMRandom rnd(901 + tuning);
+    int encoded_frames = 0;
+    for (int f = 0; f < 4; ++f) {
+      FillTestImage(img, &rnd, f, 8);
+      ASSERT_EQ(avm_codec_encode(&enc, img, f, 1, 0), AVM_CODEC_OK);
+      int base_q = -1;
+      ASSERT_EQ(avm_codec_control(&enc, AVME_GET_LAST_QUANTIZER, &base_q),
+                AVM_CODEC_OK);
+      EXPECT_GE(base_q, 100);
+      EXPECT_LE(base_q, 130);
+      dec.DrainEncoderPackets(&enc, &encoded_frames);
+    }
+    dec.FlushEncoder(&enc, &encoded_frames);
+    EXPECT_GE(encoded_frames, 4);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(dec.decoded_frames(), 4);
+#endif
+    avm_img_free(img);
+    dec.Destroy();
+    EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
+  }
+}
+#endif  // CONFIG_TUNE_VMAF
+
+TEST(EncodeAPI, TwoPassInvalidStats) {
+  constexpr unsigned int kWidth = 64;
+  constexpr unsigned int kHeight = 64;
+  constexpr unsigned int kNumFrames = 4;
+
+  avm_codec_iface_t *iface = avm_codec_av2_cx();
+  ASSERT_NE(iface, nullptr);
+
+  avm_codec_enc_cfg_t cfg;
+  ASSERT_EQ(AVM_CODEC_OK,
+            avm_codec_enc_config_default(iface, &cfg, AVM_USAGE_GOOD_QUALITY));
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_timebase.num = 1;
+  cfg.g_timebase.den = 30;
+  cfg.g_pass = AVM_RC_FIRST_PASS;
+  cfg.rc_end_usage = AVM_VBR;
+  cfg.rc_target_bitrate = 150;
+  cfg.g_lag_in_frames = 4;
+
+  avm_codec_ctx_t enc;
+  ASSERT_EQ(AVM_CODEC_OK, avm_codec_enc_init(&enc, iface, &cfg, 0));
+  ASSERT_EQ(AVM_CODEC_OK, avm_codec_control(&enc, AVME_SET_CPUUSED, 7));
+
+  avm_image_t *img =
+      avm_img_alloc(nullptr, AVM_IMG_FMT_I420, kWidth, kHeight, 32);
+  ASSERT_NE(img, nullptr);
+
+  std::vector<uint8_t> stats_buf;
+  size_t stats_pkt_sz = 0;
+  unsigned int stats_pkt_count = 0;
+  unsigned int frame_pkt_count = 0;
+
+  auto drain_pass1 = [&]() {
+    avm_codec_iter_t iter = nullptr;
+    while (const avm_codec_cx_pkt_t *pkt = avm_codec_get_cx_data(&enc, &iter)) {
+      if (pkt->kind == AVM_CODEC_STATS_PKT) {
+        ++stats_pkt_count;
+        const size_t sz = pkt->data.twopass_stats.sz;
+        ASSERT_GT(sz, 0u);
+        if (stats_pkt_sz == 0) {
+          stats_pkt_sz = sz;
+        } else {
+          EXPECT_EQ(sz, stats_pkt_sz);
+        }
+        const auto *bytes =
+            reinterpret_cast<const uint8_t *>(pkt->data.twopass_stats.buf);
+        stats_buf.insert(stats_buf.end(), bytes, bytes + sz);
+      } else if (pkt->kind == AVM_CODEC_CX_FRAME_PKT) {
+        ++frame_pkt_count;
+      }
+    }
+  };
+
+  for (unsigned int f = 0; f < kNumFrames; ++f) {
+    for (int p = 0; p < 3; ++p) {
+      const int h =
+          (p == 0) ? static_cast<int>(kHeight) : static_cast<int>(kHeight / 2);
+      const int w =
+          (p == 0) ? static_cast<int>(kWidth) : static_cast<int>(kWidth / 2);
+      for (int y = 0; y < h; ++y) {
+        memset(img->planes[p] + y * img->stride[p],
+               static_cast<int>((64 + f * 24 + y) & 0xff), w);
+      }
+    }
+    ASSERT_EQ(AVM_CODEC_OK, avm_codec_encode(&enc, img, f, 1, 0));
+    ASSERT_NO_FATAL_FAILURE(drain_pass1());
+  }
+  ASSERT_EQ(AVM_CODEC_OK, avm_codec_encode(&enc, nullptr, 0, 0, 0));
+  ASSERT_NO_FATAL_FAILURE(drain_pass1());
+  ASSERT_EQ(AVM_CODEC_OK, avm_codec_destroy(&enc));
+
+  ASSERT_EQ(frame_pkt_count, 0u);
+  ASSERT_EQ(stats_pkt_count, kNumFrames + 1);
+  ASSERT_EQ(stats_buf.size(), (kNumFrames + 1) * stats_pkt_sz);
+
+  cfg.g_pass = AVM_RC_LAST_PASS;
+
+  // NULL buffer.
+  cfg.rc_twopass_stats_in.buf = nullptr;
+  cfg.rc_twopass_stats_in.sz = 0;
+  EXPECT_EQ(AVM_CODEC_INVALID_PARAM, avm_codec_enc_init(&enc, iface, &cfg, 0));
+
+  // Truncated packet.
+  cfg.rc_twopass_stats_in.buf = stats_buf.data();
+  cfg.rc_twopass_stats_in.sz = stats_buf.size() - 1;
+  EXPECT_EQ(AVM_CODEC_INVALID_PARAM, avm_codec_enc_init(&enc, iface, &cfg, 0));
+
+  // Fewer than two packets.
+  cfg.rc_twopass_stats_in.buf = stats_buf.data();
+  cfg.rc_twopass_stats_in.sz = stats_pkt_sz;
+  EXPECT_EQ(AVM_CODEC_INVALID_PARAM, avm_codec_enc_init(&enc, iface, &cfg, 0));
+
+  // Missing EOS summary packet.
+  cfg.rc_twopass_stats_in.buf = stats_buf.data();
+  cfg.rc_twopass_stats_in.sz = kNumFrames * stats_pkt_sz;
+  EXPECT_EQ(AVM_CODEC_INVALID_PARAM, avm_codec_enc_init(&enc, iface, &cfg, 0));
+
+  // Valid stats buffer succeeds.
+  cfg.rc_twopass_stats_in.buf = stats_buf.data();
+  cfg.rc_twopass_stats_in.sz = stats_buf.size();
+  ASSERT_EQ(AVM_CODEC_OK, avm_codec_enc_init(&enc, iface, &cfg, 0));
+  ASSERT_EQ(AVM_CODEC_OK, avm_codec_destroy(&enc));
+  avm_img_free(img);
+}
+
+// Regression test for superblock recode abort in the fast two-pass dry pass.
+// Frames 0 and 3 share a high-contrast texture while the intervening frames are
+// flat: on frame 3, the closest refs (ranks 0 and 1) are flat and far worse
+// than the keyframe (rank >= 2), so init_mode_skip_mask() sets
+// INTER_NEAR_GLOBAL on ranks 0/1, dry-pass ref_rank_cap skips rank >= 2, NEWMV
+// on the flat refs yields illegal zero MVD, and the TPL NN skips intra
+// fallback. Previously this exhausted both attempts and aborted with
+// "The same superblock is recoded twice. Infinite loop detected?".
+TEST(EncodeAPI, DryPassSuperblockRecodeNoAbort) {
+  constexpr unsigned int kWidth = 128;
+  constexpr unsigned int kHeight = 128;
+  constexpr int kNumFrames = 7;
+
+  avm_codec_iface_t *iface = avm_codec_av2_cx();
+  avm_codec_enc_cfg_t cfg;
+  ASSERT_EQ(avm_codec_enc_config_default(iface, &cfg, AVM_USAGE_GOOD_QUALITY),
+            AVM_CODEC_OK);
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_threads = 1;
+  cfg.g_lag_in_frames = kNumFrames;
+  cfg.rc_end_usage = AVM_Q;
+
+  avm_codec_ctx_t enc;
+  ASSERT_EQ(avm_codec_enc_init(&enc, iface, &cfg, 0), AVM_CODEC_OK);
+  ASSERT_EQ(avm_codec_set_option(&enc, "enable-tip", "0"), AVM_CODEC_OK);
+  ASSERT_EQ(avm_codec_control(&enc, AVME_SET_CPUUSED, 7), AVM_CODEC_OK);
+  ASSERT_EQ(avm_codec_control(&enc, AVME_SET_QP, 120), AVM_CODEC_OK);
+
+#if CONFIG_AV2_DECODER
+  avm_codec_ctx_t dec;
+  ASSERT_EQ(avm_codec_dec_init(&dec, avm_codec_av2_dx(), nullptr, 0),
+            AVM_CODEC_OK);
+  int decoded_frames = 0;
+#endif
+
+  avm_image_t *img_tex =
+      avm_img_alloc(nullptr, AVM_IMG_FMT_I420, kWidth, kHeight, 1);
+  avm_image_t *img_flat =
+      avm_img_alloc(nullptr, AVM_IMG_FMT_I420, kWidth, kHeight, 1);
+  ASSERT_NE(img_tex, nullptr);
+  ASSERT_NE(img_flat, nullptr);
+
+  libavm_test::ACMRandom rnd(42);
+  for (unsigned int r = 0; r < kHeight; ++r) {
+    uint8_t *row =
+        img_tex->planes[AVM_PLANE_Y] + r * img_tex->stride[AVM_PLANE_Y];
+    for (unsigned int c = 0; c < kWidth; ++c) {
+      row[c] = static_cast<uint8_t>(16 + rnd.PseudoUniform(220));
+    }
+    memset(img_flat->planes[AVM_PLANE_Y] + r * img_flat->stride[AVM_PLANE_Y],
+           16, kWidth);
+  }
+  for (int p = AVM_PLANE_U; p <= AVM_PLANE_V; ++p) {
+    for (unsigned int r = 0; r < kHeight / 2; ++r) {
+      memset(img_tex->planes[p] + r * img_tex->stride[p], 128, kWidth / 2);
+      memset(img_flat->planes[p] + r * img_flat->stride[p], 128, kWidth / 2);
+    }
+  }
+
+  int encoded_packets = 0;
+  auto drain_packets = [&]() -> bool {
+    avm_codec_iter_t iter = nullptr;
+    const avm_codec_cx_pkt_t *pkt;
+    bool got_data = false;
+    while ((pkt = avm_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      got_data = true;
+      if (pkt->kind == AVM_CODEC_CX_FRAME_PKT) {
+        ++encoded_packets;
+#if CONFIG_AV2_DECODER
+        EXPECT_EQ(avm_codec_decode(
+                      &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                      pkt->data.frame.sz, nullptr),
+                  AVM_CODEC_OK);
+        avm_codec_iter_t dec_iter = nullptr;
+        while (avm_codec_get_frame(&dec, &dec_iter) != nullptr) {
+          ++decoded_frames;
+        }
+#endif
+      }
+    }
+    return got_data;
+  };
+
+  bool ok = true;
+  for (int f = 0; f < kNumFrames && ok; ++f) {
+    avm_image_t *src = (f == 0 || f == 3) ? img_tex : img_flat;
+    const avm_codec_err_t res = avm_codec_encode(&enc, src, f, 1, 0);
+    EXPECT_EQ(res, AVM_CODEC_OK) << avm_codec_error_detail(&enc);
+    if (res != AVM_CODEC_OK) {
+      ok = false;
+      break;
+    }
+    drain_packets();
+  }
+  while (ok) {
+    const avm_codec_err_t res = avm_codec_encode(&enc, nullptr, 0, 0, 0);
+    EXPECT_EQ(res, AVM_CODEC_OK) << avm_codec_error_detail(&enc);
+    if (res != AVM_CODEC_OK) {
+      ok = false;
+      break;
+    }
+    if (!drain_packets()) break;
+  }
+  if (ok) {
+    EXPECT_GT(encoded_packets, 0);
+#if CONFIG_AV2_DECODER
+    EXPECT_EQ(decoded_frames, kNumFrames);
+#endif
+  }
+
+  avm_img_free(img_tex);
+  avm_img_free(img_flat);
+#if CONFIG_AV2_DECODER
+  EXPECT_EQ(avm_codec_destroy(&dec), AVM_CODEC_OK);
+#endif
+  EXPECT_EQ(avm_codec_destroy(&enc), AVM_CODEC_OK);
 }
 
 }  // namespace

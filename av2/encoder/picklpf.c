@@ -31,6 +31,7 @@
 
 #include "av2/encoder/av2_quantize.h"
 #include "av2/encoder/encoder.h"
+#include "av2/encoder/ethread.h"
 #include "av2/encoder/picklpf.h"
 
 static void yv12_copy_plane(const YV12_BUFFER_CONFIG *src_bc,
@@ -1207,8 +1208,8 @@ static int search_filter_offsets(
     start_err = best_err = known_start_err;
   } else {
     start_err = best_err = try_filter_frame(sd, cpi, offset_mid, offset_mid,
-                                            partial_frame, plane, dir, cache,
-                                            -1, NULL);
+                                            partial_frame, plane, dir, cache, -1,
+                                            NULL);
   }
   ss_err[mid_idx] = best_err;
   mark_offset_err(ss_err_seen, mid_idx);
@@ -1497,6 +1498,11 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
       int *delta_side[MAX_MB_PLANE] = { NULL, &lf->delta_side_u,
                                         &lf->delta_side_v };
 
+      // Scale chroma deblocking RD multiplier by resized pixel-area ratio and
+      // restore shared td.mb.rdmult afterward so subsequent stages stay intact.
+      const int saved_rdmult = cpi->td.mb.rdmult;
+      cpi->td.mb.rdmult =
+          av2_scale_resized_lpf_rdmult(cpi, saved_rdmult, /*is_uv=*/1);
       for (int plane = AVM_PLANE_U; plane < num_planes; ++plane) {
         // Snapshot the unfiltered chroma plane once for both passes.
         if (!cm->bru.enabled) {
@@ -1554,6 +1560,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
           best_filter_sse[plane] = zero_filter_sse[plane];
         }
       }
+      cpi->td.mb.rdmult = saved_rdmult;
     } else {
       lf->apply_deblocking_filter_u = 0;
       lf->apply_deblocking_filter_v = 0;
@@ -1664,11 +1671,13 @@ static int tip_filter_worker_hook(void *arg1, void *arg2) {
 }
 
 static AVM_INLINE double get_tip_frame_filter_cost(
-    const YV12_BUFFER_CONFIG *sd, const YV12_BUFFER_CONFIG *tip, int bits,
-    int rdmult, int bit_depth, int num_planes) {
-  int64_t filter_sse = 0;
+    AV2_COMP *const cpi, const YV12_BUFFER_CONFIG *sd,
+    const YV12_BUFFER_CONFIG *tip, int bits, int rdmult, int bit_depth,
+    int num_planes) {
+  // The SSE of the luma plane, as avm_get_sse_plane().
+  int64_t filter_sse = av2_enc_tip_sse(cpi, sd, tip, 0 /* include_chroma */);
 
-  for (int plane = AVM_PLANE_Y; plane < num_planes; ++plane) {
+  for (int plane = AVM_PLANE_U; plane < num_planes; ++plane) {
     filter_sse += avm_get_sse_plane(sd, tip, plane);
   }
   const int rate = av2_cost_literal(bits) >> 4;
@@ -1687,7 +1696,7 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
   cm->lf.apply_deblocking_filter_tip = 1;
   cm->lf.tip_delta = tip_delta;
   init_tip_lf_parameter(cm, AVM_PLANE_Y, num_planes);
-  loop_filter_tip_frame(cm, &td->mb.e_mbd, AVM_PLANE_Y, num_planes);
+  av2_enc_loop_filter_tip_frame(cpi, AVM_PLANE_Y, num_planes);
 
   const int y_height = cpi->last_frame_uf.y_height;
   const int nstripes = (y_height + 15) / 16;
@@ -1726,14 +1735,14 @@ static double try_filter_tip_frame(AV2_COMP *const cpi, int tip_delta,
         int64_t filter_sse = 0;
         for (int i = 0; i < nstripes; ++i) filter_sse += job.stripe_sse[i];
         const int rate = av2_cost_literal(3) >> 4;
-        return RDCOST_DBL_WITH_NATIVE_BD_DIST(td->mb.rdmult, rate, filter_sse,
-                                              cm->seq_params.bit_depth);
+        return RDCOST_DBL_WITH_NATIVE_BD_DIST(
+            td->mb.rdmult, rate, filter_sse, cm->seq_params.bit_depth);
       }
     }
   }
 
   double filter_cost = get_tip_frame_filter_cost(
-      cpi->source, tip_frame_buf, /*bits=*/3, td->mb.rdmult,
+      cpi, cpi->source, tip_frame_buf, /*bits=*/3, td->mb.rdmult,
       cm->seq_params.bit_depth, num_planes);
 
   // Re-instate the unfiltered frame
@@ -1756,7 +1765,7 @@ void search_tip_filter_level(AV2_COMP *cpi, struct AV2Common *cm) {
 
   // unfiltered cost
   double unfilter_cost = get_tip_frame_filter_cost(
-      cpi->source, tip_frame_buf, /*bits=*/1, cpi->td.mb.rdmult,
+      cpi, cpi->source, tip_frame_buf, /*bits=*/1, cpi->td.mb.rdmult,
       cm->seq_params.bit_depth, num_planes);
 
   // filtered cost

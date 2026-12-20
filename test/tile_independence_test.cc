@@ -23,7 +23,8 @@
 
 namespace {
 class TileIndependenceTest
-    : public ::libavm_test::CodecTestWith3Params<int, int, int>,
+    : public ::libavm_test::CodecTestWith4Params<int, int, int,
+                                                 ::libavm_test::TestMode>,
       public ::libavm_test::EncoderTest {
  protected:
   TileIndependenceTest()
@@ -47,7 +48,7 @@ class TileIndependenceTest
 
   virtual void SetUp() {
     InitializeConfig();
-    SetMode(libavm_test::kOnePassGood);
+    SetMode(GET_PARAM(4));
   }
 
   virtual void PreEncodeFrameHook(libavm_test::VideoSource *video,
@@ -62,7 +63,7 @@ class TileIndependenceTest
   }
 
   virtual void SetCpuUsed(libavm_test::Encoder *encoder) {
-    encoder->Control(AVME_SET_CPUUSED, 5);
+    encoder->Control(AVME_SET_CPUUSED, 6);
   }
 
   void UpdateMD5(::libavm_test::Decoder *dec, const avm_codec_cx_pkt_t *pkt,
@@ -121,15 +122,26 @@ class TileIndependenceTest
 TEST_P(TileIndependenceTest, MD5Match) { DoTest(); }
 
 class TileIndependenceTestLarge : public TileIndependenceTest {
+ protected:
   virtual void SetCpuUsed(libavm_test::Encoder *encoder) {
-    encoder->Control(AVME_SET_CPUUSED, 1);
+    encoder->Control(AVME_SET_CPUUSED, cpu_used_);
   }
+
+  int cpu_used_ = 2;
 };
 
 TEST_P(TileIndependenceTestLarge, MD5Match) { DoTest(); }
 
+// Speeds 1 and 2 both derive from the speed that came before the new speed 1.
+TEST_P(TileIndependenceTestLarge, MD5MatchSpeed1) {
+  cpu_used_ = 1;
+  DoTest();
+}
+
 AV2_INSTANTIATE_TEST_SUITE(TileIndependenceTest, ::testing::Values(0, 1),
-                           ::testing::Values(0, 1), ::testing::Values(1, 2, 4));
+                           ::testing::Values(0, 1), ::testing::Values(1, 2, 4),
+                           GOODQUALITY_TEST_MODES);
 AV2_INSTANTIATE_TEST_SUITE(TileIndependenceTestLarge, ::testing::Values(0, 1),
-                           ::testing::Values(0, 1), ::testing::Values(1, 2, 4));
+                           ::testing::Values(0, 1), ::testing::Values(1, 2, 4),
+                           GOODQUALITY_TEST_MODES);
 }  // namespace

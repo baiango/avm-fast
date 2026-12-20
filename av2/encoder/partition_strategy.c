@@ -546,12 +546,14 @@ void av2_prune_partitions_before_search(
     av2_sms_unified_compute(cpi, x, sms_tree, mi_row, mi_col, bsize);
   }
 
-  if (cpi->sf.part_sf.sms_unified_prune_horz && sms_tree) {
-    av2_sms_unified_prune_horz(cpi, sms_tree, partition_search_state);
-  }
+  if (!frame_is_intra_only(cm) && sms_tree) {
+    if (cpi->sf.part_sf.sms_unified_prune_horz) {
+      av2_sms_unified_prune_horz(cpi, sms_tree, partition_search_state);
+    }
 
-  if (cpi->sf.part_sf.sms_unified_prune_vert && sms_tree) {
-    av2_sms_unified_prune_vert(cpi, x, sms_tree, partition_search_state);
+    if (cpi->sf.part_sf.sms_unified_prune_vert) {
+      av2_sms_unified_prune_vert(cpi, x, sms_tree, partition_search_state);
+    }
   }
 
   // Use simple motion search to prune out split or non-split partitions. This
@@ -559,12 +561,20 @@ void av2_prune_partitions_before_search(
   // smaller blocksize.
   // TODO (any) : Train the ML model for 'BLOCK_256X256' to enable optimization
   // for NONE partition.
+  // The model reads simple motion search features only, so it can also run in
+  // the dry pass of the fast two-pass partition search when
+  // dry_pass_simple_motion_search_split is set.
+  const int sms_split_ml_active = av2_partition_ml_pruning_active(
+      x, partition_search_state->forced_partition);
+  const int sms_split_dry_pass =
+      !sms_split_ml_active &&
+      cpi->sf.part_sf.dry_pass_simple_motion_search_split &&
+      x->apply_dry_pass_shortcuts &&
+      partition_search_state->forced_partition == PARTITION_INVALID;
   const int try_split_only =
       !cpi->is_screen_content_type &&
       cpi->sf.part_sf.simple_motion_search_split &&
-      av2_partition_ml_pruning_active(
-          x, partition_search_state->forced_partition) &&
-      bsize >= BLOCK_8X8 &&
+      (sms_split_ml_active || sms_split_dry_pass) && bsize >= BLOCK_8X8 &&
       mi_row + mi_size_high[bsize] <= mi_params->mi_rows &&
       bsize < BLOCK_256X256 &&
       mi_col + mi_size_wide[bsize] <= mi_params->mi_cols &&
@@ -574,7 +584,8 @@ void av2_prune_partitions_before_search(
   if (try_split_only) {
     av2_simple_motion_search_based_split(cpi, x, sms_tree, mi_row, mi_col,
                                          bsize, partition_search_state);
-    if (!partition_search_state->partition_allowed[PARTITION_NONE]) {
+    if (!partition_search_state->partition_allowed[PARTITION_NONE] &&
+        !sms_split_dry_pass) {
       av2_cache_best_partition(x->sms_bufs, mi_row, mi_col, bsize, cm->sb_size,
                                PARTITION_HORZ, (int8_t)pc_tree->region_type);
       const int mi_step = mi_size_high[bsize] / 2;
@@ -702,106 +713,61 @@ static INLINE int get_sms_arr_1d_idx(int mi_bsize, int mi_in_sb) {
     return sms_bufs->b_##width##x##height##_##sdp_flag;   \
   }
 
+#define SMS_ARR_BSIZE_CASES(sdp_flag)           \
+  /* Square blocks */                           \
+  MAKE_SMS_ARR_SWITCH_CASE(256, 256, sdp_flag); \
+  MAKE_SMS_ARR_SWITCH_CASE(128, 128, sdp_flag); \
+  MAKE_SMS_ARR_SWITCH_CASE(64, 64, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(32, 32, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(16, 16, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(8, 8, sdp_flag);     \
+  MAKE_SMS_ARR_SWITCH_CASE(4, 4, sdp_flag);     \
+  /* 1:2 blocks */                              \
+  MAKE_SMS_ARR_SWITCH_CASE(128, 256, sdp_flag); \
+  MAKE_SMS_ARR_SWITCH_CASE(64, 128, sdp_flag);  \
+  MAKE_SMS_ARR_SWITCH_CASE(32, 64, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(16, 32, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(8, 16, sdp_flag);    \
+  MAKE_SMS_ARR_SWITCH_CASE(4, 8, sdp_flag);     \
+  /* 2:1 blocks */                              \
+  MAKE_SMS_ARR_SWITCH_CASE(256, 128, sdp_flag); \
+  MAKE_SMS_ARR_SWITCH_CASE(128, 64, sdp_flag);  \
+  MAKE_SMS_ARR_SWITCH_CASE(64, 32, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(32, 16, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(16, 8, sdp_flag);    \
+  MAKE_SMS_ARR_SWITCH_CASE(8, 4, sdp_flag);     \
+  /* 1:4 blocks */                              \
+  MAKE_SMS_ARR_SWITCH_CASE(16, 64, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(8, 32, sdp_flag);    \
+  MAKE_SMS_ARR_SWITCH_CASE(4, 16, sdp_flag);    \
+  /* 4:1 blocks */                              \
+  MAKE_SMS_ARR_SWITCH_CASE(64, 16, sdp_flag);   \
+  MAKE_SMS_ARR_SWITCH_CASE(32, 8, sdp_flag);    \
+  MAKE_SMS_ARR_SWITCH_CASE(16, 4, sdp_flag);    \
+  /* 1:8 blocks */                              \
+  MAKE_SMS_ARR_SWITCH_CASE(8, 64, sdp_flag);    \
+  MAKE_SMS_ARR_SWITCH_CASE(4, 32, sdp_flag);    \
+  /* 8:1 blocks */                              \
+  MAKE_SMS_ARR_SWITCH_CASE(64, 8, sdp_flag);    \
+  MAKE_SMS_ARR_SWITCH_CASE(32, 4, sdp_flag);
+
 // Returns the buffer in SimpleMotionDataBufs that correspond to bsize.
 static INLINE SimpleMotionData *get_sms_arr(SimpleMotionDataBufs *sms_bufs,
                                             BLOCK_SIZE bsize,
                                             int8_t region_type) {
   if (region_type == 1) {
     switch (bsize) {
-      // Square blocks
-      MAKE_SMS_ARR_SWITCH_CASE(256, 256, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(128, 128, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(64, 64, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 32, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 16, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 8, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 4, 1);
-
-      // 1:2 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(128, 256, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(64, 128, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 64, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 32, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 16, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 8, 1);
-
-      // 2:1 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(256, 128, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(128, 64, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(64, 32, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 16, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 8, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 4, 1);
-
-      // 1:4 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(16, 64, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 32, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 16, 1);
-
-      // 4:1 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(64, 16, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 8, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 4, 1);
-
-      // 1:8 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(8, 64, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 32, 1);
-
-      // 8:1 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(64, 8, 1);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 4, 1);
-
+      SMS_ARR_BSIZE_CASES(1)
       default: assert(0 && "Invalid bsize"); return NULL;
     }
   } else {  // region_type = 0
     switch (bsize) {
-      // Square blocks
-      MAKE_SMS_ARR_SWITCH_CASE(256, 256, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(128, 128, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(64, 64, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 32, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 16, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 8, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 4, 0);
-
-      // 1:2 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(128, 256, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(64, 128, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 64, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 32, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 16, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 8, 0);
-
-      // 2:1 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(256, 128, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(128, 64, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(64, 32, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 16, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 8, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 4, 0);
-
-      // 1:4 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(16, 64, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(8, 32, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 16, 0);
-
-      // 4:1 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(64, 16, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 8, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(16, 4, 0);
-
-      // 1:8 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(8, 64, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(4, 32, 0);
-
-      // 8:1 blocks
-      MAKE_SMS_ARR_SWITCH_CASE(64, 8, 0);
-      MAKE_SMS_ARR_SWITCH_CASE(32, 4, 0);
-
+      SMS_ARR_BSIZE_CASES(0)
       default: assert(0 && "Invalid bsize"); return NULL;
     }
   }
 }
+#undef SMS_ARR_BSIZE_CASES
 #undef MAKE_SMS_ARR_SWITCH_CASE
 
 // Retrieves the SimpleMotionData from SimpleMotionDataBufs

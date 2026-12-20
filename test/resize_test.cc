@@ -11,11 +11,15 @@
  */
 
 #include <climits>
+#include <cmath>
 #include <vector>
 #include "avm_dsp/avm_dsp_common.h"
+#include "avm_ports/avm_timer.h"
+#include "common/lanczos_resample.h"
 #include "common/tools_common.h"
 #include "av2/encoder/encoder.h"
 #include "third_party/googletest/src/googletest/include/gtest/gtest.h"
+#include "test/acm_random.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
 #include "test/i420_video_source.h"
@@ -399,6 +403,1040 @@ GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(ResizeModeTestLarge);
 //    ::testing::Values(::libavm_test::kOnePassGood,
 //    ::libavm_test::kTwoPassGood),
 //    ::testing::Values(1, 2), ::testing::Values(8, 12, 16),
-//    ::testing::Values(8, 12, 16), ::testing::Range(2, 7));
+//    ::testing::Values(8, 12, 16), ::testing::Range(3, 8));
+
+// Synthetic video source with smooth gradients in the first two subgops and
+// higher-frequency spatial patterns in later subgops to exercise dynamic and
+// subgop resize mode decisions without external test files.
+class SyntheticSubgopVideoSource : public ::libavm_test::DummyVideoSource {
+ public:
+  static constexpr unsigned int kWidth = 128;
+  static constexpr unsigned int kHeight = 96;
+  static constexpr unsigned int kFrames = 17;
+
+  SyntheticSubgopVideoSource() {
+    SetSize(kWidth, kHeight);
+    set_limit(kFrames);
+  }
+
+  ~SyntheticSubgopVideoSource() override {}
+
+ protected:
+  static int SmoothWave(unsigned int u) {
+    const unsigned int phase = u & 511u;
+    return static_cast<int>(phase < 256u ? phase : (511u - phase));
+  }
+
+  void FillFrame() override {
+    if (img_ == NULL) return;
+    uint8_t *y_plane = img_->planes[AVM_PLANE_Y];
+    const int y_stride = img_->stride[AVM_PLANE_Y];
+    for (unsigned int r = 0; r < height_; ++r) {
+      for (unsigned int c = 0; c < width_; ++c) {
+        if (frame_ <= 8) {
+          // Continuous counter-propagating smooth waves: low spatial resampling
+          // MSE without wraparound step cliffs and distributed
+          // non-translational temporal residual energy, favoring downscaling.
+          const int w1 = SmoothWave(r * 6u + c * 4u + frame_ * 53u);
+          const int w2 = SmoothWave(r * 4u + (kWidth - c) * 6u + frame_ * 79u);
+          y_plane[r * y_stride + c] = static_cast<uint8_t>((w1 + w2) >> 1);
+        } else {
+          // High-frequency pattern: higher resampling MSE, favors larger scale.
+          y_plane[r * y_stride + c] = static_cast<uint8_t>(
+              (((r ^ c) * 37 + frame_ * 13) & 0xff) ^ ((r & 1) ? 0x55 : 0xaa));
+        }
+      }
+    }
+    for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+      uint8_t *uv_plane = img_->planes[plane];
+      const int uv_stride = img_->stride[plane];
+      const unsigned int uv_h = (height_ + 1) >> 1;
+      const unsigned int uv_w = (width_ + 1) >> 1;
+      for (unsigned int r = 0; r < uv_h; ++r) {
+        memset(uv_plane + r * uv_stride, 128, uv_w);
+      }
+    }
+  }
+};
+
+class ResizeDynamicAndSubgopTest
+    : public ::libavm_test::CodecTestWith2Params<libavm_test::TestMode, int>,
+      public ::libavm_test::EncoderTest {
+ protected:
+  static constexpr int kSubgopInterval = 4;
+
+  ResizeDynamicAndSubgopTest()
+      : EncoderTest(GET_PARAM(0)), encoding_mode_(GET_PARAM(1)),
+        resize_mode_(GET_PARAM(2)) {}
+  ~ResizeDynamicAndSubgopTest() override {}
+
+  void SetUp() override {
+    InitializeConfig();
+    SetMode(encoding_mode_);
+    const avm_rational timebase = { 1, 30 };
+    cfg_.g_timebase = timebase;
+    cfg_.rc_end_usage = AVM_Q;
+    cfg_.g_threads = 1;
+    cfg_.g_lag_in_frames = 17;
+    cfg_.rc_resize_mode = resize_mode_;
+  }
+
+  void PreEncodeFrameHook(::libavm_test::VideoSource *video,
+                          ::libavm_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      encoder->Control(AVME_SET_CPUUSED, 7);
+      encoder->Control(AVME_SET_ENABLEAUTOALTREF, 1);
+      encoder->Control(AV2E_SET_MIN_GF_INTERVAL, kSubgopInterval);
+      encoder->Control(AV2E_SET_MAX_GF_INTERVAL, kSubgopInterval);
+      encoder->Control(AVME_SET_QP, 210);
+    }
+  }
+
+  void DecompressedFrameHook(const avm_image_t &img,
+                             avm_codec_pts_t pts) override {
+    frame_info_list_.push_back(FrameInfo(pts, img.d_w, img.d_h));
+  }
+
+  ::libavm_test::TestMode encoding_mode_;
+  int resize_mode_;
+  std::vector<FrameInfo> frame_info_list_;
+};
+
+TEST_P(ResizeDynamicAndSubgopTest, SubgopFramesShareScale) {
+  SyntheticSubgopVideoSource video;
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticSubgopVideoSource::kFrames));
+
+  bool saw_downscaled_frame = false;
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    if (frame_info_list_[i].w < SyntheticSubgopVideoSource::kWidth ||
+        frame_info_list_[i].h < SyntheticSubgopVideoSource::kHeight) {
+      saw_downscaled_frame = true;
+    }
+  }
+  EXPECT_TRUE(saw_downscaled_frame);
+
+  // In RESIZE_RANDOM_SUBGOP and RESIZE_DYNAMIC_SUBGOP modes, every frame
+  // within each subgop after the keyframe (frames [1..4], [5..8], [9..12],
+  // [13..16]) must be coded at the same dimensions.
+  if (resize_mode_ == RESIZE_RANDOM_SUBGOP ||
+      resize_mode_ == RESIZE_DYNAMIC_SUBGOP) {
+    for (size_t subgop_start = 1;
+         subgop_start + kSubgopInterval <= frame_info_list_.size();
+         subgop_start += kSubgopInterval) {
+      const unsigned int subgop_w = frame_info_list_[subgop_start].w;
+      const unsigned int subgop_h = frame_info_list_[subgop_start].h;
+      for (int offset = 1; offset < kSubgopInterval; ++offset) {
+        const size_t idx = subgop_start + offset;
+        EXPECT_EQ(frame_info_list_[idx].w, subgop_w)
+            << "Frame " << idx << " width differs from subgop start frame "
+            << subgop_start;
+        EXPECT_EQ(frame_info_list_[idx].h, subgop_h)
+            << "Frame " << idx << " height differs from subgop start frame "
+            << subgop_start;
+      }
+    }
+  }
+  if (resize_mode_ == RESIZE_DYNAMIC || resize_mode_ == RESIZE_DYNAMIC_SUBGOP) {
+    // Smooth first subgop (frames 1..4) should be downscaled relative to the
+    // high-frequency third subgop (frames 9..12).
+    EXPECT_LT(frame_info_list_[1].w, SyntheticSubgopVideoSource::kWidth);
+    EXPECT_GT(frame_info_list_[9].w, frame_info_list_[1].w);
+  }
+}
+
+AV2_INSTANTIATE_TEST_SUITE(
+    ResizeDynamicAndSubgopTest, ::testing::Values(::libavm_test::kOnePassGood),
+    ::testing::Values(static_cast<int>(RESIZE_DYNAMIC),
+                      static_cast<int>(RESIZE_RANDOM_SUBGOP),
+                      static_cast<int>(RESIZE_DYNAMIC_SUBGOP)));
+
+class ResizeDynamicZeroLagTest
+    : public ::libavm_test::CodecTestWithParam<libavm_test::TestMode>,
+      public ::libavm_test::EncoderTest {
+ protected:
+  ResizeDynamicZeroLagTest() : EncoderTest(GET_PARAM(0)) {}
+  ~ResizeDynamicZeroLagTest() override {}
+
+  void SetUp() override {
+    InitializeConfig();
+    SetMode(GET_PARAM(1));
+    const avm_rational timebase = { 1, 30 };
+    cfg_.g_timebase = timebase;
+    cfg_.rc_end_usage = AVM_Q;
+    cfg_.g_threads = 1;
+    cfg_.g_lag_in_frames = 0;
+    cfg_.rc_resize_mode = RESIZE_DYNAMIC;
+  }
+
+  void PreEncodeFrameHook(::libavm_test::VideoSource *video,
+                          ::libavm_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      encoder->Control(AVME_SET_CPUUSED, 7);
+      encoder->Control(AVME_SET_ENABLEAUTOALTREF, 0);
+      encoder->Control(AV2E_SET_MIN_GF_INTERVAL, 4);
+      encoder->Control(AV2E_SET_MAX_GF_INTERVAL, 4);
+      encoder->Control(AVME_SET_QP, 210);
+    }
+  }
+
+  void DecompressedFrameHook(const avm_image_t &img,
+                             avm_codec_pts_t pts) override {
+    frame_info_list_.push_back(FrameInfo(pts, img.d_w, img.d_h));
+  }
+
+  std::vector<FrameInfo> frame_info_list_;
+};
+
+TEST_P(ResizeDynamicZeroLagTest, AdaptsScaleAcrossCutInLowDelay) {
+  SyntheticSubgopVideoSource video;
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticSubgopVideoSource::kFrames));
+
+  // Smooth inter frames (frames 2..8) in zero-lag low-delay mode should
+  // downscale, and high-frequency frames after the cut at frame 9 should
+  // recover to larger coded width.
+  EXPECT_LT(frame_info_list_[2].w, SyntheticSubgopVideoSource::kWidth);
+  EXPECT_GT(frame_info_list_[9].w, frame_info_list_[2].w);
+}
+
+AV2_INSTANTIATE_TEST_SUITE(ResizeDynamicZeroLagTest,
+                           ::testing::Values(::libavm_test::kOnePassGood));
+
+// Synthetic screen-content source with sharp 2-color UI/text blocks (high
+// contrast, <= 4 colors per 16x16 block) to verify that RESIZE_DYNAMIC keeps
+// native resolution even without explicit screen-content tuning.
+class SyntheticScreenContentVideoSource
+    : public ::libavm_test::DummyVideoSource {
+ public:
+  static constexpr unsigned int kWidth = 128;
+  static constexpr unsigned int kHeight = 96;
+  static constexpr unsigned int kFrames = 17;
+
+  SyntheticScreenContentVideoSource() {
+    SetSize(kWidth, kHeight);
+    set_limit(kFrames);
+  }
+
+  ~SyntheticScreenContentVideoSource() override {}
+
+ protected:
+  void FillFrame() override {
+    if (img_ == NULL) return;
+    uint8_t *y_plane = img_->planes[AVM_PLANE_Y];
+    const int y_stride = img_->stride[AVM_PLANE_Y];
+    for (unsigned int r = 0; r < height_; ++r) {
+      for (unsigned int c = 0; c < width_; ++c) {
+        // Flat canvas with sharp 2-color horizontal/vertical UI bars that shift
+        // smoothly across frames.
+        const unsigned int shifted_r = (r + frame_ * 2u) & 15u;
+        const unsigned int shifted_c = (c + frame_ * 3u) & 31u;
+        const bool is_fg = (shifted_r >= 6u && shifted_r <= 9u) &&
+                           (shifted_c >= 4u && shifted_c <= 27u);
+        y_plane[r * y_stride + c] = is_fg ? 230 : 24;
+      }
+    }
+    for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+      uint8_t *uv_plane = img_->planes[plane];
+      const int uv_stride = img_->stride[plane];
+      const unsigned int uv_h = (height_ + 1) >> 1;
+      const unsigned int uv_w = (width_ + 1) >> 1;
+      for (unsigned int r = 0; r < uv_h; ++r) {
+        memset(uv_plane + r * uv_stride, 128, uv_w);
+      }
+    }
+  }
+};
+
+class ResizeDynamicScreenContentGuardTest
+    : public ::libavm_test::CodecTestWithParam<libavm_test::TestMode>,
+      public ::libavm_test::EncoderTest {
+ protected:
+  ResizeDynamicScreenContentGuardTest()
+      : EncoderTest(GET_PARAM(0)), tune_screen_(false) {}
+  ~ResizeDynamicScreenContentGuardTest() override {}
+
+  void SetUp() override {
+    InitializeConfig();
+    SetMode(GET_PARAM(1));
+    const avm_rational timebase = { 1, 30 };
+    cfg_.g_timebase = timebase;
+    cfg_.rc_end_usage = AVM_Q;
+    cfg_.g_threads = 1;
+    cfg_.g_lag_in_frames = 17;
+    cfg_.rc_resize_mode = RESIZE_DYNAMIC;
+  }
+
+  void PreEncodeFrameHook(::libavm_test::VideoSource *video,
+                          ::libavm_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      encoder->Control(AVME_SET_CPUUSED, 7);
+      encoder->Control(AVME_SET_ENABLEAUTOALTREF, 1);
+      encoder->Control(AV2E_SET_MIN_GF_INTERVAL, 4);
+      encoder->Control(AV2E_SET_MAX_GF_INTERVAL, 4);
+      encoder->Control(AVME_SET_QP, 210);
+      if (tune_screen_) {
+        encoder->Control(AV2E_SET_TUNE_CONTENT, AVM_CONTENT_SCREEN);
+      }
+    }
+  }
+
+  void DecompressedFrameHook(const avm_image_t &img,
+                             avm_codec_pts_t pts) override {
+    frame_info_list_.push_back(FrameInfo(pts, img.d_w, img.d_h));
+  }
+
+  bool tune_screen_;
+  std::vector<FrameInfo> frame_info_list_;
+};
+
+TEST_P(ResizeDynamicScreenContentGuardTest, KeepsNativeOnSharpScreenContent) {
+  tune_screen_ = false;
+  frame_info_list_.clear();
+  SyntheticScreenContentVideoSource video;
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticScreenContentVideoSource::kFrames));
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    EXPECT_EQ(frame_info_list_[i].w, SyntheticScreenContentVideoSource::kWidth)
+        << "Frame " << i << " unexpectedly resized on sharp screen content";
+    EXPECT_EQ(frame_info_list_[i].h, SyntheticScreenContentVideoSource::kHeight)
+        << "Frame " << i << " unexpectedly resized on sharp screen content";
+  }
+}
+
+TEST_P(ResizeDynamicScreenContentGuardTest, KeepsNativeOnScreenContentTuning) {
+  tune_screen_ = true;
+  frame_info_list_.clear();
+  SyntheticSubgopVideoSource video;
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticSubgopVideoSource::kFrames));
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    EXPECT_EQ(frame_info_list_[i].w, SyntheticSubgopVideoSource::kWidth)
+        << "Frame " << i << " unexpectedly resized with AVM_CONTENT_SCREEN";
+    EXPECT_EQ(frame_info_list_[i].h, SyntheticSubgopVideoSource::kHeight)
+        << "Frame " << i << " unexpectedly resized with AVM_CONTENT_SCREEN";
+  }
+}
+
+AV2_INSTANTIATE_TEST_SUITE(ResizeDynamicScreenContentGuardTest,
+                           ::testing::Values(::libavm_test::kOnePassGood));
+
+// Synthetic strongly anisotropic source: crisp multi-level high-frequency
+// oscillations along one axis paired with smooth gradients along the orthogonal
+// axis and temporal phase/intensity motion, verifying that RESIZE_DYNAMIC
+// activates anisotropic downscaling along the softer axis while keeping the
+// sharper axis at higher (or native) resolution.
+class SyntheticAnisotropicVideoSource : public ::libavm_test::DummyVideoSource {
+ public:
+  static constexpr unsigned int kWidth = 256;
+  static constexpr unsigned int kHeight = 192;
+  static constexpr unsigned int kFrames = 17;
+
+  explicit SyntheticAnisotropicVideoSource(bool h_softer = false)
+      : h_softer_(h_softer) {
+    SetSize(kWidth, kHeight);
+    set_limit(kFrames);
+  }
+
+  ~SyntheticAnisotropicVideoSource() override {}
+
+ protected:
+  void FillFrame() override {
+    if (img_ == NULL) return;
+    uint8_t *y_plane = img_->planes[AVM_PLANE_Y];
+    const int y_stride = img_->stride[AVM_PLANE_Y];
+    const double t = static_cast<double>(frame_);
+    for (unsigned int r = 0; r < height_; ++r) {
+      const double y = static_cast<double>(r);
+      for (unsigned int c = 0; c < width_; ++c) {
+        const double x = static_cast<double>(c);
+        const double soft_coord = h_softer_ ? x : y;
+        const double sharp_coord = h_softer_ ? y : x;
+        const double base = 128.0 +
+                            24.0 * std::sin(0.05 * soft_coord + 0.7 * t) +
+                            18.0 * std::sin(0.03 * soft_coord - 1.1 * t);
+        const double hf = 38.0 * std::sin(1.65 * sharp_coord + 1.15 * t) +
+                          26.0 * std::sin(2.35 * sharp_coord - 1.45 * t);
+        const int val = static_cast<int>(std::lround(base + hf));
+        y_plane[r * y_stride + c] =
+            static_cast<uint8_t>(val < 16 ? 16 : (val > 235 ? 235 : val));
+      }
+    }
+    for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+      uint8_t *uv_plane = img_->planes[plane];
+      const int uv_stride = img_->stride[plane];
+      const unsigned int uv_h = (height_ + 1) >> 1;
+      const unsigned int uv_w = (width_ + 1) >> 1;
+      for (unsigned int r = 0; r < uv_h; ++r) {
+        memset(uv_plane + r * uv_stride, 128, uv_w);
+      }
+    }
+  }
+
+  bool h_softer_;
+};
+
+class ResizeDynamicAnisotropicTest
+    : public ::libavm_test::CodecTestWithParam<libavm_test::TestMode>,
+      public ::libavm_test::EncoderTest {
+ protected:
+  ResizeDynamicAnisotropicTest() : EncoderTest(GET_PARAM(0)) {}
+  ~ResizeDynamicAnisotropicTest() override {}
+
+  void SetUp() override {
+    InitializeConfig();
+    SetMode(GET_PARAM(1));
+    const avm_rational timebase = { 1, 30 };
+    cfg_.g_timebase = timebase;
+    cfg_.rc_end_usage = AVM_Q;
+    cfg_.g_threads = 1;
+    cfg_.g_lag_in_frames = 17;
+    cfg_.rc_resize_mode = RESIZE_DYNAMIC;
+  }
+
+  void PreEncodeFrameHook(::libavm_test::VideoSource *video,
+                          ::libavm_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      encoder->Control(AVME_SET_CPUUSED, 7);
+      encoder->Control(AVME_SET_ENABLEAUTOALTREF, 1);
+      encoder->Control(AV2E_SET_MIN_GF_INTERVAL, 8);
+      encoder->Control(AV2E_SET_MAX_GF_INTERVAL, 8);
+      encoder->Control(AVME_SET_QP, 225);
+    }
+  }
+
+  void DecompressedFrameHook(const avm_image_t &img,
+                             avm_codec_pts_t pts) override {
+    frame_info_list_.push_back(FrameInfo(pts, img.d_w, img.d_h));
+  }
+
+  std::vector<FrameInfo> frame_info_list_;
+};
+
+TEST_P(ResizeDynamicAnisotropicTest, ActivatesAnisotropicOnDirectionalContent) {
+  frame_info_list_.clear();
+  SyntheticAnisotropicVideoSource video(/*h_softer=*/false);
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticAnisotropicVideoSource::kFrames));
+  int aniso_v_down_frames = 0;
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    const unsigned int w = frame_info_list_[i].w;
+    const unsigned int h = frame_info_list_[i].h;
+    if (w * SyntheticAnisotropicVideoSource::kHeight >
+        h * SyntheticAnisotropicVideoSource::kWidth) {
+      ++aniso_v_down_frames;
+    }
+  }
+  EXPECT_GT(aniso_v_down_frames, 0)
+      << "Expected anisotropic vertical downscaling (f1="
+      << frame_info_list_[1].w << "x" << frame_info_list_[1].h
+      << ", f4=" << frame_info_list_[4].w << "x" << frame_info_list_[4].h
+      << ")";
+}
+
+TEST_P(ResizeDynamicAnisotropicTest,
+       ActivatesAnisotropicOnHorizontalSoftContent) {
+  frame_info_list_.clear();
+  SyntheticAnisotropicVideoSource video(/*h_softer=*/true);
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticAnisotropicVideoSource::kFrames));
+  int aniso_h_down_frames = 0;
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    const unsigned int w = frame_info_list_[i].w;
+    const unsigned int h = frame_info_list_[i].h;
+    if (w * SyntheticAnisotropicVideoSource::kHeight <
+        h * SyntheticAnisotropicVideoSource::kWidth) {
+      ++aniso_h_down_frames;
+    }
+  }
+  EXPECT_GT(aniso_h_down_frames, 0)
+      << "Expected anisotropic horizontal downscaling (f1="
+      << frame_info_list_[1].w << "x" << frame_info_list_[1].h
+      << ", f4=" << frame_info_list_[4].w << "x" << frame_info_list_[4].h
+      << ")";
+}
+
+TEST_P(ResizeDynamicAnisotropicTest, DisallowsAnisotropicWhenDisabled) {
+  cfg_.rc_resize_aniso_allowed = 0;
+  frame_info_list_.clear();
+  SyntheticAnisotropicVideoSource video(/*h_softer=*/false);
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticAnisotropicVideoSource::kFrames));
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    const unsigned int w = frame_info_list_[i].w;
+    const unsigned int h = frame_info_list_[i].h;
+    EXPECT_EQ(w * SyntheticAnisotropicVideoSource::kHeight,
+              h * SyntheticAnisotropicVideoSource::kWidth)
+        << "Frame " << i << " unexpectedly used anisotropic scale " << w << "x"
+        << h << " with rc_resize_aniso_allowed=0";
+  }
+}
+
+AV2_INSTANTIATE_TEST_SUITE(ResizeDynamicAnisotropicTest,
+                           ::testing::Values(::libavm_test::kOnePassGood));
+
+// Synthetic 1080p source whose first subgop has smooth, low-frequency moving
+// waves (triggering Stage-2 deep dynamic RPR below 1/2x, e.g. 640x360) and
+// whose second subgop cuts to sharp high-frequency checkerboard detail
+// (verifying clean recovery to native 1920x1080 with normative DPB refs).
+class SyntheticDeepScaleVideoSource : public ::libavm_test::DummyVideoSource {
+ public:
+  static constexpr unsigned int kWidth = 1920;
+  static constexpr unsigned int kHeight = 1080;
+  static constexpr unsigned int kFrames = 17;
+
+  SyntheticDeepScaleVideoSource() {
+    SetSize(kWidth, kHeight);
+    set_limit(kFrames);
+  }
+
+  ~SyntheticDeepScaleVideoSource() override {}
+
+ protected:
+  void FillFrame() override {
+    if (img_ == NULL) return;
+    uint8_t *y_plane = img_->planes[AVM_PLANE_Y];
+    const int y_stride = img_->stride[AVM_PLANE_Y];
+    if (frame_ <= 8) {
+      const double t = static_cast<double>(frame_);
+      const double phase_r = std::cos(1.3 * t);
+      const double phase_c = std::sin(1.3 * t);
+      double row_lut[kHeight];
+      double col_lut[kWidth];
+      for (unsigned int r = 0; r < height_; ++r) {
+        row_lut[r] = 48.0 * phase_r * std::sin(0.06 * static_cast<double>(r));
+      }
+      for (unsigned int c = 0; c < width_; ++c) {
+        col_lut[c] = 48.0 * phase_c * std::sin(0.055 * static_cast<double>(c));
+      }
+      for (unsigned int r = 0; r < height_; ++r) {
+        uint8_t *row = y_plane + r * y_stride;
+        const double rv = 128.0 + row_lut[r];
+        for (unsigned int c = 0; c < width_; ++c) {
+          const int val = static_cast<int>(rv + col_lut[c]);
+          row[c] =
+              static_cast<uint8_t>(val < 16 ? 16 : (val > 235 ? 235 : val));
+        }
+      }
+    } else {
+      const unsigned int shift = frame_ & 3u;
+      for (unsigned int r = 0; r < height_; ++r) {
+        uint8_t *row = y_plane + r * y_stride;
+        const unsigned int ry = ((r + shift) >> 1) & 1u;
+        for (unsigned int c = 0; c < width_; ++c) {
+          const unsigned int cx = ((c + shift) >> 1) & 1u;
+          row[c] = ((ry ^ cx) != 0u) ? 200 : 56;
+        }
+      }
+    }
+    for (int plane = AVM_PLANE_U; plane <= AVM_PLANE_V; ++plane) {
+      uint8_t *uv_plane = img_->planes[plane];
+      const int uv_stride = img_->stride[plane];
+      const unsigned int uv_h = (height_ + 1) >> 1;
+      const unsigned int uv_w = (width_ + 1) >> 1;
+      for (unsigned int r = 0; r < uv_h; ++r) {
+        memset(uv_plane + r * uv_stride, 128, uv_w);
+      }
+    }
+  }
+};
+
+class ResizeDynamicDeepScaleTest
+    : public ::libavm_test::CodecTestWith2Params<libavm_test::TestMode, int>,
+      public ::libavm_test::EncoderTest {
+ protected:
+  ResizeDynamicDeepScaleTest() : EncoderTest(GET_PARAM(0)) {}
+  ~ResizeDynamicDeepScaleTest() override {}
+
+  void SetUp() override {
+    InitializeConfig();
+    SetMode(GET_PARAM(1));
+    const avm_rational timebase = { 1, 30 };
+    cfg_.g_timebase = timebase;
+    cfg_.rc_end_usage = AVM_Q;
+    cfg_.g_threads = 4;
+    cfg_.g_lag_in_frames = 17;
+    cfg_.rc_resize_mode = GET_PARAM(2);
+    cfg_.kf_min_dist = 65;
+    cfg_.kf_max_dist = 65;
+    cfg_.use_fixed_qp_offsets = 1;
+  }
+
+  void PreEncodeFrameHook(::libavm_test::VideoSource *video,
+                          ::libavm_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      encoder->Control(AVME_SET_CPUUSED, 7);
+      encoder->Control(AV2E_SET_TILE_COLUMNS, 2);
+      encoder->Control(AVME_SET_ENABLEAUTOALTREF, 1);
+      encoder->Control(AV2E_SET_MIN_GF_INTERVAL, 8);
+      encoder->Control(AV2E_SET_MAX_GF_INTERVAL, 8);
+      encoder->Control(AVME_SET_QP, 235);
+    }
+  }
+
+  void DecompressedFrameHook(const avm_image_t &img,
+                             avm_codec_pts_t pts) override {
+    frame_info_list_.push_back(FrameInfo(pts, img.d_w, img.d_h));
+  }
+
+  std::vector<FrameInfo> frame_info_list_;
+};
+
+TEST_P(ResizeDynamicDeepScaleTest, DeepScaleBelowHalfAndRecoverOnCut) {
+  frame_info_list_.clear();
+  SyntheticDeepScaleVideoSource video;
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  ASSERT_EQ(frame_info_list_.size(),
+            static_cast<size_t>(SyntheticDeepScaleVideoSource::kFrames));
+  int deep_frames = 0;
+  int recovered_frames = 0;
+  for (size_t i = 0; i < frame_info_list_.size(); ++i) {
+    const unsigned int w = frame_info_list_[i].w;
+    const unsigned int h = frame_info_list_[i].h;
+    if (w < SyntheticDeepScaleVideoSource::kWidth / 2 &&
+        h < SyntheticDeepScaleVideoSource::kHeight / 2) {
+      ++deep_frames;
+    }
+    if (i >= 10 && w == SyntheticDeepScaleVideoSource::kWidth &&
+        h == SyntheticDeepScaleVideoSource::kHeight) {
+      ++recovered_frames;
+    }
+  }
+  EXPECT_GT(deep_frames, 0)
+      << "Expected Stage-2 deep RPR (<960x540) on smooth 1080p subgop (f0="
+      << frame_info_list_[0].w << "x" << frame_info_list_[0].h
+      << ", f4=" << frame_info_list_[4].w << "x" << frame_info_list_[4].h
+      << ")";
+  EXPECT_GT(recovered_frames, 0)
+      << "Expected clean recovery to 1920x1080 after cut to sharp content (f12="
+      << frame_info_list_[12].w << "x" << frame_info_list_[12].h << ")";
+}
+
+AV2_INSTANTIATE_TEST_SUITE(
+    ResizeDynamicDeepScaleTest, ::testing::Values(::libavm_test::kOnePassGood),
+    ::testing::Values(static_cast<int>(RESIZE_DYNAMIC),
+                      static_cast<int>(RESIZE_DYNAMIC_SUBGOP)));
+
+#if !CONFIG_SHARED
+TEST(LanczosResampleSimdTest, Resample1DBitExact) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  static const int kRatios[][2] = { { 8, 9 },  { 4, 5 },  { 8, 11 }, { 2, 3 },
+                                    { 8, 13 }, { 4, 7 },  { 8, 15 }, { 1, 2 },
+                                    { 9, 8 },  { 5, 4 },  { 3, 2 },  { 7, 4 },
+                                    { 2, 1 },  { 13, 16 } };
+  for (size_t r = 0; r < sizeof(kRatios) / sizeof(kRatios[0]); ++r) {
+    const int p = kRatios[r][0];
+    const int q = kRatios[r][1];
+    for (int a : { 3, 5 }) {
+      for (int sub : { 0, 1 }) {
+        RationalResampleFilter rf;
+        const double x0 =
+            sub ? static_cast<double>('d') : static_cast<double>('c');
+        ASSERT_EQ(get_resample_filter(p, q, a, x0, EXT_REPEAT, WIN_LANCZOS, sub,
+                                      14, &rf),
+                  1);
+        for (int inlen : { 3, 5, 31, 64, 97, 130 }) {
+          const int outlen = std::max(1, (inlen * p + q / 2) / q);
+          std::vector<int16_t> in(inlen);
+          std::vector<int16_t> out_c(outlen, 0);
+          std::vector<int16_t> out_simd(outlen, 0);
+
+          // Test signed and unsigned inputs, clip profiles (including bits=16
+          // scalar fallback), and downshift=0/8/14.
+          for (int mode = 0; mode < 5; ++mode) {
+            for (int i = 0; i < inlen; ++i) {
+              if (mode == 0) {
+                in[i] = static_cast<int16_t>(rnd.Rand16() & 0x3ff);
+              } else if (mode == 1 || mode == 3) {
+                in[i] = static_cast<int16_t>((rnd.Rand16() & 0xfff) - 2048);
+              } else if (mode == 2) {
+                in[i] = (i & 1) ? 4095 : -4095;
+              } else {
+                in[i] = static_cast<int16_t>((i & 1) ? 1 : -1);
+              }
+            }
+            ClipProfile clip_unsigned = { 10, 0 };
+            ClipProfile clip_signed = { 12, 1 };
+            ClipProfile clip_signed16 = { 16, 1 };
+            ClipProfile *clip = (mode == 0)   ? &clip_unsigned
+                                : (mode == 1) ? &clip_signed
+                                : (mode == 3) ? &clip_signed16
+                                              : NULL;
+            const int downshift = (mode == 2) ? 8 : (mode == 4) ? 0 : 14;
+            resample_1d_c(in.data(), inlen, &rf, downshift, clip, out_c.data(),
+                          outlen);
+            resample_1d(in.data(), inlen, &rf, downshift, clip, out_simd.data(),
+                        outlen);
+            for (int i = 0; i < outlen; ++i) {
+              ASSERT_EQ(out_c[i], out_simd[i])
+                  << "1D mismatch at i=" << i << " p=" << p << " q=" << q
+                  << " a=" << a << " sub=" << sub << " mode=" << mode;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LanczosResampleSimdTest, ResamplePlane2DHighbdBitExact) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  struct ScaleCase {
+    int in_w, in_h, out_w, out_h;
+    int dh, nh, dv, nv;
+  };
+  static const ScaleCase kCases[] = {
+    { 64, 48, 48, 36, 4, 3, 4, 3 },    // 3/4 downscale
+    { 64, 48, 32, 24, 2, 1, 2, 1 },    // 1/2 downscale
+    { 48, 36, 64, 48, 3, 4, 3, 4 },    // 4/3 upscale
+    { 32, 24, 64, 48, 1, 2, 1, 2 },    // 2x upscale
+    { 96, 54, 78, 43, 16, 13, 5, 4 },  // anisotropic (13/16 x 4/5) + odd height
+    { 50, 38, 35, 27, 10, 7, 11, 8 },  // non-multiple of 8 width/height
+    { 48, 32, 36, 32, 4, 3, 1, 1 },    // horizontal-only scale
+    { 48, 32, 48, 24, 1, 1, 4, 3 },    // vertical-only scale
+  };
+
+  for (const auto &sc : kCases) {
+    for (int bd : { 8, 10, 12 }) {
+      const uint16_t mask = static_cast<uint16_t>((1 << bd) - 1);
+      for (int sub : { 0, 1 }) {
+        for (int a : { 3, 5 }) {
+          const int in_stride = sc.in_w + 7;
+          const int out_stride = sc.out_w + 5;
+          std::vector<uint16_t> src(sc.in_h * in_stride, 0);
+          std::vector<uint16_t> dst_c(sc.out_h * out_stride, 0);
+          std::vector<uint16_t> dst_simd(sc.out_h * out_stride, 0);
+
+          for (int pattern = 0; pattern < 3; ++pattern) {
+            for (int r = 0; r < sc.in_h; ++r) {
+              for (int c = 0; c < sc.in_w; ++c) {
+                if (pattern == 0) {
+                  src[r * in_stride + c] = rnd.Rand16() & mask;
+                } else if (pattern == 1) {
+                  src[r * in_stride + c] = ((r + c) & 1) ? mask : 0;
+                } else {
+                  src[r * in_stride + c] =
+                      static_cast<uint16_t>(((r * 17 + c * 31) & mask));
+                }
+              }
+            }
+            av2_resample_plane_2d_lanczos_hv_c(
+                src.data(), sc.in_h, sc.in_w, in_stride, dst_c.data(), sc.out_h,
+                sc.out_w, out_stride, sub, sub, bd, sc.dh, sc.nh, sc.dv, sc.nv,
+                a, a);
+            av2_resample_plane_2d_lanczos_hv(
+                src.data(), sc.in_h, sc.in_w, in_stride, dst_simd.data(),
+                sc.out_h, sc.out_w, out_stride, sub, sub, bd, sc.dh, sc.nh,
+                sc.dv, sc.nv, a, a);
+            for (int r = 0; r < sc.out_h; ++r) {
+              for (int c = 0; c < sc.out_w; ++c) {
+                ASSERT_EQ(dst_c[r * out_stride + c],
+                          dst_simd[r * out_stride + c])
+                    << "2D highbd mismatch at (" << r << ", " << c
+                    << ") bd=" << bd << " sub=" << sub << " a=" << a
+                    << " pattern=" << pattern << " out=" << sc.out_w << "x"
+                    << sc.out_h;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LanczosResampleSimdTest, ResamplePlane2D8bBitExact) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  struct ScaleCase8b {
+    int in_w, in_h, out_w, out_h, denom, num;
+  };
+  static const ScaleCase8b kCases[] = {
+    { 64, 48, 48, 36, 4, 3 }, { 64, 48, 32, 24, 2, 1 },
+    { 48, 36, 64, 48, 3, 4 }, { 32, 24, 64, 48, 1, 2 },
+    { 53, 37, 40, 28, 4, 3 },
+  };
+  for (const auto &sc : kCases) {
+    for (int sub : { 0, 1 }) {
+      for (int a : { 3, 5 }) {
+        const int in_stride = sc.in_w + 5;
+        const int out_stride = sc.out_w + 3;
+        std::vector<uint8_t> src(sc.in_h * in_stride, 0);
+        std::vector<uint8_t> dst_c(sc.out_h * out_stride, 0);
+        std::vector<uint8_t> dst_simd(sc.out_h * out_stride, 0);
+        for (int pattern = 0; pattern < 2; ++pattern) {
+          for (int r = 0; r < sc.in_h; ++r) {
+            for (int c = 0; c < sc.in_w; ++c) {
+              src[r * in_stride + c] =
+                  (pattern == 0)
+                      ? rnd.Rand8()
+                      : static_cast<uint8_t>(((r ^ c) & 1) ? 255 : 0);
+            }
+          }
+          av2_resample_plane_2d_8b_lanczos_c(
+              src.data(), sc.in_h, sc.in_w, in_stride, dst_c.data(), sc.out_h,
+              sc.out_w, out_stride, sub, sub, 8, sc.denom, sc.num, a, a);
+          av2_resample_plane_2d_8b_lanczos(src.data(), sc.in_h, sc.in_w,
+                                           in_stride, dst_simd.data(), sc.out_h,
+                                           sc.out_w, out_stride, sub, sub, 8,
+                                           sc.denom, sc.num, a, a);
+          for (int r = 0; r < sc.out_h; ++r) {
+            for (int c = 0; c < sc.out_w; ++c) {
+              ASSERT_EQ(dst_c[r * out_stride + c], dst_simd[r * out_stride + c])
+                  << "2D 8b mismatch at (" << r << ", " << c << ") sub=" << sub
+                  << " a=" << a << " pattern=" << pattern;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LanczosResampleSimdTest, Resample2DBordersAndEdgeCasesBitExact) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  struct DimCase {
+    int in_w, in_h, out_w, out_h, p, q;
+  };
+  // Covers vertical SIMD threshold widths (1, 7, 8, 9) and short heights
+  // (in_h=4 < taps/2) exercising clamped border reflections.
+  static const DimCase kDims[] = {
+    { 2, 4, 1, 3, 2, 3 },   { 10, 4, 7, 3, 2, 3 }, { 12, 12, 8, 9, 3, 4 },
+    { 14, 12, 9, 9, 2, 3 }, { 7, 6, 9, 8, 4, 3 },  { 11, 9, 8, 7, 3, 4 },
+  };
+  static const EXT_TYPE kExts[] = { EXT_REPEAT, EXT_SYMMETRIC, EXT_REFLECT,
+                                    EXT_GRADIENT };
+
+  for (const auto &dc : kDims) {
+    for (EXT_TYPE ext : kExts) {
+      RationalResampleFilter rfh, rfv;
+      ASSERT_EQ(get_resample_filter(dc.p, dc.q, 5, static_cast<double>('c'),
+                                    ext, WIN_LANCZOS, 0, 14, &rfh),
+                1);
+      ASSERT_EQ(get_resample_filter(dc.p, dc.q, 5, static_cast<double>('c'),
+                                    ext, WIN_LANCZOS, 0, 14, &rfv),
+                1);
+
+      const int in_stride = dc.in_w + 3;
+      const int out_stride = dc.out_w + 3;
+
+      // 16-bit 2D: test clip={10,0}, clip={16,1} (can_simd_clip=false), and
+      // clip=NULL with int_extra_bits in {0, 4}.
+      std::vector<int16_t> src16(dc.in_h * in_stride);
+      std::vector<int16_t> dst16_c(dc.out_h * out_stride, 0);
+      std::vector<int16_t> dst16_simd(dc.out_h * out_stride, 0);
+      for (size_t i = 0; i < src16.size(); ++i) {
+        src16[i] = static_cast<int16_t>((rnd.Rand16() & 0x7ff) - 512);
+      }
+      ClipProfile clip10 = { 10, 0 };
+      ClipProfile clip16_signed = { 16, 1 };
+      ClipProfile *clips16[] = { &clip10, &clip16_signed, NULL };
+      for (ClipProfile *cp : clips16) {
+        for (int extra_bits : { 0, 4 }) {
+          av2_resample_2d_c(src16.data(), dc.in_w, dc.in_h, in_stride, &rfh,
+                            &rfv, extra_bits, cp, dst16_c.data(), dc.out_w,
+                            dc.out_h, out_stride);
+          av2_resample_2d(src16.data(), dc.in_w, dc.in_h, in_stride, &rfh, &rfv,
+                          extra_bits, cp, dst16_simd.data(), dc.out_w, dc.out_h,
+                          out_stride);
+          for (int r = 0; r < dc.out_h; ++r) {
+            for (int c = 0; c < dc.out_w; ++c) {
+              ASSERT_EQ(dst16_c[r * out_stride + c],
+                        dst16_simd[r * out_stride + c])
+                  << "2D 16b edge mismatch at (" << r << ", " << c
+                  << ") out_w=" << dc.out_w << " ext=" << ext;
+            }
+          }
+        }
+      }
+
+      // 8-bit 2D: test clip={8,0}, clip={10,0} (can_simd_clip=false), and
+      // clip=NULL (can_simd_clip=false).
+      std::vector<uint8_t> src8(dc.in_h * in_stride);
+      std::vector<uint8_t> dst8_c(dc.out_h * out_stride, 0);
+      std::vector<uint8_t> dst8_simd(dc.out_h * out_stride, 0);
+      for (size_t i = 0; i < src8.size(); ++i) src8[i] = rnd.Rand8();
+      ClipProfile clip8 = { 8, 0 };
+      ClipProfile *clips8[] = { &clip8, &clip10, NULL };
+      for (ClipProfile *cp : clips8) {
+        av2_resample_2d_8b_c(src8.data(), dc.in_w, dc.in_h, in_stride, &rfh,
+                             &rfv, 4, cp, dst8_c.data(), dc.out_w, dc.out_h,
+                             out_stride);
+        av2_resample_2d_8b(src8.data(), dc.in_w, dc.in_h, in_stride, &rfh, &rfv,
+                           4, cp, dst8_simd.data(), dc.out_w, dc.out_h,
+                           out_stride);
+        for (int r = 0; r < dc.out_h; ++r) {
+          for (int c = 0; c < dc.out_w; ++c) {
+            ASSERT_EQ(dst8_c[r * out_stride + c], dst8_simd[r * out_stride + c])
+                << "2D 8b edge mismatch at (" << r << ", " << c
+                << ") out_w=" << dc.out_w << " ext=" << ext;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LanczosResampleSimdTest, Resample2D8bAnisotropicBitExact) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  struct AnisoCase {
+    int in_w, in_h, out_w, out_h, dh, nh, dv, nv;
+  };
+  static const AnisoCase kCases[] = {
+    { 64, 48, 96, 48, 2, 3, 1, 1 },  // 1D horizontal upscale (V noop)
+    { 64, 48, 64, 72, 1, 1, 2, 3 },  // 1D vertical upscale (H noop)
+    { 96, 72, 64, 72, 3, 2, 1, 1 },  // 1D horizontal downscale (V noop)
+    { 96, 72, 96, 48, 1, 1, 3, 2 },  // 1D vertical downscale (H noop)
+    { 64, 48, 80, 84, 4, 5, 4, 7 },  // 2D anisotropic upscale (5/4 x 7/4)
+    { 80, 84, 64, 48, 5, 4, 7, 4 },  // 2D anisotropic downscale (4/5 x 4/7)
+  };
+  for (const auto &tc : kCases) {
+    for (int sub : { 0, 1 }) {
+      const int in_stride = tc.in_w + 5;
+      const int out_stride = tc.out_w + 7;
+      std::vector<uint8_t> src(tc.in_h * in_stride);
+      std::vector<uint8_t> dst_simd(tc.out_h * out_stride, 0);
+      std::vector<uint8_t> dst_c(tc.out_h * out_stride, 0);
+      for (size_t i = 0; i < src.size(); ++i) src[i] = rnd.Rand8();
+
+      av2_resample_plane_2d_8b_lanczos_hv(
+          src.data(), tc.in_h, tc.in_w, in_stride, dst_simd.data(), tc.out_h,
+          tc.out_w, out_stride, sub, sub, 8, tc.dh, tc.nh, tc.dv, tc.nv, 5, 5);
+
+      RationalResampleFilter rfh, rfv;
+      const double horz_x0 =
+          sub ? static_cast<double>('d') : static_cast<double>('c');
+      const double vert_x0 = static_cast<double>('c');
+      ASSERT_EQ(get_resample_filter(tc.nh, tc.dh, 5, horz_x0, EXT_REPEAT,
+                                    WIN_LANCZOS, sub, 14, &rfh),
+                1);
+      ASSERT_EQ(get_resample_filter(tc.nv, tc.dv, 5, vert_x0, EXT_REPEAT,
+                                    WIN_LANCZOS, sub, 14, &rfv),
+                1);
+      ClipProfile clip8 = { 8, 0 };
+      av2_resample_2d_8b_c(src.data(), tc.in_w, tc.in_h, in_stride, &rfh, &rfv,
+                           6, &clip8, dst_c.data(), tc.out_w, tc.out_h,
+                           out_stride);
+      for (int r = 0; r < tc.out_h; ++r) {
+        for (int c = 0; c < tc.out_w; ++c) {
+          ASSERT_EQ(dst_c[r * out_stride + c], dst_simd[r * out_stride + c])
+              << "Anisotropic 8b mismatch at (" << r << ", " << c
+              << ") sub=" << sub << " (" << tc.nh << "/" << tc.dh << " x "
+              << tc.nv << "/" << tc.dv << ")";
+        }
+      }
+    }
+  }
+}
+
+TEST(LanczosResampleSimdTest, PreemphDownsamplerProperties) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  struct PreemphCase {
+    int in_w, in_h, out_w, out_h;
+    int dh, nh, dv, nv;
+    bool is_downscale;
+  };
+  static const PreemphCase kCases[] = {
+    { 96, 72, 48, 36, 2, 1, 2, 1, true },   // 1/2x isotropic downscale
+    { 96, 72, 64, 48, 3, 2, 3, 2, true },   // 2/3x isotropic downscale
+    { 80, 84, 64, 48, 5, 4, 7, 4, true },   // anisotropic downscale
+    { 96, 72, 32, 24, 3, 1, 3, 1, true },   // 1/3x deep downscale
+    { 64, 48, 96, 72, 2, 3, 2, 3, false },  // 3/2x upscale (must stay noop)
+  };
+  for (const auto &tc : kCases) {
+    for (int sub : { 0, 1 }) {
+      const int in_stride = tc.in_w + 5;
+      const int out_stride = tc.out_w + 7;
+      std::vector<uint16_t> src(tc.in_h * in_stride);
+      std::vector<uint16_t> dst_ref(tc.out_h * out_stride, 0);
+      std::vector<uint16_t> dst_id(tc.out_h * out_stride, 0);
+      std::vector<uint16_t> dst_pe(tc.out_h * out_stride, 0);
+      for (size_t i = 0; i < src.size(); ++i) src[i] = rnd.Rand16() & 0x3ff;
+
+      av2_resample_plane_2d_lanczos_hv(
+          src.data(), tc.in_h, tc.in_w, in_stride, dst_ref.data(), tc.out_h,
+          tc.out_w, out_stride, sub, sub, 10, tc.dh, tc.nh, tc.dv, tc.nv, 5, 5);
+      av2_resample_plane_2d_lanczos_hv_preemph(
+          src.data(), tc.in_h, tc.in_w, in_stride, dst_id.data(), tc.out_h,
+          tc.out_w, out_stride, sub, sub, 10, tc.dh, tc.nh, tc.dv, tc.nv, 5, 5,
+          1.0, 0.0);
+      av2_resample_plane_2d_lanczos_hv_preemph(
+          src.data(), tc.in_h, tc.in_w, in_stride, dst_pe.data(), tc.out_h,
+          tc.out_w, out_stride, sub, sub, 10, tc.dh, tc.nh, tc.dv, tc.nv, 5, 5,
+          sub ? 1.045 : 1.03, sub ? 0.03 : 0.02);
+
+      int diffs = 0;
+      for (int r = 0; r < tc.out_h; ++r) {
+        for (int c = 0; c < tc.out_w; ++c) {
+          const int idx = r * out_stride + c;
+          ASSERT_EQ(dst_ref[idx], dst_id[idx]);
+          ASSERT_LE(dst_pe[idx], 1023u);
+          if (!tc.is_downscale) {
+            ASSERT_EQ(dst_ref[idx], dst_pe[idx]);
+          } else if (dst_ref[idx] != dst_pe[idx]) {
+            ++diffs;
+          }
+        }
+      }
+      if (tc.is_downscale) {
+        ASSERT_GT(diffs, 0);
+      }
+
+      // Verify exact DC preservation on constant 10-bit input.
+      std::fill(src.begin(), src.end(), static_cast<uint16_t>(512));
+      av2_resample_plane_2d_lanczos_hv_preemph(
+          src.data(), tc.in_h, tc.in_w, in_stride, dst_pe.data(), tc.out_h,
+          tc.out_w, out_stride, sub, sub, 10, tc.dh, tc.nh, tc.dv, tc.nv, 5, 5,
+          sub ? 1.045 : 1.03, sub ? 0.03 : 0.02);
+      for (int r = 0; r < tc.out_h; ++r) {
+        for (int c = 0; c < tc.out_w; ++c) {
+          ASSERT_EQ(dst_pe[r * out_stride + c], 512u);
+        }
+      }
+    }
+  }
+}
+
+TEST(LanczosResampleSimdTest, DISABLED_Speed) {
+  ::libavm_test::ACMRandom rnd(::libavm_test::ACMRandom::DeterministicSeed());
+  const int in_w = 1920, in_h = 1080;
+  const int out_w = 1280, out_h = 720;
+  std::vector<uint16_t> src(in_w * in_h);
+  std::vector<uint16_t> dst_c(out_w * out_h);
+  std::vector<uint16_t> dst_simd(out_w * out_h);
+  for (size_t i = 0; i < src.size(); ++i) src[i] = rnd.Rand16() & 0x3ff;
+
+  const int loops = 20;
+  avm_usec_timer timer;
+  avm_usec_timer_start(&timer);
+  for (int i = 0; i < loops; ++i) {
+    av2_resample_plane_2d_lanczos_hv_c(src.data(), in_h, in_w, in_w,
+                                       dst_c.data(), out_h, out_w, out_w, 0, 0,
+                                       10, 3, 2, 3, 2, 5, 5);
+  }
+  avm_usec_timer_mark(&timer);
+  const double elapsed_c = static_cast<double>(avm_usec_timer_elapsed(&timer));
+
+  avm_usec_timer_start(&timer);
+  for (int i = 0; i < loops; ++i) {
+    av2_resample_plane_2d_lanczos_hv(src.data(), in_h, in_w, in_w,
+                                     dst_simd.data(), out_h, out_w, out_w, 0, 0,
+                                     10, 3, 2, 3, 2, 5, 5);
+  }
+  avm_usec_timer_mark(&timer);
+  const double elapsed_simd =
+      static_cast<double>(avm_usec_timer_elapsed(&timer));
+
+  printf("Lanczos 1920x1080->1280x720: C %.2f ms  SIMD %.2f ms (%.2fx)\n",
+         elapsed_c / (1000.0 * loops), elapsed_simd / (1000.0 * loops),
+         elapsed_simd > 0 ? elapsed_c / elapsed_simd : 0.0);
+}
+#endif  // !CONFIG_SHARED
 
 }  // namespace

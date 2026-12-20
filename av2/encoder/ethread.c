@@ -10,6 +10,13 @@
  * aomedia.org/license/patent-license/.
  */
 
+#include "config/avm_dsp_rtcd.h"
+#include "config/avm_scale_rtcd.h"
+
+#include "avm_dsp/psnr.h"
+#include "av2/common/av2_loopfilter.h"
+#include "av2/common/thread_common.h"
+#include "av2/common/tip.h"
 #include "av2/common/warped_motion.h"
 
 #include "av2/encoder/encodeframe.h"
@@ -78,7 +85,10 @@ static AVM_INLINE void accumulate_rd_opt(ThreadData *td, ThreadData *td_t) {
 
   for (int i = 0; i < 2; i++) {
     td->rd_counts.warped_used[i] += td_t->rd_counts.warped_used[i];
+    td->rd_counts.seg_tmp_pred_cost[i] += td_t->rd_counts.seg_tmp_pred_cost[i];
   }
+  td->rd_counts.bawp_eligible_area += td_t->rd_counts.bawp_eligible_area;
+  td->rd_counts.bawp_used_area += td_t->rd_counts.bawp_used_area;
 }
 
 void av2_row_mt_sync_read_dummy(AV2EncRowMultiThreadSync *row_mt_sync, int r,
@@ -1522,13 +1532,13 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
       av2_setup_sms_tree(cpi, thread_data->td);
       av2_setup_sms_bufs(cm, thread_data->td);
 
-      // The four equal-sized hash scratch planes live in one aligned slab
+      // The two equal-sized hash scratch planes live in one aligned slab
       // with disjoint checked offsets; free_thread_data releases the base once.
       {
-        enum { HASH_SLAB_COUNT = 4 };
+        enum { HASH_SLAB_COUNT = 2 };
         const size_t hash_elems = AVM_BUFFER_SIZE_FOR_BLOCK_HASH;
         const size_t hash_bytes =
-            hash_elems * sizeof(*thread_data->td->hash_value_buffer[0][0]);
+            hash_elems * sizeof(*thread_data->td->hash_value_buffer[0]);
         uint32_t *hash_slab = NULL;
         if (hash_elems == 0 ||
             hash_bytes / sizeof(*hash_slab) != hash_elems ||
@@ -1541,14 +1551,10 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
             (uint32_t *)avm_memalign(32, hash_bytes * HASH_SLAB_COUNT));
         assert(((uintptr_t)hash_slab & 31u) == 0);
         for (int x = 0; x < 2; x++) {
-          for (int y = 0; y < 2; y++) {
-            const int slice = x * 2 + y;
-            assert(slice >= 0 && slice < HASH_SLAB_COUNT);
-            uint32_t *const ptr = hash_slab + (size_t)slice * hash_elems;
-            assert((size_t)(ptr - hash_slab) + hash_elems <=
-                   hash_elems * HASH_SLAB_COUNT);
-            thread_data->td->hash_value_buffer[x][y] = ptr;
-          }
+          uint32_t *const ptr = hash_slab + (size_t)x * hash_elems;
+          assert((size_t)(ptr - hash_slab) + hash_elems <=
+                 hash_elems * HASH_SLAB_COUNT);
+          thread_data->td->hash_value_buffer[x] = ptr;
         }
       }
 
@@ -1610,6 +1616,19 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
               32, 6 * MAX_SB_SQUARE * sizeof(*thread_data->td->omvs_scratch)));
 
       CHECK_MEM_ERROR(
+          cm, thread_data->td->resi_stat_eobs,
+          avm_memalign(
+              32, MAX_MIB_SQUARE * sizeof(*thread_data->td->resi_stat_eobs)));
+      CHECK_MEM_ERROR(
+          cm, thread_data->td->resi_stat_bobs,
+          avm_memalign(
+              32, MAX_MIB_SQUARE * sizeof(*thread_data->td->resi_stat_bobs)));
+      CHECK_MEM_ERROR(
+          cm, thread_data->td->resi_stat_txb_entropy_ctx,
+          avm_memalign(
+              32, MAX_MIB_SQUARE *
+                      sizeof(*thread_data->td->resi_stat_txb_entropy_ctx)));
+      CHECK_MEM_ERROR(
           cm, thread_data->td->mbmi_ext,
           avm_calloc(sb_mi_size, sizeof(*thread_data->td->mbmi_ext)));
       CHECK_MEM_ERROR(cm, thread_data->td->mb_rd_record,
@@ -1618,10 +1637,10 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
                       avm_calloc(MAX_WINNER_MODE_COUNT,
                                  sizeof(*thread_data->td->winner_mode_stats)));
 
-      // Create threads
-      if (!winterface->reset(worker))
-        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
-                           "Tile encoder thread creation failed");
+      // The thread was started in av2_create_workers().
+#if CONFIG_MULTITHREAD
+      assert(worker->impl_ != NULL);
+#endif
     } else {
       // Main thread acts as a worker and uses the thread data in cpi.
       thread_data->td = &cpi->td;
@@ -1632,13 +1651,45 @@ static AVM_INLINE void create_enc_workers(AV2_COMP *cpi, int num_workers) {
           (FRAME_CONTEXT *)avm_memalign(16, sizeof(*thread_data->td->tctx)));
     // The CRC-32C tables are constant; av2_get_crc32c_value_c() keeps its
     // running value in a local, so per-row initialization is unnecessary.
-    av2_crc32c_calculator_init(&thread_data->td->mb_rd_record->crc_calculator);
+    thread_data->td->mb.txfm_search_info.mb_rd_record =
+        thread_data->td->mb_rd_record;
+    av2_crc32c_calculator_init(
+        &thread_data->td->mb.txfm_search_info.mb_rd_record->crc_calculator);
     // Bank slots that are never written keep these zero values for the life
     // of the worker; per-row resets only need to clear occupancy state.
     av2_zero(thread_data->td->mb.e_mbd.ref_mv_bank);
     av2_zero(thread_data->td->mb.e_mbd.warp_param_bank);
     winterface->sync(worker);
   }
+}
+
+int av2_run_workers(AVxWorker *workers, int num_workers, AVxWorkerHook hook,
+                    void *data1, void *data2, size_t data2_size) {
+  if (num_workers <= 1) return hook(data1, data2);
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < num_workers; ++i) {
+    AVxWorker *const worker = &workers[i];
+    worker->hook = hook;
+    worker->data1 = data1;
+    worker->data2 = data2 ? (uint8_t *)data2 + i * data2_size : NULL;
+    worker->had_error = 0;
+  }
+  // av2_create_workers() started a thread for every worker; the first one
+  // runs on the calling thread.
+  for (int i = 1; i < num_workers; ++i) {
+#if CONFIG_MULTITHREAD
+    assert(workers[i].impl_ != NULL);
+#endif
+    winterface->launch(&workers[i]);
+  }
+  winterface->execute(&workers[0]);
+  // Clear the error flags so the next tile encoding sync does not see them.
+  int ok = 1;
+  for (int i = 0; i < num_workers; ++i) {
+    ok &= winterface->sync(&workers[i]);
+    workers[i].had_error = 0;
+  }
+  return ok;
 }
 
 void av2_create_workers(AV2_COMP *cpi, int num_workers) {
@@ -1689,6 +1740,18 @@ void av2_create_workers(AV2_COMP *cpi, int num_workers) {
     }
     ++mt_info->num_workers;
   }
+
+  // Start all the threads here, so every later multi-threaded step can count
+  // on them and a failure is reported once. The first worker also gets a
+  // thread, as the frame level stages (loop filter, CDEF, CCSO, loop
+  // restoration) launch all their workers; the tile encoding and
+  // av2_run_workers() run it on the calling thread. Done after the loop above,
+  // so the encoder teardown ends every started thread if one fails.
+  for (int i = 0; i < num_workers; ++i) {
+    if (!winterface->reset(&mt_info->workers[i]))
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "Tile encoder thread creation failed");
+  }
 }
 
 static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
@@ -1728,10 +1791,10 @@ static AVM_INLINE void fp_create_enc_workers(AV2_COMP *cpi, int num_workers) {
             &thread_data->td->shared_coeff_buf);
       }
 
-      // Create the worker thread if this slot never had one.
-      if (!winterface->reset(worker))
-        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
-                           "Tile encoder thread creation failed");
+      // The thread was started in av2_create_workers().
+#if CONFIG_MULTITHREAD
+      assert(worker->impl_ != NULL);
+#endif
     } else {
       // Main thread acts as a worker and uses the thread data in cpi.
       thread_data->td = &cpi->td;
@@ -1948,6 +2011,10 @@ static AVM_INLINE void accumulate_counters_enc_workers(AV2_COMP *cpi,
       cpi->td.mb.txfm_search_info.tx_search_count +=
           thread_data->td->mb.txfm_search_info.tx_search_count;
 #endif  // CONFIG_SPEED_STATS
+      if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
+        av2_accumulate_cyclic_refresh_counters(&cpi->td.mb,
+                                               &thread_data->td->mb);
+      }
     }
   }
   accumulate_frame_counts_workers(&cpi->mt_info, &cpi->counts, worker_counts,
@@ -1959,9 +2026,10 @@ static AVM_INLINE void copy_enc_worker_mv_costs(MvCosts *dst,
                                                 MvSubpelPrecision fr_precision) {
   dst->errorperbit = src->errorperbit;
   dst->sadperbit = src->sadperbit;
-  // The shell table is shared read-only when MV cost updates are off; a
-  // worker with private cost tables has the pointer rebound in
-  // prepare_enc_workers().
+  // nmv_joint_shell_cost is a pointer in the merged upstream layout. Share
+  // the source table when updates are off; callers that enable per-worker MV
+  // cost updates bind a private allocation after this copy (see
+  // prepare_enc_workers()).
   dst->nmv_joint_shell_cost = src->nmv_joint_shell_cost;
   memcpy(dst->col_mv_greater_flags_costs, src->col_mv_greater_flags_costs,
          sizeof(dst->col_mv_greater_flags_costs));
@@ -2061,6 +2129,7 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   // every superblock row in av2_encode_sb_row() before any read on coding
   // paths, so the caller-to-worker copy is dead for both row-MT and whole-tile
   // dispatch. Alternate entry points do not use this helper.
+  dst->winner_mode_stats = NULL;
   dst->winner_mode_count = src->winner_mode_count;
   dst->rd_model = src->rd_model;
   dst->inter_modes_info = src->inter_modes_info;
@@ -2122,6 +2191,8 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   memcpy(dst->txfm_search_info.cctx_type_map_,
          src->txfm_search_info.cctx_type_map_,
          sizeof(dst->txfm_search_info.cctx_type_map_));
+  dst->txfm_search_info.mb_rd_record = NULL;
+  dst->txfm_search_info.tx_result_cache = NULL;
   dst->txfm_search_info.txb_split_count =
       src->txfm_search_info.txb_split_count;
 #if CONFIG_SPEED_STATS
@@ -2147,14 +2218,11 @@ static AVM_INLINE void copy_enc_worker_mb(MACROBLOCK *dst, const MACROBLOCK *src
   dst->prune_tx_partition = src->prune_tx_partition;
   memcpy(dst->top_tx_part_rd, src->top_tx_part_rd,
          sizeof(dst->top_tx_part_rd));
-  memcpy(dst->top_tx_part_rd_inter, src->top_tx_part_rd_inter,
-         sizeof(dst->top_tx_part_rd_inter));
   memcpy(dst->top_comp_est_rd, src->top_comp_est_rd,
          sizeof(dst->top_comp_est_rd));
 #if CONFIG_DIP_EXT_PRUNING
   dst->dip_ml_feature = src->dip_ml_feature;
 #endif
-  dst->skip_inter_modes_by_none_part = src->skip_inter_modes_by_none_part;
 }
 
 static AVM_INLINE int frame_counts_are_zero(const FRAME_COUNTS *counts) {
@@ -2234,57 +2302,62 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->rd_counts = cpi->td.rd_counts;
 
       for (int x = 0; x < 2; x++) {
-        for (int y = 0; y < 2; y++) {
-          // av2_get_block_hash_value() writes every entry it reads, so the
-          // worker scratch buffers are write-only state: bind them directly.
-          thread_data->td->mb.intrabc_hash_info.hash_value_buffer[x][y] =
-              thread_data->td->hash_value_buffer[x][y];
-        }
+        // av2_get_block_hash_value() writes every entry it reads, so the
+        // worker scratch buffers are write-only state: bind them directly.
+        thread_data->td->mb.intrabc_hash_info.hash_value_buffer[x] =
+            thread_data->td->hash_value_buffer[x];
       }
       thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;
       thread_data->td->mb.inter_modes_info = worker_inter_modes_info;
 
-      // Keep the worker's MV shell cost table private and populated with the
-      // same active-precision rows the fork's old MACROBLOCK copy provided.
-      // Inactive rows stay zero rather than exposing the master's stale rows.
-      if (thread_data->td->nmv_joint_shell_cost == NULL) {
-        CHECK_MEM_ERROR(
-            cm, thread_data->td->nmv_joint_shell_cost,
-            avm_calloc(NUM_MV_PRECISIONS,
-                       sizeof(*thread_data->td->nmv_joint_shell_cost)));
-      }
-      thread_data->td->mb.mv_costs.nmv_joint_shell_cost =
-          thread_data->td->nmv_joint_shell_cost;
-      {
-        const int mb_precision_set =
-            av2_get_mv_precision_set(cm->features.fr_mv_precision);
-        const PRECISION_SET *const precision_def =
-            &av2_mv_precision_sets[mb_precision_set];
-        for (int p = 0; p < precision_def->num_precisions; ++p) {
-          const MvSubpelPrecision prec = precision_def->precision[p];
-          memcpy(thread_data->td->nmv_joint_shell_cost[prec],
-                 cpi->td.nmv_joint_shell_cost[prec],
-                 sizeof(*thread_data->td->nmv_joint_shell_cost));
+      // When MV cost updates are enabled during tile/row encoding, workers
+      // mutate their own shell cost tables in av2_set_cost_upd_freq(). When
+      // COST_UPD_OFF (e.g., default realtime mode), workers safely share
+      // cpi->td's tables read-only with zero copying.
+      if (cpi->oxcf.cost_upd_freq.mv != COST_UPD_OFF) {
+        if (thread_data->td->nmv_joint_shell_cost == NULL) {
+          CHECK_MEM_ERROR(
+              cm, thread_data->td->nmv_joint_shell_cost,
+              avm_calloc(NUM_MV_PRECISIONS,
+                         sizeof(*thread_data->td->nmv_joint_shell_cost)));
         }
-      }
-      if (cm->features.allow_intrabc) {
-        av2_alloc_dv_joint_shell_cost(cm, thread_data->td);
-        thread_data->td->mb.dv_costs.dv_joint_shell_cost =
-            thread_data->td->dv_joint_shell_cost;
-        if (cpi->td.dv_joint_shell_cost != NULL) {
-          memcpy(thread_data->td->dv_joint_shell_cost,
-                 cpi->td.dv_joint_shell_cost,
-                 NUM_MV_PRECISIONS *
-                     sizeof(*thread_data->td->dv_joint_shell_cost));
+        thread_data->td->mb.mv_costs.nmv_joint_shell_cost =
+            thread_data->td->nmv_joint_shell_cost;
+        if (cpi->oxcf.cost_upd_freq.mv == COST_UPD_TILE) {
+          const int mb_precision_set =
+              av2_get_mv_precision_set(cm->features.fr_mv_precision);
+          const PRECISION_SET *const precision_def =
+              &av2_mv_precision_sets[mb_precision_set];
+          for (int p = 0; p < precision_def->num_precisions; ++p) {
+            const MvSubpelPrecision prec = precision_def->precision[p];
+            memcpy(thread_data->td->nmv_joint_shell_cost[prec],
+                   cpi->td.nmv_joint_shell_cost[prec],
+                   sizeof(*thread_data->td->nmv_joint_shell_cost));
+          }
         }
-        av2_bind_dv_costs(&thread_data->td->mb.mv_costs,
-                          &thread_data->td->mb.dv_costs);
-      } else {
         av2_zero(thread_data->td->mb.mv_costs.dv_joint_shell_cost);
-        thread_data->td->mb.dv_costs.dv_joint_shell_cost = NULL;
+        if (cm->features.allow_intrabc) {
+          av2_alloc_dv_joint_shell_cost(cm, thread_data->td);
+          for (int p = 0; p < av2_intraBc_precision_sets.num_precisions; ++p) {
+            const MvSubpelPrecision prec =
+                av2_intraBc_precision_sets.precision[p];
+            thread_data->td->mb.mv_costs.dv_joint_shell_cost[prec] =
+                &thread_data->td->dv_joint_shell_cost[prec][0];
+            if (cpi->oxcf.cost_upd_freq.mv == COST_UPD_TILE) {
+              memcpy(thread_data->td->dv_joint_shell_cost[prec],
+                     cpi->td.dv_joint_shell_cost[prec],
+                     sizeof(*thread_data->td->dv_joint_shell_cost));
+            }
+          }
+        } else {
+          thread_data->td->mb.dv_costs.dv_joint_shell_cost = NULL;
+        }
       }
     }
     thread_data->td->mb.palette_pixels = 0;
+    if (cpi->oxcf.q_cfg.aq_mode == CYCLIC_REFRESH_AQ) {
+      av2_init_cyclic_refresh_counters(&thread_data->td->mb);
+    }
 
     if (thread_data->td == &cpi->td) {
       alloc_inter_modes_info_data(cm, &thread_data->td->mb);
@@ -2346,6 +2419,10 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
       thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;
       thread_data->td->mb.omvs_scratch = thread_data->td->omvs_scratch;
+      thread_data->td->mb.resi_stat_eobs = thread_data->td->resi_stat_eobs;
+      thread_data->td->mb.resi_stat_bobs = thread_data->td->resi_stat_bobs;
+      thread_data->td->mb.resi_stat_txb_entropy_ctx =
+          thread_data->td->resi_stat_txb_entropy_ctx;
       thread_data->td->mb.e_mbd.tmp_conv_dst = thread_data->td->mb.tmp_conv_dst;
       thread_data->td->mb.e_mbd.tmp_upsample_pred =
           thread_data->td->mb.upsample_pred;
@@ -2517,6 +2594,10 @@ static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
       thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;
       thread_data->td->mb.omvs_scratch = thread_data->td->omvs_scratch;
+      thread_data->td->mb.resi_stat_eobs = thread_data->td->resi_stat_eobs;
+      thread_data->td->mb.resi_stat_bobs = thread_data->td->resi_stat_bobs;
+      thread_data->td->mb.resi_stat_txb_entropy_ctx =
+          thread_data->td->resi_stat_txb_entropy_ctx;
       thread_data->td->mb.e_mbd.tmp_upsample_pred =
           thread_data->td->mb.upsample_pred;
       thread_data->td->mb.joint_mvd_pred.buf =
@@ -3315,6 +3396,10 @@ static AVM_INLINE void refresh_tpl_workers(AV2_COMP *cpi, int num_workers) {
       thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
       thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;
       thread_data->td->mb.omvs_scratch = thread_data->td->omvs_scratch;
+      thread_data->td->mb.resi_stat_eobs = thread_data->td->resi_stat_eobs;
+      thread_data->td->mb.resi_stat_bobs = thread_data->td->resi_stat_bobs;
+      thread_data->td->mb.resi_stat_txb_entropy_ctx =
+          thread_data->td->resi_stat_txb_entropy_ctx;
       thread_data->td->mb.e_mbd.tmp_upsample_pred =
           thread_data->td->mb.upsample_pred;
       thread_data->td->mb.joint_mvd_pred.buf =
@@ -3337,6 +3422,35 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
     worker->data1 = thread_data;
     worker->data2 = NULL;
     thread_data->cpi = cpi;
+    if (i == 0) {
+      thread_data->td = &cpi->td;
+    }
+
+    // Before encoding a frame, copy the thread data from cpi.
+    if (thread_data->td != &cpi->td) {
+      thread_data->td->mb = cpi->td.mb;
+      thread_data->td->mb.mbmi_ext = thread_data->td->mbmi_ext;
+    }
+
+    if (i > 0) {
+      av2_bind_plane_scratch_bufs(thread_data->td);
+      thread_data->td->mb.winner_mode_stats = NULL;
+      thread_data->td->mb.txfm_search_info.mb_rd_record = NULL;
+      thread_data->td->mb.txfm_search_info.tx_result_cache = NULL;
+      thread_data->td->mb.upsample_pred = thread_data->td->upsample_pred;
+      thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
+      thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;
+      thread_data->td->mb.omvs_scratch = thread_data->td->omvs_scratch;
+      thread_data->td->mb.resi_stat_eobs = thread_data->td->resi_stat_eobs;
+      thread_data->td->mb.resi_stat_bobs = thread_data->td->resi_stat_bobs;
+      thread_data->td->mb.resi_stat_txb_entropy_ctx =
+          thread_data->td->resi_stat_txb_entropy_ctx;
+      thread_data->td->mb.e_mbd.tmp_upsample_pred =
+          thread_data->td->mb.upsample_pred;
+      thread_data->td->mb.joint_mvd_pred.buf =
+          thread_data->td->joint_mvd_pred_buf;
+      thread_data->td->mb.joint_mvd_pred.num_filled = 0;
+    }
   }
   refresh_tpl_workers(cpi, num_workers);
 }
@@ -3879,4 +3993,323 @@ void av2_global_motion_estimation_mt(AV2_COMP *cpi) {
   prepare_gm_workers(cpi, gm_mt_worker_hook, num_workers);
   launch_enc_workers(&cpi->mt_info, num_workers);
   sync_enc_workers(&cpi->mt_info, &cpi->common, num_workers);
+}
+
+// Multi-threading of the TIP frame work of the encoder: the build of the TIP
+// frame, its loop filter and the SSE against the source. Each of them is split
+// into jobs that write disjoint parts of the output (rows of TIP units of the
+// frame, groups of rows or columns of the plane for the loop filter) or into
+// integer partial sums, and the job to worker assignment is static, so the
+// result does not depend on the number of threads or on their schedule.
+
+typedef enum {
+  TIP_MT_LF_VERT,
+  TIP_MT_LF_HORZ,
+  TIP_MT_SSE,
+} TipMtPhase;
+
+// Loop filter jobs: groups of rows (vertical edges) or columns (horizontal
+// edges) of a plane. Both are multiples of 4, the unit of the filters.
+#define TIP_MT_LF_STRIPE_ROWS 32
+#define TIP_MT_LF_STRIPE_COLS 64
+
+typedef struct {
+  TipMtPhase phase;
+  int num_workers;
+  // TIP frame loop filter.
+  int plane_start;
+  int plane_end;
+  uint16_t *lf_dst[MAX_MB_PLANE];
+  int lf_stride[MAX_MB_PLANE];
+  int lf_width[MAX_MB_PLANE];
+  int lf_height[MAX_MB_PLANE];
+  // SSE.
+  const YV12_BUFFER_CONFIG *src;
+  const YV12_BUFFER_CONFIG *rec;
+  int include_chroma;
+  int64_t sse_part[MAX_NUM_THREADS];
+} TipMtJob;
+
+static int tip_mt_worker_hook(void *arg1, void *arg2) {
+  TipMtJob *const job = (TipMtJob *)arg1;
+  EncWorkerData *const thread_data = (EncWorkerData *)arg2;
+  AV2_COMMON *const cm = &thread_data->cpi->common;
+  struct avm_internal_error_info *const error_info = &thread_data->error_info;
+  const int tid = thread_data->thread_id;
+  const int num_workers = job->num_workers;
+
+  // The jmp_buf is valid only for the duration of the function that calls
+  // setjmp(). Therefore, this function must reset the 'setjmp' field to 0
+  // before it returns.
+  if (setjmp(error_info->jmp)) {
+    error_info->setjmp = 0;
+    return 0;
+  }
+  error_info->setjmp = 1;
+
+  switch (job->phase) {
+    case TIP_MT_LF_VERT: {
+      int k = 0;
+      for (int plane = job->plane_start; plane < job->plane_end; ++plane) {
+        for (int row = 0; row < job->lf_height[plane];
+             row += TIP_MT_LF_STRIPE_ROWS, ++k) {
+          if (k % num_workers != tid) continue;
+          loop_filter_tip_plane_vert_rows(
+              cm, plane, job->lf_dst[plane], job->lf_stride[plane],
+              job->lf_width[plane], row,
+              AVMMIN(row + TIP_MT_LF_STRIPE_ROWS, job->lf_height[plane]));
+        }
+      }
+      break;
+    }
+    case TIP_MT_LF_HORZ: {
+      int k = 0;
+      for (int plane = job->plane_start; plane < job->plane_end; ++plane) {
+        for (int col = 0; col < job->lf_width[plane];
+             col += TIP_MT_LF_STRIPE_COLS, ++k) {
+          if (k % num_workers != tid) continue;
+          loop_filter_tip_plane_horz_cols(
+              cm, plane, job->lf_dst[plane], job->lf_stride[plane],
+              job->lf_height[plane], col,
+              AVMMIN(col + TIP_MT_LF_STRIPE_COLS, job->lf_width[plane]));
+        }
+      }
+      break;
+    }
+    case TIP_MT_SSE: {
+      const YV12_BUFFER_CONFIG *const src = job->src;
+      const YV12_BUFFER_CONFIG *const rec = job->rec;
+      int64_t sse = 0;
+      // Luma: the 16x16 blocks by rows of blocks, and the strips on the right
+      // and at the bottom that they do not cover, as in
+      // avm_highbd_get_y_sse().
+      const int block_rows = src->y_crop_height / 16;
+      sse += avm_highbd_get_sse_block_rows(
+          src->y_buffer, src->y_stride, rec->y_buffer, rec->y_stride,
+          src->y_crop_width, (int)((int64_t)block_rows * tid / num_workers),
+          (int)((int64_t)block_rows * (tid + 1) / num_workers));
+      // Each thread also takes the rows of the strip on the right that are
+      // next to its block rows, and the columns of the bottom strip.
+      const int edge_rows0 =
+          (int)((int64_t)src->y_crop_height * tid / num_workers);
+      const int edge_rows1 =
+          (int)((int64_t)src->y_crop_height * (tid + 1) / num_workers);
+      sse += avm_highbd_get_sse_right_edge(
+          src->y_buffer, src->y_stride, rec->y_buffer, rec->y_stride,
+          src->y_crop_width, edge_rows0, edge_rows1);
+      const int bottom_width = src->y_crop_width - src->y_crop_width % 16;
+      sse += avm_highbd_get_sse_bottom_edge(
+          src->y_buffer, src->y_stride, rec->y_buffer, rec->y_stride,
+          src->y_crop_height, (int)((int64_t)bottom_width * tid / num_workers),
+          (int)((int64_t)bottom_width * (tid + 1) / num_workers));
+      if (job->include_chroma) {
+        // Chroma: groups of 16 rows.
+        const int row_groups = (src->uv_height + 15) / 16;
+        const int row0 = 16 * (int)((int64_t)row_groups * tid / num_workers);
+        const int row1 =
+            AVMMIN(16 * (int)((int64_t)row_groups * (tid + 1) / num_workers),
+                   src->uv_height);
+        if (row1 > row0) {
+          sse += avm_highbd_sse(src->u_buffer + row0 * src->uv_stride,
+                                src->uv_stride,
+                                rec->u_buffer + row0 * rec->uv_stride,
+                                rec->uv_stride, src->uv_width, row1 - row0);
+          sse += avm_highbd_sse(src->v_buffer + row0 * src->uv_stride,
+                                src->uv_stride,
+                                rec->v_buffer + row0 * rec->uv_stride,
+                                rec->uv_stride, src->uv_width, row1 - row0);
+        }
+      }
+      job->sse_part[tid] = sse;
+      break;
+    }
+    default: assert(0); break;
+  }
+
+  error_info->setjmp = 0;
+  return 1;
+}
+
+// Number of threads for the TIP frame work, 1 if it is done on the main thread.
+// The worker threads and their buffers are those of the tile encoding, so they
+// exist once a frame has been encoded with them.
+static int tip_mt_num_workers(AV2_COMP *cpi) {
+#if CONFIG_MULTITHREAD
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  if (!cpi->sf.hl_sf.enable_tip_mt) return 1;
+  if (mt_info->workers == NULL || mt_info->tile_thr_data == NULL ||
+      mt_info->num_workers <= 1 || mt_info->num_enc_workers <= 1)
+    return 1;
+  int num_workers = av2_compute_num_enc_workers(cpi, mt_info->num_workers);
+  num_workers = AVMMIN(num_workers, mt_info->num_enc_workers);
+  num_workers = AVMMIN(num_workers, MAX_NUM_THREADS);
+  return AVMMAX(num_workers, 1);
+#else
+  (void)cpi;
+  return 1;
+#endif  // CONFIG_MULTITHREAD
+}
+
+static void tip_mt_run(AV2_COMP *cpi, TipMtJob *job) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int num_workers = job->num_workers;
+  for (int i = 0; i < num_workers; i++) {
+    EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
+    thread_data->cpi = cpi;
+    thread_data->thread_id = i;
+  }
+  if (!av2_run_workers(mt_info->workers, num_workers, tip_mt_worker_hook, job,
+                       mt_info->tile_thr_data, sizeof(*mt_info->tile_thr_data)))
+    avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR,
+                       "TIP frame job failed");
+}
+
+void av2_enc_build_tip_frame(AV2_COMP *cpi, int copy_refined_mvs) {
+  AV2_COMMON *const cm = &cpi->common;
+  ThreadData *const td = &cpi->td;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  const int num_workers = tip_mt_num_workers(cpi);
+  if (num_workers <= 1) {
+    av2_setup_tip_frame(cm, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+                        av2_enc_calc_subpel_params, copy_refined_mvs);
+    return;
+  }
+
+  // Each thread works on its own copy of the MACROBLOCKD, with the temporary
+  // buffers of its tile encoding thread, as the decoder does.
+  if (mt_info->num_tip_worker_data < num_workers) {
+    avm_free(mt_info->tip_worker_data);
+    mt_info->tip_worker_data = NULL;
+    mt_info->num_tip_worker_data = 0;
+    CHECK_MEM_ERROR(
+        cm, mt_info->tip_worker_data,
+        avm_memalign(32, num_workers * sizeof(*mt_info->tip_worker_data)));
+    mt_info->num_tip_worker_data = num_workers;
+  }
+  for (int i = 0; i < num_workers; ++i) {
+    TIPWorkerData *const tip_data = &mt_info->tip_worker_data[i];
+    tip_data->xd = td->mb.e_mbd;
+    tip_data->xd.error_info = &mt_info->tile_thr_data[i].error_info;
+    tip_data->mc_buf[0] = NULL;
+    tip_data->mc_buf[1] = NULL;
+    if (i == 0) {
+      tip_data->tmp_conv_dst = td->mb.tmp_conv_dst;
+    } else {
+      ThreadData *const thread_td = mt_info->tile_thr_data[i].td;
+      tip_data->tmp_conv_dst = thread_td->tmp_conv_dst;
+      tip_data->xd.tmp_conv_dst = thread_td->tmp_conv_dst;
+      tip_data->xd.opfl_vxy_bufs = thread_td->opfl_vxy_bufs;
+      tip_data->xd.opfl_gxy_bufs = thread_td->opfl_gxy_bufs;
+      tip_data->xd.opfl_dst_bufs = thread_td->opfl_dst_bufs;
+    }
+  }
+
+  av2_setup_tip_frame_mt(cm, av2_enc_calc_subpel_params, copy_refined_mvs,
+                         mt_info->workers, num_workers, &mt_info->tip_sync,
+                         mt_info->tip_worker_data);
+  avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf, av2_num_planes(cm),
+                           cm->decoding);
+}
+
+void av2_enc_loop_filter_tip_frame(AV2_COMP *cpi, int plane_start,
+                                   int plane_end) {
+  AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
+  // The job arrays below have MAX_MB_PLANE entries.
+  assert(plane_start >= AVM_PLANE_Y);
+  assert(plane_end <= MAX_MB_PLANE);
+  if (!cm->lf.apply_deblocking_filter_tip) return;
+  const int num_workers = tip_mt_num_workers(cpi);
+  if (num_workers <= 1) {
+    loop_filter_tip_frame(cm, xd, plane_start, plane_end);
+    return;
+  }
+
+  TipMtJob job;
+  av2_zero(job);
+  job.num_workers = num_workers;
+  job.plane_start = plane_start;
+  job.plane_end = plane_end;
+  for (int plane = plane_start; plane < plane_end; ++plane) {
+    setup_tip_dst_planes(cm, xd, plane, 0, 0);
+    const struct buf_2d *const dst_buf = &xd->tip_plane[plane].dst;
+    job.lf_dst[plane] = dst_buf->buf;
+    job.lf_stride[plane] = dst_buf->stride;
+    job.lf_width[plane] = dst_buf->width;
+    job.lf_height[plane] = dst_buf->height;
+  }
+  // The horizontal edges are filtered on the output of the vertical edges.
+  job.phase = TIP_MT_LF_VERT;
+  tip_mt_run(cpi, &job);
+  job.phase = TIP_MT_LF_HORZ;
+  tip_mt_run(cpi, &job);
+}
+
+int64_t av2_enc_tip_sse(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+                        const YV12_BUFFER_CONFIG *rec, int include_chroma) {
+  const int num_workers = tip_mt_num_workers(cpi);
+  if (num_workers <= 1) {
+    int64_t sse = avm_highbd_get_y_sse(src, rec);
+    if (include_chroma) {
+      sse += avm_highbd_sse(src->u_buffer, src->uv_stride, rec->u_buffer,
+                            rec->uv_stride, src->uv_width, src->uv_height);
+      sse += avm_highbd_sse(src->v_buffer, src->uv_stride, rec->v_buffer,
+                            rec->uv_stride, src->uv_width, src->uv_height);
+    }
+    return sse;
+  }
+
+  assert(src->y_crop_width == rec->y_crop_width);
+  assert(src->y_crop_height == rec->y_crop_height);
+  TipMtJob job;
+  av2_zero(job);
+  job.phase = TIP_MT_SSE;
+  job.num_workers = num_workers;
+  job.src = src;
+  job.rec = rec;
+  job.include_chroma = include_chroma;
+  tip_mt_run(cpi, &job);
+  // The sums are integers, so their order does not matter.
+  int64_t sse = 0;
+  for (int i = 0; i < num_workers; ++i) sse += job.sse_part[i];
+  return sse;
+}
+
+typedef struct {
+  int start;
+  int num_workers;
+} IntraBCHashWorkerData;
+
+// Builds the IntraBC hash tables with index start, start + num_workers, ...
+static int intrabc_hash_worker_hook(void *arg1, void *arg2) {
+  AV2_COMP *const cpi = (AV2_COMP *)arg1;
+  const IntraBCHashWorkerData *const data = (const IntraBCHashWorkerData *)arg2;
+  const int num_tables = cpi->td.mb.intrabc_hash_info.num_tile_tables;
+  for (int i = data->start; i < num_tables; i += data->num_workers) {
+    if (!av2_build_intrabc_hash_table(cpi, i)) return 0;
+  }
+  return 1;
+}
+
+bool av2_build_intrabc_hash_tables_mt(AV2_COMP *cpi, int num_workers) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+#if CONFIG_MULTITHREAD
+  if (mt_info->workers == NULL || mt_info->num_workers <= 1) {
+    num_workers = 1;
+  } else {
+    num_workers = AVMMIN(num_workers, mt_info->num_workers);
+    num_workers = AVMMIN(num_workers, MAX_INTRABC_HASH_TABLES);
+    num_workers = AVMMAX(num_workers, 1);
+  }
+#else
+  num_workers = 1;
+#endif  // CONFIG_MULTITHREAD
+  IntraBCHashWorkerData worker_data[MAX_INTRABC_HASH_TABLES];
+  for (int i = 0; i < num_workers; ++i) {
+    worker_data[i].start = i;
+    worker_data[i].num_workers = num_workers;
+  }
+  return av2_run_workers(mt_info->workers, num_workers,
+                         intrabc_hash_worker_hook, cpi, worker_data,
+                         sizeof(worker_data[0])) != 0;
 }

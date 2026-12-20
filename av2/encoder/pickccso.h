@@ -21,6 +21,12 @@
 extern "C" {
 #endif
 
+static INLINE uint64_t adjust_unfiltered_plane_rdcost(uint64_t rd,
+                                                      int skip_plane_ccso) {
+  if (!skip_plane_ccso || rd == INT64_MAX) return rd;
+  return (uint64_t)((double)rd * 0.9);
+}
+
 #define CCSO_MAX_ITERATIONS 15
 
 // Number of (d0, d1, band) combinations spanned by total_class_err/cnt.
@@ -45,7 +51,9 @@ typedef struct {
   uint8_t frame_bits_bo_only;
   int check_ccso;
   int num_ref_frames;
-  int early_terminate_ccso_search;
+  int reuse_bo_class_stats;
+  int eo_band_mask;
+  int dist_from_stats;
 } CcsoCtxCommon;
 
 typedef struct {
@@ -102,6 +110,12 @@ typedef struct {
   bool precomputed_class_from_alt;
   bool alt_pending;
   uint64_t last_best_cost;
+  // Key of the edge_clf 0 class statistics currently held in reuse_total_class_*.
+  int last_class_stats_scale_idx;
+  int last_class_stats_ext_filter_support;
+  int last_class_stats_quant_idx;
+  bool last_class_stats_valid;
+  bool last_class_stats_folded;
   unsigned int checked_reuse_ref[2][7];
   int checked_reuse_ref_idx[2];
   int8_t filter_offset[CCSO_BAND_NUM * 16];
@@ -122,6 +136,14 @@ typedef struct {
                             [CCSO_BAND_NUM];
   int *reuse_total_class_cnt[CCSO_INPUT_INTERVAL][CCSO_INPUT_INTERVAL]
                             [CCSO_BAND_NUM];
+  // True once bo_fine_class_err/cnt hold this plane's band-offset statistics
+  // at the finest band count.
+  bool bo_fine_stats_ready;
+
+  // Tile worker threads of the encoder, which run the row based passes of
+  // the search (ccso_run_rows). Set for every frame by derive_ccso_filter.
+  AVxWorker *workers;
+  int num_workers;
 
   // Persistent fields — survive across frames; ccso_ctx_reset zeros everything
   // above this boundary via offsetof(CcsoCtx, class_err_slab).
@@ -135,6 +157,8 @@ typedef struct {
   int *bo_fine_cnt_slab;      // finest-band BO histogram (all filter units)
   int *reuse_class_err_slab;  // backs reuse_total_class_err
   int *reuse_class_cnt_slab;  // backs reuse_total_class_cnt
+  int *bo_fine_class_err;     // BO error at CCSO_BAND_NUM bands, per block
+  int *bo_fine_class_cnt;     // BO count at CCSO_BAND_NUM bands, per block
   uint64_t *training_dist_block;
   uint16_t *rec_fu_min;
   uint16_t *rec_fu_max;
@@ -159,13 +183,10 @@ typedef struct {
 
 void av2_ccso_ctx_free(struct AV2_COMP *cpi);
 
-bool av2_ccso_param_search(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd);
-
 void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
                      uint16_t *rec_uv[MAX_MB_PLANE],
                      uint16_t *org_uv[MAX_MB_PLANE],
-                     bool error_resilient_frame_seen,
-                     int early_terminate_ccso_search, int ccso_chroma_dep);
+                     bool error_resilient_frame_seen);
 
 #ifdef __cplusplus
 }  // extern "C"

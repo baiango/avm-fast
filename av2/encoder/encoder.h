@@ -3601,6 +3601,8 @@ typedef struct AV2_COMP {
    * freed at encoder close).
    */
   CcsoCtx ccso_ctx;
+  CcsoCtx *ccso_extra_ctx[MAX_MB_PLANE];
+  CcsoCtx *ccso_spec_ctx[CCSO_MAX_SPEC_LANES];
   /*!
    * GDF rate-distortion search buffers (allocated on first use, freed at
    * encoder close).

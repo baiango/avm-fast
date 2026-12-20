@@ -33,6 +33,7 @@
 #include "av2/encoder/encoder.h"
 #include "av2/encoder/ethread.h"
 #include "av2/encoder/picklpf.h"
+#include "av2/common/thread_common.h"
 
 static void yv12_copy_plane(const YV12_BUFFER_CONFIG *src_bc,
                             YV12_BUFFER_CONFIG *dst_bc, int plane) {
@@ -661,36 +662,41 @@ static void restore_plane_suffix(const YV12_BUFFER_CONFIG *buf,
   }
 }
 
-static void set_filter_level_params(AV2_COMMON *const cm, int plane, int dir,
-                                    int q_offset, int side_offset) {
+static void set_filter_level_params_lf(struct loopfilter *const lf, int plane,
+                                       int dir, int q_offset, int side_offset) {
   // set base filters for use of av2_get_filter_level when searching for delta_q
   // and delta_side
   switch (plane) {
     case AVM_PLANE_Y:
       switch (dir) {
         case 2:  // BOTH_EDGES
-          cm->lf.delta_q_luma[VERT_EDGE] = q_offset;
-          cm->lf.delta_q_luma[HORZ_EDGE] = q_offset;
-          cm->lf.delta_side_luma[VERT_EDGE] = side_offset;
-          cm->lf.delta_side_luma[HORZ_EDGE] = side_offset;
+          lf->delta_q_luma[VERT_EDGE] = q_offset;
+          lf->delta_q_luma[HORZ_EDGE] = q_offset;
+          lf->delta_side_luma[VERT_EDGE] = side_offset;
+          lf->delta_side_luma[HORZ_EDGE] = side_offset;
           break;
         case HORZ_EDGE:
         case VERT_EDGE:
-          cm->lf.delta_q_luma[dir] = q_offset;
-          cm->lf.delta_side_luma[dir] = side_offset;
+          lf->delta_q_luma[dir] = q_offset;
+          lf->delta_side_luma[dir] = side_offset;
           break;
       }
       break;
     case AVM_PLANE_U:
-      cm->lf.delta_q_u = q_offset;
-      cm->lf.delta_side_u = side_offset;
+      lf->delta_q_u = q_offset;
+      lf->delta_side_u = side_offset;
       break;
     case AVM_PLANE_V:
-      cm->lf.delta_q_v = q_offset;
-      cm->lf.delta_side_v = side_offset;
+      lf->delta_q_v = q_offset;
+      lf->delta_side_v = side_offset;
       break;
     default: assert(plane >= AVM_PLANE_Y && plane <= AVM_PLANE_V); break;
   }
+}
+
+static void set_filter_level_params(AV2_COMMON *const cm, int plane, int dir,
+                                    int q_offset, int side_offset) {
+  set_filter_level_params_lf(&cm->lf, plane, dir, q_offset, side_offset);
 }
 
 typedef struct {
@@ -730,6 +736,9 @@ typedef struct {
   DeblockRejectEntry rejects[DEBLOCK_REJECT_CACHE_SIZE];
   int64_t *imm_suffix;
   int imm_height;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t lock;
+#endif
 } DeblockTrialCache;
 
 static void mark_reach_rect(uint8_t *reach, int w, int h, int x0, int x1,
@@ -872,66 +881,141 @@ static AVM_INLINE unsigned int deblock_key_slot(const DeblockTrialKey *key) {
   return (unsigned int)((h >> 56) ^ (h >> 32)) & (DEBLOCK_HASH_SLOTS - 1);
 }
 
-static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
-                                   int partial_frame, DeblockTrialKey *key) {
+static void fill_deblock_trial_key_lf(const struct loopfilter *const lf,
+                                      int plane, int partial_frame,
+                                      DeblockTrialKey *key) {
   memset(key, 0, sizeof(*key));
   key->plane = plane;
   key->partial_frame = partial_frame;
   if (plane == AVM_PLANE_Y) {
     for (int dir = 0; dir < NUM_EDGE_DIRS; ++dir) {
-      key->delta_q_luma[dir] = cm->lf.delta_q_luma[dir];
-      key->delta_side_luma[dir] = cm->lf.delta_side_luma[dir];
-      key->apply_deblocking_filter[dir] = cm->lf.apply_deblocking_filter[dir];
+      key->delta_q_luma[dir] = lf->delta_q_luma[dir];
+      key->delta_side_luma[dir] = lf->delta_side_luma[dir];
+      key->apply_deblocking_filter[dir] = lf->apply_deblocking_filter[dir];
     }
   } else if (plane == AVM_PLANE_U) {
-    key->delta_q_u = cm->lf.delta_q_u;
-    key->delta_side_u = cm->lf.delta_side_u;
-    key->apply_deblocking_filter_u = cm->lf.apply_deblocking_filter_u;
+    key->delta_q_u = lf->delta_q_u;
+    key->delta_side_u = lf->delta_side_u;
+    key->apply_deblocking_filter_u = lf->apply_deblocking_filter_u;
   } else if (plane == AVM_PLANE_V) {
-    key->delta_q_v = cm->lf.delta_q_v;
-    key->delta_side_v = cm->lf.delta_side_v;
-    key->apply_deblocking_filter_v = cm->lf.apply_deblocking_filter_v;
+    key->delta_q_v = lf->delta_q_v;
+    key->delta_side_v = lf->delta_side_v;
+    key->apply_deblocking_filter_v = lf->apply_deblocking_filter_v;
   }
   key->packed = pack_deblock_trial_key(key);
+}
+
+static void fill_deblock_trial_key(const AV2_COMMON *const cm, int plane,
+                                   int partial_frame, DeblockTrialKey *key) {
+  fill_deblock_trial_key_lf(&cm->lf, plane, partial_frame, key);
 }
 
 static void record_deblock_reject(DeblockTrialCache *cache,
                                   const DeblockTrialKey *key,
                                   int64_t lower_bound) {
   if (cache == NULL) return;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&cache->lock);
+#endif
   const unsigned int slot = deblock_key_slot(key);
+  int found = 0;
   for (uint16_t ref = cache->reject_slots[slot]; ref != 0;
        ref = cache->reject_next[ref - 1]) {
     DeblockRejectEntry *const e = &cache->rejects[ref - 1];
     if (e->key.packed == key->packed &&
         memcmp(&e->key, key, sizeof(*key)) == 0) {
       if (lower_bound > e->lower_bound) e->lower_bound = lower_bound;
-      return;
+      found = 1;
+      break;
     }
   }
-  if (cache->reject_count < DEBLOCK_REJECT_CACHE_SIZE) {
+  if (!found && cache->reject_count < DEBLOCK_REJECT_CACHE_SIZE) {
     const int idx = cache->reject_count++;
     cache->rejects[idx].key = *key;
     cache->rejects[idx].lower_bound = lower_bound;
     cache->reject_next[idx] = cache->reject_slots[slot];
     cache->reject_slots[slot] = (uint16_t)(idx + 1);
   }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(&cache->lock);
+#endif
 }
 
-static int lookup_deblock_reject(const DeblockTrialCache *cache,
+static int lookup_deblock_reject(DeblockTrialCache *cache,
                                  const DeblockTrialKey *key,
                                  int64_t abort_bound) {
   if (cache == NULL || abort_bound < 0) return 0;
+  int result = 0;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&cache->lock);
+#endif
   const unsigned int slot = deblock_key_slot(key);
   for (uint16_t ref = cache->reject_slots[slot]; ref != 0;
        ref = cache->reject_next[ref - 1]) {
     const DeblockRejectEntry *const e = &cache->rejects[ref - 1];
     if (e->key.packed == key->packed &&
         memcmp(&e->key, key, sizeof(*key)) == 0) {
-      return abort_bound <= e->lower_bound;
+      result = abort_bound <= e->lower_bound;
+      break;
     }
   }
-  return 0;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(&cache->lock);
+#endif
+  return result;
+}
+
+static int lookup_deblock_trial(DeblockTrialCache *cache,
+                                const DeblockTrialKey *key, int64_t *sse) {
+  if (cache == NULL) return 0;
+  int found = 0;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&cache->lock);
+#endif
+  const unsigned int slot = deblock_key_slot(key);
+  const uint16_t ref = cache->trial_slots[slot];
+  if (ref != 0) {
+    const DeblockTrialEntry *const e = &cache->entries[ref - 1];
+    if (e->key.packed == key->packed &&
+        memcmp(&e->key, key, sizeof(*key)) == 0) {
+      *sse = e->sse;
+      found = 1;
+    } else {
+      for (int i = 0; i < cache->count; ++i) {
+        const DeblockTrialEntry *const ent = &cache->entries[i];
+        if (ent->key.packed == key->packed &&
+            memcmp(&ent->key, key, sizeof(*key)) == 0) {
+          *sse = ent->sse;
+          found = 1;
+          break;
+        }
+      }
+    }
+  }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(&cache->lock);
+#endif
+  return found;
+}
+
+static void insert_deblock_trial(DeblockTrialCache *cache,
+                                 const DeblockTrialKey *key, int64_t sse) {
+  if (cache == NULL) return;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&cache->lock);
+#endif
+  if (cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
+    const int idx = cache->count++;
+    cache->entries[idx].key = *key;
+    cache->entries[idx].sse = sse;
+    const unsigned int slot = deblock_key_slot(key);
+    if (cache->trial_slots[slot] == 0) {
+      cache->trial_slots[slot] = (uint16_t)(idx + 1);
+    }
+  }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(&cache->lock);
+#endif
 }
 
 static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
@@ -949,29 +1033,10 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
 
   DeblockTrialKey key;
   fill_deblock_trial_key(cm, plane, partial_frame, &key);
-  if (cache != NULL) {
-    const unsigned int slot = deblock_key_slot(&key);
-    const uint16_t ref = cache->trial_slots[slot];
-    if (ref != 0) {
-      const DeblockTrialEntry *const e = &cache->entries[ref - 1];
-      if (e->key.packed == key.packed &&
-          memcmp(&e->key, &key, sizeof(key)) == 0) {
-        av2_loop_filter_frame_init(cm, plane, plane + 1);
-        return e->sse;
-      }
-      // The trial cache is append-only for the frame. A key can only be
-      // present if some entry hashed to this slot, so an occupied slot with a
-      // mismatching front entry needs the fallback walk for collisions. If
-      // the slot was never populated, no entry can match.
-      for (int i = 0; i < cache->count; ++i) {
-        const DeblockTrialEntry *const e = &cache->entries[i];
-        if (e->key.packed == key.packed &&
-            memcmp(&e->key, &key, sizeof(key)) == 0) {
-          av2_loop_filter_frame_init(cm, plane, plane + 1);
-          return e->sse;
-        }
-      }
-    }
+  int64_t cached_sse = 0;
+  if (lookup_deblock_trial(cache, &key, &cached_sse)) {
+    av2_loop_filter_frame_init(cm, plane, plane + 1);
+    return cached_sse;
   }
   if (lookup_deblock_reject(cache, &key, abort_bound)) {
     av2_loop_filter_frame_init(cm, plane, plane + 1);
@@ -1114,18 +1179,244 @@ static int64_t try_filter_frame(const YV12_BUFFER_CONFIG *sd,
   if (trial_aborted) {
     record_deblock_reject(cache, &key, trial_lower_bound);
     if (aborted != NULL) *aborted = 1;
-  } else if (cache != NULL &&
-             cache->count < DEBLOCK_TRIAL_CACHE_SIZE) {
-    const int idx = cache->count++;
-    cache->entries[idx].key = key;
-    cache->entries[idx].sse = filt_err;
-    const unsigned int slot = deblock_key_slot(&key);
-    if (cache->trial_slots[slot] == 0) {
-      cache->trial_slots[slot] = (uint16_t)(idx + 1);
-    }
+  } else {
+    insert_deblock_trial(cache, &key, filt_err);
   }
 
   return filt_err;
+}
+
+// ---------------------------------------------------------------------------
+// Isolated deblocking trials for concurrent low/high offset evaluation.
+// Each side owns a cloned AV2_COMMON (parameters/lf_info), a private padded
+// plane copy and its own row-sync state; the main unfiltered frame and the
+// shared trial cache remain authoritative.
+// ---------------------------------------------------------------------------
+typedef struct DeblockTrialSide {
+  AV2_COMMON *cm;
+  YV12_BUFFER_CONFIG frame_buf;
+  uint16_t *scratch;
+  size_t scratch_cap;  // elements
+  int scratch_plane;
+  AV2LfSync lf_sync;
+  int lf_sync_valid;
+} DeblockTrialSide;
+
+typedef struct DeblockTrialPool {
+  DeblockTrialSide sides[2];
+  int enabled;
+} DeblockTrialPool;
+
+typedef struct DeblockTrialTask {
+  AV2_COMP *cpi;
+  AV2_COMMON *parent_cm;
+  const YV12_BUFFER_CONFIG *sd;
+  DeblockTrialSide *side;
+  struct loopfilter lf;
+  int plane;
+  int partial_frame;
+  int64_t abort_bound;
+  AVxWorker *aux_workers;
+  int team_size;
+  int64_t sse;
+  int64_t lower_bound;
+  int aborted;
+  int error;
+} DeblockTrialTask;
+
+static size_t deblock_plane_padded_elems(const YV12_BUFFER_CONFIG *frame,
+                                         int plane, int *border_w_out,
+                                         int *border_h_out, int *stride_out,
+                                         int *height_out) {
+  int ss_x = 0, ss_y = 0;
+  if (plane != AVM_PLANE_Y) {
+    ss_x = frame->subsampling_x;
+    ss_y = frame->subsampling_y;
+  }
+  const int border_w = frame->border >> ss_x;
+  const int border_h = frame->border >> ss_y;
+  const int stride =
+      plane == AVM_PLANE_Y ? frame->y_stride : frame->uv_stride;
+  const int height =
+      plane == AVM_PLANE_Y ? frame->y_height : frame->uv_height;
+  *border_w_out = border_w;
+  *border_h_out = border_h;
+  *stride_out = stride;
+  *height_out = height;
+  return (size_t)(height + 2 * border_h) * (size_t)stride;
+}
+
+static void deblock_trial_pool_init(DeblockTrialPool *pool, AV2_COMP *cpi) {
+  memset(pool, 0, sizeof(*pool));
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  if (mt_info->num_workers < 2 || mt_info->workers == NULL ||
+      cpi->common.cur_frame == NULL) {
+    return;
+  }
+  const YV12_BUFFER_CONFIG *const frame = &cpi->common.cur_frame->buf;
+  const int num_planes = av2_num_planes(&cpi->common);
+  size_t max_elems = 0;
+  for (int plane = 0; plane < num_planes; ++plane) {
+    int bw, bh, stride, height;
+    const size_t elems = deblock_plane_padded_elems(frame, plane, &bw, &bh,
+                                                    &stride, &height);
+    if (elems > max_elems) max_elems = elems;
+  }
+  if (max_elems == 0) return;
+  for (int s = 0; s < 2; ++s) {
+    DeblockTrialSide *const side = &pool->sides[s];
+    memset(side, 0, sizeof(*side));
+    side->cm = (AV2_COMMON *)avm_malloc(sizeof(*side->cm));
+    side->scratch =
+        (uint16_t *)avm_malloc(max_elems * sizeof(*side->scratch));
+    if (side->cm == NULL || side->scratch == NULL) {
+      avm_free(side->cm);
+      avm_free(side->scratch);
+      for (int t = 0; t < s; ++t) {
+        avm_free(pool->sides[t].cm);
+        avm_free(pool->sides[t].scratch);
+      }
+      memset(pool, 0, sizeof(*pool));
+      return;
+    }
+    *side->cm = cpi->common;
+    side->frame_buf = *frame;
+    side->scratch_cap = max_elems;
+    side->scratch_plane = -1;
+  }
+  pool->enabled = 1;
+}
+
+static void deblock_trial_pool_free(DeblockTrialPool *pool) {
+  for (int s = 0; s < 2; ++s) {
+    DeblockTrialSide *const side = &pool->sides[s];
+    if (side->lf_sync_valid) {
+      av2_loop_filter_dealloc(&side->lf_sync);
+      side->lf_sync_valid = 0;
+    }
+    avm_free(side->cm);
+    avm_free(side->scratch);
+    side->cm = NULL;
+    side->scratch = NULL;
+  }
+  pool->enabled = 0;
+}
+
+static int deblock_prepare_side_plane(DeblockTrialSide *side,
+                                      const AV2_COMMON *parent_cm, int plane) {
+  const YV12_BUFFER_CONFIG *const frame = &parent_cm->cur_frame->buf;
+  int bw, bh, stride, height;
+  const size_t elems =
+      deblock_plane_padded_elems(frame, plane, &bw, &bh, &stride, &height);
+  if (elems > side->scratch_cap) return 0;
+  const uint16_t *src_ptr =
+      plane == AVM_PLANE_Y
+          ? frame->y_buffer
+          : (plane == AVM_PLANE_U ? frame->u_buffer : frame->v_buffer);
+  if (src_ptr == NULL) return 0;
+  const size_t offset = (size_t)bh * stride + bw;
+  const uint16_t *src_base = src_ptr - offset;
+  memcpy(side->scratch, src_base, elems * sizeof(*side->scratch));
+  side->frame_buf = *frame;
+  side->frame_buf.buffers[plane] = side->scratch + offset;
+  side->scratch_plane = plane;
+  return 1;
+}
+
+static int64_t deblock_score_side(DeblockTrialTask *task) {
+  const YV12_BUFFER_CONFIG *const scratch = &task->side->frame_buf;
+  const int plane = task->plane;
+  const int64_t abort_bound = task->abort_bound;
+  if (task->parent_cm->bru.enabled) {
+    (void)abort_bound;
+    return get_sse_plane_active_region(task->parent_cm, task->sd, scratch,
+                                       plane);
+  }
+  const uint16_t *src;
+  const uint16_t *dst;
+  int src_stride, dst_stride, crop_w, crop_h;
+  switch (plane) {
+    case AVM_PLANE_Y:
+      src = task->sd->y_buffer;
+      src_stride = task->sd->y_stride;
+      crop_w = task->sd->y_crop_width;
+      crop_h = task->sd->y_crop_height;
+      dst = scratch->y_buffer;
+      dst_stride = scratch->y_stride;
+      break;
+    case AVM_PLANE_U:
+      src = task->sd->u_buffer;
+      src_stride = task->sd->uv_stride;
+      crop_w = task->sd->uv_crop_width;
+      crop_h = task->sd->uv_crop_height;
+      dst = scratch->u_buffer;
+      dst_stride = scratch->uv_stride;
+      break;
+    case AVM_PLANE_V:
+      src = task->sd->v_buffer;
+      src_stride = task->sd->uv_stride;
+      crop_w = task->sd->uv_crop_width;
+      crop_h = task->sd->uv_crop_height;
+      dst = scratch->v_buffer;
+      dst_stride = scratch->uv_stride;
+      break;
+    default: return 0;
+  }
+  int64_t total = 0;
+  int aborted = 0;
+  for (int y = 0; y < crop_h; ++y) {
+    total += (int64_t)sse_row(src + (size_t)y * src_stride,
+                              dst + (size_t)y * dst_stride, crop_w);
+    if (abort_bound >= 0 && total >= abort_bound) {
+      aborted = 1;
+      break;
+    }
+  }
+  task->lower_bound = total;
+  task->aborted = aborted;
+  return aborted ? abort_bound : total;
+}
+
+static void deblock_trial_run(DeblockTrialTask *task) {
+  AV2_COMP *const cpi = task->cpi;
+  DeblockTrialSide *const side = task->side;
+  if (!deblock_prepare_side_plane(side, task->parent_cm, task->plane)) {
+    task->error = 1;
+    task->sse = task->abort_bound >= 0 ? task->abort_bound : 0;
+    return;
+  }
+  side->cm->lf = task->lf;
+  side->cm->lf_info = task->parent_cm->lf_info;
+  MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
+  if (task->team_size > 1 && task->aux_workers != NULL) {
+    side->lf_sync_valid = 1;
+    av2_loop_filter_frame_mt_enc_leader(
+        &side->frame_buf, side->cm, xd, task->plane, task->plane + 1,
+        task->partial_frame, task->aux_workers, task->team_size,
+        &side->lf_sync);
+  } else {
+    av2_loop_filter_frame(&side->frame_buf, side->cm, xd, task->plane,
+                          task->plane + 1, task->partial_frame);
+  }
+  task->sse = deblock_score_side(task);
+}
+
+static int deblock_trial_leader_hook(void *arg1, void *arg2) {
+  (void)arg2;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  deblock_trial_run((DeblockTrialTask *)arg1);
+  return 1;
+}
+
+static void deblock_build_lf_and_key(const AV2_COMMON *const cm, int plane,
+                                     int dir, int q_offset, int side_offset,
+                                     int partial_frame, struct loopfilter *lf,
+                                     DeblockTrialKey *key) {
+  *lf = cm->lf;
+  set_filter_level_params_lf(lf, plane, dir, q_offset, side_offset);
+  fill_deblock_trial_key_lf(lf, plane, partial_frame, key);
 }
 
 static AVM_INLINE int offset_err_is_set(const uint64_t seen[2], int idx) {
@@ -1158,7 +1449,7 @@ static int search_filter_offsets(
     const int last_frame_side_offsets[MAX_MB_PLANE][NUM_EDGE_DIRS],
     double *best_cost_ret, int plane, int search_side_offset, int dir,
     int64_t *best_filter_sse, DeblockTrialCache *cache,
-    int64_t known_start_err) {
+    int64_t known_start_err, DeblockTrialPool *trial_pool) {
   const AV2_COMMON *const cm = &cpi->common;
   MACROBLOCK *x = &cpi->td.mb;
   const uint8_t df_par_bits = cm->seq_params.df_par_bits_minus2 + 2;
@@ -1224,17 +1515,126 @@ static int search_filter_offsets(
     // yx, bias less for large block size
     if (cm->features.tx_mode != ONLY_4X4) bias >>= 1;
 
-    if (filt_direction <= 0 && offset_low != offset_mid) {
-      // Get Low filter error score
-      const int low_idx = offset_low + ZERO_DF_OFFSET;
-      if (!offset_err_is_set(ss_err_seen, low_idx)) {
-        int64_t bound = best_err + bias;
-        if (bound < 0) bound = -1;
-        ss_err[low_idx] = try_filter_frame(
-            sd, cpi, offset_low, offset_low, partial_frame, plane, dir, cache,
-            bound, NULL);
-        mark_offset_err(ss_err_seen, low_idx);
+    const int low_idx_candidate = offset_low + ZERO_DF_OFFSET;
+    const int high_idx_candidate = offset_high + ZERO_DF_OFFSET;
+    const int do_low = filt_direction <= 0 && offset_low != offset_mid;
+    const int do_high = filt_direction >= 0 && offset_high != offset_mid;
+    const int want_low =
+        do_low && !offset_err_is_set(ss_err_seen, low_idx_candidate);
+    const int want_high =
+        do_high && !offset_err_is_set(ss_err_seen, high_idx_candidate);
+    int pair_ran = 0;
+    if (want_low && want_high && trial_pool != NULL && trial_pool->enabled) {
+      int64_t low_bound = best_err + bias;
+      if (low_bound < 0) low_bound = -1;
+      int64_t high_bound = best_err - bias;
+      if (high_bound < 0) high_bound = -1;
+      struct loopfilter low_lf, high_lf;
+      DeblockTrialKey low_key, high_key;
+      deblock_build_lf_and_key(cm, plane, dir, offset_low, offset_low,
+                               partial_frame, &low_lf, &low_key);
+      deblock_build_lf_and_key(cm, plane, dir, offset_high, offset_high,
+                               partial_frame, &high_lf, &high_key);
+      int64_t cached = 0;
+      const int low_cached =
+          cache != NULL && lookup_deblock_trial(cache, &low_key, &cached);
+      const int high_cached =
+          cache != NULL && lookup_deblock_trial(cache, &high_key, &cached);
+      const int low_rej =
+          !low_cached && cache != NULL &&
+          lookup_deblock_reject(cache, &low_key, low_bound);
+      const int high_rej =
+          !high_cached && cache != NULL &&
+          lookup_deblock_reject(cache, &high_key, high_bound);
+      if (!low_cached && !low_rej && !high_cached && !high_rej) {
+        MultiThreadInfo *const mt_info = &cpi->mt_info;
+        const int nw = mt_info->num_workers;
+        AVxWorker *const workers = mt_info->workers;
+        int team0 = (nw + 1) / 2;
+        int team1 = nw - team0;
+        if (team0 < 1) team0 = 1;
+        if (team1 < 1) team1 = 1;
+        if (team0 + team1 > nw) {
+          team0 = nw > 1 ? nw / 2 : 1;
+          team1 = AVMMAX(1, nw - team0);
+        }
+        DeblockTrialTask task0, task1;
+        memset(&task0, 0, sizeof(task0));
+        memset(&task1, 0, sizeof(task1));
+        task0.cpi = cpi;
+        task0.parent_cm = cm;
+        task0.sd = sd;
+        task0.side = &trial_pool->sides[0];
+        task0.lf = low_lf;
+        task0.plane = plane;
+        task0.partial_frame = partial_frame;
+        task0.abort_bound = low_bound;
+        task0.aux_workers = team0 > 1 ? &workers[1] : NULL;
+        task0.team_size = team0;
+        task1.cpi = cpi;
+        task1.parent_cm = cm;
+        task1.sd = sd;
+        task1.side = &trial_pool->sides[1];
+        task1.lf = high_lf;
+        task1.plane = plane;
+        task1.partial_frame = partial_frame;
+        task1.abort_bound = high_bound;
+        task1.aux_workers = team1 > 1 ? &workers[team0 + 1] : NULL;
+        task1.team_size = team1;
+        const AVxWorkerInterface *const winterface =
+            avm_get_worker_interface();
+        AVxWorker *const leader1 = &workers[team0];
+        leader1->hook = deblock_trial_leader_hook;
+        leader1->data1 = &task1;
+        leader1->data2 = NULL;
+        winterface->launch(leader1);
+        deblock_trial_run(&task0);
+        const int high_ok = winterface->sync(leader1);
+        if (task0.error || !high_ok || task1.error) {
+          // Fall back to the serial trial path on an unexpected worker error.
+          set_filter_level_params(cm, plane, dir, offset_high, offset_high);
+          av2_loop_filter_frame_init(cm, plane, plane + 1);
+          ss_err[low_idx_candidate] =
+              try_filter_frame(sd, cpi, offset_low, offset_low, partial_frame,
+                               plane, dir, cache, low_bound, NULL);
+          mark_offset_err(ss_err_seen, low_idx_candidate);
+          ss_err[high_idx_candidate] =
+              try_filter_frame(sd, cpi, offset_high, offset_high,
+                               partial_frame, plane, dir, cache, high_bound,
+                               NULL);
+          mark_offset_err(ss_err_seen, high_idx_candidate);
+        } else {
+          if (task0.aborted) {
+            record_deblock_reject(cache, &low_key, task0.lower_bound);
+          } else {
+            insert_deblock_trial(cache, &low_key, task0.sse);
+          }
+          if (task1.aborted) {
+            record_deblock_reject(cache, &high_key, task1.lower_bound);
+          } else {
+            insert_deblock_trial(cache, &high_key, task1.sse);
+          }
+          ss_err[low_idx_candidate] = task0.sse;
+          ss_err[high_idx_candidate] = task1.sse;
+          mark_offset_err(ss_err_seen, low_idx_candidate);
+          mark_offset_err(ss_err_seen, high_idx_candidate);
+          set_filter_level_params(cm, plane, dir, offset_high, offset_high);
+          av2_loop_filter_frame_init(cm, plane, plane + 1);
+        }
+        pair_ran = 1;
       }
+    }
+    if (!pair_ran && want_low) {
+      const int low_idx = low_idx_candidate;
+      int64_t bound = best_err + bias;
+      if (bound < 0) bound = -1;
+      ss_err[low_idx] = try_filter_frame(
+          sd, cpi, offset_low, offset_low, partial_frame, plane, dir, cache,
+          bound, NULL);
+      mark_offset_err(ss_err_seen, low_idx);
+    }
+    if (!pair_ran && do_low) {
+      const int low_idx = low_idx_candidate;
       // If value is close to the best so far then bias towards a lower loop
       // filter value.
       if (ss_err[low_idx] < (best_err + bias)) {
@@ -1245,22 +1645,33 @@ static int search_filter_offsets(
         offset_best = offset_low;
       }
     }
-
-    // Now look at filt_high
-    if (filt_direction >= 0 && offset_high != offset_mid) {
-      const int high_idx = offset_high + ZERO_DF_OFFSET;
-      if (!offset_err_is_set(ss_err_seen, high_idx)) {
-        int64_t bound = best_err - bias;
-        if (bound < 0) bound = -1;
-        ss_err[high_idx] = try_filter_frame(
-            sd, cpi, offset_high, offset_high, partial_frame, plane, dir, cache,
-            bound, NULL);
-        mark_offset_err(ss_err_seen, high_idx);
-      }
+    if (!pair_ran && want_high) {
+      const int high_idx = high_idx_candidate;
+      int64_t bound = best_err - bias;
+      if (bound < 0) bound = -1;
+      ss_err[high_idx] = try_filter_frame(
+          sd, cpi, offset_high, offset_high, partial_frame, plane, dir, cache,
+          bound, NULL);
+      mark_offset_err(ss_err_seen, high_idx);
+    }
+    if (!pair_ran && do_high) {
+      const int high_idx = high_idx_candidate;
       // If value is significantly better than previous best, bias added against
       // raising filter value
       if (ss_err[high_idx] < (best_err - bias)) {
         best_err = ss_err[high_idx];
+        offset_best = offset_high;
+      }
+    }
+    if (pair_ran) {
+      if (ss_err[low_idx_candidate] < (best_err + bias)) {
+        if (ss_err[low_idx_candidate] < best_err) {
+          best_err = ss_err[low_idx_candidate];
+        }
+        offset_best = offset_low;
+      }
+      if (ss_err[high_idx_candidate] < (best_err - bias)) {
+        best_err = ss_err[high_idx_candidate];
         offset_best = offset_high;
       }
     }
@@ -1414,8 +1825,13 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     trial_cache.imm_height = 0;
     memset(trial_cache.trial_slots, 0, sizeof(trial_cache.trial_slots));
     memset(trial_cache.reject_slots, 0, sizeof(trial_cache.reject_slots));
+#if CONFIG_MULTITHREAD
+    pthread_mutex_init(&trial_cache.lock, NULL);
+#endif
     trial_cache.imm_suffix =
         compute_immutable_luma_suffix(cpi, sd, &trial_cache.imm_height);
+    DeblockTrialPool trial_pool;
+    deblock_trial_pool_init(&trial_pool, cpi);
 
     // luma
     // The unfiltered luma plane was snapshotted with its no-deblocking SSE.
@@ -1424,7 +1840,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
         sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
         last_frame_delta_side, &best_single_cost, AVM_PLANE_Y,
         search_side_offset, /*dir=*/2, &best_single_sse, &trial_cache,
-        /*known_start_err=*/-1);
+        /*known_start_err=*/-1, &trial_pool);
     for (EDGE_DIR dir = VERT_EDGE; dir < NUM_EDGE_DIRS; ++dir) {
       last_frame_delta_side[AVM_PLANE_Y][dir] = offset;
       lf->delta_side_luma[dir] = offset;
@@ -1447,7 +1863,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
           sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
           last_frame_delta_side, &best_dual_cost, AVM_PLANE_Y,
           search_side_offset, dir, &best_dual_sse, &trial_cache,
-          known_start_err);
+          known_start_err, &trial_pool);
       last_frame_delta_side[AVM_PLANE_Y][dir] = offset;
       lf->delta_side_luma[dir] = offset;
 
@@ -1527,7 +1943,7 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
               sd, cpi, method == LPF_PICK_FROM_SUBIMAGE, last_frame_delta_q,
               last_frame_delta_side, &best_cost[plane], plane,
               search_side_offset, dir, &best_filter_sse[plane], &trial_cache,
-              known_start_err);
+              known_start_err, &trial_pool);
           last_frame_delta_side[plane][0] = offset;
           *delta_side[plane] = offset;
           last_frame_delta_q[plane][0] = offset;
@@ -1605,6 +2021,10 @@ void av2_pick_filter_level(const YV12_BUFFER_CONFIG *sd, AV2_COMP *cpi,
     if (trial_cache.imm_suffix != NULL) {
       avm_free(trial_cache.imm_suffix);
     }
+    deblock_trial_pool_free(&trial_pool);
+#if CONFIG_MULTITHREAD
+    pthread_mutex_destroy(&trial_cache.lock);
+#endif
   }
 }
 

@@ -57,6 +57,11 @@ void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
                                    int thr, int blk_size, int blk_size_proc,
                                    int blk_log2_x, int blk_log2_y,
                                    int unit_log2_x, int unit_log2_y, int plane);
+void av2_apply_ccso_filter_for_row_range(
+    AV2_COMMON *cm, MACROBLOCKD *xd, const uint16_t *src_y, uint16_t *dst_yuv,
+    int *src_loc, int *src_cls, int blk_row, int thr, int blk_size,
+    int blk_size_proc, int blk_log2_x, int blk_log2_y, int unit_log2_x,
+    int unit_log2_y, int plane, int col_start, int col_end);
 
 void ccso_filter_block_hbd_wo_buf_4x4_c(
     AV2_COMMON *cm, const uint16_t *src_y, uint16_t *dst_yuv,

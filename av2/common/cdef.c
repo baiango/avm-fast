@@ -216,11 +216,26 @@ static void cdef_prepare_fb(AV2_COMMON *const cm, CdefBlockInfo *const fb_info,
   }
 
   /* Copy in the pixels we need from the current superblock for
-  deringing.*/
-  av2_cdef_copy_sb8_16(
-      cm, &src[CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER + cstart],
-      CDEF_BSTRIDE, fb_info->dst, fb_info->roffset, fb_info->coffset + cstart,
-      fb_info->dst_stride, vsize, cend - cstart);
+  deringing. When a right-halo snapshot is supplied (rectangular jobs split
+  at column boundaries), copy only through the current block and fill the
+  right interior halo from the snapshot instead of the live neighbour. */
+  if (fb_info->right_halo[plane] != NULL && fbc < nhfb - 1) {
+    av2_cdef_copy_sb8_16(
+        cm, &src[CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER + cstart],
+        CDEF_BSTRIDE, fb_info->dst, fb_info->roffset,
+        fb_info->coffset + cstart, fb_info->dst_stride, vsize, hsize - cstart);
+    for (int r = 0; r < vsize; ++r) {
+      memcpy(&src[(CDEF_VBORDER + r) * CDEF_BSTRIDE + CDEF_HBORDER + hsize],
+             fb_info->right_halo[plane] + (size_t)r * CDEF_HBORDER,
+             CDEF_HBORDER * sizeof(uint16_t));
+    }
+  } else {
+    av2_cdef_copy_sb8_16(
+        cm, &src[CDEF_VBORDER * CDEF_BSTRIDE + CDEF_HBORDER + cstart],
+        CDEF_BSTRIDE, fb_info->dst, fb_info->roffset,
+        fb_info->coffset + cstart, fb_info->dst_stride, vsize,
+        cend - cstart);
+  }
   /* Copy in the pixels we need for the current superblock from bottom buffer.*/
   if (fbr < nvfb - 1) {
     copy_rect(&src[bot_offset + CDEF_HBORDER], CDEF_BSTRIDE,
@@ -432,6 +447,7 @@ void av2_cdef_init_fb_row(AV2_COMMON *const cm, MACROBLOCKD *const xd,
   av2_zero(fb_info->var);
 
   for (int plane = 0; plane < num_planes; plane++) {
+    fb_info->right_halo[plane] = NULL;
     const int mi_high_l2 = MI_SIZE_LOG2 - xd->plane[plane].subsampling_y;
     const int offset = MI_SIZE_64X64 * (fbr + 1) << mi_high_l2;
     const int stride = luma_stride >> xd->plane[plane].subsampling_x;
@@ -473,6 +489,28 @@ void av2_cdef_fb_row(AV2_COMMON *const cm, MACROBLOCKD *const xd,
     else
       fb_info.frame_boundary[RIGHT] = 1;
     cdef_fb_col(cm, xd, &fb_info, colbuf, &cdef_left[0], fbc, fbr);
+  }
+}
+
+void av2_cdef_filter_col_range(
+    AV2_COMMON *const cm, MACROBLOCKD *const xd, CdefBlockInfo *const fb_info,
+    uint16_t **const colbuf, int *const cdef_left, int fbr, int fbc_start,
+    int fbc_end, const uint16_t *const right_halo[MAX_MB_PLANE]) {
+  const int nhfb = (cm->mi_params.mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int num_planes = av2_num_planes(cm);
+  if (fbc_end > nhfb) fbc_end = nhfb;
+  for (int fbc = fbc_start; fbc < fbc_end; ++fbc) {
+    fb_info->frame_boundary[LEFT] = (MI_SIZE_64X64 * fbc == 0) ? 1 : 0;
+    if (fbc != nhfb - 1)
+      fb_info->frame_boundary[RIGHT] =
+          (MI_SIZE_64X64 * (fbc + 1) == cm->mi_params.mi_cols) ? 1 : 0;
+    else
+      fb_info->frame_boundary[RIGHT] = 1;
+    for (int plane = 0; plane < num_planes; ++plane) {
+      fb_info->right_halo[plane] =
+          (fbc == fbc_end - 1 && right_halo != NULL) ? right_halo[plane] : NULL;
+    }
+    cdef_fb_col(cm, xd, fb_info, colbuf, &cdef_left[0], fbc, fbr);
   }
 }
 

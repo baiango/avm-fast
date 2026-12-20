@@ -32,6 +32,17 @@ typedef struct AV2LfMTInfo {
   int dir;
 } AV2LfMTInfo;
 
+// Encoder horizontal deblock work descriptor. A row is split into independent
+// column spans of `sync_range` superblocks; each span becomes runnable once
+// both vertical producers reach its start checkpoint.
+typedef struct AV2LfHorizJob {
+  int mi_row;
+  int plane;
+  int mi_col_start;
+  int mi_col_end;
+  int ready_threshold;
+} AV2LfHorizJob;
+
 // Encoder-private per-producer progress publication state. Each producer row
 // owns one cache-line-isolated progress word and the number of consumers that
 // are currently registered waiting on it.
@@ -67,13 +78,34 @@ typedef struct AV2LfSyncData {
   int jobs_enqueued;
   int jobs_vertical;
   int jobs_dequeued;
+
+  // Encoder horizontal span work: immutable descriptors plus an atomic ready
+  // queue and a condvar used only when horizontal spans remain but no lane can
+  // claim one yet.
+  AV2LfHorizJob *horiz_jobs;
+  int num_horiz_jobs;
+  int max_horiz_jobs;
+  int *horiz_row_base;   // [plane * rows + row] -> first descriptor index or -1
+  int *horiz_row_count;  // [plane * rows + row] -> span count
+  int *horiz_row_next;   // atomic next span index for each row
+  int *horiz_vert_active;  // active vertical rows per plane
+  int *horiz_queue;      // queue of descriptor indices
+  int horiz_head;
+  int horiz_tail;
+  int jobs_remaining;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t *horiz_mutex;
+  pthread_cond_t *horiz_cond;
+#endif
 } AV2LfSync;
 
 // ccso data for job
 typedef struct AV2CCSOMTInfo {
-  int row;       // row number within a frame
-  int plane;     // plane info
-  int blk_proc;  // number of process blocks within a row
+  int row;        // row number within a frame
+  int plane;      // plane info
+  int blk_proc;   // number of enabled process blocks in this run
+  int col_start;  // inclusive plane column start (multiple of proc block)
+  int col_end;    // exclusive plane column end
 } AV2CCSOMTInfo;
 
 // Row-based parallel ccso data
@@ -94,6 +126,7 @@ typedef struct AV2CcsoSync {
   CCSOWorkerData *ccsoworkerdata;
   // Job info
   AV2CCSOMTInfo *job_queue;
+  int job_queue_capacity;
   int jobs_enqueued;
   int jobs_dequeued;
 } AV2CcsoSync;
@@ -242,6 +275,8 @@ typedef struct AV2CdefSyncData {
   int fbr;
   // Column index in units of 64x64 block
   int fbc;
+  // Encoder-owned persistent rectangular CDEF application workspace.
+  void *apply_workspace;
 } AV2CdefSync;
 
 // Implements multi-threading for CDEF.
@@ -291,6 +326,19 @@ void av2_loop_filter_frame_mt_enc(YV12_BUFFER_CONFIG *frame,
                                   int plane_start, int plane_end,
                                   int partial_frame, AVxWorker *workers,
                                   int num_workers, AV2LfSync *lf_sync);
+// Encoder row-filter team where the caller is lane zero and aux_workers holds
+// the num_workers - 1 auxiliary worker objects. Used by isolated deblocking
+// trials running on a worker thread or the controller concurrently with a
+// second trial team.
+void av2_loop_filter_frame_mt_enc_leader(
+    YV12_BUFFER_CONFIG *frame, struct AV2Common *cm, struct macroblockd *xd,
+    int plane_start, int plane_end, int partial_frame, AVxWorker *aux_workers,
+    int num_workers, AV2LfSync *lf_sync);
+// Encoder-only loop filter job setup for the leader API is shared with the
+// ordinary encoder entry point.
+void av2_loop_filter_enc_job_enqueue(AV2LfSync *lf_sync, struct AV2Common *cm,
+                                     int start, int stop, int plane_start,
+                                     int plane_end);
 void av2_loop_restoration_filter_frame_mt(YV12_BUFFER_CONFIG *frame,
                                           struct AV2Common *cm,
                                           int optimized_lr, AVxWorker *workers,

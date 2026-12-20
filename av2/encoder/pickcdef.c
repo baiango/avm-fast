@@ -961,48 +961,6 @@ static void pick_cdef_from_qp(AV2_COMMON *const cm) {
        cdef_info->cdef_uv_strengths[0]);
 }
 
-static AVM_INLINE int get_cdef_context(const AV2_COMMON *const cm,
-                                       int cur_cdef_pos) {
-  const CommonModeInfoParams *const mi_params = &cm->mi_params;
-
-  int mi_row = cur_cdef_pos / mi_params->mi_stride;
-  int mi_col = cur_cdef_pos % mi_params->mi_stride;
-
-  const int neighbor0_cdef_x = mi_col - MI_SIZE_64X64;
-  const int neighbor0_cdef_y = mi_row;
-  const int neighbor1_cdef_x = mi_col;
-  const int neighbor1_cdef_y = mi_row - MI_SIZE_64X64;
-  if (mi_row > 0 && mi_col > 0) {
-    const int neighbor0_cdef_idx =
-        neighbor0_cdef_y * mi_params->mi_stride + neighbor0_cdef_x;
-    const int neighbor1_cdef_idx =
-        neighbor1_cdef_y * mi_params->mi_stride + neighbor1_cdef_x;
-
-    const int neighbor0_strength_0 =
-        mi_params->mi_grid_base[neighbor0_cdef_idx]->cdef_strength == 0;
-    const int neighbor1_strength_0 =
-        mi_params->mi_grid_base[neighbor1_cdef_idx]->cdef_strength == 0;
-    return neighbor0_strength_0 && neighbor1_strength_0
-               ? 3
-               : neighbor0_strength_0 || neighbor1_strength_0;
-  } else if (mi_row > 0 || mi_col > 0) {
-    int neighbor_cdef_idx = 0;
-    if (mi_row > 0) {
-      neighbor_cdef_idx =
-          neighbor1_cdef_y * mi_params->mi_stride + neighbor1_cdef_x;
-    } else {
-      neighbor_cdef_idx =
-          neighbor0_cdef_y * mi_params->mi_stride + neighbor0_cdef_x;
-    }
-
-    const int neighbor_strength_0 =
-        mi_params->mi_grid_base[neighbor_cdef_idx]->cdef_strength == 0;
-    return neighbor_strength_0 ? 2 : 0;
-  } else {
-    return 0;
-  }
-}
-
 static AVM_INLINE void reset_frame_mi_cdef_strength(AV2_COMMON *cm) {
   CommonModeInfoParams *const mi_params = &cm->mi_params;
   const int mi_rows = mi_params->mi_rows;
@@ -1554,8 +1512,26 @@ static int cdef_eval_worker_hook(void *arg1, void *arg2) {
 }
 
 typedef struct {
+  uint64_t rate_cost;
+  uint64_t tot_mse;
+  uint64_t rd;
+  int is_cdef_on;
+  int valid;
+} CdefSimResult;
+
+typedef struct {
   const CdefDualCols *dual_cols;
   uint64_t(*mse0)[TOTAL_STRENGTHS];
+  uint64_t(*mse1)[TOTAL_STRENGTHS];
+  AV2_COMMON *cm;
+  const CommonModeInfoParams *mi_params;
+  const int *sb_index;
+  int *sim_gi;
+  int8_t *strength_map;
+  int nvfb;
+  int nhfb;
+  int num_planes;
+  int rdmult;
   int nb_strengths;
   int slot;
   int dual;
@@ -1570,7 +1546,53 @@ typedef struct {
   int best_lev0[CDEF_MAX_STRENGTHS];
   int best_lev1[CDEF_MAX_STRENGTHS];
   uint64_t tot_mse;
+  CdefSimResult sim;
 } CdefRefineResult;
+
+static AVM_INLINE int cdef_map_context(int fbr, int fbc, int nhfb,
+                                       const int8_t *const map) {
+  if (fbr > 0 && fbc > 0) {
+    const int neighbor0 = map[fbr * nhfb + fbc - 1] == 0;
+    const int neighbor1 = map[(fbr - 1) * nhfb + fbc] == 0;
+    return neighbor0 && neighbor1 ? 3 : (neighbor0 || neighbor1);
+  } else if (fbr > 0 || fbc > 0) {
+    const int idx = fbr > 0 ? (fbr - 1) * nhfb + fbc : fbr * nhfb + fbc - 1;
+    return map[idx] == 0 ? 2 : 0;
+  }
+  return 0;
+}
+
+static void cdef_map_write_block(const CommonModeInfoParams *const mi_params,
+                                 int fbr, int fbc, int nhfb, int8_t *const map,
+                                 int gi, BLOCK_SIZE bsize_y) {
+  map[fbr * nhfb + fbc] = (int8_t)gi;
+  if (bsize_y == BLOCK_256X256 || bsize_y == BLOCK_256X128 ||
+      bsize_y == BLOCK_128X256 || bsize_y == BLOCK_128X128 ||
+      bsize_y == BLOCK_128X64 || bsize_y == BLOCK_64X128) {
+    const int bw = mi_size_wide[bsize_y];
+    const int bh = mi_size_high[bsize_y];
+    const int mi_row = fbr * MI_SIZE_64X64;
+    const int mi_col = fbc * MI_SIZE_64X64;
+    const int inside_w = AVMMIN(bw, mi_params->mi_cols - mi_col);
+    const int inside_h = AVMMIN(bh, mi_params->mi_rows - mi_row);
+    const int cells_x = (inside_w + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+    const int cells_y = (inside_h + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+    for (int y = 0; y < cells_y; ++y) {
+      const int ry = fbr + y;
+      if (ry >= (mi_params->mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64)
+        break;
+      for (int x = 0; x < cells_x; ++x) {
+        const int rx = fbc + x;
+        if (rx >= nhfb) break;
+        map[ry * nhfb + rx] = (int8_t)gi;
+      }
+    }
+  }
+}
+
+static void cdef_simulate_strength_count(const CdefRefineJob *const job,
+                                         const CdefRefineResult *const res,
+                                         CdefSimResult *const out);
 
 typedef struct {
   const CdefRefineJob *jobs;
@@ -1582,6 +1604,119 @@ typedef struct {
   int num_jobs;
   int next_job;
 } CdefRefineBatch;
+
+static void cdef_simulate_strength_count(const CdefRefineJob *const job,
+                                         const CdefRefineResult *const res,
+                                         CdefSimResult *const out) {
+  const int nb_strengths = job->nb_strengths;
+  const int num_planes = job->num_planes;
+  int best_lev0[CDEF_MAX_STRENGTHS];
+  int best_lev1[CDEF_MAX_STRENGTHS] = { 0 };
+  memcpy(best_lev0, res->best_lev0, nb_strengths * sizeof(best_lev0[0]));
+  if (num_planes > 1) {
+    memcpy(best_lev1, res->best_lev1, nb_strengths * sizeof(best_lev1[0]));
+  }
+  int luma_less4 = 0;
+  int chroma_less4 = 0;
+  for (int level = 0; level < nb_strengths; ++level) {
+    if (best_lev0[level] < 4) luma_less4++;
+    if (num_planes > 1 && best_lev1[level] < 4) chroma_less4++;
+  }
+  int luma_bits = luma_less4 * 2;
+  luma_bits += (nb_strengths - luma_less4) * CDEF_STRENGTH_BITS;
+  luma_bits += nb_strengths;
+  int chroma_bits = 0;
+  if (num_planes > 1) {
+    chroma_bits += chroma_less4 * 2;
+    chroma_bits += (nb_strengths - chroma_less4) * CDEF_STRENGTH_BITS;
+    chroma_bits += nb_strengths;
+  }
+  const int is_cdef_on =
+      (nb_strengths != 1 || best_lev0[0] || best_lev1[0]);
+  const int cdef_on_bits = luma_bits + chroma_bits + 1 + 2 + 3;
+  const int total_bits = is_cdef_on ? cdef_on_bits : 1;
+  int rate_cost = av2_cost_literal(total_bits);
+  uint64_t tot_mse = res->tot_mse;
+  const int sb_count = job->sb_count;
+  const CommonModeInfoParams *const mi_params = job->mi_params;
+  if (is_cdef_on) {
+    tot_mse = 0;
+    avm_cdf_prob strength0_cdf[CDEF_STRENGTH_INDEX0_CTX][CDF_SIZE(2)];
+    avm_cdf_prob cdef_cdf_local[CDEF_STRENGTHS_NUM - 1]
+                              [CDF_SIZE(CDEF_STRENGTHS_NUM)];
+    av2_copy(strength0_cdf, job->cm->fc->cdef_strength_index0_cdf);
+    av2_copy(cdef_cdf_local, job->cm->fc->cdef_cdf);
+    int8_t *const map = job->strength_map;
+    memset(map, -1, (size_t)job->nvfb * job->nhfb);
+    int cost_from_cdf[CDEF_STRENGTHS_NUM];
+    if (nb_strengths > 2) {
+      av2_cost_tokens_from_cdf(cost_from_cdf,
+                               cdef_cdf_local[nb_strengths - 3],
+                               CDEF_STRENGTHS_NUM, NULL);
+    }
+    for (int count_idx = 0; count_idx < sb_count; ++count_idx) {
+      uint64_t best_mse = UINT64_MAX;
+      uint64_t best_rdo = UINT64_MAX;
+      int best_sb_rate_cost = 0;
+      int best_gi = 0;
+      const int pos = job->sb_index[count_idx];
+      const int mi_row = pos / mi_params->mi_stride;
+      const int mi_col = pos % mi_params->mi_stride;
+      const int fbr = mi_row / MI_SIZE_64X64;
+      const int fbc = mi_col / MI_SIZE_64X64;
+      const int strength_index0_ctx =
+          cdef_map_context(fbr, fbc, job->nhfb, map);
+      int strength_index0_cost[2];
+      if (nb_strengths >= 2) {
+        av2_cost_tokens_from_cdf(strength_index0_cost,
+                                 strength0_cdf[strength_index0_ctx], 2, NULL);
+      }
+      for (int gi = 0; gi < nb_strengths; ++gi) {
+        uint64_t curr = job->mse0[count_idx][best_lev0[gi]];
+        if (num_planes > 1) curr += job->mse1[count_idx][best_lev1[gi]];
+        int sb_rate_cost = 0;
+        if (nb_strengths >= 2) {
+          if (gi == 0) {
+            sb_rate_cost = strength_index0_cost[1];
+          } else if (gi == 1 && nb_strengths == 2) {
+            sb_rate_cost = strength_index0_cost[0];
+          } else {
+            sb_rate_cost = strength_index0_cost[0] + cost_from_cdf[gi - 1];
+          }
+        }
+        const uint64_t curr_rdo = RDCOST(job->rdmult, sb_rate_cost, curr * 16);
+        if (curr_rdo < best_rdo) {
+          best_gi = gi;
+          best_sb_rate_cost = sb_rate_cost;
+          best_mse = curr;
+          best_rdo = curr_rdo;
+        }
+      }
+      rate_cost += best_sb_rate_cost;
+      tot_mse += best_mse;
+      if (nb_strengths == 2) job->sim_gi[count_idx] = best_gi;
+      if (nb_strengths >= 2) {
+        update_cdf(strength0_cdf[strength_index0_ctx], best_gi == 0, 2);
+        if (nb_strengths > 2 && best_gi >= 1) {
+          update_cdf(cdef_cdf_local[nb_strengths - 3], best_gi - 1,
+                     nb_strengths - 1);
+          av2_cost_tokens_from_cdf(cost_from_cdf,
+                                   cdef_cdf_local[nb_strengths - 3],
+                                   CDEF_STRENGTHS_NUM, NULL);
+        }
+      }
+      BLOCK_SIZE bsize_y =
+          mi_params->mi_grid_base[pos]->sb_type[PLANE_TYPE_Y];
+      cdef_map_write_block(mi_params, fbr, fbc, job->nhfb, map, best_gi,
+                           bsize_y);
+    }
+  }
+  out->rate_cost = (uint64_t)rate_cost;
+  out->tot_mse = tot_mse;
+  out->rd = RDCOST(job->rdmult, rate_cost, tot_mse * 16);
+  out->is_cdef_on = is_cdef_on;
+  out->valid = 1;
+}
 
 static void cdef_refine_run_job(const CdefRefineBatch *const batch,
                                 const CdefRefineJob *const job) {
@@ -1601,6 +1736,7 @@ static void cdef_refine_run_job(const CdefRefineBatch *const batch,
         res->best_lev0, job->nb_strengths, job->mse0, job->sb_count,
         job->pick_method, job->greedy_lev0, job->greedy_cost);
   }
+  cdef_simulate_strength_count(job, res, &res->sim);
 }
 
 static int cdef_refine_worker_hook(void *arg1, void *arg2) {
@@ -2837,6 +2973,10 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   CdefRefineResult refine_results[8];
   memset(refine_results, 0, sizeof(refine_results));
   CdefRefineJob refine_jobs[8];
+  int *sim_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*sim_gi));
+  const int map_elems = nvfb * nhfb > 0 ? nvfb * nhfb : 1;
+  int8_t *strength_maps =
+      (int8_t *)avm_malloc((size_t)8 * map_elems * sizeof(*strength_maps));
   const int refine_stride = sb_count > 0 ? sb_count : 1;
   uint64_t *refine_best = NULL;
   uint64_t *refine_suffix = NULL;
@@ -2856,6 +2996,16 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     CdefRefineJob *const job = &refine_jobs[i];
     job->dual_cols = &dual_cols;
     job->mse0 = mse[0];
+    job->mse1 = mse[1];
+    job->cm = cm;
+    job->mi_params = mi_params;
+    job->sb_index = sb_index;
+    job->sim_gi = sim_gi;
+    job->strength_map = strength_maps + (size_t)slot * map_elems;
+    job->nvfb = nvfb;
+    job->nhfb = nhfb;
+    job->num_planes = num_planes;
+    job->rdmult = rdmult;
     job->nb_strengths = slot + 1;
     job->slot = slot;
     job->dual = num_planes > 1;
@@ -2904,8 +3054,9 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     }
   }
 
-  /* Search for different number of signalling bits. */
-  int *sim_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*sim_gi));
+  /* The strength-count simulations ran inside each refinement job with a
+     private CDF seed and neighbor-strength map. Select the winning count in
+     rank order here and commit only its strength list. */
   int *win_gi = avm_malloc((sb_count > 0 ? sb_count : 1) * sizeof(*win_gi));
   int replay_ok = 0;
   int best_nb_strength = 0;
@@ -2913,146 +3064,23 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   CdefInfo *const cdef_info = &cm->cdef_info;
   int best_cdef_on = 0;
   for (int nb_strengths = 1; nb_strengths <= 8; nb_strengths++) {
-    int best_lev0[CDEF_MAX_STRENGTHS];
-    int best_lev1[CDEF_MAX_STRENGTHS] = { 0 };
     const CdefRefineResult *const refine_res =
         &refine_results[nb_strengths - 1];
-    memcpy(best_lev0, refine_res->best_lev0,
-           nb_strengths * sizeof(best_lev0[0]));
+    const CdefSimResult *const sim = &refine_res->sim;
+    if (!sim->valid || sim->rd >= best_rd) continue;
+    best_cdef_on = sim->is_cdef_on;
+    best_rd = sim->rd;
+    best_nb_strength = nb_strengths;
+    // The count-2 simulation starts from the same CDF seed and raster-order
+    // contexts as this final minimisation (count 1 updates no CDF), so its
+    // per-block winners can be replayed.
+    replay_ok = (nb_strengths == 2);
+    if (replay_ok) memcpy(win_gi, sim_gi, sb_count * sizeof(*win_gi));
+    memcpy(cdef_info->cdef_strengths, refine_res->best_lev0,
+           nb_strengths * sizeof(refine_res->best_lev0[0]));
     if (num_planes > 1) {
-      memcpy(best_lev1, refine_res->best_lev1,
-             nb_strengths * sizeof(best_lev1[0]));
-    }
-    uint64_t tot_mse = refine_res->tot_mse;
-
-    int luma_strength_less_4_count = 0;
-    int chroma_strength_less_4_count = 0;
-    for (int level = 0; level < nb_strengths; ++level) {
-      if (best_lev0[level] < 4) {
-        luma_strength_less_4_count++;
-      }
-      if (num_planes > 1 && best_lev1[level] < 4) {
-        chroma_strength_less_4_count++;
-      }
-    }
-    int luma_bits = luma_strength_less_4_count * 2;
-    luma_bits +=
-        (nb_strengths - luma_strength_less_4_count) * CDEF_STRENGTH_BITS;
-    // Bits to indicate if each strength is less than 4
-    luma_bits += nb_strengths;
-
-    int chroma_bits = 0;
-    if (num_planes > 1) {
-      chroma_bits += chroma_strength_less_4_count * 2;
-      chroma_bits +=
-          (nb_strengths - chroma_strength_less_4_count) * CDEF_STRENGTH_BITS;
-      // Bits to indicate if each strength is less than 4
-      chroma_bits += nb_strengths;
-    }
-
-    /* check if cdef is on for the current frame, and assign total bits
-     * accordingly. */
-    const int cdef_on_bits = luma_bits + chroma_bits + 1 + 2 + 3;
-
-    const int cdef_off_bit = 1;
-    const int is_cdef_on = (nb_strengths != 1 || best_lev0[0] || best_lev1[0]);
-    const int total_bits = is_cdef_on ? cdef_on_bits : cdef_off_bit;
-    int rate_cost = av2_cost_literal(total_bits);
-    if (is_cdef_on) {
-      tot_mse = 0;
-      int cost_from_cdf[CDEF_STRENGTHS_NUM];
-      if (nb_strengths > 2) {
-        av2_cost_tokens_from_cdf(cost_from_cdf, cdef_cdf[nb_strengths - 3],
-                                 CDEF_STRENGTHS_NUM, NULL);
-      }
-      for (int count_idx = 0; count_idx < sb_count; count_idx++) {
-        uint64_t best_mse = UINT64_MAX;
-        uint64_t best_rdo = UINT64_MAX;
-        int best_sb_rate_cost = 0;
-        int best_gi = 0;
-        const int strength_index0_ctx =
-            get_cdef_context(cm, sb_index[count_idx]);
-        int strength_index0_cost[2];
-        if (nb_strengths >= 2) {
-          av2_cost_tokens_from_cdf(
-              strength_index0_cost,
-              cdef_strength_index0_cdf[strength_index0_ctx], 2, NULL);
-        }
-        for (int gi = 0; gi < nb_strengths; gi++) {
-          uint64_t curr = mse[0][count_idx][best_lev0[gi]];
-          if (num_planes > 1) curr += mse[1][count_idx][best_lev1[gi]];
-          int sb_rate_cost = 0;
-          if (nb_strengths >= 2) {
-            if (gi == 0) {
-              sb_rate_cost = strength_index0_cost[1];
-            } else if (gi == 1 && nb_strengths == 2) {
-              sb_rate_cost = strength_index0_cost[0];
-            } else {
-              sb_rate_cost = strength_index0_cost[0] + cost_from_cdf[gi - 1];
-            }
-          }
-
-          const uint64_t curr_rdo = RDCOST(rdmult, sb_rate_cost, curr * 16);
-          if (curr_rdo < best_rdo) {
-            best_gi = gi;
-            best_sb_rate_cost = sb_rate_cost;
-            best_mse = curr;
-            best_rdo = curr_rdo;
-          }
-        }
-        rate_cost += best_sb_rate_cost;
-        tot_mse += best_mse;
-        if (nb_strengths == 2) sim_gi[count_idx] = best_gi;
-        if (nb_strengths >= 2) {
-          update_cdf(cdef_strength_index0_cdf[strength_index0_ctx],
-                     best_gi == 0, 2);
-          if (nb_strengths > 2 && best_gi >= 1) {
-            update_cdf(cdef_cdf[nb_strengths - 3], best_gi - 1,
-                       nb_strengths - 1);
-            av2_cost_tokens_from_cdf(cost_from_cdf, cdef_cdf[nb_strengths - 3],
-                                     CDEF_STRENGTHS_NUM, NULL);
-          }
-        }
-
-        mi_params->mi_grid_base[sb_index[count_idx]]->cdef_strength = best_gi;
-        BLOCK_SIZE bsize_y =
-            mi_params->mi_grid_base[sb_index[count_idx]]->sb_type[PLANE_TYPE_Y];
-        const int bh = mi_size_high[bsize_y];
-        const int bw = mi_size_wide[bsize_y];
-        int mi_row = sb_index[count_idx] / mi_params->mi_stride;
-        int mi_col = sb_index[count_idx] % mi_params->mi_stride;
-        if (bsize_y == BLOCK_256X256 || bsize_y == BLOCK_256X128 ||
-            bsize_y == BLOCK_128X256 || bsize_y == BLOCK_128X128 ||
-            bsize_y == BLOCK_128X64 || bsize_y == BLOCK_64X128) {
-          const int x_inside_boundary = AVMMIN(bw, mi_params->mi_cols - mi_col);
-          const int y_inside_boundary = AVMMIN(bh, mi_params->mi_rows - mi_row);
-          int idx = mi_params->mi_stride;
-          for (int y = 0; y < y_inside_boundary; ++y) {
-            for (int x = 0; x < x_inside_boundary; ++x) {
-              mi_params->mi_grid_base[sb_index[count_idx] + y * idx + x]
-                  ->cdef_strength = best_gi;
-            }
-          }
-        }
-      }
-    }
-    const uint64_t dist = tot_mse * 16;
-    const uint64_t rd = RDCOST(rdmult, rate_cost, dist);
-    if (rd < best_rd) {
-      best_cdef_on = is_cdef_on;
-      best_rd = rd;
-      best_nb_strength = nb_strengths;
-      // The count-2 simulation starts from the same CDF seed and raster-order
-      // contexts as this final minimisation (count 1 updates no CDF), so its
-      // per-block winners can be replayed.
-      replay_ok = (nb_strengths == 2);
-      if (replay_ok) memcpy(win_gi, sim_gi, sb_count * sizeof(*win_gi));
-      memcpy(cdef_info->cdef_strengths, best_lev0,
-             nb_strengths * sizeof(best_lev0[0]));
-      if (num_planes > 1) {
-        memcpy(cdef_info->cdef_uv_strengths, best_lev1,
-               nb_strengths * sizeof(best_lev1[0]));
-      }
+      memcpy(cdef_info->cdef_uv_strengths, refine_res->best_lev1,
+             nb_strengths * sizeof(refine_res->best_lev1[0]));
     }
   }
 
@@ -3083,10 +3111,19 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
                              cdef_cdf[best_nb_strength - 3], CDEF_STRENGTHS_NUM,
                              NULL);
   }
+  int8_t *final_map = (int8_t *)avm_malloc((size_t)(nvfb * nhfb > 0 ? nvfb * nhfb : 1) *
+                                           sizeof(*final_map));
+  memset(final_map, -1, (size_t)nvfb * nhfb);
   for (int i = 0; i < sb_count; i++) {
     uint64_t best_mse = UINT64_MAX;
     int best_gi = 0;
-    const int strength_index0_ctx = get_cdef_context(cm, sb_index[i]);
+    const int final_pos = sb_index[i];
+    const int final_mi_row = final_pos / mi_params->mi_stride;
+    const int final_mi_col = final_pos % mi_params->mi_stride;
+    const int final_fbr = final_mi_row / MI_SIZE_64X64;
+    const int final_fbc = final_mi_col / MI_SIZE_64X64;
+    const int strength_index0_ctx =
+        cdef_map_context(final_fbr, final_fbc, nhfb, final_map);
     int strength_index0_cost[2];
     if (best_nb_strength >= 2) {
       av2_cost_tokens_from_cdf(strength_index0_cost,
@@ -3139,6 +3176,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
     mi_params->mi_grid_base[sb_index[i]]->cdef_strength = best_gi;
     BLOCK_SIZE bsize_y =
         mi_params->mi_grid_base[sb_index[i]]->sb_type[PLANE_TYPE_Y];
+    cdef_map_write_block(mi_params, final_fbr, final_fbc, nhfb, final_map,
+                         best_gi, bsize_y);
     const int bh = mi_size_high[bsize_y];
     const int bw = mi_size_wide[bsize_y];
     int mi_row = sb_index[i] / mi_params->mi_stride;
@@ -3177,6 +3216,8 @@ void av2_cdef_search(AV2_COMP *cpi, const YV12_BUFFER_CONFIG *frame,
   if (refine_active) avm_free(refine_active);
   avm_free(mse[0]);
   avm_free(mse[1]);
+  avm_free(final_map);
+  avm_free(strength_maps);
   avm_free(sim_gi);
   avm_free(win_gi);
   avm_free(sb_index);

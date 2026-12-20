@@ -37,6 +37,10 @@ typedef struct {
   uint16_t *src;                       /*!< CDEF intermediate source buffer */
   uint16_t *top_linebuf[MAX_MB_PLANE]; /*!< CDEF top line buffer */
   uint16_t *bot_linebuf[MAX_MB_PLANE]; /*!< CDEF bottom line buffer */
+  // Optional pre-snapshotted right interior halo (width CDEF_HBORDER) used
+  // when a rectangular job ends mid-row so concurrent jobs never read a
+  // neighbour that is being filtered.
+  const uint16_t *right_halo[MAX_MB_PLANE];
   uint16_t *dst;                       /*!< CDEF destination buffer */
   cdef_list
       dlist[MI_SIZE_64X64 * MI_SIZE_64X64]; /*!< CDEF 8x8 block positions */
@@ -171,6 +175,14 @@ void av2_cdef_fb_row(AV2_COMMON *const cm, MACROBLOCKD *const xd,
                      uint16_t *const src, int fbr,
                      cdef_init_fb_row_t cdef_init_fb_row_fn,
                      struct AV2CdefSyncData *const cdef_sync);
+// Filter an independent column range [fbc_start, fbc_end) of one CDEF block
+// row. right_halo, when non-NULL, supplies the immutable right interior halo
+// for the range's final block so another lane may filter the next range
+// concurrently.
+void av2_cdef_filter_col_range(
+    AV2_COMMON *const cm, MACROBLOCKD *const xd, CdefBlockInfo *const fb_info,
+    uint16_t **const colbuf, int *const cdef_left, int fbr, int fbc_start,
+    int fbc_end, const uint16_t *const right_halo[MAX_MB_PLANE]);
 
 /*!\brief Initialize parameters for one row of 64x64 filter blocks
  *

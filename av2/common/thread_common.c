@@ -147,6 +147,47 @@ static void loop_filter_alloc(AV2LfSync *lf_sync, AV2_COMMON *cm, int rows,
       avm_malloc(sizeof(*(lf_sync->job_queue)) * rows * MAX_MB_PLANE * 2));
   // Set up nsync.
   lf_sync->sync_range = get_sync_range(width);
+  // Encoder horizontal span descriptors: enough capacity for every active
+  // plane row split into sync_range-SB spans. 64 pixels is the smallest
+  // possible SB extent, so this is a safe upper bound on sb_cols.
+  const int max_sb_cols = (width + 63) / 64 + 1;
+  const int spans_per_row =
+      (max_sb_cols + lf_sync->sync_range - 1) / lf_sync->sync_range;
+  const int max_horiz_jobs = rows * MAX_MB_PLANE * spans_per_row;
+  lf_sync->max_horiz_jobs = max_horiz_jobs > 0 ? max_horiz_jobs : 1;
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_jobs,
+                  avm_malloc(sizeof(*lf_sync->horiz_jobs) *
+                             lf_sync->max_horiz_jobs));
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_queue,
+                  avm_malloc(sizeof(*lf_sync->horiz_queue) *
+                             lf_sync->max_horiz_jobs));
+  const int row_slots = rows * MAX_MB_PLANE;
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_row_base,
+                  avm_malloc(sizeof(*lf_sync->horiz_row_base) *
+                             (row_slots > 0 ? row_slots : 1)));
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_row_count,
+                  avm_malloc(sizeof(*lf_sync->horiz_row_count) *
+                             (row_slots > 0 ? row_slots : 1)));
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_row_next,
+                  avm_malloc(sizeof(*lf_sync->horiz_row_next) *
+                             (row_slots > 0 ? row_slots : 1)));
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_vert_active,
+                  avm_malloc(sizeof(*lf_sync->horiz_vert_active) *
+                             (row_slots > 0 ? row_slots : 1)));
+  for (int i = 0; i < row_slots; ++i) {
+    lf_sync->horiz_row_base[i] = -1;
+    lf_sync->horiz_row_count[i] = 0;
+    lf_sync->horiz_row_next[i] = 0;
+    lf_sync->horiz_vert_active[i] = 0;
+  }
+#if CONFIG_MULTITHREAD
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_mutex,
+                  avm_malloc(sizeof(*lf_sync->horiz_mutex)));
+  pthread_mutex_init(lf_sync->horiz_mutex, NULL);
+  CHECK_MEM_ERROR(cm, lf_sync->horiz_cond,
+                  avm_malloc(sizeof(*lf_sync->horiz_cond)));
+  pthread_cond_init(lf_sync->horiz_cond, NULL);
+#endif
 }
 
 // Deallocate lf synchronization related mutex and data
@@ -181,6 +222,22 @@ void av2_loop_filter_dealloc(AV2LfSync *lf_sync) {
     }
 
     avm_free(lf_sync->job_queue);
+    avm_free(lf_sync->horiz_jobs);
+#if CONFIG_MULTITHREAD
+    if (lf_sync->horiz_mutex != NULL) {
+      pthread_mutex_destroy(lf_sync->horiz_mutex);
+      avm_free(lf_sync->horiz_mutex);
+    }
+    if (lf_sync->horiz_cond != NULL) {
+      pthread_cond_destroy(lf_sync->horiz_cond);
+      avm_free(lf_sync->horiz_cond);
+    }
+#endif
+    avm_free(lf_sync->horiz_queue);
+    avm_free(lf_sync->horiz_row_base);
+    avm_free(lf_sync->horiz_row_count);
+    avm_free(lf_sync->horiz_row_next);
+    avm_free(lf_sync->horiz_vert_active);
     // clear the structure as the source of this call may be a resize in which
     // case this call will be followed by an _alloc() which may fail.
     av2_zero(*lf_sync);
@@ -216,6 +273,8 @@ void av2_alloc_cdef_sync(AV2_COMMON *const cm, AV2CdefSync *cdef_sync,
 #endif  // CONFIG_MULTITHREAD
 }
 
+static void cdef_apply_workspace_free(void *ptr);
+
 void av2_free_cdef_sync(AV2CdefSync *cdef_sync) {
   if (cdef_sync == NULL) return;
 #if CONFIG_MULTITHREAD
@@ -224,6 +283,10 @@ void av2_free_cdef_sync(AV2CdefSync *cdef_sync) {
     avm_free(cdef_sync->mutex_);
   }
 #endif  // CONFIG_MULTITHREAD
+  if (cdef_sync->apply_workspace != NULL) {
+    cdef_apply_workspace_free(cdef_sync->apply_workspace);
+    cdef_sync->apply_workspace = NULL;
+  }
 }
 
 // Wait for the previous row to complete in cdef row multi-thread.
@@ -278,88 +341,6 @@ static INLINE void sync_read(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
-#define AV2_LF_SAFE_COL_CACHE_SIZE 8
-
-typedef struct AV2LfSafeColCache {
-  int row[AV2_LF_SAFE_COL_CACHE_SIZE];
-  int plane[AV2_LF_SAFE_COL_CACHE_SIZE];
-  int safe_col[AV2_LF_SAFE_COL_CACHE_SIZE];
-  int next;
-} AV2LfSafeColCache;
-
-static INLINE void safe_col_cache_store(AV2LfSafeColCache *const cache,
-                                        int producer_row, int plane,
-                                        int safe_col) {
-  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
-    if (cache->row[i] == producer_row && cache->plane[i] == plane) {
-      cache->safe_col[i] = safe_col;
-      return;
-    }
-  }
-  const int slot = cache->next;
-  cache->row[slot] = producer_row;
-  cache->plane[slot] = plane;
-  cache->safe_col[slot] = safe_col;
-  cache->next = (slot + 1) & (AV2_LF_SAFE_COL_CACHE_SIZE - 1);
-}
-
-// Encoder-private sync_read with a per-pass cache of the last acquired safe
-// column for each producer row and plane. cur_sb_col is monotonic during a
-// pass, so a cached bound avoids rebuilding the mutex/condvar wait when the
-// vertical producer is ahead.
-static INLINE void sync_read_enc(AV2LfSync *const lf_sync, int r, int c,
-                                 int plane, AV2LfSafeColCache *const cache,
-                                 int consumer) {
-#if CONFIG_MULTITHREAD
-  const int nsync = lf_sync->sync_range;
-  if (!r || (c & (nsync - 1))) return;
-  const int producer_row = r - 1;
-  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
-    if (cache->row[i] == producer_row && cache->plane[i] == plane &&
-        c <= cache->safe_col[i]) {
-      return;
-    }
-  }
-  AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][producer_row];
-  // A first encounter with a row the producer has already advanced past does
-  // not need the mutex or waiter registration RMWs.
-  const int probed_progress =
-      __atomic_load_n(&producer->progress, __ATOMIC_ACQUIRE);
-  const int probed_safe = probed_progress - nsync;
-  if (c <= probed_safe) {
-    safe_col_cache_store(cache, producer_row, plane, probed_safe);
-    return;
-  }
-  pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][producer_row];
-  pthread_mutex_lock(mutex);
-  lf_enc_row_needs(lf_sync, plane, producer_row)->need[consumer] = c;
-  // Register before the sequentially-consistent progress recheck. The writer
-  // publishes progress before loading waiter_count, so either it observes this
-  // registration and wakes the condition variable or this recheck sees the
-  // published progress.
-  __atomic_fetch_add(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
-  int safe_col;
-  for (;;) {
-    const int progress = __atomic_load_n(&producer->progress, __ATOMIC_SEQ_CST);
-    safe_col = progress - nsync;
-    if (c <= safe_col) break;
-    pthread_cond_wait(&lf_sync->cond_[plane][producer_row], mutex);
-  }
-  lf_enc_row_needs(lf_sync, plane, producer_row)->need[consumer] =
-      AV2_LF_NEED_NONE;
-  __atomic_fetch_sub(&producer->waiter_count, 1, __ATOMIC_SEQ_CST);
-  pthread_mutex_unlock(mutex);
-  safe_col_cache_store(cache, producer_row, plane, safe_col);
-#else
-  (void)lf_sync;
-  (void)r;
-  (void)c;
-  (void)plane;
-  (void)cache;
-  (void)consumer;
-#endif  // CONFIG_MULTITHREAD
-}
-
 static INLINE void sync_write(AV2LfSync *const lf_sync, int r, int c,
                               const int sb_cols, int plane) {
 #if CONFIG_MULTITHREAD
@@ -392,6 +373,9 @@ static INLINE void sync_write(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
+static void lf_enc_publish_horiz_row(AV2LfSync *const lf_sync, int plane,
+                                     int consumer_row, int sb_cols);
+
 // Encoder-private progress publication. Publish the progress word before
 // checking waiter registration, then lock and broadcast only if at least one
 // consumer is actually registered. The decoder path keeps sync_write above.
@@ -412,6 +396,11 @@ static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
   if (sig) {
     AV2LfEncRowSync *const producer = &lf_sync->enc_sync[plane][r];
     __atomic_store_n(&producer->progress, cur, __ATOMIC_SEQ_CST);
+    if (lf_sync->horiz_jobs != NULL) {
+      lf_enc_publish_horiz_row(lf_sync, plane, r, sb_cols);
+      if (r + 1 < lf_sync->rows)
+        lf_enc_publish_horiz_row(lf_sync, plane, r + 1, sb_cols);
+    }
     if (__atomic_load_n(&producer->waiter_count, __ATOMIC_SEQ_CST) > 0) {
       pthread_mutex_t *const mutex = &lf_sync->mutex_[plane][r];
       pthread_mutex_lock(mutex);
@@ -440,20 +429,48 @@ static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
-// Validate the original per-checkpoint dependency predicate for both vertical
-// producers at every SB column processed inside a horizontal stretch.
-static AVM_INLINE void assert_lf_enc_col_ready(AV2LfSync *const lf_sync,
-                                               int plane, int r, int c) {
-  const int nsync = lf_sync->sync_range;
-  const int lower = __atomic_load_n(&lf_sync->enc_sync[plane][r].progress,
-                                    __ATOMIC_RELAXED);
-  assert(lower > c);
-  assert((c & (nsync - 1)) || c <= lower - nsync);
-  if (r > 0) {
-    const int upper = __atomic_load_n(
-        &lf_sync->enc_sync[plane][r - 1].progress, __ATOMIC_RELAXED);
-    assert(upper > c);
-    assert((c & (nsync - 1)) || c <= upper - nsync);
+// Publish any horizontal column spans whose two vertical prerequisites have
+// reached their checkpoint. Each span is dispensed exactly once via the row's
+// atomic span cursor and placed on the lock-protected ready queue.
+static void lf_enc_publish_horiz_row(AV2LfSync *const lf_sync, int plane,
+                                     int consumer_row, int sb_cols) {
+  if (consumer_row < 0 || consumer_row >= lf_sync->rows) return;
+  const int row_idx = plane * lf_sync->rows + consumer_row;
+  const int count = lf_sync->horiz_row_count[row_idx];
+  if (count <= 0) return;
+  const int base = lf_sync->horiz_row_base[row_idx];
+  const int terminal = sb_cols + lf_sync->sync_range;
+  const int lower = __atomic_load_n(
+      &lf_sync->enc_sync[plane][consumer_row].progress, __ATOMIC_ACQUIRE);
+  int upper = terminal;
+  if (consumer_row > 0 &&
+      lf_sync->horiz_vert_active[plane * lf_sync->rows + consumer_row - 1]) {
+    upper = __atomic_load_n(
+        &lf_sync->enc_sync[plane][consumer_row - 1].progress,
+        __ATOMIC_ACQUIRE);
+  }
+  int min_progress = AVMMIN(lower, upper);
+  for (;;) {
+    int next = __atomic_load_n(&lf_sync->horiz_row_next[row_idx],
+                               __ATOMIC_RELAXED);
+    if (next >= count) break;
+    const AV2LfHorizJob *const job = &lf_sync->horiz_jobs[base + next];
+    if (min_progress < job->ready_threshold) break;
+    if (!__atomic_compare_exchange_n(&lf_sync->horiz_row_next[row_idx], &next,
+                                     next + 1, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED)) {
+      continue;
+    }
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(lf_sync->horiz_mutex);
+#endif
+    const int slot = lf_sync->horiz_tail;
+    lf_sync->horiz_queue[slot] = base + next;
+    __atomic_store_n(&lf_sync->horiz_tail, slot + 1, __ATOMIC_RELEASE);
+#if CONFIG_MULTITHREAD
+    pthread_cond_broadcast(lf_sync->horiz_cond);
+    pthread_mutex_unlock(lf_sync->horiz_mutex);
+#endif
   }
 }
 
@@ -467,8 +484,24 @@ static void enqueue_lf_jobs(AV2LfSync *lf_sync, AV2_COMMON *cm, int start,
   lf_sync->jobs_dequeued = 0;
 
   if (enc_mode) {
-    // Build one active plane and row roster. Logical tickets map the first
-    // pass (vertical) and the second pass (horizontal) to this same roster.
+    const int mib_size_log2 = cm->mib_size_log2;
+    const int sb_cols =
+        ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >>
+        mib_size_log2;
+    const int nsync = lf_sync->sync_range;
+    const int span_count =
+        AVMMAX(1, (sb_cols + nsync - 1) / nsync);
+    const int row_slots = lf_sync->rows * MAX_MB_PLANE;
+    for (int i = 0; i < row_slots; ++i) {
+      lf_sync->horiz_row_base[i] = -1;
+      lf_sync->horiz_row_count[i] = 0;
+      lf_sync->horiz_row_next[i] = 0;
+      lf_sync->horiz_vert_active[i] = 0;
+    }
+    int num_horiz = 0;
+    // Build the active vertical roster and one horizontal span descriptor set
+    // per active plane row. Horizontal work is indexed by plane, row and
+    // column range; readiness is published when vertical checkpoints advance.
     for (plane = plane_start; plane < plane_end; plane++) {
       if (plane == 0 && !(cm->lf.apply_deblocking_filter[0]) &&
           !(cm->lf.apply_deblocking_filter[1]))
@@ -482,10 +515,32 @@ static void enqueue_lf_jobs(AV2LfSync *lf_sync, AV2_COMMON *cm, int start,
         lf_job_queue->plane = plane;
         lf_job_queue++;
         lf_sync->jobs_enqueued++;
+        const int r = mi_row >> mib_size_log2;
+        const int row_idx = plane * lf_sync->rows + r;
+        if (r < lf_sync->rows && row_idx >= 0 && row_idx < row_slots) {
+          lf_sync->horiz_vert_active[row_idx] = 1;
+          lf_sync->horiz_row_base[row_idx] = num_horiz;
+          lf_sync->horiz_row_count[row_idx] = span_count;
+          for (int k = 0; k < span_count; ++k) {
+            AV2LfHorizJob *const hj =
+                &lf_sync->horiz_jobs[num_horiz + k];
+            hj->mi_row = mi_row;
+            hj->plane = plane;
+            hj->mi_col_start = k * nsync * mib_size;
+            hj->mi_col_end =
+                AVMMIN((k + 1) * nsync, sb_cols) * mib_size;
+            hj->ready_threshold = (k + 1) * nsync;
+          }
+          num_horiz += span_count;
+        }
       }
     }
     lf_sync->jobs_vertical = lf_sync->jobs_enqueued;
-    lf_sync->jobs_enqueued *= 2;
+    lf_sync->num_horiz_jobs = num_horiz;
+    lf_sync->jobs_remaining =
+        lf_sync->jobs_vertical + lf_sync->num_horiz_jobs;
+    lf_sync->horiz_head = 0;
+    lf_sync->horiz_tail = 0;
     return;
   }
 
@@ -529,8 +584,9 @@ static AV2LfMTInfo *get_lf_job_info(AV2LfSync *lf_sync) {
 }
 
 // Encoder-private dispatch context. The immutable roster bounds live on the
-// first cache line; the shared claim cursor is isolated on its own aligned
-// line and passed with the roster bounds to the encoder hooks.
+// first cache line; the shared vertical claim cursor and in-flight counter are
+// isolated on aligned lines and passed with the roster bounds to the encoder
+// hooks.
 typedef struct EncLfDispatch {
   AV2LfSync *lf_sync;
   AV2LfMTInfo *job_queue;
@@ -541,88 +597,124 @@ typedef struct EncLfDispatch {
   int sb_cols;
   int terminal_progress;
   _Alignas(128) int cursor;
-  _Alignas(128) int hcursor;
+  _Alignas(128) int vert_inflight;
 } EncLfDispatch;
 
-static INLINE int lf_enc_producer_row_done(const EncLfDispatch *dispatch,
-                                           int plane, int row) {
-  const AV2LfSync *const lf_sync = dispatch->lf_sync;
-  const int progress = __atomic_load_n(
-      &lf_sync->enc_sync[plane][row].progress, __ATOMIC_ACQUIRE);
-  return progress >= dispatch->terminal_progress;
+static INLINE AV2LfHorizJob *lf_enc_claim_horiz(AV2LfSync *const lf_sync) {
+#if CONFIG_MULTITHREAD
+  for (;;) {
+    int head = __atomic_load_n(&lf_sync->horiz_head, __ATOMIC_RELAXED);
+    const int tail = __atomic_load_n(&lf_sync->horiz_tail, __ATOMIC_ACQUIRE);
+    if (head >= tail) return NULL;
+    if (__atomic_compare_exchange_n(&lf_sync->horiz_head, &head, head + 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      return &lf_sync->horiz_jobs[lf_sync->horiz_queue[head]];
+    }
+  }
+#else
+  if (lf_sync->horiz_head < lf_sync->horiz_tail) {
+    return &lf_sync->horiz_jobs[lf_sync->horiz_queue[lf_sync->horiz_head++]];
+  }
+  return NULL;
+#endif
 }
 
-static INLINE int lf_enc_horz_job_ready(const EncLfDispatch *dispatch,
-                                        int roster_idx) {
-  const AV2LfMTInfo *const job = &dispatch->job_queue[roster_idx];
-  const int row = job->mi_row >> dispatch->mib_size_log2;
-  if (!lf_enc_producer_row_done(dispatch, job->plane, row)) return 0;
-  if (row > 0 && !lf_enc_producer_row_done(dispatch, job->plane, row - 1))
-    return 0;
-  return 1;
-}
-
-// Encoder-private ticket dispatch: jobs are immutable once published, so
-// workers claim unique indices with relaxed atomics and a bounds check. Ready
-// horizontal rows may be released before the vertical roster is exhausted;
-// vertical claims still batch consecutive jobs while enough unclaimed vertical
-// work remains to keep other workers producing rows.
-static AV2LfMTInfo *get_lf_job_info_enc(EncLfDispatch *dispatch, int *job_dir,
-                                        AV2LfMTInfo **second_job) {
+static AV2LfMTInfo *lf_enc_claim_vertical(EncLfDispatch *const dispatch,
+                                          AV2LfMTInfo **second_job) {
   AV2LfMTInfo *cur_job_info = NULL;
   *second_job = NULL;
-  *job_dir = 0;
-
 #if CONFIG_MULTITHREAD
   const int pass_len = dispatch->jobs_vertical;
   const int num_workers = AVMMAX(dispatch->num_workers, 1);
   if (pass_len <= 0) return NULL;
-
-  // Release a ready horizontal row while vertical producers are still
-  // running. Horizontal claims stay in roster order.
-  for (;;) {
-    int h = __atomic_load_n(&dispatch->hcursor, __ATOMIC_RELAXED);
-    if (h >= pass_len || !lf_enc_horz_job_ready(dispatch, h)) break;
-    if (__atomic_compare_exchange_n(&dispatch->hcursor, &h, h + 1, 0,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-      cur_job_info = dispatch->job_queue + h;
-      *job_dir = 1;
-      return cur_job_info;
-    }
-  }
-
-  // Claim the next vertical roster ticket (optionally a pair).
   for (;;) {
     int idx = __atomic_load_n(&dispatch->cursor, __ATOMIC_RELAXED);
     if (idx >= pass_len) break;
     int batch = 1;
     if (idx + 1 < pass_len && pass_len - idx >= 2 * num_workers) batch = 2;
     if (__atomic_compare_exchange_n(&dispatch->cursor, &idx, idx + batch, 0,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
       cur_job_info = dispatch->job_queue + idx;
-      *job_dir = 0;
       if (batch == 2) *second_job = dispatch->job_queue + idx + 1;
       return cur_job_info;
-    }
-  }
-
-  // Vertical roster exhausted: claim the next horizontal row in order. Rows
-  // whose producers are not finished yet keep the checkpoint wait path.
-  for (;;) {
-    int h = __atomic_load_n(&dispatch->hcursor, __ATOMIC_RELAXED);
-    if (h >= pass_len) break;
-    if (__atomic_compare_exchange_n(&dispatch->hcursor, &h, h + 1, 0,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-      cur_job_info = dispatch->job_queue + h;
-      *job_dir = 1;
-      break;
     }
   }
 #else
   (void)dispatch;
 #endif
-
   return cur_job_info;
+}
+
+static INLINE void lf_enc_finish_jobs(EncLfDispatch *const dispatch,
+                                      int count) {
+  AV2LfSync *const lf_sync = dispatch->lf_sync;
+#if CONFIG_MULTITHREAD
+  const int left = __atomic_sub_fetch(&lf_sync->jobs_remaining, count,
+                                      __ATOMIC_ACQ_REL);
+  if (left == 0) {
+    pthread_mutex_lock(lf_sync->horiz_mutex);
+    pthread_cond_broadcast(lf_sync->horiz_cond);
+    pthread_mutex_unlock(lf_sync->horiz_mutex);
+  }
+#else
+  lf_sync->jobs_remaining -= count;
+#endif
+}
+
+static INLINE void lf_enc_filter_vert_job(
+    const YV12_BUFFER_CONFIG *const frame_buffer, AV2_COMMON *const cm,
+    struct macroblockd_plane *planes, MACROBLOCKD *xd,
+    const AV2LfMTInfo *const job, AV2LfSync *const lf_sync) {
+  const int mib_size = cm->mib_size;
+  const int mib_size_log2 = cm->mib_size_log2;
+  const int sb_cols =
+      ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >> mib_size_log2;
+  const int mi_row = job->mi_row;
+  const int plane = job->plane;
+  const int r = mi_row >> mib_size_log2;
+  struct macroblockd_plane *const pd = &planes[plane];
+  const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
+  av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane, plane + 1,
+                       NULL);
+  uint16_t *dst_row = pd->dst.buf;
+  for (int mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mib_size) {
+    const int c = mi_col >> mib_size_log2;
+    pd->dst.buf = dst_row;
+    av2_filter_block_plane_vert(cm, xd, plane, pd, mi_row, mi_col, 0,
+                                BLOCK_INVALID);
+    sync_write_enc(lf_sync, r, c, sb_cols, plane);
+    dst_row += x_step;
+  }
+}
+
+static INLINE void lf_enc_filter_horiz_span(
+    const YV12_BUFFER_CONFIG *const frame_buffer, AV2_COMMON *const cm,
+    struct macroblockd_plane *planes, MACROBLOCKD *xd,
+    const AV2LfHorizJob *const job, AV2LfSync *const lf_sync) {
+  const int mib_size = cm->mib_size;
+  const int mib_size_log2 = cm->mib_size_log2;
+  if (job->mi_row <= 0 && job->plane < 0) return;
+  // Per-column safety is guaranteed by the vertical progress threshold that
+  // published this span.
+  const int plane = job->plane;
+  const int mi_row = job->mi_row;
+  struct macroblockd_plane *const pd = &planes[plane];
+  const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
+  av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane, plane + 1,
+                       NULL);
+  uint16_t *dst_row = pd->dst.buf;
+  const int c0 = job->mi_col_start >> mib_size_log2;
+  const int c1 = job->mi_col_end >> mib_size_log2;
+  dst_row += (size_t)c0 * x_step;
+  for (int c = c0; c < c1; ++c) {
+    const int mi_col = c * mib_size;
+    if (mi_col >= cm->mi_params.mi_cols) break;
+    pd->dst.buf = dst_row;
+    av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
+                                BLOCK_INVALID);
+    dst_row += x_step;
+  }
+  (void)lf_sync;
 }
 
 // Implement row loopfiltering for each thread.
@@ -681,100 +773,90 @@ static INLINE void thread_loop_filter_rows(
   }
 }
 
-// Encoder-private row loop filter implementation. Sets up the destination
-// plane view once per job row and advances the buffer pointer across columns
-// instead of rebuilding the view for every superblock.
+// Encoder-private row loop filter implementation. Vertical rows publish
+// checkpoint progress and enqueue independent horizontal column spans; any
+// lane may claim any ready span out of roster order while vertical producers
+// continue. Horizontal spans write disjoint column ranges and read only
+// vertical-filtered pixels covered by their readiness threshold.
 static INLINE void thread_loop_filter_rows_enc(
     const YV12_BUFFER_CONFIG *const frame_buffer, AV2_COMMON *const cm,
     struct macroblockd_plane *planes, MACROBLOCKD *xd,
     EncLfDispatch *const dispatch) {
   AV2LfSync *const lf_sync = dispatch->lf_sync;
-  const int mib_size = cm->mib_size;
-  const int mib_size_log2 = cm->mib_size_log2;
-  const int sb_cols =
-      ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >> mib_size_log2;
-  int mi_row, mi_col, plane, dir;
-  int r, c;
-  AV2LfSafeColCache safe_cache;
-  for (int i = 0; i < AV2_LF_SAFE_COL_CACHE_SIZE; ++i) {
-    safe_cache.row[i] = -1;
-    safe_cache.plane[i] = -1;
-    safe_cache.safe_col[i] = -1;
-  }
-  safe_cache.next = 0;
-
-  while (1) {
-    AV2LfMTInfo *second_job = NULL;
-    int job_dir = 0;
-    AV2LfMTInfo *cur_job_info =
-        get_lf_job_info_enc(dispatch, &job_dir, &second_job);
-    if (cur_job_info == NULL) break;
-
-    for (int job_slot = 0; job_slot < 2; ++job_slot) {
-      AV2LfMTInfo *const job =
-          job_slot == 0 ? cur_job_info : second_job;
-      if (job == NULL) break;
-      mi_row = job->mi_row;
-      plane = job->plane;
-      dir = job_dir;
-      r = mi_row >> mib_size_log2;
-      struct macroblockd_plane *const pd = &planes[plane];
-      const int x_step = (MI_SIZE * mib_size) >> pd->subsampling_x;
-
-      if (dir == 0) {
-        av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane,
-                             plane + 1, NULL);
-        uint16_t *dst_row = pd->dst.buf;
-        for (mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mib_size) {
-          c = mi_col >> mib_size_log2;
-          pd->dst.buf = dst_row;
-          av2_filter_block_plane_vert(cm, xd, plane, pd, mi_row, mi_col, 0,
-                                      BLOCK_INVALID);
-          sync_write_enc(lf_sync, r, c, sb_cols, plane);
-          dst_row += x_step;
-        }
-      } else if (dir == 1) {
-        av2_setup_dst_planes(planes, frame_buffer, mi_row, 0, plane,
-                             plane + 1, NULL);
-        uint16_t *dst_row = pd->dst.buf;
-        mi_col = 0;
-        while (mi_col < cm->mi_params.mi_cols) {
-          c = mi_col >> mib_size_log2;
-
-          // Wait for vertical edge filtering of the top-right block to be
-          // completed
-          sync_read_enc(lf_sync, r, c, plane, &safe_cache, 1);
-
-          // Wait for vertical edge filtering of the right block to be
-          // completed
-          sync_read_enc(lf_sync, r + 1, c, plane, &safe_cache, 0);
-
-          // Compute the common safe span from the published progress of both
-          // producers; the absent upper producer is treated as complete. A
-          // producer publishing at multiple `nsync` covers columns through
-          // progress-1 before the next checkpoint requires validation.
-          int end_col = sb_cols - 1;
-          const int lower = __atomic_load_n(
-              &lf_sync->enc_sync[plane][r].progress, __ATOMIC_ACQUIRE);
-          if (lower - 1 < end_col) end_col = lower - 1;
-          if (r > 0) {
-            const int upper = __atomic_load_n(
-                &lf_sync->enc_sync[plane][r - 1].progress,
-                __ATOMIC_ACQUIRE);
-            if (upper - 1 < end_col) end_col = upper - 1;
-          }
-          assert(end_col >= c);
-
-          for (; c <= end_col; ++c, mi_col += mib_size) {
-            assert_lf_enc_col_ready(lf_sync, plane, r, c);
-            pd->dst.buf = dst_row;
-            av2_filter_block_plane_horz(cm, xd, plane, pd, mi_row, mi_col, 0,
-                                        BLOCK_INVALID);
-            dst_row += x_step;
-          }
-        }
+  const int num_workers = AVMMAX(dispatch->num_workers, 1);
+  for (;;) {
+#if CONFIG_MULTITHREAD
+    if (__atomic_load_n(&lf_sync->jobs_remaining, __ATOMIC_ACQUIRE) <= 0) break;
+#else
+    if (lf_sync->jobs_remaining <= 0) break;
+#endif
+    const int cursor =
+        __atomic_load_n(&dispatch->cursor, __ATOMIC_RELAXED);
+    const int head = __atomic_load_n(&lf_sync->horiz_head, __ATOMIC_RELAXED);
+    const int tail = __atomic_load_n(&lf_sync->horiz_tail, __ATOMIC_ACQUIRE);
+    const int inflight =
+        __atomic_load_n(&dispatch->vert_inflight, __ATOMIC_RELAXED);
+    const int horiz_ready = head < tail;
+    // Let ready horizontal spans overlap vertical production while keeping
+    // enough lanes on the vertical frontier to continue publishing spans.
+    const int allow_horiz =
+        horiz_ready &&
+        (cursor >= dispatch->jobs_vertical || num_workers <= 1 ||
+         inflight >= (num_workers + 1) / 2);
+    if (allow_horiz) {
+      AV2LfHorizJob *const hjob = lf_enc_claim_horiz(lf_sync);
+      if (hjob != NULL) {
+        lf_enc_filter_horiz_span(frame_buffer, cm, planes, xd, hjob, lf_sync);
+        lf_enc_finish_jobs(dispatch, 1);
+        continue;
       }
     }
+    AV2LfMTInfo *second_job = NULL;
+    AV2LfMTInfo *cur_job_info =
+        lf_enc_claim_vertical(dispatch, &second_job);
+    if (cur_job_info != NULL) {
+      const int count = second_job != NULL ? 2 : 1;
+#if CONFIG_MULTITHREAD
+      __atomic_fetch_add(&dispatch->vert_inflight, count, __ATOMIC_RELAXED);
+#endif
+      lf_enc_filter_vert_job(frame_buffer, cm, planes, xd, cur_job_info,
+                             lf_sync);
+#if CONFIG_MULTITHREAD
+      __atomic_fetch_sub(&dispatch->vert_inflight, 1, __ATOMIC_RELAXED);
+#endif
+      lf_enc_finish_jobs(dispatch, 1);
+      if (second_job != NULL) {
+        lf_enc_filter_vert_job(frame_buffer, cm, planes, xd, second_job,
+                               lf_sync);
+#if CONFIG_MULTITHREAD
+        __atomic_fetch_sub(&dispatch->vert_inflight, 1, __ATOMIC_RELAXED);
+#endif
+        lf_enc_finish_jobs(dispatch, 1);
+      }
+      if (!horiz_ready) continue;
+      // Re-evaluate horizontal work after advancing the vertical frontier.
+    }
+    AV2LfHorizJob *const hjob = lf_enc_claim_horiz(lf_sync);
+    if (hjob != NULL) {
+      lf_enc_filter_horiz_span(frame_buffer, cm, planes, xd, hjob, lf_sync);
+      lf_enc_finish_jobs(dispatch, 1);
+      continue;
+    }
+#if CONFIG_MULTITHREAD
+    if (__atomic_load_n(&lf_sync->jobs_remaining, __ATOMIC_ACQUIRE) <= 0)
+      break;
+    // No ready span and no unclaimed vertical work: wait for a vertical
+    // producer to publish a span or for in-flight work to finish.
+    pthread_mutex_lock(lf_sync->horiz_mutex);
+    while (__atomic_load_n(&lf_sync->jobs_remaining, __ATOMIC_ACQUIRE) > 0 &&
+           __atomic_load_n(&lf_sync->horiz_head, __ATOMIC_RELAXED) >=
+               __atomic_load_n(&lf_sync->horiz_tail, __ATOMIC_ACQUIRE)) {
+      pthread_cond_wait(lf_sync->horiz_cond, lf_sync->horiz_mutex);
+    }
+    pthread_mutex_unlock(lf_sync->horiz_mutex);
+#else
+    if (lf_sync->jobs_remaining <= 0) break;
+#endif
   }
 }
 
@@ -874,7 +956,7 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
     dispatch.sb_cols = enc_sb_cols;
     dispatch.terminal_progress = enc_sb_cols + lf_sync->sync_range;
     dispatch.cursor = 0;
-    dispatch.hcursor = 0;
+    dispatch.vert_inflight = 0;
   }
 
   // Set up loopfilter thread data.
@@ -966,6 +1048,108 @@ void av2_loop_filter_frame_mt_enc(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
                       plane_end, workers, num_workers, lf_sync, 1);
 }
 
+// Encoder row-filter team where the caller participates as lane zero and
+// aux_workers supplies the remaining lanes. This lets two isolated deblocking
+// trials share the encoder worker pool with disjoint worker slices.
+void av2_loop_filter_frame_mt_enc_leader(YV12_BUFFER_CONFIG *frame,
+                                         AV2_COMMON *cm, MACROBLOCKD *xd,
+                                         int plane_start, int plane_end,
+                                         int partial_frame,
+                                         AVxWorker *aux_workers,
+                                         int num_workers, AV2LfSync *lf_sync) {
+  if (cm->bridge_frame_info.is_bridge_frame) return;
+  int start_mi_row = 0;
+  int mi_rows_to_filter = cm->mi_params.mi_rows;
+  if (partial_frame && cm->mi_params.mi_rows > 8) {
+    start_mi_row = cm->mi_params.mi_rows >> 1;
+    start_mi_row &= 0xfffffff8;
+    mi_rows_to_filter = AVMMAX(cm->mi_params.mi_rows / 8, 8);
+  }
+  const int stop_mi_row = start_mi_row + mi_rows_to_filter;
+  const int mib_size = cm->mib_size;
+  const int mib_size_log2 = cm->mib_size_log2;
+  const int sb_rows =
+      ALIGN_POWER_OF_TWO(cm->mi_params.mi_rows, mib_size_log2) >>
+      mib_size_log2;
+  if (num_workers < 1) num_workers = 1;
+  if (!lf_sync->sync_range || sb_rows != lf_sync->rows ||
+      num_workers > lf_sync->num_workers) {
+    av2_loop_filter_dealloc(lf_sync);
+    loop_filter_alloc(lf_sync, cm, sb_rows, cm->width, num_workers);
+  }
+  av2_loop_filter_frame_init(cm, plane_start, plane_end);
+  // Reset rows/planes touched by this pass.
+  int active_planes[MAX_MB_PLANE] = { 0 };
+  for (int plane = plane_start; plane < plane_end; plane++) {
+    if (plane == 0 && !(cm->lf.apply_deblocking_filter[0]) &&
+        !(cm->lf.apply_deblocking_filter[1]))
+      break;
+    else if (plane == 1 && !(cm->lf.apply_deblocking_filter_u))
+      continue;
+    else if (plane == 2 && !(cm->lf.apply_deblocking_filter_v))
+      continue;
+    active_planes[plane] = 1;
+  }
+  if (start_mi_row < stop_mi_row) {
+    const int first_row = start_mi_row >> mib_size_log2;
+    const int last_mi_row =
+        start_mi_row + ((stop_mi_row - 1 - start_mi_row) / mib_size) * mib_size;
+    const int last_row = last_mi_row >> mib_size_log2;
+    const int row_lo = first_row > 0 ? first_row - 1 : 0;
+    const int row_hi = AVMMIN(last_row, sb_rows - 1);
+    const int rows_to_reset = row_hi >= row_lo ? row_hi - row_lo + 1 : 0;
+    for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+      if (!active_planes[plane] || rows_to_reset <= 0) continue;
+      memset(lf_sync->cur_sb_col[plane] + row_lo, -1,
+             sizeof(*(lf_sync->cur_sb_col[plane])) * rows_to_reset);
+      AV2LfEncRowNeeds *const plane_needs = lf_enc_row_needs(lf_sync, plane, 0);
+      for (int row = row_lo; row < row_lo + rows_to_reset; ++row) {
+        lf_sync->enc_sync[plane][row].progress = -1;
+        lf_sync->enc_sync[plane][row].waiter_count = 0;
+        plane_needs[row].need[0] = AV2_LF_NEED_NONE;
+        plane_needs[row].need[1] = AV2_LF_NEED_NONE;
+      }
+    }
+  }
+  enqueue_lf_jobs(lf_sync, cm, start_mi_row, stop_mi_row, plane_start,
+                  plane_end, mib_size, 1);
+  const int enc_sb_cols =
+      ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols, mib_size_log2) >>
+      mib_size_log2;
+  EncLfDispatch dispatch;
+  dispatch.lf_sync = lf_sync;
+  dispatch.job_queue = lf_sync->job_queue;
+  dispatch.jobs_enqueued = lf_sync->jobs_enqueued;
+  dispatch.jobs_vertical = lf_sync->jobs_vertical;
+  dispatch.num_workers = num_workers;
+  dispatch.mib_size_log2 = mib_size_log2;
+  dispatch.sb_cols = enc_sb_cols;
+  dispatch.terminal_progress = enc_sb_cols + lf_sync->sync_range;
+  dispatch.cursor = 0;
+  dispatch.vert_inflight = 0;
+  for (int i = 0; i < num_workers; ++i) {
+    LFWorkerData *const lf_data = &lf_sync->lfdata[i];
+    loop_filter_data_reset(lf_data, frame, cm, xd);
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 1; i < num_workers; ++i) {
+    AVxWorker *const worker = &aux_workers[i - 1];
+    worker->hook = loop_filter_row_worker_enc;
+    worker->data1 = &dispatch;
+    worker->data2 = &lf_sync->lfdata[i];
+    winterface->launch(worker);
+  }
+  loop_filter_row_worker_enc(&dispatch, &lf_sync->lfdata[0]);
+  int had_error = 0;
+  for (int i = 1; i < num_workers; ++i) {
+    had_error |= !winterface->sync(&aux_workers[i - 1]);
+  }
+  if (had_error) {
+    avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                       "Failed to process loop filter frame");
+  }
+}
+
 // Initialize ccso worker data
 static INLINE void ccso_data_reset(CCSOWorkerData *ccsoworkerdata,
                                    AV2_COMMON *cm, MACROBLOCKD *xd,
@@ -977,7 +1161,7 @@ static INLINE void ccso_data_reset(CCSOWorkerData *ccsoworkerdata,
 
 // Allocate memory for ccso row synchronization
 static void ccso_filter_alloc(AV2CcsoSync *ccso_sync, AV2_COMMON *cm, int rows,
-                              int num_workers) {
+                              int num_workers, int job_capacity) {
   ccso_sync->rows = rows;
 #if CONFIG_MULTITHREAD
   CHECK_MEM_ERROR(cm, ccso_sync->job_mutex,
@@ -991,8 +1175,10 @@ static void ccso_filter_alloc(AV2CcsoSync *ccso_sync, AV2_COMMON *cm, int rows,
       avm_malloc(num_workers * sizeof(*(ccso_sync->ccsoworkerdata))));
   ccso_sync->num_workers = num_workers;
 
+  const int capacity = job_capacity > 0 ? job_capacity : 1;
   CHECK_MEM_ERROR(cm, ccso_sync->job_queue,
-                  avm_malloc(sizeof(*(ccso_sync->job_queue)) * rows));
+                  avm_malloc(sizeof(*(ccso_sync->job_queue)) * capacity));
+  ccso_sync->job_queue_capacity = capacity;
 }
 
 // Deallocate ccso synchronization related mutex and data
@@ -1028,50 +1214,85 @@ static int compare_ccso_blk_proc(const void *a, const void *b) {
   }
 }
 
-// Generates job list for ccso filter
+// Generates compact runs of enabled CCSO process blocks per plane row.
+// Dense rows are split at a target run length, sparse neighboring runs are
+// bundled across small gaps, and empty spans are never queued.
 static void enqueue_ccso_jobs(AV2CcsoSync *ccso_sync, AV2_COMMON *cm,
                               MACROBLOCKD *xd) {
   AV2CCSOMTInfo *ccso_job_queue = ccso_sync->job_queue;
   ccso_sync->jobs_enqueued = 0;
-  ccso_sync->jobs_dequeued = 0;
+  __atomic_store_n(&ccso_sync->jobs_dequeued, 0, __ATOMIC_RELAXED);
   const int num_planes = av2_num_planes(cm);
   const int inc_row = 1 << CCSO_PROC_BLK_LOG2;
   const int blk_size = 1 << get_ccso_unit_size_log2_adaptive_tile(cm);
+  const int blk_log2 = get_ccso_unit_size_log2_adaptive_tile(cm);
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
-
+  const int merge_gap = 2;
   for (int plane = 0; plane < num_planes; plane++) {
+    if (!cm->ccso_info.ccso_enable[plane]) continue;
     const int pic_height = xd->plane[plane].dst.height;
     const int pic_width = xd->plane[plane].dst.width;
-    const int blk_log2 = get_ccso_unit_size_log2_adaptive_tile(cm);
     int blk_log2_x = blk_log2;
     int blk_log2_y = blk_log2;
     if (plane != 0) {
       blk_log2_x -= cm->seq_params.subsampling_x;
       blk_log2_y -= cm->seq_params.subsampling_y;
     }
-    if (cm->ccso_info.ccso_enable[plane]) {
-      for (int row = 0; row < pic_height; row += inc_row) {
-        int blk_processed = 0;
-        const int ccso_blk_idx_y = (blk_size >> MI_SIZE_LOG2) *
-                                   (row >> blk_log2_y) * mi_params->mi_stride;
-        for (int col = 0; col < pic_width; col += inc_row) {
-          const int ccso_blk_idx =
-              ccso_blk_idx_y + (blk_size >> MI_SIZE_LOG2) * (col >> blk_log2_x);
-          const bool use_ccso =
-              (plane == 0) ? mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_y
-              : (plane == 1)
-                  ? mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_u
-                  : mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_v;
-          if (use_ccso) blk_processed++;
+    const int ncols = (pic_width + inc_row - 1) / inc_row;
+    int target = ncols / AVMMAX(1, 2 * ccso_sync->num_workers);
+    if (target < 4) target = 4;
+    if (target > 32) target = 32;
+    for (int row = 0; row < pic_height; row += inc_row) {
+      const int ccso_blk_idx_y = (blk_size >> MI_SIZE_LOG2) *
+                                 (row >> blk_log2_y) * mi_params->mi_stride;
+      int run_start = -1;
+      int run_last = -1;
+      int run_blks = 0;
+      for (int ci = 0; ci < ncols; ++ci) {
+        const int col = ci * inc_row;
+        const int ccso_blk_idx =
+            ccso_blk_idx_y + (blk_size >> MI_SIZE_LOG2) * (col >> blk_log2_x);
+        const bool use_ccso =
+            (plane == 0) ? mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_y
+            : (plane == 1)
+                ? mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_u
+                : mi_params->mi_grid_base[ccso_blk_idx]->ccso_blk_v;
+        if (!use_ccso) continue;
+        const int gap = run_last >= 0 ? ci - run_last - 1 : 0;
+        const int span = run_start >= 0 ? ci + 1 - run_start : 0;
+        if (run_start < 0 || gap > merge_gap || span > target) {
+          if (run_start >= 0) {
+            AV2CCSOMTInfo *const j = &ccso_job_queue[ccso_sync->jobs_enqueued++];
+            j->row = row;
+            j->plane = plane;
+            j->blk_proc = run_blks;
+            j->col_start = run_start * inc_row;
+            j->col_end = AVMMIN((run_last + 1) * inc_row, pic_width);
+          }
+          run_start = ci;
+          run_blks = 0;
         }
-        // No block is available for CCSO processing, skip this job
-        if (blk_processed == 0) continue;
-
-        ccso_job_queue->row = row;
-        ccso_job_queue->plane = plane;
-        ccso_job_queue->blk_proc = blk_processed;
-        ccso_job_queue++;
-        ccso_sync->jobs_enqueued++;
+        run_last = ci;
+        run_blks++;
+        if (run_last + 1 - run_start >= target) {
+          AV2CCSOMTInfo *const j = &ccso_job_queue[ccso_sync->jobs_enqueued++];
+          j->row = row;
+          j->plane = plane;
+          j->blk_proc = run_blks;
+          j->col_start = run_start * inc_row;
+          j->col_end = AVMMIN((run_last + 1) * inc_row, pic_width);
+          run_start = -1;
+          run_last = -1;
+          run_blks = 0;
+        }
+      }
+      if (run_start >= 0) {
+        AV2CCSOMTInfo *const j = &ccso_job_queue[ccso_sync->jobs_enqueued++];
+        j->row = row;
+        j->plane = plane;
+        j->blk_proc = run_blks;
+        j->col_start = run_start * inc_row;
+        j->col_end = AVMMIN((run_last + 1) * inc_row, pic_width);
       }
     }
   }
@@ -1079,24 +1300,22 @@ static void enqueue_ccso_jobs(AV2CcsoSync *ccso_sync, AV2_COMMON *cm,
         sizeof(ccso_sync->job_queue[0]), compare_ccso_blk_proc);
 }
 
-// Returns job info for each thread
+// Returns job info for each thread using a lock-free atomic claim cursor.
 static AV2CCSOMTInfo *get_ccso_job_info(AV2CcsoSync *ccso_sync) {
   AV2CCSOMTInfo *cur_job_info = NULL;
 
 #if CONFIG_MULTITHREAD
-  pthread_mutex_lock(ccso_sync->job_mutex);
-  if (ccso_sync->jobs_dequeued < ccso_sync->jobs_enqueued) {
-    cur_job_info = ccso_sync->job_queue + ccso_sync->jobs_dequeued;
-    ccso_sync->jobs_dequeued++;
-  }
-  pthread_mutex_unlock(ccso_sync->job_mutex);
+  const int idx = __atomic_fetch_add(&ccso_sync->jobs_dequeued, 1,
+                                     __ATOMIC_RELAXED);
+  if (idx < ccso_sync->jobs_enqueued) cur_job_info = ccso_sync->job_queue + idx;
 #else
-  (void)ccso_sync;
+  if (ccso_sync->jobs_dequeued < ccso_sync->jobs_enqueued)
+    cur_job_info = ccso_sync->job_queue + ccso_sync->jobs_dequeued++;
 #endif
   return cur_job_info;
 }
 
-// Implement row ccso for each thread.
+// Process compact CCSO runs by atomic range claim.
 static INLINE void process_ccso_rows(AV2_COMMON *const cm, MACROBLOCKD *xd,
                                      uint16_t *src_y,
                                      AV2CcsoSync *const ccso_sync) {
@@ -1107,7 +1326,6 @@ static INLINE void process_ccso_rows(AV2_COMMON *const cm, MACROBLOCKD *xd,
 
   while (1) {
     AV2CCSOMTInfo *cur_job_info = get_ccso_job_info(ccso_sync);
-    // Break the while loop if no job is available
     if (cur_job_info == NULL) break;
 
     int blk_log2_x = blk_log2;
@@ -1141,9 +1359,10 @@ static INLINE void process_ccso_rows(AV2_COMMON *const cm, MACROBLOCKD *xd,
     uint16_t *dst_yuv_temp =
         dst_yuv + (row >> CCSO_PROC_BLK_LOG2) * (dst_stride << blk_log2_proc);
 
-    av2_apply_ccso_filter_for_row(
+    av2_apply_ccso_filter_for_row_range(
         cm, xd, src_y_temp, dst_yuv_temp, src_loc, src_cls, row, thr, blk_size,
-        blk_size_proc, blk_log2_x, blk_log2_y, unit_log2_x, unit_log2_y, plane);
+        blk_size_proc, blk_log2_x, blk_log2_y, unit_log2_x, unit_log2_y, plane,
+        cur_job_info->col_start, cur_job_info->col_end);
   }
 }
 
@@ -1172,10 +1391,19 @@ static void apply_ccso_filter_mt(AVxWorker *workers, int nworkers,
           (pic_height + round_offset) >> CCSO_PROC_BLK_LOG2;
   }
 
+  int max_jobs = 0;
+  const int inc_row = 1 << CCSO_PROC_BLK_LOG2;
+  for (int plane = 0; plane < num_planes; plane++) {
+    if (!cm->ccso_info.ccso_enable[plane]) continue;
+    const int cols = (xd->plane[plane].dst.width + inc_row - 1) / inc_row;
+    const int rows = (xd->plane[plane].dst.height + inc_row - 1) / inc_row;
+    max_jobs += cols * rows;
+  }
   if (num_proc_blk_rows != ccso_sync->rows ||
-      num_workers > ccso_sync->num_workers) {
+      num_workers > ccso_sync->num_workers || max_jobs <= 0 ||
+      max_jobs > ccso_sync->job_queue_capacity) {
     av2_ccso_filter_dealloc(ccso_sync);
-    ccso_filter_alloc(ccso_sync, cm, num_proc_blk_rows, num_workers);
+    ccso_filter_alloc(ccso_sync, cm, num_proc_blk_rows, num_workers, max_jobs);
   }
 
   enqueue_ccso_jobs(ccso_sync, cm, xd);
@@ -2494,6 +2722,7 @@ void av2_cdef_init_fb_row_mt(AV2_COMMON *const cm, MACROBLOCKD *const xd,
   av2_zero(fb_info->var);
 
   for (int plane = 0; plane < num_planes; plane++) {
+    fb_info->right_halo[plane] = NULL;
     const int stride = luma_stride >> xd->plane[plane].subsampling_x;
     const int mi_high_l2 = MI_SIZE_LOG2 - xd->plane[plane].subsampling_y;
     const int top_offset = MI_SIZE_64X64 * (fbr + 1) << mi_high_l2;
@@ -2521,6 +2750,299 @@ void av2_cdef_init_fb_row_mt(AV2_COMMON *const cm, MACROBLOCKD *const xd,
   cdef_row_mt_sync_read(cdef_sync, fbr);
 }
 
+// ---------------------------------------------------------------------------
+// Rectangular CDEF scheduling with explicit halo prerequisites.
+// ---------------------------------------------------------------------------
+typedef struct CdefRectJob {
+  int fbr;
+  int fbc0;
+  int fbc1;
+  const uint16_t *left_halo[MAX_MB_PLANE];
+  const uint16_t *right_halo[MAX_MB_PLANE];
+  int left_rows[MAX_MB_PLANE];
+} CdefRectJob;
+
+typedef struct CdefRectPlan {
+  CdefRectJob *jobs;
+  int num_jobs;
+  uint16_t *halo;
+  size_t halo_elems;
+  int nvfb;
+  int nhfb;
+  int next_job;
+  unsigned generation;
+} CdefRectPlan;
+
+typedef struct CdefRectLane {
+  AV2_COMMON *cm;
+  MACROBLOCKD *xd;
+  CdefRectPlan *plan;
+  uint16_t *linebuf[MAX_MB_PLANE];
+  uint16_t *colbuf[MAX_MB_PLANE];
+  uint16_t *srcbuf;
+  unsigned generation;
+} CdefRectLane;
+
+static INLINE void cdef_rect_plane_dims(const AV2_COMMON *const cm,
+                                        const MACROBLOCKD *const xd,
+                                        int fbr, int fbc, int plane, int nvfb,
+                                        int nhfb, int *x0, int *y0,
+                                        int *hsize, int *vsize, int *rend,
+                                        int *lb_stride,
+                                        int *plane_stride) {
+  (void)nvfb;
+  (void)nhfb;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int ss_x = xd->plane[plane].subsampling_x;
+  const int ss_y = xd->plane[plane].subsampling_y;
+  const int mi_wide_l2 = MI_SIZE_LOG2 - ss_x;
+  const int mi_high_l2 = MI_SIZE_LOG2 - ss_y;
+  const int mi_cols = mi_params->mi_cols;
+  const int mi_rows = mi_params->mi_rows;
+  const int nhb = AVMMIN(MI_SIZE_64X64, mi_cols - MI_SIZE_64X64 * fbc);
+  const int nvb = AVMMIN(MI_SIZE_64X64, mi_rows - MI_SIZE_64X64 * fbr);
+  const int luma_stride =
+      ALIGN_POWER_OF_TWO(mi_cols << MI_SIZE_LOG2, 4);
+  *x0 = (MI_SIZE_64X64 * fbc) << mi_wide_l2;
+  *y0 = (MI_SIZE_64X64 * fbr) << mi_high_l2;
+  *hsize = nhb << mi_wide_l2;
+  *vsize = nvb << mi_high_l2;
+  *rend = (fbr == (mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64 - 1)
+              ? *vsize
+              : *vsize + CDEF_VBORDER;
+  *lb_stride = luma_stride >> ss_x;
+  *plane_stride = xd->plane[plane].dst.stride;
+}
+
+static void cdef_rect_plan_geometry(const AV2_COMMON *const cm,
+                                    const MACROBLOCKD *const xd, int num_lanes,
+                                    int *nvfb_ret, int *nhfb_ret,
+                                    int *chunks_x_ret, int *block_cols_ret,
+                                    int *num_jobs_ret, size_t *halo_elems_ret) {
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int nvfb =
+      (mi_params->mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int nhfb =
+      (mi_params->mi_cols + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int num_planes = av2_num_planes(cm);
+  int chunks_x = 1;
+  if (num_lanes > 1 && nvfb > 0) {
+    chunks_x = (2 * num_lanes + nvfb - 1) / nvfb;
+    if (chunks_x < 1) chunks_x = 1;
+    if (chunks_x > nhfb) chunks_x = nhfb;
+  }
+  const int block_cols =
+      chunks_x > 0 ? (nhfb + chunks_x - 1) / chunks_x : 1;
+  const int actual_chunks =
+      block_cols > 0 ? (nhfb + block_cols - 1) / block_cols : 0;
+  size_t halo_elems = 0;
+  for (int fbr = 0; fbr < nvfb; ++fbr) {
+    for (int cx = 0; cx < actual_chunks; ++cx) {
+      const int fbc0 = cx * block_cols;
+      const int fbc1 = AVMMIN(nhfb, fbc0 + block_cols);
+      if (fbc0 >= nhfb) continue;
+      for (int plane = 0; plane < num_planes; ++plane) {
+        int x0, y0, hsize, vsize, rend, lb_stride, plane_stride;
+        cdef_rect_plane_dims(cm, xd, fbr, fbc0, plane, nvfb, nhfb, &x0, &y0,
+                             &hsize, &vsize, &rend, &lb_stride, &plane_stride);
+        if (fbc0 > 0)
+          halo_elems += (size_t)(rend + CDEF_VBORDER) * CDEF_HBORDER;
+        if (fbc1 < nhfb) halo_elems += (size_t)vsize * CDEF_HBORDER;
+      }
+    }
+  }
+  if (nvfb_ret) *nvfb_ret = nvfb;
+  if (nhfb_ret) *nhfb_ret = nhfb;
+  if (chunks_x_ret) *chunks_x_ret = chunks_x;
+  if (block_cols_ret) *block_cols_ret = block_cols;
+  if (num_jobs_ret) *num_jobs_ret = nvfb * actual_chunks;
+  if (halo_elems_ret) *halo_elems_ret = halo_elems;
+}
+
+static void cdef_rect_prefill_linebuf(AV2_COMMON *const cm,
+                                      const MACROBLOCKD *const xd,
+                                      uint16_t *linebuf[MAX_MB_PLANE]) {
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int nvfb =
+      (mi_params->mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  const int luma_stride =
+      ALIGN_POWER_OF_TWO(mi_params->mi_cols << MI_SIZE_LOG2, 4);
+  const int num_planes = av2_num_planes(cm);
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const int ss_x = xd->plane[plane].subsampling_x;
+    const int ss_y = xd->plane[plane].subsampling_y;
+    const int mi_high_l2 = MI_SIZE_LOG2 - ss_y;
+    const int stride = luma_stride >> ss_x;
+    uint16_t *const top_linebuf = &linebuf[plane][0];
+    uint16_t *const bot_linebuf = &linebuf[plane][nvfb * CDEF_VBORDER * stride];
+    for (int s = 1; s < nvfb; ++s) {
+      const int src_row =
+          ((MI_SIZE_64X64 * s) << mi_high_l2) - CDEF_VBORDER;
+      av2_cdef_copy_sb8_16(cm,
+                           &top_linebuf[s * CDEF_VBORDER * stride], stride,
+                           xd->plane[plane].dst.buf, src_row, 0,
+                           xd->plane[plane].dst.stride, CDEF_VBORDER, stride);
+    }
+    for (int fbr = 0; fbr < nvfb - 1; ++fbr) {
+      const int src_row = (MI_SIZE_64X64 * (fbr + 1)) << mi_high_l2;
+      av2_cdef_copy_sb8_16(cm,
+                           &bot_linebuf[fbr * CDEF_VBORDER * stride], stride,
+                           xd->plane[plane].dst.buf, src_row, 0,
+                           xd->plane[plane].dst.stride, CDEF_VBORDER, stride);
+    }
+  }
+}
+
+static void cdef_rect_plan_populate(AV2_COMMON *const cm,
+                                    const MACROBLOCKD *const xd,
+                                    uint16_t *linebuf[MAX_MB_PLANE],
+                                    CdefRectPlan *const plan, int chunks_x,
+                                    int block_cols) {
+  (void)chunks_x;
+  const int nvfb = plan->nvfb;
+  const int nhfb = plan->nhfb;
+  const int num_planes = av2_num_planes(cm);
+  const int actual_chunks =
+      block_cols > 0 ? (nhfb + block_cols - 1) / block_cols : 0;
+  cdef_rect_prefill_linebuf(cm, xd, linebuf);
+  size_t hpos = 0;
+  int job_idx = 0;
+  for (int fbr = 0; fbr < nvfb; ++fbr) {
+    for (int cx = 0; cx < actual_chunks; ++cx) {
+      const int fbc0 = cx * block_cols;
+      const int fbc1 = AVMMIN(nhfb, fbc0 + block_cols);
+      if (fbc0 >= nhfb) continue;
+      CdefRectJob *const job = &plan->jobs[job_idx++];
+      job->fbr = fbr;
+      job->fbc0 = fbc0;
+      job->fbc1 = fbc1;
+      for (int plane = 0; plane < num_planes; ++plane) {
+        job->left_halo[plane] = NULL;
+        job->right_halo[plane] = NULL;
+        job->left_rows[plane] = 0;
+        int x0, y0, hsize, vsize, rend, lb_stride, plane_stride;
+        cdef_rect_plane_dims(cm, xd, fbr, fbc0, plane, nvfb, nhfb, &x0, &y0,
+                             &hsize, &vsize, &rend, &lb_stride, &plane_stride);
+        const int ss_x = xd->plane[plane].subsampling_x;
+        const int mi_wide_l2 = MI_SIZE_LOG2 - ss_x;
+        const uint16_t *const plane_buf = xd->plane[plane].dst.buf;
+        if (fbc0 > 0) {
+          const int rows = rend + CDEF_VBORDER;
+          const int x_start = x0 - CDEF_HBORDER;
+          uint16_t *const dst = plan->halo + hpos;
+          job->left_halo[plane] = dst;
+          job->left_rows[plane] = rows;
+          for (int r = 0; r < rows; ++r) {
+            const uint16_t *src_row = NULL;
+            if (r < CDEF_VBORDER) {
+              if (fbr > 0) {
+                const int row = y0 - CDEF_VBORDER + r;
+                src_row = plane_buf + (size_t)row * plane_stride + x_start;
+              }
+            } else if (r < CDEF_VBORDER + vsize) {
+              const int row = y0 + (r - CDEF_VBORDER);
+              src_row = plane_buf + (size_t)row * plane_stride + x_start;
+            } else if (fbr < nvfb - 1) {
+              const int row = y0 + vsize + (r - CDEF_VBORDER - vsize);
+              src_row = plane_buf + (size_t)row * plane_stride + x_start;
+            }
+            if (src_row != NULL) {
+              memcpy(dst + (size_t)r * CDEF_HBORDER, src_row,
+                     CDEF_HBORDER * sizeof(uint16_t));
+            } else {
+              for (int c = 0; c < CDEF_HBORDER; ++c)
+                dst[(size_t)r * CDEF_HBORDER + c] = CDEF_VERY_LARGE;
+            }
+          }
+          hpos += (size_t)rows * CDEF_HBORDER;
+        }
+        if (fbc1 < nhfb) {
+          const int x_right = (MI_SIZE_64X64 * fbc1) << mi_wide_l2;
+          uint16_t *const dst = plan->halo + hpos;
+          job->right_halo[plane] = dst;
+          for (int r = 0; r < vsize; ++r) {
+            const int row = y0 + r;
+            memcpy(dst + (size_t)r * CDEF_HBORDER,
+                   plane_buf + (size_t)row * plane_stride + x_right,
+                   CDEF_HBORDER * sizeof(uint16_t));
+          }
+          hpos += (size_t)vsize * CDEF_HBORDER;
+        }
+      }
+    }
+  }
+  plan->halo_elems = hpos;
+}
+
+static void cdef_rect_process_job(CdefRectLane *const lane,
+                                  const CdefRectJob *const job) {
+  AV2_COMMON *const cm = lane->cm;
+  MACROBLOCKD *const xd = lane->xd;
+  const int num_planes = av2_num_planes(cm);
+  const int nvfb = lane->plan->nvfb;
+  const int nhfb = lane->plan->nhfb;
+  const int luma_stride =
+      ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols << MI_SIZE_LOG2, 4);
+  CdefBlockInfo fb_info;
+  memset(&fb_info, 0, sizeof(fb_info));
+  fb_info.frame_boundary[TOP] = (MI_SIZE_64X64 * job->fbr == 0) ? 1 : 0;
+  if (job->fbr != nvfb - 1)
+    fb_info.frame_boundary[BOTTOM] =
+        (MI_SIZE_64X64 * (job->fbr + 1) == cm->mi_params.mi_rows) ? 1 : 0;
+  else
+    fb_info.frame_boundary[BOTTOM] = 1;
+  fb_info.src = lane->srcbuf;
+  fb_info.damping = cm->cdef_info.cdef_damping;
+  fb_info.coeff_shift = AVMMAX(cm->seq_params.bit_depth - 8, 0);
+  av2_zero(fb_info.dir);
+  av2_zero(fb_info.var);
+  for (int plane = 0; plane < num_planes; ++plane) {
+    const int stride = luma_stride >> xd->plane[plane].subsampling_x;
+    fb_info.top_linebuf[plane] =
+        &lane->linebuf[plane][job->fbr * CDEF_VBORDER * stride];
+    fb_info.bot_linebuf[plane] =
+        &lane->linebuf[plane][(nvfb + job->fbr) * CDEF_VBORDER * stride];
+    int x0, y0, hsize, vsize, rend, lb_stride, plane_stride;
+    cdef_rect_plane_dims(cm, xd, job->fbr, job->fbc0, plane, nvfb, nhfb, &x0,
+                         &y0, &hsize, &vsize, &rend, &lb_stride, &plane_stride);
+    (void)x0;
+    (void)y0;
+    (void)hsize;
+    (void)lb_stride;
+    (void)plane_stride;
+    const size_t rows_need =
+        (size_t)(rend + CDEF_VBORDER) * CDEF_HBORDER;
+    if (job->fbc0 > 0 && job->left_halo[plane] != NULL) {
+      memcpy(lane->colbuf[plane], job->left_halo[plane],
+             (size_t)job->left_rows[plane] * CDEF_HBORDER *
+                 sizeof(uint16_t));
+    } else {
+      memset(lane->colbuf[plane], 0, rows_need * sizeof(uint16_t));
+    }
+  }
+  int cdef_left[MAX_MB_PLANE] = { 1, 1, 1 };
+  av2_cdef_filter_col_range(cm, xd, &fb_info, lane->colbuf, cdef_left,
+                            job->fbr, job->fbc0, job->fbc1, job->right_halo);
+}
+
+static int cdef_rect_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  CdefRectLane *const lane = (CdefRectLane *)arg1;
+  CdefRectPlan *const plan = lane->plan;
+  if (lane->generation != 0 && plan->generation != lane->generation)
+    return 0;
+  for (;;) {
+    const int job_idx =
+        __atomic_fetch_add(&plan->next_job, 1, __ATOMIC_RELAXED);
+    if (job_idx >= plan->num_jobs) break;
+    cdef_rect_process_job(lane, &plan->jobs[job_idx]);
+  }
+  return 1;
+}
+
 void av2_cdef_frame_mt(AV2_COMMON *const cm, MACROBLOCKD *const xd,
                        AV2CdefWorkerData *const cdef_worker,
                        AVxWorker *const workers, AV2CdefSync *const cdef_sync,
@@ -2530,6 +3052,64 @@ void av2_cdef_frame_mt(AV2_COMMON *const cm, MACROBLOCKD *const xd,
   const int num_planes = av2_num_planes(cm);
 
   av2_setup_dst_planes(xd->plane, frame, 0, 0, 0, num_planes, NULL);
+  if (cdef_init_fb_row_fn == av2_cdef_init_fb_row_mt && num_workers > 1 &&
+      cdef_worker != NULL && workers != NULL) {
+    int nvfb, nhfb, chunks_x, block_cols, num_jobs;
+    size_t halo_elems;
+    cdef_rect_plan_geometry(cm, xd, num_workers, &nvfb, &nhfb, &chunks_x,
+                            &block_cols, &num_jobs, &halo_elems);
+    if (num_jobs <= 0) return;
+    CdefRectPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.nvfb = nvfb;
+    plan.nhfb = nhfb;
+    plan.num_jobs = num_jobs;
+    plan.next_job = 0;
+    CHECK_MEM_ERROR(cm, plan.jobs,
+                    avm_malloc((size_t)num_jobs * sizeof(*plan.jobs)));
+    CHECK_MEM_ERROR(cm, plan.halo,
+                    avm_malloc((halo_elems > 0 ? halo_elems : 1) *
+                               sizeof(*plan.halo)));
+    cdef_rect_plan_populate(cm, xd, cm->cdef_info.linebuf, &plan, chunks_x,
+                            block_cols);
+    cdef_worker[0].srcbuf = cm->cdef_info.srcbuf;
+    for (int plane = 0; plane < num_planes; ++plane)
+      cdef_worker[0].colbuf[plane] = cm->cdef_info.colbuf[plane];
+    int lanes = AVMMIN(num_workers, num_jobs);
+    if (lanes > MAX_NUM_THREADS) lanes = MAX_NUM_THREADS;
+    CdefRectLane lane_data[MAX_NUM_THREADS];
+    memset(lane_data, 0, sizeof(lane_data));
+    for (int t = 0; t < lanes; ++t) {
+      CdefRectLane *const lane = &lane_data[t];
+      lane->cm = cm;
+      lane->xd = xd;
+      lane->plan = &plan;
+      lane->srcbuf = cdef_worker[t].srcbuf;
+      for (int plane = 0; plane < num_planes; ++plane) {
+        lane->linebuf[plane] = cm->cdef_info.linebuf[plane];
+        lane->colbuf[plane] = cdef_worker[t].colbuf[plane];
+      }
+    }
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 0; i < lanes - 1; ++i) {
+      AVxWorker *const worker = &workers[i];
+      worker->hook = cdef_rect_worker_hook;
+      worker->data1 = &lane_data[i];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    cdef_rect_worker_hook(&lane_data[lanes - 1], NULL);
+    int had_error = 0;
+    for (int i = 0; i < lanes - 1; ++i) {
+      had_error |= !winterface->sync(&workers[i]);
+    }
+    avm_free(plan.halo);
+    avm_free(plan.jobs);
+    if (had_error)
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "Failed to process cdef frame");
+    return;
+  }
 
   reset_cdef_job_info(cdef_sync);
   prepare_cdef_frame_workers(cm, xd, cdef_worker, cdef_sb_row_worker_hook,
@@ -2539,125 +3119,229 @@ void av2_cdef_frame_mt(AV2_COMMON *const cm, MACROBLOCKD *const xd,
   sync_cdef_workers(workers, cm, num_workers);
 }
 
-// Encoder-private CDEF application on the shared LFMT worker pool. The caller
-// participates as worker 0; workers[0..num_threads-2] are launched by the pool.
-// Per-row line buffers and row sync are allocated for this stage; each worker
-// owns its column and source scratch. All rows write disjoint 64-pixel bands
-// of the frame and are joined before the caller returns.
+// Persistent encoder CDEF application workspace. Holds the line, column and
+// source buffers plus the job/halo plan storage at high-water capacity across
+// frames; geometry changes grow only the missing capacity between calls and
+// synchronization objects are retained and reset per generation.
+typedef struct CdefApplyWorkspace {
+  int mi_rows;
+  int mi_cols;
+  int num_planes;
+  int subsampling_x;
+  int subsampling_y;
+  int bit_depth;
+  int nvfb;
+  int nhfb;
+  int max_lanes;
+  uint16_t *linebuf[MAX_MB_PLANE];
+  size_t linebuf_cap[MAX_MB_PLANE];
+  uint16_t *colbuf[MAX_MB_PLANE];
+  size_t colbuf_cap[MAX_MB_PLANE];
+  size_t colbuf_lane_elems[MAX_MB_PLANE];
+  uint16_t *srcbuf;
+  size_t srcbuf_cap;
+  size_t srcbuf_lane_elems;
+  CdefRectJob *jobs;
+  int jobs_cap;
+  uint16_t *halo;
+  size_t halo_cap;
+  int next_job;
+  unsigned generation;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t wait_mutex;
+  pthread_cond_t wait_cond;
+  int sync_init;
+#endif
+} CdefApplyWorkspace;
+
+static void cdef_apply_workspace_free(void *ptr) {
+  CdefApplyWorkspace *const ws = (CdefApplyWorkspace *)ptr;
+  if (ws == NULL) return;
+#if CONFIG_MULTITHREAD
+  if (ws->sync_init) {
+    pthread_mutex_destroy(&ws->wait_mutex);
+    pthread_cond_destroy(&ws->wait_cond);
+  }
+#endif
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    avm_free(ws->linebuf[plane]);
+    avm_free(ws->colbuf[plane]);
+  }
+  avm_free(ws->srcbuf);
+  avm_free(ws->jobs);
+  avm_free(ws->halo);
+  avm_free(ws);
+}
+
+// Encoder-private CDEF application on the shared LFMT worker pool using
+// independent rectangular jobs and retained scratch buffers.
 void av2_cdef_frame_apply_mt_enc(AV2_COMMON *const cm, MACROBLOCKD *const xd,
-                                 AVxWorker *const workers, int num_threads) {
+                                 AVxWorker *const workers, int num_threads,
+                                 AV2CdefSync *const cdef_sync) {
 #if CONFIG_MULTITHREAD
   const int num_planes = av2_num_planes(cm);
   const int nvfb =
       (cm->mi_params.mi_rows + MI_SIZE_64X64 - 1) / MI_SIZE_64X64;
+  av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
+                       NULL);
   if (num_threads <= 1 || workers == NULL || nvfb <= 0) {
     av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
     return;
   }
   if (num_threads > MAX_NUM_THREADS) num_threads = MAX_NUM_THREADS;
+  CdefApplyWorkspace *ws =
+      cdef_sync != NULL ? (CdefApplyWorkspace *)cdef_sync->apply_workspace
+                        : NULL;
+  if (ws == NULL) {
+    ws = (CdefApplyWorkspace *)avm_calloc(1, sizeof(*ws));
+    if (ws == NULL) {
+      av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+      return;
+    }
+    if (cdef_sync != NULL) cdef_sync->apply_workspace = ws;
+  }
+  if (!ws->sync_init) {
+    pthread_mutex_init(&ws->wait_mutex, NULL);
+    pthread_cond_init(&ws->wait_cond, NULL);
+    ws->sync_init = 1;
+  }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&ws->wait_mutex);
+#endif
+  ws->generation++;
+  const unsigned generation = ws->generation;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(&ws->wait_mutex);
+#endif
+  ws->mi_rows = cm->mi_params.mi_rows;
+  ws->mi_cols = cm->mi_params.mi_cols;
+  ws->num_planes = num_planes;
+  ws->subsampling_x = cm->seq_params.subsampling_x;
+  ws->subsampling_y = cm->seq_params.subsampling_y;
+  ws->bit_depth = cm->seq_params.bit_depth;
   const int luma_stride =
       ALIGN_POWER_OF_TWO(cm->mi_params.mi_cols << MI_SIZE_LOG2, 4);
-
-  uint16_t *linebuf[MAX_MB_PLANE] = { NULL, NULL, NULL };
-  uint16_t *colbuf_base[MAX_MB_PLANE] = { NULL, NULL, NULL };
-  size_t colbuf_stride[MAX_MB_PLANE] = { 0, 0, 0 };
-  uint16_t *srcbuf_base = NULL;
-  size_t srcbuf_stride = 0;
-  AV2CdefRowSync *row_sync = NULL;
-  pthread_mutex_t *row_mutexes = NULL;
-  pthread_cond_t *row_conds = NULL;
-
   for (int plane = 0; plane < num_planes; ++plane) {
     const int shift =
         plane == AVM_PLANE_Y ? 0 : cm->seq_params.subsampling_x;
     const size_t stride = (size_t)(luma_stride >> shift);
     const size_t linebuf_elems =
         (size_t)nvfb * (CDEF_VBORDER << 1) * stride;
-    CHECK_MEM_ERROR(cm, linebuf[plane],
-                    avm_malloc(linebuf_elems * sizeof(*linebuf[plane])));
-    const int block_height =
-        (CDEF_BLOCKSIZE << (MI_SIZE_LOG2 - shift)) * 2 * CDEF_VBORDER;
-    colbuf_stride[plane] =
-        ((size_t)block_height * CDEF_HBORDER + 7) & ~(size_t)7;
-    CHECK_MEM_ERROR(
-        cm, colbuf_base[plane],
-        avm_memalign(16, (size_t)num_threads * colbuf_stride[plane] *
-                             sizeof(*colbuf_base[plane])));
-  }
-  srcbuf_stride = ((size_t)CDEF_INBUF_SIZE + 7) & ~(size_t)7;
-  CHECK_MEM_ERROR(cm, srcbuf_base,
-                  avm_memalign(16, (size_t)num_threads * srcbuf_stride *
-                                       sizeof(*srcbuf_base)));
-
-  CHECK_MEM_ERROR(cm, row_sync, avm_calloc(nvfb, sizeof(*row_sync)));
-  CHECK_MEM_ERROR(cm, row_mutexes,
-                  avm_malloc((size_t)nvfb * sizeof(*row_mutexes)));
-  CHECK_MEM_ERROR(cm, row_conds,
-                  avm_malloc((size_t)nvfb * sizeof(*row_conds)));
-  for (int r = 0; r < nvfb; ++r) {
-    pthread_mutex_init(&row_mutexes[r], NULL);
-    pthread_cond_init(&row_conds[r], NULL);
-    row_sync[r].row_mutex_ = &row_mutexes[r];
-    row_sync[r].row_cond_ = &row_conds[r];
-    row_sync[r].is_row_done = 0;
-  }
-  pthread_mutex_t job_mutex;
-  pthread_mutex_init(&job_mutex, NULL);
-
-  AV2CdefSync cdef_sync = { 0 };
-  cdef_sync.mutex_ = &job_mutex;
-  cdef_sync.cdef_row_mt = row_sync;
-  cdef_sync.end_of_frame = 0;
-  cdef_sync.fbr = 0;
-  cdef_sync.fbc = 0;
-
-  AV2CdefWorkerData worker_data[MAX_NUM_THREADS];
-  memset(worker_data, 0, sizeof(worker_data));
-  for (int t = 0; t < num_threads; ++t) {
-    AV2CdefWorkerData *const wd = &worker_data[t];
-    wd->cm = cm;
-    wd->xd = xd;
-    wd->cdef_init_fb_row_fn = av2_cdef_init_fb_row_mt;
-    wd->srcbuf = srcbuf_base + (size_t)t * srcbuf_stride;
-    for (int plane = 0; plane < num_planes; ++plane) {
-      wd->linebuf[plane] = linebuf[plane];
-      wd->colbuf[plane] =
-          colbuf_base[plane] + (size_t)t * colbuf_stride[plane];
+    if (linebuf_elems > ws->linebuf_cap[plane]) {
+      avm_free(ws->linebuf[plane]);
+      ws->linebuf[plane] = (uint16_t *)avm_malloc(linebuf_elems *
+                                                 sizeof(*ws->linebuf[plane]));
+      if (ws->linebuf[plane] == NULL) {
+        ws->linebuf_cap[plane] = 0;
+        av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+        return;
+      }
+      ws->linebuf_cap[plane] = linebuf_elems;
+    }
+    const int ss_y = plane == AVM_PLANE_Y ? 0 : cm->seq_params.subsampling_y;
+    ws->colbuf_lane_elems[plane] =
+        ((size_t)(CDEF_BLOCKSIZE >> ss_y) + 2 * CDEF_VBORDER) * CDEF_HBORDER;
+    const size_t colbuf_elems =
+        (size_t)num_threads * ws->colbuf_lane_elems[plane];
+    if (colbuf_elems > ws->colbuf_cap[plane]) {
+      avm_free(ws->colbuf[plane]);
+      ws->colbuf[plane] = (uint16_t *)avm_memalign(
+          16, colbuf_elems * sizeof(*ws->colbuf[plane]));
+      if (ws->colbuf[plane] == NULL) {
+        ws->colbuf_cap[plane] = 0;
+        av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+        return;
+      }
+      ws->colbuf_cap[plane] = colbuf_elems;
     }
   }
-
-  av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
-                       NULL);
+  ws->srcbuf_lane_elems = ((size_t)CDEF_INBUF_SIZE + 7) & ~(size_t)7;
+  const size_t srcbuf_elems = (size_t)num_threads * ws->srcbuf_lane_elems;
+  if (srcbuf_elems > ws->srcbuf_cap) {
+    avm_free(ws->srcbuf);
+    ws->srcbuf = (uint16_t *)avm_memalign(
+        16, srcbuf_elems * sizeof(*ws->srcbuf));
+    if (ws->srcbuf == NULL) {
+      ws->srcbuf_cap = 0;
+      av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+      return;
+    }
+    ws->srcbuf_cap = srcbuf_elems;
+  }
+  ws->max_lanes = num_threads;
+  int nhfb, chunks_x, block_cols, num_jobs;
+  size_t halo_elems;
+  cdef_rect_plan_geometry(cm, xd, num_threads, &ws->nvfb, &nhfb, &chunks_x,
+                          &block_cols, &num_jobs, &halo_elems);
+  ws->nhfb = nhfb;
+  if (num_jobs <= 0) {
+    av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+    return;
+  }
+  if (num_jobs > ws->jobs_cap) {
+    avm_free(ws->jobs);
+    ws->jobs = (CdefRectJob *)avm_malloc((size_t)num_jobs * sizeof(*ws->jobs));
+    if (ws->jobs == NULL) {
+      ws->jobs_cap = 0;
+      av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+      return;
+    }
+    ws->jobs_cap = num_jobs;
+  }
+  if (halo_elems > ws->halo_cap) {
+    avm_free(ws->halo);
+    ws->halo = (uint16_t *)avm_malloc(
+        (halo_elems > 0 ? halo_elems : 1) * sizeof(*ws->halo));
+    if (ws->halo == NULL) {
+      ws->halo_cap = 0;
+      av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
+      return;
+    }
+    ws->halo_cap = halo_elems;
+  }
+  CdefRectPlan plan;
+  memset(&plan, 0, sizeof(plan));
+  plan.nvfb = ws->nvfb;
+  plan.nhfb = nhfb;
+  plan.num_jobs = num_jobs;
+  plan.jobs = ws->jobs;
+  plan.halo = ws->halo;
+  plan.next_job = 0;
+  plan.generation = generation;
+  cdef_rect_plan_populate(cm, xd, ws->linebuf, &plan, chunks_x, block_cols);
+  int lanes = AVMMIN(num_threads, num_jobs);
+  if (lanes > MAX_NUM_THREADS) lanes = MAX_NUM_THREADS;
+  CdefRectLane lane_data[MAX_NUM_THREADS];
+  memset(lane_data, 0, sizeof(lane_data));
+  for (int t = 0; t < lanes; ++t) {
+    CdefRectLane *const lane = &lane_data[t];
+    lane->cm = cm;
+    lane->xd = xd;
+    lane->plan = &plan;
+    lane->generation = generation;
+    lane->srcbuf = ws->srcbuf + (size_t)t * ws->srcbuf_lane_elems;
+    for (int plane = 0; plane < num_planes; ++plane) {
+      lane->linebuf[plane] = ws->linebuf[plane];
+      lane->colbuf[plane] =
+          ws->colbuf[plane] + (size_t)t * ws->colbuf_lane_elems[plane];
+    }
+  }
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  for (int i = 0; i < num_threads - 1; ++i) {
+  for (int i = 0; i < lanes - 1; ++i) {
     AVxWorker *const worker = &workers[i];
-    worker->hook = cdef_sb_row_worker_hook;
-    worker->data1 = &cdef_sync;
-    worker->data2 = &worker_data[i + 1];
+    worker->hook = cdef_rect_worker_hook;
+    worker->data1 = &lane_data[i + 1];
+    worker->data2 = NULL;
     if (avm_worker_runtime_is_default())
       avm_worker_launch_lfmt(worker);
     else
       winterface->launch(worker);
   }
   avm_worker_lfmt_team_end();
-  cdef_sb_row_worker_hook(&cdef_sync, &worker_data[0]);
+  cdef_rect_worker_hook(&lane_data[0], NULL);
   int had_error = 0;
-  for (int i = 0; i < num_threads - 1; ++i) {
+  for (int i = 0; i < lanes - 1; ++i) {
     had_error |= !winterface->sync(&workers[i]);
-  }
-
-  pthread_mutex_destroy(&job_mutex);
-  for (int r = 0; r < nvfb; ++r) {
-    pthread_mutex_destroy(&row_mutexes[r]);
-    pthread_cond_destroy(&row_conds[r]);
-  }
-  avm_free(row_conds);
-  avm_free(row_mutexes);
-  avm_free(row_sync);
-  avm_free(srcbuf_base);
-  for (int plane = 0; plane < num_planes; ++plane) {
-    avm_free(colbuf_base[plane]);
-    avm_free(linebuf[plane]);
   }
   if (had_error)
     avm_internal_error(&cm->error, AVM_CODEC_ERROR,
@@ -2665,6 +3349,7 @@ void av2_cdef_frame_apply_mt_enc(AV2_COMMON *const cm, MACROBLOCKD *const xd,
 #else
   (void)workers;
   (void)num_threads;
+  (void)cdef_sync;
   av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
 #endif  // CONFIG_MULTITHREAD
 }

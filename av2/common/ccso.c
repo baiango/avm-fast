@@ -294,13 +294,11 @@ void ccso_filter_block_hbd_wo_buf_4x4_c(
 }
 
 // Apply CCSO for each process block row
-void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
-                                   const uint16_t *src_y, uint16_t *dst_yuv,
-                                   int *src_loc, int *src_cls, int blk_row,
-                                   int thr, int blk_size, int blk_size_proc,
-                                   int blk_log2_x, int blk_log2_y,
-                                   int unit_log2_x, int unit_log2_y,
-                                   int plane) {
+void av2_apply_ccso_filter_for_row_range(
+    AV2_COMMON *cm, MACROBLOCKD *xd, const uint16_t *src_y, uint16_t *dst_yuv,
+    int *src_loc, int *src_cls, int blk_row, int thr, int blk_size,
+    int blk_size_proc, int blk_log2_x, int blk_log2_y, int unit_log2_x,
+    int unit_log2_y, int plane, int col_start, int col_end) {
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
   const int src_y_stride = xd->plane[0].dst.width + (CCSO_PADDING_SIZE << 1);
   const uint8_t max_band_log2 = cm->ccso_info.max_band_log2[plane];
@@ -314,8 +312,10 @@ void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
   const int edge_clf = cm->ccso_info.edge_clf[plane];
   const int y_uv_hscale = xd->plane[plane].subsampling_x;
   const int y_uv_vscale = xd->plane[plane].subsampling_y;
+  int col_limit = AVMMIN(col_end, pic_width);
+  if (col_start < 0) col_start = 0;
 
-  for (int blk_col = 0; blk_col < pic_width; blk_col += blk_size_proc) {
+  for (int blk_col = col_start; blk_col < col_limit; blk_col += blk_size_proc) {
     const int ccso_blk_idx =
         (blk_size >> MI_SIZE_LOG2) * (blk_row >> blk_log2_y) *
             mi_params->mi_stride +
@@ -374,6 +374,19 @@ void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
       }
     }
   }
+}
+
+void av2_apply_ccso_filter_for_row(AV2_COMMON *cm, MACROBLOCKD *xd,
+                                   const uint16_t *src_y, uint16_t *dst_yuv,
+                                   int *src_loc, int *src_cls, int blk_row,
+                                   int thr, int blk_size, int blk_size_proc,
+                                   int blk_log2_x, int blk_log2_y,
+                                   int unit_log2_x, int unit_log2_y,
+                                   int plane) {
+  av2_apply_ccso_filter_for_row_range(
+      cm, xd, src_y, dst_yuv, src_loc, src_cls, blk_row, thr, blk_size,
+      blk_size_proc, blk_log2_x, blk_log2_y, unit_log2_x, unit_log2_y, plane,
+      0, xd->plane[plane].dst.width);
 }
 
 /* Apply CCSO on luma or chroma component when single or multiple bands are

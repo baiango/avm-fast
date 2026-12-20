@@ -65,7 +65,12 @@ typedef struct {
   unsigned long cand_bo_by_scale[4], cand_bo_by_band[8];
   unsigned long run_by_reuse[2], run_by_sb_reuse[2];
 } CcsoProf;
-static CcsoProf g_ccso_prof;
+static CcsoProf g_ccso_prof_master;
+static _Thread_local CcsoProf *g_ccso_prof_tls = NULL;
+static AVM_INLINE CcsoProf *ccso_prof_active(void) {
+  return g_ccso_prof_tls != NULL ? g_ccso_prof_tls : &g_ccso_prof_master;
+}
+#define g_ccso_prof (*ccso_prof_active())
 static int g_ccso_prof_on = -1;
 
 static void ccso_prof_report(void);
@@ -203,6 +208,78 @@ static void ccso_prof_report(void) {
           "CCSO_PROF lfmt calls %lu aux_wakes %lu class_fus %lu class_workers "
           "%lu\n",
           p->lfmt_calls, p->lfmt_aux_wakes, p->class_fus, p->class_workers);
+}
+
+static void ccso_prof_merge(CcsoProf *dst, const CcsoProf *src) {
+#define CCSO_MERGE(field) (dst->field += src->field)
+  CCSO_MERGE(derive_us);
+  CCSO_MERGE(derive_fused_us);
+  CCSO_MERGE(derive_plain_us);
+  CCSO_MERGE(class_err_us);
+  CCSO_MERGE(class_err_bo_us);
+  CCSO_MERGE(fold_us);
+  CCSO_MERGE(training_us);
+  CCSO_MERGE(class_lut_us);
+  CCSO_MERGE(copy_us);
+  CCSO_MERGE(filter_us);
+  CCSO_MERGE(dist_us);
+  CCSO_MERGE(blk_us);
+  CCSO_MERGE(cost_us);
+  CCSO_MERGE(param_search_us);
+  CCSO_MERGE(plane_frames);
+  CCSO_MERGE(candidates);
+  CCSO_MERGE(candidates_bo);
+  CCSO_MERGE(candidates_filter);
+  CCSO_MERGE(edge_clf_iter);
+  CCSO_MERGE(edge_clf1_skipped);
+  CCSO_MERGE(training_calls);
+  CCSO_MERGE(training_iters);
+  CCSO_MERGE(training_skip_filter);
+  CCSO_MERGE(class_lut_calls);
+  CCSO_MERGE(copy_calls);
+  CCSO_MERGE(filter_calls);
+  CCSO_MERGE(dist_calls);
+  CCSO_MERGE(blk_calls);
+  CCSO_MERGE(luma_filter_calls);
+  CCSO_MERGE(chroma_filter_calls);
+  CCSO_MERGE(clipping_repairs);
+  CCSO_MERGE(clipping_repair_calls);
+  CCSO_MERGE(clipping_repair_parallel);
+  CCSO_MERGE(lfmt_calls);
+  CCSO_MERGE(lfmt_aux_wakes);
+  CCSO_MERGE(class_fus);
+  CCSO_MERGE(class_workers);
+  CCSO_MERGE(band_iters);
+  CCSO_MERGE(early_exits);
+  CCSO_MERGE(fused_calls);
+  CCSO_MERGE(plain_calls);
+  CCSO_MERGE(dual_fused_calls);
+  CCSO_MERGE(class_err_calls);
+  CCSO_MERGE(class_err_bo_calls);
+  CCSO_MERGE(fold_calls);
+#define CCSO_MERGE_ARR(arr, n)          \
+  for (int ccso_pm_i = 0; ccso_pm_i < (n); ++ccso_pm_i) \
+  dst->arr[ccso_pm_i] += src->arr[ccso_pm_i]
+  CCSO_MERGE(run_by_reuse[0]);
+  CCSO_MERGE(run_by_reuse[1]);
+  CCSO_MERGE(run_by_sb_reuse[0]);
+  CCSO_MERGE(run_by_sb_reuse[1]);
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 8; ++j)
+      dst->filter_by_reuse[i][j] += src->filter_by_reuse[i][j];
+  for (int j = 0; j < 8; ++j) dst->filter_by_ref[j] += src->filter_by_ref[j];
+  for (int j = 0; j < 4; ++j) dst->cand_by_scale[j] += src->cand_by_scale[j];
+  for (int j = 0; j < 7; ++j)
+    dst->cand_by_filter[j] += src->cand_by_filter[j];
+  for (int j = 0; j < 4; ++j) dst->cand_by_quant[j] += src->cand_by_quant[j];
+  for (int j = 0; j < 4; ++j)
+    dst->cand_bo_by_scale[j] += src->cand_bo_by_scale[j];
+  for (int j = 0; j < 8; ++j)
+    dst->cand_bo_by_band[j] += src->cand_bo_by_band[j];
+  for (int j = 0; j < 8; ++j)
+    dst->early_exit_band[j] += src->early_exit_band[j];
+#undef CCSO_MERGE
+#undef CCSO_MERGE_ARR
 }
 
 #define CCSO_PROF_START(var)                        \
@@ -457,6 +534,8 @@ static int ccso_apply_enqueue(CcsoApplyQueue *q, AV2_COMMON *cm) {
       job->row = row;
       job->plane = plane;
       job->blk_proc = blk_processed;
+      job->col_start = 0;
+      job->col_end = pic_width;
     }
   }
   if (count > 1) {
@@ -481,13 +560,12 @@ static void ccso_apply_rows_lfmt(void *argp, int worker, int nthreads) {
   for (;;) {
     int job_idx;
 #if CONFIG_MULTITHREAD
-    pthread_mutex_lock(&q->job_mutex);
-    job_idx = q->next_job < q->jobs_enqueued ? q->next_job++ : -1;
-    pthread_mutex_unlock(&q->job_mutex);
+    job_idx = __atomic_fetch_add(&q->next_job, 1, __ATOMIC_RELAXED);
+    if (job_idx >= q->jobs_enqueued) break;
 #else
     job_idx = q->next_job < q->jobs_enqueued ? q->next_job++ : -1;
-#endif
     if (job_idx < 0) break;
+#endif
     const AV2CCSOMTInfo *const job = &q->jobs[job_idx];
     int blk_log2_x = blk_log2;
     int blk_log2_y = blk_log2;
@@ -521,10 +599,10 @@ static void ccso_apply_rows_lfmt(void *argp, int worker, int nthreads) {
     uint16_t *dst_yuv_temp =
         dst_yuv + (row >> CCSO_PROC_BLK_LOG2) * (dst_stride << blk_log2_proc);
 
-    av2_apply_ccso_filter_for_row(
+    av2_apply_ccso_filter_for_row_range(
         (AV2_COMMON *)cm, q->xd, src_y_temp, dst_yuv_temp, src_loc, src_cls,
         row, thr, blk_size, blk_size_proc, blk_log2_x, blk_log2_y,
-        unit_log2_x, unit_log2_y, plane);
+        unit_log2_x, unit_log2_y, plane, job->col_start, job->col_end);
   }
 }
 
@@ -3299,6 +3377,16 @@ void av2_ccso_alloc_search_buffers(AV2_COMMON *cm, CcsoCtx *ctx,
   const int stats_stride = (sb_count + 7) & ~7;
   ctx->stats_stride = stats_stride;
 
+  if (ctx->unfiltered_dist_block == NULL ||
+      stats_stride > ctx->unfiltered_dist_block_alloc_sb_count) {
+    avm_free(ctx->unfiltered_dist_block);
+    ctx->unfiltered_dist_block = NULL;
+    CHECK_MEM_ERROR(cm, ctx->unfiltered_dist_block,
+                    avm_malloc((size_t)stats_stride *
+                               sizeof(*ctx->unfiltered_dist_block)));
+    ctx->unfiltered_dist_block_alloc_sb_count = stats_stride;
+  }
+
   if (sb_count > ctx->alloc_sb_count) {
     ctx->alloc_sb_count = 0;
     avm_free(ctx->class_err_slab);
@@ -3456,11 +3544,10 @@ void av2_ccso_alloc_search_buffers(AV2_COMMON *cm, CcsoCtx *ctx,
   }
 }
 
-// Frees all persistent CCSO encoder buffers (pixel buffers + RDO scratch).
-// Call once at encoder close via av2_remove_compressor.
-void av2_ccso_ctx_free(AV2_COMP *cpi) {
-  CcsoCtx *ctx = &cpi->ccso_ctx;
+static void ccso_ctx_free_buffers(CcsoCtx *ctx) {
+  if (ctx == NULL) return;
   ccso_lfmt_free(ctx);
+  avm_free(ctx->unfiltered_dist_block);
   avm_free(ctx->class_err_slab);
   avm_free(ctx->class_cnt_slab);
   avm_free(ctx->class_err_bo_slab);
@@ -3482,11 +3569,37 @@ void av2_ccso_ctx_free(AV2_COMP *cpi) {
   avm_free(ctx->temp_rec_uv_buf);
   avm_free(ctx->src_cls0);
   avm_free(ctx->src_cls1);
+}
+
+// Frees all persistent CCSO encoder buffers (pixel buffers + RDO scratch).
+// Call once at encoder close via av2_remove_compressor.
+void av2_ccso_ctx_free(AV2_COMP *cpi) {
+  ccso_ctx_free_buffers(&cpi->ccso_ctx);
+  for (int i = 0; i < MAX_MB_PLANE; ++i) {
+    if (cpi->ccso_extra_ctx[i] != NULL) {
+      ccso_ctx_free_buffers(cpi->ccso_extra_ctx[i]);
+      avm_free(cpi->ccso_extra_ctx[i]);
+      cpi->ccso_extra_ctx[i] = NULL;
+    }
+  }
+  for (int i = 0; i < CCSO_MAX_SPEC_LANES; ++i) {
+    if (cpi->ccso_spec_ctx[i] != NULL) {
+      ccso_ctx_free_buffers(cpi->ccso_spec_ctx[i]);
+      avm_free(cpi->ccso_spec_ctx[i]);
+      cpi->ccso_spec_ctx[i] = NULL;
+    }
+  }
   avm_free(cpi->unfiltered_dist_block);
+  cpi->unfiltered_dist_block = NULL;
   avm_free(cpi->ccso_ext_rec_y);
+  cpi->ccso_ext_rec_y = NULL;
+  cpi->ccso_ext_rec_y_size = 0;
   for (int plane = 0; plane < CCSO_NUM_COMPONENTS; ++plane) {
     avm_free(cpi->ccso_rec_uv[plane]);
+    cpi->ccso_rec_uv[plane] = NULL;
     avm_free(cpi->ccso_org_uv[plane]);
+    cpi->ccso_org_uv[plane] = NULL;
+    cpi->ccso_uv_size[plane] = 0;
   }
 }
 
@@ -3693,7 +3806,8 @@ static AVM_INLINE void run_training(AV2_COMMON *cm, CcsoCtx *ctx,
   uint64_t prev_total_cost = UINT64_MAX;
   int derived_lut_bits = -1;
 
-  while (keep_training) {
+  while (keep_training &&
+         !__atomic_load_n(&ctx->cancel_search, __ATOMIC_RELAXED)) {
     improvement = false;
     g_ccso_prof.training_iters++;
 
@@ -3901,7 +4015,10 @@ static AVM_INLINE void search_ref_idx(AV2_COMMON *cm, CcsoCtx *ctx,
   RefCntBuffer *ref_frame = NULL;
   CcsoInfo *ccso_info = NULL;
 
-  for (int ref_idx = 0; ref_idx <= s->num_ref_frames; ref_idx++) {
+  for (int ref_idx = 0;
+       ref_idx <= s->num_ref_frames &&
+       !__atomic_load_n(&ctx->cancel_search, __ATOMIC_RELAXED);
+       ref_idx++) {
     ctx->ref_frame_ccso_info = NULL;
 
     if (reuse_ccso_idx > 0 && ref_idx == 0) continue;
@@ -3980,7 +4097,9 @@ static AVM_INLINE void search_max_band_log2(AV2_COMMON *cm, CcsoCtx *ctx,
                                             MACROBLOCKD *xd) {
   CcsoCtxCommon *s = &ctx->ccso_cm;
 
-  for (int max_band_log2 = 0; max_band_log2 < ctx->num_band_iter;
+  for (int max_band_log2 = 0;
+       max_band_log2 < ctx->num_band_iter &&
+       !__atomic_load_n(&ctx->cancel_search, __ATOMIC_RELAXED);
        max_band_log2++) {
     if (!ctx->ccso_bo_only && !((s->eo_band_mask >> max_band_log2) & 1)) {
       continue;
@@ -4238,34 +4357,184 @@ static int ccso_get_ranked_param_set(const AV2_COMMON *cm) {
   return 2;
 }
 
-// Searches the ranked parameter table in order. If bail_passes is nonzero, the
-// search stops once that many consecutive passes fail to lower the best rd cost
-// by at least 0.01% of the unfiltered cost. A bail_passes of 0 searches every
-// pass.
-static void ccso_param_search(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
-                              uint64_t best_unfiltered_cost, int bail_passes) {
+static void ccso_account_candidate(const CcsoSearchJobInfo *const entry) {
+  g_ccso_prof.candidates++;
+  if (entry->bo_only) {
+    g_ccso_prof.candidates_bo++;
+    g_ccso_prof.cand_bo_by_scale[entry->scale_idx]++;
+  } else {
+    g_ccso_prof.candidates_filter++;
+    g_ccso_prof.cand_by_scale[entry->scale_idx]++;
+    g_ccso_prof.cand_by_filter[entry->ext_filter_support]++;
+    g_ccso_prof.cand_by_quant[entry->quant_idx]++;
+  }
+}
+
+static void ccso_apply_candidate_entry(CcsoCtx *const ctx,
+                                       const CcsoSearchJobInfo *const entry) {
+  ctx->scale_idx = entry->scale_idx;
+  ctx->ccso_bo_only = entry->bo_only;
+  ctx->ext_filter_support = entry->ext_filter_support;
+  ctx->quant_idx = entry->quant_idx;
+  ctx->edge_clf = entry->edge_clf;
+}
+
+typedef struct CcsoSpecTask {
+  AV2_COMMON *cm;
+  MACROBLOCKD *xd;
+  CcsoCtx *ctx;
+  CcsoProf prof;
+} CcsoSpecTask;
+
+static void ccso_spec_eval_inline(CcsoSpecTask *const task) {
+  memset(&task->prof, 0, sizeof(task->prof));
+  CcsoProf *const prev = g_ccso_prof_tls;
+  g_ccso_prof_tls = &task->prof;
+  if (!__atomic_load_n(&task->ctx->cancel_search, __ATOMIC_RELAXED))
+    search_edge_clf(task->cm, task->ctx, task->xd);
+  g_ccso_prof_tls = prev;
+}
+
+static int ccso_spec_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  ccso_spec_eval_inline((CcsoSpecTask *)arg1);
+  return 1;
+}
+
+static int ccso_spec_prepare_pair(AV2_COMP *cpi, AV2_COMMON *cm, CcsoCtx *ctx,
+                                  MACROBLOCKD *xd, CcsoCtx *spec_out[2]) {
+  for (int lane = 0; lane < 2; ++lane) {
+    CcsoCtx *s = cpi->ccso_spec_ctx[lane];
+    if (s == NULL) {
+      s = (CcsoCtx *)avm_calloc(1, sizeof(CcsoCtx));
+      if (s == NULL) return 0;
+      cpi->ccso_spec_ctx[lane] = s;
+    }
+    ccso_ctx_reset(s);
+    s->ccso_cm = ctx->ccso_cm;
+    s->ccso_stride = ctx->ccso_stride;
+    s->ccso_stride_ext = ctx->ccso_stride_ext;
+    s->cancel_search = 0;
+    if (lane == 0 && ctx->lfmt_threads_req > 1 && ctx->lfmt_workers != NULL) {
+      s->lfmt_threads_req = ctx->lfmt_threads_req;
+      s->lfmt_workers = ctx->lfmt_workers;
+    } else {
+      s->lfmt_threads_req = 0;
+      s->lfmt_workers = NULL;
+    }
+    s->lfmt_nthreads = 1;
+    s->workers = ctx->workers;
+    s->num_workers = 1;
+    s->final.filtered_cost = UINT64_MAX;
+    s->final.ref_idx = -1;
+    av2_ccso_alloc_search_buffers(cm, s, ctx->ccso_stride,
+                                  xd->plane[AVM_PLANE_Y].dst.height,
+                                  ctx->ccso_cm.sb_count);
+    s->ccso_cm.unfiltered_dist_block = ctx->ccso_cm.unfiltered_dist_block;
+    spec_out[lane] = s;
+  }
+  return 1;
+}
+
+static void ccso_merge_candidate(CcsoCtx *const dst, const CcsoCtx *const src) {
+  if (src->final.filtered_cost < dst->final.filtered_cost) {
+    dst->final = src->final;
+    memcpy(dst->final_filter_control, src->final_filter_control,
+           (size_t)dst->ccso_cm.sb_count * sizeof(*dst->final_filter_control));
+  }
+}
+
+static int ccso_update_bail_rule(const CcsoCtx *const ctx,
+                                 uint64_t best_unfiltered_cost,
+                                 uint64_t min_gain, int bail_passes,
+                                 uint64_t *prev_cost, int *no_improve_count) {
+  if (!bail_passes) return 0;
+  const uint64_t cost = AVMMIN(ctx->final.filtered_cost, best_unfiltered_cost);
+  if (cost + min_gain <= *prev_cost) {
+    *prev_cost = cost;
+    *no_improve_count = 0;
+  } else if (++(*no_improve_count) >= bail_passes) {
+    return 1;
+  }
+  return 0;
+}
+
+// Searches the ranked parameter table in order. Adjacent ranked entries are
+// evaluated concurrently on private candidate contexts with independent CDF
+// seeds and training scratch; results are merged and the bail rule advances in
+// rank order, cancelling a speculative next entry once the cutoff is known.
+static void ccso_param_search(AV2_COMP *cpi, AV2_COMMON *cm, CcsoCtx *ctx,
+                              MACROBLOCKD *xd, uint64_t best_unfiltered_cost,
+                              int bail_passes) {
   const uint16_t *lut = ccso_ranked_params_lut[ccso_get_ranked_param_set(cm)];
   const uint64_t min_gain = AVMMAX(best_unfiltered_cost / 10000, 1);  // 0.01%
   uint64_t prev_cost = best_unfiltered_cost;
   int no_improve_count = 0;
+  const int speculative =
+      ctx->spec_enabled && ctx->spec_num_workers > 0 &&
+      ctx->spec_workers != NULL && cpi != NULL;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
 
-  for (int i = 0; i < CCSO_RANKED_PARAM_SIZE; ++i) {
-    const CcsoSearchJobInfo entry = ccso_param_unpack(lut[i]);
-    ctx->scale_idx = entry.scale_idx;
-    ctx->ccso_bo_only = entry.bo_only;
-    ctx->ext_filter_support = entry.ext_filter_support;
-    ctx->quant_idx = entry.quant_idx;
-    ctx->edge_clf = entry.edge_clf;
-    g_ccso_prof.candidates++;
-    if (ctx->ccso_bo_only) {
-      g_ccso_prof.candidates_bo++;
-      g_ccso_prof.cand_bo_by_scale[ctx->scale_idx]++;
-    } else {
-      g_ccso_prof.candidates_filter++;
-      g_ccso_prof.cand_by_scale[ctx->scale_idx]++;
-      g_ccso_prof.cand_by_filter[ctx->ext_filter_support]++;
-      g_ccso_prof.cand_by_quant[ctx->quant_idx]++;
+  int i = 0;
+  while (i < CCSO_RANKED_PARAM_SIZE) {
+    if (speculative && i + 1 < CCSO_RANKED_PARAM_SIZE) {
+      CcsoCtx *spec[2];
+      if (ccso_spec_prepare_pair(cpi, cm, ctx, xd, spec)) {
+        const CcsoSearchJobInfo e0 = ccso_param_unpack(lut[i]);
+        const CcsoSearchJobInfo e1 = ccso_param_unpack(lut[i + 1]);
+        ccso_account_candidate(&e0);
+        ccso_account_candidate(&e1);
+        ccso_apply_candidate_entry(spec[0], &e0);
+        ccso_apply_candidate_entry(spec[1], &e1);
+        CcsoSpecTask t0, t1;
+        memset(&t0, 0, sizeof(t0));
+        memset(&t1, 0, sizeof(t1));
+        t0.cm = cm;
+        t0.xd = xd;
+        t0.ctx = spec[0];
+        t1.cm = cm;
+        t1.xd = xd;
+        t1.ctx = spec[1];
+        AVxWorker *const worker = ctx->spec_workers;
+        worker->hook = ccso_spec_worker_hook;
+        worker->data1 = &t1;
+        worker->data2 = NULL;
+        winterface->launch(worker);
+        ccso_spec_eval_inline(&t0);
+        ccso_merge_candidate(ctx, spec[0]);
+        const int stop0 = ccso_update_bail_rule(
+            ctx, best_unfiltered_cost, min_gain, bail_passes, &prev_cost,
+            &no_improve_count);
+        if (stop0)
+          __atomic_store_n(&spec[1]->cancel_search, 1, __ATOMIC_RELAXED);
+        const int sync_ok = winterface->sync(worker);
+        if (!sync_ok) {
+          avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                             "CCSO speculative worker failed");
+        }
+        CcsoProf *const active = ccso_prof_active();
+        ccso_prof_merge(active, &t0.prof);
+        ccso_prof_merge(active, &t1.prof);
+        if (stop0) break;
+        if (!__atomic_load_n(&spec[1]->cancel_search, __ATOMIC_RELAXED)) {
+          ccso_merge_candidate(ctx, spec[1]);
+          if (ccso_update_bail_rule(ctx, best_unfiltered_cost, min_gain,
+                                    bail_passes, &prev_cost,
+                                    &no_improve_count)) {
+            i += 2;
+            break;
+          }
+        }
+        i += 2;
+        continue;
+      }
     }
+    const CcsoSearchJobInfo entry = ccso_param_unpack(lut[i]);
+    ccso_apply_candidate_entry(ctx, &entry);
+    ccso_account_candidate(&entry);
     const bool precomputed_now = ctx->precomputed_class_valid &&
                                  ctx->precomputed_quant_idx == ctx->quant_idx;
     if (!precomputed_now && !ctx->ccso_bo_only && !cm->bru.enabled &&
@@ -4296,16 +4565,11 @@ static void ccso_param_search(AV2_COMMON *cm, CcsoCtx *ctx, MACROBLOCKD *xd,
       ctx->precomputed_class_from_alt = true;
       ctx->alt_pending = false;
     }
-    if (bail_passes) {
-      const uint64_t cost =
-          AVMMIN(ctx->final.filtered_cost, best_unfiltered_cost);
-      if (cost + min_gain <= prev_cost) {
-        prev_cost = cost;
-        no_improve_count = 0;
-      } else if (++no_improve_count >= bail_passes) {
-        break;
-      }
+    if (ccso_update_bail_rule(ctx, best_unfiltered_cost, min_gain, bail_passes,
+                              &prev_cost, &no_improve_count)) {
+      break;
     }
+    ++i;
   }
 }
 
@@ -4556,8 +4820,9 @@ static void ccso_compute_rec_extrema_lfmt(
   ctx->rec_max = hi;
 }
 
-/* Derive the look-up table for a color component */
-static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
+/* Derive the look-up table for a color component using a plane-private
+   context. Final mode-info commit is deferred to the caller. */
+static void derive_ccso_filter(AV2_COMP *cpi, CcsoCtx *ctx, const int plane,
                                const uint16_t *org_uv,
                                const uint16_t *ext_rec_y,
                                const uint16_t *rec_uv, int rdmult,
@@ -4570,7 +4835,6 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
   const int ss_x = xd->plane[plane].subsampling_x;
   const int ss_y = xd->plane[plane].subsampling_y;
   const int ccso_blk_size = get_ccso_unit_size_log2_adaptive_tile(cm);
-  cm->ccso_info.ccso_blk_size = ccso_blk_size;
   const int log2_filter_unit_size_y = ccso_blk_size - ss_y;
   const int log2_filter_unit_size_x = ccso_blk_size - ss_x;
   const int log2_proc_unit_size =
@@ -4615,16 +4879,7 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
     check_ccso = 1;
   }
 
-  if (cpi->unfiltered_dist_block == NULL ||
-      stats_stride > cpi->unfiltered_dist_block_alloc_sb_count) {
-    avm_free(cpi->unfiltered_dist_block);
-    CHECK_MEM_ERROR(cm, cpi->unfiltered_dist_block,
-                    avm_malloc(stats_stride *
-                               sizeof(*cpi->unfiltered_dist_block)));
-    cpi->unfiltered_dist_block_alloc_sb_count = stats_stride;
-  }
   // alloc ccso search context
-  CcsoCtx *ctx = &cpi->ccso_ctx;
   ccso_ctx_reset(ctx);
   av2_ccso_alloc_search_buffers(cm, ctx, ccso_stride,
                                 xd->plane[AVM_PLANE_Y].dst.height, sb_count);
@@ -4632,14 +4887,15 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
   // init ccso search context
   // With one thread, or with the multi-threaded search switched off, the
   // passes run on the calling thread.
+  // Row-parallel row passes that are not handled by AV2_LFMT always run
+  // inline so plane-parallel searches never reuse the tile worker pool.
   ctx->workers = cpi->mt_info.workers;
-  ctx->num_workers =
-      cpi->sf.lpf_sf.enable_ccso_mt ? AVMMAX(cpi->mt_info.num_workers, 1) : 1;
+  ctx->num_workers = 1;
   CcsoCtxCommon *ccso_cm = &ctx->ccso_cm;
   ccso_cm->org_uv = org_uv;
   ccso_cm->ext_rec_y = ext_rec_y;
   ccso_cm->rec_uv = rec_uv;
-  ccso_cm->unfiltered_dist_block = cpi->unfiltered_dist_block;
+  ccso_cm->unfiltered_dist_block = ctx->unfiltered_dist_block;
   ccso_cm->plane = plane;
   ccso_cm->rdmult = rdmult;
   ccso_cm->ccso_blk_size = ccso_blk_size;
@@ -4676,14 +4932,14 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
 
   uint64_t unfiltered_dist_frame;
   ccso_compute_unfiltered_dist_lfmt(cm, ctx, xd, rec_uv,
-                                    cpi->unfiltered_dist_block,
+                                    ctx->unfiltered_dist_block,
                                     &unfiltered_dist_frame);
   for (int fb = sb_count; fb < stats_stride; ++fb) {
-    cpi->unfiltered_dist_block[fb] = 0;
+    ctx->unfiltered_dist_block[fb] = 0;
   }
   unfiltered_dist_frame =
       ROUND_POWER_OF_TWO(unfiltered_dist_frame, (xd->bd - 8) * 2);
-  const uint64_t best_unfiltered_cost = adjust_unfiltered_plane_rdcost(
+  uint64_t best_unfiltered_cost = adjust_unfiltered_plane_rdcost(
       RDCOST(rdmult, av2_cost_literal(1), unfiltered_dist_frame * 16),
       cpi->sf.lc_sf.skip_plane_ccso);
 
@@ -4693,14 +4949,13 @@ static void derive_ccso_filter(AV2_COMP *cpi, const int plane,
   ctx->last_class_stats_folded = false;
   CCSO_PROF_START(ps);
   ccso_param_search(
-      cm, ctx, xd, best_unfiltered_cost,
+      cpi, cm, ctx, xd, best_unfiltered_cost,
       plane == AVM_PLANE_Y
           ? cpi->sf.lpf_sf.ccso_terminate_search_luma_pass_count
           : cpi->sf.lpf_sf.ccso_terminate_search_chroma_pass_count);
   CCSO_PROF_END(ps, param_search_us);
 
-  finalize_ccso_plane(cm, ctx, td,
-                      best_unfiltered_cost < ctx->final.filtered_cost);
+  ctx->disable_ccso = best_unfiltered_cost < ctx->final.filtered_cost;
 }
 
 typedef struct {
@@ -4841,6 +5096,65 @@ void av2_ccso_apply_frame_lfmt(AV2_COMP *cpi, YV12_BUFFER_CONFIG *frame,
   q.jobs = NULL;
 }
 
+static int ccso_plane_sb_count(const AV2_COMMON *const cm,
+                               const MACROBLOCKD *const xd, int plane) {
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int ccso_blk_size = get_ccso_unit_size_log2_adaptive_tile(cm);
+  const int ss_x = xd->plane[plane].subsampling_x;
+  const int ss_y = xd->plane[plane].subsampling_y;
+  const int log2_fu_y = ccso_blk_size - ss_y;
+  const int log2_fu_x = ccso_blk_size - ss_x;
+  const int ccso_nvfb =
+      ((mi_params->mi_rows >> ss_y) + (1 << log2_fu_y >> 2) - 1) /
+      (1 << log2_fu_y >> 2);
+  const int ccso_nhfb =
+      ((mi_params->mi_cols >> ss_x) + (1 << log2_fu_x >> 2) - 1) /
+      (1 << log2_fu_x >> 2);
+  return ccso_nvfb * ccso_nhfb;
+}
+
+static CcsoCtx *ccso_get_plane_ctx(AV2_COMP *cpi, int plane) {
+  if (plane == AVM_PLANE_Y) return &cpi->ccso_ctx;
+  if (cpi->ccso_extra_ctx[plane] == NULL) {
+    cpi->ccso_extra_ctx[plane] =
+        (CcsoCtx *)avm_calloc(1, sizeof(CcsoCtx));
+  }
+  return cpi->ccso_extra_ctx[plane];
+}
+
+typedef struct CcsoPlaneTask {
+  AV2_COMP *cpi;
+  AV2_COMMON *cm;
+  MACROBLOCKD *xd;
+  CcsoCtx *ctx;
+  int plane;
+  const uint16_t *org_uv;
+  const uint16_t *ext_rec_y;
+  const uint16_t *rec_uv;
+  int rdmult;
+  bool error_resilient_frame_seen;
+  CcsoProf prof;
+} CcsoPlaneTask;
+
+static void ccso_plane_task_run(CcsoPlaneTask *const task) {
+  memset(&task->prof, 0, sizeof(task->prof));
+  CcsoProf *const prev = g_ccso_prof_tls;
+  g_ccso_prof_tls = &task->prof;
+  derive_ccso_filter(task->cpi, task->ctx, task->plane, task->org_uv,
+                     task->ext_rec_y, task->rec_uv, task->rdmult,
+                     task->error_resilient_frame_seen);
+  g_ccso_prof_tls = prev;
+}
+
+static int ccso_plane_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  ccso_plane_task_run((CcsoPlaneTask *)arg1);
+  return 1;
+}
+
 /* Derive the look-up table for a frame */
 void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
                      uint16_t *rec_uv[MAX_MB_PLANE],
@@ -4850,11 +5164,9 @@ void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
   ThreadData *td = &cpi->td;
   MACROBLOCKD *const xd = &td->mb.e_mbd;
   const int num_planes = av2_num_planes(cm);
-  cpi->ccso_ctx.lfmt_threads_req = av2_lfmt_num_workers(cpi);
-  cpi->ccso_ctx.lfmt_workers =
-      av2_lfmt_pool_get(cpi, cpi->ccso_ctx.lfmt_threads_req);
   const int rdmult_weight = clamp(cm->quant_params.base_qindex >> 3, 1, 37);
   const int rdmult = td->mb.rdmult;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
 
   cm->ccso_info.ccso_frame_flag = false;
   for (int plane = AVM_PLANE_Y; plane < num_planes; ++plane) {
@@ -4863,19 +5175,119 @@ void av2_ccso_search(struct AV2_COMP *cpi, const uint16_t *ext_rec_y,
     cm->ccso_info.sb_reuse_ccso[plane] = false;
     cm->ccso_info.reuse_ccso[plane] = false;
   }
+  if ((int64_t)rdmult * rdmult_weight >= INT_MAX) return;
+  av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
+                       NULL);
+  cm->ccso_info.ccso_blk_size = get_ccso_unit_size_log2_adaptive_tile(cm);
 
-  if ((int64_t)rdmult * rdmult_weight < INT_MAX) {
-    av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
-                         NULL);
-    for (int plane = num_planes - 1; plane >= AVM_PLANE_Y; --plane) {
-      // Apply Parseval resized-area rdmult scaling to chroma CCSO search only
-      // (luma CCSO keeps baseline rdmult).
+  CcsoCtx *plane_ctx[MAX_MB_PLANE] = { NULL, NULL, NULL };
+  int have_extra = 1;
+  if (num_planes > 1) {
+    for (int plane = 1; plane < num_planes; ++plane) {
+      plane_ctx[plane] = ccso_get_plane_ctx(cpi, plane);
+      if (plane_ctx[plane] == NULL) have_extra = 0;
+    }
+  }
+  plane_ctx[AVM_PLANE_Y] = &cpi->ccso_ctx;
+  const int parallel_planes =
+      num_planes > 1 && have_extra && mt_info->workers != NULL &&
+      mt_info->num_workers >= num_planes - 1;
+
+  if (parallel_planes) {
+    const int y_width = xd->plane[AVM_PLANE_Y].dst.width;
+    const int y_height = xd->plane[AVM_PLANE_Y].dst.height;
+    for (int plane = 0; plane < num_planes; ++plane) {
+      CcsoCtx *const ctx = plane_ctx[plane];
+      ccso_ctx_reset(ctx);
+      const int sb_count = ccso_plane_sb_count(cm, xd, plane);
+      av2_ccso_alloc_search_buffers(cm, ctx, y_width, y_height, sb_count);
+    }
+    const int outer_tasks = num_planes - 1;
+    av2_lfmt_track_runnable_workers(outer_tasks);
+    const int lfmt_threads = av2_lfmt_num_workers(cpi);
+    AVxWorker *const lfmt_workers =
+        lfmt_threads > 1 ? av2_lfmt_pool_get(cpi, lfmt_threads) : NULL;
+    plane_ctx[AVM_PLANE_Y]->lfmt_threads_req = lfmt_threads;
+    plane_ctx[AVM_PLANE_Y]->lfmt_workers = lfmt_workers;
+    for (int plane = 1; plane < num_planes; ++plane) {
+      plane_ctx[plane]->lfmt_threads_req = 0;
+      plane_ctx[plane]->lfmt_workers = NULL;
+    }
+    const int spare_workers = mt_info->num_workers - outer_tasks;
+    for (int plane = 0; plane < num_planes; ++plane) {
+      plane_ctx[plane]->spec_enabled = 0;
+      plane_ctx[plane]->spec_num_workers = 0;
+      plane_ctx[plane]->spec_workers = NULL;
+    }
+    if (spare_workers > 0) {
+      plane_ctx[AVM_PLANE_Y]->spec_enabled = 1;
+      plane_ctx[AVM_PLANE_Y]->spec_num_workers = 1;
+      plane_ctx[AVM_PLANE_Y]->spec_workers =
+          &mt_info->workers[outer_tasks];
+    }
+    CcsoPlaneTask tasks[MAX_MB_PLANE];
+    memset(tasks, 0, sizeof(tasks));
+    for (int plane = 0; plane < num_planes; ++plane) {
       int rdmult_plane = (plane == AVM_PLANE_Y) ? rdmult : ((rdmult * 7) >> 3);
       rdmult_plane =
           av2_scale_resized_lpf_rdmult(cpi, rdmult_plane, plane != AVM_PLANE_Y);
-      derive_ccso_filter(cpi, plane, org_uv[plane], ext_rec_y, rec_uv[plane],
-                         rdmult_plane, error_resilient_frame_seen);
+      CcsoPlaneTask *const t = &tasks[plane];
+      t->cpi = cpi;
+      t->cm = cm;
+      t->xd = xd;
+      t->ctx = plane_ctx[plane];
+      t->plane = plane;
+      t->org_uv = org_uv[plane];
+      t->ext_rec_y = ext_rec_y;
+      t->rec_uv = rec_uv[plane];
+      t->rdmult = rdmult_plane;
+      t->error_resilient_frame_seen = error_resilient_frame_seen;
+    }
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int plane = 1; plane < num_planes; ++plane) {
+      AVxWorker *const worker = &mt_info->workers[plane - 1];
+      worker->hook = ccso_plane_worker_hook;
+      worker->data1 = &tasks[plane];
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    ccso_plane_task_run(&tasks[AVM_PLANE_Y]);
+    int had_error = 0;
+    for (int plane = 1; plane < num_planes; ++plane) {
+      had_error |= !winterface->sync(&mt_info->workers[plane - 1]);
+    }
+    av2_lfmt_track_runnable_workers(-outer_tasks);
+    for (int plane = 0; plane < num_planes; ++plane) {
+      ccso_prof_merge(&g_ccso_prof_master, &tasks[plane].prof);
+    }
+    if (had_error) {
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "CCSO plane search worker failed");
+    }
+    for (int plane = num_planes - 1; plane >= AVM_PLANE_Y; --plane) {
+      CcsoCtx *const ctx = plane_ctx[plane];
+      finalize_ccso_plane(cm, ctx, td, ctx->disable_ccso);
       cm->ccso_info.ccso_frame_flag |= cm->ccso_info.ccso_enable[plane];
     }
+    return;
+  }
+
+  // Sequential fallback when there are not enough workers for independent
+  // planes; still uses the deferred-finalize context path.
+  CcsoCtx *const ctx = &cpi->ccso_ctx;
+  ctx->lfmt_threads_req = av2_lfmt_num_workers(cpi);
+  ctx->lfmt_workers =
+      av2_lfmt_pool_get(cpi, ctx->lfmt_threads_req);
+  ctx->spec_enabled = mt_info->workers != NULL && mt_info->num_workers > 0;
+  ctx->spec_num_workers = ctx->spec_enabled ? 1 : 0;
+  ctx->spec_workers = ctx->spec_enabled ? &mt_info->workers[0] : NULL;
+  for (int plane = num_planes - 1; plane >= AVM_PLANE_Y; --plane) {
+    int rdmult_plane = (plane == AVM_PLANE_Y) ? rdmult : ((rdmult * 7) >> 3);
+    rdmult_plane =
+        av2_scale_resized_lpf_rdmult(cpi, rdmult_plane, plane != AVM_PLANE_Y);
+    derive_ccso_filter(cpi, ctx, plane, org_uv[plane], ext_rec_y,
+                       rec_uv[plane], rdmult_plane, error_resilient_frame_seen);
+    finalize_ccso_plane(cm, ctx, td, ctx->disable_ccso);
+    cm->ccso_info.ccso_frame_flag |= cm->ccso_info.ccso_enable[plane];
   }
 }

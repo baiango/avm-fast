@@ -28,6 +28,7 @@ static INLINE uint64_t adjust_unfiltered_plane_rdcost(uint64_t rd,
 }
 
 #define CCSO_MAX_ITERATIONS 15
+#define CCSO_MAX_SPEC_LANES 2
 
 // Number of (d0, d1, band) combinations spanned by total_class_err/cnt.
 #define CCSO_CLASS_STATS_ENTRIES \
@@ -110,6 +111,9 @@ typedef struct {
   bool precomputed_class_from_alt;
   bool alt_pending;
   uint64_t last_best_cost;
+  // Set by derive_ccso_filter for deferred controller-side finalization.
+  int disable_ccso;
+  volatile int cancel_search;
   // Key of the edge_clf 0 class statistics currently held in reuse_total_class_*.
   int last_class_stats_scale_idx;
   int last_class_stats_ext_filter_support;
@@ -179,6 +183,12 @@ typedef struct {
   // AV2_LFMT worker pool (persistent across frames/planes).
   int lfmt_nthreads;
   AVxWorker *lfmt_workers;
+  // Optional speculative candidate worker slice for ccso_param_search.
+  AVxWorker *spec_workers;
+  int spec_num_workers;
+  int spec_enabled;
+  uint64_t *unfiltered_dist_block;
+  int unfiltered_dist_block_alloc_sb_count;
 } CcsoCtx;
 
 void av2_ccso_ctx_free(struct AV2_COMP *cpi);

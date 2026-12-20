@@ -6896,6 +6896,119 @@ static void avm_band_search(AV2_COMP *cpi, AV2_COMMON *cm, MACROBLOCKD *xd) {
   }
 }
 
+typedef struct CcsoGuideCtx {
+  const YV12_BUFFER_CONFIG *frame;
+  uint16_t *ext_rec_y;
+  int ext_stride;
+  int width;
+  int height;
+  int nbands;
+  int next_band;
+} CcsoGuideCtx;
+
+static int ccso_guide_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  CcsoGuideCtx *const ctx = (CcsoGuideCtx *)arg1;
+  const int pad = CCSO_PADDING_SIZE;
+  for (;;) {
+    const int band =
+        __atomic_fetch_add(&ctx->next_band, 1, __ATOMIC_RELAXED);
+    if (band >= ctx->nbands) break;
+    const int y0 = (band * ctx->height) / ctx->nbands;
+    const int y1 = ((band + 1) * ctx->height) / ctx->nbands;
+    for (int y = y0; y < y1; ++y) {
+      const uint16_t *const src_row =
+          ctx->frame->y_buffer + (size_t)y * ctx->frame->y_stride;
+      uint16_t *const dst_row =
+          ctx->ext_rec_y + (size_t)(pad + y) * ctx->ext_stride + pad;
+      av2_copy_array(dst_row, src_row, ctx->width);
+      avm_memset16(dst_row - pad, dst_row[0], pad);
+      avm_memset16(dst_row + ctx->width, dst_row[ctx->width - 1], pad);
+    }
+    if (y0 == 0 && ctx->height > 0) {
+      const uint16_t *const first =
+          ctx->ext_rec_y + (size_t)pad * ctx->ext_stride;
+      for (int r = 0; r < pad; ++r) {
+        memcpy(ctx->ext_rec_y + (size_t)r * ctx->ext_stride, first,
+               (size_t)ctx->ext_stride * sizeof(uint16_t));
+      }
+    }
+    if (y1 == ctx->height && ctx->height > 0) {
+      const uint16_t *const last =
+          ctx->ext_rec_y + (size_t)(pad + ctx->height - 1) * ctx->ext_stride;
+      uint16_t *const dst = ctx->ext_rec_y +
+                            (size_t)(pad + ctx->height) * ctx->ext_stride;
+      for (int r = 0; r < pad; ++r) {
+        memcpy(dst + (size_t)r * ctx->ext_stride, last,
+               (size_t)ctx->ext_stride * sizeof(uint16_t));
+      }
+    }
+  }
+  return 1;
+}
+
+typedef struct CcsoGuideRun {
+  CcsoGuideCtx ctx;
+  int num_workers;
+  int launched;
+} CcsoGuideRun;
+
+static void ccso_guide_start(CcsoGuideRun *run, AV2_COMP *cpi,
+                             const YV12_BUFFER_CONFIG *frame,
+                             uint16_t *ext_rec_y) {
+  memset(run, 0, sizeof(*run));
+  const int pad = CCSO_PADDING_SIZE;
+  const int width = frame->y_width;
+  const int height = frame->y_height;
+  if (width <= 0 || height <= 0) return;
+  run->ctx.frame = frame;
+  run->ctx.ext_rec_y = ext_rec_y;
+  run->ctx.ext_stride = width + (pad << 1);
+  run->ctx.width = width;
+  run->ctx.height = height;
+  run->ctx.next_band = 0;
+  const MultiThreadInfo *const mt_info = &cpi->mt_info;
+  int workers_to_use =
+      (mt_info->workers != NULL && mt_info->num_workers > 0)
+          ? AVMMIN(mt_info->num_workers, MAX_NUM_THREADS)
+          : 0;
+  if (workers_to_use > height) workers_to_use = height;
+  run->ctx.nbands = AVMMAX(1, AVMMIN(height, workers_to_use * 2));
+  if (workers_to_use > run->ctx.nbands) workers_to_use = run->ctx.nbands;
+  run->num_workers = workers_to_use;
+  if (workers_to_use > 0) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    for (int i = 0; i < workers_to_use; ++i) {
+      AVxWorker *const worker = &mt_info->workers[i];
+      worker->hook = ccso_guide_worker_hook;
+      worker->data1 = &run->ctx;
+      worker->data2 = NULL;
+      winterface->launch(worker);
+    }
+    run->launched = 1;
+  } else {
+    ccso_guide_worker_hook(&run->ctx, NULL);
+  }
+}
+
+static void ccso_guide_finish(CcsoGuideRun *run, AV2_COMP *cpi) {
+  if (!run->launched) return;
+  AVxWorker *const workers = cpi->mt_info.workers;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  int had_error = 0;
+  for (int i = 0; i < run->num_workers; ++i) {
+    had_error |= !winterface->sync(&workers[i]);
+  }
+  if (had_error) {
+    avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR,
+                       "CCSO guide extraction worker failed");
+  }
+  run->launched = 0;
+}
+
 /*!\brief Select and apply cdef filters and switchable restoration filters
  *
  * \ingroup high_level_algo
@@ -6908,9 +7021,13 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
       !cm->features.coded_lossless && !cm->bru.frame_inactive_flag &&
       !cm->bridge_frame_info.is_bridge_frame && cm->seq_params.enable_ccso;
   const int num_planes = av2_num_planes(cm);
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
 
   av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
                        NULL);
+  CcsoGuideRun guide_run;
+  int guide_pending = 0;
+  memset(&guide_run, 0, sizeof(guide_run));
   if (use_ccso) {
     const int ccso_stride = xd->plane[AVM_PLANE_Y].dst.width;
     const int ccso_height = xd->plane[AVM_PLANE_Y].dst.height;
@@ -6926,28 +7043,20 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
       cpi->ccso_ext_rec_y_size = ext_rec_y_size;
     }
     ext_rec_y = cpi->ccso_ext_rec_y;
-
-    const int pic_height = cm->cur_frame->buf.y_height;
-    const int pic_width = cm->cur_frame->buf.y_width;
-    const int dst_stride = cm->cur_frame->buf.y_stride;
-    uint16_t *rec_y = cm->cur_frame->buf.y_buffer;
-    uint16_t *ext_rec_y_row =
-        ext_rec_y + CCSO_PADDING_SIZE + (CCSO_PADDING_SIZE * ccso_stride_ext);
-
-    for (int r = 0; r < pic_height; ++r) {
-      av2_copy_array(ext_rec_y_row, rec_y, pic_width);
-      ext_rec_y_row += ccso_stride_ext;
-      rec_y += dst_stride;
+    const int lfmt_threads = av2_lfmt_num_workers(cpi);
+    const int can_overlap = use_cdef && lfmt_threads > 1;
+    ccso_guide_start(&guide_run, cpi, &cm->cur_frame->buf, ext_rec_y);
+    if (can_overlap && guide_run.launched) {
+      guide_pending = 1;
+    } else {
+      ccso_guide_finish(&guide_run, cpi);
     }
-    extend_ccso_border(&cm->cur_frame->buf, ext_rec_y, CCSO_PADDING_SIZE);
   }
 
   use_gdf = (use_gdf & is_allow_gdf(cm));
   if (!use_gdf) {
     cm->gdf_info.gdf_mode = 0;
   }
-
-  MultiThreadInfo *const mt_info = &cpi->mt_info;
   const int num_workers = mt_info->num_workers;
   // Threads for the CDEF search and filtering, and for the CCSO filtering.
   const int cdef_num_workers = cpi->sf.lpf_sf.enable_cdef_mt ? num_workers : 1;
@@ -6969,6 +7078,12 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
                     cpi->sf.lpf_sf.cdef_pick_method, cpi->td.mb.rdmult,
                     cpi->sf.lc_sf.bias_against_cdef, mt_info->workers,
                     cdef_num_workers);
+    if (guide_pending) {
+      // CDEF analysis only reads the reconstruction; fence the guide reader
+      // before CDEF application can overwrite pixels.
+      ccso_guide_finish(&guide_run, cpi);
+      guide_pending = 0;
+    }
 
     // Apply the filter
     if (cm->cdef_info.cdef_frame_enable) {
@@ -6985,8 +7100,10 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
           extern void av2_cdef_frame_apply_mt_enc(AV2_COMMON * cm,
                                                   MACROBLOCKD * xd,
                                                   AVxWorker * workers,
-                                                  int num_threads);
-          av2_cdef_frame_apply_mt_enc(cm, xd, lfmt_workers, lfmt_threads);
+                                                  int num_threads,
+                                                  AV2CdefSync * cdef_sync);
+          av2_cdef_frame_apply_mt_enc(cm, xd, lfmt_workers, lfmt_threads,
+                                      &mt_info->cdef_sync);
         } else {
           av2_cdef_frame(&cm->cur_frame->buf, cm, xd, av2_cdef_init_fb_row);
         }
@@ -7013,6 +7130,10 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
   }
 
   if (use_ccso) {
+    if (guide_pending) {
+      ccso_guide_finish(&guide_run, cpi);
+      guide_pending = 0;
+    }
     av2_setup_dst_planes(xd->plane, &cm->cur_frame->buf, 0, 0, 0, num_planes,
                          NULL);
 
@@ -7102,6 +7223,61 @@ static void cdef_restoration_frame(AV2_COMP *cpi, AV2_COMMON *cm,
 }
 
 // Reconstruct the QP state that the decoder will derive from the bitstream.
+// The tile-local superblock recurrence is short and ordered, while writing the
+// effective quantizers into every leaf MBMI touches the whole grid. Record the
+// per-SB recurrence result in a first pass, then fan the leaf propagation out
+// over the shared loop-filter worker pool. Partition trees never cross SB
+// boundaries, so each SB owns disjoint MB_MODE_INFO leaves.
+typedef struct SyncDeltaQSb {
+  int mi_row;
+  int mi_col;
+  int row_end;
+  int col_end;
+  int base_qindex;
+} SyncDeltaQSb;
+
+typedef struct SyncDeltaQJob {
+  const SyncDeltaQSb *sbs;
+  int num_sbs;
+  int next_sb;
+  AV2_COMMON *cm;
+} SyncDeltaQJob;
+
+static void sync_delta_q_leaf_sb(const AV2_COMMON *const cm,
+                                 const SyncDeltaQSb *const sb) {
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  for (int leaf_row = sb->mi_row; leaf_row < sb->row_end; ++leaf_row) {
+    for (int leaf_col = sb->mi_col; leaf_col < sb->col_end; ++leaf_col) {
+      MB_MODE_INFO *const leaf_mbmi =
+          mi_params->mi_grid_base[leaf_row * mi_params->mi_stride + leaf_col];
+      if (leaf_mbmi == NULL) continue;
+      const int seg_qindex =
+          av2_get_qindex(&cm->seg, leaf_mbmi->segment_id, sb->base_qindex,
+                         cm->seq_params.bit_depth);
+      get_qindex_with_offsets(cm, seg_qindex, leaf_mbmi->final_qindex_dc,
+                              leaf_mbmi->final_qindex_ac);
+    }
+  }
+}
+
+static int sync_delta_q_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+  SyncDeltaQJob *const job = (SyncDeltaQJob *)arg1;
+  const int chunk = 2;
+  for (;;) {
+    const int begin = __atomic_fetch_add(&job->next_sb, chunk, __ATOMIC_RELAXED);
+    if (begin >= job->num_sbs) break;
+    const int end = AVMMIN(begin + chunk, job->num_sbs);
+    for (int i = begin; i < end; ++i) {
+      sync_delta_q_leaf_sb(job->cm, &job->sbs[i]);
+    }
+  }
+  return 1;
+}
+
 static void sync_delta_q_for_loop_filter(AV2_COMP *cpi) {
   AV2_COMMON *const cm = &cpi->common;
   const DeltaQInfo *const delta_q_info = &cm->delta_q_info;
@@ -7112,6 +7288,15 @@ static void sync_delta_q_for_loop_filter(AV2_COMP *cpi) {
                              ? MAXQ_10_BITS
                              : MAXQ;
   CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int mib_size = cm->mib_size;
+  const int sb_rows = (mi_params->mi_rows + mib_size - 1) / mib_size;
+  const int sb_cols = (mi_params->mi_cols + mib_size - 1) / mib_size;
+  const int max_sbs = (sb_rows + 1) * (sb_cols + 1);
+  SyncDeltaQSb *sbs = NULL;
+  if (max_sbs > 0) {
+    CHECK_MEM_ERROR(cm, sbs, avm_malloc((size_t)max_sbs * sizeof(*sbs)));
+  }
+  int num_sbs = 0;
 
   for (int tile_row = 0; tile_row < cm->tiles.rows; ++tile_row) {
     TileInfo tile_info;
@@ -7121,9 +7306,9 @@ static void sync_delta_q_for_loop_filter(AV2_COMP *cpi) {
       int current_base_qindex = cm->quant_params.base_qindex;
 
       for (int mi_row = tile_info.mi_row_start; mi_row < tile_info.mi_row_end;
-           mi_row += cm->mib_size) {
+           mi_row += mib_size) {
         for (int mi_col = tile_info.mi_col_start; mi_col < tile_info.mi_col_end;
-             mi_col += cm->mib_size) {
+             mi_col += mib_size) {
           const int mi_index = mi_row * mi_params->mi_stride + mi_col;
           MB_MODE_INFO *const mbmi = mi_params->mi_grid_base[mi_index];
           if (mbmi == NULL) continue;
@@ -7131,8 +7316,8 @@ static void sync_delta_q_for_loop_filter(AV2_COMP *cpi) {
           const BLOCK_SIZE bsize = mbmi->sb_type[PLANE_TYPE_Y];
           const int skip = mbmi->skip_txfm[0];
           const int super_block_upper_left =
-              ((mi_row & (cm->mib_size - 1)) == 0) &&
-              ((mi_col & (cm->mib_size - 1)) == 0);
+              ((mi_row & (mib_size - 1)) == 0) &&
+              ((mi_col & (mib_size - 1)) == 0);
           // Delta-q syntax is written only by the upper-left leaf of an SB. A
           // full-SB skip does not signal delta-q, so the decoder keeps the
           // previous current_base_qindex for that SB.
@@ -7149,34 +7334,46 @@ static void sync_delta_q_for_loop_filter(AV2_COMP *cpi) {
                       1, max_qindex);
           }
 
-          /*
-           * The first leaf at the SB origin carries the delta-q syntax, but
-           * loop filtering visits every leaf MBMI. Apply the same effective
-           * base qindex to all leaf MBMIs in this SB; segmentation offsets
-           * remain per leaf.
-           */
-          const int sb_mi_row_end =
-              AVMMIN(mi_row + cm->mib_size, tile_info.mi_row_end);
-          const int sb_mi_col_end =
-              AVMMIN(mi_col + cm->mib_size, tile_info.mi_col_end);
-          for (int leaf_row = mi_row; leaf_row < sb_mi_row_end; ++leaf_row) {
-            for (int leaf_col = mi_col; leaf_col < sb_mi_col_end; ++leaf_col) {
-              MB_MODE_INFO *const leaf_mbmi =
-                  mi_params->mi_grid_base[leaf_row * mi_params->mi_stride +
-                                          leaf_col];
-              if (leaf_mbmi == NULL) continue;
-              const int seg_qindex =
-                  av2_get_qindex(&cm->seg, leaf_mbmi->segment_id,
-                                 current_base_qindex, cm->seq_params.bit_depth);
-              get_qindex_with_offsets(cm, seg_qindex,
-                                      leaf_mbmi->final_qindex_dc,
-                                      leaf_mbmi->final_qindex_ac);
-            }
-          }
+          SyncDeltaQSb *const rec = &sbs[num_sbs++];
+          rec->mi_row = mi_row;
+          rec->mi_col = mi_col;
+          rec->row_end = AVMMIN(mi_row + mib_size, tile_info.mi_row_end);
+          rec->col_end = AVMMIN(mi_col + mib_size, tile_info.mi_col_end);
+          rec->base_qindex = current_base_qindex;
         }
       }
     }
   }
+
+  if (num_sbs > 0) {
+    SyncDeltaQJob job;
+    job.sbs = sbs;
+    job.num_sbs = num_sbs;
+    job.next_sb = 0;
+    job.cm = cm;
+    const int lfmt_threads = av2_lfmt_num_workers(cpi);
+    int lanes = AVMMIN(lfmt_threads, (num_sbs + 1) / 2);
+    AVxWorker *workers = lanes > 1 ? av2_lfmt_pool_get(cpi, lanes) : NULL;
+    if (workers != NULL && lanes > 1) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      for (int i = 1; i < lanes; ++i) {
+        AVxWorker *const worker = &workers[i - 1];
+        worker->hook = sync_delta_q_worker_hook;
+        worker->data1 = &job;
+        worker->data2 = NULL;
+        winterface->launch(worker);
+      }
+      sync_delta_q_worker_hook(&job, NULL);
+      for (int i = 1; i < lanes; ++i) {
+        if (!winterface->sync(&workers[i - 1])) {
+          assert(0 && "AV2_LFMT delta-q worker failed");
+        }
+      }
+    } else {
+      sync_delta_q_worker_hook(&job, NULL);
+    }
+  }
+  avm_free(sbs);
 }
 
 /*!\brief Select and apply in-loop deblocking filters, cdef filters, and

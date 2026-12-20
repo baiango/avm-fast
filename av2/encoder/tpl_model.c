@@ -46,7 +46,21 @@ void *av2_tpl_group_begin(AV2_COMP *cpi);
 int av2_tpl_group_dispatch_dispenser(AV2_COMP *cpi, void *handle);
 int av2_tpl_group_dispatch_aux(AV2_COMP *cpi, void *handle, AVxWorkerHook hook,
                                void *job);
+int av2_tpl_group_dispatch_aux_width(AV2_COMP *cpi, void *handle,
+                                     AVxWorkerHook hook, void *job,
+                                     int num_workers);
+void av2_tpl_group_refresh_workers(AV2_COMP *cpi, void *handle);
 void av2_tpl_group_end(AV2_COMP *cpi, void *handle);
+void av2_tpl_run_batch_mt(AV2_COMP *cpi, AVxWorkerHook hook, void *job,
+                          int num_workers);
+void av2_tpl_sync_reset(AV2TplRowMultiThreadSync *tpl_sync);
+void av2_tpl_alloc(AV2TplRowMultiThreadSync *tpl_sync, AV2_COMMON *cm,
+                   int mb_rows);
+#define TPL_MIN_BLOCKS_PER_WORKER 32
+int av2_tpl_claim_row(AV2TplRowMultiThreadSync *tpl_sync, int mi_rows,
+                      int mi_height);
+int av2_tpl_row_sync_ready(AV2TplRowMultiThreadSync *tpl_sync, int r, int c);
+int av2_tpl_dispense_batch_hook(void *arg1, void *arg2);
 
 static AVM_INLINE void get_quantize_error(const MACROBLOCK *x, int plane,
                                           const tran_low_t *coeff,
@@ -358,18 +372,203 @@ static int is_alike_mv(int_mv candidate_mv, center_mv_t *center_mvs,
   return 0;
 }
 
+#define TPL_REF_TASK_CAP (INTER_REFS_PER_FRAME * MAX_NUM_THREADS * 2)
+
+// Independent per-reference TPL estimation task. The descriptor captures all
+// immutable source/reference/neighbor state needed by a helper lane; results
+// are committed to the owning row only after the row selects the winner.
+typedef struct TplRefTask {
+  int state;  // 0 free, 1 pending, 2 claimed, 3 done
+  int mi_row;
+  int mi_col;
+  BLOCK_SIZE bsize;
+  TX_SIZE tx_size;
+  int rf_idx;
+  int bitdepth;
+  int keep_zero_center;
+  int refmv_count;
+  center_mv_t center_mvs[4];
+  const YV12_BUFFER_CONFIG *ref_frame_ptr;
+  const struct scale_factors *sf;
+  const uint16_t *src_mb_buffer;
+  int src_stride;
+  int_mv best_mv;
+  int64_t inter_cost;
+  int64_t pred_error;
+  int ran;
+} TplRefTask;
+
+static void tpl_ref_task_run(AV2_COMP *cpi, ThreadData *td, TplRefTask *task) {
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const CommonModeInfoParams *const mi_params = &cpi->common.mi_params;
+  const BLOCK_SIZE bsize = task->bsize;
+  const int bw = 4 << mi_size_wide_log2[bsize];
+  const int bh = 4 << mi_size_high_log2[bsize];
+  const int mi_height = mi_size_high[bsize];
+  const int mi_width = mi_size_wide[bsize];
+  const InterpFilter kernel = EIGHTTAP_REGULAR;
+
+  const FullMvLimits saved_mv_limits = x->mv_limits;
+  const struct buf_2d saved_src = x->plane[0].src;
+  const struct buf_2d saved_pre = xd->plane[0].pre[0];
+  MB_MODE_INFO **const saved_mi = xd->mi;
+  const struct scale_factors *const saved_sf =
+      xd->block_ref_scale_factors[0];
+  const int saved_left_edge = xd->mb_to_left_edge;
+  const int saved_right_edge = xd->mb_to_right_edge;
+  const int saved_top_edge = xd->mb_to_top_edge;
+  const int saved_bottom_edge = xd->mb_to_bottom_edge;
+
+  MB_MODE_INFO mbmi;
+  memset(&mbmi, 0, sizeof(mbmi));
+  MB_MODE_INFO *mbmi_ptr = &mbmi;
+  xd->mi = &mbmi_ptr;
+  mbmi.sb_type[0] = bsize;
+  mbmi.sb_type[1] = bsize;
+  mbmi.mode = NEWMV;
+  mbmi.use_amvd = 0;
+  mbmi.ref_frame[0] = INTRA_FRAME;
+  mbmi.ref_frame[1] = NONE_FRAME;
+
+  x->plane[0].src.buf = (uint16_t *)task->src_mb_buffer;
+  x->plane[0].src.stride = task->src_stride;
+  av2_set_mv_row_limits(mi_params, &x->mv_limits,
+                        task->mi_row, mi_height, cpi->tpl_data.border_in_pixels);
+  av2_set_mv_col_limits(mi_params, &x->mv_limits,
+                        task->mi_col, mi_width, cpi->tpl_data.border_in_pixels);
+  xd->block_ref_scale_factors[0] = (struct scale_factors *)task->sf;
+  xd->mb_to_left_edge = -GET_MV_SUBPEL(task->mi_col * MI_SIZE);
+  xd->mb_to_right_edge =
+      GET_MV_SUBPEL((mi_params->mi_cols - mi_width - task->mi_col) * MI_SIZE);
+  xd->mb_to_top_edge = -GET_MV_SUBPEL(task->mi_row * MI_SIZE);
+  xd->mb_to_bottom_edge =
+      GET_MV_SUBPEL((mi_params->mi_rows - mi_height - task->mi_row) * MI_SIZE);
+
+  const YV12_BUFFER_CONFIG *const ref_frame_ptr = task->ref_frame_ptr;
+  const int ref_mb_offset = task->mi_row * MI_SIZE * ref_frame_ptr->y_stride +
+                            task->mi_col * MI_SIZE;
+  uint16_t *const ref_mb = ref_frame_ptr->y_buffer + ref_mb_offset;
+  const int ref_stride = ref_frame_ptr->y_stride;
+
+  int_mv best_rfidx_mv = { 0 };
+  uint32_t bestsme = UINT32_MAX;
+  if (task->keep_zero_center && task->refmv_count == 1) {
+    best_rfidx_mv = task->center_mvs[0].mv;
+  } else {
+    for (int idx = 0; idx < task->refmv_count; ++idx) {
+      int_mv this_mv;
+      const uint32_t thissme = motion_estimation(
+          cpi, x, (uint16_t *)task->src_mb_buffer, ref_mb, task->src_stride,
+          ref_stride, bsize, task->center_mvs[idx].mv.as_mv, &this_mv);
+      if (thissme < bestsme) {
+        bestsme = thissme;
+        best_rfidx_mv = this_mv;
+      }
+    }
+  }
+
+  struct buf_2d ref_buf = { NULL,
+                            ref_frame_ptr->y_buffer,
+                            ref_frame_ptr->y_width,
+                            ref_frame_ptr->y_height,
+                            ref_frame_ptr->y_crop_width,
+                            ref_frame_ptr->y_crop_height,
+                            ref_frame_ptr->y_stride };
+  InterPredParams inter_pred_params;
+  av2_init_inter_params(&inter_pred_params, bw, bh, task->mi_row * MI_SIZE,
+                        task->mi_col * MI_SIZE, 0, 0, task->bitdepth, 0,
+                        task->sf, &ref_buf, kernel);
+  inter_pred_params.conv_params = get_conv_params(0, 0, task->bitdepth);
+  av2_enc_build_one_inter_predictor(td->tpl_predictor, bw,
+                                    &best_rfidx_mv.as_mv, &inter_pred_params);
+  const int64_t inter_cost = tpl_get_satd_cost(
+      x, td->tpl_src_diff, bw, task->src_mb_buffer, task->src_stride,
+      td->tpl_predictor, bw, td->tpl_coeff, bw, bh, task->tx_size);
+  task->best_mv = best_rfidx_mv;
+  task->inter_cost = inter_cost;
+  task->pred_error = AVMMAX(1, inter_cost);
+  task->ran = 1;
+
+  x->mv_limits = saved_mv_limits;
+  x->plane[0].src = saved_src;
+  xd->plane[0].pre[0] = saved_pre;
+  xd->mi = saved_mi;
+  xd->block_ref_scale_factors[0] = saved_sf;
+  xd->mb_to_left_edge = saved_left_edge;
+  xd->mb_to_right_edge = saved_right_edge;
+  xd->mb_to_top_edge = saved_top_edge;
+  xd->mb_to_bottom_edge = saved_bottom_edge;
+}
+
+static int tpl_ref_task_alloc(TplParams *tpl_data) {
+  const int ticket =
+      __atomic_fetch_add(&tpl_data->ref_task_alloc, 1, __ATOMIC_RELAXED);
+  return ticket % tpl_data->ref_task_capacity;
+}
+
+static void tpl_ref_task_publish(TplParams *tpl_data, TplRefTask *task) {
+  __atomic_fetch_add(&tpl_data->ref_task_pending, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&task->state, 1, __ATOMIC_RELEASE);
+}
+
+static void tpl_ref_task_complete(AV2_COMP *cpi, ThreadData *td,
+                                  TplParams *tpl_data, TplRefTask *task) {
+  for (;;) {
+    const int state = __atomic_load_n(&task->state, __ATOMIC_ACQUIRE);
+    if (state == 3) break;
+    if (state == 1) {
+      int expected = 1;
+      if (__atomic_compare_exchange_n(&task->state, &expected, 2, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tpl_ref_task_run(cpi, td, task);
+        __atomic_store_n(&task->state, 3, __ATOMIC_RELEASE);
+        break;
+      }
+    } else if (state == 2) {
+      for (int spin = 0; spin < 128; ++spin) {
+        __asm__ __volatile__("" ::: "memory");
+      }
+    }
+  }
+  __atomic_store_n(&task->state, 0, __ATOMIC_RELEASE);
+  __atomic_fetch_sub(&tpl_data->ref_task_pending, 1, __ATOMIC_RELAXED);
+}
+
+// A lane blocked on the TPL wavefront claims a pending reference estimation.
+static int tpl_ref_steal_one(AV2_COMP *cpi, ThreadData *td) {
+  TplParams *const tpl_data = &cpi->tpl_data;
+  if (!tpl_data->ref_tasks_enabled || tpl_data->ref_tasks == NULL) return 0;
+  if (__atomic_load_n(&tpl_data->ref_task_pending, __ATOMIC_RELAXED) <= 0)
+    return 0;
+  const int capacity = tpl_data->ref_task_capacity;
+  for (int i = 0; i < capacity; ++i) {
+    TplRefTask *const task = &tpl_data->ref_tasks[i];
+    if (__atomic_load_n(&task->state, __ATOMIC_ACQUIRE) != 1) continue;
+    int expected = 1;
+    if (!__atomic_compare_exchange_n(&task->state, &expected, 2, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      continue;
+    }
+    tpl_ref_task_run(cpi, td, task);
+    __atomic_store_n(&task->state, 3, __ATOMIC_RELEASE);
+    return 1;
+  }
+  return 0;
+}
+
 static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
                                        int mi_col, BLOCK_SIZE bsize,
-                                       TX_SIZE tx_size,
-                                       TplDepStats *tpl_stats) {
+                                       TX_SIZE tx_size, TplDepStats *tpl_stats,
+                                       TplDispenseCtx *ctx) {
   AV2_COMMON *cm = &cpi->common;
   const GF_GROUP *gf_group = &cpi->gf_group;
 
   MACROBLOCKD *xd = &x->e_mbd;
   TplParams *tpl_data = &cpi->tpl_data;
-  TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_data->frame_idx];
-  const int tpl_frame_boosted =
-      is_frame_tpl_eligible(gf_group, tpl_data->frame_idx);
+  const int frame_idx = ctx->frame_idx;
+  TplDepFrame *tpl_frame = ctx->tpl_frame;
+  const int tpl_frame_boosted = is_frame_tpl_eligible(gf_group, frame_idx);
   const uint8_t block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
 
   const int bw = 4 << mi_size_wide_log2[bsize];
@@ -381,9 +580,10 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   int64_t intra_cost;
   PREDICTION_MODE best_mode = DC_PRED;
 
-  int mb_y_offset = mi_row * MI_SIZE * xd->cur_buf->y_stride + mi_col * MI_SIZE;
-  uint16_t *src_mb_buffer = xd->cur_buf->y_buffer + mb_y_offset;
-  const int src_stride = xd->cur_buf->y_stride;
+  const YV12_BUFFER_CONFIG *const cur_buf = tpl_frame->gf_picture;
+  int mb_y_offset = mi_row * MI_SIZE * cur_buf->y_stride + mi_col * MI_SIZE;
+  uint16_t *src_mb_buffer = cur_buf->y_buffer + mb_y_offset;
+  const int src_stride = cur_buf->y_stride;
 
   const int dst_mb_offset =
       mi_row * MI_SIZE * tpl_frame->rec_picture->y_stride + mi_col * MI_SIZE;
@@ -441,8 +641,32 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   const int mi_width = mi_size_wide[bsize];
   const int mi_height = mi_size_high[bsize];
-  set_mode_info_offsets(&cpi->common.mi_params, &cpi->mbmi_ext_info, x, xd,
-                        mi_row, mi_col, mi_width, mi_height);
+  // Each picture owns a private MI window; concurrent dispenser pictures can
+  // therefore visit the same grid coordinates without sharing mutable MBMI
+  // storage. Restore the lane's shared-grid views before returning so the
+  // encoding stage never observes picture-local pointers.
+  MB_MODE_INFO **const saved_xd_mi = xd->mi;
+  const int saved_mi_stride = xd->mi_stride;
+  uint8_t *const saved_tx_type_map = xd->tx_type_map;
+  const int saved_tx_type_map_stride = xd->tx_type_map_stride;
+  uint8_t *const saved_cctx_type_map = xd->cctx_type_map;
+  const int saved_cctx_type_map_stride = xd->cctx_type_map_stride;
+  MB_MODE_INFO_EXT_FRAME *const saved_mbmi_ext_frame = x->mbmi_ext_frame;
+  xd->mi_stride = TPL_PRIVATE_MI_STRIDE;
+  MB_MODE_INFO **const tpl_mi_base =
+      &ctx->tpl_mi_window[TPL_PRIVATE_MI_BASE_ROW * TPL_PRIVATE_MI_STRIDE];
+  memset(&ctx->tpl_mi_cur, 0, sizeof(ctx->tpl_mi_cur));
+  tpl_mi_base[0] = &ctx->tpl_mi_cur;
+  xd->mi = tpl_mi_base;
+  const int tpl_map_base = TPL_PRIVATE_MI_BASE_ROW * TPL_PRIVATE_MI_STRIDE;
+  xd->tx_type_map = &ctx->tpl_tx_type_map[tpl_map_base];
+  xd->tx_type_map_stride = TPL_PRIVATE_MI_STRIDE;
+  xd->cctx_type_map = &ctx->tpl_cctx_type_map[tpl_map_base];
+  xd->cctx_type_map_stride = TPL_PRIVATE_MI_STRIDE;
+  x->mbmi_ext_frame =
+      cpi->mbmi_ext_info.frame_base +
+      get_mi_ext_idx(mi_row, mi_col, cm->mi_params.mi_alloc_bsize,
+                     cpi->mbmi_ext_info.stride);
   set_mi_row_col(cm, xd, &xd->tile, mi_row, mi_height, mi_col, mi_width,
                  cm->mi_params.mi_rows, cm->mi_params.mi_cols, NULL);
   set_plane_n4(xd, mi_size_wide[bsize], mi_size_high[bsize], av2_num_planes(cm),
@@ -509,10 +733,7 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   int best_rf_idx = -1;
   int_mv best_mv;
-  int64_t inter_cost;
   int64_t best_inter_cost = INT64_MAX;
-  int rf_idx;
-
   best_mv.as_int = INVALID_MV;
 
   const int up_available = xd->up_available;
@@ -535,21 +756,25 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
                                tpl_frame->stride, block_mis_log2)]
                          : NULL;
 
-  for (rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
-    if (tpl_data->ref_frame[rf_idx] == NULL ||
-        tpl_data->src_ref_frame[rf_idx] == NULL) {
+  TplRefTask results[INTER_REFS_PER_FRAME];
+  TplRefTask *pool_slots[INTER_REFS_PER_FRAME];
+  int ref_evaluated[INTER_REFS_PER_FRAME];
+  memset(results, 0, sizeof(results));
+  memset(pool_slots, 0, sizeof(pool_slots));
+  memset(ref_evaluated, 0, sizeof(ref_evaluated));
+
+  for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
+    if (ctx->ref_frame[rf_idx] == NULL ||
+        ctx->src_ref_frame[rf_idx] == NULL) {
       tpl_stats->mv[rf_idx].as_int = INVALID_MV;
       continue;
     }
 
-    const YV12_BUFFER_CONFIG *ref_frame_ptr = tpl_data->src_ref_frame[rf_idx];
+    const YV12_BUFFER_CONFIG *ref_frame_ptr = ctx->src_ref_frame[rf_idx];
     int ref_mb_offset =
         mi_row * MI_SIZE * ref_frame_ptr->y_stride + mi_col * MI_SIZE;
     uint16_t *ref_mb = ref_frame_ptr->y_buffer + ref_mb_offset;
     int ref_stride = ref_frame_ptr->y_stride;
-
-    int_mv best_rfidx_mv = { 0 };
-    uint32_t bestsme = UINT32_MAX;
 
     center_mv_t center_mvs[4] = { { { 0 }, INT_MAX },
                                   { { 0 }, INT_MAX },
@@ -629,55 +854,62 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
       }
     }
 
-    if (keep_zero_center && refmv_count == 1) {
-      best_rfidx_mv = center_mvs[0].mv;
-    } else {
-      for (idx = 0; idx < refmv_count; ++idx) {
-        int_mv this_mv;
-        uint32_t thissme = motion_estimation(cpi, x, src_mb_buffer, ref_mb,
-                                             src_stride, ref_stride, bsize,
-                                             center_mvs[idx].mv.as_mv, &this_mv);
+    TplRefTask *const task = &results[rf_idx];
+    task->mi_row = mi_row;
+    task->mi_col = mi_col;
+    task->bsize = bsize;
+    task->tx_size = tx_size;
+    task->rf_idx = rf_idx;
+    task->bitdepth = xd->bd;
+    task->keep_zero_center = keep_zero_center;
+    task->refmv_count = refmv_count;
+    memcpy(task->center_mvs, center_mvs, sizeof(center_mvs));
+    task->ref_frame_ptr = ref_frame_ptr;
+    task->sf = &ctx->sf;
+    task->src_mb_buffer = src_mb_buffer;
+    task->src_stride = src_stride;
+    task->best_mv.as_int = 0;
+    task->inter_cost = 0;
+    task->pred_error = 0;
+    task->ran = 0;
+    task->state = 0;
+    ref_evaluated[rf_idx] = 1;
 
-        if (thissme < bestsme) {
-          bestsme = thissme;
-          best_rfidx_mv = this_mv;
+    TplRefTask *slot_task = NULL;
+    if (tpl_data->ref_tasks_enabled && tpl_data->ref_tasks != NULL) {
+      for (int tries = 0; tries < 4; ++tries) {
+        const int slot = tpl_ref_task_alloc(tpl_data);
+        TplRefTask *const cand = &tpl_data->ref_tasks[slot];
+        if (__atomic_load_n(&cand->state, __ATOMIC_ACQUIRE) == 0) {
+          slot_task = cand;
+          break;
         }
       }
     }
+    if (slot_task != NULL) {
+      *slot_task = *task;
+      slot_task->state = 0;
+      pool_slots[rf_idx] = slot_task;
+      tpl_ref_task_publish(tpl_data, slot_task);
+    } else {
+      // No spare task slot (or serial execution): evaluate inline on the row.
+      tpl_ref_task_run(cpi, td, task);
+    }
+  }
 
-    tpl_stats->mv[rf_idx].as_int = best_rfidx_mv.as_int;
-
-    struct buf_2d ref_buf = { NULL,
-                              ref_frame_ptr->y_buffer,
-                              ref_frame_ptr->y_width,
-                              ref_frame_ptr->y_height,
-                              ref_frame_ptr->y_crop_width,
-                              ref_frame_ptr->y_crop_height,
-                              ref_frame_ptr->y_stride };
-    InterPredParams inter_pred_params;
-    av2_init_inter_params(&inter_pred_params, bw, bh, mi_row * MI_SIZE,
-                          mi_col * MI_SIZE, 0, 0, xd->bd, 0, &tpl_data->sf,
-                          &ref_buf, kernel);
-    inter_pred_params.conv_params = get_conv_params(0, 0, xd->bd);
-
-    av2_enc_build_one_inter_predictor(predictor, bw, &best_rfidx_mv.as_mv,
-                                      &inter_pred_params);
-
-    inter_cost = tpl_get_satd_cost(x, src_diff, bw, src_mb_buffer, src_stride,
-                                   predictor, bw, coeff, bw, bh, tx_size);
-    // Store inter cost for each ref frame
-    tpl_stats->pred_error[rf_idx] = AVMMAX(1, inter_cost);
-
-    if (inter_cost < best_inter_cost) {
-      // Rotate the coefficient buffers so the winning transform result stays in
-      // best_coeff without copying it.
-      tran_low_t *const tmp = best_coeff;
-      best_coeff = coeff;
-      coeff = tmp;
+  for (int rf_idx = 0; rf_idx < INTER_REFS_PER_FRAME; ++rf_idx) {
+    if (!ref_evaluated[rf_idx]) continue;
+    TplRefTask *res = &results[rf_idx];
+    if (pool_slots[rf_idx] != NULL) {
+      tpl_ref_task_complete(cpi, td, tpl_data, pool_slots[rf_idx]);
+      *res = *pool_slots[rf_idx];
+    }
+    tpl_stats->mv[rf_idx].as_int = res->best_mv.as_int;
+    tpl_stats->pred_error[rf_idx] = res->pred_error;
+    if (res->inter_cost < best_inter_cost) {
+      best_inter_cost = res->inter_cost;
       best_rf_idx = rf_idx;
-
-      best_inter_cost = inter_cost;
-      best_mv.as_int = best_rfidx_mv.as_int;
+      best_mv = res->best_mv;
       if (best_inter_cost < best_intra_cost) {
         best_mode = NEWMV;
         xd->mi[0]->ref_frame[0] = best_rf_idx;
@@ -686,12 +918,30 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     }
   }
 
+  // Reconstruct the winning inter residual once on the owning row using the
+  // source reference buffer for rate/distortion accounting.
   uint16_t best_eob = 0;
   int best_rate_cost = 0;
   if (best_inter_cost < INT64_MAX) {
+    const YV12_BUFFER_CONFIG *const src_ref = ctx->src_ref_frame[best_rf_idx];
+    struct buf_2d ref_buf = { NULL,
+                              src_ref->y_buffer,
+                              src_ref->y_width,
+                              src_ref->y_height,
+                              src_ref->y_crop_width,
+                              src_ref->y_crop_height,
+                              src_ref->y_stride };
+    InterPredParams inter_pred_params;
+    av2_init_inter_params(&inter_pred_params, bw, bh, mi_row * MI_SIZE,
+                          mi_col * MI_SIZE, 0, 0, xd->bd, 0, &ctx->sf,
+                          &ref_buf, kernel);
+    inter_pred_params.conv_params = get_conv_params(0, 0, xd->bd);
+    av2_enc_build_one_inter_predictor(predictor, bw, &best_mv.as_mv,
+                                      &inter_pred_params);
+    (void)tpl_get_satd_cost(x, src_diff, bw, src_mb_buffer, src_stride,
+                            predictor, bw, best_coeff, bw, bh, tx_size);
     get_quantize_error(x, 0, best_coeff, qcoeff, dqcoeff, tx_size, &best_eob,
                        &recon_error, &sse);
-
     best_rate_cost = rate_estimator(qcoeff, best_eob, tx_size);
     tpl_stats->srcrf_rate = best_rate_cost << TPL_DEP_COST_SCALE_LOG2;
   }
@@ -705,8 +955,7 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   // Final encode
   if (is_inter_mode(best_mode)) {
-    const YV12_BUFFER_CONFIG *ref_frame_ptr = tpl_data->ref_frame[best_rf_idx];
-
+    const YV12_BUFFER_CONFIG *ref_frame_ptr = ctx->ref_frame[best_rf_idx];
     InterPredParams inter_pred_params;
     struct buf_2d ref_buf = { NULL,
                               ref_frame_ptr->y_buffer,
@@ -716,10 +965,9 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
                               ref_frame_ptr->y_crop_height,
                               ref_frame_ptr->y_stride };
     av2_init_inter_params(&inter_pred_params, bw, bh, mi_row * MI_SIZE,
-                          mi_col * MI_SIZE, 0, 0, xd->bd, 0, &tpl_data->sf,
+                          mi_col * MI_SIZE, 0, 0, xd->bd, 0, &ctx->sf,
                           &ref_buf, kernel);
     inter_pred_params.conv_params = get_conv_params(0, 0, xd->bd);
-
     av2_enc_build_one_inter_predictor(dst_buffer, dst_buffer_stride,
                                       &best_mv.as_mv, &inter_pred_params);
   } else {
@@ -731,11 +979,7 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
 
   int rate_cost;
   if (is_inter_mode(best_mode) &&
-      tpl_data->ref_frame[best_rf_idx] ==
-          tpl_data->src_ref_frame[best_rf_idx]) {
-    // The winner's source and reconstructed references are the same buffer,
-    // so the final residual and quantized coefficients equal the ones already
-    // produced from best_coeff. Reuse them and only reconstruct dst_buffer.
+      ctx->ref_frame[best_rf_idx] == ctx->src_ref_frame[best_rf_idx]) {
     rate_cost = best_rate_cost;
     tpl_inv_txfm(dqcoeff, dst_buffer, dst_buffer_stride, tx_size, best_eob,
                  xd->bd);
@@ -749,7 +993,7 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
   tpl_stats->recrf_rate = rate_cost << TPL_DEP_COST_SCALE_LOG2;
   if (!is_inter_mode(best_mode)) {
     tpl_stats->srcrf_dist = recon_error << (TPL_DEP_COST_SCALE_LOG2);
-    tpl_stats->srcrf_rate = rate_cost << TPL_DEP_COST_SCALE_LOG2;
+    tpl_stats->srcrf_rate = rate_cost << (TPL_DEP_COST_SCALE_LOG2);
   }
   tpl_stats->recrf_dist = AVMMAX(tpl_stats->srcrf_dist, tpl_stats->recrf_dist);
   tpl_stats->recrf_rate = AVMMAX(tpl_stats->srcrf_rate, tpl_stats->recrf_rate);
@@ -763,10 +1007,17 @@ static AVM_INLINE void mode_estimation(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     for (int idx = 0; idx < mi_width; ++idx) {
       if ((xd->mb_to_right_edge >> (3 + MI_SIZE_LOG2)) + mi_width > idx &&
           (xd->mb_to_bottom_edge >> (3 + MI_SIZE_LOG2)) + mi_height > idy) {
-        xd->mi[idx + idy * cm->mi_params.mi_stride] = xd->mi[0];
+        xd->mi[idx + idy * xd->mi_stride] = xd->mi[0];
       }
     }
   }
+  xd->mi = saved_xd_mi;
+  xd->mi_stride = saved_mi_stride;
+  xd->tx_type_map = saved_tx_type_map;
+  xd->tx_type_map_stride = saved_tx_type_map_stride;
+  xd->cctx_type_map = saved_cctx_type_map;
+  xd->cctx_type_map_stride = saved_cctx_type_map_stride;
+  x->mbmi_ext_frame = saved_mbmi_ext_frame;
   // Free temporary buffers if heap-allocated.
   if (use_heap) {
     avm_free(predictor);
@@ -995,126 +1246,134 @@ static AVM_INLINE int get_gop_length(const GF_GROUP *gf_group) {
   return gop_length;
 }
 
-// Initialize the mc_flow parameters used in computing tpl data.
-static AVM_INLINE void init_mc_flow_dispenser(AV2_COMP *cpi, int frame_idx,
-                                              int pframe_qindex) {
+#define TPL_MAX_CONCURRENT_PICTURES 4
+
+typedef struct TplDispenseBatch {
+  AV2_COMP *cpi;
+  TplDispenseCtx *ctxs[TPL_MAX_CONCURRENT_PICTURES];
+  int lane_ctx[MAX_NUM_THREADS];
+  int num_pictures;
+  int total_lanes;
+} TplDispenseBatch;
+
+// Configure the shared frame-level quantization and motion-cost state once per
+// TPL setup. Individual pictures keep their own reference pointers, scaling
+// factors, row progress and row tickets in TplDispenseCtx descriptors.
+static void setup_tpl_quant_context(AV2_COMP *cpi, int pframe_qindex) {
   TplParams *const tpl_data = &cpi->tpl_data;
-  TplDepFrame *tpl_frame = &tpl_data->tpl_frame[frame_idx];
-  const YV12_BUFFER_CONFIG *this_frame = tpl_frame->gf_picture;
-  GF_GROUP *gf_group = &cpi->gf_group;
-  int ref_pruning_enabled = is_frame_eligible_for_ref_pruning(
-      gf_group, cpi->sf.inter_sf.selective_ref_frame,
-      cpi->sf.tpl_sf.prune_ref_frames_in_tpl, frame_idx);
-  int gop_length = get_gop_length(gf_group);
-  AV2_COMMON *cm = &cpi->common;
-  int rdmult, idx;
-  ThreadData *td = &cpi->td;
-  MACROBLOCK *x = &td->mb;
-  MACROBLOCKD *xd = &x->e_mbd;
-  tpl_data->frame_idx = frame_idx;
+  AV2_COMMON *const cm = &cpi->common;
+  ThreadData *const td = &cpi->td;
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  tpl_data->frame_idx = 0;
   tpl_reset_src_ref_frames(tpl_data);
   av2_tile_init(&xd->tile, cm, 0, 0);
-
-  // TODO(any): The tiles are not being set correctly by av2_tile_init above as
-  // it always assumes the first tile is used. We set the tile size here as a
-  // hack.
   xd->tile.mi_row_end = cm->mi_params.mi_rows;
   xd->tile.mi_col_end = cm->mi_params.mi_cols;
 
-  // Setup scaling factor
+  // Legacy default scaling factor for any compatibility caller.
+  av2_setup_scale_factors_for_frame(&tpl_data->sf, cm->width, cm->height,
+                                    cm->width, cm->height);
+  xd->block_ref_scale_factors[0] = &tpl_data->sf;
+
+  int rdmult = (int)av2_compute_rd_mult(cpi, pframe_qindex);
+  if (rdmult < 1) rdmult = 1;
+  MvCosts *const mv_costs = &x->mv_costs;
+  av2_set_error_per_bit(mv_costs, rdmult);
+  av2_set_sad_per_bit(cpi, mv_costs, pframe_qindex);
+  av2_fill_mv_costs(cm->fc, cm->features.cur_frame_force_integer_mv,
+                    cm->features.fr_mv_precision, mv_costs);
+  cm->quant_params.base_qindex = pframe_qindex;
+  av2_frame_init_quantizer(cpi);
+}
+
+static void init_tpl_dispense_ctx(AV2_COMP *cpi, TplDispenseCtx *ctx,
+                                  int frame_idx, int pframe_qindex) {
+  TplParams *const tpl_data = &cpi->tpl_data;
+  TplDepFrame *const tpl_frame = &tpl_data->tpl_frame[frame_idx];
+  const YV12_BUFFER_CONFIG *const this_frame = tpl_frame->gf_picture;
+  GF_GROUP *const gf_group = &cpi->gf_group;
+  const int ref_pruning_enabled = is_frame_eligible_for_ref_pruning(
+      gf_group, cpi->sf.inter_sf.selective_ref_frame,
+      cpi->sf.tpl_sf.prune_ref_frames_in_tpl, frame_idx);
+  const int gop_length = get_gop_length(gf_group);
+  AV2_COMMON *const cm = &cpi->common;
+
+  memset(ctx, 0, sizeof(*ctx));
+  for (int i = 0; i < TPL_PRIVATE_MI_ROWS * TPL_PRIVATE_MI_STRIDE; ++i) {
+    ctx->tpl_mi_window[i] = &ctx->tpl_mi_neighbor;
+  }
+  ctx->frame_idx = frame_idx;
+  ctx->tpl_frame = tpl_frame;
   av2_setup_scale_factors_for_frame(
-      &tpl_data->sf, this_frame->y_crop_width, this_frame->y_crop_height,
+      &ctx->sf, this_frame->y_crop_width, this_frame->y_crop_height,
       this_frame->y_crop_width, this_frame->y_crop_height);
 
-  xd->cur_buf = this_frame;
-
-  for (idx = 0; idx < INTER_REFS_PER_FRAME; ++idx) {
-    TplDepFrame *tpl_ref_frame =
+  for (int idx = 0; idx < INTER_REFS_PER_FRAME; ++idx) {
+    TplDepFrame *const tpl_ref_frame =
         &tpl_data->tpl_frame[tpl_frame->ref_map_index[idx]];
-    tpl_data->ref_frame[idx] = tpl_ref_frame->rec_picture;
-    tpl_data->src_ref_frame[idx] = tpl_ref_frame->gf_picture;
+    ctx->ref_frame[idx] = tpl_ref_frame->rec_picture;
+    ctx->src_ref_frame[idx] = tpl_ref_frame->gf_picture;
   }
 
-  // TODO(debargha,kslu) Apply ref_frame_flags and prune references here.
-  // See example of how this is done in init_mc_flow_dispenser().
-  // aomedia:3159
-
-  // Skip motion estimation w.r.t. reference frames which are not
-  // considered in RD search, using "selective_ref_frame" speed feature.
-  // The reference frame pruning is not enabled for frames beyond the gop
-  // length, as there are fewer reference frames and the reference frames
-  // differ from the frames considered during RD search.
+  // Skip motion estimation w.r.t. reference frames which are not considered
+  // in RD search, using the selective_ref_frame speed feature.
   if (ref_pruning_enabled && (frame_idx < gop_length)) {
-    for (idx = 0; idx < cm->ref_frames_info.num_total_refs; ++idx) {
+    for (int idx = 0; idx < cm->ref_frames_info.num_total_refs; ++idx) {
       const MV_REFERENCE_FRAME refs[2] = { idx, NONE_FRAME };
       if (prune_ref_by_selective_ref_frame(cpi, NULL, refs)) {
-        tpl_data->ref_frame[idx] = NULL;
+        ctx->ref_frame[idx] = NULL;
       }
     }
   }
 
-  // Make a temporary mbmi for tpl model
-  MB_MODE_INFO mbmi;
-  memset(&mbmi, 0, sizeof(mbmi));
-  MB_MODE_INFO *mbmi_ptr = &mbmi;
-  xd->mi = &mbmi_ptr;
-
-  xd->block_ref_scale_factors[0] = &tpl_data->sf;
-
-  const int base_qindex = pframe_qindex;
-  // Get rd multiplier set up.
-  rdmult = (int)av2_compute_rd_mult(cpi, base_qindex);
-  if (rdmult < 1) rdmult = 1;
-  MvCosts *mv_costs = &x->mv_costs;
-  av2_set_error_per_bit(mv_costs, rdmult);
-  av2_set_sad_per_bit(cpi, mv_costs, base_qindex);
-  av2_fill_mv_costs(cpi->common.fc,
-                    cpi->common.features.cur_frame_force_integer_mv,
-                    cpi->common.features.fr_mv_precision, mv_costs);
-
   tpl_frame->is_valid = 1;
-
-  cm->quant_params.base_qindex = base_qindex;
-  av2_frame_init_quantizer(cpi);
-
-  tpl_frame->base_rdmult =
+  ctx->base_qindex = pframe_qindex;
+  ctx->base_rdmult =
       av2_compute_rd_mult_based_on_qindex(cpi, pframe_qindex) / 6;
+  tpl_frame->base_rdmult = ctx->base_rdmult;
 }
 
-// This function stores the motion estimation dependencies of all the blocks in
-// a row
-void av2_mc_flow_dispenser_row(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
-                               BLOCK_SIZE bsize, TX_SIZE tx_size) {
+static void tpl_dispense_row_ctx(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
+                                 BLOCK_SIZE bsize, TX_SIZE tx_size,
+                                 TplDispenseCtx *ctx) {
   AV2_COMMON *const cm = &cpi->common;
   MultiThreadInfo *const mt_info = &cpi->mt_info;
   AV2TplRowMultiThreadInfo *const tpl_row_mt = &mt_info->tpl_row_mt;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
   const int mi_width = mi_size_wide[bsize];
   TplParams *const tpl_data = &cpi->tpl_data;
-  TplDepFrame *tpl_frame = &tpl_data->tpl_frame[tpl_data->frame_idx];
-  MACROBLOCKD *xd = &x->e_mbd;
+  TplDepFrame *const tpl_frame = ctx->tpl_frame;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  ThreadData *const td = (ThreadData *)x;
+  assert(&td->mb == x);
+  AV2TplRowMultiThreadSync *const sync = ctx->sync;
 
   const int tplb_cols_in_tile =
       ROUND_POWER_OF_TWO(mi_params->mi_cols, mi_size_wide_log2[bsize]);
   const int tplb_row = ROUND_POWER_OF_TWO(mi_row, mi_size_high_log2[bsize]);
   const int parallel_sync =
       tpl_row_mt->sync_read_ptr == av2_tpl_row_mt_sync_read;
-  const int sync_range = tpl_data->tpl_mt_sync.sync_range;
+  const int sync_range = sync != NULL ? sync->sync_range : 1;
   int acquired_col = -1;
+  const struct scale_factors *const saved_block_sf =
+      xd->block_ref_scale_factors[0];
 
+  xd->block_ref_scale_factors[0] = &ctx->sf;
   for (int mi_col = 0, tplb_col_in_tile = 0; mi_col < mi_params->mi_cols;
        mi_col += mi_width, tplb_col_in_tile++) {
-    if (parallel_sync) {
-      if (tplb_row > 0 &&
-          tplb_col_in_tile + sync_range > acquired_col) {
-        (*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
-                                     tplb_col_in_tile);
-        acquired_col =
-            av2_tpl_row_mt_sync_progress(&tpl_data->tpl_mt_sync, tplb_row);
+    if (parallel_sync && sync != NULL) {
+      if (tplb_row > 0 && tplb_col_in_tile + sync_range > acquired_col) {
+        if (!av2_tpl_row_sync_ready(sync, tplb_row, tplb_col_in_tile)) {
+          while (!av2_tpl_row_sync_ready(sync, tplb_row, tplb_col_in_tile) &&
+                 tpl_ref_steal_one(cpi, td)) {
+          }
+        }
+        (*tpl_row_mt->sync_read_ptr)(sync, tplb_row, tplb_col_in_tile);
+        acquired_col = av2_tpl_row_mt_sync_progress(sync, tplb_row);
       }
-    } else {
-      (*tpl_row_mt->sync_read_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
-                                   tplb_col_in_tile);
+    } else if (sync != NULL) {
+      (*tpl_row_mt->sync_read_ptr)(sync, tplb_row, tplb_col_in_tile);
     }
     TplDepStats tpl_stats;
 
@@ -1124,46 +1383,144 @@ void av2_mc_flow_dispenser_row(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
     xd->mb_to_left_edge = -GET_MV_SUBPEL(mi_col * MI_SIZE);
     xd->mb_to_right_edge =
         GET_MV_SUBPEL((mi_params->mi_cols - mi_width - mi_col) * MI_SIZE);
-    mode_estimation(cpi, x, mi_row, mi_col, bsize, tx_size, &tpl_stats);
+    mode_estimation(cpi, x, mi_row, mi_col, bsize, tx_size, &tpl_stats, ctx);
 
     // Motion flow dependency dispenser.
     tpl_model_store(tpl_frame->tpl_stats_ptr, mi_row, mi_col, bsize,
                     tpl_frame->stride, &tpl_stats,
                     tpl_data->tpl_stats_block_mis_log2);
-    (*tpl_row_mt->sync_write_ptr)(&tpl_data->tpl_mt_sync, tplb_row,
-                                  tplb_col_in_tile, tplb_cols_in_tile);
+    if (sync != NULL) {
+      (*tpl_row_mt->sync_write_ptr)(sync, tplb_row, tplb_col_in_tile,
+                                    tplb_cols_in_tile);
+    }
   }
+  xd->block_ref_scale_factors[0] = saved_block_sf;
 }
 
-static AVM_INLINE void mc_flow_dispenser(AV2_COMP *cpi) {
-  AV2_COMMON *cm = &cpi->common;
-  const CommonModeInfoParams *const mi_params = &cm->mi_params;
-  ThreadData *td = &cpi->td;
-  MACROBLOCK *x = &td->mb;
-  MACROBLOCKD *xd = &x->e_mbd;
-  const BLOCK_SIZE bsize = convert_length_to_bsize(cpi->tpl_data.tpl_bsize_1d);
+// Legacy single-picture wrapper retained for external callers.
+void av2_mc_flow_dispenser_row(AV2_COMP *cpi, MACROBLOCK *x, int mi_row,
+                               BLOCK_SIZE bsize, TX_SIZE tx_size) {
+  TplParams *const tpl_data = &cpi->tpl_data;
+  TplDispenseCtx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.frame_idx = tpl_data->frame_idx;
+  ctx.tpl_frame = &tpl_data->tpl_frame[ctx.frame_idx];
+  ctx.sf = tpl_data->sf;
+  for (int i = 0; i < INTER_REFS_PER_FRAME; ++i) {
+    ctx.ref_frame[i] = tpl_data->ref_frame[i];
+    ctx.src_ref_frame[i] = tpl_data->src_ref_frame[i];
+  }
+  ctx.sync = &tpl_data->tpl_mt_sync;
+  tpl_dispense_row_ctx(cpi, x, mi_row, bsize, tx_size, &ctx);
+}
+
+// Run one assigned picture's row tickets on this lane.
+int av2_tpl_dispense_batch_hook(void *arg1, void *arg2) {
+  TplDispenseBatch *const batch = (TplDispenseBatch *)arg2;
+  AV2_COMP *const cpi = batch->cpi;
+  AV2_COMMON *const cm = &cpi->common;
+  EncWorkerData *const wd = (EncWorkerData *)arg1;
+  ThreadData *const td = wd != NULL ? wd->td : &cpi->td;
+  const int lane = wd != NULL ? wd->thread_id : 0;
+  if (lane < 0 || lane >= batch->total_lanes) return 1;
+  const int pic = batch->lane_ctx[lane];
+  if (pic < 0 || pic >= batch->num_pictures) return 1;
+  TplDispenseCtx *const ctx = batch->ctxs[pic];
+  if (ctx == NULL || ctx->sync == NULL) return 1;
+  MACROBLOCK *const x = &td->mb;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const BLOCK_SIZE bsize =
+      convert_length_to_bsize(cpi->tpl_data.tpl_bsize_1d);
   const TX_SIZE tx_size = max_txsize_lookup[bsize];
   const int mi_height = mi_size_high[bsize];
-  for (int mi_row = 0; mi_row < mi_params->mi_rows; mi_row += mi_height) {
-    // Motion estimation row boundary
+  for (;;) {
+    const int tpl_row =
+        av2_tpl_claim_row(ctx->sync, mi_params->mi_rows, mi_height);
+    if (tpl_row < 0) break;
+    const int mi_row = tpl_row * mi_height;
     av2_set_mv_row_limits(mi_params, &x->mv_limits, mi_row, mi_height,
                           cpi->tpl_data.border_in_pixels);
     xd->mb_to_top_edge = -GET_MV_SUBPEL(mi_row * MI_SIZE);
     xd->mb_to_bottom_edge =
         GET_MV_SUBPEL((mi_params->mi_rows - mi_height - mi_row) * MI_SIZE);
-    av2_mc_flow_dispenser_row(cpi, x, mi_row, bsize, tx_size);
+    tpl_dispense_row_ctx(cpi, x, mi_row, bsize, tx_size, ctx);
   }
+  return 1;
+}
+
+// Per-picture synchronization pool and reference-task pool management.
+void av2_tpl_free_syncs(TplParams *tpl_data) {
+  if (tpl_data->pic_mt_sync != NULL) {
+    for (int i = 0; i < tpl_data->pic_mt_sync_count; ++i) {
+      av2_tpl_dealloc(&tpl_data->pic_mt_sync[i]);
+    }
+    avm_free(tpl_data->pic_mt_sync);
+    tpl_data->pic_mt_sync = NULL;
+  }
+  tpl_data->pic_mt_sync_count = 0;
+  tpl_data->pic_mt_sync_rows = 0;
+  avm_free(tpl_data->ref_tasks);
+  tpl_data->ref_tasks = NULL;
+  tpl_data->ref_task_capacity = 0;
+  tpl_data->ref_task_alloc = 0;
+  tpl_data->ref_task_pending = 0;
+  tpl_data->ref_tasks_enabled = 0;
+}
+
+static void tpl_setup_sync_pool(AV2_COMP *cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  TplParams *const tpl_data = &cpi->tpl_data;
+  const int mb_rows = cm->mi_params.mb_rows;
+  if (tpl_data->pic_mt_sync == NULL ||
+      tpl_data->pic_mt_sync_rows != mb_rows) {
+    if (tpl_data->pic_mt_sync != NULL) {
+      for (int i = 0; i < tpl_data->pic_mt_sync_count; ++i) {
+        av2_tpl_dealloc(&tpl_data->pic_mt_sync[i]);
+      }
+      avm_free(tpl_data->pic_mt_sync);
+      tpl_data->pic_mt_sync = NULL;
+      tpl_data->pic_mt_sync_count = 0;
+      tpl_data->pic_mt_sync_rows = 0;
+    }
+    const int count = TPL_MAX_CONCURRENT_PICTURES;
+    CHECK_MEM_ERROR(cm, tpl_data->pic_mt_sync,
+                    avm_malloc(count * sizeof(*tpl_data->pic_mt_sync)));
+    memset(tpl_data->pic_mt_sync, 0,
+           count * sizeof(*tpl_data->pic_mt_sync));
+    tpl_data->pic_mt_sync_count = count;
+    for (int i = 0; i < count; ++i) {
+      av2_tpl_alloc(&tpl_data->pic_mt_sync[i], cm, mb_rows);
+    }
+    tpl_data->pic_mt_sync_rows = mb_rows;
+  }
+  if (tpl_data->ref_tasks == NULL) {
+    CHECK_MEM_ERROR(cm, tpl_data->ref_tasks,
+                    avm_calloc(TPL_REF_TASK_CAP,
+                               sizeof(*tpl_data->ref_tasks)));
+    tpl_data->ref_task_capacity = TPL_REF_TASK_CAP;
+  }
+  for (int i = 0; i < tpl_data->ref_task_capacity; ++i) {
+    __atomic_store_n(&tpl_data->ref_tasks[i].state, 0, __ATOMIC_RELAXED);
+  }
+  __atomic_store_n(&tpl_data->ref_task_alloc, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&tpl_data->ref_task_pending, 0, __ATOMIC_RELAXED);
+  tpl_data->ref_tasks_enabled = cpi->mt_info.num_workers > 1;
 }
 
 #define TPL_SYNTH_MAX_CONTRIBS 4
 #define TPL_SYNTH_MIN_BLOCKS 128
 #define TPL_SYNTH_MIN_BLOCKS_PER_WORKER 32
 #define TPL_SYNTH_BATCH_BLOCKS 32768
+#define TPL_SYNTH_BAND_ROWS 4
+#define TPL_SYNTH_CACHE_SIZE 64
 
 typedef struct TplSynthContrib {
   TplDepStats *dst;
   int64_t dist;
   int64_t rate;
+  int slot;
+  int dst_row;
 } TplSynthContrib;
 
 typedef struct TplSynthBlock {
@@ -1176,17 +1533,28 @@ typedef struct TplSynthJob {
   TplSynthBlock *blocks;
   BLOCK_SIZE stats_bsize;
   int frame_idx;
-  int mi_height;
-  int mi_width;
+  int stats_mi;
   int num_cols;
   int row_base;
   int rows_in_batch;
   int next_row;
 } TplSynthJob;
 
-// Compute the destination-indexed deltas of one source block using the same
-// overlap, division and delta-rate sequence as tpl_model_update_b. Nothing is
-// written here, so source blocks are independent and can run in parallel.
+typedef struct TplSynthWork {
+  TplSynthJob collect_job;
+  int has_collect;
+  const TplSynthBlock *reduce_blocks;
+  int reduce_rows;
+  int reduce_cols;
+  int reduce_tasks;
+  int next_reduce_task;
+} TplSynthWork;
+
+// Compute the destination-indexed deltas of one statistics cell using the
+// same overlap, division and delta-rate sequence as tpl_model_update_b.
+// Nothing is written here, so source cells are independent and can run in
+// parallel. Destination frame slot and statistics row are recorded to allow
+// destination-owned parallel reduction.
 static AVM_INLINE int tpl_model_update_collect(
     TplParams *const tpl_data, int mi_row, int mi_col,
     const BLOCK_SIZE bsize, int frame_idx,
@@ -1200,11 +1568,10 @@ static AVM_INLINE int tpl_model_update_collect(
 
   if (tpl_stats_ptr->ref_frame_index < 0) return 0;
   const int ref_frame_index = tpl_stats_ptr->ref_frame_index;
-  TplDepFrame *ref_tpl_frame =
-      &tpl_frame[tpl_frame[frame_idx].ref_map_index[ref_frame_index]];
+  const int ref_slot = tpl_frame[frame_idx].ref_map_index[ref_frame_index];
+  if (ref_slot < 0) return 0;
+  TplDepFrame *ref_tpl_frame = &tpl_frame[ref_slot];
   TplDepStats *ref_stats_ptr = ref_tpl_frame->tpl_stats_ptr;
-
-  if (tpl_frame[frame_idx].ref_map_index[ref_frame_index] < 0) return 0;
 
   const FULLPEL_MV full_mv =
       get_fullmv_from_mv(&tpl_stats_ptr->mv[ref_frame_index].as_mv);
@@ -1258,6 +1625,8 @@ static AVM_INLINE int tpl_model_update_collect(
           out[count].dst = des_stats;
           out[count].dist = dist_delta;
           out[count].rate = rate_delta;
+          out[count].slot = ref_slot;
+          out[count].dst_row = (ref_mi_row + idy) >> block_mis_log2;
           ++count;
         }
       }
@@ -1292,6 +1661,8 @@ static AVM_INLINE int tpl_model_update_collect(
           out[count].dst = des_stats;
           out[count].dist = dist_delta;
           out[count].rate = rate_delta;
+          out[count].slot = ref_slot;
+          out[count].dst_row = (ref_mi_row + idy) >> block_mis_log2;
           ++count;
           assert(overlap_area >= 0);
         }
@@ -1301,107 +1672,232 @@ static AVM_INLINE int tpl_model_update_collect(
   return count;
 }
 
+static void tpl_synth_collect_row(const TplSynthJob *job, int local_row) {
+  const int mi_row = (job->row_base + local_row) * job->stats_mi;
+  TplSynthBlock *const row_blocks =
+      &job->blocks[local_row * job->num_cols];
+  for (int col = 0; col < job->num_cols; ++col) {
+    TplSynthBlock *const block = &row_blocks[col];
+    const int mi_col = col * job->stats_mi;
+    block->count = tpl_model_update_collect(
+        job->tpl_data, mi_row, mi_col, job->stats_bsize, job->frame_idx,
+        block->c);
+  }
+}
+
+// Destination-owned reduction: each reducer owns a residue class of
+// (destination frame slot, contiguous statistics row band), so no two lanes
+// ever touch the same destination statistics cell. A small direct-mapped local
+// accumulator combines duplicate destinations before updating mc_dep_dist and
+// mc_dep_rate.
+static void tpl_synth_reduce_task(const TplSynthWork *work, int owner) {
+  TplSynthContrib cache[TPL_SYNTH_CACHE_SIZE];
+  uint8_t valid[TPL_SYNTH_CACHE_SIZE];
+  memset(valid, 0, sizeof(valid));
+  const int tasks = work->reduce_tasks;
+  if (tasks <= 0) return;
+  for (int r = 0; r < work->reduce_rows; ++r) {
+    const TplSynthBlock *const row_blocks =
+        &work->reduce_blocks[r * work->reduce_cols];
+    for (int col = 0; col < work->reduce_cols; ++col) {
+      const TplSynthBlock *const block = &row_blocks[col];
+      for (int k = 0; k < block->count; ++k) {
+        const TplSynthContrib *const c = &block->c[k];
+        if (c->slot < 0) continue;
+        const unsigned band =
+            (unsigned)(c->dst_row / TPL_SYNTH_BAND_ROWS);
+        const unsigned owner_id =
+            (unsigned)(((unsigned)c->slot * 64u + band) % (unsigned)tasks);
+        if ((int)owner_id != owner) continue;
+        const uintptr_t hp = ((uintptr_t)c->dst >> 4);
+        const int h = (int)(hp & (TPL_SYNTH_CACHE_SIZE - 1));
+        if (valid[h] && cache[h].dst == c->dst) {
+          cache[h].dist += c->dist;
+          cache[h].rate += c->rate;
+        } else {
+          if (valid[h]) {
+            cache[h].dst->mc_dep_dist += cache[h].dist;
+            cache[h].dst->mc_dep_rate += cache[h].rate;
+          }
+          cache[h].dst = c->dst;
+          cache[h].dist = c->dist;
+          cache[h].rate = c->rate;
+          valid[h] = 1;
+        }
+      }
+    }
+  }
+  for (int h = 0; h < TPL_SYNTH_CACHE_SIZE; ++h) {
+    if (!valid[h]) continue;
+    cache[h].dst->mc_dep_dist += cache[h].dist;
+    cache[h].dst->mc_dep_rate += cache[h].rate;
+  }
+}
+
+// Combined collection/reduction worker. Workers alternate between collecting
+// the next batch's source cells and reducing the previous batch's buckets so
+// double-buffered work overlaps. Collection is pure and reduction only reads
+// the completed previous buffer and writes exclusive destination ranges.
 static int tpl_synth_worker_hook(void *arg1, void *arg2) {
   (void)arg1;
-  TplSynthJob *const job = (TplSynthJob *)arg2;
+  TplSynthWork *const work = (TplSynthWork *)arg2;
+  int seq = 0;
   for (;;) {
-    const int local_row =
-        __atomic_fetch_add(&job->next_row, 1, __ATOMIC_RELAXED);
-    if (local_row >= job->rows_in_batch) break;
-    const int mi_row = (job->row_base + local_row) * job->mi_height;
-    TplSynthBlock *const row_blocks = &job->blocks[local_row * job->num_cols];
-    for (int col = 0; col < job->num_cols; ++col) {
-      TplSynthBlock *const block = &row_blocks[col];
-      const int mi_col = col * job->mi_width;
-      block->count = tpl_model_update_collect(
-          job->tpl_data, mi_row, mi_col, job->stats_bsize, job->frame_idx,
-          block->c);
+    int did = 0;
+    const int prefer_reduce = seq & 1;
+    if (!prefer_reduce) {
+      if (work->has_collect) {
+        const int local_row =
+            __atomic_fetch_add(&work->collect_job.next_row, 1,
+                               __ATOMIC_RELAXED);
+        if (local_row < work->collect_job.rows_in_batch) {
+          tpl_synth_collect_row(&work->collect_job, local_row);
+          did = 1;
+        }
+      }
+      if (!did && work->reduce_tasks > 0) {
+        const int task =
+            __atomic_fetch_add(&work->next_reduce_task, 1, __ATOMIC_RELAXED);
+        if (task < work->reduce_tasks) {
+          tpl_synth_reduce_task(work, task);
+          did = 1;
+        }
+      }
+    } else {
+      if (work->reduce_tasks > 0) {
+        const int task =
+            __atomic_fetch_add(&work->next_reduce_task, 1, __ATOMIC_RELAXED);
+        if (task < work->reduce_tasks) {
+          tpl_synth_reduce_task(work, task);
+          did = 1;
+        }
+      }
+      if (!did && work->has_collect) {
+        const int local_row =
+            __atomic_fetch_add(&work->collect_job.next_row, 1,
+                               __ATOMIC_RELAXED);
+        if (local_row < work->collect_job.rows_in_batch) {
+          tpl_synth_collect_row(&work->collect_job, local_row);
+          did = 1;
+        }
+      }
     }
+    ++seq;
+    if (!did) break;
   }
   return 1;
 }
 
-static void mc_flow_synthesizer(AV2_COMP *cpi, int frame_idx) {
+static int tpl_synth_dispatch_work(AV2_COMP *cpi, void *tpl_group,
+                                   TplSynthWork *work, int width) {
+  if (width <= 1) {
+    tpl_synth_worker_hook(NULL, work);
+    return 1;
+  }
+  if (tpl_group != NULL) {
+    return av2_tpl_group_dispatch_aux_width(cpi, tpl_group,
+                                            tpl_synth_worker_hook, work, width);
+  }
+  av2_tpl_run_aux_job(cpi, tpl_synth_worker_hook, work, width);
+  return 1;
+}
+
+static int mc_flow_synthesizer(AV2_COMP *cpi, int frame_idx, void *tpl_group) {
   AV2_COMMON *cm = &cpi->common;
 
   TplParams *const tpl_data = &cpi->tpl_data;
-
-  const BLOCK_SIZE bsize = convert_length_to_bsize(tpl_data->tpl_bsize_1d);
-  const int mi_height = mi_size_high[bsize];
-  const int mi_width = mi_size_wide[bsize];
-  if (!frame_idx) return;
+  if (!frame_idx) return 1;
 
   const int block_mis_log2 = tpl_data->tpl_stats_block_mis_log2;
-  const int step = 1 << block_mis_log2;
+  const int stats_mi = 1 << block_mis_log2;
   const BLOCK_SIZE stats_bsize =
       convert_length_to_bsize(MI_SIZE << block_mis_log2);
-  const int num_rows = (cm->mi_params.mi_rows + mi_height - 1) / mi_height;
-  const int num_cols = (cm->mi_params.mi_cols + mi_width - 1) / mi_width;
+  const int stats_rows =
+      (cm->mi_params.mi_rows + stats_mi - 1) / stats_mi;
+  const int stats_cols =
+      (cm->mi_params.mi_cols + stats_mi - 1) / stats_mi;
   const MultiThreadInfo *const mt_info = &cpi->mt_info;
-  const int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
+  int available = AVMMIN(mt_info->num_workers, mt_info->num_enc_workers);
+  if (available < 1) available = 1;
+  const int total_cells = stats_rows * stats_cols;
   const int parallel_ok =
-      available > 1 && num_rows > 0 && num_cols > 0 &&
-      step == mi_height && step == mi_width &&
-      mi_size_high[stats_bsize] == mi_height &&
-      mi_size_wide[stats_bsize] == mi_width &&
-      (int64_t)num_rows * (int64_t)num_cols >= TPL_SYNTH_MIN_BLOCKS;
+      available > 1 && stats_rows > 0 && stats_cols > 0 &&
+      total_cells >= TPL_SYNTH_MIN_BLOCKS &&
+      mi_size_high[stats_bsize] == stats_mi &&
+      mi_size_wide[stats_bsize] == stats_mi;
   if (parallel_ok) {
-    int batch_rows = TPL_SYNTH_BATCH_BLOCKS / num_cols;
+    int batch_rows = TPL_SYNTH_BATCH_BLOCKS / stats_cols;
     if (batch_rows < 1) batch_rows = 1;
-    if (batch_rows > num_rows) batch_rows = num_rows;
-    TplSynthBlock *const blocks =
-        (TplSynthBlock *)avm_malloc(sizeof(*blocks) * (size_t)batch_rows *
-                                    (size_t)num_cols);
-    if (blocks != NULL) {
-      for (int row_base = 0; row_base < num_rows; row_base += batch_rows) {
-        const int rows_in_batch = AVMMIN(batch_rows, num_rows - row_base);
-        TplSynthJob job;
-        job.tpl_data = tpl_data;
-        job.blocks = blocks;
-        job.stats_bsize = stats_bsize;
-        job.frame_idx = frame_idx;
-        job.mi_height = mi_height;
-        job.mi_width = mi_width;
-        job.num_cols = num_cols;
-        job.row_base = row_base;
-        job.rows_in_batch = rows_in_batch;
-        job.next_row = 0;
-        const int batch_blocks = rows_in_batch * num_cols;
-        int num_workers = AVMMIN(available, rows_in_batch);
-        const int by_work =
-            (batch_blocks + TPL_SYNTH_MIN_BLOCKS_PER_WORKER - 1) /
-            TPL_SYNTH_MIN_BLOCKS_PER_WORKER;
-        if (by_work < num_workers) num_workers = by_work;
-        if (num_workers < 1) num_workers = 1;
-        if (num_workers > 1) {
-          av2_tpl_run_aux_job(cpi, tpl_synth_worker_hook, &job, num_workers);
-        } else {
-          tpl_synth_worker_hook(NULL, &job);
+    if (batch_rows > stats_rows) batch_rows = stats_rows;
+    const size_t blocks_bytes =
+        sizeof(TplSynthBlock) * (size_t)batch_rows * (size_t)stats_cols;
+    TplSynthBlock *const bufs[2] = {
+      (TplSynthBlock *)avm_malloc(blocks_bytes),
+      (TplSynthBlock *)avm_malloc(blocks_bytes),
+    };
+    if (bufs[0] != NULL && bufs[1] != NULL) {
+      const int num_batches = (stats_rows + batch_rows - 1) / batch_rows;
+      int ok = 1;
+      for (int step = 0; step <= num_batches && ok; ++step) {
+        TplSynthWork work;
+        memset(&work, 0, sizeof(work));
+        int collect_rows = 0;
+        if (step < num_batches) {
+          const int row_base = step * batch_rows;
+          const int rows_in_batch =
+              AVMMIN(batch_rows, stats_rows - row_base);
+          collect_rows = rows_in_batch;
+          TplSynthJob *const job = &work.collect_job;
+          job->tpl_data = tpl_data;
+          job->blocks = bufs[step & 1];
+          job->stats_bsize = stats_bsize;
+          job->frame_idx = frame_idx;
+          job->stats_mi = stats_mi;
+          job->num_cols = stats_cols;
+          job->row_base = row_base;
+          job->rows_in_batch = rows_in_batch;
+          job->next_row = 0;
+          work.has_collect = 1;
         }
-        // Replay contributions in source raster order per destination. This
-        // preserves the exact sequential accumulation sequence of the serial
-        // implementation while the expensive delta computation ran in parallel.
-        for (int r = 0; r < rows_in_batch; ++r) {
-          const TplSynthBlock *const row_blocks = &blocks[r * num_cols];
-          for (int col = 0; col < num_cols; ++col) {
-            const TplSynthBlock *const block = &row_blocks[col];
-            for (int k = 0; k < block->count; ++k) {
-              block->c[k].dst->mc_dep_dist += block->c[k].dist;
-              block->c[k].dst->mc_dep_rate += block->c[k].rate;
-            }
-          }
+        if (step > 0) {
+          const int prev = step - 1;
+          const int row_base = prev * batch_rows;
+          const int rows_in_batch =
+              AVMMIN(batch_rows, stats_rows - row_base);
+          work.reduce_blocks = bufs[prev & 1];
+          work.reduce_rows = rows_in_batch;
+          work.reduce_cols = stats_cols;
+          int tasks = available;
+          const int cells = rows_in_batch * stats_cols;
+          if (tasks > cells) tasks = cells;
+          if (tasks < 1) tasks = 1;
+          work.reduce_tasks = tasks;
+          work.next_reduce_task = 0;
         }
+        int width = collect_rows + work.reduce_tasks;
+        if (width > available) width = available;
+        if (width < 1) width = 1;
+        if (!tpl_synth_dispatch_work(cpi, tpl_group, &work, width)) ok = 0;
       }
-      avm_free(blocks);
-      return;
+      avm_free(bufs[0]);
+      avm_free(bufs[1]);
+      if (ok) return 1;
+      return 0;
+    } else {
+      avm_free(bufs[0]);
+      avm_free(bufs[1]);
     }
   }
 
-  for (int mi_row = 0; mi_row < cm->mi_params.mi_rows; mi_row += mi_height) {
-    for (int mi_col = 0; mi_col < cm->mi_params.mi_cols; mi_col += mi_width) {
-      tpl_model_update(tpl_data, mi_row, mi_col, bsize, frame_idx);
+  // Serial fallback over the clipped statistics grid (also covers small
+  // frames whose work does not amortize parallel dispatch).
+  for (int row = 0; row < stats_rows; ++row) {
+    for (int col = 0; col < stats_cols; ++col) {
+      tpl_model_update_b(tpl_data, row * stats_mi, col * stats_mi, stats_bsize,
+                         frame_idx);
     }
   }
+  return 1;
 }
 
 static AVM_INLINE void init_tpl_stats_slot(TplParams *const tpl_data,
@@ -2010,62 +2506,237 @@ void av2_tpl_setup_stats(AV2_COMP *cpi, int gop_eval,
   av2_fill_mv_costs(cm->fc, cm->features.cur_frame_force_integer_mv,
                     cm->features.fr_mv_precision, &cpi->td.mb.mv_costs);
 
-  // Backward propagation from tpl_group_frames to 1.
+  tpl_setup_sync_pool(cpi);
+  const int start_frame = gf_group->index;
+  const int num_frames = tpl_gf_group_frames - start_frame;
+  TplDispenseCtx *ctxs = NULL;
+  uint8_t *is_disp = NULL;
+  uint8_t *depends = NULL;
+  int *deps_remaining = NULL;
+  int *ctx_done = NULL;
+  if (num_frames > 0) {
+    CHECK_MEM_ERROR(cm, ctxs, avm_calloc(num_frames, sizeof(*ctxs)));
+    CHECK_MEM_ERROR(cm, is_disp,
+                    avm_calloc(num_frames, sizeof(*is_disp)));
+    CHECK_MEM_ERROR(
+        cm, depends,
+        avm_calloc((size_t)num_frames * (size_t)num_frames, 1));
+    CHECK_MEM_ERROR(cm, deps_remaining,
+                    avm_calloc(num_frames, sizeof(*deps_remaining)));
+    CHECK_MEM_ERROR(cm, ctx_done, avm_calloc(num_frames, sizeof(*ctx_done)));
+  }
+
+  setup_tpl_quant_context(cpi, pframe_qindex);
+  int num_disp_frames = 0;
+  for (int i = 0; i < num_frames; ++i) {
+    const int frame_idx = start_frame + i;
+    const FRAME_UPDATE_TYPE ut = gf_group->update_type[frame_idx];
+    if (ut == INTNL_OVERLAY_UPDATE || ut == KFFLT_OVERLAY_UPDATE ||
+        ut == OVERLAY_UPDATE)
+      continue;
+    is_disp[i] = 1;
+    ++num_disp_frames;
+    init_tpl_dispense_ctx(cpi, &ctxs[i], frame_idx, pframe_qindex);
+  }
+
+  // Dependency graph from reference mappings between pictures in this TPL
+  // window. A picture is ready once every in-window reference picture has
+  // completed dispenser rows and border extension.
+  for (int i = 0; i < num_frames; ++i) {
+    if (!is_disp[i]) continue;
+    const int frame_idx = start_frame + i;
+    TplDepFrame *const tf = &tpl_data->tpl_frame[frame_idx];
+    for (int j = 0; j < INTER_REFS_PER_FRAME; ++j) {
+      const int r = tf->ref_map_index[j];
+      if (r >= start_frame && r < frame_idx) {
+        const int ri = r - start_frame;
+        if (is_disp[ri] && !depends[i * num_frames + ri]) {
+          depends[i * num_frames + ri] = 1;
+          ++deps_remaining[i];
+        }
+      }
+    }
+  }
+
+  const int use_parallel = mt_info->num_workers > 1;
+  if (use_parallel) {
+    tpl_row_mt->sync_read_ptr = av2_tpl_row_mt_sync_read;
+    tpl_row_mt->sync_write_ptr = av2_tpl_row_mt_sync_write;
+  } else {
+    tpl_row_mt->sync_read_ptr = av2_tpl_row_mt_sync_read_dummy;
+    tpl_row_mt->sync_write_ptr = av2_tpl_row_mt_sync_write_dummy;
+  }
+
   void *tpl_group = NULL;
   int tpl_group_failed = 0;
-  int group_attempted = 0;
   const char *const group_env = getenv("AV2_TPL_GROUP");
   const int group_enabled = group_env == NULL || atoi(group_env) != 0;
-  for (int frame_idx = gf_group->index; frame_idx < tpl_gf_group_frames;
-       ++frame_idx) {
-    if (gf_group->update_type[frame_idx] == INTNL_OVERLAY_UPDATE ||
-        gf_group->update_type[frame_idx] == KFFLT_OVERLAY_UPDATE ||
-        gf_group->update_type[frame_idx] == OVERLAY_UPDATE)
-      continue;
+  if (use_parallel && group_enabled) tpl_group = av2_tpl_group_begin(cpi);
+  if (tpl_group != NULL) av2_tpl_group_refresh_workers(cpi, tpl_group);
 
-    init_mc_flow_dispenser(cpi, frame_idx, pframe_qindex);
-    if (mt_info->num_workers > 1) {
-      tpl_row_mt->sync_read_ptr = av2_tpl_row_mt_sync_read;
-      tpl_row_mt->sync_write_ptr = av2_tpl_row_mt_sync_write;
-      if (group_enabled && !group_attempted) {
-        group_attempted = 1;
-        tpl_group = av2_tpl_group_begin(cpi);
+  int team = use_parallel ? cpi->oxcf.max_threads : 1;
+  if (mt_info->num_workers > 0 && mt_info->num_workers < team)
+    team = mt_info->num_workers;
+  if (mt_info->num_enc_workers > 0 && mt_info->num_enc_workers < team)
+    team = mt_info->num_enc_workers;
+  if (team < 1) team = 1;
+  if (team > MAX_NUM_THREADS) team = MAX_NUM_THREADS;
+
+  const BLOCK_SIZE tpl_bsize =
+      convert_length_to_bsize(tpl_data->tpl_bsize_1d);
+  const int tpl_mi_h = mi_size_high[tpl_bsize];
+  const int tpl_mi_w = mi_size_wide[tpl_bsize];
+  const int tpl_rows =
+      (cm->mi_params.mi_rows + tpl_mi_h - 1) / tpl_mi_h;
+  const int tpl_cols =
+      (cm->mi_params.mi_cols + tpl_mi_w - 1) / tpl_mi_w;
+  const int tpl_work = AVMMAX(1, tpl_rows * tpl_cols);
+
+  int remaining = num_disp_frames;
+  while (remaining > 0 && !tpl_group_failed) {
+    int max_batch = TPL_MAX_CONCURRENT_PICTURES;
+    if (team < max_batch) max_batch = team;
+    if (!use_parallel) max_batch = 1;
+    if (max_batch < 1) max_batch = 1;
+    int ready[TPL_MAX_CONCURRENT_PICTURES];
+    int nready = 0;
+    for (int i = 0; i < num_frames && nready < max_batch; ++i) {
+      if (is_disp[i] && !ctx_done[i] && deps_remaining[i] == 0) {
+        ready[nready++] = i;
       }
+    }
+    if (nready == 0) {
+      tpl_group_failed = 1;
+      break;
+    }
+
+    int desired[TPL_MAX_CONCURRENT_PICTURES];
+    int total_desired = 0;
+    for (int p = 0; p < nready; ++p) {
+      const int nsync = 1;
+      int useful = (tpl_cols + nsync) / (nsync + 1);
+      if (useful < 1) useful = 1;
+      if (tpl_rows < useful) useful = tpl_rows;
+      const int by_work =
+          (tpl_work + TPL_MIN_BLOCKS_PER_WORKER - 1) /
+          TPL_MIN_BLOCKS_PER_WORKER;
+      if (by_work < useful) useful = by_work;
+      if (useful < 1) useful = 1;
+      desired[p] = useful;
+      total_desired += useful;
+    }
+    int alloc[TPL_MAX_CONCURRENT_PICTURES] = { 0 };
+    int width = 0;
+    if (total_desired <= team) {
+      for (int p = 0; p < nready; ++p) {
+        alloc[p] = desired[p];
+        width += alloc[p];
+      }
+    } else {
+      for (int p = 0; p < nready; ++p) {
+        alloc[p] = 1;
+        width++;
+      }
+      while (width < team) {
+        int best = -1;
+        int best_score = -1;
+        for (int p = 0; p < nready; ++p) {
+          if (alloc[p] >= desired[p]) continue;
+          const int score = tpl_work / alloc[p];
+          if (score > best_score) {
+            best_score = score;
+            best = p;
+          }
+        }
+        if (best < 0) break;
+        ++alloc[best];
+        ++width;
+      }
+    }
+    if (width < 1) width = 1;
+    if (width > team) width = team;
+
+    TplDispenseBatch batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.cpi = cpi;
+    batch.num_pictures = nready;
+    batch.total_lanes = width;
+    int lane = 0;
+    for (int p = 0; p < nready; ++p) {
+      const int idx = ready[p];
+      TplDispenseCtx *const ctx = &ctxs[idx];
+      ctx->sync = &tpl_data->pic_mt_sync[p];
+      av2_tpl_sync_reset(ctx->sync);
+      ctx->rows = tpl_rows;
+      batch.ctxs[p] = ctx;
+      for (int k = 0; k < alloc[p] && lane < width; ++k) {
+        batch.lane_ctx[lane++] = p;
+      }
+    }
+    for (; lane < width; ++lane) batch.lane_ctx[lane] = 0;
+
+    if (use_parallel) {
       if (tpl_group != NULL) {
-        if (!av2_tpl_group_dispatch_dispenser(cpi, tpl_group)) {
+        if (!av2_tpl_group_dispatch_aux_width(
+                cpi, tpl_group, av2_tpl_dispense_batch_hook, &batch, width)) {
           tpl_group_failed = 1;
           break;
         }
       } else {
-        av2_mc_flow_dispenser_mt(cpi);
+        av2_tpl_run_batch_mt(cpi, av2_tpl_dispense_batch_hook, &batch, width);
       }
     } else {
-      mc_flow_dispenser(cpi);
+      av2_tpl_dispense_batch_hook(NULL, &batch);
     }
 
-    if (!tpl_extend_frame_borders(cpi, tpl_group,
-                                  tpl_data->tpl_frame[frame_idx].rec_picture,
-                                  av2_num_planes(cm))) {
-      tpl_group_failed = 1;
-      break;
+    for (int p = 0; p < nready; ++p) {
+      const int idx = ready[p];
+      if (!tpl_extend_frame_borders(
+              cpi, tpl_group,
+              tpl_data->tpl_frame[ctxs[idx].frame_idx].rec_picture,
+              av2_num_planes(cm))) {
+        tpl_group_failed = 1;
+        break;
+      }
+    }
+    if (tpl_group_failed) break;
+
+    for (int p = 0; p < nready; ++p) {
+      const int idx = ready[p];
+      ctx_done[idx] = 1;
+      --remaining;
+      for (int j = 0; j < num_frames; ++j) {
+        if (depends[j * num_frames + idx]) {
+          if (deps_remaining[j] > 0) --deps_remaining[j];
+        }
+      }
+    }
+  }
+
+  if (!tpl_group_failed) {
+    for (int frame_idx = tpl_gf_group_frames - 1;
+         frame_idx >= gf_group->index; --frame_idx) {
+      const FRAME_UPDATE_TYPE ut = gf_group->update_type[frame_idx];
+      if (ut == INTNL_OVERLAY_UPDATE || ut == KFFLT_OVERLAY_UPDATE ||
+          ut == OVERLAY_UPDATE)
+        continue;
+      if (!mc_flow_synthesizer(cpi, frame_idx, tpl_group)) {
+        tpl_group_failed = 1;
+        break;
+      }
     }
   }
   if (tpl_group != NULL) {
     av2_tpl_group_end(cpi, tpl_group);
     tpl_group = NULL;
   }
+  avm_free(ctxs);
+  avm_free(is_disp);
+  avm_free(depends);
+  avm_free(deps_remaining);
+  avm_free(ctx_done);
   if (tpl_group_failed) {
     avm_internal_error(&cm->error, AVM_CODEC_ERROR, "TPL dispenser job failed");
-  }
-
-  for (int frame_idx = tpl_gf_group_frames - 1; frame_idx >= gf_group->index;
-       --frame_idx) {
-    if (gf_group->update_type[frame_idx] == INTNL_OVERLAY_UPDATE ||
-        gf_group->update_type[frame_idx] == KFFLT_OVERLAY_UPDATE ||
-        gf_group->update_type[frame_idx] == OVERLAY_UPDATE)
-      continue;
-
-    mc_flow_synthesizer(cpi, frame_idx);
   }
 
   av2_configure_buffer_updates(cpi, gf_group->update_type[gf_group->index]);

@@ -2394,6 +2394,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   }
 
   av2_tpl_dealloc(&tpl_data->tpl_mt_sync);
+  av2_tpl_free_syncs(tpl_data);
   if (mt_info->num_workers > 1) {
     av2_loop_filter_dealloc(&mt_info->lf_row_sync);
     av2_loop_restoration_dealloc(&mt_info->lr_row_sync, mt_info->num_workers);

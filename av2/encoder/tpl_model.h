@@ -112,6 +112,32 @@ typedef struct TplDepFrame {
   uint32_t frame_display_index;
 } TplDepFrame;
 
+// Picture-local TPL dispenser state. Multiple ready pictures can be dispensed
+// concurrently when their reference-mapped dependencies are complete.
+typedef struct TplDispenseCtx {
+  int frame_idx;
+  const YV12_BUFFER_CONFIG *src_ref_frame[INTER_REFS_PER_FRAME];
+  const YV12_BUFFER_CONFIG *ref_frame[INTER_REFS_PER_FRAME];
+  struct scale_factors sf;
+  TplDepFrame *tpl_frame;
+  int base_qindex;
+  int base_rdmult;
+  int rows;
+  AV2TplRowMultiThreadSync *sync;
+  // Picture-private MI window so concurrent pictures never share the global
+  // mi allocator/grid entries.
+#define TPL_PRIVATE_MI_STRIDE 64
+#define TPL_PRIVATE_MI_ROWS 8
+#define TPL_PRIVATE_MI_BASE_ROW 2
+  MB_MODE_INFO tpl_mi_cur;
+  MB_MODE_INFO tpl_mi_neighbor;
+  MB_MODE_INFO *tpl_mi_window[TPL_PRIVATE_MI_ROWS * TPL_PRIVATE_MI_STRIDE];
+  uint8_t tpl_tx_type_map[TPL_PRIVATE_MI_ROWS * TPL_PRIVATE_MI_STRIDE];
+  uint8_t tpl_cctx_type_map[TPL_PRIVATE_MI_ROWS * TPL_PRIVATE_MI_STRIDE];
+} TplDispenseCtx;
+
+struct TplRefTask;
+
 /*!\endcond */
 /*!
  * \brief Params related to temporal dependency model.
@@ -186,6 +212,19 @@ typedef struct TplParams {
    * Frame border for tpl frame.
    */
   int border_in_pixels;
+
+  /*!
+   * Pool of per-picture row-progress sync objects for concurrent dispenser
+   * pictures and the pool of claimable reference-search tasks.
+   */
+  AV2TplRowMultiThreadSync *pic_mt_sync;
+  int pic_mt_sync_count;
+  int pic_mt_sync_rows;
+  struct TplRefTask *ref_tasks;
+  int ref_task_capacity;
+  int ref_task_alloc;
+  int ref_task_pending;
+  int ref_tasks_enabled;
 } TplParams;
 
 /*!\brief Allocate buffers used by tpl model
@@ -222,6 +261,8 @@ int av2_tpl_ptr_pos(int mi_row, int mi_col, int stride, uint8_t right_shift);
 void av2_init_tpl_stats(TplParams *const tpl_data);
 
 void av2_tpl_rdmult_setup(struct AV2_COMP *cpi);
+
+void av2_tpl_free_syncs(TplParams *tpl_data);
 
 void av2_tpl_rdmult_setup_sb(struct AV2_COMP *cpi, MACROBLOCK *const x,
                              BLOCK_SIZE sb_size, int mi_row, int mi_col);

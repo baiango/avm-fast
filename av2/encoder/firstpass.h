@@ -297,15 +297,55 @@ typedef struct {
   int64_t sum_mvrs;
   int64_t sum_mvcs;
   int image_data_start_row;
-} FirstPassIntStats;
-
-// Compact floating contributions kept in global raster order for the caller's
-// final reduction.
-typedef struct {
+  // Floating contributions are folded by the row owner instead of being kept
+  // in a per-macroblock global raster stream.
   double neutral_count;
   double intra_factor;
   double brightness_factor;
-} FirstPassFloatStats;
+  // Mergeable moments of the raw (0,0) motion errors.
+  int64_t raw_motion_err_sum;
+  double raw_motion_err_sumsq;
+  int64_t raw_motion_err_count;
+} FirstPassIntStats;
+
+// Precomputed (0,0) motion prediction errors for one first-pass macroblock.
+#define FP_ZERO_MOTION_RUN 4
+typedef struct FirstPassZeroMotionErrors {
+  int motion_error;
+  int raw_motion_error;
+} FirstPassZeroMotionErrors;
+
+// Independent reference search work item for the first-pass motion fan-out.
+// Each task captures immutable source/reference views so helper lanes never
+// observe mutable row state.
+enum {
+  FP_REF_TASK_LAST = 0,
+  FP_REF_TASK_GOLDEN = 1,
+  FP_REF_TASK_ALT = 2,
+  FP_REF_TASK_CAP = 256,
+};
+
+typedef struct FirstPassRefTask {
+  int state;  // 0 free, 1 pending, 2 claimed, 3 done
+  int kind;
+  int mb_row;
+  int mb_col;
+  int bsize;
+  int bitdepth;
+  int recon_yoffset;
+  int alt_ref_yoffset;
+  int src_yoffset;
+  const YV12_BUFFER_CONFIG *src_frame;
+  const YV12_BUFFER_CONFIG *last_frame;
+  const YV12_BUFFER_CONFIG *golden_frame;
+  const YV12_BUFFER_CONFIG *alt_ref_frame;
+  int frame_number;
+  int motion_error_in;
+  MV best_ref_mv;
+  int motion_error;
+  FULLPEL_MV mv;
+  int ran;
+} FirstPassRefTask;
 
 // This structure contains first pass data.
 typedef struct {
@@ -313,18 +353,24 @@ typedef struct {
   // mb_stats[i] stores the FRAME_STATS of the ith
   // MB in raster scan order.
   FRAME_STATS *mb_stats;
-  // Buffer to store the prediction error of the (0,0) motion
-  // vector using the last source frame as the reference.
-  // raw_motion_err_list[i] stores the raw_motion_err of
-  // the ith MB in raster scan order.
-  int *raw_motion_err_list;
-  // Number of macroblocks the two retained arrays above can hold.
+  // Number of macroblocks the retained array above can hold.
   int mb_count_capacity;
   // Sum of the accepted raw motion errors for the current frame.
   int64_t raw_motion_err_sum;
   // Live team size for fixed-cycle single-tile LAP dispatch; 0 selects the
   // normal shared-queue dispatch.
   int fp_cycle_team_size;
+  // Reclaimable first-pass row reservations, generation-tagged per frame.
+  // A row is owned by its home cyclic lane as a locality hint, but any lane
+  // may steal it if the home lane has not started it yet.
+  int *fp_row_state;
+  int fp_row_state_capacity;
+  int fp_row_generation;
+  int fp_row_rows;
+  // Per tile-row consumer progress and producer publication cursors.
+  int *fp_row_consumer_col;
+  int *fp_row_publish_last;
+  int fp_row_slice_capacity;
   // Source-only Haar energies indexed by macroblock, plus the coarse strip
   // work queue used by idle LAP row lanes. Retained across frames.
   int *wavelet_energy;
@@ -337,13 +383,38 @@ typedef struct {
   int wavelet_total_strips;
   int wavelet_mt_enabled;
   int wavelet_next_strip;
-  // Per tile-row integer summaries and compact floating stream.
+  // Claimable (0,0) motion-error strips and their published row cache.
+  FirstPassZeroMotionErrors *zero_motion_cache;
+  int *zero_motion_state;
+  int zero_motion_cache_capacity;
+  int zero_motion_state_capacity;
+  int zero_motion_mb_rows;
+  int zero_motion_mb_cols;
+  int zero_motion_strips_per_row;
+  int zero_motion_total_strips;
+  int zero_motion_mt_enabled;
+  int zero_motion_next_strip;
+  // Immutable frame views captured for helper lanes for the current frame.
+  const uint16_t *zm_src_y;
+  const uint16_t *zm_last_y;
+  const uint16_t *zm_unscaled_y;
+  int zm_src_stride;
+  int zm_recon_stride;
+  int zm_last_stride;
+  int zm_unscaled_stride;
+  int zm_bitdepth;
+  // Per tile-row integer summaries. Floating terms and raw-error moments are
+  // folded on the row owners into these padded partials.
   FirstPassIntStats *row_int_stats;
-  FirstPassFloatStats *mb_float_stats;
   int row_int_stats_capacity;
-  int mb_float_stats_capacity;
   // Per-LAP-lane raw motion error sums folded after the FP join.
   int64_t *slot_raw_motion_err_sum;
+  // Parallel reference-search task pool for expensive first-pass blocks.
+  FirstPassRefTask *ref_tasks;
+  int ref_task_capacity;
+  int ref_tasks_enabled;
+  int ref_task_alloc;
+  int ref_task_pending;
   // Number of live row-mt first-pass workers in the last frame (0 if serial).
   int fp_live_workers;
 } FirstPassData;
@@ -364,6 +435,11 @@ int64_t av2_first_pass_row_raw_sum(struct AV2_COMP *cpi,
                                    struct ThreadData *td,
                                    struct TileDataEnc *tile_data, int mb_row);
 int av2_fp_row_sync_ready(void *row_mt_sync, int r, int c);
+int av2_fp_row_sync_available(void *row_mt_sync, int r);
+int av2_fp_row_has_waiter(void *row_mt_sync, int r);
+int av2_fp_row_try_reserve(void *cpi, int row);
+void av2_fp_begin_row_mt(struct AV2_COMP *cpi, int rows, int num_slices,
+                         int ref_tasks_enabled);
 void av2_end_first_pass(struct AV2_COMP *cpi);
 
 void av2_twopass_zero_stats(FIRSTPASS_STATS *section);

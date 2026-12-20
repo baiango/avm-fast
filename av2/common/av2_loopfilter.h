@@ -111,6 +111,14 @@ void loop_filter_tip_plane_horz_cols(struct AV2Common *cm, const int plane,
                                      uint16_t *dst, const int dst_stride,
                                      const int plane_h, const int col_start,
                                      const int col_end);
+void loop_filter_tip_plane_horz_cols_rows(struct AV2Common *cm, const int plane,
+                                          uint16_t *dst,
+                                          const int dst_stride,
+                                          const int plane_h,
+                                          const int col_start,
+                                          const int col_end,
+                                          const int row_start,
+                                          const int row_end);
 void setup_tip_dst_planes(struct AV2Common *const cm, MACROBLOCKD *xd,
                           const int plane, const int tpl_row,
                           const int tpl_col);

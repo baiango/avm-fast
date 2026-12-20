@@ -58,6 +58,7 @@
 #include "av2/common/resize.h"
 #include "av2/common/tile_common.h"
 #include "av2/common/tip.h"
+#include "av2/common/av2_loopfilter.h"
 
 #include "av2/encoder/aq_complexity.h"
 #include "av2/encoder/aq_cyclicrefresh.h"
@@ -95,6 +96,7 @@
 #include "av2/encoder/segmentation.h"
 #include "av2/encoder/speed_features.h"
 #include "av2/encoder/subgop.h"
+#include "av2/encoder/temporal_filter.h"
 #include "av2/encoder/tip_search.h"
 #include "av2/encoder/tpl_model.h"
 
@@ -2450,6 +2452,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
 #if CONFIG_MULTITHREAD
   pthread_mutex_t *const enc_row_mt_mutex_ = mt_info->enc_row_mt.mutex_;
   pthread_mutex_t *const gm_mt_mutex_ = mt_info->gm_sync.mutex_;
+  pthread_cond_t *const gm_mt_cond_ = mt_info->gm_sync.cond_;
   if (enc_row_mt_mutex_ != NULL) {
     pthread_mutex_destroy(enc_row_mt_mutex_);
     avm_free(enc_row_mt_mutex_);
@@ -2457,6 +2460,10 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   if (gm_mt_mutex_ != NULL) {
     pthread_mutex_destroy(gm_mt_mutex_);
     avm_free(gm_mt_mutex_);
+  }
+  if (gm_mt_cond_ != NULL) {
+    pthread_cond_destroy(gm_mt_cond_);
+    avm_free(gm_mt_cond_);
   }
 #endif
   av2_row_mt_mem_dealloc(cpi);
@@ -2490,6 +2497,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
 
   av2_ccso_ctx_free(cpi);
   av2_lfmt_pool_release(cpi);
+  av2_tf_scratch_release(cpi);
   av2_lfmt_gdf_scratch_release(cpi);
 
   av2_remove_common(cm);
@@ -8027,6 +8035,7 @@ static TipEncTeam *tip_enc_team_create(AV2_COMP *cpi) {
     return NULL;
   }
   memset(team->workers, 0, (size_t)num_aux * sizeof(*team->workers));
+  const MACROBLOCKD *const template_xd = &cpi->td.mb.e_mbd;
   for (int i = 0; i < num_aux; ++i) {
     TipEncWorker *const tw = &team->workers[i];
     tw->wd.tmp_conv_dst = (CONV_BUF_TYPE *)avm_memalign(
@@ -8042,7 +8051,15 @@ static TipEncTeam *tip_enc_team_create(AV2_COMP *cpi) {
       tip_enc_team_destroy(team);
       return NULL;
     }
+    // Prepare every lane's scratch MACROBLOCKD once on the controller thread
+    // so offset groups can use disjoint lanes concurrently.
+    tw->wd.xd = *template_xd;
+    tw->wd.xd.tmp_conv_dst = tw->wd.tmp_conv_dst;
+    tw->wd.xd.opfl_vxy_bufs = tw->opfl_vxy_bufs;
+    tw->wd.xd.opfl_gxy_bufs = tw->opfl_gxy_bufs;
+    tw->wd.xd.opfl_dst_bufs = tw->opfl_dst_bufs;
   }
+  team->xd_initialized = 1;
   return team;
 }
 
@@ -8418,6 +8435,611 @@ static int64_t tip_luma_sse_bounded_mt(
   return sse;
 }
 
+// R50: streaming TIP synthesis/filter/score pipeline. Helper lanes synthesize
+// row bands and publish per-band readiness; the leader lane filters a band as
+// soon as the neighboring rows it needs are ready and scores finalized luma
+// rows in order, cancelling remaining bands once the RD bound cannot be beaten.
+#define TIP_STREAM_FILTER_HALO 16
+
+typedef struct TipStreamJob {
+  AV2_COMMON *cm;
+  void *search_ctx;
+  CalcSubpelParamsFunc calc_subpel_params_func;
+  int copy_refined_mvs;
+  int plane_start;
+  int plane_end;
+  int mvs_rows;
+  int mvs_cols;
+  int unit_blk_size;
+  int step;
+  int num_rows;
+  int num_bands;
+  int band_start[TIP_MAX_ROW_BANDS];
+  int band_end[TIP_MAX_ROW_BANDS];
+  int next_band;
+  uint8_t band_done[TIP_MAX_ROW_BANDS];
+  int bands_finished;
+  int stop;
+  int apply_lf;
+  int extend_borders;
+  int do_luma_sse;
+  const YV12_BUFFER_CONFIG *src;
+  const YV12_BUFFER_CONFIG *dst;
+  int64_t rdmult;
+  int64_t rate_cost;
+  int bit_depth;
+  int64_t incumbent_cost;
+  int64_t *shared_incumbent;
+  int64_t *shared_neighbor;
+  int64_t luma_sse;
+  int luma_stopped;
+} TipStreamJob;
+
+typedef struct {
+  TipStreamJob *job;
+  TipEncWorker *tw;
+} TipStreamWorkerArg;
+
+typedef struct {
+  TipEncTeam *team;
+  AV2_COMMON *cm;
+  MACROBLOCKD *leader_xd;
+  CONV_BUF_TYPE *leader_tmp;
+  int aux_idx[MAX_NUM_THREADS];
+  int n_aux;
+  int plane_start;
+  int plane_end;
+  int extend_borders;
+  int apply_lf;
+  int copy_refined_mvs;
+  void *search_ctx;
+  int do_luma_sse;
+  const YV12_BUFFER_CONFIG *src;
+  int64_t rdmult;
+  int64_t rate_cost;
+  int bit_depth;
+  int64_t incumbent_cost;
+  int64_t *shared_incumbent;
+  int64_t *shared_neighbor;
+  int64_t luma_sse;
+  int luma_stopped;
+} TipStreamReq;
+
+typedef struct {
+  AV2_COMMON cm;
+  RefCntBuffer frame;
+  void *search_ctx;
+  int ready;
+  int_mv mv;
+  int luma_stopped;
+  int full_valid;
+  int64_t luma_sse;
+  int64_t luma_rdcost;
+  int64_t raw_sse;
+  int64_t full_rdcost;
+} TipCand;
+
+typedef struct {
+  AV2_COMP *cpi;
+  TipEncTeam *team;
+  TipCand *cands;
+  int num_cands;
+  int lf_enabled;
+  int defer_chroma;
+  int num_planes;
+  const YV12_BUFFER_CONFIG *src;
+  int64_t rdmult;
+  int64_t luma_rate_cost;
+  int bit_depth;
+} TipCandPool;
+
+typedef struct {
+  TipCandPool *pool;
+  TipCand *cand;
+  MACROBLOCKD *leader_xd;
+  CONV_BUF_TYPE *leader_tmp;
+  int aux_idx[MAX_NUM_THREADS];
+  int n_aux;
+  int_mv ref_mv;
+  int64_t incumbent_cost;
+  int64_t *shared_incumbent;
+  int64_t *shared_neighbor;
+} TipCandTask;
+
+static INLINE void tip_atomic_min_i64(int64_t *ptr, const int64_t value) {
+  int64_t cur = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+  while (value < cur &&
+         !__atomic_compare_exchange_n(ptr, &cur, value, 0, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+  }
+}
+
+static void tip_stream_synth_band(TipStreamJob *const job,
+                                  MACROBLOCKD *const xd,
+                                  CONV_BUF_TYPE *const tmp_conv_dst,
+                                  const int band) {
+  for (int r = job->band_start[band]; r < job->band_end[band]; ++r) {
+    const int blk_row = r * job->step;
+    av2_tip_setup_tip_frame_row_ctx(
+        job->search_ctx, job->cm, xd, blk_row, 0, job->mvs_rows,
+        job->mvs_cols, job->mvs_cols, job->unit_blk_size,
+        MAX_BLOCK_SIZE_WITH_SAME_MV, NULL, tmp_conv_dst,
+        job->calc_subpel_params_func, job->copy_refined_mvs,
+        job->plane_start, job->plane_end);
+  }
+  __atomic_store_n(&job->band_done[band], 1, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&job->bands_finished, 1, __ATOMIC_RELEASE);
+}
+
+static int tip_stream_worker_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_enc_lfmt_qos();
+  TipStreamWorkerArg *const wa = (TipStreamWorkerArg *)arg1;
+  TipStreamJob *const job = wa->job;
+  TIPWorkerData *const wd = &wa->tw->wd;
+  for (;;) {
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) break;
+    const int band =
+        __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (band >= job->num_bands) break;
+    tip_stream_synth_band(job, &wd->xd, wd->tmp_conv_dst, band);
+  }
+  return 1;
+}
+
+// Wait for a band while letting an otherwise idle leader claim and synthesize
+// unclaimed bands itself, so small teams still use all lanes for synthesis.
+static void tip_stream_wait_band(TipStreamJob *const job,
+                                 MACROBLOCKD *const leader_xd,
+                                 CONV_BUF_TYPE *const leader_tmp,
+                                 const int band) {
+  while (!__atomic_load_n(&job->band_done[band], __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) return;
+    const int nb =
+        __atomic_fetch_add(&job->next_band, 1, __ATOMIC_RELAXED);
+    if (nb < job->num_bands) {
+      tip_stream_synth_band(job, leader_xd, leader_tmp, nb);
+      continue;
+    }
+    if (__atomic_load_n(&job->stop, __ATOMIC_ACQUIRE)) return;
+    tip_sse_pause();
+  }
+}
+
+static void tip_stream_filter_band(TipStreamJob *const job, MACROBLOCKD *xd,
+                                   const int y0, const int y1,
+                                   const int vertical) {
+  AV2_COMMON *const cm = job->cm;
+  for (int plane = job->plane_start; plane < job->plane_end; ++plane) {
+    setup_tip_dst_planes(cm, xd, plane, 0, 0);
+    const struct buf_2d *const dst_buf = &xd->tip_plane[plane].dst;
+    const int ssy = plane > 0 ? cm->seq_params.subsampling_y : 0;
+    const int cy0 = y0 >> ssy;
+    const int cy1 =
+        AVMMIN(dst_buf->height, (y1 + ((1 << ssy) - 1)) >> ssy);
+    if (cy1 <= cy0) continue;
+    if (vertical) {
+      loop_filter_tip_plane_vert_rows(cm, plane, dst_buf->buf,
+                                      dst_buf->stride, dst_buf->width, cy0,
+                                      cy1);
+    } else {
+      loop_filter_tip_plane_horz_cols_rows(cm, plane, dst_buf->buf,
+                                           dst_buf->stride, dst_buf->height,
+                                           0, dst_buf->width, cy0, cy1);
+    }
+  }
+}
+
+static int tip_stream_score_rows(TipStreamJob *const job, int *const scored_y,
+                                 int target_y) {
+  if (!job->do_luma_sse) {
+    *scored_y = target_y;
+    return 1;
+  }
+  const int height = job->src->y_crop_height;
+  if (target_y > height) target_y = height;
+  const int width = job->src->y_crop_width;
+  while (*scored_y < target_y) {
+    const int y = *scored_y;
+    const int h = AVMMIN(16, target_y - y);
+    job->luma_sse += avm_highbd_get_y_sse_part(job->src, job->dst, 0, width,
+                                               y, h);
+    *scored_y += h;
+    const int64_t neighbor =
+        job->shared_neighbor != NULL
+            ? __atomic_load_n(job->shared_neighbor, __ATOMIC_RELAXED)
+            : INT64_MAX;
+    const int64_t incumbent =
+        job->shared_incumbent != NULL
+            ? __atomic_load_n(job->shared_incumbent, __ATOMIC_RELAXED)
+            : job->incumbent_cost;
+    if (neighbor != INT64_MAX) {
+      const int64_t cost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+          job->rdmult, job->rate_cost, job->luma_sse, job->bit_depth);
+      if (cost >= incumbent && cost >= neighbor) {
+        job->luma_stopped = 1;
+        __atomic_store_n(&job->stop, 1, __ATOMIC_RELEASE);
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int tip_stream_run(TipStreamReq *const req) {
+  AV2_COMMON *const cm = req->cm;
+  TipEncTeam *const team = req->team;
+  const int mvs_rows =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_rows, TMVP_SHIFT_BITS);
+  const int mvs_cols =
+      ROUND_POWER_OF_TWO(cm->mi_params.mi_cols, TMVP_SHIFT_BITS);
+  const int unit_blk_size = tip_enc_unit_blk_size(cm);
+  const int step = unit_blk_size >> TMVP_MI_SZ_LOG2;
+  const int num_rows = (mvs_rows + step - 1) / step;
+  req->luma_sse = 0;
+  req->luma_stopped = 0;
+
+  if (team == NULL || req->n_aux <= 0 || num_rows <= 1) {
+    // Serial fallback on the leader's scratch.
+    if (req->search_ctx != NULL) {
+      av2_tip_enc_search_ctx_prepare_width(req->search_ctx, mvs_cols,
+                                           unit_blk_size,
+                                           MAX_BLOCK_SIZE_WITH_SAME_MV);
+    }
+    av2_setup_tip_frame_plane_range_ctx(
+        req->search_ctx, cm, req->leader_xd, NULL, req->leader_tmp,
+        av2_enc_calc_subpel_params, req->copy_refined_mvs, req->plane_start,
+        req->plane_end, 0);
+    if (req->apply_lf) {
+      loop_filter_tip_frame(cm, req->leader_xd, req->plane_start,
+                            req->plane_end);
+    }
+    if (req->extend_borders) {
+      avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf,
+                               av2_num_planes(cm), cm->decoding);
+    }
+    if (req->do_luma_sse) {
+      const YV12_BUFFER_CONFIG *const dst = &cm->tip_ref.tip_frame->buf;
+      const int width = req->src->y_crop_width;
+      const int height = req->src->y_crop_height;
+      int64_t sse = 0;
+      if ((width & 15) != 0) {
+        sse = avm_highbd_get_y_sse(req->src, dst);
+      } else {
+        for (int row = 0; row < height; row += 16) {
+          const int stripe_h = AVMMIN(16, height - row);
+          sse += avm_highbd_get_y_sse_part(req->src, dst, 0, width, row,
+                                           stripe_h);
+          const int64_t neighbor =
+              req->shared_neighbor != NULL
+                  ? __atomic_load_n(req->shared_neighbor, __ATOMIC_RELAXED)
+                  : INT64_MAX;
+          const int64_t incumbent =
+              req->shared_incumbent != NULL
+                  ? __atomic_load_n(req->shared_incumbent, __ATOMIC_RELAXED)
+                  : req->incumbent_cost;
+          if (neighbor != INT64_MAX) {
+            const int64_t cost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+                req->rdmult, req->rate_cost, sse, req->bit_depth);
+            if (cost >= incumbent && cost >= neighbor) {
+              req->luma_sse = sse;
+              req->luma_stopped = 1;
+              return 1;
+            }
+          }
+        }
+      }
+      req->luma_sse = sse;
+    }
+    return 1;
+  }
+
+  if (req->search_ctx != NULL) {
+    av2_tip_enc_search_ctx_prepare_width(req->search_ctx, mvs_cols,
+                                         unit_blk_size,
+                                         MAX_BLOCK_SIZE_WITH_SAME_MV);
+  }
+  TipStreamJob job;
+  memset(&job, 0, sizeof(job));
+  job.cm = cm;
+  job.search_ctx = req->search_ctx;
+  job.calc_subpel_params_func = av2_enc_calc_subpel_params;
+  job.copy_refined_mvs = req->copy_refined_mvs;
+  job.plane_start = req->plane_start;
+  job.plane_end = req->plane_end;
+  job.mvs_rows = mvs_rows;
+  job.mvs_cols = mvs_cols;
+  job.unit_blk_size = unit_blk_size;
+  job.step = step;
+  job.num_rows = num_rows;
+  job.apply_lf = req->apply_lf;
+  job.extend_borders = req->extend_borders;
+  job.do_luma_sse = req->do_luma_sse;
+  job.src = req->src;
+  job.dst = &cm->tip_ref.tip_frame->buf;
+  job.rdmult = req->rdmult;
+  job.rate_cost = req->rate_cost;
+  job.bit_depth = req->bit_depth;
+  job.incumbent_cost = req->incumbent_cost;
+  job.shared_incumbent = req->shared_incumbent;
+  job.shared_neighbor = req->shared_neighbor;
+  // Leave one band for the leader's own last-band path only in the old setup;
+  // here helpers may take all bands while the leader streams filters/scores.
+  const int n_plane_workers = req->n_aux + 1;
+  job.num_bands = av2_tip_enc_plan_row_bands(
+      cm, unit_blk_size, MAX_BLOCK_SIZE_WITH_SAME_MV, num_rows, step,
+      mvs_cols, n_plane_workers, job.band_start, job.band_end,
+      TIP_MAX_ROW_BANDS);
+  if (job.num_bands <= 0) {
+    TipStreamReq serial = *req;
+    serial.n_aux = 0;
+    return tip_stream_run(&serial);
+  }
+  job.next_band = 0;
+  const int n_launch = AVMMIN(req->n_aux, job.num_bands);
+  TipStreamWorkerArg args[MAX_NUM_THREADS];
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < n_launch; ++i) {
+    const int lane = req->aux_idx[i];
+    args[i].job = &job;
+    args[i].tw = &team->workers[lane];
+    AVxWorker *const worker = &team->aux_workers[lane];
+    worker->hook = tip_stream_worker_hook;
+    worker->data1 = &args[i];
+    worker->data2 = NULL;
+    winterface->launch(worker);
+  }
+
+  uint8_t vert_done[TIP_MAX_ROW_BANDS];
+  memset(vert_done, 0, sizeof(vert_done));
+  int scored_y = 0;
+  int borders_extended = 0;
+  const int frame_h = job.dst->y_crop_height;
+  for (int h = 0; h < job.num_bands; ++h) {
+    if (__atomic_load_n(&job.stop, __ATOMIC_ACQUIRE)) break;
+    const int y0 = job.band_start[h] * unit_blk_size;
+    const int y1 = AVMMIN(job.band_end[h] * unit_blk_size, frame_h);
+    tip_stream_wait_band(&job, req->leader_xd, req->leader_tmp, h);
+    if (__atomic_load_n(&job.stop, __ATOMIC_ACQUIRE)) break;
+    if (job.apply_lf) {
+      if (!vert_done[h]) {
+        tip_stream_filter_band(&job, req->leader_xd, y0,
+                               job.band_end[h] * unit_blk_size, 1);
+        vert_done[h] = 1;
+      }
+      if (h + 1 < job.num_bands) {
+        tip_stream_wait_band(&job, req->leader_xd, req->leader_tmp, h + 1);
+        if (__atomic_load_n(&job.stop, __ATOMIC_ACQUIRE)) break;
+        if (!vert_done[h + 1]) {
+          const int ny0 = job.band_start[h + 1] * unit_blk_size;
+          const int ny1 = job.band_end[h + 1] * unit_blk_size;
+          tip_stream_filter_band(&job, req->leader_xd, ny0, ny1, 1);
+          vert_done[h + 1] = 1;
+        }
+      }
+    }
+    if (job.extend_borders && !borders_extended &&
+        __atomic_load_n(&job.bands_finished, __ATOMIC_ACQUIRE) >=
+            job.num_bands) {
+      avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf,
+                               av2_num_planes(cm), cm->decoding);
+      borders_extended = 1;
+    }
+    if (job.apply_lf) {
+      tip_stream_filter_band(&job, req->leader_xd, y0,
+                             AVMMIN(y1, frame_h), 0);
+    }
+    int target_y = y1;
+    if (job.apply_lf && h + 1 < job.num_bands) {
+      target_y = y1 - TIP_STREAM_FILTER_HALO;
+      if (target_y < y0) target_y = y0;
+    }
+    if (target_y > scored_y) {
+      if (!tip_stream_score_rows(&job, &scored_y, target_y)) break;
+    }
+  }
+  if (job.luma_stopped) __atomic_store_n(&job.stop, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < n_launch; ++i) {
+    if (!winterface->sync(&team->aux_workers[req->aux_idx[i]])) {
+      assert(0 && "TIP stream worker failed");
+    }
+  }
+  if (!job.luma_stopped) {
+    if (job.extend_borders && !borders_extended) {
+      avm_extend_frame_borders(&cm->tip_ref.tip_frame->buf,
+                               av2_num_planes(cm), cm->decoding);
+      borders_extended = 1;
+    }
+    if (job.do_luma_sse && scored_y < frame_h) {
+      (void)tip_stream_score_rows(&job, &scored_y, frame_h);
+    }
+  }
+  req->luma_sse = job.luma_sse;
+  req->luma_stopped = job.luma_stopped;
+  return 1;
+}
+
+static void tip_cand_eval(TipCandTask *const task) {
+  TipCandPool *const pool = task->pool;
+  TipCand *const cand = task->cand;
+  cand->mv = task->ref_mv;
+  cand->luma_stopped = 0;
+  cand->full_valid = 0;
+  cand->luma_sse = 0;
+  cand->luma_rdcost = INT64_MAX;
+  cand->raw_sse = 0;
+  cand->full_rdcost = INT64_MAX;
+  cand->cm.tip_global_motion = task->ref_mv;
+  cand->cm.tip_interp_filter = MULTITAP_SHARP;
+
+  TipStreamReq luma;
+  memset(&luma, 0, sizeof(luma));
+  luma.team = pool->team;
+  luma.cm = &cand->cm;
+  luma.leader_xd = task->leader_xd;
+  luma.leader_tmp = task->leader_tmp;
+  for (int i = 0; i < task->n_aux; ++i) luma.aux_idx[i] = task->aux_idx[i];
+  luma.n_aux = task->n_aux;
+  luma.plane_start = 0;
+  luma.plane_end = pool->defer_chroma ? 1 : pool->num_planes;
+  luma.extend_borders = pool->defer_chroma ? 0 : 1;
+  luma.apply_lf = pool->lf_enabled;
+  luma.copy_refined_mvs = 0;
+  luma.search_ctx = cand->search_ctx;
+  luma.do_luma_sse = 1;
+  luma.src = pool->src;
+  luma.rdmult = pool->rdmult;
+  luma.rate_cost = pool->luma_rate_cost;
+  luma.bit_depth = pool->bit_depth;
+  luma.incumbent_cost = task->incumbent_cost;
+  luma.shared_incumbent = task->shared_incumbent;
+  luma.shared_neighbor = task->shared_neighbor;
+  if (!tip_stream_run(&luma)) return;
+  cand->luma_sse = luma.luma_sse;
+  cand->luma_stopped = luma.luma_stopped;
+  if (cand->luma_stopped) return;
+  cand->luma_rdcost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+      pool->rdmult, pool->luma_rate_cost, cand->luma_sse, pool->bit_depth);
+  if (task->shared_neighbor != NULL) {
+    tip_atomic_min_i64(task->shared_neighbor, cand->luma_rdcost);
+  }
+  // Chroma is only needed when luma can improve the batch-start incumbent.
+  if (cand->luma_rdcost >= task->incumbent_cost) return;
+  if (pool->defer_chroma) {
+    TipStreamReq chroma;
+    memset(&chroma, 0, sizeof(chroma));
+    chroma.team = pool->team;
+    chroma.cm = &cand->cm;
+    chroma.leader_xd = task->leader_xd;
+    chroma.leader_tmp = task->leader_tmp;
+    for (int i = 0; i < task->n_aux; ++i)
+      chroma.aux_idx[i] = task->aux_idx[i];
+    chroma.n_aux = task->n_aux;
+    chroma.plane_start = 1;
+    chroma.plane_end = pool->num_planes;
+    chroma.extend_borders = 1;
+    chroma.apply_lf = pool->lf_enabled;
+    chroma.copy_refined_mvs = 0;
+    chroma.search_ctx = cand->search_ctx;
+    chroma.do_luma_sse = 0;
+    chroma.src = pool->src;
+    chroma.rdmult = pool->rdmult;
+    chroma.rate_cost = pool->luma_rate_cost;
+    chroma.bit_depth = pool->bit_depth;
+    chroma.incumbent_cost = task->incumbent_cost;
+    if (!tip_stream_run(&chroma)) return;
+    if (chroma.luma_stopped) return;
+  }
+  const YV12_BUFFER_CONFIG *const src = pool->src;
+  const YV12_BUFFER_CONFIG *const dst = &cand->frame.buf;
+  int64_t raw = cand->luma_sse;
+  raw += avm_highbd_sse(src->u_buffer, src->uv_stride, dst->u_buffer,
+                        dst->uv_stride, src->uv_width, src->uv_height);
+  raw += avm_highbd_sse(src->v_buffer, src->uv_stride, dst->v_buffer,
+                        dst->uv_stride, src->uv_width, src->uv_height);
+  cand->raw_sse = raw;
+  cand->full_rdcost = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+      pool->rdmult, pool->luma_rate_cost, raw, pool->bit_depth);
+  cand->full_valid = 1;
+  if (task->shared_neighbor != NULL) {
+    tip_atomic_min_i64(task->shared_neighbor, cand->full_rdcost);
+  }
+  if (task->shared_incumbent != NULL) {
+    tip_atomic_min_i64(task->shared_incumbent, cand->full_rdcost);
+  }
+}
+
+static int tip_cand_driver_hook(void *arg1, void *arg2) {
+  (void)arg2;
+  tip_enc_lfmt_qos();
+  tip_cand_eval((TipCandTask *)arg1);
+  return 1;
+}
+
+static int tip_cand_pool_init(TipCandPool *const pool, AV2_COMP *cpi,
+                              TipEncTeam *const team, const int lf_enabled,
+                              const int defer_chroma, const int num_planes,
+                              const YV12_BUFFER_CONFIG *const src,
+                              const int64_t rdmult) {
+  memset(pool, 0, sizeof(*pool));
+  AV2_COMMON *const cm = &cpi->common;
+  if (team == NULL || team->num_aux < 1) return 0;
+  // Give every concurrent offset candidate its own leader lane plus at least
+  // one synthesis helper while dividing the team between offsets and spatial
+  // work. Leaders also help synthesize while waiting for band readiness.
+  int max_spec = AVMMIN(4, AVMMAX(1, (team->num_aux + 1) / 2));
+  const size_t bytes_per_cand =
+      (size_t)cm->width * (size_t)cm->height * 6u + (2u << 20);
+  const size_t cap = (128u << 20);
+  int mem_spec = bytes_per_cand > 0 ? (int)(cap / bytes_per_cand) : 1;
+  if (mem_spec < 1) return 0;
+  if (max_spec > mem_spec) max_spec = mem_spec;
+  if (max_spec < 1) return 0;
+  pool->cands =
+      (TipCand *)avm_calloc((size_t)max_spec, sizeof(*pool->cands));
+  if (pool->cands == NULL) return 0;
+  pool->cpi = cpi;
+  pool->team = team;
+  pool->num_cands = 0;
+  pool->lf_enabled = lf_enabled;
+  pool->defer_chroma = defer_chroma;
+  pool->num_planes = num_planes;
+  pool->src = src;
+  pool->rdmult = rdmult;
+  pool->luma_rate_cost = (int64_t)(13 << 5);
+  pool->bit_depth = cm->seq_params.bit_depth;
+  for (int i = 0; i < max_spec; ++i) {
+    TipCand *const cand = &pool->cands[i];
+    cand->cm = *cm;
+    memset(&cand->frame, 0, sizeof(cand->frame));
+    cand->frame.frame_type = INTER_FRAME;
+    if (avm_realloc_frame_buffer(
+            &cand->frame.buf, cm->width, cm->height,
+            cm->seq_params.subsampling_x, cm->seq_params.subsampling_y,
+            cpi->oxcf.border_in_pixels, cm->features.byte_alignment, NULL,
+            NULL, NULL, false) != 0) {
+      break;
+    }
+    cand->cm.tip_ref.tip_frame = &cand->frame;
+    cand->cm.tip_ref.tmp_tip_frame = &cand->frame;
+    cand->search_ctx = av2_tip_enc_search_ctx_create(
+        &cand->cm,
+        ROUND_POWER_OF_TWO(cand->cm.mi_params.mi_cols, TMVP_SHIFT_BITS));
+    if (cand->search_ctx == NULL) {
+      avm_free_frame_buffer(&cand->frame.buf);
+      break;
+    }
+    cand->ready = 1;
+    pool->num_cands++;
+  }
+  if (pool->num_cands < 1) {
+    for (int i = 0; i < max_spec; ++i) {
+      if (pool->cands[i].search_ctx != NULL)
+        av2_tip_enc_search_ctx_destroy(pool->cands[i].search_ctx);
+      avm_free_frame_buffer(&pool->cands[i].frame.buf);
+    }
+    avm_free(pool->cands);
+    pool->cands = NULL;
+    pool->num_cands = 0;
+    return 0;
+  }
+  return 1;
+}
+
+static void tip_cand_pool_destroy(TipCandPool *const pool) {
+  if (pool == NULL || pool->cands == NULL) return;
+  for (int i = 0; i < pool->num_cands; ++i) {
+    TipCand *const cand = &pool->cands[i];
+    if (cand->search_ctx != NULL)
+      av2_tip_enc_search_ctx_destroy(cand->search_ctx);
+    avm_free_frame_buffer(&cand->frame.buf);
+  }
+  // Free any partially initialized trailing candidate frames.
+  avm_free(pool->cands);
+  pool->cands = NULL;
+  pool->num_cands = 0;
+}
+
 static INLINE int compute_tip_direct_output_mode_RD(
     AV2_COMP *cpi, uint8_t *dest, size_t *size, int64_t *sse, int64_t *rate,
     int *largest_tile_id, TipNormalSseCache *normal_sse_cache) {
@@ -8566,79 +9188,158 @@ static INLINE int compute_tip_direct_output_mode_RD(
     // luma RD bound accepts the offset.
     const int defer_chroma = !is_any_mv_refinement_allowed_in_tip(cm);
     const int num_planes = av2_num_planes(cm);
+    TipCandPool cand_pool;
+    memset(&cand_pool, 0, sizeof(cand_pool));
+    const int tip_lf_enabled = cm->seq_params.enable_lf_sub_pu &&
+                               cm->features.allow_lf_sub_pu &&
+                               cm->lf.apply_deblocking_filter_tip;
+    const int have_cand_pool = tip_cand_pool_init(
+        &cand_pool, cpi, tip_team, tip_lf_enabled, defer_chroma, num_planes,
+        cpi->source, rdmult);
+    sym_rate_cost = 13;
     while (search_step > 0) {
       const uint64_t prev_best_mv_as_int = best_mv.as_int;
       int64_t best_neighbor_sse = INT64_MAX;
+      int_mv legal_mv[8];
+      int legal_n = 0;
       for (int idx = 0; idx < 8; ++idx) {
         ref_mv.as_mv.row = best_center[0] + search_dir[idx][0] * search_step;
         ref_mv.as_mv.col = best_center[1] + search_dir[idx][1] * search_step;
-
         if (abs(ref_mv.as_mv.row) > 15 || abs(ref_mv.as_mv.col) > 15) continue;
-
-        cm->tip_global_motion.as_int = ref_mv.as_int;
-        if (defer_chroma) {
-          tip_enc_setup_frame_mt(
-              tip_team, cpi, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-              av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 0, 1,
-              0 /* extend_borders */, tip_search_ctx);
-        } else {
-          tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
-                                 td->mb.tmp_conv_dst,
-                                 av2_enc_calc_subpel_params,
-                                 0 /* copy_refined_mvs */, 0, num_planes,
-                                 1 /* extend_borders */, tip_search_ctx);
-        }
-        if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
+        legal_mv[legal_n++] = ref_mv;
+      }
+      if (!have_cand_pool) {
+        for (int li = 0; li < legal_n; ++li) {
+          ref_mv = legal_mv[li];
+          cm->tip_global_motion.as_int = ref_mv.as_int;
           if (defer_chroma) {
-            av2_enc_loop_filter_tip_frame(cpi, 0, 1);
+            tip_enc_setup_frame_mt(
+                tip_team, cpi, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+                av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 0, 1,
+                0 /* extend_borders */, tip_search_ctx);
           } else {
-            av2_enc_loop_filter_tip_frame(cpi, 0, num_planes);
+            tip_enc_setup_frame_mt(tip_team, cpi, &td->mb.e_mbd, NULL,
+                                   td->mb.tmp_conv_dst,
+                                   av2_enc_calc_subpel_params,
+                                   0 /* copy_refined_mvs */, 0, num_planes,
+                                   1 /* extend_borders */, tip_search_ctx);
+          }
+          if (cm->seq_params.enable_lf_sub_pu &&
+              cm->features.allow_lf_sub_pu) {
+            if (defer_chroma) {
+              av2_enc_loop_filter_tip_frame(cpi, 0, 1);
+            } else {
+              av2_enc_loop_filter_tip_frame(cpi, 0, num_planes);
+            }
+          }
+          const int64_t luma_rate_cost = (int64_t)(sym_rate_cost << 5);
+          int luma_stopped = 0;
+          int64_t this_sse = tip_luma_sse_bounded_mt(
+              cpi, cpi->source, tip_frame_buf, rdmult, luma_rate_cost,
+              cm->seq_params.bit_depth, best_sse, best_neighbor_sse,
+              &luma_stopped);
+          if (luma_stopped) continue;
+          const int64_t luma_rdcost =
+              (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+                  rdmult, luma_rate_cost, this_sse, cm->seq_params.bit_depth);
+          if (luma_rdcost < best_neighbor_sse)
+            best_neighbor_sse = luma_rdcost;
+          if (luma_rdcost >= best_sse) continue;
+          if (defer_chroma) {
+            tip_enc_setup_frame_mt(
+                tip_team, cpi, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
+                av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 1,
+                num_planes, 1 /* extend_borders */, tip_search_ctx);
+            if (cm->seq_params.enable_lf_sub_pu &&
+                cm->features.allow_lf_sub_pu) {
+              av2_enc_loop_filter_tip_frame(cpi, 1, num_planes);
+            }
+          }
+          this_sse += avm_highbd_sse(
+              cpi->source->u_buffer, cpi->source->uv_stride,
+              tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
+              cpi->source->uv_width, cpi->source->uv_height);
+          this_sse += avm_highbd_sse(
+              cpi->source->v_buffer, cpi->source->uv_stride,
+              tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
+              cpi->source->uv_width, cpi->source->uv_height);
+          const int64_t raw_this_sse = this_sse;
+          this_sse = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
+              rdmult, (sym_rate_cost << 5), this_sse, cm->seq_params.bit_depth);
+          if (this_sse < best_neighbor_sse) best_neighbor_sse = this_sse;
+          if (this_sse < best_sse) {
+            best_mv = ref_mv;
+            best_sse = this_sse;
+            best_motion_sse = raw_this_sse;
           }
         }
-
-        sym_rate_cost = 13;
-        const int64_t luma_rate_cost = (int64_t)(sym_rate_cost << 5);
-        int luma_stopped = 0;
-        int64_t this_sse =
-            tip_luma_sse_bounded_mt(cpi, cpi->source, tip_frame_buf, rdmult,
-                                    luma_rate_cost, cm->seq_params.bit_depth,
-                                    best_sse, best_neighbor_sse,
-                                    &luma_stopped);
-        if (luma_stopped) continue;
-        const int64_t luma_rdcost =
-            (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
-                rdmult, luma_rate_cost, this_sse, cm->seq_params.bit_depth);
-        if (luma_rdcost < best_neighbor_sse) best_neighbor_sse = luma_rdcost;
-        // Chroma distortion is non-negative, so once the luma-only RD cost
-        // already reaches the incumbent this offset cannot improve it. Skip
-        // both chroma planes and their synthesis in that case.
-        if (luma_rdcost >= best_sse) continue;
-        if (defer_chroma) {
-          tip_enc_setup_frame_mt(
-              tip_team, cpi, &td->mb.e_mbd, NULL, td->mb.tmp_conv_dst,
-              av2_enc_calc_subpel_params, 0 /* copy_refined_mvs */, 1,
-              num_planes, 1 /* extend_borders */, tip_search_ctx);
-          if (cm->seq_params.enable_lf_sub_pu && cm->features.allow_lf_sub_pu) {
-            av2_enc_loop_filter_tip_frame(cpi, 1, num_planes);
+      } else {
+        // R49: evaluate up to cand_pool.num_cands offsets simultaneously.
+        // Each candidate gets a private TIP frame/motion field; the team is
+        // divided into per-candidate leader lanes plus synthesis helpers.
+        const int max_batch = cand_pool.num_cands;
+        for (int base = 0; base < legal_n; base += max_batch) {
+          const int m = AVMMIN(max_batch, legal_n - base);
+          TipCandTask tasks[4];
+          const int helper_total = tip_team->num_aux - (m - 1);
+          int64_t shared_incumbent = best_sse;
+          int64_t shared_neighbor = best_neighbor_sse;
+          for (int c = 0; c < m; ++c) {
+            TipCandTask *const task = &tasks[c];
+            memset(task, 0, sizeof(*task));
+            task->pool = &cand_pool;
+            task->cand = &cand_pool.cands[c];
+            task->ref_mv = legal_mv[base + c];
+            task->incumbent_cost = best_sse;
+            task->shared_incumbent = &shared_incumbent;
+            task->shared_neighbor = &shared_neighbor;
+            if (c == 0) {
+              task->leader_xd = &td->mb.e_mbd;
+              task->leader_tmp = td->mb.tmp_conv_dst;
+            } else {
+              const int drv = c - 1;
+              task->leader_xd = &tip_team->workers[drv].wd.xd;
+              task->leader_tmp = tip_team->workers[drv].wd.tmp_conv_dst;
+            }
+            const int hstart = (m - 1) + (helper_total * c) / m;
+            const int hend = (m - 1) + (helper_total * (c + 1)) / m;
+            for (int h = hstart; h < hend; ++h) {
+              task->aux_idx[task->n_aux++] = h;
+            }
           }
-        }
-        this_sse +=
-            avm_highbd_sse(cpi->source->u_buffer, cpi->source->uv_stride,
-                           tip_frame_buf->u_buffer, tip_frame_buf->uv_stride,
-                           cpi->source->uv_width, cpi->source->uv_height);
-        this_sse +=
-            avm_highbd_sse(cpi->source->v_buffer, cpi->source->uv_stride,
-                           tip_frame_buf->v_buffer, tip_frame_buf->uv_stride,
-                           cpi->source->uv_width, cpi->source->uv_height);
-
-        const int64_t raw_this_sse = this_sse;
-        this_sse = (int64_t)RDCOST_DBL_WITH_NATIVE_BD_DIST(
-            rdmult, (sym_rate_cost << 5), this_sse, cm->seq_params.bit_depth);
-        if (this_sse < best_neighbor_sse) best_neighbor_sse = this_sse;
-        if (this_sse < best_sse) {
-          best_mv = ref_mv;
-          best_sse = this_sse;
-          best_motion_sse = raw_this_sse;
+          const AVxWorkerInterface *const winterface =
+              avm_get_worker_interface();
+          for (int c = 1; c < m; ++c) {
+            const int drv = c - 1;
+            AVxWorker *const worker = &tip_team->aux_workers[drv];
+            worker->hook = tip_cand_driver_hook;
+            worker->data1 = &tasks[c];
+            worker->data2 = NULL;
+            winterface->launch(worker);
+          }
+          tip_cand_eval(&tasks[0]);
+          for (int c = 1; c < m; ++c) {
+            const int drv = c - 1;
+            if (!winterface->sync(&tip_team->aux_workers[drv])) {
+              assert(0 && "TIP offset worker failed");
+            }
+          }
+          // Reduce completed candidate results in neighbor order.
+          for (int c = 0; c < m; ++c) {
+            TipCand *const cand = tasks[c].cand;
+            if (cand->luma_stopped || cand->luma_rdcost == INT64_MAX) continue;
+            if (cand->luma_rdcost < best_neighbor_sse)
+              best_neighbor_sse = cand->luma_rdcost;
+            if (cand->luma_rdcost >= best_sse) continue;
+            if (!cand->full_valid) continue;
+            if (cand->full_rdcost < best_neighbor_sse)
+              best_neighbor_sse = cand->full_rdcost;
+            if (cand->full_rdcost < best_sse) {
+              best_mv = tasks[c].ref_mv;
+              best_sse = cand->full_rdcost;
+              best_motion_sse = cand->raw_sse;
+            }
+          }
         }
       }
       const int center_moved = best_mv.as_int != prev_best_mv_as_int;
@@ -8657,6 +9358,7 @@ static INLINE int compute_tip_direct_output_mode_RD(
       best_center[1] = best_mv.as_mv.col;
       search_step >>= 1;
     }
+    tip_cand_pool_destroy(&cand_pool);
 
     cm->tip_global_motion = best_mv;
 

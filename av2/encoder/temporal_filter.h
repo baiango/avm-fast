@@ -16,7 +16,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+struct AV2_COMP;
 /*!\cond */
+
+// Releases the persistent per-lane temporal-filter scratch cache. Safe to call
+// when no cache exists; must be invoked when the encoder context is destroyed.
+void av2_tf_scratch_release(struct AV2_COMP *cpi);
 
 // TODO(any): These two variables are only used in avx2, sse2, sse4
 // implementations, where the block size is still hard coded. This should be

@@ -1615,6 +1615,26 @@ typedef struct {
 
 typedef struct TfPipeline TfPipeline;
 
+typedef struct TfScratchBundle {
+  unsigned char *base;
+  MACROBLOCK *mb;
+  size_t total_pels;
+  size_t bytes;
+  size_t mi_off;
+  size_t pred_off;
+  size_t accum_off;
+  size_t count_off;
+  size_t diff_off;
+  int in_use;
+  uint64_t last_use;
+} TfScratchBundle;
+
+typedef struct TfScratchCache {
+  TfScratchBundle lanes[MAX_NUM_THREADS];
+  size_t total_bytes;
+  uint64_t clock;
+} TfScratchCache;
+
 typedef struct {
   TfFilterCtx *ctx;
   MACROBLOCK *mb;
@@ -1630,21 +1650,10 @@ typedef struct {
   int owns_mb;
   int owns_scratch;
   int lane_index;
+  TfScratchBundle *bundle;
   TfPipeline *pipeline;
 } TfLane;
 
-typedef struct {
-  unsigned char *base;
-  size_t total_bytes;
-  size_t lane_stride;
-  int nlanes;
-  size_t mi_off;
-  size_t pred_off;
-  size_t accum_off;
-  size_t count_off;
-  size_t diff_off;
-  int has_diff;
-} TfArena;
 
 static int tf_lane_alloc_scratch(TfLane *lane, const int num_planes,
                                  const int mb_pels) {
@@ -1686,13 +1695,23 @@ static void tf_lane_free(TfLane *lane) {
     avm_free(lane->mb);
     lane->mb = NULL;
   }
+  if (lane->bundle != NULL) {
+    TfScratchBundle *const b = lane->bundle;
+    b->mb->e_mbd.mi = NULL;
+    b->mb->e_mbd.tmp_upsample_pred = NULL;
+    __atomic_store_n(&b->in_use, 0, __ATOMIC_RELEASE);
+    lane->bundle = NULL;
+  }
   lane->pred = NULL;
   lane->accum = NULL;
   lane->count = NULL;
 #if defined(__ARM_NEON)
   lane->square_diff = NULL;
 #endif
+  lane->tmp_mb_mode_info = NULL;
+  lane->mb = NULL;
   lane->owns_scratch = 0;
+  lane->owns_mb = 0;
 }
 
 static int tf_arena_add_slice(size_t *const offset, const size_t alignment,
@@ -1719,51 +1738,168 @@ static int tf_arena_align_up(size_t *const value, const size_t alignment) {
   return 1;
 }
 
-static int tf_arena_init(TfArena *const arena, const int nlanes,
-                         const int num_planes, const int mb_pels) {
-  memset(arena, 0, sizeof(*arena));
-  if (nlanes < 1 || num_planes < 1 || mb_pels < 1) return 0;
-  const size_t total_pels = (size_t)num_planes * (size_t)mb_pels;
-  if (total_pels > SIZE_MAX / sizeof(uint32_t)) return 0;
-  size_t off = 0;
-  if (!tf_arena_add_slice(&off, 128, sizeof(MB_MODE_INFO), &arena->mi_off))
+// Persistent per-lane temporal-filter scratch cache. Each logical executor
+// lane owns a capacity-tracked aligned bundle that is reused across ARF
+// filter passes. A bundle is leased exclusively for the duration of a call;
+// overlapping callers fall back to private scratch instead of sharing it.
+static size_t tf_scratch_cache_cap_bytes(void) {
+  const char *const env = getenv("AV2_TF_SCRATCH_MB");
+  long long mb = env != NULL ? atoll(env) : 64;
+  if (mb < 1) mb = 1;
+  if ((unsigned long long)mb > (SIZE_MAX >> 20)) return SIZE_MAX;
+  return (size_t)mb << 20;
+}
+
+static void tf_bundle_release_mem(TfScratchBundle *const b,
+                                  TfScratchCache *const cache) {
+  if (cache != NULL && b->bytes <= cache->total_bytes)
+    cache->total_bytes -= b->bytes;
+  else if (cache != NULL)
+    cache->total_bytes = 0;
+  avm_free(b->base);
+  avm_free(b->mb);
+  memset(b, 0, sizeof(*b));
+}
+
+static TfScratchCache *tf_scratch_cache_get(AV2_COMP *cpi) {
+  TfScratchCache *cache = (TfScratchCache *)cpi->tf_scratch_cache;
+  if (cache == NULL) {
+    cache = (TfScratchCache *)avm_calloc(1, sizeof(*cache));
+    if (cache != NULL) cpi->tf_scratch_cache = cache;
+  }
+  return cache;
+}
+
+void av2_tf_scratch_release(AV2_COMP *cpi) {
+  if (cpi == NULL || cpi->tf_scratch_cache == NULL) return;
+  TfScratchCache *const cache = (TfScratchCache *)cpi->tf_scratch_cache;
+  for (int i = 0; i < MAX_NUM_THREADS; ++i) {
+    if (cache->lanes[i].base != NULL || cache->lanes[i].mb != NULL)
+      tf_bundle_release_mem(&cache->lanes[i], cache);
+  }
+  avm_free(cache);
+  cpi->tf_scratch_cache = NULL;
+}
+
+static void tf_scratch_cache_trim(AV2_COMP *cpi, size_t target_bytes) {
+  TfScratchCache *const cache =
+      cpi != NULL ? (TfScratchCache *)cpi->tf_scratch_cache : NULL;
+  if (cache == NULL) return;
+  while (cache->total_bytes > target_bytes) {
+    int victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < MAX_NUM_THREADS; ++i) {
+      TfScratchBundle *const b = &cache->lanes[i];
+      if (b->base == NULL && b->mb == NULL) continue;
+      if (__atomic_load_n(&b->in_use, __ATOMIC_ACQUIRE)) continue;
+      if (b->last_use < oldest) {
+        oldest = b->last_use;
+        victim = i;
+      }
+    }
+    if (victim < 0) break;
+    tf_bundle_release_mem(&cache->lanes[victim], cache);
+  }
+}
+
+static int tf_bundle_layout(size_t total_pels, size_t *const mi_off,
+                            size_t *const pred_off, size_t *const accum_off,
+                            size_t *const count_off, size_t *const diff_off,
+                            size_t *const bytes) {
+  if (total_pels == 0 || total_pels > SIZE_MAX / sizeof(uint32_t))
     return 0;
+  size_t off = 0;
+  if (!tf_arena_add_slice(&off, 128, sizeof(MB_MODE_INFO), mi_off)) return 0;
   if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint16_t),
-                          &arena->pred_off))
+                          pred_off))
     return 0;
   if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint32_t),
-                          &arena->accum_off))
+                          accum_off))
     return 0;
   if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint16_t),
-                          &arena->count_off))
+                          count_off))
     return 0;
 #if defined(__ARM_NEON)
   if (!tf_arena_add_slice(&off, 128, total_pels * sizeof(uint32_t),
-                          &arena->diff_off))
+                          diff_off))
     return 0;
-  arena->has_diff = 1;
+#else
+  *diff_off = 0;
 #endif
   if (!tf_arena_align_up(&off, 128)) return 0;
-  if (off > SIZE_MAX / (size_t)nlanes) return 0;
-  arena->lane_stride = off;
-  arena->total_bytes = off * (size_t)nlanes;
-  arena->nlanes = nlanes;
-  const char *const no_arena = getenv("AV2_R5_135_NO_ARENA");
-  if (no_arena != NULL && atoi(no_arena) != 0) return 0;
-  arena->base = (unsigned char *)avm_memalign(128, arena->total_bytes);
-  if (arena->base == NULL) return 0;
-  const char *const poison = getenv("AV2_R5_135_POISON_ARENA");
-  if (poison != NULL && atoi(poison) != 0) {
-    memset(arena->base, 0xA5, arena->total_bytes);
-  }
+  *bytes = off;
   return 1;
 }
 
-static void tf_arena_release(TfArena *const arena) {
-  avm_free(arena->base);
-  arena->base = NULL;
-  arena->total_bytes = 0;
-  arena->nlanes = 0;
+static TfScratchBundle *tf_scratch_checkout(AV2_COMP *cpi,
+                                            const int lane_index,
+                                            const size_t total_pels) {
+  if (cpi == NULL || lane_index < 0 || lane_index >= MAX_NUM_THREADS)
+    return NULL;
+  TfScratchCache *const cache = tf_scratch_cache_get(cpi);
+  if (cache == NULL) return NULL;
+  TfScratchBundle *const b = &cache->lanes[lane_index];
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&b->in_use, &expected, 1, 0,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    return NULL;
+  }
+  if (b->total_pels < total_pels || b->base == NULL || b->mb == NULL) {
+    const size_t cap = tf_scratch_cache_cap_bytes();
+    size_t mi_off, pred_off, accum_off, count_off, diff_off, bytes;
+    if (!tf_bundle_layout(total_pels, &mi_off, &pred_off, &accum_off,
+                          &count_off, &diff_off, &bytes)) {
+      __atomic_store_n(&b->in_use, 0, __ATOMIC_RELEASE);
+      return NULL;
+    }
+    // Make room under memory pressure before growing, dropping least
+    // recently used idle bundles first.
+    if (cache->total_bytes > cap || cache->total_bytes > SIZE_MAX - bytes) {
+      tf_scratch_cache_trim(cpi, cap > bytes ? cap - bytes : 0);
+    }
+    unsigned char *const base = (unsigned char *)avm_memalign(128, bytes);
+    MACROBLOCK *const mb = (MACROBLOCK *)avm_malloc(sizeof(*mb));
+    if (base == NULL || mb == NULL) {
+      avm_free(base);
+      avm_free(mb);
+      __atomic_store_n(&b->in_use, 0, __ATOMIC_RELEASE);
+      return NULL;
+    }
+    if (b->bytes <= cache->total_bytes)
+      cache->total_bytes -= b->bytes;
+    else
+      cache->total_bytes = 0;
+    avm_free(b->base);
+    avm_free(b->mb);
+    memset(base, 0, bytes);
+    memset(mb, 0, sizeof(*mb));
+    b->base = base;
+    b->mb = mb;
+    b->total_pels = total_pels;
+    b->bytes = bytes;
+    b->mi_off = mi_off;
+    b->pred_off = pred_off;
+    b->accum_off = accum_off;
+    b->count_off = count_off;
+    b->diff_off = diff_off;
+    cache->total_bytes += bytes + sizeof(*mb);
+  }
+  b->last_use = ++cache->clock;
+  return b;
+}
+
+static void tf_bundle_bind_lane(TfLane *lane, TfScratchBundle *const b) {
+  lane->bundle = b;
+  lane->mb = b->mb;
+  lane->owns_mb = 0;
+  lane->owns_scratch = 0;
+  lane->tmp_mb_mode_info = (MB_MODE_INFO *)(b->base + b->mi_off);
+  lane->pred = (uint16_t *)(b->base + b->pred_off);
+  lane->accum = (uint32_t *)(b->base + b->accum_off);
+  lane->count = (uint16_t *)(b->base + b->count_off);
+#if defined(__ARM_NEON)
+  lane->square_diff = (uint32_t *)(b->base + b->diff_off);
+#endif
 }
 
 static void tf_lane_clear_mbmi(TfLane *lane) {
@@ -1794,22 +1930,8 @@ static void tf_lane_seed_search_view(TfLane *lane, const AV2_COMP *cpi) {
   mbd->block_ref_scale_factors[1] = smbd->block_ref_scale_factors[1];
 }
 
-static void tf_lane_bind_arena(TfLane *lane, TfArena *const arena,
-                               const int lane_index) {
-  unsigned char *const slice =
-      arena->base + (size_t)lane_index * arena->lane_stride;
-  lane->tmp_mb_mode_info = (MB_MODE_INFO *)(slice + arena->mi_off);
-  lane->pred = (uint16_t *)(slice + arena->pred_off);
-  lane->accum = (uint32_t *)(slice + arena->accum_off);
-  lane->count = (uint16_t *)(slice + arena->count_off);
-#if defined(__ARM_NEON)
-  lane->square_diff = (uint32_t *)(slice + arena->diff_off);
-#endif
-  lane->owns_scratch = 0;
-}
-
 static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx,
-                              TfArena *const arena, const int lane_index) {
+                              const int lane_index) {
   memset(lane, 0, sizeof(*lane));
   lane->ctx = ctx;
   lane->lane_index = lane_index;
@@ -1825,25 +1947,50 @@ static int tf_lane_init_owned(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx,
   } else {
     *lane->mb = cpi->td.mb;
   }
-  if (arena != NULL && arena->base != NULL) {
-    tf_lane_bind_arena(lane, arena, lane_index);
+  lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
+  if (lane->tmp_mb_mode_info == NULL) {
+    tf_lane_free(lane);
+    return 0;
+  }
+  if (!tf_lane_alloc_scratch(lane, ctx->num_planes, ctx->mb_pels)) {
+    avm_free(lane->tmp_mb_mode_info);
+    lane->tmp_mb_mode_info = NULL;
+    tf_lane_free(lane);
+    return 0;
+  }
+  lane->owns_scratch = 1;
+  lane->mb->e_mbd.mi = &lane->tmp_mb_mode_info;
+  lane->mb->e_mbd.tmp_upsample_pred = lane->pred;
+  return 1;
+}
+
+static int tf_lane_init_cached(TfLane *lane, AV2_COMP *cpi, TfFilterCtx *ctx,
+                               const int lane_index) {
+  const size_t total_pels =
+      (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  TfScratchBundle *const b = tf_scratch_checkout(cpi, lane_index, total_pels);
+  if (b == NULL) {
+    return tf_lane_init_owned(lane, cpi, ctx, lane_index);
+  }
+  memset(lane, 0, sizeof(*lane));
+  lane->ctx = ctx;
+  lane->lane_index = lane_index;
+  // Clear live scratch ranges left by the previous owner before reuse.
+  memset(b->base, 0, b->bytes);
+  memset(b->mb, 0, sizeof(*b->mb));
+  tf_bundle_bind_lane(lane, b);
+  if (tf_r5_item_enabled("AV2_R5_134")) {
+    const char *const poison = getenv("AV2_R5_134_POISON");
+    if (poison != NULL && atoi(poison) != 0) {
+      memset(lane->mb, 0xA5, sizeof(*lane->mb));
+    }
+    tf_lane_seed_search_view(lane, cpi);
   } else {
-    lane->tmp_mb_mode_info = (MB_MODE_INFO *)avm_malloc(sizeof(MB_MODE_INFO));
-    if (lane->tmp_mb_mode_info == NULL) {
-      tf_lane_free(lane);
-      return 0;
-    }
-    if (!tf_lane_alloc_scratch(lane, ctx->num_planes, ctx->mb_pels)) {
-      avm_free(lane->tmp_mb_mode_info);
-      lane->tmp_mb_mode_info = NULL;
-      tf_lane_free(lane);
-      return 0;
-    }
-    lane->owns_scratch = 1;
+    *lane->mb = cpi->td.mb;
   }
   lane->mb->e_mbd.mi = &lane->tmp_mb_mode_info;
-  // Rebind the temporary prediction scratch to this lane's own buffer.
   lane->mb->e_mbd.tmp_upsample_pred = lane->pred;
+  tf_lane_clear_mbmi(lane);
   return 1;
 }
 
@@ -2116,6 +2263,12 @@ typedef struct {
   MV end_mv[MAX_LAG_BUFFERS];
   int end_mv_valid[MAX_LAG_BUFFERS];
   FRAME_DIFF diff;
+  // Per-strip dependency count for the search -> apply handoff.
+  int deps;
+  uint64_t ready_seq;
+  int searched;
+  int applied;
+  int est_cost;
 } TfStrip;
 
 #define TF_SLAB_BLOCKS 2
@@ -2129,6 +2282,8 @@ typedef struct {
   int row;
   int col_begin;
   int num_blocks;
+  uint64_t ready_seq;
+  int est_cost;
 } TfSlab;
 
 struct TfPipeline {
@@ -2152,6 +2307,17 @@ struct TfPipeline {
   pthread_cond_t cond;
   int mutex_inited;
   int cond_inited;
+  int sleeping;
+  uint64_t event_generation;
+  uint64_t sched_tick;
+  int in_flight;
+  int lead_window;
+  int stale_age;
+  int64_t lead_cost;
+  int64_t apply_backlog_cost;
+  int64_t norm_backlog_cost;
+  int prefer_inline_norm;
+  int free_slabs;
   TfSlab *slabs;
   int num_slabs;
   TfSlab **norm_q;
@@ -2224,6 +2390,8 @@ static int tf_pipeline_init(TfPipeline *pipe, TfFilterCtx *ctx,
       st->strip = s;
       st->col_begin = (ctx->mb_cols * s) / strips_per_row;
       st->col_end = (ctx->mb_cols * (s + 1)) / strips_per_row;
+      st->deps = 1;
+      st->est_cost = (st->col_end - st->col_begin) * ctx->num_frames * 16;
       const size_t off =
           ((size_t)row * (size_t)ctx->mb_cols + (size_t)st->col_begin) *
           (size_t)ctx->num_frames * 16;
@@ -2231,9 +2399,14 @@ static int tf_pipeline_init(TfPipeline *pipe, TfFilterCtx *ctx,
       st->mses = pipe->mse_pool + off;
     }
   }
+  // R41: every strip is independently searchable. The previous-strip motion
+  // hint chain is not required to bound the search; the full radius is used
+  // where no hint exists. Publish all strips in content-prioritized row order.
   for (int k = 0; k < ctx->mb_rows; ++k) {
     const int row = ctx->row_order != NULL ? ctx->row_order[k] : k;
-    pipe->search_q[pipe->sq_end++] = row * strips_per_row;
+    for (int s = 0; s < strips_per_row; ++s) {
+      pipe->search_q[pipe->sq_end++] = row * strips_per_row + s;
+    }
   }
   if (pthread_mutex_init(&pipe->mutex, NULL) != 0) return 0;
   pipe->mutex_inited = 1;
@@ -2273,6 +2446,7 @@ static int tf_pipeline_setup_offload(TfPipeline *pipe, const int nthreads) {
     }
   }
   pipe->num_slabs = num_slabs;
+  __atomic_store_n(&pipe->free_slabs, num_slabs, __ATOMIC_RELEASE);
   pipe->norm_q_cap = num_slabs;
   pipe->norm_head = 0;
   pipe->norm_tail = 0;
@@ -2340,17 +2514,12 @@ static void tf_pipeline_search_strip(TfLane *lane, TfPipeline *pipe,
   const int high_noise_source = ctx->high_noise_source;
   MV prev_frame_block_mv[MAX_LAG_BUFFERS];
   int prev_frame_block_mv_valid[MAX_LAG_BUFFERS];
-  if (strip->strip == 0) {
-    for (int i = 0; i < num_frames; ++i) {
-      prev_frame_block_mv[i] = kZeroMv;
-      prev_frame_block_mv_valid[i] = 0;
-    }
-  } else {
-    const TfStrip *const prev = &pipe->strips[idx - 1];
-    for (int i = 0; i < num_frames; ++i) {
-      prev_frame_block_mv[i] = prev->end_mv[i];
-      prev_frame_block_mv_valid[i] = prev->end_mv_valid[i];
-    }
+  // R41: strips search without a cross-strip motion hint chain. Each strip
+  // starts with an invalid previous-block hint (full search radius) while the
+  // per-block sequence across reference frames is preserved.
+  for (int i = 0; i < num_frames; ++i) {
+    prev_frame_block_mv[i] = kZeroMv;
+    prev_frame_block_mv_valid[i] = 0;
   }
   av2_set_mv_row_limits(&cpi->common.mi_params, &mb->mv_limits,
                         (mb_row << ctx->mi_h), (mb_height >> MI_SIZE_LOG2),
@@ -2496,16 +2665,40 @@ static void tf_pipeline_normalize_block(TfLane *lane, TfPipeline *pipe,
   }
 }
 
+static void tf_pipeline_wake_locked(TfPipeline *pipe, int wake_count,
+                                    const int terminal) {
+  if (terminal) {
+    pthread_cond_broadcast(&pipe->cond);
+    return;
+  }
+  if (wake_count <= 0 || pipe->sleeping <= 0) return;
+  // Wake at most the number of newly runnable tasks.
+  if (wake_count >= pipe->sleeping) {
+    pthread_cond_broadcast(&pipe->cond);
+  } else {
+    for (int i = 0; i < wake_count; ++i) pthread_cond_signal(&pipe->cond);
+  }
+}
+
 static void tf_pipeline_enqueue_norm(TfPipeline *pipe, TfSlab *slab) {
+  int wake = 0;
+  int terminal = 0;
   pthread_mutex_lock(&pipe->mutex);
   assert(pipe->norm_count < pipe->norm_q_cap);
   if (pipe->norm_count < pipe->norm_q_cap) {
+    slab->ready_seq = ++pipe->sched_tick;
     pipe->norm_q[pipe->norm_tail] = slab;
     pipe->norm_tail = (pipe->norm_tail + 1) % pipe->norm_q_cap;
     pipe->norm_count++;
     pipe->norm_pending++;
-    pthread_cond_broadcast(&pipe->cond);
+    pipe->norm_backlog_cost += slab->est_cost;
+    pipe->event_generation++;
+    wake = 1;
+    if (pipe->norm_count >= 2 * pipe->lead_window) {
+      __atomic_store_n(&pipe->prefer_inline_norm, 1, __ATOMIC_RELEASE);
+    }
   }
+  tf_pipeline_wake_locked(pipe, wake, terminal);
   pthread_mutex_unlock(&pipe->mutex);
 }
 
@@ -2533,7 +2726,13 @@ static void tf_pipeline_apply_strip(TfLane *lane, TfPipeline *pipe,
   TfStrip *const strip = &pipe->strips[idx];
   const int num_cols = strip->col_end - strip->col_begin;
   FRAME_DIFF diff = { 0, 0 };
-  if (!pipe->use_norm_offload) {
+  // Direct normalization is used when offload is disabled, forced inline, or
+  // when the normalization backlog marks the offload as slower than doing it
+  // on the applying lane.
+  const int inline_norm = !pipe->use_norm_offload || pipe->force_inline ||
+                          __atomic_load_n(&pipe->prefer_inline_norm,
+                                          __ATOMIC_ACQUIRE);
+  if (inline_norm) {
     for (int mb_col = strip->col_begin; mb_col < strip->col_end; ++mb_col) {
       tf_pipeline_weight_block(lane, pipe, strip, mb_col, lane->accum,
                                lane->count);
@@ -2564,17 +2763,21 @@ static void tf_pipeline_apply_strip(TfLane *lane, TfPipeline *pipe,
     return;
   }
   const size_t total_pels = (size_t)ctx->num_planes * (size_t)ctx->mb_pels;
+  const int num_slabs = pipe->num_slabs;
   for (int chunk_start = 0; chunk_start < num_cols;
        chunk_start += TF_SLAB_BLOCKS) {
     const int chunk_blocks = AVMMIN(TF_SLAB_BLOCKS, num_cols - chunk_start);
     TfSlab *slab = NULL;
-    const int base_slot = lane->lane_index * TF_SLABS_PER_LANE;
-    if (!pipe->force_inline) {
-      for (int s = 0; s < TF_SLABS_PER_LANE; ++s) {
-        TfSlab *const cand = &pipe->slabs[base_slot + s];
+    if (num_slabs > 0 && !pipe->force_inline) {
+      const int base_slot =
+          num_slabs > 0 ? (lane->lane_index * TF_SLABS_PER_LANE) % num_slabs
+                        : 0;
+      for (int k = 0; k < num_slabs; ++k) {
+        TfSlab *const cand = &pipe->slabs[(base_slot + k) % num_slabs];
         int expected = 0;
         if (__atomic_compare_exchange_n(&cand->busy, &expected, 1, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+          __atomic_fetch_sub(&pipe->free_slabs, 1, __ATOMIC_RELAXED);
           slab = cand;
           break;
         }
@@ -2594,6 +2797,7 @@ static void tf_pipeline_apply_strip(TfLane *lane, TfPipeline *pipe,
       slab->row = strip->row;
       slab->col_begin = strip->col_begin + chunk_start;
       slab->num_blocks = chunk_blocks;
+      slab->est_cost = chunk_blocks * ctx->num_frames;
       tf_pipeline_enqueue_norm(pipe, slab);
     } else {
       for (int cb = 0; cb < chunk_blocks; ++cb) {
@@ -2607,61 +2811,138 @@ static void tf_pipeline_apply_strip(TfLane *lane, TfPipeline *pipe,
   }
 }
 
+// Task kinds in the temporal-filter pipeline.
+enum { TF_TASK_APPLY = 0, TF_TASK_SEARCH = 1, TF_TASK_NORM = 2 };
+
 static void tf_pipeline_worker_run(TfLane *lane) {
   TfPipeline *const pipe = lane->pipeline;
-  const int strips_per_row = pipe->strips_per_row;
   tf_lane_clear_mbmi(lane);
   for (;;) {
     pthread_mutex_lock(&pipe->mutex);
-    while (!(pipe->completed >= pipe->total_tasks &&
-             pipe->norm_pending == 0) &&
-           pipe->sq_begin == pipe->sq_end &&
-           pipe->pq_begin == pipe->pq_end && pipe->norm_count == 0) {
+    for (;;) {
+      const int terminal = pipe->completed >= pipe->total_tasks &&
+                           pipe->norm_pending == 0 && pipe->norm_count == 0 &&
+                           pipe->in_flight == 0;
+      const int have_work = pipe->sq_begin < pipe->sq_end ||
+                            pipe->pq_begin < pipe->pq_end ||
+                            pipe->norm_count > 0;
+      if (terminal) {
+        pthread_mutex_unlock(&pipe->mutex);
+        return;
+      }
+      if (have_work) break;
+      pipe->sleeping++;
       pthread_cond_wait(&pipe->cond, &pipe->mutex);
+      pipe->sleeping--;
     }
-    if (pipe->completed >= pipe->total_tasks && pipe->norm_pending == 0) {
-      pthread_mutex_unlock(&pipe->mutex);
-      break;
+
+    const uint64_t tick = pipe->sched_tick;
+    const int sq_count = pipe->sq_end - pipe->sq_begin;
+    const int pq_count = pipe->pq_end - pipe->pq_begin;
+    const int norm_count = pipe->norm_count;
+    const int free_slabs =
+        __atomic_load_n(&pipe->free_slabs, __ATOMIC_RELAXED);
+    const int pq_old =
+        pq_count > 0 &&
+        tick - pipe->strips[pipe->pred_q[pipe->pq_begin]].ready_seq >
+            (uint64_t)pipe->stale_age;
+    const int norm_old =
+        norm_count > 0 &&
+        tick - pipe->norm_q[pipe->norm_head]->ready_seq >
+            (uint64_t)pipe->stale_age;
+    // R43: consider search lead, queue age and slab pressure. Applications
+    // are preferred once the search frontier leads the output frontier by
+    // more than the window; normalization is expedited when slabs run low.
+    const int pq_cost_high =
+        pipe->apply_backlog_cost >= pipe->lead_cost;
+    const int norm_cost_high =
+        pipe->norm_backlog_cost >= pipe->lead_cost;
+    int kind = -1;
+    if (norm_count > 0 &&
+        (free_slabs <= 1 || norm_old || norm_cost_high)) {
+      kind = TF_TASK_NORM;
+    } else if (pq_count > 0 &&
+               (pq_count >= pipe->lead_window || pq_cost_high || pq_old)) {
+      kind = TF_TASK_APPLY;
+    } else if (norm_count > 0) {
+      kind = TF_TASK_NORM;
+    } else if (sq_count > 0) {
+      kind = TF_TASK_SEARCH;
+    } else if (pq_count > 0) {
+      kind = TF_TASK_APPLY;
+    } else {
+      kind = TF_TASK_NORM;
     }
+    if (norm_old || norm_count >= 2 * pipe->lead_window) {
+      __atomic_store_n(&pipe->prefer_inline_norm, 1, __ATOMIC_RELEASE);
+    } else if (norm_count == 0) {
+      __atomic_store_n(&pipe->prefer_inline_norm, 0, __ATOMIC_RELEASE);
+    }
+
     int idx = 0;
-    int kind = 0;  // 0 = apply, 1 = search, 2 = norm
     TfSlab *norm_slab = NULL;
-    if (pipe->sq_begin < pipe->sq_end) {
+    if (kind == TF_TASK_SEARCH) {
       idx = pipe->search_q[pipe->sq_begin++];
-      kind = 1;
-    } else if (pipe->norm_count > 0) {
+    } else if (kind == TF_TASK_NORM) {
       norm_slab = pipe->norm_q[pipe->norm_head];
       pipe->norm_head = (pipe->norm_head + 1) % pipe->norm_q_cap;
       pipe->norm_count--;
-      kind = 2;
+      pipe->norm_backlog_cost -= norm_slab->est_cost;
+      if (pipe->norm_count == 0)
+        __atomic_store_n(&pipe->prefer_inline_norm, 0, __ATOMIC_RELEASE);
     } else {
       idx = pipe->pred_q[pipe->pq_begin++];
-      kind = 0;
+      pipe->apply_backlog_cost -= pipe->strips[idx].est_cost;
     }
+    pipe->in_flight++;
+    pipe->sched_tick++;
     pthread_mutex_unlock(&pipe->mutex);
-    if (kind == 1) {
+
+    if (kind == TF_TASK_SEARCH) {
       tf_pipeline_search_strip(lane, pipe, idx);
       pthread_mutex_lock(&pipe->mutex);
-      const TfStrip *const st = &pipe->strips[idx];
-      if (st->strip + 1 < strips_per_row) {
-        pipe->search_q[pipe->sq_end++] = idx + 1;
+      pipe->in_flight--;
+      TfStrip *const st = &pipe->strips[idx];
+      st->searched = 1;
+      // Release the per-strip apply dependency. Strips are independent, so
+      // there is no next-strip search dependency to publish here.
+      if (st->deps > 0) st->deps--;
+      if (st->deps == 0) {
+        st->ready_seq = ++pipe->sched_tick;
+        pipe->apply_backlog_cost += st->est_cost;
+        pipe->pred_q[pipe->pq_end++] = idx;
       }
-      pipe->pred_q[pipe->pq_end++] = idx;
       pipe->completed++;
-      pthread_cond_broadcast(&pipe->cond);
+      pipe->event_generation++;
+      const int terminal = pipe->completed >= pipe->total_tasks &&
+                           pipe->norm_pending == 0 &&
+                           pipe->norm_count == 0 && pipe->in_flight == 0;
+      tf_pipeline_wake_locked(pipe, 1, terminal);
       pthread_mutex_unlock(&pipe->mutex);
-    } else if (kind == 2) {
+    } else if (kind == TF_TASK_NORM) {
       tf_pipeline_normalize_slab(lane, pipe, norm_slab);
       pthread_mutex_lock(&pipe->mutex);
+      pipe->in_flight--;
       __atomic_store_n(&norm_slab->busy, 0, __ATOMIC_RELEASE);
+      __atomic_fetch_add(&pipe->free_slabs, 1, __ATOMIC_RELAXED);
       pipe->norm_pending--;
-      pthread_cond_broadcast(&pipe->cond);
+      pipe->event_generation++;
+      const int terminal = pipe->completed >= pipe->total_tasks &&
+                           pipe->norm_pending == 0 &&
+                           pipe->norm_count == 0 && pipe->in_flight == 0;
+      tf_pipeline_wake_locked(pipe, 0, terminal);
       pthread_mutex_unlock(&pipe->mutex);
     } else {
       tf_pipeline_apply_strip(lane, pipe, idx);
       pthread_mutex_lock(&pipe->mutex);
+      pipe->in_flight--;
+      pipe->strips[idx].applied = 1;
       pipe->completed++;
-      pthread_cond_broadcast(&pipe->cond);
+      pipe->event_generation++;
+      const int terminal = pipe->completed >= pipe->total_tasks &&
+                           pipe->norm_pending == 0 &&
+                           pipe->norm_count == 0 && pipe->in_flight == 0;
+      tf_pipeline_wake_locked(pipe, 0, terminal);
       pthread_mutex_unlock(&pipe->mutex);
     }
   }
@@ -2678,8 +2959,6 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
                                FRAME_DIFF *const diff_out) {
   TfPipeline pipe;
   memset(&pipe, 0, sizeof(pipe));
-  TfArena arena;
-  memset(&arena, 0, sizeof(arena));
   TfLane *lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
   AVxWorker *workers = NULL;
   int ok = 0;
@@ -2692,14 +2971,17 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
     tf_pipeline_release(&pipe);
     goto cleanup;
   }
+  pipe.lead_window = AVMMAX(2, nthreads);
+  pipe.stale_age = AVMMAX(16, nthreads * 4);
+  pipe.lead_cost = (int64_t)pipe.lead_window * ctx->num_frames * 16 *
+                   AVMMAX(1, (ctx->mb_cols + strips_per_row - 1) /
+                                   strips_per_row);
+  pipe.sched_tick = pipe.total_strips;
   if (tf_r5_item_enabled("AV2_R5_139")) {
     (void)tf_pipeline_setup_offload(&pipe, nthreads);
   }
-  const int have_arena =
-      tf_arena_init(&arena, nthreads, ctx->num_planes, ctx->mb_pels);
   for (int i = 0; i < nthreads; ++i) {
-    if (!tf_lane_init_owned(&lanes[i], cpi, ctx,
-                            have_arena ? &arena : NULL, i)) {
+    if (!tf_lane_init_cached(&lanes[i], cpi, ctx, i)) {
       goto cleanup;
     }
     lanes[i].pipeline = &pipe;
@@ -2742,7 +3024,6 @@ static int tf_pipeline_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
 cleanup:
   for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
   avm_free(lanes);
-  tf_arena_release(&arena);
   tf_pipeline_release(&pipe);
   return ok;
 }
@@ -2760,16 +3041,70 @@ typedef struct {
   uint16_t *part_count;
 } TfApplyRangeJob;
 
-static int tf_split_search_row_hook(void *data1, void *data2) {
-  TfLane *const lane = (TfLane *)data1;
-  TfPipeline *const pipe = lane->pipeline;
-  const int row = (int)(size_t)data2;
-  tf_lane_clear_mbmi(lane);
-  for (int s = 0; s < pipe->strips_per_row; ++s) {
-    tf_pipeline_search_strip(lane, pipe, row * pipe->strips_per_row + s);
-  }
-  return 1;
-}
+typedef struct {
+  int kind;  // 0 = range apply, 1 = block reduce/normalize
+  int rec;
+  int range;
+  int block_begin;
+  int block_end;
+} TfSplitTask;
+
+typedef struct {
+  int active;
+  int strip_idx;
+  int num_blocks;
+  int ranges_done;
+  int blocks_done;
+  int64_t diff_sum;
+  int64_t diff_sse;
+  uint32_t *part_accum;
+  uint16_t *part_count;
+} TfSplitRecord;
+
+typedef struct {
+  TfFilterCtx *ctx;
+  TfPipeline pipe;
+  AV2_COMP *cpi;
+  int nthreads;
+  int total_strips;
+  int next_strip;
+  int done_strips;
+  int inflight;
+  int sleeping;
+  int ranges;
+  int nref;
+  int ref_frames[MAX_LAG_BUFFERS];
+  int max_blocks;
+  size_t total_pels;
+  size_t pixels_per_job;
+  uint32_t *part_accum;
+  uint16_t *part_count;
+  TfSplitRecord *recs;
+  int rec_cap;
+  int *free_recs;
+  int free_count;
+  TfSplitTask *range_q;
+  int rq_cap;
+  int rq_head;
+  int rq_tail;
+  int rq_count;
+  TfSplitTask *block_q;
+  int bq_cap;
+  int bq_head;
+  int bq_tail;
+  int bq_count;
+  int64_t diff_sum;
+  int64_t diff_sse;
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  int mutex_inited;
+  int cond_inited;
+} TfSplitPipe;
+
+typedef struct {
+  TfLane *lane;
+  TfSplitPipe *sp;
+} TfSplitLaneArg;
 
 static int tf_apply_range_hook(void *data1, void *data2) {
   (void)data2;
@@ -2822,6 +3157,258 @@ static int tf_apply_range_hook(void *data1, void *data2) {
   return 1;
 }
 
+static void tf_split_push_range(TfSplitPipe *sp, const int rec,
+                                const int range) {
+  assert(sp->rq_count < sp->rq_cap);
+  if (sp->rq_count >= sp->rq_cap) return;
+  TfSplitTask *const t = &sp->range_q[sp->rq_tail];
+  t->kind = 0;
+  t->rec = rec;
+  t->range = range;
+  t->block_begin = 0;
+  t->block_end = 0;
+  sp->rq_tail = (sp->rq_tail + 1) % sp->rq_cap;
+  sp->rq_count++;
+}
+
+static void tf_split_push_block(TfSplitPipe *sp, const int rec,
+                                const int block_begin, const int block_end) {
+  assert(sp->bq_count < sp->bq_cap);
+  if (sp->bq_count >= sp->bq_cap) return;
+  TfSplitTask *const t = &sp->block_q[sp->bq_tail];
+  t->kind = 1;
+  t->rec = rec;
+  t->range = 0;
+  t->block_begin = block_begin;
+  t->block_end = block_end;
+  sp->bq_tail = (sp->bq_tail + 1) % sp->bq_cap;
+  sp->bq_count++;
+}
+
+static void tf_split_wake_locked(TfSplitPipe *sp, int wake_count,
+                                 const int terminal) {
+  if (terminal) {
+    pthread_cond_broadcast(&sp->cond);
+    return;
+  }
+  if (wake_count <= 0 || sp->sleeping <= 0) return;
+  if (wake_count >= sp->sleeping) {
+    pthread_cond_broadcast(&sp->cond);
+  } else {
+    for (int i = 0; i < wake_count; ++i) pthread_cond_signal(&sp->cond);
+  }
+}
+
+// Merge the range partials for one block, initialize the self contribution
+// once, normalize and write the disjoint output rectangle. Each reducer owns
+// its lane accum/count scratch and its own block range.
+static void tf_split_reduce_blocks(TfLane *lane, TfSplitPipe *sp,
+                                   const int rec_idx, const int block_begin,
+                                   const int block_end, int64_t *diff_sum,
+                                   int64_t *diff_sse) {
+  TfPipeline *const pipe = &sp->pipe;
+  TfFilterCtx *const ctx = sp->ctx;
+  AV2_COMP *const cpi = sp->cpi;
+  TfSplitRecord *const rec = &sp->recs[rec_idx];
+  const TfStrip *const strip = &pipe->strips[rec->strip_idx];
+  MACROBLOCKD *const mbd = &lane->mb->e_mbd;
+  const size_t total_pels = sp->total_pels;
+  const int ranges = sp->ranges;
+  const int max_blocks = sp->max_blocks;
+  *diff_sum = 0;
+  *diff_sse = 0;
+  for (int b = block_begin; b < block_end; ++b) {
+    const int mb_col = strip->col_begin + b;
+    tf_init_temporal_filter_self_direct(
+        ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+        ctx->num_planes, lane->accum, lane->count);
+    for (int j = 0; j < ranges; ++j) {
+      const size_t base =
+          ((size_t)j * (size_t)max_blocks + (size_t)b) * total_pels;
+      const uint32_t *const pa = rec->part_accum + base;
+      const uint16_t *const pc = rec->part_count + base;
+      int plane_offset = 0;
+      for (int plane = 0; plane < ctx->num_planes; ++plane) {
+        const int h = ctx->mb_height >> mbd->plane[plane].subsampling_y;
+        const int w = ctx->mb_width >> mbd->plane[plane].subsampling_x;
+        for (int i = 0; i < h; ++i) {
+          const int row_off = plane_offset + i * w;
+          for (int k = 0; k < w; ++k) {
+            const int pidx = row_off + k;
+            lane->accum[pidx] += pa[pidx];
+            lane->count[pidx] += pc[pidx];
+          }
+        }
+        plane_offset += ctx->mb_pels;
+      }
+    }
+    tf_normalize_filtered_frame(mbd, TF_BLOCK_SIZE, strip->row, mb_col,
+                                ctx->num_planes, lane->accum, lane->count,
+                                &cpi->alt_ref_buffer);
+    if (!ctx->is_key_frame) {
+      const int y_height = ctx->mb_height >> mbd->plane[0].subsampling_y;
+      const int y_width = ctx->mb_width >> mbd->plane[0].subsampling_x;
+      const int source_y_stride = ctx->frame_to_filter->y_stride;
+      const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
+      const int source_offset =
+          strip->row * y_height * source_y_stride + mb_col * y_width;
+      const int filter_offset =
+          strip->row * y_height * filter_y_stride + mb_col * y_width;
+      unsigned int sse = 0;
+      cpi->fn_ptr[TF_BLOCK_SIZE].vf(
+          ctx->frame_to_filter->y_buffer + source_offset, source_y_stride,
+          cpi->alt_ref_buffer.y_buffer + filter_offset, filter_y_stride,
+          &sse);
+      *diff_sum += sse;
+      *diff_sse += (int64_t)sse * sse;
+    }
+  }
+}
+
+static void tf_split_worker_run(TfLane *lane, TfSplitPipe *sp) {
+  TfPipeline *const pipe = &sp->pipe;
+  tf_lane_clear_mbmi(lane);
+  for (;;) {
+    pthread_mutex_lock(&sp->mutex);
+    for (;;) {
+      const int terminal = sp->done_strips >= sp->total_strips &&
+                           sp->inflight == 0 && sp->rq_count == 0 &&
+                           sp->bq_count == 0;
+      const int have_task =
+          sp->bq_count > 0 || sp->rq_count > 0 ||
+          (sp->next_strip < sp->total_strips && sp->free_count > 0);
+      if (terminal) {
+        pthread_mutex_unlock(&sp->mutex);
+        return;
+      }
+      if (have_task) break;
+      sp->sleeping++;
+      pthread_cond_wait(&sp->cond, &sp->mutex);
+      sp->sleeping--;
+    }
+    int kind = 0;  // 0 search, 1 range, 2 block
+    int rec_idx = -1;
+    int range = 0;
+    int block_begin = 0;
+    int block_end = 0;
+    if (sp->bq_count > 0) {
+      TfSplitTask *const t = &sp->block_q[sp->bq_head];
+      sp->bq_head = (sp->bq_head + 1) % sp->bq_cap;
+      sp->bq_count--;
+      kind = 2;
+      rec_idx = t->rec;
+      block_begin = t->block_begin;
+      block_end = t->block_end;
+    } else if (sp->rq_count > 0) {
+      TfSplitTask *const t = &sp->range_q[sp->rq_head];
+      sp->rq_head = (sp->rq_head + 1) % sp->rq_cap;
+      sp->rq_count--;
+      kind = 1;
+      rec_idx = t->rec;
+      range = t->range;
+    } else {
+      kind = 0;
+      rec_idx = sp->free_recs[--sp->free_count];
+      TfSplitRecord *const rec = &sp->recs[rec_idx];
+      memset(rec, 0, sizeof(*rec));
+      rec->active = 1;
+      rec->strip_idx = sp->next_strip++;
+      const TfStrip *const strip = &pipe->strips[rec->strip_idx];
+      rec->num_blocks = strip->col_end - strip->col_begin;
+      rec->part_accum =
+          sp->part_accum + (size_t)rec_idx * (size_t)sp->ranges *
+                               sp->pixels_per_job;
+      rec->part_count =
+          sp->part_count + (size_t)rec_idx * (size_t)sp->ranges *
+                               sp->pixels_per_job;
+    }
+    sp->inflight++;
+    pthread_mutex_unlock(&sp->mutex);
+
+    if (kind == 0) {
+      const TfSplitRecord *const rec = &sp->recs[rec_idx];
+      tf_pipeline_search_strip(lane, pipe, rec->strip_idx);
+      pthread_mutex_lock(&sp->mutex);
+      sp->inflight--;
+      int added = 0;
+      for (int j = 0; j < sp->ranges; ++j) {
+        tf_split_push_range(sp, rec_idx, j);
+        added++;
+      }
+      tf_split_wake_locked(sp, added, 0);
+      pthread_mutex_unlock(&sp->mutex);
+    } else if (kind == 1) {
+      TfSplitRecord *const rec = &sp->recs[rec_idx];
+      const TfStrip *const strip = &pipe->strips[rec->strip_idx];
+      TfApplyRangeJob job;
+      memset(&job, 0, sizeof(job));
+      job.lane = lane;
+      job.pipe = pipe;
+      job.strip_idx = rec->strip_idx;
+      job.num_blocks = rec->num_blocks;
+      const int begin = (sp->nref * range) / sp->ranges;
+      const int end = (sp->nref * (range + 1)) / sp->ranges;
+      job.frame_count = end - begin;
+      for (int k = 0; k < job.frame_count; ++k)
+        job.frames[k] = sp->ref_frames[begin + k];
+      job.part_accum = rec->part_accum +
+                       (size_t)range * sp->pixels_per_job;
+      job.part_count = rec->part_count +
+                       (size_t)range * sp->pixels_per_job;
+      (void)strip;
+      tf_apply_range_hook(&job, NULL);
+      pthread_mutex_lock(&sp->mutex);
+      sp->inflight--;
+      rec->ranges_done++;
+      int added = 0;
+      if (rec->ranges_done >= sp->ranges) {
+        const int chunk = AVMMAX(1, rec->num_blocks /
+                                        AVMMAX(1, sp->nthreads * 2));
+        for (int b = 0; b < rec->num_blocks; b += chunk) {
+          const int b_end = AVMMIN(rec->num_blocks, b + chunk);
+          tf_split_push_block(sp, rec_idx, b, b_end);
+          added++;
+        }
+      }
+      tf_split_wake_locked(sp, added, 0);
+      pthread_mutex_unlock(&sp->mutex);
+    } else {
+      int64_t dsum = 0, dsse = 0;
+      tf_split_reduce_blocks(lane, sp, rec_idx, block_begin, block_end, &dsum,
+                             &dsse);
+      pthread_mutex_lock(&sp->mutex);
+      sp->inflight--;
+      TfSplitRecord *const rec = &sp->recs[rec_idx];
+      rec->diff_sum += dsum;
+      rec->diff_sse += dsse;
+      rec->blocks_done += block_end - block_begin;
+      int terminal = 0;
+      if (rec->blocks_done >= rec->num_blocks) {
+        sp->diff_sum += rec->diff_sum;
+        sp->diff_sse += rec->diff_sse;
+        sp->done_strips++;
+        rec->active = 0;
+        sp->free_recs[sp->free_count++] = rec_idx;
+        terminal = sp->done_strips >= sp->total_strips && sp->inflight == 0 &&
+                   sp->rq_count == 0 && sp->bq_count == 0;
+      }
+      // A released record can admit the next strip search.
+      const int wake = (sp->free_count > 0 && sp->next_strip < sp->total_strips)
+                           ? 1
+                           : 0;
+      tf_split_wake_locked(sp, wake, terminal);
+      pthread_mutex_unlock(&sp->mutex);
+    }
+  }
+}
+
+static int tf_split_worker_hook(void *data1, void *data2) {
+  (void)data2;
+  TfSplitLaneArg *const arg = (TfSplitLaneArg *)data1;
+  tf_split_worker_run(arg->lane, arg->sp);
+  return 1;
+}
+
 static int tf_split_ref_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
                                 const int max_threads,
                                 FRAME_DIFF *const diff_out) {
@@ -2861,150 +3448,110 @@ static int tf_split_ref_try_run(AV2_COMP *cpi, TfFilterCtx *ctx,
     if (fit < 2) return 0;
     ranges = (int)AVMMIN((size_t)ranges, fit);
   }
-  const int nthreads = max_threads;
-  if (nthreads < ranges) return 0;
-  TfArena arena;
-  memset(&arena, 0, sizeof(arena));
-  TfPipeline pipe;
-  memset(&pipe, 0, sizeof(pipe));
+  const int nthreads = AVMMIN(max_threads, MAX_NUM_THREADS);
+  if (nthreads < 2) return 0;
+  const size_t per_record_bytes = (size_t)ranges * bytes_per_range;
+  if (per_record_bytes == 0) return 0;
+  const size_t max_recs_mem =
+      (size_t)TF_SPLIT_PARTIAL_CAP_BYTES / per_record_bytes;
+  if (max_recs_mem < 1) return 0;
+  TfSplitPipe sp;
+  memset(&sp, 0, sizeof(sp));
   TfLane *lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
+  TfSplitLaneArg args[MAX_NUM_THREADS];
   AVxWorker *workers = NULL;
-  uint32_t *part_accum = NULL;
-  uint16_t *part_count = NULL;
   int ok = 0;
   if (lanes == NULL) return 0;
   workers = av2_lfmt_pool_get(cpi, nthreads);
   if (workers == NULL) goto cleanup;
-  if (!tf_pipeline_init(&pipe, ctx, strips_per_row)) goto cleanup;
-  const size_t pixels_per_job = (size_t)max_blocks * total_pels;
-  if (pixels_per_job > SIZE_MAX / (size_t)ranges) goto cleanup;
-  const size_t all_pixels = (size_t)ranges * pixels_per_job;
+  if (!tf_pipeline_init(&sp.pipe, ctx, strips_per_row)) goto cleanup;
+  sp.ctx = ctx;
+  sp.cpi = cpi;
+  sp.nthreads = nthreads;
+  sp.total_strips = sp.pipe.total_strips;
+  sp.ranges = ranges;
+  sp.nref = nref;
+  for (int i = 0; i < nref; ++i) sp.ref_frames[i] = ref_frames[i];
+  sp.max_blocks = max_blocks;
+  sp.total_pels = total_pels;
+  sp.pixels_per_job = (size_t)max_blocks * total_pels;
+  sp.rec_cap = (int)AVMMIN(
+      (size_t)sp.total_strips,
+      AVMMIN(max_recs_mem, (size_t)AVMMAX(2, nthreads)));
+  if (sp.rec_cap < 1) goto cleanup;
+  if (sp.pixels_per_job > SIZE_MAX / (size_t)sp.ranges) goto cleanup;
+  const size_t rec_pixels = (size_t)sp.ranges * sp.pixels_per_job;
+  if ((size_t)sp.rec_cap > SIZE_MAX / rec_pixels) goto cleanup;
+  const size_t all_pixels = rec_pixels * (size_t)sp.rec_cap;
   if (all_pixels > SIZE_MAX / sizeof(uint32_t) ||
       all_pixels > SIZE_MAX / sizeof(uint16_t)) {
     goto cleanup;
   }
-  part_accum =
+  sp.part_accum =
       (uint32_t *)avm_memalign(32, all_pixels * sizeof(uint32_t));
-  part_count = (uint16_t *)avm_memalign(32, all_pixels * sizeof(uint16_t));
-  if (part_accum == NULL || part_count == NULL) goto cleanup;
-  const int have_arena =
-      tf_arena_init(&arena, nthreads, ctx->num_planes, ctx->mb_pels);
+  sp.part_count =
+      (uint16_t *)avm_memalign(32, all_pixels * sizeof(uint16_t));
+  sp.recs = (TfSplitRecord *)avm_calloc((size_t)sp.rec_cap,
+                                        sizeof(*sp.recs));
+  sp.free_recs = (int *)avm_malloc((size_t)sp.rec_cap * sizeof(int));
+  sp.rq_cap = sp.rec_cap * sp.ranges;
+  sp.bq_cap = sp.rec_cap * max_blocks;
+  sp.range_q = (TfSplitTask *)avm_malloc((size_t)sp.rq_cap *
+                                         sizeof(*sp.range_q));
+  sp.block_q = (TfSplitTask *)avm_malloc((size_t)sp.bq_cap *
+                                         sizeof(*sp.block_q));
+  if (sp.part_accum == NULL || sp.part_count == NULL || sp.recs == NULL ||
+      sp.free_recs == NULL || sp.range_q == NULL || sp.block_q == NULL) {
+    goto cleanup;
+  }
+  memset(sp.part_accum, 0, all_pixels * sizeof(uint32_t));
+  memset(sp.part_count, 0, all_pixels * sizeof(uint16_t));
+  for (int i = 0; i < sp.rec_cap; ++i) sp.free_recs[i] = sp.rec_cap - 1 - i;
+  sp.free_count = sp.rec_cap;
+  if (pthread_mutex_init(&sp.mutex, NULL) != 0) goto cleanup;
+  sp.mutex_inited = 1;
+  if (pthread_cond_init(&sp.cond, NULL) != 0) goto cleanup;
+  sp.cond_inited = 1;
   for (int i = 0; i < nthreads; ++i) {
-    if (!tf_lane_init_owned(&lanes[i], cpi, ctx,
-                            have_arena ? &arena : NULL, i)) {
+    if (!tf_lane_init_cached(&lanes[i], cpi, ctx, i)) {
       goto cleanup;
     }
-    lanes[i].pipeline = &pipe;
+    lanes[i].pipeline = &sp.pipe;
   }
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-  // Ordered motion search: one lane per block row (rows <= max_threads).
-  for (int r = 1; r < ctx->mb_rows; ++r) {
-    AVxWorker *const worker = &workers[r - 1];
-    worker->hook = tf_split_search_row_hook;
-    worker->data1 = &lanes[r];
-    worker->data2 = (void *)(size_t)r;
+  for (int i = 0; i < nthreads; ++i) {
+    args[i].lane = &lanes[i];
+    args[i].sp = &sp;
+  }
+  for (int i = 1; i < nthreads; ++i) {
+    AVxWorker *const worker = &workers[i - 1];
+    worker->hook = tf_split_worker_hook;
+    worker->data1 = &args[i];
+    worker->data2 = NULL;
     av2_lfmt_launch(worker);
   }
   av2_lfmt_team_end();
-  tf_split_search_row_hook(&lanes[0], (void *)0);
-  for (int r = 1; r < ctx->mb_rows; ++r) {
-    if (!winterface->sync(&workers[r - 1])) {
-      assert(0 && "TF split search worker failed");
+  tf_split_worker_hook(&args[0], NULL);
+  for (int i = 1; i < nthreads; ++i) {
+    if (!winterface->sync(&workers[i - 1])) {
+      assert(0 && "TF split worker failed");
     }
   }
-  TfApplyRangeJob jobs[MAX_NUM_THREADS];
-  for (int j = 0; j < ranges; ++j) {
-    TfApplyRangeJob *const job = &jobs[j];
-    job->lane = &lanes[j];
-    job->pipe = &pipe;
-    job->strip_idx = 0;
-    job->num_blocks = 0;
-    const int begin = (nref * j) / ranges;
-    const int end = (nref * (j + 1)) / ranges;
-    job->frame_count = end - begin;
-    for (int k = 0; k < job->frame_count; ++k) {
-      job->frames[k] = ref_frames[begin + k];
-    }
-    job->part_accum = part_accum + (size_t)j * pixels_per_job;
-    job->part_count = part_count + (size_t)j * pixels_per_job;
-  }
-  TfLane *const mlane = &lanes[0];
-  MACROBLOCKD *const mbd = &mlane->mb->e_mbd;
-  for (int idx = 0; idx < pipe.total_strips; ++idx) {
-    TfStrip *const strip = &pipe.strips[idx];
-    const int num_blocks = strip->col_end - strip->col_begin;
-    if (num_blocks <= 0) continue;
-    for (int j = 0; j < ranges; ++j) {
-      jobs[j].strip_idx = idx;
-      jobs[j].num_blocks = num_blocks;
-    }
-    for (int j = 1; j < ranges; ++j) {
-      AVxWorker *const worker = &workers[j - 1];
-      worker->hook = tf_apply_range_hook;
-      worker->data1 = &jobs[j];
-      worker->data2 = NULL;
-      av2_lfmt_launch(worker);
-    }
-    av2_lfmt_team_end();
-    tf_apply_range_hook(&jobs[0], NULL);
-    for (int j = 1; j < ranges; ++j) {
-      if (!winterface->sync(&workers[j - 1])) {
-        assert(0 && "TF split apply worker failed");
-      }
-    }
-    for (int b = 0; b < num_blocks; ++b) {
-      const int mb_col = strip->col_begin + b;
-      tf_init_temporal_filter_self_direct(
-          ctx->frame_to_filter, mbd, TF_BLOCK_SIZE, strip->row, mb_col,
-          ctx->num_planes, mlane->accum, mlane->count);
-      for (int j = 0; j < ranges; ++j) {
-        const uint32_t *const pa = jobs[j].part_accum + (size_t)b * total_pels;
-        const uint16_t *const pc = jobs[j].part_count + (size_t)b * total_pels;
-        int plane_offset = 0;
-        for (int plane = 0; plane < ctx->num_planes; ++plane) {
-          const int h = ctx->mb_height >> mbd->plane[plane].subsampling_y;
-          const int w = ctx->mb_width >> mbd->plane[plane].subsampling_x;
-          for (int i = 0; i < h; ++i) {
-            const int row_off = plane_offset + i * w;
-            for (int k = 0; k < w; ++k) {
-              const int pidx = row_off + k;
-              mlane->accum[pidx] += pa[pidx];
-              mlane->count[pidx] += pc[pidx];
-            }
-          }
-          plane_offset += ctx->mb_pels;
-        }
-      }
-      tf_normalize_filtered_frame(mbd, TF_BLOCK_SIZE, strip->row, mb_col,
-                                  ctx->num_planes, mlane->accum,
-                                  mlane->count, &cpi->alt_ref_buffer);
-      if (!ctx->is_key_frame) {
-        const int y_height = ctx->mb_height >> mbd->plane[0].subsampling_y;
-        const int y_width = ctx->mb_width >> mbd->plane[0].subsampling_x;
-        const int source_y_stride = ctx->frame_to_filter->y_stride;
-        const int filter_y_stride = cpi->alt_ref_buffer.y_stride;
-        const int source_offset =
-            strip->row * y_height * source_y_stride + mb_col * y_width;
-        const int filter_offset =
-            strip->row * y_height * filter_y_stride + mb_col * y_width;
-        unsigned int sse = 0;
-        cpi->fn_ptr[TF_BLOCK_SIZE].vf(
-            ctx->frame_to_filter->y_buffer + source_offset, source_y_stride,
-            cpi->alt_ref_buffer.y_buffer + filter_offset, filter_y_stride,
-            &sse);
-        diff_out->sum += sse;
-        diff_out->sse += (int64_t)sse * sse;
-      }
-    }
-  }
+  diff_out->sum += sp.diff_sum;
+  diff_out->sse += sp.diff_sse;
   ok = 1;
 cleanup:
   for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
   avm_free(lanes);
-  avm_free(part_accum);
-  avm_free(part_count);
-  tf_arena_release(&arena);
-  tf_pipeline_release(&pipe);
+  avm_free(sp.part_accum);
+  avm_free(sp.part_count);
+  avm_free(sp.recs);
+  avm_free(sp.free_recs);
+  avm_free(sp.range_q);
+  avm_free(sp.block_q);
+  if (sp.cond_inited) pthread_cond_destroy(&sp.cond);
+  if (sp.mutex_inited) pthread_mutex_destroy(&sp.mutex);
+  tf_pipeline_release(&sp.pipe);
   return ok;
 }
 #endif  // CONFIG_MULTITHREAD
@@ -3175,8 +3722,6 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
   TfLane *lanes = NULL;
   FRAME_DIFF *row_diff = NULL;
   AVxWorker *workers = NULL;
-  TfArena row_arena;
-  memset(&row_arena, 0, sizeof(row_arena));
   int use_parallel = 0;
   if (nthreads > 1) {
     lanes = (TfLane *)avm_calloc((size_t)nthreads, sizeof(*lanes));
@@ -3186,11 +3731,8 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       if (workers != NULL) {
         int inited = 0;
         int ok = 1;
-        const int row_have_arena =
-            tf_arena_init(&row_arena, nthreads, num_planes, mb_pels);
         for (int i = 0; i < nthreads; ++i) {
-          if (!tf_lane_init_owned(&lanes[i], cpi, &ctx,
-                                  row_have_arena ? &row_arena : NULL, i)) {
+          if (!tf_lane_init_cached(&lanes[i], cpi, &ctx, i)) {
             ok = 0;
             break;
           }
@@ -3219,7 +3761,6 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
       row_diff = NULL;
       workers = NULL;
       nthreads = 1;
-      tf_arena_release(&row_arena);
     }
   }
 
@@ -3246,20 +3787,21 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
     for (int i = 0; i < nthreads; ++i) tf_lane_free(&lanes[i]);
     avm_free(lanes);
     avm_free(row_diff);
-    tf_arena_release(&row_arena);
   } else {
     TfLane serial_lane;
     memset(&serial_lane, 0, sizeof(serial_lane));
-    TfArena serial_arena;
-    memset(&serial_arena, 0, sizeof(serial_arena));
-    const int serial_have_arena =
-        tf_arena_init(&serial_arena, 1, num_planes, mb_pels);
     serial_lane.ctx = &ctx;
     serial_lane.mb = mb;
-    if (serial_have_arena) {
-      tf_lane_bind_arena(&serial_lane, &serial_arena, 0);
+    serial_lane.tmp_mb_mode_info = NULL;
+    TfScratchBundle *const bundle = tf_scratch_checkout(
+        cpi, 0, (size_t)num_planes * (size_t)mb_pels);
+    if (bundle != NULL) {
+      memset(bundle->base, 0, bundle->bytes);
+      tf_bundle_bind_lane(&serial_lane, bundle);
       // The serial lane uses the caller's MB_MODE_INFO pointer set above.
       serial_lane.tmp_mb_mode_info = NULL;
+      serial_lane.mb = mb;
+      serial_lane.owns_mb = 0;
     } else if (tf_lane_alloc_scratch(&serial_lane, num_planes, mb_pels)) {
       serial_lane.owns_scratch = 1;
     }
@@ -3270,8 +3812,9 @@ static FRAME_DIFF tf_do_filtering(AV2_COMP *cpi, YV12_BUFFER_CONFIG **frames,
         diff.sse += row_d.sse;
       }
       tf_lane_free(&serial_lane);
+    } else if (serial_lane.bundle != NULL) {
+      tf_lane_free(&serial_lane);
     }
-    tf_arena_release(&serial_arena);
   }
   }  // !handled_pipeline
   avm_free(row_order);
@@ -3860,6 +4403,9 @@ int av2_temporal_filter(AV2_COMP *cpi, const int filter_frame_lookahead_idx,
   const FRAME_DIFF diff = tf_do_filtering(
       cpi, frames, num_frames_for_filtering, filter_frame_idx, is_key_frame,
       TF_BLOCK_SIZE, &sf, noise_levels, team_cap, fix_tf_geom);
+  // All leases are released now; trim idle lanes back under the memory cap
+  // after a geometry change or a deliberately smaller pressure budget.
+  tf_scratch_cache_trim(cpi, tf_scratch_cache_cap_bytes());
 
   if (is_key_frame) {  // Key frame should always be filtered.
     assert(gf_group->update_type[gf_group->index] != KFFLT_UPDATE ||

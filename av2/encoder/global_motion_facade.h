@@ -19,11 +19,21 @@ extern "C" {
 struct yv12_buffer_config;
 struct AV2_COMP;
 
+#include "av2/encoder/global_motion.h"
+
 void av2_compute_gm_for_valid_ref_frames(
     AV2_COMP *cpi, struct avm_internal_error_info *error_info,
     YV12_BUFFER_CONFIG *ref_buf[INTER_REFS_PER_FRAME], int frame,
     MotionModel *motion_models, uint8_t *segment_map, int segment_map_w,
     int segment_map_h);
+
+// Computes global motion privately into *result without touching
+// cpi->common.global_motion or cpi->gm_info.erroradvantage.
+void av2_compute_gm_for_ref_frame_private(
+    AV2_COMP *cpi, struct avm_internal_error_info *error_info,
+    YV12_BUFFER_CONFIG *ref_buf[INTER_REFS_PER_FRAME], int frame,
+    MotionModel *motion_models, uint8_t *segment_map, int segment_map_w,
+    int segment_map_h, GmRefResult *result);
 
 void av2_compute_global_motion_facade(struct AV2_COMP *cpi);
 

@@ -86,6 +86,10 @@ void av2_set_buffer_removal_timing_params(AV2_COMP *const cpi);
 int av2_pack_bitstream(AV2_COMP *const cpi, uint8_t *dst, size_t *size,
                        int *const largest_tile_id);
 
+// Releases persistent tile-packing writer contexts, detached entropy spans
+// and scheduling history owned by the encoder.
+void av2_free_tile_pack_cache(AV2_COMP *cpi);
+
 // Adds one tile group's symbol count to the model-only frame total. Returns
 // false without modifying the total if the addition would overflow.
 bool av2_encoder_decoder_model_accumulate_frame_symbols(

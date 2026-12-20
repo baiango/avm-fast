@@ -16,6 +16,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -752,6 +753,14 @@ void av2_init_seq_coding_tools(AV2_COMP *cpi, SequenceHeader *seq,
       tool_cfg->reduced_ref_frame_mvs_mode;
   seq->disable_loopfilters_across_tiles =
       tool_cfg->disable_loopfilters_across_tiles;
+  {
+    const char *const row_seg_env = getenv("AVM_ENTROPY_ROW_SEGMENTS");
+    const int row_segments_enabled =
+        row_seg_env != NULL && row_seg_env[0] != '\0' &&
+        strcmp(row_seg_env, "0") != 0;
+    seq->entropy_row_segments = (uint8_t)row_segments_enabled;
+    seq->seq_extension_present_flag = row_segments_enabled;
+  }
   seq->enable_cdef = tool_cfg->enable_cdef;
   seq->enable_gdf = tool_cfg->enable_gdf;
   seq->gdf_unit_matches_sb_size = tool_cfg->gdf_unit_matches_sb;
@@ -1153,6 +1162,14 @@ static void init_config(struct AV2_COMP *cpi, AV2EncoderConfig *oxcf) {
   const DecoderModelCfg *const dec_model_cfg = &oxcf->dec_model_cfg;
   const ColorCfg *const color_cfg = &oxcf->color_cfg;
   cpi->oxcf = *oxcf;
+  {
+    const char *const row_seg_env = getenv("AVM_ENTROPY_ROW_SEGMENTS");
+    if (row_seg_env != NULL && row_seg_env[0] != '\0' &&
+        strcmp(row_seg_env, "0") != 0) {
+      cpi->oxcf.kf_cfg.enable_intrabc = 0;
+      cpi->oxcf.kf_cfg.enable_intrabc_ext = 0;
+    }
+  }
   cpi->framerate = oxcf->input_cfg.init_framerate;
 
   //  Initialize LCR information
@@ -1252,7 +1269,14 @@ static void init_config(struct AV2_COMP *cpi, AV2EncoderConfig *oxcf) {
       seq_params->seq_max_low_delay_mode_flag = 0;
     }
   }
-  seq_params->seq_extension_present_flag = 0;
+  {
+    const char *const row_seg_env = getenv("AVM_ENTROPY_ROW_SEGMENTS");
+    const int row_segments_enabled =
+        row_seg_env != NULL && row_seg_env[0] != '\0' &&
+        strcmp(row_seg_env, "0") != 0;
+    seq_params->entropy_row_segments = (uint8_t)row_segments_enabled;
+    seq_params->seq_extension_present_flag = row_segments_enabled;
+  }
   if (seq_params->monochrome) {
     seq_params->subsampling_x = 1;
     seq_params->subsampling_y = 1;
@@ -1531,6 +1555,14 @@ void av2_change_config(struct AV2_COMP *cpi, const AV2EncoderConfig *oxcf) {
   av2_update_film_grain_parameters(cpi, oxcf);
 
   cpi->oxcf = *oxcf;
+  {
+    const char *const row_seg_env = getenv("AVM_ENTROPY_ROW_SEGMENTS");
+    if (row_seg_env != NULL && row_seg_env[0] != '\0' &&
+        strcmp(row_seg_env, "0") != 0) {
+      cpi->oxcf.kf_cfg.enable_intrabc = 0;
+      cpi->oxcf.kf_cfg.enable_intrabc_ext = 0;
+    }
+  }
 
   // Initialize multiple OPS structures based on the num of ops (num_ops)
   // This will help using --select-op option at the decoder
@@ -2503,6 +2535,7 @@ void av2_remove_compressor(AV2_COMP *cpi) {
   av2_lfmt_pool_release(cpi);
   av2_tf_scratch_release(cpi);
   av2_lfmt_gdf_scratch_release(cpi);
+  av2_free_tile_pack_cache(cpi);
 
   av2_remove_common(cm);
   av2_free_ref_frame_buffers(cm->buffer_pool);
@@ -9999,13 +10032,33 @@ static AVM_INLINE void enc_avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left,
     }
   }
 }
+// R69: split FRAME_CONTEXT CDF fields into 32 disjoint, cache-line-aware
+// ranges (4 semantic families x 8 contiguous byte-offset ranges) so every
+// worker can claim a compact range instead of four oversized families.
+#define NUM_AVG_CDF_RANGES_PER_FAMILY 8
+#define NUM_AVG_CDF_FAMILIES (4 * NUM_AVG_CDF_RANGES_PER_FAMILY)
+
+static AVM_INLINE unsigned int enc_cdf_range_family(unsigned int base_family,
+                                                    const void *ctx_base,
+                                                    const void *field) {
+  const size_t total = sizeof(FRAME_CONTEXT);
+  const size_t off =
+      (size_t)((const uint8_t *)field - (const uint8_t *)ctx_base);
+  size_t range = total ? (off * NUM_AVG_CDF_RANGES_PER_FAMILY) / total : 0;
+  if (range >= NUM_AVG_CDF_RANGES_PER_FAMILY)
+    range = NUM_AVG_CDF_RANGES_PER_FAMILY - 1;
+  return (base_family & 3u) * NUM_AVG_CDF_RANGES_PER_FAMILY + (unsigned)range;
+}
+
 #define ENC_CUMULATIVE_AVERAGE_CDF(fam, cname_left, cname_tr, nsymbs) \
   ENC_CUMULATIVE_AVG_CDF_STRIDE(fam, cname_left, cname_tr, nsymbs, \
                                 CDF_SIZE(nsymbs))
 #define ENC_CUMULATIVE_AVG_CDF_STRIDE(fam, cname_left, cname_tr, nsymbs, \
                                       cdf_stride)                       \
   do {                                                                  \
-    if ((family_mask & (1u << (fam))) != 0) {                           \
+    const unsigned int cdf_fam = enc_cdf_range_family(                  \
+        (fam), (const void *)ctx_left, (const void *)(cname_left));     \
+    if ((family_mask & (1u << cdf_fam)) != 0) {                         \
       avm_cdf_prob *cdf_ptr_left = (avm_cdf_prob *)cname_left;          \
       const avm_cdf_prob *cdf_ptr_tr = (const avm_cdf_prob *)cname_tr;  \
       int array_size = (int)sizeof(cname_left) / sizeof(avm_cdf_prob);  \
@@ -10016,7 +10069,9 @@ static AVM_INLINE void enc_avg_cdf_symbol(avm_cdf_prob *cdf_ptr_left,
   } while (0)
 #define ENC_CUMULATIVE_AVG_NMV(fam, left, right, log2) \
   do {                                                 \
-    if ((family_mask & (1u << (fam))) != 0)            \
+    const unsigned int cdf_fam = enc_cdf_range_family( \
+        (fam), (const void *)ctx_left, (const void *)(left)); \
+    if ((family_mask & (1u << cdf_fam)) != 0)          \
       enc_avg_nmv(left, right, log2);                  \
   } while (0)
 #define CUMULATIVE_AVERAGE_CDF(cname_left, cname_tr, nsymbs) \
@@ -10267,7 +10322,9 @@ static AVM_INLINE void enc_shift_cdf_symbol(avm_cdf_prob *cdf_ptr, int num_cdfs,
   ENC_SHIFT_CDF_STRIDE(fam, cname_cdf, nsymbs, CDF_SIZE(nsymbs))
 #define ENC_SHIFT_CDF_STRIDE(fam, cname_cdf, nsymbs, cdf_stride)        \
   do {                                                                  \
-    if ((family_mask & (1u << (fam))) != 0) {                           \
+    const unsigned int cdf_fam = enc_cdf_range_family(                  \
+        (fam), (const void *)ctx_ptr, (const void *)(cname_cdf));       \
+    if ((family_mask & (1u << cdf_fam)) != 0) {                         \
       avm_cdf_prob *cdf_ptr = (avm_cdf_prob *)cname_cdf;                \
       int array_size = (int)sizeof(cname_cdf) / sizeof(avm_cdf_prob);   \
       int num_cdfs = array_size / cdf_stride;                           \
@@ -10277,7 +10334,9 @@ static AVM_INLINE void enc_shift_cdf_symbol(avm_cdf_prob *cdf_ptr, int num_cdfs,
   } while (0)
 #define ENC_SHIFT_NMV(fam, nmv_ptr, log2)          \
   do {                                             \
-    if ((family_mask & (1u << (fam))) != 0)        \
+    const unsigned int cdf_fam = enc_cdf_range_family( \
+        (fam), (const void *)ctx_ptr, (const void *)(nmv_ptr)); \
+    if ((family_mask & (1u << cdf_fam)) != 0)      \
       enc_shift_nmv(nmv_ptr, log2);                \
   } while (0)
 #define SHIFT_CDF(cname_cdf, nsymbs) \
@@ -10509,7 +10568,7 @@ static int avg_tiles_cdfs_worker_hook(void *arg1, void *arg2) {
   for (;;) {
     const int fam =
         __atomic_fetch_add(&task->next_family, 1, __ATOMIC_RELAXED);
-    if (fam >= 4) break;
+    if (fam >= NUM_AVG_CDF_FAMILIES) break;
     const unsigned int family_mask = 1u << fam;
     enc_shift_cdf_symbols_family(task->dst, task->total_tiles_log2,
                                  family_mask);
@@ -10537,14 +10596,15 @@ void encoder_avg_tiles_cdfs(AV2_COMP *const cpi) {
     const unsigned int used_tiles = (1u << total_tiles_log2);
     *dst = cpi->tile_data[0].tctx;
     int nworkers = 0;
-    if (used_tiles >= 4 && cpi->mt_info.workers != NULL &&
+    if (used_tiles >= 2 && cpi->mt_info.workers != NULL &&
         cpi->mt_info.num_workers > 1) {
       nworkers = cpi->mt_info.num_workers;
       while (nworkers > 1 &&
              cpi->mt_info.workers[nworkers - 1].status_ != OK) {
         --nworkers;
       }
-      if (nworkers > 4) nworkers = 4;
+      if (nworkers > NUM_AVG_CDF_FAMILIES)
+        nworkers = NUM_AVG_CDF_FAMILIES;
     }
     if (nworkers > 1) {
       AvgTilesCdfsTask task;

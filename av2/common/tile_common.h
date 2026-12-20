@@ -46,6 +46,18 @@ void av2_tile_set_col(TileInfo *tile, const struct AV2Common *cm, int col);
 int av2_get_sb_rows_in_tile(struct AV2Common *cm, TileInfo tile);
 int av2_get_sb_cols_in_tile(struct AV2Common *cm, TileInfo tile);
 
+// Splits |sb_rows| contiguous superblock rows into |num_segments| balanced
+// non-empty bands. Used by the experimental negotiated entropy row segment
+// syntax on both encoder and decoder.
+static INLINE void av2_entropy_segment_sb_rows(int sb_rows, int num_segments,
+                                               int seg_idx, int *start,
+                                               int *end) {
+  const int base = sb_rows / num_segments;
+  const int extra = sb_rows % num_segments;
+  *start = seg_idx * base + (seg_idx < extra ? seg_idx : extra);
+  *end = *start + base + (seg_idx < extra ? 1 : 0);
+}
+
 typedef struct {
   int left, top, right, bottom;
 } AV2PixelRect;

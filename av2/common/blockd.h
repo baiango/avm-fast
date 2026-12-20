@@ -2213,6 +2213,12 @@ typedef struct macroblockd {
    * lossless[s] is true if segment 's' is coded losslessly.
    */
   int lossless[MAX_SEGMENTS];
+  // R68: when set, coefficient entropy contexts are derived from the live
+  // above/left entropy context arrays instead of the encoder's full-frame
+  // CB_COEFF_BUFFER snapshot (used by independently coded row segments).
+  uint8_t use_live_entropy_ctx;
+  uint8_t live_entropy_ctx_active;
+  int live_dc_sign_ctx;
   /*!
    * Q index for the coding blocks in this superblock will be stored in
    * mbmi->current_qindex. Now, when cm->delta_q_info.delta_q_present_flag is

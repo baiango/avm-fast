@@ -349,6 +349,7 @@ typedef struct AV2Decoder {
   AVxWorker *tile_workers;
   int num_workers;
   DecWorkerData *thread_data;
+  struct DecSegmentTask *dec_segment_task;
   ThreadData td;
   TileDataDec *tile_data;
   int allocated_tiles;

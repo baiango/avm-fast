@@ -4472,20 +4472,16 @@ static AVM_INLINE void set_decode_func_pointers(ThreadData *td,
   }
 }
 
-static AVM_INLINE void decode_tile(AV2Decoder *pbi, ThreadData *const td,
-                                   int tile_row, int tile_col) {
-  TileInfo tile_info;
-
+static AVM_INLINE void decode_tile_info(AV2Decoder *pbi, ThreadData *const td,
+                                        const TileInfo *const tile_info) {
   AV2_COMMON *const cm = &pbi->common;
   const int num_planes = av2_num_planes(cm);
-
-  av2_tile_set_row(&tile_info, cm, tile_row);
-  av2_tile_set_col(&tile_info, cm, tile_col);
   DecoderCodingBlock *const dcb = &td->dcb;
   MACROBLOCKD *const xd = &dcb->xd;
 
-  av2_zero_above_context(cm, xd, tile_info.mi_col_start, tile_info.mi_col_end,
-                         tile_row);
+  xd->tile = *tile_info;
+  av2_zero_above_context(cm, xd, tile_info->mi_col_start, tile_info->mi_col_end,
+                         tile_info->tile_row);
 
   int num_filter_classes[MAX_MB_PLANE];
   for (int p = 0; p < num_planes; ++p)
@@ -4496,14 +4492,14 @@ static AVM_INLINE void decode_tile(AV2Decoder *pbi, ThreadData *const td,
       xd->tile.tile_active_mode = 0;
   }
 
-  for (int mi_row = tile_info.mi_row_start; mi_row < tile_info.mi_row_end;
+  for (int mi_row = tile_info->mi_row_start; mi_row < tile_info->mi_row_end;
        mi_row += cm->mib_size) {
     av2_zero_left_context(xd);
     av2_zero(xd->ref_mv_bank);
 
     av2_zero(xd->warp_param_bank);
 
-    for (int mi_col = tile_info.mi_col_start; mi_col < tile_info.mi_col_end;
+    for (int mi_col = tile_info->mi_col_start; mi_col < tile_info->mi_col_end;
          mi_col += cm->mib_size) {
       av2_reset_is_mi_coded_map(xd, cm->mib_size);
       BruActiveMode sb_active_mode = BRU_ACTIVE_SB;
@@ -4511,7 +4507,7 @@ static AVM_INLINE void decode_tile(AV2Decoder *pbi, ThreadData *const td,
       set_cb_buffer(pbi, dcb, &td->cb_buffer_base, num_planes, 0, 0);
       // xd->ref_mv_bank is used for MV referencing during decoding the tile,
       // and is updated as decoding goes.
-      av2_reset_refmv_bank(cm, xd, &tile_info, mi_row, mi_col);
+      av2_reset_refmv_bank(cm, xd, tile_info, mi_row, mi_col);
 
       decode_partition_sb(pbi, td, mi_row, mi_col, td->bit_reader, cm->sb_size,
                           0x3);
@@ -4527,6 +4523,15 @@ static AVM_INLINE void decode_tile(AV2Decoder *pbi, ThreadData *const td,
       : (check_trailing_bits_after_symbol_coder(td->bit_reader))             ? 1
                                                                  : 0;
   avm_merge_corrupted_flag(&dcb->corrupted, corrupted);
+}
+
+static AVM_INLINE void decode_tile(AV2Decoder *pbi, ThreadData *const td,
+                                   int tile_row, int tile_col) {
+  TileInfo tile_info;
+  AV2_COMMON *const cm = &pbi->common;
+  av2_tile_set_row(&tile_info, cm, tile_row);
+  av2_tile_set_col(&tile_info, cm, tile_col);
+  decode_tile_info(pbi, td, &tile_info);
 }
 
 #if CONFIG_THROUGHPUT_ANALYSIS
@@ -5629,6 +5634,168 @@ static const uint8_t *decode_tiles_row_mt(AV2Decoder *pbi, const uint8_t *data,
   TileDataDec *const tile_data = pbi->tile_data + end_tile;
 
   return avm_reader_find_end(&tile_data->bit_reader);
+}
+
+typedef struct DecSegmentTask {
+  AV2Decoder *pbi;
+  TileDataDec *seg_data;
+  TileBufferDec *buffers;
+  int num_segments;
+  int next;
+  uint8_t allow_update_cdf;
+} DecSegmentTask;
+
+static int dec_segment_worker_hook(void *arg1, void *arg2) {
+  DecWorkerData *const thread_data = (DecWorkerData *)arg1;
+  AV2Decoder *const pbi = (AV2Decoder *)arg2;
+  AV2_COMMON *const cm = &pbi->common;
+  ThreadData *const td = thread_data->td;
+  DecSegmentTask *const task = (DecSegmentTask *)pbi->dec_segment_task;
+  if (setjmp(thread_data->error_info.jmp)) {
+    thread_data->error_info.setjmp = 0;
+    td->dcb.corrupted = 1;
+    return 0;
+  }
+  thread_data->error_info.setjmp = 1;
+  set_decode_func_pointers(td, 0x3);
+  const int num_planes = av2_num_planes(cm);
+  while (!td->dcb.corrupted) {
+    const int s = __atomic_fetch_add(&task->next, 1, __ATOMIC_RELAXED);
+    if (s >= task->num_segments) break;
+    TileDataDec *const tdat = &task->seg_data[s];
+    const TileInfo tinfo = tdat->tile_info;
+    td->bit_reader = &tdat->bit_reader;
+    av2_zero(td->cb_buffer_base.dqcoeff);
+    MACROBLOCKD *const xd = &td->dcb.xd;
+    xd->tile = tinfo;
+    xd->current_base_qindex = cm->quant_params.base_qindex;
+    setup_bool_decoder(task->buffers[s].data,
+                       task->buffers[s].data + task->buffers[s].size,
+                       task->buffers[s].size, &thread_data->error_info,
+                       td->bit_reader, task->allow_update_cdf);
+    td->bit_reader->count_frame_symbols = pbi->decoder_model_verifier != NULL;
+#if CONFIG_ACCOUNTING
+    if (pbi->acct_enabled) {
+      td->bit_reader->accounting = &pbi->accounting;
+      td->bit_reader->accounting->last_tell_frac =
+          avm_reader_tell_frac(td->bit_reader);
+    } else {
+      td->bit_reader->accounting = NULL;
+    }
+#endif
+    av2_init_macroblockd(cm, xd);
+    xd->error_info = &thread_data->error_info;
+    av2_init_above_context(&cm->above_contexts, num_planes, tinfo.tile_row, xd);
+    tdat->tctx = *cm->fc;
+    xd->tile_ctx = &tdat->tctx;
+    decode_tile_info(pbi, td, &tinfo);
+    if (td->dcb.corrupted) break;
+  }
+  thread_data->error_info.setjmp = 0;
+  return !td->dcb.corrupted;
+}
+
+static const uint8_t *decode_segmented_tile(AV2Decoder *const pbi,
+                                            const uint8_t *data,
+                                            const uint8_t *data_end) {
+  AV2_COMMON *const cm = &pbi->common;
+  const int nseg = cm->features.entropy_row_segments_count;
+  const int sb_rows =
+      (cm->mi_params.mi_rows + cm->mib_size - 1) >> cm->mib_size_log2;
+  if (nseg < 2 || nseg > sb_rows || nseg > MAX_TILE_ROWS) {
+    avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                       "Invalid entropy row segment geometry");
+  }
+  if (data_end <= data || (size_t)(data_end - data) < (size_t)(1 + 4 * (nseg - 1))) {
+    avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                       "Truncated entropy row segment directory");
+  }
+  if (data[0] != (uint8_t)nseg) {
+    avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                       "Entropy row segment count mismatch");
+  }
+  const uint8_t *p = data + 1;
+  const size_t payload_bytes =
+      (size_t)(data_end - data) - 1 - (size_t)(4 * (nseg - 1));
+  size_t sum = 0;
+  uint32_t sizes[MAX_TILE_ROWS];
+  for (int s = 0; s < nseg - 1; ++s) {
+    const uint32_t sz = mem_get_le32(p);
+    p += 4;
+    if (sz == 0 || (size_t)sz > payload_bytes ||
+        sum > payload_bytes - (size_t)sz) {
+      avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                         "Invalid entropy row segment size");
+    }
+    sizes[s] = sz;
+    sum += sz;
+  }
+  if (sum >= payload_bytes) {
+    avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                       "Empty final entropy row segment");
+  }
+  sizes[nseg - 1] = (uint32_t)(payload_bytes - sum);
+
+  TileBufferDec *const buffers =
+      (TileBufferDec *)calloc((size_t)nseg, sizeof(*buffers));
+  TileDataDec *const seg_data =
+      (TileDataDec *)calloc((size_t)nseg, sizeof(*seg_data));
+  if (buffers == NULL || seg_data == NULL) {
+    free(buffers);
+    free(seg_data);
+    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                       "Failed to allocate entropy row segments");
+  }
+  const uint8_t *q = data + 1 + 4 * (nseg - 1);
+  for (int s = 0; s < nseg; ++s) {
+    buffers[s].data = q;
+    buffers[s].size = sizes[s];
+    q += sizes[s];
+    int sb_start, sb_end;
+    av2_entropy_segment_sb_rows(sb_rows, nseg, s, &sb_start, &sb_end);
+    TileInfo *const ti = &seg_data[s].tile_info;
+    memset(ti, 0, sizeof(*ti));
+    ti->tile_row = s;
+    ti->tile_col = 0;
+    ti->mi_row_start = sb_start * cm->mib_size;
+    ti->mi_row_end = AVMMIN(sb_end * cm->mib_size, cm->mi_params.mi_rows);
+    ti->mi_col_start = 0;
+    ti->mi_col_end = cm->mi_params.mi_cols;
+    ti->tile_active_mode = 1;
+  }
+
+  if (pbi->tile_data == NULL || pbi->allocated_tiles != 1) {
+    decoder_alloc_tile_data(pbi, 1);
+  }
+  av2_tile_init(&pbi->tile_data[0].tile_info, cm, 0, 0);
+
+  DecSegmentTask task;
+  memset(&task, 0, sizeof(task));
+  task.pbi = pbi;
+  task.seg_data = seg_data;
+  task.buffers = buffers;
+  task.num_segments = nseg;
+  task.allow_update_cdf = !cm->features.disable_cdf_update;
+  decode_mt_init(pbi);
+  int nworkers = AVMMIN(pbi->max_threads > 0 ? pbi->max_threads : 1, nseg);
+  if (nworkers < 1) nworkers = 1;
+  pbi->dec_segment_task = &task;
+  reset_dec_workers(pbi, dec_segment_worker_hook, nworkers);
+  launch_dec_workers(pbi, data_end, nworkers);
+  sync_dec_workers(pbi, nworkers);
+  pbi->dec_segment_task = NULL;
+  if (pbi->dcb.corrupted) {
+    free(buffers);
+    free(seg_data);
+    avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                       "Failed to decode entropy row segments");
+  }
+  // Frame context evolution uses the leading segment's terminal CDFs, which
+  // matches the encoder's post-pack selection.
+  pbi->tile_data[0].tctx = seg_data[0].tctx;
+  free(buffers);
+  free(seg_data);
+  return data_end;
 }
 
 static AVM_INLINE void error_handler(void *data, avm_codec_err_t error,
@@ -9008,11 +9175,24 @@ static int read_uncompressed_header(AV2Decoder *pbi, OBU_TYPE obu_type,
     cm->rst_info[2].frame_restoration_type = RESTORE_NONE;
   }
 
+  features->entropy_row_segments = 0;
+  features->entropy_row_segments_count = 1;
   if (features->tip_frame_mode != TIP_FRAME_AS_OUTPUT) {
     if (!cm->bridge_frame_info.is_bridge_frame) {
       features->disable_cdf_update = avm_rb_read_bit(rb);
     } else {
       features->disable_cdf_update = 1;
+    }
+    if (cm->seq_params.entropy_row_segments) {
+      features->entropy_row_segments = avm_rb_read_bit(rb);
+      if (features->entropy_row_segments) {
+        const uint32_t ns = avm_rb_read_uvlc(rb);
+        if (ns >= MAX_TILE_ROWS) {
+          avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
+                             "Invalid entropy row segment count");
+        }
+        features->entropy_row_segments_count = (int)ns + 1;
+      }
     }
 
     read_tile_info(pbi, rb);
@@ -9030,11 +9210,15 @@ static int read_uncompressed_header(AV2Decoder *pbi, OBU_TYPE obu_type,
     set_primary_ref_frame_and_ctx(pbi);
 
     CommonContexts *const above_contexts = &cm->above_contexts;
+    const int above_rows =
+        cm->features.entropy_row_segments
+            ? AVMMAX(cm->tiles.rows, cm->features.entropy_row_segments_count)
+            : cm->tiles.rows;
     if (above_contexts->num_planes < av2_num_planes(cm) ||
         above_contexts->num_mi_cols < cm->mi_params.mi_cols ||
-        above_contexts->num_tile_rows < cm->tiles.rows) {
+        above_contexts->num_tile_rows < above_rows) {
       av2_free_above_context_buffers(above_contexts);
-      if (av2_alloc_above_context_buffers(above_contexts, cm->tiles.rows,
+      if (av2_alloc_above_context_buffers(above_contexts, above_rows,
                                           cm->mi_params.mi_cols,
                                           av2_num_planes(cm))) {
         avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
@@ -9775,7 +9959,10 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
       AVM_DEC_BORDER_IN_PIXELS, cm->features.byte_alignment, NULL, NULL, NULL,
       false);
 #endif  // CONFIG_INSPECTION
-  if (pbi->max_threads > 1 && pbi->row_mt)
+  if (cm->features.entropy_row_segments && start_tile == 0 &&
+      end_tile == 0 && tiles->cols == 1 && tiles->rows == 1) {
+    *p_data_end = decode_segmented_tile(pbi, data, data_end);
+  } else if (pbi->max_threads > 1 && pbi->row_mt)
     *p_data_end =
         decode_tiles_row_mt(pbi, data, data_end, start_tile, end_tile);
   else if (pbi->max_threads > 1 && tile_count_tg > 1)

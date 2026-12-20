@@ -14,7 +14,13 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
 
 #include "av2/encoder/ratectrl.h"
 #include "avm/avm_encoder.h"
@@ -27,6 +33,7 @@
 #include "avm_ports/mem_ops.h"
 #include "avm_ports/system_state.h"
 #include "avm_util/avm_thread.h"
+#include "av2/common/alloccommon.h"
 #include "av2/common/av2_common_int.h"
 #include "av2/common/blockd.h"
 #include "av2/common/bru.h"
@@ -72,6 +79,24 @@
 #include "av2/av2_iface_common.h"
 
 #define ENC_MISMATCH_DEBUG 0
+
+typedef struct TileCoeffPrep TileCoeffPrep;
+
+static _Thread_local TileCoeffPrep *tl_tile_coeff_prep = NULL;
+
+static int tile_coeff_prep_replay(TileCoeffPrep *prep, AV2_COMMON *cm,
+                                  MACROBLOCK *x, avm_writer *w);
+static void write_tokens_b_impl(const AV2_COMMON *cm, MACROBLOCK *x,
+                                avm_writer *w, const TokenExtra **tok,
+                                const TokenExtra *const tok_end);
+
+static INLINE void avm_worker_yield(void) {
+#if defined(_WIN32)
+  SwitchToThread();
+#else
+  sched_yield();
+#endif
+}
 
 static INLINE void write_uniform(avm_writer *w, int n, int v) {
   const int l = get_unsigned_bits(n);
@@ -649,7 +674,7 @@ static AVM_INLINE void pack_map_tokens(const MACROBLOCKD *xd, avm_writer *w,
 }
 
 static AVM_INLINE void av2_write_coeffs_txb_facade(
-    avm_writer *w, AV2_COMMON *cm, MACROBLOCK *const x, MACROBLOCKD *xd,
+    avm_writer *w, const AV2_COMMON *cm, MACROBLOCK *const x, MACROBLOCKD *xd,
     MB_MODE_INFO *mbmi, int plane, int block, int blk_row, int blk_col,
     TX_SIZE tx_size) {
   // code significance and TXB
@@ -673,10 +698,11 @@ static AVM_INLINE void av2_write_coeffs_txb_facade(
 }
 
 static AVM_INLINE void pack_txb_tokens(
-    avm_writer *w, AV2_COMMON *cm, MACROBLOCK *const x, const TokenExtra **tp,
-    const TokenExtra *const tok_end, MACROBLOCKD *xd, MB_MODE_INFO *mbmi,
-    int plane, BLOCK_SIZE plane_bsize, avm_bit_depth_t bit_depth, int block,
-    int blk_row, int blk_col, TX_SIZE tx_size, TOKEN_STATS *token_stats) {
+    avm_writer *w, const AV2_COMMON *cm, MACROBLOCK *const x,
+    const TokenExtra **tp, const TokenExtra *const tok_end, MACROBLOCKD *xd,
+    MB_MODE_INFO *mbmi, int plane, BLOCK_SIZE plane_bsize,
+    avm_bit_depth_t bit_depth, int block, int blk_row, int blk_col,
+    TX_SIZE tx_size, TOKEN_STATS *token_stats) {
   const int max_blocks_high = max_block_high(xd, plane_bsize, plane);
   const int max_blocks_wide = max_block_wide(xd, plane_bsize, plane);
 
@@ -2557,7 +2583,7 @@ static AVM_INLINE void prefetch_txb_coeffs(const MACROBLOCK *const x,
 }
 
 static AVM_INLINE void write_inter_txb_coeff(
-    AV2_COMMON *const cm, MACROBLOCK *const x, MB_MODE_INFO *const mbmi,
+    const AV2_COMMON *const cm, MACROBLOCK *const x, MB_MODE_INFO *const mbmi,
     avm_writer *w, const TokenExtra **tok, const TokenExtra *const tok_end,
     TOKEN_STATS *token_stats, const int row, const int col, int *block,
     const int plane) {
@@ -2612,11 +2638,9 @@ static AVM_INLINE void write_inter_txb_coeff(
   }
 }
 
-static AVM_INLINE void write_tokens_b(AV2_COMP *cpi, avm_writer *w,
-                                      const TokenExtra **tok,
-                                      const TokenExtra *const tok_end) {
-  AV2_COMMON *const cm = &cpi->common;
-  MACROBLOCK *const x = &cpi->td.mb;
+static void write_tokens_b_impl(const AV2_COMMON *cm, MACROBLOCK *x,
+                                avm_writer *w, const TokenExtra **tok,
+                                const TokenExtra *const tok_end) {
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   const BLOCK_SIZE bsize = get_bsize_base(xd, mbmi, AVM_PLANE_Y);
@@ -2684,6 +2708,18 @@ static AVM_INLINE void write_tokens_b(AV2_COMP *cpi, avm_writer *w,
   }
 }
 
+static AVM_INLINE void write_tokens_b(AV2_COMP *cpi, avm_writer *w,
+                                      const TokenExtra **tok,
+                                      const TokenExtra *const tok_end) {
+  AV2_COMMON *const cm = &cpi->common;
+  MACROBLOCK *const x = &cpi->td.mb;
+  if (tl_tile_coeff_prep != NULL &&
+      tile_coeff_prep_replay(tl_tile_coeff_prep, cm, x, w)) {
+    return;
+  }
+  write_tokens_b_impl(cm, x, w, tok, tok_end);
+}
+
 static AVM_INLINE void write_modes_b(AV2_COMP *cpi, const TileInfo *const tile,
                                      avm_writer *w, const TokenExtra **tok,
                                      const TokenExtra *const tok_end,
@@ -2713,6 +2749,13 @@ static AVM_INLINE void write_modes_b(AV2_COMP *cpi, const TileInfo *const tile,
   const int bw = mi_size_wide[bsize];
   set_mi_row_col(cm, xd, tile, mi_row, bh, mi_col, bw, mi_params->mi_rows,
                  mi_params->mi_cols, &mbmi->chroma_ref_info);
+  xd->live_entropy_ctx_active =
+      xd->use_live_entropy_ctx &&
+      (mi_row - tile->mi_row_start) < cm->mib_size;
+  if (xd->live_entropy_ctx_active) {
+    set_entropy_context(xd, mi_row, mi_col, av2_num_planes(cm),
+                        &mbmi->chroma_ref_info);
+  }
 
   // For skip blocks, reset the corresponding area in cctx_type_map to
   // CCTX_NONE, which will be used as contexts for later blocks. No need to use
@@ -2817,10 +2860,15 @@ static AVM_INLINE void write_modes_b(AV2_COMP *cpi, const TileInfo *const tile,
 
   if (!mbmi->skip_txfm[xd->tree_type == CHROMA_PART]) {
     write_tokens_b(cpi, w, tok, tok_end);
-  } else if (!cm->features.coded_lossless) {
-    // Assert only when LR is enabled.
-    assert(1 == av2_get_txk_skip(cm, xd->mi_row, xd->mi_col, xd->tree_type,
-                                 &xd->mi[0]->chroma_ref_info, 0, 0, 0));
+  } else {
+    if (xd->live_entropy_ctx_active) {
+      av2_reset_entropy_context(xd, bsize, av2_num_planes(cm));
+    }
+    if (!cm->features.coded_lossless) {
+      // Assert only when LR is enabled.
+      assert(1 == av2_get_txk_skip(cm, xd->mi_row, xd->mi_col, xd->tree_type,
+                                   &xd->mi[0]->chroma_ref_info, 0, 0, 0));
+    }
   }
 
   av2_mark_block_as_coded(xd, bsize, cm->sb_size);
@@ -3136,39 +3184,42 @@ static AVM_INLINE void write_modes_sb(
   }
 }
 
-static AVM_INLINE void write_modes(AV2_COMP *const cpi,
-                                   const TileInfo *const tile,
-                                   avm_writer *const w, int tile_row,
-                                   int tile_col) {
+static AVM_INLINE void write_modes_range(
+    AV2_COMP *const cpi, const TileInfo *const tile, avm_writer *const w,
+    int token_tile_row, int token_tile_col, int token_row_start,
+    int mi_row_start, int mi_row_end, int above_slot) {
   AV2_COMMON *const cm = &cpi->common;
   MACROBLOCKD *const xd = &cpi->td.mb.e_mbd;
-  const int mi_row_start = tile->mi_row_start;
-  const int mi_row_end = tile->mi_row_end;
   const int mi_col_start = tile->mi_col_start;
   const int mi_col_end = tile->mi_col_end;
   const int num_planes = av2_num_planes(cm);
+  xd->tile = *tile;
 
-  av2_zero_above_context(cm, xd, mi_col_start, mi_col_end, tile->tile_row);
-  av2_init_above_context(&cm->above_contexts, num_planes, tile->tile_row, xd);
+  av2_zero_above_context(cm, xd, mi_col_start, mi_col_end, above_slot);
+  av2_init_above_context(&cm->above_contexts, num_planes, above_slot, xd);
 
   if (cpi->common.delta_q_info.delta_q_present_flag) {
     xd->current_base_qindex = cpi->common.quant_params.base_qindex;
   }
 
   for (int mi_row = mi_row_start; mi_row < mi_row_end; mi_row += cm->mib_size) {
-    const int sb_row_in_tile =
-        (mi_row - tile->mi_row_start) >> cm->mib_size_log2;
+    const int sb_row_in_tile = (mi_row - token_row_start) >> cm->mib_size_log2;
 
     const TokenExtra *tok =
-        cpi->token_info.tplist[tile_row][tile_col][sb_row_in_tile].start;
+        cpi->token_info.tplist[token_tile_row][token_tile_col][sb_row_in_tile]
+            .start;
     const TokenExtra *tok_end =
-        tok + cpi->token_info.tplist[tile_row][tile_col][sb_row_in_tile].count;
+        tok +
+        cpi->token_info.tplist[token_tile_row][token_tile_col][sb_row_in_tile]
+            .count;
 
     const TokenExtra *tok_chroma =
-        cpi->token_info.tplist[tile_row][tile_col][sb_row_in_tile].start_chroma;
+        cpi->token_info.tplist[token_tile_row][token_tile_col][sb_row_in_tile]
+            .start_chroma;
     const TokenExtra *tok_end_chroma =
         tok_chroma +
-        cpi->token_info.tplist[tile_row][tile_col][sb_row_in_tile].count_chroma;
+        cpi->token_info.tplist[token_tile_row][token_tile_col][sb_row_in_tile]
+            .count_chroma;
     const int intra_sdp_enabled = is_sdp_enabled_in_keyframe(cm);
     if (intra_sdp_enabled) assert(tok_end <= tok_chroma);
 
@@ -3194,6 +3245,290 @@ static AVM_INLINE void write_modes(AV2_COMP *const cpi,
     assert(tok_chroma == tok_end_chroma);
     assert(tok == tok_end);
   }
+}
+
+static AVM_INLINE void write_modes(AV2_COMP *const cpi,
+                                   const TileInfo *const tile,
+                                   avm_writer *const w, int tile_row,
+                                   int tile_col) {
+  write_modes_range(cpi, tile, w, tile_row, tile_col, tile->mi_row_start,
+                    tile->mi_row_start, tile->mi_row_end, tile->tile_row);
+}
+
+// ---------------------------------------------------------------------------
+// R67: parallel coefficient symbol preparation for single-tile coding.
+//
+// The transform classification and symbol values inside av2_write_coeffs_txb
+// depend only on immutable coefficient buffers and per-block syntax state, not
+// on live CDF probabilities.  Producer lanes therefore traverse a superblock
+// row with a recording writer and emit compact WriterEvent descriptors.  The
+// ordered tile writer replays those descriptors through the live CDFs and range
+// coder, keeping adaptation order identical to direct coding.
+
+typedef struct CoeffPrepEntry {
+  uint32_t event_offset;
+  uint32_t event_count;
+  int mi_row;
+  int mi_col;
+  int tree_type;
+  BLOCK_SIZE bsize;
+} CoeffPrepEntry;
+
+typedef struct CoeffPrepRow {
+  avm_writer_event_buffer events;
+  CoeffPrepEntry *entries;
+  uint32_t entry_count;
+  uint32_t entry_capacity;
+  int oom;
+  int ready;
+} CoeffPrepRow;
+
+struct TileCoeffPrep {
+  AV2_COMP *cpi;
+  TileInfo tile_storage;
+  const TileInfo *tile;
+  int tile_row;
+  int tile_col;
+  int sb_rows;
+  int next_row;
+  CoeffPrepRow *rows;
+  int active_row;
+  uint32_t next_entry;
+  MACROBLOCKD base_xd;
+};
+
+static INLINE int coeff_prep_can_use(const AV2_COMMON *const cm) {
+  if (cm->tiles.cols != 1 || cm->tiles.rows != 1) return 0;
+  if (cm->bru.enabled || cm->bru.frame_inactive_flag ||
+      cm->bridge_frame_info.is_bridge_frame)
+    return 0;
+  if (is_sdp_enabled_in_keyframe(cm)) return 0;
+  if (cm->seq_params.enable_extended_sdp) return 0;
+  if (cm->features.tip_frame_mode == TIP_FRAME_AS_OUTPUT) return 0;
+  return 1;
+}
+
+static int coeff_prep_push_entry(CoeffPrepRow *const row,
+                                 const CoeffPrepEntry *const entry) {
+  if (row->entry_count == row->entry_capacity) {
+    const uint32_t new_cap = row->entry_capacity ? row->entry_capacity * 2 : 16;
+    CoeffPrepEntry *const new_entries = (CoeffPrepEntry *)realloc(
+        row->entries, (size_t)new_cap * sizeof(*new_entries));
+    if (new_entries == NULL) {
+      row->oom = 1;
+      return 0;
+    }
+    row->entries = new_entries;
+    row->entry_capacity = new_cap;
+  }
+  row->entries[row->entry_count++] = *entry;
+  return 1;
+}
+
+static void coeff_prep_init_block_xd(TileCoeffPrep *const prep,
+                                     MACROBLOCK *const x, AV2_COMMON *const cm,
+                                     int mi_row, int mi_col, BLOCK_SIZE bsize,
+                                     TREE_TYPE tree_type, MB_MODE_INFO *mbmi,
+                                     MB_MODE_INFO **mi0_storage) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  const int grid_idx = mi_row * mi_params->mi_stride + mi_col;
+  const int bw = mi_size_wide[bsize];
+  const int bh = mi_size_high[bsize];
+
+  *mi0_storage = mbmi;
+  xd->mi = mi0_storage;
+  xd->mi_row = mi_row;
+  xd->mi_col = mi_col;
+  xd->width = bw;
+  xd->height = bh;
+  xd->up_available = mi_row > prep->tile->mi_row_start;
+  xd->left_available = mi_col > prep->tile->mi_col_start;
+  xd->chroma_up_available = xd->up_available;
+  xd->chroma_left_available = xd->left_available;
+  xd->is_chroma_ref = mbmi->chroma_ref_info.is_chroma_ref;
+  xd->tree_type = tree_type;
+  xd->mb_to_top_edge = -GET_MV_SUBPEL(mi_row * MI_SIZE);
+  xd->mb_to_bottom_edge =
+      GET_MV_SUBPEL((mi_params->mi_rows - bh - mi_row) * MI_SIZE);
+  xd->mb_to_left_edge = -GET_MV_SUBPEL(mi_col * MI_SIZE);
+  xd->mb_to_right_edge =
+      GET_MV_SUBPEL((mi_params->mi_cols - bw - mi_col) * MI_SIZE);
+  xd->mi_stride = mi_params->mi_stride;
+  xd->tx_type_map = mi_params->tx_type_map + grid_idx;
+  xd->tx_type_map_stride = mi_params->mi_stride;
+  xd->cctx_type_map = mi_params->cctx_type_map + grid_idx;
+  xd->cctx_type_map_stride = mi_params->mi_stride;
+  xd->tile_ctx = &prep->cpi->tile_data[prep->tile_row * cm->tiles.cols +
+                                       prep->tile_col]
+                      .tctx;
+  xd->sbi = av2_get_sb_info(cm, mi_row, mi_col);
+  xd->eob_u_flag = 0;
+  x->mbmi_ext_frame =
+      prep->cpi->mbmi_ext_info.frame_base +
+      get_mi_ext_idx(mi_row, mi_col, mi_params->mi_alloc_bsize,
+                     prep->cpi->mbmi_ext_info.stride);
+  x->cb_coef_buff = av2_get_cb_coeff_buffer(prep->cpi, mi_row, mi_col);
+}
+
+static void coeff_prep_block(TileCoeffPrep *const prep, MACROBLOCK *const x,
+                             CoeffPrepRow *const row, int mi_row, int mi_col,
+                             BLOCK_SIZE bsize, TREE_TYPE tree_type) {
+  AV2_COMMON *const cm = &prep->cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  MB_MODE_INFO *const shared_mbmi =
+      mi_params->mi_grid_base[mi_row * mi_params->mi_stride + mi_col];
+  if (shared_mbmi == NULL) return;
+  MB_MODE_INFO mbmi_local = *shared_mbmi;
+  MB_MODE_INFO *mi0 = NULL;
+  coeff_prep_init_block_xd(prep, x, cm, mi_row, mi_col, bsize, tree_type,
+                           &mbmi_local, &mi0);
+  if (mbmi_local.skip_txfm[tree_type == CHROMA_PART]) return;
+
+  avm_writer rec_w;
+  memset(&rec_w, 0, sizeof(rec_w));
+  rec_w.allow_update_cdf = 0;
+  CoeffPrepEntry entry;
+  memset(&entry, 0, sizeof(entry));
+  entry.event_offset = row->events.count;
+  entry.mi_row = mi_row;
+  entry.mi_col = mi_col;
+  entry.tree_type = (int)tree_type;
+  entry.bsize = get_bsize_base(&x->e_mbd, &mbmi_local, AVM_PLANE_Y);
+
+  avm_active_event_buffer = &row->events;
+  write_tokens_b_impl(cm, x, &rec_w, NULL, NULL);
+  avm_active_event_buffer = NULL;
+
+  if (row->events.oom) {
+    row->oom = 1;
+    return;
+  }
+  entry.event_count = row->events.count - entry.event_offset;
+  if (!coeff_prep_push_entry(row, &entry)) row->oom = 1;
+}
+
+static void coeff_prep_sb(TileCoeffPrep *const prep, MACROBLOCK *const x,
+                          CoeffPrepRow *const row, int mi_row, int mi_col,
+                          BLOCK_SIZE bsize, const PARTITION_TREE *ptree,
+                          TREE_TYPE tree_type) {
+  AV2_COMMON *const cm = &prep->cpi->common;
+  const CommonModeInfoParams *const mi_params = &cm->mi_params;
+  assert(ptree);
+  if (mi_row >= mi_params->mi_rows || mi_col >= mi_params->mi_cols) return;
+  const PARTITION_TYPE partition = ptree->partition;
+  const BLOCK_SIZE subsize = get_partition_subsize(bsize, partition);
+  if (subsize == BLOCK_INVALID) return;
+  if (partition == PARTITION_NONE) {
+    coeff_prep_block(prep, x, row, mi_row, mi_col, bsize, tree_type);
+    return;
+  }
+  BLOCK_SIZE sub_sizes[4];
+  int mi_rows[4], mi_cols[4];
+  get_partition_subblock_layout(partition, bsize, mi_row, mi_col, sub_sizes,
+                                mi_rows, mi_cols);
+  const int num_subblocks = get_subblock_count(partition);
+  for (int sub_idx = 0; sub_idx < num_subblocks; ++sub_idx) {
+    const PARTITION_TREE *const sub = ptree->sub_tree[sub_idx];
+    if (sub == NULL) continue;
+    coeff_prep_sb(prep, x, row, mi_rows[sub_idx], mi_cols[sub_idx],
+                  sub_sizes[sub_idx], sub, tree_type);
+  }
+}
+
+static void coeff_prep_row(TileCoeffPrep *const prep, MACROBLOCK *const x,
+                           int sb_row) {
+  AV2_COMMON *const cm = &prep->cpi->common;
+  CoeffPrepRow *const row = &prep->rows[sb_row];
+  const int mi_row = prep->tile->mi_row_start + sb_row * cm->mib_size;
+  if (mi_row >= prep->tile->mi_row_end) {
+    __atomic_store_n(&row->ready, 1, __ATOMIC_RELEASE);
+    return;
+  }
+  for (int mi_col = prep->tile->mi_col_start; mi_col < prep->tile->mi_col_end;
+       mi_col += cm->mib_size) {
+    SB_INFO *const sbi = av2_get_sb_info(cm, mi_row, mi_col);
+    const PARTITION_TREE *const ptree =
+        sbi->ptree_root[av2_get_sdp_idx(SHARED_PART)];
+    if (ptree == NULL) continue;
+    coeff_prep_sb(prep, x, row, mi_row, mi_col, cm->sb_size, ptree,
+                  SHARED_PART);
+    if (row->oom) break;
+  }
+  __atomic_store_n(&row->ready, 1, __ATOMIC_RELEASE);
+}
+
+static int tile_coeff_prep_worker_hook(void *arg1, void *arg2) {
+  TileCoeffPrep *const prep = (TileCoeffPrep *)arg1;
+  (void)arg2;
+  MACROBLOCK *const x = (MACROBLOCK *)avm_malloc(sizeof(*x));
+  if (x == NULL) return 0;
+  for (;;) {
+    const int sb_row =
+        __atomic_fetch_add(&prep->next_row, 1, __ATOMIC_RELAXED);
+    if (sb_row >= prep->sb_rows) break;
+    memset(x, 0, sizeof(*x));
+    x->e_mbd = prep->base_xd;
+    coeff_prep_row(prep, x, sb_row);
+  }
+  avm_free(x);
+  return 1;
+}
+
+static void tile_coeff_prep_free_rows(TileCoeffPrep *const prep) {
+  if (prep->rows == NULL) return;
+  for (int i = 0; i < prep->sb_rows; ++i) {
+    free(prep->rows[i].events.events);
+    free(prep->rows[i].entries);
+  }
+  free(prep->rows);
+  prep->rows = NULL;
+}
+
+static int tile_coeff_prep_replay(TileCoeffPrep *const prep,
+                                  AV2_COMMON *const cm, MACROBLOCK *const x,
+                                  avm_writer *const w) {
+  MACROBLOCKD *const xd = &x->e_mbd;
+  const int sb_row =
+      (xd->mi_row - prep->tile->mi_row_start) >> cm->mib_size_log2;
+  if (sb_row < 0 || sb_row >= prep->sb_rows) return 0;
+  CoeffPrepRow *const row = &prep->rows[sb_row];
+  while (!__atomic_load_n(&row->ready, __ATOMIC_ACQUIRE)) avm_worker_yield();
+  if (row->oom) return 0;
+
+  if (prep->active_row != sb_row) {
+    for (int r = prep->active_row >= 0 ? prep->active_row : 0; r < sb_row;
+         ++r) {
+      if (prep->rows[r].ready) {
+        free(prep->rows[r].events.events);
+        prep->rows[r].events.events = NULL;
+        prep->rows[r].events.count = 0;
+        free(prep->rows[r].entries);
+        prep->rows[r].entries = NULL;
+        prep->rows[r].entry_count = 0;
+      }
+    }
+    prep->active_row = sb_row;
+    prep->next_entry = 0;
+  }
+  const BLOCK_SIZE bsize = get_bsize_base(xd, xd->mi[0], AVM_PLANE_Y);
+  while (prep->next_entry < row->entry_count) {
+    const CoeffPrepEntry *const entry = &row->entries[prep->next_entry];
+    if (entry->mi_row == xd->mi_row && entry->mi_col == xd->mi_col &&
+        entry->tree_type == (int)xd->tree_type && entry->bsize == bsize) {
+      ++prep->next_entry;
+      avm_writer_replay_events(w, row->events.events + entry->event_offset,
+                               entry->event_count);
+      return 1;
+    }
+    if (entry->mi_row < xd->mi_row ||
+        (entry->mi_row == xd->mi_row && entry->mi_col < xd->mi_col)) {
+      ++prep->next_entry;
+      continue;
+    }
+    break;
+  }
+  return 0;
 }
 
 // Same function as write_uniform but writing to uncompresses header wb
@@ -5655,6 +5990,13 @@ static AVM_INLINE void write_uncompressed_header(
 
   if (features->tip_frame_mode != TIP_FRAME_AS_OUTPUT) {
     avm_wb_write_bit(wb, features->disable_cdf_update);
+    if (seq_params->entropy_row_segments) {
+      avm_wb_write_bit(wb, features->entropy_row_segments);
+      if (features->entropy_row_segments) {
+        avm_wb_write_uvlc(wb,
+                          (uint32_t)(features->entropy_row_segments_count - 1));
+      }
+    }
 
     write_tile_info(cm, saved_wb, wb);
 
@@ -6151,7 +6493,9 @@ uint32_t av2_write_sequence_header_obu(
 
   avm_wb_write_bit(&wb, seq_params->film_grain_params_present);
   avm_wb_write_bit(&wb, seq_params->seq_extension_present_flag);
-  assert(!seq_params->seq_extension_present_flag);
+  if (seq_params->seq_extension_present_flag) {
+    avm_wb_write_bit(&wb, seq_params->entropy_row_segments);
+  }
   av2_add_trailing_bits(&wb);
 
   size = avm_wb_bytes_written(&wb);
@@ -6206,104 +6550,1139 @@ typedef struct TilePayloadResult {
   int worker_id;
 } TilePayloadResult;
 
-typedef struct TilePayloadTask TilePayloadTask;
+typedef struct TilePackSpan {
+  uint8_t *data;
+  size_t capacity;
+} TilePackSpan;
 
-typedef struct TilePayloadWorker {
+typedef struct TilePackTask TilePackTask;
+
+// Persistent per-lane writer context.  The AV2_COMP prefix, its range coder
+// buffers and its frame counts are allocated once and refreshed on checkout.
+typedef struct TilePackLane {
   AV2_COMP *ctx;
+  FRAME_COUNTS counts;
   avm_writer w;
-  TilePayloadTask *task;
+  TilePackTask *task;
+  TileCoeffPrep *coeff_prep;
   int id;
-} TilePayloadWorker;
+  int initialized;
+} TilePackLane;
 
-struct TilePayloadTask {
+typedef struct TileOrderEntry {
+  uint64_t score;
+  int idx;
+} TileOrderEntry;
+
+struct TilePackTask {
   int tile_cols;
   int tile_rows;
   int num_tiles;
   int num_planes;
   int num_filter_classes[MAX_MB_PLANE];
-  const int *start_qindex;
-  int next_tile;
+  int *start_qindex;
+  int *order;
+  int next_order;
   int failed;
   TilePayloadResult *results;
+  TilePackSpan *spans;
+  MACROBLOCKD last_e_mbd;
+  MB_MODE_INFO_EXT_FRAME *last_mbmi_ext_frame;
+  CB_COEFF_BUFFER *last_cb_coef_buff;
+  int is_segmented;
+  CommonContexts *above_contexts;
+  FRAME_CONTEXT *segment_tctx;
+  const FRAME_CONTEXT *segment_seed;
 };
 
-// Mirrors write_delta_q_params' per-superblock update so each tile's
-// restoration bank sees the same starting qindex as the serial tile loop.
-static int tile_payload_end_qindex(const AV2_COMP *const cpi,
-                                   const TileInfo *const tile) {
+// ---------------------------------------------------------------------------
+// R64: per-row delta-Q summaries reduced to tile seeds.
+// ---------------------------------------------------------------------------
+
+typedef struct TileQSummaryTask {
+  const AV2_COMP *cpi;
+  int tile_cols;
+  int tile_rows;
+  int num_tiles;
+  int max_sb_rows;
+  int next_job;
+  int *row_pos;
+  int *row_val;
+} TileQSummaryTask;
+
+static int tile_row_find_last_qindex(const AV2_COMP *const cpi,
+                                     const TileInfo *const tile, int mi_row,
+                                     int *out_qindex) {
   const AV2_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
-  int cur_qindex = cm->quant_params.base_qindex;
-  for (int mi_row = tile->mi_row_start; mi_row < tile->mi_row_end;
-       mi_row += cm->mib_size) {
-    for (int mi_col = tile->mi_col_start; mi_col < tile->mi_col_end;
-         mi_col += cm->mib_size) {
-      const MB_MODE_INFO *const mbmi =
-          mi_params->mi_grid_base[mi_row * mi_params->mi_stride + mi_col];
-      if (mbmi == NULL) continue;
-      const BLOCK_SIZE bsize = mbmi->sb_type[PLANE_TYPE_Y];
-      int skip = 0;
-      const int seg_skip =
-          segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
-      if (frame_is_intra_only(cm)) {
-        if (is_intrabc_block(mbmi, SHARED_PART))
-          skip = seg_skip ? 1 : mbmi->skip_txfm[0];
-      } else if (is_inter_block(mbmi, SHARED_PART) ||
-                 is_intrabc_block(mbmi, SHARED_PART)) {
+  const int mib_size = cm->mib_size;
+  if (mi_row < tile->mi_row_start || mi_row >= tile->mi_row_end) return 0;
+  const int last_sb_col =
+      (tile->mi_col_end - 1 - tile->mi_col_start) / mib_size;
+  for (int c = last_sb_col; c >= 0; --c) {
+    const int mi_col = tile->mi_col_start + c * mib_size;
+    if (mi_col >= tile->mi_col_end) continue;
+    const MB_MODE_INFO *const mbmi =
+        mi_params->mi_grid_base[mi_row * mi_params->mi_stride + mi_col];
+    if (mbmi == NULL) continue;
+    const BLOCK_SIZE bsize = mbmi->sb_type[PLANE_TYPE_Y];
+    int skip = 0;
+    const int seg_skip =
+        segfeature_active(&cm->seg, mbmi->segment_id, SEG_LVL_SKIP);
+    if (frame_is_intra_only(cm)) {
+      if (is_intrabc_block(mbmi, SHARED_PART))
         skip = seg_skip ? 1 : mbmi->skip_txfm[0];
-      }
-      if (bsize != cm->sb_size || skip == 0) cur_qindex = mbmi->current_qindex;
+    } else if (is_inter_block(mbmi, SHARED_PART) ||
+               is_intrabc_block(mbmi, SHARED_PART)) {
+      skip = seg_skip ? 1 : mbmi->skip_txfm[0];
+    }
+    if (bsize != cm->sb_size || skip == 0) {
+      *out_qindex = mbmi->current_qindex;
+      return 1;
     }
   }
-  return cur_qindex;
+  return 0;
+}
+
+static int tile_q_summary_worker_hook(void *arg1, void *arg2) {
+  TileQSummaryTask *const task = (TileQSummaryTask *)arg1;
+  const AV2_COMP *const cpi = task->cpi;
+  const AV2_COMMON *const cm = &cpi->common;
+  (void)arg2;
+  const int total_jobs = task->num_tiles * task->max_sb_rows;
+  for (;;) {
+    const int job = __atomic_fetch_add(&task->next_job, 1, __ATOMIC_RELAXED);
+    if (job >= total_jobs) break;
+    const int tile_idx = job / task->max_sb_rows;
+    const int sb_row = job % task->max_sb_rows;
+    TileInfo tile;
+    av2_tile_set_row(&tile, cm, tile_idx / task->tile_cols);
+    av2_tile_set_col(&tile, cm, tile_idx % task->tile_cols);
+    const int rows_in_tile =
+        (tile.mi_row_end - tile.mi_row_start) >> cm->mib_size_log2;
+    if (sb_row >= rows_in_tile) {
+      task->row_pos[job] = -1;
+      task->row_val[job] = cm->quant_params.base_qindex;
+      continue;
+    }
+    const int mi_row = tile.mi_row_start + sb_row * cm->mib_size;
+    int qindex = cm->quant_params.base_qindex;
+    if (tile_row_find_last_qindex(cpi, &tile, mi_row, &qindex)) {
+      task->row_pos[job] = mi_row;
+      task->row_val[job] = qindex;
+    } else {
+      task->row_pos[job] = -1;
+      task->row_val[job] = qindex;
+    }
+  }
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// R61/R62/R63/R65/R66/R69/R70: persistent tile pack cache and session.
+// ---------------------------------------------------------------------------
+
+typedef struct TilePlaceTask {
+  const TilePayloadResult *results;
+  const size_t *offsets;
+  uint8_t *dst;
+  int start;
+  int end;
+  int prefix_end;
+  int prefix_bytes;
+  int varint;
+  int next;
+} TilePlaceTask;
+
+typedef struct TilePackCache {
+  TilePackLane *lanes;
+  int num_lanes;
+  TilePackSpan *spans;
+  int num_spans;
+  TilePayloadResult *results;
+  int num_results;
+  int *start_qindex;
+  int *end_qindex;
+  int num_qslots;
+  int *order;
+  TileOrderEntry *order_entries;
+  int order_capacity;
+  size_t *offsets;
+  int offsets_capacity;
+  int *q_row_pos;
+  int *q_row_val;
+  int q_row_capacity;
+  TileQSummaryTask q_task;
+  TilePackTask task;
+  TilePlaceTask place;
+  uint64_t *tile_cost;
+  int cost_tiles;
+  int cost_tile_cols;
+  int cost_tile_rows;
+  int cost_width;
+  int cost_height;
+  int session_active;
+  int session_joined;
+  int session_failed;
+  int session_single_tile;
+  int session_single_async;
+  int session_worker0_pending;
+  int session_nworkers;
+  int session_aux_first;
+  int session_aux_count;
+  int session_largest_tile_id;
+  unsigned int session_max_tile_size;
+  int session_use_coeff_prep;
+  int coeff_prep_aux_count;
+  int session_segmented;
+  CommonContexts seg_above;
+  int seg_above_ready;
+  int seg_above_rows;
+  int seg_above_cols;
+  int seg_above_planes;
+  FRAME_CONTEXT *segment_tctx;
+  int segment_tctx_cap;
+  TileCoeffPrep coeff_prep;
+} TilePackCache;
+
+static int tile_pack_span_ensure(TilePackSpan *const span, size_t need) {
+  if (span->capacity >= need) return 1;
+  size_t new_cap = span->capacity ? span->capacity : 16384;
+  while (new_cap < need) new_cap *= 2;
+  uint8_t *const new_data = (uint8_t *)realloc(span->data, new_cap);
+  if (new_data == NULL) return 0;
+  span->data = new_data;
+  span->capacity = new_cap;
+  return 1;
+}
+
+static int tile_pack_ensure_cache_arrays(TilePackCache *const cache,
+                                         int num_tiles) {
+  if (cache->num_spans < num_tiles) {
+    TilePackSpan *const new_spans = (TilePackSpan *)realloc(
+        cache->spans, (size_t)num_tiles * sizeof(*new_spans));
+    if (new_spans == NULL) return 0;
+    memset(new_spans + cache->num_spans, 0,
+           (size_t)(num_tiles - cache->num_spans) * sizeof(*new_spans));
+    cache->spans = new_spans;
+    cache->num_spans = num_tiles;
+  }
+  if (cache->num_results < num_tiles) {
+    TilePayloadResult *const new_results = (TilePayloadResult *)realloc(
+        cache->results, (size_t)num_tiles * sizeof(*new_results));
+    if (new_results == NULL) return 0;
+    memset(new_results + cache->num_results, 0,
+           (size_t)(num_tiles - cache->num_results) * sizeof(*new_results));
+    cache->results = new_results;
+    cache->num_results = num_tiles;
+  }
+  if (cache->num_qslots < num_tiles) {
+    int *const new_start = (int *)realloc(
+        cache->start_qindex, (size_t)num_tiles * sizeof(*new_start));
+    if (new_start == NULL) return 0;
+    cache->start_qindex = new_start;
+    int *const new_end = (int *)realloc(
+        cache->end_qindex, (size_t)num_tiles * sizeof(*new_end));
+    if (new_end == NULL) return 0;
+    cache->end_qindex = new_end;
+    int *const new_order = (int *)realloc(
+        cache->order, (size_t)num_tiles * sizeof(*new_order));
+    if (new_order == NULL) return 0;
+    cache->order = new_order;
+    TileOrderEntry *const new_entries = (TileOrderEntry *)realloc(
+        cache->order_entries, (size_t)num_tiles * sizeof(*new_entries));
+    if (new_entries == NULL) return 0;
+    cache->order_entries = new_entries;
+    size_t *const new_offsets = (size_t *)realloc(
+        cache->offsets, (size_t)num_tiles * sizeof(*new_offsets));
+    if (new_offsets == NULL) return 0;
+    cache->offsets = new_offsets;
+    cache->num_qslots = num_tiles;
+    cache->order_capacity = num_tiles;
+    cache->offsets_capacity = num_tiles;
+  }
+  return 1;
+}
+
+static int tile_pack_lane_checkout(TilePackCache *const cache, int lane_idx,
+                                   AV2_COMP *const cpi) {
+  const size_t ctx_size =
+      offsetof(AV2_COMP, token_info) + sizeof(((AV2_COMP *)0)->token_info);
+  if (cache->num_lanes <= lane_idx) {
+    const int new_count = lane_idx + 1;
+    TilePackLane *const new_lanes = (TilePackLane *)realloc(
+        cache->lanes, (size_t)new_count * sizeof(*new_lanes));
+    if (new_lanes == NULL) return 0;
+    memset(new_lanes + cache->num_lanes, 0,
+           (size_t)(new_count - cache->num_lanes) * sizeof(*new_lanes));
+    cache->lanes = new_lanes;
+    cache->num_lanes = new_count;
+  }
+  TilePackLane *const lane = &cache->lanes[lane_idx];
+  if (!lane->initialized) {
+    lane->ctx = (AV2_COMP *)avm_malloc(ctx_size);
+    if (lane->ctx == NULL) return 0;
+    memset(lane->ctx, 0, ctx_size);
+    avm_od_ec_enc_init(&lane->w.ec, 62025);
+    if (lane->w.ec.buf == NULL || lane->w.ec.precarry_buf == NULL) {
+      avm_od_ec_enc_clear(&lane->w.ec);
+      avm_free(lane->ctx);
+      lane->ctx = NULL;
+      return 0;
+    }
+    lane->initialized = 1;
+  }
+  AV2_COMP *const wc = lane->ctx;
+  memset(&lane->counts, 0, sizeof(lane->counts));
+  memcpy(&wc->counts, &cpi->counts, sizeof(wc->counts));
+  memcpy(&wc->mbmi_ext_info, &cpi->mbmi_ext_info, sizeof(wc->mbmi_ext_info));
+  memcpy(&wc->coeff_buffer_base, &cpi->coeff_buffer_base,
+         sizeof(wc->coeff_buffer_base));
+  memcpy(&wc->common, &cpi->common, sizeof(wc->common));
+  memcpy(&wc->enc_seg, &cpi->enc_seg, sizeof(wc->enc_seg));
+  memcpy(&wc->tile_data, &cpi->tile_data, sizeof(wc->tile_data));
+  memcpy(&wc->token_info, &cpi->token_info, sizeof(wc->token_info));
+  const size_t mb_off = offsetof(AV2_COMP, td) + offsetof(ThreadData, mb);
+  const size_t x_start = offsetof(MACROBLOCK, e_mbd);
+  const size_t x_end = offsetof(MACROBLOCK, cb_coef_buff) +
+                       sizeof(((MACROBLOCK *)0)->cb_coef_buff);
+  memcpy((uint8_t *)wc + mb_off + x_start,
+         (const uint8_t *)cpi + mb_off + x_start, x_end - x_start);
+  wc->td.counts = &lane->counts;
+  // Reset error state and range coder live state; immutable syntax and
+  // pointers were refreshed above.
+  wc->common.error.error_code = AVM_CODEC_OK;
+  wc->common.error.has_detail = 0;
+  wc->common.error.detail[0] = '\0';
+  wc->common.error.setjmp = 0;
+  wc->td.mb.e_mbd.use_live_entropy_ctx = 0;
+  wc->td.mb.e_mbd.live_entropy_ctx_active = 0;
+  lane->w.allow_update_cdf = 0;
+  lane->w.buffer = NULL;
+  lane->w.pos = 0;
+  lane->w.frame_symbol_count = 0;
+  avm_od_ec_enc_reset(&lane->w.ec);
+  return 1;
+}
+
+static int tile_pack_bru_all_tiles_active(const AV2_COMP *const cpi,
+                                          int num_tiles) {
+  const AV2_COMMON *const cm = &cpi->common;
+  if (cm->bru.frame_inactive_flag) return 0;
+  if (cm->bridge_frame_info.is_bridge_frame) return 0;
+  if (!cm->bru.enabled) return 1;
+  for (int idx = 0; idx < num_tiles; ++idx) {
+    const uint8_t byte = cm->tiles.tile_active_bitmap[idx >> 3];
+    if (((byte >> (idx & 7)) & 1) == 0) return 0;
+  }
+  return 1;
+}
+
+static int tile_pack_allowed(const AV2_COMP *const cpi) {
+  const AV2_COMMON *const cm = &cpi->common;
+  if (cpi->mt_info.workers == NULL || cpi->mt_info.num_workers < 1) return 0;
+  if (cm->show_existing_frame) return 0;
+  if (cm->features.tip_frame_mode == TIP_FRAME_AS_OUTPUT) return 0;
+  if (cm->bru.frame_inactive_flag || cm->bridge_frame_info.is_bridge_frame)
+    return 0;
+  if (cm->bru.enabled) {
+    const int num_tiles = cm->tiles.cols * cm->tiles.rows;
+    if (!tile_pack_bru_all_tiles_active(cpi, num_tiles)) return 0;
+  }
+  return 1;
+}
+
+static int tile_order_compare(const void *a, const void *b) {
+  const TileOrderEntry *const ea = (const TileOrderEntry *)a;
+  const TileOrderEntry *const eb = (const TileOrderEntry *)b;
+  if (ea->score != eb->score) return ea->score < eb->score ? 1 : -1;
+  return ea->idx - eb->idx;
+}
+
+static void tile_pack_build_order(TilePackCache *const cache,
+                                  const AV2_COMP *const cpi, int num_tiles,
+                                  int tile_cols, int tile_rows) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const int have_history =
+      cache->cost_tiles == num_tiles &&
+      cache->cost_tile_cols == tile_cols &&
+      cache->cost_tile_rows == tile_rows &&
+      cache->cost_width == cm->width && cache->cost_height == cm->height;
+  for (int idx = 0; idx < num_tiles; ++idx) {
+    const int tr = idx / tile_cols;
+    const int tc = idx % tile_cols;
+    TileInfo tile;
+    av2_tile_set_row(&tile, cm, tr);
+    av2_tile_set_col(&tile, cm, tc);
+    const uint64_t area =
+        (uint64_t)(tile.mi_row_end - tile.mi_row_start) *
+        (uint64_t)(tile.mi_col_end - tile.mi_col_start);
+    uint64_t token_hint = 0;
+    const TokenList *const tplist = cpi->token_info.tplist[tr][tc];
+    if (tplist != NULL) {
+      const int sb_rows =
+          (tile.mi_row_end - tile.mi_row_start) >> cm->mib_size_log2;
+      for (int r = 0; r < sb_rows; ++r)
+        token_hint += (uint64_t)tplist[r].count + tplist[r].count_chroma;
+    }
+    uint64_t score = area + token_hint * 256;
+    if (have_history && cache->tile_cost[idx] > 0) {
+      score = cache->tile_cost[idx] * 256 + token_hint;
+    }
+    cache->order_entries[idx].score = score;
+    cache->order_entries[idx].idx = idx;
+  }
+  qsort(cache->order_entries, (size_t)num_tiles, sizeof(*cache->order_entries),
+        tile_order_compare);
+  for (int i = 0; i < num_tiles; ++i)
+    cache->order[i] = cache->order_entries[i].idx;
+}
+
+static void tile_compute_start_qindex(TilePackCache *const cache,
+                                      AV2_COMP *const cpi, int num_tiles) {
+  const AV2_COMMON *const cm = &cpi->common;
+  const int tile_cols = cm->tiles.cols;
+  const int tile_rows = cm->tiles.rows;
+  int cur_qindex = cpi->td.mb.e_mbd.current_base_qindex;
+  if (!cm->delta_q_info.delta_q_present_flag) {
+    for (int idx = 0; idx < num_tiles; ++idx)
+      cache->start_qindex[idx] = cur_qindex;
+    return;
+  }
+  if (num_tiles <= 1) {
+    cache->start_qindex[0] = cur_qindex;
+    if (num_tiles == 1) {
+      TileInfo tile;
+      av2_tile_set_row(&tile, cm, 0);
+      av2_tile_set_col(&tile, cm, 0);
+      int q = cm->quant_params.base_qindex;
+      for (int mi_row = tile.mi_row_start; mi_row < tile.mi_row_end;
+           mi_row += cm->mib_size) {
+        int rq;
+        if (tile_row_find_last_qindex(cpi, &tile, mi_row, &rq)) q = rq;
+      }
+      cache->end_qindex[0] = q;
+    }
+    return;
+  }
+  int max_sb_rows = 0;
+  for (int idx = 0; idx < num_tiles; ++idx) {
+    TileInfo tile;
+    av2_tile_set_row(&tile, cm, idx / tile_cols);
+    av2_tile_set_col(&tile, cm, idx % tile_cols);
+    const int rows = (tile.mi_row_end - tile.mi_row_start) >> cm->mib_size_log2;
+    if (rows > max_sb_rows) max_sb_rows = rows;
+  }
+  const int need = num_tiles * max_sb_rows;
+  if (cache->q_row_capacity < need) {
+    int *const new_pos = (int *)realloc(
+        cache->q_row_pos, (size_t)need * sizeof(*new_pos));
+    if (new_pos == NULL) {
+      // Fall back to serial summary below.
+    } else {
+      cache->q_row_pos = new_pos;
+      int *const new_val = (int *)realloc(
+          cache->q_row_val, (size_t)need * sizeof(*new_val));
+      if (new_val == NULL) {
+        // Keep old capacity; fallback serial.
+      } else {
+        cache->q_row_val = new_val;
+        cache->q_row_capacity = need;
+      }
+    }
+  }
+  int used_parallel = 0;
+  if (cpi->mt_info.workers != NULL && cpi->mt_info.num_workers > 1 &&
+      need >= 4 && cache->q_row_capacity >= need) {
+    TileQSummaryTask *const task = &cache->q_task;
+    task->cpi = cpi;
+    task->tile_cols = tile_cols;
+    task->tile_rows = tile_rows;
+    task->num_tiles = num_tiles;
+    task->max_sb_rows = max_sb_rows;
+    task->next_job = 0;
+    task->row_pos = cache->q_row_pos;
+    task->row_val = cache->q_row_val;
+    int nworkers = AVMMIN(cpi->mt_info.num_workers, need);
+    if (nworkers < 1) nworkers = 1;
+    while (nworkers > 1 &&
+           cpi->mt_info.workers[nworkers - 1].status_ != OK)
+      --nworkers;
+    if (nworkers > 1) {
+      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+      AVxWorker *const workers = cpi->mt_info.workers;
+      for (int i = 1; i < nworkers; ++i) {
+        AVxWorker *const worker = &workers[i];
+        worker->hook = tile_q_summary_worker_hook;
+        worker->data1 = task;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->launch(worker);
+      }
+      {
+        AVxWorker *const worker = &workers[0];
+        worker->hook = tile_q_summary_worker_hook;
+        worker->data1 = task;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->execute(worker);
+      }
+      int had_error = workers[0].had_error;
+      for (int i = 1; i < nworkers; ++i)
+        if (!winterface->sync(&workers[i])) had_error = 1;
+      used_parallel = !had_error;
+    }
+  }
+  if (used_parallel) {
+    const int base_q = cm->quant_params.base_qindex;
+    for (int idx = 0; idx < num_tiles; ++idx) {
+      int best_pos = -1;
+      int best_val = base_q;
+      for (int r = 0; r < max_sb_rows; ++r) {
+        const int job = idx * max_sb_rows + r;
+        if (cache->q_row_pos[job] > best_pos) {
+          best_pos = cache->q_row_pos[job];
+          best_val = cache->q_row_val[job];
+        }
+      }
+      cache->end_qindex[idx] = best_val;
+    }
+  } else {
+    for (int idx = 0; idx < num_tiles; ++idx) {
+      TileInfo tile;
+      av2_tile_set_row(&tile, cm, idx / tile_cols);
+      av2_tile_set_col(&tile, cm, idx % tile_cols);
+      int q = cm->quant_params.base_qindex;
+      for (int mi_row = tile.mi_row_start; mi_row < tile.mi_row_end;
+           mi_row += cm->mib_size) {
+        int rq;
+        if (tile_row_find_last_qindex(cpi, &tile, mi_row, &rq)) q = rq;
+      }
+      cache->end_qindex[idx] = q;
+    }
+  }
+  cur_qindex = cpi->td.mb.e_mbd.current_base_qindex;
+  for (int idx = 0; idx < num_tiles; ++idx) {
+    cache->start_qindex[idx] = cur_qindex;
+    cur_qindex = cache->end_qindex[idx];
+  }
 }
 
 static int tile_payload_worker_hook(void *arg1, void *arg2) {
-  TilePayloadWorker *const worker = (TilePayloadWorker *)arg1;
-  TilePayloadTask *const task = worker->task;
-  AV2_COMP *const wc = worker->ctx;
+  TilePackLane *const lane = (TilePackLane *)arg1;
+  TilePackTask *const task = lane->task;
+  AV2_COMP *const wc = lane->ctx;
   (void)arg2;
   for (;;) {
     if (__atomic_load_n(&task->failed, __ATOMIC_ACQUIRE)) break;
-    const int idx = __atomic_fetch_add(&task->next_tile, 1, __ATOMIC_RELAXED);
-    if (idx >= task->num_tiles) break;
+    const int order_pos =
+        __atomic_fetch_add(&task->next_order, 1, __ATOMIC_RELAXED);
+    if (order_pos >= task->num_tiles) break;
+    const int idx = task->order[order_pos];
     AV2_COMMON *const cm = &wc->common;
-    TileDataEnc *const this_tile = &wc->tile_data[idx];
-    const int tile_row = idx / task->tile_cols;
-    const int tile_col = idx % task->tile_cols;
+    TileDataEnc *const this_tile =
+        &wc->tile_data[task->is_segmented ? 0 : idx];
+    const int tile_row = task->is_segmented ? 0 : idx / task->tile_cols;
+    const int tile_col = task->is_segmented ? 0 : idx % task->tile_cols;
     TileInfo tile_info;
-    av2_tile_set_row(&tile_info, cm, tile_row);
-    av2_tile_set_col(&tile_info, cm, tile_col);
-    wc->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
-    wc->td.mb.e_mbd.current_base_qindex = task->start_qindex[idx];
-    av2_reset_loop_restoration(&wc->td.mb.e_mbd, 0, task->num_planes,
-                               task->num_filter_classes);
-    tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
-    avm_writer *const w = &worker->w;
-    w->allow_update_cdf = !cm->features.disable_cdf_update;
-    tile_encode_start(w, NULL);
-    if (!cm->bru.frame_inactive_flag && !cm->bridge_frame_info.is_bridge_frame)
-      write_modes(wc, &tile_info, w, tile_row, tile_col);
+    avm_writer *const w = &lane->w;
+    if (task->is_segmented) {
+      wc->common.above_contexts = *task->above_contexts;
+      wc->td.mb.e_mbd.tile_ctx = &task->segment_tctx[idx];
+      *wc->td.mb.e_mbd.tile_ctx = *task->segment_seed;
+      wc->td.mb.e_mbd.current_base_qindex = task->start_qindex[idx];
+      av2_reset_loop_restoration(&wc->td.mb.e_mbd, 0, task->num_planes,
+                                 task->num_filter_classes);
+      const int sb_rows =
+          (cm->mi_params.mi_rows + cm->mib_size - 1) >> cm->mib_size_log2;
+      int sb_start, sb_end;
+      av2_entropy_segment_sb_rows(sb_rows, task->num_tiles, idx, &sb_start,
+                                   &sb_end);
+      TileInfo seg_tile;
+      memset(&seg_tile, 0, sizeof(seg_tile));
+      seg_tile.mi_row_start = sb_start * cm->mib_size;
+      seg_tile.mi_row_end = AVMMIN(sb_end * cm->mib_size, cm->mi_params.mi_rows);
+      seg_tile.mi_col_start = 0;
+      seg_tile.mi_col_end = cm->mi_params.mi_cols;
+      seg_tile.tile_active_mode = this_tile->tile_info.tile_active_mode;
+      seg_tile.tile_row = idx;
+      w->allow_update_cdf = !cm->features.disable_cdf_update;
+      wc->td.mb.e_mbd.use_live_entropy_ctx = 1;
+      tile_encode_start(w, NULL);
+      tl_tile_coeff_prep = NULL;
+      write_modes_range(wc, &seg_tile, w, 0, 0, 0, seg_tile.mi_row_start,
+                        seg_tile.mi_row_end, idx);
+      wc->td.mb.e_mbd.use_live_entropy_ctx = 0;
+    } else {
+      av2_tile_set_row(&tile_info, cm, tile_row);
+      av2_tile_set_col(&tile_info, cm, tile_col);
+      wc->td.mb.e_mbd.tile_ctx = &this_tile->tctx;
+      wc->td.mb.e_mbd.current_base_qindex = task->start_qindex[idx];
+      av2_reset_loop_restoration(&wc->td.mb.e_mbd, 0, task->num_planes,
+                                 task->num_filter_classes);
+      tile_info.tile_active_mode = this_tile->tile_info.tile_active_mode;
+      w->allow_update_cdf = !cm->features.disable_cdf_update;
+      tile_encode_start(w, NULL);
+      if (!cm->bru.frame_inactive_flag &&
+          !cm->bridge_frame_info.is_bridge_frame) {
+        tl_tile_coeff_prep = lane->coeff_prep;
+        write_modes(wc, &tile_info, w, tile_row, tile_col);
+        tl_tile_coeff_prep = NULL;
+      }
+    }
+    TilePackSpan *const span = &task->spans[idx];
+    const size_t bound = (size_t)w->ec.offs + 32;
+    if (!tile_pack_span_ensure(span, bound)) {
+      __atomic_store_n(&task->failed, 1, __ATOMIC_RELEASE);
+      return 0;
+    }
     uint32_t bytes = 0;
-    unsigned char *const data = avm_od_ec_enc_done(&w->ec, &bytes);
-    TilePayloadResult *const res = &task->results[idx];
-    if (data == NULL || bytes < AV2_MIN_TILE_SIZE_BYTES) {
+    unsigned char *data = avm_od_ec_enc_done_to(&w->ec, span->data,
+                                                span->capacity, &bytes);
+    if (data == NULL) {
       __atomic_store_n(&task->failed, 1, __ATOMIC_RELEASE);
       return 0;
     }
-    uint8_t *const out = (uint8_t *)avm_malloc(bytes);
-    if (out == NULL) {
+    if (data != span->data) {
+      if (!tile_pack_span_ensure(span, bytes)) {
+        __atomic_store_n(&task->failed, 1, __ATOMIC_RELEASE);
+        return 0;
+      }
+      memcpy(span->data, data, bytes);
+    }
+    if (wc->common.error.error_code != AVM_CODEC_OK ||
+        bytes < AV2_MIN_TILE_SIZE_BYTES) {
       __atomic_store_n(&task->failed, 1, __ATOMIC_RELEASE);
       return 0;
     }
-    memcpy(out, data, bytes);
     w->pos = bytes;
-    res->data = out;
+    TilePayloadResult *const res = &task->results[idx];
+    res->data = span->data;
     res->size = bytes;
     res->symbols = w->frame_symbol_count;
-    res->worker_id = worker->id;
+    res->worker_id = lane->id;
+    if (idx == task->num_tiles - 1) {
+      task->last_e_mbd = wc->td.mb.e_mbd;
+      task->last_mbmi_ext_frame = wc->td.mb.mbmi_ext_frame;
+      task->last_cb_coef_buff = wc->td.mb.cb_coef_buff;
+    }
   }
   return 1;
+}
+
+static TilePackCache *tile_pack_cache_get(AV2_COMP *const cpi) {
+  if (cpi->tile_pack_cache == NULL) {
+    TilePackCache *const cache = (TilePackCache *)calloc(1, sizeof(*cache));
+    if (cache == NULL) return NULL;
+    cpi->tile_pack_cache = cache;
+  }
+  return (TilePackCache *)cpi->tile_pack_cache;
+}
+
+void av2_free_tile_pack_cache(AV2_COMP *cpi) {
+  if (cpi == NULL || cpi->tile_pack_cache == NULL) return;
+  TilePackCache *const cache = (TilePackCache *)cpi->tile_pack_cache;
+  tile_coeff_prep_free_rows(&cache->coeff_prep);
+  if (cache->lanes != NULL) {
+    for (int i = 0; i < cache->num_lanes; ++i) {
+      if (cache->lanes[i].initialized) {
+        avm_od_ec_enc_clear(&cache->lanes[i].w.ec);
+        avm_free(cache->lanes[i].ctx);
+      }
+    }
+    free(cache->lanes);
+  }
+  if (cache->spans != NULL) {
+    for (int i = 0; i < cache->num_spans; ++i) free(cache->spans[i].data);
+    free(cache->spans);
+  }
+  free(cache->results);
+  free(cache->start_qindex);
+  free(cache->end_qindex);
+  free(cache->order);
+  free(cache->order_entries);
+  free(cache->offsets);
+  free(cache->q_row_pos);
+  free(cache->q_row_val);
+  free(cache->tile_cost);
+  if (cache->seg_above_ready)
+    av2_free_above_context_buffers(&cache->seg_above);
+  free(cache->segment_tctx);
+  free(cache);
+  cpi->tile_pack_cache = NULL;
+}
+
+// ---------------------------------------------------------------------------
+// R67 single-tile coefficient preparation driver.
+// ---------------------------------------------------------------------------
+
+static int tile_pack_start_coeff_prep(TilePackCache *const cache,
+                                      AV2_COMP *const cpi, int max_workers) {
+  TileCoeffPrep *const prep = &cache->coeff_prep;
+  const AV2_COMMON *const cm = &cpi->common;
+  if (!coeff_prep_can_use(cm) || max_workers < 1) return 0;
+  if (cm->tiles.cols != 1 || cm->tiles.rows != 1) return 0;
+  TileInfo tile;
+  av2_tile_set_row(&tile, cm, 0);
+  av2_tile_set_col(&tile, cm, 0);
+  const int sb_rows = (tile.mi_row_end - tile.mi_row_start) >> cm->mib_size_log2;
+  if (sb_rows < 2) return 0;
+  memset(prep, 0, sizeof(*prep));
+  prep->cpi = cpi;
+  prep->tile_storage = tile;
+  prep->tile = &prep->tile_storage;
+  prep->tile_row = 0;
+  prep->tile_col = 0;
+  prep->sb_rows = sb_rows;
+  prep->next_row = 0;
+  prep->active_row = -1;
+  prep->rows = (CoeffPrepRow *)calloc((size_t)sb_rows,
+                                      sizeof(*prep->rows));
+  if (prep->rows == NULL) return 0;
+  prep->base_xd = cpi->td.mb.e_mbd;
+  const int naux = AVMMIN(max_workers, sb_rows);
+  if (naux <= 0) {
+    tile_coeff_prep_free_rows(prep);
+    return 0;
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *const workers = cpi->mt_info.workers;
+  int launched = 0;
+  for (int i = 0; i < naux; ++i) {
+    AVxWorker *const worker = &workers[2 + i];
+    if (worker->status_ != OK) break;
+    worker->hook = tile_coeff_prep_worker_hook;
+    worker->data1 = prep;
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->launch(worker);
+    ++launched;
+  }
+  if (launched == 0) {
+    tile_coeff_prep_free_rows(prep);
+    return 0;
+  }
+  cache->coeff_prep_aux_count = launched;
+  cache->session_use_coeff_prep = 1;
+  tl_tile_coeff_prep = NULL;
+  return 1;
+}
+
+static int tile_pack_session_begin_internal(AV2_COMP *const cpi) {
+  TilePackCache *const cache = tile_pack_cache_get(cpi);
+  if (cache == NULL) return 0;
+  cache->session_active = 0;
+  cache->session_joined = 0;
+  cache->session_failed = 0;
+  cache->session_single_tile = 0;
+  cache->session_single_async = 0;
+  cache->session_worker0_pending = 0;
+  cache->session_nworkers = 0;
+  cache->session_aux_first = 1;
+  cache->session_aux_count = 0;
+  cache->session_largest_tile_id = 0;
+  cache->session_max_tile_size = 0;
+  cache->session_use_coeff_prep = 0;
+  cache->coeff_prep_aux_count = 0;
+  cache->session_segmented = 0;
+  AV2_COMMON *const cm = &cpi->common;
+  if (!tile_pack_allowed(cpi)) return 0;
+  const int tile_cols = cm->tiles.cols;
+  const int tile_rows = cm->tiles.rows;
+  const int num_tiles = tile_cols * tile_rows;
+  if (num_tiles < 1) return 0;
+  const int num_planes = av2_num_planes(cm);
+  const int seg_count =
+      (num_tiles == 1 && cm->features.entropy_row_segments)
+          ? cm->features.entropy_row_segments_count
+          : 1;
+  const int is_segmented = num_tiles == 1 && seg_count > 1;
+  const int job_count = is_segmented ? seg_count : num_tiles;
+  if (!tile_pack_ensure_cache_arrays(cache, job_count)) return 0;
+  cache->session_segmented = is_segmented;
+  if (is_segmented) {
+    const int sb_rows =
+        (cm->mi_params.mi_rows + cm->mib_size - 1) >> cm->mib_size_log2;
+    if (seg_count > sb_rows || seg_count > MAX_TILE_ROWS) return 0;
+    if (!cache->seg_above_ready || cache->seg_above_rows != seg_count ||
+        cache->seg_above_cols != cm->mi_params.mi_cols ||
+        cache->seg_above_planes != num_planes) {
+      if (cache->seg_above_ready)
+        av2_free_above_context_buffers(&cache->seg_above);
+      memset(&cache->seg_above, 0, sizeof(cache->seg_above));
+      if (av2_alloc_above_context_buffers(&cache->seg_above, seg_count,
+                                          cm->mi_params.mi_cols, num_planes))
+        return 0;
+      cache->seg_above_ready = 1;
+      cache->seg_above_rows = seg_count;
+      cache->seg_above_cols = cm->mi_params.mi_cols;
+      cache->seg_above_planes = num_planes;
+    }
+    if (cache->segment_tctx_cap < seg_count) {
+      FRAME_CONTEXT *const new_ctx = (FRAME_CONTEXT *)realloc(
+          cache->segment_tctx, (size_t)seg_count * sizeof(*new_ctx));
+      if (new_ctx == NULL) return 0;
+      cache->segment_tctx = new_ctx;
+      cache->segment_tctx_cap = seg_count;
+    }
+    const int base_q = cpi->td.mb.e_mbd.current_base_qindex;
+    for (int idx = 0; idx < seg_count; ++idx) {
+      cache->start_qindex[idx] = base_q;
+      cache->order[idx] = idx;
+      cache->results[idx].data = NULL;
+      cache->results[idx].size = 0;
+      cache->results[idx].symbols = 0;
+      cache->results[idx].worker_id = -1;
+    }
+  } else {
+    tile_compute_start_qindex(cache, cpi, num_tiles);
+    tile_pack_build_order(cache, cpi, num_tiles, tile_cols, tile_rows);
+    for (int idx = 0; idx < num_tiles; ++idx) {
+      cache->results[idx].data = NULL;
+      cache->results[idx].size = 0;
+      cache->results[idx].symbols = 0;
+      cache->results[idx].worker_id = -1;
+    }
+  }
+  TilePackTask *const task = &cache->task;
+  memset(task, 0, sizeof(*task));
+  task->tile_cols = tile_cols;
+  task->tile_rows = tile_rows;
+  task->num_tiles = job_count;
+  task->is_segmented = is_segmented;
+  if (is_segmented) {
+    task->above_contexts = &cache->seg_above;
+    task->segment_tctx = cache->segment_tctx;
+    task->segment_seed = cm->fc;
+  }
+  task->num_planes = num_planes;
+  for (int p = 0; p < num_planes; ++p)
+    task->num_filter_classes[p] = cm->rst_info[p].num_filter_classes;
+  task->start_qindex = cache->start_qindex;
+  task->order = cache->order;
+  task->next_order = 0;
+  task->failed = 0;
+  task->results = cache->results;
+  task->spans = cache->spans;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *const workers = cpi->mt_info.workers;
+  const int max_workers = cpi->mt_info.num_workers;
+  if (num_tiles == 1) {
+    cache->session_single_tile = 1;
+    if (!tile_pack_lane_checkout(cache, 0, cpi)) return 0;
+    cache->lanes[0].task = task;
+    cache->lanes[0].coeff_prep = NULL;
+    cache->lanes[0].id = 0;
+    cache->session_nworkers = 1;
+    if (max_workers >= 2) {
+      // Writer runs on worker 1 while the controller builds headers/metadata.
+      if (!is_segmented &&
+          !tile_pack_start_coeff_prep(cache, cpi, max_workers - 2)) {
+        cache->session_use_coeff_prep = 0;
+      }
+      cache->lanes[0].coeff_prep = cache->session_use_coeff_prep
+                                       ? &cache->coeff_prep
+                                       : NULL;
+      AVxWorker *const worker = &workers[1];
+      worker->hook = tile_payload_worker_hook;
+      worker->data1 = &cache->lanes[0];
+      worker->data2 = NULL;
+      worker->had_error = 0;
+      winterface->launch(worker);
+      cache->session_single_async = 1;
+      cache->session_aux_first = 1;
+      cache->session_aux_count = 1;
+    } else {
+      cache->session_worker0_pending = 1;
+    }
+  } else {
+    int nworkers = AVMMIN(max_workers, num_tiles);
+    if (nworkers < 1) nworkers = 1;
+    for (int i = 0; i < nworkers; ++i) {
+      if (!tile_pack_lane_checkout(cache, i, cpi)) return 0;
+      cache->lanes[i].task = task;
+      cache->lanes[i].coeff_prep = NULL;
+      cache->lanes[i].id = i;
+    }
+    cache->session_nworkers = nworkers;
+    // Launch auxiliaries now; lane 0 (worker 0) participates when headers and
+    // metadata have been submitted on the controller.
+    for (int i = 1; i < nworkers; ++i) {
+      AVxWorker *const worker = &workers[i];
+      worker->hook = tile_payload_worker_hook;
+      worker->data1 = &cache->lanes[i];
+      worker->data2 = NULL;
+      worker->had_error = 0;
+      winterface->launch(worker);
+    }
+    cache->session_aux_first = 1;
+    cache->session_aux_count = nworkers - 1;
+    cache->session_worker0_pending = 1;
+  }
+  cache->session_active = 1;
+  return 1;
+}
+
+static int tile_pack_session_begin(AV2_COMP *const cpi) {
+  return tile_pack_session_begin_internal(cpi);
+}
+
+static int tile_pack_session_join(AV2_COMP *const cpi) {
+  TilePackCache *const cache = (TilePackCache *)cpi->tile_pack_cache;
+  if (cache == NULL || !cache->session_active) return 1;
+  if (cache->session_joined) return !cache->session_failed;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  AVxWorker *const workers = cpi->mt_info.workers;
+  int had_error = 0;
+  if (cache->session_worker0_pending) {
+    AVxWorker *const worker = &workers[0];
+    worker->hook = tile_payload_worker_hook;
+    worker->data1 = &cache->lanes[0];
+    worker->data2 = NULL;
+    worker->had_error = 0;
+    winterface->execute(worker);
+    if (worker->had_error) had_error = 1;
+  }
+  for (int i = 0; i < cache->session_aux_count; ++i) {
+    AVxWorker *const worker = &workers[cache->session_aux_first + i];
+    if (!winterface->sync(worker)) had_error = 1;
+  }
+  for (int i = 0; i < cache->coeff_prep_aux_count; ++i) {
+    AVxWorker *const worker = &workers[2 + i];
+    if (!winterface->sync(worker)) had_error = 1;
+  }
+  tile_coeff_prep_free_rows(&cache->coeff_prep);
+  cache->coeff_prep_aux_count = 0;
+  cache->session_use_coeff_prep = 0;
+  tl_tile_coeff_prep = NULL;
+  const int failed =
+      had_error || __atomic_load_n(&cache->task.failed, __ATOMIC_ACQUIRE);
+  if (failed) {
+    cache->session_failed = 1;
+    cache->session_joined = 1;
+    return 0;
+  }
+  AV2_COMMON *const cm = &cpi->common;
+  unsigned int max_tile_size = 0;
+  int largest_tile_idx = 0;
+  for (int idx = 0; idx < cache->task.num_tiles; ++idx) {
+    const TilePayloadResult *const res = &cache->results[idx];
+    if (res->data == NULL || res->size < AV2_MIN_TILE_SIZE_BYTES) {
+      cache->session_failed = 1;
+      cache->session_joined = 1;
+      return 0;
+    }
+    if (res->size > max_tile_size) {
+      max_tile_size = res->size;
+      largest_tile_idx = idx;
+    }
+    if (!av2_encoder_decoder_model_accumulate_frame_symbols(
+            &cm->features.frame_symbol_count, res->symbols)) {
+      cpi->dm_frame_symbol_count_overflow = true;
+    }
+  }
+  cache->session_largest_tile_id = largest_tile_idx;
+  cache->session_max_tile_size = max_tile_size;
+  const int lanes_used = cache->session_nworkers;
+  for (int w = 0; w < lanes_used; ++w)
+    av2_accumulate_frame_counts(cpi->td.counts, &cache->lanes[w].counts);
+  cpi->td.mb.e_mbd = cache->task.last_e_mbd;
+  cpi->td.mb.mbmi_ext_frame = cache->task.last_mbmi_ext_frame;
+  cpi->td.mb.cb_coef_buff = cache->task.last_cb_coef_buff;
+  if (cache->task.is_segmented) {
+    cpi->tile_data[0].tctx = cache->segment_tctx[0];
+  }
+  // Record historical symbol volume for the next frame's schedule.
+  const int num_tiles = cache->task.is_segmented ? 0 : cache->task.num_tiles;
+  if (num_tiles > 0) {
+    if (cache->cost_tiles < num_tiles) {
+      uint64_t *const new_cost = (uint64_t *)realloc(
+          cache->tile_cost, (size_t)num_tiles * sizeof(*new_cost));
+      if (new_cost != NULL) {
+        cache->tile_cost = new_cost;
+        cache->cost_tiles = num_tiles;
+      }
+    }
+    if (cache->cost_tiles >= num_tiles) {
+      for (int idx = 0; idx < num_tiles; ++idx) {
+        cache->tile_cost[idx] =
+            (uint64_t)cache->results[idx].size * 8 +
+            cache->results[idx].symbols;
+      }
+      cache->cost_tiles = num_tiles;
+      cache->cost_tile_cols = cache->task.tile_cols;
+      cache->cost_tile_rows = cache->task.tile_rows;
+      cache->cost_width = cm->width;
+      cache->cost_height = cm->height;
+    }
+  }
+  cache->session_joined = 1;
+  return 1;
+}
+
+static void tile_pack_session_end(AV2_COMP *const cpi) {
+  TilePackCache *const cache = (TilePackCache *)cpi->tile_pack_cache;
+  if (cache == NULL) return;
+  if (cache->session_active && !cache->session_joined)
+    (void)tile_pack_session_join(cpi);
+  if (cache->session_active) {
+    tile_coeff_prep_free_rows(&cache->coeff_prep);
+  }
+  cache->session_active = 0;
+  cache->session_joined = 0;
+  cache->session_worker0_pending = 0;
+  cache->session_single_async = 0;
+  cache->session_aux_count = 0;
+  cache->coeff_prep_aux_count = 0;
+  cache->session_use_coeff_prep = 0;
+  tl_tile_coeff_prep = NULL;
+}
+
+static int tile_place_worker_hook(void *arg1, void *arg2) {
+  TilePlaceTask *const task = (TilePlaceTask *)arg1;
+  (void)arg2;
+  const int count = task->end - task->start + 1;
+  for (;;) {
+    const int j = __atomic_fetch_add(&task->next, 1, __ATOMIC_RELAXED);
+    if (j >= count) break;
+    const int idx = task->start + j;
+    const TilePayloadResult *const res = &task->results[idx];
+    if (idx < task->prefix_end) {
+      uint8_t *const p = task->dst + task->offsets[idx] - task->prefix_bytes;
+      if (task->varint) {
+        mem_put_varsize(p, task->prefix_bytes,
+                        (int)(res->size - AV2_MIN_TILE_SIZE_BYTES));
+      } else {
+        mem_put_le32(p, res->size - AV2_MIN_TILE_SIZE_BYTES);
+      }
+    }
+    memcpy(task->dst + task->offsets[idx], res->data, res->size);
+  }
+  return 1;
+}
+
+static uint32_t tile_pack_session_emit_group(
+    AV2_COMP *const cpi, uint8_t *const dst,
+    struct avm_write_bit_buffer *saved_wb, int num_tgs, int start_tile_idx,
+    int end_tile_idx, int *const largest_tile_id, size_t dst_capacity) {
+  TilePackCache *const cache = (TilePackCache *)cpi->tile_pack_cache;
+  AV2_COMMON *const cm = &cpi->common;
+  const CommonTileParams *const tiles = &cm->tiles;
+  if (cache->session_segmented) {
+    const int nseg = cache->task.num_tiles;
+    if (nseg < 2 || nseg > MAX_TILE_ROWS) return 0;
+    size_t need = 1 + (size_t)(nseg - 1) * 4;
+    for (int s = 0; s < nseg; ++s) {
+      const TilePayloadResult *const res = &cache->results[s];
+      if (res->data == NULL || res->size < AV2_MIN_TILE_SIZE_BYTES) return 0;
+      if (res->size > dst_capacity - need) return 0;
+      need += res->size;
+    }
+    if (need > dst_capacity) return 0;
+    uint8_t *p = dst;
+    *p++ = (uint8_t)nseg;
+    for (int s = 0; s < nseg - 1; ++s) {
+      mem_put_le32(p, cache->results[s].size);
+      p += 4;
+    }
+    for (int s = 0; s < nseg; ++s) {
+      memcpy(p, cache->results[s].data, cache->results[s].size);
+      p += cache->results[s].size;
+    }
+    *largest_tile_id = 0;
+    return (uint32_t)(p - dst);
+  }
+  const int num_tiles = cache->task.num_tiles;
+  if (num_tiles == 1) {
+    const TilePayloadResult *const res = &cache->results[0];
+    if (res->data == NULL || res->size > dst_capacity) return 0;
+    memcpy(dst, res->data, res->size);
+    *largest_tile_id = 0;
+    return res->size;
+  }
+  *largest_tile_id = cache->session_largest_tile_id;
+  int prefix_end;
+  int prefix_bytes;
+  int varint;
+  if (num_tgs == 1 && start_tile_idx == 0 && end_tile_idx >= num_tiles - 1) {
+    prefix_end = num_tiles - 1;
+    varint = 1;
+    prefix_bytes = choose_size_bytes(cache->session_max_tile_size, 0);
+    if (prefix_bytes < 1 || prefix_bytes > 4) return 0;
+  } else {
+    prefix_end = end_tile_idx;
+    varint = 0;
+    prefix_bytes = 4;
+  }
+  size_t wpos = 0;
+  for (int idx = start_tile_idx; idx <= end_tile_idx; ++idx) {
+    const TilePayloadResult *const res = &cache->results[idx];
+    if (res->data == NULL || res->size < AV2_MIN_TILE_SIZE_BYTES) return 0;
+    if (idx < prefix_end) {
+      if (wpos + (size_t)prefix_bytes > dst_capacity) return 0;
+      wpos += (size_t)prefix_bytes;
+    }
+    cache->offsets[idx] = wpos;
+    if (res->size > dst_capacity - wpos) return 0;
+    wpos += res->size;
+  }
+  if (tiles->cols * tiles->rows > 1 &&
+      cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT) {
+    if (!cm->seq_params.enable_avg_cdf || !cm->seq_params.avg_cdf_type) {
+      avm_wb_overwrite_literal(saved_wb, cache->session_largest_tile_id,
+                               tiles->log2_cols + tiles->log2_rows);
+    }
+    if (num_tgs == 1) {
+      avm_wb_overwrite_literal(saved_wb, prefix_bytes - 1, 2);
+    }
+  }
+  TilePlaceTask *const place = &cache->place;
+  memset(place, 0, sizeof(*place));
+  place->results = cache->results;
+  place->offsets = cache->offsets;
+  place->dst = dst;
+  place->start = start_tile_idx;
+  place->end = end_tile_idx;
+  place->prefix_end = prefix_end;
+  place->prefix_bytes = prefix_bytes;
+  place->varint = varint;
+  place->next = 0;
+  const int count = end_tile_idx - start_tile_idx + 1;
+  int placed_parallel = 0;
+  if (count > 1 && cpi->mt_info.workers != NULL &&
+      cpi->mt_info.num_workers > 1) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    AVxWorker *const workers = cpi->mt_info.workers;
+    int nworkers = AVMMIN(cpi->mt_info.num_workers, count);
+    while (nworkers > 1 &&
+           workers[nworkers - 1].status_ != OK)
+      --nworkers;
+    if (nworkers > 1) {
+      for (int i = 1; i < nworkers; ++i) {
+        AVxWorker *const worker = &workers[i];
+        worker->hook = tile_place_worker_hook;
+        worker->data1 = place;
+        worker->data2 = NULL;
+        worker->had_error = 0;
+        winterface->launch(worker);
+      }
+      AVxWorker *const worker = &workers[0];
+      worker->hook = tile_place_worker_hook;
+      worker->data1 = place;
+      worker->data2 = NULL;
+      worker->had_error = 0;
+      winterface->execute(worker);
+      int had_error = worker->had_error;
+      for (int i = 1; i < nworkers; ++i)
+        if (!winterface->sync(&workers[i])) had_error = 1;
+      placed_parallel = !had_error;
+    }
+  }
+  if (!placed_parallel) {
+    place->next = 0;
+    tile_place_worker_hook(place, NULL);
+  }
+  return (uint32_t)wpos;
 }
 
 static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
@@ -6330,219 +7709,6 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
   int separate_tile_spans =
       tile_cols * tile_rows > 1 && num_tgs == 1 &&
       cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT;
-  const int num_tiles = tile_cols * tile_rows;
-  const int allow_parallel_tiles =
-      separate_tile_spans && !cpi->oxcf.tool_cfg.enable_bru &&
-      !cm->bru.enabled && !cm->bru.frame_inactive_flag &&
-      !cm->bridge_frame_info.is_bridge_frame &&
-      cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT &&
-      cpi->mt_info.workers != NULL && cpi->mt_info.num_workers >= 1 &&
-      start_tile_idx == 0 && end_tile_idx >= num_tiles - 1;
-  if (allow_parallel_tiles) {
-    int nworkers = AVMMIN(cpi->mt_info.num_workers, num_tiles);
-    if (nworkers < 1) nworkers = 1;
-    while (nworkers > 1 &&
-           cpi->mt_info.workers[nworkers - 1].status_ != OK) {
-      --nworkers;
-    }
-    AV2_COMP **worker_ctx =
-        (AV2_COMP **)avm_calloc((size_t)nworkers, sizeof(*worker_ctx));
-    FRAME_COUNTS *worker_counts =
-        (FRAME_COUNTS *)avm_calloc((size_t)nworkers, sizeof(*worker_counts));
-    TilePayloadWorker *worker_states = (TilePayloadWorker *)avm_calloc(
-        (size_t)nworkers, sizeof(*worker_states));
-    TilePayloadResult *results = (TilePayloadResult *)avm_calloc(
-        (size_t)num_tiles, sizeof(*results));
-    int *start_qindex =
-        (int *)avm_malloc((size_t)num_tiles * sizeof(*start_qindex));
-    const size_t ctx_size =
-        offsetof(AV2_COMP, token_info) + sizeof(((AV2_COMP *)0)->token_info);
-    int ctx_failed = 0;
-    if (worker_ctx != NULL) {
-      for (int w = 0; w < nworkers; ++w) {
-        AV2_COMP *const wc = (AV2_COMP *)avm_malloc(ctx_size);
-        worker_ctx[w] = wc;
-        if (wc == NULL) {
-          ctx_failed = 1;
-          break;
-        }
-        memcpy(&wc->counts, &cpi->counts, sizeof(wc->counts));
-        memcpy(&wc->mbmi_ext_info, &cpi->mbmi_ext_info,
-               sizeof(wc->mbmi_ext_info));
-        memcpy(&wc->coeff_buffer_base, &cpi->coeff_buffer_base,
-               sizeof(wc->coeff_buffer_base));
-        memcpy(&wc->common, &cpi->common, sizeof(wc->common));
-        memcpy(&wc->enc_seg, &cpi->enc_seg, sizeof(wc->enc_seg));
-        memcpy(&wc->tile_data, &cpi->tile_data, sizeof(wc->tile_data));
-        memcpy(&wc->token_info, &cpi->token_info, sizeof(wc->token_info));
-        const size_t mb_off = offsetof(AV2_COMP, td) + offsetof(ThreadData, mb);
-        const size_t x_start = offsetof(MACROBLOCK, e_mbd);
-        const size_t x_end = offsetof(MACROBLOCK, cb_coef_buff) +
-                             sizeof(((MACROBLOCK *)0)->cb_coef_buff);
-        memcpy((uint8_t *)wc + mb_off + x_start,
-               (const uint8_t *)cpi + mb_off + x_start, x_end - x_start);
-        wc->td.counts = &worker_counts[w];
-      }
-    } else {
-      ctx_failed = 1;
-    }
-    if (!ctx_failed && worker_counts != NULL && worker_states != NULL &&
-        results != NULL && start_qindex != NULL) {
-      const int delta_q_present = cm->delta_q_info.delta_q_present_flag;
-      int cur_qindex = cpi->td.mb.e_mbd.current_base_qindex;
-      for (int tile_row = 0, idx = 0; tile_row < tile_rows; ++tile_row) {
-        TileInfo tile_info;
-        av2_tile_set_row(&tile_info, cm, tile_row);
-        for (int tile_col = 0; tile_col < tile_cols; ++tile_col, ++idx) {
-          av2_tile_set_col(&tile_info, cm, tile_col);
-          start_qindex[idx] = cur_qindex;
-          if (delta_q_present)
-            cur_qindex = tile_payload_end_qindex(cpi, &tile_info);
-        }
-      }
-      TilePayloadTask task;
-      memset(&task, 0, sizeof(task));
-      task.tile_cols = tile_cols;
-      task.tile_rows = tile_rows;
-      task.num_tiles = num_tiles;
-      task.num_planes = num_planes;
-      for (int p = 0; p < num_planes; ++p)
-        task.num_filter_classes[p] = num_filter_classes[p];
-      task.start_qindex = start_qindex;
-      task.results = results;
-      for (int w = 0; w < nworkers; ++w) {
-        worker_states[w].ctx = worker_ctx[w];
-        worker_states[w].task = &task;
-        worker_states[w].id = w;
-        worker_states[w].w.allow_update_cdf = 0;
-        worker_states[w].w.buffer = NULL;
-        worker_states[w].w.pos = 0;
-        worker_states[w].w.frame_symbol_count = 0;
-        avm_od_ec_enc_init(&worker_states[w].w.ec, 62025);
-      }
-      const AVxWorkerInterface *const winterface = avm_get_worker_interface();
-      AVxWorker *const workers = cpi->mt_info.workers;
-      for (int i = 1; i < nworkers; ++i) {
-        AVxWorker *const worker = &workers[i];
-        worker->hook = tile_payload_worker_hook;
-        worker->data1 = &worker_states[i];
-        worker->data2 = NULL;
-        worker->had_error = 0;
-        winterface->launch(worker);
-      }
-      {
-        AVxWorker *const worker = &workers[0];
-        worker->hook = tile_payload_worker_hook;
-        worker->data1 = &worker_states[0];
-        worker->data2 = NULL;
-        worker->had_error = 0;
-        winterface->execute(worker);
-      }
-      int had_error = workers[0].had_error;
-      for (int i = 1; i < nworkers; ++i) {
-        if (!winterface->sync(&workers[i])) had_error = 1;
-      }
-      const int failed = had_error ||
-                         __atomic_load_n(&task.failed, __ATOMIC_ACQUIRE);
-      if (!failed) {
-        unsigned int max_tile_size = 0;
-        int largest_tile_idx = 0;
-        for (int idx = 0; idx < num_tiles; ++idx) {
-          const TilePayloadResult *const res = &results[idx];
-          if (res->data == NULL || res->size < AV2_MIN_TILE_SIZE_BYTES) {
-            had_error = 1;
-            break;
-          }
-          if (res->size > max_tile_size) {
-            max_tile_size = res->size;
-            largest_tile_idx = idx;
-          }
-          if (!av2_encoder_decoder_model_accumulate_frame_symbols(
-                  &cm->features.frame_symbol_count, res->symbols)) {
-            cpi->dm_frame_symbol_count_overflow = true;
-          }
-        }
-        if (!had_error) {
-          *largest_tile_id = largest_tile_idx;
-          int tile_size_bytes = 4;
-          if (!cm->seq_params.enable_avg_cdf || !cm->seq_params.avg_cdf_type) {
-            avm_wb_overwrite_literal(saved_wb, *largest_tile_id,
-                                     tiles->log2_cols + tiles->log2_rows);
-          }
-          tile_size_bytes = choose_size_bytes(max_tile_size, 0);
-          uint32_t wpos = 0;
-          int capacity_error = 0;
-          for (int idx = 0; idx < num_tiles; ++idx) {
-            const TilePayloadResult *const res = &results[idx];
-            if (idx < num_tiles - 1) {
-              if ((size_t)wpos + (size_t)tile_size_bytes > dst_capacity) {
-                capacity_error = 1;
-                break;
-              }
-              mem_put_varsize(dst + wpos, tile_size_bytes,
-                              (int)(res->size - AV2_MIN_TILE_SIZE_BYTES));
-              wpos += (uint32_t)tile_size_bytes;
-            }
-            if ((size_t)wpos + (size_t)res->size > dst_capacity) {
-              capacity_error = 1;
-              break;
-            }
-            memcpy(dst + wpos, res->data, res->size);
-            wpos += res->size;
-          }
-          assert(tile_size_bytes >= 1 && tile_size_bytes <= 4);
-          if (!capacity_error) {
-            avm_wb_overwrite_literal(saved_wb, tile_size_bytes - 1, 2);
-            total_size = wpos;
-            for (int w = 0; w < nworkers; ++w)
-              av2_accumulate_frame_counts(cpi->td.counts, &worker_counts[w]);
-            const int last_w = results[num_tiles - 1].worker_id;
-            cpi->td.mb.e_mbd = worker_ctx[last_w]->td.mb.e_mbd;
-            cpi->td.mb.mbmi_ext_frame =
-                worker_ctx[last_w]->td.mb.mbmi_ext_frame;
-            cpi->td.mb.cb_coef_buff =
-                worker_ctx[last_w]->td.mb.cb_coef_buff;
-          } else {
-            had_error = 1;
-          }
-        }
-      }
-      if (had_error) {
-        for (int idx = 0; idx < num_tiles; ++idx) avm_free(results[idx].data);
-        for (int w = 0; w < nworkers; ++w)
-          avm_od_ec_enc_clear(&worker_states[w].w.ec);
-        avm_free(start_qindex);
-        avm_free(results);
-        avm_free(worker_states);
-        avm_free(worker_counts);
-        if (worker_ctx != NULL) {
-          for (int w = 0; w < nworkers; ++w) avm_free(worker_ctx[w]);
-        }
-        avm_free(worker_ctx);
-        avm_internal_error(&cm->error, AVM_CODEC_ERROR,
-                           "Failed to encode tile payloads");
-        return 0;
-      }
-      for (int idx = 0; idx < num_tiles; ++idx) avm_free(results[idx].data);
-      for (int w = 0; w < nworkers; ++w)
-        avm_od_ec_enc_clear(&worker_states[w].w.ec);
-      avm_free(start_qindex);
-      avm_free(results);
-      avm_free(worker_states);
-      avm_free(worker_counts);
-      for (int w = 0; w < nworkers; ++w) avm_free(worker_ctx[w]);
-      avm_free(worker_ctx);
-      return total_size;
-    }
-    avm_free(start_qindex);
-    avm_free(results);
-    avm_free(worker_states);
-    avm_free(worker_counts);
-    if (worker_ctx != NULL) {
-      for (int w = 0; w < nworkers; ++w) avm_free(worker_ctx[w]);
-    }
-    avm_free(worker_ctx);
-  }
   uint8_t *tile_scratch = NULL;
   if (separate_tile_spans) {
     tile_scratch = (uint8_t *)avm_malloc(dst_capacity);
@@ -6608,15 +7774,9 @@ static __attribute__((noinline)) uint32_t write_tilegroup_payload_multi(
   if (tile_cols * tile_rows > 1 &&
       cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT) {
     if (!cm->seq_params.enable_avg_cdf || !cm->seq_params.avg_cdf_type) {
-      // Fill in context_update_tile_id indicating the tile to use for the
-      // cdf update. The encoder currently sets it to the largest tile
-      // (but is up to the encoder)
       avm_wb_overwrite_literal(saved_wb, *largest_tile_id,
                                tiles->log2_cols + tiles->log2_rows);
     }
-    // If more than one tile group. tile_size_bytes takes the default value 4
-    // and does not need to be set. For a single tile group it is set in the
-    // section below.
     if (num_tgs == 1) {
       int tile_size_bytes = 4, unused;
       if (separate_tile_spans) {
@@ -6666,15 +7826,37 @@ static uint32_t write_tilegroup_payload(AV2_COMP *const cpi, uint8_t *const dst,
                                         size_t dst_capacity) {
   AV2_COMMON *const cm = &cpi->common;
   const CommonTileParams *const tiles = &cm->tiles;
-  avm_writer mode_bc;
   const int tile_cols = tiles->cols;
   const int tile_rows = tiles->rows;
+  TilePackCache *const cache = (TilePackCache *)cpi->tile_pack_cache;
+
+  *largest_tile_id = 0;
+
+  if (cache != NULL && cache->session_active) {
+    if (!cache->session_joined &&
+        (!cpi->level_params.keep_level_stats || is_stat_generation_stage(cpi))) {
+      cm->features.frame_symbol_count = 0;
+    }
+    if (!tile_pack_session_join(cpi)) {
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "Failed to encode tile payloads");
+      return 0;
+    }
+    const uint32_t size = tile_pack_session_emit_group(
+        cpi, dst, saved_wb, num_tgs, start_tile_idx, end_tile_idx,
+        largest_tile_id, dst_capacity);
+    if (size == 0) {
+      avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+                         "Failed to place tile payloads");
+    }
+    return size;
+  }
+
+  avm_writer mode_bc;
   const int num_planes = av2_num_planes(cm);
   int num_filter_classes[MAX_MB_PLANE];
   for (int p = 0; p < num_planes; ++p)
     num_filter_classes[p] = cm->rst_info[p].num_filter_classes;
-
-  *largest_tile_id = 0;
 
   // Level monitoring spans tile groups. Other callers use the current group.
   if (!cpi->level_params.keep_level_stats || is_stat_generation_stage(cpi)) {
@@ -7474,12 +8656,35 @@ size_t av2_write_metadata_user_data_unregistered(AV2_COMP *const cpi,
   return total_bytes_written;
 }
 
+// R68: decide per-frame experimental entropy row segment count. The syntax is
+// negotiated by the sequence extension bit; only intra-only single-tile frames
+// with independent segment boundary contexts use it.
+static void av2_compute_entropy_row_segments(AV2_COMP *const cpi) {
+  AV2_COMMON *const cm = &cpi->common;
+  int count = 1;
+  if (cm->seq_params.entropy_row_segments && frame_is_intra_only(cm) &&
+      cm->tiles.cols == 1 && cm->tiles.rows == 1 && !cm->bru.enabled &&
+      !cm->bru.frame_inactive_flag && !cm->bridge_frame_info.is_bridge_frame &&
+      cm->features.tip_frame_mode != TIP_FRAME_AS_OUTPUT &&
+      !cm->seq_params.enable_extended_sdp) {
+    const int sb_rows =
+        (cm->mi_params.mi_rows + cm->mib_size - 1) >> cm->mib_size_log2;
+    int target = cpi->mt_info.num_workers > 1 ? cpi->mt_info.num_workers : 2;
+    if (target > sb_rows) target = sb_rows;
+    if (target > MAX_TILE_ROWS) target = MAX_TILE_ROWS;
+    if (target >= 2 && sb_rows >= 2) count = target;
+  }
+  cm->features.entropy_row_segments = count > 1 ? 1 : 0;
+  cm->features.entropy_row_segments_count = count;
+}
+
 // This function actually writes to the bistream. The av2_pack_bitstream()
 // function is a thin wrapper around this function.
 static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
                                        size_t *size,
                                        int *const largest_tile_id) {
   uint8_t *data = dst;
+  av2_compute_entropy_row_segments(cpi);
   AV2_COMMON *const cm = &cpi->common;
   AV2LevelParams *const level_params = &cpi->level_params;
   uint32_t obu_header_size = 0;
@@ -7764,6 +8969,11 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     cm->cur_frame->fgm_id = cm->fgm_id;
   }
 
+  // R70: begin tile payload packing before metadata and frame headers so the
+  // controller can serialize those fragments while worker lanes classify and
+  // range-code tile payloads.
+  (void)tile_pack_session_begin(cpi);
+
   // write metadata obus before the frame obu that has the
   // immediate_output_picture flag set
   if (cm->immediate_output_picture)
@@ -7940,6 +9150,7 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
         obu_key, data, obu_header_size, obu_payload_size, reserved_length);
     if (av2_write_uleb_obu_size(obu_header_size, obu_payload_size, data) !=
         AVM_CODEC_OK) {
+      tile_pack_session_end(cpi);
       return AVM_CODEC_ERROR;
     }
 
@@ -8018,6 +9229,7 @@ static int av2_pack_bitstream_internal(AV2_COMP *const cpi, uint8_t *dst,
     data += write_temporal_point_info_metadata(cpi, data);
   }
 
+  tile_pack_session_end(cpi);
   *size = data - dst;
   return AVM_CODEC_OK;
 }

@@ -1007,7 +1007,21 @@ int av2_write_sig_txtype(const AV2_COMMON *const cm, MACROBLOCK *const x,
   const uint16_t bob_code = bob_txb[block];
   const uint8_t *entropy_ctx = cb_coef_buff->entropy_ctx[plane] + txb_offset;
 
-  int txb_skip_ctx = (entropy_ctx[block] & TXB_SKIP_CTX_MASK);
+  int txb_skip_ctx;
+  if (xd->live_entropy_ctx_active) {
+    struct macroblockd_plane *const pd = &xd->plane[plane];
+    const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
+        xd, xd->mi[0], plane, pd->subsampling_x, pd->subsampling_y);
+    TXB_CTX live_ctx;
+    get_txb_ctx(plane_bsize, tx_size, plane, pd->above_entropy_context + blk_col,
+                pd->left_entropy_context + blk_row, &live_ctx,
+                xd->mi[0]->fsc_mode[xd->tree_type == CHROMA_PART] &&
+                    cm->seq_params.enable_fsc);
+    txb_skip_ctx = live_ctx.txb_skip_ctx;
+    xd->live_dc_sign_ctx = live_ctx.dc_sign_ctx;
+  } else {
+    txb_skip_ctx = (entropy_ctx[block] & TXB_SKIP_CTX_MASK);
+  }
   if (plane == AVM_PLANE_V) {
     txb_skip_ctx += (xd->eob_u_flag ? V_TXB_SKIP_CONTEXT_OFFSET : 0);
   }
@@ -1024,6 +1038,22 @@ int av2_write_sig_txtype(const AV2_COMMON *const cm, MACROBLOCK *const x,
                        xd->mi[0]->fsc_mode[xd->tree_type == CHROMA_PART] &&
                        plane == PLANE_TYPE_Y) ||
                       use_inter_fsc(cm, plane, tx_type.primary_tx, is_inter));
+  if (xd->live_entropy_ctx_active) {
+    uint8_t cul_level = 0;
+    if (eob != 0) {
+      const SCAN_ORDER *const scan_order =
+          get_scan(tx_size, tx_type.primary_tx);
+      const tran_low_t *const tcoeff =
+          cb_coef_buff->tcoeff[plane] +
+          x->mbmi_ext_frame->cb_offset[plane] + BLOCK_OFFSET(block);
+      cul_level = av2_get_txb_entropy_context(tcoeff, scan_order, eob);
+    }
+    struct macroblockd_plane *const pd = &xd->plane[plane];
+    const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
+        xd, xd->mi[0], plane, pd->subsampling_x, pd->subsampling_y);
+    av2_set_entropy_contexts(xd, pd, plane, plane_bsize, tx_size, cul_level,
+                             blk_col, blk_row);
+  }
 
   if (plane == AVM_PLANE_U) {
     xd->eob_u_flag = eob ? 1 : 0;
@@ -1475,9 +1505,11 @@ void av2_write_coeffs_txb(const AV2_COMMON *const cm, MACROBLOCK *const x,
       const bool dc_ver = (row == 0) && tx_class == TX_CLASS_VERT;
       if (dc_2dtx || dc_hor || dc_ver) {
         const int dc_sign_ctx =
-            dc_2dtx
-                ? (entropy_ctx[block] >> DC_SIGN_CTX_SHIFT) & DC_SIGN_CTX_MASK
-                : 0;
+            dc_2dtx ? (xd->live_entropy_ctx_active
+                           ? xd->live_dc_sign_ctx
+                           : (entropy_ctx[block] >> DC_SIGN_CTX_SHIFT) &
+                                 DC_SIGN_CTX_MASK)
+                    : 0;
         const int tmp_sign_idx = pos;
         if (plane == AVM_PLANE_U) {
           xd->tmp_sign[tmp_sign_idx] = (sign ? 2 : 1);

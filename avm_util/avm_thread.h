@@ -489,6 +489,11 @@ void avm_worker_lfmt_team_end(void);
 int avm_worker_runtime_is_default(void);
 int avm_worker_lfmt_active_leases(void);
 void avm_worker_set_lfmt_auto(AVxWorker *const worker, int enable);
+// Thread-local private LFMT mode for dedicated stages (e.g. async LAP): team
+// widths are reserved locally and never consume process-wide leases or perturb
+// other encoders' negotiated widths.
+void avm_worker_lfmt_set_private(int enable);
+int avm_worker_lfmt_private_active(void);
 void avm_worker_launch_lfmt(AVxWorker *const worker);
 
 //------------------------------------------------------------------------------

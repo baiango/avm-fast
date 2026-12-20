@@ -3423,8 +3423,20 @@ static void tf_setup_filtering_buffer(
   const int item136 = tf_r5_item_enabled("AV2_R5_136");
   const int item137 = tf_r5_item_enabled("AV2_R5_137");
   const int max_threads = tf_requested_threads(cpi);
+  // R26: consume noise levels precomputed on a background picture lane when
+  // available for this source frame; fall back to the synchronous team path.
+  AV2TfPreplan preplan;
+  int have_preplan = 0;
+  if (cpi->tf_prefetch != NULL && resized_center_buf == NULL &&
+      av2_tf_prefetch_lookup(cpi->tf_prefetch, cpi->lookahead, noise_src,
+                             filter_frame_lookahead_idx, SCALE_NUMERATOR,
+                             SCALE_NUMERATOR, &preplan)) {
+    for (int p = 0; p < num_planes; ++p)
+      noise_levels[p] = preplan.noise_levels[p];
+    have_preplan = 1;
+  }
   AVxWorker *noise_workers = NULL;
-  if ((item136 || item137) && max_threads > 1) {
+  if (!have_preplan && (item136 || item137) && max_threads > 1) {
     noise_workers = av2_lfmt_pool_get(cpi, max_threads);
   }
   int chroma_async = 0;
@@ -3432,7 +3444,8 @@ static void tf_setup_filtering_buffer(
   AVxWorker *chroma_worker = NULL;
   int luma_worker_base = 0;
   int luma_max_lanes = max_threads;
-  if (item137 && num_planes > 1 && noise_workers != NULL) {
+  if (!have_preplan && item137 && num_planes > 1 &&
+      noise_workers != NULL) {
     chroma_job.frame = noise_src;
     chroma_job.num_planes = num_planes;
     chroma_job.bit_depth = bit_depth;
@@ -3449,23 +3462,25 @@ static void tf_setup_filtering_buffer(
     luma_max_lanes = max_threads - 1;
     if (luma_max_lanes < 1) luma_max_lanes = 1;
   }
-  if (item136 && noise_workers != NULL &&
-      (luma_max_lanes > 1 || !chroma_async)) {
-    noise_levels[0] = tf_estimate_noise_plane_team(
-        noise_src, 0, bit_depth, noise_workers, luma_worker_base,
-        luma_max_lanes);
-  } else {
-    noise_levels[0] =
-        av2_estimate_noise_from_single_plane(noise_src, 0, bit_depth);
-  }
-  if (!chroma_async) {
-    for (int plane = 1; plane < num_planes; ++plane) {
-      if (item136 && noise_workers != NULL) {
-        noise_levels[plane] = tf_estimate_noise_plane_team(
-            noise_src, plane, bit_depth, noise_workers, 0, max_threads);
-      } else {
-        noise_levels[plane] = av2_estimate_noise_from_single_plane(
-            noise_src, plane, bit_depth);
+  if (!have_preplan) {
+    if (item136 && noise_workers != NULL &&
+        (luma_max_lanes > 1 || !chroma_async)) {
+      noise_levels[0] = tf_estimate_noise_plane_team(
+          noise_src, 0, bit_depth, noise_workers, luma_worker_base,
+          luma_max_lanes);
+    } else {
+      noise_levels[0] =
+          av2_estimate_noise_from_single_plane(noise_src, 0, bit_depth);
+    }
+    if (!chroma_async) {
+      for (int plane = 1; plane < num_planes; ++plane) {
+        if (item136 && noise_workers != NULL) {
+          noise_levels[plane] = tf_estimate_noise_plane_team(
+              noise_src, plane, bit_depth, noise_workers, 0, max_threads);
+        } else {
+          noise_levels[plane] = av2_estimate_noise_from_single_plane(
+              noise_src, plane, bit_depth);
+        }
       }
     }
   }

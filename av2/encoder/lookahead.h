@@ -16,8 +16,10 @@
 #ifndef AVM_AV2_ENCODER_LOOKAHEAD_H_
 #define AVM_AV2_ENCODER_LOOKAHEAD_H_
 
+#include "config/avm_config.h"
 #include "avm_scale/yv12config.h"
 #include "avm/avm_integer.h"
+#include "avm_util/avm_thread.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +31,19 @@ extern "C" {
 #define MAX_TOTAL_BUFFERS (MAX_LAG_BUFFERS + MAX_LAP_BUFFERS)
 #define LAP_LAG_IN_FRAMES 17
 
+#define LOOKAHEAD_INGEST_THREADS 2
+
+struct lookahead_ctx;
+
+// Per-plane ingestion callback. |arg| is the producer-owned job descriptor,
+// |plane| is 0 (Y), 1 (U) or 2 (V). Returns 0 on success.
+typedef int (*av2_lookahead_ingest_fn)(void *arg, YV12_BUFFER_CONFIG *dst,
+                                       int plane);
+// Invoked exactly once after all ingress work for a submitted input frame has
+// finished (successfully or not). The producer releases its input reference
+// here; the caller may be a worker thread.
+typedef void (*av2_lookahead_release_fn)(void *arg);
+
 struct lookahead_entry {
   YV12_BUFFER_CONFIG img;
   int64_t ts_start;
@@ -36,6 +51,40 @@ struct lookahead_entry {
   avm_enc_frame_flags_t flags;
   int disp_order_hint;  // display order hint of this source frame
   bool has_storage;     // true once img owns backing storage
+  // R21 async-ingestion publication state. |generation| changes every time the
+  // slot is recycled; |seq| is the absolute producer sequence number.
+  uint32_t generation;
+  int64_t seq;
+  int ingest_state;  // 0: free, 1: reserved, 2: completed, 3: published
+  int ingest_failed;
+  int pin_count;  // consumers holding the slot against reuse (R21)
+};
+
+typedef void (*av2_lookahead_publish_cb)(void *user,
+                                         struct lookahead_entry *entry);
+#define LOOKAHEAD_MAX_PUBLISH_CALLBACKS 4
+struct lookahead_publish_cb_entry {
+  av2_lookahead_publish_cb fn;
+  void *user;
+};
+
+// Producer job descriptor queued into the bounded ingestion executor.
+struct lookahead_ingest_job {
+  struct lookahead_ctx *ctx;
+  struct lookahead_entry *entry;
+  uint32_t generation;
+  int64_t seq;
+  int pending;
+  int failed;
+  int n_planes;
+  av2_lookahead_ingest_fn ingest;
+  av2_lookahead_release_fn release;
+  void *arg;
+};
+
+struct lookahead_ingest_task {
+  struct lookahead_ingest_job *job;
+  int plane;
 };
 
 // The max of past frames we want to keep in the queue.
@@ -65,6 +114,26 @@ struct lookahead_ctx {
   int border_in_pixels;
   int byte_alignment;
   bool alloc_pyramid;
+  /* Asynchronous ingestion state (R21). */
+  int64_t next_seq;
+  int64_t published_prefix;
+  int frames_in_flight;
+  int ingest_error;
+  int ingest_pending_jobs;
+  int ingest_shutdown;
+  struct lookahead_ingest_task *tasks;
+  int task_capacity;
+  int task_head;
+  int task_tail;
+  int task_count;
+  struct lookahead_publish_cb_entry publish_cbs[LOOKAHEAD_MAX_PUBLISH_CALLBACKS];
+  int num_publish_cbs;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  pthread_t ingest_threads[LOOKAHEAD_INGEST_THREADS];
+  int ingest_threads_started;
+#endif
 };
 /*!\endcond */
 
@@ -102,6 +171,52 @@ void av2_lookahead_destroy(struct lookahead_ctx *ctx);
 int av2_lookahead_push(struct lookahead_ctx *ctx, const YV12_BUFFER_CONFIG *src,
                        int64_t ts_start, int64_t ts_end, int disp_order_hint,
                        avm_enc_frame_flags_t flags, bool alloc_pyramid);
+
+/**\brief Reserve a lookahead slot and start asynchronous ingestion.
+ *
+ * The source planes referenced by |src| must stay valid until
+ * av2_lookahead_flush_ingest() returns. The entry becomes visible to readers
+ * only after all plane copies and border extension jobs finish (R21).
+ */
+int av2_lookahead_push_async(struct lookahead_ctx *ctx,
+                             const YV12_BUFFER_CONFIG *src, int64_t ts_start,
+                             int64_t ts_end, int disp_order_hint,
+                             avm_enc_frame_flags_t flags, bool alloc_pyramid);
+
+/**\brief Reserve a lookahead slot for a caller-provided ingestion callback.
+ *
+ * Used by the 8-bit-to-internal high-bit-depth widening path. If
+ * |wait_publish| is non-zero the call blocks until the entry is published.
+ */
+int av2_lookahead_submit_custom(
+    struct lookahead_ctx *ctx, int width, int height, int uv_width,
+    int uv_height, int subsampling_x, int subsampling_y, bool monochrome,
+    bool full_buffer_fill, const avm_metadata_array_t *metadata,
+    int64_t ts_start, int64_t ts_end, int disp_order_hint,
+    avm_enc_frame_flags_t flags, bool alloc_pyramid,
+    av2_lookahead_ingest_fn ingest, av2_lookahead_release_fn release, void *arg,
+    int n_planes, int wait_publish);
+
+/**\brief Wait for all in-flight ingestion jobs and release their inputs.
+ * Returns 0 on success or non-zero if an ingestion job failed.
+ */
+int av2_lookahead_flush_ingest(struct lookahead_ctx *ctx);
+
+/**\brief Register a callback invoked after an entry is published. */
+void av2_lookahead_add_publish_callback(struct lookahead_ctx *ctx,
+                                        av2_lookahead_publish_cb fn,
+                                        void *user);
+/**\brief Pin/unpin a published entry slot against ring reuse. */
+void av2_lookahead_pin_entry(struct lookahead_ctx *ctx,
+                             struct lookahead_entry *entry);
+void av2_lookahead_unpin_entry(struct lookahead_ctx *ctx,
+                               struct lookahead_entry *entry);
+/**\brief Look up the lookahead metadata for an image pointer. Returns 1 when
+ * |img| belongs to the ring and the entry is published. */
+int av2_lookahead_query_entry(struct lookahead_ctx *ctx,
+                              const YV12_BUFFER_CONFIG *img, int64_t *seq,
+                              uint32_t *generation, int *disp_order_hint,
+                              avm_enc_frame_flags_t *flags);
 
 /**\brief Get the next source buffer to encode
  *

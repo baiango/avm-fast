@@ -874,7 +874,334 @@ struct avm_codec_alg_priv {
   // Number of stats buffers required for look ahead
   int num_lap_buffers;
   STATS_BUFFER_CTX stats_buf_context;
+  // R22: LAP runs on a dedicated background thread with an isolated statistics
+  // staging buffer. The coding thread commits completed entries into the
+  // shared statistics queue in source order.
+  STATS_BUFFER_CTX *shared_stats_ctx;
+  STATS_BUFFER_CTX lap_stats_ctx;
+  FIRSTPASS_STATS *lap_stage_buf;
+  int lap_stage_cap;
+  FIRSTPASS_STATS lap_total_stats;
+  FIRSTPASS_STATS lap_total_left_stats;
+  int lap_pending;
+  int lap_owns_workers;
+  // R30: ordered compressed-picture output assembler and TU scratch.
+  AV2OutputAssembler *out_assembler;
+  uint8_t *asm_tu_buf;
+  size_t asm_tu_size;
+  size_t asm_tu_cap;
+  unsigned int asm_tu_lib_flags;
+  int asm_tu_has_no_show;
+  int64_t output_record_seq;
+#if CONFIG_MULTITHREAD
+  pthread_t lap_thread;
+  pthread_mutex_t lap_mu;
+  pthread_cond_t lap_cv;
+  int lap_thread_started;
+  int lap_thread_stop;
+  int lap_job_requested;
+  int lap_job_running;
+  int lap_job_done;
+  int lap_job_flush;
+  const avm_rational64_t *lap_job_ratio;
+  int lap_job_status;
+  int lap_error_code;
+  char lap_error_detail[256];
+  int lap_frames_produced;
+#endif
 };
+
+// R30: ordered temporal-unit assembler. Runs on the assembler worker thread;
+// |user| is the codec private context.
+static int output_assembler_append(struct avm_codec_alg_priv *ctx,
+                                   const uint8_t *data, size_t size) {
+  if (size == 0) return 0;
+  if (ctx->asm_tu_size + size > ctx->asm_tu_cap) {
+    size_t cap = ctx->asm_tu_cap ? ctx->asm_tu_cap : 1024;
+    while (cap < ctx->asm_tu_size + size) cap *= 2;
+    uint8_t *nb = (uint8_t *)avm_malloc(cap);
+    if (!nb) return -1;
+    if (ctx->asm_tu_size > 0)
+      memcpy(nb, ctx->asm_tu_buf, ctx->asm_tu_size);
+    avm_free(ctx->asm_tu_buf);
+    ctx->asm_tu_buf = nb;
+    ctx->asm_tu_cap = cap;
+  }
+  memcpy(ctx->asm_tu_buf + ctx->asm_tu_size, data, size);
+  ctx->asm_tu_size += size;
+  return 0;
+}
+
+static void iface_output_assembler_fn(void *user,
+                                      AV2CompressedPictureRecord *rec,
+                                      uint8_t **out_data, size_t *out_size) {
+  struct avm_codec_alg_priv *ctx = (struct avm_codec_alg_priv *)user;
+  *out_data = NULL;
+  *out_size = 0;
+  const int had_frame = rec->size > 0;
+  if (had_frame) {
+    uint8_t hdr[2];
+    const uint32_t hsz = av2_write_obu_header(
+        OBU_TEMPORAL_DELIMITER, 0, GLOBAL_XLAYER_ID, hdr);
+    const size_t lsz = avm_uleb_size_in_bytes(0);
+    const size_t delim_size = hsz + lsz;
+    size_t proc_size = rec->size;
+    if (rec->dm_starts_temporal_unit) {
+      if (rec->capacity < rec->size + delim_size) {
+        rec->assemble_failed = 1;
+      } else {
+        memmove(rec->data + delim_size, rec->data, rec->size);
+        memcpy(rec->data, hdr, hsz);
+        if (av2_write_uleb_obu_size(hsz, 0, rec->data) != AVM_CODEC_OK) {
+          rec->assemble_failed = 1;
+        }
+        proc_size = rec->size + delim_size;
+      }
+    }
+    if (!rec->assemble_failed &&
+        av2_convert_sect5obus_to_annexb_capacity(rec->data, &proc_size,
+                                                 rec->capacity) !=
+            AVM_CODEC_OK) {
+      rec->assemble_failed = 1;
+    }
+    rec->vis_frame_size = proc_size;
+    ctx->asm_tu_lib_flags |= rec->lib_flags;
+    ctx->asm_tu_has_no_show |= rec->has_no_show_keyframe;
+    if (!rec->assemble_failed &&
+        output_assembler_append(ctx, rec->data, proc_size) != 0) {
+      rec->assemble_failed = 1;
+    }
+  } else {
+    rec->vis_frame_size = 0;
+  }
+  if (rec->is_visible) {
+    rec->tu_lib_flags = ctx->asm_tu_lib_flags;
+    rec->tu_has_no_show_keyframe = ctx->asm_tu_has_no_show;
+    rec->assembled_data = ctx->asm_tu_buf;
+    rec->assembled_size = ctx->asm_tu_size;
+    if (rec->assembled_size > 0) {
+      *out_data = rec->assembled_data;
+      *out_size = rec->assembled_size;
+    }
+    ctx->asm_tu_buf = NULL;
+    ctx->asm_tu_size = 0;
+    ctx->asm_tu_cap = 0;
+    ctx->asm_tu_lib_flags = 0;
+    ctx->asm_tu_has_no_show = 0;
+  }
+}
+
+static void output_assembler_free_record(AV2CompressedPictureRecord *rec) {
+  if (!rec) return;
+  if (rec->release != NULL) {
+    rec->release(rec);
+    return;
+  }
+  if (rec->assembled_data != NULL && rec->assembled_data != rec->data)
+    avm_free(rec->assembled_data);
+  avm_free(rec->data);
+  avm_free(rec);
+}
+
+// R22: run one lookahead-first-pass step in an isolated worker context.
+static void lap_run_frame(struct avm_codec_alg_priv *ctx, int flush,
+                          const avm_rational64_t *ratio, int *out_status,
+                          int *out_error, char *out_detail,
+                          size_t out_detail_sz) {
+  AV2_COMP *const cpi_lap = ctx->cpi_lap;
+  unsigned int lib_flags = 0;
+  size_t frame_size = 0;
+  int64_t dst_time_stamp = 0;
+  int64_t dst_end_time_stamp = 0;
+  *out_status = -2;
+  *out_error = AVM_CODEC_OK;
+  out_detail[0] = '\0';
+  if (cpi_lap == NULL) return;
+  if (setjmp(cpi_lap->common.error.jmp)) {
+    cpi_lap->common.error.setjmp = 0;
+    *out_error = cpi_lap->common.error.error_code != AVM_CODEC_OK
+                     ? cpi_lap->common.error.error_code
+                     : AVM_CODEC_ERROR;
+    if (cpi_lap->common.error.has_detail) {
+      snprintf(out_detail, out_detail_sz, "%s", cpi_lap->common.error.detail);
+    }
+    *out_status = -1;
+    return;
+  }
+  cpi_lap->common.error.setjmp = 1;
+  *out_status = av2_get_compressed_data(cpi_lap, &lib_flags, &frame_size, NULL,
+                                        &dst_time_stamp, &dst_end_time_stamp,
+                                        flush, ratio, false);
+  cpi_lap->common.error.setjmp = 0;
+}
+
+#if CONFIG_MULTITHREAD
+static void *lap_worker_main(void *arg) {
+  struct avm_codec_alg_priv *ctx = (struct avm_codec_alg_priv *)arg;
+  // Dedicated LAP stage uses a private LFMT budget: never consume global
+  // transactional leases or perturb the coding stage's negotiated widths.
+  avm_worker_lfmt_set_private(1);
+  for (;;) {
+    pthread_mutex_lock(&ctx->lap_mu);
+    while (!ctx->lap_thread_stop && !ctx->lap_job_requested) {
+      pthread_cond_wait(&ctx->lap_cv, &ctx->lap_mu);
+    }
+    if (ctx->lap_thread_stop && !ctx->lap_job_requested) {
+      pthread_mutex_unlock(&ctx->lap_mu);
+      break;
+    }
+    const int flush = ctx->lap_job_flush;
+    const avm_rational64_t *ratio = ctx->lap_job_ratio;
+    ctx->lap_job_requested = 0;
+    ctx->lap_job_running = 1;
+    pthread_mutex_unlock(&ctx->lap_mu);
+
+    int status = -2;
+    int err = AVM_CODEC_OK;
+    char detail[256];
+    lap_run_frame(ctx, flush, ratio, &status, &err, detail, sizeof(detail));
+
+    pthread_mutex_lock(&ctx->lap_mu);
+    ctx->lap_job_status = status;
+    ctx->lap_error_code = err;
+    if (detail[0] != '\0') {
+      snprintf(ctx->lap_error_detail, sizeof(ctx->lap_error_detail), "%s",
+               detail);
+    } else {
+      ctx->lap_error_detail[0] = '\0';
+    }
+    ctx->lap_job_running = 0;
+    ctx->lap_job_done = 1;
+    pthread_cond_broadcast(&ctx->lap_cv);
+    pthread_mutex_unlock(&ctx->lap_mu);
+  }
+  avm_worker_lfmt_team_end();
+  avm_worker_lfmt_set_private(0);
+  return NULL;
+}
+#endif
+
+static void lap_thread_start(struct avm_codec_alg_priv *ctx) {
+#if CONFIG_MULTITHREAD
+  if (ctx->cpi_lap == NULL || ctx->lap_thread_started) return;
+  pthread_mutex_init(&ctx->lap_mu, NULL);
+  pthread_cond_init(&ctx->lap_cv, NULL);
+  if (pthread_create(&ctx->lap_thread, NULL, lap_worker_main, ctx) == 0) {
+    ctx->lap_thread_started = 1;
+  }
+#endif
+}
+
+static void lap_thread_stop(struct avm_codec_alg_priv *ctx) {
+#if CONFIG_MULTITHREAD
+  if (!ctx->lap_thread_started) return;
+  pthread_mutex_lock(&ctx->lap_mu);
+  ctx->lap_thread_stop = 1;
+  pthread_cond_broadcast(&ctx->lap_cv);
+  pthread_mutex_unlock(&ctx->lap_mu);
+  pthread_join(ctx->lap_thread, NULL);
+  ctx->lap_thread_started = 0;
+  pthread_cond_destroy(&ctx->lap_cv);
+  pthread_mutex_destroy(&ctx->lap_mu);
+#endif
+}
+
+static void lap_submit_job(struct avm_codec_alg_priv *ctx, int flush,
+                           const avm_rational64_t *ratio) {
+  if (ctx->cpi_lap == NULL) return;
+  lap_thread_start(ctx);
+#if CONFIG_MULTITHREAD
+  if (ctx->lap_thread_started) {
+    pthread_mutex_lock(&ctx->lap_mu);
+    ctx->lap_job_flush = flush;
+    ctx->lap_job_ratio = ratio;
+    ctx->lap_job_done = 0;
+    ctx->lap_job_status = -2;
+    ctx->lap_error_code = AVM_CODEC_OK;
+    ctx->lap_error_detail[0] = '\0';
+    ctx->lap_pending = 1;
+    ctx->lap_job_requested = 1;
+    pthread_cond_signal(&ctx->lap_cv);
+    pthread_mutex_unlock(&ctx->lap_mu);
+    return;
+  }
+#endif
+  // Fallback: no worker thread available, run inline.
+  int status = -2;
+  int err = AVM_CODEC_OK;
+  char detail[256];
+  lap_run_frame(ctx, flush, ratio, &status, &err, detail, sizeof(detail));
+  ctx->lap_job_status = status;
+  ctx->lap_error_code = err;
+  snprintf(ctx->lap_error_detail, sizeof(ctx->lap_error_detail), "%s", detail);
+  ctx->lap_job_done = 1;
+  ctx->lap_job_running = 0;
+  ctx->lap_pending = 1;
+}
+
+// Wait for the in-flight LAP step, then publish its completed FIRSTPASS_STATS
+// record into the shared ordered queue. Returns 0 on success, non-zero code on
+// error. |out_detail| receives the worker error detail when available.
+static int lap_wait_and_commit(struct avm_codec_alg_priv *ctx, char *out_detail,
+                               size_t out_detail_sz) {
+  if (ctx->cpi_lap == NULL || !ctx->lap_pending) return 0;
+#if CONFIG_MULTITHREAD
+  if (ctx->lap_thread_started) {
+    pthread_mutex_lock(&ctx->lap_mu);
+    while (!ctx->lap_job_done) pthread_cond_wait(&ctx->lap_cv, &ctx->lap_mu);
+    const int status = ctx->lap_job_status;
+    const int err = ctx->lap_error_code;
+    if (out_detail && out_detail_sz)
+      snprintf(out_detail, out_detail_sz, "%s", ctx->lap_error_detail);
+    pthread_mutex_unlock(&ctx->lap_mu);
+    ctx->lap_pending = 0;
+    if (err != AVM_CODEC_OK) return err;
+    if (status != -1 && status != AVM_CODEC_OK)
+      return status != 0 ? status : AVM_CODEC_ERROR;
+    if (status == -1) return 0;
+  } else
+#endif
+  {
+    const int status = ctx->lap_job_status;
+    const int err = ctx->lap_error_code;
+    if (out_detail && out_detail_sz)
+      snprintf(out_detail, out_detail_sz, "%s", ctx->lap_error_detail);
+    ctx->lap_pending = 0;
+    if (err != AVM_CODEC_OK) return err;
+    if (status != -1 && status != AVM_CODEC_OK)
+      return status != 0 ? status : AVM_CODEC_ERROR;
+    if (status == -1) return 0;
+  }
+
+  AV2_COMP *const cpi_lap = ctx->cpi_lap;
+  cpi_lap->seq_params_locked = 1;
+  // Publish the completed statistics entries in source order.
+  FIRSTPASS_STATS *const stage_start = ctx->lap_stats_ctx.stats_in_start;
+  FIRSTPASS_STATS *const stage_end = ctx->lap_stats_ctx.stats_in_end;
+  STATS_BUFFER_CTX *const shared = ctx->shared_stats_ctx;
+  if (shared != NULL && stage_end > stage_start) {
+    for (FIRSTPASS_STATS *s = stage_start; s < stage_end; ++s) {
+      if (shared->stats_in_end != NULL &&
+          shared->stats_in_end < shared->stats_in_buf_end) {
+        *shared->stats_in_end = *s;
+        shared->stats_in_end++;
+      }
+    }
+    if (shared->total_stats != NULL)
+      *shared->total_stats = ctx->lap_total_stats;
+    if (shared->total_left_stats != NULL)
+      *shared->total_left_stats = ctx->lap_total_left_stats;
+#if CONFIG_MULTITHREAD
+    ctx->lap_frames_produced += (int)(stage_end - stage_start);
+#endif
+  }
+  // Reset the isolated staging FIFO for the next LAP step; its running totals
+  // remain in lap_total_stats.
+  ctx->lap_stats_ctx.stats_in_end = stage_start;
+  ctx->lap_stats_ctx.stats_in_start = stage_start;
+  cpi_lap->twopass.stats_in = stage_start;
+  return 0;
+}
 
 static void apply_init_reporting_flags(avm_codec_alg_priv_t *ctx) {
   AV2_COMP *const cpi = ctx->cpi;
@@ -3598,9 +3925,38 @@ static avm_codec_err_t encoder_init(avm_codec_ctx_t *ctx) {
             clamp(lap_lag_in_frames, 0, MAX_LAG_BUFFERS),
             &priv->stats_buf_context);
         if (res != AVM_CODEC_OK) return res;
+        // R22: isolate the LAP producer's statistics storage so it can run
+        // concurrently with coding. Completed records are copied into the
+        // shared queue by lap_wait_and_commit() on the coding thread.
+        const int cap =
+            get_stats_buf_size(*num_lap_buffers, MAX_LAG_BUFFERS);
+        priv->lap_stage_cap = cap;
+        priv->lap_stage_buf =
+            (FIRSTPASS_STATS *)avm_calloc((size_t)cap,
+                                          sizeof(*priv->lap_stage_buf));
+        if (priv->lap_stage_buf == NULL) return AVM_CODEC_MEM_ERROR;
+        memset(&priv->lap_stats_ctx, 0, sizeof(priv->lap_stats_ctx));
+        priv->lap_stats_ctx.stats_in_start = priv->lap_stage_buf;
+        priv->lap_stats_ctx.stats_in_end = priv->lap_stage_buf;
+        priv->lap_stats_ctx.stats_in_buf_end = priv->lap_stage_buf + cap;
+        priv->lap_stats_ctx.total_stats = &priv->lap_total_stats;
+        priv->lap_stats_ctx.total_left_stats = &priv->lap_total_left_stats;
+        memset(&priv->lap_total_stats, 0, sizeof(priv->lap_total_stats));
+        memset(&priv->lap_total_left_stats, 0,
+               sizeof(priv->lap_total_left_stats));
+        priv->shared_stats_ctx = priv->cpi_lap->twopass.stats_buf_ctx;
+        priv->cpi_lap->twopass.stats_buf_ctx = &priv->lap_stats_ctx;
+        priv->cpi_lap->twopass.stats_in = priv->lap_stage_buf;
+        for (int i = 0; i < MAX_LAP_BUFFERS + 1; ++i) {
+          priv->cpi_lap->twopass.frame_stats_arr[i] =
+              &priv->lap_stage_buf[i < cap ? i : cap - 1];
+        }
       }
       assert(priv->cpi->common.ibp_directional_weights != NULL);
       init_ibp_info(priv->cpi->common.ibp_directional_weights);
+      // R29: enable asynchronous quality statistics with synchronous-compatible
+      // packet delivery at the end of each encode submission.
+      priv->cpi->async_metrics = 1;
       apply_init_reporting_flags(priv);
     }
   }
@@ -3630,9 +3986,22 @@ static void destroy_extra_config(struct av2_extracfg *extra_cfg) {
 }
 
 static avm_codec_err_t encoder_destroy(avm_codec_alg_priv_t *ctx) {
+  if (ctx->out_assembler != NULL) {
+    av2_output_assembler_destroy(ctx->out_assembler);
+    ctx->out_assembler = NULL;
+  }
+  avm_free(ctx->asm_tu_buf);
+  ctx->asm_tu_buf = NULL;
   free(ctx->cx_data);
   avm_img_free(ctx->hbd_img);
   destroy_extra_config(&ctx->extra_cfg);
+  // Ensure the background LAP worker is idle before tearing down either
+  // compressor (it references cpi_lap and the shared lookahead).
+  if (ctx->cpi_lap) {
+    char detail[256];
+    (void)lap_wait_and_commit(ctx, detail, sizeof(detail));
+  }
+  lap_thread_stop(ctx);
   destroy_context_and_bufferpool(ctx->cpi, ctx->buffer_pool);
   if (ctx->cpi_lap) {
     // As both cpi and cpi_lap have the same lookahead_ctx, it is already freed
@@ -3641,6 +4010,8 @@ static avm_codec_err_t encoder_destroy(avm_codec_alg_priv_t *ctx) {
     ctx->cpi_lap->lookahead = NULL;
     destroy_context_and_bufferpool(ctx->cpi_lap, ctx->buffer_pool_lap);
   }
+  avm_free(ctx->lap_stage_buf);
+  ctx->lap_stage_buf = NULL;
   destroy_stats_buffer(&ctx->stats_buf_context, ctx->frame_stats_buffer);
   avm_free(ctx->vmaf_model_path_owned);
   avm_free(ctx->film_grain_table_filename_owned);
@@ -4075,6 +4446,24 @@ static bool iface_lookahead_push_fills_whole_buffer(
 
 // Push an 8-bit image directly into the lookahead queue, widening rows into
 // the reserved destination. Returns non-zero without publishing on failure.
+// The widening itself runs asynchronously on a lookahead ingestion lane (R21).
+struct iface_lookahead_upshift_arg {
+  avm_image_t img;
+  YV12_BUFFER_CONFIG geom;
+  bool force_monochrome;
+};
+
+static int iface_lookahead_upshift_ingest(void *arg, YV12_BUFFER_CONFIG *dst,
+                                          int plane) {
+  struct iface_lookahead_upshift_arg *a =
+      (struct iface_lookahead_upshift_arg *)arg;
+  (void)plane;
+  iface_upshift_and_extend_frame(&a->img, a->force_monochrome, &a->geom, dst);
+  return 0;
+}
+
+static void iface_lookahead_upshift_release(void *arg) { avm_free(arg); }
+
 static int iface_lookahead_push_upshift(struct lookahead_ctx *ctx,
                                         const avm_image_t *img,
                                         bool force_monochrome,
@@ -4117,90 +4506,21 @@ static int iface_lookahead_push_upshift(struct lookahead_ctx *ctx,
   geom.monochrome = img->monochrome || force_monochrome;
   geom.metadata = img->metadata;
 
-  struct lookahead_entry *buf;
-  assert(ctx->read_ctxs[ENCODE_STAGE].valid == 1);
-  if (ctx->read_ctxs[ENCODE_STAGE].sz + 1 + MAX_PRE_FRAMES > ctx->max_sz)
-    return 1;
-  const int old_write_idx = ctx->write_idx;
-  const int old_updated_idx = ctx->updated_idx;
-  const int old_encode_sz = ctx->read_ctxs[ENCODE_STAGE].sz;
-  const int old_lap_sz = ctx->read_ctxs[LAP_STAGE].sz;
-  ctx->read_ctxs[ENCODE_STAGE].sz++;
-  if (ctx->read_ctxs[LAP_STAGE].valid) {
-    ctx->read_ctxs[LAP_STAGE].sz++;
-  }
-  buf = ctx->buf + ctx->write_idx;
-  if (++ctx->write_idx >= ctx->max_sz) ctx->write_idx -= ctx->max_sz;
-  if (++ctx->updated_idx >= ctx->max_sz) ctx->updated_idx -= ctx->max_sz;
-  assert(ctx->updated_idx < ctx->max_sz);
-  const int new_dimensions = width != buf->img.y_crop_width ||
-                             height != buf->img.y_crop_height ||
-                             uv_width != buf->img.uv_crop_width ||
-                             uv_height != buf->img.uv_crop_height;
-  const int larger_dimensions =
-      width > buf->img.y_width || height > buf->img.y_height ||
-      uv_width > buf->img.uv_width || uv_height > buf->img.uv_height;
-  assert(!larger_dimensions || new_dimensions);
-
-  if (buf->img.buffer_alloc == NULL) {
-    YV12_BUFFER_CONFIG new_img;
-    memset(&new_img, 0, sizeof(new_img));
-    const bool defer_clear = iface_lookahead_push_fills_whole_buffer(
-        &geom, ctx->init_width, ctx->init_height, ctx->init_subsampling_x,
-        ctx->init_subsampling_y, ctx->border_in_pixels, ctx->byte_alignment);
-    const int alloc_error =
-        defer_clear ? avm_alloc_frame_buffer_uncleared(
-                          &new_img, ctx->init_width, ctx->init_height,
-                          ctx->init_subsampling_x, ctx->init_subsampling_y,
-                          ctx->border_in_pixels, ctx->byte_alignment,
-                          ctx->alloc_pyramid)
-                    : avm_alloc_frame_buffer(
-                          &new_img, ctx->init_width, ctx->init_height,
-                          ctx->init_subsampling_x, ctx->init_subsampling_y,
-                          ctx->border_in_pixels, ctx->byte_alignment,
-                          ctx->alloc_pyramid);
-    if (alloc_error) {
-      ctx->write_idx = old_write_idx;
-      ctx->updated_idx = old_updated_idx;
-      ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;
-      ctx->read_ctxs[LAP_STAGE].sz = old_lap_sz;
-      return 1;
-    }
-    buf->img = new_img;
-  }
-  if (larger_dimensions) {
-    YV12_BUFFER_CONFIG new_img;
-    memset(&new_img, 0, sizeof(new_img));
-    if (avm_alloc_frame_buffer(&new_img, width, height, subsampling_x,
-                               subsampling_y, AVM_BORDER_IN_PIXELS, 0,
-                               alloc_pyramid)) {
-      ctx->write_idx = old_write_idx;
-      ctx->updated_idx = old_updated_idx;
-      ctx->read_ctxs[ENCODE_STAGE].sz = old_encode_sz;
-      ctx->read_ctxs[LAP_STAGE].sz = old_lap_sz;
-      return 1;
-    }
-    avm_free_frame_buffer(&buf->img);
-    buf->img = new_img;
-  } else if (new_dimensions) {
-    buf->img.y_crop_width = width;
-    buf->img.y_crop_height = height;
-    buf->img.uv_crop_width = uv_width;
-    buf->img.uv_crop_height = uv_height;
-    buf->img.subsampling_x = subsampling_x;
-    buf->img.subsampling_y = subsampling_y;
-  }
-
-  iface_upshift_and_extend_frame(img, force_monochrome, &geom, &buf->img);
-  buf->ts_start = ts_start;
-  buf->ts_end = ts_end;
-  buf->flags = flags;
-  if (buf->img.metadata != NULL || geom.metadata != NULL) {
-    avm_remove_metadata_from_frame_buffer(&buf->img);
-    avm_copy_metadata_to_frame_buffer(&buf->img, geom.metadata);
-  }
-  buf->disp_order_hint = disp_order_hint;
-  return 0;
+  struct iface_lookahead_upshift_arg *arg =
+      (struct iface_lookahead_upshift_arg *)avm_malloc(sizeof(*arg));
+  if (arg == NULL) return 1;
+  memset(arg, 0, sizeof(*arg));
+  arg->img = *img;
+  arg->geom = geom;
+  arg->force_monochrome = force_monochrome;
+  const bool full_buffer_fill = iface_lookahead_push_fills_whole_buffer(
+      &geom, ctx->init_width, ctx->init_height, ctx->init_subsampling_x,
+      ctx->init_subsampling_y, ctx->border_in_pixels, ctx->byte_alignment);
+  return av2_lookahead_submit_custom(
+      ctx, width, height, uv_width, uv_height, subsampling_x, subsampling_y,
+      geom.monochrome, full_buffer_fill, img->metadata, ts_start, ts_end,
+      disp_order_hint, flags, alloc_pyramid, iface_lookahead_upshift_ingest,
+      iface_lookahead_upshift_release, arg, 1, 0);
 }
 
 static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
@@ -4259,24 +4579,15 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
   // before it returns.
   if (setjmp(cpi->common.error.jmp)) {
     cpi->common.error.setjmp = 0;
-    if (cpi_lap != NULL) {
-      cpi_lap->common.error.setjmp = 0;
-    }
+    char lap_detail[256];
+    (void)lap_wait_and_commit(ctx, lap_detail, sizeof(lap_detail));
+    if (cpi->lookahead != NULL) (void)av2_lookahead_flush_ingest(cpi->lookahead);
+    av2_encoder_flush_metrics(cpi);
     res = update_error_state(ctx, &cpi->common.error);
     avm_clear_system_state();
     return res;
   }
   cpi->common.error.setjmp = 1;
-  if (cpi_lap != NULL) {
-    if (setjmp(cpi_lap->common.error.jmp)) {
-      cpi_lap->common.error.setjmp = 0;
-      cpi->common.error.setjmp = 0;
-      res = update_error_state(ctx, &cpi_lap->common.error);
-      avm_clear_system_state();
-      return res;
-    }
-    cpi_lap->common.error.setjmp = 1;
-  }
 
   // Note(yunqing): While applying encoding flags, always start from enabling
   // all, and then modifying according to the flags. Previous frame's flags are
@@ -4409,6 +4720,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       if (!cpi->lookahead)
         avm_internal_error(&cpi->common.error, AVM_CODEC_MEM_ERROR,
                            "Failed to allocate lag buffers");
+      av2_encoder_attach_source_pipeline(cpi);
 
       av2_check_initial_width(cpi, subsampling_x, subsampling_y);
       if (cpi_lap != NULL) {
@@ -4547,17 +4859,15 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       num_workers = av2_fp_compute_num_enc_workers(cpi);
     else
       num_workers = av2_compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
-    // Size the shared worker pool for the larger of the coding-stage demand
-    // and the eligible LAP (first-pass) demand.  A 16x16 LAP grid can feed
-    // more row-MT lanes than the larger coding SB grid.  The coding stages
-    // still cap their own launches with av2_compute_num_enc_workers().
-    if (cpi_lap != NULL) {
+    // R22: LAP gets its own logical lanes, ThreadData and error context so it
+    // can execute on its background thread concurrently with coding.
+    if (cpi_lap != NULL && cpi_lap->mt_info.num_workers == 0) {
       const int max_workers =
           AVMMIN(cpi->oxcf.max_threads, (int)MAX_NUM_THREADS);
-      const int lap_workers = av2_fp_compute_num_enc_workers(cpi_lap);
-      if (lap_workers > num_workers) {
-        num_workers = AVMMIN(lap_workers, max_workers);
-      }
+      int lap_workers = av2_fp_compute_num_enc_workers(cpi_lap);
+      if (lap_workers < 1) lap_workers = 1;
+      if (lap_workers > max_workers) lap_workers = max_workers;
+      av2_create_workers(cpi_lap, lap_workers);
     }
     // Row-MT is a coding path as well as a scheduling choice (it averages the
     // above/left CDFs at superblock-row starts), so -t 1 and -t N only agree if
@@ -4574,26 +4884,21 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
         (cpi->mt_info.num_workers == 0))
       av2_create_workers(cpi, num_workers);
 
-    // Call for LAP stage
+    // Start the lookahead first-pass step (R22). It runs on its own thread
+    // while the coding stage below proceeds; its statistics are committed in
+    // order before this call returns.
     if (cpi_lap != NULL) {
-      int64_t dst_time_stamp_la;
-      int64_t dst_end_time_stamp_la;
-      if (cpi_lap->mt_info.workers == NULL) {
-        cpi_lap->mt_info.workers = cpi->mt_info.workers;
-        cpi_lap->mt_info.tile_thr_data = cpi->mt_info.tile_thr_data;
-      }
-      cpi_lap->mt_info.num_workers = cpi->mt_info.num_workers;
-      const int status = av2_get_compressed_data(
-          cpi_lap, &lib_flags, &frame_size, NULL, &dst_time_stamp_la,
-          &dst_end_time_stamp_la, !img, timestamp_ratio, false);
-      if (status != -1) {
-        if (status != AVM_CODEC_OK) {
-          avm_internal_error(&cpi_lap->common.error, status, NULL);
+      lap_submit_job(ctx, !img, timestamp_ratio);
+      // BRU rewrites the lookahead ring during coding; keep LAP synchronous
+      // with respect to ring mutation for those streams.
+      if (cpi->oxcf.tool_cfg.enable_bru > 0) {
+        char detail[256];
+        const int lap_err = lap_wait_and_commit(ctx, detail, sizeof(detail));
+        if (lap_err != 0) {
+          avm_internal_error(&cpi->common.error, (avm_codec_err_t)lap_err,
+                             detail[0] ? detail : NULL);
         }
-        cpi_lap->seq_params_locked = 1;
       }
-      lib_flags = 0;
-      frame_size = 0;
     }
 
     // Get the next visible frame. Invisible frames get packed with the next
@@ -4620,6 +4925,234 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
         avm_uleb_size_in_bytes(delim_payload_size);
     const size_t delim_size = delim_header_size + delim_length_field_size;
 
+    int use_async_output =
+        ctx->base.enc.cx_data_dst_buf.buf == NULL &&
+        ctx->pending_cx_data == NULL;
+    if (use_async_output && ctx->out_assembler == NULL) {
+      ctx->out_assembler = av2_output_assembler_create(
+          iface_output_assembler_fn, ctx, 4);
+    }
+    if (use_async_output && ctx->out_assembler == NULL) use_async_output = 0;
+
+    if (use_async_output) {
+      // R30 submit/receive path: each compressed picture is owned by an
+      // independent record; the ordered assembler builds temporal units,
+      // delimiters and Annex-B payloads while the producer prepares the next
+      // picture. The contiguous compatibility path is preserved below.
+      while (cx_data_sz - index_size >= ctx->cx_data_sz / 2 &&
+             !is_frame_visible) {
+        uint64_t cx_time = 0;
+        avm_usec_timer_start(&timer);
+
+        const int status = av2_get_compressed_data(
+            cpi, &lib_flags, &frame_size, cx_data, &dst_time_stamp,
+            &dst_end_time_stamp, !img, timestamp_ratio,
+            ready_for_next_tu != 0);
+        avm_usec_timer_mark(&timer);
+        cx_time += avm_usec_timer_elapsed(&timer);
+        if (status == -1) break;
+        if (status != AVM_CODEC_OK) {
+          avm_internal_error(&cpi->common.error, status, NULL);
+        }
+
+        const int mlayer_id = cpi->common.mlayer_id;
+        cpi->seq_params_locked = 1;
+        is_frame_visible = cpi->common.immediate_output_picture;
+        int forced_implicit =
+            cpi->update_type_was_overlay &&
+            cpi->fb_idx_for_overlay != INVALID_IDX &&
+            cpi->common.ref_frame_map[cpi->fb_idx_for_overlay] != NULL &&
+            cpi->common.ref_frame_map[cpi->fb_idx_for_overlay]
+                ->implicit_output_picture;
+        if (!cpi->is_olk_overlay && cpi->update_type_was_overlay) {
+          if (cpi->oxcf.ref_frm_cfg.add_sef_for_hidden_frames &&
+              !forced_implicit) {
+            is_frame_visible_null = 0;
+            assert(cpi->common.show_existing_frame);
+          } else {
+            is_frame_visible_null = 1;
+            assert(IMPLIES(is_frame_visible_null, frame_size == 0));
+          }
+        }
+        if (!is_frame_visible_null && frame_size == 0) is_frame_visible = 0;
+
+        AV2CompressedPictureRecord *rec =
+            (AV2CompressedPictureRecord *)avm_calloc(1, sizeof(*rec));
+        if (rec == NULL) {
+          avm_internal_error(&cpi->common.error, AVM_CODEC_MEM_ERROR, NULL);
+        }
+        rec->seq = ctx->output_record_seq++;
+        rec->ts_start = dst_time_stamp;
+        rec->ts_end = dst_end_time_stamp;
+        rec->lib_flags = (!cpi->no_show_fwd_kf) ? lib_flags : 0;
+        rec->mlayer_id = mlayer_id;
+        rec->dm_starts_temporal_unit = cpi->dm_starts_temporal_unit;
+        rec->is_visible = is_frame_visible;
+        rec->is_visible_null = is_frame_visible_null;
+        rec->has_no_show_keyframe =
+            cpi->no_show_fwd_kf &&
+            cpi->common.current_frame.frame_type == KEY_FRAME;
+        rec->was_overlay = cpi->update_type_was_overlay;
+        rec->framebuf_idx = cpi->fb_idx_for_overlay;
+        rec->implicit_output = cpi->common.implicit_output_picture;
+        rec->display_order_hint =
+            (int64_t)cpi->common.current_frame.display_order_hint;
+        rec->pts = ticks_to_timebase_units(timestamp_ratio, dst_time_stamp) +
+                   ctx->pts_offset;
+        rec->duration = (uint32_t)ticks_to_timebase_units(
+            timestamp_ratio, dst_end_time_stamp - dst_time_stamp);
+        rec->size = frame_size;
+        if (frame_size > 0) {
+          rec->capacity = frame_size + delim_size + 32;
+          rec->data = (uint8_t *)avm_malloc(rec->capacity);
+          if (rec->data == NULL) {
+            avm_free(rec);
+            avm_internal_error(&cpi->common.error, AVM_CODEC_MEM_ERROR, NULL);
+          }
+          memcpy(rec->data, cx_data, frame_size);
+        }
+
+        if (frame_size) {
+          if (cpi->dm_starts_temporal_unit) ready_for_next_tu = 0;
+          if (mlayer_id == 0 && (cpi->common.immediate_output_picture ||
+                                 cpi->common.implicit_output_picture)) {
+            ready_for_next_tu = 1;
+          }
+          if (cpi->print_per_frame_stats) {
+            report_stats(cpi, frame_size, cx_time);
+          }
+#if CONFIG_MIXED_LOSSLESS_ENCODE
+          if (!is_lossless_requested(&cpi->oxcf.rc_cfg)) {
+            int lossless_broken = 0;
+            const YV12_BUFFER_CONFIG *source = cpi->unfiltered_source;
+            const YV12_BUFFER_CONFIG *recon = &cpi->common.cur_frame->buf;
+            const int widths[3] = { source->y_crop_width, source->uv_crop_width,
+                                    source->uv_crop_width };
+            const int heights[3] = { source->y_crop_height,
+                                     source->uv_crop_height,
+                                     source->uv_crop_height };
+            const int source_strides[3] = { source->y_stride, source->uv_stride,
+                                            source->uv_stride };
+            const int recon_strides[3] = { recon->y_stride, recon->uv_stride,
+                                           recon->uv_stride };
+            for (int plane = 0; plane < 3; plane++) {
+              const uint16_t *a = source->buffers[plane];
+              const uint16_t *b = recon->buffers[plane];
+              const int w = widths[plane];
+              const int h = heights[plane];
+              int mi_size_plane = plane ? (MI_SIZE >> 1) : MI_SIZE;
+              int scale_horz = plane && cpi->common.seq_params.subsampling_x;
+              int scale_vert = plane && cpi->common.seq_params.subsampling_y;
+              for (int row = 0; row < h; row += mi_size_plane) {
+                for (int col = 0; col < w; col += mi_size_plane) {
+                  int blk_width = AVMMIN(mi_size_plane, w - col);
+                  int blk_height = AVMMIN(mi_size_plane, h - row);
+                  const int mi_row = (row << scale_vert) >> MI_SIZE_LOG2;
+                  const int mi_col = (col << scale_horz) >> MI_SIZE_LOG2;
+                  MB_MODE_INFO **this_mi =
+                      cpi->common.mi_params.mi_grid_base +
+                      mi_row * cpi->common.mi_params.mi_stride + mi_col;
+                  if (cpi->common.features
+                          .lossless_segment[this_mi[0]->segment_id]) {
+                    for (int i = 0; i < blk_height; i++) {
+                      for (int j = 0; j < blk_width; j++) {
+                        if (a[(row + i) * source_strides[plane] + (col + j)] !=
+                            b[(row + i) * recon_strides[plane] + (col + j)]) {
+                          lossless_broken = 1;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (lossless_broken) exit(1);
+          }
+#endif
+        }
+
+        if (av2_output_assembler_submit(ctx->out_assembler, rec) != 0) {
+          output_assembler_free_record(rec);
+          avm_internal_error(&cpi->common.error, AVM_CODEC_MEM_ERROR, NULL);
+        }
+
+        if (is_frame_visible) {
+          AV2CompressedPictureRecord *visible_rec = NULL;
+          while (visible_rec == NULL) {
+            AV2CompressedPictureRecord *done_recs[8];
+            int nrec = 0;
+            av2_output_assembler_receive(ctx->out_assembler, done_recs, 8,
+                                         &nrec, 1);
+            for (int i = 0; i < nrec; ++i) {
+              AV2CompressedPictureRecord *r = done_recs[i];
+              if (r->is_visible && visible_rec == NULL) {
+                visible_rec = r;
+              } else {
+                output_assembler_free_record(r);
+              }
+            }
+          }
+          if (visible_rec->assemble_failed) {
+            output_assembler_free_record(visible_rec);
+            avm_internal_error(&cpi->common.error, AVM_CODEC_ERROR, NULL);
+          }
+          const size_t tu_size = visible_rec->assembled_size;
+          const uint8_t *tu_data =
+              tu_size > 0 ? visible_rec->assembled_data : NULL;
+          if (tu_size > ctx->cx_data_sz) {
+            unsigned char *nb = (unsigned char *)malloc(tu_size);
+            if (nb == NULL) {
+              output_assembler_free_record(visible_rec);
+              avm_internal_error(&cpi->common.error, AVM_CODEC_MEM_ERROR,
+                                 NULL);
+            }
+            free(ctx->cx_data);
+            ctx->cx_data = nb;
+            ctx->cx_data_sz = tu_size;
+            cx_data = ctx->cx_data;
+            cx_data_sz = ctx->cx_data_sz;
+          }
+          if (tu_size > 0) memcpy(ctx->cx_data, tu_data, tu_size);
+          avm_codec_cx_pkt_t *const pkt =
+              avm_codec_pkt_list_reserve(&ctx->pkt_list.head);
+          cpi->frames_left = AVMMAX(0, cpi->frames_left - 1);
+          if (pkt != NULL) {
+            pkt->kind = visible_rec->is_visible_null
+                            ? AVM_CODEC_CX_FRAME_NULL_PKT
+                            : AVM_CODEC_CX_FRAME_PKT;
+            pkt->data.frame.buf = ctx->cx_data;
+            pkt->data.frame.sz = tu_size;
+            pkt->data.frame.partition_id = -1;
+            pkt->data.frame.vis_frame_size = visible_rec->vis_frame_size;
+            pkt->data.frame.pts = visible_rec->pts;
+            pkt->data.frame.flags =
+                get_frame_pkt_flags(cpi, visible_rec->tu_lib_flags);
+            if (visible_rec->tu_has_no_show_keyframe) {
+              pkt->data.frame.flags |=
+                  AVM_FRAME_IS_DELAYED_RANDOM_ACCESS_POINT;
+            }
+            pkt->data.frame.duration = visible_rec->duration;
+            avm_codec_pkt_list_commit(&ctx->pkt_list.head);
+          }
+          ctx->pending_cx_data = NULL;
+          ctx->pending_cx_data_sz = 0;
+          ctx->pending_frame_count = 0;
+          output_assembler_free_record(visible_rec);
+        } else {
+          // Reclaim any completed hidden records non-blocking to bound memory.
+          for (;;) {
+            AV2CompressedPictureRecord *done_recs[8];
+            int nrec = 0;
+            av2_output_assembler_receive(ctx->out_assembler, done_recs, 8,
+                                         &nrec, 0);
+            if (nrec <= 0) break;
+            for (int i = 0; i < nrec; ++i) {
+              output_assembler_free_record(done_recs[i]);
+            }
+          }
+        }
+      }
+    } else {
     while (cx_data_sz - index_size >= ctx->cx_data_sz / 2 &&
            !is_frame_visible) {
       uint64_t cx_time = 0;
@@ -4807,6 +5340,7 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
       ctx->pending_frame_count = 0;
     }
 
+    }
     // If no visible packet was delivered from the borrowed custom span, move
     // any pending payload back to encoder-owned storage before returning.
     if (custom_dst_base != NULL && ctx->pending_cx_data != NULL &&
@@ -4820,6 +5354,27 @@ static avm_codec_err_t encoder_encode(avm_codec_alg_priv_t *ctx,
     }
   }
 
+  // Complete the background LAP step and publish its statistics in order, and
+  // retire any asynchronous lookahead ingestion before returning to the caller.
+  if (ctx->lap_pending) {
+    char detail[256];
+    const int lap_err = lap_wait_and_commit(ctx, detail, sizeof(detail));
+    if (lap_err != 0 && res == AVM_CODEC_OK) {
+      res = (avm_codec_err_t)lap_err;
+      ctx->base.err_detail = detail[0] != '\0' ? ctx->base.err_detail : NULL;
+      if (detail[0] != '\0') {
+        snprintf(cpi->common.error.detail,
+                 sizeof(cpi->common.error.detail), "%s", detail);
+        cpi->common.error.has_detail = 1;
+        cpi->common.error.error_code = res;
+      }
+    }
+  }
+  if (cpi->lookahead != NULL && av2_lookahead_flush_ingest(cpi->lookahead) &&
+      res == AVM_CODEC_OK) {
+    res = AVM_CODEC_ERROR;
+  }
+  av2_encoder_flush_metrics(cpi);
   cpi->common.error.setjmp = 0;
   if (cpi_lap != NULL) {
     cpi_lap->common.error.setjmp = 0;

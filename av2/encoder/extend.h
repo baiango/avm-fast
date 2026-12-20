@@ -22,6 +22,10 @@ extern "C" {
 
 void av2_copy_and_extend_frame(const YV12_BUFFER_CONFIG *src,
                                YV12_BUFFER_CONFIG *dst);
+// Copy and extend a single plane of |src| into |dst|. Planes are disjoint, so
+// callers may execute the Y, U and V calls concurrently on separate lanes.
+void av2_copy_and_extend_frame_plane(const YV12_BUFFER_CONFIG *src,
+                                     YV12_BUFFER_CONFIG *dst, int plane);
 
 #ifdef __cplusplus
 }  // extern "C"

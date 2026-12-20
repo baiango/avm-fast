@@ -271,14 +271,20 @@ static AVM_INLINE int av2_lfmt_num_workers(const AV2_COMP *cpi) {
     if (cores <= 2) return 0;
     // Lend only the slots not occupied by workers already executing concurrent
     // coding phases, keeping one slot for the OS and sharing the process
-    // worker budget across encoders.
-    const int busy_workers = av2_lfmt_runnable_workers();
-    const int leased_aux = avm_worker_lfmt_active_leases();
-    int avail = cores - 1 - busy_workers - leased_aux;
-    const int budget = avm_get_thread_budget();
-    if (budget > 0 && avail > budget - 1) avail = budget - 1;
-    if (avail > 8) avail = 8;
-    n = avail;
+    // worker budget across encoders. The LAP stage runs on its own worker team
+    // concurrently with coding (R22) and uses a private, deterministic width so
+    // its filter work does not perturb the coding stage's LFMT sizing.
+    if (cpi != NULL && cpi->private_lfmt_budget) {
+      n = cores - 1;
+    } else {
+      const int busy_workers = av2_lfmt_runnable_workers();
+      const int leased_aux = avm_worker_lfmt_active_leases();
+      int avail = cores - 1 - busy_workers - leased_aux;
+      const int budget = avm_get_thread_budget();
+      if (budget > 0 && avail > budget - 1) avail = budget - 1;
+      n = avail;
+    }
+    if (n > 8) n = 8;
     n = av2_lfmt_auto_area_cap(cpi, n);
   }
   if (n <= 1) return 0;

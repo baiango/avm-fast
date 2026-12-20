@@ -43,6 +43,7 @@
 #include "av2/encoder/firstpass.h"
 #include "av2/encoder/global_motion.h"
 #include "av2/encoder/lookahead.h"
+#include "av2/encoder/frame_pipeline.h"
 #include "av2/encoder/mcomp.h"
 #include "av2/encoder/ratectrl.h"
 #include "av2/encoder/rd.h"
@@ -2057,6 +2058,14 @@ typedef struct {
   int num_workers;
 
   /*!
+   * Whether this stage participates in process-wide LFMT runnable-worker
+   * accounting. The LAP stage runs concurrently with coding on its own worker
+   * team (R22), so counting it would make the coding stage's LFMT team width
+   * depend on LAP phase timing.
+   */
+  int lfmt_tracking;
+
+  /*!
    * Number of workers created for tpl and tile/row multi-threading of encoder.
    */
   int num_enc_workers;
@@ -3558,6 +3567,19 @@ typedef struct AV2_COMP {
    * Flag indicating whether look ahead processing (LAP) is enabled.
    */
   int lap_enabled;
+  /* R21-R30 frame pipeline state. */
+  int private_lfmt_budget;
+  struct AV2SourcePrep *source_prep;
+  struct AV2TfPrefetch *tf_prefetch;
+  AV2RcLedger *rc_ledger;
+  struct AV2RecodeSpeculator *recode_speculator;
+  AV2BgQueue *metrics_queue;
+  int async_metrics;
+  int metrics_inflight;
+  int rc_ledger_slot;
+  void *pending_metrics;
+  void *pending_metrics_tail;
+  int pending_metrics_count;
   /*!
    * Indicates whether current processing stage is encode stage or LAP stage.
    */
@@ -3900,6 +3922,9 @@ void av2_init_seq_coding_tools(AV2_COMP *cpi, SequenceHeader *seq,
 int av2_receive_raw_frame(AV2_COMP *cpi, avm_enc_frame_flags_t frame_flags,
                           YV12_BUFFER_CONFIG *sd, int64_t time_stamp,
                           int64_t end_time_stamp);
+void av2_encoder_attach_source_pipeline(AV2_COMP *cpi);
+void av2_encoder_flush_metrics(AV2_COMP *cpi);
+void av2_encoder_publish_region_rows(AV2_COMP *cpi, int rows_ready);
 
 /*!\brief Encode a frame
  *

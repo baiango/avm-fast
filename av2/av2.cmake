@@ -282,6 +282,8 @@ list(
   "${AVM_ROOT}/av2/encoder/inter_cand_gate_weights.h"
   "${AVM_ROOT}/av2/encoder/level.c"
   "${AVM_ROOT}/av2/encoder/level.h"
+  "${AVM_ROOT}/av2/encoder/frame_pipeline.c"
+  "${AVM_ROOT}/av2/encoder/frame_pipeline.h"
   "${AVM_ROOT}/av2/encoder/lookahead.c"
   "${AVM_ROOT}/av2/encoder/lookahead.h"
   "${AVM_ROOT}/av2/encoder/mcomp.c"

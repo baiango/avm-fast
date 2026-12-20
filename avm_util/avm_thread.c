@@ -990,6 +990,7 @@ static int g_lfmt_active_leases = 0;
 static _Thread_local int t_lfmt_team_active = 0;
 static _Thread_local int t_lfmt_team_granted = 0;
 static _Thread_local int t_lfmt_team_unclaimed = 0;
+static _Thread_local int t_lfmt_private = 0;
 
 static int lfmt_auto_aux_capacity(void) {
   const AVxTopologyInfo *t = avm_thread_topology();
@@ -1052,11 +1053,23 @@ void avm_worker_lfmt_release_team(int count) {
 #endif
 }
 
+void avm_worker_lfmt_set_private(int enable) {
+  t_lfmt_private = enable != 0;
+}
+
+int avm_worker_lfmt_private_active(void) { return t_lfmt_private; }
+
 void avm_worker_lfmt_team_begin(int requested_aux) {
   if (t_lfmt_team_active) avm_worker_lfmt_team_end();
   if (requested_aux <= 0) {
     t_lfmt_team_active = 1;
     t_lfmt_team_granted = 0;
+    t_lfmt_team_unclaimed = 0;
+    return;
+  }
+  if (t_lfmt_private) {
+    t_lfmt_team_active = 1;
+    t_lfmt_team_granted = requested_aux;
     t_lfmt_team_unclaimed = 0;
     return;
   }
@@ -1079,6 +1092,12 @@ int avm_worker_lfmt_team_active(void) { return t_lfmt_team_active; }
 
 void avm_worker_lfmt_team_end(void) {
   if (!t_lfmt_team_active) return;
+  if (t_lfmt_private) {
+    t_lfmt_team_unclaimed = 0;
+    t_lfmt_team_granted = 0;
+    t_lfmt_team_active = 0;
+    return;
+  }
   if (t_lfmt_team_unclaimed > 0)
     avm_worker_lfmt_release_team(t_lfmt_team_unclaimed);
   t_lfmt_team_unclaimed = 0;
@@ -1765,6 +1784,12 @@ static void launch(AVxWorker *const worker) {
 void avm_worker_launch_lfmt(AVxWorker *const worker) {
   if (worker == NULL) return;
   if (g_executing_worker == worker) return;
+#if CONFIG_MULTITHREAD
+  if (t_lfmt_private) {
+    launch(worker);
+    return;
+  }
+#endif
   stats_add(&g_stats.launches, 1);
   avm_thread_trace_event(AVM_TRACE_EVENT_ENQUEUE, 0);
 #if CONFIG_MULTITHREAD

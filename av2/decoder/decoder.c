@@ -446,9 +446,15 @@ void av2_decoder_remove(AV2Decoder *pbi) {
 #endif
   for (i = 0; i < pbi->allocated_tiles; i++) {
     TileDataDec *const tile_data = pbi->tile_data + i;
+    avm_free(tile_data->owned_tile_data);
+    tile_data->owned_tile_data = NULL;
     av2_dec_row_mt_dealloc(&tile_data->dec_row_mt_sync);
   }
   avm_free(pbi->tile_data);
+  avm_free(pbi->frame_row_mt_info.ready_tiles);
+  avm_free(pbi->frame_row_mt_info.ready_in_queue);
+  pbi->frame_row_mt_info.ready_tiles = NULL;
+  pbi->frame_row_mt_info.ready_in_queue = NULL;
   avm_free(pbi->tile_workers);
 
   if (pbi->num_workers > 0) {
@@ -464,6 +470,13 @@ void av2_decoder_remove(AV2Decoder *pbi) {
 
   free_bru_info(&pbi->common);
   gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
+  if (pbi->gdf_stripe_bufs != NULL) {
+    for (int g = 0; g < pbi->gdf_num_stripe_bufs; ++g) {
+      gdf_free_stripe_buf(&pbi->gdf_stripe_bufs[g]);
+    }
+    avm_free(pbi->gdf_stripe_bufs);
+    pbi->gdf_stripe_bufs = NULL;
+  }
   avm_free(pbi->gdf_rows);
   avm_free(pbi->gdf_jobs);
   av2_dec_free_cb_buf(pbi);

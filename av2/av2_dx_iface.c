@@ -43,6 +43,29 @@
 
 #include "av2/av2_iface_common.h"
 
+#define AVM_MAX_ASYNC_DECODE_DEPTH 16
+
+typedef struct AsyncDecodeJob {
+  uint8_t *data;
+  size_t size;
+  void *user_priv;
+  avm_codec_err_t status;
+} AsyncDecodeJob;
+
+typedef struct AsyncDecodeQueue {
+#if CONFIG_MULTITHREAD
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+#endif
+  AsyncDecodeJob *jobs;
+  int cap;
+  int head;
+  int tail;
+  int count;
+  int stop;
+  avm_codec_err_t last_error;
+} AsyncDecodeQueue;
+
 struct avm_codec_alg_priv {
   avm_codec_priv_t base;
   avm_codec_dec_cfg_t cfg;
@@ -68,6 +91,11 @@ struct avm_codec_alg_priv {
   int decoder_model_check_every_rap;
   int compressed_input_started;
   int decoder_model_fatal_latched;
+
+  unsigned int async_decode_depth;
+  AsyncDecodeQueue *async_queue;
+  AVxWorker async_worker;
+  int async_worker_started;
 
   AVxWorker *frame_worker;
 
@@ -95,6 +123,9 @@ struct avm_codec_alg_priv {
   void *inspect_ctx;
 #endif
 };
+
+static avm_codec_err_t async_decode_drain(avm_codec_alg_priv_t *ctx);
+static void async_decode_stop(avm_codec_alg_priv_t *ctx);
 
 static avm_codec_err_t decoder_init(avm_codec_ctx_t *ctx) {
   // This function only allocates space for the avm_codec_alg_priv_t
@@ -132,6 +163,10 @@ static avm_codec_err_t decoder_init(avm_codec_ctx_t *ctx) {
 }
 
 static avm_codec_err_t decoder_destroy(avm_codec_alg_priv_t *ctx) {
+  if (ctx->async_queue != NULL) {
+    (void)async_decode_drain(ctx);
+    async_decode_stop(ctx);
+  }
 #if CONFIG_THROUGHPUT_ANALYSIS
   printf(
       "avg_ctx_syms : %lld\t avg_bypass_syms : %lld\t max_ctx_syms : %lld\t "
@@ -351,9 +386,10 @@ static avm_codec_err_t decoder_peek_si(const uint8_t *data, size_t data_sz,
 
 static avm_codec_err_t decoder_get_si(avm_codec_alg_priv_t *ctx,
                                       avm_codec_stream_info_t *si) {
+  const avm_codec_err_t async_res = async_decode_drain(ctx);
   memcpy(si, &ctx->si, sizeof(*si));
 
-  return AVM_CODEC_OK;
+  return async_res != AVM_CODEC_OK ? async_res : AVM_CODEC_OK;
 }
 
 static void set_error_detail(avm_codec_alg_priv_t *ctx,
@@ -367,6 +403,140 @@ static avm_codec_err_t update_error_state(
     set_error_detail(ctx, error->has_detail ? error->detail : NULL);
 
   return error->error_code;
+}
+
+static avm_codec_err_t decoder_decode_sync(avm_codec_alg_priv_t *ctx,
+                                           const uint8_t *data, size_t data_sz,
+                                           void *user_priv);
+
+static avm_codec_err_t async_decode_drain(avm_codec_alg_priv_t *ctx) {
+  AsyncDecodeQueue *const q = ctx->async_queue;
+  if (q == NULL) return AVM_CODEC_OK;
+  avm_codec_err_t err = AVM_CODEC_OK;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&q->mutex);
+  while (q->count > 0 && !q->stop) {
+    pthread_cond_wait(&q->cond, &q->mutex);
+  }
+  err = q->last_error;
+  q->last_error = AVM_CODEC_OK;
+  pthread_mutex_unlock(&q->mutex);
+#endif
+  return err;
+}
+
+static int async_decode_worker_hook(void *arg1, void *arg2) {
+  avm_codec_alg_priv_t *const ctx = (avm_codec_alg_priv_t *)arg1;
+  AsyncDecodeQueue *const q = ctx->async_queue;
+  (void)arg2;
+  for (;;) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&q->mutex);
+    while (q->count == 0 && !q->stop) {
+      pthread_cond_wait(&q->cond, &q->mutex);
+    }
+    if (q->count == 0 && q->stop) {
+      pthread_mutex_unlock(&q->mutex);
+      break;
+    }
+    AsyncDecodeJob job = q->jobs[q->head];
+    pthread_mutex_unlock(&q->mutex);
+#else
+    break;
+#endif
+    const avm_codec_err_t res = decoder_decode_sync(
+        ctx, job.data ? job.data : NULL, job.size, job.user_priv);
+    avm_free(job.data);
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&q->mutex);
+    q->jobs[q->head].data = NULL;
+    q->jobs[q->head].status = res;
+    if (res != AVM_CODEC_OK && q->last_error == AVM_CODEC_OK) {
+      q->last_error = res;
+    }
+    q->head = (q->head + 1) % q->cap;
+    q->count--;
+    pthread_cond_broadcast(&q->cond);
+    pthread_mutex_unlock(&q->mutex);
+#endif
+  }
+  return 1;
+}
+
+static INLINE int async_decode_started(const avm_codec_alg_priv_t *ctx) {
+  return ctx->async_queue != NULL;
+}
+
+static avm_codec_err_t async_decode_start(avm_codec_alg_priv_t *ctx) {
+#if CONFIG_MULTITHREAD
+  if (ctx->async_queue != NULL) return AVM_CODEC_OK;
+  const int cap = (int)ctx->async_decode_depth > AVM_MAX_ASYNC_DECODE_DEPTH
+                      ? AVM_MAX_ASYNC_DECODE_DEPTH
+                      : (int)ctx->async_decode_depth;
+  if (cap <= 0) return AVM_CODEC_OK;
+  AsyncDecodeQueue *const q =
+      (AsyncDecodeQueue *)avm_calloc(1, sizeof(*q));
+  if (q == NULL) return AVM_CODEC_MEM_ERROR;
+  q->jobs = (AsyncDecodeJob *)avm_calloc((size_t)cap, sizeof(*q->jobs));
+  if (q->jobs == NULL) {
+    avm_free(q);
+    return AVM_CODEC_MEM_ERROR;
+  }
+  if (pthread_mutex_init(&q->mutex, NULL) != 0) {
+    avm_free(q->jobs);
+    avm_free(q);
+    return AVM_CODEC_MEM_ERROR;
+  }
+  if (pthread_cond_init(&q->cond, NULL) != 0) {
+    pthread_mutex_destroy(&q->mutex);
+    avm_free(q->jobs);
+    avm_free(q);
+    return AVM_CODEC_MEM_ERROR;
+  }
+  q->cap = cap;
+  ctx->async_queue = q;
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  winterface->init(&ctx->async_worker);
+  ctx->async_worker.thread_name = "avm async decode";
+  ctx->async_worker.hook = async_decode_worker_hook;
+  ctx->async_worker.data1 = ctx;
+  if (!winterface->reset(&ctx->async_worker)) {
+    ctx->async_queue = NULL;
+    pthread_cond_destroy(&q->cond);
+    pthread_mutex_destroy(&q->mutex);
+    avm_free(q->jobs);
+    avm_free(q);
+    return AVM_CODEC_ERROR;
+  }
+  winterface->launch(&ctx->async_worker);
+  ctx->async_worker_started = 1;
+#endif
+  return AVM_CODEC_OK;
+}
+
+static void async_decode_stop(avm_codec_alg_priv_t *ctx) {
+#if CONFIG_MULTITHREAD
+  AsyncDecodeQueue *const q = ctx->async_queue;
+  if (q != NULL) {
+    pthread_mutex_lock(&q->mutex);
+    q->stop = 1;
+    pthread_cond_broadcast(&q->cond);
+    pthread_mutex_unlock(&q->mutex);
+  }
+  if (ctx->async_worker_started) {
+    const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+    winterface->end(&ctx->async_worker);
+    ctx->async_worker_started = 0;
+  }
+  if (q != NULL) {
+    for (int i = 0; i < q->cap; ++i) avm_free(q->jobs[i].data);
+    pthread_cond_destroy(&q->cond);
+    pthread_mutex_destroy(&q->mutex);
+    avm_free(q->jobs);
+    avm_free(q);
+    ctx->async_queue = NULL;
+  }
+#endif
 }
 
 static void init_buffer_callbacks(avm_codec_alg_priv_t *ctx) {
@@ -524,6 +694,10 @@ static avm_codec_err_t init_decoder(avm_codec_alg_priv_t *ctx) {
   // Initialize cm->cur_mfh_id to -1 to help detect if cm->cur_mfh_id is used
   // before being assigned a valid value.
   frame_worker_data->pbi->common.cur_mfh_id = -1;
+  if (ctx->async_decode_depth > 0) {
+    const avm_codec_err_t res_async = async_decode_start(ctx);
+    if (res_async != AVM_CODEC_OK) return res_async;
+  }
   return AVM_CODEC_OK;
 }
 
@@ -929,9 +1103,9 @@ static size_t check_frame_unit_data(struct AV2Decoder *pbi, const uint8_t *data,
 // "data" fed here is complete. From this point, all the neccessary obus are
 // present, every layers are decoded only leading frames are dropped.
 // random accessibility and validity of bitstream are not checked here.
-static avm_codec_err_t decoder_decode(avm_codec_alg_priv_t *ctx,
-                                      const uint8_t *data, size_t data_sz,
-                                      void *user_priv) {
+static avm_codec_err_t decoder_decode_sync(avm_codec_alg_priv_t *ctx,
+                                           const uint8_t *data, size_t data_sz,
+                                           void *user_priv) {
   avm_codec_err_t res = AVM_CODEC_OK;
 
 #if CONFIG_INSPECTION
@@ -1207,6 +1381,50 @@ static avm_codec_err_t decoder_decode(avm_codec_alg_priv_t *ctx,
   return res;
 }
 
+static avm_codec_err_t decoder_decode(avm_codec_alg_priv_t *ctx,
+                                      const uint8_t *data, size_t data_sz,
+                                      void *user_priv) {
+  if (ctx->async_decode_depth == 0) {
+    return decoder_decode_sync(ctx, data, data_sz, user_priv);
+  }
+  if (data == NULL && data_sz == 0 && ctx->frame_worker == NULL) {
+    return decoder_decode_sync(ctx, data, data_sz, user_priv);
+  }
+  if (!async_decode_started(ctx)) {
+    if (data == NULL || data_sz == 0) return AVM_CODEC_INVALID_PARAM;
+    const avm_codec_err_t res = init_decoder(ctx);
+    if (res != AVM_CODEC_OK) return res;
+  }
+  AsyncDecodeQueue *const q = ctx->async_queue;
+  if (q == NULL) return AVM_CODEC_MEM_ERROR;
+  uint8_t *copy = NULL;
+  if (data != NULL && data_sz > 0) {
+    copy = (uint8_t *)avm_malloc(data_sz);
+    if (copy == NULL) return AVM_CODEC_MEM_ERROR;
+    memcpy(copy, data, data_sz);
+  }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(&q->mutex);
+  while (q->count >= q->cap && !q->stop) {
+    pthread_cond_wait(&q->cond, &q->mutex);
+  }
+  if (q->stop) {
+    pthread_mutex_unlock(&q->mutex);
+    avm_free(copy);
+    return AVM_CODEC_ERROR;
+  }
+  q->jobs[q->tail].data = copy;
+  q->jobs[q->tail].size = data_sz;
+  q->jobs[q->tail].user_priv = user_priv;
+  q->jobs[q->tail].status = AVM_CODEC_OK;
+  q->tail = (q->tail + 1) % q->cap;
+  q->count++;
+  pthread_cond_broadcast(&q->cond);
+  pthread_mutex_unlock(&q->mutex);
+#endif
+  return AVM_CODEC_OK;
+}
+
 typedef struct {
   BufferPool *pool;
   avm_codec_frame_buffer_t *fb;
@@ -1298,6 +1516,13 @@ static avm_image_t *decoder_get_frame_(avm_codec_alg_priv_t *ctx,
 
   if (!iter) {
     return NULL;
+  }
+  if (ctx->async_queue != NULL) {
+    const avm_codec_err_t async_res = async_decode_drain(ctx);
+    if (async_res != AVM_CODEC_OK) {
+      ctx->need_resync = 1;
+      return NULL;
+    }
   }
 
   // To avoid having to allocate any extra storage, treat 'iter' as
@@ -2154,6 +2379,17 @@ static avm_codec_err_t ctrl_set_row_mt(avm_codec_alg_priv_t *ctx,
   return AVM_CODEC_OK;
 }
 
+static avm_codec_err_t ctrl_set_async_decode_depth(avm_codec_alg_priv_t *ctx,
+                                                   va_list args) {
+  const unsigned int depth = va_arg(args, unsigned int);
+  if (ctx->frame_worker != NULL) {
+    return AVM_CODEC_ERROR;
+  }
+  ctx->async_decode_depth =
+      depth > AVM_MAX_ASYNC_DECODE_DEPTH ? AVM_MAX_ASYNC_DECODE_DEPTH : depth;
+  return AVM_CODEC_OK;
+}
+
 static avm_codec_ctrl_fn_map_t decoder_ctrl_maps[] = {
   { AV2_COPY_REFERENCE, ctrl_copy_reference },
 
@@ -2168,6 +2404,7 @@ static avm_codec_ctrl_fn_map_t decoder_ctrl_maps[] = {
   { AV2D_SET_OUTPUT_ALL_LAYERS, ctrl_set_output_all_layers },
   { AV2_SET_INSPECTION_CALLBACK, ctrl_set_inspection_callback },
   { AV2D_SET_ROW_MT, ctrl_set_row_mt },
+  { AV2D_SET_ASYNC_DECODE_DEPTH, ctrl_set_async_decode_depth },
   { AV2D_SET_SKIP_FILM_GRAIN, ctrl_set_skip_film_grain },
   { AV2D_SET_RANDOM_ACCESS, ctrl_set_random_access },
   { AV2D_SET_BRU_OPT_MODE, ctrl_set_bru_opt_mode },

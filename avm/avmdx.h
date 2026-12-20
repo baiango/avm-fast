@@ -425,6 +425,17 @@ enum avm_dec_control_id {
    * compressed input is submitted.
    */
   AV2D_SET_DECODER_MODEL_CHECK_EVERY_RAP,
+
+  /*!\brief Codec control function to configure bounded asynchronous picture
+   * submission, unsigned int parameter.
+   *
+   * 0 disables asynchronous submission (default). A value N > 0 enables a
+   * bounded queue of N retained compressed picture submissions. The caller
+   * must set this before submitting compressed input. Ordered output is
+   * preserved; any pending submissions are drained before frame retrieval or
+   * destruction.
+   */
+  AV2D_SET_ASYNC_DECODE_DEPTH,
 };
 
 /*!\cond */
@@ -542,6 +553,9 @@ AVM_CTRL_USE_TYPE(AV2D_SET_DECODER_MODEL_CHECK_MODE,
 
 AVM_CTRL_USE_TYPE(AV2D_SET_DECODER_MODEL_CHECK_EVERY_RAP, int)
 #define AVM_CTRL_AV2D_SET_DECODER_MODEL_CHECK_EVERY_RAP
+
+AVM_CTRL_USE_TYPE(AV2D_SET_ASYNC_DECODE_DEPTH, unsigned int)
+#define AVM_CTRL_AV2D_SET_ASYNC_DECODE_DEPTH
 
 AVM_CTRL_USE_TYPE(AV2_SET_INSPECTION_CALLBACK, avm_inspect_init *)
 #define AVM_CTRL_AV2_SET_INSPECTION_CALLBACK

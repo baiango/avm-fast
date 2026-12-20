@@ -945,8 +945,9 @@ void gdf_get_job_cols(const AV2_COMMON *cm, const GdfJob *job, int *j_min,
                   tile_rect.right);
 }
 
-void gdf_filter_job(AV2_COMMON *cm, GdfStripeBuf *sb, const GdfBlockRow *rows,
-                    const GdfJob *job) {
+void gdf_filter_job_ex(AV2_COMMON *cm, GdfStripeBuf *sb,
+                       const GdfBlockRow *rows, const GdfJob *job,
+                       struct avm_internal_error_info *error_info) {
   const GdfInfo *gi = &cm->gdf_info;
   uint16_t *const rec_pnt = cm->cur_frame->buf.buffers[AVM_PLANE_Y];
   const int rec_stride = cm->cur_frame->buf.y_stride;
@@ -1044,7 +1045,7 @@ void gdf_filter_job(AV2_COMMON *cm, GdfStripeBuf *sb, const GdfBlockRow *rows,
                 AVMMIN(i_max - 1, (i_min + GDF_TEST_STRIPE_OFF)) >>
                     MI_SIZE_LOG2);
             if (cm->bru.enabled && bru_blk_skip) {
-              avm_internal_error(&cm->error, AVM_CODEC_ERROR,
+              avm_internal_error(error_info, AVM_CODEC_ERROR,
                                  "GDF on not active SB");
             }
             for (int qp_idx = qp_idx_min; qp_idx < qp_idx_max_plus_1;
@@ -1107,6 +1108,11 @@ void gdf_filter_job(AV2_COMMON *cm, GdfStripeBuf *sb, const GdfBlockRow *rows,
       }
     }
   }
+}
+
+void gdf_filter_job(AV2_COMMON *cm, GdfStripeBuf *sb, const GdfBlockRow *rows,
+                    const GdfJob *job) {
+  gdf_filter_job_ex(cm, sb, rows, job, &cm->error);
 }
 
 void gdf_filter_frame(AV2_COMMON *cm, GdfStripeBuf *sb, GdfBlockRow *rows,

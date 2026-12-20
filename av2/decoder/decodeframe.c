@@ -4225,16 +4225,9 @@ static AVM_INLINE void get_tile_buffers(
   }
 }
 
-static AVM_INLINE void set_cb_buffer(AV2Decoder *pbi, DecoderCodingBlock *dcb,
-                                     CB_BUFFER *cb_buffer_base,
-                                     const int num_planes, int mi_row,
-                                     int mi_col) {
-  AV2_COMMON *const cm = &pbi->common;
-  int mib_size_log2 = cm->mib_size_log2;
-  int stride = (cm->mi_params.mi_cols >> mib_size_log2) + 1;
-  int offset = (mi_row >> mib_size_log2) * stride + (mi_col >> mib_size_log2);
-  CB_BUFFER *cb_buffer = cb_buffer_base + offset;
-
+static AVM_INLINE void set_cb_buffer_at(DecoderCodingBlock *dcb,
+                                        CB_BUFFER *cb_buffer,
+                                        const int num_planes) {
   for (int plane = 0; plane < num_planes; ++plane) {
     dcb->dqcoeff_block[plane] = cb_buffer->dqcoeff[plane];
 #if CONFIG_INSPECTION
@@ -4254,9 +4247,28 @@ static AVM_INLINE void set_cb_buffer(AV2Decoder *pbi, DecoderCodingBlock *dcb,
   xd->color_index_map_offset[1] = 0;
 }
 
+static AVM_INLINE void set_cb_buffer(AV2Decoder *pbi, DecoderCodingBlock *dcb,
+                                     CB_BUFFER *cb_buffer_base,
+                                     const int num_planes, int mi_row,
+                                     int mi_col) {
+  AV2_COMMON *const cm = &pbi->common;
+  int mib_size_log2 = cm->mib_size_log2;
+  int stride = (cm->mi_params.mi_cols >> mib_size_log2) + 1;
+  int offset = (mi_row >> mib_size_log2) * stride + (mi_col >> mib_size_log2);
+  set_cb_buffer_at(dcb, cb_buffer_base + offset, num_planes);
+}
+
 static AVM_INLINE void decoder_alloc_tile_data(AV2Decoder *pbi,
                                                const int n_tiles) {
   AV2_COMMON *const cm = &pbi->common;
+  if (pbi->tile_data != NULL) {
+    for (int i = 0; i < pbi->allocated_tiles; i++) {
+      TileDataDec *const tile_data = pbi->tile_data + i;
+      avm_free(tile_data->owned_tile_data);
+      tile_data->owned_tile_data = NULL;
+      av2_dec_row_mt_dealloc(&tile_data->dec_row_mt_sync);
+    }
+  }
   avm_free(pbi->tile_data);
   CHECK_MEM_ERROR(cm, pbi->tile_data,
                   avm_memalign(32, n_tiles * sizeof(*pbi->tile_data)));
@@ -4279,8 +4291,14 @@ static INLINE int get_sync_range(int width) {
 
 // Allocate memory for decoder row synchronization
 static AVM_INLINE void dec_row_mt_alloc(AV2DecRowMTSync *dec_row_mt_sync,
-                                        AV2_COMMON *cm, int rows) {
+                                        AV2_COMMON *cm, int rows, int sb_cols,
+                                        int ring_rows) {
+  const int safe_cols = sb_cols > 0 ? sb_cols : 1;
+  const int safe_ring = ring_rows > 0 ? ring_rows : 1;
   dec_row_mt_sync->allocated_sb_rows = rows;
+  dec_row_mt_sync->allocated_sb_cols = sb_cols;
+  dec_row_mt_sync->row_ring_rows = safe_ring;
+  dec_row_mt_sync->abort_flag = 0;
 #if CONFIG_MULTITHREAD
   {
     int i;
@@ -4305,6 +4323,37 @@ static AVM_INLINE void dec_row_mt_alloc(AV2DecRowMTSync *dec_row_mt_sync,
 
   CHECK_MEM_ERROR(cm, dec_row_mt_sync->cur_sb_col,
                   avm_malloc(sizeof(*(dec_row_mt_sync->cur_sb_col)) * rows));
+  CHECK_MEM_ERROR(
+      cm, dec_row_mt_sync->parsed_sb_col,
+      avm_malloc(sizeof(*(dec_row_mt_sync->parsed_sb_col)) * rows));
+  CHECK_MEM_ERROR(cm, dec_row_mt_sync->parse_waiters,
+                  avm_malloc(sizeof(*(dec_row_mt_sync->parse_waiters)) * rows));
+  CHECK_MEM_ERROR(cm, dec_row_mt_sync->recon_waiters,
+                  avm_malloc(sizeof(*(dec_row_mt_sync->recon_waiters)) * rows));
+  CHECK_MEM_ERROR(
+      cm, dec_row_mt_sync->row_slot_owner,
+      avm_malloc(sizeof(*(dec_row_mt_sync->row_slot_owner)) * safe_ring));
+  CHECK_MEM_ERROR(
+      cm, dec_row_mt_sync->cb_row_buf,
+      avm_memalign(32, sizeof(*(dec_row_mt_sync->cb_row_buf)) * safe_ring *
+                           safe_cols));
+  memset(dec_row_mt_sync->cb_row_buf, 0,
+         sizeof(*(dec_row_mt_sync->cb_row_buf)) * safe_ring * safe_cols);
+  for (int i = 0; i < rows; ++i) {
+    dec_row_mt_sync->cur_sb_col[i] = -1;
+    dec_row_mt_sync->parsed_sb_col[i] = 0;
+    dec_row_mt_sync->parse_waiters[i] = 0;
+    dec_row_mt_sync->recon_waiters[i] = 0;
+  }
+  for (int i = 0; i < safe_ring; ++i) {
+    dec_row_mt_sync->row_slot_owner[i] = -1;
+  }
+  dec_row_mt_sync->cb_row_stride = safe_cols;
+  dec_row_mt_sync->mi_rows_parse_started = 0;
+  dec_row_mt_sync->mi_rows_parse_done = 0;
+  dec_row_mt_sync->mi_rows_decode_started = 0;
+  dec_row_mt_sync->mi_rows_decode_done = 0;
+  dec_row_mt_sync->num_threads_working = 0;
 
   // Set up nsync.
   dec_row_mt_sync->sync_range = get_sync_range(cm->width);
@@ -4329,6 +4378,11 @@ void av2_dec_row_mt_dealloc(AV2DecRowMTSync *dec_row_mt_sync) {
     }
 #endif  // CONFIG_MULTITHREAD
     avm_free(dec_row_mt_sync->cur_sb_col);
+    avm_free(dec_row_mt_sync->parsed_sb_col);
+    avm_free(dec_row_mt_sync->parse_waiters);
+    avm_free(dec_row_mt_sync->recon_waiters);
+    avm_free(dec_row_mt_sync->row_slot_owner);
+    avm_free(dec_row_mt_sync->cb_row_buf);
 
     // clear the structure as the source of this call may be a resize in which
     // case this call will be followed by an _alloc() which may fail.
@@ -4336,24 +4390,52 @@ void av2_dec_row_mt_dealloc(AV2DecRowMTSync *dec_row_mt_sync) {
   }
 }
 
-static INLINE void sync_read(AV2DecRowMTSync *const dec_row_mt_sync, int r,
-                             int c) {
+static INLINE int row_mt_aborted(const AV2DecRowMTSync *dec_row_mt_sync) {
+  return __atomic_load_n(&dec_row_mt_sync->abort_flag, __ATOMIC_ACQUIRE) != 0;
+}
+
+// Atomic fast path for the reconstruction dependency on the row above. The
+// consumer keeps the acquired safe prefix in *cached_safe and registers for a
+// wake only on a genuine miss. Abort is part of every wait predicate.
+static INLINE int sync_read(AV2DecRowMTSync *const dec_row_mt_sync, int r,
+                            int c, int *cached_safe) {
 #if CONFIG_MULTITHREAD
   const int nsync = dec_row_mt_sync->sync_range;
 
-  if (r && !(c & (nsync - 1))) {
+  if (r && !(c & (nsync - 1)) && *cached_safe < c) {
+    int progress =
+        __atomic_load_n(&dec_row_mt_sync->cur_sb_col[r - 1], __ATOMIC_ACQUIRE);
+    int safe = progress - nsync;
+    if (safe >= c) {
+      *cached_safe = safe;
+      return 0;
+    }
+    if (row_mt_aborted(dec_row_mt_sync)) return 1;
+
     pthread_mutex_t *const mutex = &dec_row_mt_sync->mutex_[r - 1];
     pthread_mutex_lock(mutex);
-
-    while (c > dec_row_mt_sync->cur_sb_col[r - 1] - nsync) {
+    __atomic_fetch_add(&dec_row_mt_sync->recon_waiters[r - 1], 1,
+                       __ATOMIC_SEQ_CST);
+    for (;;) {
+      progress = __atomic_load_n(&dec_row_mt_sync->cur_sb_col[r - 1],
+                                 __ATOMIC_SEQ_CST);
+      safe = progress - nsync;
+      if (safe >= c || row_mt_aborted(dec_row_mt_sync)) break;
       pthread_cond_wait(&dec_row_mt_sync->cond_[r - 1], mutex);
     }
+    __atomic_fetch_sub(&dec_row_mt_sync->recon_waiters[r - 1], 1,
+                       __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(mutex);
+    if (row_mt_aborted(dec_row_mt_sync)) return 1;
+    *cached_safe = safe;
   }
+  return 0;
 #else
   (void)dec_row_mt_sync;
   (void)r;
   (void)c;
+  (void)cached_safe;
+  return 0;
 #endif  // CONFIG_MULTITHREAD
 }
 
@@ -4372,18 +4454,75 @@ static INLINE void sync_write(AV2DecRowMTSync *const dec_row_mt_sync, int r,
   }
 
   if (sig) {
-    pthread_mutex_lock(&dec_row_mt_sync->mutex_[r]);
-
-    dec_row_mt_sync->cur_sb_col[r] = cur;
-
-    pthread_cond_signal(&dec_row_mt_sync->cond_[r]);
-    pthread_mutex_unlock(&dec_row_mt_sync->mutex_[r]);
+    __atomic_store_n(&dec_row_mt_sync->cur_sb_col[r], cur, __ATOMIC_SEQ_CST);
+    // Publish the result before checking for registered sleepers. The
+    // sequentially consistent store/fence pairs with a waiter that registers
+    // before rechecking, so either the waiter sees the progress or the writer
+    // observes the registration and wakes it.
+    if (__atomic_load_n(&dec_row_mt_sync->recon_waiters[r],
+                        __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_lock(&dec_row_mt_sync->mutex_[r]);
+      pthread_cond_broadcast(&dec_row_mt_sync->cond_[r]);
+      pthread_mutex_unlock(&dec_row_mt_sync->mutex_[r]);
+    }
   }
 #else
   (void)dec_row_mt_sync;
   (void)r;
   (void)c;
   (void)sb_cols;
+#endif  // CONFIG_MULTITHREAD
+}
+
+// Wait until the parser has published superblock columns [0, req_col) of row
+// r. The cached prefix avoids touching the atomic or condition variable while
+// the parser stays ahead of reconstruction.
+static INLINE int sync_wait_parsed_prefix(AV2DecRowMTSync *const sync, int r,
+                                          int req_col, int *cached_prefix) {
+#if CONFIG_MULTITHREAD
+  if (*cached_prefix >= req_col) return 0;
+  int parsed = __atomic_load_n(&sync->parsed_sb_col[r], __ATOMIC_ACQUIRE);
+  if (parsed >= req_col) {
+    *cached_prefix = parsed;
+    return 0;
+  }
+  if (row_mt_aborted(sync)) return 1;
+  pthread_mutex_t *const mutex = &sync->mutex_[r];
+  pthread_mutex_lock(mutex);
+  __atomic_fetch_add(&sync->parse_waiters[r], 1, __ATOMIC_SEQ_CST);
+  for (;;) {
+    parsed = __atomic_load_n(&sync->parsed_sb_col[r], __ATOMIC_SEQ_CST);
+    if (parsed >= req_col || row_mt_aborted(sync)) break;
+    pthread_cond_wait(&sync->cond_[r], mutex);
+  }
+  __atomic_fetch_sub(&sync->parse_waiters[r], 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(mutex);
+  if (row_mt_aborted(sync)) return 1;
+  *cached_prefix = parsed;
+  return 0;
+#else
+  (void)sync;
+  (void)r;
+  (void)req_col;
+  (void)cached_prefix;
+  return 0;
+#endif  // CONFIG_MULTITHREAD
+}
+
+static INLINE void sync_publish_parsed_prefix(AV2DecRowMTSync *const sync,
+                                              int r, int col) {
+#if CONFIG_MULTITHREAD
+  __atomic_store_n(&sync->parsed_sb_col[r], col, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&sync->parse_waiters[r], __ATOMIC_SEQ_CST) > 0) {
+    pthread_mutex_lock(&sync->mutex_[r]);
+    pthread_cond_broadcast(&sync->cond_[r]);
+    pthread_mutex_unlock(&sync->mutex_[r]);
+  }
+#else
+  (void)sync;
+  (void)r;
+  (void)col;
 #endif  // CONFIG_MULTITHREAD
 }
 
@@ -4394,10 +4533,16 @@ static AVM_INLINE void decode_tile_sb_row(AV2Decoder *pbi, ThreadData *const td,
   const int num_planes = av2_num_planes(cm);
   TileDataDec *const tile_data =
       pbi->tile_data + tile_info.tile_row * cm->tiles.cols + tile_info.tile_col;
+  AV2DecRowMTSync *const tile_sync = &tile_data->dec_row_mt_sync;
   const int sb_cols_in_tile = av2_get_sb_cols_in_tile(cm, tile_info);
   const int sb_row_in_tile =
       (mi_row - tile_info.mi_row_start) >> cm->mib_size_log2;
+  const int slot = sb_row_in_tile % tile_sync->row_ring_rows;
+  CB_BUFFER *const row_buf =
+      tile_sync->cb_row_buf + (size_t)slot * tile_sync->cb_row_stride;
   int sb_col_in_tile = 0;
+  int parsed_cached = 0;
+  int recon_cached = INT_MIN;
 
   av2_zero(td->dcb.xd.ref_mv_bank);
   av2_zero(td->dcb.xd.warp_param_bank);
@@ -4406,10 +4551,13 @@ static AVM_INLINE void decode_tile_sb_row(AV2Decoder *pbi, ThreadData *const td,
        mi_col += cm->mib_size, sb_col_in_tile++) {
     av2_reset_is_mi_coded_map(&td->dcb.xd, cm->mib_size);
     td->dcb.xd.sbi = av2_get_sb_info(cm, mi_row, mi_col);
-    set_cb_buffer(pbi, &td->dcb, pbi->cb_buffer_base, num_planes, mi_row,
-                  mi_col);
-
-    sync_read(&tile_data->dec_row_mt_sync, sb_row_in_tile, sb_col_in_tile);
+    if (sync_wait_parsed_prefix(tile_sync, sb_row_in_tile, sb_col_in_tile + 1,
+                                &parsed_cached) ||
+        sync_read(tile_sync, sb_row_in_tile, sb_col_in_tile, &recon_cached)) {
+      td->dcb.corrupted = 1;
+      return;
+    }
+    set_cb_buffer_at(&td->dcb, &row_buf[sb_col_in_tile], num_planes);
 
     DecoderCodingBlock *const dcb = &td->dcb;
     MACROBLOCKD *const xd = &dcb->xd;
@@ -4419,9 +4567,9 @@ static AVM_INLINE void decode_tile_sb_row(AV2Decoder *pbi, ThreadData *const td,
     // Decoding of the super-block
     decode_partition_sb(pbi, td, mi_row, mi_col, td->bit_reader, cm->sb_size,
                         0x2);
+    if (td->dcb.corrupted) return;
 
-    sync_write(&tile_data->dec_row_mt_sync, sb_row_in_tile, sb_col_in_tile,
-               sb_cols_in_tile);
+    sync_write(tile_sync, sb_row_in_tile, sb_col_in_tile, sb_cols_in_tile);
   }
 }
 
@@ -4732,7 +4880,10 @@ static AVM_INLINE void tile_worker_hook_init(
   MACROBLOCKD *const xd = &td->dcb.xd;
   av2_tile_init(&xd->tile, cm, tile_row, tile_col);
   xd->current_base_qindex = cm->quant_params.base_qindex;
-  setup_bool_decoder(tile_buffer->data, thread_data->data_end,
+  // The tile payload span itself bounds this tile. This keeps setup valid
+  // after the persistent worker team spans several tile groups whose OBU
+  // payload ends differ.
+  setup_bool_decoder(tile_buffer->data, tile_buffer->data + tile_buffer->size,
                      tile_buffer->size, &thread_data->error_info,
                      td->bit_reader, allow_update_cdf);
   td->bit_reader->count_frame_symbols = pbi->decoder_model_verifier != NULL;
@@ -4806,154 +4957,158 @@ static int tile_worker_hook(void *arg1, void *arg2) {
 }
 
 static INLINE int get_max_row_mt_workers_per_tile(AV2_COMMON *cm,
-                                                  TileInfo tile) {
-  // NOTE: Currently value of max workers is calculated based
-  // on the parse and decode time. As per the theoretical estimate
-  // when percentage of parse time is equal to percentage of decode
-  // time, number of workers needed to parse + decode a tile can not
-  // exceed more than 2.
-  // TODO(any): Modify this value if parsing is optimized in future.
-  int sb_rows = av2_get_sb_rows_in_tile(cm, tile);
-  int max_workers =
-      sb_rows == 1 ? AVM_MIN_THREADS_PER_TILE : AVM_MAX_THREADS_PER_TILE;
-  return max_workers;
+                                                  TileInfo tile,
+                                                  int max_threads) {
+  // Estimate useful reconstruction concurrency from the active geometry.
+  // A tile wavefront advances diagonally, so at most sb_cols + 1 rows can be
+  // productive concurrently; a single row tile still supports one parser and
+  // one reconstructor via superblock-prefix publication. Allow deeper
+  // reconstruction when rows and columns can support it instead of the old
+  // fixed ceiling of two workers per tile.
+  const int sb_rows = av2_get_sb_rows_in_tile(cm, tile);
+  const int sb_cols = av2_get_sb_cols_in_tile(cm, tile);
+  int wavefront;
+  if (sb_rows <= 1) {
+    wavefront = 2;
+  } else {
+    wavefront = AVMMIN(sb_rows + 1, sb_cols + 1);
+    if (wavefront < 2) wavefront = 2;
+  }
+  if (wavefront > max_threads) wavefront = max_threads;
+  if (wavefront < 1) wavefront = 1;
+  return wavefront;
 }
 
-// The caller must hold pbi->row_mt_mutex_ when calling this function.
-// Returns 1 if either the next job is stored in *next_job_info or 1 is stored
-// in *end_of_frame.
-// NOTE: The caller waits on pbi->row_mt_cond_ if this function returns 0.
-// The return value of this function depends on the following variables:
-// - frame_row_mt_info->mi_rows_parse_done
-// - frame_row_mt_info->mi_rows_decode_started
-// - frame_row_mt_info->row_mt_exit
-// Therefore we may need to signal or broadcast pbi->row_mt_cond_ if any of
-// these variables is modified.
-static int get_next_job_info(AV2Decoder *const pbi,
-                             AV2DecRowMTJobInfo *next_job_info,
-                             int *end_of_frame) {
-  AV2_COMMON *cm = &pbi->common;
-  TileDataDec *tile_data;
-  AV2DecRowMTSync *dec_row_mt_sync;
-  AV2DecRowMTInfo *frame_row_mt_info = &pbi->frame_row_mt_info;
-  TileInfo tile_info;
-  const int tile_rows_start = frame_row_mt_info->tile_rows_start;
-  const int tile_rows_end = frame_row_mt_info->tile_rows_end;
-  const int tile_cols_start = frame_row_mt_info->tile_cols_start;
-  const int tile_cols_end = frame_row_mt_info->tile_cols_end;
-  const int start_tile = frame_row_mt_info->start_tile;
-  const int end_tile = frame_row_mt_info->end_tile;
+static INLINE int row_mt_tile_decode_eligible_locked(
+    AV2Decoder *const pbi, int tile_idx) {
+  AV2_COMMON *const cm = &pbi->common;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  TileDataDec *const tile_data = pbi->tile_data + tile_idx;
+  AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+  if (fi->row_mt_exit || sync->abort_flag) return 0;
+  if (sync->mi_rows_decode_started >= sync->mi_rows_parse_started) return 0;
+  if (sync->mi_rows_decode_started >= sync->mi_rows) return 0;
+  const int max_threads = AVMMIN(pbi->max_threads, fi->num_workers);
+  const int limit = get_max_row_mt_workers_per_tile(cm, tile_data->tile_info,
+                                                    max_threads);
+  return sync->num_threads_working < limit;
+}
+
+static INLINE void row_mt_enqueue_ready_locked(AV2Decoder *const pbi,
+                                               int tile_idx) {
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  if (tile_idx < 0 || tile_idx >= pbi->allocated_tiles ||
+      fi->ready_cap <= 0 || fi->ready_in_queue == NULL) {
+    return;
+  }
+  if (fi->ready_in_queue[tile_idx]) return;
+  if (fi->ready_count >= fi->ready_cap) return;
+  fi->ready_in_queue[tile_idx] = 1;
+  fi->ready_tiles[fi->ready_tail] = tile_idx;
+  fi->ready_tail = (fi->ready_tail + 1) % fi->ready_cap;
+  fi->ready_count++;
+}
+
+static INLINE void row_mt_enqueue_ready_if_eligible_locked(
+    AV2Decoder *const pbi, int tile_idx) {
+  if (row_mt_tile_decode_eligible_locked(pbi, tile_idx)) {
+    row_mt_enqueue_ready_locked(pbi, tile_idx);
+  }
+}
+
+static INLINE int row_mt_try_claim_decode_locked(
+    AV2Decoder *const pbi, AV2DecRowMTJobInfo *job, int *tile_idx_out) {
+  AV2_COMMON *const cm = &pbi->common;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
   const int sb_mi_size = mi_size_wide[cm->sb_size];
-  int num_mis_to_decode, num_threads_working;
-  int num_mis_waiting_for_decode;
-  int min_threads_working = INT_MAX;
-  int max_mis_to_decode = 0;
-  int tile_row_idx, tile_col_idx;
-  int tile_row = -1;
-  int tile_col = -1;
-
-  memset(next_job_info, 0, sizeof(*next_job_info));
-
-  // Frame decode is completed or error is encountered.
-  *end_of_frame = (frame_row_mt_info->mi_rows_decode_started ==
-                   frame_row_mt_info->mi_rows_to_decode) ||
-                  (frame_row_mt_info->row_mt_exit == 1);
-  if (*end_of_frame) {
+  while (fi->ready_count > 0) {
+    const int tile_idx = fi->ready_tiles[fi->ready_head];
+    fi->ready_head = (fi->ready_head + 1) % fi->ready_cap;
+    fi->ready_count--;
+    fi->ready_in_queue[tile_idx] = 0;
+    if (!row_mt_tile_decode_eligible_locked(pbi, tile_idx)) continue;
+    TileDataDec *const tile_data = pbi->tile_data + tile_idx;
+    AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+    TileInfo tile_info = tile_data->tile_info;
+    job->tile_row = tile_info.tile_row;
+    job->tile_col = tile_info.tile_col;
+    job->mi_row = tile_info.mi_row_start + sync->mi_rows_decode_started;
+    sync->num_threads_working++;
+    sync->mi_rows_decode_started += sb_mi_size;
+    fi->mi_rows_decode_started += sb_mi_size;
+    *tile_idx_out = tile_idx;
+    // Keep the tile queued when more rows are already eligible.
+    row_mt_enqueue_ready_if_eligible_locked(pbi, tile_idx);
     return 1;
   }
-
-  // Decoding cannot start as bit-stream parsing is not complete.
-  assert(frame_row_mt_info->mi_rows_parse_done >=
-         frame_row_mt_info->mi_rows_decode_started);
-  if (frame_row_mt_info->mi_rows_parse_done ==
-      frame_row_mt_info->mi_rows_decode_started)
-    return 0;
-
-  // Choose the tile to decode.
-  for (tile_row_idx = tile_rows_start; tile_row_idx < tile_rows_end;
-       ++tile_row_idx) {
-    for (tile_col_idx = tile_cols_start; tile_col_idx < tile_cols_end;
-         ++tile_col_idx) {
-      if (tile_row_idx * cm->tiles.cols + tile_col_idx < start_tile ||
-          tile_row_idx * cm->tiles.cols + tile_col_idx > end_tile)
-        continue;
-
-      tile_data = pbi->tile_data + tile_row_idx * cm->tiles.cols + tile_col_idx;
-      dec_row_mt_sync = &tile_data->dec_row_mt_sync;
-
-      num_threads_working = dec_row_mt_sync->num_threads_working;
-      num_mis_waiting_for_decode = (dec_row_mt_sync->mi_rows_parse_done -
-                                    dec_row_mt_sync->mi_rows_decode_started) *
-                                   dec_row_mt_sync->mi_cols;
-      num_mis_to_decode =
-          (dec_row_mt_sync->mi_rows - dec_row_mt_sync->mi_rows_decode_started) *
-          dec_row_mt_sync->mi_cols;
-
-      assert(num_mis_to_decode >= num_mis_waiting_for_decode);
-
-      // Pick the tile which has minimum number of threads working on it.
-      if (num_mis_waiting_for_decode > 0) {
-        if (num_threads_working < min_threads_working) {
-          min_threads_working = num_threads_working;
-          max_mis_to_decode = 0;
-        }
-        if (num_threads_working == min_threads_working &&
-            num_mis_to_decode > max_mis_to_decode &&
-            num_threads_working <
-                get_max_row_mt_workers_per_tile(cm, tile_data->tile_info)) {
-          max_mis_to_decode = num_mis_to_decode;
-          tile_row = tile_row_idx;
-          tile_col = tile_col_idx;
-        }
-      }
-    }
-  }
-  // No job found to process
-  if (tile_row == -1 || tile_col == -1) return 0;
-
-  tile_data = pbi->tile_data + tile_row * cm->tiles.cols + tile_col;
-  tile_info = tile_data->tile_info;
-  dec_row_mt_sync = &tile_data->dec_row_mt_sync;
-
-  next_job_info->tile_row = tile_row;
-  next_job_info->tile_col = tile_col;
-  next_job_info->mi_row =
-      dec_row_mt_sync->mi_rows_decode_started + tile_info.mi_row_start;
-
-  dec_row_mt_sync->num_threads_working++;
-  dec_row_mt_sync->mi_rows_decode_started += sb_mi_size;
-  frame_row_mt_info->mi_rows_decode_started += sb_mi_size;
-  assert(frame_row_mt_info->mi_rows_parse_done >=
-         frame_row_mt_info->mi_rows_decode_started);
-#if CONFIG_MULTITHREAD
-  if (frame_row_mt_info->mi_rows_decode_started ==
-      frame_row_mt_info->mi_rows_to_decode) {
-    pthread_cond_broadcast(pbi->row_mt_cond_);
-  }
-#endif
-
-  return 1;
+  return 0;
 }
 
-static INLINE void signal_parse_sb_row_done(AV2Decoder *const pbi,
-                                            TileDataDec *const tile_data,
-                                            const int sb_mi_size) {
-  AV2DecRowMTInfo *frame_row_mt_info = &pbi->frame_row_mt_info;
+static INLINE void row_mt_mark_parse_row_started(AV2Decoder *const pbi,
+                                                 TileDataDec *tile_data,
+                                                 const int sb_mi_size) {
+  AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  const int tile_idx = (int)(tile_data - pbi->tile_data);
 #if CONFIG_MULTITHREAD
   pthread_mutex_lock(pbi->row_mt_mutex_);
 #endif
-  assert(frame_row_mt_info->mi_rows_parse_done >=
-         frame_row_mt_info->mi_rows_decode_started);
-  tile_data->dec_row_mt_sync.mi_rows_parse_done += sb_mi_size;
-  frame_row_mt_info->mi_rows_parse_done += sb_mi_size;
+  sync->mi_rows_parse_started += sb_mi_size;
+  fi->mi_rows_parse_started += sb_mi_size;
+  row_mt_enqueue_ready_if_eligible_locked(pbi, tile_idx);
 #if CONFIG_MULTITHREAD
-  // A new decode job is available. Wake up one worker thread to handle the
-  // new decode job.
-  // NOTE: This assumes we bump mi_rows_parse_done and mi_rows_decode_started
-  // by the same increment (sb_mi_size).
-  pthread_cond_signal(pbi->row_mt_cond_);
+  pthread_cond_broadcast(pbi->row_mt_cond_);
   pthread_mutex_unlock(pbi->row_mt_mutex_);
 #endif
+}
+
+static INLINE void row_mt_check_tile_row_done_locked(AV2Decoder *const pbi,
+                                                     int tile_row);
+
+static INLINE void row_mt_signal_parse_row_done(AV2Decoder *const pbi,
+                                                TileDataDec *tile_data,
+                                                const int sb_mi_size) {
+  AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  const int tile_idx = (int)(tile_data - pbi->tile_data);
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(pbi->row_mt_mutex_);
+#endif
+  sync->mi_rows_parse_done += sb_mi_size;
+  fi->mi_rows_parse_done_frame += sb_mi_size;
+  row_mt_enqueue_ready_if_eligible_locked(pbi, tile_idx);
+  row_mt_check_tile_row_done_locked(pbi, tile_data->tile_info.tile_row);
+#if CONFIG_MULTITHREAD
+  pthread_cond_broadcast(pbi->row_mt_cond_);
+  pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+}
+
+static INLINE int row_mt_acquire_row_slot(AV2Decoder *const pbi,
+                                          TileDataDec *const tile_data,
+                                          const int sb_row) {
+  AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  const int slot = sb_row % sync->row_ring_rows;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(pbi->row_mt_mutex_);
+#endif
+  while (sync->row_slot_owner[slot] != -1 && !fi->row_mt_exit) {
+#if CONFIG_MULTITHREAD
+    pthread_cond_wait(pbi->row_mt_cond_, pbi->row_mt_mutex_);
+#endif
+  }
+  if (fi->row_mt_exit) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+    return 1;
+  }
+  sync->row_slot_owner[slot] = sb_row;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+  return 0;
 }
 
 // This function is very similar to decode_tile(). It would be good to figure
@@ -4965,8 +5120,10 @@ static AVM_INLINE void parse_tile_row_mt(AV2Decoder *pbi, ThreadData *const td,
   const int num_planes = av2_num_planes(cm);
   TileInfo tile_info = tile_data->tile_info;
   int tile_row = tile_info.tile_row;
+  AV2DecRowMTSync *const tile_sync = &tile_data->dec_row_mt_sync;
   DecoderCodingBlock *const dcb = &td->dcb;
   MACROBLOCKD *const xd = &dcb->xd;
+  int sb_row = 0;
 
   av2_zero_above_context(cm, xd, tile_info.mi_col_start, tile_info.mi_col_end,
                          tile_row);
@@ -4979,18 +5136,25 @@ static AVM_INLINE void parse_tile_row_mt(AV2Decoder *pbi, ThreadData *const td,
       xd->tile.tile_active_mode = 0;
   }
   for (int mi_row = tile_info.mi_row_start; mi_row < tile_info.mi_row_end;
-       mi_row += cm->mib_size) {
+       mi_row += cm->mib_size, ++sb_row) {
+    if (row_mt_acquire_row_slot(pbi, tile_data, sb_row)) {
+      avm_merge_corrupted_flag(&dcb->corrupted, 1);
+      return;
+    }
     av2_zero_left_context(xd);
     av2_zero(xd->ref_mv_bank);
-
     av2_zero(xd->warp_param_bank);
 
+    const int slot = sb_row % tile_sync->row_ring_rows;
+    CB_BUFFER *const row_buf =
+        tile_sync->cb_row_buf + (size_t)slot * tile_sync->cb_row_stride;
+    int sb_col = 0;
     for (int mi_col = tile_info.mi_col_start; mi_col < tile_info.mi_col_end;
-         mi_col += cm->mib_size) {
+         mi_col += cm->mib_size, ++sb_col) {
       av2_reset_is_mi_coded_map(xd, cm->mib_size);
       BruActiveMode sb_active_mode = BRU_ACTIVE_SB;
       av2_set_sb_info(cm, xd, mi_row, mi_col, sb_active_mode);
-      set_cb_buffer(pbi, dcb, pbi->cb_buffer_base, num_planes, mi_row, mi_col);
+      set_cb_buffer_at(dcb, &row_buf[sb_col], num_planes);
       av2_reset_refmv_bank(cm, xd, &tile_info, mi_row, mi_col);
 
       // Bit-stream parsing of the superblock
@@ -5000,8 +5164,14 @@ static AVM_INLINE void parse_tile_row_mt(AV2Decoder *pbi, ThreadData *const td,
         avm_merge_corrupted_flag(&dcb->corrupted, 1);
         return;
       }
+      // Publish the parsed superblock prefix with release semantics so
+      // reconstruction can start while the rest of the row is parsed.
+      sync_publish_parsed_prefix(tile_sync, sb_row, sb_col + 1);
+      if (sb_col == 0) {
+        row_mt_mark_parse_row_started(pbi, tile_data, sb_mi_size);
+      }
     }
-    signal_parse_sb_row_done(pbi, tile_data, sb_mi_size);
+    row_mt_signal_parse_row_done(pbi, tile_data, sb_mi_size);
   }
 
   int corrupted =
@@ -5011,90 +5181,181 @@ static AVM_INLINE void parse_tile_row_mt(AV2Decoder *pbi, ThreadData *const td,
   avm_merge_corrupted_flag(&dcb->corrupted, corrupted);
 }
 
-static int row_mt_worker_hook(void *arg1, void *arg2) {
-  DecWorkerData *const thread_data = (DecWorkerData *)arg1;
-  AV2Decoder *const pbi = (AV2Decoder *)arg2;
-  AV2_COMMON *cm = &pbi->common;
-  ThreadData *const td = thread_data->td;
-  uint8_t allow_update_cdf;
-  AV2DecRowMTInfo *frame_row_mt_info = &pbi->frame_row_mt_info;
-  td->dcb.corrupted = 0;
+static INLINE void row_mt_abort_locked(AV2Decoder *const pbi) {
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  fi->row_mt_exit = 1;
+#if CONFIG_MULTITHREAD
+  for (int i = 0; i < pbi->allocated_tiles; ++i) {
+    TileDataDec *const tile_data = pbi->tile_data + i;
+    AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+    __atomic_store_n(&sync->abort_flag, 1, __ATOMIC_RELEASE);
+    if (sync->allocated_sb_rows <= 0 || sync->mutex_ == NULL) continue;
+    for (int r = 0; r < sync->allocated_sb_rows; ++r) {
+      pthread_mutex_lock(&sync->mutex_[r]);
+      pthread_cond_broadcast(&sync->cond_[r]);
+      pthread_mutex_unlock(&sync->mutex_[r]);
+    }
+  }
+  pthread_cond_broadcast(pbi->row_mt_cond_);
+#endif
+}
 
+static int row_mt_run_parse_job(AV2Decoder *pbi, DecWorkerData *thread_data,
+                                const TileJobsDec *job,
+                                uint8_t allow_update_cdf) {
+  ThreadData *const td = thread_data->td;
+  td->dcb.corrupted = 0;
   // The jmp_buf is valid only for the duration of the function that calls
-  // setjmp(). Therefore, this function must reset the 'setjmp' field to 0
-  // before it returns.
+  // setjmp(). Reset setjmp before returning.
   if (setjmp(thread_data->error_info.jmp)) {
     thread_data->error_info.setjmp = 0;
-    thread_data->td->dcb.corrupted = 1;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(pbi->row_mt_mutex_);
-#endif
-    frame_row_mt_info->row_mt_exit = 1;
-#if CONFIG_MULTITHREAD
-    pthread_cond_broadcast(pbi->row_mt_cond_);
-    pthread_mutex_unlock(pbi->row_mt_mutex_);
-#endif
+    td->dcb.corrupted = 1;
     return 0;
   }
   thread_data->error_info.setjmp = 1;
-
-  allow_update_cdf = !cm->features.disable_cdf_update;
-
   set_decode_func_pointers(td, 0x1);
+  tile_worker_hook_init(pbi, thread_data, job->tile_buffer, job->tile_data,
+                        allow_update_cdf);
+  parse_tile_row_mt(pbi, td, job->tile_data);
+  thread_data->error_info.setjmp = 0;
+  return !td->dcb.corrupted;
+}
 
-  assert(cm->tiles.cols > 0);
-  while (!td->dcb.corrupted) {
-    TileJobsDec *cur_job_info = get_dec_job_info(&pbi->tile_mt_info);
-
-    if (cur_job_info != NULL) {
-      const TileBufferDec *const tile_buffer = cur_job_info->tile_buffer;
-      TileDataDec *const tile_data = cur_job_info->tile_data;
-      tile_worker_hook_init(pbi, thread_data, tile_buffer, tile_data,
-                            allow_update_cdf);
-#if CONFIG_MULTITHREAD
-      pthread_mutex_lock(pbi->row_mt_mutex_);
-#endif
-      tile_data->dec_row_mt_sync.num_threads_working++;
-#if CONFIG_MULTITHREAD
-      pthread_mutex_unlock(pbi->row_mt_mutex_);
-#endif
-      // decode tile
-      parse_tile_row_mt(pbi, td, tile_data);
-#if CONFIG_MULTITHREAD
-      pthread_mutex_lock(pbi->row_mt_mutex_);
-#endif
-      tile_data->dec_row_mt_sync.num_threads_working--;
-#if CONFIG_MULTITHREAD
-      pthread_mutex_unlock(pbi->row_mt_mutex_);
-#endif
-    } else {
-      break;
-    }
-  }
-
-  if (td->dcb.corrupted) {
+static int row_mt_run_decode_job(AV2Decoder *pbi, DecWorkerData *thread_data,
+                                 const AV2DecRowMTJobInfo *job) {
+  ThreadData *const td = thread_data->td;
+  AV2_COMMON *const cm = &pbi->common;
+  TileDataDec *const tile_data =
+      pbi->tile_data + job->tile_row * cm->tiles.cols + job->tile_col;
+  td->dcb.corrupted = 0;
+  if (setjmp(thread_data->error_info.jmp)) {
     thread_data->error_info.setjmp = 0;
-#if CONFIG_MULTITHREAD
-    pthread_mutex_lock(pbi->row_mt_mutex_);
-#endif
-    frame_row_mt_info->row_mt_exit = 1;
-#if CONFIG_MULTITHREAD
-    pthread_cond_broadcast(pbi->row_mt_cond_);
-    pthread_mutex_unlock(pbi->row_mt_mutex_);
-#endif
+    td->dcb.corrupted = 1;
     return 0;
   }
-
+  thread_data->error_info.setjmp = 1;
   set_decode_func_pointers(td, 0x2);
+  av2_tile_init(&td->dcb.xd.tile, cm, job->tile_row, job->tile_col);
+  av2_init_macroblockd(cm, &td->dcb.xd);
+  td->dcb.xd.error_info = &thread_data->error_info;
+  td->dcb.xd.tile_ctx = &tile_data->tctx;
+  td->dcb.xd.tile.tile_active_mode = 1;
+  if (cm->bru.enabled && (cm->tiles.cols * cm->tiles.rows > 1)) {
+    td->dcb.xd.tile.tile_active_mode = tile_data->tile_info.tile_active_mode;
+  }
+  decode_tile_sb_row(pbi, td, tile_data->tile_info, job->mi_row);
+  thread_data->error_info.setjmp = 0;
+  return !td->dcb.corrupted;
+}
 
-  while (1) {
-    AV2DecRowMTJobInfo next_job_info;
-    int end_of_frame = 0;
+static int row_mt_run_filter_job(AV2Decoder *pbi, DecWorkerData *thread_data,
+                                 const int tile_row) {
+  ThreadData *const td = thread_data->td;
+  AV2_COMMON *const cm = &pbi->common;
+  const int num_planes = av2_num_planes(cm);
+  const int row_start = cm->tiles.row_start_sb[tile_row] << cm->mib_size_log2;
+  const int row_end = (tile_row + 1 < cm->tiles.rows)
+                          ? (cm->tiles.row_start_sb[tile_row + 1]
+                             << cm->mib_size_log2)
+                          : cm->mi_params.mi_rows;
+  td->dcb.xd.error_info = &thread_data->error_info;
+  if (setjmp(thread_data->error_info.jmp)) {
+    thread_data->error_info.setjmp = 0;
+    td->dcb.corrupted = 1;
+    return 0;
+  }
+  thread_data->error_info.setjmp = 1;
+  av2_loop_filter_frame_rows(&cm->cur_frame->buf, cm, &td->dcb.xd, row_start,
+                             row_end, 0, num_planes);
+  thread_data->error_info.setjmp = 0;
+  return 1;
+}
+
+static int row_mt_worker_hook(void *arg1, void *arg2) {
+  DecWorkerData *const thread_data = (DecWorkerData *)arg1;
+  AV2Decoder *const pbi = (AV2Decoder *)arg2;
+  AV2_COMMON *const cm = &pbi->common;
+  ThreadData *const td = thread_data->td;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  const uint8_t allow_update_cdf = !cm->features.disable_cdf_update;
+  const int sb_mi_size = mi_size_wide[cm->sb_size];
+  td->dcb.corrupted = 0;
+
+  for (;;) {
+    int exit_worker = 0;
+    int do_parse = 0;
+    int do_decode = 0;
+    int do_filter = 0;
+    int filter_row = 0;
+    TileJobsDec parse_job = { NULL, NULL };
+    AV2DecRowMTJobInfo dec_job = { 0, 0, 0 };
+    int dec_tile_idx = -1;
 
 #if CONFIG_MULTITHREAD
     pthread_mutex_lock(pbi->row_mt_mutex_);
 #endif
-    while (!get_next_job_info(pbi, &next_job_info, &end_of_frame)) {
+    for (;;) {
+      if (fi->row_mt_exit || !fi->frame_active) {
+        exit_worker = 1;
+        break;
+      }
+      if (fi->all_tiles_enqueued &&
+          fi->mi_rows_decode_done == fi->mi_rows_to_decode &&
+          fi->mi_rows_parse_done_frame == fi->mi_rows_to_decode &&
+          fi->active_parsers == 0 && fi->active_decoders == 0 &&
+          (!fi->deblock_overlap ||
+           (fi->filter_tile_row_next >= cm->tiles.rows &&
+            fi->filter_active == 0))) {
+        exit_worker = 1;
+        break;
+      }
+      if (fi->deblock_overlap && !fi->filter_active &&
+          fi->filter_tile_row_next < cm->tiles.rows &&
+          fi->tile_row_decode_done[fi->filter_tile_row_next]) {
+        do_filter = 1;
+        filter_row = fi->filter_tile_row_next;
+        fi->filter_active = 1;
+        break;
+      }
+      const int parse_left =
+          pbi->tile_mt_info.jobs_dequeued < pbi->tile_mt_info.jobs_enqueued;
+      const int max_parsers = fi->num_workers > 1 ? fi->num_workers - 1 : 1;
+      const int can_parse = parse_left && fi->active_parsers < max_parsers;
+      const int backlog_rows =
+          (fi->mi_rows_parse_started - fi->mi_rows_decode_started) / sb_mi_size;
+      int prefer_parse = 0;
+      if (can_parse) {
+        if (fi->active_parsers == 0) {
+          prefer_parse = 1;
+        } else if (fi->ready_count == 0) {
+          prefer_parse = 1;
+        } else if (backlog_rows * 2 <= fi->num_workers) {
+          prefer_parse = 1;
+        } else if (fi->active_decoders >= fi->num_workers - 1) {
+          prefer_parse = 1;
+        }
+      }
+      if (prefer_parse) {
+        parse_job = pbi->tile_mt_info.job_queue[pbi->tile_mt_info.jobs_dequeued++];
+        fi->active_parsers++;
+        do_parse = 1;
+        break;
+      }
+      if (fi->ready_count > 0 &&
+          row_mt_try_claim_decode_locked(pbi, &dec_job, &dec_tile_idx)) {
+        fi->active_decoders++;
+        do_decode = 1;
+        break;
+      }
+      if (can_parse) {
+        parse_job = pbi->tile_mt_info.job_queue[pbi->tile_mt_info.jobs_dequeued++];
+        fi->active_parsers++;
+        do_parse = 1;
+        break;
+      }
+      // A parser lane is reserved while tile parse jobs remain, or all work is
+      // temporarily waiting on dependencies. Sleep until an event publishes
+      // more work; completion and abort are separate predicates.
 #if CONFIG_MULTITHREAD
       pthread_cond_wait(pbi->row_mt_cond_, pbi->row_mt_mutex_);
 #endif
@@ -5103,34 +5364,80 @@ static int row_mt_worker_hook(void *arg1, void *arg2) {
     pthread_mutex_unlock(pbi->row_mt_mutex_);
 #endif
 
-    if (end_of_frame) break;
+    if (exit_worker) break;
 
-    int tile_row = next_job_info.tile_row;
-    int tile_col = next_job_info.tile_col;
-    int mi_row = next_job_info.mi_row;
-
-    TileDataDec *tile_data =
-        pbi->tile_data + tile_row * cm->tiles.cols + tile_col;
-    AV2DecRowMTSync *dec_row_mt_sync = &tile_data->dec_row_mt_sync;
-    TileInfo tile_info = tile_data->tile_info;
-
-    av2_tile_init(&td->dcb.xd.tile, cm, tile_row, tile_col);
-    av2_init_macroblockd(cm, &td->dcb.xd);
-    td->dcb.xd.error_info = &thread_data->error_info;
-
-    td->dcb.xd.tile.tile_active_mode = 1;
-    if (cm->bru.enabled && (cm->tiles.cols * cm->tiles.rows > 1)) {
-      td->dcb.xd.tile.tile_active_mode = tile_data->tile_info.tile_active_mode;
+    if (do_filter) {
+      const int ok = row_mt_run_filter_job(pbi, thread_data, filter_row);
+#if CONFIG_MULTITHREAD
+      pthread_mutex_lock(pbi->row_mt_mutex_);
+#endif
+      fi->filter_active = 0;
+      if (ok) {
+        fi->filter_tile_row_next++;
+      } else {
+        td->dcb.corrupted = 1;
+        row_mt_abort_locked(pbi);
+      }
+#if CONFIG_MULTITHREAD
+      pthread_cond_broadcast(pbi->row_mt_cond_);
+      pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+      if (!ok) break;
+      continue;
     }
-    decode_tile_sb_row(pbi, td, tile_info, mi_row);
 
+    if (do_parse) {
+      const int ok =
+          row_mt_run_parse_job(pbi, thread_data, &parse_job, allow_update_cdf);
 #if CONFIG_MULTITHREAD
-    pthread_mutex_lock(pbi->row_mt_mutex_);
+      pthread_mutex_lock(pbi->row_mt_mutex_);
 #endif
-    dec_row_mt_sync->num_threads_working--;
+      fi->active_parsers--;
+      if (!ok) {
+        td->dcb.corrupted = 1;
+        row_mt_abort_locked(pbi);
+      }
 #if CONFIG_MULTITHREAD
-    pthread_mutex_unlock(pbi->row_mt_mutex_);
+      pthread_cond_broadcast(pbi->row_mt_cond_);
+      pthread_mutex_unlock(pbi->row_mt_mutex_);
 #endif
+      if (!ok) break;
+      continue;
+    }
+
+    if (do_decode) {
+      const int ok = row_mt_run_decode_job(pbi, thread_data, &dec_job);
+      TileDataDec *const tile_data = pbi->tile_data + dec_tile_idx;
+      AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+      const int sb_row =
+          (dec_job.mi_row - tile_data->tile_info.mi_row_start) >>
+          cm->mib_size_log2;
+      const int slot = sb_row % sync->row_ring_rows;
+#if CONFIG_MULTITHREAD
+      pthread_mutex_lock(pbi->row_mt_mutex_);
+#endif
+      fi->active_decoders--;
+      sync->num_threads_working--;
+      sync->mi_rows_decode_done += sb_mi_size;
+      fi->mi_rows_decode_done += sb_mi_size;
+      if (slot >= 0 && slot < sync->row_ring_rows &&
+          sync->row_slot_owner[slot] == sb_row) {
+        sync->row_slot_owner[slot] = -1;
+      }
+      if (!ok) {
+        td->dcb.corrupted = 1;
+        row_mt_abort_locked(pbi);
+      } else {
+        row_mt_check_tile_row_done_locked(pbi, tile_data->tile_info.tile_row);
+        row_mt_enqueue_ready_if_eligible_locked(pbi, dec_tile_idx);
+      }
+#if CONFIG_MULTITHREAD
+      pthread_cond_broadcast(pbi->row_mt_cond_);
+      pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+      if (!ok) break;
+      continue;
+    }
   }
   thread_data->error_info.setjmp = 0;
   return !td->dcb.corrupted;
@@ -5453,82 +5760,214 @@ static const uint8_t *decode_tiles_mt(AV2Decoder *pbi, const uint8_t *data,
   return avm_reader_find_end(&tile_data->bit_reader);
 }
 
-static AVM_INLINE void dec_alloc_cb_buf(AV2Decoder *pbi) {
-  AV2_COMMON *const cm = &pbi->common;
-  int size = ((cm->mi_params.mi_rows >> cm->mib_size_log2) + 1) *
-             ((cm->mi_params.mi_cols >> cm->mib_size_log2) + 1);
-
-  if (pbi->cb_buffer_alloc_size < size) {
-    av2_dec_free_cb_buf(pbi);
-    CHECK_MEM_ERROR(cm, pbi->cb_buffer_base,
-                    avm_memalign(32, sizeof(*pbi->cb_buffer_base) * size));
-    memset(pbi->cb_buffer_base, 0, sizeof(*pbi->cb_buffer_base) * size);
-    pbi->cb_buffer_alloc_size = size;
+static AVM_INLINE void row_mt_free_owned_payloads(AV2Decoder *pbi) {
+  if (pbi->tile_data == NULL) return;
+  for (int i = 0; i < pbi->allocated_tiles; ++i) {
+    TileDataDec *const tile_data = pbi->tile_data + i;
+    avm_free(tile_data->owned_tile_data);
+    tile_data->owned_tile_data = NULL;
+    tile_data->owned_tile_size = 0;
   }
 }
 
-static AVM_INLINE void row_mt_frame_init(AV2Decoder *pbi, int tile_rows_start,
-                                         int tile_rows_end, int tile_cols_start,
-                                         int tile_cols_end, int start_tile,
-                                         int end_tile, int max_sb_rows) {
+static AVM_INLINE void row_mt_frame_start(AV2Decoder *pbi, int n_tiles) {
   AV2_COMMON *const cm = &pbi->common;
-  AV2DecRowMTInfo *frame_row_mt_info = &pbi->frame_row_mt_info;
-
-  frame_row_mt_info->tile_rows_start = tile_rows_start;
-  frame_row_mt_info->tile_rows_end = tile_rows_end;
-  frame_row_mt_info->tile_cols_start = tile_cols_start;
-  frame_row_mt_info->tile_cols_end = tile_cols_end;
-  frame_row_mt_info->start_tile = start_tile;
-  frame_row_mt_info->end_tile = end_tile;
-  frame_row_mt_info->mi_rows_to_decode = 0;
-  frame_row_mt_info->mi_rows_parse_done = 0;
-  frame_row_mt_info->mi_rows_decode_started = 0;
-  frame_row_mt_info->row_mt_exit = 0;
-
-  for (int tile_row = tile_rows_start; tile_row < tile_rows_end; ++tile_row) {
-    for (int tile_col = tile_cols_start; tile_col < tile_cols_end; ++tile_col) {
-      if (tile_row * cm->tiles.cols + tile_col < start_tile ||
-          tile_row * cm->tiles.cols + tile_col > end_tile)
-        continue;
-
-      TileDataDec *const tile_data =
-          pbi->tile_data + tile_row * cm->tiles.cols + tile_col;
-      TileInfo tile_info = tile_data->tile_info;
-
-      tile_data->dec_row_mt_sync.mi_rows_parse_done = 0;
-      tile_data->dec_row_mt_sync.mi_rows_decode_started = 0;
-      tile_data->dec_row_mt_sync.num_threads_working = 0;
-      tile_data->dec_row_mt_sync.mi_rows = ALIGN_POWER_OF_TWO(
-          tile_info.mi_row_end - tile_info.mi_row_start, cm->mib_size_log2);
-      tile_data->dec_row_mt_sync.mi_cols = ALIGN_POWER_OF_TWO(
-          tile_info.mi_col_end - tile_info.mi_col_start, cm->mib_size_log2);
-
-      frame_row_mt_info->mi_rows_to_decode +=
-          tile_data->dec_row_mt_sync.mi_rows;
-
-      // Initialize cur_sb_col to -1 for all SB rows.
-      memset(tile_data->dec_row_mt_sync.cur_sb_col, -1,
-             sizeof(*tile_data->dec_row_mt_sync.cur_sb_col) * max_sb_rows);
-    }
-  }
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
 
 #if CONFIG_MULTITHREAD
   if (pbi->row_mt_mutex_ == NULL) {
     CHECK_MEM_ERROR(cm, pbi->row_mt_mutex_,
                     avm_malloc(sizeof(*(pbi->row_mt_mutex_))));
-    if (pbi->row_mt_mutex_) {
-      pthread_mutex_init(pbi->row_mt_mutex_, NULL);
-    }
+    if (pbi->row_mt_mutex_) pthread_mutex_init(pbi->row_mt_mutex_, NULL);
   }
-
   if (pbi->row_mt_cond_ == NULL) {
     CHECK_MEM_ERROR(cm, pbi->row_mt_cond_,
                     avm_malloc(sizeof(*(pbi->row_mt_cond_))));
-    if (pbi->row_mt_cond_) {
-      pthread_cond_init(pbi->row_mt_cond_, NULL);
-    }
+    if (pbi->row_mt_cond_) pthread_cond_init(pbi->row_mt_cond_, NULL);
   }
 #endif
+
+  if (fi->ready_cap < n_tiles) {
+    avm_free(fi->ready_tiles);
+    avm_free(fi->ready_in_queue);
+    fi->ready_tiles = NULL;
+    fi->ready_in_queue = NULL;
+    CHECK_MEM_ERROR(cm, fi->ready_tiles,
+                    (int *)avm_malloc(sizeof(*fi->ready_tiles) * n_tiles));
+    CHECK_MEM_ERROR(
+        cm, fi->ready_in_queue,
+        (unsigned char *)avm_calloc((size_t)n_tiles,
+                                    sizeof(*fi->ready_in_queue)));
+    fi->ready_cap = n_tiles;
+  }
+  if (fi->ready_in_queue != NULL) {
+    memset(fi->ready_in_queue, 0, (size_t)fi->ready_cap);
+  }
+  fi->ready_head = 0;
+  fi->ready_tail = 0;
+  fi->ready_count = 0;
+  fi->tile_rows_start = 0;
+  fi->tile_rows_end = cm->tiles.rows;
+  fi->tile_cols_start = 0;
+  fi->tile_cols_end = cm->tiles.cols;
+  fi->start_tile = 0;
+  fi->end_tile = n_tiles - 1;
+  fi->mi_rows_to_decode = 0;
+  fi->mi_rows_parse_done = 0;
+  fi->mi_rows_decode_started = 0;
+  fi->mi_rows_parse_started = 0;
+  fi->mi_rows_parse_done_frame = 0;
+  fi->mi_rows_decode_done = 0;
+  fi->row_mt_exit = 0;
+  fi->frame_active = 1;
+  fi->all_tiles_enqueued = 0;
+  fi->active_parsers = 0;
+  fi->active_decoders = 0;
+  fi->num_workers = 0;
+  fi->deblock_overlap = 0;
+  fi->filter_active = 0;
+  fi->filter_tile_row_next = 0;
+  memset(fi->tile_row_decode_done, 0, sizeof(fi->tile_row_decode_done));
+}
+
+static AVM_INLINE void row_mt_tile_reset(AV2Decoder *pbi,
+                                         TileDataDec *tile_data,
+                                         AV2DecRowMTInfo *fi) {
+  AV2_COMMON *const cm = &pbi->common;
+  TileInfo tile_info = tile_data->tile_info;
+  AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+  sync->mi_rows = ALIGN_POWER_OF_TWO(tile_info.mi_row_end - tile_info.mi_row_start,
+                                     cm->mib_size_log2);
+  sync->mi_cols = ALIGN_POWER_OF_TWO(tile_info.mi_col_end - tile_info.mi_col_start,
+                                     cm->mib_size_log2);
+  sync->mi_rows_parse_started = 0;
+  sync->mi_rows_parse_done = 0;
+  sync->mi_rows_decode_started = 0;
+  sync->mi_rows_decode_done = 0;
+  sync->num_threads_working = 0;
+  __atomic_store_n(&sync->abort_flag, 0, __ATOMIC_RELEASE);
+  const int rows = sync->allocated_sb_rows;
+  for (int i = 0; i < rows; ++i) {
+    __atomic_store_n(&sync->cur_sb_col[i], -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&sync->parsed_sb_col[i], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&sync->parse_waiters[i], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&sync->recon_waiters[i], 0, __ATOMIC_RELAXED);
+  }
+  for (int i = 0; i < sync->row_ring_rows; ++i) {
+    sync->row_slot_owner[i] = -1;
+  }
+  sync->tile_added = 0;
+  (void)fi;
+}
+
+static INLINE void row_mt_check_tile_row_done_locked(AV2Decoder *const pbi,
+                                                     int tile_row) {
+  AV2_COMMON *const cm = &pbi->common;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  if (tile_row < 0 || tile_row >= cm->tiles.rows) return;
+  if (fi->tile_row_decode_done[tile_row]) return;
+  for (int col = 0; col < cm->tiles.cols; ++col) {
+    TileDataDec *const tile_data =
+        pbi->tile_data + tile_row * cm->tiles.cols + col;
+    AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+    if (!sync->tile_added || sync->mi_rows <= 0 ||
+        sync->mi_rows_decode_done != sync->mi_rows ||
+        sync->mi_rows_parse_done != sync->mi_rows) {
+      return;
+    }
+  }
+  fi->tile_row_decode_done[tile_row] = 1;
+}
+
+// Adds one tile group's tiles to the frame-scoped queues and resets only the
+// newly added tiles' row state. Called on the controller thread; workers for
+// earlier groups may be running on other tiles.
+static AVM_INLINE void row_mt_add_tile_group(AV2Decoder *pbi,
+                                             const uint8_t *data,
+                                             const uint8_t *data_end,
+                                             int start_tile, int end_tile,
+                                             int is_final_group) {
+  AV2_COMMON *const cm = &pbi->common;
+  CommonTileParams *const tiles = &cm->tiles;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
+  AV2DecTileMT *const tile_mt = &pbi->tile_mt_info;
+  const int old_enqueued = tile_mt->jobs_enqueued;
+  int added = 0;
+  (void)data;
+  (void)data_end;
+
+  for (int tile_idx = start_tile; tile_idx <= end_tile; ++tile_idx) {
+    const int row = tile_idx / tiles->cols;
+    const int col = tile_idx % tiles->cols;
+    TileDataDec *const tile_data = pbi->tile_data + tile_idx;
+    TileBufferDec *const tile_buf = &pbi->tile_buffers[row][col];
+
+    // Own payload copies keep non-final tile groups alive even if the caller
+    // reuses or releases its compressed input after the submission call.
+    if (!is_final_group && tile_buf->size > 0) {
+      avm_free(tile_data->owned_tile_data);
+      tile_data->owned_tile_data = (uint8_t *)avm_malloc(tile_buf->size);
+      if (tile_data->owned_tile_data == NULL) {
+        avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                           "Failed to retain tile group payload");
+      }
+      memcpy(tile_data->owned_tile_data, tile_buf->data, tile_buf->size);
+      tile_data->owned_tile_size = tile_buf->size;
+      tile_buf->data = tile_data->owned_tile_data;
+    }
+
+    TileJobsDec *const job = tile_mt->job_queue + old_enqueued + added;
+    job->tile_buffer = tile_buf;
+    job->tile_data = tile_data;
+    added++;
+  }
+  if (added > 1) {
+    qsort(tile_mt->job_queue + old_enqueued, added,
+          sizeof(tile_mt->job_queue[0]), compare_tile_buffers);
+  }
+
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(pbi->row_mt_mutex_);
+#endif
+  int added_rows = 0;
+  for (int tile_idx = start_tile; tile_idx <= end_tile; ++tile_idx) {
+    TileDataDec *const tile_data = pbi->tile_data + tile_idx;
+    row_mt_tile_reset(pbi, tile_data, fi);
+    tile_data->dec_row_mt_sync.tile_added = 1;
+    added_rows += tile_data->dec_row_mt_sync.mi_rows;
+  }
+  tile_mt->jobs_enqueued = old_enqueued + added;
+  fi->mi_rows_to_decode += added_rows;
+  if (is_final_group) fi->all_tiles_enqueued = 1;
+#if CONFIG_MULTITHREAD
+  pthread_cond_broadcast(pbi->row_mt_cond_);
+  pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+}
+
+static AVM_INLINE void launch_row_mt_aux_workers(AV2Decoder *pbi,
+                                                 const uint8_t *data_end,
+                                                 int num_workers) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int worker_idx = 0; worker_idx < num_workers - 1; ++worker_idx) {
+    AVxWorker *const worker = &pbi->tile_workers[worker_idx];
+    DecWorkerData *const thread_data = (DecWorkerData *)worker->data1;
+    thread_data->data_end = data_end;
+    worker->had_error = 0;
+    winterface->launch(worker);
+  }
+}
+
+static AVM_INLINE void execute_row_mt_main_worker(AV2Decoder *pbi,
+                                                  const uint8_t *data_end,
+                                                  int num_workers) {
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  const int worker_idx = num_workers - 1;
+  AVxWorker *const worker = &pbi->tile_workers[worker_idx];
+  DecWorkerData *const thread_data = (DecWorkerData *)worker->data1;
+  thread_data->data_end = data_end;
+  worker->had_error = 0;
+  winterface->execute(worker);
 }
 
 static const uint8_t *decode_tiles_row_mt(AV2Decoder *pbi, const uint8_t *data,
@@ -5540,95 +5979,145 @@ static const uint8_t *decode_tiles_row_mt(AV2Decoder *pbi, const uint8_t *data,
   const int tile_rows = tiles->rows;
   const int n_tiles = tile_cols * tile_rows;
   TileBufferDec(*const tile_buffers)[MAX_TILE_COLS] = pbi->tile_buffers;
-  int tile_rows_start;
-  int tile_rows_end;
-  int tile_cols_start;
-  int tile_cols_end;
-  int tile_count_tg;
+  AV2DecRowMTInfo *const fi = &pbi->frame_row_mt_info;
   int num_workers = 0;
-  int max_threads;
+  const int max_threads = pbi->max_threads;
   int max_sb_rows = 0;
-
-  tile_rows_start = 0;
-  tile_rows_end = tile_rows;
-  tile_cols_start = 0;
-  tile_cols_end = tile_cols;
-
-  tile_count_tg = end_tile - start_tile + 1;
-  max_threads = pbi->max_threads;
+  const int is_final_group = end_tile == n_tiles - 1;
 
   // No tiles to decode.
-  if (tile_rows_end <= tile_rows_start || tile_cols_end <= tile_cols_start ||
-      // First tile is larger than end_tile.
-      tile_rows_start * tile_cols + tile_cols_start > end_tile ||
-      // Last tile is smaller than start_tile.
-      (tile_rows_end - 1) * tile_cols + tile_cols_end - 1 < start_tile)
+  if (tile_rows <= 0 || tile_cols <= 0 ||
+      start_tile > end_tile || start_tile < 0 || end_tile >= n_tiles)
     return data;
 
-  assert(tile_rows <= MAX_TILE_ROWS);
-  assert(tile_cols <= MAX_TILE_COLS);
-  assert(tile_count_tg > 0);
-  assert(max_threads > 0);
   assert(start_tile <= end_tile);
   assert(start_tile >= 0 && end_tile < n_tiles);
+  assert(max_threads > 1);
 
-  (void)tile_count_tg;
+  const int frame_start =
+      !fi->frame_active || pbi->tile_data == NULL ||
+      n_tiles != pbi->allocated_tiles;
 
   decode_mt_init(pbi);
 
-  if (pbi->tile_data == NULL || n_tiles != pbi->allocated_tiles) {
-    if (pbi->tile_data != NULL) {
+  if (frame_start) {
+    if (pbi->tile_data != NULL &&
+        n_tiles != pbi->allocated_tiles) {
+      row_mt_free_owned_payloads(pbi);
       for (int i = 0; i < pbi->allocated_tiles; i++) {
         TileDataDec *const tile_data = pbi->tile_data + i;
         av2_dec_row_mt_dealloc(&tile_data->dec_row_mt_sync);
       }
+      decoder_alloc_tile_data(pbi, n_tiles);
+    } else if (pbi->tile_data == NULL) {
+      decoder_alloc_tile_data(pbi, n_tiles);
     }
-    decoder_alloc_tile_data(pbi, n_tiles);
+    if (pbi->tile_data == NULL) decoder_alloc_tile_data(pbi, n_tiles);
+
+    row_mt_frame_start(pbi, n_tiles);
+
+    if (pbi->tile_mt_info.alloc_tile_cols != tile_cols ||
+        pbi->tile_mt_info.alloc_tile_rows != tile_rows) {
+      av2_dealloc_dec_jobs(&pbi->tile_mt_info);
+      alloc_dec_jobs(&pbi->tile_mt_info, cm, tile_rows, tile_cols);
+    }
+    pbi->tile_mt_info.jobs_enqueued = 0;
+    pbi->tile_mt_info.jobs_dequeued = 0;
+
+    for (int row = 0; row < tile_rows; row++) {
+      for (int col = 0; col < tile_cols; col++) {
+        TileDataDec *const tile_data =
+            pbi->tile_data + row * tiles->cols + col;
+        av2_tile_init(&tile_data->tile_info, cm, row, col);
+        const int sb_rows =
+            av2_get_sb_rows_in_tile(cm, tile_data->tile_info);
+        const int sb_cols =
+            av2_get_sb_cols_in_tile(cm, tile_data->tile_info);
+        const int ring_rows =
+            AVMMAX(1, AVMMIN(sb_rows, AVMMAX(2, AVMMIN(max_threads, 8))));
+        AV2DecRowMTSync *const sync = &tile_data->dec_row_mt_sync;
+        if (sync->allocated_sb_rows != sb_rows ||
+            sync->allocated_sb_cols != sb_cols ||
+            sync->row_ring_rows != ring_rows) {
+          av2_dec_row_mt_dealloc(sync);
+          dec_row_mt_alloc(sync, cm, sb_rows, sb_cols, ring_rows);
+        }
+        sync->tile_added = 0;
+        sync->mi_rows = 0;
+        sync->mi_rows_parse_started = 0;
+        sync->mi_rows_parse_done = 0;
+        sync->mi_rows_decode_started = 0;
+        sync->mi_rows_decode_done = 0;
+        sync->num_threads_working = 0;
+        __atomic_store_n(&sync->abort_flag, 0, __ATOMIC_RELEASE);
+        for (int r = 0; r < sync->allocated_sb_rows; ++r) {
+          __atomic_store_n(&sync->cur_sb_col[r], -1, __ATOMIC_RELAXED);
+          __atomic_store_n(&sync->parsed_sb_col[r], 0, __ATOMIC_RELAXED);
+          __atomic_store_n(&sync->parse_waiters[r], 0, __ATOMIC_RELAXED);
+          __atomic_store_n(&sync->recon_waiters[r], 0, __ATOMIC_RELAXED);
+        }
+        for (int r = 0; r < sync->row_ring_rows; ++r) {
+          sync->row_slot_owner[r] = -1;
+        }
+        num_workers += get_max_row_mt_workers_per_tile(
+            cm, tile_data->tile_info, max_threads);
+        max_sb_rows = AVMMAX(max_sb_rows, sb_rows);
+      }
+    }
+    if (num_workers < 2) num_workers = AVMMIN(2, max_threads);
+    if (num_workers > max_threads) num_workers = max_threads;
+    fi->num_workers = num_workers;
+    const int deblock_enabled =
+        cm->lf.apply_deblocking_filter[0] || cm->lf.apply_deblocking_filter[1];
+    int overlap = tile_rows > 1 && deblock_enabled && !cm->bru.enabled &&
+                  !cm->bru.frame_inactive_flag &&
+                  !cm->bridge_frame_info.is_bridge_frame &&
+                  pbi->decoder_model_verifier == NULL;
+#if CONFIG_INSPECTION
+    overlap = overlap && pbi->inspect_cb == NULL && pbi->inspect_sb_cb == NULL;
+#endif
+    fi->deblock_overlap = overlap;
+    if (overlap) av2_loop_filter_frame_init(cm, 0, av2_num_planes(cm));
+    pbi->allocated_row_mt_sync_rows = max_sb_rows;
+    reset_dec_workers(pbi, row_mt_worker_hook, num_workers);
   }
 
   // get tile size in tile group
   get_tile_buffers(pbi, data, data_end, tile_buffers, start_tile, end_tile);
 
-  for (int row = 0; row < tile_rows; row++) {
-    for (int col = 0; col < tile_cols; col++) {
-      TileDataDec *tile_data = pbi->tile_data + row * tiles->cols + col;
-      av2_tile_init(&tile_data->tile_info, cm, row, col);
+  row_mt_add_tile_group(pbi, data, data_end, start_tile, end_tile,
+                        is_final_group);
 
-      max_sb_rows = AVMMAX(max_sb_rows,
-                           av2_get_sb_rows_in_tile(cm, tile_data->tile_info));
-      num_workers += get_max_row_mt_workers_per_tile(cm, tile_data->tile_info);
-    }
-  }
-  num_workers = AVMMIN(num_workers, max_threads);
-
-  if (pbi->allocated_row_mt_sync_rows != max_sb_rows) {
-    for (int i = 0; i < n_tiles; ++i) {
-      TileDataDec *const tile_data = pbi->tile_data + i;
-      av2_dec_row_mt_dealloc(&tile_data->dec_row_mt_sync);
-      dec_row_mt_alloc(&tile_data->dec_row_mt_sync, cm, max_sb_rows);
-    }
-    pbi->allocated_row_mt_sync_rows = max_sb_rows;
+  if (frame_start) {
+    launch_row_mt_aux_workers(pbi, data_end, num_workers);
   }
 
-  tile_mt_queue(pbi, tile_cols, tile_rows, tile_rows_start, tile_rows_end,
-                tile_cols_start, tile_cols_end, start_tile, end_tile);
+  if (!is_final_group) {
+    // Workers continue processing this group while the controller returns to
+    // parse and enqueue the next tile group without a per-group join.
+    return data_end;
+  }
 
-  dec_alloc_cb_buf(pbi);
+  // Final group: run the controller lane inline until the frame-scoped team
+  // drains, then join all auxiliary lanes exactly once for the picture.
+  const int active_workers = fi->num_workers;
+  execute_row_mt_main_worker(pbi, data_end, active_workers);
+  sync_dec_workers(pbi, active_workers);
 
-  row_mt_frame_init(pbi, tile_rows_start, tile_rows_end, tile_cols_start,
-                    tile_cols_end, start_tile, end_tile, max_sb_rows);
-
-  reset_dec_workers(pbi, row_mt_worker_hook, num_workers);
-  launch_dec_workers(pbi, data_end, num_workers);
-  sync_dec_workers(pbi, num_workers);
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(pbi->row_mt_mutex_);
+#endif
+  fi->frame_active = 0;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(pbi->row_mt_mutex_);
+#endif
+  row_mt_free_owned_payloads(pbi);
 
   if (pbi->dcb.corrupted)
     avm_internal_error(&cm->error, AVM_CODEC_CORRUPT_FRAME,
                        "Failed to decode tile data");
 
-  TileDataDec *const tile_data = pbi->tile_data + end_tile;
-
-  return avm_reader_find_end(&tile_data->bit_reader);
+  return data_end;
 }
 
 static AVM_INLINE void error_handler(void *data, avm_codec_err_t error,
@@ -9708,6 +10197,75 @@ void decoder_avg_tiles_cdfs(AV2Decoder *const pbi) {
   }
 }
 
+// GDF worker hook. Each lane owns a private stripe buffer; jobs write
+// disjoint output rectangles and report validation errors through a local
+// error record consumed by the controller after joining.
+typedef struct GdfMTShared {
+  AV2_COMMON *cm;
+  const GdfBlockRow *rows;
+  const GdfJob *jobs;
+  int num_jobs;
+  int next_job;
+  int abort;
+} GdfMTShared;
+
+typedef struct GdfMTWorker {
+  GdfMTShared *shared;
+  GdfStripeBuf *sb;
+  struct avm_internal_error_info error_info;
+  int corrupted;
+} GdfMTWorker;
+
+static int av2_gdf_worker_hook(void *arg1, void *arg2) {
+  GdfMTWorker *const worker = (GdfMTWorker *)arg1;
+  GdfMTShared *const shared = worker->shared;
+  (void)arg2;
+  if (setjmp(worker->error_info.jmp)) {
+    worker->error_info.setjmp = 0;
+    worker->corrupted = 1;
+    __atomic_store_n(&shared->abort, 1, __ATOMIC_RELEASE);
+    return 0;
+  }
+  worker->error_info.setjmp = 1;
+  gdf_clear_stripe_buf(shared->cm, worker->sb);
+  for (;;) {
+    if (__atomic_load_n(&shared->abort, __ATOMIC_ACQUIRE)) break;
+    const int idx = __atomic_fetch_add(&shared->next_job, 1, __ATOMIC_RELAXED);
+    if (idx >= shared->num_jobs) break;
+    gdf_filter_job_ex(shared->cm, worker->sb, shared->rows, &shared->jobs[idx],
+                      &worker->error_info);
+  }
+  worker->error_info.setjmp = 0;
+  return !worker->corrupted;
+}
+
+static AVM_INLINE void av2_gdf_ensure_worker_bufs(AV2Decoder *pbi,
+                                                  int num_workers) {
+  AV2_COMMON *const cm = &pbi->common;
+  if (pbi->gdf_num_stripe_bufs == num_workers &&
+      pbi->gdf_stripe_bufs != NULL &&
+      pbi->gdf_stripe_bufs_stride == cm->gdf_info.inp_stride) {
+    return;
+  }
+  if (pbi->gdf_stripe_bufs != NULL) {
+    for (int i = 0; i < pbi->gdf_num_stripe_bufs; ++i) {
+      gdf_free_stripe_buf(&pbi->gdf_stripe_bufs[i]);
+    }
+    avm_free(pbi->gdf_stripe_bufs);
+    pbi->gdf_stripe_bufs = NULL;
+    pbi->gdf_num_stripe_bufs = 0;
+  }
+  pbi->gdf_stripe_bufs_stride = 0;
+  CHECK_MEM_ERROR(cm, pbi->gdf_stripe_bufs,
+                  (GdfStripeBuf *)avm_calloc((size_t)num_workers,
+                                             sizeof(*pbi->gdf_stripe_bufs)));
+  pbi->gdf_num_stripe_bufs = num_workers;
+  for (int i = 0; i < num_workers; ++i) {
+    gdf_alloc_stripe_buf(cm, &pbi->gdf_stripe_bufs[i]);
+  }
+  pbi->gdf_stripe_bufs_stride = cm->gdf_info.inp_stride;
+}
+
 // Applies GDF with scratch buffers kept in pbi. They are made again only when
 // the guided frame stride changes or more block rows are needed, and freed in
 // av2_decoder_remove().
@@ -9715,32 +10273,158 @@ void av2_gdf_frame_dec(AV2Decoder *pbi) {
   AV2_COMMON *const cm = &pbi->common;
   if (gdf_frame_not_filtered(cm)) return;
 
-  if (pbi->gdf_stripe_buf_stride != cm->gdf_info.inp_stride) {
-    gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
-    pbi->gdf_stripe_buf_stride = 0;
-    gdf_alloc_stripe_buf(cm, &pbi->gdf_stripe_buf);
-    // Set last, so the buffer is made again if an allocation failed.
-    pbi->gdf_stripe_buf_stride = cm->gdf_info.inp_stride;
-  } else {
-    gdf_clear_stripe_buf(cm, &pbi->gdf_stripe_buf);
-  }
-
   const int max_rows = gdf_max_block_rows(cm);
-  if (pbi->gdf_rows_size < max_rows) {
-    avm_free(pbi->gdf_rows);
-    avm_free(pbi->gdf_jobs);
-    pbi->gdf_rows = NULL;
-    pbi->gdf_jobs = NULL;
-    pbi->gdf_rows_size = 0;
-    CHECK_MEM_ERROR(
-        cm, pbi->gdf_rows,
-        (GdfBlockRow *)avm_malloc(max_rows * sizeof(*pbi->gdf_rows)));
-    CHECK_MEM_ERROR(cm, pbi->gdf_jobs,
-                    (GdfJob *)avm_malloc(max_rows * sizeof(*pbi->gdf_jobs)));
-    pbi->gdf_rows_size = max_rows;
+  const int max_blocks = AVMMAX(1, cm->gdf_info.gdf_block_num_w);
+  const int max_jobs = max_rows * max_blocks;
+  if (pbi->gdf_rows_size < max_rows || pbi->gdf_jobs_size < max_jobs) {
+    if (pbi->gdf_rows_size < max_rows) {
+      avm_free(pbi->gdf_rows);
+      pbi->gdf_rows = NULL;
+      pbi->gdf_rows_size = 0;
+      CHECK_MEM_ERROR(
+          cm, pbi->gdf_rows,
+          (GdfBlockRow *)avm_malloc(max_rows * sizeof(*pbi->gdf_rows)));
+      pbi->gdf_rows_size = max_rows;
+    }
+    if (pbi->gdf_jobs_size < max_jobs) {
+      avm_free(pbi->gdf_jobs);
+      pbi->gdf_jobs = NULL;
+      pbi->gdf_jobs_size = 0;
+      CHECK_MEM_ERROR(cm, pbi->gdf_jobs,
+                      (GdfJob *)avm_malloc(max_jobs * sizeof(*pbi->gdf_jobs)));
+      pbi->gdf_jobs_size = max_jobs;
+    }
   }
 
-  gdf_filter_frame(cm, &pbi->gdf_stripe_buf, pbi->gdf_rows, pbi->gdf_jobs);
+  const int num_rows = gdf_get_block_rows(cm, 0, pbi->gdf_rows);
+  const int max_threads = pbi->max_threads > 1 ? pbi->max_threads : 1;
+  if (max_threads <= 1) {
+    if (pbi->gdf_stripe_buf_stride != cm->gdf_info.inp_stride) {
+      gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
+      pbi->gdf_stripe_buf_stride = 0;
+      gdf_alloc_stripe_buf(cm, &pbi->gdf_stripe_buf);
+      pbi->gdf_stripe_buf_stride = cm->gdf_info.inp_stride;
+    } else {
+      gdf_clear_stripe_buf(cm, &pbi->gdf_stripe_buf);
+    }
+    const int num_jobs = gdf_get_jobs(cm, pbi->gdf_rows, num_rows, max_blocks,
+                                      pbi->gdf_jobs);
+    for (int i = 0; i < num_jobs; ++i) {
+      gdf_filter_job(cm, &pbi->gdf_stripe_buf, pbi->gdf_rows,
+                     &pbi->gdf_jobs[i]);
+    }
+    return;
+  }
+
+  // Split the horizontal block range so sparse frames expose enough
+  // independently claimable work, while grouped row visits stay together.
+  const int target_splits = AVMMAX(1, max_threads * 2);
+  const int blks_per_job =
+      AVMMAX(1, (max_blocks + target_splits - 1) / target_splits);
+  const int num_jobs =
+      gdf_get_jobs(cm, pbi->gdf_rows, num_rows, blks_per_job, pbi->gdf_jobs);
+  if (num_jobs <= 1) {
+    if (pbi->gdf_stripe_buf_stride != cm->gdf_info.inp_stride) {
+      gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
+      pbi->gdf_stripe_buf_stride = 0;
+      gdf_alloc_stripe_buf(cm, &pbi->gdf_stripe_buf);
+      pbi->gdf_stripe_buf_stride = cm->gdf_info.inp_stride;
+    } else {
+      gdf_clear_stripe_buf(cm, &pbi->gdf_stripe_buf);
+    }
+    for (int i = 0; i < num_jobs; ++i) {
+      gdf_filter_job(cm, &pbi->gdf_stripe_buf, pbi->gdf_rows,
+                     &pbi->gdf_jobs[i]);
+    }
+    return;
+  }
+
+  decode_mt_init(pbi);
+  int num_workers = AVMMIN(pbi->max_threads, pbi->num_workers);
+  num_workers = AVMMIN(num_workers, num_jobs);
+  if (num_workers <= 1) {
+    if (pbi->gdf_stripe_buf_stride != cm->gdf_info.inp_stride) {
+      gdf_free_stripe_buf(&pbi->gdf_stripe_buf);
+      pbi->gdf_stripe_buf_stride = 0;
+      gdf_alloc_stripe_buf(cm, &pbi->gdf_stripe_buf);
+      pbi->gdf_stripe_buf_stride = cm->gdf_info.inp_stride;
+    } else {
+      gdf_clear_stripe_buf(cm, &pbi->gdf_stripe_buf);
+    }
+    for (int i = 0; i < num_jobs; ++i) {
+      gdf_filter_job(cm, &pbi->gdf_stripe_buf, pbi->gdf_rows,
+                     &pbi->gdf_jobs[i]);
+    }
+    return;
+  }
+
+  av2_gdf_ensure_worker_bufs(pbi, num_workers);
+  GdfMTShared shared;
+  shared.cm = cm;
+  shared.rows = pbi->gdf_rows;
+  shared.jobs = pbi->gdf_jobs;
+  shared.num_jobs = num_jobs;
+  shared.next_job = 0;
+  shared.abort = 0;
+  GdfMTWorker *const workers =
+      (GdfMTWorker *)avm_malloc((size_t)num_workers * sizeof(*workers));
+  if (workers == NULL) {
+    avm_internal_error(&cm->error, AVM_CODEC_MEM_ERROR,
+                       "Failed to allocate GDF worker data");
+  }
+  const AVxWorkerInterface *const winterface = avm_get_worker_interface();
+  for (int i = 0; i < num_workers; ++i) {
+    GdfMTWorker *const w = &workers[i];
+    w->shared = &shared;
+    w->sb = &pbi->gdf_stripe_bufs[i];
+    w->corrupted = 0;
+    w->error_info.error_code = AVM_CODEC_OK;
+    w->error_info.has_detail = 0;
+    w->error_info.setjmp = 0;
+    AVxWorker *const worker = &pbi->tile_workers[i];
+    worker->had_error = 0;
+    worker->hook = av2_gdf_worker_hook;
+    worker->data1 = w;
+    worker->data2 = NULL;
+  }
+  for (int i = 0; i < num_workers - 1; ++i) {
+    winterface->launch(&pbi->tile_workers[i]);
+  }
+  winterface->execute(&pbi->tile_workers[num_workers - 1]);
+  int err_code = AVM_CODEC_OK;
+  char err_detail[ARG_ERR_MSG_MAX_LEN];
+  err_detail[0] = '\0';
+  for (int i = num_workers - 1; i >= 0; --i) {
+    AVxWorker *const worker = &pbi->tile_workers[i];
+    if (!winterface->sync(worker)) {
+      GdfMTWorker *const w = &workers[i];
+      if (w->corrupted && w->error_info.error_code != AVM_CODEC_OK) {
+        err_code = w->error_info.error_code;
+        if (w->error_info.has_detail) {
+          snprintf(err_detail, sizeof(err_detail), "%s",
+                   w->error_info.detail);
+        }
+      }
+    }
+  }
+  if (err_code == AVM_CODEC_OK) {
+    for (int i = 0; i < num_workers; ++i) {
+      if (workers[i].corrupted &&
+          workers[i].error_info.error_code != AVM_CODEC_OK) {
+        err_code = workers[i].error_info.error_code;
+        if (workers[i].error_info.has_detail) {
+          snprintf(err_detail, sizeof(err_detail), "%s",
+                   workers[i].error_info.detail);
+        }
+        break;
+      }
+    }
+  }
+  avm_free(workers);
+  if (err_code != AVM_CODEC_OK) {
+    avm_internal_error(&cm->error, err_code, "%s",
+                       err_detail[0] ? err_detail : "GDF filtering failed");
+  }
 }
 
 void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
@@ -9761,7 +10445,10 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
     av2_init_wedge_masks();
     cm->wedge_mask_initialized = true;
   }
-  if (initialize_flag) setup_frame_info(pbi);
+  if (initialize_flag) {
+    pbi->frame_row_mt_info.deblock_overlap = 0;
+    setup_frame_info(pbi);
+  }
   const int num_planes = av2_num_planes(cm);
 #if CONFIG_INSPECTION
   avm_realloc_frame_buffer(
@@ -9850,8 +10537,9 @@ void av2_decode_tg_tiles_and_wrapup(AV2Decoder *pbi, const uint8_t *data,
   }
 
   if (!cm->bru.frame_inactive_flag) {
-    if (cm->lf.apply_deblocking_filter[0] ||
-        cm->lf.apply_deblocking_filter[1]) {
+    if ((cm->lf.apply_deblocking_filter[0] ||
+         cm->lf.apply_deblocking_filter[1]) &&
+        !pbi->frame_row_mt_info.deblock_overlap) {
       if (pbi->num_workers > 1) {
         av2_loop_filter_frame_mt(&cm->cur_frame->buf, cm, &pbi->dcb.xd, 0,
                                  num_planes, 0, pbi->tile_workers,

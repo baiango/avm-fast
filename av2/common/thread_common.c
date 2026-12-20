@@ -429,27 +429,17 @@ static INLINE void sync_write_enc(AV2LfSync *const lf_sync, int r, int c,
 #endif  // CONFIG_MULTITHREAD
 }
 
-// Publish any horizontal column spans whose two vertical prerequisites have
-// reached their checkpoint. Each span is dispensed exactly once via the row's
-// atomic span cursor and placed on the lock-protected ready queue.
-static void lf_enc_publish_horiz_row(AV2LfSync *const lf_sync, int plane,
-                                     int consumer_row, int sb_cols) {
+// Enqueue horizontal spans for one row whose readiness threshold is covered
+// by min_progress. Each span is dispensed exactly once via the row's atomic
+// span cursor and placed on the lock-protected ready queue.
+static void lf_enc_publish_horiz_row_progress(AV2LfSync *const lf_sync,
+                                              int plane, int consumer_row,
+                                              int min_progress) {
   if (consumer_row < 0 || consumer_row >= lf_sync->rows) return;
   const int row_idx = plane * lf_sync->rows + consumer_row;
   const int count = lf_sync->horiz_row_count[row_idx];
   if (count <= 0) return;
   const int base = lf_sync->horiz_row_base[row_idx];
-  const int terminal = sb_cols + lf_sync->sync_range;
-  const int lower = __atomic_load_n(
-      &lf_sync->enc_sync[plane][consumer_row].progress, __ATOMIC_ACQUIRE);
-  int upper = terminal;
-  if (consumer_row > 0 &&
-      lf_sync->horiz_vert_active[plane * lf_sync->rows + consumer_row - 1]) {
-    upper = __atomic_load_n(
-        &lf_sync->enc_sync[plane][consumer_row - 1].progress,
-        __ATOMIC_ACQUIRE);
-  }
-  int min_progress = AVMMIN(lower, upper);
   for (;;) {
     int next = __atomic_load_n(&lf_sync->horiz_row_next[row_idx],
                                __ATOMIC_RELAXED);
@@ -471,6 +461,44 @@ static void lf_enc_publish_horiz_row(AV2LfSync *const lf_sync, int plane,
     pthread_cond_broadcast(lf_sync->horiz_cond);
     pthread_mutex_unlock(lf_sync->horiz_mutex);
 #endif
+  }
+}
+
+// Publish any horizontal column spans whose two vertical prerequisites have
+// reached their checkpoint.
+static void lf_enc_publish_horiz_row(AV2LfSync *const lf_sync, int plane,
+                                     int consumer_row, int sb_cols) {
+  if (consumer_row < 0 || consumer_row >= lf_sync->rows) return;
+  const int row_idx = plane * lf_sync->rows + consumer_row;
+  if (lf_sync->horiz_row_count[row_idx] <= 0) return;
+  const int terminal = sb_cols + lf_sync->sync_range;
+  const int lower = __atomic_load_n(
+      &lf_sync->enc_sync[plane][consumer_row].progress, __ATOMIC_ACQUIRE);
+  int upper = terminal;
+  if (consumer_row > 0 &&
+      lf_sync->horiz_vert_active[plane * lf_sync->rows + consumer_row - 1]) {
+    upper = __atomic_load_n(
+        &lf_sync->enc_sync[plane][consumer_row - 1].progress,
+        __ATOMIC_ACQUIRE);
+  }
+  const int min_progress = AVMMIN(lower, upper);
+  lf_enc_publish_horiz_row_progress(lf_sync, plane, consumer_row,
+                                    min_progress);
+}
+
+// Once every vertical job has retired, all remaining horizontal spans are
+// ready. Explicitly release them so a missed edge publication between two
+// nearly-simultaneous row completions cannot strand waiting lanes.
+static void lf_enc_publish_remaining_horiz(AV2LfSync *const lf_sync,
+                                           int sb_cols) {
+  if (lf_sync->horiz_jobs == NULL) return;
+  const int terminal = sb_cols + lf_sync->sync_range;
+  for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+    for (int r = 0; r < lf_sync->rows; ++r) {
+      const int row_idx = plane * lf_sync->rows + r;
+      if (!lf_sync->horiz_vert_active[row_idx]) continue;
+      lf_enc_publish_horiz_row_progress(lf_sync, plane, r, terminal);
+    }
   }
 }
 
@@ -598,6 +626,7 @@ typedef struct EncLfDispatch {
   int terminal_progress;
   _Alignas(128) int cursor;
   _Alignas(128) int vert_inflight;
+  _Alignas(128) int vertical_remaining;
 } EncLfDispatch;
 
 static INLINE AV2LfHorizJob *lf_enc_claim_horiz(AV2LfSync *const lf_sync) {
@@ -658,6 +687,23 @@ static INLINE void lf_enc_finish_jobs(EncLfDispatch *const dispatch,
   }
 #else
   lf_sync->jobs_remaining -= count;
+#endif
+}
+
+static INLINE void lf_enc_finish_vertical_jobs(EncLfDispatch *const dispatch,
+                                               int count) {
+  AV2LfSync *const lf_sync = dispatch->lf_sync;
+#if CONFIG_MULTITHREAD
+  const int left = __atomic_sub_fetch(&dispatch->vertical_remaining, count,
+                                      __ATOMIC_ACQ_REL);
+  if (left == 0) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    lf_enc_publish_remaining_horiz(lf_sync, dispatch->sb_cols);
+  }
+#else
+  dispatch->vertical_remaining -= count;
+  if (dispatch->vertical_remaining == 0)
+    lf_enc_publish_remaining_horiz(lf_sync, dispatch->sb_cols);
 #endif
 }
 
@@ -825,6 +871,7 @@ static INLINE void thread_loop_filter_rows_enc(
       __atomic_fetch_sub(&dispatch->vert_inflight, 1, __ATOMIC_RELAXED);
 #endif
       lf_enc_finish_jobs(dispatch, 1);
+      lf_enc_finish_vertical_jobs(dispatch, 1);
       if (second_job != NULL) {
         lf_enc_filter_vert_job(frame_buffer, cm, planes, xd, second_job,
                                lf_sync);
@@ -832,6 +879,7 @@ static INLINE void thread_loop_filter_rows_enc(
         __atomic_fetch_sub(&dispatch->vert_inflight, 1, __ATOMIC_RELAXED);
 #endif
         lf_enc_finish_jobs(dispatch, 1);
+        lf_enc_finish_vertical_jobs(dispatch, 1);
       }
       if (!horiz_ready) continue;
       // Re-evaluate horizontal work after advancing the vertical frontier.
@@ -957,6 +1005,7 @@ static void loop_filter_rows_mt(YV12_BUFFER_CONFIG *frame, AV2_COMMON *cm,
     dispatch.terminal_progress = enc_sb_cols + lf_sync->sync_range;
     dispatch.cursor = 0;
     dispatch.vert_inflight = 0;
+    dispatch.vertical_remaining = lf_sync->jobs_vertical;
   }
 
   // Set up loopfilter thread data.
@@ -1127,6 +1176,7 @@ void av2_loop_filter_frame_mt_enc_leader(YV12_BUFFER_CONFIG *frame,
   dispatch.terminal_progress = enc_sb_cols + lf_sync->sync_range;
   dispatch.cursor = 0;
   dispatch.vert_inflight = 0;
+  dispatch.vertical_remaining = lf_sync->jobs_vertical;
   for (int i = 0; i < num_workers; ++i) {
     LFWorkerData *const lf_data = &lf_sync->lfdata[i];
     loop_filter_data_reset(lf_data, frame, cm, xd);

@@ -568,20 +568,35 @@ void av2_search_pool_release(AV2_COMP *cpi) {
   pthread_mutex_destroy(&pool->run_mutex);
 #endif
   avm_free(pool);
-  cpi->search_pool = NULL;
+  __atomic_store_n(&cpi->search_pool, NULL, __ATOMIC_RELEASE);
 }
+
+#if CONFIG_MULTITHREAD
+static pthread_mutex_t g_search_pool_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 static SearchPool *search_pool_get(AV2_COMP *cpi) {
   if (cpi == NULL) return NULL;
-  if (cpi->search_pool == NULL) {
-    const int n = av2_search_pool_num_workers(cpi);
-    if (n <= 1) return NULL;
-    SearchPool *pool = search_pool_create(cpi, n);
-    if (pool == NULL) return NULL;
-    cpi->search_pool = pool;
+  SearchPool *pool = __atomic_load_n(&cpi->search_pool, __ATOMIC_ACQUIRE);
+  if (pool == NULL) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(&g_search_pool_init_mutex);
+#endif
+    pool = __atomic_load_n(&cpi->search_pool, __ATOMIC_ACQUIRE);
+    if (pool == NULL) {
+      const int n = av2_search_pool_num_workers(cpi);
+      if (n > 1) {
+        pool = search_pool_create(cpi, n);
+        if (pool != NULL)
+          __atomic_store_n(&cpi->search_pool, pool, __ATOMIC_RELEASE);
+      }
+    }
+#if CONFIG_MULTITHREAD
+    pthread_mutex_unlock(&g_search_pool_init_mutex);
+#endif
   }
-  if (cpi->search_pool->num_lanes <= 1) return NULL;
-  return cpi->search_pool;
+  if (pool == NULL || pool->num_lanes <= 1) return NULL;
+  return pool;
 }
 
 static void search_lane_execute(SearchLane *lane, SearchRun *run) {
@@ -792,8 +807,9 @@ int av2_search_wait(AV2_COMP *cpi) {
   (void)cpi;
   return 0;
 #else
-  if (cpi == NULL || cpi->search_pool == NULL) return 0;
-  SearchPool *pool = cpi->search_pool;
+  if (cpi == NULL) return 0;
+  SearchPool *pool = __atomic_load_n(&cpi->search_pool, __ATOMIC_ACQUIRE);
+  if (pool == NULL) return 0;
   if (__atomic_load_n(&pool->busy, __ATOMIC_ACQUIRE) == 0) return 0;
   const int lane_idx = pool->async_lane;
   const AVxWorkerInterface *const winterface = avm_get_worker_interface();

@@ -8532,7 +8532,7 @@ static int refine_winner_mode_tx_parallel(const AV2_COMP *cpi, MACROBLOCK *x,
                                           int *best_skip2,
                                           int winner_mode_count) {
   if (winner_mode_count <= 1 || x->search_branch) return 0;
-  if ((int)bsize < BLOCK_32X32) return 0;
+  if (!is_bsize_geq(bsize, BLOCK_32X32)) return 0;
   if (!av2_search_item_enabled(2)) return 0;
   if (av2_search_pool_num_workers(cpi) < 2) return 0;
   const AV2_COMMON *const cm = &cpi->common;
@@ -11384,7 +11384,7 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   int batch_lut_winner = -1;
   int batch_use_amvd_winner = -1;
   if (av2_search_item_enabled(1) && !apply_dry_pass_shortcuts &&
-      !x->search_branch && (int)bsize >= BLOCK_64X64 &&
+      !x->search_branch && is_bsize_geq(bsize, BLOCK_64X64) &&
       av2_search_pool_num_workers(cpi) >= 2) {
     InterSingleDesc *const descs = (InterSingleDesc *)avm_calloc(
         (size_t)num_mode_ref_pairs, sizeof(*descs));

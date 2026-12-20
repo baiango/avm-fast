@@ -7407,7 +7407,7 @@ BEGIN_PARTITION_SEARCH:
       !part_search_state.prune_partition[PARTITION_SPLIT] &&
       is_square_split_eligible(bsize, cm->sb_size) &&
       !part_search_state.terminate_partition_search &&
-      (int)bsize >= BLOCK_64X64 && !x->must_find_valid_partition &&
+      is_bsize_geq(bsize, BLOCK_64X64) && !x->must_find_valid_partition &&
       av2_search_pool_num_workers(cpi) >= 2;
   if (can_fork_none) {
     none_task.cpi = cpi;

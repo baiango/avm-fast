@@ -556,7 +556,7 @@ static int cfl_rd_pick_alpha_parallel(MACROBLOCK *const x,
   const ModeCosts *mode_costs = &x->mode_costs;
   const BLOCK_SIZE plane_bsize = get_mb_plane_block_size(
       xd, mbmi, PLANE_TYPE_UV, pd->subsampling_x, pd->subsampling_y);
-  if ((int)plane_bsize < BLOCK_32X32) return INT_MIN;
+  if (!is_bsize_geq(plane_bsize, BLOCK_32X32)) return INT_MIN;
   if (av2_search_pool_num_workers(cpi) < 2) return INT_MIN;
   CflAlphaTask tasks[4];
   const int signs[2] = { CFL_SIGN_NEG, CFL_SIGN_POS };
@@ -2164,7 +2164,7 @@ static int refine_winner_intra_mode_tx_parallel(
     int64_t *distortion, int *skippable, MB_MODE_INFO *best_mbmi,
     PICK_MODE_CONTEXT *ctx) {
   if (x->search_branch || x->winner_mode_count <= 1) return 0;
-  if ((int)bsize < BLOCK_32X32) return 0;
+  if (!is_bsize_geq(bsize, BLOCK_32X32)) return 0;
   if (!av2_search_item_enabled(3)) return 0;
   if (av2_search_pool_num_workers(cpi) < 2) return 0;
   const int ntasks = x->winner_mode_count < MAX_WINNER_MODE_COUNT
@@ -2435,7 +2435,7 @@ int64_t av2_rd_pick_intra_sby_mode(const AV2_COMP *const cpi, ThreadData *td,
       !intra_sf->skip_intra_dip_search &&
       av2_intra_dip_allowed_bsize(cm, bsize) &&
       !(reuse_cached_intra && !cached_mode->use_intra_dip) &&
-      (int)bsize >= BLOCK_32X32 && !x->search_branch &&
+      is_bsize_geq(bsize, BLOCK_32X32) && !x->search_branch &&
       av2_search_pool_num_workers(cpi) >= 2;
   if (dip_early_ok) {
     int dip_mode_cost = mode_costs->y_primary_flag_cost[DC_PRED];

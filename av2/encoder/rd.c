@@ -712,6 +712,13 @@ static int rdmult_q_cache_dc_delta_q = 0;
 static int rdmult_q_cache_bit_depth = -1;
 static int rdmult_q_table[QINDEX_RANGE];
 
+static AVM_INLINE int rd_mult_uses_resize_scaling(const AV2_COMP *cpi) {
+  return (cpi->resize_scale_denom > SCALE_NUMERATOR ||
+          cpi->resize_scale_denom_v > SCALE_NUMERATOR) &&
+         (cpi->common.width != cpi->oxcf.frm_dim_cfg.width ||
+          cpi->common.height != cpi->oxcf.frm_dim_cfg.height);
+}
+
 static int compute_rd_mult_from_quant(const AV2_COMP *cpi, int q,
                                       int rdmult_from_q2_num,
                                       avm_bit_depth_t bit_depth) {
@@ -731,10 +738,7 @@ static int compute_rd_mult_from_quant(const AV2_COMP *cpi, int q,
   // cancel integer base_qindex rounding wobble and scale block/mode RDMULT by
   // sqrt(8 / d) so finer partition/residual detail spanning (d / 8)^2 output
   // pixels is not prematurely skipped.
-  if ((cpi->resize_scale_denom > SCALE_NUMERATOR ||
-       cpi->resize_scale_denom_v > SCALE_NUMERATOR) &&
-      (cpi->common.width != cpi->oxcf.frm_dim_cfg.width ||
-       cpi->common.height != cpi->oxcf.frm_dim_cfg.height)) {
+  if (rd_mult_uses_resize_scaling(cpi)) {
     int scale_q12 = av2_get_resize_rdmult_q12_hv(cpi->resize_scale_denom,
                                                  cpi->resize_scale_denom_v);
     // In dynamic resize modes at fine-to-moderate QPs (q8 < 210), apply full
@@ -796,6 +800,11 @@ static __attribute__((noinline)) int compute_rd_mult_based_on_qindex_slow(
 }
 
 int av2_compute_rd_mult_based_on_qindex(const AV2_COMP *cpi, int qindex) {
+  // Resize scaling depends on per-frame state (denominators, dynamic base
+  // qindex and current coded dimensions); do not reuse the global qindex-only
+  // cache while it is active.
+  if (rd_mult_uses_resize_scaling(cpi))
+    return compute_rd_mult_based_on_qindex_direct(cpi, qindex);
   const int rdmult_from_q2_num =
       (cpi->oxcf.kf_cfg.key_freq_max == 0
            ? RDMULT_FROM_Q2_NUM_AI
